@@ -1,0 +1,16 @@
+NAME:
+   mooctl cluster init - create a cluster directory, with its secret store
+
+USAGE:
+   mooctl cluster init [options] <cluster ref>
+
+OPTIONS:
+   --email string        the email of the ACME account that apps' certificates are issued to
+   --acme-server string  the directory URL of the ACME server that certificates are asked of, instead of Let's Encrypt's
+   --acme-ca string      a file of the certificates, in PEM, of the authority that signs the ACME server's own certificate
+   --help, -h            show help
+
+GLOBAL OPTIONS:
+   --cluster string, -c string  the cluster ref, name or prefix/name; without it, the cluster of the deploy.yaml in the current directory, or else the default cluster
+   --dir string, -C string      the cluster directory, instead of the one the cluster ref names [$MOOCTL_DIR]
+   --ssh-key string             the private key file to read the secret store with, instead of finding one in ~/.ssh

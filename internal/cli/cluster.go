@@ -27,7 +27,7 @@ func clusterCommand(env Env) *cli.Command {
 				Usage:     "create a cluster directory, with its secret store",
 				ArgsUsage: "<cluster ref>",
 				Flags: []cli.Flag{
-					&cli.StringFlag{Name: "email", Usage: "the email of the ACME account that apps' certificates are issued to; without it, they are self-signed"},
+					&cli.StringFlag{Name: "email", Usage: "the email of the ACME account that apps' certificates are issued to"},
 					&cli.StringFlag{Name: "acme-server", Usage: "the directory URL of the ACME server that certificates are asked of, instead of Let's Encrypt's"},
 					&cli.StringFlag{Name: "acme-ca", Usage: "a file of the certificates, in PEM, of the authority that signs the ACME server's own certificate"},
 				},

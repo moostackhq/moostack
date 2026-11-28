@@ -429,6 +429,15 @@ func TestClusterInitStoresTheAuthorityInOneForm(t *testing.T) {
 	}
 }
 
+func TestClusterInitsHelpSaysWhatItsFlagsAreFor(t *testing.T) {
+	home := newHome(t)
+	out, err := mooctl(t, home, home, "cluster", "init", "--help")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	golden(t, "cluster-init-help.golden", out)
+}
+
 func TestClusterInitRecordsAnACMEServerWithoutAnEmail(t *testing.T) {
 	home := newHome(t)
 	key := sshKey(t, home)

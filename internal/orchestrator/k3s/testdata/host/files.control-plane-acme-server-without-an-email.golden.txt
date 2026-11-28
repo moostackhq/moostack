@@ -51,7 +51,14 @@ kind: ClusterIssuer
 metadata:
   name: moostack
 spec:
-  selfSigned: {}
+  acme:
+    server: "https://192.0.2.2:14000/dir"
+    privateKeySecretRef:
+      name: moostack-acme-account
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: traefik
 
 ==> /var/lib/rancher/k3s/server/manifests/moostack-traefik-config.yaml <==
 apiVersion: helm.cattle.io/v1

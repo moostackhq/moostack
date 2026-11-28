@@ -98,7 +98,7 @@ type Cluster struct {
 	Ref string `yaml:"ref"`
 	// K3s is the pinned k3s version, such as v1.37.2+k3s1.
 	K3s string `yaml:"k3s"`
-	// Email is the ACME account's email; empty for a self-signed issuer.
+	// Email is the ACME account's email; empty for an account without one.
 	Email string `yaml:"email,omitempty"`
 	// ACMEServer is the directory URL of the ACME server that
 	// certificates are asked of; empty for Let's Encrypt's.

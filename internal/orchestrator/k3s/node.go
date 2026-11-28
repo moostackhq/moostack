@@ -485,7 +485,7 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 		files = append(files,
 			file{autoDeployFile("traefik-config"), traefikConfig},
 			file{autoDeployFile("cert-manager"), certManager()},
-			file{autoDeployFile("issuer"), issuerManifest(c)},
+			file{autoDeployFile("issuer"), issuerManifest(c, n.PublicAddress.IsValid())},
 		)
 	}
 	return files
@@ -660,14 +660,16 @@ const (
 // new token for nodes to join with, starts with its install, and is
 // from then on the host the backend reaches the cluster through. Another
 // node joins with the control plane's token and is started after its
-// install. It refuses a node that joins under the name of a node the
-// cluster has. It tells Starting once a control plane has downloaded
+// install, and once it is Ready the issuer is written again on the
+// control plane, as writeIssuer does. It refuses a node that joins
+// under the name of a node the cluster has. It tells Starting once a control plane has downloaded
 // k3s, or at the latest once its install has ended well, and for
 // another node before it starts it. It returns once the node is
 // Ready at its private address, for which it waits readyTimeout. If it
 // fails after it wrote to host, it tells Uninstalling, uninstalls from
-// host, and deletes from the cluster a node that joined, though ctx has
-// ended; what of that fails is in its error.
+// host, deletes from the cluster a node that joined, and writes the
+// issuer of the cluster without the node if it had written it, though
+// ctx has ended; what of that fails is in its error.
 func (b *Backend) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, step func(orchestrator.Step)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -712,6 +714,11 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	}
 
 	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, b.cluster, at, token), step)
+	wrote := false
+	if err == nil && !n.ControlPlane {
+		wrote = true
+		err = b.writeIssuer(ctx, a, cp, n.PublicAddress.IsValid(), "")
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			err = leftError{err}
@@ -725,6 +732,11 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 		if !n.ControlPlane {
 			if uerr := a.deleteNode(undo, n.Name); uerr != nil {
 				err = errors.Join(err, leftError{fmt.Errorf("deleting node %s: %w", n.Name, uerr)})
+			}
+		}
+		if wrote {
+			if uerr := b.writeIssuer(undo, a, cp, false, n.Name); uerr != nil {
+				err = errors.Join(err, leftError{uerr})
 			}
 		}
 		return err
@@ -859,10 +871,10 @@ func internalIP(n *corev1.Node) string {
 // unreachable, it refuses one that holds volumes, unless o says to lose
 // them, and drains it: it keeps new pods off it and evicts its pods, as
 // evictAll does. If host isn't nil, it uninstalls k3s from it as
-// from a node that joined. If the cluster has the node, it deletes it
-// and returns once it is gone. It tells each of the three steps as it
-// starts it. For a node the cluster doesn't have and no host, it does
-// nothing.
+// from a node that joined. It then writes the issuer again on the
+// control plane, as writeIssuer does of the cluster without the node.
+// If the cluster has the node, it deletes it and returns once it is
+// gone. It tells each of the three steps as it starts it.
 func (b *Backend) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, step func(orchestrator.Step)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -899,6 +911,11 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 		step(orchestrator.Uninstalling)
 		if _, err := host.Run(ctx, uninstallScript(agentRole), nil); err != nil {
 			return fmt.Errorf("uninstalling from %s: %w", name, err)
+		}
+	}
+	if cp, _ := b.controlPlane(); cp != nil {
+		if err := b.writeIssuer(ctx, a, cp, false, name); err != nil {
+			return err
 		}
 	}
 	if there {

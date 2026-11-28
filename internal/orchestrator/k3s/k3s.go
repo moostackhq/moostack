@@ -55,7 +55,7 @@ type Cluster struct {
 	// Version is the k3s version of the cluster's nodes.
 	Version string
 	// Email is the email of the ACME account that certificates are
-	// issued to, empty for self-signed ones.
+	// issued to, empty for an account without one.
 	Email string
 	// ACMEServer is the directory URL of the ACME server certificates
 	// are asked of, empty for Let's Encrypt's, and ACMECA the

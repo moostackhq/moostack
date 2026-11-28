@@ -603,10 +603,10 @@ func TestTheFilesOfANodeHoldTheEmailAndTheNamesAsGiven(t *testing.T) {
 				}
 			}
 		}
-		if err := yaml.Unmarshal([]byte(issuerManifest(Cluster{Email: v})), &issuer); err != nil || issuer.Spec.Acme.Email != v || issuer.Spec.SelfSigned != nil || issuer.Kind != "ClusterIssuer" {
+		if err := yaml.Unmarshal([]byte(issuerManifest(Cluster{Email: v}, true)), &issuer); err != nil || issuer.Spec.Acme.Email != v || issuer.Spec.SelfSigned != nil || issuer.Kind != "ClusterIssuer" {
 			t.Errorf("the issuer of the email %q reads back as %q, self-signed %v (%v)", v, issuer.Spec.Acme.Email, issuer.Spec.SelfSigned, err)
 		}
-		if err := yaml.Unmarshal([]byte(issuerManifest(Cluster{Email: "ops@example.com", ACMEServer: v, ACMECA: v})), &issuer); err != nil || issuer.Spec.Acme.Server != v || issuer.Spec.Acme.CABundle != base64.StdEncoding.EncodeToString([]byte(v)) || issuer.Spec.Acme.Email != "ops@example.com" || issuer.Spec.SelfSigned != nil {
+		if err := yaml.Unmarshal([]byte(issuerManifest(Cluster{Email: "ops@example.com", ACMEServer: v, ACMECA: v}, true)), &issuer); err != nil || issuer.Spec.Acme.Server != v || issuer.Spec.Acme.CABundle != base64.StdEncoding.EncodeToString([]byte(v)) || issuer.Spec.Acme.Email != "ops@example.com" || issuer.Spec.SelfSigned != nil {
 			t.Errorf("the issuer of the server and authority %q reads back with the server %q and the authority %q (%v)", v, issuer.Spec.Acme.Server, issuer.Spec.Acme.CABundle, err)
 		}
 		name, iface := v, v
@@ -653,27 +653,29 @@ func TestTheBoundsOfANodesOperations(t *testing.T) {
 }
 
 // Whatever the email, the ACME server and its authority hold, the issuer
-// is one object: self-signed without an email, and otherwise one that
-// says the email as given, the server as given or Let's Encrypt's without
-// one, and the authority in base64.
+// is one object: self-signed for a cluster without a public address, and
+// otherwise one that says the email as given or none without one, the
+// server as given or Let's Encrypt's without one, and the authority in
+// base64.
 func FuzzTheIssuerOfACluster(f *testing.F) {
 	for _, seed := range [][3]string{
 		{"ops@example.com", "", ""}, {"", "https://acme.example.com/dir", ""}, {"ops@example.com", "https://192.0.2.2:14000/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"},
 		{"a\"\nspec:\n  selfSigned: {}", "https://acme.example.com/\"\n    email: x", "\n---\nkind: Secret"}, {"x", "\u0085\u2028\ufeff", "\x00\xff"}, {"'", "#", "%"},
 	} {
-		f.Add(seed[0], seed[1], seed[2])
+		f.Add(seed[0], seed[1], seed[2], true)
+		f.Add(seed[0], seed[1], seed[2], false)
 	}
-	f.Fuzz(func(t *testing.T, email, server, ca string) {
+	f.Fuzz(func(t *testing.T, email, server, ca string, public bool) {
 		if !utf8.ValidString(email) || !utf8.ValidString(server) {
 			t.Skip()
 		}
-		decoder := yaml.NewDecoder(strings.NewReader(issuerManifest(Cluster{Email: email, ACMEServer: server, ACMECA: ca})))
+		decoder := yaml.NewDecoder(strings.NewReader(issuerManifest(Cluster{Email: email, ACMEServer: server, ACMECA: ca}, public)))
 		var issuer struct {
 			Kind string
 			Spec struct {
 				SelfSigned map[string]any `yaml:"selfSigned"`
 				Acme       *struct {
-					Email    string
+					Email    *string
 					Server   string
 					CABundle string `yaml:"caBundle"`
 				}
@@ -689,19 +691,26 @@ func FuzzTheIssuerOfACluster(f *testing.F) {
 		if issuer.Kind != "ClusterIssuer" {
 			t.Fatalf("the issuer is a %q", issuer.Kind)
 		}
-		if email == "" {
+		if !public {
 			if issuer.Spec.Acme != nil || issuer.Spec.SelfSigned == nil {
-				t.Fatalf("the issuer without an email isn't self-signed: %+v", issuer.Spec)
+				t.Fatalf("the issuer of a cluster without a public address isn't self-signed: %+v", issuer.Spec)
 			}
 			return
+		}
+		if issuer.Spec.Acme == nil || issuer.Spec.SelfSigned != nil {
+			t.Fatalf("the issuer of a cluster with a public address isn't an ACME server's: %+v", issuer.Spec)
 		}
 		wantServer := server
 		if server == "" {
 			wantServer = "https://acme-v02.api.letsencrypt.org/directory"
 		}
+		said := issuer.Spec.Acme.Email
+		if (email == "") != (said == nil) || said != nil && *said != email {
+			t.Fatalf("the issuer of the email %q says the email %v", email, said)
+		}
 		authority, err := base64.StdEncoding.DecodeString(issuer.Spec.Acme.CABundle)
-		if issuer.Spec.SelfSigned != nil || issuer.Spec.Acme.Email != email || issuer.Spec.Acme.Server != wantServer || err != nil || string(authority) != ca {
-			t.Fatalf("the issuer of %q, %q and %q reads back with %q, %q and the authority %q (%v)", email, server, ca, issuer.Spec.Acme.Email, issuer.Spec.Acme.Server, authority, err)
+		if issuer.Spec.Acme.Server != wantServer || err != nil || string(authority) != ca {
+			t.Fatalf("the issuer of %q, %q and %q reads back with %q and the authority %q (%v)", email, server, ca, issuer.Spec.Acme.Server, authority, err)
 		}
 	})
 }

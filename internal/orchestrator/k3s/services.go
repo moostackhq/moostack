@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+
+	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 // issuer is the ClusterIssuer that apps' ingresses get their
@@ -208,10 +211,11 @@ spec:
 const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
 
 // issuerManifest is the ClusterIssuer of the cluster c: its ACME
-// server's, or Let's Encrypt's, over HTTP-01 through Traefik for its
-// email, or a self-signed one without an email.
-func issuerManifest(c Cluster) string {
-	if c.Email == "" {
+// server's, or Let's Encrypt's, over HTTP-01 through Traefik, if public,
+// which says that a node of the cluster has a public address, and else a
+// self-signed one. The ACME account has c's email, or none.
+func issuerManifest(c Cluster, public bool) string {
+	if !public {
 		return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
@@ -220,12 +224,15 @@ spec:
   selfSigned: {}
 `, issuer)
 	}
-	server, authority := letsEncrypt, ""
+	server, authority, email := letsEncrypt, "", ""
 	if c.ACMEServer != "" {
 		server = strconv.Quote(c.ACMEServer)
 	}
 	if c.ACMECA != "" {
 		authority = fmt.Sprintf("    caBundle: %q\n", base64.StdEncoding.EncodeToString([]byte(c.ACMECA)))
+	}
+	if c.Email != "" {
+		email = fmt.Sprintf("    email: %q\n", c.Email)
 	}
 	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
@@ -234,14 +241,34 @@ metadata:
 spec:
   acme:
     server: %s
-%s    email: %q
-    privateKeySecretRef:
+%s%s    privateKeySecretRef:
       name: moostack-acme-account
     solvers:
       - http01:
           ingress:
             ingressClassName: traefik
-`, issuer, server, authority, c.Email)
+`, issuer, server, authority, email)
+}
+
+// writeIssuer writes the cluster's issuer on cp, its control plane: the
+// one of a cluster with a public address if added, which says that a
+// node being added has one, or if a node the cluster has does, the node
+// called leaving left out.
+func (b *Backend) writeIssuer(ctx context.Context, a *api, cp orchestrator.Host, added bool, leaving string) error {
+	public := added
+	if !public {
+		nodes, err := a.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("listing the cluster's nodes: %w", err)
+		}
+		public = slices.ContainsFunc(nodes.Items, func(n corev1.Node) bool {
+			return n.Name != leaving && slices.ContainsFunc(n.Status.Addresses, func(a corev1.NodeAddress) bool { return a.Type == corev1.NodeExternalIP })
+		})
+	}
+	if err := write(ctx, cp, autoDeployFile("issuer"), issuerManifest(b.cluster, public)); err != nil {
+		return fmt.Errorf("writing the issuer: %w", err)
+	}
+	return nil
 }
 
 // autoDeployFile is the path of the manifest called name in the control
