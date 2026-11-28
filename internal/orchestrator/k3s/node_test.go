@@ -114,6 +114,18 @@ func TestTheFilesOfANodeAreTheGoldenOnes(t *testing.T) {
 			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 1966, GOGC: "25", GOMEMLIMIT: "491MiB"},
 			k3s.Cluster{Version: version, Email: "ops@example.com", Registry: "moostack.local", RegistryPort: 5000},
 		},
+		"control-plane-acme-server": {
+			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 1966, GOGC: "25", GOMEMLIMIT: "491MiB"},
+			k3s.Cluster{Version: version, Email: "ops@example.com", ACMEServer: "https://192.0.2.2:14000/dir", ACMECA: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", Registry: "moostack.local", RegistryPort: 5000},
+		},
+		"control-plane-acme-server-without-an-authority": {
+			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 1966, GOGC: "25", GOMEMLIMIT: "491MiB"},
+			k3s.Cluster{Version: version, Email: "ops@example.com", ACMEServer: "https://acme-staging-v02.api.letsencrypt.org/directory", Registry: "moostack.local", RegistryPort: 5000},
+		},
+		"control-plane-acme-server-without-an-email": {
+			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 1966, GOGC: "25", GOMEMLIMIT: "491MiB"},
+			k3s.Cluster{Version: version, ACMEServer: "https://192.0.2.2:14000/dir", Registry: "moostack.local", RegistryPort: 5000},
+		},
 		"control-plane-self-signed": {
 			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", Architecture: "arm64", MemoryMiB: 16000, GOMEMLIMIT: "4000MiB"},
 			k3s.Cluster{Version: version, Registry: "moostack.local", RegistryPort: 5000},

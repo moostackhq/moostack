@@ -175,7 +175,7 @@ func TestTheOrchestratorOfAnEnvThatBuildsNoneRunsAnAppsOwnManifestsAndReachesNoC
 
 func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t *testing.T) {
 	ctx := context.Background()
-	cluster := clusterdir.Cluster{Ref: "prod", K3s: K3sVersion, Email: "ops@example.com"}
+	cluster := clusterdir.Cluster{Ref: "prod", K3s: K3sVersion, Email: "ops@example.com", ACMEServer: "https://192.0.2.2:14000/dir", ACMECA: "an authority\n"}
 	host := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
 	n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 1974}
 	if err := orchestratorOf(Env{}, cluster, netip.Addr{}, nil).AddNode(ctx, orchestratorHost{host}, n, func(orchestrator.Step) {}); err == nil {
@@ -185,6 +185,8 @@ func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t
 	for _, want := range []string{
 		"upload /etc/rancher/k3s/registries.yaml -rw------- root mirrors:\n    " + registry.Name + ":\n        endpoint:\n            - http://10.0.0.2:5000\n",
 		`email: "ops@example.com"`,
+		`server: "https://192.0.2.2:14000/dir"`,
+		`caBundle: "YW4gYXV0aG9yaXR5Cg=="`,
 	} {
 		if !strings.Contains(written, want) {
 			t.Errorf("the host wasn't written %q:\n%s", want, written)

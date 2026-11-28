@@ -1,0 +1,39 @@
+a server of two lines:
+  printed: ""
+  error: --acme-server: "https://acme.example.com/dir\nx: y" isn't a URL that starts https:// and holds only printable ASCII
+a server over plain HTTP:
+  printed: ""
+  error: --acme-server: "http://acme.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII
+a server with a letter beyond ASCII:
+  printed: ""
+  error: --acme-server: "https://acmé.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII
+a server with a password:
+  printed: ""
+  error: --acme-server: the URL holds an @, which isn't taken
+a server with a password that is no URL:
+  printed: ""
+  error: --acme-server: the URL holds an @, which isn't taken
+a server without a host:
+  printed: ""
+  error: --acme-server: "https:///dir" names no host
+an authority without a server:
+  printed: ""
+  error: --acme-ca needs --acme-server
+an authority's file missing:
+  printed: ""
+  error: --acme-ca: open $HOME/missing.pem: no such file or directory
+an authority's file without a certificate:
+  printed: ""
+  error: --acme-ca: $HOME/not-a-certificate: text that isn't a certificate in PEM
+an authority's file without an end:
+  printed: ""
+  error: --acme-ca: /dev/zero: more than 256 KiB of text
+an empty authority:
+  printed: ""
+  error: --acme-ca is empty
+an empty server:
+  printed: ""
+  error: --acme-server is empty
+a server and its authority:
+  printed: "Created cluster prod\nDefault cluster: prod\nThe secret store can be read only with its recipients' SSH keys. If every\nrecipient loses their key, the store is lost.\nAdding a second recipient is the only backup.\n"
+  error: <nil>

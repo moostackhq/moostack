@@ -2,14 +2,23 @@ package cli
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
+	"maps"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -286,5 +295,151 @@ func TestCloneOntoAnExistingDirectoryLeavesIt(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "keep")); err != nil {
 		t.Error("clone removed what was there")
+	}
+}
+
+// authorityFile is the path of a file in dir that holds a new
+// certificate authority's certificate in PEM, and that PEM.
+func authorityFile(t testing.TB, dir string) (path, text string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test authority"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	path = filepath.Join(dir, "authority.pem")
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path, text
+}
+
+func TestClusterInitRecordsTheACMEServerAndItsAuthority(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	file, text := authorityFile(t, home)
+	out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod", "--email", "op@example.com",
+		"--acme-server", "https://192.0.2.2:14000/dir", "--acme-ca", file)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	dir := filepath.Join(home, "clusters", "default", "prod")
+	d, err := clusterdir.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Cluster.ACMEServer != "https://192.0.2.2:14000/dir" || d.Cluster.ACMECA != text || d.Cluster.Email != "op@example.com" {
+		t.Errorf("cluster = %+v", d.Cluster)
+	}
+	if status := git(t, dir, "status", "--porcelain"); status != "" {
+		t.Errorf("uncommitted: %s", status)
+	}
+}
+
+func TestClusterInitWithoutAnACMEServerRecordsNone(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod", "--email", "op@example.com"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	file, err := os.ReadFile(filepath.Join(home, "clusters", "default", "prod", clusterdir.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(file), "acme") {
+		t.Errorf("the cluster file names an ACME server:\n%s", file)
+	}
+}
+
+func TestClusterInitRefusesAnACMEServerItCannotUseAndCreatesNothing(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	file, _ := authorityFile(t, home)
+	notOne := filepath.Join(home, "not-a-certificate")
+	if err := os.WriteFile(notOne, []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(home, "missing.pem")
+	cases := map[string]struct {
+		args []string
+		want string
+	}{
+		"an authority without a server":             {[]string{"--acme-ca", file}, "--acme-ca needs --acme-server"},
+		"a server over plain HTTP":                  {[]string{"--acme-server", "http://acme.example.com/dir"}, `--acme-server: "http://acme.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII`},
+		"a server with a password":                  {[]string{"--acme-server", "https://user:secret@acme.example.com/dir"}, "--acme-server: the URL holds an @, which isn't taken"},
+		"a server with a password that is no URL":   {[]string{"--acme-server", "https://user:secret@acme example.com/dir"}, "--acme-server: the URL holds an @, which isn't taken"},
+		"a server of two lines":                     {[]string{"--acme-server", "https://acme.example.com/dir\nx: y"}, `--acme-server: "https://acme.example.com/dir\nx: y" isn't a URL that starts https:// and holds only printable ASCII`},
+		"a server with a letter beyond ASCII":       {[]string{"--acme-server", "https://acmé.example.com/dir"}, `--acme-server: "https://acmé.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII`},
+		"a server without a host":                   {[]string{"--acme-server", "https:///dir"}, `--acme-server: "https:///dir" names no host`},
+		"an empty server":                           {[]string{"--acme-server", ""}, "--acme-server is empty"},
+		"an empty authority":                        {[]string{"--acme-server", "https://acme.example.com/dir", "--acme-ca", ""}, "--acme-ca is empty"},
+		"an authority's file without an end":        {[]string{"--acme-server", "https://acme.example.com/dir", "--acme-ca", "/dev/zero"}, "--acme-ca: /dev/zero: more than 256 KiB of text"},
+		"an authority's file missing":               {[]string{"--acme-server", "https://acme.example.com/dir", "--acme-ca", missing}, "--acme-ca: open " + missing + ": no such file or directory"},
+		"an authority's file without a certificate": {[]string{"--acme-server", "https://acme.example.com/dir", "--acme-ca", notOne}, "--acme-ca: " + notOne + ": text that isn't a certificate in PEM"},
+	}
+	var told strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(cases)) {
+		c := cases[name]
+		t.Run(name, func(t *testing.T) {
+			out, err := mooctl(t, home, home, append([]string{"--ssh-key", key, "cluster", "init", "prod"}, c.args...)...)
+			if err == nil || err.Error() != c.want {
+				t.Errorf("init: %v, want the error %q", err, c.want)
+			}
+			if out != "" {
+				t.Errorf("the refused init printed %q", out)
+			}
+			if _, err := os.Stat(filepath.Join(home, "clusters", "default", "prod")); !os.IsNotExist(err) {
+				t.Errorf("the directory is there: %v", err)
+			}
+			fmt.Fprintf(&told, "%s:\n  printed: %q\n  error: %v\n", name, out, err)
+		})
+	}
+	file, _ = authorityFile(t, home)
+	out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod", "--email", "op@example.com", "--acme-server", "https://acme.example.com/dir", "--acme-ca", file)
+	fmt.Fprintf(&told, "a server and its authority:\n  printed: %q\n  error: %v\n", out, err)
+	golden(t, "cluster-init-acme.golden", strings.ReplaceAll(told.String(), home, "$HOME"))
+}
+
+func TestClusterInitStoresTheAuthorityInOneForm(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	_, text := authorityFile(t, home)
+	written := filepath.Join(home, "written-otherwise.pem")
+	if err := os.WriteFile(written, []byte("\n"+strings.ReplaceAll(text, "\n", "\r\n")+"\n\n"+text+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod", "--acme-server", "https://acme.example.com/dir", "--acme-ca", written); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	d, err := clusterdir.Open(filepath.Join(home, "clusters", "default", "prod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Cluster.ACMECA != text+text {
+		t.Errorf("the authority is stored as %q, want its two certificates as %q", d.Cluster.ACMECA, text+text)
+	}
+}
+
+func TestClusterInitRecordsAnACMEServerWithoutAnEmail(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod", "--acme-server", "https://acme.example.com/dir"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	file, err := os.ReadFile(filepath.Join(home, "clusters", "default", "prod", clusterdir.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ref: prod\nk3s: " + K3sVersion + "\nacme_server: https://acme.example.com/dir\n"; string(file) != want {
+		t.Errorf("the cluster file is %q, want %q", file, want)
 	}
 }

@@ -3,15 +3,20 @@
 package clusterdir
 
 import (
+	"bytes"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
@@ -93,14 +98,117 @@ type Cluster struct {
 	Ref string `yaml:"ref"`
 	// K3s is the pinned k3s version, such as v1.37.2+k3s1.
 	K3s string `yaml:"k3s"`
-	// Email is the ACME account's email, for Let's Encrypt; empty for a
-	// self-signed issuer.
+	// Email is the ACME account's email; empty for a self-signed issuer.
 	Email string `yaml:"email,omitempty"`
+	// ACMEServer is the directory URL of the ACME server that
+	// certificates are asked of; empty for Let's Encrypt's.
+	ACMEServer string `yaml:"acme_server,omitempty"`
+	// ACMECA is the certificates, in PEM, of the authority that signs
+	// ACMEServer's own certificate; empty for the publicly trusted
+	// authorities.
+	ACMECA string `yaml:"acme_ca,omitempty"`
+}
+
+// checked is c with its ACMECA as ParseACMECA gives it, or what of c a
+// cluster can't have.
+func (c Cluster) checked() (Cluster, error) {
+	if _, err := ParseRef(c.Ref); err != nil {
+		return c, err
+	}
+	if c.K3s == "" {
+		return c, errors.New("no k3s version")
+	}
+	if c.ACMEServer == "" {
+		if c.ACMECA != "" {
+			return c, errors.New("acme_ca is set without acme_server")
+		}
+		return c, nil
+	}
+	if err := CheckACMEServer(c.ACMEServer); err != nil {
+		return c, fmt.Errorf("acme_server: %w", err)
+	}
+	if c.ACMECA == "" {
+		return c, nil
+	}
+	ca, err := ParseACMECA(c.ACMECA)
+	if err != nil {
+		return c, fmt.Errorf("acme_ca: %w", err)
+	}
+	c.ACMECA = ca
+	return c, nil
+}
+
+// maxACMEServer is the most bytes an ACME server's URL may be.
+const maxACMEServer = 2048
+
+// CheckACMEServer reports why server can't be an ACME server's
+// directory URL. A server with an @, or over maxACMEServer, is refused
+// without being repeated.
+func CheckACMEServer(server string) error {
+	if strings.Contains(server, "@") {
+		return errors.New("the URL holds an @, which isn't taken")
+	}
+	if len(server) > maxACMEServer {
+		return fmt.Errorf("the URL is longer than %d bytes", maxACMEServer)
+	}
+	u, err := url.Parse(server)
+	if err != nil || !strings.HasPrefix(server, "https://") || strings.ContainsFunc(server, func(r rune) bool { return r <= ' ' || r >= unicode.MaxASCII }) {
+		return fmt.Errorf("%q isn't a URL that starts https:// and holds only printable ASCII", server)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("%q names no host", server)
+	}
+	return nil
+}
+
+// MaxACMECA is the most bytes of certificates, as the cluster file holds
+// them, that an ACME server's authority may be.
+const MaxACMECA = 64 << 10
+
+// ParseACMECA is the certificates of text, which holds one or more in
+// PEM, without headers, and nothing else but white space, as the cluster
+// file holds them. It refuses a text over four times MaxACMECA unread,
+// and certificates over MaxACMECA.
+func ParseACMECA(text string) (string, error) {
+	if len(text) > 4*MaxACMECA {
+		return "", fmt.Errorf("more than %d KiB of text", 4*MaxACMECA>>10)
+	}
+	var ca []byte
+	blocks := 0
+	for rest := bytes.TrimSpace([]byte(text)); len(rest) > 0; rest = bytes.TrimSpace(rest) {
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN ")) {
+			return "", errors.New("text that isn't a certificate in PEM")
+		}
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			return "", errors.New("a block of PEM that isn't whole")
+		}
+		if block.Type != "CERTIFICATE" {
+			return "", fmt.Errorf("a %q where a CERTIFICATE belongs", block.Type)
+		}
+		if len(block.Headers) > 0 {
+			return "", errors.New("a certificate with headers")
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return "", err
+		}
+		ca = append(ca, pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: block.Bytes})...)
+		blocks++
+	}
+	if blocks == 0 {
+		return "", errors.New("no certificate in PEM")
+	}
+	if strings.Count(text, "-----BEGIN ") != blocks {
+		return "", errors.New("a block of PEM that isn't whole")
+	}
+	if len(ca) > MaxACMECA {
+		return "", fmt.Errorf("more than %d KiB of certificates", MaxACMECA>>10)
+	}
+	return string(ca), nil
 }
 
 // Node is what a node file holds.
 type Node struct {
-	// Name is the node's name.
 	Name string `yaml:"-"`
 	// Target is the SSH target the node is reached at.
 	Target string `yaml:"target"`
@@ -115,8 +223,7 @@ type Node struct {
 	PublicAddress netip.Addr `yaml:"public_address"`
 	// Architecture is amd64 or arm64.
 	Architecture string `yaml:"architecture"`
-	// MemoryMiB is the node's memory.
-	MemoryMiB int `yaml:"memory_mib"`
+	MemoryMiB    int    `yaml:"memory_mib"`
 	// GOGC is the orchestrator's GOGC, empty for Go's default, and
 	// GOMEMLIMIT its GOMEMLIMIT.
 	GOGC         string `yaml:"gogc,omitempty"`
@@ -140,8 +247,13 @@ type Dir struct {
 var ErrExists = errors.New("exists already")
 
 // Init makes path a new cluster directory for c. It refuses a path that
-// exists, even one made meanwhile.
+// exists, even one made meanwhile, and a c that a cluster can't have. It
+// holds and writes c's ACMECA as ParseACMECA gives it.
 func Init(path string, c Cluster) (*Dir, error) {
+	c, err := c.checked()
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -157,7 +269,9 @@ func Init(path string, c Cluster) (*Dir, error) {
 	return d, nil
 }
 
-// Open opens the cluster directory at path.
+// Open reads the cluster file of the directory at path. It refuses one
+// that holds what a cluster can't have, and holds its ACMECA as
+// ParseACMECA gives it.
 func Open(path string) (*Dir, error) {
 	data, err := os.ReadFile(filepath.Join(path, FileName))
 	if err != nil {
@@ -167,11 +281,9 @@ func Open(path string) (*Dir, error) {
 	if err := strictyaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("%s: %w", filepath.Join(path, FileName), err)
 	}
-	if _, err := ParseRef(c.Ref); err != nil {
+	c, err = c.checked()
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", filepath.Join(path, FileName), err)
-	}
-	if c.K3s == "" {
-		return nil, fmt.Errorf("%s: no k3s version", filepath.Join(path, FileName))
 	}
 	return &Dir{Path: path, Cluster: c}, nil
 }

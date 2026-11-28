@@ -1,15 +1,24 @@
 package clusterdir_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
+	"gopkg.in/yaml.v3"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 )
@@ -215,5 +224,230 @@ func TestConcurrentWritesLeaveOneWholeFile(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
 		t.Errorf("left: %v", entries)
+	}
+}
+
+// authority is a new certificate authority's certificate, in PEM.
+func authority(t testing.TB) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test authority"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func TestTheACMEServerAndItsAuthorityRoundTrip(t *testing.T) {
+	ca := authority(t) + authority(t)
+	path := filepath.Join(t.TempDir(), "c")
+	want := clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com", ACMEServer: "https://192.0.2.2:14000/dir", ACMECA: ca}
+	if _, err := clusterdir.Init(path, want); err != nil {
+		t.Fatal(err)
+	}
+	d, err := clusterdir.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Cluster != want {
+		t.Errorf("the cluster reads back as %+v, want %+v", d.Cluster, want)
+	}
+	file, err := os.ReadFile(filepath.Join(path, clusterdir.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(file), "acme_server: https://192.0.2.2:14000/dir\n") || !strings.Contains(string(file), "acme_ca: |\n") {
+		t.Errorf("the cluster file doesn't hold the server and its authority under their keys:\n%s", file)
+	}
+}
+
+func TestAClusterWithoutAnACMEServerWritesNoKeyForIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c")
+	if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.ReadFile(filepath.Join(path, clusterdir.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ref: c\nk3s: v1.37.2+k3s1\nemail: ops@example.com\n"; string(file) != want {
+		t.Errorf("the cluster file is %q, want %q", file, want)
+	}
+}
+
+func TestAnACMEServerOrAuthorityThatCannotBeUsedIsRefused(t *testing.T) {
+	ca := authority(t)
+	for name, c := range map[string]struct {
+		server, ca, want string
+	}{
+		"an authority without a server":                              {"", ca, "acme_ca is set without acme_server"},
+		"a server over plain HTTP":                                   {"http://acme.example.com/dir", "", `acme_server: "http://acme.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII`},
+		"a server that is no URL":                                    {"acme.example.com/dir", "", `acme_server: "acme.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII`},
+		"a server without a host":                                    {"https:///dir", "", `acme_server: "https:///dir" names no host`},
+		"a server with a user":                                       {"https://user:secret@acme.example.com/dir", "", "acme_server: the URL holds an @, which isn't taken"},
+		"a server with a password that is no URL":                    {"https://user:secret@acme example.com/dir", "", "acme_server: the URL holds an @, which isn't taken"},
+		"a server with a space in its path":                          {"https://acme.example.com/a b", "", `acme_server: "https://acme.example.com/a b" isn't a URL that starts https:// and holds only printable ASCII`},
+		"an authority with text before it":                           {"https://acme.example.com/dir", "# a comment\n" + ca, "acme_ca: text that isn't a certificate in PEM"},
+		"an authority with text between":                             {"https://acme.example.com/dir", ca + "junk\n" + ca, "acme_ca: text that isn't a certificate in PEM"},
+		"a server with a line break":                                 {"https://acme.example.com/dir\nx: y", "", "isn't a URL that starts https:// and holds only printable ASCII"},
+		"an authority that is no PEM":                                {"https://acme.example.com/dir", "not a certificate\n", "acme_ca: text that isn't a certificate in PEM"},
+		"an authority with text after it":                            {"https://acme.example.com/dir", ca + "trailing\n", "acme_ca: text that isn't a certificate in PEM"},
+		"an authority with a damaged certificate before a whole one": {"https://acme.example.com/dir", strings.Replace(ca, "\n", "\n!", 1) + ca, "acme_ca: a block of PEM that isn't whole"},
+		"an authority with an unfinished block":                      {"https://acme.example.com/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n" + ca, "acme_ca: a block of PEM that isn't whole"},
+		"an authority with a header":                                 {"https://acme.example.com/dir", strings.Replace(ca, "\n", "\nComment: text\n\n", 1), "acme_ca: a certificate with headers"},
+		"an authority whose block's type holds an escape":            {"https://acme.example.com/dir", "-----BEGIN \x1b[31mEVIL-----\nAAAA\n-----END \x1b[31mEVIL-----\n", `acme_ca: a "\x1b[31mEVIL" where a CERTIFICATE belongs`},
+		"a text over the read limit":                                 {"https://acme.example.com/dir", strings.Repeat("\n", 4*(64<<10)) + ca, "acme_ca: more than 256 KiB of text"},
+		"a server over its length":                                   {"https://acme.example.com/" + strings.Repeat("a", 2048), "", "acme_server: the URL is longer than 2048 bytes"},
+		"an authority over the size limit":                           {"https://acme.example.com/dir", strings.Repeat(ca, 1+(64<<10)/len(ca)), "acme_ca: more than 64 KiB of certificates"},
+		"an authority over the size limit once written in lines":     {"https://acme.example.com/dir", strings.Repeat(oneLine(ca), (64<<10)/len(oneLine(ca))), "acme_ca: more than 64 KiB of certificates"},
+		"a server with a letter beyond ASCII":                        {"https://acmé.example.com/dir", "", "isn't a URL that starts https:// and holds only printable ASCII"},
+		"an authority that is empty lines":                           {"https://acme.example.com/dir", "\n\n", "acme_ca: no certificate in PEM"},
+		"a server with its scheme in capitals":                       {"HTTPS://acme.example.com/dir", "", "isn't a URL that starts https:// and holds only printable ASCII"},
+		"an authority that is a key":                                 {"https://acme.example.com/dir", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", "acme_ca: a \"PRIVATE KEY\" where a CERTIFICATE belongs"},
+		"an authority that doesn't parse":                            {"https://acme.example.com/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "acme_ca: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "c")
+			cluster := clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", ACMEServer: c.server, ACMECA: c.ca}
+			_, err := clusterdir.Init(path, cluster)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("Init: %v, want an error holding %q", err, c.want)
+			}
+			if err != nil && strings.Contains(err.Error(), "secret") {
+				t.Errorf("the refusal repeats the password: %v", err)
+			}
+			if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("the refused cluster's directory is there: %v", statErr)
+			}
+
+			// The same values in a cluster file written by hand.
+			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := yaml.Marshal(cluster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d.Path, clusterdir.FileName), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := clusterdir.Open(path); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("Open: %v, want an error holding %q", err, c.want)
+			}
+		})
+	}
+}
+
+// A cluster that Init takes has an ACME server that starts https://, is
+// printable ASCII and holds no @, and an authority of whole certificates;
+// it reads back from its file as Init holds it. A refusal doesn't repeat
+// what is before the server's @.
+func FuzzACMEServerAndAuthority(f *testing.F) {
+	ca := authority(f)
+	for _, seed := range [][2]string{
+		{"", ""}, {"https://acme.example.com/dir", ""}, {"https://192.0.2.2:14000/dir", ca}, {"https://[2001:db8::1]/dir", ca + ca},
+		{"http://acme.example.com/dir", ""}, {"https://user:secret@acme.example.com/", ""}, {"https://acme.example.com/dir\nx: y", ""},
+		{"https://acme.example.com/\u0085", ""}, {"https:// acme", ""}, {"", ca}, {"https://acme.example.com/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"},
+		{"https://acme.example.com/dir", ca + "x"}, {"https://acme.example.com/a b", ""}, {"https://u:p@acme example.com/", ""}, {"https://acme.example.com/dir", "x\n" + ca}, {"HTTPS://ACME.example.com", ""}, {"https://acme.example.com/#a\"'", ""},
+	} {
+		f.Add(seed[0], seed[1])
+	}
+	f.Fuzz(func(t *testing.T, server, ca string) {
+		c := clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", ACMEServer: server, ACMECA: ca}
+		path := filepath.Join(t.TempDir(), "c")
+		made, err := clusterdir.Init(path, c)
+		if err != nil {
+			if at := strings.LastIndex(server, "@"); at > 3 && strings.Contains(err.Error(), server[:at]) {
+				t.Fatalf("the refusal of the server %q repeats what is before its @: %v", server, err)
+			}
+			return
+		}
+		if server == "" {
+			if ca != "" {
+				t.Fatalf("an authority %q was taken without a server", ca)
+			}
+			return
+		}
+		if !strings.HasPrefix(server, "https://") || strings.Contains(server, "@") {
+			t.Fatalf("the server %q was taken", server)
+		}
+		for _, b := range []byte(server) {
+			if b < '!' || b > '~' {
+				t.Fatalf("the server %q was taken with the byte %#x, which isn't printable ASCII", server, b)
+			}
+		}
+		if got, want := strings.Count(ca, "-----BEGIN "), strings.Count(ca, "-----END CERTIFICATE-----"); got != want || (ca != "" && got == 0) {
+			t.Fatalf("the authority %q was taken, with %d blocks begun and %d certificates ended", ca, got, want)
+		}
+		if made.Cluster.ACMEServer != server || strings.Count(made.Cluster.ACMECA, "-----BEGIN CERTIFICATE-----\n") != strings.Count(ca, "-----BEGIN ") {
+			t.Fatalf("Init holds the server %q and the authority %q of %q and %q", made.Cluster.ACMEServer, made.Cluster.ACMECA, server, ca)
+		}
+		d, err := clusterdir.Open(path)
+		if err != nil {
+			t.Fatalf("the cluster of the server %q and the authority %q doesn't open: %v", server, ca, err)
+		}
+		if d.Cluster != made.Cluster {
+			t.Fatalf("the cluster reads back as %+v, want %+v", d.Cluster, made.Cluster)
+		}
+	})
+}
+
+func TestAnAuthorityWrittenByHandInAnotherFormIsReadInMooctls(t *testing.T) {
+	ca := authority(t)
+	path := filepath.Join(t.TempDir(), "c")
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", ACMEServer: "https://acme.example.com/dir", ACMECA: "\n" + strings.ReplaceAll(ca, "\n", "\r\n") + "\n" + ca})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Cluster.ACMECA != ca+ca {
+		t.Errorf("Init holds the authority as %q, want %q", d.Cluster.ACMECA, ca+ca)
+	}
+	file := "ref: c\nk3s: v1.37.2+k3s1\nacme_server: https://acme.example.com/dir\nacme_ca: |-\n  " + strings.ReplaceAll(strings.TrimSpace(ca), "\n", "\n  ") + "\n"
+	if err := os.WriteFile(filepath.Join(path, clusterdir.FileName), []byte(file), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if d, err = clusterdir.Open(path); err != nil {
+		t.Fatal(err)
+	}
+	if d.Cluster.ACMECA != ca {
+		t.Errorf("Open holds the authority as %q, want %q", d.Cluster.ACMECA, ca)
+	}
+}
+
+// oneLine is the certificate ca with its base64 on one line.
+func oneLine(ca string) string {
+	body := strings.TrimSuffix(strings.TrimPrefix(ca, "-----BEGIN CERTIFICATE-----\n"), "-----END CERTIFICATE-----\n")
+	return "-----BEGIN CERTIFICATE-----\n" + strings.ReplaceAll(body, "\n", "") + "\n-----END CERTIFICATE-----\n"
+}
+
+func TestAnAuthorityIsTakenUpToItsBounds(t *testing.T) {
+	ca := authority(t)
+	most := strings.Repeat(ca, (64<<10)/len(ca))
+	spaced := strings.Repeat("\n", 4*(64<<10)-len(most)) + most
+	for name, text := range map[string]string{
+		"the most certificates under 64 KiB":         most,
+		"256 KiB of text with those certificates in": spaced,
+	} {
+		path := filepath.Join(t.TempDir(), "c")
+		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", ACMEServer: "https://acme.example.com/" + strings.Repeat("a", 2048-len("https://acme.example.com/")), ACMECA: text})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if d.Cluster.ACMECA != most {
+			t.Errorf("%s: %d bytes of certificates are held, want %d", name, len(d.Cluster.ACMECA), len(most))
+		}
+		if _, err := clusterdir.Open(path); err != nil {
+			t.Errorf("%s, read again: %v", name, err)
+		}
 	}
 }

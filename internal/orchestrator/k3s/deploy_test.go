@@ -990,14 +990,26 @@ func TestADeployWaitsForTheClustersOwnServices(t *testing.T) {
 	b := deployer(t)
 	name := unique("early")
 	cleared(t, name)
-	for state, make := range map[string]func(){
-		"absent":    func() {},
-		"not ready": func() { issuers.Create(ctx, notReady, metav1.CreateOptions{}) },
+	refused := notReady.DeepCopy()
+	unstructured.SetNestedSlice(refused.Object, []any{map[string]any{"type": "Ready", "status": "False",
+		"message": "Failed to register ACME account: x509: certificate signed by unknown authority"}}, "status", "conditions")
+	for _, c := range []struct {
+		state string
+		make  func()
+		want  string
+	}{
+		{"absent", func() {}, "the issuer moostack"},
+		{"not ready", func() { issuers.Create(ctx, notReady, metav1.CreateOptions{}) }, "the issuer moostack"},
+		{"not ready for a reason it gives", func() {
+			issuers.Delete(ctx, "moostack", metav1.DeleteOptions{})
+			issuers.Create(ctx, refused, metav1.CreateOptions{})
+		}, "the issuer moostack (Failed to register ACME account: x509: certificate signed by unknown authority)"},
 	} {
-		make()
+		state := c.state
+		c.make()
 		var steps []orchestrator.Step
 		err := b.Deploy(within(t, 5*time.Second), shop(name), func(s orchestrator.Step) { steps = append(steps, s) })
-		if want := "the cluster isn't ready for apps: still waiting for the issuer moostack"; err == nil || err.Error() != want {
+		if want := "the cluster isn't ready for apps: still waiting for " + c.want; err == nil || err.Error() != want {
 			t.Errorf("Deploy with the issuer %s: %v, want %q", state, err, want)
 		}
 		if !slices.Equal(steps, []orchestrator.Step{orchestrator.WaitingForCluster}) {

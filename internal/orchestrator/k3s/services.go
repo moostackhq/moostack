@@ -2,6 +2,7 @@ package k3s
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,8 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	corev1 "k8s.io/api/core/v1"
@@ -32,7 +36,8 @@ const servicesTimeout = 5 * time.Minute
 var clusterIssuers = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}
 
 // missingServices names the cluster's own services that aren't ready
-// for apps: the issuer, cert-manager's webhook, Traefik and its ports.
+// for apps: the issuer, with the message of its Ready condition if it
+// has one, cert-manager's webhook, Traefik and its ports.
 func (a *api) missingServices(ctx context.Context) (missing []string, err error) {
 	defer func() {
 		if err != nil {
@@ -55,7 +60,13 @@ func (a *api) missingServices(ctx context.Context) (missing []string, err error)
 		ready = conditionIs(iss, "Ready", "True")
 	}
 	if !ready {
-		missing = append(missing, "the issuer "+issuer)
+		waiting := "the issuer " + issuer
+		if iss != nil {
+			if reason := conditionMessage(iss, "Ready"); reason != "" {
+				waiting += " (" + reason + ")"
+			}
+		}
+		missing = append(missing, waiting)
 	}
 
 	webhook, err := a.client.AppsV1().Deployments("cert-manager").Get(ctx, "cert-manager-webhook", metav1.GetOptions{})
@@ -97,6 +108,29 @@ func conditionIs(o *unstructured.Unstructured, conditionType, status string) boo
 		}
 	}
 	return false
+}
+
+// maxConditionMessage is the most bytes of a condition's message that
+// conditionMessage gives.
+const maxConditionMessage = 300
+
+// conditionMessage is the message of o's condition of conditionType, as
+// one line of at most maxConditionMessage bytes with each control
+// character a space; empty if it has none.
+func conditionMessage(o *unstructured.Unstructured, conditionType string) string {
+	conditions, _, _ := unstructured.NestedSlice(o.Object, "status", "conditions")
+	for _, c := range conditions {
+		if m, ok := c.(map[string]any); ok && m["type"] == conditionType {
+			message, _ := m["message"].(string)
+			message = strings.Join(strings.FieldsFunc(strings.ToValidUTF8(message, " "), func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }), " ")
+			for len(message) > maxConditionMessage {
+				_, size := utf8.DecodeLastRuneInString(message)
+				message = message[:len(message)-size]
+			}
+			return message
+		}
+	}
+	return ""
 }
 
 // waitServices waits until the cluster's own services are ready for
@@ -170,10 +204,14 @@ spec:
 `, certManagerVersion)
 }
 
-// issuerManifest is the ClusterIssuer: Let's Encrypt's, over HTTP-01
-// through Traefik, for email, or a self-signed one without.
-func issuerManifest(email string) string {
-	if email == "" {
+// letsEncrypt is the directory URL of Let's Encrypt's ACME server.
+const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
+
+// issuerManifest is the ClusterIssuer of the cluster c: its ACME
+// server's, or Let's Encrypt's, over HTTP-01 through Traefik for its
+// email, or a self-signed one without an email.
+func issuerManifest(c Cluster) string {
+	if c.Email == "" {
 		return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
@@ -182,21 +220,28 @@ spec:
   selfSigned: {}
 `, issuer)
 	}
+	server, authority := letsEncrypt, ""
+	if c.ACMEServer != "" {
+		server = strconv.Quote(c.ACMEServer)
+	}
+	if c.ACMECA != "" {
+		authority = fmt.Sprintf("    caBundle: %q\n", base64.StdEncoding.EncodeToString([]byte(c.ACMECA)))
+	}
 	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
   name: %s
 spec:
   acme:
-    server: https://acme-v02.api.letsencrypt.org/directory
-    email: %q
+    server: %s
+%s    email: %q
     privateKeySecretRef:
       name: moostack-acme-account
     solvers:
       - http01:
           ingress:
             ingressClassName: traefik
-`, issuer, email)
+`, issuer, server, authority, c.Email)
 }
 
 // autoDeployFile is the path of the manifest called name in the control
@@ -212,7 +257,7 @@ const (
 	// named consoleName. No app can have its name.
 	consoleNamespace = "kube-system"
 	consoleName      = "moostack-console"
-	// consoleContainer is the console's container.
+	// consoleContainer is the name of the console's container.
 	consoleContainer = "console"
 	// consoleAppliedTimeout is how long k3s gets to apply the console's
 	// objects.

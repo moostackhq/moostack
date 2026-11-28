@@ -34,7 +34,7 @@ func orchestratorOf(env Env, c clusterdir.Cluster, at netip.Addr, cp remote) orc
 	if env.Orchestrator != nil {
 		return env.Orchestrator(host)
 	}
-	return k3s.Through(host, k3s.Cluster{Version: c.K3s, Email: c.Email, Registry: registry.Name, RegistryPort: registry.Port, ControlPlane: at})
+	return k3s.Through(host, k3s.Cluster{Version: c.K3s, Email: c.Email, ACMEServer: c.ACMEServer, ACMECA: c.ACMECA, Registry: registry.Name, RegistryPort: registry.Port, ControlPlane: at})
 }
 
 // orchestratorHost is a remote as an orchestrator acts on it. A command

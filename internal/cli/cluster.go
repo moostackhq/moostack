@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -26,7 +27,9 @@ func clusterCommand(env Env) *cli.Command {
 				Usage:     "create a cluster directory, with its secret store",
 				ArgsUsage: "<cluster ref>",
 				Flags: []cli.Flag{
-					&cli.StringFlag{Name: "email", Usage: "the email of the Let's Encrypt account that apps' certificates are issued to; without it, they are self-signed"},
+					&cli.StringFlag{Name: "email", Usage: "the email of the ACME account that apps' certificates are issued to; without it, they are self-signed"},
+					&cli.StringFlag{Name: "acme-server", Usage: "the directory URL of the ACME server that certificates are asked of, instead of Let's Encrypt's"},
+					&cli.StringFlag{Name: "acme-ca", Usage: "a file of the certificates, in PEM, of the authority that signs the ACME server's own certificate"},
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterInit(ctx, env, cmd) },
 			},
@@ -101,6 +104,36 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	cluster := clusterdir.Cluster{Ref: ref.String(), K3s: K3sVersion, Email: cmd.String("email"), ACMEServer: cmd.String("acme-server")}
+	if cmd.IsSet("acme-server") {
+		if cluster.ACMEServer == "" {
+			return errors.New("--acme-server is empty")
+		}
+		if err := clusterdir.CheckACMEServer(cluster.ACMEServer); err != nil {
+			return fmt.Errorf("--acme-server: %w", err)
+		}
+	}
+	if cmd.IsSet("acme-ca") {
+		file := cmd.String("acme-ca")
+		if file == "" {
+			return errors.New("--acme-ca is empty")
+		}
+		if cluster.ACMEServer == "" {
+			return errors.New("--acme-ca needs --acme-server")
+		}
+		f, err := os.Open(file)
+		if err != nil {
+			return fmt.Errorf("--acme-ca: %w", err)
+		}
+		text, err := io.ReadAll(io.LimitReader(f, 4*clusterdir.MaxACMECA+1))
+		f.Close()
+		if err != nil {
+			return fmt.Errorf("--acme-ca: %w", err)
+		}
+		if cluster.ACMECA, err = clusterdir.ParseACMECA(string(text)); err != nil {
+			return fmt.Errorf("--acme-ca: %s: %w", file, err)
+		}
+	}
 	if _, err := os.Lstat(dir); err == nil {
 		return existsError(ctx, dir)
 	}
@@ -115,7 +148,7 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 
-	if _, err := clusterdir.Init(dir, clusterdir.Cluster{Ref: ref.String(), K3s: K3sVersion, Email: cmd.String("email")}); err != nil {
+	if _, err := clusterdir.Init(dir, cluster); err != nil {
 		if errors.Is(err, clusterdir.ErrExists) {
 			return existsError(ctx, dir)
 		}

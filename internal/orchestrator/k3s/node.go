@@ -485,7 +485,7 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 		files = append(files,
 			file{autoDeployFile("traefik-config"), traefikConfig},
 			file{autoDeployFile("cert-manager"), certManager()},
-			file{autoDeployFile("issuer"), issuerManifest(c.Email)},
+			file{autoDeployFile("issuer"), issuerManifest(c)},
 		)
 	}
 	return files

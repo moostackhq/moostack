@@ -57,6 +57,12 @@ type Cluster struct {
 	// Email is the email of the ACME account that certificates are
 	// issued to, empty for self-signed ones.
 	Email string
+	// ACMEServer is the directory URL of the ACME server certificates
+	// are asked of, empty for Let's Encrypt's, and ACMECA the
+	// certificates, in PEM, of the authority that signs that server's
+	// own certificate, empty for the publicly trusted authorities.
+	ACMEServer string
+	ACMECA     string
 	// Registry is the name nodes pull the cluster's own images from, and
 	// RegistryPort the port of that registry on the control plane's
 	// private address.
