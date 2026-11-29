@@ -18,11 +18,16 @@ import (
 	"time"
 
 	"fmt"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	"net/netip"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -732,4 +737,196 @@ func TestAConditionsMessageIsOneBoundedLine(t *testing.T) {
 	if got := conditionMessage(long, "Ready"); got != strings.Repeat("é", 150) {
 		t.Errorf("the long message is cut to %d bytes, want 300 of whole letters", len(got))
 	}
+}
+
+// node is a node of a cluster called name that joined at the second
+// joined, with the public address public, if it isn't empty.
+func node(name string, joined int64, controlPlane bool, public string) *corev1.Node {
+	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: metav1.Unix(joined, 0)}}
+	if controlPlane {
+		n.Labels = map[string]string{"node-role.kubernetes.io/control-plane": "true"}
+	}
+	n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.9"}}
+	if public != "" {
+		n.Status.Addresses = append(n.Status.Addresses, corev1.NodeAddress{Type: corev1.NodeExternalIP, Address: public})
+	}
+	return n
+}
+
+func TestThePublicAddressesOfAClustersNodes(t *testing.T) {
+	added := func(name, public string) model.Node {
+		n := model.Node{Name: name}
+		if public != "" {
+			n.PublicAddress = netip.MustParseAddr(public)
+		}
+		return n
+	}
+	labelled := node("a", 1, false, "192.0.2.11")
+	labelled.Labels = map[string]string{"node-role.kubernetes.io/control-plane": "false"}
+	two := node("b", 2, false, "10.0.0.8")
+	two.Status.Addresses = append(two.Status.Addresses, corev1.NodeAddress{Type: corev1.NodeExternalIP, Address: "192.0.2.12"}, corev1.NodeAddress{Type: corev1.NodeExternalIP, Address: "192.0.2.13"})
+	for name, tc := range map[string]struct {
+		nodes        []*corev1.Node
+		added        model.Node
+		leaving      string
+		controlPlane string
+		others       []string
+	}{
+		"no node": {},
+		"a node whose label says it is no control plane": {
+			nodes:  []*corev1.Node{labelled},
+			others: []string{"192.0.2.11"},
+		},
+		"a node that says several addresses: its first public one": {
+			nodes:  []*corev1.Node{two},
+			others: []string{"192.0.2.12"},
+		},
+		"the control plane alone": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10")},
+			controlPlane: "192.0.2.10",
+		},
+		"the others in the order they joined, whatever their names": {
+			nodes:        []*corev1.Node{node("b", 3, false, "192.0.2.12"), node("node1", 1, true, "192.0.2.10"), node("z", 2, false, "192.0.2.11")},
+			controlPlane: "192.0.2.10", others: []string{"192.0.2.11", "192.0.2.12"},
+		},
+		"the control plane first though it joined last": {
+			nodes:        []*corev1.Node{node("a", 1, false, "192.0.2.11"), node("node1", 2, true, "192.0.2.10")},
+			controlPlane: "192.0.2.10", others: []string{"192.0.2.11"},
+		},
+		"nodes that joined in one second by their names": {
+			nodes:  []*corev1.Node{node("c", 5, false, "192.0.2.13"), node("a", 5, false, "192.0.2.11"), node("b", 5, false, "192.0.2.12")},
+			others: []string{"192.0.2.11", "192.0.2.12", "192.0.2.13"},
+		},
+		"a node without a public address, and a control plane without one": {
+			nodes:  []*corev1.Node{node("node1", 1, true, ""), node("a", 2, false, ""), node("b", 3, false, "192.0.2.12")},
+			others: []string{"192.0.2.12"},
+		},
+		"an address that is no address": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10"), node("a", 2, false, "example.com"), node("b", 3, false, "192.0.2.300")},
+			controlPlane: "192.0.2.10",
+		},
+		"addresses that aren't public IPv4 ones": {
+			nodes: []*corev1.Node{
+				node("node1", 1, true, "10.0.0.7"), node("a", 2, false, "2001:db8::1"), node("b", 3, false, "127.0.0.1"), node("c", 4, false, "169.254.1.1"),
+				node("d", 5, false, "100.64.0.1"), node("e", 6, false, "0.0.0.0"), node("f", 7, false, "224.0.0.1"), node("g", 8, false, "::ffff:192.0.2.9"),
+				node("h", 9, false, "fe80::1%x`)\n---\nkind: ClusterRoleBinding"), node("i", 10, false, "192.0.2.12"),
+			},
+			others: []string{"192.0.2.12"},
+		},
+		"a node that joins with an address that isn't a public IPv4 one": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10")},
+			added:        added("a", "fe80::1%eth0"),
+			controlPlane: "192.0.2.10",
+		},
+		"a second node that says it is a control plane": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10"), node("a", 2, true, "192.0.2.11")},
+			controlPlane: "192.0.2.10", others: []string{"192.0.2.11"},
+		},
+		"an address two nodes have, once": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10"), node("a", 2, false, "192.0.2.10"), node("b", 3, false, "192.0.2.11"), node("c", 4, false, "192.0.2.11")},
+			controlPlane: "192.0.2.10", others: []string{"192.0.2.11"},
+		},
+		"the node that leaves": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10"), node("a", 2, false, "192.0.2.11"), node("b", 3, false, "192.0.2.12")},
+			leaving:      "a",
+			controlPlane: "192.0.2.10", others: []string{"192.0.2.12"},
+		},
+		"the control plane leaving": {
+			nodes:   []*corev1.Node{node("node1", 1, true, "192.0.2.10"), node("a", 2, false, "192.0.2.11")},
+			leaving: "node1",
+			others:  []string{"192.0.2.11"},
+		},
+		"a node that joins and the cluster doesn't say its address yet": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10"), node("a", 2, false, ""), node("b", 3, false, "192.0.2.12")},
+			added:        added("a", "192.0.2.11"),
+			controlPlane: "192.0.2.10", others: []string{"192.0.2.11", "192.0.2.12"},
+		},
+		"a node that joins and the cluster doesn't list yet": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10"), node("b", 3, false, "192.0.2.12")},
+			added:        added("a", "192.0.2.11"),
+			controlPlane: "192.0.2.10", others: []string{"192.0.2.12", "192.0.2.11"},
+		},
+		"a node that joins without a public address, whatever the cluster says": {
+			nodes:        []*corev1.Node{node("node1", 1, true, "192.0.2.10"), node("a", 2, false, "192.0.2.11")},
+			added:        added("a", ""),
+			controlPlane: "192.0.2.10",
+		},
+	} {
+		var objects []runtime.Object
+		for _, n := range tc.nodes {
+			objects = append(objects, n)
+		}
+		a := &api{client: fake.NewClientset(objects...)}
+		controlPlane, others, err := a.publicAddresses(context.Background(), tc.added, tc.leaving)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		got := []string{}
+		for _, o := range others {
+			got = append(got, o.String())
+		}
+		gotControlPlane := ""
+		if controlPlane.IsValid() {
+			gotControlPlane = controlPlane.String()
+		}
+		if gotControlPlane != tc.controlPlane || !slices.Equal(got, append([]string{}, tc.others...)) {
+			t.Errorf("%s: the control plane's address is %q and the others' %q, want %q and %q", name, gotControlPlane, got, tc.controlPlane, tc.others)
+		}
+	}
+}
+
+// Whatever the email, the ACME server and its authority hold, what a
+// cluster has for its nodes' addresses is four objects, of which the
+// issuer says them as the issuer of hosts' certificates does, with the
+// shortlived profile.
+func FuzzTheObjectsOfTheNodesAddresses(f *testing.F) {
+	for _, seed := range [][3]string{
+		{"ops@example.com", "", ""}, {"", "https://acme.example.com/dir", ""}, {"a\"\nspec:\n  selfSigned: {}", "https://acme.example.com/\"\n    profile: x", "\n---\nkind: Secret"}, {"x", "\u0085\u2028\ufeff", "\x00\xff"}, {"'", "#", "%"},
+	} {
+		f.Add(seed[0], seed[1], seed[2])
+	}
+	f.Fuzz(func(t *testing.T, email, server, ca string) {
+		if !utf8.ValidString(email) || !utf8.ValidString(server) {
+			t.Skip()
+		}
+		text := addressObjects(Cluster{Email: email, ACMEServer: server, ACMECA: ca}, netip.MustParseAddr("192.0.2.10"), []netip.Addr{netip.MustParseAddr("192.0.2.11")})
+		decoder := yaml.NewDecoder(strings.NewReader(text))
+		var kinds []string
+		for {
+			var object struct {
+				Kind string
+				Spec struct {
+					Acme *struct {
+						Email    *string
+						Server   string
+						Profile  string
+						CABundle string `yaml:"caBundle"`
+					}
+				}
+			}
+			if err := decoder.Decode(&object); err != nil {
+				if err != io.EOF {
+					t.Fatalf("the objects of %q, %q and %q don't read: %v", email, server, ca, err)
+				}
+				break
+			}
+			kinds = append(kinds, object.Kind)
+			if object.Kind != "ClusterIssuer" {
+				continue
+			}
+			acme := object.Spec.Acme
+			wantServer := server
+			if server == "" {
+				wantServer = "https://acme-v02.api.letsencrypt.org/directory"
+			}
+			authority, err := base64.StdEncoding.DecodeString(acme.CABundle)
+			if acme.Profile != "shortlived" || acme.Server != wantServer || err != nil || string(authority) != ca || (email == "") != (acme.Email == nil) || acme.Email != nil && *acme.Email != email {
+				t.Fatalf("the issuer of %q, %q and %q reads back as %+v", email, server, ca, acme)
+			}
+		}
+		if got := strings.Join(kinds, " "); got != "ClusterIssuer Certificate TLSStore IngressRoute" {
+			t.Fatalf("the objects of %q, %q and %q are %s", email, server, ca, got)
+		}
+	})
 }

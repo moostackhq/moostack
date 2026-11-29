@@ -1,6 +1,7 @@
 package k3s
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
@@ -224,6 +226,15 @@ spec:
   selfSigned: {}
 `, issuer)
 	}
+	return acmeIssuer(c, issuer, "")
+}
+
+// acmeIssuer is the ClusterIssuer called name that asks the ACME server
+// of the cluster c, or Let's Encrypt's, over HTTP-01 through Traefik,
+// for certificates of profile, or of the server's own choice without
+// one. Its ACME account, which has c's email or none, is kept in the
+// Secret called name-acme-account.
+func acmeIssuer(c Cluster, name, profile string) string {
 	server, authority, email := letsEncrypt, "", ""
 	if c.ACMEServer != "" {
 		server = strconv.Quote(c.ACMEServer)
@@ -234,6 +245,9 @@ spec:
 	if c.Email != "" {
 		email = fmt.Sprintf("    email: %q\n", c.Email)
 	}
+	if profile != "" {
+		profile = "    profile: " + profile + "\n"
+	}
 	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
@@ -241,32 +255,158 @@ metadata:
 spec:
   acme:
     server: %s
-%s%s    privateKeySecretRef:
-      name: moostack-acme-account
+%s%s%s    privateKeySecretRef:
+      name: %s-acme-account
     solvers:
       - http01:
           ingress:
             ingressClassName: traefik
-`, issuer, server, authority, email)
+`, name, server, authority, email, profile, name)
 }
 
-// writeIssuer writes the cluster's issuer on cp, its control plane: the
-// one of a cluster with a public address if added, which says that a
-// node being added has one, or if a node the cluster has does, the node
-// called leaving left out.
-func (b *Backend) writeIssuer(ctx context.Context, a *api, cp orchestrator.Host, added bool, leaving string) error {
-	public := added
-	if !public {
-		nodes, err := a.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return fmt.Errorf("listing the cluster's nodes: %w", err)
-		}
-		public = slices.ContainsFunc(nodes.Items, func(n corev1.Node) bool {
-			return n.Name != leaving && slices.ContainsFunc(n.Status.Addresses, func(a corev1.NodeAddress) bool { return a.Type == corev1.NodeExternalIP })
-		})
+// The certificate for the nodes' public addresses.
+const (
+	// addresses is the name of its issuer, of the Certificate and of the
+	// console's route on the addresses, and addressesSecret of the
+	// Secret it is kept in.
+	addresses       = "moostack-addresses"
+	addressesSecret = "moostack-addresses-tls"
+	// maxCertificateAddresses is the most addresses it names.
+	maxCertificateAddresses = 25
+)
+
+// addressObjects is what the cluster c has for its nodes' public
+// addresses: controlPlane, the control plane's, invalid if it has none,
+// and others, the other nodes', in the order they joined. It is an
+// issuer of certificates of the ACME server's shortlived profile, with
+// an ACME account of its own; one certificate that names the control
+// plane's address and then the others', maxCertificateAddresses at
+// most; Traefik's default certificate, which is that one; and the
+// console's route on others. An address that public doesn't take is
+// left out, and it is empty for a cluster without a public address.
+func addressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) string {
+	others = slices.DeleteFunc(slices.Clone(others), func(a netip.Addr) bool { return !public(a) })
+	named := others
+	if public(controlPlane) {
+		named = append([]netip.Addr{controlPlane}, others...)
 	}
-	if err := write(ctx, cp, autoDeployFile("issuer"), issuerManifest(b.cluster, public)); err != nil {
+	if len(named) == 0 {
+		return ""
+	}
+	named = named[:min(len(named), maxCertificateAddresses)]
+	var b strings.Builder
+	b.WriteString(acmeIssuer(c, addresses, "shortlived"))
+	fmt.Fprintf(&b, `---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  secretName: %[3]s
+  issuerRef:
+    kind: ClusterIssuer
+    name: %[1]s
+  ipAddresses:
+`, addresses, consoleNamespace, addressesSecret)
+	for _, a := range named {
+		fmt.Fprintf(&b, "    - %q\n", a.String())
+	}
+	fmt.Fprintf(&b, `---
+apiVersion: traefik.io/v1alpha1
+kind: TLSStore
+metadata:
+  name: default
+  namespace: %s
+spec:
+  defaultCertificate:
+    secretName: %s
+`, consoleNamespace, addressesSecret)
+	if len(others) > 0 {
+		var hosts []string
+		for _, a := range others {
+			hosts = append(hosts, "Host(`"+a.String()+"`)")
+		}
+		fmt.Fprintf(&b, `---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  entryPoints: [websecure]
+  routes:
+    - match: (%[3]s) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
+      kind: Rule
+      services:
+        - name: %[4]s
+          port: http
+  tls: {}
+`, addresses, consoleNamespace, strings.Join(hosts, " || "), consoleName)
+	}
+	return b.String()
+}
+
+// publicAddresses are the public IPv4 addresses of the cluster's nodes,
+// as public has them, each once: the control plane's, invalid if it has none, and the other
+// nodes' in the order they joined, those that joined in one second in
+// the order of their names. The node called leaving is left out; added, if it
+// has a name, is a node that joins, with its public address as given
+// whatever the cluster says of it.
+func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving string) (controlPlane netip.Addr, others []netip.Addr, err error) {
+	nodes, err := a.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return netip.Addr{}, nil, fmt.Errorf("listing the cluster's nodes: %w", err)
+	}
+	slices.SortStableFunc(nodes.Items, func(x, y corev1.Node) int {
+		return cmp.Or(x.CreationTimestamp.Compare(y.CreationTimestamp.Time), strings.Compare(x.Name, y.Name))
+	})
+	joined := false
+	for _, n := range nodes.Items {
+		if n.Name == leaving {
+			continue
+		}
+		var address netip.Addr
+		for _, said := range n.Status.Addresses {
+			if said.Type == corev1.NodeExternalIP {
+				if parsed, err := netip.ParseAddr(said.Address); err == nil && public(parsed) {
+					address = parsed
+					break
+				}
+			}
+		}
+		if added.Name != "" && n.Name == added.Name {
+			address, joined = added.PublicAddress, true
+		}
+		switch isControlPlane := n.Labels["node-role.kubernetes.io/control-plane"] == "true"; {
+		case !public(address) || address == controlPlane || slices.Contains(others, address):
+		case isControlPlane && !controlPlane.IsValid():
+			controlPlane = address
+		default:
+			others = append(others, address)
+		}
+	}
+	if added.Name != "" && !joined && added.Name != leaving && public(added.PublicAddress) && added.PublicAddress != controlPlane && !slices.Contains(others, added.PublicAddress) {
+		others = append(others, added.PublicAddress)
+	}
+	return controlPlane, others, nil
+}
+
+// writeCertificates writes, on cp, the cluster's control plane, the
+// issuer of hosts' certificates, as issuerManifest has it for whether a
+// node has a public address, and what the cluster has for its nodes'
+// public addresses, as addressObjects has it. The nodes are those
+// publicAddresses gives for added and leaving.
+func (b *Backend) writeCertificates(ctx context.Context, a *api, cp orchestrator.Host, added model.Node, leaving string) error {
+	controlPlane, others, err := a.publicAddresses(ctx, added, leaving)
+	if err != nil {
+		return err
+	}
+	if err := write(ctx, cp, autoDeployFile("issuer"), issuerManifest(b.cluster, controlPlane.IsValid() || len(others) > 0)); err != nil {
 		return fmt.Errorf("writing the issuer: %w", err)
+	}
+	if err := write(ctx, cp, autoDeployFile("addresses"), addressObjects(b.cluster, controlPlane, others)); err != nil {
+		return fmt.Errorf("writing the certificate of the nodes' addresses: %w", err)
 	}
 	return nil
 }
@@ -284,7 +424,6 @@ const (
 	// named consoleName. No app can have its name.
 	consoleNamespace = "kube-system"
 	consoleName      = "moostack-console"
-	// consoleContainer is the name of the console's container.
 	consoleContainer = "console"
 	// consoleAppliedTimeout is how long k3s gets to apply the console's
 	// objects.

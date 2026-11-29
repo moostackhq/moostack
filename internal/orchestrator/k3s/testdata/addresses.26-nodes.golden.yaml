@@ -1,0 +1,75 @@
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: moostack-addresses
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    profile: shortlived
+    privateKeySecretRef:
+      name: moostack-addresses-acme-account
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: traefik
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: moostack-addresses
+  namespace: kube-system
+spec:
+  secretName: moostack-addresses-tls
+  issuerRef:
+    kind: ClusterIssuer
+    name: moostack-addresses
+  ipAddresses:
+    - "192.0.2.10"
+    - "192.0.2.11"
+    - "192.0.2.12"
+    - "192.0.2.13"
+    - "192.0.2.14"
+    - "192.0.2.15"
+    - "192.0.2.16"
+    - "192.0.2.17"
+    - "192.0.2.18"
+    - "192.0.2.19"
+    - "192.0.2.20"
+    - "192.0.2.21"
+    - "192.0.2.22"
+    - "192.0.2.23"
+    - "192.0.2.24"
+    - "192.0.2.25"
+    - "192.0.2.26"
+    - "192.0.2.27"
+    - "192.0.2.28"
+    - "192.0.2.29"
+    - "192.0.2.30"
+    - "192.0.2.31"
+    - "192.0.2.32"
+    - "192.0.2.33"
+    - "192.0.2.34"
+---
+apiVersion: traefik.io/v1alpha1
+kind: TLSStore
+metadata:
+  name: default
+  namespace: kube-system
+spec:
+  defaultCertificate:
+    secretName: moostack-addresses-tls
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: moostack-addresses
+  namespace: kube-system
+spec:
+  entryPoints: [websecure]
+  routes:
+    - match: (Host(`192.0.2.11`) || Host(`192.0.2.12`) || Host(`192.0.2.13`) || Host(`192.0.2.14`) || Host(`192.0.2.15`) || Host(`192.0.2.16`) || Host(`192.0.2.17`) || Host(`192.0.2.18`) || Host(`192.0.2.19`) || Host(`192.0.2.20`) || Host(`192.0.2.21`) || Host(`192.0.2.22`) || Host(`192.0.2.23`) || Host(`192.0.2.24`) || Host(`192.0.2.25`) || Host(`192.0.2.26`) || Host(`192.0.2.27`) || Host(`192.0.2.28`) || Host(`192.0.2.29`) || Host(`192.0.2.30`) || Host(`192.0.2.31`) || Host(`192.0.2.32`) || Host(`192.0.2.33`) || Host(`192.0.2.34`) || Host(`192.0.2.35`)) && (Path(`/console`) || PathPrefix(`/console/`))
+      kind: Rule
+      services:
+        - name: moostack-console
+          port: http
+  tls: {}

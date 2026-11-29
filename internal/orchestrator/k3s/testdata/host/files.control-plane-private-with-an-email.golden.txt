@@ -27,6 +27,8 @@ kubeReserved:
 systemReserved:
     memory: 200Mi
 
+==> /var/lib/rancher/k3s/server/manifests/moostack-addresses.yaml <==
+
 ==> /var/lib/rancher/k3s/server/manifests/moostack-cert-manager.yaml <==
 apiVersion: helm.cattle.io/v1
 kind: HelmChart

@@ -67,3 +67,7 @@ func Scripts(version string, controlPlane netip.Addr) (map[string]string, error)
 func ConsoleObjects(image string, addresses []netip.Addr) string {
 	return consoleObjects(image, addresses)
 }
+
+func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) string {
+	return addressObjects(c, controlPlane, others)
+}

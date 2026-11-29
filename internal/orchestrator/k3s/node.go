@@ -231,6 +231,13 @@ func (f facts) privateAddress(override netip.Addr) (address, error) {
 // networks such as Tailscale's also use.
 var shared = netip.MustParsePrefix("100.64.0.0/10")
 
+// public reports whether a is a public IPv4 address: one that is
+// neither private nor shared, and no loopback, link-local, multicast or
+// unspecified address.
+func public(a netip.Addr) bool {
+	return a.Is4() && a.IsGlobalUnicast() && !a.IsPrivate() && !shared.Contains(a)
+}
+
 // publicAddress is the host's public IPv4 address: the first on a
 // default route's interface, or else the first, of its addresses that
 // are neither private nor shared nor on a container interface. It is
@@ -238,7 +245,7 @@ var shared = netip.MustParsePrefix("100.64.0.0/10")
 func (f facts) publicAddress() netip.Addr {
 	var first netip.Addr
 	for _, a := range f.addresses {
-		if !a.addr.Is4() || !a.addr.IsGlobalUnicast() || a.addr.IsPrivate() || shared.Contains(a.addr) ||
+		if !public(a.addr) ||
 			slices.ContainsFunc(skipped, func(p string) bool { return strings.HasPrefix(a.iface, p) }) {
 			continue
 		}
@@ -271,9 +278,7 @@ func memorySettings(memMiB int, r role) (gogc, gomemlimit string) {
 
 // Paths on a node.
 const (
-	// configFile is k3s's config file.
-	configFile = "/etc/rancher/k3s/config.yaml"
-	// registriesFile is k3s's registry config.
+	configFile     = "/etc/rancher/k3s/config.yaml"
 	registriesFile = "/etc/rancher/k3s/registries.yaml"
 	// agentTokenFile holds, on the control plane, the token that nodes
 	// join it with, which can't join a server.
@@ -443,7 +448,7 @@ func uninstallScript(r role) string {
 	files := []string{configFile, registriesFile, dropIn(r), kubeletDropIn}
 	dirs := []string{"/etc/rancher/k3s", "/etc/rancher", "/etc/systemd/system/" + r.service + ".service.d"}
 	if r.controlPlane {
-		files = append(files, autoDeployFile("traefik-config"), autoDeployFile("cert-manager"), autoDeployFile("issuer"))
+		files = append(files, autoDeployFile("traefik-config"), autoDeployFile("cert-manager"), autoDeployFile("issuer"), autoDeployFile("addresses"))
 		dirs = append(dirs, stdpath.Dir(autoDeployFile("issuer")), "/var/lib/rancher/k3s/server")
 	}
 	for dir := stdpath.Dir(kubeletDropIn); dir != "/var/lib"; dir = stdpath.Dir(dir) {
@@ -485,7 +490,8 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 		files = append(files,
 			file{autoDeployFile("traefik-config"), traefikConfig},
 			file{autoDeployFile("cert-manager"), certManager()},
-			file{autoDeployFile("issuer"), issuerManifest(c, n.PublicAddress.IsValid())},
+			file{autoDeployFile("issuer"), issuerManifest(c, public(n.PublicAddress))},
+			file{autoDeployFile("addresses"), addressObjects(c, n.PublicAddress, nil)},
 		)
 	}
 	return files
@@ -656,20 +662,23 @@ const (
 
 // AddNode refuses a name a node can't have. It writes k3s's config, its registry config, its memory settings
 // and the kubelet's on host, and on a control plane Traefik's config,
-// cert-manager and the issuer, then installs k3s. A control plane has a
+// cert-manager, the issuer and what the cluster has for its nodes'
+// public addresses, then installs k3s. A control plane has a
 // new token for nodes to join with, starts with its install, and is
 // from then on the host the backend reaches the cluster through. Another
 // node joins with the control plane's token and is started after its
-// install, and once it is Ready the issuer is written again on the
-// control plane, as writeIssuer does. It refuses a node that joins
+// install, and once it is Ready the issuer and what the cluster has for
+// its nodes' public addresses are written again on the control plane,
+// as writeCertificates does. It refuses a node that joins
 // under the name of a node the cluster has. It tells Starting once a control plane has downloaded
 // k3s, or at the latest once its install has ended well, and for
 // another node before it starts it. It returns once the node is
-// Ready at its private address, for which it waits readyTimeout. If it
+// Ready at its private address, and the cluster says its public address
+// if it has one, for which it waits readyTimeout. If it
 // fails after it wrote to host, it tells Uninstalling, uninstalls from
-// host, deletes from the cluster a node that joined, and writes the
-// issuer of the cluster without the node if it had written it, though
-// ctx has ended; what of that fails is in its error.
+// host, deletes from the cluster a node that joined, and writes what
+// writeCertificates does for the cluster without the node if it had
+// written it, though ctx has ended; what of that fails is in its error.
 func (b *Backend) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, step func(orchestrator.Step)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -717,7 +726,7 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	wrote := false
 	if err == nil && !n.ControlPlane {
 		wrote = true
-		err = b.writeIssuer(ctx, a, cp, n.PublicAddress.IsValid(), "")
+		err = b.writeCertificates(ctx, a, cp, n, "")
 	}
 	if err != nil {
 		if ctx.Err() == nil {
@@ -735,7 +744,7 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 			}
 		}
 		if wrote {
-			if uerr := b.writeIssuer(undo, a, cp, false, n.Name); uerr != nil {
+			if uerr := b.writeCertificates(undo, a, cp, model.Node{}, n.Name); uerr != nil {
 				err = errors.Join(err, leftError{uerr})
 			}
 		}
@@ -813,8 +822,9 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 }
 
 // waitReady waits until the cluster has the node n, Ready, with its
-// private address. When the time is up, its error lists the cluster's
-// nodes and pods and its last events.
+// private address, and with its public address if it has one. When the
+// time is up, its error lists the cluster's nodes, each with the
+// addresses the cluster says of it, its pods and its last events.
 func (a *api) waitReady(ctx context.Context, n model.Node) error {
 	var last error
 	err := poll(ctx, readyTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
@@ -824,13 +834,16 @@ func (a *api) waitReady(ctx context.Context, n model.Node) error {
 			return false, nil
 		}
 		last = nil
-		return nodeReady(node) && internalIP(node) == n.PrivateAddress.String(), nil
+		return nodeReady(node) && internalIP(node) == n.PrivateAddress.String() && (!public(n.PublicAddress) || externalIP(node) == n.PublicAddress.String()), nil
 	})
 	if !errors.Is(err, errNotInTime) {
 		return err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s isn't Ready at %s after %s", n.Name, n.PrivateAddress, readyTimeout)
+	if public(n.PublicAddress) {
+		fmt.Fprintf(&b, ", with the public address %s", n.PublicAddress)
+	}
 	if last != nil {
 		fmt.Fprintf(&b, ": %v", last)
 	}
@@ -842,7 +855,11 @@ func (a *api) waitReady(ctx context.Context, n model.Node) error {
 			if nodeReady(&node) {
 				ready = "ready"
 			}
-			fmt.Fprintf(&b, "\nnode %s at %s: %s", node.Name, internalIP(&node), ready)
+			at := internalIP(&node)
+			if public := externalIP(&node); public != "" {
+				at += " and " + public
+			}
+			fmt.Fprintf(&b, "\nnode %s at %s: %s", node.Name, at, ready)
 		}
 	}
 	return fmt.Errorf("%s\n%s", b.String(), a.diagnostics(ctx, metav1.NamespaceAll))
@@ -855,6 +872,15 @@ func nodeReady(n *corev1.Node) bool {
 		}
 	}
 	return false
+}
+
+func externalIP(n *corev1.Node) string {
+	for _, a := range n.Status.Addresses {
+		if a.Type == corev1.NodeExternalIP {
+			return a.Address
+		}
+	}
+	return ""
 }
 
 func internalIP(n *corev1.Node) string {
@@ -871,8 +897,9 @@ func internalIP(n *corev1.Node) string {
 // unreachable, it refuses one that holds volumes, unless o says to lose
 // them, and drains it: it keeps new pods off it and evicts its pods, as
 // evictAll does. If host isn't nil, it uninstalls k3s from it as
-// from a node that joined. It then writes the issuer again on the
-// control plane, as writeIssuer does of the cluster without the node.
+// from a node that joined. It then writes the issuer and what the
+// cluster has for its nodes' public addresses again on the control
+// plane, as writeCertificates does of the cluster without the node.
 // If the cluster has the node, it deletes it and returns once it is
 // gone. It tells each of the three steps as it starts it.
 func (b *Backend) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, step func(orchestrator.Step)) error {
@@ -914,7 +941,7 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 		}
 	}
 	if cp, _ := b.controlPlane(); cp != nil {
-		if err := b.writeIssuer(ctx, a, cp, false, name); err != nil {
+		if err := b.writeCertificates(ctx, a, cp, model.Node{}, name); err != nil {
 			return err
 		}
 	}
