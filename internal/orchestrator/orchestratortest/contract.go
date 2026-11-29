@@ -553,4 +553,43 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("ConsoleToken: %q, %v, want a token", token, err)
 		}
 	})
+
+	t.Run("the console is served at a host and no longer, and goes on running", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		image := "example.test/" + unique("console") + ":1"
+		if err := o.RunConsole(within(t), image, nil); err != nil {
+			t.Fatalf("RunConsole: %v", err)
+		}
+		runs := func() bool {
+			all, err := o.Running(within(t))
+			if err != nil {
+				t.Fatalf("Running: %v", err)
+			}
+			return slices.ContainsFunc(all, func(r model.Running) bool { return r.App == "" && r.Image == image })
+		}
+		host := "console." + unique("c") + ".example.test"
+		for _, at := range []string{host, host, "", ""} {
+			if err := o.ServeConsoleAt(within(t), at); err != nil {
+				t.Errorf("ServeConsoleAt(%q): %v", at, err)
+			}
+			if !runs() {
+				t.Errorf("after ServeConsoleAt(%q) the console from %s doesn't run", at, image)
+			}
+		}
+	})
+
+	t.Run("the console isn't served at what is no host name, nor on an ended context", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		for _, host := range []string{"Console.example.test", "console.example.test`) || PathPrefix(`/", "console.example.test\n---", "console..example.test", "https://console.example.test", strings.Repeat("a", 64) + ".example.test"} {
+			if err := o.ServeConsoleAt(within(t), host); err == nil {
+				t.Errorf("ServeConsoleAt(%q): no error", host)
+			}
+		}
+		ended, cancel := context.WithCancelCause(context.Background())
+		cause := errors.New("the operator interrupted")
+		cancel(cause)
+		if err := o.ServeConsoleAt(ended, "console.example.test"); !errors.Is(err, cause) {
+			t.Errorf("ServeConsoleAt on an ended context: %v, want its cause", err)
+		}
+	})
 }

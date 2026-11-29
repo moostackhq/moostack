@@ -60,6 +60,12 @@ func clusterCommand(env Env) *cli.Command {
 				Action: func(ctx context.Context, cmd *cli.Command) error { return nodeRemove(ctx, env, cmd) },
 			},
 			{
+				Name:      "domain",
+				Usage:     "give the cluster its domain, at which its console is served as console.<domain>, or print the domain",
+				ArgsUsage: "[domain]",
+				Action:    func(ctx context.Context, cmd *cli.Command) error { return clusterDomain(ctx, env, cmd) },
+			},
+			{
 				Name:   "list",
 				Usage:  "list the clusters, with the default marked",
 				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterList(env, cmd) },

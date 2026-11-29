@@ -84,6 +84,7 @@ spec:
   valuesContent: |-
     crds:
       enabled: true
+    enableCertificateOwnerRef: true
 
 ==> /var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml <==
 apiVersion: cert-manager.io/v1

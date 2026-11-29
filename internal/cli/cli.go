@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -54,6 +55,10 @@ type Env struct {
 	Go string
 	// Browser opens url in the operator's browser.
 	Browser func(url string) error
+	// Lookup gives the addresses host resolves to, and a *net.DNSError
+	// whose IsNotFound is set if it resolves to none. Nil means the
+	// machine's resolver.
+	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 	// Root is the directory of cluster directories; clusterdir.Root if
 	// empty.
 	Root string

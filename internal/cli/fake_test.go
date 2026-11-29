@@ -112,6 +112,45 @@ type fakeCluster struct {
 	servicesDown, servicesComeUp bool
 	// commitUnread makes the read of the applied commit fail.
 	commitUnread bool
+	// dns are the addresses that host names resolve to, lookups the names
+	// looked up, and lookupFails, if set, the failure of every lookup.
+	dns         map[string][]netip.Addr
+	lookups     []string
+	lookupFails error
+	// lookupEmpty makes every lookup give no address and no error, and
+	// onLookup, if set, runs at each lookup.
+	lookupEmpty bool
+	onLookup    func()
+	// hostUncertified makes the ingress serve the certificate of its
+	// addresses at the console's host, hostCertificateEnded one for the
+	// host that ended a day ago, and hostCertificateEarly one that
+	// starts in a day.
+	hostUncertified, hostCertificateEnded, hostCertificateEarly bool
+	// refuses are the addresses, as "192.0.2.10:443", that refuse a
+	// connection to the ingress, and silent those that neither take nor
+	// refuse one.
+	refuses, silent map[string]bool
+}
+
+// lookup is Env.Lookup: the addresses dns has for host, or that there is
+// no such host.
+func (c *fakeCluster) lookup(_ context.Context, host string) ([]netip.Addr, error) {
+	if c.onLookup != nil {
+		c.onLookup()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lookups = append(c.lookups, host)
+	if c.lookupFails != nil {
+		return nil, c.lookupFails
+	}
+	if c.lookupEmpty {
+		return nil, nil
+	}
+	if len(c.dns[host]) == 0 {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	return c.dns[host], nil
 }
 
 // fakeOrchestrator is the cluster's orchestrator: a fake one that notes
@@ -277,7 +316,8 @@ func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, 
 }
 
 // uninstalled makes the fake host no node, and takes the cluster's
-// nodes if the host was the control plane.
+// nodes and the host its console is served at if the host was the
+// control plane.
 func (o *fakeOrchestrator) uninstalled(host orchestrator.Host) error {
 	h := hostOf(host)
 	if o.onUninstall != nil {
@@ -287,10 +327,16 @@ func (o *fakeOrchestrator) uninstalled(host orchestrator.Host) error {
 	}
 	o.c.mu.Lock()
 	defer o.c.mu.Unlock()
+	wasControlPlane := h.server
 	if h.server {
 		o.c.nodes = map[string]fakeClusterNode{}
 	}
 	h.k3s, h.server = false, false
+	if wasControlPlane {
+		o.c.mu.Unlock()
+		o.Fake.ServeConsoleAt(context.Background(), "")
+		o.c.mu.Lock()
+	}
 	return nil
 }
 
@@ -379,6 +425,11 @@ func (o *fakeOrchestrator) ConsoleToken(ctx context.Context) (string, error) {
 	token := strings.Repeat("A", 25) + string(rune('A'+len(o.c.tokens)))
 	o.c.tokens = append(o.c.tokens, token)
 	return token, nil
+}
+
+func (o *fakeOrchestrator) ServeConsoleAt(ctx context.Context, host string) error {
+	o.called("ServeConsoleAt %s", host)
+	return o.Fake.ServeConsoleAt(ctx, host)
 }
 
 // stopConsole makes the cluster run no console.
@@ -585,7 +636,7 @@ func imageArchive(t testing.TB) ([]byte, string) {
 // newFakeCluster is a cluster with no hosts, a registry, and a release
 // that holds the console's image for amd64 and arm64.
 func newFakeCluster(t testing.TB) *fakeCluster {
-	c := &fakeCluster{t: t, hosts: map[string]*fakeNode{}, nodes: map[string]fakeClusterNode{}, apps: map[string]map[string]bool{}}
+	c := &fakeCluster{t: t, hosts: map[string]*fakeNode{}, nodes: map[string]fakeClusterNode{}, apps: map[string]map[string]bool{}, dns: map[string][]netip.Addr{}, refuses: map[string]bool{}, silent: map[string]bool{}}
 	c.orch = &fakeOrchestrator{Fake: &orchestratortest.Fake{Volumes: map[string][]string{}}, c: c, deployed: map[string]model.App{}, added: map[string]model.Node{}, removals: map[string]orchestrator.RemoveOptions{}}
 	registry := httptest.NewServer(ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0))))
 	t.Cleanup(registry.Close)
@@ -703,6 +754,19 @@ func (f *fakeConn) Upload(ctx context.Context, file string, r io.Reader, _ fs.Fi
 
 func (f *fakeConn) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 	if _, port, _ := net.SplitHostPort(addr); port == "443" {
+		f.c.mu.Lock()
+		refuses, silent := f.c.refuses[addr], f.c.silent[addr]
+		if refuses || silent {
+			f.c.ingressDials = append(f.c.ingressDials, addr)
+		}
+		f.c.mu.Unlock()
+		switch {
+		case refuses:
+			return nil, fmt.Errorf("forwarding to %s: ssh: rejected: connect failed (Connection refused)", addr)
+		case silent:
+			<-ctx.Done()
+			return nil, fmt.Errorf("forwarding to %s: %w", addr, ctx.Err())
+		}
 		return f.c.ingress(addr), nil
 	}
 	if f.c.registry == "" {
@@ -790,13 +854,16 @@ func goArchOf(uname string) string {
 
 // fakeEnvFor is an Env that reaches the hosts of c, in home.
 func fakeEnvFor(c *fakeCluster, home string, out *bytes.Buffer) Env {
-	return Env{Home: home, LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, Orchestrator: c.orchestrator}
+	return Env{Home: home, LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, Orchestrator: c.orchestrator, Lookup: c.lookup}
 }
 
 // ingress is a connection to the cluster's ingress at addr, which
-// answers one request over TLS: the console's login page with 200 once
+// answers one request over TLS: the console's login page, asked for at
+// an address or at the host the console is served at, with 200 once
 // consolePageAfter requests for it were answered 404, and anything else
-// with 404.
+// with 404. To a client that names the console's host it serves a
+// certificate that names it, unless hostUncertified, and to any other
+// the certificate of its addresses.
 func (c *fakeCluster) ingress(addr string) net.Conn {
 	client, server := net.Pipe()
 	c.mu.Lock()
@@ -805,15 +872,33 @@ func (c *fakeCluster) ingress(addr string) net.Conn {
 	go func() {
 		defer server.Close()
 		server.SetDeadline(time.Now().Add(time.Minute))
-		conn := tls.Server(server, &tls.Config{Certificates: []tls.Certificate{ingressCert()}})
+		conn := tls.Server(server, &tls.Config{GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			c.mu.Lock()
+			uncertified, ended, early := c.hostUncertified, c.hostCertificateEnded, c.hostCertificateEarly
+			c.mu.Unlock()
+			cert := ingressCert()
+			if host := c.orch.Fake.ConsoleHost(); host != "" && hello.ServerName == host && !uncertified {
+				until := time.Now().Add(24 * time.Hour)
+				switch {
+				case ended:
+					until = time.Now().Add(-24 * time.Hour)
+				case early:
+					until = time.Now().Add(72 * time.Hour)
+				}
+				cert = certificateUntil(until, host)
+			}
+			return &cert, nil
+		}})
 		req, err := http.ReadRequest(bufio.NewReader(conn))
 		if err != nil {
 			return
 		}
 		status := http.StatusNotFound
+		_, atAddress := netip.ParseAddr(strings.Trim(req.Host, "[]"))
+		served := atAddress == nil || req.Host == c.orch.Fake.ConsoleHost()
 		c.mu.Lock()
 		stalls := false
-		if c.consoleRuns != "" && req.URL.Path == "/console/login" {
+		if c.consoleRuns != "" && served && req.URL.Path == "/console/login" {
 			c.pageProbes++
 			if c.pageProbes > c.consolePageAfter {
 				status, stalls = http.StatusOK, c.consolePageStalls
@@ -829,20 +914,24 @@ func (c *fakeCluster) ingress(addr string) net.Conn {
 	return client
 }
 
-// ingressCert is a certificate signed by itself, as the ingress's
-// default one is.
-var ingressCert = sync.OnceValue(func() tls.Certificate {
+// ingressCert is a certificate signed by itself that names no host, as
+// the ingress's default one is.
+var ingressCert = sync.OnceValue(func() tls.Certificate { return certificateUntil(time.Now().Add(24 * time.Hour)) })
+
+// certificateUntil is a certificate signed by itself that names hosts
+// and ends at until, two days after it starts.
+func certificateUntil(until time.Time, hosts ...string) tls.Certificate {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		panic(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour)}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: until.Add(-48 * time.Hour), NotAfter: until, DNSNames: hosts}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		panic(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-})
+}
 
 // hasApp makes the cluster of c have an app.
 func hasApp(t testing.TB, c *fakeCluster) {

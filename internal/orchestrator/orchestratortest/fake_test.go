@@ -81,6 +81,9 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		"Nodes":        func(f *orchestratortest.Fake) error { _, err := f.Nodes(ctx); return err },
 		"RunConsole":   func(f *orchestratortest.Fake) error { return f.RunConsole(ctx, "example.test/console:2", nil) },
 		"ConsoleToken": func(f *orchestratortest.Fake) error { _, err := f.ConsoleToken(ctx); return err },
+		"ServeConsoleAt": func(f *orchestratortest.Fake) error {
+			return f.ServeConsoleAt(ctx, "console.example.test")
+		},
 	}
 }
 
@@ -100,7 +103,8 @@ func cluster(t *testing.T) *orchestratortest.Fake {
 	return f
 }
 
-// state is what the fake's Apps, Running and Nodes return.
+// state is what the fake's Apps, Running and Nodes return, and the host
+// its console is served at.
 func state(t *testing.T, f *orchestratortest.Fake) string {
 	t.Helper()
 	ctx := context.Background()
@@ -110,7 +114,7 @@ func state(t *testing.T, f *orchestratortest.Fake) string {
 	if err := errors.Join(err1, err2, err3); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("%+v %+v %+v", apps, running, nodes)
+	return fmt.Sprintf("%+v %+v %+v %s", apps, running, nodes, f.ConsoleHost())
 }
 
 func TestAnyMethodOfTheFakeCanBeMadeToFail(t *testing.T) {
@@ -770,5 +774,32 @@ func TestANodeOperationOfTheFakeWhoseContextEndsAtAnyStepFailsAndChangesNothing(
 		if nodes, _ := f.Nodes(context.Background()); len(nodes) != 1 {
 			t.Errorf("the cluster has %d nodes after a removal cut off at step %v, want the node kept", len(nodes), at)
 		}
+	}
+}
+
+func TestTheFakeServesTheConsoleAtTheLastHostTakenAndKeepsItThroughACallThatFails(t *testing.T) {
+	ctx := context.Background()
+	f := cluster(t)
+	for _, host := range []string{"console.c1.example.test", "console.c2.example.test"} {
+		if err := f.ServeConsoleAt(ctx, host); err != nil || f.ConsoleHost() != host {
+			t.Fatalf("ServeConsoleAt(%q): %v, and the console is served at %q", host, err, f.ConsoleHost())
+		}
+	}
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	f.Fail("ServeConsoleAt", errors.New("broken"))
+	failed := f.ServeConsoleAt(ctx, "")
+	f.Fail("ServeConsoleAt", nil)
+	for name, err := range map[string]error{
+		"a call made to fail":        failed,
+		"a call on an ended context": f.ServeConsoleAt(ended, ""),
+		"a host that is none":        f.ServeConsoleAt(ctx, "Console.example.test"),
+	} {
+		if err == nil || f.ConsoleHost() != "console.c2.example.test" {
+			t.Errorf("%s: %v, and the console is served at %q, want an error and the host kept", name, err, f.ConsoleHost())
+		}
+	}
+	if err := f.ServeConsoleAt(ctx, ""); err != nil || f.ConsoleHost() != "" {
+		t.Errorf("ServeConsoleAt without a host: %v, and the console is served at %q", err, f.ConsoleHost())
 	}
 }

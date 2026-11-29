@@ -847,6 +847,7 @@ func TestAnInterruptedAddOfAControlPlaneStillLeavesNothingOnTheHost(t *testing.T
 
 func TestACommandThatActsOnNodesReachesTheClusterThroughItsControlPlane(t *testing.T) {
 	c, home := fakeProd(t)
+	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	if c.orch.hosts != 0 {
 		t.Errorf("adding the first node built %d orchestrators through a control plane, of a cluster without one", c.orch.hosts)
@@ -855,6 +856,8 @@ func TestACommandThatActsOnNodesReachesTheClusterThroughItsControlPlane(t *testi
 		{"cluster", "node-add", "root@h2"},
 		{"cluster", "node-remove", "node2"},
 		{"console"},
+		{"cluster", "domain", "c1.example.com"},
+		{"cluster", "domain", "c1.example.com"},
 	} {
 		before := c.orch.hosts
 		mustRun(t, c, home, args...)

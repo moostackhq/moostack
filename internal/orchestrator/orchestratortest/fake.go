@@ -43,11 +43,12 @@ type Fake struct {
 	// first call.
 	Volumes map[string][]string
 
-	mu       sync.Mutex
-	apps     map[string]model.App
-	nodes    map[string]model.Node
-	console  string
-	failures map[string]error
+	mu          sync.Mutex
+	apps        map[string]model.App
+	nodes       map[string]model.Node
+	console     string
+	consoleHost string
+	failures    map[string]error
 }
 
 // Fail makes the method named method fail with err from now on, or
@@ -428,6 +429,27 @@ func (f *Fake) ConsoleToken(ctx context.Context) (string, error) {
 		return "", errors.New("the console isn't running")
 	}
 	return "fake-console-token", nil
+}
+
+func (f *Fake) ServeConsoleAt(ctx context.Context, host string) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "ServeConsoleAt"); err != nil {
+		return err
+	}
+	if host != "" {
+		if err := orchestrator.CheckHost(host); err != nil {
+			return err
+		}
+	}
+	f.consoleHost = host
+	return nil
+}
+
+// ConsoleHost is the host the console is served at, empty if none.
+func (f *Fake) ConsoleHost() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.consoleHost
 }
 
 func (f *Fake) Can() orchestrator.Capabilities {

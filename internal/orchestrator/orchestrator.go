@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"net/netip"
+	"regexp"
 	"strings"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -68,6 +69,13 @@ type Orchestrator interface {
 	// ready. ConsoleToken has it issue a login token.
 	RunConsole(ctx context.Context, image string, addresses []netip.Addr) error
 	ConsoleToken(ctx context.Context) (string, error)
+	// ServeConsoleAt has the console answer at host too, over HTTPS
+	// with a certificate of its own, under /console as at its
+	// addresses, the root of host redirecting there. The host it was
+	// served at before is no longer its. With no host it answers at its
+	// addresses alone. It refuses a host CheckHost does, and doesn't
+	// wait for the console to answer.
+	ServeConsoleAt(ctx context.Context, host string) error
 
 	Can() Capabilities
 }
@@ -142,6 +150,19 @@ type VolumesError struct {
 
 func (e *VolumesError) Error() string {
 	return fmt.Sprintf("%s holds the volumes %s, which go with it", e.Node, strings.Join(e.Volumes, ", "))
+}
+
+// hostName is a host name of labels of 1 to 63 lowercase letters,
+// digits and hyphens, none starting or ending with a hyphen.
+var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// CheckHost reports why host can't be a host that is served: it isn't a
+// host name of 253 characters at most.
+func CheckHost(host string) error {
+	if len(host) > 253 || !hostName.MatchString(host) {
+		return fmt.Errorf("%.300q isn't a host name", host)
+	}
+	return nil
 }
 
 // Host is a server a backend acts on, as root.

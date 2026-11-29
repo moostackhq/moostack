@@ -1,0 +1,45 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: moostack-console-host
+  namespace: kube-system
+spec:
+  secretName: moostack-console-host-tls
+  issuerRef:
+    kind: ClusterIssuer
+    name: moostack
+  dnsNames:
+    - "console.c1.example.com"
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: moostack-console-host
+  namespace: kube-system
+spec:
+  entryPoints: [websecure]
+  routes:
+    - match: Host(`console.c1.example.com`) && (Path(`/console`) || PathPrefix(`/console/`))
+      kind: Rule
+      services:
+        - name: moostack-console
+          port: http
+    - match: Host(`console.c1.example.com`) && Path(`/`)
+      kind: Rule
+      middlewares:
+        - name: moostack-console-host
+      services:
+        - name: moostack-console
+          port: http
+  tls:
+    secretName: moostack-console-host-tls
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: moostack-console-host
+  namespace: kube-system
+spec:
+  redirectRegex:
+    regex: ^https://([^/?#]+)/(\?.*)?$
+    replacement: https://${1}/console/

@@ -1,0 +1,34 @@
+$ mooctl cluster domain 
+Error: cluster prod has no cluster domain; set one with mooctl cluster domain <domain>
+$ mooctl cluster domain c1.example.com
+Giving prod the domain c1.example.com
+Looking up console.c1.example.com...
+Error: console.c1.example.com doesn't resolve; create the DNS records
+  *.c1.example.com  A  192.0.2.10
+and run again
+$ mooctl cluster domain c1.example.com
+Giving prod the domain c1.example.com
+Looking up console.c1.example.com...
+Adding the console's route at console.c1.example.com...
+Waiting for https://console.c1.example.com/console/login to answer...
+Cluster domain: c1.example.com
+$ mooctl cluster domain 
+c1.example.com
+$ mooctl cluster domain c1.example.com
+c1.example.com is the cluster domain of prod already
+$ mooctl cluster domain c2.example.com
+Error: the cluster domain of prod is c1.example.com; mooctl can't change a cluster's domain
+$ mooctl cluster domain --help
+NAME:
+   mooctl cluster domain - give the cluster its domain, at which its console is served as console.<domain>, or print the domain
+
+USAGE:
+   mooctl cluster domain [options] [domain]
+
+OPTIONS:
+   --help, -h  show help
+
+GLOBAL OPTIONS:
+   --cluster string, -c string  the cluster ref, name or prefix/name; without it, the cluster of the deploy.yaml in the current directory, or else the default cluster
+   --dir string, -C string      the cluster directory, instead of the one the cluster ref names [$MOOCTL_DIR]
+   --ssh-key string             the private key file to read the secret store with, instead of finding one in ~/.ssh

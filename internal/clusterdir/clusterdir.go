@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,6 +101,8 @@ type Cluster struct {
 	K3s string `yaml:"k3s"`
 	// Email is the ACME account's email; empty for an account without one.
 	Email string `yaml:"email,omitempty"`
+	// Domain is the cluster domain; empty for a cluster without one.
+	Domain string `yaml:"domain,omitempty"`
 	// ACMEServer is the directory URL of the ACME server that
 	// certificates are asked of; empty for Let's Encrypt's.
 	ACMEServer string `yaml:"acme_server,omitempty"`
@@ -117,6 +120,11 @@ func (c Cluster) checked() (Cluster, error) {
 	}
 	if c.K3s == "" {
 		return c, errors.New("no k3s version")
+	}
+	if c.Domain != "" {
+		if err := CheckDomain(c.Domain); err != nil {
+			return c, fmt.Errorf("domain: %w", err)
+		}
 	}
 	if c.ACMEServer == "" {
 		if c.ACMECA != "" {
@@ -136,6 +144,35 @@ func (c Cluster) checked() (Cluster, error) {
 	}
 	c.ACMECA = ca
 	return c, nil
+}
+
+// ConsoleHost is the host the console answers at on a cluster whose
+// cluster domain is domain.
+func ConsoleHost(domain string) string { return "console." + domain }
+
+// maxHostName is the most characters a host name may be.
+const maxHostName = 253
+
+// hostName is labels of 1 to 63 lowercase letters, digits and hyphens,
+// none starting or ending with a hyphen, with dots between them.
+var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// CheckDomain reports why domain can't be a cluster domain: it isn't a
+// host name, its last label is digits alone, or ConsoleHost of it is
+// longer than a host name may be. A domain over maxHostName is refused
+// without being repeated.
+func CheckDomain(domain string) error {
+	if len(domain) > maxHostName {
+		return fmt.Errorf("a domain of %d characters isn't a host name", len(domain))
+	}
+	last := domain[strings.LastIndex(domain, ".")+1:]
+	if !hostName.MatchString(domain) || strings.Trim(last, "0123456789") == "" {
+		return fmt.Errorf("%q isn't a host name", domain)
+	}
+	if len(ConsoleHost(domain)) > maxHostName {
+		return fmt.Errorf("%s leaves no room for console. in front of it", domain)
+	}
+	return nil
 }
 
 // maxACMEServer is the most bytes an ACME server's URL may be.
@@ -286,6 +323,21 @@ func Open(path string) (*Dir, error) {
 		return nil, fmt.Errorf("%s: %w", filepath.Join(path, FileName), err)
 	}
 	return &Dir{Path: path, Cluster: c}, nil
+}
+
+// SetDomain makes domain the cluster domain and writes the cluster file,
+// or refuses a domain that CheckDomain does.
+func (d *Dir) SetDomain(domain string) error {
+	if err := CheckDomain(domain); err != nil {
+		return err
+	}
+	c := d.Cluster
+	c.Domain = domain
+	if err := d.write(FileName, c); err != nil {
+		return err
+	}
+	d.Cluster = c
+	return nil
 }
 
 // Nodes are the cluster's nodes, the control plane first, then by name.

@@ -190,7 +190,8 @@ spec:
 // cert-manager, which issues the certificates of apps' ingresses.
 const certManagerVersion = "v1.21.3"
 
-// certManager is the HelmChart that installs cert-manager.
+// certManager is the HelmChart that installs cert-manager, which
+// removes a certificate's Secret with its Certificate.
 func certManager() string {
 	return fmt.Sprintf(`apiVersion: helm.cattle.io/v1
 kind: HelmChart
@@ -206,6 +207,7 @@ spec:
   valuesContent: |-
     crds:
       enabled: true
+    enableCertificateOwnerRef: true
 `, certManagerVersion)
 }
 
@@ -617,6 +619,96 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 	}
 	if err != nil {
 		return fmt.Errorf("the console isn't ready: %w", err)
+	}
+	return nil
+}
+
+// consoleHost is the name of the console's objects at a host, and
+// consoleHostSecret of the Secret the host's certificate is kept in.
+const (
+	consoleHost       = "moostack-console-host"
+	consoleHostSecret = "moostack-console-host-tls"
+)
+
+// consoleHostObjects is what the console has to answer at host: a
+// certificate that names host, from the issuer of hosts' certificates,
+// and its route at host, with that certificate, for /console and what
+// is under it, and for the root, which redirects to /console/. It is
+// empty without a host.
+func consoleHostObjects(host string) string {
+	if host == "" {
+		return ""
+	}
+	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  secretName: %[3]s
+  issuerRef:
+    kind: ClusterIssuer
+    name: %[4]s
+  dnsNames:
+    - %[5]q
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  entryPoints: [websecure]
+  routes:
+    - match: Host(`+"`%[5]s`"+`) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
+      kind: Rule
+      services:
+        - name: %[6]s
+          port: http
+    - match: Host(`+"`%[5]s`"+`) && Path(`+"`/`"+`)
+      kind: Rule
+      middlewares:
+        - name: %[1]s
+      services:
+        - name: %[6]s
+          port: http
+  tls:
+    secretName: %[3]s
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  redirectRegex:
+    regex: ^https://([^/?#]+)/(\?.*)?$
+    replacement: https://${1}/console/
+`, consoleHost, consoleNamespace, consoleHostSecret, issuer, host, consoleName)
+}
+
+// ServeConsoleAt writes the console's objects at host, or none without
+// a host, to the control plane's directory of manifests that k3s
+// applies itself, where k3s removes the objects a manifest no longer
+// holds.
+func (b *Backend) ServeConsoleAt(ctx context.Context, host string) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if host != "" {
+		if err := orchestrator.CheckHost(host); err != nil {
+			return err
+		}
+	}
+	cp, _ := b.controlPlane()
+	if cp == nil {
+		return errNoControlPlane
+	}
+	if err := write(ctx, cp, autoDeployFile("console-host"), consoleHostObjects(host)); err != nil {
+		if host == "" {
+			return causeIfEnded(ctx, fmt.Errorf("removing the console's objects at its host: %w", err))
+		}
+		return causeIfEnded(ctx, fmt.Errorf("writing the console's objects at %s: %w", host, err))
 	}
 	return nil
 }

@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -22,8 +23,11 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"gopkg.in/yaml.v3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
@@ -468,5 +472,207 @@ func TestABackendInsideTheClusterMakesNoHostANodeAndRunsNoConsole(t *testing.T) 
 	}
 	if len(h.commands()) != 0 {
 		t.Errorf("the host ran %q", h.commands())
+	}
+}
+
+const consoleHostManifest = "/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml"
+
+func TestTheConsolesObjectsAtAHost(t *testing.T) {
+	got := k3s.ConsoleHostObjects("console.c1.example.com")
+	golden(t, "console-host.golden.yaml", got)
+	if got := k3s.ConsoleHostObjects(""); got != "" {
+		t.Errorf("without a host the console has, beside its own objects:\n%s\nwant nothing", got)
+	}
+	if strings.Contains(k3s.ConsoleObjects("example.test/console@sha256:1111", []netip.Addr{netip.MustParseAddr("192.0.2.10")}), "console.c1.example.com") {
+		t.Error("the console's own objects name a host")
+	}
+}
+
+func TestServeConsoleAtWritesTheHostsObjectsWhereK3sAppliesThemAndNoneWithoutAHost(t *testing.T) {
+	cp := aHost(t, "10.0.0.2")
+	b := k3s.Through(cp, theCluster())
+	if err := b.ServeConsoleAt(within(t, time.Minute), "console.c1.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got := cp.files[consoleHostManifest]; got != k3s.ConsoleHostObjects("console.c1.example.com") || got == "" {
+		t.Errorf("%s holds\n%s\nwant the console's objects at console.c1.example.com", consoleHostManifest, got)
+	}
+	if err := b.ServeConsoleAt(within(t, time.Minute), "console.c2.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got := cp.files[consoleHostManifest]; strings.Contains(got, "c1.example.com") || got != k3s.ConsoleHostObjects("console.c2.example.com") {
+		t.Errorf("served at another host, %s holds\n%s", consoleHostManifest, got)
+	}
+	if err := b.ServeConsoleAt(within(t, time.Minute), ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, written := cp.files[consoleHostManifest]; got != "" || !written {
+		t.Errorf("without a host %s holds %q (written: %t), want an empty file", consoleHostManifest, got, written)
+	}
+}
+
+func TestServeConsoleAtRefusesWhatIsNoHostNameAndWritesNothing(t *testing.T) {
+	for _, host := range []string{
+		"Console.example.com", "console.example.com`) || PathPrefix(`/", "console.example.com\n---\nkind: Secret", "console.example.com\"", "console..example.com",
+		"-console.example.com", "console.example.com.", "*.example.com", "console.example.com/console", strings.Repeat("a", 64) + ".example.com", strings.Repeat("a.", 127) + "a",
+	} {
+		cp := aHost(t, "10.0.0.2")
+		err := k3s.Through(cp, theCluster()).ServeConsoleAt(within(t, time.Minute), host)
+		if err == nil || !strings.Contains(err.Error(), "isn't a host name") {
+			t.Errorf("ServeConsoleAt(%q): %v, want a refusal", host, err)
+		}
+		if len(cp.files) != 0 || cp.left() != "" {
+			t.Errorf("the refused host %q left %q on the control plane", host, cp.left())
+		}
+	}
+}
+
+func TestServeConsoleAtFailsWithoutAControlPlaneOnAnEndedContextAndWhenItCantWrite(t *testing.T) {
+	if err := k3s.Through(nil, theCluster()).ServeConsoleAt(within(t, time.Minute), "console.c1.example.com"); err == nil {
+		t.Error("ServeConsoleAt without a control plane: no error")
+	}
+	cp := aHost(t, "10.0.0.2")
+	ended, cancel := context.WithCancelCause(context.Background())
+	interrupted := errors.New("interrupted")
+	cancel(interrupted)
+	if err := k3s.Through(cp, theCluster()).ServeConsoleAt(ended, "console.c1.example.com"); !errors.Is(err, interrupted) || len(cp.files) != 0 {
+		t.Errorf("ServeConsoleAt on an ended context: %v, with %d files written; want its cause and none", err, len(cp.files))
+	}
+	cp.failAt = "write 1"
+	err := k3s.Through(cp, theCluster()).ServeConsoleAt(within(t, time.Minute), "console.c1.example.com")
+	if err == nil || !strings.HasPrefix(err.Error(), "writing the console's objects at console.c1.example.com: ") {
+		t.Errorf("ServeConsoleAt on a control plane that can't be written to: %v", err)
+	}
+	cp = aHost(t, "10.0.0.2")
+	cp.failAt = "write 1"
+	err = k3s.Through(cp, theCluster()).ServeConsoleAt(within(t, time.Minute), "")
+	if err == nil || !strings.HasPrefix(err.Error(), "removing the console's objects at its host: ") {
+		t.Errorf("ServeConsoleAt without a host on a control plane that can't be written to: %v", err)
+	}
+}
+
+// Whatever host the port takes, the console's objects at it are YAML
+// that names that host as the certificate's one name and in both of the
+// route's rules, and nothing else of the host's.
+func FuzzTheConsolesObjectsAtAHost(f *testing.F) {
+	for _, host := range []string{"console.c1.example.com", "a", "0", "null", "true", "1e3", "0x1f.0o7", "a--b.c", strings.Repeat("a", 63) + ".b"} {
+		f.Add(host)
+	}
+	f.Fuzz(func(t *testing.T, host string) {
+		if orchestrator.CheckHost(host) != nil {
+			return
+		}
+		text := k3s.ConsoleHostObjects(host)
+		kinds := map[string]map[string]any{}
+		documents := yaml.NewDecoder(strings.NewReader(text))
+		for {
+			var object map[string]any
+			if err := documents.Decode(&object); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatalf("the objects at %q aren't YAML: %v\n%s", host, err, text)
+			}
+			kind, _ := object["kind"].(string)
+			spec, _ := object["spec"].(map[string]any)
+			if kinds[kind] != nil || spec == nil {
+				t.Fatalf("the objects at %q hold a second %s, or one without a spec:\n%s", host, kind, text)
+			}
+			kinds[kind] = spec
+		}
+		if len(kinds) != 3 || kinds["Certificate"] == nil || kinds["IngressRoute"] == nil || kinds["Middleware"] == nil {
+			t.Fatalf("the objects at %q are of %d kinds, want a Certificate, an IngressRoute and a Middleware:\n%s", host, len(kinds), text)
+		}
+		if names, _ := kinds["Certificate"]["dnsNames"].([]any); len(names) != 1 || names[0] != host {
+			t.Fatalf("the certificate at %q names %v", host, kinds["Certificate"]["dnsNames"])
+		}
+		routes, _ := kinds["IngressRoute"]["routes"].([]any)
+		if len(routes) != 2 {
+			t.Fatalf("the route at %q has %d rules, want 2", host, len(routes))
+		}
+		for i, want := range []string{"Host(`" + host + "`) && (Path(`/console`) || PathPrefix(`/console/`))", "Host(`" + host + "`) && Path(`/`)"} {
+			if match := routes[i].(map[string]any)["match"]; match != want {
+				t.Fatalf("rule %d at %q matches %v, want %s", i, host, match, want)
+			}
+		}
+	})
+}
+
+// k3s removes the objects of a manifest that is written again empty.
+func TestTheConsolesObjectsAtAHostAreAppliedAndRemovedWithTheHost(t *testing.T) {
+	noConsole(t)
+	ctx := context.Background()
+	middleware := definition("traefik.io", "Middleware", "middlewares", "Namespaced")
+	middleware.Object["spec"].(map[string]any)["versions"].([]any)[0].(map[string]any)["name"] = "v1alpha1"
+	for _, d := range []*unstructured.Unstructured{definition("cert-manager.io", "Certificate", "certificates", "Namespaced"), middleware} {
+		if _, err := objects.Resource(crds).Create(ctx, d, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { serverHost{}.Run(ctx, "rm -f "+consoleHostManifest, nil) })
+	routes := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutes"}).Namespace("kube-system")
+	certificates := objects.Resource(schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}).Namespace("kube-system")
+	middlewares := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"}).Namespace("kube-system")
+	has := func() (route, rest bool) {
+		_, rerr := routes.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+		_, cerr := certificates.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+		_, merr := middlewares.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+		return rerr == nil, cerr == nil && merr == nil
+	}
+	b := k3s.Through(serverHost{}, theCluster())
+	if err := b.ServeConsoleAt(within(t, time.Minute), "console.c1.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	applied, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := retry(applied, func() error {
+		if route, rest := has(); !route || !rest {
+			return fmt.Errorf("the route is there: %t, the certificate and the redirect: %t", route, rest)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("the console's objects at a host weren't applied: %v", err)
+	}
+	route, err := routes.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secret, _, _ := unstructured.NestedString(route.Object, "spec", "tls", "secretName"); secret != "moostack-console-host-tls" {
+		t.Errorf("the applied route's certificate is in %q", secret)
+	}
+	redirect, err := middlewares.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("the root's redirect wasn't applied: %v", err)
+	}
+	regex, _, _ := unstructured.NestedString(redirect.Object, "spec", "redirectRegex", "regex")
+	to, _, _ := unstructured.NestedString(redirect.Object, "spec", "redirectRegex", "replacement")
+	for url, want := range map[string]string{
+		"https://console.c1.example.com/":                                  "https://console.c1.example.com/console/",
+		"https://console.c1.example.com/console":                           "https://console.c1.example.com/console",
+		"https://console.c1.example.com/x/":                                "https://console.c1.example.com/x/",
+		"https://console.c1.example.com/?next=//":                          "https://console.c1.example.com/console/",
+		"https://console.c1.example.com/?":                                 "https://console.c1.example.com/console/",
+		"https://console.c1.example.com:8443/":                             "https://console.c1.example.com:8443/console/",
+		"https://console.c1.example.com/?next=https://evil.example/&a=b#c": "https://console.c1.example.com/console/",
+		"https://console.c1.example.com//":                                 "https://console.c1.example.com//",
+		"https://console.c1.example.com/x?y=/":                             "https://console.c1.example.com/x?y=/",
+	} {
+		if got := regexp.MustCompile(regex).ReplaceAllString(url, to); got != want {
+			t.Errorf("the applied redirect sends %s to %s, want %s", url, got, want)
+		}
+	}
+	if err := b.ServeConsoleAt(within(t, time.Minute), ""); err != nil {
+		t.Fatal(err)
+	}
+	gone, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := retry(gone, func() error {
+		_, cerr := certificates.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+		_, merr := middlewares.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+		if route, _ := has(); route || cerr == nil || merr == nil {
+			return fmt.Errorf("the route is there: %t, the certificate: %t, the redirect: %t", route, cerr == nil, merr == nil)
+		}
+		return nil
+	}); err != nil {
+		t.Errorf("without a host the console's objects at it stay: %v", err)
 	}
 }

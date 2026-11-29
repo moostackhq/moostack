@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/netip"
 	"os"
@@ -449,5 +450,173 @@ func TestAnAuthorityIsTakenUpToItsBounds(t *testing.T) {
 		if _, err := clusterdir.Open(path); err != nil {
 			t.Errorf("%s, read again: %v", name, err)
 		}
+	}
+}
+
+func TestTheDomainRoundTripsUnderItsKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c")
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDomain("c1.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if d.Cluster.Domain != "c1.example.com" {
+		t.Errorf("the open directory's domain is %q", d.Cluster.Domain)
+	}
+	file, err := os.ReadFile(filepath.Join(path, clusterdir.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ref: c\nk3s: v1.37.2+k3s1\nemail: ops@example.com\ndomain: c1.example.com\n"; string(file) != want {
+		t.Errorf("the cluster file is %q, want %q", file, want)
+	}
+	again, err := clusterdir.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Cluster.Domain != "c1.example.com" {
+		t.Errorf("the domain reads back as %q", again.Cluster.Domain)
+	}
+}
+
+// refusedDomains are domains a cluster can't have, each with what its
+// refusal holds.
+var refusedDomains = map[string]struct{ domain, want string }{
+	"a label in capitals":           {"C1.example.com", "isn't a host name"},
+	"an underscore":                 {"c_1.example.com", "isn't a host name"},
+	"a wildcard":                    {"*.example.com", "isn't a host name"},
+	"a dot at its end":              {"c1.example.com.", "isn't a host name"},
+	"a dot at its start":            {".example.com", "isn't a host name"},
+	"an empty label":                {"c1..example.com", "isn't a host name"},
+	"a label that starts a hyphen":  {"-c1.example.com", "isn't a host name"},
+	"a label that ends in a hyphen": {"c1-.example.com", "isn't a host name"},
+	"a label of 64 characters":      {strings.Repeat("a", 64) + ".example.com", "isn't a host name"},
+	"a URL":                         {"https://c1.example.com", "isn't a host name"},
+	"a port":                        {"c1.example.com:443", "isn't a host name"},
+	"a space":                       {"c1 example.com", "isn't a host name"},
+	"a line break":                  {"c1.example.com\nemail: x", "isn't a host name"},
+	"a backtick":                    {"c1.example.com`)", "isn't a host name"},
+	"a letter beyond ASCII":         {"é.example.com", "isn't a host name"},
+	"an address":                    {"192.0.2.10", "isn't a host name"},
+	"a last label of digits":        {"example.123", "isn't a host name"},
+	"two labels of digits":          {"10.1", "isn't a host name"},
+	"a last label that is zero":     {"c1.example.0", "isn't a host name"},
+	"more than a host name's 253":   {strings.Repeat("a.", 4096) + "com", "a domain of 8195 characters isn't a host name"},
+	"no room for console. in front": {strings.Repeat(strings.Repeat("a", 49)+".", 4) + strings.Repeat("a", 46), "leaves no room for console. in front of it"},
+}
+
+func TestADomainThatIsNoHostNameOrLeavesNoRoomForTheConsoleIsRefused(t *testing.T) {
+	for name, c := range refusedDomains {
+		t.Run(name, func(t *testing.T) {
+			if err := clusterdir.CheckDomain(c.domain); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("CheckDomain: %v, want an error holding %q", err, c.want)
+			}
+			path := filepath.Join(t.TempDir(), "c")
+			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, _ := os.ReadFile(filepath.Join(path, clusterdir.FileName))
+			if err := d.SetDomain(c.domain); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("SetDomain: %v, want an error holding %q", err, c.want)
+			}
+			if after, _ := os.ReadFile(filepath.Join(path, clusterdir.FileName)); string(after) != string(before) || d.Cluster.Domain != "" {
+				t.Errorf("the refused domain changed the cluster file to %q, and the open directory's domain to %q", after, d.Cluster.Domain)
+			}
+
+			// The same domain in a cluster file written by hand.
+			data, err := yaml.Marshal(map[string]string{"ref": "c", "k3s": "v1.37.2+k3s1", "domain": c.domain})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, clusterdir.FileName), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := clusterdir.Open(path); err == nil || !strings.Contains(err.Error(), "domain: ") || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("Open: %v, want an error holding domain: and %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestADomainIsTakenUpToItsLength(t *testing.T) {
+	longest := strings.Repeat(strings.Repeat("a", 49)+".", 4) + strings.Repeat("a", 45)
+	if len("console."+longest) != 253 {
+		t.Fatalf("the test's longest domain makes a host of %d characters", len("console."+longest))
+	}
+	for _, domain := range []string{"c1.example.com", "example.com", "a-1.b.c.example.co.uk", "1c.example.com", strings.Repeat("a", 63) + ".example.com", longest} {
+		if err := clusterdir.CheckDomain(domain); err != nil {
+			t.Errorf("CheckDomain(%q): %v", domain, err)
+		}
+	}
+}
+
+// A domain that is taken is only lowercase letters, digits, hyphens and
+// dots, and console. in front of it is a host name a certificate can
+// name.
+func FuzzDomain(f *testing.F) {
+	for _, c := range refusedDomains {
+		f.Add(c.domain)
+	}
+	f.Add("c1.example.com")
+	f.Fuzz(func(t *testing.T, domain string) {
+		if clusterdir.CheckDomain(domain) != nil {
+			return
+		}
+		host := "console." + domain
+		if len(host) > 253 {
+			t.Fatalf("%q is taken, and makes a host of %d characters", domain, len(host))
+		}
+		for _, label := range strings.Split(host, ".") {
+			if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				t.Fatalf("%q is taken with the label %q", domain, label)
+			}
+			for _, r := range label {
+				if !('a' <= r && r <= 'z' || '0' <= r && r <= '9' || r == '-') {
+					t.Fatalf("%q is taken with %q in it", domain, r)
+				}
+			}
+		}
+		if address, err := netip.ParseAddr(domain); err == nil {
+			t.Fatalf("%q is taken, and is the address %s", domain, address)
+		}
+		cert := &x509.Certificate{DNSNames: []string{host}}
+		if err := cert.VerifyHostname(host); err != nil {
+			t.Fatalf("%q is taken, and a certificate can't name %s: %v", domain, host, err)
+		}
+	})
+}
+
+func TestADomainOverAHostNamesLengthIsRefusedWithoutBeingRepeated(t *testing.T) {
+	err := clusterdir.CheckDomain(strings.Repeat("a.", 1<<19) + "com")
+	if err == nil || len(err.Error()) > 100 {
+		t.Errorf("CheckDomain of a megabyte: an error of %d bytes, want a short refusal", len(fmt.Sprint(err)))
+	}
+}
+
+func TestSetDomainThatCantWriteLeavesTheOpenDirectoryAndTheFileAsTheyWere(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root writes to a directory that isn't writable")
+	}
+	path := filepath.Join(t.TempDir(), "c")
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(filepath.Join(path, clusterdir.FileName))
+	if err := os.Chmod(path, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(path, 0o755) })
+	if err := d.SetDomain("c1.example.com"); err == nil {
+		t.Error("SetDomain in a directory that can't be written to: no error")
+	}
+	if after, _ := os.ReadFile(filepath.Join(path, clusterdir.FileName)); string(after) != string(before) || d.Cluster.Domain != "" {
+		t.Errorf("the failed write left the file %q and the open directory's domain %q", after, d.Cluster.Domain)
+	}
+	if entries, _ := os.ReadDir(path); len(entries) != 1 {
+		t.Errorf("the failed write left %d entries in the directory, want the cluster file alone", len(entries))
 	}
 }

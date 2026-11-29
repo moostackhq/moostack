@@ -71,3 +71,5 @@ func ConsoleObjects(image string, addresses []netip.Addr) string {
 func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) string {
 	return addressObjects(c, controlPlane, others)
 }
+
+func ConsoleHostObjects(host string) string { return consoleHostObjects(host) }

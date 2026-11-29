@@ -171,7 +171,11 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 	}
 
-	if err := add(ctx, env, orch, host, node, console); err != nil {
+	consoleAt := ""
+	if d.Cluster.Domain != "" {
+		consoleAt = clusterdir.ConsoleHost(d.Cluster.Domain)
+	}
+	if err := add(ctx, env, orch, host, node, console, consoleAt); err != nil {
 		return err
 	}
 	if err := d.WriteNode(node); err != nil {
@@ -246,13 +250,19 @@ func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote,
 }
 
 // add makes host the node, and a control plane the host of the registry
-// and of the console, whose image archive is at console. If it fails,
-// it leaves nothing of them on host.
-func add(ctx context.Context, env Env, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console string) error {
+// and of the console, whose image archive is at console, served at the
+// host consoleAt too if it isn't empty. If it fails, it leaves nothing
+// of them on host.
+func add(ctx context.Context, env Env, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console, consoleAt string) error {
 	uninstalling := false
 	added, err := install(ctx, env, orch, host, node, &uninstalling)
 	if err == nil && node.ControlPlane {
 		err = installConsole(ctx, env, orch, host, node, console)
+	}
+	if err == nil && node.ControlPlane && consoleAt != "" {
+		if err = orch.ServeConsoleAt(ctx, consoleAt); err != nil {
+			err = fmt.Errorf("adding the console's route at %s: %w", consoleAt, err)
+		}
 	}
 	if err == nil {
 		return nil
