@@ -274,7 +274,11 @@ func lookup(ctx context.Context, env Env, host string) ([]netip.Addr, error) {
 	if env.Lookup != nil {
 		return env.Lookup(ctx, host)
 	}
-	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	for i, a := range resolved {
+		resolved[i] = a.Unmap()
+	}
+	return resolved, err
 }
 
 // recordToCreate is the refusal of a domain whose console's host
