@@ -169,7 +169,7 @@ containers:
   web: {build: {dockerfile: .}, port: 8080, host: shop.example.com}
 `), 0o644)
 	t.Chdir(app)
-	c.unissued = "api-tls"
+	c.unissued = "api.example.com"
 
 	out := deployWith(t, c, home, docker)
 	builds, _ := os.ReadFile(filepath.Join(dir, "builds"))
@@ -199,7 +199,8 @@ containers:
 	}
 	for _, line := range []string{
 		"Building api for linux/amd64...\n", "Pushing api...\n", "Building jobs for linux/amd64...\n", "Pushing jobs...\n",
-		"Deployed shop to prod\nImage: " + api + "\nImage: " + jobs + "\nWarning: api.example.com has no certificate yet: the challenge is pending\nURL: https://api.example.com\nURL: https://shop.example.com\n",
+		"Deployed shop to prod\nImage: " + api + "\nImage: " + jobs + "\nURL: https://api.example.com\nURL: https://shop.example.com\n",
+		"Waiting for the certificate of api.example.com...\nWarning: api.example.com has no certificate yet: the challenge is pending\nWaiting for the certificate of shop.example.com...\nDeployed shop to prod\n",
 	} {
 		if !strings.Contains(out, line) {
 			t.Errorf("no %q in:\n%s", line, out)
@@ -208,7 +209,7 @@ containers:
 	if strings.Contains(out, "Building web") || strings.Contains(out, "Building cache") {
 		t.Errorf("built web or cache:\n%s", out)
 	}
-	if got, want := c.orch.made("Certificate"), []string{"Certificate shop api", "Certificate shop web"}; !slices.Equal(got, want) {
+	if got, want := c.orch.made("Certificate"), []string{"Certificate shop api.example.com", "Certificate shop shop.example.com"}; !slices.Equal(got, want) {
 		t.Errorf("the certificates waited for were %q, want those of the containers with a host, %q", got, want)
 	}
 }

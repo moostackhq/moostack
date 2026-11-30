@@ -20,13 +20,22 @@ type Orchestrator interface {
 	// Check refuses, before anything is built, an app this orchestrator
 	// can't run: a name it can't have, manifests it can't read.
 	Check(app model.App) error
+	// CheckOnCluster refuses, before anything is built, an app the
+	// cluster can't run beside its others: one with a container whose
+	// default host is another app's, or would be under a cluster
+	// domain, and one with a container whose Host is the default host
+	// of another app's container.
+	CheckOnCluster(ctx context.Context, app model.App) error
 	// Deploy makes the cluster run app as given, removes what the app
-	// no longer has, and returns once it runs. It calls step as it
-	// starts each step.
+	// no longer has, and returns once it runs. It refuses, with nothing
+	// changed, an app Check or CheckOnCluster does. A container with a
+	// Host is served there, and one that asks for a default host at
+	// the one app.DefaultHost gives, if any. It calls step as it starts
+	// each step.
 	Deploy(ctx context.Context, app model.App, step func(Step)) error
-	// Certificate waits until the host of the app's container has its
+	// Certificate waits until host, which the app is served at, has its
 	// certificate. ErrNoApp if there is no such app.
-	Certificate(ctx context.Context, app, container string) error
+	Certificate(ctx context.Context, app, host string) error
 	// Remove removes the app. ErrNoApp if there is none.
 	Remove(ctx context.Context, app string) error
 	// Logs writes the last lines of each container of the app's
@@ -161,6 +170,65 @@ var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0
 func CheckHost(host string) error {
 	if len(host) > 253 || !hostName.MatchString(host) {
 		return fmt.Errorf("%.300q isn't a host name", host)
+	}
+	return nil
+}
+
+// LabelTaken is the refusal of the default host that container asks
+// for, whose label is the one of the default host of app's container
+// other.
+func LabelTaken(container, label, app, other string) error {
+	return fmt.Errorf("containers: %s: default_host: %s is the default host of %s's %s already; rename the app or the container", container, label, app, other)
+}
+
+// DefaultHostTaken is the refusal of the default host that container
+// asks for, host, which app is served at.
+func DefaultHostTaken(container, host, app string) error {
+	return fmt.Errorf("containers: %s: default_host: %s is a host of %s already; rename the app or the container", container, host, app)
+}
+
+// HostTaken is the refusal of container's own host, which is the
+// default host of app's container other.
+func HostTaken(container, host, app, other string) error {
+	return fmt.Errorf("containers: %s: host: %s is the default host of %s's %s already; give another host", container, host, app, other)
+}
+
+// CheckDefaultHosts reports why a container of app can't have the
+// default host it asks for: the container has no port, the host's label
+// is longer than 63 characters, or, under app's Domain, the label holds
+// a dot, or the host is longer than 253 characters, isn't a host name,
+// or is the Host of a container of app.
+func CheckDefaultHosts(app model.App) error {
+	const shorten = "shorten the app's name or the container's"
+	for _, c := range app.Containers {
+		if !c.DefaultHost {
+			continue
+		}
+		label := model.DefaultHostLabel(app.Name, c.Name)
+		refused := func(format string, args ...any) error {
+			return fmt.Errorf("containers: %s: default_host: %s", c.Name, fmt.Sprintf(format, args...))
+		}
+		host := app.DefaultHost(c)
+		switch {
+		case c.Port == 0:
+			return refused("the container has no port")
+		case len(label) > 63:
+			return refused("%s is longer than 63 characters; %s", label, shorten)
+		case host == "":
+			continue
+		case strings.Contains(label, "."):
+			return refused("%.300q isn't one label of a host name", label)
+		case len(host) > 253:
+			return refused("%s under the cluster domain is longer than 253 characters; %s", label, shorten)
+		}
+		if err := CheckHost(host); err != nil {
+			return refused("%v", err)
+		}
+		for _, other := range app.Containers {
+			if other.Host == host {
+				return refused("%s is %s's host already", host, other.Name)
+			}
+		}
 	}
 	return nil
 }

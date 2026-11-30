@@ -77,30 +77,79 @@ func (f *Fake) begin(ctx context.Context, method string) error {
 	return f.failures[method]
 }
 
-// Check refuses an app without a name.
+// Check refuses an app without a name, and one with a default host
+// that orchestrator.CheckDefaultHosts refuses.
 func (f *Fake) Check(app model.App) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.failures["Check"]; err != nil {
 		return err
 	}
+	return check(app)
+}
+
+func check(app model.App) error {
 	if app.Name == "" {
 		return errors.New("the app has no name")
+	}
+	return orchestrator.CheckDefaultHosts(app)
+}
+
+// CheckOnCluster refuses app as Check does, and a container of it that
+// asks for a default host whose label is that of a container of
+// another app that asks for one, or whose default host is the host of a
+// container of another app, and a container whose host is, under app's
+// Domain, the default host of another app's container.
+func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "CheckOnCluster"); err != nil {
+		return err
+	}
+	if err := check(app); err != nil {
+		return err
+	}
+	return f.taken(app)
+}
+
+// taken refuses app as CheckOnCluster does, for what is another app's.
+func (f *Fake) taken(app model.App) error {
+	for _, c := range app.Containers {
+		label, host := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
+		for _, name := range slices.Sorted(maps.Keys(f.apps)) {
+			if name == app.Name {
+				continue
+			}
+			for _, other := range f.apps[name].Containers {
+				theirs := model.DefaultHostLabel(name, other.Name)
+				switch {
+				case c.DefaultHost && other.DefaultHost && theirs == label:
+					return orchestrator.LabelTaken(c.Name, label, name, other.Name)
+				case host != "" && other.Host == host:
+					return orchestrator.DefaultHostTaken(c.Name, host, name)
+				case c.Host != "" && app.Domain != "" && other.DefaultHost && theirs+"."+app.Domain == c.Host:
+					return orchestrator.HostTaken(c.Name, c.Host, name, other.Name)
+				}
+			}
+		}
 	}
 	return nil
 }
 
-// Deploy refuses an app without a name. It calls step without holding
-// the fake, and fails, deploying nothing, if ctx has ended once the
-// first step is told.
+// Deploy refuses an app that CheckOnCluster does, telling no step. It
+// calls step without holding the fake, and fails, deploying nothing, if
+// ctx has ended once the first step is told, or if what it refuses the
+// app for was deployed meanwhile.
 func (f *Fake) Deploy(ctx context.Context, app model.App, step func(orchestrator.Step)) error {
 	err := f.begin(ctx, "Deploy")
+	if err == nil {
+		err = check(app)
+	}
+	if err == nil {
+		err = f.taken(app)
+	}
 	f.mu.Unlock()
 	if err != nil {
 		return err
-	}
-	if app.Name == "" {
-		return errors.New("the app has no name")
 	}
 	step(orchestrator.Applying)
 	if ctx.Err() != nil {
@@ -108,6 +157,10 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, step func(orchestrator
 	}
 	app.Containers = slices.Clone(app.Containers)
 	f.mu.Lock()
+	if err := f.taken(app); err != nil {
+		f.mu.Unlock()
+		return err
+	}
 	if f.apps == nil {
 		f.apps = map[string]model.App{}
 	}
@@ -117,9 +170,8 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, step func(orchestrator
 	return nil
 }
 
-// Certificate fails for a container the app doesn't have, or one
-// without a host.
-func (f *Fake) Certificate(ctx context.Context, app, container string) error {
+// Certificate fails for a host the app isn't served at.
+func (f *Fake) Certificate(ctx context.Context, app, host string) error {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "Certificate"); err != nil {
 		return err
@@ -128,12 +180,10 @@ func (f *Fake) Certificate(ctx context.Context, app, container string) error {
 	if !ok {
 		return orchestrator.ErrNoApp
 	}
-	for _, c := range a.Containers {
-		if c.Name == container && c.Host != "" {
-			return nil
-		}
+	if slices.Contains(hosts(a), host) {
+		return nil
 	}
-	return fmt.Errorf("%s has no container %s with a host", app, container)
+	return fmt.Errorf("%s isn't served at %s", app, host)
 }
 
 func (f *Fake) Remove(ctx context.Context, app string) error {
@@ -230,10 +280,8 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 			if !slices.Contains(s.Images, c.Image) {
 				s.Images = append(s.Images, c.Image)
 			}
-			if c.Host != "" {
-				s.Hosts = append(s.Hosts, c.Host)
-			}
 		}
+		s.Hosts = hosts(a)
 		s.Ready = s.Want
 		apps = append(apps, s)
 	}
@@ -273,6 +321,16 @@ func (f *Fake) running() []model.Running {
 		return cmp.Or(cmp.Compare(a.App, b.App), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.Container, b.Container))
 	})
 	return running
+}
+
+// hosts are the hosts a is served at: each container's own, then its
+// default host.
+func hosts(a model.App) []string {
+	var out []string
+	for _, c := range a.Containers {
+		out = append(out, a.Hosts(c)...)
+	}
+	return out
 }
 
 // replicas is how many replicas of c run: one, if c doesn't say.

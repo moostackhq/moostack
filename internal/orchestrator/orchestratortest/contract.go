@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -262,14 +263,15 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		_, nodes := o.Nodes(ctx)
 		_, token := o.ConsoleToken(ctx)
 		for method, err := range map[string]error{
-			"Certificate":   o.Certificate(ctx, there, "web"),
-			"Logs":          o.Logs(ctx, there, orchestrator.LogOptions{}, &bytes.Buffer{}),
-			"ContainerLogs": o.ContainerLogs(ctx, running(t, o, there)[0].ID, orchestrator.LogOptions{}, &bytes.Buffer{}),
-			"Apps":          apps,
-			"Running":       all,
-			"Nodes":         nodes,
-			"RunConsole":    o.RunConsole(ctx, "example.test/console:1", nil),
-			"ConsoleToken":  token,
+			"Certificate":    o.Certificate(ctx, there, there+".example.test"),
+			"CheckOnCluster": o.CheckOnCluster(ctx, shop(name)),
+			"Logs":           o.Logs(ctx, there, orchestrator.LogOptions{}, &bytes.Buffer{}),
+			"ContainerLogs":  o.ContainerLogs(ctx, running(t, o, there)[0].ID, orchestrator.LogOptions{}, &bytes.Buffer{}),
+			"Apps":           apps,
+			"Running":        all,
+			"Nodes":          nodes,
+			"RunConsole":     o.RunConsole(ctx, "example.test/console:1", nil),
+			"ConsoleToken":   token,
 		} {
 			if err == nil {
 				t.Errorf("%s on an ended context succeeded", method)
@@ -281,8 +283,198 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		o := cluster(t).Orchestrator
 		name := unique("certificate")
 		deploy(t, o, shop(name))
-		if err := o.Certificate(within(t), name, "web"); err != nil {
+		if err := o.Certificate(within(t), name, name+".example.test"); err != nil {
 			t.Errorf("Certificate: %v", err)
+		}
+	})
+
+	// asking is shop with a domain, a container api with a port, and
+	// its container web asking for a default host.
+	asking := func(name, domain string) model.App {
+		app := shop(name)
+		app.Domain = domain
+		app.Containers[0].DefaultHost = true
+		app.Containers = append(app.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Replicas: 1})
+		return app
+	}
+	// served are the hosts of the app, ordered.
+	served := func(t *testing.T, o orchestrator.Orchestrator, app string) []string {
+		t.Helper()
+		got, ok := state(t, o, app)
+		if !ok {
+			t.Fatalf("Apps lacks %s", app)
+		}
+		return slices.Sorted(slices.Values(got.Hosts))
+	}
+
+	t.Run("under a cluster domain the container that asks for a default host is served at it and at its own host, with a certificate for each, and no other container is", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		name, domain := unique("asking"), unique("c")+".example.test"
+		app := asking(name, domain)
+		if err := o.CheckOnCluster(within(t), app); err != nil {
+			t.Fatalf("CheckOnCluster: %v", err)
+		}
+		deploy(t, o, app)
+		want := []string{name + "-web." + domain, name + ".example.test"}
+		if got := served(t, o, name); !slices.Equal(got, want) {
+			t.Errorf("Hosts %q, want %q", got, want)
+		}
+		for _, host := range want {
+			if err := o.Certificate(within(t), name, host); err != nil {
+				t.Errorf("Certificate of %s: %v", host, err)
+			}
+		}
+		if err := o.CheckOnCluster(within(t), app); err != nil {
+			t.Errorf("CheckOnCluster of the app as it is deployed: %v", err)
+		}
+		deploy(t, o, app)
+		if got := served(t, o, name); !slices.Equal(got, want) {
+			t.Errorf("Hosts after a second deploy %q, want %q", got, want)
+		}
+	})
+
+	t.Run("without a cluster domain the app that asks for a default host is deployed and has none, and has it only while it is deployed with a domain", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		name, domain := unique("later"), unique("c")+".example.test"
+		own := []string{name + ".example.test"}
+		for _, c := range []struct {
+			domain string
+			want   []string
+		}{
+			{"", own},
+			{domain, []string{name + "-web." + domain, name + ".example.test"}},
+			{"other." + domain, []string{name + "-web.other." + domain, name + ".example.test"}},
+			{"", own},
+		} {
+			deploy(t, o, asking(name, c.domain))
+			if got := served(t, o, name); !slices.Equal(got, c.want) {
+				t.Errorf("Hosts after a deploy with the domain %q: %q, want %q", c.domain, got, c.want)
+			}
+		}
+		if err := o.Certificate(within(t), name, name+".example.test"); err != nil {
+			t.Errorf("Certificate of the app's own host, without a domain: %v", err)
+		}
+	})
+
+	t.Run("a default host is refused for a container without a port, and when its label is longer than 63 characters", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		app := func(name string, port int) model.App {
+			return model.App{Name: name, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: port, DefaultHost: true, Replicas: 1}}}
+		}
+		long := unique(strings.Repeat("a", 50))
+		for why, c := range map[string]struct {
+			app  model.App
+			want string
+		}{
+			"no port":                  {app(unique("portless"), 0), "default_host"},
+			"a label of 64 characters": {app(long+"1", 8080), long + "1-web"},
+		} {
+			removed(t, o, c.app.Name)
+			for call, err := range map[string]error{
+				"Check":          o.Check(c.app),
+				"CheckOnCluster": o.CheckOnCluster(within(t), c.app),
+				"Deploy":         o.Deploy(within(t), c.app, func(orchestrator.Step) {}),
+			} {
+				if err == nil || !strings.Contains(err.Error(), c.want) {
+					t.Errorf("%s with %s: %v, want an error that names %s", call, why, err, c.want)
+				}
+			}
+			if _, ok := state(t, o, c.app.Name); ok {
+				t.Errorf("Apps has %s, refused for %s", c.app.Name, why)
+			}
+		}
+		if err := o.Check(app(long, 8080)); err != nil {
+			t.Errorf("Check with a label of 63 characters: %v", err)
+		}
+	})
+
+	t.Run("a default host that is another app's is refused before anything is built and by a deploy, with or without a cluster domain, and nothing changes", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		id, domain := unique("taken"), unique("c")+".example.test"
+		one := func(app, container, host string, asks bool) model.App {
+			return model.App{Name: app, Domain: domain, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Host: host, DefaultHost: asks, Replicas: 1}}}
+		}
+		// The label of both is id-a-b.
+		first, second := one(id+"-a", "b", "", true), one(id, "a-b", "", true)
+		// holder has the host that asker's default host would be.
+		holder, asker := one(id+"-holder", "web", id+"-asker-web."+domain, false), one(id+"-asker", "web", "", true)
+		for why, c := range map[string]struct {
+			there, refused model.App
+			names          string
+		}{
+			"the label of another app's container, under a domain":       {first, second, id + "-a-b"},
+			"the host of another app's container":                        {holder, asker, id + "-asker-web." + domain},
+			"a host that is the default host of another app's container": {asker, holder, id + "-asker-web." + domain},
+		} {
+			deploy(t, o, c.there)
+			before, _ := state(t, o, c.there.Name)
+			// The refused app is there, with a container that asks for
+			// nothing.
+			deploy(t, o, one(c.refused.Name, "plain", "", false))
+			was, _ := state(t, o, c.refused.Name)
+			var steps []orchestrator.Step
+			for call, err := range map[string]error{
+				"CheckOnCluster": o.CheckOnCluster(within(t), c.refused),
+				"Deploy":         o.Deploy(within(t), c.refused, func(s orchestrator.Step) { steps = append(steps, s) }),
+			} {
+				if err == nil || !strings.Contains(err.Error(), "containers: "+c.refused.Containers[0].Name+": ") || !strings.Contains(err.Error(), c.there.Name) || !strings.Contains(err.Error(), c.names) {
+					t.Errorf("%s of %s: %v, want a refusal of the container %s that names %s and %s", call, why, err, c.refused.Containers[0].Name, c.there.Name, c.names)
+				}
+			}
+			if got, _ := state(t, o, c.refused.Name); !reflect.DeepEqual(got, was) || slices.Contains(steps, orchestrator.Applying) {
+				t.Errorf("after the refusal of %s the app is %+v, want it as it was, %+v, and the steps told were %v", why, got, was, steps)
+			}
+			if got := containers(t, o, c.refused.Name); !slices.Equal(got, []string{"plain example.test/web:1"}) {
+				t.Errorf("after the refusal of %s the app runs %q, want the container it had", why, got)
+			}
+			if err := o.Check(c.refused); err != nil {
+				t.Errorf("Check of %s, which reads no cluster: %v", why, err)
+			}
+			if err := o.CheckOnCluster(within(t), c.there); err != nil {
+				t.Errorf("CheckOnCluster of the app that has %s: %v", why, err)
+			}
+			deploy(t, o, c.there)
+			if got, _ := state(t, o, c.there.Name); !reflect.DeepEqual(got, before) {
+				t.Errorf("the app that has %s, deployed again, is %+v, want it as before, %+v", why, got, before)
+			}
+			if err := o.Remove(within(t), c.there.Name); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+			if err := o.CheckOnCluster(within(t), c.refused); err != nil {
+				t.Errorf("CheckOnCluster of %s once the other app is removed: %v", why, err)
+			}
+			if err := o.Remove(within(t), c.refused.Name); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+		}
+
+		// A container that doesn't ask has no label: it takes none, and
+		// none is taken from it.
+		quiet := one(first.Name, first.Containers[0].Name, "", false)
+		deploy(t, o, quiet)
+		if err := o.CheckOnCluster(within(t), second); err != nil {
+			t.Errorf("CheckOnCluster of a label that another app's container would have, if it asked: %v", err)
+		}
+		deploy(t, o, second)
+		if err := o.CheckOnCluster(within(t), quiet); err != nil {
+			t.Errorf("CheckOnCluster of a container that asks for nothing, whose label another app's container has: %v", err)
+		}
+		deploy(t, o, quiet)
+		for _, app := range []string{first.Name, second.Name} {
+			if err := o.Remove(within(t), app); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+		}
+
+		// Without a domain no host is taken, and the label still is.
+		first.Domain, second.Domain, holder.Domain, asker.Domain = "", "", "", ""
+		deploy(t, o, first)
+		deploy(t, o, holder)
+		if err := o.CheckOnCluster(within(t), second); err == nil || !strings.Contains(err.Error(), id+"-a-b") {
+			t.Errorf("CheckOnCluster of the label of another app's container, without a domain: %v, want an error that names %s-a-b", err, id)
+		}
+		if err := o.CheckOnCluster(within(t), asker); err != nil {
+			t.Errorf("CheckOnCluster of a default host that would be another app's host under a domain, without one: %v", err)
 		}
 	})
 
@@ -319,7 +511,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if err := o.Logs(within(t), name, orchestrator.LogOptions{Tail: 10}, &bytes.Buffer{}); !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Errorf("Logs of an app %s: %v, want ErrNoApp", when, err)
 			}
-			if err := o.Certificate(within(t), name, "web"); !errors.Is(err, orchestrator.ErrNoApp) {
+			if err := o.Certificate(within(t), name, name+".example.test"); !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Errorf("Certificate of an app %s: %v, want ErrNoApp", when, err)
 			}
 		}

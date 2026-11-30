@@ -357,6 +357,18 @@ func TestReadRefuses(t *testing.T) {
 		"secret twice":          {"name: web\nchart: chart\nsecrets: [A, A]\n", "secrets:"},
 		"unknown field":         {"name: web\nchart: chart\nport: 80\n", "port"},
 		"a container's field":   {web + ", ports: [80]}}\n", "ports"},
+		"a default host without a port": {
+			"name: shop\ncontainers: {web: {image: nginx, default_host: true}}\n",
+			"containers: web: default_host: give the port the container serves HTTP on too",
+		},
+		"a default host that isn't true or false": {web + ", default_host: yes please}}\n", "default_host"},
+		"a default host that is a number":         {web + ", default_host: 1}}\n", "default_host"},
+		"a default host that is a string":         {web + ", default_host: \"true\"}}\n", "default_host"},
+		"a default host given twice":              {web + ", default_host: true, default_host: true}}\n", "default_host"},
+		"only built: default_host": {
+			only + ", default_host: true}}\nchart: chart\n",
+			"containers: web: default_host: a container beside manifests or a chart is only built",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := deployfile.Read(appDir(t, tc.content))
@@ -395,6 +407,32 @@ func TestANameIsCheckedOnlyAsADNSLabelThatStartsWithALetter(t *testing.T) {
 		if err := deployfile.CheckName(name); err == nil {
 			t.Errorf("CheckName took %q", name)
 		}
+	}
+}
+
+func TestADefaultHostIsReadForTheContainerThatAsksForOne(t *testing.T) {
+	app, err := deployfile.Read(appDir(t, `name: shop
+containers:
+  api: {image: a, port: 80, default_host: true}
+  both: {image: a, port: 80, host: shop.example.com, default_host: true}
+  jobs: {image: a, default_host: false}
+  not: {image: a, port: 80, default_host: false}
+  unsaid: {image: a, port: 80, default_host: }
+  web: {image: a, port: 80, host: www.example.com}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, c := range app.Containers {
+		got[c.Name] = c.DefaultHost
+	}
+	want := map[string]bool{"api": true, "both": true, "jobs": false, "not": false, "unsaid": false, "web": false}
+	if !maps.Equal(got, want) {
+		t.Errorf("the containers that ask for a default host: %v, want %v", got, want)
+	}
+	if both := app.Containers[1]; both.Host != "shop.example.com" {
+		t.Errorf("the host of a container with a default host too is %q, want its own", both.Host)
 	}
 }
 
@@ -463,4 +501,40 @@ func TestReadRefReadsOnlyTheClusterAndName(t *testing.T) {
 	if _, _, err := deployfile.ReadRef(dir); err == nil {
 		t.Error("a bad cluster was taken")
 	}
+}
+
+// A deploy file that is read has a name that CheckName takes, and each
+// of its containers that has a host, or asks for a default host, has a
+// port.
+func FuzzRead(f *testing.F) {
+	for _, content := range []string{
+		"name: shop\ncontainers: {web: {image: nginx, port: 80, host: shop.example.com, default_host: true}}\n",
+		"name: shop\ncontainers: {web: {image: nginx, default_host: true}}\n",
+		"name: shop\ncontainers: {web: {image: nginx, port: 80, default_host: }}\n",
+		"name: shop\ncontainers: {web: {image: nginx, port: 0, default_host: yes}}\n",
+		"name: shop\nchart: chart\ncontainers: {web: {build: {dockerfile: .}, default_host: false}}\n",
+		"name: shop\ncontainers: {web: &web {image: nginx, port: 80, default_host: true}, api: *web}\n",
+		"version: 2\nname: shop\n",
+		drupal,
+		"",
+	} {
+		f.Add(content)
+	}
+	f.Fuzz(func(t *testing.T, content string) {
+		app, err := deployfile.Read(appDir(t, content))
+		if err != nil {
+			return
+		}
+		if err := deployfile.CheckName(app.Name); err != nil {
+			t.Fatalf("a file is read whose name isn't one: %v", err)
+		}
+		for _, c := range app.Containers {
+			if (c.DefaultHost || c.Host != "") && (c.Port < 1 || c.Port > 65535) {
+				t.Fatalf("the container %s is read with the host %q, asking for a default host: %t, and the port %d", c.Name, c.Host, c.DefaultHost, c.Port)
+			}
+			if c.DefaultHost && (app.Manifests != "" || app.Chart != "") {
+				t.Fatalf("the container %s, beside manifests or a chart, is read as asking for a default host", c.Name)
+			}
+		}
+	})
 }

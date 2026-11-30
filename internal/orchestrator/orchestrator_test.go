@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
@@ -61,6 +62,73 @@ func FuzzCheckHost(f *testing.F) {
 			if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' || strings.Trim(label, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
 				t.Fatalf("%q is taken with the label %q", host, label)
 			}
+		}
+	})
+}
+
+func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
+	long := strings.Repeat("a", 59)
+	asking := func(app, domain string, containers ...model.Container) model.App {
+		return model.App{Name: app, Domain: domain, Containers: containers}
+	}
+	web := model.Container{Name: "web", Port: 80, DefaultHost: true}
+	for name, c := range map[string]struct {
+		app  model.App
+		want string
+	}{
+		"no container asks":                      {asking(long+"aaaa", "c1.example.com", model.Container{Name: "web"}), ""},
+		"a container asks":                       {asking("shop", "c1.example.com", web), ""},
+		"without a domain":                       {asking("shop", "", web), ""},
+		"no port":                                {asking("shop", "", model.Container{Name: "web", DefaultHost: true}), "containers: web: default_host: the container has no port"},
+		"a label of 63 characters":               {asking(long, "", web), ""},
+		"a label of 64 characters":               {asking(long+"a", "", web), "containers: web: default_host: " + long + "a-web is longer than 63 characters; shorten the app's name or the container's"},
+		"a host of 253 characters":               {asking("shop", strings.Repeat(strings.Repeat("d", 60)+".", 4)[:243]+"d", web), ""},
+		"a host of 254 characters":               {asking("shop", strings.Repeat(strings.Repeat("d", 60)+".", 4)[:243]+"dd", web), "containers: web: default_host: shop-web under the cluster domain is longer than 253 characters; shorten the app's name or the container's"},
+		"a domain that is no host name":          {asking("shop", "C1.example.com", web), `containers: web: default_host: "shop-web.C1.example.com" isn't a host name`},
+		"a name with a dot, with a domain":       {asking("shop.c1", "example.com", web), `containers: web: default_host: "shop.c1-web" isn't one label of a host name`},
+		"a name with a dot, without a domain":    {asking("shop.c1", "", web), ""},
+		"a name that is no label, with a domain": {asking("sh_op", "c1.example.com", web), `containers: web: default_host: "sh_op-web.c1.example.com" isn't a host name`},
+		"the host of another container":          {asking("shop", "c1.example.com", model.Container{Name: "api", Port: 80, Host: "shop-web.c1.example.com"}, web), "containers: web: default_host: shop-web.c1.example.com is api's host already"},
+		"its own host":                           {asking("shop", "c1.example.com", model.Container{Name: "web", Port: 80, Host: "shop-web.c1.example.com", DefaultHost: true}), "containers: web: default_host: shop-web.c1.example.com is web's host already"},
+		"that host, without a domain":            {asking("shop", "", model.Container{Name: "api", Port: 80, Host: "shop-web.c1.example.com"}, web), ""},
+		"the second of two that ask":             {asking("shop", "", web, model.Container{Name: "api", DefaultHost: true}), "containers: api: default_host: the container has no port"},
+	} {
+		err := orchestrator.CheckDefaultHosts(c.app)
+		if c.want == "" && err != nil || c.want != "" && (err == nil || err.Error() != c.want) {
+			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
+	}
+}
+
+// The default host of an app that is taken, under a domain, is a host
+// name whose first label is the app's name, a hyphen and the
+// container's.
+func FuzzCheckDefaultHosts(f *testing.F) {
+	f.Add("shop", "web", "c1.example.com", 80)
+	f.Add("shop", "web", "", 80)
+	f.Add("shop", "web", "c1.example.com", 0)
+	f.Add("Shop", "web", "c1.example.com", 80)
+	f.Add("shop", "web\n---", "c1.example.com", 80)
+	f.Add("shop", "web", "c1.example.com`) || PathPrefix(`/", 80)
+	f.Add("shop.c1", "web", "example.com", 80)
+	f.Add(strings.Repeat("a", 60), "web", "c1.example.com", 80)
+	f.Fuzz(func(t *testing.T, app, container, domain string, port int) {
+		a := model.App{Name: app, Domain: domain, Containers: []model.Container{{Name: container, Port: port, DefaultHost: true}}}
+		if orchestrator.CheckDefaultHosts(a) != nil {
+			return
+		}
+		if port == 0 || len(app)+1+len(container) > 63 {
+			t.Fatalf("the default host of %q's %q, with the port %d, is taken", app, container, port)
+		}
+		host := a.DefaultHost(a.Containers[0])
+		if domain == "" {
+			if host != "" {
+				t.Fatalf("without a domain the default host is %q", host)
+			}
+			return
+		}
+		if err := orchestrator.CheckHost(host); err != nil || host != app+"-"+container+"."+domain || strings.Contains(app+container, ".") {
+			t.Fatalf("the default host %q is taken: %v", host, err)
 		}
 	})
 }

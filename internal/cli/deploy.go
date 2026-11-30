@@ -58,7 +58,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	if err := orchestratorThrough(env, nil).Check(unbuilt(app)); err != nil {
+	if err := orchestratorThrough(env, nil).Check(unbuilt(app, "")); err != nil {
 		return err
 	}
 	ctx, stop := interrupt.Context(ctx, env.Exit)
@@ -95,13 +95,20 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer release()
+	if d, err = clusterdir.Open(d.Path); err != nil {
+		return err
+	}
 	orch := orchestratorThrough(env, cpClient)
+	if err := orch.CheckOnCluster(ctx, unbuilt(app, d.Cluster.Domain)); err != nil {
+		return err
+	}
 
 	images, err := buildAll(ctx, env, d, app, cp, cpClient, orch)
 	if err != nil {
 		return err
 	}
-	err = orch.Deploy(ctx, toRun(app, images, secrets), func(step orchestrator.Step) {
+	run := toRun(app, images, secrets, d.Cluster.Domain)
+	err = orch.Deploy(ctx, run, func(step orchestrator.Step) {
 		switch step {
 		case orchestrator.WaitingForCluster:
 			say(env, "Waiting for cert-manager and Traefik...")
@@ -117,35 +124,45 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := keepRunning(ctx, cp, cpClient, images); err != nil {
 		return err
 	}
-	fmt.Fprintf(env.Stdout, "Deployed %s to %s\n", app.Name, d.Cluster.Ref)
-	var printed []string
-	for _, c := range app.Containers {
-		if ref, ok := images[c.Name]; ok && !slices.Contains(printed, ref) {
-			fmt.Fprintf(env.Stdout, "Image: %s\n", ref)
-			printed = append(printed, ref)
-		}
-	}
-	for _, c := range app.Containers {
-		if c.Host == "" {
-			continue
-		}
-		if err := orch.Certificate(ctx, app.Name, c.Name); err != nil {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
+	// deployed prints the result: the app, its images, and the URL of
+	// each of hosts.
+	deployed := func(hosts []string) {
+		fmt.Fprintf(env.Stdout, "Deployed %s to %s\n", app.Name, d.Cluster.Ref)
+		var printed []string
+		for _, c := range app.Containers {
+			if ref, ok := images[c.Name]; ok && !slices.Contains(printed, ref) {
+				fmt.Fprintf(env.Stdout, "Image: %s\n", ref)
+				printed = append(printed, ref)
 			}
-			fmt.Fprintf(env.Stderr, "Warning: %s has no certificate yet: %v\n", c.Host, err)
 		}
-		fmt.Fprintf(env.Stdout, "URL: https://%s\n", c.Host)
+		for _, host := range hosts {
+			fmt.Fprintf(env.Stdout, "URL: https://%s\n", host)
+		}
 	}
+	var hosts []string
+	for _, c := range run.Containers {
+		for _, host := range run.Hosts(c) {
+			say(env, "Waiting for the certificate of %s...", host)
+			if err := orch.Certificate(ctx, app.Name, host); err != nil {
+				if ctx.Err() != nil {
+					deployed(nil)
+					return context.Cause(ctx)
+				}
+				fmt.Fprintf(env.Stderr, "Warning: %s has no certificate yet: %v\n", host, err)
+			}
+			hosts = append(hosts, host)
+		}
+	}
+	deployed(hosts)
 	return nil
 }
 
-// toRun is app as an orchestrator runs it: with images, those built for
-// its containers, by container name, and secrets, the values of its
-// secrets by name. The containers of an app with manifests or a chart
+// toRun is app as an orchestrator runs it on a cluster whose domain is
+// domain: with images, those built for its containers, by container
+// name, and secrets, the values of its secrets by name. The containers of an app with manifests or a chart
 // are its images.
-func toRun(app *deployfile.App, images, secrets map[string]string) model.App {
-	out := model.App{Name: app.Name, Manifests: app.Manifests, Chart: app.Chart}
+func toRun(app *deployfile.App, images, secrets map[string]string, domain string) model.App {
+	out := model.App{Name: app.Name, Manifests: app.Manifests, Chart: app.Chart, Domain: domain}
 	if len(app.Secrets) > 0 {
 		out.Secrets = map[string]string{}
 		for _, name := range app.Secrets {
@@ -160,14 +177,15 @@ func toRun(app *deployfile.App, images, secrets map[string]string) model.App {
 	}
 	for _, c := range app.Containers {
 		run := model.Container{
-			Name:      c.Name,
-			Image:     cmp.Or(c.Image, images[c.Name]),
-			Command:   c.Command,
-			Port:      c.Port,
-			Host:      c.Host,
-			Replicas:  c.Replicas,
-			Rolling:   c.Rolling,
-			StopDelay: c.StopDelay,
+			Name:        c.Name,
+			Image:       cmp.Or(c.Image, images[c.Name]),
+			Command:     c.Command,
+			Port:        c.Port,
+			Host:        c.Host,
+			DefaultHost: c.DefaultHost,
+			Replicas:    c.Replicas,
+			Rolling:     c.Rolling,
+			StopDelay:   c.StopDelay,
 		}
 		if len(c.Env) > 0 {
 			run.Env = map[string]model.Value{}
@@ -208,17 +226,17 @@ func commandOf(c deployfile.Command) model.Command {
 	return out
 }
 
-// unbuilt is app as an orchestrator runs it, before anything is built
-// or read: each image to build is its repository in the cluster's
+// unbuilt is app as an orchestrator runs it on a cluster whose domain is
+// domain, before anything is built or read: each image to build is its repository in the cluster's
 // registry, and each secret is empty.
-func unbuilt(app *deployfile.App) model.App {
+func unbuilt(app *deployfile.App, domain string) model.App {
 	images := map[string]string{}
 	for _, c := range app.Containers {
 		if c.Build != nil {
 			images[c.Name] = registry.Name + "/" + app.Name + "/" + c.Name
 		}
 	}
-	return toRun(app, images, nil)
+	return toRun(app, images, nil, domain)
 }
 
 // buildAll builds and pushes the images of app's containers, which it

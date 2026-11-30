@@ -104,6 +104,23 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 		"manifests":      {Name: "web", Manifests: manifests, Images: map[string]string{"web": "moostack.local/web@sha256:2222", "jobs": "moostack.local/web/jobs@sha256:4444"}, Secrets: map[string]string{"TOKEN": "t"}},
 		"chart":          {Name: "web", Chart: chart, Images: map[string]string{"web": "moostack.local/web@sha256:3333", "jobs": "moostack.local/web/jobs@sha256:4444"}},
 		"chart-no-image": {Name: "web", Chart: chart},
+		"default-host": {
+			Name:   "shop",
+			Domain: "c1.example.com",
+			Containers: []model.Container{
+				{Name: "api", Image: "example.test/api:1", Port: 8080, DefaultHost: true, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up"}},
+				{Name: "cache", Image: "valkey/valkey:8", Port: 6379, Replicas: 1},
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Host: "shop.example.com", DefaultHost: true, Replicas: 1},
+			},
+		},
+		"default-host-no-domain": {
+			Name: "shop",
+			Containers: []model.Container{
+				{Name: "api", Image: "example.test/api:1", Port: 8080, DefaultHost: true, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up"}},
+				{Name: "cache", Image: "valkey/valkey:8", Port: 6379, Replicas: 1},
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Host: "shop.example.com", DefaultHost: true, Replicas: 1},
+			},
+		},
 	} {
 		cluster, own, err := k3s.Objects(app)
 		if err != nil {
@@ -169,6 +186,43 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"a certificate's Secret named as the app's, without secrets": {model.App{Name: "web-tls", Containers: web}, ""},
 		"a container named as the app's Secret would be, without a host": {
 			model.App{Name: "web-tls", Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}, Secrets: map[string]string{"A": "1"}}, "",
+		},
+		"a default host without a port": {
+			model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true}}},
+			"containers: web: default_host: the container has no port",
+		},
+		"a default host's label of 63 characters": {model.App{Name: long[:59], Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}}, ""},
+		"a default host's label of 64 characters": {
+			model.App{Name: long[:60], Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}},
+			"containers: web: default_host: " + long[:60] + "-web is longer than 63 characters; shorten the app's name or the container's",
+		},
+		"a label of 64 characters that no container asks for": {model.App{Name: long[:60], Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}}, ""},
+		"a default host of 253 characters": {
+			model.App{Name: "shop", Domain: domainOf(253 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}}, "",
+		},
+		"a default host of 254 characters": {
+			model.App{Name: "shop", Domain: domainOf(254 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}},
+			"containers: web: default_host: shop-web under the cluster domain is longer than 253 characters; shorten the app's name or the container's",
+		},
+		"a domain of 254 characters that no container asks for a host under": {
+			model.App{Name: "shop", Domain: domainOf(254), Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}}, "",
+		},
+		"a default host that is the host of a container of the app": {
+			model.App{Name: "shop", Domain: "c1.example.com", Containers: []model.Container{
+				{Name: "api", Image: "i", Port: 80, Host: "shop-web.c1.example.com"},
+				{Name: "web", Image: "i", Port: 80, DefaultHost: true},
+			}},
+			"containers: web: default_host: shop-web.c1.example.com is api's host already",
+		},
+		"a default host that is the container's own host": {
+			model.App{Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Host: "shop-web.c1.example.com", DefaultHost: true}}},
+			"containers: web: default_host: shop-web.c1.example.com is web's host already",
+		},
+		"a host that would be a default host under another domain": {
+			model.App{Name: "shop", Domain: "c2.example.com", Containers: []model.Container{
+				{Name: "api", Image: "i", Port: 80, Host: "shop-web.c1.example.com"},
+				{Name: "web", Image: "i", Port: 80, DefaultHost: true},
+			}}, "",
 		},
 		"nothing to run":                                     {model.App{Name: "shop"}, "the app has no containers, manifests or chart"},
 		"a directory without manifests":                      {model.App{Name: "shop", Manifests: noManifests}, noManifests + " has no manifests, files ending in .yaml, .yml or .json"},
@@ -241,6 +295,15 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
 	}
+}
+
+// domainOf is a domain of n characters.
+func domainOf(n int) string {
+	d := "e"
+	for len(d) < n {
+		d = strings.Repeat("d", min(63, n-len(d)-1)) + "." + d
+	}
+	return d
 }
 
 // packed are the paths of the files in the chart that the HelmChart of
@@ -463,6 +526,9 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 			return b.String()
 		}
 		app := model.App{Name: name(70)}
+		if rng.IntN(3) > 0 {
+			app.Domain = "c1.example.com"
+		}
 		if rng.IntN(3) == 0 {
 			app.Chart = chart
 		} else {
@@ -476,6 +542,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 					if rng.IntN(2) == 0 {
 						c.Host = "a.example.com"
 					}
+					c.DefaultHost = rng.IntN(2) == 0
 				}
 				if !containsName(app.Containers, c.Name) {
 					app.Containers = append(app.Containers, c)
@@ -495,6 +562,16 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 				"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
 					"restartPolicy": "Never", "containers": []any{map[string]any{"name": "helm", "image": "example.test/helm"}},
 				}}},
+			}})
+		}
+		for _, o := range slices.Clone(objs) {
+			tls, _, _ := unstructured.NestedSlice(o.Object, "spec", "tls")
+			if o.GetKind() != "Ingress" || len(tls) != 1 {
+				continue
+			}
+			objs = append(objs, &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata": map[string]any{"name": tls[0].(map[string]any)["secretName"], "namespace": app.Name},
 			}})
 		}
 		for _, o := range objs {

@@ -53,11 +53,12 @@ func TestWithoutHostsTheContractSkipsWhatItTestsOfNodesAndPasses(t *testing.T) {
 func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error {
 	host := orchestratortest.Host{}
 	return map[string]func(f *orchestratortest.Fake) error{
-		"Check": func(f *orchestratortest.Fake) error { return f.Check(model.App{Name: "shop"}) },
+		"Check":          func(f *orchestratortest.Fake) error { return f.Check(model.App{Name: "shop"}) },
+		"CheckOnCluster": func(f *orchestratortest.Fake) error { return f.CheckOnCluster(ctx, model.App{Name: "shop"}) },
 		"Deploy": func(f *orchestratortest.Fake) error {
 			return f.Deploy(ctx, model.App{Name: "new"}, func(orchestrator.Step) {})
 		},
-		"Certificate": func(f *orchestratortest.Fake) error { return f.Certificate(ctx, "shop", "web") },
+		"Certificate": func(f *orchestratortest.Fake) error { return f.Certificate(ctx, "shop", "shop.example.test") },
 		"Remove":      func(f *orchestratortest.Fake) error { return f.Remove(ctx, "shop") },
 		"Logs": func(f *orchestratortest.Fake) error {
 			return f.Logs(ctx, "shop", orchestrator.LogOptions{}, &bytes.Buffer{})
@@ -203,10 +204,11 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 			app := fmt.Sprintf("app-%d", w)
 			node := fmt.Sprintf("node-%d", w)
 			for i := range rounds {
-				deployed := model.App{Name: app, Containers: []model.Container{{Name: "web", Image: fmt.Sprintf("example.test/web:%d", i), Host: app + ".example.test"}}}
+				deployed := model.App{Name: app, Domain: "c1.example.test", Containers: []model.Container{{Name: "web", Image: fmt.Sprintf("example.test/web:%d", i), Port: 80, Host: app + ".example.test", DefaultHost: true}}}
 				err := errors.Join(
 					f.Deploy(ctx, deployed, func(orchestrator.Step) {}),
-					f.Certificate(ctx, app, "web"),
+					f.CheckOnCluster(ctx, deployed),
+					f.Certificate(ctx, app, app+".example.test"),
 					f.Logs(ctx, app, orchestrator.LogOptions{}, io.Discard),
 					f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: node}, func(orchestrator.Step) {}),
 					f.RunConsole(ctx, "example.test/console:1", nil),
@@ -461,12 +463,12 @@ func TestTheFakeRefusesWhatItCantDo(t *testing.T) {
 	if err := f.Deploy(ctx, model.App{Name: "shop", Containers: []model.Container{{Name: "web", Host: "shop.example.test"}, {Name: "worker"}}}, func(orchestrator.Step) {}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Certificate(ctx, "blog", "web"); !errors.Is(err, orchestrator.ErrNoApp) {
+	if err := f.Certificate(ctx, "blog", "shop.example.test"); !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Certificate of an app the fake doesn't have: %v, want ErrNoApp", err)
 	}
-	for _, container := range []string{"worker", "cron"} {
-		if err := f.Certificate(ctx, "shop", container); err == nil {
-			t.Errorf("Certificate of %s, which has no host, succeeded", container)
+	for _, host := range []string{"", "web", "blog.example.test"} {
+		if err := f.Certificate(ctx, "shop", host); err == nil {
+			t.Errorf("Certificate of %q, which the app isn't served at, succeeded", host)
 		}
 	}
 	if err := f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1"}, func(orchestrator.Step) {}); err != nil {
@@ -801,5 +803,126 @@ func TestTheFakeServesTheConsoleAtTheLastHostTakenAndKeepsItThroughACallThatFail
 	}
 	if err := f.ServeConsoleAt(ctx, ""); err != nil || f.ConsoleHost() != "" {
 		t.Errorf("ServeConsoleAt without a host: %v, and the console is served at %q", err, f.ConsoleHost())
+	}
+}
+
+func TestADeployOfTheFakeIsRefusedForALabelDeployedWhileItToldItsFirstStep(t *testing.T) {
+	ctx := context.Background()
+	f := &orchestratortest.Fake{}
+	one := func(app, container string) model.App {
+		return model.App{Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 80, DefaultHost: true}}}
+	}
+	var between error
+	err := f.Deploy(ctx, one("shop-a", "b"), func(s orchestrator.Step) {
+		if s == orchestrator.Applying {
+			between = f.Deploy(ctx, one("shop", "a-b"), func(orchestrator.Step) {})
+		}
+	})
+	if want := "containers: b: default_host: shop-a-b is the default host of shop's a-b already; rename the app or the container"; between != nil || err == nil || err.Error() != want {
+		t.Errorf("the deploy made during the first step: %v; the deploy that told the step: %v, want it refused for shop's label", between, err)
+	}
+	apps, _ := f.Apps(ctx)
+	if len(apps) != 1 || apps[0].Name != "shop" {
+		t.Errorf("the apps after two deploys of one label at once are %+v, want shop alone", apps)
+	}
+}
+
+// TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel runs
+// generated sequences of deploys and removals of apps whose names and
+// containers' names join to few labels, each container asking for a
+// default host, having as its own host what another's default host
+// would be, or neither, with a domain or without. After each it
+// compares CheckOnCluster's and Deploy's answer, and the hosts of every
+// app, with a model.
+func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing.T) {
+	ctx := context.Background()
+	const domain = "c1.example.test"
+	names := []string{"shop", "shop-a", "shop-a-b"}
+	containers := []string{"b", "c", "a-b", "b-c", "a-b-c"}
+	refusals := map[bool]int{}
+	for seed := range uint64(300) {
+		rng := rand.New(rand.NewPCG(seed, 15))
+		f := &orchestratortest.Fake{}
+		// asked are the labels each deployed app asks for, own its
+		// containers' hosts, and served the hosts it is served at.
+		asked, own, served := map[string][]string{}, map[string][]string{}, map[string][]string{}
+		for step := range 25 {
+			app := model.App{Name: names[rng.IntN(len(names))]}
+			if rng.IntN(6) == 0 {
+				_, had := asked[app.Name]
+				if err := f.Remove(ctx, app.Name); had != (err == nil) {
+					t.Fatalf("seed %d, step %d: Remove of %s: %v, with the app there: %t", seed, step, app.Name, err, had)
+				}
+				delete(asked, app.Name)
+				delete(own, app.Name)
+				delete(served, app.Name)
+				continue
+			}
+			if rng.IntN(3) > 0 {
+				app.Domain = domain
+			}
+			labels, hosts, at := []string{}, []string{}, []string{}
+			for _, name := range containers {
+				if rng.IntN(2) == 0 {
+					continue
+				}
+				c := model.Container{Name: name, Image: "example.test/web:1", Port: 80}
+				switch rng.IntN(4) {
+				case 0:
+				case 1:
+					c.Host = names[rng.IntN(len(names))] + "-" + containers[rng.IntN(len(containers))] + "." + domain
+					if slices.Contains(hosts, c.Host) {
+						c.Host = ""
+						break
+					}
+					hosts = append(hosts, c.Host)
+					at = append(at, c.Host)
+				default:
+					c.DefaultHost = true
+					labels = append(labels, app.Name+"-"+name)
+					if app.Domain != "" {
+						at = append(at, app.Name+"-"+name+"."+domain)
+					}
+				}
+				app.Containers = append(app.Containers, c)
+			}
+			refused := false
+			for _, label := range labels {
+				refused = refused || app.Domain != "" && slices.Contains(hosts, label+"."+domain)
+			}
+			for other := range asked {
+				if other == app.Name {
+					continue
+				}
+				for _, label := range labels {
+					refused = refused || slices.Contains(asked[other], label) || app.Domain != "" && slices.Contains(own[other], label+"."+domain)
+				}
+				for _, host := range hosts {
+					refused = refused || app.Domain != "" && slices.Contains(asked[other], strings.TrimSuffix(host, "."+domain))
+				}
+			}
+			checked := f.CheckOnCluster(ctx, app)
+			err := f.Deploy(ctx, app, func(orchestrator.Step) {})
+			if (checked != nil) != refused || (err != nil) != refused {
+				t.Fatalf("seed %d, step %d: with %v asked for and the hosts %v, %s under the domain %q asking for %q with the hosts %q: CheckOnCluster %v, Deploy %v, want a refusal: %t", seed, step, asked, own, app.Name, app.Domain, labels, hosts, checked, err, refused)
+			}
+			refusals[refused]++
+			if !refused {
+				asked[app.Name], own[app.Name], served[app.Name] = labels, hosts, at
+			}
+			apps, err := f.Apps(ctx)
+			if err != nil || len(apps) != len(served) {
+				t.Fatalf("seed %d, step %d: Apps has %d apps, %v, the model %d", seed, step, len(apps), err, len(served))
+			}
+			for _, a := range apps {
+				got, want := slices.Sorted(slices.Values(a.Hosts)), slices.Sorted(slices.Values(served[a.Name]))
+				if !slices.Equal(got, want) {
+					t.Fatalf("seed %d, step %d: %s is served at %q, the model has %q", seed, step, a.Name, got, want)
+				}
+			}
+		}
+	}
+	if refusals[true] < 100 || refusals[false] < 100 {
+		t.Errorf("%d deploys were refused and %d taken, too few of one to say anything", refusals[true], refusals[false])
 	}
 }

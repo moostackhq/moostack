@@ -62,7 +62,9 @@ func testHostKey(t testing.TB) ssh.PublicKey {
 // fakeCluster is a set of hosts and the cluster the orchestrator makes
 // of them, as mooctl's commands see them.
 type fakeCluster struct {
-	// unissued is the name of a certificate that is never issued.
+	// onLock, if set, is called as the operation lock is given.
+	onLock func()
+	// unissued is a host whose certificate is never issued.
 	unissued string
 	t        testing.TB
 	mu       sync.Mutex
@@ -451,8 +453,14 @@ func (o *fakeOrchestrator) Check(app model.App) error {
 	return o.Fake.Check(app)
 }
 
-// Deploy tells WaitingForCluster and waits while the cluster's services
-// are down, and fails if they don't come up. A deployed app is one the
+func (o *fakeOrchestrator) CheckOnCluster(ctx context.Context, app model.App) error {
+	o.called("CheckOnCluster %s", app.Name)
+	return o.Fake.CheckOnCluster(ctx, app)
+}
+
+// Deploy refuses what the fake's CheckOnCluster does. Then it tells
+// WaitingForCluster and waits while the cluster's services are down,
+// and fails if they don't come up. A deployed app is one the
 // fake cluster has.
 func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(orchestrator.Step)) error {
 	o.called("Deploy %s", app.Name)
@@ -460,6 +468,9 @@ func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(
 		if err := o.onDeploy(ctx); err != nil {
 			return err
 		}
+	}
+	if err := o.Fake.CheckOnCluster(ctx, app); err != nil {
+		return err
 	}
 	o.c.mu.Lock()
 	down, comeUp := o.c.servicesDown, o.c.servicesComeUp
@@ -486,15 +497,15 @@ func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(
 }
 
 // Certificate fails for the certificate the fake cluster never issues.
-func (o *fakeOrchestrator) Certificate(ctx context.Context, app, container string) error {
-	o.called("Certificate %s %s", app, container)
+func (o *fakeOrchestrator) Certificate(ctx context.Context, app, host string) error {
+	o.called("Certificate %s %s", app, host)
 	if o.onCertificate != nil {
 		o.onCertificate()
 	}
-	if o.c.unissued == container+"-tls" {
+	if o.c.unissued == host {
 		return errors.New("the challenge is pending")
 	}
-	return o.Fake.Certificate(ctx, app, container)
+	return o.Fake.Certificate(ctx, app, host)
 }
 
 func (o *fakeOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
@@ -783,6 +794,9 @@ func (f *fakeConn) Lock(context.Context) (held, error) {
 	}
 	f.c.locked = true
 	f.c.lock = &fakeLock{c: f.c, done: make(chan struct{})}
+	if f.c.onLock != nil {
+		f.c.onLock()
+	}
 	return f.c.lock, nil
 }
 

@@ -66,8 +66,11 @@ type Container struct {
 	Command []string
 	// Port is the port the container listens on, 0 if none.
 	Port int
-	// Host is the host name the container is served at; none if empty.
+	// Host is the container's own host name, which it is served at; empty
+	// if it has none.
 	Host string
+	// DefaultHost says the container asks for a default host.
+	DefaultHost bool
 	// Replicas is how many replicas of the container run.
 	Replicas int
 	// Env are the container's environment values, by variable.
@@ -150,16 +153,17 @@ type file struct {
 	Name       string    `yaml:"name"`
 	Cluster    string    `yaml:"cluster"`
 	Containers map[string]*struct {
-		Build    *build               `yaml:"build"`
-		Image    string               `yaml:"image"`
-		Command  []string             `yaml:"command"`
-		Port     *int                 `yaml:"port"`
-		Host     string               `yaml:"host"`
-		Replicas *int                 `yaml:"replicas"`
-		Env      map[string]yaml.Node `yaml:"env"`
-		Volumes  map[string]string    `yaml:"volumes"`
-		PreStart *command             `yaml:"pre_start"`
-		Cron     map[string]*struct {
+		Build       *build               `yaml:"build"`
+		Image       string               `yaml:"image"`
+		Command     []string             `yaml:"command"`
+		Port        *int                 `yaml:"port"`
+		Host        string               `yaml:"host"`
+		DefaultHost *bool                `yaml:"default_host"`
+		Replicas    *int                 `yaml:"replicas"`
+		Env         map[string]yaml.Node `yaml:"env"`
+		Volumes     map[string]string    `yaml:"volumes"`
+		PreStart    *command             `yaml:"pre_start"`
+		Cron        map[string]*struct {
 			Schedule string `yaml:"schedule"`
 			command  `yaml:",inline"`
 		} `yaml:"cron"`
@@ -328,6 +332,7 @@ func parse(dir string, data []byte) (*App, error) {
 				{"command", c.Command != nil},
 				{"port", c.Port != nil},
 				{"host", c.Host != ""},
+				{"default_host", c.DefaultHost != nil},
 				{"replicas", c.Replicas != nil},
 				{"env", c.Env != nil},
 				{"volumes", c.Volumes != nil},
@@ -380,6 +385,12 @@ func parse(dir string, data []byte) (*App, error) {
 				return nil, fmt.Errorf("containers: %s: host: %s is %s's already", name, c.Host, other)
 			}
 			hosts[c.Host] = name
+		}
+		if c.DefaultHost != nil && *c.DefaultHost {
+			if out.Port == 0 {
+				return nil, fmt.Errorf("containers: %s: default_host: give the port the container serves HTTP on too", name)
+			}
+			out.DefaultHost = true
 		}
 		if c.Replicas != nil {
 			if *c.Replicas < 0 {

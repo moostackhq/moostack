@@ -19,7 +19,7 @@ import (
 // of its DaemonSets on every node the DaemonSet is to run on; those of
 // them that are ready are its ready ones. Its images are those of the
 // containers these ask for, init containers left out, and its hosts
-// those of the rules of its namespace's Ingresses. If ctx ends
+// those of the rules of its namespace's Ingresses, each once. If ctx ends
 // otherwise than by its deadline, it fails with ctx's cause.
 func (b *Backend) Apps(ctx context.Context) ([]model.AppState, error) {
 	if ctx.Err() != nil {
@@ -87,7 +87,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 				continue
 			}
 			for _, r := range i.Spec.Rules {
-				if r.Host != "" {
+				if r.Host != "" && !slices.Contains(s.Hosts, r.Host) {
 					s.Hosts = append(s.Hosts, r.Host)
 				}
 			}

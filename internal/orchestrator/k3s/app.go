@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 // imageVar is what manifests name a built image with: ${image:web} is
@@ -63,6 +64,9 @@ const (
 	// recordName is the ConfigMap in an app's namespace that lists the
 	// objects its last deploy applied there.
 	recordName = "moostack-objects"
+	// defaultHostLabel is the label that marks the Service of a
+	// container that asks for a default host.
+	defaultHostLabel = "moostack.dev/default-host"
 	// maxChartApp is the longest name of an app with a chart, whose
 	// install job's name is at most 63 characters.
 	maxChartApp = 63 - len("helm-install-app-")
@@ -79,8 +83,14 @@ func namespaceOf(app string) string { return app }
 func secretOf(app string) string { return app }
 
 // tlsSecret is the name of the Secret, and of the Certificate, of the
-// certificate of the container called container.
+// certificate of the own host of the container called container.
 func tlsSecret(container string) string { return container + "-tls" }
+
+// defaultHostName is the name of the Ingress of the default host of the
+// container called container, and defaultHostSecret of the Secret, and
+// of the Certificate, of that host's certificate.
+func defaultHostName(container string) string   { return container + ".default-host" }
+func defaultHostSecret(container string) string { return container + ".default-host-tls" }
 
 // claimOf is the name of the PersistentVolumeClaim of the volume
 // called volume of the container called container.
@@ -104,7 +114,8 @@ func chartJob(app string) string { return "helm-install-" + chartName(app) }
 // name, a container whose
 // certificate's Secret would be named as the app's, a container with
 // an environment value that isn't a variable's name or that names a
-// secret the app doesn't have, a volume or a scheduled command whose
+// secret the app doesn't have, a default host that CheckDefaultHosts
+// refuses, a volume or a scheduled command whose
 // name isn't a DNS label that starts with a letter, two whose objects
 // would be named alike, a container named preStart that has a command
 // before the start, a scheduled command whose CronJob's name would
@@ -125,6 +136,9 @@ func checkNames(app model.App) error {
 	}
 	if strings.HasPrefix(app.Name, "kube-") || slices.Contains(ownNamespaces, app.Name) {
 		return fmt.Errorf("name: %q is a namespace of the cluster's own", app.Name)
+	}
+	if err := orchestrator.CheckDefaultHosts(app); err != nil {
+		return err
 	}
 	if app.Chart != "" && len(app.Name) > maxChartApp {
 		return fmt.Errorf("name: %q is longer than %d characters, the most an app with a chart can have", app.Name, maxChartApp)
@@ -291,8 +305,9 @@ func env(app model.App, c model.Container) []any {
 
 // containerObjects are the objects of the container c: the
 // PersistentVolumeClaims of its volumes, its Deployment, the CronJobs
-// of its scheduled commands, its Service if it has a port, and its
-// Ingress if it has a host.
+// of its scheduled commands, its Service if it has a port, marked with
+// defaultHostLabel if it asks for a default host, its Ingress if it
+// has a host, and another for its default host if it has one.
 func containerObjects(app model.App, c model.Container) []any {
 	labels := labels(app)
 	labels[containerLabel] = c.Name
@@ -408,37 +423,50 @@ func containerObjects(app model.App, c model.Container) []any {
 	if c.Port == 0 {
 		return docs
 	}
+	service := meta()
+	if c.DefaultHost {
+		marked := maps.Clone(labels)
+		marked[defaultHostLabel] = "true"
+		service["labels"] = marked
+	}
 	docs = append(docs, map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Service",
-		"metadata":   meta(),
+		"metadata":   service,
 		"spec": map[string]any{
 			"selector": labels,
 			"ports":    []any{map[string]any{"port": c.Port, "targetPort": c.Port}},
 		},
 	})
-	if c.Host == "" {
-		return docs
+	// ingress serves c at host, with the certificate kept in secret.
+	ingress := func(name, host, secret string) {
+		metadata := named(name)
+		metadata["annotations"] = map[string]string{"cert-manager.io/cluster-issuer": issuer}
+		docs = append(docs, map[string]any{
+			"apiVersion": "networking.k8s.io/v1",
+			"kind":       "Ingress",
+			"metadata":   metadata,
+			"spec": map[string]any{
+				"ingressClassName": "traefik",
+				"tls":              []any{map[string]any{"hosts": []string{host}, "secretName": secret}},
+				"rules": []any{map[string]any{
+					"host": host,
+					"http": map[string]any{"paths": []any{map[string]any{
+						"path":     "/",
+						"pathType": "Prefix",
+						"backend":  map[string]any{"service": map[string]any{"name": c.Name, "port": map[string]any{"number": c.Port}}},
+					}}},
+				}},
+			},
+		})
 	}
-	ingress := meta()
-	ingress["annotations"] = map[string]string{"cert-manager.io/cluster-issuer": issuer}
-	return append(docs, map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "Ingress",
-		"metadata":   ingress,
-		"spec": map[string]any{
-			"ingressClassName": "traefik",
-			"tls":              []any{map[string]any{"hosts": []string{c.Host}, "secretName": tlsSecret(c.Name)}},
-			"rules": []any{map[string]any{
-				"host": c.Host,
-				"http": map[string]any{"paths": []any{map[string]any{
-					"path":     "/",
-					"pathType": "Prefix",
-					"backend":  map[string]any{"service": map[string]any{"name": c.Name, "port": map[string]any{"number": c.Port}}},
-				}}},
-			}},
-		},
-	})
+	if c.Host != "" {
+		ingress(c.Name, c.Host, tlsSecret(c.Name))
+	}
+	if host := app.DefaultHost(c); host != "" {
+		ingress(defaultHostName(c.Name), host, defaultHostSecret(c.Name))
+	}
+	return docs
 }
 
 // readiness is the check a replica of c passes before it takes

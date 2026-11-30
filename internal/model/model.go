@@ -18,16 +18,45 @@ type App struct {
 	Images map[string]string
 	// Secrets are the app's secrets' values, by name.
 	Secrets map[string]string
+	// Domain is the cluster domain, empty on a cluster without one.
+	Domain string
+}
+
+// DefaultHostLabel is the first label of the default host of the
+// container called container of the app called app.
+func DefaultHostLabel(app, container string) string { return app + "-" + container }
+
+// Hosts are the hosts a's container c is served at: its own, then its
+// default host.
+func (a App) Hosts(c Container) []string {
+	var hosts []string
+	for _, host := range []string{c.Host, a.DefaultHost(c)} {
+		if host != "" {
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts
+}
+
+// DefaultHost is the default host of a's container c: its label under
+// a's Domain. It is empty if c asks for none or a has no Domain.
+func (a App) DefaultHost(c Container) string {
+	if !c.DefaultHost || a.Domain == "" {
+		return ""
+	}
+	return DefaultHostLabel(a.Name, c.Name) + "." + a.Domain
 }
 
 type Container struct {
 	Name string
 	// Image is the image as nodes pull it.
-	Image    string
-	Command  []string
-	Port     int
-	Host     string
-	Replicas int
+	Image   string
+	Command []string
+	Port    int
+	Host    string
+	// DefaultHost says the container asks for a default host.
+	DefaultHost bool
+	Replicas    int
 	// Env are the container's environment values, by variable.
 	Env map[string]Value
 	// Volumes are the directories of the container that outlive its

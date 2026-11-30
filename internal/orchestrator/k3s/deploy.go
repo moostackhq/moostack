@@ -12,6 +12,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,14 +37,90 @@ const (
 	// chart's install, for the removal of its chart and for the removal
 	// of its namespace.
 	rolloutTimeout = 5 * time.Minute
-	// certificateTimeout bounds waiting for a container's certificate.
+	// certificateTimeout bounds waiting for a host's certificate.
 	certificateTimeout = 2 * time.Minute
 	// chartFailures is how many failed pods of a chart's install job
 	// fail the install.
 	chartFailures = 3
 )
 
-// Deploy refuses app as Check does. It waits for the cluster's own
+// CheckOnCluster refuses app as Check does. A container of another app
+// asks for a default host if a Service of that app's namespace, labelled
+// with its app and its container, is marked with defaultHostLabel. It
+// refuses a container of app that asks for a default host whose label
+// is such a container's, one whose default host an Ingress of another
+// namespace has a rule for, naming that namespace as the app, and one
+// whose Host is such a container's default host under app's Domain. If ctx ends otherwise than by its
+// deadline, it fails with ctx's cause.
+func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err := b.Check(app); err != nil {
+		return err
+	}
+	a, err := b.connect(ctx)
+	if err != nil {
+		return err
+	}
+	return causeIfEnded(ctx, a.checkDefaultHosts(ctx, app))
+}
+
+func (a *api) checkDefaultHosts(ctx context.Context, app model.App) error {
+	asks := slices.ContainsFunc(app.Containers, func(c model.Container) bool { return c.DefaultHost })
+	hosts := app.Domain != "" && slices.ContainsFunc(app.Containers, func(c model.Container) bool { return c.Host != "" })
+	if !asks && !hosts {
+		return nil
+	}
+	services, err := a.client.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: defaultHostLabel + "=true"})
+	if err != nil {
+		return fmt.Errorf("listing the containers that ask for a default host: %w", err)
+	}
+	// asking are the containers of other apps that ask for a default
+	// host.
+	type asker struct{ app, container string }
+	var asking []asker
+	for _, s := range services.Items {
+		other := asker{s.Labels[appLabel], s.Labels[containerLabel]}
+		if other.app != app.Name && s.Namespace == namespaceOf(other.app) && other.container != "" {
+			asking = append(asking, other)
+		}
+	}
+	var ingresses []networkingv1.Ingress
+	if asks && app.Domain != "" {
+		list, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("listing the hosts that are served: %w", err)
+		}
+		ingresses = list.Items
+	}
+	for _, c := range app.Containers {
+		label, host := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
+		for _, other := range asking {
+			theirs := model.DefaultHostLabel(other.app, other.container)
+			if c.DefaultHost && theirs == label {
+				return orchestrator.LabelTaken(c.Name, label, other.app, other.container)
+			}
+			if c.Host != "" && app.Domain != "" && theirs+"."+app.Domain == c.Host {
+				return orchestrator.HostTaken(c.Name, c.Host, other.app, other.container)
+			}
+		}
+		if host == "" {
+			continue
+		}
+		for _, i := range ingresses {
+			if i.Namespace == namespaceOf(app.Name) {
+				continue
+			}
+			if slices.ContainsFunc(i.Spec.Rules, func(r networkingv1.IngressRule) bool { return r.Host == host }) {
+				return orchestrator.DefaultHostTaken(c.Name, host, i.Namespace)
+			}
+		}
+	}
+	return nil
+}
+
+// Deploy refuses app as CheckOnCluster does. It waits for the cluster's own
 // services, telling WaitingForCluster if they aren't ready. Then it
 // applies app's objects server side: its namespace and HelmChart, then
 // the objects of its namespace, which it writes to the record before
@@ -91,6 +168,9 @@ func (b *Backend) deploy(ctx context.Context, app model.App, step func(orchestra
 	}
 	a, err := b.connect(ctx)
 	if err != nil {
+		return err
+	}
+	if err := a.checkDefaultHosts(ctx, app); err != nil {
 		return err
 	}
 	missing, err := a.missingServices(ctx)
@@ -623,18 +703,20 @@ func (a *api) jobLog(ctx context.Context, name string) string {
 	return strings.TrimSpace(string(log))
 }
 
-// Certificate waits until the Certificate of the container's host is
-// issued as it is now, by a Ready condition that isn't of an earlier
-// generation of it, for certificateTimeout or until ctx's deadline, and then
-// fails with what cert-manager says of it.
-func (b *Backend) Certificate(ctx context.Context, app, container string) error {
+// Certificate waits until the Certificate of host is issued as it is
+// now, by a Ready condition that isn't of an earlier generation of it,
+// for certificateTimeout or until ctx's deadline, and then fails with
+// what cert-manager says of it. The Certificate of host is the one
+// named as the Secret that an Ingress of the app's namespace keeps
+// host's certificate in, once it names host.
+func (b *Backend) Certificate(ctx context.Context, app, host string) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeIfEnded(ctx, b.certificate(ctx, app, container))
+	return causeIfEnded(ctx, b.certificate(ctx, app, host))
 }
 
-func (b *Backend) certificate(ctx context.Context, app, container string) error {
+func (b *Backend) certificate(ctx context.Context, app, host string) error {
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
@@ -645,12 +727,30 @@ func (b *Backend) certificate(ctx context.Context, app, container string) error 
 	}
 	said := "it isn't asked for yet"
 	err = poll(ctx, certificateTimeout, time.Second, func(ctx context.Context) (bool, error) {
-		cert, err := a.dynamic.Resource(certificates).Namespace(ns).Get(ctx, tlsSecret(container), metav1.GetOptions{})
+		ingresses, err := a.client.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		secret := ""
+		for _, i := range ingresses.Items {
+			for _, tls := range i.Spec.TLS {
+				if slices.Contains(tls.Hosts, host) {
+					secret = tls.SecretName
+				}
+			}
+		}
+		if secret == "" {
+			return false, nil
+		}
+		cert, err := a.dynamic.Resource(certificates).Namespace(ns).Get(ctx, secret, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
 		if err != nil {
 			return false, err
+		}
+		if names, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames"); !slices.Contains(names, host) {
+			return false, nil
 		}
 		var messages []string
 		conditions, _, _ := unstructured.NestedSlice(cert.Object, "status", "conditions")
