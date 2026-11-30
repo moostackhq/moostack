@@ -220,7 +220,7 @@ func (o *fakeOrchestrator) sync() {
 	o.c.mu.Lock()
 	want := maps.Clone(o.c.nodes)
 	o.c.mu.Unlock()
-	silent := func(orchestrator.Step) {}
+	silent := func(orchestrator.Progress) {}
 	for _, n := range has {
 		if _, ok := want[n.Name]; !ok {
 			o.Fake.RemoveNode(ctx, n.Name, nil, orchestrator.RemoveOptions{Unreachable: true}, silent)
@@ -274,7 +274,7 @@ func (o *fakeOrchestrator) Preflight(ctx context.Context, host orchestrator.Host
 // AddNode makes the fake host a node of the fake cluster, unless the
 // host fails its install or its start: then it tells Uninstalling and
 // leaves the host as it was.
-func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, step func(orchestrator.Step)) error {
+func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, step func(orchestrator.Progress)) error {
 	o.called("AddNode %s", n.Name)
 	o.sync()
 	h := hostOf(host)
@@ -282,18 +282,19 @@ func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, 
 	failInstall, failStart := h.failInstall, h.failStart
 	o.c.mu.Unlock()
 	if ctx.Err() == nil && (failInstall || failStart) {
-		step(orchestrator.Installing)
+		step(orchestrator.Progress{Step: orchestrator.Installing})
 		if failInstall {
-			step(orchestrator.Uninstalling)
+			step(orchestrator.Progress{Step: orchestrator.Uninstalling})
 			return errors.New("installing k3s: exit 1: install failed")
 		}
-		step(orchestrator.Starting)
-		step(orchestrator.WaitingForNode)
-		step(orchestrator.Uninstalling)
+		step(orchestrator.Progress{Step: orchestrator.Starting})
+		step(orchestrator.Progress{Step: orchestrator.WaitingForNode})
+		step(orchestrator.Progress{Step: orchestrator.Uninstalling})
 		return errors.New("starting k3s: exit 1: k3s-agent: token is invalid")
 	}
-	err := o.Fake.AddNode(ctx, host, n, func(s orchestrator.Step) {
-		step(s)
+	err := o.Fake.AddNode(ctx, host, n, func(p orchestrator.Progress) {
+		s := p.Step
+		step(p)
 		if s == orchestrator.Installing {
 			time.Sleep(20 * time.Millisecond)
 			if o.c.ran(h.target, "zot serve") {
@@ -348,18 +349,19 @@ func (o *fakeOrchestrator) uninstalled(host orchestrator.Host) error {
 // RemoveNode takes the node from the fake cluster, unless a host that
 // can be reached and wasn't uninstalled from is still that node: the
 // host registers the node again.
-func (o *fakeOrchestrator) RemoveNode(ctx context.Context, name string, host orchestrator.Host, opts orchestrator.RemoveOptions, step func(orchestrator.Step)) error {
+func (o *fakeOrchestrator) RemoveNode(ctx context.Context, name string, host orchestrator.Host, opts orchestrator.RemoveOptions, step func(orchestrator.Progress)) error {
 	o.called("RemoveNode %s", name)
 	o.sync()
 	o.c.mu.Lock()
 	o.removals[name] = opts
 	o.c.mu.Unlock()
 	var failed error
-	err := o.Fake.RemoveNode(ctx, name, host, opts, func(s orchestrator.Step) {
+	err := o.Fake.RemoveNode(ctx, name, host, opts, func(p orchestrator.Progress) {
+		s := p.Step
 		if failed != nil {
 			return
 		}
-		step(s)
+		step(p)
 		if failed = o.failRemovalAt[s]; failed != nil {
 			return
 		}
@@ -396,7 +398,7 @@ func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host
 }
 
 // RunConsole fails for a console that never gets ready.
-func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, addresses []netip.Addr) error {
+func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	o.called("RunConsole %s", image)
 	if o.onRunConsole != nil {
 		o.onRunConsole()
@@ -407,7 +409,7 @@ func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, address
 	if fails && ctx.Err() == nil {
 		return errors.New("the console isn't ready: deployment moostack-console: 0 of 1 replicas are updated and available")
 	}
-	if err := o.Fake.RunConsole(ctx, image, addresses); err != nil {
+	if err := o.Fake.RunConsole(ctx, image, addresses, tell); err != nil {
 		return err
 	}
 	o.c.mu.Lock()
@@ -447,7 +449,7 @@ func (o *fakeOrchestrator) ServeDefaultHostsUnder(ctx context.Context, domain st
 
 // stopConsole makes the cluster run no console.
 func (c *fakeCluster) stopConsole() {
-	c.orch.Fake.RunConsole(context.Background(), "", nil)
+	c.orch.Fake.RunConsole(context.Background(), "", nil, func(orchestrator.Progress) {})
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.consoleRuns = ""
@@ -473,7 +475,7 @@ func (o *fakeOrchestrator) CheckOnCluster(ctx context.Context, app model.App) er
 // WaitingForCluster and waits while the cluster's services are down,
 // and fails if they don't come up. A deployed app is one the
 // fake cluster has.
-func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(orchestrator.Step)) error {
+func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(orchestrator.Progress)) error {
 	o.called("Deploy %s", app.Name)
 	if o.onDeploy != nil {
 		if err := o.onDeploy(ctx); err != nil {
@@ -487,7 +489,7 @@ func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(
 	down, comeUp := o.c.servicesDown, o.c.servicesComeUp
 	o.c.mu.Unlock()
 	if down {
-		step(orchestrator.WaitingForCluster)
+		step(orchestrator.Progress{Step: orchestrator.WaitingForCluster})
 		if !comeUp {
 			return errors.New("the cluster isn't ready for apps: still waiting for the issuer moostack, Traefik")
 		}
@@ -508,15 +510,16 @@ func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(
 }
 
 // Certificate fails for the certificate the fake cluster never issues.
-func (o *fakeOrchestrator) Certificate(ctx context.Context, app, host string) error {
+func (o *fakeOrchestrator) Certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
 	o.called("Certificate %s %s", app, host)
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificate})
 	if o.onCertificate != nil {
 		o.onCertificate()
 	}
 	if o.c.unissued == host {
 		return errors.New("the challenge is pending")
 	}
-	return o.Fake.Certificate(ctx, app, host)
+	return o.Fake.Certificate(ctx, app, host, func(orchestrator.Progress) {})
 }
 
 func (o *fakeOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
@@ -532,12 +535,12 @@ func (o *fakeOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
 }
 
 // Remove removes the app from the fake cluster as well.
-func (o *fakeOrchestrator) Remove(ctx context.Context, app string) error {
+func (o *fakeOrchestrator) Remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
 	o.called("Remove %s", app)
 	if o.onRemove != nil {
 		o.onRemove()
 	}
-	if err := o.Fake.Remove(ctx, app); err != nil {
+	if err := o.Fake.Remove(ctx, app, tell); err != nil {
 		return err
 	}
 	o.c.mu.Lock()
@@ -962,7 +965,7 @@ func certificateUntil(until time.Time, hosts ...string) tls.Certificate {
 func hasApp(t testing.TB, c *fakeCluster) {
 	t.Helper()
 	app := model.App{Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
-	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Step) {}); err != nil {
+	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 }

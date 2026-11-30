@@ -1,0 +1,6 @@
+Deploying shop to prod
+✓ Building web for linux/amd64
+✓ Pushing web  48 MB
+✓ Applying shop
+Warning: web has no health check; it counts as ready once it starts.
+✓ Waiting for shop to be ready

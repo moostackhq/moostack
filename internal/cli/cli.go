@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/urfave/cli/v3"
 	"golang.org/x/crypto/ssh"
@@ -22,6 +23,7 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
 	"github.com/moostackhq/moostack/internal/terminal"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
 // K3sVersion is the k3s version a new cluster pins.
@@ -334,4 +336,42 @@ func keyOptions(env Env, cmd *cli.Command, t terminal.Terminal) secretstore.KeyO
 // say prints a line of progress.
 func say(env Env, format string, args ...any) {
 	fmt.Fprintf(env.Stderr, format+"\n", args...)
+}
+
+// newReport is the report of a command's operation, written to
+// env.Stderr.
+func newReport(env Env) *tui.Report {
+	if f, ok := env.Stderr.(*os.File); ok {
+		return tui.New(f, tui.Detect(f, os.Getenv))
+	}
+	return tui.New(env.Stderr, tui.Options{})
+}
+
+// telling starts a step of r for each step a backend tells, under the
+// label label gives it, and ends the step before it as done. end ends
+// the last one: as failed if err isn't nil.
+func telling(r *tui.Report, label func(orchestrator.Step) string) (tell func(orchestrator.Progress), end func(err error)) {
+	var mu sync.Mutex
+	var running *tui.Step
+	tell = func(p orchestrator.Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		if running != nil {
+			running.Done()
+		}
+		running = r.Step(label(p.Step))
+	}
+	end = func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case running == nil:
+		case err != nil:
+			running.Fail()
+		default:
+			running.Done()
+		}
+		running = nil
+	}
+	return tell, end
 }

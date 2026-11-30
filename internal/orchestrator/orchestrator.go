@@ -30,14 +30,16 @@ type Orchestrator interface {
 	// no longer has, and returns once it runs. It refuses, with nothing
 	// changed, an app Check or CheckOnCluster does. A container with a
 	// Host is served there, and one that asks for a default host at
-	// the one app.DefaultHost gives, if any. It calls step as it starts
-	// each step.
-	Deploy(ctx context.Context, app model.App, step func(Step)) error
+	// the one app.DefaultHost gives, if any. It tells each step as it
+	// starts it: WaitingForCluster, Applying, WaitingForReady.
+	Deploy(ctx context.Context, app model.App, tell func(Progress)) error
 	// Certificate waits until host, which the app is served at, has its
-	// certificate. ErrNoApp if there is no such app.
-	Certificate(ctx context.Context, app, host string) error
-	// Remove removes the app. ErrNoApp if there is none.
-	Remove(ctx context.Context, app string) error
+	// certificate, and tells WaitingForCertificate. ErrNoApp if there is
+	// no such app.
+	Certificate(ctx context.Context, app, host string, tell func(Progress)) error
+	// Remove removes the app, and tells Removing. ErrNoApp if there is
+	// none.
+	Remove(ctx context.Context, app string, tell func(Progress)) error
 	// Logs writes the last lines of each container of the app's
 	// replicas to w, each line after its replica and container.
 	// ErrNoApp if there is no such app, ErrNoReplicas if it has no
@@ -59,24 +61,25 @@ type Orchestrator interface {
 	Preflight(ctx context.Context, host Host, want NodeRequest) (model.Node, error)
 	// AddNode makes host the node n and returns once the cluster has
 	// it. It refuses, telling no step, a node under the name of one
-	// the cluster has. It calls step as it starts each step: Installing, Starting,
-	// WaitingForNode, and Uninstalling if it fails. If it fails,
-	// nothing of it is left on host.
-	AddNode(ctx context.Context, host Host, n model.Node, step func(Step)) error
+	// the cluster has. It tells each step as it starts it: Installing,
+	// Starting, WaitingForNode, and Uninstalling if it fails. If it
+	// fails, nothing of it is left on host.
+	AddNode(ctx context.Context, host Host, n model.Node, tell func(Progress)) error
 	// RemoveNode moves what runs on the node elsewhere, uninstalls it
 	// from host and removes it from the cluster; host is nil if there
-	// is none to uninstall from. It calls step as it starts each step
-	// it has to do: Draining, Uninstalling, Deleting. It fails with a
+	// is none to uninstall from. It tells each step it has to do as it
+	// starts it: Draining, Uninstalling, Deleting. It fails with a
 	// *VolumesError for a node that holds volumes.
-	RemoveNode(ctx context.Context, name string, host Host, o RemoveOptions, step func(Step)) error
+	RemoveNode(ctx context.Context, name string, host Host, o RemoveOptions, tell func(Progress)) error
 	// Uninstall removes what AddNode put on host.
 	Uninstall(ctx context.Context, host Host, n model.Node) error
 	// Nodes are the cluster's nodes, ordered by name.
 	Nodes(ctx context.Context) ([]model.NodeState, error)
 
-	// RunConsole runs the console from image and returns once it is
-	// ready. ConsoleToken has it issue a login token.
-	RunConsole(ctx context.Context, image string, addresses []netip.Addr) error
+	// RunConsole runs the console from image, tells WaitingForConsole
+	// and returns once it is ready. ConsoleToken has it issue a login
+	// token.
+	RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(Progress)) error
 	ConsoleToken(ctx context.Context) (string, error)
 	// ServeConsoleAt has the console answer at host too, over HTTPS
 	// with a certificate of its own, under /console as at its
@@ -109,8 +112,29 @@ var ErrNoReplicas = errors.New("the app has no replicas")
 // container has.
 var ErrNoContainer = errors.New("no such running container")
 
-// Step is a step of an operation, which a backend tells the command as
-// it starts it.
+// Progress is what a backend tells the command of an operation as it
+// goes. With no Thing and no State, Step has started.
+type Progress struct {
+	Step Step
+	// Thing names one of the things the step waits for. With a State
+	// and no Thing, the state is of the step itself.
+	Thing string
+	// State is how far the thing is, in the model's words.
+	State   string
+	Outcome Outcome
+}
+
+// Outcome is whether a thing is still waited for. A thing is Failed
+// only once the method that tells it returns its error.
+type Outcome int
+
+const (
+	Waiting Outcome = iota
+	Done
+	Failed
+)
+
+// Step is a step of an operation.
 type Step int
 
 const (
@@ -120,6 +144,9 @@ const (
 	WaitingForCluster Step = iota
 	Applying
 	WaitingForReady
+	WaitingForCertificate
+	// Removing: the app is removed.
+	Removing
 
 	// The steps of adding and removing a node.
 
@@ -131,6 +158,8 @@ const (
 	Uninstalling
 	// Deleting: the node is removed from the cluster.
 	Deleting
+
+	WaitingForConsole
 )
 
 type LogOptions struct {

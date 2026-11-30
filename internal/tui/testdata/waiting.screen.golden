@@ -1,0 +1,7 @@
+Deploying shop to prod
+✓ Building web for linux/amd64
+✓ Pushing web  48 MB
+✓ Applying shop
+* Waiting for shop to be ready
+    * web     1 of 2 running: waiting for its health check
+    ✓ worker  1 of 1 running

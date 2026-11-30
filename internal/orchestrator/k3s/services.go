@@ -558,14 +558,14 @@ spec:
 // and then consoleReadyTimeout for it to run as applied; when that time
 // is up, its error lists the pods and last events of the console's
 // namespace.
-func (b *Backend) RunConsole(ctx context.Context, image string, addresses []netip.Addr) error {
+func (b *Backend) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeIfEnded(ctx, b.runConsole(ctx, image, addresses))
+	return causeIfEnded(ctx, b.runConsole(ctx, image, addresses, tell))
 }
 
-func (b *Backend) runConsole(ctx context.Context, image string, addresses []netip.Addr) error {
+func (b *Backend) runConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	host, _ := b.controlPlane()
 	if host == nil {
 		return errNoControlPlane
@@ -573,6 +573,7 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 	if err := write(ctx, host, autoDeployFile("console"), consoleObjects(image, addresses)); err != nil {
 		return fmt.Errorf("writing the console's objects: %w", err)
 	}
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err

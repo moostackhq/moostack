@@ -679,14 +679,14 @@ const (
 // host, deletes from the cluster a node that joined, and writes what
 // writeCertificates does for the cluster without the node if it had
 // written it, though ctx has ended; what of that fails is in its error.
-func (b *Backend) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, step func(orchestrator.Step)) error {
+func (b *Backend) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeAndLeft(ctx, b.addNode(ctx, host, n, step))
+	return causeAndLeft(ctx, b.addNode(ctx, host, n, tell))
 }
 
-func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.Node, step func(orchestrator.Step)) error {
+func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.Node, tell func(orchestrator.Progress)) error {
 	r := roleOf(n.ControlPlane)
 	if err := checkNodeNames(n.Name, n.Interface); err != nil {
 		return err
@@ -722,7 +722,7 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 		}
 	}
 
-	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, b.cluster, at, token), step)
+	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, b.cluster, at, token), tell)
 	wrote := false
 	if err == nil && !n.ControlPlane {
 		wrote = true
@@ -732,7 +732,7 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 		if ctx.Err() == nil {
 			err = leftError{err}
 		}
-		step(orchestrator.Uninstalling)
+		tell(orchestrator.Progress{Step: orchestrator.Uninstalling})
 		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 		defer cancel()
 		if _, uerr := host.Run(undo, uninstallScript(r), nil); uerr != nil {
@@ -762,13 +762,13 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 // waits until the node n is Ready. a is the cluster's API for a node
 // that joins; for a control plane it is connected to through host, and
 // returned.
-func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.Node, a *api, script string, files []file, step func(orchestrator.Step)) (*api, error) {
+func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.Node, a *api, script string, files []file, tell func(orchestrator.Progress)) (*api, error) {
 	for _, f := range files {
 		if err := write(ctx, host, f.path, f.content); err != nil {
 			return a, fmt.Errorf("writing %s: %w", f.path, err)
 		}
 	}
-	step(orchestrator.Installing)
+	tell(orchestrator.Progress{Step: orchestrator.Installing})
 	if n.ControlPlane {
 		starting := false
 		downloaded := make(chan struct{})
@@ -776,7 +776,7 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 			defer close(downloaded)
 			if _, err := host.Run(ctx, downloadedScript, nil); err == nil {
 				starting = true
-				step(orchestrator.Starting)
+				tell(orchestrator.Progress{Step: orchestrator.Starting})
 			}
 		}()
 		_, err := host.RunStoppable(ctx, script)
@@ -785,19 +785,19 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 			return a, fmt.Errorf("installing k3s: %w", err)
 		}
 		if !starting {
-			step(orchestrator.Starting)
+			tell(orchestrator.Progress{Step: orchestrator.Starting})
 		}
 		if a, err = connectThrough(ctx, host); err != nil {
 			return a, err
 		}
-		step(orchestrator.WaitingForNode)
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForNode})
 		return a, a.waitReady(ctx, n)
 	}
 	if _, err := host.RunStoppable(ctx, script); err != nil {
 		return a, fmt.Errorf("installing k3s: %w", err)
 	}
-	step(orchestrator.Starting)
-	step(orchestrator.WaitingForNode)
+	tell(orchestrator.Progress{Step: orchestrator.Starting})
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForNode})
 	// The wait for Ready ends the wait for the start, whose failure ends
 	// both.
 	ctx, cancel := context.WithCancel(ctx)
@@ -902,14 +902,14 @@ func internalIP(n *corev1.Node) string {
 // plane, as writeCertificates does of the cluster without the node.
 // If the cluster has the node, it deletes it and returns once it is
 // gone. It tells each of the three steps as it starts it.
-func (b *Backend) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, step func(orchestrator.Step)) error {
+func (b *Backend) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeAndLeft(ctx, b.removeNode(ctx, name, host, o, step))
+	return causeAndLeft(ctx, b.removeNode(ctx, name, host, o, tell))
 }
 
-func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, step func(orchestrator.Step)) error {
+func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error {
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
@@ -929,13 +929,13 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 				return &orchestrator.VolumesError{Node: name, Volumes: held}
 			}
 		}
-		step(orchestrator.Draining)
+		tell(orchestrator.Progress{Step: orchestrator.Draining})
 		if err := a.drain(ctx, name); err != nil {
 			return err
 		}
 	}
 	if host != nil {
-		step(orchestrator.Uninstalling)
+		tell(orchestrator.Progress{Step: orchestrator.Uninstalling})
 		if _, err := host.Run(ctx, uninstallScript(agentRole), nil); err != nil {
 			return fmt.Errorf("uninstalling from %s: %w", name, err)
 		}
@@ -946,7 +946,7 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 		}
 	}
 	if there {
-		step(orchestrator.Deleting)
+		tell(orchestrator.Progress{Step: orchestrator.Deleting})
 		if err := a.deleteNode(ctx, name); err != nil {
 			return fmt.Errorf("deleting node %s: %w", name, err)
 		}

@@ -322,7 +322,7 @@ func install(ctx context.Context, env Env, orch orchestrator.Orchestrator, host 
 			say(env, "Uninstalling...")
 		}
 	}
-	err = orch.AddNode(ctx, orchestratorHost{host}, modelNode(node), step)
+	err = orch.AddNode(ctx, orchestratorHost{host}, modelNode(node), func(p orchestrator.Progress) { step(p.Step) })
 	added = err == nil
 	if started {
 		if zerr := <-zot; zerr != nil && !errors.Is(err, zerr) {
@@ -356,7 +356,7 @@ func runConsole(ctx context.Context, orch orchestrator.Orchestrator, host remote
 	if node.PublicAddress.IsValid() {
 		addresses = []netip.Addr{node.PublicAddress, node.PrivateAddress}
 	}
-	if err := orch.RunConsole(ctx, registry.Image(consoleRepository, digest), addresses); err != nil {
+	if err := orch.RunConsole(ctx, registry.Image(consoleRepository, digest), addresses, func(orchestrator.Progress) {}); err != nil {
 		return err
 	}
 	if err := registry.Tag(ctx, registryAddr(node), consoleRepository, digest, registry.LiveTag, host.DialTCP); err != nil {
@@ -486,7 +486,7 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 				say(env, "Uninstalling...")
 			}
 		}
-		err := orch.RemoveNode(ctx, name, on, orchestrator.RemoveOptions{LoseVolumes: cmd.Bool("lose-volumes"), Unreachable: inDir && host == nil}, step)
+		err := orch.RemoveNode(ctx, name, on, orchestrator.RemoveOptions{LoseVolumes: cmd.Bool("lose-volumes"), Unreachable: inDir && host == nil}, func(p orchestrator.Progress) { step(p.Step) })
 		var held *orchestrator.VolumesError
 		switch {
 		case errors.As(err, &held):

@@ -37,7 +37,7 @@ var cluster = func() *orchestratortest.Fake {
 		}},
 		{Name: "blog", Containers: []model.Container{{Name: "web", Image: "registry.moostack.internal:5000/blog/web@sha256:4e5f", Replicas: 1}}},
 	} {
-		if err := f.Deploy(context.Background(), app, func(orchestrator.Step) {}); err != nil {
+		if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
 			panic(err)
 		}
 	}

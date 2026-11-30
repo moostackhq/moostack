@@ -351,7 +351,7 @@ func deploy(t *testing.T, b *k3s.Backend, app model.App) []orchestrator.Step {
 	cleared(t, app.Name)
 	kubelet(t, app.Name)
 	var steps []orchestrator.Step
-	if err := b.Deploy(within(t, time.Minute), app, func(s orchestrator.Step) { steps = append(steps, s) }); err != nil {
+	if err := b.Deploy(within(t, time.Minute), app, func(p orchestrator.Progress) { steps = append(steps, p.Step) }); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 	return steps
@@ -639,7 +639,7 @@ func TestADeployRefusesAKindThatIsntKeptInANamespaceWithNothingApplied(t *testin
 	cleared(t, name)
 	app := manifestsOf(t, name, configMap, "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata: {name: "+name+"}")
 	var steps []orchestrator.Step
-	err := deployer(t).Deploy(within(t, time.Minute), app, func(s orchestrator.Step) { steps = append(steps, s) })
+	err := deployer(t).Deploy(within(t, time.Minute), app, func(p orchestrator.Progress) { steps = append(steps, p.Step) })
 	if want := "clusterrole/" + name + " isn't in a namespace; an app's manifests hold only objects of its namespace"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
@@ -656,7 +656,7 @@ func TestADeployRefusesAKindTheClusterDoesntHaveWithNothingApplied(t *testing.T)
 	name := unique("unknown")
 	cleared(t, name)
 	app := manifestsOf(t, name, configMap, "apiVersion: example.test/v1\nkind: Widget\nmetadata: {name: w}")
-	err := deployer(t).Deploy(within(t, time.Minute), app, func(orchestrator.Step) {})
+	err := deployer(t).Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
 	if err == nil || !strings.Contains(err.Error(), "widget/w: no matches for kind \"Widget\"") {
 		t.Errorf("Deploy: %v, want the kind refused", err)
 	}
@@ -740,7 +740,7 @@ func TestADeployReturnsOnceEveryWorkloadRunsAsApplied(t *testing.T) {
 			b := deployer(t)
 			start := func(app model.App) <-chan error {
 				done := make(chan error, 1)
-				go func() { done <- b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Step) {}) }()
+				go func() { done <- b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Progress) {}) }()
 				return done
 			}
 			done := start(manifestsOf(t, name, manifest))
@@ -776,7 +776,7 @@ func TestADeployThatIsntReadyInTimeFailsWithTheAppsPodsAndLastEvents(t *testing.
 	app := shop(name)
 	app.Containers = app.Containers[:1]
 	start := time.Now()
-	err := deployer(t).Deploy(within(t, 6*time.Second), app, func(orchestrator.Step) {})
+	err := deployer(t).Deploy(within(t, 6*time.Second), app, func(orchestrator.Progress) {})
 	if err == nil {
 		t.Fatal("a deploy whose pods never get ready succeeded")
 	}
@@ -807,7 +807,7 @@ func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testi
 	app := shop(name)
 	app.Containers = app.Containers[:1]
 	b := deployer(t)
-	first := b.Deploy(within(t, 8*time.Second), app, func(orchestrator.Step) {})
+	first := b.Deploy(within(t, 8*time.Second), app, func(orchestrator.Progress) {})
 	if first == nil || !strings.Contains(first.Error(), "nodes are available") {
 		t.Fatalf("Deploy: %v, want the scheduler's event of pods that no node takes", first)
 	}
@@ -823,7 +823,7 @@ func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testi
 			t.Fatal(err)
 		}
 	}
-	err := b.Deploy(within(t, 8*time.Second), app, func(orchestrator.Step) {})
+	err := b.Deploy(within(t, 8*time.Second), app, func(orchestrator.Progress) {})
 	if err == nil || !strings.Contains(err.Error(), "nodes are available") {
 		t.Errorf("Deploy with 16 older events in the namespace: %v, want the scheduler's event among the last", err)
 	}
@@ -836,7 +836,7 @@ func TestADeployRefusesAnAppWhoseNamespaceIsThereAndIsntAnApps(t *testing.T) {
 	name := unique("theirs")
 	createNamespace(t, name)
 	cleared(t, name)
-	err := deployer(t).Deploy(within(t, time.Minute), shop(name), func(orchestrator.Step) {})
+	err := deployer(t).Deploy(within(t, time.Minute), shop(name), func(orchestrator.Progress) {})
 	if want := "the cluster has a namespace " + name + " that isn't an app's; name the app otherwise"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
@@ -854,7 +854,7 @@ func TestADeployWhoseRolloutExceedsItsDeadlineFailsAtOnce(t *testing.T) {
 	cleared(t, name)
 	app := manifestsOf(t, name, strings.Replace(deployment, "spec:\n", "spec:\n  progressDeadlineSeconds: 2\n", 1))
 	start := time.Now()
-	err := deployer(t).Deploy(within(t, 2*time.Minute), app, func(orchestrator.Step) {})
+	err := deployer(t).Deploy(within(t, 2*time.Minute), app, func(orchestrator.Progress) {})
 	if err == nil || !strings.Contains(err.Error(), name+" isn't ready: deployment web exceeded its progress deadline\npod web-") {
 		t.Errorf("Deploy: %v, want the progress deadline exceeded, and the pods", err)
 	}
@@ -867,7 +867,7 @@ func TestAnAppsWorkloadThatIsntRolledIsRefusedToWaitFor(t *testing.T) {
 	name := unique("ondelete")
 	cleared(t, name)
 	app := manifestsOf(t, name, strings.Replace(daemonSet, "spec:\n", "spec:\n  updateStrategy: {type: OnDelete}\n", 1))
-	err := deployer(t).Deploy(within(t, time.Minute), app, func(orchestrator.Step) {})
+	err := deployer(t).Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
 	if want := name + " isn't ready: daemonset agent: a rollout is waited for only with the update strategy RollingUpdate"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
@@ -901,7 +901,7 @@ func TestADeployOfAChartWaitsForItsInstallAndAnUnchangedChartForNoNewOne(t *test
 	b := deployer(t)
 	start := func(app model.App) <-chan error {
 		done := make(chan error, 1)
-		go func() { done <- b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Step) {}) }()
+		go func() { done <- b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Progress) {}) }()
 		return done
 	}
 	app := chartOf(t, name, "one")
@@ -954,7 +954,7 @@ func TestADeployOfAChartWhoseInstallFailsThreeTimesFails(t *testing.T) {
 	name := unique("badchart")
 	cleared(t, name)
 	helm(t, name, corev1.PodFailed)
-	err := deployer(t).Deploy(within(t, 3*time.Minute), chartOf(t, name, "one"), func(orchestrator.Step) {})
+	err := deployer(t).Deploy(within(t, 3*time.Minute), chartOf(t, name, "one"), func(orchestrator.Progress) {})
 	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't ready: its chart's install failed:\n") {
 		t.Errorf("Deploy: %v, want the chart's install failed", err)
 	}
@@ -967,7 +967,7 @@ func TestADeployOfAChartWhoseInstallFailsThreeTimesFails(t *testing.T) {
 func TestADeployOfAChartThatIsntInstalledInTimeFails(t *testing.T) {
 	name := unique("slowchart")
 	cleared(t, name)
-	err := deployer(t).Deploy(within(t, 5*time.Second), chartOf(t, name, "one"), func(orchestrator.Step) {})
+	err := deployer(t).Deploy(within(t, 5*time.Second), chartOf(t, name, "one"), func(orchestrator.Progress) {})
 	if want := name + " isn't ready: its chart isn't installed yet"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
@@ -1011,7 +1011,7 @@ func TestADeployWaitsForTheClustersOwnServices(t *testing.T) {
 		state := c.state
 		c.make()
 		var steps []orchestrator.Step
-		err := b.Deploy(within(t, 5*time.Second), shop(name), func(s orchestrator.Step) { steps = append(steps, s) })
+		err := b.Deploy(within(t, 5*time.Second), shop(name), func(p orchestrator.Progress) { steps = append(steps, p.Step) })
 		if want := "the cluster isn't ready for apps: still waiting for " + c.want; err == nil || err.Error() != want {
 			t.Errorf("Deploy with the issuer %s: %v, want %q", state, err, want)
 		}
@@ -1028,7 +1028,7 @@ func TestADeployWaitsForTheClustersOwnServices(t *testing.T) {
 	var steps []orchestrator.Step
 	done := make(chan error, 1)
 	go func() {
-		done <- b.Deploy(within(t, time.Minute), shop(name), func(s orchestrator.Step) { steps = append(steps, s) })
+		done <- b.Deploy(within(t, time.Minute), shop(name), func(p orchestrator.Progress) { steps = append(steps, p.Step) })
 	}()
 	blocked(t, done, 3*time.Second, "with no issuer")
 	restore()
@@ -1064,7 +1064,7 @@ func TestADeployNamesEachOfTheClustersServicesThatIsntReady(t *testing.T) {
 	name := unique("bare")
 	deadline, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	err = b.Deploy(deadline, shop(name), func(orchestrator.Step) {})
+	err = b.Deploy(deadline, shop(name), func(orchestrator.Progress) {})
 	if want := "the cluster isn't ready for apps: still waiting for the issuer moostack, cert-manager's webhook, Traefik, Traefik's ports"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
@@ -1088,7 +1088,7 @@ func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
 	b := deployer(t)
 	deploy(t, b, shop(name))
 
-	err := b.Certificate(within(t, 3*time.Second), name, name+".example.test")
+	err := b.Certificate(within(t, 3*time.Second), name, name+".example.test", func(orchestrator.Progress) {})
 	if want := "it isn't asked for yet"; err == nil || err.Error() != want {
 		t.Errorf("Certificate with none asked for: %v, want %q", err, want)
 	}
@@ -1096,13 +1096,15 @@ func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
 	if _, err := certs.Create(ctx, certificate(name, "False", "the challenge is pending"), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	err = b.Certificate(within(t, 3*time.Second), name, name+".example.test")
+	err = b.Certificate(within(t, 3*time.Second), name, name+".example.test", func(orchestrator.Progress) {})
 	if want := "the challenge is pending"; err == nil || err.Error() != want {
 		t.Errorf("Certificate with one that isn't issued: %v, want %q", err, want)
 	}
 
 	done := make(chan error, 1)
-	go func() { done <- b.Certificate(within(t, time.Minute), name, name+".example.test") }()
+	go func() {
+		done <- b.Certificate(within(t, time.Minute), name, name+".example.test", func(orchestrator.Progress) {})
+	}()
 	blocked(t, done, 3*time.Second, "with the certificate not issued")
 	issued := certificate(name, "True", "issued")
 	current, err := certs.Get(ctx, "web-tls", metav1.GetOptions{})
@@ -1133,7 +1135,7 @@ func TestCertificateWaitsForTheCertificateAsItIsNow(t *testing.T) {
 	if created.GetGeneration() < 1 {
 		t.Fatalf("the Certificate's generation is %d, want one later than its condition's 0", created.GetGeneration())
 	}
-	if err := b.Certificate(within(t, 3*time.Second), name, name+".example.test"); err == nil || err.Error() != "issued for the host before" {
+	if err := b.Certificate(within(t, 3*time.Second), name, name+".example.test", func(orchestrator.Progress) {}); err == nil || err.Error() != "issued for the host before" {
 		t.Errorf("Certificate with a Ready condition of an earlier generation: %v, want it not issued", err)
 	}
 	// The update that sets the condition is a generation of its own.
@@ -1142,7 +1144,7 @@ func TestCertificateWaitsForTheCertificateAsItIsNow(t *testing.T) {
 	if _, err := certs.Update(context.Background(), c, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Certificate(within(t, time.Minute), name, name+".example.test"); err != nil {
+	if err := b.Certificate(within(t, time.Minute), name, name+".example.test", func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Certificate with a Ready condition of its generation: %v", err)
 	}
 }
@@ -1163,7 +1165,7 @@ func TestCertificateWhoseContextEndsAsItReadsTheAppFailsWithTheCause(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Certificate(ctx, name, name+".example.test"); err == nil || err.Error() != cause.Error() {
+	if err := b.Certificate(ctx, name, name+".example.test", func(orchestrator.Progress) {}); err == nil || err.Error() != cause.Error() {
 		t.Errorf("Certificate: %v, want the context's cause alone", err)
 	}
 }
@@ -1184,7 +1186,7 @@ func TestADeployWhoseWorkloadsArentReadInTimeSaysSo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = b.Deploy(within(t, 5*time.Second), shop(name), func(orchestrator.Step) {})
+	err = b.Deploy(within(t, 5*time.Second), shop(name), func(orchestrator.Progress) {})
 	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't ready: its workloads weren't read in time\npod web-") {
 		t.Errorf("Deploy: %v, want that its workloads weren't read in time, and its pods", err)
 	}
@@ -1192,11 +1194,11 @@ func TestADeployWhoseWorkloadsArentReadInTimeSaysSo(t *testing.T) {
 
 func TestCertificateOfAnAppTheClusterDoesntHaveIsErrNoApp(t *testing.T) {
 	b := deployer(t)
-	if err := b.Certificate(within(t, time.Minute), unique("absent"), unique("absent")+".example.test"); !errors.Is(err, orchestrator.ErrNoApp) {
+	if err := b.Certificate(within(t, time.Minute), unique("absent"), unique("absent")+".example.test", func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Certificate of an app never deployed: %v, want ErrNoApp", err)
 	}
 	// A namespace that isn't an app's.
-	if err := b.Certificate(within(t, time.Minute), "kube-system", "kube-system"+".example.test"); !errors.Is(err, orchestrator.ErrNoApp) {
+	if err := b.Certificate(within(t, time.Minute), "kube-system", "kube-system"+".example.test", func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Certificate of the cluster's own namespace: %v, want ErrNoApp", err)
 	}
 }
@@ -1211,14 +1213,14 @@ func TestACallOnAnEndedContextFailsAndADeployChangesNothing(t *testing.T) {
 	name := unique("ended")
 	cleared(t, name)
 	var steps []orchestrator.Step
-	if err := b.Deploy(ctx, shop(name), func(s orchestrator.Step) { steps = append(steps, s) }); !errors.Is(err, cause) {
+	if err := b.Deploy(ctx, shop(name), func(p orchestrator.Progress) { steps = append(steps, p.Step) }); !errors.Is(err, cause) {
 		t.Errorf("Deploy on an ended context: %v, want its cause", err)
 	}
 	if len(steps) != 0 {
 		t.Errorf("a deploy on an ended context told the steps %v", steps)
 	}
 	absent(t, name)
-	if err := b.Certificate(ctx, there, there+".example.test"); !errors.Is(err, cause) {
+	if err := b.Certificate(ctx, there, there+".example.test", func(orchestrator.Progress) {}); !errors.Is(err, cause) {
 		t.Errorf("Certificate on an ended context: %v, want its cause", err)
 	}
 	if _, err := b.Nodes(ctx); !errors.Is(err, cause) {
@@ -1232,7 +1234,7 @@ func TestADeployWhoseContextEndsWhileItWaitsFailsWithTheCause(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("interrupted")
 	done := make(chan error, 1)
-	go func() { done <- deployer(t).Deploy(ctx, shop(name), func(orchestrator.Step) {}) }()
+	go func() { done <- deployer(t).Deploy(ctx, shop(name), func(orchestrator.Progress) {}) }()
 	blocked(t, done, 3*time.Second, "with none of its pods ready")
 	cancel(cause)
 	if err := returned(t, done); !errors.Is(err, cause) || strings.Contains(err.Error(), "pod ") {
@@ -1245,7 +1247,8 @@ func TestADeployWhoseContextEndsAsItAppliesFailsWithTheCause(t *testing.T) {
 	cleared(t, name)
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("the operation lock is lost")
-	err := deployer(t).Deploy(ctx, shop(name), func(s orchestrator.Step) {
+	err := deployer(t).Deploy(ctx, shop(name), func(p orchestrator.Progress) {
+		s := p.Step
 		if s == orchestrator.Applying {
 			cancel(cause)
 		}
@@ -1441,7 +1444,7 @@ func deployFailingAtEachRequest(t *testing.T, answered bool) {
 			t.Fatal("a deploy made more than 200 requests")
 		}
 		b, requests := losing(t, n, answered)
-		err := b.Deploy(within(t, time.Minute), second, func(orchestrator.Step) {})
+		err := b.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {})
 		when := fmt.Sprintf("after a deploy whose request %d failed", n)
 		recordHasWhatIsApplied(t, name, when)
 		if *requests < n {
@@ -1505,7 +1508,7 @@ func TestSequencesOfDeploysMatchAModel(t *testing.T) {
 				fail = 1 + rng.IntN(30)
 			}
 			b, requests := failing(t, fail)
-			err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Step) {})
+			err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
 			history = append(history, fmt.Sprintf("deploy %q failing request %d: %v", objectsOf(app), fail, err))
 			when := fmt.Sprintf("seed %d, after %s", seed, strings.Join(history, "; "))
 			if failed := fail != 0 && *requests >= fail; failed != (err != nil) {
@@ -1583,7 +1586,7 @@ func TestThroughAHostTheBackendReadsTheKubeconfigOnceAndDialsTheAPIThroughIt(t *
 	}
 	name := unique("through")
 	deploy(t, b, shop(name))
-	if err := b.Certificate(within(t, 2*time.Second), name, name+".example.test"); err == nil {
+	if err := b.Certificate(within(t, 2*time.Second), name, name+".example.test", func(orchestrator.Progress) {}); err == nil {
 		t.Error("Certificate with none asked for succeeded")
 	}
 	if _, err := b.Nodes(within(t, time.Minute)); err != nil {
@@ -1612,7 +1615,7 @@ func TestAFailedRequestPrintsNothing(t *testing.T) {
 	cleared(t, name)
 	for n := 1; n <= 12; n++ {
 		b, _ := failing(t, n)
-		if err := b.Deploy(within(t, time.Minute), manifestsOf(t, name, configMap), func(orchestrator.Step) {}); err == nil {
+		if err := b.Deploy(within(t, time.Minute), manifestsOf(t, name, configMap), func(orchestrator.Progress) {}); err == nil {
 			t.Errorf("a deploy whose request %d failed succeeded", n)
 		}
 	}
@@ -1708,8 +1711,8 @@ func TestWithoutAHostEveryCallThatNeedsTheAPIFails(t *testing.T) {
 	_, nodes := b.Nodes(ctx)
 	_, running := b.Running(ctx)
 	for method, err := range map[string]error{
-		"Deploy":      b.Deploy(ctx, shop("shop"), func(orchestrator.Step) {}),
-		"Certificate": b.Certificate(ctx, "shop", "shop"+".example.test"),
+		"Deploy":      b.Deploy(ctx, shop("shop"), func(orchestrator.Progress) {}),
+		"Certificate": b.Certificate(ctx, "shop", "shop"+".example.test", func(orchestrator.Progress) {}),
 		"Nodes":       nodes,
 		"Running":     running,
 	} {
@@ -1745,7 +1748,7 @@ func TestTheKubeconfigIsInNoErrorAndNoFile(t *testing.T) {
 	t.Chdir(home)
 	name := unique("leak")
 	cleared(t, name)
-	step := func(orchestrator.Step) {}
+	step := func(orchestrator.Progress) {}
 	short := func() context.Context { return within(t, 4*time.Second) }
 	garbled := strings.Replace(string(kubeconfig), "client-key-data: ", "client-key-data: !!", 1)
 	if garbled == string(kubeconfig) {
@@ -1762,7 +1765,7 @@ func TestTheKubeconfigIsInNoErrorAndNoFile(t *testing.T) {
 	errs["an object the API refuses"] = b.Deploy(short(), manifestsOf(t, name, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\ndata: {a: [b]}"), step)
 	errs["a rollout that isn't ready in time"] = b.Deploy(short(), shop(name), step)
 	errs["a chart that isn't installed in time"] = b.Deploy(short(), chartOf(t, name, "one"), step)
-	errs["a certificate that isn't issued in time"] = b.Certificate(short(), name, name+".example.test")
+	errs["a certificate that isn't issued in time"] = b.Certificate(short(), name, name+".example.test", func(orchestrator.Progress) {})
 	lost := &controlPlane{kubeconfig: string(kubeconfig)}
 	c := k3s.Through(lost, k3s.Cluster{})
 	if _, err := c.Nodes(short()); err != nil {
@@ -1850,7 +1853,7 @@ func terminating(t *testing.T, name string) bool {
 // where it reports.
 func remove(t *testing.T, b *k3s.Backend, app string) <-chan error {
 	done := make(chan error, 1)
-	go func() { done <- b.Remove(within(t, 2*time.Minute), app) }()
+	go func() { done <- b.Remove(within(t, 2*time.Minute), app, func(orchestrator.Progress) {}) }()
 	return done
 }
 
@@ -1883,7 +1886,7 @@ func TestARemovalOfAnAppOfAChartRemovesItsChartAndThenItsNamespace(t *testing.T)
 	name := unique("unchart")
 	cleared(t, name)
 	stop := helm(t, name, corev1.PodSucceeded)
-	if err := b.Deploy(within(t, 2*time.Minute), chartOf(t, name, "one"), func(orchestrator.Step) {}); err != nil {
+	if err := b.Deploy(within(t, 2*time.Minute), chartOf(t, name, "one"), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 	stop()
@@ -1906,7 +1909,7 @@ func TestARemovalOfAnAppOfManifestsLeavesNothing(t *testing.T) {
 	b := deployer(t)
 	name := unique("unmanifest")
 	deploy(t, b, manifestsOf(t, name, deployment, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: settings}\n"))
-	if err := b.Remove(within(t, time.Minute), name); err != nil {
+	if err := b.Remove(within(t, time.Minute), name, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	absent(t, name)
@@ -1914,7 +1917,7 @@ func TestARemovalOfAnAppOfManifestsLeavesNothing(t *testing.T) {
 
 func TestRemoveOfAnAppTheClusterDoesntHaveIsErrNoAppAndRemovesNothing(t *testing.T) {
 	b := deployer(t)
-	if err := b.Remove(within(t, time.Minute), unique("absent")); !errors.Is(err, orchestrator.ErrNoApp) {
+	if err := b.Remove(within(t, time.Minute), unique("absent"), func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Remove of an app never deployed: %v, want ErrNoApp", err)
 	}
 	// A namespace that isn't an app's, one of another app's, and the
@@ -1937,7 +1940,7 @@ func TestRemoveOfAnAppTheClusterDoesntHaveIsErrNoAppAndRemovesNothing(t *testing
 		t.Fatal(err)
 	}
 	for _, name := range []string{plain, other, "kube-system"} {
-		if err := b.Remove(within(t, time.Minute), name); !errors.Is(err, orchestrator.ErrNoApp) {
+		if err := b.Remove(within(t, time.Minute), name, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
 			t.Errorf("Remove of %s, a namespace that isn't the app's: %v, want ErrNoApp", name, err)
 		}
 		if terminating(t, name) {
@@ -1965,11 +1968,11 @@ func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing
 					cleared(t, name)
 					kubelet(t, name)
 					helm(t, name, corev1.PodSucceeded)
-					if err := deployer(t).Deploy(within(t, 2*time.Minute), app(t, name), func(orchestrator.Step) {}); err != nil {
+					if err := deployer(t).Deploy(within(t, 2*time.Minute), app(t, name), func(orchestrator.Progress) {}); err != nil {
 						t.Fatalf("Deploy: %v", err)
 					}
 					b, requests := losing(t, n, answered)
-					err := b.Remove(within(t, 2*time.Minute), name)
+					err := b.Remove(within(t, 2*time.Minute), name, func(orchestrator.Progress) {})
 					if *requests < n {
 						if err != nil {
 							t.Fatalf("Remove with no request failed: %v", err)
@@ -1986,7 +1989,7 @@ func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing
 					// Only a removal that got as far as the namespace may
 					// find no app when it is run again.
 					before := len(charts(t, name))
-					err = deployer(t).Remove(within(t, 2*time.Minute), name)
+					err = deployer(t).Remove(within(t, 2*time.Minute), name, func(orchestrator.Progress) {})
 					if err != nil && !(errors.Is(err, orchestrator.ErrNoApp) && before == 0) {
 						t.Fatalf("Remove again after request %d failed: %v, with %d charts of the app left", n, err, before)
 					}
@@ -2008,7 +2011,7 @@ func TestARemovalInterruptedWhileItWaitsFailsWithTheCauseAndRunAgainFinishes(t *
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("interrupted")
 	done := make(chan error, 1)
-	go func() { done <- b.Remove(ctx, name) }()
+	go func() { done <- b.Remove(ctx, name, func(orchestrator.Progress) {}) }()
 	blocked(t, done, 3*time.Second, "with an object of the app still there")
 	cancel(cause)
 	if err := returned(t, done); err == nil || err.Error() != cause.Error() {
@@ -2029,7 +2032,7 @@ func TestARemovalThatIsntDoneInTimeSaysTheAppIsStillThere(t *testing.T) {
 	name := unique("slowremoval")
 	deploy(t, b, shop(name))
 	held(t, name)
-	err := b.Remove(within(t, 4*time.Second), name)
+	err := b.Remove(within(t, 4*time.Second), name, func(orchestrator.Progress) {})
 	if want := "removing " + name + ": it is still there"; err == nil || err.Error() != want {
 		t.Errorf("Remove: %v, want %q", err, want)
 	}
@@ -2042,7 +2045,7 @@ func TestARemovalOnAnEndedContextFailsAndRemovesNothing(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("the operation lock is lost")
 	cancel(cause)
-	if err := b.Remove(ctx, name); !errors.Is(err, cause) {
+	if err := b.Remove(ctx, name, func(orchestrator.Progress) {}); !errors.Is(err, cause) {
 		t.Errorf("Remove on an ended context: %v, want its cause", err)
 	}
 	if terminating(t, name) {
@@ -2077,7 +2080,7 @@ func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
 	// With no pod ready, the deploy doesn't end.
 	app := shop(name)
 	app.Containers = append(app.Containers, model.Container{Name: "cron", Image: "example.test/worker:1", Replicas: 1})
-	if err := b.Deploy(within(t, 3*time.Second), app, func(orchestrator.Step) {}); err == nil {
+	if err := b.Deploy(within(t, 3*time.Second), app, func(orchestrator.Progress) {}); err == nil {
 		t.Fatal("Deploy succeeded with no pod ready")
 	}
 	want := model.AppState{
@@ -2099,7 +2102,7 @@ func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
 			t.Errorf("Apps has %s, a namespace of the cluster's own", own)
 		}
 	}
-	if err := b.Remove(within(t, time.Minute), name); err != nil {
+	if err := b.Remove(within(t, time.Minute), name, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	if _, ok := appNamed(t, b, name); ok {
@@ -2158,7 +2161,7 @@ func TestOnlyANamespaceNamedAsItsLabelSaysIsAnApp(t *testing.T) {
 		t.Errorf("of %s and the namespace %s labelled as it, Apps has %+v, want the app alone, once", name, other, got)
 	}
 	// Each app Apps lists, Remove finds.
-	if err := b.Remove(within(t, time.Minute), name); err != nil {
+	if err := b.Remove(within(t, time.Minute), name, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Remove of an app Apps lists: %v", err)
 	}
 }
@@ -2186,7 +2189,7 @@ spec:
       http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: web, port: {number: 80}}}}]}
     - http: {paths: [{path: /any, pathType: Prefix, backend: {service: {name: web, port: {number: 80}}}}]}`)
 	// With no pod ready, the deploy doesn't end.
-	if err := b.Deploy(within(t, 3*time.Second), app, func(orchestrator.Step) {}); err == nil {
+	if err := b.Deploy(within(t, 3*time.Second), app, func(orchestrator.Progress) {}); err == nil {
 		t.Fatal("Deploy succeeded with no pod ready")
 	}
 	want := model.AppState{Name: name, Ready: 0, Want: 1, Images: []string{"example.test/web", "example.test/agent"}, Hosts: []string{name + ".example.test"}}
@@ -2240,18 +2243,18 @@ func TestARemovalWhoseChartIsntGoneInTimeSaysSoAndLeavesTheNamespace(t *testing.
 	name := unique("heldchart")
 	cleared(t, name)
 	stop := helm(t, name, corev1.PodSucceeded)
-	if err := b.Deploy(within(t, 2*time.Minute), chartOf(t, name, "one"), func(orchestrator.Step) {}); err != nil {
+	if err := b.Deploy(within(t, 2*time.Minute), chartOf(t, name, "one"), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 	stop()
-	err := b.Remove(within(t, 4*time.Second), name)
+	err := b.Remove(within(t, 4*time.Second), name, func(orchestrator.Progress) {})
 	if want := "removing " + name + "'s chart: it is still there"; err == nil || err.Error() != want {
 		t.Errorf("Remove: %v, want %q", err, want)
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("interrupted")
 	done := make(chan error, 1)
-	go func() { done <- b.Remove(ctx, name) }()
+	go func() { done <- b.Remove(ctx, name, func(orchestrator.Progress) {}) }()
 	blocked(t, done, 3*time.Second, "with the chart's uninstall not ended")
 	cancel(cause)
 	if err := returned(t, done); err == nil || err.Error() != cause.Error() {
@@ -2266,8 +2269,12 @@ func TestAnOperationThatCantReadTheAppSaysItLookedForIt(t *testing.T) {
 	name := unique("unread")
 	deploy(t, deployer(t), shop(name))
 	for operation, call := range map[string]func(b *k3s.Backend, ctx context.Context) error{
-		"Remove":      func(b *k3s.Backend, ctx context.Context) error { return b.Remove(ctx, name) },
-		"Certificate": func(b *k3s.Backend, ctx context.Context) error { return b.Certificate(ctx, name, name+".example.test") },
+		"Remove": func(b *k3s.Backend, ctx context.Context) error {
+			return b.Remove(ctx, name, func(orchestrator.Progress) {})
+		},
+		"Certificate": func(b *k3s.Backend, ctx context.Context) error {
+			return b.Certificate(ctx, name, name+".example.test", func(orchestrator.Progress) {})
+		},
 		"Logs": func(b *k3s.Backend, ctx context.Context) error {
 			return b.Logs(ctx, name, orchestrator.LogOptions{Tail: 1}, io.Discard)
 		},
@@ -2288,7 +2295,7 @@ func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
 	refused := func(t *testing.T, app model.App) {
 		t.Helper()
 		var steps []orchestrator.Step
-		err := b.Deploy(within(t, time.Minute), app, func(s orchestrator.Step) { steps = append(steps, s) })
+		err := b.Deploy(within(t, time.Minute), app, func(p orchestrator.Progress) { steps = append(steps, p.Step) })
 		if want := app.Name + " is being removed; remove it again, then deploy it"; err == nil || err.Error() != want {
 			t.Errorf("Deploy of an app being removed: %v, want %q", err, want)
 		}
@@ -2300,7 +2307,7 @@ func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
 		name := unique("leaving")
 		deploy(t, b, shop(name))
 		release := held(t, name)
-		if err := b.Remove(within(t, 3*time.Second), name); err == nil {
+		if err := b.Remove(within(t, 3*time.Second), name, func(orchestrator.Progress) {}); err == nil {
 			t.Fatal("Remove succeeded with an object of the app held")
 		}
 		before := record(t, name)
@@ -2311,7 +2318,7 @@ func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
 			t.Errorf("the refused deploy changed the record from %q to %q", before, got)
 		}
 		release()
-		if err := b.Remove(within(t, time.Minute), name); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+		if err := b.Remove(within(t, time.Minute), name, func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
 			t.Fatalf("Remove again: %v", err)
 		}
 		deploy(t, b, changed)
@@ -2324,7 +2331,7 @@ func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
 		cleared(t, name)
 		stop := helm(t, name, corev1.PodSucceeded)
 		app := chartOf(t, name, "one")
-		if err := b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Step) {}); err != nil {
+		if err := b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Deploy: %v", err)
 		}
 		kept := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "kept"}}
@@ -2335,16 +2342,16 @@ func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
 		stop()
 		// A deploy of the app without its chart deletes the chart, and
 		// is cut off while the chart is uninstalled.
-		err := b.Deploy(within(t, 3*time.Second), shop(name), func(orchestrator.Step) {})
+		err := b.Deploy(within(t, 3*time.Second), shop(name), func(orchestrator.Progress) {})
 		if want := "removing " + name + "'s chart: it is still there"; err == nil || err.Error() != want {
 			t.Fatalf("Deploy of the app without its chart, with the uninstall not ended: %v, want %q", err, want)
 		}
-		err = b.Deploy(within(t, 3*time.Second), app, func(orchestrator.Step) {})
+		err = b.Deploy(within(t, 3*time.Second), app, func(orchestrator.Progress) {})
 		if want := name + "'s chart of before is still being uninstalled"; err == nil || err.Error() != want {
 			t.Errorf("Deploy of the chart with the one before not uninstalled in time: %v, want %q", err, want)
 		}
 		done := make(chan error, 1)
-		go func() { done <- b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Step) {}) }()
+		go func() { done <- b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Progress) {}) }()
 		blocked(t, done, 3*time.Second, "with the chart of before still being uninstalled")
 		helm(t, name, corev1.PodSucceeded)
 		if err := returned(t, done); err != nil {
@@ -2475,7 +2482,7 @@ func TestCertificateWaitsForTheCertificateOfTheHostAskedForAmongAContainersTwo(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = b.Certificate(within(t, 3*time.Second), name, byDefault)
+	err = b.Certificate(within(t, 3*time.Second), name, byDefault, func(orchestrator.Progress) {})
 	if want := "it isn't asked for yet"; err == nil || err.Error() != want {
 		t.Errorf("Certificate of the default host, whose Certificate is issued for the names %q: %v, want %q", name+".example.test", err, want)
 	}
@@ -2483,11 +2490,11 @@ func TestCertificateWaitsForTheCertificateOfTheHostAskedForAmongAContainersTwo(t
 	if _, err := certs.Update(ctx, created, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Certificate(within(t, time.Minute), name, byDefault); err != nil {
+	if err := b.Certificate(within(t, time.Minute), name, byDefault, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Certificate of the default host, whose certificate is issued: %v", err)
 	}
 	for _, host := range []string{own, name + "-cache.c1.example.test"} {
-		err := b.Certificate(within(t, 3*time.Second), name, host)
+		err := b.Certificate(within(t, 3*time.Second), name, host, func(orchestrator.Progress) {})
 		if want := "it isn't asked for yet"; err == nil || err.Error() != want {
 			t.Errorf("Certificate of %q, which has none: %v, want %q", host, err, want)
 		}
@@ -2528,7 +2535,7 @@ func TestADefaultHostThatIsAnotherAppsIsRefusedWithNothingApplied(t *testing.T) 
 			t.Errorf("CheckOnCluster of %s: %v, want %q", why, err, c.want)
 		}
 		var steps []orchestrator.Step
-		if err := b.Deploy(within(t, time.Minute), c.refused, func(s orchestrator.Step) { steps = append(steps, s) }); err == nil || err.Error() != c.want {
+		if err := b.Deploy(within(t, time.Minute), c.refused, func(p orchestrator.Progress) { steps = append(steps, p.Step) }); err == nil || err.Error() != c.want {
 			t.Errorf("Deploy of %s: %v, want %q", why, err, c.want)
 		}
 		if len(steps) != 0 {
@@ -2740,7 +2747,7 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 	for range 60 {
 		app := model.App{Name: apps[rng.IntN(len(apps))]}
 		if rng.IntN(6) == 0 {
-			if err := b.Remove(within(t, time.Minute), app.Name); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+			if err := b.Remove(within(t, time.Minute), app.Name, func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Fatalf("Remove: %v", err)
 			}
 			delete(asked, app.Name)
@@ -2794,7 +2801,7 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 			}
 		}
 		checked := b.CheckOnCluster(within(t, time.Minute), app)
-		err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Step) {})
+		err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
 		if (err != nil) != taken || (checked != nil) != taken {
 			t.Fatalf("with %v asked for and the hosts %v, %s under the domain %q asking for %q with the hosts %q: CheckOnCluster %v, Deploy %v, want a refusal: %t", asked, own, app.Name, app.Domain, labels, hosts, checked, err, taken)
 		}
@@ -3173,7 +3180,7 @@ func TestADomainPassesByAnAppThatIsBeingRemoved(t *testing.T) {
 		services.Patch(ctx, "web", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
 	}
 	t.Cleanup(letGo)
-	if err := b.Remove(within(t, 3*time.Second), going); err == nil {
+	if err := b.Remove(within(t, 3*time.Second), going, func(orchestrator.Progress) {}); err == nil {
 		t.Fatal("Remove succeeded with a Service of the app held")
 	}
 	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
@@ -3186,7 +3193,7 @@ func TestADomainPassesByAnAppThatIsBeingRemoved(t *testing.T) {
 		t.Error("the app that is being removed was given a default host")
 	}
 	letGo()
-	if err := b.Remove(within(t, time.Minute), going); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+	if err := b.Remove(within(t, time.Minute), going, func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Remove again: %v", err)
 	}
 }
@@ -3211,7 +3218,7 @@ func TestADomainPassesByAnAppRemovedOnceTheContainersThatAskWereListed(t *testin
 				res, err := rt.RoundTrip(r)
 				if strings.HasSuffix(r.URL.Path, "/services") {
 					once.Do(func() {
-						if err := deployer(t).Remove(within(t, 2*time.Minute), going); err != nil {
+						if err := deployer(t).Remove(within(t, 2*time.Minute), going, func(orchestrator.Progress) {}); err != nil {
 							t.Errorf("Remove: %v", err)
 						}
 					})
@@ -3338,7 +3345,7 @@ func TestSequencesOfDomainsDeploysAndRemovalsMatchAModel(t *testing.T) {
 	for step := range 60 {
 		switch name := apps[rng.IntN(len(apps))]; rng.IntN(5) {
 		case 0:
-			err := b.Remove(within(t, time.Minute), name)
+			err := b.Remove(within(t, time.Minute), name, func(orchestrator.Progress) {})
 			if err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Fatalf("step %d: Remove: %v", step, err)
 			}
@@ -3364,7 +3371,7 @@ func TestSequencesOfDomainsDeploysAndRemovalsMatchAModel(t *testing.T) {
 				}
 				app.Containers = append(app.Containers, c)
 			}
-			if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Step) {}); err == nil {
+			if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err == nil {
 				asked[name], own[name], under[name] = labels, hosts, cluster
 			}
 		default:

@@ -1,0 +1,7 @@
+Deploying shop to prod
+* Building web for linux/amd64
+    #2 load metadata
+    #3 FROM golang
+    #4 COPY go.mod
+    #5 RUN go mod download
+    #6 RUN go build

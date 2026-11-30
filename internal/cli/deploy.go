@@ -18,8 +18,6 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/term"
-
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/buildx"
@@ -30,6 +28,7 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/secretstore"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
 func deployCommand(env Env) *cli.Command {
@@ -61,7 +60,12 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := orchestratorThrough(env, nil).Check(unbuilt(app, "")); err != nil {
 		return err
 	}
-	ctx, stop := interrupt.Context(ctx, env.Exit)
+	r := newReport(env)
+	defer r.Close()
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		r.Close()
+		env.Exit(code)
+	})
 	defer stop()
 	d, err := openCluster(env, cmd)
 	if err != nil {
@@ -80,44 +84,51 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if !ok {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl cluster node-add", d.Cluster.Ref)
 	}
-	say(env, "Deploying %s to %s", app.Name, d.Cluster.Ref)
+	r.Say("Deploying %s to %s", app.Name, d.Cluster.Ref)
 	secrets, err := readSecrets(env, cmd, d, app.Secrets)
 	if err != nil {
 		return err
 	}
+	connecting := r.Step("Connecting to " + d.Cluster.Ref)
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
+		connecting.Fail()
 		return err
 	}
 	defer cpClient.Close()
 	ctx, release, err := hold(ctx, cpClient)
 	if err != nil {
+		connecting.Fail()
 		return err
 	}
 	defer release()
 	if d, err = clusterdir.Open(d.Path); err != nil {
+		connecting.Fail()
 		return err
 	}
 	orch := orchestratorThrough(env, cpClient)
 	if err := orch.CheckOnCluster(ctx, unbuilt(app, d.Cluster.Domain)); err != nil {
+		connecting.Fail()
 		return err
 	}
+	connecting.Done()
 
-	images, err := buildAll(ctx, env, d, app, cp, cpClient, orch)
+	images, err := buildAll(ctx, env, r, d, app, cp, cpClient, orch)
 	if err != nil {
 		return err
 	}
 	run := toRun(app, images, secrets, d.Cluster.Domain)
-	err = orch.Deploy(ctx, run, func(step orchestrator.Step) {
+	tell, end := telling(r, func(step orchestrator.Step) string {
 		switch step {
 		case orchestrator.WaitingForCluster:
-			say(env, "Waiting for cert-manager and Traefik...")
+			return "Waiting for cert-manager and Traefik"
 		case orchestrator.Applying:
-			say(env, "Applying %s...", app.Name)
-		case orchestrator.WaitingForReady:
-			say(env, "Waiting for %s to be ready...", app.Name)
+			return "Applying " + app.Name
 		}
+		return "Waiting for " + app.Name + " to be ready"
 	})
+	err = orch.Deploy(ctx, run, tell)
+	end(err)
 	if err != nil {
 		return err
 	}
@@ -142,13 +153,15 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	var hosts []string
 	for _, c := range run.Containers {
 		for _, host := range run.Hosts(c) {
-			say(env, "Waiting for the certificate of %s...", host)
-			if err := orch.Certificate(ctx, app.Name, host); err != nil {
+			tell, end := telling(r, func(orchestrator.Step) string { return "Waiting for the certificate of " + host })
+			err := orch.Certificate(ctx, app.Name, host, tell)
+			end(err)
+			if err != nil {
 				if ctx.Err() != nil {
 					deployed(nil)
 					return context.Cause(ctx)
 				}
-				fmt.Fprintf(env.Stderr, "Warning: %s has no certificate yet: %v\n", host, err)
+				r.Warn("%s has no certificate yet: %v", host, err)
 			}
 			hosts = append(hosts, host)
 		}
@@ -242,7 +255,7 @@ func unbuilt(app *deployfile.App, domain string) model.App {
 // buildAll builds and pushes the images of app's containers, which it
 // returns by container name. Containers with the same build share one
 // image.
-func buildAll(ctx context.Context, env Env, d *clusterdir.Dir, app *deployfile.App, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (map[string]string, error) {
+func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, app *deployfile.App, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (map[string]string, error) {
 	type job struct {
 		repo, label string
 		build       deployfile.Build
@@ -262,7 +275,7 @@ func buildAll(ctx context.Context, env Env, d *clusterdir.Dir, app *deployfile.A
 	}
 	built := map[deployfile.Build]string{}
 	for _, j := range jobs {
-		ref, err := buildAndPush(ctx, env, j.repo, j.label, j.build, arches, cp, cpClient)
+		ref, err := buildAndPush(ctx, env, r, j.repo, j.label, j.build, arches, cp, cpClient)
 		if err != nil {
 			return nil, err
 		}
@@ -333,8 +346,8 @@ const buildDirPrefix = "mooctl-build-"
 // buildAndPush builds the image of build, called label, for each of
 // arches and pushes it to zot's repository repo on the control plane cp,
 // and returns its reference by digest, as nodes pull it.
-func buildAndPush(ctx context.Context, env Env, repo, label string, build deployfile.Build, arches []string, cp clusterdir.Node, cpClient remote) (string, error) {
-	docker := buildx.Docker{Path: env.Docker, Output: env.Stderr}
+func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label string, build deployfile.Build, arches []string, cp clusterdir.Node, cpClient remote) (string, error) {
+	docker := buildx.Docker{Path: env.Docker}
 	daemon, err := docker.Check(ctx)
 	if err != nil {
 		return "", err
@@ -358,61 +371,28 @@ func buildAndPush(ctx context.Context, env Env, repo, label string, build deploy
 	tag := registry.Name + "/" + repo + ":build"
 	layouts := map[string]string{}
 	for _, arch := range arches {
-		say(env, "Building %s for linux/%s...", label, arch)
+		building := r.Step("Building " + label + " for linux/" + arch)
+		docker.Output = building.Output()
 		dest := filepath.Join(tmp, arch)
 		if err := docker.BuildFile(ctx, buildDir, file, args, tag, arch, dest); err != nil {
+			if ctx.Err() != nil {
+				building.Interrupt()
+			} else {
+				building.Fail()
+			}
 			return "", buildError(label, arch, daemon.Arch, err)
 		}
+		building.Done()
 		layouts[arch] = dest
 	}
-	progress, pushed := pushing(env, label)
-	digest, err := registry.Push(ctx, layouts, registryAddr(cp), repo, cpClient.DialTCP, progress)
-	pushed()
+	pushing := r.Step("Pushing " + label)
+	digest, err := registry.Push(ctx, layouts, registryAddr(cp), repo, cpClient.DialTCP, pushing.Progress)
 	if err != nil {
+		pushing.Fail()
 		return "", err
 	}
+	pushing.Done()
 	return registry.Image(repo, digest), nil
-}
-
-// pushing says that the image called label is being pushed. Where
-// env.Stderr is a terminal, the progress it returns redraws that line
-// with a bar of the push so far, once the push is a megabyte or more,
-// and pushed ends the line; elsewhere progress is nil.
-func pushing(env Env, label string) (progress func(complete, total int64), pushed func()) {
-	f, ok := env.Stderr.(*os.File)
-	if !ok || !term.IsTerminal(int(f.Fd())) {
-		say(env, "Pushing %s...", label)
-		return nil, func() {}
-	}
-	line := "Pushing " + label + "..."
-	fmt.Fprint(f, line)
-	return func(complete, total int64) {
-		if total < megabyte {
-			return
-		}
-		next := "Pushing " + label + "... " + pushBar(complete, total)
-		if next == line {
-			return
-		}
-		// Spaces cover what is left of a longer line.
-		fmt.Fprintf(f, "\r%-*s", len(line), next)
-		line = next
-	}, func() { fmt.Fprintln(f) }
-}
-
-// megabyte is the unit a push's progress is told in.
-const megabyte = 1000 * 1000
-
-// pushBar is a bar of complete out of total bytes, 20 wide, with both
-// in megabytes.
-func pushBar(complete, total int64) string {
-	const width = 20
-	complete = max(0, min(complete, total))
-	filled := 0
-	if total > 0 {
-		filled = int(complete * width / total)
-	}
-	return fmt.Sprintf("[%s%s] %d/%d MB", strings.Repeat("#", filled), strings.Repeat("-", width-filled), (complete+megabyte/2)/megabyte, (total+megabyte/2)/megabyte)
 }
 
 // keepRunning marks the images built for a deploy that is ready,

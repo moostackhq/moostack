@@ -52,7 +52,12 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if _, err := os.Stat(dockerfile); err != nil {
 		return fmt.Errorf("%s is no Moostack checkout: it has no cmd/console/Dockerfile", checkout)
 	}
-	ctx, stop := interrupt.Context(ctx, env.Exit)
+	r := newReport(env)
+	defer r.Close()
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		r.Close()
+		env.Exit(code)
+	})
 	defer stop()
 	d, err := openCluster(env, cmd)
 	if err != nil {
@@ -112,7 +117,7 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 	}
-	image, err := buildAndPush(ctx, env, consoleRepository, "the console", deployfile.Build{Dockerfile: build}, []string{cp.Architecture}, cp, cpClient)
+	image, err := buildAndPush(ctx, env, r, consoleRepository, "the console", deployfile.Build{Dockerfile: build}, []string{cp.Architecture}, cp, cpClient)
 	if err != nil {
 		return err
 	}

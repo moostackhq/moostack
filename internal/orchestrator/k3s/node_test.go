@@ -418,10 +418,10 @@ type told struct {
 	steps []orchestrator.Step
 }
 
-func (s *told) step(step orchestrator.Step) {
+func (s *told) step(p orchestrator.Progress) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.steps = append(s.steps, step)
+	s.steps = append(s.steps, p.Step)
 }
 
 func (s *told) all() []orchestrator.Step {
@@ -575,7 +575,7 @@ func TestACallOfANodeOperationOnAnEndedContextFailsWithItsCauseAndRunsNothing(t 
 		"AddNode":      b.AddNode(ctx, h, model.Node{Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, steps.step),
 		"RemoveNode":   b.RemoveNode(ctx, "node2", h, orchestrator.RemoveOptions{}, steps.step),
 		"Uninstall":    b.Uninstall(ctx, h, model.Node{Name: "node2"}),
-		"RunConsole":   b.RunConsole(ctx, "example.test/console:1", nil),
+		"RunConsole":   b.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}),
 		"ConsoleToken": token,
 	} {
 		if !errors.Is(err, cause) {
@@ -641,7 +641,7 @@ func TestAddNodeMakesAHostTheControlPlaneTheBackendThenReachesTheClusterThrough(
 	joining := aHost(t, "10.0.0.3")
 	joining.onStart = func() { registers(t, joinName, "10.0.0.3") }
 	joined := model.Node{Name: joinName, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	if err := b.AddNode(within(t, time.Minute), joining, joined, func(orchestrator.Step) {}); err != nil {
+	if err := b.AddNode(within(t, time.Minute), joining, joined, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("AddNode of a node, by the backend that added the control plane: %v", err)
 	}
 	if want := k3s.NodeFiles(joined, cluster, n.PrivateAddress, joinToken); !maps.Equal(joining.files, want) {
@@ -660,7 +660,7 @@ func TestTwoControlPlanesGetTwoTokens(t *testing.T) {
 		h := aHost(t, "10.0.0.2")
 		h.onInstall = func() { registers(t, name, "10.0.0.2") }
 		n := model.Node{Name: name, ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 1966}
-		if err := k3s.Through(nil, k3s.Cluster{Version: version}).AddNode(within(t, time.Minute), h, n, func(orchestrator.Step) {}); err != nil {
+		if err := k3s.Through(nil, k3s.Cluster{Version: version}).AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}
 		tokens[h.files["/etc/rancher/k3s/config.yaml"]] = true
@@ -795,7 +795,7 @@ func joins(t *testing.T, b *k3s.Backend) string {
 	h := aHost(t, "10.0.0.3")
 	h.onStart = func() { registers(t, name, "10.0.0.3") }
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Step) {}); err != nil {
+	if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
 	return name
@@ -889,7 +889,7 @@ func TestAJoinUndoneAfterItsIssuerLandedLeavesTheIssuerOfTheNodesLeft(t *testing
 	h := aHost(t, "10.0.0.3")
 	h.onStart = func() { registers(t, name, "10.0.0.3", "192.0.2.10") }
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966}
-	err := k3s.Through(cp, theCluster()).AddNode(within(t, time.Minute), h, n, func(orchestrator.Step) {})
+	err := k3s.Through(cp, theCluster()).AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {})
 	if want := "writing the issuer: the connection was lost"; err == nil || err.Error() != want {
 		t.Errorf("AddNode: %v, want %s", err, want)
 	}
@@ -926,7 +926,7 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 			} else {
 				h.onStart = func() { registers(t, name, "10.0.0.3") }
 			}
-			if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Step) {}); err != nil {
+			if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("step %d, AddNode: %v", step, err)
 			}
 			// A node's addresses are those its status says once it has
@@ -946,7 +946,7 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 		} else {
 			i := rng.IntN(len(names))
 			name := names[i]
-			if err := b.RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Step) {}); err != nil {
+			if err := b.RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("step %d, RemoveNode: %v", step, err)
 			}
 			did = fmt.Sprintf("a node was removed, which had the public address %q", public[name])
@@ -1003,7 +1003,7 @@ func TestTheCertificateNamesTheControlPlanesAddressFirst(t *testing.T) {
 	if len(route) != 1 || route[0].(map[string]any)["match"] != "(Host(`192.0.2.20`)) && (Path(`/console`) || PathPrefix(`/console/`))" {
 		t.Errorf("the console's route on the other nodes' addresses is %v, want one on 192.0.2.20", route)
 	}
-	if err := b.RemoveNode(within(t, time.Minute), other, nil, orchestrator.RemoveOptions{}, func(orchestrator.Step) {}); err != nil {
+	if err := b.RemoveNode(within(t, time.Minute), other, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	objects := addressObjects(t, cp.files[addressesFile])
@@ -1135,7 +1135,7 @@ func TestRemoveNodeWritesTheIssuerAsTheNodesLeftHaveIt(t *testing.T) {
 	b := k3s.Through(cp, theCluster())
 	remove := func(name string) {
 		t.Helper()
-		if err := b.RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Step) {}); err != nil {
+		if err := b.RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("RemoveNode: %v", err)
 		}
 	}
@@ -1177,7 +1177,8 @@ func TestTheIssuerIsWrittenBeforeTheNodeIsDeleted(t *testing.T) {
 	cp := aHost(t, "10.0.0.2")
 	name := withPublicAddress(t)
 	var written string
-	err := k3s.Through(cp, theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(s orchestrator.Step) {
+	err := k3s.Through(cp, theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) {
+		s := p.Step
 		if s == orchestrator.Deleting {
 			cp.mu.Lock()
 			written = cp.files[issuerFile]
@@ -1195,7 +1196,7 @@ func TestAddNodeReturnsOnceTheNodeIsReadyAtItsPrivateAddress(t *testing.T) {
 	h.onStart = func() { registers(t, name, "10.0.0.99") }
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	err := b.AddNode(within(t, 5*time.Second), h, n, func(orchestrator.Step) {})
+	err := b.AddNode(within(t, 5*time.Second), h, n, func(orchestrator.Progress) {})
 	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't Ready at 10.0.0.3 after 10m0s\n") || !strings.Contains(err.Error(), "\nnode "+name+" at 10.0.0.99: ready\n") {
 		t.Errorf("AddNode of a node that is Ready at another address: %v\nwant that it isn't Ready at 10.0.0.3, and the cluster's nodes", err)
 	}
@@ -1210,14 +1211,14 @@ func TestAddNodeReturnsOnceTheClusterSaysTheNodesPublicAddress(t *testing.T) {
 	h.onStart = func() { registers(t, name, "10.0.0.3") }
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966}
-	err := b.AddNode(within(t, 5*time.Second), h, n, func(orchestrator.Step) {})
+	err := b.AddNode(within(t, 5*time.Second), h, n, func(orchestrator.Progress) {})
 	other := withPublicAddress(t)
 	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't Ready at 10.0.0.3 after 10m0s, with the public address 192.0.2.10\n") ||
 		!strings.Contains(err.Error(), "\nnode "+name+" at 10.0.0.3: ready\n") {
 		t.Errorf("AddNode of a node whose public address the cluster doesn't say: %v\nwant that it isn't Ready with it, and the node listed at its private address alone", err)
 	}
 	h2 := aHost(t, "10.0.0.3")
-	err = b.AddNode(within(t, 5*time.Second), h2, model.Node{Name: unique("unsaid"), PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966}, func(orchestrator.Step) {})
+	err = b.AddNode(within(t, 5*time.Second), h2, model.Node{Name: unique("unsaid"), PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966}, func(orchestrator.Progress) {})
 	if err == nil || !strings.Contains(err.Error(), "\nnode "+other+" at 10.0.9.8 and 192.0.2.20: ready\n") {
 		t.Errorf("AddNode of a node that never registers, beside a node with a public address: %v\nwant that node listed with both its addresses", err)
 	}
@@ -1233,7 +1234,7 @@ func TestAStartThatHangsEndsOnceTheNodeIsReady(t *testing.T) {
 	h.onInstall = func() { registers(t, name, "10.0.0.3") }
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Step) {}); err != nil {
+	if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("AddNode of a node that is Ready while its start still waits: %v", err)
 	}
 }
@@ -1336,7 +1337,7 @@ func TestAnUndoThatFailsIsInTheErrorBesideWhatFailedFirst(t *testing.T) {
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
 	name := unique("stuck")
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	err := b.AddNode(within(t, time.Minute), bad, n, func(orchestrator.Step) {})
+	err := b.AddNode(within(t, time.Minute), bad, n, func(orchestrator.Progress) {})
 	want := "installing k3s: exit 1: install failed\nuninstalling from " + name + ": exit 3: k3s-agent-uninstall.sh failed"
 	if err == nil || err.Error() != want {
 		t.Errorf("AddNode: %v\nwant %s", err, want)
@@ -1375,7 +1376,7 @@ func TestANameANodeCantHaveIsRefusedBeforeAnythingRunsAndIsInNoCommand(t *testin
 			t.Errorf("%q: the refusals ran %q on the host and %q on the control plane, after the steps %v", name, h.commands(), cp.commands(), steps.all())
 		}
 		b.Uninstall(within(t, time.Minute), h, n)
-		b.RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, func(orchestrator.Step) {})
+		b.RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
 		for _, on := range []*host{cp, h} {
 			for _, cmd := range on.ran {
 				if name != "" && strings.Contains(cmd, name) {
@@ -1386,7 +1387,7 @@ func TestANameANodeCantHaveIsRefusedBeforeAnythingRunsAndIsInNoCommand(t *testin
 	}
 	h := aHost(t, "10.0.0.3")
 	n := model.Node{Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10\nserver: https://evil", MemoryMiB: 1966}
-	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(within(t, time.Minute), h, n, func(orchestrator.Step) {}); err == nil || err.Error() != `"ens10\nserver: https://evil" is no name of a network interface` || len(h.commands()) != 0 {
+	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err == nil || err.Error() != `"ens10\nserver: https://evil" is no name of a network interface` || len(h.commands()) != 0 {
 		t.Errorf("AddNode on an interface with a line break in its name: %v, after %q on the host", err, h.commands())
 	}
 }
@@ -1828,8 +1829,9 @@ func TestRemoveNodeDrainsTheNodeUninstallsFromItsHostAndDeletesIt(t *testing.T) 
 	var steps told
 	var drained []string
 	var draining, uninstalledBeforeDelete bool
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, func(s orchestrator.Step) {
-		steps.step(s)
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) {
+		s := p.Step
+		steps.step(p)
 		switch s {
 		case orchestrator.Uninstalling:
 			drained, draining = podsOn(t, name), !takesPods(t, name)
@@ -1891,7 +1893,7 @@ func TestAnEvictionABudgetHoldsBackIsTriedAgainUntilItPasses(t *testing.T) {
 	budgetHolds(t, name)
 	done := make(chan error, 1)
 	go func() {
-		done <- k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Step) {})
+		done <- k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
 	}()
 	select {
 	case err := <-done:
@@ -1925,7 +1927,7 @@ func TestADrainWhoseTimeIsUpNamesWhatHeldItAndLetsTheNodeTakePodsAgain(t *testin
 				budgetHolds(t, name)
 			}
 			h := installed(t)
-			err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 6*time.Second), name, h, orchestrator.RemoveOptions{}, func(orchestrator.Step) {})
+			err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 6*time.Second), name, h, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
 			want := "draining " + name + ": " + strings.ReplaceAll(tc.want, "NODE", name)
 			if err == nil || !strings.HasPrefix(err.Error(), want) {
 				t.Errorf("RemoveNode: %v\nwant it to start with %s", err, want)
@@ -1945,7 +1947,7 @@ func TestADrainCutOffLetsTheNodeTakePodsAgainAndFailsWithTheCause(t *testing.T) 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("the operation lock is lost")
 	time.AfterFunc(3*time.Second, func() { cancel(cause) })
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(ctx, name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Step) {})
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(ctx, name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
 	if err == nil || err.Error() != cause.Error() {
 		t.Errorf("RemoveNode: %v, want the context's cause alone", err)
 	}
@@ -1985,8 +1987,8 @@ func TestRemoveNodeOfANodeWhoseHostCantBeReachedDeletesItAndMovesNothing(t *test
 	var steps told
 	var before []string
 	var cordoned bool
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(s orchestrator.Step) {
-		steps.step(s)
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(p orchestrator.Progress) {
+		steps.step(p)
 		before, cordoned = podsOn(t, name), !takesPods(t, name)
 	})
 	if err != nil || hasNode(t, name) {
@@ -2045,7 +2047,7 @@ func TestDeletingANodeReturnsOnceItIsGone(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() {
-		done <- k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(orchestrator.Step) {})
+		done <- k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(orchestrator.Progress) {})
 	}()
 	select {
 	case err := <-done:
@@ -2070,7 +2072,7 @@ func TestANodeThatStaysAfterItsDeletionIsAnErrorInTime(t *testing.T) {
 	t.Cleanup(func() {
 		nodes.Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
 	})
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 4*time.Second), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(orchestrator.Step) {})
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 4*time.Second), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(orchestrator.Progress) {})
 	if want := "deleting node " + name + ": it is still there after 1m0s"; err == nil || err.Error() != want {
 		t.Errorf("RemoveNode: %v\nwant %s", err, want)
 	}
@@ -2081,7 +2083,7 @@ func TestANodeThatStaysAfterItsDeletionIsAnErrorInTime(t *testing.T) {
 	}
 	registers(t, name, "10.0.9.9")
 	h := installed(t)
-	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, func(orchestrator.Step) {}); err != nil || hasNode(t, name) || h.left() != "" {
+	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil || hasNode(t, name) || h.left() != "" {
 		t.Errorf("RemoveNode again: %v, the node in the cluster: %t, %q on the host", err, hasNode(t, name), h.left())
 	}
 }
@@ -2097,7 +2099,7 @@ func TestANodeOfTheSameNameThatRegistersAgainIsNotWaitedFor(t *testing.T) {
 		}
 		return nil
 	})
-	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 20*time.Second), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(orchestrator.Step) {}); err != nil {
+	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 20*time.Second), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("RemoveNode of a node that registers again: %v", err)
 	}
 }
@@ -2110,7 +2112,7 @@ func TestAnAddNodeCutOffWhoseUndoFailsSaysWhatIsLeftBesideTheCause(t *testing.T)
 	h.onInstall = func() { cancel(cause) }
 	bad := &failingHost{host: h, at: "uninstall.sh"}
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, bad, n, func(orchestrator.Step) {})
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, bad, n, func(orchestrator.Progress) {})
 	want := "the operation lock is lost\nuninstalling from " + name + ": exit 3: k3s-agent-uninstall.sh failed"
 	if err == nil || err.Error() != want || !errors.Is(err, cause) {
 		t.Errorf("AddNode: %v\nwant %s", err, want)
@@ -2130,7 +2132,7 @@ func TestAJoinCutOffAfterItsNodeRegisteredUninstallsAndDeletesTheNode(t *testing
 		cancel(cause)
 	}
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, h, n, func(orchestrator.Step) {}); err == nil || err.Error() != "interrupted" {
+	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, h, n, func(orchestrator.Progress) {}); err == nil || err.Error() != "interrupted" {
 		t.Errorf("AddNode: %v, want the cause alone", err)
 	}
 	if h.left() != "" || hasNode(t, name) {
@@ -2244,7 +2246,8 @@ func TestADrainEndsOnceThePodsItFoundAreGoneThoughOthersCome(t *testing.T) {
 	name := worker(t, 1, everywhere)
 	before := podsOn(t, name)
 	var after []string
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 30*time.Second), name, nil, orchestrator.RemoveOptions{}, func(s orchestrator.Step) {
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 30*time.Second), name, nil, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) {
+		s := p.Step
 		if s == orchestrator.Deleting {
 			after = podsOn(t, name)
 		}
@@ -2279,7 +2282,7 @@ func TestAVolumeBoundToANodeByAFieldIsOneItHolds(t *testing.T) {
 	t.Cleanup(func() {
 		objects.Resource(resources["PersistentVolume"]).Delete(context.Background(), name+"-field", metav1.DeleteOptions{})
 	})
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Step) {})
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
 	var held *orchestrator.VolumesError
 	if !errors.As(err, &held) || !slices.Equal(held.Volumes, []string{name + "-field"}) {
 		t.Errorf("RemoveNode: %v, want a VolumesError of %s-field", err, name)
@@ -2311,7 +2314,7 @@ func TestAnAddNodeThatFailsAndIsThenCutOffDuringItsUndoStillSaysWhatFailed(t *te
 	h.failAt = "install"
 	cutting := &cutAt{host: h, at: "uninstall.sh", cut: func() { cancel(errors.New("interrupted")) }}
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, cutting, n, func(orchestrator.Step) {})
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, cutting, n, func(orchestrator.Progress) {})
 	if want := "interrupted\ninstalling k3s: exit 1: install failed"; err == nil || err.Error() != want {
 		t.Errorf("AddNode: %v\nwant %s", err, want)
 	}

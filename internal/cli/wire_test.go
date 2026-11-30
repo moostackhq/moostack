@@ -168,7 +168,7 @@ func TestTheOrchestratorOfAnEnvThatBuildsNoneRunsAnAppsOwnManifestsAndReachesNoC
 		t.Error("Check accepted an app named default")
 	}
 	app.Name = "shop"
-	if err := o.Deploy(context.Background(), app, func(orchestrator.Step) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
+	if err := o.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
 		t.Errorf("Deploy: %v, want no control plane to reach the cluster through", err)
 	}
 }
@@ -178,7 +178,7 @@ func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t
 	cluster := clusterdir.Cluster{Ref: "prod", K3s: K3sVersion, Email: "ops@example.com", ACMEServer: "https://192.0.2.2:14000/dir", ACMECA: "an authority\n"}
 	host := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
 	n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), MemoryMiB: 1974}
-	if err := orchestratorOf(Env{}, cluster, netip.Addr{}, nil).AddNode(ctx, orchestratorHost{host}, n, func(orchestrator.Step) {}); err == nil {
+	if err := orchestratorOf(Env{}, cluster, netip.Addr{}, nil).AddNode(ctx, orchestratorHost{host}, n, func(orchestrator.Progress) {}); err == nil {
 		t.Fatal("AddNode on a host without a kubeconfig succeeded")
 	}
 	written := strings.Join(host.asked, "\n")

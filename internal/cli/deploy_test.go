@@ -356,7 +356,7 @@ func TestADeployThatFailsPrintsNoResultAndWaitsForNoCertificate(t *testing.T) {
 	if want := "web isn't ready: deployment web: 0 of 1 replicas are updated and available"; err == nil || err.Error() != want {
 		t.Errorf("deploy: %v, want %q", err, want)
 	}
-	if stdout.Len() != 0 || stderr.String() != "Deploying web to prod\n" {
+	if stdout.Len() != 0 || stderr.String() != "Deploying web to prod\nConnecting to prod...\n" {
 		t.Errorf("a failed deploy printed %q on stdout and %q on stderr", stdout.String(), stderr.String())
 	}
 	if calls := c.orch.made("Certificate"); len(calls) != 0 {
@@ -377,7 +377,7 @@ func TestDeployWaitsForTheClustersServices(t *testing.T) {
 	}
 
 	c.servicesDown, c.servicesComeUp = true, true
-	if out := mustRun(t, c, home, "deploy"); !strings.Contains(out, "Deploying web to prod\nWaiting for cert-manager and Traefik...\nApplying web...\n") {
+	if out := mustRun(t, c, home, "deploy"); !strings.Contains(out, "Deploying web to prod\nConnecting to prod...\nWaiting for cert-manager and Traefik...\nApplying web...\n") {
 		t.Errorf("output:\n%s", out)
 	}
 
@@ -388,7 +388,7 @@ func TestDeployWaitsForTheClustersServices(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "the cluster isn't ready for apps: ") || !strings.Contains(err.Error(), "Traefik") {
 		t.Fatalf("deploy = %v\n%s", err, out)
 	}
-	if out != "Deploying web to prod\nWaiting for cert-manager and Traefik...\n" {
+	if out != "Deploying web to prod\nConnecting to prod...\nWaiting for cert-manager and Traefik...\n" {
 		t.Errorf("output:\n%s", out)
 	}
 }
@@ -414,25 +414,6 @@ func TestDeployAndRemoveWaitForNoOtherOperation(t *testing.T) {
 	mustRun(t, c, home, "deploy")
 	if c.locked {
 		t.Error("deploy kept the lock")
-	}
-}
-
-func TestPushBarFillsWithThePush(t *testing.T) {
-	for _, c := range []struct {
-		complete, total int64
-		want            string
-	}{
-		{0, 0, "[--------------------] 0/0 MB"},
-		{0, 218_400_000, "[--------------------] 0/218 MB"},
-		{98_000_000, 218_400_000, "[########------------] 98/218 MB"},
-		{218_399_999, 218_400_000, "[###################-] 218/218 MB"},
-		{218_400_000, 218_400_000, "[####################] 218/218 MB"},
-		{300_000_000, 218_400_000, "[####################] 218/218 MB"},
-		{-5, 218_400_000, "[--------------------] 0/218 MB"},
-	} {
-		if got := pushBar(c.complete, c.total); got != c.want {
-			t.Errorf("pushBar(%d, %d) = %q, not %q", c.complete, c.total, got, c.want)
-		}
 	}
 }
 
@@ -514,7 +495,7 @@ func TestDeployOnAClusterWithoutADomainGoesThroughAndReportsNoDefaultHost(t *tes
 	if want := "Deployed shop to prod\nURL: https://shop.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Deploying shop to prod\nApplying shop...\nWaiting for shop to be ready...\nWaiting for the certificate of shop.example.com...\n"; stderr != want {
+	if want := "Deploying shop to prod\nConnecting to prod...\nApplying shop...\nWaiting for shop to be ready...\nWaiting for the certificate of shop.example.com...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	if got := c.orch.made("Certificate"); !slices.Equal(got, []string{"Certificate shop shop.example.com"}) {
@@ -821,13 +802,13 @@ func (o losingTheLock) CheckOnCluster(ctx context.Context, app model.App) error 
 	return o.Orchestrator.CheckOnCluster(ctx, app)
 }
 
-func (o losingTheLock) Certificate(ctx context.Context, app, host string) error {
+func (o losingTheLock) Certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
 	if o.cert {
 		if err := o.lose(ctx); err != nil {
 			return err
 		}
 	}
-	return o.Orchestrator.Certificate(ctx, app, host)
+	return o.Orchestrator.Certificate(ctx, app, host, tell)
 }
 
 func TestADeployWhoseLockIsLostWhileItChecksTheClusterOrWaitsForACertificateEndsWithThat(t *testing.T) {

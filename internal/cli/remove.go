@@ -75,7 +75,7 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := registry.Remove(ctx, registryAddr(cp), name, cpClient.DialTCP); err != nil {
 		return err
 	}
-	if err := orch.Remove(ctx, name); errors.Is(err, orchestrator.ErrNoApp) {
+	if err := orch.Remove(ctx, name, func(orchestrator.Progress) {}); errors.Is(err, orchestrator.ErrNoApp) {
 		return noApp
 	} else if err != nil {
 		return err

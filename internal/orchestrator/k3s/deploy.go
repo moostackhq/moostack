@@ -290,11 +290,11 @@ func (a *api) serveDefaultHosts(ctx context.Context, app string, asking []asker,
 // applied, for rolloutTimeout or until ctx's deadline, and then fails
 // with the namespace's pods and last events. If ctx ends otherwise, it
 // fails with ctx's cause.
-func (b *Backend) Deploy(ctx context.Context, app model.App, step func(orchestrator.Step)) error {
+func (b *Backend) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeIfEnded(ctx, b.deploy(ctx, app, step))
+	return causeIfEnded(ctx, b.deploy(ctx, app, tell))
 }
 
 // causeIfEnded is err, or ctx's cause if err is the error of a call
@@ -306,7 +306,7 @@ func causeIfEnded(ctx context.Context, err error) error {
 	return err
 }
 
-func (b *Backend) deploy(ctx context.Context, app model.App, step func(orchestrator.Step)) error {
+func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	objs, err := objectsOf(app)
 	if err != nil {
 		return err
@@ -331,7 +331,7 @@ func (b *Backend) deploy(ctx context.Context, app model.App, step func(orchestra
 		return err
 	}
 	if len(missing) > 0 {
-		step(orchestrator.WaitingForCluster)
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForCluster})
 		if err := a.waitServices(ctx); err != nil {
 			return err
 		}
@@ -345,11 +345,11 @@ func (b *Backend) deploy(ctx context.Context, app model.App, step func(orchestra
 			return fmt.Errorf("reading %s's chart: %w", app.Name, err)
 		}
 	}
-	step(orchestrator.Applying)
+	tell(orchestrator.Progress{Step: orchestrator.Applying})
 	if err := a.apply(ctx, app, cluster, own); err != nil {
 		return err
 	}
-	step(orchestrator.WaitingForReady)
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	if app.Chart != "" {
 		if err := a.waitChart(ctx, app.Name, before); err != nil {
 			return fmt.Errorf("%s isn't ready: %w", app.Name, err)
@@ -861,14 +861,14 @@ func (a *api) jobLog(ctx context.Context, name string) string {
 // what cert-manager says of it. The Certificate of host is the one
 // named as the Secret that an Ingress of the app's namespace keeps
 // host's certificate in, once it names host.
-func (b *Backend) Certificate(ctx context.Context, app, host string) error {
+func (b *Backend) Certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeIfEnded(ctx, b.certificate(ctx, app, host))
+	return causeIfEnded(ctx, b.certificate(ctx, app, host, tell))
 }
 
-func (b *Backend) certificate(ctx context.Context, app, host string) error {
+func (b *Backend) certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
@@ -877,6 +877,7 @@ func (b *Backend) certificate(ctx context.Context, app, host string) error {
 	if err != nil {
 		return err
 	}
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificate})
 	said := "it isn't asked for yet"
 	err = poll(ctx, certificateTimeout, time.Second, func(ctx context.Context) (bool, error) {
 		ingresses, err := a.client.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
@@ -949,14 +950,14 @@ func (a *api) namespace(ctx context.Context, app string) (string, error) {
 // once the namespace is gone. Each of the two has rolloutTimeout, or
 // until ctx's deadline. If ctx ends otherwise, it fails with ctx's
 // cause.
-func (b *Backend) Remove(ctx context.Context, app string) error {
+func (b *Backend) Remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeIfEnded(ctx, b.remove(ctx, app))
+	return causeIfEnded(ctx, b.remove(ctx, app, tell))
 }
 
-func (b *Backend) remove(ctx context.Context, app string) error {
+func (b *Backend) remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
@@ -965,6 +966,7 @@ func (b *Backend) remove(ctx context.Context, app string) error {
 	if err != nil {
 		return err
 	}
+	tell(orchestrator.Progress{Step: orchestrator.Removing})
 	if err := a.deleteCharts(ctx, app); err != nil {
 		return fmt.Errorf("removing %s's chart: %w", app, err)
 	}

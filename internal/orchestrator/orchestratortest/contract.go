@@ -50,7 +50,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			if err := o.Remove(ctx, app); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+			if err := o.Remove(ctx, app, func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Errorf("removing %s: %v", app, err)
 			}
 		})
@@ -59,7 +59,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	deploy := func(t *testing.T, o orchestrator.Orchestrator, app model.App) {
 		t.Helper()
 		removed(t, o, app.Name)
-		if err := o.Deploy(within(t), app, func(orchestrator.Step) {}); err != nil {
+		if err := o.Deploy(within(t), app, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Deploy: %v", err)
 		}
 	}
@@ -105,7 +105,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	// node makes a new host the node asked for, telling step the steps,
 	// and removes it when the test ends, if the cluster still has it. It
 	// skips the test on a cluster without hosts.
-	node := func(t *testing.T, c Cluster, want orchestrator.NodeRequest, step func(orchestrator.Step)) (model.Node, orchestrator.Host) {
+	node := func(t *testing.T, c Cluster, want orchestrator.NodeRequest, step func(orchestrator.Progress)) (model.Node, orchestrator.Host) {
 		t.Helper()
 		if c.Host == nil {
 			t.Skip("the cluster has no hosts to make nodes of")
@@ -125,7 +125,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if !slices.ContainsFunc(nodes, func(s model.NodeState) bool { return s.Name == want.Name }) {
 				return
 			}
-			if err := c.Orchestrator.RemoveNode(ctx, want.Name, host, orchestrator.RemoveOptions{}, func(orchestrator.Step) {}); err != nil {
+			if err := c.Orchestrator.RemoveNode(ctx, want.Name, host, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
 				t.Errorf("removing %s: %v", want.Name, err)
 			}
 		})
@@ -228,7 +228,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		name := unique("steps")
 		removed(t, o, name)
 		var steps []orchestrator.Step
-		if err := o.Deploy(within(t), shop(name), func(s orchestrator.Step) { steps = append(steps, s) }); err != nil {
+		if err := o.Deploy(within(t), shop(name), func(p orchestrator.Progress) { steps = append(steps, p.Step) }); err != nil {
 			t.Fatalf("Deploy: %v", err)
 		}
 		if len(steps) > 0 && steps[0] == orchestrator.WaitingForCluster {
@@ -239,6 +239,51 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
+	t.Run("a certificate's wait, a removal and the console's run tell their step, and each step before anything of it", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		name := unique("told")
+		removed(t, o, name)
+		var told []orchestrator.Progress
+		tell := func(p orchestrator.Progress) { told = append(told, p) }
+		// starts checks that the call told step first, with nothing of
+		// it, and nothing of another step after.
+		starts := func(call string, step orchestrator.Step) {
+			t.Helper()
+			if len(told) == 0 || told[0] != (orchestrator.Progress{Step: step}) {
+				t.Errorf("%s told %+v, want its step %v first, alone", call, told, step)
+			}
+			for _, p := range told {
+				if p.Step != step {
+					t.Errorf("%s told %+v of a step other than %v", call, p, step)
+				}
+			}
+			told = nil
+		}
+		if err := o.Deploy(within(t), shop(name), tell); err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		started := map[orchestrator.Step]bool{}
+		for _, p := range told {
+			if !started[p.Step] && (p.Thing != "" || p.State != "") {
+				t.Errorf("Deploy told %+v before it told that its step started", p)
+			}
+			started[p.Step] = true
+		}
+		told = nil
+		if err := o.Certificate(within(t), name, name+".example.test", tell); err != nil {
+			t.Fatalf("Certificate: %v", err)
+		}
+		starts("Certificate", orchestrator.WaitingForCertificate)
+		if err := o.Remove(within(t), name, tell); err != nil {
+			t.Fatalf("Remove: %v", err)
+		}
+		starts("Remove", orchestrator.Removing)
+		if err := o.RunConsole(within(t), "example.test/"+unique("console")+":1", nil, tell); err != nil {
+			t.Fatalf("RunConsole: %v", err)
+		}
+		starts("RunConsole", orchestrator.WaitingForConsole)
+	})
+
 	t.Run("a call on an ended context fails, and a deploy and a removal change nothing", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name, there := unique("ended"), unique("there")
@@ -246,13 +291,13 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		deploy(t, o, shop(there))
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if err := o.Deploy(ctx, shop(name), func(orchestrator.Step) {}); err == nil {
+		if err := o.Deploy(ctx, shop(name), func(orchestrator.Progress) {}); err == nil {
 			t.Error("Deploy on an ended context succeeded")
 		}
 		if _, ok := state(t, o, name); ok {
 			t.Errorf("Apps has %s, deployed on an ended context", name)
 		}
-		if err := o.Remove(ctx, there); err == nil {
+		if err := o.Remove(ctx, there, func(orchestrator.Progress) {}); err == nil {
 			t.Error("Remove on an ended context succeeded")
 		}
 		if got := containers(t, o, there); len(got) != 3 {
@@ -263,14 +308,14 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		_, nodes := o.Nodes(ctx)
 		_, token := o.ConsoleToken(ctx)
 		for method, err := range map[string]error{
-			"Certificate":    o.Certificate(ctx, there, there+".example.test"),
+			"Certificate":    o.Certificate(ctx, there, there+".example.test", func(orchestrator.Progress) {}),
 			"CheckOnCluster": o.CheckOnCluster(ctx, shop(name)),
 			"Logs":           o.Logs(ctx, there, orchestrator.LogOptions{}, &bytes.Buffer{}),
 			"ContainerLogs":  o.ContainerLogs(ctx, running(t, o, there)[0].ID, orchestrator.LogOptions{}, &bytes.Buffer{}),
 			"Apps":           apps,
 			"Running":        all,
 			"Nodes":          nodes,
-			"RunConsole":     o.RunConsole(ctx, "example.test/console:1", nil),
+			"RunConsole":     o.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}),
 			"ConsoleToken":   token,
 		} {
 			if err == nil {
@@ -283,7 +328,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		o := cluster(t).Orchestrator
 		name := unique("certificate")
 		deploy(t, o, shop(name))
-		if err := o.Certificate(within(t), name, name+".example.test"); err != nil {
+		if err := o.Certificate(within(t), name, name+".example.test", func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("Certificate: %v", err)
 		}
 	})
@@ -320,7 +365,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("Hosts %q, want %q", got, want)
 		}
 		for _, host := range want {
-			if err := o.Certificate(within(t), name, host); err != nil {
+			if err := o.Certificate(within(t), name, host, func(orchestrator.Progress) {}); err != nil {
 				t.Errorf("Certificate of %s: %v", host, err)
 			}
 		}
@@ -351,7 +396,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 				t.Errorf("Hosts after a deploy with the domain %q: %q, want %q", c.domain, got, c.want)
 			}
 		}
-		if err := o.Certificate(within(t), name, name+".example.test"); err != nil {
+		if err := o.Certificate(within(t), name, name+".example.test", func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("Certificate of the app's own host, without a domain: %v", err)
 		}
 	})
@@ -373,7 +418,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			for call, err := range map[string]error{
 				"Check":          o.Check(c.app),
 				"CheckOnCluster": o.CheckOnCluster(within(t), c.app),
-				"Deploy":         o.Deploy(within(t), c.app, func(orchestrator.Step) {}),
+				"Deploy":         o.Deploy(within(t), c.app, func(orchestrator.Progress) {}),
 			} {
 				if err == nil || !strings.Contains(err.Error(), c.want) {
 					t.Errorf("%s with %s: %v, want an error that names %s", call, why, err, c.want)
@@ -415,7 +460,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			var steps []orchestrator.Step
 			for call, err := range map[string]error{
 				"CheckOnCluster": o.CheckOnCluster(within(t), c.refused),
-				"Deploy":         o.Deploy(within(t), c.refused, func(s orchestrator.Step) { steps = append(steps, s) }),
+				"Deploy":         o.Deploy(within(t), c.refused, func(p orchestrator.Progress) { steps = append(steps, p.Step) }),
 			} {
 				if err == nil || !strings.Contains(err.Error(), "containers: "+c.refused.Containers[0].Name+": ") || !strings.Contains(err.Error(), c.there.Name) || !strings.Contains(err.Error(), c.names) {
 					t.Errorf("%s of %s: %v, want a refusal of the container %s that names %s and %s", call, why, err, c.refused.Containers[0].Name, c.there.Name, c.names)
@@ -437,13 +482,13 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if got, _ := state(t, o, c.there.Name); !reflect.DeepEqual(got, before) {
 				t.Errorf("the app that has %s, deployed again, is %+v, want it as before, %+v", why, got, before)
 			}
-			if err := o.Remove(within(t), c.there.Name); err != nil {
+			if err := o.Remove(within(t), c.there.Name, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("Remove: %v", err)
 			}
 			if err := o.CheckOnCluster(within(t), c.refused); err != nil {
 				t.Errorf("CheckOnCluster of %s once the other app is removed: %v", why, err)
 			}
-			if err := o.Remove(within(t), c.refused.Name); err != nil {
+			if err := o.Remove(within(t), c.refused.Name, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("Remove: %v", err)
 			}
 		}
@@ -461,7 +506,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 		deploy(t, o, quiet)
 		for _, app := range []string{first.Name, second.Name} {
-			if err := o.Remove(within(t), app); err != nil {
+			if err := o.Remove(within(t), app, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("Remove: %v", err)
 			}
 		}
@@ -519,7 +564,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 				continue
 			}
 			for _, host := range hosts[first] {
-				if err := o.Certificate(within(t), first, host); err != nil {
+				if err := o.Certificate(within(t), first, host, func(orchestrator.Progress) {}); err != nil {
 					t.Errorf("Certificate of %s: %v", host, err)
 				}
 			}
@@ -596,7 +641,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 				deploy(t, o, app)
 			}
 			refused(why, o.ServeDefaultHostsUnder(within(t), domain), c.there, c.names...)
-			if err := o.Remove(within(t), c.there[len(c.there)-1].Name); err != nil {
+			if err := o.Remove(within(t), c.there[len(c.there)-1].Name, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("Remove: %v", err)
 			}
 		}
@@ -627,7 +672,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		name, other := unique("removed"), unique("kept")
 		deploy(t, o, shop(name))
 		deploy(t, o, shop(other))
-		if err := o.Remove(within(t), name); err != nil {
+		if err := o.Remove(within(t), name, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Remove: %v", err)
 		}
 		if _, ok := state(t, o, name); ok {
@@ -649,19 +694,19 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		name := unique("absent")
 		absent := func(when string) {
 			t.Helper()
-			if err := o.Remove(within(t), name); !errors.Is(err, orchestrator.ErrNoApp) {
+			if err := o.Remove(within(t), name, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Errorf("Remove of an app %s: %v, want ErrNoApp", when, err)
 			}
 			if err := o.Logs(within(t), name, orchestrator.LogOptions{Tail: 10}, &bytes.Buffer{}); !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Errorf("Logs of an app %s: %v, want ErrNoApp", when, err)
 			}
-			if err := o.Certificate(within(t), name, name+".example.test"); !errors.Is(err, orchestrator.ErrNoApp) {
+			if err := o.Certificate(within(t), name, name+".example.test", func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Errorf("Certificate of an app %s: %v, want ErrNoApp", when, err)
 			}
 		}
 		absent("never deployed")
 		deploy(t, o, shop(name))
-		if err := o.Remove(within(t), name); err != nil {
+		if err := o.Remove(within(t), name, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Remove: %v", err)
 		}
 		absent("removed")
@@ -710,7 +755,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		name := unique("gone")
 		deploy(t, o, shop(name))
 		id := running(t, o, name)[0].ID
-		if err := o.Remove(within(t), name); err != nil {
+		if err := o.Remove(within(t), name, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Remove: %v", err)
 		}
 		for _, id := range []string{id, "", "no-such-container", unique("a") + "/b/c"} {
@@ -770,7 +815,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("a host becomes the node asked for, and the cluster has it", func(t *testing.T) {
 		c := cluster(t)
 		name := unique("node")
-		n, _ := node(t, c, orchestrator.NodeRequest{Name: name}, func(orchestrator.Step) {})
+		n, _ := node(t, c, orchestrator.NodeRequest{Name: name}, func(orchestrator.Progress) {})
 		if n.Name != name || n.ControlPlane {
 			t.Errorf("Preflight returned the node %q, control plane %t, want %q, which isn't one", n.Name, n.ControlPlane, name)
 		}
@@ -793,7 +838,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		var want []string
 		for _, letter := range letters {
 			want = append(want, id+"-"+letter)
-			node(t, c, orchestrator.NodeRequest{Name: id + "-" + letter}, func(orchestrator.Step) {})
+			node(t, c, orchestrator.NodeRequest{Name: id + "-" + letter}, func(orchestrator.Progress) {})
 		}
 		slices.Sort(want)
 		nodes, err := c.Orchestrator.Nodes(within(t))
@@ -815,12 +860,12 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		c := cluster(t)
 		for _, reached := range []bool{true, false} {
 			name := unique("node")
-			_, host := node(t, c, orchestrator.NodeRequest{Name: name}, func(orchestrator.Step) {})
+			_, host := node(t, c, orchestrator.NodeRequest{Name: name}, func(orchestrator.Progress) {})
 			at := host
 			if !reached {
 				at = nil
 			}
-			if err := c.Orchestrator.RemoveNode(within(t), name, at, orchestrator.RemoveOptions{}, func(orchestrator.Step) {}); err != nil {
+			if err := c.Orchestrator.RemoveNode(within(t), name, at, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("RemoveNode, host reached %t: %v", reached, err)
 			}
 			if _, ok := nodeState(t, c.Orchestrator, name); ok {
@@ -833,7 +878,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		c := cluster(t)
 		name := unique("node")
 		var steps []orchestrator.Step
-		tell := func(s orchestrator.Step) { steps = append(steps, s) }
+		tell := func(p orchestrator.Progress) { steps = append(steps, p.Step) }
 		_, host := node(t, c, orchestrator.NodeRequest{Name: name}, tell)
 		if want := []orchestrator.Step{orchestrator.Installing, orchestrator.Starting, orchestrator.WaitingForNode}; !slices.Equal(steps, want) {
 			t.Errorf("the steps of AddNode were %v, want Installing, Starting, WaitingForNode", steps)
@@ -850,9 +895,9 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("a node isn't added under the name of a node the cluster has, which stays", func(t *testing.T) {
 		c := cluster(t)
 		name := unique("node")
-		n, _ := node(t, c, orchestrator.NodeRequest{Name: name}, func(orchestrator.Step) {})
+		n, _ := node(t, c, orchestrator.NodeRequest{Name: name}, func(orchestrator.Progress) {})
 		var steps []orchestrator.Step
-		if err := c.Orchestrator.AddNode(within(t), c.Host(t), n, func(s orchestrator.Step) { steps = append(steps, s) }); err == nil {
+		if err := c.Orchestrator.AddNode(within(t), c.Host(t), n, func(p orchestrator.Progress) { steps = append(steps, p.Step) }); err == nil {
 			t.Error("AddNode under the name of a node the cluster has succeeded")
 		}
 		if _, ok := nodeState(t, c.Orchestrator, name); !ok || len(steps) != 0 {
@@ -863,7 +908,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("removing a node the cluster doesn't have succeeds", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		var steps []orchestrator.Step
-		if err := o.RemoveNode(within(t), unique("node"), nil, orchestrator.RemoveOptions{}, func(s orchestrator.Step) { steps = append(steps, s) }); err != nil {
+		if err := o.RemoveNode(within(t), unique("node"), nil, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) { steps = append(steps, p.Step) }); err != nil {
 			t.Errorf("RemoveNode: %v", err)
 		}
 		if len(steps) != 0 {
@@ -874,7 +919,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("the console runs from its image, as none of the apps, and issues a token", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		image := "example.test/" + unique("console") + ":1"
-		if err := o.RunConsole(within(t), image, nil); err != nil {
+		if err := o.RunConsole(within(t), image, nil, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("RunConsole: %v", err)
 		}
 		all, err := o.Running(within(t))
@@ -893,7 +938,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("the console is served at a host and no longer, and goes on running", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		image := "example.test/" + unique("console") + ":1"
-		if err := o.RunConsole(within(t), image, nil); err != nil {
+		if err := o.RunConsole(within(t), image, nil, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("RunConsole: %v", err)
 		}
 		runs := func() bool {

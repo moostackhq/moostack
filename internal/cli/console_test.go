@@ -10,6 +10,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 // consoleOn runs mooctl console on c, and returns standard output,
@@ -179,7 +181,7 @@ func TestConsoleWaitsForAConsoleThatIsntRunningAndIssuesNoTokenMeanwhile(t *test
 	synctest.Test(t, func(t *testing.T) {
 		go func() {
 			time.Sleep(30 * time.Second)
-			c.orch.RunConsole(t.Context(), image, nil)
+			c.orch.RunConsole(t.Context(), image, nil, func(orchestrator.Progress) {})
 		}()
 		start := time.Now()
 		stdout, _, opened, err := consoleOn(t, c, home, nil)

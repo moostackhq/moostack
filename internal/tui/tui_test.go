@@ -1,0 +1,341 @@
+package tui
+
+import (
+	"bytes"
+	"flag"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tonistiigi/vt100"
+)
+
+var update = flag.Bool("update", false, "write the golden files")
+
+// golden compares got with the golden file called name, or writes it
+// there under -update.
+func golden(t *testing.T, name, got string) {
+	t.Helper()
+	path := filepath.Join("testdata", name)
+	if *update {
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(want) {
+		t.Errorf("%s:\n got:\n%s\nwant:\n%s", name, got, want)
+	}
+}
+
+// terminal is a terminal of a size, which shows what is written to it.
+type terminal struct {
+	mu            sync.Mutex
+	v             *vt100.VT100
+	width, height int
+	written       bytes.Buffer
+}
+
+func newTerminal(width, height int) *terminal {
+	return &terminal{v: vt100.NewVT100(height, width), width: width, height: height}
+}
+
+func (t *terminal) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.written.Write(p)
+	return t.v.Write(p)
+}
+
+// report is a Report on the terminal, with a window of 5 lines.
+func (t *terminal) report() *Report {
+	return New(t, Options{Terminal: true, Color: true, Window: 5, Size: func() (int, int) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return t.width, t.height
+	}})
+}
+
+// redrawn waits until the running step is drawn again.
+func (t *terminal) redrawn(tb testing.TB) {
+	tb.Helper()
+	t.mu.Lock()
+	before := t.written.Len()
+	t.mu.Unlock()
+	for range 200 {
+		time.Sleep(5 * time.Millisecond)
+		t.mu.Lock()
+		now := t.written.Len()
+		t.mu.Unlock()
+		if now != before {
+			return
+		}
+	}
+	tb.Fatal("the running step wasn't drawn again within a second")
+}
+
+// screen is the terminal's rows down to the last one written on, each
+// without its trailing spaces, and every frame of the spinner as *.
+func (t *terminal) screen() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var rows []string
+	for _, row := range t.v.Content {
+		rows = append(rows, strings.TrimRight(string(row), " "))
+	}
+	for len(rows) > 0 && rows[len(rows)-1] == "" {
+		rows = rows[:len(rows)-1]
+	}
+	text := strings.Join(rows, "\n") + "\n"
+	for _, frame := range spinner {
+		text = strings.ReplaceAll(text, frame, "*")
+	}
+	return text
+}
+
+// cursorShown reports whether the last thing written about the cursor
+// showed it.
+func (t *terminal) cursorShown() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	written := t.written.String()
+	return strings.LastIndex(written, showCursor) >= strings.LastIndex(written, hideCursor)
+}
+
+// deploy reports a deploy up to its wait for the app, which it leaves
+// running, and returns that step with its items.
+func deploy(r *Report) (waiting *Step, web, worker *Item) {
+	r.Say("Deploying shop to prod")
+	s := r.Step("Building web for linux/amd64")
+	for _, line := range []string{"#1 load build definition", "#2 load metadata", "#3 FROM golang", "#4 COPY go.mod", "#5 RUN go mod download", "#6 RUN go build", "#7 exporting"} {
+		s.Output().Write([]byte(line + "\n"))
+	}
+	s.Done()
+	s = r.Step("Pushing web")
+	s.Progress(48_000_000, 48_000_000)
+	s.Done()
+	r.Step("Applying shop").Done()
+	waiting = r.Step("Waiting for shop to be ready")
+	web, worker = waiting.Item("web"), waiting.Item("worker")
+	web.State("1 of 2 running: waiting for its health check")
+	worker.Done("1 of 1 running")
+	return waiting, web, worker
+}
+
+func TestAStepIsRedrawnWhileItRunsAndIsOneLineOnceItEnds(t *testing.T) {
+	term := newTerminal(80, 24)
+	r := term.report()
+	waiting, web, _ := deploy(r)
+	term.redrawn(t)
+	golden(t, "waiting.screen.golden", term.screen())
+	if term.cursorShown() {
+		t.Error("the cursor is shown while a step runs")
+	}
+
+	r.Warn("web has no health check; it counts as ready once it starts.")
+	golden(t, "warned.screen.golden", term.screen())
+
+	web.Done("2 of 2 running")
+	waiting.Done()
+	r.Close()
+	golden(t, "deployed.screen.golden", term.screen())
+	if !term.cursorShown() {
+		t.Error("the cursor is hidden after the last step ended")
+	}
+}
+
+func TestAStepThatFailsKeepsItsItemsAndAllOfItsOutput(t *testing.T) {
+	term := newTerminal(80, 24)
+	r := term.report()
+	waiting, _, worker := deploy(r)
+	worker.Fail("0 of 1 running: exited with code 1, restarted 3 times")
+	waiting.Fail()
+	golden(t, "never-ready.screen.golden", term.screen())
+
+	term = newTerminal(80, 24)
+	r = term.report()
+	r.Say("Deploying shop to prod")
+	s := r.Step("Building web for linux/amd64")
+	for _, line := range []string{"#1 load build definition", "#2 load metadata", "#3 FROM golang", "#4 COPY go.mod", "#5 RUN go mod download", "#6 RUN go build"} {
+		s.Output().Write([]byte(line + "\n"))
+	}
+	s.Output().Write([]byte("#6 ERROR: exit code: 1"))
+	term.redrawn(t)
+	golden(t, "building.screen.golden", term.screen())
+	s.Fail()
+	golden(t, "build-fails.screen.golden", term.screen())
+	if !term.cursorShown() {
+		t.Error("the cursor is hidden after a step failed")
+	}
+}
+
+func TestClosingAReportEndsItsRunningStepAsFailedWithoutItsOutput(t *testing.T) {
+	term := newTerminal(80, 24)
+	r := term.report()
+	r.Say("Deploying shop to prod")
+	s := r.Step("Building web for linux/amd64")
+	s.Output().Write([]byte("#1 load build definition\n#2 load metadata\n"))
+	r.Close()
+	golden(t, "interrupted.screen.golden", term.screen())
+	if !term.cursorShown() {
+		t.Error("the cursor is hidden after the report was closed")
+	}
+	s.Done()
+	r.Close()
+	golden(t, "interrupted.screen.golden", term.screen())
+
+	term = newTerminal(80, 24)
+	r = term.report()
+	r.Say("Deploying shop to prod")
+	s = r.Step("Building web for linux/amd64")
+	s.Output().Write([]byte("#1 load build definition\n#2 load metadata\n"))
+	s.Interrupt()
+	golden(t, "interrupted.screen.golden", term.screen())
+	if !term.cursorShown() {
+		t.Error("the cursor is hidden after a step was interrupted")
+	}
+}
+
+func TestAStepShowsItsStateAndATransferItsBar(t *testing.T) {
+	term := newTerminal(80, 24)
+	r := term.report()
+	s := r.Step("Installing k3s")
+	s.State("downloading k3s v1.37.2+k3s1")
+	s.State("downloading k3s v1.37.2+k3s1")
+	term.redrawn(t)
+	golden(t, "state.screen.golden", term.screen())
+	s.Done()
+
+	s = r.Step("Pushing web")
+	s.Progress(500_000, 900_000)
+	term.redrawn(t)
+	golden(t, "transfer-small.screen.golden", term.screen())
+	s.Progress(6_000_000, 48_000_000)
+	term.redrawn(t)
+	golden(t, "transfer.screen.golden", term.screen())
+	s.Progress(48_000_000, 48_000_000)
+	s.Done()
+	r.Close()
+	golden(t, "transferred.screen.golden", term.screen())
+}
+
+func TestNoRedrawnLineIsWiderOrTheStepTallerThanTheTerminal(t *testing.T) {
+	term := newTerminal(34, 24)
+	deploy(term.report())
+	term.redrawn(t)
+	golden(t, "narrow.screen.golden", term.screen())
+
+	term = newTerminal(80, 10)
+	r := term.report()
+	s := r.Step("Waiting for 30 apps to be ready")
+	for i := range 30 {
+		it := s.Item("app-" + string(rune('a'+i%26)) + string(rune('a'+i/26)))
+		if i < 19 {
+			it.Done("1 of 1 running")
+		} else {
+			it.State("0 of 1 running: starting")
+		}
+	}
+	term.redrawn(t)
+	golden(t, "many.screen.golden", term.screen())
+	r.Close()
+}
+
+func TestATerminalMadeNarrowerHasItsStepDrawnOverTheRowsItsLinesWrapInto(t *testing.T) {
+	term := newTerminal(80, 24)
+	r := term.report()
+	s := r.Step("Building web for linux/amd64")
+	s.Output().Write([]byte(strings.Repeat("x", 60) + "\n" + strings.Repeat("y", 30) + "\n"))
+	term.redrawn(t)
+	term.mu.Lock()
+	term.written.Reset()
+	term.width = 40
+	term.mu.Unlock()
+	term.redrawn(t)
+	term.mu.Lock()
+	written := term.written.String()
+	term.mu.Unlock()
+	r.Close()
+	// The step's line and the 30 columns take a row each at 40 columns,
+	// and the 64 columns two.
+	if !strings.HasPrefix(written, "\x1b[4A") {
+		t.Errorf("the redraw after the terminal went from 80 to 40 columns starts with %q, want the cursor moved up 4 rows", written[:min(len(written), 12)])
+	}
+}
+
+func TestThroughAPipeEveryStepAndChangeOfAStateIsALineWrittenOnce(t *testing.T) {
+	var out bytes.Buffer
+	r := New(&out, Options{})
+	waiting, web, worker := deploy(r)
+	web.State("1 of 2 running: waiting for its health check")
+	r.Warn("web has no health check; it counts as ready once it starts.")
+	worker.Done("1 of 1 running")
+	web.Done("2 of 2 running")
+	waiting.Done()
+	s := r.Step("Installing k3s")
+	s.State("downloading k3s")
+	s.State("downloading k3s")
+	s.State("starting k3s")
+	s.Fail()
+	r.Close()
+	golden(t, "piped.golden", out.String())
+	if strings.Contains(out.String(), "\x1b") {
+		t.Error("the piped form has an escape sequence")
+	}
+}
+
+func TestATimeIsWholeSecondsAndNothingUnderOne(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0:                               "",
+		999 * time.Millisecond:          "",
+		time.Second:                     "1s",
+		8900 * time.Millisecond:         "8s",
+		59 * time.Second:                "59s",
+		time.Minute:                     "1m00s",
+		65 * time.Second:                "1m05s",
+		59*time.Minute + 59*time.Second: "59m59s",
+		time.Hour:                       "1h00m",
+		62 * time.Minute:                "1h02m",
+		25 * time.Hour:                  "25h00m",
+	} {
+		if got := elapsed(d); got != want {
+			t.Errorf("elapsed(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+func TestABarFillsWithTheTransfer(t *testing.T) {
+	for _, c := range []struct {
+		complete, total int64
+		want            string
+	}{
+		{0, 218_400_000, "[--------------------] 0/218 MB"},
+		{98_000_000, 218_400_000, "[########------------] 98/218 MB"},
+		{218_399_999, 218_400_000, "[###################-] 218/218 MB"},
+		{218_400_000, 218_400_000, "[####################] 218/218 MB"},
+	} {
+		if got := bar(c.complete, c.total); got != c.want {
+			t.Errorf("bar(%d, %d) = %q, want %q", c.complete, c.total, got, c.want)
+		}
+	}
+}
+
+func FuzzACommandsLineIsShownWithoutEscapeSequencesAndControlCharacters(f *testing.F) {
+	for _, seed := range []string{"plain", "\x1b[31mred\x1b[0m", "a\tb", "\x1b]0;title\x07", "\x1b[2J\x1b[H", "bell\x07", "\x1b", "\x1b[", "é\u009b31m"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, line string) {
+		for _, c := range clean(line) {
+			if c < 0x20 || c >= 0x7f && c < 0xa0 {
+				t.Fatalf("clean(%q) = %q, with the control character %q", line, clean(line), c)
+			}
+		}
+	})
+}

@@ -78,7 +78,7 @@ func TestAClusterWithoutAppsHasOnlyItsOwnGroup(t *testing.T) {
 
 func TestAClusterWithoutContainersOfItsOwnHasNoGroupForThem(t *testing.T) {
 	f := &orchestratortest.Fake{}
-	if err := f.Deploy(context.Background(), model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}, func(orchestrator.Step) {}); err != nil {
+	if err := f.Deploy(context.Background(), model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	_, body := page(t, f)
@@ -90,7 +90,7 @@ func TestAClusterWithoutContainersOfItsOwnHasNoGroupForThem(t *testing.T) {
 func TestNamesFromTheClusterAreEscaped(t *testing.T) {
 	f := &orchestratortest.Fake{Own: []model.Running{{Instance: `"><script>p()</script>`, Container: "<i>c</i>", Image: "<script>alert(1)</script>"}}}
 	app := model.App{Name: "<b>app</b>", Containers: []model.Container{{Name: "<u>web</u>", Image: "<script>alert(2)</script>"}}}
-	if err := f.Deploy(context.Background(), app, func(orchestrator.Step) {}); err != nil {
+	if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	_, body := page(t, f)

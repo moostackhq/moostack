@@ -136,10 +136,10 @@ func (f *Fake) taken(app model.App) error {
 }
 
 // Deploy refuses an app that CheckOnCluster does, telling no step. It
-// calls step without holding the fake, and fails, deploying nothing, if
+// tells without holding the fake, and fails, deploying nothing, if
 // ctx has ended once the first step is told, or if what it refuses the
 // app for was deployed meanwhile.
-func (f *Fake) Deploy(ctx context.Context, app model.App, step func(orchestrator.Step)) error {
+func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Deploy")
 	if err == nil {
 		err = check(app)
@@ -151,7 +151,7 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, step func(orchestrator
 	if err != nil {
 		return err
 	}
-	step(orchestrator.Applying)
+	tell(orchestrator.Progress{Step: orchestrator.Applying})
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -166,34 +166,47 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, step func(orchestrator
 	}
 	f.apps[app.Name] = app
 	f.mu.Unlock()
-	step(orchestrator.WaitingForReady)
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	return nil
 }
 
-// Certificate fails for a host the app isn't served at.
-func (f *Fake) Certificate(ctx context.Context, app, host string) error {
-	defer f.mu.Unlock()
-	if err := f.begin(ctx, "Certificate"); err != nil {
+// Certificate fails for a host the app isn't served at. It tells
+// without holding the fake.
+func (f *Fake) Certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
+	err := f.begin(ctx, "Certificate")
+	a, ok := f.apps[app]
+	f.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	a, ok := f.apps[app]
 	if !ok {
 		return orchestrator.ErrNoApp
 	}
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificate})
 	if slices.Contains(hosts(a), host) {
 		return nil
 	}
 	return fmt.Errorf("%s isn't served at %s", app, host)
 }
 
-func (f *Fake) Remove(ctx context.Context, app string) error {
-	defer f.mu.Unlock()
-	if err := f.begin(ctx, "Remove"); err != nil {
+// Remove tells without holding the fake, and fails with the app kept
+// if ctx has ended once the step is told.
+func (f *Fake) Remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
+	err := f.begin(ctx, "Remove")
+	_, ok := f.apps[app]
+	f.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	if _, ok := f.apps[app]; !ok {
+	if !ok {
 		return orchestrator.ErrNoApp
 	}
+	tell(orchestrator.Progress{Step: orchestrator.Removing})
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	delete(f.apps, app)
 	return nil
 }
@@ -360,10 +373,10 @@ func (f *Fake) Preflight(ctx context.Context, _ orchestrator.Host, want orchestr
 }
 
 // AddNode fails for a node the cluster has already, and tells no step
-// then. It calls step without holding the fake, and if ctx has ended
+// then. It tells without holding the fake, and if ctx has ended
 // once a step is told, it tells Uninstalling and fails with nothing
 // added.
-func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, step func(orchestrator.Step)) error {
+func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "AddNode")
 	if err == nil {
 		if _, has := f.nodes[n.Name]; has {
@@ -374,9 +387,9 @@ func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, s
 	if err != nil {
 		return err
 	}
-	step(orchestrator.Installing)
+	tell(orchestrator.Progress{Step: orchestrator.Installing})
 	if ctx.Err() != nil {
-		step(orchestrator.Uninstalling)
+		tell(orchestrator.Progress{Step: orchestrator.Uninstalling})
 		return context.Cause(ctx)
 	}
 	f.mu.Lock()
@@ -386,9 +399,9 @@ func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, s
 	f.nodes[n.Name] = n
 	f.mu.Unlock()
 	for _, s := range []orchestrator.Step{orchestrator.Starting, orchestrator.WaitingForNode} {
-		step(s)
+		tell(orchestrator.Progress{Step: s})
 		if ctx.Err() != nil {
-			step(orchestrator.Uninstalling)
+			tell(orchestrator.Progress{Step: orchestrator.Uninstalling})
 			f.mu.Lock()
 			delete(f.nodes, n.Name)
 			f.mu.Unlock()
@@ -401,9 +414,9 @@ func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, s
 // RemoveNode succeeds for a node the cluster doesn't have, of which it
 // tells no Draining and no Deleting. It tells Uninstalling if it has a
 // host. It refuses a node that Volumes gives volumes, unless o says to
-// lose them. It calls step without holding the fake, and fails with the
+// lose them. It tells without holding the fake, and fails with the
 // node kept if ctx has ended once a step is told.
-func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, step func(orchestrator.Step)) error {
+func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "RemoveNode")
 	_, has := f.nodes[name]
 	f.mu.Unlock()
@@ -414,19 +427,19 @@ func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Ho
 		if held := f.Volumes[name]; len(held) > 0 && !o.LoseVolumes {
 			return &orchestrator.VolumesError{Node: name, Volumes: slices.Clone(held)}
 		}
-		step(orchestrator.Draining)
+		tell(orchestrator.Progress{Step: orchestrator.Draining})
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 	}
 	if host != nil {
-		step(orchestrator.Uninstalling)
+		tell(orchestrator.Progress{Step: orchestrator.Uninstalling})
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 	}
 	if has {
-		step(orchestrator.Deleting)
+		tell(orchestrator.Progress{Step: orchestrator.Deleting})
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
@@ -468,12 +481,16 @@ func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	return nodes, nil
 }
 
-func (f *Fake) RunConsole(ctx context.Context, image string, _ []netip.Addr) error {
-	defer f.mu.Unlock()
-	if err := f.begin(ctx, "RunConsole"); err != nil {
+func (f *Fake) RunConsole(ctx context.Context, image string, _ []netip.Addr, tell func(orchestrator.Progress)) error {
+	err := f.begin(ctx, "RunConsole")
+	if err == nil {
+		f.console = image
+	}
+	f.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	f.console = image
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
 	return nil
 }
 

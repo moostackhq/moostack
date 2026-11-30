@@ -887,7 +887,7 @@ func FuzzTheConsolesHostOfADomainIsAHostThePortTakes(f *testing.F) {
 func asks(t testing.TB, c *fakeCluster, name, domain string) {
 	t.Helper()
 	app := model.App{Name: name, Domain: domain, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: name + ".example.com", DefaultHost: true}}}
-	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Step) {}); err != nil {
+	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1076,7 +1076,7 @@ func TestAChangeWhoseLookupOrConsoleFailsLeavesTheClusterOnTheOldDomain(t *testi
 func TestADomainUnderWhichADefaultHostIsServedAlreadyLeavesTheClusterAsItWas(t *testing.T) {
 	c, home := prodWithApps(t)
 	holder := model.App{Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c2.example.com"}}}
-	if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Step) {}); err != nil {
+	if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	refusal := "serving the default hosts under c2.example.com: shop-web.c2.example.com, the default host of shop's web, is a host of holder already; give that host up or rename the container"
@@ -1392,7 +1392,7 @@ func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
 	t.Run("the default hosts of a first domain", func(t *testing.T) {
 		c, home := prodWithApps(t)
 		holder := model.App{Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c1.example.com"}}}
-		if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Step) {}); err != nil {
+		if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}
 		c.orch.onDefaultHosts = func(domain string) {
