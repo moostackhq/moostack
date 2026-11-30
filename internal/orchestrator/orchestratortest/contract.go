@@ -478,6 +478,150 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
+	t.Run("a cluster domain gives each container that asks its default host without a deploy, another moves it, none takes it away, and no other container gets one", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		first, second, plain := unique("given"), unique("given"), unique("plain")
+		// both is asking with its container api asking too.
+		both := func(domain string) model.App {
+			app := asking(first, domain)
+			app.Containers[2].DefaultHost = true
+			return app
+		}
+		deploy(t, o, both(""))
+		deploy(t, o, asking(second, ""))
+		deploy(t, o, shop(plain))
+		t.Cleanup(func() {
+			if err := o.ServeDefaultHostsUnder(within(t), ""); err != nil {
+				t.Errorf("ServeDefaultHostsUnder without a domain: %v", err)
+			}
+		})
+		one, other := unique("c")+".example.test", unique("d")+".example.test"
+		for _, domain := range []string{one, one, other, "", one, ""} {
+			if err := o.ServeDefaultHostsUnder(within(t), domain); err != nil {
+				t.Fatalf("ServeDefaultHostsUnder(%q): %v", domain, err)
+			}
+			hosts := map[string][]string{first: {first + ".example.test"}, second: {second + ".example.test"}, plain: {plain + ".example.test"}}
+			if domain != "" {
+				hosts[first] = []string{first + "-api." + domain, first + "-web." + domain, first + ".example.test"}
+				hosts[second] = []string{second + "-web." + domain, second + ".example.test"}
+			}
+			for name, want := range hosts {
+				if got := served(t, o, name); !slices.Equal(got, want) {
+					t.Errorf("under the domain %q the hosts of %s are %q, want %q", domain, name, got, want)
+				}
+			}
+			for _, name := range []string{first, second} {
+				if got := containers(t, o, name); len(got) != 4 {
+					t.Errorf("under the domain %q %s runs %q, want its four replicas", domain, name, got)
+				}
+			}
+			if domain == "" {
+				continue
+			}
+			for _, host := range hosts[first] {
+				if err := o.Certificate(within(t), first, host); err != nil {
+					t.Errorf("Certificate of %s: %v", host, err)
+				}
+			}
+			// A deploy under the domain keeps what the domain gave.
+			deploy(t, o, both(domain))
+			if got := served(t, o, first); !slices.Equal(got, hosts[first]) {
+				t.Errorf("deployed again under %s the hosts of %s are %q, want %q", domain, first, got, hosts[first])
+			}
+		}
+	})
+
+	t.Run("a cluster domain under which a default host is a host that is served already is refused, and what is no host name, and on an ended context, each with every default host left under the domain before", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		id, before, domain := unique("served"), unique("b")+".example.test", unique("c")+".example.test"
+		one := func(app, container, host string, asks bool) model.App {
+			return model.App{Name: app, Domain: before, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Host: host, DefaultHost: asks, Replicas: 1}}}
+		}
+		// bystander is ordered before the others.
+		bystander := one(id+"-a", "web", "", true)
+		asker := one(id+"-asker", "web", "", true)
+		holder := one(id+"-holder", "web", id+"-asker-web."+domain, false)
+		// self has a container at the host that is its other container's
+		// default host under the domain.
+		self := one(id+"-self", "web", "", true)
+		self.Containers = append(self.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Host: id + "-self-web." + domain, Replicas: 1})
+		deploy(t, o, bystander)
+		t.Cleanup(func() {
+			if err := o.ServeDefaultHostsUnder(within(t), ""); err != nil {
+				t.Errorf("ServeDefaultHostsUnder without a domain: %v", err)
+			}
+		})
+		if err := o.ServeDefaultHostsUnder(within(t), before); err != nil {
+			t.Fatalf("ServeDefaultHostsUnder(%q): %v", before, err)
+		}
+		// under are the hosts of app while the cluster is under the
+		// domain before.
+		under := func(app model.App) []string {
+			var hosts []string
+			for _, c := range app.Containers {
+				if c.Host != "" {
+					hosts = append(hosts, c.Host)
+				}
+				if c.DefaultHost {
+					hosts = append(hosts, app.Name+"-"+c.Name+"."+before)
+				}
+			}
+			slices.Sort(hosts)
+			return hosts
+		}
+		refused := func(why string, err error, there []model.App, names ...string) {
+			t.Helper()
+			if err == nil {
+				t.Errorf("ServeDefaultHostsUnder with %s: no error", why)
+			}
+			for _, name := range names {
+				if err != nil && !strings.Contains(err.Error(), name) {
+					t.Errorf("ServeDefaultHostsUnder with %s: %v, want an error that names %s", why, err, name)
+				}
+			}
+			for _, app := range append([]model.App{bystander}, there...) {
+				if got, want := served(t, o, app.Name), under(app); !slices.Equal(got, want) {
+					t.Errorf("after ServeDefaultHostsUnder with %s the hosts of %s are %q, want them as before, %q", why, app.Name, got, want)
+				}
+			}
+		}
+		for why, c := range map[string]struct {
+			there []model.App
+			names []string
+		}{
+			"a default host that is another app's host":             {[]model.App{asker, holder}, []string{asker.Name, holder.Name, id + "-asker-web." + domain}},
+			"a default host that is the app's own container's host": {[]model.App{self}, []string{self.Name, id + "-self-web." + domain}},
+		} {
+			for _, app := range c.there {
+				deploy(t, o, app)
+			}
+			refused(why, o.ServeDefaultHostsUnder(within(t), domain), c.there, c.names...)
+			if err := o.Remove(within(t), c.there[len(c.there)-1].Name); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+		}
+		for _, no := range []string{"C1.example.test", "c1.example.test\n---", "c1..example.test", "https://c1.example.test", strings.Repeat("a", 64) + ".example.test", strings.Repeat("a.", 126) + "a"} {
+			refused("the domain "+strings.TrimSpace(no), o.ServeDefaultHostsUnder(within(t), no), nil)
+		}
+		ended, cancel := context.WithCancelCause(context.Background())
+		cause := errors.New("the operator interrupted")
+		cancel(cause)
+		for _, to := range []string{domain, ""} {
+			err := o.ServeDefaultHostsUnder(ended, to)
+			if !errors.Is(err, cause) {
+				t.Errorf("ServeDefaultHostsUnder(%q) on an ended context: %v, want its cause", to, err)
+			}
+			refused("an ended context", err, nil)
+		}
+		// With the host given up the domain is taken.
+		if err := o.ServeDefaultHostsUnder(within(t), domain); err != nil {
+			t.Fatalf("ServeDefaultHostsUnder once no app has the host: %v", err)
+		}
+		if got, want := strings.Join(served(t, o, bystander.Name), " "), bystander.Name+"-web."+domain; got != want {
+			t.Errorf("the app that asks is served at %q, want %q", got, want)
+		}
+	})
+
 	t.Run("a removed app is gone, and so are its containers", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name, other := unique("removed"), unique("kept")

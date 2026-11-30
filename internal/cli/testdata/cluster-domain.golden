@@ -11,21 +11,50 @@ Giving prod the domain c1.example.com
 Looking up console.c1.example.com...
 Adding the console's route at console.c1.example.com...
 Waiting for https://console.c1.example.com/console/login to answer...
+Serving the default hosts under c1.example.com...
 Cluster domain: c1.example.com
 $ mooctl cluster domain 
 c1.example.com
 $ mooctl cluster domain c1.example.com
+Giving prod the domain c1.example.com
+Adding the console's route at console.c1.example.com...
+Serving the default hosts under c1.example.com...
 c1.example.com is the cluster domain of prod already
 $ mooctl cluster domain c2.example.com
-Error: the cluster domain of prod is c1.example.com; mooctl can't change a cluster's domain
+Error: the cluster domain of prod is c1.example.com: changing it moves the console and every default host to c2.example.com; pass --yes to change it
+$ mooctl cluster domain c2.example.com --yes
+Moving prod from the domain c1.example.com to c2.example.com
+Looking up console.c2.example.com...
+Adding the console's route at console.c2.example.com...
+Waiting for https://console.c2.example.com/console/login to answer...
+Serving the default hosts under c2.example.com...
+Cluster domain: c2.example.com
+$ mooctl cluster domain --remove
+Error: removing the cluster domain of prod, c2.example.com, takes the console's name and every default host away; pass --yes to remove it
+$ mooctl cluster domain --remove --yes
+Removing the domain c2.example.com from prod
+Removing the console's route at console.c2.example.com...
+Removing the default hosts...
+Removed the cluster domain c2.example.com
+$ mooctl cluster domain 
+Error: cluster prod has no cluster domain; set one with mooctl cluster domain <domain>
+$ mooctl cluster domain --remove --yes
+Removing the domain of prod
+Removing the console's route at any name...
+Removing the default hosts...
+prod has no cluster domain
+$ mooctl cluster domain --remove c2.example.com
+Error: mooctl cluster domain --remove takes no domain; see --help
 $ mooctl cluster domain --help
 NAME:
-   mooctl cluster domain - give the cluster its domain, at which its console is served as console.<domain>, or print the domain
+   mooctl cluster domain - give the cluster its domain, at which its console is served as console.<domain> and each container that asks at its default host, or print the domain
 
 USAGE:
    mooctl cluster domain [options] [domain]
 
 OPTIONS:
+   --remove    remove the cluster's domain, and with it the console's name and every default host
+   --yes       change the cluster's domain, or remove it
    --help, -h  show help
 
 GLOBAL OPTIONS:

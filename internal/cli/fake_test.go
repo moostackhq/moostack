@@ -171,6 +171,9 @@ type fakeOrchestrator struct {
 	// onDeploy, if set, runs at each call of Deploy, whose result is its
 	// error if it returns one.
 	onDeploy func(ctx context.Context) error
+	// onDefaultHosts, if set, runs at each call of
+	// ServeDefaultHostsUnder, with its domain, before the call is made.
+	onDefaultHosts func(domain string)
 	// onApps, onRemove and onLogs, if set, run at each call of Apps, of
 	// Remove and of Logs.
 	onApps, onRemove, onLogs func()
@@ -432,6 +435,14 @@ func (o *fakeOrchestrator) ConsoleToken(ctx context.Context) (string, error) {
 func (o *fakeOrchestrator) ServeConsoleAt(ctx context.Context, host string) error {
 	o.called("ServeConsoleAt %s", host)
 	return o.Fake.ServeConsoleAt(ctx, host)
+}
+
+func (o *fakeOrchestrator) ServeDefaultHostsUnder(ctx context.Context, domain string) error {
+	o.called("ServeDefaultHostsUnder %s", domain)
+	if o.onDefaultHosts != nil {
+		o.onDefaultHosts(domain)
+	}
+	return o.Fake.ServeDefaultHostsUnder(ctx, domain)
 }
 
 // stopConsole makes the cluster run no console.

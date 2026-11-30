@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	mathrand "math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -453,6 +454,30 @@ func TestAnAuthorityIsTakenUpToItsBounds(t *testing.T) {
 	}
 }
 
+func TestSetDomainWithoutADomainLeavesTheClusterFileWithoutTheKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c")
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, domain := range []string{"c1.example.com", "", ""} {
+		if err := d.SetDomain(domain); err != nil {
+			t.Fatalf("SetDomain(%q): %v", domain, err)
+		}
+	}
+	file, err := os.ReadFile(filepath.Join(path, clusterdir.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ref: c\nk3s: v1.37.2+k3s1\nemail: ops@example.com\n"; string(file) != want || d.Cluster.Domain != "" {
+		t.Errorf("the cluster file is %q and the open directory's domain %q, want %q and none", file, d.Cluster.Domain, want)
+	}
+	again, err := clusterdir.Open(path)
+	if err != nil || again.Cluster.Domain != "" {
+		t.Errorf("the directory reads back with the domain %q: %v", again.Cluster.Domain, err)
+	}
+}
+
 func TestTheDomainRoundTripsUnderItsKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c")
 	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com"})
@@ -593,6 +618,63 @@ func TestADomainOverAHostNamesLengthIsRefusedWithoutBeingRepeated(t *testing.T) 
 	err := clusterdir.CheckDomain(strings.Repeat("a.", 1<<19) + "com")
 	if err == nil || len(err.Error()) > 100 {
 		t.Errorf("CheckDomain of a megabyte: an error of %d bytes, want a short refusal", len(fmt.Sprint(err)))
+	}
+}
+
+func TestSetDomainWithoutADomainThatCantWriteLeavesTheDomain(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root writes to a directory that isn't writable")
+	}
+	path := filepath.Join(t.TempDir(), "c")
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDomain("c1.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(filepath.Join(path, clusterdir.FileName))
+	if err := os.Chmod(path, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(path, 0o755) })
+	if err := d.SetDomain(""); err == nil {
+		t.Error("SetDomain without a domain in a directory that can't be written to: no error")
+	}
+	if after, _ := os.ReadFile(filepath.Join(path, clusterdir.FileName)); string(after) != string(before) || d.Cluster.Domain != "c1.example.com" {
+		t.Errorf("the failed write left the file %q and the open directory's domain %q", after, d.Cluster.Domain)
+	}
+}
+
+// TestSequencesOfDomainsSetAndRemovedReadBackAsTheLastOneTaken sets
+// generated sequences of domains, none and what is no domain, and after
+// each reads the directory again: it holds the last domain that was
+// taken, and the file the key only while there is one.
+func TestSequencesOfDomainsSetAndRemovedReadBackAsTheLastOneTaken(t *testing.T) {
+	choices := []string{"", "", "c1.example.com", "c2.example.com", "a.b", "C1.example.com", "c1..example.com", "192.0.2.10"}
+	for seed := range uint64(20) {
+		rng := mathrand.New(mathrand.NewPCG(seed, 16))
+		path := filepath.Join(t.TempDir(), "c")
+		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := ""
+		for step := range 12 {
+			domain := choices[rng.IntN(len(choices))]
+			err := d.SetDomain(domain)
+			if taken := domain == "" || clusterdir.CheckDomain(domain) == nil; taken != (err == nil) {
+				t.Fatalf("seed %d, step %d: SetDomain(%q): %v", seed, step, domain, err)
+			}
+			if err == nil {
+				want = domain
+			}
+			again, err := clusterdir.Open(path)
+			file, _ := os.ReadFile(filepath.Join(path, clusterdir.FileName))
+			if err != nil || again.Cluster.Domain != want || d.Cluster.Domain != want || strings.Contains(string(file), "domain:") != (want != "") {
+				t.Fatalf("seed %d, step %d: after SetDomain(%q) the directory reads back with %q (%v), is open with %q and its file is\n%s\nwant the domain %q", seed, step, domain, again.Cluster.Domain, err, d.Cluster.Domain, file, want)
+			}
+		}
 	}
 }
 

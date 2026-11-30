@@ -72,20 +72,11 @@ func (a *api) checkDefaultHosts(ctx context.Context, app model.App) error {
 	if !asks && !hosts {
 		return nil
 	}
-	services, err := a.client.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: defaultHostLabel + "=true"})
+	asking, err := a.asking(ctx)
 	if err != nil {
-		return fmt.Errorf("listing the containers that ask for a default host: %w", err)
+		return err
 	}
-	// asking are the containers of other apps that ask for a default
-	// host.
-	type asker struct{ app, container string }
-	var asking []asker
-	for _, s := range services.Items {
-		other := asker{s.Labels[appLabel], s.Labels[containerLabel]}
-		if other.app != app.Name && s.Namespace == namespaceOf(other.app) && other.container != "" {
-			asking = append(asking, other)
-		}
-	}
+	asking = slices.DeleteFunc(asking, func(other asker) bool { return other.app == app.Name })
 	var ingresses []networkingv1.Ingress
 	if asks && app.Domain != "" {
 		list, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
@@ -118,6 +109,168 @@ func (a *api) checkDefaultHosts(ctx context.Context, app model.App) error {
 		}
 	}
 	return nil
+}
+
+// asker is a container that asks for a default host, with the port of
+// its Service, 0 if it has none.
+type asker struct {
+	app, container string
+	port           int
+}
+
+// asking are the containers of the cluster that ask for a default
+// host, ordered by app, then container: one for each Service marked
+// with defaultHostLabel that is in the namespace of the app it is
+// labelled with and is named as the container it is labelled with.
+func (a *api) asking(ctx context.Context) ([]asker, error) {
+	services, err := a.client.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: defaultHostLabel + "=true"})
+	if err != nil {
+		return nil, fmt.Errorf("listing the containers that ask for a default host: %w", err)
+	}
+	var asking []asker
+	for _, s := range services.Items {
+		o := asker{app: s.Labels[appLabel], container: s.Labels[containerLabel]}
+		if s.Namespace != namespaceOf(o.app) || s.Name != o.container {
+			continue
+		}
+		if len(s.Spec.Ports) > 0 {
+			o.port = int(s.Spec.Ports[0].Port)
+		}
+		asking = append(asking, o)
+	}
+	slices.SortFunc(asking, func(x, y asker) int {
+		return cmp.Or(cmp.Compare(x.app, y.app), cmp.Compare(x.container, y.container))
+	})
+	return asking, nil
+}
+
+// ServeDefaultHostsUnder applies, for each container that asks, the
+// Ingress of its default host under domain, as Deploy applies it, and
+// lists it in the app's record first. Without a domain it deletes each
+// such Ingress and takes it from the record. It refuses a domain under
+// which a default host is the host of a rule of another Ingress,
+// naming that Ingress' namespace as the app; an Ingress of the app's
+// own namespace that carries solverLabel is none. It passes by a container
+// whose Service has no port, and an app whose namespace is being
+// deleted or is gone. If ctx ends otherwise than by its
+// deadline, it fails with ctx's cause.
+func (b *Backend) ServeDefaultHostsUnder(ctx context.Context, domain string) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if domain != "" {
+		if err := orchestrator.CheckHost(domain); err != nil {
+			return err
+		}
+	}
+	a, err := b.connect(ctx)
+	if err != nil {
+		return err
+	}
+	return causeIfEnded(ctx, a.serveDefaultHostsUnder(ctx, domain))
+}
+
+func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
+	asking, err := a.asking(ctx)
+	if err != nil {
+		return err
+	}
+	asking = slices.DeleteFunc(asking, func(o asker) bool { return o.port == 0 })
+	hosts := make([]string, len(asking))
+	if domain != "" && len(asking) > 0 {
+		ingresses, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("listing the hosts that are served: %w", err)
+		}
+		for n, o := range asking {
+			host, err := orchestrator.DefaultHostUnder(o.app, o.container, domain)
+			if err != nil {
+				return err
+			}
+			for _, i := range ingresses.Items {
+				if i.Namespace == namespaceOf(o.app) && (i.Name == defaultHostName(o.container) || i.Labels[solverLabel] == "true") {
+					continue
+				}
+				if slices.ContainsFunc(i.Spec.Rules, func(r networkingv1.IngressRule) bool { return r.Host == host }) {
+					return orchestrator.DefaultHostServed(o.app, o.container, host, i.Namespace)
+				}
+			}
+			hosts[n] = host
+		}
+	}
+	for start, end := 0, 0; start < len(asking); start = end {
+		app := asking[start].app
+		for end < len(asking) && asking[end].app == app {
+			end++
+		}
+		err := a.serveDefaultHosts(ctx, app, asking[start:end], hosts[start:end])
+		if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || namespaceGone(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("the default hosts of %s: %w", app, err)
+		}
+	}
+	return nil
+}
+
+// namespaceGone reports whether err is the API's answer for a namespace
+// that isn't there.
+func namespaceGone(err error) bool {
+	var status apierrors.APIStatus
+	return apierrors.IsNotFound(err) && errors.As(err, &status) && status.Status().Details != nil && status.Status().Details.Kind == "namespaces"
+}
+
+// serveDefaultHosts applies the Ingress of the default host of each of
+// asking, containers of the app called app, at its host of hosts, once
+// the app's record lists them all. If the hosts are empty it deletes
+// those Ingresses and then takes them from the record.
+func (a *api) serveDefaultHosts(ctx context.Context, app string, asking []asker, hosts []string) error {
+	var doc strings.Builder
+	for n, o := range asking {
+		writeDoc(&doc, defaultHostIngress(app, o.container, o.port, hosts[n]))
+	}
+	ingresses, err := parse(doc.String())
+	if err != nil {
+		return err
+	}
+	var entries []string
+	for _, i := range ingresses {
+		entries = append(entries, recorded(i))
+	}
+	record, err := a.record(ctx, app)
+	if err != nil {
+		return err
+	}
+	if hosts[0] != "" {
+		all := slices.Clone(record)
+		for _, entry := range entries {
+			if !has(all, entry) {
+				all = append(all, entry)
+			}
+		}
+		if len(all) > len(record) {
+			if err := a.writeRecord(ctx, app, all); err != nil {
+				return err
+			}
+		}
+		for _, i := range ingresses {
+			if err := a.applyObject(ctx, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for n, entry := range entries {
+		if err := a.deleteRecorded(ctx, namespaceOf(app), entry); err != nil {
+			return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
+		}
+	}
+	kept := slices.DeleteFunc(slices.Clone(record), func(e string) bool { return has(entries, e) })
+	if len(kept) == len(record) {
+		return nil
+	}
+	return a.writeRecord(ctx, app, kept)
 }
 
 // Deploy refuses app as CheckOnCluster does. It waits for the cluster's own
@@ -208,7 +361,6 @@ func (b *Backend) deploy(ctx context.Context, app model.App, step func(orchestra
 	return nil
 }
 
-// parse is the objects of manifests.
 func parse(manifests string) ([]*unstructured.Unstructured, error) {
 	var objs []*unstructured.Unstructured
 	dec := yaml.NewYAMLOrJSONDecoder(strings.NewReader(manifests), 4096)

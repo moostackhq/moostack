@@ -13,13 +13,18 @@ import (
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/interrupt"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
+	remove := cmd.Bool("remove")
+	if remove && cmd.NArg() > 0 {
+		return fmt.Errorf("%s --remove takes no domain; see --help", cmd.FullName())
+	}
 	if cmd.NArg() > 1 {
 		return wantArgs(cmd, 1)
 	}
-	if cmd.NArg() == 0 {
+	if cmd.NArg() == 0 && !remove {
 		d, err := openCluster(env, cmd)
 		if err != nil {
 			return err
@@ -31,8 +36,10 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 		return nil
 	}
 	domain := cmd.Args().First()
-	if err := clusterdir.CheckDomain(domain); err != nil {
-		return err
+	if !remove {
+		if err := clusterdir.CheckDomain(domain); err != nil {
+			return err
+		}
 	}
 	ctx, stop := interrupt.Context(ctx, env.Exit)
 	defer stop()
@@ -40,7 +47,8 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	if err := noOtherDomain(d, domain); err != nil {
+	was := d.Cluster.Domain
+	if err := needsYes(d, domain, cmd.Bool("yes")); err != nil {
 		return err
 	}
 	cp, ok, err := d.ControlPlane()
@@ -54,10 +62,24 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	host := clusterdir.ConsoleHost(domain)
+	host := ""
+	if domain != "" {
+		host = clusterdir.ConsoleHost(domain)
+	}
 	var resolved []netip.Addr
-	if d.Cluster.Domain == "" {
+	switch {
+	case domain == "" && was == "":
+		say(env, "Removing the domain of %s", d.Cluster.Ref)
+	case domain == "":
+		say(env, "Removing the domain %s from %s", was, d.Cluster.Ref)
+	case domain == was:
 		say(env, "Giving %s the domain %s", d.Cluster.Ref, domain)
+	default:
+		if was == "" {
+			say(env, "Giving %s the domain %s", d.Cluster.Ref, domain)
+		} else {
+			say(env, "Moving %s from the domain %s to %s", d.Cluster.Ref, was, domain)
+		}
 		say(env, "Looking up %s...", host)
 		resolved, err = lookup(ctx, env, host)
 		var dns *net.DNSError
@@ -89,24 +111,45 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := sameControlPlane(d, cp); err != nil {
 		return err
 	}
-	if err := noOtherDomain(d, domain); err != nil {
-		return err
-	}
 	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
 	if d.Cluster.Domain == domain {
-		if err := orch.ServeConsoleAt(ctx, host); err != nil {
-			return fmt.Errorf("adding the console's route at %s: %w", host, err)
+		if err := serveUnder(ctx, env, orch, domain, was); err != nil {
+			return fmt.Errorf("%w; run %s again", err, again(domain))
 		}
-		if err := op.finish(ctx, "domain "+domain, remoteHost{cpClient}); err != nil {
+		message := "domain " + domain
+		if domain == "" {
+			message = "domain --remove"
+		}
+		if err := op.finish(ctx, message, remoteHost{cpClient}); err != nil {
 			return err
 		}
-		fmt.Fprintf(env.Stdout, "%s is the cluster domain of %s already\n", domain, d.Cluster.Ref)
+		if domain == "" {
+			fmt.Fprintf(env.Stdout, "%s has no cluster domain\n", d.Cluster.Ref)
+		} else {
+			fmt.Fprintf(env.Stdout, "%s is the cluster domain of %s already\n", domain, d.Cluster.Ref)
+		}
 		return nil
 	}
-	if resolved == nil {
+	if d.Cluster.Domain != was {
 		return errors.New("the cluster's domain changed in the remote meanwhile; run again")
 	}
 
+	if domain == "" {
+		if err := serveUnder(ctx, env, orch, "", was); err != nil {
+			return fmt.Errorf("%w; run %s again", err, again(domain))
+		}
+		if err := d.SetDomain(""); err != nil {
+			return fmt.Errorf("%w; run %s again", err, again(domain))
+		}
+		if err := op.finish(ctx, "domain --remove", remoteHost{cpClient}); err != nil {
+			return err
+		}
+		fmt.Fprintf(env.Stdout, "Removed the cluster domain %s\n", was)
+		return nil
+	}
+
+	// moved says the call that moves the default hosts was made.
+	moved := false
 	err = func() error {
 		say(env, "Adding the console's route at %s...", host)
 		if err := orch.ServeConsoleAt(ctx, host); err != nil {
@@ -124,14 +167,31 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 		if err != nil {
 			return err
 		}
+		say(env, "Serving the default hosts under %s...", domain)
+		moved = true
+		if err := orch.ServeDefaultHostsUnder(ctx, domain); err != nil {
+			return fmt.Errorf("serving the default hosts under %s: %w", domain, err)
+		}
 		return d.SetDomain(domain)
 	}()
 	if err != nil {
 		undo, cancel := finishing(ctx)
 		defer cancel()
-		say(env, "Removing the console's route at %s...", host)
-		if uerr := orch.ServeConsoleAt(undo, ""); uerr != nil {
-			err = errors.Join(err, fmt.Errorf("removing the console's route at %s: %w; run mooctl cluster domain %s again", host, uerr, domain))
+		wasHost, rerun := "", again(domain)
+		moveConsole, moveHosts := "removing the console's route at "+host, "removing the default hosts"
+		if was != "" {
+			wasHost, rerun = clusterdir.ConsoleHost(was), again(was)
+			moveConsole, moveHosts = "moving the console's route back to "+wasHost, "moving the default hosts back under "+was
+		}
+		say(env, "%s...", capitalized(moveConsole))
+		if uerr := orch.ServeConsoleAt(undo, wasHost); uerr != nil {
+			err = errors.Join(err, fmt.Errorf("%s: %w; run %s again", moveConsole, uerr, rerun))
+		}
+		if moved {
+			say(env, "%s...", capitalized(moveHosts))
+			if uerr := orch.ServeDefaultHostsUnder(undo, was); uerr != nil {
+				err = errors.Join(err, fmt.Errorf("%s: %w; run %s again", moveHosts, uerr, rerun))
+			}
 		}
 		return err
 	}
@@ -142,13 +202,70 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// noOtherDomain refuses a cluster of d that has another cluster domain
-// than domain.
-func noOtherDomain(d *clusterdir.Dir, domain string) error {
-	if d.Cluster.Domain == "" || d.Cluster.Domain == domain {
+// needsYes refuses, without yes, to give the cluster of d another
+// cluster domain than it has, and to remove its domain, which domain
+// asks for if it is empty.
+func needsYes(d *clusterdir.Dir, domain string, yes bool) error {
+	was := d.Cluster.Domain
+	switch {
+	case yes:
+		return nil
+	case domain == "":
+		if was == "" {
+			return fmt.Errorf("removing the cluster domain of %s takes the console's name and every default host away; pass --yes to remove it", d.Cluster.Ref)
+		}
+		return fmt.Errorf("removing the cluster domain of %s, %s, takes the console's name and every default host away; pass --yes to remove it", d.Cluster.Ref, was)
+	case was != "" && was != domain:
+		return fmt.Errorf("the cluster domain of %s is %s: changing it moves the console and every default host to %s; pass --yes to change it", d.Cluster.Ref, was, domain)
+	}
+	return nil
+}
+
+// again is the command that gives a cluster domain, or removes the
+// cluster's if domain is empty.
+func again(domain string) string {
+	if domain == "" {
+		return "mooctl cluster domain --remove --yes"
+	}
+	return "mooctl cluster domain " + domain
+}
+
+// serveUnder has the console answer at its host under domain and every
+// container that asks served at its default host under it, or neither
+// without a domain, saying each as a step. Without a domain, the step
+// names the console's host under was, the domain the cluster file had,
+// or any name if it had none.
+func serveUnder(ctx context.Context, env Env, orch orchestrator.Orchestrator, domain, was string) error {
+	if domain == "" {
+		step := "removing the console's route at any name"
+		if was != "" {
+			step = "removing the console's route at " + clusterdir.ConsoleHost(was)
+		}
+		say(env, "%s...", capitalized(step))
+		if err := orch.ServeConsoleAt(ctx, ""); err != nil {
+			return fmt.Errorf("%s: %w", step, err)
+		}
+		say(env, "Removing the default hosts...")
+		if err := orch.ServeDefaultHostsUnder(ctx, ""); err != nil {
+			return fmt.Errorf("removing the default hosts: %w", err)
+		}
 		return nil
 	}
-	return fmt.Errorf("the cluster domain of %s is %s; mooctl can't change a cluster's domain", d.Cluster.Ref, d.Cluster.Domain)
+	host := clusterdir.ConsoleHost(domain)
+	say(env, "Adding the console's route at %s...", host)
+	if err := orch.ServeConsoleAt(ctx, host); err != nil {
+		return fmt.Errorf("adding the console's route at %s: %w", host, err)
+	}
+	say(env, "Serving the default hosts under %s...", domain)
+	if err := orch.ServeDefaultHostsUnder(ctx, domain); err != nil {
+		return fmt.Errorf("serving the default hosts under %s: %w", domain, err)
+	}
+	return nil
+}
+
+// capitalized is s with its first letter, an ASCII one, in upper case.
+func capitalized(s string) string {
+	return strings.ToUpper(s[:1]) + s[1:]
 }
 
 // lookup asks env's Lookup, or else the machine's resolver, for the

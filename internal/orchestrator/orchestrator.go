@@ -85,6 +85,15 @@ type Orchestrator interface {
 	// addresses alone. It refuses a host CheckHost does, and doesn't
 	// wait for the console to answer.
 	ServeConsoleAt(ctx context.Context, host string) error
+	// ServeDefaultHostsUnder has every container of the cluster that
+	// asks for a default host served at it under domain, as Deploy
+	// serves one, and no longer at the default host it had. With no
+	// domain no container has a default host. It refuses, with nothing
+	// changed, a domain CheckHost does and one under which a
+	// container's default host is one DefaultHostUnder refuses or is a
+	// host an app is served at already. It doesn't wait for the hosts'
+	// certificates.
+	ServeDefaultHostsUnder(ctx context.Context, domain string) error
 
 	Can() Capabilities
 }
@@ -191,6 +200,34 @@ func DefaultHostTaken(container, host, app string) error {
 // default host of app's container other.
 func HostTaken(container, host, app, other string) error {
 	return fmt.Errorf("containers: %s: host: %s is the default host of %s's %s already; give another host", container, host, app, other)
+}
+
+// DefaultHostServed is the refusal of a cluster domain under which
+// host, the default host of app's container, is a host that other is
+// served at.
+func DefaultHostServed(app, container, host, other string) error {
+	return fmt.Errorf("%s, the default host of %s's %s, is a host of %s already; give that host up or rename the container", host, app, container, other)
+}
+
+// DefaultHostUnder is the default host of app's container under
+// domain, or why it can't be served: its label holds a dot, or the host
+// is longer than 253 characters or isn't a host name.
+func DefaultHostUnder(app, container, domain string) (string, error) {
+	label := model.DefaultHostLabel(app, container)
+	host := label + "." + domain
+	refused := func(format string, args ...any) (string, error) {
+		return "", fmt.Errorf("the default host of %s's %s: %s", app, container, fmt.Sprintf(format, args...))
+	}
+	switch {
+	case strings.Contains(label, "."):
+		return refused("%.300q isn't one label of a host name", label)
+	case len(host) > 253:
+		return refused("%s under %s is longer than 253 characters; shorten the app's name or the container's, or give a shorter domain", label, domain)
+	}
+	if err := CheckHost(host); err != nil {
+		return refused("%v", err)
+	}
+	return host, nil
 }
 
 // CheckDefaultHosts reports why a container of app can't have the

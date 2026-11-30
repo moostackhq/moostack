@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -2818,4 +2819,699 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 	if refusals[true] < 8 || refusals[false] < 8 {
 		t.Errorf("%d of the deploys were refused and %d taken, too few of one to say anything", refusals[true], refusals[false])
 	}
+}
+
+// ingressOf is the Ingress called name of namespace, and whether it is
+// there.
+func ingressOf(t *testing.T, namespace, name string) (*networkingv1.Ingress, bool) {
+	t.Helper()
+	i, err := admin.NetworkingV1().Ingresses(namespace).Get(context.Background(), name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return i, true
+}
+
+// underNoDomain takes every default host away when the test ends.
+func underNoDomain(t *testing.T, b *k3s.Backend) {
+	t.Cleanup(func() {
+		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
+			t.Errorf("ServeDefaultHostsUnder without a domain: %v", err)
+		}
+	})
+}
+
+func TestADomainGivesMovesAndTakesTheDefaultHostsOfEveryAppWithoutADeploy(t *testing.T) {
+	b := deployer(t)
+	first, second, plain := unique("given"), unique("given"), unique("plain")
+	deploy(t, b, asking(first, ""))
+	deploy(t, b, asking(second, ""))
+	deploy(t, b, shop(plain))
+	underNoDomain(t, b)
+	objectsOfAll := []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/web", "Service/api", "Service/cache", "Service/web"}
+	withHosts := slices.Sorted(slices.Values(append([]string{"Ingress.networking.k8s.io/api.default-host", "Ingress.networking.k8s.io/web.default-host"}, objectsOfAll...)))
+	ofPlain := applied(t, plain)
+	for _, domain := range []string{"c1.example.test", "c1.example.test", "c2.example.test", "", "c1.example.test", ""} {
+		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain); err != nil {
+			t.Fatalf("ServeDefaultHostsUnder(%q): %v", domain, err)
+		}
+		for _, name := range []string{first, second} {
+			want, hosts := objectsOfAll, []string{name + ".example.test"}
+			if domain != "" {
+				want, hosts = withHosts, []string{name + "-api." + domain, name + ".example.test", name + "-web." + domain}
+			}
+			if got := applied(t, name); !slices.Equal(got, want) {
+				t.Errorf("under the domain %q %s has %q, want %q", domain, name, got, want)
+			}
+			if got := record(t, name); !slices.Equal(got, want) {
+				t.Errorf("under the domain %q the record of %s lists %q, want %q", domain, name, got, want)
+			}
+			if got := hostsOf(t, b, name); !slices.Equal(got, hosts) {
+				t.Errorf("under the domain %q the hosts of %s are %q, want %q", domain, name, got, hosts)
+			}
+		}
+		if got := applied(t, plain); !slices.Equal(got, ofPlain) {
+			t.Errorf("under the domain %q the app that asks for no default host has %q, want %q", domain, got, ofPlain)
+		}
+		if got, want := hostsOf(t, b, plain), []string{plain + ".example.test"}; !slices.Equal(got, want) {
+			t.Errorf("under the domain %q the hosts of the app that asks for none are %q, want %q", domain, got, want)
+		}
+	}
+}
+
+func TestTheIngressADomainGivesIsTheOneADeployUnderTheDomainApplies(t *testing.T) {
+	b := deployer(t)
+	name := unique("same")
+	deploy(t, b, asking(name, ""))
+	underNoDomain(t, b)
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
+		t.Fatal(err)
+	}
+	given, ok := ingressOf(t, name, "web.default-host")
+	if !ok {
+		t.Fatal("the domain gave web no Ingress")
+	}
+	host := name + "-web.c1.example.test"
+	backend := given.Spec.Rules[0].HTTP.Paths[0].Backend.Service
+	if given.Annotations["cert-manager.io/cluster-issuer"] != "moostack" || *given.Spec.IngressClassName != "traefik" ||
+		len(given.Spec.Rules) != 1 || given.Spec.Rules[0].Host != host || backend.Name != "web" || backend.Port.Number != 8080 ||
+		len(given.Spec.TLS) != 1 || !slices.Equal(given.Spec.TLS[0].Hosts, []string{host}) || given.Spec.TLS[0].SecretName != "web.default-host-tls" ||
+		given.Labels[appLabel] != name || given.Labels["moostack.dev/container"] != "web" {
+		t.Errorf("the Ingress of web's default host: %+v, %+v, %+v", given.Labels, given.Annotations, given.Spec)
+	}
+	deploy(t, b, asking(name, "c1.example.test"))
+	deployed, _ := ingressOf(t, name, "web.default-host")
+	if deployed == nil || deployed.ResourceVersion != given.ResourceVersion {
+		t.Errorf("a deploy under the domain changed the Ingress the domain gave, from\n%+v\nto\n%+v", given, deployed)
+	}
+	// And the other way round.
+	other := unique("same")
+	deploy(t, b, asking(other, "c1.example.test"))
+	deployed, _ = ingressOf(t, other, "api.default-host")
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if given, _ := ingressOf(t, other, "api.default-host"); given == nil || deployed == nil || given.ResourceVersion != deployed.ResourceVersion {
+		t.Errorf("the domain changed the Ingress a deploy under it applied, from\n%+v\nto\n%+v", deployed, given)
+	}
+}
+
+func TestADomainUnderWhichADefaultHostIsServedAlreadyIsRefusedWithNothingChanged(t *testing.T) {
+	ctx := context.Background()
+	b := deployer(t)
+	id := unique("served")
+	one := func(app, container, host string, asks bool) model.App {
+		return model.App{Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Host: host, DefaultHost: asks, Replicas: 1}}}
+	}
+	bystander, asker := one(id+"-a", "web", "", true), one(id+"-asker", "web", "", true)
+	deploy(t, b, bystander)
+	deploy(t, b, asker)
+	underNoDomain(t, b)
+	domain := id + ".example.test"
+	taken := id + "-asker-web." + domain
+	nothingGiven := func(why string) {
+		t.Helper()
+		for _, app := range []string{bystander.Name, asker.Name} {
+			if _, ok := ingressOf(t, app, "web.default-host"); ok {
+				t.Errorf("after the refusal of %s, %s has the Ingress of a default host", why, app)
+			}
+			if got := record(t, app); slices.Contains(got, "Ingress.networking.k8s.io/web.default-host") {
+				t.Errorf("after the refusal of %s, the record of %s lists %q", why, app, got)
+			}
+		}
+	}
+
+	holder := one(id+"-holder", "web", taken, false)
+	deploy(t, b, holder)
+	err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain)
+	if want := taken + ", the default host of " + asker.Name + "'s web, is a host of " + holder.Name + " already; give that host up or rename the container"; err == nil || err.Error() != want {
+		t.Errorf("ServeDefaultHostsUnder with the host another app has: %v, want %q", err, want)
+	}
+	nothingGiven("a host of another app")
+	if err := <-remove(t, b, holder.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	// An Ingress of the asking app's own namespace has the host.
+	own := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: "front"},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: taken}}},
+	}
+	if _, err := admin.NetworkingV1().Ingresses(asker.Name).Create(ctx, own, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	err = b.ServeDefaultHostsUnder(within(t, time.Minute), domain)
+	if err == nil || !strings.Contains(err.Error(), taken+", the default host of "+asker.Name+"'s web, is a host of "+asker.Name+" already") {
+		t.Errorf("ServeDefaultHostsUnder with the host an Ingress of the app itself has: %v", err)
+	}
+	nothingGiven("a host of the app's own")
+	if err := admin.NetworkingV1().Ingresses(asker.Name).Delete(ctx, "front", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	long := strings.Repeat("a.", 126) + "a"
+	err = b.ServeDefaultHostsUnder(within(t, time.Minute), long)
+	if err == nil || !strings.Contains(err.Error(), "the default host of "+bystander.Name+"'s web: "+bystander.Name+"-web under "+long+" is longer than 253 characters") {
+		t.Errorf("ServeDefaultHostsUnder with a domain that leaves no room for the label: %v", err)
+	}
+	nothingGiven("a host that is too long")
+	for _, no := range []string{"C1.example.test", "c1.example.test\n---", "c1..example.test", "https://c1.example.test", strings.Repeat("a", 64) + ".example.test"} {
+		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), no); err == nil {
+			t.Errorf("ServeDefaultHostsUnder(%q): no error", no)
+		}
+	}
+	nothingGiven("what is no host name")
+
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain); err != nil {
+		t.Fatalf("ServeDefaultHostsUnder once nothing has the host: %v", err)
+	}
+	// The default hosts of the domain itself are in no one's way when
+	// it is given again.
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain); err != nil {
+		t.Errorf("ServeDefaultHostsUnder of the domain that is given: %v", err)
+	}
+	if i, ok := ingressOf(t, asker.Name, "web.default-host"); !ok || i.Spec.Rules[0].Host != taken {
+		t.Errorf("the Ingress of the default host is %+v, want one at %s", i, taken)
+	}
+	// Nor is the Ingress cert-manager makes to answer a challenge for
+	// the default host.
+	solver := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver-x", Labels: map[string]string{"acme.cert-manager.io/http01-solver": "true"}},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: taken}}},
+	}
+	if _, err := admin.NetworkingV1().Ingresses(asker.Name).Create(ctx, solver, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain); err != nil {
+		t.Errorf("ServeDefaultHostsUnder of the domain that is given, while a challenge for a default host is answered: %v", err)
+	}
+	// An Ingress of another app that carries the label is a host that
+	// is served, to the domain as to a deploy.
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.NetworkingV1().Ingresses(asker.Name).Delete(ctx, solver.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	solver.ResourceVersion = ""
+	if _, err := admin.NetworkingV1().Ingresses(bystander.Name).Create(ctx, solver, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	refusal := taken + ", the default host of " + asker.Name + "'s web, is a host of " + bystander.Name + " already; give that host up or rename the container"
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain); err == nil || err.Error() != refusal {
+		t.Errorf("ServeDefaultHostsUnder with the host an Ingress of another app has, which carries the label of a challenge's: %v, want %q", err, refusal)
+	}
+	nothingGiven("a host of another app's Ingress with the label of a challenge's")
+	under := asker
+	under.Domain = domain
+	if err := b.CheckOnCluster(within(t, time.Minute), under); err == nil || !strings.Contains(err.Error(), taken+" is a host of "+bystander.Name+" already") {
+		t.Errorf("CheckOnCluster of the asking app under the domain: %v, want the refusal a domain gets", err)
+	}
+}
+
+func TestADomainFailsWhenARequestForAnAppWhoseNamespaceIsThereAnswersNotFound(t *testing.T) {
+	b := deployer(t)
+	name := unique("status")
+	deploy(t, b, asking(name, ""))
+	underNoDomain(t, b)
+	for _, part := range []string{"/ingresses/", "/configmaps/"} {
+		config := rest.CopyConfig(adminConfig)
+		answered := 0
+		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodPatch || !strings.Contains(r.URL.Path, "/namespaces/"+name+part) {
+					return rt.RoundTrip(r)
+				}
+				answered++
+				body := `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"the server could not find the requested resource","reason":"NotFound","code":404}`
+				return &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found", Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+		})
+		faulty, err := k3s.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := faulty.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err == nil || answered == 0 {
+			t.Errorf("ServeDefaultHostsUnder with %d requests under %s of the app's namespace answered 404: %v, want one answered so and an error", answered, part, err)
+		}
+		recordHasWhatIsApplied(t, name, "a request under "+part+" answered 404")
+		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestADomainThatIsRefusedOrFailsLeavesEveryDefaultHostUnderTheDomainBefore(t *testing.T) {
+	b := deployer(t)
+	name := unique("kept")
+	deploy(t, b, asking(name, ""))
+	underNoDomain(t, b)
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
+		t.Fatal(err)
+	}
+	holder := model.App{Name: name + "-holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Host: name + "-web.c2.example.test", Replicas: 1}}}
+	deploy(t, b, holder)
+	hosts, listed := hostsOf(t, b, name), record(t, name)
+	given, _ := ingressOf(t, name, "api.default-host")
+	if given == nil || !slices.Contains(hosts, name+"-api.c1.example.test") {
+		t.Fatalf("under the first domain the app's hosts are %q", hosts)
+	}
+	ended, cancel := context.WithCancelCause(context.Background())
+	cause := errors.New("the operator interrupted")
+	cancel(cause)
+	for why, err := range map[string]error{
+		"a domain under which a default host is served": b.ServeDefaultHostsUnder(within(t, time.Minute), "c2.example.test"),
+		"a domain that leaves no room for a label":      b.ServeDefaultHostsUnder(within(t, time.Minute), strings.Repeat("a.", 126)+"a"),
+		"what is no host name":                          b.ServeDefaultHostsUnder(within(t, time.Minute), "C3.example.test"),
+		"an ended context, with a domain":               b.ServeDefaultHostsUnder(ended, "c3.example.test"),
+		"an ended context, without a domain":            b.ServeDefaultHostsUnder(ended, ""),
+	} {
+		if err == nil {
+			t.Errorf("ServeDefaultHostsUnder with %s: no error", why)
+		}
+	}
+	if got := hostsOf(t, b, name); !slices.Equal(got, hosts) {
+		t.Errorf("after the refused calls the app's hosts are %q, want them as before, %q", got, hosts)
+	}
+	if got := record(t, name); !slices.Equal(got, listed) {
+		t.Errorf("after the refused calls the record lists %q, want %q", got, listed)
+	}
+	if now, _ := ingressOf(t, name, "api.default-host"); now == nil || now.ResourceVersion != given.ResourceVersion {
+		t.Errorf("the refused calls changed the Ingress of a default host from\n%+v\nto\n%+v", given, now)
+	}
+}
+
+func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueIsGivenADefaultHost(t *testing.T) {
+	ctx := context.Background()
+	b := deployer(t)
+	id := unique("gives")
+	app := model.App{Name: id, Containers: []model.Container{
+		{Name: "web", Image: "example.test/web:1", Port: 8080, DefaultHost: true, Replicas: 1},
+		{Name: "off", Image: "example.test/web:1", Port: 8080, DefaultHost: true, Replicas: 1},
+	}}
+	deploy(t, b, app)
+	underNoDomain(t, b)
+	if _, err := admin.CoreV1().Services(id).Patch(ctx, "off", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/default-host":"false"}}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := id + "-elsewhere"
+	createNamespace(t, elsewhere)
+	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(ctx, elsewhere, metav1.DeleteOptions{}) })
+	for name, labels := range map[string]map[string]string{
+		"off":            {"moostack.dev/app": id, "moostack.dev/container": "off", "moostack.dev/default-host": "true"},
+		"without-labels": {"moostack.dev/default-host": "true"},
+		"no-container":   {"moostack.dev/app": elsewhere, "moostack.dev/default-host": "true"},
+	} {
+		service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+		if _, err := admin.CoreV1().Services(elsewhere).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// In the app's own namespace: a marked Service without a port, and
+	// one that isn't named as the container it is labelled with.
+	for name, service := range map[string]corev1.ServiceSpec{"noport": {ClusterIP: "None"}, "x": {Ports: []corev1.ServicePort{{Port: 80}}}} {
+		labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": strings.Replace(name, "x", "other", 1), "moostack.dev/default-host": "true"}
+		if _, err := admin.CoreV1().Services(id).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: service}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"noport.default-host", "x.default-host", "other.default-host"} {
+		if _, ok := ingressOf(t, id, name); ok {
+			t.Errorf("the app has the Ingress %s, of a Service without a port or one that is no container's", name)
+		}
+	}
+	if list, err := admin.NetworkingV1().Ingresses(elsewhere).List(ctx, metav1.ListOptions{}); err != nil || len(list.Items) != 0 {
+		t.Errorf("a namespace whose Services aren't a container's asking has the Ingresses %+v, %v", list.Items, err)
+	}
+	if _, ok := ingressOf(t, id, "off.default-host"); ok {
+		t.Error("a container whose Service is marked false was given a default host")
+	}
+	if _, ok := ingressOf(t, id, "web.default-host"); !ok {
+		t.Error("the container that asks was given no default host")
+	}
+}
+
+func TestADomainPassesByAnAppThatIsBeingRemoved(t *testing.T) {
+	ctx := context.Background()
+	b := deployer(t)
+	going, staying := unique("going"), unique("staying")
+	deploy(t, b, asking(going, ""))
+	deploy(t, b, asking(staying, ""))
+	underNoDomain(t, b)
+	// The Service that asks stays, though deleted, until it is let go.
+	services := admin.CoreV1().Services(going)
+	if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/held"]}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	letGo := func() {
+		services.Patch(ctx, "web", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+	}
+	t.Cleanup(letGo)
+	if err := b.Remove(within(t, 3*time.Second), going); err == nil {
+		t.Fatal("Remove succeeded with a Service of the app held")
+	}
+	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
+		t.Errorf("ServeDefaultHostsUnder beside an app that is being removed: %v", err)
+	}
+	if _, ok := ingressOf(t, staying, "web.default-host"); !ok {
+		t.Error("the app that stays was given no default host")
+	}
+	if _, ok := ingressOf(t, going, "web.default-host"); ok {
+		t.Error("the app that is being removed was given a default host")
+	}
+	letGo()
+	if err := b.Remove(within(t, time.Minute), going); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Errorf("Remove again: %v", err)
+	}
+}
+
+func TestADomainPassesByAnAppRemovedOnceTheContainersThatAskWereListed(t *testing.T) {
+	b := deployer(t)
+	id := unique("gap")
+	going, staying := id+"-a-going", id+"-b-staying"
+	deploy(t, b, asking(staying, ""))
+	underNoDomain(t, b)
+	for _, domain := range []string{"c1.example.test", ""} {
+		deploy(t, b, asking(going, ""))
+		if domain == "" {
+			if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var once sync.Once
+		config := rest.CopyConfig(adminConfig)
+		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripper(func(r *http.Request) (*http.Response, error) {
+				res, err := rt.RoundTrip(r)
+				if strings.HasSuffix(r.URL.Path, "/services") {
+					once.Do(func() {
+						if err := deployer(t).Remove(within(t, 2*time.Minute), going); err != nil {
+							t.Errorf("Remove: %v", err)
+						}
+					})
+				}
+				return res, err
+			})
+		})
+		racing, err := k3s.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := racing.ServeDefaultHostsUnder(within(t, 3*time.Minute), domain); err != nil {
+			t.Errorf("ServeDefaultHostsUnder(%q) with an app removed once the containers that ask were listed: %v", domain, err)
+		}
+		if _, ok := ingressOf(t, staying, "web.default-host"); ok != (domain != "") {
+			t.Errorf("after ServeDefaultHostsUnder(%q) the app that stays has the Ingress of a default host: %t", domain, ok)
+		}
+	}
+}
+
+func TestServeDefaultHostsUnderFailsOnAnEndedContextWithoutAControlPlaneAndAtAnyRequestAndRunAgainFinishes(t *testing.T) {
+	name := unique("failing")
+	b := deployer(t)
+	deploy(t, b, asking(name, ""))
+	underNoDomain(t, b)
+	ended, cancel := context.WithCancelCause(context.Background())
+	cause := errors.New("the operator interrupted")
+	cancel(cause)
+	if err := b.ServeDefaultHostsUnder(ended, "c1.example.test"); !errors.Is(err, cause) {
+		t.Errorf("ServeDefaultHostsUnder on an ended context: %v, want its cause", err)
+	}
+	if err := k3s.Through(nil, theCluster()).ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err == nil {
+		t.Error("ServeDefaultHostsUnder without a control plane: no error")
+	}
+	// What is no host name is refused before the cluster is asked.
+	if err := k3s.Through(nil, theCluster()).ServeDefaultHostsUnder(within(t, time.Minute), "C1.example.test"); err == nil || !strings.Contains(err.Error(), "isn't a host name") {
+		t.Errorf("ServeDefaultHostsUnder of what is no host name, without a control plane: %v, want the refusal of the name", err)
+	}
+	if _, ok := ingressOf(t, name, "web.default-host"); ok {
+		t.Fatal("a call that failed gave a default host")
+	}
+	for _, answered := range []bool{false, true} {
+		for _, domain := range []string{"c1.example.test", "c2.example.test", ""} {
+			for n := 1; ; n++ {
+				if n > 200 {
+					t.Fatalf("ServeDefaultHostsUnder(%q) still fails with its first 200 requests answered", domain)
+				}
+				failingAt, requests := losing(t, n, answered)
+				err := failingAt.ServeDefaultHostsUnder(within(t, time.Minute), domain)
+				recordHasWhatIsApplied(t, name, fmt.Sprintf("ServeDefaultHostsUnder(%q) that failed at request %d, answered: %t", domain, n, answered))
+				if *requests < n {
+					if err != nil {
+						t.Fatalf("ServeDefaultHostsUnder(%q) with every request answered: %v", domain, err)
+					}
+					break
+				}
+				if err == nil {
+					t.Errorf("ServeDefaultHostsUnder(%q) whose request %d failed: no error", domain, n)
+				}
+			}
+			want := []string{name + ".example.test"}
+			if domain != "" {
+				want = []string{name + "-api." + domain, name + ".example.test", name + "-web." + domain}
+			}
+			if got := hostsOf(t, b, name); !slices.Equal(got, want) {
+				t.Errorf("after ServeDefaultHostsUnder(%q) run until it succeeded the hosts are %q, want %q", domain, got, want)
+			}
+		}
+	}
+	// A move that fails at any request, some hosts moved or none, is
+	// undone by the domain before given again.
+	before := []string{name + "-api.c1.example.test", name + ".example.test", name + "-web.c1.example.test"}
+	for n := 1; ; n++ {
+		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
+			t.Fatal(err)
+		}
+		failingAt, requests := failing(t, n)
+		failingAt.ServeDefaultHostsUnder(within(t, time.Minute), "c2.example.test")
+		if *requests < n {
+			break
+		}
+		moved := hostsOf(t, b, name)
+		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
+			t.Fatalf("ServeDefaultHostsUnder of the domain before, after a move that failed at request %d: %v", n, err)
+		}
+		if got := hostsOf(t, b, name); !slices.Equal(got, before) {
+			t.Errorf("after a move that failed at request %d and left the hosts %q, the domain before given again leaves %q, want %q", n, moved, got, before)
+		}
+		recordHasWhatIsApplied(t, name, fmt.Sprintf("the domain before given again after a move that failed at request %d", n))
+	}
+	for n := 1; n <= 3; n++ {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		err := cutting(t, n, cancel, cause).ServeDefaultHostsUnder(ctx, "c1.example.test")
+		if err == nil || err.Error() != cause.Error() {
+			t.Errorf("ServeDefaultHostsUnder whose context ends at its request %d: %v, want the context's cause alone", n, err)
+		}
+	}
+}
+
+// TestSequencesOfDomainsDeploysAndRemovalsMatchAModel runs a generated
+// sequence of domains given to the cluster, with deploys under the
+// cluster's domain and removals between them. After each step it
+// compares ServeDefaultHostsUnder's answer, and the hosts of every app
+// of the sequence, with a model.
+func TestSequencesOfDomainsDeploysAndRemovalsMatchAModel(t *testing.T) {
+	b := deployer(t)
+	id := unique("m")
+	domains := []string{"", "c1." + id + ".test", "c2." + id + ".test"}
+	apps := []string{id, id + "-a", id + "-blog"}
+	containers := []string{"b", "a-b", "web"}
+	for _, app := range apps {
+		cleared(t, app)
+		kubelet(t, app)
+	}
+	underNoDomain(t, b)
+	// asked are the labels each deployed app asks for, own its
+	// containers' hosts, and under the domain its default hosts are
+	// under.
+	asked, own, under := map[string][]string{}, map[string][]string{}, map[string]string{}
+	cluster := ""
+	rng := rand.New(rand.NewPCG(7, 16))
+	t.Logf("the generator's seed is 7, 16")
+	refusals := map[bool]int{}
+	for step := range 60 {
+		switch name := apps[rng.IntN(len(apps))]; rng.IntN(5) {
+		case 0:
+			err := b.Remove(within(t, time.Minute), name)
+			if err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+				t.Fatalf("step %d: Remove: %v", step, err)
+			}
+			delete(asked, name)
+			delete(own, name)
+			delete(under, name)
+		case 1, 2:
+			app := model.App{Name: name, Domain: cluster}
+			var labels, hosts []string
+			for _, container := range containers {
+				c := model.Container{Name: container, Image: "example.test/web:1", Port: 8080, Replicas: 1}
+				switch rng.IntN(3) {
+				case 0:
+					c.Host = apps[rng.IntN(len(apps))] + "-" + containers[rng.IntN(len(containers))] + "." + domains[1+rng.IntN(2)]
+					if slices.Contains(hosts, c.Host) {
+						c.Host = ""
+						break
+					}
+					hosts = append(hosts, c.Host)
+				case 1:
+					c.DefaultHost = true
+					labels = append(labels, name+"-"+container)
+				}
+				app.Containers = append(app.Containers, c)
+			}
+			if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Step) {}); err == nil {
+				asked[name], own[name], under[name] = labels, hosts, cluster
+			}
+		default:
+			domain := domains[rng.IntN(len(domains))]
+			refused := false
+			for _, labels := range asked {
+				for _, label := range labels {
+					for _, hosts := range own {
+						refused = refused || domain != "" && slices.Contains(hosts, label+"."+domain)
+					}
+				}
+			}
+			err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain)
+			if (err != nil) != refused {
+				t.Fatalf("step %d: with %v asked for and the hosts %v, ServeDefaultHostsUnder(%q): %v, want a refusal: %t", step, asked, own, domain, err, refused)
+			}
+			refusals[refused]++
+			if !refused {
+				cluster = domain
+				for name := range under {
+					under[name] = domain
+				}
+			}
+		}
+		for name := range under {
+			want := slices.Clone(own[name])
+			for _, label := range asked[name] {
+				if under[name] != "" {
+					want = append(want, label+"."+under[name])
+				}
+			}
+			slices.Sort(want)
+			got := slices.Sorted(slices.Values(hostsOf(t, b, name)))
+			if !slices.Equal(got, want) {
+				t.Fatalf("step %d: under the domain %q %s is served at %q, the model has %q", step, cluster, name, got, want)
+			}
+			recordHasWhatIsApplied(t, name, fmt.Sprintf("step %d", step))
+		}
+	}
+	if refusals[true] < 2 || refusals[false] < 10 {
+		t.Errorf("%d domains were refused and %d taken, too few of one to say anything", refusals[true], refusals[false])
+	}
+}
+
+func TestADomainIsGivenTo500DefaultHostsMovedAndTakenInFiveSecondsEach(t *testing.T) {
+	ctx := context.Background()
+	b := deployer(t)
+	id := unique("hosts")
+	createNamespace(t, id)
+	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(ctx, id, metav1.DeleteOptions{}) })
+	underNoDomain(t, b)
+	made := 0
+	for _, hosts := range []int{50, 500} {
+		for ; made < hosts; made++ {
+			container := fmt.Sprintf("c%d", made)
+			labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": container, "moostack.dev/default-host": "true"}
+			service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+			if _, err := admin.CoreV1().Services(id).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, domain := range []string{"c1.example.test", "c2.example.test", ""} {
+			start := time.Now()
+			if err := b.ServeDefaultHostsUnder(within(t, 2*time.Minute), domain); err != nil {
+				t.Fatalf("ServeDefaultHostsUnder(%q) with %d default hosts: %v", domain, hosts, err)
+			}
+			took := time.Since(start)
+			list, err := admin.NetworkingV1().Ingresses(id).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := hosts
+			if domain == "" {
+				want = 0
+			}
+			under := 0
+			for _, i := range list.Items {
+				if strings.HasSuffix(i.Spec.Rules[0].Host, "."+domain) {
+					under++
+				}
+			}
+			t.Logf("ServeDefaultHostsUnder(%q) with %d default hosts takes %s", domain, hosts, took.Round(time.Millisecond))
+			if len(list.Items) != want || under != want {
+				t.Errorf("after ServeDefaultHostsUnder(%q) the app has %d Ingresses, %d under the domain, want %d", domain, len(list.Items), under, want)
+			}
+			if took > 5*time.Second {
+				t.Errorf("ServeDefaultHostsUnder(%q) with %d default hosts takes %s, want five seconds at most", domain, hosts, took.Round(time.Millisecond))
+			}
+		}
+	}
+}
+
+func FuzzTheIngressOfADefaultHost(f *testing.F) {
+	f.Add("shop", "web", 8080, "c1.example.com")
+	f.Add("0", "null", 1, "true")
+	f.Add("a--b", "1e3", 65535, "0x1f.0o7")
+	f.Add(strings.Repeat("a", 30), strings.Repeat("b", 32), 80, "no")
+	f.Fuzz(func(t *testing.T, app, container string, port int, domain string) {
+		host, err := orchestrator.DefaultHostUnder(app, container, domain)
+		if err != nil || orchestrator.CheckHost(app+"."+container) != nil || strings.Contains(app+container, ".") || port < 1 || port > 65535 {
+			return
+		}
+		text := k3s.DefaultHostIngress(app, container, port, host)
+		documents := yaml.NewDecoder(strings.NewReader(text))
+		var ingress struct {
+			Kind     string
+			Metadata struct {
+				Name, Namespace string
+				Labels          map[string]string
+				Annotations     map[string]string
+			}
+			Spec struct {
+				IngressClassName string `yaml:"ingressClassName"`
+				TLS              []struct {
+					Hosts      []string
+					SecretName string `yaml:"secretName"`
+				}
+				Rules []struct {
+					Host string
+					HTTP struct {
+						Paths []struct {
+							Path    string
+							Backend struct {
+								Service struct {
+									Name string
+									Port struct{ Number int }
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if err := documents.Decode(&ingress); err != nil {
+			t.Fatalf("the Ingress of %s's %s at %s isn't YAML: %v\n%s", app, container, host, err, text)
+		}
+		if err := documents.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			t.Fatalf("the Ingress of %s's %s at %s is followed by another document (%v):\n%s", app, container, host, err, text)
+		}
+		m, spec := ingress.Metadata, ingress.Spec
+		if ingress.Kind != "Ingress" || m.Name != container+".default-host" || m.Namespace != app ||
+			!maps.Equal(m.Labels, map[string]string{"moostack.dev/app": app, "moostack.dev/container": container}) ||
+			!maps.Equal(m.Annotations, map[string]string{"cert-manager.io/cluster-issuer": "moostack"}) ||
+			spec.IngressClassName != "traefik" || len(spec.TLS) != 1 || !slices.Equal(spec.TLS[0].Hosts, []string{host}) || spec.TLS[0].SecretName != container+".default-host-tls" ||
+			len(spec.Rules) != 1 || spec.Rules[0].Host != host || len(spec.Rules[0].HTTP.Paths) != 1 || spec.Rules[0].HTTP.Paths[0].Path != "/" ||
+			spec.Rules[0].HTTP.Paths[0].Backend.Service.Name != container || spec.Rules[0].HTTP.Paths[0].Backend.Service.Port.Number != port {
+			t.Fatalf("the Ingress of %s's %s at %s, port %d, reads back as %+v:\n%s", app, container, host, port, ingress, text)
+		}
+	})
 }

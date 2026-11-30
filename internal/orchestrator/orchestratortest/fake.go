@@ -503,6 +503,41 @@ func (f *Fake) ServeConsoleAt(ctx context.Context, host string) error {
 	return nil
 }
 
+func (f *Fake) ServeDefaultHostsUnder(ctx context.Context, domain string) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "ServeDefaultHostsUnder"); err != nil {
+		return err
+	}
+	if domain != "" {
+		if err := orchestrator.CheckHost(domain); err != nil {
+			return err
+		}
+	}
+	names := slices.Sorted(maps.Keys(f.apps))
+	for _, name := range names {
+		for _, c := range f.apps[name].Containers {
+			if !c.DefaultHost || domain == "" {
+				continue
+			}
+			host, err := orchestrator.DefaultHostUnder(name, c.Name, domain)
+			if err != nil {
+				return err
+			}
+			for _, other := range names {
+				if slices.ContainsFunc(f.apps[other].Containers, func(o model.Container) bool { return o.Host == host }) {
+					return orchestrator.DefaultHostServed(name, c.Name, host, other)
+				}
+			}
+		}
+	}
+	for _, name := range names {
+		under := f.apps[name]
+		under.Domain = domain
+		f.apps[name] = under
+	}
+	return nil
+}
+
 // ConsoleHost is the host the console is served at, empty if none.
 func (f *Fake) ConsoleHost() string {
 	f.mu.Lock()

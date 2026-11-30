@@ -67,6 +67,9 @@ const (
 	// defaultHostLabel is the label that marks the Service of a
 	// container that asks for a default host.
 	defaultHostLabel = "moostack.dev/default-host"
+	// solverLabel is the label cert-manager puts on the Ingress it
+	// makes to answer an HTTP-01 challenge for a host.
+	solverLabel = "acme.cert-manager.io/http01-solver"
 	// maxChartApp is the longest name of an app with a chart, whose
 	// install job's name is at most 63 characters.
 	maxChartApp = 63 - len("helm-install-app-")
@@ -438,35 +441,47 @@ func containerObjects(app model.App, c model.Container) []any {
 			"ports":    []any{map[string]any{"port": c.Port, "targetPort": c.Port}},
 		},
 	})
-	// ingress serves c at host, with the certificate kept in secret.
-	ingress := func(name, host, secret string) {
-		metadata := named(name)
-		metadata["annotations"] = map[string]string{"cert-manager.io/cluster-issuer": issuer}
-		docs = append(docs, map[string]any{
-			"apiVersion": "networking.k8s.io/v1",
-			"kind":       "Ingress",
-			"metadata":   metadata,
-			"spec": map[string]any{
-				"ingressClassName": "traefik",
-				"tls":              []any{map[string]any{"hosts": []string{host}, "secretName": secret}},
-				"rules": []any{map[string]any{
-					"host": host,
-					"http": map[string]any{"paths": []any{map[string]any{
-						"path":     "/",
-						"pathType": "Prefix",
-						"backend":  map[string]any{"service": map[string]any{"name": c.Name, "port": map[string]any{"number": c.Port}}},
-					}}},
-				}},
-			},
-		})
-	}
 	if c.Host != "" {
-		ingress(c.Name, c.Host, tlsSecret(c.Name))
+		docs = append(docs, ingress(app.Name, c.Name, c.Port, c.Name, c.Host, tlsSecret(c.Name)))
 	}
 	if host := app.DefaultHost(c); host != "" {
-		ingress(defaultHostName(c.Name), host, defaultHostSecret(c.Name))
+		docs = append(docs, defaultHostIngress(app.Name, c.Name, c.Port, host))
 	}
 	return docs
+}
+
+// ingress is the Ingress called name that serves the port of the
+// Service of the container of the app called app at host, with the
+// certificate kept in secret.
+func ingress(app, container string, port int, name, host, secret string) map[string]any {
+	return map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "Ingress",
+		"metadata": map[string]any{
+			"name":        name,
+			"namespace":   namespaceOf(app),
+			"labels":      map[string]string{appLabel: app, containerLabel: container},
+			"annotations": map[string]string{"cert-manager.io/cluster-issuer": issuer},
+		},
+		"spec": map[string]any{
+			"ingressClassName": "traefik",
+			"tls":              []any{map[string]any{"hosts": []string{host}, "secretName": secret}},
+			"rules": []any{map[string]any{
+				"host": host,
+				"http": map[string]any{"paths": []any{map[string]any{
+					"path":     "/",
+					"pathType": "Prefix",
+					"backend":  map[string]any{"service": map[string]any{"name": container, "port": map[string]any{"number": port}}},
+				}}},
+			}},
+		},
+	}
+}
+
+// defaultHostIngress is the Ingress of the default host, host, of the
+// container of the app called app.
+func defaultHostIngress(app, container string, port int, host string) map[string]any {
+	return ingress(app, container, port, defaultHostName(container), host, defaultHostSecret(container))
 }
 
 // readiness is the check a replica of c passes before it takes

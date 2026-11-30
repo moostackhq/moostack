@@ -325,11 +325,14 @@ func Open(path string) (*Dir, error) {
 	return &Dir{Path: path, Cluster: c}, nil
 }
 
-// SetDomain makes domain the cluster domain and writes the cluster file,
-// or refuses a domain that CheckDomain does.
+// SetDomain makes domain the cluster domain, or leaves the cluster
+// without one if domain is empty, and writes the cluster file. It
+// refuses a domain that CheckDomain does.
 func (d *Dir) SetDomain(domain string) error {
-	if err := CheckDomain(domain); err != nil {
-		return err
+	if domain != "" {
+		if err := CheckDomain(domain); err != nil {
+			return err
+		}
 	}
 	c := d.Cluster
 	c.Domain = domain

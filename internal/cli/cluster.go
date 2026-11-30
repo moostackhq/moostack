@@ -16,7 +16,6 @@ import (
 	"github.com/moostackhq/moostack/internal/secretstore"
 )
 
-// clusterCommand is mooctl cluster.
 func clusterCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:  "cluster",
@@ -61,9 +60,13 @@ func clusterCommand(env Env) *cli.Command {
 			},
 			{
 				Name:      "domain",
-				Usage:     "give the cluster its domain, at which its console is served as console.<domain>, or print the domain",
+				Usage:     "give the cluster its domain, at which its console is served as console.<domain> and each container that asks at its default host, or print the domain",
 				ArgsUsage: "[domain]",
-				Action:    func(ctx context.Context, cmd *cli.Command) error { return clusterDomain(ctx, env, cmd) },
+				Flags: []cli.Flag{
+					&cli.BoolFlag{Name: "remove", Usage: "remove the cluster's domain, and with it the console's name and every default host"},
+					&cli.BoolFlag{Name: "yes", Usage: "change the cluster's domain, or remove it"},
+				},
+				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterDomain(ctx, env, cmd) },
 			},
 			{
 				Name:   "list",
@@ -101,7 +104,6 @@ func clusterCommand(env Env) *cli.Command {
 	}
 }
 
-// clusterInit is mooctl cluster init.
 func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 1); err != nil {
 		return err
@@ -201,7 +203,6 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// clusterUse is mooctl cluster use.
 func clusterUse(env Env, cmd *cli.Command) error {
 	switch cmd.NArg() {
 	case 0:
@@ -262,7 +263,6 @@ func existsError(ctx context.Context, dir string) error {
 	return err
 }
 
-// clusterRemote is mooctl cluster remote.
 func clusterRemote(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 1); err != nil {
 		return err
@@ -282,7 +282,6 @@ func clusterRemote(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// clusterClone is mooctl cluster clone.
 func clusterClone(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 2); err != nil {
 		return err

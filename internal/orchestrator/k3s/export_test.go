@@ -2,6 +2,7 @@ package k3s
 
 import (
 	"net/netip"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -73,3 +74,10 @@ func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) str
 }
 
 func ConsoleHostObjects(host string) string { return consoleHostObjects(host) }
+
+// DefaultHostIngress is the document of defaultHostIngress.
+func DefaultHostIngress(app, container string, port int, host string) string {
+	var doc strings.Builder
+	writeDoc(&doc, defaultHostIngress(app, container, port, host))
+	return doc.String()
+}
