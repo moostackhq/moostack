@@ -121,7 +121,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	tell, end := telling(r, func(step orchestrator.Step) string {
 		switch step {
 		case orchestrator.WaitingForCluster:
-			return "Waiting for cert-manager and Traefik"
+			return "Waiting for the cluster to be ready for apps"
 		case orchestrator.Applying:
 			return "Applying " + app.Name
 		}

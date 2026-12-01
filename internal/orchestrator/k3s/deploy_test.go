@@ -344,6 +344,16 @@ func cleared(t *testing.T, app string) {
 	})
 }
 
+// starts makes a function that adds to steps each step a call tells
+// that it starts.
+func starts(steps *[]orchestrator.Step) func(orchestrator.Progress) {
+	return func(p orchestrator.Progress) {
+		if p.Item == "" && p.State == "" {
+			*steps = append(*steps, p.Step)
+		}
+	}
+}
+
 // deploy deploys app with a kubelet for its pods, and returns the steps
 // told.
 func deploy(t *testing.T, b *k3s.Backend, app model.App) []orchestrator.Step {
@@ -351,7 +361,7 @@ func deploy(t *testing.T, b *k3s.Backend, app model.App) []orchestrator.Step {
 	cleared(t, app.Name)
 	kubelet(t, app.Name)
 	var steps []orchestrator.Step
-	if err := b.Deploy(within(t, time.Minute), app, func(p orchestrator.Progress) { steps = append(steps, p.Step) }); err != nil {
+	if err := b.Deploy(within(t, time.Minute), app, starts(&steps)); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 	return steps
@@ -639,7 +649,7 @@ func TestADeployRefusesAKindThatIsntKeptInANamespaceWithNothingApplied(t *testin
 	cleared(t, name)
 	app := manifestsOf(t, name, configMap, "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata: {name: "+name+"}")
 	var steps []orchestrator.Step
-	err := deployer(t).Deploy(within(t, time.Minute), app, func(p orchestrator.Progress) { steps = append(steps, p.Step) })
+	err := deployer(t).Deploy(within(t, time.Minute), app, starts(&steps))
 	if want := "clusterrole/" + name + " isn't in a namespace; an app's manifests hold only objects of its namespace"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
@@ -815,8 +825,8 @@ func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testi
 	for i := range 16 {
 		e := &corev1.Event{
 			ObjectMeta:     metav1.ObjectMeta{Name: fmt.Sprintf("old-%d", i), Namespace: name},
-			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "web-old", Namespace: name},
-			Reason:         "Pulled", Message: "an event of half an hour ago", Type: "Normal",
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod\x1b[1A", Name: "web-old\x1b[2K", Namespace: name},
+			Reason:         "Pulled", Message: "an event\x1b[2J of half an hour ago\x07", Type: "Normal",
 			FirstTimestamp: old, LastTimestamp: old,
 		}
 		if _, err := admin.CoreV1().Events(name).Create(context.Background(), e, metav1.CreateOptions{}); err != nil {
@@ -827,8 +837,11 @@ func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testi
 	if err == nil || !strings.Contains(err.Error(), "nodes are available") {
 		t.Errorf("Deploy with 16 older events in the namespace: %v, want the scheduler's event among the last", err)
 	}
-	if lines := strings.Split(err.Error(), "\n"); strings.Count(err.Error(), "an event of half an hour ago") > 14 || len(lines) > 1+2+15 {
+	if lines := strings.Split(err.Error(), "\n"); strings.Count(err.Error(), "an event[2J of half an hour ago") > 14 || len(lines) > 1+2+15 {
 		t.Errorf("the error holds more than the last 15 events:\n%v", err)
+	}
+	if !strings.Contains(err.Error(), "Normal pod[1a/web-old[2K: an event[2J of half an hour ago\n") || strings.ContainsAny(err.Error(), "\x1b\x07") {
+		t.Errorf("the error holds an event's kind, name or message with its control characters:\n%q", err)
 	}
 }
 
@@ -1011,7 +1024,7 @@ func TestADeployWaitsForTheClustersOwnServices(t *testing.T) {
 		state := c.state
 		c.make()
 		var steps []orchestrator.Step
-		err := b.Deploy(within(t, 5*time.Second), shop(name), func(p orchestrator.Progress) { steps = append(steps, p.Step) })
+		err := b.Deploy(within(t, 5*time.Second), shop(name), starts(&steps))
 		if want := "the cluster isn't ready for apps: still waiting for " + c.want; err == nil || err.Error() != want {
 			t.Errorf("Deploy with the issuer %s: %v, want %q", state, err, want)
 		}
@@ -1028,7 +1041,7 @@ func TestADeployWaitsForTheClustersOwnServices(t *testing.T) {
 	var steps []orchestrator.Step
 	done := make(chan error, 1)
 	go func() {
-		done <- b.Deploy(within(t, time.Minute), shop(name), func(p orchestrator.Progress) { steps = append(steps, p.Step) })
+		done <- b.Deploy(within(t, time.Minute), shop(name), starts(&steps))
 	}()
 	blocked(t, done, 3*time.Second, "with no issuer")
 	restore()
@@ -1213,7 +1226,7 @@ func TestACallOnAnEndedContextFailsAndADeployChangesNothing(t *testing.T) {
 	name := unique("ended")
 	cleared(t, name)
 	var steps []orchestrator.Step
-	if err := b.Deploy(ctx, shop(name), func(p orchestrator.Progress) { steps = append(steps, p.Step) }); !errors.Is(err, cause) {
+	if err := b.Deploy(ctx, shop(name), starts(&steps)); !errors.Is(err, cause) {
 		t.Errorf("Deploy on an ended context: %v, want its cause", err)
 	}
 	if len(steps) != 0 {
@@ -1369,12 +1382,21 @@ func failing(t *testing.T, n int) (*k3s.Backend, *int) {
 // answer lost, if answered.
 func losing(t *testing.T, n int, answered bool) (*k3s.Backend, *int) {
 	t.Helper()
-	requests := new(int)
+	b, requests, _ := losingA(t, n, answered)
+	return b, requests
+}
+
+// losingA is losing, and the method and path of the request that
+// failed, as "GET /api/v1/pods".
+func losingA(t *testing.T, n int, answered bool) (*k3s.Backend, *int, *string) {
+	t.Helper()
+	requests, lost := new(int), new(string)
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
 			*requests++
 			if *requests == n {
+				*lost = r.Method + " " + r.URL.Path
 				if answered {
 					if res, err := rt.RoundTrip(r); err == nil {
 						io.Copy(io.Discard, res.Body)
@@ -1390,7 +1412,7 @@ func losing(t *testing.T, n int, answered bool) (*k3s.Backend, *int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return b, requests
+	return b, requests, lost
 }
 
 // recordHasWhatIsApplied fails the test if the cluster has an object of
@@ -1443,7 +1465,7 @@ func deployFailingAtEachRequest(t *testing.T, answered bool) {
 		if n > 200 {
 			t.Fatal("a deploy made more than 200 requests")
 		}
-		b, requests := losing(t, n, answered)
+		b, requests, lost := losingA(t, n, answered)
 		err := b.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {})
 		when := fmt.Sprintf("after a deploy whose request %d failed", n)
 		recordHasWhatIsApplied(t, name, when)
@@ -1456,8 +1478,14 @@ func deployFailingAtEachRequest(t *testing.T, answered bool) {
 			}
 			break
 		}
+		// A deploy succeeds past a failed read of the app's replicas.
 		if err == nil {
-			t.Errorf("%s: Deploy succeeded", when)
+			replicas := slices.ContainsFunc([]string{"pods", "replicasets", "events"}, func(kind string) bool {
+				return strings.HasPrefix(*lost, "GET ") && strings.HasSuffix(*lost, "/namespaces/"+name+"/"+kind)
+			})
+			if got, want := applied(t, name), objectsOf(second); !replicas || !slices.Equal(got, want) {
+				t.Errorf("%s, %s, the deploy succeeded, and the cluster has %q, want %q", when, *lost, got, want)
+			}
 		}
 		// The app is the first again, as a deploy that works leaves it.
 		deploy(t, deployer(t), first)
@@ -2295,7 +2323,7 @@ func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
 	refused := func(t *testing.T, app model.App) {
 		t.Helper()
 		var steps []orchestrator.Step
-		err := b.Deploy(within(t, time.Minute), app, func(p orchestrator.Progress) { steps = append(steps, p.Step) })
+		err := b.Deploy(within(t, time.Minute), app, starts(&steps))
 		if want := app.Name + " is being removed; remove it again, then deploy it"; err == nil || err.Error() != want {
 			t.Errorf("Deploy of an app being removed: %v, want %q", err, want)
 		}
@@ -2535,7 +2563,7 @@ func TestADefaultHostThatIsAnotherAppsIsRefusedWithNothingApplied(t *testing.T) 
 			t.Errorf("CheckOnCluster of %s: %v, want %q", why, err, c.want)
 		}
 		var steps []orchestrator.Step
-		if err := b.Deploy(within(t, time.Minute), c.refused, func(p orchestrator.Progress) { steps = append(steps, p.Step) }); err == nil || err.Error() != c.want {
+		if err := b.Deploy(within(t, time.Minute), c.refused, starts(&steps)); err == nil || err.Error() != c.want {
 			t.Errorf("Deploy of %s: %v, want %q", why, err, c.want)
 		}
 		if len(steps) != 0 {

@@ -40,13 +40,17 @@ const servicesTimeout = 5 * time.Minute
 
 var clusterIssuers = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}
 
-// missingServices names the cluster's own services that aren't ready
-// for apps: the issuer, with the message of its Ready condition if it
-// has one, cert-manager's webhook, Traefik and its ports.
-func (a *api) missingServices(ctx context.Context) (missing []string, err error) {
+// services reads the cluster's own services. now has each as an item:
+// cert-manager by its webhook and Traefik by its DaemonSet, installing
+// while that isn't there or wants no replica, then with how many of its
+// replicas are available, Traefik waiting for its ports until a pod of
+// them runs, and the issuer. missing names those that aren't ready for
+// apps: the issuer, with the message of its Ready condition if it has
+// one, cert-manager's webhook, Traefik and its ports.
+func (a *api) services(ctx context.Context) (now []item, missing []string, err error) {
 	defer func() {
 		if err != nil {
-			missing, err = nil, fmt.Errorf("reading the cluster's own services: %w", err)
+			now, missing, err = nil, nil, fmt.Errorf("reading the cluster's own services: %w", err)
 		}
 	}()
 	absent := func(err error) error {
@@ -56,15 +60,14 @@ func (a *api) missingServices(ctx context.Context) (missing []string, err error)
 		return err
 	}
 
-	ready := false
+	certificates := item{name: "certificate issuer", state: "waiting for cert-manager"}
 	iss, err := a.dynamic.Resource(clusterIssuers).Get(ctx, issuer, metav1.GetOptions{})
 	if absent(err) != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err == nil {
-		ready = conditionIs(iss, "Ready", "True")
-	}
-	if !ready {
+	if err == nil && conditionIs(iss, "Ready", "True") {
+		certificates.state, certificates.done = "ready", true
+	} else {
 		waiting := "the issuer " + issuer
 		if iss != nil {
 			if reason := conditionMessage(iss, "Ready"); reason != "" {
@@ -74,19 +77,35 @@ func (a *api) missingServices(ctx context.Context) (missing []string, err error)
 		missing = append(missing, waiting)
 	}
 
+	certManager := item{name: "cert-manager", state: "installing"}
 	webhook, err := a.client.AppsV1().Deployments("cert-manager").Get(ctx, "cert-manager-webhook", metav1.GetOptions{})
 	if absent(err) != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err != nil || webhook.Status.AvailableReplicas < 1 {
+	if err == nil {
+		want := int32(1)
+		if webhook.Spec.Replicas != nil {
+			want = *webhook.Spec.Replicas
+		}
+		if want > 0 {
+			certManager.state = running(webhook.Status.AvailableReplicas, want)
+		}
+		certManager.done = webhook.Status.AvailableReplicas >= 1
+	}
+	if !certManager.done {
 		missing = append(missing, "cert-manager's webhook")
 	}
 
+	proxy := item{name: "Traefik", state: "installing"}
 	traefik, err := a.client.AppsV1().DaemonSets("kube-system").Get(ctx, "traefik", metav1.GetOptions{})
 	if absent(err) != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err != nil || traefik.Status.NumberAvailable < 1 {
+	available := err == nil && traefik.Status.NumberAvailable >= 1
+	if err == nil && traefik.Status.DesiredNumberScheduled > 0 {
+		proxy.state = running(traefik.Status.NumberAvailable, traefik.Status.DesiredNumberScheduled)
+	}
+	if !available {
 		missing = append(missing, "Traefik")
 	}
 
@@ -96,12 +115,18 @@ func (a *api) missingServices(ctx context.Context) (missing []string, err error)
 		Limit:         1,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if len(ports.Items) == 0 {
+	switch {
+	case len(ports.Items) == 0:
 		missing = append(missing, "Traefik's ports")
+		if available {
+			proxy.state += ": waiting for its ports"
+		}
+	case available:
+		proxy.done = true
 	}
-	return missing, nil
+	return []item{certManager, proxy, certificates}, missing, nil
 }
 
 // conditionIs reports whether o's condition of the type has the status.
@@ -138,16 +163,29 @@ func conditionMessage(o *unstructured.Unstructured, conditionType string) string
 	return ""
 }
 
+// plain is text without its control characters, but for line breaks
+// and tabs.
+func plain(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, text)
+}
+
 // waitServices waits until the cluster's own services are ready for
-// apps, and fails naming those that aren't when the time is up.
-func (a *api) waitServices(ctx context.Context) error {
+// apps, telling each as an item of t, and fails naming those that
+// aren't when the time is up.
+func (a *api) waitServices(ctx context.Context, t *items) error {
 	var missing []string
 	err := poll(ctx, servicesTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
-		now, err := a.missingServices(ctx)
+		now, still, err := a.services(ctx)
 		if err != nil {
 			return false, err
 		}
-		missing = now
+		t.are(now...)
+		missing = still
 		return len(missing) == 0, nil
 	})
 	if errors.Is(err, errNotInTime) {

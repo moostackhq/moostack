@@ -138,7 +138,10 @@ func (f *Fake) taken(app model.App) error {
 // Deploy refuses an app that CheckOnCluster does, telling no step. It
 // tells without holding the fake, and fails, deploying nothing, if
 // ctx has ended once the first step is told, or if what it refuses the
-// app for was deployed meanwhile.
+// app for was deployed meanwhile. Of WaitingForReady it tells each
+// container, and chart for an app with one, as waited for and then as
+// done. If ctx has ended once they are told as waited for, it tells
+// them as failed and fails, with the app deployed.
 func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Deploy")
 	if err == nil {
@@ -167,7 +170,26 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	f.apps[app.Name] = app
 	f.mu.Unlock()
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
-	return nil
+	type item struct{ name, waiting, done string }
+	var items []item
+	if app.Chart != "" {
+		items = append(items, item{"chart", "installing", "installed"})
+	}
+	for _, c := range app.Containers {
+		items = append(items, item{c.Name, fmt.Sprintf("0 of %d running: starting", replicas(c)), fmt.Sprintf("%[1]d of %[1]d running", replicas(c))})
+	}
+	for _, t := range items {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: t.name, State: t.waiting})
+	}
+	err = context.Cause(ctx)
+	for _, t := range items {
+		p := orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: t.name, State: t.done, Outcome: orchestrator.Done}
+		if err != nil {
+			p.State, p.Outcome = t.waiting, orchestrator.Failed
+		}
+		tell(p)
+	}
+	return err
 }
 
 // Certificate fails for a host the app isn't served at. It tells

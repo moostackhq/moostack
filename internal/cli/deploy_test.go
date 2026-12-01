@@ -55,7 +55,7 @@ func golden(t *testing.T, name, got string) {
 	}
 }
 
-// goldenDir is the directory of the golden files.
+// goldenDir is where the golden files are.
 var goldenDir = func() string {
 	dir, err := filepath.Abs("testdata")
 	if err != nil {
@@ -372,12 +372,14 @@ func TestDeployWaitsForTheClustersServices(t *testing.T) {
 	app := manifestsApp(t, webDeployment)
 	t.Chdir(app)
 
-	if out := mustRun(t, c, home, "deploy"); strings.Contains(out, "Waiting for cert-manager") {
+	if out := mustRun(t, c, home, "deploy"); strings.Contains(out, "Waiting for the cluster") {
 		t.Errorf("a deploy to a ready cluster waited:\n%s", out)
 	}
 
 	c.servicesDown, c.servicesComeUp = true, true
-	if out := mustRun(t, c, home, "deploy"); !strings.Contains(out, "Deploying web to prod\nConnecting to prod...\nWaiting for cert-manager and Traefik...\nApplying web...\n") {
+	if out := mustRun(t, c, home, "deploy"); !strings.Contains(out, "Deploying web to prod\nConnecting to prod...\nWaiting for the cluster to be ready for apps...\n"+
+		"  cert-manager: 0 of 1 running\n  Traefik: installing\n  certificate issuer: waiting for cert-manager\n"+
+		"  cert-manager: 1 of 1 running\n  Traefik: 1 of 1 running\n  certificate issuer: ready\nApplying web...\n") {
 		t.Errorf("output:\n%s", out)
 	}
 
@@ -388,7 +390,8 @@ func TestDeployWaitsForTheClustersServices(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "the cluster isn't ready for apps: ") || !strings.Contains(err.Error(), "Traefik") {
 		t.Fatalf("deploy = %v\n%s", err, out)
 	}
-	if out != "Deploying web to prod\nConnecting to prod...\nWaiting for cert-manager and Traefik...\n" {
+	if out != "Deploying web to prod\nConnecting to prod...\nWaiting for the cluster to be ready for apps...\n"+
+		"  cert-manager: 0 of 1 running\n  Traefik: installing\n  certificate issuer: waiting for cert-manager\n" {
 		t.Errorf("output:\n%s", out)
 	}
 }
@@ -495,7 +498,9 @@ func TestDeployOnAClusterWithoutADomainGoesThroughAndReportsNoDefaultHost(t *tes
 	if want := "Deployed shop to prod\nURL: https://shop.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Deploying shop to prod\nConnecting to prod...\nApplying shop...\nWaiting for shop to be ready...\nWaiting for the certificate of shop.example.com...\n"; stderr != want {
+	if want := "Deploying shop to prod\nConnecting to prod...\nApplying shop...\nWaiting for shop to be ready...\n" +
+		"  api: 0 of 1 running: starting\n  cache: 0 of 1 running: starting\n  web: 0 of 1 running: starting\n" +
+		"  api: 1 of 1 running\n  cache: 1 of 1 running\n  web: 1 of 1 running\nWaiting for the certificate of shop.example.com...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	if got := c.orch.made("Certificate"); !slices.Equal(got, []string{"Certificate shop shop.example.com"}) {

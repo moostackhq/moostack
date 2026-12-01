@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tonistiigi/vt100"
 )
@@ -100,7 +101,7 @@ func (t *terminal) screen() string {
 	return text
 }
 
-// cursorShown reports whether the last thing written about the cursor
+// cursorShown reports whether the last item written about the cursor
 // showed it.
 func (t *terminal) cursorShown() bool {
 	t.mu.Lock()
@@ -337,5 +338,250 @@ func FuzzACommandsLineIsShownWithoutEscapeSequencesAndControlCharacters(f *testi
 				t.Fatalf("clean(%q) = %q, with the control character %q", line, clean(line), c)
 			}
 		}
+		plain := !strings.ContainsFunc(line, func(c rune) bool { return c < 0x20 || c >= 0x7f && c < 0xa0 || c == utf8.RuneError })
+		if plain && clean(line) != line {
+			t.Fatalf("clean(%q) = %q, want a line without control characters as it is", line, clean(line))
+		}
 	})
+}
+
+func TestThroughAPipeAnItemThatEndsInTheStateItWaitedInIsWrittenOnce(t *testing.T) {
+	var out bytes.Buffer
+	r := New(&out, Options{})
+	s := r.Step("Waiting for shop to be ready")
+	web, worker := s.Item("web"), s.Item("worker")
+	web.State("1 of 1 running")
+	web.Done("1 of 1 running")
+	worker.State("0 of 1 running: starting")
+	worker.Fail("0 of 1 running: starting")
+	s.Fail()
+	if want := "Waiting for shop to be ready...\n  web: 1 of 1 running\n  worker: 0 of 1 running: starting\n"; out.String() != want {
+		t.Errorf("the piped form is:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
+
+func TestAnItemsNameAndStateAreShownWithoutEscapeSequences(t *testing.T) {
+	const attack = "\x1b[2J\x1b[H\x07"
+	term := newTerminal(80, 24)
+	r := term.report()
+	s := r.Step("Waiting for shop to be ready")
+	s.State("pulling" + attack)
+	s.Item("we" + attack + "b").Fail("0 of 1 running: " + attack + "can't pull the image")
+	s.Fail()
+	if want := "✗ Waiting for shop to be ready  pulling\n    ✗ web  0 of 1 running: can't pull the image\n"; term.screen() != want {
+		t.Errorf("the terminal shows:\n%s\nwant:\n%s", term.screen(), want)
+	}
+	if written := term.written.String(); strings.Contains(written, "\x1b[2J") || strings.Contains(written, "\x07") {
+		t.Errorf("the terminal was written %q, with the sequences of a state", written)
+	}
+}
+
+func FuzzAnItemsNameAndStateAreWrittenThroughAPipeWithoutControlCharacters(f *testing.F) {
+	for _, seed := range []string{"plain", "\x1b[31mred\x1b[0m", "a\tb", "\x1b]0;title\x07", "two\nlines", "bell\x07", "\x1b", "é\u009b31m"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		var out bytes.Buffer
+		r := New(&out, Options{})
+		r.Say("%s", text)
+		r.Warn("%s", text)
+		r.Step(text).Done()
+		s := r.Step("Waiting")
+		s.State("%s", text)
+		s.Item(text).State("%s", text)
+		s.Item("done").Done("%s", text)
+		s.Item("failed").Fail("%s", text)
+		s.Fail()
+		if lines := strings.Count(out.String(), "\n"); lines > 8 {
+			t.Fatalf("%q was written as %d lines: %q", text, lines, out.String())
+		}
+		for _, c := range out.String() {
+			if c != '\n' && (c < 0x20 || c >= 0x7f && c < 0xa0) {
+				t.Fatalf("%q was written as %q, with the control character %q", text, out.String(), c)
+			}
+		}
+	})
+}
+
+func TestALongNameLeavesEveryItemItsStateWhileTheStepRunsAndAllOfItOnceItFailed(t *testing.T) {
+	const name = "the-container-whose-name-is-as-long-as-a-name-can-get-to-be"
+	for width, want := range map[int]struct{ running, failed string }{
+		80: {
+			running: "* Waiting for shop to be ready\n" +
+				"    * " + name + "  0 of 1 runn…\n" +
+				"    * web                 0 of 1 running: can't pull the image\n" +
+				"    * worker-of-the-shop  0 of 1 running: starting\n",
+			failed: "✗ Waiting for shop to be ready\n" +
+				"    ✗ " + name + "  0 of 1 runnin\ng: starting\n" +
+				"    ✗ web                 0 of 1 running: can't pull the image\n" +
+				"    - worker-of-the-shop  0 of 1 running: starting\n",
+		},
+		40: {
+			running: "* Waiting for shop to be ready\n" +
+				"    * the-container-whose-name-is-as-l…\n" +
+				"    * web  0 of 1 running: can't pull …\n" +
+				"    * worker-of-the-shop  0 of 1 runni…\n",
+			failed: "✗ Waiting for shop to be ready\n" +
+				"    ✗ the-container-whose-name-is-as-lon\ng-as-a-name-can-get-to-be  0 of 1 runnin\ng: starting\n" +
+				"    ✗ web  0 of 1 running: can't pull th\ne image\n" +
+				"    - worker-of-the-shop  0 of 1 running\n: starting\n",
+		},
+	} {
+		term := newTerminal(width, 24)
+		r := term.report()
+		s := r.Step("Waiting for shop to be ready")
+		long, web, worker := s.Item(name), s.Item("web"), s.Item("worker-of-the-shop")
+		long.State("0 of 1 running: starting")
+		web.State("0 of 1 running: can't pull the image")
+		worker.State("0 of 1 running: starting")
+		term.redrawn(t)
+		if got := term.screen(); got != want.running {
+			t.Errorf("at %d columns the running step shows:\n%s\nwant:\n%s", width, got, want.running)
+		}
+		long.Fail("0 of 1 running: starting")
+		web.Fail("0 of 1 running: can't pull the image")
+		s.Fail()
+		if got := term.screen(); got != want.failed {
+			t.Errorf("at %d columns the failed step shows:\n%s\nwant:\n%s", width, got, want.failed)
+		}
+	}
+}
+
+func TestOnATerminalAnItemWhoseOutcomeChangesAndWhoseTextDoesntChangesItsMark(t *testing.T) {
+	term := newTerminal(80, 24)
+	r := term.report()
+	s := r.Step("Waiting for shop to be ready")
+	web, worker := s.Item("web"), s.Item("worker")
+	web.State("1 of 1 running")
+	web.Done("1 of 1 running")
+	worker.State("0 of 1 running: starting")
+	worker.Fail("0 of 1 running: starting")
+	s.Fail()
+	if want := "✗ Waiting for shop to be ready\n    ✓ web     1 of 1 running\n    ✗ worker  0 of 1 running: starting\n"; term.screen() != want {
+		t.Errorf("the terminal shows:\n%s\nwant:\n%s", term.screen(), want)
+	}
+}
+
+func TestATitleAWarningAndALabelAreShownWithoutEscapeSequences(t *testing.T) {
+	const attack = "\x1b[2J\x1b[H\x07"
+	term := newTerminal(80, 24)
+	r := term.report()
+	r.Say("Deploying %s", "shop"+attack)
+	s := r.Step("Waiting for " + attack + "shop")
+	r.Warn("shop.example.com has no certificate yet: %s", "the order"+attack+" is pending")
+	s.Fail()
+	if want := "Deploying shop\nWarning: shop.example.com has no certificate yet: the order is pending\n✗ Waiting for shop\n"; term.screen() != want {
+		t.Errorf("the terminal shows:\n%s\nwant:\n%s", term.screen(), want)
+	}
+	if written := term.written.String(); strings.Contains(written, "\x1b[2J") || strings.Contains(written, "\x07") {
+		t.Errorf("the terminal was written %q, with the sequences of a text", written)
+	}
+}
+
+func TestAStepStartedOnceTheReportIsClosedReportsNothing(t *testing.T) {
+	term := newTerminal(80, 24)
+	r := term.report()
+	r.Step("Applying shop")
+	r.Close()
+	before := term.written.Len()
+	s := r.Step("Waiting for shop to be ready")
+	s.State("pulling")
+	s.Item("web").Fail("0 of 1 running")
+	s.Output().Write([]byte("a line\n"))
+	s.Fail()
+	r.Close()
+	if after := term.written.String()[before:]; after != "" || !term.cursorShown() {
+		t.Errorf("a step started after the report was closed wrote %q, and the cursor is shown: %t", after, term.cursorShown())
+	}
+	var out bytes.Buffer
+	r = New(&out, Options{})
+	r.Close()
+	s = r.Step("Applying shop")
+	s.State("pulling")
+	s.Item("web").Fail("0 of 1 running")
+	s.Output().Write([]byte("a line\n"))
+	s.Done()
+	s.Fail()
+	if out.Len() != 0 {
+		t.Errorf("through a pipe a step started after the report was closed wrote %q", out.String())
+	}
+}
+
+func TestAReportClosedWhileItsStepEndsAndTheNextStartsLeavesTheCursorShown(t *testing.T) {
+	for range 2000 {
+		term := newTerminal(80, 24)
+		r := term.report()
+		s := r.Step("Applying shop")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.Done()
+			r.Step("Waiting for shop to be ready").Done()
+		}()
+		r.Close()
+		if !term.cursorShown() {
+			t.Fatal("the report was closed, and the cursor is hidden")
+		}
+		<-done
+		if !term.cursorShown() {
+			t.Fatal("a step that started as the report was closed left the cursor hidden")
+		}
+	}
+}
+
+func TestTheStatesStartAfterTheLongestNameOfAThirdOfTheWidthAtMost(t *testing.T) {
+	term := newTerminal(30, 24)
+	r := term.report()
+	s := r.Step("Waiting")
+	s.Item("web").State("starting")
+	s.Item("tencharsss").State("starting")
+	s.Item("elevenchars").State("starting")
+	term.redrawn(t)
+	if want := "* Waiting\n    * web         starting\n    * tencharsss  starting\n    * elevenchars  starting\n"; term.screen() != want {
+		t.Errorf("at 30 columns the terminal shows:\n%s\nwant:\n%s", term.screen(), want)
+	}
+	s.Done()
+}
+
+func TestATextOfTwoLinesIsShownAsOneWithItsWordsApart(t *testing.T) {
+	for _, between := range []string{"\n", "\r", "\v", "\f", "\t"} {
+		var out bytes.Buffer
+		r := New(&out, Options{})
+		r.Warn("shop.example.com has no certificate yet: %s", "the order failed"+between+"rate limited")
+		if want := "Warning: shop.example.com has no certificate yet: the order failed rate limited\n"; out.String() != want {
+			t.Errorf("the warning with %q in it is written as %q, want %q", between, out.String(), want)
+		}
+	}
+}
+
+func TestThroughAPipeAStepThatRunsAsTheReportIsClosedReportsNothingMoreAndEndsTwice(t *testing.T) {
+	var out bytes.Buffer
+	r := New(&out, Options{})
+	s := r.Step("Building web")
+	web := s.Item("web")
+	r.Close()
+	s.State("pulling")
+	web.State("0 of 1 running")
+	s.Output().Write([]byte("a line\n"))
+	s.Done()
+	s.Fail()
+	if want := "Building web...\n"; out.String() != want {
+		t.Errorf("the pipe got %q, want %q", out.String(), want)
+	}
+}
+
+func TestAFailedStepsOutputIsShownWithoutEscapeSequences(t *testing.T) {
+	for _, window := range []int{5, 0} {
+		term := newTerminal(80, 24)
+		r := New(term, Options{Terminal: true, Window: window, Size: func() (int, int) { return 80, 24 }})
+		s := r.Step("Building web")
+		s.Output().Write([]byte("#5 RUN make\x1b[2J\x1b[H\x07\n#6 ERROR\x1b[2J"))
+		s.Fail()
+		if want := "#5 RUN make\n#6 ERROR\n✗ Building web\n"; term.screen() != want {
+			t.Errorf("with a window of %d lines the terminal shows:\n%s\nwant:\n%s", window, term.screen(), want)
+		}
+		if written := term.written.String(); strings.Contains(written, "\x1b[2J") || strings.Contains(written, "\x07") {
+			t.Errorf("with a window of %d lines the terminal was written %q, with the sequences of the output", window, written)
+		}
+	}
 }

@@ -147,12 +147,12 @@ func wantArgs(cmd *cli.Command, n int) error {
 	return nil
 }
 
-// plural is n things, as in "1 argument" or "2 arguments".
-func plural(n int, thing string) string {
+// plural is n items, as in "1 argument" or "2 arguments".
+func plural(n int, item string) string {
 	if n == 1 {
-		return "1 " + thing
+		return "1 " + item
 	}
-	return fmt.Sprintf("%d %ss", n, thing)
+	return fmt.Sprintf("%d %ss", n, item)
 }
 
 // root is the directory of cluster directories.
@@ -348,18 +348,40 @@ func newReport(env Env) *tui.Report {
 }
 
 // telling starts a step of r for each step a backend tells, under the
-// label label gives it, and ends the step before it as done. end ends
-// the last one: as failed if err isn't nil.
+// label label gives it, and ends the step before it as done. An item it
+// tells is an item of the running step, and a state without an item
+// the step's state. end ends the last step: as failed if err isn't nil.
 func telling(r *tui.Report, label func(orchestrator.Step) string) (tell func(orchestrator.Progress), end func(err error)) {
 	var mu sync.Mutex
 	var running *tui.Step
+	var items map[string]*tui.Item
 	tell = func(p orchestrator.Progress) {
 		mu.Lock()
 		defer mu.Unlock()
-		if running != nil {
-			running.Done()
+		switch {
+		case p.Item == "" && p.State == "":
+			if running != nil {
+				running.Done()
+			}
+			running, items = r.Step(label(p.Step)), map[string]*tui.Item{}
+		case running == nil:
+		case p.Item == "":
+			running.State("%s", p.State)
+		default:
+			item := items[p.Item]
+			if item == nil {
+				item = running.Item(p.Item)
+				items[p.Item] = item
+			}
+			switch p.Outcome {
+			case orchestrator.Done:
+				item.Done("%s", p.State)
+			case orchestrator.Failed:
+				item.Fail("%s", p.State)
+			default:
+				item.State("%s", p.State)
+			}
 		}
-		running = r.Step(label(p.Step))
 	}
 	end = func(err error) {
 		mu.Lock()

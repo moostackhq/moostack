@@ -274,7 +274,7 @@ func TestAStepAndASlowWriterDontHoldTheFake(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
 	var during []int
-	err := f.Deploy(ctx, model.App{Name: "shop", Containers: []model.Container{{Name: "web"}}}, func(orchestrator.Progress) {
+	err := f.Deploy(ctx, model.App{Name: "shop", Containers: []model.Container{{Name: "web"}}}, func(p orchestrator.Progress) {
 		apps, err := f.Apps(ctx)
 		if err != nil {
 			t.Error(err)
@@ -284,8 +284,8 @@ func TestAStepAndASlowWriterDontHoldTheFake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(during, []int{0, 1}) {
-		t.Errorf("the cluster had %v apps at the two steps, want none when applying and the app when waiting", during)
+	if !slices.Equal(during, []int{0, 1, 1, 1}) {
+		t.Errorf("the cluster had %v apps at the two steps and the two tellings of web, want none when applying and the app from then on", during)
 	}
 
 	var wrote string
@@ -1094,5 +1094,49 @@ func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing
 	}
 	if refusals[true] < 100 || refusals[false] < 100 {
 		t.Errorf("%d deploys were refused and %d taken, too few of one to say anything", refusals[true], refusals[false])
+	}
+}
+
+func TestTheFakeTellsEachContainerAndAChartAsWaitedForAndThenAsDoneOrAsFailedIfItsContextEnded(t *testing.T) {
+	const ready = orchestrator.WaitingForReady
+	app := model.App{Name: "shop", Chart: "chart", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}
+	waited := []orchestrator.Progress{
+		{Step: ready, Item: "chart", State: "installing"},
+		{Step: ready, Item: "web", State: "0 of 2 running: starting"},
+		{Step: ready, Item: "worker", State: "0 of 1 running: starting"},
+	}
+	interrupted := errors.New("interrupted")
+	for name, c := range map[string]struct {
+		interrupt bool
+		want      []orchestrator.Progress
+	}{
+		"a deploy that succeeds": {want: append(slices.Clone(waited),
+			orchestrator.Progress{Step: ready, Item: "chart", State: "installed", Outcome: orchestrator.Done},
+			orchestrator.Progress{Step: ready, Item: "web", State: "2 of 2 running", Outcome: orchestrator.Done},
+			orchestrator.Progress{Step: ready, Item: "worker", State: "1 of 1 running", Outcome: orchestrator.Done})},
+		"a deploy interrupted as it waits": {interrupt: true, want: append(slices.Clone(waited),
+			orchestrator.Progress{Step: ready, Item: "chart", State: "installing", Outcome: orchestrator.Failed},
+			orchestrator.Progress{Step: ready, Item: "web", State: "0 of 2 running: starting", Outcome: orchestrator.Failed},
+			orchestrator.Progress{Step: ready, Item: "worker", State: "0 of 1 running: starting", Outcome: orchestrator.Failed})},
+	} {
+		f := &orchestratortest.Fake{}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		var items []orchestrator.Progress
+		err := f.Deploy(ctx, app, func(p orchestrator.Progress) {
+			if p.Item == "" {
+				return
+			}
+			items = append(items, p)
+			if c.interrupt {
+				cancel(interrupted)
+			}
+		})
+		cancel(nil)
+		if c.interrupt != errors.Is(err, interrupted) || !slices.Equal(items, c.want) {
+			t.Errorf("%s returned %v and told\n%+v, want\n%+v", name, err, items, c.want)
+		}
+		if apps, _ := f.Apps(context.Background()); len(apps) != 1 {
+			t.Errorf("after %s the cluster has %d apps, want the one applied", name, len(apps))
+		}
 	}
 }

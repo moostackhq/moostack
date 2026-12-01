@@ -228,7 +228,12 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		name := unique("steps")
 		removed(t, o, name)
 		var steps []orchestrator.Step
-		if err := o.Deploy(within(t), shop(name), func(p orchestrator.Progress) { steps = append(steps, p.Step) }); err != nil {
+		err := o.Deploy(within(t), shop(name), func(p orchestrator.Progress) {
+			if p.Item == "" && p.State == "" {
+				steps = append(steps, p.Step)
+			}
+		})
+		if err != nil {
 			t.Fatalf("Deploy: %v", err)
 		}
 		if len(steps) > 0 && steps[0] == orchestrator.WaitingForCluster {
@@ -264,7 +269,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 		started := map[orchestrator.Step]bool{}
 		for _, p := range told {
-			if !started[p.Step] && (p.Thing != "" || p.State != "") {
+			if !started[p.Step] && (p.Item != "" || p.State != "") {
 				t.Errorf("Deploy told %+v before it told that its step started", p)
 			}
 			started[p.Step] = true
@@ -282,6 +287,63 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Fatalf("RunConsole: %v", err)
 		}
 		starts("RunConsole", orchestrator.WaitingForConsole)
+	})
+
+	t.Run("a deploy tells each container as an item of the step it has started, which ends as done or as failed, and as failed only last and only by a deploy that fails", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		// told deploys an app, ending ctx at the first item told if
+		// interrupt, and returns each item's outcomes in order.
+		told := func(interrupt bool) (map[string][]orchestrator.Outcome, error) {
+			name := unique("items")
+			removed(t, o, name)
+			ctx, cancel := context.WithCancel(within(t))
+			defer cancel()
+			items := map[string][]orchestrator.Outcome{}
+			var started *orchestrator.Step
+			err := o.Deploy(ctx, shop(name), func(p orchestrator.Progress) {
+				if p.Item == "" {
+					if p.State == "" {
+						started = &p.Step
+					}
+					return
+				}
+				if p.State == "" {
+					t.Errorf("Deploy told %+v, an item without a state", p)
+				}
+				if started == nil || *started != p.Step {
+					t.Errorf("Deploy told %+v, an item of a step other than the one it started last", p)
+				}
+				items[p.Item] = append(items[p.Item], p.Outcome)
+				if interrupt {
+					cancel()
+				}
+			})
+			return items, err
+		}
+		items, err := told(false)
+		if err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		for _, container := range []string{"web", "worker"} {
+			if len(items[container]) == 0 {
+				t.Errorf("Deploy told the items %v, want the container %s among them", items, container)
+			}
+		}
+		for item, outcomes := range items {
+			if slices.Contains(outcomes, orchestrator.Failed) || outcomes[len(outcomes)-1] != orchestrator.Done {
+				t.Errorf("a deploy that succeeded told %s as %v, want it done last and never failed", item, outcomes)
+			}
+		}
+		items, err = told(true)
+		for item, outcomes := range items {
+			last := outcomes[len(outcomes)-1]
+			if last == orchestrator.Waiting {
+				t.Errorf("a deploy that returned %v left %s waited for: %v", err, item, outcomes)
+			}
+			if failed := slices.Index(outcomes, orchestrator.Failed); failed >= 0 && (err == nil || failed != len(outcomes)-1) {
+				t.Errorf("a deploy that returned %v told %s as %v, want it failed only last, and only by a deploy that fails", err, item, outcomes)
+			}
+		}
 	})
 
 	t.Run("a call on an ended context fails, and a deploy and a removal change nothing", func(t *testing.T) {

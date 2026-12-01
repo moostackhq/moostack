@@ -1,0 +1,249 @@
+package k3s
+
+import (
+	"slices"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/moostackhq/moostack/internal/orchestrator"
+)
+
+var (
+	isRunning  = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	isCreated  = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}
+	isUnpulled = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}
+	always     = corev1.ContainerRestartPolicyAlways
+	yes        = true
+)
+
+func hasEnded(code int32) corev1.ContainerState {
+	return corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: code}}
+}
+
+func TestTheReasonOfAReplicaIsOfItsFirstInitContainerThatIsntThroughOrElseOfItsContainerFurthestBehind(t *testing.T) {
+	sidecar := []corev1.Container{{Name: "proxy", RestartPolicy: &always}}
+	for name, c := range map[string]struct {
+		spec       []corev1.Container
+		inits      []corev1.ContainerStatus
+		containers []corev1.ContainerStatus
+		pulls      bool
+		want       string
+	}{
+		"a pod no node has taken":                         {want: "starting"},
+		"a pod no node has taken, with a pull told of it": {pulls: true, want: "starting"},
+		"a container being created":                       {containers: []corev1.ContainerStatus{{State: isCreated}}, want: "starting"},
+		"a container being created while an image is pulled": {
+			containers: []corev1.ContainerStatus{{State: isCreated}}, pulls: true, want: "pulling the image"},
+		"a container that runs and isn't ready": {containers: []corev1.ContainerStatus{{State: isRunning}}, want: "waiting for its health check"},
+		"a container that ended and wasn't restarted": {
+			containers: []corev1.ContainerStatus{{State: hasEnded(1)}}, want: "exited with code 1, restarted 0 times"},
+		"a container that runs again after it ended": {
+			containers: []corev1.ContainerStatus{{State: isRunning, LastTerminationState: hasEnded(2), RestartCount: 1}}, want: "exited with code 2, restarted once"},
+		"the second container can't pull while the first isn't ready": {
+			containers: []corev1.ContainerStatus{{State: isRunning}, {State: isUnpulled}}, want: "can't pull the image"},
+		"the first container is ready and the second isn't": {
+			containers: []corev1.ContainerStatus{{State: isRunning, Ready: true}, {State: isRunning}}, want: "waiting for its health check"},
+		"every container is ready": {containers: []corev1.ContainerStatus{{State: isRunning, Ready: true}}, want: "starting"},
+		"the pre-start command runs": {
+			inits: []corev1.ContainerStatus{{Name: preStart, State: isRunning}}, containers: []corev1.ContainerStatus{{State: isCreated}}, want: "running pre_start"},
+		"the pre-start command ended with 3": {
+			inits: []corev1.ContainerStatus{{Name: preStart, State: hasEnded(3), RestartCount: 2}}, containers: []corev1.ContainerStatus{{State: isCreated}},
+			want: "exited with code 3, restarted 2 times"},
+		"the pre-start command ended with 0": {
+			inits: []corev1.ContainerStatus{{Name: preStart, State: hasEnded(0)}}, containers: []corev1.ContainerStatus{{State: isRunning}},
+			want: "waiting for its health check"},
+		"an init container of another name runs": {
+			inits: []corev1.ContainerStatus{{Name: "setup", State: isRunning}}, containers: []corev1.ContainerStatus{{State: isCreated}}, want: "starting"},
+		"an init container that keeps running has started, and the container can't pull": {
+			spec: sidecar, inits: []corev1.ContainerStatus{{Name: "proxy", State: isRunning, Started: &yes}}, containers: []corev1.ContainerStatus{{State: isUnpulled}},
+			want: "can't pull the image"},
+		"an init container that keeps running has started and isn't ready, and the container is": {
+			spec: sidecar, inits: []corev1.ContainerStatus{{Name: "proxy", State: isRunning, Started: &yes}}, containers: []corev1.ContainerStatus{{State: isRunning, Ready: true}},
+			want: "waiting for its health check"},
+		"an init container that keeps running was restarted, runs and isn't ready": {
+			spec: sidecar, inits: []corev1.ContainerStatus{{Name: "proxy", State: isRunning, Started: &yes, LastTerminationState: hasEnded(7), RestartCount: 3}},
+			containers: []corev1.ContainerStatus{{State: isRunning, Ready: true}}, want: "exited with code 7, restarted 3 times"},
+		"an init container that keeps running hasn't started": {
+			spec: sidecar, inits: []corev1.ContainerStatus{{Name: "proxy", State: isRunning}}, containers: []corev1.ContainerStatus{{State: isUnpulled}},
+			want: "starting"},
+	} {
+		p := corev1.Pod{Spec: corev1.PodSpec{InitContainers: c.spec}, Status: corev1.PodStatus{InitContainerStatuses: c.inits, ContainerStatuses: c.containers}}
+		if rank, got := reason(p, c.pulls); got != c.want || rank < 0 || rank >= len(reasons) {
+			t.Errorf("the reason of %s is %q, the %dth of the reasons, want %q", name, got, rank, c.want)
+		}
+	}
+}
+
+// behind is a pod with a UID of its own whose container has the state.
+func behind(uid string, state corev1.ContainerState) corev1.Pod {
+	return corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid)}, Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{State: state}}}}
+}
+
+func TestTheStateOfReplicasIsHowManyRunAndTheReasonOfTheOneFurthestBehind(t *testing.T) {
+	// Each replica is behind for another reason, the furthest behind
+	// last: the state has the last one's reason.
+	order := []struct {
+		pod  corev1.Pod
+		want string
+	}{
+		{behind("unhealthy", isRunning), "waiting for its health check"},
+		{behind("pulling", isCreated), "pulling the image"},
+		{behind("starting", isCreated), "starting"},
+		{behind("exited", hasEnded(1)), "exited with code 1, restarted 0 times"},
+		{behind("unpulled", isUnpulled), "can't pull the image"},
+	}
+	pulling := map[types.UID]bool{"pulling": true}
+	var r replicas
+	for _, o := range order {
+		r.behind = append([]corev1.Pod{o.pod}, r.behind...)
+		if got, want := r.state(5, pulling), "0 of 5 running: "+o.want; got != want {
+			t.Errorf("with %d replicas behind the state is %q, want %q", len(r.behind), got, want)
+		}
+	}
+	for want, c := range map[string]struct {
+		r    replicas
+		want int32
+	}{
+		"0 of 2 running: starting":             {replicas{}, 2},
+		"1 of 2 running: starting":             {replicas{ready: 1}, 2},
+		"0 of 1 running: stopping 1 of before": {replicas{before: 1}, 1},
+		"2 of 2 running: stopping 3 of before": {replicas{ready: 2, before: 3}, 2},
+		"2 of 2 running":                       {replicas{ready: 2}, 2},
+		"1 of 1 running":                       {replicas{ready: 3}, 1},
+		"0 of 0 running":                       {replicas{}, 0},
+	} {
+		if got := c.r.state(c.want, nil); got != want {
+			t.Errorf("the state of %+v with %d wanted is %q, want %q", c.r, c.want, got, want)
+		}
+	}
+}
+
+// podOf is a pod controlled by the object with the UID owner.
+func podOf(owner, name string, ready, deleted bool, phase corev1.PodPhase) corev1.Pod {
+	controls := true
+	p := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name), OwnerReferences: []metav1.OwnerReference{{UID: types.UID(owner), Controller: &controls}}},
+		Status:     corev1.PodStatus{Phase: phase},
+	}
+	if ready {
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	}
+	if deleted {
+		now := metav1.Now()
+		p.DeletionTimestamp = &now
+	}
+	return p
+}
+
+func names(pods []corev1.Pod) []string {
+	var out []string
+	for _, p := range pods {
+		out = append(out, p.Name)
+	}
+	return out
+}
+
+func TestTheReplicasOfADeploymentAreThoseOfItsChangeAndOfBeforeOnlyTheOnesBeingDeleted(t *testing.T) {
+	controls := true
+	template := func(image string) corev1.PodTemplateSpec {
+		return corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: image}}}}
+	}
+	set := func(uid, owner, image string) appsv1.ReplicaSet {
+		tpl := template(image)
+		tpl.Labels = map[string]string{"app": "web", appsv1.DefaultDeploymentUniqueLabelKey: uid}
+		return appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), OwnerReferences: []metav1.OwnerReference{{UID: types.UID(owner), Controller: &controls}}}, Spec: appsv1.ReplicaSetSpec{Template: tpl}}
+	}
+	d := appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{UID: "web", Generation: 2}, Spec: appsv1.DeploymentSpec{Template: template("web:2")}, Status: appsv1.DeploymentStatus{ObservedGeneration: 2}}
+	sets := []appsv1.ReplicaSet{set("new", "web", "web:2"), set("old", "web", "web:1"), set("other", "another", "web:2")}
+	pods := []corev1.Pod{
+		podOf("new", "new-ready", true, false, corev1.PodRunning),
+		podOf("new", "new-behind", false, false, corev1.PodPending),
+		podOf("new", "new-deleted", true, true, corev1.PodRunning),
+		podOf("new", "new-evicted", false, false, corev1.PodFailed),
+		podOf("old", "old-ready", true, false, corev1.PodRunning),
+		podOf("old", "old-deleted", true, true, corev1.PodRunning),
+		podOf("old", "old-ended", false, true, corev1.PodSucceeded),
+		podOf("other", "another-apps", false, false, corev1.PodPending),
+		{ObjectMeta: metav1.ObjectMeta{Name: "nobodys"}},
+	}
+	r := deploymentReplicas(d, sets, pods)
+	if r.ready != 1 || r.before != 1 || !slices.Equal(names(r.behind), []string{"new-behind"}) {
+		t.Errorf("the replicas read are %d ready, %q behind and %d of before, want 1 ready, new-behind and the 1 of before that is being deleted", r.ready, names(r.behind), r.before)
+	}
+	d.Generation = 3
+	if r := deploymentReplicas(d, sets, pods); r.ready != 0 || r.before != 0 || len(r.behind) != 0 {
+		t.Errorf("of a deployment whose change isn't seen the replicas read are %+v, want none", r)
+	}
+}
+
+func TestTheReplicasOfAStatefulSetOrDaemonSetAreAsManyReadyAsItSaysAndItsOwnPodsBehindOrBeingDeleted(t *testing.T) {
+	pods := []corev1.Pod{
+		podOf("db", "db-0", true, false, corev1.PodRunning),
+		podOf("db", "db-1", false, false, corev1.PodPending),
+		podOf("db", "db-2", true, true, corev1.PodRunning),
+		podOf("db", "db-evicted", false, false, corev1.PodFailed),
+		podOf("another", "another-0", false, false, corev1.PodPending),
+	}
+	r := setReplicas("db", 2, pods)
+	if r.ready != 2 || r.before != 1 || !slices.Equal(names(r.behind), []string{"db-1"}) {
+		t.Errorf("the replicas read are %d ready, %q behind and %d of before, want the 2 it says, db-1 and 1", r.ready, names(r.behind), r.before)
+	}
+}
+
+func TestADaemonSetBeingUpdatedCountsTheReplicasThatAreReadyOfBeforeOrNot(t *testing.T) {
+	d := appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{UID: "agent"}, Status: appsv1.DaemonSetStatus{DesiredNumberScheduled: 3, NumberReady: 2, NumberAvailable: 2, UpdatedNumberScheduled: 1}}
+	r := daemonSetReplicas(d, []corev1.Pod{podOf("agent", "agent-new", false, false, corev1.PodPending)})
+	if got, want := r.state(3, nil), "2 of 3 running: starting"; got != want {
+		t.Errorf("the state of a DaemonSet with 2 of 3 replicas ready and 1 updated is %q, want %q", got, want)
+	}
+}
+
+func TestPlainTextKeepsItsLinesAndTabsAndLosesEveryOtherControlCharacter(t *testing.T) {
+	if got, want := plain("Error: \x1b[2Jchart\x07 not found\r\n\tat  line 3\u009b"), "Error: [2Jchart not found\n\tat  line 3"; got != want {
+		t.Errorf("plain gives %q, want %q", got, want)
+	}
+}
+
+func TestItemsAreToldAtEachReadAndThoseLeftWaitedForAsFailedInTheirLastState(t *testing.T) {
+	const step = orchestrator.WaitingForReady
+	var told []orchestrator.Progress
+	th := items{tell: func(p orchestrator.Progress) { told = append(told, p) }, step: step}
+	th.are(item{name: "web", state: "0 of 1 running: starting"}, item{name: "db", state: "1 of 1 running", done: true}, item{name: "old", state: "0 of 1 running: starting"})
+	th.are(item{name: "web", state: "0 of 1 running: starting"}, item{name: "db", state: "0 of 1 running: starting"})
+	th.fail()
+	th.fail()
+	want := []orchestrator.Progress{
+		{Step: step, Item: "web", State: "0 of 1 running: starting"},
+		{Step: step, Item: "db", State: "1 of 1 running", Outcome: orchestrator.Done},
+		{Step: step, Item: "old", State: "0 of 1 running: starting"},
+		{Step: step, Item: "old", State: "removed", Outcome: orchestrator.Done},
+		{Step: step, Item: "web", State: "0 of 1 running: starting"},
+		{Step: step, Item: "db", State: "0 of 1 running: starting"},
+		{Step: step, Item: "web", State: "0 of 1 running: starting", Outcome: orchestrator.Failed},
+		{Step: step, Item: "db", State: "0 of 1 running: starting", Outcome: orchestrator.Failed},
+	}
+	if !slices.Equal(told, want) {
+		t.Errorf("the items told were\n%+v, want\n%+v", told, want)
+	}
+}
+
+func BenchmarkTheStatesOfAnAppOf50ContainersOf10Replicas(b *testing.B) {
+	var workloads []replicas
+	for range 50 {
+		var r replicas
+		for i := range 10 {
+			r.behind = append(r.behind, behind(string(rune('a'+i)), isCreated))
+		}
+		workloads = append(workloads, r)
+	}
+	pulling := map[types.UID]bool{"c": true}
+	for b.Loop() {
+		for _, r := range workloads {
+			r.state(10, pulling)
+		}
+	}
+}

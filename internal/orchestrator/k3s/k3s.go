@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -257,6 +258,47 @@ func poll(ctx context.Context, timeout, interval time.Duration, done func(ctx co
 		}
 		return errNotInTime
 	}
+}
+
+// item is one of what a step waits for, as a poll reads it.
+type item struct {
+	name, state string
+	done        bool
+}
+
+// items tells the items of a step, and keeps those still waited for.
+type items struct {
+	tell    func(orchestrator.Progress)
+	step    orchestrator.Step
+	waiting []item
+}
+
+// are tells each of now, the items a poll read, and as done each item
+// waited for that isn't among them.
+func (t *items) are(now ...item) {
+	for _, w := range t.waiting {
+		if !slices.ContainsFunc(now, func(n item) bool { return n.name == w.name }) {
+			t.tell(orchestrator.Progress{Step: t.step, Item: w.name, State: "removed", Outcome: orchestrator.Done})
+		}
+	}
+	t.waiting = nil
+	for _, n := range now {
+		p := orchestrator.Progress{Step: t.step, Item: n.name, State: n.state}
+		if n.done {
+			p.Outcome = orchestrator.Done
+		} else {
+			t.waiting = append(t.waiting, n)
+		}
+		t.tell(p)
+	}
+}
+
+// fail tells each item still waited for as failed, in its last state.
+func (t *items) fail() {
+	for _, w := range t.waiting {
+		t.tell(orchestrator.Progress{Step: t.step, Item: w.name, State: w.state, Outcome: orchestrator.Failed})
+	}
+	t.waiting = nil
 }
 
 func (b *Backend) Can() orchestrator.Capabilities {

@@ -171,6 +171,9 @@ type fakeOrchestrator struct {
 	// onDeploy, if set, runs at each call of Deploy, whose result is its
 	// error if it returns one.
 	onDeploy func(ctx context.Context) error
+	// onItem, if set, runs each time the fake tells an item of a
+	// deployed app.
+	onItem func()
 	// onDefaultHosts, if set, runs at each call of
 	// ServeDefaultHostsUnder, with its domain, before the call is made.
 	onDefaultHosts func(domain string)
@@ -472,8 +475,8 @@ func (o *fakeOrchestrator) CheckOnCluster(ctx context.Context, app model.App) er
 }
 
 // Deploy refuses what the fake's CheckOnCluster does. Then it tells
-// WaitingForCluster and waits while the cluster's services are down,
-// and fails if they don't come up. A deployed app is one the
+// WaitingForCluster and the cluster's services as its items while they
+// are down, and fails if they don't come up. A deployed app is one the
 // fake cluster has.
 func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(orchestrator.Progress)) error {
 	o.called("Deploy %s", app.Name)
@@ -489,13 +492,39 @@ func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(
 	down, comeUp := o.c.servicesDown, o.c.servicesComeUp
 	o.c.mu.Unlock()
 	if down {
-		step(orchestrator.Progress{Step: orchestrator.WaitingForCluster})
+		const waiting = orchestrator.WaitingForCluster
+		step(orchestrator.Progress{Step: waiting})
+		items := []orchestrator.Progress{
+			{Step: waiting, Item: "cert-manager", State: "0 of 1 running"},
+			{Step: waiting, Item: "Traefik", State: "installing"},
+			{Step: waiting, Item: "certificate issuer", State: "waiting for cert-manager"},
+		}
+		for _, p := range items {
+			step(p)
+		}
 		if !comeUp {
+			for _, p := range items {
+				p.Outcome = orchestrator.Failed
+				step(p)
+			}
 			return errors.New("the cluster isn't ready for apps: still waiting for the issuer moostack, Traefik")
+		}
+		for i, state := range []string{"1 of 1 running", "1 of 1 running", "ready"} {
+			items[i].State, items[i].Outcome = state, orchestrator.Done
+			step(items[i])
 		}
 		o.c.mu.Lock()
 		o.c.servicesDown = false
 		o.c.mu.Unlock()
+	}
+	if o.onItem != nil {
+		told := step
+		step = func(p orchestrator.Progress) {
+			told(p)
+			if p.Item != "" {
+				o.onItem()
+			}
+		}
 	}
 	if err := o.Fake.Deploy(ctx, app, step); err != nil {
 		return err

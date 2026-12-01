@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
 // onTerminal runs run with a terminal of 80 columns and 24 rows as its
@@ -109,6 +110,18 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 				c.orch.onDeploy = func(context.Context) error { interrupt(errors.New("interrupted")); return nil }
 			},
 			want: "Deploying web to prod\n✓ Connecting to prod\n",
+		},
+		"a cluster that doesn't get ready for apps": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.servicesDown = true },
+			want: "Deploying web to prod\n✓ Connecting to prod\n✗ Waiting for the cluster to be ready for apps\n" +
+				"    ✗ cert-manager        0 of 1 running\n    ✗ Traefik             installing\n    ✗ certificate issuer  waiting for cert-manager\n",
+		},
+		"an interrupt while the app is waited for": {
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
+				c.orch.onItem = func() { interrupt(errors.New("interrupted")) }
+			},
+			want: "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✗ Waiting for web to be ready\n" +
+				"    ✗ api  0 of 1 running: starting\n    ✗ web  0 of 1 running: starting\n",
 		},
 		"an interrupt while a certificate is waited for": {
 			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
@@ -281,5 +294,49 @@ func TestASecondInterruptGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
 	}
 	if want := "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for the certificate of api.example.com\n"; screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
+	}
+}
+
+// lockedBuffer is a buffer written to from several goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func TestWhatABackendTellsIsShownAsStepsWithTheirStateAndEachItemByItsOutcome(t *testing.T) {
+	var out lockedBuffer
+	r := tui.New(&out, tui.Options{Terminal: true})
+	tell, end := telling(r, func(s orchestrator.Step) string {
+		if s == orchestrator.WaitingForCluster {
+			return "Waiting for the cluster"
+		}
+		return "Waiting for shop"
+	})
+	const cluster, ready = orchestrator.WaitingForCluster, orchestrator.WaitingForReady
+	// An item told before any step is shown nowhere.
+	tell(orchestrator.Progress{Step: cluster, Item: "early", State: "installing"})
+	tell(orchestrator.Progress{Step: cluster})
+	tell(orchestrator.Progress{Step: cluster, Item: "web", State: "ready", Outcome: orchestrator.Done})
+	tell(orchestrator.Progress{Step: ready})
+	tell(orchestrator.Progress{Step: ready, State: "counting"})
+	tell(orchestrator.Progress{Step: ready, Item: "web", State: "0 of 1 running"})
+	tell(orchestrator.Progress{Step: ready, Item: "db", State: "0 of 1 running"})
+	tell(orchestrator.Progress{Step: ready, Item: "db", State: "1 of 1 running", Outcome: orchestrator.Done})
+	tell(orchestrator.Progress{Step: ready, Item: "api", State: "0 of 2 running", Outcome: orchestrator.Failed})
+	end(errors.New("shop isn't ready"))
+	tell(orchestrator.Progress{Step: ready, Item: "late", State: "0 of 1 running"})
+	end(nil)
+	r.Close()
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	want := "✓ Waiting for the cluster\n✗ Waiting for shop  counting\n    - web  0 of 1 running\n    ✓ db   1 of 1 running\n    ✗ api  0 of 2 running\n"
+	if got := screenOf(out.b.String()); got != want {
+		t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, want)
 	}
 }

@@ -86,13 +86,13 @@ func (r *Report) live() []string {
 
 	tail := s.output[max(0, len(s.output)-min(r.o.Window, rows)):]
 	for _, l := range tail {
-		lines = append(lines, r.render([]seg{{dim, "    " + clean(l)}}, width))
+		lines = append(lines, r.render([]seg{{dim, "    " + l}}, width))
 	}
 	rows -= len(tail)
 
 	shown := s.items
 	if len(shown) > rows {
-		// The things still waited for go first, and the rest fold into
+		// The items still waited for go first, and the rest fold into
 		// a count.
 		shown = nil
 		for _, it := range s.items {
@@ -102,7 +102,7 @@ func (r *Report) live() []string {
 		}
 	}
 	for _, it := range shown {
-		lines = append(lines, r.render(it.line(s, false), width))
+		lines = append(lines, r.render(it.line(s, false, width), width))
 	}
 	if more := len(s.items) - len(shown); more > 0 && rows > 0 {
 		ready := 0
@@ -141,9 +141,11 @@ func (s *Step) line(ok bool) []seg {
 	return line
 }
 
-// line is the item's line under its step s. final is true once the step
-// has ended.
-func (it *Item) line(s *Step, final bool) []seg {
+// line is the item's line under its step s, on a terminal of width
+// columns. final is true once the step has ended. The states start in
+// one column, after the longest name that takes a third of the width
+// at most; a longer name has its state after it.
+func (it *Item) line(s *Step, final bool, width int) []seg {
 	mark := seg{"", spinner[s.frame%len(spinner)]}
 	switch {
 	case it.end == done:
@@ -155,7 +157,9 @@ func (it *Item) line(s *Step, final bool) []seg {
 	}
 	name := 0
 	for _, o := range s.items {
-		name = max(name, utf8.RuneCountInString(o.name))
+		if n := utf8.RuneCountInString(o.name); n <= width/3 {
+			name = max(name, n)
+		}
 	}
 	return []seg{{"", "    "}, mark, {"", fmt.Sprintf(" %-*s", name, it.name)}, {dim, "  " + it.state}}
 }
@@ -221,13 +225,13 @@ func bar(complete, total int64) string {
 
 var escape = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b.`)
 
-// clean is a line of a command's output without escape sequences and
-// control characters, its tabs as spaces.
+// clean is line without escape sequences and control characters, each
+// tab, line break and other space among them as a space.
 func clean(line string) string {
 	line = escape.ReplaceAllString(line, "")
 	return strings.Map(func(c rune) rune {
 		switch {
-		case c == '\t':
+		case c == '\t', c == '\n', c == '\r', c == '\v', c == '\f':
 			return ' '
 		case c < 0x20 || c >= 0x7f && c < 0xa0:
 			return -1

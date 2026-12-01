@@ -31,7 +31,10 @@ type Orchestrator interface {
 	// changed, an app Check or CheckOnCluster does. A container with a
 	// Host is served there, and one that asks for a default host at
 	// the one app.DefaultHost gives, if any. It tells each step as it
-	// starts it: WaitingForCluster, Applying, WaitingForReady.
+	// starts it: WaitingForCluster, Applying, WaitingForReady. Of the
+	// two it waits in, it tells each item it waits for, as it reads
+	// the cluster, under a name of the backend's: a container of app
+	// under the container's.
 	Deploy(ctx context.Context, app model.App, tell func(Progress)) error
 	// Certificate waits until host, which the app is served at, has its
 	// certificate, and tells WaitingForCertificate. ErrNoApp if there is
@@ -113,18 +116,19 @@ var ErrNoReplicas = errors.New("the app has no replicas")
 var ErrNoContainer = errors.New("no such running container")
 
 // Progress is what a backend tells the command of an operation as it
-// goes. With no Thing and no State, Step has started.
+// goes. With no Item and no State, Step has started. An item told as
+// Waiting is told as Done or Failed before the method returns.
 type Progress struct {
 	Step Step
-	// Thing names one of the things the step waits for. With a State
-	// and no Thing, the state is of the step itself.
-	Thing string
-	// State is how far the thing is, in the model's words.
+	// Item names one of what the step waits for. With a State
+	// and no Item, the state is of the step itself.
+	Item string
+	// State is how far the item is, in the model's words.
 	State   string
 	Outcome Outcome
 }
 
-// Outcome is whether a thing is still waited for. A thing is Failed
+// Outcome is whether an item is still waited for. An item is Failed
 // only once the method that tells it returns its error.
 type Outcome int
 
@@ -134,7 +138,7 @@ const (
 	Failed
 )
 
-// Step is a step of an operation.
+// Step is a step a backend tells of an operation.
 type Step int
 
 const (

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -53,7 +54,8 @@ type Report struct {
 	step *Step
 	// drawn is the width of each line of the running step on the
 	// terminal, above the cursor.
-	drawn []int
+	drawn  []int
+	closed bool
 }
 
 // New is a Report written to out.
@@ -64,25 +66,27 @@ func New(out io.Writer, o Options) *Report {
 	return &Report{out: out, o: o}
 }
 
-// Say reports a line that stays.
+// Say reports a line that stays, as clean has it.
 func (r *Report) Say(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.print(fmt.Sprintf(format, args...))
+	r.print(clean(fmt.Sprintf(format, args...)))
 }
 
-// Warn reports a warning, above the running step.
+// Warn reports a warning, above the running step, as clean has it.
 func (r *Report) Warn(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.print(r.color(yellow, "Warning:") + " " + fmt.Sprintf(format, args...))
+	r.print(r.color(yellow, "Warning:") + " " + clean(fmt.Sprintf(format, args...)))
 }
 
 // Close ends the report. A step still running was interrupted: it ends
-// as one that failed, without the output of its command.
+// as one that failed, without the output of its command, and Close
+// returns once it has. A step reports nothing from then on.
 func (r *Report) Close() {
 	r.mu.Lock()
 	s := r.step
+	r.closed = true
 	r.mu.Unlock()
 	if s != nil {
 		s.end(false, false)
@@ -105,7 +109,7 @@ type Step struct {
 	r       *Report
 	label   string
 	started time.Time
-	// state is what a step that waits for one thing waits for now.
+	// state is what a step without items waits for now.
 	state string
 	items []*Item
 	// complete and total are the bytes of a transfer.
@@ -118,18 +122,27 @@ type Step struct {
 	frame   int
 	stop    chan struct{}
 	stopped chan struct{}
+	// over is closed once the step's end is drawn.
+	over chan struct{}
 }
 
-// Step starts a step. label says what is being done, as "Pushing web".
+// Step starts a step. label says what is being done, as "Pushing web",
+// and is shown as clean has it.
 func (r *Report) Step(label string) *Step {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	s := &Step{r: r, label: clean(label), started: time.Now(), stop: make(chan struct{}), stopped: make(chan struct{}), over: make(chan struct{})}
 	if r.step != nil {
 		panic("tui: a step is still running")
 	}
-	s := &Step{r: r, label: label, started: time.Now(), stop: make(chan struct{}), stopped: make(chan struct{})}
+	if r.closed {
+		s.ended = true
+		close(s.stopped)
+		close(s.over)
+		return s
+	}
 	if !r.o.Terminal {
-		fmt.Fprintln(r.out, label+"...")
+		fmt.Fprintln(r.out, s.label+"...")
 		close(s.stopped)
 		return s
 	}
@@ -160,13 +173,14 @@ func (s *Step) animate() {
 	}
 }
 
-// State says what the step waits for now, when it waits for one thing.
-// The same text again reports nothing.
+// State says what the step waits for now, when it has no items.
+// The same text again reports nothing. The text is shown as clean has
+// it.
 func (s *Step) State(format string, args ...any) {
-	text := fmt.Sprintf(format, args...)
+	text := clean(fmt.Sprintf(format, args...))
 	s.r.mu.Lock()
 	defer s.r.mu.Unlock()
-	if s.ended || s.state == text {
+	if s.ended || s.r.closed || s.state == text {
 		return
 	}
 	s.state = text
@@ -182,7 +196,8 @@ func (s *Step) Progress(complete, total int64) {
 	s.complete, s.total = max(0, min(complete, total)), total
 }
 
-// Output is where a command the step runs writes what it prints.
+// Output is where a command the step runs writes what it prints. A
+// terminal shows each line as clean has it.
 func (s *Step) Output() io.Writer { return stepOutput{s} }
 
 type stepOutput struct{ s *Step }
@@ -191,17 +206,17 @@ func (w stepOutput) Write(p []byte) (int, error) {
 	s, r := w.s, w.s.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if s.ended || r.closed {
+		return len(p), nil
+	}
 	if !r.o.Terminal {
 		return r.out.Write(p)
-	}
-	if s.ended {
-		return len(p), nil
 	}
 	lines := strings.Split(s.partial+string(p), "\n")
 	s.partial = lines[len(lines)-1]
 	lines = lines[:len(lines)-1]
 	for i, l := range lines {
-		lines[i] = strings.TrimSuffix(l, "\r")
+		lines[i] = clean(strings.TrimSuffix(l, "\r"))
 	}
 	if r.o.Window > 0 {
 		s.output = append(s.output, lines...)
@@ -215,8 +230,7 @@ func (w stepOutput) Write(p []byte) (int, error) {
 func (s *Step) Done() { s.end(true, false) }
 
 // Fail ends the step: it failed. A terminal that showed the last lines
-// of its command's output gets all of it. The error is the command's to
-// print.
+// of its command's output gets all of it.
 func (s *Step) Fail() { s.end(false, true) }
 
 // Interrupt ends the step: it was interrupted. It ends as one that
@@ -228,10 +242,12 @@ func (s *Step) end(ok, output bool) {
 	r.mu.Lock()
 	if s.ended {
 		r.mu.Unlock()
+		<-s.over
 		return
 	}
 	s.ended = true
 	r.mu.Unlock()
+	defer close(s.over)
 	if !r.o.Terminal {
 		return
 	}
@@ -241,10 +257,10 @@ func (s *Step) end(ok, output bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var above []string
-	if s.partial != "" {
-		s.output = append(s.output, s.partial)
+	if partial := clean(s.partial); partial != "" {
+		s.output = append(s.output, partial)
 		if r.o.Window == 0 {
-			above = append(above, s.partial)
+			above = append(above, partial)
 		}
 	}
 	if output && r.o.Window > 0 {
@@ -254,7 +270,7 @@ func (s *Step) end(ok, output bool) {
 	above = append(above, r.render(s.line(ok), width))
 	if !ok {
 		for _, it := range s.items {
-			above = append(above, r.render(it.line(s, true), width))
+			above = append(above, r.render(it.line(s, true, width), math.MaxInt))
 		}
 	}
 	r.step = nil
@@ -262,7 +278,7 @@ func (s *Step) end(ok, output bool) {
 	io.WriteString(r.out, showCursor)
 }
 
-// Item is one of the things a step waits for.
+// Item is one of what a step waits for.
 type Item struct {
 	s     *Step
 	name  string
@@ -278,34 +294,37 @@ const (
 	failed
 )
 
-// Item adds a thing the step waits for.
+// Item adds an item the step waits for. Its name and its states are
+// shown as clean has them.
 func (s *Step) Item(name string) *Item {
 	s.r.mu.Lock()
 	defer s.r.mu.Unlock()
-	it := &Item{s: s, name: name}
+	it := &Item{s: s, name: clean(name)}
 	s.items = append(s.items, it)
 	return it
 }
 
-// State says where the thing is now. The same text again reports
+// State says where the item is now. The same text again reports
 // nothing.
 func (it *Item) State(format string, args ...any) { it.set(waiting, fmt.Sprintf(format, args...)) }
 
-// Done says that the thing is there, as text says.
+// Done says that the item is there, as text says.
 func (it *Item) Done(format string, args ...any) { it.set(done, fmt.Sprintf(format, args...)) }
 
-// Fail says that the thing failed, as text says.
+// Fail says that the item failed, as text says.
 func (it *Item) Fail(format string, args ...any) { it.set(failed, fmt.Sprintf(format, args...)) }
 
 func (it *Item) set(end itemEnd, text string) {
+	text = clean(text)
 	r := it.s.r
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if it.s.ended || it.end == end && it.state == text {
+	if it.s.ended || r.closed {
 		return
 	}
+	same := it.state == text
 	it.end, it.state = end, text
-	if !r.o.Terminal {
+	if !r.o.Terminal && !same {
 		fmt.Fprintf(r.out, "  %s: %s\n", it.name, text)
 	}
 }
