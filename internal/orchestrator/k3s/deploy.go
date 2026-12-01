@@ -42,6 +42,8 @@ const (
 	rolloutTimeout = 5 * time.Minute
 	// certificateTimeout bounds waiting for an app's certificates.
 	certificateTimeout = 2 * time.Minute
+	// stoppingRead bounds a removal's read of the pods that still stop.
+	stoppingRead = 5 * time.Second
 	// chartFailures is how many failed pods of a chart's install job
 	// fail the install.
 	chartFailures = 3
@@ -294,9 +296,9 @@ func (a *api) serveDefaultHosts(ctx context.Context, app string, asking []asker,
 // applied, for rolloutTimeout or until ctx's deadline, and then fails
 // with the namespace's pods and last events. If ctx ends otherwise, it
 // fails with ctx's cause. The items of that wait are the chart, as
-// chart, and each Deployment, StatefulSet and DaemonSet: one named as a
-// container of app by that name, any other by its kind and name, as
-// deployment/web.
+// chart, and each Deployment, StatefulSet and DaemonSet: a Deployment
+// whose pods carry containerLabel with its name by that name, as a
+// container's does, any other by its kind and name, as deployment/web.
 func (b *Backend) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -435,7 +437,7 @@ func (a *api) apply(ctx context.Context, app model.App, cluster, own []*unstruct
 		}
 	}
 	if app.Chart == "" {
-		if err := a.deleteCharts(ctx, app.Name); err != nil {
+		if err := a.deleteCharts(ctx, app.Name, func() {}); err != nil {
 			return fmt.Errorf("removing %s's chart: %w", app.Name, err)
 		}
 	}
@@ -516,8 +518,9 @@ func (a *api) waitUninstalled(ctx context.Context, app string) error {
 }
 
 // deleteCharts deletes the HelmCharts of the app called app, and
-// returns once they are gone.
-func (a *api) deleteCharts(ctx context.Context, app string) error {
+// returns once they are gone. It calls uninstalling once it has deleted
+// one.
+func (a *api) deleteCharts(ctx context.Context, app string, uninstalling func()) error {
 	charts := a.dynamic.Resource(helmCharts).Namespace(chartNamespace)
 	selector := metav1.ListOptions{LabelSelector: appLabel + "=" + app}
 	deleted := false
@@ -535,6 +538,7 @@ func (a *api) deleteCharts(ctx context.Context, app string) error {
 			}
 		}
 		deleted = true
+		uninstalling()
 		return false, nil
 	})
 	if errors.Is(err, errNotInTime) {
@@ -637,6 +641,9 @@ func running(ready, want int32) string {
 // poll of its rollout reads it.
 type workload struct {
 	kind, name string
+	// container says that a Deployment's pods carry containerLabel
+	// with its name.
+	container bool
 	// waiting and err are what the function of its kind says of its
 	// rollout.
 	waiting string
@@ -670,7 +677,7 @@ func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, 
 	}
 	var all []workload
 	for _, d := range deployments.Items {
-		w := workload{kind: deploymentKind, name: d.Name, want: 1, replicas: func(pods []corev1.Pod, sets []appsv1.ReplicaSet) replicas {
+		w := workload{kind: deploymentKind, name: d.Name, container: d.Spec.Template.Labels[containerLabel] == d.Name, want: 1, replicas: func(pods []corev1.Pod, sets []appsv1.ReplicaSet) replicas {
 			return deploymentReplicas(d, sets, pods)
 		}}
 		if d.Spec.Replicas != nil {
@@ -757,7 +764,7 @@ func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) (
 			continue
 		}
 		n := item{name: w.kind + "/" + w.name}
-		if w.kind == deploymentKind && slices.ContainsFunc(app.Containers, func(c model.Container) bool { return c.Name == w.name }) {
+		if w.container {
 			n.name = w.name
 		}
 		if unsettled(w) {
@@ -1381,7 +1388,10 @@ func (a *api) namespace(ctx context.Context, app string) (string, error) {
 // once they are gone its namespace, with everything in it. It returns
 // once the namespace is gone. Each of the two has rolloutTimeout, or
 // until ctx's deadline. If ctx ends otherwise, it fails with ctx's
-// cause.
+// cause. Its items are the chart, as chart, while it is uninstalled,
+// and, once the namespace is being deleted, what stoppingItems makes of
+// its pods at each poll. A read of the pods that fails, or takes longer
+// than stoppingRead, tells those of the read before.
 func (b *Backend) Remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -1399,25 +1409,100 @@ func (b *Backend) remove(ctx context.Context, app string, tell func(orchestrator
 		return err
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Removing})
-	if err := a.deleteCharts(ctx, app); err != nil {
+	told := items{tell: tell, step: orchestrator.Removing}
+	charted := false
+	err = a.deleteCharts(ctx, app, func() {
+		charted = true
+		told.are(item{name: "chart", state: "uninstalling"})
+	})
+	if err != nil {
+		told.fail()
 		return fmt.Errorf("removing %s's chart: %w", app, err)
+	}
+	if charted {
+		told.are(item{name: "chart", state: "uninstalled", done: true})
 	}
 	namespaces := a.client.CoreV1().Namespaces()
 	if err := namespaces.Delete(ctx, ns, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("removing %s: %w", app, err)
 	}
+	var stopping []item
 	err = poll(ctx, rolloutTimeout, time.Second, func(ctx context.Context) (bool, error) {
 		_, err := namespaces.Get(ctx, ns, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
-		return false, err
+		if err != nil {
+			return false, err
+		}
+		bounded, cancel := context.WithTimeout(ctx, stoppingRead)
+		defer cancel()
+		if pods, err := a.client.CoreV1().Pods(ns).List(bounded, metav1.ListOptions{}); err == nil {
+			stopping = stoppingItems(pods.Items)
+		}
+		told.are(stopping...)
+		return false, nil
 	})
+	if err != nil {
+		told.fail()
+	}
 	if errors.Is(err, errNotInTime) {
 		return fmt.Errorf("removing %s: it is still there", app)
 	}
 	if err != nil {
 		return fmt.Errorf("removing %s: %w", app, err)
 	}
+	told.are()
 	return nil
+}
+
+// stoppingItems are the pods of a namespace that is being deleted, as
+// items: each with how many pods of what controls it are left, in the
+// order of its first one. A pod that has ended and isn't being deleted
+// counts as nothing.
+func stoppingItems(pods []corev1.Pod) []item {
+	var names []string
+	left := map[string]int{}
+	for _, p := range pods {
+		if p.DeletionTimestamp == nil && (p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed) {
+			continue
+		}
+		name := stoppingItem(p)
+		if left[name] == 0 {
+			names = append(names, name)
+		}
+		left[name]++
+	}
+	var now []item
+	for _, name := range names {
+		state := fmt.Sprintf("%d replicas stopping", left[name])
+		if left[name] == 1 {
+			state = "1 replica stopping"
+		}
+		now = append(now, item{name: name, state: state})
+	}
+	return now
+}
+
+// stoppingItem names the item of the pod p. A pod of a Deployment is
+// named as rolloutItems names the Deployment, by its name if the pod
+// carries containerLabel with it. A pod of anything else that controls
+// it is named by that one's kind and name, as statefulset/db, and any
+// other by its own, as pod/once.
+func stoppingItem(p corev1.Pod) string {
+	for _, o := range p.OwnerReferences {
+		if o.Controller == nil || !*o.Controller {
+			continue
+		}
+		hash := p.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+		of, deployed := strings.CutSuffix(o.Name, "-"+hash)
+		switch {
+		case o.Kind != "ReplicaSet" || hash == "" || !deployed || of == "":
+			return strings.ToLower(o.Kind) + "/" + o.Name
+		case p.Labels[containerLabel] == of:
+			return of
+		}
+		return deploymentKind + "/" + of
+	}
+	return "pod/" + p.Name
 }

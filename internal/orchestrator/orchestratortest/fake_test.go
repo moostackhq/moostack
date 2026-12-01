@@ -300,6 +300,22 @@ func TestAStepAndASlowWriterDontHoldTheFake(t *testing.T) {
 		t.Errorf("Certificate: %v, after %d tellings, want its step told", err, told)
 	}
 
+	removed := &orchestratortest.Fake{}
+	if err := removed.Deploy(ctx, model.App{Name: "shop", Containers: []model.Container{{Name: "web"}}}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	during = nil
+	err = removed.Remove(ctx, "shop", func(p orchestrator.Progress) {
+		apps, err := removed.Apps(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+		during = append(during, len(apps))
+	})
+	if err != nil || !slices.Equal(during, []int{1, 1, 0}) {
+		t.Errorf("Remove: %v, with %v apps at its step and the two tellings of web, want the app until web is told as removed", err, during)
+	}
+
 	var wrote string
 	err = f.Logs(ctx, "shop", orchestrator.LogOptions{}, writerFunc(func(p []byte) (int, error) {
 		if _, err := f.Running(ctx); err != nil {
@@ -1166,5 +1182,66 @@ func TestTheFakeTellsEachContainerAndAChartAsWaitedForAndThenAsDoneOrAsFailedIfI
 		if apps, _ := f.Apps(context.Background()); len(apps) != 1 {
 			t.Errorf("after %s the cluster has %d apps, want the one applied", name, len(apps))
 		}
+	}
+}
+
+func TestTheFakeTellsEachContainerAndAChartOfARemovalAsStoppingAndThenAsRemovedOrAsFailedIfItsContextEnded(t *testing.T) {
+	const removing = orchestrator.Removing
+	app := model.App{Name: "shop", Chart: "chart", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}
+	waited := []orchestrator.Progress{
+		{Step: removing},
+		{Step: removing, Item: "chart", State: "uninstalling"},
+		{Step: removing, Item: "web", State: "2 replicas stopping"},
+		{Step: removing, Item: "worker", State: "1 replica stopping"},
+	}
+	interrupted := errors.New("interrupted")
+	for name, c := range map[string]struct {
+		// interrupt is the telling the context ends at, from 1, or 0.
+		interrupt int
+		want      []orchestrator.Progress
+	}{
+		"a removal that succeeds": {want: append(slices.Clone(waited),
+			orchestrator.Progress{Step: removing, Item: "chart", State: "uninstalled", Outcome: orchestrator.Done},
+			orchestrator.Progress{Step: removing, Item: "web", State: "removed", Outcome: orchestrator.Done},
+			orchestrator.Progress{Step: removing, Item: "worker", State: "removed", Outcome: orchestrator.Done})},
+		"a removal interrupted as its step is told": {interrupt: 1, want: append(slices.Clone(waited),
+			orchestrator.Progress{Step: removing, Item: "chart", State: "uninstalling", Outcome: orchestrator.Failed},
+			orchestrator.Progress{Step: removing, Item: "web", State: "2 replicas stopping", Outcome: orchestrator.Failed},
+			orchestrator.Progress{Step: removing, Item: "worker", State: "1 replica stopping", Outcome: orchestrator.Failed})},
+		"a removal interrupted as its last item is told as stopping": {interrupt: 4, want: append(slices.Clone(waited),
+			orchestrator.Progress{Step: removing, Item: "chart", State: "uninstalling", Outcome: orchestrator.Failed},
+			orchestrator.Progress{Step: removing, Item: "web", State: "2 replicas stopping", Outcome: orchestrator.Failed},
+			orchestrator.Progress{Step: removing, Item: "worker", State: "1 replica stopping", Outcome: orchestrator.Failed})},
+		"a removal interrupted as an item is told as removed": {interrupt: 5, want: append(slices.Clone(waited),
+			orchestrator.Progress{Step: removing, Item: "chart", State: "uninstalled", Outcome: orchestrator.Done},
+			orchestrator.Progress{Step: removing, Item: "web", State: "removed", Outcome: orchestrator.Done},
+			orchestrator.Progress{Step: removing, Item: "worker", State: "removed", Outcome: orchestrator.Done})},
+	} {
+		f := &orchestratortest.Fake{}
+		if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		var told []orchestrator.Progress
+		err := f.Remove(ctx, "shop", func(p orchestrator.Progress) {
+			told = append(told, p)
+			if len(told) == c.interrupt {
+				cancel(interrupted)
+			}
+		})
+		cancel(nil)
+		fails := c.interrupt > 0 && c.interrupt < 5
+		if fails != errors.Is(err, interrupted) || fails == (err == nil) || !slices.Equal(told, c.want) {
+			t.Errorf("%s returned %v and told\n%+v, want\n%+v", name, err, told, c.want)
+		}
+		if apps, _ := f.Apps(context.Background()); (len(apps) == 1) != fails {
+			t.Errorf("after %s the cluster has %d apps, want the app kept only by a removal that fails", name, len(apps))
+		}
+	}
+
+	f := &orchestratortest.Fake{}
+	var told []orchestrator.Progress
+	if err := f.Remove(context.Background(), "shop", func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoApp) || len(told) != 0 {
+		t.Errorf("Remove of an app the fake doesn't have: %v, after it told %+v; want ErrNoApp and nothing told", err, told)
 	}
 }

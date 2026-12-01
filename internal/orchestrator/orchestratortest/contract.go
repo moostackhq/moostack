@@ -346,6 +346,61 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
+	t.Run("a removal tells each container as an item of its step, which ends as done or as failed, and as failed only last and only by a removal that fails", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		// told removes an app, ending ctx at the first item told if
+		// interrupt, and returns each item's outcomes in order.
+		told := func(interrupt bool) (map[string][]orchestrator.Outcome, error) {
+			name := unique("stops")
+			deploy(t, o, shop(name))
+			ctx, cancel := context.WithCancel(within(t))
+			defer cancel()
+			items := map[string][]orchestrator.Outcome{}
+			started := false
+			err := o.Remove(ctx, name, func(p orchestrator.Progress) {
+				if p.Item == "" {
+					started = started || p.State == ""
+					return
+				}
+				if p.State == "" || p.Step != orchestrator.Removing || !started {
+					t.Errorf("Remove told %+v, want an item with a state, of Removing, after the step", p)
+				}
+				items[p.Item] = append(items[p.Item], p.Outcome)
+				if interrupt {
+					cancel()
+				}
+			})
+			if _, there := state(t, o, name); there != (err != nil) && !interrupt {
+				t.Errorf("Remove returned %v, with the app there: %t", err, there)
+			}
+			return items, err
+		}
+		items, err := told(false)
+		if err != nil {
+			t.Fatalf("Remove: %v", err)
+		}
+		for _, container := range []string{"web", "worker"} {
+			if len(items[container]) == 0 {
+				t.Errorf("Remove told the items %v, want the container %s among them", items, container)
+			}
+		}
+		for item, outcomes := range items {
+			if slices.Contains(outcomes, orchestrator.Failed) || outcomes[len(outcomes)-1] != orchestrator.Done {
+				t.Errorf("a removal that succeeded told %s as %v, want it done last and never failed", item, outcomes)
+			}
+		}
+		items, err = told(true)
+		for item, outcomes := range items {
+			last := outcomes[len(outcomes)-1]
+			if last == orchestrator.Waiting {
+				t.Errorf("a removal that returned %v left %s waited for: %v", err, item, outcomes)
+			}
+			if failed := slices.Index(outcomes, orchestrator.Failed); failed >= 0 && (err == nil || failed != len(outcomes)-1) {
+				t.Errorf("a removal that returned %v told %s as %v, want it failed only last, and only by a removal that fails", err, item, outcomes)
+			}
+		}
+	})
+
 	t.Run("a call on an ended context fails, and a deploy and a removal change nothing", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name, there := unique("ended"), unique("there")
@@ -798,8 +853,9 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		name := unique("absent")
 		absent := func(when string) {
 			t.Helper()
-			if err := o.Remove(within(t), name, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
-				t.Errorf("Remove of an app %s: %v, want ErrNoApp", when, err)
+			var removal []orchestrator.Progress
+			if err := o.Remove(within(t), name, func(p orchestrator.Progress) { removal = append(removal, p) }); !errors.Is(err, orchestrator.ErrNoApp) || len(removal) != 0 {
+				t.Errorf("Remove of an app %s: %v, after it told %+v; want ErrNoApp and nothing told", when, err, removal)
 			}
 			if err := o.Logs(within(t), name, orchestrator.LogOptions{Tail: 10}, &bytes.Buffer{}); !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Errorf("Logs of an app %s: %v, want ErrNoApp", when, err)

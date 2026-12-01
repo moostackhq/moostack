@@ -14,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -1051,4 +1053,444 @@ func TestAPollOfTheCertificatesOf50HostsReadsTheClusterAsOftenAsOfOne(t *testing
 	if fifty, polls := reads(50); polls < 3 || fifty < 3*polls || fifty > 3*polls+3 {
 		t.Errorf("a wait for 50 hosts read the app's namespace %d times in %d polls, want 3 times a poll in 3 polls or more", fifty, polls)
 	}
+}
+
+// removing starts a removal of the app that has d, and returns what it
+// tells of its items and where its error goes.
+func removing(t *testing.T, b *k3s.Backend, app string, d time.Duration) (*items, <-chan error) {
+	t.Helper()
+	r := &items{step: orchestrator.Removing}
+	done := make(chan error, 1)
+	go func() { done <- b.Remove(within(t, d), app, r.tell) }()
+	return r, done
+}
+
+// lingering makes each pod of namespace stay, though deleted, until
+// the test ends or release is called with a selector of its labels.
+func lingering(t *testing.T, namespace string) (release func(selector string)) {
+	t.Helper()
+	pods := admin.CoreV1().Pods(namespace)
+	patch := func(selector, finalizers string) error {
+		list, err := pods.List(context.Background(), metav1.ListOptions{LabelSelector: selector})
+		if err != nil {
+			return err
+		}
+		for _, p := range list.Items {
+			body := []byte(`{"metadata":{"finalizers":` + finalizers + `}}`)
+			if _, err := pods.Patch(context.Background(), p.Name, types.MergePatchType, body, metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := patch("", `["example.test/stopping"]`); err != nil {
+		t.Fatal(err)
+	}
+	release = func(selector string) {
+		if err := patch(selector, "null"); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { patch("", "null") })
+	return release
+}
+
+// endsRemoved fails the test unless a removal told each of names last
+// as removed, none of them as failed, and nothing before its step.
+func endsRemoved(t *testing.T, r *items, names ...string) {
+	t.Helper()
+	all := r.all()
+	for _, name := range names {
+		last := ""
+		for _, line := range all {
+			if strings.HasPrefix(line, name+": ") {
+				last = line
+			}
+		}
+		if last != name+": removed (done)" {
+			t.Errorf("the removal told %q, want %s last as removed", all, name)
+		}
+	}
+	if slices.ContainsFunc(all, func(line string) bool { return strings.HasSuffix(line, "(failed)") }) || len(r.early) > 0 {
+		t.Errorf("the removal told %q, and %q before its step, want no item failed and none early", all, r.early)
+	}
+}
+
+func TestARemovalTellsEachContainerWithItsReplicasThatStopAndAsRemovedOnceNoneIsLeft(t *testing.T) {
+	name := unique("stopping")
+	b := deployer(t)
+	deploy(t, b, shop(name))
+	release := lingering(t, name)
+	r, done := removing(t, b, name, time.Minute)
+	r.next(t, "web: 2 replicas stopping", "worker: 1 replica stopping")
+	release("moostack.dev/container=worker")
+	r.next(t, "worker: removed (done)")
+	blocked(t, done, 2*time.Second, "with the replicas of web still stopping")
+	pods, err := admin.CoreV1().Pods(name).List(context.Background(), metav1.ListOptions{LabelSelector: "moostack.dev/container=web"})
+	if err != nil || len(pods.Items) != 2 {
+		t.Fatalf("web has %d pods, %v, want its two", len(pods.Items), err)
+	}
+	if _, err := admin.CoreV1().Pods(name).Patch(context.Background(), pods.Items[0].Name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r.next(t, "web: 1 replica stopping")
+	release("")
+	r.next(t, "web: removed (done)")
+	if err := returned(t, done); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	absent(t, name)
+	endsRemoved(t, r, "web", "worker")
+}
+
+func TestARemovalTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAPodOfItsOwnByItsName(t *testing.T) {
+	name := unique("ownstopping")
+	b := deployer(t)
+	deploy(t, b, manifestsOf(t, name, deployment, statefulSet, daemonSet, "apiVersion: v1\nkind: Pod\nmetadata: {name: once}\nspec: {containers: [{name: once, image: example.test/once}]}"))
+	release := lingering(t, name)
+	r, done := removing(t, b, name, time.Minute)
+	r.next(t, "deployment/web: 2 replicas stopping", "statefulset/db: 2 replicas stopping", "daemonset/agent: 1 replica stopping", "pod/once: 1 replica stopping")
+	release("")
+	r.next(t, "deployment/web: removed (done)", "statefulset/db: removed (done)", "daemonset/agent: removed (done)", "pod/once: removed (done)")
+	if err := returned(t, done); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	endsRemoved(t, r, "deployment/web", "statefulset/db", "daemonset/agent", "pod/once")
+}
+
+func TestARemovalInterruptedTellsEachItemStillStoppingAsFailedAndRunAgainTellsThemUntilTheyAreRemoved(t *testing.T) {
+	name := unique("cutstopping")
+	b := deployer(t)
+	deploy(t, b, shop(name))
+	release := lingering(t, name)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cause := errors.New("interrupted")
+	r := &items{step: orchestrator.Removing}
+	done := make(chan error, 1)
+	go func() { done <- b.Remove(ctx, name, r.tell) }()
+	r.next(t, "web: 2 replicas stopping", "worker: 1 replica stopping")
+	cancel(cause)
+	if err := returned(t, done); err == nil || err.Error() != cause.Error() {
+		t.Errorf("Remove: %v, want the context's cause alone", err)
+	}
+	if all := r.all(); !slices.Equal(all[len(all)-2:], []string{"web: 2 replicas stopping (failed)", "worker: 1 replica stopping (failed)"}) {
+		t.Errorf("the interrupted removal told %q, want each container failed last, in its state", all)
+	}
+
+	r, again := removing(t, b, name, time.Minute)
+	r.next(t, "web: 2 replicas stopping", "worker: 1 replica stopping")
+	blocked(t, again, 2*time.Second, "with the replicas still stopping")
+	release("")
+	r.next(t, "web: removed (done)", "worker: removed (done)")
+	if err := returned(t, again); err != nil {
+		t.Fatalf("Remove again: %v", err)
+	}
+	absent(t, name)
+	endsRemoved(t, r, "web", "worker")
+}
+
+func TestARemovalWhoseReadsOfThePodsFailStillReturnsOnceTheAppIsGoneAndTellsNothingOfAReadThatFailed(t *testing.T) {
+	name := unique("unreadstopping")
+	deploy(t, deployer(t), shop(name))
+	release := lingering(t, name)
+	var failing atomic.Bool
+	b, reads := unanswered(t, name, "pods", &failing)
+	r, done := removing(t, b, name, time.Minute)
+	r.next(t, "web: 2 replicas stopping", "worker: 1 replica stopping")
+	failing.Store(true)
+	before := reads.Load()
+	release("moostack.dev/container=worker")
+	for deadline := time.Now().Add(30 * time.Second); reads.Load() < before+3; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("after 30 seconds the removal read the pods %d times more, want 3", reads.Load()-before)
+		}
+	}
+	blocked(t, done, time.Second, "with the replicas of web still stopping")
+	if all := r.all(); !slices.Equal(all, []string{"web: 2 replicas stopping", "worker: 1 replica stopping"}) {
+		t.Errorf("with its reads of the pods failing the removal told %q, want nothing more than before", all)
+	}
+	failing.Store(false)
+	r.next(t, "worker: removed (done)")
+	failing.Store(true)
+	release("")
+	if err := returned(t, done); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	absent(t, name)
+	endsRemoved(t, r, "web", "worker")
+}
+
+func TestAPollOfARemovalReadsThePodsOnceForAnAppOf50ContainersAsForOne(t *testing.T) {
+	// reads removes an app of count containers whose replicas stay, in
+	// 15 seconds, and counts the requests of each poll that told the
+	// first container, but for the first and the last.
+	reads := func(count int) (requests, polls int) {
+		name := unique("fiftystopping")
+		app := model.App{Name: name}
+		for i := range count {
+			app.Containers = append(app.Containers, model.Container{Name: fmt.Sprintf("c%02d", i), Image: "example.test/web:1", Replicas: 1})
+		}
+		deploy(t, deployer(t), app)
+		release := lingering(t, name)
+		defer release("")
+		var made atomic.Int32
+		config := rest.CopyConfig(adminConfig)
+		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripper(func(r *http.Request) (*http.Response, error) {
+				made.Add(1)
+				return rt.RoundTrip(r)
+			})
+		})
+		b, err := k3s.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var at []int32
+		err = b.Remove(within(t, 15*time.Second), name, func(p orchestrator.Progress) {
+			if p.Item == "c00" && p.Outcome == orchestrator.Waiting {
+				at = append(at, made.Load())
+			}
+		})
+		if err == nil || len(at) < 3 {
+			t.Fatalf("Remove of %d containers whose replicas stay: %v, after %d polls; want it to give up after 3 or more", count, err, len(at))
+		}
+		return int(at[len(at)-1] - at[0]), len(at) - 1
+	}
+	for _, count := range []int{1, 50} {
+		if requests, polls := reads(count); requests != 2*polls {
+			t.Errorf("a removal of %d containers made %d requests in %d polls, want 2 a poll: one of the namespace and one of its pods", count, requests, polls)
+		}
+	}
+}
+
+func TestARemovalThatIsntDoneInTimeTellsEachItemStillStoppingAsFailed(t *testing.T) {
+	name := unique("neverstops")
+	b := deployer(t)
+	deploy(t, b, shop(name))
+	release := lingering(t, name)
+	r, done := removing(t, b, name, 15*time.Second)
+	r.next(t, "web: 2 replicas stopping", "worker: 1 replica stopping")
+	release("moostack.dev/container=worker")
+	r.next(t, "worker: removed (done)")
+	if err := returned(t, done); err == nil {
+		t.Fatal("a removal whose replicas never stop succeeded")
+	}
+	all := r.all()
+	if last := all[len(all)-1]; last != "web: 2 replicas stopping (failed)" || slices.Contains(all, "worker: removed (failed)") || slices.Contains(all, "worker: 1 replica stopping (failed)") {
+		t.Errorf("the removal that failed told %q, want web alone failed, last, in its state", all)
+	}
+}
+
+// charted deploys an app of a chart, called name, with helm standing
+// in until the deploy has returned.
+func charted(t *testing.T, b *k3s.Backend, name string) {
+	t.Helper()
+	cleared(t, name)
+	stop := helm(t, name, corev1.PodSucceeded)
+	if err := b.Deploy(within(t, 2*time.Minute), chartOf(t, name, "one"), func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	stop()
+}
+
+// chartedWithDeployment is charted, and gives the app's namespace the
+// Deployment web of two replicas, which stay once deleted until release
+// is called.
+func chartedWithDeployment(t *testing.T, b *k3s.Backend, name string) (release func(selector string)) {
+	t.Helper()
+	charted(t, b, name)
+	two := int32(2)
+	workload := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &two,
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/web"}}},
+			},
+		},
+	}
+	if _, err := admin.AppsV1().Deployments(name).Create(context.Background(), workload, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		pods, err := admin.CoreV1().Pods(name).List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pods.Items) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after 30 seconds the Deployment has %d pods, want 2", len(pods.Items))
+		}
+	}
+	return lingering(t, name)
+}
+
+// cutAtDeletion is a backend whose deletion of the namespace called
+// name fails.
+func cutAtDeletion(t *testing.T, name string) *k3s.Backend {
+	t.Helper()
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/"+name {
+				return nil, errors.New("the connection is lost")
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestARemovalOfAChartTellsItAsUninstallingAndThenAsUninstalledOrAsFailedIfItIsNeverUninstalled(t *testing.T) {
+	name := unique("uncharted")
+	b := deployer(t)
+	charted(t, b, name)
+	r, done := removing(t, b, name, time.Minute)
+	r.next(t, "chart: uninstalling")
+	blocked(t, done, 2*time.Second, "with the chart's uninstall not ended")
+	helm(t, name, corev1.PodSucceeded)
+	r.next(t, "chart: uninstalled (done)")
+	if err := returned(t, done); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)"}; !slices.Equal(got, want) {
+		t.Errorf("the removal told %q, want %q", got, want)
+	}
+
+	slow := unique("keptchart")
+	charted(t, b, slow)
+	r, done = removing(t, b, slow, 4*time.Second)
+	if err := returned(t, done); err == nil {
+		t.Fatal("a removal whose chart is never uninstalled succeeded")
+	}
+	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalling (failed)"}; !slices.Equal(got, want) {
+		t.Errorf("the removal whose chart is never uninstalled told %q, want %q", got, want)
+	}
+}
+
+func TestARemovalOfAChartTellsTheChartAloneWhileItIsUninstalledAndThenTheReplicasLeft(t *testing.T) {
+	name := unique("chartbeside")
+	b := deployer(t)
+	release := chartedWithDeployment(t, b, name)
+	r, done := removing(t, b, name, time.Minute)
+	r.next(t, "chart: uninstalling")
+	blocked(t, done, 3*time.Second, "with the chart's uninstall not ended")
+	if got, want := r.all(), []string{"chart: uninstalling"}; !slices.Equal(got, want) {
+		t.Errorf("with its chart not uninstalled the removal told %q, want %q", got, want)
+	}
+	helm(t, name, corev1.PodSucceeded)
+	r.next(t, "chart: uninstalled (done)", "deployment/web: 2 replicas stopping")
+	blocked(t, done, 2*time.Second, "with the replicas still stopping")
+	release("")
+	r.next(t, "deployment/web: removed (done)")
+	if err := returned(t, done); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)", "deployment/web: 2 replicas stopping", "deployment/web: removed (done)"}; !slices.Equal(got, want) {
+		t.Errorf("the removal told %q, want %q", got, want)
+	}
+}
+
+func TestARemovalThatFailsOnceItsChartIsUninstalledFailsWhatStillStopsAndNotTheChart(t *testing.T) {
+	// The deletion of the namespace fails.
+	name := unique("chartthenstuck")
+	b := deployer(t)
+	charted(t, b, name)
+	helm(t, name, corev1.PodSucceeded)
+	r, done := removing(t, cutAtDeletion(t, name), name, time.Minute)
+	if err := returned(t, done); err == nil || len(charts(t, name)) != 0 {
+		t.Fatalf("the removal whose deletion of the namespace fails returned %v, with the HelmCharts %q left; want it to fail once the chart is gone", err, charts(t, name))
+	}
+	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)"}; !slices.Equal(got, want) {
+		t.Errorf("the removal that failed once its chart was uninstalled told %q, want %q", got, want)
+	}
+
+	// The replicas left don't stop in time.
+	stuck := unique("chartcut")
+	chartedWithDeployment(t, b, stuck)
+	helm(t, stuck, corev1.PodSucceeded)
+	r, done = removing(t, b, stuck, 20*time.Second)
+	r.next(t, "deployment/web: 2 replicas stopping")
+	if err := returned(t, done); err == nil {
+		t.Fatal("a removal whose replicas never stop succeeded")
+	}
+	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)", "deployment/web: 2 replicas stopping", "deployment/web: 2 replicas stopping (failed)"}; !slices.Equal(got, want) {
+		t.Errorf("the removal whose replicas never stop told %q, want %q", got, want)
+	}
+}
+
+func TestADeployAndARemovalNameADeploymentOfTheAppsOwnWhosePodsCarryTheContainersLabelAlike(t *testing.T) {
+	const labelled = `apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web, moostack.dev/container: web}}
+    spec: {containers: [{name: web, image: example.test/web}]}`
+	// A Deployment whose pods carry the label with another's name.
+	const other = `apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-admin}
+spec:
+  selector: {matchLabels: {app: web-admin}}
+  template:
+    metadata: {labels: {app: web-admin, moostack.dev/container: web}}
+    spec: {containers: [{name: web, image: example.test/web}]}`
+	name := unique("labelled")
+	b := deployer(t)
+	w, deployed := watched(t, b, manifestsOf(t, name, labelled, other), time.Minute)
+	w.next(t, "web: 0 of 2 running: starting", "deployment/web-admin: 0 of 1 running: starting")
+	kubelet(t, name)
+	if err := returned(t, deployed); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	release := lingering(t, name)
+	r, done := removing(t, b, name, time.Minute)
+	r.next(t, "web: 2 replicas stopping", "deployment/web-admin: 1 replica stopping")
+	release("")
+	if err := returned(t, done); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	for _, line := range slices.Concat(w.all(), r.all()) {
+		if !strings.HasPrefix(line, "web: ") && !strings.HasPrefix(line, "deployment/web-admin: ") {
+			t.Errorf("the deploy and the removal told %q, want the Deployments as web and as deployment/web-admin alone", line)
+		}
+	}
+}
+
+func TestARemovalWhoseReadOfThePodsHangsReturnsWithinSecondsOfTheAppBeingGone(t *testing.T) {
+	name := unique("hungstopping")
+	deploy(t, deployer(t), shop(name))
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+name+"/pods") {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if err := b.Remove(within(t, 2*time.Minute), name, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if took := time.Since(started); took > 40*time.Second {
+		t.Errorf("the removal took %s with its reads of the pods hanging, want each to give up after 5 seconds", took)
+	}
+	absent(t, name)
 }

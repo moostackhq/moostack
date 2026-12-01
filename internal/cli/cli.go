@@ -348,13 +348,13 @@ func newReport(env Env) *tui.Report {
 }
 
 // telling starts a step of r for each step a backend tells, under the
-// label label gives it, and ends the step before it as done. An item it
-// tells is an item of the running step, and a state without an item
-// the step's state. end ends the last step: as failed if err isn't nil.
+// label label gives it, and ends the step before it as done. What else
+// it tells is shown on the running step, as tellingOn shows it. end
+// ends the last step: as failed if err isn't nil.
 func telling(r *tui.Report, label func(orchestrator.Step) string) (tell func(orchestrator.Progress), end func(err error)) {
 	var mu sync.Mutex
 	var running *tui.Step
-	var items map[string]*tui.Item
+	var on func(orchestrator.Progress)
 	tell = func(p orchestrator.Progress) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -363,24 +363,10 @@ func telling(r *tui.Report, label func(orchestrator.Step) string) (tell func(orc
 			if running != nil {
 				running.Done()
 			}
-			running, items = r.Step(label(p.Step)), map[string]*tui.Item{}
-		case running == nil:
-		case p.Item == "":
-			running.State("%s", p.State)
-		default:
-			item := items[p.Item]
-			if item == nil {
-				item = running.Item(p.Item)
-				items[p.Item] = item
-			}
-			switch p.Outcome {
-			case orchestrator.Done:
-				item.Done("%s", p.State)
-			case orchestrator.Failed:
-				item.Fail("%s", p.State)
-			default:
-				item.State("%s", p.State)
-			}
+			running = r.Step(label(p.Step))
+			on = tellingOn(running)
+		case running != nil:
+			on(p)
 		}
 	}
 	end = func(err error) {
@@ -396,4 +382,35 @@ func telling(r *tui.Report, label func(orchestrator.Step) string) (tell func(orc
 		running = nil
 	}
 	return tell, end
+}
+
+// tellingOn shows on step what a backend tells of it: an item as an
+// item of the step by its outcome, and a state without an item as the
+// step's state.
+func tellingOn(step *tui.Step) func(orchestrator.Progress) {
+	var mu sync.Mutex
+	items := map[string]*tui.Item{}
+	return func(p orchestrator.Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case p.Item == "" && p.State == "":
+		case p.Item == "":
+			step.State("%s", p.State)
+		default:
+			item := items[p.Item]
+			if item == nil {
+				item = step.Item(p.Item)
+				items[p.Item] = item
+			}
+			switch p.Outcome {
+			case orchestrator.Done:
+				item.Done("%s", p.State)
+			case orchestrator.Failed:
+				item.Fail("%s", p.State)
+			default:
+				item.State("%s", p.State)
+			}
+		}
+	}
 }

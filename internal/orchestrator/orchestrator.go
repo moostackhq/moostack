@@ -45,8 +45,11 @@ type Orchestrator interface {
 	// *NoCertificateError once it gives up on the hosts that have none.
 	// ErrNoApp, with no step told, if there is no such app.
 	Certificate(ctx context.Context, app string, hosts []string, tell func(Progress)) error
-	// Remove removes the app, and tells Removing. ErrNoApp if there is
-	// none.
+	// Remove removes the app, and tells Removing, and each item of the
+	// app that has replicas under the name Deploy tells it by, with how
+	// many of them are still stopping, done as removed, and whatever
+	// else it waits for under a name of the backend's. ErrNoApp, with
+	// no step told, if there is none.
 	Remove(ctx context.Context, app string, tell func(Progress)) error
 	// Logs writes the last lines of each container of the app's
 	// replicas to w, each line after its replica and container.

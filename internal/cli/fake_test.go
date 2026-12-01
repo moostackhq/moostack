@@ -172,8 +172,8 @@ type fakeOrchestrator struct {
 	// onDeploy, if set, runs at each call of Deploy, whose result is its
 	// error if it returns one.
 	onDeploy func(ctx context.Context) error
-	// onItem, if set, runs each time the fake tells an item of a
-	// deployed app.
+	// onItem, if set, runs each time the fake tells an item of an app
+	// that is deployed or removed.
 	onItem func()
 	// onDefaultHosts, if set, runs at each call of
 	// ServeDefaultHostsUnder, with its domain, before the call is made.
@@ -590,6 +590,15 @@ func (o *fakeOrchestrator) Remove(ctx context.Context, app string, tell func(orc
 	o.called("Remove %s", app)
 	if o.onRemove != nil {
 		o.onRemove()
+	}
+	if o.onItem != nil {
+		told := tell
+		tell = func(p orchestrator.Progress) {
+			told(p)
+			if p.Item != "" {
+				o.onItem()
+			}
+		}
 	}
 	if err := o.Fake.Remove(ctx, app, tell); err != nil {
 		return err

@@ -226,11 +226,13 @@ func (f *Fake) Certificate(ctx context.Context, app string, hosts []string, tell
 	return nil
 }
 
-// Remove tells without holding the fake, and fails with the app kept
-// if ctx has ended once the step is told.
+// Remove tells without holding the fake: the step, and each container
+// of the app, and chart for an app with one, as waited for and then as
+// done. If ctx has ended once they are told as waited for, it tells
+// them as failed and fails, with the app kept.
 func (f *Fake) Remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Remove")
-	_, ok := f.apps[app]
+	a, ok := f.apps[app]
 	f.mu.Unlock()
 	if err != nil {
 		return err
@@ -238,13 +240,35 @@ func (f *Fake) Remove(ctx context.Context, app string, tell func(orchestrator.Pr
 	if !ok {
 		return orchestrator.ErrNoApp
 	}
-	tell(orchestrator.Progress{Step: orchestrator.Removing})
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
+	const step = orchestrator.Removing
+	tell(orchestrator.Progress{Step: step})
+	type item struct{ name, waiting, done string }
+	var items []item
+	if a.Chart != "" {
+		items = append(items, item{"chart", "uninstalling", "uninstalled"})
+	}
+	for _, c := range a.Containers {
+		stopping := fmt.Sprintf("%d replicas stopping", replicas(c))
+		if replicas(c) == 1 {
+			stopping = "1 replica stopping"
+		}
+		items = append(items, item{c.Name, stopping, "removed"})
+	}
+	for _, t := range items {
+		tell(orchestrator.Progress{Step: step, Item: t.name, State: t.waiting})
+	}
+	if err := context.Cause(ctx); err != nil {
+		for _, t := range items {
+			tell(orchestrator.Progress{Step: step, Item: t.name, State: t.waiting, Outcome: orchestrator.Failed})
+		}
+		return err
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	delete(f.apps, app)
+	f.mu.Unlock()
+	for _, t := range items {
+		tell(orchestrator.Progress{Step: step, Item: t.name, State: t.done, Outcome: orchestrator.Done})
+	}
 	return nil
 }
 

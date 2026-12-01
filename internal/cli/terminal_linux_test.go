@@ -179,6 +179,171 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 	}
 }
 
+func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+	for name, c := range map[string]struct {
+		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
+		args    []string
+		want    string
+	}{
+		"a removal that succeeds": {
+			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
+			want:    "✓ Connecting to prod\n✓ Removing web from prod\n",
+		},
+		"an app the cluster doesn't have": {
+			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
+			args:    []string{"other"},
+			want:    "✓ Connecting to prod\n",
+		},
+		"apps that can't be read": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.Fail("Apps", errors.New("the connection is lost"))
+			},
+			want: "✗ Connecting to prod\n",
+		},
+		"a registry that can't be reached": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.registry = "" },
+			want:    "✓ Connecting to prod\n✗ Removing web from prod\n",
+		},
+		"a removal the cluster fails": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.Fail("Remove", errors.New("removing web: it is still there"))
+			},
+			want: "✓ Connecting to prod\n✗ Removing web from prod\n",
+		},
+		"an interrupt while the replicas stop": {
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
+				c.orch.onItem = func() { interrupt(errors.New("interrupted")) }
+			},
+			want: "✓ Connecting to prod\n✗ Removing web from prod\n" +
+				"    ✗ api  1 replica stopping\n    ✗ web  1 replica stopping\n",
+		},
+		"a control plane that can't be reached": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				for _, h := range c.hosts {
+					h.unreachable = true
+				}
+			},
+			want: "✗ Connecting to prod\n",
+		},
+		"a lock another operation holds": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
+			want:    "✗ Connecting to prod\n",
+		},
+		"an app gone between the look for it and its removal": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.orch.Fail("Remove", orchestrator.ErrNoApp) },
+			want:    "✓ Connecting to prod\n✗ Removing web from prod\n",
+		},
+		"a lock lost while the replicas stop": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.onItem = func() {
+					c.lock.Close()
+					time.Sleep(100 * time.Millisecond)
+				}
+			},
+			want: "✓ Connecting to prod\n✗ Removing web from prod\n" +
+				"    ✗ api  1 replica stopping\n    ✗ web  1 replica stopping\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := deployingProd(t)
+			appIn(t, twoHosts)
+			mustRun(t, cluster, home, "deploy")
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			defer interrupt(nil)
+			c.arrange(cluster, interrupt)
+			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+			written := onTerminal(t, func(stderr *os.File, so func() string) {
+				env.Stderr = stderr
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					New(env).Run(ctx, append([]string{"mooctl", "-c", "prod", "deploy", "--remove"}, c.args...))
+				}()
+				select {
+				case <-done:
+				case <-time.After(30 * time.Second):
+					t.Error("the removal didn't end")
+				}
+			})
+			if got := screenOf(written); got != c.want {
+				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
+			}
+			back := strings.LastIndex(written, shown)
+			if back < strings.LastIndex(written, hidden) {
+				t.Error("the cursor is left hidden")
+			} else if rest := written[back+len(shown):]; strings.Contains(rest, "\x1b") {
+				t.Errorf("after the cursor was shown again the removal wrote %q", rest)
+			}
+		})
+	}
+}
+
+func TestARemovalOnATerminalPrintsItsResultOnceItsLastStepHasEnded(t *testing.T) {
+	cluster, home := deployingProd(t)
+	appIn(t, twoHosts)
+	mustRun(t, cluster, home, "deploy")
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	written := onTerminal(t, func(tty *os.File, so func() string) {
+		env.Stderr, env.Stdout = tty, tty
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove"})
+	})
+	const shown = "\x1b[?25h"
+	if result := strings.Index(written, "Removed web from prod"); result < 0 || result < strings.LastIndex(written, shown) {
+		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
+	}
+	if want := "✓ Connecting to prod\n✓ Removing web from prod\nRemoved web from prod\n"; screenOf(written) != want {
+		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
+	}
+}
+
+func TestASecondInterruptOfARemovalGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
+	cluster, home := deployingProd(t)
+	appIn(t, twoHosts)
+	mustRun(t, cluster, home, "deploy")
+	waiting, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	cluster.orch.onItem = func() {
+		once.Do(func() {
+			close(waiting)
+			<-release
+		})
+	}
+	exited := make(chan struct{}, 1)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	var shown string
+	onTerminal(t, func(stderr *os.File, so func() string) {
+		env.Stderr = stderr
+		env.Exit = func(int) { exited <- struct{}{} }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove"})
+		}()
+		<-waiting
+		for range 2 {
+			syscall.Kill(os.Getpid(), syscall.SIGINT)
+			time.Sleep(200 * time.Millisecond)
+		}
+		select {
+		case <-exited:
+			time.Sleep(200 * time.Millisecond)
+			shown = so()
+		case <-time.After(10 * time.Second):
+			t.Error("the second interrupt didn't end mooctl")
+		}
+		close(release)
+		<-done
+	})
+	const hidden, back = "\x1b[?25l", "\x1b[?25h"
+	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
+		t.Error("the cursor is hidden as mooctl exits")
+	}
+	if want := "✓ Connecting to prod\n✗ Removing web from prod\n    - api  1 replica stopping\n"; screenOf(shown) != want {
+		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
+	}
+}
+
 // failingDocker is a docker command whose build prints seven lines and
 // then fails, or, with a file called hang in dir, makes one called
 // started there and goes on until it is stopped.
@@ -408,14 +573,40 @@ func TestWhatABackendTellsIsShownAsStepsWithTheirStateAndEachItemByItsOutcome(t 
 	tell(orchestrator.Progress{Step: ready, Item: "db", State: "0 of 1 running"})
 	tell(orchestrator.Progress{Step: ready, Item: "db", State: "1 of 1 running", Outcome: orchestrator.Done})
 	tell(orchestrator.Progress{Step: ready, Item: "api", State: "0 of 2 running", Outcome: orchestrator.Failed})
+	tell(orchestrator.Progress{Step: ready, Item: "jobs"})
+	tell(orchestrator.Progress{Step: ready, Item: "cache", State: "0 of 1 running"})
+	tell(orchestrator.Progress{Step: ready, Item: "cache", Outcome: orchestrator.Done})
 	end(errors.New("shop isn't ready"))
 	tell(orchestrator.Progress{Step: ready, Item: "late", State: "0 of 1 running"})
 	end(nil)
 	r.Close()
 	out.mu.Lock()
 	defer out.mu.Unlock()
-	want := "✓ Waiting for the cluster\n✗ Waiting for shop  counting\n    - web  0 of 1 running\n    ✓ db   1 of 1 running\n    ✗ api  0 of 2 running\n"
+	want := "✓ Waiting for the cluster\n✗ Waiting for shop  counting\n    - web    0 of 1 running\n    ✓ db     1 of 1 running\n    ✗ api    0 of 2 running\n    - jobs\n    ✓ cache\n"
 	if got := screenOf(out.b.String()); got != want {
 		t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestItemsToldOnAStepFromManyGoroutinesAreEachOneItem(t *testing.T) {
+	var out lockedBuffer
+	r := tui.New(&out, tui.Options{})
+	step := r.Step("Removing web from prod")
+	on := tellingOn(step)
+	var wg sync.WaitGroup
+	for g := range 64 {
+		wg.Go(func() {
+			for i := range 500 {
+				on(orchestrator.Progress{Step: orchestrator.Removing, Item: fmt.Sprintf("item-%d", (g+i)%20), State: "1 replica stopping"})
+			}
+		})
+	}
+	wg.Wait()
+	step.Done()
+	r.Close()
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if n := strings.Count(out.b.String(), "1 replica stopping"); n != 20 {
+		t.Errorf("the pipe got %d lines of items, want one for each of the 20:\n%s", n, out.b.String())
 	}
 }

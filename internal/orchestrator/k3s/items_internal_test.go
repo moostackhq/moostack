@@ -1,6 +1,7 @@
 package k3s
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -225,6 +226,120 @@ func TestItemsAreToldAtEachReadAndThoseLeftWaitedForAsFailedInTheirLastState(t *
 		{Step: step, Item: "db", State: "0 of 1 running: starting"},
 		{Step: step, Item: "web", State: "0 of 1 running: starting", Outcome: orchestrator.Failed},
 		{Step: step, Item: "db", State: "0 of 1 running: starting", Outcome: orchestrator.Failed},
+	}
+	if !slices.Equal(told, want) {
+		t.Errorf("the items told were\n%+v, want\n%+v", told, want)
+	}
+}
+
+// stoppingPod is a pod with the labels, controlled by the object of
+// the kind and name, or by none if kind is empty.
+func stoppingPod(name, kind, owner string, labels map[string]string) corev1.Pod {
+	p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+	if kind != "" {
+		controls := true
+		p.OwnerReferences = []metav1.OwnerReference{{Kind: "Node", Name: "other"}, {Kind: kind, Name: owner, Controller: &controls}}
+	}
+	return p
+}
+
+func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePodItself(t *testing.T) {
+	hash := func(more map[string]string) map[string]string {
+		labels := map[string]string{"pod-template-hash": "5d4f8c7b9"}
+		for k, v := range more {
+			labels[k] = v
+		}
+		return labels
+	}
+	for want, p := range map[string]corev1.Pod{
+		"web":                      stoppingPod("web-5d4f8c7b9-x", "ReplicaSet", "web-5d4f8c7b9", hash(map[string]string{containerLabel: "web"})),
+		"deployment/api":           stoppingPod("api-5d4f8c7b9-x", "ReplicaSet", "api-5d4f8c7b9", hash(nil)),
+		"deployment/web-admin":     stoppingPod("web-admin-5d4f8c7b9-x", "ReplicaSet", "web-admin-5d4f8c7b9", hash(map[string]string{containerLabel: "web"})),
+		"replicaset/bare":          stoppingPod("bare-x", "ReplicaSet", "bare", nil),
+		"replicaset/-5d4f8c7b9":    stoppingPod("hash-x", "ReplicaSet", "-5d4f8c7b9", hash(nil)),
+		"deployment/set":           stoppingPod("set-5d4f8c7b9-x", "ReplicaSet", "set-5d4f8c7b9", hash(nil)),
+		"cluster/pg":               stoppingPod("pg-1", "Cluster", "pg", nil),
+		"replicaset/other-1234":    stoppingPod("other-x", "ReplicaSet", "other-1234", hash(nil)),
+		"statefulset/db":           stoppingPod("db-0", "StatefulSet", "db", map[string]string{containerLabel: "db"}),
+		"daemonset/agent":          stoppingPod("agent-x", "DaemonSet", "agent", nil),
+		"job/web-backup-29384756":  stoppingPod("web-backup-29384756-x", "Job", "web-backup-29384756", map[string]string{cronLabel: "backup"}),
+		"pod/once":                 stoppingPod("once", "", "", nil),
+		"pod/web-5d4f8c7b9-orphan": stoppingPod("web-5d4f8c7b9-orphan", "", "", hash(map[string]string{containerLabel: "web"})),
+	} {
+		if got := stoppingItem(p); got != want {
+			t.Errorf("the item of the pod %s is %q, want %q", p.Name, got, want)
+		}
+	}
+}
+
+func TestTheStoppingItemsAreThePodsLeftCountedByWhatControlsThemButForOnesThatEndedAndArentDeleted(t *testing.T) {
+	web := func(name string) corev1.Pod {
+		return stoppingPod(name, "ReplicaSet", "web-abc", map[string]string{"pod-template-hash": "abc", containerLabel: "web"})
+	}
+	before := stoppingPod("web-old-x", "ReplicaSet", "web-old", map[string]string{"pod-template-hash": "old", containerLabel: "web"})
+	is := func(p corev1.Pod, phase corev1.PodPhase, deleted bool) corev1.Pod {
+		p.Status.Phase = phase
+		if deleted {
+			now := metav1.Now()
+			p.DeletionTimestamp = &now
+		}
+		return p
+	}
+	job := func(name string) corev1.Pod { return stoppingPod(name, "Job", "backup-1", nil) }
+	for name, c := range map[string]struct {
+		pods []corev1.Pod
+		want []item
+	}{
+		"no pods": {},
+		"one pod": {[]corev1.Pod{web("a")}, []item{{name: "web", state: "1 replica stopping"}}},
+		"pods of two ReplicaSets of a Deployment, around another's": {
+			[]corev1.Pod{stoppingPod("db-0", "StatefulSet", "db", nil), web("a"), before, web("b")},
+			[]item{{name: "statefulset/db", state: "1 replica stopping"}, {name: "web", state: "3 replicas stopping"}},
+		},
+		"pods that ended": {
+			[]corev1.Pod{is(job("succeeded"), corev1.PodSucceeded, false), is(job("failed"), corev1.PodFailed, false), is(web("evicted"), corev1.PodFailed, false)},
+			nil,
+		},
+		"pods that ended and are being deleted, beside ones that run": {
+			[]corev1.Pod{is(job("a"), corev1.PodSucceeded, true), is(web("b"), corev1.PodFailed, true), is(web("c"), corev1.PodRunning, true), is(web("d"), corev1.PodRunning, false), is(job("e"), corev1.PodSucceeded, false)},
+			[]item{{name: "job/backup-1", state: "1 replica stopping"}, {name: "web", state: "3 replicas stopping"}},
+		},
+	} {
+		if got := stoppingItems(c.pods); !slices.Equal(got, c.want) {
+			t.Errorf("the stopping items of %s are %+v, want %+v", name, got, c.want)
+		}
+	}
+}
+
+func BenchmarkTheStoppingItemsOf50ContainersOf10ReplicasWithOnesOfBefore(b *testing.B) {
+	var pods []corev1.Pod
+	for c := range 50 {
+		name := fmt.Sprintf("container-%d", c)
+		for r := range 10 {
+			hash := fmt.Sprintf("hash%d", r%3)
+			pods = append(pods, stoppingPod(fmt.Sprintf("%s-%s-%d", name, hash, r), "ReplicaSet", name+"-"+hash, map[string]string{"pod-template-hash": hash, containerLabel: name}))
+		}
+	}
+	for b.Loop() {
+		if got := stoppingItems(pods); len(got) != 50 {
+			b.Fatalf("%d items, want 50", len(got))
+		}
+	}
+}
+
+func TestAnItemToldAsDoneOrGoneIsWaitedForAgainOnceItIsReadAgain(t *testing.T) {
+	const step = orchestrator.Removing
+	var told []orchestrator.Progress
+	waited := items{tell: func(p orchestrator.Progress) { told = append(told, p) }, step: step}
+	waited.are(item{name: "web", state: "1 replica stopping"})
+	waited.are()
+	waited.are(item{name: "web", state: "1 replica stopping"})
+	waited.fail()
+	want := []orchestrator.Progress{
+		{Step: step, Item: "web", State: "1 replica stopping"},
+		{Step: step, Item: "web", State: "removed", Outcome: orchestrator.Done},
+		{Step: step, Item: "web", State: "1 replica stopping"},
+		{Step: step, Item: "web", State: "1 replica stopping", Outcome: orchestrator.Failed},
 	}
 	if !slices.Equal(told, want) {
 		t.Errorf("the items told were\n%+v, want\n%+v", told, want)

@@ -1959,7 +1959,9 @@ func TestARemovalOfAnAppOfManifestsLeavesNothing(t *testing.T) {
 
 func TestRemoveOfAnAppTheClusterDoesntHaveIsErrNoAppAndRemovesNothing(t *testing.T) {
 	b := deployer(t)
-	if err := b.Remove(within(t, time.Minute), unique("absent"), func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
+	var told []orchestrator.Progress
+	tell := func(p orchestrator.Progress) { told = append(told, p) }
+	if err := b.Remove(within(t, time.Minute), unique("absent"), tell); !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Remove of an app never deployed: %v, want ErrNoApp", err)
 	}
 	// A namespace that isn't an app's, one of another app's, and the
@@ -1982,7 +1984,7 @@ func TestRemoveOfAnAppTheClusterDoesntHaveIsErrNoAppAndRemovesNothing(t *testing
 		t.Fatal(err)
 	}
 	for _, name := range []string{plain, other, "kube-system"} {
-		if err := b.Remove(within(t, time.Minute), name, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
+		if err := b.Remove(within(t, time.Minute), name, tell); !errors.Is(err, orchestrator.ErrNoApp) {
 			t.Errorf("Remove of %s, a namespace that isn't the app's: %v, want ErrNoApp", name, err)
 		}
 		if terminating(t, name) {
@@ -1991,6 +1993,9 @@ func TestRemoveOfAnAppTheClusterDoesntHaveIsErrNoAppAndRemovesNothing(t *testing
 	}
 	if left := charts(t, plain); len(left) != 1 {
 		t.Errorf("the HelmCharts labelled as %s's are %q, want the one left", plain, left)
+	}
+	if len(told) != 0 {
+		t.Errorf("the removals of what is no app told %+v, want nothing", told)
 	}
 }
 
@@ -2003,8 +2008,8 @@ func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing
 			t.Run(kind+", "+how, func(t *testing.T) {
 				t.Parallel()
 				for n := 1; ; n++ {
-					if n > 50 {
-						t.Fatal("a removal made more than 50 requests")
+					if n > 100 {
+						t.Fatal("a removal made more than 100 requests")
 					}
 					name := unique("crash")
 					cleared(t, name)
@@ -2013,8 +2018,17 @@ func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing
 					if err := deployer(t).Deploy(within(t, 2*time.Minute), app(t, name), func(orchestrator.Progress) {}); err != nil {
 						t.Fatalf("Deploy: %v", err)
 					}
-					b, requests := losing(t, n, answered)
+					b, requests, lost := losingA(t, n, answered)
 					err := b.Remove(within(t, 2*time.Minute), name, func(orchestrator.Progress) {})
+					// A read of the app's pods that fails ends no
+					// removal.
+					if *lost == "GET /api/v1/namespaces/"+name+"/pods" {
+						if err != nil {
+							t.Fatalf("Remove whose read of the pods failed at request %d: %v", n, err)
+						}
+						absent(t, name)
+						continue
+					}
 					if *requests < n {
 						if err != nil {
 							t.Fatalf("Remove with no request failed: %v", err)

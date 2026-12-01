@@ -1,1 +1,6 @@
+Connecting to prod...
 Removing web from prod...
+  api: 1 replica stopping
+  web: 1 replica stopping
+  api: removed
+  web: removed
