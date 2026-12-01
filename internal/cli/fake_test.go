@@ -166,7 +166,8 @@ type fakeOrchestrator struct {
 	deployed map[string]model.App
 	// hosts counts the orchestrators built to act through a host.
 	hosts int
-	// onCertificate, if set, runs at each call of Certificate.
+	// onCertificate, if set, runs in Certificate once it told each host
+	// as requested.
 	onCertificate func()
 	// onDeploy, if set, runs at each call of Deploy, whose result is its
 	// error if it returns one.
@@ -538,17 +539,38 @@ func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(
 	return nil
 }
 
-// Certificate fails for the certificate the fake cluster never issues.
-func (o *fakeOrchestrator) Certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
-	o.called("Certificate %s %s", app, host)
-	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificate})
+// Certificate tells each of hosts as requested, and then as issued,
+// but for the one whose certificate the fake cluster never issues,
+// which it tells as waiting for the challenge and fails with. If ctx
+// has ended once the hosts are told as requested, it tells them as
+// failed and fails with ctx's cause.
+func (o *fakeOrchestrator) Certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
+	o.called("Certificate %s %s", app, strings.Join(hosts, " "))
+	const step = orchestrator.WaitingForCertificates
+	tell(orchestrator.Progress{Step: step})
+	for _, host := range hosts {
+		tell(orchestrator.Progress{Step: step, Item: host, State: "requested"})
+	}
 	if o.onCertificate != nil {
 		o.onCertificate()
 	}
-	if o.c.unissued == host {
-		return errors.New("the challenge is pending")
+	if ctx.Err() != nil {
+		for _, host := range hosts {
+			tell(orchestrator.Progress{Step: step, Item: host, State: "requested", Outcome: orchestrator.Failed})
+		}
+		return context.Cause(ctx)
 	}
-	return o.Fake.Certificate(ctx, app, host, func(orchestrator.Progress) {})
+	var err error
+	for _, host := range hosts {
+		if host != o.c.unissued {
+			tell(orchestrator.Progress{Step: step, Item: host, State: "issued", Outcome: orchestrator.Done})
+			continue
+		}
+		tell(orchestrator.Progress{Step: step, Item: host, State: "waiting for the challenge"})
+		tell(orchestrator.Progress{Step: step, Item: host, State: "waiting for the challenge", Outcome: orchestrator.Failed})
+		err = &orchestrator.NoCertificateError{Why: map[string]string{host: "the challenge is pending"}}
+	}
+	return err
 }
 
 func (o *fakeOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {

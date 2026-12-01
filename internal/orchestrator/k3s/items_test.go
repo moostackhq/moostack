@@ -4,16 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 
@@ -704,5 +707,348 @@ func TestADeployWhoseReadsOfReplicasFailStillReturnsOnceTheAppRuns(t *testing.T)
 		if strings.Contains(line, "removed") {
 			t.Errorf("the deploy told %q, of a container that was there all along", line)
 		}
+	}
+}
+
+// hostCertificate is the Certificate called name of the app called app,
+// for host, issued or not.
+func hostCertificate(app, name, host string, issued bool) *unstructured.Unstructured {
+	c := certificate(app, "False", "Issuing certificate as Secret does not exist")
+	if issued {
+		c = certificate(app, "True", "Certificate is up to date and has not expired")
+	}
+	c.SetName(name)
+	c.Object["spec"] = map[string]any{"dnsNames": []any{host}}
+	return c
+}
+
+// issue makes the Certificate called name of the app called app, for
+// host, an issued one.
+func issue(t *testing.T, app, name, host string) {
+	t.Helper()
+	certs := objects.Resource(certificates).Namespace(app)
+	current, err := certs.Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued := hostCertificate(app, name, host, true)
+	issued.SetResourceVersion(current.GetResourceVersion())
+	if _, err := certs.Update(context.Background(), issued, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// challenge is a Challenge of the app called app for host, presented or
+// not.
+func challenge(app, host string, presented bool) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "acme.cert-manager.io/v1", "kind": "Challenge",
+		"metadata": map[string]any{"name": "challenge-" + strings.ReplaceAll(host, ".", "-"), "namespace": app},
+		"spec":     map[string]any{"dnsName": host},
+		"status":   map[string]any{"presented": presented, "state": "pending"},
+	}}
+}
+
+func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeepsNoOtherFromBeingIssued(t *testing.T) {
+	ctx := context.Background()
+	name := unique("hosts")
+	b := deployer(t)
+	deploy(t, b, asking(name, "c1.example.test"))
+	api, own, web := name+"-api.c1.example.test", name+".example.test", name+"-web.c1.example.test"
+	r := &items{step: orchestrator.WaitingForCertificates}
+	done := make(chan error, 1)
+	go func() { done <- b.Certificate(within(t, 40*time.Second), name, []string{api, own, web}, r.tell) }()
+	r.next(t, api+": not requested yet", own+": not requested yet", web+": not requested yet")
+
+	certs := objects.Resource(certificates).Namespace(name)
+	for secret, host := range map[string]string{"web-tls": own, "web.default-host-tls": web} {
+		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, false), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.next(t, own+": requested", web+": requested")
+
+	challenges := objects.Resource(challenges).Namespace(name)
+	for host, presented := range map[string]bool{own: true, web: false} {
+		if _, err := challenges.Create(ctx, challenge(name, host, presented), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.next(t, own+": waiting for the challenge")
+
+	// The Challenge goes before the Certificate is ready.
+	if err := challenges.Delete(ctx, challenge(name, own, true).GetName(), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	blocked(t, done, 3*time.Second, "with no certificate issued")
+	issue(t, name, "web-tls", own)
+	r.next(t, own+": issued (done)")
+	issue(t, name, "web.default-host-tls", web)
+	r.next(t, web+": issued (done)")
+
+	err := returned(t, done)
+	var none *orchestrator.NoCertificateError
+	if want := map[string]string{api: "it isn't asked for yet"}; !errors.As(err, &none) || !maps.Equal(none.Why, want) {
+		t.Errorf("Certificate: %v, want a NoCertificateError of %q", err, want)
+	}
+	want := []string{
+		api + ": not requested yet", own + ": not requested yet", web + ": not requested yet",
+		own + ": requested", web + ": requested",
+		own + ": waiting for the challenge",
+		own + ": issued (done)",
+		web + ": issued (done)",
+		api + ": not requested yet (failed)",
+	}
+	if got := r.all(); !slices.Equal(got, want) {
+		t.Errorf("Certificate told\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+	}
+	if len(r.early) != 0 {
+		t.Errorf("Certificate told %q before its step", r.early)
+	}
+}
+
+func TestCertificateOfHostsThatAreIssuedAlreadyTellsEachAsIssuedAtOnce(t *testing.T) {
+	ctx := context.Background()
+	name := unique("issued")
+	b := deployer(t)
+	deploy(t, b, asking(name, "c1.example.test"))
+	own, web := name+".example.test", name+"-web.c1.example.test"
+	certs := objects.Resource(certificates).Namespace(name)
+	for secret, host := range map[string]string{"web-tls": own, "web.default-host-tls": web} {
+		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, true), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &items{step: orchestrator.WaitingForCertificates}
+	started := time.Now()
+	if err := b.Certificate(within(t, time.Minute), name, []string{own, web}, r.tell); err != nil {
+		t.Fatalf("Certificate: %v", err)
+	}
+	if took := time.Since(started); took > 900*time.Millisecond {
+		t.Errorf("Certificate of two issued hosts took %s, want it back at its first poll", took)
+	}
+	if got, want := r.all(), []string{own + ": issued (done)", web + ": issued (done)"}; !slices.Equal(got, want) {
+		t.Errorf("Certificate told %q, want %q", got, want)
+	}
+}
+
+// unanswered is a backend whose reads of the kind called resource in
+// the namespace called namespace fail while failing is set, and how
+// many of them it made in all.
+func unanswered(t *testing.T, namespace, resource string, failing *atomic.Bool) (*k3s.Backend, *atomic.Int32) {
+	t.Helper()
+	var reads atomic.Int32
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+namespace+"/"+resource) {
+				reads.Add(1)
+				if failing.Load() {
+					return nil, fmt.Errorf("the API doesn't answer for %s", resource)
+				}
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, &reads
+}
+
+func TestCertificateWhoseReadsOfTheChallengesFailStillReturnsOnceTheHostIsIssued(t *testing.T) {
+	ctx := context.Background()
+	name := unique("nochallenge")
+	deploy(t, deployer(t), shop(name))
+	host := name + ".example.test"
+	if _, err := objects.Resource(certificates).Namespace(name).Create(ctx, hostCertificate(name, "web-tls", host, false), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := objects.Resource(challenges).Namespace(name).Create(ctx, challenge(name, host, true), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var failing atomic.Bool
+	b, reads := unanswered(t, name, "challenges", &failing)
+	r := &items{step: orchestrator.WaitingForCertificates}
+	done := make(chan error, 1)
+	go func() { done <- b.Certificate(within(t, time.Minute), name, []string{host}, r.tell) }()
+	r.next(t, host+": waiting for the challenge")
+	failing.Store(true)
+	for from := reads.Load(); reads.Load() < from+2; time.Sleep(50 * time.Millisecond) {
+	}
+	blocked(t, done, time.Second, "with the certificate not issued")
+	issue(t, name, "web-tls", host)
+	if err := returned(t, done); err != nil {
+		t.Errorf("Certificate once it is issued: %v", err)
+	}
+	if got, want := r.all(), []string{host + ": waiting for the challenge", host + ": issued (done)"}; !slices.Equal(got, want) {
+		t.Errorf("Certificate told %q, want %q", got, want)
+	}
+}
+
+func TestCertificateWhoseReadOfTheChallengesHangsTellsAnIssuedHostWithinSeconds(t *testing.T) {
+	name := unique("hungchallenge")
+	deploy(t, deployer(t), shop(name))
+	host := name + ".example.test"
+	if _, err := objects.Resource(certificates).Namespace(name).Create(context.Background(), hostCertificate(name, "web-tls", host, true), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, "/namespaces/"+name+"/challenges") {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if err := b.Certificate(within(t, 30*time.Second), name, []string{host}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Certificate: %v", err)
+	}
+	if took := time.Since(started); took > 3*time.Second {
+		t.Errorf("Certificate of an issued host took %s with the Challenges unread, want the second their read has", took)
+	}
+}
+
+func TestCertificateOfNoHostsWhoseReadFailsFailsWithThat(t *testing.T) {
+	name := unique("nohosts")
+	deploy(t, deployer(t), shop(name))
+	var failing atomic.Bool
+	failing.Store(true)
+	b, _ := unanswered(t, name, "ingresses", &failing)
+	err := b.Certificate(within(t, time.Minute), name, nil, func(orchestrator.Progress) {})
+	if err == nil || !strings.Contains(err.Error(), "the API doesn't answer for ingresses") {
+		t.Errorf("Certificate of no hosts: %v, want the read's error", err)
+	}
+	if err := deployer(t).Certificate(within(t, time.Minute), name, nil, func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Certificate of no hosts: %v", err)
+	}
+}
+
+func TestCertificateWhoseReadOfTheCertificatesFailsGivesUpOnEachHostWithThat(t *testing.T) {
+	name := unique("unreadcert")
+	deploy(t, deployer(t), asking(name, "c1.example.test"))
+	own, web := name+".example.test", name+"-web.c1.example.test"
+	for _, resource := range []string{"certificates", "ingresses"} {
+		var failing atomic.Bool
+		failing.Store(true)
+		b, _ := unanswered(t, name, resource, &failing)
+		r := &items{step: orchestrator.WaitingForCertificates}
+		err := b.Certificate(within(t, time.Minute), name, []string{own, web}, r.tell)
+		var none *orchestrator.NoCertificateError
+		if !errors.As(err, &none) || len(none.Why) != 2 {
+			t.Fatalf("Certificate with the %s unread: %v, want a NoCertificateError of both hosts", resource, err)
+		}
+		for _, host := range []string{own, web} {
+			if want := "the API doesn't answer for " + resource; !strings.Contains(none.Why[host], want) {
+				t.Errorf("with the %s unread %s has no certificate for %q, want %q in it", resource, host, none.Why[host], want)
+			}
+		}
+		if !r.started || len(r.all()) != 0 {
+			t.Errorf("with the %s unread Certificate told %q, and its step: %t; want the step alone", resource, r.all(), r.started)
+		}
+	}
+}
+
+func TestCertificateWhoseReadFailsOnceAHostIsIssuedGivesUpOnTheOtherAlone(t *testing.T) {
+	ctx := context.Background()
+	name := unique("laterunread")
+	deploy(t, deployer(t), asking(name, "c1.example.test"))
+	own, web := name+".example.test", name+"-web.c1.example.test"
+	certs := objects.Resource(certificates).Namespace(name)
+	for secret, host := range map[string]string{"web-tls": own, "web.default-host-tls": web} {
+		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, host == own), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var failing atomic.Bool
+	b, _ := unanswered(t, name, "certificates", &failing)
+	r := &items{step: orchestrator.WaitingForCertificates}
+	done := make(chan error, 1)
+	go func() { done <- b.Certificate(within(t, time.Minute), name, []string{own, web}, r.tell) }()
+	r.next(t, own+": issued (done)", web+": requested")
+	failing.Store(true)
+	err := returned(t, done)
+	var none *orchestrator.NoCertificateError
+	if !errors.As(err, &none) || len(none.Why) != 1 || !strings.Contains(none.Why[web], "the API doesn't answer for certificates") {
+		t.Errorf("Certificate: %v, want a NoCertificateError of %s alone, for the read that failed", err, web)
+	}
+	if got, want := r.all(), []string{own + ": issued (done)", web + ": requested", web + ": requested (failed)"}; !slices.Equal(got, want) {
+		t.Errorf("Certificate told %q, want %q", got, want)
+	}
+}
+
+func TestCertificateInterruptedWhileItWaitsTellsEachHostNotIssuedAsFailedAndFailsWithTheCause(t *testing.T) {
+	name := unique("cutwait")
+	b := deployer(t)
+	deploy(t, b, asking(name, "c1.example.test"))
+	own, web := name+".example.test", name+"-web.c1.example.test"
+	if _, err := objects.Resource(certificates).Namespace(name).Create(context.Background(), hostCertificate(name, "web-tls", own, true), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cause := errors.New("interrupted")
+	r := &items{step: orchestrator.WaitingForCertificates}
+	done := make(chan error, 1)
+	go func() { done <- b.Certificate(ctx, name, []string{own, web}, r.tell) }()
+	r.next(t, own+": issued (done)", web+": not requested yet")
+	cancel(cause)
+	if err := returned(t, done); err == nil || err.Error() != cause.Error() {
+		t.Errorf("Certificate: %v, want the context's cause alone", err)
+	}
+	if got, want := r.all(), []string{own + ": issued (done)", web + ": not requested yet", web + ": not requested yet (failed)"}; !slices.Equal(got, want) {
+		t.Errorf("Certificate told %q, want %q", got, want)
+	}
+}
+
+func TestAPollOfTheCertificatesOf50HostsReadsTheClusterAsOftenAsOfOne(t *testing.T) {
+	name := unique("fiftyhosts")
+	deploy(t, deployer(t), shop(name))
+	// reads counts the reads of the app's namespace by a wait for the
+	// certificates of count hosts, and polls the polls it made.
+	reads := func(count int) (reads, polls int) {
+		var requests atomic.Int32
+		config := rest.CopyConfig(adminConfig)
+		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripper(func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, "/namespaces/"+name+"/") {
+					requests.Add(1)
+				}
+				return rt.RoundTrip(r)
+			})
+		})
+		b, err := k3s.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hosts []string
+		for i := range count {
+			hosts = append(hosts, fmt.Sprintf("h%02d.%s.example.test", i, name))
+		}
+		err = b.Certificate(within(t, 3500*time.Millisecond), name, hosts, func(p orchestrator.Progress) {
+			if p.Item == hosts[0] && p.Outcome == orchestrator.Waiting {
+				polls++
+			}
+		})
+		var none *orchestrator.NoCertificateError
+		if !errors.As(err, &none) || len(none.Why) != count {
+			t.Fatalf("Certificate of %d hosts no Ingress has: %v, want a NoCertificateError of each", count, err)
+		}
+		return int(requests.Load()), polls
+	}
+	one, polls := reads(1)
+	// A last poll that the time cuts off has made one to three reads.
+	if polls < 3 || one < 3*polls || one > 3*polls+3 {
+		t.Errorf("a wait for one host read the app's namespace %d times in %d polls, want 3 times a poll in 3 polls or more", one, polls)
+	}
+	if fifty, polls := reads(50); polls < 3 || fifty < 3*polls || fifty > 3*polls+3 {
+		t.Errorf("a wait for 50 hosts read the app's namespace %d times in %d polls, want 3 times a poll in 3 polls or more", fifty, polls)
 	}
 }

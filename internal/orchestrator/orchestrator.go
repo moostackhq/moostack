@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -36,10 +38,13 @@ type Orchestrator interface {
 	// the cluster, under a name of the backend's: a container of app
 	// under the container's.
 	Deploy(ctx context.Context, app model.App, tell func(Progress)) error
-	// Certificate waits until host, which the app is served at, has its
-	// certificate, and tells WaitingForCertificate. ErrNoApp if there is
-	// no such app.
-	Certificate(ctx context.Context, app, host string, tell func(Progress)) error
+	// Certificate waits until each of hosts, which the app is served
+	// at, has its certificate, all of them together. It tells
+	// WaitingForCertificates, and each host as an item under its name,
+	// with how far its certificate is, done as issued. It fails with a
+	// *NoCertificateError once it gives up on the hosts that have none.
+	// ErrNoApp, with no step told, if there is no such app.
+	Certificate(ctx context.Context, app string, hosts []string, tell func(Progress)) error
 	// Remove removes the app, and tells Removing. ErrNoApp if there is
 	// none.
 	Remove(ctx context.Context, app string, tell func(Progress)) error
@@ -115,6 +120,20 @@ var ErrNoReplicas = errors.New("the app has no replicas")
 // container has.
 var ErrNoContainer = errors.New("no such running container")
 
+// NoCertificateError is Certificate's error for the hosts it gave up
+// on: why each has no certificate, by host.
+type NoCertificateError struct {
+	Why map[string]string
+}
+
+func (e *NoCertificateError) Error() string {
+	var hosts []string
+	for _, host := range slices.Sorted(maps.Keys(e.Why)) {
+		hosts = append(hosts, fmt.Sprintf("%s has no certificate yet: %s", host, e.Why[host]))
+	}
+	return strings.Join(hosts, "; ")
+}
+
 // Progress is what a backend tells the command of an operation as it
 // goes. With no Item and no State, Step has started. An item told as
 // Waiting is told as Done or Failed before the method returns.
@@ -148,7 +167,7 @@ const (
 	WaitingForCluster Step = iota
 	Applying
 	WaitingForReady
-	WaitingForCertificate
+	WaitingForCertificates
 	// Removing: the app is removed.
 	Removing
 

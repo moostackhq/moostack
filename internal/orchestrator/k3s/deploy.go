@@ -29,6 +29,7 @@ import (
 
 var (
 	certificates = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	challenges   = schema.GroupVersionResource{Group: "acme.cert-manager.io", Version: "v1", Resource: "challenges"}
 	helmCharts   = schema.GroupVersionResource{Group: "helm.cattle.io", Version: "v1", Resource: "helmcharts"}
 )
 
@@ -39,7 +40,7 @@ const (
 	// chart's install, for the removal of its chart and for the removal
 	// of its namespace.
 	rolloutTimeout = 5 * time.Minute
-	// certificateTimeout bounds waiting for a host's certificate.
+	// certificateTimeout bounds waiting for an app's certificates.
 	certificateTimeout = 2 * time.Minute
 	// chartFailures is how many failed pods of a chart's install job
 	// fail the install.
@@ -625,7 +626,6 @@ func (a *api) waitRollout(ctx context.Context, app model.App, t *items) error {
 	return err
 }
 
-// deploymentKind is the kind of a workload that is a Deployment.
 const deploymentKind = "deployment"
 
 // running is the state of an item ready of whose want replicas run.
@@ -1211,20 +1211,28 @@ func (a *api) jobLog(ctx context.Context, name string) string {
 	return plain(strings.TrimSpace(string(log)))
 }
 
-// Certificate waits until the Certificate of host is issued as it is
-// now, by a Ready condition that isn't of an earlier generation of it,
-// for certificateTimeout or until ctx's deadline, and then fails with
-// what cert-manager says of it. The Certificate of host is the one
-// named as the Secret that an Ingress of the app's namespace keeps
-// host's certificate in, once it names host.
-func (b *Backend) Certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
+// Certificate waits until the Certificate of each of hosts is issued as
+// it is now, by a Ready condition that isn't of an earlier generation
+// of it, for certificateTimeout for all of them together or until
+// ctx's deadline, and then fails with a NoCertificateError of what
+// cert-manager says of each that isn't. The Certificate of a host is
+// the one named as the Secret that an Ingress of the app's namespace
+// keeps the host's certificate in, once it names the host. Until then
+// the host is told as not requested yet, then as requested, and as
+// waiting for the challenge from the poll that reads a Challenge of
+// the namespace for the host as presented. A read of the Challenges
+// has a second, and one that fails changes nothing. A read of the
+// Ingresses or the Certificates that fails ends the wait, and is why
+// each host that isn't issued has no certificate; with no hosts it is
+// the error.
+func (b *Backend) Certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeIfEnded(ctx, b.certificate(ctx, app, host, tell))
+	return causeIfEnded(ctx, b.certificate(ctx, app, hosts, tell))
 }
 
-func (b *Backend) certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
+func (b *Backend) certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
@@ -1233,34 +1241,97 @@ func (b *Backend) certificate(ctx context.Context, app, host string, tell func(o
 	if err != nil {
 		return err
 	}
-	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificate})
-	said := "it isn't asked for yet"
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificates})
+	t := items{tell: tell, step: orchestrator.WaitingForCertificates}
+	w := certificateWait{why: map[string]string{}, presented: map[string]bool{}}
+	for _, host := range hosts {
+		w.why[host] = "it isn't asked for yet"
+	}
 	err = poll(ctx, certificateTimeout, time.Second, func(ctx context.Context) (bool, error) {
-		ingresses, err := a.client.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
+		now, err := a.certificateItems(ctx, ns, hosts, &w)
 		if err != nil {
 			return false, err
 		}
-		secret := ""
-		for _, i := range ingresses.Items {
-			for _, tls := range i.Spec.TLS {
-				if slices.Contains(tls.Hosts, host) {
-					secret = tls.SecretName
-				}
+		t.are(now...)
+		return len(w.why) == 0, nil
+	})
+	if err == nil {
+		return nil
+	}
+	t.fail()
+	if ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return err
+	}
+	if len(hosts) == 0 {
+		return err
+	}
+	if !errors.Is(err, errNotInTime) {
+		for host := range w.why {
+			w.why[host] = err.Error()
+		}
+	}
+	return &orchestrator.NoCertificateError{Why: w.why}
+}
+
+// certificateWait is what a wait for certificates keeps between its
+// polls.
+type certificateWait struct {
+	// why is why each host still waited for has no certificate.
+	why map[string]string
+	// presented are the hosts a read of the Challenges found one
+	// presented for.
+	presented map[string]bool
+}
+
+// certificateItems reads how far the certificate of each of hosts that
+// w still waits for is, in the namespace ns, and keeps it in w.
+func (a *api) certificateItems(ctx context.Context, ns string, hosts []string, w *certificateWait) ([]item, error) {
+	ingresses, err := a.client.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	secrets := map[string]string{}
+	for _, i := range ingresses.Items {
+		for _, tls := range i.Spec.TLS {
+			for _, host := range tls.Hosts {
+				secrets[host] = tls.SecretName
 			}
 		}
-		if secret == "" {
-			return false, nil
+	}
+	list, err := a.dynamic.Resource(certificates).Namespace(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	certs := map[string]*unstructured.Unstructured{}
+	for i := range list.Items {
+		certs[list.Items[i].GetName()] = &list.Items[i]
+	}
+	bounded, cancel := context.WithTimeout(ctx, time.Second)
+	pending, err := a.dynamic.Resource(challenges).Namespace(ns).List(bounded, metav1.ListOptions{})
+	cancel()
+	if err == nil {
+		for _, c := range pending.Items {
+			host, _, _ := unstructured.NestedString(c.Object, "spec", "dnsName")
+			if presented, _, _ := unstructured.NestedBool(c.Object, "status", "presented"); presented {
+				w.presented[host] = true
+			}
 		}
-		cert, err := a.dynamic.Resource(certificates).Namespace(ns).Get(ctx, secret, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return false, nil
+	}
+	var now []item
+	for _, host := range hosts {
+		if _, waiting := w.why[host]; !waiting {
+			continue
 		}
-		if err != nil {
-			return false, err
+		cert := certs[secrets[host]]
+		var names []string
+		if cert != nil {
+			names, _, _ = unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames")
 		}
-		if names, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames"); !slices.Contains(names, host) {
-			return false, nil
+		if !slices.Contains(names, host) {
+			now = append(now, item{name: host, state: "not requested yet"})
+			continue
 		}
+		issued := false
 		var messages []string
 		conditions, _, _ := unstructured.NestedSlice(cert.Object, "status", "conditions")
 		for _, c := range conditions {
@@ -1270,21 +1341,26 @@ func (b *Backend) certificate(ctx context.Context, app, host string, tell func(o
 			}
 			seen, told := m["observedGeneration"].(int64)
 			if m["type"] == "Ready" && m["status"] == "True" && (!told || seen >= cert.GetGeneration()) {
-				return true, nil
+				issued = true
 			}
 			if m["message"] != nil {
 				messages = append(messages, fmt.Sprint(m["message"]))
 			}
 		}
-		if len(messages) > 0 {
-			said = strings.Join(messages, "; ")
+		switch {
+		case issued:
+			delete(w.why, host)
+			now = append(now, item{name: host, state: "issued", done: true})
+		case w.presented[host]:
+			now = append(now, item{name: host, state: "waiting for the challenge"})
+		default:
+			now = append(now, item{name: host, state: "requested"})
 		}
-		return false, nil
-	})
-	if errors.Is(err, errNotInTime) {
-		return errors.New(said)
+		if !issued && len(messages) > 0 {
+			w.why[host] = strings.Join(messages, "; ")
+		}
 	}
-	return err
+	return now, nil
 }
 
 // namespace is the namespace of the app called app: the one

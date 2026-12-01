@@ -97,7 +97,11 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 	}{
 		"a deploy that succeeds": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
-			want:    "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✓ Waiting for the certificate of api.example.com\n✓ Waiting for the certificate of web.example.com\n",
+			want:    "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✓ Waiting for certificates\n",
+		},
+		"a host that gets no certificate": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.unissued = "api.example.com" },
+			want:    "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\nWarning: api.example.com has no certificate yet: the challenge is pending\n✓ Waiting for certificates\n",
 		},
 		"a deploy the cluster fails": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
@@ -127,12 +131,14 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
 				c.orch.onCertificate = func() { interrupt(errors.New("interrupted")) }
 			},
-			want: "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for the certificate of api.example.com\n",
+			want: "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n" +
+				"    ✗ api.example.com  requested\n    ✗ web.example.com  requested\n",
 		},
 		"a lock lost while a certificate is waited for": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
 			lose:    true,
-			want:    "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for the certificate of api.example.com\n",
+			want: "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n" +
+				"    ✗ api.example.com  requested\n    ✗ web.example.com  requested\n",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -250,6 +256,79 @@ func TestABuildOnATerminalLeavesAllOfItsOutputWhenItFailsAndNoneWhenItIsInterrup
 	}
 }
 
+// writtenTo is a standard output that runs on at its first write.
+type writtenTo struct {
+	bytes.Buffer
+	on      func()
+	written bool
+}
+
+func (w *writtenTo) Write(p []byte) (int, error) {
+	if !w.written {
+		w.written = true
+		w.on()
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestADeployOnATerminalPrintsItsResultOnceTheStepOfTheCertificatesHasEnded(t *testing.T) {
+	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+	for name, c := range map[string]struct {
+		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
+		want    string
+	}{
+		"a host that gets no certificate": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.unissued = "api.example.com" },
+			want:    "Deployed web to prod\nURL: https://api.example.com\nURL: https://web.example.com\n",
+		},
+		"an interrupt while the certificates are waited for": {
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
+				c.orch.onCertificate = func() { interrupt(errors.New("interrupted")) }
+			},
+			want: "Deployed web to prod\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := deployingProd(t)
+			appIn(t, twoHosts)
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			defer interrupt(nil)
+			c.arrange(cluster, interrupt)
+			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+			ended := false
+			stdout := &writtenTo{}
+			env.Stdout = stdout
+			onTerminal(t, func(stderr *os.File, so func() string) {
+				env.Stderr = stderr
+				// The terminal gets the step's end within two seconds
+				// of it.
+				stdout.on = func() {
+					for until := time.Now().Add(2 * time.Second); !ended && time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
+						w := so()
+						ended = strings.Contains(w, "Waiting for certificates") && strings.LastIndex(w, shown) > strings.LastIndex(w, hidden)
+					}
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy"})
+				}()
+				select {
+				case <-done:
+				case <-time.After(30 * time.Second):
+					t.Error("the deploy didn't end")
+				}
+			})
+			if stdout.String() != c.want {
+				t.Errorf("the deploy printed %q, want %q", stdout.String(), c.want)
+			}
+			if !ended {
+				t.Error("the result was printed while the step of the certificates still ran")
+			}
+		})
+	}
+}
+
 // A second signal ends mooctl while its first is still being acted on.
 func TestASecondInterruptGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
 	cluster, home := deployingProd(t)
@@ -292,7 +371,7 @@ func TestASecondInterruptGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
 	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
 		t.Error("the cursor is hidden as mooctl exits")
 	}
-	if want := "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for the certificate of api.example.com\n"; screenOf(shown) != want {
+	if want := "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n    - api.example.com  requested\n    - web.example.com  requested\n"; screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
 	}
 }

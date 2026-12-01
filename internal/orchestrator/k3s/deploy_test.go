@@ -49,6 +49,7 @@ var (
 	crds           = schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
 	clusterIssuers = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}
 	certificates   = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	challenges     = schema.GroupVersionResource{Group: "acme.cert-manager.io", Version: "v1", Resource: "challenges"}
 	helmCharts     = schema.GroupVersionResource{Group: "helm.cattle.io", Version: "v1", Resource: "helmcharts"}
 )
 
@@ -88,6 +89,7 @@ func readyForApps(ctx context.Context) error {
 	for _, d := range []*unstructured.Unstructured{
 		definition("cert-manager.io", "ClusterIssuer", "clusterissuers", "Cluster"),
 		definition("cert-manager.io", "Certificate", "certificates", "Namespaced"),
+		definition("acme.cert-manager.io", "Challenge", "challenges", "Namespaced"),
 	} {
 		if _, err := objects.Resource(crds).Create(ctx, d, metav1.CreateOptions{}); err != nil {
 			return err
@@ -198,7 +200,6 @@ var resources = map[string]schema.GroupVersionResource{
 	"Certificate": certificates,
 }
 
-// create creates the objects of manifests.
 func create(ctx context.Context, manifests string) error {
 	dec := yamlDecoder(manifests)
 	for {
@@ -1095,28 +1096,36 @@ func certificate(app, status, message string) *unstructured.Unstructured {
 	}}
 }
 
+// uncertified is the error of a wait for certificates that gave up on
+// host alone, for why.
+func uncertified(err error, host, why string) bool {
+	var none *orchestrator.NoCertificateError
+	return errors.As(err, &none) && maps.Equal(none.Why, map[string]string{host: why})
+}
+
 func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
 	ctx := context.Background()
 	name := unique("cert")
 	b := deployer(t)
 	deploy(t, b, shop(name))
 
-	err := b.Certificate(within(t, 3*time.Second), name, name+".example.test", func(orchestrator.Progress) {})
-	if want := "it isn't asked for yet"; err == nil || err.Error() != want {
+	host := name + ".example.test"
+	err := b.Certificate(within(t, 3*time.Second), name, []string{host}, func(orchestrator.Progress) {})
+	if want := "it isn't asked for yet"; !uncertified(err, host, want) {
 		t.Errorf("Certificate with none asked for: %v, want %q", err, want)
 	}
 	certs := objects.Resource(certificates).Namespace(name)
 	if _, err := certs.Create(ctx, certificate(name, "False", "the challenge is pending"), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	err = b.Certificate(within(t, 3*time.Second), name, name+".example.test", func(orchestrator.Progress) {})
-	if want := "the challenge is pending"; err == nil || err.Error() != want {
+	err = b.Certificate(within(t, 3*time.Second), name, []string{host}, func(orchestrator.Progress) {})
+	if want := "the challenge is pending"; !uncertified(err, host, want) {
 		t.Errorf("Certificate with one that isn't issued: %v, want %q", err, want)
 	}
 
 	done := make(chan error, 1)
 	go func() {
-		done <- b.Certificate(within(t, time.Minute), name, name+".example.test", func(orchestrator.Progress) {})
+		done <- b.Certificate(within(t, time.Minute), name, []string{host}, func(orchestrator.Progress) {})
 	}()
 	blocked(t, done, 3*time.Second, "with the certificate not issued")
 	issued := certificate(name, "True", "issued")
@@ -1148,7 +1157,7 @@ func TestCertificateWaitsForTheCertificateAsItIsNow(t *testing.T) {
 	if created.GetGeneration() < 1 {
 		t.Fatalf("the Certificate's generation is %d, want one later than its condition's 0", created.GetGeneration())
 	}
-	if err := b.Certificate(within(t, 3*time.Second), name, name+".example.test", func(orchestrator.Progress) {}); err == nil || err.Error() != "issued for the host before" {
+	if err := b.Certificate(within(t, 3*time.Second), name, []string{name + ".example.test"}, func(orchestrator.Progress) {}); !uncertified(err, name+".example.test", "issued for the host before") {
 		t.Errorf("Certificate with a Ready condition of an earlier generation: %v, want it not issued", err)
 	}
 	// The update that sets the condition is a generation of its own.
@@ -1157,7 +1166,7 @@ func TestCertificateWaitsForTheCertificateAsItIsNow(t *testing.T) {
 	if _, err := certs.Update(context.Background(), c, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Certificate(within(t, time.Minute), name, name+".example.test", func(orchestrator.Progress) {}); err != nil {
+	if err := b.Certificate(within(t, time.Minute), name, []string{name + ".example.test"}, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Certificate with a Ready condition of its generation: %v", err)
 	}
 }
@@ -1178,7 +1187,7 @@ func TestCertificateWhoseContextEndsAsItReadsTheAppFailsWithTheCause(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Certificate(ctx, name, name+".example.test", func(orchestrator.Progress) {}); err == nil || err.Error() != cause.Error() {
+	if err := b.Certificate(ctx, name, []string{name + ".example.test"}, func(orchestrator.Progress) {}); err == nil || err.Error() != cause.Error() {
 		t.Errorf("Certificate: %v, want the context's cause alone", err)
 	}
 }
@@ -1207,12 +1216,17 @@ func TestADeployWhoseWorkloadsArentReadInTimeSaysSo(t *testing.T) {
 
 func TestCertificateOfAnAppTheClusterDoesntHaveIsErrNoApp(t *testing.T) {
 	b := deployer(t)
-	if err := b.Certificate(within(t, time.Minute), unique("absent"), unique("absent")+".example.test", func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
+	var told []orchestrator.Progress
+	tell := func(p orchestrator.Progress) { told = append(told, p) }
+	if err := b.Certificate(within(t, time.Minute), unique("absent"), []string{unique("absent") + ".example.test"}, tell); !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Certificate of an app never deployed: %v, want ErrNoApp", err)
 	}
 	// A namespace that isn't an app's.
-	if err := b.Certificate(within(t, time.Minute), "kube-system", "kube-system"+".example.test", func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
+	if err := b.Certificate(within(t, time.Minute), "kube-system", []string{"kube-system.example.test"}, tell); !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Certificate of the cluster's own namespace: %v, want ErrNoApp", err)
+	}
+	if len(told) != 0 {
+		t.Errorf("Certificate of an app the cluster doesn't have told %+v, want nothing", told)
 	}
 }
 
@@ -1233,7 +1247,7 @@ func TestACallOnAnEndedContextFailsAndADeployChangesNothing(t *testing.T) {
 		t.Errorf("a deploy on an ended context told the steps %v", steps)
 	}
 	absent(t, name)
-	if err := b.Certificate(ctx, there, there+".example.test", func(orchestrator.Progress) {}); !errors.Is(err, cause) {
+	if err := b.Certificate(ctx, there, []string{there + ".example.test"}, func(orchestrator.Progress) {}); !errors.Is(err, cause) {
 		t.Errorf("Certificate on an ended context: %v, want its cause", err)
 	}
 	if _, err := b.Nodes(ctx); !errors.Is(err, cause) {
@@ -1614,7 +1628,7 @@ func TestThroughAHostTheBackendReadsTheKubeconfigOnceAndDialsTheAPIThroughIt(t *
 	}
 	name := unique("through")
 	deploy(t, b, shop(name))
-	if err := b.Certificate(within(t, 2*time.Second), name, name+".example.test", func(orchestrator.Progress) {}); err == nil {
+	if err := b.Certificate(within(t, 2*time.Second), name, []string{name + ".example.test"}, func(orchestrator.Progress) {}); err == nil {
 		t.Error("Certificate with none asked for succeeded")
 	}
 	if _, err := b.Nodes(within(t, time.Minute)); err != nil {
@@ -1740,7 +1754,7 @@ func TestWithoutAHostEveryCallThatNeedsTheAPIFails(t *testing.T) {
 	_, running := b.Running(ctx)
 	for method, err := range map[string]error{
 		"Deploy":      b.Deploy(ctx, shop("shop"), func(orchestrator.Progress) {}),
-		"Certificate": b.Certificate(ctx, "shop", "shop"+".example.test", func(orchestrator.Progress) {}),
+		"Certificate": b.Certificate(ctx, "shop", []string{"shop.example.test"}, func(orchestrator.Progress) {}),
 		"Nodes":       nodes,
 		"Running":     running,
 	} {
@@ -1793,7 +1807,7 @@ func TestTheKubeconfigIsInNoErrorAndNoFile(t *testing.T) {
 	errs["an object the API refuses"] = b.Deploy(short(), manifestsOf(t, name, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\ndata: {a: [b]}"), step)
 	errs["a rollout that isn't ready in time"] = b.Deploy(short(), shop(name), step)
 	errs["a chart that isn't installed in time"] = b.Deploy(short(), chartOf(t, name, "one"), step)
-	errs["a certificate that isn't issued in time"] = b.Certificate(short(), name, name+".example.test", func(orchestrator.Progress) {})
+	errs["a certificate that isn't issued in time"] = b.Certificate(short(), name, []string{name + ".example.test"}, func(orchestrator.Progress) {})
 	lost := &controlPlane{kubeconfig: string(kubeconfig)}
 	c := k3s.Through(lost, k3s.Cluster{})
 	if _, err := c.Nodes(short()); err != nil {
@@ -2301,7 +2315,7 @@ func TestAnOperationThatCantReadTheAppSaysItLookedForIt(t *testing.T) {
 			return b.Remove(ctx, name, func(orchestrator.Progress) {})
 		},
 		"Certificate": func(b *k3s.Backend, ctx context.Context) error {
-			return b.Certificate(ctx, name, name+".example.test", func(orchestrator.Progress) {})
+			return b.Certificate(ctx, name, []string{name + ".example.test"}, func(orchestrator.Progress) {})
 		},
 		"Logs": func(b *k3s.Backend, ctx context.Context) error {
 			return b.Logs(ctx, name, orchestrator.LogOptions{Tail: 1}, io.Discard)
@@ -2510,20 +2524,20 @@ func TestCertificateWaitsForTheCertificateOfTheHostAskedForAmongAContainersTwo(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = b.Certificate(within(t, 3*time.Second), name, byDefault, func(orchestrator.Progress) {})
-	if want := "it isn't asked for yet"; err == nil || err.Error() != want {
+	err = b.Certificate(within(t, 3*time.Second), name, []string{byDefault}, func(orchestrator.Progress) {})
+	if want := "it isn't asked for yet"; !uncertified(err, byDefault, want) {
 		t.Errorf("Certificate of the default host, whose Certificate is issued for the names %q: %v, want %q", name+".example.test", err, want)
 	}
 	created.Object["spec"] = map[string]any{"dnsNames": []any{byDefault}}
 	if _, err := certs.Update(ctx, created, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Certificate(within(t, time.Minute), name, byDefault, func(orchestrator.Progress) {}); err != nil {
+	if err := b.Certificate(within(t, time.Minute), name, []string{byDefault}, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Certificate of the default host, whose certificate is issued: %v", err)
 	}
 	for _, host := range []string{own, name + "-cache.c1.example.test"} {
-		err := b.Certificate(within(t, 3*time.Second), name, host, func(orchestrator.Progress) {})
-		if want := "it isn't asked for yet"; err == nil || err.Error() != want {
+		err := b.Certificate(within(t, 3*time.Second), name, []string{host}, func(orchestrator.Progress) {})
+		if want := "it isn't asked for yet"; !uncertified(err, host, want) {
 			t.Errorf("Certificate of %q, which has none: %v, want %q", host, err, want)
 		}
 	}

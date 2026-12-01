@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/netip"
 	"reflect"
@@ -59,7 +60,7 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 			return f.Deploy(ctx, model.App{Name: "new"}, func(orchestrator.Progress) {})
 		},
 		"Certificate": func(f *orchestratortest.Fake) error {
-			return f.Certificate(ctx, "shop", "shop.example.test", func(orchestrator.Progress) {})
+			return f.Certificate(ctx, "shop", []string{"shop.example.test"}, func(orchestrator.Progress) {})
 		},
 		"Remove": func(f *orchestratortest.Fake) error { return f.Remove(ctx, "shop", func(orchestrator.Progress) {}) },
 		"Logs": func(f *orchestratortest.Fake) error {
@@ -216,7 +217,7 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 				err := errors.Join(
 					f.Deploy(ctx, deployed, func(orchestrator.Progress) {}),
 					f.CheckOnCluster(ctx, deployed),
-					f.Certificate(ctx, app, app+".example.test", func(orchestrator.Progress) {}),
+					f.Certificate(ctx, app, []string{app + ".example.test"}, func(orchestrator.Progress) {}),
 					f.Logs(ctx, app, orchestrator.LogOptions{}, io.Discard),
 					f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: node}, func(orchestrator.Progress) {}),
 					f.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}),
@@ -286,6 +287,17 @@ func TestAStepAndASlowWriterDontHoldTheFake(t *testing.T) {
 	}
 	if !slices.Equal(during, []int{0, 1, 1, 1}) {
 		t.Errorf("the cluster had %v apps at the two steps and the two tellings of web, want none when applying and the app from then on", during)
+	}
+
+	told := 0
+	err = f.Certificate(ctx, "shop", nil, func(orchestrator.Progress) {
+		if _, err := f.Apps(ctx); err != nil {
+			t.Error(err)
+		}
+		told++
+	})
+	if err != nil || told != 1 {
+		t.Errorf("Certificate: %v, after %d tellings, want its step told", err, told)
 	}
 
 	var wrote string
@@ -491,12 +503,28 @@ func TestTheFakeRefusesWhatItCantDo(t *testing.T) {
 	if err := f.Deploy(ctx, model.App{Name: "shop", Containers: []model.Container{{Name: "web", Host: "shop.example.test"}, {Name: "worker"}}}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Certificate(ctx, "blog", "shop.example.test", func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
-		t.Errorf("Certificate of an app the fake doesn't have: %v, want ErrNoApp", err)
+	var told []orchestrator.Progress
+	tell := func(p orchestrator.Progress) { told = append(told, p) }
+	if err := f.Certificate(ctx, "blog", []string{"shop.example.test"}, tell); !errors.Is(err, orchestrator.ErrNoApp) || len(told) != 0 {
+		t.Errorf("Certificate of an app the fake doesn't have: %v, after it told %+v; want ErrNoApp and nothing told", err, told)
 	}
+	const step = orchestrator.WaitingForCertificates
 	for _, host := range []string{"", "web", "blog.example.test"} {
-		if err := f.Certificate(ctx, "shop", host, func(orchestrator.Progress) {}); err == nil {
-			t.Errorf("Certificate of %q, which the app isn't served at, succeeded", host)
+		told = nil
+		err := f.Certificate(ctx, "shop", []string{host, "shop.example.test"}, tell)
+		var none *orchestrator.NoCertificateError
+		if want := map[string]string{host: "shop isn't served at " + host}; !errors.As(err, &none) || !maps.Equal(none.Why, want) {
+			t.Errorf("Certificate of %q, which the app isn't served at, and of its host: %v, want a NoCertificateError of %q", host, err, want)
+		}
+		want := []orchestrator.Progress{
+			{Step: step},
+			{Step: step, Item: host, State: "requested"},
+			{Step: step, Item: "shop.example.test", State: "requested"},
+			{Step: step, Item: host, State: "requested", Outcome: orchestrator.Failed},
+			{Step: step, Item: "shop.example.test", State: "issued", Outcome: orchestrator.Done},
+		}
+		if !slices.Equal(told, want) {
+			t.Errorf("Certificate of %q and of the app's host told\n%+v, want\n%+v", host, told, want)
 		}
 	}
 	if err := f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1"}, func(orchestrator.Progress) {}); err != nil {

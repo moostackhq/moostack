@@ -46,6 +46,18 @@ func TestCheckHostTakesHostNamesUpTo253Characters(t *testing.T) {
 	}
 }
 
+func TestANoCertificateErrorNamesEachHostWithWhyOrderedByHost(t *testing.T) {
+	err := &orchestrator.NoCertificateError{Why: map[string]string{}}
+	var want []string
+	for _, host := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		err.Why[host+".example.com"] = "the challenge is pending"
+		want = append(want, host+".example.com has no certificate yet: the challenge is pending")
+	}
+	if want := strings.Join(want, "; "); err.Error() != want {
+		t.Errorf("the error is %q, want %q", err.Error(), want)
+	}
+}
+
 // A host that is taken is lowercase letters, digits, hyphens and dots.
 func FuzzCheckHost(f *testing.F) {
 	for _, host := range []string{"console.c1.example.com", "a", "A", "a_b", "a..b", "-a", "a-", "a.b.", "a b", "a`b", "a\nb", ""} {

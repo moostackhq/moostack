@@ -200,7 +200,7 @@ containers:
 	for _, line := range []string{
 		"Building api for linux/amd64...\n", "Pushing api...\n", "Building jobs for linux/amd64...\n", "Pushing jobs...\n",
 		"Deployed shop to prod\nImage: " + api + "\nImage: " + jobs + "\nURL: https://api.example.com\nURL: https://shop.example.com\n",
-		"Waiting for the certificate of api.example.com...\nWarning: api.example.com has no certificate yet: the challenge is pending\nWaiting for the certificate of shop.example.com...\nDeployed shop to prod\n",
+		"Waiting for certificates...\n  api.example.com: requested\n  shop.example.com: requested\n  api.example.com: waiting for the challenge\n  shop.example.com: issued\nWarning: api.example.com has no certificate yet: the challenge is pending\nDeployed shop to prod\n",
 	} {
 		if !strings.Contains(out, line) {
 			t.Errorf("no %q in:\n%s", line, out)
@@ -209,7 +209,7 @@ containers:
 	if strings.Contains(out, "Building web") || strings.Contains(out, "Building cache") {
 		t.Errorf("built web or cache:\n%s", out)
 	}
-	if got, want := c.orch.made("Certificate"), []string{"Certificate shop api.example.com", "Certificate shop shop.example.com"}; !slices.Equal(got, want) {
+	if got, want := c.orch.made("Certificate"), []string{"Certificate shop api.example.com shop.example.com"}; !slices.Equal(got, want) {
 		t.Errorf("the certificates waited for were %q, want those of the containers with a host, %q", got, want)
 	}
 }

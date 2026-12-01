@@ -55,7 +55,6 @@ func golden(t *testing.T, name, got string) {
 	}
 }
 
-// goldenDir is where the golden files are.
 var goldenDir = func() string {
 	dir, err := filepath.Abs("testdata")
 	if err != nil {
@@ -273,7 +272,7 @@ secrets: [GREETING]
 	if got := c.orch.deployed["shop"]; !reflect.DeepEqual(got, want) {
 		t.Errorf("the app deployed was\n%+v, want\n%+v", got, want)
 	}
-	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com", "Certificate shop shop.example.com"}; !slices.Equal(calls, want) {
+	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
 		t.Errorf("the calls to the orchestrator were %q, want %q", calls, want)
 	}
 	if c.orch.hosts != 1 {
@@ -313,8 +312,8 @@ func TestADeployInterruptedWhileItWaitsForACertificateFailsWithoutAWarning(t *te
 	if strings.Contains(stderr.String(), "Warning") || stdout.String() != "Deployed web to prod\n" {
 		t.Errorf("the interrupted deploy printed %q on stdout and %q on stderr, want the result and no warning", stdout.String(), stderr.String())
 	}
-	if calls := c.orch.made("Certificate"); len(calls) != 1 {
-		t.Errorf("the certificates waited for after the interrupt were %q, want the first alone", calls)
+	if want := "Waiting for certificates...\n  api.example.com: requested\n  web.example.com: requested\n"; !strings.HasSuffix(stderr.String(), want) {
+		t.Errorf("the interrupted deploy said %q, want %q at its end", stderr.String(), want)
 	}
 }
 
@@ -474,7 +473,7 @@ func TestDeployOnAClusterWithADomainReportsADefaultHostAsItDoesAHost(t *testing.
 	golden(t, "deploy-default-host.stderr.golden", stderr)
 	want := []string{
 		"Check shop", "CheckOnCluster shop", "Deploy shop",
-		"Certificate shop shop-api.c1.example.com", "Certificate shop shop.example.com", "Certificate shop shop-web.c1.example.com",
+		"Certificate shop shop-api.c1.example.com shop.example.com shop-web.c1.example.com",
 	}
 	if calls := c.orch.made("")[setup:]; !slices.Equal(calls, want) {
 		t.Errorf("the calls to the orchestrator were %q, want %q", calls, want)
@@ -500,7 +499,7 @@ func TestDeployOnAClusterWithoutADomainGoesThroughAndReportsNoDefaultHost(t *tes
 	}
 	if want := "Deploying shop to prod\nConnecting to prod...\nApplying shop...\nWaiting for shop to be ready...\n" +
 		"  api: 0 of 1 running: starting\n  cache: 0 of 1 running: starting\n  web: 0 of 1 running: starting\n" +
-		"  api: 1 of 1 running\n  cache: 1 of 1 running\n  web: 1 of 1 running\nWaiting for the certificate of shop.example.com...\n"; stderr != want {
+		"  api: 1 of 1 running\n  cache: 1 of 1 running\n  web: 1 of 1 running\nWaiting for certificates...\n  shop.example.com: requested\n  shop.example.com: issued\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	if got := c.orch.made("Certificate"); !slices.Equal(got, []string{"Certificate shop shop.example.com"}) {
@@ -698,33 +697,131 @@ func TestADeployGivesTheDefaultHostOfTheDomainTheClusterHasAsItGetsTheOperationL
 	}
 }
 
-func TestADeploySaysWhichCertificateItWaitsForBeforeEachWaitAndPrintsItsResultAfterTheLast(t *testing.T) {
+func TestADeployWaitsForTheCertificatesOfAllItsHostsInOneStepAndPrintsItsResultAfterIt(t *testing.T) {
 	c, home := deployingProd(t)
 	withDomain(t, c, home, "c1.example.com")
 	appIn(t, asksForDefaultHosts)
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, &stdout)
 	env.Stderr = &stderr
-	var said []string
-	early := ""
+	said, early := "", ""
 	c.orch.onCertificate = func() {
-		lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
-		said = append(said, lines[len(lines)-1])
+		_, said, _ = strings.Cut(stderr.String(), "Waiting for certificates")
 		early += stdout.String()
 	}
 	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{
-		"Waiting for the certificate of shop-api.c1.example.com...",
-		"Waiting for the certificate of shop.example.com...",
-		"Waiting for the certificate of shop-web.c1.example.com...",
+	if want := "...\n  shop-api.c1.example.com: requested\n  shop.example.com: requested\n  shop-web.c1.example.com: requested\n"; said != want {
+		t.Errorf("as the certificates were waited for the step said %q, want %q", said, want)
 	}
-	if !slices.Equal(said, want) {
-		t.Errorf("the last line of standard error as each certificate was waited for: %q, want %q", said, want)
+	if got, want := c.orch.made("Certificate"), []string{"Certificate shop shop-api.c1.example.com shop.example.com shop-web.c1.example.com"}; !slices.Equal(got, want) {
+		t.Errorf("the certificates were waited for by the calls %q, want %q", got, want)
 	}
 	if early != "" || !strings.HasPrefix(stdout.String(), "Deployed shop to prod\n") {
 		t.Errorf("while certificates were waited for standard output held %q, and at the end %q; want nothing, then the result", early, stdout.String())
+	}
+}
+
+func TestADeployOfAnAppWithoutHostsWaitsForNoCertificates(t *testing.T) {
+	c, home := deployingProd(t)
+	appIn(t, "cluster: prod\nname: web\ncontainers:\n  web: {image: nginx}\n")
+	var stdout, stderr bytes.Buffer
+	env := fakeEnvFor(c, home, &stdout)
+	env.Stderr = &stderr
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := c.orch.made("Certificate"); len(calls) != 0 || strings.Contains(stderr.String(), "ertificate") || stdout.String() != "Deployed web to prod\n" {
+		t.Errorf("a deploy of an app without hosts made the calls %q, said %q and printed %q; want no wait for certificates and the result", calls, stderr.String(), stdout.String())
+	}
+}
+
+func TestADeployWarnsOfEachHostAWaitGaveUpOnInTheOrderOfItsURLs(t *testing.T) {
+	for range 20 {
+		c, home := deployingProd(t)
+		withDomain(t, c, home, "c1.example.com")
+		appIn(t, asksForDefaultHosts)
+		var stdout, stderr bytes.Buffer
+		env := fakeEnvFor(c, home, &stdout)
+		env.Stderr = &stderr
+		env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
+			return certifying{Orchestrator: c.orchestrator(h), err: &orchestrator.NoCertificateError{Why: map[string]string{
+				"shop-web.c1.example.com": "the order is pending",
+				"shop-api.c1.example.com": "the challenge is pending",
+			}}}
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+			t.Fatal(err)
+		}
+		if want := "Warning: shop-api.c1.example.com has no certificate yet: the challenge is pending\nWarning: shop-web.c1.example.com has no certificate yet: the order is pending\n"; !strings.HasSuffix(stderr.String(), want) || strings.Count(stderr.String(), "Warning") != 2 {
+			t.Fatalf("the deploy said %q, want %q at its end and no other warning", stderr.String(), want)
+		}
+		if want := "Deployed shop to prod\nURL: https://shop-api.c1.example.com\nURL: https://shop.example.com\nURL: https://shop-web.c1.example.com\n"; stdout.String() != want {
+			t.Fatalf("the deploy printed %q, want %q", stdout.String(), want)
+		}
+	}
+}
+
+func TestADeployInterruptedAsItsWaitForCertificatesEndsFailsWithTheInterruptOnlyIfTheWaitFailed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err              error
+		want, wantStdout string
+	}{
+		"the time is up":           {&orchestrator.NoCertificateError{Why: map[string]string{"api.example.com": "the challenge is pending"}}, "interrupted", "Deployed web to prod\n"},
+		"every certificate issued": {nil, "", "Deployed web to prod\nURL: https://api.example.com\nURL: https://web.example.com\n"},
+	} {
+		c, home := deployingProd(t)
+		appIn(t, twoHosts)
+		ctx, interrupt := context.WithCancelCause(t.Context())
+		var stdout, stderr bytes.Buffer
+		env := fakeEnvFor(c, home, &stdout)
+		env.Stderr = &stderr
+		env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
+			return certifying{Orchestrator: c.orchestrator(h), err: tc.err, before: func() { interrupt(errors.New("interrupted")) }}
+		}
+		err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy"})
+		if (tc.want == "") != (err == nil) || err != nil && err.Error() != tc.want {
+			t.Errorf("a deploy interrupted with %s: %v, want %q", name, err, tc.want)
+		}
+		if stdout.String() != tc.wantStdout || strings.Contains(stderr.String(), "Warning") {
+			t.Errorf("a deploy interrupted with %s printed %q and said %q, want %q and no warning", name, stdout.String(), stderr.String(), tc.wantStdout)
+		}
+	}
+}
+
+// certifying is an orchestrator whose Certificate runs before, if set,
+// and fails with err, with nothing told.
+type certifying struct {
+	orchestrator.Orchestrator
+	err    error
+	before func()
+}
+
+func (o certifying) Certificate(context.Context, string, []string, func(orchestrator.Progress)) error {
+	if o.before != nil {
+		o.before()
+	}
+	return o.err
+}
+
+func TestADeployWhoseCertificatesCantBeWaitedForWarnsOfEachHostAndSucceeds(t *testing.T) {
+	c, home := deployingProd(t)
+	appIn(t, twoHosts)
+	var stdout, stderr bytes.Buffer
+	env := fakeEnvFor(c, home, &stdout)
+	env.Stderr = &stderr
+	env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
+		return certifying{Orchestrator: c.orchestrator(h), err: errors.New("the cluster doesn't answer")}
+	}
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "Warning: api.example.com has no certificate yet: the cluster doesn't answer\nWarning: web.example.com has no certificate yet: the cluster doesn't answer\n"; !strings.HasSuffix(stderr.String(), want) {
+		t.Errorf("the deploy said %q, want %q at its end", stderr.String(), want)
+	}
+	if want := "Deployed web to prod\nURL: https://api.example.com\nURL: https://web.example.com\n"; stdout.String() != want {
+		t.Errorf("the deploy printed %q, want %q", stdout.String(), want)
 	}
 }
 
@@ -738,25 +835,6 @@ func appNameOf(deployFile string) string {
 // twoHosts is the deploy file of an app with two containers, each with
 // a host.
 const twoHosts = "cluster: prod\nname: web\ncontainers:\n  api: {image: nginx, port: 80, host: api.example.com}\n  web: {image: nginx, port: 80, host: web.example.com}\n"
-
-func TestADeployInterruptedInALaterWaitForACertificatePrintsItsResultWithoutURLs(t *testing.T) {
-	c, home := deployingProd(t)
-	appIn(t, twoHosts)
-	ctx, interrupt := context.WithCancelCause(t.Context())
-	waits := 0
-	c.orch.onCertificate = func() {
-		if waits++; waits == 2 {
-			interrupt(errors.New("interrupted"))
-		}
-	}
-	var stdout, stderr bytes.Buffer
-	env := fakeEnvFor(c, home, nil)
-	env.Stdout, env.Stderr = &stdout, &stderr
-	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy"})
-	if err == nil || err.Error() != "interrupted" || stdout.String() != "Deployed web to prod\n" || strings.Contains(stderr.String(), "Warning") {
-		t.Errorf("mooctl deploy: %v, printed %q and said %q; want the interrupt, the result without URLs and no warning", err, stdout.String(), stderr.String())
-	}
-}
 
 func TestADeployWhoseClusterFileCantBeReadAsItGetsTheLockFailsWithNothingCheckedOrBuilt(t *testing.T) {
 	c, home := deployingProd(t)
@@ -807,13 +885,13 @@ func (o losingTheLock) CheckOnCluster(ctx context.Context, app model.App) error 
 	return o.Orchestrator.CheckOnCluster(ctx, app)
 }
 
-func (o losingTheLock) Certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
+func (o losingTheLock) Certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
 	if o.cert {
 		if err := o.lose(ctx); err != nil {
 			return err
 		}
 	}
-	return o.Orchestrator.Certificate(ctx, app, host, tell)
+	return o.Orchestrator.Certificate(ctx, app, hosts, tell)
 }
 
 func TestADeployWhoseLockIsLostWhileItChecksTheClusterOrWaitsForACertificateEndsWithThat(t *testing.T) {

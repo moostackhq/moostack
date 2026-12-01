@@ -152,20 +152,34 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	var hosts []string
 	for _, c := range run.Containers {
-		for _, host := range run.Hosts(c) {
-			tell, end := telling(r, func(orchestrator.Step) string { return "Waiting for the certificate of " + host })
-			err := orch.Certificate(ctx, app.Name, host, tell)
-			end(err)
-			if err != nil {
-				if ctx.Err() != nil {
-					deployed(nil)
-					return context.Cause(ctx)
-				}
-				r.Warn("%s has no certificate yet: %v", host, err)
-			}
-			hosts = append(hosts, host)
+		hosts = append(hosts, run.Hosts(c)...)
+	}
+	if len(hosts) == 0 {
+		deployed(nil)
+		return nil
+	}
+	tell, end = telling(r, func(orchestrator.Step) string { return "Waiting for certificates" })
+	err = orch.Certificate(ctx, app.Name, hosts, tell)
+	if err != nil && ctx.Err() != nil {
+		end(err)
+		deployed(nil)
+		return context.Cause(ctx)
+	}
+	why := map[string]string{}
+	var none *orchestrator.NoCertificateError
+	if errors.As(err, &none) {
+		why = none.Why
+	} else if err != nil {
+		for _, host := range hosts {
+			why[host] = err.Error()
 		}
 	}
+	for _, host := range hosts {
+		if reason, without := why[host]; without {
+			r.Warn("%s has no certificate yet: %s", host, reason)
+		}
+	}
+	end(nil)
 	deployed(hosts)
 	return nil
 }

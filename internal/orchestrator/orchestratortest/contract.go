@@ -275,10 +275,10 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			started[p.Step] = true
 		}
 		told = nil
-		if err := o.Certificate(within(t), name, name+".example.test", tell); err != nil {
+		if err := o.Certificate(within(t), name, []string{name + ".example.test"}, tell); err != nil {
 			t.Fatalf("Certificate: %v", err)
 		}
-		starts("Certificate", orchestrator.WaitingForCertificate)
+		starts("Certificate", orchestrator.WaitingForCertificates)
 		if err := o.Remove(within(t), name, tell); err != nil {
 			t.Fatalf("Remove: %v", err)
 		}
@@ -370,7 +370,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		_, nodes := o.Nodes(ctx)
 		_, token := o.ConsoleToken(ctx)
 		for method, err := range map[string]error{
-			"Certificate":    o.Certificate(ctx, there, there+".example.test", func(orchestrator.Progress) {}),
+			"Certificate":    o.Certificate(ctx, there, []string{there + ".example.test"}, func(orchestrator.Progress) {}),
 			"CheckOnCluster": o.CheckOnCluster(ctx, shop(name)),
 			"Logs":           o.Logs(ctx, there, orchestrator.LogOptions{}, &bytes.Buffer{}),
 			"ContainerLogs":  o.ContainerLogs(ctx, running(t, o, there)[0].ID, orchestrator.LogOptions{}, &bytes.Buffer{}),
@@ -390,8 +390,33 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		o := cluster(t).Orchestrator
 		name := unique("certificate")
 		deploy(t, o, shop(name))
-		if err := o.Certificate(within(t), name, name+".example.test", func(orchestrator.Progress) {}); err != nil {
+		if err := o.Certificate(within(t), name, []string{name + ".example.test"}, func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("Certificate: %v", err)
+		}
+	})
+
+	t.Run("a wait for certificates gives up on the host the app isn't served at alone, tells it as failed last, and the app's host as issued", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		name := unique("uncertified")
+		deploy(t, o, shop(name))
+		served, other := name+".example.test", "other-"+name+".example.test"
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		last := map[string]orchestrator.Progress{}
+		err := o.Certificate(ctx, name, []string{other, served}, func(p orchestrator.Progress) {
+			if p.Item != "" {
+				if last[p.Item].Outcome == orchestrator.Failed {
+					t.Errorf("Certificate told %+v after it told the host as failed", p)
+				}
+				last[p.Item] = p
+			}
+		})
+		var none *orchestrator.NoCertificateError
+		if !errors.As(err, &none) || len(none.Why) != 1 || none.Why[other] == "" {
+			t.Fatalf("Certificate of %s, which the app isn't served at, and of its host: %v, want a NoCertificateError of that host alone, with why", other, err)
+		}
+		if last[other].Outcome != orchestrator.Failed || last[served] != (orchestrator.Progress{Step: orchestrator.WaitingForCertificates, Item: served, State: "issued", Outcome: orchestrator.Done}) {
+			t.Errorf("Certificate told %s last as %+v and %s as %+v, want the first failed and the second done as issued", other, last[other], served, last[served])
 		}
 	})
 
@@ -414,7 +439,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		return slices.Sorted(slices.Values(got.Hosts))
 	}
 
-	t.Run("under a cluster domain the container that asks for a default host is served at it and at its own host, with a certificate for each, and no other container is", func(t *testing.T) {
+	t.Run("under a cluster domain the container that asks for a default host is served at it and at its own host, with a certificate for each, waited for in one call that tells each host until it is issued, and no other container is", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name, domain := unique("asking"), unique("c")+".example.test"
 		app := asking(name, domain)
@@ -426,9 +451,28 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if got := served(t, o, name); !slices.Equal(got, want) {
 			t.Errorf("Hosts %q, want %q", got, want)
 		}
+		var told []orchestrator.Progress
+		if err := o.Certificate(within(t), name, want, func(p orchestrator.Progress) { told = append(told, p) }); err != nil {
+			t.Errorf("Certificate of %q: %v", want, err)
+		}
+		last := map[string]orchestrator.Progress{}
+		for i, p := range told {
+			switch {
+			case i == 0:
+				if p != (orchestrator.Progress{Step: orchestrator.WaitingForCertificates}) {
+					t.Errorf("Certificate told %+v first, want its step alone", p)
+				}
+			case p.Step != orchestrator.WaitingForCertificates || !slices.Contains(want, p.Item):
+				t.Errorf("Certificate told %+v, want a host of %q as an item of its step", p, want)
+			case last[p.Item].Outcome != orchestrator.Waiting:
+				t.Errorf("Certificate told %+v after it told the host as ended", p)
+			default:
+				last[p.Item] = p
+			}
+		}
 		for _, host := range want {
-			if err := o.Certificate(within(t), name, host, func(orchestrator.Progress) {}); err != nil {
-				t.Errorf("Certificate of %s: %v", host, err)
+			if p := last[host]; p.State != "issued" || p.Outcome != orchestrator.Done {
+				t.Errorf("Certificate told %s last as %+v, want it done as issued", host, p)
 			}
 		}
 		if err := o.CheckOnCluster(within(t), app); err != nil {
@@ -458,7 +502,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 				t.Errorf("Hosts after a deploy with the domain %q: %q, want %q", c.domain, got, c.want)
 			}
 		}
-		if err := o.Certificate(within(t), name, name+".example.test", func(orchestrator.Progress) {}); err != nil {
+		if err := o.Certificate(within(t), name, []string{name + ".example.test"}, func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("Certificate of the app's own host, without a domain: %v", err)
 		}
 	})
@@ -625,10 +669,8 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if domain == "" {
 				continue
 			}
-			for _, host := range hosts[first] {
-				if err := o.Certificate(within(t), first, host, func(orchestrator.Progress) {}); err != nil {
-					t.Errorf("Certificate of %s: %v", host, err)
-				}
+			if err := o.Certificate(within(t), first, hosts[first], func(orchestrator.Progress) {}); err != nil {
+				t.Errorf("Certificate of %q: %v", hosts[first], err)
 			}
 			// A deploy under the domain keeps what the domain gave.
 			deploy(t, o, both(domain))
@@ -762,8 +804,9 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if err := o.Logs(within(t), name, orchestrator.LogOptions{Tail: 10}, &bytes.Buffer{}); !errors.Is(err, orchestrator.ErrNoApp) {
 				t.Errorf("Logs of an app %s: %v, want ErrNoApp", when, err)
 			}
-			if err := o.Certificate(within(t), name, name+".example.test", func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
-				t.Errorf("Certificate of an app %s: %v, want ErrNoApp", when, err)
+			var told []orchestrator.Progress
+			if err := o.Certificate(within(t), name, []string{name + ".example.test"}, func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoApp) || len(told) != 0 {
+				t.Errorf("Certificate of an app %s: %v, after it told %+v; want ErrNoApp and nothing told", when, err, told)
 			}
 		}
 		absent("never deployed")

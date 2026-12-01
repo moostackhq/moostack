@@ -192,9 +192,10 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	return err
 }
 
-// Certificate fails for a host the app isn't served at. It tells
-// without holding the fake.
-func (f *Fake) Certificate(ctx context.Context, app, host string, tell func(orchestrator.Progress)) error {
+// Certificate tells each of hosts as requested, and then as issued, or
+// as failed if the app isn't served at it, which it fails with. It
+// tells without holding the fake.
+func (f *Fake) Certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Certificate")
 	a, ok := f.apps[app]
 	f.mu.Unlock()
@@ -204,11 +205,25 @@ func (f *Fake) Certificate(ctx context.Context, app, host string, tell func(orch
 	if !ok {
 		return orchestrator.ErrNoApp
 	}
-	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificate})
-	if slices.Contains(hosts(a), host) {
-		return nil
+	const step = orchestrator.WaitingForCertificates
+	tell(orchestrator.Progress{Step: step})
+	for _, host := range hosts {
+		tell(orchestrator.Progress{Step: step, Item: host, State: "requested"})
 	}
-	return fmt.Errorf("%s isn't served at %s", app, host)
+	served := hostsOf(a)
+	why := map[string]string{}
+	for _, host := range hosts {
+		if slices.Contains(served, host) {
+			tell(orchestrator.Progress{Step: step, Item: host, State: "issued", Outcome: orchestrator.Done})
+			continue
+		}
+		tell(orchestrator.Progress{Step: step, Item: host, State: "requested", Outcome: orchestrator.Failed})
+		why[host] = fmt.Sprintf("%s isn't served at %s", app, host)
+	}
+	if len(why) > 0 {
+		return &orchestrator.NoCertificateError{Why: why}
+	}
+	return nil
 }
 
 // Remove tells without holding the fake, and fails with the app kept
@@ -316,7 +331,7 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 				s.Images = append(s.Images, c.Image)
 			}
 		}
-		s.Hosts = hosts(a)
+		s.Hosts = hostsOf(a)
 		s.Ready = s.Want
 		apps = append(apps, s)
 	}
@@ -358,9 +373,9 @@ func (f *Fake) running() []model.Running {
 	return running
 }
 
-// hosts are the hosts a is served at: each container's own, then its
+// hostsOf are the hosts a is served at: each container's own, then its
 // default host.
-func hosts(a model.App) []string {
+func hostsOf(a model.App) []string {
 	var out []string
 	for _, c := range a.Containers {
 		out = append(out, a.Hosts(c)...)
