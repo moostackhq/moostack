@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -340,5 +342,36 @@ func TestTheRegistryKeepsTheImageThatRuns(t *testing.T) {
 	}
 	if got := liveOf(t, c, "web/web"); got != running {
 		t.Errorf("after a failed deploy the registry keeps %q, and %s runs", got, running)
+	}
+}
+
+func TestABuildSweepsTheDirectoriesOfBuildsWhoseProcessHasEndedAndNoOthers(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	ended := exec.Command("true")
+	if err := ended.Run(); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(os.TempDir(), buildDirPrefix+strconv.Itoa(ended.Process.Pid)+"-123")
+	kept := []string{
+		filepath.Join(os.TempDir(), buildDirPrefix+strconv.Itoa(os.Getpid())+"-123"),
+		filepath.Join(os.TempDir(), "mooctl-console-123"),
+		filepath.Join(os.TempDir(), buildDirPrefix+"x-123"),
+	}
+	for _, dir := range append([]string{gone}, kept...) {
+		if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "console"), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweepBuildDirs()
+	if _, err := os.Stat(gone); err == nil {
+		t.Error("the directory of a build whose process has ended is left")
+	}
+	for _, dir := range kept {
+		if _, err := os.Stat(filepath.Join(dir, "console")); err != nil {
+			t.Errorf("%s is gone: %v", filepath.Base(dir), err)
+		}
 	}
 }

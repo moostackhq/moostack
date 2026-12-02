@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -657,12 +658,14 @@ func TestACommandCutWhileItConnectsEndsWithTheCauseAlone(t *testing.T) {
 		{"root@h1", []string{"logs", "web"}},
 		{"root@h1", []string{"console"}},
 		{"root@h1", []string{"cluster", "domain", "--remove", "--yes"}},
+		{"root@h1", []string{"cluster", "domain", "c1.example.com"}},
 	} {
 		t.Run(strings.Join(tc.args, " ")+" at "+tc.at, func(t *testing.T) {
 			c, home := fakeProd(t)
 			mustRun(t, c, home, "cluster", "node-add", "root@h1")
 			mustRun(t, c, home, "cluster", "node-add", "root@h2")
 			hasApp(t, c)
+			c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
 			ctx, interrupt := context.WithCancelCause(t.Context())
 			defer interrupt(nil)
 			var out bytes.Buffer

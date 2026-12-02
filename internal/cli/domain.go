@@ -14,6 +14,7 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
 func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
@@ -41,7 +42,12 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 	}
-	ctx, stop := interrupt.Context(ctx, env.Exit)
+	r := newReport(env)
+	defer r.Close()
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		r.Close()
+		env.Exit(code)
+	})
 	defer stop()
 	d, err := openCluster(env, cmd)
 	if err != nil {
@@ -69,32 +75,39 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	var resolved []netip.Addr
 	switch {
 	case domain == "" && was == "":
-		say(env, "Removing the domain of %s", d.Cluster.Ref)
+		r.Say("Removing the domain of %s", d.Cluster.Ref)
 	case domain == "":
-		say(env, "Removing the domain %s from %s", was, d.Cluster.Ref)
+		r.Say("Removing the domain %s from %s", was, d.Cluster.Ref)
 	case domain == was:
-		say(env, "Giving %s the domain %s", d.Cluster.Ref, domain)
+		r.Say("Giving %s the domain %s", d.Cluster.Ref, domain)
 	default:
 		if was == "" {
-			say(env, "Giving %s the domain %s", d.Cluster.Ref, domain)
+			r.Say("Giving %s the domain %s", d.Cluster.Ref, domain)
 		} else {
-			say(env, "Moving %s from the domain %s to %s", d.Cluster.Ref, was, domain)
+			r.Say("Moving %s from the domain %s to %s", d.Cluster.Ref, was, domain)
 		}
-		say(env, "Looking up %s...", host)
+		looking := r.Step("Looking up " + host)
 		resolved, err = lookup(ctx, env, host)
 		var dns *net.DNSError
 		switch {
 		case ctx.Err() != nil:
-			return context.Cause(ctx)
+			err = context.Cause(ctx)
 		case errors.As(err, &dns) && dns.IsNotFound, err == nil && len(resolved) == 0:
-			return recordToCreate(domain, nodes)
+			err = recordToCreate(domain, nodes)
 		case errors.As(err, &dns):
-			return fmt.Errorf("looking up %s: %s", host, dns.Err)
+			err = fmt.Errorf("looking up %s: %s", host, dns.Err)
 		case err != nil:
-			return fmt.Errorf("looking up %s: %w", host, err)
+			err = fmt.Errorf("looking up %s: %w", host, err)
 		}
+		if err != nil {
+			looking.Fail()
+			return err
+		}
+		looking.Done()
 	}
 
+	connecting := r.Step("Connecting to " + d.Cluster.Ref)
+	defer connecting.Fail()
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
 		return err
@@ -113,7 +126,8 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
 	if d.Cluster.Domain == domain {
-		if err := serveUnder(ctx, env, orch, domain, was); err != nil {
+		connecting.Done()
+		if err := serveUnder(ctx, r, orch, domain, was); err != nil {
 			return fmt.Errorf("%w; run %s again", err, again(domain))
 		}
 		message := "domain " + domain
@@ -133,9 +147,10 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d.Cluster.Domain != was {
 		return errors.New("the cluster's domain changed in the remote meanwhile; run again")
 	}
+	connecting.Done()
 
 	if domain == "" {
-		if err := serveUnder(ctx, env, orch, "", was); err != nil {
+		if err := serveUnder(ctx, r, orch, "", was); err != nil {
 			return fmt.Errorf("%w; run %s again", err, again(domain))
 		}
 		if err := d.SetDomain(""); err != nil {
@@ -151,26 +166,23 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	// moved says the call that moves the default hosts was made.
 	moved := false
 	err = func() error {
-		say(env, "Adding the console's route at %s...", host)
-		if err := orch.ServeConsoleAt(ctx, host); err != nil {
-			return fmt.Errorf("adding the console's route at %s: %w", host, err)
+		if err := inStep(r, "adding the console's route at "+host, func() error { return orch.ServeConsoleAt(ctx, host) }); err != nil {
+			return err
 		}
 		url := consoleURLAt(host)
-		say(env, "Waiting for %s to answer...", url)
-		said := ""
-		err := awaitLoginPage(ctx, ingressClient(cpClient, resolved, true), url, func(err error) {
-			if state := err.Error(); state != said {
-				say(env, "  %s", state)
-				said = state
-			}
+		waiting := r.Step("Waiting for " + url + " to answer")
+		err := awaitLoginPage(ctx, ingressClient(cpClient, resolved, true), url, func(err error) { waiting.State("%s", err) })
+		if err != nil {
+			waiting.Fail()
+			return err
+		}
+		waiting.Done()
+		err = inStep(r, "serving the default hosts under "+domain, func() error {
+			moved = true
+			return orch.ServeDefaultHostsUnder(ctx, domain)
 		})
 		if err != nil {
 			return err
-		}
-		say(env, "Serving the default hosts under %s...", domain)
-		moved = true
-		if err := orch.ServeDefaultHostsUnder(ctx, domain); err != nil {
-			return fmt.Errorf("serving the default hosts under %s: %w", domain, err)
 		}
 		return d.SetDomain(domain)
 	}()
@@ -183,14 +195,12 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 			wasHost, rerun = clusterdir.ConsoleHost(was), again(was)
 			moveConsole, moveHosts = "moving the console's route back to "+wasHost, "moving the default hosts back under "+was
 		}
-		say(env, "%s...", capitalized(moveConsole))
-		if uerr := orch.ServeConsoleAt(undo, wasHost); uerr != nil {
-			err = errors.Join(err, fmt.Errorf("%s: %w; run %s again", moveConsole, uerr, rerun))
+		if uerr := inStep(r, moveConsole, func() error { return orch.ServeConsoleAt(undo, wasHost) }); uerr != nil {
+			err = errors.Join(err, fmt.Errorf("%w; run %s again", uerr, rerun))
 		}
 		if moved {
-			say(env, "%s...", capitalized(moveHosts))
-			if uerr := orch.ServeDefaultHostsUnder(undo, was); uerr != nil {
-				err = errors.Join(err, fmt.Errorf("%s: %w; run %s again", moveHosts, uerr, rerun))
+			if uerr := inStep(r, moveHosts, func() error { return orch.ServeDefaultHostsUnder(undo, was) }); uerr != nil {
+				err = errors.Join(err, fmt.Errorf("%w; run %s again", uerr, rerun))
 			}
 		}
 		return err
@@ -232,40 +242,37 @@ func again(domain string) string {
 
 // serveUnder has the console answer at its host under domain and every
 // container that asks served at its default host under it, or neither
-// without a domain, saying each as a step. Without a domain, the step
+// without a domain, each as a step of r. Without a domain, the step
 // names the console's host under was, the domain the cluster file had,
 // or any name if it had none.
-func serveUnder(ctx context.Context, env Env, orch orchestrator.Orchestrator, domain, was string) error {
+func serveUnder(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, domain, was string) error {
 	if domain == "" {
-		step := "removing the console's route at any name"
+		route := "removing the console's route at any name"
 		if was != "" {
-			step = "removing the console's route at " + clusterdir.ConsoleHost(was)
+			route = "removing the console's route at " + clusterdir.ConsoleHost(was)
 		}
-		say(env, "%s...", capitalized(step))
-		if err := orch.ServeConsoleAt(ctx, ""); err != nil {
-			return fmt.Errorf("%s: %w", step, err)
+		if err := inStep(r, route, func() error { return orch.ServeConsoleAt(ctx, "") }); err != nil {
+			return err
 		}
-		say(env, "Removing the default hosts...")
-		if err := orch.ServeDefaultHostsUnder(ctx, ""); err != nil {
-			return fmt.Errorf("removing the default hosts: %w", err)
-		}
-		return nil
+		return inStep(r, "removing the default hosts", func() error { return orch.ServeDefaultHostsUnder(ctx, "") })
 	}
 	host := clusterdir.ConsoleHost(domain)
-	say(env, "Adding the console's route at %s...", host)
-	if err := orch.ServeConsoleAt(ctx, host); err != nil {
-		return fmt.Errorf("adding the console's route at %s: %w", host, err)
+	if err := inStep(r, "adding the console's route at "+host, func() error { return orch.ServeConsoleAt(ctx, host) }); err != nil {
+		return err
 	}
-	say(env, "Serving the default hosts under %s...", domain)
-	if err := orch.ServeDefaultHostsUnder(ctx, domain); err != nil {
-		return fmt.Errorf("serving the default hosts under %s: %w", domain, err)
-	}
-	return nil
+	return inStep(r, "serving the default hosts under "+domain, func() error { return orch.ServeDefaultHostsUnder(ctx, domain) })
 }
 
-// capitalized is s with its first letter, an ASCII one, in upper case.
-func capitalized(s string) string {
-	return strings.ToUpper(s[:1]) + s[1:]
+// inStep runs do as a step of r whose label is what, capitalized. If
+// do fails, the step fails, and inStep returns do's error after what.
+func inStep(r *tui.Report, what string, do func() error) error {
+	step := r.Step(strings.ToUpper(what[:1]) + what[1:])
+	if err := do(); err != nil {
+		step.Fail()
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	step.Done()
+	return nil
 }
 
 // lookup asks env's Lookup, or else the machine's resolver, for the

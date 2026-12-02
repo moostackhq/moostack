@@ -4,14 +4,20 @@ package cli
 
 import (
 	"archive/tar"
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
@@ -19,8 +25,8 @@ import (
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
-// These tests compile the console with the go command and build its
-// image with the Docker of the machine they run on.
+// The tests that -short skips compile the console with the go command
+// and build its image with the Docker of the machine they run on.
 
 // thisCheckout is the Moostack checkout these tests are part of. It
 // is to be called before anything changes the working directory.
@@ -236,5 +242,187 @@ func TestDevIsNotListedInHelp(t *testing.T) {
 	}
 	if out := mustRun(t, c, home, "dev", "console", "--help"); !strings.Contains(out, "deploy") {
 		t.Errorf("mooctl dev console --help doesn't list deploy:\n%s", out)
+	}
+}
+
+// fakeGo is a go command whose build prints a line on standard output
+// and writes the file it is to build. With a file called fails in dir
+// it prints seven lines on standard error and fails, and with one
+// called hang it makes one called started there and sleeps for a
+// minute.
+func fakeGo(t *testing.T) (path, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	script := `#!/bin/sh
+fake='` + dir + `'
+if [ -e "$fake/fails" ]; then
+	for i in 1 2 3 4 5 6 7; do echo "#$i a line of the compiler" >&2; done
+	exit 1
+fi
+echo "a line of the compiler"
+if [ -e "$fake/hang" ]; then touch "$fake/started"; exec sleep 60; fi
+while [ $# -gt 0 ]; do
+	if [ "$1" = -o ]; then echo console > "$2"; fi
+	shift
+done
+`
+	path = filepath.Join(dir, "go")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path, dir
+}
+
+// inFakeCheckout makes the working directory one with what dev console
+// deploy reads of a checkout.
+func inFakeCheckout(t *testing.T) {
+	t.Helper()
+	checkout := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(checkout, "cmd", "console"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"LICENSE", filepath.Join("cmd", "console", "Dockerfile")} {
+		if err := os.WriteFile(filepath.Join(checkout, file), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(checkout)
+}
+
+// devDeployOn runs mooctl dev console deploy in ctx on c, with fake go
+// and docker commands, and returns standard output, standard error and
+// the command's error. It calls arrange, if set, with the go command's
+// directory before it runs.
+func devDeployOn(t *testing.T, ctx context.Context, c *fakeCluster, home string, arrange func(goDir string)) (stdout, stderr string, err error) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	env := fakeEnvFor(c, home, &out)
+	env.Stderr = &errOut
+	env.Docker, _ = fakeDocker(t)
+	var goDir string
+	env.Go, goDir = fakeGo(t)
+	if arrange != nil {
+		arrange(goDir)
+	}
+	err = New(env).Run(ctx, []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
+	return out.String(), errOut.String(), err
+}
+
+func TestWhatDevConsoleDeployPrints(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	inFakeCheckout(t)
+	stdout, stderr, err := devDeployOn(t, t.Context(), c, home, nil)
+	if err != nil {
+		t.Fatalf("mooctl dev console deploy: %v\n%s", err, stderr)
+	}
+	golden(t, "dev-console-deploy.stderr.golden", stderr)
+	golden(t, "dev-console-deploy.stdout.golden", regexp.MustCompile(`@sha256:[0-9a-f]{64}\n$`).ReplaceAllString(stdout, "@sha256:<digest>\n"))
+}
+
+func TestACompileThatFailsLeavesItsOutputUnderItsStepAndTheConsoleThatRuns(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	runs := c.consoleRuns
+	inFakeCheckout(t)
+	stdout, stderr, err := devDeployOn(t, t.Context(), c, home, func(goDir string) {
+		os.WriteFile(filepath.Join(goDir, "fails"), nil, 0o644)
+	})
+	if err == nil || err.Error() != "compiling the console: exit status 1" {
+		t.Errorf("mooctl dev console deploy whose compile fails: %v, want the compiler's exit alone", err)
+	}
+	want := "Deploying the console of . to prod\nConnecting to prod...\nCompiling the console for linux/amd64...\n"
+	for i := range 7 {
+		want += "#" + strconv.Itoa(i+1) + " a line of the compiler\n"
+	}
+	if stdout != "" || stderr != want {
+		t.Errorf("it printed %q and said %q, want %q", stdout, stderr, want)
+	}
+	if c.consoleRuns != runs || c.locked {
+		t.Errorf("the console runs from %s, want it left at %s; the operation lock is held: %t", c.consoleRuns, runs, c.locked)
+	}
+}
+
+func TestDevConsoleDeployInterruptedWhileItCompilesFailsWithTheInterruptAndLeavesTheConsoleThatRuns(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	runs := c.consoleRuns
+	inFakeCheckout(t)
+	t.Setenv("TMPDIR", t.TempDir())
+	ctx, interrupt := context.WithCancelCause(t.Context())
+	defer interrupt(nil)
+	var swept []string
+	stdout, stderr, err := devDeployOn(t, ctx, c, home, func(goDir string) {
+		compiling(goDir, func() {
+			entries, _ := os.ReadDir(os.TempDir())
+			for _, e := range entries {
+				if m := buildDirName.FindStringSubmatch(e.Name()); m != nil && m[1] == strconv.Itoa(os.Getpid()) {
+					swept = append(swept, e.Name())
+				}
+			}
+			interrupt(errors.New("interrupted"))
+		})
+	})
+	if len(swept) != 1 {
+		t.Errorf("while it compiled, the temporary directory held %q of this process that a later build sweeps, want the one it compiles into", swept)
+	}
+	if left, _ := os.ReadDir(os.TempDir()); len(left) != 0 {
+		t.Errorf("the interrupted deploy left %d entries in the temporary directory", len(left))
+	}
+	if err == nil || err.Error() != "interrupted" || stdout != "" {
+		t.Errorf("mooctl dev console deploy interrupted while it compiles: %v, printed %q; want the interrupt alone\n%s", err, stdout, stderr)
+	}
+	if strings.Contains(stderr, "Building") || c.consoleRuns != runs || c.locked {
+		t.Errorf("it said %q and the console runs from %s, want nothing built and it left at %s; the operation lock is held: %t", stderr, c.consoleRuns, runs, c.locked)
+	}
+}
+
+// compiling tells the go command of goDir to hang, and calls do once it
+// has started, or after 30 seconds.
+func compiling(goDir string, do func()) {
+	os.WriteFile(filepath.Join(goDir, "hang"), nil, 0o644)
+	go func() {
+		for range 300 {
+			if _, err := os.Stat(filepath.Join(goDir, "started")); err == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		do()
+	}()
+}
+
+func TestDevConsoleDeployWhoseLockIsLostWhileItCompilesEndsAndLeavesTheConsoleThatRuns(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	runs := c.consoleRuns
+	inFakeCheckout(t)
+	start := time.Now()
+	stdout, stderr, err := devDeployOn(t, t.Context(), c, home, func(goDir string) {
+		compiling(goDir, func() { c.dropLock() })
+	})
+	if err == nil || err.Error() != errLockLost.Error() || stdout != "" || time.Since(start) > 30*time.Second {
+		t.Errorf("mooctl dev console deploy whose lock is lost while it compiles: %v after %s, printed %q; want %v at once\n%s", err, time.Since(start).Round(time.Second), stdout, errLockLost, stderr)
+	}
+	if strings.Contains(stderr, "Building") || c.consoleRuns != runs {
+		t.Errorf("it said %q and the console runs from %s, want nothing built and it left at %s", stderr, c.consoleRuns, runs)
+	}
+}
+
+func TestDevConsoleDeployCutWhileItConnectsEndsWithTheCauseAlone(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	inFakeCheckout(t)
+	ctx, interrupt := context.WithCancelCause(t.Context())
+	defer interrupt(nil)
+	var out bytes.Buffer
+	env := fakeEnvFor(c, home, &out)
+	env.Connect = cutAt(c, "root@h1", func() { interrupt(errors.New("interrupted")) })
+	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
+	if err == nil || err.Error() != "interrupted" || c.locked {
+		t.Errorf("mooctl dev console deploy cut while it connects: %v, want the interrupt alone; the operation lock is held: %t\n%s", err, c.locked, out.String())
+	}
+	if want := "Deploying the console of . to prod\nConnecting to prod...\n"; out.String() != want {
+		t.Errorf("it said %q, want %q", out.String(), want)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/urfave/cli/v3"
@@ -38,7 +39,6 @@ func init() {
 	}
 }
 
-// devConsoleDeploy is mooctl dev console deploy.
 func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	checkout := "."
 	switch cmd.NArg() {
@@ -63,6 +63,9 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	r.Say("Deploying the console of %s to %s", checkout, d.Cluster.Ref)
+	connecting := r.Step("Connecting to " + d.Cluster.Ref)
+	defer connecting.Fail()
 	if err := updateFromRemote(ctx, d.Path); err != nil {
 		return err
 	}
@@ -76,7 +79,6 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if !ok {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl cluster node-add", d.Cluster.Ref)
 	}
-	say(env, "Deploying the console of %s to %s", checkout, d.Cluster.Ref)
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
 		return err
@@ -87,24 +89,29 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer release()
+	connecting.Done()
 
 	// The image's build context: the binary, the licence and the
 	// Dockerfile.
-	build, err := os.MkdirTemp("", "mooctl-console-")
+	build, err := os.MkdirTemp("", buildDirPrefix+strconv.Itoa(os.Getpid())+"-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(build)
-	say(env, "Compiling the console for linux/%s...", cp.Architecture)
+	compiling := r.Step("Compiling the console for linux/" + cp.Architecture)
 	compile := exec.CommandContext(ctx, cmp.Or(env.Go, "go"), "build", "-trimpath", "-ldflags=-s", "-o", filepath.Join(build, "console"), "./cmd/console")
 	compile.Dir = checkout
 	compile.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+cp.Architecture, "CGO_ENABLED=0")
-	if out, err := compile.CombinedOutput(); err != nil {
+	compile.Stdout, compile.Stderr = compiling.Output(), compiling.Output()
+	if err := compile.Run(); err != nil {
 		if ctx.Err() != nil {
+			compiling.Interrupt()
 			return context.Cause(ctx)
 		}
-		return fmt.Errorf("compiling the console: %w\n%s", err, strings.TrimSpace(string(out)))
+		compiling.Fail()
+		return fmt.Errorf("compiling the console: %w", err)
 	}
+	compiling.Done()
 	if err := os.Chmod(filepath.Join(build, "console"), 0o755); err != nil {
 		return err
 	}

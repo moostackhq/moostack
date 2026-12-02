@@ -83,7 +83,7 @@ func TestClusterDomainSetsTheDomainOnceTheConsoleAnswersAtItsName(t *testing.T) 
 	if want := "Cluster domain: c1.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\nServing the default hosts under c1.example.com...\n"; stderr != want {
+	if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\nServing the default hosts under c1.example.com...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	d := prodDir(t, home)
@@ -269,7 +269,7 @@ func TestClusterDomainSaysEachReasonItWaitsOnceAndSetsTheDomainWhenTheConsoleAns
 		if err != nil {
 			t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
 		}
-		if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\n  it answered 404\nServing the default hosts under c1.example.com...\n"; stderr != want {
+		if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\n  it answered 404\nServing the default hosts under c1.example.com...\n"; stderr != want {
 			t.Errorf("standard error is %q, want %q", stderr, want)
 		}
 		if took := time.Since(start); took != 6*time.Second {
@@ -346,7 +346,7 @@ func TestClusterDomainOfTheDomainThatIsSetChangesNothingAndSaysSo(t *testing.T) 
 	head, lookups, dials := headOf(t, home), len(c.lookups), len(c.ingressDials)
 	manifest := c.orch.Fake.ConsoleHost()
 	stdout, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com")
-	if err != nil || stdout != "c1.example.com is the cluster domain of prod already\n" || stderr != "Giving prod the domain c1.example.com\nAdding the console's route at console.c1.example.com...\nServing the default hosts under c1.example.com...\n" {
+	if err != nil || stdout != "c1.example.com is the cluster domain of prod already\n" || stderr != "Giving prod the domain c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nServing the default hosts under c1.example.com...\n" {
 		t.Errorf("mooctl cluster domain of the domain that is set: %v, printed %q and said %q", err, stdout, stderr)
 	}
 	if headOf(t, home) != head || len(c.lookups) != lookups || len(c.ingressDials) != dials || c.orch.Fake.ConsoleHost() != manifest || c.locked {
@@ -865,8 +865,6 @@ func TestWithoutALookupOfItsOwnTheMachinesResolverIsAsked(t *testing.T) {
 	}
 }
 
-// The console's host of a domain that is taken is a host the port
-// takes.
 func FuzzTheConsolesHostOfADomainIsAHostThePortTakes(f *testing.F) {
 	for _, domain := range []string{"c1.example.com", "example.com", "a.b", strings.Repeat(strings.Repeat("a", 49)+".", 4) + strings.Repeat("a", 45), "C1.example.com", "c1.example.com.", "192.0.2.10", "c_1.example.com", ""} {
 		f.Add(domain)
@@ -1012,7 +1010,7 @@ func TestAChangeWithYesMovesTheConsoleAndEveryDefaultHostAtOnce(t *testing.T) {
 	if want := "Cluster domain: c2.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Moving prod from the domain c1.example.com to c2.example.com\nLooking up console.c2.example.com...\nAdding the console's route at console.c2.example.com...\nWaiting for https://console.c2.example.com/console/login to answer...\nServing the default hosts under c2.example.com...\n"; stderr != want {
+	if want := "Moving prod from the domain c1.example.com to c2.example.com\nLooking up console.c2.example.com...\nConnecting to prod...\nAdding the console's route at console.c2.example.com...\nWaiting for https://console.c2.example.com/console/login to answer...\nServing the default hosts under c2.example.com...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	on(t, c, home, "c2.example.com")
@@ -1181,7 +1179,7 @@ func TestARemovalTakesAwayTheConsolesNameAndEveryDefaultHostAndADomainSetAgainBr
 	if want := "Removed the cluster domain c1.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Removing the domain c1.example.com from prod\nRemoving the console's route at console.c1.example.com...\nRemoving the default hosts...\n"; stderr != want {
+	if want := "Removing the domain c1.example.com from prod\nConnecting to prod...\nRemoving the console's route at console.c1.example.com...\nRemoving the default hosts...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	on(t, c, home, "")
@@ -1217,7 +1215,7 @@ func TestARemovalOfAClusterWithoutADomainTakesAwayWhatAKilledMooctlLeft(t *testi
 		t.Fatal(err)
 	}
 	stdout, stderr, err := domainOn(t, ctx, c, home, "--remove", "--yes")
-	if err != nil || stdout != "prod has no cluster domain\n" || stderr != "Removing the domain of prod\nRemoving the console's route at any name...\nRemoving the default hosts...\n" {
+	if err != nil || stdout != "prod has no cluster domain\n" || stderr != "Removing the domain of prod\nConnecting to prod...\nRemoving the console's route at any name...\nRemoving the default hosts...\n" {
 		t.Errorf("mooctl cluster domain --remove --yes of a cluster without a domain: %v, printed %q and said %q", err, stdout, stderr)
 	}
 	on(t, c, home, "")
@@ -1493,7 +1491,7 @@ func TestARemovalOfADomainThatAnotherMachineRemovedMeanwhileNamesTheHostItTakesA
 	c.hosts["root@h1"].files[AppliedCommitFile] = git(t, other, "rev-parse", "HEAD") + "\n"
 
 	stdout, stderr, err := domainOn(t, t.Context(), c, home, "--remove", "--yes")
-	if want := "Removing the domain c1.example.com from prod\nRemoving the console's route at console.c1.example.com...\nRemoving the default hosts...\n"; err != nil || stdout != "prod has no cluster domain\n" || stderr != want {
+	if want := "Removing the domain c1.example.com from prod\nConnecting to prod...\nRemoving the console's route at console.c1.example.com...\nRemoving the default hosts...\n"; err != nil || stdout != "prod has no cluster domain\n" || stderr != want {
 		t.Errorf("a removal of a domain another machine removed meanwhile: %v, printed %q and said %q\nwant %q", err, stdout, stderr, want)
 	}
 	on(t, c, home, "")

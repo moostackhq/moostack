@@ -49,8 +49,8 @@ func TestConsolePrintsTheURLAndATokenAndOpensTheBrowser(t *testing.T) {
 	if strings.Contains(stderr, c.tokens[0]) {
 		t.Errorf("standard error holds the token:\n%s", stderr)
 	}
-	if stderr != "" {
-		t.Errorf("standard error is %q for a console that answers at once", stderr)
+	if stderr != "Connecting to prod...\nGetting a login token...\n" {
+		t.Errorf("standard error is %q for a console that answers at once, want its two steps", stderr)
 	}
 }
 
@@ -87,8 +87,8 @@ func TestConsoleWaitsUntilTheLoginPageAnswers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("mooctl console: %v\n%s", err, stderr)
 		}
-		if stderr != "Waiting for the console...\n" {
-			t.Errorf("standard error is %q", stderr)
+		if want := "Connecting to prod...\nWaiting for the console...\n  it answered 404\nGetting a login token...\n"; stderr != want {
+			t.Errorf("standard error is %q, want %q", stderr, want)
 		}
 		if len(opened) != 1 || !strings.Contains(stdout, "Token: ") {
 			t.Errorf("standard output is %q, and the browser opened %q", stdout, opened)
@@ -105,9 +105,12 @@ func TestConsoleGivesUpAfter2MinutesOnAnIngressThatStalls(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c.consolePageAfter, c.consolePageStalls = 2, true
 		start := time.Now()
-		stdout, _, opened, err := consoleOn(t, c, home, nil)
+		stdout, stderr, opened, err := consoleOn(t, c, home, nil)
 		if err == nil || !strings.HasPrefix(err.Error(), "the console doesn't answer at https://192.0.2.10/console/login: ") {
 			t.Errorf("mooctl console: %v", err)
+		}
+		if want := "Connecting to prod...\nWaiting for the console...\n  it answered 404\n  context deadline exceeded\n"; stderr != want {
+			t.Errorf("standard error is %q, want %q", stderr, want)
 		}
 		if stdout != "" || len(opened) != 0 || len(c.tokens) != 0 {
 			t.Errorf("standard output is %q, the browser opened %q, and %d tokens were issued", stdout, opened, len(c.tokens))
@@ -144,7 +147,7 @@ func TestABrowserThatCantBeOpenedIsNoError(t *testing.T) {
 	if err != nil {
 		t.Errorf("mooctl console without a browser: %v", err)
 	}
-	if !strings.HasPrefix(stdout, "URL: https://192.0.2.10/console/login\nToken: ") || stderr != "" {
+	if !strings.HasPrefix(stdout, "URL: https://192.0.2.10/console/login\nToken: ") || stderr != "Connecting to prod...\nGetting a login token...\n" {
 		t.Errorf("standard output is %q and standard error %q", stdout, stderr)
 	}
 }
@@ -171,7 +174,7 @@ func TestConsoleWaitsForAConsoleThatIsntRunningAndIssuesNoTokenMeanwhile(t *test
 		if err == nil || err.Error() != "the console doesn't answer at https://192.0.2.10/console/login: it answered 404" {
 			t.Errorf("mooctl console on a cluster whose console never runs: %v", err)
 		}
-		if stdout != "" || stderr != "Waiting for the console...\n" || len(opened) != 0 || len(c.orch.made("ConsoleToken")) != 0 {
+		if stdout != "" || stderr != "Connecting to prod...\nWaiting for the console...\n  it answered 404\n" || len(opened) != 0 || len(c.orch.made("ConsoleToken")) != 0 {
 			t.Errorf("it printed %q, said %q, opened %q and asked for %d tokens", stdout, stderr, opened, len(c.orch.made("ConsoleToken")))
 		}
 		if took := time.Since(start); took != 2*time.Minute {
@@ -246,4 +249,47 @@ func (h *lineHook) Write(p []byte) (int, error) {
 		h.do()
 	}
 	return len(p), nil
+}
+
+func TestWhatConsolePrints(t *testing.T) {
+	c, home := fakeProd(t)
+	run := func(t *testing.T) string {
+		t.Helper()
+		stdout, stderr, _, err := consoleOn(t, c, home, nil)
+		text := "$ mooctl console\n" + stderr + stdout
+		if err != nil {
+			text += "Error: " + err.Error() + "\n"
+		}
+		return text
+	}
+	transcript := run(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	transcript += run(t)
+	synctest.Test(t, func(t *testing.T) {
+		c.pageProbes, c.consolePageAfter = 0, 2
+		transcript += run(t)
+		c.orch.Fail("ConsoleToken", errors.New("the console isn't running"))
+		c.pageProbes = 0
+		transcript += run(t)
+		c.consolePageAfter = 1 << 30
+		transcript += run(t)
+	})
+	golden(t, "console.golden", transcript)
+}
+
+func TestConsoleInterruptedWhileItGetsTheTokenFailsWithTheCauseAloneAndPrintsNoToken(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	var out bytes.Buffer
+	env := fakeEnvFor(c, home, &out)
+	env.Stderr = &lineHook{on: "Getting a login token...", do: func() { cancel(errors.New("interrupted")) }}
+	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "console"})
+	if err == nil || err.Error() != "interrupted" {
+		t.Errorf("mooctl console interrupted while it gets the token: %v, want the interrupt alone", err)
+	}
+	if out.Len() != 0 || len(c.tokens) != 0 {
+		t.Errorf("it printed %q, and %d tokens were issued", out.String(), len(c.tokens))
+	}
 }

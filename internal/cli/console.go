@@ -20,7 +20,6 @@ import (
 	"github.com/moostackhq/moostack/internal/interrupt"
 )
 
-// consoleCommand is mooctl console.
 func consoleCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:   "console",
@@ -36,12 +35,16 @@ const dialTimeout = 3 * time.Second
 // consoleTimeout is how long the console's login page gets to answer.
 const consoleTimeout = 2 * time.Minute
 
-// console is mooctl console.
 func console(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 0); err != nil {
 		return err
 	}
-	ctx, stop := interrupt.Context(ctx, env.Exit)
+	r := newReport(env)
+	defer r.Close()
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		r.Close()
+		env.Exit(code)
+	})
 	defer stop()
 	d, err := openCluster(env, cmd)
 	if err != nil {
@@ -54,8 +57,10 @@ func console(ctx context.Context, env Env, cmd *cli.Command) error {
 	if !ok {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl cluster node-add", d.Cluster.Ref)
 	}
+	step := r.Step("Connecting to " + d.Cluster.Ref)
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
+		step.Fail()
 		return err
 	}
 	defer cpClient.Close()
@@ -68,19 +73,29 @@ func console(ctx context.Context, env Env, cmd *cli.Command) error {
 		url = consoleURLAt(clusterdir.ConsoleHost(d.Cluster.Domain))
 	}
 	waiting := false
-	err = awaitLoginPage(ctx, ingressClient(cpClient, []netip.Addr{address}, false), url, func(error) {
+	err = awaitLoginPage(ctx, ingressClient(cpClient, []netip.Addr{address}, false), url, func(err error) {
 		if !waiting {
-			say(env, "Waiting for the console...")
+			step.Done()
+			step = r.Step("Waiting for the console")
 			waiting = true
 		}
+		step.State("%s", err)
 	})
 	if err != nil {
+		step.Fail()
 		return err
 	}
+	step.Done()
+	step = r.Step("Getting a login token")
 	token, err := orchestratorThrough(env, cpClient).ConsoleToken(ctx)
 	if err != nil {
+		step.Fail()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return fmt.Errorf("getting a login token: %w", err)
 	}
+	step.Done()
 	fmt.Fprintf(env.Stdout, "URL: %s\nToken: %s\n", url, token)
 	if env.Browser != nil {
 		env.Browser(url)

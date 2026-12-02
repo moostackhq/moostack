@@ -56,6 +56,9 @@ type Report struct {
 	// terminal, above the cursor.
 	drawn  []int
 	closed bool
+	// midLine says the last line a command's output wrote through a
+	// pipe has no line break.
+	midLine bool
 }
 
 // New is a Report written to out.
@@ -87,6 +90,9 @@ func (r *Report) Close() {
 	r.mu.Lock()
 	s := r.step
 	r.closed = true
+	if !r.o.Terminal {
+		r.endLine()
+	}
 	r.mu.Unlock()
 	if s != nil {
 		s.end(false, false)
@@ -97,11 +103,26 @@ func (r *Report) Close() {
 func (r *Report) print(lines ...string) {
 	if !r.o.Terminal {
 		for _, l := range lines {
-			fmt.Fprintln(r.out, l)
+			r.plain(l)
 		}
 		return
 	}
 	r.draw(lines)
+}
+
+// plain writes line through a pipe, on a line of its own.
+func (r *Report) plain(line string) {
+	r.endLine()
+	fmt.Fprintln(r.out, line)
+}
+
+// endLine ends the line a command's output left without its line
+// break through a pipe.
+func (r *Report) endLine() {
+	if r.midLine {
+		io.WriteString(r.out, "\n")
+		r.midLine = false
+	}
 }
 
 // Step is a step of the operation, from Report.Step until Done or Fail.
@@ -142,7 +163,7 @@ func (r *Report) Step(label string) *Step {
 		return s
 	}
 	if !r.o.Terminal {
-		fmt.Fprintln(r.out, s.label+"...")
+		r.plain(s.label + "...")
 		close(s.stopped)
 		return s
 	}
@@ -185,7 +206,7 @@ func (s *Step) State(format string, args ...any) {
 	}
 	s.state = text
 	if !s.r.o.Terminal {
-		fmt.Fprintln(s.r.out, "  "+text)
+		s.r.plain("  " + text)
 	}
 }
 
@@ -210,6 +231,9 @@ func (w stepOutput) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	if !r.o.Terminal {
+		if len(p) > 0 {
+			r.midLine = p[len(p)-1] != '\n'
+		}
 		return r.out.Write(p)
 	}
 	lines := strings.Split(s.partial+string(p), "\n")
@@ -246,6 +270,9 @@ func (s *Step) end(ok, output bool) {
 		return
 	}
 	s.ended = true
+	if !r.o.Terminal {
+		r.endLine()
+	}
 	r.mu.Unlock()
 	defer close(s.over)
 	if !r.o.Terminal {
@@ -325,6 +352,6 @@ func (it *Item) set(end itemEnd, text string) {
 	same := it.state == text
 	it.end, it.state = end, text
 	if !r.o.Terminal && !same {
-		fmt.Fprintf(r.out, "  %s: %s\n", it.name, text)
+		r.plain("  " + it.name + ": " + text)
 	}
 }

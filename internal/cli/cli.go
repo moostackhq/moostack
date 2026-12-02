@@ -333,11 +333,6 @@ func keyOptions(env Env, cmd *cli.Command, t terminal.Terminal) secretstore.KeyO
 	return secretstore.KeyOptions{Home: env.Home, SSHKey: cmd.String("ssh-key"), Terminal: t, Out: env.Stderr}
 }
 
-// say prints a line of progress.
-func say(env Env, format string, args ...any) {
-	fmt.Fprintf(env.Stderr, format+"\n", args...)
-}
-
 // newReport is the report of a command's operation, written to
 // env.Stderr.
 func newReport(env Env) *tui.Report {

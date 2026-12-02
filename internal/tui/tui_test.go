@@ -585,3 +585,36 @@ func TestAFailedStepsOutputIsShownWithoutEscapeSequences(t *testing.T) {
 		}
 	}
 }
+
+func TestThroughAPipeWhatFollowsOutputWithoutALineBreakIsOnALineOfItsOwn(t *testing.T) {
+	const built = "Building web...\n#1 a line\n#2 no line break"
+	for name, c := range map[string]struct {
+		next func(r *Report, s *Step)
+		want string
+	}{
+		"the next step": {func(r *Report, s *Step) {
+			s.Done()
+			r.Step("Pushing web").Done()
+		}, built + "\nPushing web...\n"},
+		"a state":              {func(_ *Report, s *Step) { s.State("linking") }, built + "\n  linking\n"},
+		"an item":              {func(_ *Report, s *Step) { s.Item("web").State("linking") }, built + "\n  web: linking\n"},
+		"a warning":            {func(r *Report, _ *Step) { r.Warn("web is large") }, built + "\nWarning: web is large\n"},
+		"a line":               {func(r *Report, _ *Step) { r.Say("Built web") }, built + "\nBuilt web\n"},
+		"more output":          {func(_ *Report, s *Step) { s.Output().Write([]byte(" and more\n")) }, built + " and more\n"},
+		"the step done":        {func(_ *Report, s *Step) { s.Done() }, built + "\n"},
+		"the step failed":      {func(_ *Report, s *Step) { s.Fail() }, built + "\n"},
+		"the step interrupted": {func(_ *Report, s *Step) { s.Interrupt() }, built + "\n"},
+		"the report's end":     {func(r *Report, _ *Step) { r.Close() }, built + "\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			r := New(&out, Options{})
+			s := r.Step("Building web")
+			s.Output().Write([]byte("#1 a line\n#2 no line break"))
+			c.next(r, s)
+			if out.String() != c.want {
+				t.Errorf("the report wrote %q, want %q", out.String(), c.want)
+			}
+		})
+	}
+}

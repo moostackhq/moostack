@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1473,5 +1475,437 @@ func TestRemovingAClusterOnATerminalPrintsItsResultOnceItsLastStepHasEndedAndThe
 		"Warning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall\n it there.\n"
 	if got := screenOf(written); !strings.HasSuffix(got, want) {
 		t.Errorf("the terminal shows:\n%s\nwant it to end with:\n%s", got, want)
+	}
+}
+
+// shows calls do once so, what a terminal was written so far, holds
+// text.
+func shows(so func() string, text string, do func()) {
+	go func() {
+		for range 200 {
+			if strings.Contains(so(), text) {
+				do()
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+}
+
+func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	const (
+		giving     = "Giving prod the domain c1.example.com\n"
+		routed     = giving + "✓ Looking up console.c1.example.com\n✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n"
+		unanswered = routed + "✗ Waiting for https://console.c1.example.com/console/login to answer  it answe…\n"
+		moving     = "Moving prod from the domain c1.example.com to c2.example.com\n✓ Looking up console.c2.example.com\n✓ Connecting to prod\n" +
+			"✓ Adding the console's route at console.c2.example.com\n"
+		removing = "Removing the domain c1.example.com from prod\n✓ Connecting to prod\n"
+	)
+	broken := errors.New("the control plane's disk is full")
+	for name, c := range map[string]struct {
+		// set says the cluster has the domain c1.example.com.
+		set     bool
+		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
+		// unanswered, if set, has the console never answer, and runs once
+		// the wait for it shows its state.
+		unanswered func(c *fakeCluster, interrupt context.CancelCauseFunc)
+		args       []string
+		want       string
+	}{
+		"a domain": {
+			want: routed + "✓ Waiting for https://console.c1.example.com/console/login to answer\n✓ Serving the default hosts under c1.example.com\n",
+		},
+		"a name that doesn't resolve": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { delete(c.dns, "console.c1.example.com") },
+			want:    giving + "✗ Looking up console.c1.example.com\n",
+		},
+		"an interrupt while the name is looked up": {
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
+				c.onLookup = func() { interrupt(errors.New("interrupted")) }
+				c.lookupFails = &net.DNSError{Err: "operation was canceled", Name: "console.c1.example.com"}
+			},
+			want: giving + "✗ Looking up console.c1.example.com\n",
+		},
+		"a control plane that can't be reached": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
+			want:    giving + "✓ Looking up console.c1.example.com\n✗ Connecting to prod\n",
+		},
+		"a lock another operation holds": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
+			want:    giving + "✓ Looking up console.c1.example.com\n✗ Connecting to prod\n",
+		},
+		"a route that can't be added, nor removed": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.orch.Fail("ServeConsoleAt", broken) },
+			want: giving + "✓ Looking up console.c1.example.com\n✓ Connecting to prod\n✗ Adding the console's route at console.c1.example.com\n" +
+				"✗ Removing the console's route at console.c1.example.com\n",
+		},
+		"an interrupt while the console is waited for": {
+			unanswered: func(_ *fakeCluster, interrupt context.CancelCauseFunc) { interrupt(errors.New("interrupted")) },
+			want:       unanswered + "✓ Removing the console's route at console.c1.example.com\n",
+		},
+		"a lock lost while the console is waited for": {
+			unanswered: func(c *fakeCluster, _ context.CancelCauseFunc) { c.dropLock() },
+			want:       unanswered + "✓ Removing the console's route at console.c1.example.com\n",
+		},
+		"default hosts that can't be served": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.onDefaultHosts = func(domain string) {
+					if domain == "" {
+						c.orch.Fail("ServeDefaultHostsUnder", nil)
+					} else {
+						c.orch.Fail("ServeDefaultHostsUnder", broken)
+					}
+				}
+			},
+			want: routed + "✓ Waiting for https://console.c1.example.com/console/login to answer\n✗ Serving the default hosts under c1.example.com\n" +
+				"✓ Removing the console's route at console.c1.example.com\n✓ Removing the default hosts\n",
+		},
+		"the domain that is set": {
+			set:  true,
+			want: giving + "✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n✓ Serving the default hosts under c1.example.com\n",
+		},
+		"another domain": {
+			set:  true,
+			args: []string{"c2.example.com", "--yes"},
+			want: moving + "✓ Waiting for https://console.c2.example.com/console/login to answer\n✓ Serving the default hosts under c2.example.com\n",
+		},
+		"another domain, interrupted while the console is waited for": {
+			set:        true,
+			unanswered: func(_ *fakeCluster, interrupt context.CancelCauseFunc) { interrupt(errors.New("interrupted")) },
+			args:       []string{"c2.example.com", "--yes"},
+			want: moving + "✗ Waiting for https://console.c2.example.com/console/login to answer  it answe…\n" +
+				"✓ Moving the console's route back to console.c1.example.com\n",
+		},
+		"another domain, its lock lost while the console is waited for": {
+			set:        true,
+			unanswered: func(c *fakeCluster, _ context.CancelCauseFunc) { c.dropLock() },
+			args:       []string{"c2.example.com", "--yes"},
+			want: moving + "✗ Waiting for https://console.c2.example.com/console/login to answer  it answe…\n" +
+				"✓ Moving the console's route back to console.c1.example.com\n",
+		},
+		"another domain whose default hosts can't be served, nor moved back": {
+			set:     true,
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.orch.Fail("ServeDefaultHostsUnder", broken) },
+			args:    []string{"c2.example.com", "--yes"},
+			want: moving + "✓ Waiting for https://console.c2.example.com/console/login to answer\n✗ Serving the default hosts under c2.example.com\n" +
+				"✓ Moving the console's route back to console.c1.example.com\n✗ Moving the default hosts back under c1.example.com\n",
+		},
+		"a removal": {
+			set:  true,
+			args: []string{"--remove", "--yes"},
+			want: removing + "✓ Removing the console's route at console.c1.example.com\n✓ Removing the default hosts\n",
+		},
+		"a removal whose default hosts can't be removed": {
+			set:     true,
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.orch.Fail("ServeDefaultHostsUnder", broken) },
+			args:    []string{"--remove", "--yes"},
+			want:    removing + "✓ Removing the console's route at console.c1.example.com\n✗ Removing the default hosts\n",
+		},
+		"a removal from a cluster without a domain": {
+			args: []string{"--remove", "--yes"},
+			want: "Removing the domain of prod\n✓ Connecting to prod\n✓ Removing the console's route at any name\n✓ Removing the default hosts\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := prodWithANode(t)
+			cluster.dns["console.c2.example.com"] = cluster.dns["console.c1.example.com"]
+			if c.set {
+				if _, stderr, err := domainOn(t, t.Context(), cluster, home, "c1.example.com"); err != nil {
+					t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
+				}
+			}
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			defer interrupt(nil)
+			if c.arrange != nil {
+				c.arrange(cluster, interrupt)
+			}
+			if c.args == nil {
+				c.args = []string{"c1.example.com"}
+			}
+			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+			written := onTerminal(t, func(stderr *os.File, so func() string) {
+				env.Stderr = stderr
+				if c.unanswered != nil {
+					cluster.consolePageAfter = 1 << 30
+					shows(so, "it answe", func() { c.unanswered(cluster, interrupt) })
+				}
+				ends(t, ctx, env, append([]string{"-c", "prod", "cluster", "domain"}, c.args...)...)
+			})
+			if got := cutState.ReplaceAllString(screenOf(written), "to answer  it answe…"); got != c.want {
+				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
+			}
+			cursorBack(t, written)
+		})
+	}
+}
+
+func TestAClustersDomainOnATerminalIsPrintedOnceItsLastStepHasEnded(t *testing.T) {
+	cluster, home := prodWithANode(t)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	written := onTerminal(t, func(tty *os.File, so func() string) {
+		env.Stderr, env.Stdout = tty, tty
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+	})
+	const shown = "\x1b[?25h"
+	if result := strings.Index(written, "Cluster domain: c1.example.com"); result < 0 || result < strings.LastIndex(written, shown) {
+		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
+	}
+	if want := "✓ Serving the default hosts under c1.example.com\nCluster domain: c1.example.com\n"; !strings.HasSuffix(screenOf(written), want) {
+		t.Errorf("the terminal shows:\n%s\nwant it to end with:\n%s", screenOf(written), want)
+	}
+}
+
+// twice interrupts mooctl twice once waiting is closed, and returns
+// what the terminal was written, by so, as mooctl exits by exited.
+func twice(t *testing.T, waiting <-chan struct{}, exited <-chan struct{}, so func() string) string {
+	t.Helper()
+	<-waiting
+	for range 2 {
+		syscall.Kill(os.Getpid(), syscall.SIGINT)
+		time.Sleep(200 * time.Millisecond)
+	}
+	select {
+	case <-exited:
+		time.Sleep(200 * time.Millisecond)
+		return so()
+	case <-time.After(10 * time.Second):
+		t.Error("the second interrupt didn't end mooctl")
+		return ""
+	}
+}
+
+func TestASecondInterruptOfAClustersDomainGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
+	cluster, home := prodWithANode(t)
+	waiting, release := make(chan struct{}), make(chan struct{})
+	cluster.onLookup = func() {
+		close(waiting)
+		<-release
+	}
+	exited := make(chan struct{}, 1)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	var shown string
+	onTerminal(t, func(stderr *os.File, so func() string) {
+		env.Stderr = stderr
+		env.Exit = func(int) { exited <- struct{}{} }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+		}()
+		shown = twice(t, waiting, exited, so)
+		close(release)
+		<-done
+	})
+	const hidden, back = "\x1b[?25l", "\x1b[?25h"
+	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
+		t.Error("the cursor is hidden as mooctl exits")
+	}
+	if want := "Giving prod the domain c1.example.com\n✗ Looking up console.c1.example.com\n"; screenOf(shown) != want {
+		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
+	}
+}
+
+func TestConsoleOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	for name, c := range map[string]struct {
+		arrange func(c *fakeCluster)
+		// unanswered says the console never answers, and the command is
+		// interrupted once the wait for it shows its state.
+		unanswered bool
+		want       string
+	}{
+		"a console that answers": {
+			want: "✓ Connecting to prod\n✓ Getting a login token\n",
+		},
+		"a control plane that can't be reached": {
+			arrange: func(c *fakeCluster) { c.hosts["root@h1"].unreachable = true },
+			want:    "✗ Connecting to prod\n",
+		},
+		"a token that can't be read": {
+			arrange: func(c *fakeCluster) { c.orch.Fail("ConsoleToken", errors.New("the console isn't running")) },
+			want:    "✓ Connecting to prod\n✗ Getting a login token\n",
+		},
+		"an interrupt while the console is waited for": {
+			unanswered: true,
+			want:       "✓ Connecting to prod\n✗ Waiting for the console  it answered 404\n",
+		},
+		"a token that can't be read once the console answered the second request": {
+			arrange: func(c *fakeCluster) {
+				c.pageProbes, c.consolePageAfter = 0, 1
+				c.orch.Fail("ConsoleToken", errors.New("the console isn't running"))
+			},
+			want: "✓ Connecting to prod\n✓ Waiting for the console\n✗ Getting a login token\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := fakeProd(t)
+			mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+			if c.arrange != nil {
+				c.arrange(cluster)
+			}
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			defer interrupt(nil)
+			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+			written := onTerminal(t, func(stderr *os.File, so func() string) {
+				env.Stderr = stderr
+				if c.unanswered {
+					cluster.consolePageAfter = 1 << 30
+					shows(so, "it answered 404", func() { interrupt(errors.New("interrupted")) })
+				}
+				ends(t, ctx, env, "-c", "prod", "console")
+			})
+			if got := stepTime.ReplaceAllString(screenOf(written), ""); got != c.want {
+				t.Errorf("the terminal shows, but for the time a step took:\n%s\nwant:\n%s", got, c.want)
+			}
+			cursorBack(t, written)
+		})
+	}
+}
+
+// cutState matches the end of the line of a wait for the console at
+// its name that failed, with the time it took if it shows one.
+var cutState = regexp.MustCompile(`to answer(  [0-9]+s)?  it a[a-z]*…`)
+
+// stepTime matches the time a step took, under a minute, as a terminal
+// shows it.
+var stepTime = regexp.MustCompile(`  [0-9]+s`)
+
+func TestConsoleOnATerminalPrintsTheURLAndTheTokenOnceItsLastStepHasEnded(t *testing.T) {
+	cluster, home := fakeProd(t)
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	written := onTerminal(t, func(tty *os.File, so func() string) {
+		env.Stderr, env.Stdout = tty, tty
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "console"})
+	})
+	const shown = "\x1b[?25h"
+	if result := strings.Index(written, "URL: "); result < 0 || result < strings.LastIndex(written, shown) {
+		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
+	}
+	if want := "✓ Connecting to prod\n✓ Getting a login token\nURL: https://192.0.2.10/console/login\nToken: " + cluster.tokens[0] + "\n"; screenOf(written) != want {
+		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
+	}
+}
+
+func TestASecondInterruptOfConsoleGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
+	cluster, home := fakeProd(t)
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+	waiting, release := make(chan struct{}), make(chan struct{})
+	exited := make(chan struct{}, 1)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	env.Connect = func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
+		close(waiting)
+		<-release
+		return cluster.connect(ctx, target, key)
+	}
+	var shown string
+	onTerminal(t, func(stderr *os.File, so func() string) {
+		env.Stderr = stderr
+		env.Exit = func(int) { exited <- struct{}{} }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "console"})
+		}()
+		shown = twice(t, waiting, exited, so)
+		close(release)
+		<-done
+	})
+	const hidden, back = "\x1b[?25l", "\x1b[?25h"
+	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
+		t.Error("the cursor is hidden as mooctl exits")
+	}
+	if want := "✗ Connecting to prod\n"; screenOf(shown) != want {
+		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
+	}
+}
+
+func TestASecondInterruptWhileAClustersDomainIsMovedBackGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
+	cluster, home := prodWithANode(t)
+	waiting, release := make(chan struct{}), make(chan struct{})
+	cluster.orch.onDefaultHosts = func(domain string) {
+		if domain != "" {
+			cluster.orch.Fail("ServeDefaultHostsUnder", errors.New("the control plane's disk is full"))
+			return
+		}
+		cluster.orch.Fail("ServeDefaultHostsUnder", nil)
+		close(waiting)
+		<-release
+	}
+	exited := make(chan struct{}, 1)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	var shown string
+	onTerminal(t, func(stderr *os.File, so func() string) {
+		env.Stderr = stderr
+		env.Exit = func(int) { exited <- struct{}{} }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+		}()
+		shown = twice(t, waiting, exited, so)
+		close(release)
+		<-done
+	})
+	const hidden, back = "\x1b[?25l", "\x1b[?25h"
+	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
+		t.Error("the cursor is hidden as mooctl exits")
+	}
+	want := "Giving prod the domain c1.example.com\n✓ Looking up console.c1.example.com\n✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n" +
+		"✓ Waiting for https://console.c1.example.com/console/login to answer\n✗ Serving the default hosts under c1.example.com\n" +
+		"✓ Removing the console's route at console.c1.example.com\n✗ Removing the default hosts\n"
+	if screenOf(shown) != want {
+		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
+	}
+}
+
+func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATerminal(t *testing.T) {
+	c, home := prodWithANode(t)
+	c.dns["console.c3.example.com"] = c.dns["console.c1.example.com"]
+	remote := withRemote(t, c, home)
+	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
+		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	git(t, home, "clone", "--quiet", remote, other)
+	git(t, other, "config", "user.name", "Other")
+	git(t, other, "config", "user.email", "other@example.com")
+	theirs, err := clusterdir.Open(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := theirs.SetDomain("c2.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	git(t, other, "commit", "--quiet", "-am", "domain c2.example.com")
+	git(t, other, "push", "--quiet")
+	c.hosts["root@h1"].files[AppliedCommitFile] = git(t, other, "rev-parse", "HEAD") + "\n"
+
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"a change":  {[]string{"c3.example.com", "--yes"}, "Moving prod from the domain c1.example.com to c3.example.com\n✓ Looking up console.c3.example.com\n✗ Connecting to prod\n"},
+		"a removal": {[]string{"--remove", "--yes"}, "Removing the domain c1.example.com from prod\n✗ Connecting to prod\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Each run starts from a directory that lacks the remote's commit.
+			d := prodDir(t, home)
+			git(t, d.Path, "reset", "--quiet", "--hard", "HEAD")
+			env := fakeEnvFor(c, home, &bytes.Buffer{})
+			var runErr error
+			written := onTerminal(t, func(stderr *os.File, so func() string) {
+				env.Stderr = stderr
+				runErr = New(env).Run(t.Context(), append([]string{"mooctl", "-c", "prod", "cluster", "domain"}, tc.args...))
+			})
+			if runErr == nil || runErr.Error() != "the cluster's domain changed in the remote meanwhile; run again" {
+				t.Fatalf("the command: %v", runErr)
+			}
+			if got := screenOf(written); got != tc.want {
+				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, tc.want)
+			}
+			cursorBack(t, written)
+			// The directory is back at the commit before the remote's.
+			git(t, d.Path, "reset", "--quiet", "--hard", "HEAD~1")
+		})
 	}
 }

@@ -1078,3 +1078,12 @@ func hasApp(t testing.TB, c *fakeCluster) {
 		t.Fatal(err)
 	}
 }
+
+// dropLock closes the operation lock as last taken, read under the
+// fake's mutex.
+func (c *fakeCluster) dropLock() {
+	c.mu.Lock()
+	lock := c.lock
+	c.mu.Unlock()
+	lock.Close()
+}
