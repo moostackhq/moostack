@@ -64,10 +64,14 @@ func connect(ctx context.Context, env Env, target string, hostKey ssh.PublicKey)
 	return sshRemote{c}, hostKey, nil
 }
 
-// dialNode connects to n, trusting only its pinned host key.
+// dialNode connects to n, trusting only its pinned host key. A
+// connection that fails once ctx has ended fails with ctx's cause alone.
 func dialNode(ctx context.Context, env Env, n clusterdir.Node) (remote, error) {
 	r, _, err := connect(ctx, env, n.Target, n.HostKey)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		return nil, fmt.Errorf("%s: %w", n.Name, err)
 	}
 	return r, nil

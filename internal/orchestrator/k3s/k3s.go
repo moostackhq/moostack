@@ -3,6 +3,7 @@
 package k3s
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -268,8 +269,11 @@ type item struct {
 
 // items tells the items of a step, and keeps those still waited for.
 type items struct {
-	tell    func(orchestrator.Progress)
-	step    orchestrator.Step
+	tell func(orchestrator.Progress)
+	step orchestrator.Step
+	// gone is the state of an item that a poll no longer reads, removed
+	// if empty.
+	gone    string
 	waiting []item
 }
 
@@ -278,7 +282,7 @@ type items struct {
 func (t *items) are(now ...item) {
 	for _, w := range t.waiting {
 		if !slices.ContainsFunc(now, func(n item) bool { return n.name == w.name }) {
-			t.tell(orchestrator.Progress{Step: t.step, Item: w.name, State: "removed", Outcome: orchestrator.Done})
+			t.tell(orchestrator.Progress{Step: t.step, Item: w.name, State: cmp.Or(t.gone, "removed"), Outcome: orchestrator.Done})
 		}
 	}
 	t.waiting = nil

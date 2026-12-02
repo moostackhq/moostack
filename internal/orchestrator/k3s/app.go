@@ -67,8 +67,8 @@ const (
 	// defaultHostLabel is the label that marks the Service of a
 	// container that asks for a default host.
 	defaultHostLabel = "moostack.dev/default-host"
-	// solverLabel is the label cert-manager puts on the Ingress it
-	// makes to answer an HTTP-01 challenge for a host.
+	// solverLabel is the label cert-manager puts on the Ingress and the
+	// pod it makes to answer an HTTP-01 challenge for a host.
 	solverLabel = "acme.cert-manager.io/http01-solver"
 	// maxChartApp is the longest name of an app with a chart, whose
 	// install job's name is at most 63 characters.
@@ -78,6 +78,12 @@ const (
 // ownNamespaces are the cluster's own namespaces that don't start with
 // kube-.
 var ownNamespaces = []string{"default", "cert-manager"}
+
+// ownNamespace reports whether name is a namespace of the cluster's
+// own: one of ownNamespaces, or one that starts with kube-.
+func ownNamespace(name string) bool {
+	return strings.HasPrefix(name, "kube-") || slices.Contains(ownNamespaces, name)
+}
 
 func namespaceOf(app string) string { return app }
 
@@ -137,7 +143,7 @@ func checkNames(app model.App) error {
 	if problems := validation.IsDNS1123Label(app.Name); len(problems) > 0 {
 		return fmt.Errorf("name: %q: %s", app.Name, strings.Join(problems, "; "))
 	}
-	if strings.HasPrefix(app.Name, "kube-") || slices.Contains(ownNamespaces, app.Name) {
+	if ownNamespace(app.Name) {
 		return fmt.Errorf("name: %q is a namespace of the cluster's own", app.Name)
 	}
 	if err := orchestrator.CheckDefaultHosts(app); err != nil {

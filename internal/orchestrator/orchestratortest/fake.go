@@ -251,11 +251,7 @@ func (f *Fake) Remove(ctx context.Context, app string, tell func(orchestrator.Pr
 		items = append(items, item{"chart", "uninstalling", "uninstalled"})
 	}
 	for _, c := range a.Containers {
-		stopping := fmt.Sprintf("%d replicas stopping", replicas(c))
-		if replicas(c) == 1 {
-			stopping = "1 replica stopping"
-		}
-		items = append(items, item{c.Name, stopping, "removed"})
+		items = append(items, item{c.Name, stopping(replicas(c)), "removed"})
 	}
 	for _, t := range items {
 		tell(orchestrator.Progress{Step: step, Item: t.name, State: t.waiting})
@@ -415,6 +411,14 @@ func replicas(c model.Container) int {
 	return max(c.Replicas, 1)
 }
 
+// stopping is the state of an item while n replicas of it stop.
+func stopping(n int) string {
+	if n == 1 {
+		return "1 replica stopping"
+	}
+	return fmt.Sprintf("%d replicas stopping", n)
+}
+
 // Preflight finds every host to be an amd64 one of 4096 MiB whose
 // private address is 10.0.0.1 on eth0, unless want names another.
 func (f *Fake) Preflight(ctx context.Context, _ orchestrator.Host, want orchestrator.NodeRequest) (model.Node, error) {
@@ -505,11 +509,30 @@ func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, t
 // RemoveNode succeeds for a node the cluster doesn't have, of which it
 // tells no Draining and no Deleting. It tells Uninstalling if it has a
 // host. It refuses a node that Volumes gives volumes, unless o says to
-// lose them. It tells without holding the fake, and fails with the
-// node kept if ctx has ended once a step is told.
+// lose them. Of Draining it tells each container of each app, in the
+// order of the apps' names, as waited for and then as done, as moved,
+// containers of one name as one item with the replicas of all. It tells
+// without holding the fake, and fails with the node kept if ctx has
+// ended once a step is told, or once the containers are told as waited
+// for, which it then tells as failed.
 func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "RemoveNode")
 	_, has := f.nodes[name]
+	type item struct{ name, waiting string }
+	var items []item
+	left := map[string]int{}
+	for _, app := range slices.Sorted(maps.Keys(f.apps)) {
+		for _, c := range f.apps[app].Containers {
+			name := app + "-" + c.Name
+			if left[name] == 0 {
+				items = append(items, item{name: name})
+			}
+			left[name] += replicas(c)
+		}
+	}
+	for i, t := range items {
+		items[i].waiting = stopping(left[t.name])
+	}
 	f.mu.Unlock()
 	if err != nil {
 		return err
@@ -518,9 +541,22 @@ func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Ho
 		if held := f.Volumes[name]; len(held) > 0 && !o.LoseVolumes {
 			return &orchestrator.VolumesError{Node: name, Volumes: slices.Clone(held)}
 		}
-		tell(orchestrator.Progress{Step: orchestrator.Draining})
+		const step = orchestrator.Draining
+		tell(orchestrator.Progress{Step: step})
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
+		}
+		for _, t := range items {
+			tell(orchestrator.Progress{Step: step, Item: t.name, State: t.waiting})
+		}
+		if err := context.Cause(ctx); err != nil {
+			for _, t := range items {
+				tell(orchestrator.Progress{Step: step, Item: t.name, State: t.waiting, Outcome: orchestrator.Failed})
+			}
+			return err
+		}
+		for _, t := range items {
+			tell(orchestrator.Progress{Step: step, Item: t.name, State: "moved", Outcome: orchestrator.Done})
 		}
 	}
 	if host != nil {

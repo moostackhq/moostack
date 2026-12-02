@@ -264,6 +264,8 @@ func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePo
 		"daemonset/agent":          stoppingPod("agent-x", "DaemonSet", "agent", nil),
 		"job/web-backup-29384756":  stoppingPod("web-backup-29384756-x", "Job", "web-backup-29384756", map[string]string{cronLabel: "backup"}),
 		"pod/once":                 stoppingPod("once", "", "", nil),
+		"certificate challenge":    stoppingPod("cm-acme-http-solver-x", "Challenge", "web-tls-1-2816906324-389001965", map[string]string{"acme.cert-manager.io/http01-solver": "true"}),
+		"challenge/web-tls-1-1-1":  stoppingPod("solver", "Challenge", "web-tls-1-1-1", map[string]string{"acme.cert-manager.io/http01-solver": "false"}),
 		"pod/web-5d4f8c7b9-orphan": stoppingPod("web-5d4f8c7b9-orphan", "", "", hash(map[string]string{containerLabel: "web"})),
 	} {
 		if got := stoppingItem(p); got != want {
@@ -359,6 +361,89 @@ func BenchmarkTheStatesOfAnAppOf50ContainersOf10Replicas(b *testing.B) {
 	for b.Loop() {
 		for _, r := range workloads {
 			r.state(10, pulling)
+		}
+	}
+}
+
+func TestTheItemOfAPodOnADrainedNodeIsItsAppAndItsItemOrTheNameAloneOfWhatTheClusterRunsOfItsOwn(t *testing.T) {
+	in := func(namespace string, p corev1.Pod) corev1.Pod {
+		p.Namespace = namespace
+		return p
+	}
+	hash := map[string]string{"pod-template-hash": "5d4f8c7b9"}
+	container := map[string]string{"pod-template-hash": "5d4f8c7b9", containerLabel: "web"}
+	for want, p := range map[string]corev1.Pod{
+		"shop-web":                   in("shop", stoppingPod("web-5d4f8c7b9-x", "ReplicaSet", "web-5d4f8c7b9", container)),
+		"shop-deployment/api":        in("shop", stoppingPod("api-5d4f8c7b9-x", "ReplicaSet", "api-5d4f8c7b9", hash)),
+		"shop-statefulset/db":        in("shop", stoppingPod("db-0", "StatefulSet", "db", nil)),
+		"shop-job/web-backup-2938":   in("shop", stoppingPod("web-backup-2938-x", "Job", "web-backup-2938", nil)),
+		"shop-pod/once":              in("shop", stoppingPod("once", "", "", nil)),
+		"kubernetes-web":             in("kubernetes", stoppingPod("web-5d4f8c7b9-y", "ReplicaSet", "web-5d4f8c7b9", container)),
+		"coredns":                    in("kube-system", stoppingPod("coredns-5d4f8c7b9-x", "ReplicaSet", "coredns-5d4f8c7b9", hash)),
+		"console":                    in("kube-system", stoppingPod("console-5d4f8c7b9-x", "ReplicaSet", "console-5d4f8c7b9", map[string]string{"pod-template-hash": "5d4f8c7b9", containerLabel: "console"})),
+		"helm-install-traefik":       in("kube-system", stoppingPod("helm-install-traefik-x", "Job", "helm-install-traefik", nil)),
+		"cert-manager-webhook":       in("cert-manager", stoppingPod("cert-manager-webhook-5d4f8c7b9-x", "ReplicaSet", "cert-manager-webhook-5d4f8c7b9", hash)),
+		"lease-holder":               in("kube-node-lease", stoppingPod("lease-holder", "", "", nil)),
+		"registry":                   in("default", stoppingPod("registry-0", "StatefulSet", "registry", nil)),
+		"certificate challenge":      in("kube-system", stoppingPod("cm-acme-http-solver-x", "Challenge", "moostack-addresses-1-2816906324-389001965", map[string]string{"acme.cert-manager.io/http01-solver": "true"})),
+		"shop-certificate challenge": in("shop", stoppingPod("cm-acme-http-solver-y", "Challenge", "web-tls-1-123-456", map[string]string{"acme.cert-manager.io/http01-solver": "true"})),
+		"shop-challenge/web-tls-1":   in("shop", stoppingPod("solver-z", "Challenge", "web-tls-1", map[string]string{"acme.cert-manager.io/http01-solver": "false"})),
+	} {
+		if got := drainingItem(p); got != want {
+			t.Errorf("the item of the pod %s/%s is %q, want %q", p.Namespace, p.Name, got, want)
+		}
+	}
+}
+
+func TestItemsOfADrainThatAreNoLongerReadAreToldAsMoved(t *testing.T) {
+	const step = orchestrator.Draining
+	var told []orchestrator.Progress
+	waited := items{tell: func(p orchestrator.Progress) { told = append(told, p) }, step: step, gone: "moved"}
+	waited.are(item{name: "shop-web", state: "2 replicas stopping"}, item{name: "coredns", state: "1 replica stopping"})
+	waited.are(item{name: "shop-web", state: "1 replica stopping"})
+	waited.are()
+	want := []orchestrator.Progress{
+		{Step: step, Item: "shop-web", State: "2 replicas stopping"},
+		{Step: step, Item: "coredns", State: "1 replica stopping"},
+		{Step: step, Item: "coredns", State: "moved", Outcome: orchestrator.Done},
+		{Step: step, Item: "shop-web", State: "1 replica stopping"},
+		{Step: step, Item: "shop-web", State: "moved", Outcome: orchestrator.Done},
+	}
+	if !slices.Equal(told, want) {
+		t.Errorf("the items told were\n%+v, want\n%+v", told, want)
+	}
+}
+
+func TestPodsOfTwoNamespacesThatADrainNamesAlikeAreOneItemWithTheReplicasOfBoth(t *testing.T) {
+	in := func(namespace string, p corev1.Pod) corev1.Pod {
+		p.Namespace = namespace
+		return p
+	}
+	labels := func(container string) map[string]string {
+		return map[string]string{"pod-template-hash": "abc", containerLabel: container}
+	}
+	pods := []corev1.Pod{
+		in("shop", stoppingPod("web-api-abc-1", "ReplicaSet", "web-api-abc", labels("web-api"))),
+		in("shop-web", stoppingPod("api-abc-1", "ReplicaSet", "api-abc", labels("api"))),
+		in("shop", stoppingPod("web-api-abc-2", "ReplicaSet", "web-api-abc", labels("web-api"))),
+	}
+	if got, want := stoppingBy(pods, drainingItem), []item{{name: "shop-web-api", state: "3 replicas stopping"}}; !slices.Equal(got, want) {
+		t.Errorf("the items of the drain are %+v, want %+v", got, want)
+	}
+}
+
+func BenchmarkTheItemsOfADrainOf500PodsOf50Apps(b *testing.B) {
+	var pods []corev1.Pod
+	for a := range 50 {
+		for r := range 10 {
+			p := stoppingPod(fmt.Sprintf("web-hash-%d", r), "ReplicaSet", "web-hash", map[string]string{"pod-template-hash": "hash", containerLabel: "web"})
+			p.Namespace = fmt.Sprintf("app-%d", a)
+			pods = append(pods, p)
+		}
+	}
+	for b.Loop() {
+		if got := stoppingBy(pods, drainingItem); len(got) != 50 {
+			b.Fatalf("%d items, want 50", len(got))
 		}
 	}
 }

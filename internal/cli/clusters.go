@@ -82,7 +82,9 @@ func clusterDirs(root string) ([]*clusterdir.Dir, error) {
 // node of a cluster, the control plane last, and deletes its cluster
 // directory, once the operator has typed the cluster's name. It holds
 // the operation lock from before it reads the nodes, which it takes from
-// the directory brought up to its remote.
+// the directory brought up to its remote. It connects to every node in
+// one step, each node an item of it, which has ended before it asks.
+// It stops asking once ctx ends.
 func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 1); err != nil {
 		return err
@@ -101,19 +103,34 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d.Cluster.Ref != ref.String() {
 		return fmt.Errorf("%s is cluster %s, not %s", dir, d.Cluster.Ref, ref)
 	}
-	ctx, stop := interrupt.Context(ctx, env.Exit)
+	r := newReport(env)
+	defer r.Close()
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		r.Close()
+		env.Exit(code)
+	})
 	defer stop()
 
+	t, closeTerminal := openTerminal(env)
+	defer closeTerminal()
+	if t == nil {
+		return errors.New("cluster remove asks for the cluster's name on a terminal, and there is none")
+	}
+	connecting := r.Step("Connecting to " + ref.String())
+	defer connecting.Fail()
 	conns := map[string]remote{}
 	var reached, gone []string
 	var dialErrs []error
 	dial := func(n clusterdir.Node) {
+		item := connecting.Item(n.Name)
 		c, err := dialNode(ctx, env, n)
 		if err != nil {
+			item.Fail("%s", strings.TrimPrefix(err.Error(), n.Name+": "))
 			gone = append(gone, nodeAt(n))
 			dialErrs = append(dialErrs, err)
 			return
 		}
+		item.Done("connected")
 		conns[n.Name] = c
 		reached = append(reached, nodeAt(n))
 	}
@@ -129,6 +146,9 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	var lockOn lockHost
 	if hasCP {
 		dial(cp)
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		if c, ok := conns[cp.Name]; ok {
 			lockOn = remoteHost{c}
 		}
@@ -155,6 +175,9 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	var ordered []clusterdir.Node
 	for _, n := range nodes {
 		if !n.ControlPlane {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
 			ordered = append(ordered, n)
 			dial(n)
 		}
@@ -169,15 +192,14 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		ordered = append(ordered, cp)
 	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	if len(gone) > 0 && !cmd.Bool("unreachable") {
 		return fmt.Errorf("%w\nPass --unreachable to remove the cluster anyway, leaving k3s on what can't be reached.", errors.Join(dialErrs...))
 	}
+	connecting.Done()
 
-	t, closeTerminal := openTerminal(env)
-	defer closeTerminal()
-	if t == nil {
-		return errors.New("cluster remove asks for the cluster's name on a terminal, and there is none")
-	}
 	fmt.Fprintf(t, "Removing cluster %s:\n", ref)
 	if len(reached) > 0 {
 		fmt.Fprintf(t, "- k3s is uninstalled from %s: every app there stops, and its volumes are deleted\n", strings.Join(reached, ", "))
@@ -190,9 +212,25 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		fmt.Fprintln(t, "- its git remote keeps what was pushed")
 	}
 	fmt.Fprintf(t, "This can't be undone. Type the cluster's name to remove it: ")
-	typed, err := t.ReadLine()
-	if err != nil {
-		return fmt.Errorf("reading the cluster's name: %w", err)
+	type answer struct {
+		line string
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		line, err := t.ReadLine()
+		answered <- answer{line, err}
+	}()
+	var typed string
+	select {
+	case a := <-answered:
+		if a.err != nil {
+			return fmt.Errorf("reading the cluster's name: %w", a.err)
+		}
+		typed = a.line
+	case <-ctx.Done():
+		fmt.Fprintln(t)
+		return context.Cause(ctx)
 	}
 	if strings.TrimSpace(typed) != ref.String() {
 		return fmt.Errorf("that isn't %s; nothing was removed", ref)
@@ -204,32 +242,46 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		if !ok {
 			continue
 		}
-		say(env, "Uninstalling k3s from %s...", n.Name)
+		uninstalling := r.Step("Uninstalling k3s from " + n.Name)
 		if err := uninstall(ctx, orch, c, n); err != nil {
+			uninstalling.Fail()
 			return fmt.Errorf("uninstalling from %s: %w; run cluster remove again", n.Name, err)
 		}
+		uninstalling.Done()
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
 	fmt.Fprintf(env.Stdout, "Removed cluster %s\n", ref)
-	if r, err := root(env); err == nil && ref.Dir(r) == dir {
-		// The prefix's directory goes with its last cluster.
-		os.Remove(filepath.Dir(dir))
-		if def, err := defaultCluster(env); err == nil && def == ref.String() {
-			path, err := defaultFile(env)
-			if err != nil {
-				return err
-			}
-			if err := os.Remove(path); err != nil {
-				return err
-			}
-			fmt.Fprintln(env.Stdout, "Default cluster: none")
-		}
-	}
+	err = forgetCluster(env, ref, dir)
 	for _, g := range gone {
-		fmt.Fprintf(env.Stderr, "Warning: %s couldn't be reached; if k3s still runs there, uninstall it there.\n", g)
+		r.Warn("%s couldn't be reached; if k3s still runs there, uninstall it there.", g)
 	}
+	return err
+}
+
+// forgetCluster removes what is left of the cluster ref, whose cluster
+// directory dir is deleted, under the directory of cluster directories:
+// its prefix's directory if that is empty, and the default cluster if
+// it was the one, which it prints.
+func forgetCluster(env Env, ref clusterdir.Ref, dir string) error {
+	r, err := root(env)
+	if err != nil || ref.Dir(r) != dir {
+		return nil
+	}
+	os.Remove(filepath.Dir(dir))
+	def, err := defaultCluster(env)
+	if err != nil || def != ref.String() {
+		return nil
+	}
+	path, err := defaultFile(env)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	fmt.Fprintln(env.Stdout, "Default cluster: none")
 	return nil
 }
 

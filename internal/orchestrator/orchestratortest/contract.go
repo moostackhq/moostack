@@ -1081,6 +1081,66 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
+	t.Run("removing a node tells items only of Draining, with a state, while it is the step started last, each ending as done, as moved, or as failed, and as failed only last and only by a removal that fails", func(t *testing.T) {
+		c := cluster(t)
+		// Two apps whose containers have one name after their app's.
+		id := unique("drained")
+		for app, container := range map[string]string{id + "-a": "b", id: "a-b"} {
+			deploy(t, c.Orchestrator, model.App{Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1"}}})
+		}
+		// told removes a node, ending ctx at the first item told if
+		// interrupt, and returns each item's outcomes in order.
+		told := func(interrupt bool) (map[string][]orchestrator.Outcome, error) {
+			name := unique("node")
+			_, host := node(t, c, orchestrator.NodeRequest{Name: name}, func(orchestrator.Progress) {})
+			ctx, cancel := context.WithCancel(within(t))
+			defer cancel()
+			items := map[string][]orchestrator.Outcome{}
+			last := orchestrator.Step(-1)
+			err := c.Orchestrator.RemoveNode(ctx, name, host, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) {
+				if p.Item == "" {
+					if p.State == "" {
+						last = p.Step
+					}
+					return
+				}
+				if p.State == "" || p.Step != orchestrator.Draining || last != orchestrator.Draining {
+					t.Errorf("RemoveNode told %+v after the step %v, want an item with a state, of Draining, while it is the step started last", p, last)
+				}
+				if (p.Outcome == orchestrator.Done) != (p.State == "moved") {
+					t.Errorf("RemoveNode told %+v, want an item done as moved, and only then", p)
+				}
+				items[p.Item] = append(items[p.Item], p.Outcome)
+				if interrupt {
+					cancel()
+				}
+			})
+			if _, there := nodeState(t, c.Orchestrator, name); there != (err != nil) && !interrupt {
+				t.Errorf("RemoveNode returned %v, with the node there: %t", err, there)
+			}
+			return items, err
+		}
+		items, err := told(false)
+		if err != nil {
+			t.Fatalf("RemoveNode: %v", err)
+		}
+		for item, outcomes := range items {
+			if slices.Contains(outcomes, orchestrator.Failed) || outcomes[len(outcomes)-1] != orchestrator.Done {
+				t.Errorf("a removal that succeeded told %s as %v, want it done last and never failed", item, outcomes)
+			}
+		}
+		items, err = told(true)
+		for item, outcomes := range items {
+			last := outcomes[len(outcomes)-1]
+			if last == orchestrator.Waiting {
+				t.Errorf("a removal that returned %v left %s waited for: %v", err, item, outcomes)
+			}
+			if failed := slices.Index(outcomes, orchestrator.Failed); failed >= 0 && (err == nil || failed != len(outcomes)-1) {
+				t.Errorf("a removal that returned %v told %s as %v, want it failed only last, and only by a removal that fails", err, item, outcomes)
+			}
+		}
+	})
+
 	t.Run("a node isn't added under the name of a node the cluster has, which stays", func(t *testing.T) {
 		c := cluster(t)
 		name := unique("node")

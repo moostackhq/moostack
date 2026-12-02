@@ -259,7 +259,7 @@ func TestNodeRemove(t *testing.T) {
 		t.Errorf("the control plane went before the agents:\n%s", out)
 	}
 	out := mustRun(t, c, home, "cluster", "node-remove", "node2")
-	if want := "Removing node2 from prod\nDraining node2...\nUninstalling...\nRemoved node2 from prod\n"; out != want || c.hosts["root@h2"].k3s {
+	if want := "Removing node2 from prod\nConnecting to prod...\nDraining node2...\nUninstalling...\nRemoving node2 from the cluster...\nRemoved node2 from prod\n"; out != want || c.hosts["root@h2"].k3s {
 		t.Errorf("output:\n%s\nwant:\n%s\nk3s on h2: %t", out, want, c.hosts["root@h2"].k3s)
 	}
 	if got, want := c.orch.removals["node2"], (orchestrator.RemoveOptions{}); got != want || !slices.Equal(c.orch.made("RemoveNode"), []string{"RemoveNode node2"}) {
@@ -278,7 +278,7 @@ func TestNodeRemove(t *testing.T) {
 	if _, found := c.nodes["node3"]; found {
 		t.Error("the cluster still has node3")
 	}
-	if want := "Removing node3 from prod\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\nRemoved node3 from prod\n"; out != want || !c.orch.removals["node3"].Unreachable {
+	if want := "Removing node3 from prod\nConnecting to prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\nRemoved node3 from prod\n"; out != want || !c.orch.removals["node3"].Unreachable {
 		t.Errorf("output:\n%s\nwant:\n%s\nremoved with %+v", out, want, c.orch.removals["node3"])
 	}
 
@@ -388,7 +388,10 @@ func TestNodeRemoveFinishesAPartialRemoval(t *testing.T) {
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	// A run cut off after the cluster deleted the node.
 	delete(c.nodes, "node2")
-	mustRun(t, c, home, "cluster", "node-remove", "node2")
+	out := mustRun(t, c, home, "cluster", "node-remove", "node2")
+	if want := "Removing node2 from prod\nConnecting to prod...\nUninstalling...\nRemoved node2 from prod\n"; out != want {
+		t.Errorf("output:\n%s\nwant:\n%s", out, want)
+	}
 	if c.hosts["root@h2"].k3s {
 		t.Error("k3s is still on h2")
 	}
@@ -803,9 +806,9 @@ func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardErro
 		{[]string{"deploy", "--remove", "none"}, "", ""},
 		{[]string{"cluster", "node-add", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
 		{[]string{"cluster", "node-add", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
-		{[]string{"cluster", "node-remove", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nDraining node2...\nUninstalling...\n"},
-		{[]string{"cluster", "node-remove", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
-		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nUninstalling...\n"},
+		{[]string{"cluster", "node-remove", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nConnecting to prod...\nDraining node2...\n  web-web: 1 replica stopping\n  web-web: moved\nUninstalling...\nRemoving node2 from the cluster...\n"},
+		{[]string{"cluster", "node-remove", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nConnecting to prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
+		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nConnecting to prod...\nUninstalling...\n"},
 	} {
 		switch tc.args[len(tc.args)-1] {
 		case "none":

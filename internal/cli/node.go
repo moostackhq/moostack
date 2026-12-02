@@ -108,6 +108,9 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	}()
 	host, key, err := connect(ctx, env, target, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return err
 	}
 	defer host.Close()
@@ -115,6 +118,9 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	var cpClient remote
 	if hasCP {
 		if cpClient, err = dialNode(ctx, env, cp); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
 			return fmt.Errorf("%w\nIf %s is gone, remove it with mooctl cluster node-remove --unreachable %s.", err, cp.Name, cp.Name)
 		}
 		defer cpClient.Close()
@@ -489,7 +495,12 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	unreachable := cmd.Bool("unreachable")
-	ctx, stop := interrupt.Context(ctx, env.Exit)
+	r := newReport(env)
+	defer r.Close()
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		r.Close()
+		env.Exit(code)
+	})
 	defer stop()
 	d, err := openCluster(env, cmd)
 	if err != nil {
@@ -514,12 +525,18 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		return lastNode(name)
 	}
 
+	r.Say("Removing %s from %s", name, d.Cluster.Ref)
+	connecting := r.Step("Connecting to " + d.Cluster.Ref)
+	defer connecting.Fail()
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
 		if !unreachable {
 			return fmt.Errorf("%w\nPass --unreachable to remove nodes without the control plane.", err)
 		}
-		return removeWithoutControlPlane(ctx, env, d, cp, name, cmd.Bool("yes"))
+		return removeWithoutControlPlane(ctx, env, r, connecting, d, cp, name, cmd.Bool("yes"))
 	}
 	defer cpClient.Close()
 	op, ctx, err := begin(ctx, env, d.Path, remoteHost{cpClient}, true)
@@ -551,7 +568,6 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		return lastNode(name)
 	}
 
-	say(env, "Removing %s from %s", name, d.Cluster.Ref)
 	var recordOn lockHost = remoteHost{cpClient}
 	switch {
 	case inDir && n.ControlPlane:
@@ -569,15 +585,21 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		if len(others) > 0 {
 			return fmt.Errorf("%s is the control plane, which goes last; remove %s first", name, strings.Join(others, ", "))
 		}
-		say(env, "Uninstalling...")
+		connecting.Done()
+		uninstalling := r.Step("Uninstalling")
 		if err := uninstall(ctx, orch, cpClient, n); err != nil {
+			uninstalling.Fail()
 			return fmt.Errorf("uninstalling from %s: %w; run node-remove again", name, err)
 		}
+		uninstalling.Done()
 		recordOn = nil
 	default:
 		var host remote
 		if inDir {
 			if host, err = dialNode(ctx, env, n); err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
 				if !unreachable {
 					return fmt.Errorf("%w\nPass --unreachable to remove it from the cluster anyway, leaving k3s on it.", err)
 				}
@@ -586,21 +608,24 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 				defer host.Close()
 			}
 		}
+		connecting.Done()
 		var on orchestrator.Host
 		if host != nil {
 			on = orchestratorHost{host}
 		}
 		var last orchestrator.Step
-		step := func(s orchestrator.Step) {
+		tell, end := telling(r, func(s orchestrator.Step) string {
 			last = s
 			switch s {
 			case orchestrator.Draining:
-				say(env, "Draining %s...", name)
+				return "Draining " + name
 			case orchestrator.Uninstalling:
-				say(env, "Uninstalling...")
+				return "Uninstalling"
 			}
-		}
-		err := orch.RemoveNode(ctx, name, on, orchestrator.RemoveOptions{LoseVolumes: cmd.Bool("lose-volumes"), Unreachable: inDir && host == nil}, func(p orchestrator.Progress) { step(p.Step) })
+			return "Removing " + name + " from the cluster"
+		})
+		err := orch.RemoveNode(ctx, name, on, orchestrator.RemoveOptions{LoseVolumes: cmd.Bool("lose-volumes"), Unreachable: inDir && host == nil}, tell)
+		end(err)
 		var held *orchestrator.VolumesError
 		switch {
 		case errors.As(err, &held):
@@ -612,9 +637,9 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		switch {
 		case inDir && host == nil:
-			fmt.Fprintf(env.Stderr, "Warning: %s can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n", name)
+			r.Warn("%s can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.", name)
 		case !inDir:
-			fmt.Fprintf(env.Stderr, "Warning: if k3s still runs on %s's host, it registers again: run k3s-agent-uninstall.sh there.\n", name)
+			r.Warn("if k3s still runs on %s's host, it registers again: run k3s-agent-uninstall.sh there.", name)
 		}
 	}
 	if inDir {
@@ -647,8 +672,9 @@ func lastNode(name string) error {
 // removeWithoutControlPlane removes the node called name from the
 // cluster directory d, whose control plane cp can't be reached: an
 // agent, uninstalled if its host answers, or the control plane once it
-// is the last node, with yes. It takes no lock.
-func removeWithoutControlPlane(ctx context.Context, env Env, d *clusterdir.Dir, cp clusterdir.Node, name string, yes bool) error {
+// is the last node, with yes. It takes no lock. It ends connecting, the
+// step that connects, which is still running.
+func removeWithoutControlPlane(ctx context.Context, env Env, r *tui.Report, connecting *tui.Step, d *clusterdir.Dir, cp clusterdir.Node, name string, yes bool) error {
 	op, ctx, err := begin(ctx, env, d.Path, nil, false)
 	if err != nil {
 		return err
@@ -674,16 +700,25 @@ func removeWithoutControlPlane(ctx context.Context, env Env, d *clusterdir.Dir, 
 	if len(nodes) == 1 && !yes {
 		return lastNode(name)
 	}
-	say(env, "Removing %s from %s", name, d.Cluster.Ref)
-	if host, err := dialNode(ctx, env, n); err == nil {
-		say(env, "Uninstalling...")
+	host, err := dialNode(ctx, env, n)
+	if ctx.Err() != nil {
+		if err == nil {
+			host.Close()
+		}
+		return context.Cause(ctx)
+	}
+	connecting.Done()
+	if err == nil {
+		uninstalling := r.Step("Uninstalling")
 		err = uninstall(ctx, orchestratorOf(env, d.Cluster, cp.PrivateAddress, nil), host, n)
 		host.Close()
 		if err != nil {
+			uninstalling.Fail()
 			return fmt.Errorf("uninstalling from %s: %w; run node-remove again", name, err)
 		}
+		uninstalling.Done()
 	} else {
-		fmt.Fprintf(env.Stderr, "Warning: %s can't be reached; if k3s still runs there, uninstall it there.\n", name)
+		r.Warn("%s can't be reached; if k3s still runs there, uninstall it there.", name)
 	}
 	if err := d.RemoveNode(name); err != nil {
 		return err

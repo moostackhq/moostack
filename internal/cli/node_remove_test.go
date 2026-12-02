@@ -220,7 +220,7 @@ func TestAFailedUninstallKeepsTheNodeAndTheRemovalFinishesWhenRunAgain(t *testin
 	if err == nil || err.Error() != "uninstalling from node2: connection reset; run node-remove again" {
 		t.Errorf("node-remove with an uninstall that fails: %v\n%s", err, out)
 	}
-	if want := "Removing node2 from prod\nDraining node2...\nUninstalling...\n"; out != want {
+	if want := "Removing node2 from prod\nConnecting to prod...\nDraining node2...\nUninstalling...\n"; out != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out, want)
 	}
 	if _, onCluster := c.nodes["node2"]; !onCluster || !slices.Contains(nodeNames(t, home), "node2") || c.locked {
@@ -261,7 +261,7 @@ func TestANodeThatHoldsVolumesIsRemovedOnlyWithLoseVolumes(t *testing.T) {
 	if err == nil || err.Error() != "node2 holds the volumes pvc-1, pvc-2, which go with it; pass --lose-volumes to remove it anyway" {
 		t.Errorf("node-remove of a node that holds volumes: %v", err)
 	}
-	if out != "Removing node2 from prod\n" || !c.hosts["root@h2"].k3s || len(nodeNames(t, home)) != 2 {
+	if out != "Removing node2 from prod\nConnecting to prod...\n" || !c.hosts["root@h2"].k3s || len(nodeNames(t, home)) != 2 {
 		t.Errorf("the refusal printed\n%s\nk3s is on h2: %t, the cluster directory has %v", out, c.hosts["root@h2"].k3s, nodeNames(t, home))
 	}
 	mustRun(t, c, home, "cluster", "node-remove", "--lose-volumes", "node2")
@@ -438,5 +438,114 @@ func TestAnInterruptedRemovalThroughTheControlPlaneKeepsTheNode(t *testing.T) {
 	_, _, err := streams(t, c, home, ctx, "cluster", "node-remove", "node2")
 	if err == nil || !slices.Contains(nodeNames(t, home), "node2") || c.locked {
 		t.Errorf("an interrupted removal: %v; the cluster directory has %v, and the lock is held: %t", err, nodeNames(t, home), c.locked)
+	}
+}
+
+func TestARemovalInterruptedWhileTheContainersMoveSaysThroughAPipeWhatStillStoppedAndKeepsTheNode(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+	hasApp(t, c)
+	ctx, interrupt := context.WithCancelCause(t.Context())
+	c.orch.onItem = func() { interrupt(errors.New("interrupted")) }
+	stdout, stderr, err := streams(t, c, home, ctx, "cluster", "node-remove", "node2")
+	if err == nil || err.Error() != "interrupted" || stdout != "" {
+		t.Errorf("node-remove: %v, printed %q, want the interrupt and no result", err, stdout)
+	}
+	if want := "Removing node2 from prod\nConnecting to prod...\nDraining node2...\n  web-web: 1 replica stopping\n"; stderr != want {
+		t.Errorf("the interrupted removal said\n%s\nwant\n%s", stderr, want)
+	}
+	if !slices.Contains(nodeNames(t, home), "node2") || !c.hosts["root@h2"].k3s || c.locked {
+		t.Errorf("the cluster directory has %v, k3s is on h2: %t, the lock is held: %t", nodeNames(t, home), c.hosts["root@h2"].k3s, c.locked)
+	}
+}
+
+func TestANodeRemovalCutWhileItConnectsEndsWithTheCauseAloneAndKeepsTheNode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		// at is the host whose connection is cut, and down says the
+		// control plane can't be reached.
+		at   string
+		down bool
+		said string
+	}{
+		"at the control plane": {args: []string{"node2"}, at: "root@h1"},
+		"at the node":          {args: []string{"node2"}, at: "root@h2"},
+		"at the control plane, with --unreachable":        {args: []string{"--unreachable", "node2"}, at: "root@h1"},
+		"at the node, with --unreachable":                 {args: []string{"--unreachable", "node2"}, at: "root@h2"},
+		"at the node, without the control plane":          {args: []string{"--unreachable", "node2"}, at: "root@h2", down: true},
+		"at the control plane, the last node, without it": {args: []string{"--unreachable", "--yes", "node1"}, at: "root@h1"},
+	} {
+		for cause, cut := range map[string]func(c *fakeCluster, interrupt context.CancelCauseFunc){
+			"interrupted": func(_ *fakeCluster, interrupt context.CancelCauseFunc) { interrupt(errors.New("interrupted")) },
+			"the connection that holds the operation lock dropped": func(c *fakeCluster, _ context.CancelCauseFunc) { c.lock.Close() },
+		} {
+			if cause != "interrupted" && (tc.at == "root@h1" || tc.down) {
+				// No lock is held yet, or none is taken.
+				continue
+			}
+			t.Run(name+", "+cause, func(t *testing.T) {
+				c, home := fakeProd(t)
+				mustRun(t, c, home, "cluster", "node-add", "root@h1")
+				last := strings.Contains(name, "the last node")
+				if !last {
+					mustRun(t, c, home, "cluster", "node-add", "root@h2")
+				}
+				c.hosts["root@h1"].unreachable = tc.down
+				before := git(t, prodDir(t, home).Path, "rev-parse", "HEAD")
+				ctx, interrupt := context.WithCancelCause(t.Context())
+				defer interrupt(nil)
+				var stdout, stderr bytes.Buffer
+				env := fakeEnvFor(c, home, &stdout)
+				env.Stderr = &stderr
+				dials := 0
+				env.Connect = func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
+					// The last node's control plane is dialed twice: the cut is at the second.
+					if target == tc.at {
+						if dials++; last && dials == 1 {
+							return nil, nil, fmt.Errorf("connecting to %s: no route to host", target)
+						}
+						return cutAt(c, tc.at, func() { cut(c, interrupt) })(ctx, target, key)
+					}
+					return c.connect(ctx, target, key)
+				}
+				err := New(env).Run(ctx, append([]string{"mooctl", "-c", "prod", "cluster", "node-remove"}, tc.args...))
+				if err == nil || err.Error() != cause {
+					t.Errorf("node-remove: %v, want %q alone", err, cause)
+				}
+				node := tc.args[len(tc.args)-1]
+				if want := "Removing " + node + " from prod\nConnecting to prod...\n"; stdout.String() != "" || stderr.String() != want {
+					t.Errorf("node-remove printed %q and said:\n%s\nwant no result and:\n%s", stdout.String(), stderr.String(), want)
+				}
+				if after := git(t, prodDir(t, home).Path, "rev-parse", "HEAD"); !slices.Contains(nodeNames(t, home), node) || after != before || len(c.orch.made("RemoveNode")) != 0 || len(c.orch.made("Uninstall")) != 0 {
+					t.Errorf("the cluster directory has %v, at the commit %s, from %s, and the orchestrator was asked for %q and %q", nodeNames(t, home), after, before, c.orch.made("RemoveNode"), c.orch.made("Uninstall"))
+				}
+			})
+		}
+	}
+}
+
+func TestANodeRemovalWithoutTheControlPlaneCutAsItConnectedToTheNodeUninstallsNothing(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+	c.hosts["root@h1"].unreachable = true
+	ctx, interrupt := context.WithCancelCause(t.Context())
+	defer interrupt(nil)
+	var out bytes.Buffer
+	env := fakeEnvFor(c, home, &out)
+	env.Connect = func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
+		r, k, err := c.connect(ctx, target, key)
+		if target == "root@h2" {
+			interrupt(errors.New("interrupted"))
+		}
+		return r, k, err
+	}
+	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--unreachable", "node2"})
+	if err == nil || err.Error() != "interrupted" {
+		t.Errorf("node-remove: %v, want the interrupt alone", err)
+	}
+	if len(c.orch.made("Uninstall")) != 0 || !strings.HasSuffix(out.String(), "Connecting to prod...\n") || !slices.Contains(nodeNames(t, home), "node2") {
+		t.Errorf("the orchestrator was asked for %q, the removal printed %q, and the cluster directory has %v", c.orch.made("Uninstall"), out.String(), nodeNames(t, home))
 	}
 }

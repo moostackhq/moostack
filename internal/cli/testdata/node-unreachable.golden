@@ -38,21 +38,28 @@ Added node3 to prod
 $ mooctl cluster node-add root@h2
 error: root@h2 is node node2 of prod already
 $ mooctl cluster node-remove node2
+Removing node2 from prod
+Connecting to prod...
 error: node1: connecting to root@h1: no route to host
 Pass --unreachable to remove nodes without the control plane.
 $ mooctl cluster node-remove --unreachable node1
+Removing node1 from prod
+Connecting to prod...
 error: node1 is the control plane, which goes last; remove the other 2 nodes first, with --unreachable
 $ mooctl cluster node-remove --unreachable node2
 Removing node2 from prod
+Connecting to prod...
 Uninstalling...
 Removed node2 from prod
 $ mooctl cluster node-remove --unreachable node3
 Removing node3 from prod
+Connecting to prod...
 Warning: node3 can't be reached; if k3s still runs there, uninstall it there.
 Removed node3 from prod
 $ mooctl cluster node-remove --unreachable node1
 error: node1 is the cluster's last node: removing it removes the cluster's k3s and everything running on it; pass --yes to remove it
 $ mooctl cluster node-remove --unreachable --yes node1
 Removing node1 from prod
+Connecting to prod...
 Warning: node1 can't be reached; if k3s still runs there, uninstall it there.
 Removed node1 from prod

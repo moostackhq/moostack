@@ -298,6 +298,9 @@ func TestTheCommandsFakeConnectionRunsNothingOnAnEndedContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
+	if again, _, err := c.connect(ctx, "root@h1", nil); !errors.Is(err, context.Canceled) || again != nil {
+		t.Errorf("a connection on an ended context: %v, want none", err)
+	}
 	if _, err := conn.Run(ctx, ownUninstallScript, nil); !errors.Is(err, context.Canceled) || len(c.runs) != 0 {
 		t.Errorf("a script on an ended context: %v, with %d scripts run", err, len(c.runs))
 	}

@@ -82,8 +82,13 @@ type Orchestrator interface {
 	// RemoveNode moves what runs on the node elsewhere, uninstalls it
 	// from host and removes it from the cluster; host is nil if there
 	// is none to uninstall from. It tells each step it has to do as it
-	// starts it: Draining, Uninstalling, Deleting. It fails with a
-	// *VolumesError for a node that holds volumes.
+	// starts it: Draining, Uninstalling, Deleting. Of Draining it tells
+	// each container whose replicas it waits to leave the node as an item,
+	// under its app's name, a hyphen and the name Deploy tells it by,
+	// and whatever else it waits for there under a name of the
+	// backend's, with how many of the replicas are left on the node,
+	// done as moved. Containers of one such name are one item. It fails
+	// with a *VolumesError for a node that holds volumes.
 	RemoveNode(ctx context.Context, name string, host Host, o RemoveOptions, tell func(Progress)) error
 	// Uninstall removes what AddNode put on host.
 	Uninstall(ctx context.Context, host Host, n model.Node) error

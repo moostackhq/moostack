@@ -957,7 +957,7 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 			}
 		}
 		tell(orchestrator.Progress{Step: orchestrator.Draining})
-		if err := a.drain(ctx, name); err != nil {
+		if err := a.drain(ctx, name, tell); err != nil {
 			return err
 		}
 	}
@@ -1046,11 +1046,11 @@ func (a *api) deleteNode(ctx context.Context, name string) error {
 // drain keeps new pods off the node called name and evicts the pods on
 // it until none is left, for drainTimeout or until ctx's deadline. If
 // it fails, the node takes pods again, though ctx has ended.
-func (a *api) drain(ctx context.Context, name string) error {
+func (a *api) drain(ctx context.Context, name string, tell func(orchestrator.Progress)) error {
 	if err := a.schedulable(ctx, name, false); err != nil {
 		return fmt.Errorf("draining %s: %w", name, err)
 	}
-	err := a.evictAll(ctx, name)
+	err := a.evictAll(ctx, name, tell)
 	if err != nil {
 		err = fmt.Errorf("draining %s: %w", name, err)
 		back, cancel := context.WithTimeout(context.WithoutCancel(ctx), uncordonTimeout)
@@ -1075,7 +1075,12 @@ func (a *api) schedulable(ctx context.Context, name string, yes bool) error {
 // no controller would start again and that hasn't ended. An eviction
 // that a disruption budget holds back is tried again. When the time is
 // up, its error names the pods held back, or else those still there.
-func (a *api) evictAll(ctx context.Context, name string) error {
+// At each poll it tells the pods it still waits for as the items of
+// Draining that drainingItem names, each with how many of them are
+// left, as stoppingBy counts them, done as moved, and as failed if it
+// fails.
+func (a *api) evictAll(ctx context.Context, name string, tell func(orchestrator.Progress)) error {
+	told := items{tell: tell, step: orchestrator.Draining, gone: "moved"}
 	var remaining, blocked []string
 	var found map[types.UID]bool
 	err := poll(ctx, drainTimeout, time.Second, func(ctx context.Context) (bool, error) {
@@ -1110,6 +1115,7 @@ func (a *api) evictAll(ctx context.Context, name string) error {
 				found[p.UID] = true
 			}
 		}
+		told.are(stoppingBy(evict, drainingItem)...)
 		remaining, blocked = nil, nil
 		for _, p := range evict {
 			remaining = append(remaining, p.Namespace+"/"+p.Name)
@@ -1128,6 +1134,9 @@ func (a *api) evictAll(ctx context.Context, name string) error {
 		}
 		return len(remaining) == 0, nil
 	})
+	if err != nil {
+		told.fail()
+	}
 	if !errors.Is(err, errNotInTime) {
 		return err
 	}
@@ -1135,4 +1144,20 @@ func (a *api) evictAll(ctx context.Context, name string) error {
 		return fmt.Errorf("these pods can't be evicted in time:\n%s", strings.Join(blocked, "\n"))
 	}
 	return fmt.Errorf("these pods are still there: %s", strings.Join(remaining, ", "))
+}
+
+// drainingItem names the item of the pod p on a node that is drained: a
+// pod in a namespace that isn't the cluster's own by the namespace's
+// name, a hyphen and what stoppingItem names it, as shop-web, and a
+// pod in a namespace of the cluster's own by what stoppingItem names
+// it without its kind, as coredns.
+func drainingItem(p corev1.Pod) string {
+	name := stoppingItem(p)
+	if !ownNamespace(p.Namespace) {
+		return p.Namespace + "-" + name
+	}
+	if _, of, ok := strings.Cut(name, "/"); ok {
+		return of
+	}
+	return name
 }

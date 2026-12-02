@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
@@ -2016,6 +2017,13 @@ func TestRemoveNodeDrainsTheNodeUninstallsFromItsHostAndDeletesIt(t *testing.T) 
 	if want := []orchestrator.Step{orchestrator.Draining, orchestrator.Uninstalling, orchestrator.Deleting}; !slices.Equal(steps.all(), want) {
 		t.Errorf("the steps were %v, want Draining, Uninstalling, Deleting", steps.all())
 	}
+	item := name + "-deployment/web"
+	if want := []orchestrator.Progress{
+		{Step: orchestrator.Draining, Item: item, State: "2 replicas stopping"},
+		{Step: orchestrator.Draining, Item: item, State: "moved", Outcome: orchestrator.Done},
+	}; !slices.Equal(steps.items, want) {
+		t.Errorf("the items told were\n%+v, want the Deployment's two replicas alone, and then moved:\n%+v", steps.items, want)
+	}
 	if len(drained) != 2 || !strings.HasPrefix(drained[0], name+"/agent-") || drained[1] != name+"/static" || !draining {
 		t.Errorf("after the drain the node had the pods %q and kept new ones off: %t, want the DaemonSet's and the static one", drained, draining)
 	}
@@ -2045,8 +2053,8 @@ func TestADrainRefusesAPodNoControllerWouldStartAgainAndEvictsNone(t *testing.T)
 	if after := podsOn(t, name); !slices.Equal(after, before) {
 		t.Errorf("the refused drain left the pods %q, of %q", after, before)
 	}
-	if !takesPods(t, name) || !hasNode(t, name) || !h.k3s || !slices.Equal(steps.all(), []orchestrator.Step{orchestrator.Draining}) {
-		t.Errorf("after the refused drain the node takes pods: %t, is in the cluster: %t, has k3s: %t, after the steps %v", takesPods(t, name), hasNode(t, name), h.k3s, steps.all())
+	if !takesPods(t, name) || !hasNode(t, name) || !h.k3s || !slices.Equal(steps.all(), []orchestrator.Step{orchestrator.Draining}) || len(steps.items) != 0 {
+		t.Errorf("after the refused drain the node takes pods: %t, is in the cluster: %t, has k3s: %t, after the steps %v and the items %+v", takesPods(t, name), hasNode(t, name), h.k3s, steps.all(), steps.items)
 	}
 
 	// Run again without the pod, the removal finishes.
@@ -2087,9 +2095,11 @@ func TestADrainWhoseTimeIsUpNamesWhatHeldItAndLetsTheNodeTakePodsAgain(t *testin
 		manifests string
 		ready     bool
 		want      string
+		// item is what the pod is told as, after the node's name.
+		item string
 	}{
-		"a budget":                  {oneReplica + budget, true, "these pods can't be evicted in time:\nNODE/one-"},
-		"a pod that takes its time": {slow, false, "these pods are still there: NODE/slow-"},
+		"a budget":                  {oneReplica + budget, true, "these pods can't be evicted in time:\nNODE/one-", "deployment/one"},
+		"a pod that takes its time": {slow, false, "these pods are still there: NODE/slow-", "deployment/slow"},
 	} {
 		t.Run(what, func(t *testing.T) {
 			name := worker(t, 1, tc.manifests)
@@ -2098,10 +2108,14 @@ func TestADrainWhoseTimeIsUpNamesWhatHeldItAndLetsTheNodeTakePodsAgain(t *testin
 				budgetHolds(t, name)
 			}
 			h := installed(t)
-			err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 6*time.Second), name, h, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
+			r := &items{step: orchestrator.Draining}
+			err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 6*time.Second), name, h, orchestrator.RemoveOptions{}, r.tell)
 			want := "draining " + name + ": " + strings.ReplaceAll(tc.want, "NODE", name)
 			if err == nil || !strings.HasPrefix(err.Error(), want) {
 				t.Errorf("RemoveNode: %v\nwant it to start with %s", err, want)
+			}
+			if all, item := r.all(), name+"-"+tc.item; !slices.Equal(all, []string{item + ": 1 replica stopping", item + ": 1 replica stopping (failed)"}) || len(r.early) > 0 {
+				t.Errorf("the drain told %q, and %q before its step, want %s as stopping and then as failed", all, r.early, item)
 			}
 			if tc.ready && !strings.Contains(err.Error(), "disruption budget") {
 				t.Errorf("the error doesn't say what holds the eviction back: %v", err)
@@ -2118,9 +2132,13 @@ func TestADrainCutOffLetsTheNodeTakePodsAgainAndFailsWithTheCause(t *testing.T) 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("the operation lock is lost")
 	time.AfterFunc(3*time.Second, func() { cancel(cause) })
-	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(ctx, name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
+	r := &items{step: orchestrator.Draining}
+	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(ctx, name, nil, orchestrator.RemoveOptions{}, r.tell)
 	if err == nil || err.Error() != cause.Error() {
 		t.Errorf("RemoveNode: %v, want the context's cause alone", err)
+	}
+	if all, item := r.all(), name+"-deployment/slow"; !slices.Equal(all, []string{item + ": 1 replica stopping", item + ": 1 replica stopping (failed)"}) {
+		t.Errorf("the drain that was cut off told %q, want %s as stopping and then as failed", all, item)
 	}
 	if !takesPods(t, name) || !hasNode(t, name) {
 		t.Errorf("after the drain was cut off the node takes pods: %t, is in the cluster: %t", takesPods(t, name), hasNode(t, name))
@@ -2417,17 +2435,21 @@ func TestADrainEndsOnceThePodsItFoundAreGoneThoughOthersCome(t *testing.T) {
 	name := worker(t, 1, everywhere)
 	before := podsOn(t, name)
 	var after []string
+	r := &items{step: orchestrator.Draining}
 	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 30*time.Second), name, nil, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) {
-		s := p.Step
-		if s == orchestrator.Deleting {
+		r.tell(p)
+		if p.Step == orchestrator.Deleting {
 			after = podsOn(t, name)
 		}
 	})
 	if err != nil {
 		t.Fatalf("RemoveNode of a node whose pod comes back: %v", err)
 	}
-	if slices.Contains(after, before[0]) {
-		t.Errorf("after the drain the node still had %s, of the pods %q", before[0], after)
+	if slices.Contains(after, before[0]) || len(after) != 1 {
+		t.Errorf("after the drain the node had the pods %q, want the one that came for %s", after, before[0])
+	}
+	if all, item := r.all(), name+"-deployment/everywhere"; !slices.Equal(all, []string{item + ": 1 replica stopping", item + ": moved (done)"}) {
+		t.Errorf("the drain told %q, want %s as stopping and then as moved, and nothing of the pod that came", all, item)
 	}
 }
 
@@ -2549,5 +2571,156 @@ func TestTheWaitForK3ssDownloadEndsOnceItIsThereOrNoInstallRuns(t *testing.T) {
 				t.Errorf("the wait exits %d after %d sleeps, want %d after %d:\n%s", got, strings.Count(string(slept), "s"), c.exit, c.sleeps, out)
 			}
 		})
+	}
+}
+
+// containers are what an app called as the node has on it, and what the
+// cluster runs of its own there: a container of two replicas, a
+// Deployment of the app's own, and a Deployment in kube-system.
+const containers = `
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: NODE}
+spec:
+  replicas: 2
+  selector: {matchLabels: {moostack.dev/container: web}}
+  template:
+    metadata: {labels: {moostack.dev/container: web}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector: {moostack.test/node: NODE}
+      tolerations: [{key: moostack.test/node, operator: Exists}]
+      containers: [{name: web, image: example.test/web}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api, namespace: NODE}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector: {moostack.test/node: NODE}
+      tolerations: [{key: moostack.test/node, operator: Exists}]
+      containers: [{name: api, image: example.test/api}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: dns-NODE, namespace: kube-system}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: dns-NODE}}
+  template:
+    metadata: {labels: {app: dns-NODE}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector: {moostack.test/node: NODE}
+      tolerations: [{key: moostack.test/node, operator: Exists}]
+      containers: [{name: dns, image: example.test/dns}]
+`
+
+func TestADrainTellsEachContainerOnTheNodeWithItsReplicasThatStopAndAsMovedOnceNoneIsLeft(t *testing.T) {
+	name := worker(t, 6, containers+daemon+static)
+	t.Cleanup(func() {
+		admin.AppsV1().Deployments("kube-system").Delete(context.Background(), "dns-"+name, metav1.DeleteOptions{})
+	})
+	release := lingering(t, name)
+	r := &items{step: orchestrator.Draining}
+	// late are the items told while Draining isn't the step started last.
+	var late []orchestrator.Progress
+	last := orchestrator.Step(-1)
+	done := make(chan error, 1)
+	go func() {
+		done <- k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) {
+			switch {
+			case p.Item == "" && p.State == "":
+				last = p.Step
+			case p.Item != "" && (p.Step != orchestrator.Draining || last != orchestrator.Draining):
+				late = append(late, p)
+			}
+			r.tell(p)
+		})
+	}()
+	web, api, dns := name+"-web", name+"-deployment/api", "dns-"+name
+	r.next(t, web+": 2 replicas stopping", api+": 1 replica stopping", dns+": 1 replica stopping")
+	r.next(t, dns+": moved (done)")
+	release("app=api")
+	r.next(t, api+": moved (done)")
+	blocked(t, done, 2*time.Second, "with the replicas of web still on the node")
+	pods, err := admin.CoreV1().Pods(name).List(context.Background(), metav1.ListOptions{LabelSelector: "moostack.dev/container=web", FieldSelector: "spec.nodeName=" + name})
+	if err != nil || len(pods.Items) != 2 {
+		t.Fatalf("web has %d pods on the node, %v, want its two", len(pods.Items), err)
+	}
+	if _, err := admin.CoreV1().Pods(name).Patch(context.Background(), pods.Items[0].Name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r.next(t, web+": 1 replica stopping")
+	release("")
+	r.next(t, web+": moved (done)")
+	if err := returned(t, done); err != nil {
+		t.Fatalf("RemoveNode: %v", err)
+	}
+	all := r.all()
+	if len(all) != 7 || len(r.early) > 0 || len(late) > 0 || last != orchestrator.Deleting || slices.ContainsFunc(all, func(line string) bool { return strings.HasSuffix(line, "(failed)") }) {
+		t.Errorf("the drain told %q, %q before its step and %+v while another step was the last started, of which the last was %v; want the three items alone, none failed, all while Draining was the step started last, and Deleting started last", all, r.early, late, last)
+	}
+}
+
+func TestADrainTellsAPodThatHasEndedOnlyOnceItIsEvictedAndStays(t *testing.T) {
+	name := worker(t, 2, twoReplicas)
+	done := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: name, Finalizers: []string{"example.test/stopping"}},
+		Spec:       corev1.PodSpec{NodeName: name, Containers: []corev1.Container{{Name: "job", Image: "example.test/job"}}},
+	}
+	createPod(t, done, corev1.PodStatus{Phase: corev1.PodSucceeded})
+	free := func() {
+		admin.CoreV1().Pods(name).Patch(context.Background(), "done", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+	}
+	t.Cleanup(free)
+	r := &items{step: orchestrator.Draining}
+	result := make(chan error, 1)
+	go func() {
+		result <- k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 30*time.Second), name, nil, orchestrator.RemoveOptions{}, r.tell)
+	}()
+	web, pod := name+"-deployment/web", name+"-pod/done"
+	r.next(t, pod+": 1 replica stopping")
+	blocked(t, result, 3*time.Second, "with the pod that has ended still on the node")
+	free()
+	if err := returned(t, result); err != nil {
+		t.Fatalf("RemoveNode: %v", err)
+	}
+	want := []string{web + ": 2 replicas stopping", web + ": moved (done)", pod + ": 1 replica stopping", pod + ": moved (done)"}
+	if all := r.all(); !slices.Equal(all, want) {
+		t.Errorf("the drain told\n%q, want the pod that has ended only once the Deployment's replicas moved:\n%q", all, want)
+	}
+}
+
+func TestADrainThatFailsAtAnEvictionTellsEachItemStillStoppingAsFailed(t *testing.T) {
+	name := worker(t, 1, oneReplica)
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/eviction") {
+				return nil, errors.New("the connection is lost")
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &items{step: orchestrator.Draining}
+	err = b.RemoveNode(within(t, 30*time.Second), name, nil, orchestrator.RemoveOptions{}, r.tell)
+	if err == nil || !strings.HasPrefix(err.Error(), "draining "+name+": evicting "+name+"/one-") || !strings.Contains(err.Error(), "the connection is lost") {
+		t.Errorf("RemoveNode: %v, want the eviction's error", err)
+	}
+	if all, item := r.all(), name+"-deployment/one"; !slices.Equal(all, []string{item + ": 1 replica stopping", item + ": 1 replica stopping (failed)"}) || len(r.early) > 0 {
+		t.Errorf("the drain told %q, want %s as stopping and then as failed", all, item)
+	}
+	if !takesPods(t, name) {
+		t.Error("the node takes no pods after the failed drain")
 	}
 }

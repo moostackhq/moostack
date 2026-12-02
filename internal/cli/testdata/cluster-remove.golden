@@ -36,9 +36,17 @@ Waiting for node3 to be Ready...
   Ready
 Added node3 to prod
 $ mooctl cluster remove prod
+Connecting to prod...
+  node1: connected
+  node2: connected
+  node3: connecting to root@h3: no route to host
 error: node3: connecting to root@h3: no route to host
 Pass --unreachable to remove the cluster anyway, leaving k3s on what can't be reached.
 $ mooctl cluster remove --unreachable prod
+Connecting to prod...
+  node1: connected
+  node2: connected
+  node3: connecting to root@h3: no route to host
 Removing cluster prod:
 - k3s is uninstalled from node2 (root@h2), node1 (root@h1): every app there stops, and its volumes are deleted
 - node3 (root@h3) can't be reached: k3s stays there

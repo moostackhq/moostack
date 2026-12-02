@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,11 +19,13 @@ import (
 	"time"
 
 	"github.com/tonistiigi/vt100"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/sys/unix"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
@@ -976,5 +979,499 @@ func TestWhatAnOrchestratorTellsOfAnAddFromManyGoroutinesIsReportedOneAtATime(t 
 	said := out.String()
 	if !strings.HasPrefix(said, "Installing k3s...\n") || strings.Count(said, "Waiting for node2 to be Ready...\n") != 1 {
 		t.Errorf("install reported:\n%s\nwant the step that installs first and the wait for the node once", said)
+	}
+}
+
+// cursorBack fails the test unless the cursor was shown last in
+// written, with no escape sequence after but those of a warning.
+func cursorBack(t *testing.T, written string) {
+	t.Helper()
+	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+	back := strings.LastIndex(written, shown)
+	if back < strings.LastIndex(written, hidden) {
+		t.Error("the cursor is left hidden")
+	} else if rest := written[back+len(shown):]; strings.Contains(rest, "\x1b") && !strings.Contains(rest, "Warning:") {
+		t.Errorf("after the cursor was shown again the command wrote %q", rest)
+	}
+}
+
+// ends runs mooctl with args in ctx, and fails the test if it hasn't
+// ended after 30 seconds.
+func ends(t *testing.T, ctx context.Context, env Env, args ...string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		New(env).Run(ctx, append([]string{"mooctl"}, args...))
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Errorf("mooctl %s didn't end", strings.Join(args, " "))
+	}
+}
+
+func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	const (
+		node         = "Removing node2 from prod\n✓ Connecting to prod\n"
+		refused      = "Removing node2 from prod\n✗ Connecting to prod\n"
+		controlPlane = "Removing node1 from prod\n✓ Connecting to prod\n"
+	)
+	for name, c := range map[string]struct {
+		// alone says the cluster has its control plane and no other node.
+		alone   bool
+		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
+		// connect, if set, is the host an interrupt cuts the connection to.
+		connect string
+		args    []string
+		want    string
+	}{
+		"a node": {
+			want: node + "✓ Draining node2\n✓ Uninstalling\n✓ Removing node2 from the cluster\n",
+		},
+		"a node that can't be reached": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h2"].unreachable = true },
+			want:    refused,
+		},
+		"a node that can't be reached, with --unreachable": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h2"].unreachable = true },
+			args:    []string{"--unreachable", "node2"},
+			want: node + "✓ Removing node2 from the cluster\n" +
+				"Warning: node2 can't be reached; if k3s still runs there, it registers again: ru\nn k3s-agent-uninstall.sh on it.\n",
+		},
+		"a control plane that can't be reached": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
+			want:    refused,
+		},
+		"without the control plane": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
+			args:    []string{"--unreachable", "node2"},
+			want:    node + "✓ Uninstalling\n",
+		},
+		"without the control plane, a node that can't be reached": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.hosts["root@h1"].unreachable, c.hosts["root@h2"].unreachable = true, true
+			},
+			args: []string{"--unreachable", "node2"},
+			want: node + "Warning: node2 can't be reached; if k3s still runs there, uninstall it there.\n",
+		},
+		"without the control plane, an uninstall that fails": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.hosts["root@h1"].unreachable = true
+				c.orch.onUninstall = func(string) error { return errors.New("exit 1") }
+			},
+			args: []string{"--unreachable", "node2"},
+			want: node + "✗ Uninstalling\n",
+		},
+		"without the control plane, the control plane before the node": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
+			args:    []string{"--unreachable", "--yes", "node1"},
+			want:    "Removing node1 from prod\n✗ Connecting to prod\n",
+		},
+		"a lock another operation holds": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
+			want:    refused,
+		},
+		"an interrupt while it connects to the node, with --unreachable": {
+			connect: "root@h2",
+			args:    []string{"--unreachable", "node2"},
+			want:    refused,
+		},
+		"an interrupt while it connects to the node, without the control plane": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
+			connect: "root@h2",
+			args:    []string{"--unreachable", "node2"},
+			want:    refused,
+		},
+		"a node the cluster doesn't have": {
+			args: []string{"absent"},
+			want: "Removing absent from prod\n✗ Connecting to prod\n",
+		},
+		"the control plane before the node": {
+			args: []string{"--yes", "node1"},
+			want: "Removing node1 from prod\n✗ Connecting to prod\n",
+		},
+		"the control plane": {
+			alone: true,
+			args:  []string{"--yes", "node1"},
+			want:  controlPlane + "✓ Uninstalling\n",
+		},
+		"a control plane whose uninstall fails": {
+			alone: true,
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.onUninstall = func(string) error { return errors.New("exit 1") }
+			},
+			args: []string{"--yes", "node1"},
+			want: controlPlane + "✗ Uninstalling\n",
+		},
+		"an interrupt while the control plane is uninstalled": {
+			alone: true,
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
+				c.orch.onUninstall = func(string) error {
+					interrupt(errors.New("interrupted"))
+					return context.Canceled
+				}
+			},
+			args: []string{"--yes", "node1"},
+			want: controlPlane + "✗ Uninstalling\n",
+		},
+		"a node that holds volumes": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.orch.Volumes["node2"] = []string{"pvc-1"} },
+			want:    node,
+		},
+		"a drain that fails": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.failRemovalAt = map[orchestrator.Step]error{orchestrator.Draining: errors.New("draining node2: these pods are still there: web/web-1")}
+			},
+			want: node + "✗ Draining node2\n",
+		},
+		"an interrupt while the containers move": {
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
+				c.orch.onItem = func() { interrupt(errors.New("interrupted")) }
+			},
+			want: node + "✗ Draining node2\n    ✗ web-web  1 replica stopping\n",
+		},
+		"a lock lost while the containers move": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.onItem = func() {
+					c.lock.Close()
+					time.Sleep(100 * time.Millisecond)
+				}
+			},
+			want: node + "✗ Draining node2\n    ✗ web-web  1 replica stopping\n",
+		},
+		"an uninstall that fails": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.onUninstall = func(string) error { return errors.New("exit 1") }
+			},
+			want: node + "✓ Draining node2\n✗ Uninstalling\n",
+		},
+		"a node that stays in the cluster": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.failRemovalAt = map[orchestrator.Step]error{orchestrator.Deleting: errors.New("deleting node node2: it is still there after 1m0s")}
+			},
+			want: node + "✓ Draining node2\n✓ Uninstalling\n✗ Removing node2 from the cluster\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := fakeProd(t)
+			mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+			if !c.alone {
+				mustRun(t, cluster, home, "cluster", "node-add", "root@h2")
+			}
+			hasApp(t, cluster)
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			defer interrupt(nil)
+			if c.arrange != nil {
+				c.arrange(cluster, interrupt)
+			}
+			if c.args == nil {
+				c.args = []string{"node2"}
+			}
+			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+			if c.connect != "" {
+				env.Connect = cutAt(cluster, c.connect, func() { interrupt(errors.New("interrupted")) })
+			}
+			written := onTerminal(t, func(stderr *os.File, so func() string) {
+				env.Stderr = stderr
+				ends(t, ctx, env, append([]string{"-c", "prod", "cluster", "node-remove"}, c.args...)...)
+			})
+			if got := screenOf(written); got != c.want {
+				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
+			}
+			cursorBack(t, written)
+		})
+	}
+}
+
+func TestRemovingANodeOnATerminalPrintsItsWarningAndItsResultOnceItsLastStepHasEnded(t *testing.T) {
+	cluster, home := fakeProd(t)
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+	cluster.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "amd64"}
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	written := onTerminal(t, func(tty *os.File, so func() string) {
+		env.Stderr, env.Stdout = tty, tty
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "stray"})
+	})
+	const shown = "\x1b[?25h"
+	if result := strings.Index(written, "Removed stray from prod"); result < 0 || result < strings.LastIndex(written, shown) {
+		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
+	}
+	want := "Removing stray from prod\n✓ Connecting to prod\n✓ Draining stray\n✓ Removing stray from the cluster\n" +
+		"Warning: if k3s still runs on stray's host, it registers again: run k3s-agent-un\ninstall.sh there.\nRemoved stray from prod\n"
+	if screenOf(written) != want {
+		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
+	}
+}
+
+func TestASecondInterruptOfANodeRemovalGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
+	cluster, home := fakeProd(t)
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h2")
+	hasApp(t, cluster)
+	waiting, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	cluster.orch.onItem = func() {
+		once.Do(func() {
+			close(waiting)
+			<-release
+		})
+	}
+	exited := make(chan struct{}, 1)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	var shown string
+	onTerminal(t, func(stderr *os.File, so func() string) {
+		env.Stderr = stderr
+		env.Exit = func(int) { exited <- struct{}{} }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "node2"})
+		}()
+		<-waiting
+		for range 2 {
+			syscall.Kill(os.Getpid(), syscall.SIGINT)
+			time.Sleep(200 * time.Millisecond)
+		}
+		select {
+		case <-exited:
+			time.Sleep(200 * time.Millisecond)
+			shown = so()
+		case <-time.After(10 * time.Second):
+			t.Error("the second interrupt didn't end mooctl")
+		}
+		close(release)
+		<-done
+	})
+	const hidden, back = "\x1b[?25l", "\x1b[?25h"
+	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
+		t.Error("the cursor is hidden as mooctl exits")
+	}
+	if want := "Removing node2 from prod\n✓ Connecting to prod\n✗ Draining node2\n    - web-web  1 replica stopping\n"; screenOf(shown) != want {
+		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
+	}
+}
+
+// echoing is the terminal at tty with an operator who types line at
+// the prompt, once asked has run, if set.
+type echoing struct {
+	tty   *os.File
+	line  string
+	asked func()
+}
+
+func (e *echoing) Write(p []byte) (int, error) { return e.tty.Write(p) }
+
+func (e *echoing) ReadLine() (string, error) {
+	if e.asked != nil {
+		e.asked()
+	}
+	fmt.Fprintln(e.tty, e.line)
+	return e.line, nil
+}
+
+func (e *echoing) ReadPassword() ([]byte, error) { return nil, io.EOF }
+
+func (e *echoing) Close() error { return nil }
+
+func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEveryStepOnEveryWayOut(t *testing.T) {
+	const (
+		connected = "✓ Connecting to prod\nRemoving cluster prod:\n"
+		asks      = "This can't be undone. Type the cluster's name to remove it: "
+	)
+	for name, c := range map[string]struct {
+		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
+		// connect, if set, is how the command connects to a host.
+		connect func(c *fakeCluster, interrupt context.CancelCauseFunc) func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error)
+		args    []string
+		types   string
+		// starts and ends are what the terminal shows first and last,
+		// and asked says the operator was asked for the name.
+		starts, ends string
+		asked        bool
+	}{
+		"a cluster that is removed": {
+			types: "prod", asked: true, starts: connected,
+			ends: asks + "prod\n✓ Uninstalling k3s from node2\n✓ Uninstalling k3s from node3\n✓ Uninstalling k3s from node1\n",
+		},
+		"another name typed": {
+			types: "staging", asked: true, starts: connected,
+			ends: asks + "staging\n",
+		},
+		"a node that can't be reached": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h2"].unreachable = true },
+			starts:  "✗ Connecting to prod\n    ✓ node1  connected\n    ✗ node2  connecting to root@h2: no route to host\n    ✓ node3  connected\n",
+			ends:    "    ✓ node3  connected\n",
+		},
+		"a node that can't be reached, with --unreachable": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h2"].unreachable = true },
+			args:    []string{"--unreachable"},
+			types:   "prod", asked: true, starts: connected,
+			ends: asks + "prod\n✓ Uninstalling k3s from node3\n✓ Uninstalling k3s from node1\n" +
+				"Warning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall\n it there.\n",
+		},
+		"a control plane that can't be reached": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
+			starts:  "✗ Connecting to prod\n    ✗ node1  connecting to root@h1: no route to host\n    ✓ node2  connected\n    ✓ node3  connected\n",
+			ends:    "    ✓ node3  connected\n",
+		},
+		"a lock another operation holds": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
+			starts:  "✗ Connecting to prod\n    ✓ node1  connected\n",
+			ends:    "    ✓ node1  connected\n",
+		},
+		"an interrupt while it connects to a node": {
+			connect: func(c *fakeCluster, interrupt context.CancelCauseFunc) func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
+				return func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
+					if target == "root@h2" {
+						interrupt(errors.New("interrupted"))
+						return nil, nil, fmt.Errorf("connecting to %s: %w", target, context.Canceled)
+					}
+					return c.connect(ctx, target, key)
+				}
+			},
+			args:   []string{"--unreachable"},
+			starts: "✗ Connecting to prod\n    ✓ node1  connected\n    ✗ node2  interrupted\n",
+			ends:   "    ✗ node2  interrupted\n",
+		},
+		"an uninstall that fails": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.onUninstall = func(target string) error {
+					if target == "root@h3" {
+						return errors.New("exit 3")
+					}
+					return nil
+				}
+			},
+			types: "prod", asked: true, starts: connected,
+			ends: asks + "prod\n✓ Uninstalling k3s from node2\n✗ Uninstalling k3s from node3\n",
+		},
+		"an interrupt while a node is uninstalled": {
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
+				c.orch.onUninstall = func(string) error {
+					interrupt(errors.New("interrupted"))
+					return context.Canceled
+				}
+			},
+			types: "prod", asked: true, starts: connected,
+			ends: asks + "prod\n✗ Uninstalling k3s from node2\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := fakeProd(t)
+			for _, target := range []string{"root@h1", "root@h2", "root@h3"} {
+				mustRun(t, cluster, home, "cluster", "node-add", target)
+			}
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			defer interrupt(nil)
+			if c.arrange != nil {
+				c.arrange(cluster, interrupt)
+			}
+			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+			if c.connect != nil {
+				env.Connect = c.connect(cluster, interrupt)
+			}
+			var asked []string
+			written := onTerminal(t, func(tty *os.File, so func() string) {
+				env.Stderr = tty
+				env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+					e := &echoing{tty: tty, line: c.types, asked: func() {
+						// The terminal has what was written before the question.
+						time.Sleep(200 * time.Millisecond)
+						asked = append(asked, so())
+					}}
+					return e, e
+				}
+				ends(t, ctx, env, append([]string{"cluster", "remove", "prod"}, c.args...)...)
+			})
+			got := screenOf(written)
+			if !strings.HasPrefix(got, c.starts) || !strings.HasSuffix(got, c.ends) {
+				t.Errorf("the terminal shows:\n%s\nwant it to start with:\n%s\nand to end with:\n%s", got, c.starts, c.ends)
+			}
+			cursorBack(t, written)
+			if (len(asked) == 1) != c.asked {
+				t.Fatalf("the operator was asked %d times, want asked: %t", len(asked), c.asked)
+			}
+			if c.asked {
+				const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+				if before := asked[0]; strings.LastIndex(before, shown) < strings.LastIndex(before, hidden) || !strings.HasPrefix(screenOf(before), c.starts) {
+					t.Errorf("as the operator is asked the terminal shows, with the cursor hidden or the step that connects still running:\n%s", screenOf(before))
+				}
+			}
+		})
+	}
+}
+
+func TestASecondInterruptOfAClusterRemovalGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
+	cluster, home := fakeProd(t)
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+	waiting, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	cluster.orch.onUninstall = func(string) error {
+		once.Do(func() { close(waiting) })
+		<-release
+		return nil
+	}
+	exited := make(chan struct{}, 1)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	var shown string
+	onTerminal(t, func(tty *os.File, so func() string) {
+		env.Stderr = tty
+		env.Exit = func(int) { exited <- struct{}{} }
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			e := &echoing{tty: tty, line: "prod"}
+			return e, e
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		}()
+		<-waiting
+		for range 2 {
+			syscall.Kill(os.Getpid(), syscall.SIGINT)
+			time.Sleep(200 * time.Millisecond)
+		}
+		select {
+		case <-exited:
+			time.Sleep(200 * time.Millisecond)
+			shown = so()
+		case <-time.After(10 * time.Second):
+			t.Error("the second interrupt didn't end mooctl")
+		}
+		close(release)
+		<-done
+	})
+	const hidden, back = "\x1b[?25l", "\x1b[?25h"
+	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
+		t.Error("the cursor is hidden as mooctl exits")
+	}
+	if want := "remove it: prod\n✗ Uninstalling k3s from node1\n"; !strings.HasSuffix(screenOf(shown), want) {
+		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant it to end with:\n%s", screenOf(shown), want)
+	}
+}
+
+func TestRemovingAClusterOnATerminalPrintsItsResultOnceItsLastStepHasEndedAndThenItsWarning(t *testing.T) {
+	cluster, home := fakeProd(t)
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h2")
+	cluster.hosts["root@h2"].unreachable = true
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	written := onTerminal(t, func(tty *os.File, so func() string) {
+		env.Stderr, env.Stdout = tty, tty
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			e := &echoing{tty: tty, line: "prod"}
+			return e, e
+		}
+		New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "--unreachable", "prod"})
+	})
+	const shown = "\x1b[?25h"
+	if result := strings.Index(written, "Removed cluster prod"); result < 0 || result < strings.LastIndex(written, shown) {
+		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
+	}
+	want := "remove it: prod\n✓ Uninstalling k3s from node1\nRemoved cluster prod\nDefault cluster: none\n" +
+		"Warning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall\n it there.\n"
+	if got := screenOf(written); !strings.HasSuffix(got, want) {
+		t.Errorf("the terminal shows:\n%s\nwant it to end with:\n%s", got, want)
 	}
 }

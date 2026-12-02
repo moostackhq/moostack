@@ -183,7 +183,7 @@ type fakeOrchestrator struct {
 	// error if it returns one.
 	onDeploy func(ctx context.Context) error
 	// onItem, if set, runs each time the fake tells an item of an app
-	// that is deployed or removed.
+	// that is deployed or removed, or of a node that is drained.
 	onItem func()
 	// onDefaultHosts, if set, runs at each call of
 	// ServeDefaultHostsUnder, with its domain, before the call is made.
@@ -385,6 +385,9 @@ func (o *fakeOrchestrator) RemoveNode(ctx context.Context, name string, host orc
 			return
 		}
 		step(p)
+		if p.Item != "" && o.onItem != nil {
+			o.onItem()
+		}
 		if failed = o.failRemovalAt[s]; failed != nil {
 			return
 		}
@@ -790,8 +793,11 @@ func (c *fakeCluster) host(target, addr string) *fakeNode {
 	return n
 }
 
-// connect is Env.Connect.
-func (c *fakeCluster) connect(_ context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error) {
+// connect is Env.Connect. It fails on an ended context.
+func (c *fakeCluster) connect(ctx context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error) {
+	if ctx.Err() != nil {
+		return nil, nil, fmt.Errorf("connecting to %s: %w", target, ctx.Err())
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	n, ok := c.hosts[target]

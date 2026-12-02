@@ -316,6 +316,21 @@ func TestAStepAndASlowWriterDontHoldTheFake(t *testing.T) {
 		t.Errorf("Remove: %v, with %v apps at its step and the two tellings of web, want the app until web is told as removed", err, during)
 	}
 
+	if err := f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1"}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	during = nil
+	err = f.RemoveNode(ctx, "node-1", nil, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) {
+		nodes, err := f.Nodes(ctx)
+		if err != nil {
+			t.Error(err)
+		}
+		during = append(during, len(nodes))
+	})
+	if err != nil || !slices.Equal(during, []int{1, 1, 1, 1}) {
+		t.Errorf("RemoveNode: %v, with %v nodes at Draining, the two tellings of shop-web and Deleting, want the node at each", err, during)
+	}
+
 	var wrote string
 	err = f.Logs(ctx, "shop", orchestrator.LogOptions{}, writerFunc(func(p []byte) (int, error) {
 		if _, err := f.Running(ctx); err != nil {
@@ -1434,5 +1449,100 @@ func TestTheFakeTellsEachContainerAndAChartOfARemovalAsStoppingAndThenAsRemovedO
 	var told []orchestrator.Progress
 	if err := f.Remove(context.Background(), "shop", func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoApp) || len(told) != 0 {
 		t.Errorf("Remove of an app the fake doesn't have: %v, after it told %+v; want ErrNoApp and nothing told", err, told)
+	}
+}
+
+func TestTheFakeTellsEachContainerOfADrainAsStoppingAndThenAsMovedOrAsFailedIfItsContextEnded(t *testing.T) {
+	const draining = orchestrator.Draining
+	waited := []orchestrator.Progress{
+		{Step: draining},
+		{Step: draining, Item: "blog-web", State: "1 replica stopping"},
+		{Step: draining, Item: "shop-web", State: "2 replicas stopping"},
+		{Step: draining, Item: "shop-worker", State: "1 replica stopping"},
+	}
+	failed := []orchestrator.Progress{
+		{Step: draining, Item: "blog-web", State: "1 replica stopping", Outcome: orchestrator.Failed},
+		{Step: draining, Item: "shop-web", State: "2 replicas stopping", Outcome: orchestrator.Failed},
+		{Step: draining, Item: "shop-worker", State: "1 replica stopping", Outcome: orchestrator.Failed},
+	}
+	moved := []orchestrator.Progress{
+		{Step: draining, Item: "blog-web", State: "moved", Outcome: orchestrator.Done},
+		{Step: draining, Item: "shop-web", State: "moved", Outcome: orchestrator.Done},
+		{Step: draining, Item: "shop-worker", State: "moved", Outcome: orchestrator.Done},
+	}
+	interrupted := errors.New("interrupted")
+	for name, c := range map[string]struct {
+		// interrupt is the telling the context ends at, from 1, or 0.
+		interrupt int
+		o         orchestrator.RemoveOptions
+		want      []orchestrator.Progress
+	}{
+		"a removal that succeeds":                                              {want: slices.Concat(waited, moved, []orchestrator.Progress{{Step: orchestrator.Uninstalling}, {Step: orchestrator.Deleting}})},
+		"a removal interrupted as its step is told":                            {interrupt: 1, want: waited[:1]},
+		"a removal interrupted as its first item is told as stopping":          {interrupt: 2, want: slices.Concat(waited, failed)},
+		"a removal interrupted as its last item is told as stopping":           {interrupt: 4, want: slices.Concat(waited, failed)},
+		"a removal interrupted as an item is told as moved":                    {interrupt: 5, want: slices.Concat(waited, moved, []orchestrator.Progress{{Step: orchestrator.Uninstalling}})},
+		"a removal of a node whose host can't be reached, which moves nothing": {o: orchestrator.RemoveOptions{Unreachable: true}, want: []orchestrator.Progress{{Step: orchestrator.Uninstalling}, {Step: orchestrator.Deleting}}},
+	} {
+		f := &orchestratortest.Fake{}
+		for _, app := range []model.App{
+			{Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}},
+			{Name: "blog", Containers: []model.Container{{Name: "web"}}},
+		} {
+			if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.AddNode(context.Background(), orchestratortest.Host{}, model.Node{Name: "node-1"}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		var told []orchestrator.Progress
+		err := f.RemoveNode(ctx, "node-1", orchestratortest.Host{}, c.o, func(p orchestrator.Progress) {
+			told = append(told, p)
+			if len(told) == c.interrupt {
+				cancel(interrupted)
+			}
+		})
+		cancel(nil)
+		fails := c.interrupt > 0
+		if fails != errors.Is(err, interrupted) || fails == (err == nil) || !slices.Equal(told, c.want) {
+			t.Errorf("%s returned %v and told\n%+v, want\n%+v", name, err, told, c.want)
+		}
+		if nodes, _ := f.Nodes(context.Background()); (len(nodes) == 1) != fails {
+			t.Errorf("after %s the cluster has %d nodes, want the node kept only by a removal that fails", name, len(nodes))
+		}
+		if apps, _ := f.Apps(context.Background()); len(apps) != 2 {
+			t.Errorf("after %s the cluster has %d apps, want both", name, len(apps))
+		}
+	}
+}
+
+func TestTheFakeTellsContainersOfOneNameAfterTheirAppsAsOneItemOfADrainWithTheReplicasOfAll(t *testing.T) {
+	const draining = orchestrator.Draining
+	f := &orchestratortest.Fake{}
+	for _, app := range []model.App{
+		{Name: "shop", Containers: []model.Container{{Name: "web-api", Replicas: 2}}},
+		{Name: "shop-web", Containers: []model.Container{{Name: "api"}}},
+	} {
+		if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.AddNode(context.Background(), orchestratortest.Host{}, model.Node{Name: "node-1"}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	var told []orchestrator.Progress
+	if err := f.RemoveNode(context.Background(), "node-1", nil, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) { told = append(told, p) }); err != nil {
+		t.Fatal(err)
+	}
+	want := []orchestrator.Progress{
+		{Step: draining},
+		{Step: draining, Item: "shop-web-api", State: "3 replicas stopping"},
+		{Step: draining, Item: "shop-web-api", State: "moved", Outcome: orchestrator.Done},
+		{Step: orchestrator.Deleting},
+	}
+	if !slices.Equal(told, want) {
+		t.Errorf("the removal told\n%+v, want\n%+v", told, want)
 	}
 }

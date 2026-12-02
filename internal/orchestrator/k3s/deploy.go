@@ -1466,13 +1466,21 @@ func (b *Backend) remove(ctx context.Context, app string, tell func(orchestrator
 // order of its first one. A pod that has ended and isn't being deleted
 // counts as nothing.
 func stoppingItems(pods []corev1.Pod) []item {
+	return stoppingBy(pods, stoppingItem)
+}
+
+// stoppingBy are pods as items, each pod under the name that named
+// gives it, with how many pods of that name are left, in the order of
+// its first one. A pod that has ended and isn't being deleted counts as
+// nothing.
+func stoppingBy(pods []corev1.Pod, named func(corev1.Pod) string) []item {
 	var names []string
 	left := map[string]int{}
 	for _, p := range pods {
 		if p.DeletionTimestamp == nil && (p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed) {
 			continue
 		}
-		name := stoppingItem(p)
+		name := named(p)
 		if left[name] == 0 {
 			names = append(names, name)
 		}
@@ -1493,8 +1501,12 @@ func stoppingItems(pods []corev1.Pod) []item {
 // named as rolloutItems names the Deployment, by its name if the pod
 // carries containerLabel with it. A pod of anything else that controls
 // it is named by that one's kind and name, as statefulset/db, and any
-// other by its own, as pod/once.
+// other by its own, as pod/once. A pod that carries solverLabel with
+// true is named certificate challenge, whatever controls it.
 func stoppingItem(p corev1.Pod) string {
+	if p.Labels[solverLabel] == "true" {
+		return "certificate challenge"
+	}
 	for _, o := range p.OwnerReferences {
 		if o.Controller == nil || !*o.Controller {
 			continue
