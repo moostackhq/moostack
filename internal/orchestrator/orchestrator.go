@@ -73,8 +73,11 @@ type Orchestrator interface {
 	// AddNode makes host the node n and returns once the cluster has
 	// it. It refuses, telling no step, a node under the name of one
 	// the cluster has. It tells each step as it starts it: Installing,
-	// Starting, WaitingForNode, and Uninstalling if it fails. If it
-	// fails, nothing of it is left on host.
+	// Starting, WaitingForNode, and Uninstalling if it fails. Of
+	// Installing and of WaitingForNode it tells how far the host or the
+	// node is, as the state of the step while it is the one started
+	// last, with no outcome, and it may of Starting; it tells no item.
+	// If it fails, nothing of it is left on host.
 	AddNode(ctx context.Context, host Host, n model.Node, tell func(Progress)) error
 	// RemoveNode moves what runs on the node elsewhere, uninstalls it
 	// from host and removes it from the cluster; host is nil if there
@@ -87,9 +90,10 @@ type Orchestrator interface {
 	// Nodes are the cluster's nodes, ordered by name.
 	Nodes(ctx context.Context) ([]model.NodeState, error)
 
-	// RunConsole runs the console from image, tells WaitingForConsole
-	// and returns once it is ready. ConsoleToken has it issue a login
-	// token.
+	// RunConsole runs the console from image, tells WaitingForConsole,
+	// and how far the console is as the state of that step, with no
+	// item and no outcome, and returns once it is ready. ConsoleToken
+	// has it issue a login token.
 	RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(Progress)) error
 	ConsoleToken(ctx context.Context) (string, error)
 	// ServeConsoleAt has the console answer at host too, over HTTPS

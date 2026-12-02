@@ -672,10 +672,13 @@ const (
 // as writeCertificates does. It refuses a node that joins
 // under the name of a node the cluster has. It tells Starting once a control plane has downloaded
 // k3s, or at the latest once its install has ended well, and for
-// another node before it starts it. It returns once the node is
+// another node before it starts it. It tells Installing before it
+// writes the files, of Installing that k3s is being downloaded, with
+// its version, of a control plane's Starting that k3s starts, and of
+// WaitingForNode what waitReady does. It returns once the node is
 // Ready at its private address, and the cluster says its public address
 // if it has one, for which it waits readyTimeout. If it
-// fails after it wrote to host, it tells Uninstalling, uninstalls from
+// fails once it told Installing, it tells Uninstalling, uninstalls from
 // host, deletes from the cluster a node that joined, and writes what
 // writeCertificates does for the cluster without the node if it had
 // written it, though ctx has ended; what of that fails is in its error.
@@ -763,12 +766,17 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 // that joins; for a control plane it is connected to through host, and
 // returned.
 func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.Node, a *api, script string, files []file, tell func(orchestrator.Progress)) (*api, error) {
+	tell(orchestrator.Progress{Step: orchestrator.Installing})
 	for _, f := range files {
 		if err := write(ctx, host, f.path, f.content); err != nil {
 			return a, fmt.Errorf("writing %s: %w", f.path, err)
 		}
 	}
-	tell(orchestrator.Progress{Step: orchestrator.Installing})
+	tell(orchestrator.Progress{Step: orchestrator.Installing, State: "downloading k3s " + b.cluster.Version})
+	tellStarting := func() {
+		tell(orchestrator.Progress{Step: orchestrator.Starting})
+		tell(orchestrator.Progress{Step: orchestrator.Starting, State: "starting k3s"})
+	}
 	if n.ControlPlane {
 		starting := false
 		downloaded := make(chan struct{})
@@ -776,7 +784,7 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 			defer close(downloaded)
 			if _, err := host.Run(ctx, downloadedScript, nil); err == nil {
 				starting = true
-				tell(orchestrator.Progress{Step: orchestrator.Starting})
+				tellStarting()
 			}
 		}()
 		_, err := host.RunStoppable(ctx, script)
@@ -785,13 +793,13 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 			return a, fmt.Errorf("installing k3s: %w", err)
 		}
 		if !starting {
-			tell(orchestrator.Progress{Step: orchestrator.Starting})
+			tellStarting()
 		}
 		if a, err = connectThrough(ctx, host); err != nil {
 			return a, err
 		}
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForNode})
-		return a, a.waitReady(ctx, n)
+		return a, a.waitReady(ctx, n, tell)
 	}
 	if _, err := host.RunStoppable(ctx, script); err != nil {
 		return a, fmt.Errorf("installing k3s: %w", err)
@@ -807,7 +815,7 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 		_, err := host.RunStoppable(ctx, startScript)
 		started <- err
 	}()
-	go func() { ready <- a.waitReady(ctx, n) }()
+	go func() { ready <- a.waitReady(ctx, n, tell) }()
 	select {
 	case err := <-ready:
 		return a, err
@@ -822,19 +830,38 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 }
 
 // waitReady waits until the cluster has the node n, Ready, with its
-// private address, and with its public address if it has one. When the
+// private address, and with its public address if it has one. At each
+// read it tells how far the node is, as the state of WaitingForNode:
+// not in the cluster, in it and not Ready, Ready with other addresses
+// than these or without them, and last Ready. A read that fails
+// otherwise tells nothing. When the
 // time is up, its error lists the cluster's nodes, each with the
 // addresses the cluster says of it, its pods and its last events.
-func (a *api) waitReady(ctx context.Context, n model.Node) error {
+func (a *api) waitReady(ctx context.Context, n model.Node, tell func(orchestrator.Progress)) error {
 	var last error
+	state := func(text string) {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: text})
+	}
 	err := poll(ctx, readyTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
 		node, err := a.client.CoreV1().Nodes().Get(ctx, n.Name, metav1.GetOptions{})
 		if err != nil {
+			if apierrors.IsNotFound(err) {
+				state("not in the cluster yet")
+			}
 			last = err
 			return false, nil
 		}
 		last = nil
-		return nodeReady(node) && internalIP(node) == n.PrivateAddress.String() && (!public(n.PublicAddress) || externalIP(node) == n.PublicAddress.String()), nil
+		switch {
+		case !nodeReady(node):
+			state("in the cluster, not Ready")
+		case internalIP(node) != n.PrivateAddress.String() || public(n.PublicAddress) && externalIP(node) != n.PublicAddress.String():
+			state("Ready, not at its addresses yet")
+		default:
+			state("Ready")
+			return true, nil
+		}
+		return false, nil
 	})
 	if !errors.Is(err, errNotInTime) {
 		return err

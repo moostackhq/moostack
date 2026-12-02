@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
 // onFake runs mooctl with args on the cluster prod of home, whose hosts
@@ -217,7 +219,7 @@ func TestAFailedJoinIsUndone(t *testing.T) {
 	if err == nil || err.Error() != "installing k3s: exit 1: install failed" {
 		t.Fatalf("a failed install: %v\n%s", err, out)
 	}
-	if want := "Adding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\nUninstalling...\n"; out != want {
+	if want := "Connecting to root@h2...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"; out != want {
 		t.Errorf("the output of a failed install:\n%s\nwant:\n%s", out, want)
 	}
 	if l := left(c.hosts["root@h2"]); l != "" {
@@ -496,7 +498,7 @@ func TestAddingTheControlPlaneInstallsTheConsoleAndAddingAnotherNodeDoesnt(t *te
 	c, home := fakeProd(t)
 	t.Setenv("TMPDIR", t.TempDir())
 	out := mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	for _, want := range []string{"Downloading the console...", "Installing the console...", "Added node1 to prod"} {
+	for _, want := range []string{"Downloading the console...", "Pushing the console...", "Waiting for the console to be ready...", "Added node1 to prod"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the output lacks %q:\n%s", want, out)
 		}
@@ -764,7 +766,7 @@ func TestAJoinThatFailsBeforeItChangesTheHostSaysNothingOfAnUninstall(t *testing
 	if err == nil || err.Error() != "reading the join token on the control plane: exit 1" {
 		t.Fatalf("node-add: %v\n%s", err, out)
 	}
-	if want := "Adding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"; out != want {
+	if want := "Connecting to root@h2...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"; out != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out, want)
 	}
 	if len(nodeNames(t, home)) != 1 || c.locked {
@@ -797,10 +799,10 @@ func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardErro
 		args           []string
 		stdout, stderr string
 	}{
-		{[]string{"cluster", "node-add", "root@h1"}, "Added node1 to prod\n", "Adding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\nWaiting for node1 to be Ready...\nInstalling the console...\n"},
+		{[]string{"cluster", "node-add", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
 		{[]string{"deploy", "--remove", "none"}, "", ""},
-		{[]string{"cluster", "node-add", "root@h2"}, "Added node2 to prod\n", "Adding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\nWaiting for node2 to be Ready...\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
-		{[]string{"cluster", "node-add", "root@h3"}, "Added node3 to prod\n", "Adding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\nWaiting for node3 to be Ready...\n"},
+		{[]string{"cluster", "node-add", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
+		{[]string{"cluster", "node-add", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
 		{[]string{"cluster", "node-remove", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nDraining node2...\nUninstalling...\n"},
 		{[]string{"cluster", "node-remove", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
 		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nUninstalling...\n"},
@@ -1081,5 +1083,155 @@ func TestSequencesOfNodeCommandsMatchAModel(t *testing.T) {
 			}
 			check()
 		}
+	}
+}
+
+func TestTheFirstNodeOfAnotherArchitectureWarnsThoughAnInterruptArrivesWhileTheOperationFinishes(t *testing.T) {
+	c, home := fakeProd(t)
+	c.hosts["root@h2"].arch = "aarch64"
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	hasApp(t, c)
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	c.onRecord = interrupt
+	stdout, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h2")
+	if err != nil || stdout != "Added node2 to prod\n" || !strings.HasSuffix(stderr, "Warning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n") {
+		t.Errorf("node-add interrupted as its commit is recorded: %v, printed %q and said:\n%s\nwant the node added, with the warning", err, stdout, stderr)
+	}
+}
+
+func TestAControlPlaneWhoseK3sFailsStopsItsRegistrysInstallAsItUninstallsAndFailsWithK3ssErrorAlone(t *testing.T) {
+	c, home := fakeProd(t)
+	c.zotHolds, c.hosts["root@h1"].failStart = make(chan struct{}), true
+	out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
+	if err == nil || err.Error() != "starting k3s: exit 1: k3s-agent: token is invalid" {
+		t.Errorf("node-add of a control plane whose k3s fails while its registry is installed: %v\n%s\nwant k3s's error alone", err, out)
+	}
+	if !c.orch.zotStoppedAsItUninstalled {
+		t.Error("the registry's install still ran once the orchestrator had told that it uninstalls")
+	}
+	if l := left(c.hosts["root@h1"]); l != "" {
+		t.Errorf("h1 still has %s", l)
+	}
+}
+
+func TestAnAddOfAControlPlaneInterruptedWhileK3sAndItsRegistryAreInstalledFailsWithTheInterruptOnce(t *testing.T) {
+	c, home := fakeProd(t)
+	c.zotHolds, c.orch.lingers = make(chan struct{}), true
+	ctx, interrupt := context.WithCancelCause(t.Context())
+	go func() {
+		for len(c.orch.made("AddNode")) == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(200 * time.Millisecond)
+		interrupt(errors.New("interrupted"))
+	}()
+	_, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h1")
+	if err == nil || err.Error() != "interrupted" {
+		t.Errorf("node-add interrupted while k3s and the registry are installed: %v\n%s\nwant the interrupt, once", err, stderr)
+	}
+	if !c.zotStopped.Load() || c.orch.addEnded == nil {
+		t.Fatalf("the interrupt came before both were being installed: the registry's install was stopped: %t, the orchestrator's add ended with %v", c.zotStopped.Load(), c.orch.addEnded)
+	}
+	if l := left(c.hosts["root@h1"]); l != "" {
+		t.Errorf("h1 still has %s", l)
+	}
+}
+
+func TestTheRegistrysInstallIsAStepOfItsOwnOnlyIfItOutlastsTheNodesByASecond(t *testing.T) {
+	for outlasts, step := range map[time.Duration]bool{300 * time.Millisecond: false, 1500 * time.Millisecond: true} {
+		c, home := fakeProd(t)
+		c.zotHolds = make(chan struct{})
+		go func() {
+			for {
+				c.mu.Lock()
+				added := len(c.orch.added) > 0
+				c.mu.Unlock()
+				if added {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(outlasts)
+			close(c.zotHolds)
+		}()
+		out := mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		if got := strings.Contains(out, "  Ready\nInstalling zot...\nPushing the console...\n"); got != step {
+			t.Errorf("a registry's install that outlasts the node's by %s is a step after the wait for the node: %t, want %t:\n%s", outlasts, got, step, out)
+		}
+	}
+}
+
+func TestTheFirstNodeOfAnotherArchitectureWarnsThoughAnInterruptArrivesAsTheAppsAreRead(t *testing.T) {
+	c, home := fakeProd(t)
+	c.hosts["root@h2"].arch = "aarch64"
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	hasApp(t, c)
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	c.orch.onApps = interrupt
+	stdout, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h2")
+	if err != nil || stdout != "Added node2 to prod\n" || !strings.HasSuffix(stderr, "Warning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n") {
+		t.Errorf("node-add interrupted as the cluster's apps are read: %v, printed %q and said:\n%s\nwant the node added, with the warning", err, stdout, stderr)
+	}
+}
+
+func TestAnInterruptInTheSecondAfterTheNodeIsReadyStartsNoStepOfTheRegistrysInstall(t *testing.T) {
+	c, home := fakeProd(t)
+	c.zotHolds = make(chan struct{})
+	ctx, interrupt := context.WithCancelCause(t.Context())
+	go func() {
+		for {
+			c.mu.Lock()
+			added := len(c.orch.added) > 0
+			c.mu.Unlock()
+			if added {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		interrupt(errors.New("interrupted"))
+	}()
+	_, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h1")
+	if err == nil || err.Error() != "interrupted" || strings.Contains(stderr, "Installing zot...") || !strings.HasSuffix(stderr, "  Ready\nUninstalling...\n") {
+		t.Errorf("node-add interrupted in the second after its node was Ready: %v, said:\n%s\nwant the interrupt, and the uninstall right after the wait for the node", err, stderr)
+	}
+	if l := left(c.hosts["root@h1"]); l != "" {
+		t.Errorf("h1 still has %s", l)
+	}
+}
+
+// failsOnceStarted is an orchestrator whose AddNode fails once it told
+// Starting, and tells no Uninstalling.
+type failsOnceStarted struct {
+	orchestrator.Orchestrator
+}
+
+func (failsOnceStarted) AddNode(_ context.Context, _ orchestrator.Host, _ model.Node, tell func(orchestrator.Progress)) error {
+	tell(orchestrator.Progress{Step: orchestrator.Installing})
+	tell(orchestrator.Progress{Step: orchestrator.Starting})
+	return errors.New("starting k3s: exit 1")
+}
+
+func TestAnOrchestratorThatFailsWithoutTellingThatItUninstallsStopsTheRegistrysInstall(t *testing.T) {
+	c, _ := fakeProd(t)
+	c.zotHolds = make(chan struct{})
+	host, _, err := c.connect(t.Context(), "root@h1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := clusterdir.Node{Name: "node1", ControlPlane: true, Architecture: "amd64", PrivateAddress: netip.MustParseAddr("10.0.0.2")}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != "starting k3s: exit 1" || !c.zotStopped.Load() {
+			t.Errorf("install: %v, with the registry's install stopped: %t; want the orchestrator's error alone, and it stopped", err, c.zotStopped.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("install still waits for the registry's install 5 seconds after the orchestrator failed")
 	}
 }

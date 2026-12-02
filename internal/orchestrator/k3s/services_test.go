@@ -15,15 +15,18 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -128,6 +131,224 @@ func TestRunConsoleWritesItsObjectsWhereK3sAppliesThemAndReturnsOnceItRuns(t *te
 		if len(running) != 1 || running[0].Image != image {
 			t.Errorf("once RunConsole returned the consoles running were %+v, want one, from %s", running, image)
 		}
+	}
+}
+
+func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplicaIs(t *testing.T) {
+	noConsole(t)
+	b := k3s.Through(serverHost{}, theCluster())
+	const selector = "app=moostack-console"
+	image := "example.test/console@sha256:" + unique("abcd")
+	// stage is what the console's pods are made: 0 as the cluster has
+	// them, 1 being created, 2 started, 3 ready.
+	var stage atomic.Int32
+	keep(t, func(ctx context.Context) error {
+		return setPods(ctx, "kube-system", selector, func(p *corev1.Pod) bool {
+			before := p.Status.DeepCopy()
+			switch stage.Load() {
+			case 0:
+				return false
+			case 1:
+				waits("ContainerCreating")(p)
+			case 2:
+				started(p)
+			default:
+				return isReady(p)
+			}
+			return !reflect.DeepEqual(before, &p.Status)
+		})
+	})
+	var steps told
+	done := make(chan error, 1)
+	go func() {
+		done <- b.RunConsole(within(t, 2*time.Minute), image, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, steps.step)
+	}()
+	state := func(text string) orchestrator.Progress {
+		return orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: text}
+	}
+	// reaches waits until the last state told is want.
+	reaches := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(time.Minute)
+		for {
+			steps.mu.Lock()
+			states := slices.Clone(steps.states)
+			steps.mu.Unlock()
+			if len(states) > 0 && states[len(states)-1] == state(want) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the states told were %+v, want %q last", states, want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	stage.Store(1)
+	reaches("starting")
+	event(t, "kube-system", "Pulling", time.Now())
+	reaches("pulling the image")
+	stage.Store(2)
+	reaches("waiting for its health check")
+	stage.Store(3)
+	if err := returned(t, done); err != nil {
+		t.Fatalf("RunConsole: %v", err)
+	}
+	if got := steps.all(); !slices.Equal(got, []orchestrator.Step{orchestrator.WaitingForConsole}) {
+		t.Errorf("the steps were %v, want WaitingForConsole alone", got)
+	}
+	steps.said(t, state("waiting for the cluster to start it"), state("starting"), state("pulling the image"), state("waiting for its health check"))
+
+	// A console of another image runs: the cluster hasn't started this
+	// one until its Deployment asks for the image.
+	var again told
+	if err := b.RunConsole(within(t, 2*time.Minute), "example.test/console@sha256:"+unique("abcd"), nil, again.step); err != nil {
+		t.Fatalf("RunConsole of another image: %v", err)
+	}
+	if len(again.states) == 0 || again.states[0] != state("waiting for the cluster to start it") || len(again.early) > 0 || len(again.items) > 0 {
+		t.Errorf("RunConsole of another image than the one that runs told %+v, want that the cluster hasn't started it first", again.states)
+	}
+}
+
+// consoleReads is an API that has the console's Deployment: applied at
+// its first read, rolling out for the next rolling reads, and ready
+// from then on. Its ReplicaSets hang, fail or are none, as sets says,
+// or, if replica is set, the one of the Deployment as applied, with a
+// replica that is "creating" or "started".
+type consoleReads struct {
+	image   string
+	rolling int
+	sets    string
+	replica string
+	mu      sync.Mutex
+	reads   map[string]int
+}
+
+const (
+	consoleDeployment = "/apis/apps/v1/namespaces/kube-system/deployments/moostack-console"
+	consoleSets       = "/apis/apps/v1/namespaces/kube-system/replicasets"
+	consolePods       = "/api/v1/namespaces/kube-system/pods"
+	consoleEvents     = "/api/v1/namespaces/kube-system/events"
+)
+
+func (a *consoleReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	if a.reads == nil {
+		a.reads = map[string]int{}
+	}
+	a.reads[r.URL.Path]++
+	n := a.reads[r.URL.Path]
+	a.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case consoleDeployment:
+		updated := 1
+		if n > 1 && n <= 1+a.rolling {
+			updated = 0
+		}
+		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"moostack-console","namespace":"kube-system","generation":1,"uid":"d1"},
+		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}},
+		"status":{"observedGeneration":1,"replicas":%[2]d,"updatedReplicas":%[2]d,"availableReplicas":%[2]d}}`, a.image, updated)
+	case consoleSets:
+		switch a.sets {
+		case "hang":
+			<-r.Context().Done()
+		case "fail":
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"etcdserver: request timed out","code":500}`)
+		default:
+			items := ""
+			if a.replica != "" {
+				items = fmt.Sprintf(`{"metadata":{"name":"moostack-console-1","namespace":"kube-system","uid":"s1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"moostack-console","uid":"d1","controller":true}]},
+				"spec":{"template":{"spec":{"containers":[{"name":"console","image":%q}]}}}}`, a.image)
+			}
+			fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"ReplicaSetList","items":[%s]}`, items)
+		}
+	case consolePods:
+		items := ""
+		if a.replica != "" {
+			state := `{"waiting":{"reason":"ContainerCreating"}}`
+			if a.replica == "started" {
+				state = `{"running":{}}`
+			}
+			items = fmt.Sprintf(`{"metadata":{"name":"moostack-console-1-1","namespace":"kube-system","uid":"p1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"moostack-console-1","uid":"s1","controller":true}]},
+			"spec":{"containers":[{"name":"console","image":%q}]},"status":{"phase":"Pending","containerStatuses":[{"name":"console","ready":false,"state":%s}]}}`, a.image, state)
+		}
+		fmt.Fprintf(w, `{"apiVersion":"v1","kind":"PodList","items":[%s]}`, items)
+	case consoleEvents:
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"EventList","items":[]}`)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (a *consoleReads) count(path string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.reads[path]
+}
+
+// through is a backend whose cluster's API is a.
+func (a *consoleReads) through(t *testing.T) *k3s.Backend {
+	server := httptest.NewTLSServer(a)
+	t.Cleanup(server.CloseClientConnections)
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	config := clientcmdapi.NewConfig()
+	config.Clusters["c"] = &clientcmdapi.Cluster{Server: "https://127.0.0.1:6443", CertificateAuthorityData: ca}
+	config.AuthInfos["u"] = &clientcmdapi.AuthInfo{Token: "t"}
+	config.Contexts["x"] = &clientcmdapi.Context{Cluster: "c", AuthInfo: "u"}
+	config.CurrentContext = "x"
+	text, err := clientcmd.Write(*config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k3s.Through(apiHost{aHost(t, "10.0.0.2"), string(text), server.Listener.Addr().String()}, theCluster())
+}
+
+func TestRunConsoleWhoseReadForItsStateHangsReturnsWithinSecondsOfTheConsoleBeingReady(t *testing.T) {
+	api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 1, sets: "hang"}
+	began := time.Now()
+	if err := api.through(t).RunConsole(within(t, 3*time.Minute), api.image, nil, func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("RunConsole: %v", err)
+	}
+	if took := time.Since(began); took < 5500*time.Millisecond || took > 7*time.Second {
+		t.Errorf("RunConsole took %s with the console ready at its third read and the read of its ReplicaSets hanging, want the 5 seconds the read gets after the second before it, and less than a second more", took)
+	}
+}
+
+func TestRunConsoleWhoseReadForItsStateFailsTellsNothingOfItAndReturnsOnceTheConsoleIsReady(t *testing.T) {
+	api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 2, sets: "fail"}
+	var steps told
+	if err := api.through(t).RunConsole(within(t, time.Minute), api.image, nil, steps.step); err != nil {
+		t.Errorf("RunConsole: %v", err)
+	}
+	steps.said(t)
+	if got := api.count(consoleSets); got != 2 {
+		t.Errorf("the ReplicaSets were read %d times, want 2, once for each read of a Deployment that rolls out", got)
+	}
+}
+
+func TestAPollOfAConsoleThatIsntReadyReadsItsReplicaSetsAndItsPodsOnceAndTheEventsOnlyWhileItsReplicaIsCreated(t *testing.T) {
+	for replica, c := range map[string]struct {
+		state  string
+		events int
+	}{
+		"":         {"starting", 0},
+		"creating": {"starting", 3},
+		"started":  {"waiting for its health check", 0},
+	} {
+		t.Run("a replica "+replica, func(t *testing.T) {
+			api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 3, replica: replica}
+			var steps told
+			if err := api.through(t).RunConsole(within(t, time.Minute), api.image, nil, steps.step); err != nil {
+				t.Errorf("RunConsole: %v", err)
+			}
+			steps.said(t, orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: c.state})
+			for path, want := range map[string]int{consoleDeployment: 5, consoleSets: 3, consolePods: 3, consoleEvents: c.events} {
+				if got := api.count(path); got != want {
+					t.Errorf("%s was read %d times, want %d", path, got, want)
+				}
+			}
+		})
 	}
 }
 

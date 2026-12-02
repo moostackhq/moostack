@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -412,22 +413,177 @@ func hasNode(t *testing.T, name string) bool {
 	return err == nil
 }
 
-// told collects the steps a call tells.
+// told collects the steps a call tells, and the states it tells of
+// them: each once, at its first telling after another.
 type told struct {
-	mu    sync.Mutex
-	steps []orchestrator.Step
+	mu     sync.Mutex
+	steps  []orchestrator.Step
+	states []orchestrator.Progress
+	// early are the states told of a step other than the last started
+	// or with an outcome, and items whatever was told of an item.
+	early, items []orchestrator.Progress
 }
 
 func (s *told) step(p orchestrator.Progress) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.steps = append(s.steps, p.Step)
+	switch {
+	case p.Item != "":
+		s.items = append(s.items, p)
+	case p.State == "":
+		s.steps = append(s.steps, p.Step)
+	default:
+		if len(s.steps) == 0 || s.steps[len(s.steps)-1] != p.Step || p.Outcome != orchestrator.Waiting {
+			s.early = append(s.early, p)
+		}
+		if len(s.states) == 0 || s.states[len(s.states)-1] != p {
+			s.states = append(s.states, p)
+		}
+	}
 }
 
 func (s *told) all() []orchestrator.Step {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.steps)
+}
+
+// said checks that the states told were want, in order, each of the
+// step that was the last started, and that nothing was told of an item.
+func (s *told) said(t *testing.T, want ...orchestrator.Progress) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.Equal(s.states, want) {
+		t.Errorf("the states told were\n%+v\nwant\n%+v", s.states, want)
+	}
+	if len(s.early) > 0 || len(s.items) > 0 {
+		t.Errorf("told %+v of a step that wasn't the last started, or with an outcome, and %+v of items", s.early, s.items)
+	}
+}
+
+// downloading and starting are the states AddNode tells of k3s on the
+// host.
+var (
+	downloading = orchestrator.Progress{Step: orchestrator.Installing, State: "downloading k3s " + version}
+	starting    = orchestrator.Progress{Step: orchestrator.Starting, State: "starting k3s"}
+)
+
+// waitingFor is a state of the wait for a node.
+func waitingFor(state string) orchestrator.Progress {
+	return orchestrator.Progress{Step: orchestrator.WaitingForNode, State: state}
+}
+
+func TestAddNodeTellsHowFarK3sIsOnTheHostAndThenHowFarTheNodeIsInTheCluster(t *testing.T) {
+	name := unique("far")
+	h := aHost(t, "10.0.0.3")
+	// stage is how far the node is: 1 in the cluster, 2 Ready at its
+	// private address, 3 with its public address too. It goes on once
+	// the state of the stage before was told.
+	var stage atomic.Int32
+	var steps told
+	tell := func(p orchestrator.Progress) {
+		steps.step(p)
+		for at, state := range []string{"not in the cluster yet", "in the cluster, not Ready", "Ready, not at its addresses yet"} {
+			if p.State == state {
+				stage.CompareAndSwap(int32(at), int32(at)+1)
+			}
+		}
+	}
+	t.Cleanup(func() { admin.CoreV1().Nodes().Delete(context.Background(), name, metav1.DeleteOptions{}) })
+	keep(t, func(ctx context.Context) error {
+		now := stage.Load()
+		if now == 0 {
+			return nil
+		}
+		nodes := admin.CoreV1().Nodes()
+		node, err := nodes.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			node = &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec:       corev1.NodeSpec{Taints: []corev1.Taint{{Key: "moostack.test/node", Effect: corev1.TaintEffectNoSchedule}}},
+			}
+			_, err = nodes.Create(ctx, node, metav1.CreateOptions{})
+			return err
+		}
+		if err != nil || now == 1 {
+			return err
+		}
+		node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.3"}}
+		if now == 3 {
+			node.Status.Addresses = append(node.Status.Addresses, corev1.NodeAddress{Type: corev1.NodeExternalIP, Address: "192.0.2.10"})
+		}
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady", LastHeartbeatTime: metav1.Now(), LastTransitionTime: node.CreationTimestamp}}
+		if _, err := nodes.UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil && !apierrors.IsConflict(err) {
+			return err
+		}
+		return nil
+	})
+	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966}
+	if err := b.AddNode(within(t, time.Minute), h, n, tell); err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+	steps.said(t, downloading,
+		waitingFor("not in the cluster yet"),
+		waitingFor("in the cluster, not Ready"),
+		waitingFor("Ready, not at its addresses yet"),
+		waitingFor("Ready"),
+	)
+}
+
+// nodeReads is an API that answers each read of the node node1 with the
+// next of answers, and with the last from then on: "ready" for the node,
+// Ready at 10.0.0.2, anything else as an error of the API's.
+type nodeReads struct {
+	answers []string
+	mu      sync.Mutex
+	reads   int
+}
+
+func (a *nodeReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/api/v1/nodes/node1" {
+		http.NotFound(w, r)
+		return
+	}
+	a.mu.Lock()
+	answer := a.answers[min(a.reads, len(a.answers)-1)]
+	a.reads++
+	a.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	if answer != "ready" {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":%q,"code":500}`, answer)
+		return
+	}
+	fmt.Fprint(w, `{"apiVersion":"v1","kind":"Node","metadata":{"name":"node1"},
+		"status":{"addresses":[{"type":"InternalIP","address":"10.0.0.2"}],"conditions":[{"type":"Ready","status":"True"}]}}`)
+}
+
+func TestAddNodeTellsNothingOfAReadOfTheNodeThatFailsAndGoesOnUntilItIsReady(t *testing.T) {
+	api := &nodeReads{answers: []string{"etcdserver: request timed out", "etcdserver: request timed out", "ready"}}
+	server := httptest.NewTLSServer(api)
+	defer server.Close()
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	config := clientcmdapi.NewConfig()
+	config.Clusters["c"] = &clientcmdapi.Cluster{Server: "https://127.0.0.1:6443", CertificateAuthorityData: ca}
+	config.AuthInfos["u"] = &clientcmdapi.AuthInfo{Token: "t"}
+	config.Contexts["x"] = &clientcmdapi.Context{Cluster: "c", AuthInfo: "u"}
+	config.CurrentContext = "x"
+	text, err := clientcmd.Write(*config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := apiHost{aHost(t, "10.0.0.2"), string(text), server.Listener.Addr().String()}
+	n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 1966}
+	var steps told
+	if err := k3s.Through(nil, k3s.Cluster{Version: version}).AddNode(within(t, time.Minute), h, n, steps.step); err != nil {
+		t.Fatalf("AddNode: %v", err)
+	}
+	steps.said(t, downloading, starting, waitingFor("Ready"))
+	if api.reads != 3 {
+		t.Errorf("the node was read %d times, want 3: two that fail, and the one that finds it Ready", api.reads)
+	}
 }
 
 func TestPreflightReadsTheNodeAHostCanBeAndChangesNothingOnIt(t *testing.T) {
@@ -607,6 +763,11 @@ func TestAddNodeMakesAHostTheControlPlaneTheBackendThenReachesTheClusterThrough(
 	if want := []orchestrator.Step{orchestrator.Installing, orchestrator.Starting, orchestrator.WaitingForNode}; !slices.Equal(steps.all(), want) {
 		t.Errorf("the steps were %v, want Installing, Starting, WaitingForNode", steps.all())
 	}
+	steps.mu.Lock()
+	if len(steps.states) < 3 || !slices.Equal(steps.states[:2], []orchestrator.Progress{downloading, starting}) || steps.states[len(steps.states)-1] != waitingFor("Ready") || len(steps.early) > 0 {
+		t.Errorf("the states told of a control plane were %+v, want the download and the start first and the node Ready last; told of a step not started: %+v", steps.states, steps.early)
+	}
+	steps.mu.Unlock()
 	h.mu.Lock()
 	config := h.files["/etc/rancher/k3s/config.yaml"]
 	h.mu.Unlock()
@@ -1127,6 +1288,9 @@ func TestAJoinWhoseIssuerCantBeWrittenLeavesNothingOnTheHostOrInTheCluster(t *te
 		if all := steps.all(); h.left() != "" || hasNode(t, name) || len(all) == 0 || all[len(all)-1] != orchestrator.Uninstalling {
 			t.Errorf("after the control plane failed at %s the host has %q, the node is in the cluster: %t, and the steps were %v", at, h.left(), hasNode(t, name), all)
 		}
+		if len(steps.states) == 0 || steps.states[len(steps.states)-1] != waitingFor("Ready") {
+			t.Errorf("the states told of a join that failed once its node was Ready were %+v, want the node Ready last", steps.states)
+		}
 	}
 }
 
@@ -1196,9 +1360,13 @@ func TestAddNodeReturnsOnceTheNodeIsReadyAtItsPrivateAddress(t *testing.T) {
 	h.onStart = func() { registers(t, name, "10.0.0.99") }
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
-	err := b.AddNode(within(t, 5*time.Second), h, n, func(orchestrator.Progress) {})
+	var steps told
+	err := b.AddNode(within(t, 5*time.Second), h, n, steps.step)
 	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't Ready at 10.0.0.3 after 10m0s\n") || !strings.Contains(err.Error(), "\nnode "+name+" at 10.0.0.99: ready\n") {
 		t.Errorf("AddNode of a node that is Ready at another address: %v\nwant that it isn't Ready at 10.0.0.3, and the cluster's nodes", err)
+	}
+	if last := steps.states[len(steps.states)-1]; last != waitingFor("Ready, not at its addresses yet") {
+		t.Errorf("the last state told of a node that is Ready at another address was %+v, want that it isn't at its addresses", last)
 	}
 	if h.left() != "" || hasNode(t, name) {
 		t.Errorf("the failed join left %q on the host, and the node in the cluster: %t", h.left(), hasNode(t, name))
@@ -1301,8 +1469,11 @@ func TestAnAddNodeThatFailsAtAnyStepLeavesNothingOnTheHostOrInTheCluster(t *test
 			if all := steps.all(); len(all) == 0 || all[len(all)-1] != orchestrator.Uninstalling {
 				t.Errorf("the steps were %v, want Uninstalling last", all)
 			}
-			if all := steps.all(); tc.at == "install" && !slices.Equal(all, []orchestrator.Step{orchestrator.Installing, orchestrator.Uninstalling}) {
-				t.Errorf("the steps of an install that failed were %v, want Installing, Uninstalling", all)
+			if all := steps.all(); tc.at != "start" && !tc.never && !slices.Equal(all, []orchestrator.Step{orchestrator.Installing, orchestrator.Uninstalling}) {
+				t.Errorf("the steps of a write or an install that failed were %v, want Installing, Uninstalling", all)
+			}
+			if strings.HasPrefix(tc.at, "write") || tc.at == "mkdir" {
+				steps.said(t)
 			}
 			if tc.controlPlane {
 				if _, err := b.Nodes(within(t, time.Minute)); err == nil || err.Error() != "the cluster has no control plane to reach it through" {

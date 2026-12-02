@@ -64,6 +64,9 @@ func testHostKey(t testing.TB) ssh.PublicKey {
 type fakeCluster struct {
 	// onLock, if set, is called as the operation lock is given.
 	onLock func()
+	// onRecord, if set, is called as the commit the cluster applied is
+	// recorded on the control plane.
+	onRecord func()
 	// unissued is a host whose certificate is never issued.
 	unissued string
 	t        testing.TB
@@ -107,6 +110,13 @@ type fakeCluster struct {
 	// consoleFails makes the console never get ready, and zotFails zot's
 	// install fail.
 	consoleFails, zotFails bool
+	// zotHolds, if set, holds zot's install until it is closed or the
+	// install is stopped, and ownUninstallFails makes the commands' own
+	// uninstall of a control plane fail.
+	zotHolds          chan struct{}
+	ownUninstallFails bool
+	// zotStopped says zot's install was stopped while it was held.
+	zotStopped atomic.Bool
 	// cordoned are the cluster's nodes that are cordoned.
 	cordoned map[string]bool
 	// servicesDown makes the cluster's services not ready, until a wait
@@ -201,11 +211,14 @@ type fakeOrchestrator struct {
 	// zotAtInstalling says zot's install ran on a host a moment after
 	// AddNode told Installing, before it told Starting.
 	zotAtInstalling bool
-	// lingers makes AddNode wait, once it told Starting, until its
-	// context ends or 5 seconds passed; addEnded is what ended it, nil
-	// for the time.
+	// lingers makes AddNode wait, each time it told Starting or a state
+	// of it, until its context ends or 5 seconds passed; addEnded is
+	// what ended it, nil for the time.
 	lingers  bool
 	addEnded error
+	// zotStoppedAsItUninstalled says zot's held install was stopped
+	// 100 ms after an AddNode whose start fails told Uninstalling.
+	zotStoppedAsItUninstalled bool
 }
 
 // hostOf is the fake host that host is a connection to.
@@ -276,8 +289,8 @@ func (o *fakeOrchestrator) Preflight(ctx context.Context, host orchestrator.Host
 }
 
 // AddNode makes the fake host a node of the fake cluster, unless the
-// host fails its install or its start: then it tells Uninstalling and
-// leaves the host as it was.
+// host fails its install or its start: then it tells the state of the
+// step that fails, and Uninstalling, and leaves the host as it was.
 func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, step func(orchestrator.Progress)) error {
 	o.called("AddNode %s", n.Name)
 	o.sync()
@@ -287,13 +300,19 @@ func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, 
 	o.c.mu.Unlock()
 	if ctx.Err() == nil && (failInstall || failStart) {
 		step(orchestrator.Progress{Step: orchestrator.Installing})
+		step(orchestrator.Progress{Step: orchestrator.Installing, State: "downloading"})
 		if failInstall {
 			step(orchestrator.Progress{Step: orchestrator.Uninstalling})
 			return errors.New("installing k3s: exit 1: install failed")
 		}
 		step(orchestrator.Progress{Step: orchestrator.Starting})
 		step(orchestrator.Progress{Step: orchestrator.WaitingForNode})
+		step(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "not in the cluster yet"})
 		step(orchestrator.Progress{Step: orchestrator.Uninstalling})
+		if o.c.zotHolds != nil {
+			time.Sleep(100 * time.Millisecond)
+			o.zotStoppedAsItUninstalled = o.c.zotStopped.Load()
+		}
 		return errors.New("starting k3s: exit 1: k3s-agent: token is invalid")
 	}
 	err := o.Fake.AddNode(ctx, host, n, func(p orchestrator.Progress) {
@@ -401,7 +420,8 @@ func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host
 	return o.uninstalled(host)
 }
 
-// RunConsole fails for a console that never gets ready.
+// RunConsole fails for a console that never gets ready, once it told
+// that the cluster hasn't started it.
 func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	o.called("RunConsole %s", image)
 	if o.onRunConsole != nil {
@@ -411,6 +431,8 @@ func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, address
 	fails := o.c.consoleFails
 	o.c.mu.Unlock()
 	if fails && ctx.Err() == nil {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: "waiting for the cluster to start it"})
 		return errors.New("the console isn't ready: deployment moostack-console: 0 of 1 replicas are updated and available")
 	}
 	if err := o.Fake.RunConsole(ctx, image, addresses, tell); err != nil {
@@ -694,7 +716,14 @@ type fakeNode struct {
 // buildx writes one, and the image's digest.
 func imageArchive(t testing.TB) ([]byte, string) {
 	t.Helper()
-	img, err := random.Image(256, 1)
+	return imageArchiveOf(t, 256)
+}
+
+// imageArchiveOf is imageArchive, of an image whose layer is size
+// bytes.
+func imageArchiveOf(t testing.TB, size int64) ([]byte, string) {
+	t.Helper()
+	img, err := random.Image(size, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -804,6 +833,14 @@ func (f *fakeConn) Close() error { return nil }
 func (f *fakeConn) node() *fakeNode { return f.n }
 
 func (f *fakeConn) RunStoppable(ctx context.Context, cmd string) (sshclient.Result, error) {
+	if f.c.zotHolds != nil && strings.Contains(cmd, "zot serve") {
+		select {
+		case <-f.c.zotHolds:
+		case <-ctx.Done():
+			f.c.zotStopped.Store(true)
+			return sshclient.Result{}, ctx.Err()
+		}
+	}
 	return f.Run(ctx, cmd, nil)
 }
 
@@ -830,6 +867,9 @@ func (f *fakeConn) Upload(ctx context.Context, file string, r io.Reader, _ fs.Fi
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return err
+	}
+	if file == AppliedCommitFile && f.c.onRecord != nil {
+		f.c.onRecord()
 	}
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
@@ -924,6 +964,9 @@ func (f *fakeConn) Run(ctx context.Context, cmd string, _ io.Reader) (sshclient.
 		n.zot = true
 		return ok("")
 	case cmd == ownUninstallScript:
+		if c.ownUninstallFails {
+			return fail(1, "rm: cannot remove the registry")
+		}
 		n.zot = false
 		delete(n.files, AppliedCommitFile)
 		return ok("")

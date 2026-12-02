@@ -80,7 +80,8 @@ func TestDevConsoleDeployRunsTheCheckoutsConsoleOnTheCluster(t *testing.T) {
 	if got := c.orch.hosts - hosts; got < 1 {
 		t.Errorf("dev console deploy built %d orchestrators through the control plane, want one at least", got)
 	}
-	for _, want := range []string{"Deploying the console of " + checkout + " to prod\n", "Compiling the console for linux/amd64...", "Deployed the console to prod\nImage: moostack.local/kube-system/console@sha256:"} {
+	for _, want := range []string{"Deploying the console of " + checkout + " to prod\n", "Compiling the console for linux/amd64...",
+		"Pushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\nDeployed the console to prod\nImage: moostack.local/kube-system/console@sha256:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the output lacks %q:\n%s", want, out)
 		}

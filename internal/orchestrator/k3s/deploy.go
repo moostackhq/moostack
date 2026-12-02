@@ -866,11 +866,19 @@ func daemonSetReplicas(d appsv1.DaemonSet, pods []corev1.Pod) replicas {
 }
 
 // state is how far the replicas of a workload that wants want of them
-// are: how many run, and why not more, which is the reason of the
-// replica furthest behind, or that those of before are stopping, or
-// that the replicas are starting. pulling has the pods that pull.
+// are: how many run, and why not more, as why says.
 func (r replicas) state(want int32, pulling map[types.UID]bool) string {
 	state := running(min(int32(r.ready), want), want)
+	if why := r.why(want, pulling); why != "" {
+		return state + ": " + why
+	}
+	return state
+}
+
+// why is why not all of the want replicas of a workload run: the reason
+// of the replica furthest behind, or that those of before are stopping,
+// or that the replicas are starting. pulling has the pods that pull.
+func (r replicas) why(want int32, pulling map[types.UID]bool) string {
 	why := ""
 	switch {
 	case len(r.behind) > 0:
@@ -885,10 +893,7 @@ func (r replicas) state(want int32, pulling map[types.UID]bool) string {
 	case r.ready < int(want):
 		why = reasons[starting]
 	}
-	if why == "" {
-		return state
-	}
-	return state + ": " + why
+	return why
 }
 
 // The reasons a replica doesn't run, the furthest behind first.

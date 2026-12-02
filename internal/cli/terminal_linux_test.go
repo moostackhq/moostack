@@ -3,10 +3,14 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,6 +20,8 @@ import (
 	"github.com/tonistiigi/vt100"
 	"golang.org/x/sys/unix"
 
+	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/tui"
 )
@@ -553,6 +559,12 @@ func (l *lockedBuffer) Write(p []byte) (int, error) {
 	return l.b.Write(p)
 }
 
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 func TestWhatABackendTellsIsShownAsStepsWithTheirStateAndEachItemByItsOutcome(t *testing.T) {
 	var out lockedBuffer
 	r := tui.New(&out, tui.Options{Terminal: true})
@@ -608,5 +620,361 @@ func TestItemsToldOnAStepFromManyGoroutinesAreEachOneItem(t *testing.T) {
 	defer out.mu.Unlock()
 	if n := strings.Count(out.b.String(), "1 replica stopping"); n != 20 {
 		t.Errorf("the pipe got %d lines of items, want one for each of the 20:\n%s", n, out.b.String())
+	}
+}
+
+// megabytes serves a release whose console for amd64 is 2 MB that are
+// no image, and says the download's size if sized.
+func megabytes(t *testing.T, sized bool) string {
+	t.Helper()
+	return releaseOf(t, bytes.Repeat([]byte("no image "), 2<<20/9+1)[:2<<20], sized, false)
+}
+
+// releaseOf serves a release whose console for amd64 is content. It
+// says the download's size if sized, and if stalls it sends the first
+// megabyte and no more until the request ends.
+func releaseOf(t *testing.T, content []byte, sized, stalls bool) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sha256sums.txt") {
+			fmt.Fprintf(w, "%x  console-linux-amd64.tar\n", sha256.Sum256(content))
+			return
+		}
+		if sized {
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		} else {
+			w.(http.Flusher).Flush()
+		}
+		if stalls {
+			w.Write(content[:1<<20])
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		w.Write(content)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+	const (
+		first   = "✓ Connecting to root@h1\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
+		second  = "✓ Connecting to root@h2\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
+		cluster = "✓ Downloading the console\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n"
+	)
+	for name, c := range map[string]struct {
+		// joins says the cluster has its control plane, and the node
+		// added is its second.
+		joins   bool
+		arrange func(t *testing.T, c *fakeCluster)
+		// interrupts interrupts the command once the terminal shows the
+		// text, or calls then, if set, in place of the interrupt.
+		interrupts string
+		then       func(c *fakeCluster)
+		want       string
+	}{
+		"a control plane": {
+			want: first + cluster + "✓ Pushing the console\n✓ Waiting for the console to be ready\n",
+		},
+		"a node that joins": {
+			joins: true,
+			want:  second + "✓ Installing k3s\n✓ Waiting for node2 to be Ready\n",
+		},
+		"a host that can't be reached": {
+			arrange: func(_ *testing.T, c *fakeCluster) { c.hosts["root@h1"].unreachable = true },
+			want:    "✗ Connecting to root@h1\n",
+		},
+		"a host that can't be a node": {
+			arrange: func(_ *testing.T, c *fakeCluster) { c.hosts["root@h1"].k3s = true },
+			want:    "✗ Connecting to root@h1\n",
+		},
+		"a lock another operation holds": {
+			joins:   true,
+			arrange: func(_ *testing.T, c *fakeCluster) { c.locked = true },
+			want:    "✗ Connecting to root@h2\n",
+		},
+		"a console that can't be downloaded": {
+			arrange: func(_ *testing.T, c *fakeCluster) { c.release += "/nothing" },
+			want:    first + "✗ Downloading the console\n",
+		},
+		"a console of 2 MB whose download says its size, and which is no image": {
+			arrange: func(t *testing.T, c *fakeCluster) { c.release = megabytes(t, true) },
+			want:    first + "✓ Downloading the console  2 MB\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n✗ Pushing the console\n✓ Uninstalling\n",
+		},
+		"a console of 2 MB whose download doesn't say its size": {
+			arrange: func(t *testing.T, c *fakeCluster) { c.release = megabytes(t, false) },
+			want:    first + cluster + "✗ Pushing the console\n✓ Uninstalling\n",
+		},
+		"an install that fails": {
+			joins:   true,
+			arrange: func(_ *testing.T, c *fakeCluster) { c.hosts["root@h2"].failInstall = true },
+			want:    second + "✗ Installing k3s  downloading\n✓ Uninstalling\n",
+		},
+		"a node that never joins": {
+			joins:   true,
+			arrange: func(_ *testing.T, c *fakeCluster) { c.hosts["root@h2"].failStart = true },
+			want:    second + "✓ Installing k3s\n✗ Waiting for node2 to be Ready  not in the cluster yet\n✓ Uninstalling\n",
+		},
+		"a console that doesn't get ready": {
+			arrange: func(_ *testing.T, c *fakeCluster) { c.consoleFails = true },
+			want:    first + cluster + "✓ Pushing the console\n✗ Waiting for the console to be ready  waiting for the cluster to start it\n✓ Uninstalling\n",
+		},
+		"an uninstall that fails": {
+			arrange: func(_ *testing.T, c *fakeCluster) {
+				c.consoleFails = true
+				c.orch.onUninstall = func(string) error { return errors.New("exit 1") }
+			},
+			want: first + cluster + "✓ Pushing the console\n✗ Waiting for the console to be ready  waiting for the cluster to start it\n✗ Uninstalling\n",
+		},
+		"a console of 2 MB": {
+			arrange: func(t *testing.T, c *fakeCluster) {
+				archive, _ := imageArchiveOf(t, 2<<20)
+				c.release = releaseOf(t, archive, true, false)
+			},
+			want: first + "✓ Downloading the console  2 MB\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n✓ Pushing the console  2 MB\n✓ Waiting for the console to be ready\n",
+		},
+		"an interrupt while the console downloads": {
+			arrange: func(t *testing.T, c *fakeCluster) {
+				c.release = releaseOf(t, bytes.Repeat([]byte("no image "), 2<<20/9+1)[:2<<20], true, true)
+			},
+			interrupts: "1/2 MB",
+			want:       first + "✗ Downloading the console  [##########----------] 1/2 MB\n",
+		},
+		"a registry whose install outlasts the node's": {
+			arrange:    func(_ *testing.T, c *fakeCluster) { c.zotHolds = make(chan struct{}) },
+			interrupts: "Installing zot",
+			then:       func(c *fakeCluster) { close(c.zotHolds) },
+			want:       first + cluster + "✓ Installing zot\n✓ Pushing the console\n✓ Waiting for the console to be ready\n",
+		},
+		"a registry whose install outlasts the node's and fails": {
+			arrange: func(_ *testing.T, c *fakeCluster) {
+				c.zotHolds, c.zotFails = make(chan struct{}), true
+			},
+			interrupts: "Installing zot",
+			then:       func(c *fakeCluster) { close(c.zotHolds) },
+			want:       first + cluster + "✗ Installing zot\n✓ Uninstalling\n",
+		},
+		"a registry whose install fails within a second of the node being Ready": {
+			arrange: func(_ *testing.T, c *fakeCluster) {
+				c.zotHolds, c.zotFails = make(chan struct{}), true
+			},
+			interrupts: "Waiting for node1 to be Ready",
+			then:       func(c *fakeCluster) { close(c.zotHolds) },
+			want:       first + cluster + "✗ Installing zot\n✓ Uninstalling\n",
+		},
+		"an interrupt while the registry is installed": {
+			arrange:    func(_ *testing.T, c *fakeCluster) { c.zotHolds = make(chan struct{}) },
+			interrupts: "Installing zot",
+			want:       first + cluster + "✗ Installing zot\n✓ Uninstalling\n",
+		},
+		"a control plane that never joins while its registry is installed": {
+			arrange: func(_ *testing.T, c *fakeCluster) {
+				c.zotHolds, c.hosts["root@h1"].failStart = make(chan struct{}), true
+			},
+			want: first + "✓ Downloading the console\n✓ Installing k3s and zot\n✗ Waiting for node1 to be Ready  not in the cluster yet\n✓ Uninstalling\n",
+		},
+		"a console that is ready and whose image can't be marked": {
+			arrange: func(_ *testing.T, c *fakeCluster) {
+				c.orch.onRunConsole = func() {
+					c.mu.Lock()
+					c.registry = "127.0.0.1:1"
+					c.mu.Unlock()
+				}
+			},
+			want: first + cluster + "✓ Pushing the console\n✓ Waiting for the console to be ready\n✓ Uninstalling\n",
+		},
+		"an uninstall of the command's own that fails": {
+			arrange: func(_ *testing.T, c *fakeCluster) { c.consoleFails, c.ownUninstallFails = true, true },
+			want:    first + cluster + "✓ Pushing the console\n✗ Waiting for the console to be ready  waiting for the cluster to start it\n✗ Uninstalling\n",
+		},
+		"an interrupt while k3s installs": {
+			joins:      true,
+			arrange:    func(_ *testing.T, c *fakeCluster) { c.orch.lingers = true },
+			interrupts: "downloading",
+			want:       second + "✗ Installing k3s  downloading\n✓ Uninstalling\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := fakeProd(t)
+			target := "root@h1"
+			if c.joins {
+				mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+				target = "root@h2"
+			}
+			if c.arrange != nil {
+				c.arrange(t, cluster)
+			}
+			ctx, interrupt := context.WithCancelCause(t.Context())
+			defer interrupt(nil)
+			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+			written := onTerminal(t, func(stderr *os.File, so func() string) {
+				env.Stderr = stderr
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "node-add", target})
+				}()
+				if c.interrupts != "" {
+					for deadline := time.Now().Add(30 * time.Second); !strings.Contains(so(), c.interrupts); {
+						if time.Now().After(deadline) {
+							t.Errorf("the terminal never showed %q", c.interrupts)
+							break
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+					if c.then != nil {
+						c.then(cluster)
+					} else {
+						interrupt(errors.New("interrupted"))
+					}
+				}
+				select {
+				case <-done:
+				case <-time.After(30 * time.Second):
+					t.Error("node-add didn't end")
+				}
+			})
+			if got := screenOf(written); got != c.want {
+				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
+			}
+			back := strings.LastIndex(written, shown)
+			if back < strings.LastIndex(written, hidden) {
+				t.Error("the cursor is left hidden")
+			} else if rest := written[back+len(shown):]; strings.Contains(rest, "\x1b") {
+				t.Errorf("after the cursor was shown again node-add wrote %q", rest)
+			}
+		})
+	}
+}
+
+func TestAddingANodeOnATerminalPrintsItsResultAndItsWarningOnceItsLastStepHasEnded(t *testing.T) {
+	cluster, home := fakeProd(t)
+	cluster.hosts["root@h2"].arch = "aarch64"
+	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
+	hasApp(t, cluster)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	written := onTerminal(t, func(tty *os.File, so func() string) {
+		env.Stderr, env.Stdout = tty, tty
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "root@h2"})
+	})
+	const shown = "\x1b[?25h"
+	if result := strings.Index(written, "Added node2 to prod"); result < 0 || result < strings.LastIndex(written, shown) {
+		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
+	}
+	want := "✓ Connecting to root@h2\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\n✓ Installing k3s\n✓ Waiting for node2 to be Ready\nAdded node2 to prod\n" +
+		"Warning: node2 is the cluster's first arm64 node; deploy its built apps again to\n run them there.\n"
+	if screenOf(written) != want {
+		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
+	}
+}
+
+func TestAddingAControlPlaneToAClusterWithADomainOnATerminalAddsTheConsolesRouteAsAStep(t *testing.T) {
+	for name, c := range map[string]struct {
+		fail error
+		want string
+	}{
+		"a route that is added":       {want: "✓ Waiting for the console to be ready\n✓ Adding the console's route at console.c1.example.com\n"},
+		"a route that can't be added": {fail: errors.New("the control plane's disk is full"), want: "✓ Waiting for the console to be ready\n✗ Adding the console's route at console.c1.example.com\n✓ Uninstalling\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := prodWithANode(t)
+			if _, stderr, err := domainOn(t, t.Context(), cluster, home, "c1.example.com"); err != nil {
+				t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
+			}
+			mustRun(t, cluster, home, "cluster", "node-remove", "node1", "--yes")
+			if c.fail != nil {
+				cluster.orch.Fail("ServeConsoleAt", c.fail)
+			}
+			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+			written := onTerminal(t, func(stderr *os.File, so func() string) {
+				env.Stderr = stderr
+				New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "root@h1"})
+			})
+			if got := screenOf(written); !strings.HasSuffix(got, c.want) {
+				t.Errorf("the terminal shows:\n%s\nwant it to end with:\n%s", got, c.want)
+			}
+			const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+			if strings.LastIndex(written, shown) < strings.LastIndex(written, hidden) {
+				t.Error("the cursor is left hidden")
+			}
+		})
+	}
+}
+
+func TestASecondInterruptOfANodeAddGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
+	cluster, home := fakeProd(t)
+	cluster.consoleFails = true
+	waiting, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	cluster.orch.onUninstall = func(string) error {
+		once.Do(func() { close(waiting) })
+		<-release
+		return nil
+	}
+	exited := make(chan struct{}, 1)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	var shown string
+	onTerminal(t, func(stderr *os.File, so func() string) {
+		env.Stderr = stderr
+		env.Exit = func(int) { exited <- struct{}{} }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "root@h1"})
+		}()
+		<-waiting
+		for range 2 {
+			syscall.Kill(os.Getpid(), syscall.SIGINT)
+			time.Sleep(200 * time.Millisecond)
+		}
+		select {
+		case <-exited:
+			time.Sleep(200 * time.Millisecond)
+			shown = so()
+		case <-time.After(10 * time.Second):
+			t.Error("the second interrupt didn't end mooctl")
+		}
+		close(release)
+		<-done
+	})
+	const hidden, back = "\x1b[?25l", "\x1b[?25h"
+	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
+		t.Error("the cursor is hidden as mooctl exits")
+	}
+	if want := "✗ Waiting for the console to be ready  waiting for the cluster to start it\n✗ Uninstalling\n"; !strings.HasSuffix(screenOf(shown), want) {
+		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant it to end with:\n%s", screenOf(shown), want)
+	}
+}
+
+// tellsFromMany is an orchestrator whose AddNode tells the states of
+// Installing from many goroutines while it tells the next step.
+type tellsFromMany struct {
+	orchestrator.Orchestrator
+}
+
+func (tellsFromMany) AddNode(_ context.Context, _ orchestrator.Host, _ model.Node, tell func(orchestrator.Progress)) error {
+	tell(orchestrator.Progress{Step: orchestrator.Installing})
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			tell(orchestrator.Progress{Step: orchestrator.Installing, State: strings.Repeat("x", i+1)})
+		})
+	}
+	wg.Go(func() { tell(orchestrator.Progress{Step: orchestrator.WaitingForNode}) })
+	wg.Wait()
+	return nil
+}
+
+func TestWhatAnOrchestratorTellsOfAnAddFromManyGoroutinesIsReportedOneAtATime(t *testing.T) {
+	var out lockedBuffer
+	added, uninstalling, err := install(t.Context(), tui.New(&out, tui.Options{}), tellsFromMany{}, nil, clusterdir.Node{Name: "node2"})
+	if !added || uninstalling != nil || err != nil {
+		t.Fatalf("install: added %t, uninstalling %v, %v", added, uninstalling, err)
+	}
+	said := out.String()
+	if !strings.HasPrefix(said, "Installing k3s...\n") || strings.Count(said, "Waiting for node2 to be Ready...\n") != 1 {
+		t.Errorf("install reported:\n%s\nwant the step that installs first and the wait for the node once", said)
 	}
 }

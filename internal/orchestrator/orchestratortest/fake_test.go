@@ -795,6 +795,197 @@ func TestTheFakeTellsTheStepsOfARemovalItHasToDo(t *testing.T) {
 	}
 }
 
+func TestTheFakeTellsHowFarANodeItAddsAndTheConsoleItRunsAre(t *testing.T) {
+	ctx := context.Background()
+	f := &orchestratortest.Fake{}
+	var told []orchestrator.Progress
+	tell := func(p orchestrator.Progress) { told = append(told, p) }
+	if err := f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1", ControlPlane: true}, tell); err != nil {
+		t.Fatal(err)
+	}
+	want := []orchestrator.Progress{
+		{Step: orchestrator.Installing},
+		{Step: orchestrator.Installing, State: "downloading"},
+		{Step: orchestrator.Starting},
+		{Step: orchestrator.Starting, State: "starting"},
+		{Step: orchestrator.WaitingForNode},
+		{Step: orchestrator.WaitingForNode, State: "not in the cluster yet"},
+		{Step: orchestrator.WaitingForNode, State: "in the cluster, not Ready"},
+		{Step: orchestrator.WaitingForNode, State: "Ready"},
+	}
+	if !slices.Equal(told, want) {
+		t.Errorf("AddNode told\n%+v\nwant\n%+v", told, want)
+	}
+	told = nil
+	if err := f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-2"}, tell); err != nil {
+		t.Fatal(err)
+	}
+	if joins := slices.DeleteFunc(slices.Clone(want), func(p orchestrator.Progress) bool { return p.State == "starting" }); !slices.Equal(told, joins) {
+		t.Errorf("AddNode of a node that joins told\n%+v\nwant\n%+v", told, joins)
+	}
+	told = nil
+	if err := f.RunConsole(ctx, "example.test/console:1", nil, tell); err != nil {
+		t.Fatal(err)
+	}
+	want = []orchestrator.Progress{
+		{Step: orchestrator.WaitingForConsole},
+		{Step: orchestrator.WaitingForConsole, State: "waiting for the cluster to start it"},
+		{Step: orchestrator.WaitingForConsole, State: "starting"},
+		{Step: orchestrator.WaitingForConsole, State: "waiting for its health check"},
+	}
+	if !slices.Equal(told, want) {
+		t.Errorf("RunConsole told\n%+v\nwant\n%+v", told, want)
+	}
+}
+
+func TestAnAddOfTheFakeWhoseContextEndsAtAnyStateFailsAndAddsNothing(t *testing.T) {
+	cause := errors.New("interrupted")
+	for _, at := range []string{"downloading", "starting", "not in the cluster yet", "in the cluster, not Ready", "Ready"} {
+		f := &orchestratortest.Fake{}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		var told []orchestrator.Progress
+		err := f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1", ControlPlane: true}, func(p orchestrator.Progress) {
+			told = append(told, p)
+			if p.State == at {
+				cancel(cause)
+			}
+		})
+		if !errors.Is(err, cause) || len(told) == 0 || told[len(told)-1] != (orchestrator.Progress{Step: orchestrator.Uninstalling}) {
+			t.Errorf("AddNode whose context ends at the state %q: %v after %+v, want the cause, with Uninstalling told last", at, err, told)
+		}
+		if nodes, _ := f.Nodes(context.Background()); len(nodes) != 0 {
+			t.Errorf("the cluster has %d nodes after an add cut off at the state %q", len(nodes), at)
+		}
+	}
+}
+
+func TestTheFakeHasTheNodeItAddsOnlyOnceItToldThatItIsInTheCluster(t *testing.T) {
+	f := &orchestratortest.Fake{}
+	var before, after int
+	err := f.AddNode(context.Background(), orchestratortest.Host{}, model.Node{Name: "node-1"}, func(p orchestrator.Progress) {
+		nodes, _ := f.Nodes(context.Background())
+		switch p.State {
+		case "in the cluster, not Ready", "Ready":
+			after++
+			if want := map[string]string{"in the cluster, not Ready": "no", "Ready": "yes"}[p.State]; len(nodes) != 1 || nodes[0].Ready != want {
+				t.Errorf("told %+v while Nodes lists %+v, want the node, Ready %q", p, nodes, want)
+			}
+		default:
+			before++
+			if len(nodes) != 0 {
+				t.Errorf("told %+v while Nodes lists %s", p, nodes[0].Name)
+			}
+		}
+	})
+	if err != nil || before != 5 || after != 2 {
+		t.Fatalf("AddNode: %v, told %d times before the node was in the cluster and %d after, want 5 and 2", err, before, after)
+	}
+}
+
+func TestAnAddOfTheFakeIsRefusedWhileAnotherAddsTheNameAndACutAddLeavesTheNodeOfAnother(t *testing.T) {
+	f := &orchestratortest.Fake{}
+	n := model.Node{Name: "node-1"}
+	cause := errors.New("interrupted")
+	for range 200 {
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				errs <- f.AddNode(context.Background(), orchestratortest.Host{}, n, func(orchestrator.Progress) {})
+			}()
+		}
+		first, second := <-errs, <-errs
+		if (first == nil) == (second == nil) {
+			t.Fatalf("two adds of one name at once ended with %v and %v, want one added and one refused", first, second)
+		}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(cause)
+		if err := f.AddNode(ctx, orchestratortest.Host{}, n, func(orchestrator.Progress) {}); !errors.Is(err, cause) {
+			t.Fatalf("an add on an ended context: %v", err)
+		}
+		var during error
+		err := f.AddNode(context.Background(), orchestratortest.Host{}, model.Node{Name: "node-2"}, func(p orchestrator.Progress) {
+			if p.State == "downloading" {
+				during = f.AddNode(context.Background(), orchestratortest.Host{}, model.Node{Name: "node-2"}, func(orchestrator.Progress) {})
+			}
+		})
+		if nodes, _ := f.Nodes(context.Background()); err != nil || during == nil || len(nodes) != 2 {
+			t.Fatalf("an add of node-2 while another adds it: %v, the other: %v, with %d nodes; want it refused, the other added, and both nodes", during, err, len(nodes))
+		}
+		for _, name := range []string{"node-1", "node-2"} {
+			if err := f.RemoveNode(context.Background(), name, nil, orchestrator.RemoveOptions{Unreachable: true}, func(orchestrator.Progress) {}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestTheFakeKeepsANameForTheAddThatHoldsItUntilThatAddEndsOrIsCut(t *testing.T) {
+	ctx := context.Background()
+	f := &orchestratortest.Fake{}
+	n := model.Node{Name: "node-1"}
+	silent := func(orchestrator.Progress) {}
+	cause := errors.New("interrupted")
+	cut, cancel := context.WithCancelCause(ctx)
+	var refused, afterRefusal error
+	err := f.AddNode(cut, orchestratortest.Host{}, n, func(p orchestrator.Progress) {
+		if p.State != "downloading" {
+			return
+		}
+		refused = f.AddNode(ctx, orchestratortest.Host{}, n, silent)
+		afterRefusal = f.AddNode(ctx, orchestratortest.Host{}, n, silent)
+		cancel(cause)
+	})
+	if !errors.Is(err, cause) || refused == nil || afterRefusal == nil {
+		t.Fatalf("an add cut while two others of its name were tried: %v; the others: %v and %v, want the cause and both refused", err, refused, afterRefusal)
+	}
+	if err := f.AddNode(ctx, orchestratortest.Host{}, n, silent); err != nil {
+		t.Errorf("an add of the name of an add that was cut: %v, want it added", err)
+	}
+}
+
+func TestANodeOfTheFakeRemovedWhileItIsStillAddedIsInTheClusterOnceTheAddReturns(t *testing.T) {
+	ctx := context.Background()
+	f := &orchestratortest.Fake{}
+	err := f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1"}, func(p orchestrator.Progress) {
+		if p.State == "in the cluster, not Ready" {
+			if err := f.RemoveNode(ctx, "node-1", nil, orchestrator.RemoveOptions{Unreachable: true}, func(orchestrator.Progress) {}); err != nil {
+				t.Errorf("RemoveNode: %v", err)
+			}
+		}
+	})
+	if nodes, _ := f.Nodes(ctx); err != nil || len(nodes) != 1 || nodes[0].Ready != "yes" {
+		t.Errorf("AddNode of a node removed while it was added: %v, with the nodes %+v; want the node, Ready", err, nodes)
+	}
+}
+
+func TestARunOfTheConsoleOfTheFakeWhoseContextEndsAtItsStepOrAnyStateFailsAndKeepsTheConsoleOfBefore(t *testing.T) {
+	cause := errors.New("interrupted")
+	for _, at := range []string{"", "waiting for the cluster to start it", "starting", "waiting for its health check"} {
+		f := &orchestratortest.Fake{}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		err := f.RunConsole(ctx, "example.test/console:1", nil, func(p orchestrator.Progress) {
+			if p.State == at {
+				cancel(cause)
+			}
+		})
+		if _, terr := f.ConsoleToken(context.Background()); !errors.Is(err, cause) || terr == nil {
+			t.Errorf("RunConsole whose context ends at the state %q: %v, want the cause; the console runs afterwards: %t", at, err, terr == nil)
+		}
+		if err := f.RunConsole(context.Background(), "example.test/console:1", nil, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel = context.WithCancelCause(context.Background())
+		err = f.RunConsole(ctx, "example.test/console:2", nil, func(p orchestrator.Progress) {
+			if p.State == at {
+				cancel(cause)
+			}
+		})
+		if _, terr := f.ConsoleToken(context.Background()); !errors.Is(err, cause) || terr != nil {
+			t.Errorf("RunConsole of another image whose context ends at the state %q: %v, want the cause, and the console of before running: %v", at, err, terr)
+		}
+	}
+}
+
 func TestTheFakeTellsNoStepWhenItRefusesANode(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}

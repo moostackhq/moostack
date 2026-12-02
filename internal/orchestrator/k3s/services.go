@@ -19,11 +19,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 
@@ -470,6 +472,9 @@ const (
 	consoleAppliedTimeout = 2 * time.Minute
 	// consoleReadyTimeout is how long the console gets to be ready.
 	consoleReadyTimeout = 5 * time.Minute
+	// consoleStateRead bounds the reads of a poll that word how far
+	// the console is.
+	consoleStateRead = 5 * time.Second
 )
 
 // consoleObjects is the console's objects: its account, which may only
@@ -595,7 +600,10 @@ spec:
 // consoleAppliedTimeout for the console's Deployment to ask for image,
 // and then consoleReadyTimeout for it to run as applied; when that time
 // is up, its error lists the pods and last events of the console's
-// namespace.
+// namespace. As the state of WaitingForConsole it tells that the
+// cluster hasn't started the console, and then what consoleState reads
+// at each poll, within consoleStateRead; a read of it that fails or
+// takes longer tells nothing.
 func (b *Backend) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -612,6 +620,9 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 		return fmt.Errorf("writing the console's objects: %w", err)
 	}
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
+	state := func(text string) {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: text})
+	}
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
@@ -621,6 +632,9 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 	err = poll(ctx, consoleAppliedTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
 		d, err := deployments.Get(ctx, consoleName, metav1.GetOptions{})
 		if err != nil {
+			if apierrors.IsNotFound(err) {
+				state("waiting for the cluster to start it")
+			}
 			why = err
 			return false, nil
 		}
@@ -629,6 +643,9 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 			runs = containers[0].Image
 		}
 		why = fmt.Errorf("the console runs %s", runs)
+		if runs != image {
+			state("waiting for the cluster to start it")
+		}
 		return runs == image, nil
 	})
 	if errors.Is(err, errNotInTime) {
@@ -651,7 +668,15 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 			return false, err
 		}
 		waiting = w
-		return w == "", nil
+		if w == "" {
+			return true, nil
+		}
+		bounded, cancel := context.WithTimeout(ctx, consoleStateRead)
+		defer cancel()
+		if far, err := a.consoleState(bounded, *d); err == nil && far != "" {
+			state(far)
+		}
+		return false, nil
 	})
 	if errors.Is(err, errNotInTime) {
 		return fmt.Errorf("the console isn't ready: %s\n%s", waiting, a.diagnostics(ctx, consoleNamespace))
@@ -660,6 +685,34 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 		return fmt.Errorf("the console isn't ready: %w", err)
 	}
 	return nil
+}
+
+// consoleState is why the console's Deployment d doesn't run yet as it
+// was last applied, in the words of a rollout's reasons, read from its
+// ReplicaSets, its pods and, while one is being created, the events of
+// the namespace's pods.
+func (a *api) consoleState(ctx context.Context, d appsv1.Deployment) (string, error) {
+	selector := metav1.ListOptions{LabelSelector: "app=" + consoleName}
+	sets, err := a.client.AppsV1().ReplicaSets(consoleNamespace).List(ctx, selector)
+	if err != nil {
+		return "", err
+	}
+	pods, err := a.client.CoreV1().Pods(consoleNamespace).List(ctx, selector)
+	if err != nil {
+		return "", err
+	}
+	r := deploymentReplicas(d, sets.Items, pods.Items)
+	var pulling map[types.UID]bool
+	if slices.ContainsFunc(r.behind, isCreating) {
+		if pulling, err = a.pulling(ctx, consoleNamespace); err != nil {
+			return "", err
+		}
+	}
+	want := int32(1)
+	if d.Spec.Replicas != nil {
+		want = *d.Spec.Replicas
+	}
+	return r.why(want, pulling), nil
 }
 
 // consoleHost is the name of the console's objects at a host, and

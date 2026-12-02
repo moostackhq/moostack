@@ -27,9 +27,11 @@ func URL(commit string) string {
 
 // Fetch downloads the file name of the release at url into dir, checks
 // it against the release's sha256sums.txt, and returns its path. A file
-// that doesn't match is removed.
-func Fetch(ctx context.Context, client *http.Client, url, name, dir string) (string, error) {
-	sums, err := get(ctx, client, url+"/sha256sums.txt")
+// that doesn't match is removed. progress, if not nil, is told how many
+// bytes of the file are there, of how many, as they come, if the
+// download says its size.
+func Fetch(ctx context.Context, client *http.Client, url, name, dir string, progress func(complete, total int64)) (string, error) {
+	sums, _, err := get(ctx, client, url+"/sha256sums.txt")
 	if err != nil {
 		return "", err
 	}
@@ -48,7 +50,7 @@ func Fetch(ctx context.Context, client *http.Client, url, name, dir string) (str
 		return "", fmt.Errorf("%s/sha256sums.txt doesn't list %s", url, name)
 	}
 
-	content, err := get(ctx, client, url+"/"+name)
+	content, size, err := get(ctx, client, url+"/"+name)
 	if err != nil {
 		return "", err
 	}
@@ -59,7 +61,11 @@ func Fetch(ctx context.Context, client *http.Client, url, name, dir string) (str
 		return "", err
 	}
 	sum := sha256.New()
-	_, err = io.Copy(io.MultiWriter(file, sum), content)
+	to := io.MultiWriter(file, sum)
+	if progress != nil && size > 0 {
+		to = io.MultiWriter(to, &counter{total: size, progress: progress})
+	}
+	_, err = io.Copy(to, content)
 	if cerr := file.Close(); err == nil {
 		err = cerr
 	}
@@ -73,19 +79,32 @@ func Fetch(ctx context.Context, client *http.Client, url, name, dir string) (str
 	return path, nil
 }
 
-// get is the body of url.
-func get(ctx context.Context, client *http.Client, url string) (io.ReadCloser, error) {
+// counter tells progress how many of total bytes were written to it.
+type counter struct {
+	complete, total int64
+	progress        func(complete, total int64)
+}
+
+func (c *counter) Write(p []byte) (int, error) {
+	c.complete += int64(len(p))
+	c.progress(c.complete, c.total)
+	return len(p), nil
+}
+
+// get is the body of url, and its size, or -1 if the answer doesn't
+// say it.
+func get(ctx context.Context, client *http.Client, url string) (io.ReadCloser, int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("downloading %s: %w", url, err)
+		return nil, 0, fmt.Errorf("downloading %s: %w", url, err)
 	}
 	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
-		return nil, fmt.Errorf("downloading %s: %s", url, res.Status)
+		return nil, 0, fmt.Errorf("downloading %s: %s", url, res.Status)
 	}
-	return res.Body, nil
+	return res.Body, res.ContentLength, nil
 }

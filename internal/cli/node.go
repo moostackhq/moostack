@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/urfave/cli/v3"
@@ -21,10 +22,16 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/release"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
-// undoTimeout bounds undoing a failed node-add.
-const undoTimeout = 5 * time.Minute
+const (
+	// undoTimeout bounds undoing a failed node-add.
+	undoTimeout = 5 * time.Minute
+	// appsReadTimeout bounds node-add's read of the cluster's apps,
+	// which no interrupt cuts short.
+	appsReadTimeout = 10 * time.Second
+)
 
 // roleName is how the operator sees what a node is in its cluster.
 func roleName(controlPlane bool) string {
@@ -69,7 +76,12 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 			return fmt.Errorf("--name: %w", err)
 		}
 	}
-	ctx, stop := interrupt.Context(ctx, env.Exit)
+	r := newReport(env)
+	defer r.Close()
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		r.Close()
+		env.Exit(code)
+	})
 	defer stop()
 
 	d, err := openCluster(env, cmd)
@@ -87,6 +99,13 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := notANode(d, listed, target); err != nil {
 		return err
 	}
+	connecting := r.Step("Connecting to " + target)
+	connected := false
+	defer func() {
+		if !connected {
+			connecting.Fail()
+		}
+	}()
 	host, key, err := connect(ctx, env, target, nil)
 	if err != nil {
 		return err
@@ -156,26 +175,31 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 		ControlPlane:   !hasCP,
 	}
 
-	say(env, "Adding %s to %s (%s, %s, %d MiB, %s)", name, d.Cluster.Ref, roleName(node.ControlPlane), node.Architecture, node.MemoryMiB, node.PrivateAddress)
+	connected = true
+	connecting.Done()
+	r.Say("Adding %s to %s (%s, %s, %d MiB, %s)", name, d.Cluster.Ref, roleName(node.ControlPlane), node.Architecture, node.MemoryMiB, node.PrivateAddress)
 	var console string
 	if node.ControlPlane {
-		say(env, "Downloading the console...")
+		downloading := r.Step("Downloading the console")
 		dir, err := os.MkdirTemp("", "mooctl-console-")
 		if err != nil {
+			downloading.Fail()
 			return err
 		}
 		defer os.RemoveAll(dir)
 		client := &http.Client{Timeout: 10 * time.Minute}
-		if console, err = release.Fetch(ctx, client, cmp.Or(env.Release, release.URL(commit)), "console-linux-"+node.Architecture+".tar", dir); err != nil {
+		if console, err = release.Fetch(ctx, client, cmp.Or(env.Release, release.URL(commit)), "console-linux-"+node.Architecture+".tar", dir, downloading.Progress); err != nil {
+			downloading.Fail()
 			return err
 		}
+		downloading.Done()
 	}
 
 	consoleAt := ""
 	if d.Cluster.Domain != "" {
 		consoleAt = clusterdir.ConsoleHost(d.Cluster.Domain)
 	}
-	if err := add(ctx, env, orch, host, node, console, consoleAt); err != nil {
+	if err := add(ctx, r, orch, host, node, console, consoleAt); err != nil {
 		return err
 	}
 	if err := d.WriteNode(node); err != nil {
@@ -185,14 +209,19 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if node.ControlPlane {
 		recordOn = host
 	}
+	redeploy := false
+	if hasCP && !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Architecture == node.Architecture }) {
+		reading, cancel := context.WithTimeout(context.WithoutCancel(ctx), appsReadTimeout)
+		apps, err := orch.Apps(reading)
+		cancel()
+		redeploy = err == nil && len(apps) > 0
+	}
 	if err := op.finish(ctx, "node-add "+name, remoteHost{recordOn}); err != nil {
 		return err
 	}
 	fmt.Fprintf(env.Stdout, "Added %s to %s\n", name, d.Cluster.Ref)
-	if hasCP && !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Architecture == node.Architecture }) {
-		if apps, err := orch.Apps(ctx); err == nil && len(apps) > 0 {
-			fmt.Fprintf(env.Stderr, "Warning: %s is the cluster's first %s node; deploy its built apps again to run them there.\n", name, node.Architecture)
-		}
+	if redeploy {
+		r.Warn("%s is the cluster's first %s node; deploy its built apps again to run them there.", name, node.Architecture)
 	}
 	return nil
 }
@@ -252,16 +281,19 @@ func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote,
 // add makes host the node, and a control plane the host of the registry
 // and of the console, whose image archive is at console, served at the
 // host consoleAt too if it isn't empty. If it fails, it leaves nothing
-// of them on host.
-func add(ctx context.Context, env Env, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console, consoleAt string) error {
-	uninstalling := false
-	added, err := install(ctx, env, orch, host, node, &uninstalling)
+// of them on host, which it reports as the step Uninstalling.
+func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console, consoleAt string) error {
+	added, uninstalling, err := install(ctx, r, orch, host, node)
 	if err == nil && node.ControlPlane {
-		err = installConsole(ctx, env, orch, host, node, console)
+		err = installConsole(ctx, r, orch, host, node, console)
 	}
 	if err == nil && node.ControlPlane && consoleAt != "" {
+		routing := r.Step("Adding the console's route at " + consoleAt)
 		if err = orch.ServeConsoleAt(ctx, consoleAt); err != nil {
+			routing.Fail()
 			err = fmt.Errorf("adding the console's route at %s: %w", consoleAt, err)
+		} else {
+			routing.Done()
 		}
 	}
 	if err == nil {
@@ -269,38 +301,75 @@ func add(ctx context.Context, env Env, orch orchestrator.Orchestrator, host remo
 	}
 	undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 	defer cancel()
-	if !uninstalling && (added || node.ControlPlane) {
-		say(env, "Uninstalling...")
+	if uninstalling == nil && (added || node.ControlPlane) {
+		uninstalling = r.Step("Uninstalling")
 	}
+	failed := false
 	if added {
 		if uerr := orch.Uninstall(undo, orchestratorHost{host}, modelNode(node)); uerr != nil {
+			failed = true
 			err = errors.Join(err, fmt.Errorf("uninstalling from %s: %w", node.Target, uerr))
 		}
 	}
 	if node.ControlPlane {
 		if _, uerr := run(undo, host, ownUninstallScript, ""); uerr != nil {
+			failed = true
 			err = errors.Join(err, fmt.Errorf("uninstalling from %s: %w", node.Target, uerr))
 		}
+	}
+	switch {
+	case uninstalling == nil:
+	case failed:
+		uninstalling.Fail()
+	default:
+		uninstalling.Done()
 	}
 	return err
 }
 
 // install has the orchestrator make host the node, and installs the
 // registry on a control plane once the orchestrator starts it. It
-// reports whether the orchestrator added the node, and sets
-// uninstalling if the orchestrator told that it uninstalls.
-func install(ctx context.Context, env Env, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, uninstalling *bool) (added bool, err error) {
+// reports the orchestrator's steps, Starting under the step of
+// Installing, each with the state the orchestrator tells of it, and
+// the registry's install as the step Installing zot if it outlasts the
+// orchestrator's by a second, or fails within it. A registry's install
+// that fails while the orchestrator still adds ends the add, which
+// fails with the registry's error. It stops the
+// registry's install once the orchestrator tells that it uninstalls, or
+// fails. It reports whether the orchestrator added the node, and
+// returns the step Uninstalling, still running, if the orchestrator
+// told that it uninstalls.
+func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node) (added bool, uninstalling *tui.Step, err error) {
+	interrupted := ctx.Err
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	installing, stopZot := context.WithCancel(ctx)
+	defer stopZot()
 	zot := make(chan error, 1)
 	started := false
-	step := func(s orchestrator.Step) {
-		switch s {
+	var mu sync.Mutex
+	var running *tui.Step
+	on := func(orchestrator.Progress) {}
+	next := func(label string) {
+		if running != nil {
+			running.Done()
+		}
+		running = r.Step(label)
+		on = tellingOn(running)
+	}
+	tell := func(p orchestrator.Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		if p.Item != "" || p.State != "" {
+			on(p)
+			return
+		}
+		switch p.Step {
 		case orchestrator.Installing:
 			if node.ControlPlane {
-				say(env, "Installing k3s and zot...")
+				next("Installing k3s and zot")
 			} else {
-				say(env, "Installing k3s...")
+				next("Installing k3s")
 			}
 		case orchestrator.Starting:
 			if !node.ControlPlane {
@@ -308,28 +377,67 @@ func install(ctx context.Context, env Env, orch orchestrator.Orchestrator, host 
 			}
 			started = true
 			go func() {
-				_, err := runStoppable(ctx, host, registry.ZotScript(node.Architecture, node.PrivateAddress))
-				if err != nil {
+				_, err := runStoppable(installing, host, registry.ZotScript(node.Architecture, node.PrivateAddress))
+				switch {
+				case err == nil:
+				case installing.Err() == nil:
 					err = fmt.Errorf("installing zot: %w", err)
 					cancel(err)
+				case ctx.Err() != nil:
+					err = context.Cause(ctx)
+				default:
+					err = nil
 				}
 				zot <- err
 			}()
 		case orchestrator.WaitingForNode:
-			say(env, "Waiting for %s to be Ready...", node.Name)
+			next("Waiting for " + node.Name + " to be Ready")
 		case orchestrator.Uninstalling:
-			*uninstalling = true
-			say(env, "Uninstalling...")
+			stopZot()
+			if running != nil {
+				running.Fail()
+			}
+			running = r.Step("Uninstalling")
+			uninstalling, on = running, func(orchestrator.Progress) {}
 		}
 	}
-	err = orch.AddNode(ctx, orchestratorHost{host}, modelNode(node), func(p orchestrator.Progress) { step(p.Step) })
+	err = orch.AddNode(ctx, orchestratorHost{host}, modelNode(node), tell)
 	added = err == nil
-	if started {
+	switch {
+	case running == nil || uninstalling != nil:
+	case err != nil:
+		running.Fail()
+	default:
+		running.Done()
+	}
+	if !started {
+		return added, uninstalling, err
+	}
+	if err != nil {
+		stopZot()
 		if zerr := <-zot; zerr != nil && !errors.Is(err, zerr) {
 			err = errors.Join(err, zerr)
 		}
+		return added, uninstalling, err
 	}
-	return added, err
+	var step *tui.Step
+	select {
+	case err = <-zot:
+		if err != nil && interrupted() == nil {
+			step = r.Step("Installing zot")
+		}
+	case <-time.After(time.Second):
+		step = r.Step("Installing zot")
+		err = <-zot
+	}
+	switch {
+	case step == nil:
+	case err != nil:
+		step.Fail()
+	default:
+		step.Done()
+	}
+	return added, uninstalling, err
 }
 
 // consoleRepository is the console's repository in the cluster's
@@ -338,25 +446,31 @@ const consoleRepository = "kube-system/console"
 
 // installConsole pushes the console's image, the archive at console, to
 // the registry on node, the control plane, at host, and runs it.
-func installConsole(ctx context.Context, env Env, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console string) error {
-	say(env, "Installing the console...")
-	digest, err := registry.Push(ctx, map[string]string{node.Architecture: console}, registryAddr(node), consoleRepository, host.DialTCP, nil)
+func installConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console string) error {
+	pushing := r.Step("Pushing the console")
+	digest, err := registry.Push(ctx, map[string]string{node.Architecture: console}, registryAddr(node), consoleRepository, host.DialTCP, pushing.Progress)
 	if err != nil {
+		pushing.Fail()
 		return fmt.Errorf("the console's image: %w", err)
 	}
-	return runConsole(ctx, orch, host, node, digest)
+	pushing.Done()
+	return runConsole(ctx, r, orch, host, node, digest)
 }
 
 // runConsole has the orchestrator run the console from its image of
 // digest, which is in the registry on node, the control plane, at host,
 // on the node's addresses. It then marks the image as the one that
-// runs.
-func runConsole(ctx context.Context, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, digest string) error {
+// runs. It reports the wait for the console as a step, with the state
+// the orchestrator tells of it.
+func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, digest string) error {
 	addresses := []netip.Addr{node.PrivateAddress}
 	if node.PublicAddress.IsValid() {
 		addresses = []netip.Addr{node.PublicAddress, node.PrivateAddress}
 	}
-	if err := orch.RunConsole(ctx, registry.Image(consoleRepository, digest), addresses, func(orchestrator.Progress) {}); err != nil {
+	tell, end := telling(r, func(orchestrator.Step) string { return "Waiting for the console to be ready" })
+	err := orch.RunConsole(ctx, registry.Image(consoleRepository, digest), addresses, tell)
+	end(err)
+	if err != nil {
 		return err
 	}
 	if err := registry.Tag(ctx, registryAddr(node), consoleRepository, digest, registry.LiveTag, host.DialTCP); err != nil {

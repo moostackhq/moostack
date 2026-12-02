@@ -102,9 +102,9 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		slices.Sort(out)
 		return out
 	}
-	// node makes a new host the node asked for, telling step the steps,
-	// and removes it when the test ends, if the cluster still has it. It
-	// skips the test on a cluster without hosts.
+	// node makes a new host the node asked for, telling step what
+	// AddNode tells, and removes it when the test ends, if the cluster
+	// still has it. It skips the test on a cluster without hosts.
 	node := func(t *testing.T, c Cluster, want orchestrator.NodeRequest, step func(orchestrator.Progress)) (model.Node, orchestrator.Host) {
 		t.Helper()
 		if c.Host == nil {
@@ -244,25 +244,27 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("a certificate's wait, a removal and the console's run tell their step, and each step before anything of it", func(t *testing.T) {
+	t.Run("a certificate's wait, a removal and the console's run tell their step, and each step before anything of it, and the console's run no item", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name := unique("told")
 		removed(t, o, name)
 		var told []orchestrator.Progress
 		tell := func(p orchestrator.Progress) { told = append(told, p) }
 		// starts checks that the call told step first, with nothing of
-		// it, and nothing of another step after.
+		// it, told it once, and told nothing of another step.
 		starts := func(call string, step orchestrator.Step) {
 			t.Helper()
 			if len(told) == 0 || told[0] != (orchestrator.Progress{Step: step}) {
 				t.Errorf("%s told %+v, want its step %v first, alone", call, told, step)
 			}
-			for _, p := range told {
+			for i, p := range told {
 				if p.Step != step {
 					t.Errorf("%s told %+v of a step other than %v", call, p, step)
 				}
+				if i > 0 && p == (orchestrator.Progress{Step: step}) {
+					t.Errorf("%s told that its step %v started a second time", call, step)
+				}
 			}
-			told = nil
 		}
 		if err := o.Deploy(within(t), shop(name), tell); err != nil {
 			t.Fatalf("Deploy: %v", err)
@@ -279,14 +281,21 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Fatalf("Certificate: %v", err)
 		}
 		starts("Certificate", orchestrator.WaitingForCertificates)
+		told = nil
 		if err := o.Remove(within(t), name, tell); err != nil {
 			t.Fatalf("Remove: %v", err)
 		}
 		starts("Remove", orchestrator.Removing)
+		told = nil
 		if err := o.RunConsole(within(t), "example.test/"+unique("console")+":1", nil, tell); err != nil {
 			t.Fatalf("RunConsole: %v", err)
 		}
 		starts("RunConsole", orchestrator.WaitingForConsole)
+		for _, p := range told {
+			if p.Item != "" || p.Outcome != orchestrator.Waiting {
+				t.Errorf("RunConsole told %+v, want the states of its step alone, with no item and no outcome", p)
+			}
+		}
 	})
 
 	t.Run("a deploy tells each container as an item of the step it has started, which ends as done or as failed, and as failed only last and only by a deploy that fails", func(t *testing.T) {
@@ -1035,14 +1044,33 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("adding and removing a node tell each step as they start it, in order", func(t *testing.T) {
+	t.Run("adding and removing a node tell each step as they start it, in order, and adding one tells how far it is as states of Installing and of WaitingForNode, each only of the step it started last, and no item", func(t *testing.T) {
 		c := cluster(t)
 		name := unique("node")
 		var steps []orchestrator.Step
-		tell := func(p orchestrator.Progress) { steps = append(steps, p.Step) }
+		var early, items []orchestrator.Progress
+		states := map[orchestrator.Step]int{}
+		tell := func(p orchestrator.Progress) {
+			switch {
+			case p.Item != "":
+				items = append(items, p)
+			case p.State == "":
+				steps = append(steps, p.Step)
+			case len(steps) == 0 || steps[len(steps)-1] != p.Step || p.Outcome != orchestrator.Waiting:
+				early = append(early, p)
+			default:
+				states[p.Step]++
+			}
+		}
 		_, host := node(t, c, orchestrator.NodeRequest{Name: name}, tell)
 		if want := []orchestrator.Step{orchestrator.Installing, orchestrator.Starting, orchestrator.WaitingForNode}; !slices.Equal(steps, want) {
 			t.Errorf("the steps of AddNode were %v, want Installing, Starting, WaitingForNode", steps)
+		}
+		if len(early) > 0 || len(items) > 0 {
+			t.Errorf("AddNode told the states %+v of a step it hadn't started last, or with an outcome, and the items %+v, want none", early, items)
+		}
+		if states[orchestrator.Installing] == 0 || states[orchestrator.WaitingForNode] == 0 {
+			t.Errorf("AddNode told %d states of Installing and %d of WaitingForNode, want one of each at least", states[orchestrator.Installing], states[orchestrator.WaitingForNode])
 		}
 		steps = nil
 		if err := c.Orchestrator.RemoveNode(within(t), name, host, orchestrator.RemoveOptions{}, tell); err != nil {

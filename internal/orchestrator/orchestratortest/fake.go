@@ -43,9 +43,12 @@ type Fake struct {
 	// first call.
 	Volumes map[string][]string
 
-	mu          sync.Mutex
-	apps        map[string]model.App
-	nodes       map[string]model.Node
+	mu    sync.Mutex
+	apps  map[string]model.App
+	nodes map[string]model.Node
+	// adding has the name of each node an AddNode still adds: true once
+	// the node is in the cluster and not Ready.
+	adding      map[string]bool
 	console     string
 	consoleHost string
 	failures    map[string]error
@@ -433,38 +436,65 @@ func (f *Fake) Preflight(ctx context.Context, _ orchestrator.Host, want orchestr
 	return n, nil
 }
 
-// AddNode fails for a node the cluster has already, and tells no step
-// then. It tells without holding the fake, and if ctx has ended
-// once a step is told, it tells Uninstalling and fails with nothing
-// added.
+// AddNode fails for a node the cluster has already or another AddNode
+// still adds, and tells no step then. Of Installing it tells the state
+// downloading, of a control plane's Starting starting, and of
+// WaitingForNode that the node isn't in the cluster yet, that it is and
+// isn't Ready, and that it is Ready. The cluster has the node, not
+// Ready, from when it tells that it is in it, and Ready from when it
+// tells so, though a RemoveNode took it meanwhile. It tells without holding the fake, and if ctx has ended
+// once a step or a state is told, it tells Uninstalling and fails with
+// nothing added.
 func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "AddNode")
 	if err == nil {
-		if _, has := f.nodes[n.Name]; has {
+		_, has := f.nodes[n.Name]
+		if _, adds := f.adding[n.Name]; has || adds {
 			err = fmt.Errorf("the cluster has a node %s already", n.Name)
 		}
+	}
+	if err == nil {
+		if f.adding == nil {
+			f.adding = map[string]bool{}
+		}
+		f.adding[n.Name] = false
 	}
 	f.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	tell(orchestrator.Progress{Step: orchestrator.Installing})
-	if ctx.Err() != nil {
-		tell(orchestrator.Progress{Step: orchestrator.Uninstalling})
-		return context.Cause(ctx)
-	}
-	f.mu.Lock()
-	if f.nodes == nil {
-		f.nodes = map[string]model.Node{}
-	}
-	f.nodes[n.Name] = n
-	f.mu.Unlock()
-	for _, s := range []orchestrator.Step{orchestrator.Starting, orchestrator.WaitingForNode} {
-		tell(orchestrator.Progress{Step: s})
+	const joined, ready = "in the cluster, not Ready", "Ready"
+	for _, p := range []orchestrator.Progress{
+		{Step: orchestrator.Installing},
+		{Step: orchestrator.Installing, State: "downloading"},
+		{Step: orchestrator.Starting},
+		{Step: orchestrator.Starting, State: "starting"},
+		{Step: orchestrator.WaitingForNode},
+		{Step: orchestrator.WaitingForNode, State: "not in the cluster yet"},
+		{Step: orchestrator.WaitingForNode, State: joined},
+		{Step: orchestrator.WaitingForNode, State: ready},
+	} {
+		if p.Step == orchestrator.Starting && p.State != "" && !n.ControlPlane {
+			continue
+		}
+		f.mu.Lock()
+		switch p.State {
+		case joined:
+			if f.nodes == nil {
+				f.nodes = map[string]model.Node{}
+			}
+			f.nodes[n.Name], f.adding[n.Name] = n, true
+		case ready:
+			f.nodes[n.Name] = n
+			delete(f.adding, n.Name)
+		}
+		f.mu.Unlock()
+		tell(p)
 		if ctx.Err() != nil {
 			tell(orchestrator.Progress{Step: orchestrator.Uninstalling})
 			f.mu.Lock()
 			delete(f.nodes, n.Name)
+			delete(f.adding, n.Name)
 			f.mu.Unlock()
 			return context.Cause(ctx)
 		}
@@ -517,7 +547,7 @@ func (f *Fake) Uninstall(ctx context.Context, _ orchestrator.Host, _ model.Node)
 }
 
 // Nodes gives a node its private address as its address, or none if it
-// has none.
+// has none, and says it is Ready unless an AddNode has yet to tell so.
 func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "Nodes"); err != nil {
@@ -536,22 +566,32 @@ func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 			Architecture: n.Architecture,
 			MemoryMiB:    n.MemoryMiB,
 			ControlPlane: n.ControlPlane,
-			Ready:        "yes",
+			Ready:        map[bool]string{false: "yes", true: "no"}[f.adding[name]],
 		})
 	}
 	return nodes, nil
 }
 
+// RunConsole tells, as the states of WaitingForConsole, that the
+// cluster hasn't started the console, that it starts, and that it waits
+// for its health check. It tells without holding the fake, and if ctx
+// has ended once the step or a state is told, it fails and the console
+// that ran before still runs.
 func (f *Fake) RunConsole(ctx context.Context, image string, _ []netip.Addr, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "RunConsole")
-	if err == nil {
-		f.console = image
-	}
 	f.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
+	for _, state := range []string{"", "waiting for the cluster to start it", "starting", "waiting for its health check"} {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: state})
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+	}
+	f.mu.Lock()
+	f.console = image
+	f.mu.Unlock()
 	return nil
 }
 

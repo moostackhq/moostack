@@ -102,8 +102,8 @@ func TestNodeAndAppCommandsNameTheirClusterFirst(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"cluster", "node-add", "root@h1"}, "Adding node1 to prod ("},
-		{[]string{"cluster", "node-add", "root@h2"}, "Adding node2 to prod ("},
+		{[]string{"cluster", "node-add", "root@h1"}, "Connecting to root@h1...\nAdding node1 to prod ("},
+		{[]string{"cluster", "node-add", "root@h2"}, "Connecting to root@h2...\nAdding node2 to prod ("},
 		{[]string{"cluster", "node-remove", "node2"}, "Removing node2 from prod\n"},
 		{[]string{"cluster", "node-remove", "node1", "--yes"}, "Removing node1 from prod\n"},
 	} {
