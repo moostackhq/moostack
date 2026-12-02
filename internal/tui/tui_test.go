@@ -16,8 +16,6 @@ import (
 
 var update = flag.Bool("update", false, "write the golden files")
 
-// golden compares got with the golden file called name, or writes it
-// there under -update.
 func golden(t *testing.T, name, got string) {
 	t.Helper()
 	path := filepath.Join("testdata", name)
@@ -36,7 +34,6 @@ func golden(t *testing.T, name, got string) {
 	}
 }
 
-// terminal is a terminal of a size, which shows what is written to it.
 type terminal struct {
 	mu            sync.Mutex
 	v             *vt100.VT100
@@ -55,7 +52,6 @@ func (t *terminal) Write(p []byte) (int, error) {
 	return t.v.Write(p)
 }
 
-// report is a Report on the terminal, with a window of 5 lines.
 func (t *terminal) report() *Report {
 	return New(t, Options{Terminal: true, Color: true, Window: 5, Size: func() (int, int) {
 		t.mu.Lock()
@@ -64,7 +60,6 @@ func (t *terminal) report() *Report {
 	}})
 }
 
-// redrawn waits until the running step is drawn again.
 func (t *terminal) redrawn(tb testing.TB) {
 	tb.Helper()
 	t.mu.Lock()
@@ -82,8 +77,6 @@ func (t *terminal) redrawn(tb testing.TB) {
 	tb.Fatal("the running step wasn't drawn again within a second")
 }
 
-// screen is the terminal's rows down to the last one written on, each
-// without its trailing spaces, and every frame of the spinner as *.
 func (t *terminal) screen() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -101,8 +94,6 @@ func (t *terminal) screen() string {
 	return text
 }
 
-// cursorShown reports whether the last item written about the cursor
-// showed it.
 func (t *terminal) cursorShown() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -110,8 +101,6 @@ func (t *terminal) cursorShown() bool {
 	return strings.LastIndex(written, showCursor) >= strings.LastIndex(written, hideCursor)
 }
 
-// deploy reports a deploy up to its wait for the app, which it leaves
-// running, and returns that step with its items.
 func deploy(r *Report) (waiting *Step, web, worker *Item) {
 	r.Say("Deploying shop to prod")
 	s := r.Step("Building web for linux/amd64")
@@ -264,8 +253,6 @@ func TestATerminalMadeNarrowerHasItsStepDrawnOverTheRowsItsLinesWrapInto(t *test
 	written := term.written.String()
 	term.mu.Unlock()
 	r.Close()
-	// The step's line and the 30 columns take a row each at 40 columns,
-	// and the 64 columns two.
 	if !strings.HasPrefix(written, "\x1b[4A") {
 		t.Errorf("the redraw after the terminal went from 80 to 40 columns starts with %q, want the cursor moved up 4 rows", written[:min(len(written), 12)])
 	}

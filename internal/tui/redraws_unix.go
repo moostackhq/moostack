@@ -7,8 +7,6 @@ import (
 	"strings"
 )
 
-// redraws reports whether the terminal f takes the escape sequences
-// lines are redrawn with, and the locale is UTF-8.
 func redraws(f *os.File, getenv func(string) string) bool {
 	if t := getenv("TERM"); t == "" || t == "dumb" {
 		return false

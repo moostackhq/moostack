@@ -12,8 +12,6 @@ import (
 const (
 	hideCursor = "\x1b[?25l"
 	showCursor = "\x1b[?25h"
-	// eraseLine erases from the cursor to the end of the line, and
-	// eraseBelow from the cursor to the end of the screen.
 	eraseLine  = "\x1b[K"
 	eraseBelow = "\x1b[J"
 
@@ -33,11 +31,8 @@ const (
 
 var spinner = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// seg is a piece of a line in one style.
 type seg struct{ style, text string }
 
-// draw writes above, lines that stay, then the running step over what
-// of it is on the terminal. The cursor rests on the line below it.
 func (r *Report) draw(above []string) {
 	var b strings.Builder
 	if up := r.rows(); up > 0 {
@@ -62,8 +57,6 @@ func (r *Report) draw(above []string) {
 	io.WriteString(r.out, b.String())
 }
 
-// rows is how many rows the lines drawn last take on the terminal now.
-// A terminal made narrower has wrapped the ones wider than it.
 func (r *Report) rows() int {
 	width, _ := r.o.Size()
 	rows := 0
@@ -73,8 +66,6 @@ func (r *Report) rows() int {
 	return rows
 }
 
-// live is the lines of the running step, each narrower than the
-// terminal, and fewer than it has rows.
 func (r *Report) live() []string {
 	s := r.step
 	if s == nil {
@@ -92,8 +83,6 @@ func (r *Report) live() []string {
 
 	shown := s.items
 	if len(shown) > rows {
-		// The items still waited for go first, and the rest fold into
-		// a count.
 		shown = nil
 		for _, it := range s.items {
 			if it.end != done && len(shown) < rows-1 {
@@ -116,8 +105,6 @@ func (r *Report) live() []string {
 	return lines
 }
 
-// line is the step's line: its mark, its label, how long it has taken,
-// and its state or its transfer. ok is false for a step that failed.
 func (s *Step) line(ok bool) []seg {
 	mark := seg{"", spinner[s.frame%len(spinner)]}
 	switch {
@@ -141,10 +128,6 @@ func (s *Step) line(ok bool) []seg {
 	return line
 }
 
-// line is the item's line under its step s, on a terminal of width
-// columns. final is true once the step has ended. The states start in
-// one column, after the longest name that takes a third of the width
-// at most; a longer name has its state after it.
 func (it *Item) line(s *Step, final bool, width int) []seg {
 	mark := seg{"", spinner[s.frame%len(spinner)]}
 	switch {
@@ -164,8 +147,6 @@ func (it *Item) line(s *Step, final bool, width int) []seg {
 	return []seg{{"", "    "}, mark, {"", fmt.Sprintf(" %-*s", name, it.name)}, {dim, "  " + it.state}}
 }
 
-// render is line as text narrower than width, cut with an ellipsis if
-// it is longer.
 func (r *Report) render(line []seg, width int) string {
 	room := max(1, width-1)
 	total := 0
@@ -200,8 +181,6 @@ func (r *Report) color(style, text string) string {
 	return "\x1b[" + style + "m" + text + "\x1b[0m"
 }
 
-// elapsed is d in whole seconds, as 8s, 1m05s or 1h02m, or nothing
-// under a second.
 func elapsed(d time.Duration) string {
 	sec := int(d / time.Second)
 	switch {
@@ -217,7 +196,6 @@ func elapsed(d time.Duration) string {
 
 func megabytes(n int64) int64 { return (n + megabyte/2) / megabyte }
 
-// bar is a bar of complete out of total bytes, with both in megabytes.
 func bar(complete, total int64) string {
 	filled := int(complete * barWidth / total)
 	return fmt.Sprintf("[%s%s] %d/%d MB", strings.Repeat("#", filled), strings.Repeat("-", barWidth-filled), megabytes(complete), megabytes(total))
@@ -225,8 +203,6 @@ func bar(complete, total int64) string {
 
 var escape = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b.`)
 
-// clean is line without escape sequences and control characters, each
-// tab, line break and other space among them as a space.
 func clean(line string) string {
 	line = escape.ReplaceAllString(line, "")
 	return strings.Map(func(c rune) rune {
