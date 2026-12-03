@@ -135,7 +135,7 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	}
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("cluster: acme/staging\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\ncluster: acme/staging\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
 
 	status := func(wd string, args ...string) (string, error) {
 		return mooctl(t, home, wd, append(args, "cluster", "status")...)
@@ -169,9 +169,21 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	if out, err := status(home); err != nil || !strings.Contains(out, "Cluster acme/staging") {
 		t.Errorf("the default: %v\n%s", err, out)
 	}
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("cluster: prod\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\ncluster: prod\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
 	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster prod") {
 		t.Errorf("deploy.yaml over the default: %v\n%s", err, out)
+	}
+	os.WriteFile(filepath.Join(app, "deploy.staging.yaml"), []byte("cluster: acme/staging\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "deploy.Broken.yaml"), []byte("not a deploy file\n"), 0o644)
+	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster prod") {
+		t.Errorf("deploy.yaml's cluster beside environments' files: %v\n%s", err, out)
+	}
+	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\ncluster: a/b/c\nname: web\n"), 0o644)
+	if out, err := status(app); err == nil || !strings.Contains(err.Error(), "deploy.yaml: cluster: ") {
+		t.Errorf("a deploy.yaml whose cluster isn't a ref: %v\n%s", err, out)
+	}
+	if out, err := status(app, "-c", "prod"); err != nil || !strings.Contains(out, "Cluster prod") {
+		t.Errorf("-c over a deploy.yaml whose cluster isn't a ref: %v\n%s", err, out)
 	}
 	if out, err := status(home, "-c", "prod"); err != nil || !strings.Contains(out, "Cluster prod") {
 		t.Errorf("-c over the default: %v\n%s", err, out)

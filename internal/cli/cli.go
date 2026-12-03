@@ -101,7 +101,6 @@ func OSEnv() (Env, error) {
 	}, nil
 }
 
-// New is the mooctl command.
 func New(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      "mooctl",
@@ -200,11 +199,28 @@ func dirFlag(cmd *cli.Command) (string, error) {
 	return "", nil
 }
 
-// clusterPath is the cluster directory a command acts on: the one -C or
-// MOOCTL_DIR names, or else that of the ref -c gives, or else that of
-// the cluster the deploy file in the current directory names, or else
-// that of the default cluster.
-func clusterPath(env Env, cmd *cli.Command) (string, error) {
+func environmentOf(cmd *cli.Command) (string, error) {
+	if cmd.NArg() > 0 && cmd.Args().First() == "" {
+		return "", errors.New("the environment named is empty")
+	}
+	return cmd.Args().First(), nil
+}
+
+func notHere(err error, command, environment string) error {
+	var missing *fs.PathError
+	if !errors.As(err, &missing) || !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	switch filepath.Base(missing.Path) {
+	case deployfile.FileName:
+		return fmt.Errorf("there is no %s here; run mooctl %s in the app's directory", deployfile.FileName, command)
+	case deployfile.EnvironmentFileName(environment):
+		return fmt.Errorf("there is no %s here", deployfile.EnvironmentFileName(environment))
+	}
+	return err
+}
+
+func clusterPath(env Env, cmd *cli.Command, named func() (string, error)) (string, error) {
 	d, err := dirFlag(cmd)
 	if err != nil {
 		return "", err
@@ -217,11 +233,7 @@ func clusterPath(env Env, cmd *cli.Command) (string, error) {
 		return "", errors.New("-c is empty; give a cluster ref")
 	}
 	if ref == "" {
-		cluster, _, err := deployfile.ReadRef(".")
-		switch {
-		case err == nil:
-			ref = cluster
-		case !errors.Is(err, fs.ErrNotExist):
+		if ref, err = named(); err != nil {
 			return "", err
 		}
 	}
@@ -281,9 +293,22 @@ func setDefaultCluster(env Env, ref clusterdir.Ref) error {
 	return clusterdir.WriteFile(path, []byte(ref.String()+"\n"))
 }
 
-// openCluster opens the cluster directory the command acts on.
 func openCluster(env Env, cmd *cli.Command) (*clusterdir.Dir, error) {
-	path, err := clusterPath(env, cmd)
+	return openClusterNamed(env, cmd, func() (string, error) {
+		cluster, _, err := deployfile.ReadRef(".", "")
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return cluster, err
+	})
+}
+
+func openClusterOf(env Env, cmd *cli.Command, cluster string) (*clusterdir.Dir, error) {
+	return openClusterNamed(env, cmd, func() (string, error) { return cluster, nil })
+}
+
+func openClusterNamed(env Env, cmd *cli.Command, named func() (string, error)) (*clusterdir.Dir, error) {
+	path, err := clusterPath(env, cmd, named)
 	if err != nil {
 		return nil, err
 	}

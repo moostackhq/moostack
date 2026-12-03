@@ -648,14 +648,13 @@ func TestAClusterRemovalThatCantForgetTheDefaultClusterStillWarnsOfTheNodesItDid
 
 func TestACommandCutWhileItConnectsEndsWithTheCauseAlone(t *testing.T) {
 	for _, tc := range []struct {
-		// at is the host whose connection is cut.
 		at   string
 		args []string
 	}{
 		{"root@h1", []string{"cluster", "node-add", "root@h3"}},
 		{"root@h3", []string{"cluster", "node-add", "root@h3"}},
-		{"root@h1", []string{"deploy", "--remove", "web"}},
-		{"root@h1", []string{"logs", "web"}},
+		{"root@h1", []string{"deploy", "--remove", "prod"}},
+		{"root@h1", []string{"logs", "prod"}},
 		{"root@h1", []string{"console"}},
 		{"root@h1", []string{"cluster", "domain", "--remove", "--yes"}},
 		{"root@h1", []string{"cluster", "domain", "c1.example.com"}},
@@ -665,6 +664,7 @@ func TestACommandCutWhileItConnectsEndsWithTheCauseAlone(t *testing.T) {
 			mustRun(t, c, home, "cluster", "node-add", "root@h1")
 			mustRun(t, c, home, "cluster", "node-add", "root@h2")
 			hasApp(t, c)
+			inAppNamed(t, "web")
 			c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
 			ctx, interrupt := context.WithCancelCause(t.Context())
 			defer interrupt(nil)

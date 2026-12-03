@@ -34,10 +34,10 @@ import (
 func deployCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      "deploy",
-		Usage:     "build the app in the current directory, as its deploy.yaml says, and deploy it",
-		ArgsUsage: "[app, with --remove]",
+		Usage:     "build the app in the current directory, as its deploy.yaml says, and deploy it; with an environment, deploy.<environment>.yaml is merged onto it first",
+		ArgsUsage: "[environment]",
 		Flags: []cli.Flag{
-			&cli.BoolFlag{Name: "remove", Usage: "remove the app, the current directory's or the one named, from the cluster instead"},
+			&cli.BoolFlag{Name: "remove", Usage: "remove the app in the current directory from its cluster instead"},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error { return deploy(ctx, env, cmd) },
 	}
@@ -47,15 +47,16 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if cmd.Bool("remove") {
 		return removeApp(ctx, env, cmd)
 	}
-	if err := wantArgs(cmd, 0); err != nil {
-		return err
+	if cmd.NArg() > 1 {
+		return wantArgs(cmd, 1)
 	}
-	app, err := deployfile.Read(".")
-	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("there is no %s here; run mooctl deploy in the app's directory", deployfile.FileName)
-	}
+	environment, err := environmentOf(cmd)
 	if err != nil {
 		return err
+	}
+	app, err := deployfile.Read(".", environment)
+	if err != nil {
+		return notHere(err, "deploy", environment)
 	}
 	if err := orchestratorThrough(env, nil).Check(unbuilt(app, "")); err != nil {
 		return err
@@ -67,7 +68,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		env.Exit(code)
 	})
 	defer stop()
-	d, err := openCluster(env, cmd)
+	d, err := openClusterOf(env, cmd, app.Cluster)
 	if err != nil {
 		return err
 	}
@@ -135,8 +136,6 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := keepRunning(ctx, cp, cpClient, images); err != nil {
 		return err
 	}
-	// deployed prints the result: the app, its images, and the URL of
-	// each of hosts.
 	deployed := func(hosts []string) {
 		fmt.Fprintf(env.Stdout, "Deployed %s to %s\n", app.Name, d.Cluster.Ref)
 		var printed []string

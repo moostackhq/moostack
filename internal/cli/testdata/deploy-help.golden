@@ -1,0 +1,14 @@
+NAME:
+   mooctl deploy - build the app in the current directory, as its deploy.yaml says, and deploy it; with an environment, deploy.<environment>.yaml is merged onto it first
+
+USAGE:
+   mooctl deploy [options] [environment]
+
+OPTIONS:
+   --remove    remove the app in the current directory from its cluster instead
+   --help, -h  show help
+
+GLOBAL OPTIONS:
+   --cluster string, -c string  the cluster ref, name or prefix/name; without it, the cluster of the deploy.yaml in the current directory, or else the default cluster
+   --dir string, -C string      the cluster directory, instead of the one the cluster ref names [$MOOCTL_DIR]
+   --ssh-key string             the private key file to read the secret store with, instead of finding one in ~/.ssh

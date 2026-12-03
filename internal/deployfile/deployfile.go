@@ -1,6 +1,3 @@
-// Package deployfile reads a deploy file: the deploy.yaml in an app's own
-// directory, which names the cluster the app is deployed to and what it
-// runs: its containers, or its own manifests or chart.
 package deployfile
 
 import (
@@ -23,6 +20,10 @@ import (
 // FileName is the deploy file's name in the app's directory.
 const FileName = "deploy.yaml"
 
+func EnvironmentFileName(environment string) string {
+	return "deploy." + environment + ".yaml"
+}
+
 // defaultStopDelay is the seconds a replica of a container with a port
 // waits before it is stopped, if its file doesn't say.
 const defaultStopDelay = 5
@@ -31,27 +32,16 @@ const defaultStopDelay = 5
 // file that states none is read as.
 const Version = 1
 
-// App is what a deploy file says. Its paths are absolute. It has
-// Containers, Manifests or Chart, and Manifests and Chart are not both
-// set.
 type App struct {
-	Name string
-	// Cluster is the ref of the cluster the app is deployed to, empty if
-	// the file names none.
-	Cluster string
-	// Containers are the app's containers, in the order of their names.
-	// Those of an app with Manifests or Chart are only built: each has
-	// its Name and its Build.
-	Containers []Container
-	// Manifests is a directory of manifests, in which
-	// ${image:<container>} is the image built for a container.
-	Manifests string
-	// Chart is a chart's directory; the image built for a container is
-	// its value images.<container>.
-	Chart string
-	// Secrets are the names of the secret store's secrets the app reads.
-	Secrets []string
-	Dir     string
+	Project     string
+	Environment string
+	Name        string
+	Cluster     string
+	Containers  []Container
+	Manifests   string
+	Chart       string
+	Secrets     []string
+	Dir         string
 }
 
 // Container is a container of an app. One of Build and Image is set.
@@ -147,9 +137,9 @@ type command struct {
 	User    string   `yaml:"user"`
 }
 
-// file is a deploy file as YAML holds it.
 type file struct {
 	Version    yaml.Node `yaml:"version"`
+	Project    string    `yaml:"project"`
 	Name       string    `yaml:"name"`
 	Cluster    string    `yaml:"cluster"`
 	Containers map[string]*struct {
@@ -193,8 +183,6 @@ var scheduleField = regexp.MustCompile(`^[0-9A-Za-z*/,?-]+$`)
 // hostName is a DNS name of labels of 1 to 63 characters.
 var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
-// CheckName refuses a name an app or a container can't have: one that
-// isn't a DNS label starting with a letter.
 func CheckName(name string) error {
 	if err := clusterdir.CheckName(name); err != nil {
 		return err
@@ -221,79 +209,281 @@ func checkVersion(n yaml.Node) error {
 	return nil
 }
 
-// ReadRef reads the cluster and the name of the app in dir's deploy file,
-// and nothing else of it but its version. The cluster is empty if the
-// file names none.
-func ReadRef(dir string) (cluster, name string, err error) {
-	path := filepath.Join(dir, FileName)
-	data, err := os.ReadFile(path)
+type ref struct {
+	project, name, cluster string
+}
+
+type sources struct {
+	basePath, environmentPath string
+	base, environment         []byte
+}
+
+func open(dir, environment string) (*sources, error) {
+	s := &sources{basePath: filepath.Join(dir, FileName)}
+	var err error
+	if s.base, err = os.ReadFile(s.basePath); err != nil {
+		return nil, err
+	}
+	if environment == "" {
+		return s, nil
+	}
+	if err := CheckName(environment); err != nil {
+		return nil, fmt.Errorf("environment: %w", err)
+	}
+	s.environmentPath = filepath.Join(dir, EnvironmentFileName(environment))
+	if s.environment, err = os.ReadFile(s.environmentPath); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *sources) both() string {
+	if s.environmentPath == "" {
+		return s.basePath
+	}
+	return fmt.Sprintf("%s with %s", s.basePath, filepath.Base(s.environmentPath))
+}
+
+func (s *sources) ref() (ref, error) {
+	type top struct {
+		Version yaml.Node `yaml:"version"`
+		Project yaml.Node `yaml:"project"`
+		Name    yaml.Node `yaml:"name"`
+		Cluster yaml.Node `yaml:"cluster"`
+	}
+	var base, environment top
+	for _, f := range []struct {
+		path string
+		data []byte
+		into *top
+	}{{s.basePath, s.base, &base}, {s.environmentPath, s.environment, &environment}} {
+		if err := strictyaml.Fields(f.data, f.into); err != nil {
+			return ref{}, fmt.Errorf("%s: %w", f.path, err)
+		}
+		if err := checkVersion(f.into.Version); err != nil {
+			return ref{}, fmt.Errorf("%s: %w", f.path, err)
+		}
+	}
+	switch {
+	case !environment.Project.IsZero():
+		return ref{}, fmt.Errorf("%s: project: %s gives it", s.environmentPath, FileName)
+	case !environment.Name.IsZero():
+		return ref{}, fmt.Errorf("%s: name: %s gives it", s.environmentPath, FileName)
+	}
+	var out ref
+	if err := base.Project.Decode(&out.project); err != nil {
+		return ref{}, fmt.Errorf("%s: project: %w", s.basePath, err)
+	}
+	if out.project == "" {
+		return ref{}, fmt.Errorf("%s: project: give the project the app belongs to", s.basePath)
+	}
+	if err := CheckName(out.project); err != nil {
+		return ref{}, fmt.Errorf("%s: project: %w", s.basePath, err)
+	}
+	if err := base.Name.Decode(&out.name); err != nil {
+		return ref{}, fmt.Errorf("%s: name: %w", s.basePath, err)
+	}
+	if err := CheckName(out.name); err != nil {
+		return ref{}, fmt.Errorf("%s: name: %w", s.basePath, err)
+	}
+	for _, f := range []struct {
+		path    string
+		cluster yaml.Node
+	}{{s.basePath, base.Cluster}, {s.environmentPath, environment.Cluster}} {
+		if f.cluster.IsZero() {
+			continue
+		}
+		var cluster string
+		if err := f.cluster.Decode(&cluster); err != nil {
+			return ref{}, fmt.Errorf("%s: cluster: %w", f.path, err)
+		}
+		if _, err := clusterdir.ParseRef(cluster); err != nil {
+			return ref{}, fmt.Errorf("%s: cluster: %w", f.path, err)
+		}
+		out.cluster = cluster
+	}
+	return out, nil
+}
+
+func ReadRef(dir, environment string) (cluster, name string, err error) {
+	s, err := open(dir, environment)
 	if err != nil {
 		return "", "", err
 	}
-	var f struct {
-		Version yaml.Node `yaml:"version"`
-		Cluster string    `yaml:"cluster"`
-		Name    string    `yaml:"name"`
-	}
-	if err := yaml.Unmarshal(data, &f); err != nil {
-		return "", "", fmt.Errorf("%s: %w", path, err)
-	}
-	if err := checkVersion(f.Version); err != nil {
-		return "", "", fmt.Errorf("%s: %w", path, err)
-	}
-	if f.Cluster != "" {
-		if _, err := clusterdir.ParseRef(f.Cluster); err != nil {
-			return "", "", fmt.Errorf("%s: cluster: %w", path, err)
-		}
-	}
-	if err := CheckName(f.Name); err != nil {
-		return "", "", fmt.Errorf("%s: name: %w", path, err)
-	}
-	return f.Cluster, f.Name, nil
+	r, err := s.ref()
+	return r.cluster, r.name, err
 }
 
-// Read reads the deploy file in dir.
-func Read(dir string) (*App, error) {
+func Read(dir, environment string) (*App, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, FileName)
-	data, err := os.ReadFile(path)
+	s, err := open(dir, environment)
 	if err != nil {
 		return nil, err
 	}
-	app, err := parse(dir, data)
+	r, err := s.ref()
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, err
 	}
+	merged, err := document(s.base)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", s.basePath, err)
+	}
+	if environment != "" {
+		over, err := document(s.environment)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", s.environmentPath, err)
+		}
+		if merged, err = (&merger{merged: map[[2]*yaml.Node]*yaml.Node{}, flat: map[*yaml.Node][]*yaml.Node{}}).merge(merged, over); err != nil {
+			return nil, fmt.Errorf("%s: %w", s.both(), err)
+		}
+	}
+	var f file
+	if err := merged.Decode(&f); err != nil {
+		return nil, fmt.Errorf("%s: %w", s.both(), err)
+	}
+	app, err := parse(dir, &f)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", s.both(), err)
+	}
+	app.Project, app.Environment, app.Name, app.Cluster = r.project, environment, r.name, r.cluster
 	return app, nil
 }
 
-func parse(dir string, data []byte) (*App, error) {
-	var stated struct {
-		Version yaml.Node `yaml:"version"`
-	}
-	if err := yaml.Unmarshal(data, &stated); err != nil {
+func document(data []byte) (*yaml.Node, error) {
+	empty := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, err
 	}
-	if err := checkVersion(stated.Version); err != nil {
-		return nil, err
+	if doc.IsZero() {
+		return empty, nil
 	}
 	var f file
 	if err := strictyaml.Unmarshal(data, &f); err != nil {
 		return nil, err
 	}
-	var err error
-	app := &App{Cluster: f.Cluster, Name: f.Name, Dir: dir}
-	if f.Cluster != "" {
-		if _, err := clusterdir.ParseRef(f.Cluster); err != nil {
-			return nil, fmt.Errorf("cluster: %w", err)
+	if root := doc.Content[0]; root.Kind == yaml.MappingNode {
+		return root, nil
+	}
+	return empty, nil
+}
+
+var errHoldsItself = errors.New("a map holds itself")
+
+type merger struct {
+	merged map[[2]*yaml.Node]*yaml.Node
+	flat   map[*yaml.Node][]*yaml.Node
+}
+
+func (m *merger) merge(base, over *yaml.Node) (*yaml.Node, error) {
+	pair := [2]*yaml.Node{base, over}
+	if out, ok := m.merged[pair]; ok {
+		if out == nil {
+			return nil, errHoldsItself
+		}
+		return out, nil
+	}
+	m.merged[pair] = nil
+	under, err := m.flatten(base)
+	if err != nil {
+		return nil, err
+	}
+	onto, err := m.flatten(over)
+	if err != nil {
+		return nil, err
+	}
+	out := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: slices.Clone(under)}
+	for i := 0; i+1 < len(onto); i += 2 {
+		key, value := onto[i], onto[i+1]
+		at := find(out.Content, key)
+		if at < 0 {
+			out.Content = append(out.Content, key, value)
+			continue
+		}
+		was, is := aliased(out.Content[at+1]), aliased(value)
+		if was.Kind != yaml.MappingNode || is.Kind != yaml.MappingNode {
+			out.Content[at+1] = value
+			continue
+		}
+		if out.Content[at+1], err = m.merge(was, is); err != nil {
+			return nil, err
 		}
 	}
-	if err := CheckName(f.Name); err != nil {
-		return nil, fmt.Errorf("name: %w", err)
+	m.merged[pair] = out
+	return out, nil
+}
+
+func (m *merger) flatten(n *yaml.Node) ([]*yaml.Node, error) {
+	if out, ok := m.flat[n]; ok {
+		if out == nil {
+			return nil, errHoldsItself
+		}
+		return out, nil
 	}
+	m.flat[n] = nil
+	out := []*yaml.Node{}
+	var from []*yaml.Node
+	merges := false
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key, value := n.Content[i], n.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!merge" {
+			if find(out, key) >= 0 {
+				return nil, fmt.Errorf("the key %s is given twice", aliased(key).Value)
+			}
+			out = append(out, key, value)
+			continue
+		}
+		if merges {
+			return nil, errors.New("the merge key is given twice")
+		}
+		merges = true
+		if value = aliased(value); value.Kind == yaml.SequenceNode {
+			from = append(from, value.Content...)
+		} else {
+			from = append(from, value)
+		}
+	}
+	for _, source := range from {
+		if source = aliased(source); source.Kind != yaml.MappingNode {
+			return nil, errors.New("a merge key takes a map, or a list of maps")
+		}
+		given, err := m.flatten(source)
+		if err != nil {
+			return nil, err
+		}
+		for i := 0; i+1 < len(given); i += 2 {
+			if find(out, given[i]) < 0 {
+				out = append(out, given[i], given[i+1])
+			}
+		}
+	}
+	m.flat[n] = out
+	return out, nil
+}
+
+func find(pairs []*yaml.Node, key *yaml.Node) int {
+	key = aliased(key)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if k := aliased(pairs[i]); k.Kind == yaml.ScalarNode && key.Kind == yaml.ScalarNode && k.Value == key.Value {
+			return i
+		}
+	}
+	return -1
+}
+
+func aliased(n *yaml.Node) *yaml.Node {
+	if n.Kind == yaml.AliasNode {
+		return n.Alias
+	}
+	return n
+}
+
+func parse(dir string, f *file) (*App, error) {
+	var err error
+	app := &App{Dir: dir}
 	switch {
 	case !f.Build.IsZero():
 		return nil, errors.New("build: each container gives its own")
@@ -504,8 +694,6 @@ func readCommand(c command) (*Command, error) {
 	return &Command{Command: c.Command, User: c.User}, nil
 }
 
-// readEnv is the environment values that env holds, each a scalar or
-// {secret: NAME} with NAME one of secrets.
 func readEnv(env map[string]yaml.Node, secrets []string) (map[string]Value, error) {
 	if len(env) == 0 {
 		return nil, nil
@@ -520,18 +708,25 @@ func readEnv(env map[string]yaml.Node, secrets []string) (map[string]Value, erro
 		if v.Kind == yaml.AliasNode {
 			v = v.Alias
 		}
-		switch {
-		case v.Kind == yaml.ScalarNode && v.Tag != "!!null":
+		if v.Kind == yaml.ScalarNode && v.Tag != "!!null" {
 			out[variable] = Value{Value: v.Value}
-		case v.Kind == yaml.MappingNode && len(v.Content) == 2 && v.Content[0].Value == "secret" && v.Content[1].Kind == yaml.ScalarNode && v.Content[1].Value != "":
-			secret := v.Content[1].Value
-			if !slices.Contains(secrets, secret) {
-				return nil, fmt.Errorf("%s: the secret %s isn't in secrets", variable, secret)
-			}
-			out[variable] = Value{Secret: secret}
-		default:
+			continue
+		}
+		var keys []*yaml.Node
+		if v.Kind == yaml.MappingNode {
+			keys, _ = (&merger{flat: map[*yaml.Node][]*yaml.Node{}}).flatten(v)
+		}
+		if len(keys) != 2 || find(keys, &yaml.Node{Kind: yaml.ScalarNode, Value: "secret"}) != 0 {
 			return nil, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
 		}
+		if name := aliased(keys[1]); name.Kind == yaml.ScalarNode && name.Tag != "!!null" && name.Value != "" {
+			if !slices.Contains(secrets, name.Value) {
+				return nil, fmt.Errorf("%s: the secret %s isn't in secrets", variable, name.Value)
+			}
+			out[variable] = Value{Secret: name.Value}
+			continue
+		}
+		return nil, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
 	}
 	return out, nil
 }

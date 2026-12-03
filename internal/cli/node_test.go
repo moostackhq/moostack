@@ -640,7 +640,8 @@ func TestRemovingAnAppNamedAsTheConsolesRepositorysPrefixRemovesNothing(t *testi
 	before, _ := consoleImage(t, c, "amd64")
 	prefix, _, _ := strings.Cut(consoleRepository, "/")
 	for _, name := range []string{"kube-system", prefix} {
-		if out, err := onFake(t, c, home, "deploy", "--remove", name); err == nil || !strings.Contains(err.Error(), "there is no app "+name) {
+		inAppNamed(t, name)
+		if out, err := onFake(t, c, home, "deploy", "--remove", "prod"); err == nil || !strings.Contains(err.Error(), "there is no app "+name) {
 			t.Errorf("deploy --remove %s: %v\n%s", name, err, out)
 		}
 	}

@@ -104,14 +104,12 @@ esac
 
 func TestDeployRunsTheBuildByDigestOnEveryArchitecture(t *testing.T) {
 	c, home := deployingProd(t)
-	// A node the cluster has that the cluster directory doesn't yet.
 	c.nodes["node9"] = fakeClusterNode{ip: "10.0.0.9", arch: "arm64"}
-	// A node that reports no architecture yet.
 	c.nodes["node10"] = fakeClusterNode{ip: "10.0.0.10"}
 	docker, dir := fakeDocker(t)
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("cluster: prod\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n")
 	t.Chdir(app)
 
 	var out strings.Builder
@@ -162,14 +160,13 @@ func TestDeployBuildsEachBuildOfItsContainersOnce(t *testing.T) {
 	os.MkdirAll(filepath.Join(app, "api"), 0o755)
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
 	os.WriteFile(filepath.Join(app, "api", "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte(`name: shop
-cluster: prod
+	writeApp(t, app, `name: shop
 containers:
   api: {build: {dockerfile: api}, port: 3000, host: api.example.com}
   cache: {image: "valkey/valkey:8", port: 6379}
   jobs: {build: {dockerfile: .}, command: [bin/jobs]}
   web: {build: {dockerfile: .}, port: 8080, host: shop.example.com}
-`), 0o644)
+`)
 	t.Chdir(app)
 	c.unissued = "api.example.com"
 
@@ -219,7 +216,7 @@ containers:
 func TestDeployOfImagesOnlyBuildsNothing(t *testing.T) {
 	c, home := deployingProd(t)
 	app := t.TempDir()
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("name: shop\ncluster: prod\ncontainers: {cache: {image: \"valkey/valkey:8\", port: 6379}}\n"), 0o644)
+	writeApp(t, app, "name: shop\ncontainers: {cache: {image: \"valkey/valkey:8\", port: 6379}}\n")
 	t.Chdir(app)
 	env := fakeEnvFor(c, home, nil)
 	var out strings.Builder
@@ -241,14 +238,17 @@ func TestDeployOfImagesOnlyBuildsNothing(t *testing.T) {
 func TestDeployRemoveDeletesTheImagesOfEveryContainer(t *testing.T) {
 	c, home := deployingProd(t)
 	docker, _ := fakeDocker(t)
+	dirs := map[string]string{}
 	for _, name := range []string{"shop", "shopping"} {
 		app := t.TempDir()
+		dirs[name] = app
 		os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-		os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("name: "+name+"\ncluster: prod\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+		writeApp(t, app, "name: "+name+"\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n")
 		t.Chdir(app)
 		deployWith(t, c, home, docker)
 	}
-	mustRun(t, c, home, "deploy", "--remove", "shop")
+	t.Chdir(dirs["shop"])
+	mustRun(t, c, home, "deploy", "--remove", "prod")
 	left := func(repo string) int {
 		r, _ := name.NewRepository(c.registry+"/"+repo, name.Insecure)
 		tags, _ := ggcrremote.List(r)
@@ -274,7 +274,7 @@ func TestARailpackWithoutAPinnedFrontendIsRefused(t *testing.T) {
 	railpack := filepath.Join(t.TempDir(), "railpack")
 	os.WriteFile(railpack, []byte("#!/bin/sh\necho 'railpack 0.44.0'\n"), 0o755)
 	app := t.TempDir()
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("cluster: prod\nname: web\ncontainers: {web: {build: {railpack: .}, port: 80}}\n"), 0o644)
+	writeApp(t, app, "name: web\ncontainers: {web: {build: {railpack: .}, port: 80}}\n")
 	t.Chdir(app)
 	var out strings.Builder
 	env := fakeEnvFor(c, home, nil)
@@ -318,7 +318,7 @@ func TestTheRegistryKeepsTheImageThatRuns(t *testing.T) {
 	docker, dir := fakeDocker(t)
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("cluster: prod\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n")
 	t.Chdir(app)
 	deployWith(t, c, home, docker)
 	_, running, _ := strings.Cut(imageOf(t, c, "web"), "@")
@@ -326,8 +326,6 @@ func TestTheRegistryKeepsTheImageThatRuns(t *testing.T) {
 		t.Fatalf("the registry keeps %q, and %s runs", got, running)
 	}
 
-	// A deploy whose app doesn't become ready pushes its image and leaves
-	// the mark where it was.
 	ociArchive(t, filepath.Join(dir, "amd64.tar"))
 	c.orch.Fail("Deploy", errors.New("web isn't ready"))
 	var out strings.Builder

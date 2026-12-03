@@ -1,0 +1,86 @@
+$ mooctl deploy 
+Deploying web to prod
+Connecting to prod...
+Applying web...
+Waiting for web to be ready...
+  web: 0 of 1 running: starting
+  worker: 0 of 1 running: starting
+  web: 1 of 1 running
+  worker: 1 of 1 running
+Deployed web to prod
+$ mooctl deploy prod
+Deploying web to prod
+Connecting to prod...
+Applying web...
+Waiting for web to be ready...
+  web: 0 of 3 running: starting
+  worker: 0 of 2 running: starting
+  web: 3 of 3 running
+  worker: 2 of 2 running
+Waiting for certificates...
+  shop.example.com: requested
+  shop.example.com: issued
+Deployed web to prod
+URL: https://shop.example.com
+$ mooctl deploy staging
+Deploying web to prod
+Connecting to prod...
+Applying web...
+Waiting for web to be ready...
+  web: 0 of 1 running: starting
+  worker: 0 of 1 running: starting
+  web: 1 of 1 running
+  worker: 1 of 1 running
+Waiting for certificates...
+  staging.shop.example.com: requested
+  staging.shop.example.com: issued
+Deployed web to prod
+URL: https://staging.shop.example.com
+$ mooctl deploy 
+Deploying web to prod
+Connecting to prod...
+Applying web...
+Waiting for web to be ready...
+  web: 0 of 1 running: starting
+  worker: 0 of 1 running: starting
+  web: 1 of 1 running
+  worker: 1 of 1 running
+Deployed web to prod
+$ mooctl deploy dev
+Error: there is no deploy.dev.yaml here
+$ mooctl deploy web
+Error: there is no deploy.web.yaml here
+$ mooctl deploy Prod
+Error: environment: "Prod" may hold only lowercase letters, digits and hyphens
+$ mooctl deploy ../prod
+Error: environment: "../prod" may hold only lowercase letters, digits and hyphens
+$ mooctl deploy ''
+Error: the environment named is empty
+$ mooctl deploy prod staging
+Error: mooctl deploy takes 1 argument, not 2; see --help
+$ mooctl deploy dev
+Error: <app>/deploy.dev.yaml: project: deploy.yaml gives it
+$ mooctl deploy 
+Deploying web to prod
+Connecting to prod...
+Applying web...
+Waiting for web to be ready...
+  web: 0 of 1 running: starting
+  worker: 0 of 1 running: starting
+  web: 1 of 1 running
+  worker: 1 of 1 running
+Deployed web to prod
+$ mooctl deploy dev
+Error: <app>/deploy.yaml with deploy.dev.yaml: containers: worker: host: give the port the container serves HTTP on too
+$ mooctl deploy dev
+Error: <app>/deploy.dev.yaml: cluster: cluster ref "": name: "" must be 1 to 63 characters
+$ mooctl deploy dev
+Error: there is no cluster directory at <home>/clusters/default/nowhere; create one with mooctl cluster init, or get one with mooctl cluster clone
+$ mooctl deploy 
+Error: <app>/deploy.yaml: project: give the project the app belongs to
+$ mooctl deploy prod
+Error: <app>/deploy.yaml: project: give the project the app belongs to
+$ mooctl deploy 
+Error: there is no deploy.yaml here; run mooctl deploy in the app's directory
+$ mooctl deploy prod
+Error: there is no deploy.yaml here; run mooctl deploy in the app's directory

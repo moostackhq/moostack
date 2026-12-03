@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 
 	"github.com/urfave/cli/v3"
@@ -16,28 +15,17 @@ import (
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
-// removeApp is mooctl deploy --remove: it removes the app named, or the
-// current directory's, from the cluster, and before that its images from
-// the cluster's registry.
 func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
-	var name string
-	switch cmd.NArg() {
-	case 0:
-		_, n, err := deployfile.ReadRef(".")
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("which app? name it, or run mooctl deploy --remove in its directory")
-		}
-		if err != nil {
-			return err
-		}
-		name = n
-	case 1:
-		name = cmd.Args().First()
-		if err := deployfile.CheckName(name); err != nil {
-			return err
-		}
-	default:
+	if cmd.NArg() > 1 {
 		return wantArgs(cmd, 1)
+	}
+	environment, err := environmentOf(cmd)
+	if err != nil {
+		return err
+	}
+	cluster, name, err := deployfile.ReadRef(".", environment)
+	if err != nil {
+		return notHere(err, "deploy --remove", environment)
 	}
 	r := newReport(env)
 	defer r.Close()
@@ -46,7 +34,7 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 		env.Exit(code)
 	})
 	defer stop()
-	d, err := openCluster(env, cmd)
+	d, err := openClusterOf(env, cmd, cluster)
 	if err != nil {
 		return err
 	}

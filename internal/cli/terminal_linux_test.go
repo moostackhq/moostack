@@ -194,7 +194,7 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
 	for name, c := range map[string]struct {
 		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
-		args    []string
+		app     string
 		want    string
 	}{
 		"a removal that succeeds": {
@@ -203,7 +203,7 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 		},
 		"an app the cluster doesn't have": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
-			args:    []string{"other"},
+			app:     "other",
 			want:    "✓ Connecting to prod\n",
 		},
 		"apps that can't be read": {
@@ -260,6 +260,9 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 			cluster, home := deployingProd(t)
 			appIn(t, twoHosts)
 			mustRun(t, cluster, home, "deploy")
+			if c.app != "" {
+				inAppNamed(t, c.app)
+			}
 			ctx, interrupt := context.WithCancelCause(t.Context())
 			defer interrupt(nil)
 			c.arrange(cluster, interrupt)
@@ -269,7 +272,7 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					New(env).Run(ctx, append([]string{"mooctl", "-c", "prod", "deploy", "--remove"}, c.args...))
+					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
 				}()
 				select {
 				case <-done:
@@ -297,7 +300,7 @@ func TestARemovalOnATerminalPrintsItsResultOnceItsLastStepHasEnded(t *testing.T)
 	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 	written := onTerminal(t, func(tty *os.File, so func() string) {
 		env.Stderr, env.Stdout = tty, tty
-		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove"})
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
 	})
 	const shown = "\x1b[?25h"
 	if result := strings.Index(written, "Removed web from prod"); result < 0 || result < strings.LastIndex(written, shown) {
@@ -329,7 +332,7 @@ func TestASecondInterruptOfARemovalGivesTheCursorBackBeforeMooctlExits(t *testin
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove"})
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
 		}()
 		<-waiting
 		for range 2 {
@@ -383,7 +386,7 @@ esac
 }
 
 func TestABuildOnATerminalLeavesAllOfItsOutputWhenItFailsAndNoneWhenItIsInterrupted(t *testing.T) {
-	const built = "cluster: prod\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"
+	const built = "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"
 	for name, c := range map[string]struct {
 		interrupt bool
 		want      string
@@ -407,7 +410,6 @@ func TestABuildOnATerminalLeavesAllOfItsOutputWhenItFailsAndNoneWhenItIsInterrup
 				go func() {
 					for range 300 {
 						if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
-							// The step is drawn with the build's lines before the interrupt.
 							time.Sleep(300 * time.Millisecond)
 							break
 						}

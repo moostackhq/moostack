@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -37,11 +40,11 @@ func TestLogsPrintsTheAppsLogsAsAskedFor(t *testing.T) {
 		call, stderr string
 	}{
 		{nil, "Logs web, tail 100, follow false", ""},
-		{[]string{"web"}, "Logs web, tail 100, follow false", ""},
+		{[]string{"prod"}, "Logs web, tail 100, follow false", ""},
 		{[]string{"--tail", "5"}, "Logs web, tail 5, follow false", ""},
 		{[]string{"--tail", "0"}, "Logs web, tail 0, follow false", ""},
-		{[]string{"--tail", "-1", "web"}, "Logs web, tail -1, follow false", ""},
-		{[]string{"-f", "web"}, "Logs web, tail 100, follow true", "Stopped: the pods followed have ended.\n"},
+		{[]string{"--tail", "-1", "prod"}, "Logs web, tail -1, follow false", ""},
+		{[]string{"-f", "prod"}, "Logs web, tail 100, follow true", "Stopped: the pods followed have ended.\n"},
 		{[]string{"--follow", "--tail", "1"}, "Logs web, tail 1, follow true", "Stopped: the pods followed have ended.\n"},
 	} {
 		before := len(c.orch.made(""))
@@ -62,46 +65,79 @@ func TestLogsPrintsTheAppsLogsAsAskedFor(t *testing.T) {
 	}
 }
 
+func TestLogsAreThoseOfTheClusterOfTheEnvironmentNamed(t *testing.T) {
+	c, home := logging(t)
+	os.WriteFile("deploy.staging.yaml", []byte("cluster: nowhere\n"), 0o644)
+	os.WriteFile("deploy.dev.yaml", nil, 0o644)
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, nil)
+		env.Stdout = &out
+		err := New(env).Run(t.Context(), append([]string{"mooctl", "logs"}, args...))
+		return out.String(), err
+	}
+	const lines = "[pod/web-1/web] a log line\n[pod/web-2/web] another\n"
+	for _, args := range [][]string{nil, {"prod"}, {"dev"}} {
+		if out, err := run(args...); err != nil || out != lines {
+			t.Errorf("logs %q: %v, printed %q", args, err, out)
+		}
+	}
+	if out, err := run("staging"); err == nil || !strings.Contains(err.Error(), "there is no cluster directory at") || !strings.Contains(err.Error(), "nowhere") || out != "" {
+		t.Errorf("logs staging: %v, printed %q, want it to look for staging's cluster", err, out)
+	}
+}
+
 func TestLogsRefusals(t *testing.T) {
 	c, home := logging(t)
-	charted := t.TempDir()
+	web, _ := os.Getwd()
+	other := t.TempDir()
+	writeApp(t, other, "name: other\n")
+	unnamed := t.TempDir()
+	writeApp(t, unnamed, "name: Web;rm\n")
+	var transcript strings.Builder
 	for _, tc := range []struct {
-		name string
-		args []string
-		want string
-		// calls is how many calls to the orchestrator the command makes.
+		name  string
+		in    string
+		args  []string
+		want  string
 		calls int
 	}{
-		{"an app that isn't there", []string{"other"}, "there is no app other on prod", 1},
-		{"a name that isn't an app's", []string{"Web;rm"}, `"Web;rm" may hold only lowercase letters, digits and hyphens`, 0},
-		{"two apps", []string{"web", "other"}, "mooctl logs takes 1 argument, not 2; see --help", 0},
-		{"a tail below -1", []string{"--tail", "-2"}, "--tail -2: it is a number of lines, or -1 for all", 0},
+		{"an app that isn't there", other, nil, "there is no app other on prod", 1},
+		{"an app that isn't there, with its environment", other, []string{"prod"}, "there is no app other on prod", 1},
+		{"an environment without a file", web, []string{"staging"}, "there is no deploy.staging.yaml here", 0},
+		{"the app's name", web, []string{"web"}, "there is no deploy.web.yaml here", 0},
+		{"a name that isn't an environment's", web, []string{"Web;rm"}, `environment: "Web;rm" may hold only lowercase letters, digits and hyphens`, 0},
+		{"an environment that is a path", web, []string{"../prod"}, `environment: "../prod" may hold only lowercase letters, digits and hyphens`, 0},
+		{"an app whose name isn't one", unnamed, nil, `deploy.yaml: name: "Web;rm" may hold only lowercase letters, digits and hyphens`, 0},
+		{"no app here", home, nil, "there is no deploy.yaml here; run mooctl logs in the app's directory", 0},
+		{"no app here, with an environment", home, []string{"prod"}, "there is no deploy.yaml here; run mooctl logs in the app's directory", 0},
+		{"an empty environment", web, []string{""}, "the environment named is empty", 0},
+		{"two environments", web, []string{"prod", "staging"}, "mooctl logs takes 1 argument, not 2; see --help", 0},
+		{"a tail below -1", web, []string{"--tail", "-2"}, "--tail -2: it is a number of lines, or -1 for all", 0},
 	} {
+		t.Chdir(tc.in)
 		before := len(c.orch.made(""))
 		stdout, _, err := logsOn(t.Context(), c, home, tc.args...)
 		if err == nil || err.Error() != tc.want {
 			t.Errorf("logs of %s: %v, want %q", tc.name, err, tc.want)
 		}
+		fmt.Fprintf(&transcript, "# %s\n$ mooctl logs %s\nError: %v\n", tc.name, typed(tc.args), err)
 		if calls := c.orch.made("")[before:]; stdout != "" || len(calls) != tc.calls {
 			t.Errorf("logs of %s printed %q and made the calls %q, want %d", tc.name, stdout, calls, tc.calls)
 		}
 	}
+	t.Chdir(web)
+	golden(t, "logs-refusals.golden", transcript.String())
 
-	// An app without replicas, followed or not.
 	delete(c.orch.Logged, "web")
-	for _, args := range [][]string{nil, {"-f", "web"}} {
+	for _, args := range [][]string{nil, {"-f", "prod"}} {
 		if stdout, stderr, err := logsOn(t.Context(), c, home, args...); err == nil || err.Error() != "web has no pods" || stdout != "" || stderr != "" {
 			t.Errorf("logs %q of an app without replicas: %v, printed %q and %q", args, err, stdout, stderr)
 		}
 	}
 
-	t.Chdir(charted)
-	if _, _, err := logsOn(t.Context(), c, home); err == nil || err.Error() != "which app? name it, or run mooctl logs in its directory" {
-		t.Errorf("logs with no app named: %v", err)
-	}
-
 	c.orch.Fail("Logs", errors.New("listing web's pods: the connection is lost"))
-	if _, stderr, err := logsOn(t.Context(), c, home, "-f", "web"); err == nil || err.Error() != "listing web's pods: the connection is lost" || stderr != "" {
+	if _, stderr, err := logsOn(t.Context(), c, home, "-f", "prod"); err == nil || err.Error() != "listing web's pods: the connection is lost" || stderr != "" {
 		t.Errorf("logs that fail: %v, printed %q on stderr", err, stderr)
 	}
 }

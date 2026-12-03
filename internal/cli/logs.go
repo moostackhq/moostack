@@ -16,8 +16,8 @@ import (
 func logsCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      "logs",
-		Usage:     "print the logs of an app's pods: the app in the current directory, or the one named",
-		ArgsUsage: "[app]",
+		Usage:     "print the logs of the pods of the app in the current directory; with an environment, on the cluster deploy.<environment>.yaml names",
+		ArgsUsage: "[environment]",
 		Flags: []cli.Flag{
 			&cli.BoolFlag{Name: "follow", Aliases: []string{"f"}, Usage: "keep printing new lines"},
 			&cli.IntFlag{Name: "tail", Value: 100, Usage: "lines of each container's log to start with; -1 for all"},
@@ -30,25 +30,19 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	if cmd.NArg() > 1 {
 		return wantArgs(cmd, 1)
 	}
-	app := cmd.Args().First()
-	if app == "" {
-		_, name, err := deployfile.ReadRef(".")
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("which app? name it, or run mooctl logs in its directory")
-		}
-		if err != nil {
-			return err
-		}
-		app = name
-	}
-	if err := deployfile.CheckName(app); err != nil {
+	environment, err := environmentOf(cmd)
+	if err != nil {
 		return err
+	}
+	cluster, app, err := deployfile.ReadRef(".", environment)
+	if err != nil {
+		return notHere(err, "logs", environment)
 	}
 	tail := cmd.Int("tail")
 	if tail < -1 {
 		return fmt.Errorf("--tail %d: it is a number of lines, or -1 for all", tail)
 	}
-	d, err := openCluster(env, cmd)
+	d, err := openClusterOf(env, cmd, cluster)
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,15 @@
+NAME:
+   mooctl logs - print the logs of the pods of the app in the current directory; with an environment, on the cluster deploy.<environment>.yaml names
+
+USAGE:
+   mooctl logs [options] [environment]
+
+OPTIONS:
+   --follow, -f  keep printing new lines
+   --tail int    lines of each container's log to start with; -1 for all (default: 100)
+   --help, -h    show help
+
+GLOBAL OPTIONS:
+   --cluster string, -c string  the cluster ref, name or prefix/name; without it, the cluster of the deploy.yaml in the current directory, or else the default cluster
+   --dir string, -C string      the cluster directory, instead of the one the cluster ref names [$MOOCTL_DIR]
+   --ssh-key string             the private key file to read the secret store with, instead of finding one in ~/.ssh

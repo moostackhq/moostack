@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -34,14 +35,12 @@ func removing(t *testing.T, c *fakeCluster, home string, args ...string) (stdout
 func TestDeployRemove(t *testing.T) {
 	c, home := deployingProd(t)
 	appIn(t, twoHosts)
-	app, _ := os.Getwd()
 	mustRun(t, c, home, "deploy")
 
-	t.Chdir(home)
 	before := len(c.orch.made(""))
-	stdout, stderr, err := removing(t, c, home, "web")
+	stdout, stderr, err := removing(t, c, home)
 	if err != nil {
-		t.Errorf("deploy --remove web: %v", err)
+		t.Errorf("deploy --remove: %v", err)
 	}
 	golden(t, "remove.stdout.golden", stdout)
 	golden(t, "remove.stderr.golden", stderr)
@@ -52,37 +51,74 @@ func TestDeployRemove(t *testing.T) {
 		t.Errorf("after the removal the app is there: %t, and the lock held: %t", found, c.locked)
 	}
 
-	t.Chdir(app)
 	mustRun(t, c, home, "deploy")
-	if stdout, _, err := removing(t, c, home); err != nil || stdout != "Removed web from prod\n" {
-		t.Errorf("deploy --remove in the app's directory: %v, printed %q", err, stdout)
+	if stdout, _, err := removing(t, c, home, "prod"); err != nil || stdout != "Removed web from prod\n" {
+		t.Errorf("deploy --remove prod: %v, printed %q", err, stdout)
 	}
 	if _, found := c.apps["web"]; found {
-		t.Error("web is still there after a removal from its directory")
+		t.Error("web is still there after a removal that names its environment")
+	}
+}
+
+func TestDeployRemoveRemovesFromTheClusterOfTheEnvironmentNamed(t *testing.T) {
+	c, home := deployingProd(t)
+	appIn(t, twoHosts)
+	os.WriteFile("deploy.staging.yaml", []byte("cluster: nowhere\n"), 0o644)
+	run := func(args ...string) (string, error) {
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		err := New(env).Run(t.Context(), append([]string{"mooctl"}, args...))
+		return out.String(), err
+	}
+	if out, err := run("deploy"); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	if out, err := run("deploy", "--remove", "staging"); err == nil || !strings.Contains(err.Error(), "there is no cluster directory at") || !strings.Contains(err.Error(), "nowhere") {
+		t.Errorf("deploy --remove staging: %v, want it to look for staging's cluster\n%s", err, out)
+	}
+	if _, found := c.apps["web"]; !found {
+		t.Fatal("a removal from staging removed the app from prod's cluster")
+	}
+	if out, err := run("deploy", "--remove"); err != nil || !strings.HasSuffix(out, "Removed web from prod\n") {
+		t.Errorf("deploy --remove: %v\n%s", err, out)
+	}
+	if _, found := c.apps["web"]; found {
+		t.Error("web is still there after its removal")
 	}
 }
 
 func TestDeployRemoveRefusesWhatIsNoAppBeforeItRemovesAnything(t *testing.T) {
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	web := manifestsApp(t, webDeployment)
+	t.Chdir(web)
 	mustRun(t, c, home, "deploy")
-	t.Chdir(home)
+	other := t.TempDir()
+	writeApp(t, other, "name: other\n")
+	var transcript strings.Builder
 	for _, tc := range []struct {
-		args []string
-		want string
-		// reached says the cluster is asked for its apps.
+		in      string
+		args    []string
+		want    string
 		reached bool
 	}{
-		{[]string{"other"}, "there is no app other on prod", true},
-		{nil, "which app? name it, or run mooctl deploy --remove in its directory", false},
-		{[]string{"Web;rm"}, `"Web;rm" may hold only lowercase letters, digits and hyphens`, false},
-		{[]string{"web", "other"}, "mooctl deploy takes 1 argument, not 2; see --help", false},
+		{other, nil, "there is no app other on prod", true},
+		{other, []string{"prod"}, "there is no app other on prod", true},
+		{web, []string{""}, "the environment named is empty", false},
+		{web, []string{"staging"}, "there is no deploy.staging.yaml here", false},
+		{web, []string{"web"}, "there is no deploy.web.yaml here", false},
+		{web, []string{"Web;rm"}, `environment: "Web;rm" may hold only lowercase letters, digits and hyphens`, false},
+		{web, []string{"../prod"}, `environment: "../prod" may hold only lowercase letters, digits and hyphens`, false},
+		{home, nil, "there is no deploy.yaml here; run mooctl deploy --remove in the app's directory", false},
+		{home, []string{"prod"}, "there is no deploy.yaml here; run mooctl deploy --remove in the app's directory", false},
+		{web, []string{"prod", "staging"}, "mooctl deploy takes 1 argument, not 2; see --help", false},
 	} {
+		t.Chdir(tc.in)
 		before := len(c.orch.made(""))
 		stdout, stderr, err := removing(t, c, home, tc.args...)
 		if err == nil || err.Error() != tc.want {
 			t.Errorf("deploy --remove %q: %v, want %q", tc.args, err, tc.want)
 		}
+		fmt.Fprintf(&transcript, "# in %s\n$ mooctl deploy --remove %s\n%sError: %v\n", map[string]string{other: "an app that isn't on the cluster", web: "an app on the cluster", home: "no app's directory"}[tc.in], typed(tc.args), stderr, err)
 		var want []string
 		said := ""
 		if tc.reached {
@@ -99,11 +135,13 @@ func TestDeployRemoveRefusesWhatIsNoAppBeforeItRemovesAnything(t *testing.T) {
 	if _, found := c.apps["web"]; !found || c.locked {
 		t.Errorf("after the refusals web is there: %t, and the lock held: %t", found, c.locked)
 	}
+	golden(t, "remove-refusals.golden", transcript.String())
 }
 
 func TestRemovingAnAppThatIsntThereAsksTheRegistryNothing(t *testing.T) {
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	web := manifestsApp(t, webDeployment)
+	t.Chdir(web)
 	mustRun(t, c, home, "deploy")
 	var requests atomic.Int32
 	images := ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0)))
@@ -113,15 +151,16 @@ func TestRemovingAnAppThatIsntThereAsksTheRegistryNothing(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	c.registry = server.Listener.Addr().String()
-	if _, _, err := removing(t, c, home, "other"); err == nil || err.Error() != "there is no app other on prod" {
-		t.Fatalf("deploy --remove other: %v", err)
+	inAppNamed(t, "other")
+	if _, _, err := removing(t, c, home, "prod"); err == nil || err.Error() != "there is no app other on prod" {
+		t.Fatalf("deploy --remove of other: %v", err)
 	}
 	if n := requests.Load(); n != 0 {
 		t.Errorf("the removal of an app that isn't there made %d requests to the registry", n)
 	}
-	// The registry is the one a removal asks.
-	if _, _, err := removing(t, c, home, "web"); err != nil || requests.Load() == 0 {
-		t.Errorf("deploy --remove web: %v, with %d requests to the registry", err, requests.Load())
+	t.Chdir(web)
+	if _, _, err := removing(t, c, home, "prod"); err != nil || requests.Load() == 0 {
+		t.Errorf("deploy --remove of web: %v, with %d requests to the registry", err, requests.Load())
 	}
 }
 
@@ -133,7 +172,7 @@ func TestARemovalWhoseLockIsLostWhileItLooksForTheAppRemovesNothing(t *testing.T
 		c.lock.Close()
 		time.Sleep(100 * time.Millisecond)
 	}
-	stdout, stderr, err := removing(t, c, home)
+	stdout, stderr, err := removing(t, c, home, "prod")
 	if err == nil || stdout != "" || stderr != "Connecting to prod...\n" {
 		t.Errorf("deploy --remove: %v, printed %q and %q, want a failure and the one step", err, stdout, stderr)
 	}
@@ -148,14 +187,14 @@ func TestARemoveThatCantReachTheRegistryRemovesNothing(t *testing.T) {
 	mustRun(t, c, home, "deploy")
 	registry := c.registry
 	c.registry = ""
-	if out, err := onFake(t, c, home, "deploy", "--remove", "web"); err == nil {
+	if out, err := onFake(t, c, home, "deploy", "--remove", "prod"); err == nil {
 		t.Fatalf("--remove passed without the registry:\n%s", out)
 	}
 	if _, found := c.apps["web"]; !found || len(c.orch.made("Remove")) != 0 {
 		t.Fatalf("web went though its images stayed, by the calls %q", c.orch.made("Remove"))
 	}
 	c.registry = registry
-	mustRun(t, c, home, "deploy", "--remove", "web")
+	mustRun(t, c, home, "deploy", "--remove", "prod")
 	if _, found := c.apps["web"]; found {
 		t.Error("the rerun left web")
 	}
@@ -166,7 +205,7 @@ func TestARemovalThatFailsOnTheClusterSaysWhyAndRunAgainFinishes(t *testing.T) {
 	t.Chdir(manifestsApp(t, webDeployment))
 	mustRun(t, c, home, "deploy")
 	c.orch.Fail("Remove", errors.New("removing web: it is still there"))
-	stdout, stderr, err := removing(t, c, home)
+	stdout, stderr, err := removing(t, c, home, "prod")
 	if err == nil || err.Error() != "removing web: it is still there" {
 		t.Errorf("deploy --remove: %v, want the orchestrator's error", err)
 	}
@@ -174,19 +213,18 @@ func TestARemovalThatFailsOnTheClusterSaysWhyAndRunAgainFinishes(t *testing.T) {
 		t.Errorf("the failed removal printed %q on stdout and %q on stderr, and holds the lock: %t", stdout, stderr, c.locked)
 	}
 	c.orch.Fail("Remove", nil)
-	if stdout, _, err := removing(t, c, home); err != nil || stdout != "Removed web from prod\n" {
+	if stdout, _, err := removing(t, c, home, "prod"); err != nil || stdout != "Removed web from prod\n" {
 		t.Errorf("deploy --remove again: %v, printed %q", err, stdout)
 	}
 
 	mustRun(t, c, home, "deploy")
 	c.orch.Fail("Apps", errors.New("the connection is lost"))
-	if _, stderr, err := removing(t, c, home); err == nil || err.Error() != "looking for web: the connection is lost" || stderr != "Connecting to prod...\n" {
+	if _, stderr, err := removing(t, c, home, "prod"); err == nil || err.Error() != "looking for web: the connection is lost" || stderr != "Connecting to prod...\n" {
 		t.Errorf("deploy --remove with the apps unread: %v, printed %q", err, stderr)
 	}
 	c.orch.Fail("Apps", nil)
-	// The app goes between the look for it and its removal.
 	c.orch.Fail("Remove", orchestrator.ErrNoApp)
-	if stdout, _, err := removing(t, c, home); err == nil || err.Error() != "there is no app web on prod" || stdout != "" {
+	if stdout, _, err := removing(t, c, home, "prod"); err == nil || err.Error() != "there is no app web on prod" || stdout != "" {
 		t.Errorf("deploy --remove of an app gone meanwhile: %v, printed %q", err, stdout)
 	}
 }
@@ -199,7 +237,7 @@ func TestARemovalWhoseLockIsLostEndsWithThatAsItsCause(t *testing.T) {
 		c.lock.Close()
 		time.Sleep(100 * time.Millisecond)
 	}
-	stdout, _, err := removing(t, c, home)
+	stdout, _, err := removing(t, c, home, "prod")
 	if err == nil || err.Error() != "the connection that holds the operation lock dropped" || stdout != "" {
 		t.Errorf("deploy --remove: %v, printed %q, want the lost lock and no result", err, stdout)
 	}
@@ -215,7 +253,7 @@ func TestARemovalInterruptedEndsWithItsCause(t *testing.T) {
 	ctx, interrupt := context.WithCancelCause(t.Context())
 	c.orch.onRemove = func() { interrupt(errors.New("interrupted")) }
 	var out bytes.Buffer
-	err := New(fakeEnvFor(c, home, &out)).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove"})
+	err := New(fakeEnvFor(c, home, &out)).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
 	if err == nil || err.Error() != "interrupted" || strings.Contains(out.String(), "Removed") {
 		t.Errorf("deploy --remove: %v, printed %q, want the interrupt and no result", err, out.String())
 	}
@@ -243,7 +281,7 @@ func TestARemovalCutWhileTheRegistryIsAskedEndsWithItsCauseAndRemovesNothing(t *
 			var out, errs bytes.Buffer
 			env := fakeEnvFor(c, home, nil)
 			env.Stdout, env.Stderr = &out, &errs
-			err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove"})
+			err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
 			if err == nil || err.Error() != name {
 				t.Errorf("deploy --remove: %v, want %q alone", err, name)
 			}
@@ -263,7 +301,7 @@ func TestARemovalInterruptedWhileTheReplicasStopSaysThroughAPipeWhatStillStopped
 	var out, errs bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr = &out, &errs
-	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove"})
+	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
 	if err == nil || err.Error() != "interrupted" || out.String() != "" {
 		t.Errorf("deploy --remove: %v, printed %q, want the interrupt and no result", err, out.String())
 	}

@@ -1,0 +1,36 @@
+# an app that isn't there
+$ mooctl logs 
+Error: there is no app other on prod
+# an app that isn't there, with its environment
+$ mooctl logs prod
+Error: there is no app other on prod
+# an environment without a file
+$ mooctl logs staging
+Error: there is no deploy.staging.yaml here
+# the app's name
+$ mooctl logs web
+Error: there is no deploy.web.yaml here
+# a name that isn't an environment's
+$ mooctl logs Web;rm
+Error: environment: "Web;rm" may hold only lowercase letters, digits and hyphens
+# an environment that is a path
+$ mooctl logs ../prod
+Error: environment: "../prod" may hold only lowercase letters, digits and hyphens
+# an app whose name isn't one
+$ mooctl logs 
+Error: deploy.yaml: name: "Web;rm" may hold only lowercase letters, digits and hyphens
+# no app here
+$ mooctl logs 
+Error: there is no deploy.yaml here; run mooctl logs in the app's directory
+# no app here, with an environment
+$ mooctl logs prod
+Error: there is no deploy.yaml here; run mooctl logs in the app's directory
+# an empty environment
+$ mooctl logs ''
+Error: the environment named is empty
+# two environments
+$ mooctl logs prod staging
+Error: mooctl logs takes 1 argument, not 2; see --help
+# a tail below -1
+$ mooctl logs --tail -2
+Error: --tail -2: it is a number of lines, or -1 for all
