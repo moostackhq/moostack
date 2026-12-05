@@ -28,11 +28,8 @@ func consoleCommand(env Env) *cli.Command {
 	}
 }
 
-// dialTimeout is how long one address gets to take a connection for the
-// console's login page.
 const dialTimeout = 3 * time.Second
 
-// consoleTimeout is how long the console's login page gets to answer.
 const consoleTimeout = 2 * time.Minute
 
 func console(ctx context.Context, env Env, cmd *cli.Command) error {
@@ -103,8 +100,6 @@ func console(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// consoleURL is the URL of the console's login page at address, one of
-// the control plane node's.
 func consoleURL(address netip.Addr) string {
 	host := address.String()
 	if address.Is6() {
@@ -113,18 +108,10 @@ func consoleURL(address netip.Addr) string {
 	return consoleURLAt(host)
 }
 
-// consoleURLAt is the URL of the console's login page at host.
 func consoleURLAt(host string) string {
 	return "https://" + host + "/console/login"
 }
 
-// ingressClient asks the cluster's ingress for pages through cp, the
-// connection to the control plane. Whatever host a URL names, it
-// connects to the first of addresses that takes the connection. If
-// named, it refuses a certificate that doesn't name the URL's host or
-// isn't in date; who signed the certificate it never checks. Each
-// address gets dialTimeout to take the connection, and a request 10
-// seconds beyond that. It follows no redirect.
 func ingressClient(cp remote, addresses []netip.Addr, named bool) *http.Client {
 	config := &tls.Config{InsecureSkipVerify: true}
 	if named {
@@ -159,10 +146,6 @@ func ingressClient(cp remote, addresses []netip.Addr, named bool) *http.Client {
 	}
 }
 
-// awaitLoginPage asks client for the console's login page at url, and
-// again every 2 seconds, until it answers, for consoleTimeout at most.
-// It calls waiting with each failure it waits after. If ctx ends, it
-// fails with ctx's cause.
 func awaitLoginPage(ctx context.Context, client *http.Client, url string, waiting func(error)) error {
 	waitCtx, cancel := context.WithTimeout(ctx, consoleTimeout)
 	defer cancel()
@@ -191,9 +174,6 @@ func awaitLoginPage(ctx context.Context, client *http.Client, url string, waitin
 	}
 }
 
-// loginPageAnswers asks for the console's login page at url, and fails
-// unless the answer is 200. The error of a request that fails is
-// without the request's method and URL.
 func loginPageAnswers(ctx context.Context, client *http.Client, url string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -214,7 +194,6 @@ func loginPageAnswers(ctx context.Context, client *http.Client, url string) erro
 	return nil
 }
 
-// openBrowser opens url in the browser of the operator's desktop.
 func openBrowser(url string) error {
 	opener := "xdg-open"
 	if runtime.GOOS == "darwin" {

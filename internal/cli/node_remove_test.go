@@ -20,8 +20,6 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// A node only the cluster has, whose host is still that node, is removed with
-// a warning that it registers again.
 func TestRemovingANodeOnlyTheClusterHasWarnsItMayComeBack(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -45,7 +43,6 @@ func TestTheLastNodeNeedsYesAfterTheDirectoryIsBroughtUpToItsRemote(t *testing.T
 	git(t, home, "init", "--bare", "--quiet", "--initial-branch=main", remote)
 	mustRun(t, c, home, "cluster", "remote", remote)
 
-	// A teammate removes node2 and pushes; this machine hasn't fetched.
 	elsewhere := filepath.Join(t.TempDir(), "prod")
 	git(t, home, "clone", "--quiet", remote, elsewhere)
 	if err := os.Remove(filepath.Join(elsewhere, "nodes", "node2.yml")); err != nil {
@@ -64,7 +61,6 @@ func TestTheLastNodeNeedsYesAfterTheDirectoryIsBroughtUpToItsRemote(t *testing.T
 	}
 }
 
-// probeConn is a fakeConn whose answers hook can replace.
 type probeConn struct {
 	*fakeConn
 	hook func(cmd string) (sshclient.Result, error, bool)
@@ -77,8 +73,6 @@ func (p probeConn) Run(ctx context.Context, cmd string, stdin io.Reader) (sshcli
 	return p.fakeConn.Run(ctx, cmd, stdin)
 }
 
-// onProbe runs mooctl like onFake, in ctx, with each connection's
-// answers passed through hook first.
 func onProbe(t *testing.T, ctx context.Context, c *fakeCluster, home string, hook func(target, cmd string) (sshclient.Result, error, bool), args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
@@ -94,12 +88,10 @@ func onProbe(t *testing.T, ctx context.Context, c *fakeCluster, home string, hoo
 	return out.String(), err
 }
 
-// A control plane that was uninstalled but whose SSH answers is removed.
 func TestAControlPlaneWhoseUninstallWasCutOffCanBeRemoved(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	h1 := c.hosts["root@h1"]
-	// What the cut-off uninstall left: no node, no applied commit.
 	h1.k3s, h1.server = false, false
 	delete(h1.files, AppliedCommitFile)
 	c.nodes = map[string]fakeClusterNode{}
@@ -112,7 +104,6 @@ func TestAControlPlaneWhoseUninstallWasCutOffCanBeRemoved(t *testing.T) {
 	}
 }
 
-// The cluster's nodes can't be read, and the node isn't its last.
 func TestARemovalThatCantReadTheClustersNodesRemovesNothing(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -127,7 +118,6 @@ func TestARemovalThatCantReadTheClustersNodesRemovesNothing(t *testing.T) {
 	}
 }
 
-// The control plane's first connection fails and its next one doesn't.
 func TestAnUnreachableRemovalOfAControlPlaneThatAnswersAfterAllLeavesNothingOnIt(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -148,8 +138,6 @@ func TestAnUnreachableRemovalOfAControlPlaneThatAnswersAfterAllLeavesNothingOnIt
 	}
 }
 
-// Ctrl-C during the uninstall of node-remove --unreachable leaves the
-// node in the cluster directory.
 func TestAnInterruptedUnreachableRemovalCommitsNothing(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -175,7 +163,6 @@ func TestAnUnreachableRemovalDecidesOnTheDirectoryFromItsRemote(t *testing.T) {
 	git(t, home, "init", "--bare", "--quiet", "--initial-branch=main", remote)
 	mustRun(t, c, home, "cluster", "remote", remote)
 
-	// A teammate's node-add of node2, pushed.
 	elsewhere := filepath.Join(t.TempDir(), "prod")
 	git(t, home, "clone", "--quiet", remote, elsewhere)
 	node1, _ := os.ReadFile(filepath.Join(elsewhere, "nodes", "node1.yml"))
@@ -195,7 +182,6 @@ func TestAnUnreachableRemovalDecidesOnTheDirectoryFromItsRemote(t *testing.T) {
 	}
 }
 
-// The control plane is refused while the cluster has another node.
 func TestTheControlPlaneGoesAfterNodesOnlyTheClusterHas(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -233,7 +219,6 @@ func TestAFailedUninstallKeepsTheNodeAndTheRemovalFinishesWhenRunAgain(t *testin
 	}
 }
 
-// The control plane's uninstall fails at the orchestrator's part.
 func TestAControlPlaneWhoseUninstallFailsIsKeptWithItsRegistryRemoved(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -321,7 +306,6 @@ func TestTheControlPlanesOwnUninstallParsesAndDoesntWaitForItself(t *testing.T) 
 	}
 }
 
-// writeUnder writes the file at path under root.
 func writeUnder(t *testing.T, root, path, content string, mode os.FileMode) {
 	t.Helper()
 	path = filepath.Join(root, path)
@@ -333,9 +317,6 @@ func writeUnder(t *testing.T, root, path, content string, mode os.FileMode) {
 	}
 }
 
-// The script runs with its paths under a directory of the test's, and a
-// systemctl and a pgrep that log their calls. pgrep finds a download
-// running the first downloading times it is asked.
 func TestTheControlPlanesOwnUninstallRemovesTheRegistryAndTheAppliedCommitAndNothingElse(t *testing.T) {
 	zots := []string{"/etc/moostack/zot.json", "/etc/systemd/system/moostack-zot.service", "/usr/local/bin/zot", "/usr/local/bin/zot.download", "/var/lib/zot/blob", "/var/lib/private/zot/blob"}
 	for name, c := range map[string]struct {
@@ -463,8 +444,6 @@ func TestARemovalInterruptedWhileTheContainersMoveSaysThroughAPipeWhatStillStopp
 func TestANodeRemovalCutWhileItConnectsEndsWithTheCauseAloneAndKeepsTheNode(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args []string
-		// at is the host whose connection is cut, and down says the
-		// control plane can't be reached.
 		at   string
 		down bool
 		said string
@@ -481,7 +460,6 @@ func TestANodeRemovalCutWhileItConnectsEndsWithTheCauseAloneAndKeepsTheNode(t *t
 			"the connection that holds the operation lock dropped": func(c *fakeCluster, _ context.CancelCauseFunc) { c.lock.Close() },
 		} {
 			if cause != "interrupted" && (tc.at == "root@h1" || tc.down) {
-				// No lock is held yet, or none is taken.
 				continue
 			}
 			t.Run(name+", "+cause, func(t *testing.T) {
@@ -500,7 +478,6 @@ func TestANodeRemovalCutWhileItConnectsEndsWithTheCauseAloneAndKeepsTheNode(t *t
 				env.Stderr = &stderr
 				dials := 0
 				env.Connect = func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
-					// The last node's control plane is dialed twice: the cut is at the second.
 					if target == tc.at {
 						if dials++; last && dials == 1 {
 							return nil, nil, fmt.Errorf("connecting to %s: no route to host", target)

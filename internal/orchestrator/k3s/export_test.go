@@ -11,15 +11,11 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-// Objects is objectsOf: the app's namespace and HelmChart, and the
-// objects of its namespace.
 func Objects(app model.App) (cluster, own string, err error) {
 	o, err := objectsOf(app)
 	return o.cluster, o.own, err
 }
 
-// RollingOut is deploymentRollingOut, statefulSetRollingOut or
-// daemonSetRollingOut of workload.
 func RollingOut(workload any) (string, error) {
 	switch w := workload.(type) {
 	case appsv1.Deployment:
@@ -34,7 +30,10 @@ func RollingOut(workload any) (string, error) {
 
 func EventTime(e corev1.Event) time.Time { return eventTime(e) }
 
-// NodeFiles is nodeFiles: each file's content, by its path.
+func RecordOf(app string) string { return recordOf(app) }
+
+func SecretOf(app string) string { return secretOf(app) }
+
 func NodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) map[string]string {
 	files := map[string]string{}
 	for _, f := range nodeFiles(n, c, controlPlane, token) {
@@ -43,9 +42,6 @@ func NodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) m
 	return files
 }
 
-// Scripts are the scripts the backend runs on a host of a cluster of
-// k3s version, whose control plane is at controlPlane, by what each is
-// for.
 func Scripts(version string, controlPlane netip.Addr) (map[string]string, error) {
 	scripts := map[string]string{
 		"facts":                   factsScript,
@@ -75,9 +71,8 @@ func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) str
 
 func ConsoleHostObjects(host string) string { return consoleHostObjects(host) }
 
-// DefaultHostIngress is the document of defaultHostIngress.
-func DefaultHostIngress(app, container string, port int, host string) string {
+func DefaultHostIngress(namespace, app, container string, port int, host string) string {
 	var doc strings.Builder
-	writeDoc(&doc, defaultHostIngress(app, container, port, host))
+	writeDoc(&doc, defaultHostIngress(namespace, app, container, port, host))
 	return doc.String()
 }

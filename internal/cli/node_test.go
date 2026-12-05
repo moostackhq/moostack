@@ -31,8 +31,6 @@ import (
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
-// onFake runs mooctl with args on the cluster prod of home, whose hosts
-// are c's.
 func onFake(t testing.TB, c *fakeCluster, home string, args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
@@ -41,8 +39,6 @@ func onFake(t testing.TB, c *fakeCluster, home string, args ...string) (string, 
 	return out.String(), err
 }
 
-// fakeProd is an initialised cluster prod with the hosts h1, h2 and h3
-// on 10.0.0.0/24.
 func fakeProd(t testing.TB) (*fakeCluster, string) {
 	t.Helper()
 	home := newHome(t)
@@ -269,7 +265,6 @@ func TestNodeRemove(t *testing.T) {
 		t.Error("the cluster still has node2")
 	}
 
-	// A node whose host is gone goes with --unreachable only.
 	c.hosts["root@h3"].unreachable = true
 	if out, err := onFake(t, c, home, "cluster", "node-remove", "node3"); err == nil {
 		t.Errorf("an unreachable node went without --unreachable:\n%s", out)
@@ -282,7 +277,6 @@ func TestNodeRemove(t *testing.T) {
 		t.Errorf("output:\n%s\nwant:\n%s\nremoved with %+v", out, want, c.orch.removals["node3"])
 	}
 
-	// The last node goes with --yes only.
 	if out, err := onFake(t, c, home, "cluster", "node-remove", "node1"); err == nil {
 		t.Errorf("the last node went without --yes:\n%s", out)
 	}
@@ -386,7 +380,6 @@ func TestNodeRemoveFinishesAPartialRemoval(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	// A run cut off after the cluster deleted the node.
 	delete(c.nodes, "node2")
 	out := mustRun(t, c, home, "cluster", "node-remove", "node2")
 	if want := "Removing node2 from prod\nConnecting to prod...\nUninstalling...\nRemoved node2 from prod\n"; out != want {
@@ -468,9 +461,6 @@ func TestNodeAddMakesThePublicAddressTheNodesExternalOne(t *testing.T) {
 	}
 }
 
-// consoleImage is the tags of the console's images in the cluster's
-// registry, and the digest of the image for linux and arch among those
-// of the first tag.
 func consoleImage(t *testing.T, c *fakeCluster, arch string) (tags []string, digest string) {
 	t.Helper()
 	repo, err := name.NewRepository(c.registry+"/"+consoleRepository, name.Insecure)
@@ -571,7 +561,6 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 			if !c.set {
 				fake.release = ""
 			}
-			// Requests to GitHub are answered by the fake release.
 			var asked []string
 			transport := http.DefaultTransport
 			http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -694,12 +683,10 @@ func TestTheFirstNodeOfAnotherArchitectureWarnsOnlyIfTheClusterHasApps(t *testin
 		if strings.Contains(out, warning) != apps || len(c.orch.made("Apps")) != 1 {
 			t.Errorf("with apps %t, after %d reads of the apps, node-add printed:\n%s", apps, len(c.orch.made("Apps")), out)
 		}
-		// The second arm64 node is no news.
 		if out := mustRun(t, c, home, "cluster", "node-add", "root@h3"); strings.Contains(out, "Warning") || len(c.orch.made("Apps")) != 1 {
 			t.Errorf("with apps %t, after %d reads of the apps, the second arm64 node printed:\n%s", apps, len(c.orch.made("Apps")), out)
 		}
 	}
-	// Apps that can't be read are no warning and no failure.
 	c, home := fakeProd(t)
 	c.hosts["root@h2"].arch = "aarch64"
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -712,9 +699,8 @@ func TestTheFirstNodeOfAnotherArchitectureWarnsOnlyIfTheClusterHasApps(t *testin
 
 func TestAControlPlaneWhoseAddFailsAtAnyStepLeavesNothingOnTheHost(t *testing.T) {
 	for step, tc := range map[string]struct {
-		fail func(c *fakeCluster)
-		want string
-		// uninstalls says the command has the orchestrator uninstall.
+		fail       func(c *fakeCluster)
+		want       string
 		uninstalls bool
 	}{
 		"the orchestrator's install":         {func(c *fakeCluster) { c.hosts["root@h1"].failInstall = true }, "installing k3s: exit 1: install failed", false},
@@ -786,7 +772,6 @@ func TestTheRegistrysInstallStartsOnceTheOrchestratorStartsTheControlPlane(t *te
 	}
 }
 
-// streams runs mooctl with args on prod and returns each stream.
 func streams(t *testing.T, c *fakeCluster, home string, ctx context.Context, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
@@ -889,9 +874,6 @@ func TestARegistryInstallThatFailsEndsTheOrchestratorsAddAtOnce(t *testing.T) {
 	}
 }
 
-// transcript runs each of the commands on c and returns them with what
-// each printed and how it failed. A command that starts with a + is run
-// with an operator who types the cluster's name.
 func transcript(t *testing.T, c *fakeCluster, home string, commands ...string) string {
 	t.Helper()
 	var b strings.Builder
@@ -977,12 +959,6 @@ func TestClusterRemovePrintsWhatItPrinted(t *testing.T) {
 	golden(t, "cluster-remove.golden", got)
 }
 
-// Sequences of node-add and node-remove, some failing at a step of the
-// orchestrator's, run against a model of the cluster: the names of its
-// nodes, in the order they joined, with the host of each. After every
-// command the cluster directory, the cluster and the hosts hold the
-// model's nodes and nothing else, the control plane is the first that
-// joined, and the lock is free.
 func TestSequencesOfNodeCommandsMatchAModel(t *testing.T) {
 	for seed := range uint64(25) {
 		rng := rand.New(rand.NewPCG(seed, 7))
@@ -1075,8 +1051,6 @@ func TestSequencesOfNodeCommandsMatchAModel(t *testing.T) {
 				if err == nil {
 					model = slices.Delete(model, at, at+1)
 				} else if at > 0 && fault == orchestrator.Deleting {
-					// The host is uninstalled from and the node is kept: the
-					// removal run again finishes it.
 					c.orch.failRemovalAt = nil
 					if out, err := onFake(t, c, home, "cluster", "node-remove", name); err != nil {
 						t.Fatalf("seed %d: the removal run again: %v\n%s\n%s", seed, err, strings.Join(history, "\n"), out)
@@ -1205,8 +1179,6 @@ func TestAnInterruptInTheSecondAfterTheNodeIsReadyStartsNoStepOfTheRegistrysInst
 	}
 }
 
-// failsOnceStarted is an orchestrator whose AddNode fails once it told
-// Starting, and tells no Uninstalling.
 type failsOnceStarted struct {
 	orchestrator.Orchestrator
 }

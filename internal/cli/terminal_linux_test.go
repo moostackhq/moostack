@@ -31,9 +31,6 @@ import (
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
-// onTerminal runs run with a terminal of 80 columns and 24 rows as its
-// standard error, and returns what was written to it. so gives run what
-// was written so far.
 func onTerminal(t *testing.T, run func(stderr *os.File, so func() string)) string {
 	t.Helper()
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
@@ -84,8 +81,6 @@ func onTerminal(t *testing.T, run func(stderr *os.File, so func() string)) strin
 	return written.String()
 }
 
-// screenOf is the rows of a terminal of 80 columns and 24 rows after
-// written, down to the last one written on.
 func screenOf(written string) string {
 	v := vt100.NewVT100(24, 80)
 	v.Write([]byte(written))
@@ -358,9 +353,6 @@ func TestASecondInterruptOfARemovalGivesTheCursorBackBeforeMooctlExits(t *testin
 	}
 }
 
-// failingDocker is a docker command whose build prints seven lines and
-// then fails, or, with a file called hang in dir, makes one called
-// started there and goes on until it is stopped.
 func failingDocker(t *testing.T) (path, dir string) {
 	t.Helper()
 	dir = t.TempDir()
@@ -434,7 +426,6 @@ func TestABuildOnATerminalLeavesAllOfItsOutputWhenItFailsAndNoneWhenItIsInterrup
 	}
 }
 
-// writtenTo is a standard output that runs on at its first write.
 type writtenTo struct {
 	bytes.Buffer
 	on      func()
@@ -478,8 +469,6 @@ func TestADeployOnATerminalPrintsItsResultOnceTheStepOfTheCertificatesHasEnded(t
 			env.Stdout = stdout
 			onTerminal(t, func(stderr *os.File, so func() string) {
 				env.Stderr = stderr
-				// The terminal gets the step's end within two seconds
-				// of it.
 				stdout.on = func() {
 					for until := time.Now().Add(2 * time.Second); !ended && time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
 						w := so()
@@ -507,7 +496,6 @@ func TestADeployOnATerminalPrintsItsResultOnceTheStepOfTheCertificatesHasEnded(t
 	}
 }
 
-// A second signal ends mooctl while its first is still being acted on.
 func TestASecondInterruptGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
 	cluster, home := deployingProd(t)
 	appIn(t, twoHosts)
@@ -554,7 +542,6 @@ func TestASecondInterruptGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
 	}
 }
 
-// lockedBuffer is a buffer written to from several goroutines.
 type lockedBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -582,7 +569,6 @@ func TestWhatABackendTellsIsShownAsStepsWithTheirStateAndEachItemByItsOutcome(t 
 		return "Waiting for shop"
 	})
 	const cluster, ready = orchestrator.WaitingForCluster, orchestrator.WaitingForReady
-	// An item told before any step is shown nowhere.
 	tell(orchestrator.Progress{Step: cluster, Item: "early", State: "installing"})
 	tell(orchestrator.Progress{Step: cluster})
 	tell(orchestrator.Progress{Step: cluster, Item: "web", State: "ready", Outcome: orchestrator.Done})
@@ -630,16 +616,11 @@ func TestItemsToldOnAStepFromManyGoroutinesAreEachOneItem(t *testing.T) {
 	}
 }
 
-// megabytes serves a release whose console for amd64 is 2 MB that are
-// no image, and says the download's size if sized.
 func megabytes(t *testing.T, sized bool) string {
 	t.Helper()
 	return releaseOf(t, bytes.Repeat([]byte("no image "), 2<<20/9+1)[:2<<20], sized, false)
 }
 
-// releaseOf serves a release whose console for amd64 is content. It
-// says the download's size if sized, and if stalls it sends the first
-// megabyte and no more until the request ends.
 func releaseOf(t *testing.T, content []byte, sized, stalls bool) string {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -672,12 +653,8 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 		cluster = "✓ Downloading the console\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n"
 	)
 	for name, c := range map[string]struct {
-		// joins says the cluster has its control plane, and the node
-		// added is its second.
-		joins   bool
-		arrange func(t *testing.T, c *fakeCluster)
-		// interrupts interrupts the command once the terminal shows the
-		// text, or calls then, if set, in place of the interrupt.
+		joins      bool
+		arrange    func(t *testing.T, c *fakeCluster)
 		interrupts string
 		then       func(c *fakeCluster)
 		want       string
@@ -955,8 +932,6 @@ func TestASecondInterruptOfANodeAddGivesTheCursorBackBeforeMooctlExits(t *testin
 	}
 }
 
-// tellsFromMany is an orchestrator whose AddNode tells the states of
-// Installing from many goroutines while it tells the next step.
 type tellsFromMany struct {
 	orchestrator.Orchestrator
 }
@@ -986,8 +961,6 @@ func TestWhatAnOrchestratorTellsOfAnAddFromManyGoroutinesIsReportedOneAtATime(t 
 	}
 }
 
-// cursorBack fails the test unless the cursor was shown last in
-// written, with no escape sequence after but those of a warning.
 func cursorBack(t *testing.T, written string) {
 	t.Helper()
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
@@ -999,8 +972,6 @@ func cursorBack(t *testing.T, written string) {
 	}
 }
 
-// ends runs mooctl with args in ctx, and fails the test if it hasn't
-// ended after 30 seconds.
 func ends(t *testing.T, ctx context.Context, env Env, args ...string) {
 	t.Helper()
 	done := make(chan struct{})
@@ -1022,10 +993,8 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 		controlPlane = "Removing node1 from prod\n✓ Connecting to prod\n"
 	)
 	for name, c := range map[string]struct {
-		// alone says the cluster has its control plane and no other node.
 		alone   bool
 		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
-		// connect, if set, is the host an interrupt cuts the connection to.
 		connect string
 		args    []string
 		want    string
@@ -1256,8 +1225,6 @@ func TestASecondInterruptOfANodeRemovalGivesTheCursorBackBeforeMooctlExits(t *te
 	}
 }
 
-// echoing is the terminal at tty with an operator who types line at
-// the prompt, once asked has run, if set.
 type echoing struct {
 	tty   *os.File
 	line  string
@@ -1284,13 +1251,10 @@ func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEverySt
 		asks      = "This can't be undone. Type the cluster's name to remove it: "
 	)
 	for name, c := range map[string]struct {
-		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
-		// connect, if set, is how the command connects to a host.
-		connect func(c *fakeCluster, interrupt context.CancelCauseFunc) func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error)
-		args    []string
-		types   string
-		// starts and ends are what the terminal shows first and last,
-		// and asked says the operator was asked for the name.
+		arrange      func(c *fakeCluster, interrupt context.CancelCauseFunc)
+		connect      func(c *fakeCluster, interrupt context.CancelCauseFunc) func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error)
+		args         []string
+		types        string
 		starts, ends string
 		asked        bool
 	}{
@@ -1380,7 +1344,6 @@ func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEverySt
 				env.Stderr = tty
 				env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
 					e := &echoing{tty: tty, line: c.types, asked: func() {
-						// The terminal has what was written before the question.
 						time.Sleep(200 * time.Millisecond)
 						asked = append(asked, so())
 					}}
@@ -1480,8 +1443,6 @@ func TestRemovingAClusterOnATerminalPrintsItsResultOnceItsLastStepHasEndedAndThe
 	}
 }
 
-// shows calls do once so, what a terminal was written so far, holds
-// text.
 func shows(so func() string, text string, do func()) {
 	go func() {
 		for range 200 {
@@ -1505,11 +1466,8 @@ func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayO
 	)
 	broken := errors.New("the control plane's disk is full")
 	for name, c := range map[string]struct {
-		// set says the cluster has the domain c1.example.com.
-		set     bool
-		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
-		// unanswered, if set, has the console never answer, and runs once
-		// the wait for it shows its state.
+		set        bool
+		arrange    func(c *fakeCluster, interrupt context.CancelCauseFunc)
 		unanswered func(c *fakeCluster, interrupt context.CancelCauseFunc)
 		args       []string
 		want       string
@@ -1657,8 +1615,6 @@ func TestAClustersDomainOnATerminalIsPrintedOnceItsLastStepHasEnded(t *testing.T
 	}
 }
 
-// twice interrupts mooctl twice once waiting is closed, and returns
-// what the terminal was written, by so, as mooctl exits by exited.
 func twice(t *testing.T, waiting <-chan struct{}, exited <-chan struct{}, so func() string) string {
 	t.Helper()
 	<-waiting
@@ -1709,9 +1665,7 @@ func TestASecondInterruptOfAClustersDomainGivesTheCursorBackBeforeMooctlExits(t 
 
 func TestConsoleOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
 	for name, c := range map[string]struct {
-		arrange func(c *fakeCluster)
-		// unanswered says the console never answers, and the command is
-		// interrupted once the wait for it shows its state.
+		arrange    func(c *fakeCluster)
 		unanswered bool
 		want       string
 	}{
@@ -1763,12 +1717,8 @@ func TestConsoleOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 	}
 }
 
-// cutState matches the end of the line of a wait for the console at
-// its name that failed, with the time it took if it shows one.
 var cutState = regexp.MustCompile(`to answer(  [0-9]+s)?  it a[a-z]*…`)
 
-// stepTime matches the time a step took, under a minute, as a terminal
-// shows it.
 var stepTime = regexp.MustCompile(`  [0-9]+s`)
 
 func TestConsoleOnATerminalPrintsTheURLAndTheTokenOnceItsLastStepHasEnded(t *testing.T) {
@@ -1890,7 +1840,6 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 		"a removal": {[]string{"--remove", "--yes"}, "Removing the domain c1.example.com from prod\n✗ Connecting to prod\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			// Each run starts from a directory that lacks the remote's commit.
 			d := prodDir(t, home)
 			git(t, d.Path, "reset", "--quiet", "--hard", "HEAD")
 			env := fakeEnvFor(c, home, &bytes.Buffer{})
@@ -1906,7 +1855,6 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, tc.want)
 			}
 			cursorBack(t, written)
-			// The directory is back at the commit before the remote's.
 			git(t, d.Path, "reset", "--quiet", "--hard", "HEAD~1")
 		})
 	}

@@ -10,13 +10,14 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/deployfile"
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 func logsCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      "logs",
-		Usage:     "print the logs of the pods of the app in the current directory; with an environment, on the cluster deploy.<environment>.yaml names",
+		Usage:     "print the logs of the pods of the app in the current directory, as its deploy.yaml names it; with an environment, deploy.<environment>.yaml is merged onto it first",
 		ArgsUsage: "[environment]",
 		Flags: []cli.Flag{
 			&cli.BoolFlag{Name: "follow", Aliases: []string{"f"}, Usage: "keep printing new lines"},
@@ -34,15 +35,16 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	cluster, app, err := deployfile.ReadRef(".", environment)
+	ref, err := deployfile.ReadRef(".", environment)
 	if err != nil {
 		return notHere(err, "logs", environment)
 	}
+	app := ref.Name
 	tail := cmd.Int("tail")
 	if tail < -1 {
 		return fmt.Errorf("--tail %d: it is a number of lines, or -1 for all", tail)
 	}
-	d, err := openClusterOf(env, cmd, cluster)
+	d, err := openClusterOf(env, cmd, ref.Cluster)
 	if err != nil {
 		return err
 	}
@@ -60,7 +62,7 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer c.Close()
-	err = orchestratorThrough(env, c).Logs(ctx, app, orchestrator.LogOptions{Tail: tail, Follow: cmd.Bool("follow")}, env.Stdout)
+	err = orchestratorThrough(env, c).Logs(ctx, model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}, orchestrator.LogOptions{Tail: tail, Follow: cmd.Bool("follow")}, env.Stdout)
 	switch {
 	case ctx.Err() != nil:
 		return nil

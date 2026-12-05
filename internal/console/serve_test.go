@@ -18,9 +18,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-// memListener is a listener whose connections are made in memory. The
-// accepts whose number is in fail fail, and it records when each accept
-// was called.
 type memListener struct {
 	conns  chan net.Conn
 	closed chan struct{}
@@ -79,9 +76,6 @@ func (l *memListener) isClosed() bool {
 	}
 }
 
-// serveInMemory serves c on listeners in memory and returns them, with
-// a function that stops c without waiting and the channel that gets
-// what Serve returns.
 func serveInMemory(c *console.Console) (web, tokenSocket *memListener, stop func(), done chan error) {
 	web, tokenSocket = newMemListener(), newMemListener()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -90,15 +84,12 @@ func serveInMemory(c *console.Console) (web, tokenSocket *memListener, stop func
 	return web, tokenSocket, cancel, done
 }
 
-// untilClosed returns how long from now the other end takes to close
-// conn.
 func untilClosed(conn net.Conn) time.Duration {
 	start := time.Now()
 	io.Copy(io.Discard, conn)
 	return time.Since(start)
 }
 
-// gated is a cluster that answers once release is closed.
 type gated struct {
 	orchestrator.Orchestrator
 	release chan struct{}

@@ -6,7 +6,6 @@ import (
 	"time"
 )
 
-// maxLoginBytes is how long the body of a login may be.
 const maxLoginBytes = 4 << 10
 
 type loginPage struct {
@@ -17,7 +16,6 @@ func (c *Console) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	render(w, http.StatusOK, "login.html", loginPage{})
 }
 
-// handleLogin starts a session for the login token in the form.
 func (c *Console) handleLogin(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBytes)
 	if err := r.ParseForm(); err != nil {
@@ -36,8 +34,6 @@ func (c *Console) handleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/console/", http.StatusSeeOther)
 }
 
-// handleLogout ends the sessions of the request's cookies and removes
-// the cookie.
 func (c *Console) handleLogout(w http.ResponseWriter, r *http.Request) {
 	cookies := r.CookiesNamed(sessionCookie)
 	for _, cookie := range cookies {

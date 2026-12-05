@@ -1,33 +1,37 @@
-// Package model holds the types every port speaks.
 package model
 
 import (
+	"cmp"
 	"net/netip"
 	"time"
 )
 
-// App is an app to run: its containers, or its own manifests or chart.
-type App struct {
-	Name       string
-	Containers []Container
-	// Manifests and Chart are directories.
-	Manifests string
-	Chart     string
-	// Images are the images built for the manifests or the chart, by
-	// the name each is built under.
-	Images map[string]string
-	// Secrets are the app's secrets' values, by name.
-	Secrets map[string]string
-	// Domain is the cluster domain, empty on a cluster without one.
-	Domain string
+type AppRef struct {
+	Project, Environment, Name string
 }
 
-// DefaultHostLabel is the first label of the default host of the
-// container called container of the app called app.
+func (r AppRef) String() string { return r.Project + "/" + r.Environment + "/" + r.Name }
+
+func (r AppRef) Compare(other AppRef) int {
+	return cmp.Or(cmp.Compare(r.Project, other.Project), cmp.Compare(r.Environment, other.Environment), cmp.Compare(r.Name, other.Name))
+}
+
+type App struct {
+	Project     string
+	Environment string
+	Name        string
+	Containers  []Container
+	Manifests   string
+	Chart       string
+	Images      map[string]string
+	Secrets     map[string]string
+	Domain      string
+}
+
+func (a App) Ref() AppRef { return AppRef{a.Project, a.Environment, a.Name} }
+
 func DefaultHostLabel(app, container string) string { return app + "-" + container }
 
-// Hosts are the hosts a's container c is served at: its own, then its
-// default host.
 func (a App) Hosts(c Container) []string {
 	var hosts []string
 	for _, host := range []string{c.Host, a.DefaultHost(c)} {
@@ -38,8 +42,6 @@ func (a App) Hosts(c Container) []string {
 	return hosts
 }
 
-// DefaultHost is the default host of a's container c: its label under
-// a's Domain. It is empty if c asks for none or a has no Domain.
 func (a App) DefaultHost(c Container) string {
 	if !c.DefaultHost || a.Domain == "" {
 		return ""
@@ -48,93 +50,72 @@ func (a App) DefaultHost(c Container) string {
 }
 
 type Container struct {
-	Name string
-	// Image is the image as nodes pull it.
-	Image   string
-	Command []string
-	Port    int
-	Host    string
-	// DefaultHost says the container asks for a default host.
+	Name        string
+	Image       string
+	Command     []string
+	Port        int
+	Host        string
 	DefaultHost bool
 	Replicas    int
-	// Env are the container's environment values, by variable.
-	Env map[string]Value
-	// Volumes are the directories of the container that outlive its
-	// replicas.
-	Volumes []Volume
-	// PreStart runs before each replica starts, with the container's
-	// image, Env and Volumes; nil if nothing does.
-	PreStart *Command
-	// Cron are the commands that run on a schedule, each with the
-	// container's image, Env and Volumes.
-	Cron []Cron
-	// Healthcheck is what must answer before a replica takes requests;
-	// nil if its Port accepting a connection is enough.
+	Env         map[string]Value
+	Volumes     []Volume
+	PreStart    *Command
+	Cron        []Cron
 	Healthcheck *Healthcheck
-	// Rolling says a container with Volumes is replaced as one without
-	// is: its new replica starts before the old one stops.
-	Rolling bool
-	// StopDelay is the seconds a replica waits before it is stopped.
-	StopDelay int
+	Rolling     bool
+	StopDelay   int
 }
 
-// Volume is a directory, at Path in its container, that outlives the
-// container's replicas.
 type Volume struct {
 	Name, Path string
 }
 
-// Command is a command to run, as User if one is given.
 type Command struct {
 	Command []string
 	User    *User
 }
 
-// User is a user's ID, and a group's if one is given.
 type User struct {
 	ID    int64
 	Group *int64
 }
 
-// Cron is a command that runs on Schedule, a crontab expression of five
-// fields, and not while its last run is going.
 type Cron struct {
 	Name     string
 	Schedule string
 	Command
 }
 
-// Healthcheck is a check of a replica: a GET of Path on its container's
-// Port, or Command run in it. One is set.
 type Healthcheck struct {
 	Path    string
 	Command []string
 }
 
-// Value is an environment value: Value, or the one of the app's
-// Secrets called Secret.
 type Value struct {
 	Value  string
 	Secret string
 }
 
-// AppState is an app as the cluster runs it.
 type AppState struct {
+	Project     string
+	Environment string
 	Name        string
 	Ready, Want int
 	Images      []string
 	Hosts       []string
 }
 
-// Running is a running container. App is empty for the cluster's own.
+func (s AppState) Ref() AppRef { return AppRef{s.Project, s.Environment, s.Name} }
+
 type Running struct {
+	Project, Environment            string
 	App, Instance, Container, Image string
-	// ID names the container to the orchestrator that listed it.
-	ID      string
-	Started time.Time
+	ID                              string
+	Started                         time.Time
 }
 
-// Node is a node of a cluster, as the cluster directory holds it.
+func (r Running) Ref() AppRef { return AppRef{r.Project, r.Environment, r.App} }
+
 type Node struct {
 	Name           string
 	ControlPlane   bool
@@ -147,11 +128,9 @@ type Node struct {
 	GOMEMLIMIT     string
 }
 
-// NodeState is a node as the cluster has it.
 type NodeState struct {
 	Name, Address, Architecture, Version string
 	MemoryMiB                            int
 	ControlPlane                         bool
-	// Ready is "yes", or why not.
-	Ready string
+	Ready                                string
 }

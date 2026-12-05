@@ -25,17 +25,19 @@ import (
 
 var update = flag.Bool("update", false, "rewrite the golden files")
 
-// cluster runs the apps blog and shop, and a container of its own.
 var cluster = func() *orchestratortest.Fake {
 	f := &orchestratortest.Fake{Own: []model.Running{
 		{Instance: "coredns-7b98449c4-x2x9v", Container: "coredns", Image: "rancher/mirrored-coredns-coredns:1.12.0", Started: time.Date(2026, 1, 1, 9, 30, 0, 0, time.FixedZone("CET", 3600))},
 	}}
 	for _, app := range []model.App{
-		{Name: "shop", Containers: []model.Container{
+		{Project: "acme", Environment: "prod", Name: "shop", Containers: []model.Container{
 			{Name: "web", Image: "registry.moostack.internal:5000/shop/web@sha256:0a1b", Replicas: 2},
 			{Name: "worker", Image: "registry.moostack.internal:5000/shop/worker@sha256:2c3d", Replicas: 1},
 		}},
-		{Name: "blog", Containers: []model.Container{{Name: "web", Image: "registry.moostack.internal:5000/blog/web@sha256:4e5f", Replicas: 1}}},
+		{Project: "acme", Environment: "staging", Name: "shop", Containers: []model.Container{
+			{Name: "web", Image: "registry.moostack.internal:5000/shop/web@sha256:6a7b", Replicas: 1},
+		}},
+		{Project: "acme", Environment: "prod", Name: "blog", Containers: []model.Container{{Name: "web", Image: "registry.moostack.internal:5000/blog/web@sha256:4e5f", Replicas: 1}}},
 	} {
 		if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
 			panic(err)
@@ -44,8 +46,6 @@ var cluster = func() *orchestratortest.Fake {
 	return f
 }()
 
-// golden compares body with the golden file name in testdata, which
-// -update rewrites.
 func golden(t *testing.T, name, body string) {
 	t.Helper()
 	path := filepath.Join("testdata", name)
@@ -63,9 +63,6 @@ func golden(t *testing.T, name, body string) {
 	}
 }
 
-// recordOutput takes over the log, standard output and standard error
-// until the test ends, and returns a function that returns what was
-// written to them so far.
 func recordOutput(t *testing.T) func() string {
 	t.Helper()
 	var log bytes.Buffer
@@ -102,7 +99,6 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-// socketPath returns a path for a token socket in a new directory.
 func socketPath(t testing.TB) string {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "console")
@@ -113,7 +109,6 @@ func socketPath(t testing.TB) string {
 	return filepath.Join(dir, "console.sock")
 }
 
-// A nil session sends no cookie, and a nil form no body.
 func send(t *testing.T, c *console.Console, method, path string, session *http.Cookie, form url.Values) (*http.Response, string) {
 	t.Helper()
 	var reqBody io.Reader
@@ -137,8 +132,6 @@ func send(t *testing.T, c *console.Console, method, path string, session *http.C
 	return res, string(body)
 }
 
-// login logs in to c with token and returns the answer and the session's
-// cookie, nil if the answer sets none.
 func login(t *testing.T, c *console.Console, token string) (*http.Response, string, *http.Cookie) {
 	t.Helper()
 	res, body := send(t, c, http.MethodPost, "/console/login", nil, url.Values{"token": {token}})
@@ -168,8 +161,6 @@ func newSessionWith(t *testing.T, c *console.Console, token string) *http.Cookie
 	return session
 }
 
-// refused checks that an answer to a login is the login page saying the
-// token wasn't accepted, with no session.
 func refused(t *testing.T, what string, res *http.Response, body string, session *http.Cookie) {
 	t.Helper()
 	if res.StatusCode != http.StatusUnauthorized || !strings.Contains(body, "The token wasn&#39;t accepted.") || !strings.Contains(body, `name="token"`) {

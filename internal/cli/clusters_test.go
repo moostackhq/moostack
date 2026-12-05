@@ -20,7 +20,6 @@ import (
 	"github.com/moostackhq/moostack/internal/terminal"
 )
 
-// typist is a terminal whose operator types the lines, one per prompt.
 type typist struct {
 	out   *bytes.Buffer
 	lines []string
@@ -41,8 +40,6 @@ func (t *typist) ReadPassword() ([]byte, error) { return nil, io.EOF }
 
 func (t *typist) Close() error { return nil }
 
-// typing runs mooctl with args on c's hosts, with an operator who types
-// the lines at the terminal. The output holds what the terminal showed.
 func typing(t *testing.T, c *fakeCluster, home string, lines []string, args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
@@ -307,7 +304,6 @@ func TestShortImage(t *testing.T) {
 	}
 }
 
-// A cluster directory named with -C is removed only under its own name.
 func TestClusterRemoveRefusesANameThatIsntTheDirectorysCluster(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -327,9 +323,6 @@ func TestClusterRemoveRefusesANameThatIsntTheDirectorysCluster(t *testing.T) {
 	}
 }
 
-// teammateAddsNode2 gives prod, which has node1, a remote and a
-// teammate's node-add of node2 pushed there, which this machine hasn't
-// fetched. It returns the teammate's commit.
 func teammateAddsNode2(t *testing.T, c *fakeCluster, home string) string {
 	t.Helper()
 	dir := prodDir(t, home).Path
@@ -451,7 +444,6 @@ func interruptedWhileItConnects(t *testing.T, args []string) {
 	}
 }
 
-// ended waits for ctx to end, which it reports, for 5 seconds at most.
 func ended(ctx context.Context) bool {
 	select {
 	case <-ctx.Done():
@@ -461,9 +453,6 @@ func ended(ctx context.Context) bool {
 	}
 }
 
-// cutAt is how a command connects to c's hosts when its connection to
-// target is cut by end: the dial fails once its context has ended, as
-// one on an ended context does.
 func cutAt(c *fakeCluster, target string, end func()) func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
 	return func(ctx context.Context, to string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
 		if to == target {
@@ -534,8 +523,6 @@ func TestAClusterRemovalWhoseLockIsLostWhileItConnectsAsksNothing(t *testing.T) 
 	}
 }
 
-// waiting is a terminal whose operator hasn't answered: asked is closed
-// at its first prompt, and its line is read once typed is closed.
 type waiting struct {
 	out   *bytes.Buffer
 	mu    sync.Mutex
@@ -634,7 +621,6 @@ func TestAClusterRemovalThatCantForgetTheDefaultClusterStillWarnsOfTheNodesItDid
 	if os.Getuid() == 0 {
 		t.Skip("root removes a file from a directory it can't write to")
 	}
-	// The file of the default cluster can't be removed from then on.
 	c.orch.onUninstall = func(string) error { return os.Chmod(home, 0o555) }
 	t.Cleanup(func() { os.Chmod(home, 0o755) })
 	out, err := typing(t, c, home, []string{"prod"}, "cluster", "remove", "--unreachable", "prod")

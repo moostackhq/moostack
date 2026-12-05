@@ -16,13 +16,11 @@ import (
 	"github.com/moostackhq/moostack/internal/sshconfig"
 )
 
-// remote is a host mooctl runs commands on, as root.
 type remote interface {
 	Run(ctx context.Context, cmd string, stdin io.Reader) (sshclient.Result, error)
 	RunStoppable(ctx context.Context, cmd string) (sshclient.Result, error)
 	Upload(ctx context.Context, file string, r io.Reader, mode fs.FileMode, owner string) error
 	DialTCP(ctx context.Context, addr string) (net.Conn, error)
-	// Lock takes the cluster's operation lock on the host.
 	Lock(ctx context.Context) (held, error)
 	Close() error
 }
@@ -37,7 +35,6 @@ func (r sshRemote) Lock(ctx context.Context) (held, error) {
 	return h, nil
 }
 
-// connect connects to target with env.Connect, or over SSH.
 func connect(ctx context.Context, env Env, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error) {
 	if env.Connect != nil {
 		return env.Connect(ctx, target, hostKey)
@@ -64,8 +61,6 @@ func connect(ctx context.Context, env Env, target string, hostKey ssh.PublicKey)
 	return sshRemote{c}, hostKey, nil
 }
 
-// dialNode connects to n, trusting only its pinned host key. A
-// connection that fails once ctx has ended fails with ctx's cause alone.
 func dialNode(ctx context.Context, env Env, n clusterdir.Node) (remote, error) {
 	r, _, err := connect(ctx, env, n.Target, n.HostKey)
 	if err != nil {
@@ -77,8 +72,6 @@ func dialNode(ctx context.Context, env Env, n clusterdir.Node) (remote, error) {
 	return r, nil
 }
 
-// run runs script as root on r, and fails with its stderr, or else its
-// stdout, unless it exits 0. stdin, if not empty, is its input.
 func run(ctx context.Context, r remote, script, stdin string) (string, error) {
 	var in io.Reader
 	if stdin != "" {
@@ -88,16 +81,11 @@ func run(ctx context.Context, r remote, script, stdin string) (string, error) {
 	return result(ctx, res, err)
 }
 
-// runStoppable is run with no input, with the script ended on the host
-// once ctx ends.
 func runStoppable(ctx context.Context, r remote, script string) (string, error) {
 	res, err := r.RunStoppable(ctx, script)
 	return result(ctx, res, err)
 }
 
-// result is a command's stdout, or why it failed: ctx's cause, the
-// connection's error, or its stderr, or else its stdout, when it exited
-// non-zero.
 func result(ctx context.Context, res sshclient.Result, err error) (string, error) {
 	if err != nil {
 		if ctx.Err() != nil {
@@ -115,7 +103,6 @@ func result(ctx context.Context, res sshclient.Result, err error) (string, error
 	return string(res.Stdout), nil
 }
 
-// upload writes content to path on r, creating its directory.
 func upload(ctx context.Context, r remote, path, content string, mode fs.FileMode) error {
 	if _, err := run(ctx, r, "mkdir -p "+sshclient.ShellQuote(filepath.Dir(path)), ""); err != nil {
 		return err

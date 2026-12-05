@@ -14,8 +14,6 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-// status is what mooctl cluster status prints on standard output, and
-// its error. It fails the test if the command writes to standard error.
 func status(t *testing.T, c *fakeCluster, home string) (string, error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
@@ -35,9 +33,9 @@ func TestStatusListsTheNodesAndTheApps(t *testing.T) {
 	c.cordoned = map[string]bool{"node2": true}
 	digest := "0661d8f5d56599a9d355618bc035ff3ff6e45800674aa9e8063287a57637e17c"
 	c.orch.states = []model.AppState{
-		{Name: "blog", Ready: 1, Want: 1, Images: []string{"ghcr.io/example/blog:1"}, Hosts: []string{"blog.example.com", "www.blog.example.com"}},
-		{Name: "idle"},
-		{Name: "shop", Ready: 3, Want: 4, Images: []string{"moostack.local/shop/jobs@sha256:" + digest, "valkey/valkey:8"}, Hosts: []string{"shop.example.com"}},
+		{Project: "blog", Environment: "prod", Name: "blog", Ready: 1, Want: 1, Images: []string{"ghcr.io/example/blog:1"}, Hosts: []string{"blog.example.com", "www.blog.example.com"}},
+		{Project: "shop", Environment: "prod", Name: "idle"},
+		{Project: "shop", Environment: "staging", Name: "shop", Ready: 3, Want: 4, Images: []string{"moostack.local/shop/staging/shop/jobs@sha256:" + digest, "valkey/valkey:8"}, Hosts: []string{"shop.example.com"}},
 	}
 	out, err := status(t, c, home)
 	if err != nil {
@@ -262,8 +260,6 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 	}
 }
 
-// BenchmarkStatus is the status of a cluster of 100 nodes and 100 apps,
-// against the fake cluster.
 func BenchmarkStatus(b *testing.B) {
 	c, home := fakeProd(b)
 	for i := range 100 {

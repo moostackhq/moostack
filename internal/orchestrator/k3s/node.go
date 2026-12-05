@@ -26,22 +26,13 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-// role is what a node is in its cluster: the control plane, or a node
-// that joins it.
 type role struct {
-	controlPlane bool
-	// name is how the operator sees the role.
-	name string
-	// service is k3s's systemd unit.
-	service string
-	// exec is what k3s's install script installs.
-	exec string
-	// uninstall is k3s's uninstall script.
-	uninstall string
-	// reservedMiB is the memory the kubelet keeps from pods for k3s.
-	reservedMiB int
-	// memLimitPercent is k3s's GOMEMLIMIT, as a share of the node's
-	// memory.
+	controlPlane    bool
+	name            string
+	service         string
+	exec            string
+	uninstall       string
+	reservedMiB     int
 	memLimitPercent int
 }
 
@@ -59,7 +50,6 @@ func roleOf(controlPlane bool) role {
 
 func (r role) String() string { return r.name }
 
-// factsScript prints what a host is, a key=value pair per line.
 const factsScript = `echo "arch=$(uname -m)"
 echo "mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
 [ -d /run/systemd/system ] && echo systemd=yes
@@ -69,29 +59,21 @@ ip -o -4 addr show 2>/dev/null | awk '{print "addr=" $2 " " $4}'
 ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print "route=" $(i+1)}'
 `
 
-// facts are what factsScript found on a host.
 type facts struct {
-	// architecture is amd64 or arm64, or what uname said if neither.
-	architecture string
-	memoryMiB    int
-	systemd      bool
-	// k3s says k3s is installed, or was.
-	k3s bool
-	// commands are the commands the host has of those a node needs.
-	commands []string
-	// addresses are the host's IPv4 addresses.
-	addresses []address
-	// routeInterfaces are the interfaces of the host's default routes.
+	architecture    string
+	memoryMiB       int
+	systemd         bool
+	k3s             bool
+	commands        []string
+	addresses       []address
 	routeInterfaces []string
 }
 
-// address is an address on a network interface.
 type address struct {
 	iface string
 	addr  netip.Addr
 }
 
-// parseFacts parses factsScript's output.
 func parseFacts(out string) (facts, error) {
 	var f facts
 	s := bufio.NewScanner(strings.NewReader(out))
@@ -124,8 +106,6 @@ func parseFacts(out string) (facts, error) {
 			if err != nil {
 				continue
 			}
-			// ip shows an alias as eth0:1, on eth0, and a linked
-			// interface as name@link.
 			iface, _, _ = strings.Cut(iface, ":")
 			iface, _, _ = strings.Cut(iface, "@")
 			f.addresses = append(f.addresses, address{iface: iface, addr: p.Addr()})
@@ -146,11 +126,8 @@ func goArch(uname string) string {
 	return uname
 }
 
-// podRoomMiB is the least memory a node keeps for pods beyond what the
-// kubelet reserves.
 const podRoomMiB = 256
 
-// check refuses a host that can't be made a node of r.
 func (f facts) check(r role) error {
 	var problems []string
 	if f.architecture != "amd64" && f.architecture != "arm64" {
@@ -176,20 +153,12 @@ func (f facts) check(r role) error {
 	return nil
 }
 
-// minMemoryMiB is the least memory a node of r can have: what the
-// kubelet reserves, its eviction threshold, and podRoomMiB.
 func minMemoryMiB(r role) int {
 	return systemReservedMiB + r.reservedMiB + 100 + podRoomMiB
 }
 
-// skipped are the prefixes of interfaces whose addresses are never the
-// private address: the loopback, k3s's, Docker's and containers'.
 var skipped = []string{"lo", "cni", "flannel", "docker", "br-", "veth"}
 
-// privateAddress is the host's address on its private network: its one
-// private IPv4 address, leaving out those of container interfaces, or,
-// of several, the one not on a default route's interface. override, if
-// valid, must be one of the host's private IPv4 addresses.
 func (f facts) privateAddress(override netip.Addr) (address, error) {
 	if override.IsValid() {
 		if !override.Is4() || !override.IsPrivate() {
@@ -227,21 +196,12 @@ func (f facts) privateAddress(override netip.Addr) (address, error) {
 	return address{}, fmt.Errorf("the host has several private addresses, %s; name the one its nodes share with --private-address", strings.Join(list, ", "))
 }
 
-// shared is the address range of carrier-grade NAT, which overlay
-// networks such as Tailscale's also use.
 var shared = netip.MustParsePrefix("100.64.0.0/10")
 
-// public reports whether a is a public IPv4 address: one that is
-// neither private nor shared, and no loopback, link-local, multicast or
-// unspecified address.
 func public(a netip.Addr) bool {
 	return a.Is4() && a.IsGlobalUnicast() && !a.IsPrivate() && !shared.Contains(a)
 }
 
-// publicAddress is the host's public IPv4 address: the first on a
-// default route's interface, or else the first, of its addresses that
-// are neither private nor shared nor on a container interface. It is
-// the zero Addr on a host without one, as behind NAT.
 func (f facts) publicAddress() netip.Addr {
 	var first netip.Addr
 	for _, a := range f.addresses {
@@ -259,16 +219,10 @@ func (f facts) publicAddress() netip.Addr {
 	return first
 }
 
-// lowMemoryMiB is the most memory a node may have for k3s to run with
-// lowGOGC.
 const lowMemoryMiB = 4096
 
-// lowGOGC is k3s's GOGC on a node of lowMemoryMiB or less.
 const lowGOGC = "25"
 
-// memorySettings is k3s's GOGC, empty for Go's default, and its GOMEMLIMIT on a
-// node of memMiB and r: a quarter of its memory on the control plane,
-// a tenth on other nodes.
 func memorySettings(memMiB int, r role) (gogc, gomemlimit string) {
 	if memMiB <= lowMemoryMiB {
 		gogc = lowGOGC
@@ -276,35 +230,23 @@ func memorySettings(memMiB int, r role) (gogc, gomemlimit string) {
 	return gogc, strconv.Itoa(memMiB*r.memLimitPercent/100) + "MiB"
 }
 
-// Paths on a node.
 const (
 	configFile     = "/etc/rancher/k3s/config.yaml"
 	registriesFile = "/etc/rancher/k3s/registries.yaml"
-	// agentTokenFile holds, on the control plane, the token that nodes
-	// join it with, which can't join a server.
 	agentTokenFile = "/var/lib/rancher/k3s/server/agent-token"
-	// kubeletDropIn is the kubelet config drop-in that reserves memory
-	// for the system and k3s, beside k3s's own 00-k3s-defaults.conf.
-	kubeletDropIn = "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf"
+	kubeletDropIn  = "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf"
 )
 
-// installScriptSHA256 are the checksums of k3s's install script, by k3s
-// version.
 var installScriptSHA256 = map[string]string{
 	"v1.37.2+k3s1": "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b",
 }
 
-// downloadLimits bound a download: it fails after 10 minutes, or below
-// 10 KB/s for a minute.
 const downloadLimits = "--max-time 600 --speed-limit 10240 --speed-time 60"
 
-// dropIn is the path of the unit drop-in that sets the memory settings
-// of k3s on a node of r.
 func dropIn(r role) string {
 	return "/etc/systemd/system/" + r.service + ".service.d/memory.conf"
 }
 
-// memoryDropIn is the drop-in's content.
 func memoryDropIn(gogc, gomemlimit string) string {
 	var b strings.Builder
 	b.WriteString("[Service]\n")
@@ -315,13 +257,8 @@ func memoryDropIn(gogc, gomemlimit string) string {
 	return b.String()
 }
 
-// systemReservedMiB is the memory the kubelet keeps from pods for the
-// system.
 const systemReservedMiB = 200
 
-// kubeletConfig is the kubelet drop-in of a node of memMiB and r:
-// memory reserved for the system and k3s, and pods evicted below
-// max(100 MiB, 5% of memMiB) available.
 func kubeletConfig(memMiB int, r role) string {
 	return marshal(map[string]any{
 		"apiVersion":     "kubelet.config.k8s.io/v1beta1",
@@ -332,9 +269,6 @@ func kubeletConfig(memMiB int, r role) string {
 	})
 }
 
-// withExternalIP adds the node's public address to config as k3s's
-// node-external-ip, which makes it the address that Traefik's Service
-// is reached at.
 func withExternalIP(config map[string]any, n model.Node) map[string]any {
 	if n.PublicAddress.IsValid() {
 		config["node-external-ip"] = n.PublicAddress.String()
@@ -342,8 +276,6 @@ func withExternalIP(config map[string]any, n model.Node) map[string]any {
 	return config
 }
 
-// serverConfig is the control plane's config file, with agentToken as
-// the token nodes join with.
 func serverConfig(n model.Node, agentToken string) string {
 	return marshal(withExternalIP(map[string]any{
 		"node-name":             n.Name,
@@ -356,8 +288,6 @@ func serverConfig(n model.Node, agentToken string) string {
 	}, n))
 }
 
-// agentConfig is the config file of a node that joins the control plane
-// at server with token.
 func agentConfig(n model.Node, server netip.Addr, token string) string {
 	return marshal(withExternalIP(map[string]any{
 		"server":        "https://" + netip.AddrPortFrom(server, apiPort).String(),
@@ -368,11 +298,8 @@ func agentConfig(n model.Node, server netip.Addr, token string) string {
 	}, n))
 }
 
-// apiPort is the port of the cluster's API on the control plane.
 const apiPort = 6443
 
-// registries is the registry config that mirrors the registry called
-// name to the one at addr.
 func registries(name string, addr netip.AddrPort) string {
 	return marshal(map[string]any{
 		"mirrors": map[string]any{
@@ -391,14 +318,10 @@ func marshal(v any) string {
 	return string(data)
 }
 
-// shellQuote quotes s as one word of a shell command.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// installScript installs k3s version on a node of r, from the install
-// script of that version, checked against its checksum, and starts it
-// on the control plane; on another node startScript does.
 func installScript(version string, r role) (string, error) {
 	sum, ok := installScriptSHA256[version]
 	if !ok {
@@ -414,8 +337,6 @@ INSTALL_K3S_VERSION=%s INSTALL_K3S_EXEC=%s INSTALL_K3S_SKIP_START=%t sh "$script
 		downloadLimits, shellQuote("https://raw.githubusercontent.com/k3s-io/k3s/"+version+"/install.sh"), sum, shellQuote(version), r.exec, !r.controlPlane), nil
 }
 
-// downloadedScript waits until k3s's install has downloaded k3s, or no
-// install runs, or a minute has passed, and fails unless k3s is there.
 const downloadedScript = `i=0
 until [ -e /usr/local/bin/k3s ] || [ "$i" -ge 300 ]; do
 	[ "$i" -ge 10 ] && ! pgrep -f 'INSTALL_K3[S]_EXEC' >/dev/null && break
@@ -424,15 +345,11 @@ until [ -e /usr/local/bin/k3s ] || [ "$i" -ge 300 ]; do
 done
 [ -e /usr/local/bin/k3s ]`
 
-// startScript starts k3s on a node that joins the control plane, waits
-// until it has started, and prints its last log lines if it fails to.
 const startScript = `systemctl start k3s-agent || {
 	journalctl -u k3s-agent -n 20 --no-pager -o cat >&2
 	exit 1
 }`
 
-// reachScript fails unless the node reaches the control plane's API at
-// addr.
 func reachScript(addr netip.Addr) string {
 	api := netip.AddrPortFrom(addr, apiPort)
 	return fmt.Sprintf(`curl -sk --max-time 10 -o /dev/null https://%[1]s/ping || {
@@ -441,9 +358,6 @@ func reachScript(addr netip.Addr) string {
 }`, api)
 }
 
-// uninstallScript removes k3s from a node of r, the files of nodeFiles
-// and their directories that are empty then, after waiting up to a minute for an install still running
-// to end, and fails if k3s's own uninstall script fails.
 func uninstallScript(r role) string {
 	files := []string{configFile, registriesFile, dropIn(r), kubeletDropIn}
 	dirs := []string{"/etc/rancher/k3s", "/etc/rancher", "/etc/systemd/system/" + r.service + ".service.d"}
@@ -466,14 +380,10 @@ systemctl daemon-reload
 exit $s`, r.uninstall, strings.Join(files, " "), strings.Join(dirs, " "))
 }
 
-// file is a file written on a node.
 type file struct {
 	path, content string
 }
 
-// nodeFiles are the files written on the host that becomes the node n
-// before k3s is installed there, for the cluster c, whose control plane
-// is at controlPlane and whose nodes join with token.
 func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) []file {
 	r := roleOf(n.ControlPlane)
 	config := agentConfig(n, controlPlane, token)
@@ -497,7 +407,6 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 	return files
 }
 
-// write writes content to path on host, creating its directory.
 func write(ctx context.Context, host orchestrator.Host, path, content string) error {
 	if _, err := host.Run(ctx, "mkdir -p "+shellQuote(stdpath.Dir(path)), nil); err != nil {
 		return err
@@ -505,13 +414,10 @@ func write(ctx context.Context, host orchestrator.Host, path, content string) er
 	return host.Upload(ctx, path, strings.NewReader(content), 0o600)
 }
 
-// leftError is an error that a call cut off afterwards still reports:
-// that of an undo that failed, or of what failed before the cut.
 type leftError struct{ error }
 
 func (e leftError) Unwrap() error { return e.error }
 
-// left are the leftErrors in err.
 func left(err error) []error {
 	var out []error
 	switch e := err.(type) {
@@ -528,8 +434,6 @@ func left(err error) []error {
 	return out
 }
 
-// causeAndLeft is causeIfEnded, with the leftErrors of err kept beside
-// the cause.
 func causeAndLeft(ctx context.Context, err error) error {
 	if err == nil || ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return err
@@ -537,9 +441,6 @@ func causeAndLeft(ctx context.Context, err error) error {
 	return errors.Join(append([]error{context.Cause(ctx)}, left(err)...)...)
 }
 
-// checkNodeNames refuses a node's name that k3s can't have, and the name of
-// a network interface that holds a space or a character that isn't
-// printed.
 func checkNodeNames(name, iface string) error {
 	if problems := validation.IsDNS1123Subdomain(name); len(problems) > 0 {
 		return fmt.Errorf("a node can't be called %q: %s", name, strings.Join(problems, "; "))
@@ -550,29 +451,14 @@ func checkNodeNames(name, iface string) error {
 	return nil
 }
 
-// errNoControlPlane is the error of what needs the cluster's control
-// plane in a cluster without one.
 var errNoControlPlane = errors.New("the cluster has no control plane to reach it through")
 
-// controlPlane is the host of the cluster's control plane, nil if it
-// has none, and its private address.
 func (b *Backend) controlPlane() (orchestrator.Host, netip.Addr) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.host, b.cluster.ControlPlane
 }
 
-// Preflight refuses a name a node can't have. It reads host's
-// architecture, memory and addresses. The node's
-// private address is the one want names, or the host's one private IPv4
-// address, or of several the one off its default route; its public
-// address is the host's public IPv4 address, if it has one. It refuses
-// a k3s version without a checksum of its install script, a host that
-// isn't amd64 or arm64, has no systemd, curl, flock or ip, has k3s or
-// its files, or has too little memory for the role, and a host that is
-// to join and doesn't reach the control plane's API, or whose cluster
-// runs another k3s version than the cluster's file says. It changes
-// nothing on host.
 func (b *Backend) Preflight(ctx context.Context, host orchestrator.Host, want orchestrator.NodeRequest) (model.Node, error) {
 	if ctx.Err() != nil {
 		return model.Node{}, context.Cause(ctx)
@@ -648,40 +534,13 @@ func (b *Backend) preflight(ctx context.Context, host orchestrator.Host, want or
 }
 
 const (
-	// undoTimeout bounds undoing a failed AddNode.
-	undoTimeout = 5 * time.Minute
-	// readyTimeout bounds waiting for a node to be Ready.
-	readyTimeout = 10 * time.Minute
-	// drainTimeout bounds evicting a node's pods.
-	drainTimeout = 3 * time.Minute
-	// uncordonTimeout bounds putting a node back after a failed drain.
+	undoTimeout     = 5 * time.Minute
+	readyTimeout    = 10 * time.Minute
+	drainTimeout    = 3 * time.Minute
 	uncordonTimeout = 30 * time.Second
-	// goneTimeout bounds waiting for a deleted node to be gone.
-	goneTimeout = time.Minute
+	goneTimeout     = time.Minute
 )
 
-// AddNode refuses a name a node can't have. It writes k3s's config, its registry config, its memory settings
-// and the kubelet's on host, and on a control plane Traefik's config,
-// cert-manager, the issuer and what the cluster has for its nodes'
-// public addresses, then installs k3s. A control plane has a
-// new token for nodes to join with, starts with its install, and is
-// from then on the host the backend reaches the cluster through. Another
-// node joins with the control plane's token and is started after its
-// install, and once it is Ready the issuer and what the cluster has for
-// its nodes' public addresses are written again on the control plane,
-// as writeCertificates does. It refuses a node that joins
-// under the name of a node the cluster has. It tells Starting once a control plane has downloaded
-// k3s, or at the latest once its install has ended well, and for
-// another node before it starts it. It tells Installing before it
-// writes the files, of Installing that k3s is being downloaded, with
-// its version, of a control plane's Starting that k3s starts, and of
-// WaitingForNode what waitReady does. It returns once the node is
-// Ready at its private address, and the cluster says its public address
-// if it has one, for which it waits readyTimeout. If it
-// fails once it told Installing, it tells Uninstalling, uninstalls from
-// host, deletes from the cluster a node that joined, and writes what
-// writeCertificates does for the cluster without the node if it had
-// written it, though ctx has ended; what of that fails is in its error.
 func (b *Backend) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -761,10 +620,6 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	return nil
 }
 
-// install writes files on host, installs k3s there with script, and
-// waits until the node n is Ready. a is the cluster's API for a node
-// that joins; for a control plane it is connected to through host, and
-// returned.
 func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.Node, a *api, script string, files []file, tell func(orchestrator.Progress)) (*api, error) {
 	tell(orchestrator.Progress{Step: orchestrator.Installing})
 	for _, f := range files {
@@ -806,8 +661,6 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Starting})
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForNode})
-	// The wait for Ready ends the wait for the start, whose failure ends
-	// both.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	started, ready := make(chan error, 1), make(chan error, 1)
@@ -829,14 +682,6 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 	}
 }
 
-// waitReady waits until the cluster has the node n, Ready, with its
-// private address, and with its public address if it has one. At each
-// read it tells how far the node is, as the state of WaitingForNode:
-// not in the cluster, in it and not Ready, Ready with other addresses
-// than these or without them, and last Ready. A read that fails
-// otherwise tells nothing. When the
-// time is up, its error lists the cluster's nodes, each with the
-// addresses the cluster says of it, its pods and its last events.
 func (a *api) waitReady(ctx context.Context, n model.Node, tell func(orchestrator.Progress)) error {
 	var last error
 	state := func(text string) {
@@ -919,16 +764,6 @@ func internalIP(n *corev1.Node) string {
 	return ""
 }
 
-// RemoveNode does to the node called name what the cluster and host
-// allow. If the cluster has the node and o doesn't say its host is
-// unreachable, it refuses one that holds volumes, unless o says to lose
-// them, and drains it: it keeps new pods off it and evicts its pods, as
-// evictAll does. If host isn't nil, it uninstalls k3s from it as
-// from a node that joined. It then writes the issuer and what the
-// cluster has for its nodes' public addresses again on the control
-// plane, as writeCertificates does of the cluster without the node.
-// If the cluster has the node, it deletes it and returns once it is
-// gone. It tells each of the three steps as it starts it.
 func (b *Backend) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -981,10 +816,6 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 	return nil
 }
 
-// Uninstall removes k3s from host, as from a control plane or from a
-// node that joined, as n says, with the files AddNode wrote there. It
-// fails if k3s's own uninstall script fails. A host without k3s is no
-// error.
 func (b *Backend) Uninstall(ctx context.Context, host orchestrator.Host, n model.Node) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -993,8 +824,6 @@ func (b *Backend) Uninstall(ctx context.Context, host orchestrator.Host, n model
 	return causeIfEnded(ctx, err)
 }
 
-// volumes are the names of the volumes that are on the node called name
-// and go with it.
 func (a *api) volumes(ctx context.Context, name string) ([]string, error) {
 	list, err := a.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -1016,8 +845,6 @@ func (a *api) volumes(ctx context.Context, name string) ([]string, error) {
 	return held, nil
 }
 
-// deleteNode deletes the node called name and returns once it is gone,
-// or another node has its name. One that isn't there is no error.
 func (a *api) deleteNode(ctx context.Context, name string) error {
 	nodes := a.client.CoreV1().Nodes()
 	node, err := nodes.Get(ctx, name, metav1.GetOptions{})
@@ -1043,9 +870,6 @@ func (a *api) deleteNode(ctx context.Context, name string) error {
 	return err
 }
 
-// drain keeps new pods off the node called name and evicts the pods on
-// it until none is left, for drainTimeout or until ctx's deadline. If
-// it fails, the node takes pods again, though ctx has ended.
 func (a *api) drain(ctx context.Context, name string, tell func(orchestrator.Progress)) error {
 	if err := a.schedulable(ctx, name, false); err != nil {
 		return fmt.Errorf("draining %s: %w", name, err)
@@ -1062,27 +886,17 @@ func (a *api) drain(ctx context.Context, name string, tell func(orchestrator.Pro
 	return err
 }
 
-// schedulable sets whether the node called name takes new pods.
 func (a *api) schedulable(ctx context.Context, name string, yes bool) error {
 	patch := fmt.Sprintf(`{"spec":{"unschedulable":%t}}`, !yes)
 	_, err := a.client.CoreV1().Nodes().Patch(ctx, name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 	return err
 }
 
-// evictAll evicts the pods it first finds on the node called name, once
-// a second, until none of them is left. It leaves a DaemonSet's pods and the node's
-// static pods. It refuses, with none evicted, while a pod is there that
-// no controller would start again and that hasn't ended. An eviction
-// that a disruption budget holds back is tried again. When the time is
-// up, its error names the pods held back, or else those still there.
-// At each poll it tells the pods it still waits for as the items of
-// Draining that drainingItem names, each with how many of them are
-// left, as stoppingBy counts them, done as moved, and as failed if it
-// fails.
 func (a *api) evictAll(ctx context.Context, name string, tell func(orchestrator.Progress)) error {
 	told := items{tell: tell, step: orchestrator.Draining, gone: "moved"}
 	var remaining, blocked []string
 	var found map[types.UID]bool
+	var apps map[types.UID]string
 	err := poll(ctx, drainTimeout, time.Second, func(ctx context.Context) (bool, error) {
 		pods, err := a.client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + name})
 		if err != nil {
@@ -1115,7 +929,17 @@ func (a *api) evictAll(ctx context.Context, name string, tell func(orchestrator.
 				found[p.UID] = true
 			}
 		}
-		told.are(stoppingBy(evict, drainingItem)...)
+		if apps == nil && len(evict) > 0 {
+			owners, err := a.owners(ctx)
+			if err != nil {
+				return false, err
+			}
+			apps = map[types.UID]string{}
+			for _, p := range evict {
+				apps[p.UID] = owners.of(&p).Name
+			}
+		}
+		told.are(stoppingBy(evict, func(p corev1.Pod) string { return drainingItem(p, apps[p.UID]) })...)
 		remaining, blocked = nil, nil
 		for _, p := range evict {
 			remaining = append(remaining, p.Namespace+"/"+p.Name)
@@ -1146,15 +970,13 @@ func (a *api) evictAll(ctx context.Context, name string, tell func(orchestrator.
 	return fmt.Errorf("these pods are still there: %s", strings.Join(remaining, ", "))
 }
 
-// drainingItem names the item of the pod p on a node that is drained: a
-// pod in a namespace that isn't the cluster's own by the namespace's
-// name, a hyphen and what stoppingItem names it, as shop-web, and a
-// pod in a namespace of the cluster's own by what stoppingItem names
-// it without its kind, as coredns.
-func drainingItem(p corev1.Pod) string {
+func drainingItem(p corev1.Pod, app string) string {
 	name := stoppingItem(p)
+	if app != "" {
+		return app + "-" + name
+	}
 	if !ownNamespace(p.Namespace) {
-		return p.Namespace + "-" + name
+		return name
 	}
 	if _, of, ok := strings.Cut(name, "/"); ok {
 		return of

@@ -3,7 +3,9 @@ package k3s
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -21,136 +23,343 @@ import (
 	"unicode"
 
 	"gopkg.in/yaml.v3"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/validation/path"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/dynamic"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-// imageVar is what manifests name a built image with: ${image:web} is
-// the image built under the name web.
 var imageVar = regexp.MustCompile(`\$\{image:([^}]*)\}`)
 
 const (
-	// claimKind is how the record names a PersistentVolumeClaim.
-	claimKind = "PersistentVolumeClaim"
-	// appLabel is the label that marks what is an app's with the app's
-	// name.
-	appLabel = "moostack.dev/app"
-	// containerLabel is the label that marks a container's objects and
-	// pods with its name.
-	containerLabel = "moostack.dev/container"
-	// secretsAnnotation is the pod annotation that holds the hash of the
-	// secrets its container reads.
-	secretsAnnotation = "moostack.dev/secrets"
-	// preStart is the name of the init container that runs a
-	// container's command before the start.
-	preStart = "pre-start"
-	// cronLabel is the label that marks the pods of a container's
-	// scheduled command with the command's name.
-	cronLabel = "moostack.dev/cron"
-	// volumeRequest is the storage a volume's claim asks for.
-	volumeRequest = "1Gi"
-	// gracePeriod is the seconds a replica has to stop in, after its
-	// stop delay.
-	gracePeriod = 30
-	// maxCronJob is the longest name a CronJob can have.
-	maxCronJob = 52
-	// chartNamespace is where an app's HelmChart goes, for k3s's Helm
-	// controller.
-	chartNamespace = "kube-system"
-	// recordName is the ConfigMap in an app's namespace that lists the
-	// objects its last deploy applied there.
-	recordName = "moostack-objects"
-	// defaultHostLabel is the label that marks the Service of a
-	// container that asks for a default host.
-	defaultHostLabel = "moostack.dev/default-host"
-	// solverLabel is the label cert-manager puts on the Ingress and the
-	// pod it makes to answer an HTTP-01 challenge for a host.
-	solverLabel = "acme.cert-manager.io/http01-solver"
-	// maxChartApp is the longest name of an app with a chart, whose
-	// install job's name is at most 63 characters.
-	maxChartApp = 63 - len("helm-install-app-")
+	claimKind                  = "PersistentVolumeClaim"
+	projectLabel               = "moostack.dev/project"
+	environmentLabel           = "moostack.dev/environment"
+	appLabel                   = "moostack.dev/app"
+	releaseAnnotation          = "meta.helm.sh/release-name"
+	releaseNamespaceAnnotation = "meta.helm.sh/release-namespace"
+	containerLabel             = "moostack.dev/container"
+	secretsAnnotation          = "moostack.dev/secrets"
+	preStart                   = "pre-start"
+	cronLabel                  = "moostack.dev/cron"
+	volumeRequest              = "1Gi"
+	gracePeriod                = 30
+	maxCronJob                 = 52
+	chartNamespace             = "kube-system"
+	defaultHostLabel           = "moostack.dev/default-host"
+	solverLabel                = "acme.cert-manager.io/http01-solver"
+	maxChart                   = 63 - len("helm-install-")
 )
 
-// ownNamespaces are the cluster's own namespaces that don't start with
-// kube-.
 var ownNamespaces = []string{"default", "cert-manager"}
 
-// ownNamespace reports whether name is a namespace of the cluster's
-// own: one of ownNamespaces, or one that starts with kube-.
 func ownNamespace(name string) bool {
 	return strings.HasPrefix(name, "kube-") || slices.Contains(ownNamespaces, name)
 }
 
-func namespaceOf(app string) string { return app }
+func namespaceOf(project, environment string) string { return project + "-" + environment }
 
-// secretOf is the name of the Secret that holds the secrets of the app
-// called app.
-func secretOf(app string) string { return app }
+func namespaceLabels(project, environment string) map[string]string {
+	return map[string]string{projectLabel: project, environmentLabel: environment}
+}
 
-// tlsSecret is the name of the Secret, and of the Certificate, of the
-// certificate of the own host of the container called container.
-func tlsSecret(container string) string { return container + "-tls" }
+func objectOf(app, container string) string { return app + "-" + container }
 
-// defaultHostName is the name of the Ingress of the default host of the
-// container called container, and defaultHostSecret of the Secret, and
-// of the Certificate, of that host's certificate.
-func defaultHostName(container string) string   { return container + ".default-host" }
-func defaultHostSecret(container string) string { return container + ".default-host-tls" }
+func secretOf(app string) string { return app + ".secrets" }
+func recordOf(app string) string { return app + ".objects" }
 
-// claimOf is the name of the PersistentVolumeClaim of the volume
-// called volume of the container called container.
-func claimOf(container, volume string) string { return container + "-" + volume }
+func tlsSecret(app, container string) string { return objectOf(app, container) + "-tls" }
 
-// cronJobOf is the name of the CronJob of the scheduled command called
-// cron of the container called container.
-func cronJobOf(container, cron string) string { return container + "-" + cron }
+func defaultHostName(app, container string) string {
+	return objectOf(app, container) + ".default-host"
+}
 
-// chartName is the name of the HelmChart of the app called app.
-func chartName(app string) string { return "app-" + app }
+func defaultHostSecret(app, container string) string {
+	return objectOf(app, container) + ".default-host-tls"
+}
 
-// chartJob is the name of the job that installs the chart of the app
-// called app.
-func chartJob(app string) string { return "helm-install-" + chartName(app) }
+func claimOf(app, container, volume string) string {
+	return objectOf(app, container) + "-" + volume
+}
 
-// Check refuses an app without a name or with a name that isn't a DNS
-// label, one named as a namespace of the cluster's own, one with a
-// chart whose name is longer than maxChartApp, a container whose name
-// isn't a DNS label that starts with a letter, two containers of one
-// name, a container whose
-// certificate's Secret would be named as the app's, a container with
-// an environment value that isn't a variable's name or that names a
-// secret the app doesn't have, a default host that CheckDefaultHosts
-// refuses, a volume or a scheduled command whose
-// name isn't a DNS label that starts with a letter, two whose objects
-// would be named alike, a container named preStart that has a command
-// before the start, a scheduled command whose CronJob's name would
-// be longer than maxCronJob, and an app whose manifests can't be read,
-// name an image the app doesn't have or checkApplied refuses, one whose
-// chart can't be packed, and one with no containers, manifests or chart.
+func cronJobOf(app, container, cron string) string {
+	return objectOf(app, container) + "-" + cron
+}
+
+func chartName(app model.AppRef) string {
+	return namespaceOf(app.Project, app.Environment) + "-" + app.Name
+}
+
+func chartJob(app model.AppRef) string { return "helm-install-" + chartName(app) }
+
+func chartLabels(app model.AppRef) map[string]string {
+	l := namespaceLabels(app.Project, app.Environment)
+	l[appLabel] = app.Name
+	return l
+}
+
+func chartSelector(app model.AppRef) string {
+	return labels.SelectorFromSet(chartLabels(app)).String()
+}
+
+func appOf(namespace string, o metav1.Object) string {
+	if name := o.GetLabels()[appLabel]; name != "" {
+		return name
+	}
+	return releaseApp(namespace, o)
+}
+
+func releaseApp(namespace string, o metav1.Object) string {
+	name, charted := strings.CutPrefix(o.GetAnnotations()[releaseAnnotation], namespace+"-")
+	if !charted || o.GetAnnotations()[releaseNamespaceAnnotation] != namespace {
+		return ""
+	}
+	return name
+}
+
+func ownedBy(app model.AppRef, o metav1.Object) bool {
+	return appOf(namespaceOf(app.Project, app.Environment), o) == app.Name
+}
+
+const maxLineage = 8
+
+type lineage struct {
+	a         *api
+	ctx       context.Context
+	namespace string
+	known     map[types.UID]origin
+	err       error
+}
+
+func (a *api) lineage(ctx context.Context, namespace string) *lineage {
+	return &lineage{a: a, ctx: ctx, namespace: namespace, known: map[types.UID]origin{}}
+}
+
+type origin struct {
+	app, release string
+	reads        int
+}
+
+func (l *lineage) of(o metav1.Object) (app, release string) {
+	var passed []types.UID
+	clusterWide, ended, reads := false, false, 0
+	for read := 0; !ended; read++ {
+		reads = read
+		if app = appOf(l.namespace, o); clusterWide {
+			app = releaseApp(l.namespace, o)
+		}
+		if release = o.GetAnnotations()[releaseAnnotation]; app != "" || release != "" {
+			if app != "" {
+				release = ""
+			}
+			ended = true
+			break
+		}
+		owner := metav1.GetControllerOf(o)
+		if owner == nil {
+			ended = true
+			break
+		}
+		if read == maxLineage {
+			break
+		}
+		if known, ok := l.known[owner.UID]; ok {
+			reads = read + 1 + known.reads
+			app, release, ended = known.app, known.release, reads <= maxLineage
+			break
+		}
+		version, _ := schema.ParseGroupVersion(owner.APIVersion)
+		mapping, err := l.a.mapping(schema.GroupKind{Group: version.Group, Kind: owner.Kind})
+		if meta.IsNoMatchError(err) {
+			ended = true
+			break
+		}
+		if err != nil {
+			l.err = cmp.Or(l.err, err)
+			return "", ""
+		}
+		clusterWide = mapping.Scope.Name() != meta.RESTScopeNameNamespace
+		var above dynamic.ResourceInterface = l.a.dynamic.Resource(mapping.Resource)
+		if !clusterWide {
+			above = l.a.dynamic.Resource(mapping.Resource).Namespace(l.namespace)
+		}
+		live, err := above.Get(l.ctx, owner.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) || err == nil && live.GetUID() != owner.UID {
+			ended = true
+			break
+		}
+		if err != nil {
+			l.err = cmp.Or(l.err, fmt.Errorf("reading %s/%s: %w", strings.ToLower(owner.Kind), owner.Name, err))
+			return "", ""
+		}
+		passed = append(passed, owner.UID)
+		o = live
+	}
+	if !ended {
+		return "", ""
+	}
+	for n, uid := range passed {
+		l.known[uid] = origin{app, release, reads - n - 1}
+	}
+	return app, release
+}
+
+func (l *lineage) is(app model.AppRef, o metav1.Object) bool {
+	name, _ := l.of(o)
+	return name == app.Name
+}
+
+type environment struct {
+	project, name string
+}
+
+func (a *api) environments(ctx context.Context) (map[string]environment, error) {
+	list, err := a.client.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: projectLabel + "," + environmentLabel})
+	if err != nil {
+		return nil, fmt.Errorf("listing the environments: %w", err)
+	}
+	out := map[string]environment{}
+	for _, ns := range list.Items {
+		e := environment{ns.Labels[projectLabel], ns.Labels[environmentLabel]}
+		if namespaceOf(e.project, e.name) == ns.Name {
+			out[ns.Name] = e
+		}
+	}
+	return out, nil
+}
+
+type controllers map[types.UID]metav1.Object
+
+func (a *api) controllers(ctx context.Context, namespace string) (controllers, error) {
+	all := metav1.ListOptions{}
+	out := controllers{}
+	deployments, err := a.client.AppsV1().Deployments(namespace).List(ctx, all)
+	if err != nil {
+		return nil, fmt.Errorf("listing the deployments: %w", err)
+	}
+	for i := range deployments.Items {
+		out[deployments.Items[i].UID] = &deployments.Items[i]
+	}
+	replicaSets, err := a.client.AppsV1().ReplicaSets(namespace).List(ctx, all)
+	if err != nil {
+		return nil, fmt.Errorf("listing the replicasets: %w", err)
+	}
+	for i := range replicaSets.Items {
+		out[replicaSets.Items[i].UID] = &replicaSets.Items[i]
+	}
+	statefulSets, err := a.client.AppsV1().StatefulSets(namespace).List(ctx, all)
+	if err != nil {
+		return nil, fmt.Errorf("listing the statefulsets: %w", err)
+	}
+	for i := range statefulSets.Items {
+		out[statefulSets.Items[i].UID] = &statefulSets.Items[i]
+	}
+	daemonSets, err := a.client.AppsV1().DaemonSets(namespace).List(ctx, all)
+	if err != nil {
+		return nil, fmt.Errorf("listing the daemonsets: %w", err)
+	}
+	for i := range daemonSets.Items {
+		out[daemonSets.Items[i].UID] = &daemonSets.Items[i]
+	}
+	cronJobs, err := a.client.BatchV1().CronJobs(namespace).List(ctx, all)
+	if err != nil {
+		return nil, fmt.Errorf("listing the cronjobs: %w", err)
+	}
+	for i := range cronJobs.Items {
+		out[cronJobs.Items[i].UID] = &cronJobs.Items[i]
+	}
+	jobs, err := a.client.BatchV1().Jobs(namespace).List(ctx, all)
+	if err != nil {
+		return nil, fmt.Errorf("listing the jobs: %w", err)
+	}
+	for i := range jobs.Items {
+		out[jobs.Items[i].UID] = &jobs.Items[i]
+	}
+	replicationControllers, err := a.client.CoreV1().ReplicationControllers(namespace).List(ctx, all)
+	if err != nil {
+		return nil, fmt.Errorf("listing the replicationcontrollers: %w", err)
+	}
+	for i := range replicationControllers.Items {
+		out[replicationControllers.Items[i].UID] = &replicationControllers.Items[i]
+	}
+	return out, nil
+}
+
+func (c controllers) top(o metav1.Object) metav1.Object {
+	for range len(c) + 1 {
+		owner := metav1.GetControllerOf(o)
+		if owner == nil {
+			break
+		}
+		above, ok := c[owner.UID]
+		if !ok {
+			break
+		}
+		o = above
+	}
+	return o
+}
+
+func (a *api) podsOf(ctx context.Context, app model.AppRef) ([]corev1.Pod, error) {
+	ns := namespaceOf(app.Project, app.Environment)
+	c, err := a.controllers(ctx, ns)
+	if err != nil {
+		return nil, err
+	}
+	list, err := a.client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("listing %s's pods: %w", app.Name, err)
+	}
+	whose := a.lineage(ctx, ns)
+	var pods []corev1.Pod
+	for i := range list.Items {
+		if whose.is(app, c.top(&list.Items[i])) {
+			pods = append(pods, list.Items[i])
+		}
+	}
+	if whose.err != nil {
+		return nil, whose.err
+	}
+	slices.SortFunc(pods, func(x, y corev1.Pod) int { return cmp.Compare(x.Name, y.Name) })
+	return pods, nil
+}
+
 func (b *Backend) Check(app model.App) error {
 	_, err := objectsOf(app)
 	return err
 }
 
 func checkNames(app model.App) error {
-	if app.Name == "" {
-		return errors.New("the app has no name")
+	for _, part := range []struct{ key, name string }{{"project", app.Project}, {"environment", app.Environment}, {"name", app.Name}} {
+		if part.name == "" {
+			return fmt.Errorf("the app has no %s", part.key)
+		}
+		if problems := validation.IsDNS1123Label(part.name); len(problems) > 0 {
+			return fmt.Errorf("%s: %q: %s", part.key, part.name, strings.Join(problems, "; "))
+		}
 	}
-	if problems := validation.IsDNS1123Label(app.Name); len(problems) > 0 {
-		return fmt.Errorf("name: %q: %s", app.Name, strings.Join(problems, "; "))
+	ns := namespaceOf(app.Project, app.Environment)
+	if problems := validation.IsDNS1123Label(ns); len(problems) > 0 {
+		return fmt.Errorf("project and environment: %q, their namespace's name: %s", ns, strings.Join(problems, "; "))
 	}
-	if ownNamespace(app.Name) {
-		return fmt.Errorf("name: %q is a namespace of the cluster's own", app.Name)
+	if ownNamespace(ns) {
+		return fmt.Errorf("project and environment: %q is a namespace of the cluster's own", ns)
 	}
 	if err := orchestrator.CheckDefaultHosts(app); err != nil {
 		return err
 	}
-	if app.Chart != "" && len(app.Name) > maxChartApp {
-		return fmt.Errorf("name: %q is longer than %d characters, the most an app with a chart can have", app.Name, maxChartApp)
+	if name := chartName(app.Ref()); app.Chart != "" && len(name) > maxChart {
+		return fmt.Errorf("chart: its name on the cluster, %s, is longer than %d characters; shorten the project's name, the environment's or the app's", name, maxChart)
 	}
 	var claims, cronJobs []string
 	for i, c := range app.Containers {
@@ -158,13 +367,14 @@ func checkNames(app model.App) error {
 			if problems := validation.IsDNS1035Label(v.Name); len(problems) > 0 {
 				return fmt.Errorf("containers: %s: volumes: %q: %s", c.Name, v.Name, strings.Join(problems, "; "))
 			}
-			if slices.Contains(claims, claimOf(c.Name, v.Name)) {
-				return fmt.Errorf("containers: %s: volumes: %s: another volume is %s on the cluster too; rename one", c.Name, v.Name, claimOf(c.Name, v.Name))
+			claim := claimOf(app.Name, c.Name, v.Name)
+			if slices.Contains(claims, claim) {
+				return fmt.Errorf("containers: %s: volumes: %s: another volume is %s on the cluster too; rename one", c.Name, v.Name, claim)
 			}
-			claims = append(claims, claimOf(c.Name, v.Name))
+			claims = append(claims, claim)
 		}
 		for _, cron := range c.Cron {
-			name := cronJobOf(c.Name, cron.Name)
+			name := cronJobOf(app.Name, c.Name, cron.Name)
 			if problems := validation.IsDNS1035Label(cron.Name); len(problems) > 0 {
 				return fmt.Errorf("containers: %s: cron: %q: %s", c.Name, cron.Name, strings.Join(problems, "; "))
 			}
@@ -185,8 +395,8 @@ func checkNames(app model.App) error {
 		if problems := validation.IsDNS1035Label(c.Name); len(problems) > 0 {
 			return fmt.Errorf("containers: %q: %s", c.Name, strings.Join(problems, "; "))
 		}
-		if c.Host != "" && tlsSecret(c.Name) == secretOf(app.Name) && len(app.Secrets) > 0 {
-			return fmt.Errorf("containers: %s: host: its certificate's Secret would be named as the app's, %s; rename one", c.Name, app.Name)
+		if name := objectOf(app.Name, c.Name); len(validation.IsDNS1035Label(name)) > 0 {
+			return fmt.Errorf("containers: %s: %q, its name on the cluster: %s", c.Name, name, strings.Join(validation.IsDNS1035Label(name), "; "))
 		}
 		for variable, v := range c.Env {
 			if problems := validation.IsEnvVarName(variable); len(problems) > 0 {
@@ -200,15 +410,10 @@ func checkNames(app model.App) error {
 	return nil
 }
 
-// objects are an app's objects, as YAML documents: cluster holds its
-// namespace and its HelmChart, each with its namespace, and own the
-// objects of the app's namespace: its Secret, and its containers'
-// objects or its own manifests, each labelled with appLabel.
 type objects struct {
 	cluster, own string
 }
 
-// objectsOf is the objects of app, which it refuses as Check does.
 func objectsOf(app model.App) (objects, error) {
 	if err := checkNames(app); err != nil {
 		return objects{}, err
@@ -217,7 +422,7 @@ func objectsOf(app model.App) (objects, error) {
 	writeDoc(&cluster, map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
-		"metadata":   map[string]any{"name": namespaceOf(app.Name), "labels": labels(app)},
+		"metadata":   map[string]any{"name": namespace(app), "labels": namespaceLabels(app.Project, app.Environment)},
 	})
 	if len(app.Secrets) > 0 {
 		writeDoc(&own, secret(app))
@@ -259,7 +464,9 @@ func writeDoc(b *strings.Builder, v any) {
 	b.Write(data)
 }
 
-func labels(app model.App) map[string]string { return map[string]string{appLabel: app.Name} }
+func namespace(app model.App) string { return namespaceOf(app.Project, app.Environment) }
+
+func appLabels(app model.App) map[string]string { return map[string]string{appLabel: app.Name} }
 
 func secret(app model.App) any {
 	data := map[string]string{}
@@ -269,14 +476,12 @@ func secret(app model.App) any {
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Secret",
-		"metadata":   map[string]any{"name": secretOf(app.Name), "namespace": namespaceOf(app.Name), "labels": labels(app)},
+		"metadata":   map[string]any{"name": secretOf(app.Name), "namespace": namespace(app), "labels": appLabels(app)},
 		"type":       "Opaque",
 		"data":       data,
 	}
 }
 
-// secretsHash is the SHA-256 of the secrets of app that c reads, names
-// and values, and empty if c reads none.
 func secretsHash(app model.App, c model.Container) string {
 	var names []string
 	for _, v := range c.Env {
@@ -295,8 +500,6 @@ func secretsHash(app model.App, c model.Container) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// env is c's environment values in the order of their variables, each
-// secret read from the app's Secret.
 func env(app model.App, c model.Container) []any {
 	var out []any
 	for _, variable := range slices.Sorted(maps.Keys(c.Env)) {
@@ -312,34 +515,28 @@ func env(app model.App, c model.Container) []any {
 	return out
 }
 
-// containerObjects are the objects of the container c: the
-// PersistentVolumeClaims of its volumes, its Deployment, the CronJobs
-// of its scheduled commands, its Service if it has a port, marked with
-// defaultHostLabel if it asks for a default host, its Ingress if it
-// has a host, and another for its default host if it has one.
 func containerObjects(app model.App, c model.Container) []any {
-	labels := labels(app)
+	labels := appLabels(app)
 	labels[containerLabel] = c.Name
+	name := objectOf(app.Name, c.Name)
 	named := func(name string) map[string]any {
-		return map[string]any{"name": name, "namespace": namespaceOf(app.Name), "labels": labels}
+		return map[string]any{"name": name, "namespace": namespace(app), "labels": labels}
 	}
-	meta := func() map[string]any { return named(c.Name) }
+	meta := func() map[string]any { return named(name) }
 	var docs, mounts, volumes []any
 	for _, v := range c.Volumes {
 		docs = append(docs, map[string]any{
 			"apiVersion": "v1",
 			"kind":       "PersistentVolumeClaim",
-			"metadata":   named(claimOf(c.Name, v.Name)),
+			"metadata":   named(claimOf(app.Name, c.Name, v.Name)),
 			"spec": map[string]any{
 				"accessModes": []string{"ReadWriteOnce"},
 				"resources":   map[string]any{"requests": map[string]any{"storage": volumeRequest}},
 			},
 		})
 		mounts = append(mounts, map[string]any{"name": v.Name, "mountPath": v.Path})
-		volumes = append(volumes, map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": claimOf(c.Name, v.Name)}})
+		volumes = append(volumes, map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": claimOf(app.Name, c.Name, v.Name)}})
 	}
-	// runs is a container of c's image, with its environment values and
-	// its volumes.
 	runs := func(name string) map[string]any {
 		out := map[string]any{"name": name, "image": c.Image}
 		if e := env(app, c); len(e) > 0 {
@@ -350,7 +547,6 @@ func containerObjects(app model.App, c model.Container) []any {
 		}
 		return out
 	}
-	// command is a container that runs run.
 	command := func(name string, run model.Command) map[string]any {
 		out := runs(name)
 		out["command"] = run.Command
@@ -374,7 +570,7 @@ func containerObjects(app model.App, c model.Container) []any {
 		probe["periodSeconds"] = 2
 		container["readinessProbe"] = probe
 	}
-	pod := map[string]any{"containers": []any{container}}
+	pod := map[string]any{"enableServiceLinks": false, "containers": []any{container}}
 	if c.StopDelay > 0 {
 		container["lifecycle"] = map[string]any{"preStop": map[string]any{"sleep": map[string]any{"seconds": c.StopDelay}}}
 		pod["terminationGracePeriodSeconds"] = c.StopDelay + gracePeriod
@@ -408,7 +604,7 @@ func containerObjects(app model.App, c model.Container) []any {
 		},
 	})
 	for _, cron := range c.Cron {
-		run := map[string]any{"restartPolicy": "Never", "containers": []any{command(cron.Name, cron.Command)}}
+		run := map[string]any{"restartPolicy": "Never", "enableServiceLinks": false, "containers": []any{command(cron.Name, cron.Command)}}
 		if len(volumes) > 0 {
 			run["volumes"] = volumes
 		}
@@ -418,7 +614,7 @@ func containerObjects(app model.App, c model.Container) []any {
 		docs = append(docs, map[string]any{
 			"apiVersion": "batch/v1",
 			"kind":       "CronJob",
-			"metadata":   named(cronJobOf(c.Name, cron.Name)),
+			"metadata":   named(cronJobOf(app.Name, c.Name, cron.Name)),
 			"spec": map[string]any{
 				"schedule":          cron.Schedule,
 				"concurrencyPolicy": "Forbid",
@@ -448,24 +644,21 @@ func containerObjects(app model.App, c model.Container) []any {
 		},
 	})
 	if c.Host != "" {
-		docs = append(docs, ingress(app.Name, c.Name, c.Port, c.Name, c.Host, tlsSecret(c.Name)))
+		docs = append(docs, ingress(namespace(app), app.Name, c.Name, c.Port, name, c.Host, tlsSecret(app.Name, c.Name)))
 	}
 	if host := app.DefaultHost(c); host != "" {
-		docs = append(docs, defaultHostIngress(app.Name, c.Name, c.Port, host))
+		docs = append(docs, defaultHostIngress(namespace(app), app.Name, c.Name, c.Port, host))
 	}
 	return docs
 }
 
-// ingress is the Ingress called name that serves the port of the
-// Service of the container of the app called app at host, with the
-// certificate kept in secret.
-func ingress(app, container string, port int, name, host, secret string) map[string]any {
+func ingress(namespace, app, container string, port int, name, host, secret string) map[string]any {
 	return map[string]any{
 		"apiVersion": "networking.k8s.io/v1",
 		"kind":       "Ingress",
 		"metadata": map[string]any{
 			"name":        name,
-			"namespace":   namespaceOf(app),
+			"namespace":   namespace,
 			"labels":      map[string]string{appLabel: app, containerLabel: container},
 			"annotations": map[string]string{"cert-manager.io/cluster-issuer": issuer},
 		},
@@ -477,23 +670,17 @@ func ingress(app, container string, port int, name, host, secret string) map[str
 				"http": map[string]any{"paths": []any{map[string]any{
 					"path":     "/",
 					"pathType": "Prefix",
-					"backend":  map[string]any{"service": map[string]any{"name": container, "port": map[string]any{"number": port}}},
+					"backend":  map[string]any{"service": map[string]any{"name": objectOf(app, container), "port": map[string]any{"number": port}}},
 				}}},
 			}},
 		},
 	}
 }
 
-// defaultHostIngress is the Ingress of the default host, host, of the
-// container of the app called app.
-func defaultHostIngress(app, container string, port int, host string) map[string]any {
-	return ingress(app, container, port, defaultHostName(container), host, defaultHostSecret(container))
+func defaultHostIngress(namespace, app, container string, port int, host string) map[string]any {
+	return ingress(namespace, app, container, port, defaultHostName(app, container), host, defaultHostSecret(app, container))
 }
 
-// readiness is the check a replica of c passes before it takes
-// requests: its health check, or else its port accepting a connection,
-// and nil for a container with neither. A GET carries the container's
-// host as its Host header.
 func readiness(c model.Container) map[string]any {
 	switch h := c.Healthcheck; {
 	case h != nil && h.Path != "":
@@ -510,9 +697,6 @@ func readiness(c model.Container) map[string]any {
 	return nil
 }
 
-// readManifests are the manifests in app's directory of them and its
-// subdirectories, in the order of their paths, with each imageVar
-// replaced by the image it names and each object labelled as the app's.
 func readManifests(app model.App) (string, error) {
 	dir := app.Manifests
 	var paths []string
@@ -575,12 +759,6 @@ func readManifests(app model.App) (string, error) {
 	return b.String(), nil
 }
 
-// checkApplied refuses manifests of app that can't be read as they are
-// applied, and an object of them that, read so, has no kind or
-// apiVersion, a kind that doesn't start with a capital or ends in List,
-// a label that isn't a string, no name, or one with a line break, a
-// slash or a percent sign, or . or .., a ConfigMap named recordName,
-// and, for an app with secrets, a Secret named as the one of them.
 func checkApplied(app model.App, manifests string) error {
 	objs, err := parse(manifests)
 	if err != nil {
@@ -600,8 +778,8 @@ func checkApplied(app model.App, manifests string) error {
 			return errors.New("an object has no name")
 		case strings.ContainsAny(name, "\n\r") || len(path.IsValidPathSegmentName(name)) > 0:
 			return fmt.Errorf("an object's name is %q, which no object can have", name)
-		case kind == "ConfigMap" && name == recordName:
-			return fmt.Errorf("the ConfigMap %s is the record of the app's objects; name it otherwise", recordName)
+		case kind == "ConfigMap" && name == recordOf(app.Name):
+			return fmt.Errorf("the ConfigMap %s is the record of the app's objects; name it otherwise", name)
 		case kind == "Secret" && name == secretOf(app.Name) && len(app.Secrets) > 0:
 			return fmt.Errorf("the Secret %s is the one of the app's secrets; name it otherwise", name)
 		}
@@ -609,11 +787,6 @@ func checkApplied(app model.App, manifests string) error {
 	return nil
 }
 
-// label adds app's labels to the metadata of doc, a YAML document, and
-// keeps every other value as it was written. It refuses an object
-// without an apiVersion, a kind or a name, one in a namespace other
-// than the app's, and one with a key of its own, of its metadata or of
-// its labels given twice.
 func label(doc *yaml.Node, app model.App) error {
 	obj := doc.Content[0]
 	if obj.Kind != yaml.MappingNode {
@@ -644,8 +817,8 @@ func label(doc *yaml.Node, app model.App) error {
 	if name := value(meta, "name"); name == nil || name.Kind != yaml.ScalarNode || name.Value == "" {
 		return fmt.Errorf("an object has no name")
 	}
-	if ns := value(meta, "namespace"); ns != nil && ns.Value != "" && ns.Value != namespaceOf(app.Name) {
-		return fmt.Errorf("an object is in namespace %s, not the app's", ns.Value)
+	if ns := value(meta, "namespace"); ns != nil && ns.Value != "" && ns.Value != namespace(app) {
+		return fmt.Errorf("an object is in namespace %s, not the app's, %s", ns.Value, namespace(app))
 	}
 	l := value(meta, "labels")
 	if l == nil || l.Kind != yaml.MappingNode || l.Tag == "!!null" {
@@ -657,7 +830,7 @@ func label(doc *yaml.Node, app model.App) error {
 		}
 		l = value(meta, "labels")
 	}
-	labels := labels(app)
+	labels := appLabels(app)
 	for _, k := range slices.Sorted(maps.Keys(labels)) {
 		v := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: labels[k]}
 		if existing := value(l, k); existing != nil {
@@ -669,7 +842,6 @@ func label(doc *yaml.Node, app model.App) error {
 	return nil
 }
 
-// value is the value of key in the mapping m, or nil.
 func value(m *yaml.Node, key string) *yaml.Node {
 	for i := 0; i+1 < len(m.Content); i += 2 {
 		if m.Content[i].Value == key {
@@ -679,8 +851,6 @@ func value(m *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-// chart is the HelmChart that installs app's chart into the app's
-// namespace, with the app's images as its value images, by name.
 func chart(app model.App) (any, error) {
 	content, err := packChart(app.Chart)
 	if err != nil {
@@ -688,7 +858,7 @@ func chart(app model.App) (any, error) {
 	}
 	spec := map[string]any{
 		"chartContent":    content,
-		"targetNamespace": namespaceOf(app.Name),
+		"targetNamespace": namespace(app),
 	}
 	if len(app.Images) > 0 {
 		values, err := yaml.Marshal(map[string]any{"images": app.Images})
@@ -700,14 +870,11 @@ func chart(app model.App) (any, error) {
 	return map[string]any{
 		"apiVersion": "helm.cattle.io/v1",
 		"kind":       "HelmChart",
-		"metadata":   map[string]any{"name": chartName(app.Name), "namespace": chartNamespace, "labels": labels(app)},
+		"metadata":   map[string]any{"name": chartName(app.Ref()), "namespace": chartNamespace, "labels": chartLabels(app.Ref())},
 		"spec":       spec,
 	}, nil
 }
 
-// packChart is the chart in dir as Helm packs it, a gzipped tar with the
-// chart in a directory named as dir is, in base64. It follows symlinks,
-// and leaves out .git and what the chart's .helmignore names.
 func packChart(dir string) (string, error) {
 	ignore, err := readHelmignore(dir)
 	if err != nil {
@@ -771,10 +938,8 @@ func packChart(dir string) (string, error) {
 	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
 }
 
-// helmignore are the patterns of a chart's .helmignore.
 type helmignore []string
 
-// readHelmignore reads dir's .helmignore, if it has one.
 func readHelmignore(dir string) (helmignore, error) {
 	data, err := os.ReadFile(filepath.Join(dir, ".helmignore"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -792,9 +957,6 @@ func readHelmignore(dir string) (helmignore, error) {
 	return h, nil
 }
 
-// matches reports whether a pattern matches the file at rel, a
-// directory if dir: a pattern ending in / matches directories only, and
-// a pattern matches the whole path or its last element.
 func (h helmignore) matches(rel string, dir bool) bool {
 	rel = filepath.ToSlash(rel)
 	for _, p := range h {

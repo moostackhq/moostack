@@ -8,22 +8,14 @@ import (
 	"github.com/moostackhq/moostack/internal/sshclient"
 )
 
-// Name is the registry name that nodes pull the cluster's own app images
-// from.
 const Name = "moostack.local"
 
-// Port is the registry's port on the control plane's private address.
 const Port = 5000
 
-// KeptImages is how many of an app's images the registry keeps besides
-// the one that runs: the ones pushed last.
 const KeptImages = 3
 
-// LiveTag is the tag of the image of a repository that runs, which the
-// registry always keeps.
 const LiveTag = "live"
 
-// Image is the image of digest in the repository repo, as nodes pull it.
 func Image(repo, digest string) string {
 	return Name + "/" + repo + "@sha256:" + digest
 }
@@ -34,18 +26,13 @@ const (
 	zotConfig  = "/etc/moostack/zot.json"
 )
 
-// zotSHA256 are the checksums of zot's minimal builds, by architecture.
 var zotSHA256 = map[string]string{
 	"amd64": "8a6e77686bc0e7751766c49828cff6c66b115c854d350c9d936b855463f6c973",
 	"arm64": "931d687899cc4b1fcad4c026d2792df6132e6de1b2f329aa730dccee14ec0395",
 }
 
-// downloadLimits bound a download: it fails after 10 minutes, or below
-// 10 KB/s for a minute.
 const downloadLimits = "--max-time 600 --speed-limit 10240 --speed-time 60"
 
-// ZotScript installs zot on the control plane, of architecture arch,
-// listening on its private address, and waits until it answers.
 func ZotScript(arch string, private netip.Addr) string {
 	listen := netip.AddrPortFrom(private, Port)
 	config, err := json.Marshal(map[string]any{
@@ -110,9 +97,6 @@ journalctl -u %[4]s -n 20 --no-pager >&2
 exit 1`, sshclient.ShellQuote(url), zotSHA256[arch], config, zotUnit, unit, listen, downloadLimits, zotConfig)
 }
 
-// ZotUninstallScript removes zot and its images from the control plane,
-// after waiting up to a minute for an install still running to end. The
-// quotes in it keep its own command line from matching its pgrep pattern.
 const ZotUninstallScript = `for i in $(seq 60); do
 	pgrep -f 'zot[.]downloa[d]' >/dev/null || break
 	sleep 1

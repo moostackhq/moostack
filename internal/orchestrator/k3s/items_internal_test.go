@@ -7,6 +7,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -79,14 +80,11 @@ func TestTheReasonOfAReplicaIsOfItsFirstInitContainerThatIsntThroughOrElseOfItsC
 	}
 }
 
-// behind is a pod with a UID of its own whose container has the state.
 func behind(uid string, state corev1.ContainerState) corev1.Pod {
 	return corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid)}, Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{State: state}}}}
 }
 
 func TestTheStateOfReplicasIsHowManyRunAndTheReasonOfTheOneFurthestBehind(t *testing.T) {
-	// Each replica is behind for another reason, the furthest behind
-	// last: the state has the last one's reason.
 	order := []struct {
 		pod  corev1.Pod
 		want string
@@ -123,7 +121,6 @@ func TestTheStateOfReplicasIsHowManyRunAndTheReasonOfTheOneFurthestBehind(t *tes
 	}
 }
 
-// podOf is a pod controlled by the object with the UID owner.
 func podOf(owner, name string, ready, deleted bool, phase corev1.PodPhase) corev1.Pod {
 	controls := true
 	p := corev1.Pod{
@@ -232,8 +229,6 @@ func TestItemsAreToldAtEachReadAndThoseLeftWaitedForAsFailedInTheirLastState(t *
 	}
 }
 
-// stoppingPod is a pod with the labels, controlled by the object of
-// the kind and name, or by none if kind is empty.
 func stoppingPod(name, kind, owner string, labels map[string]string) corev1.Pod {
 	p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
 	if kind != "" {
@@ -252,9 +247,11 @@ func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePo
 		return labels
 	}
 	for want, p := range map[string]corev1.Pod{
-		"web":                      stoppingPod("web-5d4f8c7b9-x", "ReplicaSet", "web-5d4f8c7b9", hash(map[string]string{containerLabel: "web"})),
+		"web":                      stoppingPod("shop-web-5d4f8c7b9-x", "ReplicaSet", "shop-web-5d4f8c7b9", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
+		"deployment/web":           stoppingPod("web-5d4f8c7b9-x", "ReplicaSet", "web-5d4f8c7b9", hash(map[string]string{containerLabel: "web"})),
+		"deployment/blog-web":      stoppingPod("blog-web-5d4f8c7b9-x", "ReplicaSet", "blog-web-5d4f8c7b9", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
 		"deployment/api":           stoppingPod("api-5d4f8c7b9-x", "ReplicaSet", "api-5d4f8c7b9", hash(nil)),
-		"deployment/web-admin":     stoppingPod("web-admin-5d4f8c7b9-x", "ReplicaSet", "web-admin-5d4f8c7b9", hash(map[string]string{containerLabel: "web"})),
+		"deployment/shop-web-adm":  stoppingPod("shop-web-adm-5d4f8c7b9-x", "ReplicaSet", "shop-web-adm-5d4f8c7b9", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
 		"replicaset/bare":          stoppingPod("bare-x", "ReplicaSet", "bare", nil),
 		"replicaset/-5d4f8c7b9":    stoppingPod("hash-x", "ReplicaSet", "-5d4f8c7b9", hash(nil)),
 		"deployment/set":           stoppingPod("set-5d4f8c7b9-x", "ReplicaSet", "set-5d4f8c7b9", hash(nil)),
@@ -266,7 +263,7 @@ func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePo
 		"pod/once":                 stoppingPod("once", "", "", nil),
 		"certificate challenge":    stoppingPod("cm-acme-http-solver-x", "Challenge", "web-tls-1-2816906324-389001965", map[string]string{"acme.cert-manager.io/http01-solver": "true"}),
 		"challenge/web-tls-1-1-1":  stoppingPod("solver", "Challenge", "web-tls-1-1-1", map[string]string{"acme.cert-manager.io/http01-solver": "false"}),
-		"pod/web-5d4f8c7b9-orphan": stoppingPod("web-5d4f8c7b9-orphan", "", "", hash(map[string]string{containerLabel: "web"})),
+		"pod/web-5d4f8c7b9-orphan": stoppingPod("web-5d4f8c7b9-orphan", "", "", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
 	} {
 		if got := stoppingItem(p); got != want {
 			t.Errorf("the item of the pod %s is %q, want %q", p.Name, got, want)
@@ -276,9 +273,9 @@ func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePo
 
 func TestTheStoppingItemsAreThePodsLeftCountedByWhatControlsThemButForOnesThatEndedAndArentDeleted(t *testing.T) {
 	web := func(name string) corev1.Pod {
-		return stoppingPod(name, "ReplicaSet", "web-abc", map[string]string{"pod-template-hash": "abc", containerLabel: "web"})
+		return stoppingPod(name, "ReplicaSet", "shop-web-abc", map[string]string{"pod-template-hash": "abc", appLabel: "shop", containerLabel: "web"})
 	}
-	before := stoppingPod("web-old-x", "ReplicaSet", "web-old", map[string]string{"pod-template-hash": "old", containerLabel: "web"})
+	before := stoppingPod("web-old-x", "ReplicaSet", "shop-web-old", map[string]string{"pod-template-hash": "old", appLabel: "shop", containerLabel: "web"})
 	is := func(p corev1.Pod, phase corev1.PodPhase, deleted bool) corev1.Pod {
 		p.Status.Phase = phase
 		if deleted {
@@ -319,7 +316,7 @@ func BenchmarkTheStoppingItemsOf50ContainersOf10ReplicasWithOnesOfBefore(b *test
 		name := fmt.Sprintf("container-%d", c)
 		for r := range 10 {
 			hash := fmt.Sprintf("hash%d", r%3)
-			pods = append(pods, stoppingPod(fmt.Sprintf("%s-%s-%d", name, hash, r), "ReplicaSet", name+"-"+hash, map[string]string{"pod-template-hash": hash, containerLabel: name}))
+			pods = append(pods, stoppingPod(fmt.Sprintf("shop-%s-%s-%d", name, hash, r), "ReplicaSet", "shop-"+name+"-"+hash, map[string]string{"pod-template-hash": hash, appLabel: "shop", containerLabel: name}))
 		}
 	}
 	for b.Loop() {
@@ -371,26 +368,29 @@ func TestTheItemOfAPodOnADrainedNodeIsItsAppAndItsItemOrTheNameAloneOfWhatTheClu
 		return p
 	}
 	hash := map[string]string{"pod-template-hash": "5d4f8c7b9"}
-	container := map[string]string{"pod-template-hash": "5d4f8c7b9", containerLabel: "web"}
-	for want, p := range map[string]corev1.Pod{
-		"shop-web":                   in("shop", stoppingPod("web-5d4f8c7b9-x", "ReplicaSet", "web-5d4f8c7b9", container)),
-		"shop-deployment/api":        in("shop", stoppingPod("api-5d4f8c7b9-x", "ReplicaSet", "api-5d4f8c7b9", hash)),
-		"shop-statefulset/db":        in("shop", stoppingPod("db-0", "StatefulSet", "db", nil)),
-		"shop-job/web-backup-2938":   in("shop", stoppingPod("web-backup-2938-x", "Job", "web-backup-2938", nil)),
-		"shop-pod/once":              in("shop", stoppingPod("once", "", "", nil)),
-		"kubernetes-web":             in("kubernetes", stoppingPod("web-5d4f8c7b9-y", "ReplicaSet", "web-5d4f8c7b9", container)),
-		"coredns":                    in("kube-system", stoppingPod("coredns-5d4f8c7b9-x", "ReplicaSet", "coredns-5d4f8c7b9", hash)),
-		"console":                    in("kube-system", stoppingPod("console-5d4f8c7b9-x", "ReplicaSet", "console-5d4f8c7b9", map[string]string{"pod-template-hash": "5d4f8c7b9", containerLabel: "console"})),
-		"helm-install-traefik":       in("kube-system", stoppingPod("helm-install-traefik-x", "Job", "helm-install-traefik", nil)),
-		"cert-manager-webhook":       in("cert-manager", stoppingPod("cert-manager-webhook-5d4f8c7b9-x", "ReplicaSet", "cert-manager-webhook-5d4f8c7b9", hash)),
-		"lease-holder":               in("kube-node-lease", stoppingPod("lease-holder", "", "", nil)),
-		"registry":                   in("default", stoppingPod("registry-0", "StatefulSet", "registry", nil)),
-		"certificate challenge":      in("kube-system", stoppingPod("cm-acme-http-solver-x", "Challenge", "moostack-addresses-1-2816906324-389001965", map[string]string{"acme.cert-manager.io/http01-solver": "true"})),
-		"shop-certificate challenge": in("shop", stoppingPod("cm-acme-http-solver-y", "Challenge", "web-tls-1-123-456", map[string]string{"acme.cert-manager.io/http01-solver": "true"})),
-		"shop-challenge/web-tls-1":   in("shop", stoppingPod("solver-z", "Challenge", "web-tls-1", map[string]string{"acme.cert-manager.io/http01-solver": "false"})),
+	container := map[string]string{"pod-template-hash": "5d4f8c7b9", appLabel: "shop", containerLabel: "web"}
+	for want, c := range map[string]struct {
+		app string
+		pod corev1.Pod
+	}{
+		"shop-web":                 {"shop", in("acme-prod", stoppingPod("shop-web-5d4f8c7b9-x", "ReplicaSet", "shop-web-5d4f8c7b9", container))},
+		"shop-deployment/api":      {"shop", in("acme-prod", stoppingPod("api-5d4f8c7b9-x", "ReplicaSet", "api-5d4f8c7b9", hash))},
+		"shop-statefulset/db":      {"shop", in("acme-prod", stoppingPod("db-0", "StatefulSet", "db", nil))},
+		"shop-job/web-backup-2938": {"shop", in("acme-prod", stoppingPod("web-backup-2938-x", "Job", "web-backup-2938", nil))},
+		"shop-pod/once":            {"shop", in("acme-prod", stoppingPod("once", "", "", nil))},
+		"deployment/stray":         {"", in("acme-prod", stoppingPod("stray-5d4f8c7b9-y", "ReplicaSet", "stray-5d4f8c7b9", hash))},
+		"pod/alone":                {"", in("elsewhere", stoppingPod("alone", "", "", nil))},
+		"coredns":                  {"", in("kube-system", stoppingPod("coredns-5d4f8c7b9-x", "ReplicaSet", "coredns-5d4f8c7b9", hash))},
+		"console":                  {"", in("kube-system", stoppingPod("console-5d4f8c7b9-x", "ReplicaSet", "console-5d4f8c7b9", map[string]string{"pod-template-hash": "5d4f8c7b9", containerLabel: "console"}))},
+		"helm-install-traefik":     {"", in("kube-system", stoppingPod("helm-install-traefik-x", "Job", "helm-install-traefik", nil))},
+		"cert-manager-webhook":     {"", in("cert-manager", stoppingPod("cert-manager-webhook-5d4f8c7b9-x", "ReplicaSet", "cert-manager-webhook-5d4f8c7b9", hash))},
+		"lease-holder":             {"", in("kube-node-lease", stoppingPod("lease-holder", "", "", nil))},
+		"registry":                 {"", in("default", stoppingPod("registry-0", "StatefulSet", "registry", nil))},
+		"certificate challenge":    {"", in("acme-prod", stoppingPod("cm-acme-http-solver-y", "Challenge", "shop-web-tls-1-123-456", map[string]string{"acme.cert-manager.io/http01-solver": "true"}))},
+		"challenge/shop-web-tls-1": {"", in("acme-prod", stoppingPod("solver-z", "Challenge", "shop-web-tls-1", map[string]string{"acme.cert-manager.io/http01-solver": "false"}))},
 	} {
-		if got := drainingItem(p); got != want {
-			t.Errorf("the item of the pod %s/%s is %q, want %q", p.Namespace, p.Name, got, want)
+		if got := drainingItem(c.pod, c.app); got != want {
+			t.Errorf("the item of the pod %s/%s of the app %q is %q, want %q", c.pod.Namespace, c.pod.Name, c.app, got, want)
 		}
 	}
 }
@@ -414,20 +414,21 @@ func TestItemsOfADrainThatAreNoLongerReadAreToldAsMoved(t *testing.T) {
 	}
 }
 
-func TestPodsOfTwoNamespacesThatADrainNamesAlikeAreOneItemWithTheReplicasOfBoth(t *testing.T) {
+func TestPodsOfTwoAppsThatADrainNamesAlikeAreOneItemWithTheReplicasOfBoth(t *testing.T) {
 	in := func(namespace string, p corev1.Pod) corev1.Pod {
 		p.Namespace = namespace
 		return p
 	}
-	labels := func(container string) map[string]string {
-		return map[string]string{"pod-template-hash": "abc", containerLabel: container}
+	labels := func(app, container string) map[string]string {
+		return map[string]string{"pod-template-hash": "abc", appLabel: app, containerLabel: container}
 	}
 	pods := []corev1.Pod{
-		in("shop", stoppingPod("web-api-abc-1", "ReplicaSet", "web-api-abc", labels("web-api"))),
-		in("shop-web", stoppingPod("api-abc-1", "ReplicaSet", "api-abc", labels("api"))),
-		in("shop", stoppingPod("web-api-abc-2", "ReplicaSet", "web-api-abc", labels("web-api"))),
+		in("acme-prod", stoppingPod("shop-web-api-abc-1", "ReplicaSet", "shop-web-api-abc", labels("shop", "web-api"))),
+		in("acme-staging", stoppingPod("shop-web-api-abc-1", "ReplicaSet", "shop-web-api-abc", labels("shop-web", "api"))),
+		in("acme-prod", stoppingPod("shop-web-api-abc-2", "ReplicaSet", "shop-web-api-abc", labels("shop", "web-api"))),
 	}
-	if got, want := stoppingBy(pods, drainingItem), []item{{name: "shop-web-api", state: "3 replicas stopping"}}; !slices.Equal(got, want) {
+	byLabel := func(p corev1.Pod) string { return drainingItem(p, p.Labels[appLabel]) }
+	if got, want := stoppingBy(pods, byLabel), []item{{name: "shop-web-api", state: "3 replicas stopping"}}; !slices.Equal(got, want) {
 		t.Errorf("the items of the drain are %+v, want %+v", got, want)
 	}
 }
@@ -436,14 +437,54 @@ func BenchmarkTheItemsOfADrainOf500PodsOf50Apps(b *testing.B) {
 	var pods []corev1.Pod
 	for a := range 50 {
 		for r := range 10 {
-			p := stoppingPod(fmt.Sprintf("web-hash-%d", r), "ReplicaSet", "web-hash", map[string]string{"pod-template-hash": "hash", containerLabel: "web"})
-			p.Namespace = fmt.Sprintf("app-%d", a)
+			app := fmt.Sprintf("app%d", a)
+			p := stoppingPod(fmt.Sprintf("%s-web-hash-%d", app, r), "ReplicaSet", app+"-web-hash", map[string]string{"pod-template-hash": "hash", appLabel: app, containerLabel: "web"})
+			p.Namespace = "acme-prod"
 			pods = append(pods, p)
 		}
 	}
+	byLabel := func(p corev1.Pod) string { return drainingItem(p, p.Labels[appLabel]) }
 	for b.Loop() {
-		if got := stoppingBy(pods, drainingItem); len(got) != 50 {
+		if got := stoppingBy(pods, byLabel); len(got) != 50 {
 			b.Fatalf("%d items, want 50", len(got))
+		}
+	}
+}
+
+func TestAnObjectIsOfTheAppItsLabelNamesOrElseTheOneOfItsReleaseInTheNamespace(t *testing.T) {
+	for _, c := range []struct {
+		label, release, in, want string
+	}{
+		{"", "", "", ""},
+		{"shop", "", "", "shop"},
+		{"", "acme-prod-shop", "acme-prod", "shop"},
+		{"blog", "acme-prod-shop", "acme-prod", "blog"},
+		{"", "acme-prod-", "acme-prod", ""},
+		{"", "theirs", "acme-prod", ""},
+		{"", "acme-production-shop", "acme-prod", ""},
+		{"", "acme-prod-eu-api", "acme-prod-eu", ""},
+		{"", "acme-prod-shop", "", ""},
+	} {
+		meta := metav1.ObjectMeta{Namespace: "acme-prod", Labels: map[string]string{}, Annotations: map[string]string{}}
+		if c.label != "" {
+			meta.Labels[appLabel] = c.label
+		}
+		if c.release != "" {
+			meta.Annotations[releaseAnnotation] = c.release
+		}
+		if c.in != "" {
+			meta.Annotations[releaseNamespaceAnnotation] = c.in
+		}
+		if got := appOf("acme-prod", &meta); got != c.want {
+			t.Errorf("an object labelled %q of the release %q of %q is of the app %q, want %q", c.label, c.release, c.in, got, c.want)
+		}
+		environments := map[string]environment{"acme-prod": {"acme", "prod"}}
+		want := "acme-prod"
+		if c.want != "" {
+			want = "acme/prod/" + c.want
+		}
+		if got := servedAs(environments, networkingv1.Ingress{ObjectMeta: meta}); got != want {
+			t.Errorf("an Ingress labelled %q of the release %q is served as %q, want %q", c.label, c.release, got, want)
 		}
 	}
 }

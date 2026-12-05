@@ -162,7 +162,6 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return err
 	}
-	// From here on, a failure removes the directory Init made.
 	created := false
 	defer func() {
 		if !created {
@@ -237,11 +236,8 @@ func clusterUse(env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// temporaryPatterns are the files a write leaves behind when it is cut
-// off: clusterdir's and the secret store's.
 const temporaryPatterns = "*.tmp\n." + secretstore.FileName + ".*\n"
 
-// ignoreTemporaryFiles adds temporaryPatterns to dir's .gitignore.
 func ignoreTemporaryFiles(dir string) error {
 	f, err := os.OpenFile(filepath.Join(dir, ".gitignore"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
 	if err != nil {
@@ -251,8 +247,6 @@ func ignoreTemporaryFiles(dir string) error {
 	return errors.Join(err, f.Close())
 }
 
-// existsError refuses dir, which exists, saying how to clear it if it
-// has no commit, as when a cluster init was cut off.
 func existsError(ctx context.Context, dir string) error {
 	err := fmt.Errorf("%s %w", dir, clusterdir.ErrExists)
 	if repo, oerr := gitrepo.Open(ctx, dir); oerr != nil {

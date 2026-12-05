@@ -32,7 +32,6 @@ import (
 
 var update = flag.Bool("update", false, "write the golden files")
 
-// files writes the files, by path, below root.
 func files(t *testing.T, root string, content map[string]string) string {
 	t.Helper()
 	for name, data := range content {
@@ -47,7 +46,6 @@ func files(t *testing.T, root string, content map[string]string) string {
 	return root
 }
 
-// webChart is a chart's directory, named web-chart.
 func webChart(t *testing.T) string {
 	return files(t, filepath.Join(t.TempDir(), "web-chart"), map[string]string{
 		"Chart.yaml":            "apiVersion: v2\nname: web\nversion: 0.1.0\n",
@@ -122,6 +120,7 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 			},
 		},
 	} {
+		app.Project, app.Environment = "acme", "prod"
 		cluster, own, err := k3s.Objects(app)
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
@@ -163,123 +162,123 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		app  model.App
 		want string
 	}{
-		"an app of containers":                   {model.App{Name: "shop", Containers: web}, ""},
-		"no name":                                {model.App{Containers: web}, "the app has no name"},
-		"a name of 63 characters":                {model.App{Name: long, Containers: web}, ""},
-		"a name of 64 characters":                {model.App{Name: long + "a", Containers: web}, `name: "` + long + `a": must be no more than 63 characters`},
-		"a name with a capital":                  {model.App{Name: "Shop", Containers: web}, `name: "Shop": a lowercase RFC 1123 label`},
-		"a name that starts with a digit":        {model.App{Name: "1shop", Containers: web}, ""},
-		"the namespace default":                  {model.App{Name: "default", Containers: web}, `name: "default" is a namespace of the cluster's own`},
-		"the namespace cert-manager":             {model.App{Name: "cert-manager", Containers: web}, `name: "cert-manager" is a namespace of the cluster's own`},
-		"the namespace kube-system":              {model.App{Name: "kube-system", Containers: web}, `name: "kube-system" is a namespace of the cluster's own`},
-		"a name that starts with kube-":          {model.App{Name: "kube-web", Containers: web}, `name: "kube-web" is a namespace of the cluster's own`},
-		"a name that starts with kube":           {model.App{Name: "kubernetes", Containers: web}, ""},
-		"a chart's name of 46 characters":        {model.App{Name: long[:46], Chart: chart}, ""},
-		"a chart's name of 47 characters":        {model.App{Name: long[:47], Chart: chart}, `name: "` + long[:47] + `" is longer than 46 characters, the most an app with a chart can have`},
-		"a name of 47 characters without chart":  {model.App{Name: long[:47], Containers: web}, ""},
-		"a container's name with a capital":      {model.App{Name: "shop", Containers: []model.Container{{Name: "Web", Image: "i"}}}, `containers: "Web": a DNS-1035 label`},
-		"a container's name that starts a digit": {model.App{Name: "shop", Containers: []model.Container{{Name: "1web", Image: "i"}}}, `containers: "1web": a DNS-1035 label`},
-		"a certificate's Secret named as the app's, with secrets": {
-			model.App{Name: "web-tls", Containers: web, Secrets: map[string]string{"A": "1"}},
-			"containers: web: host: its certificate's Secret would be named as the app's, web-tls; rename one",
-		},
-		"a certificate's Secret named as the app's, without secrets": {model.App{Name: "web-tls", Containers: web}, ""},
-		"a container named as the app's Secret would be, without a host": {
-			model.App{Name: "web-tls", Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}, Secrets: map[string]string{"A": "1"}}, "",
-		},
+		"an app of containers":                             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: web}, ""},
+		"no name":                                          {model.App{Project: "acme", Environment: "main", Containers: web}, "the app has no name"},
+		"no project":                                       {model.App{Environment: "main", Name: "shop", Containers: web}, "the app has no project"},
+		"no environment":                                   {model.App{Project: "acme", Name: "shop", Containers: web}, "the app has no environment"},
+		"a project with a capital":                         {model.App{Project: "Acme", Environment: "main", Name: "shop", Containers: web}, `project: "Acme": a lowercase RFC 1123 label`},
+		"an environment with a dot":                        {model.App{Project: "acme", Environment: "eu.prod", Name: "shop", Containers: web}, `environment: "eu.prod": must not contain dots`},
+		"a namespace's name of 63 characters":              {model.App{Project: long[:31], Environment: long[:31], Name: "shop", Containers: web}, ""},
+		"a namespace's name of 64 characters":              {model.App{Project: long[:32], Environment: long[:31], Name: "shop", Containers: web}, `project and environment: "` + long[:32] + "-" + long[:31] + `", their namespace's name: must be no more than 63 characters`},
+		"a name of 63 characters with a chart":             {model.App{Project: "a", Environment: "b", Name: long[:46], Chart: chart}, ""},
+		"a container's object's name of 63 characters":     {model.App{Project: "acme", Environment: "main", Name: long[:59], Containers: web}, ""},
+		"a container's object's name of 64 characters":     {model.App{Project: "acme", Environment: "main", Name: long[:60], Containers: web}, `containers: web: "` + long[:60] + `-web", its name on the cluster: must be no more than 63 characters`},
+		"a name of 64 characters":                          {model.App{Project: "acme", Environment: "main", Name: long + "a", Containers: web}, `name: "` + long + `a": must be no more than 63 characters`},
+		"a name with a capital":                            {model.App{Project: "acme", Environment: "main", Name: "Shop", Containers: web}, `name: "Shop": a lowercase RFC 1123 label`},
+		"a name that starts with a digit":                  {model.App{Project: "acme", Environment: "main", Name: "1shop", Containers: web}, `containers: web: "1shop-web", its name on the cluster: a DNS-1035 label`},
+		"a name that starts with a digit, with a chart":    {model.App{Project: "acme", Environment: "main", Name: "1shop", Chart: chart}, ""},
+		"the namespace cert-manager":                       {model.App{Project: "cert", Environment: "manager", Name: "shop", Containers: web}, `project and environment: "cert-manager" is a namespace of the cluster's own`},
+		"the namespace kube-system":                        {model.App{Project: "kube", Environment: "system", Name: "shop", Containers: web}, `project and environment: "kube-system" is a namespace of the cluster's own`},
+		"a namespace that starts with kube-":               {model.App{Project: "kube", Environment: "web", Name: "shop", Containers: web}, `project and environment: "kube-web" is a namespace of the cluster's own`},
+		"an app named as a namespace of the cluster's own": {model.App{Project: "acme", Environment: "main", Name: "kube-system", Containers: web}, ""},
+		"a namespace that starts with kube":                {model.App{Project: "kubernetes", Environment: "main", Name: "shop", Containers: web}, ""},
+		"a chart's name of 50 characters":                  {model.App{Project: "p", Environment: "e", Name: long[:46], Chart: chart}, ""},
+		"a chart's name of 51 characters":                  {model.App{Project: "p", Environment: "e", Name: long[:47], Chart: chart}, "chart: its name on the cluster, p-e-" + long[:47] + ", is longer than 50 characters; shorten the project's name, the environment's or the app's"},
+		"a name of 47 characters without chart":            {model.App{Project: "p", Environment: "e", Name: long[:47], Containers: web}, ""},
+		"a container's name with a capital":                {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "Web", Image: "i"}}}, `containers: "Web": a DNS-1035 label`},
+		"a container's name that starts a digit":           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "1web", Image: "i"}}}, `containers: "1web": a DNS-1035 label`},
 		"a default host without a port": {
-			model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true}}},
+			model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true}}},
 			"containers: web: default_host: the container has no port",
 		},
-		"a default host's label of 63 characters": {model.App{Name: long[:59], Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}}, ""},
+		"a default host's label of 63 characters": {model.App{Project: "acme", Environment: "main", Name: long[:59], Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}}, ""},
 		"a default host's label of 64 characters": {
-			model.App{Name: long[:60], Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}},
+			model.App{Project: "acme", Environment: "main", Name: long[:60], Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}},
 			"containers: web: default_host: " + long[:60] + "-web is longer than 63 characters; shorten the app's name or the container's",
 		},
-		"a label of 64 characters that no container asks for": {model.App{Name: long[:60], Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}}, ""},
+		"a label of 63 characters that no container asks for": {model.App{Project: "acme", Environment: "main", Name: long[:59], Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}}, ""},
 		"a default host of 253 characters": {
-			model.App{Name: "shop", Domain: domainOf(253 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}}, "",
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(253 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}}, "",
 		},
 		"a default host of 254 characters": {
-			model.App{Name: "shop", Domain: domainOf(254 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}},
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(254 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}},
 			"containers: web: default_host: shop-web under the cluster domain is longer than 253 characters; shorten the app's name or the container's",
 		},
 		"a domain of 254 characters that no container asks for a host under": {
-			model.App{Name: "shop", Domain: domainOf(254), Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}}, "",
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(254), Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}}, "",
 		},
 		"a default host that is the host of a container of the app": {
-			model.App{Name: "shop", Domain: "c1.example.com", Containers: []model.Container{
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{
 				{Name: "api", Image: "i", Port: 80, Host: "shop-web.c1.example.com"},
 				{Name: "web", Image: "i", Port: 80, DefaultHost: true},
 			}},
 			"containers: web: default_host: shop-web.c1.example.com is api's host already",
 		},
 		"a default host that is the container's own host": {
-			model.App{Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Host: "shop-web.c1.example.com", DefaultHost: true}}},
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Host: "shop-web.c1.example.com", DefaultHost: true}}},
 			"containers: web: default_host: shop-web.c1.example.com is web's host already",
 		},
 		"a host that would be a default host under another domain": {
-			model.App{Name: "shop", Domain: "c2.example.com", Containers: []model.Container{
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c2.example.com", Containers: []model.Container{
 				{Name: "api", Image: "i", Port: 80, Host: "shop-web.c1.example.com"},
 				{Name: "web", Image: "i", Port: 80, DefaultHost: true},
 			}}, "",
 		},
-		"nothing to run":                                     {model.App{Name: "shop"}, "the app has no containers, manifests or chart"},
-		"a directory without manifests":                      {model.App{Name: "shop", Manifests: noManifests}, noManifests + " has no manifests, files ending in .yaml, .yml or .json"},
-		"manifests without objects":                          {model.App{Name: "shop", Manifests: noObjects}, noObjects + " has no objects"},
-		"an object without metadata":                         {model.App{Name: "shop", Manifests: noMetadata}, filepath.Join(noMetadata, "a.yaml") + ": an object has no metadata"},
-		"manifests that aren't YAML":                         {model.App{Name: "shop", Manifests: notYAML}, filepath.Join(notYAML, "a.yaml") + ": yaml: "},
-		"manifests that aren't there":                        {model.App{Name: "shop", Manifests: filepath.Join(noObjects, "absent")}, "no such file or directory"},
-		"the image named without a build":                    {model.App{Name: "shop", Manifests: withImage}, filepath.Join(withImage, "a.yaml") + " names ${image:web}, but the app builds no web"},
-		"an image named that another name is built under":    {model.App{Name: "shop", Manifests: withImage, Images: map[string]string{"api": "example.test/shop"}}, filepath.Join(withImage, "a.yaml") + " names ${image:web}, but the app builds no web"},
-		"an environment variable with an equals sign":        {model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A=B": {Value: "1"}}}}}, `containers: web: env: "A=B": `},
-		"a secret the app doesn't have":                      {model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"C": "1"}}, "containers: web: env: A: the app has no secret B"},
-		"a volume's name with a capital":                     {model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}}}, `containers: web: volumes: "Data": `},
-		"two volumes of one claim":                           {model.App{Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Volumes: []model.Volume{{Name: "b-c", Path: "/d"}}}, {Name: "a-b", Image: "i", Volumes: []model.Volume{{Name: "c", Path: "/d"}}}}}, "containers: a-b: volumes: c: another volume is a-b-c on the cluster too; rename one"},
-		"a scheduled command's name with a capital":          {model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Cron: []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *"}}}}}, `containers: web: cron: "Nightly": `},
-		"two scheduled commands of one CronJob":              {model.App{Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Cron: []model.Cron{{Name: "b-c", Schedule: "0 3 * * *"}}}, {Name: "a-b", Image: "i", Cron: []model.Cron{{Name: "c", Schedule: "0 3 * * *"}}}}}, "containers: a-b: cron: c: another scheduled command is a-b-c on the cluster too; rename one"},
-		"a CronJob's name of 52 characters":                  {model.App{Name: "shop", Containers: []model.Container{{Name: long[:40], Image: "i", Cron: []model.Cron{{Name: long[:11], Schedule: "0 3 * * *"}}}}}, ""},
-		"a CronJob's name of 53 characters":                  {model.App{Name: "shop", Containers: []model.Container{{Name: long[:40], Image: "i", Cron: []model.Cron{{Name: long[:12], Schedule: "0 3 * * *"}}}}}, " is longer than 52 characters; shorten a name"},
-		"a container named as its command before the start":  {model.App{Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i", PreStart: &model.Command{Command: []string{"a"}}}}}, "containers: pre-start: its command before the start is named so on the cluster; name the container otherwise"},
-		"a container named pre-start without such a command": {model.App{Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i"}}}, ""},
-		"a secret the app has":                               {model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"B": ""}}, ""},
-		"the image named with a build":                       {model.App{Name: "shop", Manifests: withImage, Images: map[string]string{"web": "example.test/shop"}}, ""},
-		"a chart that isn't there":                           {model.App{Name: "shop", Chart: filepath.Join(noObjects, "absent")}, "no such file or directory"},
-		"a chart that links back to itself":                  {model.App{Name: "shop", Chart: looping}, "links back to"},
-		"an object in another namespace":                     {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: other}\n"})}, "an object is in namespace other, not the app's"},
-		"an object in the app's namespace":                   {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: shop}\n"})}, ""},
-		"an object without a kind":                           {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nmetadata: {name: c}\n"})}, "an object has no kind"},
-		"an object without an apiVersion":                    {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "kind: ConfigMap\nmetadata: {name: c}\n"})}, "an object has no apiVersion"},
-		"an object without a name":                           {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {}\n"})}, "an object has no name"},
-		"a ConfigMap named as the record":                    {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: moostack-objects}\n"})}, "the ConfigMap moostack-objects is the record of the app's objects; name it otherwise"},
-		"a Secret named as the record":                       {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: Secret\nmetadata: {name: moostack-objects}\n"})}, ""},
-		"an object named with a slash":                       {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"a/b\"}\n"})}, `an object's name is "a/b", which no object can have`},
-		"an object named with a space":                       {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"my config\"}\n"})}, ""},
-		"an object named with a line break":                  {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"my\\nconfig\"}\n"})}, `an object's name is "my\nconfig", which no object can have`},
-		"an object named with a percent sign":                {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"a%b\"}\n"})}, `an object's name is "a%b", which no object can have`},
-		"an object named with two dots":                      {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"..\"}\n"})}, `an object's name is "..", which no object can have`},
-		"a Secret named as the one of the app's secrets":     {model.App{Name: "shop", Secrets: map[string]string{"A": "1"}, Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: Secret\nmetadata: {name: shop}\n"})}, "the Secret shop is the one of the app's secrets; name it otherwise"},
-		"a Secret named as the app, which has no secrets":    {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: Secret\nmetadata: {name: shop}\n"})}, ""},
-		"two containers of one name":                         {model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "i"}, {Name: "api", Image: "i"}, {Name: "web", Image: "j"}}}, "containers: web is the name of two containers"},
-		"the app's label given twice":                        {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, labels: {moostack.dev/app: a, moostack.dev/app: b}}\n"})}, "an object has moostack.dev/app twice"},
-		"a kind that is a number":                            {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: 5\nmetadata: {name: c}\n"})}, "an object has no kind or no apiVersion"},
-		"a kind in lower case":                               {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: configmap\nmetadata: {name: c}\n"})}, "an object's kind is configmap, which is no kind of one object"},
-		"a list":                                             {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMapList\nmetadata: {name: c}\n"})}, "an object's kind is ConfigMapList, which is no kind of one object"},
-		"a label that is a number":                           {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, labels: {tier: 1}}\n"})}, "configmap/c has a label that isn't a string; quote its value"},
-		"manifests of an app named on":                       {model.App{Name: "on", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
-		"manifests of an app named no":                       {model.App{Name: "no", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
-		"manifests of an app named yes":                      {model.App{Name: "yes", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
-		"manifests of an app named off":                      {model.App{Name: "off", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
-		"manifests of an app named y":                        {model.App{Name: "y", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
-		"manifests of an app named n":                        {model.App{Name: "n", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
-		"manifests of an app named true":                     {model.App{Name: "true", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
-		"manifests of an app named null":                     {model.App{Name: "null", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
-		"an object that is a sequence":                       {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "- apiVersion: v1\n"})}, "an object isn't a mapping"},
-		"metadata given twice":                               {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\nmetadata: {name: d}\n"})}, "an object has metadata twice"},
-		"a label given twice":                                {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, labels: {a: b}, labels: {c: d}}\n"})}, "an object has labels twice"},
-		"an object whose name is a sequence":                 {model.App{Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: [c]}\n"})}, "an object has no name"},
+		"nothing to run":                                                        {model.App{Project: "acme", Environment: "main", Name: "shop"}, "the app has no containers, manifests or chart"},
+		"a directory without manifests":                                         {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: noManifests}, noManifests + " has no manifests, files ending in .yaml, .yml or .json"},
+		"manifests without objects":                                             {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: noObjects}, noObjects + " has no objects"},
+		"an object without metadata":                                            {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: noMetadata}, filepath.Join(noMetadata, "a.yaml") + ": an object has no metadata"},
+		"manifests that aren't YAML":                                            {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: notYAML}, filepath.Join(notYAML, "a.yaml") + ": yaml: "},
+		"manifests that aren't there":                                           {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: filepath.Join(noObjects, "absent")}, "no such file or directory"},
+		"the image named without a build":                                       {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: withImage}, filepath.Join(withImage, "a.yaml") + " names ${image:web}, but the app builds no web"},
+		"an image named that another name is built under":                       {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: withImage, Images: map[string]string{"api": "example.test/shop"}}, filepath.Join(withImage, "a.yaml") + " names ${image:web}, but the app builds no web"},
+		"an environment variable with an equals sign":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A=B": {Value: "1"}}}}}, `containers: web: env: "A=B": `},
+		"a secret the app doesn't have":                                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"C": "1"}}, "containers: web: env: A: the app has no secret B"},
+		"a volume's name with a capital":                                        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}}}, `containers: web: volumes: "Data": `},
+		"two volumes of one claim":                                              {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Volumes: []model.Volume{{Name: "b-c", Path: "/d"}}}, {Name: "a-b", Image: "i", Volumes: []model.Volume{{Name: "c", Path: "/d"}}}}}, "containers: a-b: volumes: c: another volume is shop-a-b-c on the cluster too; rename one"},
+		"a scheduled command's name with a capital":                             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Cron: []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *"}}}}}, `containers: web: cron: "Nightly": `},
+		"two scheduled commands of one CronJob":                                 {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Cron: []model.Cron{{Name: "b-c", Schedule: "0 3 * * *"}}}, {Name: "a-b", Image: "i", Cron: []model.Cron{{Name: "c", Schedule: "0 3 * * *"}}}}}, "containers: a-b: cron: c: another scheduled command is shop-a-b-c on the cluster too; rename one"},
+		"a CronJob's name of 52 characters":                                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:35], Image: "i", Cron: []model.Cron{{Name: long[:11], Schedule: "0 3 * * *"}}}}}, ""},
+		"a CronJob's name of 53 characters":                                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:35], Image: "i", Cron: []model.Cron{{Name: long[:12], Schedule: "0 3 * * *"}}}}}, " is longer than 52 characters; shorten a name"},
+		"a container named as its command before the start":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i", PreStart: &model.Command{Command: []string{"a"}}}}}, "containers: pre-start: its command before the start is named so on the cluster; name the container otherwise"},
+		"a container named pre-start without such a command":                    {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i"}}}, ""},
+		"a secret the app has":                                                  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"B": ""}}, ""},
+		"the image named with a build":                                          {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: withImage, Images: map[string]string{"web": "example.test/shop"}}, ""},
+		"a chart that isn't there":                                              {model.App{Project: "acme", Environment: "main", Name: "shop", Chart: filepath.Join(noObjects, "absent")}, "no such file or directory"},
+		"a chart that links back to itself":                                     {model.App{Project: "acme", Environment: "main", Name: "shop", Chart: looping}, "links back to"},
+		"an object in another namespace":                                        {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: other}\n"})}, "an object is in namespace other, not the app's, acme-main"},
+		"an object in the app's namespace":                                      {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: acme-main}\n"})}, ""},
+		"an object without a kind":                                              {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nmetadata: {name: c}\n"})}, "an object has no kind"},
+		"an object without an apiVersion":                                       {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "kind: ConfigMap\nmetadata: {name: c}\n"})}, "an object has no apiVersion"},
+		"an object without a name":                                              {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {}\n"})}, "an object has no name"},
+		"a ConfigMap named as the record":                                       {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: shop.objects}\n"})}, "the ConfigMap shop.objects is the record of the app's objects; name it otherwise"},
+		"a Secret named as the record":                                          {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: Secret\nmetadata: {name: shop.objects}\n"})}, ""},
+		"an object named with a slash":                                          {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"a/b\"}\n"})}, `an object's name is "a/b", which no object can have`},
+		"an object named with a space":                                          {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"my config\"}\n"})}, ""},
+		"an object named with a line break":                                     {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"my\\nconfig\"}\n"})}, `an object's name is "my\nconfig", which no object can have`},
+		"an object named with a percent sign":                                   {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"a%b\"}\n"})}, `an object's name is "a%b", which no object can have`},
+		"an object named with two dots":                                         {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"..\"}\n"})}, `an object's name is "..", which no object can have`},
+		"a Secret named as the one of the app's secrets":                        {model.App{Project: "acme", Environment: "main", Name: "shop", Secrets: map[string]string{"A": "1"}, Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: Secret\nmetadata: {name: shop.secrets}\n"})}, "the Secret shop.secrets is the one of the app's secrets; name it otherwise"},
+		"a Secret named as the one of the app's would be, which has no secrets": {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: Secret\nmetadata: {name: shop.secrets}\n"})}, ""},
+		"two containers of one name":                                            {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i"}, {Name: "api", Image: "i"}, {Name: "web", Image: "j"}}}, "containers: web is the name of two containers"},
+		"the app's label given twice":                                           {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, labels: {moostack.dev/app: a, moostack.dev/app: b}}\n"})}, "an object has moostack.dev/app twice"},
+		"a kind that is a number":                                               {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: 5\nmetadata: {name: c}\n"})}, "an object has no kind or no apiVersion"},
+		"a kind in lower case":                                                  {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: configmap\nmetadata: {name: c}\n"})}, "an object's kind is configmap, which is no kind of one object"},
+		"a list":                                                                {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMapList\nmetadata: {name: c}\n"})}, "an object's kind is ConfigMapList, which is no kind of one object"},
+		"a label that is a number":                                              {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, labels: {tier: 1}}\n"})}, "configmap/c has a label that isn't a string; quote its value"},
+		"manifests of an app named on":                                          {model.App{Project: "acme", Environment: "main", Name: "on", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
+		"manifests of an app named no":                                          {model.App{Project: "acme", Environment: "main", Name: "no", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
+		"manifests of an app named yes":                                         {model.App{Project: "acme", Environment: "main", Name: "yes", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
+		"manifests of an app named off":                                         {model.App{Project: "acme", Environment: "main", Name: "off", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
+		"manifests of an app named y":                                           {model.App{Project: "acme", Environment: "main", Name: "y", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
+		"manifests of an app named n":                                           {model.App{Project: "acme", Environment: "main", Name: "n", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
+		"manifests of an app named true":                                        {model.App{Project: "acme", Environment: "main", Name: "true", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
+		"manifests of an app named null":                                        {model.App{Project: "acme", Environment: "main", Name: "null", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n"})}, ""},
+		"an object that is a sequence":                                          {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "- apiVersion: v1\n"})}, "an object isn't a mapping"},
+		"metadata given twice":                                                  {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\nmetadata: {name: d}\n"})}, "an object has metadata twice"},
+		"a label given twice":                                                   {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, labels: {a: b}, labels: {c: d}}\n"})}, "an object has labels twice"},
+		"an object whose name is a sequence":                                    {model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: files(t, t.TempDir(), map[string]string{"a.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: [c]}\n"})}, "an object has no name"},
 	} {
-		// Check runs no command and connects to nothing.
 		done := make(chan error, 1)
 		go func() { done <- k3s.Through(nil, k3s.Cluster{}).Check(c.app) }()
 		var err error
@@ -297,7 +296,6 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 	}
 }
 
-// domainOf is a domain of n characters.
 func domainOf(n int) string {
 	d := "e"
 	for len(d) < n {
@@ -306,8 +304,6 @@ func domainOf(n int) string {
 	return d
 }
 
-// packed are the paths of the files in the chart that the HelmChart of
-// cluster, an app's objects, holds, in order.
 func packed(t *testing.T, cluster string) []string {
 	t.Helper()
 	for _, o := range decode(t, cluster) {
@@ -364,7 +360,7 @@ func TestAChartIsPackedWithWhatItLinksToAndWithoutWhatItsHelmignoreNames(t *test
 	if err := os.Symlink(linked, filepath.Join(dir, "templates", "more")); err != nil {
 		t.Fatal(err)
 	}
-	cluster, _, err := k3s.Objects(model.App{Name: "web", Chart: dir})
+	cluster, _, err := k3s.Objects(model.App{Project: "acme", Environment: "main", Name: "web", Chart: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +378,7 @@ func TestAnObjectOfManifestsCarriesTheAppsLabelWhateverItSaysItself(t *testing.T
 		"e.txt":         "not: a manifest",
 		"f.yaml.backup": "not: a manifest",
 	})
-	_, own, err := k3s.Objects(model.App{Name: "shop", Manifests: dir})
+	_, own, err := k3s.Objects(model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,10 +495,6 @@ func TestAWorkloadRollsOutUntilEachConditionOfItsKindHolds(t *testing.T) {
 	}
 }
 
-// TestEveryNameOfAnAcceptedAppIsOneTheAPITakes generates apps with
-// names of every length and character, and has the API validate, in a
-// dry run, each object of those Check accepts, and a Job named as a
-// chart's install job.
 func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -515,7 +507,6 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 		rng := rand.New(rand.NewPCG(seed, 3))
 		name := func(longest int) string {
 			var b strings.Builder
-			// Half of the names are valid ones.
 			letters := alphabet
 			if rng.IntN(2) == 0 {
 				letters = alphabet[:10]
@@ -525,7 +516,15 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 			}
 			return b.String()
 		}
-		app := model.App{Name: name(70)}
+		valid := func(longest int) string {
+			var b strings.Builder
+			b.WriteByte('p')
+			for range rng.IntN(longest) {
+				b.WriteByte(alphabet[rng.IntN(9)])
+			}
+			return b.String()
+		}
+		app := model.App{Project: valid(33), Environment: valid(33), Name: name(30)}
 		if rng.IntN(3) > 0 {
 			app.Domain = "c1.example.com"
 		}
@@ -536,7 +535,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 				app.Secrets = map[string]string{"A": "1"}
 			}
 			for range 1 + rng.IntN(2) {
-				c := model.Container{Name: name(70), Image: "example.test/i:1", Replicas: 1}
+				c := model.Container{Name: name(40), Image: "example.test/i:1", Replicas: 1}
 				if rng.IntN(3) > 0 {
 					c.Port = 8080
 					if rng.IntN(2) == 0 {
@@ -558,7 +557,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 		if app.Chart != "" {
 			objs = append(objs, &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "batch/v1", "kind": "Job",
-				"metadata": map[string]any{"name": "helm-install-app-" + app.Name, "namespace": "kube-system"},
+				"metadata": map[string]any{"name": "helm-install-" + app.Project + "-" + app.Environment + "-" + app.Name, "namespace": "kube-system"},
 				"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
 					"restartPolicy": "Never", "containers": []any{map[string]any{"name": "helm", "image": "example.test/helm"}},
 				}}},
@@ -571,11 +570,11 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 			}
 			objs = append(objs, &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "v1", "kind": "Secret",
-				"metadata": map[string]any{"name": tls[0].(map[string]any)["secretName"], "namespace": app.Name},
+				"metadata": map[string]any{"name": tls[0].(map[string]any)["secretName"], "namespace": app.Project + "-" + app.Environment},
 			}})
 		}
 		for _, o := range objs {
-			if o.GetNamespace() == app.Name {
+			if o.GetNamespace() == app.Project+"-"+app.Environment {
 				o.SetNamespace(ns)
 			}
 			resource := map[string]schema.GroupVersionResource{
@@ -612,7 +611,6 @@ func containsName(containers []model.Container, name string) bool {
 	return false
 }
 
-// decode is the objects of manifests.
 func decode(t *testing.T, manifests string) []*unstructured.Unstructured {
 	t.Helper()
 	var objs []*unstructured.Unstructured
@@ -631,20 +629,14 @@ func decode(t *testing.T, manifests string) []*unstructured.Unstructured {
 	}
 }
 
-// yamlDecoder reads the objects of manifests one by one.
 func yamlDecoder(manifests string) *yaml.YAMLOrJSONDecoder {
 	return yaml.NewYAMLOrJSONDecoder(strings.NewReader(manifests), 4096)
 }
 
-// resourceKi is a quantity of n kibibytes.
 func resourceKi(n int64) resource.Quantity {
 	return *resource.NewQuantity(n*1024, resource.BinarySI)
 }
 
-// FuzzTheManifestsOfAnApp gives the reader of an app's manifests any
-// file. Whatever it takes, the decoder the objects are applied with
-// reads too, as objects that each carry the app's label, have a name
-// the record can hold, and aren't the record or the app's own Secret.
 func FuzzTheManifestsOfAnApp(f *testing.F) {
 	for _, seed := range []string{
 		"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n",
@@ -653,8 +645,8 @@ func FuzzTheManifestsOfAnApp(f *testing.F) {
 		"apiVersion: v1\nkind: ConfigMap\nmetadata: &m {name: c}\n---\napiVersion: v1\nkind: Secret\nmetadata: *m\n",
 		"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\nmetadata: {name: d}\n",
 		"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: \"a/b\"}\n",
-		"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: moostack-objects}\n",
-		"apiVersion: v1\nkind: Secret\nmetadata: {name: shop}\n",
+		"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: shop.objects}\n",
+		"apiVersion: v1\nkind: Secret\nmetadata: {name: shop.secrets}\n",
 		"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, labels: {moostack.dev/app: a, moostack.dev/app: b}}\n",
 		"apiVersion: v1\nkind: 5\nmetadata: {name: c}\n",
 		"apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, labels: {tier: 1}}\n",
@@ -668,7 +660,7 @@ func FuzzTheManifestsOfAnApp(f *testing.F) {
 		if err := os.WriteFile(filepath.Join(dir, "a.yaml"), []byte(manifest), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		_, own, err := k3s.Objects(model.App{Name: "shop", Manifests: dir, Secrets: map[string]string{"A": "1"}})
+		_, own, err := k3s.Objects(model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: dir, Secrets: map[string]string{"A": "1"}})
 		if err != nil {
 			return
 		}
@@ -687,7 +679,6 @@ func FuzzTheManifestsOfAnApp(f *testing.F) {
 			objs++
 			o := &unstructured.Unstructured{Object: doc}
 			if objs == 1 {
-				// The first object is the Secret of the app's secrets.
 				continue
 			}
 			if o.GetLabels()["moostack.dev/app"] != "shop" {
@@ -697,7 +688,7 @@ func FuzzTheManifestsOfAnApp(f *testing.F) {
 			if name == "" || strings.ContainsAny(name, "\n\r/%") || name == "." || name == ".." {
 				t.Errorf("an object taken is named %q as it is applied\n%s", name, own)
 			}
-			if o.GetKind() == "ConfigMap" && name == "moostack-objects" || o.GetKind() == "Secret" && name == "shop" {
+			if o.GetKind() == "ConfigMap" && name == k3s.RecordOf("shop") || o.GetKind() == "Secret" && name == k3s.SecretOf("shop") {
 				t.Errorf("an object taken is the %s %s as it is applied\n%s", o.GetKind(), name, own)
 			}
 		}
@@ -709,7 +700,7 @@ func FuzzTheManifestsOfAnApp(f *testing.F) {
 
 func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 	templates := func(secrets map[string]string) map[string]string {
-		_, own, err := k3s.Objects(model.App{Name: "shop", Secrets: secrets, Containers: []model.Container{
+		_, own, err := k3s.Objects(model.App{Project: "acme", Environment: "main", Name: "shop", Secrets: secrets, Containers: []model.Container{
 			{Name: "db", Image: "i", Env: map[string]model.Value{"PASSWORD": {Secret: "DB"}}},
 			{Name: "plain", Image: "i", Env: map[string]model.Value{"LEVEL": {Value: "info"}}},
 			{Name: "web", Image: "i", Env: map[string]model.Value{"DB_PASSWORD": {Secret: "DB"}, "SALT": {Secret: "SALT"}}},
@@ -721,7 +712,7 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 		for _, o := range decode(t, own) {
 			if o.GetKind() == "Deployment" {
 				template, _, _ := unstructured.NestedMap(o.Object, "spec", "template")
-				out[o.GetName()] = fmt.Sprint(template)
+				out[strings.TrimPrefix(o.GetName(), "shop-")] = fmt.Sprint(template)
 			}
 		}
 		return out
@@ -745,5 +736,78 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 		if !slices.Equal(changed, tc.changed) {
 			t.Errorf("a change of %s changed the pods of %q, want %q", name, changed, tc.changed)
 		}
+	}
+}
+
+func TestTwoAppsOfOneNamespaceShareNoNameButOfContainersWhoseNamesJoinAlike(t *testing.T) {
+	named := func(app model.App) map[string]bool {
+		t.Helper()
+		_, own, err := k3s.Objects(app)
+		if err != nil {
+			t.Fatalf("%+v: %v", app, err)
+		}
+		out := map[string]bool{"ConfigMap/" + k3s.RecordOf(app.Name): false}
+		for _, o := range decode(t, own) {
+			out[o.GetKind()+"/"+o.GetName()] = o.GetKind() != "Secret" || o.GetName() != k3s.SecretOf(app.Name)
+		}
+		return out
+	}
+	shared, checked := 0, 0
+	for seed := range uint64(2000) {
+		rng := rand.New(rand.NewPCG(seed, 16))
+		plain := seed%2 == 0
+		name := func() string {
+			letters := "abc"
+			var b strings.Builder
+			for i := range 1 + rng.IntN(5) {
+				if !plain && i > 0 && rng.IntN(3) == 0 && b.String()[b.Len()-1] != '-' {
+					b.WriteByte('-')
+					continue
+				}
+				b.WriteByte(letters[rng.IntN(len(letters))])
+			}
+			return strings.TrimRight(b.String(), "-")
+		}
+		app := func() model.App {
+			a := model.App{Project: "acme", Environment: "main", Name: name(), Domain: "c1.example.com", Secrets: map[string]string{"A": "1"}}
+			for range 1 + rng.IntN(3) {
+				c := model.Container{Name: name(), Image: "example.test/i:1", Replicas: 1, Port: 80, Host: name() + ".example.com", DefaultHost: rng.IntN(2) == 0}
+				if rng.IntN(2) == 0 {
+					c.Volumes = []model.Volume{{Name: name(), Path: "/d"}}
+				}
+				if rng.IntN(2) == 0 {
+					c.Cron = []model.Cron{{Name: name(), Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}}
+				}
+				if !containsName(a.Containers, c.Name) {
+					a.Containers = append(a.Containers, c)
+				}
+			}
+			return a
+		}
+		one, other := app(), app()
+		if seed%4 == 1 {
+			x, y, z := name(), name(), name()
+			one.Name, one.Containers[0].Name = x+"-"+y, z
+			other.Name, other.Containers[0].Name = x, y+"-"+z
+			one.Containers, other.Containers = one.Containers[:1], other.Containers[:1]
+		}
+		if one.Name == other.Name || k3s.Through(nil, k3s.Cluster{}).Check(one) != nil || k3s.Through(nil, k3s.Cluster{}).Check(other) != nil {
+			continue
+		}
+		checked++
+		theirs := named(other)
+		for object, ofContainer := range named(one) {
+			theirsOfContainer, both := theirs[object]
+			if !both {
+				continue
+			}
+			shared++
+			if plain || !ofContainer || !theirsOfContainer {
+				t.Fatalf("seed %d: the apps %s and %s of one namespace both have %s", seed, one.Name, other.Name, object)
+			}
+		}
+	}
+	if checked < 500 || shared == 0 {
+		t.Errorf("%d pairs of apps checked, %d names shared: too few to say anything", checked, shared)
 	}
 }

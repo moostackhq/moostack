@@ -17,7 +17,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 )
 
-// page asks a console over o for the containers page, with a session.
 func page(t *testing.T, o orchestrator.Orchestrator) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
@@ -50,10 +49,10 @@ func TestAClusterWithNothingRunningSaysSo(t *testing.T) {
 
 func TestEachAppHasOneGroupAndTheClustersOwnContainersOne(t *testing.T) {
 	_, body := page(t, cluster)
-	if got := strings.Count(body, "<tbody>"); got != 3 {
-		t.Errorf("%d groups for 2 apps and the cluster's own containers:\n%s", got, body)
+	if got := strings.Count(body, "<tbody>"); got != 4 {
+		t.Errorf("%d groups for 2 apps, one of them in 2 environments, and the cluster's own containers:\n%s", got, body)
 	}
-	for _, heading := range []string{">blog</th>", ">shop</th>", ">System</th>"} {
+	for _, heading := range []string{">acme/prod/blog</th>", ">acme/prod/shop</th>", ">acme/staging/shop</th>", ">System</th>"} {
 		if got := strings.Count(body, heading); got != 1 {
 			t.Errorf("%d group rows %s, want 1:\n%s", got, heading, body)
 		}
@@ -78,7 +77,7 @@ func TestAClusterWithoutAppsHasOnlyItsOwnGroup(t *testing.T) {
 
 func TestAClusterWithoutContainersOfItsOwnHasNoGroupForThem(t *testing.T) {
 	f := &orchestratortest.Fake{}
-	if err := f.Deploy(context.Background(), model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}, func(orchestrator.Progress) {}); err != nil {
+	if err := f.Deploy(context.Background(), model.App{Project: "acme", Environment: "prod", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	_, body := page(t, f)
@@ -89,17 +88,17 @@ func TestAClusterWithoutContainersOfItsOwnHasNoGroupForThem(t *testing.T) {
 
 func TestNamesFromTheClusterAreEscaped(t *testing.T) {
 	f := &orchestratortest.Fake{Own: []model.Running{{Instance: `"><script>p()</script>`, Container: "<i>c</i>", Image: "<script>alert(1)</script>"}}}
-	app := model.App{Name: "<b>app</b>", Containers: []model.Container{{Name: "<u>web</u>", Image: "<script>alert(2)</script>"}}}
+	app := model.App{Project: "<i>p</i>", Environment: "<s>e</s>", Name: "<b>app</b>", Containers: []model.Container{{Name: "<u>web</u>", Image: "<script>alert(2)</script>"}}}
 	if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	_, body := page(t, f)
-	for _, raw := range []string{"<b>app</b>", "<script>", "<i>c</i>", "<u>web</u>"} {
+	for _, raw := range []string{"<b>app</b>", "<i>p</i>", "<s>e</s>", "<script>", "<i>c</i>", "<u>web</u>"} {
 		if strings.Contains(body, raw) {
 			t.Errorf("the page holds %s unescaped:\n%s", raw, body)
 		}
 	}
-	for _, shown := range []string{"&lt;script&gt;alert(1)&lt;/script&gt;", "&lt;script&gt;alert(2)&lt;/script&gt;", ">&lt;b&gt;app&lt;/b&gt;</th>"} {
+	for _, shown := range []string{"&lt;script&gt;alert(1)&lt;/script&gt;", "&lt;script&gt;alert(2)&lt;/script&gt;", ">&lt;i&gt;p&lt;/i&gt;/&lt;s&gt;e&lt;/s&gt;/&lt;b&gt;app&lt;/b&gt;</th>"} {
 		if !strings.Contains(body, shown) {
 			t.Errorf("the page doesn't show %s:\n%s", shown, body)
 		}
@@ -124,7 +123,6 @@ func TestAClusterThatCantBeReadIsAnErrorPage(t *testing.T) {
 	}
 }
 
-// stalled is a cluster that never answers.
 type stalled struct{ orchestrator.Orchestrator }
 
 func (stalled) Running(ctx context.Context) ([]model.Running, error) {
@@ -186,7 +184,6 @@ func TestThePageHasALogoutButton(t *testing.T) {
 	}
 }
 
-// counting counts how often the cluster is read.
 type counting struct {
 	orchestrator.Orchestrator
 	reads atomic.Int32

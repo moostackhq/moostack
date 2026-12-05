@@ -12,8 +12,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-// logLines is how many of a container's last lines its page shows, and
-// logBytes how many bytes of them at most.
 const (
 	logLines = 100
 	logBytes = 1 << 20
@@ -67,8 +65,6 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 	render(w, http.StatusOK, "container.html", page)
 }
 
-// capped keeps the first left bytes written to it, and fails the write
-// that has more with errCapped.
 type capped struct {
 	buf  bytes.Buffer
 	left int

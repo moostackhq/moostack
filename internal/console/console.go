@@ -1,4 +1,3 @@
-// Package console is the console's HTTP server.
 package console
 
 import (
@@ -21,7 +20,6 @@ var files embed.FS
 
 var templates = template.Must(template.ParseFS(files, "templates/*.html"))
 
-// Every route of Console is under /console.
 type Console struct {
 	orchestrator orchestrator.Orchestrator
 	tokens       *tokens
@@ -49,10 +47,6 @@ func (c *Console) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.sameOrigin.ServeHTTP(w, r)
 }
 
-// Serve serves the console on web, and its login tokens on
-// tokenSocket, until ctx ends or web fails. It then closes both: the
-// requests in flight get 20 seconds to end, and those still open after
-// that are cut.
 func (c *Console) Serve(ctx context.Context, web, tokenSocket net.Listener) error {
 	pages := &http.Server{
 		Handler:           c,

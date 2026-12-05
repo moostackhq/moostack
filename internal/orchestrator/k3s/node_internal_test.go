@@ -37,8 +37,6 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-// factsOf are factsScript's output on a host with addrs and a default
-// route on each of routes.
 func factsOf(t *testing.T, addrs []string, routes ...string) facts {
 	t.Helper()
 	out := "arch=x86_64\nmem_kib=2013456\nsystemd=yes\nhas=curl\nhas=flock\nhas=ip\n"
@@ -511,8 +509,6 @@ func FuzzTheFactsOfAHost(f *testing.F) {
 				t.Errorf("the facts %q have the address %v on %q", out, a.addr, a.iface)
 			}
 		}
-		// What is judged and chosen of any facts is a refusal or an
-		// address of the host's.
 		facts.check(agentRole)
 		if private, err := facts.privateAddress(netip.Addr{}); err == nil && (!private.addr.Is4() || !private.addr.IsPrivate()) {
 			t.Errorf("the private address of the facts %q is %v", out, private.addr)
@@ -550,8 +546,6 @@ func FuzzTheMessagesOfACommand(f *testing.F) {
 	})
 }
 
-// A shell reads back each word as it was quoted, and runs nothing of
-// it.
 func TestAShellReadsBackWhatIsQuoted(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
@@ -580,10 +574,6 @@ func TestAShellReadsBackWhatIsQuoted(t *testing.T) {
 	}
 }
 
-// Whatever the email, the ACME server or its authority holds, the issuer
-// says the email and the server as given and the authority in base64, and
-// nothing beside. A node's name and its interface's are refused, or the files
-// written of them say them as given.
 func TestTheFilesOfANodeHoldTheEmailAndTheNamesAsGiven(t *testing.T) {
 	alphabet := []rune("ab01.-_@: '\"\\#{}[],&*!|>%\n\t\u0085\u2028\ufeffé")
 	rng := rand.New(rand.NewPCG(3, 4))
@@ -657,11 +647,6 @@ func TestTheBoundsOfANodesOperations(t *testing.T) {
 	}
 }
 
-// Whatever the email, the ACME server and its authority hold, the issuer
-// is one object: self-signed for a cluster without a public address, and
-// otherwise one that says the email as given or none without one, the
-// server as given or Let's Encrypt's without one, and the authority in
-// base64.
 func FuzzTheIssuerOfACluster(f *testing.F) {
 	for _, seed := range [][3]string{
 		{"ops@example.com", "", ""}, {"", "https://acme.example.com/dir", ""}, {"ops@example.com", "https://192.0.2.2:14000/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"},
@@ -739,8 +724,6 @@ func TestAConditionsMessageIsOneBoundedLine(t *testing.T) {
 	}
 }
 
-// node is a node of a cluster called name that joined at the second
-// joined, with the public address public, if it isn't empty.
 func node(name string, joined int64, controlPlane bool, public string) *corev1.Node {
 	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: metav1.Unix(joined, 0)}}
 	if controlPlane {
@@ -876,10 +859,6 @@ func TestThePublicAddressesOfAClustersNodes(t *testing.T) {
 	}
 }
 
-// Whatever the email, the ACME server and its authority hold, what a
-// cluster has for its nodes' addresses is four objects, of which the
-// issuer says them as the issuer of hosts' certificates does, with the
-// shortlived profile.
 func FuzzTheObjectsOfTheNodesAddresses(f *testing.F) {
 	for _, seed := range [][3]string{
 		{"ops@example.com", "", ""}, {"", "https://acme.example.com/dir", ""}, {"a\"\nspec:\n  selfSigned: {}", "https://acme.example.com/\"\n    profile: x", "\n---\nkind: Secret"}, {"x", "\u0085\u2028\ufeff", "\x00\xff"}, {"'", "#", "%"},

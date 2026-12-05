@@ -26,14 +26,10 @@ import (
 )
 
 const (
-	// undoTimeout bounds undoing a failed node-add.
-	undoTimeout = 5 * time.Minute
-	// appsReadTimeout bounds node-add's read of the cluster's apps,
-	// which no interrupt cuts short.
+	undoTimeout     = 5 * time.Minute
 	appsReadTimeout = 10 * time.Second
 )
 
-// roleName is how the operator sees what a node is in its cluster.
 func roleName(controlPlane bool) string {
 	if controlPlane {
 		return "control plane"
@@ -41,7 +37,6 @@ func roleName(controlPlane bool) string {
 	return "node"
 }
 
-// modelNode is n as an orchestrator takes it.
 func modelNode(n clusterdir.Node) model.Node {
 	return model.Node{
 		Name:           n.Name,
@@ -56,7 +51,6 @@ func modelNode(n clusterdir.Node) model.Node {
 	}
 }
 
-// nodeAdd is mooctl cluster node-add.
 func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 1); err != nil {
 		return err
@@ -232,8 +226,6 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// notANode refuses target if it is the target of one of nodes, the nodes
-// of the cluster of d.
 func notANode(d *clusterdir.Dir, nodes []clusterdir.Node, target string) error {
 	for _, n := range nodes {
 		if n.Target == target {
@@ -243,7 +235,6 @@ func notANode(d *clusterdir.Dir, nodes []clusterdir.Node, target string) error {
 	return nil
 }
 
-// clusterNodeNames are the names of the nodes the cluster has.
 func clusterNodeNames(ctx context.Context, orch orchestrator.Orchestrator) ([]string, error) {
 	nodes, err := orch.Nodes(ctx)
 	if err != nil {
@@ -256,8 +247,6 @@ func clusterNodeNames(ctx context.Context, orch orchestrator.Orchestrator) ([]st
 	return names, nil
 }
 
-// freeName is the first of node1, node2 and so on that neither a node of
-// nodes nor a node of known, those the cluster has, is called.
 func freeName(nodes []clusterdir.Node, known []string) string {
 	for i := 1; ; i++ {
 		name := fmt.Sprintf("node%d", i)
@@ -267,13 +256,8 @@ func freeName(nodes []clusterdir.Node, known []string) string {
 	}
 }
 
-// ownUninstallScript removes from a control plane what the commands put
-// there themselves: the registry and the applied commit.
 var ownUninstallScript = registry.ZotUninstallScript + "\nrm -f " + AppliedCommitFile + "\nrmdir " + path.Dir(AppliedCommitFile) + " 2>/dev/null\ntrue"
 
-// uninstall removes the node n from host: what the orchestrator put
-// there, and from a control plane the registry and the applied commit
-// as well. It fails if the orchestrator's part does.
 func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote, n clusterdir.Node) error {
 	err := orch.Uninstall(ctx, orchestratorHost{host}, modelNode(n))
 	if n.ControlPlane {
@@ -284,10 +268,6 @@ func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote,
 	return err
 }
 
-// add makes host the node, and a control plane the host of the registry
-// and of the console, whose image archive is at console, served at the
-// host consoleAt too if it isn't empty. If it fails, it leaves nothing
-// of them on host, which it reports as the step Uninstalling.
 func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console, consoleAt string) error {
 	added, uninstalling, err := install(ctx, r, orch, host, node)
 	if err == nil && node.ControlPlane {
@@ -333,18 +313,6 @@ func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, hos
 	return err
 }
 
-// install has the orchestrator make host the node, and installs the
-// registry on a control plane once the orchestrator starts it. It
-// reports the orchestrator's steps, Starting under the step of
-// Installing, each with the state the orchestrator tells of it, and
-// the registry's install as the step Installing zot if it outlasts the
-// orchestrator's by a second, or fails within it. A registry's install
-// that fails while the orchestrator still adds ends the add, which
-// fails with the registry's error. It stops the
-// registry's install once the orchestrator tells that it uninstalls, or
-// fails. It reports whether the orchestrator added the node, and
-// returns the step Uninstalling, still running, if the orchestrator
-// told that it uninstalls.
 func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node) (added bool, uninstalling *tui.Step, err error) {
 	interrupted := ctx.Err
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -446,12 +414,8 @@ func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator,
 	return added, uninstalling, err
 }
 
-// consoleRepository is the console's repository in the cluster's
-// registry, under a name no app can have.
 const consoleRepository = "kube-system/console"
 
-// installConsole pushes the console's image, the archive at console, to
-// the registry on node, the control plane, at host, and runs it.
 func installConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console string) error {
 	pushing := r.Step("Pushing the console")
 	digest, err := registry.Push(ctx, map[string]string{node.Architecture: console}, registryAddr(node), consoleRepository, host.DialTCP, pushing.Progress)
@@ -463,11 +427,6 @@ func installConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orches
 	return runConsole(ctx, r, orch, host, node, digest)
 }
 
-// runConsole has the orchestrator run the console from its image of
-// digest, which is in the registry on node, the control plane, at host,
-// on the node's addresses. It then marks the image as the one that
-// runs. It reports the wait for the console as a step, with the state
-// the orchestrator tells of it.
 func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, digest string) error {
 	addresses := []netip.Addr{node.PrivateAddress}
 	if node.PublicAddress.IsValid() {
@@ -485,7 +444,6 @@ func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrat
 	return nil
 }
 
-// nodeRemove is mooctl cluster node-remove.
 func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 1); err != nil {
 		return err
@@ -654,7 +612,6 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// findNode is the node called name in nodes, and whether there is one.
 func findNode(nodes []clusterdir.Node, name string) (clusterdir.Node, bool) {
 	i := slices.IndexFunc(nodes, func(n clusterdir.Node) bool { return n.Name == name })
 	if i < 0 {
@@ -663,17 +620,10 @@ func findNode(nodes []clusterdir.Node, name string) (clusterdir.Node, bool) {
 	return nodes[i], true
 }
 
-// lastNode is the refusal to remove the cluster's last node, name,
-// without --yes.
 func lastNode(name string) error {
 	return fmt.Errorf("%s is the cluster's last node: removing it removes the cluster's k3s and everything running on it; pass --yes to remove it", name)
 }
 
-// removeWithoutControlPlane removes the node called name from the
-// cluster directory d, whose control plane cp can't be reached: an
-// agent, uninstalled if its host answers, or the control plane once it
-// is the last node, with yes. It takes no lock. It ends connecting, the
-// step that connects, which is still running.
 func removeWithoutControlPlane(ctx context.Context, env Env, r *tui.Report, connecting *tui.Step, d *clusterdir.Dir, cp clusterdir.Node, name string, yes bool) error {
 	op, ctx, err := begin(ctx, env, d.Path, nil, false)
 	if err != nil {

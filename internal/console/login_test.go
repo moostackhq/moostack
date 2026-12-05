@@ -154,9 +154,6 @@ func TestTokensAndSessionIDsAreNotLogged(t *testing.T) {
 	}
 }
 
-// TestSequencesOfLoginsMatchAModel plays generated sequences of issuing
-// tokens, logging in, viewing the page, logging out and waiting, and
-// checks each answer against a model of the tokens and sessions.
 func TestSequencesOfLoginsMatchAModel(t *testing.T) {
 	type modelToken struct {
 		issued time.Time
@@ -233,8 +230,6 @@ func TestALoginBodyOf4KiBIsTakenAndOneByteMoreIsRefused(t *testing.T) {
 	}
 }
 
-// twoCookies sends c a request with a stray cookie of the session's
-// name ahead of the session's.
 func twoCookies(c *console.Console, method, path string, session *http.Cookie) *http.Response {
 	req := httptest.NewRequest(method, path, nil)
 	req.AddCookie(&http.Cookie{Name: session.Name, Value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"})

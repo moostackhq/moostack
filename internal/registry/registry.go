@@ -1,7 +1,3 @@
-// Package registry is the cluster's registry: its name and port, the
-// scripts that install and remove zot on the control plane, and the push
-// of an app's built images, as OCI image layouts, one per architecture,
-// as one image index.
 package registry
 
 import (
@@ -30,12 +26,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 )
 
-// Push pushes the images in layouts, by architecture, each an OCI image
-// layout's directory or an archive of one, as one index named for app, to the registry at host, which dial connects to. It
-// returns the index's tag: its digest's hex. progress, if not nil, is
-// called as the push goes on, with the bytes pushed or found there
-// already, and the bytes of the whole push.
-func Push(ctx context.Context, layouts map[string]string, host, app string, dial Dial, progress func(complete, total int64)) (string, error) {
+func Push(ctx context.Context, layouts map[string]string, host, repo string, dial Dial, progress func(complete, total int64)) (string, error) {
 	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
 	arches := make([]string, 0, len(layouts))
 	for arch := range layouts {
@@ -57,7 +48,7 @@ func Push(ctx context.Context, layouts map[string]string, host, app string, dial
 		return "", err
 	}
 	tag := digest.Hex
-	ref, err := name.NewTag(host+"/"+app+":"+tag, name.Insecure)
+	ref, err := name.NewTag(host+"/"+repo+":"+tag, name.Insecure)
 	if err != nil {
 		return "", err
 	}
@@ -70,7 +61,6 @@ func Push(ctx context.Context, layouts map[string]string, host, app string, dial
 		if total, err = pushSize(idx); err != nil {
 			return "", err
 		}
-		// WriteIndex closes updates when it returns.
 		updates := make(chan v1.Update, 64)
 		opts = append(opts, remote.WithProgress(updates))
 		go func() {
@@ -88,14 +78,11 @@ func Push(ctx context.Context, layouts map[string]string, host, app string, dial
 		return "", fmt.Errorf("pushing to the cluster's registry at %s: %w", host, err)
 	}
 	if progress != nil {
-		// An image the registry had already was never counted.
 		progress(total, total)
 	}
 	return tag, nil
 }
 
-// pushSize is the size of idx with its images: its manifests, configs
-// and layers, as stored.
 func pushSize(idx v1.ImageIndex) (int64, error) {
 	total, err := idx.Size()
 	if err != nil {
@@ -122,8 +109,6 @@ func pushSize(idx v1.ImageIndex) (int64, error) {
 	return total, nil
 }
 
-// Tag gives the image of digest, in the repository repo of the registry
-// at host, the tag as well.
 func Tag(ctx context.Context, host, repo, digest, tag string, dial Dial) error {
 	ref, err := name.NewDigest(host+"/"+repo+"@sha256:"+digest, name.Insecure)
 	if err != nil {
@@ -140,18 +125,13 @@ func Tag(ctx context.Context, host, repo, digest, tag string, dial Dial) error {
 	return nil
 }
 
-// Dial connects to the registry at addr.
 type Dial func(ctx context.Context, addr string) (net.Conn, error)
 
-// dialTimeout bounds connecting to the registry, and a TLS handshake
-// with it, and responseTimeout its answer to a request once sent, and
-// any stall of a connection while a request or answer is under way.
 var (
 	dialTimeout     = 30 * time.Second
 	responseTimeout = 2 * time.Minute
 )
 
-// httpTransport is an HTTP transport to the registry through dial.
 func httpTransport(dial Dial) *http.Transport {
 	return &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
@@ -168,10 +148,7 @@ func httpTransport(dial Dial) *http.Transport {
 	}
 }
 
-// Remove deletes every image of app from the registry at host, which
-// dial connects to: those of the repository app, and of each repository
-// app/<container>. An app with no images there is no error.
-func Remove(ctx context.Context, host, app string, dial Dial) error {
+func Remove(ctx context.Context, host, repo string, dial Dial) error {
 	reg, err := name.NewRegistry(host, name.Insecure)
 	if err != nil {
 		return err
@@ -182,7 +159,7 @@ func Remove(ctx context.Context, host, app string, dial Dial) error {
 		return fmt.Errorf("listing the cluster's registry: %w", err)
 	}
 	for _, r := range repos {
-		if r != app && !strings.HasPrefix(r, app+"/") {
+		if r != repo && !strings.HasPrefix(r, repo+"/") {
 			continue
 		}
 		if err := removeRepo(reg.Repo(r), opts); err != nil {
@@ -192,7 +169,6 @@ func Remove(ctx context.Context, host, app string, dial Dial) error {
 	return nil
 }
 
-// removeRepo deletes every image of repo.
 func removeRepo(repo name.Repository, opts []remote.Option) error {
 	tags, err := remote.List(repo, opts...)
 	var terr *transport.Error
@@ -217,8 +193,6 @@ func removeRepo(repo name.Repository, opts []remote.Option) error {
 	return nil
 }
 
-// readLayout is the image for arch in the OCI image layout at path, a
-// directory, or an archive, which it extracts beside itself.
 func readLayout(path, arch string) (v1.Image, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -240,8 +214,6 @@ func readLayout(path, arch string) (v1.Image, error) {
 	return findImage(idx, arch)
 }
 
-// findImage is the image in idx, or in an index it holds, for arch, or its
-// only image.
 func findImage(idx v1.ImageIndex, arch string) (v1.Image, error) {
 	m, err := idx.IndexManifest()
 	if err != nil {
@@ -273,7 +245,6 @@ func findImage(idx v1.ImageIndex, arch string) (v1.Image, error) {
 	return nil, errors.New("the layout has no image for it")
 }
 
-// untar extracts the tar at path into dir.
 func untar(path, dir string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -318,8 +289,6 @@ func untar(path, dir string) error {
 	}
 }
 
-// stallConn is a connection that closes itself once a read or write has
-// made no progress for its timeout.
 type stallConn struct {
 	net.Conn
 	timeout time.Duration
@@ -329,7 +298,6 @@ type stallConn struct {
 	once    sync.Once
 }
 
-// watch is c, closed once a read or write on it stalls for timeout.
 func watch(c net.Conn, timeout time.Duration) net.Conn {
 	s := &stallConn{Conn: c, timeout: timeout, stop: make(chan struct{})}
 	s.last.Store(time.Now().UnixNano())

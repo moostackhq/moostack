@@ -25,11 +25,6 @@ import (
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
-// The tests that -short skips compile the console with the go command
-// and build its image with the Docker of the machine they run on.
-
-// thisCheckout is the Moostack checkout these tests are part of. It
-// is to be called before anything changes the working directory.
 func thisCheckout(t *testing.T) string {
 	t.Helper()
 	wd, err := os.Getwd()
@@ -43,9 +38,6 @@ func thisCheckout(t *testing.T) string {
 	return checkout
 }
 
-// keepTools has the go and docker commands keep the caches and the
-// configuration they have now, whatever HOME becomes. It is to be
-// called before anything changes HOME.
 func keepTools(t *testing.T) {
 	t.Helper()
 	out, err := exec.Command("go", "env", "-json", "GOMODCACHE", "GOCACHE").Output()
@@ -111,8 +103,6 @@ func TestDevConsoleDeployRunsTheCheckoutsConsoleOnTheCluster(t *testing.T) {
 	}
 }
 
-// consoleFileMode is the mode of the console's binary in the image for
-// amd64 of the index digest in the cluster's registry.
 func consoleFileMode(t *testing.T, c *fakeCluster, digest string) int64 {
 	t.Helper()
 	repo, err := name.NewRepository(c.registry+"/"+consoleRepository, name.Insecure)
@@ -245,11 +235,6 @@ func TestDevIsNotListedInHelp(t *testing.T) {
 	}
 }
 
-// fakeGo is a go command whose build prints a line on standard output
-// and writes the file it is to build. With a file called fails in dir
-// it prints seven lines on standard error and fails, and with one
-// called hang it makes one called started there and sleeps for a
-// minute.
 func fakeGo(t *testing.T) (path, dir string) {
 	t.Helper()
 	dir = t.TempDir()
@@ -273,8 +258,6 @@ done
 	return path, dir
 }
 
-// inFakeCheckout makes the working directory one with what dev console
-// deploy reads of a checkout.
 func inFakeCheckout(t *testing.T) {
 	t.Helper()
 	checkout := t.TempDir()
@@ -289,10 +272,6 @@ func inFakeCheckout(t *testing.T) {
 	t.Chdir(checkout)
 }
 
-// devDeployOn runs mooctl dev console deploy in ctx on c, with fake go
-// and docker commands, and returns standard output, standard error and
-// the command's error. It calls arrange, if set, with the go command's
-// directory before it runs.
 func devDeployOn(t *testing.T, ctx context.Context, c *fakeCluster, home string, arrange func(goDir string)) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
@@ -377,8 +356,6 @@ func TestDevConsoleDeployInterruptedWhileItCompilesFailsWithTheInterruptAndLeave
 	}
 }
 
-// compiling tells the go command of goDir to hang, and calls do once it
-// has started, or after 30 seconds.
 func compiling(goDir string, do func()) {
 	os.WriteFile(filepath.Join(goDir, "hang"), nil, 0o644)
 	go func() {

@@ -14,9 +14,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-// consoleOn runs mooctl console on c, and returns standard output,
-// standard error, the URLs the browser was asked to open and the
-// command's error. A non-nil browser is the browser's failure.
 func consoleOn(t *testing.T, c *fakeCluster, home string, browser error) (stdout, stderr string, opened []string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
@@ -162,7 +159,6 @@ func TestConsoleRefusesAClusterWithoutNodesAndAnArgument(t *testing.T) {
 	}
 }
 
-// The console's container isn't running: it starts, or it was removed.
 func TestConsoleWaitsForAConsoleThatIsntRunningAndIssuesNoTokenMeanwhile(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -237,8 +233,6 @@ func TestConsoleInterruptedWhileItWaitsFailsWithTheCauseEveryTime(t *testing.T) 
 	}
 }
 
-// lineHook is a writer that calls do when it is written a line that
-// starts with on.
 type lineHook struct {
 	on string
 	do func()

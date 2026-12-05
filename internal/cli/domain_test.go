@@ -21,8 +21,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 )
 
-// domainOn runs mooctl cluster domain with args on c, and returns
-// standard output, standard error and the command's error.
 func domainOn(t testing.TB, ctx context.Context, c *fakeCluster, home string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
@@ -32,8 +30,6 @@ func domainOn(t testing.TB, ctx context.Context, c *fakeCluster, home string, ar
 	return out.String(), errOut.String(), err
 }
 
-// prodWithANode is fakeProd with h1 its control plane, and
-// console.c1.example.com resolving to the node's public address.
 func prodWithANode(t testing.TB) (*fakeCluster, string) {
 	t.Helper()
 	c, home := fakeProd(t)
@@ -42,10 +38,6 @@ func prodWithANode(t testing.TB) (*fakeCluster, string) {
 	return c, home
 }
 
-// unchanged fails the test unless the cluster of c is as before a
-// cluster domain that set nothing: no domain in the cluster file, the
-// directory at head with nothing uncommitted, the console served at no
-// host, and the operation lock free.
 func unchanged(t testing.TB, c *fakeCluster, home, head string) {
 	t.Helper()
 	d := prodDir(t, home)
@@ -128,8 +120,6 @@ func TestClusterDomainAsksForTheLoginPageAtTheAddressesTheNameResolvesTo(t *test
 	}
 }
 
-// withRemote gives the cluster directory of prod a remote, and returns
-// the remote's path.
 func withRemote(t testing.TB, c *fakeCluster, home string) string {
 	t.Helper()
 	remote := filepath.Join(t.TempDir(), "remote.git")
@@ -424,8 +414,6 @@ func TestClusterDomainRefusesAClusterWithoutNodesAndOneWhoseLockIsHeld(t *testin
 	}
 }
 
-// Another machine set the domain and pushed it: the directory this one
-// has holds none until the operation brings it up to the remote.
 func TestClusterDomainSeesADomainThatAnotherMachineSetMeanwhile(t *testing.T) {
 	c, home := prodWithANode(t)
 	c.dns["console.c2.example.com"] = c.dns["console.c1.example.com"]
@@ -501,8 +489,6 @@ func TestWhatClusterDomainPrints(t *testing.T) {
 	golden(t, "cluster-domain.golden", transcript+"$ mooctl cluster domain --help\n"+help)
 }
 
-// A cluster whose last node was removed has no control plane, and with
-// it went the console's route at the cluster's domain.
 func TestAControlPlaneAddedToAClusterWithADomainServesTheConsoleAtItsName(t *testing.T) {
 	c, home := prodWithANode(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
@@ -522,7 +508,6 @@ func TestAControlPlaneAddedToAClusterWithADomainServesTheConsoleAtItsName(t *tes
 		t.Errorf("mooctl console on it: %v, printed %q and said %q", err, stdout, stderr)
 	}
 
-	// A node that isn't the control plane is added with no call for it.
 	calls = len(c.orch.made("ServeConsoleAt"))
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	if got := c.orch.made("ServeConsoleAt")[calls:]; len(got) != 0 {
@@ -546,8 +531,6 @@ func TestAControlPlaneWhoseConsoleCantBeServedAtTheDomainIsNotAdded(t *testing.T
 	}
 }
 
-// mooctl was killed, or the commit failed, once the domain was written
-// to the cluster file.
 func TestClusterDomainOfADomainWrittenButNotCommittedCommitsRecordsAndPushesIt(t *testing.T) {
 	c, home := prodWithANode(t)
 	remote := withRemote(t, c, home)
@@ -781,8 +764,6 @@ func TestClusterDomainOfTheDomainThatIsSetNeedsTheLockAndTheControlPlane(t *test
 	}
 }
 
-// This machine's directory holds the domain; the remote holds a newer
-// commit without it.
 func TestClusterDomainOfADomainTheRemoteNoLongerHasSaysToRunAgainAndThenSetsIt(t *testing.T) {
 	c, home := prodWithANode(t)
 	remote := withRemote(t, c, home)
@@ -879,18 +860,14 @@ func FuzzTheConsolesHostOfADomainIsAHostThePortTakes(f *testing.F) {
 	})
 }
 
-// asks deploys an app called name to the cluster of c, whose container
-// web has the host <name>.example.com and asks for a default host under
-// domain.
 func asks(t testing.TB, c *fakeCluster, name, domain string) {
 	t.Helper()
-	app := model.App{Name: name, Domain: domain, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: name + ".example.com", DefaultHost: true}}}
+	app := model.App{Project: "acme", Environment: "main", Name: name, Domain: domain, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: name + ".example.com", DefaultHost: true}}}
 	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// served are the hosts of each app of c, as "shop: a b".
 func served(t testing.TB, c *fakeCluster) []string {
 	t.Helper()
 	apps, err := c.orch.Fake.Apps(t.Context())
@@ -904,8 +881,6 @@ func served(t testing.TB, c *fakeCluster) []string {
 	return out
 }
 
-// under are what served returns for the apps blog and shop, which ask,
-// under domain.
 func under(domain string) []string {
 	if domain == "" {
 		return []string{"blog: blog.example.com", "shop: shop.example.com"}
@@ -913,9 +888,6 @@ func under(domain string) []string {
 	return []string{"blog: blog.example.com blog-web." + domain, "shop: shop.example.com shop-web." + domain}
 }
 
-// prodWithApps is prodWithANode with the apps blog and shop, which ask
-// for a default host, and console.c2.example.com resolving as
-// console.c1.example.com does.
 func prodWithApps(t testing.TB) (*fakeCluster, string) {
 	t.Helper()
 	c, home := prodWithANode(t)
@@ -925,9 +897,6 @@ func prodWithApps(t testing.TB) (*fakeCluster, string) {
 	return c, home
 }
 
-// on fails the test unless the cluster of c is on domain: its cluster
-// file, the console's host and every default host, with nothing
-// uncommitted and the lock free.
 func on(t testing.TB, c *fakeCluster, home, domain string) {
 	t.Helper()
 	d := prodDir(t, home)
@@ -948,8 +917,6 @@ func on(t testing.TB, c *fakeCluster, home, domain string) {
 	}
 }
 
-// lastMessage is the message of the last commit of the cluster
-// directory of prod.
 func lastMessage(t testing.TB, home string) string {
 	t.Helper()
 	return git(t, prodDir(t, home).Path, "log", "-1", "--format=%s")
@@ -1073,11 +1040,11 @@ func TestAChangeWhoseLookupOrConsoleFailsLeavesTheClusterOnTheOldDomain(t *testi
 
 func TestADomainUnderWhichADefaultHostIsServedAlreadyLeavesTheClusterAsItWas(t *testing.T) {
 	c, home := prodWithApps(t)
-	holder := model.App{Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c2.example.com"}}}
+	holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c2.example.com"}}}
 	if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	refusal := "serving the default hosts under c2.example.com: shop-web.c2.example.com, the default host of shop's web, is a host of holder already; give that host up or rename the container"
+	refusal := "serving the default hosts under c2.example.com: shop-web.c2.example.com, the default host of shop's web, is a host of acme/main/holder already; give that host up or rename the container"
 	head := headOf(t, home)
 	_, stderr, err := domainOn(t, t.Context(), c, home, "c2.example.com")
 	if err == nil || err.Error() != refusal || !strings.HasSuffix(stderr, "Serving the default hosts under c2.example.com...\nRemoving the console's route at console.c2.example.com...\nRemoving the default hosts...\n") {
@@ -1115,7 +1082,6 @@ func TestAChangeInterruptedOrFailingAsItMovesTheDefaultHostsIsBackOnTheOldDomain
 	}
 	on(t, c, home, "c1.example.com")
 
-	// The move back fails too.
 	env = fakeEnvFor(c, home, &out)
 	env.Stderr = &lineHook{on: "Serving the default hosts under c2.example.com...", do: func() {
 		c.orch.Fail("ServeDefaultHostsUnder", errors.New("the control plane's disk is full"))
@@ -1140,9 +1106,6 @@ func TestAChangeInterruptedOrFailingAsItMovesTheDefaultHostsIsBackOnTheOldDomain
 	on(t, c, home, "c2.example.com")
 }
 
-// A mooctl killed after it wrote the cluster file left the new domain
-// there, not yet in the directory's history, and the cluster as far as
-// it had come.
 func TestAChangeKilledAfterTheDomainIsRecordedAndRunAgainEndsWithEveryHostOnTheNewDomain(t *testing.T) {
 	c, home := prodWithApps(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
@@ -1205,8 +1168,6 @@ func TestARemovalTakesAwayTheConsolesNameAndEveryDefaultHostAndADomainSetAgainBr
 	on(t, c, home, "c1.example.com")
 }
 
-// A mooctl killed as it set a domain left the console's route at a name
-// of a cluster without a domain.
 func TestARemovalOfAClusterWithoutADomainTakesAwayWhatAKilledMooctlLeft(t *testing.T) {
 	c, home := prodWithApps(t)
 	head := headOf(t, home)
@@ -1389,7 +1350,7 @@ func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
 	})
 	t.Run("the default hosts of a first domain", func(t *testing.T) {
 		c, home := prodWithApps(t)
-		holder := model.App{Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c1.example.com"}}}
+		holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c1.example.com"}}}
 		if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}
@@ -1399,7 +1360,7 @@ func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
 			}
 		}
 		_, _, err := domainOn(t, t.Context(), c, home, "c1.example.com")
-		want := "serving the default hosts under c1.example.com: shop-web.c1.example.com, the default host of shop's web, is a host of holder already; give that host up or rename the container\n" +
+		want := "serving the default hosts under c1.example.com: shop-web.c1.example.com, the default host of shop's web, is a host of acme/main/holder already; give that host up or rename the container\n" +
 			"removing the default hosts: the control plane's disk is full; run mooctl cluster domain c1.example.com again"
 		if err == nil || err.Error() != want {
 			t.Errorf("a first domain whose default hosts can't be taken away again: %v\nwant %s", err, want)
@@ -1466,8 +1427,6 @@ func TestARemovalWhoseClusterFileCantBeWrittenNamesTheCommandAndRunAgainFinishes
 	on(t, c, home, "")
 }
 
-// Another machine removed the domain and pushed: the removal run here
-// finds the cluster file without one once it holds the lock.
 func TestARemovalOfADomainThatAnotherMachineRemovedMeanwhileNamesTheHostItTakesAway(t *testing.T) {
 	c, home := prodWithApps(t)
 	remote := withRemote(t, c, home)
@@ -1520,8 +1479,6 @@ func TestARemovalInterruptedBetweenItsCallsSaysTheCommandAndRunAgainFinishes(t *
 	on(t, c, home, "")
 }
 
-// A mooctl killed during a change left the console, the default hosts
-// and the cluster file wherever it had come.
 func TestAfterAChangeKilledBetweenItsEffectsEitherDomainGivenAgainPutsTheClusterOnIt(t *testing.T) {
 	ctx := t.Context()
 	for cut, leave := range map[string]func(f *orchestratortest.Fake) error{
@@ -1548,15 +1505,6 @@ func TestAfterAChangeKilledBetweenItsEffectsEitherDomainGivenAgainPutsTheCluster
 	}
 }
 
-// TestSequencesOfDomainCommandsLeaveTheClusterOnOneDomain runs
-// generated sequences of mooctl cluster domain: a domain, another with
-// and without --yes, a removal with and without it, each at times with
-// one of the orchestrator's two calls failing. After each command the
-// cluster file is compared with a model, and after one that succeeded,
-// or was refused before it began, the console and every default host
-// are on the cluster file's domain with nothing uncommitted and the lock
-// free. After one that failed, the command its error names puts them
-// there.
 func TestSequencesOfDomainCommandsLeaveTheClusterOnOneDomain(t *testing.T) {
 	domains := []string{"c1.example.com", "c2.example.com"}
 	failed, refused, done := 0, 0, 0

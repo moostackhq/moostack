@@ -158,7 +158,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return nil
 	}
 	tell, end = telling(r, func(orchestrator.Step) string { return "Waiting for certificates" })
-	err = orch.Certificate(ctx, app.Name, hosts, tell)
+	err = orch.Certificate(ctx, run.Ref(), hosts, tell)
 	if err != nil && ctx.Err() != nil {
 		end(err)
 		deployed(nil)
@@ -183,12 +183,8 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// toRun is app as an orchestrator runs it on a cluster whose domain is
-// domain: with images, those built for its containers, by container
-// name, and secrets, the values of its secrets by name. The containers of an app with manifests or a chart
-// are its images.
 func toRun(app *deployfile.App, images, secrets map[string]string, domain string) model.App {
-	out := model.App{Name: app.Name, Manifests: app.Manifests, Chart: app.Chart, Domain: domain}
+	out := model.App{Project: app.Project, Environment: app.Environment, Name: app.Name, Manifests: app.Manifests, Chart: app.Chart, Domain: domain}
 	if len(app.Secrets) > 0 {
 		out.Secrets = map[string]string{}
 		for _, name := range app.Secrets {
@@ -236,7 +232,6 @@ func toRun(app *deployfile.App, images, secrets map[string]string, domain string
 	return out
 }
 
-// commandOf is c as an orchestrator runs it, its user's IDs as numbers.
 func commandOf(c deployfile.Command) model.Command {
 	out := model.Command{Command: c.Command}
 	if c.User == "" {
@@ -252,22 +247,20 @@ func commandOf(c deployfile.Command) model.Command {
 	return out
 }
 
-// unbuilt is app as an orchestrator runs it on a cluster whose domain is
-// domain, before anything is built or read: each image to build is its repository in the cluster's
-// registry, and each secret is empty.
 func unbuilt(app *deployfile.App, domain string) model.App {
 	images := map[string]string{}
 	for _, c := range app.Containers {
 		if c.Build != nil {
-			images[c.Name] = registry.Name + "/" + app.Name + "/" + c.Name
+			images[c.Name] = registry.Name + "/" + repository(app.Project, app.Environment, app.Name) + "/" + c.Name
 		}
 	}
 	return toRun(app, images, nil, domain)
 }
 
-// buildAll builds and pushes the images of app's containers, which it
-// returns by container name. Containers with the same build share one
-// image.
+func repository(project, environment, app string) string {
+	return project + "/" + environment + "/" + app
+}
+
 func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, app *deployfile.App, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (map[string]string, error) {
 	type job struct {
 		repo, label string
@@ -276,7 +269,7 @@ func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, ap
 	var jobs []job
 	for _, c := range app.Containers {
 		if c.Build != nil && !slices.ContainsFunc(jobs, func(j job) bool { return j.build == *c.Build }) {
-			jobs = append(jobs, job{app.Name + "/" + c.Name, c.Name, *c.Build})
+			jobs = append(jobs, job{repository(app.Project, app.Environment, app.Name) + "/" + c.Name, c.Name, *c.Build})
 		}
 	}
 	if len(jobs) == 0 {
@@ -303,8 +296,6 @@ func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, ap
 	return images, nil
 }
 
-// architectures are the architectures of the cluster's nodes: those
-// orch lists, but for a node that reports none, and those of d's nodes.
 func architectures(ctx context.Context, d *clusterdir.Dir, orch orchestrator.Orchestrator) ([]string, error) {
 	onCluster, err := orch.Nodes(ctx)
 	if err != nil {
@@ -327,7 +318,6 @@ func architectures(ctx context.Context, d *clusterdir.Dir, orch orchestrator.Orc
 	return slices.Compact(arches), nil
 }
 
-// readSecrets reads the secrets called names from d's secret store.
 func readSecrets(env Env, cmd *cli.Command, d *clusterdir.Dir, names []string) (map[string]string, error) {
 	if len(names) == 0 {
 		return nil, nil
@@ -352,13 +342,8 @@ func readSecrets(env Env, cmd *cli.Command, d *clusterdir.Dir, names []string) (
 	return values, nil
 }
 
-// buildDirPrefix starts the name of a build's temporary directory, which
-// goes on with the building process's ID.
 const buildDirPrefix = "mooctl-build-"
 
-// buildAndPush builds the image of build, called label, for each of
-// arches and pushes it to zot's repository repo on the control plane cp,
-// and returns its reference by digest, as nodes pull it.
 func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label string, build deployfile.Build, arches []string, cp clusterdir.Node, cpClient remote) (string, error) {
 	docker := buildx.Docker{Path: env.Docker}
 	daemon, err := docker.Check(ctx)
@@ -408,8 +393,6 @@ func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label strin
 	return registry.Image(repo, digest), nil
 }
 
-// keepRunning marks the images built for a deploy that is ready,
-// images, as the ones that run, in zot on the control plane cp.
 func keepRunning(ctx context.Context, cp clusterdir.Node, cpClient remote, images map[string]string) error {
 	var marked []string
 	for _, name := range slices.Sorted(maps.Keys(images)) {
@@ -426,9 +409,6 @@ func keepRunning(ctx context.Context, cp clusterdir.Node, cpClient remote, image
 	return nil
 }
 
-// hold takes the cluster's operation lock on the control plane cp. The
-// context it returns ends if the lock is lost, and release gives the
-// lock back.
 func hold(ctx context.Context, cp remote) (_ context.Context, release func(), err error) {
 	lock, err := cp.Lock(ctx)
 	if err != nil {
@@ -448,17 +428,12 @@ func hold(ctx context.Context, cp remote) (_ context.Context, release func(), er
 	}, nil
 }
 
-// registryAddr is zot's address on the control plane cp.
 func registryAddr(cp clusterdir.Node) string {
 	return netip.AddrPortFrom(cp.PrivateAddress, registry.Port).String()
 }
 
-// buildDirName matches the name of a build's temporary directory, with
-// the building process's ID.
 var buildDirName = regexp.MustCompile(`^` + buildDirPrefix + `([0-9]+)-`)
 
-// sweepBuildDirs removes the temporary directories of builds whose
-// process has ended.
 func sweepBuildDirs() {
 	entries, _ := os.ReadDir(os.TempDir())
 	for _, e := range entries {
@@ -477,8 +452,6 @@ func sweepBuildDirs() {
 	}
 }
 
-// buildError is err from building app for arch, on a Docker whose machine
-// is dockerArch, with what to do about building for another architecture.
 func buildError(app, arch, dockerArch string, err error) error {
 	var be *buildx.BuildError
 	if errors.As(err, &be) && be.ExecFormat && arch != dockerArch {
@@ -487,20 +460,14 @@ func buildError(app, arch, dockerArch string, err error) error {
 	return fmt.Errorf("building %s for linux/%s: %w", app, arch, err)
 }
 
-// railpackFrontend is the image of Railpack's BuildKit frontend, and
-// railpackFrontendDigests its digests by Railpack version.
 const railpackFrontend = "ghcr.io/railwayapp/railpack-frontend"
 
 var railpackFrontendDigests = map[string]string{
 	"0.43.0": "sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc",
 }
 
-// railpackVersion is a version as railpack --version prints it.
 var railpackVersion = regexp.MustCompile(`v?([0-9]+\.[0-9]+\.[0-9]+)`)
 
-// railpackPlan has Railpack plan the build of the source in dir, into
-// tmp, and returns the plan's path and the build arguments that build it
-// with the frontend of the same version, by digest where mooctl knows it.
 func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[string]string, error) {
 	railpack := cmp.Or(env.Railpack, "railpack")
 	if _, err := exec.LookPath(railpack); err != nil {

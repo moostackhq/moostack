@@ -33,30 +33,17 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 )
 
-// These tests read a real Kubernetes API: a k3s server with no agent, in
-// a container of the machine's Docker, which must be there. Nothing runs
-// its pods, so each test sets their status itself.
-
 const image = "rancher/k3s:v1.37.2-k3s1"
 
-// appLabel is the label that marks what is an app's.
 const appLabel = "moostack.dev/app"
 
 var (
-	// admin is the cluster's administrator, which sets up what the tests
-	// read, and adminConfig how it connects.
 	admin       *kubernetes.Clientset
 	adminConfig *rest.Config
-	// kubeconfig is the administrator's kubeconfig, as the control plane
-	// holds it.
-	kubeconfig []byte
-	// objects reads and writes objects of any kind as the administrator.
-	objects dynamic.Interface
-	// reader is how the backend connects: as an account that may only
-	// list pods.
-	reader *rest.Config
-	// server is the container the k3s server runs in.
-	server string
+	kubeconfig  []byte
+	objects     dynamic.Interface
+	reader      *rest.Config
+	server      string
 )
 
 func TestMain(m *testing.M) {
@@ -69,7 +56,6 @@ func TestMain(m *testing.M) {
 }
 
 func run(m *testing.M) (int, error) {
-	// A fuzz worker starts no cluster.
 	if slices.Contains(os.Args, "-test.fuzzworker") {
 		return m.Run(), nil
 	}
@@ -87,8 +73,6 @@ func run(m *testing.M) (int, error) {
 		logs, _ := exec.Command("docker", "logs", "--tail", "30", name).CombinedOutput()
 		return 0, fmt.Errorf("%v\n%s", err, logs)
 	}
-	// The pods of the cluster's own services stay ready, replaced or
-	// not, as under a kubelet.
 	go func() {
 		for {
 			servicesRun(context.Background())
@@ -98,8 +82,6 @@ func run(m *testing.M) (int, error) {
 	return m.Run(), nil
 }
 
-// connect sets admin and reader for the k3s server in the container
-// name, once its API answers.
 func connect(ctx context.Context, name string) error {
 	port, err := exec.Command("docker", "port", name, "6443/tcp").Output()
 	if err != nil {
@@ -139,7 +121,11 @@ func connect(ctx context.Context, name string) error {
 	}
 	role := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: "reader"},
-		Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"list"}}},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "replicationcontrollers"}, Verbs: []string{"list"}},
+			{APIGroups: []string{"apps"}, Resources: []string{"deployments", "replicasets", "statefulsets", "daemonsets"}, Verbs: []string{"list"}},
+			{APIGroups: []string{"batch"}, Resources: []string{"cronjobs", "jobs"}, Verbs: []string{"list"}},
+		},
 	}
 	if _, err := admin.RbacV1().ClusterRoles().Create(ctx, role, metav1.CreateOptions{}); err != nil {
 		return err
@@ -183,8 +169,6 @@ func backend(t *testing.T) *k3s.Backend {
 	return b
 }
 
-// container is a container of a pod the tests make, and the state they
-// give it.
 type container struct {
 	name, image string
 	state       state
@@ -222,7 +206,6 @@ func createPod(t *testing.T, pod *corev1.Pod, st corev1.PodStatus) {
 	}
 }
 
-// addPod creates pod and gives it the status st.
 func addPod(pod *corev1.Pod, st corev1.PodStatus) error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -246,9 +229,26 @@ func addPod(pod *corev1.Pod, st corev1.PodStatus) error {
 	})
 }
 
-// unique is name with a random suffix.
 func unique(name string) string {
 	return name + "-" + strings.ToLower(rand.Text()[:8])
+}
+
+func refOf(name string) model.AppRef {
+	return model.AppRef{Project: projectOf(name), Environment: environmentOf(name), Name: name}
+}
+
+func projectOf(name string) string {
+	if i := strings.LastIndex(name, "-"); i > 0 {
+		return name[:i]
+	}
+	return name
+}
+
+func environmentOf(name string) string {
+	if i := strings.LastIndex(name, "-"); i > 0 {
+		return name[i+1:]
+	}
+	return "main"
 }
 
 func createNamespace(t *testing.T, name string) {
@@ -259,12 +259,27 @@ func createNamespace(t *testing.T, name string) {
 	}
 }
 
-// pod creates the pod name in namespace, which it creates too, with
-// containers in their states. app, if not empty, is the app the pod is
-// labelled as of.
+func createEnvironment(t *testing.T, name string) {
+	t.Helper()
+	labels := map[string]string{"moostack.dev/project": projectOf(name), "moostack.dev/environment": environmentOf(name)}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+	if _, err := admin.CoreV1().Namespaces().Create(context.Background(), ns, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatal(err)
+	}
+}
+
+func createApp(t *testing.T, namespace, app string) {
+	t.Helper()
+	createEnvironment(t, namespace)
+	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf(app), Labels: map[string]string{appLabel: app}}}
+	if _, err := admin.CoreV1().ConfigMaps(namespace).Create(context.Background(), record, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatal(err)
+	}
+}
+
 func pod(t *testing.T, namespace, name, app string, containers ...container) {
 	t.Helper()
-	createNamespace(t, namespace)
+	createEnvironment(t, namespace)
 	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
 	if app != "" {
 		p.Labels = map[string]string{appLabel: app}
@@ -275,8 +290,10 @@ func pod(t *testing.T, namespace, name, app string, containers ...container) {
 	createPod(t, p, corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: status(containers)})
 }
 
-// runningOf is what the backend lists as running, cut to the instances
-// whose names start with prefix, without their IDs and starts.
+func ran(app, instance, container, image string) model.Running {
+	return model.Running{Project: projectOf(app), Environment: environmentOf(app), App: app, Instance: instance, Container: container, Image: image}
+}
+
 func runningOf(t *testing.T, prefix string) []model.Running {
 	t.Helper()
 	all, err := backend(t).Running(context.Background())
@@ -296,7 +313,7 @@ func runningOf(t *testing.T, prefix string) []model.Running {
 func TestARunningContainerIsListedWithItsAppInstanceNameAndImage(t *testing.T) {
 	app := unique("shop")
 	pod(t, app, app+"-web-1", app, container{name: "web", image: "example.test/web:1", state: running})
-	want := []model.Running{{App: app, Instance: app + "-web-1", Container: "web", Image: "example.test/web:1"}}
+	want := []model.Running{ran(app, app+"-web-1", "web", "example.test/web:1")}
 	if got := runningOf(t, app); !slices.Equal(got, want) {
 		t.Errorf("Running:\n got %+v\nwant %+v", got, want)
 	}
@@ -328,16 +345,16 @@ func TestARunningContainersIDIsItsNamespacePodAndNameAndItsStartTheOneItsStatusH
 func TestAContainerOfAPodWithoutAnAppsLabelIsTheClustersOwn(t *testing.T) {
 	id := unique("own")
 	pod(t, id, id+"-dns", "", container{name: "dns", image: "example.test/dns:1", state: running})
-	// A namespace's label doesn't make its pods an app's.
 	labelled := unique("labelled")
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: labelled, Labels: map[string]string{appLabel: labelled}}}
-	if _, err := admin.CoreV1().Namespaces().Create(context.Background(), ns, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	createApp(t, labelled, labelled)
 	pod(t, labelled, id+"-job", "", container{name: "job", image: "example.test/job:1", state: running})
+	plain := unique("plain")
+	createNamespace(t, plain)
+	pod(t, plain, id+"-stray", "shop", container{name: "web", image: "example.test/web:1", state: running})
 	want := []model.Running{
 		{Instance: id + "-dns", Container: "dns", Image: "example.test/dns:1"},
 		{Instance: id + "-job", Container: "job", Image: "example.test/job:1"},
+		{Instance: id + "-stray", Container: "web", Image: "example.test/web:1"},
 	}
 	if got := runningOf(t, id); !slices.Equal(got, want) {
 		t.Errorf("Running:\n got %+v\nwant %+v", got, want)
@@ -393,31 +410,35 @@ func TestWaitingAndTerminatedContainersAreLeftOut(t *testing.T) {
 	)
 	pod(t, id, id+"-pending", id, container{name: "pulling", image: "example.test/pulling:1", state: waiting})
 	pod(t, id+"-idle", id+"-finished", "", container{name: "job", image: "example.test/job:1", state: terminated})
-	want := []model.Running{{App: id, Instance: id + "-mixed", Container: "up", Image: "example.test/up:1"}}
+	want := []model.Running{ran(id, id+"-mixed", "up", "example.test/up:1")}
 	if got := runningOf(t, id); !slices.Equal(got, want) {
 		t.Errorf("Running:\n got %+v\nwant %+v", got, want)
 	}
 }
 
-func TestContainersAreOrderedByAppThenReplicaThenContainer(t *testing.T) {
+func TestContainersAreOrderedByProjectThenEnvironmentThenAppThenReplicaThenContainer(t *testing.T) {
 	id := unique("order")
 	one := container{name: "c", image: "example.test/c:1", state: running}
-	// The namespaces sort the other way round than the apps.
-	pod(t, id+"-ns-a", id+"-a", id+"-z", one)
-	pod(t, id+"-ns-b", id+"-b", id+"-m",
+	pod(t, id+"-p-a", id+"-1", "z", one)
+	pod(t, id+"-p-b", id+"-b", "m",
 		container{name: "z", image: "example.test/z:1", state: running},
 		container{name: "a", image: "example.test/a:1", state: running},
 	)
-	pod(t, id+"-ns-b", id+"-a2", id+"-m", one)
-	pod(t, id+"-ns-z", id+"-z", "", one)
-	pod(t, id+"-ns-c", id+"-c", id+"-a", one)
+	pod(t, id+"-p-b", id+"-a2", "m", one)
+	pod(t, id+"-p-b", id+"-9", "k", one)
+	pod(t, id+"-p-z", id+"-z", "", one)
+	pod(t, id+"-a-z", id+"-5", "y", one)
+	in := func(project, environment, app, instance, container string) model.Running {
+		return model.Running{Project: project, Environment: environment, App: app, Instance: instance, Container: container, Image: "example.test/" + container + ":1"}
+	}
 	want := []model.Running{
-		{App: "", Instance: id + "-z", Container: "c", Image: "example.test/c:1"},
-		{App: id + "-a", Instance: id + "-c", Container: "c", Image: "example.test/c:1"},
-		{App: id + "-m", Instance: id + "-a2", Container: "c", Image: "example.test/c:1"},
-		{App: id + "-m", Instance: id + "-b", Container: "a", Image: "example.test/a:1"},
-		{App: id + "-m", Instance: id + "-b", Container: "z", Image: "example.test/z:1"},
-		{App: id + "-z", Instance: id + "-a", Container: "c", Image: "example.test/c:1"},
+		in("", "", "", id+"-z", "c"),
+		in(id+"-a", "z", "y", id+"-5", "c"),
+		in(id+"-p", "a", "z", id+"-1", "c"),
+		in(id+"-p", "b", "k", id+"-9", "c"),
+		in(id+"-p", "b", "m", id+"-a2", "c"),
+		in(id+"-p", "b", "m", id+"-b", "a"),
+		in(id+"-p", "b", "m", id+"-b", "z"),
 	}
 	if got := runningOf(t, id); !slices.Equal(got, want) {
 		t.Errorf("Running:\n got %+v\nwant %+v", got, want)
@@ -427,7 +448,7 @@ func TestContainersAreOrderedByAppThenReplicaThenContainer(t *testing.T) {
 func TestRunningInitAndEphemeralContainersAreListed(t *testing.T) {
 	ctx := context.Background()
 	ns := unique("sidecars")
-	createNamespace(t, ns)
+	createEnvironment(t, ns)
 	always := corev1.ContainerRestartPolicyAlways
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: ns, Namespace: ns, Labels: map[string]string{appLabel: ns}},
@@ -471,9 +492,9 @@ func TestRunningInitAndEphemeralContainersAreListed(t *testing.T) {
 	}
 
 	want := []model.Running{
-		{App: ns, Instance: ns, Container: "app", Image: "example.test/app:1"},
-		{App: ns, Instance: ns, Container: "debug", Image: "example.test/debug:1"},
-		{App: ns, Instance: ns, Container: "proxy", Image: "example.test/proxy:1"},
+		ran(ns, ns, "app", "example.test/app:1"),
+		ran(ns, ns, "debug", "example.test/debug:1"),
+		ran(ns, ns, "proxy", "example.test/proxy:1"),
 	}
 	if got := runningOf(t, ns); !slices.Equal(got, want) {
 		t.Errorf("Running in %s:\n got %+v\nwant %+v", ns, got, want)
@@ -516,7 +537,9 @@ func TestPodsBeyondOnePageAreListed(t *testing.T) {
 	config := rest.CopyConfig(reader)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			limits = append(limits, r.URL.Query().Get("limit"))
+			if strings.HasSuffix(r.URL.Path, "/pods") {
+				limits = append(limits, r.URL.Query().Get("limit"))
+			}
 			return rt.RoundTrip(r)
 		})
 	})
@@ -552,8 +575,8 @@ func TestARefusedTokenIsAnError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Running(context.Background()); err == nil || !strings.Contains(err.Error(), "listing pods") {
-		t.Errorf("Running with a refused token: %v, want an error from listing pods", err)
+	if _, err := b.Running(context.Background()); !apierrors.IsUnauthorized(err) {
+		t.Errorf("Running with a refused token: %v, want the API's refusal", err)
 	}
 }
 
@@ -638,7 +661,7 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 		t.Fatalf("status %d, want 200:\n%s", res.StatusCode, body)
 	}
 	for _, want := range []string{
-		">" + app + "</th>", ">web</a></td><td>" + app + "-web-1</td><td>example.test/web:1</td></tr>",
+		">" + refOf(app).String() + "</th>", ">web</a></td><td>" + app + "-web-1</td><td>example.test/web:1</td></tr>",
 		">System</th>", ">dns</a></td><td>" + app + "-dns-1</td><td>example.test/dns:1</td></tr>",
 	} {
 		if !strings.Contains(string(body), want) {

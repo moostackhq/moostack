@@ -58,7 +58,6 @@ func TestANoCertificateErrorNamesEachHostWithWhyOrderedByHost(t *testing.T) {
 	}
 }
 
-// A host that is taken is lowercase letters, digits, hyphens and dots.
 func FuzzCheckHost(f *testing.F) {
 	for _, host := range []string{"console.c1.example.com", "a", "A", "a_b", "a..b", "-a", "a-", "a.b.", "a b", "a`b", "a\nb", ""} {
 		f.Add(host)
@@ -112,9 +111,6 @@ func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
 	}
 }
 
-// The default host of an app that is taken, under a domain, is a host
-// name whose first label is the app's name, a hyphen and the
-// container's.
 func FuzzCheckDefaultHosts(f *testing.F) {
 	f.Add("shop", "web", "c1.example.com", 80)
 	f.Add("shop", "web", "", 80)

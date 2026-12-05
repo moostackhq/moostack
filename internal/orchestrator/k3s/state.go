@@ -13,14 +13,6 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-// Apps are the namespaces that are an app's, as api.namespace finds
-// one: each named as its appLabel says. An app wants the replicas of
-// the Deployments and StatefulSets of its namespace, and a pod of each
-// of its DaemonSets on every node the DaemonSet is to run on; those of
-// them that are ready are its ready ones. Its images are those of the
-// containers these ask for, init containers left out, and its hosts
-// those of the rules of its namespace's Ingresses, each once. If ctx ends
-// otherwise than by its deadline, it fails with ctx's cause.
 func (b *Backend) Apps(ctx context.Context) ([]model.AppState, error) {
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)
@@ -35,7 +27,11 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		return nil, err
 	}
 	all := metav1.ListOptions{}
-	namespaces, err := a.client.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: appLabel})
+	environments, err := a.environments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	records, err := a.client.CoreV1().ConfigMaps(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: appLabel})
 	if err != nil {
 		return nil, fmt.Errorf("listing the apps: %w", err)
 	}
@@ -56,13 +52,20 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		return nil, fmt.Errorf("listing the apps' ingresses: %w", err)
 	}
 	var apps []model.AppState
-	for _, ns := range namespaces.Items {
-		s := model.AppState{Name: ns.Labels[appLabel]}
-		if namespaceOf(s.Name) != ns.Name {
+	lineages := map[string]*lineage{}
+	for _, record := range records.Items {
+		e, ok := environments[record.Namespace]
+		s := model.AppState{Project: e.project, Environment: e.name, Name: record.Labels[appLabel]}
+		if !ok || record.Name != recordOf(s.Name) {
 			continue
 		}
-		runs := func(namespace string, want, ready int32, pod corev1.PodSpec) {
-			if namespace != ns.Name {
+		whose := lineages[record.Namespace]
+		if whose == nil {
+			whose = a.lineage(ctx, record.Namespace)
+			lineages[record.Namespace] = whose
+		}
+		runs := func(o metav1.Object, want, ready int32, pod corev1.PodSpec) {
+			if o.GetNamespace() != record.Namespace || !whose.is(s.Ref(), o) {
 				return
 			}
 			s.Want += int(want)
@@ -74,16 +77,16 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 			}
 		}
 		for _, d := range deployments.Items {
-			runs(d.Namespace, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
+			runs(&d, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
 		}
 		for _, d := range statefulSets.Items {
-			runs(d.Namespace, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
+			runs(&d, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
 		}
 		for _, d := range daemonSets.Items {
-			runs(d.Namespace, d.Status.DesiredNumberScheduled, d.Status.NumberReady, d.Spec.Template.Spec)
+			runs(&d, d.Status.DesiredNumberScheduled, d.Status.NumberReady, d.Spec.Template.Spec)
 		}
 		for _, i := range ingresses.Items {
-			if i.Namespace != ns.Name {
+			if i.Namespace != record.Namespace || !whose.is(s.Ref(), &i) {
 				continue
 			}
 			for _, r := range i.Spec.Rules {
@@ -92,19 +95,15 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 				}
 			}
 		}
+		if whose.err != nil {
+			return nil, whose.err
+		}
 		apps = append(apps, s)
 	}
-	slices.SortFunc(apps, func(x, y model.AppState) int { return cmp.Compare(x.Name, y.Name) })
+	slices.SortFunc(apps, func(x, y model.AppState) int { return x.Ref().Compare(y.Ref()) })
 	return apps, nil
 }
 
-// Running returns the containers of every pod that are running, init
-// and ephemeral ones as well. A container's instance is its pod, its ID
-// the pod's namespace and name and its own name, its app
-// the one appLabel on the pod names, and its image the one the pod asks
-// for. It reads the pods a page at a time and keeps only the
-// containers. If ctx ends otherwise than by its deadline, it fails with
-// ctx's cause.
 func (b *Backend) Running(ctx context.Context) ([]model.Running, error) {
 	running, err := b.running(ctx)
 	return running, causeIfEnded(ctx, err)
@@ -112,6 +111,10 @@ func (b *Backend) Running(ctx context.Context) ([]model.Running, error) {
 
 func (b *Backend) running(ctx context.Context) ([]model.Running, error) {
 	a, err := b.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	owners, err := a.owners(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +126,7 @@ func (b *Backend) running(ctx context.Context) ([]model.Running, error) {
 			return nil, fmt.Errorf("listing pods: %w", err)
 		}
 		for _, pod := range pods.Items {
-			running = append(running, runningIn(pod)...)
+			running = append(running, runningIn(pod, owners.of(&pod))...)
 		}
 		if pods.Continue == "" {
 			break
@@ -131,12 +134,38 @@ func (b *Backend) running(ctx context.Context) ([]model.Running, error) {
 		opts.Continue = pods.Continue
 	}
 	slices.SortFunc(running, func(a, b model.Running) int {
-		return cmp.Or(cmp.Compare(a.App, b.App), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.Container, b.Container))
+		return cmp.Or(a.Ref().Compare(b.Ref()), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.Container, b.Container))
 	})
 	return running, nil
 }
 
-func runningIn(pod corev1.Pod) []model.Running {
+type owners struct {
+	environments map[string]environment
+	controllers  controllers
+}
+
+func (a *api) owners(ctx context.Context) (owners, error) {
+	environments, err := a.environments(ctx)
+	if err != nil {
+		return owners{}, err
+	}
+	controllers, err := a.controllers(ctx, metav1.NamespaceAll)
+	return owners{environments, controllers}, err
+}
+
+func (o owners) of(pod *corev1.Pod) model.AppRef {
+	e, ok := o.environments[pod.Namespace]
+	if !ok {
+		return model.AppRef{}
+	}
+	name := appOf(pod.Namespace, o.controllers.top(pod))
+	if name == "" {
+		return model.AppRef{}
+	}
+	return model.AppRef{Project: e.project, Environment: e.name, Name: name}
+}
+
+func runningIn(pod corev1.Pod, app model.AppRef) []model.Running {
 	images := map[string]string{}
 	for _, c := range pod.Spec.InitContainers {
 		images[c.Name] = c.Image
@@ -153,26 +182,21 @@ func runningIn(pod corev1.Pod) []model.Running {
 			continue
 		}
 		running = append(running, model.Running{
-			App:       pod.Labels[appLabel],
-			Instance:  pod.Name,
-			Container: s.Name,
-			Image:     images[s.Name],
-			ID:        pod.Namespace + "/" + pod.Name + "/" + s.Name,
-			Started:   s.State.Running.StartedAt.Time,
+			Project:     app.Project,
+			Environment: app.Environment,
+			App:         app.Name,
+			Instance:    pod.Name,
+			Container:   s.Name,
+			Image:       images[s.Name],
+			ID:          pod.Namespace + "/" + pod.Name + "/" + s.Name,
+			Started:     s.State.Running.StartedAt.Time,
 		})
 	}
 	return running
 }
 
-// pageSize is how many pods one call to the API asks for.
 const pageSize = 500
 
-// Nodes gives a node the address that is its InternalIP, the version of
-// its kubelet, and its memory as its capacity. A node is a control
-// plane by its node-role.kubernetes.io/control-plane label. Ready is
-// "yes", "no", or "?" for a node without a Ready condition, followed by
-// ", cordoned" for a node that takes no new pods. If ctx ends otherwise
-// than by its deadline, it fails with ctx's cause.
 func (b *Backend) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)

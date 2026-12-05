@@ -23,10 +23,11 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	cluster, name, err := deployfile.ReadRef(".", environment)
+	ref, err := deployfile.ReadRef(".", environment)
 	if err != nil {
 		return notHere(err, "deploy --remove", environment)
 	}
+	name, app := ref.Name, model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
 	r := newReport(env)
 	defer r.Close()
 	ctx, stop := interrupt.Context(ctx, func(code int) {
@@ -34,7 +35,7 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 		env.Exit(code)
 	})
 	defer stop()
-	d, err := openClusterOf(env, cmd, cluster)
+	d, err := openClusterOf(env, cmd, ref.Cluster)
 	if err != nil {
 		return err
 	}
@@ -66,18 +67,18 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	connecting.Done()
 	noApp := fmt.Errorf("there is no app %s on %s", name, d.Cluster.Ref)
-	if !slices.ContainsFunc(apps, func(a model.AppState) bool { return a.Name == name }) {
+	if !slices.ContainsFunc(apps, func(a model.AppState) bool { return a.Ref() == app }) {
 		return noApp
 	}
 	removing := r.Step(fmt.Sprintf("Removing %s from %s", name, d.Cluster.Ref))
-	if err := registry.Remove(ctx, registryAddr(cp), name, cpClient.DialTCP); err != nil {
+	if err := registry.Remove(ctx, registryAddr(cp), repository(app.Project, app.Environment, app.Name), cpClient.DialTCP); err != nil {
 		removing.Fail()
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		return err
 	}
-	if err := orch.Remove(ctx, name, tellingOn(removing)); errors.Is(err, orchestrator.ErrNoApp) {
+	if err := orch.Remove(ctx, app, tellingOn(removing)); errors.Is(err, orchestrator.ErrNoApp) {
 		removing.Fail()
 		return noApp
 	} else if err != nil {

@@ -5,8 +5,8 @@ metadata:
     labels:
         moostack.dev/app: plain
         moostack.dev/container: worker
-    name: worker
-    namespace: plain
+    name: plain-worker
+    namespace: acme-prod
 spec:
     replicas: 1
     selector:
@@ -26,3 +26,4 @@ spec:
             containers:
                 - image: example.test/worker:1
                   name: worker
+            enableServiceLinks: false

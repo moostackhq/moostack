@@ -1,5 +1,5 @@
 NAME:
-   mooctl logs - print the logs of the pods of the app in the current directory; with an environment, on the cluster deploy.<environment>.yaml names
+   mooctl logs - print the logs of the pods of the app in the current directory, as its deploy.yaml names it; with an environment, deploy.<environment>.yaml is merged onto it first
 
 USAGE:
    mooctl logs [options] [environment]

@@ -5,8 +5,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: api
-    name: api
-    namespace: shop
+    name: shop-api
+    namespace: acme-prod
 spec:
     replicas: 1
     selector:
@@ -33,6 +33,7 @@ spec:
                         path: /up
                         port: 8080
                     periodSeconds: 2
+            enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
@@ -41,8 +42,8 @@ metadata:
         moostack.dev/app: shop
         moostack.dev/container: api
         moostack.dev/default-host: "true"
-    name: api
-    namespace: shop
+    name: shop-api
+    namespace: acme-prod
 spec:
     ports:
         - port: 8080
@@ -57,8 +58,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: cache
-    name: cache
-    namespace: shop
+    name: shop-cache
+    namespace: acme-prod
 spec:
     replicas: 1
     selector:
@@ -84,6 +85,7 @@ spec:
                     periodSeconds: 2
                     tcpSocket:
                         port: 6379
+            enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
@@ -91,8 +93,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: cache
-    name: cache
-    namespace: shop
+    name: shop-cache
+    namespace: acme-prod
 spec:
     ports:
         - port: 6379
@@ -107,8 +109,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     replicas: 1
     selector:
@@ -134,6 +136,7 @@ spec:
                     periodSeconds: 2
                     tcpSocket:
                         port: 8080
+            enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
@@ -142,8 +145,8 @@ metadata:
         moostack.dev/app: shop
         moostack.dev/container: web
         moostack.dev/default-host: "true"
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     ports:
         - port: 8080
@@ -160,8 +163,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     ingressClassName: traefik
     rules:
@@ -170,7 +173,7 @@ spec:
             paths:
                 - backend:
                     service:
-                        name: web
+                        name: shop-web
                         port:
                             number: 8080
                   path: /
@@ -178,4 +181,4 @@ spec:
     tls:
         - hosts:
             - shop.example.com
-          secretName: web-tls
+          secretName: shop-web-tls

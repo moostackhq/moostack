@@ -21,8 +21,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-// removing runs mooctl deploy --remove with args on prod, and returns
-// what it printed on each stream.
 func removing(t *testing.T, c *fakeCluster, home string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errs bytes.Buffer

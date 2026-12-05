@@ -17,7 +17,7 @@
 </thead>
 {{- range .Groups}}
 <tbody>
-<tr><th colspan="3" scope="rowgroup" class="bg-base-200">{{if .App}}{{.App}}{{else}}System{{end}}</th></tr>
+<tr><th colspan="3" scope="rowgroup" class="bg-base-200">{{if .Own}}System{{else}}{{.App}}{{end}}</th></tr>
 {{- range .Containers}}
 <tr><td><a class="link" href="/console/container?id={{.ID}}">{{.Container}}</a></td><td>{{.Instance}}</td><td>{{.Image}}</td></tr>
 {{- end}}

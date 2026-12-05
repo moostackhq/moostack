@@ -24,9 +24,6 @@ import (
 	"github.com/moostackhq/moostack/internal/console"
 )
 
-// serve starts a console over cluster on a free port and on the token
-// socket at socket. It returns the console's URL and a function that
-// stops it and returns what Serve returned.
 func serve(t *testing.T, socket string) (base string, stop func() error) {
 	t.Helper()
 	tokens, err := console.ListenTokenSocket(socket)
@@ -87,8 +84,6 @@ func TestATokenFromTheSocketLogsABrowserInOverHTTPS(t *testing.T) {
 	if browser.Jar, err = cookiejar.New(nil); err != nil {
 		t.Fatal(err)
 	}
-	// visit returns where a request ends after its redirects, and the
-	// page there.
 	visit := func(res *http.Response, err error) (string, string) {
 		t.Helper()
 		if err != nil {
@@ -204,7 +199,6 @@ func TestASecondConsoleOnTheSocketIsRefusedAndLeavesIt(t *testing.T) {
 	requestToken(t, socket)
 }
 
-// failsOnce is a listener whose first Accept fails.
 type failsOnce struct {
 	net.Listener
 	failed atomic.Bool
@@ -291,9 +285,6 @@ func TestASocketPathThatCantBeUsedIsRefused(t *testing.T) {
 	}
 }
 
-// answering listens on a socket and answers each connection with what
-// answer returns, then closes it; a nil answer holds the connection
-// open until the test ends.
 func answering(t testing.TB, answer func() []byte) string {
 	t.Helper()
 	socket := socketPath(t)

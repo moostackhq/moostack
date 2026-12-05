@@ -15,7 +15,6 @@ import (
 	"github.com/moostackhq/moostack/internal/gitrepo"
 )
 
-// fakeHost is a lockHost in memory.
 type fakeHost struct {
 	lockErr   error
 	recordErr error
@@ -57,8 +56,6 @@ func (f *fakeHost) recordCommit(_ context.Context, commit string) error {
 	return nil
 }
 
-// clusterRepos are a cluster directory pushed to a bare remote, and
-// another machine's clone of it.
 func clusterRepos(t *testing.T) (dir, other, remote string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -115,7 +112,6 @@ func TestAnOperationCommitsRecordsAndPushes(t *testing.T) {
 		t.Errorf("the remote is at %s, want %s", got, head)
 	}
 
-	// The other machine fast-forwards to it, so the check passes there.
 	op, _, err = begin(ctx, env, other, host, true)
 	if err != nil {
 		t.Fatalf("the other machine: %v", err)
@@ -172,7 +168,6 @@ func TestDivergedHistoryRefusesAndReleasesTheLock(t *testing.T) {
 func TestAnAppliedCommitThisMachineLacksRefuses(t *testing.T) {
 	dir, _, _ := clusterRepos(t)
 	env, _ := testEnv()
-	// Applied from a machine that didn't push.
 	host := &fakeHost{applied: "0123456789abcdef0123456789abcdef01234567"}
 	_, _, err := begin(t.Context(), env, dir, host, true)
 	if err == nil || !strings.Contains(err.Error(), "another machine changed the cluster") {

@@ -16,16 +16,10 @@ import (
 	"github.com/moostackhq/moostack/internal/sshclient"
 )
 
-// orchestratorThrough is the cluster's orchestrator, which reaches the
-// cluster through cp, the connection to its control plane, or reaches
-// none if cp is nil.
 func orchestratorThrough(env Env, cp remote) orchestrator.Orchestrator {
 	return orchestratorOf(env, clusterdir.Cluster{}, netip.Addr{}, cp)
 }
 
-// orchestratorOf is orchestratorThrough for the cluster c, whose
-// control plane's private address is at, invalid if it has none: its
-// orchestrator makes hosts c's nodes.
 func orchestratorOf(env Env, c clusterdir.Cluster, at netip.Addr, cp remote) orchestrator.Orchestrator {
 	var host orchestrator.Host
 	if cp != nil {
@@ -37,9 +31,6 @@ func orchestratorOf(env Env, c clusterdir.Cluster, at netip.Addr, cp remote) orc
 	return k3s.Through(host, k3s.Cluster{Version: c.K3s, Email: c.Email, ACMEServer: c.ACMEServer, ACMECA: c.ACMECA, Registry: registry.Name, RegistryPort: registry.Port, ControlPlane: at})
 }
 
-// orchestratorHost is a remote as an orchestrator acts on it. A command
-// that exits non-zero fails with its exit code and its stderr, and with
-// nothing of its stdout.
 type orchestratorHost struct{ r remote }
 
 func (h orchestratorHost) Run(ctx context.Context, cmd string, stdin io.Reader) (string, error) {

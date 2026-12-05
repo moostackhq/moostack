@@ -16,7 +16,6 @@ import (
 	"github.com/moostackhq/moostack/internal/terminal"
 )
 
-// secretCommand is mooctl secret.
 func secretCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:  "secret",
@@ -70,28 +69,17 @@ func secretCommand(env Env) *cli.Command {
 	}
 }
 
-// secretSession is what a secret command works with: the Env, the
-// command, the store's path, the operator's terminal and the command's
-// arguments.
 type secretSession struct {
 	env      Env
 	cmd      *cli.Command
 	path     string
 	terminal terminal.Terminal
 	args     []string
-	// changed says the command changed the store.
-	changed bool
+	changed  bool
 }
 
-// anyArgs is the nargs of a command that takes any number of arguments.
 const anyArgs = -1
 
-// secretAction is the action of a secret command that takes nargs
-// arguments, or any number if nargs is anyArgs. For a command that
-// changes the store, it first checks git's identity and brings the
-// cluster directory up to its remote. It opens the terminal for run and
-// closes it afterwards, and commits and pushes the directory if run
-// changed the store.
 func secretAction(env Env, nargs int, changes bool, run func(*secretSession) error) cli.ActionFunc {
 	return func(ctx context.Context, cmd *cli.Command) error {
 		if nargs != anyArgs {
@@ -134,8 +122,6 @@ func secretAction(env Env, nargs int, changes bool, run func(*secretSession) err
 	}
 }
 
-// commitSecrets commits the cluster directory at dir with message, and
-// pushes it if it has a remote.
 func commitSecrets(ctx context.Context, env Env, dir, message string) error {
 	repo, err := gitrepo.Open(ctx, dir)
 	if err != nil {
@@ -157,8 +143,6 @@ func commitSecrets(ctx context.Context, env Env, dir, message string) error {
 	return nil
 }
 
-// open finds the operator's key, asking for its passphrase if needed,
-// and opens the store with it.
 func (s *secretSession) open() (*secretstore.Store, error) {
 	store, err := secretstore.Unlock(s.path, keyOptions(s.env, s.cmd, s.terminal))
 	if errors.Is(err, secretstore.ErrNoStore) {
@@ -167,12 +151,8 @@ func (s *secretSession) open() (*secretstore.Store, error) {
 	return store, err
 }
 
-// runAgain is what to do when a command's save finds that someone else
-// saved meanwhile.
 const runAgain = "run the command again"
 
-// save saves store. If someone else saved it meanwhile, the error ends
-// with again, which says what the operator should do.
 func (s *secretSession) save(store *secretstore.Store, again string) error {
 	err := store.Save()
 	if errors.Is(err, secretstore.ErrChanged) {
@@ -184,7 +164,6 @@ func (s *secretSession) save(store *secretstore.Store, again string) error {
 	return err
 }
 
-// secretInit is mooctl secret init.
 func secretInit(s *secretSession) error {
 	r, err := secretstore.ChooseKey(s.path, keyOptions(s.env, s.cmd, s.terminal))
 	if err != nil {
@@ -205,7 +184,6 @@ func secretInit(s *secretSession) error {
 	return nil
 }
 
-// secretEdit is mooctl secret edit.
 func secretEdit(s *secretSession) error {
 	store, err := s.open()
 	if err != nil {
@@ -229,7 +207,6 @@ func secretEdit(s *secretSession) error {
 	return nil
 }
 
-// secretView is mooctl secret view.
 func secretView(s *secretSession) error {
 	store, err := s.open()
 	if err != nil {
@@ -246,7 +223,6 @@ func secretView(s *secretSession) error {
 	return err
 }
 
-// secretRotate is mooctl secret rotate.
 func secretRotate(s *secretSession) error {
 	store, err := s.open()
 	if err != nil {
@@ -270,7 +246,6 @@ func secretRotate(s *secretSession) error {
 	return nil
 }
 
-// recipientsLs is mooctl secret recipients ls.
 func recipientsLs(s *secretSession) error {
 	store, err := s.open()
 	if err != nil {
@@ -283,7 +258,6 @@ func recipientsLs(s *secretSession) error {
 	return w.Flush()
 }
 
-// recipientsAdd is mooctl secret recipients add.
 func recipientsAdd(s *secretSession) error {
 	r, err := secretstore.ReadRecipient(s.args[0])
 	if err != nil {
@@ -299,13 +273,10 @@ func recipientsAdd(s *secretSession) error {
 	if err := s.save(store, runAgain); err != nil {
 		return err
 	}
-	// The line can differ from what the operator gave: options are
-	// dropped, and a .pub file's comment is cleaned up.
 	fmt.Fprintf(s.env.Stdout, "Added %s\n", r)
 	return nil
 }
 
-// recipientsRm is mooctl secret recipients rm.
 func recipientsRm(s *secretSession) error {
 	store, err := s.open()
 	if err != nil {

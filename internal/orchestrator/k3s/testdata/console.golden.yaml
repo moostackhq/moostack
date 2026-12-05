@@ -10,7 +10,13 @@ metadata:
   name: moostack-console
 rules:
   - apiGroups: [""]
-    resources: [pods]
+    resources: [pods, namespaces, replicationcontrollers]
+    verbs: [list]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets, daemonsets]
+    verbs: [list]
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
     verbs: [list]
   - apiGroups: [""]
     resources: [pods/log]

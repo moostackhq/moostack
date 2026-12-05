@@ -5,8 +5,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: api
-    name: api
-    namespace: shop
+    name: shop-api
+    namespace: acme-prod
 spec:
     replicas: 1
     selector:
@@ -33,6 +33,7 @@ spec:
                         path: /up
                         port: 8080
                     periodSeconds: 2
+            enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
@@ -41,8 +42,8 @@ metadata:
         moostack.dev/app: shop
         moostack.dev/container: api
         moostack.dev/default-host: "true"
-    name: api
-    namespace: shop
+    name: shop-api
+    namespace: acme-prod
 spec:
     ports:
         - port: 8080
@@ -59,8 +60,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: api
-    name: api.default-host
-    namespace: shop
+    name: shop-api.default-host
+    namespace: acme-prod
 spec:
     ingressClassName: traefik
     rules:
@@ -69,7 +70,7 @@ spec:
             paths:
                 - backend:
                     service:
-                        name: api
+                        name: shop-api
                         port:
                             number: 8080
                   path: /
@@ -77,7 +78,7 @@ spec:
     tls:
         - hosts:
             - shop-api.c1.example.com
-          secretName: api.default-host-tls
+          secretName: shop-api.default-host-tls
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -85,8 +86,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: cache
-    name: cache
-    namespace: shop
+    name: shop-cache
+    namespace: acme-prod
 spec:
     replicas: 1
     selector:
@@ -112,6 +113,7 @@ spec:
                     periodSeconds: 2
                     tcpSocket:
                         port: 6379
+            enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
@@ -119,8 +121,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: cache
-    name: cache
-    namespace: shop
+    name: shop-cache
+    namespace: acme-prod
 spec:
     ports:
         - port: 6379
@@ -135,8 +137,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     replicas: 1
     selector:
@@ -162,6 +164,7 @@ spec:
                     periodSeconds: 2
                     tcpSocket:
                         port: 8080
+            enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
@@ -170,8 +173,8 @@ metadata:
         moostack.dev/app: shop
         moostack.dev/container: web
         moostack.dev/default-host: "true"
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     ports:
         - port: 8080
@@ -188,8 +191,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     ingressClassName: traefik
     rules:
@@ -198,7 +201,7 @@ spec:
             paths:
                 - backend:
                     service:
-                        name: web
+                        name: shop-web
                         port:
                             number: 8080
                   path: /
@@ -206,7 +209,7 @@ spec:
     tls:
         - hosts:
             - shop.example.com
-          secretName: web-tls
+          secretName: shop-web-tls
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -216,8 +219,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: web.default-host
-    namespace: shop
+    name: shop-web.default-host
+    namespace: acme-prod
 spec:
     ingressClassName: traefik
     rules:
@@ -226,7 +229,7 @@ spec:
             paths:
                 - backend:
                     service:
-                        name: web
+                        name: shop-web
                         port:
                             number: 8080
                   path: /
@@ -234,4 +237,4 @@ spec:
     tls:
         - hosts:
             - shop-web.c1.example.com
-          secretName: web.default-host-tls
+          secretName: shop-web.default-host-tls

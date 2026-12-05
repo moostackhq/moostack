@@ -59,93 +59,45 @@ func testHostKey(t testing.TB) ssh.PublicKey {
 	return k
 }
 
-// fakeCluster is a set of hosts and the cluster the orchestrator makes
-// of them, as mooctl's commands see them.
 type fakeCluster struct {
-	// onLock, if set, is called as the operation lock is given.
-	onLock func()
-	// onRecord, if set, is called as the commit the cluster applied is
-	// recorded on the control plane.
-	onRecord func()
-	// unissued is a host whose certificate is never issued.
-	unissued string
-	t        testing.TB
-	mu       sync.Mutex
-	// hosts are the hosts by SSH target.
-	hosts map[string]*fakeNode
-	// nodes are the nodes the cluster has, by name.
-	nodes map[string]fakeClusterNode
-	// apps holds an entry for each app the cluster has, by name.
-	apps map[string]map[string]bool
-	orch *fakeOrchestrator
-	// locked says the operation lock is held.
-	locked bool
-	// lock is the operation lock as last taken.
-	lock *fakeLock
-	// runs are the scripts run, as "target: first line".
-	runs []string
-	// registry is what DialTCP connects to.
-	registry string
-	// release is the URL of the release the console is downloaded from,
-	// and downloads counts the requests to it.
-	release   string
-	downloads atomic.Int32
-	// consoles are the digests of the console's images in the release,
-	// by architecture.
-	consoles map[string]string
-	// consoleRuns is the image the console runs from, and consoleAt the
-	// addresses it was last run on.
-	consoleRuns string
-	consoleAt   []string
-	// tokens are the login tokens the console issued.
-	tokens []string
-	// consolePageAfter is how many requests for the console's login page
-	// the ingress answers with 404 first, of pageProbes so far.
-	consolePageAfter, pageProbes int
-	// consolePageStalls makes the ingress leave the requests unanswered
-	// that it would answer with 200.
-	consolePageStalls bool
-	// ingressDials are the addresses the ingress was connected to at.
-	ingressDials []string
-	// consoleFails makes the console never get ready, and zotFails zot's
-	// install fail.
-	consoleFails, zotFails bool
-	// zotHolds, if set, holds zot's install until it is closed or the
-	// install is stopped, and ownUninstallFails makes the commands' own
-	// uninstall of a control plane fail.
-	zotHolds          chan struct{}
-	ownUninstallFails bool
-	// zotStopped says zot's install was stopped while it was held.
-	zotStopped atomic.Bool
-	// cordoned are the cluster's nodes that are cordoned.
-	cordoned map[string]bool
-	// servicesDown makes the cluster's services not ready, until a wait
-	// for them if servicesComeUp.
-	servicesDown, servicesComeUp bool
-	// commitUnread makes the read of the applied commit fail.
-	commitUnread bool
-	// dns are the addresses that host names resolve to, lookups the names
-	// looked up, and lookupFails, if set, the failure of every lookup.
-	dns         map[string][]netip.Addr
-	lookups     []string
-	lookupFails error
-	// lookupEmpty makes every lookup give no address and no error, and
-	// onLookup, if set, runs at each lookup.
-	lookupEmpty bool
-	onLookup    func()
-	// hostUncertified makes the ingress serve the certificate of its
-	// addresses at the console's host, hostCertificateEnded one for the
-	// host that ended a day ago, and hostCertificateEarly one that
-	// starts in a day.
+	onLock                                                      func()
+	onRecord                                                    func()
+	unissued                                                    string
+	t                                                           testing.TB
+	mu                                                          sync.Mutex
+	hosts                                                       map[string]*fakeNode
+	nodes                                                       map[string]fakeClusterNode
+	apps                                                        map[string]map[string]bool
+	orch                                                        *fakeOrchestrator
+	locked                                                      bool
+	lock                                                        *fakeLock
+	runs                                                        []string
+	registry                                                    string
+	release                                                     string
+	downloads                                                   atomic.Int32
+	consoles                                                    map[string]string
+	consoleRuns                                                 string
+	consoleAt                                                   []string
+	tokens                                                      []string
+	consolePageAfter, pageProbes                                int
+	consolePageStalls                                           bool
+	ingressDials                                                []string
+	consoleFails, zotFails                                      bool
+	zotHolds                                                    chan struct{}
+	ownUninstallFails                                           bool
+	zotStopped                                                  atomic.Bool
+	cordoned                                                    map[string]bool
+	servicesDown, servicesComeUp                                bool
+	commitUnread                                                bool
+	dns                                                         map[string][]netip.Addr
+	lookups                                                     []string
+	lookupFails                                                 error
+	lookupEmpty                                                 bool
+	onLookup                                                    func()
 	hostUncertified, hostCertificateEnded, hostCertificateEarly bool
-	// refuses are the addresses, as "192.0.2.10:443", that refuse a
-	// connection to the ingress, and silent those that neither take nor
-	// refuse one.
-	refuses, silent map[string]bool
+	refuses, silent                                             map[string]bool
 }
 
-// lookup is Env.Lookup: the addresses dns has for host, or that there is
-// no such host.
 func (c *fakeCluster) lookup(_ context.Context, host string) ([]netip.Addr, error) {
 	if c.onLookup != nil {
 		c.onLookup()
@@ -165,69 +117,34 @@ func (c *fakeCluster) lookup(_ context.Context, host string) ([]netip.Addr, erro
 	return c.dns[host], nil
 }
 
-// fakeOrchestrator is the cluster's orchestrator: a fake one that notes
-// the calls made to it, with what the fake cluster adds to them.
 type fakeOrchestrator struct {
 	*orchestratortest.Fake
-	c *fakeCluster
-	// calls are the calls made, as "Deploy shop".
-	calls []string
-	// deployed are the apps as last deployed, by name.
-	deployed map[string]model.App
-	// hosts counts the orchestrators built to act through a host.
-	hosts int
-	// onCertificate, if set, runs in Certificate once it told each host
-	// as requested.
-	onCertificate func()
-	// onDeploy, if set, runs at each call of Deploy, whose result is its
-	// error if it returns one.
-	onDeploy func(ctx context.Context) error
-	// onItem, if set, runs each time the fake tells an item of an app
-	// that is deployed or removed, or of a node that is drained.
-	onItem func()
-	// onDefaultHosts, if set, runs at each call of
-	// ServeDefaultHostsUnder, with its domain, before the call is made.
-	onDefaultHosts func(domain string)
-	// onApps, onRemove and onLogs, if set, run at each call of Apps, of
-	// Remove and of Logs.
-	onApps, onRemove, onLogs func()
-	// states, if set, are the apps Apps answers with.
-	states []model.AppState
-	// asked are the nodes Preflight was asked for, and added the nodes
-	// AddNode made, by name.
-	asked []orchestrator.NodeRequest
-	added map[string]model.Node
-	// removals are the options of each RemoveNode, by node.
-	removals map[string]orchestrator.RemoveOptions
-	// onUninstall, if set, runs as the orchestrator uninstalls from the
-	// host at target, by Uninstall or by RemoveNode, which fails with its
-	// error if it returns one.
-	onUninstall func(target string) error
-	// failRemovalAt makes RemoveNode fail with the error once it told the
-	// step.
-	failRemovalAt map[orchestrator.Step]error
-	// onRunConsole, if set, runs at each call of RunConsole.
-	onRunConsole func()
-	// zotAtInstalling says zot's install ran on a host a moment after
-	// AddNode told Installing, before it told Starting.
-	zotAtInstalling bool
-	// lingers makes AddNode wait, each time it told Starting or a state
-	// of it, until its context ends or 5 seconds passed; addEnded is
-	// what ended it, nil for the time.
-	lingers  bool
-	addEnded error
-	// zotStoppedAsItUninstalled says zot's held install was stopped
-	// 100 ms after an AddNode whose start fails told Uninstalling.
+	c                         *fakeCluster
+	calls                     []string
+	deployed                  map[string]model.App
+	hosts                     int
+	onCertificate             func()
+	onDeploy                  func(ctx context.Context) error
+	onItem                    func()
+	onDefaultHosts            func(domain string)
+	onApps, onRemove, onLogs  func()
+	states                    []model.AppState
+	asked                     []orchestrator.NodeRequest
+	added                     map[string]model.Node
+	removals                  map[string]orchestrator.RemoveOptions
+	onUninstall               func(target string) error
+	failRemovalAt             map[orchestrator.Step]error
+	onRunConsole              func()
+	zotAtInstalling           bool
+	lingers                   bool
+	addEnded                  error
 	zotStoppedAsItUninstalled bool
 }
 
-// hostOf is the fake host that host is a connection to.
 func hostOf(host orchestrator.Host) *fakeNode {
 	return host.(orchestratorHost).r.(interface{ node() *fakeNode }).node()
 }
 
-// sync makes the fake orchestrator's nodes those of the fake cluster,
-// which tests add to and take from.
 func (o *fakeOrchestrator) sync() {
 	ctx := context.Background()
 	has, err := o.Fake.Nodes(ctx)
@@ -249,11 +166,6 @@ func (o *fakeOrchestrator) sync() {
 	}
 }
 
-// Preflight finds the host to be what the fake host is, and refuses one
-// that is a node already, has less than 806 MiB, is asked for an
-// address that isn't its private one, doesn't reach the control plane,
-// or is to join a control plane whose version isn't mooctl's
-// K3sVersion.
 func (o *fakeOrchestrator) Preflight(ctx context.Context, host orchestrator.Host, want orchestrator.NodeRequest) (model.Node, error) {
 	o.called("Preflight %s", want.Name)
 	if _, err := o.Fake.Preflight(ctx, host, want); err != nil {
@@ -288,9 +200,6 @@ func (o *fakeOrchestrator) Preflight(ctx context.Context, host orchestrator.Host
 	return n, nil
 }
 
-// AddNode makes the fake host a node of the fake cluster, unless the
-// host fails its install or its start: then it tells the state of the
-// step that fails, and Uninstalling, and leaves the host as it was.
 func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, n model.Node, step func(orchestrator.Progress)) error {
 	o.called("AddNode %s", n.Name)
 	o.sync()
@@ -344,9 +253,6 @@ func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, 
 	return nil
 }
 
-// uninstalled makes the fake host no node, and takes the cluster's
-// nodes and the host its console is served at if the host was the
-// control plane.
 func (o *fakeOrchestrator) uninstalled(host orchestrator.Host) error {
 	h := hostOf(host)
 	if o.onUninstall != nil {
@@ -369,9 +275,6 @@ func (o *fakeOrchestrator) uninstalled(host orchestrator.Host) error {
 	return nil
 }
 
-// RemoveNode takes the node from the fake cluster, unless a host that
-// can be reached and wasn't uninstalled from is still that node: the
-// host registers the node again.
 func (o *fakeOrchestrator) RemoveNode(ctx context.Context, name string, host orchestrator.Host, opts orchestrator.RemoveOptions, step func(orchestrator.Progress)) error {
 	o.called("RemoveNode %s", name)
 	o.sync()
@@ -423,8 +326,6 @@ func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host
 	return o.uninstalled(host)
 }
 
-// RunConsole fails for a console that never gets ready, once it told
-// that the cluster hasn't started it.
 func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	o.called("RunConsole %s", image)
 	if o.onRunConsole != nil {
@@ -450,7 +351,6 @@ func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, address
 	return nil
 }
 
-// ConsoleToken issues another token each time.
 func (o *fakeOrchestrator) ConsoleToken(ctx context.Context) (string, error) {
 	o.called("ConsoleToken")
 	if _, err := o.Fake.ConsoleToken(ctx); err != nil {
@@ -476,7 +376,6 @@ func (o *fakeOrchestrator) ServeDefaultHostsUnder(ctx context.Context, domain st
 	return o.Fake.ServeDefaultHostsUnder(ctx, domain)
 }
 
-// stopConsole makes the cluster run no console.
 func (c *fakeCluster) stopConsole() {
 	c.orch.Fake.RunConsole(context.Background(), "", nil, func(orchestrator.Progress) {})
 	c.mu.Lock()
@@ -500,10 +399,6 @@ func (o *fakeOrchestrator) CheckOnCluster(ctx context.Context, app model.App) er
 	return o.Fake.CheckOnCluster(ctx, app)
 }
 
-// Deploy refuses what the fake's CheckOnCluster does. Then it tells
-// WaitingForCluster and the cluster's services as its items while they
-// are down, and fails if they don't come up. A deployed app is one the
-// fake cluster has.
 func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(orchestrator.Progress)) error {
 	o.called("Deploy %s", app.Name)
 	if o.onDeploy != nil {
@@ -564,13 +459,8 @@ func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(
 	return nil
 }
 
-// Certificate tells each of hosts as requested, and then as issued,
-// but for the one whose certificate the fake cluster never issues,
-// which it tells as waiting for the challenge and fails with. If ctx
-// has ended once the hosts are told as requested, it tells them as
-// failed and fails with ctx's cause.
-func (o *fakeOrchestrator) Certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
-	o.called("Certificate %s %s", app, strings.Join(hosts, " "))
+func (o *fakeOrchestrator) Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
+	o.called("Certificate %s %s", app.Name, strings.Join(hosts, " "))
 	const step = orchestrator.WaitingForCertificates
 	tell(orchestrator.Progress{Step: step})
 	for _, host := range hosts {
@@ -610,9 +500,8 @@ func (o *fakeOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
 	return slices.Clone(o.states), nil
 }
 
-// Remove removes the app from the fake cluster as well.
-func (o *fakeOrchestrator) Remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
-	o.called("Remove %s", app)
+func (o *fakeOrchestrator) Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {
+	o.called("Remove %s", app.Name)
 	if o.onRemove != nil {
 		o.onRemove()
 	}
@@ -630,20 +519,19 @@ func (o *fakeOrchestrator) Remove(ctx context.Context, app string, tell func(orc
 	}
 	o.c.mu.Lock()
 	defer o.c.mu.Unlock()
-	delete(o.c.apps, app)
-	delete(o.deployed, app)
+	delete(o.c.apps, app.Name)
+	delete(o.deployed, app.Name)
 	return nil
 }
 
-func (o *fakeOrchestrator) Logs(ctx context.Context, app string, opts orchestrator.LogOptions, w io.Writer) error {
-	o.called("Logs %s, tail %d, follow %t", app, opts.Tail, opts.Follow)
+func (o *fakeOrchestrator) Logs(ctx context.Context, app model.AppRef, opts orchestrator.LogOptions, w io.Writer) error {
+	o.called("Logs %s, tail %d, follow %t", app.Name, opts.Tail, opts.Follow)
 	if o.onLogs != nil {
 		o.onLogs()
 	}
 	return o.Fake.Logs(ctx, app, opts, w)
 }
 
-// Nodes are the fake cluster's nodes, each with 1974 MiB.
 func (o *fakeOrchestrator) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	o.called("Nodes")
 	if _, err := o.Fake.Nodes(ctx); err != nil {
@@ -666,8 +554,6 @@ func (o *fakeOrchestrator) Nodes(ctx context.Context) ([]model.NodeState, error)
 	return nodes, nil
 }
 
-// made are the calls made to the orchestrator whose names start with
-// prefix.
 func (o *fakeOrchestrator) made(prefix string) []string {
 	o.c.mu.Lock()
 	defer o.c.mu.Unlock()
@@ -683,47 +569,31 @@ func (o *fakeOrchestrator) made(prefix string) []string {
 type fakeClusterNode struct {
 	ip, arch     string
 	controlPlane bool
-	// ready is the node's Ready, "yes" if empty.
-	ready string
-	// noMemory makes the cluster know no memory of the node.
-	noMemory bool
+	ready        string
+	noMemory     bool
 }
 
 type fakeNode struct {
-	target string
-	key    ssh.PublicKey
-	// arch is the host's architecture as uname prints it.
-	arch   string
-	memMiB int
-	// private and public are the host's addresses; public is invalid for
-	// a host behind NAT.
-	private, public netip.Addr
-	// k3s says the orchestrator has made the host a node, server that it
-	// is the control plane, and nodeName what the node is called.
-	k3s, server bool
-	nodeName    string
-	// zot says zot is installed.
-	zot     bool
-	version string
-	// files are the files the commands wrote on the host themselves.
-	files       map[string]string
-	unreachable bool
-	// failInstall makes the orchestrator's install fail on the host, and
-	// failStart its start.
+	target                 string
+	key                    ssh.PublicKey
+	arch                   string
+	memMiB                 int
+	private, public        netip.Addr
+	k3s, server            bool
+	nodeName               string
+	zot                    bool
+	version                string
+	files                  map[string]string
+	unreachable            bool
 	failInstall, failStart bool
-	// noReach makes the host fail to reach the control plane.
-	noReach bool
+	noReach                bool
 }
 
-// imageArchive is an OCI image layout archive of a random image, as
-// buildx writes one, and the image's digest.
 func imageArchive(t testing.TB) ([]byte, string) {
 	t.Helper()
 	return imageArchiveOf(t, 256)
 }
 
-// imageArchiveOf is imageArchive, of an image whose layer is size
-// bytes.
 func imageArchiveOf(t testing.TB, size int64) ([]byte, string) {
 	t.Helper()
 	img, err := random.Image(size, 1)
@@ -750,8 +620,6 @@ func imageArchiveOf(t testing.TB, size int64) ([]byte, string) {
 	return archive.Bytes(), digest.String()
 }
 
-// newFakeCluster is a cluster with no hosts, a registry, and a release
-// that holds the console's image for amd64 and arm64.
 func newFakeCluster(t testing.TB) *fakeCluster {
 	c := &fakeCluster{t: t, hosts: map[string]*fakeNode{}, nodes: map[string]fakeClusterNode{}, apps: map[string]map[string]bool{}, dns: map[string][]netip.Addr{}, refuses: map[string]bool{}, silent: map[string]bool{}}
 	c.orch = &fakeOrchestrator{Fake: &orchestratortest.Fake{Volumes: map[string][]string{}}, c: c, deployed: map[string]model.App{}, added: map[string]model.Node{}, removals: map[string]orchestrator.RemoveOptions{}}
@@ -784,8 +652,6 @@ func newFakeCluster(t testing.TB) *fakeCluster {
 	return c
 }
 
-// host adds a 2 GB amd64 host at target, with the private address addr
-// and the public address 192.0.2.10.
 func (c *fakeCluster) host(target, addr string) *fakeNode {
 	n := &fakeNode{target: target, key: testHostKey(c.t), arch: "x86_64", memMiB: 1974,
 		private: netip.MustParseAddr(addr), public: netip.MustParseAddr("192.0.2.10"), files: map[string]string{}}
@@ -793,7 +659,6 @@ func (c *fakeCluster) host(target, addr string) *fakeNode {
 	return n
 }
 
-// connect is Env.Connect. It fails on an ended context.
 func (c *fakeCluster) connect(ctx context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error) {
 	if ctx.Err() != nil {
 		return nil, nil, fmt.Errorf("connecting to %s: %w", target, ctx.Err())
@@ -810,7 +675,6 @@ func (c *fakeCluster) connect(ctx context.Context, target string, hostKey ssh.Pu
 	return &fakeConn{c: c, n: n}, n.key, nil
 }
 
-// orchestrator is Env.Orchestrator.
 func (c *fakeCluster) orchestrator(host orchestrator.Host) orchestrator.Orchestrator {
 	if host != nil {
 		c.mu.Lock()
@@ -820,15 +684,12 @@ func (c *fakeCluster) orchestrator(host orchestrator.Host) orchestrator.Orchestr
 	return c.orch
 }
 
-// ran reports whether a script whose first line contains s ran on
-// target.
 func (c *fakeCluster) ran(target, s string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.ContainsFunc(c.runs, func(r string) bool { return strings.HasPrefix(r, target+": ") && strings.Contains(r, s) })
 }
 
-// fakeConn is a connection to a fakeNode.
 type fakeConn struct {
 	c *fakeCluster
 	n *fakeNode
@@ -850,7 +711,6 @@ func (f *fakeConn) RunStoppable(ctx context.Context, cmd string) (sshclient.Resu
 	return f.Run(ctx, cmd, nil)
 }
 
-// left is what an uninstall left on n, empty if nothing.
 func left(n *fakeNode) string {
 	var has []string
 	for path := range n.files {
@@ -945,8 +805,6 @@ func fail(code int, stderr string) (sshclient.Result, error) {
 	return sshclient.Result{ExitCode: code, Stderr: []byte(stderr)}, nil
 }
 
-// Run answers the scripts the commands run themselves, and fails any
-// other.
 func (f *fakeConn) Run(ctx context.Context, cmd string, _ io.Reader) (sshclient.Result, error) {
 	if ctx.Err() != nil {
 		return sshclient.Result{}, ctx.Err()
@@ -981,7 +839,6 @@ func (f *fakeConn) Run(ctx context.Context, cmd string, _ io.Reader) (sshclient.
 	return fail(127, "fake: unknown script")
 }
 
-// goArchOf is the Go architecture of what uname prints.
 func goArchOf(uname string) string {
 	if uname == "x86_64" {
 		return "amd64"
@@ -989,18 +846,10 @@ func goArchOf(uname string) string {
 	return "arm64"
 }
 
-// fakeEnvFor is an Env that reaches the hosts of c, in home.
 func fakeEnvFor(c *fakeCluster, home string, out *bytes.Buffer) Env {
 	return Env{Home: home, LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, Orchestrator: c.orchestrator, Lookup: c.lookup}
 }
 
-// ingress is a connection to the cluster's ingress at addr, which
-// answers one request over TLS: the console's login page, asked for at
-// an address or at the host the console is served at, with 200 once
-// consolePageAfter requests for it were answered 404, and anything else
-// with 404. To a client that names the console's host it serves a
-// certificate that names it, unless hostUncertified, and to any other
-// the certificate of its addresses.
 func (c *fakeCluster) ingress(addr string) net.Conn {
 	client, server := net.Pipe()
 	c.mu.Lock()
@@ -1051,12 +900,8 @@ func (c *fakeCluster) ingress(addr string) net.Conn {
 	return client
 }
 
-// ingressCert is a certificate signed by itself that names no host, as
-// the ingress's default one is.
 var ingressCert = sync.OnceValue(func() tls.Certificate { return certificateUntil(time.Now().Add(24 * time.Hour)) })
 
-// certificateUntil is a certificate signed by itself that names hosts
-// and ends at until, two days after it starts.
 func certificateUntil(until time.Time, hosts ...string) tls.Certificate {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -1070,17 +915,14 @@ func certificateUntil(until time.Time, hosts ...string) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-// hasApp makes the cluster of c have an app.
 func hasApp(t testing.TB, c *fakeCluster) {
 	t.Helper()
-	app := model.App{Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+	app := model.App{Project: "acme", Environment: "main", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
 	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// dropLock closes the operation lock as last taken, read under the
-// fake's mutex.
 func (c *fakeCluster) dropLock() {
 	c.mu.Lock()
 	lock := c.lock

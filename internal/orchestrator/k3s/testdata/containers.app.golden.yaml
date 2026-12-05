@@ -7,8 +7,8 @@ kind: Secret
 metadata:
     labels:
         moostack.dev/app: shop
-    name: shop
-    namespace: shop
+    name: shop.secrets
+    namespace: acme-prod
 type: Opaque
 ---
 apiVersion: apps/v1
@@ -17,8 +17,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: cache
-    name: cache
-    namespace: shop
+    name: shop-cache
+    namespace: acme-prod
 spec:
     replicas: 1
     selector:
@@ -47,6 +47,7 @@ spec:
                     periodSeconds: 2
                     tcpSocket:
                         port: 6379
+            enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
@@ -54,8 +55,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: cache
-    name: cache
-    namespace: shop
+    name: shop-cache
+    namespace: acme-prod
 spec:
     ports:
         - port: 6379
@@ -70,8 +71,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: jobs
-    name: jobs
-    namespace: shop
+    name: shop-jobs
+    namespace: acme-prod
 spec:
     replicas: 3
     selector:
@@ -95,6 +96,7 @@ spec:
                     - mail
                   image: moostack.local/shop/jobs@sha256:1111
                   name: jobs
+            enableServiceLinks: false
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -102,8 +104,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     replicas: 2
     selector:
@@ -130,12 +132,12 @@ spec:
                       valueFrom:
                         secretKeyRef:
                             key: GREETING
-                            name: shop
+                            name: shop.secrets
                     - name: KEY
                       valueFrom:
                         secretKeyRef:
                             key: API_KEY
-                            name: shop
+                            name: shop.secrets
                     - name: LEVEL
                       value: info
                   image: moostack.local/shop/jobs@sha256:1111
@@ -146,6 +148,7 @@ spec:
                     periodSeconds: 2
                     tcpSocket:
                         port: 8080
+            enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
@@ -153,8 +156,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     ports:
         - port: 8080
@@ -171,8 +174,8 @@ metadata:
     labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: web
-    namespace: shop
+    name: shop-web
+    namespace: acme-prod
 spec:
     ingressClassName: traefik
     rules:
@@ -181,7 +184,7 @@ spec:
             paths:
                 - backend:
                     service:
-                        name: web
+                        name: shop-web
                         port:
                             number: 8080
                   path: /
@@ -189,4 +192,4 @@ spec:
     tls:
         - hosts:
             - shop.example.com
-          secretName: web-tls
+          secretName: shop-web-tls

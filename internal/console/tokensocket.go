@@ -16,15 +16,6 @@ import (
 	"github.com/moostackhq/moostack/internal/filelock"
 )
 
-// The token socket is a socket file on which the console answers each
-// connection with a new login token and a newline.
-
-// ListenTokenSocket listens on the token socket at path, an absolute
-// path, which only its owner may connect to. It replaces a socket that
-// nothing listens on, and refuses a file that is no socket, and a
-// socket that a console answers on or that can't be dialled. It holds
-// a lock on the file path.lock meanwhile, so that of consoles starting
-// at once one gets the socket.
 func ListenTokenSocket(path string) (net.Listener, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("the token socket's path %q isn't absolute", path)
@@ -53,9 +44,6 @@ func ListenTokenSocket(path string) (net.Listener, error) {
 	return net.Listen("unix", path)
 }
 
-// RequestToken asks the console that listens on the token socket at
-// path, an absolute path, for a login token. It gives up 5 seconds
-// after it was called, or when ctx ends.
 func RequestToken(ctx context.Context, path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("the token socket's path %q isn't absolute", path)
@@ -83,9 +71,6 @@ func RequestToken(ctx context.Context, path string) (string, error) {
 	return token, nil
 }
 
-// serveTokens answers the connections to l until l is closed. After a
-// failed accept it waits, from 5 milliseconds up to a second, and goes
-// on.
 func (c *Console) serveTokens(l net.Listener) {
 	var wait time.Duration
 	for {

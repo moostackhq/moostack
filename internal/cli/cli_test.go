@@ -26,8 +26,6 @@ import (
 	"github.com/moostackhq/moostack/internal/secretstore"
 )
 
-// sshKey writes an ed25519 key without a passphrase into dir, and returns
-// its path.
 func sshKey(t testing.TB, dir string) string {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -49,8 +47,6 @@ func sshKey(t testing.TB, dir string) string {
 	return path
 }
 
-// mooctl runs mooctl with args in a home of its own, with git's identity
-// set, in the directory wd.
 func mooctl(t testing.TB, home, wd string, args ...string) (string, error) {
 	t.Helper()
 	t.Chdir(wd)
@@ -72,7 +68,6 @@ func newHome(t testing.TB) string {
 	return home
 }
 
-// git runs git with args in dir, and returns what it printed.
 func git(t testing.TB, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -135,7 +130,7 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	}
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\ncluster: acme/staging\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: acme/staging\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
 
 	status := func(wd string, args ...string) (string, error) {
 		return mooctl(t, home, wd, append(args, "cluster", "status")...)
@@ -156,7 +151,6 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	t.Setenv("MOOCTL_DIR", "")
 	os.Unsetenv("MOOCTL_DIR")
 
-	// The first cluster made is the default.
 	if out, err := status(home); err != nil || !strings.Contains(out, "Cluster prod") {
 		t.Errorf("the default set by init: %v\n%s", err, out)
 	}
@@ -169,7 +163,7 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	if out, err := status(home); err != nil || !strings.Contains(out, "Cluster acme/staging") {
 		t.Errorf("the default: %v\n%s", err, out)
 	}
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\ncluster: prod\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: prod\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
 	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster prod") {
 		t.Errorf("deploy.yaml over the default: %v\n%s", err, out)
 	}
@@ -178,7 +172,7 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster prod") {
 		t.Errorf("deploy.yaml's cluster beside environments' files: %v\n%s", err, out)
 	}
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\ncluster: a/b/c\nname: web\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: a/b/c\nname: web\n"), 0o644)
 	if out, err := status(app); err == nil || !strings.Contains(err.Error(), "deploy.yaml: cluster: ") {
 		t.Errorf("a deploy.yaml whose cluster isn't a ref: %v\n%s", err, out)
 	}
@@ -310,8 +304,6 @@ func TestCloneOntoAnExistingDirectoryLeavesIt(t *testing.T) {
 	}
 }
 
-// authorityFile is the path of a file in dir that holds a new
-// certificate authority's certificate in PEM, and that PEM.
 func authorityFile(t testing.TB, dir string) (path, text string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

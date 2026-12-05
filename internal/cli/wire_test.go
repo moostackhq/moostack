@@ -27,8 +27,6 @@ import (
 	"github.com/moostackhq/moostack/internal/sshclient"
 )
 
-// stubRemote is a remote that answers each command with result, and
-// notes what it is asked.
 type stubRemote struct {
 	remote
 	result  sshclient.Result
@@ -159,15 +157,15 @@ func TestTheOrchestratorOfAnEnvThatBuildsNoneRunsAnAppsOwnManifestsAndReachesNoC
 	if !o.Can().KubernetesObjects {
 		t.Error("the orchestrator takes no app with its own manifests or chart")
 	}
-	app := model.App{Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
+	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
 	if err := o.Check(app); err != nil {
 		t.Errorf("Check: %v", err)
 	}
-	app.Name = "default"
+	app.Project, app.Environment = "kube", "system"
 	if err := o.Check(app); err == nil {
-		t.Error("Check accepted an app named default")
+		t.Error("Check accepted an app of kube's environment system")
 	}
-	app.Name = "shop"
+	app.Project, app.Environment = "acme", "main"
 	if err := o.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
 		t.Errorf("Deploy: %v, want no control plane to reach the cluster through", err)
 	}
@@ -209,9 +207,6 @@ func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t
 	}
 }
 
-// joiningConn is a fake connection to a host of a cluster whose API is
-// at api: it answers what the k3s backend asks of a control plane and of
-// a host that is to join, whose install of k3s fails, and notes it.
 type joiningConn struct {
 	*fakeConn
 	api, kubeconfig string

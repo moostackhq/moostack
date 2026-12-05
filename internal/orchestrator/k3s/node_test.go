@@ -40,20 +40,14 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 )
 
-// version is the k3s version of the test cluster's server.
 const version = "v1.37.2+k3s1"
 
-// joinToken is the token the tests' control plane has nodes join with.
 const joinToken = "K10agent::node:token"
 
-// theCluster is a cluster of the server's version whose control plane
-// is at 10.0.0.2, as the backend is told of it.
 func theCluster() k3s.Cluster {
 	return k3s.Cluster{Version: version, Registry: "moostack.local", RegistryPort: 5000, ControlPlane: netip.MustParseAddr("10.0.0.2")}
 }
 
-// golden compares got with the golden file name of testdata, or writes
-// it there with -update.
 func golden(t *testing.T, name, got string) {
 	t.Helper()
 	path := filepath.Join("testdata", name)
@@ -96,8 +90,6 @@ func TestTheScriptsRunOnAHostAreTheGoldenOnes(t *testing.T) {
 	}
 }
 
-// listed is files as one text: each path, then its content, ordered by
-// path.
 func listed(files map[string]string) string {
 	var b strings.Builder
 	for _, path := range slices.Sorted(maps.Keys(files)) {
@@ -182,27 +174,14 @@ func TestTheConsolesObjects(t *testing.T) {
 	}
 }
 
-// host is a host as the backend's scripts find it and leave it. It
-// answers a control plane's kubeconfig and join token, and connects to
-// the test cluster's API.
 type host struct {
-	t *testing.T
-	// facts is what the host says it is.
-	facts string
-	// failAt is the step that fails on the host: facts, reach, mkdir,
-	// write N for the Nth file, install, start or uninstall.
-	failAt string
-	// onInstall and onStart, if set, run as k3s is installed and
-	// started.
+	t                  *testing.T
+	facts              string
+	failAt             string
 	onInstall, onStart func()
-	// hangs makes the start of k3s wait until its context ends, and slow
-	// makes the wait for its download give up before it is there.
-	hangs, slow bool
-	// downloaded, if set, holds the wait for k3s's download until it is
-	// closed.
-	downloaded chan struct{}
+	hangs, slow        bool
+	downloaded         chan struct{}
 
-	// attempted is closed once k3s's install has run, or failed.
 	attempted chan struct{}
 	once      sync.Once
 
@@ -213,14 +192,10 @@ type host struct {
 	uploads int
 }
 
-// aHost is a 2 GB amd64 host with a public address on eth0 and the
-// private address on ens10.
 func aHost(t *testing.T, private string) *host {
 	return &host{t: t, files: map[string]string{}, attempted: make(chan struct{}), facts: hostFacts("x86_64", 1966, "eth0 192.0.2.10/32", "ens10 "+private+"/32") + "route=eth0\n"}
 }
 
-// hostFacts is what a host of the architecture, memory and addresses
-// prints of itself, with systemd and every command a node needs.
 func hostFacts(arch string, memMiB int, addrs ...string) string {
 	out := fmt.Sprintf("arch=%s\nmem_kib=%d\nsystemd=yes\nhas=curl\nhas=flock\nhas=ip\n", arch, memMiB*1024)
 	for _, a := range addrs {
@@ -240,8 +215,6 @@ func (h *host) Run(ctx context.Context, cmd string, _ io.Reader) (string, error)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	// The wait for k3s's download ends once the install has it, or has
-	// ended without it, or at once on a host that downloads slowly.
 	if strings.HasPrefix(cmd, "i=0\nuntil [ -e /usr/local/bin/k3s ]") && !h.slow {
 		for _, wait := range []chan struct{}{h.attempted, h.downloaded} {
 			if wait == nil {
@@ -344,7 +317,6 @@ func (h *host) DialTCP(ctx context.Context, _ string) (net.Conn, error) {
 	return (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(adminConfig.Host, "https://"))
 }
 
-// left is what the host has: its files, and k3s if it is installed.
 func (h *host) left() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -355,8 +327,6 @@ func (h *host) left() string {
 	return strings.Join(has, " ")
 }
 
-// commands are the commands run on the host, each cut to its first
-// line.
 func (h *host) commands() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -368,15 +338,11 @@ func (h *host) commands() []string {
 	return out
 }
 
-// registers makes the cluster have the node called name, Ready at
-// address and with room for pods, until the test ends. It has the
-// public address public, if one is given.
 func registers(t *testing.T, name, address string, public ...string) {
 	t.Helper()
 	n := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"moostack.test/node": name}},
-		// Only the pods a test makes for the node are scheduled on it.
-		Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "moostack.test/node", Effect: corev1.TaintEffectNoSchedule}}},
+		Spec:       corev1.NodeSpec{Taints: []corev1.Taint{{Key: "moostack.test/node", Effect: corev1.TaintEffectNoSchedule}}},
 	}
 	if _, err := admin.CoreV1().Nodes().Create(context.Background(), n, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Errorf("registering %s: %v", name, err)
@@ -414,14 +380,10 @@ func hasNode(t *testing.T, name string) bool {
 	return err == nil
 }
 
-// told collects the steps a call tells, and the states it tells of
-// them: each once, at its first telling after another.
 type told struct {
-	mu     sync.Mutex
-	steps  []orchestrator.Step
-	states []orchestrator.Progress
-	// early are the states told of a step other than the last started
-	// or with an outcome, and items whatever was told of an item.
+	mu           sync.Mutex
+	steps        []orchestrator.Step
+	states       []orchestrator.Progress
 	early, items []orchestrator.Progress
 }
 
@@ -449,8 +411,6 @@ func (s *told) all() []orchestrator.Step {
 	return slices.Clone(s.steps)
 }
 
-// said checks that the states told were want, in order, each of the
-// step that was the last started, and that nothing was told of an item.
 func (s *told) said(t *testing.T, want ...orchestrator.Progress) {
 	t.Helper()
 	s.mu.Lock()
@@ -463,14 +423,11 @@ func (s *told) said(t *testing.T, want ...orchestrator.Progress) {
 	}
 }
 
-// downloading and starting are the states AddNode tells of k3s on the
-// host.
 var (
 	downloading = orchestrator.Progress{Step: orchestrator.Installing, State: "downloading k3s " + version}
 	starting    = orchestrator.Progress{Step: orchestrator.Starting, State: "starting k3s"}
 )
 
-// waitingFor is a state of the wait for a node.
 func waitingFor(state string) orchestrator.Progress {
 	return orchestrator.Progress{Step: orchestrator.WaitingForNode, State: state}
 }
@@ -478,9 +435,6 @@ func waitingFor(state string) orchestrator.Progress {
 func TestAddNodeTellsHowFarK3sIsOnTheHostAndThenHowFarTheNodeIsInTheCluster(t *testing.T) {
 	name := unique("far")
 	h := aHost(t, "10.0.0.3")
-	// stage is how far the node is: 1 in the cluster, 2 Ready at its
-	// private address, 3 with its public address too. It goes on once
-	// the state of the stage before was told.
 	var stage atomic.Int32
 	var steps told
 	tell := func(p orchestrator.Progress) {
@@ -533,9 +487,6 @@ func TestAddNodeTellsHowFarK3sIsOnTheHostAndThenHowFarTheNodeIsInTheCluster(t *t
 	)
 }
 
-// nodeReads is an API that answers each read of the node node1 with the
-// next of answers, and with the last from then on: "ready" for the node,
-// Ready at 10.0.0.2, anything else as an error of the API's.
 type nodeReads struct {
 	answers []string
 	mu      sync.Mutex
@@ -606,7 +557,6 @@ func TestPreflightReadsTheNodeAHostCanBeAndChangesNothingOnIt(t *testing.T) {
 		t.Errorf("Preflight ran %q and left %q on the host, want the read of its facts alone", cmds, h.left())
 	}
 
-	// A host that joins is asked to reach the control plane.
 	joining := aHost(t, "10.0.0.3")
 	joining.facts = hostFacts("aarch64", 16000, "eth0 10.0.0.3/24") + "route=eth0\n"
 	b = k3s.Through(aHost(t, "10.0.0.2"), theCluster())
@@ -624,8 +574,6 @@ func TestPreflightReadsTheNodeAHostCanBeAndChangesNothingOnIt(t *testing.T) {
 	}
 }
 
-// apiOfVersion is a control plane whose API says it runs the k3s
-// version.
 func apiOfVersion(t *testing.T, version string) orchestrator.Host {
 	t.Helper()
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -659,8 +607,7 @@ func TestPreflightRefusesAHostThatCantBeTheNodeAskedFor(t *testing.T) {
 		cluster func(c *k3s.Cluster)
 		cp      func(t *testing.T) orchestrator.Host
 		err     string
-		// first makes the refusal come before anything is run on the host.
-		first bool
+		first   bool
 	}{
 		"a host with k3s":             {host: facts(with + "k3s=yes\n"), err: "it can't be a node: it has k3s, or k3s's files, already: run k3s-uninstall.sh or k3s-agent-uninstall.sh on it, and remove /etc/rancher/k3s"},
 		"a host too small for a node": {host: facts(hostFacts("x86_64", 805, "ens10 10.0.0.3/32")), err: "it can't be a node: it has 805 MiB of memory, and a node needs at least 806 MiB"},
@@ -870,10 +817,6 @@ func TestAddNodeJoinsAHostToTheControlPlane(t *testing.T) {
 	}
 }
 
-// issuerFile is the path of the issuer on a control plane, acmeIssuer
-// the issuer of theCluster once a node has a public address, and
-// selfSignedIssuer its issuer otherwise. addressesFile is the path of
-// what a cluster has for its nodes' public addresses.
 const (
 	issuerFile    = "/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml"
 	addressesFile = "/var/lib/rancher/k3s/server/manifests/moostack-addresses.yaml"
@@ -900,8 +843,6 @@ spec:
 `
 )
 
-// addressObjects are the objects of text, what a control plane has for
-// the nodes' public addresses, by kind: each object's spec.
 func addressObjects(t *testing.T, text string) map[string]map[string]any {
 	t.Helper()
 	objects := map[string]map[string]any{}
@@ -924,8 +865,6 @@ func addressObjects(t *testing.T, text string) map[string]map[string]any {
 	}
 }
 
-// namedIn are the addresses the certificate in text names, in its
-// order; none if text holds no certificate.
 func namedIn(t *testing.T, text string) []string {
 	t.Helper()
 	var out []string
@@ -936,8 +875,6 @@ func namedIn(t *testing.T, text string) []string {
 	return out
 }
 
-// named is namedIn of what the control plane cp was written for the
-// nodes' public addresses, which it must have been written.
 func named(t *testing.T, cp *host) []string {
 	t.Helper()
 	cp.mu.Lock()
@@ -949,8 +886,6 @@ func named(t *testing.T, cp *host) []string {
 	return namedIn(t, text)
 }
 
-// joins has the backend b add a node without a public address, and
-// returns its name.
 func joins(t *testing.T, b *k3s.Backend) string {
 	t.Helper()
 	name := unique("private")
@@ -963,8 +898,6 @@ func joins(t *testing.T, b *k3s.Backend) string {
 	return name
 }
 
-// withPublicAddress registers a node with a public address and returns
-// its name once the cluster says the address.
 func withPublicAddress(t *testing.T) string {
 	t.Helper()
 	name := unique("public")
@@ -1030,8 +963,6 @@ spec:
 	}
 }
 
-// landsThenFails is a control plane whose upload of the issuer lands and
-// then reports a failure, once.
 type landsThenFails struct {
 	*host
 	failed bool
@@ -1060,11 +991,6 @@ func TestAJoinUndoneAfterItsIssuerLandedLeavesTheIssuerOfTheNodesLeft(t *testing
 	}
 }
 
-// Nodes with and without a public address join and are removed in an
-// order drawn at random: after each step the issuer on the control
-// plane is Let's Encrypt's exactly when a node the cluster has has a
-// public address, and the certificate names the public addresses of the
-// nodes the cluster has, in the order they joined.
 func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *testing.T) {
 	cp := aHost(t, "10.0.0.2")
 	b := k3s.Through(cp, theCluster())
@@ -1075,7 +1001,6 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 	for step := range 24 {
 		did := ""
 		if len(names) == 0 || len(names) < 4 && rng.IntN(3) != 0 {
-			// Each node joins in a later second than the one before.
 			time.Sleep(1100 * time.Millisecond)
 			name := unique("seq")
 			h := aHost(t, "10.0.0.3")
@@ -1091,8 +1016,6 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 			if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("step %d, AddNode: %v", step, err)
 			}
-			// A node's addresses are those its status says once it has
-			// said them.
 			err := retry(within(t, time.Minute), func() error {
 				node, err := admin.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
 				if err == nil && (len(node.Status.Addresses) == 2) != n.PublicAddress.IsValid() {
@@ -1219,11 +1142,6 @@ func TestTheObjectsOfTheNodesAddressesAreTheGoldenOnes(t *testing.T) {
 	}
 }
 
-// Whatever public addresses a cluster's nodes have, the certificate
-// names the control plane's first, then the others' in their order, 25
-// at most, each once and none that isn't one of them; the console's
-// route is on every other node's address; and a cluster without one has
-// nothing.
 func TestTheCertificateNamesTheControlPlaneFirstAndAtMost25OfTheNodesAddresses(t *testing.T) {
 	rng := rand.New(rand.NewPCG(5, 6))
 	for range 300 {
@@ -1408,15 +1326,12 @@ func TestAStartThatHangsEndsOnceTheNodeIsReady(t *testing.T) {
 	}
 }
 
-// A join fails at each of its steps in turn; a control plane's install
-// at each of its own.
 func TestAnAddNodeThatFailsAtAnyStepLeavesNothingOnTheHostOrInTheCluster(t *testing.T) {
 	type failure struct {
 		controlPlane bool
 		at           string
-		// never makes the node never register.
-		never bool
-		err   string
+		never        bool
+		err          string
 	}
 	var cases []failure
 	for i := range 4 {
@@ -1438,7 +1353,6 @@ func TestAnAddNodeThatFailsAtAnyStepLeavesNothingOnTheHostOrInTheCluster(t *test
 			name := unique("fails")
 			h := aHost(t, "10.0.0.3")
 			h.failAt = tc.at
-			// A node that joins is in the cluster from its start on.
 			if !tc.never {
 				h.onStart = func() { registers(t, name, "10.0.0.3") }
 			}
@@ -1516,7 +1430,6 @@ func TestAnUndoThatFailsIsInTheErrorBesideWhatFailedFirst(t *testing.T) {
 	}
 }
 
-// failingHost is a host on which the commands that hold at fail.
 type failingHost struct {
 	*host
 	at string
@@ -1584,7 +1497,6 @@ func TestUninstallRunsTheRolesUninstallAndFailsAsItDoes(t *testing.T) {
 	}
 }
 
-// writeUnder writes the file at path under root.
 func writeUnder(t *testing.T, root, path, content string, mode os.FileMode) {
 	t.Helper()
 	path = filepath.Join(root, path)
@@ -1596,10 +1508,6 @@ func writeUnder(t *testing.T, root, path, content string, mode os.FileMode) {
 	}
 }
 
-// uninstallUnder runs the uninstall script with its paths under root and
-// the commands of root's fake directory first on its PATH, and returns
-// its exit status and output. It refuses a script that names a path
-// elsewhere.
 func uninstallUnder(root, script string) (int, string) {
 	script = regexp.MustCompile(`(^|\s)(/usr/local/bin/|/etc/|/var/lib/)`).ReplaceAllString(script, "${1}"+root+"${2}")
 	for _, m := range regexp.MustCompile(`(?:^|[\s>])(/[^\s;)]*)`).FindAllStringSubmatch(script, -1) {
@@ -1613,23 +1521,16 @@ func uninstallUnder(root, script string) (int, string) {
 	return cmd.ProcessState.ExitCode(), string(out)
 }
 
-// Each script runs with its paths under a directory of the test's, and a
-// systemctl and a pgrep that log their calls. k3s's uninstall script
-// logs its call and exits with status, or is absent for status -1. pgrep
-// finds an install running the first installing times it is asked.
 func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
 	const config, registries, issuer = "/etc/rancher/k3s/config.yaml", "/etc/rancher/k3s/registries.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml"
 	others := []string{"/etc/moostack/zot.json", "/var/lib/moostack/applied-commit", "/usr/local/bin/zot", "/var/lib/zot/blob"}
 	for name, c := range map[string]struct {
-		controlPlane bool
-		status       int
-		installing   int
-		// kept are the files there that the script leaves, and removed
-		// the files there, and their directories, that it removes.
+		controlPlane  bool
+		status        int
+		installing    int
 		kept, removed []string
-		// calls are what the script runs, in order.
-		calls string
+		calls         string
 	}{
 		"a control plane": {
 			controlPlane: true,
@@ -1723,10 +1624,6 @@ func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 	}
 }
 
-// A host goes through installs that put some of a node's files there,
-// and uninstalls, with k3s's own uninstall script there or not, passing
-// or failing. After each uninstall the host has none of the role's
-// files, keeps every other, and the script exited as k3s's did.
 func TestSequencesOfInstallsAndUninstallsLeaveOnlyWhatIsntANodes(t *testing.T) {
 	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
 	others := []string{"/etc/other", "/etc/moostack/zot.json", "/var/lib/moostack/applied-commit", "/etc/rancher/k3s/other", "/usr/local/bin/other", "/usr/local/bin/zot", "/var/lib/other/blob"}
@@ -1777,8 +1674,6 @@ func TestSequencesOfInstallsAndUninstallsLeaveOnlyWhatIsntANodes(t *testing.T) {
 	}
 }
 
-// podsOn are the pods on the node called name, each as namespace/name,
-// ordered.
 func podsOn(t *testing.T, name string) []string {
 	t.Helper()
 	pods, err := admin.CoreV1().Pods(metav1.NamespaceAll).List(context.Background(), metav1.ListOptions{FieldSelector: "spec.nodeName=" + name})
@@ -1793,15 +1688,13 @@ func podsOn(t *testing.T, name string) []string {
 	return on
 }
 
-// worker is a node of the cluster, Ready, with what the manifests make
-// for it in a namespace of its name: in them NODE is the node's name.
-// It returns once count pods are on the node.
 func worker(t *testing.T, count int, manifests string) string {
 	t.Helper()
 	name := unique("worker")
 	registers(t, name, "10.0.9.9")
-	createNamespace(t, name)
+	createEnvironment(t, name)
 	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{}) })
+	manifests = strings.ReplaceAll(manifests, "namespace: NODE}", "namespace: NODE, labels: {moostack.dev/app: NODE}}")
 	if err := create(context.Background(), strings.ReplaceAll(manifests, "NODE", name)); err != nil {
 		t.Fatal(err)
 	}
@@ -1824,11 +1717,7 @@ func worker(t *testing.T, count int, manifests string) string {
 	return name
 }
 
-// Manifests of what runs on a worker. Their pods end at once when they
-// are deleted.
 const (
-	// twoReplicas is a Deployment of two replicas that run only on the
-	// node.
 	twoReplicas = `
 apiVersion: apps/v1
 kind: Deployment
@@ -1844,8 +1733,6 @@ spec:
       tolerations: [{key: moostack.test/node, operator: Exists}]
       containers: [{name: web, image: example.test/web}]
 `
-	// oneReplica is a Deployment of one replica that runs only on the
-	// node.
 	oneReplica = `
 apiVersion: apps/v1
 kind: Deployment
@@ -1861,7 +1748,6 @@ spec:
       tolerations: [{key: moostack.test/node, operator: Exists}]
       containers: [{name: one, image: example.test/one}]
 `
-	// daemon is a DaemonSet that runs on the node.
 	daemon = `
 ---
 apiVersion: apps/v1
@@ -1877,7 +1763,6 @@ spec:
       tolerations: [{key: moostack.test/node, operator: Exists}]
       containers: [{name: agent, image: example.test/agent}]
 `
-	// static is a static pod of the node, as its kubelet tells of it.
 	static = `
 ---
 apiVersion: v1
@@ -1889,7 +1774,6 @@ spec:
   automountServiceAccountToken: false
   containers: [{name: static, image: example.test/static}]
 `
-	// alone is a pod that no controller would start again.
 	alone = `
 ---
 apiVersion: v1
@@ -1900,8 +1784,6 @@ spec:
   terminationGracePeriodSeconds: 0
   containers: [{name: alone, image: example.test/alone}]
 `
-	// slow is a pod of a controller that takes 30 seconds to end, which
-	// nothing on its node tells the cluster of.
 	slow = `
 ---
 apiVersion: apps/v1
@@ -1918,7 +1800,6 @@ spec:
       tolerations: [{key: moostack.test/node, operator: Exists}]
       containers: [{name: slow, image: example.test/slow}]
 `
-	// budget lets none of oneReplica's pods be disrupted.
 	budget = `
 ---
 apiVersion: policy/v1
@@ -1928,7 +1809,6 @@ spec:
   minAvailable: 1
   selector: {matchLabels: {app: one}}
 `
-	// volume is a volume on the node.
 	volume = `
 ---
 apiVersion: v1
@@ -1951,8 +1831,6 @@ func init() {
 	resources["PersistentVolume"] = schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumes"}
 }
 
-// budgetHolds waits until the budget of the namespace lets no pod of
-// its one healthy pod be disrupted.
 func budgetHolds(t *testing.T, namespace string) {
 	t.Helper()
 	err := retry(within(t, time.Minute), func() error {
@@ -1970,7 +1848,6 @@ func budgetHolds(t *testing.T, namespace string) {
 	}
 }
 
-// takesPods reports whether the node called name takes new pods.
 func takesPods(t *testing.T, name string) bool {
 	t.Helper()
 	n, err := admin.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
@@ -1980,7 +1857,6 @@ func takesPods(t *testing.T, name string) bool {
 	return !n.Spec.Unschedulable
 }
 
-// installed is a host with k3s and a node's files on it.
 func installed(t *testing.T) *host {
 	h := aHost(t, "10.0.9.9")
 	h.k3s = true
@@ -1990,8 +1866,6 @@ func installed(t *testing.T) *host {
 
 func TestRemoveNodeDrainsTheNodeUninstallsFromItsHostAndDeletesIt(t *testing.T) {
 	name := worker(t, 4, twoReplicas+daemon+static)
-	// A pod that has ended is evicted though no controller would start it
-	// again.
 	done := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: name},
 		Spec:       corev1.PodSpec{NodeName: name, Containers: []corev1.Container{{Name: "job", Image: "example.test/job"}}},
@@ -2057,7 +1931,6 @@ func TestADrainRefusesAPodNoControllerWouldStartAgainAndEvictsNone(t *testing.T)
 		t.Errorf("after the refused drain the node takes pods: %t, is in the cluster: %t, has k3s: %t, after the steps %v and the items %+v", takesPods(t, name), hasNode(t, name), h.k3s, steps.all(), steps.items)
 	}
 
-	// Run again without the pod, the removal finishes.
 	if err := admin.CoreV1().Pods(name).Delete(context.Background(), "alone", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -2095,8 +1968,7 @@ func TestADrainWhoseTimeIsUpNamesWhatHeldItAndLetsTheNodeTakePodsAgain(t *testin
 		manifests string
 		ready     bool
 		want      string
-		// item is what the pod is told as, after the node's name.
-		item string
+		item      string
 	}{
 		"a budget":                  {oneReplica + budget, true, "these pods can't be evicted in time:\nNODE/one-", "deployment/one"},
 		"a pod that takes its time": {slow, false, "these pods are still there: NODE/slow-", "deployment/slow"},
@@ -2266,7 +2138,6 @@ func TestANodeThatStaysAfterItsDeletionIsAnErrorInTime(t *testing.T) {
 		t.Errorf("RemoveNode: %v\nwant %s", err, want)
 	}
 
-	// Run again once the node can go, the removal finishes.
 	if _, err := nodes.Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -2280,7 +2151,6 @@ func TestANodeThatStaysAfterItsDeletionIsAnErrorInTime(t *testing.T) {
 func TestANodeOfTheSameNameThatRegistersAgainIsNotWaitedFor(t *testing.T) {
 	name := unique("back")
 	registers(t, name, "10.0.9.9")
-	// Its kubelet registers the node again as soon as it is deleted.
 	keep(t, func(ctx context.Context) error {
 		n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
 		if _, err := admin.CoreV1().Nodes().Create(ctx, n, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -2413,8 +2283,6 @@ func TestPreflightRefusesAControlPlaneWhoseAddressIsntIPv4AndRunsNothingWithIt(t
 	}
 }
 
-// everywhere is a Deployment whose replica runs on the node though it
-// takes no new pods.
 const everywhere = `
 apiVersion: apps/v1
 kind: Deployment
@@ -2453,7 +2321,6 @@ func TestADrainEndsOnceThePodsItFoundAreGoneThoughOthersCome(t *testing.T) {
 	}
 }
 
-// byField is a volume bound to the node by its name as a field.
 const byField = `
 ---
 apiVersion: v1
@@ -2516,7 +2383,6 @@ func TestAnAddNodeThatFailsAndIsThenCutOffDuringItsUndoStillSaysWhatFailed(t *te
 	}
 }
 
-// cutAt is a host that calls cut as a command that holds at is run.
 type cutAt struct {
 	*host
 	at  string
@@ -2530,17 +2396,12 @@ func (c *cutAt) Run(ctx context.Context, cmd string, stdin io.Reader) (string, e
 	return c.host.Run(ctx, cmd, stdin)
 }
 
-// The wait for k3s's download runs with its paths under a directory of
-// the test's, a sleep that takes no time, and a pgrep that finds an
-// install running the first installing times it is asked. k3s is there
-// from the start, comes after the script slept appears times, or never.
 func TestTheWaitForK3ssDownloadEndsOnceItIsThereOrNoInstallRuns(t *testing.T) {
 	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
 	for name, c := range map[string]struct {
 		installing, appears int
 		exit                int
-		// sleeps is how often the script sleeps, at least.
-		sleeps int
+		sleeps              int
 	}{
 		"k3s is there already":                       {installing: 1000, appears: 0, exit: 0, sleeps: 0},
 		"k3s comes while the install runs":           {installing: 1000, appears: 25, exit: 0, sleeps: 25},
@@ -2574,18 +2435,15 @@ func TestTheWaitForK3ssDownloadEndsOnceItIsThereOrNoInstallRuns(t *testing.T) {
 	}
 }
 
-// containers are what an app called as the node has on it, and what the
-// cluster runs of its own there: a container of two replicas, a
-// Deployment of the app's own, and a Deployment in kube-system.
 const containers = `
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: web, namespace: NODE}
+metadata: {name: NODE-web, namespace: NODE}
 spec:
   replicas: 2
   selector: {matchLabels: {moostack.dev/container: web}}
   template:
-    metadata: {labels: {moostack.dev/container: web}}
+    metadata: {labels: {moostack.dev/app: NODE, moostack.dev/container: web}}
     spec:
       terminationGracePeriodSeconds: 0
       nodeSelector: {moostack.test/node: NODE}
@@ -2628,7 +2486,6 @@ func TestADrainTellsEachContainerOnTheNodeWithItsReplicasThatStopAndAsMovedOnceN
 	})
 	release := lingering(t, name)
 	r := &items{step: orchestrator.Draining}
-	// late are the items told while Draining isn't the step started last.
 	var late []orchestrator.Progress
 	last := orchestrator.Step(-1)
 	done := make(chan error, 1)
@@ -2671,7 +2528,7 @@ func TestADrainTellsEachContainerOnTheNodeWithItsReplicasThatStopAndAsMovedOnceN
 func TestADrainTellsAPodThatHasEndedOnlyOnceItIsEvictedAndStays(t *testing.T) {
 	name := worker(t, 2, twoReplicas)
 	done := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: name, Finalizers: []string{"example.test/stopping"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: name, Labels: map[string]string{appLabel: name}, Finalizers: []string{"example.test/stopping"}},
 		Spec:       corev1.PodSpec{NodeName: name, Containers: []corev1.Container{{Name: "job", Image: "example.test/job"}}},
 	}
 	createPod(t, done, corev1.PodStatus{Phase: corev1.PodSucceeded})

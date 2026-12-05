@@ -36,8 +36,6 @@ spec:
 
 var update = flag.Bool("update", false, "write the golden files")
 
-// golden compares got with the golden file called name, or writes it
-// there under -update.
 func golden(t *testing.T, name, got string) {
 	t.Helper()
 	path := filepath.Join(goldenDir, name)
@@ -66,7 +64,7 @@ var goldenDir = func() string {
 
 func writeApp(t *testing.T, dir, deployFile string) {
 	t.Helper()
-	for name, content := range map[string]string{"deploy.yaml": "project: acme\ncluster: prod\n" + deployFile, "deploy.prod.yaml": ""} {
+	for name, content := range map[string]string{"deploy.yaml": "project: acme\nenvironment: main\ncluster: prod\n" + deployFile, "deploy.prod.yaml": ""} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -97,7 +95,6 @@ func writeManifests(t *testing.T, dir string, manifests ...string) {
 	}
 }
 
-// deployingProd is prod with one node and a registry.
 func deployingProd(t *testing.T) (*fakeCluster, string) {
 	t.Helper()
 	c, home := fakeProd(t)
@@ -149,9 +146,9 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 			"  web:\n    image: drupal\n    port: 80\n    volumes: {files: /files}\n    rolling: true\n    healthcheck: {path: /up}\n" +
 			"    pre_start: {command: [install], user: \"33:34\"}\n    cron: {tidy: {schedule: \"0 3 * * *\", command: [drush, cron], user: 33}, mail: {schedule: \"* * * * *\", command: [mail]}}\n" +
 			"secrets: [B, A]\n": {
-			Name: "shop",
+			Project: "acme", Environment: "main", Name: "shop",
 			Containers: []model.Container{
-				{Name: "api", Image: "moostack.local/shop/api", Port: 3000, Host: "api.example.com", Replicas: 2, StopDelay: 5},
+				{Name: "api", Image: "moostack.local/acme/main/shop/api", Port: 3000, Host: "api.example.com", Replicas: 2, StopDelay: 5},
 				{Name: "cache", Image: "valkey/valkey:8", Command: []string{"valkey", "--save"}, Replicas: 1, Env: map[string]model.Value{"LEVEL": {Value: "info"}, "PASSWORD": {Secret: "B"}}},
 				{Name: "db", Image: "mariadb", Port: 3306, Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/var/lib/mysql"}}, Healthcheck: &model.Healthcheck{Command: []string{"healthcheck.sh"}}},
 				{
@@ -168,12 +165,12 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 			Secrets: map[string]string{"A": "", "B": ""},
 		},
 		"version: 1\nname: shop\nmanifests: k8s\ncontainers: {web: {build: {dockerfile: .}}}\nsecrets: [A]\n": {
-			Name: "shop", Manifests: "k8s", Images: map[string]string{"web": "moostack.local/shop/web"}, Secrets: map[string]string{"A": ""},
+			Project: "acme", Environment: "main", Name: "shop", Manifests: "k8s", Images: map[string]string{"web": "moostack.local/acme/main/shop/web"}, Secrets: map[string]string{"A": ""},
 		},
 		"name: shop\nchart: k8s\ncontainers: {api: {build: {dockerfile: .}}, web: {build: {dockerfile: .}}}\n": {
-			Name: "shop", Chart: "k8s", Images: map[string]string{"api": "moostack.local/shop/api", "web": "moostack.local/shop/web"},
+			Project: "acme", Environment: "main", Name: "shop", Chart: "k8s", Images: map[string]string{"api": "moostack.local/acme/main/shop/api", "web": "moostack.local/acme/main/shop/web"},
 		},
-		"name: shop\nchart: k8s\n": {Name: "shop", Chart: "k8s"},
+		"name: shop\nchart: k8s\n": {Project: "acme", Environment: "main", Name: "shop", Chart: "k8s"},
 	} {
 		app := t.TempDir()
 		os.MkdirAll(filepath.Join(app, "k8s"), 0o755)
@@ -196,7 +193,6 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 	}
 }
 
-// checking is an orchestrator whose Check sends the app and refuses it.
 type checking struct {
 	orchestrator.Orchestrator
 	apps chan<- model.App
@@ -207,7 +203,6 @@ func (o checking) Check(app model.App) error {
 	return errors.New("checked")
 }
 
-// digest matches an image's digest.
 var digest = regexp.MustCompile(`sha256:[0-9a-f]{64}`)
 
 func TestDeployPrintsItsStepsInOrderAndRunsTheAppBuilt(t *testing.T) {
@@ -267,10 +262,10 @@ secrets: [GREETING]
 	}
 
 	ref := func(container string) string {
-		return "moostack.local/shop/" + container + "@" + liveOf(t, c, "shop/"+container)
+		return "moostack.local/acme/main/shop/" + container + "@" + liveOf(t, c, "acme/main/shop/"+container)
 	}
 	want := model.App{
-		Name: "shop",
+		Project: "acme", Environment: "main", Name: "shop",
 		Containers: []model.Container{
 			{Name: "api", Image: ref("api"), Port: 3000, Host: "api.example.com", Replicas: 1, StopDelay: 5},
 			{Name: "cache", Image: "valkey/valkey:8", Port: 6379, Replicas: 1, StopDelay: 5},
@@ -300,7 +295,7 @@ func TestDeployMarksTheImagesAsRunningBeforeItWaitsForACertificate(t *testing.T)
 	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80, host: web.example.com}}\n")
 	t.Chdir(app)
 	marked := "never asked"
-	c.orch.onCertificate = func() { marked = liveOf(t, c, "web/web") }
+	c.orch.onCertificate = func() { marked = liveOf(t, c, "acme/main/web/web") }
 	deployWith(t, c, home, docker)
 	if _, running, _ := strings.Cut(imageOf(t, c, "web"), "@"); marked != running {
 		t.Errorf("when the certificate was waited for the registry kept %q as the image that runs, and %s ran", marked, running)
@@ -333,7 +328,6 @@ func TestADeployWhoseLockIsLostEndsWithThatAsItsCause(t *testing.T) {
 	c, home := deployingProd(t)
 	t.Chdir(manifestsApp(t, webDeployment))
 	c.orch.onDeploy = func(ctx context.Context) error {
-		// The connection that holds the lock drops.
 		c.lock.Close()
 		select {
 		case <-ctx.Done():
@@ -447,6 +441,7 @@ func withEnvironments(t *testing.T) {
 	app := t.TempDir()
 	for name, content := range map[string]string{
 		"deploy.yaml": `project: shop
+environment: main
 name: web
 cluster: prod
 containers:
@@ -472,15 +467,15 @@ func TestADeployIsOfTheDeployFileWithTheFileOfTheEnvironmentNamedMergedOntoIt(t 
 	c, home := deployingProd(t)
 	withEnvironments(t)
 	app, _ := os.Getwd()
-	plain := model.App{Name: "web", Containers: []model.Container{
+	plain := model.App{Project: "shop", Environment: "main", Name: "web", Containers: []model.Container{
 		{Name: "web", Image: "nginx", Port: 80, Replicas: 1, StopDelay: 5, Env: map[string]model.Value{"PLACE": {Value: "anywhere"}, "TIER": {Value: "web"}}},
 		{Name: "worker", Image: "nginx", Command: []string{"bin/worker", "--slow"}, Replicas: 1},
 	}}
-	prod := model.App{Name: "web", Containers: []model.Container{
+	prod := model.App{Project: "shop", Environment: "main", Name: "web", Containers: []model.Container{
 		{Name: "web", Image: "nginx", Port: 80, Host: "shop.example.com", Replicas: 3, StopDelay: 5, Env: map[string]model.Value{"PLACE": {Value: "prod"}, "TIER": {Value: "web"}}},
 		{Name: "worker", Image: "nginx", Command: []string{"bin/worker"}, Replicas: 2},
 	}}
-	staging := model.App{Name: "web", Containers: []model.Container{
+	staging := model.App{Project: "shop", Environment: "main", Name: "web", Containers: []model.Container{
 		{Name: "web", Image: "nginx", Port: 80, Host: "staging.shop.example.com", Replicas: 1, StopDelay: 5, Env: map[string]model.Value{"PLACE": {Value: "anywhere"}, "TIER": {Value: "web"}}},
 		{Name: "worker", Image: "nginx", Command: []string{"bin/worker", "--slow"}, Replicas: 1},
 	}}
@@ -527,7 +522,7 @@ func TestADeployIsOfTheDeployFileWithTheFileOfTheEnvironmentNamedMergedOntoIt(t 
 	refuses([]string{""}, "the environment named is empty")
 	refuses([]string{"prod", "staging"}, "mooctl deploy takes 1 argument, not 2; see --help")
 
-	os.WriteFile("deploy.dev.yaml", []byte("project: shop\n"), 0o644)
+	os.WriteFile("deploy.dev.yaml", []byte("project: shop\nenvironment: main\n"), 0o644)
 	refuses([]string{"dev"}, filepath.Join(app, "deploy.dev.yaml")+": project: deploy.yaml gives it")
 	deploys(nil, plain)
 	os.WriteFile("deploy.dev.yaml", []byte("containers: {web: {host: }, worker: {host: w.example.com}}\n"), 0o644)
@@ -661,7 +656,6 @@ func appIn(t *testing.T, deployFile string) {
 	t.Chdir(app)
 }
 
-// withDomain gives the cluster of c the cluster domain.
 func withDomain(t *testing.T, c *fakeCluster, home, domain string) {
 	t.Helper()
 	c.dns["console."+domain] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
@@ -670,8 +664,6 @@ func withDomain(t *testing.T, c *fakeCluster, home, domain string) {
 	}
 }
 
-// deployOn runs mooctl deploy on c in the current directory, and
-// returns standard output, standard error and the command's error.
 func deployOn(t *testing.T, c *fakeCluster, home, docker string) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
@@ -738,7 +730,6 @@ func TestDeployOnAClusterWithoutADomainGoesThroughAndReportsNoDefaultHost(t *tes
 		t.Errorf("the app was deployed under the domain %q with %q asking for a default host, want no domain, and api and web asking", deployed.Domain, asking)
 	}
 
-	// The same deploy file, once the cluster has a domain.
 	withDomain(t, c, home, "c1.example.com")
 	stdout, stderr, err = deployOn(t, c, home, "")
 	if err != nil {
@@ -772,21 +763,21 @@ func TestDeployRefusesADefaultHostItCantGiveBeforeAnythingIsBuilt(t *testing.T) 
 		},
 		"the label of another app's container, on a cluster without a domain": {
 			there: one("shop-a", "b"), refused: one("shop", "a-b"), opened: true,
-			want: "containers: a-b: default_host: shop-a-b is the default host of shop-a's b already; rename the app or the container",
+			want: "containers: a-b: default_host: shop-a-b is the default host of acme/main/shop-a's b already; rename the app or the container",
 		},
 		"the label of another app's container, on a cluster with a domain": {
 			domain: "c1.example.com", there: one("shop-a", "b"), refused: one("shop", "a-b"), opened: true,
-			want: "containers: a-b: default_host: shop-a-b is the default host of shop-a's b already; rename the app or the container",
+			want: "containers: a-b: default_host: shop-a-b is the default host of acme/main/shop-a's b already; rename the app or the container",
 		},
 		"a host that is the default host of another app's container": {
 			domain: "c1.example.com", there: one("shop", "web"), opened: true,
 			refused: "name: other\ncontainers: {web: {build: {dockerfile: .}, port: 80, host: shop-web.c1.example.com}}\n",
-			want:    "containers: web: host: shop-web.c1.example.com is the default host of shop's web already; give another host",
+			want:    "containers: web: host: shop-web.c1.example.com is the default host of acme/main/shop's web already; give another host",
 		},
 		"the host of another app's container": {
 			domain: "c1.example.com", refused: one("shop", "web"), opened: true,
 			there: "name: other\ncontainers: {web: {build: {dockerfile: .}, port: 80, host: shop-web.c1.example.com}}\n",
-			want:  "containers: web: default_host: shop-web.c1.example.com is a host of other already; rename the app or the container",
+			want:  "containers: web: default_host: shop-web.c1.example.com is a host of acme/main/other already; rename the app or the container",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -839,8 +830,6 @@ func TestDeployRefusesADefaultHostItCantGiveBeforeAnythingIsBuilt(t *testing.T) 
 	}
 }
 
-// checkingOnCluster is an orchestrator that calls at before each
-// CheckOnCluster.
 type checkingOnCluster struct {
 	orchestrator.Orchestrator
 	at func()
@@ -1011,15 +1000,13 @@ func TestADeployInterruptedAsItsWaitForCertificatesEndsFailsWithTheInterruptOnly
 	}
 }
 
-// certifying is an orchestrator whose Certificate runs before, if set,
-// and fails with err, with nothing told.
 type certifying struct {
 	orchestrator.Orchestrator
 	err    error
 	before func()
 }
 
-func (o certifying) Certificate(context.Context, string, []string, func(orchestrator.Progress)) error {
+func (o certifying) Certificate(context.Context, model.AppRef, []string, func(orchestrator.Progress)) error {
 	if o.before != nil {
 		o.before()
 	}
@@ -1046,7 +1033,6 @@ func TestADeployWhoseCertificatesCantBeWaitedForWarnsOfEachHostAndSucceeds(t *te
 	}
 }
 
-// appNameOf is the name in a deploy file.
 func appNameOf(deployFile string) string {
 	_, rest, _ := strings.Cut(deployFile, "name: ")
 	name, _, _ := strings.Cut(rest, "\n")
@@ -1077,8 +1063,6 @@ func TestADeployWhoseClusterFileCantBeReadAsItGetsTheLockFailsWithNothingChecked
 	}
 }
 
-// losingTheLock is an orchestrator that loses the cluster's operation
-// lock in the calls named, and waits there until the context ends.
 type losingTheLock struct {
 	orchestrator.Orchestrator
 	c           *fakeCluster
@@ -1104,7 +1088,7 @@ func (o losingTheLock) CheckOnCluster(ctx context.Context, app model.App) error 
 	return o.Orchestrator.CheckOnCluster(ctx, app)
 }
 
-func (o losingTheLock) Certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
+func (o losingTheLock) Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
 	if o.cert {
 		if err := o.lose(ctx); err != nil {
 			return err

@@ -17,7 +17,6 @@ import (
 	"github.com/moostackhq/moostack/internal/interrupt"
 )
 
-// clusterList is mooctl cluster list.
 func clusterList(env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 0); err != nil {
 		return err
@@ -54,8 +53,6 @@ func clusterList(env Env, cmd *cli.Command) error {
 	return w.Flush()
 }
 
-// clusterDirs are the cluster directories under root, at
-// <prefix>/<name>, in the order of their paths.
 func clusterDirs(root string) ([]*clusterdir.Dir, error) {
 	paths, err := filepath.Glob(filepath.Join(root, "*", "*"))
 	if err != nil {
@@ -78,13 +75,6 @@ func clusterDirs(root string) ([]*clusterdir.Dir, error) {
 	return dirs, nil
 }
 
-// clusterRemove is mooctl cluster remove: it uninstalls every
-// node of a cluster, the control plane last, and deletes its cluster
-// directory, once the operator has typed the cluster's name. It holds
-// the operation lock from before it reads the nodes, which it takes from
-// the directory brought up to its remote. It connects to every node in
-// one step, each node an item of it, which has ended before it asks.
-// It stops asking once ctx ends.
 func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 1); err != nil {
 		return err
@@ -171,7 +161,6 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	// The agents come first, the control plane last.
 	var ordered []clusterdir.Node
 	for _, n := range nodes {
 		if !n.ControlPlane {
@@ -183,7 +172,6 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 	}
 	if hasCP {
-		// The control plane is named after the agents.
 		at := nodeAt(cp)
 		for _, list := range []*[]string{&reached, &gone} {
 			if i := slices.Index(*list, at); i >= 0 {
@@ -260,10 +248,6 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	return err
 }
 
-// forgetCluster removes what is left of the cluster ref, whose cluster
-// directory dir is deleted, under the directory of cluster directories:
-// its prefix's directory if that is empty, and the default cluster if
-// it was the one, which it prints.
 func forgetCluster(env Env, ref clusterdir.Ref, dir string) error {
 	r, err := root(env)
 	if err != nil || ref.Dir(r) != dir {
@@ -285,7 +269,6 @@ func forgetCluster(env Env, ref clusterdir.Ref, dir string) error {
 	return nil
 }
 
-// nodeAt is a node's name with its SSH target.
 func nodeAt(n clusterdir.Node) string {
 	return fmt.Sprintf("%s (%s)", n.Name, n.Target)
 }

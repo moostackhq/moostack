@@ -9,8 +9,6 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// editorWriting sets $EDITOR to one that writes text into the file it
-// edits.
 func editorWriting(t *testing.T, text string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -116,8 +114,6 @@ func TestSecretEditStartsFromTheRemote(t *testing.T) {
 	}
 }
 
-// A secret command refuses before it changes the store when git has no
-// identity.
 func TestASecretCommandChecksGitsIdentityFirst(t *testing.T) {
 	home := newHome(t)
 	key := sshKey(t, home)
@@ -141,7 +137,6 @@ func TestASecretCommandChecksGitsIdentityFirst(t *testing.T) {
 	}
 }
 
-// secret view reads the store when the remote can't be reached.
 func TestSecretViewWorksWithoutTheRemote(t *testing.T) {
 	home := newHome(t)
 	key := sshKey(t, home)

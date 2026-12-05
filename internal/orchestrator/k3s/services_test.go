@@ -39,9 +39,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 )
 
-// serverHost is the container the test cluster's k3s server runs in, as
-// a host: commands run in it, files are written in it, and connections
-// reach its API.
 type serverHost struct{}
 
 func (serverHost) Run(ctx context.Context, cmd string, stdin io.Reader) (string, error) {
@@ -71,8 +68,6 @@ func (serverHost) DialTCP(ctx context.Context, _ string) (net.Conn, error) {
 
 const consoleManifest = "/var/lib/rancher/k3s/server/manifests/moostack-console.yaml"
 
-// noConsole removes the console from the test cluster, now and when the
-// test ends, and has the cluster know the kind of its route.
 func noConsole(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
@@ -98,13 +93,10 @@ func noConsole(t *testing.T) {
 	t.Cleanup(remove)
 }
 
-// consoleRuns makes the console's pods run and be ready, as they come,
-// until the test ends.
 func consoleRuns(t *testing.T) {
 	keep(t, func(ctx context.Context) error { return setPods(ctx, "kube-system", "app=moostack-console", isReady) })
 }
 
-// consoles are the cluster's own running containers called console.
 func consoles(t *testing.T, b *k3s.Backend) []model.Running {
 	t.Helper()
 	all, err := b.Running(within(t, time.Minute))
@@ -139,8 +131,6 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	b := k3s.Through(serverHost{}, theCluster())
 	const selector = "app=moostack-console"
 	image := "example.test/console@sha256:" + unique("abcd")
-	// stage is what the console's pods are made: 0 as the cluster has
-	// them, 1 being created, 2 started, 3 ready.
 	var stage atomic.Int32
 	keep(t, func(ctx context.Context) error {
 		return setPods(ctx, "kube-system", selector, func(p *corev1.Pod) bool {
@@ -166,7 +156,6 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	state := func(text string) orchestrator.Progress {
 		return orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: text}
 	}
-	// reaches waits until the last state told is want.
 	reaches := func(want string) {
 		t.Helper()
 		deadline := time.Now().Add(time.Minute)
@@ -198,8 +187,6 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	}
 	steps.said(t, state("waiting for the cluster to start it"), state("starting"), state("pulling the image"), state("waiting for its health check"))
 
-	// A console of another image runs: the cluster hasn't started this
-	// one until its Deployment asks for the image.
 	var again told
 	if err := b.RunConsole(within(t, 2*time.Minute), "example.test/console@sha256:"+unique("abcd"), nil, again.step); err != nil {
 		t.Fatalf("RunConsole of another image: %v", err)
@@ -209,11 +196,6 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	}
 }
 
-// consoleReads is an API that has the console's Deployment: applied at
-// its first read, rolling out for the next rolling reads, and ready
-// from then on. Its ReplicaSets hang, fail or are none, as sets says,
-// or, if replica is set, the one of the Deployment as applied, with a
-// replica that is "creating" or "started".
 type consoleReads struct {
 	image   string
 	rolling int
@@ -287,7 +269,6 @@ func (a *consoleReads) count(path string) int {
 	return a.reads[path]
 }
 
-// through is a backend whose cluster's API is a.
 func (a *consoleReads) through(t *testing.T) *k3s.Backend {
 	server := httptest.NewTLSServer(a)
 	t.Cleanup(server.CloseClientConnections)
@@ -372,7 +353,6 @@ func TestRunConsoleFailsWhenItsObjectsArentWrittenOrArentApplied(t *testing.T) {
 		t.Errorf("the console's objects weren't written to %s: the host has %q", consoleManifest, nowhere.left())
 	}
 
-	// Another console's objects are there, and these never take.
 	consoleRuns(t)
 	if err := k3s.Through(serverHost{}, theCluster()).RunConsole(within(t, 2*time.Minute), "example.test/console@sha256:5555", nil, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
@@ -393,21 +373,13 @@ func TestRunConsoleFailsWhenItsObjectsArentWrittenOrArentApplied(t *testing.T) {
 	}
 }
 
-// consoleAPI is an API that lists pods as the console's and runs the
-// command asked for in them, as exec says.
 type consoleAPI struct {
-	// pods are the pods listed, by name: true for one being deleted.
-	pods map[string]bool
-	// refuses makes the API answer a command with 403, and silent makes
-	// it never answer one, until the channel is closed.
+	pods    map[string]bool
 	refuses bool
 	silent  chan struct{}
-	// exec sends what the command prints and how it ended.
-	exec func(conn *websocket.Conn)
+	exec    func(conn *websocket.Conn)
 
-	mu sync.Mutex
-	// lists and runs are the queries of the lists and of the commands
-	// asked for, and tokens the Authorization of each command.
+	mu                  sync.Mutex
 	lists, runs, tokens []string
 }
 
@@ -452,8 +424,6 @@ func (a *consoleAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// through is a backend that reaches api through a control plane, as the
-// user of the token t.
 func (a *consoleAPI) through(t *testing.T) *k3s.Backend {
 	t.Helper()
 	server := httptest.NewTLSServer(a)
@@ -471,8 +441,6 @@ func (a *consoleAPI) through(t *testing.T) *k3s.Backend {
 	return k3s.Through(tunnel{&controlPlane{kubeconfig: string(text)}, server.Listener.Addr().String()}, k3s.Cluster{})
 }
 
-// tunnel is a control plane whose connections reach address and take no
-// deadline, as those through SSH take none.
 type tunnel struct {
 	*controlPlane
 	address string
@@ -498,8 +466,6 @@ func (undated) SetWriteDeadline(time.Time) error {
 	return errors.New("ssh: tcpChan: deadline not supported")
 }
 
-// frames sends each frame on its stream: 1 is the command's output, 2
-// its error output and 3 how it ended.
 func frames(frames ...string) func(conn *websocket.Conn) {
 	return func(conn *websocket.Conn) {
 		for _, f := range frames {
@@ -597,10 +563,6 @@ func TestConsoleTokenEndsWithItsContextWhateverTheClusterIsDoing(t *testing.T) {
 	}
 }
 
-// consoleDeployments is an API that answers each read of the console's
-// Deployment with the next of answers, and with the last from then on:
-// "ready" for one that runs image as applied, anything else as an error
-// of the API's.
 type consoleDeployments struct {
 	image   string
 	answers []string
@@ -628,8 +590,6 @@ func (a *consoleDeployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1}}`, a.image)
 }
 
-// apiHost is a control plane that takes files and whose connections
-// reach address.
 type apiHost struct {
 	*host
 	kubeconfig, address string
@@ -772,9 +732,6 @@ func TestServeConsoleAtFailsWithoutAControlPlaneOnAnEndedContextAndWhenItCantWri
 	}
 }
 
-// Whatever host the port takes, the console's objects at it are YAML
-// that names that host as the certificate's one name and in both of the
-// route's rules, and nothing else of the host's.
 func FuzzTheConsolesObjectsAtAHost(f *testing.F) {
 	for _, host := range []string{"console.c1.example.com", "a", "0", "null", "true", "1e3", "0x1f.0o7", "a--b.c", strings.Repeat("a", 63) + ".b"} {
 		f.Add(host)
@@ -818,7 +775,6 @@ func FuzzTheConsolesObjectsAtAHost(f *testing.F) {
 	})
 }
 
-// k3s removes the objects of a manifest that is written again empty.
 func TestTheConsolesObjectsAtAHostAreAppliedAndRemovedWithTheHost(t *testing.T) {
 	noConsole(t)
 	ctx := context.Background()

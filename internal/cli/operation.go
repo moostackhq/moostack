@@ -13,7 +13,6 @@ import (
 	"github.com/moostackhq/moostack/internal/gitrepo"
 )
 
-// operation is a change to a cluster, under its operation lock.
 type operation struct {
 	env    Env
 	repo   gitrepo.Repo
@@ -27,8 +26,6 @@ type held interface {
 	Close() error
 }
 
-// LockScript holds the operation lock, printing LockReady once it has it,
-// until its stdin closes or no line has come on it for 45 seconds.
 const LockScript = `mkdir -p /run/moostack
 exec 9>>/run/moostack/operation.lock
 flock -n 9 || {
@@ -38,20 +35,12 @@ flock -n 9 || {
 echo ` + LockReady + `
 while timeout 45 sh -c 'IFS= read -r _' 9>&-; do :; done`
 
-// LockReady is what LockScript prints once it holds the lock.
 const LockReady = "operation-lock-held"
 
-// AppliedCommitFile holds, on the control plane, the commit of the
-// cluster directory the cluster last applied.
 const AppliedCommitFile = "/var/lib/moostack/applied-commit"
 
-// AppliedCommitScript prints the commit the cluster last applied, nothing
-// if it has applied none, or "empty" if its file is empty, and fails if
-// the file can't be read.
 const AppliedCommitScript = `if [ -e ` + AppliedCommitFile + ` ]; then c=$(cat ` + AppliedCommitFile + `) || exit 1; echo "${c:-empty}"; fi`
 
-// lockHost is the host that holds a cluster's operation lock and the
-// commit it last applied: its control plane, or its first node.
 type lockHost interface {
 	lock(ctx context.Context) (held, error)
 	appliedCommit(ctx context.Context) (string, error)
@@ -74,25 +63,12 @@ func (h remoteHost) recordCommit(ctx context.Context, commit string) error {
 	return upload(ctx, h.r, AppliedCommitFile, commit+"\n", 0o644)
 }
 
-// commitID matches a commit's ID: 40 or 64 hex digits.
 var commitID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
-// finishTimeout bounds finishing an operation once the cluster changed,
-// which no interrupt cuts short.
 const finishTimeout = 2 * time.Minute
 
-// errLockLost ends an operation's context when its lock's connection
-// drops.
 var errLockLost = errors.New("the connection that holds the operation lock dropped")
 
-// begin starts an operation on the cluster directory at dir, before
-// anything changes: it takes the operation lock on lockOn, the control
-// plane or the first node, brings the directory up to its remote, and,
-// with checkApplied, checks that the cluster last applied a commit the
-// directory has. Without lockOn, as when the control plane is gone, it
-// takes no lock and checks nothing on the cluster. The operation runs in
-// the returned context, which ends if the lock is lost. The caller
-// reopens the directory, which may have changed.
 func begin(ctx context.Context, env Env, dir string, lockOn lockHost, checkApplied bool) (*operation, context.Context, error) {
 	repo, err := gitrepo.Open(ctx, dir)
 	if err != nil {
@@ -156,22 +132,15 @@ func begin(ctx context.Context, env Env, dir string, lockOn lockHost, checkAppli
 	return o, opCtx, nil
 }
 
-// noLock is the lock of an operation that takes none.
 type noLock struct{}
 
 func (noLock) Done() <-chan struct{} { return nil }
 func (noLock) Close() error          { return nil }
 
-// finishing is the context an operation finishes in once the cluster
-// changed: ctx's values, without its cancellation, for finishTimeout.
 func finishing(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 }
 
-// finish commits the cluster directory with message, records the commit
-// on recordOn, the control plane, unless it is nil, and pushes it, in
-// ctx's values but neither its cancellation nor its deadline, for
-// finishTimeout at most. A failed push only warns.
 func (o *operation) finish(ctx context.Context, message string, recordOn lockHost) error {
 	ctx, cancel := finishing(ctx)
 	defer cancel()
@@ -193,15 +162,11 @@ func (o *operation) finish(ctx context.Context, message string, recordOn lockHos
 	return recordErr
 }
 
-// release releases the operation lock.
 func (o *operation) release() {
 	o.stop()
 	o.lock.Close()
 }
 
-// sameControlPlane fails unless d, reopened once the operation began,
-// still has the control plane want, by name, SSH target and host key, or
-// none if want has no name.
 func sameControlPlane(d *clusterdir.Dir, want clusterdir.Node) error {
 	cp, ok, err := d.ControlPlane()
 	if err != nil {

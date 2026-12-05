@@ -22,8 +22,6 @@ import (
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
-// archive writes an OCI image layout archive of a random image, as
-// buildx writes one, and returns its path and the image's digest.
 func archive(t *testing.T, dir, arch string) (string, string) {
 	t.Helper()
 	img, err := random.Image(256, 1)
@@ -77,7 +75,6 @@ func TestPushMakesOneIndexOfEveryArchitecture(t *testing.T) {
 	amd, amdDigest := archive(t, dir, "amd64")
 	arm, armDigest := archive(t, dir, "arm64")
 
-	// The registry is named as nodes see it; the dial reaches it.
 	dial := func(ctx context.Context, addr string) (net.Conn, error) {
 		if addr != "10.0.0.2:5000" {
 			t.Errorf("dialed %s", addr)
@@ -198,7 +195,6 @@ func TestPushReportsItsProgressUpToTheWholePush(t *testing.T) {
 		t.Helper()
 		var complete, total int64
 		calls := 0
-		// Push has made every call by the time it returns.
 		tag, err := registry.Push(t.Context(), archives, host, "web", dial, func(c, tot int64) {
 			if c < complete {
 				t.Errorf("progress went back from %d to %d", complete, c)
@@ -239,7 +235,6 @@ func TestPushReportsItsProgressUpToTheWholePush(t *testing.T) {
 	}
 	both := map[string]string{"amd64": amd, "arm64": arm}
 	push(both)
-	// One image the registry has already, and then both.
 	other, _ := archive(t, t.TempDir(), "arm64")
 	push(map[string]string{"amd64": amd, "arm64": other})
 	push(both)
@@ -277,7 +272,6 @@ func TestPushReadsALayoutsDirectoryAsItsArchive(t *testing.T) {
 	if m, err := idx.IndexManifest(); err != nil || len(m.Manifests) != 1 || m.Manifests[0].Digest.String() != digest {
 		t.Errorf("the index lists %+v, %v, want the image %s", m, err, digest)
 	}
-	// A directory is read where it is, with nothing extracted beside it.
 	if after, _ := os.ReadDir(dir); len(after) != len(before) {
 		t.Errorf("the push of a directory left %d entries beside it, of %d before", len(after), len(before))
 	}

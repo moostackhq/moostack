@@ -21,13 +21,8 @@ func TestDevConsoleDeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWay
 		connected = title + "✓ Connecting to prod\n"
 	)
 	for name, c := range map[string]struct {
-		// alone says the cluster has no nodes.
-		alone   bool
-		arrange func(c *fakeCluster)
-		// compile is the file that says what the go command does, or
-		// absent for no go command, and
-		// compiling, if set, runs once a go command that hangs has started,
-		// in place of an interrupt.
+		alone     bool
+		arrange   func(c *fakeCluster)
 		compile   string
 		compiling func(c *fakeCluster)
 		want      string
@@ -95,7 +90,6 @@ func TestDevConsoleDeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWay
 			}
 			if c.compile == "hang" {
 				compiling(goDir, func() {
-					// The step is drawn with the compiler's line before it is cut.
 					time.Sleep(300 * time.Millisecond)
 					if c.compiling != nil {
 						c.compiling(cluster)

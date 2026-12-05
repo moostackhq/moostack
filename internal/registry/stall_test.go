@@ -55,7 +55,6 @@ func bigArchive(t *testing.T, size int64) string {
 	return path
 }
 
-// A push to a registry that stops reading a blob's upload partway ends.
 func TestAPushThatStallsMidUploadEnds(t *testing.T) {
 	defer registry.SetTimeouts(time.Second, time.Second)()
 	reg := ggcrregistry.New()

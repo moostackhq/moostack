@@ -91,8 +91,6 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	defer release()
 	connecting.Done()
 
-	// The image's build context: the binary, the licence and the
-	// Dockerfile.
 	build, err := os.MkdirTemp("", buildDirPrefix+strconv.Itoa(os.Getpid())+"-")
 	if err != nil {
 		return err

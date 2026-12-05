@@ -18,16 +18,12 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 )
 
-// containerPage asks a console over o for the page of the container id,
-// with a session.
 func containerPage(t *testing.T, o orchestrator.Orchestrator, id string) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
 	return send(t, c, http.MethodGet, "/console/container?id="+url.QueryEscape(id), newSession(t, c), nil)
 }
 
-// dns is a cluster whose one container, with the ID "sys/dns-1/dns",
-// logged logs.
 func dns(logs string) *orchestratortest.Fake {
 	return &orchestratortest.Fake{
 		Own:             []model.Running{{ID: "sys/dns-1/dns", Instance: "dns-1", Container: "dns", Image: "example.test/dns:1", Started: time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)}},
@@ -51,7 +47,7 @@ func TestTheContainerPageShowsItsNameInstanceImageStartAndLogs(t *testing.T) {
 }
 
 func TestTheContainerPageOfAnAppsContainerShowsThatInstance(t *testing.T) {
-	_, body := containerPage(t, cluster, "shop/web-2/web")
+	_, body := containerPage(t, cluster, "acme/prod/shop/web-2/web")
 	for _, shown := range []string{"<td>web-2</td>", "<td>registry.moostack.internal:5000/shop/web@sha256:0a1b</td>", ">2026-01-02 03:04:05 UTC</time>", ">web-2 web: running\n</pre>"} {
 		if !strings.Contains(body, shown) {
 			t.Errorf("the page doesn't show %s:\n%s", shown, body)
@@ -76,7 +72,6 @@ func TestAContainerThatLoggedNothingSaysSo(t *testing.T) {
 	}
 }
 
-// asked records the options ContainerLogs was called with.
 type asked struct {
 	orchestrator.Orchestrator
 	options []orchestrator.LogOptions
@@ -143,7 +138,7 @@ func TestAContainerThatDoesntRunIsNotFound(t *testing.T) {
 		cluster orchestrator.Orchestrator
 		id      string
 	}{
-		"an unknown ID":               {cluster, "shop/web-9/web"},
+		"an unknown ID":               {cluster, "acme/prod/shop/web-9/web"},
 		"no ID":                       {cluster, ""},
 		"one that ended as it's read": {gone, "sys/dns-1/dns"},
 	} {
@@ -181,7 +176,6 @@ func TestTheContainerPageOfAClusterThatCantBeReadIsAnErrorPage(t *testing.T) {
 	}
 }
 
-// stalledLogs is a cluster whose logs never come.
 type stalledLogs struct{ orchestrator.Orchestrator }
 
 func (stalledLogs) ContainerLogs(ctx context.Context, _ string, _ orchestrator.LogOptions, _ io.Writer) error {
@@ -208,7 +202,7 @@ func TestWithoutASessionTheContainerPageRedirectsToTheLoginPage(t *testing.T) {
 		"no cookie":      nil,
 		"an unknown one": {Name: "__Secure-console", Value: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
 	} {
-		res, body := send(t, c, http.MethodGet, "/console/container?id=shop%2Fweb-1%2Fweb", session, nil)
+		res, body := send(t, c, http.MethodGet, "/console/container?id=acme%2Fprod%2Fshop%2Fweb-1%2Fweb", session, nil)
 		if res.StatusCode != http.StatusSeeOther || res.Header.Get("Location") != "/console/login" {
 			t.Errorf("%s: status %d to %q, want 303 to /console/login", name, res.StatusCode, res.Header.Get("Location"))
 		}
@@ -221,7 +215,7 @@ func TestWithoutASessionTheContainerPageRedirectsToTheLoginPage(t *testing.T) {
 func TestOnlyGetIsAllowedOnTheContainerPage(t *testing.T) {
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
 		rec := httptest.NewRecorder()
-		console.New(cluster).ServeHTTP(rec, httptest.NewRequest(method, "/console/container?id=shop%2Fweb-1%2Fweb", nil))
+		console.New(cluster).ServeHTTP(rec, httptest.NewRequest(method, "/console/container?id=acme%2Fprod%2Fshop%2Fweb-1%2Fweb", nil))
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Errorf("%s /console/container: status %d, want 405", method, rec.Code)
 		}

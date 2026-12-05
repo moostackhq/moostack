@@ -15,7 +15,6 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-// clusterStatus is mooctl cluster status.
 func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	d, err := openCluster(env, cmd)
 	if err != nil {
@@ -107,7 +106,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	if len(apps) == 0 {
 		fmt.Fprintln(env.Stdout, "No apps.")
 	} else {
-		fmt.Fprintln(w, "APP\tREADY\tIMAGE\tHOSTS")
+		fmt.Fprintln(w, "PROJECT\tENVIRONMENT\tAPP\tREADY\tIMAGE\tHOSTS")
 		for _, app := range apps {
 			var images []string
 			for _, image := range app.Images {
@@ -115,7 +114,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 					images = append(images, image)
 				}
 			}
-			fmt.Fprintf(w, "%s\t%d/%d\t%s\t%s\n", app.Name, app.Ready, app.Want, strings.Join(images, ", "), strings.Join(app.Hosts, ", "))
+			fmt.Fprintf(w, "%s\t%s\t%s\t%d/%d\t%s\t%s\n", app.Project, app.Environment, app.Name, app.Ready, app.Want, strings.Join(images, ", "), strings.Join(app.Hosts, ", "))
 		}
 		w.Flush()
 	}
@@ -129,11 +128,8 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-// shortDigest is how many characters of an image's digest status shows.
 const shortDigest = 12
 
-// shortImage is image with its digest, if it has one, cut to
-// shortDigest characters.
 func shortImage(image string) string {
 	name, digest, ok := strings.Cut(image, "@")
 	if !ok {
@@ -146,7 +142,6 @@ func shortImage(image string) string {
 	return name + "@" + algorithm + ":" + hex[:shortDigest]
 }
 
-// printDirNodes prints the nodes of the cluster directory alone.
 func printDirNodes(env Env, w *tabwriter.Writer, nodes []clusterdir.Node) {
 	fmt.Fprintln(env.Stdout)
 	fmt.Fprintln(w, "NODE\tROLE\tARCH\tMEMORY\tPRIVATE ADDRESS")
@@ -156,8 +151,6 @@ func printDirNodes(env Env, w *tabwriter.Writer, nodes []clusterdir.Node) {
 	w.Flush()
 }
 
-// capacity is the memory the cluster says a node has, or nothing for a
-// node it has none for.
 func capacity(n model.NodeState) string {
 	if n.MemoryMiB == 0 {
 		return ""

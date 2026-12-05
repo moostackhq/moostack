@@ -33,22 +33,12 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-// issuer is the ClusterIssuer that apps' ingresses get their
-// certificates from.
 const issuer = "moostack"
 
-// servicesTimeout bounds waiting for the cluster's own services.
 const servicesTimeout = 5 * time.Minute
 
 var clusterIssuers = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}
 
-// services reads the cluster's own services. now has each as an item:
-// cert-manager by its webhook and Traefik by its DaemonSet, installing
-// while that isn't there or wants no replica, then with how many of its
-// replicas are available, Traefik waiting for its ports until a pod of
-// them runs, and the issuer. missing names those that aren't ready for
-// apps: the issuer, with the message of its Ready condition if it has
-// one, cert-manager's webhook, Traefik and its ports.
 func (a *api) services(ctx context.Context) (now []item, missing []string, err error) {
 	defer func() {
 		if err != nil {
@@ -131,7 +121,6 @@ func (a *api) services(ctx context.Context) (now []item, missing []string, err e
 	return []item{certManager, proxy, certificates}, missing, nil
 }
 
-// conditionIs reports whether o's condition of the type has the status.
 func conditionIs(o *unstructured.Unstructured, conditionType, status string) bool {
 	conditions, _, _ := unstructured.NestedSlice(o.Object, "status", "conditions")
 	for _, c := range conditions {
@@ -142,13 +131,8 @@ func conditionIs(o *unstructured.Unstructured, conditionType, status string) boo
 	return false
 }
 
-// maxConditionMessage is the most bytes of a condition's message that
-// conditionMessage gives.
 const maxConditionMessage = 300
 
-// conditionMessage is the message of o's condition of conditionType, as
-// one line of at most maxConditionMessage bytes with each control
-// character a space; empty if it has none.
 func conditionMessage(o *unstructured.Unstructured, conditionType string) string {
 	conditions, _, _ := unstructured.NestedSlice(o.Object, "status", "conditions")
 	for _, c := range conditions {
@@ -165,8 +149,6 @@ func conditionMessage(o *unstructured.Unstructured, conditionType string) string
 	return ""
 }
 
-// plain is text without its control characters, but for line breaks
-// and tabs.
 func plain(text string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
@@ -176,9 +158,6 @@ func plain(text string) string {
 	}, text)
 }
 
-// waitServices waits until the cluster's own services are ready for
-// apps, telling each as an item of t, and fails naming those that
-// aren't when the time is up.
 func (a *api) waitServices(ctx context.Context, t *items) error {
 	var missing []string
 	err := poll(ctx, servicesTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
@@ -196,11 +175,6 @@ func (a *api) waitServices(ctx context.Context, t *items) error {
 	return err
 }
 
-// traefikConfig is the HelmChartConfig that has k3s's Traefik redirect
-// HTTP to HTTPS, but for ACME's HTTP-01 challenges, route Ingresses to
-// ExternalName Services, and run on every node behind a Service that
-// sends a node's traffic to that node's Traefik, which keeps the
-// visitor's address.
 const traefikConfig = `apiVersion: helm.cattle.io/v1
 kind: HelmChartConfig
 metadata:
@@ -227,11 +201,8 @@ spec:
         externalTrafficPolicy: Local
 `
 
-// cert-manager, which issues the certificates of apps' ingresses.
 const certManagerVersion = "v1.21.3"
 
-// certManager is the HelmChart that installs cert-manager, which
-// removes a certificate's Secret with its Certificate.
 func certManager() string {
 	return fmt.Sprintf(`apiVersion: helm.cattle.io/v1
 kind: HelmChart
@@ -251,13 +222,8 @@ spec:
 `, certManagerVersion)
 }
 
-// letsEncrypt is the directory URL of Let's Encrypt's ACME server.
 const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
 
-// issuerManifest is the ClusterIssuer of the cluster c: its ACME
-// server's, or Let's Encrypt's, over HTTP-01 through Traefik, if public,
-// which says that a node of the cluster has a public address, and else a
-// self-signed one. The ACME account has c's email, or none.
 func issuerManifest(c Cluster, public bool) string {
 	if !public {
 		return fmt.Sprintf(`apiVersion: cert-manager.io/v1
@@ -271,11 +237,6 @@ spec:
 	return acmeIssuer(c, issuer, "")
 }
 
-// acmeIssuer is the ClusterIssuer called name that asks the ACME server
-// of the cluster c, or Let's Encrypt's, over HTTP-01 through Traefik,
-// for certificates of profile, or of the server's own choice without
-// one. Its ACME account, which has c's email or none, is kept in the
-// Secret called name-acme-account.
 func acmeIssuer(c Cluster, name, profile string) string {
 	server, authority, email := letsEncrypt, "", ""
 	if c.ACMEServer != "" {
@@ -306,26 +267,12 @@ spec:
 `, name, server, authority, email, profile, name)
 }
 
-// The certificate for the nodes' public addresses.
 const (
-	// addresses is the name of its issuer, of the Certificate and of the
-	// console's route on the addresses, and addressesSecret of the
-	// Secret it is kept in.
-	addresses       = "moostack-addresses"
-	addressesSecret = "moostack-addresses-tls"
-	// maxCertificateAddresses is the most addresses it names.
+	addresses               = "moostack-addresses"
+	addressesSecret         = "moostack-addresses-tls"
 	maxCertificateAddresses = 25
 )
 
-// addressObjects is what the cluster c has for its nodes' public
-// addresses: controlPlane, the control plane's, invalid if it has none,
-// and others, the other nodes', in the order they joined. It is an
-// issuer of certificates of the ACME server's shortlived profile, with
-// an ACME account of its own; one certificate that names the control
-// plane's address and then the others', maxCertificateAddresses at
-// most; Traefik's default certificate, which is that one; and the
-// console's route on others. An address that public doesn't take is
-// left out, and it is empty for a cluster without a public address.
 func addressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) string {
 	others = slices.DeleteFunc(slices.Clone(others), func(a netip.Addr) bool { return !public(a) })
 	named := others
@@ -389,12 +336,6 @@ spec:
 	return b.String()
 }
 
-// publicAddresses are the public IPv4 addresses of the cluster's nodes,
-// as public has them, each once: the control plane's, invalid if it has none, and the other
-// nodes' in the order they joined, those that joined in one second in
-// the order of their names. The node called leaving is left out; added, if it
-// has a name, is a node that joins, with its public address as given
-// whatever the cluster says of it.
 func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving string) (controlPlane netip.Addr, others []netip.Addr, err error) {
 	nodes, err := a.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -434,11 +375,6 @@ func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving str
 	return controlPlane, others, nil
 }
 
-// writeCertificates writes, on cp, the cluster's control plane, the
-// issuer of hosts' certificates, as issuerManifest has it for whether a
-// node has a public address, and what the cluster has for its nodes'
-// public addresses, as addressObjects has it. The nodes are those
-// publicAddresses gives for added and leaving.
 func (b *Backend) writeCertificates(ctx context.Context, a *api, cp orchestrator.Host, added model.Node, leaving string) error {
 	controlPlane, others, err := a.publicAddresses(ctx, added, leaving)
 	if err != nil {
@@ -453,34 +389,19 @@ func (b *Backend) writeCertificates(ctx context.Context, a *api, cp orchestrator
 	return nil
 }
 
-// autoDeployFile is the path of the manifest called name in the control
-// plane's directory of manifests that k3s applies itself, and applies
-// again until it takes.
 func autoDeployFile(name string) string {
 	return "/var/lib/rancher/k3s/server/manifests/moostack-" + name + ".yaml"
 }
 
-// The console, which runs on the control plane's node.
 const (
-	// consoleNamespace is the namespace of the console's objects, each
-	// named consoleName. No app can have its name.
-	consoleNamespace = "kube-system"
-	consoleName      = "moostack-console"
-	consoleContainer = "console"
-	// consoleAppliedTimeout is how long k3s gets to apply the console's
-	// objects.
+	consoleNamespace      = "kube-system"
+	consoleName           = "moostack-console"
+	consoleContainer      = "console"
 	consoleAppliedTimeout = 2 * time.Minute
-	// consoleReadyTimeout is how long the console gets to be ready.
-	consoleReadyTimeout = 5 * time.Minute
-	// consoleStateRead bounds the reads of a poll that word how far
-	// the console is.
-	consoleStateRead = 5 * time.Second
+	consoleReadyTimeout   = 5 * time.Minute
+	consoleStateRead      = 5 * time.Second
 )
 
-// consoleObjects is the console's objects: its account, which may only
-// list pods, one replica of image on the control plane's node, replaced
-// and never rolled, and its route on addresses, the node's, for
-// /console and what is under it.
 func consoleObjects(image string, addresses []netip.Addr) string {
 	var hosts []string
 	for _, a := range addresses {
@@ -498,7 +419,13 @@ metadata:
   name: %[4]s
 rules:
   - apiGroups: [""]
-    resources: [pods]
+    resources: [pods, namespaces, replicationcontrollers]
+    verbs: [list]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets, daemonsets]
+    verbs: [list]
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
     verbs: [list]
   - apiGroups: [""]
     resources: [pods/log]
@@ -595,15 +522,6 @@ spec:
 `, consoleNamespace, image, strings.Join(hosts, " || "), consoleName, consoleContainer)
 }
 
-// RunConsole writes the console's objects, with image, to the control
-// plane's directory of manifests that k3s applies itself. It waits
-// consoleAppliedTimeout for the console's Deployment to ask for image,
-// and then consoleReadyTimeout for it to run as applied; when that time
-// is up, its error lists the pods and last events of the console's
-// namespace. As the state of WaitingForConsole it tells that the
-// cluster hasn't started the console, and then what consoleState reads
-// at each poll, within consoleStateRead; a read of it that fails or
-// takes longer tells nothing.
 func (b *Backend) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -687,10 +605,6 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 	return nil
 }
 
-// consoleState is why the console's Deployment d doesn't run yet as it
-// was last applied, in the words of a rollout's reasons, read from its
-// ReplicaSets, its pods and, while one is being created, the events of
-// the namespace's pods.
 func (a *api) consoleState(ctx context.Context, d appsv1.Deployment) (string, error) {
 	selector := metav1.ListOptions{LabelSelector: "app=" + consoleName}
 	sets, err := a.client.AppsV1().ReplicaSets(consoleNamespace).List(ctx, selector)
@@ -715,18 +629,11 @@ func (a *api) consoleState(ctx context.Context, d appsv1.Deployment) (string, er
 	return r.why(want, pulling), nil
 }
 
-// consoleHost is the name of the console's objects at a host, and
-// consoleHostSecret of the Secret the host's certificate is kept in.
 const (
 	consoleHost       = "moostack-console-host"
 	consoleHostSecret = "moostack-console-host-tls"
 )
 
-// consoleHostObjects is what the console has to answer at host: a
-// certificate that names host, from the issuer of hosts' certificates,
-// and its route at host, with that certificate, for /console and what
-// is under it, and for the root, which redirects to /console/. It is
-// empty without a host.
 func consoleHostObjects(host string) string {
 	if host == "" {
 		return ""
@@ -779,10 +686,6 @@ spec:
 `, consoleHost, consoleNamespace, consoleHostSecret, issuer, host, consoleName)
 }
 
-// ServeConsoleAt writes the console's objects at host, or none without
-// a host, to the control plane's directory of manifests that k3s
-// applies itself, where k3s removes the objects a manifest no longer
-// holds.
 func (b *Backend) ServeConsoleAt(ctx context.Context, host string) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -805,9 +708,6 @@ func (b *Backend) ServeConsoleAt(ctx context.Context, host string) error {
 	return nil
 }
 
-// ConsoleToken runs console token in the console's container, in one of
-// its pods that runs, and returns what it prints. The command's own
-// error output is in the error of one that fails.
 func (b *Backend) ConsoleToken(ctx context.Context) (string, error) {
 	if ctx.Err() != nil {
 		return "", context.Cause(ctx)
@@ -837,9 +737,6 @@ func (b *Backend) consoleToken(ctx context.Context) (string, error) {
 	return "", errors.New("the console isn't running")
 }
 
-// execProtocol is the protocol of a command run in a container over a
-// WebSocket: each message starts with a byte that says which stream the
-// rest is of.
 const (
 	execProtocol = "v4.channel.k8s.io"
 	execStdout   = 1
@@ -847,16 +744,11 @@ const (
 	execStatus   = 3
 )
 
-// execOutput is what a command run in a container has sent so far: what
-// it printed, and how it ended once it has.
 type execOutput struct {
 	stdout, stderr strings.Builder
 	status         *metav1.Status
 }
 
-// take adds a message of the command's connection: the output, the
-// error output or the status its first byte says it is of. A message of
-// any other stream is left out.
 func (o *execOutput) take(message []byte) error {
 	if len(message) == 0 {
 		return nil
@@ -876,10 +768,6 @@ func (o *execOutput) take(message []byte) error {
 	return nil
 }
 
-// exec runs command in the container of the pod and returns what it
-// prints. A command that fails is an error with what it printed as its
-// error output. It closes its connection when ctx ends, and then fails
-// with ctx's cause.
 func (a *api) exec(ctx context.Context, namespace, pod, container string, command ...string) (string, error) {
 	u := a.client.CoreV1().RESTClient().Post().Resource("pods").Namespace(namespace).Name(pod).SubResource("exec").Timeout(0).
 		VersionedParams(&corev1.PodExecOptions{Container: container, Command: command, Stdout: true, Stderr: true}, scheme.ParameterCodec).URL()
@@ -954,7 +842,6 @@ func (a *api) exec(ctx context.Context, namespace, pod, container string, comman
 	return stdout.String(), nil
 }
 
-// noDeadlines is a connection that ignores the deadlines it is given.
 type noDeadlines struct{ net.Conn }
 
 func (noDeadlines) SetDeadline(time.Time) error      { return nil }

@@ -6,8 +6,8 @@ kind: Secret
 metadata:
     labels:
         moostack.dev/app: web
-    name: web
-    namespace: web
+    name: web.secrets
+    namespace: acme-prod
 type: Opaque
 ---
 apiVersion: v1

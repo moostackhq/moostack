@@ -9,7 +9,6 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-// readTimeout is how long reading the cluster for a page may take.
 const readTimeout = 20 * time.Second
 
 type containersPage struct {
@@ -17,12 +16,12 @@ type containersPage struct {
 	Problem string
 }
 
-// containerGroup is the running containers of App, or the cluster's
-// own if App is empty.
 type containerGroup struct {
-	App        string
+	App        model.AppRef
 	Containers []model.Running
 }
+
+func (g containerGroup) Own() bool { return g.App.Name == "" }
 
 func (c *Console) handleContainers(w http.ResponseWriter, r *http.Request) {
 	if !c.hasSession(r) {
@@ -43,18 +42,16 @@ func (c *Console) handleContainers(w http.ResponseWriter, r *http.Request) {
 	render(w, http.StatusOK, "containers.html", containersPage{Groups: groupByApp(containers)})
 }
 
-// groupByApp splits containers, which are ordered by app, into one
-// group per app, and one of the cluster's own after them.
 func groupByApp(containers []model.Running) []containerGroup {
 	var groups []containerGroup
 	for _, c := range containers {
-		if len(groups) == 0 || groups[len(groups)-1].App != c.App {
-			groups = append(groups, containerGroup{App: c.App})
+		if len(groups) == 0 || groups[len(groups)-1].App != c.Ref() {
+			groups = append(groups, containerGroup{App: c.Ref()})
 		}
 		last := &groups[len(groups)-1]
 		last.Containers = append(last.Containers, c)
 	}
-	if len(groups) > 0 && groups[0].App == "" {
+	if len(groups) > 0 && groups[0].Own() {
 		groups = append(groups[1:], groups[0])
 	}
 	return groups

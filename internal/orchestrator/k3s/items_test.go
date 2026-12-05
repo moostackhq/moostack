@@ -27,18 +27,12 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 )
 
-// items is what a deploy told of the items of a step, as the lines a
-// pipe gets: "web: 0 of 1 running: starting", with (done) or (failed)
-// after the state of an item that ended so.
 type items struct {
-	step orchestrator.Step
-	mu   sync.Mutex
-	// lines has a line for each change of an item, and read is how many
-	// of them next has passed.
-	lines []string
-	last  map[string]string
-	read  int
-	// early are the items told before their step.
+	step    orchestrator.Step
+	mu      sync.Mutex
+	lines   []string
+	last    map[string]string
+	read    int
 	early   []string
 	started bool
 }
@@ -72,8 +66,6 @@ func (r *items) tell(p orchestrator.Progress) {
 	}
 }
 
-// next waits until each of lines is told after those next passed
-// before, in whatever order, and passes them.
 func (r *items) next(t *testing.T, lines ...string) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
@@ -110,8 +102,6 @@ func (r *items) all() []string {
 	return slices.Clone(r.lines)
 }
 
-// watched starts a deploy of app that has d, and returns what it tells
-// of its wait for the app and where its error goes.
 func watched(t *testing.T, b *k3s.Backend, app model.App, d time.Duration) (*items, <-chan error) {
 	t.Helper()
 	cleared(t, app.Name)
@@ -121,8 +111,6 @@ func watched(t *testing.T, b *k3s.Backend, app model.App, d time.Duration) (*ite
 	return r, done
 }
 
-// replicas makes the pods of namespace what make makes of each, as they
-// come and until the function returned is called or the test ends.
 func replicas(t *testing.T, namespace string, make func(p *corev1.Pod)) (stop func()) {
 	return keep(t, func(ctx context.Context) error {
 		return setPods(ctx, namespace, "", func(p *corev1.Pod) bool {
@@ -136,8 +124,6 @@ func replicas(t *testing.T, namespace string, make func(p *corev1.Pod)) (stop fu
 	})
 }
 
-// waits makes a pod's containers wait for the reason, its init
-// containers too.
 func waits(reason string) func(p *corev1.Pod) {
 	return func(p *corev1.Pod) {
 		waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: "the registry said \x1b[2J no"}}
@@ -151,8 +137,6 @@ func waits(reason string) func(p *corev1.Pod) {
 	}
 }
 
-// started makes a pod's containers run and not be ready, its init
-// containers having ended.
 func started(p *corev1.Pod) {
 	p.Status = corev1.PodStatus{Phase: corev1.PodRunning}
 	for _, c := range p.Spec.InitContainers {
@@ -163,8 +147,6 @@ func started(p *corev1.Pod) {
 	}
 }
 
-// event tells of each pod of namespace, once it has one, an event with
-// the reason, at at.
 func event(t *testing.T, namespace, reason string, at time.Time) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -192,14 +174,10 @@ func event(t *testing.T, namespace, reason string, at time.Time) {
 	}
 }
 
-// web is an app of the one container web, named name, with as many
-// replicas.
 func web(name string, replicas int) model.App {
-	return model.App{Name: name, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: replicas}}}
+	return model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: replicas}}}
 }
 
-// runs ends a watched deploy: its pods run, it tells web as done with
-// its replicas and returns.
 func runs(t *testing.T, r *items, done <-chan error, name string, replicas int) {
 	t.Helper()
 	stop := kubelet(t, name)
@@ -298,8 +276,6 @@ func TestADeployTellsAContainerThatStartedAndIsntReadyAsWaitingForItsHealthCheck
 	stop := replicas(t, name, started)
 	r.next(t, "web: 0 of 2 running: waiting for its health check")
 	stop()
-	// One replica gets ready, and the other can't pull its image: the
-	// state is of the one that is behind.
 	first := ""
 	stop = replicas(t, name, func(p *corev1.Pod) {
 		if first == "" {
@@ -349,7 +325,6 @@ func TestADeployOfAChangedContainerCountsTheReplicasOfTheChangeAndNotThoseOfBefo
 	app := web(name, 2)
 	r, done := watched(t, b, app, time.Minute)
 	runs(t, r, done, name, 2)
-	// The two replicas of before stay ready beside the one of the change.
 	stop := replicas(t, name, func(p *corev1.Pod) {
 		if p.Spec.Containers[0].Image == "example.test/web:2" {
 			started(p)
@@ -376,7 +351,6 @@ func TestADeployOfAReplacedContainerTellsTheReplicasOfBeforeThatStillStop(t *tes
 	if err != nil || len(pods.Items) != 1 {
 		t.Fatalf("the app has %d pods, %v, want its one", len(pods.Items), err)
 	}
-	// The replica of before stays until its finalizer is taken.
 	held := func(finalizers string) {
 		patch := []byte(`{"metadata":{"finalizers":` + finalizers + `}}`)
 		if _, err := admin.CoreV1().Pods(name).Patch(ctx, pods.Items[0].Name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
@@ -408,7 +382,6 @@ func TestADeployOfAChartTellsItAsInstallingAndThenAsInstalled(t *testing.T) {
 		t.Errorf("the deploy told %q, want %q", got, want)
 	}
 
-	// The unchanged chart isn't installed again.
 	r, done = watched(t, b, app, time.Minute)
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Deploy of the unchanged chart: %v", err)
@@ -471,7 +444,6 @@ func TestADeployTellsAnObjectThatIsGoneWhileItIsWaitedForAsDone(t *testing.T) {
 	}
 }
 
-// unready are a Deployment and a DaemonSet none of whose pods get ready.
 const unready = `
 apiVersion: apps/v1
 kind: Deployment
@@ -501,8 +473,6 @@ func TestADeployTellsTheClustersOwnServicesWithTheirStatesUntilTheyAreReady(t *t
 		admin.AppsV1().Deployments("cert-manager").Delete(ctx, "unready-webhook", metav1.DeleteOptions{})
 		admin.AppsV1().DaemonSets("kube-system").Delete(ctx, "unready-traefik", metav1.DeleteOptions{})
 	})
-	// seen is a backend that reads the cluster with what rewrite makes
-	// of each request.
 	seen := func(rewrite func(r *http.Request)) *k3s.Backend {
 		config := rest.CopyConfig(adminConfig)
 		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
@@ -570,7 +540,6 @@ func TestADeployTellsTheClustersOwnServicesWithTheirStatesUntilTheyAreReady(t *t
 		absent(t, name)
 	}
 
-	// The services get ready while they are waited for.
 	issuers := objects.Resource(clusterIssuers)
 	if err := issuers.Delete(ctx, "moostack", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
@@ -598,12 +567,10 @@ func TestADeployTellsTheClustersOwnServicesWithTheirStatesUntilTheyAreReady(t *t
 func TestAPollOfAnAppOf50ContainersReadsTheClusterInUnderASecondOverALinkOf40Milliseconds(t *testing.T) {
 	name := unique("fifty")
 	cleared(t, name)
-	app := model.App{Name: name}
+	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name}
 	for i := range 50 {
 		app.Containers = append(app.Containers, model.Container{Name: fmt.Sprintf("c%02d", i), Image: "example.test/web:1", Replicas: 2})
 	}
-	// requests are the times of the reads of the app's namespace made
-	// once the deploy waits for the app.
 	var mu sync.Mutex
 	var requests []time.Time
 	waiting := false
@@ -645,8 +612,6 @@ func TestAPollOfAnAppOf50ContainersReadsTheClusterInUnderASecondOverALinkOf40Mil
 	if err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
-	// A poll is the requests that follow one another within half a
-	// second.
 	var longest time.Duration
 	most, start, count := 0, time.Time{}, 0
 	for i, at := range requests {
@@ -689,7 +654,6 @@ func TestADeployWhoseReadsOfReplicasFailStillReturnsOnceTheAppRuns(t *testing.T)
 	r, done := watched(t, b, web(name, 2), time.Minute)
 	stop := replicas(t, name, waits("ContainerCreating"))
 	r.next(t, "web: 0 of 2 running: starting")
-	// Each kind is read until a read of it failed and one answered.
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
 		mu.Lock()
 		read := failed["pods"] >= 2 && failed["replicasets"] >= 2 && failed["events"] >= 2
@@ -712,24 +676,20 @@ func TestADeployWhoseReadsOfReplicasFailStillReturnsOnceTheAppRuns(t *testing.T)
 	}
 }
 
-// hostCertificate is the Certificate called name of the app called app,
-// for host, issued or not.
 func hostCertificate(app, name, host string, issued bool) *unstructured.Unstructured {
 	c := certificate(app, "False", "Issuing certificate as Secret does not exist")
 	if issued {
 		c = certificate(app, "True", "Certificate is up to date and has not expired")
 	}
-	c.SetName(name)
+	c.SetName(app + "-" + name)
 	c.Object["spec"] = map[string]any{"dnsNames": []any{host}}
 	return c
 }
 
-// issue makes the Certificate called name of the app called app, for
-// host, an issued one.
 func issue(t *testing.T, app, name, host string) {
 	t.Helper()
 	certs := objects.Resource(certificates).Namespace(app)
-	current, err := certs.Get(context.Background(), name, metav1.GetOptions{})
+	current, err := certs.Get(context.Background(), app+"-"+name, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,8 +700,6 @@ func issue(t *testing.T, app, name, host string) {
 	}
 }
 
-// challenge is a Challenge of the app called app for host, presented or
-// not.
 func challenge(app, host string, presented bool) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "acme.cert-manager.io/v1", "kind": "Challenge",
@@ -759,7 +717,7 @@ func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeep
 	api, own, web := name+"-api.c1.example.test", name+".example.test", name+"-web.c1.example.test"
 	r := &items{step: orchestrator.WaitingForCertificates}
 	done := make(chan error, 1)
-	go func() { done <- b.Certificate(within(t, 40*time.Second), name, []string{api, own, web}, r.tell) }()
+	go func() { done <- b.Certificate(within(t, 40*time.Second), refOf(name), []string{api, own, web}, r.tell) }()
 	r.next(t, api+": not requested yet", own+": not requested yet", web+": not requested yet")
 
 	certs := objects.Resource(certificates).Namespace(name)
@@ -778,7 +736,6 @@ func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeep
 	}
 	r.next(t, own+": waiting for the challenge")
 
-	// The Challenge goes before the Certificate is ready.
 	if err := challenges.Delete(ctx, challenge(name, own, true).GetName(), metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -823,7 +780,7 @@ func TestCertificateOfHostsThatAreIssuedAlreadyTellsEachAsIssuedAtOnce(t *testin
 	}
 	r := &items{step: orchestrator.WaitingForCertificates}
 	started := time.Now()
-	if err := b.Certificate(within(t, time.Minute), name, []string{own, web}, r.tell); err != nil {
+	if err := b.Certificate(within(t, time.Minute), refOf(name), []string{own, web}, r.tell); err != nil {
 		t.Fatalf("Certificate: %v", err)
 	}
 	if took := time.Since(started); took > 900*time.Millisecond {
@@ -834,9 +791,6 @@ func TestCertificateOfHostsThatAreIssuedAlreadyTellsEachAsIssuedAtOnce(t *testin
 	}
 }
 
-// unanswered is a backend whose reads of the kind called resource in
-// the namespace called namespace fail while failing is set, and how
-// many of them it made in all.
 func unanswered(t *testing.T, namespace, resource string, failing *atomic.Bool) (*k3s.Backend, *atomic.Int32) {
 	t.Helper()
 	var reads atomic.Int32
@@ -874,7 +828,7 @@ func TestCertificateWhoseReadsOfTheChallengesFailStillReturnsOnceTheHostIsIssued
 	b, reads := unanswered(t, name, "challenges", &failing)
 	r := &items{step: orchestrator.WaitingForCertificates}
 	done := make(chan error, 1)
-	go func() { done <- b.Certificate(within(t, time.Minute), name, []string{host}, r.tell) }()
+	go func() { done <- b.Certificate(within(t, time.Minute), refOf(name), []string{host}, r.tell) }()
 	r.next(t, host+": waiting for the challenge")
 	failing.Store(true)
 	for from := reads.Load(); reads.Load() < from+2; time.Sleep(50 * time.Millisecond) {
@@ -911,7 +865,7 @@ func TestCertificateWhoseReadOfTheChallengesHangsTellsAnIssuedHostWithinSeconds(
 		t.Fatal(err)
 	}
 	started := time.Now()
-	if err := b.Certificate(within(t, 30*time.Second), name, []string{host}, func(orchestrator.Progress) {}); err != nil {
+	if err := b.Certificate(within(t, 30*time.Second), refOf(name), []string{host}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Certificate: %v", err)
 	}
 	if took := time.Since(started); took > 3*time.Second {
@@ -925,11 +879,11 @@ func TestCertificateOfNoHostsWhoseReadFailsFailsWithThat(t *testing.T) {
 	var failing atomic.Bool
 	failing.Store(true)
 	b, _ := unanswered(t, name, "ingresses", &failing)
-	err := b.Certificate(within(t, time.Minute), name, nil, func(orchestrator.Progress) {})
+	err := b.Certificate(within(t, time.Minute), refOf(name), nil, func(orchestrator.Progress) {})
 	if err == nil || !strings.Contains(err.Error(), "the API doesn't answer for ingresses") {
 		t.Errorf("Certificate of no hosts: %v, want the read's error", err)
 	}
-	if err := deployer(t).Certificate(within(t, time.Minute), name, nil, func(orchestrator.Progress) {}); err != nil {
+	if err := deployer(t).Certificate(within(t, time.Minute), refOf(name), nil, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Certificate of no hosts: %v", err)
 	}
 }
@@ -943,7 +897,7 @@ func TestCertificateWhoseReadOfTheCertificatesFailsGivesUpOnEachHostWithThat(t *
 		failing.Store(true)
 		b, _ := unanswered(t, name, resource, &failing)
 		r := &items{step: orchestrator.WaitingForCertificates}
-		err := b.Certificate(within(t, time.Minute), name, []string{own, web}, r.tell)
+		err := b.Certificate(within(t, time.Minute), refOf(name), []string{own, web}, r.tell)
 		var none *orchestrator.NoCertificateError
 		if !errors.As(err, &none) || len(none.Why) != 2 {
 			t.Fatalf("Certificate with the %s unread: %v, want a NoCertificateError of both hosts", resource, err)
@@ -974,7 +928,7 @@ func TestCertificateWhoseReadFailsOnceAHostIsIssuedGivesUpOnTheOtherAlone(t *tes
 	b, _ := unanswered(t, name, "certificates", &failing)
 	r := &items{step: orchestrator.WaitingForCertificates}
 	done := make(chan error, 1)
-	go func() { done <- b.Certificate(within(t, time.Minute), name, []string{own, web}, r.tell) }()
+	go func() { done <- b.Certificate(within(t, time.Minute), refOf(name), []string{own, web}, r.tell) }()
 	r.next(t, own+": issued (done)", web+": requested")
 	failing.Store(true)
 	err := returned(t, done)
@@ -999,7 +953,7 @@ func TestCertificateInterruptedWhileItWaitsTellsEachHostNotIssuedAsFailedAndFail
 	cause := errors.New("interrupted")
 	r := &items{step: orchestrator.WaitingForCertificates}
 	done := make(chan error, 1)
-	go func() { done <- b.Certificate(ctx, name, []string{own, web}, r.tell) }()
+	go func() { done <- b.Certificate(ctx, refOf(name), []string{own, web}, r.tell) }()
 	r.next(t, own+": issued (done)", web+": not requested yet")
 	cancel(cause)
 	if err := returned(t, done); err == nil || err.Error() != cause.Error() {
@@ -1013,8 +967,6 @@ func TestCertificateInterruptedWhileItWaitsTellsEachHostNotIssuedAsFailedAndFail
 func TestAPollOfTheCertificatesOf50HostsReadsTheClusterAsOftenAsOfOne(t *testing.T) {
 	name := unique("fiftyhosts")
 	deploy(t, deployer(t), shop(name))
-	// reads counts the reads of the app's namespace by a wait for the
-	// certificates of count hosts, and polls the polls it made.
 	reads := func(count int) (reads, polls int) {
 		var requests atomic.Int32
 		config := rest.CopyConfig(adminConfig)
@@ -1034,7 +986,7 @@ func TestAPollOfTheCertificatesOf50HostsReadsTheClusterAsOftenAsOfOne(t *testing
 		for i := range count {
 			hosts = append(hosts, fmt.Sprintf("h%02d.%s.example.test", i, name))
 		}
-		err = b.Certificate(within(t, 3500*time.Millisecond), name, hosts, func(p orchestrator.Progress) {
+		err = b.Certificate(within(t, 3500*time.Millisecond), refOf(name), hosts, func(p orchestrator.Progress) {
 			if p.Item == hosts[0] && p.Outcome == orchestrator.Waiting {
 				polls++
 			}
@@ -1046,7 +998,6 @@ func TestAPollOfTheCertificatesOf50HostsReadsTheClusterAsOftenAsOfOne(t *testing
 		return int(requests.Load()), polls
 	}
 	one, polls := reads(1)
-	// A last poll that the time cuts off has made one to three reads.
 	if polls < 3 || one < 3*polls || one > 3*polls+3 {
 		t.Errorf("a wait for one host read the app's namespace %d times in %d polls, want 3 times a poll in 3 polls or more", one, polls)
 	}
@@ -1055,18 +1006,14 @@ func TestAPollOfTheCertificatesOf50HostsReadsTheClusterAsOftenAsOfOne(t *testing
 	}
 }
 
-// removing starts a removal of the app that has d, and returns what it
-// tells of its items and where its error goes.
 func removing(t *testing.T, b *k3s.Backend, app string, d time.Duration) (*items, <-chan error) {
 	t.Helper()
 	r := &items{step: orchestrator.Removing}
 	done := make(chan error, 1)
-	go func() { done <- b.Remove(within(t, d), app, r.tell) }()
+	go func() { done <- b.Remove(within(t, d), refOf(app), r.tell) }()
 	return r, done
 }
 
-// lingering makes each pod of namespace stay, though deleted, until
-// the test ends or release is called with a selector of its labels.
 func lingering(t *testing.T, namespace string) (release func(selector string)) {
 	t.Helper()
 	pods := admin.CoreV1().Pods(namespace)
@@ -1095,8 +1042,6 @@ func lingering(t *testing.T, namespace string) (release func(selector string)) {
 	return release
 }
 
-// endsRemoved fails the test unless a removal told each of names last
-// as removed, none of them as failed, and nothing before its step.
 func endsRemoved(t *testing.T, r *items, names ...string) {
 	t.Helper()
 	all := r.all()
@@ -1139,7 +1084,7 @@ func TestARemovalTellsEachContainerWithItsReplicasThatStopAndAsRemovedOnceNoneIs
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	absent(t, name)
+	gone(t, name)
 	endsRemoved(t, r, "web", "worker")
 }
 
@@ -1167,7 +1112,7 @@ func TestARemovalInterruptedTellsEachItemStillStoppingAsFailedAndRunAgainTellsTh
 	cause := errors.New("interrupted")
 	r := &items{step: orchestrator.Removing}
 	done := make(chan error, 1)
-	go func() { done <- b.Remove(ctx, name, r.tell) }()
+	go func() { done <- b.Remove(ctx, refOf(name), r.tell) }()
 	r.next(t, "web: 2 replicas stopping", "worker: 1 replica stopping")
 	cancel(cause)
 	if err := returned(t, done); err == nil || err.Error() != cause.Error() {
@@ -1185,7 +1130,7 @@ func TestARemovalInterruptedTellsEachItemStillStoppingAsFailedAndRunAgainTellsTh
 	if err := returned(t, again); err != nil {
 		t.Fatalf("Remove again: %v", err)
 	}
-	absent(t, name)
+	gone(t, name)
 	endsRemoved(t, r, "web", "worker")
 }
 
@@ -1216,17 +1161,14 @@ func TestARemovalWhoseReadsOfThePodsFailStillReturnsOnceTheAppIsGoneAndTellsNoth
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	absent(t, name)
+	gone(t, name)
 	endsRemoved(t, r, "web", "worker")
 }
 
 func TestAPollOfARemovalReadsThePodsOnceForAnAppOf50ContainersAsForOne(t *testing.T) {
-	// reads removes an app of count containers whose replicas stay, in
-	// 15 seconds, and counts the requests of each poll that told the
-	// first container, but for the first and the last.
 	reads := func(count int) (requests, polls int) {
 		name := unique("fiftystopping")
-		app := model.App{Name: name}
+		app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name}
 		for i := range count {
 			app.Containers = append(app.Containers, model.Container{Name: fmt.Sprintf("c%02d", i), Image: "example.test/web:1", Replicas: 1})
 		}
@@ -1246,7 +1188,7 @@ func TestAPollOfARemovalReadsThePodsOnceForAnAppOf50ContainersAsForOne(t *testin
 			t.Fatal(err)
 		}
 		var at []int32
-		err = b.Remove(within(t, 15*time.Second), name, func(p orchestrator.Progress) {
+		err = b.Remove(within(t, 15*time.Second), refOf(name), func(p orchestrator.Progress) {
 			if p.Item == "c00" && p.Outcome == orchestrator.Waiting {
 				at = append(at, made.Load())
 			}
@@ -1257,8 +1199,8 @@ func TestAPollOfARemovalReadsThePodsOnceForAnAppOf50ContainersAsForOne(t *testin
 		return int(at[len(at)-1] - at[0]), len(at) - 1
 	}
 	for _, count := range []int{1, 50} {
-		if requests, polls := reads(count); requests != 2*polls {
-			t.Errorf("a removal of %d containers made %d requests in %d polls, want 2 a poll: one of the namespace and one of its pods", count, requests, polls)
+		if requests, polls := reads(count); requests != polls {
+			t.Errorf("a removal of %d containers made %d requests in %d polls, want 1 a poll, of its namespace's pods", count, requests, polls)
 		}
 	}
 }
@@ -1281,8 +1223,6 @@ func TestARemovalThatIsntDoneInTimeTellsEachItemStillStoppingAsFailed(t *testing
 	}
 }
 
-// charted deploys an app of a chart, called name, with helm standing
-// in until the deploy has returned.
 func charted(t *testing.T, b *k3s.Backend, name string) {
 	t.Helper()
 	cleared(t, name)
@@ -1293,15 +1233,12 @@ func charted(t *testing.T, b *k3s.Backend, name string) {
 	stop()
 }
 
-// chartedWithDeployment is charted, and gives the app's namespace the
-// Deployment web of two replicas, which stay once deleted until release
-// is called.
 func chartedWithDeployment(t *testing.T, b *k3s.Backend, name string) (release func(selector string)) {
 	t.Helper()
 	charted(t, b, name)
 	two := int32(2)
 	workload := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "web"},
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Annotations: map[string]string{"meta.helm.sh/release-name": chartNamed(name), "meta.helm.sh/release-namespace": name}},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &two,
 			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
@@ -1329,14 +1266,19 @@ func chartedWithDeployment(t *testing.T, b *k3s.Backend, name string) (release f
 	return lingering(t, name)
 }
 
-// cutAtDeletion is a backend whose deletion of the namespace called
-// name fails.
+func uninstalled(t *testing.T, name string) {
+	t.Helper()
+	if err := admin.AppsV1().Deployments(name).Delete(context.Background(), "web", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func cutAtDeletion(t *testing.T, name string) *k3s.Backend {
 	t.Helper()
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/"+name {
+			if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/"+name+"/configmaps/"+k3s.RecordOf(name) {
 				return nil, errors.New("the connection is lost")
 			}
 			return rt.RoundTrip(r)
@@ -1387,6 +1329,7 @@ func TestARemovalOfAChartTellsTheChartAloneWhileItIsUninstalledAndThenTheReplica
 		t.Errorf("with its chart not uninstalled the removal told %q, want %q", got, want)
 	}
 	helm(t, name, corev1.PodSucceeded)
+	uninstalled(t, name)
 	r.next(t, "chart: uninstalled (done)", "deployment/web: 2 replicas stopping")
 	blocked(t, done, 2*time.Second, "with the replicas still stopping")
 	release("")
@@ -1400,24 +1343,24 @@ func TestARemovalOfAChartTellsTheChartAloneWhileItIsUninstalledAndThenTheReplica
 }
 
 func TestARemovalThatFailsOnceItsChartIsUninstalledFailsWhatStillStopsAndNotTheChart(t *testing.T) {
-	// The deletion of the namespace fails.
 	name := unique("chartthenstuck")
 	b := deployer(t)
 	charted(t, b, name)
 	helm(t, name, corev1.PodSucceeded)
 	r, done := removing(t, cutAtDeletion(t, name), name, time.Minute)
 	if err := returned(t, done); err == nil || len(charts(t, name)) != 0 {
-		t.Fatalf("the removal whose deletion of the namespace fails returned %v, with the HelmCharts %q left; want it to fail once the chart is gone", err, charts(t, name))
+		t.Fatalf("the removal whose deletion of the record fails returned %v, with the HelmCharts %q left; want it to fail once the chart is gone", err, charts(t, name))
 	}
 	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)"}; !slices.Equal(got, want) {
 		t.Errorf("the removal that failed once its chart was uninstalled told %q, want %q", got, want)
 	}
 
-	// The replicas left don't stop in time.
 	stuck := unique("chartcut")
 	chartedWithDeployment(t, b, stuck)
 	helm(t, stuck, corev1.PodSucceeded)
 	r, done = removing(t, b, stuck, 20*time.Second)
+	r.next(t, "chart: uninstalling", "chart: uninstalled (done)")
+	uninstalled(t, stuck)
 	r.next(t, "deployment/web: 2 replicas stopping")
 	if err := returned(t, done); err == nil {
 		t.Fatal("a removal whose replicas never stop succeeded")
@@ -1427,43 +1370,50 @@ func TestARemovalThatFailsOnceItsChartIsUninstalledFailsWhatStillStopsAndNotTheC
 	}
 }
 
-func TestADeployAndARemovalNameADeploymentOfTheAppsOwnWhosePodsCarryTheContainersLabelAlike(t *testing.T) {
-	const labelled = `apiVersion: apps/v1
+func TestADeployAndARemovalNameADeploymentOfTheAppsOwnWhosePodsCarryTheContainersLabelsAlike(t *testing.T) {
+	name := unique("labelled")
+	labelled := `apiVersion: apps/v1
 kind: Deployment
-metadata: {name: web}
+metadata: {name: ` + name + `-web}
 spec:
   replicas: 2
   selector: {matchLabels: {app: web}}
   template:
-    metadata: {labels: {app: web, moostack.dev/container: web}}
+    metadata: {labels: {app: web, moostack.dev/app: ` + name + `, moostack.dev/container: web}}
     spec: {containers: [{name: web, image: example.test/web}]}`
-	// A Deployment whose pods carry the label with another's name.
-	const other = `apiVersion: apps/v1
+	const unlabelled = `apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  selector: {matchLabels: {app: plain}}
+  template:
+    metadata: {labels: {app: plain, moostack.dev/container: web}}
+    spec: {containers: [{name: web, image: example.test/web}]}`
+	other := `apiVersion: apps/v1
 kind: Deployment
 metadata: {name: web-admin}
 spec:
   selector: {matchLabels: {app: web-admin}}
   template:
-    metadata: {labels: {app: web-admin, moostack.dev/container: web}}
+    metadata: {labels: {app: web-admin, moostack.dev/app: ` + name + `, moostack.dev/container: web}}
     spec: {containers: [{name: web, image: example.test/web}]}`
-	name := unique("labelled")
 	b := deployer(t)
-	w, deployed := watched(t, b, manifestsOf(t, name, labelled, other), time.Minute)
-	w.next(t, "web: 0 of 2 running: starting", "deployment/web-admin: 0 of 1 running: starting")
+	w, deployed := watched(t, b, manifestsOf(t, name, labelled, unlabelled, other), time.Minute)
+	w.next(t, "web: 0 of 2 running: starting", "deployment/web: 0 of 1 running: starting", "deployment/web-admin: 0 of 1 running: starting")
 	kubelet(t, name)
 	if err := returned(t, deployed); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 	release := lingering(t, name)
 	r, done := removing(t, b, name, time.Minute)
-	r.next(t, "web: 2 replicas stopping", "deployment/web-admin: 1 replica stopping")
+	r.next(t, "web: 2 replicas stopping", "deployment/web: 1 replica stopping", "deployment/web-admin: 1 replica stopping")
 	release("")
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	for _, line := range slices.Concat(w.all(), r.all()) {
-		if !strings.HasPrefix(line, "web: ") && !strings.HasPrefix(line, "deployment/web-admin: ") {
-			t.Errorf("the deploy and the removal told %q, want the Deployments as web and as deployment/web-admin alone", line)
+		if !strings.HasPrefix(line, "web: ") && !strings.HasPrefix(line, "deployment/web: ") && !strings.HasPrefix(line, "deployment/web-admin: ") {
+			t.Errorf("the deploy and the removal told %q, want the Deployments as web, as deployment/web and as deployment/web-admin alone", line)
 		}
 	}
 }
@@ -1486,11 +1436,11 @@ func TestARemovalWhoseReadOfThePodsHangsReturnsWithinSecondsOfTheAppBeingGone(t 
 		t.Fatal(err)
 	}
 	started := time.Now()
-	if err := b.Remove(within(t, 2*time.Minute), name, func(orchestrator.Progress) {}); err != nil {
+	if err := b.Remove(within(t, 2*time.Minute), refOf(name), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	if took := time.Since(started); took > 40*time.Second {
 		t.Errorf("the removal took %s with its reads of the pods hanging, want each to give up after 5 seconds", took)
 	}
-	absent(t, name)
+	gone(t, name)
 }

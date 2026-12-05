@@ -3,10 +3,13 @@ package k3s
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -34,29 +38,14 @@ var (
 )
 
 const (
-	// fieldManager is the name objects are applied under.
-	fieldManager = "mooctl"
-	// rolloutTimeout bounds waiting for an app's replicas, for its
-	// chart's install, for the removal of its chart and for the removal
-	// of its namespace.
-	rolloutTimeout = 5 * time.Minute
-	// certificateTimeout bounds waiting for an app's certificates.
-	certificateTimeout = 2 * time.Minute
-	// stoppingRead bounds a removal's read of the pods that still stop.
-	stoppingRead = 5 * time.Second
-	// chartFailures is how many failed pods of a chart's install job
-	// fail the install.
-	chartFailures = 3
+	certificateAnnotation = "cert-manager.io/certificate-name"
+	fieldManager          = "mooctl"
+	rolloutTimeout        = 5 * time.Minute
+	certificateTimeout    = 2 * time.Minute
+	stoppingRead          = 5 * time.Second
+	chartFailures         = 3
 )
 
-// CheckOnCluster refuses app as Check does. A container of another app
-// asks for a default host if a Service of that app's namespace, labelled
-// with its app and its container, is marked with defaultHostLabel. It
-// refuses a container of app that asks for a default host whose label
-// is such a container's, one whose default host an Ingress of another
-// namespace has a rule for, naming that namespace as the app, and one
-// whose Host is such a container's default host under app's Domain. If ctx ends otherwise than by its
-// deadline, it fails with ctx's cause.
 func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -77,11 +66,15 @@ func (a *api) checkDefaultHosts(ctx context.Context, app model.App) error {
 	if !asks && !hosts {
 		return nil
 	}
-	asking, err := a.asking(ctx)
+	environments, err := a.environments(ctx)
 	if err != nil {
 		return err
 	}
-	asking = slices.DeleteFunc(asking, func(other asker) bool { return other.app == app.Name })
+	asking, err := a.asking(ctx, environments)
+	if err != nil {
+		return err
+	}
+	asking = slices.DeleteFunc(asking, func(other asker) bool { return other.app == app.Ref() })
 	var ingresses []networkingv1.Ingress
 	if asks && app.Domain != "" {
 		list, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
@@ -90,52 +83,60 @@ func (a *api) checkDefaultHosts(ctx context.Context, app model.App) error {
 		}
 		ingresses = list.Items
 	}
+	whose := a.lineage(ctx, namespace(app))
 	for _, c := range app.Containers {
 		label, host := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
 		for _, other := range asking {
-			theirs := model.DefaultHostLabel(other.app, other.container)
+			theirs := model.DefaultHostLabel(other.app.Name, other.container)
 			if c.DefaultHost && theirs == label {
-				return orchestrator.LabelTaken(c.Name, label, other.app, other.container)
+				return orchestrator.LabelTaken(c.Name, label, other.app.String(), other.container)
 			}
 			if c.Host != "" && app.Domain != "" && theirs+"."+app.Domain == c.Host {
-				return orchestrator.HostTaken(c.Name, c.Host, other.app, other.container)
+				return orchestrator.HostTaken(c.Name, c.Host, other.app.String(), other.container)
 			}
 		}
 		if host == "" {
 			continue
 		}
 		for _, i := range ingresses {
-			if i.Namespace == namespaceOf(app.Name) {
+			own := i.Namespace == namespace(app) && (i.Labels[solverLabel] == "true" || whose.is(app.Ref(), &i))
+			if whose.err != nil {
+				return whose.err
+			}
+			if own {
 				continue
 			}
 			if slices.ContainsFunc(i.Spec.Rules, func(r networkingv1.IngressRule) bool { return r.Host == host }) {
-				return orchestrator.DefaultHostTaken(c.Name, host, i.Namespace)
+				return orchestrator.DefaultHostTaken(c.Name, host, servedAs(environments, i))
 			}
 		}
 	}
 	return nil
 }
 
-// asker is a container that asks for a default host, with the port of
-// its Service, 0 if it has none.
-type asker struct {
-	app, container string
-	port           int
+func servedAs(environments map[string]environment, i networkingv1.Ingress) string {
+	if e, ok := environments[i.Namespace]; ok && appOf(i.Namespace, &i) != "" {
+		return model.AppRef{Project: e.project, Environment: e.name, Name: appOf(i.Namespace, &i)}.String()
+	}
+	return i.Namespace
 }
 
-// asking are the containers of the cluster that ask for a default
-// host, ordered by app, then container: one for each Service marked
-// with defaultHostLabel that is in the namespace of the app it is
-// labelled with and is named as the container it is labelled with.
-func (a *api) asking(ctx context.Context) ([]asker, error) {
+type asker struct {
+	app       model.AppRef
+	container string
+	port      int
+}
+
+func (a *api) asking(ctx context.Context, environments map[string]environment) ([]asker, error) {
 	services, err := a.client.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: defaultHostLabel + "=true"})
 	if err != nil {
 		return nil, fmt.Errorf("listing the containers that ask for a default host: %w", err)
 	}
 	var asking []asker
 	for _, s := range services.Items {
-		o := asker{app: s.Labels[appLabel], container: s.Labels[containerLabel]}
-		if s.Namespace != namespaceOf(o.app) || s.Name != o.container {
+		e, ok := environments[s.Namespace]
+		o := asker{app: model.AppRef{Project: e.project, Environment: e.name, Name: s.Labels[appLabel]}, container: s.Labels[containerLabel]}
+		if !ok || s.Name != objectOf(o.app.Name, o.container) || s.DeletionTimestamp != nil {
 			continue
 		}
 		if len(s.Spec.Ports) > 0 {
@@ -144,21 +145,11 @@ func (a *api) asking(ctx context.Context) ([]asker, error) {
 		asking = append(asking, o)
 	}
 	slices.SortFunc(asking, func(x, y asker) int {
-		return cmp.Or(cmp.Compare(x.app, y.app), cmp.Compare(x.container, y.container))
+		return cmp.Or(x.app.Compare(y.app), cmp.Compare(x.container, y.container))
 	})
 	return asking, nil
 }
 
-// ServeDefaultHostsUnder applies, for each container that asks, the
-// Ingress of its default host under domain, as Deploy applies it, and
-// lists it in the app's record first. Without a domain it deletes each
-// such Ingress and takes it from the record. It refuses a domain under
-// which a default host is the host of a rule of another Ingress,
-// naming that Ingress' namespace as the app; an Ingress of the app's
-// own namespace that carries solverLabel is none. It passes by a container
-// whose Service has no port, and an app whose namespace is being
-// deleted or is gone. If ctx ends otherwise than by its
-// deadline, it fails with ctx's cause.
 func (b *Backend) ServeDefaultHostsUnder(ctx context.Context, domain string) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -176,28 +167,48 @@ func (b *Backend) ServeDefaultHostsUnder(ctx context.Context, domain string) err
 }
 
 func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
-	asking, err := a.asking(ctx)
+	environments, err := a.environments(ctx)
+	if err != nil {
+		return err
+	}
+	asking, err := a.asking(ctx, environments)
 	if err != nil {
 		return err
 	}
 	asking = slices.DeleteFunc(asking, func(o asker) bool { return o.port == 0 })
-	hosts := make([]string, len(asking))
-	if domain != "" && len(asking) > 0 {
-		ingresses, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
-		if err != nil {
+	var ingresses *networkingv1.IngressList
+	if len(asking) > 0 {
+		if ingresses, err = a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err != nil {
 			return fmt.Errorf("listing the hosts that are served: %w", err)
 		}
+	}
+	taken := func(o asker) (other string, is bool) {
+		for _, i := range ingresses.Items {
+			if i.Namespace == namespaceOf(o.app.Project, o.app.Environment) && i.Name == defaultHostName(o.app.Name, o.container) && !ownedBy(o.app, &i) {
+				return appOf(i.Namespace, &i), true
+			}
+		}
+		return "", false
+	}
+	if domain == "" {
+		asking = slices.DeleteFunc(asking, func(o asker) bool { _, is := taken(o); return is })
+	}
+	hosts := make([]string, len(asking))
+	if domain != "" && len(asking) > 0 {
 		for n, o := range asking {
-			host, err := orchestrator.DefaultHostUnder(o.app, o.container, domain)
+			if other, is := taken(o); is {
+				return defaultHostTaken(o.app, o.container, other)
+			}
+			host, err := orchestrator.DefaultHostUnder(o.app.Name, o.container, domain)
 			if err != nil {
 				return err
 			}
 			for _, i := range ingresses.Items {
-				if i.Namespace == namespaceOf(o.app) && (i.Name == defaultHostName(o.container) || i.Labels[solverLabel] == "true") {
+				if i.Namespace == namespaceOf(o.app.Project, o.app.Environment) && (i.Name == defaultHostName(o.app.Name, o.container) || i.Labels[solverLabel] == "true") {
 					continue
 				}
 				if slices.ContainsFunc(i.Spec.Rules, func(r networkingv1.IngressRule) bool { return r.Host == host }) {
-					return orchestrator.DefaultHostServed(o.app, o.container, host, i.Namespace)
+					return orchestrator.DefaultHostServed(o.app.Name, o.container, host, servedAs(environments, i))
 				}
 			}
 			hosts[n] = host
@@ -209,7 +220,7 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 			end++
 		}
 		err := a.serveDefaultHosts(ctx, app, asking[start:end], hosts[start:end])
-		if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || namespaceGone(err) {
+		if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") {
 			continue
 		}
 		if err != nil {
@@ -219,21 +230,24 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 	return nil
 }
 
-// namespaceGone reports whether err is the API's answer for a namespace
-// that isn't there.
-func namespaceGone(err error) bool {
-	var status apierrors.APIStatus
-	return apierrors.IsNotFound(err) && errors.As(err, &status) && status.Status().Details != nil && status.Status().Details.Kind == "namespaces"
+func defaultHostTaken(app model.AppRef, container, other string) error {
+	whose := "isn't " + app.Name + "'s"
+	if other != "" {
+		whose = "is " + other + "'s"
+	}
+	return fmt.Errorf("ingress/%s %s; name it otherwise, or give %s's %s no default host", defaultHostName(app.Name, container), whose, app.Name, container)
 }
 
-// serveDefaultHosts applies the Ingress of the default host of each of
-// asking, containers of the app called app, at its host of hosts, once
-// the app's record lists them all. If the hosts are empty it deletes
-// those Ingresses and then takes them from the record.
-func (a *api) serveDefaultHosts(ctx context.Context, app string, asking []asker, hosts []string) error {
+func isGone(err error, kind string) bool {
+	var status apierrors.APIStatus
+	return apierrors.IsNotFound(err) && errors.As(err, &status) && status.Status().Details != nil && status.Status().Details.Kind == kind
+}
+
+func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []asker, hosts []string) error {
+	ns := namespaceOf(app.Project, app.Environment)
 	var doc strings.Builder
 	for n, o := range asking {
-		writeDoc(&doc, defaultHostIngress(app, o.container, o.port, hosts[n]))
+		writeDoc(&doc, defaultHostIngress(ns, app.Name, o.container, o.port, hosts[n]))
 	}
 	ingresses, err := parse(doc.String())
 	if err != nil {
@@ -243,7 +257,14 @@ func (a *api) serveDefaultHosts(ctx context.Context, app string, asking []asker,
 	for _, i := range ingresses {
 		entries = append(entries, recorded(i))
 	}
-	record, err := a.record(ctx, app)
+	m, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
+	if isGone(err, "configmaps") || err == nil && m.Labels[appLabel] != app.Name {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
+	}
+	record, err := a.entries(app, m)
 	if err != nil {
 		return err
 	}
@@ -255,19 +276,44 @@ func (a *api) serveDefaultHosts(ctx context.Context, app string, asking []asker,
 			}
 		}
 		if len(all) > len(record) {
-			if err := a.writeRecord(ctx, app, all); err != nil {
+			if m, err = a.updateRecord(ctx, m, all); m == nil {
 				return err
 			}
 		}
-		for _, i := range ingresses {
-			if err := a.applyObject(ctx, i); err != nil {
+		for n, i := range ingresses {
+			err := a.put(ctx, i, func(live *unstructured.Unstructured) error {
+				if ownedBy(app, live) {
+					return nil
+				}
+				return defaultHostTaken(app, asking[n].container, appOf(ns, live))
+			})
+			if err != nil {
 				return err
 			}
 		}
-		return nil
+		_, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
+		if !isGone(err, "configmaps") {
+			return err
+		}
+	}
+	var made []string
+	if hosts[0] == "" {
+		if _, made, _, err = a.left(ctx, app); err != nil {
+			return err
+		}
+	}
+	if with := union(record, made); len(with) > len(record) {
+		record = with
+		if m, err = a.updateRecord(ctx, m, record); m == nil {
+			return err
+		}
 	}
 	for n, entry := range entries {
-		if err := a.deleteRecorded(ctx, namespaceOf(app), entry); err != nil {
+		live, err := a.live(ctx, ingresses[n])
+		if err == nil && live != nil && ownedBy(app, live) {
+			err = a.deleteRecorded(ctx, ns, entry, live.GetUID(), metav1.DeleteOptions{})
+		}
+		if err != nil {
 			return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
 		}
 	}
@@ -275,30 +321,23 @@ func (a *api) serveDefaultHosts(ctx context.Context, app string, asking []asker,
 	if len(kept) == len(record) {
 		return nil
 	}
-	return a.writeRecord(ctx, app, kept)
+	_, err = a.updateRecord(ctx, m, kept)
+	return err
 }
 
-// Deploy refuses app as CheckOnCluster does. It waits for the cluster's own
-// services, telling WaitingForCluster if they aren't ready, with
-// cert-manager, Traefik and the certificate issuer as its items. Then it
-// applies app's objects server side: its namespace and HelmChart, then
-// the objects of its namespace, which it writes to the record before
-// it applies them. It deletes the HelmChart of an app without a chart,
-// and the recorded objects app no longer has, but for its
-// PersistentVolumeClaims, which it leaves. It refuses, with nothing
-// applied, an object of app's manifests whose kind isn't kept in a
-// namespace or that the cluster doesn't have, an app whose namespace
-// is there and isn't an app's, and one whose namespace is being
-// deleted. Before it reads or applies the chart of an app that has
-// one, it waits until no HelmChart of the app is being deleted. Last it
-// waits until the chart is installed and every
-// Deployment, StatefulSet and DaemonSet of the namespace runs as
-// applied, for rolloutTimeout or until ctx's deadline, and then fails
-// with the namespace's pods and last events. If ctx ends otherwise, it
-// fails with ctx's cause. The items of that wait are the chart, as
-// chart, and each Deployment, StatefulSet and DaemonSet: a Deployment
-// whose pods carry containerLabel with its name by that name, as a
-// container's does, any other by its kind and name, as deployment/web.
+func (a *api) updateRecord(ctx context.Context, m *corev1.ConfigMap, entries []string) (*corev1.ConfigMap, error) {
+	m = m.DeepCopy()
+	m.Data = map[string]string{"objects": strings.Join(entries, "\n")}
+	written, err := a.client.CoreV1().ConfigMaps(m.Namespace).Update(ctx, m, metav1.UpdateOptions{FieldManager: fieldManager})
+	if isGone(err, "configmaps") {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("recording %s's objects: %w", m.Labels[appLabel], err)
+	}
+	return written, nil
+}
+
 func (b *Backend) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -306,8 +345,6 @@ func (b *Backend) Deploy(ctx context.Context, app model.App, tell func(orchestra
 	return causeIfEnded(ctx, b.deploy(ctx, app, tell))
 }
 
-// causeIfEnded is err, or ctx's cause if err is the error of a call
-// that failed once ctx had ended other than by its deadline.
 func causeIfEnded(ctx context.Context, err error) error {
 	if err != nil && ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return context.Cause(ctx)
@@ -349,10 +386,10 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 	}
 	var before chartState
 	if app.Chart != "" {
-		if err := a.waitUninstalled(ctx, app.Name); err != nil {
+		if err := a.waitUninstalled(ctx, app.Ref()); err != nil {
 			return err
 		}
-		if before, err = a.chartState(ctx, app.Name); err != nil {
+		if before, err = a.chartState(ctx, app.Ref()); err != nil {
 			return fmt.Errorf("reading %s's chart: %w", app.Name, err)
 		}
 	}
@@ -363,7 +400,7 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	ready := items{tell: tell, step: orchestrator.WaitingForReady}
 	if app.Chart != "" {
-		err = a.waitChart(ctx, app.Name, before, &ready)
+		err = a.waitChart(ctx, app.Ref(), before, &ready)
 	}
 	if err == nil {
 		err = a.waitRollout(ctx, app, &ready)
@@ -394,21 +431,16 @@ func parse(manifests string) ([]*unstructured.Unstructured, error) {
 	}
 }
 
-// kindAndName is o's kind in lower case and its name, as deployment/web.
 func kindAndName(o *unstructured.Unstructured) string {
 	return strings.ToLower(o.GetKind()) + "/" + o.GetName()
 }
 
-// recorded is o's entry in the record: its kind, its API group if it
-// has one, and its name, as Deployment.apps/web.
 func recorded(o *unstructured.Unstructured) string {
 	return o.GroupVersionKind().GroupKind().String() + "/" + o.GetName()
 }
 
-// apply applies app's objects: cluster, each as it is, then own in the
-// app's namespace, and deletes what the app no longer has.
 func (a *api) apply(ctx context.Context, app model.App, cluster, own []*unstructured.Unstructured) error {
-	ns := namespaceOf(app.Name)
+	ns := namespace(app)
 	var planned []string
 	for _, o := range own {
 		mapping, err := a.mapping(o.GroupVersionKind().GroupKind(), o.GroupVersionKind().Version)
@@ -421,56 +453,239 @@ func (a *api) apply(ctx context.Context, app model.App, cluster, own []*unstruct
 		o.SetNamespace(ns)
 		planned = append(planned, recorded(o))
 	}
-	existing, err := a.client.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("reading %s's namespace: %w", app.Name, err)
-	}
-	if err == nil && existing.Labels[appLabel] != app.Name {
-		return fmt.Errorf("the cluster has a namespace %s that isn't an app's; name the app otherwise", ns)
-	}
-	if err == nil && existing.DeletionTimestamp != nil {
-		return fmt.Errorf("%s is being removed; remove it again, then deploy it", app.Name)
+	theirs := func(live *unstructured.Unstructured) error {
+		switch l := live.GetLabels(); {
+		case live.GetKind() != "Namespace" && !labels.SelectorFromSet(chartLabels(app.Ref())).Matches(labels.Set(l)):
+			return fmt.Errorf("the cluster has a chart %s that isn't the one of %s; name the project, the environment or the app otherwise", live.GetName(), app.Ref())
+		case live.GetKind() != "Namespace":
+		case !maps.Equal(namespaceLabels(l[projectLabel], l[environmentLabel]), namespaceLabels(app.Project, app.Environment)):
+			return fmt.Errorf("the cluster has a namespace %s that isn't the one of %s's environment %s; name the project or the environment otherwise", ns, app.Project, app.Environment)
+		case live.GetDeletionTimestamp() != nil:
+			return fmt.Errorf("the namespace %s is being removed; deploy %s once it is gone", ns, app.Name)
+		}
+		return nil
 	}
 	for _, o := range cluster {
-		if err := a.applyObject(ctx, o); err != nil {
-			return fmt.Errorf("applying %s's objects: %w", app.Name, err)
+		live, err := a.live(ctx, o)
+		if err == nil && live != nil {
+			err = theirs(live)
+		}
+		if err != nil {
+			return err
 		}
 	}
-	if app.Chart == "" {
-		if err := a.deleteCharts(ctx, app.Name, func() {}); err != nil {
-			return fmt.Errorf("removing %s's chart: %w", app.Name, err)
+	for _, entry := range append([]string{"ConfigMap/" + recordOf(app.Name)}, planned...) {
+		owner, release, uid, err := a.owner(ctx, app.Ref(), entry)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", entry, err)
+		}
+		if uid != "" && owner != app.Name && owner+release != "" {
+			return taken(app.Ref(), entry, owner, release)
 		}
 	}
-	before, err := a.record(ctx, app.Name)
+	before, made, shared, err := a.left(ctx, app.Ref())
 	if err != nil {
 		return err
 	}
-	all := slices.Clone(before)
-	for _, p := range planned {
-		if !has(all, p) {
-			all = append(all, p)
+	for _, entry := range before {
+		if has(made, entry) {
+			continue
+		}
+		leaving, err := a.recordedLeaving(ctx, ns, entry)
+		if err != nil {
+			return fmt.Errorf("reading %s's %s: %w", app.Name, entry, err)
+		}
+		if leaving {
+			return fmt.Errorf("%s is being removed; remove it again, then deploy it", app.Name)
 		}
 	}
-	if err := a.writeRecord(ctx, app.Name, all); err != nil {
+	for _, o := range cluster {
+		if o.GetKind() != "Namespace" {
+			continue
+		}
+		if err := a.put(ctx, o, theirs); err != nil {
+			return err
+		}
+	}
+	if app.Chart == "" {
+		if err := a.deleteCharts(ctx, app.Ref(), func() {}); err != nil {
+			return fmt.Errorf("removing %s's chart: %w", app.Name, err)
+		}
+	}
+	before = union(before, made)
+	if err := a.writeRecord(ctx, app.Ref(), union(before, planned)); err != nil {
 		return err
 	}
+	for _, o := range cluster {
+		if o.GetKind() == "Namespace" {
+			continue
+		}
+		if err := a.put(ctx, o, theirs); err != nil {
+			return err
+		}
+	}
 	for _, o := range own {
-		if err := a.applyObject(ctx, o); err != nil {
+		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
 			return fmt.Errorf("applying %s's objects: %w", app.Name, err)
 		}
 	}
 	for _, entry := range before {
-		if has(planned, entry) || strings.HasPrefix(entry, claimKind+"/") {
+		if has(planned, entry) {
 			continue
 		}
-		if err := a.deleteRecorded(ctx, ns, entry); err != nil {
+		owner, release, uid, err := a.owner(ctx, app.Ref(), entry)
+		if err != nil {
+			return fmt.Errorf("reading %s's %s, which it no longer has: %w", app.Name, entry, err)
+		}
+		kept := has(made, entry) || has(shared, entry) || owner == app.Name && strings.HasPrefix(entry, claimKind+"/")
+		if uid != "" && (owner+release == "" || kept) {
+			planned = append(planned, entry)
+		}
+		if uid == "" || owner != app.Name || kept {
+			continue
+		}
+		if err := a.deleteRecorded(ctx, ns, entry, uid, metav1.DeleteOptions{}); err != nil {
 			return fmt.Errorf("deleting %s's %s, which it no longer has: %w", app.Name, entry, err)
 		}
 	}
-	return a.writeRecord(ctx, app.Name, planned)
+	return a.writeRecord(ctx, app.Ref(), planned)
 }
 
-// has reports whether entries hold entry, its kind in whatever case.
+func taken(app model.AppRef, entry, owner, release string) error {
+	whose := owner + "'s"
+	if owner == "" {
+		whose = "of the Helm release " + release
+	}
+	kind, name, _ := strings.Cut(entry, "/")
+	kind, _, _ = strings.Cut(kind, ".")
+	return fmt.Errorf("%s/%s is %s; name %s's otherwise", strings.ToLower(kind), name, whose, app.Name)
+}
+
+func (a *api) live(ctx context.Context, o *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	r, err := a.resource(o)
+	if err != nil {
+		return nil, err
+	}
+	live, err := r.Get(ctx, o.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", kindAndName(o), err)
+	}
+	return live, nil
+}
+
+func (a *api) resource(o *unstructured.Unstructured) (dynamic.ResourceInterface, error) {
+	gvk := o.GroupVersionKind()
+	mapping, err := a.mapping(gvk.GroupKind(), gvk.Version)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", kindAndName(o), err)
+	}
+	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
+		return a.dynamic.Resource(mapping.Resource).Namespace(o.GetNamespace()), nil
+	}
+	return a.dynamic.Resource(mapping.Resource), nil
+}
+
+func (a *api) put(ctx context.Context, o *unstructured.Unstructured, theirs func(live *unstructured.Unstructured) error) error {
+	r, err := a.resource(o)
+	if err != nil {
+		return err
+	}
+	for range 3 {
+		live, err := a.live(ctx, o)
+		if err != nil {
+			return err
+		}
+		if live != nil {
+			if err := theirs(live); err != nil {
+				return err
+			}
+		} else {
+			made := o.DeepCopy()
+			made.SetUID("")
+			live, err = r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager})
+			if apierrors.IsAlreadyExists(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", kindAndName(o), err)
+			}
+		}
+		o.SetUID(live.GetUID())
+		applied, err := r.Apply(ctx, o.GetName(), o, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+		if err != nil {
+			return fmt.Errorf("%s: %w", kindAndName(o), err)
+		}
+		return a.asApplied(ctx, r, applied)
+	}
+	return fmt.Errorf("%s: another keeps making it", kindAndName(o))
+}
+
+func (a *api) asApplied(ctx context.Context, r dynamic.ResourceInterface, o *unstructured.Unstructured) error {
+	made := o.GetUID()
+	for range 5 {
+		var patch []map[string]any
+		managed := o.GetManagedFields()
+		for n := len(managed) - 1; n >= 0; n-- {
+			if m := managed[n]; m.Manager == fieldManager && m.Operation == metav1.ManagedFieldsOperationUpdate && m.Subresource == "" {
+				at := fmt.Sprint("/metadata/managedFields/", n)
+				patch = append(patch,
+					map[string]any{"op": "test", "path": at + "/manager", "value": fieldManager},
+					map[string]any{"op": "test", "path": at + "/operation", "value": metav1.ManagedFieldsOperationUpdate},
+					map[string]any{"op": "remove", "path": at})
+			}
+		}
+		if patch == nil {
+			return nil
+		}
+		body, err := json.Marshal(patch)
+		if err != nil {
+			return err
+		}
+		if _, err = r.Patch(ctx, o.GetName(), types.JSONPatchType, body, metav1.PatchOptions{}); err == nil {
+			return nil
+		}
+		if !apierrors.IsConflict(err) && !apierrors.IsInvalid(err) {
+			return fmt.Errorf("%s: %w", kindAndName(o), err)
+		}
+		now, err := r.Get(ctx, o.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("%s: %w", kindAndName(o), err)
+		}
+		if now.GetUID() != made {
+			return fmt.Errorf("%s: another has made it anew", kindAndName(o))
+		}
+		o = now
+	}
+	return fmt.Errorf("%s: it changes too fast to be taken as applied", kindAndName(o))
+}
+
+func (a *api) putOwn(ctx context.Context, app model.AppRef, o *unstructured.Unstructured) error {
+	return a.put(ctx, o, func(live *unstructured.Unstructured) error {
+		whose := a.lineage(ctx, namespaceOf(app.Project, app.Environment))
+		owner, release := whose.of(live)
+		if whose.err != nil {
+			return fmt.Errorf("reading %s: %w", kindAndName(o), whose.err)
+		}
+		if owner != app.Name && owner+release != "" {
+			return taken(app, recorded(o), owner, release)
+		}
+		return nil
+	})
+}
+
+func union(entries, more []string) []string {
+	all := slices.Clone(entries)
+	for _, entry := range more {
+		if !has(all, entry) {
+			all = append(all, entry)
+		}
+	}
+	return all
+}
+
 func has(entries []string, entry string) bool {
 	kind, name, _ := strings.Cut(entry, "/")
 	return slices.ContainsFunc(entries, func(e string) bool {
@@ -479,65 +694,44 @@ func has(entries []string, entry string) bool {
 	})
 }
 
-// applyObject applies o, server side, taking over the fields another
-// manager set.
-func (a *api) applyObject(ctx context.Context, o *unstructured.Unstructured) error {
-	gvk := o.GroupVersionKind()
-	mapping, err := a.mapping(gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		return fmt.Errorf("%s: %w", kindAndName(o), err)
-	}
-	var r dynamic.ResourceInterface = a.dynamic.Resource(mapping.Resource)
-	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		r = a.dynamic.Resource(mapping.Resource).Namespace(o.GetNamespace())
-	}
-	if _, err := r.Apply(ctx, o.GetName(), o, metav1.ApplyOptions{FieldManager: fieldManager, Force: true}); err != nil {
-		return fmt.Errorf("%s: %w", kindAndName(o), err)
-	}
-	return nil
-}
-
-// waitUninstalled waits until no HelmChart of the app called app is
-// being deleted, for rolloutTimeout or until ctx's deadline.
-func (a *api) waitUninstalled(ctx context.Context, app string) error {
+func (a *api) waitUninstalled(ctx context.Context, app model.AppRef) error {
 	charts := a.dynamic.Resource(helmCharts).Namespace(chartNamespace)
 	err := poll(ctx, rolloutTimeout, time.Second, func(ctx context.Context) (bool, error) {
-		list, err := charts.List(ctx, metav1.ListOptions{LabelSelector: appLabel + "=" + app})
+		list, err := charts.List(ctx, metav1.ListOptions{LabelSelector: chartSelector(app)})
 		if err != nil {
 			return false, err
 		}
 		return !slices.ContainsFunc(list.Items, func(c unstructured.Unstructured) bool { return c.GetDeletionTimestamp() != nil }), nil
 	})
 	if errors.Is(err, errNotInTime) {
-		return fmt.Errorf("%s's chart of before is still being uninstalled", app)
+		return fmt.Errorf("%s's chart of before is still being uninstalled", app.Name)
 	}
 	if err != nil {
-		return fmt.Errorf("reading %s's chart: %w", app, err)
+		return fmt.Errorf("reading %s's chart: %w", app.Name, err)
 	}
 	return nil
 }
 
-// deleteCharts deletes the HelmCharts of the app called app, and
-// returns once they are gone. It calls uninstalling once it has deleted
-// one.
-func (a *api) deleteCharts(ctx context.Context, app string, uninstalling func()) error {
+func (a *api) deleteCharts(ctx context.Context, app model.AppRef, uninstalling func()) error {
 	charts := a.dynamic.Resource(helmCharts).Namespace(chartNamespace)
-	selector := metav1.ListOptions{LabelSelector: appLabel + "=" + app}
-	deleted := false
+	selector := metav1.ListOptions{LabelSelector: chartSelector(app)}
+	var deleted map[types.UID]bool
 	err := poll(ctx, rolloutTimeout, time.Second, func(ctx context.Context) (bool, error) {
 		left, err := charts.List(ctx, selector)
 		if err != nil || len(left.Items) == 0 {
 			return err == nil, err
 		}
-		if deleted {
-			return false, nil
+		if deleted != nil {
+			return !slices.ContainsFunc(left.Items, func(c unstructured.Unstructured) bool { return deleted[c.GetUID()] }), nil
 		}
+		deleted = map[types.UID]bool{}
 		for _, c := range left.Items {
-			if err := charts.Delete(ctx, c.GetName(), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			err := charts.Delete(ctx, c.GetName(), metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(c.GetUID()))})
+			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 				return false, err
 			}
+			deleted[c.GetUID()] = true
 		}
-		deleted = true
 		uninstalling()
 		return false, nil
 	})
@@ -547,18 +741,21 @@ func (a *api) deleteCharts(ctx context.Context, app string, uninstalling func())
 	return err
 }
 
-// record is the objects the last deploy of the app called app applied
-// in its namespace, as recorded entries, one a line. It leaves out an
-// entry without a name, and one of a kind that isn't kept in a
-// namespace.
-func (a *api) record(ctx context.Context, app string) ([]string, error) {
-	m, err := a.client.CoreV1().ConfigMaps(namespaceOf(app)).Get(ctx, recordName, metav1.GetOptions{})
+func (a *api) record(ctx context.Context, app model.AppRef) ([]string, error) {
+	m, err := a.client.CoreV1().ConfigMaps(namespaceOf(app.Project, app.Environment)).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app, err)
+		return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
 	}
+	if m.Labels[appLabel] != app.Name {
+		return nil, nil
+	}
+	return a.entries(app, m)
+}
+
+func (a *api) entries(app model.AppRef, m *corev1.ConfigMap) ([]string, error) {
 	var entries []string
 	for _, entry := range strings.Split(m.Data["objects"], "\n") {
 		kind, name, _ := strings.Cut(entry, "/")
@@ -570,30 +767,27 @@ func (a *api) record(ctx context.Context, app string) ([]string, error) {
 			continue
 		}
 		if err != nil && !meta.IsNoMatchError(err) {
-			return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app, err)
+			return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
 		}
 		entries = append(entries, entry)
 	}
 	return entries, nil
 }
 
-func (a *api) writeRecord(ctx context.Context, app string, entries []string) error {
+func (a *api) writeRecord(ctx context.Context, app model.AppRef, entries []string) error {
 	m := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
-		"metadata":   map[string]any{"name": recordName, "namespace": namespaceOf(app), "labels": map[string]any{appLabel: app}},
+		"metadata":   map[string]any{"name": recordOf(app.Name), "namespace": namespaceOf(app.Project, app.Environment), "labels": map[string]any{appLabel: app.Name}},
 		"data":       map[string]any{"objects": strings.Join(entries, "\n")},
 	}}
-	if err := a.applyObject(ctx, m); err != nil {
-		return fmt.Errorf("recording %s's objects: %w", app, err)
+	if err := a.putOwn(ctx, app, m); err != nil {
+		return fmt.Errorf("recording %s's objects: %w", app.Name, err)
 	}
 	return nil
 }
 
-// deleteRecorded deletes the object of the record's entry in namespace.
-// An object that isn't there, and a kind the cluster doesn't have, are
-// no error.
-func (a *api) deleteRecorded(ctx context.Context, namespace, entry string) error {
+func (a *api) deleteRecorded(ctx context.Context, namespace, entry string, uid types.UID, o metav1.DeleteOptions) error {
 	kind, name, _ := strings.Cut(entry, "/")
 	mapping, err := a.mapping(schema.ParseGroupKind(kind))
 	if meta.IsNoMatchError(err) {
@@ -602,19 +796,69 @@ func (a *api) deleteRecorded(ctx context.Context, namespace, entry string) error
 	if err != nil {
 		return err
 	}
-	err = a.dynamic.Resource(mapping.Resource).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
-	if apierrors.IsNotFound(err) {
+	o.Preconditions = metav1.NewUIDPreconditions(string(uid))
+	err = a.dynamic.Resource(mapping.Resource).Namespace(namespace).Delete(ctx, name, o)
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 		return nil
 	}
 	return err
 }
 
-// waitRollout waits until every Deployment, StatefulSet and DaemonSet
-// of app's namespace runs as it was last applied, telling each as a
-// item of t at every poll. When the time is up, its error names one
-// that doesn't, and lists the namespace's pods and last events.
+func (a *api) owner(ctx context.Context, app model.AppRef, entry string) (name, release string, uid types.UID, err error) {
+	kind, object, _ := strings.Cut(entry, "/")
+	mapping, err := a.mapping(schema.ParseGroupKind(kind))
+	if meta.IsNoMatchError(err) {
+		return "", "", "", nil
+	}
+	if err != nil {
+		return "", "", "", err
+	}
+	ns := namespaceOf(app.Project, app.Environment)
+	o, err := a.dynamic.Resource(mapping.Resource).Namespace(ns).Get(ctx, object, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", "", "", nil
+	}
+	if err != nil {
+		return "", "", "", err
+	}
+	whose := a.lineage(ctx, ns)
+	name, release = whose.of(o)
+	return name, release, o.GetUID(), whose.err
+}
+
+func (a *api) recordedLeaving(ctx context.Context, namespace, entry string) (bool, error) {
+	kind, name, _ := strings.Cut(entry, "/")
+	mapping, err := a.mapping(schema.ParseGroupKind(kind))
+	if meta.IsNoMatchError(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	o, err := a.dynamic.Resource(mapping.Resource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil && o.GetDeletionTimestamp() != nil, err
+}
+
+func (a *api) recordedGone(ctx context.Context, namespace, entry string, uid types.UID) (bool, error) {
+	kind, name, _ := strings.Cut(entry, "/")
+	mapping, err := a.mapping(schema.ParseGroupKind(kind))
+	if meta.IsNoMatchError(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	o, err := a.dynamic.Resource(mapping.Resource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return err == nil && o.GetUID() != uid, err
+}
+
 func (a *api) waitRollout(ctx context.Context, app model.App, t *items) error {
-	namespace := namespaceOf(app.Name)
 	waiting := "its workloads weren't read in time"
 	err := poll(ctx, rolloutTimeout, time.Second, func(ctx context.Context) (bool, error) {
 		w, err := a.rollingOut(ctx, app, t)
@@ -625,44 +869,37 @@ func (a *api) waitRollout(ctx context.Context, app model.App, t *items) error {
 		return w == "", nil
 	})
 	if errors.Is(err, errNotInTime) {
-		return fmt.Errorf("%s\n%s", waiting, a.diagnostics(ctx, namespace))
+		return fmt.Errorf("%s\n%s", waiting, a.appDiagnostics(ctx, app.Ref()))
 	}
 	return err
 }
 
 const deploymentKind = "deployment"
 
-// running is the state of an item ready of whose want replicas run.
+func containerOf(name string, labels map[string]string) string {
+	container := labels[containerLabel]
+	if container == "" || objectOf(labels[appLabel], container) != name {
+		return ""
+	}
+	return container
+}
+
 func running(ready, want int32) string {
 	return fmt.Sprintf("%d of %d running", ready, want)
 }
 
-// workload is a Deployment, StatefulSet or DaemonSet of an app, as a
-// poll of its rollout reads it.
 type workload struct {
 	kind, name string
-	// container says that a Deployment's pods carry containerLabel
-	// with its name.
-	container bool
-	// waiting and err are what the function of its kind says of its
-	// rollout.
-	waiting string
-	err     error
-	// want is how many replicas it is to have, and unseen says that
-	// the cluster hasn't counted them yet.
-	want   int32
-	unseen bool
-	// replicas reads, of the namespace's pods, those of the workload;
-	// one of a Deployment reads them by the namespace's ReplicaSets.
-	replicas func(pods []corev1.Pod, sets []appsv1.ReplicaSet) replicas
+	container  string
+	waiting    string
+	err        error
+	want       int32
+	unseen     bool
+	replicas   func(pods []corev1.Pod, sets []appsv1.ReplicaSet) replicas
 }
 
-// rollingOut names the first Deployment, StatefulSet or DaemonSet of
-// app's namespace that doesn't yet run as it was last applied, with how
-// far it is, or is empty. It tells them as items of t, as
-// rolloutItems has them, unless those can't be read.
 func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, error) {
-	namespace := namespaceOf(app.Name)
+	namespace := namespace(app)
 	deployments, err := a.client.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "", err
@@ -675,9 +912,13 @@ func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, 
 	if err != nil {
 		return "", err
 	}
+	whose := a.lineage(ctx, namespace)
 	var all []workload
 	for _, d := range deployments.Items {
-		w := workload{kind: deploymentKind, name: d.Name, container: d.Spec.Template.Labels[containerLabel] == d.Name, want: 1, replicas: func(pods []corev1.Pod, sets []appsv1.ReplicaSet) replicas {
+		if !whose.is(app.Ref(), &d) {
+			continue
+		}
+		w := workload{kind: deploymentKind, name: d.Name, container: containerOf(d.Name, d.Spec.Template.Labels), want: 1, replicas: func(pods []corev1.Pod, sets []appsv1.ReplicaSet) replicas {
 			return deploymentReplicas(d, sets, pods)
 		}}
 		if d.Spec.Replicas != nil {
@@ -687,6 +928,9 @@ func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, 
 		all = append(all, w)
 	}
 	for _, s := range sets.Items {
+		if !whose.is(app.Ref(), &s) {
+			continue
+		}
 		w := workload{kind: "statefulset", name: s.Name, want: 1, replicas: func(pods []corev1.Pod, _ []appsv1.ReplicaSet) replicas {
 			return setReplicas(s.UID, s.Status.ReadyReplicas, pods)
 		}}
@@ -697,11 +941,17 @@ func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, 
 		all = append(all, w)
 	}
 	for _, d := range daemons.Items {
+		if !whose.is(app.Ref(), &d) {
+			continue
+		}
 		w := workload{kind: "daemonset", name: d.Name, unseen: d.Status.ObservedGeneration == 0, want: d.Status.DesiredNumberScheduled, replicas: func(pods []corev1.Pod, _ []appsv1.ReplicaSet) replicas {
 			return daemonSetReplicas(d, pods)
 		}}
 		w.waiting, w.err = daemonSetRollingOut(d)
 		all = append(all, w)
+	}
+	if whose.err != nil {
+		return "", whose.err
 	}
 	if now, err := a.rolloutItems(ctx, app, all); err == nil {
 		t.are(now...)
@@ -709,7 +959,7 @@ func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, 
 
 	for _, w := range all {
 		if w.err != nil && w.kind == deploymentKind {
-			return "", fmt.Errorf("%w\n%s", w.err, a.diagnostics(ctx, namespace))
+			return "", fmt.Errorf("%w\n%s", w.err, a.appDiagnostics(ctx, app.Ref()))
 		}
 		if w.err != nil || w.waiting != "" {
 			return w.waiting, w.err
@@ -718,12 +968,8 @@ func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, 
 	return "", nil
 }
 
-// rolloutItems are the workloads all of app's namespace as items: one
-// that runs as done, and any other with the state of its replicas,
-// read from the namespace's pods, its ReplicaSets and the pods' events,
-// but for a DaemonSet whose replicas the cluster hasn't counted yet.
 func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) ([]item, error) {
-	namespace := namespaceOf(app.Name)
+	namespace := namespace(app)
 	unsettled := func(w workload) bool { return w.waiting != "" || w.err != nil }
 	var pods []corev1.Pod
 	if slices.ContainsFunc(all, unsettled) {
@@ -764,8 +1010,8 @@ func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) (
 			continue
 		}
 		n := item{name: w.kind + "/" + w.name}
-		if w.container {
-			n.name = w.name
+		if w.container != "" {
+			n.name = w.container
 		}
 		if unsettled(w) {
 			n.state = read[i].state(w.want, pulling)
@@ -777,20 +1023,12 @@ func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) (
 	return now, nil
 }
 
-// replicas is what a poll reads of a workload's replicas.
 type replicas struct {
-	// ready is how many run: of a Deployment, as it was last applied.
-	ready int
-	// behind are those as it was last applied that don't run yet.
+	ready  int
 	behind []corev1.Pod
-	// before is how many are being deleted: of a Deployment, those of
-	// an earlier state of it.
 	before int
 }
 
-// read adds the pod p of the workload: applied says it is as the
-// workload was last applied. One of before counts while it is being
-// deleted, and a pod that has ended counts as nothing.
 func (r *replicas) read(p corev1.Pod, applied bool) {
 	switch {
 	case p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed:
@@ -804,22 +1042,16 @@ func (r *replicas) read(p corev1.Pod, applied bool) {
 	}
 }
 
-// isReady reports whether the pod p is ready and isn't being deleted.
 func isReady(p corev1.Pod) bool {
 	return p.DeletionTimestamp == nil && slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
 		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
 	})
 }
 
-// controlledBy reports whether the object with the owners is controlled
-// by the one with the UID.
 func controlledBy(owners []metav1.OwnerReference, uid types.UID) bool {
 	return slices.ContainsFunc(owners, func(o metav1.OwnerReference) bool { return o.Controller != nil && *o.Controller && o.UID == uid })
 }
 
-// deploymentReplicas are the replicas of d among pods: those of its
-// ReplicaSets among sets, as applied if their ReplicaSet has d's pod
-// template. Of a Deployment whose change isn't seen yet it reads none.
 func deploymentReplicas(d appsv1.Deployment, sets []appsv1.ReplicaSet, pods []corev1.Pod) replicas {
 	var r replicas
 	if d.Generation > d.Status.ObservedGeneration {
@@ -841,10 +1073,6 @@ func deploymentReplicas(d appsv1.Deployment, sets []appsv1.ReplicaSet, pods []co
 	return r
 }
 
-// setReplicas are the replicas among pods of the StatefulSet or
-// DaemonSet with the UID, of which ready run: each other that isn't
-// ready is behind, and those being deleted are of before. A pod that
-// has ended counts as nothing.
 func setReplicas(uid types.UID, ready int32, pods []corev1.Pod) replicas {
 	r := replicas{ready: int(ready)}
 	for _, p := range pods {
@@ -859,14 +1087,10 @@ func setReplicas(uid types.UID, ready int32, pods []corev1.Pod) replicas {
 	return r
 }
 
-// daemonSetReplicas are the replicas of d among pods, as setReplicas
-// has them, with as many ready as d says are.
 func daemonSetReplicas(d appsv1.DaemonSet, pods []corev1.Pod) replicas {
 	return setReplicas(d.UID, d.Status.NumberReady, pods)
 }
 
-// state is how far the replicas of a workload that wants want of them
-// are: how many run, and why not more, as why says.
 func (r replicas) state(want int32, pulling map[types.UID]bool) string {
 	state := running(min(int32(r.ready), want), want)
 	if why := r.why(want, pulling); why != "" {
@@ -875,9 +1099,6 @@ func (r replicas) state(want int32, pulling map[types.UID]bool) string {
 	return state
 }
 
-// why is why not all of the want replicas of a workload run: the reason
-// of the replica furthest behind, or that those of before are stopping,
-// or that the replicas are starting. pulling has the pods that pull.
 func (r replicas) why(want int32, pulling map[types.UID]bool) string {
 	why := ""
 	switch {
@@ -896,7 +1117,6 @@ func (r replicas) why(want int32, pulling map[types.UID]bool) string {
 	return why
 }
 
-// The reasons a replica doesn't run, the furthest behind first.
 const (
 	cantPull = iota
 	exited
@@ -915,12 +1135,6 @@ var reasons = [...]string{
 	unhealthy:       "waiting for its health check",
 }
 
-// reason is why the replica p doesn't run, as one of reasons and its
-// text: what its first init container that isn't through says, or else
-// the furthest behind of its containers that aren't ready. An init
-// container is through once it ended with 0. One that keeps running is
-// through once it started, and is one of the containers from then on.
-// pulls says the cluster pulls an image for p.
 func reason(p corev1.Pod, pulls bool) (int, string) {
 	var containers []corev1.ContainerStatus
 	for _, s := range p.Status.InitContainerStatuses {
@@ -950,8 +1164,6 @@ func reason(p corev1.Pod, pulls bool) (int, string) {
 	return furthest, why
 }
 
-// containerReason is why the container with the status s doesn't run
-// or isn't through. init says it is an init container.
 func containerReason(s corev1.ContainerStatus, init, pulls bool) (int, string) {
 	ended := cmp.Or(s.State.Terminated, s.LastTerminationState.Terminated)
 	switch {
@@ -973,20 +1185,14 @@ func containerReason(s corev1.ContainerStatus, init, pulls bool) (int, string) {
 	return starting, reasons[starting]
 }
 
-// pullFailures are the reasons a container waits for with an image that
-// isn't pulled.
 var pullFailures = []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName"}
 
-// isCreating reports whether a container of the pod p waits, and not
-// for an image that can't be pulled.
 func isCreating(p corev1.Pod) bool {
 	return slices.ContainsFunc(slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses), func(s corev1.ContainerStatus) bool {
 		return s.State.Waiting != nil && !slices.Contains(pullFailures, s.State.Waiting.Reason)
 	})
 }
 
-// pulling are the pods of namespace whose last event of a pull says
-// that it started and not that it ended.
 func (a *api) pulling(ctx context.Context, namespace string) (map[types.UID]bool, error) {
 	events, err := a.client.CoreV1().Events(namespace).List(ctx, metav1.ListOptions{FieldSelector: "involvedObject.kind=Pod"})
 	if err != nil {
@@ -1002,11 +1208,6 @@ func (a *api) pulling(ctx context.Context, namespace string) (map[types.UID]bool
 	return pulling, nil
 }
 
-// deploymentRollingOut says how far d is from running as it was last
-// applied, or nothing once it does, by the conditions of kubectl
-// rollout status: its change seen, every replica it wants updated, no
-// replica of before left, and every updated one available. It fails
-// for one past its progress deadline.
 func deploymentRollingOut(d appsv1.Deployment) (string, error) {
 	s := d.Status
 	if d.Generation > s.ObservedGeneration {
@@ -1030,11 +1231,6 @@ func deploymentRollingOut(d appsv1.Deployment) (string, error) {
 	return "", nil
 }
 
-// statefulSetRollingOut says how far s is from running as it was last
-// applied, or nothing once it does, by the conditions of kubectl
-// rollout status: its change seen, every replica it wants ready, and
-// every replica updated, or those from its partition on. It fails for
-// one whose update strategy isn't RollingUpdate.
 func statefulSetRollingOut(s appsv1.StatefulSet) (string, error) {
 	if s.Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
 		return "", fmt.Errorf("statefulset %s: a rollout is waited for only with the update strategy RollingUpdate", s.Name)
@@ -1062,11 +1258,6 @@ func statefulSetRollingOut(s appsv1.StatefulSet) (string, error) {
 	return "", nil
 }
 
-// daemonSetRollingOut says how far d is from running as it was last
-// applied, or nothing once it does, by the conditions of kubectl
-// rollout status: its change seen, and a replica updated and available
-// on every node it is to run on. It fails for one whose update
-// strategy isn't RollingUpdate.
 func daemonSetRollingOut(d appsv1.DaemonSet) (string, error) {
 	if d.Spec.UpdateStrategy.Type != appsv1.RollingUpdateDaemonSetStrategyType {
 		return "", fmt.Errorf("daemonset %s: a rollout is waited for only with the update strategy RollingUpdate", d.Name)
@@ -1081,22 +1272,45 @@ func daemonSetRollingOut(d appsv1.DaemonSet) (string, error) {
 	return "", nil
 }
 
-// diagnostics are namespace's pods, each with its node and its phase or
-// what its containers wait for, and its last 15 events, all as plain
-// has it. It reads them though ctx has ended.
 func (a *api) diagnostics(ctx context.Context, namespace string) string {
-	return plain(a.podsAndEvents(ctx, namespace))
+	return plain(a.podsAndEvents(ctx, namespace, nil))
 }
 
-func (a *api) podsAndEvents(ctx context.Context, namespace string) string {
+func (a *api) appDiagnostics(ctx context.Context, app model.AppRef) string {
+	return plain(a.podsAndEvents(ctx, namespaceOf(app.Project, app.Environment), &app))
+}
+
+func (a *api) podsAndEvents(ctx context.Context, namespace string, app *model.AppRef) string {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	var b strings.Builder
+	var controllers controllers
+	if app != nil {
+		bounded, cancel := context.WithTimeout(ctx, stoppingRead)
+		controllers, _ = a.controllers(bounded, namespace)
+		cancel()
+	}
 	pods, err := a.client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "its pods can't be listed: " + err.Error()
 	}
+	var record []string
+	mine := func(metav1.Object) bool { return true }
+	if app != nil {
+		bounded, cancel := context.WithTimeout(ctx, stoppingRead)
+		defer cancel()
+		record, _ = a.record(bounded, *app)
+		whose := a.lineage(bounded, namespace)
+		mine = func(o metav1.Object) bool { return whose.is(*app, controllers.top(o)) }
+	}
+	others := map[types.UID]bool{}
+	for uid, c := range controllers {
+		others[uid] = !mine(c)
+	}
 	for _, p := range pods.Items {
+		if others[p.UID] = !mine(&p); others[p.UID] {
+			continue
+		}
 		state := string(p.Status.Phase)
 		for _, s := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
 			if s.State.Waiting != nil && s.State.Waiting.Reason != "" {
@@ -1110,14 +1324,36 @@ func (a *api) podsAndEvents(ctx context.Context, namespace string) string {
 		return b.String() + "its events can't be listed: " + err.Error()
 	}
 	slices.SortStableFunc(events.Items, func(x, y corev1.Event) int { return eventTime(x).Compare(eventTime(y)) })
+	if app != nil {
+		events.Items = slices.DeleteFunc(events.Items, func(e corev1.Event) bool {
+			o := e.InvolvedObject
+			if other, known := others[o.UID]; known {
+				return other
+			}
+			group, _ := schema.ParseGroupVersion(o.APIVersion)
+			if has(record, schema.GroupKind{Group: group.Group, Kind: o.Kind}.String()+"/"+o.Name) {
+				return false
+			}
+			of, _, _ := cutLast(o.Name, "-")
+			return o.Kind != "Pod" || !slices.ContainsFunc(slices.Collect(maps.Values(controllers)), func(c metav1.Object) bool {
+				return c.GetName() == of && !others[c.GetUID()]
+			})
+		})
+	}
 	for _, e := range events.Items[max(0, len(events.Items)-15):] {
 		fmt.Fprintf(&b, "%s %s/%s: %s\n", e.Type, strings.ToLower(e.InvolvedObject.Kind), e.InvolvedObject.Name, e.Message)
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// eventTime is when e last happened: the latest of its last timestamp,
-// its event time and, of one of a series, the series' last.
+func cutLast(s, sep string) (before, after string, found bool) {
+	i := strings.LastIndex(s, sep)
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], s[i+len(sep):], true
+}
+
 func eventTime(e corev1.Event) time.Time {
 	latest := e.LastTimestamp.Time
 	if e.EventTime.After(latest) {
@@ -1129,15 +1365,12 @@ func eventTime(e corev1.Event) time.Time {
 	return latest
 }
 
-// chartState is what a deploy reads of an app's chart before applying
-// it: its HelmChart's generation and its install job's UID, each zero
-// if there is none.
 type chartState struct {
 	generation int64
 	job        string
 }
 
-func (a *api) chartState(ctx context.Context, app string) (chartState, error) {
+func (a *api) chartState(ctx context.Context, app model.AppRef) (chartState, error) {
 	var s chartState
 	c, err := a.dynamic.Resource(helmCharts).Namespace(chartNamespace).Get(ctx, chartName(app), metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -1156,13 +1389,7 @@ func (a *api) chartState(ctx context.Context, app string) (chartState, error) {
 	return s, nil
 }
 
-// waitChart waits until the Helm controller has installed the HelmChart
-// of the app called app as it is now: until its install job, the one of
-// before if the HelmChart's generation is unchanged, or else a new one,
-// has succeeded. chartFailures failed pods of that job fail it, with
-// the job's last log lines. It tells the item chart of t at every
-// poll.
-func (a *api) waitChart(ctx context.Context, app string, before chartState, t *items) error {
+func (a *api) waitChart(ctx context.Context, app model.AppRef, before chartState, t *items) error {
 	now, err := a.chartState(ctx, app)
 	if err != nil {
 		return err
@@ -1203,9 +1430,6 @@ func (a *api) waitChart(ctx context.Context, app string, before chartState, t *i
 	return err
 }
 
-// jobLog is the last 20 log lines of the newest pod of the job called
-// name in chartNamespace, as plain has them, or why they can't be
-// read.
 func (a *api) jobLog(ctx context.Context, name string) string {
 	pods, err := a.client.CoreV1().Pods(chartNamespace).List(ctx, metav1.ListOptions{LabelSelector: "job-name=" + name})
 	if err != nil {
@@ -1223,34 +1447,19 @@ func (a *api) jobLog(ctx context.Context, name string) string {
 	return plain(strings.TrimSpace(string(log)))
 }
 
-// Certificate waits until the Certificate of each of hosts is issued as
-// it is now, by a Ready condition that isn't of an earlier generation
-// of it, for certificateTimeout for all of them together or until
-// ctx's deadline, and then fails with a NoCertificateError of what
-// cert-manager says of each that isn't. The Certificate of a host is
-// the one named as the Secret that an Ingress of the app's namespace
-// keeps the host's certificate in, once it names the host. Until then
-// the host is told as not requested yet, then as requested, and as
-// waiting for the challenge from the poll that reads a Challenge of
-// the namespace for the host as presented. A read of the Challenges
-// has a second, and one that fails changes nothing. A read of the
-// Ingresses or the Certificates that fails ends the wait, and is why
-// each host that isn't issued has no certificate; with no hosts it is
-// the error.
-func (b *Backend) Certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
+func (b *Backend) Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
 	return causeIfEnded(ctx, b.certificate(ctx, app, hosts, tell))
 }
 
-func (b *Backend) certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
+func (b *Backend) certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
 	}
-	ns, err := a.namespace(ctx, app)
-	if err != nil {
+	if _, _, err := a.find(ctx, app); err != nil {
 		return err
 	}
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificates})
@@ -1260,7 +1469,7 @@ func (b *Backend) certificate(ctx context.Context, app string, hosts []string, t
 		w.why[host] = "it isn't asked for yet"
 	}
 	err = poll(ctx, certificateTimeout, time.Second, func(ctx context.Context) (bool, error) {
-		now, err := a.certificateItems(ctx, ns, hosts, &w)
+		now, err := a.certificateItems(ctx, app, hosts, &w)
 		if err != nil {
 			return false, err
 		}
@@ -1285,30 +1494,31 @@ func (b *Backend) certificate(ctx context.Context, app string, hosts []string, t
 	return &orchestrator.NoCertificateError{Why: w.why}
 }
 
-// certificateWait is what a wait for certificates keeps between its
-// polls.
 type certificateWait struct {
-	// why is why each host still waited for has no certificate.
-	why map[string]string
-	// presented are the hosts a read of the Challenges found one
-	// presented for.
+	why       map[string]string
 	presented map[string]bool
 }
 
-// certificateItems reads how far the certificate of each of hosts that
-// w still waits for is, in the namespace ns, and keeps it in w.
-func (a *api) certificateItems(ctx context.Context, ns string, hosts []string, w *certificateWait) ([]item, error) {
+func (a *api) certificateItems(ctx context.Context, app model.AppRef, hosts []string, w *certificateWait) ([]item, error) {
+	ns := namespaceOf(app.Project, app.Environment)
 	ingresses, err := a.client.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
 	secrets := map[string]string{}
+	whose := a.lineage(ctx, ns)
 	for _, i := range ingresses.Items {
+		if !whose.is(app, &i) {
+			continue
+		}
 		for _, tls := range i.Spec.TLS {
 			for _, host := range tls.Hosts {
 				secrets[host] = tls.SecretName
 			}
 		}
+	}
+	if whose.err != nil {
+		return nil, whose.err
 	}
 	list, err := a.dynamic.Resource(certificates).Namespace(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -1375,46 +1585,72 @@ func (a *api) certificateItems(ctx context.Context, ns string, hosts []string, w
 	return now, nil
 }
 
-// namespace is the namespace of the app called app: the one
-// namespaceOf names, if it carries appLabel with the app's name. It
-// fails with ErrNoApp if the cluster has none such.
-func (a *api) namespace(ctx context.Context, app string) (string, error) {
-	ns, err := a.client.CoreV1().Namespaces().Get(ctx, namespaceOf(app), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) || err == nil && ns.Labels[appLabel] != app {
-		return "", orchestrator.ErrNoApp
+func (a *api) find(ctx context.Context, app model.AppRef) (string, types.UID, error) {
+	name := namespaceOf(app.Project, app.Environment)
+	ns, err := a.client.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || err == nil && !maps.Equal(namespaceLabels(ns.Labels[projectLabel], ns.Labels[environmentLabel]), namespaceLabels(app.Project, app.Environment)) {
+		return "", "", orchestrator.ErrNoApp
 	}
 	if err != nil {
-		return "", fmt.Errorf("looking for %s: %w", app, err)
+		return "", "", fmt.Errorf("looking for %s: %w", app.Name, err)
 	}
-	return ns.Name, nil
+	record, err := a.client.CoreV1().ConfigMaps(name).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || err == nil && record.Labels[appLabel] != app.Name {
+		return "", "", orchestrator.ErrNoApp
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("looking for %s: %w", app.Name, err)
+	}
+	return name, record.UID, nil
 }
 
-// Remove deletes the app's HelmCharts, which uninstalls its chart, and
-// once they are gone its namespace, with everything in it. It returns
-// once the namespace is gone. Each of the two has rolloutTimeout, or
-// until ctx's deadline. If ctx ends otherwise, it fails with ctx's
-// cause. Its items are the chart, as chart, while it is uninstalled,
-// and, once the namespace is being deleted, what stoppingItems makes of
-// its pods at each poll. A read of the pods that fails, or takes longer
-// than stoppingRead, tells those of the read before.
-func (b *Backend) Remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
+func (b *Backend) Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
 	return causeIfEnded(ctx, b.remove(ctx, app, tell))
 }
 
-func (b *Backend) remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
+func (b *Backend) remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
 	}
-	ns, err := a.namespace(ctx, app)
+	ns, record, err := a.find(ctx, app)
 	if err != nil {
 		return err
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Removing})
 	told := items{tell: tell, step: orchestrator.Removing}
+	failed := func(err error) error {
+		told.fail()
+		return fmt.Errorf("removing %s: %w", app.Name, err)
+	}
+	recorded, made, shared, err := a.left(ctx, app)
+	if err != nil {
+		return failed(err)
+	}
+	bounded, cancel := context.WithTimeout(ctx, stoppingRead)
+	leaving, _ := a.podsOf(bounded, app)
+	cancel()
+	all := union(recorded, made)
+	found := len(all) > len(recorded)
+	there := map[string]types.UID{}
+	for _, entry := range slices.Clone(all) {
+		owner, release, uid, err := a.owner(ctx, app, entry)
+		if err != nil {
+			return failed(fmt.Errorf("reading %s: %w", entry, err))
+		}
+		there[entry] = uid
+		if uid == "" || owner != app.Name && owner+release != "" || has(shared, entry) {
+			all = slices.DeleteFunc(all, func(e string) bool { return e == entry })
+		}
+	}
+	if found {
+		if err := a.writeRecord(ctx, app, all); err != nil {
+			return failed(err)
+		}
+	}
 	charted := false
 	err = a.deleteCharts(ctx, app, func() {
 		charted = true
@@ -1422,57 +1658,155 @@ func (b *Backend) remove(ctx context.Context, app string, tell func(orchestrator
 	})
 	if err != nil {
 		told.fail()
-		return fmt.Errorf("removing %s's chart: %w", app, err)
+		return fmt.Errorf("removing %s's chart: %w", app.Name, err)
 	}
 	if charted {
 		told.are(item{name: "chart", state: "uninstalled", done: true})
 	}
-	namespaces := a.client.CoreV1().Namespaces()
-	if err := namespaces.Delete(ctx, ns, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("removing %s: %w", app, err)
+	kept := func(entry string) bool {
+		return strings.HasPrefix(entry, "Secret/") || strings.HasPrefix(entry, claimKind+"/")
 	}
-	var stopping []item
-	err = poll(ctx, rolloutTimeout, time.Second, func(ctx context.Context) (bool, error) {
-		_, err := namespaces.Get(ctx, ns, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
+	stopping := stoppingItems(slices.DeleteFunc(slices.Clone(leaving), func(p corev1.Pod) bool {
+		return !isLeaving(p) && !has(all, "Pod/"+p.Name)
+	}))
+	for _, last := range []bool{false, true} {
+		var entries []string
+		for _, entry := range all {
+			if kept(entry) == last {
+				entries = append(entries, entry)
+			}
+		}
+		foreground := metav1.DeletePropagationForeground
+		for _, entry := range entries {
+			if err := a.deleteRecorded(ctx, ns, entry, there[entry], metav1.DeleteOptions{PropagationPolicy: &foreground}); err != nil {
+				return failed(fmt.Errorf("deleting %s: %w", entry, err))
+			}
+		}
+		err = poll(ctx, rolloutTimeout, time.Second, func(ctx context.Context) (bool, error) {
+			bounded, cancel := context.WithTimeout(ctx, stoppingRead)
+			defer cancel()
+			pods, err := a.client.CoreV1().Pods(ns).List(bounded, metav1.ListOptions{})
+			if err == nil {
+				pods.Items = slices.DeleteFunc(pods.Items, func(p corev1.Pod) bool {
+					return !isLeaving(p) || !slices.ContainsFunc(leaving, func(l corev1.Pod) bool { return l.UID == p.UID })
+				})
+				stopping = stoppingItems(pods.Items)
+			}
+			told.are(stopping...)
+			if err == nil && len(pods.Items) > 0 {
+				return false, nil
+			}
+			for _, entry := range entries {
+				if gone, err := a.recordedGone(ctx, ns, entry, there[entry]); err != nil || !gone {
+					return false, err
+				}
+			}
 			return true, nil
+		})
+		if err != nil {
+			told.fail()
+		}
+		if errors.Is(err, errNotInTime) {
+			return fmt.Errorf("removing %s: it is still there", app.Name)
 		}
 		if err != nil {
-			return false, err
+			return fmt.Errorf("removing %s: %w", app.Name, err)
 		}
-		bounded, cancel := context.WithTimeout(ctx, stoppingRead)
-		defer cancel()
-		if pods, err := a.client.CoreV1().Pods(ns).List(bounded, metav1.ListOptions{}); err == nil {
-			stopping = stoppingItems(pods.Items)
-		}
-		told.are(stopping...)
-		return false, nil
-	})
-	if err != nil {
-		told.fail()
-	}
-	if errors.Is(err, errNotInTime) {
-		return fmt.Errorf("removing %s: it is still there", app)
-	}
-	if err != nil {
-		return fmt.Errorf("removing %s: %w", app, err)
 	}
 	told.are()
+	err = a.client.CoreV1().ConfigMaps(ns).Delete(ctx, recordOf(app.Name), metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(record))})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		return fmt.Errorf("removing %s: %w", app.Name, err)
+	}
 	return nil
 }
 
-// stoppingItems are the pods of a namespace that is being deleted, as
-// items: each with how many pods of what controls it are left, in the
-// order of its first one. A pod that has ended and isn't being deleted
-// counts as nothing.
+func isLeaving(p corev1.Pod) bool {
+	ended := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+	return p.DeletionTimestamp != nil || metav1.GetControllerOf(&p) != nil && !ended
+}
+
+func (a *api) left(ctx context.Context, app model.AppRef) (recorded, made, shared []string, err error) {
+	ns := namespaceOf(app.Project, app.Environment)
+	if recorded, err = a.record(ctx, app); err != nil {
+		return nil, nil, nil, err
+	}
+	add := func(kind, name string) {
+		if entry := kind + "/" + name; !has(made, entry) {
+			made = append(made, entry)
+		}
+	}
+	ingresses, err := a.client.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("listing %s's ingresses: %w", app.Name, err)
+	}
+	whose := a.lineage(ctx, ns)
+	mine := func(o metav1.Object) bool { return whose.is(app, o) }
+	for _, i := range ingresses.Items {
+		if mine(&i) {
+			continue
+		}
+		for _, tls := range i.Spec.TLS {
+			if tls.SecretName != "" {
+				shared = append(shared, "Secret/"+tls.SecretName)
+			}
+		}
+	}
+	for _, i := range ingresses.Items {
+		if !mine(&i) {
+			continue
+		}
+		for _, tls := range i.Spec.TLS {
+			if tls.SecretName == "" || has(shared, "Secret/"+tls.SecretName) {
+				continue
+			}
+			secret, err := a.client.CoreV1().Secrets(ns).Get(ctx, tls.SecretName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("reading %s's certificates: %w", app.Name, err)
+			}
+			if _, issued := secret.Annotations[certificateAnnotation]; issued {
+				add("Secret", secret.Name)
+			}
+		}
+	}
+	sets, err := a.client.AppsV1().StatefulSets(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("listing %s's statefulsets: %w", app.Name, err)
+	}
+	claims, err := a.client.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("listing %s's volumes: %w", app.Name, err)
+	}
+	for _, own := range []bool{false, true} {
+		for _, s := range sets.Items {
+			if mine(&s) != own {
+				continue
+			}
+			for _, t := range s.Spec.VolumeClaimTemplates {
+				for _, c := range claims.Items {
+					ordinal, ofSet := strings.CutPrefix(c.Name, t.Name+"-"+s.Name+"-")
+					_, err := strconv.ParseUint(ordinal, 10, 31)
+					switch entry := claimKind + "/" + c.Name; {
+					case !ofSet || err != nil:
+					case !own:
+						shared = append(shared, entry)
+					case !has(shared, entry):
+						add(claimKind, c.Name)
+					}
+				}
+			}
+		}
+	}
+	return recorded, made, shared, whose.err
+}
+
 func stoppingItems(pods []corev1.Pod) []item {
 	return stoppingBy(pods, stoppingItem)
 }
 
-// stoppingBy are pods as items, each pod under the name that named
-// gives it, with how many pods of that name are left, in the order of
-// its first one. A pod that has ended and isn't being deleted counts as
-// nothing.
 func stoppingBy(pods []corev1.Pod, named func(corev1.Pod) string) []item {
 	var names []string
 	left := map[string]int{}
@@ -1497,12 +1831,6 @@ func stoppingBy(pods []corev1.Pod, named func(corev1.Pod) string) []item {
 	return now
 }
 
-// stoppingItem names the item of the pod p. A pod of a Deployment is
-// named as rolloutItems names the Deployment, by its name if the pod
-// carries containerLabel with it. A pod of anything else that controls
-// it is named by that one's kind and name, as statefulset/db, and any
-// other by its own, as pod/once. A pod that carries solverLabel with
-// true is named certificate challenge, whatever controls it.
 func stoppingItem(p corev1.Pod) string {
 	if p.Labels[solverLabel] == "true" {
 		return "certificate challenge"
@@ -1516,8 +1844,8 @@ func stoppingItem(p corev1.Pod) string {
 		switch {
 		case o.Kind != "ReplicaSet" || hash == "" || !deployed || of == "":
 			return strings.ToLower(o.Kind) + "/" + o.Name
-		case p.Labels[containerLabel] == of:
-			return of
+		case containerOf(of, p.Labels) != "":
+			return containerOf(of, p.Labels)
 		}
 		return deploymentKind + "/" + of
 	}

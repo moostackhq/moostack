@@ -1,5 +1,3 @@
-// Package orchestratortest holds a fake Orchestrator, and Contract,
-// which tests an Orchestrator.
 package orchestratortest
 
 import (
@@ -22,41 +20,23 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-// Started is when the console and the containers of apps started on a
-// Fake.
 var Started = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
-// Fake is an Orchestrator that keeps a cluster's apps and nodes in
-// memory. Every app is ready as soon as it is deployed. A call on an
-// ended context fails with the context's cause and changes nothing.
 type Fake struct {
-	// Own are the cluster's own running containers. Set it before the
-	// first call.
-	Own []model.Running
-	// Logged is what Logs writes, by app, in place of a line for each
-	// running container. Set it before the first call.
-	Logged map[string]string
-	// ContainerLogged is what ContainerLogs writes, by the container's
-	// ID, in place of its line. Set it before the first call.
+	Own             []model.Running
+	Logged          map[model.AppRef]string
 	ContainerLogged map[string]string
-	// Volumes are the volumes nodes hold, by node. Set it before the
-	// first call.
-	Volumes map[string][]string
+	Volumes         map[string][]string
 
-	mu    sync.Mutex
-	apps  map[string]model.App
-	nodes map[string]model.Node
-	// adding has the name of each node an AddNode still adds: true once
-	// the node is in the cluster and not Ready.
+	mu          sync.Mutex
+	apps        map[model.AppRef]model.App
+	nodes       map[string]model.Node
 	adding      map[string]bool
 	console     string
 	consoleHost string
 	failures    map[string]error
 }
 
-// Fail makes the method named method fail with err from now on, or
-// succeed again if err is nil. It panics for a name that isn't a method
-// of Orchestrator returning an error.
 func (f *Fake) Fail(method string, err error) {
 	m, ok := reflect.TypeFor[orchestrator.Orchestrator]().MethodByName(method)
 	if !ok || m.Type.NumOut() == 0 || m.Type.Out(m.Type.NumOut()-1) != reflect.TypeFor[error]() {
@@ -70,8 +50,6 @@ func (f *Fake) Fail(method string, err error) {
 	f.failures[method] = err
 }
 
-// begin locks f and returns ctx's cause if it has ended, or else the
-// failure set for method.
 func (f *Fake) begin(ctx context.Context, method string) error {
 	f.mu.Lock()
 	if ctx.Err() != nil {
@@ -80,8 +58,6 @@ func (f *Fake) begin(ctx context.Context, method string) error {
 	return f.failures[method]
 }
 
-// Check refuses an app without a name, and one with a default host
-// that orchestrator.CheckDefaultHosts refuses.
 func (f *Fake) Check(app model.App) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -92,17 +68,17 @@ func (f *Fake) Check(app model.App) error {
 }
 
 func check(app model.App) error {
-	if app.Name == "" {
+	switch {
+	case app.Project == "":
+		return errors.New("the app has no project")
+	case app.Environment == "":
+		return errors.New("the app has no environment")
+	case app.Name == "":
 		return errors.New("the app has no name")
 	}
 	return orchestrator.CheckDefaultHosts(app)
 }
 
-// CheckOnCluster refuses app as Check does, and a container of it that
-// asks for a default host whose label is that of a container of
-// another app that asks for one, or whose default host is the host of a
-// container of another app, and a container whose host is, under app's
-// Domain, the default host of another app's container.
 func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "CheckOnCluster"); err != nil {
@@ -114,23 +90,22 @@ func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 	return f.taken(app)
 }
 
-// taken refuses app as CheckOnCluster does, for what is another app's.
 func (f *Fake) taken(app model.App) error {
 	for _, c := range app.Containers {
 		label, host := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
-		for _, name := range slices.Sorted(maps.Keys(f.apps)) {
-			if name == app.Name {
+		for _, ref := range f.refs() {
+			if ref == app.Ref() {
 				continue
 			}
-			for _, other := range f.apps[name].Containers {
-				theirs := model.DefaultHostLabel(name, other.Name)
+			for _, other := range f.apps[ref].Containers {
+				theirs := model.DefaultHostLabel(ref.Name, other.Name)
 				switch {
 				case c.DefaultHost && other.DefaultHost && theirs == label:
-					return orchestrator.LabelTaken(c.Name, label, name, other.Name)
+					return orchestrator.LabelTaken(c.Name, label, ref.String(), other.Name)
 				case host != "" && other.Host == host:
-					return orchestrator.DefaultHostTaken(c.Name, host, name)
+					return orchestrator.DefaultHostTaken(c.Name, host, ref.String())
 				case c.Host != "" && app.Domain != "" && other.DefaultHost && theirs+"."+app.Domain == c.Host:
-					return orchestrator.HostTaken(c.Name, c.Host, name, other.Name)
+					return orchestrator.HostTaken(c.Name, c.Host, ref.String(), other.Name)
 				}
 			}
 		}
@@ -138,13 +113,10 @@ func (f *Fake) taken(app model.App) error {
 	return nil
 }
 
-// Deploy refuses an app that CheckOnCluster does, telling no step. It
-// tells without holding the fake, and fails, deploying nothing, if
-// ctx has ended once the first step is told, or if what it refuses the
-// app for was deployed meanwhile. Of WaitingForReady it tells each
-// container, and chart for an app with one, as waited for and then as
-// done. If ctx has ended once they are told as waited for, it tells
-// them as failed and fails, with the app deployed.
+func (f *Fake) refs() []model.AppRef {
+	return slices.SortedFunc(maps.Keys(f.apps), model.AppRef.Compare)
+}
+
 func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Deploy")
 	if err == nil {
@@ -168,9 +140,9 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 		return err
 	}
 	if f.apps == nil {
-		f.apps = map[string]model.App{}
+		f.apps = map[model.AppRef]model.App{}
 	}
-	f.apps[app.Name] = app
+	f.apps[app.Ref()] = app
 	f.mu.Unlock()
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	type item struct{ name, waiting, done string }
@@ -195,10 +167,7 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	return err
 }
 
-// Certificate tells each of hosts as requested, and then as issued, or
-// as failed if the app isn't served at it, which it fails with. It
-// tells without holding the fake.
-func (f *Fake) Certificate(ctx context.Context, app string, hosts []string, tell func(orchestrator.Progress)) error {
+func (f *Fake) Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Certificate")
 	a, ok := f.apps[app]
 	f.mu.Unlock()
@@ -221,7 +190,7 @@ func (f *Fake) Certificate(ctx context.Context, app string, hosts []string, tell
 			continue
 		}
 		tell(orchestrator.Progress{Step: step, Item: host, State: "requested", Outcome: orchestrator.Failed})
-		why[host] = fmt.Sprintf("%s isn't served at %s", app, host)
+		why[host] = fmt.Sprintf("%s isn't served at %s", app.Name, host)
 	}
 	if len(why) > 0 {
 		return &orchestrator.NoCertificateError{Why: why}
@@ -229,11 +198,7 @@ func (f *Fake) Certificate(ctx context.Context, app string, hosts []string, tell
 	return nil
 }
 
-// Remove tells without holding the fake: the step, and each container
-// of the app, and chart for an app with one, as waited for and then as
-// done. If ctx has ended once they are told as waited for, it tells
-// them as failed and fails, with the app kept.
-func (f *Fake) Remove(ctx context.Context, app string, tell func(orchestrator.Progress)) error {
+func (f *Fake) Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Remove")
 	a, ok := f.apps[app]
 	f.mu.Unlock()
@@ -271,11 +236,7 @@ func (f *Fake) Remove(ctx context.Context, app string, tell func(orchestrator.Pr
 	return nil
 }
 
-// Logs writes Logged's text for the app, or else a line for each of its
-// running containers, as "web-1 web: running", and fails with
-// ErrNoReplicas for an app with neither. It writes without holding the
-// fake.
-func (f *Fake) Logs(ctx context.Context, app string, _ orchestrator.LogOptions, w io.Writer) error {
+func (f *Fake) Logs(ctx context.Context, app model.AppRef, _ orchestrator.LogOptions, w io.Writer) error {
 	text, err := f.logs(ctx, app)
 	if err != nil {
 		return err
@@ -284,7 +245,7 @@ func (f *Fake) Logs(ctx context.Context, app string, _ orchestrator.LogOptions, 
 	return err
 }
 
-func (f *Fake) logs(ctx context.Context, app string) (string, error) {
+func (f *Fake) logs(ctx context.Context, app model.AppRef) (string, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "Logs"); err != nil {
 		return "", err
@@ -297,7 +258,7 @@ func (f *Fake) logs(ctx context.Context, app string) (string, error) {
 	}
 	var text strings.Builder
 	for _, r := range f.running() {
-		if r.App == app {
+		if r.Ref() == app {
 			fmt.Fprintf(&text, "%s %s: running\n", r.Instance, r.Container)
 		}
 	}
@@ -307,9 +268,6 @@ func (f *Fake) logs(ctx context.Context, app string) (string, error) {
 	return text.String(), nil
 }
 
-// ContainerLogs writes ContainerLogged's text for the container, or
-// else its line, as "web-1 web: running". It writes without holding the
-// fake.
 func (f *Fake) ContainerLogs(ctx context.Context, id string, _ orchestrator.LogOptions, w io.Writer) error {
 	text, err := f.containerLogs(ctx, id)
 	if err != nil {
@@ -342,9 +300,9 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 		return nil, err
 	}
 	var apps []model.AppState
-	for _, name := range slices.Sorted(maps.Keys(f.apps)) {
-		a := f.apps[name]
-		s := model.AppState{Name: name}
+	for _, ref := range f.refs() {
+		a := f.apps[ref]
+		s := model.AppState{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
 		for _, built := range slices.Sorted(maps.Keys(a.Images)) {
 			s.Images = append(s.Images, a.Images[built])
 		}
@@ -361,10 +319,6 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 	return apps, nil
 }
 
-// Running has Own, the console once it runs, and each replica of each
-// app's containers, the replicas of a container web named web-1, web-2
-// and so on. A container without an ID has its app, instance and name
-// as one, as "shop/web-1/web".
 func (f *Fake) Running(ctx context.Context) ([]model.Running, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "Running"); err != nil {
@@ -378,26 +332,28 @@ func (f *Fake) running() []model.Running {
 	if f.console != "" {
 		running = append(running, model.Running{Instance: "console-1", Container: "console", Image: f.console, Started: Started})
 	}
-	for name, a := range f.apps {
+	for ref, a := range f.apps {
 		for _, c := range a.Containers {
 			for i := range replicas(c) {
-				running = append(running, model.Running{App: name, Instance: fmt.Sprintf("%s-%d", c.Name, i+1), Container: c.Name, Image: c.Image, Started: Started})
+				running = append(running, model.Running{Project: ref.Project, Environment: ref.Environment, App: ref.Name, Instance: fmt.Sprintf("%s-%d", c.Name, i+1), Container: c.Name, Image: c.Image, Started: Started})
 			}
 		}
 	}
 	for i, r := range running {
-		if r.ID == "" {
-			running[i].ID = r.App + "/" + r.Instance + "/" + r.Container
+		switch {
+		case r.ID != "":
+		case r.App == "":
+			running[i].ID = "/" + r.Instance + "/" + r.Container
+		default:
+			running[i].ID = r.Ref().String() + "/" + r.Instance + "/" + r.Container
 		}
 	}
 	slices.SortFunc(running, func(a, b model.Running) int {
-		return cmp.Or(cmp.Compare(a.App, b.App), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.Container, b.Container))
+		return cmp.Or(a.Ref().Compare(b.Ref()), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.Container, b.Container))
 	})
 	return running
 }
 
-// hostsOf are the hosts a is served at: each container's own, then its
-// default host.
 func hostsOf(a model.App) []string {
 	var out []string
 	for _, c := range a.Containers {
@@ -406,12 +362,10 @@ func hostsOf(a model.App) []string {
 	return out
 }
 
-// replicas is how many replicas of c run: one, if c doesn't say.
 func replicas(c model.Container) int {
 	return max(c.Replicas, 1)
 }
 
-// stopping is the state of an item while n replicas of it stop.
 func stopping(n int) string {
 	if n == 1 {
 		return "1 replica stopping"
@@ -419,8 +373,6 @@ func stopping(n int) string {
 	return fmt.Sprintf("%d replicas stopping", n)
 }
 
-// Preflight finds every host to be an amd64 one of 4096 MiB whose
-// private address is 10.0.0.1 on eth0, unless want names another.
 func (f *Fake) Preflight(ctx context.Context, _ orchestrator.Host, want orchestrator.NodeRequest) (model.Node, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "Preflight"); err != nil {
@@ -440,15 +392,6 @@ func (f *Fake) Preflight(ctx context.Context, _ orchestrator.Host, want orchestr
 	return n, nil
 }
 
-// AddNode fails for a node the cluster has already or another AddNode
-// still adds, and tells no step then. Of Installing it tells the state
-// downloading, of a control plane's Starting starting, and of
-// WaitingForNode that the node isn't in the cluster yet, that it is and
-// isn't Ready, and that it is Ready. The cluster has the node, not
-// Ready, from when it tells that it is in it, and Ready from when it
-// tells so, though a RemoveNode took it meanwhile. It tells without holding the fake, and if ctx has ended
-// once a step or a state is told, it tells Uninstalling and fails with
-// nothing added.
 func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "AddNode")
 	if err == nil {
@@ -506,24 +449,15 @@ func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, t
 	return nil
 }
 
-// RemoveNode succeeds for a node the cluster doesn't have, of which it
-// tells no Draining and no Deleting. It tells Uninstalling if it has a
-// host. It refuses a node that Volumes gives volumes, unless o says to
-// lose them. Of Draining it tells each container of each app, in the
-// order of the apps' names, as waited for and then as done, as moved,
-// containers of one name as one item with the replicas of all. It tells
-// without holding the fake, and fails with the node kept if ctx has
-// ended once a step is told, or once the containers are told as waited
-// for, which it then tells as failed.
 func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "RemoveNode")
 	_, has := f.nodes[name]
 	type item struct{ name, waiting string }
 	var items []item
 	left := map[string]int{}
-	for _, app := range slices.Sorted(maps.Keys(f.apps)) {
+	for _, app := range f.refs() {
 		for _, c := range f.apps[app].Containers {
-			name := app + "-" + c.Name
+			name := app.Name + "-" + c.Name
 			if left[name] == 0 {
 				items = append(items, item{name: name})
 			}
@@ -582,8 +516,6 @@ func (f *Fake) Uninstall(ctx context.Context, _ orchestrator.Host, _ model.Node)
 	return f.begin(ctx, "Uninstall")
 }
 
-// Nodes gives a node its private address as its address, or none if it
-// has none, and says it is Ready unless an AddNode has yet to tell so.
 func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "Nodes"); err != nil {
@@ -608,11 +540,6 @@ func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	return nodes, nil
 }
 
-// RunConsole tells, as the states of WaitingForConsole, that the
-// cluster hasn't started the console, that it starts, and that it waits
-// for its health check. It tells without holding the fake, and if ctx
-// has ended once the step or a state is told, it fails and the console
-// that ran before still runs.
 func (f *Fake) RunConsole(ctx context.Context, image string, _ []netip.Addr, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "RunConsole")
 	f.mu.Unlock()
@@ -631,7 +558,6 @@ func (f *Fake) RunConsole(ctx context.Context, image string, _ []netip.Addr, tel
 	return nil
 }
 
-// ConsoleToken fails until RunConsole has run the console.
 func (f *Fake) ConsoleToken(ctx context.Context) (string, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "ConsoleToken"); err != nil {
@@ -667,32 +593,31 @@ func (f *Fake) ServeDefaultHostsUnder(ctx context.Context, domain string) error 
 			return err
 		}
 	}
-	names := slices.Sorted(maps.Keys(f.apps))
-	for _, name := range names {
-		for _, c := range f.apps[name].Containers {
+	refs := f.refs()
+	for _, ref := range refs {
+		for _, c := range f.apps[ref].Containers {
 			if !c.DefaultHost || domain == "" {
 				continue
 			}
-			host, err := orchestrator.DefaultHostUnder(name, c.Name, domain)
+			host, err := orchestrator.DefaultHostUnder(ref.Name, c.Name, domain)
 			if err != nil {
 				return err
 			}
-			for _, other := range names {
+			for _, other := range refs {
 				if slices.ContainsFunc(f.apps[other].Containers, func(o model.Container) bool { return o.Host == host }) {
-					return orchestrator.DefaultHostServed(name, c.Name, host, other)
+					return orchestrator.DefaultHostServed(ref.Name, c.Name, host, other.String())
 				}
 			}
 		}
 	}
-	for _, name := range names {
-		under := f.apps[name]
+	for _, ref := range refs {
+		under := f.apps[ref]
 		under.Domain = domain
-		f.apps[name] = under
+		f.apps[ref] = under
 	}
 	return nil
 }
 
-// ConsoleHost is the host the console is served at, empty if none.
 func (f *Fake) ConsoleHost() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -703,7 +628,6 @@ func (f *Fake) Can() orchestrator.Capabilities {
 	return orchestrator.Capabilities{KubernetesObjects: true}
 }
 
-// Host is a host on which every command, upload and dial fails.
 type Host struct{}
 
 func (Host) Run(context.Context, string, io.Reader) (string, error) {

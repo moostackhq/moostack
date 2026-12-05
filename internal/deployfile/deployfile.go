@@ -17,19 +17,14 @@ import (
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
 
-// FileName is the deploy file's name in the app's directory.
 const FileName = "deploy.yaml"
 
 func EnvironmentFileName(environment string) string {
 	return "deploy." + environment + ".yaml"
 }
 
-// defaultStopDelay is the seconds a replica of a container with a port
-// waits before it is stopped, if its file doesn't say.
 const defaultStopDelay = 5
 
-// Version is the latest version of the deploy file's format, which a
-// file that states none is read as.
 const Version = 1
 
 type App struct {
@@ -44,105 +39,71 @@ type App struct {
 	Dir         string
 }
 
-// Container is a container of an app. One of Build and Image is set.
 type Container struct {
-	Name string
-	// Build is how the container's image is built.
-	Build *Build
-	// Image is the image the container runs as it is.
-	Image string
-	// Command is what the container runs in place of its image's
-	// entrypoint and command; the image's if empty.
-	Command []string
-	// Port is the port the container listens on, 0 if none.
-	Port int
-	// Host is the container's own host name, which it is served at; empty
-	// if it has none.
-	Host string
-	// DefaultHost says the container asks for a default host.
+	Name        string
+	Build       *Build
+	Image       string
+	Command     []string
+	Port        int
+	Host        string
 	DefaultHost bool
-	// Replicas is how many replicas of the container run.
-	Replicas int
-	// Env are the container's environment values, by variable.
-	Env map[string]Value
-	// Volumes are the directories of the container that outlive its
-	// replicas, in the order of their names.
-	Volumes []Volume
-	// PreStart is the command that runs before each replica starts; nil
-	// if none does.
-	PreStart *Command
-	// Cron are the commands that run on a schedule, in the order of
-	// their names.
-	Cron []Cron
-	// Healthcheck is what must answer before a replica takes requests;
-	// nil if the file gives none.
+	Replicas    int
+	Env         map[string]Value
+	Volumes     []Volume
+	PreStart    *Command
+	Cron        []Cron
 	Healthcheck *Healthcheck
-	// Rolling says a container with Volumes is rolled.
-	Rolling bool
-	// StopDelay is the seconds a replica waits before it is stopped.
-	StopDelay int
+	Rolling     bool
+	StopDelay   int
 }
 
-// Volume is a directory, at the absolute Path in its container, that
-// outlives the container's replicas.
 type Volume struct {
 	Name, Path string
 }
 
-// Command is a command to run, as User if it isn't empty: a user's ID,
-// or a user's and a group's with a colon between.
 type Command struct {
 	Command []string
 	User    string
 }
 
-// Cron is a command that runs on Schedule, a crontab expression of five
-// fields.
 type Cron struct {
 	Name     string
 	Schedule string
 	Command
 }
 
-// Healthcheck is a check of a replica: a GET of Path on its container's
-// port, or Command run in it. One is set.
 type Healthcheck struct {
 	Path    string
 	Command []string
 }
 
-// Value is an environment value: Value, or the secret called Secret, one
-// of the app's Secrets.
 type Value struct {
 	Value  string
 	Secret string
 }
 
-// Build is how an image is built: from a Dockerfile at the root of a
-// build context, or by Railpack from source. One is set.
 type Build struct {
 	Dockerfile string
 	Railpack   string
 }
 
-// build is a Build as YAML holds it.
 type build struct {
 	Dockerfile string `yaml:"dockerfile"`
 	Railpack   string `yaml:"railpack"`
 }
 
-// command is a Command as YAML holds it.
 type command struct {
 	Command []string `yaml:"command"`
 	User    string   `yaml:"user"`
 }
 
 type file struct {
-	Version    yaml.Node `yaml:"version"`
-	Project    string    `yaml:"project"`
-	Name       string    `yaml:"name"`
-	Cluster    string    `yaml:"cluster"`
-	Containers map[string]*struct {
+	Version     yaml.Node `yaml:"version"`
+	Project     string    `yaml:"project"`
+	Environment string    `yaml:"environment"`
+	Name        string    `yaml:"name"`
+	Cluster     string    `yaml:"cluster"`
+	Containers  map[string]*struct {
 		Build       *build               `yaml:"build"`
 		Image       string               `yaml:"image"`
 		Command     []string             `yaml:"command"`
@@ -170,17 +131,12 @@ type file struct {
 	Secrets   []string  `yaml:"secrets"`
 }
 
-// variableName is what an environment variable's name, and so a
-// secret's, may be.
 var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// userIDs is a user's ID, or a user's and a group's.
 var userIDs = regexp.MustCompile(`^[0-9]{1,9}(:[0-9]{1,9})?$`)
 
-// scheduleField is a field of a crontab expression.
 var scheduleField = regexp.MustCompile(`^[0-9A-Za-z*/,?-]+$`)
 
-// hostName is a DNS name of labels of 1 to 63 characters.
 var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func CheckName(name string) error {
@@ -193,8 +149,6 @@ func CheckName(name string) error {
 	return nil
 }
 
-// checkVersion refuses the version a deploy file states, n, unless it
-// is Version. It takes a file that states none.
 func checkVersion(n yaml.Node) error {
 	if n.IsZero() {
 		return nil
@@ -209,8 +163,8 @@ func checkVersion(n yaml.Node) error {
 	return nil
 }
 
-type ref struct {
-	project, name, cluster string
+type Ref struct {
+	Project, Environment, Name, Cluster string
 }
 
 type sources struct {
@@ -244,12 +198,13 @@ func (s *sources) both() string {
 	return fmt.Sprintf("%s with %s", s.basePath, filepath.Base(s.environmentPath))
 }
 
-func (s *sources) ref() (ref, error) {
+func (s *sources) ref() (Ref, error) {
 	type top struct {
-		Version yaml.Node `yaml:"version"`
-		Project yaml.Node `yaml:"project"`
-		Name    yaml.Node `yaml:"name"`
-		Cluster yaml.Node `yaml:"cluster"`
+		Version     yaml.Node `yaml:"version"`
+		Project     yaml.Node `yaml:"project"`
+		Environment yaml.Node `yaml:"environment"`
+		Name        yaml.Node `yaml:"name"`
+		Cluster     yaml.Node `yaml:"cluster"`
 	}
 	var base, environment top
 	for _, f := range []struct {
@@ -258,33 +213,52 @@ func (s *sources) ref() (ref, error) {
 		into *top
 	}{{s.basePath, s.base, &base}, {s.environmentPath, s.environment, &environment}} {
 		if err := strictyaml.Fields(f.data, f.into); err != nil {
-			return ref{}, fmt.Errorf("%s: %w", f.path, err)
+			return Ref{}, fmt.Errorf("%s: %w", f.path, err)
 		}
 		if err := checkVersion(f.into.Version); err != nil {
-			return ref{}, fmt.Errorf("%s: %w", f.path, err)
+			return Ref{}, fmt.Errorf("%s: %w", f.path, err)
 		}
 	}
 	switch {
 	case !environment.Project.IsZero():
-		return ref{}, fmt.Errorf("%s: project: %s gives it", s.environmentPath, FileName)
+		return Ref{}, fmt.Errorf("%s: project: %s gives it", s.environmentPath, FileName)
 	case !environment.Name.IsZero():
-		return ref{}, fmt.Errorf("%s: name: %s gives it", s.environmentPath, FileName)
+		return Ref{}, fmt.Errorf("%s: name: %s gives it", s.environmentPath, FileName)
 	}
-	var out ref
-	if err := base.Project.Decode(&out.project); err != nil {
-		return ref{}, fmt.Errorf("%s: project: %w", s.basePath, err)
+	var out Ref
+	if err := base.Project.Decode(&out.Project); err != nil {
+		return Ref{}, fmt.Errorf("%s: project: %w", s.basePath, err)
 	}
-	if out.project == "" {
-		return ref{}, fmt.Errorf("%s: project: give the project the app belongs to", s.basePath)
+	if out.Project == "" {
+		return Ref{}, fmt.Errorf("%s: project: give the project the app belongs to", s.basePath)
 	}
-	if err := CheckName(out.project); err != nil {
-		return ref{}, fmt.Errorf("%s: project: %w", s.basePath, err)
+	if err := CheckName(out.Project); err != nil {
+		return Ref{}, fmt.Errorf("%s: project: %w", s.basePath, err)
 	}
-	if err := base.Name.Decode(&out.name); err != nil {
-		return ref{}, fmt.Errorf("%s: name: %w", s.basePath, err)
+	if err := base.Environment.Decode(&out.Environment); err != nil {
+		return Ref{}, fmt.Errorf("%s: environment: %w", s.basePath, err)
 	}
-	if err := CheckName(out.name); err != nil {
-		return ref{}, fmt.Errorf("%s: name: %w", s.basePath, err)
+	if out.Environment == "" {
+		return Ref{}, fmt.Errorf("%s: environment: give the environment the app is deployed to", s.basePath)
+	}
+	if err := CheckName(out.Environment); err != nil {
+		return Ref{}, fmt.Errorf("%s: environment: %w", s.basePath, err)
+	}
+	if !environment.Environment.IsZero() {
+		var other string
+		if err := environment.Environment.Decode(&other); err != nil {
+			return Ref{}, fmt.Errorf("%s: environment: %w", s.environmentPath, err)
+		}
+		if err := CheckName(other); err != nil {
+			return Ref{}, fmt.Errorf("%s: environment: %w", s.environmentPath, err)
+		}
+		out.Environment = other
+	}
+	if err := base.Name.Decode(&out.Name); err != nil {
+		return Ref{}, fmt.Errorf("%s: name: %w", s.basePath, err)
+	}
+	if err := CheckName(out.Name); err != nil {
+		return Ref{}, fmt.Errorf("%s: name: %w", s.basePath, err)
 	}
 	for _, f := range []struct {
 		path    string
@@ -295,23 +269,22 @@ func (s *sources) ref() (ref, error) {
 		}
 		var cluster string
 		if err := f.cluster.Decode(&cluster); err != nil {
-			return ref{}, fmt.Errorf("%s: cluster: %w", f.path, err)
+			return Ref{}, fmt.Errorf("%s: cluster: %w", f.path, err)
 		}
 		if _, err := clusterdir.ParseRef(cluster); err != nil {
-			return ref{}, fmt.Errorf("%s: cluster: %w", f.path, err)
+			return Ref{}, fmt.Errorf("%s: cluster: %w", f.path, err)
 		}
-		out.cluster = cluster
+		out.Cluster = cluster
 	}
 	return out, nil
 }
 
-func ReadRef(dir, environment string) (cluster, name string, err error) {
+func ReadRef(dir, environment string) (Ref, error) {
 	s, err := open(dir, environment)
 	if err != nil {
-		return "", "", err
+		return Ref{}, err
 	}
-	r, err := s.ref()
-	return r.cluster, r.name, err
+	return s.ref()
 }
 
 func Read(dir, environment string) (*App, error) {
@@ -348,7 +321,7 @@ func Read(dir, environment string) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", s.both(), err)
 	}
-	app.Project, app.Environment, app.Name, app.Cluster = r.project, environment, r.name, r.cluster
+	app.Project, app.Environment, app.Name, app.Cluster = r.Project, r.Environment, r.Name, r.Cluster
 	return app, nil
 }
 
@@ -682,8 +655,6 @@ func parse(dir string, f *file) (*App, error) {
 	return app, nil
 }
 
-// readCommand is the command c: a program and its arguments, and a
-// user that is IDs if it is given.
 func readCommand(c command) (*Command, error) {
 	if len(c.Command) == 0 || c.Command[0] == "" {
 		return nil, errors.New("command: give the program to run, and its arguments")
@@ -731,7 +702,6 @@ func readEnv(env map[string]yaml.Node, secrets []string) (map[string]Value, erro
 	return out, nil
 }
 
-// readBuild is the build b of the app in dir.
 func readBuild(dir string, b *build) (*Build, error) {
 	switch {
 	case (b.Dockerfile == "") == (b.Railpack == ""):
@@ -754,7 +724,6 @@ func readBuild(dir string, b *build) (*Build, error) {
 	}
 }
 
-// directory is p, relative to dir, which must be a directory.
 func directory(dir, p string) (string, error) {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(dir, p)

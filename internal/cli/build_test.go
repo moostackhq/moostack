@@ -3,6 +3,7 @@ package cli
 import (
 	"archive/tar"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -18,11 +19,10 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
-// ociArchive writes an OCI image layout archive of a random image to
-// path, as buildx writes one.
 func ociArchive(t *testing.T, path string) {
 	t.Helper()
 	img, err := random.Image(256, 1)
@@ -66,9 +66,6 @@ func ociArchive(t *testing.T, path string) {
 	}
 }
 
-// fakeDocker is a docker command on the containerd image store that
-// builds by extracting an archive of its own for the platform asked, and
-// logs the platforms it built for in dir's builds.
 func fakeDocker(t *testing.T) (path, dir string) {
 	t.Helper()
 	dir = t.TempDir()
@@ -123,13 +120,13 @@ func TestDeployRunsTheBuildByDigestOnEveryArchitecture(t *testing.T) {
 	if got := strings.Fields(string(builds)); !slices.Equal(got, []string{"amd64", "arm64"}) {
 		t.Errorf("built for %v", got)
 	}
-	repo, _ := name.NewRepository(c.registry+"/web/web", name.Insecure)
+	repo, _ := name.NewRepository(c.registry+"/acme/main/web/web", name.Insecure)
 	tags, err := ggcrremote.List(repo)
 	tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == registry.LiveTag })
 	if err != nil || len(tags) != 1 {
 		t.Fatalf("zot has %v, %v", tags, err)
 	}
-	want := "moostack.local/web/web@sha256:" + tags[0]
+	want := "moostack.local/acme/main/web/web@sha256:" + tags[0]
 	if !strings.Contains(out.String(), "Image: "+want) {
 		t.Errorf("output:\n%s", out.String())
 	}
@@ -138,8 +135,6 @@ func TestDeployRunsTheBuildByDigestOnEveryArchitecture(t *testing.T) {
 	}
 }
 
-// imageOf is the image of the container called name of the apps
-// deployed to c.
 func imageOf(t *testing.T, c *fakeCluster, name string) string {
 	t.Helper()
 	for _, app := range c.orch.deployed {
@@ -176,17 +171,17 @@ containers:
 		t.Errorf("built for %v, want two builds", got)
 	}
 	ref := func(container string) string {
-		repo, _ := name.NewRepository(c.registry+"/shop/"+container, name.Insecure)
+		repo, _ := name.NewRepository(c.registry+"/acme/main/shop/"+container, name.Insecure)
 		tags, err := ggcrremote.List(repo)
 		tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == registry.LiveTag })
 		if err != nil || len(tags) != 1 {
 			t.Fatalf("the registry has %v of %s, %v", tags, container, err)
 		}
-		return "moostack.local/shop/" + container + "@sha256:" + tags[0]
+		return "moostack.local/acme/main/shop/" + container + "@sha256:" + tags[0]
 	}
 	api, jobs := ref("api"), ref("jobs")
 	for _, container := range []string{"cache", "web"} {
-		repo, _ := name.NewRepository(c.registry+"/shop/"+container, name.Insecure)
+		repo, _ := name.NewRepository(c.registry+"/acme/main/shop/"+container, name.Insecure)
 		if tags, err := ggcrremote.List(repo); err == nil {
 			t.Errorf("the registry has %v of %s", tags, container)
 		}
@@ -260,10 +255,10 @@ func TestDeployRemoveDeletesTheImagesOfEveryContainer(t *testing.T) {
 		}
 		return n
 	}
-	if n := left("shop/web"); n != 0 {
+	if n := left("acme/main/shop/web"); n != 0 {
 		t.Errorf("%d images of shop/web are left", n)
 	}
-	if n := left("shopping/web"); n != 2 {
+	if n := left("acme/main/shopping/web"); n != 2 {
 		t.Errorf("%d tags of shopping/web are left, want its image and the mark", n)
 	}
 }
@@ -285,8 +280,6 @@ func TestARailpackWithoutAPinnedFrontendIsRefused(t *testing.T) {
 	}
 }
 
-// deployWith runs mooctl deploy with args in the current directory with
-// the docker, and returns what it printed.
 func deployWith(t *testing.T, c *fakeCluster, home, docker string, args ...string) string {
 	t.Helper()
 	var out strings.Builder
@@ -298,8 +291,6 @@ func deployWith(t *testing.T, c *fakeCluster, home, docker string, args ...strin
 	return out.String()
 }
 
-// liveOf is the digest of the image the registry of c keeps as repo's
-// running one, empty if it keeps none.
 func liveOf(t *testing.T, c *fakeCluster, repo string) string {
 	t.Helper()
 	ref, err := name.NewTag(c.registry+"/"+repo+":"+registry.LiveTag, name.Insecure)
@@ -322,7 +313,7 @@ func TestTheRegistryKeepsTheImageThatRuns(t *testing.T) {
 	t.Chdir(app)
 	deployWith(t, c, home, docker)
 	_, running, _ := strings.Cut(imageOf(t, c, "web"), "@")
-	if got := liveOf(t, c, "web/web"); got == "" || got != running {
+	if got := liveOf(t, c, "acme/main/web/web"); got == "" || got != running {
 		t.Fatalf("the registry keeps %q, and %s runs", got, running)
 	}
 
@@ -334,11 +325,11 @@ func TestTheRegistryKeepsTheImageThatRuns(t *testing.T) {
 	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err == nil {
 		t.Fatalf("a deploy that doesn't become ready passed:\n%s", out.String())
 	}
-	repo, _ := name.NewRepository(c.registry+"/web/web", name.Insecure)
+	repo, _ := name.NewRepository(c.registry+"/acme/main/web/web", name.Insecure)
 	if tags, err := ggcrremote.List(repo); err != nil || len(tags) != 3 {
 		t.Fatalf("the registry has %v, %v, want both images and the mark", tags, err)
 	}
-	if got := liveOf(t, c, "web/web"); got != running {
+	if got := liveOf(t, c, "acme/main/web/web"); got != running {
 		t.Errorf("after a failed deploy the registry keeps %q, and %s runs", got, running)
 	}
 }
@@ -371,5 +362,75 @@ func TestABuildSweepsTheDirectoriesOfBuildsWhoseProcessHasEndedAndNoOthers(t *te
 		if _, err := os.Stat(filepath.Join(dir, "console")); err != nil {
 			t.Errorf("%s is gone: %v", filepath.Base(dir), err)
 		}
+	}
+}
+
+func TestAnAppOfTwoEnvironmentsIsDeployedReadAndRemovedInEachAlone(t *testing.T) {
+	c, home := deployingProd(t)
+	docker, _ := fakeDocker(t)
+	main := model.AppRef{Project: "acme", Environment: "main", Name: "web"}
+	staging := model.AppRef{Project: "acme", Environment: "staging", Name: "web"}
+	c.orch.Logged = map[model.AppRef]string{main: "of main\n", staging: "of staging\n"}
+	app := t.TempDir()
+	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n")
+	os.WriteFile(filepath.Join(app, "deploy.staging.yaml"), []byte("environment: staging\ncontainers: {web: {replicas: 2}}\n"), 0o644)
+	t.Chdir(app)
+	deployWith(t, c, home, docker)
+	deployWith(t, c, home, docker, "staging")
+
+	deployed := func() []string {
+		t.Helper()
+		apps, err := c.orch.Fake.Apps(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, a := range apps {
+			image, _, _ := strings.Cut(strings.Join(a.Images, " "), "@")
+			out = append(out, fmt.Sprintf("%s %d %s", a.Ref(), a.Want, image))
+		}
+		return out
+	}
+	both := []string{"acme/main/web 1 moostack.local/acme/main/web/web", "acme/staging/web 2 moostack.local/acme/staging/web/web"}
+	if got := deployed(); !slices.Equal(got, both) {
+		t.Errorf("after a deploy to each environment the cluster has %q, want %q", got, both)
+	}
+	for _, repo := range []string{"acme/main/web/web", "acme/staging/web/web"} {
+		if liveOf(t, c, repo) == "" {
+			t.Errorf("the registry keeps no image that runs in %s", repo)
+		}
+	}
+	for environment, want := range map[string]string{"": "of main\n", "staging": "of staging\n"} {
+		var args []string
+		if environment != "" {
+			args = append(args, environment)
+		}
+		if stdout, _, err := logsOn(t.Context(), c, home, args...); err != nil || stdout != want {
+			t.Errorf("mooctl logs %s printed %q, %v, want %q", environment, stdout, err, want)
+		}
+	}
+	status := mustRun(t, c, home, "cluster", "status")
+	for _, line := range []string{"PROJECT ENVIRONMENT APP READY IMAGE HOSTS", "acme main web 1/1 moostack.local/acme/main/web/web@sha256:", "acme staging web 2/2 moostack.local/acme/staging/web/web@sha256:"} {
+		if !slices.ContainsFunc(strings.Split(status, "\n"), func(row string) bool { return strings.HasPrefix(strings.Join(strings.Fields(row), " "), line) }) {
+			t.Errorf("the status has no line %q:\n%s", line, status)
+		}
+	}
+
+	mustRun(t, c, home, "deploy", "--remove", "staging")
+	if got := deployed(); !slices.Equal(got, both[:1]) {
+		t.Errorf("after the removal from staging the cluster has %q, want %q", got, both[:1])
+	}
+	if liveOf(t, c, "acme/staging/web/web") != "" || liveOf(t, c, "acme/main/web/web") == "" {
+		t.Error("the removal from staging didn't delete the images of staging and those alone")
+	}
+	if _, _, err := logsOn(t.Context(), c, home, "staging"); err == nil || err.Error() != "there is no app web on prod" {
+		t.Errorf("mooctl logs staging once removed from it: %v", err)
+	}
+	if stdout, _, err := logsOn(t.Context(), c, home); err != nil || stdout != "of main\n" {
+		t.Errorf("mooctl logs once removed from staging printed %q, %v", stdout, err)
+	}
+	if out, err := onFake(t, c, home, "deploy", "--remove", "staging"); err == nil || !strings.Contains(out+err.Error(), "there is no app web on prod") {
+		t.Errorf("a second removal from staging: %v\n%s", err, out)
 	}
 }

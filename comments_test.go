@@ -10,6 +10,14 @@ import (
 )
 
 var commentFree = []string{
+	"internal/cli",
+	"internal/console",
+	"internal/deployfile",
+	"internal/model",
+	"internal/orchestrator",
+	"internal/orchestrator/k3s",
+	"internal/orchestrator/orchestratortest",
+	"internal/registry",
 	"internal/tui",
 }
 
