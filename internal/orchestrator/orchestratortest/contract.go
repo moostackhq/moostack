@@ -576,9 +576,6 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 				t.Errorf("Apps has %s, refused for %s", c.app.Name, why)
 			}
 		}
-		if err := o.Check(app(long, 8080)); err != nil {
-			t.Errorf("Check with a label of 63 characters: %v", err)
-		}
 	})
 
 	t.Run("a default host that is another app's is refused before anything is built and by a deploy, with or without a cluster domain, and nothing changes", func(t *testing.T) {

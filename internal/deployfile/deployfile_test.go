@@ -267,105 +267,106 @@ func TestReadRefuses(t *testing.T) {
 	const web = "name: shop\ncontainers: {web: {build: {dockerfile: .}, port: 80"
 	const only = "name: shop\ncontainers: {web: {build: {dockerfile: .}"
 	for name, tc := range map[string]struct{ content, want string }{
-		"no name":               {"chart: chart\n", "name:"},
-		"bad name":              {"name: Web\nchart: chart\n", "name:"},
-		"a chart's build":       {"name: web\nbuild: {dockerfile: .}\nchart: chart\n", "build: each container gives its own"},
-		"an empty build":        {"name: web\nbuild: {}\nchart: chart\n", "build: each container gives its own"},
-		"manifests' build":      {"name: web\nbuild: {railpack: .}\nmanifests: deploy\n", "build: each container gives its own"},
-		"none of the three":     {"name: web\n", "give containers, manifests or a chart"},
-		"only secrets":          {"name: web\nsecrets: [A]\n", "give containers, manifests or a chart"},
-		"chart and manifests":   {"name: web\nchart: chart\nmanifests: deploy\n", "give one of manifests and chart"},
-		"all three":             {only + "}}\nchart: chart\nmanifests: deploy\n", "give one of manifests and chart"},
-		"no containers, chart":  {"name: shop\ncontainers: {}\nchart: chart\n", "containers: give at least one"},
-		"only built: empty":     {"name: shop\nchart: chart\ncontainers: {web: }\n", "containers: web: give its build"},
-		"only built: no build":  {"name: shop\nmanifests: deploy\ncontainers: {web: {}}\n", "containers: web: give its build"},
-		"only built: image":     {"name: shop\nchart: chart\ncontainers: {web: {image: nginx}}\n", "containers: web: give its build"},
-		"only built: and image": {only + ", image: nginx}}\nchart: chart\n", "containers: web: image: a container beside manifests or a chart is only built"},
-		"only built: command":   {only + ", command: [a]}}\nmanifests: deploy\n", "containers: web: command: a container beside manifests or a chart is only built"},
-		"only built: port":      {only + ", port: 80}}\nmanifests: deploy\n", "containers: web: port: a container beside manifests or a chart is only built"},
-		"only built: host":      {only + ", host: a.example.com}}\nchart: chart\n", "containers: web: host: a container beside manifests or a chart is only built"},
-		"only built: replicas":  {only + ", replicas: 1}}\nchart: chart\n", "containers: web: replicas: a container beside manifests or a chart is only built"},
-		"only built: env":       {only + ", env: {A: b}}}\nchart: chart\n", "containers: web: env: a container beside manifests or a chart is only built"},
-		"only built: builds":    {"name: shop\nchart: chart\ncontainers: {web: {build: {}}}\n", "containers: web: build: give one of dockerfile and railpack"},
-		"only built: its name":  {"name: shop\nchart: chart\ncontainers: {Web: {build: {dockerfile: .}}}\n", "containers:"},
-		"env: a name":           {web + ", env: {A-B: c}}}\n", `containers: web: env: "A-B" isn't a name an environment variable can have`},
-		"env: no value":         {web + ", env: {A: }}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: a list":           {web + ", env: {A: [b]}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: another key":      {web + ", env: {A: {value: b}}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: two keys":         {web + ", env: {A: {secret: B, name: C}}}}\nsecrets: [B]\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: an empty secret":  {web + ", env: {A: {secret: ''}}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: a secret's list":  {web + ", env: {A: {secret: [B]}}}}\nsecrets: [B]\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: an unlisted one":  {web + ", env: {A: {secret: B}}}}\nsecrets: [C]\n", "containers: web: env: A: the secret B isn't in secrets"},
-		"env: no secrets":       {web + ", env: {A: {secret: B}}}}\n", "containers: web: env: A: the secret B isn't in secrets"},
-		"only built: volumes":   {only + ", volumes: {a: /a}}}\nchart: chart\n", "containers: web: volumes: a container beside manifests or a chart is only built"},
-		"only built: pre_start": {only + ", pre_start: {command: [a]}}}\nchart: chart\n", "containers: web: pre_start: a container beside manifests or a chart is only built"},
-		"only built: cron":      {only + ", cron: {a: {schedule: '* * * * *', command: [a]}}}}\nchart: chart\n", "containers: web: cron: a container beside manifests or a chart is only built"},
-		"only built: a check":   {only + ", healthcheck: {command: [a]}}}\nchart: chart\n", "containers: web: healthcheck: a container beside manifests or a chart is only built"},
-		"only built: rolling":   {only + ", rolling: false}}\nchart: chart\n", "containers: web: rolling: a container beside manifests or a chart is only built"},
-		"only built: the delay": {only + ", stop_delay: 0}}\nchart: chart\n", "containers: web: stop_delay: a container beside manifests or a chart is only built"},
-		"volume: its name":      {web + ", volumes: {Data: /data}}}\n", "containers: web: volumes:"},
-		"volume: relative":      {web + ", volumes: {data: data}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
-		"volume: the root":      {web + ", volumes: {data: /}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
-		"volume: not clean":     {web + ", volumes: {data: /a/../b}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
-		"volume: a slash after": {web + ", volumes: {data: /a/}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
-		"volume: no path":       {web + ", volumes: {data: }}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
-		"volume: one path":      {web + ", volumes: {a: /data, b: /data}}}\n", "containers: web: volumes: b: /data is a's already"},
-		"volume: a size":        {web + ", volumes: {data: {path: /data, size: 5Gi}}}}\n", "cannot unmarshal !!map into string"},
-		"volume: two replicas":  {web + ", volumes: {data: /data}, replicas: 2}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
-		"rolling: no volumes":   {web + ", rolling: true}}\n", "containers: web: rolling: only a container with volumes takes it"},
-		"rolling: false, none":  {web + ", rolling: false}}\n", "containers: web: rolling: only a container with volumes takes it"},
-		"rolling: not a bool":   {web + ", volumes: {data: /data}, rolling: sometimes}}\n", "cannot unmarshal !!str `sometimes` into bool"},
-		"pre_start: a list":     {web + ", pre_start: [a]}}\n", "cannot unmarshal !!seq into deployfile.command"},
-		"pre_start: no command": {web + ", pre_start: {user: '33'}}}\n", "containers: web: pre_start: command: give the program to run, and its arguments"},
-		"pre_start: empty":      {web + ", pre_start: {command: []}}}\n", "containers: web: pre_start: command: give the program to run, and its arguments"},
-		"pre_start: a name":     {web + ", pre_start: {command: [a], user: www-data}}}\n", `containers: web: pre_start: user: "www-data" isn't a user's ID`},
-		"pre_start: two colons": {web + ", pre_start: {command: [a], user: '33:33:33'}}}\n", "containers: web: pre_start: user:"},
-		"pre_start: negative":   {web + ", pre_start: {command: [a], user: -1}}}\n", "containers: web: pre_start: user:"},
-		"pre_start: a field":    {web + ", pre_start: {command: [a], timeout: 5}}}\n", "timeout"},
-		"cron: its name":        {web + ", cron: {Nightly: {schedule: '0 3 * * *', command: [a]}}}}\n", "containers: web: cron:"},
-		"cron: empty":           {web + ", cron: {nightly: }}}\n", "containers: web: cron: nightly: give its schedule and its command"},
-		"cron: no schedule":     {web + ", cron: {nightly: {command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: four fields":     {web + ", cron: {nightly: {schedule: '0 3 * *', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: six fields":      {web + ", cron: {nightly: {schedule: '0 0 3 * * *', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: a macro":         {web + ", cron: {nightly: {schedule: '@daily', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: a field's sign":  {web + ", cron: {nightly: {schedule: '0 3 * * $', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: no command":      {web + ", cron: {nightly: {schedule: '0 3 * * *'}}}}\n", "containers: web: cron: nightly: command: give the program to run, and its arguments"},
-		"cron: a user's name":   {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], user: root}}}}\n", "containers: web: cron: nightly: user:"},
-		"cron: a field":         {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], timezone: UTC}}}}\n", "timezone"},
-		"check: a bare path":    {web + ", healthcheck: /up}}\n", "cannot unmarshal !!str `/up` into struct"},
-		"check: neither":        {web + ", healthcheck: {}}}\n", "containers: web: healthcheck: give one of path and command"},
-		"check: both":           {web + ", healthcheck: {path: /up, command: [a]}}}\n", "containers: web: healthcheck: give one of path and command"},
-		"check: no slash":       {web + ", healthcheck: {path: up}}}\n", `containers: web: healthcheck: path: "up" doesn't start with a slash`},
-		"check: no port":        {"name: shop\ncontainers: {web: {image: i, healthcheck: {path: /up}}}\n", "containers: web: healthcheck: path: give the port the container serves HTTP on too"},
-		"check: empty command":  {web + ", healthcheck: {command: []}}}\n", "containers: web: healthcheck: command: give the program to run, and its arguments"},
-		"check: a field":        {web + ", healthcheck: {path: /up, interval: 5}}}\n", "interval"},
-		"stop_delay: negative":  {web + ", stop_delay: -1}}\n", "containers: web: stop_delay: can't be negative"},
-		"env: not a map":        {web + ", env: [A]}}\n", "env"},
-		"the old objects key":   {"name: web\nobjects: {chart: chart}\n", "objects"},
-		"no containers":         {"name: shop\ncontainers: {}\n", "containers: give at least one"},
-		"a top-level build":     {web + "}}\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
-		"an empty container":    {"name: shop\ncontainers: {web: }\n", "containers: web: give one of build and image"},
-		"no build nor image":    {"name: shop\ncontainers: {web: {port: 80}}\n", "containers: web: give one of build and image"},
-		"a build and an image":  {web + ", image: nginx}}\n", "containers: web: give one of build and image"},
-		"a container's builds":  {"name: shop\ncontainers: {web: {build: {dockerfile: ., railpack: .}}}\n", "containers: web: build: give one of dockerfile and railpack"},
-		"a build's directory":   {"name: shop\ncontainers: {web: {build: {dockerfile: deploy}}}\n", "containers: web: build: dockerfile:"},
-		"an image with a space": {"name: shop\ncontainers: {web: {image: 'nginx latest'}}\n", "containers: web: image:"},
-		"a container's name":    {"name: shop\ncontainers: {Web: {image: nginx}}\n", "containers:"},
-		"a name with a digit":   {"name: shop\ncontainers: {1web: {image: nginx}}\n", "must start with a letter"},
-		"an empty command":      {web + ", command: []}}\n", "containers: web: command:"},
-		"an empty program":      {web + ", command: ['', -v]}}\n", "containers: web: command:"},
-		"port zero":             {"name: shop\ncontainers: {web: {image: nginx, port: 0}}\n", "containers: web: port:"},
-		"a port too large":      {"name: shop\ncontainers: {web: {image: nginx, port: 65536}}\n", "containers: web: port:"},
-		"bad host":              {web + ", host: 'a b'}}\n", "containers: web: host:"},
-		"a host without a port": {"name: shop\ncontainers: {web: {image: nginx, host: a.example.com}}\n", "containers: web: host: give the port"},
-		"one host twice":        {"name: shop\ncontainers: {api: {image: a, port: 80, host: a.example.com}, web: {image: b, port: 80, host: a.example.com}}\n", "containers: web: host: a.example.com is api's already"},
-		"negative replicas":     {web + ", replicas: -1}}\n", "containers: web: replicas:"},
-		"no Chart.yaml":         {"name: web\nchart: deploy\n", "has no Chart.yaml"},
-		"missing manifests":     {"name: web\nmanifests: nowhere\n", "manifests:"},
-		"secret name":           {"name: web\nchart: chart\nsecrets: [db-url]\n", "secrets:"},
-		"secret twice":          {"name: web\nchart: chart\nsecrets: [A, A]\n", "secrets:"},
-		"unknown field":         {"name: web\nchart: chart\nport: 80\n", "port"},
-		"a container's field":   {web + ", ports: [80]}}\n", "ports"},
+		"no name":                         {"chart: chart\n", "name:"},
+		"bad name":                        {"name: Web\nchart: chart\n", "name:"},
+		"a chart's build":                 {"name: web\nbuild: {dockerfile: .}\nchart: chart\n", "build: each container gives its own"},
+		"an empty build":                  {"name: web\nbuild: {}\nchart: chart\n", "build: each container gives its own"},
+		"manifests' build":                {"name: web\nbuild: {railpack: .}\nmanifests: deploy\n", "build: each container gives its own"},
+		"none of the three":               {"name: web\n", "give containers, manifests or a chart"},
+		"only secrets":                    {"name: web\nsecrets: [A]\n", "give containers, manifests or a chart"},
+		"chart and manifests":             {"name: web\nchart: chart\nmanifests: deploy\n", "give one of manifests and chart"},
+		"all three":                       {only + "}}\nchart: chart\nmanifests: deploy\n", "give one of manifests and chart"},
+		"no containers, chart":            {"name: shop\ncontainers: {}\nchart: chart\n", "containers: give at least one"},
+		"only built: empty":               {"name: shop\nchart: chart\ncontainers: {web: }\n", "containers: web: give its build"},
+		"only built: no build":            {"name: shop\nmanifests: deploy\ncontainers: {web: {}}\n", "containers: web: give its build"},
+		"only built: image":               {"name: shop\nchart: chart\ncontainers: {web: {image: nginx}}\n", "containers: web: give its build"},
+		"only built: and image":           {only + ", image: nginx}}\nchart: chart\n", "containers: web: image: a container beside manifests or a chart is only built"},
+		"only built: command":             {only + ", command: [a]}}\nmanifests: deploy\n", "containers: web: command: a container beside manifests or a chart is only built"},
+		"only built: port":                {only + ", port: 80}}\nmanifests: deploy\n", "containers: web: port: a container beside manifests or a chart is only built"},
+		"only built: host":                {only + ", host: a.example.com}}\nchart: chart\n", "containers: web: host: a container beside manifests or a chart is only built"},
+		"only built: replicas":            {only + ", replicas: 1}}\nchart: chart\n", "containers: web: replicas: a container beside manifests or a chart is only built"},
+		"only built: env":                 {only + ", env: {A: b}}}\nchart: chart\n", "containers: web: env: a container beside manifests or a chart is only built"},
+		"only built: builds":              {"name: shop\nchart: chart\ncontainers: {web: {build: {}}}\n", "containers: web: build: give one of dockerfile and railpack"},
+		"only built: its name":            {"name: shop\nchart: chart\ncontainers: {Web: {build: {dockerfile: .}}}\n", "containers:"},
+		"env: a name":                     {web + ", env: {A-B: c}}}\n", `containers: web: env: "A-B" isn't a name an environment variable can have`},
+		"env: no value":                   {web + ", env: {A: }}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
+		"env: a list":                     {web + ", env: {A: [b]}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
+		"env: another key":                {web + ", env: {A: {value: b}}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
+		"env: two keys":                   {web + ", env: {A: {secret: B, name: C}}}}\nsecrets: [B]\n", "containers: web: env: A: give a value, or {secret: NAME}"},
+		"env: an empty secret":            {web + ", env: {A: {secret: ''}}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
+		"env: a secret's list":            {web + ", env: {A: {secret: [B]}}}}\nsecrets: [B]\n", "containers: web: env: A: give a value, or {secret: NAME}"},
+		"env: an unlisted one":            {web + ", env: {A: {secret: B}}}}\nsecrets: [C]\n", `containers: web: env: A: the secret "B" isn't in secrets`},
+		"env: no secrets":                 {web + ", env: {A: {secret: B}}}}\n", `containers: web: env: A: the secret "B" isn't in secrets`},
+		"env: an unlisted one of escapes": {web + ", env: {A: {secret: \"\\e[31mB\\nC\"}}}}\nsecrets: [C]\n", `containers: web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
+		"only built: volumes":             {only + ", volumes: {a: /a}}}\nchart: chart\n", "containers: web: volumes: a container beside manifests or a chart is only built"},
+		"only built: pre_start":           {only + ", pre_start: {command: [a]}}}\nchart: chart\n", "containers: web: pre_start: a container beside manifests or a chart is only built"},
+		"only built: cron":                {only + ", cron: {a: {schedule: '* * * * *', command: [a]}}}}\nchart: chart\n", "containers: web: cron: a container beside manifests or a chart is only built"},
+		"only built: a check":             {only + ", healthcheck: {command: [a]}}}\nchart: chart\n", "containers: web: healthcheck: a container beside manifests or a chart is only built"},
+		"only built: rolling":             {only + ", rolling: false}}\nchart: chart\n", "containers: web: rolling: a container beside manifests or a chart is only built"},
+		"only built: the delay":           {only + ", stop_delay: 0}}\nchart: chart\n", "containers: web: stop_delay: a container beside manifests or a chart is only built"},
+		"volume: its name":                {web + ", volumes: {Data: /data}}}\n", "containers: web: volumes:"},
+		"volume: relative":                {web + ", volumes: {data: data}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
+		"volume: the root":                {web + ", volumes: {data: /}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
+		"volume: not clean":               {web + ", volumes: {data: /a/../b}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
+		"volume: a slash after":           {web + ", volumes: {data: /a/}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
+		"volume: no path":                 {web + ", volumes: {data: }}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
+		"volume: one path":                {web + ", volumes: {a: /data, b: /data}}}\n", "containers: web: volumes: b: /data is a's already"},
+		"volume: a size":                  {web + ", volumes: {data: {path: /data, size: 5Gi}}}}\n", "cannot unmarshal !!map into string"},
+		"volume: two replicas":            {web + ", volumes: {data: /data}, replicas: 2}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
+		"rolling: no volumes":             {web + ", rolling: true}}\n", "containers: web: rolling: only a container with volumes takes it"},
+		"rolling: false, none":            {web + ", rolling: false}}\n", "containers: web: rolling: only a container with volumes takes it"},
+		"rolling: not a bool":             {web + ", volumes: {data: /data}, rolling: sometimes}}\n", "cannot unmarshal !!str `sometimes` into bool"},
+		"pre_start: a list":               {web + ", pre_start: [a]}}\n", "cannot unmarshal !!seq into deployfile.command"},
+		"pre_start: no command":           {web + ", pre_start: {user: '33'}}}\n", "containers: web: pre_start: command: give the program to run, and its arguments"},
+		"pre_start: empty":                {web + ", pre_start: {command: []}}}\n", "containers: web: pre_start: command: give the program to run, and its arguments"},
+		"pre_start: a name":               {web + ", pre_start: {command: [a], user: www-data}}}\n", `containers: web: pre_start: user: "www-data" isn't a user's ID`},
+		"pre_start: two colons":           {web + ", pre_start: {command: [a], user: '33:33:33'}}}\n", "containers: web: pre_start: user:"},
+		"pre_start: negative":             {web + ", pre_start: {command: [a], user: -1}}}\n", "containers: web: pre_start: user:"},
+		"pre_start: a field":              {web + ", pre_start: {command: [a], timeout: 5}}}\n", "timeout"},
+		"cron: its name":                  {web + ", cron: {Nightly: {schedule: '0 3 * * *', command: [a]}}}}\n", "containers: web: cron:"},
+		"cron: empty":                     {web + ", cron: {nightly: }}}\n", "containers: web: cron: nightly: give its schedule and its command"},
+		"cron: no schedule":               {web + ", cron: {nightly: {command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: four fields":               {web + ", cron: {nightly: {schedule: '0 3 * *', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: six fields":                {web + ", cron: {nightly: {schedule: '0 0 3 * * *', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: a macro":                   {web + ", cron: {nightly: {schedule: '@daily', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: a field's sign":            {web + ", cron: {nightly: {schedule: '0 3 * * $', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: no command":                {web + ", cron: {nightly: {schedule: '0 3 * * *'}}}}\n", "containers: web: cron: nightly: command: give the program to run, and its arguments"},
+		"cron: a user's name":             {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], user: root}}}}\n", "containers: web: cron: nightly: user:"},
+		"cron: a field":                   {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], timezone: UTC}}}}\n", "timezone"},
+		"check: a bare path":              {web + ", healthcheck: /up}}\n", "cannot unmarshal !!str `/up` into struct"},
+		"check: neither":                  {web + ", healthcheck: {}}}\n", "containers: web: healthcheck: give one of path and command"},
+		"check: both":                     {web + ", healthcheck: {path: /up, command: [a]}}}\n", "containers: web: healthcheck: give one of path and command"},
+		"check: no slash":                 {web + ", healthcheck: {path: up}}}\n", `containers: web: healthcheck: path: "up" doesn't start with a slash`},
+		"check: no port":                  {"name: shop\ncontainers: {web: {image: i, healthcheck: {path: /up}}}\n", "containers: web: healthcheck: path: give the port the container serves HTTP on too"},
+		"check: empty command":            {web + ", healthcheck: {command: []}}}\n", "containers: web: healthcheck: command: give the program to run, and its arguments"},
+		"check: a field":                  {web + ", healthcheck: {path: /up, interval: 5}}}\n", "interval"},
+		"stop_delay: negative":            {web + ", stop_delay: -1}}\n", "containers: web: stop_delay: can't be negative"},
+		"env: not a map":                  {web + ", env: [A]}}\n", "env"},
+		"the old objects key":             {"name: web\nobjects: {chart: chart}\n", "objects"},
+		"no containers":                   {"name: shop\ncontainers: {}\n", "containers: give at least one"},
+		"a top-level build":               {web + "}}\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
+		"an empty container":              {"name: shop\ncontainers: {web: }\n", "containers: web: give one of build and image"},
+		"no build nor image":              {"name: shop\ncontainers: {web: {port: 80}}\n", "containers: web: give one of build and image"},
+		"a build and an image":            {web + ", image: nginx}}\n", "containers: web: give one of build and image"},
+		"a container's builds":            {"name: shop\ncontainers: {web: {build: {dockerfile: ., railpack: .}}}\n", "containers: web: build: give one of dockerfile and railpack"},
+		"a build's directory":             {"name: shop\ncontainers: {web: {build: {dockerfile: deploy}}}\n", "containers: web: build: dockerfile:"},
+		"an image with a space":           {"name: shop\ncontainers: {web: {image: 'nginx latest'}}\n", "containers: web: image:"},
+		"a container's name":              {"name: shop\ncontainers: {Web: {image: nginx}}\n", "containers:"},
+		"a name with a digit":             {"name: shop\ncontainers: {1web: {image: nginx}}\n", "must start with a letter"},
+		"an empty command":                {web + ", command: []}}\n", "containers: web: command:"},
+		"an empty program":                {web + ", command: ['', -v]}}\n", "containers: web: command:"},
+		"port zero":                       {"name: shop\ncontainers: {web: {image: nginx, port: 0}}\n", "containers: web: port:"},
+		"a port too large":                {"name: shop\ncontainers: {web: {image: nginx, port: 65536}}\n", "containers: web: port:"},
+		"bad host":                        {web + ", host: 'a b'}}\n", "containers: web: host:"},
+		"a host without a port":           {"name: shop\ncontainers: {web: {image: nginx, host: a.example.com}}\n", "containers: web: host: give the port"},
+		"one host twice":                  {"name: shop\ncontainers: {api: {image: a, port: 80, host: a.example.com}, web: {image: b, port: 80, host: a.example.com}}\n", "containers: web: host: a.example.com is api's already"},
+		"negative replicas":               {web + ", replicas: -1}}\n", "containers: web: replicas:"},
+		"no Chart.yaml":                   {"name: web\nchart: deploy\n", "has no Chart.yaml"},
+		"missing manifests":               {"name: web\nmanifests: nowhere\n", "manifests:"},
+		"secret name":                     {"name: web\nchart: chart\nsecrets: [db-url]\n", "secrets:"},
+		"secret twice":                    {"name: web\nchart: chart\nsecrets: [A, A]\n", "secrets:"},
+		"unknown field":                   {"name: web\nchart: chart\nport: 80\n", "port"},
+		"a container's field":             {web + ", ports: [80]}}\n", "ports"},
 		"a default host without a port": {
 			"name: shop\ncontainers: {web: {image: nginx, default_host: true}}\n",
 			"containers: web: default_host: give the port the container serves HTTP on too",
@@ -393,7 +394,7 @@ func TestReadRefuses(t *testing.T) {
 
 func TestANameIsCheckedOnlyAsADNSLabelThatStartsWithALetter(t *testing.T) {
 	long := strings.Repeat("a", 63)
-	for _, name := range []string{"a", "web", "web-2", long, "default", "kube-system", "kube-web", "cert-manager", "web-tls"} {
+	for _, name := range []string{"a", "z", "zoo", "web", "web-2", long, "default", "kube-system", "kube-web", "cert-manager", "web-tls"} {
 		if err := deployfile.CheckName(name); err != nil {
 			t.Errorf("CheckName(%q): %v", name, err)
 		}
@@ -412,7 +413,7 @@ func TestANameIsCheckedOnlyAsADNSLabelThatStartsWithALetter(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"", "1web", "-web", "web-", "Web", "we_b", "we.b", "web/api", long + "a"} {
+	for _, name := range []string{"", "1web", "-web", "web-", "Web", "we_b", "we.b", "web/api", long + "a", "{web", "`web"} {
 		if err := deployfile.CheckName(name); err == nil {
 			t.Errorf("CheckName took %q", name)
 		}
@@ -1153,6 +1154,36 @@ func FuzzEnvironment(f *testing.F) {
 	})
 }
 
+func FuzzCheckName(f *testing.F) {
+	for _, name := range []string{"a", "z", "web", "web-2", "", "1web", "-web", "web-", "Web", "we_b", "we.b", "web/api", "kube-system", "w\n", "\xff", "wéb", strings.Repeat("a", 63), strings.Repeat("a", 64)} {
+		f.Add(name)
+	}
+	label := regexp.MustCompile(`\A[a-z]([a-z0-9-]{0,61}[a-z0-9])?\z`)
+	f.Fuzz(func(t *testing.T, name string) {
+		err := deployfile.CheckName(name)
+		if (err == nil) != label.MatchString(name) {
+			t.Fatalf("CheckName(%q): %v, and it is a DNS label that starts with a letter: %t", name, err, label.MatchString(name))
+		}
+		quoted := strconv.Quote(name)
+		dir := appFiles(t, map[string]string{deployfile.FileName: "project: " + quoted + "\nenvironment: " + quoted + "\nname: " + quoted + "\ncontainers: {" + quoted + ": {image: i, volumes: {" + quoted + ": /d}, cron: {" + quoted + ": {schedule: '0 3 * * *', command: [a]}}}}\n"})
+		if _, read := deployfile.Read(dir, ""); (read == nil) != (err == nil) {
+			t.Fatalf("CheckName(%q): %v, and a deploy file with it for every name is read: %v", name, err, read)
+		}
+		for key, content := range map[string]string{
+			"project":     "project: " + quoted + "\nenvironment: main\nname: web\nchart: chart\n",
+			"environment": "project: acme\nenvironment: " + quoted + "\nname: web\nchart: chart\n",
+			"name":        "project: acme\nenvironment: main\nname: " + quoted + "\nchart: chart\n",
+			"a container": "project: acme\nenvironment: main\nname: web\ncontainers: {" + quoted + ": {image: i}}\n",
+			"a volume":    "project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, volumes: {" + quoted + ": /d}}}\n",
+			"a command":   "project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, cron: {" + quoted + ": {schedule: '0 3 * * *', command: [a]}}}}\n",
+		} {
+			if _, read := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: content}), ""); (read == nil) != (err == nil) {
+				t.Fatalf("CheckName(%q): %v, and a deploy file with it for %s is read: %v", name, err, key, read)
+			}
+		}
+	})
+}
+
 func FuzzRead(f *testing.F) {
 	for _, content := range []string{
 		"name: shop\ncontainers: {web: {image: nginx, port: 80, host: shop.example.com, default_host: true}}\n",
@@ -1189,11 +1220,26 @@ func FuzzRead(f *testing.F) {
 		if err := deployfile.CheckName(app.Project); err != nil {
 			t.Fatalf("a file is read whose project isn't a name: %v", err)
 		}
+		if err := deployfile.CheckName(app.Environment); err != nil {
+			t.Fatalf("a file is read whose environment isn't a name: %v", err)
+		}
 		var own struct{ Project, Name string }
 		if err := yaml.Unmarshal([]byte(base), &own); err != nil || own.Project != app.Project || own.Name != app.Name {
 			t.Fatalf("the app read is %s of %s, and the deploy file's is %s of %s (%v)", app.Name, app.Project, own.Name, own.Project, err)
 		}
 		for _, c := range app.Containers {
+			names := []string{c.Name}
+			for _, v := range c.Volumes {
+				names = append(names, v.Name)
+			}
+			for _, cron := range c.Cron {
+				names = append(names, cron.Name)
+			}
+			for _, name := range names {
+				if err := deployfile.CheckName(name); err != nil {
+					t.Fatalf("a file is read with a container, a volume or a scheduled command whose name isn't one: %v", err)
+				}
+			}
 			if (c.DefaultHost || c.Host != "") && (c.Port < 1 || c.Port > 65535) {
 				t.Fatalf("the container %s is read with the host %q, asking for a default host: %t, and the port %d", c.Name, c.Host, c.DefaultHost, c.Port)
 			}

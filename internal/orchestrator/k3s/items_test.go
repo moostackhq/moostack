@@ -1343,7 +1343,7 @@ func TestARemovalOfAChartTellsTheChartAloneWhileItIsUninstalledAndThenTheReplica
 }
 
 func TestARemovalThatFailsOnceItsChartIsUninstalledFailsWhatStillStopsAndNotTheChart(t *testing.T) {
-	name := unique("chartthenstuck")
+	name := unique("chartstuck")
 	b := deployer(t)
 	charted(t, b, name)
 	helm(t, name, corev1.PodSucceeded)

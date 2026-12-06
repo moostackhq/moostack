@@ -55,11 +55,19 @@ const (
 	cronLabel                  = "moostack.dev/cron"
 	volumeRequest              = "1Gi"
 	gracePeriod                = 30
-	maxCronJob                 = 52
 	chartNamespace             = "kube-system"
 	defaultHostLabel           = "moostack.dev/default-host"
 	solverLabel                = "acme.cert-manager.io/http01-solver"
-	maxChart                   = 63 - len("helm-install-")
+)
+
+const (
+	maxName    = 63
+	podSuffix  = len("-") + 5
+	hashSuffix = len("-") + 10
+	timeSuffix = len("-") + 10
+	maxObject  = maxName - hashSuffix - podSuffix
+	maxCronJob = maxName - timeSuffix - podSuffix
+	maxChart   = maxName - len("helm-install-") - podSuffix
 )
 
 var ownNamespaces = []string{"default", "cert-manager"}
@@ -351,11 +359,19 @@ func checkNames(app model.App) error {
 		}
 	}
 	ns := namespaceOf(app.Project, app.Environment)
-	if problems := validation.IsDNS1123Label(ns); len(problems) > 0 {
-		return fmt.Errorf("project and environment: %q, their namespace's name: %s", ns, strings.Join(problems, "; "))
-	}
 	if ownNamespace(ns) {
 		return fmt.Errorf("project and environment: %q is a namespace of the cluster's own", ns)
+	}
+	if len(ns) > maxName {
+		return fmt.Errorf("project and environment: %s, their namespace's name, is longer than %d characters; shorten the project's name or the environment's", ns, maxName)
+	}
+	for _, c := range app.Containers {
+		if problems := validation.IsDNS1035Label(c.Name); len(problems) > 0 {
+			return fmt.Errorf("containers: %q: %s", c.Name, strings.Join(problems, "; "))
+		}
+		if name := objectOf(app.Name, c.Name); len(name) > maxObject {
+			return fmt.Errorf("containers: %s: %s is longer than %d characters; shorten the app's name or the container's", c.Name, name, maxObject)
+		}
 	}
 	if err := orchestrator.CheckDefaultHosts(app); err != nil {
 		return err
@@ -394,9 +410,6 @@ func checkNames(app model.App) error {
 		if slices.ContainsFunc(app.Containers[:i], func(other model.Container) bool { return other.Name == c.Name }) {
 			return fmt.Errorf("containers: %s is the name of two containers", c.Name)
 		}
-		if problems := validation.IsDNS1035Label(c.Name); len(problems) > 0 {
-			return fmt.Errorf("containers: %q: %s", c.Name, strings.Join(problems, "; "))
-		}
 		if name := objectOf(app.Name, c.Name); len(validation.IsDNS1035Label(name)) > 0 {
 			return fmt.Errorf("containers: %s: %q, its name on the cluster: %s", c.Name, name, strings.Join(validation.IsDNS1035Label(name), "; "))
 		}
@@ -405,7 +418,7 @@ func checkNames(app model.App) error {
 				return fmt.Errorf("containers: %s: env: %q: %s", c.Name, variable, strings.Join(problems, "; "))
 			}
 			if _, ok := app.Secrets[v.Secret]; v.Secret != "" && !ok {
-				return fmt.Errorf("containers: %s: env: %s: the app has no secret %s", c.Name, variable, v.Secret)
+				return fmt.Errorf("containers: %s: env: %s: the app has no secret %q", c.Name, variable, v.Secret)
 			}
 		}
 	}

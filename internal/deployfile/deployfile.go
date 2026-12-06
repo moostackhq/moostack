@@ -692,7 +692,7 @@ func readEnv(env map[string]yaml.Node, secrets []string) (map[string]Value, erro
 		}
 		if name := aliased(keys[1]); name.Kind == yaml.ScalarNode && name.Tag != "!!null" && name.Value != "" {
 			if !slices.Contains(secrets, name.Value) {
-				return nil, fmt.Errorf("%s: the secret %s isn't in secrets", variable, name.Value)
+				return nil, fmt.Errorf("%s: the secret %q isn't in secrets", variable, name.Value)
 			}
 			out[variable] = Value{Secret: name.Value}
 			continue

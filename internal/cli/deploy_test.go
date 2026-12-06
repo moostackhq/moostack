@@ -107,6 +107,73 @@ func deployingProd(t *testing.T) (*fakeCluster, string) {
 	return c, home
 }
 
+func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
+	app, web := strings.Repeat("a", 20), strings.Repeat("w", 26)
+	project, environment := strings.Repeat("p", 31), strings.Repeat("e", 32)
+	for why, tc := range map[string]struct{ file, environment, want string }{
+		"an app and a container that join to 47 characters": {
+			"project: acme\nenvironment: main\ncluster: prod\nname: " + app + "\ncontainers: {" + web + ": {image: busybox, port: 80, default_host: true}}\n",
+			"",
+			"containers: " + web + ": " + app + "-" + web + " is longer than 46 characters; shorten the app's name or the container's",
+		},
+		"a scheduled command that joins them to 47 characters": {
+			"project: acme\nenvironment: main\ncluster: prod\nname: " + app + "\ncontainers: {c: {image: busybox, cron: {" + web[:24] + ": {schedule: '* * * * *', command: [a]}}}}\n",
+			"",
+			"containers: c: cron: " + web[:24] + ": " + app + "-c-" + web[:24] + " is longer than 46 characters; shorten a name",
+		},
+		"a chart of an app that joins its project and environment to 45 characters": {
+			"project: acme\nenvironment: main\ncluster: prod\nname: " + app + web[:15] + "\nchart: chart\n",
+			"",
+			"chart: its name on the cluster, acme-main-" + app + web[:15] + ", is longer than 44 characters; shorten the project's name, the environment's or the app's",
+		},
+		"a project and an environment that join to 64 characters": {
+			"project: " + project + "\nenvironment: " + environment + "\ncluster: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
+			"",
+			"project and environment: " + project + "-" + environment + ", their namespace's name, is longer than 63 characters; shorten the project's name or the environment's",
+		},
+		"a project and an environment that join to kube-system": {
+			"project: kube\nenvironment: system\ncluster: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
+			"",
+			`project and environment: "kube-system" is a namespace of the cluster's own`,
+		},
+		"an environment's file that joins them to cert-manager": {
+			"project: cert\nenvironment: prod\ncluster: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
+			"other",
+			`project and environment: "cert-manager" is a namespace of the cluster's own`,
+		},
+	} {
+		t.Run(why, func(t *testing.T) {
+			c, home := deployingProd(t)
+			dir := t.TempDir()
+			for name, content := range map[string]string{"deploy.yaml": tc.file, "deploy.other.yaml": "environment: manager\n", "chart/Chart.yaml": "apiVersion: v2\nname: web\nversion: 0.1.0\n"} {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Chdir(dir)
+			args := []string{"mooctl", "deploy"}
+			if tc.environment != "" {
+				args = append(args, tc.environment)
+			}
+			before := len(c.runs)
+			var out strings.Builder
+			env := fakeEnvFor(c, home, nil)
+			env.Orchestrator = nil
+			env.Stdout, env.Stderr = &out, &out
+			err := New(env).Run(t.Context(), args)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("deploy: %v, want %q", err, tc.want)
+			}
+			if len(c.runs) != before || c.locked || out.Len() != 0 {
+				t.Errorf("a refused deploy ran on the cluster: %v, locked: %t, and printed:\n%s", c.runs[before:], c.locked, out.String())
+			}
+		})
+	}
+}
+
 func TestDeployRefusesWhatTheOrchestratorCantRunBeforeAnythingElse(t *testing.T) {
 	c, home := deployingProd(t)
 	docker, dir := fakeDocker(t)
