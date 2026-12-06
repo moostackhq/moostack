@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/clientcmd"
@@ -57,6 +58,7 @@ type api struct {
 	client  kubernetes.Interface
 	streams kubernetes.Interface
 	dynamic dynamic.Interface
+	listed  metadata.Interface
 	mapper  *restmapper.DeferredDiscoveryRESTMapper
 }
 
@@ -91,6 +93,10 @@ func newAPI(config *rest.Config) (*api, error) {
 	if err != nil {
 		return nil, err
 	}
+	listed, err := metadata.NewForConfig(config)
+	if err != nil {
+		return nil, err
+	}
 	unbounded := rest.CopyConfig(config)
 	unbounded.Timeout = 0
 	streams, err := kubernetes.NewForConfig(unbounded)
@@ -102,6 +108,7 @@ func newAPI(config *rest.Config) (*api, error) {
 		client:  client,
 		streams: streams,
 		dynamic: dyn,
+		listed:  listed,
 		mapper:  restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(client.Discovery())),
 	}, nil
 }
@@ -172,11 +179,11 @@ func restConfig(kubeconfig []byte) (*rest.Config, bool) {
 	}, true
 }
 
-func (a *api) mapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
-	m, err := a.mapper.RESTMapping(gk, versions...)
+func (a *api) mapping(ctx context.Context, gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	m, err := a.mapper.RESTMappingWithContext(ctx, gk, versions...)
 	if meta.IsNoMatchError(err) {
-		a.mapper.Reset()
-		m, err = a.mapper.RESTMapping(gk, versions...)
+		a.mapper.ResetWithContext(ctx)
+		m, err = a.mapper.RESTMappingWithContext(ctx, gk, versions...)
 	}
 	return m, err
 }

@@ -1246,7 +1246,7 @@ func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing
 	for seed := range uint64(300) {
 		rng := rand.New(rand.NewPCG(seed, 15))
 		f := &orchestratortest.Fake{}
-		asked, own, served := map[string][]string{}, map[string][]string{}, map[string][]string{}
+		asked, own, served, joined := map[string][]string{}, map[string][]string{}, map[string][]string{}, map[string][]string{}
 		for step := range 25 {
 			app := model.App{Project: "acme", Environment: "main", Name: names[rng.IntN(len(names))]}
 			if rng.IntN(6) == 0 {
@@ -1257,16 +1257,18 @@ func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing
 				delete(asked, app.Name)
 				delete(own, app.Name)
 				delete(served, app.Name)
+				delete(joined, app.Name)
 				continue
 			}
 			if rng.IntN(3) > 0 {
 				app.Domain = domain
 			}
-			labels, hosts, at := []string{}, []string{}, []string{}
+			labels, hosts, at, names := []string{}, []string{}, []string{}, []string{}
 			for _, name := range containers {
 				if rng.IntN(2) == 0 {
 					continue
 				}
+				names = append(names, app.Name+"-"+name)
 				c := model.Container{Name: name, Image: "example.test/web:1", Port: 80}
 				switch rng.IntN(4) {
 				case 0:
@@ -1301,6 +1303,9 @@ func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing
 				for _, host := range hosts {
 					refused = refused || app.Domain != "" && slices.Contains(asked[other], strings.TrimSuffix(host, "."+domain))
 				}
+				for _, name := range names {
+					refused = refused || slices.Contains(joined[other], name)
+				}
 			}
 			checked := f.CheckOnCluster(ctx, app)
 			err := f.Deploy(ctx, app, func(orchestrator.Progress) {})
@@ -1309,7 +1314,7 @@ func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing
 			}
 			refusals[refused]++
 			if !refused {
-				asked[app.Name], own[app.Name], served[app.Name] = labels, hosts, at
+				asked[app.Name], own[app.Name], served[app.Name], joined[app.Name] = labels, hosts, at, names
 			}
 			apps, err := f.Apps(ctx)
 			if err != nil || len(apps) != len(served) {
@@ -1502,7 +1507,7 @@ func TestTheFakeTellsContainersOfOneNameAfterTheirAppsAsOneItemOfADrainWithTheRe
 	f := &orchestratortest.Fake{}
 	for _, app := range []model.App{
 		{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web-api", Replicas: 2}}},
-		{Project: "acme", Environment: "main", Name: "shop-web", Containers: []model.Container{{Name: "api"}}},
+		{Project: "acme", Environment: "other", Name: "shop-web", Containers: []model.Container{{Name: "api"}}},
 	} {
 		if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
@@ -1589,5 +1594,303 @@ func TestSequencesOfDeploysAndRemovalsOfTheFakeOverTwoEnvironmentsMatchAModel(t 
 				}
 			}
 		}
+	}
+}
+
+func TestADeployOfTheFakeIsRefusedForNamesThatJoinAsThoseOfWhatIsThereAndForNoOthers(t *testing.T) {
+	ctx := context.Background()
+	parts := []string{"a", "b", "a-b", "b-a", "a-a", "a-b-a"}
+	refused := map[string]int{}
+	for seed := range uint64(3000) {
+		rng := rand.New(rand.NewPCG(seed, 18))
+		pick := func() string { return parts[rng.IntN(len(parts))] }
+		app := func() model.App {
+			return model.App{Project: pick(), Environment: pick(), Name: pick(), Containers: []model.Container{{Name: pick(), Image: "example.test/web:1"}}}
+		}
+		there, second := app(), app()
+		if rng.IntN(2) == 0 {
+			second.Project, second.Environment = there.Project, there.Environment
+		}
+		switch x, y, z := pick(), pick(), pick(); rng.IntN(6) {
+		case 0:
+			there.Project, there.Environment, second.Project, second.Environment = x+"-"+y, z, x, y+"-"+z
+		case 1:
+			second.Project, second.Environment = there.Project, there.Environment
+			there.Name, there.Containers[0].Name, second.Name, second.Containers[0].Name = x+"-"+y, z, x, y+"-"+z
+		}
+		f := &orchestratortest.Fake{}
+		if err := f.Deploy(ctx, there, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("seed %d: Deploy of %+v onto nothing: %v", seed, there, err)
+		}
+		want, names := "", ""
+		switch together := there.Project == second.Project && there.Environment == second.Environment; {
+		case !together && there.Project+"-"+there.Environment == second.Project+"-"+second.Environment:
+			want, names = "environment", there.Project+"'s environment "+there.Environment+", named as "+second.Project+"'s environment "+second.Environment+" is"
+		case together && there.Name != second.Name && there.Name+"-"+there.Containers[0].Name == second.Name+"-"+second.Containers[0].Name:
+			want, names = "container", second.Name+"-"+second.Containers[0].Name+" is "+there.Name+"'s"
+		}
+		checked := f.CheckOnCluster(ctx, second)
+		err := f.Deploy(ctx, second, func(orchestrator.Progress) {})
+		for call, err := range map[string]error{"CheckOnCluster": checked, "Deploy": err} {
+			if (err != nil) != (want != "") || err != nil && !strings.Contains(err.Error(), names) {
+				t.Fatalf("seed %d: %s of %s's %s beside %s's %s: %v, want a refusal for its %q that says %q", seed, call, second.Ref(), second.Containers[0].Name, there.Ref(), there.Containers[0].Name, err, want, names)
+			}
+		}
+		apps, _ := f.Apps(ctx)
+		if has := want == "" && there.Ref() != second.Ref(); len(apps) != map[bool]int{false: 1, true: 2}[has] {
+			t.Fatalf("seed %d: after %s beside %s, refused for %q, the fake has the apps %+v", seed, second.Ref(), there.Ref(), want, apps)
+		}
+		refused[want]++
+	}
+	if refused["environment"] < 50 || refused["container"] < 50 || refused[""] < 500 {
+		t.Errorf("the deploys refused, by what for, were %v: too few of one to say anything", refused)
+	}
+}
+
+func TestTheFakeKeepsAnEnvironmentOnceItsLastAppIsRemovedAndItsNameForAnApp(t *testing.T) {
+	ctx := context.Background()
+	f := &orchestratortest.Fake{}
+	in := func(project, environment string) model.App {
+		return model.App{Project: project, Environment: environment, Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+	}
+	if err := f.Deploy(ctx, in("shop-eu", "prod"), func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Remove(ctx, in("shop-eu", "prod").Ref(), func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	want := "the cluster has shop-eu's environment prod, named as shop's environment eu-prod is; name the project or the environment otherwise"
+	if err := f.Deploy(ctx, in("shop", "eu-prod"), func(orchestrator.Progress) {}); err == nil || err.Error() != want {
+		t.Errorf("Deploy to an environment named as one whose last app was removed: %v, want %q", err, want)
+	}
+	if err := f.Deploy(ctx, in("shop-eu", "prod"), func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Deploy to the environment again: %v", err)
+	}
+	one := model.App{Project: "shop-eu", Environment: "prod", Name: "web-api", Containers: []model.Container{{Name: "v2", Image: "example.test/web:1"}}}
+	if err := f.Deploy(ctx, one, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	other := model.App{Project: "shop-eu", Environment: "prod", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}, {Name: "api-v2", Image: "example.test/web:1"}}}
+	if err, want := f.Deploy(ctx, other, func(orchestrator.Progress) {}), "deployment/web-api-v2 is web-api's; name web's otherwise"; err == nil || err.Error() != want {
+		t.Errorf("Deploy of a second container whose name joins as another app's: %v, want %q", err, want)
+	}
+	if got, _ := f.Running(ctx); len(got) != 2 {
+		t.Errorf("after the refusal the fake runs %+v, want web's one container and web-api's", got)
+	}
+}
+
+func TestADeployOfTheFakeIsRefusedForAnEnvironmentsNameOrAJoinedNameDeployedWhileItToldItsFirstStep(t *testing.T) {
+	ctx := context.Background()
+	in := func(project, environment, app, container string) model.App {
+		return model.App{Project: project, Environment: environment, Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1"}}}
+	}
+	for what, c := range map[string]struct {
+		first, second model.App
+		want          string
+	}{
+		"an environment's name": {in("shop-eu", "prod", "web", "web"), in("shop", "eu-prod", "web", "web"),
+			"the cluster has shop's environment eu-prod, named as shop-eu's environment prod is; name the project or the environment otherwise"},
+		"a joined name": {in("acme", "main", "shop-web", "api"), in("acme", "main", "shop", "web-api"),
+			"deployment/shop-web-api is shop's; name shop-web's otherwise"},
+	} {
+		f := &orchestratortest.Fake{}
+		var between error
+		err := f.Deploy(ctx, c.first, func(p orchestrator.Progress) {
+			if p.Step == orchestrator.Applying {
+				between = f.Deploy(ctx, c.second, func(orchestrator.Progress) {})
+			}
+		})
+		if between != nil || err == nil || err.Error() != c.want {
+			t.Errorf("%s: the deploy made during the first step: %v; the deploy that told the step: %v, want it refused with %q", what, between, err, c.want)
+		}
+		apps, _ := f.Apps(ctx)
+		if len(apps) != 1 || apps[0].Ref() != c.second.Ref() {
+			t.Errorf("%s: the apps after the two deploys at once are %+v, want %s alone", what, apps, c.second.Ref())
+		}
+		if err := f.CheckOnCluster(ctx, c.first); err == nil || err.Error() != c.want {
+			t.Errorf("%s: CheckOnCluster of the refused app after: %v, want %q", what, err, c.want)
+		}
+	}
+}
+
+func TestTheFakeRefusesAVolumeOrAScheduledCommandWhoseNameJoinsAsAnotherAppsAndNoneOfAnotherKind(t *testing.T) {
+	ctx := context.Background()
+	app := func(name, container, volume, cron string) model.App {
+		c := model.Container{Name: container, Image: "example.test/web:1"}
+		if volume != "" {
+			c.Volumes = []model.Volume{{Name: volume, Path: "/data"}}
+		}
+		if cron != "" {
+			c.Cron = []model.Cron{{Name: cron, Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}}
+		}
+		return model.App{Project: "acme", Environment: "main", Name: name, Containers: []model.Container{c}}
+	}
+	for what, c := range map[string]struct {
+		there, second model.App
+		want          string
+	}{
+		"a volume":                                   {app("shop", "web", "api-data", ""), app("shop-web", "api", "data", ""), "persistentvolumeclaim/shop-web-api-data is shop's; name shop-web's otherwise"},
+		"a scheduled command":                        {app("shop", "web", "", "api-nightly"), app("shop-web", "api", "", "nightly"), "cronjob/shop-web-api-nightly is shop's; name shop-web's otherwise"},
+		"a volume named as a scheduled command":      {app("shop", "web", "api-data", ""), app("shop-web", "api", "", "data"), ""},
+		"a container named as a volume":              {app("shop", "web", "api", ""), app("shop-web", "api", "", ""), ""},
+		"a volume of the same name in another app":   {app("shop", "web", "data", ""), app("blog", "web", "data", ""), ""},
+		"a scheduled command named as a container's": {app("shop", "web", "", "api"), app("shop-web", "api", "", ""), ""},
+	} {
+		f := &orchestratortest.Fake{}
+		if err := f.Deploy(ctx, c.there, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		for call, err := range map[string]error{
+			"CheckOnCluster": f.CheckOnCluster(ctx, c.second),
+			"Deploy":         f.Deploy(ctx, c.second, func(orchestrator.Progress) {}),
+		} {
+			if c.want == "" && err != nil || c.want != "" && (err == nil || err.Error() != c.want) {
+				t.Errorf("%s of an app with %s: %v, want %q", call, what, err, c.want)
+			}
+		}
+	}
+}
+
+func TestTheFakeKeepsTheNameOfAVolumeAnAppDroppedUntilTheAppIsRemoved(t *testing.T) {
+	ctx := context.Background()
+	app := func(name, container, volume string) model.App {
+		c := model.Container{Name: container, Image: "example.test/web:1"}
+		if volume != "" {
+			c.Volumes = []model.Volume{{Name: volume, Path: "/data"}}
+		}
+		return model.App{Project: "acme", Environment: "main", Name: name, Containers: []model.Container{c}}
+	}
+	f := &orchestratortest.Fake{}
+	for _, there := range []model.App{app("shop", "web", "api-data"), app("shop", "web", ""), app("shop", "other", "")} {
+		if err := f.Deploy(ctx, there, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	taking := app("shop-web", "api", "data")
+	for call, err := range map[string]error{
+		"CheckOnCluster": f.CheckOnCluster(ctx, taking),
+		"Deploy":         f.Deploy(ctx, taking, func(orchestrator.Progress) {}),
+	} {
+		if want := "persistentvolumeclaim/shop-web-api-data is shop's; name shop-web's otherwise"; err == nil || err.Error() != want {
+			t.Errorf("%s of an app whose volume's name joins as that of a volume another app dropped: %v, want %q", call, err, want)
+		}
+	}
+	if err := f.Deploy(ctx, app("shop", "web", "api-data"), func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Deploy of the app with the volume it dropped: %v", err)
+	}
+	if err := f.Remove(ctx, ref("shop"), func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Deploy(ctx, app("shop", "web", ""), func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Deploy(ctx, taking, func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Deploy once the app that dropped the volume was removed, and deployed again without it: %v", err)
+	}
+}
+
+func TestTheFakeKeepsNoVolumesNameOfADeployRefusedAfterItsFirstStepAndARemovalFreesOneEnvironmentsAlone(t *testing.T) {
+	ctx := context.Background()
+	app := func(environment, name, container, volume string) model.App {
+		c := model.Container{Name: container, Image: "example.test/web:1"}
+		if volume != "" {
+			c.Volumes = []model.Volume{{Name: volume, Path: "/data"}}
+		}
+		return model.App{Project: "acme", Environment: environment, Name: name, Containers: []model.Container{c}}
+	}
+	f := &orchestratortest.Fake{}
+	err := f.Deploy(ctx, app("main", "shop", "web-api", "x"), func(p orchestrator.Progress) {
+		if p.Step == orchestrator.Applying {
+			if err := f.Deploy(ctx, app("main", "shop-web", "api", ""), func(orchestrator.Progress) {}); err != nil {
+				t.Errorf("the deploy made during the first step: %v", err)
+			}
+		}
+	})
+	if err == nil {
+		t.Fatal("the deploy whose joined name was taken while it told its first step succeeded")
+	}
+	if err := f.Deploy(ctx, app("main", "shop", "web", "y"), func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Deploy of the refused app under another container: %v", err)
+	}
+	if err := f.CheckOnCluster(ctx, app("main", "shop-web", "api", "x")); err != nil {
+		t.Errorf("CheckOnCluster of a volume named as the refused deploy's, in its environment: %v", err)
+	}
+
+	f = &orchestratortest.Fake{}
+	for _, environment := range []string{"main", "other"} {
+		for _, volume := range []string{"api-data", ""} {
+			if err := f.Deploy(ctx, app(environment, "shop", "web", volume), func(orchestrator.Progress) {}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := f.Remove(ctx, app("main", "shop", "web", "").Ref(), func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CheckOnCluster(ctx, app("main", "shop-web", "api", "data")); err != nil {
+		t.Errorf("CheckOnCluster in the environment the app was removed from: %v", err)
+	}
+	if err := f.CheckOnCluster(ctx, app("other", "shop-web", "api", "data")); err == nil {
+		t.Error("CheckOnCluster in the environment the app is still in, where it dropped the volume: no error")
+	}
+}
+
+func TestTheFakeKeepsAnAppsNamesAsDeployedWhateverTheCallerDoesWithItsValueAfter(t *testing.T) {
+	ctx := context.Background()
+	f := &orchestratortest.Fake{}
+	there := model.App{Project: "acme", Environment: "main", Name: "shop", Images: map[string]string{"web": "example.test/built:1"}, Containers: []model.Container{{
+		Name: "web", Image: "example.test/web:1",
+		Volumes: []model.Volume{{Name: "api-data", Path: "/data"}},
+		Cron:    []model.Cron{{Name: "api-nightly", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}},
+	}}}
+	if err := f.Deploy(ctx, there, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	there.Containers[0].Volumes[0].Name, there.Containers[0].Cron[0].Name = "other", "other"
+	there.Images["web"] = "example.test/web:2"
+	if apps, err := f.Apps(ctx); err != nil || len(apps) != 1 || !slices.Contains(apps[0].Images, "example.test/built:1") || slices.Contains(apps[0].Images, "example.test/web:2") {
+		t.Errorf("Apps after the caller changed the images of its own value: %+v, %v; want the image deployed", apps, err)
+	}
+	for kind, taking := range map[string]model.Container{
+		"volume":            {Name: "api", Image: "example.test/web:1", Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+		"scheduled command": {Name: "api", Image: "example.test/web:1", Cron: []model.Cron{{Name: "nightly", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}}},
+	} {
+		app := model.App{Project: "acme", Environment: "main", Name: "shop-web", Containers: []model.Container{taking}}
+		if err := f.CheckOnCluster(ctx, app); err == nil {
+			t.Errorf("CheckOnCluster of a %s named as the one the app was deployed with, after the caller renamed its own: no error", kind)
+		}
+	}
+}
+
+func TestTheFakeRefusesAChartWhoseNameJoinsAsThatOfAnotherAppsChartInAnyEnvironment(t *testing.T) {
+	ctx := context.Background()
+	chart := func(environment, name string) model.App {
+		return model.App{Project: "acme", Environment: environment, Name: name, Chart: "chart"}
+	}
+	f := &orchestratortest.Fake{}
+	if err := f.Deploy(ctx, chart("prod-web", "api"), func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	want := "the cluster has a chart acme-prod-web-api that isn't the one of acme/prod/web-api; name the project, the environment or the app otherwise"
+	for call, err := range map[string]error{
+		"CheckOnCluster": f.CheckOnCluster(ctx, chart("prod", "web-api")),
+		"Deploy":         f.Deploy(ctx, chart("prod", "web-api"), func(orchestrator.Progress) {}),
+	} {
+		if err == nil || err.Error() != want {
+			t.Errorf("%s of a chart whose name another app's chart has: %v, want %q", call, err, want)
+		}
+	}
+	containers := model.App{Project: "acme", Environment: "prod", Name: "web-api", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+	if err := f.Deploy(ctx, containers, func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Deploy of an app of containers named as the chart's: %v", err)
+	}
+	if err := f.Deploy(ctx, chart("prod-web", "api"), func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Deploy of the chart's own app again: %v", err)
+	}
+	if err := f.Remove(ctx, chart("prod-web", "api").Ref(), func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CheckOnCluster(ctx, chart("prod", "web-api")); err != nil {
+		t.Errorf("CheckOnCluster once the other chart's app is removed: %v", err)
 	}
 }

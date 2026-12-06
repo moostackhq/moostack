@@ -99,8 +99,14 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 	for name, c := range map[string]struct {
 		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
 		lose    bool
+		refuse  bool
 		want    string
 	}{
+		"a deploy the cluster refuses once it told that it applies": {
+			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
+			refuse:  true,
+			want:    "Deploying web to prod\n✓ Connecting to prod\n✗ Applying web\n",
+		},
 		"a deploy that succeeds": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
 			want:    "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✓ Waiting for certificates\n",
@@ -108,6 +114,12 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 		"a host that gets no certificate": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.unissued = "api.example.com" },
 			want:    "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\nWarning: api.example.com has no certificate yet: the challenge is pending\n✓ Waiting for certificates\n",
+		},
+		"a deploy the cluster refuses before anything is built": {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+				c.orch.Fake.Fail("CheckOnCluster", errors.New("deployment/shop-web-api is shop's; name web's otherwise"))
+			},
+			want: "Deploying web to prod\n✗ Connecting to prod\n",
 		},
 		"a deploy the cluster fails": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
@@ -159,6 +171,11 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 					return losingTheLock{Orchestrator: cluster.orchestrator(h), c: cluster, cert: true}
 				}
 			}
+			if c.refuse {
+				env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
+					return refusingOnceItApplies{cluster.orchestrator(h)}
+				}
+			}
 			written := onTerminal(t, func(stderr *os.File, so func() string) {
 				env.Stderr = stderr
 				done := make(chan struct{})
@@ -183,6 +200,15 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 			}
 		})
 	}
+}
+
+type refusingOnceItApplies struct {
+	orchestrator.Orchestrator
+}
+
+func (refusingOnceItApplies) Deploy(_ context.Context, _ model.App, tell func(orchestrator.Progress)) error {
+	tell(orchestrator.Progress{Step: orchestrator.Applying})
+	return errors.New("deployment/web-api is shop's; name web's otherwise")
 }
 
 func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {

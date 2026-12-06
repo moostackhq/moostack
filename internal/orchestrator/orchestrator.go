@@ -143,6 +143,18 @@ func DefaultHostServed(app, container, host, other string) error {
 	return fmt.Errorf("%s, the default host of %s's %s, is a host of %s already; give that host up or rename the container", host, app, container, other)
 }
 
+func Taken(object, owner, app string) error {
+	return fmt.Errorf("%s is %s's; name %s's otherwise", object, owner, app)
+}
+
+func ChartTaken(name string, app model.AppRef) error {
+	return fmt.Errorf("the cluster has a chart %s that isn't the one of %s; name the project, the environment or the app otherwise", name, app)
+}
+
+func EnvironmentTaken(project, environment string, app model.AppRef) error {
+	return fmt.Errorf("the cluster has %s's environment %s, named as %s's environment %s is; name the project or the environment otherwise", project, environment, app.Project, app.Environment)
+}
+
 func DefaultHostUnder(app, container, domain string) (string, error) {
 	label := model.DefaultHostLabel(app, container)
 	host := label + "." + domain

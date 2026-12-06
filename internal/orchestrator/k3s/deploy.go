@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -19,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/validation"
+	"k8s.io/apimachinery/pkg/api/validation/path"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -35,6 +38,7 @@ var (
 	certificates = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
 	challenges   = schema.GroupVersionResource{Group: "acme.cert-manager.io", Version: "v1", Resource: "challenges"}
 	helmCharts   = schema.GroupVersionResource{Group: "helm.cattle.io", Version: "v1", Resource: "helmcharts"}
+	definitions  = schema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
 )
 
 const (
@@ -44,20 +48,326 @@ const (
 	certificateTimeout    = 2 * time.Minute
 	stoppingRead          = 5 * time.Second
 	chartFailures         = 3
+	changeTimeout         = time.Minute
 )
 
 func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	if err := b.Check(app); err != nil {
+	objs, err := objectsOf(app)
+	if err != nil {
+		return err
+	}
+	cluster, err := parse(objs.cluster)
+	if err != nil {
+		return err
+	}
+	own, err := parse(objs.own)
+	if err != nil {
 		return err
 	}
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
 	}
-	return causeIfEnded(ctx, a.checkDefaultHosts(ctx, app))
+	if err := a.checkDefaultHosts(ctx, app); err != nil {
+		return causeIfEnded(ctx, err)
+	}
+	_, err = a.plan(ctx, app, cluster, own, true)
+	return causeIfEnded(ctx, err)
+}
+
+type plan struct {
+	planned, before, made, shared []string
+	fresh                         bool
+}
+
+func (a *api) plan(ctx context.Context, app model.App, cluster, own []*unstructured.Unstructured, starting bool) (plan, error) {
+	ns := namespace(app)
+	a.mapper.ResetWithContext(ctx)
+	var p plan
+	var served, defined map[string]bool
+	var missing []string
+	toCome := func(group string, err error) (bool, error) {
+		if !meta.IsNoMatchError(err) || !starting {
+			return false, nil
+		}
+		if served == nil {
+			groups, err := a.client.Discovery().ServerGroupsWithContext(ctx)
+			if err != nil {
+				return false, fmt.Errorf("reading the cluster's kinds: %w", err)
+			}
+			served = map[string]bool{"": true}
+			for _, g := range groups.Groups {
+				served[g.Name] = true
+			}
+			if _, missing, err = a.services(ctx); err != nil {
+				return false, err
+			}
+		}
+		if len(missing) == 0 || !served[group] {
+			return len(missing) > 0, nil
+		}
+		if defined == nil {
+			list, err := a.listed.Resource(definitions).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return false, fmt.Errorf("reading the cluster's kinds: %w", err)
+			}
+			defined = map[string]bool{}
+			for _, d := range list.Items {
+				_, of, _ := strings.Cut(d.Name, ".")
+				defined[of] = true
+			}
+		}
+		return defined[group], nil
+	}
+	unmatched := map[schema.GroupVersionKind]error{}
+	var deferred []*unstructured.Unstructured
+	for _, o := range own {
+		kind := o.GroupVersionKind()
+		var mapping *meta.RESTMapping
+		err, seen := unmatched[kind]
+		if !seen {
+			if mapping, err = a.mapping(ctx, kind.GroupKind(), kind.Version); meta.IsNoMatchError(err) {
+				unmatched[kind] = err
+			}
+		}
+		if later, failed := toCome(kind.Group, err); failed != nil {
+			return plan{}, failed
+		} else if !later {
+			if err != nil {
+				return plan{}, fmt.Errorf("%s: %w", kindAndName(o), err)
+			}
+			if mapping.Scope.Name() != meta.RESTScopeNameNamespace {
+				return plan{}, fmt.Errorf("%s isn't in a namespace; an app's manifests hold only objects of its namespace", kindAndName(o))
+			}
+		} else if !seen {
+			deferred = append(deferred, o)
+		}
+		o.SetNamespace(ns)
+		p.planned = append(p.planned, recorded(o))
+	}
+	p.fresh = true
+	for _, o := range cluster {
+		live, err := a.live(ctx, o)
+		if later, failed := toCome(o.GroupVersionKind().Group, err); failed != nil {
+			return plan{}, failed
+		} else if later {
+			continue
+		}
+		if err == nil && live != nil {
+			p.fresh = p.fresh && live.GetKind() != "Namespace"
+			err = anothers(app, live)
+		}
+		if err != nil {
+			return plan{}, err
+		}
+	}
+	if p.fresh {
+		for _, o := range deferred {
+			mapping, err := a.mapping(ctx, o.GroupVersionKind().GroupKind())
+			if err != nil && !meta.IsNoMatchError(err) {
+				return plan{}, fmt.Errorf("%s: %w", kindAndName(o), err)
+			}
+			if err == nil && mapping.Scope.Name() != meta.RESTScopeNameNamespace {
+				return plan{}, fmt.Errorf("%s isn't in a namespace; an app's manifests hold only objects of its namespace", kindAndName(o))
+			}
+		}
+		return p, nil
+	}
+	record := "ConfigMap/" + recordOf(app.Name)
+	var err error
+	if p.before, p.made, p.shared, err = a.left(ctx, app.Ref()); err != nil {
+		return plan{}, err
+	}
+	all := append([]string{record}, union(p.planned, p.before)...)
+	there, err := a.holders(ctx, app.Ref(), all)
+	if err != nil {
+		return plan{}, err
+	}
+	another := func(o held) bool { return o.owner != app.Name && o.owner+o.release != "" }
+	for _, entry := range all[:1+len(p.planned)] {
+		switch o := there[entry]; {
+		case o.lost != nil:
+			kind, name, _ := strings.Cut(entry, "/")
+			kind, _, _ = strings.Cut(kind, ".")
+			return plan{}, fmt.Errorf("%s/%s: %w", strings.ToLower(kind), name, o.lost)
+		case o.unscoped:
+			kind, name, _ := strings.Cut(entry, "/")
+			kind, _, _ = strings.Cut(kind, ".")
+			return plan{}, fmt.Errorf("%s/%s isn't in a namespace; an app's manifests hold only objects of its namespace", strings.ToLower(kind), name)
+		case another(o):
+			return plan{}, taken(app.Ref(), entry, o.owner, o.release)
+		}
+	}
+	for _, entry := range all {
+		switch {
+		case !there[entry].leaving, another(there[entry]), has(p.made, entry) && !has(p.planned, entry):
+		case entry == record || has(p.before, entry):
+			return plan{}, fmt.Errorf("%s is being removed; remove it again, then deploy it", app.Name)
+		default:
+			kind, name, _ := strings.Cut(entry, "/")
+			kind, _, _ = strings.Cut(kind, ".")
+			return plan{}, fmt.Errorf("%s/%s is being deleted; deploy %s once it is gone", strings.ToLower(kind), name, app.Name)
+		}
+	}
+	return p, nil
+}
+
+func ofSet(s appsv1.StatefulSet, claim string) bool {
+	for _, t := range s.Spec.VolumeClaimTemplates {
+		ordinal, of := strings.CutPrefix(claim, t.Name+"-"+s.Name+"-")
+		if n, err := strconv.ParseUint(ordinal, 10, 31); of && err == nil && strconv.FormatUint(n, 10) == ordinal {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *lineage) user(app model.AppRef, entry string, o metav1.Object) (owner, release string) {
+	if owner, release = l.of(o); owner+release != "" || l.err != nil {
+		return owner, release
+	}
+	switch kind, name, _ := strings.Cut(entry, "/"); kind {
+	case claimKind:
+		return l.claimant(app, name)
+	case "Secret":
+		owner, release = l.issuer(name, o.GetAnnotations()[certificateAnnotation])
+	}
+	if owner == app.Name {
+		return "", ""
+	}
+	return owner, release
+}
+
+func (l *lineage) claimant(app model.AppRef, claim string) (owner, release string) {
+	if l.sets == nil {
+		sets, err := l.a.client.AppsV1().StatefulSets(l.namespace).List(l.ctx, metav1.ListOptions{})
+		if err != nil {
+			l.err = cmp.Or(l.err, fmt.Errorf("listing %s's statefulsets: %w", app.Name, err))
+			return "", ""
+		}
+		l.sets = append([]appsv1.StatefulSet{}, sets.Items...)
+	}
+	for _, s := range l.sets {
+		if !ofSet(s, claim) {
+			continue
+		}
+		if owner, release = l.of(&s); owner != app.Name && owner+release != "" {
+			return owner, release
+		}
+	}
+	return "", ""
+}
+
+func (l *lineage) issuer(secret, certificate string) (owner, release string) {
+	if len(validation.NameIsDNSSubdomain(certificate, false)) > 0 {
+		return "", ""
+	}
+	c, err := l.a.dynamic.Resource(certificates).Namespace(l.namespace).Get(l.ctx, certificate, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", ""
+	}
+	if err != nil {
+		l.err = cmp.Or(l.err, fmt.Errorf("reading certificate/%s: %w", certificate, err))
+		return "", ""
+	}
+	if of, _, _ := unstructured.NestedString(c.Object, "spec", "secretName"); of != secret {
+		return "", ""
+	}
+	return l.of(c)
+}
+
+type held struct {
+	owner, release string
+	leaving        bool
+	unscoped       bool
+	lost           error
+}
+
+func (a *api) holders(ctx context.Context, app model.AppRef, entries []string) (map[string]held, error) {
+	ns := namespaceOf(app.Project, app.Environment)
+	whose := a.lineage(ctx, ns)
+	listed := map[schema.GroupVersionResource]map[string]*metav1.PartialObjectMetadata{}
+	there := map[string]held{}
+	mapped := map[string]*meta.RESTMapping{}
+	lost := map[schema.GroupVersionResource]error{}
+	for _, entry := range entries {
+		kind, name, _ := strings.Cut(entry, "/")
+		mapping, seen := mapped[kind]
+		if !seen {
+			var err error
+			if mapping, err = a.mapping(ctx, schema.ParseGroupKind(kind)); err != nil && !meta.IsNoMatchError(err) {
+				return nil, fmt.Errorf("reading %s: %w", entry, err)
+			}
+			mapped[kind] = mapping
+		}
+		if mapping == nil {
+			continue
+		}
+		if mapping.Scope.Name() != meta.RESTScopeNameNamespace {
+			there[entry] = held{unscoped: true}
+			continue
+		}
+		kept := a.listed.Resource(mapping.Resource).Namespace(ns)
+		objects, read := listed[mapping.Resource]
+		if !read {
+			list, err := kept.List(ctx, metav1.ListOptions{})
+			switch {
+			case apierrors.IsForbidden(err), apierrors.IsMethodNotSupported(err):
+			case apierrors.IsNotFound(err):
+				lost[mapping.Resource] = err
+			case err != nil:
+				return nil, fmt.Errorf("reading %s: %w", entry, err)
+			default:
+				objects = map[string]*metav1.PartialObjectMetadata{}
+				for i := range list.Items {
+					objects[list.Items[i].Name] = &list.Items[i]
+				}
+			}
+			listed[mapping.Resource] = objects
+		}
+		if gone := lost[mapping.Resource]; gone != nil {
+			there[entry] = held{lost: gone}
+			continue
+		}
+		o, is := objects[name]
+		if objects == nil {
+			var err error
+			o, err = kept.Get(ctx, name, metav1.GetOptions{})
+			if is = err == nil; err != nil && !apierrors.IsNotFound(err) {
+				return nil, fmt.Errorf("reading %s: %w", entry, err)
+			}
+		}
+		if !is {
+			continue
+		}
+		owner, release := whose.user(app, entry, o)
+		if whose.err != nil {
+			return nil, fmt.Errorf("reading %s: %w", entry, whose.err)
+		}
+		there[entry] = held{owner: owner, release: release, leaving: o.DeletionTimestamp != nil}
+	}
+	return there, nil
+}
+
+func anothers(app model.App, live *unstructured.Unstructured) error {
+	ns := namespace(app)
+	switch l := live.GetLabels(); {
+	case live.GetKind() != "Namespace" && !labels.SelectorFromSet(chartLabels(app.Ref())).Matches(labels.Set(l)):
+		return orchestrator.ChartTaken(live.GetName(), app.Ref())
+	case live.GetKind() != "Namespace":
+	case maps.Equal(namespaceLabels(l[projectLabel], l[environmentLabel]), namespaceLabels(app.Project, app.Environment)):
+		if live.GetDeletionTimestamp() != nil {
+			return fmt.Errorf("the namespace %s is being removed; deploy %s once it is gone", ns, app.Name)
+		}
+	case namespaceOf(l[projectLabel], l[environmentLabel]) == ns:
+		return orchestrator.EnvironmentTaken(l[projectLabel], l[environmentLabel], app.Ref())
+	default:
+		return fmt.Errorf("the cluster has a namespace %s that isn't the one of %s's environment %s; name the project or the environment otherwise", ns, app.Project, app.Environment)
+	}
+	return nil
 }
 
 func (a *api) checkDefaultHosts(ctx context.Context, app model.App) error {
@@ -264,7 +574,7 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 	if err != nil {
 		return fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
 	}
-	record, err := a.entries(app, m)
+	record, err := a.entries(ctx, app, m)
 	if err != nil {
 		return err
 	}
@@ -394,7 +704,11 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 		}
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Applying})
-	if err := a.apply(ctx, app, cluster, own); err != nil {
+	p, err := a.plan(ctx, app, cluster, own, false)
+	if err != nil {
+		return err
+	}
+	if err := a.apply(ctx, app, cluster, own, p); err != nil {
 		return err
 	}
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
@@ -439,66 +753,27 @@ func recorded(o *unstructured.Unstructured) string {
 	return o.GroupVersionKind().GroupKind().String() + "/" + o.GetName()
 }
 
-func (a *api) apply(ctx context.Context, app model.App, cluster, own []*unstructured.Unstructured) error {
+func (a *api) apply(ctx context.Context, app model.App, cluster, own []*unstructured.Unstructured, p plan) error {
 	ns := namespace(app)
-	var planned []string
-	for _, o := range own {
-		mapping, err := a.mapping(o.GroupVersionKind().GroupKind(), o.GroupVersionKind().Version)
-		if err != nil {
-			return fmt.Errorf("%s: %w", kindAndName(o), err)
-		}
-		if mapping.Scope.Name() != meta.RESTScopeNameNamespace {
-			return fmt.Errorf("%s isn't in a namespace; an app's manifests hold only objects of its namespace", kindAndName(o))
-		}
-		o.SetNamespace(ns)
-		planned = append(planned, recorded(o))
-	}
-	theirs := func(live *unstructured.Unstructured) error {
-		switch l := live.GetLabels(); {
-		case live.GetKind() != "Namespace" && !labels.SelectorFromSet(chartLabels(app.Ref())).Matches(labels.Set(l)):
-			return fmt.Errorf("the cluster has a chart %s that isn't the one of %s; name the project, the environment or the app otherwise", live.GetName(), app.Ref())
-		case live.GetKind() != "Namespace":
-		case !maps.Equal(namespaceLabels(l[projectLabel], l[environmentLabel]), namespaceLabels(app.Project, app.Environment)):
-			return fmt.Errorf("the cluster has a namespace %s that isn't the one of %s's environment %s; name the project or the environment otherwise", ns, app.Project, app.Environment)
-		case live.GetDeletionTimestamp() != nil:
-			return fmt.Errorf("the namespace %s is being removed; deploy %s once it is gone", ns, app.Name)
-		}
-		return nil
-	}
 	for _, o := range cluster {
-		live, err := a.live(ctx, o)
-		if err == nil && live != nil {
-			err = theirs(live)
+		if o.GetKind() != "Namespace" || !p.fresh {
+			continue
 		}
+		r, err := a.resource(ctx, o)
 		if err != nil {
 			return err
 		}
-	}
-	for _, entry := range append([]string{"ConfigMap/" + recordOf(app.Name)}, planned...) {
-		owner, release, uid, err := a.owner(ctx, app.Ref(), entry)
-		if err != nil {
-			return fmt.Errorf("reading %s: %w", entry, err)
-		}
-		if uid != "" && owner != app.Name && owner+release != "" {
-			return taken(app.Ref(), entry, owner, release)
-		}
-	}
-	before, made, shared, err := a.left(ctx, app.Ref())
-	if err != nil {
-		return err
-	}
-	for _, entry := range before {
-		if has(made, entry) {
-			continue
-		}
-		leaving, err := a.recordedLeaving(ctx, ns, entry)
-		if err != nil {
-			return fmt.Errorf("reading %s's %s: %w", app.Name, entry, err)
-		}
-		if leaving {
-			return fmt.Errorf("%s is being removed; remove it again, then deploy it", app.Name)
+		_, err = r.Create(ctx, o, metav1.CreateOptions{FieldManager: fieldManager})
+		if apierrors.IsAlreadyExists(err) {
+			if p, err = a.plan(ctx, app, cluster, own, false); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return fmt.Errorf("%s: %w", kindAndName(o), err)
 		}
 	}
+	planned, before, made, shared := slices.Clone(p.planned), p.before, p.made, p.shared
+	theirs := func(live *unstructured.Unstructured) error { return anothers(app, live) }
 	for _, o := range cluster {
 		if o.GetKind() != "Namespace" {
 			continue
@@ -513,7 +788,7 @@ func (a *api) apply(ctx context.Context, app model.App, cluster, own []*unstruct
 		}
 	}
 	before = union(before, made)
-	if err := a.writeRecord(ctx, app.Ref(), union(before, planned)); err != nil {
+	if err := a.writeRecord(ctx, app.Ref(), union(before, planned), true); err != nil {
 		return err
 	}
 	for _, o := range cluster {
@@ -525,15 +800,16 @@ func (a *api) apply(ctx context.Context, app model.App, cluster, own []*unstruct
 		}
 	}
 	for _, o := range own {
-		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
+		if err := a.putOwn(ctx, app.Ref(), o, true); err != nil {
 			return fmt.Errorf("applying %s's objects: %w", app.Name, err)
 		}
 	}
+	whose := a.lineage(ctx, ns)
 	for _, entry := range before {
 		if has(planned, entry) {
 			continue
 		}
-		owner, release, uid, err := a.owner(ctx, app.Ref(), entry)
+		owner, release, uid, err := a.owner(ctx, whose, app.Ref(), entry)
 		if err != nil {
 			return fmt.Errorf("reading %s's %s, which it no longer has: %w", app.Name, entry, err)
 		}
@@ -548,21 +824,29 @@ func (a *api) apply(ctx context.Context, app model.App, cluster, own []*unstruct
 			return fmt.Errorf("deleting %s's %s, which it no longer has: %w", app.Name, entry, err)
 		}
 	}
-	return a.writeRecord(ctx, app.Ref(), planned)
+	return a.writeRecord(ctx, app.Ref(), planned, true)
 }
 
 func taken(app model.AppRef, entry, owner, release string) error {
-	whose := owner + "'s"
-	if owner == "" {
-		whose = "of the Helm release " + release
+	printed := func(name string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, name)
 	}
 	kind, name, _ := strings.Cut(entry, "/")
 	kind, _, _ = strings.Cut(kind, ".")
-	return fmt.Errorf("%s/%s is %s; name %s's otherwise", strings.ToLower(kind), name, whose, app.Name)
+	object := strings.ToLower(kind) + "/" + name
+	if owner == "" {
+		return fmt.Errorf("%s is of the Helm release %s; name %s's otherwise", object, printed(release), app.Name)
+	}
+	return orchestrator.Taken(object, printed(owner), app.Name)
 }
 
 func (a *api) live(ctx context.Context, o *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-	r, err := a.resource(o)
+	r, err := a.resource(ctx, o)
 	if err != nil {
 		return nil, err
 	}
@@ -576,9 +860,9 @@ func (a *api) live(ctx context.Context, o *unstructured.Unstructured) (*unstruct
 	return live, nil
 }
 
-func (a *api) resource(o *unstructured.Unstructured) (dynamic.ResourceInterface, error) {
+func (a *api) resource(ctx context.Context, o *unstructured.Unstructured) (dynamic.ResourceInterface, error) {
 	gvk := o.GroupVersionKind()
-	mapping, err := a.mapping(gvk.GroupKind(), gvk.Version)
+	mapping, err := a.mapping(ctx, gvk.GroupKind(), gvk.Version)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", kindAndName(o), err)
 	}
@@ -589,11 +873,16 @@ func (a *api) resource(o *unstructured.Unstructured) (dynamic.ResourceInterface,
 }
 
 func (a *api) put(ctx context.Context, o *unstructured.Unstructured, theirs func(live *unstructured.Unstructured) error) error {
-	r, err := a.resource(o)
+	r, err := a.resource(ctx, o)
 	if err != nil {
 		return err
 	}
-	for range 3 {
+	given, _, _ := unstructured.NestedFieldNoCopy(o.Object, "metadata", "resourceVersion")
+	asRead := given == nil || given == ""
+	until := time.Now().Add(changeTimeout)
+	var changed error
+	var kept types.UID
+	for makes := 0; ; {
 		live, err := a.live(ctx, o)
 		if err != nil {
 			return err
@@ -602,25 +891,52 @@ func (a *api) put(ctx context.Context, o *unstructured.Unstructured, theirs func
 			if err := theirs(live); err != nil {
 				return err
 			}
+			if kept != "" && live.GetUID() != kept {
+				return fmt.Errorf("%s: %w", kindAndName(o), changed)
+			}
 		} else {
+			if makes++; makes > 5 {
+				return fmt.Errorf("%s: another keeps making it", kindAndName(o))
+			}
 			made := o.DeepCopy()
 			made.SetUID("")
-			live, err = r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager})
-			if apierrors.IsAlreadyExists(err) {
-				continue
+			if asRead {
+				made.SetResourceVersion("")
 			}
-			if err != nil {
+			live, err = r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager})
+			if err != nil && !apierrors.IsAlreadyExists(err) {
 				return fmt.Errorf("%s: %w", kindAndName(o), err)
 			}
 		}
-		o.SetUID(live.GetUID())
-		applied, err := r.Apply(ctx, o.GetName(), o, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
-		if err != nil {
-			return fmt.Errorf("%s: %w", kindAndName(o), err)
+		if live != nil {
+			o.SetUID(live.GetUID())
+			if asRead {
+				o.SetResourceVersion(live.GetResourceVersion())
+			}
+			applied, err := r.Apply(ctx, o.GetName(), o, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+			if err == nil {
+				return a.asApplied(ctx, r, applied)
+			}
+			if !asRead || !apierrors.IsConflict(err) {
+				return fmt.Errorf("%s: %w", kindAndName(o), err)
+			}
+			now, read := a.live(ctx, o)
+			if read != nil {
+				return read
+			}
+			if now == nil || now.GetUID() != live.GetUID() {
+				return fmt.Errorf("%s: %w", kindAndName(o), err)
+			}
+			if changed, kept = err, live.GetUID(); time.Now().After(until) {
+				return fmt.Errorf("%s: %w", kindAndName(o), changed)
+			}
 		}
-		return a.asApplied(ctx, r, applied)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s: %w", kindAndName(o), cmp.Or(changed, context.Cause(ctx)))
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	return fmt.Errorf("%s: another keeps making it", kindAndName(o))
 }
 
 func (a *api) asApplied(ctx context.Context, r dynamic.ResourceInterface, o *unstructured.Unstructured) error {
@@ -662,17 +978,22 @@ func (a *api) asApplied(ctx context.Context, r dynamic.ResourceInterface, o *uns
 	return fmt.Errorf("%s: it changes too fast to be taken as applied", kindAndName(o))
 }
 
-func (a *api) putOwn(ctx context.Context, app model.AppRef, o *unstructured.Unstructured) error {
+func (a *api) putOwn(ctx context.Context, app model.AppRef, o *unstructured.Unstructured, staying bool) error {
 	return a.put(ctx, o, func(live *unstructured.Unstructured) error {
 		whose := a.lineage(ctx, namespaceOf(app.Project, app.Environment))
-		owner, release := whose.of(live)
+		owner, release := whose.user(app, recorded(live), live)
 		if whose.err != nil {
 			return fmt.Errorf("reading %s: %w", kindAndName(o), whose.err)
 		}
-		if owner != app.Name && owner+release != "" {
+		switch {
+		case owner != app.Name && owner+release != "":
 			return taken(app, recorded(o), owner, release)
+		case !staying || live.GetDeletionTimestamp() == nil:
+			return nil
+		case o.GetKind() == "ConfigMap" && o.GetName() == recordOf(app.Name):
+			return fmt.Errorf("%s is being removed; remove it again, then deploy it", app.Name)
 		}
-		return nil
+		return fmt.Errorf("%s is being deleted; deploy %s once it is gone", kindAndName(o), app.Name)
 	})
 }
 
@@ -752,36 +1073,48 @@ func (a *api) record(ctx context.Context, app model.AppRef) ([]string, error) {
 	if m.Labels[appLabel] != app.Name {
 		return nil, nil
 	}
-	return a.entries(app, m)
+	return a.entries(ctx, app, m)
 }
 
-func (a *api) entries(app model.AppRef, m *corev1.ConfigMap) ([]string, error) {
+func (a *api) entries(ctx context.Context, app model.AppRef, m *corev1.ConfigMap) ([]string, error) {
 	var entries []string
+	mapped := map[string]*meta.RESTMapping{}
 	for _, entry := range strings.Split(m.Data["objects"], "\n") {
 		kind, name, _ := strings.Cut(entry, "/")
-		if name == "" {
+		if name == "" || len(path.IsValidPathSegmentName(name)) > 0 {
 			continue
 		}
-		mapping, err := a.mapping(schema.ParseGroupKind(kind))
-		if err == nil && mapping.Scope.Name() != meta.RESTScopeNameNamespace {
+		mapping, seen := mapped[kind]
+		if !seen {
+			var err error
+			if mapping, err = a.mapping(ctx, schema.ParseGroupKind(kind)); err != nil && !meta.IsNoMatchError(err) {
+				return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
+			}
+			mapped[kind] = mapping
+		}
+		if mapping != nil && mapping.Scope.Name() != meta.RESTScopeNameNamespace {
 			continue
 		}
-		if err != nil && !meta.IsNoMatchError(err) {
-			return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
+		if mapping != nil {
+			named, err := a.mapper.KindForWithContext(ctx, mapping.Resource)
+			if err != nil {
+				return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
+			}
+			entry = named.GroupKind().String() + "/" + name
 		}
 		entries = append(entries, entry)
 	}
 	return entries, nil
 }
 
-func (a *api) writeRecord(ctx context.Context, app model.AppRef, entries []string) error {
+func (a *api) writeRecord(ctx context.Context, app model.AppRef, entries []string, staying bool) error {
 	m := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata":   map[string]any{"name": recordOf(app.Name), "namespace": namespaceOf(app.Project, app.Environment), "labels": map[string]any{appLabel: app.Name}},
 		"data":       map[string]any{"objects": strings.Join(entries, "\n")},
 	}}
-	if err := a.putOwn(ctx, app, m); err != nil {
+	if err := a.putOwn(ctx, app, m, staying); err != nil {
 		return fmt.Errorf("recording %s's objects: %w", app.Name, err)
 	}
 	return nil
@@ -789,7 +1122,7 @@ func (a *api) writeRecord(ctx context.Context, app model.AppRef, entries []strin
 
 func (a *api) deleteRecorded(ctx context.Context, namespace, entry string, uid types.UID, o metav1.DeleteOptions) error {
 	kind, name, _ := strings.Cut(entry, "/")
-	mapping, err := a.mapping(schema.ParseGroupKind(kind))
+	mapping, err := a.mapping(ctx, schema.ParseGroupKind(kind))
 	if meta.IsNoMatchError(err) {
 		return nil
 	}
@@ -804,9 +1137,9 @@ func (a *api) deleteRecorded(ctx context.Context, namespace, entry string, uid t
 	return err
 }
 
-func (a *api) owner(ctx context.Context, app model.AppRef, entry string) (name, release string, uid types.UID, err error) {
+func (a *api) owner(ctx context.Context, whose *lineage, app model.AppRef, entry string) (name, release string, uid types.UID, err error) {
 	kind, object, _ := strings.Cut(entry, "/")
-	mapping, err := a.mapping(schema.ParseGroupKind(kind))
+	mapping, err := a.mapping(ctx, schema.ParseGroupKind(kind))
 	if meta.IsNoMatchError(err) {
 		return "", "", "", nil
 	}
@@ -821,30 +1154,13 @@ func (a *api) owner(ctx context.Context, app model.AppRef, entry string) (name, 
 	if err != nil {
 		return "", "", "", err
 	}
-	whose := a.lineage(ctx, ns)
-	name, release = whose.of(o)
+	name, release = whose.user(app, entry, o)
 	return name, release, o.GetUID(), whose.err
-}
-
-func (a *api) recordedLeaving(ctx context.Context, namespace, entry string) (bool, error) {
-	kind, name, _ := strings.Cut(entry, "/")
-	mapping, err := a.mapping(schema.ParseGroupKind(kind))
-	if meta.IsNoMatchError(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	o, err := a.dynamic.Resource(mapping.Resource).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
-	return err == nil && o.GetDeletionTimestamp() != nil, err
 }
 
 func (a *api) recordedGone(ctx context.Context, namespace, entry string, uid types.UID) (bool, error) {
 	kind, name, _ := strings.Cut(entry, "/")
-	mapping, err := a.mapping(schema.ParseGroupKind(kind))
+	mapping, err := a.mapping(ctx, schema.ParseGroupKind(kind))
 	if meta.IsNoMatchError(err) {
 		return true, nil
 	}
@@ -1636,8 +1952,9 @@ func (b *Backend) remove(ctx context.Context, app model.AppRef, tell func(orches
 	all := union(recorded, made)
 	found := len(all) > len(recorded)
 	there := map[string]types.UID{}
+	whose := a.lineage(ctx, ns)
 	for _, entry := range slices.Clone(all) {
-		owner, release, uid, err := a.owner(ctx, app, entry)
+		owner, release, uid, err := a.owner(ctx, whose, app, entry)
 		if err != nil {
 			return failed(fmt.Errorf("reading %s: %w", entry, err))
 		}
@@ -1647,7 +1964,7 @@ func (b *Backend) remove(ctx context.Context, app model.AppRef, tell func(orches
 		}
 	}
 	if found {
-		if err := a.writeRecord(ctx, app, all); err != nil {
+		if err := a.writeRecord(ctx, app, all, false); err != nil {
 			return failed(err)
 		}
 	}
@@ -1785,17 +2102,13 @@ func (a *api) left(ctx context.Context, app model.AppRef) (recorded, made, share
 			if mine(&s) != own {
 				continue
 			}
-			for _, t := range s.Spec.VolumeClaimTemplates {
-				for _, c := range claims.Items {
-					ordinal, ofSet := strings.CutPrefix(c.Name, t.Name+"-"+s.Name+"-")
-					_, err := strconv.ParseUint(ordinal, 10, 31)
-					switch entry := claimKind + "/" + c.Name; {
-					case !ofSet || err != nil:
-					case !own:
-						shared = append(shared, entry)
-					case !has(shared, entry):
-						add(claimKind, c.Name)
-					}
+			for _, c := range claims.Items {
+				switch entry := claimKind + "/" + c.Name; {
+				case !ofSet(s, c.Name):
+				case !own:
+					shared = append(shared, entry)
+				case !has(shared, entry):
+					add(claimKind, c.Name)
 				}
 			}
 		}

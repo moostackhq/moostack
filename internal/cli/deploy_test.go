@@ -6,6 +6,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
@@ -1114,5 +1116,83 @@ func TestADeployWhoseLockIsLostWhileItChecksTheClusterOrWaitsForACertificateEnds
 		if (len(c.orch.deployed) == 0) != (want == "") {
 			t.Errorf("a deploy whose lock is lost in %s left %d apps deployed", phase, len(c.orch.deployed))
 		}
+	}
+}
+
+func TestDeployRefusesAnAppThatWouldTakeWhatIsAnothersBeforeAnythingIsBuilt(t *testing.T) {
+	c, home := deployingProd(t)
+	docker, dir := fakeDocker(t)
+	in := func(project, environment, app, container string) {
+		t.Helper()
+		at := t.TempDir()
+		for name, content := range map[string]string{
+			"Dockerfile":  "FROM scratch\n",
+			"deploy.yaml": "project: " + project + "\nenvironment: " + environment + "\ncluster: prod\nname: " + app + "\ncontainers: {" + container + ": {build: {dockerfile: .}, port: 80}}\n",
+		} {
+			if err := os.WriteFile(filepath.Join(at, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Chdir(at)
+	}
+	pushed := func() string {
+		t.Helper()
+		response, err := http.Get("http://" + c.registry + "/v2/_catalog")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	in("shop-eu", "prod", "shop", "web-api")
+	deployWith(t, c, home, docker)
+	if err := os.RemoveAll(filepath.Join(dir, "builds")); err != nil {
+		t.Fatal(err)
+	}
+	there, repositories := c.orch.deployed["shop"], pushed()
+	if !strings.Contains(repositories, "shop-eu/prod/shop/web-api") {
+		t.Fatalf("the registry's repositories after the first deploy are %s, want the one of shop's web-api", repositories)
+	}
+	var transcript strings.Builder
+	for _, tc := range []struct {
+		why, project, environment, app, container, want string
+	}{
+		{"an app whose name and container join as those of another app of its environment", "shop-eu", "prod", "shop-web", "api",
+			"deployment/shop-web-api is shop's; name shop-web's otherwise"},
+		{"an app of a project and an environment named on the cluster as another's", "shop", "eu-prod", "store", "web",
+			"the cluster has shop-eu's environment prod, named as shop's environment eu-prod is; name the project or the environment otherwise"},
+	} {
+		in(tc.project, tc.environment, tc.app, tc.container)
+		setup, deployed := len(c.orch.made("")), len(c.orch.deployed)
+		stdout, stderr, err := deployOn(t, c, home, docker)
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("mooctl deploy of %s: %v, want %q\n%s", tc.why, err, tc.want, stderr)
+		}
+		fmt.Fprintf(&transcript, "# %s\n$ mooctl deploy\n%sError: %v\n", tc.why, stderr, err)
+		if stdout != "" {
+			t.Errorf("the refused deploy of %s printed %q", tc.why, stdout)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "builds")); err == nil {
+			t.Errorf("the refused deploy of %s built an image", tc.why)
+		}
+		if now := pushed(); now != repositories {
+			t.Errorf("after the refused deploy of %s the registry's repositories are %s, of %s before", tc.why, now, repositories)
+		}
+		if len(c.orch.deployed) != deployed || c.locked {
+			t.Errorf("after the refused deploy of %s the cluster has %d apps, of %d before, and its operation lock is held: %t", tc.why, len(c.orch.deployed), deployed, c.locked)
+		}
+		if calls, want := c.orch.made("")[setup:], []string{"Check " + tc.app, "CheckOnCluster " + tc.app}; !slices.Equal(calls, want) {
+			t.Errorf("the calls to the orchestrator for %s were %q, want %q", tc.why, calls, want)
+		}
+	}
+	golden(t, "deploy-taken.golden", transcript.String())
+	in("shop-eu", "prod", "shop", "web-api")
+	deployWith(t, c, home, docker)
+	if got := c.orch.deployed["shop"]; !reflect.DeepEqual(got, there) {
+		t.Errorf("the app that was there, deployed again after the refusals, is\n%+v, want it as before,\n%+v", got, there)
 	}
 }

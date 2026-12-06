@@ -23,6 +23,7 @@ import (
 	"unicode"
 
 	"gopkg.in/yaml.v3"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -138,6 +139,7 @@ type lineage struct {
 	ctx       context.Context
 	namespace string
 	known     map[types.UID]origin
+	sets      []appsv1.StatefulSet
 	err       error
 }
 
@@ -179,7 +181,7 @@ func (l *lineage) of(o metav1.Object) (app, release string) {
 			break
 		}
 		version, _ := schema.ParseGroupVersion(owner.APIVersion)
-		mapping, err := l.a.mapping(schema.GroupKind{Group: version.Group, Kind: owner.Kind})
+		mapping, err := l.a.mapping(l.ctx, schema.GroupKind{Group: version.Group, Kind: owner.Kind})
 		if meta.IsNoMatchError(err) {
 			ended = true
 			break

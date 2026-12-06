@@ -30,6 +30,8 @@ type Fake struct {
 
 	mu          sync.Mutex
 	apps        map[model.AppRef]model.App
+	named       map[string]pair
+	claims      map[model.AppRef][]string
 	nodes       map[string]model.Node
 	adding      map[string]bool
 	console     string
@@ -90,7 +92,69 @@ func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 	return f.taken(app)
 }
 
+type pair struct{ project, environment string }
+
+func (p pair) name() string { return p.project + "-" + p.environment }
+
 func (f *Fake) taken(app model.App) error {
+	if err := f.hostTaken(app); err != nil {
+		return err
+	}
+	in := pair{app.Project, app.Environment}
+	if there, ok := f.named[in.name()]; ok && there != in {
+		return orchestrator.EnvironmentTaken(there.project, there.environment, app.Ref())
+	}
+	for _, ref := range f.refs() {
+		if name := chartOf(app.Ref()); app.Chart != "" && ref != app.Ref() && f.apps[ref].Chart != "" && chartOf(ref) == name {
+			return orchestrator.ChartTaken(name, app.Ref())
+		}
+	}
+	own := joined(app)
+	for _, ref := range f.refs() {
+		if ref == app.Ref() || ref.Project != app.Project || ref.Environment != app.Environment {
+			continue
+		}
+		theirs := joined(f.apps[ref])
+		theirs[ofVolume] = append(theirs[ofVolume], f.claims[ref]...)
+		for kind, names := range own {
+			for _, name := range names {
+				if slices.Contains(theirs[kind], name) {
+					return orchestrator.Taken(kinds[kind]+"/"+name, ref.Name, app.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func chartOf(app model.AppRef) string {
+	return app.Project + "-" + app.Environment + "-" + app.Name
+}
+
+const (
+	ofContainer = iota
+	ofVolume
+	ofCron
+)
+
+var kinds = [...]string{ofContainer: "deployment", ofVolume: "persistentvolumeclaim", ofCron: "cronjob"}
+
+func joined(app model.App) [3][]string {
+	var names [3][]string
+	for _, c := range app.Containers {
+		name := app.Name + "-" + c.Name
+		names[ofContainer] = append(names[ofContainer], name)
+		for _, v := range c.Volumes {
+			names[ofVolume] = append(names[ofVolume], name+"-"+v.Name)
+		}
+		for _, cron := range c.Cron {
+			names[ofCron] = append(names[ofCron], name+"-"+cron.Name)
+		}
+	}
+	return names
+}
+
+func (f *Fake) hostTaken(app model.App) error {
 	for _, c := range app.Containers {
 		label, host := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
 		for _, ref := range f.refs() {
@@ -134,15 +198,25 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 		return context.Cause(ctx)
 	}
 	app.Containers = slices.Clone(app.Containers)
+	app.Images = maps.Clone(app.Images)
+	for i, c := range app.Containers {
+		app.Containers[i].Volumes, app.Containers[i].Cron = slices.Clone(c.Volumes), slices.Clone(c.Cron)
+	}
 	f.mu.Lock()
 	if err := f.taken(app); err != nil {
 		f.mu.Unlock()
 		return err
 	}
 	if f.apps == nil {
-		f.apps = map[model.AppRef]model.App{}
+		f.apps, f.named, f.claims = map[model.AppRef]model.App{}, map[string]pair{}, map[model.AppRef][]string{}
 	}
 	f.apps[app.Ref()] = app
+	for _, claim := range joined(app)[ofVolume] {
+		if !slices.Contains(f.claims[app.Ref()], claim) {
+			f.claims[app.Ref()] = append(f.claims[app.Ref()], claim)
+		}
+	}
+	f.named[pair{app.Project, app.Environment}.name()] = pair{app.Project, app.Environment}
 	f.mu.Unlock()
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	type item struct{ name, waiting, done string }
@@ -229,6 +303,7 @@ func (f *Fake) Remove(ctx context.Context, app model.AppRef, tell func(orchestra
 	}
 	f.mu.Lock()
 	delete(f.apps, app)
+	delete(f.claims, app)
 	f.mu.Unlock()
 	for _, t := range items {
 		tell(orchestrator.Progress{Step: step, Item: t.name, State: t.done, Outcome: orchestrator.Done})
