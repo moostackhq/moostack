@@ -35,7 +35,7 @@ var errFetched = errors.New("fetched the host key")
 // FetchHostKey returns the host key target presents, preferring ed25519,
 // without trusting it or authenticating.
 func FetchHostKey(ctx context.Context, target string, opts Options) (ssh.PublicKey, error) {
-	s, err := sshconfig.Resolve(target, opts.SSH)
+	s, err := sshconfig.Resolve(ctx, target, opts.SSH)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +99,6 @@ func pinned(target string, keys []ssh.PublicKey) ssh.HostKeyCallback {
 	}
 }
 
-// sameKey reports whether a and b are the same key.
 func sameKey(a, b ssh.PublicKey) bool { return bytes.Equal(a.Marshal(), b.Marshal()) }
 
 // hostKeyAlgorithms are the algorithms that keys can be used with, so

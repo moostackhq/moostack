@@ -11,7 +11,6 @@ import (
 	"time"
 )
 
-// applyLine applies one line of f.
 func (r *resolver) applyLine(f *file, line string) error {
 	keyword, rest := splitKeyword(line)
 	if keyword == "" || strings.HasPrefix(keyword, "#") {
@@ -44,8 +43,8 @@ func (r *resolver) applyLine(f *file, line string) error {
 		f.active = f.enabled && matchPatterns(r.host, args)
 		return nil
 	case "match":
-		matched, err := r.match(args)
-		f.active = f.enabled && matched
+		matched, err := r.match(args, f.enabled)
+		f.active = matched
 		return err
 	case "include":
 		return r.include(f, args)
@@ -69,6 +68,8 @@ func (r *resolver) applyLine(f *file, line string) error {
 			}
 			r.hostName = &name
 		}
+	case "hostkeyalias":
+		setOnce(f.active, &r.hostKeyAlias, arg)
 	case "user":
 		setOnce(f.active, &r.user, located{arg, f.at()})
 	case "identityagent":
@@ -108,7 +109,7 @@ func (r *resolver) applyLine(f *file, line string) error {
 var parsed = map[string]bool{
 	"host": true, "match": true, "include": true,
 	"hostname": true, "user": true, "port": true, "identityfile": true, "identitiesonly": true,
-	"identityagent": true, "connecttimeout": true,
+	"identityagent": true, "connecttimeout": true, "hostkeyalias": true,
 }
 
 // setProxy applies a ProxyCommand or ProxyJump line, whose rest is
@@ -127,7 +128,8 @@ func (r *resolver) setProxy(f *file, keyword, rest string) error {
 	default:
 		jump, _, _ := strings.Cut(raw, "#")
 		p.value = strings.TrimRight(jump, lineSpace)
-		if err := checkJump(p.value); err != nil {
+		var err error
+		if p.lastHost, err = checkJump(p.value); err != nil {
 			return fmt.Errorf("bad ProxyJump %q: %w", raw, err)
 		}
 	}
@@ -141,38 +143,47 @@ func (r *resolver) setProxy(f *file, keyword, rest string) error {
 // OpenSSH does: a comma-separated list of [user@]host[:port], where a host
 // with colons is bracketed, the port may be empty and no host may be.
 // ssh:// hops aren't supported.
-func checkJump(jump string) error {
+func checkJump(jump string) (lastHost string, err error) {
 	for _, hop := range strings.Split(jump, ",") {
-		if strings.HasPrefix(hop, "ssh://") {
-			return errors.New("ssh:// jump hosts aren't supported")
-		}
-		hostPort := hop
-		if i := strings.LastIndex(hop, "@"); i >= 0 {
-			if i == 0 {
-				return fmt.Errorf("jump host %q has an empty user", hop)
-			}
-			hostPort = hop[i+1:]
-		}
-		host, port, _ := strings.Cut(hostPort, ":")
-		if bracketed, ok := strings.CutPrefix(hostPort, "["); ok {
-			var after string
-			if host, after, ok = strings.Cut(bracketed, "]"); !ok {
-				return fmt.Errorf("jump host %q has an unclosed [", hop)
-			}
-			if port, ok = strings.CutPrefix(after, ":"); !ok && after != "" {
-				return fmt.Errorf("jump host %q has characters after its ]", hop)
-			}
-		}
-		if host == "" {
-			return fmt.Errorf("jump host %q has an empty host", hop)
-		}
-		if port != "" {
-			if _, err := parsePort(port); err != nil {
-				return err
-			}
+		if lastHost, err = hopHost(hop); err != nil {
+			return "", err
 		}
 	}
-	return nil
+	return lastHost, nil
+}
+
+// hopHost checks one hop of a ProxyJump and returns its host, without the
+// brackets.
+func hopHost(hop string) (string, error) {
+	if strings.HasPrefix(hop, "ssh://") {
+		return "", errors.New("ssh:// jump hosts aren't supported")
+	}
+	hostPort := hop
+	if i := strings.LastIndex(hop, "@"); i >= 0 {
+		if i == 0 {
+			return "", fmt.Errorf("jump host %q has an empty user", hop)
+		}
+		hostPort = hop[i+1:]
+	}
+	host, port, _ := strings.Cut(hostPort, ":")
+	if bracketed, ok := strings.CutPrefix(hostPort, "["); ok {
+		var after string
+		if host, after, ok = strings.Cut(bracketed, "]"); !ok {
+			return "", fmt.Errorf("jump host %q has an unclosed [", hop)
+		}
+		if port, ok = strings.CutPrefix(after, ":"); !ok && after != "" {
+			return "", fmt.Errorf("jump host %q has characters after its ]", hop)
+		}
+	}
+	if host == "" {
+		return "", fmt.Errorf("jump host %q has an empty host", hop)
+	}
+	if port != "" {
+		if _, err := parsePort(port); err != nil {
+			return "", err
+		}
+	}
+	return host, nil
 }
 
 // setOnce sets *v to value if the block is active and *v isn't set yet.

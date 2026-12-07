@@ -3,6 +3,8 @@ package sshconfig_test
 import (
 	"bufio"
 	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -10,8 +12,10 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -391,10 +395,9 @@ Match host=web1 all # comment
 		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles},
 	},
 	{
-		name:   "a target's user may hold characters OpenSSH allows",
-		target: "a$b\\c d*@web1",
-		want:   sshconfig.Settings{HostName: "web1", User: "a$b\\c d*", Port: 22, IdentityFiles: defaultIdentityFiles},
-		noSSH:  "OpenSSH versions differ on $ and \\ in a user",
+		name:   "a target's user may hold ?, [, ~ and #",
+		target: "a?[~#b@web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "a?[~#b", Port: 22, IdentityFiles: defaultIdentityFiles},
 	},
 	{
 		name:   "a target's user may hold a space and a *",
@@ -773,6 +776,241 @@ Host *
 		target: "web1",
 		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 22, IdentityFiles: defaultIdentityFiles, IdentityAgent: "$MY_AGENT"},
 	},
+	{
+		name: "Match exec matches when its command exits with status 0",
+		files: map[string]string{".ssh/config": `
+Match exec "exit 3"
+  User nope
+Match !exec true
+  User nope
+Match exec true
+  User ran
+Match !exec "exit 1"
+  Port 2000
+Match EXEC=false
+  IdentitiesOnly yes
+Match exec=true
+  ConnectTimeout 7
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "ran", Port: 2000, IdentityFiles: defaultIdentityFiles, ConnectTimeout: 7 * time.Second},
+	},
+	{
+		name: "Match exec isn't run once an earlier criterion has failed, and is before a later one fails",
+		files: map[string]string{".ssh/config": `
+Match host db1 exec "touch {home}/after-host"
+  User nope
+Match exec false exec "touch {home}/after-exec"
+  User nope
+Match exec "touch {home}/before-host" host db1
+  User nope
+Match exec "test ! -e {home}/after-host && test ! -e {home}/after-exec"
+  User skipped
+Match exec "test -e {home}/before-host"
+  Port 2000
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "skipped", Port: 2000, IdentityFiles: defaultIdentityFiles},
+	},
+	{
+		name: "Match exec in a file included from a block that doesn't apply isn't run",
+		files: map[string]string{
+			".ssh/config": "Host db1\n  Include {home}/db.conf\nMatch exec \"test ! -e {home}/included\"\n  Port 2000\n",
+			"db.conf":     "Match exec \"touch {home}/included\"\n  User nope\nMatch !exec \"touch {home}/included\"\n  User nope\n",
+		},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles},
+		noSSH:  "OpenSSH up to 10.6 runs it",
+	},
+	{
+		name: "Match exec in a file included from a block that applies is run",
+		files: map[string]string{
+			".ssh/config": "Host web1\n  Include {home}/web.conf\nMatch exec \"test -e {home}/included\"\n  Port 2000\n",
+			"web.conf":    "Match exec \"touch {home}/included\"\n  User included\n",
+		},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "included", Port: 2000, IdentityFiles: defaultIdentityFiles},
+	},
+	{
+		name: "Match exec in a file the system config includes",
+		files: map[string]string{
+			"etc/ssh/ssh_config": "Include {home}/etc/ssh/ssh_config.d/*.conf\n",
+			"etc/ssh/ssh_config.d/50-term.conf": `
+Match exec "/bin/sh -c '[ x$MOOSTACK_NOT_SET = xterm ] && [ ! -f ~/.config/none ]'"
+    SetEnv TERM=xterm-256color
+    Port 1000
+Match exec "/bin/sh -c '[ x$MOOSTACK_NOT_SET = x ] && [ ! -f {home}/none ]'"
+    SetEnv TERM=xterm-256color
+    Port 2000
+`,
+		},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles},
+		noSSH:  "ssh -F reads no system config",
+	},
+	{
+		name: "Match exec's %k is the hostname set so far without a HostKeyAlias that applies",
+		files: map[string]string{".ssh/config": `
+Host db1
+  HostKeyAlias nope
+Host web1
+  HostName real.example.com
+Match exec "test %k = real.example.com"
+  Port 2000
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "real.example.com", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles},
+	},
+	{
+		name: "Match exec's %j is the last hop's host as ProxyJump writes it",
+		files: map[string]string{".ssh/config": `
+Host web1
+  ProxyJump a@first:1,%h-jump
+Match exec "test %j = %%h-jump"
+  Port 2000
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles, ProxyJump: "a@first:1,web1-jump"},
+		noSSH:  "ssh -G prints ProxyJump's tokens unexpanded",
+	},
+	{
+		name: "Match exec's %j stays the first ProxyJump's after one in a block that doesn't apply",
+		files: map[string]string{".ssh/config": `
+Host web1
+  ProxyJump first,second
+Host db1
+  ProxyJump other
+Host *
+  ProxyJump third
+Match exec "test %j = second"
+  Port 2000
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles, ProxyJump: "first,second"},
+	},
+	{
+		name: "Match exec's %j is empty when the last hop is none",
+		files: map[string]string{".ssh/config": `
+Host web1
+  ProxyJump first,u@NONE:22
+Match exec "test x%jx = xx"
+  Port 2000
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles, ProxyJump: "first,u@NONE:22"},
+	},
+	{
+		name: "a quoted # among Match criteria starts a comment",
+		files: map[string]string{".ssh/config": `
+Match host web1 "#" host db1
+  Port 2000
+Match exec true "#exec" false
+  User comment
+Match all "#c"
+  IdentitiesOnly yes
+Match host=web1 all "# c" x
+  ConnectTimeout 7
+Match !all "#c"
+  IdentityAgent none
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "comment", Port: 2000, IdentityFiles: defaultIdentityFiles, IdentitiesOnly: true, ConnectTimeout: 7 * time.Second},
+	},
+	{
+		name: "Match exec expands the tokens of what the config has set so far",
+		files: map[string]string{".ssh/config": `
+Match exec "test %h/%n/%p/%k/%r/x%jx/%% = Web1/Web1/22/Web1/%u/xx/$(printf '\045')"
+  HostName %h.Example.com
+  Port 2200
+  HostKeyAlias alias1
+  HostKeyAlias alias2
+  User deploy
+  ProxyJump a@first:1,b@[::1]:2
+Match exec "test %h/%n/%p/%k/%r/%j = Web1.Example.com/Web1/2200/alias1/deploy/::1"
+  IdentitiesOnly yes
+`},
+		target: "Web1",
+		want: sshconfig.Settings{HostName: "web1.example.com", User: "deploy", Port: 2200, IdentityFiles: defaultIdentityFiles,
+			IdentitiesOnly: true, ProxyJump: "a@first:1,b@[::1]:2"},
+	},
+	{
+		name: "Match exec's %r is the target's user, or User before its tokens are expanded",
+		files: map[string]string{".ssh/config": `
+Host web1
+  User %u-x
+Match exec "test %r = alice"
+  Port 1000
+Match exec "test %r = %%u-x"
+  Port 2000
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op-x", Port: 2000, IdentityFiles: defaultIdentityFiles},
+		noSSH:  "OpenSSH before 10.0 expands no tokens in User",
+	},
+	{
+		name:   "Match exec's %r is the target's user",
+		files:  map[string]string{".ssh/config": "User nope\nMatch exec \"test %r = alice\"\n  Port 2000\n"},
+		target: "alice@web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "alice", Port: 2000, IdentityFiles: defaultIdentityFiles},
+	},
+	{
+		name: "Match exec's %j is the last jump host, and empty when ProxyJump is none",
+		files: map[string]string{".ssh/config": `
+Host web1
+  ProxyJump a@first,second:22 # the bastions
+Host db1
+  ProxyJump none
+Host *
+  ProxyJump nope
+Match exec "test x%jx = xsecondx"
+  Port 2000
+Match exec "test x%jx = xx"
+  Port 3000
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles, ProxyJump: "a@first,second:22"},
+	},
+	{
+		name:   "Match exec's %j is empty when ProxyJump is none",
+		files:  map[string]string{".ssh/config": "ProxyJump none\nProxyJump nope\nMatch exec \"test x%jx = xx\"\n  Port 2000\n"},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles},
+	},
+	{
+		name:   "Match exec expands the local user's name and home",
+		files:  map[string]string{".ssh/config": "Match exec \"test %u:%d = op:{home}\"\n  Port 2000\n"},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles},
+		noSSH:  "ssh takes the name and home of the account it runs as",
+	},
+	{
+		name: "Match exec expands the user's ID and the local hostname, whole and up to its first dot",
+		files: map[string]string{".ssh/config": `
+Match exec "test %i = $(id -u)"
+  User id
+Match exec "test %l = $(uname -n)"
+  Port 2000
+Match exec "test %L = $(uname -n | cut -d. -f1)"
+  IdentitiesOnly yes
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "id", Port: 2000, IdentityFiles: defaultIdentityFiles, IdentitiesOnly: true},
+	},
+	{
+		name: "Match exec leaves environment variables to the shell",
+		files: map[string]string{".ssh/config": `
+Match exec "test ${HOME} = $HOME && test -z ${MOOSTACK_NOT_SET}"
+  Port 2000
+`},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles},
+	},
+	{
+		name:   "Match exec's command reads and writes /dev/null",
+		files:  map[string]string{".ssh/config": "Match exec \"test /dev/stdin -ef /dev/null && test /dev/stdout -ef /dev/null\"\n  Port 2000\n"},
+		target: "web1",
+		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 2000, IdentityFiles: defaultIdentityFiles},
+	},
 }
 
 // errorCase is a malformed config and the start of the error it gives.
@@ -788,6 +1026,9 @@ type errorCase struct {
 	wantErr string
 	// sshAccepts says ssh -G accepts the config, and why.
 	sshAccepts string
+	// sshRefusesFrom is the first OpenSSH version, major and minor, whose
+	// ssh -G refuses the config, if earlier ones accept it.
+	sshRefusesFrom [2]int
 }
 
 var errorCases = []errorCase{
@@ -1056,6 +1297,36 @@ var errorCases = []errorCase{
 		wantErr: `target "a\\@web1": the user has a character OpenSSH refuses`,
 	},
 	{
+		name:           "a target user with a $",
+		target:         "a$b@web1",
+		wantErr:        `target "a$b@web1": the user has a character OpenSSH refuses`,
+		sshRefusesFrom: [2]int{10, 1},
+	},
+	{
+		name:           "a target user with a backslash inside",
+		target:         `a\b@web1`,
+		wantErr:        `target "a\\b@web1": the user has a character OpenSSH refuses`,
+		sshRefusesFrom: [2]int{10, 1},
+	},
+	{
+		name:           "a target user with a newline",
+		target:         "a\ntouch x\n#@web1",
+		wantErr:        `target "a\ntouch x\n#@web1": the user has a character OpenSSH refuses`,
+		sshRefusesFrom: [2]int{10, 1},
+	},
+	{
+		name:           "a target user with a tab",
+		target:         "a\tb@web1",
+		wantErr:        `target "a\tb@web1": the user has a character OpenSSH refuses`,
+		sshRefusesFrom: [2]int{10, 1},
+	},
+	{
+		name:           "a target user with a delete character",
+		target:         "a\x7fb@web1",
+		wantErr:        `target "a\x7fb@web1": the user has a character OpenSSH refuses`,
+		sshRefusesFrom: [2]int{10, 1},
+	},
+	{
 		name:    "a target host with a shell character",
 		target:  "web1;x",
 		wantErr: `target "web1;x": the host has a character OpenSSH refuses`,
@@ -1067,9 +1338,89 @@ var errorCases = []errorCase{
 	},
 	{
 		name:       "a Match criterion Resolve doesn't support",
-		files:      map[string]string{".ssh/config": "Host *\n\nMatch host web1 exec \"true\"\n  Port 2000\n"},
-		wantErr:    `{home}/.ssh/config:3: unsupported Match criterion "exec"`,
-		sshAccepts: "ssh supports exec",
+		files:      map[string]string{".ssh/config": "Host *\n\nMatch host web1 localuser op\n  Port 2000\n"},
+		wantErr:    `{home}/.ssh/config:3: unsupported Match criterion "localuser"`,
+		sshAccepts: "ssh supports localuser",
+	},
+	{
+		name:    "Match exec without a command",
+		files:   map[string]string{".ssh/config": "Match exec\n"},
+		wantErr: `{home}/.ssh/config:1: missing argument for Match exec`,
+	},
+	{
+		name:    "Match exec with = and no command",
+		files:   map[string]string{".ssh/config": "Match exec=\n"},
+		wantErr: `{home}/.ssh/config:1: missing argument for Match exec`,
+	},
+	{
+		name:    "Match exec with a command that starts with #",
+		files:   map[string]string{".ssh/config": "Match exec \"#true\"\n"},
+		wantErr: `{home}/.ssh/config:1: missing argument for Match exec`,
+	},
+	{
+		name:    "Match exec with = and a command that starts with #",
+		files:   map[string]string{".ssh/config": "Match exec=#true\n"},
+		wantErr: `{home}/.ssh/config:1: missing argument for Match exec`,
+	},
+	{
+		name:    "a Match with a quoted comment and no criterion",
+		files:   map[string]string{".ssh/config": "Match \"#host\" web1\n  Port 2000\n"},
+		wantErr: `{home}/.ssh/config:1: Match has no criterion`,
+	},
+	{
+		name:    "a Match with a quoted comment and no criterion, in a file included from a block that doesn't apply",
+		files:   map[string]string{".ssh/config": "Host db1\n  Include {home}/db.conf\n", "db.conf": "Match \"#host\"\n"},
+		wantErr: `{home}/db.conf:1: Match has no criterion`,
+	},
+	{
+		name:    "Match all joined to an argument",
+		files:   map[string]string{".ssh/config": "Match all=web1\n  Port 2000\n"},
+		wantErr: `{home}/.ssh/config:1: unsupported Match criterion "all"`,
+	},
+	{
+		name:    "Match all after two criteria",
+		files:   map[string]string{".ssh/config": "Match host web1 user * all\n"},
+		wantErr: `{home}/.ssh/config:1: Match all can't be combined with other criteria`,
+	},
+	{
+		name:    "Match host with a pattern that starts with #",
+		files:   map[string]string{".ssh/config": "Match host \"#web1\"\n"},
+		wantErr: `{home}/.ssh/config:1: missing argument for Match host`,
+	},
+	{
+		name:    "an unknown token in a Match exec of a file included from a block that doesn't apply",
+		files:   map[string]string{".ssh/config": "Host db1\n  Include {home}/db.conf\n", "db.conf": "Match exec \"test %z\"\n"},
+		wantErr: `{home}/db.conf:1: Match exec has an unknown token %z`,
+	},
+	{
+		name:    "Match exec with an empty command",
+		files:   map[string]string{".ssh/config": "Match exec \"\"\n"},
+		wantErr: `{home}/.ssh/config:1: keyword match has an empty argument`,
+	},
+	{
+		name:    "a token Match exec doesn't take",
+		files:   map[string]string{".ssh/config": "Match exec \"test %T\"\n"},
+		wantErr: `{home}/.ssh/config:1: Match exec has an unknown token %T`,
+	},
+	{
+		name:    "an unknown token in a Match exec that isn't run",
+		files:   map[string]string{".ssh/config": "Match host db1 exec \"test %z\"\n"},
+		wantErr: `{home}/.ssh/config:1: Match exec has an unknown token %z`,
+	},
+	{
+		name:    "a Match exec that ends in a lone %",
+		files:   map[string]string{".ssh/config": "Match exec \"echo %\"\n"},
+		wantErr: `{home}/.ssh/config:1: Match exec ends in a lone %`,
+	},
+	{
+		name:    "a Match exec command that a signal ends",
+		files:   map[string]string{".ssh/config": "Host web1\n  Port 2000\nMatch exec \"kill -9 $$\"\n"},
+		wantErr: `{home}/.ssh/config:3: Match exec "kill -9 $$": signal: killed`,
+	},
+	{
+		name:    "a HostKeyAlias with two arguments",
+		files:   map[string]string{".ssh/config": "HostKeyAlias a b\n"},
+		wantErr: `{home}/.ssh/config:1: keyword hostkeyalias has extra arguments at end of line`,
 	},
 	{
 		name:       "a ProxyCommand that applies",
@@ -1135,7 +1486,7 @@ func TestResolveErrors(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			home := t.TempDir()
 			writeFiles(t, home, c.files, c.modes)
-			_, err := sshconfig.Resolve(cmp.Or(c.target, "web1"), sshconfig.Options{
+			_, err := sshconfig.Resolve(t.Context(), cmp.Or(c.target, "web1"), sshconfig.Options{
 				UserConfig:   filepath.Join(home, ".ssh", "config"),
 				SystemConfig: filepath.Join(home, "etc", "ssh", "ssh_config"),
 				LocalUser:    "op",
@@ -1160,6 +1511,9 @@ func TestErrorsMatchOpenSSH(t *testing.T) {
 			if c.sshAccepts != "" {
 				t.Skip(c.sshAccepts)
 			}
+			if v := sshVersion(t); v[0] < c.sshRefusesFrom[0] || v[0] == c.sshRefusesFrom[0] && v[1] < c.sshRefusesFrom[1] {
+				t.Skipf("OpenSSH %d.%d accepts it", v[0], v[1])
+			}
 			dir := t.TempDir()
 			writeFiles(t, dir, c.files, c.modes)
 			config := filepath.Join(dir, ".ssh", "config")
@@ -1172,6 +1526,23 @@ func TestErrorsMatchOpenSSH(t *testing.T) {
 			}
 		})
 	}
+}
+
+// sshVersion is the major and minor version of the installed ssh.
+func sshVersion(t testing.TB) [2]int {
+	t.Helper()
+	out, err := exec.Command("ssh", "-V").CombinedOutput()
+	var v [2]int
+	if _, scanErr := fmt.Sscanf(string(out), "OpenSSH_%d.%d", &v[0], &v[1]); err != nil || scanErr != nil {
+		t.Fatalf("ssh -V: %v, %v: %s", err, scanErr, out)
+	}
+	return v
+}
+
+// TestMain runs the tests with /bin/sh as the shell of Match exec.
+func TestMain(m *testing.M) {
+	os.Setenv("SHELL", "/bin/sh")
+	os.Exit(m.Run())
 }
 
 // globFiles are names to try Include globs on.
@@ -1247,7 +1618,7 @@ func TestResolve(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			home := t.TempDir()
 			writeFiles(t, home, c.files, c.modes)
-			got, err := sshconfig.Resolve(c.target, sshconfig.Options{
+			got, err := sshconfig.Resolve(t.Context(), c.target, sshconfig.Options{
 				UserConfig:   filepath.Join(home, ".ssh", "config"),
 				SystemConfig: filepath.Join(home, "etc", "ssh", "ssh_config"),
 				LocalUser:    "op",
@@ -1276,7 +1647,7 @@ func TestManyWildcardsResolveQuickly(t *testing.T) {
 	}, nil)
 	done := make(chan error, 1)
 	go func() {
-		s, err := sshconfig.Resolve(long, sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+		s, err := sshconfig.Resolve(t.Context(), long, sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
 		if err == nil && s.User != "op" {
 			err = fmt.Errorf("got user %q, want op", s.User)
 		}
@@ -1319,7 +1690,7 @@ func TestResolveMatchesOpenSSH(t *testing.T) {
 				// /dev/null is writable by anyone, so Resolve would refuse it.
 				config = ""
 			}
-			got, err := sshconfig.Resolve(c.target, sshconfig.Options{
+			got, err := sshconfig.Resolve(t.Context(), c.target, sshconfig.Options{
 				UserConfig: config,
 				LocalUser:  me.Username,
 				Home:       me.HomeDir,
@@ -1396,4 +1767,573 @@ func isSubsequence(sub, of []string) bool {
 		}
 	}
 	return i == len(sub)
+}
+
+// TestExecTokensMatchOpenSSH checks that a Match exec command sees every
+// token as ssh -G expands it, by having the command write them to a file.
+func TestExecTokensMatchOpenSSH(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("ssh is not installed")
+	}
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tokens = "C=%C L=%L d=%d h=%h i=%i j=%j k=%k l=%l n=%n p=%p r=%r u=%u"
+	configs := map[string]string{
+		"nothing set": "Match exec \"echo " + tokens + " > {out}\"\n",
+		"everything set": `
+HostName %h.Example.com
+User deploy
+Port 2200
+HostKeyAlias alias1
+ProxyJump a@first:1,b@[::1]:2
+Match exec "echo ` + tokens + ` > {out}"
+`,
+		"a token in ProxyJump": "ProxyJump a@first:1,%h-jump\nMatch exec \"echo " + tokens + " > {out}\"\n",
+	}
+	for name, config := range configs {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			tokensSeenBy := func(who string, resolve func(config string)) string {
+				out := filepath.Join(dir, who+".out")
+				writeFiles(t, dir, map[string]string{who + ".conf": strings.ReplaceAll(config, "{out}", out)}, nil)
+				resolve(filepath.Join(dir, who+".conf"))
+				seen, err := os.ReadFile(out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(seen)
+			}
+			want := tokensSeenBy("ssh", func(config string) { sshG(t, config, "Web1", me.HomeDir) })
+			got := tokensSeenBy("resolve", func(config string) {
+				if _, err := sshconfig.Resolve(t.Context(), "Web1", sshconfig.Options{UserConfig: config, LocalUser: me.Username, Home: me.HomeDir}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if got != want {
+				t.Errorf("got    %sssh -G %s", got, want)
+			}
+		})
+	}
+}
+
+// resolvePort resolves web1 with config as the user config, and returns
+// the port.
+func resolvePort(t *testing.T, config string) (int, error) {
+	t.Helper()
+	home := t.TempDir()
+	writeFiles(t, home, map[string]string{".ssh/config": config}, nil)
+	s, err := sshconfig.Resolve(t.Context(), "web1", sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+	return s.Port, err
+}
+
+func TestExecRunsInTheShellOfSHELL(t *testing.T) {
+	dir := t.TempDir()
+	args := filepath.Join(dir, "args")
+	// The shell records its arguments, one a line, and matches.
+	shell := filepath.Join(dir, "shell")
+	if err := os.WriteFile(shell, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > "+args+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHELL", shell)
+	const command = `test "a  b" != 'c' ; echo $HOME \\`
+	port, err := resolvePort(t, "Match exec '"+strings.ReplaceAll(command, `'`, `\'`)+"'\n  Port 2000\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != 2000 {
+		t.Errorf("got port %d, want 2000 as the shell exited with status 0", port)
+	}
+	got, err := os.ReadFile(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Splitting the line's arguments takes one of the two backslashes, as
+	// in OpenSSH.
+	if want := "-c\n" + `test "a  b" != 'c' ; echo $HOME \` + "\n"; string(got) != want {
+		t.Errorf("the shell got the arguments\n%swant\n%s", got, want)
+	}
+}
+
+func TestExecRunsInShWithoutSHELL(t *testing.T) {
+	t.Setenv("SHELL", "")
+	os.Unsetenv("SHELL")
+	port, err := resolvePort(t, "Match exec \"test $0 = /bin/sh\"\n  Port 2000\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != 2000 {
+		t.Errorf("got port %d, want 2000 as /bin/sh ran the command", port)
+	}
+}
+
+// TestExecRefusesAShellItCantRun checks the values of SHELL that ssh -G
+// refuses too.
+func TestExecRefusesAShellItCantRun(t *testing.T) {
+	dir := t.TempDir()
+	notExecutable := filepath.Join(dir, "shell")
+	if err := os.WriteFile(notExecutable, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shells := map[string]string{
+		"empty":                     "",
+		"a file that doesn't exist": filepath.Join(dir, "none"),
+		"a file it may not execute": notExecutable,
+		"a name to look up in PATH": "sh",
+	}
+	for name, shell := range shells {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("SHELL", shell)
+			const config = "Match exec true\n  Port 2000\n"
+			_, err := resolvePort(t, config)
+			want := `:1: Match exec "true": `
+			if shell == "" {
+				want += "SHELL is empty"
+			}
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("got error %v, want one with %q", err, want)
+			}
+			if _, err := exec.LookPath("ssh"); err != nil {
+				return
+			}
+			home := t.TempDir()
+			writeFiles(t, home, map[string]string{"config": config}, nil)
+			if out, err := exec.Command("ssh", "-G", "-F", filepath.Join(home, "config"), "web1").CombinedOutput(); err == nil {
+				t.Errorf("ssh -G accepted the shell:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestExecReadsAndWritesDevNull gives the process a standard input, output
+// and error of its own, and checks that the command gets none of them.
+func TestExecReadsAndWritesDevNull(t *testing.T) {
+	dir := t.TempDir()
+	streams := []**os.File{&os.Stdin, &os.Stdout, &os.Stderr}
+	for i, stream := range streams {
+		file, err := os.Create(filepath.Join(dir, strconv.Itoa(i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		was := *stream
+		*stream = file
+		defer func() { *stream = was }()
+	}
+	port, err := resolvePort(t, "Match exec \"echo out; echo err >&2; test /dev/stdin -ef /dev/null && test /dev/stdout -ef /dev/null && test /dev/stderr -ef /dev/null\"\n  Port 2000\n")
+	if err != nil || port != 2000 {
+		t.Errorf("got port %d and error %v, want 2000 as each of the command's streams is /dev/null", port, err)
+	}
+	for i := range streams {
+		got, err := os.ReadFile(filepath.Join(dir, strconv.Itoa(i)))
+		if err != nil || len(got) > 0 {
+			t.Errorf("the process's stream %d got %q from the command (%v)", i, got, err)
+		}
+	}
+}
+
+// hanging returns a Match exec command that doesn't end: the shell starts
+// a sleep, writes the sleep's process ID to the file started and waits for
+// it. The sleep is killed when the test ends.
+func hanging(t *testing.T, started string) string {
+	t.Cleanup(func() {
+		if pid := sleepOf(started); pid > 0 {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	return "sleep 600 & echo $! > " + started + ".new; mv " + started + ".new " + started + "; wait"
+}
+
+// sleepOf is the process ID in the file a hanging command wrote, or 0
+// before it has.
+func sleepOf(started string) int {
+	data, _ := os.ReadFile(started)
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	return pid
+}
+
+func TestExecEndsWithTheContext(t *testing.T) {
+	home := t.TempDir()
+	started := filepath.Join(home, "started")
+	writeFiles(t, home, map[string]string{".ssh/config": "Match exec \"" + hanging(t, started) + "\"\n"}, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := sshconfig.Resolve(ctx, "web1", sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+		done <- err
+	}()
+	for deadline := time.Now().Add(30 * time.Second); sleepOf(started) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the command didn't start in 30s")
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("got error %v, want context.Canceled", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Resolve still waited for the command 30s after the context ended")
+	}
+	// A killed sleep would be gone by now.
+	time.Sleep(500 * time.Millisecond)
+	if err := syscall.Kill(sleepOf(started), 0); err != nil {
+		t.Errorf("the sleep the shell started: %v, want it running, as only the shell is killed", err)
+	}
+}
+
+// TestExecIsNotRunFromAConfigOthersCanWrite checks that a user config ssh
+// refuses to read, or a file it includes, doesn't get its command run.
+func TestExecIsNotRunFromAConfigOthersCanWrite(t *testing.T) {
+	for _, writable := range []string{".ssh/config", ".ssh/included"} {
+		t.Run(writable, func(t *testing.T) {
+			home := t.TempDir()
+			ran := filepath.Join(home, "ran")
+			files := map[string]string{
+				".ssh/config":   "Include included\n",
+				".ssh/included": "Host *\n",
+			}
+			files[writable] += "Match exec \"touch " + ran + "\"\n"
+			writeFiles(t, home, files, map[string]os.FileMode{writable: 0o620})
+			_, err := sshconfig.Resolve(t.Context(), "web1", sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+			if err == nil || !strings.Contains(err.Error(), "bad owner or permissions") {
+				t.Errorf("got error %v, want bad owner or permissions", err)
+			}
+			if _, err := os.Stat(ran); err == nil {
+				t.Error("the command of the refused file ran")
+			}
+		})
+	}
+}
+
+func TestExecEndsAtTheContextsDeadline(t *testing.T) {
+	home := t.TempDir()
+	command := hanging(t, filepath.Join(home, "started"))
+	writeFiles(t, home, map[string]string{".ssh/config": "Match exec \"" + command + "\"\n"}, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := sshconfig.Resolve(ctx, "web1", sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		want := home + `/.ssh/config:1: Match exec "` + command + `": context deadline exceeded`
+		if !errors.Is(err, context.DeadlineExceeded) || err.Error() != want {
+			t.Errorf("got error %v, want %s", err, want)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Resolve still waited for the command 30s after the deadline")
+	}
+}
+
+func TestExecIsNotRunOnceTheContextHasEnded(t *testing.T) {
+	home := t.TempDir()
+	ran := filepath.Join(home, "ran")
+	writeFiles(t, home, map[string]string{".ssh/config": "Match exec \"touch " + ran + "\"\n"}, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := sshconfig.Resolve(ctx, "web1", sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("got error %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("the command ran")
+	}
+}
+
+// TestExecRunsInThisProcessGroup checks that the command's process group
+// is the test's.
+func TestExecRunsInThisProcessGroup(t *testing.T) {
+	if _, err := exec.LookPath("ps"); err != nil {
+		t.Skip("ps is not installed")
+	}
+	port, err := resolvePort(t, fmt.Sprintf("Match exec \"test $(ps -o pgid= -p $$) -eq %d\"\n  Port 2000\n", syscall.Getpgrp()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != 2000 {
+		t.Errorf("got port %d, want 2000 as the command's process group is the test's", port)
+	}
+}
+
+// TestExecJumpHostIsEmptyAfterAProxyCommand runs a command before Resolve
+// refuses the ProxyCommand.
+func TestExecJumpHostIsEmptyAfterAProxyCommand(t *testing.T) {
+	home := t.TempDir()
+	empty := filepath.Join(home, "empty")
+	writeFiles(t, home, map[string]string{".ssh/config": "ProxyCommand nc %h %p\nProxyJump nope\nMatch exec \"test x%jx = xx && touch " + empty + "\"\n"}, nil)
+	_, err := sshconfig.Resolve(t.Context(), "web1", sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+	if err == nil || !strings.Contains(err.Error(), "ProxyCommand isn't supported") {
+		t.Errorf("got error %v, want ProxyCommand isn't supported", err)
+	}
+	if _, err := os.Stat(empty); err != nil {
+		t.Error("%j wasn't empty")
+	}
+}
+
+// TestExecHashIsTheSHA1OfTheConnection takes %C's expected value from
+// sha1sum or shasum.
+func TestExecHashIsTheSHA1OfTheConnection(t *testing.T) {
+	sha1 := "sha1sum"
+	if _, err := exec.LookPath(sha1); err != nil {
+		sha1 = "shasum"
+		if _, err := exec.LookPath(sha1); err != nil {
+			t.Skip("neither sha1sum nor shasum is installed")
+		}
+	}
+	home := t.TempDir()
+	writeFiles(t, home, map[string]string{".ssh/config": `
+HostName %h.example.com
+Port 2200
+ProxyJump a@first:1,second
+Match exec "test %C = $(printf %%s '%l%h%p%r%j' | ` + sha1 + ` | cut -d' ' -f1)"
+  IdentitiesOnly yes
+Match exec "test %C = $(printf %%s '%l%h%p%r' | ` + sha1 + ` | cut -d' ' -f1)"
+  ConnectTimeout 5
+`}, nil)
+	s, err := sshconfig.Resolve(t.Context(), "deploy@web1", sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.IdentitiesOnly || s.ConnectTimeout != 0 {
+		t.Errorf("got %+v, want %%C to be the SHA-1 of the local hostname, hostname, port, user and jump host", s)
+	}
+}
+
+// TestExecShortHostnameEndsAtTheFirstDot runs itself again where it may
+// set the hostname, in user and UTS namespaces of its own.
+func TestExecShortHostnameEndsAtTheFirstDot(t *testing.T) {
+	const hostname = "moo.example.com"
+	if os.Getenv("SSHCONFIG_TEST_HOSTNAME") == "" {
+		if out, err := exec.Command("unshare", "-r", "--uts", "hostname", hostname).CombinedOutput(); err != nil {
+			t.Skipf("can't set a hostname in a namespace: %v: %s", err, out)
+		}
+		cmd := exec.Command("unshare", "-r", "--uts", "sh", "-c", `hostname "$1" && exec "$0" -test.run '^TestExecShortHostnameEndsAtTheFirstDot$' -test.v`, os.Args[0], hostname)
+		cmd.Env = append(os.Environ(), "SSHCONFIG_TEST_HOSTNAME=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestExecShortHostnameEndsAtTheFirstDot") {
+			t.Fatalf("with the hostname %s: %v\n%s", hostname, err, out)
+		}
+		return
+	}
+	if got, err := os.Hostname(); err != nil || got != hostname {
+		t.Fatalf("the hostname is %q (%v), want %s", got, err, hostname)
+	}
+	port, err := resolvePort(t, "Match exec \"test %L/%l = moo/"+hostname+"\"\n  Port 2000\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != 2000 {
+		t.Errorf("got port %d, want 2000 as %%L is moo", port)
+	}
+}
+
+// FuzzExecTarget checks that a target Resolve takes reaches a Match exec
+// command as it is, with none of the characters parseTarget refuses, and
+// that ssh -G from OpenSSH 10.1 on takes the same targets. The shell is a
+// script that records the command and runs none of it.
+func FuzzExecTarget(f *testing.F) {
+	for _, target := range []string{"web1", "bob@web1", "a b*@web1", "a\ntouch x\n#@web1", "a$b@web1", "a\\b@web1", "a@b@[::1]", "x@web1\t", "`id`@web1", "a\x7f@web1"} {
+		f.Add(target)
+	}
+	f.Fuzz(func(t *testing.T, target string) {
+		home := t.TempDir()
+		recorded := filepath.Join(home, "recorded")
+		shell := filepath.Join(home, "shell")
+		if err := os.WriteFile(shell, []byte("#!/bin/sh\nprintf %s \"$2\" > "+recorded+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SHELL", shell)
+		writeFiles(t, home, map[string]string{".ssh/config": "Match exec \"probe %r %n %h\"\n"}, nil)
+		_, err := sshconfig.Resolve(t.Context(), target, sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+		// ssh takes an empty host, a NUL ends its argument, and it reads
+		// ssh:// as a URL.
+		comparable := !strings.HasSuffix(target, "@") && target != "" && !strings.Contains(target, "\x00") && !strings.HasPrefix(target, "ssh://") && len(target) < 4096
+		if _, lookErr := exec.LookPath("ssh"); lookErr == nil && comparable {
+			if v := sshVersion(t); v[0] > 10 || v[0] == 10 && v[1] >= 1 {
+				out, sshErr := exec.Command("ssh", "-G", "-F", os.DevNull, "--", target).CombinedOutput()
+				if (err == nil) != (sshErr == nil) {
+					t.Errorf("Resolve gave the target %q the error %v, and ssh -G %v: %s", target, err, sshErr, out)
+				}
+			}
+		}
+		if err != nil {
+			if _, statErr := os.Stat(recorded); statErr == nil {
+				t.Errorf("Resolve refused %q with %v after running the command", target, err)
+			}
+			return
+		}
+		user, host := "op", target
+		if i := strings.LastIndex(target, "@"); i >= 0 {
+			user, host = target[:i], target[i+1:]
+		}
+		got, err := os.ReadFile(recorded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "probe " + user + " " + host + " " + host; string(got) != want {
+			t.Errorf("the shell got %q for the target %q, want %q", got, target, want)
+		}
+		for _, c := range got {
+			if strings.IndexByte("'`\";&<>|(){}$\\", c) >= 0 || c < 0x20 || c == 0x7f {
+				t.Fatalf("the target %q put the character %q into the shell's command %q", target, c, got)
+			}
+		}
+	})
+}
+
+// FuzzMatchExec checks that the shell's exit status alone decides whether
+// a Match exec matches, whatever its command, that negating it gives the
+// opposite, and that an error names the line. The shell is true or false,
+// which run none of the command.
+func FuzzMatchExec(f *testing.F) {
+	shells := map[bool]string{}
+	for status, name := range map[bool]string{true: "true", false: "false"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			f.Skip(err)
+		}
+		shells[status] = path
+	}
+	for _, command := range []string{"true", "kill -9 $$", "test %h = web1", "test %z", "echo %", "#true", "", "a 'b' \"c\" \\", "${HOME}", "x=y"} {
+		f.Add(command, true)
+		f.Add(command, false)
+	}
+	f.Fuzz(func(t *testing.T, command string, status bool) {
+		if strings.ContainsAny(command, "\n\r") || strings.Contains(command, "{home}") {
+			t.Skip("a newline ends the line, and writeFiles replaces {home}")
+		}
+		t.Setenv("SHELL", shells[status])
+		quoted := `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(command) + `"`
+		home := t.TempDir()
+		resolve := func(criterion string) (int, error) {
+			if os.Getenv("SHELL") != shells[status] {
+				t.Fatal("SHELL isn't the shell that runs nothing")
+			}
+			writeFiles(t, home, map[string]string{".ssh/config": "Match " + criterion + " " + quoted + "\n  Port 2000\n"}, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			s, err := sshconfig.Resolve(ctx, "web1", sshconfig.Options{UserConfig: filepath.Join(home, ".ssh", "config"), LocalUser: "op", Home: home})
+			if err != nil {
+				at := filepath.Join(home, ".ssh", "config") + ":1: "
+				if !strings.HasPrefix(err.Error(), at) {
+					t.Errorf("the error %q doesn't start with %s", err, at)
+				}
+				return 0, errors.New(strings.TrimPrefix(err.Error(), at))
+			}
+			return s.Port, nil
+		}
+		port, err := resolve("exec")
+		negatedPort, negatedErr := resolve("!exec")
+		if err != nil || negatedErr != nil {
+			if err == nil || negatedErr == nil || err.Error() != negatedErr.Error() {
+				t.Errorf("exec gave the error %v and !exec %v, want the same", err, negatedErr)
+			}
+			return
+		}
+		if matched := port == 2000; matched != status {
+			t.Errorf("exec %s: matched is %v with the shell's status %v", quoted, matched, status)
+		}
+		if matched := negatedPort == 2000; matched == status {
+			t.Errorf("!exec %s: matched is %v with the shell's status %v", quoted, matched, status)
+		}
+	})
+}
+
+// words joins the words that data's bytes pick, with spaces between.
+func words(data []byte, from []string) string {
+	var picked []string
+	for _, b := range data {
+		picked = append(picked, from[int(b)%len(from)])
+	}
+	return strings.Join(picked, " ")
+}
+
+// FuzzMatchCriteria checks that Resolve and ssh -G agree on Match lines
+// made of the words below: both refuse the line, or both resolve to the
+// same port. A command of the lines is one of those words.
+func FuzzMatchCriteria(f *testing.F) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		f.Skip("ssh is not installed")
+	}
+	from := []string{
+		"host", "!host", "Host", "originalhost", "user", "!user", "exec", "!exec", "EXEC", "all", "!all", "ALL",
+		"web1", "db1", "web?,!db1", "true", "false", `"true"`, `"#c"`, `"#"`, "#", "host=web1", "host=", "exec=true", "exec=false", "!exec=false", "=",
+		"all=web1", "!all=",
+	}
+	if v := sshVersion(f); v[0] < 10 {
+		f.Skipf("OpenSSH %d.%d splits a Match line otherwise", v[0], v[1])
+	}
+	index := func(word string) byte { return byte(slices.Index(from, word)) }
+	for _, line := range [][]string{
+		{"host", "web1"}, {"exec", "true"}, {"all"}, {`"#c"`}, {"all", `"#c"`}, {"host", "web1", "user", "web1", "all"},
+		{"host", "db1", "exec", "true"}, {"!exec", "false", "#", "all"}, {"host=web1", "all", `"#"`, "false"}, {"exec"}, {"exec", `"#c"`},
+		{"all=web1"}, {"host", "db1", "!all="},
+	} {
+		var data []byte
+		for _, word := range line {
+			data = append(data, index(word))
+		}
+		f.Add(data)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) == 0 || len(data) > 8 {
+			t.Skip()
+		}
+		home := t.TempDir()
+		config := filepath.Join(home, "config")
+		writeFiles(t, home, map[string]string{"config": "Match " + words(data, from) + "\n  Port 2000\n"}, nil)
+		s, err := sshconfig.Resolve(t.Context(), "web1", sshconfig.Options{UserConfig: config, LocalUser: "web1", Home: home})
+		out, sshErr := exec.Command("ssh", "-G", "-F", config, "-l", "web1", "web1").CombinedOutput()
+		if (err == nil) != (sshErr == nil) {
+			t.Fatalf("Match %s: Resolve gave the error %v, and ssh -G %v: %s", words(data, from), err, sshErr, out)
+		}
+		if err == nil && strings.Contains(string(out), "\nport 2000\n") != (s.Port == 2000) {
+			t.Errorf("Match %s: Resolve gave port %d, and ssh -G:\n%s", words(data, from), s.Port, out)
+		}
+	})
+}
+
+// FuzzExecJumpHost checks that Resolve and ssh -G put the same %j into a
+// Match exec command, for a ProxyJump made of the pieces below that both
+// take. The shell is a script that records the command and runs none of
+// it.
+func FuzzExecJumpHost(f *testing.F) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		f.Skip("ssh is not installed")
+	}
+	from := []string{"a", "jump", "none", "NONE", "@", ":", ",", "[", "]", "22", "::1", "%h", "%%", ".", "-", "u@", ":22", "[::1]"}
+	for _, jump := range [][]byte{{1}, {15, 1, 16}, {0, 6, 2}, {15, 3, 16}, {17, 16}, {1, 6, 11, 14, 1}, {2}, {7, 2, 8}} {
+		f.Add(jump)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) == 0 || len(data) > 8 {
+			t.Skip()
+		}
+		jump := strings.ReplaceAll(words(data, from), " ", "")
+		home := t.TempDir()
+		shell := filepath.Join(home, "shell")
+		if err := os.WriteFile(shell, []byte("#!/bin/sh\nprintf %s \"$2\" > \"$RECORDED\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SHELL", shell)
+		config := filepath.Join(home, "config")
+		writeFiles(t, home, map[string]string{"config": "ProxyJump " + jump + "\nMatch exec \"j=%j\"\n"}, nil)
+		t.Setenv("RECORDED", filepath.Join(home, "resolve"))
+		_, err := sshconfig.Resolve(t.Context(), "web1", sshconfig.Options{UserConfig: config, LocalUser: "op", Home: home})
+		t.Setenv("RECORDED", filepath.Join(home, "ssh"))
+		if sshErr := exec.Command("ssh", "-G", "-F", config, "web1").Run(); err != nil || sshErr != nil {
+			return
+		}
+		got, _ := os.ReadFile(filepath.Join(home, "resolve"))
+		want, _ := os.ReadFile(filepath.Join(home, "ssh"))
+		if string(got) != string(want) || len(got) == 0 {
+			t.Errorf("ProxyJump %s: the command is %q, and ssh -G's %q", jump, got, want)
+		}
+	})
 }

@@ -35,9 +35,7 @@ const maxJumpDepth = 8
 // reached through its own ProxyJump, and each later one through the jump
 // host before it.
 //
-// A jump host's key isn't checked: only the node's key is pinned. The
-// connection to the node runs end to end through the jump hosts, so a
-// jump host can't read or change it.
+// A jump host's key isn't checked: only the node's key is pinned.
 func routeTo(ctx context.Context, s sshconfig.Settings, opts Options, depth int) (*route, error) {
 	if s.ProxyJump == "" {
 		var d net.Dialer
@@ -59,7 +57,7 @@ func routeTo(ctx context.Context, s sshconfig.Settings, opts Options, depth int)
 			}
 			hop = decoded
 		}
-		hs, err := resolveHop(hop, opts)
+		hs, err := resolveHop(ctx, hop, opts)
 		if err != nil {
 			r.close()
 			return nil, err
@@ -87,10 +85,9 @@ func routeTo(ctx context.Context, s sshconfig.Settings, opts Options, depth int)
 // resolveHop resolves the settings for one ProxyJump hop,
 // [user@]host[:port]. The hop's user and port win over the config.
 //
-// OpenSSH reaches a jump host by running ssh through the shell, so the
-// shell decodes the hop's user and host: ProxyJump "jump" names the host
-// jump. They are decoded the same way here.
-func resolveHop(hop string, opts Options) (sshconfig.Settings, error) {
+// The hop's user and host are decoded as a shell word, as OpenSSH's are:
+// ProxyJump "jump" names the host jump.
+func resolveHop(ctx context.Context, hop string, opts Options) (sshconfig.Settings, error) {
 	user, host, port := "", hop, ""
 	if i := strings.LastIndex(hop, "@"); i >= 0 {
 		user, host = hop[:i], hop[i+1:]
@@ -110,9 +107,9 @@ func resolveHop(hop string, opts Options) (sshconfig.Settings, error) {
 		}
 		target = user + "@" + target
 	}
-	s, err := sshconfig.Resolve(target, opts.SSH)
+	s, err := sshconfig.Resolve(ctx, target, opts.SSH)
 	if err != nil {
-		return sshconfig.Settings{}, err
+		return sshconfig.Settings{}, fmt.Errorf("jump host %s: %w", hop, err)
 	}
 	if port != "" {
 		n, err := strconv.Atoi(port)
@@ -128,8 +125,7 @@ func resolveHop(hop string, opts Options) (sshconfig.Settings, error) {
 }
 
 // hopPart decodes a ProxyJump hop's user or host as the shell OpenSSH
-// runs it through does. OpenSSH also expands % in the command it runs, so
-// % isn't supported.
+// runs it through does. A % in it is an error.
 func hopPart(s string) (string, error) {
 	w, err := shellWord(s)
 	if err == nil && strings.Contains(w, "%") {
@@ -138,10 +134,9 @@ func hopPart(s string) (string, error) {
 	return w, err
 }
 
-// earlierHop decodes a ProxyJump hop before the last. OpenSSH passes those
-// hops whole, as raw text, to the inner ssh it runs through the shell, and
-// the inner ssh runs them through the shell again, so one decoding must
-// leave nothing for another to change.
+// earlierHop decodes a ProxyJump hop before the last as a shell word. A
+// decoded hop that holds a quote, a % or a character the shell acts on is
+// an error.
 func earlierHop(hop string) (string, error) {
 	w, err := shellWord(hop)
 	if err == nil && strings.ContainsAny(w, shellSpecial+`'"%`) {

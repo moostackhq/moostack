@@ -1,11 +1,16 @@
 package sshclient_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -253,4 +258,64 @@ kill -HUP 1`)
 		}
 		return err
 	})
+}
+
+// TestAMatchExecCommandEndsWithTheContext checks each call that resolves a
+// target, and a jump host's own resolving, with a command that doesn't end:
+// a sleep the shell starts, whose process ID it writes for the test to
+// kill it.
+func TestAMatchExecCommandEndsWithTheContext(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	const (
+		hanging = "exec \"sleep 600 & echo $! > {home}/sleep; wait\"\n"
+		node    = "Host node\n  HostName 127.0.0.1\n  Port 1\n"
+	)
+	configs := map[string]string{
+		"the node's":      "Match originalhost node " + hanging + node,
+		"the jump host's": "Match originalhost jump " + hanging + node + "  ProxyJump jump\n",
+	}
+	calls := map[string]func(ctx context.Context, opts sshclient.Options) error{
+		"Dial": func(ctx context.Context, opts sshclient.Options) error {
+			_, err := sshclient.Dial(ctx, sshclient.Node{Target: "node"}, opts)
+			return err
+		},
+		"FetchHostKey": func(ctx context.Context, opts sshclient.Options) error {
+			_, err := sshclient.FetchHostKey(ctx, "node", opts)
+			return err
+		},
+	}
+	for whose, config := range configs {
+		for name, call := range calls {
+			t.Run(name+" with "+whose+" command", func(t *testing.T) {
+				h := newHome(t, config)
+				t.Cleanup(func() {
+					data, _ := os.ReadFile(filepath.Join(h.dir, "sleep"))
+					if pid, _ := strconv.Atoi(strings.TrimSpace(string(data))); pid > 0 {
+						syscall.Kill(pid, syscall.SIGKILL)
+					}
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- call(ctx, h.options()) }()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("got error %v, want the context's deadline", err)
+					}
+				case <-time.After(30 * time.Second):
+					t.Error("still waiting for the command 30s after the context ended")
+				}
+			})
+		}
+	}
+}
+
+func TestAJumpHostWhoseUserOpenSSHRefusesIsRefused(t *testing.T) {
+	h := newHome(t, "Host node\n  HostName 127.0.0.1\n  Port 1\n  ProxyJump 'a$b'@jump\n")
+	_, err := sshclient.Dial(testContext(t), sshclient.Node{Target: "node"}, h.options())
+	want := `jump host 'a$b'@jump: target "a$b@jump": the user has a character OpenSSH refuses`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("got error %v, want one with %s", err, want)
+	}
 }

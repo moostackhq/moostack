@@ -7,12 +7,18 @@ import (
 	"strings"
 )
 
-// expand replaces the %-tokens in s. tokens are the ones keyword takes,
-// besides %%, and any other is an error, as in OpenSSH.
+// expand replaces the %-tokens in s, as expandTokens does, and refuses an
+// environment variable.
 func expand(s, keyword string, tokens map[byte]string) (string, error) {
 	if strings.Contains(s, "${") {
 		return "", fmt.Errorf("%s uses an environment variable, which isn't supported", keyword)
 	}
+	return expandTokens(s, keyword, tokens)
+}
+
+// expandTokens replaces the %-tokens in s. tokens are the ones keyword
+// takes, besides %%, and any other is an error, as in OpenSSH.
+func expandTokens(s, keyword string, tokens map[byte]string) (string, error) {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
 		if s[i] != '%' {

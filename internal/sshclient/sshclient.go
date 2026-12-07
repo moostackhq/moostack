@@ -62,7 +62,7 @@ type Client struct {
 
 // Dial connects to n.
 func Dial(ctx context.Context, n Node, opts Options) (*Client, error) {
-	s, err := sshconfig.Resolve(n.Target, opts.SSH)
+	s, err := sshconfig.Resolve(ctx, n.Target, opts.SSH)
 	if err != nil {
 		return nil, err
 	}
@@ -127,9 +127,9 @@ func connectAsOperator(ctx context.Context, r *route, s sshconfig.Settings, opts
 // connect makes an SSH connection over r with the settings s, giving up
 // when ctx ends. As in OpenSSH, ConnectTimeout bounds connecting and
 // waiting for the server's banner, but not the key exchange or
-// authentication, where ssh-agent may wait for its user. Over jump hosts,
-// each hop's own ConnectTimeout bounds reaching it; OpenSSH counts
-// reaching the jump hosts against the node's ConnectTimeout too.
+// authentication. Over jump hosts, each hop's own ConnectTimeout bounds
+// reaching it; OpenSSH counts reaching the jump hosts against the node's
+// ConnectTimeout too.
 func connect(ctx context.Context, r *route, s sshconfig.Settings, config *ssh.ClientConfig) (*ssh.Client, *watchedConn, error) {
 	addr := net.JoinHostPort(s.HostName, strconv.Itoa(s.Port))
 	dialCtx := ctx
@@ -220,8 +220,7 @@ func (c *Client) Run(ctx context.Context, cmd string, stdin io.Reader) (Result, 
 	}
 	defer session.Close()
 	if stdin != nil {
-		// x/crypto copies stdin in a goroutine of its own, which can start
-		// another read after Run gives up on ctx.
+		// The gate stops reads of stdin from starting once Run returns.
 		gate := &readGate{r: stdin}
 		defer gate.close()
 		session.Stdin = gate
@@ -253,8 +252,8 @@ func (c *Client) Run(ctx context.Context, cmd string, stdin io.Reader) (Result, 
 }
 
 // readGate reads from r until it is closed. Closing it doesn't wait for a
-// read under way, which the caller's reader may block in for good, and a
-// read that checked just before the close still goes ahead.
+// read under way, and a read that checked just before the close still goes
+// ahead.
 type readGate struct {
 	r      io.Reader
 	closed atomic.Bool

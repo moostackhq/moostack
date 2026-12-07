@@ -3,6 +3,7 @@
 package sshconfig
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -52,14 +53,15 @@ type Settings struct {
 var defaultIdentityFiles = []string{"id_rsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519", "id_ed25519_sk"}
 
 // Resolve resolves the settings for target, which is a host or user@host.
-// An error in a config file names the file and line.
-func Resolve(target string, opts Options) (Settings, error) {
+// An error in a config file names the file and line. A Match exec
+// criterion runs its command, which ctx ends.
+func Resolve(ctx context.Context, target string, opts Options) (Settings, error) {
 	t, err := parseTarget(target)
 	if err != nil {
 		return Settings{}, err
 	}
 	// The target's user is set first, so it wins.
-	r := &resolver{opts: opts, host: t.host}
+	r := &resolver{ctx: ctx, opts: opts, host: t.host}
 	if t.user != nil {
 		r.user = &located{value: *t.user}
 	}
@@ -81,26 +83,29 @@ func Resolve(target string, opts Options) (Settings, error) {
 // resolver holds the values set so far. A nil value hasn't been set, and
 // the first value set wins.
 type resolver struct {
+	ctx  context.Context
 	opts Options
 	// host is the target's host.
 	host string
 
 	// hostName has its tokens expanded already.
-	hostName            *string
-	user, identityAgent *located
-	port                *int
-	identitiesOnly      *bool
-	connectTimeout      *time.Duration
-	identityFiles       []located
+	hostName, hostKeyAlias *string
+	user, identityAgent    *located
+	port                   *int
+	identitiesOnly         *bool
+	connectTimeout         *time.Duration
+	identityFiles          []located
 	// proxy is the first ProxyJump or ProxyCommand.
 	proxy *proxy
 }
 
 // proxy is a ProxyJump or ProxyCommand. Its value is the jump hosts, or
-// empty if it is none. command says it is a ProxyCommand other than none.
+// empty if it is none. lastHost is the host of the last of them, without
+// brackets. command says it is a ProxyCommand other than none.
 type proxy struct {
 	located
-	command bool
+	lastHost string
+	command  bool
 }
 
 // located is a value from a config file, with the file and line it is on
@@ -310,8 +315,8 @@ func (r *resolver) include(f *file, globs []string) error {
 			continue
 		}
 		if !filepath.IsAbs(pattern) {
-			// Not filepath.Join, which would clean away "..": OpenSSH
-			// keeps it, so a missing directory before it matches nothing.
+			// ".." is kept, as in OpenSSH, so a missing directory before it
+			// matches nothing.
 			pattern = f.includeDir + "/" + pattern
 		}
 		included := file{includeDir: f.includeDir, depth: f.depth + 1, enabled: f.active, checkPermissions: true, userConfig: f.userConfig}

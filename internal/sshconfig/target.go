@@ -50,17 +50,14 @@ func splitTarget(s string) (target, error) {
 }
 
 // validUser reports whether ssh would take user from a target: no shell
-// metacharacters, no "-" after whitespace and no trailing backslash.
+// metacharacters or control characters, and no "-" after whitespace.
 func validUser(user string) bool {
 	for i := 0; i < len(user); i++ {
 		c := user[i]
-		if strings.IndexByte("'`\";&<>|(){}", c) >= 0 {
+		if strings.IndexByte("'`\";&<>|(){}$\\", c) >= 0 || isControl(c) {
 			return false
 		}
 		if isSpace(c) && i+1 < len(user) && user[i+1] == '-' {
-			return false
-		}
-		if c == '\\' && i+1 == len(user) {
 			return false
 		}
 	}
@@ -72,11 +69,13 @@ func validUser(user string) bool {
 func validHost(host string) bool {
 	for i := 0; i < len(host); i++ {
 		c := host[i]
-		if strings.IndexByte("'`\"$\\;&<>|(){},", c) >= 0 || isSpace(c) || c < 0x20 || c == 0x7f {
+		if strings.IndexByte("'`\"$\\;&<>|(){},", c) >= 0 || isSpace(c) || isControl(c) {
 			return false
 		}
 	}
 	return true
 }
+
+func isControl(c byte) bool { return c < 0x20 || c == 0x7f }
 
 func isSpace(c byte) bool { return c == ' ' || '\t' <= c && c <= '\r' }
