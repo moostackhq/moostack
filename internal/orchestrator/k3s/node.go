@@ -285,6 +285,7 @@ func serverConfig(n model.Node, agentToken string) string {
 		"flannel-iface":         n.Interface,
 		"agent-token":           agentToken,
 		"write-kubeconfig-mode": "0600",
+		"disable":               []string{"metrics-server"},
 	}, n))
 }
 

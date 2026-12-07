@@ -2,6 +2,8 @@
 advertise-address: 10.0.0.2
 agent-token: the-token
 bind-address: 10.0.0.2
+disable:
+    - metrics-server
 flannel-iface: ens10
 node-ip: 10.0.0.2
 node-name: node1

@@ -252,6 +252,16 @@ func TestServerConfigBindsThePrivateAddressAndSetsAnAgentToken(t *testing.T) {
 	}
 }
 
+func TestOnlyTheServerConfigTurnsOffMetricsServer(t *testing.T) {
+	n := model.Node{Name: "node1", PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10"}
+	if got := serverConfig(n, "t"); !strings.Contains(got, "\ndisable:\n    - metrics-server\n") {
+		t.Errorf("the server config doesn't disable metrics-server:\n%s", got)
+	}
+	if got := agentConfig(n, n.PrivateAddress, "t"); strings.Contains(got, "disable") {
+		t.Errorf("the agent config disables something:\n%s", got)
+	}
+}
+
 func TestInstallScriptNeedsAChecksumOfTheVersionsScript(t *testing.T) {
 	if _, err := installScript("v0.0.0+k3s1", agentRole); err == nil {
 		t.Error("a version without a checksum was taken")
@@ -616,11 +626,11 @@ func TestTheFilesOfANodeHoldTheEmailAndTheNamesAsGiven(t *testing.T) {
 		}
 		n := model.Node{Name: name, Interface: iface, PrivateAddress: netip.MustParseAddr("10.0.0.3")}
 		for role, text := range map[string]string{"server": serverConfig(n, "t"), "agent": agentConfig(n, netip.MustParseAddr("10.0.0.2"), "t")} {
-			var config map[string]string
+			var config map[string]any
 			if err := yaml.Unmarshal([]byte(text), &config); err != nil || config["node-name"] != name || config["flannel-iface"] != iface {
 				t.Errorf("the %s config of the name %q on %q reads back as %q (%v)", role, name, iface, config, err)
 			}
-			if want := map[string]int{"server": 7, "agent": 5}[role]; len(config) != want {
+			if want := map[string]int{"server": 8, "agent": 5}[role]; len(config) != want {
 				t.Errorf("the %s config of the name %q on %q has %d keys, want %d:\n%s", role, name, iface, len(config), want, text)
 			}
 		}
