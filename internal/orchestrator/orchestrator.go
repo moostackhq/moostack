@@ -22,6 +22,8 @@ type Orchestrator interface {
 	Deploy(ctx context.Context, app model.App, tell func(Progress)) error
 	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(Progress)) error
 	Remove(ctx context.Context, app model.AppRef, tell func(Progress)) error
+	Environment(ctx context.Context, project, environment string) (Environment, error)
+	RemoveEnvironment(ctx context.Context, e Environment, tell func(Progress)) error
 	Logs(ctx context.Context, app model.AppRef, o LogOptions, w io.Writer) error
 	Apps(ctx context.Context) ([]model.AppState, error)
 	Running(ctx context.Context) ([]model.Running, error)
@@ -43,6 +45,20 @@ type Orchestrator interface {
 
 var ErrNoApp = errors.New("no such app")
 
+var ErrNoEnvironment = errors.New("no such environment")
+
+var ErrEnvironmentChanged = errors.New("holds apps it wasn't read with")
+
+type Environment struct {
+	Project, Name string
+	ID            string
+	Apps          []EnvironmentApp
+}
+
+type EnvironmentApp struct {
+	Name, ID string
+}
+
 var ErrNoReplicas = errors.New("the app has no replicas")
 
 var ErrNoContainer = errors.New("no such running container")
@@ -61,6 +77,7 @@ func (e *NoCertificateError) Error() string {
 
 type Progress struct {
 	Step    Step
+	App     string
 	Item    string
 	State   string
 	Outcome Outcome
@@ -153,6 +170,10 @@ func ChartTaken(name string, app model.AppRef) error {
 
 func EnvironmentTaken(project, environment string, app model.AppRef) error {
 	return fmt.Errorf("the cluster has %s's environment %s, named as %s's environment %s is; name the project or the environment otherwise", project, environment, app.Project, app.Environment)
+}
+
+func EnvironmentChanged(project, environment string) error {
+	return fmt.Errorf("%s's environment %s %w", project, environment, ErrEnvironmentChanged)
 }
 
 func DefaultHostUnder(app, container, domain string) (string, error) {

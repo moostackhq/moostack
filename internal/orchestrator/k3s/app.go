@@ -241,7 +241,7 @@ func (a *api) environments(ctx context.Context) (map[string]environment, error) 
 	out := map[string]environment{}
 	for _, ns := range list.Items {
 		e := environment{ns.Labels[projectLabel], ns.Labels[environmentLabel]}
-		if namespaceOf(e.project, e.name) == ns.Name {
+		if namespaceOf(e.project, e.name) == ns.Name && !ownNamespace(ns.Name) {
 			out[ns.Name] = e
 		}
 	}

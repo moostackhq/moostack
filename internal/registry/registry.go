@@ -2,6 +2,7 @@ package registry
 
 import (
 	"archive/tar"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -154,19 +155,94 @@ func Remove(ctx context.Context, host, repo string, dial Dial) error {
 		return err
 	}
 	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(httpTransport(dial))}
-	repos, err := remote.Catalog(ctx, reg, opts...)
+	repos, err := repositories(ctx, reg, repo, opts)
 	if err != nil {
-		return fmt.Errorf("listing the cluster's registry: %w", err)
+		return err
 	}
 	for _, r := range repos {
-		if r != repo && !strings.HasPrefix(r, repo+"/") {
-			continue
-		}
 		if err := removeRepo(reg.Repo(r), opts); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+type Pushed struct {
+	Repository, Tag, Digest string
+}
+
+func PushedUnder(ctx context.Context, host, repo string, dial Dial) ([]Pushed, error) {
+	reg, err := name.NewRegistry(host, name.Insecure)
+	if err != nil {
+		return nil, err
+	}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(httpTransport(dial))}
+	repos, err := repositories(ctx, reg, repo, opts)
+	if err != nil {
+		return nil, err
+	}
+	var all []Pushed
+	for _, r := range repos {
+		tags, err := remote.List(reg.Repo(r), opts...)
+		var terr *transport.Error
+		if errors.As(err, &terr) && terr.StatusCode == http.StatusNotFound {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("listing %s's images in the cluster's registry: %w", r, err)
+		}
+		for _, t := range tags {
+			desc, err := remote.Head(reg.Repo(r).Tag(t), opts...)
+			if errors.As(err, &terr) && terr.StatusCode == http.StatusNotFound {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("reading %s:%s in the cluster's registry: %w", r, t, err)
+			}
+			all = append(all, Pushed{Repository: r, Tag: t, Digest: desc.Digest.String()})
+		}
+	}
+	slices.SortFunc(all, func(a, b Pushed) int {
+		return cmp.Or(cmp.Compare(a.Repository, b.Repository), cmp.Compare(a.Tag, b.Tag))
+	})
+	return all, nil
+}
+
+func RemovePushed(ctx context.Context, host string, pushed []Pushed, dial Dial) error {
+	reg, err := name.NewRegistry(host, name.Insecure)
+	if err != nil {
+		return err
+	}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(httpTransport(dial))}
+	for _, image := range pushed {
+		tag := reg.Repo(image.Repository).Tag(image.Tag)
+		desc, err := remote.Head(tag, opts...)
+		var terr *transport.Error
+		if errors.As(err, &terr) && terr.StatusCode == http.StatusNotFound || err == nil && desc.Digest.String() != image.Digest {
+			continue
+		}
+		if err == nil {
+			err = remote.Delete(tag, opts...)
+		}
+		if err != nil {
+			return fmt.Errorf("deleting %s:%s from the cluster's registry: %w", image.Repository, image.Tag, err)
+		}
+	}
+	return nil
+}
+
+func repositories(ctx context.Context, reg name.Registry, repo string, opts []remote.Option) ([]string, error) {
+	all, err := remote.Catalog(ctx, reg, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("listing the cluster's registry: %w", err)
+	}
+	var repos []string
+	for _, r := range all {
+		if r == repo || strings.HasPrefix(r, repo+"/") {
+			repos = append(repos, r)
+		}
+	}
+	return repos, nil
 }
 
 func removeRepo(repo name.Repository, opts []remote.Option) error {

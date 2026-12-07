@@ -56,7 +56,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	for _, record := range records.Items {
 		e, ok := environments[record.Namespace]
 		s := model.AppState{Project: e.project, Environment: e.name, Name: record.Labels[appLabel]}
-		if !ok || record.Name != recordOf(s.Name) {
+		if !ok || !isRecord(record) {
 			continue
 		}
 		whose := lineages[record.Namespace]

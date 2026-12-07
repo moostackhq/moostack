@@ -1,0 +1,81 @@
+$ mooctl cluster environment remove 
+Error: mooctl cluster environment remove takes 1 argument, not 0; see --help
+$ mooctl cluster environment remove acme main
+Error: mooctl cluster environment remove takes 1 argument, not 2; see --help
+$ mooctl cluster environment remove main
+Error: "main" isn't <project>/<environment>
+$ mooctl cluster environment remove acme/main/web
+Error: "acme/main/web" isn't <project>/<environment>
+$ mooctl cluster environment remove /main
+Error: "/main" isn't <project>/<environment>
+$ mooctl cluster environment remove acme/
+Error: "acme/" isn't <project>/<environment>
+$ mooctl cluster environment remove ''
+Error: "" isn't <project>/<environment>
+$ mooctl cluster environment remove Acme/main
+Error: project: "Acme" may hold only lowercase letters, digits and hyphens
+$ mooctl cluster environment remove acme/Main;rm
+Error: environment: "Main;rm" may hold only lowercase letters, digits and hyphens
+$ mooctl cluster environment remove aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+Error: project: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" must be 1 to 63 characters
+$ mooctl cluster environment remove acme/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+Error: environment: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" must be 1 to 63 characters
+$ mooctl cluster environment remove aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Error: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" isn't <project>/<environment>
+$ mooctl cluster environment remove aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/main
+Error: project: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" must be 1 to 63 characters
+$ mooctl cluster environment remove acme/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+Error: environment: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" must be 1 to 63 characters
+$ mooctl cluster environment remove 9acme/main
+Error: project: "9acme" must start with a letter
+$ mooctl cluster environment remove acme-/main
+Error: project: "acme-" must not start or end with a hyphen
+$ mooctl cluster environment remove kube/system
+Connecting to prod...
+Error: there is no environment kube/system on prod
+$ mooctl cluster environment remove acme/prod
+Connecting to prod...
+Error: there is no environment acme/prod on prod
+$ mooctl cluster environment remove main/acme
+Connecting to prod...
+Error: there is no environment main/acme on prod
+# with ["main"] typed
+$ mooctl cluster environment remove acme/main
+Connecting to prod...
+Removing environment acme/main from prod:
+- the app web stops, and its images and volumes are deleted
+- everything else in the environment is deleted
+This can't be undone. Type acme/main to remove it: 
+Error: that isn't acme/main; nothing was removed
+# with ["acme/staging"] typed
+$ mooctl cluster environment remove acme/main
+Connecting to prod...
+Removing environment acme/main from prod:
+- the app web stops, and its images and volumes are deleted
+- everything else in the environment is deleted
+This can't be undone. Type acme/main to remove it: 
+Error: that isn't acme/main; nothing was removed
+# with ["yes"] typed
+$ mooctl cluster environment remove acme/main
+Connecting to prod...
+Removing environment acme/main from prod:
+- the app web stops, and its images and volumes are deleted
+- everything else in the environment is deleted
+This can't be undone. Type acme/main to remove it: 
+Error: that isn't acme/main; nothing was removed
+# with [""] typed
+$ mooctl cluster environment remove acme/main
+Connecting to prod...
+Removing environment acme/main from prod:
+- the app web stops, and its images and volumes are deleted
+- everything else in the environment is deleted
+This can't be undone. Type acme/main to remove it: 
+Error: that isn't acme/main; nothing was removed
+# with [] typed
+$ mooctl cluster environment remove acme/main
+Connecting to prod...
+Removing environment acme/main from prod:
+- the app web stops, and its images and volumes are deleted
+- everything else in the environment is deleted
+This can't be undone. Type acme/main to remove it: 
+Error: reading the environment's name: EOF

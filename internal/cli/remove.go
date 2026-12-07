@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/urfave/cli/v3"
 
@@ -63,6 +65,9 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 	apps, err := orch.Apps(ctx)
 	if err != nil {
 		connecting.Fail()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return fmt.Errorf("looking for %s: %w", name, err)
 	}
 	connecting.Done()
@@ -88,4 +93,141 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 	removing.Done()
 	fmt.Fprintf(env.Stdout, "Removed %s from %s\n", name, d.Cluster.Ref)
 	return nil
+}
+
+func removeEnvironment(ctx context.Context, env Env, cmd *cli.Command) error {
+	if err := wantArgs(cmd, 1); err != nil {
+		return err
+	}
+	named := cmd.Args().First()
+	project, environment, err := environmentNamed(named)
+	if err != nil {
+		return err
+	}
+	d, err := openCluster(env, cmd)
+	if err != nil {
+		return err
+	}
+	cp, ok, err := d.ControlPlane()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("cluster %s has no nodes", d.Cluster.Ref)
+	}
+	r := newReport(env)
+	defer r.Close()
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		r.Close()
+		env.Exit(code)
+	})
+	defer stop()
+	t, closeTerminal := openTerminal(env)
+	defer closeTerminal()
+	if t == nil {
+		return errors.New("cluster environment remove asks for the environment's name on a terminal, and there is none")
+	}
+	connecting := r.Step("Connecting to " + d.Cluster.Ref)
+	cpClient, err := dialNode(ctx, env, cp)
+	if err != nil {
+		connecting.Fail()
+		return err
+	}
+	defer cpClient.Close()
+	ctx, release, err := hold(ctx, cpClient)
+	if err != nil {
+		connecting.Fail()
+		return err
+	}
+	defer release()
+	orch := orchestratorThrough(env, cpClient)
+	noEnvironment := fmt.Errorf("there is no environment %s on %s", named, d.Cluster.Ref)
+	asked, err := orch.Environment(ctx, project, environment)
+	if errors.Is(err, orchestrator.ErrNoEnvironment) {
+		connecting.Done()
+		return noEnvironment
+	}
+	if err != nil {
+		connecting.Fail()
+		return err
+	}
+	images, err := registry.PushedUnder(ctx, registryAddr(cp), named, cpClient.DialTCP)
+	if err != nil {
+		connecting.Fail()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return err
+	}
+	connecting.Done()
+
+	fmt.Fprintf(t, "Removing environment %s from %s:\n", named, d.Cluster.Ref)
+	for _, app := range asked.Apps {
+		fmt.Fprintf(t, "- the app %s stops, and its images and volumes are deleted\n", app.Name)
+	}
+	if len(asked.Apps) > 0 {
+		fmt.Fprintln(t, "- everything else in the environment is deleted")
+	} else {
+		fmt.Fprintln(t, "- everything in the environment is deleted")
+	}
+	fmt.Fprintf(t, "This can't be undone. Type %s to remove it: ", named)
+	typed, err := readName(ctx, t, "environment")
+	if err != nil {
+		return err
+	}
+	if typed != named {
+		return fmt.Errorf("that isn't %s; nothing was removed", named)
+	}
+
+	checking := r.Step("Checking " + named)
+	now, err := orch.Environment(ctx, project, environment)
+	switch {
+	case errors.Is(err, orchestrator.ErrNoEnvironment):
+		checking.Fail()
+		return noEnvironment
+	case err != nil:
+		checking.Fail()
+		return err
+	case now.ID != asked.ID || !slices.Equal(now.Apps, asked.Apps):
+		checking.Fail()
+		return fmt.Errorf("%s changed since the question; nothing was removed", named)
+	}
+	checking.Done()
+
+	removing := r.Step(fmt.Sprintf("Removing the images of %s from %s", named, d.Cluster.Ref))
+	if err := registry.RemovePushed(ctx, registryAddr(cp), images, cpClient.DialTCP); err != nil {
+		removing.Fail()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return err
+	}
+	removing.Done()
+	removing = r.Step(fmt.Sprintf("Removing %s from %s", named, d.Cluster.Ref))
+	if err := orch.RemoveEnvironment(ctx, asked, tellingOn(removing)); err != nil {
+		removing.Fail()
+		switch {
+		case errors.Is(err, orchestrator.ErrNoEnvironment):
+			return noEnvironment
+		case errors.Is(err, orchestrator.ErrEnvironmentChanged):
+			return fmt.Errorf("%s changed while it was removed; run mooctl cluster environment remove %s again", named, named)
+		}
+		return err
+	}
+	removing.Done()
+	fmt.Fprintf(env.Stdout, "Removed %s from %s\n", named, d.Cluster.Ref)
+	return nil
+}
+
+func environmentNamed(named string) (project, environment string, err error) {
+	project, environment, ok := strings.Cut(named, "/")
+	if !ok || project == "" || environment == "" || strings.Contains(environment, "/") {
+		return "", "", fmt.Errorf("%.300q isn't <project>/<environment>", named)
+	}
+	for _, part := range []struct{ key, name string }{{"project", project}, {"environment", environment}} {
+		if err := deployfile.CheckName(part.name); err != nil {
+			return "", "", fmt.Errorf("%s: %s", part.key, strings.Replace(err.Error(), strconv.Quote(part.name), fmt.Sprintf("%.300q", part.name), 1))
+		}
+	}
+	return project, environment, nil
 }

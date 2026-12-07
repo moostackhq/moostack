@@ -1,6 +1,7 @@
 package k3s_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -8251,5 +8252,946 @@ func TestADeployWithoutTheObjectsOfAKindThatTheClusterLostSinceItWasCheckedIsDep
 	}
 	if got, want := record(t, name), []string{"ConfigMap/settings"}; !slices.Equal(got, want) {
 		t.Errorf("the record lists %q after the deploy without the kind's object, want %q", got, want)
+	}
+}
+
+func heldEnvironment(t *testing.T, name string) (release func()) {
+	t.Helper()
+	cleared(t, name)
+	createEnvironment(t, name)
+	maps := admin.CoreV1().ConfigMaps(name)
+	kept := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "kept", Finalizers: []string{"example.test/held"}}}
+	if _, err := maps.Create(context.Background(), kept, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() {
+		maps.Patch(context.Background(), "kept", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+	})
+	t.Cleanup(release)
+	return release
+}
+
+func removeEnvironment(ctx context.Context, b *k3s.Backend, name string, tell func(orchestrator.Progress)) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- removeEnvironmentOf(b, ctx, projectOf(name), environmentOf(name), tell) }()
+	return done
+}
+
+func TestRemovingAnEnvironmentDeletesItsNamespaceAndReturnsOnceItIsGone(t *testing.T) {
+	t.Parallel()
+	b := deployer(t)
+	name, other := unique("leaves"), unique("stays")
+	release := heldEnvironment(t, name)
+	deploy(t, b, shop(other))
+	var mu sync.Mutex
+	var told []orchestrator.Progress
+	done := removeEnvironment(within(t, 2*time.Minute), b, name, func(p orchestrator.Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		told = append(told, p)
+	})
+	blocked(t, done, 3*time.Second, "with an object of the environment still there")
+	if !terminating(t, name) {
+		t.Error("the environment's namespace isn't being deleted")
+	}
+	for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(200 * time.Millisecond) {
+		mu.Lock()
+		states := len(told) - 1
+		mu.Unlock()
+		if states > 0 {
+			break
+		}
+	}
+	blocked(t, done, time.Second, "with an object of the environment still there")
+	release()
+	if err := returned(t, done); err != nil {
+		t.Fatalf("RemoveEnvironment: %v", err)
+	}
+	absent(t, name)
+	mu.Lock()
+	if len(told) < 2 || told[0] != (orchestrator.Progress{Step: orchestrator.Removing}) {
+		t.Errorf("the removal told %+v, want its step and then what is left in the environment", told)
+	}
+	for _, p := range told[min(1, len(told)):] {
+		if want := (orchestrator.Progress{Step: orchestrator.Removing, State: "configmaps. has 1 resource instances; example.test/held in 1 resource instances"}); p != want {
+			t.Errorf("while a ConfigMap with the finalizer example.test/held was left the removal told %+v, want %+v", p, want)
+		}
+	}
+	mu.Unlock()
+	if terminating(t, other) || !slices.Equal(applied(t, other), objectsOf(shop(other))) {
+		t.Errorf("removing %s left of %s: %q", name, other, applied(t, other))
+	}
+	if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoEnvironment) {
+		t.Errorf("RemoveEnvironment of one removed: %v, want ErrNoEnvironment", err)
+	}
+}
+
+func TestRemoveEnvironmentOfANamespaceThatIsntTheEnvironmentsIsErrNoEnvironmentAndDeletesNothing(t *testing.T) {
+	b := deployer(t)
+	var told []orchestrator.Progress
+	tell := func(p orchestrator.Progress) { told = append(told, p) }
+	plain, half, other, strangers, joined := unique("plain"), unique("half"), unique("other"), unique("strangers"), unique("joined")+"-prod"
+	for _, name := range []string{plain, half, other, strangers, joined} {
+		cleared(t, name)
+	}
+	createNamespace(t, plain)
+	for name, labels := range map[string]map[string]string{
+		half:      {"moostack.dev/project": projectOf(half)},
+		other:     {"moostack.dev/environment": environmentOf(other)},
+		strangers: {"moostack.dev/project": "another", "moostack.dev/environment": environmentOf(strangers)},
+		joined:    {"moostack.dev/project": projectOf(projectOf(joined)), "moostack.dev/environment": environmentOf(projectOf(joined)) + "-prod"},
+	} {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+		if _, err := admin.CoreV1().Namespaces().Create(context.Background(), ns, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for what, in := range map[string][2]string{
+		"an environment never there":                         {"acme", unique("absent")},
+		"a namespace without the labels":                     {projectOf(plain), environmentOf(plain)},
+		"a namespace with the project's label alone":         {projectOf(half), environmentOf(half)},
+		"a namespace with the environment's label alone":     {projectOf(other), environmentOf(other)},
+		"a namespace of another project's environment":       {projectOf(strangers), environmentOf(strangers)},
+		"a namespace of a project and environment joined so": {projectOf(joined), environmentOf(joined)},
+		"the namespace kube-system":                          {"kube", "system"},
+		"the namespace cert-manager":                         {"cert", "manager"},
+		"the namespace kube-node-lease":                      {"kube-node", "lease"},
+	} {
+		if err := removeEnvironmentOf(b, within(t, time.Minute), in[0], in[1], tell); !errors.Is(err, orchestrator.ErrNoEnvironment) {
+			t.Errorf("RemoveEnvironment of %s: %v, want ErrNoEnvironment", what, err)
+		}
+		if has, err := hasEnvironment(b, within(t, time.Minute), in[0], in[1]); err != nil || has {
+			t.Errorf("Environment of %s: %t, %v; want false", what, has, err)
+		}
+	}
+	for name, in := range map[string][2]string{
+		plain:             {projectOf(plain), environmentOf(plain)},
+		half:              {projectOf(half), environmentOf(half)},
+		other:             {projectOf(other), environmentOf(other)},
+		strangers:         {projectOf(strangers), environmentOf(strangers)},
+		joined:            {projectOf(joined), environmentOf(joined)},
+		"kube-system":     {"kube", "system"},
+		"kube-node-lease": {"kube-node", "lease"},
+	} {
+		ns, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		byItsID := orchestrator.Environment{Project: in[0], Name: in[1], ID: string(ns.UID)}
+		if err := b.RemoveEnvironment(within(t, time.Minute), byItsID, tell); !errors.Is(err, orchestrator.ErrNoEnvironment) {
+			t.Errorf("RemoveEnvironment of the namespace %s by its own ID, as %s's environment %s: %v, want ErrNoEnvironment", name, in[0], in[1], err)
+		}
+	}
+	for _, name := range []string{plain, half, other, strangers, joined, "kube-system", "kube-node-lease"} {
+		if terminating(t, name) {
+			t.Errorf("the namespace %s is being deleted", name)
+		}
+	}
+	if len(told) != 0 {
+		t.Errorf("the removals of what is no environment told %+v, want nothing", told)
+	}
+}
+
+func TestRemoveEnvironmentOfOneThatHoldsAnAppIsRefusedAndDeletesNothing(t *testing.T) {
+	t.Parallel()
+	b := deployer(t)
+	name := unique("held")
+	deploy(t, b, shop(name))
+	read, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
+	if err != nil || len(read.Apps) != 1 || read.Apps[0].Name != name || read.Apps[0].ID == "" {
+		t.Fatalf("Environment of one that holds an app: %+v, %v; want the app with its ID", read, err)
+	}
+	var told []orchestrator.Progress
+	tell := func(p orchestrator.Progress) { told = append(told, p) }
+	unaware := read
+	unaware.Apps = nil
+	another := read
+	another.Apps = []orchestrator.EnvironmentApp{{Name: name, ID: "another"}}
+	for what, e := range map[string]orchestrator.Environment{"it wasn't read with": unaware, "it was read with under another ID": another} {
+		if err := b.RemoveEnvironment(within(t, time.Minute), e, tell); !errors.Is(err, orchestrator.ErrEnvironmentChanged) || len(told) != 0 {
+			t.Errorf("RemoveEnvironment of one that holds an app %s: %v, after it told %+v; want ErrEnvironmentChanged and nothing told", what, err, told)
+		}
+	}
+	if terminating(t, name) || !slices.Equal(applied(t, name), objectsOf(shop(name))) {
+		t.Errorf("the refused removals left of %s: %q", name, applied(t, name))
+	}
+	if err := b.RemoveEnvironment(within(t, 2*time.Minute), read, tell); err != nil {
+		t.Fatalf("RemoveEnvironment of one with the app it was read with: %v", err)
+	}
+	if len(told) < 2 || told[0] != (orchestrator.Progress{Step: orchestrator.Removing}) {
+		t.Errorf("the removal told %+v, want its step and then what stops of the app", told)
+	}
+	items := 0
+	for _, p := range told[min(1, len(told)):] {
+		if p.Item != "" {
+			items++
+		}
+		if p.Step != orchestrator.Removing || p.Item != "" && p.App != name || p.Item == "" && p.State == "" {
+			t.Errorf("the removal told %+v, want each item of the app %s under the one step", p, name)
+		}
+	}
+	if items == 0 {
+		t.Errorf("the removal told no item of the app %s: %+v", name, told)
+	}
+	absent(t, name)
+}
+
+func TestARemovalOfAnEnvironmentThatFailsAtAnyRequestAndIsRunAgainEndsWithItGone(t *testing.T) {
+	for how, c := range map[string]struct{ answered, app bool }{
+		"the request never sent": {}, "its answer lost": {answered: true}, "the request never sent, with an app": {app: true},
+	} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			again := deployer(t)
+			var failed sync.WaitGroup
+			defer failed.Wait()
+			for n := 1; ; n++ {
+				if n > 100 {
+					t.Fatal("a removal made more than 100 requests")
+				}
+				name := unique("crash")
+				cleared(t, name)
+				createEnvironment(t, name)
+				if c.app {
+					createApp(t, name, "web")
+				}
+				b, requests := losing(t, n, c.answered)
+				err := removeEnvironmentOf(b, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
+				if *requests < n {
+					if err != nil {
+						t.Fatalf("RemoveEnvironment with no request failed: %v", err)
+					}
+					if n < 4 {
+						t.Errorf("the removal made %d requests, too few to have removed anything", *requests)
+					}
+					absent(t, name)
+					return
+				}
+				if err == nil && !c.app {
+					t.Errorf("RemoveEnvironment whose request %d failed succeeded", n)
+				}
+				failed.Go(func() {
+					err := removeEnvironmentOf(again, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
+					if err != nil && !errors.Is(err, orchestrator.ErrNoEnvironment) {
+						t.Errorf("RemoveEnvironment again after request %d failed: %v", n, err)
+					}
+					absent(t, name)
+				})
+			}
+		})
+	}
+}
+
+func TestARemovalOfAnEnvironmentInterruptedOrOutOfTimeWhileItWaitsSaysSoAndRunAgainFinishes(t *testing.T) {
+	t.Parallel()
+	b := deployer(t)
+	name := unique("cutenvironment")
+	release := heldEnvironment(t, name)
+	still := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": it is still there"
+	read, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent := rest.CopyConfig(adminConfig)
+	silent.ContentType, silent.AcceptContentTypes = "application/json", "application/json"
+	silent.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			res, err := rt.RoundTrip(r)
+			if err != nil || r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/namespaces/"+name) {
+				return res, err
+			}
+			var ns map[string]any
+			body, _ := io.ReadAll(res.Body)
+			res.Body.Close()
+			if json.Unmarshal(body, &ns) == nil {
+				if status, ok := ns["status"].(map[string]any); ok {
+					delete(status, "conditions")
+				}
+				body, _ = json.Marshal(ns)
+			}
+			res.Body, res.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+			res.Header.Del("Content-Length")
+			return res, nil
+		})
+	})
+	unsaid, err := k3s.New(silent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unsaid.RemoveEnvironment(within(t, 8*time.Second), read, func(p orchestrator.Progress) {
+		if p.State != "" {
+			t.Errorf("a removal of an environment whose namespace says nothing of what is left told %+v", p)
+		}
+	}); err == nil || err.Error() != still {
+		t.Errorf("RemoveEnvironment out of time with the cluster saying nothing of what is left: %v, want %q", err, still)
+	}
+	err = b.RemoveEnvironment(within(t, 10*time.Second), read, func(orchestrator.Progress) {})
+	if want := still + ": configmaps. has 1 resource instances; example.test/held in 1 resource instances"; err == nil || err.Error() != want {
+		t.Errorf("RemoveEnvironment: %v, want %q", err, want)
+	}
+	if has, err := hasEnvironment(b, within(t, time.Minute), projectOf(name), environmentOf(name)); err != nil || !has {
+		t.Errorf("Environment of one that is being removed: %t, %v; want true", has, err)
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cause := errors.New("interrupted")
+	done := removeEnvironment(ctx, b, name, func(orchestrator.Progress) {})
+	blocked(t, done, 3*time.Second, "with an object of the environment still there")
+	cancel(cause)
+	if err := returned(t, done); err == nil || err.Error() != cause.Error() {
+		t.Errorf("RemoveEnvironment: %v, want the context's cause alone", err)
+	}
+	again := removeEnvironment(within(t, 2*time.Minute), b, name, func(orchestrator.Progress) {})
+	blocked(t, again, 3*time.Second, "with an object of the environment still there")
+	release()
+	if err := returned(t, again); err != nil {
+		t.Errorf("RemoveEnvironment again: %v", err)
+	}
+	absent(t, name)
+}
+
+func TestARemovalOfAnEnvironmentOnAnEndedContextOrThatCantReadItRemovesNothing(t *testing.T) {
+	name := unique("kept")
+	cleared(t, name)
+	createEnvironment(t, name)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cause := errors.New("the operation lock is lost")
+	cancel(cause)
+	var told []orchestrator.Progress
+	tell := func(p orchestrator.Progress) { told = append(told, p) }
+	read, err := deployer(t).Environment(context.Background(), projectOf(name), environmentOf(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := deployer(t).RemoveEnvironment(ctx, read, tell); err == nil || err.Error() != cause.Error() {
+		t.Errorf("RemoveEnvironment on an ended context: %v, want its cause alone", err)
+	}
+	if _, err := deployer(t).Environment(ctx, projectOf(name), environmentOf(name)); err == nil || err.Error() != cause.Error() {
+		t.Errorf("Environment on an ended context: %v, want its cause alone", err)
+	}
+	for n, reading := range map[int]string{1: "the environment", 2: "its apps"} {
+		for call, do := range map[string]func(b *k3s.Backend) error{
+			"Environment": func(b *k3s.Backend) error {
+				_, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
+				return err
+			},
+			"RemoveEnvironment": func(b *k3s.Backend) error { return b.RemoveEnvironment(within(t, time.Minute), read, tell) },
+		} {
+			b, _ := failing(t, n)
+			err := do(b)
+			if want := "looking for " + projectOf(name) + "'s environment " + environmentOf(name) + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "the connection is lost") {
+				t.Errorf("%s that couldn't read %s: %v, want it to say it looked for the environment, and why", call, reading, err)
+			}
+		}
+	}
+	if terminating(t, name) || len(told) != 0 {
+		t.Errorf("the removals that failed told %+v, and the namespace is being deleted: %t", told, terminating(t, name))
+	}
+	if _, err := hasEnvironment(deployer(t), ctx, projectOf(name), environmentOf(name)); err == nil || err.Error() != cause.Error() {
+		t.Errorf("Environment on an ended context: %v, want its cause alone", err)
+	}
+	late, cancelLate := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelLate()
+	if _, err := hasEnvironment(deployer(t), late, projectOf(name), environmentOf(name)); err == nil || err.Error() != context.DeadlineExceeded.Error() {
+		t.Errorf("Environment on a context past its deadline: %v, want %q alone", err, context.DeadlineExceeded)
+	}
+	cutCtx, cut := context.WithCancelCause(context.Background())
+	if _, err := hasEnvironment(cutting(t, 1, cut, cause), cutCtx, projectOf(name), environmentOf(name)); err == nil || err.Error() != cause.Error() {
+		t.Errorf("Environment whose context ends as it reads the environment: %v, want its cause alone", err)
+	}
+	unread, _ := failing(t, 1)
+	if has, err := hasEnvironment(unread, within(t, time.Minute), projectOf(name), environmentOf(name)); err == nil || has || !strings.HasPrefix(err.Error(), "looking for "+projectOf(name)+"'s environment "+environmentOf(name)+": ") || !strings.HasSuffix(err.Error(), "the connection is lost") {
+		t.Errorf("Environment that couldn't read the environment: %t, %v, want it to say it looked for the environment, and why", has, err)
+	}
+	if _, err := hasEnvironment(k3s.Through(nil, k3s.Cluster{}), within(t, time.Minute), "acme", "main"); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
+		t.Errorf("Environment without a host: %v", err)
+	}
+	if err := k3s.Through(nil, k3s.Cluster{}).RemoveEnvironment(within(t, time.Minute), read, tell); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
+		t.Errorf("RemoveEnvironment without a host: %v", err)
+	}
+}
+
+func TestAConfigMapWithTheAppsLabelThatIsNoAppsRecordIsNoAppAndDoesntKeepItsEnvironment(t *testing.T) {
+	t.Parallel()
+	b := deployer(t)
+	for what, m := range map[string]corev1.ConfigMap{
+		"a labelled ConfigMap that is no record":       {ObjectMeta: metav1.ObjectMeta{Name: "settings", Labels: map[string]string{appLabel: "ghost"}}},
+		"a record's name with another app's label":     {ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf("ghost"), Labels: map[string]string{appLabel: "other"}}},
+		"a labelled ConfigMap with an empty app label": {ObjectMeta: metav1.ObjectMeta{Name: "empty", Labels: map[string]string{appLabel: ""}}},
+	} {
+		name := unique("ghost")
+		cleared(t, name)
+		createEnvironment(t, name)
+		if _, err := admin.CoreV1().ConfigMaps(name).Create(context.Background(), &m, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		apps, err := b.Apps(within(t, time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range apps {
+			if a.Project == projectOf(name) && a.Environment == environmentOf(name) {
+				t.Errorf("with %s, Apps lists %s", what, a.Ref())
+			}
+		}
+		for _, app := range []string{"ghost", "other", "settings"} {
+			ref := refOf(name)
+			ref.Name = app
+			if err := b.Remove(within(t, time.Minute), ref, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
+				t.Errorf("with %s, Remove of %s: %v, want ErrNoApp", what, app, err)
+			}
+		}
+		if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); err != nil {
+			t.Errorf("with %s, RemoveEnvironment: %v, want the environment, which lists no app, removed", what, err)
+		}
+		absent(t, name)
+	}
+}
+
+func beforeTheDelete(t *testing.T, name string, do func()) *k3s.Backend {
+	t.Helper()
+	config := rest.CopyConfig(adminConfig)
+	done := false
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/namespaces/"+name) && !done {
+				done = true
+				do()
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func untilGone(t *testing.T, name string) {
+	t.Helper()
+	for start := time.Now(); time.Since(start) < time.Minute; time.Sleep(5 * time.Millisecond) {
+		if _, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			return
+		}
+	}
+	t.Fatalf("the namespace %s is still there a minute on", name)
+}
+
+func TestARemovalOfAnEnvironmentLeavesANamespaceMadeAnewSinceItReadItsOwn(t *testing.T) {
+	t.Parallel()
+	t.Run("before the delete", func(t *testing.T) {
+		name := unique("replaced")
+		cleared(t, name)
+		createEnvironment(t, name)
+		b := beforeTheDelete(t, name, func() {
+			if err := admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+				t.Error(err)
+			}
+			untilGone(t, name)
+			createApp(t, name, "late")
+		})
+		if err := removeEnvironmentOf(b, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); err != nil {
+			t.Errorf("RemoveEnvironment of one gone and made anew before its delete: %v", err)
+		}
+		if terminating(t, name) {
+			t.Error("the namespace made anew, with an app in it, is being deleted")
+		}
+	})
+	t.Run("while it waits", func(t *testing.T) {
+		name := unique("anew")
+		release := heldEnvironment(t, name)
+		done := removeEnvironment(within(t, 2*time.Minute), deployer(t), name, func(orchestrator.Progress) {})
+		blocked(t, done, 3*time.Second, "with an object of the environment still there")
+		release()
+		untilGone(t, name)
+		createApp(t, name, "late")
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("RemoveEnvironment: %v", err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Error("the removal still waits 20 seconds after its namespace was gone and one was made anew")
+		}
+		if terminating(t, name) {
+			t.Error("the namespace made anew is being deleted")
+		}
+	})
+}
+
+func TestAnAppRecordedInAnEnvironmentAfterItsRemovalFoundNoneGoesWithIt(t *testing.T) {
+	t.Parallel()
+	name := unique("late")
+	cleared(t, name)
+	createEnvironment(t, name)
+	recorded := false
+	b := beforeTheDelete(t, name, func() {
+		createApp(t, name, "late")
+		_, err := admin.CoreV1().ConfigMaps(name).Get(context.Background(), k3s.RecordOf("late"), metav1.GetOptions{})
+		recorded = err == nil
+	})
+	if err := removeEnvironmentOf(b, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("RemoveEnvironment of one that got an app after it found none: %v", err)
+	}
+	if !recorded {
+		t.Error("no app was recorded in the environment before its delete")
+	}
+	absent(t, name)
+}
+
+func TestARemovalOfAnEnvironmentHeldByAnAPIThatDoesntAnswerTellsWhatTheClusterSaysOfIt(t *testing.T) {
+	b := deployer(t)
+	name := unique("stuck")
+	cleared(t, name)
+	createEnvironment(t, name)
+	service := []byte(`{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{"name":"v1.unanswered.example.test"},"spec":{"group":"unanswered.example.test","version":"v1","groupPriorityMinimum":100,"versionPriority":100,"insecureSkipTLSVerify":true,"service":{"name":"none","namespace":"default"}}}`)
+	client := admin.CoreV1().RESTClient()
+	if err := client.Post().AbsPath("/apis/apiregistration.k8s.io/v1/apiservices").Body(service).Do(context.Background()).Error(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		client.Delete().AbsPath("/apis/apiregistration.k8s.io/v1/apiservices/v1.unanswered.example.test").Do(context.Background())
+	})
+	var mu sync.Mutex
+	var states []string
+	err := removeEnvironmentOf(b, within(t, 12*time.Second), projectOf(name), environmentOf(name), func(p orchestrator.Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		if p.State != "" {
+			states = append(states, p.State)
+		}
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": it is still there: "
+	if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "unanswered.example.test") {
+		t.Errorf("RemoveEnvironment: %v, want %q and then what the cluster says holds the namespace, with the API unanswered.example.test", err, want)
+	}
+	if len(states) == 0 || !strings.HasPrefix(states[len(states)-1], "discovery failed for unanswered.example.test/v1") {
+		t.Errorf("the removal told the states %q, want the last to start with the API whose discovery failed, unanswered.example.test/v1", states)
+	}
+}
+
+func hasEnvironment(o orchestrator.Orchestrator, ctx context.Context, project, environment string) (bool, error) {
+	_, err := o.Environment(ctx, project, environment)
+	if errors.Is(err, orchestrator.ErrNoEnvironment) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func removeEnvironmentOf(o orchestrator.Orchestrator, ctx context.Context, project, environment string, tell func(orchestrator.Progress)) error {
+	e, err := o.Environment(ctx, project, environment)
+	if err != nil {
+		return err
+	}
+	return o.RemoveEnvironment(ctx, e, tell)
+}
+
+func TestANamespaceOfTheClustersOwnThatCarriesAnEnvironmentsLabelsIsNoEnvironment(t *testing.T) {
+	b := deployer(t)
+	name := "kube-" + unique("own")
+	cleared(t, name)
+	createApp(t, name, "web")
+	project, environment := projectOf(name), environmentOf(name)
+	if _, err := b.Environment(within(t, time.Minute), project, environment); !errors.Is(err, orchestrator.ErrNoEnvironment) {
+		t.Errorf("Environment of the namespace %s, labelled as %s's environment %s: %v, want ErrNoEnvironment", name, project, environment, err)
+	}
+	var told []orchestrator.Progress
+	own, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RemoveEnvironment(within(t, time.Minute), orchestrator.Environment{Project: project, Name: environment, ID: string(own.UID)}, func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 {
+		t.Errorf("RemoveEnvironment of it: %v, after it told %+v; want ErrNoEnvironment and nothing told", err, told)
+	}
+	if err := b.Remove(within(t, time.Minute), model.AppRef{Project: project, Environment: environment, Name: "web"}, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Errorf("Remove of the app recorded in it: %v, want ErrNoApp", err)
+	}
+	apps, err := b.Apps(within(t, time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range apps {
+		if a.Project == project && a.Environment == environment {
+			t.Errorf("Apps lists %s, recorded in a namespace of the cluster's own", a.Ref())
+		}
+	}
+	if terminating(t, name) {
+		t.Errorf("the namespace %s is being deleted", name)
+	}
+	namespaces := admin.CoreV1().Namespaces()
+	if _, err := namespaces.Get(context.Background(), "cert-manager", metav1.GetOptions{}); apierrors.IsNotFound(err) {
+		createNamespace(t, "cert-manager")
+	}
+	if _, err := namespaces.Patch(context.Background(), "cert-manager", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":"cert","moostack.dev/environment":"manager"}}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		namespaces.Patch(context.Background(), "cert-manager", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":null,"moostack.dev/environment":null}}}`), metav1.PatchOptions{})
+	})
+	if _, err := b.Environment(within(t, time.Minute), "cert", "manager"); !errors.Is(err, orchestrator.ErrNoEnvironment) {
+		t.Errorf("Environment of the namespace cert-manager, labelled as cert's environment manager: %v, want ErrNoEnvironment", err)
+	}
+	for _, read := range []func() error{
+		func() error {
+			return b.Logs(within(t, time.Minute), model.AppRef{Project: project, Environment: environment, Name: "web"}, orchestrator.LogOptions{Tail: 1}, io.Discard)
+		},
+		func() error {
+			return b.Certificate(within(t, time.Minute), model.AppRef{Project: project, Environment: environment, Name: "web"}, []string{"web.example.test"}, func(orchestrator.Progress) {})
+		},
+	} {
+		if err := read(); !errors.Is(err, orchestrator.ErrNoApp) {
+			t.Errorf("the logs or the certificate of the app recorded in %s: %v, want ErrNoApp", name, err)
+		}
+	}
+}
+
+func TestAnEnvironmentIsReadWithItsAppsFromItsOwnNamespaceAloneAndRemovedOnlyAsItWasRead(t *testing.T) {
+	t.Parallel()
+	name := unique("read")
+	cleared(t, name)
+	createApp(t, name, "web")
+	createApp(t, name, "api")
+	stray := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Labels: map[string]string{appLabel: "ghost"}}}
+	if _, err := admin.CoreV1().ConfigMaps(name).Create(context.Background(), stray, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			paths = append(paths, r.URL.Path)
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
+	ns, _ := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
+	want := orchestrator.Environment{Project: projectOf(name), Name: environmentOf(name), ID: string(ns.UID)}
+	for _, app := range []string{"api", "web"} {
+		record, err := admin.CoreV1().ConfigMaps(name).Get(context.Background(), k3s.RecordOf(app), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want.Apps = append(want.Apps, orchestrator.EnvironmentApp{Name: app, ID: string(record.UID)})
+	}
+	if err != nil || !reflect.DeepEqual(read, want) {
+		t.Errorf("Environment: %+v, %v; want %+v", read, err, want)
+	}
+	if err := admin.CoreV1().ConfigMaps(name).Delete(context.Background(), k3s.RecordOf("web"), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	createApp(t, name, "web")
+	if err := b.RemoveEnvironment(within(t, time.Minute), read, func(p orchestrator.Progress) { t.Errorf("a removal refused told %+v", p) }); !errors.Is(err, orchestrator.ErrEnvironmentChanged) {
+		t.Errorf("RemoveEnvironment of one whose app was recorded anew since it was read: %v, want it refused for the apps it holds", err)
+	}
+	for _, app := range []string{"api", "web"} {
+		if _, err := admin.CoreV1().ConfigMaps(name).Get(context.Background(), k3s.RecordOf(app), metav1.GetOptions{}); err != nil {
+			t.Errorf("after the refusal the record of %s: %v, want it left", app, err)
+		}
+	}
+	for _, path := range paths {
+		if !strings.HasSuffix(path, "/namespaces/"+name) && !strings.Contains(path, "/namespaces/"+name+"/") {
+			t.Errorf("to read the environment the backend asked for %s, which isn't of its namespace", path)
+		}
+	}
+	for _, app := range []string{"web", "api"} {
+		if err := admin.CoreV1().ConfigMaps(name).Delete(context.Background(), k3s.RecordOf(app), metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	untilGone(t, name)
+	createEnvironment(t, name)
+	var told []orchestrator.Progress
+	if err := b.RemoveEnvironment(within(t, time.Minute), read, func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 {
+		t.Errorf("RemoveEnvironment of one read before it was deleted and made anew: %v, after it told %+v; want ErrNoEnvironment and nothing told", err, told)
+	}
+	if terminating(t, name) {
+		t.Error("the namespace made anew since the environment was read is being deleted")
+	}
+}
+
+func TestARemovalOfAnEnvironmentWhoseDeleteIsRefusedAsAConflictWithItsNamespaceStillThereFails(t *testing.T) {
+	name := unique("refused")
+	cleared(t, name)
+	createEnvironment(t, name)
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodDelete {
+				return rt.RoundTrip(r)
+			}
+			body := `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"admission webhook \"keeper.example.test\" denied the request: kept","reason":"Conflict","code":409}`
+			return &http.Response{StatusCode: http.StatusConflict, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
+	if want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "keeper.example.test") {
+		t.Errorf("RemoveEnvironment whose delete a webhook refused as a conflict: %v, want %q and then the refusal", err, want)
+	}
+	if terminating(t, name) {
+		t.Error("the namespace is being deleted")
+	}
+}
+
+func TestARemovalOfAnEnvironmentWhoseNamespaceHasAFinalizerOfItsOwnSaysSo(t *testing.T) {
+	t.Parallel()
+	b := deployer(t)
+	name := unique("ownfinalizer")
+	cleared(t, name)
+	createEnvironment(t, name)
+	namespaces := admin.CoreV1().Namespaces()
+	if _, err := namespaces.Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/kept"]}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		namespaces.Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+	})
+	err := removeEnvironmentOf(b, within(t, 4*time.Second), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
+	if want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": it is still there: its finalizer example.test/kept"; err == nil || err.Error() != want {
+		t.Errorf("RemoveEnvironment: %v, want %q", err, want)
+	}
+}
+
+func TestARemovalOfAnEnvironmentDeletesItsNamespaceOnlyAsItReadItAndTakesNoRefusalForGone(t *testing.T) {
+	t.Run("the labels taken off before the delete", func(t *testing.T) {
+		name := unique("unlabelled")
+		cleared(t, name)
+		createEnvironment(t, name)
+		b := beforeTheDelete(t, name, func() {
+			patch := []byte(`{"metadata":{"labels":{"moostack.dev/project":null,"moostack.dev/environment":null}}}`)
+			if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoEnvironment) {
+			t.Errorf("RemoveEnvironment of a namespace whose labels were taken off before its delete: %v, want ErrNoEnvironment", err)
+		}
+		if terminating(t, name) {
+			t.Error("the namespace without the labels is being deleted")
+		}
+	})
+	t.Run("an app recorded and the namespace changed before the delete", func(t *testing.T) {
+		name := unique("changed")
+		cleared(t, name)
+		createEnvironment(t, name)
+		b := beforeTheDelete(t, name, func() {
+			createApp(t, name, "late")
+			if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/note":"changed"}}}`), metav1.PatchOptions{}); err != nil {
+				t.Error(err)
+			}
+		})
+		err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
+		if want := projectOf(name) + "'s environment " + environmentOf(name) + " holds apps it wasn't read with"; !errors.Is(err, orchestrator.ErrEnvironmentChanged) || err.Error() != want {
+			t.Errorf("RemoveEnvironment of a namespace that changed and got an app before its delete: %v, want ErrEnvironmentChanged as %q", err, want)
+		}
+		if terminating(t, name) {
+			t.Error("the namespace that got an app is being deleted")
+		}
+	})
+	t.Run("the namespace changed otherwise before the delete", func(t *testing.T) {
+		name := unique("annotated")
+		cleared(t, name)
+		createEnvironment(t, name)
+		b := beforeTheDelete(t, name, func() {
+			if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/note":"changed"}}}`), metav1.PatchOptions{}); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); err != nil {
+			t.Errorf("RemoveEnvironment of a namespace annotated before its delete: %v", err)
+		}
+		absent(t, name)
+	})
+	t.Run("the namespace changed before every delete", func(t *testing.T) {
+		name := unique("restless")
+		cleared(t, name)
+		createEnvironment(t, name)
+		deletes := 0
+		config := rest.CopyConfig(adminConfig)
+		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodDelete {
+					deletes++
+					patch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{"example.test/note":"%d"}}}`, deletes))
+					if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+						t.Error(err)
+					}
+				}
+				return rt.RoundTrip(r)
+			})
+		})
+		b, err := k3s.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var told []orchestrator.Progress
+		err = removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(p orchestrator.Progress) { told = append(told, p) })
+		if want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || deletes != 5 || !slices.Equal(told, []orchestrator.Progress{{Step: orchestrator.Removing}}) {
+			t.Errorf("RemoveEnvironment of a namespace changed before every delete: %v, after %d deletes and telling %+v; want %q and the refusal after 5, and its step alone told", err, deletes, told, want)
+		}
+		if terminating(t, name) {
+			t.Error("the namespace is being deleted")
+		}
+	})
+	t.Run("a delete refused by a webhook as not found, with the namespace there", func(t *testing.T) {
+		name := unique("notfound")
+		cleared(t, name)
+		createEnvironment(t, name)
+		config := rest.CopyConfig(adminConfig)
+		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodDelete {
+					return rt.RoundTrip(r)
+				}
+				body := `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"admission webhook \"keeper.example.test\" denied the request: kept","reason":"NotFound","code":404}`
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+		})
+		b, err := k3s.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var told []orchestrator.Progress
+		err = removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(p orchestrator.Progress) { told = append(told, p) })
+		if want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "keeper.example.test") || !slices.Equal(told, []orchestrator.Progress{{Step: orchestrator.Removing}}) {
+			t.Errorf("RemoveEnvironment whose delete was refused as not found: %v, after it told %+v; want %q, then the refusal, and its step alone told", err, told, want)
+		}
+		if terminating(t, name) {
+			t.Error("the namespace is being deleted")
+		}
+	})
+}
+
+func TestARemovalOfAnEnvironmentRefusesAnAppRecordedAnewOrComeWhileItRemovesAndAnAppThatStays(t *testing.T) {
+	t.Run("an app recorded anew as its removal begins", func(t *testing.T) {
+		name := unique("anewapp")
+		cleared(t, name)
+		createApp(t, name, "web")
+		b := deployer(t)
+		read, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		maps := admin.CoreV1().ConfigMaps(name)
+		once := false
+		err = b.RemoveEnvironment(within(t, time.Minute), read, func(orchestrator.Progress) {
+			if once {
+				return
+			}
+			once = true
+			if err := maps.Delete(context.Background(), k3s.RecordOf("web"), metav1.DeleteOptions{}); err != nil {
+				t.Error(err)
+			}
+			record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf("web"), Labels: map[string]string{appLabel: "web"}}, Data: map[string]string{"objects": "ConfigMap/settings"}}
+			settings := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Labels: map[string]string{appLabel: "web"}}}
+			for _, m := range []*corev1.ConfigMap{record, settings} {
+				if _, err := maps.Create(context.Background(), m, metav1.CreateOptions{}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		if !errors.Is(err, orchestrator.ErrEnvironmentChanged) {
+			t.Errorf("RemoveEnvironment of one whose app was recorded anew as its removal began: %v, want ErrEnvironmentChanged", err)
+		}
+		for _, kept := range []string{k3s.RecordOf("web"), "settings"} {
+			if m, err := maps.Get(context.Background(), kept, metav1.GetOptions{}); err != nil || m.DeletionTimestamp != nil {
+				t.Errorf("after the refusal the ConfigMap %s of the app recorded anew: %v, want it left", kept, err)
+			}
+		}
+		if terminating(t, name) {
+			t.Error("the namespace is being deleted")
+		}
+	})
+	t.Run("an app recorded while another is removed", func(t *testing.T) {
+		name := unique("lateapp")
+		cleared(t, name)
+		createApp(t, name, "api")
+		createApp(t, name, "web")
+		config := rest.CopyConfig(adminConfig)
+		done := false
+		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return roundTripper(func(r *http.Request) (*http.Response, error) {
+				res, err := rt.RoundTrip(r)
+				if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/configmaps/"+k3s.RecordOf("api")) && !done {
+					done = true
+					createApp(t, name, "late")
+				}
+				return res, err
+			})
+		})
+		b, err := k3s.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrEnvironmentChanged) || !done {
+			t.Errorf("RemoveEnvironment of one that got an app while its first was removed: %v, with the app recorded: %t; want ErrEnvironmentChanged", err, done)
+		}
+		now, err := deployer(t).Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
+		if err != nil || len(now.Apps) != 2 || now.Apps[0].Name != "late" || now.Apps[1].Name != "web" || terminating(t, name) {
+			t.Errorf("after the refusal the environment is %+v, %v; want the app come since and the one not yet removed, and the namespace left", now, err)
+		}
+	})
+	t.Run("an app whose record stays", func(t *testing.T) {
+		name := unique("stays")
+		cleared(t, name)
+		createApp(t, name, "web")
+		maps := admin.CoreV1().ConfigMaps(name)
+		if _, err := maps.Patch(context.Background(), k3s.RecordOf("web"), types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/held"]}}`), metav1.PatchOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			maps.Patch(context.Background(), k3s.RecordOf("web"), types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+		})
+		err := removeEnvironmentOf(deployer(t), within(t, 30*time.Second), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
+		if err == nil || err.Error() != "removing web: it is still there" {
+			t.Errorf("RemoveEnvironment of one whose app's record stays: %v, want %q", err, "removing web: it is still there")
+		}
+		if terminating(t, name) {
+			t.Error("the namespace is being deleted")
+		}
+	})
+}
+
+func TestARemovalOfAnAppRecordedAnewSinceItWasFoundLeavesItAndSaysToRunAgain(t *testing.T) {
+	name := unique("refound")
+	cleared(t, name)
+	createApp(t, name, "web")
+	maps := admin.CoreV1().ConfigMaps(name)
+	once := false
+	err := deployer(t).Remove(within(t, time.Minute), model.AppRef{Project: projectOf(name), Environment: environmentOf(name), Name: "web"}, func(orchestrator.Progress) {
+		if once {
+			return
+		}
+		once = true
+		if err := maps.Delete(context.Background(), k3s.RecordOf("web"), metav1.DeleteOptions{}); err != nil {
+			t.Error(err)
+		}
+		record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf("web"), Labels: map[string]string{appLabel: "web"}}, Data: map[string]string{"objects": "ConfigMap/settings"}}
+		settings := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Labels: map[string]string{appLabel: "web"}}}
+		for _, m := range []*corev1.ConfigMap{record, settings} {
+			if _, err := maps.Create(context.Background(), m, metav1.CreateOptions{}); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if want := "removing web: it was recorded anew meanwhile; run again"; err == nil || err.Error() != want {
+		t.Errorf("Remove of an app recorded anew since it was found: %v, want %q", err, want)
+	}
+	for _, kept := range []string{k3s.RecordOf("web"), "settings"} {
+		if _, err := maps.Get(context.Background(), kept, metav1.GetOptions{}); err != nil {
+			t.Errorf("after it the ConfigMap %s of the app recorded anew: %v, want it left", kept, err)
+		}
 	}
 }

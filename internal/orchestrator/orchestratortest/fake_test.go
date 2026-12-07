@@ -67,6 +67,13 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		"Remove": func(f *orchestratortest.Fake) error {
 			return f.Remove(ctx, ref("shop"), func(orchestrator.Progress) {})
 		},
+		"Environment": func(f *orchestratortest.Fake) error {
+			_, err := hasEnvironment(f, ctx, "acme", "old")
+			return err
+		},
+		"RemoveEnvironment": func(f *orchestratortest.Fake) error {
+			return removeEnvironmentOf(f, ctx, "acme", "old", func(orchestrator.Progress) {})
+		},
 		"Logs": func(f *orchestratortest.Fake) error {
 			return f.Logs(ctx, ref("shop"), orchestrator.LogOptions{}, &bytes.Buffer{})
 		},
@@ -109,8 +116,11 @@ func cluster(t *testing.T) *orchestratortest.Fake {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
 	shop := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Host: "shop.example.test"}}}
+	old := model.App{Project: "acme", Environment: "old", Name: "shop"}
 	if err := errors.Join(
 		f.Deploy(ctx, shop, func(orchestrator.Progress) {}),
+		f.Deploy(ctx, old, func(orchestrator.Progress) {}),
+		f.Remove(ctx, old.Ref(), func(orchestrator.Progress) {}),
 		f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1"}, func(orchestrator.Progress) {}),
 		f.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}),
 	); err != nil {
@@ -125,10 +135,12 @@ func state(t *testing.T, f *orchestratortest.Fake) string {
 	apps, err1 := f.Apps(ctx)
 	running, err2 := f.Running(ctx)
 	nodes, err3 := f.Nodes(ctx)
-	if err := errors.Join(err1, err2, err3); err != nil {
+	main, err4 := hasEnvironment(f, ctx, "acme", "main")
+	old, err5 := hasEnvironment(f, ctx, "acme", "old")
+	if err := errors.Join(err1, err2, err3, err4, err5); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("%+v %+v %+v %s", apps, running, nodes, f.ConsoleHost())
+	return fmt.Sprintf("%+v %+v %+v %s, the environments main: %t, old: %t", apps, running, nodes, f.ConsoleHost(), main, old)
 }
 
 func TestAnyMethodOfTheFakeCanBeMadeToFail(t *testing.T) {
@@ -248,6 +260,24 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
+			side := model.App{Project: "acme", Environment: "side", Name: fmt.Sprintf("app-%d", w), Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+			for range rounds {
+				if err := f.Deploy(ctx, side, func(orchestrator.Progress) {}); err != nil {
+					t.Error(err)
+				}
+				if _, err := hasEnvironment(f, ctx, "acme", "side"); err != nil {
+					t.Error(err)
+				}
+				if err := f.Remove(ctx, side.Ref(), func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+					t.Error(err)
+				}
+				err := removeEnvironmentOf(f, ctx, "acme", "side", func(orchestrator.Progress) {})
+				if err != nil && !errors.Is(err, orchestrator.ErrNoEnvironment) && !errors.Is(err, orchestrator.ErrEnvironmentChanged) {
+					t.Error(err)
+				}
+			}
+		})
+		wg.Go(func() {
 			for i := range rounds {
 				if err := f.ServeDefaultHostsUnder(ctx, []string{"c1.example.test", "c2.example.test", ""}[(w+i)%3]); err != nil {
 					t.Error(err)
@@ -258,6 +288,9 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 	wg.Wait()
 	if err := f.ServeDefaultHostsUnder(ctx, "c3.example.test"); err != nil {
 		t.Fatal(err)
+	}
+	if err := removeEnvironmentOf(f, ctx, "acme", "side", func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoEnvironment) {
+		t.Errorf("RemoveEnvironment of the environment every app was removed from: %v", err)
 	}
 	apps, _ := f.Apps(ctx)
 	nodes, _ := f.Nodes(ctx)
@@ -1543,16 +1576,38 @@ func TestSequencesOfDeploysAndRemovalsOfTheFakeOverTwoEnvironmentsMatchAModel(t 
 		rng := rand.New(rand.NewPCG(seed, 16))
 		f := &orchestratortest.Fake{}
 		replicas := map[model.AppRef]int{}
+		environments := map[string]bool{}
 		for step := range 30 {
 			r := refs[rng.IntN(len(refs))]
 			_, had := replicas[r]
-			switch rng.IntN(3) {
+			switch rng.IntN(4) {
 			case 0:
 				err := f.Remove(ctx, r, func(orchestrator.Progress) {})
 				if had && err != nil || !had && !errors.Is(err, orchestrator.ErrNoApp) {
 					t.Fatalf("seed %d, step %d: Remove of %s: %v, with the app there: %t", seed, step, r, err, had)
 				}
 				delete(replicas, r)
+			case 1:
+				holds := slices.ContainsFunc(slices.Collect(maps.Keys(replicas)), func(a model.AppRef) bool { return a.Environment == r.Environment })
+				there, withItsApps := environments[r.Environment], rng.IntN(2) == 0
+				read, err := f.Environment(ctx, r.Project, r.Environment)
+				if there != (err == nil) || !there && !errors.Is(err, orchestrator.ErrNoEnvironment) {
+					t.Fatalf("seed %d, step %d: Environment of %s: %v, with the environment there: %t", seed, step, r.Environment, err, there)
+				}
+				if !there {
+					break
+				}
+				if !withItsApps {
+					read.Apps = nil
+				}
+				err = f.RemoveEnvironment(ctx, read, func(orchestrator.Progress) {})
+				if refused := holds && !withItsApps; refused != (err != nil) || errors.Is(err, orchestrator.ErrNoEnvironment) {
+					t.Fatalf("seed %d, step %d: RemoveEnvironment of %s: %v, with apps in it: %t, read with them: %t", seed, step, r.Environment, err, holds, withItsApps)
+				}
+				if err == nil {
+					delete(environments, r.Environment)
+					maps.DeleteFunc(replicas, func(a model.AppRef, _ int) bool { return a.Environment == r.Environment })
+				}
 			default:
 				n := 1 + rng.IntN(3)
 				app := model.App{Project: r.Project, Environment: r.Environment, Name: r.Name, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: n}}}
@@ -1560,10 +1615,16 @@ func TestSequencesOfDeploysAndRemovalsOfTheFakeOverTwoEnvironmentsMatchAModel(t 
 					t.Fatalf("seed %d, step %d: Deploy of %s: %v", seed, step, r, err)
 				}
 				replicas[r] = n
+				environments[r.Environment] = true
 			}
 			apps, err := f.Apps(ctx)
 			if err != nil {
 				t.Fatal(err)
+			}
+			for _, environment := range []string{"prod", "staging"} {
+				if has, err := hasEnvironment(f, ctx, "acme", environment); err != nil || has != environments[environment] {
+					t.Fatalf("seed %d, step %d: Environment of %s: %t, %v; the model has it: %t", seed, step, environment, has, err, environments[environment])
+				}
 			}
 			want := slices.SortedFunc(maps.Keys(replicas), model.AppRef.Compare)
 			var got []model.AppRef
@@ -1676,6 +1737,65 @@ func TestTheFakeKeepsAnEnvironmentOnceItsLastAppIsRemovedAndItsNameForAnApp(t *t
 	}
 	if got, _ := f.Running(ctx); len(got) != 2 {
 		t.Errorf("after the refusal the fake runs %+v, want web's one container and web-api's", got)
+	}
+}
+
+func TestARemovalOfTheFakesEnvironmentWhoseContextEndsAtItsStepKeepsItAndAnAppDeployedThereThenGoesWithIt(t *testing.T) {
+	ctx := context.Background()
+	web := model.App{Project: "acme", Environment: "old", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+	other := model.App{Project: "other", Environment: "old", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+
+	f := cluster(t)
+	cut, cancel := context.WithCancelCause(ctx)
+	err := removeEnvironmentOf(f, cut, "acme", "old", func(orchestrator.Progress) { cancel(errors.New("interrupted")) })
+	if err == nil || err.Error() != "interrupted" {
+		t.Errorf("RemoveEnvironment whose context ends at its step: %v, want the cause alone", err)
+	}
+	if has, err := hasEnvironment(f, ctx, "acme", "old"); err != nil || !has {
+		t.Errorf("after the removal cut at its step the fake has the environment: %t, %v", has, err)
+	}
+
+	told := 0
+	if err := removeEnvironmentOf(f, cut, "acme", "old", func(orchestrator.Progress) { told++ }); err == nil || err.Error() != "interrupted" || told != 0 {
+		t.Errorf("RemoveEnvironment on an ended context: %v, after it told %d times; want the cause alone and nothing told", err, told)
+	}
+	if has, err := hasEnvironment(f, ctx, "acme", "old"); err != nil || !has {
+		t.Errorf("after the removal on an ended context the fake has the environment: %t, %v", has, err)
+	}
+
+	f = cluster(t)
+	if err := f.Deploy(ctx, other, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	apps := func() string {
+		running, _, _ := strings.Cut(state(t, f), ", the environments")
+		return running
+	}
+	before := apps()
+	others, err := f.Environment(ctx, "other", "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	others.Apps = nil
+	if err := f.RemoveEnvironment(ctx, others, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrEnvironmentChanged) {
+		t.Errorf("RemoveEnvironment of another project's environment of the same name, which holds an app it wasn't read with: %v", err)
+	}
+	err = removeEnvironmentOf(f, ctx, "acme", "old", func(orchestrator.Progress) {
+		if err := f.Deploy(ctx, web, func(orchestrator.Progress) {}); err != nil {
+			t.Error(err)
+		}
+	})
+	if err != nil {
+		t.Errorf("RemoveEnvironment of one that got an app at its step: %v", err)
+	}
+	if has, err := hasEnvironment(f, ctx, "acme", "old"); err != nil || has {
+		t.Errorf("after the removal the fake has the environment: %t, %v", has, err)
+	}
+	if after := apps(); after != before {
+		t.Errorf("the removal of acme's environment old, with the app deployed to it meanwhile, left\n%s\nwant what was there before, the other project's app with it:\n%s", after, before)
+	}
+	if has, err := hasEnvironment(f, ctx, "other", "old"); err != nil || !has {
+		t.Errorf("after the removal of acme's the fake has other's environment old: %t, %v", has, err)
 	}
 }
 
@@ -1892,5 +2012,152 @@ func TestTheFakeRefusesAChartWhoseNameJoinsAsThatOfAnotherAppsChartInAnyEnvironm
 	}
 	if err := f.CheckOnCluster(ctx, chart("prod", "web-api")); err != nil {
 		t.Errorf("CheckOnCluster once the other chart's app is removed: %v", err)
+	}
+}
+
+func TestARemovalOfTheFakesEnvironmentLeavesOneMadeAnewAtItsStepAndFreesTheVolumesOfAnAppThatGoesWithIt(t *testing.T) {
+	ctx := context.Background()
+	silent := func(orchestrator.Progress) {}
+	in := func(project, environment, name, container string, volumes ...model.Volume) model.App {
+		return model.App{Project: project, Environment: environment, Name: name, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Volumes: volumes}}}
+	}
+	for what, anew := range map[string]model.App{
+		"the same project's":                             in("acme", "old-x", "late", "web"),
+		"another project's, whose name joins as its own": in("acme-old", "x", "late", "web"),
+	} {
+		f := &orchestratortest.Fake{}
+		seed := in("acme", "old-x", "seed", "web")
+		if err := errors.Join(f.Deploy(ctx, seed, silent), f.Remove(ctx, seed.Ref(), silent)); err != nil {
+			t.Fatal(err)
+		}
+		err := removeEnvironmentOf(f, ctx, "acme", "old-x", func(orchestrator.Progress) {
+			if err := errors.Join(removeEnvironmentOf(f, ctx, "acme", "old-x", silent), f.Deploy(ctx, anew, silent)); err != nil {
+				t.Error(err)
+			}
+		})
+		if err != nil {
+			t.Errorf("RemoveEnvironment of one removed and made anew at its step as %s: %v", what, err)
+		}
+		has, _ := hasEnvironment(f, ctx, anew.Project, anew.Environment)
+		apps, _ := f.Apps(ctx)
+		if !has || len(apps) != 1 || apps[0].Ref() != anew.Ref() {
+			t.Errorf("after the removal of the environment before it, the fake has the one made anew as %s: %t, and the apps %+v; want it and its app left", what, has, apps)
+		}
+	}
+
+	f := cluster(t)
+	err := removeEnvironmentOf(f, ctx, "acme", "old", func(orchestrator.Progress) {
+		if err := f.Deploy(ctx, in("acme", "old", "a", "b", model.Volume{Name: "c-d", Path: "/data"}), silent); err != nil {
+			t.Error(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Deploy(ctx, in("acme", "old", "a", "b"), silent); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Deploy(ctx, in("acme", "old", "a-b", "c", model.Volume{Name: "d", Path: "/data"}), silent); err != nil {
+		t.Errorf("Deploy of a volume named as that of an app that went with its environment: %v", err)
+	}
+}
+
+func hasEnvironment(o orchestrator.Orchestrator, ctx context.Context, project, environment string) (bool, error) {
+	_, err := o.Environment(ctx, project, environment)
+	if errors.Is(err, orchestrator.ErrNoEnvironment) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func removeEnvironmentOf(o orchestrator.Orchestrator, ctx context.Context, project, environment string, tell func(orchestrator.Progress)) error {
+	e, err := o.Environment(ctx, project, environment)
+	if err != nil {
+		return err
+	}
+	return o.RemoveEnvironment(ctx, e, tell)
+}
+
+func TestTheFakeRemovesAnEnvironmentOnlyAsItWasReadAndReadsItWithItsApps(t *testing.T) {
+	ctx := context.Background()
+	silent := func(orchestrator.Progress) {}
+	f := cluster(t)
+	old, err := f.Environment(ctx, "acme", "old")
+	if err != nil || old.ID == "" || len(old.Apps) != 0 {
+		t.Fatalf("Environment of acme/old: %+v, %v", old, err)
+	}
+	if main, err := f.Environment(ctx, "acme", "main"); err != nil || len(main.Apps) != 1 || main.Apps[0].Name != "shop" || main.Apps[0].ID == "" || main.ID == old.ID {
+		t.Errorf("Environment of acme/main: %+v, %v; want its app shop and an ID of its own", main, err)
+	}
+	web := model.App{Project: "acme", Environment: "old", Name: "web"}
+	if err := errors.Join(f.RemoveEnvironment(ctx, old, silent), f.Deploy(ctx, web, silent), f.Remove(ctx, web.Ref(), silent)); err != nil {
+		t.Fatal(err)
+	}
+	told := 0
+	if err := f.RemoveEnvironment(ctx, old, func(orchestrator.Progress) { told++ }); !errors.Is(err, orchestrator.ErrNoEnvironment) || told != 0 {
+		t.Errorf("RemoveEnvironment of one read before it was removed and made anew: %v, after it told %d times; want ErrNoEnvironment and nothing told", err, told)
+	}
+	if has, _ := hasEnvironment(f, ctx, "acme", "old"); !has {
+		t.Error("the environment made anew is gone")
+	}
+}
+
+func TestTheFakeRefusesAnEnvironmentWhoseAppWasRecordedAnewAsItsRemovalBegan(t *testing.T) {
+	ctx := context.Background()
+	silent := func(orchestrator.Progress) {}
+	f := cluster(t)
+	web := model.App{Project: "acme", Environment: "old", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+	if err := f.Deploy(ctx, web, silent); err != nil {
+		t.Fatal(err)
+	}
+	read, err := f.Environment(ctx, "acme", "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	once := false
+	err = f.RemoveEnvironment(ctx, read, func(p orchestrator.Progress) {
+		if !once {
+			once = true
+			if err := errors.Join(f.Remove(ctx, web.Ref(), silent), f.Deploy(ctx, web, silent)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if !errors.Is(err, orchestrator.ErrEnvironmentChanged) {
+		t.Errorf("RemoveEnvironment of one whose app was removed and deployed again as its removal began: %v, want ErrEnvironmentChanged", err)
+	}
+	if now, err := f.Environment(ctx, "acme", "old"); err != nil || len(now.Apps) != 1 || now.Apps[0].Name != "web" || now.Apps[0].ID == read.Apps[0].ID {
+		t.Errorf("after the refusal the environment is %+v, %v; want it with the app recorded anew", now, err)
+	}
+}
+
+func TestTheFakeRefusesAnEnvironmentThatGetsAnAppWhileItsFirstIsRemoved(t *testing.T) {
+	ctx := context.Background()
+	silent := func(orchestrator.Progress) {}
+	f := cluster(t)
+	app := func(name string) model.App {
+		return model.App{Project: "acme", Environment: "old", Name: name, Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+	}
+	if err := errors.Join(f.Deploy(ctx, app("api"), silent), f.Deploy(ctx, app("web"), silent)); err != nil {
+		t.Fatal(err)
+	}
+	read, err := f.Environment(ctx, "acme", "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	once := false
+	err = f.RemoveEnvironment(ctx, read, func(p orchestrator.Progress) {
+		if p.App == "api" && !once {
+			once = true
+			if err := f.Deploy(ctx, app("late"), silent); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if !errors.Is(err, orchestrator.ErrEnvironmentChanged) {
+		t.Errorf("RemoveEnvironment of one that got an app while its first was removed: %v, want ErrEnvironmentChanged", err)
+	}
+	if now, err := f.Environment(ctx, "acme", "old"); err != nil || len(now.Apps) != 2 || now.Apps[0].Name != "late" || now.Apps[1].Name != "web" {
+		t.Errorf("after the refusal the environment is %+v, %v; want the app come since and the one not yet removed", now, err)
 	}
 }

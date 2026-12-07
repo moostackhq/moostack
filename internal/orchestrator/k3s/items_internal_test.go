@@ -488,3 +488,72 @@ func TestAnObjectIsOfTheAppItsLabelNamesOrElseTheOneOfItsReleaseInTheNamespace(t
 		}
 	}
 }
+
+func TestWhatIsLeftOfANamespaceIsWhatKubernetesSaysHoldsItsDeletion(t *testing.T) {
+	condition := func(kind corev1.NamespaceConditionType, status corev1.ConditionStatus, message string) corev1.NamespaceCondition {
+		return corev1.NamespaceCondition{Type: kind, Status: status, Message: message}
+	}
+	for name, tc := range map[string]struct {
+		conditions []corev1.NamespaceCondition
+		want       string
+	}{
+		"no condition yet": {nil, ""},
+		"nothing holds it": {[]corev1.NamespaceCondition{
+			condition(corev1.NamespaceDeletionDiscoveryFailure, corev1.ConditionFalse, "All resources successfully discovered"),
+			condition(corev1.NamespaceDeletionGVParsingFailure, corev1.ConditionFalse, "All legacy kube types successfully parsed"),
+			condition(corev1.NamespaceDeletionContentFailure, corev1.ConditionFalse, "All content successfully deleted, may be waiting on finalization"),
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionFalse, "All content successfully removed"),
+			condition(corev1.NamespaceFinalizersRemaining, corev1.ConditionFalse, "All content-preserving finalizers finished"),
+		}, ""},
+		"content": {[]corev1.NamespaceCondition{
+			condition(corev1.NamespaceDeletionContentFailure, corev1.ConditionFalse, "All content successfully deleted, may be waiting on finalization"),
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionTrue, "Some resources are remaining: configmaps. has 1 resource instances"),
+		}, "configmaps. has 1 resource instances"},
+		"content with its finalizers": {[]corev1.NamespaceCondition{
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionTrue, "Some resources are remaining: configmaps. has 1 resource instances, pods. has 2 resource instances"),
+			condition(corev1.NamespaceFinalizersRemaining, corev1.ConditionTrue, "Some content in the namespace has finalizers remaining: example.test/held in 1 resource instances"),
+		}, "configmaps. has 1 resource instances, pods. has 2 resource instances; example.test/held in 1 resource instances"},
+		"an API that doesn't answer": {[]corev1.NamespaceCondition{
+			condition(corev1.NamespaceDeletionDiscoveryFailure, corev1.ConditionTrue, "Discovery failed for some groups, 1 failing: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1: stale GroupVersion discovery"),
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionFalse, "All content successfully removed"),
+		}, "discovery failed for metrics.k8s.io/v1beta1: stale GroupVersion discovery"},
+		"two APIs whose discovery failed": {[]corev1.NamespaceCondition{
+			condition(corev1.NamespaceDeletionDiscoveryFailure, corev1.ConditionTrue, "Discovery failed for some groups, 2 failing: unable to retrieve the complete list of server APIs: a.example.test/v1: stale GroupVersion discovery: a.example.test/v1, b.example.test/v1: forbidden"),
+		}, "discovery failed for a.example.test/v1: stale GroupVersion discovery: a.example.test/v1, b.example.test/v1: forbidden"},
+		"an API that doesn't answer, told in other words, with content left": {[]corev1.NamespaceCondition{
+			condition(corev1.NamespaceDeletionDiscoveryFailure, corev1.ConditionTrue, "Discovery failed for some groups"),
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionTrue, "Some resources are remaining: pods. has 1 resource instances"),
+			condition(corev1.NamespaceFinalizersRemaining, corev1.ConditionFalse, "All content-preserving finalizers finished"),
+		}, "Discovery failed for some groups; pods. has 1 resource instances"},
+		"a condition of another's that holds nothing, beside content left": {[]corev1.NamespaceCondition{
+			condition("example.test/Ready", corev1.ConditionTrue, "the namespace's quota is in place"),
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionTrue, "Some resources are remaining: pods. has 1 resource instances"),
+		}, "pods. has 1 resource instances"},
+		"content that can't be deleted": {[]corev1.NamespaceCondition{
+			condition(corev1.NamespaceDeletionContentFailure, corev1.ConditionTrue, "Failed to delete all resource types, 1 remaining: unexpected items still remain in namespace"),
+			condition(corev1.NamespaceDeletionGVParsingFailure, corev1.ConditionTrue, "Failed to parse some groups"),
+		}, "Failed to delete all resource types, 1 remaining: unexpected items still remain in namespace; Failed to parse some groups"},
+		"a condition that holds without a message, and words that only start like the opening ones": {[]corev1.NamespaceCondition{
+			condition(corev1.NamespaceFinalizersRemaining, corev1.ConditionTrue, ""),
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionTrue, "Some resources remain: pods"),
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionUnknown, "Some resources are remaining: secrets. has 1 resource instances"),
+		}, "Some resources remain: pods"},
+	} {
+		if got := remaining(&corev1.Namespace{Status: corev1.NamespaceStatus{Conditions: tc.conditions}}); got != tc.want {
+			t.Errorf("of a namespace with %s, what is left is %q, want %q", name, got, tc.want)
+		}
+	}
+	held := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Finalizers: []string{"example.test/kept"}},
+		Spec:       corev1.NamespaceSpec{Finalizers: []corev1.FinalizerName{corev1.FinalizerKubernetes, "example.test/spec"}},
+		Status: corev1.NamespaceStatus{Conditions: []corev1.NamespaceCondition{
+			condition(corev1.NamespaceContentRemaining, corev1.ConditionFalse, "All content successfully removed"),
+		}},
+	}
+	if got, want := remaining(held), "its finalizer example.test/spec; its finalizer example.test/kept"; got != want {
+		t.Errorf("of a namespace with nothing in it and finalizers of its own, what is left is %q, want %q", got, want)
+	}
+	if got := remaining(&corev1.Namespace{Spec: corev1.NamespaceSpec{Finalizers: []corev1.FinalizerName{corev1.FinalizerKubernetes}}}); got != "" {
+		t.Errorf("of a namespace with Kubernetes' finalizer alone, what is left is %q, want nothing", got)
+	}
+}

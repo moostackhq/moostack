@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +144,71 @@ func TestRemoveDeletesEveryImageOfTheApp(t *testing.T) {
 	}
 	if err := registry.Remove(t.Context(), host, "never", dial); err != nil {
 		t.Errorf("an app with no images: %v", err)
+	}
+}
+
+func TestRemoveDeletesTheImagesOfARepositoryAndOfThoseBelowItAndOfNoOtherThatStartsAsItDoes(t *testing.T) {
+	server := httptest.NewServer(ggcrregistry.New())
+	defer server.Close()
+	dial := func(ctx context.Context, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+	}
+	host := server.Listener.Addr().String()
+	all := []string{"acme/main", "acme/main/web", "acme/main/api/worker", "acme/mainly/web", "acme/mai", "acme", "other/acme/main/web", "other/main/web"}
+	for _, repository := range all {
+		image, _ := archive(t, t.TempDir(), "amd64")
+		if _, err := registry.Push(t.Context(), map[string]string{"amd64": image}, host, repository, dial, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	web, _ := name.NewRepository(host+"/acme/main/web", name.Insecure)
+	first, err := random.Image(256, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(web.Tag("0"), first); err != nil {
+		t.Fatal(err)
+	}
+	under, err := registry.PushedUnder(t.Context(), host, "acme/main", dial)
+	if err != nil || len(under) != 4 {
+		t.Fatalf("the images under acme/main are %+v, %v; want one of each of %q and a second of the last", under, err, all[:3])
+	}
+	for i, repository := range []string{"acme/main", "acme/main/api/worker", "acme/main/web", "acme/main/web"} {
+		if image := under[i]; image.Repository != repository || image.Tag == "" || (i == 2) != (image.Tag == "0") || !strings.HasPrefix(image.Digest, "sha256:") {
+			t.Errorf("image %d under acme/main is %+v, want one of %s with its tag and digest, ordered by repository and then tag", i, image, repository)
+		}
+	}
+	another, err := random.Image(256, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(web.Tag(under[3].Tag), another); err != nil {
+		t.Fatal(err)
+	}
+	later, _ := name.NewRepository(host+"/acme/main/web/later", name.Insecure)
+	if err := remote.Write(later.Tag("1"), another); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.RemovePushed(t.Context(), host, under, dial); err != nil {
+		t.Fatal(err)
+	}
+	left, err := registry.PushedUnder(t.Context(), host, "acme/main", dial)
+	digest, _ := another.Digest()
+	if want := []registry.Pushed{{Repository: "acme/main/web", Tag: under[3].Tag, Digest: digest.String()}, {Repository: "acme/main/web/later", Tag: "1", Digest: digest.String()}}; err != nil || !slices.Equal(left, want) {
+		t.Errorf("after the removal of the images listed first, acme/main has %+v, %v; want the two pushed since, %+v", left, err, want)
+	}
+	if err := registry.RemovePushed(t.Context(), host, under, dial); err != nil {
+		t.Errorf("RemovePushed of images already gone: %v", err)
+	}
+	if err := registry.Remove(t.Context(), host, "acme/main", dial); err != nil {
+		t.Fatal(err)
+	}
+	for i, repository := range all {
+		repo, _ := name.NewRepository(host+"/"+repository, name.Insecure)
+		tags, _ := remote.List(repo)
+		if want := i >= 3; (len(tags) > 0) != want {
+			t.Errorf("after the removal of acme/main, %s has the tags %q; want it kept: %t", repository, tags, want)
+		}
 	}
 }
 

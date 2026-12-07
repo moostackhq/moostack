@@ -15,6 +15,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/interrupt"
+	"github.com/moostackhq/moostack/internal/terminal"
 )
 
 func clusterList(env Env, cmd *cli.Command) error {
@@ -200,27 +201,11 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		fmt.Fprintln(t, "- its git remote keeps what was pushed")
 	}
 	fmt.Fprintf(t, "This can't be undone. Type the cluster's name to remove it: ")
-	type answer struct {
-		line string
-		err  error
+	typed, err := readName(ctx, t, "cluster")
+	if err != nil {
+		return err
 	}
-	answered := make(chan answer, 1)
-	go func() {
-		line, err := t.ReadLine()
-		answered <- answer{line, err}
-	}()
-	var typed string
-	select {
-	case a := <-answered:
-		if a.err != nil {
-			return fmt.Errorf("reading the cluster's name: %w", a.err)
-		}
-		typed = a.line
-	case <-ctx.Done():
-		fmt.Fprintln(t)
-		return context.Cause(ctx)
-	}
-	if strings.TrimSpace(typed) != ref.String() {
+	if typed != ref.String() {
 		return fmt.Errorf("that isn't %s; nothing was removed", ref)
 	}
 
@@ -246,6 +231,28 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		r.Warn("%s couldn't be reached; if k3s still runs there, uninstall it there.", g)
 	}
 	return err
+}
+
+func readName(ctx context.Context, t terminal.Terminal, of string) (string, error) {
+	type answer struct {
+		line string
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		line, err := t.ReadLine()
+		answered <- answer{line, err}
+	}()
+	select {
+	case a := <-answered:
+		if a.err != nil {
+			return "", fmt.Errorf("reading the %s's name: %w", of, a.err)
+		}
+		return strings.TrimSpace(a.line), nil
+	case <-ctx.Done():
+		fmt.Fprintln(t)
+		return "", context.Cause(ctx)
+	}
 }
 
 func forgetCluster(env Env, ref clusterdir.Ref, dir string) error {
