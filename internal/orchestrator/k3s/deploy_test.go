@@ -2,6 +2,7 @@ package k3s_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -477,6 +478,7 @@ func TestADeployDeletesWhatTheLastAppliedAndThisOneDoesnt(t *testing.T) {
 }
 
 func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testing.T) {
+	t.Parallel()
 	name := unique("volumes")
 	b := deployer(t)
 	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{{
@@ -750,6 +752,7 @@ func returned(t *testing.T, done <-chan error) error {
 }
 
 func TestADeployReturnsOnceEveryWorkloadRunsAsApplied(t *testing.T) {
+	t.Parallel()
 	for kind, manifest := range map[string]string{"Deployment": deployment, "StatefulSet": statefulSet, "DaemonSet": daemonSet} {
 		t.Run(kind, func(t *testing.T) {
 			name := unique("waits")
@@ -788,6 +791,7 @@ func TestADeployReturnsOnceEveryWorkloadRunsAsApplied(t *testing.T) {
 }
 
 func TestADeployThatIsntReadyInTimeFailsWithTheAppsPodsAndLastEvents(t *testing.T) {
+	t.Parallel()
 	name := unique("never")
 	cleared(t, name)
 	app := shop(name)
@@ -819,6 +823,7 @@ func TestADeployThatIsntReadyInTimeFailsWithTheAppsPodsAndLastEvents(t *testing.
 }
 
 func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testing.T) {
+	t.Parallel()
 	name := unique("events")
 	cleared(t, name)
 	app := shop(name)
@@ -900,6 +905,7 @@ func TestADeployRefusesAnAppWhoseNamespaceIsThereAndIsntItsEnvironments(t *testi
 }
 
 func TestADeployWhoseRolloutExceedsItsDeadlineFailsAtOnce(t *testing.T) {
+	t.Parallel()
 	name := unique("deadline")
 	cleared(t, name)
 	app := manifestsOf(t, name, strings.Replace(deployment, "spec:\n", "spec:\n  progressDeadlineSeconds: 2\n", 1))
@@ -957,7 +963,6 @@ func TestADeployOfAChartWaitsForItsInstallAndAnUnchangedChartForNoNewOne(t *test
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
-	stop()
 	chart, err := objects.Resource(helmCharts).Namespace("kube-system").Get(context.Background(), chartNamed(name), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -977,6 +982,7 @@ func TestADeployOfAChartWaitsForItsInstallAndAnUnchangedChartForNoNewOne(t *test
 	if again := installJob(t, name); again != first {
 		t.Errorf("the unchanged chart was installed again, by the job %s after %s", again, first)
 	}
+	stop()
 
 	done = start(chartOf(t, name, "two"))
 	blocked(t, done, 4*time.Second, "with the changed chart's install not ended")
@@ -995,6 +1001,7 @@ func TestADeployOfAChartWaitsForItsInstallAndAnUnchangedChartForNoNewOne(t *test
 }
 
 func TestADeployOfAChartWhoseInstallFailsThreeTimesFails(t *testing.T) {
+	t.Parallel()
 	name := unique("badchart")
 	cleared(t, name)
 	helm(t, name, corev1.PodFailed)
@@ -1009,6 +1016,7 @@ func TestADeployOfAChartWhoseInstallFailsThreeTimesFails(t *testing.T) {
 }
 
 func TestADeployOfAChartThatIsntInstalledInTimeFails(t *testing.T) {
+	t.Parallel()
 	name := unique("slowchart")
 	cleared(t, name)
 	err := deployer(t).Deploy(within(t, 5*time.Second), chartOf(t, name, "one"), func(orchestrator.Progress) {})
@@ -1129,6 +1137,7 @@ func uncertified(err error, host, why string) bool {
 }
 
 func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("cert")
 	b := deployer(t)
@@ -1168,6 +1177,7 @@ func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
 }
 
 func TestCertificateWaitsForTheCertificateAsItIsNow(t *testing.T) {
+	t.Parallel()
 	name := unique("oldcert")
 	b := deployer(t)
 	deploy(t, b, shop(name))
@@ -1217,6 +1227,7 @@ func TestCertificateWhoseContextEndsAsItReadsTheAppFailsWithTheCause(t *testing.
 }
 
 func TestADeployWhoseWorkloadsArentReadInTimeSaysSo(t *testing.T) {
+	t.Parallel()
 	name := unique("unread")
 	cleared(t, name)
 	config := rest.CopyConfig(adminConfig)
@@ -1279,6 +1290,7 @@ func TestACallOnAnEndedContextFailsAndADeployChangesNothing(t *testing.T) {
 }
 
 func TestADeployWhoseContextEndsWhileItWaitsFailsWithTheCause(t *testing.T) {
+	t.Parallel()
 	name := unique("interrupted")
 	cleared(t, name)
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -1309,6 +1321,7 @@ func TestADeployWhoseContextEndsAsItAppliesFailsWithTheCause(t *testing.T) {
 }
 
 func TestACallThroughAHostToAnAPIThatNeverAnswersFailsInTime(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	silent := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
 	defer silent.Close()
@@ -1352,6 +1365,30 @@ func (h hostTo) DialTCP(ctx context.Context, _ string) (net.Conn, error) {
 func TestNodesAreTheClustersNodesOrderedByName(t *testing.T) {
 	ctx := context.Background()
 	id := unique("node")
+	wanted := func() int32 {
+		d, err := admin.AppsV1().DaemonSets("kube-system").Get(ctx, "traefik", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.Status.DesiredNumberScheduled
+	}
+	before := wanted()
+	t.Cleanup(func() {
+		pods, err := admin.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{LabelSelector: "app=traefik"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range pods.Items {
+			if strings.Contains(fmt.Sprint(p.Spec.Affinity), id) {
+				admin.CoreV1().Pods("kube-system").Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: ptr.To(int64(0))})
+			}
+		}
+		for deadline := time.Now().Add(time.Minute); wanted() != before; time.Sleep(200 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("Traefik is still wanted on %d nodes a minute after the test's nodes were deleted, want %d as before", wanted(), before)
+			}
+		}
+	})
 	make := func(name string, labels map[string]string, unschedulable bool, status corev1.NodeStatus) {
 		t.Helper()
 		n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: corev1.NodeSpec{Unschedulable: unschedulable}}
@@ -1474,6 +1511,7 @@ func objectsOf(app model.App) []string {
 }
 
 func TestADeployThatFailsAtAnyRequestLosesNoObjectFromTheRecordAndADeployAgainFinishes(t *testing.T) {
+	t.Parallel()
 	for name, answered := range map[string]bool{"the request never sent": false, "its answer lost": true} {
 		t.Run(name, func(t *testing.T) { deployFailingAtEachRequest(t, answered) })
 	}
@@ -1526,6 +1564,7 @@ func deployFailingAtEachRequest(t *testing.T, answered bool) {
 }
 
 func TestSequencesOfDeploysMatchAModel(t *testing.T) {
+	t.Parallel()
 	for seed := range uint64(4) {
 		rng := rand.New(rand.NewPCG(seed, 4))
 		name := unique("model")
@@ -1622,6 +1661,7 @@ func (h *controlPlane) DialTCP(ctx context.Context, addr string) (net.Conn, erro
 }
 
 func TestThroughAHostTheBackendReadsTheKubeconfigOnceAndDialsTheAPIThroughIt(t *testing.T) {
+	t.Parallel()
 	host := &controlPlane{kubeconfig: string(kubeconfig)}
 	b := k3s.Through(host, k3s.Cluster{})
 	if err := b.Check(shop("shop")); err != nil || len(host.runs) != 0 {
@@ -1888,6 +1928,7 @@ func remove(t *testing.T, b *k3s.Backend, app string) <-chan error {
 }
 
 func TestARemovalOfAnAppOfContainersReturnsOnceNothingOfItIsLeft(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name, other := unique("removed"), unique("kept")
 	deploy(t, b, shop(name))
@@ -1915,6 +1956,7 @@ func TestARemovalOfAnAppOfContainersReturnsOnceNothingOfItIsLeft(t *testing.T) {
 }
 
 func TestARemovalOfAnAppOfAChartRemovesItsChartAndThenItsRecord(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("unchart")
 	cleared(t, name)
@@ -1939,6 +1981,7 @@ func TestARemovalOfAnAppOfAChartRemovesItsChartAndThenItsRecord(t *testing.T) {
 }
 
 func TestARemovalOfAnAppOfManifestsLeavesNothing(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("unmanifest")
 	deploy(t, b, manifestsOf(t, name, deployment, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: settings}\n"))
@@ -2003,6 +2046,7 @@ func TestRemoveOfAnAppTheClusterDoesntHaveIsErrNoAppAndRemovesNothing(t *testing
 }
 
 func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing.T) {
+	t.Parallel()
 	for kind, app := range map[string]func(t *testing.T, name string) model.App{
 		"containers": func(_ *testing.T, name string) model.App { return shop(name) },
 		"chart":      func(t *testing.T, name string) model.App { return chartOf(t, name, "one") },
@@ -2057,6 +2101,7 @@ func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing
 }
 
 func TestARemovalInterruptedWhileItWaitsFailsWithTheCauseAndRunAgainFinishes(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("cutremoval")
 	deploy(t, b, shop(name))
@@ -2080,6 +2125,7 @@ func TestARemovalInterruptedWhileItWaitsFailsWithTheCauseAndRunAgainFinishes(t *
 }
 
 func TestARemovalThatIsntDoneInTimeSaysTheAppIsStillThere(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("slowremoval")
 	deploy(t, b, shop(name))
@@ -2111,8 +2157,10 @@ func appNamed(t *testing.T, b *k3s.Backend, name string) (model.AppState, bool) 
 	if err != nil {
 		t.Fatalf("Apps: %v", err)
 	}
-	if !slices.IsSortedFunc(apps, func(x, y model.AppState) int { return strings.Compare(x.Name, y.Name) }) {
-		t.Errorf("Apps isn't ordered by name: %+v", apps)
+	if !slices.IsSortedFunc(apps, func(x, y model.AppState) int {
+		return cmp.Or(strings.Compare(x.Project, y.Project), strings.Compare(x.Environment, y.Environment), strings.Compare(x.Name, y.Name))
+	}) {
+		t.Errorf("Apps isn't ordered by project, then environment, then name: %+v", apps)
 	}
 	i := slices.IndexFunc(apps, func(a model.AppState) bool { return a.Name == name })
 	if i < 0 {
@@ -2122,6 +2170,7 @@ func appNamed(t *testing.T, b *k3s.Backend, name string) (model.AppState, bool) 
 }
 
 func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("state")
 	cleared(t, name)
@@ -2186,6 +2235,7 @@ func TestAppsAndRunningOnAnEndedContextFailWithItsCause(t *testing.T) {
 }
 
 func TestOnlyANamespaceNamedAsItsLabelSaysIsAnApp(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name, other := unique("named"), unique("mislabelled")
 	deploy(t, b, shop(name))
@@ -2213,6 +2263,7 @@ func TestOnlyANamespaceNamedAsItsLabelSaysIsAnApp(t *testing.T) {
 }
 
 func TestAnAppsStateLeavesOutInitContainersRulesWithoutAHostAndCountsWhatIsntReady(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("parts")
 	cleared(t, name)
@@ -2282,6 +2333,7 @@ func TestAReadOfTheClustersStateWhoseContextEndsAtARequestFailsWithTheCause(t *t
 }
 
 func TestARemovalWhoseChartIsntGoneInTimeSaysSoAndLeavesTheNamespace(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("heldchart")
 	cleared(t, name)
@@ -2334,6 +2386,7 @@ func TestAnOperationThatCantReadTheAppSaysItLookedForIt(t *testing.T) {
 }
 
 func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	refused := func(t *testing.T, app model.App) {
 		t.Helper()
@@ -2509,6 +2562,7 @@ func TestTheIngressOfADefaultHostKeepsItsCertificateInASecretOfItsOwn(t *testing
 }
 
 func TestCertificateWaitsForTheCertificateOfTheHostAskedForAmongAContainersTwo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("twocerts")
 	b := deployer(t)
@@ -2541,6 +2595,7 @@ func TestCertificateWaitsForTheCertificateOfTheHostAskedForAmongAContainersTwo(t
 }
 
 func TestADefaultHostThatIsAnotherAppsIsRefusedWithNothingApplied(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	id := unique("taken")
 	one := func(app, container, host string, asks bool) model.App {
@@ -2711,7 +2766,10 @@ func TestTheCheckOnTheClusterTakesUnderASecondBeside500DefaultHosts(t *testing.T
 	b := deployer(t)
 	id := unique("many")
 	createEnvironment(t, id)
-	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(ctx, id, metav1.DeleteOptions{}) })
+	t.Cleanup(func() {
+		admin.CoreV1().Namespaces().Delete(ctx, id, metav1.DeleteOptions{})
+		untilGone(t, id)
+	})
 	app := asking(id+"-asker", "c1.example.test")
 	path := networkingv1.PathTypePrefix
 	made := 0
@@ -2770,6 +2828,7 @@ func TestCheckOnClusterRefusesWhatCheckDoesAndFailsOnAnEndedContextAndWithoutACo
 }
 
 func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	id := unique("p")
 	const domain = "c1.example.test"
@@ -3444,7 +3503,10 @@ func TestADomainIsGivenTo500DefaultHostsMovedAndTakenInFiveSecondsEach(t *testin
 	b := deployer(t)
 	id := unique("hosts")
 	createApp(t, id, id)
-	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(ctx, id, metav1.DeleteOptions{}) })
+	t.Cleanup(func() {
+		admin.CoreV1().Namespaces().Delete(ctx, id, metav1.DeleteOptions{})
+		untilGone(t, id)
+	})
 	underNoDomain(t, b)
 	made := 0
 	for _, hosts := range []int{50, 500} {
@@ -3571,6 +3633,7 @@ func versions(t *testing.T, namespace, app string) map[string]string {
 }
 
 func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlone(t *testing.T) {
+	t.Parallel()
 	ns := unique("shared")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -3678,6 +3741,7 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 }
 
 func TestAnAppDeployedToTwoEnvironmentsOfItsProjectIsTwoApps(t *testing.T) {
+	t.Parallel()
 	project := unique("twice")
 	b := deployer(t)
 	var apps []model.App
@@ -3894,6 +3958,7 @@ func TestADeployOfAChartIsRefusedForAHelmChartOfAnotherAppWithNothingApplied(t *
 }
 
 func TestARemovalDeletesTheCertificatesSecretsAndTheClaimsOfTheAppsStatefulSetsAndNoOther(t *testing.T) {
+	t.Parallel()
 	ns := unique("leftovers")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -3992,6 +4057,7 @@ spec:
 }
 
 func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsOwnLastDeployHad(t *testing.T) {
+	t.Parallel()
 	ns := unique("pairs")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4147,6 +4213,7 @@ func TestADeployAndARemovalLeaveAnObjectOfTheAppsRecordThatIsAnotherApps(t *test
 }
 
 func TestARemovalDeletesTheClaimOfAVolumeTheAppNoLongerHas(t *testing.T) {
+	t.Parallel()
 	name := unique("kept")
 	b := deployer(t)
 	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{{
@@ -4346,6 +4413,7 @@ func TestADomainIsRefusedForAnIngressOfAnotherAppNamedAsADefaultHostsAndNoDomain
 }
 
 func TestARemovalRunAgainLeavesACertificatesSecretAnotherAppsIngressNamesSinceTheFirst(t *testing.T) {
+	t.Parallel()
 	ns := unique("retried")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4444,6 +4512,7 @@ spec:
 }
 
 func TestARemovalDoesntWaitForAPodOfTheAppThatNothingDeletes(t *testing.T) {
+	t.Parallel()
 	ns := unique("staying")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4470,6 +4539,7 @@ func TestARemovalDoesntWaitForAPodOfTheAppThatNothingDeletes(t *testing.T) {
 }
 
 func TestADeployDropsFromItsRecordAClaimThatIsAnotherApps(t *testing.T) {
+	t.Parallel()
 	name := unique("handed")
 	b := deployer(t)
 	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{{
@@ -4491,6 +4561,7 @@ func TestADeployDropsFromItsRecordAClaimThatIsAnotherApps(t *testing.T) {
 }
 
 func TestADeployUnchangedLeavesACertificatesSecretThatCarriesTheAppsLabel(t *testing.T) {
+	t.Parallel()
 	name := unique("issued")
 	b := deployer(t)
 	deploy(t, b, shop(name))
@@ -4517,6 +4588,7 @@ func TestADeployUnchangedLeavesACertificatesSecretThatCarriesTheAppsLabel(t *tes
 }
 
 func TestARemovalLeavesAClaimThatAnotherAppsStatefulSetHasTaken(t *testing.T) {
+	t.Parallel()
 	ns := unique("adopted")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4619,6 +4691,7 @@ func TestARemovalDeletesTheSecretOfADefaultHostsCertificateIssuedBeforeTheDomain
 }
 
 func TestACertificatesSecretWithTheAppsLabelThatAnotherAppsIngressNamesIsLeftByADeployAndARemoval(t *testing.T) {
+	t.Parallel()
 	ns := unique("wildcard")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4869,6 +4942,7 @@ func TestADeployAndARemovalLeaveAnObjectOfTheAppsRecordThatAHelmReleaseHasSinceM
 }
 
 func TestARemovalDeletesTheClaimsOfAStatefulSetThatAnObjectOfTheAppsRecordControls(t *testing.T) {
+	t.Parallel()
 	ns := unique("operatedset")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -5005,6 +5079,7 @@ spec:
 }
 
 func TestEachOperationOnAnObjectOfTheAppsRecordHoldsForEachOwnerOfIt(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	ctx := context.Background()
 	const other = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: other}"
@@ -5217,6 +5292,7 @@ func TestADomainAndNoDomainLeaveAnIngressThatTookTheNameOfADefaultHostsSinceItWa
 }
 
 func TestADeployOfManifestsAfterAChartMakesAnObjectTheUninstallDeleted(t *testing.T) {
+	t.Parallel()
 	name := unique("switched")
 	cleared(t, name)
 	helm(t, name, corev1.PodSucceeded)
@@ -5297,6 +5373,7 @@ func TestAFieldAnAppsFirstDeployGaveAnObjectAndALaterOneDoesntIsGone(t *testing.
 }
 
 func TestARemovalLeavesAHelmChartThatTookTheNameOfTheAppsSinceItWasListed(t *testing.T) {
+	t.Parallel()
 	name := unique("rechart")
 	cleared(t, name)
 	helm(t, name, corev1.PodSucceeded)
@@ -5602,6 +5679,7 @@ func TestAnObjectOfAReleaseOfAnotherNamespaceNamedAsAnAppsChartsIsntTheApps(t *t
 }
 
 func TestAnAppWhoseNamesJoinAsThoseOfAnotherOfItsNamespaceIsRefusedWithNothingChangedAndNoOtherIs(t *testing.T) {
+	t.Parallel()
 	ns := unique("joins")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -5913,6 +5991,7 @@ func TestTheCheckOnTheClusterOfAnAppOf200ObjectsForANamespaceThatIsntThereTakesU
 }
 
 func TestAnAppIsRefusedForAVolumeOrAScheduledCommandWhoseNameJoinsAsAnotherAppsWithNothingApplied(t *testing.T) {
+	t.Parallel()
 	ns := unique("joinedmore")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -6582,6 +6661,7 @@ func TestADeployInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *
 }
 
 func TestARemovalInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *testing.T) {
+	t.Parallel()
 	for nth := 1; nth <= 6; nth++ {
 		ns := unique("p7rem")
 		cleared(t, ns)
@@ -6825,6 +6905,7 @@ func TestAnAppIsDeployedAgainWithAClaimOfItsOwnThatAnotherAppsStatefulSetCameToN
 }
 
 func TestARemovalOfAnAppWhoseRecordIsBeingDeletedRemovesWhatWasMadeForItSinceItsDeploy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("removegoing")
 	cleared(t, ns)
@@ -7223,6 +7304,7 @@ func TestADeployWithAVersionInItsManifestIsRefusedOnceTheObjectChangedSince(t *t
 }
 
 func TestADeployOverAnObjectThatNeverStopsChangingEndsWithTheConflictAndLeavesIt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("neverstill")
 	deploy(t, deployer(t), manifestsOf(t, name, configMap))
@@ -7246,6 +7328,7 @@ func TestADeployOverAnObjectThatNeverStopsChangingEndsWithTheConflictAndLeavesIt
 }
 
 func TestADeployWhoseWriteGetsNoAnswerEndsNamingTheObjectAndTheCause(t *testing.T) {
+	t.Parallel()
 	name := unique("noanswer")
 	deploy(t, deployer(t), manifestsOf(t, name, configMap))
 	config := rest.CopyConfig(adminConfig)
@@ -7469,6 +7552,7 @@ func TestADeployIsRefusedForAnObjectMadeAnewWhileItWaitedToWriteItAgain(t *testi
 }
 
 func TestADeployRefusedByTheClusterAfterAConflictNearItsDeadlineEndsWithTheRefusal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("refusedlate")
 	const fixed = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: settings}\nimmutable: true\ndata: {a: b}"
@@ -7543,6 +7627,7 @@ func setOf(t *testing.T, ns, app string) {
 }
 
 func TestEachOperationOnAnObjectOfTheAppsRecordHoldsForEachUserOfIt(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	ctx := context.Background()
 	const other = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: other}"
@@ -7771,6 +7856,7 @@ func answer(r *http.Request, code int, kind, body string) *http.Response {
 }
 
 func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const forbidden = `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"the operator may not","reason":"Forbidden","code":403}`
 	cases := map[string]struct {
@@ -7939,6 +8025,7 @@ func TestSequencesOfTwoAppsOperationsLeaveTheSecretThatOnesCertificateIssues(t *
 }
 
 func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfterAConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	rng := rand.New(rand.NewPCG(3, 29))
 	t.Logf("the generator's seed is 3, 29")
@@ -8437,6 +8524,7 @@ func TestRemoveEnvironmentOfOneThatHoldsAnAppIsRefusedAndDeletesNothing(t *testi
 }
 
 func TestARemovalOfAnEnvironmentThatFailsAtAnyRequestAndIsRunAgainEndsWithItGone(t *testing.T) {
+	t.Parallel()
 	for how, c := range map[string]struct{ answered, app bool }{
 		"the request never sent": {}, "its answer lost": {answered: true}, "the request never sent, with an app": {app: true},
 	} {
@@ -8965,6 +9053,7 @@ func TestARemovalOfAnEnvironmentWhoseNamespaceHasAFinalizerOfItsOwnSaysSo(t *tes
 }
 
 func TestARemovalOfAnEnvironmentDeletesItsNamespaceOnlyAsItReadItAndTakesNoRefusalForGone(t *testing.T) {
+	t.Parallel()
 	t.Run("the labels taken off before the delete", func(t *testing.T) {
 		name := unique("unlabelled")
 		cleared(t, name)

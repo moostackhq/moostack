@@ -192,6 +192,7 @@ func runs(t *testing.T, r *items, done <-chan error, name string, replicas int) 
 }
 
 func TestADeployTellsEachContainerByItsNameAsStartingAndAsDoneOnceItRuns(t *testing.T) {
+	t.Parallel()
 	name := unique("starting")
 	app := shop(name)
 	r, done := watched(t, deployer(t), app, time.Minute)
@@ -212,6 +213,7 @@ func TestADeployTellsEachContainerByItsNameAsStartingAndAsDoneOnceItRuns(t *test
 }
 
 func TestADeployTellsAContainerWhoseImageIsPulledAsPullingUntilItIsPulled(t *testing.T) {
+	t.Parallel()
 	name := unique("pulling")
 	r, done := watched(t, deployer(t), web(name, 1), time.Minute)
 	r.next(t, "web: 0 of 1 running: starting")
@@ -226,6 +228,7 @@ func TestADeployTellsAContainerWhoseImageIsPulledAsPullingUntilItIsPulled(t *tes
 }
 
 func TestADeployTellsAContainerWhoseImageCantBePulledWhateverTheRegistrySaid(t *testing.T) {
+	t.Parallel()
 	name := unique("unpulled")
 	r, done := watched(t, deployer(t), web(name, 1), time.Minute)
 	r.next(t, "web: 0 of 1 running: starting")
@@ -246,6 +249,7 @@ func TestADeployTellsAContainerWhoseImageCantBePulledWhateverTheRegistrySaid(t *
 }
 
 func TestADeployTellsAContainerWhosePreStartCommandRuns(t *testing.T) {
+	t.Parallel()
 	name := unique("prestart")
 	app := web(name, 1)
 	app.Containers[0].PreStart = &model.Command{Command: []string{"migrate"}}
@@ -271,6 +275,7 @@ func TestADeployTellsAContainerWhosePreStartCommandRuns(t *testing.T) {
 }
 
 func TestADeployTellsAContainerThatStartedAndIsntReadyAsWaitingForItsHealthCheck(t *testing.T) {
+	t.Parallel()
 	name := unique("unhealthy")
 	r, done := watched(t, deployer(t), web(name, 2), time.Minute)
 	stop := replicas(t, name, started)
@@ -293,6 +298,7 @@ func TestADeployTellsAContainerThatStartedAndIsntReadyAsWaitingForItsHealthCheck
 }
 
 func TestADeployTellsAContainerThatExitsWithItsCodeAndHowOftenItWasRestarted(t *testing.T) {
+	t.Parallel()
 	name := unique("exits")
 	r, done := watched(t, deployer(t), web(name, 1), time.Minute)
 	ended := func(code int32) corev1.ContainerState {
@@ -320,6 +326,7 @@ func TestADeployTellsAContainerThatExitsWithItsCodeAndHowOftenItWasRestarted(t *
 }
 
 func TestADeployOfAChangedContainerCountsTheReplicasOfTheChangeAndNotThoseOfBefore(t *testing.T) {
+	t.Parallel()
 	name := unique("rolled")
 	b := deployer(t)
 	app := web(name, 2)
@@ -340,6 +347,7 @@ func TestADeployOfAChangedContainerCountsTheReplicasOfTheChangeAndNotThoseOfBefo
 }
 
 func TestADeployOfAReplacedContainerTellsTheReplicasOfBeforeThatStillStop(t *testing.T) {
+	t.Parallel()
 	name := unique("replaced")
 	b := deployer(t)
 	app := web(name, 1)
@@ -368,6 +376,7 @@ func TestADeployOfAReplacedContainerTellsTheReplicasOfBeforeThatStillStop(t *tes
 }
 
 func TestADeployOfAChartTellsItAsInstallingAndThenAsInstalled(t *testing.T) {
+	t.Parallel()
 	name := unique("charted")
 	b := deployer(t)
 	app := chartOf(t, name, "one")
@@ -401,6 +410,7 @@ func TestADeployOfAChartTellsItAsInstallingAndThenAsInstalled(t *testing.T) {
 }
 
 func TestADeployTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAsFailedWhenItFails(t *testing.T) {
+	t.Parallel()
 	name := unique("own")
 	b := deployer(t)
 	app := manifestsOf(t, name, deployment, statefulSet, daemonSet)
@@ -430,6 +440,7 @@ func TestADeployTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAsFailedWhenItFails(
 }
 
 func TestADeployTellsAnObjectThatIsGoneWhileItIsWaitedForAsDone(t *testing.T) {
+	t.Parallel()
 	name := unique("gone")
 	r, done := watched(t, deployer(t), manifestsOf(t, name, deployment, statefulSet), time.Minute)
 	r.next(t, "deployment/web: 0 of 2 running: starting", "statefulset/db: 0 of 2 running: starting")
@@ -627,6 +638,7 @@ func TestAPollOfAnAppOf50ContainersReadsTheClusterInUnderASecondOverALinkOf40Mil
 }
 
 func TestADeployWhoseReadsOfReplicasFailStillReturnsOnceTheAppRuns(t *testing.T) {
+	t.Parallel()
 	name := unique("unread")
 	var mu sync.Mutex
 	failed := map[string]int{}
@@ -710,6 +722,7 @@ func challenge(app, host string, presented bool) *unstructured.Unstructured {
 }
 
 func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeepsNoOtherFromBeingIssued(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("hosts")
 	b := deployer(t)
@@ -721,8 +734,8 @@ func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeep
 	r.next(t, api+": not requested yet", own+": not requested yet", web+": not requested yet")
 
 	certs := objects.Resource(certificates).Namespace(name)
-	for secret, host := range map[string]string{"web-tls": own, "web.default-host-tls": web} {
-		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, false), metav1.CreateOptions{}); err != nil {
+	for _, c := range []struct{ secret, host string }{{"web-tls", own}, {"web.default-host-tls", web}} {
+		if _, err := certs.Create(ctx, hostCertificate(name, c.secret, c.host, false), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -814,6 +827,7 @@ func unanswered(t *testing.T, namespace, resource string, failing *atomic.Bool) 
 }
 
 func TestCertificateWhoseReadsOfTheChallengesFailStillReturnsOnceTheHostIsIssued(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("nochallenge")
 	deploy(t, deployer(t), shop(name))
@@ -844,6 +858,7 @@ func TestCertificateWhoseReadsOfTheChallengesFailStillReturnsOnceTheHostIsIssued
 }
 
 func TestCertificateWhoseReadOfTheChallengesHangsTellsAnIssuedHostWithinSeconds(t *testing.T) {
+	t.Parallel()
 	name := unique("hungchallenge")
 	deploy(t, deployer(t), shop(name))
 	host := name + ".example.test"
@@ -914,6 +929,7 @@ func TestCertificateWhoseReadOfTheCertificatesFailsGivesUpOnEachHostWithThat(t *
 }
 
 func TestCertificateWhoseReadFailsOnceAHostIsIssuedGivesUpOnTheOtherAlone(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("laterunread")
 	deploy(t, deployer(t), asking(name, "c1.example.test"))
@@ -965,6 +981,7 @@ func TestCertificateInterruptedWhileItWaitsTellsEachHostNotIssuedAsFailedAndFail
 }
 
 func TestAPollOfTheCertificatesOf50HostsReadsTheClusterAsOftenAsOfOne(t *testing.T) {
+	t.Parallel()
 	name := unique("fiftyhosts")
 	deploy(t, deployer(t), shop(name))
 	reads := func(count int) (reads, polls int) {
@@ -1062,6 +1079,7 @@ func endsRemoved(t *testing.T, r *items, names ...string) {
 }
 
 func TestARemovalTellsEachContainerWithItsReplicasThatStopAndAsRemovedOnceNoneIsLeft(t *testing.T) {
+	t.Parallel()
 	name := unique("stopping")
 	b := deployer(t)
 	deploy(t, b, shop(name))
@@ -1089,6 +1107,7 @@ func TestARemovalTellsEachContainerWithItsReplicasThatStopAndAsRemovedOnceNoneIs
 }
 
 func TestARemovalTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAPodOfItsOwnByItsName(t *testing.T) {
+	t.Parallel()
 	name := unique("ownstopping")
 	b := deployer(t)
 	deploy(t, b, manifestsOf(t, name, deployment, statefulSet, daemonSet, "apiVersion: v1\nkind: Pod\nmetadata: {name: once}\nspec: {containers: [{name: once, image: example.test/once}]}"))
@@ -1104,6 +1123,7 @@ func TestARemovalTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAPodOfItsOwnByItsNa
 }
 
 func TestARemovalInterruptedTellsEachItemStillStoppingAsFailedAndRunAgainTellsThemUntilTheyAreRemoved(t *testing.T) {
+	t.Parallel()
 	name := unique("cutstopping")
 	b := deployer(t)
 	deploy(t, b, shop(name))
@@ -1135,6 +1155,7 @@ func TestARemovalInterruptedTellsEachItemStillStoppingAsFailedAndRunAgainTellsTh
 }
 
 func TestARemovalWhoseReadsOfThePodsFailStillReturnsOnceTheAppIsGoneAndTellsNothingOfAReadThatFailed(t *testing.T) {
+	t.Parallel()
 	name := unique("unreadstopping")
 	deploy(t, deployer(t), shop(name))
 	release := lingering(t, name)
@@ -1166,6 +1187,7 @@ func TestARemovalWhoseReadsOfThePodsFailStillReturnsOnceTheAppIsGoneAndTellsNoth
 }
 
 func TestAPollOfARemovalReadsThePodsOnceForAnAppOf50ContainersAsForOne(t *testing.T) {
+	t.Parallel()
 	reads := func(count int) (requests, polls int) {
 		name := unique("fiftystopping")
 		app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name}
@@ -1206,6 +1228,7 @@ func TestAPollOfARemovalReadsThePodsOnceForAnAppOf50ContainersAsForOne(t *testin
 }
 
 func TestARemovalThatIsntDoneInTimeTellsEachItemStillStoppingAsFailed(t *testing.T) {
+	t.Parallel()
 	name := unique("neverstops")
 	b := deployer(t)
 	deploy(t, b, shop(name))
@@ -1292,6 +1315,7 @@ func cutAtDeletion(t *testing.T, name string) *k3s.Backend {
 }
 
 func TestARemovalOfAChartTellsItAsUninstallingAndThenAsUninstalledOrAsFailedIfItIsNeverUninstalled(t *testing.T) {
+	t.Parallel()
 	name := unique("uncharted")
 	b := deployer(t)
 	charted(t, b, name)
@@ -1319,6 +1343,7 @@ func TestARemovalOfAChartTellsItAsUninstallingAndThenAsUninstalledOrAsFailedIfIt
 }
 
 func TestARemovalOfAChartTellsTheChartAloneWhileItIsUninstalledAndThenTheReplicasLeft(t *testing.T) {
+	t.Parallel()
 	name := unique("chartbeside")
 	b := deployer(t)
 	release := chartedWithDeployment(t, b, name)
@@ -1343,6 +1368,7 @@ func TestARemovalOfAChartTellsTheChartAloneWhileItIsUninstalledAndThenTheReplica
 }
 
 func TestARemovalThatFailsOnceItsChartIsUninstalledFailsWhatStillStopsAndNotTheChart(t *testing.T) {
+	t.Parallel()
 	name := unique("chartstuck")
 	b := deployer(t)
 	charted(t, b, name)
@@ -1371,6 +1397,7 @@ func TestARemovalThatFailsOnceItsChartIsUninstalledFailsWhatStillStopsAndNotTheC
 }
 
 func TestADeployAndARemovalNameADeploymentOfTheAppsOwnWhosePodsCarryTheContainersLabelsAlike(t *testing.T) {
+	t.Parallel()
 	name := unique("labelled")
 	labelled := `apiVersion: apps/v1
 kind: Deployment
@@ -1419,6 +1446,7 @@ spec:
 }
 
 func TestARemovalWhoseReadOfThePodsHangsReturnsWithinSecondsOfTheAppBeingGone(t *testing.T) {
+	t.Parallel()
 	name := unique("hungstopping")
 	deploy(t, deployer(t), shop(name))
 	config := rest.CopyConfig(adminConfig)

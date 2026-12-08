@@ -896,6 +896,7 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 }
 
 func TestTwoAppsOfOneNamespaceShareNoNameButOfContainersWhoseNamesJoinAlike(t *testing.T) {
+	t.Parallel()
 	named := func(app model.App) map[string]bool {
 		t.Helper()
 		_, own, err := k3s.Objects(app)

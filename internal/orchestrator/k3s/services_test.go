@@ -538,6 +538,7 @@ func TestConsoleTokenFailsAsTheCommandOrTheClusterDoes(t *testing.T) {
 }
 
 func TestConsoleTokenEndsWithItsContextWhateverTheClusterIsDoing(t *testing.T) {
+	t.Parallel()
 	for name, api := range map[string]*consoleAPI{
 		"a command that never ends":        {exec: func(conn *websocket.Conn) { conn.ReadMessage() }},
 		"a request that is never answered": {silent: make(chan struct{})},

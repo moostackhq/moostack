@@ -294,6 +294,7 @@ func (w lineWriter) next(t *testing.T) string {
 }
 
 func TestLogsFollowedWritesEachLineAsItComesUntilTheReplicasEnd(t *testing.T) {
+	t.Parallel()
 	name := unique("followed")
 	appOfPods(t, name, []string{"web-a", "web-b"}, "web")
 	a, toA := io.Pipe()
@@ -651,6 +652,7 @@ func TestContainerLogsOfAContainerThatDoesntRunIsErrNoContainer(t *testing.T) {
 }
 
 func TestContainerLogsFollowedWritesWhatComesUntilTheLogEnds(t *testing.T) {
+	t.Parallel()
 	name := unique("onefollowed")
 	appOfPods(t, name, []string{"web-a"}, "web")
 	r, to := io.Pipe()

@@ -1625,6 +1625,7 @@ func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 }
 
 func TestSequencesOfInstallsAndUninstallsLeaveOnlyWhatIsntANodes(t *testing.T) {
+	t.Parallel()
 	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
 	others := []string{"/etc/other", "/etc/moostack/zot.json", "/var/lib/moostack/applied-commit", "/etc/rancher/k3s/other", "/usr/local/bin/other", "/usr/local/bin/zot", "/var/lib/other/blob"}
 	for seed := range uint64(40) {
