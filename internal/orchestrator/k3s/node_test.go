@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -173,6 +174,117 @@ func TestTheConsolesObjects(t *testing.T) {
 	}
 	if one := k3s.ConsoleObjects("moostack.local/kube-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("10.0.0.2")}); !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))") {
 		t.Errorf("the route of a node with one address:\n%s", one)
+	}
+}
+
+type roleRule struct {
+	APIGroups     []string `yaml:"apiGroups"`
+	Resources     []string `yaml:"resources"`
+	Verbs         []string `yaml:"verbs"`
+	ResourceNames []string `yaml:"resourceNames"`
+	NonResource   []string `yaml:"nonResourceURLs"`
+}
+
+func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
+	t.Helper()
+	var found []roleRule
+	var roleName string
+	clusterRoles, clusterRoleBindings := 0, 0
+	documents := yaml.NewDecoder(strings.NewReader(manifest))
+	for {
+		var raw yaml.Node
+		if err := documents.Decode(&raw); err != nil {
+			if err == io.EOF {
+				break
+			}
+			t.Fatalf("decoding console objects: %v", err)
+		}
+		var header struct {
+			Kind string `yaml:"kind"`
+		}
+		if err := raw.Decode(&header); err != nil {
+			t.Fatalf("decoding console object kind: %v", err)
+		}
+		switch header.Kind {
+		case "ServiceAccount", "Deployment", "Service", "IngressRoute":
+		case "ClusterRole":
+			clusterRoles++
+			var doc struct {
+				APIVersion string `yaml:"apiVersion"`
+				Kind       string `yaml:"kind"`
+				Metadata   struct {
+					Name string `yaml:"name"`
+				} `yaml:"metadata"`
+				Rules []roleRule `yaml:"rules"`
+			}
+			var buf strings.Builder
+			if err := yaml.NewEncoder(&buf).Encode(&raw); err != nil {
+				t.Fatalf("re-encoding ClusterRole: %v", err)
+			}
+			strict := yaml.NewDecoder(strings.NewReader(buf.String()))
+			strict.KnownFields(true)
+			if err := strict.Decode(&doc); err != nil {
+				t.Fatalf("strict decoding ClusterRole: %v", err)
+			}
+			roleName = doc.Metadata.Name
+			found = doc.Rules
+		case "ClusterRoleBinding":
+			clusterRoleBindings++
+			var doc struct {
+				APIVersion string `yaml:"apiVersion"`
+				Kind       string `yaml:"kind"`
+				Metadata   struct {
+					Name string `yaml:"name"`
+				} `yaml:"metadata"`
+				RoleRef struct {
+					APIGroup string `yaml:"apiGroup"`
+					Kind     string `yaml:"kind"`
+					Name     string `yaml:"name"`
+				} `yaml:"roleRef"`
+				Subjects []struct {
+					Kind      string `yaml:"kind"`
+					Name      string `yaml:"name"`
+					Namespace string `yaml:"namespace"`
+				} `yaml:"subjects"`
+			}
+			var buf strings.Builder
+			if err := yaml.NewEncoder(&buf).Encode(&raw); err != nil {
+				t.Fatalf("re-encoding ClusterRoleBinding: %v", err)
+			}
+			strict := yaml.NewDecoder(strings.NewReader(buf.String()))
+			strict.KnownFields(true)
+			if err := strict.Decode(&doc); err != nil {
+				t.Fatalf("strict decoding ClusterRoleBinding: %v", err)
+			}
+			if doc.RoleRef.APIGroup != "rbac.authorization.k8s.io" || doc.RoleRef.Kind != "ClusterRole" || doc.RoleRef.Name != "moostack-console" {
+				t.Fatalf("console ClusterRoleBinding roleRef = %+v, want ClusterRole/moostack-console", doc.RoleRef)
+			}
+			if len(doc.Subjects) != 1 || doc.Subjects[0].Kind != "ServiceAccount" || doc.Subjects[0].Name != "moostack-console" || doc.Subjects[0].Namespace != "kube-system" {
+				t.Fatalf("console ClusterRoleBinding subjects = %+v, want ServiceAccount kube-system/moostack-console", doc.Subjects)
+			}
+		default:
+			t.Fatalf("console objects contain unexpected kind %q", header.Kind)
+		}
+	}
+	if clusterRoles != 1 || clusterRoleBindings != 1 || roleName != "moostack-console" {
+		t.Fatalf("console objects have %d ClusterRole (%q) and %d ClusterRoleBinding, want 1 moostack-console each", clusterRoles, roleName, clusterRoleBindings)
+	}
+	return found
+}
+
+func TestTheConsolesClusterRoleGrantsOnlyLeastPrivilegeReadRules(t *testing.T) {
+	t.Parallel()
+	manifest := k3s.ConsoleObjects("moostack.local/kube-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("10.0.0.2")})
+	got := consoleClusterRoleRules(t, manifest)
+	want := []roleRule{
+		{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "replicationcontrollers", "nodes", "configmaps"}, Verbs: []string{"list"}},
+		{APIGroups: []string{"apps"}, Resources: []string{"deployments", "replicasets", "statefulsets", "daemonsets"}, Verbs: []string{"list"}},
+		{APIGroups: []string{"batch"}, Resources: []string{"cronjobs", "jobs"}, Verbs: []string{"list"}},
+		{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingresses"}, Verbs: []string{"list"}},
+		{APIGroups: []string{""}, Resources: []string{"pods/log"}, Verbs: []string{"get"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("console ClusterRole rules:\n got %+v\nwant %+v", got, want)
 	}
 }
 

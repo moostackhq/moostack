@@ -419,13 +419,16 @@ metadata:
   name: %[4]s
 rules:
   - apiGroups: [""]
-    resources: [pods, namespaces, replicationcontrollers]
+    resources: [pods, namespaces, replicationcontrollers, nodes, configmaps]
     verbs: [list]
   - apiGroups: [apps]
     resources: [deployments, replicasets, statefulsets, daemonsets]
     verbs: [list]
   - apiGroups: [batch]
     resources: [cronjobs, jobs]
+    verbs: [list]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
     verbs: [list]
   - apiGroups: [""]
     resources: [pods/log]

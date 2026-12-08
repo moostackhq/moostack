@@ -2250,7 +2250,7 @@ func TestAReadOfTheClustersStateWhoseContextEndsAtARequestFailsWithTheCause(t *t
 		"Nodes":   func(b *k3s.Backend, ctx context.Context) error { _, err := b.Nodes(ctx); return err },
 		"Running": func(b *k3s.Backend, ctx context.Context) error { _, err := b.Running(ctx); return err },
 	} {
-		for n := 1; n <= 2; n++ {
+		for n := 1; n <= 10; n++ {
 			if name != "Apps" && n > 1 {
 				continue
 			}
@@ -4548,7 +4548,7 @@ func TestACertificatesSecretWithTheAppsLabelThatAnotherAppsIngressNamesIsLeftByA
 	left("the app's removal")
 }
 
-func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForCountedAndLogged(t *testing.T) {
+func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForAndLogged(t *testing.T) {
 	t.Parallel()
 	ns := unique("operated")
 	cleared(t, ns)
@@ -4597,15 +4597,15 @@ func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForCountedAndLogge
 		!strings.Contains(err.Error(), "\npod child-") || !strings.Contains(err.Error(), "deployment/child: Scaled up replica set") {
 		t.Errorf("Deploy with the Deployment not ready: %v, want it waited for, and listed with its pod and its events", err)
 	}
-	if got := state(); got != "1/2" {
-		t.Errorf("the app's replicas are %s, want 1/2", got)
+	if got := state(); got != "1/1" {
+		t.Errorf("the app's replicas are %s, want 1/1", got)
 	}
 	kubelet(t, ns)
 	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Deploy with the Deployment ready: %v", err)
 	}
-	if got := state(); got != "2/2" {
-		t.Errorf("the app's replicas are %s, want 2/2", got)
+	if got := state(); got != "1/1" {
+		t.Errorf("the app's replicas are %s, want 1/1", got)
 	}
 	logged, kubelet := logging(t, nil)
 	if err := logged.Logs(within(t, time.Minute), app.Ref(), orchestrator.LogOptions{Tail: 1}, io.Discard); err != nil || len(kubelet.asked()) != 2 {
@@ -4631,7 +4631,7 @@ func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForCountedAndLogge
 		}
 		return nil
 	}
-	if got, want := hosts("one"), []string{"2/2", ns + ".example.test"}; !slices.Equal(got, want) {
+	if got, want := hosts("one"), []string{"1/1"}; !slices.Equal(got, want) {
 		t.Errorf("the app's replicas and hosts are %q, want %q", got, want)
 	}
 	atDefault := &networkingv1.Ingress{
@@ -4665,8 +4665,21 @@ func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForCountedAndLogge
 	if err := b.Remove(within(t, time.Minute), ref, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Remove of that app: %v", err)
 	}
-	if got, want := hosts("one"), []string{"2/2", ns + ".example.test"}; !slices.Equal(got, want) {
+	if got, want := hosts("one"), []string{"1/1"}; !slices.Equal(got, want) {
 		t.Errorf("after that app's removal the first app's replicas and hosts are %q, want %q", got, want)
+	}
+	if _, err := objects.Resource(certificates).Namespace(ns).Get(ctx, "parent", metav1.GetOptions{}); err != nil {
+		t.Errorf("after stale's removal, one's Certificate/parent is gone: %v", err)
+	}
+	if _, err := admin.AppsV1().Deployments(ns).Get(ctx, "child", metav1.GetOptions{}); err != nil {
+		t.Errorf("after stale's removal, one's controlled Deployment/child is gone: %v", err)
+	}
+	if _, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, "child", metav1.GetOptions{}); err != nil {
+		t.Errorf("after stale's removal, one's controlled Ingress/child is gone: %v", err)
+	}
+	afterLogged, afterKubelet := logging(t, nil)
+	if err := afterLogged.Logs(within(t, time.Minute), app.Ref(), orchestrator.LogOptions{Tail: 1}, io.Discard); err != nil || len(afterKubelet.asked()) != 2 {
+		t.Errorf("Logs of one after stale's removal: %v, read of %q, want both web and child pods", err, afterKubelet.asked())
 	}
 }
 
@@ -5106,27 +5119,39 @@ func TestTheStatusReadsWhatControlsTheObjectsOfANamespaceOnceForAllItsApps(t *te
 	cleared(t, ns)
 	ctx := context.Background()
 	for _, app := range []string{"one", "two"} {
-		parent := "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: parent-" + app + "}"
 		createApp(t, ns, app)
-		ownIn(t, ns, app, parent)
-		above, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, "parent-"+app, metav1.GetOptions{})
+		above, err := admin.AppsV1().Deployments(ns).Create(ctx, &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "parent-" + app, Labels: map[string]string{appLabel: app}},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: ptr.To(int32(0)),
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"parent": app}},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"parent": app}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "example.test/" + app + ":1"}}},
+				},
+			},
+		}, metav1.CreateOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		made := &networkingv1.Ingress{
-			ObjectMeta: metav1.ObjectMeta{Name: "made-" + app, OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: above.Name, UID: above.UID, Controller: ptr.To(true)}}},
+			ObjectMeta: metav1.ObjectMeta{Name: "made-" + app, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: above.Name, UID: above.UID, Controller: ptr.To(true)}}},
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: app + "." + ns + ".example.test"}}},
 		}
 		if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, made, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	var reads atomic.Int32
+	var gets atomic.Int32
+	var lists atomic.Int32
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/namespaces/"+ns+"/configmaps/parent-") {
-				reads.Add(1)
+			if strings.Contains(r.URL.Path, "/namespaces/"+ns+"/") {
+				gets.Add(1)
+			}
+			if r.URL.Path == "/apis/apps/v1/deployments" {
+				lists.Add(1)
 			}
 			return rt.RoundTrip(r)
 		})
@@ -5145,8 +5170,8 @@ func TestTheStatusReadsWhatControlsTheObjectsOfANamespaceOnceForAllItsApps(t *te
 			hosts = append(hosts, a.Name+": "+strings.Join(a.Hosts, ","))
 		}
 	}
-	if want := []string{"one: one." + ns + ".example.test", "two: two." + ns + ".example.test"}; !slices.Equal(hosts, want) || reads.Load() != 2 {
-		t.Errorf("the status has %q with %d reads of what controls the Ingresses, want %q with one read of each of the two", hosts, reads.Load(), want)
+	if want := []string{"one: one." + ns + ".example.test", "two: two." + ns + ".example.test"}; !slices.Equal(hosts, want) || gets.Load() != 0 || lists.Load() != 1 {
+		t.Errorf("the status has %q with %d per-object reads and %d deployment lists, want %q with 0 per-object reads and 1 deployment list", hosts, gets.Load(), lists.Load(), want)
 	}
 }
 
@@ -5215,6 +5240,15 @@ func TestAWorkloadThatAnObjectKeptInNoNamespaceControlsIsNoAppsWhateverThatObjec
 	if !found {
 		t.Error("the status lacks the app")
 	}
+	logged, kubelet := logging(t, nil)
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "child-pod", Namespace: ns, OwnerReferences: owners},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "child", Image: "example.test/child"}}},
+	}
+	createPod(t, p, corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: status([]container{{name: "child", state: running}})})
+	if err := logged.Logs(within(t, time.Minute), model.AppRef{Project: projectOf(ns), Environment: environmentOf(ns), Name: "one"}, orchestrator.LogOptions{Tail: 1}, io.Discard); !errors.Is(err, orchestrator.ErrNoReplicas) || len(kubelet.asked()) != 0 {
+		t.Errorf("Logs for a pod controlled by a cluster-scoped object: %v, asked %q, want ErrNoReplicas and none", err, kubelet.asked())
+	}
 }
 
 func TestAnObjectWithMoreAboveItThanAreReadHidesNoneOfTheAppsOwn(t *testing.T) {
@@ -5222,7 +5256,6 @@ func TestAnObjectWithMoreAboveItThanAreReadHidesNoneOfTheAppsOwn(t *testing.T) {
 	ns := unique("deep")
 	cleared(t, ns)
 	ctx := context.Background()
-	b := deployer(t)
 	app := inEnvironment(ns, web("one", 1))
 	createApp(t, ns, "one")
 	ownIn(t, ns, "one", "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: root}")
@@ -5234,33 +5267,32 @@ func TestAnObjectWithMoreAboveItThanAreReadHidesNoneOfTheAppsOwn(t *testing.T) {
 	under := func(o *corev1.ConfigMap) []metav1.OwnerReference {
 		return []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: o.Name, UID: o.UID, Controller: ptr.To(true)}}
 	}
-	ingress := func(name string, owners []metav1.OwnerReference) {
+	ownedPod := func(name string, owners []metav1.OwnerReference) {
 		t.Helper()
-		i := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: name, OwnerReferences: owners}, Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: name + "." + ns + ".example.test"}}}}
-		if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, i, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, OwnerReferences: owners},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "example.test/c"}}},
 		}
+		createPod(t, p, corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: status([]container{{name: "c", state: running}})})
 	}
-	ingress("near", under(above))
+	ownedPod("near", under(above))
 	for n := range 8 {
 		if above, err = maps.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprint("link-", n), OwnerReferences: under(above)}}, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		if n == 6 {
-			ingress("inside", under(above))
+			ownedPod("inside", under(above))
 		}
 	}
-	ingress("far", under(above))
-	ingress("later", under(above))
-	apps, err := b.Apps(within(t, time.Minute))
-	if err != nil {
+	ownedPod("far", under(above))
+	ownedPod("later", under(above))
+	logged, kubelet := logging(t, nil)
+	if err := logged.Logs(within(t, time.Minute), app.Ref(), orchestrator.LogOptions{Tail: 1}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range apps {
-		want := []string{"inside." + ns + ".example.test", "near." + ns + ".example.test"}
-		if s.Ref() == app.Ref() && !slices.Equal(s.Hosts, want) {
-			t.Errorf("the status has the app's hosts %q, want %q: those with the app's object at most eight above them", s.Hosts, want)
-		}
+	want := []string{"inside/c tail=1 follow=false", "near/c tail=1 follow=false"}
+	if got := kubelet.asked(); !slices.Equal(got, want) {
+		t.Errorf("Logs read %q, want %q: those with the app's object at most eight above them", got, want)
 	}
 }
 
@@ -6032,53 +6064,6 @@ func TestADomainInterruptedAtEachReadOfTheKindsEndsAtOnceAndGivenAgainServes(t *
 		if hosts != 2 {
 			t.Errorf("read %d: %d default hosts after the domain given again, want 2", nth, hosts)
 		}
-	}
-}
-
-func TestAppsInterruptedAtTheReadOfTheKindsForAnOwnerEndsAtOnceAndReadAgainLists(t *testing.T) {
-	ctx := context.Background()
-	ns := unique("p7apps")
-	cleared(t, ns)
-	createApp(t, ns, ns)
-	own(t, ns, configMap)
-	settings, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, "settings", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	owned := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "owned", OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "settings", UID: settings.UID, Controller: ptr.To(true)}}},
-		Spec: appsv1.DeploymentSpec{
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"p7": "owned"}},
-			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"p7": "owned"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "example.test/owned:1"}}}},
-		},
-	}
-	if _, err := admin.AppsV1().Deployments(ns).Create(ctx, owned, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	b, cut, reached := cutAtKinds(t, 1)
-	start := time.Now()
-	_, err = b.Apps(cut)
-	took := time.Since(start)
-	t.Logf("Apps: reached %t, err %v, took %s", *reached, err, took.Round(100*time.Millisecond))
-	if !*reached || err == nil || err.Error() != "interrupted" || took > 2*time.Second {
-		t.Errorf("Apps interrupted at its read of the cluster's kinds: reached %t, %v after %s, want the cause at once", *reached, err, took.Round(100*time.Millisecond))
-	}
-	apps, err := b.Apps(within(t, time.Minute))
-	if err != nil {
-		t.Fatalf("Apps again on the same backend: %v", err)
-	}
-	found := false
-	for _, s := range apps {
-		if s.Name == ns {
-			found = true
-			t.Logf("the app: %+v", s)
-			if len(s.Images) != 1 || s.Images[0] != "example.test/owned:1" {
-				t.Errorf("the app's images %v, want that of the Deployment its ConfigMap controls", s.Images)
-			}
-		}
-	}
-	if !found {
-		t.Errorf("Apps again doesn't list %s", ns)
 	}
 }
 

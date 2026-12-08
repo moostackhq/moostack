@@ -573,3 +573,132 @@ func TestWhatIsLeftOfANamespaceIsWhatKubernetesSaysHoldsItsDeletion(t *testing.T
 		t.Errorf("of a namespace with Kubernetes' finalizer alone, what is left is %q, want nothing", got)
 	}
 }
+
+func TestControllersTopResolvesSameNamespaceChainsAndRejectsCyclesAndCrossNamespaceOwners(t *testing.T) {
+	t.Parallel()
+	yes, no := true, false
+	meta := func(ns, name, uid string, label string, owners ...metav1.OwnerReference) *metav1.ObjectMeta {
+		m := &metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID(uid), OwnerReferences: owners}
+		if label != "" {
+			m.Labels = map[string]string{appLabel: label}
+		}
+		return m
+	}
+	ctrl := func(uid string) metav1.OwnerReference {
+		return metav1.OwnerReference{UID: types.UID(uid), Controller: &yes}
+	}
+	nonCtrl := func(uid string) metav1.OwnerReference {
+		return metav1.OwnerReference{UID: types.UID(uid), Controller: &no}
+	}
+
+	depA := meta("acme-prod", "dep-a", "u-dep-a", "shop")
+	rsA := meta("acme-prod", "rs-a", "u-rs-a", "", ctrl("u-dep-a"))
+	podA := meta("acme-prod", "pod-a", "u-pod-a", "", ctrl("u-rs-a"))
+
+	crossDep := meta("other-prod", "dep-other", "u-dep-other", "shop")
+	crossRS := meta("acme-prod", "rs-cross", "u-rs-cross", "", ctrl("u-dep-other"))
+	crossPod := meta("acme-prod", "pod-cross", "u-pod-cross", "", ctrl("u-rs-cross"))
+	directCross := meta("acme-prod", "ing-cross", "u-ing-cross", "", ctrl("u-dep-other"))
+
+	selfLoop := meta("acme-prod", "self", "u-self", "shop", ctrl("u-self"))
+	cycA := meta("acme-prod", "cyc-a", "u-cyc-a", "shop", ctrl("u-cyc-b"))
+	cycB := meta("acme-prod", "cyc-b", "u-cyc-b", "", ctrl("u-cyc-a"))
+	cycEntry := meta("acme-prod", "cyc-entry", "u-cyc-entry", "", ctrl("u-cyc-a"))
+	triA := meta("acme-prod", "tri-a", "u-tri-a", "shop", ctrl("u-tri-b"))
+	triB := meta("acme-prod", "tri-b", "u-tri-b", "", ctrl("u-tri-c"))
+	triC := meta("acme-prod", "tri-c", "u-tri-c", "", ctrl("u-tri-a"))
+
+	nonCtrlChild := meta("acme-prod", "non-ctrl", "u-non-ctrl", "web", nonCtrl("u-dep-a"))
+	emptyOwnerUID := meta("acme-prod", "empty-uid", "u-empty-uid", "web", ctrl(""))
+	missingOwner := meta("acme-prod", "crd-child", "u-crd-child", "", ctrl("u-crd-challenge"))
+
+	c := controllers{
+		depA.UID:     depA,
+		rsA.UID:      rsA,
+		crossDep.UID: crossDep,
+		crossRS.UID:  crossRS,
+		selfLoop.UID: selfLoop,
+		cycA.UID:     cycA,
+		cycB.UID:     cycB,
+		triA.UID:     triA,
+		triB.UID:     triB,
+		triC.UID:     triC,
+	}
+
+	for name, tc := range map[string]struct {
+		ctrls controllers
+		obj   metav1.Object
+		want  string
+	}{
+		"nil controllers map":                 {nil, podA, "pod-a"},
+		"2-hop same-namespace chain":          {c, podA, "dep-a"},
+		"1-hop same-namespace chain":          {c, rsA, "dep-a"},
+		"top object with no owner":            {c, depA, "dep-a"},
+		"non-controller ownerRef ignored":     {c, nonCtrlChild, "non-ctrl"},
+		"empty owner UID ignored":             {c, emptyOwnerUID, "empty-uid"},
+		"missing CRD owner stops at object":   {c, missingOwner, "crd-child"},
+		"cross-namespace break at hop 1":      {c, directCross, "ing-cross"},
+		"cross-namespace break mid-chain":     {c, crossPod, "rs-cross"},
+		"self-cycle yields empty unowned":     {c, selfLoop, ""},
+		"2-cycle yields empty unowned":        {c, cycA, ""},
+		"2-cycle via entry yields empty":      {c, cycEntry, ""},
+		"3-cycle yields empty unowned":        {c, triA, ""},
+		"2-cycle parity invariant with extra": {controllers{cycA.UID: cycA, cycB.UID: cycB, depA.UID: depA}, cycA, ""},
+	} {
+		got := tc.ctrls.top(tc.obj)
+		if got.GetName() != tc.want {
+			t.Errorf("%s: top = %q, want %q", name, got.GetName(), tc.want)
+		}
+	}
+}
+
+func TestOwnersOfResolvesAppRefFromEnvironmentsAndTopController(t *testing.T) {
+	t.Parallel()
+	yes := true
+	meta := func(ns, name, uid string, labels map[string]string, ownerUID string) *metav1.ObjectMeta {
+		m := &metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID(uid), Labels: labels}
+		if ownerUID != "" {
+			m.OwnerReferences = []metav1.OwnerReference{{UID: types.UID(ownerUID), Controller: &yes}}
+		}
+		return m
+	}
+
+	labelledDep := meta("acme-prod", "dep-web", "u-dep-web", map[string]string{appLabel: "web"}, "")
+	unlabelledDep := meta("acme-prod", "dep-none", "u-dep-none", nil, "")
+	otherNsDep := meta("other-prod", "dep-other", "u-dep-other", map[string]string{appLabel: "web"}, "")
+	cycA := meta("acme-prod", "cyc-a", "u-cyc-a", map[string]string{appLabel: "web"}, "u-cyc-b")
+	cycB := meta("acme-prod", "cyc-b", "u-cyc-b", nil, "u-cyc-a")
+
+	o := owners{
+		environments: map[string]environment{"acme-prod": {project: "acme", name: "prod"}},
+		controllers: controllers{
+			labelledDep.UID:   labelledDep,
+			unlabelledDep.UID: unlabelledDep,
+			otherNsDep.UID:    otherNsDep,
+			cycA.UID:          cycA,
+			cycB.UID:          cycB,
+		},
+	}
+	wantWeb := model.AppRef{Project: "acme", Environment: "prod", Name: "web"}
+
+	for name, tc := range map[string]struct {
+		obj  metav1.Object
+		want model.AppRef
+	}{
+		"non-environment namespace with label":      {meta("plain", "web", "u1", map[string]string{appLabel: "web"}, ""), model.AppRef{}},
+		"cluster-scoped object":                     {meta("", "cluster-obj", "u2", map[string]string{appLabel: "web"}, ""), model.AppRef{}},
+		"environment namespace unlabelled":          {meta("acme-prod", "bare", "u3", nil, ""), model.AppRef{}},
+		"empty app label":                           {meta("acme-prod", "empty", "u4", map[string]string{appLabel: ""}, ""), model.AppRef{}},
+		"direct app label":                          {meta("acme-prod", "own", "u5", map[string]string{appLabel: "web"}, ""), wantWeb},
+		"unlabelled under labelled controller":      {meta("acme-prod", "child", "u6", nil, "u-dep-web"), wantWeb},
+		"labelled under unlabelled controller":      {meta("acme-prod", "spoof", "u7", map[string]string{appLabel: "web"}, "u-dep-none"), model.AppRef{}},
+		"unlabelled under cross-ns controller":      {meta("acme-prod", "cross", "u8", nil, "u-dep-other"), model.AppRef{}},
+		"labelled under CRD controller":             {meta("acme-prod", "crd-labelled", "u9", map[string]string{appLabel: "web"}, "u-crd"), wantWeb},
+		"unlabelled under CRD controller":           {meta("acme-prod", "crd-solver", "u10", nil, "u-crd"), model.AppRef{}},
+		"object in cyclic controller ownerRef chain": {cycA, model.AppRef{}},
+	} {
+		if got := o.of(tc.obj); got != tc.want {
+			t.Errorf("%s: owners.of = %+v, want %+v", name, got, tc.want)
+		}
+	}
+}

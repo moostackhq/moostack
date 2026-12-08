@@ -51,7 +51,6 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	if err != nil {
 		return nil, err
 	}
-	all := metav1.ListOptions{}
 	environments, err := a.environments(ctx)
 	if err != nil {
 		return nil, err
@@ -60,70 +59,64 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing the apps: %w", err)
 	}
-	deployments, err := a.client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, all)
+	w, err := a.workloads(ctx, metav1.NamespaceAll)
 	if err != nil {
-		return nil, fmt.Errorf("listing the apps' deployments: %w", err)
+		return nil, err
 	}
-	statefulSets, err := a.client.AppsV1().StatefulSets(metav1.NamespaceAll).List(ctx, all)
-	if err != nil {
-		return nil, fmt.Errorf("listing the apps' statefulsets: %w", err)
-	}
-	daemonSets, err := a.client.AppsV1().DaemonSets(metav1.NamespaceAll).List(ctx, all)
-	if err != nil {
-		return nil, fmt.Errorf("listing the apps' daemonsets: %w", err)
-	}
-	ingresses, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, all)
+	ingresses, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing the apps' ingresses: %w", err)
 	}
+	whose := owners{environments, w.controllers}
+	byRef := map[model.AppRef]int{}
 	var apps []model.AppState
-	lineages := map[string]*lineage{}
 	for _, record := range records.Items {
 		e, ok := environments[record.Namespace]
-		s := model.AppState{Project: e.project, Environment: e.name, Name: record.Labels[appLabel]}
 		if !ok || !isRecord(record) {
 			continue
 		}
-		whose := lineages[record.Namespace]
-		if whose == nil {
-			whose = a.lineage(ctx, record.Namespace)
-			lineages[record.Namespace] = whose
-		}
-		runs := func(o metav1.Object, want, ready int32, pod corev1.PodSpec) {
-			if o.GetNamespace() != record.Namespace || !whose.is(s.Ref(), o) {
-				return
-			}
-			s.Want += int(want)
-			s.Ready += int(ready)
-			for _, c := range pod.Containers {
-				if !slices.Contains(s.Images, c.Image) {
-					s.Images = append(s.Images, c.Image)
-				}
-			}
-		}
-		for _, d := range deployments.Items {
-			runs(&d, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
-		}
-		for _, d := range statefulSets.Items {
-			runs(&d, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
-		}
-		for _, d := range daemonSets.Items {
-			runs(&d, d.Status.DesiredNumberScheduled, d.Status.NumberReady, d.Spec.Template.Spec)
-		}
-		for _, i := range ingresses.Items {
-			if i.Namespace != record.Namespace || !whose.is(s.Ref(), &i) {
-				continue
-			}
-			for _, r := range i.Spec.Rules {
-				if r.Host != "" && !slices.Contains(s.Hosts, r.Host) {
-					s.Hosts = append(s.Hosts, r.Host)
-				}
-			}
-		}
-		if whose.err != nil {
-			return nil, whose.err
-		}
+		s := model.AppState{Project: e.project, Environment: e.name, Name: record.Labels[appLabel]}
+		byRef[s.Ref()] = len(apps)
 		apps = append(apps, s)
+	}
+	runs := func(o metav1.Object, want, ready int32, pod corev1.PodSpec) {
+		i, ok := byRef[whose.of(o)]
+		if !ok {
+			return
+		}
+		s := &apps[i]
+		s.Want += int(want)
+		s.Ready += int(ready)
+		for _, c := range pod.Containers {
+			if !slices.Contains(s.Images, c.Image) {
+				s.Images = append(s.Images, c.Image)
+			}
+		}
+	}
+	for i := range w.deployments {
+		d := &w.deployments[i]
+		runs(d, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
+	}
+	for i := range w.statefulSets {
+		d := &w.statefulSets[i]
+		runs(d, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
+	}
+	for i := range w.daemonSets {
+		d := &w.daemonSets[i]
+		runs(d, d.Status.DesiredNumberScheduled, d.Status.NumberReady, d.Spec.Template.Spec)
+	}
+	for i := range ingresses.Items {
+		ing := &ingresses.Items[i]
+		idx, ok := byRef[whose.of(ing)]
+		if !ok {
+			continue
+		}
+		s := &apps[idx]
+		for _, r := range ing.Spec.Rules {
+			if r.Host != "" && !slices.Contains(s.Hosts, r.Host) {
+				s.Hosts = append(s.Hosts, r.Host)
+			}
+		}
 	}
 	slices.SortFunc(apps, func(x, y model.AppState) int { return x.Ref().Compare(y.Ref()) })
 	return apps, nil
@@ -178,12 +171,12 @@ func (a *api) owners(ctx context.Context) (owners, error) {
 	return owners{environments, controllers}, err
 }
 
-func (o owners) of(pod *corev1.Pod) model.AppRef {
-	e, ok := o.environments[pod.Namespace]
+func (o owners) of(obj metav1.Object) model.AppRef {
+	e, ok := o.environments[obj.GetNamespace()]
 	if !ok {
 		return model.AppRef{}
 	}
-	name := appOf(o.controllers.top(pod))
+	name := appOf(o.controllers.top(obj))
 	if name == "" {
 		return model.AppRef{}
 	}

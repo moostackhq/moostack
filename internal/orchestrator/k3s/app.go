@@ -192,74 +192,104 @@ func (a *api) environments(ctx context.Context) (map[string]environment, error) 
 
 type controllers map[types.UID]metav1.Object
 
-func (a *api) controllers(ctx context.Context, namespace string) (controllers, error) {
+type workloads struct {
+	controllers  controllers
+	deployments  []appsv1.Deployment
+	statefulSets []appsv1.StatefulSet
+	daemonSets   []appsv1.DaemonSet
+}
+
+func (a *api) workloads(ctx context.Context, namespace string) (workloads, error) {
 	all := metav1.ListOptions{}
 	out := controllers{}
 	deployments, err := a.client.AppsV1().Deployments(namespace).List(ctx, all)
 	if err != nil {
-		return nil, fmt.Errorf("listing the deployments: %w", err)
+		return workloads{}, fmt.Errorf("listing the deployments: %w", err)
 	}
 	for i := range deployments.Items {
 		out[deployments.Items[i].UID] = &deployments.Items[i]
 	}
 	replicaSets, err := a.client.AppsV1().ReplicaSets(namespace).List(ctx, all)
 	if err != nil {
-		return nil, fmt.Errorf("listing the replicasets: %w", err)
+		return workloads{}, fmt.Errorf("listing the replicasets: %w", err)
 	}
 	for i := range replicaSets.Items {
 		out[replicaSets.Items[i].UID] = &replicaSets.Items[i]
 	}
 	statefulSets, err := a.client.AppsV1().StatefulSets(namespace).List(ctx, all)
 	if err != nil {
-		return nil, fmt.Errorf("listing the statefulsets: %w", err)
+		return workloads{}, fmt.Errorf("listing the statefulsets: %w", err)
 	}
 	for i := range statefulSets.Items {
 		out[statefulSets.Items[i].UID] = &statefulSets.Items[i]
 	}
 	daemonSets, err := a.client.AppsV1().DaemonSets(namespace).List(ctx, all)
 	if err != nil {
-		return nil, fmt.Errorf("listing the daemonsets: %w", err)
+		return workloads{}, fmt.Errorf("listing the daemonsets: %w", err)
 	}
 	for i := range daemonSets.Items {
 		out[daemonSets.Items[i].UID] = &daemonSets.Items[i]
 	}
 	cronJobs, err := a.client.BatchV1().CronJobs(namespace).List(ctx, all)
 	if err != nil {
-		return nil, fmt.Errorf("listing the cronjobs: %w", err)
+		return workloads{}, fmt.Errorf("listing the cronjobs: %w", err)
 	}
 	for i := range cronJobs.Items {
 		out[cronJobs.Items[i].UID] = &cronJobs.Items[i]
 	}
 	jobs, err := a.client.BatchV1().Jobs(namespace).List(ctx, all)
 	if err != nil {
-		return nil, fmt.Errorf("listing the jobs: %w", err)
+		return workloads{}, fmt.Errorf("listing the jobs: %w", err)
 	}
 	for i := range jobs.Items {
 		out[jobs.Items[i].UID] = &jobs.Items[i]
 	}
 	replicationControllers, err := a.client.CoreV1().ReplicationControllers(namespace).List(ctx, all)
 	if err != nil {
-		return nil, fmt.Errorf("listing the replicationcontrollers: %w", err)
+		return workloads{}, fmt.Errorf("listing the replicationcontrollers: %w", err)
 	}
 	for i := range replicationControllers.Items {
 		out[replicationControllers.Items[i].UID] = &replicationControllers.Items[i]
 	}
-	return out, nil
+	return workloads{
+		controllers:  out,
+		deployments:  deployments.Items,
+		statefulSets: statefulSets.Items,
+		daemonSets:   daemonSets.Items,
+	}, nil
+}
+
+func (a *api) controllers(ctx context.Context, namespace string) (controllers, error) {
+	w, err := a.workloads(ctx, namespace)
+	return w.controllers, err
 }
 
 func (c controllers) top(o metav1.Object) metav1.Object {
-	for range len(c) + 1 {
+	var seen map[types.UID]bool
+	for {
 		owner := metav1.GetControllerOf(o)
-		if owner == nil {
-			break
+		if owner == nil || owner.UID == "" {
+			return o
+		}
+		if owner.UID == o.GetUID() {
+			return &metav1.ObjectMeta{}
 		}
 		above, ok := c[owner.UID]
-		if !ok {
-			break
+		if !ok || above.GetNamespace() != o.GetNamespace() {
+			return o
 		}
+		if seen == nil {
+			seen = map[types.UID]bool{}
+			if uid := o.GetUID(); uid != "" {
+				seen[uid] = true
+			}
+		}
+		if seen[above.GetUID()] {
+			return &metav1.ObjectMeta{}
+		}
+		seen[above.GetUID()] = true
 		o = above
 	}
-	return o
 }
 
 func (a *api) podsOf(ctx context.Context, app model.AppRef) ([]corev1.Pod, error) {

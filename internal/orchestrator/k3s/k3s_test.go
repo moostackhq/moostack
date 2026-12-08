@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -18,15 +19,21 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/utils/ptr"
 
 	"github.com/moostackhq/moostack/internal/console"
 	"github.com/moostackhq/moostack/internal/model"
@@ -750,5 +757,399 @@ func TestEnvironmentsListsLabelledNamespacesInOrderIncludingEmptyOnes(t *testing
 	}
 	if _, err := k3s.Through(nil, k3s.Cluster{}).Environments(ctx); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
 		t.Errorf("Environments without a host: %v", err)
+	}
+}
+
+func createChallengeSolver(t *testing.T, ns, challengeName string) []metav1.OwnerReference {
+	t.Helper()
+	ctx := context.Background()
+	challengeCRD := definition("acme.cert-manager.io", "Challenge", "challenges", "Namespaced")
+	if _, err := objects.Resource(crds).Create(ctx, challengeCRD, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatal(err)
+	}
+	challenges := objects.Resource(schema.GroupVersionResource{Group: "acme.cert-manager.io", Version: "v1", Resource: "challenges"}).Namespace(ns)
+	var challenge *unstructured.Unstructured
+	if err := retry(within(t, time.Minute), func() error {
+		c := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "acme.cert-manager.io/v1", "kind": "Challenge"}}
+		c.SetName(challengeName)
+		var err error
+		challenge, err = challenges.Create(ctx, c, metav1.CreateOptions{})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	owner := []metav1.OwnerReference{{APIVersion: "acme.cert-manager.io/v1", Kind: "Challenge", Name: challenge.GetName(), UID: challenge.GetUID(), Controller: ptr.To(true)}}
+	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "cm-acme-http-solver",
+			Labels:          map[string]string{"acme.cert-manager.io/http01-solver": "true"},
+			OwnerReferences: owner,
+		},
+		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "solver." + ns + ".example.test"}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return owner
+}
+
+func TestAppsResolvesOwnershipInMemoryWithZeroDynamicGetsAndIgnoresCRDOwnedObjects(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ns := unique("leastpriv")
+	otherNS := unique("otherpriv")
+	cleared(t, ns)
+	cleared(t, otherNS)
+	createApp(t, ns, "web")
+	createApp(t, otherNS, "web")
+
+	crdOwner := createChallengeSolver(t, ns, "solver-challenge")
+
+	ownDep, err := admin.AppsV1().Deployments(ns).Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-app", Labels: map[string]string{appLabel: "web"}},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(2)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web-app"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web-app"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/web:1"}}},
+			},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-labelled", Labels: map[string]string{appLabel: "web"}},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "labelled." + ns + ".example.test"}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "web-controlled",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: ownDep.Name, UID: ownDep.UID, Controller: ptr.To(true)}},
+		},
+		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "controlled." + ns + ".example.test"}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.AppsV1().Deployments(ns).Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "crd-child", OwnerReferences: crdOwner},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(3)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "crd-child"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "crd-child"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "example.test/crd:1"}}},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: "crd-labelled", Labels: map[string]string{appLabel: "web"}, OwnerReferences: crdOwner},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "crd-labelled." + ns + ".example.test"}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.AppsV1().StatefulSets(ns).Create(ctx, &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "db-controlled",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: ownDep.Name, UID: ownDep.UID, Controller: ptr.To(true)}},
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas: ptr.To(int32(1)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db-controlled"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "db-controlled"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "db", Image: "example.test/db:1"}}},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.AppsV1().Deployments(ns).Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "orphan-app", Labels: map[string]string{appLabel: "orphan"}},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "orphan-app"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "orphan-app"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "o", Image: "example.test/orphan:1"}}},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.NetworkingV1().Ingresses(otherNS).Create(ctx, &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "cross-ns",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: ownDep.Name, UID: ownDep.UID, Controller: ptr.To(true)}},
+		},
+		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "cross." + otherNS + ".example.test"}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	allowedLists := map[string]bool{
+		"/api/v1/namespaces":                   true,
+		"/api/v1/configmaps":                   true,
+		"/api/v1/replicationcontrollers":       true,
+		"/apis/apps/v1/deployments":            true,
+		"/apis/apps/v1/replicasets":            true,
+		"/apis/apps/v1/statefulsets":           true,
+		"/apis/apps/v1/daemonsets":             true,
+		"/apis/batch/v1/cronjobs":              true,
+		"/apis/batch/v1/jobs":                  true,
+		"/apis/networking.k8s.io/v1/ingresses": true,
+	}
+	var mu sync.Mutex
+	var unexpected []string
+	counts := map[string]int{}
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			if r.Method != http.MethodGet || !allowedLists[r.URL.Path] {
+				unexpected = append(unexpected, r.Method+" "+r.URL.Path)
+			}
+			counts[r.URL.Path]++
+			mu.Unlock()
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps, err := b.Apps(within(t, time.Minute))
+	if err != nil {
+		t.Fatalf("Apps: %v", err)
+	}
+	if len(unexpected) > 0 {
+		t.Errorf("Apps issued unexpected requests (expected only fixed collection lists, zero dynamic Gets or discovery): %v", unexpected)
+	}
+	for path, n := range counts {
+		if n > 1 {
+			t.Errorf("Apps listed %s %d times, want once", path, n)
+		}
+	}
+
+	var gotNS, gotOther model.AppState
+	var foundNS, foundOther bool
+	for _, a := range apps {
+		if a.Project == projectOf(ns) && a.Environment == environmentOf(ns) && a.Name == "web" {
+			gotNS, foundNS = a, true
+		}
+		if a.Project == projectOf(otherNS) && a.Environment == environmentOf(otherNS) && a.Name == "web" {
+			gotOther, foundOther = a, true
+		}
+	}
+	if !foundNS {
+		t.Fatalf("Apps lacks %s/web", ns)
+	}
+	wantImages := []string{"example.test/web:1", "example.test/db:1"}
+	wantHosts := []string{"crd-labelled." + ns + ".example.test", "controlled." + ns + ".example.test", "labelled." + ns + ".example.test"}
+	if gotNS.Want != 3 || !slices.Equal(gotNS.Images, wantImages) || !slices.Equal(gotNS.Hosts, wantHosts) {
+		t.Errorf("Apps[%s/web] = %+v, want Want=3 Images=%v Hosts=%v", ns, gotNS, wantImages, wantHosts)
+	}
+	for _, a := range apps {
+		if a.Project == projectOf(ns) && a.Environment == environmentOf(ns) && a.Name == "orphan" {
+			t.Errorf("Apps listed unrecorded app %+v", a)
+		}
+	}
+	if !foundOther {
+		t.Fatalf("Apps lacks %s/web", otherNS)
+	}
+	if len(gotOther.Hosts) != 0 {
+		t.Errorf("Apps[%s/web].Hosts = %v, want empty (cross-namespace ownerReference must not be followed)", otherNS, gotOther.Hosts)
+	}
+	if _, err := backend(t).Apps(within(t, time.Minute)); !apierrors.IsForbidden(err) {
+		t.Errorf("Apps with reader account lacking configmaps/ingresses list: %v, want forbidden", err)
+	}
+}
+
+func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEverythingElse(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	name := unique("console-rbac")
+	manifest := k3s.ConsoleObjects("example.test/console:1", []netip.Addr{netip.MustParseAddr("10.0.0.2")})
+	parsed := consoleClusterRoleRules(t, manifest)
+	rules := make([]rbacv1.PolicyRule, len(parsed))
+	for i, r := range parsed {
+		rules[i] = rbacv1.PolicyRule{
+			APIGroups:       r.APIGroups,
+			Resources:       r.Resources,
+			Verbs:           r.Verbs,
+			ResourceNames:   r.ResourceNames,
+			NonResourceURLs: r.NonResource,
+		}
+	}
+	if _, err := admin.CoreV1().ServiceAccounts("kube-system").Create(ctx, &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kube-system"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.CoreV1().ServiceAccounts("kube-system").Delete(context.Background(), name, metav1.DeleteOptions{}) })
+	if _, err := admin.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Rules:      rules,
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.RbacV1().ClusterRoles().Delete(context.Background(), name, metav1.DeleteOptions{}) })
+	if _, err := admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: name},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: name, Namespace: "kube-system"}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.RbacV1().ClusterRoleBindings().Delete(context.Background(), name, metav1.DeleteOptions{}) })
+
+	token, err := admin.CoreV1().ServiceAccounts("kube-system").CreateToken(ctx, name, &authenticationv1.TokenRequest{}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := rest.CopyConfig(reader)
+	config.BearerToken = token.Status.Token
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ns := unique("consoleapps")
+	cleared(t, ns)
+	createApp(t, ns, "shop")
+	if _, err := admin.AppsV1().Deployments(ns).Create(ctx, &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: map[string]string{appLabel: "shop"}},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "shop-web"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "shop-web"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/shop:1"}}},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: map[string]string{appLabel: "shop"}},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "shop." + ns + ".example.test"}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	createChallengeSolver(t, ns, "http01")
+
+	envs, err := b.Environments(within(t, time.Minute))
+	if err != nil || !slices.Contains(envs, model.EnvironmentRef{Project: projectOf(ns), Name: environmentOf(ns)}) {
+		t.Errorf("Environments as console account: %v, %v", envs, err)
+	}
+	apps, err := b.Apps(within(t, time.Minute))
+	if err != nil {
+		t.Fatalf("Apps as console account: %v", err)
+	}
+	found := false
+	for _, a := range apps {
+		if a.Project == projectOf(ns) && a.Environment == environmentOf(ns) && a.Name == "shop" {
+			found = true
+			if a.Want != 1 || !slices.Equal(a.Images, []string{"example.test/shop:1"}) || !slices.Equal(a.Hosts, []string{"shop." + ns + ".example.test"}) {
+				t.Errorf("Apps[%s/shop] as console account = %+v", ns, a)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("Apps as console account lacks %s/shop", ns)
+	}
+	if _, err := b.Running(within(t, time.Minute)); err != nil {
+		t.Errorf("Running as console account: %v", err)
+	}
+	if _, err := b.Nodes(within(t, time.Minute)); err != nil {
+		t.Errorf("Nodes as console account: %v", err)
+	}
+
+	type access struct{ verb, group, resource, subresource string }
+	user := "system:serviceaccount:kube-system:" + name
+	check := func(a access, want bool) {
+		t.Helper()
+		sar, err := admin.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authorizationv1.SubjectAccessReview{
+			Spec: authorizationv1.SubjectAccessReviewSpec{
+				User: user,
+				ResourceAttributes: &authorizationv1.ResourceAttributes{
+					Verb:        a.verb,
+					Group:       a.group,
+					Resource:    a.resource,
+					Subresource: a.subresource,
+				},
+			},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sar.Status.Allowed != want {
+			t.Errorf("console account %s %s/%s (subresource %q): allowed=%t, want %t", a.verb, a.group, a.resource, a.subresource, sar.Status.Allowed, want)
+		}
+	}
+	listed := []struct{ group, resource string }{
+		{"", "pods"},
+		{"", "namespaces"},
+		{"", "replicationcontrollers"},
+		{"", "nodes"},
+		{"", "configmaps"},
+		{"apps", "deployments"},
+		{"apps", "replicasets"},
+		{"apps", "statefulsets"},
+		{"apps", "daemonsets"},
+		{"batch", "cronjobs"},
+		{"batch", "jobs"},
+		{"networking.k8s.io", "ingresses"},
+	}
+	for _, r := range listed {
+		check(access{"list", r.group, r.resource, ""}, true)
+		for _, verb := range []string{"get", "watch", "create", "update", "patch", "delete", "deletecollection"} {
+			check(access{verb, r.group, r.resource, ""}, false)
+		}
+	}
+	check(access{"get", "", "pods", "log"}, true)
+	for _, d := range []access{
+		{"create", "", "pods", "log"},
+		{"list", "", "secrets", ""},
+		{"get", "", "secrets", ""},
+		{"list", "", "events", ""},
+		{"list", "", "services", ""},
+		{"list", "", "serviceaccounts", ""},
+		{"create", "", "serviceaccounts", "token"},
+		{"create", "", "pods", "exec"},
+		{"get", "", "pods", "exec"},
+		{"create", "", "pods", "attach"},
+		{"get", "", "pods", "attach"},
+		{"create", "", "pods", "portforward"},
+		{"get", "", "pods", "portforward"},
+		{"patch", "apps", "deployments", "scale"},
+		{"list", "rbac.authorization.k8s.io", "clusterrolebindings", ""},
+		{"list", "acme.cert-manager.io", "challenges", ""},
+		{"get", "acme.cert-manager.io", "challenges", ""},
+		{"list", "cert-manager.io", "certificates", ""},
+		{"*", "*", "*", ""},
+	} {
+		check(d, false)
+	}
+	for _, path := range []string{"/metrics", "/debug/pprof"} {
+		sar, err := admin.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authorizationv1.SubjectAccessReview{
+			Spec: authorizationv1.SubjectAccessReviewSpec{
+				User: user,
+				NonResourceAttributes: &authorizationv1.NonResourceAttributes{
+					Path: path,
+					Verb: "get",
+				},
+			},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sar.Status.Allowed {
+			t.Errorf("console account GET %s: allowed=true, want false", path)
+		}
 	}
 }
