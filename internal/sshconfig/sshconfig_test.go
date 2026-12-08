@@ -37,6 +37,12 @@ type resolveCase struct {
 	modes map[string]os.FileMode
 	// noSSH says why the case can't be compared with ssh -G, if it can't.
 	noSSH string
+	// sshFrom is the first OpenSSH version, major and minor, whose ssh -G
+	// matches the case, if earlier ones differ.
+	sshFrom [2]int
+	// needsServices says the case names a service port, which ssh -G needs
+	// /etc/services to resolve.
+	needsServices bool
 }
 
 var defaultIdentityFiles = []string{
@@ -505,10 +511,11 @@ Host web1
 		noSSH:  "ssh -F skips the system config",
 	},
 	{
-		name:   "Port takes a service name",
-		files:  map[string]string{".ssh/config": "Port https\n"},
-		target: "web1",
-		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 443, IdentityFiles: defaultIdentityFiles},
+		name:          "Port takes a service name",
+		files:         map[string]string{".ssh/config": "Port https\n"},
+		target:        "web1",
+		want:          sshconfig.Settings{HostName: "web1", User: "op", Port: 443, IdentityFiles: defaultIdentityFiles},
+		needsServices: true,
 	},
 	{
 		name: "a backslash escapes a space outside quotes but not inside them",
@@ -574,10 +581,11 @@ Host *
 		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 22, IdentityFiles: defaultIdentityFiles},
 	},
 	{
-		name:   "ProxyJump is the rest of the line, quotes and spaces included, up to a #",
-		files:  map[string]string{".ssh/config": "ProxyJump = \"j\" k\\\\ l # comment\n"},
-		target: "web1",
-		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 22, IdentityFiles: defaultIdentityFiles, ProxyJump: `"j" k\\ l`},
+		name:    "ProxyJump is the rest of the line, quotes and spaces included, up to a #",
+		files:   map[string]string{".ssh/config": "ProxyJump = \"j\" k\\\\ l # comment\n"},
+		target:  "web1",
+		want:    sshconfig.Settings{HostName: "web1", User: "op", Port: 22, IdentityFiles: defaultIdentityFiles, ProxyJump: `"j" k\\ l`},
+		sshFrom: [2]int{10, 1},
 	},
 	{
 		name:   "ProxyJump none with a comment is a jump host named none",
@@ -593,10 +601,11 @@ Host *
 		noSSH:  "ssh -G prints ProxyJump's tokens unexpanded",
 	},
 	{
-		name:   "ProxyJump hops may have users, ports, service names and bracketed hosts, as ssh -G prints them",
-		files:  map[string]string{".ssh/config": "ProxyJump x:https,[::1]:2222,a@b@c,-d;e,u@jump:22\n"},
-		target: "web1",
-		want:   sshconfig.Settings{HostName: "web1", User: "op", Port: 22, IdentityFiles: defaultIdentityFiles, ProxyJump: "x:https,[::1]:2222,a@b@c,-d;e,u@jump:22"},
+		name:          "ProxyJump hops may have users, ports, service names and bracketed hosts, as ssh -G prints them",
+		files:         map[string]string{".ssh/config": "ProxyJump x:https,[::1]:2222,a@b@c,-d;e,u@jump:22\n"},
+		target:        "web1",
+		want:          sshconfig.Settings{HostName: "web1", User: "op", Port: 22, IdentityFiles: defaultIdentityFiles, ProxyJump: "x:https,[::1]:2222,a@b@c,-d;e,u@jump:22"},
+		needsServices: true,
 	},
 	{
 		name:   "an Include of an unknown user's home matches nothing",
@@ -727,6 +736,7 @@ Host web1
 			HostName: "web1.example.com", User: "op-web1.example.com-2222-%", Port: 2222, IdentityFiles: defaultIdentityFiles,
 			IdentityAgent: "{home}/agents/op-web1.example.com-2222-%/web1.example.com:2222-op-{home}",
 		},
+		sshFrom: [2]int{10, 0},
 	},
 	{
 		name: "tokens and ~ expand in IdentityFile and ProxyJump",
@@ -943,9 +953,9 @@ Match exec "test %r = alice"
 Match exec "test %r = %%u-x"
   Port 2000
 `},
-		target: "web1",
-		want:   sshconfig.Settings{HostName: "web1", User: "op-x", Port: 2000, IdentityFiles: defaultIdentityFiles},
-		noSSH:  "OpenSSH before 10.0 expands no tokens in User",
+		target:  "web1",
+		want:    sshconfig.Settings{HostName: "web1", User: "op-x", Port: 2000, IdentityFiles: defaultIdentityFiles},
+		sshFrom: [2]int{10, 0},
 	},
 	{
 		name:   "Match exec's %r is the target's user",
@@ -1458,9 +1468,10 @@ var errorCases = []errorCase{
 		sshAccepts: "ssh -G doesn't expand IdentityFile",
 	},
 	{
-		name:    "the remote user in User",
-		files:   map[string]string{".ssh/config": "User %r\n"},
-		wantErr: `{home}/.ssh/config:1: User has an unknown token %r`,
+		name:           "the remote user in User",
+		files:          map[string]string{".ssh/config": "User %r\n"},
+		wantErr:        `{home}/.ssh/config:1: User has an unknown token %r`,
+		sshRefusesFrom: [2]int{10, 0},
 	},
 	{
 		name:    "a port in HostName",
@@ -1575,6 +1586,12 @@ func withConfig(files map[string]string, config string) map[string]string {
 // directories. A file whose content is "-> target" is a symlink to target.
 func writeFiles(t *testing.T, home string, files map[string]string, modes map[string]os.FileMode) {
 	t.Helper()
+	// t.TempDir creates subtest directories with 0777 &^ umask, which is
+	// group-writable under umask 0002; an Include glob matching ".." would
+	// then fail the permission check on home itself.
+	if err := os.Chmod(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for name, content := range files {
 		path := filepath.Join(home, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -1674,10 +1691,19 @@ func TestResolveMatchesOpenSSH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	v := sshVersion(t)
 	for _, c := range resolveCases {
 		t.Run(c.name, func(t *testing.T) {
 			if c.noSSH != "" {
 				t.Skip(c.noSSH)
+			}
+			if v[0] < c.sshFrom[0] || v[0] == c.sshFrom[0] && v[1] < c.sshFrom[1] {
+				t.Skipf("OpenSSH %d.%d doesn't match this", v[0], v[1])
+			}
+			if c.needsServices {
+				if _, err := os.Stat("/etc/services"); err != nil {
+					t.Skip("no /etc/services for ssh to resolve service names")
+				}
 			}
 			dir := t.TempDir()
 			writeFiles(t, dir, c.files, c.modes)
