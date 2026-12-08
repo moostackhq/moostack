@@ -21,9 +21,6 @@ type App struct {
 	Environment string
 	Name        string
 	Containers  []Container
-	Manifests   string
-	Chart       string
-	Images      map[string]string
 	Secrets     map[string]string
 	Domain      string
 }

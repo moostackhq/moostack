@@ -158,7 +158,7 @@ func (o owners) of(pod *corev1.Pod) model.AppRef {
 	if !ok {
 		return model.AppRef{}
 	}
-	name := appOf(pod.Namespace, o.controllers.top(pod))
+	name := appOf(o.controllers.top(pod))
 	if name == "" {
 		return model.AppRef{}
 	}

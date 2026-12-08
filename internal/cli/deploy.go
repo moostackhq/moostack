@@ -184,18 +184,12 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 }
 
 func toRun(app *deployfile.App, images, secrets map[string]string, domain string) model.App {
-	out := model.App{Project: app.Project, Environment: app.Environment, Name: app.Name, Manifests: app.Manifests, Chart: app.Chart, Domain: domain}
+	out := model.App{Project: app.Project, Environment: app.Environment, Name: app.Name, Domain: domain}
 	if len(app.Secrets) > 0 {
 		out.Secrets = map[string]string{}
 		for _, name := range app.Secrets {
 			out.Secrets[name] = secrets[name]
 		}
-	}
-	if app.Manifests != "" || app.Chart != "" {
-		if len(images) > 0 {
-			out.Images = images
-		}
-		return out
 	}
 	for _, c := range app.Containers {
 		run := model.Container{

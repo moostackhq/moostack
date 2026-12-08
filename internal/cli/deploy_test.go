@@ -26,16 +26,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-const webDeployment = `apiVersion: apps/v1
-kind: Deployment
-metadata: {name: web}
-spec:
-  selector: {matchLabels: {app: web}}
-  template:
-    metadata: {labels: {app: web}}
-    spec: {containers: [{name: web, image: nginx}]}
-`
-
 var update = flag.Bool("update", false, "write the golden files")
 
 func golden(t *testing.T, name, got string) {
@@ -80,21 +70,11 @@ func inAppNamed(t *testing.T, name string) {
 	t.Chdir(dir)
 }
 
-func manifestsApp(t *testing.T, manifests ...string) string {
+func webApp(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	os.MkdirAll(filepath.Join(dir, "k8s"), 0o755)
-	writeApp(t, dir, "name: web\nmanifests: k8s\n")
-	writeManifests(t, dir, manifests...)
+	writeApp(t, dir, "name: web\ncontainers: {web: {image: nginx}}\n")
 	return dir
-}
-
-func writeManifests(t *testing.T, dir string, manifests ...string) {
-	t.Helper()
-	os.RemoveAll(filepath.Join(dir, "k8s", "app.yaml"))
-	if err := os.WriteFile(filepath.Join(dir, "k8s", "app.yaml"), []byte(strings.Join(manifests, "---\n")), 0o644); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func deployingProd(t *testing.T) (*fakeCluster, string) {
@@ -121,11 +101,6 @@ func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
 			"",
 			"containers: c: cron: " + web[:24] + ": " + app + "-c-" + web[:24] + " is longer than 46 characters; shorten a name",
 		},
-		"a chart of an app that joins its project and environment to 45 characters": {
-			"project: acme\nenvironment: main\ncluster: prod\nname: " + app + web[:15] + "\nchart: chart\n",
-			"",
-			"chart: its name on the cluster, acme-main-" + app + web[:15] + ", is longer than 44 characters; shorten the project's name, the environment's or the app's",
-		},
 		"a project and an environment that join to 64 characters": {
 			"project: " + project + "\nenvironment: " + environment + "\ncluster: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
 			"",
@@ -145,7 +120,7 @@ func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
 		t.Run(why, func(t *testing.T) {
 			c, home := deployingProd(t)
 			dir := t.TempDir()
-			for name, content := range map[string]string{"deploy.yaml": tc.file, "deploy.other.yaml": "environment: manager\n", "chart/Chart.yaml": "apiVersion: v2\nname: web\nversion: 0.1.0\n"} {
+			for name, content := range map[string]string{"deploy.yaml": tc.file, "deploy.other.yaml": "environment: manager\n"} {
 				if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -171,6 +146,43 @@ func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
 				t.Errorf("a refused deploy ran on the cluster: %v, locked: %t, and printed:\n%s", c.runs[before:], c.locked, out.String())
 			}
 		})
+	}
+}
+
+func TestDeployRefusesAFileWithManifestsAChartOrNoContainersBeforeAnythingElseAndItsAppIsStillLoggedAndRemoved(t *testing.T) {
+	c, home := deployingProd(t)
+	app := webApp(t)
+	t.Chdir(app)
+	mustRun(t, c, home, "deploy")
+	const head = "project: acme\nenvironment: main\ncluster: prod\nname: web\n"
+	for file, want := range map[string]string{
+		head + "containers: {web: {image: nginx}}\nmanifests: k8s\n": filepath.Join(app, "deploy.yaml") + ": yaml: unmarshal errors:\n  line 6: field manifests not found in type deployfile.file",
+		head + "chart: chart\n": filepath.Join(app, "deploy.yaml") + ": yaml: unmarshal errors:\n  line 5: field chart not found in type deployfile.file",
+		head:                    filepath.Join(app, "deploy.yaml") + ": containers: give at least one",
+	} {
+		if err := os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte(file), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runs, calls := len(c.runs), len(c.orch.made(""))
+		var out strings.Builder
+		env := fakeEnvFor(c, home, nil)
+		env.Stdout, env.Stderr = &out, &out
+		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+		if err == nil || err.Error() != want {
+			t.Errorf("deploy of %q: %v, want %q", file, err, want)
+		}
+		if out.Len() != 0 || len(c.runs) != runs || len(c.orch.made("")) != calls || c.locked {
+			t.Errorf("the refused deploy of %q printed %q, ran %v on the cluster and made the calls %q", file, out.String(), c.runs[runs:], c.orch.made("")[calls:])
+		}
+	}
+	if err := os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte(head+"chart: chart\nmanifests: k8s\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out := mustRun(t, c, home, "logs"); !strings.Contains(out, "web-1 web: running") {
+		t.Errorf("logs from a deploy file with a chart and manifests printed:\n%s", out)
+	}
+	if out := mustRun(t, c, home, "deploy", "--remove"); !strings.Contains(out, "Removed web from prod") || c.apps["web"] != nil {
+		t.Errorf("deploy --remove from a deploy file with a chart and manifests printed:\n%s\nand left the app: %t", out, c.apps["web"] != nil)
 	}
 }
 
@@ -233,26 +245,11 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 			},
 			Secrets: map[string]string{"A": "", "B": ""},
 		},
-		"version: 1\nname: shop\nmanifests: k8s\ncontainers: {web: {build: {dockerfile: .}}}\nsecrets: [A]\n": {
-			Project: "acme", Environment: "main", Name: "shop", Manifests: "k8s", Images: map[string]string{"web": "moostack.local/acme/main/shop/web"}, Secrets: map[string]string{"A": ""},
-		},
-		"name: shop\nchart: k8s\ncontainers: {api: {build: {dockerfile: .}}, web: {build: {dockerfile: .}}}\n": {
-			Project: "acme", Environment: "main", Name: "shop", Chart: "k8s", Images: map[string]string{"api": "moostack.local/acme/main/shop/api", "web": "moostack.local/acme/main/shop/web"},
-		},
-		"name: shop\nchart: k8s\n": {Project: "acme", Environment: "main", Name: "shop", Chart: "k8s"},
 	} {
 		app := t.TempDir()
-		os.MkdirAll(filepath.Join(app, "k8s"), 0o755)
 		os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-		os.WriteFile(filepath.Join(app, "k8s", "Chart.yaml"), nil, 0o644)
 		writeApp(t, app, file)
 		t.Chdir(app)
-		if want.Manifests != "" {
-			want.Manifests = filepath.Join(app, want.Manifests)
-		}
-		if want.Chart != "" {
-			want.Chart = filepath.Join(app, want.Chart)
-		}
 		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err == nil || err.Error() != "checked" {
 			t.Fatalf("deploy: %v, want the check's refusal", err)
 		}
@@ -395,7 +392,7 @@ func TestADeployInterruptedWhileItWaitsForACertificateFailsWithoutAWarning(t *te
 
 func TestADeployWhoseLockIsLostEndsWithThatAsItsCause(t *testing.T) {
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	t.Chdir(webApp(t))
 	c.orch.onDeploy = func(ctx context.Context) error {
 		c.lock.Close()
 		select {
@@ -443,7 +440,7 @@ func TestADeployThatFailsPrintsNoResultAndWaitsForNoCertificate(t *testing.T) {
 
 func TestDeployWaitsForTheClustersServices(t *testing.T) {
 	c, home := deployingProd(t)
-	app := manifestsApp(t, webDeployment)
+	app := webApp(t)
 	t.Chdir(app)
 
 	if out := mustRun(t, c, home, "deploy"); strings.Contains(out, "Waiting for the cluster") {
@@ -472,7 +469,7 @@ func TestDeployWaitsForTheClustersServices(t *testing.T) {
 
 func TestDeployAndRemoveWaitForNoOtherOperation(t *testing.T) {
 	c, home := deployingProd(t)
-	app := manifestsApp(t, webDeployment)
+	app := webApp(t)
 	t.Chdir(app)
 	mustRun(t, c, home, "deploy")
 	deploys := len(c.orch.made("Deploy"))

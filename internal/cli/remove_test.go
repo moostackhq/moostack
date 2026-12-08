@@ -95,7 +95,7 @@ func TestDeployRemoveRemovesFromTheClusterOfTheEnvironmentNamed(t *testing.T) {
 
 func TestDeployRemoveRefusesWhatIsNoAppBeforeItRemovesAnything(t *testing.T) {
 	c, home := deployingProd(t)
-	web := manifestsApp(t, webDeployment)
+	web := webApp(t)
 	t.Chdir(web)
 	mustRun(t, c, home, "deploy")
 	other := t.TempDir()
@@ -146,7 +146,7 @@ func TestDeployRemoveRefusesWhatIsNoAppBeforeItRemovesAnything(t *testing.T) {
 
 func TestRemovingAnAppThatIsntThereAsksTheRegistryNothing(t *testing.T) {
 	c, home := deployingProd(t)
-	web := manifestsApp(t, webDeployment)
+	web := webApp(t)
 	t.Chdir(web)
 	mustRun(t, c, home, "deploy")
 	var requests atomic.Int32
@@ -172,7 +172,7 @@ func TestRemovingAnAppThatIsntThereAsksTheRegistryNothing(t *testing.T) {
 
 func TestARemovalWhoseLockIsLostWhileItLooksForTheAppRemovesNothing(t *testing.T) {
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	t.Chdir(webApp(t))
 	mustRun(t, c, home, "deploy")
 	c.orch.onApps = func() {
 		c.lock.Close()
@@ -189,7 +189,7 @@ func TestARemovalWhoseLockIsLostWhileItLooksForTheAppRemovesNothing(t *testing.T
 
 func TestARemoveThatCantReachTheRegistryRemovesNothing(t *testing.T) {
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	t.Chdir(webApp(t))
 	mustRun(t, c, home, "deploy")
 	registry := c.registry
 	c.registry = ""
@@ -208,7 +208,7 @@ func TestARemoveThatCantReachTheRegistryRemovesNothing(t *testing.T) {
 
 func TestARemovalThatFailsOnTheClusterSaysWhyAndRunAgainFinishes(t *testing.T) {
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	t.Chdir(webApp(t))
 	mustRun(t, c, home, "deploy")
 	c.orch.Fail("Remove", errors.New("removing web: it is still there"))
 	stdout, stderr, err := removing(t, c, home, "prod")
@@ -237,7 +237,7 @@ func TestARemovalThatFailsOnTheClusterSaysWhyAndRunAgainFinishes(t *testing.T) {
 
 func TestARemovalWhoseLockIsLostEndsWithThatAsItsCause(t *testing.T) {
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	t.Chdir(webApp(t))
 	mustRun(t, c, home, "deploy")
 	c.orch.onRemove = func() {
 		c.lock.Close()
@@ -254,7 +254,7 @@ func TestARemovalWhoseLockIsLostEndsWithThatAsItsCause(t *testing.T) {
 
 func TestARemovalInterruptedEndsWithItsCause(t *testing.T) {
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	t.Chdir(webApp(t))
 	mustRun(t, c, home, "deploy")
 	ctx, interrupt := context.WithCancelCause(t.Context())
 	c.orch.onRemove = func() { interrupt(errors.New("interrupted")) }
@@ -272,7 +272,7 @@ func TestARemovalCutWhileTheRegistryIsAskedEndsWithItsCauseAndRemovesNothing(t *
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, home := deployingProd(t)
-			t.Chdir(manifestsApp(t, webDeployment))
+			t.Chdir(webApp(t))
 			mustRun(t, c, home, "deploy")
 			ctx, interrupt := context.WithCancelCause(t.Context())
 			defer interrupt(nil)

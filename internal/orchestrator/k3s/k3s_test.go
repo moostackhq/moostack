@@ -29,7 +29,6 @@ import (
 
 	"github.com/moostackhq/moostack/internal/console"
 	"github.com/moostackhq/moostack/internal/model"
-	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 )
 
@@ -392,12 +391,6 @@ func TestARunningContainerThePodDoesntAskForIsListedWithoutAnImage(t *testing.T)
 	}
 	if got := runningOf(t, id); !slices.Equal(got, want) {
 		t.Errorf("Running:\n got %+v\nwant %+v", got, want)
-	}
-}
-
-func TestTheBackendTakesAnAppsOwnManifestsOrChart(t *testing.T) {
-	if got := backend(t).Can(); got != (orchestrator.Capabilities{KubernetesObjects: true}) {
-		t.Errorf("Can: %+v, want an app's own manifests or chart", got)
 	}
 }
 

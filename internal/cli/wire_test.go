@@ -152,11 +152,8 @@ func TestWithoutAControlPlaneTheOrchestratorHasNoHost(t *testing.T) {
 	}
 }
 
-func TestTheOrchestratorOfAnEnvThatBuildsNoneRunsAnAppsOwnManifestsAndReachesNoClusterWithoutAControlPlane(t *testing.T) {
+func TestTheOrchestratorOfAnEnvThatBuildsNoneChecksAnAppAndReachesNoClusterWithoutAControlPlane(t *testing.T) {
 	o := orchestratorThrough(Env{}, nil)
-	if !o.Can().KubernetesObjects {
-		t.Error("the orchestrator takes no app with its own manifests or chart")
-	}
 	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
 	if err := o.Check(app); err != nil {
 		t.Errorf("Check: %v", err)

@@ -33,8 +33,6 @@ type App struct {
 	Name        string
 	Cluster     string
 	Containers  []Container
-	Manifests   string
-	Chart       string
 	Secrets     []string
 	Dir         string
 }
@@ -125,10 +123,8 @@ type file struct {
 		Rolling   *bool `yaml:"rolling"`
 		StopDelay *int  `yaml:"stop_delay"`
 	} `yaml:"containers"`
-	Manifests string    `yaml:"manifests"`
-	Chart     string    `yaml:"chart"`
-	Build     yaml.Node `yaml:"build"`
-	Secrets   []string  `yaml:"secrets"`
+	Build   yaml.Node `yaml:"build"`
+	Secrets []string  `yaml:"secrets"`
 }
 
 var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -460,11 +456,7 @@ func parse(dir string, f *file) (*App, error) {
 	switch {
 	case !f.Build.IsZero():
 		return nil, errors.New("build: each container gives its own")
-	case f.Manifests != "" && f.Chart != "":
-		return nil, errors.New("give one of manifests and chart")
-	case f.Containers == nil && f.Manifests == "" && f.Chart == "":
-		return nil, errors.New("give containers, manifests or a chart")
-	case f.Containers != nil && len(f.Containers) == 0:
+	case len(f.Containers) == 0:
 		return nil, errors.New("containers: give at least one")
 	}
 	for _, s := range f.Secrets {
@@ -476,45 +468,11 @@ func parse(dir string, f *file) (*App, error) {
 		}
 		app.Secrets = append(app.Secrets, s)
 	}
-	onlyBuilt := f.Manifests != "" || f.Chart != ""
 	hosts := map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(f.Containers)) {
 		c := f.Containers[name]
 		if err := CheckName(name); err != nil {
 			return nil, fmt.Errorf("containers: %w", err)
-		}
-		if onlyBuilt {
-			if c == nil || c.Build == nil {
-				return nil, fmt.Errorf("containers: %s: give its build", name)
-			}
-			for _, field := range []struct {
-				name  string
-				given bool
-			}{
-				{"image", c.Image != ""},
-				{"command", c.Command != nil},
-				{"port", c.Port != nil},
-				{"host", c.Host != ""},
-				{"default_host", c.DefaultHost != nil},
-				{"replicas", c.Replicas != nil},
-				{"env", c.Env != nil},
-				{"volumes", c.Volumes != nil},
-				{"pre_start", c.PreStart != nil},
-				{"cron", c.Cron != nil},
-				{"healthcheck", c.Healthcheck != nil},
-				{"rolling", c.Rolling != nil},
-				{"stop_delay", c.StopDelay != nil},
-			} {
-				if field.given {
-					return nil, fmt.Errorf("containers: %s: %s: a container beside manifests or a chart is only built", name, field.name)
-				}
-			}
-			b, err := readBuild(dir, c.Build)
-			if err != nil {
-				return nil, fmt.Errorf("containers: %s: build: %w", name, err)
-			}
-			app.Containers = append(app.Containers, Container{Name: name, Build: b})
-			continue
 		}
 		if c == nil || (c.Build == nil) == (c.Image == "") {
 			return nil, fmt.Errorf("containers: %s: give one of build and image", name)
@@ -634,23 +592,6 @@ func parse(dir string, f *file) (*App, error) {
 			out.StopDelay = *c.StopDelay
 		}
 		app.Containers = append(app.Containers, out)
-	}
-	switch {
-	case f.Manifests != "":
-		d, err := directory(dir, f.Manifests)
-		if err != nil {
-			return nil, fmt.Errorf("manifests: %w", err)
-		}
-		app.Manifests = d
-	case f.Chart != "":
-		d, err := directory(dir, f.Chart)
-		if err != nil {
-			return nil, fmt.Errorf("chart: %w", err)
-		}
-		if _, err := os.Stat(filepath.Join(d, "Chart.yaml")); err != nil {
-			return nil, fmt.Errorf("chart: %s has no Chart.yaml", d)
-		}
-		app.Chart = d
 	}
 	return app, nil
 }

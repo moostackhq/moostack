@@ -39,8 +39,6 @@ type Orchestrator interface {
 	ConsoleToken(ctx context.Context) (string, error)
 	ServeConsoleAt(ctx context.Context, host string) error
 	ServeDefaultHostsUnder(ctx context.Context, domain string) error
-
-	Can() Capabilities
 }
 
 var ErrNoApp = errors.New("no such app")
@@ -164,10 +162,6 @@ func Taken(object, owner, app string) error {
 	return fmt.Errorf("%s is %s's; name %s's otherwise", object, owner, app)
 }
 
-func ChartTaken(name string, app model.AppRef) error {
-	return fmt.Errorf("the cluster has a chart %s that isn't the one of %s; name the project, the environment or the app otherwise", name, app)
-}
-
 func EnvironmentTaken(project, environment string, app model.AppRef) error {
 	return fmt.Errorf("the cluster has %s's environment %s, named as %s's environment %s is; name the project or the environment otherwise", project, environment, app.Project, app.Environment)
 }
@@ -234,8 +228,4 @@ type Host interface {
 	RunStoppable(ctx context.Context, cmd string) (string, error)
 	Upload(ctx context.Context, file string, r io.Reader, mode fs.FileMode) error
 	DialTCP(ctx context.Context, addr string) (net.Conn, error)
-}
-
-type Capabilities struct {
-	KubernetesObjects bool
 }

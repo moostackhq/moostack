@@ -11,9 +11,9 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-func Objects(app model.App) (cluster, own string, err error) {
+func Objects(app model.App) (namespace, own string, err error) {
 	o, err := objectsOf(app)
-	return o.cluster, o.own, err
+	return o.namespace, o.own, err
 }
 
 func RollingOut(workload any) (string, error) {

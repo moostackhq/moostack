@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -375,47 +374,15 @@ func TestADeployOfAReplacedContainerTellsTheReplicasOfBeforeThatStillStop(t *tes
 	runs(t, r, done, name, 1)
 }
 
-func TestADeployOfAChartTellsItAsInstallingAndThenAsInstalled(t *testing.T) {
-	t.Parallel()
-	name := unique("charted")
-	b := deployer(t)
-	app := chartOf(t, name, "one")
-	r, done := watched(t, b, app, time.Minute)
-	r.next(t, "chart: installing")
-	helm(t, name, corev1.PodSucceeded)
-	r.next(t, "chart: installed (done)")
-	if err := returned(t, done); err != nil {
-		t.Fatalf("Deploy: %v", err)
-	}
-	if got, want := r.all(), []string{"chart: installing", "chart: installed (done)"}; !slices.Equal(got, want) {
-		t.Errorf("the deploy told %q, want %q", got, want)
-	}
-
-	r, done = watched(t, b, app, time.Minute)
-	if err := returned(t, done); err != nil {
-		t.Fatalf("Deploy of the unchanged chart: %v", err)
-	}
-	if got, want := r.all(), []string{"chart: installed (done)"}; !slices.Equal(got, want) {
-		t.Errorf("the deploy of the unchanged chart told %q, want %q", got, want)
-	}
-
-	slow := unique("uncharted")
-	r, done = watched(t, b, chartOf(t, slow, "one"), 4*time.Second)
-	if err := returned(t, done); err == nil {
-		t.Fatal("a deploy whose chart is never installed succeeded")
-	}
-	if got, want := r.all(), []string{"chart: installing", "chart: installing (failed)"}; !slices.Equal(got, want) {
-		t.Errorf("the deploy whose chart is never installed told %q, want %q", got, want)
-	}
-}
-
 func TestADeployTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAsFailedWhenItFails(t *testing.T) {
 	t.Parallel()
 	name := unique("own")
 	b := deployer(t)
-	app := manifestsOf(t, name, deployment, statefulSet, daemonSet)
+	createEnvironment(t, name)
+	own(t, name, deployment, statefulSet, daemonSet)
+	app := web(name, 1)
 	r, done := watched(t, b, app, 6*time.Second)
-	waiting := []string{"deployment/web: 0 of 2 running: starting", "statefulset/db: 0 of 2 running: starting", "daemonset/agent: 0 of 1 running: starting"}
+	waiting := []string{"web: 0 of 1 running: starting", "deployment/web: 0 of 2 running: starting", "statefulset/db: 0 of 2 running: starting", "daemonset/agent: 0 of 1 running: starting"}
 	r.next(t, waiting...)
 	if err := returned(t, done); err == nil {
 		t.Fatal("a deploy whose pods never run succeeded")
@@ -424,13 +391,13 @@ func TestADeployTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAsFailedWhenItFails(
 	for _, line := range waiting {
 		failed = append(failed, line+" (failed)")
 	}
-	if got := r.all(); !slices.Equal(got[len(got)-3:], failed) {
-		t.Errorf("the deploy that failed told %q last, want %q", got[len(got)-3:], failed)
+	if got := r.all(); !slices.Equal(got[len(got)-4:], failed) {
+		t.Errorf("the deploy that failed told %q last, want %q", got[len(got)-4:], failed)
 	}
 
 	r, done = watched(t, b, app, time.Minute)
 	kubelet(t, name)
-	r.next(t, "deployment/web: 2 of 2 running (done)", "statefulset/db: 2 of 2 running (done)", "daemonset/agent: 1 of 1 running (done)")
+	r.next(t, "web: 1 of 1 running (done)", "deployment/web: 2 of 2 running (done)", "statefulset/db: 2 of 2 running (done)", "daemonset/agent: 1 of 1 running (done)")
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
@@ -442,14 +409,16 @@ func TestADeployTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAsFailedWhenItFails(
 func TestADeployTellsAnObjectThatIsGoneWhileItIsWaitedForAsDone(t *testing.T) {
 	t.Parallel()
 	name := unique("gone")
-	r, done := watched(t, deployer(t), manifestsOf(t, name, deployment, statefulSet), time.Minute)
-	r.next(t, "deployment/web: 0 of 2 running: starting", "statefulset/db: 0 of 2 running: starting")
+	createEnvironment(t, name)
+	own(t, name, statefulSet)
+	r, done := watched(t, deployer(t), web(name, 2), time.Minute)
+	r.next(t, "web: 0 of 2 running: starting", "statefulset/db: 0 of 2 running: starting")
 	if err := admin.AppsV1().StatefulSets(name).Delete(context.Background(), "db", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	r.next(t, "statefulset/db: removed (done)")
 	kubelet(t, name)
-	r.next(t, "deployment/web: 2 of 2 running (done)")
+	r.next(t, "web: 2 of 2 running (done)")
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
@@ -1110,16 +1079,21 @@ func TestARemovalTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAPodOfItsOwnByItsNa
 	t.Parallel()
 	name := unique("ownstopping")
 	b := deployer(t)
-	deploy(t, b, manifestsOf(t, name, deployment, statefulSet, daemonSet, "apiVersion: v1\nkind: Pod\nmetadata: {name: once}\nspec: {containers: [{name: once, image: example.test/once}]}"))
+	createEnvironment(t, name)
+	made := ownIn(t, name, name, deployment, statefulSet, daemonSet, "apiVersion: v1\nkind: Pod\nmetadata: {name: once}\nspec: {containers: [{name: once, image: example.test/once}]}")
+	deploy(t, b, web(name, 1))
+	for _, o := range made {
+		addToRecord(t, name, name, o.GroupVersionKind().GroupKind().String()+"/"+o.GetName())
+	}
 	release := lingering(t, name)
 	r, done := removing(t, b, name, time.Minute)
-	r.next(t, "deployment/web: 2 replicas stopping", "statefulset/db: 2 replicas stopping", "daemonset/agent: 1 replica stopping", "pod/once: 1 replica stopping")
+	r.next(t, "web: 1 replica stopping", "deployment/web: 2 replicas stopping", "statefulset/db: 2 replicas stopping", "daemonset/agent: 1 replica stopping", "pod/once: 1 replica stopping")
 	release("")
-	r.next(t, "deployment/web: removed (done)", "statefulset/db: removed (done)", "daemonset/agent: removed (done)", "pod/once: removed (done)")
+	r.next(t, "web: removed (done)", "deployment/web: removed (done)", "statefulset/db: removed (done)", "daemonset/agent: removed (done)", "pod/once: removed (done)")
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	endsRemoved(t, r, "deployment/web", "statefulset/db", "daemonset/agent", "pod/once")
+	endsRemoved(t, r, "web", "deployment/web", "statefulset/db", "daemonset/agent", "pod/once")
 }
 
 func TestARemovalInterruptedTellsEachItemStillStoppingAsFailedAndRunAgainTellsThemUntilTheyAreRemoved(t *testing.T) {
@@ -1246,168 +1220,9 @@ func TestARemovalThatIsntDoneInTimeTellsEachItemStillStoppingAsFailed(t *testing
 	}
 }
 
-func charted(t *testing.T, b *k3s.Backend, name string) {
-	t.Helper()
-	cleared(t, name)
-	stop := helm(t, name, corev1.PodSucceeded)
-	if err := b.Deploy(within(t, 2*time.Minute), chartOf(t, name, "one"), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Deploy: %v", err)
-	}
-	stop()
-}
-
-func chartedWithDeployment(t *testing.T, b *k3s.Backend, name string) (release func(selector string)) {
-	t.Helper()
-	charted(t, b, name)
-	two := int32(2)
-	workload := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "web", Annotations: map[string]string{"meta.helm.sh/release-name": chartNamed(name), "meta.helm.sh/release-namespace": name}},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: &two,
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/web"}}},
-			},
-		},
-	}
-	if _, err := admin.AppsV1().Deployments(name).Create(context.Background(), workload, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		pods, err := admin.CoreV1().Pods(name).List(context.Background(), metav1.ListOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(pods.Items) == 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("after 30 seconds the Deployment has %d pods, want 2", len(pods.Items))
-		}
-	}
-	return lingering(t, name)
-}
-
-func uninstalled(t *testing.T, name string) {
-	t.Helper()
-	if err := admin.AppsV1().Deployments(name).Delete(context.Background(), "web", metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func cutAtDeletion(t *testing.T, name string) *k3s.Backend {
-	t.Helper()
-	config := rest.CopyConfig(adminConfig)
-	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/"+name+"/configmaps/"+k3s.RecordOf(name) {
-				return nil, errors.New("the connection is lost")
-			}
-			return rt.RoundTrip(r)
-		})
-	})
-	b, err := k3s.New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-func TestARemovalOfAChartTellsItAsUninstallingAndThenAsUninstalledOrAsFailedIfItIsNeverUninstalled(t *testing.T) {
-	t.Parallel()
-	name := unique("uncharted")
-	b := deployer(t)
-	charted(t, b, name)
-	r, done := removing(t, b, name, time.Minute)
-	r.next(t, "chart: uninstalling")
-	blocked(t, done, 2*time.Second, "with the chart's uninstall not ended")
-	helm(t, name, corev1.PodSucceeded)
-	r.next(t, "chart: uninstalled (done)")
-	if err := returned(t, done); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)"}; !slices.Equal(got, want) {
-		t.Errorf("the removal told %q, want %q", got, want)
-	}
-
-	slow := unique("keptchart")
-	charted(t, b, slow)
-	r, done = removing(t, b, slow, 4*time.Second)
-	if err := returned(t, done); err == nil {
-		t.Fatal("a removal whose chart is never uninstalled succeeded")
-	}
-	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalling (failed)"}; !slices.Equal(got, want) {
-		t.Errorf("the removal whose chart is never uninstalled told %q, want %q", got, want)
-	}
-}
-
-func TestARemovalOfAChartTellsTheChartAloneWhileItIsUninstalledAndThenTheReplicasLeft(t *testing.T) {
-	t.Parallel()
-	name := unique("chartbeside")
-	b := deployer(t)
-	release := chartedWithDeployment(t, b, name)
-	r, done := removing(t, b, name, time.Minute)
-	r.next(t, "chart: uninstalling")
-	blocked(t, done, 3*time.Second, "with the chart's uninstall not ended")
-	if got, want := r.all(), []string{"chart: uninstalling"}; !slices.Equal(got, want) {
-		t.Errorf("with its chart not uninstalled the removal told %q, want %q", got, want)
-	}
-	helm(t, name, corev1.PodSucceeded)
-	uninstalled(t, name)
-	r.next(t, "chart: uninstalled (done)", "deployment/web: 2 replicas stopping")
-	blocked(t, done, 2*time.Second, "with the replicas still stopping")
-	release("")
-	r.next(t, "deployment/web: removed (done)")
-	if err := returned(t, done); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)", "deployment/web: 2 replicas stopping", "deployment/web: removed (done)"}; !slices.Equal(got, want) {
-		t.Errorf("the removal told %q, want %q", got, want)
-	}
-}
-
-func TestARemovalThatFailsOnceItsChartIsUninstalledFailsWhatStillStopsAndNotTheChart(t *testing.T) {
-	t.Parallel()
-	name := unique("chartstuck")
-	b := deployer(t)
-	charted(t, b, name)
-	helm(t, name, corev1.PodSucceeded)
-	r, done := removing(t, cutAtDeletion(t, name), name, time.Minute)
-	if err := returned(t, done); err == nil || len(charts(t, name)) != 0 {
-		t.Fatalf("the removal whose deletion of the record fails returned %v, with the HelmCharts %q left; want it to fail once the chart is gone", err, charts(t, name))
-	}
-	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)"}; !slices.Equal(got, want) {
-		t.Errorf("the removal that failed once its chart was uninstalled told %q, want %q", got, want)
-	}
-
-	stuck := unique("chartcut")
-	chartedWithDeployment(t, b, stuck)
-	helm(t, stuck, corev1.PodSucceeded)
-	r, done = removing(t, b, stuck, 20*time.Second)
-	r.next(t, "chart: uninstalling", "chart: uninstalled (done)")
-	uninstalled(t, stuck)
-	r.next(t, "deployment/web: 2 replicas stopping")
-	if err := returned(t, done); err == nil {
-		t.Fatal("a removal whose replicas never stop succeeded")
-	}
-	if got, want := r.all(), []string{"chart: uninstalling", "chart: uninstalled (done)", "deployment/web: 2 replicas stopping", "deployment/web: 2 replicas stopping (failed)"}; !slices.Equal(got, want) {
-		t.Errorf("the removal whose replicas never stop told %q, want %q", got, want)
-	}
-}
-
 func TestADeployAndARemovalNameADeploymentOfTheAppsOwnWhosePodsCarryTheContainersLabelsAlike(t *testing.T) {
 	t.Parallel()
 	name := unique("labelled")
-	labelled := `apiVersion: apps/v1
-kind: Deployment
-metadata: {name: ` + name + `-web}
-spec:
-  replicas: 2
-  selector: {matchLabels: {app: web}}
-  template:
-    metadata: {labels: {app: web, moostack.dev/app: ` + name + `, moostack.dev/container: web}}
-    spec: {containers: [{name: web, image: example.test/web}]}`
 	const unlabelled = `apiVersion: apps/v1
 kind: Deployment
 metadata: {name: web}
@@ -1425,11 +1240,16 @@ spec:
     metadata: {labels: {app: web-admin, moostack.dev/app: ` + name + `, moostack.dev/container: web}}
     spec: {containers: [{name: web, image: example.test/web}]}`
 	b := deployer(t)
-	w, deployed := watched(t, b, manifestsOf(t, name, labelled, unlabelled, other), time.Minute)
+	createEnvironment(t, name)
+	made := ownIn(t, name, name, unlabelled, other)
+	w, deployed := watched(t, b, web(name, 2), time.Minute)
 	w.next(t, "web: 0 of 2 running: starting", "deployment/web: 0 of 1 running: starting", "deployment/web-admin: 0 of 1 running: starting")
 	kubelet(t, name)
 	if err := returned(t, deployed); err != nil {
 		t.Fatalf("Deploy: %v", err)
+	}
+	for _, o := range made {
+		addToRecord(t, name, name, o.GroupVersionKind().GroupKind().String()+"/"+o.GetName())
 	}
 	release := lingering(t, name)
 	r, done := removing(t, b, name, time.Minute)

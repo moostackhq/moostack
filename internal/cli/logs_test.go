@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 func logsOn(ctx context.Context, c *fakeCluster, home string, args ...string) (stdout, stderr string, err error) {
@@ -24,7 +25,7 @@ func logsOn(ctx context.Context, c *fakeCluster, home string, args ...string) (s
 func logging(t *testing.T) (*fakeCluster, string) {
 	t.Helper()
 	c, home := deployingProd(t)
-	t.Chdir(manifestsApp(t, webDeployment))
+	t.Chdir(webApp(t))
 	mustRun(t, c, home, "deploy")
 	c.orch.Logged = map[model.AppRef]string{{Project: "acme", Environment: "main", Name: "web"}: "[pod/web-1/web] a log line\n[pod/web-2/web] another\n"}
 	return c, home
@@ -127,7 +128,7 @@ func TestLogsRefusals(t *testing.T) {
 	t.Chdir(web)
 	golden(t, "logs-refusals.golden", transcript.String())
 
-	delete(c.orch.Logged, model.AppRef{Project: "acme", Environment: "main", Name: "web"})
+	c.orch.Fail("Logs", orchestrator.ErrNoReplicas)
 	for _, args := range [][]string{nil, {"-f", "prod"}} {
 		if stdout, stderr, err := logsOn(t.Context(), c, home, args...); err == nil || err.Error() != "web has no pods" || stdout != "" || stderr != "" {
 			t.Errorf("logs %q of an app without replicas: %v, printed %q and %q", args, err, stdout, stderr)

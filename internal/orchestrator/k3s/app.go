@@ -1,63 +1,44 @@
 package k3s
 
 import (
-	"archive/tar"
-	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"maps"
-	"os"
-	stdpath "path"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 
 	"gopkg.in/yaml.v3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/validation/path"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/client-go/dynamic"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-var imageVar = regexp.MustCompile(`\$\{image:([^}]*)\}`)
-
 const (
-	claimKind                  = "PersistentVolumeClaim"
-	projectLabel               = "moostack.dev/project"
-	environmentLabel           = "moostack.dev/environment"
-	appLabel                   = "moostack.dev/app"
-	releaseAnnotation          = "meta.helm.sh/release-name"
-	releaseNamespaceAnnotation = "meta.helm.sh/release-namespace"
-	containerLabel             = "moostack.dev/container"
-	secretsAnnotation          = "moostack.dev/secrets"
-	preStart                   = "pre-start"
-	cronLabel                  = "moostack.dev/cron"
-	volumeRequest              = "1Gi"
-	gracePeriod                = 30
-	chartNamespace             = "kube-system"
-	defaultHostLabel           = "moostack.dev/default-host"
-	solverLabel                = "acme.cert-manager.io/http01-solver"
+	claimKind         = "PersistentVolumeClaim"
+	projectLabel      = "moostack.dev/project"
+	environmentLabel  = "moostack.dev/environment"
+	appLabel          = "moostack.dev/app"
+	containerLabel    = "moostack.dev/container"
+	secretsAnnotation = "moostack.dev/secrets"
+	preStart          = "pre-start"
+	cronLabel         = "moostack.dev/cron"
+	volumeRequest     = "1Gi"
+	gracePeriod       = 30
+	defaultHostLabel  = "moostack.dev/default-host"
+	solverLabel       = "acme.cert-manager.io/http01-solver"
 )
 
 const (
@@ -67,7 +48,6 @@ const (
 	timeSuffix = len("-") + 10
 	maxObject  = maxName - hashSuffix - podSuffix
 	maxCronJob = maxName - timeSuffix - podSuffix
-	maxChart   = maxName - len("helm-install-") - podSuffix
 )
 
 var ownNamespaces = []string{"default", "cert-manager"}
@@ -105,40 +85,9 @@ func cronJobOf(app, container, cron string) string {
 	return objectOf(app, container) + "-" + cron
 }
 
-func chartName(app model.AppRef) string {
-	return namespaceOf(app.Project, app.Environment) + "-" + app.Name
-}
+func appOf(o metav1.Object) string { return o.GetLabels()[appLabel] }
 
-func chartJob(app model.AppRef) string { return "helm-install-" + chartName(app) }
-
-func chartLabels(app model.AppRef) map[string]string {
-	l := namespaceLabels(app.Project, app.Environment)
-	l[appLabel] = app.Name
-	return l
-}
-
-func chartSelector(app model.AppRef) string {
-	return labels.SelectorFromSet(chartLabels(app)).String()
-}
-
-func appOf(namespace string, o metav1.Object) string {
-	if name := o.GetLabels()[appLabel]; name != "" {
-		return name
-	}
-	return releaseApp(namespace, o)
-}
-
-func releaseApp(namespace string, o metav1.Object) string {
-	name, charted := strings.CutPrefix(o.GetAnnotations()[releaseAnnotation], namespace+"-")
-	if !charted || o.GetAnnotations()[releaseNamespaceAnnotation] != namespace {
-		return ""
-	}
-	return name
-}
-
-func ownedBy(app model.AppRef, o metav1.Object) bool {
-	return appOf(namespaceOf(app.Project, app.Environment), o) == app.Name
-}
+func ownedBy(app model.AppRef, o metav1.Object) bool { return appOf(o) == app.Name }
 
 const maxLineage = 8
 
@@ -156,22 +105,17 @@ func (a *api) lineage(ctx context.Context, namespace string) *lineage {
 }
 
 type origin struct {
-	app, release string
-	reads        int
+	app   string
+	reads int
 }
 
-func (l *lineage) of(o metav1.Object) (app, release string) {
+func (l *lineage) of(o metav1.Object) string {
 	var passed []types.UID
-	clusterWide, ended, reads := false, false, 0
+	app := ""
+	ended, reads := false, 0
 	for read := 0; !ended; read++ {
 		reads = read
-		if app = appOf(l.namespace, o); clusterWide {
-			app = releaseApp(l.namespace, o)
-		}
-		if release = o.GetAnnotations()[releaseAnnotation]; app != "" || release != "" {
-			if app != "" {
-				release = ""
-			}
+		if app = appOf(o); app != "" {
 			ended = true
 			break
 		}
@@ -185,7 +129,7 @@ func (l *lineage) of(o metav1.Object) (app, release string) {
 		}
 		if known, ok := l.known[owner.UID]; ok {
 			reads = read + 1 + known.reads
-			app, release, ended = known.app, known.release, reads <= maxLineage
+			app, ended = known.app, reads <= maxLineage
 			break
 		}
 		version, _ := schema.ParseGroupVersion(owner.APIVersion)
@@ -196,37 +140,35 @@ func (l *lineage) of(o metav1.Object) (app, release string) {
 		}
 		if err != nil {
 			l.err = cmp.Or(l.err, err)
-			return "", ""
+			return ""
 		}
-		clusterWide = mapping.Scope.Name() != meta.RESTScopeNameNamespace
-		var above dynamic.ResourceInterface = l.a.dynamic.Resource(mapping.Resource)
-		if !clusterWide {
-			above = l.a.dynamic.Resource(mapping.Resource).Namespace(l.namespace)
+		if mapping.Scope.Name() != meta.RESTScopeNameNamespace {
+			ended = true
+			break
 		}
-		live, err := above.Get(l.ctx, owner.Name, metav1.GetOptions{})
+		live, err := l.a.dynamic.Resource(mapping.Resource).Namespace(l.namespace).Get(l.ctx, owner.Name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) || err == nil && live.GetUID() != owner.UID {
 			ended = true
 			break
 		}
 		if err != nil {
 			l.err = cmp.Or(l.err, fmt.Errorf("reading %s/%s: %w", strings.ToLower(owner.Kind), owner.Name, err))
-			return "", ""
+			return ""
 		}
 		passed = append(passed, owner.UID)
 		o = live
 	}
 	if !ended {
-		return "", ""
+		return ""
 	}
 	for n, uid := range passed {
-		l.known[uid] = origin{app, release, reads - n - 1}
+		l.known[uid] = origin{app, reads - n - 1}
 	}
-	return app, release
+	return app
 }
 
 func (l *lineage) is(app model.AppRef, o metav1.Object) bool {
-	name, _ := l.of(o)
-	return name == app.Name
+	return l.of(o) == app.Name
 }
 
 type environment struct {
@@ -376,9 +318,6 @@ func checkNames(app model.App) error {
 	if err := orchestrator.CheckDefaultHosts(app); err != nil {
 		return err
 	}
-	if name := chartName(app.Ref()); app.Chart != "" && len(name) > maxChart {
-		return fmt.Errorf("chart: its name on the cluster, %s, is longer than %d characters; shorten the project's name, the environment's or the app's", name, maxChart)
-	}
 	var claims, cronJobs []string
 	for i, c := range app.Containers {
 		for _, v := range c.Volumes {
@@ -426,15 +365,18 @@ func checkNames(app model.App) error {
 }
 
 type objects struct {
-	cluster, own string
+	namespace, own string
 }
 
 func objectsOf(app model.App) (objects, error) {
 	if err := checkNames(app); err != nil {
 		return objects{}, err
 	}
-	var cluster, own strings.Builder
-	writeDoc(&cluster, map[string]any{
+	if len(app.Containers) == 0 {
+		return objects{}, errors.New("the app has no containers")
+	}
+	var space, own strings.Builder
+	writeDoc(&space, map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
 		"metadata":   map[string]any{"name": namespace(app), "labels": namespaceLabels(app.Project, app.Environment)},
@@ -442,32 +384,12 @@ func objectsOf(app model.App) (objects, error) {
 	if len(app.Secrets) > 0 {
 		writeDoc(&own, secret(app))
 	}
-	switch {
-	case len(app.Containers) > 0:
-		for _, c := range app.Containers {
-			for _, d := range containerObjects(app, c) {
-				writeDoc(&own, d)
-			}
+	for _, c := range app.Containers {
+		for _, d := range containerObjects(app, c) {
+			writeDoc(&own, d)
 		}
-	case app.Manifests != "":
-		m, err := readManifests(app)
-		if err != nil {
-			return objects{}, err
-		}
-		if err := checkApplied(app, m); err != nil {
-			return objects{}, fmt.Errorf("%s: %w", app.Manifests, err)
-		}
-		own.WriteString(m)
-	case app.Chart != "":
-		c, err := chart(app)
-		if err != nil {
-			return objects{}, err
-		}
-		writeDoc(&cluster, c)
-	default:
-		return objects{}, errors.New("the app has no containers, manifests or chart")
 	}
-	return objects{cluster: cluster.String(), own: own.String()}, nil
+	return objects{namespace: space.String(), own: own.String()}, nil
 }
 
 func writeDoc(b *strings.Builder, v any) {
@@ -710,283 +632,4 @@ func readiness(c model.Container) map[string]any {
 		return map[string]any{"tcpSocket": map[string]any{"port": c.Port}}
 	}
 	return nil
-}
-
-func readManifests(app model.App) (string, error) {
-	dir := app.Manifests
-	var paths []string
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		switch filepath.Ext(p) {
-		case ".yaml", ".yml", ".json":
-			if !d.IsDir() {
-				paths = append(paths, p)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	if len(paths) == 0 {
-		return "", fmt.Errorf("%s has no manifests, files ending in .yaml, .yml or .json", dir)
-	}
-	slices.Sort(paths)
-	var b strings.Builder
-	for _, p := range paths {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return "", err
-		}
-		text := string(data)
-		for _, m := range imageVar.FindAllStringSubmatch(text, -1) {
-			if app.Images[m[1]] == "" {
-				return "", fmt.Errorf("%s names %s, but the app builds no %s", p, m[0], m[1])
-			}
-		}
-		text = imageVar.ReplaceAllStringFunc(text, func(v string) string {
-			return app.Images[imageVar.FindStringSubmatch(v)[1]]
-		})
-		dec := yaml.NewDecoder(strings.NewReader(text))
-		for {
-			var doc yaml.Node
-			err := dec.Decode(&doc)
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return "", fmt.Errorf("%s: %w", p, err)
-			}
-			if len(doc.Content) == 0 || doc.Content[0].Kind == yaml.ScalarNode && doc.Content[0].Tag == "!!null" {
-				continue
-			}
-			if err := label(&doc, app); err != nil {
-				return "", fmt.Errorf("%s: %w", p, err)
-			}
-			writeDoc(&b, &doc)
-		}
-	}
-	if b.Len() == 0 {
-		return "", fmt.Errorf("%s has no objects", dir)
-	}
-	return b.String(), nil
-}
-
-func checkApplied(app model.App, manifests string) error {
-	objs, err := parse(manifests)
-	if err != nil {
-		return err
-	}
-	for _, o := range objs {
-		kind, name := o.GetKind(), o.GetName()
-		_, _, err := unstructured.NestedStringMap(o.Object, "metadata", "labels")
-		switch {
-		case kind == "" || o.GetAPIVersion() == "":
-			return errors.New("an object has no kind or no apiVersion")
-		case !unicode.IsUpper(rune(kind[0])) || strings.HasSuffix(kind, "List"):
-			return fmt.Errorf("an object's kind is %s, which is no kind of one object", kind)
-		case err != nil:
-			return fmt.Errorf("%s has a label that isn't a string; quote its value", kindAndName(o))
-		case name == "":
-			return errors.New("an object has no name")
-		case strings.ContainsAny(name, "\n\r") || len(path.IsValidPathSegmentName(name)) > 0:
-			return fmt.Errorf("an object's name is %q, which no object can have", name)
-		case kind == "ConfigMap" && name == recordOf(app.Name):
-			return fmt.Errorf("the ConfigMap %s is the record of the app's objects; name it otherwise", name)
-		case kind == "Secret" && name == secretOf(app.Name) && len(app.Secrets) > 0:
-			return fmt.Errorf("the Secret %s is the one of the app's secrets; name it otherwise", name)
-		}
-	}
-	return nil
-}
-
-func label(doc *yaml.Node, app model.App) error {
-	obj := doc.Content[0]
-	if obj.Kind != yaml.MappingNode {
-		return fmt.Errorf("an object isn't a mapping")
-	}
-	for _, key := range []string{"apiVersion", "kind"} {
-		if v := value(obj, key); v == nil || v.Kind != yaml.ScalarNode || v.Value == "" {
-			return fmt.Errorf("an object has no %s", key)
-		}
-	}
-	meta := value(obj, "metadata")
-	if meta == nil || meta.Kind != yaml.MappingNode {
-		return fmt.Errorf("an object has no metadata")
-	}
-	for _, m := range []*yaml.Node{obj, meta, value(meta, "labels")} {
-		if m == nil || m.Kind != yaml.MappingNode {
-			continue
-		}
-		seen := map[string]bool{}
-		for i := 0; i+1 < len(m.Content); i += 2 {
-			key := m.Content[i].Value
-			if seen[key] {
-				return fmt.Errorf("an object has %s twice", key)
-			}
-			seen[key] = true
-		}
-	}
-	if name := value(meta, "name"); name == nil || name.Kind != yaml.ScalarNode || name.Value == "" {
-		return fmt.Errorf("an object has no name")
-	}
-	if ns := value(meta, "namespace"); ns != nil && ns.Value != "" && ns.Value != namespace(app) {
-		return fmt.Errorf("an object is in namespace %s, not the app's, %s", ns.Value, namespace(app))
-	}
-	l := value(meta, "labels")
-	if l == nil || l.Kind != yaml.MappingNode || l.Tag == "!!null" {
-		fresh := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		if l == nil {
-			meta.Content = append(meta.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "labels"}, fresh)
-		} else {
-			*l = *fresh
-		}
-		l = value(meta, "labels")
-	}
-	labels := appLabels(app)
-	for _, k := range slices.Sorted(maps.Keys(labels)) {
-		v := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: labels[k]}
-		if existing := value(l, k); existing != nil {
-			*existing = *v
-			continue
-		}
-		l.Content = append(l.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k}, v)
-	}
-	return nil
-}
-
-func value(m *yaml.Node, key string) *yaml.Node {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
-		}
-	}
-	return nil
-}
-
-func chart(app model.App) (any, error) {
-	content, err := packChart(app.Chart)
-	if err != nil {
-		return nil, err
-	}
-	spec := map[string]any{
-		"chartContent":    content,
-		"targetNamespace": namespace(app),
-	}
-	if len(app.Images) > 0 {
-		values, err := yaml.Marshal(map[string]any{"images": app.Images})
-		if err != nil {
-			return nil, err
-		}
-		spec["valuesContent"] = string(values)
-	}
-	return map[string]any{
-		"apiVersion": "helm.cattle.io/v1",
-		"kind":       "HelmChart",
-		"metadata":   map[string]any{"name": chartName(app.Ref()), "namespace": chartNamespace, "labels": chartLabels(app.Ref())},
-		"spec":       spec,
-	}, nil
-}
-
-func packChart(dir string) (string, error) {
-	ignore, err := readHelmignore(dir)
-	if err != nil {
-		return "", err
-	}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
-	top := filepath.Base(dir)
-	var add func(path, rel string, parents []string) error
-	add = func(path, rel string, parents []string) error {
-		info, err := os.Stat(path)
-		if err != nil {
-			return err
-		}
-		if rel != "." && (filepath.Base(rel) == ".git" || ignore.matches(rel, info.IsDir())) {
-			return nil
-		}
-		if info.IsDir() {
-			real, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				return err
-			}
-			if slices.Contains(parents, real) {
-				return fmt.Errorf("%s links back to %s", filepath.Join(dir, rel), real)
-			}
-			parents = append(parents, real)
-			entries, err := os.ReadDir(path)
-			if err != nil {
-				return err
-			}
-			for _, e := range entries {
-				if err := add(filepath.Join(path, e.Name()), filepath.Join(rel, e.Name()), parents); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if err := tw.WriteHeader(&tar.Header{Name: filepath.ToSlash(filepath.Join(top, rel)), Mode: 0o644, Size: int64(len(data)), Typeflag: tar.TypeReg}); err != nil {
-			return err
-		}
-		_, err = tw.Write(data)
-		return err
-	}
-	if err := add(dir, ".", nil); err != nil {
-		return "", err
-	}
-	if err := tw.Close(); err != nil {
-		return "", err
-	}
-	if err := gz.Close(); err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
-}
-
-type helmignore []string
-
-func readHelmignore(dir string) (helmignore, error) {
-	data, err := os.ReadFile(filepath.Join(dir, ".helmignore"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var h helmignore
-	for _, line := range strings.Split(string(data), "\n") {
-		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
-			h = append(h, line)
-		}
-	}
-	return h, nil
-}
-
-func (h helmignore) matches(rel string, dir bool) bool {
-	rel = filepath.ToSlash(rel)
-	for _, p := range h {
-		if strings.HasSuffix(p, "/") {
-			if !dir {
-				continue
-			}
-			p = strings.TrimSuffix(p, "/")
-		}
-		if ok, _ := stdpath.Match(p, rel); ok {
-			return true
-		}
-		if ok, _ := stdpath.Match(p, stdpath.Base(rel)); ok {
-			return true
-		}
-	}
-	return false
 }

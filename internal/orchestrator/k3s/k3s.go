@@ -252,8 +252,4 @@ func (t *items) fail() {
 	t.waiting = nil
 }
 
-func (b *Backend) Can() orchestrator.Capabilities {
-	return orchestrator.Capabilities{KubernetesObjects: true}
-}
-
 var _ orchestrator.Orchestrator = (*Backend)(nil)

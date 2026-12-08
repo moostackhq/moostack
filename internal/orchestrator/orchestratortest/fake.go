@@ -108,11 +108,6 @@ func (f *Fake) taken(app model.App) error {
 	if there, ok := f.named[in.name()]; ok && there != in {
 		return orchestrator.EnvironmentTaken(there.project, there.environment, app.Ref())
 	}
-	for _, ref := range f.refs() {
-		if name := chartOf(app.Ref()); app.Chart != "" && ref != app.Ref() && f.apps[ref].Chart != "" && chartOf(ref) == name {
-			return orchestrator.ChartTaken(name, app.Ref())
-		}
-	}
 	own := joined(app)
 	for _, ref := range f.refs() {
 		if ref == app.Ref() || ref.Project != app.Project || ref.Environment != app.Environment {
@@ -129,10 +124,6 @@ func (f *Fake) taken(app model.App) error {
 		}
 	}
 	return nil
-}
-
-func chartOf(app model.AppRef) string {
-	return app.Project + "-" + app.Environment + "-" + app.Name
 }
 
 const (
@@ -202,7 +193,6 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 		return context.Cause(ctx)
 	}
 	app.Containers = slices.Clone(app.Containers)
-	app.Images = maps.Clone(app.Images)
 	for i, c := range app.Containers {
 		app.Containers[i].Volumes, app.Containers[i].Cron = slices.Clone(c.Volumes), slices.Clone(c.Cron)
 	}
@@ -233,9 +223,6 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	type item struct{ name, waiting, done string }
 	var items []item
-	if app.Chart != "" {
-		items = append(items, item{"chart", "installing", "installed"})
-	}
 	for _, c := range app.Containers {
 		items = append(items, item{c.Name, fmt.Sprintf("0 of %d running: starting", replicas(c)), fmt.Sprintf("%[1]d of %[1]d running", replicas(c))})
 	}
@@ -314,9 +301,6 @@ func (f *Fake) removeApp(ctx context.Context, app model.AppRef, as int, tell fun
 	}
 	type item struct{ name, waiting, done string }
 	var items []item
-	if a.Chart != "" {
-		items = append(items, item{"chart", "uninstalling", "uninstalled"})
-	}
 	for _, c := range a.Containers {
 		items = append(items, item{c.Name, stopping(replicas(c)), "removed"})
 	}
@@ -498,9 +482,6 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 	for _, ref := range f.refs() {
 		a := f.apps[ref]
 		s := model.AppState{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
-		for _, built := range slices.Sorted(maps.Keys(a.Images)) {
-			s.Images = append(s.Images, a.Images[built])
-		}
 		for _, c := range a.Containers {
 			s.Want += replicas(c)
 			if !slices.Contains(s.Images, c.Image) {
@@ -817,10 +798,6 @@ func (f *Fake) ConsoleHost() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.consoleHost
-}
-
-func (f *Fake) Can() orchestrator.Capabilities {
-	return orchestrator.Capabilities{KubernetesObjects: true}
 }
 
 type Host struct{}

@@ -26,8 +26,7 @@ func appFiles(t *testing.T, files map[string]string) string {
 	dir := t.TempDir()
 	all := map[string]string{
 		"Dockerfile":       "FROM scratch\n",
-		"deploy/app.yaml":  "kind: ConfigMap\n",
-		"chart/Chart.yaml": "name: web\n",
+		"deploy/notes.txt": "no Dockerfile here\n",
 	}
 	maps.Copy(all, files)
 	for name, data := range all {
@@ -76,7 +75,7 @@ secrets: [GREETING, DB_URL]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if app.Project != "acme" || app.Environment != "main" || app.Cluster != "acme/prod" || app.Name != "shop" || app.Manifests != "" || app.Chart != "" || app.Dir != dir {
+	if app.Project != "acme" || app.Environment != "main" || app.Cluster != "acme/prod" || app.Name != "shop" || app.Dir != dir {
 		t.Errorf("app = %+v", app)
 	}
 	if strings.Join(app.Secrets, ",") != "GREETING,DB_URL" {
@@ -200,34 +199,48 @@ func TestAStopDelayIsFiveSecondsWithAPortAndNoneWithoutUnlessGiven(t *testing.T)
 	}
 }
 
-func TestReadManifestsAndChart(t *testing.T) {
-	dir := appDir(t, "name: web\nmanifests: deploy\ncontainers: {web: {build: {railpack: .}}, jobs: {build: {dockerfile: .}}}\nsecrets: [TOKEN]\n")
-	app, err := deployfile.Read(dir, "")
-	if err != nil {
-		t.Fatal(err)
+func TestManifestsAndChartAreUnknownKeys(t *testing.T) {
+	const web = "name: web\ncontainers: {web: {build: {dockerfile: .}}}\n"
+	for _, key := range []string{"manifests", "chart"} {
+		for shape, files := range map[string][2]string{
+			"no value":                         {web + key + ":\n", ""},
+			"an empty text":                    {web + key + ": \"\"\n", ""},
+			"a map":                            {web + key + ": {dir: deploy}\n", ""},
+			"a list":                           {web + key + ": [deploy]\n", ""},
+			"an alias":                         {"x: &d deploy\n" + web + key + ": *d\n", ""},
+			"a merge key":                      {web + "<<: {" + key + ": deploy}\n", ""},
+			"alone":                            {"name: web\n" + key + ": deploy\n", ""},
+			"no value, in the environment's":   {web, key + ":\n"},
+			"a merge key in the environment's": {web, "<<: {" + key + ": deploy}\n"},
+		} {
+			file := deployfile.FileName
+			if files[1] != "" {
+				file = "deploy.prod.yaml"
+			}
+			dir := appFiles(t, map[string]string{deployfile.FileName: "project: acme\nenvironment: main\n" + files[0], "deploy.prod.yaml": files[1], "deploy/Chart.yaml": "name: web\n"})
+			if _, err := deployfile.Read(dir, "prod"); err == nil || !strings.Contains(err.Error(), file+": ") || (!strings.Contains(err.Error(), "field "+key+" not found") && shape != "an alias" && shape != "a merge key" && shape != "a merge key in the environment's") {
+				t.Errorf("Read of a file with %s as %s: %v, want it refused in %s by the key's name", key, shape, err, file)
+			}
+		}
 	}
-	want := []deployfile.Container{{Name: "jobs", Build: &deployfile.Build{Dockerfile: dir}}, {Name: "web", Build: &deployfile.Build{Railpack: dir}}}
-	if app.Cluster != "" || app.Manifests != filepath.Join(dir, "deploy") || !reflect.DeepEqual(app.Containers, want) || !slices.Equal(app.Secrets, []string{"TOKEN"}) {
-		t.Errorf("app = %+v", app)
-	}
-
-	dir = appDir(t, "name: web\nchart: chart\n")
-	app, err = deployfile.Read(dir, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if app.Chart != filepath.Join(dir, "chart") || app.Containers != nil {
-		t.Errorf("app = %+v", app)
-	}
-
-	dir = appDir(t, "name: web\nchart: chart\ncontainers: {web: {build: {dockerfile: .}}}\n")
-	if app, err = deployfile.Read(dir, ""); err != nil || len(app.Containers) != 1 || app.Containers[0].Build.Dockerfile != dir {
-		t.Errorf("a chart with a build: %+v, %v", app, err)
+	for key, content := range map[string]string{
+		"manifests": web + "manifests: deploy\n",
+		"chart":     web + "chart: deploy\n",
+	} {
+		want := "field " + key + " not found"
+		dir := appFiles(t, map[string]string{deployfile.FileName: "project: acme\nenvironment: main\n" + content, "deploy/Chart.yaml": "name: web\n", "deploy/app.yaml": "kind: ConfigMap\n"})
+		if _, err := deployfile.Read(dir, ""); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Read of a deploy file with %s: %v, want %q", key, err, want)
+		}
+		dir = appFiles(t, map[string]string{deployfile.FileName: "project: acme\nenvironment: main\n" + web, "deploy.prod.yaml": key + ": deploy\n"})
+		if _, err := deployfile.Read(dir, "prod"); err == nil || !strings.Contains(err.Error(), "deploy.prod.yaml: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("Read of an environment's file with %s: %v, want %q", key, err, want)
+		}
 	}
 }
 
 func TestAFileWithoutAVersionIsReadAsTheLatest(t *testing.T) {
-	const rest = "name: web\nchart: chart\n"
+	const rest = "name: web\ncontainers: {web: {image: nginx}}\n"
 	stated, err := deployfile.Read(appDir(t, fmt.Sprintf("version: %d\n", deployfile.Version)+rest), "")
 	if err != nil {
 		t.Fatal(err)
@@ -236,7 +249,7 @@ func TestAFileWithoutAVersionIsReadAsTheLatest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stated.Dir, stated.Chart, without.Dir, without.Chart = "", "", "", ""
+	stated.Dir, without.Dir = "", ""
 	if !reflect.DeepEqual(stated, without) {
 		t.Errorf("with the version %+v, without %+v", stated, without)
 	}
@@ -265,29 +278,13 @@ func TestAVersionThatIsntTheLatestIsRefusedBeforeAnythingElse(t *testing.T) {
 
 func TestReadRefuses(t *testing.T) {
 	const web = "name: shop\ncontainers: {web: {build: {dockerfile: .}, port: 80"
-	const only = "name: shop\ncontainers: {web: {build: {dockerfile: .}"
 	for name, tc := range map[string]struct{ content, want string }{
-		"no name":                         {"chart: chart\n", "name:"},
-		"bad name":                        {"name: Web\nchart: chart\n", "name:"},
-		"a chart's build":                 {"name: web\nbuild: {dockerfile: .}\nchart: chart\n", "build: each container gives its own"},
-		"an empty build":                  {"name: web\nbuild: {}\nchart: chart\n", "build: each container gives its own"},
-		"manifests' build":                {"name: web\nbuild: {railpack: .}\nmanifests: deploy\n", "build: each container gives its own"},
-		"none of the three":               {"name: web\n", "give containers, manifests or a chart"},
-		"only secrets":                    {"name: web\nsecrets: [A]\n", "give containers, manifests or a chart"},
-		"chart and manifests":             {"name: web\nchart: chart\nmanifests: deploy\n", "give one of manifests and chart"},
-		"all three":                       {only + "}}\nchart: chart\nmanifests: deploy\n", "give one of manifests and chart"},
-		"no containers, chart":            {"name: shop\ncontainers: {}\nchart: chart\n", "containers: give at least one"},
-		"only built: empty":               {"name: shop\nchart: chart\ncontainers: {web: }\n", "containers: web: give its build"},
-		"only built: no build":            {"name: shop\nmanifests: deploy\ncontainers: {web: {}}\n", "containers: web: give its build"},
-		"only built: image":               {"name: shop\nchart: chart\ncontainers: {web: {image: nginx}}\n", "containers: web: give its build"},
-		"only built: and image":           {only + ", image: nginx}}\nchart: chart\n", "containers: web: image: a container beside manifests or a chart is only built"},
-		"only built: command":             {only + ", command: [a]}}\nmanifests: deploy\n", "containers: web: command: a container beside manifests or a chart is only built"},
-		"only built: port":                {only + ", port: 80}}\nmanifests: deploy\n", "containers: web: port: a container beside manifests or a chart is only built"},
-		"only built: host":                {only + ", host: a.example.com}}\nchart: chart\n", "containers: web: host: a container beside manifests or a chart is only built"},
-		"only built: replicas":            {only + ", replicas: 1}}\nchart: chart\n", "containers: web: replicas: a container beside manifests or a chart is only built"},
-		"only built: env":                 {only + ", env: {A: b}}}\nchart: chart\n", "containers: web: env: a container beside manifests or a chart is only built"},
-		"only built: builds":              {"name: shop\nchart: chart\ncontainers: {web: {build: {}}}\n", "containers: web: build: give one of dockerfile and railpack"},
-		"only built: its name":            {"name: shop\nchart: chart\ncontainers: {Web: {build: {dockerfile: .}}}\n", "containers:"},
+		"no name":                         {"containers: {web: {image: nginx}}\n", "name:"},
+		"bad name":                        {"name: Web\ncontainers: {web: {image: nginx}}\n", "name:"},
+		"a build of no container":         {"name: web\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
+		"an empty build":                  {"name: web\nbuild: {}\n", "build: each container gives its own"},
+		"no containers key":               {"name: web\n", "containers: give at least one"},
+		"only secrets":                    {"name: web\nsecrets: [A]\n", "containers: give at least one"},
 		"env: a name":                     {web + ", env: {A-B: c}}}\n", `containers: web: env: "A-B" isn't a name an environment variable can have`},
 		"env: no value":                   {web + ", env: {A: }}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
 		"env: a list":                     {web + ", env: {A: [b]}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
@@ -298,12 +295,6 @@ func TestReadRefuses(t *testing.T) {
 		"env: an unlisted one":            {web + ", env: {A: {secret: B}}}}\nsecrets: [C]\n", `containers: web: env: A: the secret "B" isn't in secrets`},
 		"env: no secrets":                 {web + ", env: {A: {secret: B}}}}\n", `containers: web: env: A: the secret "B" isn't in secrets`},
 		"env: an unlisted one of escapes": {web + ", env: {A: {secret: \"\\e[31mB\\nC\"}}}}\nsecrets: [C]\n", `containers: web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
-		"only built: volumes":             {only + ", volumes: {a: /a}}}\nchart: chart\n", "containers: web: volumes: a container beside manifests or a chart is only built"},
-		"only built: pre_start":           {only + ", pre_start: {command: [a]}}}\nchart: chart\n", "containers: web: pre_start: a container beside manifests or a chart is only built"},
-		"only built: cron":                {only + ", cron: {a: {schedule: '* * * * *', command: [a]}}}}\nchart: chart\n", "containers: web: cron: a container beside manifests or a chart is only built"},
-		"only built: a check":             {only + ", healthcheck: {command: [a]}}}\nchart: chart\n", "containers: web: healthcheck: a container beside manifests or a chart is only built"},
-		"only built: rolling":             {only + ", rolling: false}}\nchart: chart\n", "containers: web: rolling: a container beside manifests or a chart is only built"},
-		"only built: the delay":           {only + ", stop_delay: 0}}\nchart: chart\n", "containers: web: stop_delay: a container beside manifests or a chart is only built"},
 		"volume: its name":                {web + ", volumes: {Data: /data}}}\n", "containers: web: volumes:"},
 		"volume: relative":                {web + ", volumes: {data: data}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
 		"volume: the root":                {web + ", volumes: {data: /}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
@@ -342,7 +333,7 @@ func TestReadRefuses(t *testing.T) {
 		"check: a field":                  {web + ", healthcheck: {path: /up, interval: 5}}}\n", "interval"},
 		"stop_delay: negative":            {web + ", stop_delay: -1}}\n", "containers: web: stop_delay: can't be negative"},
 		"env: not a map":                  {web + ", env: [A]}}\n", "env"},
-		"the old objects key":             {"name: web\nobjects: {chart: chart}\n", "objects"},
+		"the old objects key":             {"name: web\nobjects: {web: {image: nginx}}\n", "objects"},
 		"no containers":                   {"name: shop\ncontainers: {}\n", "containers: give at least one"},
 		"a top-level build":               {web + "}}\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
 		"an empty container":              {"name: shop\ncontainers: {web: }\n", "containers: web: give one of build and image"},
@@ -361,11 +352,9 @@ func TestReadRefuses(t *testing.T) {
 		"a host without a port":           {"name: shop\ncontainers: {web: {image: nginx, host: a.example.com}}\n", "containers: web: host: give the port"},
 		"one host twice":                  {"name: shop\ncontainers: {api: {image: a, port: 80, host: a.example.com}, web: {image: b, port: 80, host: a.example.com}}\n", "containers: web: host: a.example.com is api's already"},
 		"negative replicas":               {web + ", replicas: -1}}\n", "containers: web: replicas:"},
-		"no Chart.yaml":                   {"name: web\nchart: deploy\n", "has no Chart.yaml"},
-		"missing manifests":               {"name: web\nmanifests: nowhere\n", "manifests:"},
-		"secret name":                     {"name: web\nchart: chart\nsecrets: [db-url]\n", "secrets:"},
-		"secret twice":                    {"name: web\nchart: chart\nsecrets: [A, A]\n", "secrets:"},
-		"unknown field":                   {"name: web\nchart: chart\nport: 80\n", "port"},
+		"secret name":                     {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [db-url]\n", "secrets:"},
+		"secret twice":                    {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [A, A]\n", "secrets:"},
+		"unknown field":                   {"name: web\ncontainers: {web: {image: nginx}}\nport: 80\n", "port"},
 		"a container's field":             {web + ", ports: [80]}}\n", "ports"},
 		"a default host without a port": {
 			"name: shop\ncontainers: {web: {image: nginx, default_host: true}}\n",
@@ -375,10 +364,6 @@ func TestReadRefuses(t *testing.T) {
 		"a default host that is a number":         {web + ", default_host: 1}}\n", "default_host"},
 		"a default host that is a string":         {web + ", default_host: \"true\"}}\n", "default_host"},
 		"a default host given twice":              {web + ", default_host: true, default_host: true}}\n", "default_host"},
-		"only built: default_host": {
-			only + ", default_host: true}}\nchart: chart\n",
-			"containers: web: default_host: a container beside manifests or a chart is only built",
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := deployfile.Read(appDir(t, tc.content), "")
@@ -399,10 +384,9 @@ func TestANameIsCheckedOnlyAsADNSLabelThatStartsWithALetter(t *testing.T) {
 			t.Errorf("CheckName(%q): %v", name, err)
 		}
 		for file, content := range map[string]string{
-			"a chart":               "name: " + name + "\nchart: chart\n",
-			"a host and secrets":    "name: " + name + "\ncontainers: {web: {image: nginx, port: 80, host: a.example.com}}\nsecrets: [A]\n",
-			"a container so named":  "name: shop\ncontainers: {" + name + ": {image: nginx}}\n",
-			"manifests, in ReadRef": "name: " + name + "\nmanifests: deploy\n",
+			"a host and secrets":   "name: " + name + "\ncontainers: {web: {image: nginx, port: 80, host: a.example.com}}\nsecrets: [A]\n",
+			"a container so named": "name: shop\ncontainers: {" + name + ": {image: nginx}}\n",
+			"an image alone":       "name: " + name + "\ncontainers: {web: {image: nginx}}\n",
 		} {
 			dir := appDir(t, content)
 			if _, err := deployfile.Read(dir, ""); err != nil {
@@ -472,7 +456,7 @@ func TestReadTakes(t *testing.T) {
 
 func TestNamesAndAHostsLabelsAreDNSLabels(t *testing.T) {
 	for name, content := range map[string]string{
-		"leading digit":           "name: 1web\nchart: chart\n",
+		"leading digit":           "name: 1web\ncontainers: {web: {image: nginx}}\n",
 		"host label of 64":        "name: web\ncontainers: {web: {image: nginx, port: 80, host: " + strings.Repeat("a", 64) + ".example.com}}\n",
 		"container name of 64":    "name: web\ncontainers: {" + strings.Repeat("a", 64) + ": {image: nginx}}\n",
 		"container name's hyphen": "name: web\ncontainers: {web-: {image: nginx}}\n",
@@ -498,7 +482,7 @@ func TestNamesAndAHostsLabelsAreDNSLabels(t *testing.T) {
 
 func TestReadRefReadsOnlyTheClusterAndName(t *testing.T) {
 	dir := appFiles(t, map[string]string{
-		deployfile.FileName: "project: acme\nenvironment: main\nname: web\nmanifests: gone\nunknown: 1\n",
+		deployfile.FileName: "project: acme\nenvironment: main\nname: web\ncontainers: {web: {build: {dockerfile: gone}}}\nunknown: 1\n",
 		"deploy.prod.yaml":  "cluster: acme/prod\nreplicas: many\n",
 		"deploy.dev.yaml":   "",
 	})
@@ -803,9 +787,8 @@ func TestReadRefusesAnEnvironmentsFile(t *testing.T) {
 		"a merged app that isn't one":       {"containers: {worker: {host: w.example}}\n", "deploy.yaml with deploy.prod.yaml: containers: worker: host: give the port the container serves HTTP on too"},
 		"a host two containers end up with": {"containers: {web: {host: a.example}, api: {image: nginx, port: 80, host: a.example}}\n", "containers: web: host: a.example is api's already"},
 		"a container made empty":            {"containers: {web: }\n", "deploy.yaml with deploy.prod.yaml: containers: web: give one of build and image"},
-		"no containers left":                {"containers:\n", "give containers, manifests or a chart"},
+		"no containers left":                {"containers:\n", "containers: give at least one"},
 		"an image beside the build":         {"containers: {web: {image: nginx}}\n", "containers: web: give one of build and image"},
-		"a chart beside the containers":     {"chart: chart\n", "containers: web: port: a container beside manifests or a chart is only built"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := appFiles(t, map[string]string{deployfile.FileName: sample, "deploy.prod.yaml": tc.environment})
@@ -984,7 +967,7 @@ secrets: [DB_PASSWORD]
 }
 
 func TestAnEmptyEnvironmentsFileGivesTheDeployFile(t *testing.T) {
-	for name, base := range map[string]string{"the sample": sample, "drupal": "project: acme\nenvironment: main\n" + drupal, "a chart": "project: acme\nenvironment: main\nname: web\nchart: chart\n"} {
+	for name, base := range map[string]string{"the sample": sample, "drupal": "project: acme\nenvironment: main\n" + drupal, "an image alone": "project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n"} {
 		repeated := regexp.MustCompile(`(?m)^(project|name): .*\n`).ReplaceAllString(base, "")
 		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.empty.yaml": "", "deploy.repeated.yaml": repeated})
 		empty, err := deployfile.Read(dir, "empty")
@@ -1170,9 +1153,9 @@ func FuzzCheckName(f *testing.F) {
 			t.Fatalf("CheckName(%q): %v, and a deploy file with it for every name is read: %v", name, err, read)
 		}
 		for key, content := range map[string]string{
-			"project":     "project: " + quoted + "\nenvironment: main\nname: web\nchart: chart\n",
-			"environment": "project: acme\nenvironment: " + quoted + "\nname: web\nchart: chart\n",
-			"name":        "project: acme\nenvironment: main\nname: " + quoted + "\nchart: chart\n",
+			"project":     "project: " + quoted + "\nenvironment: main\nname: web\ncontainers: {web: {image: i}}\n",
+			"environment": "project: acme\nenvironment: " + quoted + "\nname: web\ncontainers: {web: {image: i}}\n",
+			"name":        "project: acme\nenvironment: main\nname: " + quoted + "\ncontainers: {web: {image: i}}\n",
 			"a container": "project: acme\nenvironment: main\nname: web\ncontainers: {" + quoted + ": {image: i}}\n",
 			"a volume":    "project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, volumes: {" + quoted + ": /d}}}\n",
 			"a command":   "project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, cron: {" + quoted + ": {schedule: '0 3 * * *', command: [a]}}}}\n",
@@ -1190,7 +1173,9 @@ func FuzzRead(f *testing.F) {
 		"name: shop\ncontainers: {web: {image: nginx, default_host: true}}\n",
 		"name: shop\ncontainers: {web: {image: nginx, port: 80, default_host: }}\n",
 		"name: shop\ncontainers: {web: {image: nginx, port: 0, default_host: yes}}\n",
-		"name: shop\nchart: chart\ncontainers: {web: {build: {dockerfile: .}, default_host: false}}\n",
+		"name: shop\ncontainers: {web: {build: {dockerfile: .}, default_host: false}}\n",
+		"name: shop\nchart: chart\ncontainers: {web: {build: {dockerfile: .}}}\n",
+		"name: shop\nmanifests: deploy\n",
 		"name: shop\ncontainers: {web: &web {image: nginx, port: 80, default_host: true}, api: *web}\n",
 		"version: 2\nname: shop\n",
 		drupal,
@@ -1199,6 +1184,11 @@ func FuzzRead(f *testing.F) {
 		f.Add("project: acme\nenvironment: main\n"+content, "")
 	}
 	f.Add(sample, sampleProd)
+	f.Add("project: acme\nenvironment: main\nname: shop\n", "")
+	f.Add("project: acme\nenvironment: main\nname: shop\nsecrets: [A]\n", "containers:\n")
+	f.Add(sample, "containers:\n")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {}}\n", "")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {build: {dockerfile: .}}}\n", "containers: {web: {image: nginx}}\n")
 	f.Add(sample, "project: other\nname: api\n")
 	f.Add(sample, "x: &x {name: api}\n<<: *x\n")
 	f.Add("? [a]\n: x\n<<: {}\n"+sample, "? {a: b}\n: x\n<<: {}\n")
@@ -1227,6 +1217,9 @@ func FuzzRead(f *testing.F) {
 		if err := yaml.Unmarshal([]byte(base), &own); err != nil || own.Project != app.Project || own.Name != app.Name {
 			t.Fatalf("the app read is %s of %s, and the deploy file's is %s of %s (%v)", app.Name, app.Project, own.Name, own.Project, err)
 		}
+		if len(app.Containers) == 0 {
+			t.Fatal("a file is read that gives no container")
+		}
 		for _, c := range app.Containers {
 			names := []string{c.Name}
 			for _, v := range c.Volumes {
@@ -1243,8 +1236,8 @@ func FuzzRead(f *testing.F) {
 			if (c.DefaultHost || c.Host != "") && (c.Port < 1 || c.Port > 65535) {
 				t.Fatalf("the container %s is read with the host %q, asking for a default host: %t, and the port %d", c.Name, c.Host, c.DefaultHost, c.Port)
 			}
-			if c.DefaultHost && (app.Manifests != "" || app.Chart != "") {
-				t.Fatalf("the container %s, beside manifests or a chart, is read as asking for a default host", c.Name)
+			if (c.Build == nil) == (c.Image == "") {
+				t.Fatalf("the container %s is read with the build %+v and the image %q, want one of them", c.Name, c.Build, c.Image)
 			}
 		}
 	})

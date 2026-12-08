@@ -474,10 +474,10 @@ func TestTheFakeWritesALineForEachRunningContainerOfTheApp(t *testing.T) {
 	if want := "web-1 web: running\nweb-2 web: running\nworker-1 worker: running\n"; w.String() != want {
 		t.Errorf("Logs wrote %q, want %q", w.String(), want)
 	}
-	if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "charted", Chart: "chart"}, func(orchestrator.Progress) {}); err != nil {
+	if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "idle"}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Logs(ctx, ref("charted"), orchestrator.LogOptions{}, &w); !errors.Is(err, orchestrator.ErrNoReplicas) {
+	if err := f.Logs(ctx, ref("idle"), orchestrator.LogOptions{}, &w); !errors.Is(err, orchestrator.ErrNoReplicas) {
 		t.Errorf("Logs of an app without containers: %v, want ErrNoReplicas", err)
 	}
 }
@@ -507,10 +507,10 @@ func TestTheFakeOrdersContainersOfOneReplicaByName(t *testing.T) {
 	}
 }
 
-func TestTheFakesAppHasEachImageOnceItsOwnFirstAndOneReplicaOfAContainerThatDoesntSay(t *testing.T) {
+func TestTheFakesAppHasEachImageOnceAndOneReplicaOfAContainerThatDoesntSay(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
-	app := model.App{Project: "acme", Environment: "main", Name: "shop", Manifests: "deploy", Images: map[string]string{"shop": "example.test/shop:1"}, Containers: []model.Container{
+	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{
 		{Name: "web", Image: "example.test/web:1", Host: "shop.example.test"},
 		{Name: "admin", Image: "example.test/web:1", Host: "admin.example.test", Replicas: 2},
 		{Name: "worker", Image: "example.test/worker:1"},
@@ -524,7 +524,7 @@ func TestTheFakesAppHasEachImageOnceItsOwnFirstAndOneReplicaOfAContainerThatDoes
 	}
 	want := model.AppState{
 		Project: "acme", Environment: "main", Name: "shop", Ready: 4, Want: 4,
-		Images: []string{"example.test/shop:1", "example.test/web:1", "example.test/worker:1"},
+		Images: []string{"example.test/web:1", "example.test/worker:1"},
 		Hosts:  []string{"shop.example.test", "admin.example.test"},
 	}
 	if len(apps) != 1 || !reflect.DeepEqual(apps[0], want) {
@@ -539,10 +539,7 @@ func TestTheFakesAppHasEachImageOnceItsOwnFirstAndOneReplicaOfAContainerThatDoes
 	}
 }
 
-func TestTheFakeAndItsHostSayWhatTheyCanDo(t *testing.T) {
-	if got := (&orchestratortest.Fake{}).Can(); got != (orchestrator.Capabilities{KubernetesObjects: true}) {
-		t.Errorf("Can: %+v, want an app's own manifests or chart", got)
-	}
+func TestTheFakesHostSaysWhatItCanDo(t *testing.T) {
 	ctx := context.Background()
 	host := orchestratortest.Host{}
 	_, run := host.Run(ctx, "true", nil)
@@ -1366,11 +1363,10 @@ func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing
 	}
 }
 
-func TestTheFakeTellsEachContainerAndAChartAsWaitedForAndThenAsDoneOrAsFailedIfItsContextEnded(t *testing.T) {
+func TestTheFakeTellsEachContainerAsWaitedForAndThenAsDoneOrAsFailedIfItsContextEnded(t *testing.T) {
 	const ready = orchestrator.WaitingForReady
-	app := model.App{Project: "acme", Environment: "main", Name: "shop", Chart: "chart", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}
+	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}
 	waited := []orchestrator.Progress{
-		{Step: ready, Item: "chart", State: "installing"},
 		{Step: ready, Item: "web", State: "0 of 2 running: starting"},
 		{Step: ready, Item: "worker", State: "0 of 1 running: starting"},
 	}
@@ -1380,11 +1376,9 @@ func TestTheFakeTellsEachContainerAndAChartAsWaitedForAndThenAsDoneOrAsFailedIfI
 		want      []orchestrator.Progress
 	}{
 		"a deploy that succeeds": {want: append(slices.Clone(waited),
-			orchestrator.Progress{Step: ready, Item: "chart", State: "installed", Outcome: orchestrator.Done},
 			orchestrator.Progress{Step: ready, Item: "web", State: "2 of 2 running", Outcome: orchestrator.Done},
 			orchestrator.Progress{Step: ready, Item: "worker", State: "1 of 1 running", Outcome: orchestrator.Done})},
 		"a deploy interrupted as it waits": {interrupt: true, want: append(slices.Clone(waited),
-			orchestrator.Progress{Step: ready, Item: "chart", State: "installing", Outcome: orchestrator.Failed},
 			orchestrator.Progress{Step: ready, Item: "web", State: "0 of 2 running: starting", Outcome: orchestrator.Failed},
 			orchestrator.Progress{Step: ready, Item: "worker", State: "0 of 1 running: starting", Outcome: orchestrator.Failed})},
 	} {
@@ -1410,12 +1404,11 @@ func TestTheFakeTellsEachContainerAndAChartAsWaitedForAndThenAsDoneOrAsFailedIfI
 	}
 }
 
-func TestTheFakeTellsEachContainerAndAChartOfARemovalAsStoppingAndThenAsRemovedOrAsFailedIfItsContextEnded(t *testing.T) {
+func TestTheFakeTellsEachContainerOfARemovalAsStoppingAndThenAsRemovedOrAsFailedIfItsContextEnded(t *testing.T) {
 	const removing = orchestrator.Removing
-	app := model.App{Project: "acme", Environment: "main", Name: "shop", Chart: "chart", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}
+	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}
 	waited := []orchestrator.Progress{
 		{Step: removing},
-		{Step: removing, Item: "chart", State: "uninstalling"},
 		{Step: removing, Item: "web", State: "2 replicas stopping"},
 		{Step: removing, Item: "worker", State: "1 replica stopping"},
 	}
@@ -1425,19 +1418,15 @@ func TestTheFakeTellsEachContainerAndAChartOfARemovalAsStoppingAndThenAsRemovedO
 		want      []orchestrator.Progress
 	}{
 		"a removal that succeeds": {want: append(slices.Clone(waited),
-			orchestrator.Progress{Step: removing, Item: "chart", State: "uninstalled", Outcome: orchestrator.Done},
 			orchestrator.Progress{Step: removing, Item: "web", State: "removed", Outcome: orchestrator.Done},
 			orchestrator.Progress{Step: removing, Item: "worker", State: "removed", Outcome: orchestrator.Done})},
 		"a removal interrupted as its step is told": {interrupt: 1, want: append(slices.Clone(waited),
-			orchestrator.Progress{Step: removing, Item: "chart", State: "uninstalling", Outcome: orchestrator.Failed},
 			orchestrator.Progress{Step: removing, Item: "web", State: "2 replicas stopping", Outcome: orchestrator.Failed},
 			orchestrator.Progress{Step: removing, Item: "worker", State: "1 replica stopping", Outcome: orchestrator.Failed})},
-		"a removal interrupted as its last item is told as stopping": {interrupt: 4, want: append(slices.Clone(waited),
-			orchestrator.Progress{Step: removing, Item: "chart", State: "uninstalling", Outcome: orchestrator.Failed},
+		"a removal interrupted as its last item is told as stopping": {interrupt: 3, want: append(slices.Clone(waited),
 			orchestrator.Progress{Step: removing, Item: "web", State: "2 replicas stopping", Outcome: orchestrator.Failed},
 			orchestrator.Progress{Step: removing, Item: "worker", State: "1 replica stopping", Outcome: orchestrator.Failed})},
-		"a removal interrupted as an item is told as removed": {interrupt: 5, want: append(slices.Clone(waited),
-			orchestrator.Progress{Step: removing, Item: "chart", State: "uninstalled", Outcome: orchestrator.Done},
+		"a removal interrupted as an item is told as removed": {interrupt: 4, want: append(slices.Clone(waited),
 			orchestrator.Progress{Step: removing, Item: "web", State: "removed", Outcome: orchestrator.Done},
 			orchestrator.Progress{Step: removing, Item: "worker", State: "removed", Outcome: orchestrator.Done})},
 	} {
@@ -1454,7 +1443,7 @@ func TestTheFakeTellsEachContainerAndAChartOfARemovalAsStoppingAndThenAsRemovedO
 			}
 		})
 		cancel(nil)
-		fails := c.interrupt > 0 && c.interrupt < 5
+		fails := c.interrupt > 0 && c.interrupt < 4
 		if fails != errors.Is(err, interrupted) || fails == (err == nil) || !slices.Equal(told, c.want) {
 			t.Errorf("%s returned %v and told\n%+v, want\n%+v", name, err, told, c.want)
 		}
@@ -1958,7 +1947,7 @@ func TestTheFakeKeepsNoVolumesNameOfADeployRefusedAfterItsFirstStepAndARemovalFr
 func TestTheFakeKeepsAnAppsNamesAsDeployedWhateverTheCallerDoesWithItsValueAfter(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
-	there := model.App{Project: "acme", Environment: "main", Name: "shop", Images: map[string]string{"web": "example.test/built:1"}, Containers: []model.Container{{
+	there := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{
 		Name: "web", Image: "example.test/web:1",
 		Volumes: []model.Volume{{Name: "api-data", Path: "/data"}},
 		Cron:    []model.Cron{{Name: "api-nightly", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}},
@@ -1967,9 +1956,9 @@ func TestTheFakeKeepsAnAppsNamesAsDeployedWhateverTheCallerDoesWithItsValueAfter
 		t.Fatal(err)
 	}
 	there.Containers[0].Volumes[0].Name, there.Containers[0].Cron[0].Name = "other", "other"
-	there.Images["web"] = "example.test/web:2"
-	if apps, err := f.Apps(ctx); err != nil || len(apps) != 1 || !slices.Contains(apps[0].Images, "example.test/built:1") || slices.Contains(apps[0].Images, "example.test/web:2") {
-		t.Errorf("Apps after the caller changed the images of its own value: %+v, %v; want the image deployed", apps, err)
+	there.Containers[0].Image = "example.test/web:2"
+	if apps, err := f.Apps(ctx); err != nil || len(apps) != 1 || !slices.Equal(apps[0].Images, []string{"example.test/web:1"}) {
+		t.Errorf("Apps after the caller changed the image of its own value: %+v, %v; want the image deployed", apps, err)
 	}
 	for kind, taking := range map[string]model.Container{
 		"volume":            {Name: "api", Image: "example.test/web:1", Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
@@ -1979,39 +1968,6 @@ func TestTheFakeKeepsAnAppsNamesAsDeployedWhateverTheCallerDoesWithItsValueAfter
 		if err := f.CheckOnCluster(ctx, app); err == nil {
 			t.Errorf("CheckOnCluster of a %s named as the one the app was deployed with, after the caller renamed its own: no error", kind)
 		}
-	}
-}
-
-func TestTheFakeRefusesAChartWhoseNameJoinsAsThatOfAnotherAppsChartInAnyEnvironment(t *testing.T) {
-	ctx := context.Background()
-	chart := func(environment, name string) model.App {
-		return model.App{Project: "acme", Environment: environment, Name: name, Chart: "chart"}
-	}
-	f := &orchestratortest.Fake{}
-	if err := f.Deploy(ctx, chart("prod-web", "api"), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	want := "the cluster has a chart acme-prod-web-api that isn't the one of acme/prod/web-api; name the project, the environment or the app otherwise"
-	for call, err := range map[string]error{
-		"CheckOnCluster": f.CheckOnCluster(ctx, chart("prod", "web-api")),
-		"Deploy":         f.Deploy(ctx, chart("prod", "web-api"), func(orchestrator.Progress) {}),
-	} {
-		if err == nil || err.Error() != want {
-			t.Errorf("%s of a chart whose name another app's chart has: %v, want %q", call, err, want)
-		}
-	}
-	containers := model.App{Project: "acme", Environment: "prod", Name: "web-api", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
-	if err := f.Deploy(ctx, containers, func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("Deploy of an app of containers named as the chart's: %v", err)
-	}
-	if err := f.Deploy(ctx, chart("prod-web", "api"), func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("Deploy of the chart's own app again: %v", err)
-	}
-	if err := f.Remove(ctx, chart("prod-web", "api").Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.CheckOnCluster(ctx, chart("prod", "web-api")); err != nil {
-		t.Errorf("CheckOnCluster once the other chart's app is removed: %v", err)
 	}
 }
 

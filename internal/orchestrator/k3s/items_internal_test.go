@@ -1,6 +1,7 @@
 package k3s
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
@@ -200,8 +202,22 @@ func TestADaemonSetBeingUpdatedCountsTheReplicasThatAreReadyOfBeforeOrNot(t *tes
 	}
 }
 
+func TestAWorkloadTheClusterHasntCountedYetIsToldNothingOf(t *testing.T) {
+	app := model.App{Project: "acme", Environment: "prod", Name: "shop"}
+	all := []workload{
+		{kind: "daemonset", name: "agent", unseen: true},
+		{kind: "daemonset", name: "seen", want: 2},
+		{kind: deploymentKind, name: "shop-web", container: "web", want: 1},
+	}
+	got, err := (&api{}).rolloutItems(context.Background(), app, all)
+	want := []item{{name: "daemonset/seen", state: "2 of 2 running", done: true}, {name: "web", state: "1 of 1 running", done: true}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("the items are %+v, %v; want %+v", got, err, want)
+	}
+}
+
 func TestPlainTextKeepsItsLinesAndTabsAndLosesEveryOtherControlCharacter(t *testing.T) {
-	if got, want := plain("Error: \x1b[2Jchart\x07 not found\r\n\tat  line 3\u009b"), "Error: [2Jchart not found\n\tat  line 3"; got != want {
+	if got, want := plain("Error: \x1b[2Jimage\x07 not found\r\n\tat  line 3\u009b"), "Error: [2Jimage not found\n\tat  line 3"; got != want {
 		t.Errorf("plain gives %q, want %q", got, want)
 	}
 }
@@ -451,32 +467,17 @@ func BenchmarkTheItemsOfADrainOf500PodsOf50Apps(b *testing.B) {
 	}
 }
 
-func TestAnObjectIsOfTheAppItsLabelNamesOrElseTheOneOfItsReleaseInTheNamespace(t *testing.T) {
-	for _, c := range []struct {
-		label, release, in, want string
-	}{
-		{"", "", "", ""},
-		{"shop", "", "", "shop"},
-		{"", "acme-prod-shop", "acme-prod", "shop"},
-		{"blog", "acme-prod-shop", "acme-prod", "blog"},
-		{"", "acme-prod-", "acme-prod", ""},
-		{"", "theirs", "acme-prod", ""},
-		{"", "acme-production-shop", "acme-prod", ""},
-		{"", "acme-prod-eu-api", "acme-prod-eu", ""},
-		{"", "acme-prod-shop", "", ""},
-	} {
-		meta := metav1.ObjectMeta{Namespace: "acme-prod", Labels: map[string]string{}, Annotations: map[string]string{}}
+func TestAnObjectIsOfTheAppItsLabelNames(t *testing.T) {
+	for _, c := range []struct{ label, want string }{{"", ""}, {"shop", "shop"}, {"blog", "blog"}} {
+		meta := metav1.ObjectMeta{Namespace: "acme-prod", Labels: map[string]string{}}
 		if c.label != "" {
 			meta.Labels[appLabel] = c.label
 		}
-		if c.release != "" {
-			meta.Annotations[releaseAnnotation] = c.release
+		if got := appOf(&meta); got != c.want {
+			t.Errorf("an object labelled %q is of the app %q, want %q", c.label, got, c.want)
 		}
-		if c.in != "" {
-			meta.Annotations[releaseNamespaceAnnotation] = c.in
-		}
-		if got := appOf("acme-prod", &meta); got != c.want {
-			t.Errorf("an object labelled %q of the release %q of %q is of the app %q, want %q", c.label, c.release, c.in, got, c.want)
+		if got := ownedBy(model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}, &meta); got != (c.want == "shop") {
+			t.Errorf("an object labelled %q is shop's: %t", c.label, got)
 		}
 		environments := map[string]environment{"acme-prod": {"acme", "prod"}}
 		want := "acme-prod"
@@ -484,7 +485,7 @@ func TestAnObjectIsOfTheAppItsLabelNamesOrElseTheOneOfItsReleaseInTheNamespace(t
 			want = "acme/prod/" + c.want
 		}
 		if got := servedAs(environments, networkingv1.Ingress{ObjectMeta: meta}); got != want {
-			t.Errorf("an Ingress labelled %q of the release %q is served as %q, want %q", c.label, c.release, got, want)
+			t.Errorf("an Ingress labelled %q is served as %q, want %q", c.label, got, want)
 		}
 	}
 }
