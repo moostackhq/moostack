@@ -1356,12 +1356,18 @@ func losing(t *testing.T, n int, answered bool) (*k3s.Backend, *int) {
 func losingA(t *testing.T, n int, answered bool) (*k3s.Backend, *int, *string) {
 	t.Helper()
 	requests, lost := new(int), new(string)
+	var mu sync.Mutex
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
 			*requests++
-			if *requests == n {
+			hit := *requests == n
+			if hit {
 				*lost = r.Method + " " + r.URL.Path
+			}
+			mu.Unlock()
+			if hit {
 				if answered {
 					if res, err := rt.RoundTrip(r); err == nil {
 						io.Copy(io.Discard, res.Body)

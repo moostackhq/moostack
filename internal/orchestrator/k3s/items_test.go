@@ -449,6 +449,18 @@ func TestADeployTellsTheClustersOwnServicesWithTheirStatesUntilTheyAreReady(t *t
 	if err := create(ctx, unready); err != nil {
 		t.Fatal(err)
 	}
+	if err := retry(within(t, time.Minute), func() error {
+		d, err := admin.AppsV1().DaemonSets("kube-system").Get(ctx, "unready-traefik", metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if d.Status.DesiredNumberScheduled < 1 {
+			return errors.New("unready-traefik isn't scheduled yet")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		admin.AppsV1().Deployments("cert-manager").Delete(ctx, "unready-webhook", metav1.DeleteOptions{})
 		admin.AppsV1().DaemonSets("kube-system").Delete(ctx, "unready-traefik", metav1.DeleteOptions{})

@@ -64,11 +64,11 @@ func run(m *testing.M) (int, error) {
 		"--tmpfs", "/var/lib/rancher/k3s/server/db:rw,size=512m",
 		"-p", "127.0.0.1::6443", image,
 		"server", "--disable-agent", "--disable=traefik,servicelb,metrics-server,local-storage,coredns",
-		"--kube-controller-manager-arg=kube-api-qps=500",
-		"--kube-controller-manager-arg=kube-api-burst=500",
-		"--kube-controller-manager-arg=concurrent-deployment-syncs=20",
-		"--kube-controller-manager-arg=concurrent-namespace-syncs=20",
-		"--kube-controller-manager-arg=concurrent-gc-syncs=40").CombinedOutput(); err != nil {
+		"--kube-controller-manager-arg=kube-api-qps=100",
+		"--kube-controller-manager-arg=kube-api-burst=150",
+		"--kube-controller-manager-arg=concurrent-deployment-syncs=10",
+		"--kube-controller-manager-arg=concurrent-namespace-syncs=10",
+		"--kube-controller-manager-arg=concurrent-gc-syncs=20").CombinedOutput(); err != nil {
 		return 0, fmt.Errorf("starting %s: %v\n%s", image, err, out)
 	}
 	defer exec.Command("docker", "rm", "-f", name).Run()

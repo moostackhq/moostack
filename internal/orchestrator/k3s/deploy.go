@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -504,16 +505,15 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 				return err
 			}
 		}
-		for n, i := range ingresses {
-			err := a.put(ctx, i, func(live *unstructured.Unstructured) error {
+		if err := each(ctx, len(ingresses), 8, func(ctx context.Context, n int) error {
+			return a.put(ctx, ingresses[n], func(live *unstructured.Unstructured) error {
 				if ownedBy(app, live) {
 					return nil
 				}
 				return defaultHostTaken(app, asking[n].container, appOf(live))
 			})
-			if err != nil {
-				return err
-			}
+		}); err != nil {
+			return err
 		}
 		_, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
 		if !isGone(err, "configmaps") {
@@ -532,14 +532,17 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 			return err
 		}
 	}
-	for n, entry := range entries {
+	if err := each(ctx, len(entries), 8, func(ctx context.Context, n int) error {
 		live, err := a.live(ctx, ingresses[n])
 		if err == nil && live != nil && ownedBy(app, live) {
-			err = a.deleteRecorded(ctx, ns, entry, live.GetUID(), metav1.DeleteOptions{})
+			err = a.deleteRecorded(ctx, ns, entries[n], live.GetUID(), metav1.DeleteOptions{})
 		}
 		if err != nil {
 			return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	kept := slices.DeleteFunc(slices.Clone(record), func(e string) bool { return has(entries, e) })
 	if len(kept) == len(record) {
@@ -547,6 +550,42 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 	}
 	_, err = a.updateRecord(ctx, m, kept)
 	return err
+}
+
+func each(ctx context.Context, n, limit int, f func(context.Context, int) error) error {
+	if n <= 1 {
+		for i := range n {
+			if err := f(ctx, i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex
+	var first error
+	slots := make(chan struct{}, min(n, limit))
+	var wg sync.WaitGroup
+	for i := range n {
+		if ctx.Err() != nil {
+			break
+		}
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := f(ctx, i); err != nil {
+				mu.Lock()
+				if first == nil {
+					first = err
+					cancel()
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return first
 }
 
 func (a *api) updateRecord(ctx context.Context, m *corev1.ConfigMap, entries []string) (*corev1.ConfigMap, error) {
