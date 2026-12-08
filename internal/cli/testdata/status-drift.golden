@@ -1,12 +1,12 @@
-Cluster prod, k3s v1.30.0+k3s1
+Cluster prod  k3s v1.30.0+k3s1  4 nodes  0 projects  0 environments  0 apps
 
-NODE   ROLE           READY               K3S           ARCH   MEMORY    PRIVATE ADDRESS
-node1  control plane  yes                 v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2
-node2  node           yes                 v1.37.2+k3s1  arm64  1974 MiB  10.0.0.3
-node3  node           not on the cluster                amd64  1974 MiB  10.0.0.4
-stray                 yes                 v1.37.2+k3s1  amd64  1974 MiB  10.0.0.9
+Nodes
+  + node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2
+  + node2  node           v1.37.2+k3s1  arm64  1974 MiB  10.0.0.3
+  ! node3  node                         amd64  1974 MiB  10.0.0.4  (not on the cluster)
+  + stray                 v1.37.2+k3s1  amd64  1974 MiB  10.0.0.9
 
-No apps.
+No projects.
 
 Drift:
 - the cluster applied commit abababababab, which the cluster directory doesn't have: fetch it

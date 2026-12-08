@@ -8212,6 +8212,9 @@ func TestANamespaceOfTheClustersOwnThatCarriesAnEnvironmentsLabelsIsNoEnvironmen
 	if _, err := b.Environment(within(t, time.Minute), "cert", "manager"); !errors.Is(err, orchestrator.ErrNoEnvironment) {
 		t.Errorf("Environment of the namespace cert-manager, labelled as cert's environment manager: %v, want ErrNoEnvironment", err)
 	}
+	if listed, err := b.Environments(within(t, time.Minute)); err != nil || slices.Contains(listed, model.EnvironmentRef{Project: "cert", Name: "manager"}) || slices.Contains(listed, model.EnvironmentRef{Project: project, Name: environment}) {
+		t.Errorf("Environments lists a cluster-owned namespace (%s or cert-manager): %v, %v", name, listed, err)
+	}
 	for _, read := range []func() error{
 		func() error {
 			return b.Logs(within(t, time.Minute), model.AppRef{Project: project, Environment: environment, Name: "web"}, orchestrator.LogOptions{Tail: 1}, io.Discard)

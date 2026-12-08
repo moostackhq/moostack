@@ -320,14 +320,14 @@ func FuzzACommandsLineIsShownWithoutEscapeSequencesAndControlCharacters(f *testi
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, line string) {
-		for _, c := range clean(line) {
+		for _, c := range Clean(line) {
 			if c < 0x20 || c >= 0x7f && c < 0xa0 {
-				t.Fatalf("clean(%q) = %q, with the control character %q", line, clean(line), c)
+				t.Fatalf("Clean(%q) = %q, with the control character %q", line, Clean(line), c)
 			}
 		}
 		plain := !strings.ContainsFunc(line, func(c rune) bool { return c < 0x20 || c >= 0x7f && c < 0xa0 || c == utf8.RuneError })
-		if plain && clean(line) != line {
-			t.Fatalf("clean(%q) = %q, want a line without control characters as it is", line, clean(line))
+		if plain && Clean(line) != line {
+			t.Fatalf("Clean(%q) = %q, want a line without control characters as it is", line, Clean(line))
 		}
 	})
 }

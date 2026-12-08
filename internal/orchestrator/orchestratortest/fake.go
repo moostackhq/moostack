@@ -336,6 +336,19 @@ func (f *Fake) Environment(ctx context.Context, project, environment string) (or
 	return orchestrator.Environment{Project: project, Name: environment, ID: f.id(in), Apps: f.appsOf(in)}, nil
 }
 
+func (f *Fake) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "Environments"); err != nil {
+		return nil, err
+	}
+	var envs []model.EnvironmentRef
+	for _, in := range f.named {
+		envs = append(envs, model.EnvironmentRef{Project: in.project, Name: in.environment})
+	}
+	slices.SortFunc(envs, model.EnvironmentRef.Compare)
+	return envs, nil
+}
+
 func (f *Fake) has(in pair) bool {
 	there, ok := f.named[in.name()]
 	return ok && there == in

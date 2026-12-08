@@ -1101,7 +1101,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 		var told []orchestrator.Progress
 		tell := func(p orchestrator.Progress) { told = append(told, p) }
-		for _, environment := range []string{gone, kept} {
+		for _, environment := range []string{kept, gone} {
 			app := in(project, environment)
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -1175,6 +1175,21 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if !has(project, gone) || has(joined.Project, joined.Environment) {
 			t.Errorf("with %s/%s there, without an app, Environment of it: %t, and of %s/%s: %t", project, gone, has(project, gone), joined.Project, joined.Environment, has(joined.Project, joined.Environment))
 		}
+		listed, err := o.Environments(within(t))
+		if err != nil {
+			t.Fatalf("Environments: %v", err)
+		}
+		if !slices.IsSortedFunc(listed, model.EnvironmentRef.Compare) {
+			t.Errorf("Environments isn't sorted by project then name: %v", listed)
+		}
+		for _, wantEnv := range []model.EnvironmentRef{{Project: project, Name: gone}, {Project: project, Name: kept}} {
+			if !slices.Contains(listed, wantEnv) {
+				t.Errorf("Environments %v lacks %s", listed, wantEnv)
+			}
+		}
+		if slices.Contains(listed, model.EnvironmentRef{Project: joined.Project, Name: joined.Environment}) {
+			t.Errorf("Environments %v lists %s/%s, which was never deployed", listed, joined.Project, joined.Environment)
+		}
 		if err := removeEnvironmentOf(o, within(t), joined.Project, joined.Environment, tell); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 {
 			t.Errorf("RemoveEnvironment of %s/%s, named as %s/%s is: %v, after it told %+v; want ErrNoEnvironment and nothing told", joined.Project, joined.Environment, project, gone, err, told)
 		}
@@ -1185,17 +1200,21 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if beside, err := o.Environment(within(t), project, kept); err != nil || !slices.Equal(names(beside), []string{name}) || beside.ID == read.ID {
 			t.Errorf("Environment of %s: %+v, %v; want its one app %s and an ID of its own", kept, beside, err, name)
 		}
-		ended, cancel := context.WithCancel(context.Background())
-		cancel()
+		endedCause := errors.New("ended for environments")
+		ended, cancel := context.WithCancelCause(context.Background())
+		cancel(endedCause)
 		if err := o.RemoveEnvironment(ended, read, tell); err == nil || len(told) != 0 || !has(project, gone) {
 			t.Errorf("RemoveEnvironment on an ended context: %v, after it told %+v, and the environment is there: %t; want a failure, nothing told and the environment kept", err, told, has(project, gone))
+		}
+		if _, err := o.Environments(ended); !errors.Is(err, endedCause) {
+			t.Errorf("Environments on an ended context: %v, want %v", err, endedCause)
 		}
 		other := read
 		other.ID += "-of-another"
 		if err := o.RemoveEnvironment(within(t), other, tell); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 || !has(project, gone) {
 			t.Errorf("RemoveEnvironment of %s by another ID than its own: %v, after it told %+v, and the environment is there: %t; want ErrNoEnvironment, nothing told and the environment kept", gone, err, told, has(project, gone))
 		}
-		elsewhere := in(project+"-"+unique("too"), kept)
+		elsewhere := in("a-"+project+"-"+unique("too"), kept)
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
@@ -1208,6 +1227,15 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 		if beside, err := o.Environment(within(t), project, kept); err != nil || !slices.Equal(names(beside), []string{name}) {
 			t.Errorf("Environment of %s, with another project's environment of its name there: %+v, %v; want its one app %s", kept, beside, err, name)
+		}
+		bothProjects, err := o.Environments(within(t))
+		if err != nil {
+			t.Fatalf("Environments across projects: %v", err)
+		}
+		if !slices.IsSortedFunc(bothProjects, model.EnvironmentRef.Compare) ||
+			!slices.Contains(bothProjects, model.EnvironmentRef{Project: project, Name: kept}) ||
+			!slices.Contains(bothProjects, model.EnvironmentRef{Project: elsewhere.Project, Name: kept}) {
+			t.Errorf("Environments across projects %v lacks %s/%s and %s/%s or isn't sorted", bothProjects, project, kept, elsewhere.Project, kept)
 		}
 		before := in(project, kept)
 		before.Name = "a-" + name
@@ -1238,6 +1266,13 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		told = nil
 		if has(project, gone) || !has(project, kept) {
 			t.Errorf("after the removal of %s Environment of it: %t, and of %s: %t", gone, has(project, gone), kept, has(project, kept))
+		}
+		afterRemoval, err := o.Environments(within(t))
+		if err != nil {
+			t.Fatalf("Environments after removal: %v", err)
+		}
+		if slices.Contains(afterRemoval, model.EnvironmentRef{Project: project, Name: gone}) || !slices.Contains(afterRemoval, model.EnvironmentRef{Project: project, Name: kept}) {
+			t.Errorf("Environments after removing %s/%s: %v; want %s gone and %s kept", project, gone, afterRemoval, gone, kept)
 		}
 		if err := o.CheckOnCluster(within(t), joined); err != nil {
 			t.Errorf("an app of %s/%s once %s/%s is removed: %v", joined.Project, joined.Environment, project, gone, err)

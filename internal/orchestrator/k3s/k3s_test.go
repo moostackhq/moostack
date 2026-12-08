@@ -3,6 +3,7 @@ package k3s_test
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -680,5 +681,74 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("the page lacks %s:\n%s", want, body)
 		}
+	}
+}
+
+func TestEnvironmentsListsLabelledNamespacesInOrderIncludingEmptyOnes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	prefix := unique("envlist")
+	create := func(name string, labels map[string]string) {
+		t.Helper()
+		_, err := admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{})
+		})
+	}
+
+	projA, projB := prefix+"-a", prefix+"-b"
+	create(projB+"-prod", map[string]string{"moostack.dev/project": projB, "moostack.dev/environment": "prod"})
+	create(projA+"-staging", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "staging"})
+	create(projA+"-preview", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "preview"})
+	create(prefix+"-unlabelled", nil)
+	create(prefix+"-only-proj", map[string]string{"moostack.dev/project": projA})
+	create(prefix+"-only-env", map[string]string{"moostack.dev/environment": "orphan"})
+	create(prefix+"-mismatch", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "wrong"})
+	create("kube-"+prefix, map[string]string{"moostack.dev/project": "kube", "moostack.dev/environment": prefix})
+
+	b := backend(t)
+	all, err := b.Environments(ctx)
+	if err != nil {
+		t.Fatalf("Environments: %v", err)
+	}
+	if !slices.IsSortedFunc(all, model.EnvironmentRef.Compare) {
+		t.Errorf("Environments isn't sorted: %v", all)
+	}
+	var got []model.EnvironmentRef
+	for _, e := range all {
+		if strings.HasPrefix(e.Project, prefix) || (e.Project == "kube" && e.Name == prefix) {
+			got = append(got, e)
+		}
+	}
+	want := []model.EnvironmentRef{
+		{Project: projA, Name: "preview"},
+		{Project: projA, Name: "staging"},
+		{Project: projB, Name: "prod"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("Environments filtered to %s = %v, want %v", prefix, got, want)
+	}
+
+	cause := errors.New("cancelled")
+	ended, cancel := context.WithCancelCause(ctx)
+	cancel(cause)
+	if _, err := b.Environments(ended); err == nil || err.Error() != cause.Error() {
+		t.Errorf("Environments on an ended context: %v, want %q alone", err, cause)
+	}
+	cutCtx, cut := context.WithCancelCause(ctx)
+	if _, err := cutting(t, 1, cut, cause).Environments(cutCtx); err == nil || err.Error() != cause.Error() {
+		t.Errorf("Environments cancelled mid-list: %v, want %q alone", err, cause)
+	}
+	unread, _ := failing(t, 1)
+	if _, err := unread.Environments(ctx); err == nil || !strings.Contains(err.Error(), "listing the environments:") {
+		t.Errorf("Environments on API failure: %v, want error wrapping listing the environments", err)
+	}
+	if _, err := k3s.Through(nil, k3s.Cluster{}).Environments(ctx); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
+		t.Errorf("Environments without a host: %v", err)
 	}
 }

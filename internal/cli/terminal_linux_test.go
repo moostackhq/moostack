@@ -31,6 +31,145 @@ import (
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
+func TestStatusOnTerminalUsesUTF8AndANSIAndRespectsNoColorAndDumbTerm(t *testing.T) {
+	setup := func(t *testing.T) (*fakeCluster, string) {
+		t.Helper()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		mustRun(t, c, home, "cluster", "node-add", "root@h2")
+		c.cordoned = map[string]bool{"node2": true}
+		c.orch.envs = []model.EnvironmentRef{
+			{Project: "shop", Name: "preview"},
+			{Project: "shop", Name: "prod"},
+		}
+		c.orch.states = []model.AppState{
+			{Project: "shop", Environment: "prod", Name: "api", Ready: 0, Want: 2, Images: []string{"ghcr.io/example/api:1"}, Hosts: []string{"api.shop.example.com"}},
+			{Project: "shop", Environment: "prod", Name: "idle"},
+			{Project: "shop", Environment: "prod", Name: "web", Ready: 2, Want: 2, Images: []string{"ghcr.io/example/web:1"}, Hosts: []string{"shop.example.com"}},
+		}
+		return c, home
+	}
+
+	run := func(t *testing.T, term, locale, noColor string) string {
+		t.Helper()
+		t.Setenv("TERM", term)
+		t.Setenv("LC_ALL", locale)
+		t.Setenv("LC_CTYPE", "")
+		t.Setenv("LANG", "")
+		t.Setenv("NO_COLOR", noColor)
+		c, home := setup(t)
+		return onTerminal(t, func(tty *os.File, _ func() string) {
+			var errOut bytes.Buffer
+			env := fakeEnvFor(c, home, &bytes.Buffer{})
+			env.Stdout = tty
+			env.Stderr = &errOut
+			if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "status"}); err != nil {
+				t.Fatalf("cluster status: %v", err)
+			}
+			if errOut.Len() != 0 {
+				t.Errorf("cluster status wrote to stderr: %s", errOut.String())
+			}
+		})
+	}
+
+	t.Run("UTF-8 TTY uses Unicode marks, tree connectors and ANSI styling", func(t *testing.T) {
+		raw := run(t, "xterm-256color", "C.UTF-8", "")
+		for _, want := range []string{
+			"\x1b[1mprod\x1b[0m",
+			"\x1b[1mNodes\x1b[0m",
+			"\x1b[32m✓\x1b[0m node1",
+			"\x1b[33m(cordoned)\x1b[0m",
+			"\x1b[1mProjects\x1b[0m",
+			"\x1b[2m├─ \x1b[0mpreview  \x1b[2m(no apps)\x1b[0m",
+			"\x1b[2m└─ \x1b[0mprod",
+			"\x1b[31m✗\x1b[0m api   \x1b[31m0/2\x1b[0m",
+			"\x1b[2m   │  \x1b[0m",
+			"\x1b[2m-\x1b[0m idle  \x1b[2m0/0\x1b[0m",
+			"\x1b[32m✓\x1b[0m web   \x1b[32m2/2\x1b[0m",
+		} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("TTY status lacks %q:\n%q", want, raw)
+			}
+		}
+		golden(t, "status-tty.golden", strings.ReplaceAll(raw, "\r\n", "\n"))
+	})
+
+	t.Run("empty TERM degrades to plain ASCII with no ANSI escapes", func(t *testing.T) {
+		raw := run(t, "", "C.UTF-8", "")
+		if strings.Contains(raw, "\x1b") {
+			t.Errorf("empty TERM status emitted ANSI escapes:\n%q", raw)
+		}
+		if !strings.Contains(raw, "+ node1") || !strings.Contains(raw, "|- preview  (no apps)") {
+			t.Errorf("empty TERM status isn't plain ASCII:\n%s", raw)
+		}
+	})
+
+	t.Run("NO_COLOR keeps UTF-8 tree without ANSI escape sequences", func(t *testing.T) {
+		raw := run(t, "xterm-256color", "C.UTF-8", "1")
+		if strings.Contains(raw, "\x1b") {
+			t.Errorf("NO_COLOR status emitted ANSI escapes:\n%q", raw)
+		}
+		for _, want := range []string{"✓ node1", "├─ preview  (no apps)", "└─ prod", "✗ api", "✓ web"} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("NO_COLOR status lacks %q:\n%s", want, raw)
+			}
+		}
+	})
+
+	t.Run("dumb TERM degrades to plain ASCII with no ANSI escapes", func(t *testing.T) {
+		raw := run(t, "dumb", "C.UTF-8", "")
+		if strings.Contains(raw, "\x1b") {
+			t.Errorf("dumb TERM status emitted ANSI escapes:\n%q", raw)
+		}
+		for _, want := range []string{"+ node1", "|- preview  (no apps)", "`- prod", "! api", "+ web"} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("dumb TERM status lacks %q:\n%s", want, raw)
+			}
+		}
+	})
+
+	t.Run("non-UTF-8 locale degrades to plain ASCII with no ANSI escapes", func(t *testing.T) {
+		raw := run(t, "xterm-256color", "C", "")
+		if strings.Contains(raw, "\x1b") {
+			t.Errorf("C locale status emitted ANSI escapes:\n%q", raw)
+		}
+		for _, want := range []string{"+ node1", "|- preview  (no apps)", "`- prod", "! api", "+ web"} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("C locale status lacks %q:\n%s", want, raw)
+			}
+		}
+	})
+
+	t.Run("UTF-8 TTY styles red node notes, yellow Drift and dim No projects", func(t *testing.T) {
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("LC_ALL", "C.UTF-8")
+		t.Setenv("LC_CTYPE", "")
+		t.Setenv("LANG", "")
+		t.Setenv("NO_COLOR", "")
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		c.nodes["node1"] = fakeClusterNode{ip: "10.0.0.2", arch: "amd64", controlPlane: true, ready: "no"}
+		c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "amd64", ready: "yes"}
+		raw := onTerminal(t, func(tty *os.File, _ func() string) {
+			env := fakeEnvFor(c, home, &bytes.Buffer{})
+			env.Stdout = tty
+			if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "status"}); err != nil {
+				t.Fatalf("cluster status: %v", err)
+			}
+		})
+		for _, want := range []string{
+			"\x1b[31m✗\x1b[0m node1",
+			"\x1b[31m(not ready)\x1b[0m",
+			"\x1b[2mNo projects.\x1b[0m",
+			"\x1b[33mDrift:\x1b[0m",
+		} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("TTY status lacks %q:\n%q", want, raw)
+			}
+		}
+	})
+}
+
 func onTerminal(t *testing.T, run func(stderr *os.File, so func() string)) string {
 	t.Helper()
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)

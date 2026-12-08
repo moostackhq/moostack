@@ -23,6 +23,7 @@ type Orchestrator interface {
 	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(Progress)) error
 	Remove(ctx context.Context, app model.AppRef, tell func(Progress)) error
 	Environment(ctx context.Context, project, environment string) (Environment, error)
+	Environments(ctx context.Context) ([]model.EnvironmentRef, error)
 	RemoveEnvironment(ctx context.Context, e Environment, tell func(Progress)) error
 	Logs(ctx context.Context, app model.AppRef, o LogOptions, w io.Writer) error
 	Apps(ctx context.Context) ([]model.AppState, error)

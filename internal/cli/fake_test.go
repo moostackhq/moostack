@@ -129,6 +129,7 @@ type fakeOrchestrator struct {
 	onDefaultHosts            func(domain string)
 	onApps, onRemove, onLogs  func()
 	states                    []model.AppState
+	envs                      []model.EnvironmentRef
 	asked                     []orchestrator.NodeRequest
 	added                     map[string]model.Node
 	removals                  map[string]orchestrator.RemoveOptions
@@ -490,6 +491,15 @@ func (o *fakeOrchestrator) Certificate(ctx context.Context, app model.AppRef, ho
 		err = &orchestrator.NoCertificateError{Why: map[string]string{host: "the challenge is pending"}}
 	}
 	return err
+}
+
+func (o *fakeOrchestrator) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
+	o.called("Environments")
+	envs, err := o.Fake.Environments(ctx)
+	if err != nil || o.envs == nil {
+		return envs, err
+	}
+	return slices.Clone(o.envs), nil
 }
 
 func (o *fakeOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {

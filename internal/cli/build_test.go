@@ -411,9 +411,9 @@ func TestAnAppOfTwoEnvironmentsIsDeployedReadAndRemovedInEachAlone(t *testing.T)
 		}
 	}
 	status := mustRun(t, c, home, "cluster", "status")
-	for _, line := range []string{"PROJECT ENVIRONMENT APP READY IMAGE HOSTS", "acme main web 1/1 moostack.local/acme/main/web/web@sha256:", "acme staging web 2/2 moostack.local/acme/staging/web/web@sha256:"} {
-		if !slices.ContainsFunc(strings.Split(status, "\n"), func(row string) bool { return strings.HasPrefix(strings.Join(strings.Fields(row), " "), line) }) {
-			t.Errorf("the status has no line %q:\n%s", line, status)
+	for _, want := range []string{"  acme\n  |- main\n  |  `- + web  1/1\n", "moostack.local/acme/main/web/web@sha256:", "  `- staging\n     `- + web  2/2\n", "moostack.local/acme/staging/web/web@sha256:"} {
+		if !strings.Contains(status, want) {
+			t.Errorf("the status lacks %q:\n%s", want, status)
 		}
 	}
 

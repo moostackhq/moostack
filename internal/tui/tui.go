@@ -55,13 +55,13 @@ func New(out io.Writer, o Options) *Report {
 func (r *Report) Say(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.print(clean(fmt.Sprintf(format, args...)))
+	r.print(Clean(fmt.Sprintf(format, args...)))
 }
 
 func (r *Report) Warn(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.print(r.color(yellow, "Warning:") + " " + clean(fmt.Sprintf(format, args...)))
+	r.print(r.color(yellow, "Warning:") + " " + Clean(fmt.Sprintf(format, args...)))
 }
 
 func (r *Report) Close() {
@@ -118,7 +118,7 @@ type Step struct {
 func (r *Report) Step(label string) *Step {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := &Step{r: r, label: clean(label), started: time.Now(), stop: make(chan struct{}), stopped: make(chan struct{}), over: make(chan struct{})}
+	s := &Step{r: r, label: Clean(label), started: time.Now(), stop: make(chan struct{}), stopped: make(chan struct{}), over: make(chan struct{})}
 	if r.step != nil {
 		panic("tui: a step is still running")
 	}
@@ -160,7 +160,7 @@ func (s *Step) animate() {
 }
 
 func (s *Step) State(format string, args ...any) {
-	text := clean(fmt.Sprintf(format, args...))
+	text := Clean(fmt.Sprintf(format, args...))
 	s.r.mu.Lock()
 	defer s.r.mu.Unlock()
 	if s.ended || s.r.closed || s.state == text {
@@ -199,7 +199,7 @@ func (w stepOutput) Write(p []byte) (int, error) {
 	s.partial = lines[len(lines)-1]
 	lines = lines[:len(lines)-1]
 	for i, l := range lines {
-		lines[i] = clean(strings.TrimSuffix(l, "\r"))
+		lines[i] = Clean(strings.TrimSuffix(l, "\r"))
 	}
 	if r.o.Window > 0 {
 		s.output = append(s.output, lines...)
@@ -238,7 +238,7 @@ func (s *Step) end(ok, output bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var above []string
-	if partial := clean(s.partial); partial != "" {
+	if partial := Clean(s.partial); partial != "" {
 		s.output = append(s.output, partial)
 		if r.o.Window == 0 {
 			above = append(above, partial)
@@ -277,7 +277,7 @@ const (
 func (s *Step) Item(name string) *Item {
 	s.r.mu.Lock()
 	defer s.r.mu.Unlock()
-	it := &Item{s: s, name: clean(name)}
+	it := &Item{s: s, name: Clean(name)}
 	s.items = append(s.items, it)
 	return it
 }
@@ -289,7 +289,7 @@ func (it *Item) Done(format string, args ...any) { it.set(done, fmt.Sprintf(form
 func (it *Item) Fail(format string, args ...any) { it.set(failed, fmt.Sprintf(format, args...)) }
 
 func (it *Item) set(end itemEnd, text string) {
-	text = clean(text)
+	text = Clean(text)
 	r := it.s.r
 	r.mu.Lock()
 	defer r.mu.Unlock()

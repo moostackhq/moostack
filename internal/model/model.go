@@ -6,6 +6,16 @@ import (
 	"time"
 )
 
+type EnvironmentRef struct {
+	Project, Name string
+}
+
+func (r EnvironmentRef) String() string { return r.Project + "/" + r.Name }
+
+func (r EnvironmentRef) Compare(other EnvironmentRef) int {
+	return cmp.Or(cmp.Compare(r.Project, other.Project), cmp.Compare(r.Name, other.Name))
+}
+
 type AppRef struct {
 	Project, Environment, Name string
 }

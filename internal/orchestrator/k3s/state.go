@@ -13,6 +13,31 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
+func (b *Backend) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	envs, err := b.environments(ctx)
+	return envs, causeIfEnded(ctx, err)
+}
+
+func (b *Backend) environments(ctx context.Context) ([]model.EnvironmentRef, error) {
+	a, err := b.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	found, err := a.environments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	envs := make([]model.EnvironmentRef, 0, len(found))
+	for _, e := range found {
+		envs = append(envs, model.EnvironmentRef{Project: e.project, Name: e.name})
+	}
+	slices.SortFunc(envs, model.EnvironmentRef.Compare)
+	return envs, nil
+}
+
 func (b *Backend) Apps(ctx context.Context) ([]model.AppState, error) {
 	if ctx.Err() != nil {
 		return nil, context.Cause(ctx)

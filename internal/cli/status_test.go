@@ -33,10 +33,19 @@ func TestStatusListsTheNodesAndTheApps(t *testing.T) {
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	c.cordoned = map[string]bool{"node2": true}
 	digest := "0661d8f5d56599a9d355618bc035ff3ff6e45800674aa9e8063287a57637e17c"
+	digestAPI := "9f3a1c02e4b199a9d355618bc035ff3ff6e45800674aa9e8063287a57637e17c"
+	c.orch.envs = []model.EnvironmentRef{
+		{Project: "blog", Name: "prod"},
+		{Project: "shop", Name: "preview"},
+		{Project: "shop", Name: "prod"},
+		{Project: "shop", Name: "staging"},
+	}
 	c.orch.states = []model.AppState{
 		{Project: "blog", Environment: "prod", Name: "blog", Ready: 1, Want: 1, Images: []string{"ghcr.io/example/blog:1"}, Hosts: []string{"blog.example.com", "www.blog.example.com"}},
+		{Project: "shop", Environment: "prod", Name: "api", Ready: 0, Want: 2, Images: []string{"moostack.local/shop/prod/api/api@sha256:" + digestAPI}, Hosts: []string{"api.shop.example.com"}},
 		{Project: "shop", Environment: "prod", Name: "idle"},
-		{Project: "shop", Environment: "staging", Name: "shop", Ready: 3, Want: 4, Images: []string{"moostack.local/shop/staging/shop/jobs@sha256:" + digest, "valkey/valkey:8"}, Hosts: []string{"shop.example.com"}},
+		{Project: "shop", Environment: "prod", Name: "web", Ready: 2, Want: 2, Images: []string{"moostack.local/shop/prod/web/web@sha256:" + digest}, Hosts: []string{"shop.example.com"}},
+		{Project: "shop", Environment: "staging", Name: "shop", Ready: 3, Want: 4, Images: []string{"moostack.local/shop/staging/shop/jobs@sha256:" + digest, "valkey/valkey:8"}, Hosts: []string{"staging.shop.example.com"}},
 	}
 	out, err := status(t, c, home)
 	if err != nil {
@@ -120,16 +129,21 @@ func TestStatusShowsTwelveCharactersOfAnImagesDigestAndEachImageOnce(t *testing.
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	short := "0661d8f5d565"
-	c.orch.states = []model.AppState{{Name: "shop", Ready: 3, Want: 3, Images: []string{
+	c.orch.states = []model.AppState{{Project: "acme", Environment: "main", Name: "shop", Ready: 3, Want: 3, Images: []string{
 		"moostack.local/shop/web@sha256:" + short + strings.Repeat("a", 52),
 		"moostack.local/shop/web@sha256:" + short + strings.Repeat("b", 52),
 		"moostack.local/shop/web@sha256:" + short,
 		"valkey/valkey:8",
-	}}}
+	}, Hosts: []string{strings.Repeat("sub.", 12) + "example.com"}}}
 	out := mustRun(t, c, home, "cluster", "status")
-	want := "shop  3/3    moostack.local/shop/web@sha256:0661d8f5d565, valkey/valkey:8  \n"
+	want := "     `- + shop  3/3  " + strings.Repeat("sub.", 12) + "example.com\n" +
+		"                     moostack.local/shop/web@sha256:0661d8f5d565\n" +
+		"                     valkey/valkey:8\n"
 	if !strings.Contains(out, want) {
 		t.Errorf("no %q in:\n%s", want, out)
+	}
+	if strings.Contains(out, "...") || strings.Contains(out, "…") {
+		t.Errorf("status truncated stdout:\n%s", out)
 	}
 }
 
@@ -155,8 +169,42 @@ func TestStatusWhoseReadOfTheAppsFailsPrintsNoTable(t *testing.T) {
 	if err == nil || err.Error() != "listing the apps: the API is down" {
 		t.Errorf("status: %v", err)
 	}
-	if want := "Cluster prod, k3s " + K3sVersion + "\n"; out != want {
+	if want := "Cluster prod  k3s " + K3sVersion + "\n"; out != want {
 		t.Errorf("status printed:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+func TestStatusWhoseReadOfTheEnvironmentsFailsPrintsNoTable(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	c.orch.Fail("Environments", errors.New("listing the environments: the API is down"))
+	out, err := status(t, c, home)
+	if err == nil || err.Error() != "listing the environments: the API is down" {
+		t.Errorf("status: %v", err)
+	}
+	if want := "Cluster prod  k3s " + K3sVersion + "\n"; out != want {
+		t.Errorf("status printed:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+func TestStatusUnionsEnvironmentsAndAppsSoConcurrentDeploysStayVisible(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	c.orch.envs = []model.EnvironmentRef{{Project: "blog", Name: "prod"}}
+	c.orch.states = []model.AppState{
+		{Project: "shop", Environment: "prod", Name: "web", Ready: 1, Want: 1, Images: []string{"ghcr.io/example/web:1"}},
+	}
+	out := mustRun(t, c, home, "cluster", "status")
+	for _, want := range []string{
+		"1 node  2 projects  2 environments  1 app",
+		"blog\n  `- prod  (no apps)",
+		"shop\n  `- prod\n     `- + web  1/1\n                    ghcr.io/example/web:1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status lacks %q:\n%s", want, out)
+		}
 	}
 }
 
@@ -167,13 +215,13 @@ func TestStatusShowsANodeAsReadyAsTheClusterSaysAndNoMemoryItDoesntKnow(t *testi
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.3", arch: "amd64", ready: "no", noMemory: true}
 	out := mustRun(t, c, home, "cluster", "status")
-	want := "node2  node           no     " + K3sVersion + "  amd64            10.0.0.3\n"
+	want := "  ! node2  node           " + K3sVersion + "  amd64            10.0.0.3  (not ready)\n"
 	if !strings.Contains(out, want) || strings.Contains(out, "Drift") {
 		t.Errorf("no %q, or drift, in:\n%s", want, out)
 	}
 	c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "arm64", ready: "?", noMemory: true}
 	out = mustRun(t, c, home, "cluster", "status")
-	want = "stray                 ?      " + K3sVersion + "  arm64            10.0.0.9\n"
+	want = "  ! stray                 " + K3sVersion + "  arm64            10.0.0.9  (?)\n"
 	if !strings.Contains(out, want) {
 		t.Errorf("no %q in:\n%s", want, out)
 	}
@@ -189,8 +237,8 @@ func TestStatusReadsTheClusterThroughTheControlPlaneAlone(t *testing.T) {
 	if got := c.runs[before:]; len(got) != 1 || got[0] != "root@h1: "+AppliedCommitScript {
 		t.Errorf("status ran on the hosts:\n%s\nwant the read of the applied commit on root@h1 alone", strings.Join(got, "\n"))
 	}
-	if c.orch.hosts != hosts+1 || len(c.orch.made("Nodes")) == 0 || len(c.orch.made("Apps")) != 1 {
-		t.Errorf("status built %d orchestrators and called %q, want one, asked for the nodes and the apps", c.orch.hosts-hosts, c.orch.calls)
+	if c.orch.hosts != hosts+1 || len(c.orch.made("Nodes")) == 0 || len(c.orch.made("Environments")) != 1 || len(c.orch.made("Apps")) != 1 {
+		t.Errorf("status built %d orchestrators and called %q, want one, asked for the nodes, environments and apps", c.orch.hosts-hosts, c.orch.calls)
 	}
 }
 
@@ -226,7 +274,7 @@ func TestStatusListsAnAppliedCommitThatCantBeReadAsDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "\nNo apps.\n\nDrift:\n- reading the commit the cluster applied: exit 1: cat: " + AppliedCommitFile + ": Input/output error\n"
+	want := "\nNo projects.\n\nDrift:\n- reading the commit the cluster applied: exit 1: cat: " + AppliedCommitFile + ": Input/output error\n"
 	if !strings.HasSuffix(out, want) {
 		t.Errorf("the status doesn't end with %q:\n%s", want, out)
 	}
@@ -262,14 +310,113 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 	if states[0].Name != "shop" {
 		t.Error("Apps handed out the states it was given, not a copy")
 	}
+	envs := []model.EnvironmentRef{{Project: "shop", Name: "prod"}}
+	c.orch.envs = envs
+	gotEnvs, err := c.orch.Environments(ctx)
+	if err != nil || len(gotEnvs) != 1 || gotEnvs[0] != envs[0] {
+		t.Errorf("Environments: %+v, %v, want the environments given", gotEnvs, err)
+	}
+	gotEnvs[0].Name = "changed"
+	if envs[0].Name != "prod" {
+		t.Error("Environments handed out the environments it was given, not a copy")
+	}
 	down := errors.New("down")
 	c.orch.Fail("Nodes", down)
+	c.orch.Fail("Environments", down)
 	c.orch.Fail("Apps", down)
 	if _, err := c.orch.Nodes(ctx); !errors.Is(err, down) {
 		t.Errorf("Nodes told to fail: %v", err)
 	}
+	if _, err := c.orch.Environments(ctx); !errors.Is(err, down) {
+		t.Errorf("Environments told to fail, with environments given: %v", err)
+	}
 	if _, err := c.orch.Apps(ctx); !errors.Is(err, down) {
 		t.Errorf("Apps told to fail, with states given: %v", err)
+	}
+}
+
+func TestStatusAlignsNodeNotesAcrossVaryingIPsAndHandlesEdgeStates(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	c.host("root@h10", "10.0.0.10")
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	mustRun(t, c, home, "cluster", "node-add", "root@h10")
+	c.nodes["node1"] = fakeClusterNode{ip: "10.0.0.2", arch: "amd64", controlPlane: true, ready: "no, cordoned"}
+	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.10", arch: "amd64", ready: "yes, cordoned"}
+	c.nodes["stray"] = fakeClusterNode{ip: "", arch: "arm64", ready: "?", noMemory: true}
+	for _, tc := range []struct {
+		ready string
+		ok    bool
+		note  string
+		warn  bool
+	}{
+		{"", false, "(?)", false},
+		{"   ", false, "(?)", false},
+		{"yes, ", true, "", false},
+		{"no, ", false, "(not ready)", false},
+	} {
+		if ok, note, warn := nodeStatus(tc.ready); ok != tc.ok || note != tc.note || warn != tc.warn {
+			t.Errorf("nodeStatus(%q) = (%t, %q, %t), want (%t, %q, %t)", tc.ready, ok, note, warn, tc.ok, tc.note, tc.warn)
+		}
+	}
+	c.orch.states = []model.AppState{
+		{Project: "shop", Environment: "prod", Name: "z-big", Ready: 10, Want: 10, Images: []string{"", "\n", "\t", "   ", "ghcr.io/example/z:1\x1b[31m\x07\u009b\n"}, Hosts: []string{"z.example.com"}},
+		{Project: "shop", Environment: "prod", Name: "a-small", Ready: 1, Want: 1, Images: []string{"ghcr.io/example/a:1"}, Hosts: []string{"a.example.com"}},
+	}
+	out := mustRun(t, c, home, "cluster", "status")
+	for _, want := range []string{
+		"  ! node1  control plane  " + K3sVersion + "  amd64  1974 MiB  10.0.0.2   (not ready, cordoned)\n",
+		"  + node2  node           " + K3sVersion + "  amd64  1974 MiB  10.0.0.10  (cordoned)\n",
+		"  ! stray                 " + K3sVersion + "  arm64                       (?)\n",
+		"     |- + a-small  1/1    a.example.com\n",
+		"     `- + z-big    10/10  z.example.com\n                          ghcr.io/example/z:1\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "\x1b") {
+		t.Errorf("status leaked raw ANSI escape sequence from cluster image:\n%q", out)
+	}
+	if strings.Contains(out, "()\n") {
+		t.Errorf("status printed empty () note for empty Ready:\n%s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "" && line != "" {
+			t.Errorf("status emitted whitespace-only line %q:\n%s", line, out)
+		}
+	}
+}
+
+func TestStatusToPipedOSFileIsPlainASCII(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("LC_ALL", "C.UTF-8")
+	t.Setenv("NO_COLOR", "")
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	c.orch.envs = []model.EnvironmentRef{{Project: "shop", Name: "preview"}}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	env := fakeEnvFor(c, home, &bytes.Buffer{})
+	env.Stdout = w
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "status"})
+		w.Close()
+	}()
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "\x1b") || !strings.Contains(out, "+ node1") || !strings.Contains(out, "`- preview  (no apps)") {
+		t.Errorf("piped *os.File status isn't plain ASCII:\n%q", out)
 	}
 }
 
@@ -282,6 +429,7 @@ func BenchmarkStatus(b *testing.B) {
 	}
 	for i := range 100 {
 		c.orch.states = append(c.orch.states, model.AppState{
+			Project: fmt.Sprintf("proj%02d", i/10), Environment: "prod",
 			Name: fmt.Sprintf("app%03d", i), Ready: 2, Want: 2,
 			Images: []string{fmt.Sprintf("moostack.local/app%03d/web@sha256:%064d", i, i)},
 			Hosts:  []string{fmt.Sprintf("app%03d.example.com", i)},

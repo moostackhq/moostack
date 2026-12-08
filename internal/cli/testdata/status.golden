@@ -1,10 +1,24 @@
-Cluster prod, k3s v1.37.2+k3s1
+Cluster prod  k3s v1.37.2+k3s1  2 nodes  2 projects  4 environments  5 apps
 
-NODE   ROLE           READY          K3S           ARCH   MEMORY    PRIVATE ADDRESS
-node1  control plane  yes            v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2
-node2  node           yes, cordoned  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.3
+Nodes
+  + node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2
+  + node2  node           v1.37.2+k3s1  amd64  1974 MiB  10.0.0.3  (cordoned)
 
-PROJECT  ENVIRONMENT  APP   READY  IMAGE                                                                       HOSTS
-blog     prod         blog  1/1    ghcr.io/example/blog:1                                                      blog.example.com, www.blog.example.com
-shop     prod         idle  0/0                                                                                
-shop     staging      shop  3/4    moostack.local/shop/staging/shop/jobs@sha256:0661d8f5d565, valkey/valkey:8  shop.example.com
+Projects
+  blog
+  `- prod
+     `- + blog  1/1  blog.example.com, www.blog.example.com
+                     ghcr.io/example/blog:1
+
+  shop
+  |- preview  (no apps)
+  |- prod
+  |  |- ! api   0/2  api.shop.example.com
+  |  |               moostack.local/shop/prod/api/api@sha256:9f3a1c02e4b1
+  |  |- - idle  0/0
+  |  `- + web   2/2  shop.example.com
+  |                  moostack.local/shop/prod/web/web@sha256:0661d8f5d565
+  `- staging
+     `- ! shop  3/4  staging.shop.example.com
+                     moostack.local/shop/staging/shop/jobs@sha256:0661d8f5d565
+                     valkey/valkey:8

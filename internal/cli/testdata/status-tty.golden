@@ -1,0 +1,15 @@
+Cluster [1mprod[0m  [2mk3s v1.37.2+k3s1  2 nodes  1 project  2 environments  3 apps[0m
+
+[1mNodes[0m
+  [32m✓[0m node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2
+  [32m✓[0m node2  node           v1.37.2+k3s1  amd64  1974 MiB  10.0.0.3  [33m(cordoned)[0m
+
+[1mProjects[0m
+  [1mshop[0m
+  [2m├─ [0mpreview  [2m(no apps)[0m
+  [2m└─ [0mprod
+  [2m   ├─ [0m[31m✗[0m api   [31m0/2[0m  api.shop.example.com
+  [2m   │  [0m             [2mghcr.io/example/api:1[0m
+  [2m   ├─ [0m[2m-[0m idle  [2m0/0[0m
+  [2m   └─ [0m[32m✓[0m web   [32m2/2[0m  shop.example.com
+  [2m      [0m             [2mghcr.io/example/web:1[0m

@@ -15,10 +15,11 @@ const (
 	eraseLine  = "\x1b[K"
 	eraseBelow = "\x1b[J"
 
-	green  = "32"
-	red    = "31"
-	yellow = "33"
+	bold   = "1"
 	dim    = "2"
+	red    = "31"
+	green  = "32"
+	yellow = "33"
 
 	markDone    = "✓"
 	markFailed  = "✗"
@@ -203,7 +204,7 @@ func bar(complete, total int64) string {
 
 var escape = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b.`)
 
-func clean(line string) string {
+func Clean(line string) string {
 	line = escape.ReplaceAllString(line, "")
 	return strings.Map(func(c rune) rune {
 		switch {

@@ -80,7 +80,8 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		"ContainerLogs": func(f *orchestratortest.Fake) error {
 			return f.ContainerLogs(ctx, "acme/main/shop/web-1/web", orchestrator.LogOptions{}, &bytes.Buffer{})
 		},
-		"Apps":    func(f *orchestratortest.Fake) error { _, err := f.Apps(ctx); return err },
+		"Environments": func(f *orchestratortest.Fake) error { _, err := f.Environments(ctx); return err },
+		"Apps":         func(f *orchestratortest.Fake) error { _, err := f.Apps(ctx); return err },
 		"Running": func(f *orchestratortest.Fake) error { _, err := f.Running(ctx); return err },
 		"Preflight": func(f *orchestratortest.Fake) error {
 			_, err := f.Preflight(ctx, host, orchestrator.NodeRequest{Name: "node-9"})
@@ -252,7 +253,8 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 				_, err2 := f.Running(ctx)
 				_, err3 := f.Nodes(ctx)
 				_, err4 := f.ConsoleToken(ctx)
-				if err := errors.Join(err1, err2, err3); err != nil {
+				_, err5 := f.Environments(ctx)
+				if err := errors.Join(err1, err2, err3, err5); err != nil {
 					t.Error(err)
 				}
 				_ = err4
@@ -1615,6 +1617,19 @@ func TestSequencesOfDeploysAndRemovalsOfTheFakeOverTwoEnvironmentsMatchAModel(t 
 					t.Fatalf("seed %d, step %d: Environment of %s: %t, %v; the model has it: %t", seed, step, environment, has, err, environments[environment])
 				}
 			}
+			gotEnvs, err := f.Environments(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wantEnvs []model.EnvironmentRef
+			for _, environment := range []string{"prod", "staging"} {
+				if environments[environment] {
+					wantEnvs = append(wantEnvs, model.EnvironmentRef{Project: "acme", Name: environment})
+				}
+			}
+			if !slices.Equal(gotEnvs, wantEnvs) {
+				t.Fatalf("seed %d, step %d: Environments lists %v, the model has %v", seed, step, gotEnvs, wantEnvs)
+			}
 			want := slices.SortedFunc(maps.Keys(replicas), model.AppRef.Compare)
 			var got []model.AppRef
 			for _, a := range apps {
@@ -2115,5 +2130,58 @@ func TestTheFakeRefusesAnEnvironmentThatGetsAnAppWhileItsFirstIsRemoved(t *testi
 	}
 	if now, err := f.Environment(ctx, "acme", "old"); err != nil || len(now.Apps) != 2 || now.Apps[0].Name != "late" || now.Apps[1].Name != "web" {
 		t.Errorf("after the refusal the environment is %+v, %v; want the app come since and the one not yet removed", now, err)
+	}
+}
+
+func TestTheFakeListsEnvironmentsIncludingEmptyOnesInOrder(t *testing.T) {
+	ctx := context.Background()
+	silent := func(orchestrator.Progress) {}
+	var empty orchestratortest.Fake
+	if got, err := empty.Environments(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("Environments on an empty fake: %v, %v; want none", got, err)
+	}
+
+	f := cluster(t)
+	if err := f.Deploy(ctx, model.App{Project: "blog", Environment: "prod", Name: "site"}, silent); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "staging", Name: "api"}, silent); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.Environments(ctx)
+	want := []model.EnvironmentRef{
+		{Project: "acme", Name: "main"},
+		{Project: "acme", Name: "old"},
+		{Project: "acme", Name: "staging"},
+		{Project: "blog", Name: "prod"},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("Environments: %v, %v; want %v", got, err, want)
+	}
+
+	if err := removeEnvironmentOf(f, ctx, "acme", "old", silent); err != nil {
+		t.Fatal(err)
+	}
+	got, err = f.Environments(ctx)
+	want = []model.EnvironmentRef{
+		{Project: "acme", Name: "main"},
+		{Project: "acme", Name: "staging"},
+		{Project: "blog", Name: "prod"},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("Environments after RemoveEnvironment: %v, %v; want %v", got, err, want)
+	}
+
+	cause := errors.New("stopped")
+	ended, cancel := context.WithCancelCause(ctx)
+	cancel(cause)
+	if _, err := f.Environments(ended); !errors.Is(err, cause) {
+		t.Errorf("Environments on an ended context: %v, want %v", err, cause)
+	}
+
+	down := errors.New("down")
+	f.Fail("Environments", down)
+	if _, err := f.Environments(ctx); !errors.Is(err, down) {
+		t.Errorf("Environments told to fail: %v, want %v", err, down)
 	}
 }
