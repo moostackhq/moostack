@@ -136,6 +136,7 @@ type fakeOrchestrator struct {
 	failRemovalAt             map[orchestrator.Step]error
 	onRunConsole              func()
 	zotAtInstalling           bool
+	checkZotAtInstalling      bool
 	lingers                   bool
 	addEnded                  error
 	zotStoppedAsItUninstalled bool
@@ -230,7 +231,7 @@ func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, 
 	err := o.Fake.AddNode(ctx, host, n, func(p orchestrator.Progress) {
 		s := p.Step
 		step(p)
-		if s == orchestrator.Installing {
+		if s == orchestrator.Installing && o.checkZotAtInstalling {
 			time.Sleep(20 * time.Millisecond)
 			if o.c.ran(h.target, "zot serve") {
 				o.zotAtInstalling = true

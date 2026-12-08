@@ -14,6 +14,7 @@ import (
 )
 
 func TestUpload(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "op")
 	ctx := testContext(t)
 	c, err := sshclient.Dial(ctx, d.node(), h.options())
@@ -163,6 +164,7 @@ func TestUpload(t *testing.T) {
 // TestEachUploadHasItsOwnTrailer checks that the trailer marking a
 // complete upload differs every time, so no content can end in it.
 func TestEachUploadHasItsOwnTrailer(t *testing.T) {
+	t.Parallel()
 	s, p, n := inProcessPool(t)
 	ctx := testContext(t)
 	c, err := p.Client(ctx, n)

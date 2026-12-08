@@ -28,6 +28,7 @@ func consoleOn(t *testing.T, c *fakeCluster, home string, browser error) (stdout
 }
 
 func TestConsolePrintsTheURLAndATokenAndOpensTheBrowser(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	stdout, stderr, opened, err := consoleOn(t, c, home, nil)
@@ -52,6 +53,7 @@ func TestConsolePrintsTheURLAndATokenAndOpensTheBrowser(t *testing.T) {
 }
 
 func TestEachConsoleGetsAnotherToken(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	first, _, _, _ := consoleOn(t, c, home, nil)
@@ -62,6 +64,7 @@ func TestEachConsoleGetsAnotherToken(t *testing.T) {
 }
 
 func TestConsoleOfANodeWithoutAPublicAddressIsAtItsPrivateOne(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h1"].public = netip.Addr{}
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -75,6 +78,7 @@ func TestConsoleOfANodeWithoutAPublicAddressIsAtItsPrivateOne(t *testing.T) {
 }
 
 func TestConsoleWaitsUntilTheLoginPageAnswers(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	synctest.Test(t, func(t *testing.T) {
@@ -97,6 +101,7 @@ func TestConsoleWaitsUntilTheLoginPageAnswers(t *testing.T) {
 }
 
 func TestConsoleGivesUpAfter2MinutesOnAnIngressThatStalls(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	synctest.Test(t, func(t *testing.T) {
@@ -119,6 +124,7 @@ func TestConsoleGivesUpAfter2MinutesOnAnIngressThatStalls(t *testing.T) {
 }
 
 func TestConsoleGivesUpOnALoginPageThatDoesntAnswerIn2Minutes(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	synctest.Test(t, func(t *testing.T) {
@@ -138,6 +144,7 @@ func TestConsoleGivesUpOnALoginPageThatDoesntAnswerIn2Minutes(t *testing.T) {
 }
 
 func TestABrowserThatCantBeOpenedIsNoError(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	stdout, stderr, _, err := consoleOn(t, c, home, errors.New("exec: \"xdg-open\": executable file not found in $PATH"))
@@ -150,6 +157,7 @@ func TestABrowserThatCantBeOpenedIsNoError(t *testing.T) {
 }
 
 func TestConsoleRefusesAClusterWithoutNodesAndAnArgument(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	if _, _, _, err := consoleOn(t, c, home, nil); err == nil || !strings.Contains(err.Error(), "cluster prod has no nodes yet") {
 		t.Errorf("mooctl console on a cluster without nodes: %v", err)
@@ -160,6 +168,7 @@ func TestConsoleRefusesAClusterWithoutNodesAndAnArgument(t *testing.T) {
 }
 
 func TestConsoleWaitsForAConsoleThatIsntRunningAndIssuesNoTokenMeanwhile(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	image := c.consoleRuns
@@ -194,6 +203,7 @@ func TestConsoleWaitsForAConsoleThatIsntRunningAndIssuesNoTokenMeanwhile(t *test
 }
 
 func TestTheConsolesURLIsItsLoginPageAtTheAddress(t *testing.T) {
+	t.Parallel()
 	for address, want := range map[string]string{
 		"203.0.113.7": "https://203.0.113.7/console/login",
 		"2001:db8::7": "https://[2001:db8::7]/console/login",
@@ -205,6 +215,7 @@ func TestTheConsolesURLIsItsLoginPageAtTheAddress(t *testing.T) {
 }
 
 func TestConsoleFailsWhenATokenCantBeRead(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.orch.Fail("ConsoleToken", errors.New("the console isn't running"))
@@ -218,6 +229,7 @@ func TestConsoleFailsWhenATokenCantBeRead(t *testing.T) {
 }
 
 func TestConsoleInterruptedWhileItWaitsFailsWithTheCauseEveryTime(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.stopConsole()
@@ -246,6 +258,7 @@ func (h *lineHook) Write(p []byte) (int, error) {
 }
 
 func TestWhatConsolePrints(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	run := func(t *testing.T) string {
 		t.Helper()
@@ -272,6 +285,7 @@ func TestWhatConsolePrints(t *testing.T) {
 }
 
 func TestConsoleInterruptedWhileItGetsTheTokenFailsWithTheCauseAloneAndPrintsNoToken(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	ctx, cancel := context.WithCancelCause(t.Context())

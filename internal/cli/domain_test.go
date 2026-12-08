@@ -66,6 +66,7 @@ func headOf(t testing.TB, home string) string {
 }
 
 func TestClusterDomainSetsTheDomainOnceTheConsoleAnswersAtItsName(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	dials := len(c.ingressDials)
 	stdout, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com")
@@ -109,6 +110,7 @@ func TestClusterDomainSetsTheDomainOnceTheConsoleAnswersAtItsName(t *testing.T) 
 }
 
 func TestClusterDomainAsksForTheLoginPageAtTheAddressesTheNameResolvesTo(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("198.51.100.7"), netip.MustParseAddr("2001:db8::7")}
 	dials := len(c.ingressDials)
@@ -129,6 +131,7 @@ func withRemote(t testing.TB, c *fakeCluster, home string) string {
 }
 
 func TestClusterDomainIsPushedToTheRemote(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	remote := withRemote(t, c, home)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
@@ -140,6 +143,7 @@ func TestClusterDomainIsPushedToTheRemote(t *testing.T) {
 }
 
 func TestClusterDomainWithoutADomainPrintsTheOneThatIsSetOrSaysThereIsNone(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	stdout, _, err := domainOn(t, t.Context(), c, home)
 	if err == nil || err.Error() != "cluster prod has no cluster domain; set one with mooctl cluster domain <domain>" || stdout != "" {
@@ -159,6 +163,7 @@ func TestClusterDomainWithoutADomainPrintsTheOneThatIsSetOrSaysThereIsNone(t *te
 }
 
 func TestClusterDomainPrintsTheRecordToCreateAndChangesNothingWhenTheConsolesNameResolvesToNothing(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h2"].public = netip.MustParseAddr("192.0.2.11")
 	c.hosts["root@h3"].public = netip.Addr{}
@@ -181,6 +186,7 @@ func TestClusterDomainPrintsTheRecordToCreateAndChangesNothingWhenTheConsolesNam
 }
 
 func TestClusterDomainOfNodesWithoutPublicAddressesNamesTheirPrivateOnesInTheRecord(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h1"].public = netip.Addr{}
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -191,6 +197,7 @@ func TestClusterDomainOfNodesWithoutPublicAddressesNamesTheirPrivateOnesInTheRec
 }
 
 func TestClusterDomainFailsOnALookupThatFailsAndChangesNothing(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	head, calls := headOf(t, home), len(c.orch.made(""))
 	for failure, want := range map[error]string{
@@ -210,6 +217,7 @@ func TestClusterDomainFailsOnALookupThatFailsAndChangesNothing(t *testing.T) {
 }
 
 func TestClusterDomainTakesTheRouteAwayAndRecordsNothingWhenTheConsoleNeverAnswersAtItsName(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		set        func(c *fakeCluster)
 		want, said string
@@ -251,6 +259,7 @@ func TestClusterDomainTakesTheRouteAwayAndRecordsNothingWhenTheConsoleNeverAnswe
 }
 
 func TestClusterDomainSaysEachReasonItWaitsOnceAndSetsTheDomainWhenTheConsoleAnswers(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	synctest.Test(t, func(t *testing.T) {
 		c.pageProbes, c.consolePageAfter = 0, 3
@@ -272,6 +281,7 @@ func TestClusterDomainSaysEachReasonItWaitsOnceAndSetsTheDomainWhenTheConsoleAns
 }
 
 func TestClusterDomainInterruptedWhileItWaitsLeavesNoRouteAndSucceedsWhenRunAgain(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	head := headOf(t, home)
 	c.consolePageAfter = 1 << 30
@@ -298,6 +308,7 @@ func TestClusterDomainInterruptedWhileItWaitsLeavesNoRouteAndSucceedsWhenRunAgai
 }
 
 func TestClusterDomainRecordsNothingWhenTheRouteCantBeAddedAndSaysWhenItCantBeTakenAway(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	head := headOf(t, home)
 	c.orch.Fail("ServeConsoleAt", errors.New("the control plane's disk is full"))
@@ -329,6 +340,7 @@ func TestClusterDomainRecordsNothingWhenTheRouteCantBeAddedAndSaysWhenItCantBeTa
 }
 
 func TestClusterDomainOfTheDomainThatIsSetChangesNothingAndSaysSo(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -353,6 +365,7 @@ const (
 )
 
 func TestClusterDomainRefusesAnotherDomainThanTheOneThatIsSetWithoutYes(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	c.dns["console.c2.example.com"] = c.dns["console.c1.example.com"]
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
@@ -369,6 +382,7 @@ func TestClusterDomainRefusesAnotherDomainThanTheOneThatIsSetWithoutYes(t *testi
 }
 
 func TestClusterDomainRefusesWhatIsNoDomainBeforeAnythingElse(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	head, calls, connections := headOf(t, home), len(c.orch.made("")), c.orch.hosts
 	for domain, want := range map[string]string{
@@ -395,6 +409,7 @@ func TestClusterDomainRefusesWhatIsNoDomainBeforeAnythingElse(t *testing.T) {
 }
 
 func TestClusterDomainRefusesAClusterWithoutNodesAndOneWhoseLockIsHeld(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
 	if _, _, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err == nil || !strings.Contains(err.Error(), "cluster prod has no nodes yet") {
@@ -415,6 +430,7 @@ func TestClusterDomainRefusesAClusterWithoutNodesAndOneWhoseLockIsHeld(t *testin
 }
 
 func TestClusterDomainSeesADomainThatAnotherMachineSetMeanwhile(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	c.dns["console.c2.example.com"] = c.dns["console.c1.example.com"]
 	remote := withRemote(t, c, home)
@@ -447,6 +463,7 @@ func TestClusterDomainSeesADomainThatAnotherMachineSetMeanwhile(t *testing.T) {
 }
 
 func TestConsoleOfAClusterWithADomainIsAtItsName(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -465,6 +482,7 @@ func TestConsoleOfAClusterWithADomainIsAtItsName(t *testing.T) {
 }
 
 func TestWhatClusterDomainPrints(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	run := func(args ...string) string {
 		t.Helper()
@@ -490,6 +508,7 @@ func TestWhatClusterDomainPrints(t *testing.T) {
 }
 
 func TestAControlPlaneAddedToAClusterWithADomainServesTheConsoleAtItsName(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -516,6 +535,7 @@ func TestAControlPlaneAddedToAClusterWithADomainServesTheConsoleAtItsName(t *tes
 }
 
 func TestAControlPlaneWhoseConsoleCantBeServedAtTheDomainIsNotAdded(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -532,6 +552,7 @@ func TestAControlPlaneWhoseConsoleCantBeServedAtTheDomainIsNotAdded(t *testing.T
 }
 
 func TestClusterDomainOfADomainWrittenButNotCommittedCommitsRecordsAndPushesIt(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	remote := withRemote(t, c, home)
 	d := prodDir(t, home)
@@ -559,6 +580,7 @@ func TestClusterDomainOfADomainWrittenButNotCommittedCommitsRecordsAndPushesIt(t
 }
 
 func TestClusterDomainRefusesAClusterWhoseControlPlaneChangedOrThatAppliedACommitTheDirectoryLacks(t *testing.T) {
+	t.Parallel()
 	t.Run("the control plane changed in the remote", func(t *testing.T) {
 		c, home := prodWithANode(t)
 		remote := withRemote(t, c, home)
@@ -605,6 +627,7 @@ func TestClusterDomainRefusesAClusterWhoseControlPlaneChangedOrThatAppliedACommi
 }
 
 func TestClusterDomainWhoseLockIsLostWhileItWaitsEndsAndTakesTheRouteAway(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	head := headOf(t, home)
 	c.consolePageAfter = 1 << 30
@@ -623,6 +646,7 @@ func TestClusterDomainWhoseLockIsLostWhileItWaitsEndsAndTakesTheRouteAway(t *tes
 }
 
 func TestClusterDomainInterruptedBeforeItWaitsFailsWithTheInterruptAndLeavesNothing(t *testing.T) {
+	t.Parallel()
 	t.Run("while the name is looked up", func(t *testing.T) {
 		c, home := prodWithANode(t)
 		head := headOf(t, home)
@@ -657,6 +681,7 @@ func TestClusterDomainInterruptedBeforeItWaitsFailsWithTheInterruptAndLeavesNoth
 }
 
 func TestClusterDomainWhoseClusterFileCantBeWrittenTakesTheRouteAway(t *testing.T) {
+	t.Parallel()
 	if os.Getuid() == 0 {
 		t.Skip("root writes to a directory that isn't writable")
 	}
@@ -679,6 +704,7 @@ func TestClusterDomainWhoseClusterFileCantBeWrittenTakesTheRouteAway(t *testing.
 }
 
 func TestClusterDomainAsksTheNextAddressOfTheNameWhenOneRefusesOrNeverAnswers(t *testing.T) {
+	t.Parallel()
 	down := []string{"203.0.113.9", "203.0.113.10", "203.0.113.11", "203.0.113.12", "203.0.113.13"}
 	for name, tc := range map[string]struct {
 		down  func(c *fakeCluster) map[string]bool
@@ -720,6 +746,7 @@ func TestClusterDomainAsksTheNextAddressOfTheNameWhenOneRefusesOrNeverAnswers(t 
 }
 
 func TestClusterDomainRecordsNothingWhenTheCertificateOfTheNameIsOutOfDate(t *testing.T) {
+	t.Parallel()
 	for name, set := range map[string]func(c *fakeCluster){
 		"ended":           func(c *fakeCluster) { c.hostCertificateEnded = true },
 		"not started yet": func(c *fakeCluster) { c.hostCertificateEarly = true },
@@ -740,6 +767,7 @@ func TestClusterDomainRecordsNothingWhenTheCertificateOfTheNameIsOutOfDate(t *te
 }
 
 func TestClusterDomainOfTheDomainThatIsSetNeedsTheLockAndTheControlPlane(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -765,6 +793,7 @@ func TestClusterDomainOfTheDomainThatIsSetNeedsTheLockAndTheControlPlane(t *test
 }
 
 func TestClusterDomainOfADomainTheRemoteNoLongerHasSaysToRunAgainAndThenSetsIt(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	remote := withRemote(t, c, home)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
@@ -801,6 +830,7 @@ func TestClusterDomainOfADomainTheRemoteNoLongerHasSaysToRunAgainAndThenSetsIt(t
 }
 
 func TestTheRecordsToCreateAreOnePerAddressOfEachKind(t *testing.T) {
+	t.Parallel()
 	node := func(public, private string) clusterdir.Node {
 		n := clusterdir.Node{PrivateAddress: netip.MustParseAddr(private)}
 		if public != "" {
@@ -816,6 +846,7 @@ func TestTheRecordsToCreateAreOnePerAddressOfEachKind(t *testing.T) {
 }
 
 func TestClusterDomainTakesALookupOfNoAddressForANameThatDoesntResolve(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	head := headOf(t, home)
 	c.lookupEmpty = true
@@ -830,6 +861,7 @@ func TestClusterDomainTakesALookupOfNoAddressForANameThatDoesntResolve(t *testin
 }
 
 func TestWithoutALookupOfItsOwnTheMachinesResolverIsAsked(t *testing.T) {
+	t.Parallel()
 	resolved, err := lookup(t.Context(), Env{}, "localhost")
 	if err != nil || len(resolved) == 0 {
 		t.Fatalf("localhost resolves to %v: %v", resolved, err)
@@ -923,6 +955,7 @@ func lastMessage(t testing.TB, home string) string {
 }
 
 func TestClusterDomainGivesEachContainerThatAsksItsDefaultHostWithoutADeploy(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	hasApp(t, c)
 	calls := len(c.orch.made(""))
@@ -938,6 +971,7 @@ func TestClusterDomainGivesEachContainerThatAsksItsDefaultHostWithoutADeploy(t *
 }
 
 func TestAChangeAndARemovalWithoutYesAreRefusedWithNothingChanged(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	if _, _, err := domainOn(t, t.Context(), c, home, "--remove"); err == nil || err.Error() != "removing the cluster domain of prod takes the console's name and every default host away; pass --yes to remove it" {
 		t.Errorf("mooctl cluster domain --remove of a cluster without a domain: %v", err)
@@ -964,6 +998,7 @@ func TestAChangeAndARemovalWithoutYesAreRefusedWithNothingChanged(t *testing.T) 
 }
 
 func TestAChangeWithYesMovesTheConsoleAndEveryDefaultHostAtOnce(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	remote := withRemote(t, c, home)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
@@ -999,6 +1034,7 @@ func TestAChangeWithYesMovesTheConsoleAndEveryDefaultHostAtOnce(t *testing.T) {
 }
 
 func TestAChangeWhoseLookupOrConsoleFailsLeavesTheClusterOnTheOldDomain(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -1039,6 +1075,7 @@ func TestAChangeWhoseLookupOrConsoleFailsLeavesTheClusterOnTheOldDomain(t *testi
 }
 
 func TestADomainUnderWhichADefaultHostIsServedAlreadyLeavesTheClusterAsItWas(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c2.example.com"}}}
 	if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
@@ -1067,6 +1104,7 @@ func TestADomainUnderWhichADefaultHostIsServedAlreadyLeavesTheClusterAsItWas(t *
 }
 
 func TestAChangeInterruptedOrFailingAsItMovesTheDefaultHostsIsBackOnTheOldDomainAndRunAgainMoves(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -1107,6 +1145,7 @@ func TestAChangeInterruptedOrFailingAsItMovesTheDefaultHostsIsBackOnTheOldDomain
 }
 
 func TestAChangeKilledAfterTheDomainIsRecordedAndRunAgainEndsWithEveryHostOnTheNewDomain(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -1125,6 +1164,7 @@ func TestAChangeKilledAfterTheDomainIsRecordedAndRunAgainEndsWithEveryHostOnTheN
 }
 
 func TestARemovalTakesAwayTheConsolesNameAndEveryDefaultHostAndADomainSetAgainBringsThemBack(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	remote := withRemote(t, c, home)
 	without, err := os.ReadFile(filepath.Join(prodDir(t, home).Path, clusterdir.FileName))
@@ -1169,6 +1209,7 @@ func TestARemovalTakesAwayTheConsolesNameAndEveryDefaultHostAndADomainSetAgainBr
 }
 
 func TestARemovalOfAClusterWithoutADomainTakesAwayWhatAKilledMooctlLeft(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	head := headOf(t, home)
 	ctx := t.Context()
@@ -1186,6 +1227,7 @@ func TestARemovalOfAClusterWithoutADomainTakesAwayWhatAKilledMooctlLeft(t *testi
 }
 
 func TestARemovalThatFailsSaysToRunItAgainAndThenFinishes(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{"ServeConsoleAt", "ServeDefaultHostsUnder"} {
 		t.Run(method, func(t *testing.T) {
 			c, home := prodWithApps(t)
@@ -1211,6 +1253,7 @@ func TestARemovalThatFailsSaysToRunItAgainAndThenFinishes(t *testing.T) {
 }
 
 func TestADomainWhoseClusterFileCantBeWrittenOnceTheDefaultHostsMovedMovesThemBack(t *testing.T) {
+	t.Parallel()
 	if os.Getuid() == 0 {
 		t.Skip("root writes to a directory that isn't writable")
 	}
@@ -1254,6 +1297,7 @@ func TestADomainWhoseClusterFileCantBeWrittenOnceTheDefaultHostsMovedMovesThemBa
 }
 
 func TestAChangeOrARemovalOfADomainThatAnotherMachineChangedMeanwhileIsRefused(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{{"--remove", "--yes"}, {"c3.example.com", "--yes"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			c, home := prodWithApps(t)
@@ -1295,6 +1339,7 @@ func TestAChangeOrARemovalOfADomainThatAnotherMachineChangedMeanwhileIsRefused(t
 }
 
 func TestARemovalWrittenButNotCommittedCommitsRecordsAndPushesIt(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	remote := withRemote(t, c, home)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
@@ -1319,6 +1364,7 @@ func TestARemovalWrittenButNotCommittedCommitsRecordsAndPushesIt(t *testing.T) {
 }
 
 func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
+	t.Parallel()
 	broken := errors.New("the control plane's disk is full")
 	t.Run("the console of a change", func(t *testing.T) {
 		c, home := prodWithApps(t)
@@ -1380,6 +1426,7 @@ func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
 }
 
 func TestARemovalWhoseConsolesRouteCantBeRemovedNamesTheHostAndTheCommand(t *testing.T) {
+	t.Parallel()
 	for was, want := range map[string]string{
 		"c1.example.com": "removing the console's route at console.c1.example.com: the control plane's disk is full; run mooctl cluster domain --remove --yes again",
 		"":               "removing the console's route at any name: the control plane's disk is full; run mooctl cluster domain --remove --yes again",
@@ -1400,6 +1447,7 @@ func TestARemovalWhoseConsolesRouteCantBeRemovedNamesTheHostAndTheCommand(t *tes
 }
 
 func TestARemovalWhoseClusterFileCantBeWrittenNamesTheCommandAndRunAgainFinishes(t *testing.T) {
+	t.Parallel()
 	if os.Getuid() == 0 {
 		t.Skip("root writes to a directory that isn't writable")
 	}
@@ -1428,6 +1476,7 @@ func TestARemovalWhoseClusterFileCantBeWrittenNamesTheCommandAndRunAgainFinishes
 }
 
 func TestARemovalOfADomainThatAnotherMachineRemovedMeanwhileNamesTheHostItTakesAway(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	remote := withRemote(t, c, home)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
@@ -1457,6 +1506,7 @@ func TestARemovalOfADomainThatAnotherMachineRemovedMeanwhileNamesTheHostItTakesA
 }
 
 func TestARemovalInterruptedBetweenItsCallsSaysTheCommandAndRunAgainFinishes(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
@@ -1480,6 +1530,7 @@ func TestARemovalInterruptedBetweenItsCallsSaysTheCommandAndRunAgainFinishes(t *
 }
 
 func TestAfterAChangeKilledBetweenItsEffectsEitherDomainGivenAgainPutsTheClusterOnIt(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for cut, leave := range map[string]func(f *orchestratortest.Fake) error{
 		"once the console moved": func(f *orchestratortest.Fake) error { return f.ServeConsoleAt(ctx, "console.c2.example.com") },
@@ -1506,6 +1557,7 @@ func TestAfterAChangeKilledBetweenItsEffectsEitherDomainGivenAgainPutsTheCluster
 }
 
 func TestSequencesOfDomainCommandsLeaveTheClusterOnOneDomain(t *testing.T) {
+	t.Parallel()
 	domains := []string{"c1.example.com", "c2.example.com"}
 	failed, refused, done := 0, 0, 0
 	for seed := range uint64(6) {
@@ -1574,6 +1626,7 @@ func TestSequencesOfDomainCommandsLeaveTheClusterOnOneDomain(t *testing.T) {
 }
 
 func TestAChangeAndARemovalWhileAnotherOperationHoldsTheLockAreRefusedWithNothingChanged(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithApps(t)
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)

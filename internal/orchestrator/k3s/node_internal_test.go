@@ -54,6 +54,7 @@ func factsOf(t *testing.T, addrs []string, routes ...string) facts {
 }
 
 func TestParseFacts(t *testing.T) {
+	t.Parallel()
 	f := factsOf(t, []string{"lo 127.0.0.1/8", "eth0 192.0.2.10/32", "eth0:1 10.19.0.5/16", "ens10@if3 10.0.0.2/32"}, "eth0")
 	if f.architecture != "amd64" || f.memoryMiB != 1966 || !f.systemd || f.k3s {
 		t.Errorf("facts = %+v", f)
@@ -78,6 +79,7 @@ func TestParseFacts(t *testing.T) {
 }
 
 func TestCheckRefusesHostsThatCantBeNodes(t *testing.T) {
+	t.Parallel()
 	for name, out := range map[string]string{
 		"architecture": "arch=riscv64\nmem_kib=2000000\nsystemd=yes\nhas=curl\nhas=flock\nhas=ip\n",
 		"no systemd":   "arch=x86_64\nmem_kib=2000000\nhas=curl\nhas=flock\nhas=ip\n",
@@ -101,6 +103,7 @@ func TestCheckRefusesHostsThatCantBeNodes(t *testing.T) {
 }
 
 func TestPrivateAddress(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name   string
 		addrs  []string
@@ -128,6 +131,7 @@ func TestPrivateAddress(t *testing.T) {
 }
 
 func TestPrivateAddressRefusesWhenItCantTell(t *testing.T) {
+	t.Parallel()
 	none := factsOf(t, []string{"lo 127.0.0.1/8", "eth0 192.0.2.10/32", "docker0 172.17.0.1/16"}, "eth0")
 	if _, err := none.privateAddress(netip.Addr{}); err == nil || !strings.Contains(err.Error(), "--private-address") {
 		t.Errorf("no private address: err = %v", err)
@@ -147,6 +151,7 @@ func TestPrivateAddressRefusesWhenItCantTell(t *testing.T) {
 }
 
 func TestMemory(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		mib                    int
 		controlPlane           bool
@@ -167,6 +172,7 @@ func TestMemory(t *testing.T) {
 }
 
 func TestMemoryDropInLeavesGOGCToGoWithoutOne(t *testing.T) {
+	t.Parallel()
 	if got := memoryDropIn("", "1600MiB"); strings.Contains(got, "GOGC") || !strings.Contains(got, "Environment=GOMEMLIMIT=1600MiB") {
 		t.Errorf("drop-in:\n%s", got)
 	}
@@ -176,6 +182,7 @@ func TestMemoryDropInLeavesGOGCToGoWithoutOne(t *testing.T) {
 }
 
 func TestConfigs(t *testing.T) {
+	t.Parallel()
 	n := model.Node{Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10"}
 	agent := agentConfig(n, netip.MustParseAddr("10.0.0.2"), "K10::server:abc")
 	for _, want := range []string{"server: https://10.0.0.2:6443", "token: K10::server:abc", "node-ip: 10.0.0.3", "flannel-iface: ens10", "node-name: node2"} {
@@ -190,6 +197,7 @@ func TestConfigs(t *testing.T) {
 }
 
 func TestKubeletConfigReservesMemoryForK3s(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		mib          int
 		controlPlane bool
@@ -209,6 +217,7 @@ func TestKubeletConfigReservesMemoryForK3s(t *testing.T) {
 }
 
 func TestCheckWantsMemoryForTheRole(t *testing.T) {
+	t.Parallel()
 	facts := func(mib int) facts {
 		f, err := parseFacts(fmt.Sprintf("arch=x86_64\nmem_kib=%d\nsystemd=yes\nhas=curl\nhas=flock\nhas=ip\n", mib*1024))
 		if err != nil {
@@ -231,6 +240,7 @@ func TestCheckWantsMemoryForTheRole(t *testing.T) {
 }
 
 func TestPrivateAddressOverrideMustBePrivateIPv4(t *testing.T) {
+	t.Parallel()
 	f := factsOf(t, []string{"eth0 203.0.113.10/32", "ens10 10.0.0.2/32"}, "eth0")
 	if _, err := f.privateAddress(netip.MustParseAddr("203.0.113.10")); err == nil {
 		t.Error("a public address was taken")
@@ -244,6 +254,7 @@ func TestPrivateAddressOverrideMustBePrivateIPv4(t *testing.T) {
 }
 
 func TestServerConfigBindsThePrivateAddressAndSetsAnAgentToken(t *testing.T) {
+	t.Parallel()
 	got := serverConfig(model.Node{Name: "node1", PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10"}, "agenttoken")
 	for _, want := range []string{"bind-address: 10.0.0.2", "advertise-address: 10.0.0.2", "node-ip: 10.0.0.2", "agent-token: agenttoken"} {
 		if !strings.Contains(got, want) {
@@ -253,6 +264,7 @@ func TestServerConfigBindsThePrivateAddressAndSetsAnAgentToken(t *testing.T) {
 }
 
 func TestOnlyTheServerConfigTurnsOffMetricsServer(t *testing.T) {
+	t.Parallel()
 	n := model.Node{Name: "node1", PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10"}
 	if got := serverConfig(n, "t"); !strings.Contains(got, "\ndisable:\n    - metrics-server\n") {
 		t.Errorf("the server config doesn't disable metrics-server:\n%s", got)
@@ -263,6 +275,7 @@ func TestOnlyTheServerConfigTurnsOffMetricsServer(t *testing.T) {
 }
 
 func TestInstallScriptNeedsAChecksumOfTheVersionsScript(t *testing.T) {
+	t.Parallel()
 	if _, err := installScript("v0.0.0+k3s1", agentRole); err == nil {
 		t.Error("a version without a checksum was taken")
 	}
@@ -278,6 +291,7 @@ func TestInstallScriptNeedsAChecksumOfTheVersionsScript(t *testing.T) {
 }
 
 func TestNodeScriptsParse(t *testing.T) {
+	t.Parallel()
 	install, _ := installScript("v1.37.2+k3s1", controlPlaneRole)
 	scripts := map[string]string{
 		"facts":          factsScript,
@@ -300,6 +314,7 @@ func TestNodeScriptsParse(t *testing.T) {
 }
 
 func TestUninstallRemovesOnlyWhatMooctlWrote(t *testing.T) {
+	t.Parallel()
 	agent := uninstallScript(agentRole)
 	for _, never := range []string{"/var/lib/moostack", "/etc/moostack", "rm -rf"} {
 		if strings.Contains(agent, never) {
@@ -315,6 +330,7 @@ func TestUninstallRemovesOnlyWhatMooctlWrote(t *testing.T) {
 }
 
 func TestTheFilesOfANodeNameTheRegistryAndUninstallRemovesEachOfThem(t *testing.T) {
+	t.Parallel()
 	for _, r := range []role{controlPlaneRole, agentRole} {
 		n := model.Node{Name: "node2", ControlPlane: r.controlPlane, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 4096, GOMEMLIMIT: "409MiB"}
 		files := map[string]string{}
@@ -332,6 +348,7 @@ func TestTheFilesOfANodeNameTheRegistryAndUninstallRemovesEachOfThem(t *testing.
 }
 
 func TestTheWaitsForAnInstallFindARunningOne(t *testing.T) {
+	t.Parallel()
 	install, err := installScript("v1.37.2+k3s1", agentRole)
 	if err != nil {
 		t.Fatal(err)
@@ -351,6 +368,7 @@ func TestTheWaitsForAnInstallFindARunningOne(t *testing.T) {
 }
 
 func TestUninstallDoesntWaitForItself(t *testing.T) {
+	t.Parallel()
 	for _, role := range []role{controlPlaneRole, agentRole} {
 		script := uninstallScript(role)
 		m := regexp.MustCompile(`pgrep -f '([^']+)'`).FindStringSubmatch(script)
@@ -367,6 +385,7 @@ func TestUninstallDoesntWaitForItself(t *testing.T) {
 }
 
 func TestPublicAddress(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name   string
 		addrs  []string
@@ -393,6 +412,7 @@ func TestPublicAddress(t *testing.T) {
 }
 
 func TestConfigsNameThePublicAddressAsExternal(t *testing.T) {
+	t.Parallel()
 	n := model.Node{Name: "node1", PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10"}
 	for name, config := range map[string]string{"server": serverConfig(n, "t"), "agent": agentConfig(n, n.PrivateAddress, "t")} {
 		if strings.Contains(config, "node-external-ip") {
@@ -408,6 +428,7 @@ func TestConfigsNameThePublicAddressAsExternal(t *testing.T) {
 }
 
 func TestTraefikConfigKeepsTheVisitorsAddress(t *testing.T) {
+	t.Parallel()
 	var config struct {
 		Spec struct {
 			ValuesContent string `yaml:"valuesContent"`
@@ -445,6 +466,7 @@ func TestTraefikConfigKeepsTheVisitorsAddress(t *testing.T) {
 }
 
 func TestTheCauseOfACutOffCallKeepsWhatItsUndoLeft(t *testing.T) {
+	t.Parallel()
 	cause := errors.New("the operation lock is lost")
 	ended, cancel := context.WithCancelCause(context.Background())
 	cancel(cause)
@@ -557,6 +579,7 @@ func FuzzTheMessagesOfACommand(f *testing.F) {
 }
 
 func TestAShellReadsBackWhatIsQuoted(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
@@ -585,6 +608,7 @@ func TestAShellReadsBackWhatIsQuoted(t *testing.T) {
 }
 
 func TestTheFilesOfANodeHoldTheEmailAndTheNamesAsGiven(t *testing.T) {
+	t.Parallel()
 	alphabet := []rune("ab01.-_@: '\"\\#{}[],&*!|>%\n\t\u0085\u2028\ufeffé")
 	rng := rand.New(rand.NewPCG(3, 4))
 	values := []string{"ops@example.com", "a\"\nspec:\n  selfSigned: {}", "x: y", "- a", "'", "\\", "#", "yes", "null", "~", "0755", "2024-01-02", "node1", "a.b-c", "\nnode1", "node1\t"}
@@ -641,6 +665,7 @@ func TestTheFilesOfANodeHoldTheEmailAndTheNamesAsGiven(t *testing.T) {
 }
 
 func TestTheBoundsOfANodesOperations(t *testing.T) {
+	t.Parallel()
 	for name, bound := range map[string][2]time.Duration{
 		"a drain":                       {drainTimeout, 3 * time.Minute},
 		"the wait for a node":           {readyTimeout, 10 * time.Minute},
@@ -716,6 +741,7 @@ func FuzzTheIssuerOfACluster(f *testing.F) {
 }
 
 func TestAConditionsMessageIsOneBoundedLine(t *testing.T) {
+	t.Parallel()
 	issuer := &unstructured.Unstructured{Object: map[string]any{"status": map[string]any{"conditions": []any{
 		map[string]any{"type": "Other", "status": "False", "message": "another condition's"},
 		map[string]any{"type": "Ready", "status": "Unknown", "message": "first line\n  second\x1b[31m line\ttabbed\r\n"},
@@ -747,6 +773,7 @@ func node(name string, joined int64, controlPlane bool, public string) *corev1.N
 }
 
 func TestThePublicAddressesOfAClustersNodes(t *testing.T) {
+	t.Parallel()
 	added := func(name, public string) model.Node {
 		n := model.Node{Name: name}
 		if public != "" {

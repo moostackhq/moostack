@@ -411,6 +411,7 @@ func mainIsGoneAndStagingLeft(t *testing.T, c *fakeCluster, when string) {
 }
 
 func TestRemovingAnEnvironmentRemovesEachOfItsAppsWithItsImagesAndThenTheEnvironment(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t, "web", "api")
 	before := len(c.orch.made(""))
 	out, err := typing(t, c, home, []string{"acme/main"}, "cluster", "environment", "remove", "acme/main")
@@ -425,6 +426,7 @@ func TestRemovingAnEnvironmentRemovesEachOfItsAppsWithItsImagesAndThenTheEnviron
 }
 
 func TestRemovingAnEnvironmentPrintsItsResultOnStandardOutputTheStepsOnStandardErrorAndAsksOnTheTerminal(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t)
 	var stdout, stderr, asked bytes.Buffer
 	env := fakeEnvFor(c, home, &stdout)
@@ -453,6 +455,7 @@ func TestRemovingAnEnvironmentPrintsItsResultOnStandardOutputTheStepsOnStandardE
 }
 
 func TestRemovingAnEnvironmentRefusesWhatItCantRemoveAndRemovesNothing(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t, "web")
 	var transcript strings.Builder
 	for _, tc := range []struct {
@@ -511,6 +514,7 @@ func TestRemovingAnEnvironmentRefusesWhatItCantRemoveAndRemovesNothing(t *testin
 }
 
 func TestRemovingAnEnvironmentNeedsATerminalBeforeItConnects(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t, "web")
 	before := len(c.orch.made(""))
 	out, err := onFake(t, c, home, "cluster", "environment", "remove", "acme/main")
@@ -523,6 +527,7 @@ func TestRemovingAnEnvironmentNeedsATerminalBeforeItConnects(t *testing.T) {
 }
 
 func TestRemovingAnEnvironmentWaitsForNoOtherOperation(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t, "web")
 	c.locked = true
 	out, err := typing(t, c, home, []string{"acme/main"}, "cluster", "environment", "remove", "acme/main")
@@ -568,6 +573,7 @@ func (o failingAt) RemoveEnvironment(ctx context.Context, e orchestrator.Environ
 }
 
 func TestARemovalOfAnEnvironmentThatFailsAtAnyCallOrRequestRemovesNoOtherAndRunAgainFinishes(t *testing.T) {
+	t.Parallel()
 	for _, apps := range [][]string{nil, {"web"}, {"web", "api"}} {
 		t.Run(fmt.Sprintf("%d apps", len(apps)), func(t *testing.T) {
 			for at := 1; ; at++ {
@@ -652,6 +658,7 @@ func TestARemovalOfAnEnvironmentThatFailsAtAnyCallOrRequestRemovesNoOtherAndRunA
 }
 
 func TestARemovalOfAnEnvironmentCutWhileItAsksOrRemovesEndsWithTheCauseAndRemovesNothingMore(t *testing.T) {
+	t.Parallel()
 	for cause, cut := range map[string]func(c *fakeCluster, interrupt context.CancelCauseFunc){
 		"interrupted": func(_ *fakeCluster, interrupt context.CancelCauseFunc) { interrupt(errors.New("interrupted")) },
 		"the connection that holds the operation lock dropped": func(c *fakeCluster, _ context.CancelCauseFunc) {
@@ -736,6 +743,7 @@ func (c *closing) Close() error {
 }
 
 func TestRemovingAnEnvironmentClosesTheTerminalOnceOnEveryWayOut(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		arrange func(c *fakeCluster)
 		types   []string
@@ -830,6 +838,7 @@ func TestRemovingAnEnvironmentClosesTheTerminalOnceOnEveryWayOut(t *testing.T) {
 }
 
 func TestTheHelpOfRemovingAnEnvironmentSaysWhatItRemovesAndWhatItsArgumentIs(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	var help strings.Builder
 	for _, args := range [][]string{{"cluster", "environment", "--help"}, {"cluster", "environment", "remove", "--help"}} {
@@ -896,6 +905,7 @@ func BenchmarkRemovingAnEnvironmentOf100Apps(b *testing.B) {
 }
 
 func TestARemovalOfAnEnvironmentCutWhileItsImagesAreRemovedEndsWithTheCauseAndKeepsTheEnvironment(t *testing.T) {
+	t.Parallel()
 	for cause, cut := range map[string]func(c *fakeCluster, interrupt context.CancelCauseFunc){
 		"the connection that holds the operation lock dropped": func(c *fakeCluster, _ context.CancelCauseFunc) { c.dropLock() },
 		"interrupted": func(_ *fakeCluster, interrupt context.CancelCauseFunc) { interrupt(errors.New("interrupted")) },
@@ -943,6 +953,7 @@ func TestARemovalOfAnEnvironmentCutWhileItsImagesAreRemovedEndsWithTheCauseAndKe
 }
 
 func TestARemovalOfAnEnvironmentThroughAPipeTellsWhatIsLeftUnderItsStepAndThenFailsWithIt(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t)
 	c.orch.environmentLeft = "configmaps. has 1 resource instances"
 	var stdout, stderr bytes.Buffer
@@ -1024,6 +1035,7 @@ func removeEnvironmentOf(o orchestrator.Orchestrator, ctx context.Context, proje
 }
 
 func TestRemovingAnEnvironmentLeavesTheImagesPushedSinceItAskedAndAnAppDeployedMeanwhile(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t, "web")
 	c.orch.onRemove = func() { place(t, c, "main", "late") }
 	out, err := typing(t, c, home, []string{"acme/main"}, "cluster", "environment", "remove", "acme/main")
@@ -1036,6 +1048,7 @@ func TestRemovingAnEnvironmentLeavesTheImagesPushedSinceItAskedAndAnAppDeployedM
 }
 
 func TestRemovingAnEnvironmentLeavesAnImagePushedSinceItAskedUnderANameItListedOrBelowOne(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t, "web")
 	before := tagsOf(t, c, "acme/main/ghost/web")
 	c.orch.onEnvironment = func() {
@@ -1058,6 +1071,7 @@ func TestRemovingAnEnvironmentLeavesAnImagePushedSinceItAskedUnderANameItListedO
 }
 
 func TestARemovalOfAnEnvironmentCutAtItsSecondAppLeavesThatAppAndRunAgainFinishes(t *testing.T) {
+	t.Parallel()
 	c, home := withEnvironment(t, "web", "api")
 	ctx, interrupt := context.WithCancelCause(t.Context())
 	defer interrupt(nil)

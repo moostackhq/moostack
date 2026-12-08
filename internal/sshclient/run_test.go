@@ -10,6 +10,7 @@ import (
 )
 
 func TestRunReturnsWhenTheCommandExitsWithoutReadingABlockedStdin(t *testing.T) {
+	t.Parallel()
 	_, p, n := inProcessPool(t)
 	ctx := testContext(t)
 	c, err := p.Client(ctx, n)
@@ -39,6 +40,7 @@ func TestRunReturnsWhenTheCommandExitsWithoutReadingABlockedStdin(t *testing.T) 
 }
 
 func TestNoReadOfStdinStartsAfterRunGivesUp(t *testing.T) {
+	t.Parallel()
 	_, p, n := inProcessPool(t)
 	c, err := p.Client(testContext(t), n)
 	if err != nil {
@@ -72,6 +74,7 @@ func (r *heldReader) Read(p []byte) (int, error) {
 }
 
 func TestRunGivesUpOnASilentConnection(t *testing.T) {
+	t.Parallel()
 	s, p, n := inProcessPool(t)
 	if err := run(t, p, n); err != nil {
 		t.Fatal(err)

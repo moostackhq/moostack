@@ -70,6 +70,7 @@ func archive(t *testing.T, dir, arch string) (string, string) {
 }
 
 func TestPushMakesOneIndexOfEveryArchitecture(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(ggcrregistry.New())
 	defer server.Close()
 	dir := t.TempDir()
@@ -112,6 +113,7 @@ func TestPushMakesOneIndexOfEveryArchitecture(t *testing.T) {
 }
 
 func TestRemoveDeletesEveryImageOfTheApp(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(ggcrregistry.New())
 	defer server.Close()
 	dir := t.TempDir()
@@ -148,6 +150,7 @@ func TestRemoveDeletesEveryImageOfTheApp(t *testing.T) {
 }
 
 func TestRemoveDeletesTheImagesOfARepositoryAndOfThoseBelowItAndOfNoOtherThatStartsAsItDoes(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(ggcrregistry.New())
 	defer server.Close()
 	dial := func(ctx context.Context, _ string) (net.Conn, error) {
@@ -248,6 +251,7 @@ func TestPushToARegistryThatNeverAnswersEnds(t *testing.T) {
 }
 
 func TestPushReportsItsProgressUpToTheWholePush(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(ggcrregistry.New())
 	defer server.Close()
 	dir := t.TempDir()
@@ -307,6 +311,7 @@ func TestPushReportsItsProgressUpToTheWholePush(t *testing.T) {
 }
 
 func TestPushReadsALayoutsDirectoryAsItsArchive(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(ggcrregistry.New())
 	defer server.Close()
 	dir := t.TempDir()

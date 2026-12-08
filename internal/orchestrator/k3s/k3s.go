@@ -34,7 +34,7 @@ func init() {
 	klog.SetLogger(logr.Discard())
 }
 
-const requestTimeout = time.Minute
+var requestTimeout = time.Minute
 
 type Backend struct {
 	mu      sync.Mutex
@@ -193,6 +193,7 @@ var errNotInTime = errors.New("not in time")
 func poll(ctx context.Context, timeout, interval time.Duration, done func(ctx context.Context) (bool, error)) error {
 	timed, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	wait := min(25*time.Millisecond, interval)
 	for {
 		ok, err := done(timed)
 		if err == nil && ok {
@@ -204,7 +205,8 @@ func poll(ctx context.Context, timeout, interval time.Duration, done func(ctx co
 		if timed.Err() == nil {
 			select {
 			case <-timed.Done():
-			case <-time.After(interval):
+			case <-time.After(wait):
+				wait = min(wait*2, interval)
 				continue
 			}
 		}

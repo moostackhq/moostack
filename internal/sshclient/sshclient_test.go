@@ -20,6 +20,7 @@ import (
 )
 
 func TestRunAsRootWithIdentityFile(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "root")
 	ctx := testContext(t)
 
@@ -44,6 +45,7 @@ func TestRunAsRootWithIdentityFile(t *testing.T) {
 }
 
 func TestHostKeyMismatchShowsBothFingerprints(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "root")
 	other, _, _ := newKey(t)
 
@@ -60,6 +62,7 @@ func TestHostKeyMismatchShowsBothFingerprints(t *testing.T) {
 }
 
 func TestFetchHostKeyNeedsNoCredentials(t *testing.T) {
+	t.Parallel()
 	signer, _, _ := newKey(t)
 	d := startSSHD(t, signer.PublicKey())
 	h := newHome(t, nodeConfig(d, "root"))
@@ -74,6 +77,7 @@ func TestFetchHostKeyNeedsNoCredentials(t *testing.T) {
 }
 
 func TestPinnedKeyOfATypeTheHostLacksIsAMismatch(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "root")
 	// The container has a P-256 ECDSA host key, not a P-384 one.
 	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
@@ -98,6 +102,7 @@ func TestPinnedKeyOfATypeTheHostLacksIsAMismatch(t *testing.T) {
 }
 
 func TestRunThroughPasswordlessSudo(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "op")
 	ctx := testContext(t)
 
@@ -116,6 +121,7 @@ func TestRunThroughPasswordlessSudo(t *testing.T) {
 }
 
 func TestDialFailsForAUserWithoutSudo(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "nosudo")
 
 	_, err := sshclient.Dial(testContext(t), d.node(), h.options())
@@ -125,6 +131,7 @@ func TestDialFailsForAUserWithoutSudo(t *testing.T) {
 }
 
 func TestAgentAuth(t *testing.T) {
+	t.Parallel()
 	signer, _, priv := newKey(t)
 	d := startSSHD(t, signer.PublicKey())
 	h := newHome(t, `
@@ -147,6 +154,7 @@ Host node
 // only the container itself can reach, through the container as a jump
 // host.
 func TestProxyJump(t *testing.T) {
+	t.Parallel()
 	signer, file, _ := newKey(t)
 	d := startSSHD(t, signer.PublicKey())
 	cases := []struct{ name, config string }{
@@ -217,6 +225,7 @@ Host *
 }
 
 func TestProxyJumpThatTheShellWouldExpandIsRefused(t *testing.T) {
+	t.Parallel()
 	for _, hop := range []string{
 		`$JUMP`, "`jump`", `"$JUMP"`, `jump;true`, `*`,
 		// OpenSSH runs the hops before the last through the shell once
@@ -238,6 +247,7 @@ func TestProxyJumpThatTheShellWouldExpandIsRefused(t *testing.T) {
 // TestPinnedRSAHostCertificate checks that a pinned RSA host certificate
 // is asked for with its SHA-2 algorithms.
 func TestPinnedRSAHostCertificate(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "root")
 	// The host presents its RSA key with a certificate, which OpenSSH 10
 	// does only with SHA-2 signatures. sshd is PID 1.
@@ -312,6 +322,7 @@ func TestAMatchExecCommandEndsWithTheContext(t *testing.T) {
 }
 
 func TestAJumpHostWhoseUserOpenSSHRefusesIsRefused(t *testing.T) {
+	t.Parallel()
 	h := newHome(t, "Host node\n  HostName 127.0.0.1\n  Port 1\n  ProxyJump 'a$b'@jump\n")
 	_, err := sshclient.Dial(testContext(t), sshclient.Node{Target: "node"}, h.options())
 	want := `jump host 'a$b'@jump: target "a$b@jump": the user has a character OpenSSH refuses`

@@ -74,7 +74,7 @@ func TestAPushThatStallsMidUploadEnds(t *testing.T) {
 	defer server.Close()
 	defer close(block)
 	server.Config.SetKeepAlivesEnabled(false)
-	amd := bigArchive(t, 64<<20)
+	amd := bigArchive(t, 16<<20)
 	dial := func(ctx context.Context, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
 	}

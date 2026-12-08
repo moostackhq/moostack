@@ -199,6 +199,7 @@ func TestDialGivesUpOnAStalledAgent(t *testing.T) {
 // -cert.pub is offered with its key, to a server that accepts only
 // certificates.
 func TestACertificateFileAuthenticates(t *testing.T) {
+	t.Parallel()
 	ca, _, _ := newKey(t)
 	signer, file, _ := newKey(t)
 	cert := &ssh.Certificate{
@@ -228,6 +229,7 @@ func TestACertificateFileAuthenticates(t *testing.T) {
 // and "x-cert" is a user certificate for x. The server accepts nothing,
 // so every key that can be signed for is offered.
 func TestKeyOrderMatchesOpenSSH(t *testing.T) {
+	t.Parallel()
 	type file struct {
 		// name is the identity file's name in ~/.ssh.
 		name string
@@ -436,6 +438,7 @@ func TestKeyOrderMatchesOpenSSH(t *testing.T) {
 // bounds connecting, as in OpenSSH, and not ssh-agent's signing, which can
 // wait for its user to approve.
 func TestConnectTimeoutDoesntCoverAuthentication(t *testing.T) {
+	t.Parallel()
 	signer, _, priv := newKey(t)
 	s := startServer(t, signer.PublicKey())
 	h := newHome(t, s.config("  ConnectTimeout 1\n"))
@@ -450,6 +453,7 @@ func TestConnectTimeoutDoesntCoverAuthentication(t *testing.T) {
 // TestConnectTimeoutBoundsTheBanner checks that ConnectTimeout gives up on
 // a host that accepts the connection and never says anything.
 func TestConnectTimeoutBoundsTheBanner(t *testing.T) {
+	t.Parallel()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

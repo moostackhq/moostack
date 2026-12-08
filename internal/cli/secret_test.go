@@ -116,6 +116,11 @@ func TestSecretEditStartsFromTheRemote(t *testing.T) {
 
 func TestASecretCommandChecksGitsIdentityFirst(t *testing.T) {
 	home := newHome(t)
+	gitconfig := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(gitconfig, []byte("[user]\n\tname = Op\n\temail = op@example.com\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
 	key := sshKey(t, home)
 	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
 		t.Fatalf("%v\n%s", err, out)

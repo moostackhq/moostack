@@ -137,7 +137,7 @@ func withContext[T io.Closer](ctx context.Context, f func() (T, error)) (T, erro
 // as gone silent. During an upload, the node's only traffic is a window
 // adjustment for about every 96KB it takes in, so this leaves room for
 // uploads down to about 6KB/s.
-const probeTimeout = 15 * time.Second
+var probeTimeout = 15 * time.Second
 
 // answers reports whether the connection answers a keepalive. A dropped
 // connection doesn't, nor does one that receives nothing at all for

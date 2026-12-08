@@ -58,11 +58,7 @@ func (f *fakeHost) recordCommit(_ context.Context, commit string) error {
 
 func clusterRepos(t *testing.T) (dir, other, remote string) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	base := t.TempDir()
-	git(t, base, "config", "--global", "user.name", "Op")
-	git(t, base, "config", "--global", "user.email", "op@example.com")
 	remote = filepath.Join(base, "remote.git")
 	git(t, base, "init", "--bare", "--quiet", "--initial-branch=main", remote)
 	dir = filepath.Join(base, "dir")
@@ -83,6 +79,7 @@ func testEnv() (Env, *bytes.Buffer) {
 }
 
 func TestAnOperationCommitsRecordsAndPushes(t *testing.T) {
+	t.Parallel()
 	dir, other, _ := clusterRepos(t)
 	env, _ := testEnv()
 	host := &fakeHost{}
@@ -123,6 +120,7 @@ func TestAnOperationCommitsRecordsAndPushes(t *testing.T) {
 }
 
 func TestABusyLockRefusesBeforeAnythingChanges(t *testing.T) {
+	t.Parallel()
 	dir, other, _ := clusterRepos(t)
 	env, _ := testEnv()
 	os.WriteFile(filepath.Join(other, "node1.yml"), []byte("x\n"), 0o644)
@@ -141,6 +139,7 @@ func TestABusyLockRefusesBeforeAnythingChanges(t *testing.T) {
 }
 
 func TestDivergedHistoryRefusesAndReleasesTheLock(t *testing.T) {
+	t.Parallel()
 	dir, other, _ := clusterRepos(t)
 	env, _ := testEnv()
 	os.WriteFile(filepath.Join(other, "node1.yml"), []byte("other\n"), 0o644)
@@ -166,6 +165,7 @@ func TestDivergedHistoryRefusesAndReleasesTheLock(t *testing.T) {
 }
 
 func TestAnAppliedCommitThisMachineLacksRefuses(t *testing.T) {
+	t.Parallel()
 	dir, _, _ := clusterRepos(t)
 	env, _ := testEnv()
 	host := &fakeHost{applied: "0123456789abcdef0123456789abcdef01234567"}
@@ -179,6 +179,7 @@ func TestAnAppliedCommitThisMachineLacksRefuses(t *testing.T) {
 }
 
 func TestAFailedPushWarnsButTheOperationCounts(t *testing.T) {
+	t.Parallel()
 	dir, _, remote := clusterRepos(t)
 	env, stderr := testEnv()
 	host := &fakeHost{}
@@ -201,6 +202,7 @@ func TestAFailedPushWarnsButTheOperationCounts(t *testing.T) {
 }
 
 func TestLosingTheLockEndsTheOperation(t *testing.T) {
+	t.Parallel()
 	dir, _, _ := clusterRepos(t)
 	env, _ := testEnv()
 	host := &fakeHost{}
@@ -221,6 +223,7 @@ func TestLosingTheLockEndsTheOperation(t *testing.T) {
 }
 
 func TestAFailedRecordStillPushes(t *testing.T) {
+	t.Parallel()
 	dir, other, _ := clusterRepos(t)
 	env, _ := testEnv()
 	host := &fakeHost{recordErr: errors.New("disk full")}
@@ -240,6 +243,7 @@ func TestAFailedRecordStillPushes(t *testing.T) {
 }
 
 func TestAnInterruptedOperationStillCommitsItsChange(t *testing.T) {
+	t.Parallel()
 	dir, other, _ := clusterRepos(t)
 	env, _ := testEnv()
 	host := &fakeHost{}
@@ -265,6 +269,7 @@ func TestAnInterruptedOperationStillCommitsItsChange(t *testing.T) {
 }
 
 func TestAnAppliedCommitThatIsNoCommitRefuses(t *testing.T) {
+	t.Parallel()
 	dir, _, _ := clusterRepos(t)
 	env, _ := testEnv()
 	for _, v := range []string{"--help", "HEAD", "main", "garbage", "0123"} {
@@ -278,6 +283,7 @@ func TestAnAppliedCommitThatIsNoCommitRefuses(t *testing.T) {
 }
 
 func TestTheFirstNodeAddChecksNoAppliedCommit(t *testing.T) {
+	t.Parallel()
 	dir, _, _ := clusterRepos(t)
 	env, _ := testEnv()
 	host := &fakeHost{applied: "0123456789abcdef0123456789abcdef01234567"}
@@ -289,6 +295,7 @@ func TestTheFirstNodeAddChecksNoAppliedCommit(t *testing.T) {
 }
 
 func TestAnOperationWithoutTheControlPlaneTakesNoLock(t *testing.T) {
+	t.Parallel()
 	dir, _, _ := clusterRepos(t)
 	env, _ := testEnv()
 	op, opCtx, err := begin(t.Context(), env, dir, nil, true)
@@ -302,6 +309,7 @@ func TestAnOperationWithoutTheControlPlaneTakesNoLock(t *testing.T) {
 }
 
 func TestSameControlPlaneComparesTheHost(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "c")
 	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1"})
 	if err != nil {
@@ -334,6 +342,7 @@ func TestSameControlPlaneComparesTheHost(t *testing.T) {
 }
 
 func TestTheOperationsScriptsParse(t *testing.T) {
+	t.Parallel()
 	scripts := map[string]string{"lock": LockScript, "applied": AppliedCommitScript}
 	for _, sh := range []string{"sh", "bash", "dash"} {
 		if _, err := exec.LookPath(sh); err != nil {
@@ -348,6 +357,7 @@ func TestTheOperationsScriptsParse(t *testing.T) {
 }
 
 func TestTheAppliedCommitScriptTellsAnEmptyFileFromNone(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "applied-commit")
 	script := strings.ReplaceAll(AppliedCommitScript, AppliedCommitFile, file)
@@ -372,6 +382,7 @@ func TestTheAppliedCommitScriptTellsAnEmptyFileFromNone(t *testing.T) {
 }
 
 func TestTheLockAndTheAppliedCommitAreWhereEveryMooctlLooks(t *testing.T) {
+	t.Parallel()
 	if AppliedCommitFile != "/var/lib/moostack/applied-commit" || LockReady != "operation-lock-held" {
 		t.Errorf("the applied commit is at %s, and the lock's ready line is %s", AppliedCommitFile, LockReady)
 	}

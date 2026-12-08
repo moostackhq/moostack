@@ -167,6 +167,7 @@ func logsOf(t *testing.T, b *k3s.Backend, app string, o orchestrator.LogOptions)
 }
 
 func TestLogsWritesTheLastLinesOfEachContainerAfterItsReplicaAndContainer(t *testing.T) {
+	t.Parallel()
 	name := unique("logs")
 	appOfPods(t, name, []string{"web-b", "web-a"}, "web", "proxy")
 	b, kubelet := logging(t, map[string]containerLog{
@@ -199,6 +200,7 @@ func TestLogsWritesTheLastLinesOfEachContainerAfterItsReplicaAndContainer(t *tes
 }
 
 func TestLogsHasTheInitAndEphemeralContainersOfAReplica(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("sidelogs")
 	appOfPods(t, name, nil)
@@ -241,6 +243,7 @@ func TestLogsHasTheInitAndEphemeralContainersOfAReplica(t *testing.T) {
 }
 
 func TestLogsWritesWhyAContainersLogCantBeReadAndGoesOn(t *testing.T) {
+	t.Parallel()
 	name := unique("refused")
 	appOfPods(t, name, []string{"web-a", "web-b"}, "web")
 	b, _ := logging(t, map[string]containerLog{
@@ -336,6 +339,7 @@ func TestLogsFollowedWritesEachLineAsItComesUntilTheReplicasEnd(t *testing.T) {
 }
 
 func TestLogsFollowedEndsWithItsContextsCause(t *testing.T) {
+	t.Parallel()
 	name := unique("cutlogs")
 	appOfPods(t, name, []string{"web-a"}, "web")
 	r, to := io.Pipe()
@@ -359,6 +363,7 @@ func TestLogsFollowedEndsWithItsContextsCause(t *testing.T) {
 }
 
 func TestLogsInterruptedBeforeALogAnswersFailsWithTheCauseAndWritesNothing(t *testing.T) {
+	t.Parallel()
 	name := unique("cutearly")
 	appOfPods(t, name, []string{"web-a", "web-b"}, "web")
 	for _, follow := range []bool{false, true} {
@@ -391,6 +396,7 @@ func (w *cancelling) Write(p []byte) (int, error) {
 }
 
 func TestLogsWhoseContextEndsBetweenTwoLogsFailsAndLeavesTheSecondUnwritten(t *testing.T) {
+	t.Parallel()
 	name := unique("cutbetween")
 	appOfPods(t, name, []string{"web-a", "web-b"}, "web")
 	b, _ := logging(t, map[string]containerLog{"web-a/web": {text: "a\n"}, "web-b/web": {text: "b\n"}})
@@ -405,6 +411,7 @@ func TestLogsWhoseContextEndsBetweenTwoLogsFailsAndLeavesTheSecondUnwritten(t *t
 }
 
 func TestLogsFollowsFiftyContainersAndRefusesOneMore(t *testing.T) {
+	t.Parallel()
 	name := unique("many")
 	var pods []string
 	logs := map[string]containerLog{}
@@ -444,6 +451,7 @@ func (b broken) Read(p []byte) (int, error) {
 }
 
 func TestLogsFailsIfALogBreaksOffAndWritesWhatItReadOfIt(t *testing.T) {
+	t.Parallel()
 	name := unique("broken")
 	appOfPods(t, name, []string{"web-a", "web-b"}, "web")
 	for _, follow := range []bool{false, true} {
@@ -472,6 +480,7 @@ func (w *failingWriter) Write([]byte) (int, error) {
 }
 
 func TestLogsFailsOnceItCantWrite(t *testing.T) {
+	t.Parallel()
 	name := unique("unwritten")
 	appOfPods(t, name, []string{"web-a", "web-b", "web-c"}, "web")
 	r, to := io.Pipe()
@@ -497,6 +506,7 @@ func TestLogsFailsOnceItCantWrite(t *testing.T) {
 }
 
 func TestLogsOnAnEndedContextFailsAndAsksForNothing(t *testing.T) {
+	t.Parallel()
 	name := unique("endedlogs")
 	appOfPods(t, name, []string{"web-a"}, "web")
 	b, kubelet := logging(t, map[string]containerLog{"web-a/web": {text: "a\n"}})
@@ -513,10 +523,7 @@ func TestLogsOnAnEndedContextFailsAndAsksForNothing(t *testing.T) {
 }
 
 func TestALogFollowedThroughAHostGoesOnPastTheTimeARequestHas(t *testing.T) {
-	if testing.Short() {
-		t.Skip("takes 70 seconds")
-	}
-	t.Parallel()
+	k3s.SetRequestTimeout(t, 500*time.Millisecond)
 	later := make(chan struct{})
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -578,14 +585,14 @@ func TestALogFollowedThroughAHostGoesOnPastTheTimeARequestHas(t *testing.T) {
 	}
 	select {
 	case err := <-done:
-		t.Fatalf("Logs returned %v within 70 seconds, with the log still followed", err)
+		t.Fatalf("Logs returned %v within 700ms, with the log still followed", err)
 	case line := <-w:
 		t.Fatalf("Logs wrote %q, which the log doesn't have yet", line)
-	case <-time.After(70 * time.Second):
+	case <-time.After(700 * time.Millisecond):
 	}
 	close(later)
 	if got := w.next(t); got != "[pod/web-1/web] late\n" {
-		t.Errorf("the write after 70 seconds was %q", got)
+		t.Errorf("the write after 700ms was %q", got)
 	}
 	if err := returned(t, done); err != nil {
 		t.Errorf("Logs: %v", err)
@@ -593,6 +600,7 @@ func TestALogFollowedThroughAHostGoesOnPastTheTimeARequestHas(t *testing.T) {
 }
 
 func TestContainerLogsWritesTheLastLinesOfTheContainerAsItWroteThem(t *testing.T) {
+	t.Parallel()
 	name := unique("one")
 	appOfPods(t, name, []string{"web-a", "web-b"}, "web", "proxy")
 	b, kubelet := logging(t, map[string]containerLog{
@@ -621,6 +629,7 @@ func TestContainerLogsWritesTheLastLinesOfTheContainerAsItWroteThem(t *testing.T
 }
 
 func TestContainerLogsOfAContainerThatDoesntRunIsErrNoContainer(t *testing.T) {
+	t.Parallel()
 	name := unique("norun")
 	appOfPods(t, name, []string{"web-a"}, "web", "init")
 	b, kubelet := logging(t, map[string]containerLog{
@@ -680,6 +689,7 @@ func TestContainerLogsFollowedWritesWhatComesUntilTheLogEnds(t *testing.T) {
 }
 
 func TestContainerLogsFailsIfTheLogBreaksOffAndWritesWhatItReadOfIt(t *testing.T) {
+	t.Parallel()
 	name := unique("onebroken")
 	appOfPods(t, name, []string{"web-a"}, "web")
 	b, _ := logging(t, map[string]containerLog{"web-a/web": {then: broken{strings.NewReader("a1\na2")}}})
@@ -694,6 +704,7 @@ func TestContainerLogsFailsIfTheLogBreaksOffAndWritesWhatItReadOfIt(t *testing.T
 }
 
 func TestContainerLogsFailsWithTheWritersErrorOnceItCantWrite(t *testing.T) {
+	t.Parallel()
 	name := unique("oneunwritten")
 	appOfPods(t, name, []string{"web-a"}, "web")
 	r, to := io.Pipe()
@@ -715,6 +726,7 @@ func TestContainerLogsFailsWithTheWritersErrorOnceItCantWrite(t *testing.T) {
 }
 
 func TestContainerLogsOnAnEndedContextFailsWithItsCauseAndAsksForNothing(t *testing.T) {
+	t.Parallel()
 	name := unique("oneended")
 	appOfPods(t, name, []string{"web-a"}, "web")
 	b, kubelet := logging(t, map[string]containerLog{"web-a/web": {text: "a\n"}})
@@ -731,6 +743,7 @@ func TestContainerLogsOnAnEndedContextFailsWithItsCauseAndAsksForNothing(t *test
 }
 
 func TestContainerLogsFollowedEndsWithItsContextsCause(t *testing.T) {
+	t.Parallel()
 	name := unique("onestopped")
 	appOfPods(t, name, []string{"web-a"}, "web")
 	r, to := io.Pipe()

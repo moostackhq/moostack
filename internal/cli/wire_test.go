@@ -63,6 +63,7 @@ func (r *stubRemote) DialTCP(_ context.Context, addr string) (net.Conn, error) {
 }
 
 func TestTheOrchestratorActsOnTheControlPlaneThroughItsConnection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	near, far := net.Pipe()
 	defer near.Close()
@@ -106,6 +107,7 @@ func TestTheOrchestratorActsOnTheControlPlaneThroughItsConnection(t *testing.T) 
 }
 
 func TestTheErrorOfACommandThatFailsOnTheControlPlaneHoldsNothingItPrintedOnStdout(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cp := &stubRemote{result: sshclient.Result{ExitCode: 143, Stdout: []byte("client-key-data: SECRETKEY\n")}}
 	host := orchestratorHost{cp}
@@ -120,6 +122,7 @@ func TestTheErrorOfACommandThatFailsOnTheControlPlaneHoldsNothingItPrintedOnStdo
 }
 
 func TestACommandOnTheControlPlaneWhoseContextEndsFailsWithTheCause(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("the operation lock is lost")
 	cancel(cause)
@@ -138,6 +141,7 @@ func TestACommandOnTheControlPlaneWhoseContextEndsFailsWithTheCause(t *testing.T
 }
 
 func TestWithoutAControlPlaneTheOrchestratorHasNoHost(t *testing.T) {
+	t.Parallel()
 	built := false
 	env := Env{Orchestrator: func(h orchestrator.Host) orchestrator.Orchestrator {
 		built = true
@@ -153,6 +157,7 @@ func TestWithoutAControlPlaneTheOrchestratorHasNoHost(t *testing.T) {
 }
 
 func TestTheOrchestratorOfAnEnvThatBuildsNoneChecksAnAppAndReachesNoClusterWithoutAControlPlane(t *testing.T) {
+	t.Parallel()
 	o := orchestratorThrough(Env{}, nil)
 	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
 	if err := o.Check(app); err != nil {
@@ -169,6 +174,7 @@ func TestTheOrchestratorOfAnEnvThatBuildsNoneChecksAnAppAndReachesNoClusterWitho
 }
 
 func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cluster := clusterdir.Cluster{Ref: "prod", K3s: K3sVersion, Email: "ops@example.com", ACMEServer: "https://192.0.2.2:14000/dir", ACMECA: "an authority\n"}
 	host := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
@@ -235,6 +241,7 @@ func (j joiningConn) DialTCP(ctx context.Context, _ string) (net.Conn, error) {
 }
 
 func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -283,6 +290,7 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 }
 
 func TestTheCommandsFakeConnectionRunsNothingOnAnEndedContext(t *testing.T) {
+	t.Parallel()
 	c, _ := fakeProd(t)
 	conn, _, err := c.connect(t.Context(), "root@h1", nil)
 	if err != nil {

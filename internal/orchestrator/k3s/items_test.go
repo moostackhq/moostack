@@ -552,7 +552,11 @@ func TestAPollOfAnAppOf50ContainersReadsTheClusterInUnderASecondOverALinkOf40Mil
 		app.Containers = append(app.Containers, model.Container{Name: fmt.Sprintf("c%02d", i), Image: "example.test/web:1", Replicas: 2})
 	}
 	var mu sync.Mutex
-	var requests []time.Time
+	type req struct {
+		at    time.Time
+		start bool
+	}
+	var requests []req
 	waiting := false
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
@@ -560,7 +564,7 @@ func TestAPollOfAnAppOf50ContainersReadsTheClusterInUnderASecondOverALinkOf40Mil
 			mu.Lock()
 			slow := waiting
 			if slow {
-				requests = append(requests, time.Now())
+				requests = append(requests, req{at: time.Now(), start: r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/deployments")})
 			}
 			mu.Unlock()
 			if slow {
@@ -594,12 +598,12 @@ func TestAPollOfAnAppOf50ContainersReadsTheClusterInUnderASecondOverALinkOf40Mil
 	}
 	var longest time.Duration
 	most, start, count := 0, time.Time{}, 0
-	for i, at := range requests {
-		if i == 0 || at.Sub(requests[i-1]) > 500*time.Millisecond {
-			start, count = at, 0
+	for i, r := range requests {
+		if i == 0 || r.start {
+			start, count = r.at, 0
 		}
 		count++
-		longest, most = max(longest, at.Sub(start)+40*time.Millisecond), max(most, count)
+		longest, most = max(longest, r.at.Sub(start)+40*time.Millisecond), max(most, count)
 	}
 	if polls < 5 || longest >= time.Second {
 		t.Errorf("of %d polls the longest read the cluster for %s, in %d requests at most, want under a second", polls, longest, most)
@@ -858,6 +862,7 @@ func TestCertificateWhoseReadOfTheChallengesHangsTellsAnIssuedHostWithinSeconds(
 }
 
 func TestCertificateOfNoHostsWhoseReadFailsFailsWithThat(t *testing.T) {
+	t.Parallel()
 	name := unique("nohosts")
 	deploy(t, deployer(t), shop(name))
 	var failing atomic.Bool
@@ -873,6 +878,7 @@ func TestCertificateOfNoHostsWhoseReadFailsFailsWithThat(t *testing.T) {
 }
 
 func TestCertificateWhoseReadOfTheCertificatesFailsGivesUpOnEachHostWithThat(t *testing.T) {
+	t.Parallel()
 	name := unique("unreadcert")
 	deploy(t, deployer(t), asking(name, "c1.example.test"))
 	own, web := name+".example.test", name+"-web.c1.example.test"
@@ -927,6 +933,7 @@ func TestCertificateWhoseReadFailsOnceAHostIsIssuedGivesUpOnTheOtherAlone(t *tes
 }
 
 func TestCertificateInterruptedWhileItWaitsTellsEachHostNotIssuedAsFailedAndFailsWithTheCause(t *testing.T) {
+	t.Parallel()
 	name := unique("cutwait")
 	b := deployer(t)
 	deploy(t, b, asking(name, "c1.example.test"))

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -19,6 +20,16 @@ import (
 // op (passwordless sudo) and nosudo (no sudo) accept the same key.
 
 const image = "moostack-sshclient-test"
+
+func TestMain(m *testing.M) {
+	probe, heartbeat, release, stoppable := sshclient.Defaults()
+	if probe != 15*time.Second || heartbeat != 15*time.Second || release != 10*time.Second || stoppable != 45 {
+		fmt.Fprintf(os.Stderr, "unexpected sshclient defaults: probe=%v heartbeat=%v release=%v stoppable=%d\n", probe, heartbeat, release, stoppable)
+		os.Exit(1)
+	}
+	sshclient.SetTestTimeouts(time.Second, time.Second, 500*time.Millisecond, 3)
+	os.Exit(m.Run())
+}
 
 var (
 	containerOnce sync.Once

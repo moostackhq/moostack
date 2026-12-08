@@ -3,6 +3,7 @@ package k3s
 import (
 	"net/netip"
 	"strings"
+	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -75,4 +76,12 @@ func DefaultHostIngress(namespace, app, container string, port int, host string)
 	var doc strings.Builder
 	writeDoc(&doc, defaultHostIngress(namespace, app, container, port, host))
 	return doc.String()
+}
+
+func RequestTimeout() time.Duration { return requestTimeout }
+
+func SetRequestTimeout(t *testing.T, d time.Duration) {
+	old := requestTimeout
+	requestTimeout = d
+	t.Cleanup(func() { requestTimeout = old })
 }

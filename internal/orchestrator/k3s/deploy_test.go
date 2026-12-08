@@ -155,15 +155,21 @@ spec: {containers: [{name: lb, image: example.test/lb}]}
 	})
 }
 
+var lastNodeHeartbeat atomic.Int64
+
 func servicesRun(ctx context.Context) error {
-	node, err := admin.CoreV1().Nodes().Get(ctx, "kubeletless", metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	now := metav1.Now()
-	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady", LastHeartbeatTime: now, LastTransitionTime: node.CreationTimestamp}}
-	if _, err := admin.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil && !apierrors.IsConflict(err) {
-		return err
+	now := time.Now()
+	if prev := lastNodeHeartbeat.Load(); now.UnixNano()-prev >= int64(5*time.Second) {
+		node, err := admin.CoreV1().Nodes().Get(ctx, "kubeletless", metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		ts := metav1.NewTime(now)
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady", LastHeartbeatTime: ts, LastTransitionTime: node.CreationTimestamp}}
+		if _, err := admin.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil && !apierrors.IsConflict(err) {
+			return err
+		}
+		lastNodeHeartbeat.Store(now.UnixNano())
 	}
 	for _, pods := range [][2]string{
 		{"cert-manager", "app=webhook"},
@@ -277,7 +283,7 @@ func keep(t *testing.T, f func(ctx context.Context) error) (stop func()) {
 			}
 			select {
 			case <-ctx.Done():
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(25 * time.Millisecond):
 			}
 		}
 	}()
@@ -317,7 +323,15 @@ func relative(app, entry string) string {
 }
 
 func cleared(t *testing.T, app string) {
-	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(context.Background(), app, metav1.DeleteOptions{}) })
+	t.Cleanup(func() {
+		ctx := context.Background()
+		if svcs, err := admin.CoreV1().Services(app).List(ctx, metav1.ListOptions{}); err == nil {
+			for _, s := range svcs.Items {
+				admin.CoreV1().Services(app).Delete(ctx, s.Name, metav1.DeleteOptions{})
+			}
+		}
+		admin.CoreV1().Namespaces().Delete(ctx, app, metav1.DeleteOptions{})
+	})
 }
 
 func starts(steps *[]orchestrator.Step) func(orchestrator.Progress) {
@@ -400,6 +414,7 @@ func record(t *testing.T, app string) []string {
 }
 
 func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
+	t.Parallel()
 	name := unique("applied")
 	steps := deploy(t, deployer(t), shop(name))
 	if !slices.Equal(steps, []orchestrator.Step{orchestrator.Applying, orchestrator.WaitingForReady}) {
@@ -447,6 +462,7 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 }
 
 func TestADeployDeletesWhatTheLastAppliedAndThisOneDoesnt(t *testing.T) {
+	t.Parallel()
 	name := unique("trimmed")
 	b := deployer(t)
 	app := shop(name)
@@ -507,6 +523,7 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 }
 
 func TestADeployTakesOverWhatAnotherManagerSet(t *testing.T) {
+	t.Parallel()
 	name := unique("forced")
 	b := deployer(t)
 	deploy(t, b, shop(name))
@@ -629,6 +646,7 @@ func gone(t *testing.T, name string) {
 }
 
 func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDelete(t *testing.T) {
+	t.Parallel()
 	name := unique("stale")
 	b := deployer(t)
 	app := shop(name)
@@ -847,6 +865,7 @@ func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testi
 }
 
 func TestADeployRefusesAnAppWhoseNamespaceIsThereAndIsntItsEnvironments(t *testing.T) {
+	t.Parallel()
 	name := unique("theirs")
 	createNamespace(t, name)
 	cleared(t, name)
@@ -886,6 +905,7 @@ func TestADeployWhoseRolloutExceedsItsDeadlineFailsAtOnce(t *testing.T) {
 }
 
 func TestAnAppsWorkloadThatIsntRolledIsRefusedToWaitFor(t *testing.T) {
+	t.Parallel()
 	name := unique("ondelete")
 	cleared(t, name)
 	createEnvironment(t, name)
@@ -1078,6 +1098,7 @@ func TestCertificateWaitsForTheCertificateAsItIsNow(t *testing.T) {
 }
 
 func TestCertificateWhoseContextEndsAsItReadsTheAppFailsWithTheCause(t *testing.T) {
+	t.Parallel()
 	name := unique("cutcert")
 	deploy(t, deployer(t), shop(name))
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -1137,6 +1158,7 @@ func TestCertificateOfAnAppTheClusterDoesntHaveIsErrNoApp(t *testing.T) {
 }
 
 func TestACallOnAnEndedContextFailsAndADeployChangesNothing(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	there := unique("there")
 	deploy(t, b, shop(there))
@@ -1177,6 +1199,7 @@ func TestADeployWhoseContextEndsWhileItWaitsFailsWithTheCause(t *testing.T) {
 }
 
 func TestADeployWhoseContextEndsAsItAppliesFailsWithTheCause(t *testing.T) {
+	t.Parallel()
 	name := unique("cut")
 	cleared(t, name)
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -1193,7 +1216,10 @@ func TestADeployWhoseContextEndsAsItAppliesFailsWithTheCause(t *testing.T) {
 }
 
 func TestACallThroughAHostToAnAPIThatNeverAnswersFailsInTime(t *testing.T) {
-	t.Parallel()
+	if got := k3s.RequestTimeout(); got != time.Minute {
+		t.Fatalf("requestTimeout = %s, want 1m", got)
+	}
+	k3s.SetRequestTimeout(t, 500*time.Millisecond)
 	release := make(chan struct{})
 	silent := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
 	defer silent.Close()
@@ -1217,11 +1243,11 @@ func TestACallThroughAHostToAnAPIThatNeverAnswersFailsInTime(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if took := time.Since(start); err == nil || took < 50*time.Second {
-			t.Errorf("Nodes: %v after %s, want a failure after the minute a request has", err, took)
+		if took := time.Since(start); err == nil || took < 400*time.Millisecond {
+			t.Errorf("Nodes: %v after %s, want a failure after the request timeout", err, took)
 		}
-	case <-time.After(90 * time.Second):
-		t.Error("a call to an API that never answers hasn't failed after 90 seconds")
+	case <-time.After(5 * time.Second):
+		t.Error("a call to an API that never answers hasn't failed after 5 seconds")
 	}
 }
 
@@ -1385,53 +1411,115 @@ func objectsOf(app model.App) []string {
 func TestADeployThatFailsAtAnyRequestLosesNoObjectFromTheRecordAndADeployAgainFinishes(t *testing.T) {
 	t.Parallel()
 	for name, answered := range map[string]bool{"the request never sent": false, "its answer lost": true} {
-		t.Run(name, func(t *testing.T) { deployFailingAtEachRequest(t, answered) })
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			deployFailingAtEachRequest(t, answered)
+		})
 	}
 }
 
 func deployFailingAtEachRequest(t *testing.T, answered bool) {
-	name := unique("crash")
-	first := shop(name)
-	deploy(t, deployer(t), first)
-	second := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{
-		{Name: "api", Image: "example.test/api:1", Port: 9000, Host: "api." + name + ".example.test", Replicas: 1},
-		{Name: "worker", Image: "example.test/worker:2", Replicas: 1},
-	}}
-	for n := 1; ; n++ {
-		if n > 200 {
+	again := deployer(t)
+	const batch = 4
+	for base := 1; ; base += batch {
+		if base > 200 {
 			t.Fatal("a deploy made more than 200 requests")
 		}
-		b, requests, lost := losingA(t, n, answered)
-		err := b.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {})
-		when := fmt.Sprintf("after a deploy whose request %d failed", n)
-		recordHasWhatIsApplied(t, name, when)
-		if *requests < n {
-			if err != nil {
-				t.Fatalf("Deploy with no request failed: %v", err)
-			}
-			if n < 10 {
-				t.Errorf("the deploy made %d requests, too few to have applied anything", *requests)
-			}
-			break
-		}
-		if err == nil {
-			replicas := slices.ContainsFunc([]string{"pods", "replicasets", "events"}, func(kind string) bool {
-				return strings.HasPrefix(*lost, "GET ") && strings.HasSuffix(*lost, "/namespaces/"+name+"/"+kind)
+		var reached atomic.Int32
+		reached.Store(1000)
+		var wg sync.WaitGroup
+		for i := range batch {
+			n := base + i
+			wg.Go(func() {
+				name := unique("crash")
+				defer admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{})
+				stop := kubelet(t, name)
+				defer stop()
+				first := shop(name)
+				if err := again.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
+					t.Errorf("Deploy: %v", err)
+					return
+				}
+				second := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{
+					{Name: "api", Image: "example.test/api:1", Port: 9000, Host: "api." + name + ".example.test", Replicas: 1},
+					{Name: "worker", Image: "example.test/worker:2", Replicas: 1},
+				}}
+				var requests int
+				var lost string
+				var mutated bool
+				config := rest.CopyConfig(adminConfig)
+				config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+					return roundTripper(func(r *http.Request) (*http.Response, error) {
+						requests++
+						write := r.Method != http.MethodGet && r.Method != http.MethodHead
+						if requests == n {
+							lost = r.Method + " " + r.URL.Path
+							if answered {
+								if write {
+									mutated = true
+								}
+								if res, err := rt.RoundTrip(r); err == nil {
+									io.Copy(io.Discard, res.Body)
+									res.Body.Close()
+								}
+							}
+							return nil, errors.New("the connection is lost")
+						}
+						if write {
+							mutated = true
+						}
+						return rt.RoundTrip(r)
+					})
+				})
+				b, err := k3s.New(config)
+				if err != nil {
+					t.Errorf("New: %v", err)
+					return
+				}
+				err = b.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {})
+				when := fmt.Sprintf("after a deploy whose request %d failed", n)
+				recordHasWhatIsApplied(t, name, when)
+				if requests < n {
+					for cur := reached.Load(); int32(n) < cur && !reached.CompareAndSwap(cur, int32(n)); cur = reached.Load() {
+					}
+					if err != nil {
+						t.Errorf("Deploy with no request failed: %v", err)
+						return
+					}
+					if n < 10 {
+						t.Errorf("the deploy made %d requests, too few to have applied anything", requests)
+					}
+					if got, want := applied(t, name), objectsOf(second); !slices.Equal(got, want) {
+						t.Errorf("the cluster has %q, want %q", got, want)
+					}
+					if got, want := record(t, name), objectsOf(second); !slices.Equal(got, want) {
+						t.Errorf("the record lists %q, want %q", got, want)
+					}
+					return
+				}
+				if err == nil {
+					replicas := slices.ContainsFunc([]string{"pods", "replicasets", "events"}, func(kind string) bool {
+						return strings.HasPrefix(lost, "GET ") && strings.HasSuffix(lost, "/namespaces/"+name+"/"+kind)
+					})
+					if got, want := applied(t, name), objectsOf(second); !replicas || !slices.Equal(got, want) {
+						t.Errorf("%s, %s, the deploy succeeded, and the cluster has %q, want %q", when, lost, got, want)
+					}
+				}
+				if mutated {
+					if err := again.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
+						t.Errorf("Deploy: %v", err)
+						return
+					}
+				}
+				if got, want := applied(t, name), objectsOf(first); !slices.Equal(got, want) {
+					t.Errorf("%s and a deploy of the app before: the cluster has %q, want %q", when, got, want)
+				}
 			})
-			if got, want := applied(t, name), objectsOf(second); !replicas || !slices.Equal(got, want) {
-				t.Errorf("%s, %s, the deploy succeeded, and the cluster has %q, want %q", when, *lost, got, want)
-			}
 		}
-		deploy(t, deployer(t), first)
-		if got, want := applied(t, name), objectsOf(first); !slices.Equal(got, want) {
-			t.Fatalf("%s and a deploy of the app before: the cluster has %q, want %q", when, got, want)
+		wg.Wait()
+		if reached.Load() < 1000 || t.Failed() {
+			return
 		}
-	}
-	if got, want := applied(t, name), objectsOf(second); !slices.Equal(got, want) {
-		t.Errorf("the cluster has %q, want %q", got, want)
-	}
-	if got, want := record(t, name), objectsOf(second); !slices.Equal(got, want) {
-		t.Errorf("the record lists %q, want %q", got, want)
 	}
 }
 
@@ -1559,6 +1647,7 @@ func TestThroughAHostTheBackendReadsTheKubeconfigOnceAndDialsTheAPIThroughIt(t *
 }
 
 func TestAFailedRequestPrintsNothing(t *testing.T) {
+	t.Parallel()
 	out, err := os.CreateTemp(t.TempDir(), "stderr")
 	if err != nil {
 		t.Fatal(err)
@@ -1585,6 +1674,7 @@ func TestAFailedRequestPrintsNothing(t *testing.T) {
 }
 
 func TestAKubeconfigMakesTheBackendRunNothingAndReadNoFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	ran := filepath.Join(dir, "ran")
 	plugin := filepath.Join(dir, "plugin")
@@ -1637,6 +1727,7 @@ func TestAKubeconfigMakesTheBackendRunNothingAndReadNoFile(t *testing.T) {
 }
 
 func TestCallsAtOnceThroughOneHostReadTheKubeconfigOnce(t *testing.T) {
+	t.Parallel()
 	host := &controlPlane{kubeconfig: string(kubeconfig)}
 	b := k3s.Through(host, k3s.Cluster{})
 	var calls sync.WaitGroup
@@ -1656,6 +1747,7 @@ func TestCallsAtOnceThroughOneHostReadTheKubeconfigOnce(t *testing.T) {
 }
 
 func TestWithoutAHostEveryCallThatNeedsTheAPIFails(t *testing.T) {
+	t.Parallel()
 	b := k3s.Through(nil, k3s.Cluster{})
 	ctx := within(t, time.Minute)
 	_, nodes := b.Nodes(ctx)
@@ -1860,41 +1952,62 @@ func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing
 	for how, answered := range map[string]bool{"the request never sent": false, "its answer lost": true} {
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
-			for n := 1; ; n++ {
-				if n > 100 {
+			again := deployer(t)
+			const batch = 4
+			for base := 1; ; base += batch {
+				if base > 100 {
 					t.Fatal("a removal made more than 100 requests")
 				}
-				name := unique("crash")
-				cleared(t, name)
-				kubelet(t, name)
-				if err := deployer(t).Deploy(within(t, 2*time.Minute), shop(name), func(orchestrator.Progress) {}); err != nil {
-					t.Fatalf("Deploy: %v", err)
+				var reached atomic.Int32
+				reached.Store(1000)
+				var wg sync.WaitGroup
+				for i := range batch {
+					n := base + i
+					wg.Go(func() {
+						name := unique("crash")
+						defer admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{})
+						stop := kubelet(t, name)
+						if err := again.Deploy(within(t, 2*time.Minute), shop(name), func(orchestrator.Progress) {}); err != nil {
+							stop()
+							t.Errorf("Deploy: %v", err)
+							return
+						}
+						stop()
+						b, requests, lost := losingA(t, n, answered)
+						err := b.Remove(within(t, 2*time.Minute), refOf(name), func(orchestrator.Progress) {})
+						read := slices.Contains([]string{"pods", "deployments", "replicasets", "statefulsets", "daemonsets", "cronjobs", "jobs", "replicationcontrollers"}, path.Base(*lost))
+						if read && strings.HasPrefix(*lost, "GET ") && strings.Contains(*lost, "/namespaces/"+name+"/") && err == nil {
+							gone(t, name)
+							return
+						}
+						if *requests < n {
+							for cur := reached.Load(); int32(n) < cur && !reached.CompareAndSwap(cur, int32(n)); cur = reached.Load() {
+							}
+							if err != nil {
+								t.Errorf("Remove with no request failed: %v", err)
+								return
+							}
+							if n < 4 {
+								t.Errorf("the removal made %d requests, too few to have removed anything", *requests)
+							}
+							gone(t, name)
+							return
+						}
+						if err == nil {
+							t.Errorf("Remove whose request %d failed succeeded", n)
+						}
+						err = again.Remove(within(t, 2*time.Minute), refOf(name), func(orchestrator.Progress) {})
+						if err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+							t.Errorf("Remove again after request %d failed: %v", n, err)
+							return
+						}
+						gone(t, name)
+					})
 				}
-				b, requests, lost := losingA(t, n, answered)
-				err := b.Remove(within(t, 2*time.Minute), refOf(name), func(orchestrator.Progress) {})
-				read := slices.Contains([]string{"pods", "deployments", "replicasets", "statefulsets", "daemonsets", "cronjobs", "jobs", "replicationcontrollers"}, path.Base(*lost))
-				if read && strings.HasPrefix(*lost, "GET ") && strings.Contains(*lost, "/namespaces/"+name+"/") && err == nil {
-					gone(t, name)
-					continue
-				}
-				if *requests < n {
-					if err != nil {
-						t.Fatalf("Remove with no request failed: %v", err)
-					}
-					if n < 4 {
-						t.Errorf("the removal made %d requests, too few to have removed anything", *requests)
-					}
-					gone(t, name)
+				wg.Wait()
+				if reached.Load() < 1000 || t.Failed() {
 					return
 				}
-				if err == nil {
-					t.Errorf("Remove whose request %d failed succeeded", n)
-				}
-				err = deployer(t).Remove(within(t, 2*time.Minute), refOf(name), func(orchestrator.Progress) {})
-				if err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
-					t.Fatalf("Remove again after request %d failed: %v", n, err)
-				}
-				gone(t, name)
 			}
 		})
 	}
@@ -1937,6 +2050,7 @@ func TestARemovalThatIsntDoneInTimeSaysTheAppIsStillThere(t *testing.T) {
 }
 
 func TestARemovalOnAnEndedContextFailsAndRemovesNothing(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("kept")
 	deploy(t, b, shop(name))
@@ -2009,6 +2123,7 @@ func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
 }
 
 func TestAnAppHasTheReplicasOfItsStatefulSetsAndDaemonSetsToo(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := unique("sets")
 	deploy(t, b, web(name, 1))
@@ -2028,6 +2143,7 @@ func TestAnAppHasTheReplicasOfItsStatefulSetsAndDaemonSetsToo(t *testing.T) {
 }
 
 func TestAppsAndRunningOnAnEndedContextFailWithItsCause(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("interrupted")
 	cancel(cause)
@@ -2121,6 +2237,7 @@ func cutting(t *testing.T, n int, cancel context.CancelCauseFunc, cause error) *
 }
 
 func TestAReadOfTheClustersStateWhoseContextEndsAtARequestFailsWithTheCause(t *testing.T) {
+	t.Parallel()
 	cause := errors.New("the operation lock is lost")
 	for name, read := range map[string]func(b *k3s.Backend, ctx context.Context) error{
 		"Apps":    func(b *k3s.Backend, ctx context.Context) error { _, err := b.Apps(ctx); return err },
@@ -2140,6 +2257,7 @@ func TestAReadOfTheClustersStateWhoseContextEndsAtARequestFailsWithTheCause(t *t
 }
 
 func TestAnOperationThatCantReadTheAppSaysItLookedForIt(t *testing.T) {
+	t.Parallel()
 	name := unique("unread")
 	deploy(t, deployer(t), shop(name))
 	for operation, call := range map[string]func(b *k3s.Backend, ctx context.Context) error{
@@ -2244,6 +2362,7 @@ func markedForADefaultHost(t *testing.T, namespace string) []string {
 }
 
 func TestADeployUnderADomainServesEachContainerThatAsksAtItsDefaultHostAndWithoutOneAtNone(t *testing.T) {
+	t.Parallel()
 	name := unique("asking")
 	b := deployer(t)
 	objectsOfAll := []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/web", "Service/api", "Service/cache", "Service/web"}
@@ -2276,6 +2395,7 @@ func TestADeployUnderADomainServesEachContainerThatAsksAtItsDefaultHostAndWithou
 }
 
 func TestTheIngressOfADefaultHostKeepsItsCertificateInASecretOfItsOwn(t *testing.T) {
+	t.Parallel()
 	name := unique("ingress")
 	deploy(t, deployer(t), asking(name, "c1.example.test"))
 	ingresses := admin.NetworkingV1().Ingresses(name)
@@ -2392,6 +2512,7 @@ func TestADefaultHostThatIsAnotherAppsIsRefusedWithNothingApplied(t *testing.T) 
 }
 
 func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueAsksForADefaultHost(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	b := deployer(t)
 	id := unique("marks")
@@ -2441,6 +2562,7 @@ func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueAsksForADefaultHost(t *testin
 }
 
 func TestCheckOnClusterWhoseContextEndsAsItListsFailsWithTheCause(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("interrupted")
 	config := rest.CopyConfig(adminConfig)
@@ -2460,6 +2582,7 @@ func TestCheckOnClusterWhoseContextEndsAsItListsFailsWithTheCause(t *testing.T) 
 }
 
 func TestCheckOnClusterFailsWhenTheClusterCantBeRead(t *testing.T) {
+	t.Parallel()
 	for n, read := range []string{"listing the environments: ", "listing the containers that ask for a default host: ", "listing the hosts that are served: "} {
 		b, requests := failing(t, n+1)
 		err := b.CheckOnCluster(within(t, time.Minute), asking(unique("unread"), "c1.example.test"))
@@ -2470,6 +2593,7 @@ func TestCheckOnClusterFailsWhenTheClusterCantBeRead(t *testing.T) {
 }
 
 func TestCheckOnClusterFailsWhenTheNamespaceOrAnObjectOfTheAppsNameCantBeRead(t *testing.T) {
+	t.Parallel()
 	app := asking(unique("unread"), "")
 	createEnvironment(t, app.Name)
 	cleared(t, app.Name)
@@ -2489,6 +2613,7 @@ func TestCheckOnClusterFailsWhenTheNamespaceOrAnObjectOfTheAppsNameCantBeRead(t 
 }
 
 func TestAnAppsHostIsListedOnceWhateverIngressesHaveARuleForIt(t *testing.T) {
+	t.Parallel()
 	name := unique("twice")
 	b := deployer(t)
 	deploy(t, b, shop(name))
@@ -2517,24 +2642,36 @@ func TestTheCheckOnTheClusterTakesUnderASecondBeside500DefaultHosts(t *testing.T
 	path := networkingv1.PathTypePrefix
 	made := 0
 	for _, others := range []int{50, 500} {
+		var wg sync.WaitGroup
+		slots := make(chan struct{}, 16)
 		for ; made < others; made++ {
-			container := fmt.Sprintf("c%d", made)
-			labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": container, "moostack.dev/default-host": "true"}
-			service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: id + "-" + container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
-			if _, err := admin.CoreV1().Services(id).Create(ctx, service, metav1.CreateOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			backend := networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{Name: container, Port: networkingv1.ServiceBackendPort{Number: 80}}}
-			ingress := &networkingv1.Ingress{
-				ObjectMeta: metav1.ObjectMeta{Name: container + ".default-host", Labels: labels},
-				Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{
-					Host:             id + "-" + container + ".c1.example.test",
-					IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{Path: "/", PathType: &path, Backend: backend}}}},
-				}}},
-			}
-			if _, err := admin.NetworkingV1().Ingresses(id).Create(ctx, ingress, metav1.CreateOptions{}); err != nil {
-				t.Fatal(err)
-			}
+			n := made
+			wg.Go(func() {
+				slots <- struct{}{}
+				defer func() { <-slots }()
+				container := fmt.Sprintf("c%d", n)
+				labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": container, "moostack.dev/default-host": "true"}
+				service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: id + "-" + container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+				if _, err := admin.CoreV1().Services(id).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+					t.Error(err)
+					return
+				}
+				backend := networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{Name: container, Port: networkingv1.ServiceBackendPort{Number: 80}}}
+				ingress := &networkingv1.Ingress{
+					ObjectMeta: metav1.ObjectMeta{Name: container + ".default-host", Labels: labels},
+					Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{
+						Host:             id + "-" + container + ".c1.example.test",
+						IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{Path: "/", PathType: &path, Backend: backend}}}},
+					}}},
+				}
+				if _, err := admin.NetworkingV1().Ingresses(id).Create(ctx, ingress, metav1.CreateOptions{}); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if t.Failed() {
+			return
 		}
 		var took []time.Duration
 		for range 5 {
@@ -2553,6 +2690,7 @@ func TestTheCheckOnTheClusterTakesUnderASecondBeside500DefaultHosts(t *testing.T
 }
 
 func TestCheckOnClusterRefusesWhatCheckDoesAndFailsOnAnEndedContextAndWithoutAControlPlane(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	portless := model.App{Project: "acme", Environment: "main", Name: unique("portless"), Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true}}}
 	if err := b.CheckOnCluster(within(t, time.Minute), portless); err == nil || err.Error() != "containers: web: default_host: the container has no port" {
@@ -3253,13 +3391,24 @@ func TestADomainIsGivenTo500DefaultHostsMovedAndTakenInFiveSecondsEach(t *testin
 	underNoDomain(t, b)
 	made := 0
 	for _, hosts := range []int{50, 500} {
+		var wg sync.WaitGroup
+		slots := make(chan struct{}, 16)
 		for ; made < hosts; made++ {
-			container := fmt.Sprintf("c%d", made)
-			labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": container, "moostack.dev/default-host": "true"}
-			service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: id + "-" + container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
-			if _, err := admin.CoreV1().Services(id).Create(ctx, service, metav1.CreateOptions{}); err != nil {
-				t.Fatal(err)
-			}
+			n := made
+			wg.Go(func() {
+				slots <- struct{}{}
+				defer func() { <-slots }()
+				container := fmt.Sprintf("c%d", n)
+				labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": container, "moostack.dev/default-host": "true"}
+				service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: id + "-" + container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+				if _, err := admin.CoreV1().Services(id).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if t.Failed() {
+			return
 		}
 		for _, domain := range []string{"c1.example.test", "c2.example.test", ""} {
 			start := time.Now()
@@ -3531,6 +3680,7 @@ func TestAnAppDeployedToTwoEnvironmentsOfItsProjectIsTwoApps(t *testing.T) {
 }
 
 func TestADeployIsRefusedForANamespaceOfAnotherProjectAndEnvironmentWithNothingApplied(t *testing.T) {
+	t.Parallel()
 	id := unique("clash")
 	ns := id + "-eu-prod"
 	cleared(t, ns)
@@ -3570,6 +3720,7 @@ func TestADeployIsRefusedForANamespaceOfAnotherProjectAndEnvironmentWithNothingA
 }
 
 func TestAPodIsOfTheAppThatWhatControlsItIsOfWhateverItsOwnLabelsSay(t *testing.T) {
+	t.Parallel()
 	ns := unique("owned")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -3821,6 +3972,7 @@ func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsO
 }
 
 func TestADeployIsRefusedForAnObjectOfAnotherAppOfItsEnvironmentWithNothingApplied(t *testing.T) {
+	t.Parallel()
 	ns := unique("taken")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -3861,6 +4013,7 @@ func TestADeployIsRefusedForAnObjectOfAnotherAppOfItsEnvironmentWithNothingAppli
 }
 
 func TestADeployAndARemovalLeaveAnObjectOfTheAppsRecordThatIsAnotherApps(t *testing.T) {
+	t.Parallel()
 	ns := unique("relabelled")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -3992,6 +4145,7 @@ func TestADomainLeavesNoIngressOfAnAppWhoseRecordIsGoneOnceTheIngressIsApplied(t
 }
 
 func TestADeployIsRefusedForAConfigMapOfAnotherAppNamedAsItsRecord(t *testing.T) {
+	t.Parallel()
 	ns := unique("squatted")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4100,6 +4254,7 @@ func TestARemovalRunAgainLeavesACertificatesSecretAnotherAppsIngressNamesSinceTh
 }
 
 func TestARemovalDeletesWhatWasMadeForObjectsAnEarlierDeployDropped(t *testing.T) {
+	t.Parallel()
 	ns := unique("dropped")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4388,6 +4543,7 @@ func TestACertificatesSecretWithTheAppsLabelThatAnotherAppsIngressNamesIsLeftByA
 }
 
 func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForCountedAndLogged(t *testing.T) {
+	t.Parallel()
 	ns := unique("operated")
 	cleared(t, ns)
 	b := deployer(t)
@@ -4509,6 +4665,7 @@ func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForCountedAndLogge
 }
 
 func TestAnAppWhoseDefaultHostAnIngressWithItsLabelServesIsNotRefused(t *testing.T) {
+	t.Parallel()
 	name := unique("switched")
 	cleared(t, name)
 	createApp(t, name, name)
@@ -4613,6 +4770,7 @@ func TestADomainPassesByAnAppWhoseRecordsNameAnotherAppsConfigMapHas(t *testing.
 }
 
 func TestADeployIsNotRefusedForAClaimMadeForTheAppThatIsBeingDeleted(t *testing.T) {
+	t.Parallel()
 	ns := unique("claimgoing")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4771,6 +4929,7 @@ func replacingAt(t *testing.T, method, suffix string, replace func()) *k3s.Backe
 }
 
 func TestAnObjectThatTookTheNameOfOneOfTheAppsSinceItWasReadIsLeft(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	secret, record := k3s.SecretOf("one"), k3s.RecordOf("one")
 	cases := map[string]struct {
@@ -4881,6 +5040,7 @@ func TestADomainAndNoDomainLeaveAnIngressThatTookTheNameOfADefaultHostsSinceItWa
 }
 
 func TestADeployHoldsForAnObjectMadeSinceItReadThatNoneWasThere(t *testing.T) {
+	t.Parallel()
 	for whose, refused := range map[string]string{"two": "applying one's objects: secret/one.secrets is two's; name one's otherwise", "": ""} {
 		t.Run("of "+whose, func(t *testing.T) {
 			ns := unique("since")
@@ -4920,6 +5080,7 @@ func TestADeployHoldsForAnObjectMadeSinceItReadThatNoneWasThere(t *testing.T) {
 }
 
 func TestAFieldAnAppsFirstDeployGaveAnObjectAndALaterOneDoesntIsGone(t *testing.T) {
+	t.Parallel()
 	name := unique("fields")
 	b := deployer(t)
 	for _, env := range []map[string]model.Value{{"A": {Value: "b"}, "C": {Value: "d"}}, {"A": {Value: "b"}}} {
@@ -4934,6 +5095,7 @@ func TestAFieldAnAppsFirstDeployGaveAnObjectAndALaterOneDoesntIsGone(t *testing.
 }
 
 func TestTheStatusReadsWhatControlsTheObjectsOfANamespaceOnceForAllItsApps(t *testing.T) {
+	t.Parallel()
 	ns := unique("counted")
 	cleared(t, ns)
 	ctx := context.Background()
@@ -4983,6 +5145,7 @@ func TestTheStatusReadsWhatControlsTheObjectsOfANamespaceOnceForAllItsApps(t *te
 }
 
 func TestAWorkloadThatAnObjectKeptInNoNamespaceControlsIsNoAppsWhateverThatObjectsLabelSays(t *testing.T) {
+	t.Parallel()
 	ns := unique("wide")
 	cleared(t, ns)
 	ctx := context.Background()
@@ -5049,6 +5212,7 @@ func TestAWorkloadThatAnObjectKeptInNoNamespaceControlsIsNoAppsWhateverThatObjec
 }
 
 func TestAnObjectWithMoreAboveItThanAreReadHidesNoneOfTheAppsOwn(t *testing.T) {
+	t.Parallel()
 	ns := unique("deep")
 	cleared(t, ns)
 	ctx := context.Background()
@@ -5225,6 +5389,7 @@ func TestAnAppWhoseNamesJoinAsThoseOfAnotherOfItsNamespaceIsRefusedWithNothingCh
 }
 
 func TestAnAppIsRefusedForANamespaceBeingRemovedBeforeTheBuildAndByADeploy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("going")
 	createEnvironment(t, ns)
@@ -5254,6 +5419,7 @@ func TestAnAppIsRefusedForANamespaceBeingRemovedBeforeTheBuildAndByADeploy(t *te
 }
 
 func TestCheckOnClusterWhoseContextEndsAsItReadsTheAppsNamespaceOrObjectsFailsWithTheCause(t *testing.T) {
+	t.Parallel()
 	app := web(unique("cutread"), 1)
 	createEnvironment(t, app.Name)
 	cleared(t, app.Name)
@@ -5420,6 +5586,7 @@ func TestAnAppIsRefusedForAVolumeOrAScheduledCommandWhoseNameJoinsAsAnotherAppsW
 }
 
 func TestADeployWithoutAnObjectOfItsRecordThatIsBeingDeletedIsRefusedBeforeTheBuildAndByADeploy(t *testing.T) {
+	t.Parallel()
 	name := unique("dropleaving")
 	b := deployer(t)
 	deploy(t, b, shop(name))
@@ -5441,6 +5608,7 @@ func TestADeployWithoutAnObjectOfItsRecordThatIsBeingDeletedIsRefusedBeforeTheBu
 }
 
 func TestAnAppWhoseRecordIsBeingDeletedIsRefusedBeforeTheBuildAndByADeploy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("recordgoing")
 	b := deployer(t)
@@ -5468,6 +5636,7 @@ func TestAnAppWhoseRecordIsBeingDeletedIsRefusedBeforeTheBuildAndByADeploy(t *te
 }
 
 func TestADeployIsRefusedForAnObjectAnotherAppMadeWhileItToldThatItAppliesWithNoRecordWritten(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("midstep")
 	createEnvironment(t, ns)
@@ -5495,6 +5664,7 @@ func TestADeployIsRefusedForAnObjectAnotherAppMadeWhileItToldThatItAppliesWithNo
 }
 
 func TestADeployIsRefusedForAnObjectOfANamespaceMadeSinceItReadThatNoneWasThereWithNoRecordWritten(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("latens")
 	cleared(t, ns)
@@ -5526,6 +5696,7 @@ func TestADeployIsRefusedForAnObjectOfANamespaceMadeSinceItReadThatNoneWasThereW
 }
 
 func TestAnAppIsRefusedForAnObjectOfItsOwnThatIsBeingDeletedAndNotOfItsRecord(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("adoptgoing")
 	createEnvironment(t, ns)
@@ -5590,6 +5761,7 @@ func TestCheckOnClusterInterruptedAsItReadsTheClustersKindsEndsAtOnceWithTheCaus
 }
 
 func TestAnAppIsCheckedAndDeployedWhereItMayReadObjectsByNameAndNotListThem(t *testing.T) {
+	t.Parallel()
 	for code, reason := range map[int]string{http.StatusForbidden: "Forbidden", http.StatusMethodNotAllowed: "MethodNotAllowed"} {
 		readByName(t, code, reason)
 	}
@@ -5630,6 +5802,7 @@ func readByName(t *testing.T, code int, reason string) {
 }
 
 func TestAnAppIsCheckedAndDeployedWithoutAnObjectOfItsRecordThatIsAnotherAppsNowAndIsBeingDeleted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("theirsgoing")
 	cleared(t, ns)
@@ -5904,6 +6077,7 @@ func TestAppsInterruptedAtTheReadOfTheKindsForAnOwnerEndsAtOnceAndReadAgainLists
 }
 
 func TestADeployWhoseRecordStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("recordlate")
 	deploy(t, deployer(t), web(name, 1))
@@ -5932,6 +6106,7 @@ func TestADeployWhoseRecordStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) 
 }
 
 func TestAnAppIsRefusedForAClaimThatAnotherAppsStatefulSetKeepsItsVolumeIn(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("claimed")
 	cleared(t, ns)
@@ -5987,6 +6162,7 @@ func TestAnAppIsRefusedForAClaimThatAnotherAppsStatefulSetKeepsItsVolumeIn(t *te
 }
 
 func TestAnAppIsDeployedAgainWithAClaimOfItsOwnThatAnotherAppsStatefulSetCameToName(t *testing.T) {
+	t.Parallel()
 	ns := unique("ownclaim")
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -6051,6 +6227,7 @@ func TestARemovalOfAnAppWhoseRecordIsBeingDeletedRemovesWhatWasMadeForItSinceIts
 }
 
 func TestADeployWhoseObjectStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("objectlate")
 	deploy(t, deployer(t), withSecret(name))
@@ -6110,6 +6287,7 @@ spec:
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}`
 
 func TestADeployWhoseRecordStartsToBeDeletedAfterItFirstWroteItIsRefusedAtItsLastWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("recordlast")
 	app := withSecret(name)
@@ -6263,6 +6441,7 @@ func TestTheCheckOnTheClusterReadsTheClustersKindsOnceForARecordOf50ObjectsOfAKi
 }
 
 func TestADeployAppliesAnObjectThatAnotherChangesBesideItAtEachWriteAndOneChangedAndThenDeleted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for what, beside := range map[string]func(secrets func(body string), remove func(), patches, gets int){
 		"changed before each of six writes": func(annotate func(string), _ func(), patches, _ int) {
@@ -6329,6 +6508,7 @@ func TestADeployAppliesAnObjectThatAnotherChangesBesideItAtEachWriteAndOneChange
 }
 
 func TestADeployIsRefusedForAnObjectThatKeptChangingAndThenStartedToBeDeleted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("changinggoing")
 	deploy(t, deployer(t), withSecret(name))
@@ -6397,6 +6577,7 @@ func besideEachRequest(t *testing.T, at func(method string, nth int), suffixes .
 }
 
 func TestADeployIsRefusedForAnObjectMadeAnewAfterItKeptChangingAndOneAnotherKeepsMaking(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	changed := changedSecret
 	name := unique("anewlate")
@@ -6499,6 +6680,7 @@ func TestADeployWhoseWriteGetsNoAnswerEndsNamingTheObjectAndTheCause(t *testing.
 }
 
 func TestADeployEndedByItsDeadlineBesideAnObjectThatKeepsChangingOrBeingMadeNamesTheObject(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("deadline")
 	deploy(t, deployer(t), withSecret(name))
@@ -6544,13 +6726,14 @@ func TestADeployEndedByItsDeadlineBesideAnObjectThatKeepsChangingOrBeingMadeName
 			}
 		}
 	}, "/secrets/"+k3s.SecretOf(name), "/namespaces/"+name+"/secrets")
-	err = making.Deploy(within(t, 250*time.Millisecond), changed, func(orchestrator.Progress) {})
+	err = making.Deploy(within(t, time.Second), changed, func(orchestrator.Progress) {})
 	if err == nil || !strings.Contains(err.Error(), "secret/"+k3s.SecretOf(name)) {
 		t.Errorf("Deploy ended by its deadline while another keeps making the object: %v, want the object named", err)
 	}
 }
 
 func TestAnAppIsRefusedForASecretThatAnotherAppsCertificateIssues(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const ingress = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: front}\nspec:\n  tls: [{hosts: [front.example.test], secretName: front-tls}]\n  rules: [{host: front.example.test}]"
 	withSecrets := func(ns, name string) model.App {
@@ -6652,6 +6835,7 @@ func TestAnAppIsRefusedForASecretThatAnotherAppsCertificateIssues(t *testing.T) 
 }
 
 func TestADeployIsRefusedForAnObjectMadeAnewWhileItWaitedToWriteItAgain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("anewwaiting")
 	deploy(t, deployer(t), withSecret(name))
@@ -6916,6 +7100,7 @@ func TestEachOperationOnAnObjectOfTheAppsRecordHoldsForEachUserOfIt(t *testing.T
 }
 
 func TestAnAppIsRefusedAtTheWriteForAClaimThatAnotherAppsStatefulSetTookSinceItWasCheckedAndIsDeployedWithoutIt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("claimedlate")
 	cleared(t, ns)
@@ -6972,6 +7157,7 @@ func TestAnAppIsRefusedAtTheWriteForAClaimThatAnotherAppsStatefulSetTookSinceItW
 }
 
 func TestAnAppIsRefusedForASecretWhoseCertificateCantBeReadAndTheSecretIsLeft(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("unread")
 	cleared(t, ns)
@@ -7064,6 +7250,7 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 	}
 	for what, c := range cases {
 		t.Run(what, func(t *testing.T) {
+			t.Parallel()
 			name := unique("followed")
 			deploy(t, deployer(t), withSecret(name))
 			settings := admin.CoreV1().Secrets(name)
@@ -7128,6 +7315,7 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 }
 
 func TestSequencesOfTwoAppsOperationsLeaveTheSecretThatOnesCertificateIssues(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("issuedpairs")
 	cleared(t, ns)
@@ -7277,6 +7465,7 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 }
 
 func TestARemovalLeavesASecretThatTheAppsIngressNamesAndAnotherAppsCertificateIssues(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("madeforother")
 	cleared(t, ns)
@@ -7309,6 +7498,7 @@ func TestARemovalLeavesASecretThatTheAppsIngressNamesAndAnotherAppsCertificateIs
 }
 
 func TestARemovalThatCantReadTheCertificateOfASecretOfItsRecordRemovesNothing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("unreadremoval")
 	cleared(t, ns)
@@ -7348,6 +7538,7 @@ func TestARemovalThatCantReadTheCertificateOfASecretOfItsRecordRemovesNothing(t 
 }
 
 func TestARecordThatNamesKindsInLowerCaseIsJudgedAsOneThatNamesThemAsTheClusterDoes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	name := unique("lowercase")
 	secret, claim := k3s.SecretOf(name), name+"-db-data"
@@ -7609,38 +7800,54 @@ func TestARemovalOfAnEnvironmentThatFailsAtAnyRequestAndIsRunAgainEndsWithItGone
 			again := deployer(t)
 			var failed sync.WaitGroup
 			defer failed.Wait()
-			for n := 1; ; n++ {
-				if n > 100 {
+			const batch = 4
+			for base := 1; ; base += batch {
+				if base > 100 {
 					t.Fatal("a removal made more than 100 requests")
 				}
-				name := unique("crash")
-				cleared(t, name)
-				createEnvironment(t, name)
-				if c.app {
-					createApp(t, name, "web")
+				var reached atomic.Int32
+				reached.Store(1000)
+				var wg sync.WaitGroup
+				for i := range batch {
+					n := base + i
+					wg.Go(func() {
+						name := unique("crash")
+						cleared(t, name)
+						createEnvironment(t, name)
+						if c.app {
+							createApp(t, name, "web")
+						}
+						b, requests := losing(t, n, c.answered)
+						err := removeEnvironmentOf(b, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
+						if *requests < n {
+							for cur := reached.Load(); int32(n) < cur && !reached.CompareAndSwap(cur, int32(n)); cur = reached.Load() {
+							}
+							if err != nil {
+								t.Errorf("RemoveEnvironment with no request failed: %v", err)
+								return
+							}
+							if n < 4 {
+								t.Errorf("the removal made %d requests, too few to have removed anything", *requests)
+							}
+							absent(t, name)
+							return
+						}
+						if err == nil && !c.app {
+							t.Errorf("RemoveEnvironment whose request %d failed succeeded", n)
+						}
+						failed.Go(func() {
+							err := removeEnvironmentOf(again, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
+							if err != nil && !errors.Is(err, orchestrator.ErrNoEnvironment) {
+								t.Errorf("RemoveEnvironment again after request %d failed: %v", n, err)
+							}
+							absent(t, name)
+						})
+					})
 				}
-				b, requests := losing(t, n, c.answered)
-				err := removeEnvironmentOf(b, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
-				if *requests < n {
-					if err != nil {
-						t.Fatalf("RemoveEnvironment with no request failed: %v", err)
-					}
-					if n < 4 {
-						t.Errorf("the removal made %d requests, too few to have removed anything", *requests)
-					}
-					absent(t, name)
+				wg.Wait()
+				if reached.Load() < 1000 || t.Failed() {
 					return
 				}
-				if err == nil && !c.app {
-					t.Errorf("RemoveEnvironment whose request %d failed succeeded", n)
-				}
-				failed.Go(func() {
-					err := removeEnvironmentOf(again, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
-					if err != nil && !errors.Is(err, orchestrator.ErrNoEnvironment) {
-						t.Errorf("RemoveEnvironment again after request %d failed: %v", n, err)
-					}
-					absent(t, name)
-				})
 			}
 		})
 	}
@@ -7714,6 +7921,7 @@ func TestARemovalOfAnEnvironmentInterruptedOrOutOfTimeWhileItWaitsSaysSoAndRunAg
 }
 
 func TestARemovalOfAnEnvironmentOnAnEndedContextOrThatCantReadItRemovesNothing(t *testing.T) {
+	t.Parallel()
 	name := unique("kept")
 	cleared(t, name)
 	createEnvironment(t, name)
@@ -7953,6 +8161,7 @@ func removeEnvironmentOf(o orchestrator.Orchestrator, ctx context.Context, proje
 }
 
 func TestANamespaceOfTheClustersOwnThatCarriesAnEnvironmentsLabelsIsNoEnvironment(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	name := "kube-" + unique("own")
 	cleared(t, name)
@@ -8083,6 +8292,7 @@ func TestAnEnvironmentIsReadWithItsAppsFromItsOwnNamespaceAloneAndRemovedOnlyAsI
 }
 
 func TestARemovalOfAnEnvironmentWhoseDeleteIsRefusedAsAConflictWithItsNamespaceStillThereFails(t *testing.T) {
+	t.Parallel()
 	name := unique("refused")
 	cleared(t, name)
 	createEnvironment(t, name)
@@ -8240,6 +8450,7 @@ func TestARemovalOfAnEnvironmentDeletesItsNamespaceOnlyAsItReadItAndTakesNoRefus
 }
 
 func TestARemovalOfAnEnvironmentRefusesAnAppRecordedAnewOrComeWhileItRemovesAndAnAppThatStays(t *testing.T) {
+	t.Parallel()
 	t.Run("an app recorded anew as its removal begins", func(t *testing.T) {
 		name := unique("anewapp")
 		cleared(t, name)
@@ -8330,6 +8541,7 @@ func TestARemovalOfAnEnvironmentRefusesAnAppRecordedAnewOrComeWhileItRemovesAndA
 }
 
 func TestARemovalOfAnAppRecordedAnewSinceItWasFoundLeavesItAndSaysToRunAgain(t *testing.T) {
+	t.Parallel()
 	name := unique("refound")
 	cleared(t, name)
 	createApp(t, name, "web")

@@ -35,7 +35,7 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	ref, err := deployfile.ReadRef(".", environment)
+	ref, err := deployfile.ReadRef(env.dir(), environment)
 	if err != nil {
 		return notHere(err, "logs", environment)
 	}

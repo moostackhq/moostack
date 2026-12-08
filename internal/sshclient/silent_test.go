@@ -56,15 +56,15 @@ func TestRunStoppableEndsTheCommandOverASilentConnection(t *testing.T) {
 	defer a.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	go func() {
-		time.Sleep(2 * time.Second)
+		time.Sleep(500 * time.Millisecond)
 		proxy.silence.Store(true)
-		time.Sleep(time.Second)
+		time.Sleep(200 * time.Millisecond)
 		cancel()
 	}()
-	if _, err := a.RunStoppable(ctx, "sleep 70; touch /tmp/after-silence"); err == nil {
+	if _, err := a.RunStoppable(ctx, "sleep 6; touch /tmp/after-silence"); err == nil {
 		t.Fatal("RunStoppable outlived its context")
 	}
-	time.Sleep(80 * time.Second)
+	time.Sleep(7 * time.Second)
 	if out := d.exec(t, "sh", "-c", "test -e /tmp/after-silence && echo there || echo gone"); strings.TrimSpace(out) != "gone" {
 		t.Error("the command went on after its context ended on a silent connection")
 	}

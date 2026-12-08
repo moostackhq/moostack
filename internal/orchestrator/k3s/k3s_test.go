@@ -60,8 +60,15 @@ func run(m *testing.M) (int, error) {
 	}
 	name := fmt.Sprintf("moostack-orchestrator-test-%d", os.Getpid())
 	server = name
-	if out, err := exec.Command("docker", "run", "-d", "--rm", "--name", name, "--memory", "1g", "-p", "127.0.0.1::6443", image,
-		"server", "--disable-agent", "--disable=traefik,servicelb,metrics-server,local-storage,coredns").CombinedOutput(); err != nil {
+	if out, err := exec.Command("docker", "run", "-d", "--rm", "--name", name, "--memory", "2g",
+		"--tmpfs", "/var/lib/rancher/k3s/server/db:rw,size=512m",
+		"-p", "127.0.0.1::6443", image,
+		"server", "--disable-agent", "--disable=traefik,servicelb,metrics-server,local-storage,coredns",
+		"--kube-controller-manager-arg=kube-api-qps=500",
+		"--kube-controller-manager-arg=kube-api-burst=500",
+		"--kube-controller-manager-arg=concurrent-deployment-syncs=20",
+		"--kube-controller-manager-arg=concurrent-namespace-syncs=20",
+		"--kube-controller-manager-arg=concurrent-gc-syncs=40").CombinedOutput(); err != nil {
 		return 0, fmt.Errorf("starting %s: %v\n%s", image, err, out)
 	}
 	defer exec.Command("docker", "rm", "-f", name).Run()
@@ -146,6 +153,7 @@ func connect(ctx context.Context, name string) error {
 }
 
 func retry(ctx context.Context, f func() error) error {
+	wait := 25 * time.Millisecond
 	for {
 		err := f()
 		if err == nil {
@@ -154,7 +162,8 @@ func retry(ctx context.Context, f func() error) error {
 		select {
 		case <-ctx.Done():
 			return err
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(wait):
+			wait = min(wait*2, 500*time.Millisecond)
 		}
 	}
 }
@@ -310,6 +319,7 @@ func runningOf(t *testing.T, prefix string) []model.Running {
 }
 
 func TestARunningContainerIsListedWithItsAppInstanceNameAndImage(t *testing.T) {
+	t.Parallel()
 	app := unique("shop")
 	pod(t, app, app+"-web-1", app, container{name: "web", image: "example.test/web:1", state: running})
 	want := []model.Running{ran(app, app+"-web-1", "web", "example.test/web:1")}
@@ -319,6 +329,7 @@ func TestARunningContainerIsListedWithItsAppInstanceNameAndImage(t *testing.T) {
 }
 
 func TestARunningContainersIDIsItsNamespacePodAndNameAndItsStartTheOneItsStatusHas(t *testing.T) {
+	t.Parallel()
 	ns := unique("ids")
 	before := time.Now().Add(-2 * time.Second)
 	pod(t, ns, "web-1", ns, container{name: "web", image: "example.test/web:1", state: running}, container{name: "proxy", image: "example.test/proxy:1", state: running})
@@ -342,6 +353,7 @@ func TestARunningContainersIDIsItsNamespacePodAndNameAndItsStartTheOneItsStatusH
 }
 
 func TestAContainerOfAPodWithoutAnAppsLabelIsTheClustersOwn(t *testing.T) {
+	t.Parallel()
 	id := unique("own")
 	pod(t, id, id+"-dns", "", container{name: "dns", image: "example.test/dns:1", state: running})
 	labelled := unique("labelled")
@@ -361,6 +373,7 @@ func TestAContainerOfAPodWithoutAnAppsLabelIsTheClustersOwn(t *testing.T) {
 }
 
 func TestAPodLabelledWithNoAppsNameIsTheClustersOwn(t *testing.T) {
+	t.Parallel()
 	id := unique("empty")
 	createNamespace(t, id)
 	p := &corev1.Pod{
@@ -375,6 +388,7 @@ func TestAPodLabelledWithNoAppsNameIsTheClustersOwn(t *testing.T) {
 }
 
 func TestARunningContainerThePodDoesntAskForIsListedWithoutAnImage(t *testing.T) {
+	t.Parallel()
 	id := unique("stray")
 	createNamespace(t, id)
 	p := &corev1.Pod{
@@ -395,6 +409,7 @@ func TestARunningContainerThePodDoesntAskForIsListedWithoutAnImage(t *testing.T)
 }
 
 func TestWaitingAndTerminatedContainersAreLeftOut(t *testing.T) {
+	t.Parallel()
 	id := unique("states")
 	pod(t, id, id+"-mixed", id,
 		container{name: "up", image: "example.test/up:1", state: running},
@@ -410,6 +425,7 @@ func TestWaitingAndTerminatedContainersAreLeftOut(t *testing.T) {
 }
 
 func TestContainersAreOrderedByProjectThenEnvironmentThenAppThenReplicaThenContainer(t *testing.T) {
+	t.Parallel()
 	id := unique("order")
 	one := container{name: "c", image: "example.test/c:1", state: running}
 	pod(t, id+"-p-a", id+"-1", "z", one)
@@ -439,6 +455,7 @@ func TestContainersAreOrderedByProjectThenEnvironmentThenAppThenReplicaThenConta
 }
 
 func TestRunningInitAndEphemeralContainersAreListed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	ns := unique("sidecars")
 	createEnvironment(t, ns)
@@ -500,6 +517,7 @@ func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { retur
 
 func TestPodsBeyondOnePageAreListed(t *testing.T) {
 	ns := unique("pages")
+	cleared(t, ns)
 	createNamespace(t, ns)
 	const count = 501
 	want := make([]model.Running, count)
@@ -562,6 +580,7 @@ func TestPodsBeyondOnePageAreListed(t *testing.T) {
 }
 
 func TestARefusedTokenIsAnError(t *testing.T) {
+	t.Parallel()
 	config := rest.CopyConfig(reader)
 	config.BearerToken = "not-a-token"
 	b, err := k3s.New(config)
@@ -596,6 +615,7 @@ func TestAnAccountWithoutTheRightToListPodsIsAnError(t *testing.T) {
 }
 
 func TestTheConsolesPageShowsTheCluster(t *testing.T) {
+	t.Parallel()
 	app := unique("page")
 	pod(t, app, app+"-web-1", app, container{name: "web", image: "example.test/web:1", state: running})
 	pod(t, app+"-system", app+"-dns-1", "", container{name: "dns", image: "example.test/dns:1", state: running})

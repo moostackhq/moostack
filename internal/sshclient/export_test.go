@@ -20,3 +20,18 @@ func SetReadyTimeout(d time.Duration) (restore func()) {
 	readyTimeout = d
 	return func() { readyTimeout = old }
 }
+
+// Defaults reports the production probe, heartbeat, release, and stoppable
+// timeouts before tests scale them down.
+func Defaults() (probe, heartbeat, release time.Duration, stoppable int) {
+	return probeTimeout, heartbeatInterval, releaseTimeout, stoppableTimeout
+}
+
+// SetTestTimeouts scales the keepalive, heartbeat, release, and stoppable
+// timeouts for faster test execution.
+func SetTestTimeouts(probe, heartbeat, release time.Duration, stoppable int) {
+	probeTimeout = probe
+	heartbeatInterval = heartbeat
+	releaseTimeout = release
+	stoppableTimeout = stoppable
+}

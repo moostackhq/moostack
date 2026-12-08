@@ -54,7 +54,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	app, err := deployfile.Read(".", environment)
+	app, err := deployfile.Read(env.dir(), environment)
 	if err != nil {
 		return notHere(err, "deploy", environment)
 	}

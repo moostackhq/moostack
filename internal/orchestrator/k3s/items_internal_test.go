@@ -29,6 +29,7 @@ func hasEnded(code int32) corev1.ContainerState {
 }
 
 func TestTheReasonOfAReplicaIsOfItsFirstInitContainerThatIsntThroughOrElseOfItsContainerFurthestBehind(t *testing.T) {
+	t.Parallel()
 	sidecar := []corev1.Container{{Name: "proxy", RestartPolicy: &always}}
 	for name, c := range map[string]struct {
 		spec       []corev1.Container
@@ -87,6 +88,7 @@ func behind(uid string, state corev1.ContainerState) corev1.Pod {
 }
 
 func TestTheStateOfReplicasIsHowManyRunAndTheReasonOfTheOneFurthestBehind(t *testing.T) {
+	t.Parallel()
 	order := []struct {
 		pod  corev1.Pod
 		want string
@@ -148,6 +150,7 @@ func names(pods []corev1.Pod) []string {
 }
 
 func TestTheReplicasOfADeploymentAreThoseOfItsChangeAndOfBeforeOnlyTheOnesBeingDeleted(t *testing.T) {
+	t.Parallel()
 	controls := true
 	template := func(image string) corev1.PodTemplateSpec {
 		return corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: image}}}}
@@ -181,6 +184,7 @@ func TestTheReplicasOfADeploymentAreThoseOfItsChangeAndOfBeforeOnlyTheOnesBeingD
 }
 
 func TestTheReplicasOfAStatefulSetOrDaemonSetAreAsManyReadyAsItSaysAndItsOwnPodsBehindOrBeingDeleted(t *testing.T) {
+	t.Parallel()
 	pods := []corev1.Pod{
 		podOf("db", "db-0", true, false, corev1.PodRunning),
 		podOf("db", "db-1", false, false, corev1.PodPending),
@@ -195,6 +199,7 @@ func TestTheReplicasOfAStatefulSetOrDaemonSetAreAsManyReadyAsItSaysAndItsOwnPods
 }
 
 func TestADaemonSetBeingUpdatedCountsTheReplicasThatAreReadyOfBeforeOrNot(t *testing.T) {
+	t.Parallel()
 	d := appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{UID: "agent"}, Status: appsv1.DaemonSetStatus{DesiredNumberScheduled: 3, NumberReady: 2, NumberAvailable: 2, UpdatedNumberScheduled: 1}}
 	r := daemonSetReplicas(d, []corev1.Pod{podOf("agent", "agent-new", false, false, corev1.PodPending)})
 	if got, want := r.state(3, nil), "2 of 3 running: starting"; got != want {
@@ -203,6 +208,7 @@ func TestADaemonSetBeingUpdatedCountsTheReplicasThatAreReadyOfBeforeOrNot(t *tes
 }
 
 func TestAWorkloadTheClusterHasntCountedYetIsToldNothingOf(t *testing.T) {
+	t.Parallel()
 	app := model.App{Project: "acme", Environment: "prod", Name: "shop"}
 	all := []workload{
 		{kind: "daemonset", name: "agent", unseen: true},
@@ -217,12 +223,14 @@ func TestAWorkloadTheClusterHasntCountedYetIsToldNothingOf(t *testing.T) {
 }
 
 func TestPlainTextKeepsItsLinesAndTabsAndLosesEveryOtherControlCharacter(t *testing.T) {
+	t.Parallel()
 	if got, want := plain("Error: \x1b[2Jimage\x07 not found\r\n\tat  line 3\u009b"), "Error: [2Jimage not found\n\tat  line 3"; got != want {
 		t.Errorf("plain gives %q, want %q", got, want)
 	}
 }
 
 func TestItemsAreToldAtEachReadAndThoseLeftWaitedForAsFailedInTheirLastState(t *testing.T) {
+	t.Parallel()
 	const step = orchestrator.WaitingForReady
 	var told []orchestrator.Progress
 	th := items{tell: func(p orchestrator.Progress) { told = append(told, p) }, step: step}
@@ -255,6 +263,7 @@ func stoppingPod(name, kind, owner string, labels map[string]string) corev1.Pod 
 }
 
 func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePodItself(t *testing.T) {
+	t.Parallel()
 	hash := func(more map[string]string) map[string]string {
 		labels := map[string]string{"pod-template-hash": "5d4f8c7b9"}
 		for k, v := range more {
@@ -288,6 +297,7 @@ func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePo
 }
 
 func TestTheStoppingItemsAreThePodsLeftCountedByWhatControlsThemButForOnesThatEndedAndArentDeleted(t *testing.T) {
+	t.Parallel()
 	web := func(name string) corev1.Pod {
 		return stoppingPod(name, "ReplicaSet", "shop-web-abc", map[string]string{"pod-template-hash": "abc", appLabel: "shop", containerLabel: "web"})
 	}
@@ -343,6 +353,7 @@ func BenchmarkTheStoppingItemsOf50ContainersOf10ReplicasWithOnesOfBefore(b *test
 }
 
 func TestAnItemToldAsDoneOrGoneIsWaitedForAgainOnceItIsReadAgain(t *testing.T) {
+	t.Parallel()
 	const step = orchestrator.Removing
 	var told []orchestrator.Progress
 	waited := items{tell: func(p orchestrator.Progress) { told = append(told, p) }, step: step}
@@ -412,6 +423,7 @@ func TestTheItemOfAPodOnADrainedNodeIsItsAppAndItsItemOrTheNameAloneOfWhatTheClu
 }
 
 func TestItemsOfADrainThatAreNoLongerReadAreToldAsMoved(t *testing.T) {
+	t.Parallel()
 	const step = orchestrator.Draining
 	var told []orchestrator.Progress
 	waited := items{tell: func(p orchestrator.Progress) { told = append(told, p) }, step: step, gone: "moved"}
@@ -431,6 +443,7 @@ func TestItemsOfADrainThatAreNoLongerReadAreToldAsMoved(t *testing.T) {
 }
 
 func TestPodsOfTwoAppsThatADrainNamesAlikeAreOneItemWithTheReplicasOfBoth(t *testing.T) {
+	t.Parallel()
 	in := func(namespace string, p corev1.Pod) corev1.Pod {
 		p.Namespace = namespace
 		return p
@@ -468,6 +481,7 @@ func BenchmarkTheItemsOfADrainOf500PodsOf50Apps(b *testing.B) {
 }
 
 func TestAnObjectIsOfTheAppItsLabelNames(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ label, want string }{{"", ""}, {"shop", "shop"}, {"blog", "blog"}} {
 		meta := metav1.ObjectMeta{Namespace: "acme-prod", Labels: map[string]string{}}
 		if c.label != "" {
@@ -491,6 +505,7 @@ func TestAnObjectIsOfTheAppItsLabelNames(t *testing.T) {
 }
 
 func TestWhatIsLeftOfANamespaceIsWhatKubernetesSaysHoldsItsDeletion(t *testing.T) {
+	t.Parallel()
 	condition := func(kind corev1.NamespaceConditionType, status corev1.ConditionStatus, message string) corev1.NamespaceCondition {
 		return corev1.NamespaceCondition{Type: kind, Status: status, Message: message}
 	}

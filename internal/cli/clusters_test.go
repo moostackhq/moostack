@@ -53,6 +53,7 @@ func typing(t *testing.T, c *fakeCluster, home string, lines []string, args ...s
 }
 
 func TestClusterListShowsEveryClusterItsNodesAndTheDefault(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	key := filepath.Join(home, "id_ed25519")
 	if out, err := mooctl(t, home, home, "cluster", "list"); err != nil || !strings.Contains(out, "prod") {
@@ -77,6 +78,7 @@ func TestClusterListShowsEveryClusterItsNodesAndTheDefault(t *testing.T) {
 }
 
 func TestClusterListWithoutClusters(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	if out, err := mooctl(t, home, home, "cluster", "list"); err != nil || out != "No clusters.\n" {
 		t.Errorf("list = %v\n%s", err, out)
@@ -84,6 +86,7 @@ func TestClusterListWithoutClusters(t *testing.T) {
 }
 
 func TestClusterInitSaysWhichClusterIsTheDefault(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "first")
@@ -101,6 +104,7 @@ func TestClusterInitSaysWhichClusterIsTheDefault(t *testing.T) {
 }
 
 func TestNodeAndAppCommandsNameTheirClusterFirst(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	for _, tc := range []struct {
 		args []string
@@ -118,6 +122,7 @@ func TestNodeAndAppCommandsNameTheirClusterFirst(t *testing.T) {
 }
 
 func TestClusterRemoveUninstallsEveryNodeAndDeletesTheDirectory(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -163,6 +168,7 @@ func TestClusterRemoveUninstallsEveryNodeAndDeletesTheDirectory(t *testing.T) {
 }
 
 func TestClusterRemoveKeepsTheDefaultAndThePrefixOfOtherClusters(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	key := filepath.Join(home, "id_ed25519")
 	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "other"); err != nil {
@@ -178,6 +184,7 @@ func TestClusterRemoveKeepsTheDefaultAndThePrefixOfOtherClusters(t *testing.T) {
 }
 
 func TestClusterRemoveChangesNothingUnlessTheNameIsTyped(t *testing.T) {
+	t.Parallel()
 	for name, lines := range map[string][]string{
 		"another name":   {"prodd"},
 		"yes":            {"yes"},
@@ -202,6 +209,7 @@ func TestClusterRemoveChangesNothingUnlessTheNameIsTyped(t *testing.T) {
 }
 
 func TestClusterRemoveNeedsATerminal(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	out, err := onFake(t, c, home, "cluster", "remove", "prod")
@@ -214,6 +222,7 @@ func TestClusterRemoveNeedsATerminal(t *testing.T) {
 }
 
 func TestClusterRemoveOfAnUnreachableNode(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -253,6 +262,7 @@ func TestClusterRemoveOfAnUnreachableNode(t *testing.T) {
 }
 
 func TestClusterRemoveSaysItsRemoteKeepsACopy(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	bare := filepath.Join(t.TempDir(), "remote.git")
 	git(t, home, "init", "--bare", "-q", bare)
@@ -266,6 +276,7 @@ func TestClusterRemoveSaysItsRemoteKeepsACopy(t *testing.T) {
 }
 
 func TestClusterRemoveOfAClusterThatIsntThere(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	out, err := typing(t, c, home, []string{"gone"}, "cluster", "remove", "gone")
 	if err == nil || !strings.Contains(err.Error(), "no cluster directory") {
@@ -274,6 +285,7 @@ func TestClusterRemoveOfAClusterThatIsntThere(t *testing.T) {
 }
 
 func TestClusterRemoveWaitsForNoOtherOperation(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -288,6 +300,7 @@ func TestClusterRemoveWaitsForNoOtherOperation(t *testing.T) {
 }
 
 func TestShortImage(t *testing.T) {
+	t.Parallel()
 	for image, want := range map[string]string{
 		"moostack.local/shop/web@sha256:0661d8f5d56599a9d355618bc035ff3ff6e45800674aa9e8063287a57637e17c": "moostack.local/shop/web@sha256:0661d8f5d565",
 		"moostack.local/shop/web@sha256:0661d8f5d565":                                                     "moostack.local/shop/web@sha256:0661d8f5d565",
@@ -305,6 +318,7 @@ func TestShortImage(t *testing.T) {
 }
 
 func TestClusterRemoveRefusesANameThatIsntTheDirectorysCluster(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	dir := prodDir(t, home).Path
@@ -347,6 +361,7 @@ func teammateAddsNode2(t *testing.T, c *fakeCluster, home string) string {
 }
 
 func TestClusterRemoveTakesTheNodesFromTheRemote(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h1"].files[AppliedCommitFile] = teammateAddsNode2(t, c, home) + "\n"
@@ -363,6 +378,7 @@ func TestClusterRemoveTakesTheNodesFromTheRemote(t *testing.T) {
 }
 
 func TestClusterRemoveRefusesACommitTheDirectoryLacks(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	dir := prodDir(t, home).Path
@@ -383,6 +399,7 @@ func TestClusterRemoveRefusesACommitTheDirectoryLacks(t *testing.T) {
 }
 
 func TestAClusterRemovalWhoseUninstallFailsKeepsTheDirectory(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -413,6 +430,7 @@ func TestAClusterRemovalWhoseUninstallFailsKeepsTheDirectory(t *testing.T) {
 }
 
 func TestAClusterRemovalInterruptedWhileItConnectsAsksNothingAndRemovesNothing(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{{"--unreachable", "prod"}, {"prod"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) { interruptedWhileItConnects(t, args) })
 	}
@@ -467,6 +485,7 @@ func cutAt(c *fakeCluster, target string, end func()) func(ctx context.Context, 
 }
 
 func TestAClusterRemovalCutWhileItConnectsToTheControlPlaneEndsWithTheCauseAlone(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{{"--unreachable", "prod"}, {"prod"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			c, home := fakeProd(t)
@@ -496,6 +515,7 @@ func TestAClusterRemovalCutWhileItConnectsToTheControlPlaneEndsWithTheCauseAlone
 }
 
 func TestAClusterRemovalWhoseLockIsLostWhileItConnectsAsksNothing(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -547,6 +567,7 @@ func (w *waiting) ReadPassword() ([]byte, error) { return nil, io.EOF }
 func (w *waiting) Close() error { return nil }
 
 func TestAClusterRemovalCutWhileItAsksEndsAtOnceWithTheCauseAndRemovesNothing(t *testing.T) {
+	t.Parallel()
 	for cause, cut := range map[string]func(c *fakeCluster, interrupt context.CancelCauseFunc){
 		"interrupted": func(_ *fakeCluster, interrupt context.CancelCauseFunc) { interrupt(errors.New("interrupted")) },
 		"the connection that holds the operation lock dropped": func(c *fakeCluster, _ context.CancelCauseFunc) { c.lock.Close() },
@@ -588,6 +609,7 @@ func TestAClusterRemovalCutWhileItAsksEndsAtOnceWithTheCauseAndRemovesNothing(t 
 }
 
 func TestClusterRemovePrintsItsResultOnStandardOutputAndTheRestOnStandardErrorAndTheTerminal(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -614,6 +636,7 @@ func TestClusterRemovePrintsItsResultOnStandardOutputAndTheRestOnStandardErrorAn
 }
 
 func TestAClusterRemovalThatCantForgetTheDefaultClusterStillWarnsOfTheNodesItDidntReach(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")

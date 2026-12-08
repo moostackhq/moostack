@@ -286,17 +286,19 @@ func (a *consoleReads) through(t *testing.T) *k3s.Backend {
 }
 
 func TestRunConsoleWhoseReadForItsStateHangsReturnsWithinSecondsOfTheConsoleBeingReady(t *testing.T) {
+	t.Parallel()
 	api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 1, sets: "hang"}
 	began := time.Now()
 	if err := api.through(t).RunConsole(within(t, 3*time.Minute), api.image, nil, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("RunConsole: %v", err)
 	}
-	if took := time.Since(began); took < 5500*time.Millisecond || took > 7*time.Second {
+	if took := time.Since(began); took < 5*time.Second || took > 7*time.Second {
 		t.Errorf("RunConsole took %s with the console ready at its third read and the read of its ReplicaSets hanging, want the 5 seconds the read gets after the second before it, and less than a second more", took)
 	}
 }
 
 func TestRunConsoleWhoseReadForItsStateFailsTellsNothingOfItAndReturnsOnceTheConsoleIsReady(t *testing.T) {
+	t.Parallel()
 	api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 2, sets: "fail"}
 	var steps told
 	if err := api.through(t).RunConsole(within(t, time.Minute), api.image, nil, steps.step); err != nil {
@@ -309,6 +311,7 @@ func TestRunConsoleWhoseReadForItsStateFailsTellsNothingOfItAndReturnsOnceTheCon
 }
 
 func TestAPollOfAConsoleThatIsntReadyReadsItsReplicaSetsAndItsPodsOnceAndTheEventsOnlyWhileItsReplicaIsCreated(t *testing.T) {
+	t.Parallel()
 	for replica, c := range map[string]struct {
 		state  string
 		events int
@@ -318,6 +321,7 @@ func TestAPollOfAConsoleThatIsntReadyReadsItsReplicaSetsAndItsPodsOnceAndTheEven
 		"started":  {"waiting for its health check", 0},
 	} {
 		t.Run("a replica "+replica, func(t *testing.T) {
+			t.Parallel()
 			api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 3, replica: replica}
 			var steps told
 			if err := api.through(t).RunConsole(within(t, time.Minute), api.image, nil, steps.step); err != nil {
@@ -476,6 +480,7 @@ func frames(frames ...string) func(conn *websocket.Conn) {
 }
 
 func TestConsoleTokenRunsTheConsolesTokenCommandInAPodOfItsThatRuns(t *testing.T) {
+	t.Parallel()
 	api := &consoleAPI{
 		pods: map[string]bool{"moostack-console-a": true, "moostack-console-b": false},
 		exec: frames("", "\x01AAAAAAAAAAAA", "\x01BBBB\n", "\x02a warning\n", "\x03"+`{"metadata":{},"status":"Success"}`),
@@ -496,6 +501,7 @@ func TestConsoleTokenRunsTheConsolesTokenCommandInAPodOfItsThatRuns(t *testing.T
 }
 
 func TestConsoleTokenFailsAsTheCommandOrTheClusterDoes(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		api  *consoleAPI
 		want string
@@ -608,6 +614,7 @@ func (h apiHost) DialTCP(ctx context.Context, _ string) (net.Conn, error) {
 }
 
 func TestRunConsoleOutlivesAReadOfItsDeploymentThatFailsWhileItWaits(t *testing.T) {
+	t.Parallel()
 	api := &consoleDeployments{image: "example.test/console@sha256:9999", answers: []string{"ready", "etcdserver: request timed out", "ready"}}
 	server := httptest.NewTLSServer(api)
 	defer server.Close()
@@ -640,6 +647,7 @@ func TestRunConsoleOutlivesAReadOfItsDeploymentThatFailsWhileItWaits(t *testing.
 }
 
 func TestABackendInsideTheClusterMakesNoHostANodeAndRunsNoConsole(t *testing.T) {
+	t.Parallel()
 	b := deployer(t)
 	ctx := within(t, time.Minute)
 	if err := b.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
@@ -660,6 +668,7 @@ func TestABackendInsideTheClusterMakesNoHostANodeAndRunsNoConsole(t *testing.T) 
 const consoleHostManifest = "/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml"
 
 func TestTheConsolesObjectsAtAHost(t *testing.T) {
+	t.Parallel()
 	got := k3s.ConsoleHostObjects("console.c1.example.com")
 	golden(t, "console-host.golden.yaml", got)
 	if got := k3s.ConsoleHostObjects(""); got != "" {

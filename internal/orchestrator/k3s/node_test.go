@@ -70,6 +70,7 @@ func golden(t *testing.T, name, got string) {
 }
 
 func TestTheScriptsRunOnAHostAreTheGoldenOnes(t *testing.T) {
+	t.Parallel()
 	scripts, err := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
 	if err != nil {
 		t.Fatal(err)
@@ -99,6 +100,7 @@ func listed(files map[string]string) string {
 }
 
 func TestTheFilesOfANodeAreTheGoldenOnes(t *testing.T) {
+	t.Parallel()
 	cp := netip.MustParseAddr("10.0.0.2")
 	for name, tc := range map[string]struct {
 		node    model.Node
@@ -513,6 +515,7 @@ func (a *nodeReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestAddNodeTellsNothingOfAReadOfTheNodeThatFailsAndGoesOnUntilItIsReady(t *testing.T) {
+	t.Parallel()
 	api := &nodeReads{answers: []string{"etcdserver: request timed out", "etcdserver: request timed out", "ready"}}
 	server := httptest.NewTLSServer(api)
 	defer server.Close()
@@ -539,6 +542,7 @@ func TestAddNodeTellsNothingOfAReadOfTheNodeThatFailsAndGoesOnUntilItIsReady(t *
 }
 
 func TestPreflightReadsTheNodeAHostCanBeAndChangesNothingOnIt(t *testing.T) {
+	t.Parallel()
 	h := aHost(t, "10.0.0.2")
 	b := k3s.Through(nil, k3s.Cluster{Version: version})
 	got, err := b.Preflight(within(t, time.Minute), h, orchestrator.NodeRequest{Name: "node1", ControlPlane: true})
@@ -599,6 +603,7 @@ func apiOfVersion(t *testing.T, version string) orchestrator.Host {
 }
 
 func TestPreflightRefusesAHostThatCantBeTheNodeAskedFor(t *testing.T) {
+	t.Parallel()
 	facts := func(lines string) func(h *host) { return func(h *host) { h.facts = lines } }
 	with := hostFacts("x86_64", 1966, "eth0 192.0.2.10/32", "ens10 10.0.0.3/32")
 	for name, tc := range map[string]struct {
@@ -998,15 +1003,21 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 	public := map[string]string{}
 	var names []string
 	most, mostPublic := 0, 0
+	var lastPublicSecond int64
 	for step := range 24 {
 		did := ""
 		if len(names) == 0 || len(names) < 4 && rng.IntN(3) != 0 {
-			time.Sleep(1100 * time.Millisecond)
 			name := unique("seq")
 			h := aHost(t, "10.0.0.3")
 			n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966}
 			address := ""
 			if rng.IntN(2) == 0 {
+				if lastPublicSecond > 0 {
+					if wait := time.Until(time.Unix(lastPublicSecond+1, 20*int64(time.Millisecond))); wait > 0 {
+						time.Sleep(wait)
+					}
+				}
+				lastPublicSecond = time.Now().Unix()
 				address = fmt.Sprintf("192.0.2.%d", 30+step)
 				n.PublicAddress = netip.MustParseAddr(address)
 				h.onStart = func() { registers(t, name, "10.0.0.3", address) }
@@ -1061,7 +1072,9 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 
 func TestTheCertificateNamesTheControlPlanesAddressFirst(t *testing.T) {
 	other := withPublicAddress(t)
-	time.Sleep(1100 * time.Millisecond)
+	if wait := time.Until(time.Unix(time.Now().Unix()+1, 20*int64(time.Millisecond))); wait > 0 {
+		time.Sleep(wait)
+	}
 	first := unique("control-plane")
 	registers(t, first, "10.0.9.6", "192.0.2.21")
 	patch := `{"metadata":{"labels":{"node-role.kubernetes.io/control-plane":"true"}}}`
@@ -1111,6 +1124,7 @@ func TestANodeThatSaysAnAddressThatIsNoPublicOneAddsNothingToWhatIsWritten(t *te
 }
 
 func TestTheObjectsOfTheNodesAddressesAreTheGoldenOnes(t *testing.T) {
+	t.Parallel()
 	address := func(i int) netip.Addr { return netip.AddrFrom4([4]byte{192, 0, 2, byte(10 + i)}) }
 	several := func(n int) []netip.Addr {
 		var out []netip.Addr
@@ -1143,6 +1157,7 @@ func TestTheObjectsOfTheNodesAddressesAreTheGoldenOnes(t *testing.T) {
 }
 
 func TestTheCertificateNamesTheControlPlaneFirstAndAtMost25OfTheNodesAddresses(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(5, 6))
 	for range 300 {
 		var controlPlane netip.Addr
@@ -1478,6 +1493,7 @@ func TestANameANodeCantHaveIsRefusedBeforeAnythingRunsAndIsInNoCommand(t *testin
 }
 
 func TestUninstallRunsTheRolesUninstallAndFailsAsItDoes(t *testing.T) {
+	t.Parallel()
 	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
 	b := k3s.Through(nil, k3s.Cluster{Version: version})
 	for name, controlPlane := range map[string]bool{"uninstall-control-plane": true, "uninstall-node": false} {
@@ -1522,6 +1538,7 @@ func uninstallUnder(root, script string) (int, string) {
 }
 
 func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
+	t.Parallel()
 	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
 	const config, registries, issuer = "/etc/rancher/k3s/config.yaml", "/etc/rancher/k3s/registries.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml"
 	others := []string{"/etc/moostack/zot.json", "/var/lib/moostack/applied-commit", "/usr/local/bin/zot", "/var/lib/zot/blob"}
@@ -1975,6 +1992,7 @@ func TestADrainWhoseTimeIsUpNamesWhatHeldItAndLetsTheNodeTakePodsAgain(t *testin
 		"a pod that takes its time": {slow, false, "these pods are still there: NODE/slow-", "deployment/slow"},
 	} {
 		t.Run(what, func(t *testing.T) {
+			t.Parallel()
 			name := worker(t, 1, tc.manifests)
 			if tc.ready {
 				kubelet(t, name)
@@ -2270,6 +2288,7 @@ func TestPreflightEndsWithItsContextWhileTheControlPlanesVersionIsRead(t *testin
 }
 
 func TestPreflightRefusesAControlPlaneWhoseAddressIsntIPv4AndRunsNothingWithIt(t *testing.T) {
+	t.Parallel()
 	cluster := theCluster()
 	cluster.ControlPlane = netip.MustParseAddr("fe80::1%$(touch pwned)")
 	h := aHost(t, "10.0.0.3")

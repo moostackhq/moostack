@@ -14,6 +14,7 @@ import (
 )
 
 func TestTheOperationLockIsHeldUntilClosedThroughSudo(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "op")
 	ctx := testContext(t)
 	dial := func() *sshclient.Client {
@@ -64,6 +65,7 @@ func TestTheOperationLockIsHeldUntilClosedThroughSudo(t *testing.T) {
 }
 
 func TestHoldFailsWithStderrWhenTheCommandExits(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "root")
 	ctx := testContext(t)
 	c, err := sshclient.Dial(ctx, d.node(), h.options())
@@ -77,6 +79,7 @@ func TestHoldFailsWithStderrWhenTheCommandExits(t *testing.T) {
 }
 
 func TestDialTCPReachesAPortAsTheNodeSeesIt(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "op")
 	ctx := testContext(t)
 	c, err := sshclient.Dial(ctx, d.node(), h.options())
@@ -96,6 +99,7 @@ func TestDialTCPReachesAPortAsTheNodeSeesIt(t *testing.T) {
 }
 
 func TestStreamWritesOutputAsItComesAndEndsWithItsContext(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "op")
 	c, err := sshclient.Dial(testContext(t), d.node(), h.options())
 	if err != nil {
@@ -204,45 +208,46 @@ func TestTheLockIsReleasedWhenItsConnectionGoesSilent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	held, err := a.Hold(ctx, cli.LockScript, cli.LockReady)
+	lockScript := strings.Replace(cli.LockScript, "timeout 45 ", "timeout 3 ", 1)
+	held, err := a.Hold(ctx, lockScript, cli.LockReady)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A heartbeat keeps a quiet but healthy holder's lock.
-	time.Sleep(50 * time.Second)
+	time.Sleep(4 * time.Second)
 	b, err := sshclient.Dial(ctx, d.node(), direct.options())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	if _, err := b.Hold(ctx, cli.LockScript, cli.LockReady); err == nil {
-		t.Fatal("a lock held for 50 s over a healthy connection was taken from it")
+	if _, err := b.Hold(ctx, lockScript, cli.LockReady); err == nil {
+		t.Fatal("a lock held for 4 s over a healthy connection was taken from it")
 	}
 
 	start := time.Now()
 	proxy.silence.Store(true)
 	select {
 	case <-held.Done():
-	case <-time.After(60 * time.Second):
-		t.Fatal("Done isn't closed a minute after the connection went silent")
+	case <-time.After(15 * time.Second):
+		t.Fatal("Done isn't closed 15 s after the connection went silent")
 	}
 	closed := make(chan error, 1)
 	go func() { closed <- held.Close() }()
 	select {
 	case <-closed:
-	case <-time.After(15 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Error("Close didn't return on a silent connection")
 	}
 	for {
-		l, err := b.Hold(ctx, cli.LockScript, cli.LockReady)
+		l, err := b.Hold(ctx, lockScript, cli.LockReady)
 		if err == nil {
 			l.Close()
 			break
 		}
-		if time.Since(start) > 70*time.Second {
+		if time.Since(start) > 15*time.Second {
 			t.Fatalf("the lock is still held %v after its connection went silent: %v", time.Since(start), err)
 		}
-		time.Sleep(time.Second)
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 

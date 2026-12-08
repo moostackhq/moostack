@@ -18,9 +18,11 @@ import (
 // line on its stdin, and a keepalive on its connection.
 const HeartbeatInterval = 15 * time.Second
 
+var heartbeatInterval = HeartbeatInterval
+
 // releaseTimeout bounds how long Close waits for a held command to end
 // once its stdin is closed, and again once its session is.
-const releaseTimeout = 10 * time.Second
+var releaseTimeout = 10 * time.Second
 
 // readyTimeout bounds how long Hold waits for the command to be ready.
 var readyTimeout = time.Minute
@@ -115,7 +117,7 @@ func (c *Client) Hold(ctx context.Context, cmd, ready string) (_ *Held, err erro
 // once a write fails or conn stops answering keepalives. One keepalive
 // is checked at a time; a slow answer doesn't hold up the lines.
 func (h *Held) heartbeat(conn *connection) {
-	t := time.NewTicker(HeartbeatInterval)
+	t := time.NewTicker(heartbeatInterval)
 	defer t.Stop()
 	var checking atomic.Bool
 	for {

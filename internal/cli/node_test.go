@@ -85,6 +85,7 @@ func mustRun(t testing.TB, c *fakeCluster, home string, args ...string) string {
 }
 
 func TestNodeAddMakesTheFirstTheControlPlaneAndJoinsTheOthers(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	out := mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	if !strings.Contains(out, "Added node1 to prod") {
@@ -141,6 +142,7 @@ func TestNodeAddMakesTheFirstTheControlPlaneAndJoinsTheOthers(t *testing.T) {
 }
 
 func TestNodeAddRefusesBeforeChangingAnything(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		setup func(c *fakeCluster)
 		args  []string
@@ -208,6 +210,7 @@ func TestNodeAddRefusesBeforeChangingAnything(t *testing.T) {
 }
 
 func TestAFailedJoinIsUndone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h2"].failInstall = true
@@ -230,6 +233,7 @@ func TestAFailedJoinIsUndone(t *testing.T) {
 }
 
 func TestAJoinThatFailsToStartIsUndone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h2"].failStart = true
@@ -246,6 +250,7 @@ func TestAJoinThatFailsToStartIsUndone(t *testing.T) {
 }
 
 func TestNodeRemove(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	for _, h := range []string{"root@h1", "root@h2", "root@h3"} {
 		mustRun(t, c, home, "cluster", "node-add", h)
@@ -290,6 +295,7 @@ func TestNodeRemove(t *testing.T) {
 }
 
 func TestNodeRemoveOfANodeOnlyTheClusterHas(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "amd64"}
@@ -300,6 +306,7 @@ func TestNodeRemoveOfANodeOnlyTheClusterHas(t *testing.T) {
 }
 
 func TestNodeRemoveWithTheControlPlaneGone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -322,6 +329,7 @@ func TestNodeRemoveWithTheControlPlaneGone(t *testing.T) {
 }
 
 func TestStatusWithTheControlPlaneDown(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h1"].unreachable = true
@@ -332,6 +340,7 @@ func TestStatusWithTheControlPlaneDown(t *testing.T) {
 }
 
 func TestStatusShowsDrift(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -359,6 +368,7 @@ func TestStatusShowsDrift(t *testing.T) {
 }
 
 func TestAnOperationRefusesWhileAnotherHoldsTheLock(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.locked = true
@@ -377,6 +387,7 @@ func TestAnOperationRefusesWhileAnotherHoldsTheLock(t *testing.T) {
 }
 
 func TestNodeRemoveFinishesAPartialRemoval(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -394,6 +405,7 @@ func TestNodeRemoveFinishesAPartialRemoval(t *testing.T) {
 }
 
 func TestStatusShowsAnAppliedCommitFileThatHoldsNoCommit(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h1"].files[AppliedCommitFile] = "garbage\n"
@@ -403,6 +415,7 @@ func TestStatusShowsAnAppliedCommitFileThatHoldsNoCommit(t *testing.T) {
 }
 
 func TestStatusShowsACordonedNode(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.cordoned = map[string]bool{"node1": true}
@@ -412,6 +425,7 @@ func TestStatusShowsACordonedNode(t *testing.T) {
 }
 
 func TestNodeAddOfARebuiltNodeNamesTheNodeAndItsCluster(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.host("root@h1", "10.0.0.1")
@@ -422,6 +436,7 @@ func TestNodeAddOfARebuiltNodeNamesTheNodeAndItsCluster(t *testing.T) {
 }
 
 func TestNodeAddPointsAtUnreachableWhenTheControlPlaneIsGone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h1"].unreachable = true
@@ -431,6 +446,7 @@ func TestNodeAddPointsAtUnreachableWhenTheControlPlaneIsGone(t *testing.T) {
 }
 
 func TestNodeAddMakesThePublicAddressTheNodesExternalOne(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	natted := c.host("root@h2", "10.0.0.3")
@@ -524,6 +540,7 @@ func TestAddingTheControlPlaneInstallsTheConsoleAndAddingAnotherNodeDoesnt(t *te
 }
 
 func TestTheConsoleOfTheControlPlanesArchitectureIsInstalled(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h1"].arch = "aarch64"
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -537,6 +554,7 @@ type roundTrip func(*http.Request) (*http.Response, error)
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing.T) {
+	t.Parallel()
 	const github = "https://github.com/moostackhq/moostack/releases/download/"
 	const built = "861df463416c35c9042a9df97e5ba73b942469bb"
 	files := func(release string) []string {
@@ -590,6 +608,7 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 }
 
 func TestAConsoleThatCantBeDownloadedRefusesTheNodeBeforeChangingIt(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.release += "/nothing"
 	out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
@@ -606,6 +625,7 @@ func TestAConsoleThatCantBeDownloadedRefusesTheNodeBeforeChangingIt(t *testing.T
 }
 
 func TestAConsoleThatDoesntGetReadyUndoesTheControlPlane(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.consoleFails = true
 	out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
@@ -640,6 +660,7 @@ func TestRemovingAnAppNamedAsTheConsolesRepositorysPrefixRemovesNothing(t *testi
 }
 
 func TestRemovingAnAppNamedMoostackLeavesTheConsolesImage(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	tags, _ := consoleImage(t, c, "amd64")
@@ -660,6 +681,7 @@ func TestRemovingAnAppNamedMoostackLeavesTheConsolesImage(t *testing.T) {
 }
 
 func TestNodeAddAsksTheOrchestratorForTheNameAndTheAddressGiven(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "--name", "cp", "--private-address", "10.0.0.2", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -670,6 +692,7 @@ func TestNodeAddAsksTheOrchestratorForTheNameAndTheAddressGiven(t *testing.T) {
 }
 
 func TestTheFirstNodeOfAnotherArchitectureWarnsOnlyIfTheClusterHasApps(t *testing.T) {
+	t.Parallel()
 	for _, apps := range []bool{false, true} {
 		c, home := fakeProd(t)
 		c.hosts["root@h2"].arch = "aarch64"
@@ -698,6 +721,7 @@ func TestTheFirstNodeOfAnotherArchitectureWarnsOnlyIfTheClusterHasApps(t *testin
 }
 
 func TestAControlPlaneWhoseAddFailsAtAnyStepLeavesNothingOnTheHost(t *testing.T) {
+	t.Parallel()
 	for step, tc := range map[string]struct {
 		fail       func(c *fakeCluster)
 		want       string
@@ -737,6 +761,7 @@ func TestAControlPlaneWhoseAddFailsAtAnyStepLeavesNothingOnTheHost(t *testing.T)
 }
 
 func TestANodeWhoseAddFailsIsNotGivenTheControlPlanesOwnUninstall(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h2"].failStart = true
@@ -749,6 +774,7 @@ func TestANodeWhoseAddFailsIsNotGivenTheControlPlanesOwnUninstall(t *testing.T) 
 }
 
 func TestAJoinThatFailsBeforeItChangesTheHostSaysNothingOfAnUninstall(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.orch.Fail("AddNode", errors.New("reading the join token on the control plane: exit 1"))
@@ -765,7 +791,9 @@ func TestAJoinThatFailsBeforeItChangesTheHostSaysNothingOfAnUninstall(t *testing
 }
 
 func TestTheRegistrysInstallStartsOnceTheOrchestratorStartsTheControlPlane(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
+	c.orch.checkZotAtInstalling = true
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	if c.orch.zotAtInstalling || !c.hosts["root@h1"].zot {
 		t.Errorf("zot's install ran while the orchestrator installed: %t; zot is on h1: %t", c.orch.zotAtInstalling, c.hosts["root@h1"].zot)
@@ -782,6 +810,7 @@ func streams(t *testing.T, c *fakeCluster, home string, ctx context.Context, arg
 }
 
 func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardError(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h2"].arch = "aarch64"
 	for _, tc := range []struct {
@@ -821,6 +850,7 @@ func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardErro
 }
 
 func TestAnInterruptedAddOfAControlPlaneStillLeavesNothingOnTheHost(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	c.orch.onRunConsole = func() { cancel(errors.New("interrupted")) }
@@ -837,6 +867,7 @@ func TestAnInterruptedAddOfAControlPlaneStillLeavesNothingOnTheHost(t *testing.T
 }
 
 func TestACommandThatActsOnNodesReachesTheClusterThroughItsControlPlane(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -859,6 +890,7 @@ func TestACommandThatActsOnNodesReachesTheClusterThroughItsControlPlane(t *testi
 }
 
 func TestARegistryInstallThatFailsEndsTheOrchestratorsAddAtOnce(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.zotFails, c.orch.lingers = true, true
 	start := time.Now()
@@ -895,6 +927,7 @@ func transcript(t *testing.T, c *fakeCluster, home string, commands ...string) s
 }
 
 func TestTheNodeCommandsPrintWhatTheyPrinted(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h3"].arch = "aarch64"
 	c.host("root@h4", "10.0.0.5").failInstall = true
@@ -924,6 +957,7 @@ func TestTheNodeCommandsPrintWhatTheyPrinted(t *testing.T) {
 }
 
 func TestTheNodeCommandsWithoutTheControlPlanePrintWhatTheyPrinted(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	got := transcript(t, c, home,
 		"cluster node-add root@h1",
@@ -945,6 +979,7 @@ func TestTheNodeCommandsWithoutTheControlPlanePrintWhatTheyPrinted(t *testing.T)
 }
 
 func TestClusterRemovePrintsWhatItPrinted(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	got := transcript(t, c, home,
 		"cluster node-add root@h1",
@@ -960,111 +995,116 @@ func TestClusterRemovePrintsWhatItPrinted(t *testing.T) {
 }
 
 func TestSequencesOfNodeCommandsMatchAModel(t *testing.T) {
+	t.Parallel()
 	for seed := range uint64(25) {
-		rng := rand.New(rand.NewPCG(seed, 7))
-		c, home := fakeProd(t)
-		c.host("root@h4", "10.0.0.5")
-		targets := slices.Sorted(maps.Keys(c.hosts))
-		type node struct{ name, target string }
-		var model []node
-		var history []string
-		check := func() {
-			t.Helper()
-			var want, onHosts []string
-			for _, n := range model {
-				want = append(want, n.name)
-			}
-			slices.Sort(want)
-			for _, target := range targets {
-				if h := c.hosts[target]; h.k3s {
-					onHosts = append(onHosts, h.nodeName)
-				} else if l := left(h); l != "" {
-					t.Fatalf("seed %d: %s, no node, still has %s after\n%s", seed, target, l, strings.Join(history, "\n"))
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(seed, 7))
+			c, home := fakeProd(t)
+			c.host("root@h4", "10.0.0.5")
+			targets := slices.Sorted(maps.Keys(c.hosts))
+			type node struct{ name, target string }
+			var model []node
+			var history []string
+			check := func() {
+				t.Helper()
+				var want, onHosts []string
+				for _, n := range model {
+					want = append(want, n.name)
 				}
-			}
-			slices.Sort(onHosts)
-			inCluster := slices.Sorted(maps.Keys(c.nodes))
-			inDir := nodeNames(t, home)
-			slices.Sort(inDir)
-			if !slices.Equal(inDir, want) || !slices.Equal(inCluster, want) || !slices.Equal(onHosts, want) || c.locked {
-				t.Fatalf("seed %d: the cluster directory has %v, the cluster %v, the hosts %v, want %v; the lock is held: %t; after\n%s", seed, inDir, inCluster, onHosts, want, c.locked, strings.Join(history, "\n"))
-			}
-			if len(model) > 0 {
-				cp, ok, err := prodDir(t, home).ControlPlane()
-				if err != nil || !ok || cp.Name != model[0].name || !c.hosts[model[0].target].zot {
-					t.Fatalf("seed %d: the control plane is %q (%v, %v), with zot on the first node's host: %t, want %s; after\n%s", seed, cp.Name, ok, err, c.hosts[model[0].target].zot, model[0].name, strings.Join(history, "\n"))
-				}
-			}
-		}
-		for range 14 {
-			c.orch.failRemovalAt, c.orch.onUninstall = nil, nil
-			for _, h := range c.hosts {
-				h.failInstall, h.failStart = false, false
-			}
-			c.consoleFails, c.zotFails = false, false
-			if add := rng.IntN(2) == 0; add {
-				target := targets[rng.IntN(len(targets))]
-				taken := slices.ContainsFunc(model, func(n node) bool { return n.target == target })
-				fault := []string{"", "", "install", "start", "console", "zot"}[rng.IntN(6)]
-				switch fault {
-				case "install":
-					c.hosts[target].failInstall = true
-				case "start":
-					c.hosts[target].failStart = len(model) > 0
-				case "console":
-					c.consoleFails = true
-				case "zot":
-					c.zotFails = true
-				}
-				fails := taken || fault == "install" || (fault == "start" && len(model) > 0) || ((fault == "console" || fault == "zot") && len(model) == 0)
-				name := fmt.Sprintf("n%d", len(history))
-				out, err := onFake(t, c, home, "cluster", "node-add", "--name", name, target)
-				history = append(history, fmt.Sprintf("node-add --name %s %s, fault %q: %v", name, target, fault, err))
-				if (err != nil) != fails {
-					t.Fatalf("seed %d: failed %t, want %t:\n%s\n%s", seed, err != nil, fails, strings.Join(history, "\n"), out)
-				}
-				if err == nil {
-					model = append(model, node{name, target})
-				}
-			} else {
-				name := "absent"
-				at := -1
-				if len(model) > 0 && rng.IntN(5) > 0 {
-					at = rng.IntN(len(model))
-					name = model[at].name
-				}
-				yes := rng.IntN(2) == 0
-				fault := []orchestrator.Step{0, 0, orchestrator.Draining, orchestrator.Uninstalling, orchestrator.Deleting}[rng.IntN(5)]
-				if fault != 0 {
-					c.orch.failRemovalAt = map[orchestrator.Step]error{fault: errors.New("a fault")}
-				}
-				args := []string{"cluster", "node-remove", name}
-				if yes {
-					args = append(args, "--yes")
-				}
-				fails := at < 0 || (at == 0 && (len(model) > 1 || !yes)) || (at > 0 && fault != 0)
-				out, err := onFake(t, c, home, args...)
-				history = append(history, fmt.Sprintf("%s, fault at step %d: %v", strings.Join(args[1:], " "), fault, err))
-				if (err != nil) != fails {
-					t.Fatalf("seed %d: failed %t, want %t:\n%s\n%s", seed, err != nil, fails, strings.Join(history, "\n"), out)
-				}
-				if err == nil {
-					model = slices.Delete(model, at, at+1)
-				} else if at > 0 && fault == orchestrator.Deleting {
-					c.orch.failRemovalAt = nil
-					if out, err := onFake(t, c, home, "cluster", "node-remove", name); err != nil {
-						t.Fatalf("seed %d: the removal run again: %v\n%s\n%s", seed, err, strings.Join(history, "\n"), out)
+				slices.Sort(want)
+				for _, target := range targets {
+					if h := c.hosts[target]; h.k3s {
+						onHosts = append(onHosts, h.nodeName)
+					} else if l := left(h); l != "" {
+						t.Fatalf("seed %d: %s, no node, still has %s after\n%s", seed, target, l, strings.Join(history, "\n"))
 					}
-					history = append(history, "node-remove "+name+" again")
-					model = slices.Delete(model, at, at+1)
+				}
+				slices.Sort(onHosts)
+				inCluster := slices.Sorted(maps.Keys(c.nodes))
+				inDir := nodeNames(t, home)
+				slices.Sort(inDir)
+				if !slices.Equal(inDir, want) || !slices.Equal(inCluster, want) || !slices.Equal(onHosts, want) || c.locked {
+					t.Fatalf("seed %d: the cluster directory has %v, the cluster %v, the hosts %v, want %v; the lock is held: %t; after\n%s", seed, inDir, inCluster, onHosts, want, c.locked, strings.Join(history, "\n"))
+				}
+				if len(model) > 0 {
+					cp, ok, err := prodDir(t, home).ControlPlane()
+					if err != nil || !ok || cp.Name != model[0].name || !c.hosts[model[0].target].zot {
+						t.Fatalf("seed %d: the control plane is %q (%v, %v), with zot on the first node's host: %t, want %s; after\n%s", seed, cp.Name, ok, err, c.hosts[model[0].target].zot, model[0].name, strings.Join(history, "\n"))
+					}
 				}
 			}
-			check()
-		}
+			for range 14 {
+				c.orch.failRemovalAt, c.orch.onUninstall = nil, nil
+				for _, h := range c.hosts {
+					h.failInstall, h.failStart = false, false
+				}
+				c.consoleFails, c.zotFails = false, false
+				if add := rng.IntN(2) == 0; add {
+					target := targets[rng.IntN(len(targets))]
+					taken := slices.ContainsFunc(model, func(n node) bool { return n.target == target })
+					fault := []string{"", "", "install", "start", "console", "zot"}[rng.IntN(6)]
+					switch fault {
+					case "install":
+						c.hosts[target].failInstall = true
+					case "start":
+						c.hosts[target].failStart = len(model) > 0
+					case "console":
+						c.consoleFails = true
+					case "zot":
+						c.zotFails = true
+					}
+					fails := taken || fault == "install" || (fault == "start" && len(model) > 0) || ((fault == "console" || fault == "zot") && len(model) == 0)
+					name := fmt.Sprintf("n%d", len(history))
+					out, err := onFake(t, c, home, "cluster", "node-add", "--name", name, target)
+					history = append(history, fmt.Sprintf("node-add --name %s %s, fault %q: %v", name, target, fault, err))
+					if (err != nil) != fails {
+						t.Fatalf("seed %d: failed %t, want %t:\n%s\n%s", seed, err != nil, fails, strings.Join(history, "\n"), out)
+					}
+					if err == nil {
+						model = append(model, node{name, target})
+					}
+				} else {
+					name := "absent"
+					at := -1
+					if len(model) > 0 && rng.IntN(5) > 0 {
+						at = rng.IntN(len(model))
+						name = model[at].name
+					}
+					yes := rng.IntN(2) == 0
+					fault := []orchestrator.Step{0, 0, orchestrator.Draining, orchestrator.Uninstalling, orchestrator.Deleting}[rng.IntN(5)]
+					if fault != 0 {
+						c.orch.failRemovalAt = map[orchestrator.Step]error{fault: errors.New("a fault")}
+					}
+					args := []string{"cluster", "node-remove", name}
+					if yes {
+						args = append(args, "--yes")
+					}
+					fails := at < 0 || (at == 0 && (len(model) > 1 || !yes)) || (at > 0 && fault != 0)
+					out, err := onFake(t, c, home, args...)
+					history = append(history, fmt.Sprintf("%s, fault at step %d: %v", strings.Join(args[1:], " "), fault, err))
+					if (err != nil) != fails {
+						t.Fatalf("seed %d: failed %t, want %t:\n%s\n%s", seed, err != nil, fails, strings.Join(history, "\n"), out)
+					}
+					if err == nil {
+						model = slices.Delete(model, at, at+1)
+					} else if at > 0 && fault == orchestrator.Deleting {
+						c.orch.failRemovalAt = nil
+						if out, err := onFake(t, c, home, "cluster", "node-remove", name); err != nil {
+							t.Fatalf("seed %d: the removal run again: %v\n%s\n%s", seed, err, strings.Join(history, "\n"), out)
+						}
+						history = append(history, "node-remove "+name+" again")
+						model = slices.Delete(model, at, at+1)
+					}
+				}
+				check()
+			}
+		})
 	}
 }
 
 func TestTheFirstNodeOfAnotherArchitectureWarnsThoughAnInterruptArrivesWhileTheOperationFinishes(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h2"].arch = "aarch64"
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -1079,6 +1119,7 @@ func TestTheFirstNodeOfAnotherArchitectureWarnsThoughAnInterruptArrivesWhileTheO
 }
 
 func TestAControlPlaneWhoseK3sFailsStopsItsRegistrysInstallAsItUninstallsAndFailsWithK3ssErrorAlone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.zotHolds, c.hosts["root@h1"].failStart = make(chan struct{}), true
 	out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
@@ -1094,6 +1135,7 @@ func TestAControlPlaneWhoseK3sFailsStopsItsRegistrysInstallAsItUninstallsAndFail
 }
 
 func TestAnAddOfAControlPlaneInterruptedWhileK3sAndItsRegistryAreInstalledFailsWithTheInterruptOnce(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.zotHolds, c.orch.lingers = make(chan struct{}), true
 	ctx, interrupt := context.WithCancelCause(t.Context())
@@ -1117,6 +1159,7 @@ func TestAnAddOfAControlPlaneInterruptedWhileK3sAndItsRegistryAreInstalledFailsW
 }
 
 func TestTheRegistrysInstallIsAStepOfItsOwnOnlyIfItOutlastsTheNodesByASecond(t *testing.T) {
+	t.Parallel()
 	for outlasts, step := range map[time.Duration]bool{300 * time.Millisecond: false, 1500 * time.Millisecond: true} {
 		c, home := fakeProd(t)
 		c.zotHolds = make(chan struct{})
@@ -1141,6 +1184,7 @@ func TestTheRegistrysInstallIsAStepOfItsOwnOnlyIfItOutlastsTheNodesByASecond(t *
 }
 
 func TestTheFirstNodeOfAnotherArchitectureWarnsThoughAnInterruptArrivesAsTheAppsAreRead(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h2"].arch = "aarch64"
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -1155,6 +1199,7 @@ func TestTheFirstNodeOfAnotherArchitectureWarnsThoughAnInterruptArrivesAsTheApps
 }
 
 func TestAnInterruptInTheSecondAfterTheNodeIsReadyStartsNoStepOfTheRegistrysInstall(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	c.zotHolds = make(chan struct{})
 	ctx, interrupt := context.WithCancelCause(t.Context())
@@ -1190,6 +1235,7 @@ func (failsOnceStarted) AddNode(_ context.Context, _ orchestrator.Host, _ model.
 }
 
 func TestAnOrchestratorThatFailsWithoutTellingThatItUninstallsStopsTheRegistrysInstall(t *testing.T) {
+	t.Parallel()
 	c, _ := fakeProd(t)
 	c.zotHolds = make(chan struct{})
 	host, _, err := c.connect(t.Context(), "root@h1", nil)

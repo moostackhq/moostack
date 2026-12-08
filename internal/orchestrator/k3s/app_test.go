@@ -31,6 +31,7 @@ import (
 var update = flag.Bool("update", false, "write the golden files")
 
 func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
+	t.Parallel()
 	for name, app := range map[string]model.App{
 		"containers": {
 			Name: "shop",
@@ -222,6 +223,7 @@ func domainOf(n int) string {
 }
 
 func TestAnEventsTimeIsTheLatestOfItsLastItsOwnAndItsSeries(t *testing.T) {
+	t.Parallel()
 	at := func(minute int) time.Time { return time.Date(2026, 11, 23, 12, minute, 0, 0, time.UTC) }
 	for name, c := range map[string]struct {
 		event corev1.Event
@@ -242,6 +244,7 @@ func TestAnEventsTimeIsTheLatestOfItsLastItsOwnAndItsSeries(t *testing.T) {
 }
 
 func TestAWorkloadRollsOutUntilEachConditionOfItsKindHolds(t *testing.T) {
+	t.Parallel()
 	two, one := int32(2), int32(1)
 	rolled := appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2}
 	deployment := func(change func(*appsv1.Deployment)) appsv1.Deployment {
@@ -325,6 +328,7 @@ func TestAWorkloadRollsOutUntilEachConditionOfItsKindHolds(t *testing.T) {
 }
 
 func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	ns := unique("names")
@@ -599,6 +603,7 @@ func resourceKi(n int64) resource.Quantity {
 }
 
 func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
+	t.Parallel()
 	templates := func(secrets map[string]string) map[string]string {
 		_, own, err := k3s.Objects(model.App{Project: "acme", Environment: "main", Name: "shop", Secrets: secrets, Containers: []model.Container{
 			{Name: "db", Image: "i", Env: map[string]model.Value{"PASSWORD": {Secret: "DB"}}},

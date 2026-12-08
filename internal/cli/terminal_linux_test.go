@@ -52,9 +52,6 @@ func onTerminal(t *testing.T, run func(stderr *os.File, so func() string)) strin
 	if err := unix.IoctlSetWinsize(int(tty.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 24, Col: 80}); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TERM", "xterm")
-	t.Setenv("LC_ALL", "C.UTF-8")
-	t.Setenv("NO_COLOR", "")
 	var mu sync.Mutex
 	var written bytes.Buffer
 	read := make(chan struct{})
@@ -586,6 +583,7 @@ func (l *lockedBuffer) String() string {
 }
 
 func TestWhatABackendTellsIsShownAsStepsWithTheirStateAndEachItemByItsOutcome(t *testing.T) {
+	t.Parallel()
 	var out lockedBuffer
 	r := tui.New(&out, tui.Options{Terminal: true})
 	tell, end := telling(r, func(s orchestrator.Step) string {
@@ -620,6 +618,7 @@ func TestWhatABackendTellsIsShownAsStepsWithTheirStateAndEachItemByItsOutcome(t 
 }
 
 func TestItemsToldOnAStepFromManyGoroutinesAreEachOneItem(t *testing.T) {
+	t.Parallel()
 	var out lockedBuffer
 	r := tui.New(&out, tui.Options{})
 	step := r.Step("Removing web from prod")
@@ -672,6 +671,7 @@ func releaseOf(t *testing.T, content []byte, sized, stalls bool) string {
 }
 
 func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	t.Parallel()
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
 	const (
 		first   = "✓ Connecting to root@h1\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
@@ -860,6 +860,7 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 }
 
 func TestAddingANodeOnATerminalPrintsItsResultAndItsWarningOnceItsLastStepHasEnded(t *testing.T) {
+	t.Parallel()
 	cluster, home := fakeProd(t)
 	cluster.hosts["root@h2"].arch = "aarch64"
 	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
@@ -881,6 +882,7 @@ func TestAddingANodeOnATerminalPrintsItsResultAndItsWarningOnceItsLastStepHasEnd
 }
 
 func TestAddingAControlPlaneToAClusterWithADomainOnATerminalAddsTheConsolesRouteAsAStep(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		fail error
 		want string
@@ -976,6 +978,7 @@ func (tellsFromMany) AddNode(_ context.Context, _ orchestrator.Host, _ model.Nod
 }
 
 func TestWhatAnOrchestratorTellsOfAnAddFromManyGoroutinesIsReportedOneAtATime(t *testing.T) {
+	t.Parallel()
 	var out lockedBuffer
 	added, uninstalling, err := install(t.Context(), tui.New(&out, tui.Options{}), tellsFromMany{}, nil, clusterdir.Node{Name: "node2"})
 	if !added || uninstalling != nil || err != nil {
@@ -1013,6 +1016,7 @@ func ends(t *testing.T, ctx context.Context, env Env, args ...string) {
 }
 
 func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	t.Parallel()
 	const (
 		node         = "Removing node2 from prod\n✓ Connecting to prod\n"
 		refused      = "Removing node2 from prod\n✗ Connecting to prod\n"
@@ -1184,6 +1188,7 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 }
 
 func TestRemovingANodeOnATerminalPrintsItsWarningAndItsResultOnceItsLastStepHasEnded(t *testing.T) {
+	t.Parallel()
 	cluster, home := fakeProd(t)
 	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
 	cluster.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "amd64"}
@@ -1272,6 +1277,7 @@ func (e *echoing) ReadPassword() ([]byte, error) { return nil, io.EOF }
 func (e *echoing) Close() error { return nil }
 
 func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEveryStepOnEveryWayOut(t *testing.T) {
+	t.Parallel()
 	const (
 		connected = "✓ Connecting to prod\nRemoving cluster prod:\n"
 		asks      = "This can't be undone. Type the cluster's name to remove it: "
@@ -1445,6 +1451,7 @@ func TestASecondInterruptOfAClusterRemovalGivesTheCursorBackBeforeMooctlExits(t 
 }
 
 func TestRemovingAClusterOnATerminalPrintsItsResultOnceItsLastStepHasEndedAndThenItsWarning(t *testing.T) {
+	t.Parallel()
 	cluster, home := fakeProd(t)
 	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
 	mustRun(t, cluster, home, "cluster", "node-add", "root@h2")
@@ -1482,6 +1489,7 @@ func shows(so func() string, text string, do func()) {
 }
 
 func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	t.Parallel()
 	const (
 		giving     = "Giving prod the domain c1.example.com\n"
 		routed     = giving + "✓ Looking up console.c1.example.com\n✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n"
@@ -1626,6 +1634,7 @@ func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayO
 }
 
 func TestAClustersDomainOnATerminalIsPrintedOnceItsLastStepHasEnded(t *testing.T) {
+	t.Parallel()
 	cluster, home := prodWithANode(t)
 	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 	written := onTerminal(t, func(tty *os.File, so func() string) {
@@ -1690,6 +1699,7 @@ func TestASecondInterruptOfAClustersDomainGivesTheCursorBackBeforeMooctlExits(t 
 }
 
 func TestConsoleOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		arrange    func(c *fakeCluster)
 		unanswered bool
@@ -1748,6 +1758,7 @@ var cutState = regexp.MustCompile(`to answer(  [0-9]+s)?  it a[a-z]*…`)
 var stepTime = regexp.MustCompile(`  [0-9]+s`)
 
 func TestConsoleOnATerminalPrintsTheURLAndTheTokenOnceItsLastStepHasEnded(t *testing.T) {
+	t.Parallel()
 	cluster, home := fakeProd(t)
 	mustRun(t, cluster, home, "cluster", "node-add", "root@h1")
 	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
@@ -1837,6 +1848,7 @@ func TestASecondInterruptWhileAClustersDomainIsMovedBackGivesTheCursorBackBefore
 }
 
 func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATerminal(t *testing.T) {
+	t.Parallel()
 	c, home := prodWithANode(t)
 	c.dns["console.c3.example.com"] = c.dns["console.c1.example.com"]
 	remote := withRemote(t, c, home)
@@ -1887,6 +1899,7 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 }
 
 func TestRemovingAnEnvironmentOnATerminalAsksOnceItConnectedAndEndsEveryStepOnEveryWayOut(t *testing.T) {
+	t.Parallel()
 	const (
 		connected = "✓ Connecting to prod\nRemoving environment acme/main from prod:\n"
 		asks      = "This can't be undone. Type acme/main to remove it: "

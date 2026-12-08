@@ -21,6 +21,7 @@ import (
 )
 
 func TestRemovingANodeOnlyTheClusterHasWarnsItMayComeBack(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	h2 := c.hosts["root@h2"]
@@ -35,6 +36,7 @@ func TestRemovingANodeOnlyTheClusterHasWarnsItMayComeBack(t *testing.T) {
 }
 
 func TestTheLastNodeNeedsYesAfterTheDirectoryIsBroughtUpToItsRemote(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -89,6 +91,7 @@ func onProbe(t *testing.T, ctx context.Context, c *fakeCluster, home string, hoo
 }
 
 func TestAControlPlaneWhoseUninstallWasCutOffCanBeRemoved(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	h1 := c.hosts["root@h1"]
@@ -105,6 +108,7 @@ func TestAControlPlaneWhoseUninstallWasCutOffCanBeRemoved(t *testing.T) {
 }
 
 func TestARemovalThatCantReadTheClustersNodesRemovesNothing(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -119,6 +123,7 @@ func TestARemovalThatCantReadTheClustersNodesRemovesNothing(t *testing.T) {
 }
 
 func TestAnUnreachableRemovalOfAControlPlaneThatAnswersAfterAllLeavesNothingOnIt(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	var out bytes.Buffer
@@ -139,6 +144,7 @@ func TestAnUnreachableRemovalOfAControlPlaneThatAnswersAfterAllLeavesNothingOnIt
 }
 
 func TestAnInterruptedUnreachableRemovalCommitsNothing(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -157,6 +163,7 @@ func TestAnInterruptedUnreachableRemovalCommitsNothing(t *testing.T) {
 }
 
 func TestAnUnreachableRemovalDecidesOnTheDirectoryFromItsRemote(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	remote := filepath.Join(t.TempDir(), "prod.git")
@@ -183,6 +190,7 @@ func TestAnUnreachableRemovalDecidesOnTheDirectoryFromItsRemote(t *testing.T) {
 }
 
 func TestTheControlPlaneGoesAfterNodesOnlyTheClusterHas(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "amd64"}
@@ -193,6 +201,7 @@ func TestTheControlPlaneGoesAfterNodesOnlyTheClusterHas(t *testing.T) {
 }
 
 func TestAFailedUninstallKeepsTheNodeAndTheRemovalFinishesWhenRunAgain(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -220,6 +229,7 @@ func TestAFailedUninstallKeepsTheNodeAndTheRemovalFinishesWhenRunAgain(t *testin
 }
 
 func TestAControlPlaneWhoseUninstallFailsIsKeptWithItsRegistryRemoved(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.orch.onUninstall = func(string) error { return errors.New("exit 3") }
@@ -238,6 +248,7 @@ func TestAControlPlaneWhoseUninstallFailsIsKeptWithItsRegistryRemoved(t *testing
 }
 
 func TestANodeThatHoldsVolumesIsRemovedOnlyWithLoseVolumes(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -256,6 +267,7 @@ func TestANodeThatHoldsVolumesIsRemovedOnlyWithLoseVolumes(t *testing.T) {
 }
 
 func TestARemovalThatFailsBeforeTheUninstallSaysWhatFailedAlone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -275,6 +287,7 @@ func TestARemovalThatFailsBeforeTheUninstallSaysWhatFailedAlone(t *testing.T) {
 }
 
 func TestANodeIsNeverGivenTheControlPlanesOwnUninstall(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -289,6 +302,7 @@ func TestANodeIsNeverGivenTheControlPlanesOwnUninstall(t *testing.T) {
 }
 
 func TestTheControlPlanesOwnUninstallParsesAndDoesntWaitForItself(t *testing.T) {
+	t.Parallel()
 	for _, sh := range []string{"sh", "bash", "dash"} {
 		if _, err := exec.LookPath(sh); err != nil {
 			continue
@@ -318,6 +332,7 @@ func writeUnder(t *testing.T, root, path, content string, mode os.FileMode) {
 }
 
 func TestTheControlPlanesOwnUninstallRemovesTheRegistryAndTheAppliedCommitAndNothingElse(t *testing.T) {
+	t.Parallel()
 	zots := []string{"/etc/moostack/zot.json", "/etc/systemd/system/moostack-zot.service", "/usr/local/bin/zot", "/usr/local/bin/zot.download", "/var/lib/zot/blob", "/var/lib/private/zot/blob"}
 	for name, c := range map[string]struct {
 		downloading   int
@@ -388,6 +403,7 @@ func TestTheControlPlanesOwnUninstallRemovesTheRegistryAndTheAppliedCommitAndNot
 }
 
 func TestOnlyAFailedUninstallSaysToRunTheRemovalAgain(t *testing.T) {
+	t.Parallel()
 	for step, want := range map[orchestrator.Step]string{
 		orchestrator.Draining:     "draining node2: these pods are still there: shop/web-1",
 		orchestrator.Uninstalling: "uninstalling from node2: exit 1; run node-remove again",
@@ -408,6 +424,7 @@ func TestOnlyAFailedUninstallSaysToRunTheRemovalAgain(t *testing.T) {
 }
 
 func TestAnInterruptedRemovalThroughTheControlPlaneKeepsTheNode(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -423,6 +440,7 @@ func TestAnInterruptedRemovalThroughTheControlPlaneKeepsTheNode(t *testing.T) {
 }
 
 func TestARemovalInterruptedWhileTheContainersMoveSaysThroughAPipeWhatStillStoppedAndKeepsTheNode(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -442,6 +460,7 @@ func TestARemovalInterruptedWhileTheContainersMoveSaysThroughAPipeWhatStillStopp
 }
 
 func TestANodeRemovalCutWhileItConnectsEndsWithTheCauseAloneAndKeepsTheNode(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		args []string
 		at   string
@@ -503,6 +522,7 @@ func TestANodeRemovalCutWhileItConnectsEndsWithTheCauseAloneAndKeepsTheNode(t *t
 }
 
 func TestANodeRemovalWithoutTheControlPlaneCutAsItConnectedToTheNodeUninstallsNothing(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")

@@ -27,6 +27,7 @@ func status(t *testing.T, c *fakeCluster, home string) (string, error) {
 }
 
 func TestStatusListsTheNodesAndTheApps(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -45,6 +46,7 @@ func TestStatusListsTheNodesAndTheApps(t *testing.T) {
 }
 
 func TestStatusOfAClusterWithoutApps(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	out, err := status(t, c, home)
@@ -60,6 +62,7 @@ func TestStatusOfAClusterWithoutApps(t *testing.T) {
 }
 
 func TestStatusOfAClusterWithoutNodes(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	out, err := status(t, c, home)
 	if err != nil {
@@ -72,6 +75,7 @@ func TestStatusOfAClusterWithoutNodes(t *testing.T) {
 }
 
 func TestStatusListsEachKindOfDrift(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -99,6 +103,7 @@ func TestStatusListsEachKindOfDrift(t *testing.T) {
 }
 
 func TestStatusOfAControlPlaneThatCantBeReachedIsTheClusterDirectoryAlone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -111,6 +116,7 @@ func TestStatusOfAControlPlaneThatCantBeReachedIsTheClusterDirectoryAlone(t *tes
 }
 
 func TestStatusShowsTwelveCharactersOfAnImagesDigestAndEachImageOnce(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	short := "0661d8f5d565"
@@ -128,6 +134,7 @@ func TestStatusShowsTwelveCharactersOfAnImagesDigestAndEachImageOnce(t *testing.
 }
 
 func TestStatusWhoseReadOfTheNodesFailsIsTheClusterDirectoryAlone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -140,6 +147,7 @@ func TestStatusWhoseReadOfTheNodesFailsIsTheClusterDirectoryAlone(t *testing.T) 
 }
 
 func TestStatusWhoseReadOfTheAppsFailsPrintsNoTable(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.orch.Fail("Apps", errors.New("listing the apps: the API is down"))
@@ -153,6 +161,7 @@ func TestStatusWhoseReadOfTheAppsFailsPrintsNoTable(t *testing.T) {
 }
 
 func TestStatusShowsANodeAsReadyAsTheClusterSaysAndNoMemoryItDoesntKnow(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -171,6 +180,7 @@ func TestStatusShowsANodeAsReadyAsTheClusterSaysAndNoMemoryItDoesntKnow(t *testi
 }
 
 func TestStatusReadsTheClusterThroughTheControlPlaneAlone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
@@ -185,6 +195,7 @@ func TestStatusReadsTheClusterThroughTheControlPlaneAlone(t *testing.T) {
 }
 
 func TestStatusOfADirectoryWithNodesButNoControlPlaneIsTheClusterDirectoryAlone(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	path := filepath.Join(prodDir(t, home).Path, "nodes", "node1.yml")
@@ -207,6 +218,7 @@ func TestStatusOfADirectoryWithNodesButNoControlPlaneIsTheClusterDirectoryAlone(
 }
 
 func TestStatusListsAnAppliedCommitThatCantBeReadAsDrift(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.commitUnread = true
@@ -221,6 +233,7 @@ func TestStatusListsAnAppliedCommitThatCantBeReadAsDrift(t *testing.T) {
 }
 
 func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *testing.T) {
+	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")

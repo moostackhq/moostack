@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 )
+
+var stoppableTimeout = 45
 
 // Stream runs cmd as root with stdin, if not nil, as its input, and its
 // output going to stdout and stderr as it comes, and returns its exit
@@ -57,7 +60,7 @@ func (c *Client) RunStoppable(ctx context.Context, cmd string) (Result, error) {
 	defer close(done)
 	go func() {
 		defer w.Close()
-		t := time.NewTicker(HeartbeatInterval)
+		t := time.NewTicker(heartbeatInterval)
 		defer t.Stop()
 		for {
 			select {
@@ -82,7 +85,7 @@ func stoppable(cmd string) string {
 	return `exec 3<&0
 setsid sh -c ` + ShellQuote(cmd) + ` </dev/null 3<&- &
 c=$!
-(exec >/dev/null 2>&1; while timeout 45 sh -c 'IFS= read -r _' <&3; do :; done; kill -TERM -- "-$c") &
+(exec >/dev/null 2>&1; while timeout ` + strconv.Itoa(stoppableTimeout) + ` sh -c 'IFS= read -r _' <&3; do :; done; kill -TERM -- "-$c") &
 w=$!
 wait "$c"
 s=$?

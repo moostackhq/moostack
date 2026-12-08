@@ -49,23 +49,38 @@ func sshKey(t testing.TB, dir string) string {
 
 func mooctl(t testing.TB, home, wd string, args ...string) (string, error) {
 	t.Helper()
-	t.Chdir(wd)
 	var out, errOut bytes.Buffer
-	env := Env{Home: home, LocalUser: "op", Stdout: &out, Stderr: &errOut, Root: filepath.Join(home, "clusters")}
+	env := Env{Home: home, Dir: wd, LocalUser: "op", Stdout: &out, Stderr: &errOut, Root: filepath.Join(home, "clusters")}
 	err := New(env).Run(t.Context(), append([]string{"mooctl"}, args...))
 	return out.String() + errOut.String(), err
 }
 
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "moostack-cli-test-*")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	gitconfig := filepath.Join(dir, "gitconfig")
+	if err := os.WriteFile(gitconfig, []byte("[user]\n\tname = Op\n\temail = op@example.com\n"), 0o644); err != nil {
+		os.RemoveAll(dir)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
+	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	os.Unsetenv("MOOCTL_DIR")
+	os.Setenv("TERM", "xterm")
+	os.Setenv("LC_ALL", "C.UTF-8")
+	os.Setenv("NO_COLOR", "")
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func newHome(t testing.TB) string {
 	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	t.Setenv("MOOCTL_DIR", "")
-	os.Unsetenv("MOOCTL_DIR")
-	git(t, home, "config", "--global", "user.name", "Op")
-	git(t, home, "config", "--global", "user.email", "op@example.com")
-	return home
+	return t.TempDir()
 }
 
 func git(t testing.TB, dir string, args ...string) string {
@@ -80,6 +95,7 @@ func git(t testing.TB, dir string, args ...string) string {
 }
 
 func TestClusterInitCreatesTheDirectoryStoreAndFirstCommit(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "acme/prod", "--email", "op@example.com")
@@ -110,6 +126,7 @@ func TestClusterInitCreatesTheDirectoryStoreAndFirstCommit(t *testing.T) {
 }
 
 func TestAFailedInitLeavesNothing(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	out, err := mooctl(t, home, home, "--ssh-key", filepath.Join(home, "missing"), "cluster", "init", "prod")
 	if err == nil {
@@ -199,6 +216,7 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 }
 
 func TestInitKeepsAnExistingDefault(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	for _, ref := range []string{"first", "second"} {
@@ -212,6 +230,7 @@ func TestInitKeepsAnExistingDefault(t *testing.T) {
 }
 
 func TestRemoteAndClone(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "acme/prod"); err != nil {
@@ -257,6 +276,7 @@ func TestAnEmptyClusterDirectoryIsRefused(t *testing.T) {
 }
 
 func TestInitIntoADirectoryNamedDirectlySetsNoDefault(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	dir := filepath.Join(t.TempDir(), "prod")
@@ -275,6 +295,7 @@ func TestInitIntoADirectoryNamedDirectlySetsNoDefault(t *testing.T) {
 }
 
 func TestInitNamesADirectoryACutOffInitLeft(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	os.MkdirAll(filepath.Join(home, "clusters", "default", "prod"), 0o755)
@@ -292,6 +313,7 @@ func TestInitNamesADirectoryACutOffInitLeft(t *testing.T) {
 }
 
 func TestCloneOntoAnExistingDirectoryLeavesIt(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	dir := filepath.Join(home, "clusters", "default", "prod")
 	os.MkdirAll(dir, 0o755)
@@ -328,6 +350,7 @@ func authorityFile(t testing.TB, dir string) (path, text string) {
 }
 
 func TestClusterInitRecordsTheACMEServerAndItsAuthority(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	file, text := authorityFile(t, home)
@@ -350,6 +373,7 @@ func TestClusterInitRecordsTheACMEServerAndItsAuthority(t *testing.T) {
 }
 
 func TestClusterInitWithoutAnACMEServerRecordsNone(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod", "--email", "op@example.com"); err != nil {
@@ -365,6 +389,7 @@ func TestClusterInitWithoutAnACMEServerRecordsNone(t *testing.T) {
 }
 
 func TestClusterInitRefusesAnACMEServerItCannotUseAndCreatesNothing(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	file, _ := authorityFile(t, home)
@@ -414,6 +439,7 @@ func TestClusterInitRefusesAnACMEServerItCannotUseAndCreatesNothing(t *testing.T
 }
 
 func TestClusterInitStoresTheAuthorityInOneForm(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	_, text := authorityFile(t, home)
@@ -434,6 +460,7 @@ func TestClusterInitStoresTheAuthorityInOneForm(t *testing.T) {
 }
 
 func TestClusterInitsHelpSaysWhatItsFlagsAreFor(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	out, err := mooctl(t, home, home, "cluster", "init", "--help")
 	if err != nil {
@@ -443,6 +470,7 @@ func TestClusterInitsHelpSaysWhatItsFlagsAreFor(t *testing.T) {
 }
 
 func TestClusterInitRecordsAnACMEServerWithoutAnEmail(t *testing.T) {
+	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod", "--acme-server", "https://acme.example.com/dir"); err != nil {

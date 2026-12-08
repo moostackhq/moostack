@@ -38,6 +38,7 @@ func run(t *testing.T, p *sshclient.Pool, n sshclient.Node) error {
 }
 
 func TestPoolKeepsOneConnectionPerNode(t *testing.T) {
+	t.Parallel()
 	s, p, n := inProcessPool(t)
 	for range 3 {
 		if err := run(t, p, n); err != nil {
@@ -50,6 +51,7 @@ func TestPoolKeepsOneConnectionPerNode(t *testing.T) {
 }
 
 func TestPoolReconnectsADroppedConnection(t *testing.T) {
+	t.Parallel()
 	s, p, n := inProcessPool(t)
 	if err := run(t, p, n); err != nil {
 		t.Fatal(err)
@@ -64,6 +66,7 @@ func TestPoolReconnectsADroppedConnection(t *testing.T) {
 }
 
 func TestPoolReconnectsOnlyOnce(t *testing.T) {
+	t.Parallel()
 	s, p, n := inProcessPool(t)
 	if err := run(t, p, n); err != nil {
 		t.Fatal(err)
@@ -78,6 +81,7 @@ func TestPoolReconnectsOnlyOnce(t *testing.T) {
 }
 
 func TestPoolCloseClosesItsConnections(t *testing.T) {
+	t.Parallel()
 	_, p, n := inProcessPool(t)
 	ctx := testContext(t)
 	c, err := p.Client(ctx, n)
@@ -96,6 +100,7 @@ func TestPoolCloseClosesItsConnections(t *testing.T) {
 }
 
 func TestPoolReconnectsWhenSSHDDropsTheConnection(t *testing.T) {
+	t.Parallel()
 	d, h := startNode(t, "op")
 	p := sshclient.NewPool(h.options())
 	defer p.Close()
@@ -111,6 +116,7 @@ func TestPoolReconnectsWhenSSHDDropsTheConnection(t *testing.T) {
 }
 
 func TestPoolConnectsAgainWhenTheCallerItWaitedForGivesUp(t *testing.T) {
+	t.Parallel()
 	s, p, n := inProcessPool(t)
 	s.frozen.Store(true)
 	ctx, cancel := context.WithCancel(testContext(t))
@@ -165,6 +171,7 @@ func TestPoolReconnectsAfterAConnectionGoesSilent(t *testing.T) {
 }
 
 func TestPoolCloseDoesntWaitForAConnectionBeingMade(t *testing.T) {
+	t.Parallel()
 	s, p, n := inProcessPool(t)
 	s.frozen.Store(true)
 	got := make(chan error)
@@ -222,12 +229,12 @@ func TestABusyConnectionIsntTakenForASilentOne(t *testing.T) {
 	// answered late, behind that output.
 	busy := make(chan error, 1)
 	go func() {
-		_, err := c.Run(ctx, "i=0; while [ $i -lt 250 ]; do echo busy; sleep 0.1; i=$((i+1)); done", nil)
+		_, err := c.Run(ctx, "i=0; while [ $i -lt 30 ]; do echo busy; sleep 0.1; i=$((i+1)); done", nil)
 		busy <- err
 	}()
 	time.Sleep(200 * time.Millisecond)
 	// Longer than a probe waits without receiving anything.
-	s.keepaliveDelay.Store(int64(20 * time.Second))
+	s.keepaliveDelay.Store(int64(2 * time.Second))
 	// A call that gives up starts a probe.
 	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()

@@ -31,6 +31,7 @@ var commit string
 
 type Env struct {
 	Home             string
+	Dir              string
 	LocalUser        string
 	Stdout           io.Writer
 	Stderr           io.Writer
@@ -114,6 +115,13 @@ func plural(n int, item string) string {
 		return "1 " + item
 	}
 	return fmt.Sprintf("%d %ss", n, item)
+}
+
+func (e Env) dir() string {
+	if e.Dir != "" {
+		return e.Dir
+	}
+	return "."
 }
 
 func root(env Env) (string, error) {
@@ -248,7 +256,7 @@ func setDefaultCluster(env Env, ref clusterdir.Ref) error {
 
 func openCluster(env Env, cmd *cli.Command) (*clusterdir.Dir, error) {
 	return openClusterNamed(env, cmd, func() (string, error) {
-		ref, err := deployfile.ReadRef(".", "")
+		ref, err := deployfile.ReadRef(env.dir(), "")
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", nil
 		}
