@@ -163,3 +163,72 @@ func TestSecretViewWorksWithoutTheRemote(t *testing.T) {
 		t.Errorf("view with the remote unreachable: %v\n%s", err, out)
 	}
 }
+
+func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	dir := filepath.Join(home, "clusters", "default", "prod")
+	secretsPath := filepath.Join(dir, "secrets.enc.yml")
+	validSecrets, err := os.ReadFile(secretsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unhashable edit in $EDITOR is refused without mutating the store or git history.
+	headBefore := git(t, dir, "rev-parse", "HEAD")
+	editorWriting(t, "foo:\n  ? [a]: x\n  <<: {}\n")
+	if _, err := mooctl(t, home, home, "--ssh-key", key, "secret", "edit"); err == nil {
+		t.Error("secret edit accepted unhashable nested key beside merge key")
+	}
+	if head := git(t, dir, "rev-parse", "HEAD"); head != headBefore {
+		t.Errorf("HEAD moved from %s to %s after refused edit", headBefore, head)
+	}
+
+	// Bad secrets.enc.yml is refused by every secret command before launching $EDITOR.
+	marker := filepath.Join(t.TempDir(), "editor-ran")
+	editorScript := filepath.Join(t.TempDir(), "editor")
+	os.WriteFile(editorScript, []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o700)
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", editorScript)
+
+	for name, content := range map[string]string{
+		"unhashable": "? [a]: x\n<<: {}\n",
+		"multi-doc":  string(validSecrets) + "\n---\nversion: 1\n",
+		"empty":      "",
+	} {
+		t.Run("secrets/"+name, func(t *testing.T) {
+			if err := os.WriteFile(secretsPath, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{
+				{"secret", "view"},
+				{"secret", "edit"},
+				{"secret", "rotate"},
+				{"secret", "recipients", "ls"},
+			} {
+				if _, err := mooctl(t, home, home, append([]string{"--ssh-key", key}, args...)...); err == nil {
+					t.Errorf("%v accepted %s secrets.enc.yml", args, name)
+				}
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Errorf("$EDITOR ran despite invalid %s secrets.enc.yml", name)
+			}
+		})
+	}
+
+	// Bad cluster.yml is refused by cluster and secret commands.
+	if err := os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte("? [a]: x\n<<: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"cluster", "domain"},
+		{"secret", "view"},
+	} {
+		if _, err := mooctl(t, home, home, append([]string{"--ssh-key", key}, args...)...); err == nil {
+			t.Errorf("%v accepted unhashable cluster.yml", args)
+		}
+	}
+}

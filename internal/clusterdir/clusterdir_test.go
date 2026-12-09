@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/ssh"
-	"gopkg.in/yaml.v3"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 )
@@ -701,4 +701,88 @@ func TestSetDomainThatCantWriteLeavesTheOpenDirectoryAndTheFileAsTheyWere(t *tes
 	if entries, _ := os.ReadDir(path); len(entries) != 1 {
 		t.Errorf("the failed write left %d entries in the directory, want the cluster file alone", len(entries))
 	}
+}
+
+func TestClusterAndNodeFilesRefuseUnhashableMultiDocAndEmpty(t *testing.T) {
+	validCluster := "ref: c\nk3s: v1.37.2+k3s1\n"
+	validNode := "private_address: 10.0.0.1\nhost_key: ssh-ed25519 AAAA\n"
+	cases := func(valid string) map[string]struct {
+		content string
+		want    string
+	} {
+		return map[string]struct {
+			content string
+			want    string
+		}{
+			"unhashable list key": {"? [a]: x\n<<: {}\n", ""},
+			"unhashable map key":  {"? {a: b}: x\n<<: {}\n", ""},
+			"second document":     {valid + "---\n" + valid, "more than one YAML document"},
+			"trailing separator":  {valid + "---\n", "more than one YAML document"},
+			"empty":               {"", "the file is empty"},
+			"comment":             {"# comment\n", "the file is empty"},
+		}
+	}
+	for name, tc := range cases(validCluster) {
+		t.Run("cluster/"+name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "c")
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, clusterdir.FileName), []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := clusterdir.Open(path)
+			if err == nil || (tc.want != "" && !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("Open(%q) = %v, want error containing %q", tc.content, err, tc.want)
+			}
+		})
+	}
+	for name, tc := range cases(validNode) {
+		t.Run("node/"+name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "c")
+			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodesDir := filepath.Join(path, "nodes")
+			if err := os.MkdirAll(nodesDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(nodesDir, "node1.yml"), []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err = d.Nodes()
+			if err == nil || (tc.want != "" && !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("Nodes(%q) = %v, want error containing %q", tc.content, err, tc.want)
+			}
+		})
+	}
+}
+
+func FuzzOpenAndNodes(f *testing.F) {
+	for _, seed := range [][2]string{
+		{"ref: c\nk3s: v1.37.2+k3s1\n", "name: n1\nrole: control-plane\nprivate_address: 10.0.0.1\n"},
+		{"? [a]: x\n<<: {}\n", "? {a: b}: x\n<<: {}\n"},
+		{"ref: c\n---\nref: d\n", ""},
+		{"a: &a\n  <<: *a\n", "a: &a\n  <<: *a\n"},
+	} {
+		f.Add([]byte(seed[0]), []byte(seed[1]))
+	}
+	f.Fuzz(func(t *testing.T, clusterData, nodeData []byte) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), clusterData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "nodes"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "nodes", "n1.yml"), nodeData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d, err := clusterdir.Open(dir)
+		if err != nil {
+			return
+		}
+		_, _ = d.Nodes()
+	})
 }

@@ -8,7 +8,8 @@ import (
 )
 
 type file struct {
-	Name string `yaml:"name"`
+	Name  string `yaml:"name"`
+	Child *file  `yaml:"child"`
 }
 
 func TestUnmarshalReadsOneDocument(t *testing.T) {
@@ -35,9 +36,20 @@ func TestUnmarshalRefusesASecondDocument(t *testing.T) {
 }
 
 func TestUnmarshalRefusesAKeyThatIsAListBesideAMergeKey(t *testing.T) {
-	var f file
-	if err := strictyaml.Unmarshal([]byte("? [a]\n: x\n<<: {}\nname: a\n"), &f); err == nil {
-		t.Error("Unmarshal took it")
+	for name, data := range map[string]string{
+		"top-level list key":         "? [a]\n: x\n<<: {}\nname: a\n",
+		"top-level inline list key":  "? [a]: x\n<<: {}\n",
+		"top-level map key":          "? {a: b}: x\n<<: {}\n",
+		"nested list key":            "child:\n  ? [a]: x\n  <<: {}\n",
+		"nested map key":             "child:\n  ? {a: b}: x\n  <<: {}\n",
+		"nested inside merged map":   "<<: { ? [a]: x }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var f file
+			if err := strictyaml.Unmarshal([]byte(data), &f); err == nil {
+				t.Errorf("Unmarshal took %q", data)
+			}
+		})
 	}
 }
 
@@ -56,8 +68,15 @@ func TestFieldsTakesUnknownFieldsAndEmptyDataAndRefusesASecondDocument(t *testin
 			t.Errorf("Fields of %q: %v, want a second document refused", data, err)
 		}
 	}
-	if err := strictyaml.Fields([]byte("? [a]\n: x\n<<: {}\nname: a\n"), &f); err == nil {
-		t.Error("Fields took a key that is a list beside a merge key")
+	for _, data := range []string{
+		"? [a]\n: x\n<<: {}\nname: a\n",
+		"? [a]: x\n<<: {}\n",
+		"child:\n  ? [a]: x\n  <<: {}\n",
+	} {
+		var got file
+		if err := strictyaml.Fields([]byte(data), &got); err == nil {
+			t.Errorf("Fields took %q", data)
+		}
 	}
 }
 
@@ -68,4 +87,47 @@ func TestUnmarshalRefusesEmptyData(t *testing.T) {
 			t.Errorf("Unmarshal of %q: %v, want the file is empty", data, err)
 		}
 	}
+}
+
+func TestUnmarshalDocumentBoundaries(t *testing.T) {
+	for _, data := range []string{"---\nname: a\n", "name: a\n...\n"} {
+		var f file
+		if err := strictyaml.Unmarshal([]byte(data), &f); err != nil || f.Name != "a" {
+			t.Errorf("Unmarshal of %q: %+v, %v", data, f, err)
+		}
+	}
+	for _, data := range []string{"name: a\n---\n# comment\n", "name: a\n---\n: [[[\n", "---\n---\n"} {
+		var f file
+		if err := strictyaml.Unmarshal([]byte(data), &f); err == nil || err.Error() != "more than one YAML document" {
+			t.Errorf("Unmarshal of %q: %v, want more than one YAML document", data, err)
+		}
+	}
+	var f file
+	if err := strictyaml.Unmarshal([]byte("...\n"), &f); err == nil {
+		t.Error("Unmarshal took lone document-end marker")
+	}
+}
+
+func FuzzUnmarshalAndFields(f *testing.F) {
+	for _, seed := range []string{
+		"", "\n", "# comment\n", "name: a\n", "name: a\nextra: b\n",
+		"name: a\n---\nname: b\n", "name: a\n---\n", "name: a\n...\n", "---\n", "...\n", "null\n", "~\n",
+		"? [a]: x\n<<: {}\n", "? {a: b}: x\n<<: {}\n", "child:\n  ? [a]: x\n  <<: {}\n", "<<: { ? [a]: x }\n",
+		"a: &a\n  <<: *a\n",
+	} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		var strict, loose file
+		errStrict := strictyaml.Unmarshal(data, &strict)
+		errLoose := strictyaml.Fields(data, &loose)
+		if errStrict == nil {
+			if errLoose != nil {
+				t.Fatalf("Unmarshal succeeded but Fields failed on %q: %v", data, errLoose)
+			}
+			if strict.Name != loose.Name {
+				t.Fatalf("Unmarshal name %q != Fields name %q on %q", strict.Name, loose.Name, data)
+			}
+		}
+	})
 }

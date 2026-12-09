@@ -21,7 +21,6 @@ import (
 	"github.com/moostackhq/moostack/internal/secretstore"
 )
 
-// newStore makes a store with secrets, and returns it opened.
 func newStore(t *testing.T, secrets map[string]secretstore.Secret) *secretstore.Store {
 	t.Helper()
 	_, private, err := ed25519.GenerateKey(rand.Reader)
@@ -50,7 +49,6 @@ func newStore(t *testing.T, secrets map[string]secretstore.Secret) *secretstore.
 		t.Fatal(err)
 	}
 	if secrets != nil {
-		// Reopen, so that values written by hand below are read.
 		breakValues(t, path, secrets)
 	}
 	s, err = secretstore.Open(path, id)
@@ -203,5 +201,95 @@ func TestViewFailsOnAnUnreadableValue(t *testing.T) {
 
 	if !errors.Is(err, secretedit.ErrUnreadable) || !strings.Contains(err.Error(), `secret "b"`) {
 		t.Errorf("got %v, want ErrUnreadable naming b", err)
+	}
+}
+
+func TestEditRefusesUnhashableKeyBesideMergeKey(t *testing.T) {
+	for name, text := range map[string]string{
+		"top-level list key":      "? [a]: x\n<<: {}\n",
+		"top-level map key":       "? {a: b}: x\n<<: {}\n",
+		"nested list key":         "foo:\n  ? [a]: x\n  <<: {}\n",
+		"nested map key":          "foo:\n  ? {a: b}: x\n  <<: {}\n",
+		"nested under generate":   "foo:\n  generate:\n    ? [a]: x\n    <<: {}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStore(t, nil)
+
+			_, err := edit(t, s, text)
+
+			if err == nil {
+				t.Errorf("Edit accepted %q", text)
+			}
+			if got := s.Names(); len(got) != 0 {
+				t.Errorf("secrets are %v, want none", got)
+			}
+		})
+	}
+}
+
+func TestViewAndEditRoundTripLeadingNewlineValues(t *testing.T) {
+	for name, val := range map[string]string{
+		"leading newline":  "\nhello\n",
+		"double newline":   "\n\nhello\n\n",
+		"only newline":     "\n",
+		"leading indented": "\n  indented\nline2",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newStore(t, map[string]secretstore.Secret{"k": {Value: val}})
+			view, err := secretedit.View(s)
+			if err != nil {
+				t.Fatalf("View: %v", err)
+			}
+			res, err := edit(t, s, string(view))
+			if err != nil {
+				t.Fatalf("Edit: %v\nyaml:\n%s", err, view)
+			}
+			if res.Changed {
+				t.Errorf("round-tripping unchanged view marked store changed\nyaml:\n%s", view)
+			}
+			got, err := s.Get("k")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Value != val {
+				t.Errorf("value = %q, want %q", got.Value, val)
+			}
+		})
+	}
+}
+
+func TestViewAndEditRoundTripBinarySettingsAndRotate(t *testing.T) {
+	s := newStore(t, map[string]secretstore.Secret{
+		"bin": {Value: "\xff\xfe"},
+		"pw": {
+			Value:    "secret",
+			Generate: &secretstore.Generate{Type: "password", Length: 24, Charset: "a,b:{}[]\t\n"},
+			Rotate:   true,
+		},
+		"<<": {Value: "merge-key-name"},
+	})
+	view, err := secretedit.View(s)
+	if err != nil {
+		t.Fatalf("View: %v", err)
+	}
+	res, err := edit(t, s, string(view))
+	if err != nil {
+		t.Fatalf("Edit: %v\nyaml:\n%s", err, view)
+	}
+	if res.Changed {
+		t.Errorf("round-tripping unchanged view marked store changed\nyaml:\n%s", view)
+	}
+	for name, want := range map[string]secretstore.Secret{
+		"bin": {Value: "\xff\xfe"},
+		"pw":  {Value: "secret", Generate: &secretstore.Generate{Type: "password", Length: 24, Charset: "a,b:{}[]\t\n"}, Rotate: true},
+		"<<":  {Value: "merge-key-name"},
+	} {
+		got, err := s.Get(name)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", name, err)
+		}
+		if !got.Equal(want) {
+			t.Errorf("%q = %+v (gen %+v), want %+v", name, got, got.Generate, want)
+		}
 	}
 }

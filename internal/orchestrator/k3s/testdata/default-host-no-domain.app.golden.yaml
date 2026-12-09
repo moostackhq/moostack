@@ -2,183 +2,183 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-    labels:
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: api
+  name: shop-api
+  namespace: acme-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      moostack.dev/app: shop
+      moostack.dev/container: api
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
         moostack.dev/app: shop
         moostack.dev/container: api
-    name: shop-api
-    namespace: acme-prod
-spec:
-    replicas: 1
-    selector:
-        matchLabels:
-            moostack.dev/app: shop
-            moostack.dev/container: api
-    strategy:
-        rollingUpdate:
-            maxSurge: 1
-            maxUnavailable: 0
-    template:
-        metadata:
-            labels:
-                moostack.dev/app: shop
-                moostack.dev/container: api
-        spec:
-            containers:
-                - image: example.test/api:1
-                  name: api
-                  ports:
-                    - containerPort: 8080
-                  readinessProbe:
-                    httpGet:
-                        path: /up
-                        port: 8080
-                    periodSeconds: 2
-            enableServiceLinks: false
+    spec:
+      containers:
+        - image: example.test/api:1
+          name: api
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /up
+              port: 8080
+            periodSeconds: 2
+      enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
 metadata:
-    labels:
-        moostack.dev/app: shop
-        moostack.dev/container: api
-        moostack.dev/default-host: "true"
-    name: shop-api
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: api
+    moostack.dev/default-host: "true"
+  name: shop-api
+  namespace: acme-prod
 spec:
-    ports:
-        - port: 8080
-          targetPort: 8080
-    selector:
-        moostack.dev/app: shop
-        moostack.dev/container: api
+  ports:
+    - port: 8080
+      targetPort: 8080
+  selector:
+    moostack.dev/app: shop
+    moostack.dev/container: api
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-    labels:
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: cache
+  name: shop-cache
+  namespace: acme-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      moostack.dev/app: shop
+      moostack.dev/container: cache
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
         moostack.dev/app: shop
         moostack.dev/container: cache
-    name: shop-cache
-    namespace: acme-prod
-spec:
-    replicas: 1
-    selector:
-        matchLabels:
-            moostack.dev/app: shop
-            moostack.dev/container: cache
-    strategy:
-        rollingUpdate:
-            maxSurge: 1
-            maxUnavailable: 0
-    template:
-        metadata:
-            labels:
-                moostack.dev/app: shop
-                moostack.dev/container: cache
-        spec:
-            containers:
-                - image: valkey/valkey:8
-                  name: cache
-                  ports:
-                    - containerPort: 6379
-                  readinessProbe:
-                    periodSeconds: 2
-                    tcpSocket:
-                        port: 6379
-            enableServiceLinks: false
+    spec:
+      containers:
+        - image: valkey/valkey:8
+          name: cache
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            periodSeconds: 2
+            tcpSocket:
+              port: 6379
+      enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
 metadata:
-    labels:
-        moostack.dev/app: shop
-        moostack.dev/container: cache
-    name: shop-cache
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: cache
+  name: shop-cache
+  namespace: acme-prod
 spec:
-    ports:
-        - port: 6379
-          targetPort: 6379
-    selector:
-        moostack.dev/app: shop
-        moostack.dev/container: cache
+  ports:
+    - port: 6379
+      targetPort: 6379
+  selector:
+    moostack.dev/app: shop
+    moostack.dev/container: cache
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-    labels:
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: web
+  name: shop-web
+  namespace: acme-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      moostack.dev/app: shop
+      moostack.dev/container: web
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
         moostack.dev/app: shop
         moostack.dev/container: web
-    name: shop-web
-    namespace: acme-prod
-spec:
-    replicas: 1
-    selector:
-        matchLabels:
-            moostack.dev/app: shop
-            moostack.dev/container: web
-    strategy:
-        rollingUpdate:
-            maxSurge: 1
-            maxUnavailable: 0
-    template:
-        metadata:
-            labels:
-                moostack.dev/app: shop
-                moostack.dev/container: web
-        spec:
-            containers:
-                - image: example.test/web:1
-                  name: web
-                  ports:
-                    - containerPort: 8080
-                  readinessProbe:
-                    periodSeconds: 2
-                    tcpSocket:
-                        port: 8080
-            enableServiceLinks: false
+    spec:
+      containers:
+        - image: example.test/web:1
+          name: web
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            periodSeconds: 2
+            tcpSocket:
+              port: 8080
+      enableServiceLinks: false
 ---
 apiVersion: v1
 kind: Service
 metadata:
-    labels:
-        moostack.dev/app: shop
-        moostack.dev/container: web
-        moostack.dev/default-host: "true"
-    name: shop-web
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: web
+    moostack.dev/default-host: "true"
+  name: shop-web
+  namespace: acme-prod
 spec:
-    ports:
-        - port: 8080
-          targetPort: 8080
-    selector:
-        moostack.dev/app: shop
-        moostack.dev/container: web
+  ports:
+    - port: 8080
+      targetPort: 8080
+  selector:
+    moostack.dev/app: shop
+    moostack.dev/container: web
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-    annotations:
-        cert-manager.io/cluster-issuer: moostack
-    labels:
-        moostack.dev/app: shop
-        moostack.dev/container: web
-    name: shop-web
-    namespace: acme-prod
+  annotations:
+    cert-manager.io/cluster-issuer: moostack
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: web
+  name: shop-web
+  namespace: acme-prod
 spec:
-    ingressClassName: traefik
-    rules:
-        - host: shop.example.com
-          http:
-            paths:
-                - backend:
-                    service:
-                        name: shop-web
-                        port:
-                            number: 8080
-                  path: /
-                  pathType: Prefix
-    tls:
-        - hosts:
-            - shop.example.com
-          secretName: shop-web-tls
+  ingressClassName: traefik
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: shop-web
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - shop.example.com
+      secretName: shop-web-tls

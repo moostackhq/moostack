@@ -1,14 +1,11 @@
 // Package secretstore keeps secrets in a file that is encrypted to its
-// recipients' SSH keys, so that it can be committed with the cluster
-// directory.
+// recipients' SSH keys.
 //
 // A random data key encrypts each value with XChaCha20-Poly1305. The data
 // key is encrypted with age to every recipient, together with a copy of
 // the recipient list: the age plaintext is the JSON object {"id": the
 // data key's ID, "key": the key in base64, "recipients": the recipient
-// lines}. Secret names, generate settings and recipients stay readable,
-// so diffs show what changed and edits to different secrets merge
-// cleanly.
+// lines}. Secret names, generate settings and recipients stay readable.
 //
 // Anyone who can write the file can seal a new data key under any ID,
 // to the recipients alone or to themselves as well, and put values of their
@@ -29,24 +26,25 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"filippo.io/age"
 	"filippo.io/age/armor"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/ssh"
-	"gopkg.in/yaml.v3"
 
 	"github.com/moostackhq/moostack/internal/filelock"
+	"github.com/moostackhq/moostack/internal/strictyaml"
 )
 
 // FileName is the store's file name in the cluster directory.
 const FileName = "secrets.enc.yml"
 
-// LockFileName is the file next to the store that Save locks. It is
-// never removed, and never committed.
+// LockFileName is the file next to the store that Save locks and leaves
+// in place.
 const LockFileName = "." + FileName + ".lock"
 
-// formatVersion is the version of the file format.
 const formatVersion = 1
 
 // ErrNotFound is returned for a secret that isn't in the store.
@@ -63,8 +61,7 @@ var ErrNotRecipient = errors.New("not a recipient of the secret store")
 // Secret is a secret's value and settings. The YAML tags are the form
 // the operator sees and edits.
 type Secret struct {
-	Value string `yaml:"value"`
-	// Generate says how to generate the value, if it is generated.
+	Value    string    `yaml:"value"`
 	Generate *Generate `yaml:"generate,omitempty"`
 	// Rotate marks the value to be generated again.
 	Rotate bool `yaml:"rotate,omitempty"`
@@ -92,7 +89,6 @@ type Store struct {
 	saved []byte
 }
 
-// dataKey is the key that encrypts the values, and its ID.
 type dataKey struct {
 	id  string
 	key []byte
@@ -107,7 +103,6 @@ type entry struct {
 	Value string `yaml:"value"`
 }
 
-// file is the store's file.
 type file struct {
 	Version    int      `yaml:"version"`
 	Recipients []string `yaml:"recipients"`
@@ -145,7 +140,6 @@ func Init(path string, recipient Recipient) (*Store, error) {
 		return nil, err
 	}
 	defer os.Remove(tmp)
-	// A link fails if path exists, where a rename would replace it. So
 	// Init needs a filesystem with hard links.
 	if err := os.Link(tmp, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -157,7 +151,6 @@ func Init(path string, recipient Recipient) (*Store, error) {
 	return s, syncDir(path)
 }
 
-// Open opens the store at path, reading it with identity.
 func Open(path string, identity age.Identity) (*Store, error) {
 	f, recipients, err := readStore(path)
 	if err != nil {
@@ -192,14 +185,10 @@ func Open(path string, identity age.Identity) (*Store, error) {
 	}, nil
 }
 
-// existsError says that a store can't be created at path, because it
-// exists. It is os.ErrExist.
 func existsError(path string) error {
 	return fmt.Errorf("%s: %w", path, os.ErrExist)
 }
 
-// readStore reads and checks the file at path, and parses its
-// recipients.
 func readStore(path string) (*file, []Recipient, error) {
 	f, err := readFile(path)
 	if err != nil {
@@ -212,16 +201,13 @@ func readStore(path string) (*file, []Recipient, error) {
 	return f, recipients, nil
 }
 
-// readFile reads and checks the file at path.
 func readFile(path string) (*file, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
 	var f file
-	if err := dec.Decode(&f); err != nil {
+	if err := strictyaml.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	f.raw = data
@@ -241,7 +227,6 @@ func readFile(path string) (*file, error) {
 	return &f, nil
 }
 
-// parseRecipients parses the recipient list in the file at path.
 func parseRecipients(path string, lines []string) ([]Recipient, error) {
 	if len(lines) == 0 {
 		return nil, fmt.Errorf("%s: the store has no recipients", path)
@@ -255,7 +240,6 @@ func parseRecipients(path string, lines []string) ([]Recipient, error) {
 		if !ok {
 			return nil, fmt.Errorf("%s: recipient %q isn't written as the secret store writes it; the file may have been tampered with", path, line)
 		}
-		// readBack has checked the line, so only the key type is left.
 		if _, err := r.ageRecipient(); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
@@ -328,7 +312,6 @@ func (s *Store) Delete(name string) error {
 	return nil
 }
 
-// Recipients are the store's recipients.
 func (s *Store) Recipients() []Recipient {
 	return slices.Clone(s.recipients)
 }
@@ -375,7 +358,7 @@ func (s *Store) AddRecipient(r Recipient) error {
 }
 
 // RemoveRecipient removes the recipient with key. The data key is
-// replaced and every value encrypted again, so that the removed recipient
+// replaced and every value is encrypted again; the removed recipient
 // can't read anything written afterwards. Every secret with generate
 // settings is marked rotate, but nothing is generated again; marked are
 // the secrets that weren't marked before. The last recipient can't be
@@ -389,8 +372,7 @@ func (s *Store) RemoveRecipient(key ssh.PublicKey) (marked []string, err error) 
 	if len(s.recipients) == 1 {
 		return nil, errors.New("the last recipient can't be removed")
 	}
-	// Everything is decrypted and encrypted again before anything
-	// changes, so that a failure leaves the store as it was.
+	// A failure leaves the store unchanged.
 	secrets := make([]Secret, len(s.secrets))
 	for j, e := range s.secrets {
 		secret, err := s.key.decrypt(e)
@@ -422,19 +404,17 @@ func (s *Store) RemoveRecipient(key ssh.PublicKey) (marked []string, err error) 
 	return marked, nil
 }
 
-// recipientIndex is the index of the recipient with key, or -1.
 func recipientIndex(recipients []Recipient, key ssh.PublicKey) int {
 	return slices.IndexFunc(recipients, func(r Recipient) bool { return sameKey(r.Key, key) })
 }
 
 // Save writes the store to its file atomically. It refuses, with
 // ErrChanged, if the file changed after the store was opened or last
-// saved, so that it never overwrites someone else's change. From the
-// check to the rename it holds a lock on LockFileName, next to the file,
-// so that two saves at the same moment can't both pass the check. That
-// holds for every user of the directory, and across machines where the
-// filesystem supports the lock. On a system without file locks, Save
-// refuses to save.
+// saved. From the check to the rename it holds a lock on LockFileName,
+// next to the file, so that two saves at the same moment can't both pass
+// the check. That holds for every user of the directory, and across
+// machines where the filesystem supports the lock. On a system without
+// file locks, Save refuses to save.
 func (s *Store) Save() error {
 	data, err := s.marshal()
 	if err != nil {
@@ -472,8 +452,35 @@ func (s *Store) Unchanged() (bool, error) {
 	return bytes.Equal(current, s.saved), nil
 }
 
-// marshal encodes the store as its file, sealing the data key if it
-// needs to be.
+type yamlString string
+
+func (s yamlString) MarshalYAML() (any, error) {
+	if utf8.ValidString(string(s)) && strings.Contains(string(s), "\t") && strings.Contains(string(s), "\n") {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: string(s)}, nil
+	}
+	return string(s), nil
+}
+
+type yamlGenerate struct {
+	Type    yamlString `yaml:"type"`
+	Length  int        `yaml:"length,omitempty"`
+	Charset yamlString `yaml:"charset,omitempty"`
+}
+
+type yamlEntry struct {
+	Name     yamlString    `yaml:"name"`
+	Generate *yamlGenerate `yaml:"generate,omitempty"`
+	Rotate   bool          `yaml:"rotate,omitempty"`
+	Value    yamlString    `yaml:"value"`
+}
+
+type yamlFile struct {
+	Version    int         `yaml:"version"`
+	Recipients []string    `yaml:"recipients"`
+	DataKey    yamlString  `yaml:"data_key"`
+	Secrets    []yamlEntry `yaml:"secrets"`
+}
+
 func (s *Store) marshal() ([]byte, error) {
 	if s.sealedKey == "" {
 		sealedKey, err := s.seal()
@@ -482,12 +489,20 @@ func (s *Store) marshal() ([]byte, error) {
 		}
 		s.sealedKey = sealedKey
 	}
-	f := file{Version: formatVersion, DataKey: s.sealedKey, Secrets: s.secrets}
+	f := yamlFile{Version: formatVersion, DataKey: yamlString(s.sealedKey), Secrets: make([]yamlEntry, 0, len(s.secrets))}
 	for _, r := range s.recipients {
 		f.Recipients = append(f.Recipients, r.String())
 	}
-	if f.Secrets == nil {
-		f.Secrets = []*entry{}
+	for _, e := range s.secrets {
+		ye := yamlEntry{Name: yamlString(e.Name), Rotate: e.Rotate, Value: yamlString(e.Value)}
+		if e.Generate != nil {
+			ye.Generate = &yamlGenerate{
+				Type:    yamlString(e.Generate.Type),
+				Length:  e.Generate.Length,
+				Charset: yamlString(e.Generate.Charset),
+			}
+		}
+		f.Secrets = append(f.Secrets, ye)
 	}
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
@@ -536,12 +551,10 @@ func (s *Store) seal() (string, error) {
 	return buf.String(), nil
 }
 
-// secretIndex is the index of the secret called name, or -1.
 func (s *Store) secretIndex(name string) int {
 	return slices.IndexFunc(s.secrets, func(e *entry) bool { return e.Name == name })
 }
 
-// find is the secret called name, or nil.
 func (s *Store) find(name string) *entry {
 	i := s.secretIndex(name)
 	if i < 0 {
@@ -550,7 +563,6 @@ func (s *Store) find(name string) *entry {
 	return s.secrets[i]
 }
 
-// valuePrefix starts every encrypted value.
 const valuePrefix = "enc:v1:"
 
 // encrypt encrypts secret's value under the data key, bound to name and
@@ -569,7 +581,6 @@ func (k dataKey) encrypt(name string, secret Secret) (string, error) {
 	return valuePrefix + k.id + ":" + base64.StdEncoding.EncodeToString(ciphertext), nil
 }
 
-// decrypt decrypts e's value with the data key.
 func (k dataKey) decrypt(e *entry) (Secret, error) {
 	id, raw, ok := parseValue(e.Value)
 	if !ok || len(raw) < chacha20poly1305.NonceSizeX {
@@ -628,7 +639,6 @@ func (s Secret) SameSettings(o Secret) bool {
 		(s.Generate == nil || *s.Generate == *o.Generate)
 }
 
-// cloneGenerate copies g, so that the caller can't change the store's.
 func cloneGenerate(g *Generate) *Generate {
 	if g == nil {
 		return nil
@@ -671,8 +681,6 @@ func writeTemp(path string, data []byte) (string, error) {
 	return f.Name(), nil
 }
 
-// syncDir syncs the directory holding path, so that a new name in it is
-// durable.
 func syncDir(path string) error {
 	d, err := os.Open(filepath.Dir(path))
 	if err != nil {

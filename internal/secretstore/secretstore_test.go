@@ -20,9 +20,9 @@ import (
 	"filippo.io/age"
 	"filippo.io/age/agessh"
 	"filippo.io/age/armor"
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/ssh"
-	"gopkg.in/yaml.v3"
 
 	"github.com/moostackhq/moostack/internal/secretstore"
 )
@@ -33,7 +33,6 @@ type operator struct {
 	identity  age.Identity
 }
 
-// newOperator makes an operator with a new ed25519 key.
 func newOperator(t *testing.T, comment string) operator {
 	t.Helper()
 	return newKeyOperator(t, newEd25519(t), comment)
@@ -61,7 +60,6 @@ func newKeyOperator(t *testing.T, key crypto.Signer, comment string) operator {
 	return operator{recipient: secretstore.Recipient{Key: pub, Comment: comment}, identity: id}
 }
 
-// storePath is a path for a new store in a temporary directory.
 func storePath(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(t.TempDir(), "secrets.enc.yml")
@@ -114,7 +112,6 @@ func initStore(t *testing.T, owner operator, secrets map[string]secretstore.Secr
 	return path
 }
 
-// open opens the store at path as op.
 func open(t *testing.T, path string, op operator) *secretstore.Store {
 	t.Helper()
 	s, err := secretstore.Open(path, op.identity)
@@ -124,7 +121,6 @@ func open(t *testing.T, path string, op operator) *secretstore.Store {
 	return s
 }
 
-// save saves s.
 func save(t *testing.T, s *secretstore.Store) {
 	t.Helper()
 	if err := s.Save(); err != nil {
@@ -132,7 +128,6 @@ func save(t *testing.T, s *secretstore.Store) {
 	}
 }
 
-// value gets the value of the secret called name.
 func value(t *testing.T, s *secretstore.Store, name string) string {
 	t.Helper()
 	got, err := s.Get(name)
@@ -155,7 +150,6 @@ type storeFile struct {
 	} `yaml:"secrets"`
 }
 
-// readStoreFile reads the store's file at path.
 func readStoreFile(t *testing.T, path string) storeFile {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -169,7 +163,6 @@ func readStoreFile(t *testing.T, path string) storeFile {
 	return f
 }
 
-// writeStoreFile writes f as the store's file at path.
 func writeStoreFile(t *testing.T, path string, f storeFile) {
 	t.Helper()
 	data, err := yaml.Marshal(f)
@@ -181,7 +174,6 @@ func writeStoreFile(t *testing.T, path string, f storeFile) {
 	}
 }
 
-// secretIndex is the index of the secret called name in f.
 func secretIndex(t *testing.T, f storeFile, name string) int {
 	t.Helper()
 	for i, s := range f.Secrets {
@@ -650,7 +642,6 @@ func TestValueFromOldDataKeyFailsNamingSecret(t *testing.T) {
 	if got := value(t, s, "a"); got != "1" {
 		t.Errorf("a = %q, want %q", got, "1")
 	}
-	// It can be removed and set again.
 	if err := s.Delete("added"); err != nil {
 		t.Fatal(err)
 	}
@@ -703,10 +694,6 @@ func TestPutReplacesValueThatCantBeDecrypted(t *testing.T) {
 }
 
 func TestStoreWithNoValueUnderItsDataKeyOpensAndCanBeRepaired(t *testing.T) {
-	// A merge can leave every value under an older data key, for example
-	// when one branch removes a recipient and the other branch's values
-	// win the conflicts. The store must still open, so that mooctl can
-	// remove and set them again.
 	alice, bob := newOperator(t, "alice"), newOperator(t, "bob")
 	path := initStore(t, alice, map[string]secretstore.Secret{"a": {Value: "1"}})
 	old := replaceDataKey(t, path, alice, bob)
@@ -728,8 +715,7 @@ func TestStoreWithNoValueUnderItsDataKeyOpensAndCanBeRepaired(t *testing.T) {
 
 func TestRecipientMustReadBackAsWritten(t *testing.T) {
 	// The file keeps each recipient as an authorized_keys line, and its
-	// sealed copy must match the line that is read back, or nobody can
-	// open the store after the next save.
+	// sealed copy must match the line that is read back.
 	alice := newOperator(t, "alice")
 	for _, comment := range []string{"bob\nssh-ed25519 AAAA mallory", "bob\r", "bob ", " bob", " ", "a\tb\t", "jos\xe9@host"} {
 		bad := newOperator(t, comment).recipient
@@ -738,7 +724,7 @@ func TestRecipientMustReadBackAsWritten(t *testing.T) {
 		s := open(t, initStore(t, alice, nil), alice)
 		wantErr(t, s.AddRecipient(bad), "comment")
 	}
-	// A .pub file in Latin-1 parses, but can't be written as it reads.
+	// ParseRecipient refuses a non-UTF-8 comment.
 	pub := newOperator(t, "").recipient.String()
 	_, err := secretstore.ParseRecipient(pub + " jos\xe9@host")
 	wantErr(t, err, "comment")
@@ -761,9 +747,7 @@ func TestRecipientMustReadBackAsWritten(t *testing.T) {
 }
 
 func TestRecipientLineNotWrittenAsTheStoreWritesItFailsToOpen(t *testing.T) {
-	// No call writes such a line, but whoever seals a data key by hand
-	// can. A line that saving would rewrite must fail now, rather than
-	// lock everyone out after the next save.
+	// Open refuses a line that saving would rewrite.
 	alice := newOperator(t, "alice")
 	path := initStore(t, alice, nil)
 	line := strings.Replace(alice.recipient.String(), " ", "  ", 1)
@@ -855,7 +839,6 @@ func TestUnchangedSaysWhetherTheFileIsAsTheStoreLeftIt(t *testing.T) {
 	}
 }
 
-// unchanged is s.Unchanged, which must not fail.
 func unchanged(t *testing.T, s *secretstore.Store) bool {
 	t.Helper()
 	ok, err := s.Unchanged()
@@ -911,4 +894,218 @@ func TestFindRecipientByFingerprintOrComment(t *testing.T) {
 	if _, err := s.FindRecipient("carol"); !errors.Is(err, secretstore.ErrNotFound) {
 		t.Errorf("an unknown recipient: %v", err)
 	}
+}
+
+func TestOpenRefusesUnhashableKeyBesideMergeKey(t *testing.T) {
+	alice := newOperator(t, "alice")
+	for name, content := range map[string]string{
+		"top-level list key":         "? [a]: x\n<<: {}\n",
+		"top-level map key":          "? {a: b}: x\n<<: {}\n",
+		"nested under secrets entry": "version: 1\nsecrets:\n  - name: a\n    ? [a]: x\n    <<: {}\n",
+		"nested under generate":      "version: 1\nsecrets:\n  - name: a\n    generate:\n      ? [a]: x\n      <<: {}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := storePath(t)
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := secretstore.Open(path, alice.identity); err == nil {
+				t.Errorf("Open accepted %q", content)
+			}
+		})
+	}
+}
+
+func TestOpenRefusesMultiDocumentAndEmptyFiles(t *testing.T) {
+	alice := newOperator(t, "alice")
+	validPath := initStore(t, alice, map[string]secretstore.Secret{"a": {Value: "1"}})
+	valid, err := os.ReadFile(validPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct {
+		content string
+		want    string
+	}{
+		"second document":       {string(valid) + "\n---\nversion: 1\n", "more than one YAML document"},
+		"trailing separator":    {string(valid) + "\n---\n", "more than one YAML document"},
+		"extra document before": {"version: 1\n---\n" + string(valid), "more than one YAML document"},
+		"empty":                 {"", "the file is empty"},
+		"comment":               {"# only a comment\n", "the file is empty"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := storePath(t)
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := secretstore.Open(path, alice.identity)
+			wantErr(t, err, tc.want)
+		})
+	}
+}
+
+func TestFindKeyAndUnlockRefuseMalformedMultiDocAndEmptyFiles(t *testing.T) {
+	alice := newOperator(t, "alice")
+	validPath := initStore(t, alice, map[string]secretstore.Secret{"a": {Value: "1"}})
+	valid, err := os.ReadFile(validPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := secretstore.KeyOptions{Home: t.TempDir()}
+
+	for name, tc := range map[string]struct {
+		content string
+		want    string
+	}{
+		"unhashable top-level": {"? [a]: x\n<<: {}\n", ""},
+		"unhashable nested":    {"version: 1\nsecrets:\n  - name: a\n    ? [a]: x\n    <<: {}\n", ""},
+		"second document":      {string(valid) + "\n---\nversion: 1\n", "more than one YAML document"},
+		"trailing separator":   {string(valid) + "\n---\n", "more than one YAML document"},
+		"empty":                {"", "the file is empty"},
+		"comment":              {"# only a comment\n", "the file is empty"},
+		"null":                 {"null\n", "unsupported format version 0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := storePath(t)
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := secretstore.FindKey(path, opts)
+			if tc.want != "" {
+				wantErr(t, err, tc.want)
+			} else if err == nil {
+				t.Errorf("FindKey accepted %q", tc.content)
+			}
+			_, err = secretstore.Unlock(path, opts)
+			if tc.want != "" {
+				wantErr(t, err, tc.want)
+			} else if err == nil {
+				t.Errorf("Unlock accepted %q", tc.content)
+			}
+		})
+	}
+}
+
+func FuzzOpen(f *testing.F) {
+	for _, seed := range []string{
+		"", "# comment\n", "null\n", "---\n", "...\n",
+		"? [a]: x\n<<: {}\n", "? {a: b}: x\n<<: {}\n",
+		"version: 1\nsecrets:\n  - name: a\n    ? [a]: x\n    <<: {}\n",
+		"version: 1\n---\nversion: 1\n", "version: 1\nextra: x\n",
+		"a: &a\n  <<: *a\n",
+	} {
+		f.Add([]byte(seed))
+	}
+	alice := newOperator(&testing.T{}, "alice")
+	f.Fuzz(func(t *testing.T, data []byte) {
+		path := filepath.Join(t.TempDir(), secretstore.FileName)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = secretstore.Open(path, alice.identity)
+	})
+}
+
+func TestMarshalRoundTripsTrickyNamesSettingsAndUnreadableValues(t *testing.T) {
+	alice := newOperator(t, "alice")
+	path := initStore(t, alice, map[string]secretstore.Secret{
+		"\t\n": {
+			Value:    "secret-plaintext-marker",
+			Generate: &secretstore.Generate{Type: "\t\n", Length: 16, Charset: "\t\n"},
+			Rotate:   true,
+		},
+		"\xff\t\n": {Value: "\xff\t\n"},
+		"<<":        {Value: "yes", Generate: &secretstore.Generate{Type: "password", Length: 24, Charset: "\nab"}},
+	})
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "secret-plaintext-marker") {
+		t.Error("plaintext secret value appeared in serialized store")
+	}
+	// Plant an unreadable raw value and a data_key with leading tab+newline, then re-save.
+	f := readStoreFile(t, path)
+	oldVal := f.Secrets[secretIndex(t, f, "<<")].Value
+	tampered := strings.Replace(string(raw), oldVal, `"\t\n"`, 1)
+	tampered = strings.Replace(tampered, "data_key: |\n  ", "data_key: |2\n  \t\n  ", 1)
+	if !strings.Contains(tampered, "data_key: |2") {
+		t.Fatalf("unexpected data_key layout:\n%s", raw)
+	}
+	if err := os.WriteFile(path, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := open(t, path, alice)
+	if err := s.Put("other", secretstore.Secret{Value: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	save(t, s)
+
+	reopened := open(t, path, alice)
+	got, err := reopened.Get("\t\n")
+	if err != nil {
+		t.Fatalf("Get(\\t\\n): %v", err)
+	}
+	if got.Value != "secret-plaintext-marker" || !got.Rotate || got.Generate == nil || got.Generate.Type != "\t\n" || got.Generate.Charset != "\t\n" || got.Generate.Length != 16 {
+		t.Errorf("got %+v (gen %+v)", got, got.Generate)
+	}
+	gotBin, err := reopened.Get("\xff\t\n")
+	if err != nil || gotBin.Value != "\xff\t\n" {
+		t.Errorf("Get(binary) = %+v, %v", gotBin, err)
+	}
+	if _, err := reopened.Get("<<"); err == nil {
+		t.Error("tampered unreadable value unexpectedly decrypted")
+	}
+}
+
+func FuzzSecretRoundTrip(f *testing.F) {
+	for _, seed := range []struct {
+		name, val, genType, charset string
+		length                      int
+		rotate                      bool
+	}{
+		{"db", "hunter2", "", "", 0, false},
+		{"multiline", "\nhello\n", "password", "\nab", 16, true},
+		{"spaces", "  indented\nline2", "password", " a\nb", 24, false},
+		{"yaml11", "yes", "password", "abc", 8, true},
+		{"\t\n", "\t\n", "\t\n", "\t\n", 12, true},
+		{"\xff\t\n", "\xff\t\n", "", "", 0, false},
+		{"empty", "", "", "", 0, false},
+	} {
+		f.Add(seed.name, seed.val, seed.genType, seed.charset, seed.length, seed.rotate)
+	}
+	alice := newOperator(&testing.T{}, "alice")
+	f.Fuzz(func(t *testing.T, name, val, genType, charset string, length int, rotate bool) {
+		if name == "" {
+			return
+		}
+		path := filepath.Join(t.TempDir(), secretstore.FileName)
+		s, err := secretstore.Init(path, alice.recipient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := secretstore.Secret{Value: val, Rotate: rotate}
+		if genType != "" || charset != "" || length != 0 {
+			want.Generate = &secretstore.Generate{Type: genType, Length: length, Charset: charset}
+		}
+		if err := s.Put(name, want); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Save(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := secretstore.Open(path, alice.identity)
+		if err != nil {
+			t.Fatalf("Open after Save failed for name=%q val=%q type=%q charset=%q: %v", name, val, genType, charset, err)
+		}
+		got, err := reopened.Get(name)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", name, err)
+		}
+		if !got.Equal(want) {
+			t.Fatalf("round-trip mismatch: got %+v, want %+v", got, want)
+		}
+	})
 }

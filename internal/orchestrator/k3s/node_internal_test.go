@@ -32,7 +32,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -943,6 +943,51 @@ func FuzzTheObjectsOfTheNodesAddresses(f *testing.F) {
 		}
 		if got := strings.Join(kinds, " "); got != "ClusterIssuer Certificate TLSStore IngressRoute" {
 			t.Fatalf("the objects of %q, %q and %q are %s", email, server, ca, got)
+		}
+	})
+}
+
+func FuzzNodeConfigs(f *testing.F) {
+	f.Add("node1", "eth0", "secret-token", uint16(5000), 2048)
+	f.Add("cp-1", "enp1s0", "0123456789abcdef", uint16(5000), 4096)
+	f.Fuzz(func(t *testing.T, name, iface, token string, port uint16, memMiB int) {
+		if !utf8.ValidString(name) || !utf8.ValidString(iface) || !utf8.ValidString(token) || port == 0 {
+			return
+		}
+		if strings.ContainsAny(name+iface+token, "\t\n\r") {
+			return
+		}
+		n := model.Node{
+			Name:           name,
+			PrivateAddress: netip.MustParseAddr("10.0.0.1"),
+			PublicAddress:  netip.MustParseAddr("203.0.113.1"),
+			Interface:      iface,
+		}
+		for label, doc := range map[string]string{
+			"server":     serverConfig(n, token),
+			"agent":      agentConfig(n, n.PrivateAddress, token),
+			"kubelet":    kubeletConfig(memMiB, controlPlaneRole),
+			"registries": registries("moostack.local", netip.AddrPortFrom(n.PrivateAddress, port)),
+		} {
+			var parsed map[string]any
+			if err := yaml.Unmarshal([]byte(doc), &parsed); err != nil {
+				t.Fatalf("%s config invalid YAML: %v\n%s", label, err, doc)
+			}
+			if label == "server" || label == "agent" {
+				if parsed["node-name"] != name {
+					t.Errorf("%s node-name = %#v, want %q", label, parsed["node-name"], name)
+				}
+				if iface != "" && parsed["flannel-iface"] != iface {
+					t.Errorf("%s flannel-iface = %#v, want %q", label, parsed["flannel-iface"], iface)
+				}
+				tokenKey := "token"
+				if label == "server" {
+					tokenKey = "agent-token"
+				}
+				if parsed[tokenKey] != token {
+					t.Errorf("%s %s = %#v, want %q", label, tokenKey, parsed[tokenKey], token)
+				}
+			}
 		}
 	})
 }

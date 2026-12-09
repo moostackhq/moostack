@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/moostackhq/moostack/internal/secretstore"
 )
@@ -23,7 +26,6 @@ var header = `# Secrets, by name. For example:
 #
 `
 
-// namedSecret is a secret and its name.
 type namedSecret struct {
 	name   string
 	secret secretstore.Secret
@@ -63,16 +65,11 @@ func render(secrets []storedSecret) ([]byte, error) {
 	}
 	doc := &yaml.Node{Kind: yaml.MappingNode}
 	for _, s := range secrets {
-		key := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: s.name}
-		value := &yaml.Node{}
-		if err := value.Encode(s.secret); err != nil {
-			return nil, err
+		key := strNode(s.name)
+		if s.name == "<<" {
+			key.Style = yaml.DoubleQuotedStyle
 		}
-		for _, n := range value.Content {
-			if n.Kind == yaml.MappingNode {
-				n.Style = yaml.FlowStyle
-			}
-		}
+		value := secretNode(s.secret)
 		if s.err != nil {
 			key.HeadComment = fmt.Sprintf("%v.\nDelete it to remove it, or give it a value to set it again. Left as it is, it is kept.", s.err)
 		}
@@ -90,12 +87,49 @@ func render(secrets []storedSecret) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func strNode(s string) *yaml.Node {
+	var n yaml.Node
+	if utf8.ValidString(s) {
+		n = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: s}
+		if strings.Contains(s, "\t") && strings.Contains(s, "\n") {
+			n.Style = yaml.DoubleQuotedStyle
+		}
+		return &n
+	}
+	n.SetString(s)
+	return &n
+}
+
+func secretNode(s secretstore.Secret) *yaml.Node {
+	m := &yaml.Node{
+		Kind:    yaml.MappingNode,
+		Content: []*yaml.Node{strNode("value"), strNode(s.Value)},
+	}
+	if s.Generate != nil {
+		g := &yaml.Node{
+			Kind:    yaml.MappingNode,
+			Style:   yaml.FlowStyle,
+			Content: []*yaml.Node{strNode("type"), strNode(s.Generate.Type)},
+		}
+		if s.Generate.Length != 0 {
+			g.Content = append(g.Content, strNode("length"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(s.Generate.Length)})
+		}
+		if s.Generate.Charset != "" {
+			g.Content = append(g.Content, strNode("charset"), strNode(s.Generate.Charset))
+		}
+		m.Content = append(m.Content, strNode("generate"), g)
+	}
+	if s.Rotate {
+		m.Content = append(m.Content, strNode("rotate"), &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
+	}
+	return m
+}
+
 // parse reads a document that render wrote and the operator edited. It
-// refuses a second YAML document with anything in it, whose secrets
-// would otherwise be ignored and so deleted; an empty one, as a trailing
-// --- makes, is fine. It also refuses names that aren't plain strings,
-// unknown fields, duplicate names and generate settings that can't
-// generate a value.
+// refuses a second YAML document with anything in it; an empty one, as
+// a trailing --- makes, is fine. It also refuses names that aren't plain
+// strings, unknown fields, duplicate names and generate settings that
+// can't generate a value.
 func parse(data []byte) ([]namedSecret, error) {
 	var docs []*yaml.Node
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -192,11 +226,8 @@ type plan struct {
 // settings given. Its settings can't change without a value, and it is
 // never generated.
 //
-// An edit that leaves no secret that can be read is refused, so that an
-// emptied document can't wipe the store, nor a deleted cluster CA key go
-// unnoticed among broken secrets. If none could be read before, removing
-// them all is allowed: nothing readable is lost, and it is how the last
-// broken secret is removed.
+// An edit that leaves no secret that can be read is refused, unless none
+// could be read before.
 func planEdit(stored []storedSecret, edited []namedSecret) (plan, error) {
 	var p plan
 	// left counts the secrets that can be read after the edit.
@@ -235,7 +266,6 @@ func planEdit(stored []storedSecret, edited []namedSecret) (plan, error) {
 	return p, nil
 }
 
-// empty reports whether the plan changes nothing.
 func (p plan) empty() bool {
 	return len(p.deletes) == 0 && len(p.puts) == 0
 }

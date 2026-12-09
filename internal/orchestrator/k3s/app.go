@@ -1,6 +1,7 @@
 package k3s
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -11,8 +12,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -423,12 +425,82 @@ func objectsOf(app model.App) (objects, error) {
 }
 
 func writeDoc(b *strings.Builder, v any) {
-	data, err := yaml.Marshal(v)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(quoteTabNewlines(v)); err != nil {
+		panic(err)
+	}
+	if err := enc.Close(); err != nil {
 		panic(err)
 	}
 	b.WriteString("---\n")
-	b.Write(data)
+	b.Write(buf.Bytes())
+}
+
+func needsQuotedYAMLString(s string) bool {
+	return utf8.ValidString(s) && strings.Contains(s, "\t") && strings.Contains(s, "\n")
+}
+
+func yamlScalar(s string, quoteMerge bool) *yaml.Node {
+	if (quoteMerge && s == "<<") || needsQuotedYAMLString(s) {
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: s}
+	}
+	var n yaml.Node
+	if err := n.Encode(s); err != nil {
+		panic(err)
+	}
+	return &n
+}
+
+func quoteTabNewlines(v any) any {
+	switch x := v.(type) {
+	case string:
+		if needsQuotedYAMLString(x) {
+			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: x}
+		}
+		return x
+	case []string:
+		out := make([]any, len(x))
+		for i, s := range x {
+			out[i] = quoteTabNewlines(s)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = quoteTabNewlines(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = quoteTabNewlines(val)
+		}
+		return out
+	case map[string]string:
+		quoteKey := false
+		for k := range x {
+			if k == "<<" || needsQuotedYAMLString(k) {
+				quoteKey = true
+				break
+			}
+		}
+		if !quoteKey {
+			out := make(map[string]any, len(x))
+			for k, val := range x {
+				out[k] = quoteTabNewlines(val)
+			}
+			return out
+		}
+		m := &yaml.Node{Kind: yaml.MappingNode}
+		for _, k := range slices.Sorted(maps.Keys(x)) {
+			m.Content = append(m.Content, yamlScalar(k, true), yamlScalar(x[k], false))
+		}
+		return m
+	default:
+		return v
+	}
 }
 
 func namespace(app model.App) string { return namespaceOf(app.Project, app.Environment) }

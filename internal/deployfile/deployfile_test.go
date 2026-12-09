@@ -16,7 +16,7 @@ import (
 	"testing"
 	"testing/quick"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/moostackhq/moostack/internal/deployfile"
 )
@@ -1200,9 +1200,17 @@ func FuzzRead(f *testing.F) {
 	f.Add("project: acme\nenvironment: main\nname: web\ncontainers: &c {web: {image: i}, api: *c}\n", "containers: &c {web: {image: i}, api: *c}\n")
 	f.Add("a: &a [b]\nproject: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, env: {A: {secret: *a}}}}", "[a]")
 	f.Fuzz(func(t *testing.T, base, environment string) {
-		app, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment}), "prod")
+		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment})
+		ref, refErr := deployfile.ReadRef(dir, "prod")
+		app, err := deployfile.Read(dir, "prod")
 		if err != nil {
 			return
+		}
+		if refErr != nil {
+			t.Fatalf("Read succeeded but ReadRef failed: %v", refErr)
+		}
+		if ref.Project != app.Project || ref.Environment != app.Environment || ref.Name != app.Name || ref.Cluster != app.Cluster {
+			t.Fatalf("ReadRef %+v != Read (%s, %s, %s, %s)", ref, app.Project, app.Environment, app.Name, app.Cluster)
 		}
 		if err := deployfile.CheckName(app.Name); err != nil {
 			t.Fatalf("a file is read whose name isn't one: %v", err)

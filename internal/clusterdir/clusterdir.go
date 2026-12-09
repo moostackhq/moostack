@@ -19,8 +19,8 @@ import (
 	"strings"
 	"unicode"
 
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/ssh"
-	"gopkg.in/yaml.v3"
 
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
@@ -150,7 +150,6 @@ func (c Cluster) checked() (Cluster, error) {
 // cluster domain is domain.
 func ConsoleHost(domain string) string { return "console." + domain }
 
-// maxHostName is the most characters a host name may be.
 const maxHostName = 253
 
 // hostName is labels of 1 to 63 lowercase letters, digits and hyphens,
@@ -268,7 +267,6 @@ type Node struct {
 	ControlPlane bool   `yaml:"control_plane,omitempty"`
 }
 
-// nodeFile is a node file as YAML holds it.
 type nodeFile struct {
 	Node    `yaml:",inline"`
 	HostKey string `yaml:"host_key"`
@@ -409,7 +407,6 @@ func (d *Dir) ControlPlane() (Node, bool, error) {
 	return Node{}, false, nil
 }
 
-// Node is the node called name.
 func (d *Dir) Node(name string) (Node, error) {
 	if err := CheckName(name); err != nil {
 		return Node{}, err
@@ -440,7 +437,6 @@ func (d *Dir) readNode(name string) (Node, error) {
 	return n, nil
 }
 
-// WriteNode writes n's node file.
 func (d *Dir) WriteNode(n Node) error {
 	if err := CheckName(n.Name); err != nil {
 		return err
@@ -452,7 +448,6 @@ func (d *Dir) WriteNode(n Node) error {
 	return d.write(filepath.Join(nodesDir, n.Name+".yml"), f)
 }
 
-// RemoveNode removes the node file of the node called name.
 func (d *Dir) RemoveNode(name string) error {
 	return os.Remove(filepath.Join(d.Path, nodesDir, name+".yml"))
 }

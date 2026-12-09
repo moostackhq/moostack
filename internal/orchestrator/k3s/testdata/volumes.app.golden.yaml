@@ -1,408 +1,408 @@
 ---
 apiVersion: v1
 data:
-    DB_PASSWORD: cA==
+  DB_PASSWORD: cA==
 kind: Secret
 metadata:
-    labels:
-        moostack.dev/app: drupal
-    name: drupal.secrets
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: drupal
+  name: drupal.secrets
+  namespace: acme-prod
 type: Opaque
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: db
-    name: drupal-db-data
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: db
+  name: drupal-db-data
+  namespace: acme-prod
 spec:
-    accessModes:
-        - ReadWriteOnce
-    resources:
-        requests:
-            storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-    labels:
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: db
+  name: drupal-db
+  namespace: acme-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      moostack.dev/app: drupal
+      moostack.dev/container: db
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        moostack.dev/secrets: cbfd56b4ab560dd3aad2d2a254a9c70cafc4c662a44e4e5a18d39891d6393df7
+      labels:
         moostack.dev/app: drupal
         moostack.dev/container: db
-    name: drupal-db
-    namespace: acme-prod
-spec:
-    replicas: 1
-    selector:
-        matchLabels:
-            moostack.dev/app: drupal
-            moostack.dev/container: db
-    strategy:
-        type: Recreate
-    template:
-        metadata:
-            annotations:
-                moostack.dev/secrets: cbfd56b4ab560dd3aad2d2a254a9c70cafc4c662a44e4e5a18d39891d6393df7
-            labels:
-                moostack.dev/app: drupal
-                moostack.dev/container: db
-        spec:
-            containers:
-                - env:
-                    - name: MARIADB_PASSWORD
-                      valueFrom:
-                        secretKeyRef:
-                            key: DB_PASSWORD
-                            name: drupal.secrets
-                  image: mariadb:11.4
-                  name: db
-                  ports:
-                    - containerPort: 3306
-                  readinessProbe:
-                    exec:
-                        command:
-                            - healthcheck.sh
-                            - --connect
-                    periodSeconds: 2
-                  volumeMounts:
-                    - mountPath: /var/lib/mysql
-                      name: data
-            enableServiceLinks: false
-            volumes:
-                - name: data
-                  persistentVolumeClaim:
-                    claimName: drupal-db-data
+    spec:
+      containers:
+        - env:
+            - name: MARIADB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: DB_PASSWORD
+                  name: drupal.secrets
+          image: mariadb:11.4
+          name: db
+          ports:
+            - containerPort: 3306
+          readinessProbe:
+            exec:
+              command:
+                - healthcheck.sh
+                - --connect
+            periodSeconds: 2
+          volumeMounts:
+            - mountPath: /var/lib/mysql
+              name: data
+      enableServiceLinks: false
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: drupal-db-data
 ---
 apiVersion: v1
 kind: Service
 metadata:
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: db
-    name: drupal-db
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: db
+  name: drupal-db
+  namespace: acme-prod
 spec:
-    ports:
-        - port: 3306
-          targetPort: 3306
-    selector:
-        moostack.dev/app: drupal
-        moostack.dev/container: db
+  ports:
+    - port: 3306
+      targetPort: 3306
+  selector:
+    moostack.dev/app: drupal
+    moostack.dev/container: db
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: web
-    name: drupal-web-files
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: web
+  name: drupal-web-files
+  namespace: acme-prod
 spec:
-    accessModes:
-        - ReadWriteOnce
-    resources:
-        requests:
-            storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: web
-    name: drupal-web-private
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: web
+  name: drupal-web-private
+  namespace: acme-prod
 spec:
-    accessModes:
-        - ReadWriteOnce
-    resources:
-        requests:
-            storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-    labels:
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: web
+  name: drupal-web
+  namespace: acme-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      moostack.dev/app: drupal
+      moostack.dev/container: web
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      annotations:
+        moostack.dev/secrets: cbfd56b4ab560dd3aad2d2a254a9c70cafc4c662a44e4e5a18d39891d6393df7
+      labels:
         moostack.dev/app: drupal
         moostack.dev/container: web
-    name: drupal-web
-    namespace: acme-prod
+    spec:
+      containers:
+        - env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: DB_PASSWORD
+                  name: drupal.secrets
+            - name: DRUPAL_HOST
+              value: drupal.example.com
+          image: moostack.local/drupal/web@sha256:5555
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          name: web
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: drupal.example.com
+              path: /user/login
+              port: 80
+            periodSeconds: 2
+          volumeMounts:
+            - mountPath: /opt/drupal/web/sites/default/files
+              name: files
+            - mountPath: /opt/drupal/private
+              name: private
+      enableServiceLinks: false
+      initContainers:
+        - command:
+            - drupal-install
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: DB_PASSWORD
+                  name: drupal.secrets
+            - name: DRUPAL_HOST
+              value: drupal.example.com
+          image: moostack.local/drupal/web@sha256:5555
+          name: pre-start
+          securityContext:
+            runAsGroup: 33
+            runAsUser: 33
+          volumeMounts:
+            - mountPath: /opt/drupal/web/sites/default/files
+              name: files
+            - mountPath: /opt/drupal/private
+              name: private
+      terminationGracePeriodSeconds: 35
+      volumes:
+        - name: files
+          persistentVolumeClaim:
+            claimName: drupal-web-files
+        - name: private
+          persistentVolumeClaim:
+            claimName: drupal-web-private
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: web
+  name: drupal-web-drupal
+  namespace: acme-prod
 spec:
-    replicas: 1
-    selector:
-        matchLabels:
-            moostack.dev/app: drupal
-            moostack.dev/container: web
-    strategy:
-        rollingUpdate:
-            maxSurge: 1
-            maxUnavailable: 0
-    template:
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
         metadata:
-            annotations:
-                moostack.dev/secrets: cbfd56b4ab560dd3aad2d2a254a9c70cafc4c662a44e4e5a18d39891d6393df7
-            labels:
-                moostack.dev/app: drupal
-                moostack.dev/container: web
+          labels:
+            moostack.dev/app: drupal
+            moostack.dev/cron: drupal
         spec:
-            containers:
-                - env:
-                    - name: DB_PASSWORD
-                      valueFrom:
-                        secretKeyRef:
-                            key: DB_PASSWORD
-                            name: drupal.secrets
-                    - name: DRUPAL_HOST
-                      value: drupal.example.com
-                  image: moostack.local/drupal/web@sha256:5555
-                  lifecycle:
-                    preStop:
-                        sleep:
-                            seconds: 5
-                  name: web
-                  ports:
-                    - containerPort: 80
-                  readinessProbe:
-                    httpGet:
-                        httpHeaders:
-                            - name: Host
-                              value: drupal.example.com
-                        path: /user/login
-                        port: 80
-                    periodSeconds: 2
-                  volumeMounts:
-                    - mountPath: /opt/drupal/web/sites/default/files
-                      name: files
-                    - mountPath: /opt/drupal/private
-                      name: private
-            enableServiceLinks: false
-            initContainers:
-                - command:
-                    - drupal-install
-                  env:
-                    - name: DB_PASSWORD
-                      valueFrom:
-                        secretKeyRef:
-                            key: DB_PASSWORD
-                            name: drupal.secrets
-                    - name: DRUPAL_HOST
-                      value: drupal.example.com
-                  image: moostack.local/drupal/web@sha256:5555
-                  name: pre-start
-                  securityContext:
-                    runAsGroup: 33
-                    runAsUser: 33
-                  volumeMounts:
-                    - mountPath: /opt/drupal/web/sites/default/files
-                      name: files
-                    - mountPath: /opt/drupal/private
-                      name: private
-            terminationGracePeriodSeconds: 35
-            volumes:
-                - name: files
-                  persistentVolumeClaim:
-                    claimName: drupal-web-files
-                - name: private
-                  persistentVolumeClaim:
-                    claimName: drupal-web-private
+          containers:
+            - command:
+                - drush
+                - cron
+              env:
+                - name: DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      key: DB_PASSWORD
+                      name: drupal.secrets
+                - name: DRUPAL_HOST
+                  value: drupal.example.com
+              image: moostack.local/drupal/web@sha256:5555
+              name: drupal
+              securityContext:
+                runAsUser: 33
+              volumeMounts:
+                - mountPath: /opt/drupal/web/sites/default/files
+                  name: files
+                - mountPath: /opt/drupal/private
+                  name: private
+          enableServiceLinks: false
+          restartPolicy: Never
+          volumes:
+            - name: files
+              persistentVolumeClaim:
+                claimName: drupal-web-files
+            - name: private
+              persistentVolumeClaim:
+                claimName: drupal-web-private
+  schedule: '*/5 * * * *'
 ---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: web
-    name: drupal-web-drupal
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: web
+  name: drupal-web-report
+  namespace: acme-prod
 spec:
-    concurrencyPolicy: Forbid
-    jobTemplate:
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            moostack.dev/app: drupal
+            moostack.dev/cron: report
         spec:
-            template:
-                metadata:
-                    labels:
-                        moostack.dev/app: drupal
-                        moostack.dev/cron: drupal
-                spec:
-                    containers:
-                        - command:
-                            - drush
-                            - cron
-                          env:
-                            - name: DB_PASSWORD
-                              valueFrom:
-                                secretKeyRef:
-                                    key: DB_PASSWORD
-                                    name: drupal.secrets
-                            - name: DRUPAL_HOST
-                              value: drupal.example.com
-                          image: moostack.local/drupal/web@sha256:5555
-                          name: drupal
-                          securityContext:
-                            runAsUser: 33
-                          volumeMounts:
-                            - mountPath: /opt/drupal/web/sites/default/files
-                              name: files
-                            - mountPath: /opt/drupal/private
-                              name: private
-                    enableServiceLinks: false
-                    restartPolicy: Never
-                    volumes:
-                        - name: files
-                          persistentVolumeClaim:
-                            claimName: drupal-web-files
-                        - name: private
-                          persistentVolumeClaim:
-                            claimName: drupal-web-private
-    schedule: '*/5 * * * *'
----
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: web
-    name: drupal-web-report
-    namespace: acme-prod
-spec:
-    concurrencyPolicy: Forbid
-    jobTemplate:
-        spec:
-            template:
-                metadata:
-                    labels:
-                        moostack.dev/app: drupal
-                        moostack.dev/cron: report
-                spec:
-                    containers:
-                        - command:
-                            - drush
-                            - report
-                          env:
-                            - name: DB_PASSWORD
-                              valueFrom:
-                                secretKeyRef:
-                                    key: DB_PASSWORD
-                                    name: drupal.secrets
-                            - name: DRUPAL_HOST
-                              value: drupal.example.com
-                          image: moostack.local/drupal/web@sha256:5555
-                          name: report
-                          volumeMounts:
-                            - mountPath: /opt/drupal/web/sites/default/files
-                              name: files
-                            - mountPath: /opt/drupal/private
-                              name: private
-                    enableServiceLinks: false
-                    restartPolicy: Never
-                    volumes:
-                        - name: files
-                          persistentVolumeClaim:
-                            claimName: drupal-web-files
-                        - name: private
-                          persistentVolumeClaim:
-                            claimName: drupal-web-private
-    schedule: 0 3 * * 1
+          containers:
+            - command:
+                - drush
+                - report
+              env:
+                - name: DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      key: DB_PASSWORD
+                      name: drupal.secrets
+                - name: DRUPAL_HOST
+                  value: drupal.example.com
+              image: moostack.local/drupal/web@sha256:5555
+              name: report
+              volumeMounts:
+                - mountPath: /opt/drupal/web/sites/default/files
+                  name: files
+                - mountPath: /opt/drupal/private
+                  name: private
+          enableServiceLinks: false
+          restartPolicy: Never
+          volumes:
+            - name: files
+              persistentVolumeClaim:
+                claimName: drupal-web-files
+            - name: private
+              persistentVolumeClaim:
+                claimName: drupal-web-private
+  schedule: 0 3 * * 1
 ---
 apiVersion: v1
 kind: Service
 metadata:
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: web
-    name: drupal-web
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: web
+  name: drupal-web
+  namespace: acme-prod
 spec:
-    ports:
-        - port: 80
-          targetPort: 80
-    selector:
-        moostack.dev/app: drupal
-        moostack.dev/container: web
+  ports:
+    - port: 80
+      targetPort: 80
+  selector:
+    moostack.dev/app: drupal
+    moostack.dev/container: web
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-    annotations:
-        cert-manager.io/cluster-issuer: moostack
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: web
-    name: drupal-web
-    namespace: acme-prod
+  annotations:
+    cert-manager.io/cluster-issuer: moostack
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: web
+  name: drupal-web
+  namespace: acme-prod
 spec:
-    ingressClassName: traefik
-    rules:
-        - host: drupal.example.com
-          http:
-            paths:
-                - backend:
-                    service:
-                        name: drupal-web
-                        port:
-                            number: 80
-                  path: /
-                  pathType: Prefix
-    tls:
-        - hosts:
-            - drupal.example.com
-          secretName: drupal-web-tls
+  ingressClassName: traefik
+  rules:
+    - host: drupal.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: drupal-web
+                port:
+                  number: 80
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - drupal.example.com
+      secretName: drupal-web-tls
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-    labels:
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: probe
+  name: drupal-probe
+  namespace: acme-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      moostack.dev/app: drupal
+      moostack.dev/container: probe
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
         moostack.dev/app: drupal
         moostack.dev/container: probe
-    name: drupal-probe
-    namespace: acme-prod
-spec:
-    replicas: 1
-    selector:
-        matchLabels:
-            moostack.dev/app: drupal
-            moostack.dev/container: probe
-    strategy:
-        rollingUpdate:
-            maxSurge: 1
-            maxUnavailable: 0
-    template:
-        metadata:
-            labels:
-                moostack.dev/app: drupal
-                moostack.dev/container: probe
-        spec:
-            containers:
-                - image: example.test/probe:1
-                  name: probe
-                  ports:
-                    - containerPort: 8080
-                  readinessProbe:
-                    httpGet:
-                        path: /up
-                        port: 8080
-                    periodSeconds: 2
-            enableServiceLinks: false
-            initContainers:
-                - command:
-                    - warm
-                  image: example.test/probe:1
-                  name: pre-start
+    spec:
+      containers:
+        - image: example.test/probe:1
+          name: probe
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /up
+              port: 8080
+            periodSeconds: 2
+      enableServiceLinks: false
+      initContainers:
+        - command:
+            - warm
+          image: example.test/probe:1
+          name: pre-start
 ---
 apiVersion: v1
 kind: Service
 metadata:
-    labels:
-        moostack.dev/app: drupal
-        moostack.dev/container: probe
-    name: drupal-probe
-    namespace: acme-prod
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/container: probe
+  name: drupal-probe
+  namespace: acme-prod
 spec:
-    ports:
-        - port: 8080
-          targetPort: 8080
-    selector:
-        moostack.dev/app: drupal
-        moostack.dev/container: probe
+  ports:
+    - port: 8080
+      targetPort: 8080
+  selector:
+    moostack.dev/app: drupal
+    moostack.dev/container: probe

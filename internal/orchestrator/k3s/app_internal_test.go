@@ -1,0 +1,208 @@
+package k3s
+
+import (
+	"encoding/base64"
+	"testing"
+	"unicode/utf8"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/moostackhq/moostack/internal/model"
+)
+
+func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
+	values := []struct {
+		name, val string
+	}{
+		{"PLAIN", "hello"},
+		{"LEADING_NL", "\nhello\n"},
+		{"ONLY_NL", "\n"},
+		{"DOUBLE_NL", "\n\n"},
+		{"TRAILING_NL", "hello\n\n"},
+		{"YAML11_YES", "yes"},
+		{"YAML11_NO", "no"},
+		{"YAML11_ON", "on"},
+		{"YAML11_OFF", "off"},
+		{"YAML11_NULL", "null"},
+		{"YAML11_TILDE", "~"},
+		{"OCTAL", "0777"},
+		{"FLOAT_STR", "1.0"},
+		{"HEX_STR", "0x10"},
+		{"EMPTY", ""},
+		{"DOC_MARKER", "---"},
+		{"DOC_END", "..."},
+		{"EMBEDDED_DOC", "a\n---\nb\n"},
+		{"LEADING_SPACES", "   spaced"},
+		{"MULTILINE_SPACES", "\n  indented\nline2"},
+		{"LEADING_SPACE_MULTILINE", " indented\nline2"},
+		{"QUOTES", `"'both'"`},
+		{"TABS", "a\tb\tc"},
+		{"TAB_NL", "\t\n"},
+		{"UNICODE", "café 🚀 日本語"},
+	}
+	for _, tc := range values {
+		t.Run(tc.name, func(t *testing.T) {
+			app := model.App{
+				Project:     "acme",
+				Environment: "prod",
+				Name:        "web",
+				Containers: []model.Container{
+					{
+						Name:        "web",
+						Image:       "nginx:1",
+						Replicas:    1,
+						Command:     []string{"sh", "-c", tc.val},
+						PreStart:    &model.Command{Command: []string{"sh", "-c", tc.val}},
+						Healthcheck: &model.Healthcheck{Command: []string{"sh", "-c", tc.val}},
+						Cron:        []model.Cron{{Name: "job", Schedule: "0 * * * *", Command: model.Command{Command: []string{"sh", "-c", tc.val}}}},
+						Env:         map[string]model.Value{tc.name: {Value: tc.val}},
+					},
+				},
+			}
+			objs, err := objectsOf(app)
+			if err != nil {
+				t.Fatalf("objectsOf: %v", err)
+			}
+			var v3Doc map[string]any
+			if err := yaml.Unmarshal([]byte(objs.own), &v3Doc); err != nil {
+				t.Errorf("yaml.Unmarshal failed on emitted YAML: %v\n%s", err, objs.own)
+			}
+			parsed, err := parse(objs.own)
+			if err != nil {
+				t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
+			}
+			if len(parsed) != 2 {
+				t.Fatalf("len(parsed) = %d, want 2", len(parsed))
+			}
+			deploy := parsed[0].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			c := deploy["containers"].([]any)[0].(map[string]any)
+			if got := c["env"].([]any)[0].(map[string]any)["value"]; got != tc.val {
+				t.Errorf("env value = %#v, want %q", got, tc.val)
+			}
+			if got := c["command"].([]any)[2]; got != tc.val {
+				t.Errorf("command[2] = %#v, want %q", got, tc.val)
+			}
+			initC := deploy["initContainers"].([]any)[0].(map[string]any)
+			if got := initC["command"].([]any)[2]; got != tc.val {
+				t.Errorf("pre_start command[2] = %#v, want %q", got, tc.val)
+			}
+			probeCmd := c["readinessProbe"].(map[string]any)["exec"].(map[string]any)["command"].([]any)
+			if got := probeCmd[2]; got != tc.val {
+				t.Errorf("healthcheck command[2] = %#v, want %q", got, tc.val)
+			}
+			cronSpec := parsed[1].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			cronCmd := cronSpec["containers"].([]any)[0].(map[string]any)["command"].([]any)
+			if got := cronCmd[2]; got != tc.val {
+				t.Errorf("cron command[2] = %#v, want %q", got, tc.val)
+			}
+		})
+	}
+}
+
+func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
+	for _, s := range []string{
+		"", "hello", "\nhello\n", "\n", "\n\n", " hello\nworld", "\n  indented\nline2",
+		"yes", "null", "---", "...", "a\n---\nb\n", "a\tb\nc", "\r\nfoo\r\n",
+		" \n \n ", "\x00\x01\x1f", "\"'\\`",
+	} {
+		f.Add(s, s)
+	}
+	f.Fuzz(func(t *testing.T, envVal, cmdArg string) {
+		if !utf8.ValidString(envVal) || !utf8.ValidString(cmdArg) {
+			return
+		}
+		app := model.App{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "web",
+			Secrets:     map[string]string{envVal: cmdArg},
+			Containers: []model.Container{
+				{
+					Name:     "web",
+					Image:    "nginx:1",
+					Replicas: 1,
+					Command:  []string{"sh", "-c", cmdArg},
+					Env:      map[string]model.Value{"K": {Value: envVal}},
+				},
+			},
+		}
+		objs, err := objectsOf(app)
+		if err != nil {
+			t.Fatalf("objectsOf: %v", err)
+		}
+		parsed, err := parse(objs.own)
+		if err != nil {
+			t.Fatalf("parse(objs.own) for env=%q cmd=%q: %v\n%s", envVal, cmdArg, err, objs.own)
+		}
+		if len(parsed) != 2 {
+			t.Fatalf("len(parsed) = %d, want 2", len(parsed))
+		}
+		secData := parsed[0].Object["data"].(map[string]any)
+		if raw, ok := secData[envVal].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(cmdArg)) {
+			t.Errorf("secret[%q] = %#v, want base64(%q)", envVal, secData[envVal], cmdArg)
+		}
+		c := parsed[1].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+		if got := c["env"].([]any)[0].(map[string]any)["value"]; got != envVal {
+			t.Errorf("env = %#v, want %q", got, envVal)
+		}
+		if got := c["command"].([]any)[2]; got != cmdArg {
+			t.Errorf("command[2] = %#v, want %q", got, cmdArg)
+		}
+	})
+}
+
+func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
+	app := model.App{
+		Project:     "acme",
+		Environment: "prod",
+		Name:        "web",
+		Secrets: map[string]string{
+			"<<":   "v1",
+			"\t\n": "v2",
+			"yes":  "v3",
+			"no":   "v4",
+		},
+		Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
+	}
+	objs, err := objectsOf(app)
+	if err != nil {
+		t.Fatalf("objectsOf: %v", err)
+	}
+	parsed, err := parse(objs.own)
+	if err != nil {
+		t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
+	}
+	if len(parsed) != 2 {
+		t.Fatalf("len(parsed) = %d, want 2", len(parsed))
+	}
+	data := parsed[0].Object["data"].(map[string]any)
+	for k, want := range app.Secrets {
+		if raw, ok := data[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
+			t.Errorf("secret %q = %#v, want base64(%q)\n%s", k, data[k], want, objs.own)
+		}
+	}
+}
+
+func TestObjectsOfHandlesInvalidUTF8WithTabAndNewline(t *testing.T) {
+	app := model.App{
+		Project:     "acme",
+		Environment: "prod",
+		Name:        "web",
+		Containers: []model.Container{
+			{
+				Name:     "web",
+				Image:    "nginx:1",
+				Replicas: 1,
+				Command:  []string{"sh", "-c", "\xff\t\n"},
+				Env:      map[string]model.Value{"BIN": {Value: "\xff\t\n"}},
+			},
+		},
+	}
+	objs, err := objectsOf(app)
+	if err != nil {
+		t.Fatalf("objectsOf: %v", err)
+	}
+	if _, err := parse(objs.own); err != nil {
+		t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
+	}
+}
