@@ -172,6 +172,54 @@ func refused(t *testing.T, what string, res *http.Response, body string, session
 	}
 }
 
+func assertClientCancelSilent(t *testing.T, path string, o orchestrator.Orchestrator, started <-chan struct{}) {
+	t.Helper()
+	if logged := runClientCancel(t, console.New(o), path, started); logged != "" {
+		t.Errorf("%s: logged error for cancelled client:\n%s", path, logged)
+	}
+}
+
+func runClientCancel(t *testing.T, h http.Handler, path string, started <-chan struct{}) string {
+	t.Helper()
+	written := recordOutput(t)
+	c, ok := h.(*console.Console)
+	var session *http.Cookie
+	if ok {
+		session = newSession(t, c)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+	if session != nil {
+		req.AddCookie(session)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatalf("%s: handler returned before blocking call started", path)
+	}
+	cancel()
+	<-done
+	return strings.TrimSpace(written())
+}
+
+func TestRunClientCancelDetectsLoggingOnCancel(t *testing.T) {
+	started := make(chan struct{})
+	noisy := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		slog.ErrorContext(r.Context(), "reading the cluster", "err", r.Context().Err())
+	})
+	if got := runClientCancel(t, noisy, "/console/", started); !strings.Contains(got, "reading the cluster") {
+		t.Errorf("runClientCancel missed logged error: %q", got)
+	}
+}
+
 func TestTheStylesheetIsServed(t *testing.T) {
 	res, body := send(t, console.New(cluster), http.MethodGet, "/console/static/style.css", nil, nil)
 	if res.StatusCode != http.StatusOK {
@@ -193,7 +241,7 @@ func TestConsoleWithoutASlashRedirectsToThePage(t *testing.T) {
 }
 
 func TestNothingIsServedOutsideTheRoutes(t *testing.T) {
-	for _, path := range []string{"/", "/style.css", "/console/nothing", "/console/containers", "/console/projects/", "/console/projects/acme/", "/console/style.css", "/console/static/", "/console/static/nothing.css", "/console/static/style.css/x", "/console/templates/projects.html", "/consolex"} {
+	for _, path := range []string{"/", "/style.css", "/console/nothing", "/console/containers", "/console/projects/", "/console/projects/acme/", "/console/projects/acme/prod/", "/console/projects/acme/prod/shop/", "/console/projects/acme/prod/shop/extra", "/console/style.css", "/console/static/", "/console/static/nothing.css", "/console/static/style.css/x", "/console/templates/projects.html", "/consolex"} {
 		if res, _ := send(t, console.New(cluster), http.MethodGet, path, nil, nil); res.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s: status %d, want 404", path, res.StatusCode)
 		}
@@ -202,7 +250,7 @@ func TestNothingIsServedOutsideTheRoutes(t *testing.T) {
 
 func FuzzAnyRequestWithoutASessionGetsOnlyTheLoginPageAndStaticFiles(f *testing.F) {
 	for _, seed := range [][3]string{
-		{"GET", "/console/", ""}, {"GET", "/console", ""}, {"GET", "/console/projects/acme", ""}, {"GET", "/console/projects/missing", ""}, {"GET", "/console/container?id=x", ""}, {"GET", "/console/static/style.css", ""}, {"GET", "/console/static/", ""},
+		{"GET", "/console/", ""}, {"GET", "/console", ""}, {"GET", "/console/projects/acme", ""}, {"GET", "/console/projects/missing", ""}, {"GET", "/console/projects/acme/prod", ""}, {"GET", "/console/projects/acme/prod/shop", ""}, {"GET", "/console/container?id=x", ""}, {"GET", "/console/static/style.css", ""}, {"GET", "/console/static/", ""},
 		{"GET", "/console/static/..", ""}, {"POST", "/console/", ""}, {"GET", "/", ""}, {"HEAD", "/console/", ""}, {"GET", "/console//", ""},
 		{"GET", "/console/%2e%2e/", ""}, {"OPTIONS", "*", ""}, {"GET", "/console/?x=<script>", ""}, {"DELETE", "/console/static/style.css", ""},
 		{"GET", "/console/login", ""}, {"POST", "/console/login", ""}, {"POST", "/console/logout", ""}, {"GET", "/console/logout", ""},
@@ -251,7 +299,9 @@ func TestEveryRouteForbidsFramingAndOtherOrigins(t *testing.T) {
 	session := newSession(t, c)
 	for _, request := range [][2]string{
 		{http.MethodGet, "/console"}, {http.MethodGet, "/console/"}, {http.MethodGet, "/console/projects/acme"}, {http.MethodGet, "/console/projects/missing"},
-		{http.MethodGet, "/console/container?id=acme%2Fprod%2Fshop%2Fweb-1%2Fweb"}, {http.MethodGet, "/console/container?id=missing"},
+		{http.MethodGet, "/console/projects/acme/prod"}, {http.MethodGet, "/console/projects/acme/missing"},
+		{http.MethodGet, "/console/projects/acme/prod/shop"}, {http.MethodGet, "/console/projects/acme/prod/missing"},
+		{http.MethodGet, "/console/container?id=acme%2Fprod%2Fshop%2Fweb-1%2Fweb"}, {http.MethodGet, "/console/container?id=%2Fcoredns-7b98449c4-x2x9v%2Fcoredns"}, {http.MethodGet, "/console/container?id=missing"},
 		{http.MethodGet, "/console/login"}, {http.MethodPost, "/console/login"},
 		{http.MethodPost, "/console/logout"}, {http.MethodGet, "/console/static/style.css"}, {http.MethodGet, "/nothing"},
 	} {
@@ -299,19 +349,27 @@ func FuzzAuthenticatedProjectRoutesNever500OrLeakScript(f *testing.F) {
 		f.Fatal("logging in produced no session cookie")
 	}
 	f.Fuzz(func(t *testing.T, segment string) {
-		target := "/console/projects/" + url.PathEscape(segment)
-		req, err := http.NewRequest(http.MethodGet, "http://console.test"+target, nil)
-		if err != nil {
-			t.Skip()
-		}
-		req.AddCookie(session)
-		rec := httptest.NewRecorder()
-		c.ServeHTTP(rec, req)
-		if rec.Code >= 500 {
-			t.Errorf("GET %q: status %d", target, rec.Code)
-		}
-		if strings.Contains(rec.Body.String(), "<script") {
-			t.Errorf("GET %q: body contains raw script tag:\n%s", target, rec.Body.String())
+		esc := url.PathEscape(segment)
+		for _, target := range []string{
+			"/console/projects/" + esc,
+			"/console/projects/acme/" + esc,
+			"/console/projects/" + esc + "/prod",
+			"/console/projects/acme/prod/" + esc,
+			"/console/container?id=" + url.QueryEscape(segment),
+		} {
+			req, err := http.NewRequest(http.MethodGet, "http://console.test"+target, nil)
+			if err != nil {
+				continue
+			}
+			req.AddCookie(session)
+			rec := httptest.NewRecorder()
+			c.ServeHTTP(rec, req)
+			if rec.Code >= 500 {
+				t.Errorf("GET %q: status %d", target, rec.Code)
+			}
+			if strings.Contains(rec.Body.String(), "<script") {
+				t.Errorf("GET %q: body contains raw script tag:\n%s", target, rec.Body.String())
+			}
 		}
 	})
 }

@@ -104,6 +104,38 @@ func appHref(project, environment, app string) string {
 	return "/console/projects/" + url.PathEscape(project) + "/" + url.PathEscape(environment) + "/" + url.PathEscape(app)
 }
 
+func containerHref(id string) string {
+	return "/console/container?id=" + url.QueryEscape(id)
+}
+
+const shortDigest = 12
+
+func shortImage(image string) string {
+	name, digest, ok := strings.Cut(image, "@")
+	if !ok {
+		return image
+	}
+	algorithm, hex, ok := strings.Cut(digest, ":")
+	if !ok {
+		return image
+	}
+	runes := []rune(hex)
+	if len(runes) <= shortDigest {
+		return image
+	}
+	return name + "@" + algorithm + ":" + string(runes[:shortDigest])
+}
+
+func uniqueShortImages(images []string) []string {
+	var out []string
+	for _, image := range images {
+		if image = shortImage(strings.TrimSpace(image)); image != "" && !slices.Contains(out, image) {
+			out = append(out, image)
+		}
+	}
+	return out
+}
+
 func buildDrawer(envs []model.EnvironmentRef, activeProject, activeEnvironment string) []drawerProject {
 	sorted := make([]model.EnvironmentRef, 0, len(envs))
 	for _, e := range envs {

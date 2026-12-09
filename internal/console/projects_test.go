@@ -25,10 +25,12 @@ func projectsPage(t *testing.T, o orchestrator.Orchestrator) (*http.Response, st
 
 type stubOrchestrator struct {
 	orchestrator.Orchestrator
-	envs    []model.EnvironmentRef
-	envsErr error
-	apps    []model.AppState
-	appsErr error
+	envs       []model.EnvironmentRef
+	envsErr    error
+	apps       []model.AppState
+	appsErr    error
+	running    []model.Running
+	runningErr error
 }
 
 func (s stubOrchestrator) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
@@ -49,6 +51,16 @@ func (s stubOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
 		return s.apps, nil
 	}
 	return s.Orchestrator.Apps(ctx)
+}
+
+func (s stubOrchestrator) Running(ctx context.Context) ([]model.Running, error) {
+	if s.runningErr != nil {
+		return nil, s.runningErr
+	}
+	if s.running != nil || s.Orchestrator == nil {
+		return s.running, nil
+	}
+	return s.Orchestrator.Running(ctx)
 }
 
 func TestProjectsOverviewRendersShellDrawerAndEnvironmentCards(t *testing.T) {
@@ -440,41 +452,36 @@ func TestAClientThatLeavesIsNotLoggedAsAClusterThatCantBeRead(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			written := recordOutput(t)
 			started := make(chan struct{})
-			c := console.New(tc.build(started))
-			session := newSession(t, c)
-			ctx, cancel := context.WithCancel(context.Background())
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil).WithContext(ctx)
-			req.AddCookie(session)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				c.ServeHTTP(httptest.NewRecorder(), req)
-			}()
-			<-started
-			cancel()
-			<-done
-			if strings.Contains(written(), "reading the cluster") {
-				t.Errorf("the log blames the cluster for a client that left:\n%s", written())
-			}
+			assertClientCancelSilent(t, tc.path, tc.build(started), started)
 		})
 	}
 }
 
 type countingReads struct {
 	orchestrator.Orchestrator
-	reads atomic.Int32
+	reads        atomic.Int32
+	envsReads    atomic.Int32
+	appsReads    atomic.Int32
+	runningReads atomic.Int32
 }
 
 func (c *countingReads) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
 	c.reads.Add(1)
+	c.envsReads.Add(1)
 	return c.Orchestrator.Environments(ctx)
 }
 
 func (c *countingReads) Apps(ctx context.Context) ([]model.AppState, error) {
 	c.reads.Add(1)
+	c.appsReads.Add(1)
 	return c.Orchestrator.Apps(ctx)
+}
+
+func (c *countingReads) Running(ctx context.Context) ([]model.Running, error) {
+	c.reads.Add(1)
+	c.runningReads.Add(1)
+	return c.Orchestrator.Running(ctx)
 }
 
 func TestWithoutASessionProjectsRedirectsAndDoesNotReadCluster(t *testing.T) {
@@ -742,7 +749,7 @@ func TestStylesheetContainsPopoverAndCardRules(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status %d, want 200", res.StatusCode)
 	}
-	for _, want := range []string{".navbar-center", ".card", ".menu-title", ".badge-soft", ".divider"} {
+	for _, want := range []string{".navbar-center", ".card", ".menu-title", ".badge-soft", ".divider", ".w-32", ".break-all"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("stylesheet lacks %s — rebuild with go generate ./internal/console", want)
 		}

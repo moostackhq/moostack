@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shop — Console</title>
+<link rel="stylesheet" href="/console/static/style.css">
+</head>
+<body>
+<header class="navbar bg-base-200 border-b border-base-300 px-4">
+<div class="navbar-start"><a href="/console/" class="text-xl font-bold link link-hover">Console</a></div>
+<div class="navbar-center">
+<button type="button" popovertarget="console-nav" class="btn btn-sm btn-neutral rounded-full px-4 gap-2 max-w-44 sm:max-w-xs">
+<span class="truncate">acme / prod</span>
+<span aria-hidden="true" class="text-xs opacity-70">▾</span>
+</button>
+</div>
+<div class="navbar-end">
+<form method="post" action="/console/logout"><button class="btn btn-ghost btn-sm">Log out</button></form>
+</div>
+</header>
+<nav id="console-nav" popover aria-label="Console navigation" class="fixed inset-x-4 top-18 bottom-auto mx-auto w-[calc(100%-2rem)] max-w-md max-h-[75vh] overflow-y-auto rounded-box border border-base-content/15 bg-base-200 p-3 text-base-content shadow-2xl backdrop:bg-black/50">
+<ul class="menu w-full p-0">
+<li class="menu-title">Cluster</li>
+<li><a href="/console/">Projects</a></li>
+<li><a href="/console/nodes">Nodes</a></li>
+<li><a href="/console/system">System</a></li>
+</ul>
+<div class="divider my-1"></div>
+<ul class="menu w-full p-0">
+<li class="menu-title">Projects &amp; environments</li>
+<li><details open><summary>acme</summary><ul>
+<li><a href="/console/projects/acme/prod" aria-current="page">prod</a></li>
+<li><a href="/console/projects/acme/staging">staging</a></li>
+</ul></details></li>
+</ul>
+</nav>
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+<nav class="breadcrumbs text-sm mb-2" aria-label="Breadcrumb">
+<ul>
+<li><a href="/console/">Projects</a></li>
+<li><a href="/console/projects/acme">acme</a></li>
+<li><a href="/console/projects/acme/prod">prod</a></li>
+<li>shop</li>
+</ul>
+</nav>
+<h1 class="text-2xl font-bold mb-4">shop</h1>
+<div tabindex="0" class="overflow-x-auto mb-6">
+<table class="table">
+<tbody>
+<tr><th scope="row" class="w-32">Ready</th><td><span class="badge badge-success badge-soft badge-sm">✓ 3/3</span></td></tr>
+<tr><th scope="row">Hosts</th><td><span class="text-base-content/70">—</span></td></tr>
+<tr><th scope="row">Images</th><td><div class="text-sm text-base-content/80 break-all">registry.moostack.internal:5000/shop/web@sha256:0a1b</div><div class="text-sm text-base-content/80 break-all">registry.moostack.internal:5000/shop/worker@sha256:2c3d</div></td></tr>
+</tbody>
+</table>
+</div>
+<h2 class="text-lg font-bold mb-2">Running containers</h2>
+<div tabindex="0" class="overflow-x-auto">
+<table class="table">
+<thead>
+<tr><th>Container</th><th>Instance</th><th>Image</th><th>Started</th></tr>
+</thead>
+<tbody>
+<tr><td><a class="link font-medium" href="/console/container?id=acme%2Fprod%2Fshop%2Fweb-1%2Fweb">web</a></td><td>web-1</td><td class="break-all">registry.moostack.internal:5000/shop/web@sha256:0a1b</td><td><time datetime="2026-01-02T03:04:05Z">2026-01-02 03:04:05 UTC</time></td></tr>
+<tr><td><a class="link font-medium" href="/console/container?id=acme%2Fprod%2Fshop%2Fweb-2%2Fweb">web</a></td><td>web-2</td><td class="break-all">registry.moostack.internal:5000/shop/web@sha256:0a1b</td><td><time datetime="2026-01-02T03:04:05Z">2026-01-02 03:04:05 UTC</time></td></tr>
+<tr><td><a class="link font-medium" href="/console/container?id=acme%2Fprod%2Fshop%2Fworker-1%2Fworker">worker</a></td><td>worker-1</td><td class="break-all">registry.moostack.internal:5000/shop/worker@sha256:2c3d</td><td><time datetime="2026-01-02T03:04:05Z">2026-01-02 03:04:05 UTC</time></td></tr>
+</tbody>
+</table>
+</div>
+</main>
+</body>
+</html>

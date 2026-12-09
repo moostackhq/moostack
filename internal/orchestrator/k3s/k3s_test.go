@@ -701,6 +701,17 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 		t.Fatal(err)
 	}
 	createEnvironment(t, emptyNS)
+	sysNS := unique("sys")
+	cleared(t, sysNS)
+	createNamespace(t, sysNS)
+	createPod(t, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "shop-web-1", Namespace: prodNS, Labels: map[string]string{appLabel: "shop"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/web:1"}}},
+	}, corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: status([]container{{name: "web", state: running}})})
+	createPod(t, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "dns-1", Namespace: sysNS},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "dns", Image: "example.test/dns:1"}}},
+	}, corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: status([]container{{name: "dns", state: running}})})
 	o := consoleBackend(t)
 	dir, err := os.MkdirTemp("", "console")
 	if err != nil {
@@ -798,6 +809,89 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 	status, body = get("/console/projects/" + proj + "-missing")
 	if status != http.StatusNotFound || !strings.Contains(body, "No such project.") {
 		t.Errorf("GET missing project: status %d:\n%s", status, body)
+	}
+
+	status, body = get("/console/projects/" + proj + "/prod")
+	if status != http.StatusOK {
+		t.Fatalf("GET /console/projects/%s/prod: status %d, want 200:\n%s", proj, status, body)
+	}
+	for _, want := range []string{
+		`<li><a href="/console/projects/` + proj + `/prod" aria-current="page">prod</a></li>`,
+		`<h1 class="text-2xl font-bold mb-4">` + proj + ` / prod</h1>`,
+		`<a class="link font-medium" href="/console/projects/` + proj + `/prod/shop">shop</a>`,
+		`href="https://` + host + `"`,
+		`example.test/web:1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /console/projects/%s/prod lacks %s:\n%s", proj, want, body)
+		}
+	}
+
+	status, body = get("/console/projects/" + proj + "/preview")
+	if status != http.StatusOK || !strings.Contains(body, "No apps in this environment.") {
+		t.Errorf("GET empty environment: status %d:\n%s", status, body)
+	}
+
+	appContainerID := prodNS + "/shop-web-1/web"
+	status, body = get("/console/projects/" + proj + "/prod/shop")
+	if status != http.StatusOK {
+		t.Fatalf("GET /console/projects/%s/prod/shop: status %d, want 200:\n%s", proj, status, body)
+	}
+	for _, want := range []string{
+		`<h1 class="text-2xl font-bold mb-4">shop</h1>`,
+		`href="https://` + host + `"`,
+		`example.test/web:1`,
+		`Running containers`,
+		`href="/console/container?id=` + url.QueryEscape(appContainerID) + `"`,
+		`<td>shop-web-1</td>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /console/projects/%s/prod/shop lacks %s:\n%s", proj, want, body)
+		}
+	}
+
+	status, body = get("/console/container?id=" + url.QueryEscape(appContainerID))
+	if status != http.StatusOK && status != http.StatusBadGateway {
+		t.Fatalf("GET app container: status %d:\n%s", status, body)
+	}
+	for _, want := range []string{
+		`<li><a href="/console/projects/` + proj + `/prod" aria-current="page">prod</a></li>`,
+		`<li><a href="/console/projects/` + proj + `/prod/shop">shop</a></li>`,
+		`<h1 class="text-2xl font-bold mb-4">web</h1>`,
+		`<td class="break-all">shop-web-1</td>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET app container lacks %s:\n%s", want, body)
+		}
+	}
+
+	sysContainerID := sysNS + "/dns-1/dns"
+	status, body = get("/console/container?id=" + url.QueryEscape(sysContainerID))
+	if status != http.StatusOK && status != http.StatusBadGateway {
+		t.Fatalf("GET system container: status %d:\n%s", status, body)
+	}
+	for _, want := range []string{
+		`<li><a href="/console/system" aria-current="page">System</a></li>`,
+		`<li><a href="/console/system">System</a></li>`,
+		`<h1 class="text-2xl font-bold mb-4">dns</h1>`,
+		`<td class="break-all">dns-1</td>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET system container lacks %s:\n%s", want, body)
+		}
+	}
+
+	status, body = get("/console/projects/" + proj + "/missing")
+	if status != http.StatusNotFound || !strings.Contains(body, "No such environment.") {
+		t.Errorf("GET missing environment: status %d:\n%s", status, body)
+	}
+	status, body = get("/console/projects/" + proj + "/prod/missing")
+	if status != http.StatusNotFound || !strings.Contains(body, "No such app.") {
+		t.Errorf("GET missing app: status %d:\n%s", status, body)
+	}
+	status, body = get("/console/container?id=missing")
+	if status != http.StatusNotFound || !strings.Contains(body, "No such running container.") {
+		t.Errorf("GET missing container: status %d:\n%s", status, body)
 	}
 }
 

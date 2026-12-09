@@ -60,6 +60,14 @@
 {{- end -}}
 {{- end}}
 
+{{define "hosts" -}}
+{{- if .}}{{- range $i, $h := .}}{{if $i}}, {{end}}{{if $h.Linkable}}<a class="link link-hover" href="https://{{$h.Host}}" target="_blank" rel="noopener noreferrer">{{$h.Host}}</a>{{else}}<span>{{$h.Host}}</span>{{end}}{{- end}}{{else}}<span class="text-base-content/70">—</span>{{end -}}
+{{- end}}
+
+{{define "images" -}}
+{{- if .}}{{- range .}}<div class="text-sm text-base-content/80 break-all">{{.}}</div>{{- end}}{{else}}<span class="text-base-content/70">—</span>{{end -}}
+{{- end}}
+
 {{define "env-apps" -}}
 {{if not . -}}
 <p class="text-sm text-base-content/70">No apps.</p>
@@ -71,7 +79,7 @@
 </thead>
 <tbody>
 {{- range .}}
-<tr><td><a class="link font-medium" href="{{.Href}}">{{.Name}}</a></td><td>{{template "ready" .}}</td><td>{{- if .Hosts}}{{- range $i, $h := .Hosts}}{{if $i}}, {{end}}{{if $h.Linkable}}<a class="link link-hover" href="https://{{$h.Host}}" target="_blank" rel="noopener noreferrer">{{$h.Host}}</a>{{else}}<span>{{$h.Host}}</span>{{end}}{{- end}}{{else}}<span class="text-base-content/70">—</span>{{end}}</td></tr>
+<tr><td><a class="link font-medium" href="{{.Href}}">{{.Name}}</a></td><td>{{template "ready" .}}</td><td>{{template "hosts" .Hosts}}</td></tr>
 {{- end}}
 </tbody>
 </table>

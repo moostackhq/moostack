@@ -21,6 +21,12 @@ type projectPage struct {
 	Project projectView
 }
 
+type environmentPage struct {
+	shell
+	Project     string
+	Environment environmentView
+}
+
 type projectView struct {
 	Name         string
 	Href         string
@@ -45,6 +51,7 @@ type appView struct {
 	Href        string
 	Ready, Want int
 	Hosts       []hostView
+	Images      []string
 }
 
 func (c *Console) handleProjects(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +100,55 @@ func (c *Console) handleProject(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (c *Console) handleEnvironment(w http.ResponseWriter, r *http.Request) {
+	projects, refs, ok := c.loadProjects(w, r)
+	if !ok {
+		return
+	}
+	projectName := r.PathValue("project")
+	envName := r.PathValue("environment")
+	env, crumbs, ok := findEnvironment(projects, projectName, envName)
+	if !ok {
+		renderProblem(w, http.StatusNotFound, shell{
+			Title:       "Not found",
+			Drawer:      buildDrawer(refs, "", ""),
+			Breadcrumbs: crumbs,
+			Problem:     "No such environment.",
+		})
+		return
+	}
+	render(w, http.StatusOK, "environment.html", environmentPage{
+		shell: shell{
+			Title:             projectName + " / " + envName,
+			Section:           sectionProjects,
+			ActiveProject:     projectName,
+			ActiveEnvironment: envName,
+			Drawer:            buildDrawer(refs, projectName, envName),
+			Breadcrumbs: []breadcrumb{
+				{Label: "Projects", Href: "/console/"},
+				{Label: projectName, Href: projectHref(projectName)},
+				{Label: envName},
+			},
+		},
+		Project:     projectName,
+		Environment: env,
+	})
+}
+
+func findEnvironment(projects []projectView, projectName, envName string) (environmentView, []breadcrumb, bool) {
+	crumbs := []breadcrumb{{Label: "Projects", Href: "/console/"}}
+	pi := slices.IndexFunc(projects, func(p projectView) bool { return p.Name == projectName })
+	if pi < 0 {
+		return environmentView{}, crumbs, false
+	}
+	crumbs = append(crumbs, breadcrumb{Label: projectName, Href: projectHref(projectName)})
+	ei := slices.IndexFunc(projects[pi].Environments, func(e environmentView) bool { return e.Name == envName })
+	if ei < 0 {
+		return environmentView{}, crumbs, false
+	}
+	return projects[pi].Environments[ei], append(crumbs, breadcrumb{Label: envName, Href: environmentHref(projectName, envName)}), true
+}
+
 func (c *Console) loadProjects(w http.ResponseWriter, r *http.Request) ([]projectView, []model.EnvironmentRef, bool) {
 	if !c.hasSession(r) {
 		http.Redirect(w, r, "/console/login", http.StatusSeeOther)
@@ -100,6 +156,10 @@ func (c *Console) loadProjects(w http.ResponseWriter, r *http.Request) ([]projec
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), readTimeout)
 	defer cancel()
+	return c.loadProjectsContext(ctx, w, r)
+}
+
+func (c *Console) loadProjectsContext(ctx context.Context, w http.ResponseWriter, r *http.Request) ([]projectView, []model.EnvironmentRef, bool) {
 	projects, refs, err := c.readProjects(ctx)
 	if r.Context().Err() != nil {
 		return nil, nil, false
@@ -162,11 +222,12 @@ func groupProjects(envs []model.EnvironmentRef, apps []model.AppState) ([]projec
 		views := make([]appView, len(envApps))
 		for i, a := range envApps {
 			views[i] = appView{
-				Name:  a.Name,
-				Href:  appHref(a.Project, a.Environment, a.Name),
-				Ready: a.Ready,
-				Want:  a.Want,
-				Hosts: buildHosts(a.Hosts),
+				Name:   a.Name,
+				Href:   appHref(a.Project, a.Environment, a.Name),
+				Ready:  a.Ready,
+				Want:   a.Want,
+				Hosts:  buildHosts(a.Hosts),
+				Images: uniqueShortImages(a.Images),
 			}
 		}
 		if len(projects) == 0 || projects[len(projects)-1].Name != ref.Project {

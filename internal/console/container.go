@@ -18,9 +18,9 @@ const (
 )
 
 type containerPage struct {
+	shell
 	Container model.Running
 	Logs      string
-	Problem   string
 }
 
 func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
@@ -30,6 +30,21 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), readTimeout)
 	defer cancel()
+
+	envs, err := c.orchestrator.Environments(ctx)
+	if r.Context().Err() != nil {
+		return
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			slog.ErrorContext(ctx, "reading the cluster", "err", err)
+			renderProblem(w, http.StatusBadGateway, shell{Title: "Error", Problem: "The cluster can't be read."})
+			return
+		}
+		slog.ErrorContext(ctx, "reading environments for navigation", "err", err)
+		envs = nil
+	}
+
 	id := r.URL.Query().Get("id")
 	containers, err := c.orchestrator.Running(ctx)
 	if r.Context().Err() != nil {
@@ -37,19 +52,28 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "reading the cluster", "err", err)
-		renderProblem(w, http.StatusBadGateway, shell{Title: "Error", Problem: "The cluster can't be read."})
+		renderProblem(w, http.StatusBadGateway, shell{
+			Title:   "Error",
+			Drawer:  buildDrawer(envs, "", ""),
+			Problem: "The cluster can't be read.",
+		})
 		return
 	}
 	i := slices.IndexFunc(containers, func(running model.Running) bool { return running.ID == id })
 	if i < 0 {
 		renderProblem(w, http.StatusNotFound, shell{
 			Title:       "Not found",
+			Drawer:      buildDrawer(envs, "", ""),
 			Breadcrumbs: []breadcrumb{{Label: "Projects", Href: "/console/"}},
 			Problem:     "No such running container.",
 		})
 		return
 	}
-	page := containerPage{Container: containers[i]}
+	running := containers[i]
+	page := containerPage{
+		shell:     containerShell(envs, running),
+		Container: running,
+	}
 	logs := &capped{left: logBytes}
 	err = c.orchestrator.ContainerLogs(ctx, id, orchestrator.LogOptions{Tail: logLines}, logs)
 	if r.Context().Err() != nil {
@@ -59,7 +83,8 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, orchestrator.ErrNoContainer):
 		renderProblem(w, http.StatusNotFound, shell{
 			Title:       "Not found",
-			Breadcrumbs: []breadcrumb{{Label: "Projects", Href: "/console/"}},
+			Drawer:      buildDrawer(envs, "", ""),
+			Breadcrumbs: page.Breadcrumbs[:len(page.Breadcrumbs)-1],
 			Problem:     "No such running container.",
 		})
 		return
@@ -71,6 +96,34 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 	}
 	page.Logs = logs.buf.String()
 	render(w, http.StatusOK, "container.html", page)
+}
+
+func containerShell(envs []model.EnvironmentRef, running model.Running) shell {
+	if running.Project != "" && running.Environment != "" && running.App != "" {
+		return shell{
+			Title:             running.Container,
+			Section:           sectionProjects,
+			ActiveProject:     running.Project,
+			ActiveEnvironment: running.Environment,
+			Drawer:            buildDrawer(envs, running.Project, running.Environment),
+			Breadcrumbs: []breadcrumb{
+				{Label: "Projects", Href: "/console/"},
+				{Label: running.Project, Href: projectHref(running.Project)},
+				{Label: running.Environment, Href: environmentHref(running.Project, running.Environment)},
+				{Label: running.App, Href: appHref(running.Project, running.Environment, running.App)},
+				{Label: running.Container},
+			},
+		}
+	}
+	return shell{
+		Title:   running.Container,
+		Section: sectionSystem,
+		Drawer:  buildDrawer(envs, "", ""),
+		Breadcrumbs: []breadcrumb{
+			{Label: "System", Href: "/console/system"},
+			{Label: running.Container},
+		},
+	}
 }
 
 type capped struct {

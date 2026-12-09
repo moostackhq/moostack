@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+{{template "head" .Title}}
+<body>
+{{template "shell-top" .}}
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+{{template "breadcrumbs" .Breadcrumbs}}
+<h1 class="text-2xl font-bold mb-4">{{.Project}} / {{.Environment.Name}}</h1>
+{{- if not .Environment.Apps}}
+<p class="text-base-content/70">No apps in this environment.</p>
+{{- else}}
+<div tabindex="0" class="overflow-x-auto">
+<table class="table">
+<thead>
+<tr><th>App</th><th>Ready</th><th>Hosts</th><th>Images</th></tr>
+</thead>
+<tbody>
+{{- range .Environment.Apps}}
+<tr><td><a class="link font-medium" href="{{.Href}}">{{.Name}}</a></td><td>{{template "ready" .}}</td><td>{{template "hosts" .Hosts}}</td><td>{{template "images" .Images}}</td></tr>
+{{- end}}
+</tbody>
+</table>
+</div>
+{{- end}}
+</main>
+</body>
+</html>

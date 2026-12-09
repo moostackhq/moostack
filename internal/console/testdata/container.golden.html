@@ -3,32 +3,48 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Console</title>
+<title>coredns — Console</title>
 <link rel="stylesheet" href="/console/static/style.css">
 </head>
 <body>
-<header class="navbar bg-base-200 px-4">
-<h1 class="flex-1 text-xl font-bold">Console</h1>
-<form method="post" action="/console/logout">
-<button class="btn btn-ghost">Log out</button>
-</form>
+<header class="navbar bg-base-200 border-b border-base-300 px-4">
+<div class="navbar-start"><a href="/console/" class="text-xl font-bold link link-hover">Console</a></div>
+<div class="navbar-center">
+<button type="button" popovertarget="console-nav" class="btn btn-sm btn-neutral rounded-full px-4 gap-2 max-w-44 sm:max-w-xs">
+<span class="truncate">System</span>
+<span aria-hidden="true" class="text-xs opacity-70">▾</span>
+</button>
+</div>
+<div class="navbar-end">
+<form method="post" action="/console/logout"><button class="btn btn-ghost btn-sm">Log out</button></form>
+</div>
 </header>
-<main class="mx-auto max-w-5xl p-4">
-<nav class="breadcrumbs text-sm" aria-label="Breadcrumb">
+<nav id="console-nav" popover aria-label="Console navigation" class="fixed inset-x-4 top-18 bottom-auto mx-auto w-[calc(100%-2rem)] max-w-md max-h-[75vh] overflow-y-auto rounded-box border border-base-content/15 bg-base-200 p-3 text-base-content shadow-2xl backdrop:bg-black/50">
+<ul class="menu w-full p-0">
+<li class="menu-title">Cluster</li>
+<li><a href="/console/">Projects</a></li>
+<li><a href="/console/nodes">Nodes</a></li>
+<li><a href="/console/system" aria-current="page">System</a></li>
+</ul>
+</nav>
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+<nav class="breadcrumbs text-sm mb-2" aria-label="Breadcrumb">
 <ul>
-<li><a href="/console/">Containers</a></li>
+<li><a href="/console/system">System</a></li>
 <li>coredns</li>
 </ul>
 </nav>
-<h2 class="text-lg font-bold">coredns</h2>
+<h1 class="text-2xl font-bold mb-4">coredns</h1>
+<div tabindex="0" class="overflow-x-auto">
 <table class="table">
 <tbody>
-<tr><th scope="row">Instance</th><td>coredns-7b98449c4-x2x9v</td></tr>
-<tr><th scope="row">Image</th><td>rancher/mirrored-coredns-coredns:1.12.0</td></tr>
+<tr><th scope="row" class="w-32">Instance</th><td class="break-all">coredns-7b98449c4-x2x9v</td></tr>
+<tr><th scope="row">Image</th><td class="break-all">rancher/mirrored-coredns-coredns:1.12.0</td></tr>
 <tr><th scope="row">Started</th><td><time datetime="2026-01-01T08:30:00Z">2026-01-01 08:30:00 UTC</time></td></tr>
 </tbody>
 </table>
-<h3 class="mt-6 font-bold">Logs</h3>
+</div>
+<h2 class="mt-6 text-lg font-bold">Logs</h2>
 <pre tabindex="0" class="bg-base-200 rounded-box mt-2 overflow-x-auto p-4 text-sm">.:53
 [INFO] plugin/reload: Running configuration
 CoreDNS-1.12.0

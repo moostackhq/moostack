@@ -33,6 +33,8 @@ func New(o orchestrator.Orchestrator) *Console {
 	c.mux.Handle("GET /console", http.RedirectHandler("/console/", http.StatusPermanentRedirect))
 	c.mux.HandleFunc("GET /console/{$}", c.handleProjects)
 	c.mux.HandleFunc("GET /console/projects/{project}", c.handleProject)
+	c.mux.HandleFunc("GET /console/projects/{project}/{environment}", c.handleEnvironment)
+	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}", c.handleApp)
 	c.mux.HandleFunc("GET /console/container", c.handleContainer)
 	c.mux.HandleFunc("GET /console/login", c.handleLoginPage)
 	c.mux.HandleFunc("POST /console/login", c.handleLogin)
