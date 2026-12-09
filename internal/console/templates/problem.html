@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+{{template "head" .Title}}
+<body>
+{{template "shell-top" .}}
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+{{- if .Breadcrumbs}}
+{{template "breadcrumbs" .Breadcrumbs}}
+{{- end}}
+<h1 class="text-2xl font-bold mb-4">{{.Title}}</h1>
+<p role="alert" class="alert alert-error">{{.Problem}}</p>
+</main>
+</body>
+</html>

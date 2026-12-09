@@ -40,7 +40,7 @@ func TestATokenLogsIn(t *testing.T) {
 	if len(session.Value) < 43 {
 		t.Errorf("the session ID has %d characters, want 256 random bits", len(session.Value))
 	}
-	if res, body := send(t, c, http.MethodGet, "/console/", session, nil); res.StatusCode != http.StatusOK || !strings.Contains(body, "coredns") {
+	if res, body := send(t, c, http.MethodGet, "/console/", session, nil); res.StatusCode != http.StatusOK || !strings.Contains(body, "acme") {
 		t.Errorf("the page with the session: status %d:\n%s", res.StatusCode, body)
 	}
 }

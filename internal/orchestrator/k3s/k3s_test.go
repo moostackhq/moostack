@@ -185,6 +185,56 @@ func backend(t *testing.T) *k3s.Backend {
 	return b
 }
 
+func consoleBackend(t *testing.T) *k3s.Backend {
+	t.Helper()
+	ctx := context.Background()
+	name := unique("console-sa")
+	manifest := k3s.ConsoleObjects("example.test/console:1", []netip.Addr{netip.MustParseAddr("10.0.0.2")})
+	parsed := consoleClusterRoleRules(t, manifest)
+	rules := make([]rbacv1.PolicyRule, len(parsed))
+	for i, r := range parsed {
+		rules[i] = rbacv1.PolicyRule{
+			APIGroups:       r.APIGroups,
+			Resources:       r.Resources,
+			Verbs:           r.Verbs,
+			ResourceNames:   r.ResourceNames,
+			NonResourceURLs: r.NonResource,
+		}
+	}
+	if _, err := admin.CoreV1().ServiceAccounts("kube-system").Create(ctx, &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "kube-system"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.CoreV1().ServiceAccounts("kube-system").Delete(context.Background(), name, metav1.DeleteOptions{}) })
+	if _, err := admin.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Rules:      rules,
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.RbacV1().ClusterRoles().Delete(context.Background(), name, metav1.DeleteOptions{}) })
+	if _, err := admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: name},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: name, Namespace: "kube-system"}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { admin.RbacV1().ClusterRoleBindings().Delete(context.Background(), name, metav1.DeleteOptions{}) })
+	token, err := admin.CoreV1().ServiceAccounts("kube-system").CreateToken(ctx, name, &authenticationv1.TokenRequest{}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := rest.CopyConfig(reader)
+	config.BearerToken = token.Status.Token
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
 type container struct {
 	name, image string
 	state       state
@@ -624,10 +674,34 @@ func TestAnAccountWithoutTheRightToListPodsIsAnError(t *testing.T) {
 
 func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 	t.Parallel()
-	app := unique("page")
-	pod(t, app, app+"-web-1", app, container{name: "web", image: "example.test/web:1", state: running})
-	pod(t, app+"-system", app+"-dns-1", "", container{name: "dns", image: "example.test/dns:1", state: running})
-	o := backend(t)
+	proj := unique("page")
+	prodNS := proj + "-prod"
+	emptyNS := proj + "-preview"
+	cleared(t, prodNS)
+	cleared(t, emptyNS)
+	createApp(t, prodNS, "shop")
+	if _, err := admin.AppsV1().Deployments(prodNS).Create(context.Background(), &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: map[string]string{appLabel: "shop"}},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "shop-web"}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "shop-web"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/web:1"}}},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	host := proj + ".example.test"
+	if _, err := admin.NetworkingV1().Ingresses(prodNS).Create(context.Background(), &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: map[string]string{appLabel: "shop"}},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: host}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	createEnvironment(t, emptyNS)
+	o := consoleBackend(t)
 	dir, err := os.MkdirTemp("", "console")
 	if err != nil {
 		t.Fatal(err)
@@ -664,30 +738,66 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 	if len(login.Cookies()) != 1 {
 		t.Fatalf("logging in: status %d, no session", login.StatusCode)
 	}
-	req, err := http.NewRequest(http.MethodGet, base+"/console/", nil)
-	if err != nil {
-		t.Fatal(err)
+	get := func(path string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(login.Cookies()[0])
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.StatusCode, string(body)
 	}
-	req.AddCookie(login.Cookies()[0])
-	res, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status %d, want 200:\n%s", res.StatusCode, body)
+
+	status, body := get("/console/")
+	if status != http.StatusOK {
+		t.Fatalf("GET /console/: status %d, want 200:\n%s", status, body)
 	}
 	for _, want := range []string{
-		">" + refOf(app).String() + "</th>", ">web</a></td><td>" + app + "-web-1</td><td>example.test/web:1</td></tr>",
-		">System</th>", ">dns</a></td><td>" + app + "-dns-1</td><td>example.test/dns:1</td></tr>",
+		`<li><details><summary>` + proj + `</summary><ul>`,
+		`<li><a href="/console/projects/` + proj + `/preview">preview</a></li>`,
+		`<li><a href="/console/projects/` + proj + `/prod">prod</a></li>`,
+		`<a class="link link-hover" href="/console/projects/` + proj + `">` + proj + `</a>`,
+		`<a class="link font-medium" href="/console/projects/` + proj + `/prod/shop">shop</a>`,
+		`href="https://` + host + `"`,
+		`<span class="badge badge-ghost badge-sm">1 app</span>`,
+		`<span class="badge badge-ghost badge-sm">0 apps</span>`,
+		`No apps.`,
 	} {
-		if !strings.Contains(string(body), want) {
-			t.Errorf("the page lacks %s:\n%s", want, body)
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /console/ lacks %s:\n%s", want, body)
 		}
+	}
+
+	status, body = get("/console/projects/" + proj)
+	if status != http.StatusOK {
+		t.Fatalf("GET /console/projects/%s: status %d, want 200:\n%s", proj, status, body)
+	}
+	for _, want := range []string{
+		`<details open><summary>` + proj + `</summary>`,
+		`<h1 class="text-2xl font-bold mb-6">` + proj + `</h1>`,
+		`<a class="link font-medium" href="/console/projects/` + proj + `/prod/shop">shop</a>`,
+		`href="https://` + host + `"`,
+		`<span class="badge badge-ghost badge-sm">1 app</span>`,
+		`<span class="badge badge-ghost badge-sm">0 apps</span>`,
+		`No apps.`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /console/projects/%s lacks %s:\n%s", proj, want, body)
+		}
+	}
+
+	status, body = get("/console/projects/" + proj + "-missing")
+	if status != http.StatusNotFound || !strings.Contains(body, "No such project.") {
+		t.Errorf("GET missing project: status %d:\n%s", status, body)
 	}
 }
 

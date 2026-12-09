@@ -146,6 +146,14 @@ func TestAContainerThatDoesntRunIsNotFound(t *testing.T) {
 		if res.StatusCode != http.StatusNotFound || !strings.Contains(body, "No such running container.") {
 			t.Errorf("%s: status %d, want the 404 page:\n%s", name, res.StatusCode, body)
 		}
+		if got := res.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s: Cache-Control %q, want no-store", name, got)
+		}
+		for _, want := range []string{`<title>Not found — Console</title>`, `<h1 class="text-2xl font-bold mb-4">Not found</h1>`, `<nav id="console-nav" popover`, `<li><a href="/console/">Projects</a></li>`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: 404 page lacks %s:\n%s", name, want, body)
+			}
+		}
 		if strings.Contains(body, "<table") {
 			t.Errorf("%s: the page shows a container:\n%s", name, body)
 		}
@@ -173,6 +181,14 @@ func TestTheContainerPageOfAClusterThatCantBeReadIsAnErrorPage(t *testing.T) {
 	res, body := containerPage(t, f, "sys/dns-1/dns")
 	if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The cluster can&#39;t be read.") || strings.Contains(body, "10.43.0.1") {
 		t.Errorf("status %d, want the 502 page without the error's detail:\n%s", res.StatusCode, body)
+	}
+	if got := res.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control %q, want no-store", got)
+	}
+	for _, want := range []string{`<title>Error — Console</title>`, `<h1 class="text-2xl font-bold mb-4">Error</h1>`, `<nav id="console-nav" popover`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("502 page lacks %s:\n%s", want, body)
+		}
 	}
 }
 

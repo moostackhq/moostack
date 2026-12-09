@@ -101,17 +101,23 @@ func TestATokenFromTheSocketLogsABrowserInOverHTTPS(t *testing.T) {
 		t.Errorf("without a session /console/ ends at %s, want the login page", at)
 	}
 	token := requestToken(t, socket)
-	if at, body := visit(browser.PostForm(https.URL+"/console/login", url.Values{"token": {token}})); at != "/console/" || !strings.Contains(body, ">coredns</a></td>") {
-		t.Errorf("the login ends at %s, want the containers page:\n%s", at, body)
+	if at, body := visit(browser.PostForm(https.URL+"/console/login", url.Values{"token": {token}})); at != "/console/" || !strings.Contains(body, ">shop</a></td>") {
+		t.Errorf("the login ends at %s, want the projects page:\n%s", at, body)
 	}
 	if at, _ := visit(browser.Get(https.URL + "/console/")); at != "/console/" {
 		t.Errorf("with the session /console/ ends at %s", at)
+	}
+	if at, body := visit(browser.Get(https.URL + "/console/projects/acme")); at != "/console/projects/acme" || !strings.Contains(body, `<details open><summary>acme</summary>`) {
+		t.Errorf("with the session /console/projects/acme ends at %s:\n%s", at, body)
 	}
 	if at, _ := visit(browser.PostForm(https.URL+"/console/logout", nil)); at != "/console/login" {
 		t.Errorf("logout ends at %s, want the login page", at)
 	}
 	if at, _ := visit(browser.Get(https.URL + "/console/")); at != "/console/login" {
 		t.Errorf("after logout /console/ ends at %s, want the login page", at)
+	}
+	if at, _ := visit(browser.Get(https.URL + "/console/projects/acme")); at != "/console/login" {
+		t.Errorf("after logout /console/projects/acme ends at %s, want the login page", at)
 	}
 	if at, body := visit(browser.PostForm(https.URL+"/console/login", url.Values{"token": {token}})); at != "/console/login" || !strings.Contains(body, "The token wasn&#39;t accepted.") {
 		t.Errorf("the used token ends at %s:\n%s", at, body)

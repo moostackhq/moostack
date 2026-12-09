@@ -3,6 +3,7 @@ package console_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -192,7 +193,7 @@ func TestConsoleWithoutASlashRedirectsToThePage(t *testing.T) {
 }
 
 func TestNothingIsServedOutsideTheRoutes(t *testing.T) {
-	for _, path := range []string{"/", "/style.css", "/console/nothing", "/console/style.css", "/console/static/", "/console/static/nothing.css", "/console/static/style.css/x", "/console/templates/containers.html", "/consolex"} {
+	for _, path := range []string{"/", "/style.css", "/console/nothing", "/console/containers", "/console/projects/", "/console/projects/acme/", "/console/style.css", "/console/static/", "/console/static/nothing.css", "/console/static/style.css/x", "/console/templates/projects.html", "/consolex"} {
 		if res, _ := send(t, console.New(cluster), http.MethodGet, path, nil, nil); res.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s: status %d, want 404", path, res.StatusCode)
 		}
@@ -201,7 +202,7 @@ func TestNothingIsServedOutsideTheRoutes(t *testing.T) {
 
 func FuzzAnyRequestWithoutASessionGetsOnlyTheLoginPageAndStaticFiles(f *testing.F) {
 	for _, seed := range [][3]string{
-		{"GET", "/console/", ""}, {"GET", "/console", ""}, {"GET", "/console/static/style.css", ""}, {"GET", "/console/static/", ""},
+		{"GET", "/console/", ""}, {"GET", "/console", ""}, {"GET", "/console/projects/acme", ""}, {"GET", "/console/projects/missing", ""}, {"GET", "/console/container?id=x", ""}, {"GET", "/console/static/style.css", ""}, {"GET", "/console/static/", ""},
 		{"GET", "/console/static/..", ""}, {"POST", "/console/", ""}, {"GET", "/", ""}, {"HEAD", "/console/", ""}, {"GET", "/console//", ""},
 		{"GET", "/console/%2e%2e/", ""}, {"OPTIONS", "*", ""}, {"GET", "/console/?x=<script>", ""}, {"DELETE", "/console/static/style.css", ""},
 		{"GET", "/console/login", ""}, {"POST", "/console/login", ""}, {"POST", "/console/logout", ""}, {"GET", "/console/logout", ""},
@@ -249,7 +250,9 @@ func TestEveryRouteForbidsFramingAndOtherOrigins(t *testing.T) {
 	c := console.New(cluster)
 	session := newSession(t, c)
 	for _, request := range [][2]string{
-		{http.MethodGet, "/console"}, {http.MethodGet, "/console/"}, {http.MethodGet, "/console/login"}, {http.MethodPost, "/console/login"},
+		{http.MethodGet, "/console"}, {http.MethodGet, "/console/"}, {http.MethodGet, "/console/projects/acme"}, {http.MethodGet, "/console/projects/missing"},
+		{http.MethodGet, "/console/container?id=acme%2Fprod%2Fshop%2Fweb-1%2Fweb"}, {http.MethodGet, "/console/container?id=missing"},
+		{http.MethodGet, "/console/login"}, {http.MethodPost, "/console/login"},
 		{http.MethodPost, "/console/logout"}, {http.MethodGet, "/console/static/style.css"}, {http.MethodGet, "/nothing"},
 	} {
 		for _, cookie := range []*http.Cookie{nil, session} {
@@ -262,6 +265,55 @@ func TestEveryRouteForbidsFramingAndOtherOrigins(t *testing.T) {
 			}
 		}
 	}
+	failing := console.New(stubOrchestrator{envsErr: errors.New("down")})
+	res, _ := send(t, failing, http.MethodGet, "/console/", newSession(t, failing), nil)
+	if res.StatusCode != http.StatusBadGateway {
+		t.Errorf("failing /console/: status %d, want 502", res.StatusCode)
+	}
+	if got := res.Header.Get("Content-Security-Policy"); got != "default-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'" {
+		t.Errorf("502 /console/: Content-Security-Policy %q", got)
+	}
+	if got := res.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("502 /console/: X-Content-Type-Options %q", got)
+	}
+}
+
+func FuzzAuthenticatedProjectRoutesNever500OrLeakScript(f *testing.F) {
+	for _, seed := range []string{"acme", "missing", "..", ".", "%2e%2e", "<script>alert(1)</script>", "a/b", "a?x=1#y", ""} {
+		f.Add(seed)
+	}
+	c := console.New(cluster)
+	form := url.Values{"token": {c.IssueToken()}}.Encode()
+	loginReq := httptest.NewRequest(http.MethodPost, "/console/login", strings.NewReader(form))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginRec := httptest.NewRecorder()
+	c.ServeHTTP(loginRec, loginReq)
+	var session *http.Cookie
+	for _, cookie := range loginRec.Result().Cookies() {
+		if cookie.Value != "" {
+			session = cookie
+			break
+		}
+	}
+	if session == nil {
+		f.Fatal("logging in produced no session cookie")
+	}
+	f.Fuzz(func(t *testing.T, segment string) {
+		target := "/console/projects/" + url.PathEscape(segment)
+		req, err := http.NewRequest(http.MethodGet, "http://console.test"+target, nil)
+		if err != nil {
+			t.Skip()
+		}
+		req.AddCookie(session)
+		rec := httptest.NewRecorder()
+		c.ServeHTTP(rec, req)
+		if rec.Code >= 500 {
+			t.Errorf("GET %q: status %d", target, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "<script") {
+			t.Errorf("GET %q: body contains raw script tag:\n%s", target, rec.Body.String())
+		}
+	})
 }
 
 func TestALoginOrLogoutSentFromAnotherSiteIsRefused(t *testing.T) {

@@ -37,12 +37,16 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "reading the cluster", "err", err)
-		render(w, http.StatusBadGateway, "containers.html", containersPage{Problem: "The cluster can't be read."})
+		renderProblem(w, http.StatusBadGateway, shell{Title: "Error", Problem: "The cluster can't be read."})
 		return
 	}
 	i := slices.IndexFunc(containers, func(running model.Running) bool { return running.ID == id })
 	if i < 0 {
-		render(w, http.StatusNotFound, "containers.html", containersPage{Problem: "No such running container."})
+		renderProblem(w, http.StatusNotFound, shell{
+			Title:       "Not found",
+			Breadcrumbs: []breadcrumb{{Label: "Projects", Href: "/console/"}},
+			Problem:     "No such running container.",
+		})
 		return
 	}
 	page := containerPage{Container: containers[i]}
@@ -53,7 +57,11 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case errors.Is(err, orchestrator.ErrNoContainer):
-		render(w, http.StatusNotFound, "containers.html", containersPage{Problem: "No such running container."})
+		renderProblem(w, http.StatusNotFound, shell{
+			Title:       "Not found",
+			Breadcrumbs: []breadcrumb{{Label: "Projects", Href: "/console/"}},
+			Problem:     "No such running container.",
+		})
 		return
 	case err != nil && !errors.Is(err, errCapped):
 		slog.ErrorContext(ctx, "reading a container's logs", "container", id, "err", err)

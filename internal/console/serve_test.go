@@ -95,10 +95,10 @@ type gated struct {
 	release chan struct{}
 }
 
-func (g gated) Running(ctx context.Context) ([]model.Running, error) {
+func (g gated) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
 	select {
 	case <-g.release:
-		return g.Orchestrator.Running(ctx)
+		return g.Orchestrator.Environments(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -133,7 +133,7 @@ func TestAStopLetsARequestInFlightEnd(t *testing.T) {
 			t.Fatalf("the request in flight got no answer: %v", err)
 		}
 		body, _ := io.ReadAll(res.Body)
-		if res.StatusCode != http.StatusOK || !strings.Contains(string(body), "coredns") {
+		if res.StatusCode != http.StatusOK || !strings.Contains(string(body), "acme") {
 			t.Errorf("the request in flight: status %d:\n%s", res.StatusCode, body)
 		}
 		if err := <-done; err != nil {

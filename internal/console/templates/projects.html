@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+{{template "head" .Title}}
+<body>
+{{template "shell-top" .}}
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+{{- if not .Projects}}
+<h1 class="text-2xl font-bold mb-4">Projects</h1>
+<p class="text-base-content/70">No projects.</p>
+{{- else}}
+<h1 class="text-2xl font-bold mb-6">Projects</h1>
+{{- range .Projects}}
+<section class="mb-8">
+<h2 class="text-lg font-bold mb-3"><a class="link link-hover" href="{{.Href}}">{{.Name}}</a></h2>
+<div class="grid grid-cols-1 gap-4">
+{{- range .Environments}}
+<div class="card bg-base-200 border border-base-300">
+<div class="card-body p-4">
+<div class="flex items-center justify-between mb-2">
+<h3 class="card-title text-base"><a class="link link-hover" href="{{.Href}}">{{.Name}}</a></h3>
+<span class="badge badge-ghost badge-sm">{{.AppCount}}</span>
+</div>
+{{template "env-apps" .Apps}}
+</div>
+</div>
+{{- end}}
+</div>
+</section>
+{{- end}}
+{{- end}}
+</main>
+</body>
+</html>

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+{{template "head" .Title}}
+<body>
+{{template "shell-top" .}}
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+{{template "breadcrumbs" .Breadcrumbs}}
+<h1 class="text-2xl font-bold mb-6">{{.Project.Name}}</h1>
+<div class="grid grid-cols-1 gap-4">
+{{- range .Project.Environments}}
+<div class="card bg-base-200 border border-base-300">
+<div class="card-body p-4">
+<div class="flex items-center justify-between mb-2">
+<h2 class="card-title text-base"><a class="link link-hover" href="{{.Href}}">{{.Name}}</a></h2>
+<span class="badge badge-ghost badge-sm">{{.AppCount}}</span>
+</div>
+{{template "env-apps" .Apps}}
+</div>
+</div>
+{{- end}}
+</div>
+</main>
+</body>
+</html>

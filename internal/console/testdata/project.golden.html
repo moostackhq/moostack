@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>acme — Console</title>
+<link rel="stylesheet" href="/console/static/style.css">
+</head>
+<body>
+<header class="navbar bg-base-200 border-b border-base-300 px-4">
+<div class="navbar-start"><a href="/console/" class="text-xl font-bold link link-hover">Console</a></div>
+<div class="navbar-center">
+<button type="button" popovertarget="console-nav" class="btn btn-sm btn-neutral rounded-full px-4 gap-2 max-w-44 sm:max-w-xs">
+<span class="truncate">acme</span>
+<span aria-hidden="true" class="text-xs opacity-70">▾</span>
+</button>
+</div>
+<div class="navbar-end">
+<form method="post" action="/console/logout"><button class="btn btn-ghost btn-sm">Log out</button></form>
+</div>
+</header>
+<nav id="console-nav" popover aria-label="Console navigation" class="fixed inset-x-4 top-18 bottom-auto mx-auto w-[calc(100%-2rem)] max-w-md max-h-[75vh] overflow-y-auto rounded-box border border-base-content/15 bg-base-200 p-3 text-base-content shadow-2xl backdrop:bg-black/50">
+<ul class="menu w-full p-0">
+<li class="menu-title">Cluster</li>
+<li><a href="/console/">Projects</a></li>
+<li><a href="/console/nodes">Nodes</a></li>
+<li><a href="/console/system">System</a></li>
+</ul>
+<div class="divider my-1"></div>
+<ul class="menu w-full p-0">
+<li class="menu-title">Projects &amp; environments</li>
+<li><details open><summary>acme</summary><ul>
+<li><a href="/console/projects/acme/prod">prod</a></li>
+<li><a href="/console/projects/acme/staging">staging</a></li>
+</ul></details></li>
+</ul>
+</nav>
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+<nav class="breadcrumbs text-sm mb-2" aria-label="Breadcrumb">
+<ul>
+<li><a href="/console/">Projects</a></li>
+<li>acme</li>
+</ul>
+</nav>
+<h1 class="text-2xl font-bold mb-6">acme</h1>
+<div class="grid grid-cols-1 gap-4">
+<div class="card bg-base-200 border border-base-300">
+<div class="card-body p-4">
+<div class="flex items-center justify-between mb-2">
+<h2 class="card-title text-base"><a class="link link-hover" href="/console/projects/acme/prod">prod</a></h2>
+<span class="badge badge-ghost badge-sm">2 apps</span>
+</div>
+<div class="overflow-x-auto">
+<table class="table table-sm">
+<thead>
+<tr><th>App</th><th>Ready</th><th>Hosts</th></tr>
+</thead>
+<tbody>
+<tr><td><a class="link font-medium" href="/console/projects/acme/prod/blog">blog</a></td><td><span class="badge badge-success badge-soft badge-sm">✓ 1/1</span></td><td><span class="text-base-content/70">—</span></td></tr>
+<tr><td><a class="link font-medium" href="/console/projects/acme/prod/shop">shop</a></td><td><span class="badge badge-success badge-soft badge-sm">✓ 3/3</span></td><td><span class="text-base-content/70">—</span></td></tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+<div class="card bg-base-200 border border-base-300">
+<div class="card-body p-4">
+<div class="flex items-center justify-between mb-2">
+<h2 class="card-title text-base"><a class="link link-hover" href="/console/projects/acme/staging">staging</a></h2>
+<span class="badge badge-ghost badge-sm">1 app</span>
+</div>
+<div class="overflow-x-auto">
+<table class="table table-sm">
+<thead>
+<tr><th>App</th><th>Ready</th><th>Hosts</th></tr>
+</thead>
+<tbody>
+<tr><td><a class="link font-medium" href="/console/projects/acme/staging/shop">shop</a></td><td><span class="badge badge-success badge-soft badge-sm">✓ 1/1</span></td><td><span class="text-base-content/70">—</span></td></tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+</div>
+</main>
+</body>
+</html>

@@ -1,0 +1,80 @@
+{{define "shell-top" -}}
+<header class="navbar bg-base-200 border-b border-base-300 px-4">
+<div class="navbar-start"><a href="/console/" class="text-xl font-bold link link-hover">Console</a></div>
+<div class="navbar-center">
+<button type="button" popovertarget="console-nav" class="btn btn-sm btn-neutral rounded-full px-4 gap-2 max-w-44 sm:max-w-xs">
+<span class="truncate">{{.MenuLabel}}</span>
+<span aria-hidden="true" class="text-xs opacity-70">▾</span>
+</button>
+</div>
+<div class="navbar-end">
+<form method="post" action="/console/logout"><button class="btn btn-ghost btn-sm">Log out</button></form>
+</div>
+</header>
+<nav id="console-nav" popover aria-label="Console navigation" class="fixed inset-x-4 top-18 bottom-auto mx-auto w-[calc(100%-2rem)] max-w-md max-h-[75vh] overflow-y-auto rounded-box border border-base-content/15 bg-base-200 p-3 text-base-content shadow-2xl backdrop:bg-black/50">
+<ul class="menu w-full p-0">
+<li class="menu-title">Cluster</li>
+<li><a href="/console/"{{if .ProjectsActive}} aria-current="page"{{end}}>Projects</a></li>
+<li><a href="/console/nodes"{{if .NodesActive}} aria-current="page"{{end}}>Nodes</a></li>
+<li><a href="/console/system"{{if .SystemActive}} aria-current="page"{{end}}>System</a></li>
+</ul>
+{{- if .Drawer}}
+<div class="divider my-1"></div>
+<ul class="menu w-full p-0">
+<li class="menu-title">Projects &amp; environments</li>
+{{- range .Drawer}}
+<li><details{{if .Open}} open{{end}}><summary>{{.Name}}</summary><ul>
+{{- range .Environments}}
+<li><a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Name}}</a></li>
+{{- end}}
+</ul></details></li>
+{{- end}}
+</ul>
+{{- end}}
+</nav>
+{{- end}}
+
+{{define "breadcrumbs" -}}
+{{if . -}}
+<nav class="breadcrumbs text-sm mb-2" aria-label="Breadcrumb">
+<ul>
+{{- range .}}
+{{- if .Href}}
+<li><a href="{{.Href}}">{{.Label}}</a></li>
+{{- else}}
+<li>{{.Label}}</li>
+{{- end}}
+{{- end}}
+</ul>
+</nav>
+{{- end}}
+{{- end}}
+
+{{define "ready" -}}
+{{- if eq .Want 0 -}}
+<span class="badge badge-ghost badge-sm">- {{.Ready}}/{{.Want}}</span>
+{{- else if lt .Ready .Want -}}
+<span class="badge badge-error badge-soft badge-sm">✗ {{.Ready}}/{{.Want}}</span>
+{{- else -}}
+<span class="badge badge-success badge-soft badge-sm">✓ {{.Ready}}/{{.Want}}</span>
+{{- end -}}
+{{- end}}
+
+{{define "env-apps" -}}
+{{if not . -}}
+<p class="text-sm text-base-content/70">No apps.</p>
+{{- else -}}
+<div class="overflow-x-auto">
+<table class="table table-sm">
+<thead>
+<tr><th>App</th><th>Ready</th><th>Hosts</th></tr>
+</thead>
+<tbody>
+{{- range .}}
+<tr><td><a class="link font-medium" href="{{.Href}}">{{.Name}}</a></td><td>{{template "ready" .}}</td><td>{{- if .Hosts}}{{- range $i, $h := .Hosts}}{{if $i}}, {{end}}{{if $h.Linkable}}<a class="link link-hover" href="https://{{$h.Host}}" target="_blank" rel="noopener noreferrer">{{$h.Host}}</a>{{else}}<span>{{$h.Host}}</span>{{end}}{{- end}}{{else}}<span class="text-base-content/70">—</span>{{end}}</td></tr>
+{{- end}}
+</tbody>
+</table>
+</div>
+{{- end}}
+{{- end}}
