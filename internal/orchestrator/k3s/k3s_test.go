@@ -114,7 +114,7 @@ func connect(ctx context.Context, name string) error {
 			return err
 		}
 		config.Host = host
-		config.QPS, config.Burst = 500, 500
+		config.QPS = -1
 		adminConfig = config
 		if admin, err = kubernetes.NewForConfig(config); err != nil {
 			return err
