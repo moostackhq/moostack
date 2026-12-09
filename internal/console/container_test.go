@@ -608,13 +608,18 @@ func TestEndToEndNavigationFollowingRenderedLinks(t *testing.T) {
 		Instance: "web-1", Container: "web", Image: "example.test/web:1",
 		ID: "acme/prod/shop/web-1/web", Started: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
 	}
+	sysRC := model.Running{
+		Instance: "dns-1", Container: "dns", Image: "example.test/dns:1",
+		ID: "sys/dns-1/dns", Started: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
 	o := stubOrchestrator{
 		Orchestrator: &orchestratortest.Fake{
-			Own:             []model.Running{rc},
-			ContainerLogged: map[string]string{rc.ID: "ready\n"},
+			Own:             []model.Running{rc, sysRC},
+			ContainerLogged: map[string]string{rc.ID: "ready\n", sysRC.ID: "serving dns\n"},
 		},
-		envs: []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
-		apps: []model.AppState{{Project: "acme", Environment: "prod", Name: "shop", Ready: 1, Want: 1, Images: []string{"example.test/web:1"}}},
+		envs:  []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
+		apps:  []model.AppState{{Project: "acme", Environment: "prod", Name: "shop", Ready: 1, Want: 1, Images: []string{"example.test/web:1"}}},
+		nodes: []model.NodeState{{Name: "node1", ControlPlane: true, Ready: "yes", Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.2"}},
 	}
 	c := console.New(o)
 	session := newSession(t, c)
@@ -623,6 +628,29 @@ func TestEndToEndNavigationFollowingRenderedLinks(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("/console/: status %d", res.StatusCode)
 	}
+	nodesHref := extractHref(t, body, "Nodes")
+	res, nodesBody := send(t, c, http.MethodGet, nodesHref, session, nil)
+	if res.StatusCode != http.StatusOK || !strings.Contains(nodesBody, ">node1<") {
+		t.Fatalf("%s: status %d:\n%s", nodesHref, res.StatusCode, nodesBody)
+	}
+	sysHref := extractHref(t, nodesBody, "System")
+	res, sysBody := send(t, c, http.MethodGet, sysHref, session, nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("%s: status %d:\n%s", sysHref, res.StatusCode, sysBody)
+	}
+	sysContainerHref := extractHref(t, sysBody, "dns")
+	res, sysContainerBody := send(t, c, http.MethodGet, sysContainerHref, session, nil)
+	if res.StatusCode != http.StatusOK || !strings.Contains(sysContainerBody, "serving dns\n</pre>") {
+		t.Fatalf("%s: status %d:\n%s", sysContainerHref, res.StatusCode, sysContainerBody)
+	}
+	_, sysBC, _ := strings.Cut(sysContainerBody, `aria-label="Breadcrumb"`)
+	sysBC, _, _ = strings.Cut(sysBC, `</nav>`)
+	if back := extractHref(t, sysBC, "System"); back != "/console/system" {
+		t.Errorf("system container breadcrumb = %q, want /console/system", back)
+	} else if res, _ = send(t, c, http.MethodGet, back, session, nil); res.StatusCode != http.StatusOK {
+		t.Errorf("breadcrumb System -> %s: status %d, want 200", back, res.StatusCode)
+	}
+
 	projHref := extractHref(t, body, "acme")
 	res, body = send(t, c, http.MethodGet, projHref, session, nil)
 	if res.StatusCode != http.StatusOK {

@@ -241,7 +241,7 @@ func TestConsoleWithoutASlashRedirectsToThePage(t *testing.T) {
 }
 
 func TestNothingIsServedOutsideTheRoutes(t *testing.T) {
-	for _, path := range []string{"/", "/style.css", "/console/nothing", "/console/containers", "/console/projects/", "/console/projects/acme/", "/console/projects/acme/prod/", "/console/projects/acme/prod/shop/", "/console/projects/acme/prod/shop/extra", "/console/style.css", "/console/static/", "/console/static/nothing.css", "/console/static/style.css/x", "/console/templates/projects.html", "/consolex"} {
+	for _, path := range []string{"/", "/style.css", "/console/nothing", "/console/containers", "/console/nodes/", "/console/nodes/node1", "/console/system/", "/console/system/coredns", "/console/projects/", "/console/projects/acme/", "/console/projects/acme/prod/", "/console/projects/acme/prod/shop/", "/console/projects/acme/prod/shop/extra", "/console/style.css", "/console/static/", "/console/static/nothing.css", "/console/static/style.css/x", "/console/templates/projects.html", "/consolex"} {
 		if res, _ := send(t, console.New(cluster), http.MethodGet, path, nil, nil); res.StatusCode != http.StatusNotFound {
 			t.Errorf("GET %s: status %d, want 404", path, res.StatusCode)
 		}
@@ -250,7 +250,7 @@ func TestNothingIsServedOutsideTheRoutes(t *testing.T) {
 
 func FuzzAnyRequestWithoutASessionGetsOnlyTheLoginPageAndStaticFiles(f *testing.F) {
 	for _, seed := range [][3]string{
-		{"GET", "/console/", ""}, {"GET", "/console", ""}, {"GET", "/console/projects/acme", ""}, {"GET", "/console/projects/missing", ""}, {"GET", "/console/projects/acme/prod", ""}, {"GET", "/console/projects/acme/prod/shop", ""}, {"GET", "/console/container?id=x", ""}, {"GET", "/console/static/style.css", ""}, {"GET", "/console/static/", ""},
+		{"GET", "/console/", ""}, {"GET", "/console", ""}, {"GET", "/console/nodes", ""}, {"GET", "/console/system", ""}, {"GET", "/console/projects/acme", ""}, {"GET", "/console/projects/missing", ""}, {"GET", "/console/projects/acme/prod", ""}, {"GET", "/console/projects/acme/prod/shop", ""}, {"GET", "/console/container?id=x", ""}, {"GET", "/console/static/style.css", ""}, {"GET", "/console/static/", ""},
 		{"GET", "/console/static/..", ""}, {"POST", "/console/", ""}, {"GET", "/", ""}, {"HEAD", "/console/", ""}, {"GET", "/console//", ""},
 		{"GET", "/console/%2e%2e/", ""}, {"OPTIONS", "*", ""}, {"GET", "/console/?x=<script>", ""}, {"DELETE", "/console/static/style.css", ""},
 		{"GET", "/console/login", ""}, {"POST", "/console/login", ""}, {"POST", "/console/logout", ""}, {"GET", "/console/logout", ""},
@@ -302,6 +302,7 @@ func TestEveryRouteForbidsFramingAndOtherOrigins(t *testing.T) {
 		{http.MethodGet, "/console/projects/acme/prod"}, {http.MethodGet, "/console/projects/acme/missing"},
 		{http.MethodGet, "/console/projects/acme/prod/shop"}, {http.MethodGet, "/console/projects/acme/prod/missing"},
 		{http.MethodGet, "/console/container?id=acme%2Fprod%2Fshop%2Fweb-1%2Fweb"}, {http.MethodGet, "/console/container?id=%2Fcoredns-7b98449c4-x2x9v%2Fcoredns"}, {http.MethodGet, "/console/container?id=missing"},
+		{http.MethodGet, "/console/nodes"}, {http.MethodGet, "/console/system"},
 		{http.MethodGet, "/console/login"}, {http.MethodPost, "/console/login"},
 		{http.MethodPost, "/console/logout"}, {http.MethodGet, "/console/static/style.css"}, {http.MethodGet, "/nothing"},
 	} {
@@ -315,16 +316,19 @@ func TestEveryRouteForbidsFramingAndOtherOrigins(t *testing.T) {
 			}
 		}
 	}
-	failing := console.New(stubOrchestrator{envsErr: errors.New("down")})
-	res, _ := send(t, failing, http.MethodGet, "/console/", newSession(t, failing), nil)
-	if res.StatusCode != http.StatusBadGateway {
-		t.Errorf("failing /console/: status %d, want 502", res.StatusCode)
-	}
-	if got := res.Header.Get("Content-Security-Policy"); got != "default-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'" {
-		t.Errorf("502 /console/: Content-Security-Policy %q", got)
-	}
-	if got := res.Header.Get("X-Content-Type-Options"); got != "nosniff" {
-		t.Errorf("502 /console/: X-Content-Type-Options %q", got)
+	failing := console.New(stubOrchestrator{envsErr: errors.New("down"), nodesErr: errors.New("down"), runningErr: errors.New("down")})
+	failingSession := newSession(t, failing)
+	for _, path := range []string{"/console/", "/console/nodes", "/console/system"} {
+		res, _ := send(t, failing, http.MethodGet, path, failingSession, nil)
+		if res.StatusCode != http.StatusBadGateway {
+			t.Errorf("failing %s: status %d, want 502", path, res.StatusCode)
+		}
+		if got := res.Header.Get("Content-Security-Policy"); got != "default-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'" {
+			t.Errorf("502 %s: Content-Security-Policy %q", path, got)
+		}
+		if got := res.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("502 %s: X-Content-Type-Options %q", path, got)
+		}
 	}
 }
 
@@ -356,6 +360,10 @@ func FuzzAuthenticatedProjectRoutesNever500OrLeakScript(f *testing.F) {
 			"/console/projects/" + esc + "/prod",
 			"/console/projects/acme/prod/" + esc,
 			"/console/container?id=" + url.QueryEscape(segment),
+			"/console/nodes?q=" + url.QueryEscape(segment),
+			"/console/nodes/" + esc,
+			"/console/system?q=" + url.QueryEscape(segment),
+			"/console/system/" + esc,
 		} {
 			req, err := http.NewRequest(http.MethodGet, "http://console.test"+target, nil)
 			if err != nil {

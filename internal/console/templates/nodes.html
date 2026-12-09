@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+{{template "head" .Title}}
+<body>
+{{template "shell-top" .}}
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+<h1 class="text-2xl font-bold mb-4">Nodes</h1>
+{{- if not .Nodes}}
+<p class="text-base-content/70">No nodes.</p>
+{{- else}}
+<div tabindex="0" class="overflow-x-auto">
+<table class="table">
+<thead>
+<tr><th>Node</th><th>Role</th><th>Ready</th><th>k3s</th><th>Arch</th><th>Memory</th><th>Private address</th></tr>
+</thead>
+<tbody>
+{{- range .Nodes}}
+<tr><td class="font-medium">{{.Name}}</td><td>{{.Role}}</td><td>{{if .ReadyOK}}<span class="badge badge-success badge-soft badge-sm whitespace-nowrap">✓ {{.ReadyLabel}}</span>{{else if .ReadyWarn}}<span class="badge badge-warning badge-soft badge-sm whitespace-nowrap">! {{.ReadyLabel}}</span>{{else}}<span class="badge badge-error badge-soft badge-sm whitespace-nowrap">✗ {{.ReadyLabel}}</span>{{end}}</td><td>{{if .Version}}{{.Version}}{{else}}<span class="text-base-content/70">—</span>{{end}}</td><td>{{if .Architecture}}{{.Architecture}}{{else}}<span class="text-base-content/70">—</span>{{end}}</td><td>{{if .Memory}}{{.Memory}}{{else}}<span class="text-base-content/70">—</span>{{end}}</td><td>{{if .Address}}{{.Address}}{{else}}<span class="text-base-content/70">—</span>{{end}}</td></tr>
+{{- end}}
+</tbody>
+</table>
+</div>
+{{- end}}
+</main>
+</body>
+</html>

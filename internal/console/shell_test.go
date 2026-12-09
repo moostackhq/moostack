@@ -374,6 +374,16 @@ func FuzzProjectAndHostEncoding(f *testing.F) {
 			Container: rc,
 			Logs:      image,
 		})
+		checkHTML("nodes.html", nodesPage{
+			shell: shell{Title: "Nodes", Section: sectionNodes, Drawer: drawer},
+			Nodes: buildNodes([]model.NodeState{{
+				Name: proj, ControlPlane: true, Ready: env, Version: app, Architecture: host, MemoryMiB: len(cid), Address: image,
+			}}),
+		})
+		checkHTML("system.html", systemPage{
+			shell:      shell{Title: "System", Section: sectionSystem, Drawer: drawer},
+			Containers: buildRunningContainers([]model.Running{{Container: app, Instance: host, Image: image, ID: cid, Started: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}}),
+		})
 
 		if parsed, err := url.Parse(containerHref(cid)); err != nil || parsed.Query().Get("id") != cid {
 			t.Errorf("containerHref(%q) round-trip failed: %v", cid, err)

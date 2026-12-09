@@ -881,6 +881,43 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 		}
 	}
 
+	status, body = get("/console/nodes")
+	if status != http.StatusOK {
+		t.Fatalf("GET /console/nodes: status %d, want 200:\n%s", status, body)
+	}
+	for _, want := range []string{
+		`<li><a href="/console/nodes" aria-current="page">Nodes</a></li>`,
+		`<span class="truncate">Nodes</span>`,
+		`<h1 class="text-2xl font-bold mb-4">Nodes</h1>`,
+		`<td class="font-medium">kubeletless</td><td>node</td>`,
+		`✓ yes`,
+		`<li><details><summary>` + proj + `</summary><ul>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /console/nodes lacks %s:\n%s", want, body)
+		}
+	}
+
+	status, body = get("/console/system")
+	if status != http.StatusOK {
+		t.Fatalf("GET /console/system: status %d, want 200:\n%s", status, body)
+	}
+	for _, want := range []string{
+		`<li><a href="/console/system" aria-current="page">System</a></li>`,
+		`<span class="truncate">System</span>`,
+		`<h1 class="text-2xl font-bold mb-4">System</h1>`,
+		`href="/console/container?id=` + url.QueryEscape(sysContainerID) + `"`,
+		`<td>dns-1</td>`,
+		`<li><details><summary>` + proj + `</summary><ul>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /console/system lacks %s:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "shop-web-1") {
+		t.Errorf("GET /console/system unexpectedly listed app container:\n%s", body)
+	}
+
 	status, body = get("/console/projects/" + proj + "/missing")
 	if status != http.StatusNotFound || !strings.Contains(body, "No such environment.") {
 		t.Errorf("GET missing environment: status %d:\n%s", status, body)

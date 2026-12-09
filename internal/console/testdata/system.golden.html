@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System — Console</title>
+<link rel="stylesheet" href="/console/static/style.css">
+</head>
+<body>
+<header class="navbar bg-base-200 border-b border-base-300 px-4">
+<div class="navbar-start"><a href="/console/" class="text-xl font-bold link link-hover">Console</a></div>
+<div class="navbar-center">
+<button type="button" popovertarget="console-nav" class="btn btn-sm btn-neutral rounded-full px-4 gap-2 max-w-44 sm:max-w-xs">
+<span class="truncate">System</span>
+<span aria-hidden="true" class="text-xs opacity-70">▾</span>
+</button>
+</div>
+<div class="navbar-end">
+<form method="post" action="/console/logout"><button class="btn btn-ghost btn-sm">Log out</button></form>
+</div>
+</header>
+<nav id="console-nav" popover aria-label="Console navigation" class="fixed inset-x-4 top-18 bottom-auto mx-auto w-[calc(100%-2rem)] max-w-md max-h-[75vh] overflow-y-auto rounded-box border border-base-content/15 bg-base-200 p-3 text-base-content shadow-2xl backdrop:bg-black/50">
+<ul class="menu w-full p-0">
+<li class="menu-title">Cluster</li>
+<li><a href="/console/">Projects</a></li>
+<li><a href="/console/nodes">Nodes</a></li>
+<li><a href="/console/system" aria-current="page">System</a></li>
+</ul>
+<div class="divider my-1"></div>
+<ul class="menu w-full p-0">
+<li class="menu-title">Projects &amp; environments</li>
+<li><details><summary>blog</summary><ul>
+<li><a href="/console/projects/blog/prod">prod</a></li>
+</ul></details></li>
+<li><details><summary>shop</summary><ul>
+<li><a href="/console/projects/shop/prod">prod</a></li>
+</ul></details></li>
+</ul>
+</nav>
+<main class="mx-auto max-w-5xl p-4 sm:p-6">
+<h1 class="text-2xl font-bold mb-4">System</h1>
+<div tabindex="0" class="overflow-x-auto">
+<table class="table">
+<thead>
+<tr><th>Container</th><th>Instance</th><th>Image</th><th>Started</th></tr>
+</thead>
+<tbody>
+<tr><td><a class="link font-medium" href="/console/container?id=sys%2Fdns-1%2Fdns">dns</a></td><td>dns-1</td><td class="break-all">example.test/dns:1.12.0</td><td><time datetime="2026-12-08T08:00:00Z">2026-12-08 08:00:00 UTC</time></td></tr>
+<tr><td><a class="link font-medium" href="/console/container?id=sys%2Fdns-2%2Fdns">dns</a></td><td>dns-2</td><td class="break-all">example.test/dns:1.12.0</td><td><time datetime="2026-12-08T08:00:00Z">2026-12-08 08:00:00 UTC</time></td></tr>
+<tr><td><a class="link font-medium" href="/console/container?id=sys%2Fproxy-abc%2Fproxy">proxy</a></td><td>proxy-abc</td><td class="break-all">moostack.local/sys/proxy@sha256:0661d8f5d565</td><td><time datetime="2026-12-08T09:30:00Z">2026-12-08 09:30:00 UTC</time></td></tr>
+</tbody>
+</table>
+</div>
+</main>
+</body>
+</html>

@@ -31,6 +31,8 @@ type stubOrchestrator struct {
 	appsErr    error
 	running    []model.Running
 	runningErr error
+	nodes      []model.NodeState
+	nodesErr   error
 }
 
 func (s stubOrchestrator) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
@@ -61,6 +63,16 @@ func (s stubOrchestrator) Running(ctx context.Context) ([]model.Running, error) 
 		return s.running, nil
 	}
 	return s.Orchestrator.Running(ctx)
+}
+
+func (s stubOrchestrator) Nodes(ctx context.Context) ([]model.NodeState, error) {
+	if s.nodesErr != nil {
+		return nil, s.nodesErr
+	}
+	if s.nodes != nil || s.Orchestrator == nil {
+		return s.nodes, nil
+	}
+	return s.Orchestrator.Nodes(ctx)
 }
 
 func TestProjectsOverviewRendersShellDrawerAndEnvironmentCards(t *testing.T) {
@@ -464,6 +476,7 @@ type countingReads struct {
 	envsReads    atomic.Int32
 	appsReads    atomic.Int32
 	runningReads atomic.Int32
+	nodesReads   atomic.Int32
 }
 
 func (c *countingReads) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
@@ -482,6 +495,12 @@ func (c *countingReads) Running(ctx context.Context) ([]model.Running, error) {
 	c.reads.Add(1)
 	c.runningReads.Add(1)
 	return c.Orchestrator.Running(ctx)
+}
+
+func (c *countingReads) Nodes(ctx context.Context) ([]model.NodeState, error) {
+	c.reads.Add(1)
+	c.nodesReads.Add(1)
+	return c.Orchestrator.Nodes(ctx)
 }
 
 func TestWithoutASessionProjectsRedirectsAndDoesNotReadCluster(t *testing.T) {
@@ -749,7 +768,7 @@ func TestStylesheetContainsPopoverAndCardRules(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status %d, want 200", res.StatusCode)
 	}
-	for _, want := range []string{".navbar-center", ".card", ".menu-title", ".badge-soft", ".divider", ".w-32", ".break-all"} {
+	for _, want := range []string{".navbar-center", ".card", ".menu-title", ".badge-soft", ".badge-warning", ".whitespace-nowrap", ".divider", ".w-32", ".break-all"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("stylesheet lacks %s — rebuild with go generate ./internal/console", want)
 		}

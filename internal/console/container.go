@@ -31,18 +31,9 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), readTimeout)
 	defer cancel()
 
-	envs, err := c.orchestrator.Environments(ctx)
-	if r.Context().Err() != nil {
+	envs, ok := c.readNavEnvironments(ctx, w, r)
+	if !ok {
 		return
-	}
-	if err != nil {
-		if ctx.Err() != nil {
-			slog.ErrorContext(ctx, "reading the cluster", "err", err)
-			renderProblem(w, http.StatusBadGateway, shell{Title: "Error", Problem: "The cluster can't be read."})
-			return
-		}
-		slog.ErrorContext(ctx, "reading environments for navigation", "err", err)
-		envs = nil
 	}
 
 	id := r.URL.Query().Get("id")
@@ -99,7 +90,7 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 }
 
 func containerShell(envs []model.EnvironmentRef, running model.Running) shell {
-	if running.Project != "" && running.Environment != "" && running.App != "" {
+	if isAppContainer(running) {
 		return shell{
 			Title:             running.Container,
 			Section:           sectionProjects,

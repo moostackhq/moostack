@@ -86,3 +86,18 @@
 </div>
 {{- end}}
 {{- end}}
+
+{{define "running-containers" -}}
+<div tabindex="0" class="overflow-x-auto">
+<table class="table">
+<thead>
+<tr><th>Container</th><th>Instance</th><th>Image</th><th>Started</th></tr>
+</thead>
+<tbody>
+{{- range .}}
+<tr><td><a class="link font-medium" href="{{.Href}}">{{.Container}}</a></td><td>{{.Instance}}</td><td class="break-all">{{.Image}}</td><td><time datetime="{{.Started.UTC.Format "2006-01-02T15:04:05Z"}}">{{.Started.UTC.Format "2006-01-02 15:04:05 UTC"}}</time></td></tr>
+{{- end}}
+</tbody>
+</table>
+</div>
+{{- end}}

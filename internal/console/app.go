@@ -1,13 +1,11 @@
 package console
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
-	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -16,14 +14,6 @@ type appPage struct {
 	shell
 	App        appView
 	Containers []runningContainerView
-}
-
-type runningContainerView struct {
-	Container string
-	Href      string
-	Instance  string
-	Image     string
-	Started   time.Time
 }
 
 func (a appView) ZeroRunningAlert() string {
@@ -90,19 +80,7 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 			matched = append(matched, rc)
 		}
 	}
-	slices.SortFunc(matched, func(a, b model.Running) int {
-		return cmp.Or(cmp.Compare(a.Container, b.Container), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.ID, b.ID))
-	})
-	containers := make([]runningContainerView, len(matched))
-	for i, rc := range matched {
-		containers[i] = runningContainerView{
-			Container: rc.Container,
-			Href:      containerHref(rc.ID),
-			Instance:  rc.Instance,
-			Image:     shortImage(rc.Image),
-			Started:   rc.Started,
-		}
-	}
+	containers := buildRunningContainers(matched)
 
 	app := env.Apps[ai]
 	render(w, http.StatusOK, "app.html", appPage{

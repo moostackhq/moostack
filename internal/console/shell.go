@@ -1,6 +1,9 @@
 package console
 
 import (
+	"cmp"
+	"context"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -166,6 +169,56 @@ func buildDrawer(envs []model.EnvironmentRef, activeProject, activeEnvironment s
 		})
 	}
 	return projects
+}
+
+type runningContainerView struct {
+	Container string
+	Href      string
+	Instance  string
+	Image     string
+	Started   time.Time
+}
+
+func isAppContainer(r model.Running) bool {
+	return r.Project != "" && r.Environment != "" && r.App != ""
+}
+
+func buildRunningContainers(matched []model.Running) []runningContainerView {
+	if len(matched) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(matched)
+	slices.SortFunc(sorted, func(a, b model.Running) int {
+		return cmp.Or(cmp.Compare(a.Container, b.Container), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.ID, b.ID))
+	})
+	containers := make([]runningContainerView, len(sorted))
+	for i, rc := range sorted {
+		containers[i] = runningContainerView{
+			Container: rc.Container,
+			Href:      containerHref(rc.ID),
+			Instance:  rc.Instance,
+			Image:     shortImage(rc.Image),
+			Started:   rc.Started,
+		}
+	}
+	return containers
+}
+
+func (c *Console) readNavEnvironments(ctx context.Context, w http.ResponseWriter, r *http.Request) ([]model.EnvironmentRef, bool) {
+	envs, err := c.orchestrator.Environments(ctx)
+	if r.Context().Err() != nil {
+		return nil, false
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			slog.ErrorContext(ctx, "reading the cluster", "err", err)
+			renderProblem(w, http.StatusBadGateway, shell{Title: "Error", Problem: "The cluster can't be read."})
+			return nil, false
+		}
+		slog.ErrorContext(ctx, "reading environments for navigation", "err", err)
+		return nil, true
+	}
+	return envs, true
 }
 
 func renderProblem(w http.ResponseWriter, code int, s shell) {
