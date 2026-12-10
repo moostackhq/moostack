@@ -69,6 +69,9 @@ func Fetch(ctx context.Context, client *http.Client, url, name, dir string, prog
 	if cerr := file.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		err = context.Cause(ctx)
+	}
 	if err == nil && hex.EncodeToString(sum.Sum(nil)) != want {
 		err = fmt.Errorf("it doesn't match its checksum in sha256sums.txt")
 	}
@@ -77,6 +80,27 @@ func Fetch(ctx context.Context, client *http.Client, url, name, dir string, prog
 		return "", fmt.Errorf("downloading %s/%s: %w", url, name, err)
 	}
 	return path, nil
+}
+
+// ctxReadCloser stops reading as soon as ctx is done and returns its cause.
+type ctxReadCloser struct {
+	ctx context.Context
+	rc  io.ReadCloser
+}
+
+func (r ctxReadCloser) Read(p []byte) (int, error) {
+	if err := context.Cause(r.ctx); err != nil {
+		return 0, err
+	}
+	n, err := r.rc.Read(p)
+	if cerr := context.Cause(r.ctx); cerr != nil {
+		return 0, cerr
+	}
+	return n, err
+}
+
+func (r ctxReadCloser) Close() error {
+	return r.rc.Close()
 }
 
 // counter tells progress how many of total bytes were written to it.
@@ -100,11 +124,14 @@ func get(ctx context.Context, client *http.Client, url string) (io.ReadCloser, i
 	}
 	res, err := client.Do(req)
 	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
 		return nil, 0, fmt.Errorf("downloading %s: %w", url, err)
 	}
 	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
 		return nil, 0, fmt.Errorf("downloading %s: %s", url, res.Status)
 	}
-	return res.Body, res.ContentLength, nil
+	return ctxReadCloser{ctx: ctx, rc: res.Body}, res.ContentLength, nil
 }
