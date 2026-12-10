@@ -16,4 +16,4 @@ Drift:
 - node2 is at 10.0.0.8 on the cluster, and at 10.0.0.3 in the cluster directory
 - node2 is arm64 on the cluster, and amd64 in the cluster directory
 - node3 is in the cluster directory but not on the cluster
-- stray is on the cluster but not in the cluster directory; remove it with mooctl cluster node-remove stray
+- stray is on prod but not in the cluster directory; remove it with mooctl -c prod cluster node-remove stray

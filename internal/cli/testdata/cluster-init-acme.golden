@@ -35,5 +35,5 @@ an empty server:
   printed: ""
   error: --acme-server is empty
 a server and its authority:
-  printed: "Created cluster prod\nDefault cluster: prod\nThe secret store can be read only with its recipients' SSH keys. If every\nrecipient loses their key, the store is lost.\nAdding a second recipient is the only backup.\n"
+  printed: "Created cluster prod\nActive cluster: prod\nThe secret store can be read only with its recipients' SSH keys. If every\nrecipient loses their key, the store is lost.\nAdding a second recipient is the only backup.\n"
   error: <nil>

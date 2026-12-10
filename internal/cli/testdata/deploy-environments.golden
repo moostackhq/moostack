@@ -73,9 +73,9 @@ Deployed web to prod
 $ mooctl deploy dev
 Error: <app>/deploy.yaml with deploy.dev.yaml: containers: worker: host: give the port the container serves HTTP on too
 $ mooctl deploy dev
-Error: <app>/deploy.dev.yaml: cluster: cluster ref "": name: "" must be 1 to 63 characters
+Error: <app>/deploy.dev.yaml: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>
 $ mooctl deploy dev
-Error: there is no cluster directory at <home>/clusters/default/nowhere; create one with mooctl cluster init, or get one with mooctl cluster clone
+Error: <app>/deploy.dev.yaml: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>
 $ mooctl deploy 
 Error: <app>/deploy.yaml: project: give the project the app belongs to
 $ mooctl deploy prod

@@ -31,7 +31,7 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 		if d.Cluster.Domain == "" {
-			return fmt.Errorf("cluster %s has no cluster domain; set one with mooctl cluster domain <domain>", d.Cluster.Ref)
+			return fmt.Errorf("cluster %s has no cluster domain; set one with mooctl -c %s cluster domain <domain>", d.Cluster.Ref, d.Cluster.Ref)
 		}
 		fmt.Fprintln(env.Stdout, d.Cluster.Domain)
 		return nil
@@ -62,7 +62,7 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl cluster node-add", d.Cluster.Ref)
+		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
 	}
 	nodes, err := d.Nodes()
 	if err != nil {
@@ -128,7 +128,7 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d.Cluster.Domain == domain {
 		connecting.Done()
 		if err := serveUnder(ctx, r, orch, domain, was); err != nil {
-			return fmt.Errorf("%w; run %s again", err, again(domain))
+			return fmt.Errorf("%w; run %s again", err, again(d.Cluster.Ref, domain))
 		}
 		message := "domain " + domain
 		if domain == "" {
@@ -145,16 +145,16 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 		return nil
 	}
 	if d.Cluster.Domain != was {
-		return errors.New("the cluster's domain changed in the remote meanwhile; run again")
+		return fmt.Errorf("%s's domain changed in the remote meanwhile; run %s again", d.Cluster.Ref, again(d.Cluster.Ref, domain))
 	}
 	connecting.Done()
 
 	if domain == "" {
 		if err := serveUnder(ctx, r, orch, "", was); err != nil {
-			return fmt.Errorf("%w; run %s again", err, again(domain))
+			return fmt.Errorf("%w; run %s again", err, again(d.Cluster.Ref, domain))
 		}
 		if err := d.SetDomain(""); err != nil {
-			return fmt.Errorf("%w; run %s again", err, again(domain))
+			return fmt.Errorf("%w; run %s again", err, again(d.Cluster.Ref, domain))
 		}
 		if err := op.finish(ctx, "domain --remove", remoteHost{cpClient}); err != nil {
 			return err
@@ -188,10 +188,10 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		undo, cancel := finishing(ctx)
 		defer cancel()
-		wasHost, rerun := "", again(domain)
+		wasHost, rerun := "", again(d.Cluster.Ref, domain)
 		moveConsole, moveHosts := "removing the console's route at "+host, "removing the default hosts"
 		if was != "" {
-			wasHost, rerun = clusterdir.ConsoleHost(was), again(was)
+			wasHost, rerun = clusterdir.ConsoleHost(was), again(d.Cluster.Ref, was)
 			moveConsole, moveHosts = "moving the console's route back to "+wasHost, "moving the default hosts back under "+was
 		}
 		if uerr := inStep(r, moveConsole, func() error { return orch.ServeConsoleAt(undo, wasHost) }); uerr != nil {
@@ -227,11 +227,11 @@ func needsYes(d *clusterdir.Dir, domain string, yes bool) error {
 	return nil
 }
 
-func again(domain string) string {
+func again(ref, domain string) string {
 	if domain == "" {
-		return "mooctl cluster domain --remove --yes"
+		return "mooctl -c " + ref + " cluster domain --remove --yes"
 	}
-	return "mooctl cluster domain " + domain
+	return "mooctl -c " + ref + " cluster domain " + domain
 }
 
 func serveUnder(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, domain, was string) error {

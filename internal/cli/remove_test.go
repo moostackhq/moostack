@@ -66,7 +66,7 @@ func TestDeployRemove(t *testing.T) {
 	}
 }
 
-func TestDeployRemoveRemovesFromTheClusterOfTheEnvironmentNamed(t *testing.T) {
+func TestDeployRemoveUsesActiveClusterOrCFlagAndRefusesClusterInDeployFile(t *testing.T) {
 	c, home := deployingProd(t)
 	appIn(t, twoHosts)
 	os.WriteFile("deploy.staging.yaml", []byte("cluster: nowhere\n"), 0o644)
@@ -79,11 +79,14 @@ func TestDeployRemoveRemovesFromTheClusterOfTheEnvironmentNamed(t *testing.T) {
 	if out, err := run("deploy"); err != nil {
 		t.Fatalf("deploy: %v\n%s", err, out)
 	}
-	if out, err := run("deploy", "--remove", "staging"); err == nil || !strings.Contains(err.Error(), "there is no cluster directory at") || !strings.Contains(err.Error(), "nowhere") {
-		t.Errorf("deploy --remove staging: %v, want it to look for staging's cluster\n%s", err, out)
+	if out, err := run("deploy", "--remove", "staging"); err == nil || !strings.Contains(err.Error(), "deploy.staging.yaml: cluster:") {
+		t.Errorf("deploy --remove staging with cluster key: %v, want cluster refusal\n%s", err, out)
+	}
+	if out, err := run("-c", "nowhere", "deploy", "--remove"); err == nil || !strings.Contains(err.Error(), "there is no cluster directory at") || !strings.Contains(err.Error(), "nowhere") {
+		t.Errorf("-c nowhere deploy --remove: %v, want missing cluster dir\n%s", err, out)
 	}
 	if _, found := c.apps["web"]; !found {
-		t.Fatal("a removal from staging removed the app from prod's cluster")
+		t.Fatal("a refused removal removed the app from prod's cluster")
 	}
 	if out, err := run("deploy", "--remove"); err != nil || !strings.HasSuffix(out, "Removed web from prod\n") {
 		t.Errorf("deploy --remove: %v\n%s", err, out)
@@ -780,7 +783,7 @@ func TestRemovingAnEnvironmentClosesTheTerminalOnceOnEveryWayOut(t *testing.T) {
 					c.orch.Fake.Deploy(context.Background(), web, func(orchestrator.Progress) {})
 				}
 			}
-		}, types: []string{"acme/main"}, want: "acme/main changed since the question; nothing was removed"},
+		}, types: []string{"acme/main"}, want: "acme/main on prod changed since the question; nothing was removed"},
 		"an app removed from the environment once its name is typed": {arrange: func(c *fakeCluster) {
 			place(t, c, "main", "api")
 			c.orch.onEnvironment = func() {
@@ -788,14 +791,14 @@ func TestRemovingAnEnvironmentClosesTheTerminalOnceOnEveryWayOut(t *testing.T) {
 					c.orch.Fake.Remove(context.Background(), model.AppRef{Project: "acme", Environment: "main", Name: "api"}, func(orchestrator.Progress) {})
 				}
 			}
-		}, types: []string{"acme/main"}, want: "acme/main changed since the question; nothing was removed"},
+		}, types: []string{"acme/main"}, want: "acme/main on prod changed since the question; nothing was removed"},
 		"an app deployed to the environment once its name is typed": {arrange: func(c *fakeCluster) {
 			c.orch.onEnvironment = func() {
 				if len(c.orch.made("Environment")) == 2 {
 					place(t, c, "main", "late")
 				}
 			}
-		}, types: []string{"acme/main"}, want: "acme/main changed since the question; nothing was removed"},
+		}, types: []string{"acme/main"}, want: "acme/main on prod changed since the question; nothing was removed"},
 		"an app's removal failing": {arrange: func(c *fakeCluster) { c.orch.appStill = "web" }, types: []string{"acme/main"}, want: "removing web: it is still there"},
 		"the registry not reached": {arrange: func(c *fakeCluster) { c.registry = "" }, types: []string{"acme/main"}, want: "no registry"},
 		"the environment's removal fail": {arrange: func(c *fakeCluster) {
@@ -1039,7 +1042,7 @@ func TestRemovingAnEnvironmentLeavesTheImagesPushedSinceItAskedAndAnAppDeployedM
 	c, home := withEnvironment(t, "web")
 	c.orch.onRemove = func() { place(t, c, "main", "late") }
 	out, err := typing(t, c, home, []string{"acme/main"}, "cluster", "environment", "remove", "acme/main")
-	if want := "acme/main changed while it was removed; run mooctl cluster environment remove acme/main again"; err == nil || err.Error() != want {
+	if want := "acme/main on prod changed while it was removed; run mooctl -c prod cluster environment remove acme/main again"; err == nil || err.Error() != want {
 		t.Errorf("cluster environment remove with an app deployed while another was removed: %v, want %q\n%s", err, want, out)
 	}
 	if apps, late, ghost := appsOn(t, c), tagsOf(t, c, "acme/main/late"), tagsOf(t, c, "acme/main/ghost/web"); apps != "acme/main/late acme/staging/web other/main/web" || len(late) != 1 || len(ghost) != 0 {

@@ -69,7 +69,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		env.Exit(code)
 	})
 	defer stop()
-	d, err := openClusterOf(env, cmd, spec.Cluster)
+	d, err := openCluster(env, cmd)
 	if err != nil {
 		return err
 	}
@@ -84,7 +84,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl cluster node-add", d.Cluster.Ref)
+		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
 	}
 	r.Say("Deploying %s to %s", spec.App.Name, d.Cluster.Ref)
 	secrets, err := readSecrets(env, cmd, d, spec.Secrets)
@@ -290,7 +290,7 @@ func readSecrets(env Env, cmd *cli.Command, d *clusterdir.Dir, names []string) (
 	for _, name := range names {
 		s, err := store.Get(name)
 		if errors.Is(err, secretstore.ErrNotFound) {
-			return nil, fmt.Errorf("the secret store has no secret %s; add it with mooctl secret edit", name)
+			return nil, fmt.Errorf("the secret store of %s has no secret %s; add it with mooctl -c %s secret edit", d.Cluster.Ref, name, d.Cluster.Ref)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("secret %s: %w", name, err)

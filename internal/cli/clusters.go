@@ -34,19 +34,19 @@ func clusterList(env Env, cmd *cli.Command) error {
 		fmt.Fprintln(env.Stdout, "No clusters.")
 		return nil
 	}
-	def, err := defaultCluster(env)
+	active, err := activeCluster(env)
 	if err != nil {
-		return err
+		fmt.Fprintf(env.Stderr, "Warning: ignoring active cluster file: %v\n", err)
 	}
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "CLUSTER\tNODES\tDEFAULT")
+	fmt.Fprintln(w, "CLUSTER\tNODES\tACTIVE")
 	for _, d := range dirs {
 		nodes, err := d.Nodes()
 		if err != nil {
 			return fmt.Errorf("%s: %w", d.Path, err)
 		}
 		mark := ""
-		if d.Cluster.Ref == def {
+		if d.Cluster.Ref == active {
 			mark = "yes"
 		}
 		fmt.Fprintf(w, "%s\t%d\t%s\n", d.Cluster.Ref, len(nodes), mark)
@@ -185,7 +185,7 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		return context.Cause(ctx)
 	}
 	if len(gone) > 0 && !cmd.Bool("unreachable") {
-		return fmt.Errorf("%w\nPass --unreachable to remove the cluster anyway, leaving k3s on what can't be reached.", errors.Join(dialErrs...))
+		return fmt.Errorf("%w\nPass --unreachable to remove cluster %s anyway, leaving k3s on what can't be reached.", errors.Join(dialErrs...), ref)
 	}
 	connecting.Done()
 
@@ -218,7 +218,11 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		uninstalling := r.Step("Uninstalling k3s from " + n.Name)
 		if err := uninstall(ctx, orch, c, n); err != nil {
 			uninstalling.Fail()
-			return fmt.Errorf("uninstalling from %s: %w; run cluster remove again", n.Name, err)
+			flags := ""
+			if len(gone) > 0 {
+				flags = "--unreachable "
+			}
+			return fmt.Errorf("uninstalling from %s on %s: %w; run mooctl cluster remove %s%s again", n.Name, ref, err, flags, ref)
 		}
 		uninstalling.Done()
 	}
@@ -257,23 +261,27 @@ func readName(ctx context.Context, t terminal.Terminal, of string) (string, erro
 
 func forgetCluster(env Env, ref clusterdir.Ref, dir string) error {
 	r, err := root(env)
-	if err != nil || ref.Dir(r) != dir {
+	if err != nil || !samePath(ref.Dir(r), dir) {
 		return nil
 	}
 	os.Remove(filepath.Dir(dir))
-	def, err := defaultCluster(env)
-	if err != nil || def != ref.String() {
-		return nil
-	}
-	path, err := defaultFile(env)
+	cleared, err := clearActiveCluster(env, ref)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil {
-		return err
+	if cleared {
+		fmt.Fprintln(env.Stdout, "Active cluster: none")
 	}
-	fmt.Fprintln(env.Stdout, "Default cluster: none")
 	return nil
+}
+
+func samePath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return absA == absB
 }
 
 func nodeAt(n clusterdir.Node) string {

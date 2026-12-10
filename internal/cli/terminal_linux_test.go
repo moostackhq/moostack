@@ -813,8 +813,8 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 	t.Parallel()
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
 	const (
-		first   = "✓ Connecting to root@h1\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
-		second  = "✓ Connecting to root@h2\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
+		first   = "✓ Connecting to root@h1 for prod\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
+		second  = "✓ Connecting to root@h2 for prod\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
 		cluster = "✓ Downloading the console\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n"
 	)
 	for name, c := range map[string]struct {
@@ -833,16 +833,16 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 		},
 		"a host that can't be reached": {
 			arrange: func(_ *testing.T, c *fakeCluster) { c.hosts["root@h1"].unreachable = true },
-			want:    "✗ Connecting to root@h1\n",
+			want:    "✗ Connecting to root@h1 for prod\n",
 		},
 		"a host that can't be a node": {
 			arrange: func(_ *testing.T, c *fakeCluster) { c.hosts["root@h1"].k3s = true },
-			want:    "✗ Connecting to root@h1\n",
+			want:    "✗ Connecting to root@h1 for prod\n",
 		},
 		"a lock another operation holds": {
 			joins:   true,
 			arrange: func(_ *testing.T, c *fakeCluster) { c.locked = true },
-			want:    "✗ Connecting to root@h2\n",
+			want:    "✗ Connecting to root@h2 for prod\n",
 		},
 		"a console that can't be downloaded": {
 			arrange: func(_ *testing.T, c *fakeCluster) { c.release += "/nothing" },
@@ -1013,7 +1013,7 @@ func TestAddingANodeOnATerminalPrintsItsResultAndItsWarningOnceItsLastStepHasEnd
 	if result := strings.Index(written, "Added node2 to prod"); result < 0 || result < strings.LastIndex(written, shown) {
 		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
 	}
-	want := "✓ Connecting to root@h2\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\n✓ Installing k3s\n✓ Waiting for node2 to be Ready\nAdded node2 to prod\n" +
+	want := "✓ Connecting to root@h2 for prod\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\n✓ Installing k3s\n✓ Waiting for node2 to be Ready\nAdded node2 to prod\n" +
 		"Warning: node2 is the cluster's first arm64 node; deploy its built apps again to\n run them there.\n"
 	if screenOf(written) != want {
 		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
@@ -1608,7 +1608,7 @@ func TestRemovingAClusterOnATerminalPrintsItsResultOnceItsLastStepHasEndedAndThe
 	if result := strings.Index(written, "Removed cluster prod"); result < 0 || result < strings.LastIndex(written, shown) {
 		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
 	}
-	want := "remove it: prod\n✓ Uninstalling k3s from node1\nRemoved cluster prod\nDefault cluster: none\n" +
+	want := "remove it: prod\n✓ Uninstalling k3s from node1\nRemoved cluster prod\nActive cluster: none\n" +
 		"Warning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall\n it there.\n"
 	if got := screenOf(written); !strings.HasSuffix(got, want) {
 		t.Errorf("the terminal shows:\n%s\nwant it to end with:\n%s", got, want)
@@ -2010,11 +2010,12 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 	c.hosts["root@h1"].files[AppliedCommitFile] = git(t, other, "rev-parse", "HEAD") + "\n"
 
 	for name, tc := range map[string]struct {
-		args []string
-		want string
+		args    []string
+		want    string
+		wantErr string
 	}{
-		"a change":  {[]string{"c3.example.com", "--yes"}, "Moving prod from the domain c1.example.com to c3.example.com\n✓ Looking up console.c3.example.com\n✗ Connecting to prod\n"},
-		"a removal": {[]string{"--remove", "--yes"}, "Removing the domain c1.example.com from prod\n✗ Connecting to prod\n"},
+		"a change":  {[]string{"c3.example.com", "--yes"}, "Moving prod from the domain c1.example.com to c3.example.com\n✓ Looking up console.c3.example.com\n✗ Connecting to prod\n", "prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain c3.example.com again"},
+		"a removal": {[]string{"--remove", "--yes"}, "Removing the domain c1.example.com from prod\n✗ Connecting to prod\n", "prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain --remove --yes again"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := prodDir(t, home)
@@ -2025,7 +2026,7 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 				env.Stderr = stderr
 				runErr = New(env).Run(t.Context(), append([]string{"mooctl", "-c", "prod", "cluster", "domain"}, tc.args...))
 			})
-			if runErr == nil || runErr.Error() != "the cluster's domain changed in the remote meanwhile; run again" {
+			if runErr == nil || runErr.Error() != tc.wantErr {
 				t.Fatalf("the command: %v", runErr)
 			}
 			if got := screenOf(written); got != tc.want {

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,75 +148,63 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	}
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: acme/staging\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
 
 	status := func(wd string, args ...string) (string, error) {
 		return mooctl(t, home, wd, append(args, "cluster", "status")...)
 	}
+	if out, err := status(home); err != nil || !strings.Contains(out, "Cluster acme/staging") {
+		t.Errorf("the active cluster set by the latest init: %v\n%s", err, out)
+	}
 	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster acme/staging") {
-		t.Errorf("from the app's directory: %v\n%s", err, out)
+		t.Errorf("from the app's directory (uses active cluster): %v\n%s", err, out)
 	}
 	if out, err := status(app, "-c", "prod"); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("-c over deploy.yaml: %v\n%s", err, out)
+		t.Errorf("-c over active cluster: %v\n%s", err, out)
 	}
 	if out, err := status(home, "-C", filepath.Join(home, "clusters", "default", "prod"), "-c", "acme/staging"); err != nil || !strings.Contains(out, "Cluster prod") {
 		t.Errorf("-C over -c: %v\n%s", err, out)
 	}
 	t.Setenv("MOOCTL_DIR", filepath.Join(home, "clusters", "default", "prod"))
 	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("MOOCTL_DIR over deploy.yaml: %v\n%s", err, out)
+		t.Errorf("MOOCTL_DIR over active cluster: %v\n%s", err, out)
 	}
 	t.Setenv("MOOCTL_DIR", "")
 	os.Unsetenv("MOOCTL_DIR")
 
-	if out, err := status(home); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("the default set by init: %v\n%s", err, out)
-	}
-	if out, err := mooctl(t, home, home, "cluster", "use", "acme/staging"); err != nil {
+	if out, err := mooctl(t, home, home, "cluster", "use", "prod"); err != nil || out != "Active cluster: prod\n" {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if out, err := mooctl(t, home, home, "cluster", "use"); err != nil || strings.TrimSpace(out) != "acme/staging" {
+	if out, err := mooctl(t, home, home, "cluster", "use"); err != nil || strings.TrimSpace(out) != "prod" {
 		t.Errorf("cluster use prints %q, %v", out, err)
 	}
-	if out, err := status(home); err != nil || !strings.Contains(out, "Cluster acme/staging") {
-		t.Errorf("the default: %v\n%s", err, out)
+	if out, err := status(home); err != nil || !strings.Contains(out, "Cluster prod") {
+		t.Errorf("the active cluster: %v\n%s", err, out)
 	}
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: prod\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: acme/staging\nname: web\n"), 0o644)
 	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("deploy.yaml over the default: %v\n%s", err, out)
+		t.Errorf("cluster status ignores deploy.yaml even with legacy cluster key: %v\n%s", err, out)
 	}
-	os.WriteFile(filepath.Join(app, "deploy.staging.yaml"), []byte("cluster: acme/staging\n"), 0o644)
-	os.WriteFile(filepath.Join(app, "deploy.Broken.yaml"), []byte("not a deploy file\n"), 0o644)
-	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("deploy.yaml's cluster beside environments' files: %v\n%s", err, out)
-	}
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: a/b/c\nname: web\n"), 0o644)
-	if out, err := status(app); err == nil || !strings.Contains(err.Error(), "deploy.yaml: cluster: ") {
-		t.Errorf("a deploy.yaml whose cluster isn't a ref: %v\n%s", err, out)
-	}
-	if out, err := status(app, "-c", "prod"); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("-c over a deploy.yaml whose cluster isn't a ref: %v\n%s", err, out)
-	}
-	if out, err := status(home, "-c", "prod"); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("-c over the default: %v\n%s", err, out)
+	if out, err := status(home, "-c", "acme/staging"); err != nil || !strings.Contains(out, "Cluster acme/staging") {
+		t.Errorf("-c over the active cluster: %v\n%s", err, out)
 	}
 	if out, err := mooctl(t, home, home, "cluster", "use", "nope"); err == nil {
-		t.Errorf("an unknown cluster became the default:\n%s", out)
+		t.Errorf("an unknown cluster became the active cluster:\n%s", out)
 	}
 	if out, err := status(home, "-c", "nope"); err == nil || !strings.Contains(err.Error(), "no cluster directory") {
 		t.Errorf("an unknown cluster: %v\n%s", err, out)
 	}
 
-	os.Remove(filepath.Join(home, "default-cluster"))
+	os.Remove(filepath.Join(home, "active-cluster"))
 	if out, err := status(home); err == nil || !strings.Contains(err.Error(), "which cluster?") {
-		t.Errorf("no cluster named and no default: %v\n%s", err, out)
+		t.Errorf("no cluster named and no active cluster: %v\n%s", err, out)
 	}
-	if out, err := mooctl(t, home, home, "cluster", "use"); err == nil {
-		t.Errorf("cluster use with no default:\n%s", out)
+	if out, err := mooctl(t, home, home, "cluster", "use"); err == nil || !strings.Contains(err.Error(), "no active cluster") {
+		t.Errorf("cluster use with no active cluster: %v\n%s", err, out)
 	}
 }
 
-func TestInitKeepsAnExistingDefault(t *testing.T) {
+func TestInitSwitchesTheActiveCluster(t *testing.T) {
 	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
@@ -224,8 +213,8 @@ func TestInitKeepsAnExistingDefault(t *testing.T) {
 			t.Fatalf("%v\n%s", err, out)
 		}
 	}
-	if out, _ := mooctl(t, home, home, "cluster", "use"); strings.TrimSpace(out) != "first" {
-		t.Errorf("default = %q, want first", out)
+	if out, _ := mooctl(t, home, home, "cluster", "use"); strings.TrimSpace(out) != "second" {
+		t.Errorf("active = %q, want second", out)
 	}
 }
 
@@ -243,11 +232,26 @@ func TestRemoteAndClone(t *testing.T) {
 	}
 
 	other := newHome(t)
-	if out, err := mooctl(t, other, other, "cluster", "clone", "acme/prod", remote); err != nil {
+	otherKey := sshKey(t, other)
+	if out, err := mooctl(t, other, other, "--ssh-key", otherKey, "cluster", "init", "first"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+	out, err := mooctl(t, other, other, "cluster", "clone", "acme/prod", remote)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Active cluster: acme/prod\n") {
+		t.Errorf("clone output lacks active cluster switch:\n%s", out)
+	}
+	if cur, _ := mooctl(t, other, other, "cluster", "use"); strings.TrimSpace(cur) != "acme/prod" {
+		t.Errorf("active after clone = %q, want acme/prod", cur)
 	}
 	if _, err := clusterdir.Open(filepath.Join(other, "clusters", "acme", "prod")); err != nil {
 		t.Error(err)
+	}
+	elsewhere := filepath.Join(t.TempDir(), "prod-copy")
+	if out, err := mooctl(t, other, other, "-C", elsewhere, "cluster", "clone", "acme/prod", remote); err != nil || strings.Contains(out, "Active cluster") {
+		t.Errorf("clone with -C: %v\n%s", err, out)
 	}
 	if out, err := mooctl(t, other, other, "cluster", "clone", "acme/other", remote); err == nil || !strings.Contains(err.Error(), "not of acme/other") {
 		t.Errorf("a clone under another ref: %v\n%s", err, out)
@@ -283,8 +287,8 @@ func TestInitIntoADirectoryNamedDirectlySetsNoDefault(t *testing.T) {
 	if out, err := mooctl(t, home, home, "--ssh-key", key, "-C", dir, "cluster", "init", "prod"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if _, err := os.Stat(filepath.Join(home, "default-cluster")); err == nil {
-		t.Error("init into a directory outside the root set the default")
+	if _, err := os.Stat(filepath.Join(home, "active-cluster")); err == nil {
+		t.Error("init into a directory outside the root set the active cluster")
 	}
 	ignore, _ := os.ReadFile(filepath.Join(dir, ".gitignore"))
 	for _, want := range []string{"*.tmp\n", ".secrets.enc.yml.*\n"} {
@@ -482,5 +486,313 @@ func TestClusterInitRecordsAnACMEServerWithoutAnEmail(t *testing.T) {
 	}
 	if want := "ref: prod\nk3s: " + K3sVersion + "\nacme_server: https://acme.example.com/dir\n"; string(file) != want {
 		t.Errorf("the cluster file is %q, want %q", file, want)
+	}
+}
+
+func TestActiveClusterCanonicalizesDefaultNamespace(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	if err := os.WriteFile(filepath.Join(home, "active-cluster"), []byte("default/prod\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := mooctl(t, home, home, "cluster", "use"); err != nil || strings.TrimSpace(out) != "prod" {
+		t.Errorf("cluster use = %q, %v; want prod", out, err)
+	}
+	if out, err := mooctl(t, home, home, "cluster", "list"); err != nil || !strings.Contains(out, "yes") {
+		t.Errorf("cluster list with default/prod active: %v\n%s", err, out)
+	}
+	out, err := typing(t, c, home, []string{"prod"}, "cluster", "remove", "prod")
+	if err != nil {
+		t.Fatalf("cluster remove prod: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Active cluster: none\n") {
+		t.Errorf("cluster remove did not clear canonicalized active cluster:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "active-cluster")); !os.IsNotExist(err) {
+		t.Errorf("active-cluster still exists after removing prod: %v", err)
+	}
+}
+
+func TestCorruptedActiveClusterFile(t *testing.T) {
+	t.Parallel()
+	_, home := fakeProd(t)
+	for name, content := range map[string]string{
+		"empty":   "",
+		"invalid": "a/b/c\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(home, "active-cluster"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			env := Env{Home: home, Root: filepath.Join(home, "clusters"), Dir: home, Stdout: &stdout, Stderr: &stderr}
+			if err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "list"}); err != nil {
+				t.Fatalf("cluster list failed on %s active-cluster: %v", name, err)
+			}
+			if !strings.Contains(stdout.String(), "prod") || strings.Contains(stdout.String(), "yes") {
+				t.Errorf("cluster list stdout = %q, want prod without yes", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), "Warning:") || !strings.Contains(stderr.String(), "mooctl cluster use <cluster ref>") {
+				t.Errorf("cluster list stderr = %q, want warning with cluster use hint", stderr.String())
+			}
+			if _, err := mooctl(t, home, home, "cluster", "status"); err == nil || !strings.Contains(err.Error(), "mooctl cluster use <cluster ref>") {
+				t.Errorf("cluster status on %s active-cluster: %v, want hint", name, err)
+			}
+			if out, err := mooctl(t, home, home, "cluster", "use", "prod"); err != nil || out != "Active cluster: prod\n" {
+				t.Errorf("cluster use recovery: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestDirFlagNeverSwitchesActiveClusterAndHandlesTrailingSlash(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+
+	insideDir := filepath.Join(home, "clusters", "default", "staging") + string(filepath.Separator)
+	out, err := mooctl(t, home, home, "--ssh-key", key, "-C", insideDir, "cluster", "init", "staging")
+	if err != nil {
+		t.Fatalf("cluster init -C with trailing slash: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Active cluster:") {
+		t.Errorf("cluster init -C printed active cluster switch:\n%s", out)
+	}
+	if cur, _ := mooctl(t, home, home, "cluster", "use"); strings.TrimSpace(cur) != "prod" {
+		t.Errorf("active after init -C = %q, want prod", cur)
+	}
+
+	t.Setenv("MOOCTL_DIR", filepath.Join(home, "clusters", "default", "viaenv")+string(filepath.Separator))
+	out, err = mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "viaenv")
+	if err != nil {
+		t.Fatalf("cluster init with MOOCTL_DIR: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Active cluster:") {
+		t.Errorf("cluster init with MOOCTL_DIR printed active cluster switch:\n%s", out)
+	}
+	os.Unsetenv("MOOCTL_DIR")
+	if cur, _ := mooctl(t, home, home, "cluster", "use"); strings.TrimSpace(cur) != "prod" {
+		t.Errorf("active after init MOOCTL_DIR = %q, want prod", cur)
+	}
+
+	remote := filepath.Join(t.TempDir(), "staging.git")
+	git(t, home, "init", "--bare", "--quiet", "--initial-branch=main", remote)
+	if out, err := mooctl(t, home, home, "-c", "staging", "cluster", "remote", remote); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	other := newHome(t)
+	otherKey := sshKey(t, other)
+	if out, err := mooctl(t, other, other, "--ssh-key", otherKey, "cluster", "init", "keep"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	cloneDir := filepath.Join(other, "clusters", "default", "staging") + string(filepath.Separator)
+	out, err = mooctl(t, other, other, "-C", cloneDir, "cluster", "clone", "staging", remote)
+	if err != nil {
+		t.Fatalf("cluster clone -C with trailing slash: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Active cluster:") {
+		t.Errorf("cluster clone -C printed active cluster switch:\n%s", out)
+	}
+	if cur, _ := mooctl(t, other, other, "cluster", "use"); strings.TrimSpace(cur) != "keep" {
+		t.Errorf("active after clone -C = %q, want keep", cur)
+	}
+
+	c := newFakeCluster(t)
+	prodTrailing := filepath.Join(home, "clusters", "default", "prod") + string(filepath.Separator)
+	out, err = typing(t, c, home, []string{"prod"}, "-C", prodTrailing, "cluster", "remove", "prod")
+	if err != nil {
+		t.Fatalf("cluster remove -C with trailing slash: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Active cluster: none\n") {
+		t.Errorf("cluster remove -C trailing slash did not clear active cluster:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "active-cluster")); !os.IsNotExist(err) {
+		t.Errorf("active-cluster remained after removing prod with trailing slash: %v", err)
+	}
+
+	if out, err := mooctl(t, home, home, "cluster", "use", "staging"); err != nil || out != "Active cluster: staging\n" {
+		t.Fatalf("cluster use staging: %v\n%s", err, out)
+	}
+	t.Chdir(home)
+	out, err = typing(t, c, home, []string{"staging"}, "-C", "./clusters/default/staging/", "cluster", "remove", "staging")
+	if err != nil {
+		t.Fatalf("cluster remove -C relative trailing slash: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Active cluster: none\n") {
+		t.Errorf("cluster remove -C relative trailing slash did not clear active cluster:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "active-cluster")); !os.IsNotExist(err) {
+		t.Errorf("active-cluster remained after removing staging with relative -C: %v", err)
+	}
+}
+
+func TestFailedInitAndCloneKeepActiveCluster(t *testing.T) {
+	t.Parallel()
+	home := newHome(t)
+	key := sshKey(t, home)
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "keep"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if _, err := mooctl(t, home, home, "--ssh-key", filepath.Join(home, "missing"), "cluster", "init", "broken"); err == nil {
+		t.Fatal("init with missing key succeeded")
+	}
+	if _, err := mooctl(t, home, home, "cluster", "clone", "broken", filepath.Join(home, "no-such-remote")); err == nil {
+		t.Fatal("clone of missing remote succeeded")
+	}
+	if cur, err := mooctl(t, home, home, "cluster", "use"); err != nil || strings.TrimSpace(cur) != "keep" {
+		t.Errorf("active after failed init/clone = %q, %v; want keep", cur, err)
+	}
+}
+
+func TestActiveClusterSetAndClearAreRaceFree(t *testing.T) {
+	t.Parallel()
+	home := newHome(t)
+	env := Env{Home: home, Root: filepath.Join(home, "clusters"), Dir: home}
+	prod, err := clusterdir.ParseRef("prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := clusterdir.ParseRef("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 100 {
+		if err := setActiveCluster(env, prod); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var clearErr, setErr error
+		go func() {
+			defer wg.Done()
+			_, clearErr = clearActiveCluster(env, prod)
+		}()
+		go func() {
+			defer wg.Done()
+			setErr = setActiveCluster(env, other)
+		}()
+		wg.Wait()
+		if clearErr != nil || setErr != nil {
+			t.Fatalf("concurrent active-cluster update: clear=%v set=%v", clearErr, setErr)
+		}
+		got, err := activeCluster(env)
+		if err != nil || got != "other" {
+			t.Fatalf("active cluster after concurrent clear(prod) + set(other) = %q, %v; want other", got, err)
+		}
+	}
+}
+
+func TestClearActiveClusterSkipsLockWhenInactive(t *testing.T) {
+	t.Parallel()
+	home := newHome(t)
+	env := Env{Home: home, Root: filepath.Join(home, "clusters"), Dir: home}
+	prod, err := clusterdir.ParseRef("prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getuid() != 0 {
+		if err := os.Chmod(home, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(home, 0o755) })
+	}
+	cleared, err := clearActiveCluster(env, prod)
+	if err != nil || cleared {
+		t.Fatalf("clearActiveCluster on absent active-cluster in read-only home = %t, %v; want false, nil", cleared, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "active-cluster.lock")); !os.IsNotExist(err) {
+		t.Errorf("active-cluster.lock created unnecessarily: %v", err)
+	}
+}
+
+func TestActiveClusterSetAndClearAcrossProcesses(t *testing.T) {
+	if role := os.Getenv("MOOCTL_TEST_ACTIVE_LOCK_ROLE"); role != "" {
+		home := os.Getenv("MOOCTL_TEST_ACTIVE_LOCK_HOME")
+		env := Env{Home: home, Root: filepath.Join(home, "clusters"), Dir: home}
+		ref, err := clusterdir.ParseRef(os.Getenv("MOOCTL_TEST_ACTIVE_LOCK_REF"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch role {
+		case "clear":
+			if _, err := clearActiveCluster(env, ref); err != nil {
+				t.Fatal(err)
+			}
+		case "set":
+			if err := setActiveCluster(env, ref); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
+	t.Parallel()
+	home := newHome(t)
+	env := Env{Home: home, Root: filepath.Join(home, "clusters"), Dir: home}
+	prod, err := clusterdir.ParseRef("prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		if err := setActiveCluster(env, prod); err != nil {
+			t.Fatal(err)
+		}
+		clearCmd := exec.Command(exe, "-test.run=^TestActiveClusterSetAndClearAcrossProcesses$")
+		clearCmd.Env = append(os.Environ(), "MOOCTL_TEST_ACTIVE_LOCK_ROLE=clear", "MOOCTL_TEST_ACTIVE_LOCK_HOME="+home, "MOOCTL_TEST_ACTIVE_LOCK_REF=prod")
+		setCmd := exec.Command(exe, "-test.run=^TestActiveClusterSetAndClearAcrossProcesses$")
+		setCmd.Env = append(os.Environ(), "MOOCTL_TEST_ACTIVE_LOCK_ROLE=set", "MOOCTL_TEST_ACTIVE_LOCK_HOME="+home, "MOOCTL_TEST_ACTIVE_LOCK_REF=other")
+		if err := clearCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := setCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := clearCmd.Wait(); err != nil {
+			t.Fatalf("clear subprocess failed: %v", err)
+		}
+		if err := setCmd.Wait(); err != nil {
+			t.Fatalf("set subprocess failed: %v", err)
+		}
+		got, err := activeCluster(env)
+		if err != nil || got != "other" {
+			t.Fatalf("active cluster after cross-process clear(prod) + set(other) = %q, %v; want other", got, err)
+		}
+	}
+}
+
+func TestCommandsIgnoreDeployYamlClusterKey(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	for _, ref := range []string{"staging", "prod"} {
+		if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", ref); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	}
+	app := t.TempDir()
+	if err := os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: staging\nname: web\ncontainers: {web: {image: nginx}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if out, err := mooctl(t, home, app, "cluster", "status"); err != nil || !strings.Contains(out, "Cluster prod") {
+		t.Errorf("cluster status: %v\n%s", err, out)
+	}
+	if _, err := mooctl(t, home, app, "cluster", "domain"); err == nil || !strings.Contains(err.Error(), "cluster prod has no cluster domain") {
+		t.Errorf("cluster domain: %v, want prod error", err)
+	}
+	if _, err := mooctl(t, home, app, "cluster", "node-remove", "node1"); err == nil || !strings.Contains(err.Error(), "prod") || strings.Contains(err.Error(), "staging") {
+		t.Errorf("cluster node-remove: %v, want prod error", err)
+	}
+	if _, err := mooctl(t, home, app, "--ssh-key", key, "secret", "view"); err != nil {
+		t.Errorf("secret view from app dir: %v", err)
+	}
+	for _, args := range [][]string{{"deploy"}, {"deploy", "--remove"}, {"logs"}} {
+		if _, err := mooctl(t, home, app, args...); err == nil || !strings.Contains(err.Error(), "a deploy file doesn't name a cluster") {
+			t.Errorf("%v with cluster in deploy.yaml: %v, want refusal", args, err)
+		}
 	}
 }

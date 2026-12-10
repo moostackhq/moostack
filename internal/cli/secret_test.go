@@ -177,7 +177,6 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Unhashable edit in $EDITOR is refused without mutating the store or git history.
 	headBefore := git(t, dir, "rev-parse", "HEAD")
 	editorWriting(t, "foo:\n  ? [a]: x\n  <<: {}\n")
 	if _, err := mooctl(t, home, home, "--ssh-key", key, "secret", "edit"); err == nil {
@@ -187,7 +186,6 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 		t.Errorf("HEAD moved from %s to %s after refused edit", headBefore, head)
 	}
 
-	// Bad secrets.enc.yml is refused by every secret command before launching $EDITOR.
 	marker := filepath.Join(t.TempDir(), "editor-ran")
 	editorScript := filepath.Join(t.TempDir(), "editor")
 	os.WriteFile(editorScript, []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o700)
@@ -219,7 +217,6 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 		})
 	}
 
-	// Bad cluster.yml is refused by cluster and secret commands.
 	if err := os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte("? [a]: x\n<<: {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -230,5 +227,41 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 		if _, err := mooctl(t, home, home, append([]string{"--ssh-key", key}, args...)...); err == nil {
 			t.Errorf("%v accepted unhashable cluster.yml", args)
 		}
+	}
+}
+
+func TestSecretStoreErrorHintsNameCluster(t *testing.T) {
+	home := newHome(t)
+	key := sshKey(t, home)
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	secretsPath := filepath.Join(home, "clusters", "default", "prod", "secrets.enc.yml")
+	if err := os.Remove(secretsPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mooctl(t, home, home, "--ssh-key", key, "secret", "view"); err == nil || !strings.Contains(err.Error(), "on prod; create one with mooctl -c prod secret init") {
+		t.Errorf("secret view without store: %v, want hint naming prod", err)
+	}
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "secret", "init"); err != nil {
+		t.Fatalf("secret init: %v\n%s", err, out)
+	}
+	editorWriting(t, "BROKEN:\n  value: hello\n")
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "secret", "edit"); err != nil {
+		t.Fatalf("secret edit: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(secretsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupted := strings.Replace(string(raw), "value: ", "value: broken", 1)
+	if corrupted == string(raw) {
+		t.Fatalf("did not find secret value field in:\n%s", raw)
+	}
+	if err := os.WriteFile(secretsPath, []byte(corrupted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mooctl(t, home, home, "--ssh-key", key, "secret", "view"); err == nil || !strings.Contains(err.Error(), "on prod with mooctl -c prod secret edit") {
+		t.Errorf("secret view of unreadable store: %v, want hint naming prod", err)
 	}
 }

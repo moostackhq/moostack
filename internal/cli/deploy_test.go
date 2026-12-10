@@ -56,7 +56,7 @@ var goldenDir = func() string {
 
 func writeApp(t *testing.T, dir, deployFile string) {
 	t.Helper()
-	for name, content := range map[string]string{"deploy.yaml": "project: acme\nenvironment: main\ncluster: prod\n" + deployFile, "deploy.prod.yaml": ""} {
+	for name, content := range map[string]string{"deploy.yaml": "project: acme\nenvironment: main\n" + deployFile, "deploy.prod.yaml": ""} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -92,27 +92,27 @@ func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
 	project, environment := strings.Repeat("p", 31), strings.Repeat("e", 32)
 	for why, tc := range map[string]struct{ file, environment, want string }{
 		"an app and a container that join to 47 characters": {
-			"project: acme\nenvironment: main\ncluster: prod\nname: " + app + "\ncontainers: {" + web + ": {image: busybox, port: 80, default_host: true}}\n",
+			"project: acme\nenvironment: main\nname: " + app + "\ncontainers: {" + web + ": {image: busybox, port: 80, default_host: true}}\n",
 			"",
 			"containers: " + web + ": " + app + "-" + web + " is longer than 46 characters; shorten the app's name or the container's",
 		},
 		"a scheduled command that joins them to 47 characters": {
-			"project: acme\nenvironment: main\ncluster: prod\nname: " + app + "\ncontainers: {c: {image: busybox, cron: {" + web[:24] + ": {schedule: '* * * * *', command: [a]}}}}\n",
+			"project: acme\nenvironment: main\nname: " + app + "\ncontainers: {c: {image: busybox, cron: {" + web[:24] + ": {schedule: '* * * * *', command: [a]}}}}\n",
 			"",
 			"containers: c: cron: " + web[:24] + ": " + app + "-c-" + web[:24] + " is longer than 46 characters; shorten a name",
 		},
 		"a project and an environment that join to 64 characters": {
-			"project: " + project + "\nenvironment: " + environment + "\ncluster: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
+			"project: " + project + "\nenvironment: " + environment + "\nname: web\ncontainers: {web: {image: busybox}}\n",
 			"",
 			"project and environment: " + project + "-" + environment + ", their namespace's name, is longer than 63 characters; shorten the project's name or the environment's",
 		},
 		"a project and an environment that join to kube-system": {
-			"project: kube\nenvironment: system\ncluster: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
+			"project: kube\nenvironment: system\nname: web\ncontainers: {web: {image: busybox}}\n",
 			"",
 			`project and environment: "kube-system" is a namespace of the cluster's own`,
 		},
 		"an environment's file that joins them to cert-manager": {
-			"project: cert\nenvironment: prod\ncluster: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
+			"project: cert\nenvironment: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
 			"other",
 			`project and environment: "cert-manager" is a namespace of the cluster's own`,
 		},
@@ -154,10 +154,10 @@ func TestDeployRefusesAFileWithManifestsAChartOrNoContainersBeforeAnythingElseAn
 	app := webApp(t)
 	t.Chdir(app)
 	mustRun(t, c, home, "deploy")
-	const head = "project: acme\nenvironment: main\ncluster: prod\nname: web\n"
+	const head = "project: acme\nenvironment: main\nname: web\n"
 	for file, want := range map[string]string{
-		head + "containers: {web: {image: nginx}}\nmanifests: k8s\n": filepath.Join(app, "deploy.yaml") + ": yaml: unmarshal errors:\n  line 6: field manifests not found in type deployfile.file",
-		head + "chart: chart\n": filepath.Join(app, "deploy.yaml") + ": yaml: unmarshal errors:\n  line 5: field chart not found in type deployfile.file",
+		head + "containers: {web: {image: nginx}}\nmanifests: k8s\n": filepath.Join(app, "deploy.yaml") + ": yaml: unmarshal errors:\n  line 5: field manifests not found in type deployfile.file",
+		head + "chart: chart\n": filepath.Join(app, "deploy.yaml") + ": yaml: unmarshal errors:\n  line 4: field chart not found in type deployfile.file",
 		head:                    filepath.Join(app, "deploy.yaml") + ": containers: give at least one",
 	} {
 		if err := os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte(file), 0o644); err != nil {
@@ -509,7 +509,6 @@ func withEnvironments(t *testing.T) {
 		"deploy.yaml": `project: shop
 environment: main
 name: web
-cluster: prod
 containers:
   web:    {image: nginx, port: 80, env: {PLACE: anywhere, TIER: web}}
   worker: {image: nginx, command: [bin/worker, --slow]}
@@ -594,15 +593,9 @@ func TestADeployIsOfTheDeployFileWithTheFileOfTheEnvironmentNamedMergedOntoIt(t 
 	os.WriteFile("deploy.dev.yaml", []byte("containers: {web: {host: }, worker: {host: w.example.com}}\n"), 0o644)
 	refuses([]string{"dev"}, filepath.Join(app, "deploy.yaml")+" with deploy.dev.yaml: containers: worker: host: give the port the container serves HTTP on too")
 	os.WriteFile("deploy.dev.yaml", []byte("cluster: ''\n"), 0o644)
-	refuses([]string{"dev"}, filepath.Join(app, "deploy.dev.yaml")+`: cluster: cluster ref "": name: "" must be 1 to 63 characters`)
+	refuses([]string{"dev"}, filepath.Join(app, "deploy.dev.yaml")+": cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>")
 	os.WriteFile("deploy.dev.yaml", []byte("cluster: nowhere\n"), 0o644)
-	calls, hosts := len(c.orch.made("")), c.orch.hosts
-	if err := run("dev"); err == nil || err.Error() != "there is no cluster directory at "+filepath.Join(home, "clusters", "default", "nowhere")+"; create one with mooctl cluster init, or get one with mooctl cluster clone" {
-		t.Errorf("deploy to an environment on a cluster there is no directory of: %v", err)
-	}
-	if made := c.orch.made("")[calls:]; !slices.Equal(made, []string{"Check web"}) || c.orch.hosts != hosts || !reflect.DeepEqual(c.orch.deployed["web"], plain) || c.locked {
-		t.Errorf("the deploy to a cluster there is no directory of made the calls %q, through %d connections more, and holds the lock: %t", made, c.orch.hosts-hosts, c.locked)
-	}
+	refuses([]string{"dev"}, filepath.Join(app, "deploy.dev.yaml")+": cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>")
 
 	os.WriteFile("deploy.yaml", []byte("name: web\ncontainers: {web: {image: nginx}}\n"), 0o644)
 	refuses(nil, filepath.Join(app, "deploy.yaml")+": project: give the project the app belongs to")
@@ -614,85 +607,46 @@ func TestADeployIsOfTheDeployFileWithTheFileOfTheEnvironmentNamedMergedOntoIt(t 
 	golden(t, "deploy-environments.golden", strings.ReplaceAll(strings.ReplaceAll(transcript.String(), app, "<app>"), home, "<home>"))
 }
 
-func TestADeployLogsAndARemovalWorkOnTheClusterTheEnvironmentsFileNamesOverTheDeployFiles(t *testing.T) {
+func TestADeployLogsAndARemovalUseTheActiveClusterOrCFlag(t *testing.T) {
 	c, home := deployingProd(t)
 	if out, err := mooctl(t, home, home, "--ssh-key", filepath.Join(home, "id_ed25519"), "cluster", "init", "other"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	withEnvironments(t)
-	os.WriteFile("deploy.staging.yaml", []byte("cluster: other\n"), 0o644)
 	run := func(args ...string) (string, error) {
 		var out bytes.Buffer
 		err := New(fakeEnvFor(c, home, &out)).Run(t.Context(), append([]string{"mooctl"}, args...))
 		return out.String(), err
 	}
-	if out, err := run("deploy", "staging"); err == nil || err.Error() != "cluster other has no nodes yet; add one with mooctl cluster node-add" {
-		t.Errorf("deploy staging: %v, want it to work on the cluster other\n%s", err, out)
+	if out, err := run("deploy", "staging"); err == nil || err.Error() != "cluster other has no nodes yet; add one with mooctl -c other cluster node-add" {
+		t.Errorf("deploy staging on active cluster other: %v\n%s", err, out)
 	}
-	if out, err := run("deploy", "prod"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\nURL: https://shop.example.com\n") {
-		t.Errorf("deploy prod: %v\n%s", err, out)
-	}
-	if out, err := run("deploy"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\n") {
-		t.Errorf("deploy: %v\n%s", err, out)
-	}
-	if out, err := run("-c", "prod", "deploy", "staging"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\n") {
-		t.Errorf("deploy staging with -c prod: %v\n%s", err, out)
+	if out, err := run("-c", "prod", "deploy", "prod"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\nURL: https://shop.example.com\n") {
+		t.Errorf("-c prod deploy prod: %v\n%s", err, out)
 	}
 	if out, err := run("logs", "staging"); err == nil || err.Error() != "cluster other has no nodes" {
-		t.Errorf("logs staging: %v, want it to work on the cluster other\n%s", err, out)
+		t.Errorf("logs staging on active cluster other: %v\n%s", err, out)
 	}
 	if out, err := run("deploy", "--remove", "staging"); err == nil || err.Error() != "cluster other has no nodes" {
-		t.Errorf("deploy --remove staging: %v, want it to work on the cluster other\n%s", err, out)
+		t.Errorf("deploy --remove staging on active cluster other: %v\n%s", err, out)
 	}
 	if _, found := c.apps["web"]; !found {
-		t.Fatal("a removal from staging removed web from prod's cluster")
+		t.Fatal("a removal on other removed web from prod's cluster")
 	}
-	if out, err := run("cluster", "status"); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("cluster status in the app's directory: %v, want the deploy file's cluster\n%s", err, out)
+	if out, err := run("cluster", "status"); err != nil || !strings.Contains(out, "Cluster other") {
+		t.Errorf("cluster status in the app's directory: %v, want active cluster other\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "cluster", "use", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := run("deploy"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\n") {
+		t.Errorf("deploy on active cluster prod: %v\n%s", err, out)
 	}
 	if out, err := run("deploy", "--remove"); err != nil || !strings.HasSuffix(out, "Removed web from prod\n") {
 		t.Errorf("deploy --remove: %v\n%s", err, out)
 	}
 	if _, found := c.apps["web"]; found {
 		t.Error("web is still there after its removal")
-	}
-}
-
-type checkingThen struct {
-	orchestrator.Orchestrator
-	then func()
-}
-
-func (o checkingThen) Check(app model.App) error {
-	err := o.Orchestrator.Check(app)
-	o.then()
-	return err
-}
-
-func TestADeployWorksOnTheClusterOfTheFilesItReadEvenIfTheyChangeMeanwhile(t *testing.T) {
-	for name, change := range map[string]func(){
-		"the environment's file gone":             func() { os.Remove("deploy.staging.yaml") },
-		"the environment's file on another":       func() { os.WriteFile("deploy.staging.yaml", []byte("cluster: prod\n"), 0o644) },
-		"the environment's file no deploy file's": func() { os.WriteFile("deploy.staging.yaml", []byte("project: x\n"), 0o644) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			c, home := deployingProd(t)
-			if out, err := mooctl(t, home, home, "--ssh-key", filepath.Join(home, "id_ed25519"), "cluster", "init", "other"); err != nil {
-				t.Fatalf("%v\n%s", err, out)
-			}
-			withEnvironments(t)
-			os.WriteFile("deploy.staging.yaml", []byte("cluster: other\n"), 0o644)
-			var out bytes.Buffer
-			env := fakeEnvFor(c, home, &out)
-			env.Orchestrator = func(orchestrator.Host) orchestrator.Orchestrator { return checkingThen{c.orch, change} }
-			err := New(env).Run(t.Context(), []string{"mooctl", "deploy", "staging"})
-			if err == nil || err.Error() != "cluster other has no nodes yet; add one with mooctl cluster node-add" {
-				t.Errorf("deploy staging: %v, want it to work on the cluster other, which the file named when it was read\n%s", err, out.String())
-			}
-			if len(c.orch.made("Deploy")) != 0 {
-				t.Errorf("the deploy went to prod: %q", c.orch.made("Deploy"))
-			}
-		})
 	}
 }
 
@@ -1196,7 +1150,7 @@ func TestDeployRefusesAnAppThatWouldTakeWhatIsAnothersBeforeAnythingIsBuilt(t *t
 		at := t.TempDir()
 		for name, content := range map[string]string{
 			"Dockerfile":  "FROM scratch\n",
-			"deploy.yaml": "project: " + project + "\nenvironment: " + environment + "\ncluster: prod\nname: " + app + "\ncontainers: {" + container + ": {build: {dockerfile: .}, port: 80}}\n",
+			"deploy.yaml": "project: " + project + "\nenvironment: " + environment + "\nname: " + app + "\ncontainers: {" + container + ": {build: {dockerfile: .}, port: 80}}\n",
 		} {
 			if err := os.WriteFile(filepath.Join(at, name), []byte(content), 0o644); err != nil {
 				t.Fatal(err)
@@ -1280,5 +1234,59 @@ func TestDeployFormatsValidationErrorsFromCheckAndDeploy(t *testing.T) {
 				t.Errorf("mooctl deploy when %s returns ValidationError: %v, want %q", method, err, want)
 			}
 		})
+	}
+}
+
+func TestMidDeployActiveClusterSwitchDoesNotChangeTarget(t *testing.T) {
+	c, home := deployingProd(t)
+	key := filepath.Join(home, "id_ed25519")
+	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "staging"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "cluster", "use", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	docker, _ := fakeDocker(t)
+	appIn(t, "name: shop\ncontainers: {web: {image: nginx, port: 80}}\n")
+	switched := false
+	c.orch.onDeploy = func(context.Context) error {
+		if !switched {
+			switched = true
+			if out, err := mooctl(t, home, home, "cluster", "use", "staging"); err != nil {
+				t.Errorf("switching active cluster mid-deploy: %v\n%s", err, out)
+			}
+		}
+		return nil
+	}
+	var stdout, stderr bytes.Buffer
+	env := fakeEnvFor(c, home, &stderr)
+	env.Stdout = &stdout
+	env.Docker = docker
+	if err := New(env).Run(t.Context(), []string{"mooctl", "deploy"}); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, stderr.String())
+	}
+	if !switched {
+		t.Fatal("onDeploy hook did not run")
+	}
+	if _, ok := c.orch.deployed["shop"]; !ok {
+		t.Errorf("shop was not deployed to prod")
+	}
+	if cur, _ := mooctl(t, home, home, "cluster", "use"); strings.TrimSpace(cur) != "staging" {
+		t.Errorf("active cluster after mid-deploy switch = %q, want staging", cur)
+	}
+}
+
+func TestDeployMissingSecretHintNamesCluster(t *testing.T) {
+	c, home := deployingProd(t)
+	docker, _ := fakeDocker(t)
+	appIn(t, "name: shop\nsecrets: [DB_PASS]\ncontainers: {web: {image: nginx, env: {DB_PASS: {secret: DB_PASS}}}}\n")
+	var stdout, stderr bytes.Buffer
+	env := fakeEnvFor(c, home, &stderr)
+	env.Stdout = &stdout
+	env.Docker = docker
+	err := New(env).Run(t.Context(), []string{"mooctl", "--ssh-key", filepath.Join(home, "id_ed25519"), "deploy"})
+	want := "the secret store of prod has no secret DB_PASS; add it with mooctl -c prod secret edit"
+	if err == nil || err.Error() != want {
+		t.Errorf("deploy with missing secret = %v, want %q", err, want)
 	}
 }

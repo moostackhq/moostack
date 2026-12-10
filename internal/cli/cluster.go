@@ -70,7 +70,7 @@ func clusterCommand(env Env) *cli.Command {
 			},
 			{
 				Name:   "list",
-				Usage:  "list the clusters, with the default marked",
+				Usage:  "list the clusters, with the active one marked",
 				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterList(env, cmd) },
 			},
 			{
@@ -96,7 +96,7 @@ func clusterCommand(env Env) *cli.Command {
 			},
 			{
 				Name:      "use",
-				Usage:     "make a cluster the default of commands that name none, or print the default",
+				Usage:     "set the active cluster, or print it",
 				ArgsUsage: "[cluster ref]",
 				Action:    func(ctx context.Context, cmd *cli.Command) error { return clusterUse(env, cmd) },
 			},
@@ -198,18 +198,11 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	created = true
 	fmt.Fprintf(env.Stdout, "Created cluster %s\n", ref)
-	if r, err := root(env); err == nil && ref.Dir(r) == dir {
-		def, err := defaultCluster(env)
-		if err != nil {
+	if d, err := dirFlag(cmd); err == nil && d == "" {
+		if err := setActiveCluster(env, ref); err != nil {
 			return err
 		}
-		if def == "" {
-			if err := setDefaultCluster(env, ref); err != nil {
-				return err
-			}
-			def = ref.String()
-		}
-		fmt.Fprintf(env.Stdout, "Default cluster: %s\n", def)
+		fmt.Fprintf(env.Stdout, "Active cluster: %s\n", ref)
 	}
 	return nil
 }
@@ -217,14 +210,14 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 func clusterUse(env Env, cmd *cli.Command) error {
 	switch cmd.NArg() {
 	case 0:
-		def, err := defaultCluster(env)
+		active, err := activeCluster(env)
 		if err != nil {
 			return err
 		}
-		if def == "" {
-			return errors.New("no default cluster; set one with mooctl cluster use <cluster ref>")
+		if active == "" {
+			return errors.New("no active cluster; set one with mooctl cluster use <cluster ref>")
 		}
-		fmt.Fprintln(env.Stdout, def)
+		fmt.Fprintln(env.Stdout, active)
 		return nil
 	case 1:
 	default:
@@ -241,10 +234,10 @@ func clusterUse(env Env, cmd *cli.Command) error {
 	if _, err := clusterdir.Open(ref.Dir(r)); err != nil {
 		return fmt.Errorf("there is no cluster %s in %s; create it with mooctl cluster init, or get it with mooctl cluster clone", ref, r)
 	}
-	if err := setDefaultCluster(env, ref); err != nil {
+	if err := setActiveCluster(env, ref); err != nil {
 		return err
 	}
-	fmt.Fprintf(env.Stdout, "Default cluster: %s\n", ref)
+	fmt.Fprintf(env.Stdout, "Active cluster: %s\n", ref)
 	return nil
 }
 
@@ -320,5 +313,11 @@ func clusterClone(ctx context.Context, env Env, cmd *cli.Command) error {
 		return fmt.Errorf("%s: %w", gitrepo.Redact(cmd.Args().Get(1)), errors.Join(errors.New("not a cluster directory"), err))
 	}
 	fmt.Fprintf(env.Stdout, "Cloned cluster %s into %s\n", ref, dir)
+	if d, err := dirFlag(cmd); err == nil && d == "" {
+		if err := setActiveCluster(env, ref); err != nil {
+			return err
+		}
+		fmt.Fprintf(env.Stdout, "Active cluster: %s\n", ref)
+	}
 	return nil
 }

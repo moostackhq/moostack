@@ -274,7 +274,7 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 	if err == nil || err.Error() != "installing k3s: exit 1: no network" {
 		t.Fatalf("node-add through the k3s backend, of a host whose install fails: %v\n%s", err, out.String())
 	}
-	if want := "Connecting to root@h2...\nAdding node2 to prod (node, amd64, 1966 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading k3s " + K3sVersion + "\nUninstalling...\n"; out.String() != want {
+	if want := "Connecting to root@h2 for prod...\nAdding node2 to prod (node, amd64, 1966 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading k3s " + K3sVersion + "\nUninstalling...\n"; out.String() != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out.String(), want)
 	}
 	all := strings.Join(asked, "\n")

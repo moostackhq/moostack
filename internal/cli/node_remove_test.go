@@ -212,7 +212,7 @@ func TestAFailedUninstallKeepsTheNodeAndTheRemovalFinishesWhenRunAgain(t *testin
 		return nil
 	}
 	out, err := onFake(t, c, home, "cluster", "node-remove", "node2")
-	if err == nil || err.Error() != "uninstalling from node2: connection reset; run node-remove again" {
+	if err == nil || err.Error() != "uninstalling from node2: connection reset; run mooctl -c prod cluster node-remove node2 again" {
 		t.Errorf("node-remove with an uninstall that fails: %v\n%s", err, out)
 	}
 	if want := "Removing node2 from prod\nConnecting to prod...\nDraining node2...\nUninstalling...\n"; out != want {
@@ -234,7 +234,7 @@ func TestAControlPlaneWhoseUninstallFailsIsKeptWithItsRegistryRemoved(t *testing
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.orch.onUninstall = func(string) error { return errors.New("exit 3") }
 	out, err := onFake(t, c, home, "cluster", "node-remove", "--yes", "node1")
-	if err == nil || err.Error() != "uninstalling from node1: exit 3; run node-remove again" {
+	if err == nil || err.Error() != "uninstalling from node1: exit 3; run mooctl -c prod cluster node-remove --yes node1 again" {
 		t.Errorf("node-remove with an uninstall that fails: %v\n%s", err, out)
 	}
 	if !c.ran("root@h1", ownUninstallScript) || len(nodeNames(t, home)) != 1 {
@@ -406,13 +406,13 @@ func TestOnlyAFailedUninstallSaysToRunTheRemovalAgain(t *testing.T) {
 	t.Parallel()
 	for step, want := range map[orchestrator.Step]string{
 		orchestrator.Draining:     "draining node2: these pods are still there: shop/web-1",
-		orchestrator.Uninstalling: "uninstalling from node2: exit 1; run node-remove again",
+		orchestrator.Uninstalling: "uninstalling from node2: exit 1; run mooctl -c prod cluster node-remove node2 again",
 		orchestrator.Deleting:     "deleting node node2: it is still there after 1m0s",
 	} {
 		c, home := fakeProd(t)
 		mustRun(t, c, home, "cluster", "node-add", "root@h1")
 		mustRun(t, c, home, "cluster", "node-add", "root@h2")
-		c.orch.failRemovalAt = map[orchestrator.Step]error{step: errors.New(strings.TrimSuffix(want, "; run node-remove again"))}
+		c.orch.failRemovalAt = map[orchestrator.Step]error{step: errors.New(strings.TrimSuffix(want, "; run mooctl -c prod cluster node-remove node2 again"))}
 		out, err := onFake(t, c, home, "cluster", "node-remove", "node2")
 		if err == nil || err.Error() != want {
 			t.Errorf("node-remove that fails at step %v: %v\nwant %s\n%s", step, err, want, out)
@@ -544,5 +544,74 @@ func TestANodeRemovalWithoutTheControlPlaneCutAsItConnectedToTheNodeUninstallsNo
 	}
 	if len(c.orch.made("Uninstall")) != 0 || !strings.HasSuffix(out.String(), "Connecting to prod...\n") || !slices.Contains(nodeNames(t, home), "node2") {
 		t.Errorf("the orchestrator was asked for %q, the removal printed %q, and the cluster directory has %v", c.orch.made("Uninstall"), out.String(), nodeNames(t, home))
+	}
+}
+
+func TestNodeRemoveWithoutControlPlaneUninstallFailureHintsRunnableFlags(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+	c.hosts["root@h1"].unreachable = true
+	c.orch.onUninstall = func(string) error { return errors.New("exit 3") }
+
+	out, err := onFake(t, c, home, "cluster", "node-remove", "--unreachable", "node2")
+	wantWorker := "uninstalling from node2: exit 3; run mooctl -c prod cluster node-remove --unreachable node2 again"
+	if err == nil || err.Error() != wantWorker {
+		t.Fatalf("worker uninstall fail without CP = %v, want %q\n%s", err, wantWorker, out)
+	}
+	c.orch.onUninstall = nil
+	mustRun(t, c, home, "cluster", "node-remove", "--unreachable", "node2")
+
+	c.hosts["root@h1"].unreachable = false
+	c.orch.onUninstall = func(string) error { return errors.New("exit 4") }
+	dials := 0
+	var buf bytes.Buffer
+	env := fakeEnvFor(c, home, &buf)
+	env.Connect = func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
+		dials++
+		if dials == 1 {
+			return nil, nil, fmt.Errorf("connecting to %s: no route to host", target)
+		}
+		return c.connect(ctx, target, key)
+	}
+	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--unreachable", "--yes", "node1"})
+	wantLast := "uninstalling from node1: exit 4; run mooctl -c prod cluster node-remove --unreachable --yes node1 again"
+	if err == nil || err.Error() != wantLast {
+		t.Fatalf("last node uninstall fail without CP = %v, want %q\n%s", err, wantLast, buf.String())
+	}
+	c.orch.onUninstall = nil
+	dials = 0
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--unreachable", "--yes", "node1"}); err != nil {
+		t.Fatalf("rerunning hinted command: %v\n%s", err, buf.String())
+	}
+}
+
+func TestNodeCommandsNameTargetClusterInErrors(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	if _, err := onFake(t, c, home, "cluster", "node-remove", "node1"); err == nil || err.Error() != "cluster prod has no node node1" {
+		t.Errorf("node-remove on empty cluster: %v", err)
+	}
+
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+	c.nodes["stray"] = fakeClusterNode{}
+	if _, err := onFake(t, c, home, "cluster", "node-add", "--name", "stray", "root@h3"); err == nil || err.Error() != "cluster prod has a Kubernetes node stray that isn't in the cluster directory; remove it with mooctl -c prod cluster node-remove stray, or choose another name" {
+		t.Errorf("node-add colliding with stray k8s node: %v", err)
+	}
+	delete(c.nodes, "stray")
+
+	c.hosts["root@h1"].unreachable = true
+	if _, err := onFake(t, c, home, "cluster", "node-remove", "--unreachable", "missing"); err == nil || err.Error() != "cluster prod has no node missing" {
+		t.Errorf("node-remove --unreachable missing: %v", err)
+	}
+
+	d := prodDir(t, home)
+	if err := d.RemoveNode("node1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := onFake(t, c, home, "cluster", "node-remove", "node2"); err == nil || err.Error() != "cluster prod's directory has nodes but no control plane" {
+		t.Errorf("node-remove without control plane: %v", err)
 	}
 }

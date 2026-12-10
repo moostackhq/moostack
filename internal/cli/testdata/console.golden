@@ -1,5 +1,5 @@
 $ mooctl console
-Error: cluster prod has no nodes yet; add one with mooctl cluster node-add
+Error: cluster prod has no nodes yet; add one with mooctl -c prod cluster node-add
 $ mooctl console
 Connecting to prod...
 Getting a login token...

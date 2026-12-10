@@ -13,7 +13,6 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
@@ -30,7 +29,6 @@ const Version = 1
 
 type File struct {
 	App     model.App
-	Cluster string
 	Builds  map[string]Build
 	Secrets []string
 	Dir     string
@@ -56,7 +54,6 @@ type file struct {
 	Project     string    `yaml:"project"`
 	Environment string    `yaml:"environment"`
 	Name        string    `yaml:"name"`
-	Cluster     string    `yaml:"cluster"`
 	Containers  map[string]*struct {
 		Build       *build               `yaml:"build"`
 		Image       string               `yaml:"image"`
@@ -272,7 +269,7 @@ func checkVersion(n yaml.Node) error {
 }
 
 type Ref struct {
-	Project, Environment, Name, Cluster string
+	Project, Environment, Name string
 }
 
 type sources struct {
@@ -372,17 +369,9 @@ func (s *sources) ref() (Ref, error) {
 		path    string
 		cluster yaml.Node
 	}{{s.basePath, base.Cluster}, {s.environmentPath, environment.Cluster}} {
-		if f.cluster.IsZero() {
-			continue
+		if !f.cluster.IsZero() {
+			return Ref{}, fmt.Errorf("%s: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>", f.path)
 		}
-		var cluster string
-		if err := f.cluster.Decode(&cluster); err != nil {
-			return Ref{}, fmt.Errorf("%s: cluster: %w", f.path, err)
-		}
-		if _, err := clusterdir.ParseRef(cluster); err != nil {
-			return Ref{}, fmt.Errorf("%s: cluster: %w", f.path, err)
-		}
-		out.Cluster = cluster
 	}
 	return out, nil
 }
@@ -568,8 +557,7 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			Environment: r.Environment,
 			Name:        r.Name,
 		},
-		Cluster: r.Cluster,
-		Dir:     dir,
+		Dir: dir,
 	}
 	switch {
 	case !f.Build.IsZero():

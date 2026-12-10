@@ -218,7 +218,7 @@ func TestAFailedJoinIsUndone(t *testing.T) {
 	if err == nil || err.Error() != "installing k3s: exit 1: install failed" {
 		t.Fatalf("a failed install: %v\n%s", err, out)
 	}
-	if want := "Connecting to root@h2...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"; out != want {
+	if want := "Connecting to root@h2 for prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"; out != want {
 		t.Errorf("the output of a failed install:\n%s\nwant:\n%s", out, want)
 	}
 	if l := left(c.hosts["root@h2"]); l != "" {
@@ -352,7 +352,7 @@ func TestStatusShowsDrift(t *testing.T) {
 	c.hosts["root@h1"].files[AppliedCommitFile] = strings.Repeat("ab", 20) + "\n"
 	out := mustRun(t, c, home, "cluster", "status")
 	for _, want := range []string{
-		"stray is on the cluster but not in the cluster directory",
+		"stray is on prod but not in the cluster directory; remove it with mooctl -c prod cluster node-remove stray",
 		"node2 is at 10.0.0.8 on the cluster, and at 10.0.0.3",
 		"node2 is arm64 on the cluster, and amd64",
 		"the cluster applied commit abababababab",
@@ -440,7 +440,7 @@ func TestNodeAddPointsAtUnreachableWhenTheControlPlaneIsGone(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h1"].unreachable = true
-	if _, err := onFake(t, c, home, "cluster", "node-add", "root@h2"); err == nil || !strings.Contains(err.Error(), "node-remove --unreachable node1") {
+	if _, err := onFake(t, c, home, "cluster", "node-add", "root@h2"); err == nil || !strings.Contains(err.Error(), "If node1 is gone from prod, remove it with mooctl -c prod cluster node-remove --unreachable node1.") {
 		t.Errorf("node-add = %v", err)
 	}
 }
@@ -782,7 +782,7 @@ func TestAJoinThatFailsBeforeItChangesTheHostSaysNothingOfAnUninstall(t *testing
 	if err == nil || err.Error() != "reading the join token on the control plane: exit 1" {
 		t.Fatalf("node-add: %v\n%s", err, out)
 	}
-	if want := "Connecting to root@h2...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"; out != want {
+	if want := "Connecting to root@h2 for prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"; out != want {
 		t.Errorf("output:\n%s\nwant:\n%s", out, want)
 	}
 	if len(nodeNames(t, home)) != 1 || c.locked {
@@ -817,10 +817,10 @@ func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardErro
 		args           []string
 		stdout, stderr string
 	}{
-		{[]string{"cluster", "node-add", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
+		{[]string{"cluster", "node-add", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1 for prod...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
 		{[]string{"deploy", "--remove", "none"}, "", ""},
-		{[]string{"cluster", "node-add", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
-		{[]string{"cluster", "node-add", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
+		{[]string{"cluster", "node-add", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2 for prod...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
+		{[]string{"cluster", "node-add", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3 for prod...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
 		{[]string{"cluster", "node-remove", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nConnecting to prod...\nDraining node2...\n  web-web: 1 replica stopping\n  web-web: moved\nUninstalling...\nRemoving node2 from the cluster...\n"},
 		{[]string{"cluster", "node-remove", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nConnecting to prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
 		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nConnecting to prod...\nUninstalling...\n"},

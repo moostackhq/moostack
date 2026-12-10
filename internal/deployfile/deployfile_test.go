@@ -50,7 +50,6 @@ func appDir(t *testing.T, content string) string {
 func TestReadContainers(t *testing.T) {
 	dir := appDir(t, `version: 1
 name: shop
-cluster: acme/prod
 containers:
   web:
     build: {dockerfile: .}
@@ -76,7 +75,7 @@ secrets: [GREETING, DB_URL]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.App.Project != "acme" || spec.App.Environment != "main" || spec.Cluster != "acme/prod" || spec.App.Name != "shop" || spec.Dir != dir {
+	if spec.App.Project != "acme" || spec.App.Environment != "main" || spec.App.Name != "shop" || spec.Dir != dir {
 		t.Errorf("spec = %+v", spec)
 	}
 	if strings.Join(spec.Secrets, ",") != "GREETING,DB_URL" {
@@ -498,18 +497,18 @@ func TestNamesAndAHostsLabelsAreDNSLabels(t *testing.T) {
 	}
 }
 
-func TestReadRefReadsOnlyTheClusterAndName(t *testing.T) {
+func TestReadRefReadsOnlyTheProjectEnvironmentAndName(t *testing.T) {
 	dir := appFiles(t, map[string]string{
 		deployfile.FileName: "project: acme\nenvironment: main\nname: web\ncontainers: {web: {build: {dockerfile: gone}}}\nunknown: 1\n",
-		"deploy.prod.yaml":  "cluster: acme/prod\nreplicas: many\n",
+		"deploy.prod.yaml":  "environment: prod\nreplicas: many\n",
 		"deploy.dev.yaml":   "",
 	})
 	ref, err := deployfile.ReadRef(dir, "prod")
-	if want := (deployfile.Ref{Project: "acme", Environment: "main", Name: "web", Cluster: "acme/prod"}); err != nil || ref != want {
+	if want := (deployfile.Ref{Project: "acme", Environment: "prod", Name: "web"}); err != nil || ref != want {
 		t.Errorf("ReadRef = %+v, %v, want %+v", ref, err, want)
 	}
-	if ref, err = deployfile.ReadRef(dir, "dev"); err != nil || ref.Cluster != "" || ref.Name != "web" {
-		t.Errorf("ReadRef of an environment that names no cluster = %+v, %v", ref, err)
+	if ref, err = deployfile.ReadRef(dir, "dev"); err != nil || ref.Environment != "main" || ref.Name != "web" {
+		t.Errorf("ReadRef of an environment that overrides nothing = %+v, %v", ref, err)
 	}
 }
 
@@ -522,14 +521,14 @@ containers:
 secrets: [DB_PASSWORD]
 `
 
-const sampleProd = `cluster: acme/prod
+const sampleProd = `environment: prod
 containers:
   web:    {host: shop.example, replicas: 3}
   worker: {replicas: 2}
 `
 
 func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
-	dir := appFiles(t, map[string]string{deployfile.FileName: sample, "deploy.prod.yaml": sampleProd, "deploy.staging.yaml": "cluster: acme/staging\n"})
+	dir := appFiles(t, map[string]string{deployfile.FileName: sample, "deploy.prod.yaml": sampleProd, "deploy.staging.yaml": "environment: staging\n"})
 	prod, err := deployfile.Read(dir, "prod")
 	if err != nil {
 		t.Fatal(err)
@@ -537,14 +536,13 @@ func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
 	build := deployfile.Build{Dockerfile: dir}
 	want := &deployfile.File{
 		App: model.App{
-			Project: "shop", Environment: "main", Name: "web",
+			Project: "shop", Environment: "prod", Name: "web",
 			Secrets: map[string]string{"DB_PASSWORD": ""},
 			Containers: []model.Container{
 				{Name: "web", Port: 8080, Host: "shop.example", Replicas: 3, StopDelay: 5},
 				{Name: "worker", Command: []string{"bin/worker"}, Replicas: 2},
 			},
 		},
-		Cluster: "acme/prod",
 		Builds:  map[string]deployfile.Build{"web": build, "worker": build},
 		Secrets: []string{"DB_PASSWORD"},
 		Dir:     dir,
@@ -556,7 +554,7 @@ func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want.Cluster = "acme/staging"
+	want.App.Environment = "staging"
 	want.App.Containers[0].Host, want.App.Containers[0].Replicas, want.App.Containers[1].Replicas = "", 1, 1
 	if !reflect.DeepEqual(staging, want) {
 		t.Errorf("staging =\n%+v, want\n%+v", staging, want)
@@ -564,31 +562,31 @@ func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
 }
 
 func TestADeployFileIsReadAloneAndAnEnvironmentsFileOnlyWhenItIsNamed(t *testing.T) {
-	const base = "project: shop\nenvironment: main\nname: web\ncluster: acme/all\ncontainers: {web: {image: nginx, port: 80}}\n"
+	const base = "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, port: 80}}\n"
 	dir := appFiles(t, map[string]string{
 		deployfile.FileName:   base,
-		"deploy.prod.yaml":    "cluster: acme/prod\ncontainers: {web: {replicas: 3}}\n",
+		"deploy.prod.yaml":    "environment: prod\ncontainers: {web: {replicas: 3}}\n",
 		"deploy.staging.yaml": "containers: {web: {host: staging.example.com}}\n",
 		"deploy.Broken.yaml":  "not: a deploy file\n",
 		"deploy.broken.yaml":  "project: other\n",
 	})
 	for environment, want := range map[string]struct {
-		cluster, host string
-		replicas      int
+		env, host string
+		replicas  int
 	}{
-		"":        {"acme/all", "", 1},
-		"prod":    {"acme/prod", "", 3},
-		"staging": {"acme/all", "staging.example.com", 1},
+		"":        {"main", "", 1},
+		"prod":    {"prod", "", 3},
+		"staging": {"main", "staging.example.com", 1},
 	} {
 		app, err := deployfile.Read(dir, environment)
 		if err != nil {
 			t.Fatalf("Read of %q: %v", environment, err)
 		}
-		if web := app.App.Containers[0]; app.App.Environment != "main" || app.Cluster != want.cluster || web.Host != want.host || web.Replicas != want.replicas || web.Port != 80 {
-			t.Errorf("of %q the app read is %+v, want it on %s with the host %q and %d replicas", environment, app, want.cluster, want.host, want.replicas)
+		if web := app.App.Containers[0]; app.App.Environment != want.env || web.Host != want.host || web.Replicas != want.replicas || web.Port != 80 {
+			t.Errorf("of %q the app read is %+v, want env %s with the host %q and %d replicas", environment, app, want.env, want.host, want.replicas)
 		}
-		if ref, err := deployfile.ReadRef(dir, environment); err != nil || ref.Cluster != want.cluster || ref.Name != "web" {
-			t.Errorf("ReadRef of %q = %+v, %v, want %s", environment, ref, err, want.cluster)
+		if ref, err := deployfile.ReadRef(dir, environment); err != nil || ref.Environment != want.env || ref.Name != "web" {
+			t.Errorf("ReadRef of %q = %+v, %v, want %s", environment, ref, err, want.env)
 		}
 		if environment != "" && deployfile.EnvironmentFileName(environment) != "deploy."+environment+".yaml" {
 			t.Errorf("the file of %s is %s", environment, deployfile.EnvironmentFileName(environment))
@@ -599,8 +597,8 @@ func TestADeployFileIsReadAloneAndAnEnvironmentsFileOnlyWhenItIsNamed(t *testing
 	}
 
 	alone := appFiles(t, map[string]string{deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n"})
-	if app, err := deployfile.Read(alone, ""); err != nil || app.Cluster != "" || app.App.Environment != "main" || app.App.Project != "shop" {
-		t.Errorf("Read of a deploy file alone, which names no cluster: %+v, %v", app, err)
+	if app, err := deployfile.Read(alone, ""); err != nil || app.App.Environment != "main" || app.App.Project != "shop" {
+		t.Errorf("Read of a deploy file alone: %+v, %v", app, err)
 	}
 	_, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, host: a.example.com}}\n"}), "")
 	if err == nil || !strings.HasSuffix(err.Error(), "deploy.yaml: containers: web: host: give the port the container serves HTTP on too") || strings.Contains(err.Error(), " with ") {
@@ -608,25 +606,55 @@ func TestADeployFileIsReadAloneAndAnEnvironmentsFileOnlyWhenItIsNamed(t *testing
 	}
 }
 
-func TestAClusterKeyInAnEnvironmentsFileNeverLeavesTheDeployFilesCluster(t *testing.T) {
-	const base = "project: shop\nenvironment: main\nname: web\ncluster: prod\ncontainers: {web: {image: nginx}}\n"
-	for _, environment := range []string{"cluster:\n", "cluster: ~\n", "cluster: null\n", "cluster: ''\n", "cluster: {}\n", "cluster: []\n", "c: &c ~\ncluster: *c\n"} {
-		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.staging.yaml": environment})
-		if app, err := deployfile.Read(dir, "staging"); err == nil {
-			t.Errorf("Read with %q in the environment's file: the cluster %q, want it refused", environment, app.Cluster)
+func TestAClusterKeyInADeployOrEnvironmentFileIsRefused(t *testing.T) {
+	const valid = "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n"
+	cases := []string{
+		"cluster: prod\n",
+		"cluster: acme/prod\n",
+		"cluster:\n",
+		"cluster: ~\n",
+		"cluster: null\n",
+		"cluster: ''\n",
+		"cluster: {}\n",
+		"cluster: []\n",
+		"c: &c prod\ncluster: *c\n",
+		"k: &k cluster\n*k: prod\n",
+		"base: &b {cluster: prod}\n<<: *b\n",
+	}
+	wantMsg := "a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>"
+	for _, snippet := range cases {
+		baseDir := appFiles(t, map[string]string{deployfile.FileName: valid + snippet})
+		if _, err := deployfile.Read(baseDir, ""); err == nil || !strings.Contains(err.Error(), "deploy.yaml: cluster: "+wantMsg) {
+			t.Errorf("Read with %q in deploy.yaml: %v, want refusal %q", snippet, err, wantMsg)
 		}
-		if ref, err := deployfile.ReadRef(dir, "staging"); err == nil || !strings.Contains(err.Error(), "deploy.staging.yaml: ") {
-			t.Errorf("ReadRef with %q in the environment's file: the cluster %q, %v, want it refused", environment, ref.Cluster, err)
+		if _, err := deployfile.ReadRef(baseDir, ""); err == nil || !strings.Contains(err.Error(), "deploy.yaml: cluster: "+wantMsg) {
+			t.Errorf("ReadRef with %q in deploy.yaml: %v, want refusal %q", snippet, err, wantMsg)
+		}
+
+		bothDir := appFiles(t, map[string]string{deployfile.FileName: valid + snippet, "deploy.staging.yaml": "environment: staging\n"})
+		if _, err := deployfile.Read(bothDir, "staging"); err == nil || !strings.Contains(err.Error(), "deploy.yaml: cluster: "+wantMsg) {
+			t.Errorf("Read with %q in deploy.yaml alongside deploy.staging.yaml: %v, want refusal %q", snippet, err, wantMsg)
+		}
+		if _, err := deployfile.ReadRef(bothDir, "staging"); err == nil || !strings.Contains(err.Error(), "deploy.yaml: cluster: "+wantMsg) {
+			t.Errorf("ReadRef with %q in deploy.yaml alongside deploy.staging.yaml: %v, want refusal %q", snippet, err, wantMsg)
+		}
+
+		envDir := appFiles(t, map[string]string{deployfile.FileName: valid, "deploy.staging.yaml": snippet})
+		if _, err := deployfile.Read(envDir, "staging"); err == nil || !strings.Contains(err.Error(), "deploy.staging.yaml: cluster: "+wantMsg) {
+			t.Errorf("Read with %q in deploy.staging.yaml: %v, want refusal %q", snippet, err, wantMsg)
+		}
+		if _, err := deployfile.ReadRef(envDir, "staging"); err == nil || !strings.Contains(err.Error(), "deploy.staging.yaml: cluster: "+wantMsg) {
+			t.Errorf("ReadRef with %q in deploy.staging.yaml: %v, want refusal %q", snippet, err, wantMsg)
 		}
 	}
 }
 
 func TestReadRefRefusesAFileOfMoreThanOneDocument(t *testing.T) {
-	const base = "project: shop\nenvironment: main\nname: web\ncluster: prod\ncontainers: {web: {image: nginx}}\n"
+	const base = "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n"
 	for name, files := range map[string][2]string{
-		"the environment's file, its cluster in the second": {base, "{}\n---\ncluster: staging\n"},
-		"the environment's file, the second empty":          {base, "cluster: staging\n---\n"},
-		"the deploy file": {base + "---\nname: other\n", ""},
+		"the environment's file, its environment in the second": {base, "{}\n---\nenvironment: staging\n"},
+		"the environment's file, the second empty":              {base, "environment: staging\n---\n"},
+		"the deploy file":                                       {base + "---\nname: other\n", ""},
 	} {
 		dir := appFiles(t, map[string]string{deployfile.FileName: files[0], "deploy.staging.yaml": files[1]})
 		if ref, err := deployfile.ReadRef(dir, "staging"); err == nil || !strings.HasSuffix(err.Error(), "more than one YAML document") {
@@ -774,17 +802,17 @@ func TestReadAndReadRefRefuseWhatAFileMayNotHold(t *testing.T) {
 		"a project that isn't a name":                        {"project: Shop\n" + rest, "", `deploy.yaml: project: "Shop" may hold only lowercase letters, digits and hyphens`},
 		"a project that starts in digits":                    {"project: 1shop\n" + rest, "", `deploy.yaml: project: "1shop" must start with a letter`},
 		"a project that is a list":                           {"project: [shop]\n" + rest, "", "deploy.yaml: "},
-		"a cluster in the deploy file that isn't a ref":      {"project: shop\nenvironment: main\ncluster: a/b/c\n" + rest, "", "deploy.yaml: cluster: "},
-		"an empty cluster in the deploy file":                {"project: shop\nenvironment: main\ncluster: ''\n" + rest, "", "deploy.yaml: cluster: "},
+		"a cluster in the deploy file":                       {"project: shop\nenvironment: main\ncluster: prod\n" + rest, "", "deploy.yaml: cluster: a deploy file doesn't name a cluster"},
+		"an empty cluster in the deploy file":                {"project: shop\nenvironment: main\ncluster: ''\n" + rest, "", "deploy.yaml: cluster: a deploy file doesn't name a cluster"},
 		"a project in the environment's":                     {"project: shop\nenvironment: main\n" + rest, "project: shop\nenvironment: main\n", "deploy.prod.yaml: project: deploy.yaml gives it"},
 		"another project there":                              {"project: shop\nenvironment: main\n" + rest, "project: other\n", "deploy.prod.yaml: project: deploy.yaml gives it"},
 		"a name in the environment's":                        {"project: shop\nenvironment: main\n" + rest, "name: web\n", "deploy.prod.yaml: name: deploy.yaml gives it"},
 		"a name there through a merge":                       {"project: shop\nenvironment: main\n" + rest, "x: &x {name: api}\n<<: *x\n", "deploy.prod.yaml: name: deploy.yaml gives it"},
-		"a cluster that isn't a ref":                         {"project: shop\nenvironment: main\n" + rest, "cluster: a/b/c\n", "deploy.prod.yaml: cluster: "},
-		"an empty cluster":                                   {"project: shop\nenvironment: main\n" + rest, "cluster: ''\n", "deploy.prod.yaml: cluster: "},
-		"a cluster without a value":                          {"project: shop\nenvironment: main\n" + rest, "cluster:\n", "deploy.prod.yaml: cluster: "},
-		"a cluster that is a map":                            {"project: shop\nenvironment: main\n" + rest, "cluster: {ref: prod}\n", "deploy.prod.yaml: cluster: "},
-		"a cluster key without a value in the deploy file":   {"project: shop\nenvironment: main\ncluster:\n" + rest, "", "deploy.yaml: cluster: "},
+		"a cluster in the environment's":                     {"project: shop\nenvironment: main\n" + rest, "cluster: prod\n", "deploy.prod.yaml: cluster: a deploy file doesn't name a cluster"},
+		"an empty cluster in the environment's":              {"project: shop\nenvironment: main\n" + rest, "cluster: ''\n", "deploy.prod.yaml: cluster: a deploy file doesn't name a cluster"},
+		"a cluster without a value":                          {"project: shop\nenvironment: main\n" + rest, "cluster:\n", "deploy.prod.yaml: cluster: a deploy file doesn't name a cluster"},
+		"a cluster that is a map":                            {"project: shop\nenvironment: main\n" + rest, "cluster: {ref: prod}\n", "deploy.prod.yaml: cluster: a deploy file doesn't name a cluster"},
+		"a cluster key without a value in the deploy file":   {"project: shop\nenvironment: main\ncluster:\n" + rest, "", "deploy.yaml: cluster: a deploy file doesn't name a cluster"},
 		"a project key without a value in the environment's": {"project: shop\nenvironment: main\n" + rest, "project:\n", "deploy.prod.yaml: project: deploy.yaml gives it"},
 		"a name key without a value in the environment's":    {"project: shop\nenvironment: main\n" + rest, "name: ~\n", "deploy.prod.yaml: name: deploy.yaml gives it"},
 		"a project without a value":                          {"project:\n" + rest, "", "deploy.yaml: project: give the project the app belongs to"},
@@ -804,11 +832,11 @@ func TestReadAndReadRefRefuseWhatAFileMayNotHold(t *testing.T) {
 
 func TestReadRefusesAnEnvironmentsFile(t *testing.T) {
 	for name, tc := range map[string]struct{ environment, want string }{
-		"an unknown key":                    {"cluster: acme/prod\nreplicas: 2\n", "deploy.prod.yaml: "},
+		"an unknown key":                    {"environment: prod\nreplicas: 2\n", "deploy.prod.yaml: "},
 		"a container's unknown key":         {"containers: {web: {ports: [80]}}\n", "deploy.prod.yaml: "},
 		"a value of another type":           {"containers: {web: {port: eighty}}\n", "deploy.prod.yaml: "},
 		"a list":                            {"[a]\n", "deploy.prod.yaml: "},
-		"a second document":                 {"cluster: acme/prod\n---\ncluster: acme/prod\n", "deploy.prod.yaml: more than one YAML document"},
+		"a second document":                 {"environment: prod\n---\nenvironment: prod\n", "deploy.prod.yaml: more than one YAML document"},
 		"a merged app that isn't one":       {"containers: {worker: {host: w.example}}\n", "deploy.yaml with deploy.prod.yaml: containers: worker: host: give the port the container serves HTTP on too"},
 		"a host two containers end up with": {"containers: {web: {host: a.example}, api: {image: nginx, port: 80, host: a.example}}\n", "containers: web: host: a.example is api's already"},
 		"a container made empty":            {"containers: {web: }\n", "deploy.yaml with deploy.prod.yaml: containers: web: give one of build and image"},
@@ -857,7 +885,6 @@ func TestReadWantsTheEnvironmentsFile(t *testing.T) {
 
 type overrides struct {
 	Nothing                    bool
-	Cluster                    string
 	Host                       string
 	Port, Replicas, WorkerSize int
 	Command, Secrets           []string
@@ -874,7 +901,6 @@ func (overrides) Generate(r *rand.Rand, _ int) reflect.Value {
 		return slices.Compact(slices.Sorted(slices.Values(out)))
 	}
 	o := overrides{
-		Cluster:    []string{"", "prod", "acme/prod"}[r.Intn(3)],
 		Host:       []string{"", "shop.example", "a.b.example"}[r.Intn(3)],
 		Port:       r.Intn(3) * 4040,
 		Replicas:   r.Intn(4),
@@ -900,9 +926,6 @@ func (o overrides) file() string {
 		return ""
 	}
 	var b strings.Builder
-	if o.Cluster != "" {
-		fmt.Fprintf(&b, "cluster: %s\n", o.Cluster)
-	}
 	b.WriteString("containers:\n  web:\n    stop_delay: 7\n")
 	if o.Host != "" {
 		fmt.Fprintf(&b, "    host: %s\n", o.Host)
@@ -974,7 +997,6 @@ secrets: [DB_PASSWORD]
 		worker := model.Container{Name: "worker", Command: []string{"bin/worker"}, Replicas: max(o.WorkerSize, 1)}
 		want := &deployfile.File{
 			App:     model.App{Project: "shop", Environment: "main", Name: "web"},
-			Cluster: o.Cluster,
 			Builds:  map[string]deployfile.Build{"web": build, "worker": build},
 			Secrets: []string{"DB_PASSWORD"},
 			Dir:     dir,
@@ -1168,8 +1190,8 @@ func FuzzEnvironment(f *testing.F) {
 		if (err == nil) != read || (refErr == nil) != read {
 			t.Fatalf("of the environment %q, Read: %v, ReadRef: %v; prod alone has a file", environment, err, refErr)
 		}
-		if err == nil && (app.App.Environment != "main" || (app.Cluster == "acme/prod") != (environment == "prod")) {
-			t.Fatalf("the app read is of the environment %q, on the cluster %q", app.App.Environment, app.Cluster)
+		if err == nil && ((app.App.Environment == "prod") != (environment == "prod")) {
+			t.Fatalf("the app read is of the environment %q for %q", app.App.Environment, environment)
 		}
 	})
 }
@@ -1236,18 +1258,34 @@ func FuzzRead(f *testing.F) {
 	f.Add("project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, env: &e {A: *e}}}\n", "containers: {web: {env: &e {A: *e}}}\n")
 	f.Add("project: acme\nenvironment: main\nname: web\ncontainers: &c {web: {image: i}, api: *c}\n", "containers: &c {web: {image: i}, api: *c}\n")
 	f.Add("a: &a [b]\nproject: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, env: {A: {secret: *a}}}}", "[a]")
+	f.Add(sample+"cluster: prod\n", "")
+	f.Add(sample, "cluster: prod\n")
+	f.Add(sample+"cluster:\n", "")
+	f.Add(sample, "x: &x {cluster: prod}\n<<: *x\n")
+	f.Add("k: &k cluster\n*k: prod\n"+sample, "")
 	f.Fuzz(func(t *testing.T, base, environment string) {
 		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment})
 		ref, refErr := deployfile.ReadRef(dir, "prod")
 		app, err := deployfile.Read(dir, "prod")
 		if err != nil {
+			if strings.Contains(err.Error(), "a deploy file doesn't name a cluster") && refErr == nil {
+				t.Fatalf("Read refused cluster (%v) but ReadRef succeeded: %+v", err, ref)
+			}
 			return
 		}
 		if refErr != nil {
 			t.Fatalf("Read succeeded but ReadRef failed: %v", refErr)
 		}
-		if ref.Project != app.App.Project || ref.Environment != app.App.Environment || ref.Name != app.App.Name || ref.Cluster != app.Cluster {
-			t.Fatalf("ReadRef %+v != Read (%s, %s, %s, %s)", ref, app.App.Project, app.App.Environment, app.App.Name, app.Cluster)
+		for _, content := range []string{base, environment} {
+			var top map[string]any
+			if uerr := yaml.Unmarshal([]byte(content), &top); uerr == nil {
+				if _, hasCluster := top["cluster"]; hasCluster {
+					t.Fatalf("Read accepted a file with a cluster key")
+				}
+			}
+		}
+		if ref.Project != app.App.Project || ref.Environment != app.App.Environment || ref.Name != app.App.Name {
+			t.Fatalf("ReadRef %+v != Read (%s, %s, %s)", ref, app.App.Project, app.App.Environment, app.App.Name)
 		}
 		if err := deployfile.CheckName(app.App.Name); err != nil {
 			t.Fatalf("a file is read whose name isn't one: %v", err)

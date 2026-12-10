@@ -52,7 +52,7 @@ func console(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl cluster node-add", d.Cluster.Ref)
+		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
 	}
 	step := r.Step("Connecting to " + d.Cluster.Ref)
 	cpClient, err := dialNode(ctx, env, cp)

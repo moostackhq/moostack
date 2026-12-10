@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -35,7 +34,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		p.header(d.Cluster.Ref, d.Cluster.K3s, "")
 		if len(nodes) > 0 {
 			p.dirNodes(nodes)
-			return errors.New("the cluster directory has nodes but no control plane")
+			return fmt.Errorf("cluster %s has nodes in its directory but no control plane", d.Cluster.Ref)
 		}
 		fmt.Fprintln(env.Stdout, "\nNo nodes.")
 		return nil
@@ -44,7 +43,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		p.header(d.Cluster.Ref, d.Cluster.K3s, "")
 		p.dirNodes(nodes)
-		return fmt.Errorf("the control plane can't be reached, so this is the cluster directory alone: %w", err)
+		return fmt.Errorf("the control plane of %s can't be reached, so this is the cluster directory alone: %w", d.Cluster.Ref, err)
 	}
 	defer cpClient.Close()
 
@@ -117,7 +116,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 				cordoned:  seen.Cordoned,
 				cols:      [6]string{tui.Clean(seen.Name), "", tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), tui.Clean(seen.Address)},
 			})
-			drift = append(drift, seen.Name+" is on the cluster but not in the cluster directory; remove it with mooctl cluster node-remove "+seen.Name)
+			drift = append(drift, seen.Name+" is on "+d.Cluster.Ref+" but not in the cluster directory; remove it with mooctl -c "+d.Cluster.Ref+" cluster node-remove "+seen.Name)
 		}
 	}
 

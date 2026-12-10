@@ -72,6 +72,7 @@ func secretCommand(env Env) *cli.Command {
 type secretSession struct {
 	env      Env
 	cmd      *cli.Command
+	cluster  string
 	path     string
 	terminal terminal.Terminal
 	args     []string
@@ -108,6 +109,7 @@ func secretAction(env Env, nargs int, changes bool, run func(*secretSession) err
 		s := &secretSession{
 			env:      env,
 			cmd:      cmd,
+			cluster:  d.Cluster.Ref,
 			path:     filepath.Join(d.Path, secretstore.FileName),
 			terminal: t,
 			args:     cmd.Args().Slice(),
@@ -146,7 +148,7 @@ func commitSecrets(ctx context.Context, env Env, dir, message string) error {
 func (s *secretSession) open() (*secretstore.Store, error) {
 	store, err := secretstore.Unlock(s.path, keyOptions(s.env, s.cmd, s.terminal))
 	if errors.Is(err, secretstore.ErrNoStore) {
-		return nil, fmt.Errorf("%w; create one with mooctl secret init", err)
+		return nil, fmt.Errorf("%w on %s; create one with mooctl -c %s secret init", err, s.cluster, s.cluster)
 	}
 	return store, err
 }
@@ -214,7 +216,7 @@ func secretView(s *secretSession) error {
 	}
 	data, err := secretedit.View(store)
 	if errors.Is(err, secretedit.ErrUnreadable) {
-		return fmt.Errorf("%w with mooctl secret edit", err)
+		return fmt.Errorf("%w on %s with mooctl -c %s secret edit", err, s.cluster, s.cluster)
 	}
 	if err != nil {
 		return err

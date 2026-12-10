@@ -18,6 +18,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/deployfile"
+	"github.com/moostackhq/moostack/internal/filelock"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
@@ -78,7 +79,7 @@ func New(env Env) *cli.Command {
 			&cli.StringFlag{
 				Name:    "cluster",
 				Aliases: []string{"c"},
-				Usage:   "the cluster ref, name or prefix/name; without it, the cluster of the deploy.yaml in the current directory, or else the default cluster",
+				Usage:   "the cluster ref, name or prefix/name; without it, the active cluster",
 			},
 			&cli.StringFlag{
 				Name:    "dir",
@@ -153,7 +154,7 @@ func refDir(env Env, cmd *cli.Command, s string) (clusterdir.Ref, string, error)
 func dirFlag(cmd *cli.Command) (string, error) {
 	d := cmd.String("dir")
 	if d != "" {
-		return d, nil
+		return filepath.Clean(d), nil
 	}
 	if v, ok := os.LookupEnv("MOOCTL_DIR"); ok && v == "" {
 		return "", errors.New("MOOCTL_DIR is set to nothing; unset it, or give a cluster directory")
@@ -185,7 +186,7 @@ func notHere(err error, command, environment string) error {
 	return err
 }
 
-func clusterPath(env Env, cmd *cli.Command, named func() (string, error)) (string, error) {
+func clusterPath(env Env, cmd *cli.Command) (string, error) {
 	d, err := dirFlag(cmd)
 	if err != nil {
 		return "", err
@@ -198,34 +199,29 @@ func clusterPath(env Env, cmd *cli.Command, named func() (string, error)) (strin
 		return "", errors.New("-c is empty; give a cluster ref")
 	}
 	if ref == "" {
-		if ref, err = named(); err != nil {
-			return "", err
-		}
-	}
-	if ref == "" {
-		def, err := defaultCluster(env)
+		active, err := activeCluster(env)
 		if err != nil {
 			return "", err
 		}
-		if def == "" {
-			return "", errors.New("which cluster? pass -c <cluster ref>, set a default with mooctl cluster use <cluster ref>, or run mooctl in an app's directory, whose deploy.yaml names its cluster")
+		if active == "" {
+			return "", errors.New("which cluster? pass -c <cluster ref>, or set an active cluster with mooctl cluster use <cluster ref>")
 		}
-		ref = def
+		ref = active
 	}
 	_, dir, err := refDir(env, cmd, ref)
 	return dir, err
 }
 
-func defaultFile(env Env) (string, error) {
+func activeFile(env Env) (string, error) {
 	r, err := root(env)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(filepath.Dir(r), "default-cluster"), nil
+	return filepath.Join(filepath.Dir(r), "active-cluster"), nil
 }
 
-func defaultCluster(env Env) (string, error) {
-	path, err := defaultFile(env)
+func activeCluster(env Env) (string, error) {
+	path, err := activeFile(env)
 	if err != nil {
 		return "", err
 	}
@@ -237,39 +233,57 @@ func defaultCluster(env Env) (string, error) {
 		return "", err
 	}
 	ref := strings.TrimSpace(string(data))
-	if _, err := clusterdir.ParseRef(ref); err != nil {
-		return "", fmt.Errorf("%s: %w", path, err)
+	parsed, err := clusterdir.ParseRef(ref)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w; set one with mooctl cluster use <cluster ref>", path, err)
 	}
-	return ref, nil
+	return parsed.String(), nil
 }
 
-func setDefaultCluster(env Env, ref clusterdir.Ref) error {
-	path, err := defaultFile(env)
+func setActiveCluster(env Env, ref clusterdir.Ref) error {
+	path, err := activeFile(env)
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	unlock, err := filelock.Lock(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return clusterdir.WriteFile(path, []byte(ref.String()+"\n"))
 }
 
+func clearActiveCluster(env Env, ref clusterdir.Ref) (bool, error) {
+	if active, err := activeCluster(env); err == nil && active != ref.String() {
+		return false, nil
+	}
+	path, err := activeFile(env)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(filepath.Dir(path)); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	unlock, err := filelock.Lock(path + ".lock")
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	active, err := activeCluster(env)
+	if err != nil || active != ref.String() {
+		return false, nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
+}
+
 func openCluster(env Env, cmd *cli.Command) (*clusterdir.Dir, error) {
-	return openClusterNamed(env, cmd, func() (string, error) {
-		ref, err := deployfile.ReadRef(env.dir(), "")
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", nil
-		}
-		return ref.Cluster, err
-	})
-}
-
-func openClusterOf(env Env, cmd *cli.Command, cluster string) (*clusterdir.Dir, error) {
-	return openClusterNamed(env, cmd, func() (string, error) { return cluster, nil })
-}
-
-func openClusterNamed(env Env, cmd *cli.Command, named func() (string, error)) (*clusterdir.Dir, error) {
-	path, err := clusterPath(env, cmd, named)
+	path, err := clusterPath(env, cmd)
 	if err != nil {
 		return nil, err
 	}

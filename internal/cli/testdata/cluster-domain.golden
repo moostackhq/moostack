@@ -1,5 +1,5 @@
 $ mooctl cluster domain 
-Error: cluster prod has no cluster domain; set one with mooctl cluster domain <domain>
+Error: cluster prod has no cluster domain; set one with mooctl -c prod cluster domain <domain>
 $ mooctl cluster domain c1.example.com
 Giving prod the domain c1.example.com
 Looking up console.c1.example.com...
@@ -41,7 +41,7 @@ Removing the console's route at console.c2.example.com...
 Removing the default hosts...
 Removed the cluster domain c2.example.com
 $ mooctl cluster domain 
-Error: cluster prod has no cluster domain; set one with mooctl cluster domain <domain>
+Error: cluster prod has no cluster domain; set one with mooctl -c prod cluster domain <domain>
 $ mooctl cluster domain --remove --yes
 Removing the domain of prod
 Connecting to prod...
@@ -63,6 +63,6 @@ OPTIONS:
    --help, -h  show help
 
 GLOBAL OPTIONS:
-   --cluster string, -c string  the cluster ref, name or prefix/name; without it, the cluster of the deploy.yaml in the current directory, or else the default cluster
+   --cluster string, -c string  the cluster ref, name or prefix/name; without it, the active cluster
    --dir string, -C string      the cluster directory, instead of the one the cluster ref names [$MOOCTL_DIR]
    --ssh-key string             the private key file to read the secret store with, instead of finding one in ~/.ssh

@@ -64,7 +64,7 @@ func TestLogsPrintsTheAppsLogsAsAskedFor(t *testing.T) {
 	}
 }
 
-func TestLogsAreThoseOfTheClusterOfTheEnvironmentNamed(t *testing.T) {
+func TestLogsUsesTheActiveClusterOrCFlagAndRefusesClusterInDeployFile(t *testing.T) {
 	c, home := logging(t)
 	os.WriteFile("deploy.staging.yaml", []byte("cluster: nowhere\n"), 0o644)
 	os.WriteFile("deploy.dev.yaml", nil, 0o644)
@@ -72,17 +72,20 @@ func TestLogsAreThoseOfTheClusterOfTheEnvironmentNamed(t *testing.T) {
 		var out bytes.Buffer
 		env := fakeEnvFor(c, home, nil)
 		env.Stdout = &out
-		err := New(env).Run(t.Context(), append([]string{"mooctl", "logs"}, args...))
+		err := New(env).Run(t.Context(), append([]string{"mooctl"}, args...))
 		return out.String(), err
 	}
 	const lines = "[pod/web-1/web] a log line\n[pod/web-2/web] another\n"
-	for _, args := range [][]string{nil, {"prod"}, {"dev"}} {
+	for _, args := range [][]string{{"logs"}, {"logs", "prod"}, {"logs", "dev"}} {
 		if out, err := run(args...); err != nil || out != lines {
-			t.Errorf("logs %q: %v, printed %q", args, err, out)
+			t.Errorf("%q: %v, printed %q", args, err, out)
 		}
 	}
-	if out, err := run("staging"); err == nil || !strings.Contains(err.Error(), "there is no cluster directory at") || !strings.Contains(err.Error(), "nowhere") || out != "" {
-		t.Errorf("logs staging: %v, printed %q, want it to look for staging's cluster", err, out)
+	if out, err := run("logs", "staging"); err == nil || !strings.Contains(err.Error(), "deploy.staging.yaml: cluster:") || out != "" {
+		t.Errorf("logs staging with cluster key: %v, printed %q, want cluster refusal", err, out)
+	}
+	if out, err := run("-c", "nowhere", "logs"); err == nil || !strings.Contains(err.Error(), "there is no cluster directory at") || !strings.Contains(err.Error(), "nowhere") || out != "" {
+		t.Errorf("-c nowhere logs: %v, printed %q, want missing cluster dir", err, out)
 	}
 }
 
@@ -130,7 +133,7 @@ func TestLogsRefusals(t *testing.T) {
 
 	c.orch.Fail("Logs", orchestrator.ErrNoReplicas)
 	for _, args := range [][]string{nil, {"-f", "prod"}} {
-		if stdout, stderr, err := logsOn(t.Context(), c, home, args...); err == nil || err.Error() != "web has no pods" || stdout != "" || stderr != "" {
+		if stdout, stderr, err := logsOn(t.Context(), c, home, args...); err == nil || err.Error() != "web on prod has no pods" || stdout != "" || stderr != "" {
 			t.Errorf("logs %q of an app without replicas: %v, printed %q and %q", args, err, stdout, stderr)
 		}
 	}
@@ -150,5 +153,13 @@ func TestLogsInterruptedExitsWithoutAnError(t *testing.T) {
 		if err != nil || stdout != "" || stderr != "" {
 			t.Errorf("logs %q interrupted: %v, printed %q on stdout and %q on stderr, want nothing", follow, err, stdout, stderr)
 		}
+	}
+}
+
+func TestLogsDialFailureNamesCluster(t *testing.T) {
+	c, home := logging(t)
+	c.hosts["root@h1"].unreachable = true
+	if _, _, err := logsOn(t.Context(), c, home); err == nil || !strings.Contains(err.Error(), "connecting to prod:") {
+		t.Errorf("logs dial failure = %v, want error naming prod", err)
 	}
 }

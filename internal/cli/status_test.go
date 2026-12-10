@@ -119,7 +119,7 @@ func TestStatusOfAControlPlaneThatCantBeReachedIsTheClusterDirectoryAlone(t *tes
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	c.hosts["root@h1"].unreachable = true
 	out, err := status(t, c, home)
-	if err == nil || err.Error() != "the control plane can't be reached, so this is the cluster directory alone: node1: connecting to root@h1: no route to host" {
+	if err == nil || err.Error() != "the control plane of prod can't be reached, so this is the cluster directory alone: node1: connecting to root@h1: no route to host" {
 		t.Errorf("status: %v", err)
 	}
 	golden(t, "status-unreachable.golden", out)
@@ -262,7 +262,7 @@ func TestStatusOfADirectoryWithNodesButNoControlPlaneIsTheClusterDirectoryAlone(
 	}
 	hosts := c.orch.hosts
 	out, err := status(t, c, home)
-	if err == nil || err.Error() != "the cluster directory has nodes but no control plane" {
+	if err == nil || err.Error() != "cluster prod has nodes in its directory but no control plane" {
 		t.Errorf("status: %v", err)
 	}
 	golden(t, "status-no-control-plane.golden", out)

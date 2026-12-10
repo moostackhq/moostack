@@ -44,7 +44,7 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	if tail < -1 {
 		return fmt.Errorf("--tail %d: it is a number of lines, or -1 for all", tail)
 	}
-	d, err := openClusterOf(env, cmd, ref.Cluster)
+	d, err := openCluster(env, cmd)
 	if err != nil {
 		return err
 	}
@@ -59,7 +59,10 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	defer stop()
 	c, err := dialNode(ctx, env, cp)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return err
+		}
+		return fmt.Errorf("connecting to %s: %w", d.Cluster.Ref, err)
 	}
 	defer c.Close()
 	err = orchestratorThrough(env, c).Logs(ctx, model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}, orchestrator.LogOptions{Tail: tail, Follow: cmd.Bool("follow")}, env.Stdout)
@@ -69,7 +72,7 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	case errors.Is(err, orchestrator.ErrNoApp):
 		return fmt.Errorf("there is no app %s on %s", app, d.Cluster.Ref)
 	case errors.Is(err, orchestrator.ErrNoReplicas):
-		return fmt.Errorf("%s has no pods", app)
+		return fmt.Errorf("%s on %s has no pods", app, d.Cluster.Ref)
 	case err != nil:
 		return err
 	}

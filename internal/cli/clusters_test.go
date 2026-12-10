@@ -71,7 +71,7 @@ func TestClusterListShowsEveryClusterItsNodesAndTheDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	want := "CLUSTER       NODES  DEFAULT\nacme/staging  0      \nprod          2      yes\n"
+	want := "CLUSTER       NODES  ACTIVE\nacme/staging  0      yes\nprod          2      \n"
 	if out != want {
 		t.Errorf("list:\n%s\nwant:\n%s", out, want)
 	}
@@ -85,20 +85,20 @@ func TestClusterListWithoutClusters(t *testing.T) {
 	}
 }
 
-func TestClusterInitSaysWhichClusterIsTheDefault(t *testing.T) {
+func TestClusterInitSaysWhichClusterIsActive(t *testing.T) {
 	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
 	out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "first")
-	if err != nil || !strings.HasPrefix(out, "Created cluster first\nDefault cluster: first\n") {
+	if err != nil || !strings.HasPrefix(out, "Created cluster first\nActive cluster: first\n") {
 		t.Fatalf("init = %v\n%s", err, out)
 	}
 	out, err = mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "second")
-	if err != nil || !strings.HasPrefix(out, "Created cluster second\nDefault cluster: first\n") {
+	if err != nil || !strings.HasPrefix(out, "Created cluster second\nActive cluster: second\n") {
 		t.Fatalf("init = %v\n%s", err, out)
 	}
 	out, err = mooctl(t, home, home, "--ssh-key", key, "-C", filepath.Join(home, "elsewhere"), "cluster", "init", "third")
-	if err != nil || !strings.HasPrefix(out, "Created cluster third\n") || strings.Contains(out, "Default cluster") {
+	if err != nil || !strings.HasPrefix(out, "Created cluster third\n") || strings.Contains(out, "Active cluster") {
 		t.Fatalf("init = %v\n%s", err, out)
 	}
 }
@@ -110,8 +110,8 @@ func TestNodeAndAppCommandsNameTheirClusterFirst(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"cluster", "node-add", "root@h1"}, "Connecting to root@h1...\nAdding node1 to prod ("},
-		{[]string{"cluster", "node-add", "root@h2"}, "Connecting to root@h2...\nAdding node2 to prod ("},
+		{[]string{"cluster", "node-add", "root@h1"}, "Connecting to root@h1 for prod...\nAdding node1 to prod ("},
+		{[]string{"cluster", "node-add", "root@h2"}, "Connecting to root@h2 for prod...\nAdding node2 to prod ("},
 		{[]string{"cluster", "node-remove", "node2"}, "Removing node2 from prod\n"},
 		{[]string{"cluster", "node-remove", "node1", "--yes"}, "Removing node1 from prod\n"},
 	} {
@@ -137,7 +137,7 @@ func TestClusterRemoveUninstallsEveryNodeAndDeletesTheDirectory(t *testing.T) {
 		"- the cluster directory " + dir + " is deleted, with its secret store\n",
 		"This can't be undone. Type the cluster's name to remove it: ",
 		"Uninstalling k3s from node2...\nUninstalling k3s from node1...\n",
-		"Removed cluster prod\nDefault cluster: none\n",
+		"Removed cluster prod\nActive cluster: none\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
@@ -167,18 +167,21 @@ func TestClusterRemoveUninstallsEveryNodeAndDeletesTheDirectory(t *testing.T) {
 	}
 }
 
-func TestClusterRemoveKeepsTheDefaultAndThePrefixOfOtherClusters(t *testing.T) {
+func TestClusterRemoveKeepsTheActiveClusterAndThePrefixOfOtherClusters(t *testing.T) {
 	t.Parallel()
 	c, home := fakeProd(t)
 	key := filepath.Join(home, "id_ed25519")
 	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "other"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
+	if out, err := mooctl(t, home, home, "cluster", "use", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
 	out, err := typing(t, c, home, []string{"other"}, "cluster", "remove", "other")
 	if err != nil || !strings.HasSuffix(out, "Removed cluster other\n") {
 		t.Fatalf("remove = %v\n%s", err, out)
 	}
-	if out, err := mooctl(t, home, home, "cluster", "list"); err != nil || out != "CLUSTER  NODES  DEFAULT\nprod     0      yes\n" {
+	if out, err := mooctl(t, home, home, "cluster", "list"); err != nil || out != "CLUSTER  NODES  ACTIVE\nprod     0      yes\n" {
 		t.Errorf("list = %v\n%s", err, out)
 	}
 }
@@ -393,7 +396,7 @@ func TestAClusterRemovalWhoseUninstallFailsKeepsTheDirectory(t *testing.T) {
 		return nil
 	}
 	out, err := typing(t, c, home, []string{"prod"}, "cluster", "remove", "prod")
-	if err == nil || err.Error() != "uninstalling from node1: exit 3; run cluster remove again" {
+	if err == nil || err.Error() != "uninstalling from node1 on prod: exit 3; run mooctl cluster remove prod again" {
 		t.Fatalf("remove = %v\n%s", err, out)
 	}
 	if _, err := os.Stat(dir); err != nil || c.hosts["root@h2"].k3s {
@@ -408,6 +411,25 @@ func TestAClusterRemovalWhoseUninstallFailsKeepsTheDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) || left(c.hosts["root@h1"]) != "" {
 		t.Errorf("run again, the cluster directory: %v, and h1 still has %q", err, left(c.hosts["root@h1"]))
+	}
+}
+
+func TestClusterRemoveUnreachableUninstallFailureHintsUnreachableFlag(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+	c.hosts["root@h2"].unreachable = true
+	c.orch.onUninstall = func(string) error { return errors.New("exit 3") }
+
+	out, err := typing(t, c, home, []string{"prod"}, "cluster", "remove", "--unreachable", "prod")
+	want := "uninstalling from node1 on prod: exit 3; run mooctl cluster remove --unreachable prod again"
+	if err == nil || err.Error() != want {
+		t.Fatalf("remove --unreachable with failing uninstall = %v, want %q\n%s", err, want, out)
+	}
+	c.orch.onUninstall = nil
+	if out, err := typing(t, c, home, []string{"prod"}, "cluster", "remove", "--unreachable", "prod"); err != nil {
+		t.Fatalf("rerunning hinted command: %v\n%s", err, out)
 	}
 }
 
@@ -606,7 +628,7 @@ func TestClusterRemovePrintsItsResultOnStandardOutputAndTheRestOnStandardErrorAn
 	if err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "--unreachable", "prod"}); err != nil {
 		t.Fatal(err)
 	}
-	if want := "Removed cluster prod\nDefault cluster: none\n"; stdout.String() != want {
+	if want := "Removed cluster prod\nActive cluster: none\n"; stdout.String() != want {
 		t.Errorf("standard output:\n%s\nwant:\n%s", stdout.String(), want)
 	}
 	if want := "Connecting to prod...\n  node1: connected\n  node2: connecting to root@h2: no route to host\nUninstalling k3s from node1...\nWarning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall it there.\n"; stderr.String() != want {

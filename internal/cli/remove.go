@@ -37,7 +37,7 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 		env.Exit(code)
 	})
 	defer stop()
-	d, err := openClusterOf(env, cmd, ref.Cluster)
+	d, err := openCluster(env, cmd)
 	if err != nil {
 		return err
 	}
@@ -190,7 +190,7 @@ func removeEnvironment(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	case now.ID != asked.ID || !slices.Equal(now.Apps, asked.Apps):
 		checking.Fail()
-		return fmt.Errorf("%s changed since the question; nothing was removed", named)
+		return fmt.Errorf("%s on %s changed since the question; nothing was removed", named, d.Cluster.Ref)
 	}
 	checking.Done()
 
@@ -210,7 +210,7 @@ func removeEnvironment(ctx context.Context, env Env, cmd *cli.Command) error {
 		case errors.Is(err, orchestrator.ErrNoEnvironment):
 			return noEnvironment
 		case errors.Is(err, orchestrator.ErrEnvironmentChanged):
-			return fmt.Errorf("%s changed while it was removed; run mooctl cluster environment remove %s again", named, named)
+			return fmt.Errorf("%s on %s changed while it was removed; run mooctl -c %s cluster environment remove %s again", named, d.Cluster.Ref, d.Cluster.Ref, named)
 		}
 		return err
 	}
