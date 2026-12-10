@@ -694,7 +694,7 @@ func (b *Backend) ServeConsoleAt(ctx context.Context, host string) error {
 		return context.Cause(ctx)
 	}
 	if host != "" {
-		if err := orchestrator.CheckHost(host); err != nil {
+		if err := model.CheckHost(host); err != nil {
 			return err
 		}
 	}

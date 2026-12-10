@@ -6,14 +6,15 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
 
@@ -27,57 +28,12 @@ const defaultStopDelay = 5
 
 const Version = 1
 
-type App struct {
-	Project     string
-	Environment string
-	Name        string
-	Cluster     string
-	Containers  []Container
-	Secrets     []string
-	Dir         string
-}
-
-type Container struct {
-	Name        string
-	Build       *Build
-	Image       string
-	Command     []string
-	Port        int
-	Host        string
-	DefaultHost bool
-	Replicas    int
-	Env         map[string]Value
-	Volumes     []Volume
-	PreStart    *Command
-	Cron        []Cron
-	Healthcheck *Healthcheck
-	Rolling     bool
-	StopDelay   int
-}
-
-type Volume struct {
-	Name, Path string
-}
-
-type Command struct {
-	Command []string
-	User    string
-}
-
-type Cron struct {
-	Name     string
-	Schedule string
-	Command
-}
-
-type Healthcheck struct {
-	Path    string
-	Command []string
-}
-
-type Value struct {
-	Value  string
-	Secret string
+type File struct {
+	App     model.App
+	Cluster string
+	Builds  map[string]Build
+	Secrets []string
+	Dir     string
 }
 
 type Build struct {
@@ -127,22 +83,178 @@ type file struct {
 	Secrets []string  `yaml:"secrets"`
 }
 
-var variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
-var userIDs = regexp.MustCompile(`^[0-9]{1,9}(:[0-9]{1,9})?$`)
-
-var scheduleField = regexp.MustCompile(`^[0-9A-Za-z*/,?-]+$`)
-
-var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
 func CheckName(name string) error {
-	if err := clusterdir.CheckName(name); err != nil {
+	return model.CheckName(name)
+}
+
+type formattedError struct {
+	text  string
+	cause error
+}
+
+func (e formattedError) Error() string { return e.text }
+func (e formattedError) Unwrap() error { return e.cause }
+
+func FormatError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ves []*model.ValidationError
+	budget := 256
+	collectValidationErrors(err, &ves, &budget)
+	if len(ves) == 0 {
 		return err
 	}
-	if name[0] < 'a' || name[0] > 'z' {
-		return fmt.Errorf("%q must start with a letter", name)
+	if len(ves) == 1 {
+		if ve, ok := err.(*model.ValidationError); ok && ve == ves[0] {
+			return formattedError{text: formatValidationError(ve), cause: err}
+		}
 	}
-	return nil
+	text := err.Error()
+	end := len(text)
+	changed := false
+	for i := len(ves) - 1; i >= 0; i-- {
+		ve := ves[i]
+		orig, repl := ve.Error(), formatValidationError(ve)
+		if orig == "" {
+			continue
+		}
+		idx := strings.LastIndex(text[:end], orig)
+		if idx < 0 {
+			continue
+		}
+		if repl != orig {
+			text = text[:idx] + repl + text[idx+len(orig):]
+			changed = true
+		}
+		end = idx
+	}
+	if !changed {
+		return err
+	}
+	return formattedError{text: text, cause: err}
+}
+
+func collectValidationErrors(err error, out *[]*model.ValidationError, budget *int) {
+	if err == nil || *budget <= 0 {
+		return
+	}
+	*budget--
+	if _, ok := err.(formattedError); ok {
+		return
+	}
+	if ve, ok := err.(*model.ValidationError); ok {
+		if ve != nil {
+			*out = append(*out, ve)
+		}
+		return
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			collectValidationErrors(child, out, budget)
+		}
+		return
+	}
+	if next := errors.Unwrap(err); next != nil {
+		collectValidationErrors(next, out, budget)
+	}
+}
+
+func formatValidationError(ve *model.ValidationError) string {
+	var prefix string
+	switch ve.Field {
+	case model.FieldProject:
+		if ve.Missing {
+			return ve.Message
+		}
+		prefix = "project"
+	case model.FieldEnvironment:
+		if ve.Missing {
+			return ve.Message
+		}
+		prefix = "environment"
+	case model.FieldName:
+		if ve.Missing {
+			return ve.Message
+		}
+		prefix = "name"
+	case model.FieldSecrets:
+		prefix = "secrets"
+	case model.FieldContainers:
+		if ve.Missing {
+			return "containers: give at least one"
+		}
+		prefix = "containers"
+	case model.FieldImage:
+		prefix = containerField(ve.Container, "image")
+	case model.FieldCommand:
+		prefix = containerField(ve.Container, "command")
+	case model.FieldPort:
+		prefix = containerField(ve.Container, "port")
+	case model.FieldHost:
+		prefix = containerField(ve.Container, "host")
+	case model.FieldDefaultHost:
+		prefix = containerField(ve.Container, "default_host")
+	case model.FieldReplicas:
+		prefix = containerField(ve.Container, "replicas")
+	case model.FieldEnv:
+		prefix = containerItemField(ve.Container, "env", ve.Item)
+	case model.FieldVolumes:
+		prefix = containerItemField(ve.Container, "volumes", ve.Item)
+	case model.FieldRolling:
+		prefix = containerField(ve.Container, "rolling")
+	case model.FieldPreStartCommand:
+		prefix = containerField(ve.Container, "pre_start: command")
+	case model.FieldPreStartUser:
+		prefix = containerField(ve.Container, "pre_start: user")
+	case model.FieldCron:
+		prefix = containerItemField(ve.Container, "cron", ve.Item)
+	case model.FieldCronSchedule:
+		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "schedule")
+	case model.FieldCronCommand:
+		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "command")
+	case model.FieldCronUser:
+		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "user")
+	case model.FieldHealthcheck:
+		prefix = containerField(ve.Container, "healthcheck")
+	case model.FieldHealthcheckPath:
+		prefix = containerField(ve.Container, "healthcheck: path")
+	case model.FieldHealthcheckCommand:
+		prefix = containerField(ve.Container, "healthcheck: command")
+	case model.FieldStopDelay:
+		prefix = containerField(ve.Container, "stop_delay")
+	default:
+		return ve.Error()
+	}
+	return prefix + ": " + ve.Message
+}
+
+func safeLabel(s string) string {
+	if strings.ContainsFunc(s, unicode.IsControl) {
+		return fmt.Sprintf("%.300q", s)
+	}
+	return s
+}
+
+func containerField(container, key string) string {
+	if container == "" {
+		return key
+	}
+	return "containers: " + safeLabel(container) + ": " + key
+}
+
+func containerItemField(container, key, item string) string {
+	if item == "" {
+		return containerField(container, key)
+	}
+	return containerField(container, key) + ": " + safeLabel(item)
+}
+
+func containerItemSubfield(container, key, item, sub string) string {
+	if item == "" {
+		return containerField(container, key+": "+sub)
+	}
+	return containerField(container, key) + ": " + safeLabel(item) + ": " + sub
 }
 
 func checkVersion(n yaml.Node) error {
@@ -283,7 +395,7 @@ func ReadRef(dir, environment string) (Ref, error) {
 	return s.ref()
 }
 
-func Read(dir, environment string) (*App, error) {
+func Read(dir, environment string) (*File, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -313,12 +425,11 @@ func Read(dir, environment string) (*App, error) {
 	if err := merged.Decode(&f); err != nil {
 		return nil, fmt.Errorf("%s: %w", s.both(), err)
 	}
-	app, err := parse(dir, &f)
+	spec, err := parse(dir, r, &f)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", s.both(), err)
 	}
-	app.Project, app.Environment, app.Name, app.Cluster = r.Project, r.Environment, r.Name, r.Cluster
-	return app, nil
+	return spec, nil
 }
 
 func document(data []byte) (*yaml.Node, error) {
@@ -450,95 +561,72 @@ func aliased(n *yaml.Node) *yaml.Node {
 	return n
 }
 
-func parse(dir string, f *file) (*App, error) {
-	var err error
-	app := &App{Dir: dir}
+func parse(dir string, r Ref, f *file) (*File, error) {
+	spec := &File{
+		App: model.App{
+			Project:     r.Project,
+			Environment: r.Environment,
+			Name:        r.Name,
+		},
+		Cluster: r.Cluster,
+		Dir:     dir,
+	}
 	switch {
 	case !f.Build.IsZero():
 		return nil, errors.New("build: each container gives its own")
 	case len(f.Containers) == 0:
 		return nil, errors.New("containers: give at least one")
 	}
-	for _, s := range f.Secrets {
-		if !variableName.MatchString(s) {
-			return nil, fmt.Errorf("secrets: %q isn't a name an environment variable can have", s)
+	if len(f.Secrets) > 0 {
+		spec.App.Secrets = make(map[string]string, len(f.Secrets))
+		for _, s := range f.Secrets {
+			if err := model.CheckEnvName(s); err != nil {
+				return nil, fmt.Errorf("secrets: %w", err)
+			}
+			if _, dup := spec.App.Secrets[s]; dup {
+				return nil, fmt.Errorf("secrets: %s is listed twice", s)
+			}
+			spec.Secrets = append(spec.Secrets, s)
+			spec.App.Secrets[s] = ""
 		}
-		if slices.Contains(app.Secrets, s) {
-			return nil, fmt.Errorf("secrets: %s is listed twice", s)
-		}
-		app.Secrets = append(app.Secrets, s)
 	}
-	hosts := map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(f.Containers)) {
 		c := f.Containers[name]
-		if err := CheckName(name); err != nil {
+		if err := model.CheckName(name); err != nil {
 			return nil, fmt.Errorf("containers: %w", err)
 		}
 		if c == nil || (c.Build == nil) == (c.Image == "") {
 			return nil, fmt.Errorf("containers: %s: give one of build and image", name)
 		}
-		out := Container{Name: name, Image: c.Image, Command: c.Command, Host: c.Host, Replicas: 1}
+		out := model.Container{Name: name, Image: c.Image, Command: c.Command, Host: c.Host, Replicas: 1}
 		if c.Build != nil {
-			if out.Build, err = readBuild(dir, c.Build); err != nil {
+			b, err := readBuild(dir, c.Build)
+			if err != nil {
 				return nil, fmt.Errorf("containers: %s: build: %w", name, err)
 			}
-		}
-		if strings.ContainsAny(c.Image, " \t\n") {
-			return nil, fmt.Errorf("containers: %s: image: %q isn't an image's name", name, c.Image)
-		}
-		if c.Command != nil && (len(c.Command) == 0 || c.Command[0] == "") {
-			return nil, fmt.Errorf("containers: %s: command: give the program to run, and its arguments", name)
+			if spec.Builds == nil {
+				spec.Builds = map[string]Build{}
+			}
+			spec.Builds[name] = *b
 		}
 		if c.Port != nil {
-			if *c.Port < 1 || *c.Port > 65535 {
+			if *c.Port < 1 {
 				return nil, fmt.Errorf("containers: %s: port: give the port the container listens on, 1 to 65535", name)
 			}
 			out.Port = *c.Port
 		}
-		if c.Host != "" {
-			if len(c.Host) > 253 || !hostName.MatchString(c.Host) {
-				return nil, fmt.Errorf("containers: %s: host: %q isn't a host name", name, c.Host)
-			}
-			if out.Port == 0 {
-				return nil, fmt.Errorf("containers: %s: host: give the port the container serves HTTP on too", name)
-			}
-			if other, ok := hosts[c.Host]; ok {
-				return nil, fmt.Errorf("containers: %s: host: %s is %s's already", name, c.Host, other)
-			}
-			hosts[c.Host] = name
+		if c.DefaultHost != nil {
+			out.DefaultHost = *c.DefaultHost
 		}
-		if c.DefaultHost != nil && *c.DefaultHost {
-			if out.Port == 0 {
-				return nil, fmt.Errorf("containers: %s: default_host: give the port the container serves HTTP on too", name)
-			}
-			out.DefaultHost = true
+		if c.Replicas != nil && (*c.Replicas < 0 || *c.Replicas > 0) {
+			out.Replicas = *c.Replicas
 		}
-		if c.Replicas != nil {
-			if *c.Replicas < 0 {
-				return nil, fmt.Errorf("containers: %s: replicas: can't be negative", name)
-			}
-			if *c.Replicas > 0 {
-				out.Replicas = *c.Replicas
-			}
-		}
-		if out.Env, err = readEnv(c.Env, app.Secrets); err != nil {
+		var err error
+		if out.Env, err = readEnv(c.Env); err != nil {
 			return nil, fmt.Errorf("containers: %s: env: %w", name, err)
 		}
 		for _, volume := range slices.Sorted(maps.Keys(c.Volumes)) {
-			path := c.Volumes[volume]
-			if err := CheckName(volume); err != nil {
-				return nil, fmt.Errorf("containers: %s: volumes: %w", name, err)
-			}
-			if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
-				return nil, fmt.Errorf("containers: %s: volumes: %s: give the directory's absolute path in the container", name, volume)
-			}
-			if i := slices.IndexFunc(out.Volumes, func(v Volume) bool { return v.Path == path }); i >= 0 {
-				return nil, fmt.Errorf("containers: %s: volumes: %s: %s is %s's already", name, volume, path, out.Volumes[i].Name)
-			}
-			out.Volumes = append(out.Volumes, Volume{Name: volume, Path: path})
-		}
-		if len(out.Volumes) > 0 && out.Replicas > 1 {
-			return nil, fmt.Errorf("containers: %s: replicas: a container with volumes runs as one replica", name)
+			out.Volumes = append(out.Volumes, model.Volume{Name: volume, Path: c.Volumes[volume]})
 		}
 		if c.Rolling != nil {
 			if len(out.Volumes) == 0 {
@@ -553,67 +641,62 @@ func parse(dir string, f *file) (*App, error) {
 		}
 		for _, cron := range slices.Sorted(maps.Keys(c.Cron)) {
 			entry := c.Cron[cron]
-			if err := CheckName(cron); err != nil {
+			if err := model.CheckName(cron); err != nil {
 				return nil, fmt.Errorf("containers: %s: cron: %w", name, err)
 			}
 			if entry == nil {
 				return nil, fmt.Errorf("containers: %s: cron: %s: give its schedule and its command", name, cron)
 			}
-			fields := strings.Fields(entry.Schedule)
-			if len(fields) != 5 || slices.ContainsFunc(fields, func(f string) bool { return !scheduleField.MatchString(f) }) {
-				return nil, fmt.Errorf("containers: %s: cron: %s: schedule: give a crontab expression of five fields, such as \"*/5 * * * *\"", name, cron)
-			}
 			run, err := readCommand(entry.command)
 			if err != nil {
 				return nil, fmt.Errorf("containers: %s: cron: %s: %w", name, cron, err)
 			}
-			out.Cron = append(out.Cron, Cron{Name: cron, Schedule: strings.Join(fields, " "), Command: *run})
+			schedule := entry.Schedule
+			if !strings.ContainsFunc(schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
+				schedule = strings.Join(strings.Fields(schedule), " ")
+			}
+			out.Cron = append(out.Cron, model.Cron{
+				Name:     cron,
+				Schedule: schedule,
+				Command:  *run,
+			})
 		}
 		if h := c.Healthcheck; h != nil {
-			switch {
-			case (h.Path == "") == (h.Command == nil):
-				return nil, fmt.Errorf("containers: %s: healthcheck: give one of path and command", name)
-			case h.Path != "" && !strings.HasPrefix(h.Path, "/"):
-				return nil, fmt.Errorf("containers: %s: healthcheck: path: %q doesn't start with a slash", name, h.Path)
-			case h.Path != "" && out.Port == 0:
-				return nil, fmt.Errorf("containers: %s: healthcheck: path: give the port the container serves HTTP on too", name)
-			case h.Command != nil && (len(h.Command) == 0 || h.Command[0] == ""):
-				return nil, fmt.Errorf("containers: %s: healthcheck: command: give the program to run, and its arguments", name)
-			}
-			out.Healthcheck = &Healthcheck{Path: h.Path, Command: h.Command}
+			out.Healthcheck = &model.Healthcheck{Path: h.Path, Command: h.Command}
 		}
 		if out.Port != 0 {
 			out.StopDelay = defaultStopDelay
 		}
 		if c.StopDelay != nil {
-			if *c.StopDelay < 0 {
-				return nil, fmt.Errorf("containers: %s: stop_delay: can't be negative", name)
-			}
 			out.StopDelay = *c.StopDelay
 		}
-		app.Containers = append(app.Containers, out)
+		spec.App.Containers = append(spec.App.Containers, out)
 	}
-	return app, nil
+	if err := spec.App.CheckFields(); err != nil {
+		return nil, FormatError(err)
+	}
+	return spec, nil
 }
 
-func readCommand(c command) (*Command, error) {
-	if len(c.Command) == 0 || c.Command[0] == "" {
-		return nil, errors.New("command: give the program to run, and its arguments")
+func readCommand(c command) (*model.Command, error) {
+	var user *model.User
+	if c.User != "" {
+		var err error
+		if user, err = model.ParseUser(c.User); err != nil {
+			return nil, fmt.Errorf("user: %w", err)
+		}
 	}
-	if c.User != "" && !userIDs.MatchString(c.User) {
-		return nil, fmt.Errorf("user: %q isn't a user's ID, or a user's and a group's as in \"33:33\"", c.User)
-	}
-	return &Command{Command: c.Command, User: c.User}, nil
+	return &model.Command{Command: c.Command, User: user}, nil
 }
 
-func readEnv(env map[string]yaml.Node, secrets []string) (map[string]Value, error) {
+func readEnv(env map[string]yaml.Node) (map[string]model.Value, error) {
 	if len(env) == 0 {
 		return nil, nil
 	}
-	out := map[string]Value{}
+	out := map[string]model.Value{}
 	for _, variable := range slices.Sorted(maps.Keys(env)) {
-		if !variableName.MatchString(variable) {
-			return nil, fmt.Errorf("%q isn't a name an environment variable can have", variable)
+		if err := model.CheckEnvName(variable); err != nil {
+			return nil, err
 		}
 		n := env[variable]
 		v := &n
@@ -621,7 +704,7 @@ func readEnv(env map[string]yaml.Node, secrets []string) (map[string]Value, erro
 			v = v.Alias
 		}
 		if v.Kind == yaml.ScalarNode && v.Tag != "!!null" {
-			out[variable] = Value{Value: v.Value}
+			out[variable] = model.Value{Value: v.Value}
 			continue
 		}
 		var keys []*yaml.Node
@@ -632,10 +715,7 @@ func readEnv(env map[string]yaml.Node, secrets []string) (map[string]Value, erro
 			return nil, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
 		}
 		if name := aliased(keys[1]); name.Kind == yaml.ScalarNode && name.Tag != "!!null" && name.Value != "" {
-			if !slices.Contains(secrets, name.Value) {
-				return nil, fmt.Errorf("%s: the secret %q isn't in secrets", variable, name.Value)
-			}
-			out[variable] = Value{Secret: name.Value}
+			out[variable] = model.Value{Secret: name.Value}
 			continue
 		}
 		return nil, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)

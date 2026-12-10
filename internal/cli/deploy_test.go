@@ -845,6 +845,11 @@ func TestDeployRefusesADefaultHostItCantGiveBeforeAnythingIsBuilt(t *testing.T) 
 			there: "name: other\ncontainers: {web: {build: {dockerfile: .}, port: 80, host: shop-web.c1.example.com}}\n",
 			want:  "containers: web: default_host: shop-web.c1.example.com is a host of acme/main/other already; rename the app or the container",
 		},
+		"a default host that is another container's host in the same app": {
+			domain: "c1.example.com", opened: true,
+			refused: "name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 80, host: shop-web.c1.example.com}\n  web: {build: {dockerfile: .}, port: 80, default_host: true}\n",
+			want:    "containers: web: default_host: shop-web.c1.example.com is api's host already",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, home := deployingProd(t)
@@ -1258,5 +1263,22 @@ func TestDeployRefusesAnAppThatWouldTakeWhatIsAnothersBeforeAnythingIsBuilt(t *t
 	deployWith(t, c, home, docker)
 	if got := c.orch.deployed["shop"]; !reflect.DeepEqual(got, there) {
 		t.Errorf("the app that was there, deployed again after the refusals, is\n%+v, want it as before,\n%+v", got, there)
+	}
+}
+
+func TestDeployFormatsValidationErrorsFromCheckAndDeploy(t *testing.T) {
+	ve := &model.ValidationError{Field: model.FieldDefaultHost, Container: "web", Message: "problem"}
+	want := "containers: web: default_host: problem"
+	for _, method := range []string{"Check", "Deploy"} {
+		t.Run(method, func(t *testing.T) {
+			c, home := deployingProd(t)
+			docker, _ := fakeDocker(t)
+			appIn(t, "name: shop\ncontainers: {web: {image: nginx, port: 80}}\n")
+			c.orch.Fail(method, ve)
+			_, _, err := deployOn(t, c, home, docker)
+			if err == nil || err.Error() != want {
+				t.Errorf("mooctl deploy when %s returns ValidationError: %v, want %q", method, err, want)
+			}
+		})
 	}
 }

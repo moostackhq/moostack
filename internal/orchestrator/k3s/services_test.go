@@ -747,7 +747,7 @@ func FuzzTheConsolesObjectsAtAHost(f *testing.F) {
 		f.Add(host)
 	}
 	f.Fuzz(func(t *testing.T, host string) {
-		if orchestrator.CheckHost(host) != nil {
+		if model.CheckHost(host) != nil {
 			return
 		}
 		text := k3s.ConsoleHostObjects(host)

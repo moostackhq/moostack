@@ -886,7 +886,7 @@ func FuzzTheConsolesHostOfADomainIsAHostThePortTakes(f *testing.F) {
 		if clusterdir.CheckDomain(domain) != nil {
 			return
 		}
-		if err := orchestrator.CheckHost(clusterdir.ConsoleHost(domain)); err != nil {
+		if err := model.CheckHost(clusterdir.ConsoleHost(domain)); err != nil {
 			t.Fatalf("the domain %q is taken, and the port refuses its console's host: %v", domain, err)
 		}
 	})

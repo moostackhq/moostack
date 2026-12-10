@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -22,10 +21,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/moostackhq/moostack/internal/model"
-	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 const (
@@ -324,13 +321,8 @@ func (b *Backend) Check(app model.App) error {
 }
 
 func checkNames(app model.App) error {
-	for _, part := range []struct{ key, name string }{{"project", app.Project}, {"environment", app.Environment}, {"name", app.Name}} {
-		if part.name == "" {
-			return fmt.Errorf("the app has no %s", part.key)
-		}
-		if problems := validation.IsDNS1123Label(part.name); len(problems) > 0 {
-			return fmt.Errorf("%s: %q: %s", part.key, part.name, strings.Join(problems, "; "))
-		}
+	if err := app.CheckFields(); err != nil {
+		return err
 	}
 	ns := namespaceOf(app.Project, app.Environment)
 	if ownNamespace(ns) {
@@ -339,23 +331,12 @@ func checkNames(app model.App) error {
 	if len(ns) > maxName {
 		return fmt.Errorf("project and environment: %s, their namespace's name, is longer than %d characters; shorten the project's name or the environment's", ns, maxName)
 	}
+	var claims, cronJobs []string
 	for _, c := range app.Containers {
-		if problems := validation.IsDNS1035Label(c.Name); len(problems) > 0 {
-			return fmt.Errorf("containers: %q: %s", c.Name, strings.Join(problems, "; "))
-		}
 		if name := objectOf(app.Name, c.Name); len(name) > maxObject {
 			return fmt.Errorf("containers: %s: %s is longer than %d characters; shorten the app's name or the container's", c.Name, name, maxObject)
 		}
-	}
-	if err := orchestrator.CheckDefaultHosts(app); err != nil {
-		return err
-	}
-	var claims, cronJobs []string
-	for i, c := range app.Containers {
 		for _, v := range c.Volumes {
-			if problems := validation.IsDNS1035Label(v.Name); len(problems) > 0 {
-				return fmt.Errorf("containers: %s: volumes: %q: %s", c.Name, v.Name, strings.Join(problems, "; "))
-			}
 			claim := claimOf(app.Name, c.Name, v.Name)
 			if slices.Contains(claims, claim) {
 				return fmt.Errorf("containers: %s: volumes: %s: another volume is %s on the cluster too; rename one", c.Name, v.Name, claim)
@@ -364,9 +345,6 @@ func checkNames(app model.App) error {
 		}
 		for _, cron := range c.Cron {
 			name := cronJobOf(app.Name, c.Name, cron.Name)
-			if problems := validation.IsDNS1035Label(cron.Name); len(problems) > 0 {
-				return fmt.Errorf("containers: %s: cron: %q: %s", c.Name, cron.Name, strings.Join(problems, "; "))
-			}
 			if len(name) > maxCronJob {
 				return fmt.Errorf("containers: %s: cron: %s: %s is longer than %d characters; shorten a name", c.Name, cron.Name, name, maxCronJob)
 			}
@@ -378,22 +356,8 @@ func checkNames(app model.App) error {
 		if c.PreStart != nil && c.Name == preStart {
 			return fmt.Errorf("containers: %s: its command before the start is named so on the cluster; name the container otherwise", c.Name)
 		}
-		if slices.ContainsFunc(app.Containers[:i], func(other model.Container) bool { return other.Name == c.Name }) {
-			return fmt.Errorf("containers: %s is the name of two containers", c.Name)
-		}
-		if name := objectOf(app.Name, c.Name); len(validation.IsDNS1035Label(name)) > 0 {
-			return fmt.Errorf("containers: %s: %q, its name on the cluster: %s", c.Name, name, strings.Join(validation.IsDNS1035Label(name), "; "))
-		}
-		for variable, v := range c.Env {
-			if problems := validation.IsEnvVarName(variable); len(problems) > 0 {
-				return fmt.Errorf("containers: %s: env: %q: %s", c.Name, variable, strings.Join(problems, "; "))
-			}
-			if _, ok := app.Secrets[v.Secret]; v.Secret != "" && !ok {
-				return fmt.Errorf("containers: %s: env: %s: the app has no secret %q", c.Name, variable, v.Secret)
-			}
-		}
 	}
-	return nil
+	return model.CheckDefaultHosts(app)
 }
 
 type objects struct {
@@ -403,9 +367,6 @@ type objects struct {
 func objectsOf(app model.App) (objects, error) {
 	if err := checkNames(app); err != nil {
 		return objects{}, err
-	}
-	if len(app.Containers) == 0 {
-		return objects{}, errors.New("the app has no containers")
 	}
 	var space, own strings.Builder
 	writeDoc(&space, map[string]any{

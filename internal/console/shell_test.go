@@ -10,7 +10,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/moostackhq/moostack/internal/model"
-	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 func TestShellNavigationLabelsActiveStatesAndDrawerRendering(t *testing.T) {
@@ -332,7 +331,7 @@ func FuzzProjectAndHostEncoding(f *testing.F) {
 					break
 				}
 				target, next, _ := strings.Cut(after, `"`)
-				if err := orchestrator.CheckHost(target); err != nil {
+				if err := model.CheckHost(target); err != nil {
 					t.Errorf("%s rendered non-hostname https link %q: %v", name, target, err)
 				}
 				rest = next

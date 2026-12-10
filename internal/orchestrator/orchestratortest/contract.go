@@ -31,7 +31,7 @@ type Cluster struct {
 }
 
 func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
-	unique := func(name string) string { return name + "-" + strings.ToLower(rand.Text()[:8]) }
+	unique := func(name string) string { return name + "-a" + strings.ToLower(rand.Text()[:7]) }
 	within := func(t *testing.T) context.Context {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		t.Cleanup(cancel)
@@ -137,13 +137,27 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	}
 	letters := []string{"m", "z", "a", "q", "c", "x", "k", "e"}
 
-	t.Run("Check accepts an app that Deploy runs, and refuses one without a name", func(t *testing.T) {
+	t.Run("Check accepts an app that Deploy runs, and refuses one without a name or without containers", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		if err := o.Check(shop(unique("check"))); err != nil {
 			t.Errorf("Check: %v", err)
 		}
 		if err := o.Check(shop("")); err == nil {
 			t.Error("Check accepted an app without a name")
+		}
+		empty := model.App{Project: project, Environment: environment, Name: unique("empty")}
+		removed(t, o, empty.Name)
+		for call, err := range map[string]error{
+			"Check":          o.Check(empty),
+			"CheckOnCluster": o.CheckOnCluster(within(t), empty),
+			"Deploy":         o.Deploy(within(t), empty, func(orchestrator.Progress) {}),
+		} {
+			if err == nil {
+				t.Errorf("%s accepted an app without containers", call)
+			}
+		}
+		if _, ok := state(t, o, empty.Name); ok {
+			t.Errorf("Apps has %s, refused for having no containers", empty.Name)
 		}
 	})
 
@@ -561,7 +575,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			app  model.App
 			want string
 		}{
-			"no port":                  {app(unique("portless"), 0), "default_host"},
+			"no port":                  {app(unique("portless"), 0), "default host"},
 			"a label of 64 characters": {app(long+"1", 8080), long + "1-web"},
 		} {
 			removed(t, o, c.app.Name)
@@ -570,8 +584,9 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 				"CheckOnCluster": o.CheckOnCluster(within(t), c.app),
 				"Deploy":         o.Deploy(within(t), c.app, func(orchestrator.Progress) {}),
 			} {
-				if err == nil || !strings.Contains(err.Error(), c.want) {
-					t.Errorf("%s with %s: %v, want an error that names %s", call, why, err, c.want)
+				var ve *model.ValidationError
+				if err == nil || !strings.Contains(err.Error(), c.want) || (why == "no port" && (!errors.As(err, &ve) || ve.Field != model.FieldDefaultHost)) {
+					t.Errorf("%s with %s: %v, want a refusal that names %s", call, why, err, c.want)
 				}
 			}
 			if _, ok := state(t, o, c.app.Name); ok {
@@ -1169,8 +1184,8 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if joined.Project+"-"+joined.Environment != project+"-"+gone {
 			t.Fatalf("%s and %s don't join as %s and %s do", joined.Project, joined.Environment, project, gone)
 		}
-		if err := o.CheckOnCluster(within(t), joined); err == nil {
-			t.Errorf("an app of %s/%s is taken with %s/%s there, without an app", joined.Project, joined.Environment, project, gone)
+		if err := o.CheckOnCluster(within(t), joined); err == nil || err.Error() != orchestrator.EnvironmentTaken(project, gone, joined.Ref()).Error() {
+			t.Errorf("an app of %s/%s with %s/%s there, without an app: %v, want environment-taken refusal", joined.Project, joined.Environment, project, gone, err)
 		}
 		if !has(project, gone) || has(joined.Project, joined.Environment) {
 			t.Errorf("with %s/%s there, without an app, Environment of it: %t, and of %s/%s: %t", project, gone, has(project, gone), joined.Project, joined.Environment, has(joined.Project, joined.Environment))

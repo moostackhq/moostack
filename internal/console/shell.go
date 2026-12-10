@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
-	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 const readTimeout = 20 * time.Second
@@ -89,7 +88,7 @@ func buildHosts(hosts []string) []hostView {
 		}
 		out = append(out, hostView{
 			Host:     h,
-			Linkable: orchestrator.CheckHost(h) == nil,
+			Linkable: model.CheckHost(h) == nil,
 		})
 	}
 	return out

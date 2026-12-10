@@ -296,7 +296,7 @@ func addPod(pod *corev1.Pod, st corev1.PodStatus) error {
 }
 
 func unique(name string) string {
-	return name + "-" + strings.ToLower(rand.Text()[:8])
+	return name + "-a" + strings.ToLower(rand.Text()[:7])
 }
 
 func refOf(name string) model.AppRef {

@@ -2699,7 +2699,9 @@ func TestCheckOnClusterRefusesWhatCheckDoesAndFailsOnAnEndedContextAndWithoutACo
 	t.Parallel()
 	b := deployer(t)
 	portless := model.App{Project: "acme", Environment: "main", Name: unique("portless"), Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true}}}
-	if err := b.CheckOnCluster(within(t, time.Minute), portless); err == nil || err.Error() != "containers: web: default_host: the container has no port" {
+	err := b.CheckOnCluster(within(t, time.Minute), portless)
+	var ve *model.ValidationError
+	if err == nil || !errors.As(err, &ve) || ve.Field != model.FieldDefaultHost || err.Error() != "container web: default host: give the port the container serves HTTP on too" {
 		t.Errorf("CheckOnCluster of a default host without a port: %v", err)
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -2708,7 +2710,7 @@ func TestCheckOnClusterRefusesWhatCheckDoesAndFailsOnAnEndedContextAndWithoutACo
 	if err := b.CheckOnCluster(ctx, asking(unique("ended"), "")); !errors.Is(err, cause) {
 		t.Errorf("CheckOnCluster on an ended context: %v, want its cause", err)
 	}
-	err := k3s.Through(nil, k3s.Cluster{}).CheckOnCluster(within(t, time.Minute), asking("shop", ""))
+	err = k3s.Through(nil, k3s.Cluster{}).CheckOnCluster(within(t, time.Minute), asking("shop", ""))
 	if want := "the cluster has no control plane to reach it through"; err == nil || err.Error() != want {
 		t.Errorf("CheckOnCluster without a control plane: %v, want %q", err, want)
 	}
@@ -3454,7 +3456,7 @@ func FuzzTheIngressOfADefaultHost(f *testing.F) {
 	f.Add(strings.Repeat("a", 30), strings.Repeat("b", 32), 80, "no")
 	f.Fuzz(func(t *testing.T, app, container string, port int, domain string) {
 		host, err := orchestrator.DefaultHostUnder(app, container, domain)
-		if err != nil || orchestrator.CheckHost(app+"."+container) != nil || strings.Contains(app+container, ".") || port < 1 || port > 65535 {
+		if err != nil || model.CheckHost(app+"."+container) != nil || strings.Contains(app+container, ".") || port < 1 || port > 65535 {
 			return
 		}
 		text := k3s.DefaultHostIngress("acme-main", app, container, port, host)

@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,14 +21,13 @@ import (
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
 
 // FileName is the cluster file's name in the cluster directory.
 const FileName = "cluster.yml"
 
-// nodesDir is the directory of node files, one per node, each named for
-// its node.
 const nodesDir = "nodes"
 
 // DefaultPrefix is the prefix of a cluster ref that has none.
@@ -64,7 +62,6 @@ func (r Ref) String() string {
 	return r.Prefix + "/" + r.Name
 }
 
-// Dir is the ref's cluster directory under root.
 func (r Ref) Dir(root string) string { return filepath.Join(root, r.Prefix, r.Name) }
 
 // Root is the directory that holds every cluster directory:
@@ -100,8 +97,7 @@ type Cluster struct {
 	// K3s is the pinned k3s version, such as v1.37.2+k3s1.
 	K3s string `yaml:"k3s"`
 	// Email is the ACME account's email; empty for an account without one.
-	Email string `yaml:"email,omitempty"`
-	// Domain is the cluster domain; empty for a cluster without one.
+	Email  string `yaml:"email,omitempty"`
 	Domain string `yaml:"domain,omitempty"`
 	// ACMEServer is the directory URL of the ACME server that
 	// certificates are asked of; empty for Let's Encrypt's.
@@ -152,10 +148,6 @@ func ConsoleHost(domain string) string { return "console." + domain }
 
 const maxHostName = 253
 
-// hostName is labels of 1 to 63 lowercase letters, digits and hyphens,
-// none starting or ending with a hyphen, with dots between them.
-var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
 // CheckDomain reports why domain can't be a cluster domain: it isn't a
 // host name, its last label is digits alone, or ConsoleHost of it is
 // longer than a host name may be. A domain over maxHostName is refused
@@ -165,7 +157,7 @@ func CheckDomain(domain string) error {
 		return fmt.Errorf("a domain of %d characters isn't a host name", len(domain))
 	}
 	last := domain[strings.LastIndex(domain, ".")+1:]
-	if !hostName.MatchString(domain) || strings.Trim(last, "0123456789") == "" {
+	if model.CheckHost(domain) != nil || strings.Trim(last, "0123456789") == "" {
 		return fmt.Errorf("%q isn't a host name", domain)
 	}
 	if len(ConsoleHost(domain)) > maxHostName {
@@ -250,12 +242,11 @@ type Node struct {
 	Target string `yaml:"target"`
 	// HostKey is the node's pinned SSH host key.
 	HostKey ssh.PublicKey `yaml:"-"`
-	// PrivateAddress is the node's address on the private network, and
-	// Interface the network interface that has it.
 	PrivateAddress netip.Addr `yaml:"private_address"`
-	Interface      string     `yaml:"interface"`
-	// PublicAddress is the node's public address, the zero Addr, written
-	// as an empty string, if it has none.
+	// Interface is the network interface that has PrivateAddress.
+	Interface string `yaml:"interface"`
+	// PublicAddress is the zero Addr, written as an empty string, if the
+	// node has no public address.
 	PublicAddress netip.Addr `yaml:"public_address"`
 	// Architecture is amd64 or arm64.
 	Architecture string `yaml:"architecture"`
@@ -452,8 +443,6 @@ func (d *Dir) RemoveNode(name string) error {
 	return os.Remove(filepath.Join(d.Path, nodesDir, name+".yml"))
 }
 
-// write writes v as YAML to the file at name in the directory, whole or
-// not at all.
 func (d *Dir) write(name string, v any) error {
 	data, err := yaml.Marshal(v)
 	if err != nil {

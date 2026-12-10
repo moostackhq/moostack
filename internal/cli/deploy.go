@@ -54,12 +54,13 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	app, err := deployfile.Read(env.dir(), environment)
+	spec, err := deployfile.Read(env.dir(), environment)
 	if err != nil {
 		return notHere(err, "deploy", environment)
 	}
-	if err := orchestratorThrough(env, nil).Check(unbuilt(app, "")); err != nil {
-		return err
+	placeholders := placeholderImages(spec)
+	if err := orchestratorThrough(env, nil).Check(appWith(spec, placeholders, nil, "")); err != nil {
+		return deployfile.FormatError(err)
 	}
 	r := newReport(env)
 	defer r.Close()
@@ -68,7 +69,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		env.Exit(code)
 	})
 	defer stop()
-	d, err := openClusterOf(env, cmd, app.Cluster)
+	d, err := openClusterOf(env, cmd, spec.Cluster)
 	if err != nil {
 		return err
 	}
@@ -85,8 +86,8 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if !ok {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl cluster node-add", d.Cluster.Ref)
 	}
-	r.Say("Deploying %s to %s", app.Name, d.Cluster.Ref)
-	secrets, err := readSecrets(env, cmd, d, app.Secrets)
+	r.Say("Deploying %s to %s", spec.App.Name, d.Cluster.Ref)
+	secrets, err := readSecrets(env, cmd, d, spec.Secrets)
 	if err != nil {
 		return err
 	}
@@ -108,38 +109,38 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	orch := orchestratorThrough(env, cpClient)
-	if err := orch.CheckOnCluster(ctx, unbuilt(app, d.Cluster.Domain)); err != nil {
+	if err := orch.CheckOnCluster(ctx, appWith(spec, placeholders, nil, d.Cluster.Domain)); err != nil {
 		connecting.Fail()
-		return err
+		return deployfile.FormatError(err)
 	}
 	connecting.Done()
 
-	images, err := buildAll(ctx, env, r, d, app, cp, cpClient, orch)
+	images, err := buildAll(ctx, env, r, d, spec, cp, cpClient, orch)
 	if err != nil {
 		return err
 	}
-	run := toRun(app, images, secrets, d.Cluster.Domain)
+	run := appWith(spec, images, secrets, d.Cluster.Domain)
 	tell, end := telling(r, func(step orchestrator.Step) string {
 		switch step {
 		case orchestrator.WaitingForCluster:
 			return "Waiting for the cluster to be ready for apps"
 		case orchestrator.Applying:
-			return "Applying " + app.Name
+			return "Applying " + spec.App.Name
 		}
-		return "Waiting for " + app.Name + " to be ready"
+		return "Waiting for " + spec.App.Name + " to be ready"
 	})
 	err = orch.Deploy(ctx, run, tell)
 	end(err)
 	if err != nil {
-		return err
+		return deployfile.FormatError(err)
 	}
 	if err := keepRunning(ctx, cp, cpClient, images); err != nil {
 		return err
 	}
 	deployed := func(hosts []string) {
-		fmt.Fprintf(env.Stdout, "Deployed %s to %s\n", app.Name, d.Cluster.Ref)
+		fmt.Fprintf(env.Stdout, "Deployed %s to %s\n", spec.App.Name, d.Cluster.Ref)
 		var printed []string
-		for _, c := range app.Containers {
+		for _, c := range spec.App.Containers {
 			if ref, ok := images[c.Name]; ok && !slices.Contains(printed, ref) {
 				fmt.Fprintf(env.Stdout, "Image: %s\n", ref)
 				printed = append(printed, ref)
@@ -183,87 +184,50 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-func toRun(app *deployfile.App, images, secrets map[string]string, domain string) model.App {
-	out := model.App{Project: app.Project, Environment: app.Environment, Name: app.Name, Domain: domain}
-	if len(app.Secrets) > 0 {
-		out.Secrets = map[string]string{}
-		for _, name := range app.Secrets {
-			out.Secrets[name] = secrets[name]
+func appWith(spec *deployfile.File, images, secrets map[string]string, domain string) model.App {
+	app := spec.App
+	app.Domain = domain
+	if len(spec.Secrets) > 0 {
+		app.Secrets = make(map[string]string, len(spec.Secrets))
+		for _, name := range spec.Secrets {
+			app.Secrets[name] = secrets[name]
 		}
 	}
-	for _, c := range app.Containers {
-		run := model.Container{
-			Name:        c.Name,
-			Image:       cmp.Or(c.Image, images[c.Name]),
-			Command:     c.Command,
-			Port:        c.Port,
-			Host:        c.Host,
-			DefaultHost: c.DefaultHost,
-			Replicas:    c.Replicas,
-			Rolling:     c.Rolling,
-			StopDelay:   c.StopDelay,
+	app.Containers = slices.Clone(spec.App.Containers)
+	for i, c := range app.Containers {
+		if img := images[c.Name]; img != "" {
+			app.Containers[i].Image = img
 		}
-		if len(c.Env) > 0 {
-			run.Env = map[string]model.Value{}
-			for variable, v := range c.Env {
-				run.Env[variable] = model.Value{Value: v.Value, Secret: v.Secret}
-			}
-		}
-		for _, v := range c.Volumes {
-			run.Volumes = append(run.Volumes, model.Volume{Name: v.Name, Path: v.Path})
-		}
-		if c.PreStart != nil {
-			run.PreStart = new(commandOf(*c.PreStart))
-		}
-		for _, cron := range c.Cron {
-			run.Cron = append(run.Cron, model.Cron{Name: cron.Name, Schedule: cron.Schedule, Command: commandOf(cron.Command)})
-		}
-		if c.Healthcheck != nil {
-			run.Healthcheck = &model.Healthcheck{Path: c.Healthcheck.Path, Command: c.Healthcheck.Command}
-		}
-		out.Containers = append(out.Containers, run)
 	}
-	return out
+	return app
 }
 
-func commandOf(c deployfile.Command) model.Command {
-	out := model.Command{Command: c.Command}
-	if c.User == "" {
-		return out
+func placeholderImages(spec *deployfile.File) map[string]string {
+	if len(spec.Builds) == 0 {
+		return nil
 	}
-	user, group, grouped := strings.Cut(c.User, ":")
-	out.User = &model.User{}
-	out.User.ID, _ = strconv.ParseInt(user, 10, 64)
-	if grouped {
-		id, _ := strconv.ParseInt(group, 10, 64)
-		out.User.Group = &id
+	images := make(map[string]string, len(spec.Builds))
+	repo := registry.Name + "/" + repository(spec.App.Project, spec.App.Environment, spec.App.Name)
+	for name := range spec.Builds {
+		images[name] = repo + "/" + name
 	}
-	return out
-}
-
-func unbuilt(app *deployfile.App, domain string) model.App {
-	images := map[string]string{}
-	for _, c := range app.Containers {
-		if c.Build != nil {
-			images[c.Name] = registry.Name + "/" + repository(app.Project, app.Environment, app.Name) + "/" + c.Name
-		}
-	}
-	return toRun(app, images, nil, domain)
+	return images
 }
 
 func repository(project, environment, app string) string {
 	return project + "/" + environment + "/" + app
 }
 
-func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, app *deployfile.App, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (map[string]string, error) {
+func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, spec *deployfile.File, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (map[string]string, error) {
 	type job struct {
 		repo, label string
 		build       deployfile.Build
 	}
 	var jobs []job
-	for _, c := range app.Containers {
-		if c.Build != nil && !slices.ContainsFunc(jobs, func(j job) bool { return j.build == *c.Build }) {
-			jobs = append(jobs, job{repository(app.Project, app.Environment, app.Name) + "/" + c.Name, c.Name, *c.Build})
+	for _, c := range spec.App.Containers {
+		b, ok := spec.Builds[c.Name]
+		if ok && !slices.ContainsFunc(jobs, func(j job) bool { return j.build == b }) {
+			jobs = append(jobs, job{repository(spec.App.Project, spec.App.Environment, spec.App.Name) + "/" + c.Name, c.Name, b})
 		}
 	}
 	if len(jobs) == 0 {
@@ -282,9 +246,9 @@ func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, ap
 		built[j.build] = ref
 	}
 	images := map[string]string{}
-	for _, c := range app.Containers {
-		if c.Build != nil {
-			images[c.Name] = built[*c.Build]
+	for _, c := range spec.App.Containers {
+		if b, ok := spec.Builds[c.Name]; ok {
+			images[c.Name] = built[b]
 		}
 	}
 	return images, nil

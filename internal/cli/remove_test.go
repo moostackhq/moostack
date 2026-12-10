@@ -354,7 +354,7 @@ func withEnvironment(t *testing.T, apps ...string) (*fakeCluster, string) {
 	t.Helper()
 	c, home := deployingProd(t)
 	place(t, c, "staging", "web")
-	seed := model.App{Project: "acme", Environment: "main", Name: "seed"}
+	seed := model.App{Project: "acme", Environment: "main", Name: "seed", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
 	others := model.App{Project: "other", Environment: "main", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
 	if err := c.orch.Fake.Deploy(t.Context(), others, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)

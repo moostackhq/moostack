@@ -380,7 +380,7 @@ func (b *Backend) ServeDefaultHostsUnder(ctx context.Context, domain string) err
 		return context.Cause(ctx)
 	}
 	if domain != "" {
-		if err := orchestrator.CheckHost(domain); err != nil {
+		if err := model.CheckHost(domain); err != nil {
 			return err
 		}
 	}

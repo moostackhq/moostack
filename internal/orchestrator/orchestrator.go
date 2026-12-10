@@ -9,7 +9,6 @@ import (
 	"maps"
 	"net"
 	"net/netip"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -134,15 +133,6 @@ func (e *VolumesError) Error() string {
 	return fmt.Sprintf("%s holds the volumes %s, which go with it", e.Node, strings.Join(e.Volumes, ", "))
 }
 
-var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
-func CheckHost(host string) error {
-	if len(host) > 253 || !hostName.MatchString(host) {
-		return fmt.Errorf("%.300q isn't a host name", host)
-	}
-	return nil
-}
-
 func LabelTaken(container, label, app, other string) error {
 	return fmt.Errorf("containers: %s: default_host: %s is the default host of %s's %s already; rename the app or the container", container, label, app, other)
 }
@@ -183,45 +173,10 @@ func DefaultHostUnder(app, container, domain string) (string, error) {
 	case len(host) > 253:
 		return refused("%s under %s is longer than 253 characters; shorten the app's name or the container's, or give a shorter domain", label, domain)
 	}
-	if err := CheckHost(host); err != nil {
+	if err := model.CheckHost(host); err != nil {
 		return refused("%v", err)
 	}
 	return host, nil
-}
-
-func CheckDefaultHosts(app model.App) error {
-	const shorten = "shorten the app's name or the container's"
-	for _, c := range app.Containers {
-		if !c.DefaultHost {
-			continue
-		}
-		label := model.DefaultHostLabel(app.Name, c.Name)
-		refused := func(format string, args ...any) error {
-			return fmt.Errorf("containers: %s: default_host: %s", c.Name, fmt.Sprintf(format, args...))
-		}
-		host := app.DefaultHost(c)
-		switch {
-		case c.Port == 0:
-			return refused("the container has no port")
-		case len(label) > 63:
-			return refused("%s is longer than 63 characters; %s", label, shorten)
-		case host == "":
-			continue
-		case strings.Contains(label, "."):
-			return refused("%.300q isn't one label of a host name", label)
-		case len(host) > 253:
-			return refused("%s under the cluster domain is longer than 253 characters; %s", label, shorten)
-		}
-		if err := CheckHost(host); err != nil {
-			return refused("%v", err)
-		}
-		for _, other := range app.Containers {
-			if other.Host == host {
-				return refused("%s is %s's host already", host, other.Name)
-			}
-		}
-	}
-	return nil
 }
 
 type Host interface {

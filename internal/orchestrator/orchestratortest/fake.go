@@ -28,6 +28,7 @@ type Fake struct {
 	Logged          map[model.AppRef]string
 	ContainerLogged map[string]string
 	Volumes         map[string][]string
+	NoReplicas      map[model.AppRef]bool
 
 	mu          sync.Mutex
 	apps        map[model.AppRef]model.App
@@ -70,19 +71,7 @@ func (f *Fake) Check(app model.App) error {
 	if err := f.failures["Check"]; err != nil {
 		return err
 	}
-	return check(app)
-}
-
-func check(app model.App) error {
-	switch {
-	case app.Project == "":
-		return errors.New("the app has no project")
-	case app.Environment == "":
-		return errors.New("the app has no environment")
-	case app.Name == "":
-		return errors.New("the app has no name")
-	}
-	return orchestrator.CheckDefaultHosts(app)
+	return app.Check()
 }
 
 func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
@@ -90,7 +79,7 @@ func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 	if err := f.begin(ctx, "CheckOnCluster"); err != nil {
 		return err
 	}
-	if err := check(app); err != nil {
+	if err := app.Check(); err != nil {
 		return err
 	}
 	return f.taken(app)
@@ -179,7 +168,7 @@ func (f *Fake) refs() []model.AppRef {
 func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Deploy")
 	if err == nil {
-		err = check(app)
+		err = app.Check()
 	}
 	if err == nil {
 		err = f.taken(app)
@@ -445,6 +434,9 @@ func (f *Fake) logs(ctx context.Context, app model.AppRef) (string, error) {
 	if _, ok := f.apps[app]; !ok {
 		return "", orchestrator.ErrNoApp
 	}
+	if f.NoReplicas[app] {
+		return "", orchestrator.ErrNoReplicas
+	}
 	if text, ok := f.Logged[app]; ok {
 		return text, nil
 	}
@@ -502,7 +494,9 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 			}
 		}
 		s.Hosts = hostsOf(a)
-		s.Ready = s.Want
+		if !f.NoReplicas[ref] {
+			s.Ready = s.Want
+		}
 		apps = append(apps, s)
 	}
 	return apps, nil
@@ -522,6 +516,9 @@ func (f *Fake) running() []model.Running {
 		running = append(running, model.Running{Instance: "console-1", Container: "console", Image: f.console, Started: Started})
 	}
 	for ref, a := range f.apps {
+		if f.NoReplicas[ref] {
+			continue
+		}
 		for _, c := range a.Containers {
 			for i := range replicas(c) {
 				running = append(running, model.Running{Project: ref.Project, Environment: ref.Environment, App: ref.Name, Instance: fmt.Sprintf("%s-%d", c.Name, i+1), Container: c.Name, Image: c.Image, Started: Started})
@@ -764,7 +761,7 @@ func (f *Fake) ServeConsoleAt(ctx context.Context, host string) error {
 		return err
 	}
 	if host != "" {
-		if err := orchestrator.CheckHost(host); err != nil {
+		if err := model.CheckHost(host); err != nil {
 			return err
 		}
 	}
@@ -778,7 +775,7 @@ func (f *Fake) ServeDefaultHostsUnder(ctx context.Context, domain string) error 
 		return err
 	}
 	if domain != "" {
-		if err := orchestrator.CheckHost(domain); err != nil {
+		if err := model.CheckHost(domain); err != nil {
 			return err
 		}
 	}

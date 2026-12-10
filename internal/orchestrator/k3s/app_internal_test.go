@@ -2,6 +2,7 @@ package k3s
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -111,11 +112,15 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if !utf8.ValidString(envVal) || !utf8.ValidString(cmdArg) {
 			return
 		}
+		secrets := map[string]string{"S": cmdArg}
+		if model.CheckEnvName(envVal) == nil {
+			secrets[envVal] = cmdArg
+		}
 		app := model.App{
 			Project:     "acme",
 			Environment: "prod",
 			Name:        "web",
-			Secrets:     map[string]string{envVal: cmdArg},
+			Secrets:     secrets,
 			Containers: []model.Container{
 				{
 					Name:     "web",
@@ -138,8 +143,10 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			t.Fatalf("len(parsed) = %d, want 2", len(parsed))
 		}
 		secData := parsed[0].Object["data"].(map[string]any)
-		if raw, ok := secData[envVal].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(cmdArg)) {
-			t.Errorf("secret[%q] = %#v, want base64(%q)", envVal, secData[envVal], cmdArg)
+		for k, v := range secrets {
+			if raw, ok := secData[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(v)) {
+				t.Errorf("secret[%q] = %#v, want base64(%q)", k, secData[k], v)
+			}
 		}
 		c := parsed[1].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 		if got := c["env"].([]any)[0].(map[string]any)["value"]; got != envVal {
@@ -147,6 +154,16 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		}
 		if got := c["command"].([]any)[2]; got != cmdArg {
 			t.Errorf("command[2] = %#v, want %q", got, cmdArg)
+		}
+		var rawSec strings.Builder
+		writeDoc(&rawSec, secret(model.App{Project: "acme", Environment: "prod", Name: "web", Secrets: map[string]string{envVal: cmdArg}}))
+		parsedSec, err := parse(rawSec.String())
+		if err != nil || len(parsedSec) != 1 {
+			t.Fatalf("parse(secret(%q)): %v\n%s", envVal, err, rawSec.String())
+		}
+		rawData := parsedSec[0].Object["data"].(map[string]any)
+		if raw, ok := rawData[envVal].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(cmdArg)) {
+			t.Errorf("raw secret[%q] = %#v, want base64(%q)", envVal, rawData[envVal], cmdArg)
 		}
 	})
 }
@@ -157,10 +174,8 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 		Environment: "prod",
 		Name:        "web",
 		Secrets: map[string]string{
-			"<<":   "v1",
-			"\t\n": "v2",
-			"yes":  "v3",
-			"no":   "v4",
+			"yes": "v3",
+			"no":  "v4",
 		},
 		Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
 	}
@@ -179,6 +194,24 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 	for k, want := range app.Secrets {
 		if raw, ok := data[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
 			t.Errorf("secret %q = %#v, want base64(%q)\n%s", k, data[k], want, objs.own)
+		}
+	}
+	special := map[string]string{
+		"<<":   "v1",
+		"\t\n": "v2",
+		"yes":  "v3",
+		"no":   "v4",
+	}
+	var buf strings.Builder
+	writeDoc(&buf, secret(model.App{Project: "acme", Environment: "prod", Name: "web", Secrets: special}))
+	parsedSec, err := parse(buf.String())
+	if err != nil || len(parsedSec) != 1 {
+		t.Fatalf("parse(secret): %v\n%s", err, buf.String())
+	}
+	secData := parsedSec[0].Object["data"].(map[string]any)
+	for k, want := range special {
+		if raw, ok := secData[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
+			t.Errorf("secret %q = %#v, want base64(%q)\n%s", k, secData[k], want, buf.String())
 		}
 	}
 }

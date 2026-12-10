@@ -1,8 +1,13 @@
 package model_test
 
 import (
+	"errors"
+	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -31,4 +36,430 @@ func TestEnvironmentRefFormatsAndCompares(t *testing.T) {
 	if model.EnvironmentRef.Compare(ref, ref) != 0 {
 		t.Errorf("Compare(%v, %v) != 0", ref, ref)
 	}
+}
+
+func TestCheckHostTakesHostNamesUpTo253Characters(t *testing.T) {
+	longest := strings.Repeat(strings.Repeat("a", 49)+".", 5) + "com"
+	if len(longest) != 253 {
+		t.Fatalf("the test's longest host has %d characters", len(longest))
+	}
+	for _, host := range []string{"console.c1.example.com", "a", "a-1.b", "1a.2b", strings.Repeat("a", 63) + ".example.com", longest} {
+		if err := model.CheckHost(host); err != nil {
+			t.Errorf("CheckHost(%q): %v", host, err)
+		}
+	}
+	for name, host := range map[string]string{
+		"254 characters":           "a" + longest,
+		"a label of 64":            strings.Repeat("a", 64) + ".example.com",
+		"empty":                    "",
+		"capitals":                 "Console.example.com",
+		"an underscore":            "con_sole.example.com",
+		"a space":                  "console .example.com",
+		"a label ending in hyphen": "console-.example.com",
+		"a label starting with it": "-console.example.com",
+		"an empty label":           "console..example.com",
+		"a dot at its end":         "console.example.com.",
+		"a wildcard":               "*.example.com",
+		"a port":                   "console.example.com:443",
+		"a path":                   "console.example.com/console",
+		"a backtick":               "console.example.com`)",
+		"a quote":                  "console.example.com\"",
+		"a line break":             "console.example.com\n---",
+		"a letter beyond ASCII":    "consol\u00e9.example.com",
+	} {
+		if err := model.CheckHost(host); err == nil || !strings.Contains(err.Error(), "isn't a host name") {
+			t.Errorf("CheckHost of %s: %v, want a refusal", name, err)
+		}
+	}
+	if err := model.CheckHost(strings.Repeat("\x1b[31m", 1<<17)); err == nil || len(err.Error()) > 1400 || strings.Contains(err.Error(), "\x1b") {
+		t.Errorf("CheckHost of a megabyte of escapes: an error of %d bytes, want a short one without them", len(err.Error()))
+	}
+}
+
+func FuzzCheckHost(f *testing.F) {
+	for _, host := range []string{"console.c1.example.com", "a", "A", "a_b", "a..b", "-a", "a-", "a.b.", "a b", "a`b", "a\nb", ""} {
+		f.Add(host)
+	}
+	f.Fuzz(func(t *testing.T, host string) {
+		if model.CheckHost(host) != nil {
+			return
+		}
+		if host == "" || len(host) > 253 {
+			t.Fatalf("a host of %d characters is taken", len(host))
+		}
+		for _, label := range strings.Split(host, ".") {
+			if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' || strings.Trim(label, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+				t.Fatalf("%q is taken with the label %q", host, label)
+			}
+		}
+	})
+}
+
+func TestParseUserChecksFormatAndInt32Range(t *testing.T) {
+	for _, tc := range []struct {
+		in    string
+		id    int64
+		group *int64
+	}{
+		{"0", 0, nil},
+		{"33", 33, nil},
+		{"33:34", 33, new(int64(34))},
+		{strconv.FormatInt(math.MaxInt32, 10), math.MaxInt32, nil},
+		{"0:" + strconv.FormatInt(math.MaxInt32, 10), 0, new(int64(math.MaxInt32))},
+	} {
+		got, err := model.ParseUser(tc.in)
+		if err != nil {
+			t.Errorf("ParseUser(%q): %v", tc.in, err)
+			continue
+		}
+		if got == nil || got.ID != tc.id || (got.Group == nil) != (tc.group == nil) || (tc.group != nil && *got.Group != *tc.group) {
+			t.Errorf("ParseUser(%q) = %+v, want ID=%d Group=%v", tc.in, got, tc.id, tc.group)
+		}
+	}
+	for _, bad := range []string{
+		"", "www-data", "-1", "33:-1", "+1", "33:+1", "33:", ":33", "33:33:33", " 33", "33 ",
+		"00", "033", "33:033", strings.Repeat("0", 1000) + "33",
+		"2147483648", "33:2147483648", "4294967296", "33:4294967296",
+		"9223372036854775807", "9223372036854775808", "33:9223372036854775808", "99999999999999999999", "0:99999999999999999999",
+	} {
+		if got, err := model.ParseUser(bad); err == nil {
+			t.Errorf("ParseUser(%q) = %+v, want refusal", bad, got)
+		}
+	}
+}
+
+func FuzzParseUser(f *testing.F) {
+	for _, s := range []string{"0", "33", "33:34", "0:0", "2147483647:2147483647", "2147483648", "9223372036854775808", "00", "033", "-1", "33:", ":33", "33:33:33", "root", ""} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		u, err := model.ParseUser(s)
+		if err != nil {
+			if strings.ContainsFunc(err.Error(), unicode.IsControl) {
+				t.Fatalf("ParseUser(%q) error holds a control character: %q", s, err)
+			}
+			return
+		}
+		if u == nil || u.ID < 0 || u.ID > math.MaxInt32 {
+			t.Fatalf("ParseUser(%q) = %+v, out of range", s, u)
+		}
+		want := strconv.FormatInt(u.ID, 10)
+		if u.Group != nil {
+			if *u.Group < 0 || *u.Group > math.MaxInt32 {
+				t.Fatalf("ParseUser(%q) group = %d, out of range", s, *u.Group)
+			}
+			want += ":" + strconv.FormatInt(*u.Group, 10)
+		}
+		if want != s {
+			t.Fatalf("ParseUser(%q) round-trips to %q", s, want)
+		}
+	})
+}
+
+func TestCheckEnvNameChecksPOSIXIdentifierRules(t *testing.T) {
+	for _, ok := range []string{"A", "a", "_", "_0", "A_9", "zZ_09"} {
+		if err := model.CheckEnvName(ok); err != nil {
+			t.Errorf("CheckEnvName(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "0", "1FOO", "0A", "A-B", "A=B", "A.B", "A B", "A\n", "É", "a\x00b"} {
+		if err := model.CheckEnvName(bad); err == nil {
+			t.Errorf("CheckEnvName(%q) = nil, want refusal", bad)
+		}
+	}
+}
+
+func FuzzCheckEnvName(f *testing.F) {
+	for _, s := range []string{"", "_", "_0", "A", "z", "0A", "1FOO", "A_9", "A-B", "A=B", "A\n", "É"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		err := model.CheckEnvName(s)
+		valid := len(s) > 0 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z') || s[0] == '_')
+		for i := 1; valid && i < len(s); i++ {
+			b := s[i]
+			valid = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+		}
+		if (err == nil) != valid {
+			t.Fatalf("CheckEnvName(%q) = %v, want valid=%t", s, err, valid)
+		}
+		if err != nil && strings.ContainsFunc(err.Error(), unicode.IsControl) {
+			t.Fatalf("CheckEnvName(%q) error holds a control character: %q", s, err)
+		}
+	})
+}
+
+func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
+	long := strings.Repeat("a", 59)
+	asking := func(app, domain string, containers ...model.Container) model.App {
+		return model.App{Name: app, Domain: domain, Containers: containers}
+	}
+	web := model.Container{Name: "web", Port: 80, DefaultHost: true}
+	for name, c := range map[string]struct {
+		app       model.App
+		container string
+		wantMsg   string
+	}{
+		"no container asks":                      {asking(long+"aaaa", "c1.example.com", model.Container{Name: "web"}), "", ""},
+		"a container asks":                       {asking("shop", "c1.example.com", web), "", ""},
+		"without a domain":                       {asking("shop", "", web), "", ""},
+		"no port":                                {asking("shop", "", model.Container{Name: "web", DefaultHost: true}), "web", "give the port the container serves HTTP on too"},
+		"negative port":                          {asking("shop", "", model.Container{Name: "web", Port: -1, DefaultHost: true}), "web", "give the port the container listens on, 1 to 65535"},
+		"port over 65535":                        {asking("shop", "", model.Container{Name: "web", Port: 65536, DefaultHost: true}), "web", "give the port the container listens on, 1 to 65535"},
+		"a label of 63 characters":               {asking(long, "", web), "", ""},
+		"a label of 64 characters":               {asking(long+"a", "", web), "web", long + "a-web is longer than 63 characters; shorten the app's name or the container's"},
+		"a host of 253 characters":               {asking("shop", strings.Repeat(strings.Repeat("d", 60)+".", 4)[:243]+"d", web), "", ""},
+		"a host of 254 characters":               {asking("shop", strings.Repeat(strings.Repeat("d", 60)+".", 4)[:243]+"dd", web), "web", "shop-web under the cluster domain is longer than 253 characters; shorten the app's name or the container's"},
+		"a domain that is no host name":          {asking("shop", "C1.example.com", web), "web", `"shop-web.C1.example.com" isn't a host name`},
+		"a name with a dot, with a domain":       {asking("shop.c1", "example.com", web), "web", `"shop.c1-web" isn't one label of a host name`},
+		"a name with a dot, without a domain":    {asking("shop.c1", "", web), "", ""},
+		"a name that is no label, with a domain": {asking("sh_op", "c1.example.com", web), "web", `"sh_op-web.c1.example.com" isn't a host name`},
+		"the host of another container":          {asking("shop", "c1.example.com", model.Container{Name: "api", Port: 80, Host: "shop-web.c1.example.com"}, web), "web", "shop-web.c1.example.com is api's host already"},
+		"its own host":                           {asking("shop", "c1.example.com", model.Container{Name: "web", Port: 80, Host: "shop-web.c1.example.com", DefaultHost: true}), "web", "shop-web.c1.example.com is web's host already"},
+		"that host, without a domain":            {asking("shop", "", model.Container{Name: "api", Port: 80, Host: "shop-web.c1.example.com"}, web), "", ""},
+		"the second of two that ask":             {asking("shop", "", web, model.Container{Name: "api", DefaultHost: true}), "api", "give the port the container serves HTTP on too"},
+	} {
+		err := model.CheckDefaultHosts(c.app)
+		if c.wantMsg == "" {
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			continue
+		}
+		var ve *model.ValidationError
+		if !errors.As(err, &ve) || ve.Field != model.FieldDefaultHost || ve.Container != c.container || ve.Message != c.wantMsg {
+			t.Errorf("%s: got %#v (%v), want FieldDefaultHost container=%q msg=%q", name, ve, err, c.container, c.wantMsg)
+		}
+		if strings.Contains(err.Error(), "default_host") {
+			t.Errorf("%s: model error leaks YAML key syntax: %q", name, err.Error())
+		}
+	}
+}
+
+func FuzzCheckDefaultHosts(f *testing.F) {
+	f.Add("shop", "web", "c1.example.com", 80)
+	f.Add("shop", "web", "", 80)
+	f.Add("shop", "web", "c1.example.com", 0)
+	f.Add("Shop", "web", "c1.example.com", 80)
+	f.Add("shop", "web\n---", "c1.example.com", 80)
+	f.Add("shop", "web", "c1.example.com`) || PathPrefix(`/", 80)
+	f.Add("shop.c1", "web", "example.com", 80)
+	f.Add(strings.Repeat("a", 60), "web", "c1.example.com", 80)
+	f.Fuzz(func(t *testing.T, app, container, domain string, port int) {
+		a := model.App{Name: app, Domain: domain, Containers: []model.Container{{Name: container, Port: port, DefaultHost: true}}}
+		if err := model.CheckDefaultHosts(a); err != nil {
+			if strings.ContainsFunc(err.Error(), unicode.IsControl) {
+				t.Fatalf("CheckDefaultHosts refusal holds a control character: %q", err)
+			}
+			return
+		}
+		if port < 1 || port > 65535 || len(app)+1+len(container) > 63 {
+			t.Fatalf("the default host of %q's %q, with the port %d, is taken", app, container, port)
+		}
+		host := a.DefaultHost(a.Containers[0])
+		if domain == "" {
+			if host != "" {
+				t.Fatalf("without a domain the default host is %q", host)
+			}
+			return
+		}
+		if err := model.CheckHost(host); err != nil || host != app+"-"+container+"."+domain || strings.Contains(app+container, ".") {
+			t.Fatalf("the default host %q is taken: %v", host, err)
+		}
+	})
+}
+
+func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
+	valid := func() model.App {
+		return model.App{
+			Project:     "acme",
+			Environment: "main",
+			Name:        "shop",
+			Containers:  []model.Container{{Name: "web", Image: "nginx:1", Port: 80, Replicas: 1}},
+		}
+	}
+	if err := valid().Check(); err != nil {
+		t.Fatalf("valid app refused: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		edit  func(*model.App)
+		field model.Field
+		cont  string
+		item  string
+	}{
+		"missing project":           {func(a *model.App) { a.Project = "" }, model.FieldProject, "", ""},
+		"bad project":               {func(a *model.App) { a.Project = "Acme" }, model.FieldProject, "", ""},
+		"digit-start project":       {func(a *model.App) { a.Project = "1acme" }, model.FieldProject, "", ""},
+		"missing environment":       {func(a *model.App) { a.Environment = "" }, model.FieldEnvironment, "", ""},
+		"dot in environment":        {func(a *model.App) { a.Environment = "eu.prod" }, model.FieldEnvironment, "", ""},
+		"missing name":              {func(a *model.App) { a.Name = "" }, model.FieldName, "", ""},
+		"digit-start name":          {func(a *model.App) { a.Name = "1shop" }, model.FieldName, "", ""},
+		"no containers":             {func(a *model.App) { a.Containers = nil }, model.FieldContainers, "", ""},
+		"bad container name":        {func(a *model.App) { a.Containers[0].Name = "Web" }, model.FieldContainers, "", ""},
+		"duplicate container":       {func(a *model.App) { a.Containers = append(a.Containers, model.Container{Name: "web", Image: "i"}) }, model.FieldContainers, "", ""},
+		"bad secret key":            {func(a *model.App) { a.Secrets = map[string]string{"bad-key": "1"} }, model.FieldSecrets, "", ""},
+		"image whitespace":          {func(a *model.App) { a.Containers[0].Image = "nginx latest" }, model.FieldImage, "web", ""},
+		"image carriage return":     {func(a *model.App) { a.Containers[0].Image = "nginx:1\r" }, model.FieldImage, "web", ""},
+		"image escape sequence":     {func(a *model.App) { a.Containers[0].Image = "nginx:1\x1b[31m" }, model.FieldImage, "web", ""},
+		"empty command slice":       {func(a *model.App) { a.Containers[0].Command = []string{} }, model.FieldCommand, "web", ""},
+		"empty command arg0":        {func(a *model.App) { a.Containers[0].Command = []string{""} }, model.FieldCommand, "web", ""},
+		"negative port":             {func(a *model.App) { a.Containers[0].Port = -1 }, model.FieldPort, "web", ""},
+		"port too high":             {func(a *model.App) { a.Containers[0].Port = 65536 }, model.FieldPort, "web", ""},
+		"bad host":                  {func(a *model.App) { a.Containers[0].Host = "a b" }, model.FieldHost, "web", ""},
+		"host without port":         {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].Host = "a.example.com" }, model.FieldHost, "web", ""},
+		"duplicate host":            {func(a *model.App) { a.Containers[0].Host = "a.example.com"; a.Containers = append(a.Containers, model.Container{Name: "api", Port: 80, Host: "a.example.com"}) }, model.FieldHost, "api", ""},
+		"default host without port": {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].DefaultHost = true }, model.FieldDefaultHost, "web", ""},
+		"negative replicas":         {func(a *model.App) { a.Containers[0].Replicas = -1 }, model.FieldReplicas, "web", ""},
+		"bad env name":              {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1"}} }, model.FieldEnv, "web", ""},
+		"missing secret ref":        {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A": {Secret: "B"}} }, model.FieldEnv, "web", "A"},
+		"value and secret both set": {func(a *model.App) { a.Secrets = map[string]string{"B": "1"}; a.Containers[0].Env = map[string]model.Value{"A": {Value: "x", Secret: "B"}} }, model.FieldEnv, "web", "A"},
+		"bad volume name":           {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "Data", Path: "/d"}} }, model.FieldVolumes, "web", ""},
+		"duplicate volume name":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}} }, model.FieldVolumes, "web", "d"},
+		"relative volume path":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "data"}} }, model.FieldVolumes, "web", "d"},
+		"root volume path":          {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/"}} }, model.FieldVolumes, "web", "d"},
+		"duplicate volume path":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "a", Path: "/d"}, {Name: "b", Path: "/d"}} }, model.FieldVolumes, "web", "b"},
+		"volume two replicas":       {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2 }, model.FieldReplicas, "web", ""},
+		"rolling without volumes":   {func(a *model.App) { a.Containers[0].Rolling = true }, model.FieldRolling, "web", ""},
+		"pre-start empty cmd":       {func(a *model.App) { a.Containers[0].PreStart = &model.Command{} }, model.FieldPreStartCommand, "web", ""},
+		"pre-start negative uid":    {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: -1}} }, model.FieldPreStartUser, "web", ""},
+		"pre-start uid over int32":  {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: math.MaxInt32 + 1}} }, model.FieldPreStartUser, "web", ""},
+		"pre-start negative gid":    {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(-1))}} }, model.FieldPreStartUser, "web", ""},
+		"pre-start gid over int32":  {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))}} }, model.FieldPreStartUser, "web", ""},
+		"bad cron name":             {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}} }, model.FieldCron, "web", ""},
+		"duplicate cron name":       {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}}}, {Name: "a", Schedule: "0 4 * * *", Command: model.Command{Command: []string{"y"}}}} }, model.FieldCron, "web", "a"},
+		"bad cron schedule":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "@daily", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
+		"cron schedule newline":     {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\n3 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
+		"cron schedule tab":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\t3 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
+		"cron schedule nbsp":        {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\u00a03 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
+		"empty cron cmd":            {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *"}} }, model.FieldCronCommand, "web", "a"},
+		"cron negative uid":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: -1}}}} }, model.FieldCronUser, "web", "a"},
+		"cron negative gid":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: 1, Group: new(int64(-1))}}}} }, model.FieldCronUser, "web", "a"},
+		"cron uid over int32":       {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: math.MaxInt32 + 1}}}} }, model.FieldCronUser, "web", "a"},
+		"healthcheck neither":       {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{} }, model.FieldHealthcheck, "web", ""},
+		"healthcheck both":          {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Command: []string{"a"}} }, model.FieldHealthcheck, "web", ""},
+		"healthcheck bad path":      {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "up"} }, model.FieldHealthcheckPath, "web", ""},
+		"healthcheck path no port":  {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up"} }, model.FieldHealthcheckPath, "web", ""},
+		"healthcheck empty cmd":     {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{}} }, model.FieldHealthcheckCommand, "web", ""},
+		"healthcheck empty arg0":    {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{""}} }, model.FieldHealthcheckCommand, "web", ""},
+		"negative stop delay":       {func(a *model.App) { a.Containers[0].StopDelay = -1 }, model.FieldStopDelay, "web", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := valid()
+			tc.edit(&app)
+			err := app.Check()
+			var ve *model.ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("Check() = %v (%T), want *model.ValidationError", err, err)
+			}
+			if ve.Field != tc.field || ve.Container != tc.cont || ve.Item != tc.item {
+				t.Errorf("got %+v, want field=%v container=%q item=%q", ve, tc.field, tc.cont, tc.item)
+			}
+			for _, yamlKey := range []string{"default_host", "pre_start", "stop_delay"} {
+				if strings.Contains(err.Error(), yamlKey) {
+					t.Errorf("model error leaks YAML key %q: %q", yamlKey, err.Error())
+				}
+			}
+		})
+	}
+}
+
+func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ve   model.ValidationError
+		want string
+	}{
+		"none":                {model.ValidationError{Field: model.FieldNone, Message: "bad"}, "bad"},
+		"project":             {model.ValidationError{Field: model.FieldProject, Message: "bad"}, "project: bad"},
+		"missing project":     {model.ValidationError{Field: model.FieldProject, Message: "the app has no project", Missing: true}, "the app has no project"},
+		"environment":         {model.ValidationError{Field: model.FieldEnvironment, Message: "bad"}, "environment: bad"},
+		"missing environment": {model.ValidationError{Field: model.FieldEnvironment, Message: "the app has no environment", Missing: true}, "the app has no environment"},
+		"name":                {model.ValidationError{Field: model.FieldName, Message: "bad"}, "name: bad"},
+		"missing name":        {model.ValidationError{Field: model.FieldName, Message: "the app has no name", Missing: true}, "the app has no name"},
+		"secrets":             {model.ValidationError{Field: model.FieldSecrets, Message: "bad"}, "secrets: bad"},
+		"containers":          {model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
+		"missing containers":  {model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "the app has no containers"},
+		"image":               {model.ValidationError{Field: model.FieldImage, Container: "web", Message: "bad"}, "container web: image: bad"},
+		"command":             {model.ValidationError{Field: model.FieldCommand, Container: "web", Message: "bad"}, "container web: command: bad"},
+		"port":                {model.ValidationError{Field: model.FieldPort, Container: "web", Message: "bad"}, "container web: port: bad"},
+		"host":                {model.ValidationError{Field: model.FieldHost, Container: "web", Message: "bad"}, "container web: host: bad"},
+		"default host":        {model.ValidationError{Field: model.FieldDefaultHost, Container: "web", Message: "bad"}, "container web: default host: bad"},
+		"replicas":            {model.ValidationError{Field: model.FieldReplicas, Container: "web", Message: "bad"}, "container web: replicas: bad"},
+		"env":                 {model.ValidationError{Field: model.FieldEnv, Container: "web", Item: "A", Message: "bad"}, "container web: env: A: bad"},
+		"volumes":             {model.ValidationError{Field: model.FieldVolumes, Container: "web", Item: "data", Message: "bad"}, "container web: volumes: data: bad"},
+		"rolling":             {model.ValidationError{Field: model.FieldRolling, Container: "web", Message: "bad"}, "container web: rolling: bad"},
+		"pre-start command":   {model.ValidationError{Field: model.FieldPreStartCommand, Container: "web", Message: "bad"}, "container web: pre-start: command: bad"},
+		"pre-start user":      {model.ValidationError{Field: model.FieldPreStartUser, Container: "web", Message: "bad"}, "container web: pre-start: user: bad"},
+		"cron":                {model.ValidationError{Field: model.FieldCron, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron: nightly: bad"},
+		"cron schedule":       {model.ValidationError{Field: model.FieldCronSchedule, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron schedule: nightly: bad"},
+		"cron command":        {model.ValidationError{Field: model.FieldCronCommand, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron command: nightly: bad"},
+		"cron user":           {model.ValidationError{Field: model.FieldCronUser, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron user: nightly: bad"},
+		"healthcheck":         {model.ValidationError{Field: model.FieldHealthcheck, Container: "web", Message: "bad"}, "container web: healthcheck: bad"},
+		"healthcheck path":    {model.ValidationError{Field: model.FieldHealthcheckPath, Container: "web", Message: "bad"}, "container web: healthcheck path: bad"},
+		"healthcheck command": {model.ValidationError{Field: model.FieldHealthcheckCommand, Container: "web", Message: "bad"}, "container web: healthcheck command: bad"},
+		"stop delay":          {model.ValidationError{Field: model.FieldStopDelay, Container: "web", Message: "bad"}, "container web: stop delay: bad"},
+		"control chars":       {model.ValidationError{Field: model.FieldEnv, Container: "w\x1b", Item: "a\nb", Message: "bad"}, `container "w\x1b": env: "a\nb": bad`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := tc.ve.Error(); got != tc.want {
+				t.Errorf("Error() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func FuzzAppCheck(f *testing.F) {
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33))
+	f.Add("Acme", "main", "1shop", "Web", "nginx\r", 0, "a b", "C1.example.com", true, -1, "1BAD", "0\n3 * * *", "/", int64(-1), int64(math.MaxInt32+1))
+	f.Fuzz(func(t *testing.T, project, env, name, cname, image string, port int, host, domain string, defHost bool, replicas int, envKey, schedule, volPath string, uid, gid int64) {
+		app := model.App{
+			Project:     project,
+			Environment: env,
+			Name:        name,
+			Domain:      domain,
+			Secrets:     map[string]string{envKey: "v"},
+			Containers: []model.Container{{
+				Name:        cname,
+				Image:       image,
+				Port:        port,
+				Host:        host,
+				DefaultHost: defHost,
+				Replicas:    replicas,
+				Env:         map[string]model.Value{envKey: {Secret: envKey}},
+				Volumes:     []model.Volume{{Name: cname, Path: volPath}},
+				PreStart:    &model.Command{Command: []string{"init"}, User: &model.User{ID: uid, Group: &gid}},
+				Cron:        []model.Cron{{Name: cname, Schedule: schedule, Command: model.Command{Command: []string{"run"}, User: &model.User{ID: uid}}}},
+			}},
+		}
+		err := app.Check()
+		if err != nil {
+			var ve *model.ValidationError
+			if !errors.As(err, &ve) {
+				t.Fatalf("App.Check() returned non-ValidationError %T: %v", err, err)
+			}
+			for _, yamlKey := range []string{"default_host", "pre_start", "stop_delay"} {
+				if strings.Contains(err.Error(), yamlKey) {
+					t.Fatalf("App.Check() leaked YAML key %q: %q", yamlKey, err.Error())
+				}
+			}
+			return
+		}
+		if model.CheckName(project) != nil || model.CheckName(env) != nil || model.CheckName(name) != nil || model.CheckName(cname) != nil {
+			t.Fatalf("App.Check accepted invalid names: %q/%q/%q/%q", project, env, name, cname)
+		}
+		if model.CheckEnvName(envKey) != nil {
+			t.Fatalf("App.Check accepted invalid env key %q", envKey)
+		}
+		if uid < 0 || uid > math.MaxInt32 || gid < 0 || gid > math.MaxInt32 {
+			t.Fatalf("App.Check accepted out-of-range user %d:%d", uid, gid)
+		}
+		if port < 0 || port > 65535 || replicas < 0 || replicas > 1 {
+			t.Fatalf("App.Check accepted invalid port=%d replicas=%d", port, replicas)
+		}
+		if strings.ContainsFunc(schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
+			t.Fatalf("App.Check accepted non-space whitespace in schedule %q", schedule)
+		}
+		if strings.ContainsFunc(image, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			t.Fatalf("App.Check accepted whitespace/control in image %q", image)
+		}
+	})
 }
