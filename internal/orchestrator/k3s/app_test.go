@@ -55,7 +55,7 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 					Healthcheck: &model.Healthcheck{Command: []string{"healthcheck.sh", "--connect"}},
 				},
 				{
-					Name: "web", Image: "moostack.local/drupal/web@sha256:5555", Port: 80, Host: "drupal.example.com", Replicas: 1, Rolling: true, StopDelay: 5,
+					Name: "web", Image: "moostack.local/drupal/web@sha256:5555", Port: 80, Host: "drupal.example.com", Replicas: 1, Strategy: model.StrategyRolling, StopDelay: 5,
 					Env:         map[string]model.Value{"DB_PASSWORD": {Secret: "DB_PASSWORD"}, "DRUPAL_HOST": {Value: "drupal.example.com"}},
 					Volumes:     []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}, {Name: "private", Path: "/opt/drupal/private"}},
 					Healthcheck: &model.Healthcheck{Path: "/user/login"},
@@ -109,6 +109,70 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 				t.Errorf("%s:\n got:\n%s\nwant:\n%s", file, got, want)
 			}
 		}
+	}
+}
+
+func TestDeploymentStrategyObeysContainerStrategy(t *testing.T) {
+	t.Parallel()
+	vol := []model.Volume{{Name: "data", Path: "/data"}}
+	for name, tc := range map[string]struct {
+		container    model.Container
+		wantRecreate bool
+	}{
+		"no volumes default":            {model.Container{Name: "web", Image: "example.test/web:1", Replicas: 1}, false},
+		"no volumes rolling":            {model.Container{Name: "web", Image: "example.test/web:1", Replicas: 2, Strategy: model.StrategyRolling}, false},
+		"no volumes recreate":           {model.Container{Name: "web", Image: "example.test/web:1", Replicas: 1, Strategy: model.StrategyRecreate}, true},
+		"no volumes recreate replicas":  {model.Container{Name: "web", Image: "example.test/web:1", Replicas: 3, Strategy: model.StrategyRecreate}, true},
+		"volumes default":               {model.Container{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: vol}, true},
+		"volumes rolling":               {model.Container{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: vol, Strategy: model.StrategyRolling}, false},
+		"volumes recreate":              {model.Container{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: vol, Strategy: model.StrategyRecreate}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, own, err := k3s.Objects(model.App{
+				Project: "acme", Environment: "prod", Name: "shop",
+				Containers: []model.Container{tc.container},
+			})
+			if err != nil {
+				t.Fatalf("Objects: %v", err)
+			}
+			var dep *unstructured.Unstructured
+			for _, o := range decode(t, own) {
+				if o.GetKind() == "Deployment" {
+					dep = o
+					break
+				}
+			}
+			if dep == nil {
+				t.Fatal("missing Deployment")
+			}
+			spec, _ := dep.Object["spec"].(map[string]any)
+			if got, ok := spec["replicas"].(float64); !ok || int(got) != tc.container.Replicas {
+				t.Errorf("spec.replicas = %v (%T), want %d", spec["replicas"], spec["replicas"], tc.container.Replicas)
+			}
+			strategy, ok := spec["strategy"].(map[string]any)
+			if !ok {
+				t.Fatal("missing spec.strategy")
+			}
+			if tc.wantRecreate {
+				if strategy["type"] != "Recreate" {
+					t.Errorf("spec.strategy.type = %v, want Recreate", strategy["type"])
+				}
+				if _, hasRolling := strategy["rollingUpdate"]; hasRolling {
+					t.Errorf("Recreate strategy unexpectedly sets rollingUpdate: %v", strategy)
+				}
+				return
+			}
+			if strategy["type"] != "RollingUpdate" {
+				t.Errorf("spec.strategy.type = %v, want RollingUpdate", strategy["type"])
+			}
+			ru, ok := strategy["rollingUpdate"].(map[string]any)
+			if !ok {
+				t.Fatalf("spec.strategy.rollingUpdate = %T (%v), want map", strategy["rollingUpdate"], strategy["rollingUpdate"])
+			}
+			if ru["maxUnavailable"] != float64(0) || ru["maxSurge"] != float64(1) {
+				t.Errorf("spec.strategy.rollingUpdate = %v, want maxUnavailable=0 maxSurge=1", ru)
+			}
+		})
 	}
 }
 
@@ -189,6 +253,8 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"a secret of escapes the app doesn't have":           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "\x1b[31mB\nC"}}}}}, `container web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
 		"a volume's name with a capital":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}}}, `container web: volumes: "Data" may hold only lowercase letters, digits and hyphens`},
 		"two volumes of one claim":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Volumes: []model.Volume{{Name: "b-c", Path: "/d"}}}, {Name: "a-b", Image: "i", Volumes: []model.Volume{{Name: "c", Path: "/d"}}}}}, "containers: a-b: volumes: c: another volume is shop-a-b-c on the cluster too; rename one"},
+		"an unknown deploy strategy":                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Strategy: model.DeployStrategy(3)}}}, "container web: strategy: 3 isn't a deploy strategy"},
+		"a volume with two replicas and rolling":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "db", Image: "i", Replicas: 2, Volumes: []model.Volume{{Name: "data", Path: "/d"}}, Strategy: model.StrategyRolling}}}, "container db: replicas: a container with volumes runs as one replica"},
 		"a scheduled command's name with a capital":          {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Cron: []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *", Command: cmd}}}}}, `container web: cron: "Nightly" may hold only lowercase letters, digits and hyphens`},
 		"two scheduled commands of one CronJob":              {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Cron: []model.Cron{{Name: "b-c", Schedule: "0 3 * * *", Command: cmd}}}, {Name: "a-b", Image: "i", Cron: []model.Cron{{Name: "c", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: a-b: cron: c: another scheduled command is shop-a-b-c on the cluster too; rename one"},
 		"a CronJob's name of 46 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:29], Image: "i", Cron: []model.Cron{{Name: long[:11], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
@@ -297,6 +363,21 @@ func TestAWorkloadRollsOutUntilEachConditionOfItsKindHolds(t *testing.T) {
 		}), "", "deployment web exceeded its progress deadline"},
 		"a Deployment that progresses": {deployment(func(d *appsv1.Deployment) {
 			d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Reason: "NewReplicaSetAvailable"}, {Type: appsv1.DeploymentAvailable, Reason: "ProgressDeadlineExceeded"}}
+		}), "", ""},
+		"a multi-replica Recreate Deployment stopping old replicas": {deployment(func(d *appsv1.Deployment) {
+			d.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
+			d.Status = appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 0, AvailableReplicas: 0}
+		}), "deployment web: 0 of 2 replicas are updated and available", ""},
+		"a multi-replica Recreate Deployment between stop and start": {deployment(func(d *appsv1.Deployment) {
+			d.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
+			d.Status = appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 0, UpdatedReplicas: 0, AvailableReplicas: 0}
+		}), "deployment web: 0 of 2 replicas are updated and available", ""},
+		"a multi-replica Recreate Deployment starting new replicas": {deployment(func(d *appsv1.Deployment) {
+			d.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
+			d.Status = appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 1}
+		}), "deployment web: 1 of 2 replicas are updated and available", ""},
+		"a multi-replica Recreate Deployment rolled out": {deployment(func(d *appsv1.Deployment) {
+			d.Spec.Strategy = appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType}
 		}), "", ""},
 
 		"a StatefulSet rolled out":                {set(func(*appsv1.StatefulSet) {}), "", ""},

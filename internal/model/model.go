@@ -58,6 +58,14 @@ func (a App) DefaultHost(c Container) string {
 	return DefaultHostLabel(a.Name, c.Name) + "." + a.Domain
 }
 
+type DeployStrategy int
+
+const (
+	StrategyDefault DeployStrategy = iota
+	StrategyRolling
+	StrategyRecreate
+)
+
 type Container struct {
 	Name        string
 	Image       string
@@ -71,11 +79,20 @@ type Container struct {
 	PreStart    *Command
 	Cron        []Cron
 	Healthcheck *Healthcheck
-	Rolling     bool
+	Strategy    DeployStrategy
 	StopDelay   int
 }
 
-func (c Container) Recreate() bool { return len(c.Volumes) > 0 && !c.Rolling }
+func (c Container) Recreate() bool {
+	switch c.Strategy {
+	case StrategyRecreate:
+		return true
+	case StrategyRolling:
+		return false
+	default:
+		return len(c.Volumes) > 0
+	}
+}
 
 type Volume struct {
 	Name, Path string

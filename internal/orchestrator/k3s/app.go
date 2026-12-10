@@ -585,7 +585,7 @@ func containerObjects(app model.App, c model.Container) []any {
 	if hash := secretsHash(app, c); hash != "" {
 		podMeta["annotations"] = map[string]string{secretsAnnotation: hash}
 	}
-	strategy := map[string]any{"rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}}
+	strategy := map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}}
 	if c.Recreate() {
 		strategy = map[string]any{"type": "Recreate"}
 	}

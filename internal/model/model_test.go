@@ -321,8 +321,11 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"relative volume path":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "data"}} }, model.FieldVolumes, "web", "d"},
 		"root volume path":          {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/"}} }, model.FieldVolumes, "web", "d"},
 		"duplicate volume path":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "a", Path: "/d"}, {Name: "b", Path: "/d"}} }, model.FieldVolumes, "web", "b"},
-		"volume two replicas":       {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2 }, model.FieldReplicas, "web", ""},
-		"rolling without volumes":   {func(a *model.App) { a.Containers[0].Rolling = true }, model.FieldRolling, "web", ""},
+		"volume two replicas":          {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2 }, model.FieldReplicas, "web", ""},
+		"volume two replicas rolling":  {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2; a.Containers[0].Strategy = model.StrategyRolling }, model.FieldReplicas, "web", ""},
+		"volume two replicas recreate": {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2; a.Containers[0].Strategy = model.StrategyRecreate }, model.FieldReplicas, "web", ""},
+		"invalid strategy negative":    {func(a *model.App) { a.Containers[0].Strategy = model.DeployStrategy(-1) }, model.FieldStrategy, "web", ""},
+		"invalid strategy unknown":     {func(a *model.App) { a.Containers[0].Strategy = model.DeployStrategy(3) }, model.FieldStrategy, "web", ""},
 		"pre-start empty cmd":       {func(a *model.App) { a.Containers[0].PreStart = &model.Command{} }, model.FieldPreStartCommand, "web", ""},
 		"pre-start negative uid":    {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: -1}} }, model.FieldPreStartUser, "web", ""},
 		"pre-start uid over int32":  {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: math.MaxInt32 + 1}} }, model.FieldPreStartUser, "web", ""},
@@ -357,7 +360,7 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 			if ve.Field != tc.field || ve.Container != tc.cont || ve.Item != tc.item {
 				t.Errorf("got %+v, want field=%v container=%q item=%q", ve, tc.field, tc.cont, tc.item)
 			}
-			for _, yamlKey := range []string{"default_host", "pre_start", "stop_delay"} {
+			for _, yamlKey := range []string{"default_host", "pre_start", "stop_delay", "rolling"} {
 				if strings.Contains(err.Error(), yamlKey) {
 					t.Errorf("model error leaks YAML key %q: %q", yamlKey, err.Error())
 				}
@@ -389,7 +392,7 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		"replicas":            {model.ValidationError{Field: model.FieldReplicas, Container: "web", Message: "bad"}, "container web: replicas: bad"},
 		"env":                 {model.ValidationError{Field: model.FieldEnv, Container: "web", Item: "A", Message: "bad"}, "container web: env: A: bad"},
 		"volumes":             {model.ValidationError{Field: model.FieldVolumes, Container: "web", Item: "data", Message: "bad"}, "container web: volumes: data: bad"},
-		"rolling":             {model.ValidationError{Field: model.FieldRolling, Container: "web", Message: "bad"}, "container web: rolling: bad"},
+		"strategy":            {model.ValidationError{Field: model.FieldStrategy, Container: "web", Message: "bad"}, "container web: strategy: bad"},
 		"pre-start command":   {model.ValidationError{Field: model.FieldPreStartCommand, Container: "web", Message: "bad"}, "container web: pre-start: command: bad"},
 		"pre-start user":      {model.ValidationError{Field: model.FieldPreStartUser, Container: "web", Message: "bad"}, "container web: pre-start: user: bad"},
 		"cron":                {model.ValidationError{Field: model.FieldCron, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron: nightly: bad"},
@@ -411,9 +414,16 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 }
 
 func FuzzAppCheck(f *testing.F) {
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33))
-	f.Add("Acme", "main", "1shop", "Web", "nginx\r", 0, "a b", "C1.example.com", true, -1, "1BAD", "0\n3 * * *", "/", int64(-1), int64(math.MaxInt32+1))
-	f.Fuzz(func(t *testing.T, project, env, name, cname, image string, port int, host, domain string, defHost bool, replicas int, envKey, schedule, volPath string, uid, gid int64) {
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyDefault))
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 3, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyRecreate))
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 2, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyRolling))
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), false, 3)
+	f.Add("Acme", "main", "1shop", "Web", "nginx\r", 0, "a b", "C1.example.com", true, -1, "1BAD", "0\n3 * * *", "/", int64(-1), int64(math.MaxInt32+1), true, -1)
+	f.Fuzz(func(t *testing.T, project, env, name, cname, image string, port int, host, domain string, defHost bool, replicas int, envKey, schedule, volPath string, uid, gid int64, hasVol bool, strategy int) {
+		var volumes []model.Volume
+		if hasVol {
+			volumes = []model.Volume{{Name: cname, Path: volPath}}
+		}
 		app := model.App{
 			Project:     project,
 			Environment: env,
@@ -428,7 +438,8 @@ func FuzzAppCheck(f *testing.F) {
 				DefaultHost: defHost,
 				Replicas:    replicas,
 				Env:         map[string]model.Value{envKey: {Secret: envKey}},
-				Volumes:     []model.Volume{{Name: cname, Path: volPath}},
+				Volumes:     volumes,
+				Strategy:    model.DeployStrategy(strategy),
 				PreStart:    &model.Command{Command: []string{"init"}, User: &model.User{ID: uid, Group: &gid}},
 				Cron:        []model.Cron{{Name: cname, Schedule: schedule, Command: model.Command{Command: []string{"run"}, User: &model.User{ID: uid}}}},
 			}},
@@ -439,7 +450,7 @@ func FuzzAppCheck(f *testing.F) {
 			if !errors.As(err, &ve) {
 				t.Fatalf("App.Check() returned non-ValidationError %T: %v", err, err)
 			}
-			for _, yamlKey := range []string{"default_host", "pre_start", "stop_delay"} {
+			for _, yamlKey := range []string{"default_host", "pre_start", "stop_delay", "rolling"} {
 				if strings.Contains(err.Error(), yamlKey) {
 					t.Fatalf("App.Check() leaked YAML key %q: %q", yamlKey, err.Error())
 				}
@@ -455,8 +466,13 @@ func FuzzAppCheck(f *testing.F) {
 		if uid < 0 || uid > math.MaxInt32 || gid < 0 || gid > math.MaxInt32 {
 			t.Fatalf("App.Check accepted out-of-range user %d:%d", uid, gid)
 		}
-		if port < 0 || port > 65535 || replicas < 0 || replicas > 1 {
-			t.Fatalf("App.Check accepted invalid port=%d replicas=%d", port, replicas)
+		if port < 0 || port > 65535 || replicas < 0 || (hasVol && replicas > 1) {
+			t.Fatalf("App.Check accepted invalid port=%d replicas=%d hasVol=%t", port, replicas, hasVol)
+		}
+		switch model.DeployStrategy(strategy) {
+		case model.StrategyDefault, model.StrategyRolling, model.StrategyRecreate:
+		default:
+			t.Fatalf("App.Check accepted unknown strategy %d", strategy)
 		}
 		if strings.ContainsFunc(schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
 			t.Fatalf("App.Check accepted non-space whitespace in schedule %q", schedule)
@@ -644,16 +660,50 @@ func FuzzShortImage(f *testing.F) {
 	})
 }
 
+func TestAppCheckAcceptsRollingAndRecreateOnAllContainers(t *testing.T) {
+	vol := []model.Volume{{Name: "data", Path: "/data"}}
+	for name, c := range map[string]model.Container{
+		"no volumes default":            {Name: "web", Image: "nginx:1", Replicas: 1},
+		"no volumes rolling":            {Name: "web", Image: "nginx:1", Replicas: 1, Strategy: model.StrategyRolling},
+		"no volumes rolling replicas":   {Name: "web", Image: "nginx:1", Replicas: 3, Strategy: model.StrategyRolling},
+		"no volumes recreate":           {Name: "web", Image: "nginx:1", Replicas: 1, Strategy: model.StrategyRecreate},
+		"no volumes recreate replicas":  {Name: "web", Image: "nginx:1", Replicas: 3, Strategy: model.StrategyRecreate},
+		"volumes default":               {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol},
+		"volumes rolling":               {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol, Strategy: model.StrategyRolling},
+		"volumes recreate":              {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol, Strategy: model.StrategyRecreate},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{c}}
+			if err := app.Check(); err != nil {
+				t.Errorf("Check() = %v, want nil", err)
+			}
+		})
+	}
+}
+
 func TestContainerRecreate(t *testing.T) {
+	var zero model.Container
+	if zero.Strategy != model.StrategyDefault {
+		t.Fatalf("zero Container.Strategy = %d, want StrategyDefault (%d)", zero.Strategy, model.StrategyDefault)
+	}
+	if model.StrategyRolling == model.StrategyDefault || model.StrategyRecreate == model.StrategyDefault || model.StrategyRolling == model.StrategyRecreate {
+		t.Fatalf("DeployStrategy constants collide: default=%d rolling=%d recreate=%d", model.StrategyDefault, model.StrategyRolling, model.StrategyRecreate)
+	}
 	vol := []model.Volume{{Name: "data", Path: "/data"}}
 	for name, tc := range map[string]struct {
 		c    model.Container
 		want bool
 	}{
-		"no volumes rolling false": {model.Container{Name: "web"}, false},
-		"no volumes rolling true":  {model.Container{Name: "web", Rolling: true}, false},
-		"volumes rolling false":    {model.Container{Name: "db", Volumes: vol}, true},
-		"volumes rolling true":     {model.Container{Name: "db", Volumes: vol, Rolling: true}, false},
+		"no volumes default":  {model.Container{Name: "web"}, false},
+		"no volumes rolling":  {model.Container{Name: "web", Strategy: model.StrategyRolling}, false},
+		"no volumes recreate": {model.Container{Name: "web", Strategy: model.StrategyRecreate}, true},
+		"no volumes negative": {model.Container{Name: "web", Strategy: model.DeployStrategy(-1)}, false},
+		"no volumes unknown":  {model.Container{Name: "web", Strategy: model.DeployStrategy(3)}, false},
+		"volumes default":     {model.Container{Name: "db", Volumes: vol}, true},
+		"volumes rolling":     {model.Container{Name: "db", Volumes: vol, Strategy: model.StrategyRolling}, false},
+		"volumes recreate":    {model.Container{Name: "db", Volumes: vol, Strategy: model.StrategyRecreate}, true},
+		"volumes negative":    {model.Container{Name: "db", Volumes: vol, Strategy: model.DeployStrategy(-1)}, true},
+		"volumes unknown":     {model.Container{Name: "db", Volumes: vol, Strategy: model.DeployStrategy(3)}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := tc.c.Recreate(); got != tc.want {

@@ -1,0 +1,17 @@
+Deploying shop to prod
+Connecting to prod...
+Plan for cluster prod:
+  Action: create app acme/prod/shop
+  Containers:
+    - bot: image alpine:3, 1 replica
+    - store: image alpine:3, 1 replica, volumes: files:/files, recreate
+    - web: image nginx:1, 2 replicas, recreate
+Checking prod...
+Applying shop...
+Waiting for shop to be ready...
+  bot: 0 of 1 running: starting
+  store: 0 of 1 running: starting
+  web: 0 of 2 running: starting
+  bot: 1 of 1 running
+  store: 1 of 1 running
+  web: 2 of 2 running

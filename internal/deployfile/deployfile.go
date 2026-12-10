@@ -198,7 +198,7 @@ func formatValidationError(ve *model.ValidationError) string {
 		prefix = containerItemField(ve.Container, "env", ve.Item)
 	case model.FieldVolumes:
 		prefix = containerItemField(ve.Container, "volumes", ve.Item)
-	case model.FieldRolling:
+	case model.FieldStrategy:
 		prefix = containerField(ve.Container, "rolling")
 	case model.FieldPreStartCommand:
 		prefix = containerField(ve.Container, "pre_start: command")
@@ -617,10 +617,11 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			out.Volumes = append(out.Volumes, model.Volume{Name: volume, Path: c.Volumes[volume]})
 		}
 		if c.Rolling != nil {
-			if len(out.Volumes) == 0 {
-				return nil, fmt.Errorf("containers: %s: rolling: only a container with volumes takes it", name)
+			if *c.Rolling {
+				out.Strategy = model.StrategyRolling
+			} else {
+				out.Strategy = model.StrategyRecreate
 			}
-			out.Rolling = *c.Rolling
 		}
 		if c.PreStart != nil {
 			if out.PreStart, err = readCommand(*c.PreStart); err != nil {

@@ -584,10 +584,20 @@ containers:
     rolling: true
   worker:
     image: alpine:3
+    rolling: true
     cron:
       cleanup:
         schedule: "0 * * * *"
         command: ["sh", "-c", "true"]
+  bot:
+    image: alpine:3
+    replicas: 2
+    rolling: false
+  store:
+    image: alpine:3
+    volumes:
+      files: /files
+    rolling: false
 `)
 
 		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, nil, "--ssh-key", keyPath, "deploy")
@@ -597,6 +607,9 @@ containers:
 		for _, want := range []string{
 			"Plan for cluster prod:",
 			"create app acme/main/shop",
+			"bot:",
+			"cache:",
+			"store:",
 			"web:",
 			"image nginx:1",
 			"2 replicas",
@@ -624,8 +637,17 @@ containers:
 			if strings.Contains(line, "- cache:") && strings.Contains(line, "recreate") {
 				t.Errorf("rolling:true cache container should not be flagged recreate: %s", line)
 			}
+			if strings.Contains(line, "- worker:") && strings.Contains(line, "recreate") {
+				t.Errorf("rolling:true worker container without volumes should not be flagged recreate: %s", line)
+			}
 			if strings.Contains(line, "- db:") && !strings.Contains(line, "recreate") {
 				t.Errorf("db container with volume and default rolling should be flagged recreate: %s", line)
+			}
+			if strings.Contains(line, "- bot:") && (!strings.Contains(line, "2 replicas") || !strings.Contains(line, "recreate")) {
+				t.Errorf("bot container without volumes and rolling:false should show 2 replicas and recreate: %s", line)
+			}
+			if strings.Contains(line, "- store:") && !strings.Contains(line, "recreate") {
+				t.Errorf("store container with volume and rolling:false should be flagged recreate: %s", line)
 			}
 		}
 
@@ -639,6 +661,23 @@ containers:
 		if !strings.Contains(stderr, "create app acme/main/shop") {
 			t.Errorf("first deploy -y missing create plan:\n%s", stderr)
 		}
+		wantStrategies := map[string]model.DeployStrategy{
+			"bot":    model.StrategyRecreate,
+			"cache":  model.StrategyRolling,
+			"db":     model.StrategyDefault,
+			"store":  model.StrategyRecreate,
+			"web":    model.StrategyDefault,
+			"worker": model.StrategyRolling,
+		}
+		deployed := c.orch.deployed["shop"]
+		if len(deployed.Containers) != len(wantStrategies) {
+			t.Fatalf("deployed containers = %d, want %d", len(deployed.Containers), len(wantStrategies))
+		}
+		for _, dc := range deployed.Containers {
+			if want, ok := wantStrategies[dc.Name]; !ok || dc.Strategy != want {
+				t.Errorf("deployed container %s strategy = %v, want %v", dc.Name, dc.Strategy, want)
+			}
+		}
 
 		_, stderr, err = runPlanCmd(t, t.Context(), c, home, appDir, nil, "--ssh-key", keyPath, "deploy", "--yes")
 		if err != nil {
@@ -646,6 +685,63 @@ containers:
 		}
 		if !strings.Contains(stderr, "update app acme/main/shop") {
 			t.Errorf("second deploy missing update plan:\n%s", stderr)
+		}
+	})
+
+	t.Run("environment file rolling overrides update deploy plan and deployed strategy", func(t *testing.T) {
+		c, home := setupWithRegistry(t)
+		keyPath := filepath.Join(home, "id_ed25519")
+		appDir := t.TempDir()
+		writeApp(t, appDir, `name: shop
+containers:
+  web:
+    image: nginx:1
+    replicas: 2
+  bot:
+    image: alpine:3
+    rolling: false
+  store:
+    image: alpine:3
+    volumes:
+      files: /files
+    rolling: true
+`)
+		if err := os.WriteFile(filepath.Join(appDir, "deploy.prod.yaml"), []byte(`environment: prod
+containers:
+  web:
+    rolling: false
+  bot:
+    rolling: true
+  store:
+    rolling: null
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, nil, "--ssh-key", keyPath, "deploy", "prod", "-y")
+		if err != nil {
+			t.Fatalf("deploy prod -y: %v\n%s", err, stderr)
+		}
+		if !strings.Contains(stdout, "Deployed shop to prod") {
+			t.Errorf("stdout = %q", stdout)
+		}
+		plan := stderr
+		if idx := strings.Index(plan, "\nDeploying "); idx >= 0 {
+			plan = plan[:idx+1]
+		}
+		golden(t, "deploy-rolling.golden", plan)
+		wantStrategies := map[string]model.DeployStrategy{
+			"bot":   model.StrategyRolling,
+			"store": model.StrategyDefault,
+			"web":   model.StrategyRecreate,
+		}
+		deployed := c.orch.deployed["shop"]
+		if len(deployed.Containers) != len(wantStrategies) {
+			t.Fatalf("deployed containers = %d, want %d", len(deployed.Containers), len(wantStrategies))
+		}
+		for _, dc := range deployed.Containers {
+			if want, ok := wantStrategies[dc.Name]; !ok || dc.Strategy != want {
+				t.Errorf("deployed container %s strategy = %v, want %v", dc.Name, dc.Strategy, want)
+			}
 		}
 	})
 

@@ -832,12 +832,14 @@ func (a *api) putKnown(ctx context.Context, o *unstructured.Unstructured, hint k
 	for makes := 0; ; {
 		var uid types.UID
 		var rv string
+		var live *unstructured.Unstructured
 		fromHint := hint.known
 		hint.known = false
 		if fromHint {
 			uid, rv = hint.uid, hint.rv
 		} else {
-			live, err := a.live(ctx, o)
+			var err error
+			live, err = a.live(ctx, o)
 			if err != nil {
 				return err
 			}
@@ -858,34 +860,48 @@ func (a *api) putKnown(ctx context.Context, o *unstructured.Unstructured, hint k
 			made := o.DeepCopy()
 			made.SetUID("")
 			made.SetResourceVersion("")
-			live, err := r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager + "-create"})
+			created, err := r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager + "-create"})
 			if err != nil && !apierrors.IsAlreadyExists(err) {
 				return fmt.Errorf("%s: %w", kindAndName(o), err)
 			}
-			if live != nil {
-				uid, rv = live.GetUID(), live.GetResourceVersion()
+			if created != nil {
+				uid, rv = created.GetUID(), created.GetResourceVersion()
 			} else if fromHint {
 				continue
 			}
 		}
 		if uid != "" {
-			o.SetUID(uid)
-			o.SetResourceVersion(rv)
-			applied, err := r.Apply(ctx, o.GetName(), o, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+			var err error
+			retryInvalid := false
+			if live != nil && needsClearRollingUpdate(o, live) {
+				var patched *unstructured.Unstructured
+				patched, err = clearRollingUpdate(ctx, r, o.GetName(), uid, rv)
+				if err == nil {
+					rv = patched.GetResourceVersion()
+				} else {
+					retryInvalid = apierrors.IsInvalid(err)
+				}
+			}
 			if err == nil {
-				return a.asApplied(ctx, r, applied)
+				o.SetUID(uid)
+				o.SetResourceVersion(rv)
+				var applied *unstructured.Unstructured
+				applied, err = r.Apply(ctx, o.GetName(), o, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+				if err == nil {
+					return a.asApplied(ctx, r, applied)
+				}
 			}
 			if fromHint && (apierrors.IsConflict(err) || apierrors.IsNotFound(err)) {
 				continue
 			}
-			if !apierrors.IsConflict(err) {
+			if !apierrors.IsConflict(err) && !retryInvalid {
 				return fmt.Errorf("%s: %w", kindAndName(o), err)
 			}
 			now, read := a.live(ctx, o)
 			if read != nil {
 				return read
 			}
-			if now == nil || now.GetUID() != uid {
+			if now == nil || now.GetUID() != uid || retryInvalid && now.GetResourceVersion() == rv {
 				return fmt.Errorf("%s: %w", kindAndName(o), err)
 			}
 			if changed, kept = err, uid; time.Now().After(until) {
@@ -898,6 +914,30 @@ func (a *api) putKnown(ctx context.Context, o *unstructured.Unstructured, hint k
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+func needsClearRollingUpdate(o, live *unstructured.Unstructured) bool {
+	if o.GetKind() != "Deployment" || o.GetAPIVersion() != "apps/v1" {
+		return false
+	}
+	wantType, _, _ := unstructured.NestedString(o.Object, "spec", "strategy", "type")
+	if wantType != string(appsv1.RecreateDeploymentStrategyType) {
+		return false
+	}
+	val, hasRolling, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "strategy", "rollingUpdate")
+	return hasRolling && val != nil
+}
+
+func clearRollingUpdate(ctx context.Context, r dynamic.ResourceInterface, name string, uid types.UID, rv string) (*unstructured.Unstructured, error) {
+	body, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": string(uid)},
+		{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
+		{"op": "replace", "path": "/spec/strategy", "value": map[string]any{"type": string(appsv1.RecreateDeploymentStrategyType)}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return r.Patch(ctx, name, types.JSONPatchType, body, metav1.PatchOptions{FieldManager: fieldManager + "-create"})
 }
 
 func (a *api) asApplied(ctx context.Context, r dynamic.ResourceInterface, o *unstructured.Unstructured) error {

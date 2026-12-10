@@ -106,30 +106,40 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		"yes", "null", "---", "...", "a\n---\nb\n", "a\tb\nc", "\r\nfoo\r\n",
 		" \n \n ", "\x00\x01\x1f", "\"'\\`",
 	} {
-		f.Add(s, s)
+		f.Add(s, s, false, 0)
 	}
-	f.Fuzz(func(t *testing.T, envVal, cmdArg string) {
+	f.Add("hello", "cmd", false, int(model.StrategyRecreate))
+	f.Add("hello", "cmd", true, int(model.StrategyRolling))
+	f.Add("hello", "cmd", true, int(model.StrategyDefault))
+	f.Fuzz(func(t *testing.T, envVal, cmdArg string, hasVol bool, strategyIdx int) {
 		if !utf8.ValidString(envVal) || !utf8.ValidString(cmdArg) {
 			return
+		}
+		strategies := []model.DeployStrategy{model.StrategyDefault, model.StrategyRolling, model.StrategyRecreate}
+		strategy := strategies[((strategyIdx%len(strategies))+len(strategies))%len(strategies)]
+		var volumes []model.Volume
+		if hasVol {
+			volumes = []model.Volume{{Name: "data", Path: "/data"}}
 		}
 		secrets := map[string]string{"S": cmdArg}
 		if model.CheckEnvName(envVal) == nil {
 			secrets[envVal] = cmdArg
+		}
+		container := model.Container{
+			Name:     "web",
+			Image:    "nginx:1",
+			Replicas: 1,
+			Command:  []string{"sh", "-c", cmdArg},
+			Env:      map[string]model.Value{"K": {Value: envVal}},
+			Volumes:  volumes,
+			Strategy: strategy,
 		}
 		app := model.App{
 			Project:     "acme",
 			Environment: "prod",
 			Name:        "web",
 			Secrets:     secrets,
-			Containers: []model.Container{
-				{
-					Name:     "web",
-					Image:    "nginx:1",
-					Replicas: 1,
-					Command:  []string{"sh", "-c", cmdArg},
-					Env:      map[string]model.Value{"K": {Value: envVal}},
-				},
-			},
+			Containers:  []model.Container{container},
 		}
 		objs, err := objectsOf(app)
 		if err != nil {
@@ -139,8 +149,12 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if err != nil {
 			t.Fatalf("parse(objs.own) for env=%q cmd=%q: %v\n%s", envVal, cmdArg, err, objs.own)
 		}
-		if len(parsed) != 2 {
-			t.Fatalf("len(parsed) = %d, want 2", len(parsed))
+		wantDocs := 2
+		if hasVol {
+			wantDocs = 3
+		}
+		if len(parsed) != wantDocs {
+			t.Fatalf("len(parsed) = %d, want %d", len(parsed), wantDocs)
 		}
 		secData := parsed[0].Object["data"].(map[string]any)
 		for k, v := range secrets {
@@ -148,7 +162,20 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 				t.Errorf("secret[%q] = %#v, want base64(%q)", k, secData[k], v)
 			}
 		}
-		c := parsed[1].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+		dep := parsed[len(parsed)-1]
+		depSpec := dep.Object["spec"].(map[string]any)
+		gotStrategy := depSpec["strategy"].(map[string]any)
+		if container.Recreate() {
+			if gotStrategy["type"] != "Recreate" || gotStrategy["rollingUpdate"] != nil {
+				t.Errorf("strategy = %#v, want Recreate", gotStrategy)
+			}
+		} else {
+			ru, _ := gotStrategy["rollingUpdate"].(map[string]any)
+			if gotStrategy["type"] != "RollingUpdate" || ru == nil || ru["maxUnavailable"] != float64(0) || ru["maxSurge"] != float64(1) {
+				t.Errorf("strategy = %#v, want RollingUpdate(0,1)", gotStrategy)
+			}
+		}
+		c := depSpec["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 		if got := c["env"].([]any)[0].(map[string]any)["value"]; got != envVal {
 			t.Errorf("env = %#v, want %q", got, envVal)
 		}

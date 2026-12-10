@@ -522,6 +522,154 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 	}
 }
 
+func TestContainerStrategyCanBeSetAndSwitchedOnAllContainers(t *testing.T) {
+	t.Parallel()
+	name := unique("strategy")
+	b := deployer(t)
+	ctx := context.Background()
+	app := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name,
+		Containers: []model.Container{
+			{Name: "bot", Image: "example.test/bot:1", Replicas: 2, Strategy: model.StrategyRecreate},
+			{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}, Strategy: model.StrategyRolling},
+		},
+	}
+	deploy(t, b, app)
+
+	check := func(container string, wantReplicas int32, wantRecreate bool) {
+		t.Helper()
+		d, err := admin.AppsV1().Deployments(name).Get(ctx, name+"-"+container, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get deployment %s: %v", container, err)
+		}
+		if d.Spec.Replicas == nil || *d.Spec.Replicas != wantReplicas {
+			t.Errorf("%s replicas = %v, want %d", container, d.Spec.Replicas, wantReplicas)
+		}
+		if wantRecreate {
+			if d.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || d.Spec.Strategy.RollingUpdate != nil {
+				t.Errorf("%s strategy = %+v, want Recreate", container, d.Spec.Strategy)
+			}
+			return
+		}
+		ru := d.Spec.Strategy.RollingUpdate
+		if d.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType || ru == nil || ru.MaxUnavailable.IntVal != 0 || ru.MaxSurge.IntVal != 1 {
+			t.Errorf("%s strategy = %+v, want RollingUpdate(maxUnavailable=0, maxSurge=1)", container, d.Spec.Strategy)
+		}
+	}
+
+	check("bot", 2, true)
+	check("db", 1, false)
+
+	app.Containers[0].Strategy = model.StrategyRolling
+	app.Containers[1].Strategy = model.StrategyRecreate
+	deploy(t, b, app)
+	check("bot", 2, false)
+	check("db", 1, true)
+
+	app.Containers[0].Strategy = model.StrategyRecreate
+	app.Containers[0].Image = "example.test/bot:2"
+	app.Containers[1].Strategy = model.StrategyRolling
+	deploy(t, b, app)
+	check("bot", 2, true)
+	check("db", 1, false)
+	bot, err := admin.AppsV1().Deployments(name).Get(ctx, name+"-bot", metav1.GetOptions{})
+	if err != nil || bot.Spec.Template.Spec.Containers[0].Image != "example.test/bot:2" {
+		t.Errorf("bot image after recreate update = %v, %+v", err, bot)
+	}
+}
+
+func TestStrategySwitchRecoversAfterCrashBeforeAsAppliedAndTakesOverForeignManager(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	assertCleanStrategy := func(t *testing.T, ns, depName string, wantRecreate bool) {
+		t.Helper()
+		d, err := admin.AppsV1().Deployments(ns).Get(ctx, depName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get deployment %s: %v", depName, err)
+		}
+		if wantRecreate {
+			if d.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || d.Spec.Strategy.RollingUpdate != nil {
+				t.Errorf("%s strategy = %+v, want Recreate", depName, d.Spec.Strategy)
+			}
+		} else {
+			ru := d.Spec.Strategy.RollingUpdate
+			if d.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType || ru == nil || ru.MaxUnavailable.IntVal != 0 || ru.MaxSurge.IntVal != 1 {
+				t.Errorf("%s strategy = %+v, want RollingUpdate(0,1)", depName, d.Spec.Strategy)
+			}
+		}
+		for _, m := range d.ManagedFields {
+			if m.Manager == "mooctl-create" && m.Operation == metav1.ManagedFieldsOperationUpdate {
+				t.Errorf("%s kept mooctl-create Update managedFields entry", depName)
+			}
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		initial  model.DeployStrategy
+		target   model.DeployStrategy
+		crash    bool
+		wantRecr bool
+	}{
+		"crash before asApplied recreate to rolling": {model.StrategyRecreate, model.StrategyRolling, true, false},
+		"crash before asApplied rolling to recreate": {model.StrategyRolling, model.StrategyRecreate, true, true},
+		"foreign manager sets recreate then rolling": {model.StrategyRecreate, model.StrategyRolling, false, false},
+		"foreign manager sets rolling then recreate": {model.StrategyRolling, model.StrategyRecreate, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			appName := unique("ssaswitch")
+			b := deployer(t)
+			app := model.App{
+				Project: projectOf(appName), Environment: environmentOf(appName), Name: appName,
+				Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 2, Strategy: tc.initial}},
+			}
+			if tc.crash {
+				cleared(t, appName)
+				createEnvironment(t, appName)
+				_, own, err := k3s.Objects(app)
+				if err != nil {
+					t.Fatalf("Objects: %v", err)
+				}
+				var dep *unstructured.Unstructured
+				for _, o := range decode(t, own) {
+					if o.GetKind() == "Deployment" {
+						dep = o
+						break
+					}
+				}
+				if dep == nil {
+					t.Fatal("missing Deployment")
+				}
+				dep.SetNamespace(appName)
+				if _, err := objects.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}).Namespace(appName).Create(ctx, dep, metav1.CreateOptions{FieldManager: "mooctl-create"}); err != nil {
+					t.Fatalf("create with mooctl-create: %v", err)
+				}
+				kubelet(t, appName)
+			} else {
+				initial := app
+				initial.Containers[0].Strategy = tc.target
+				deploy(t, b, initial)
+				var patch []byte
+				if tc.initial == model.StrategyRecreate {
+					patch = []byte(`[{"op":"replace","path":"/spec/strategy","value":{"type":"Recreate"}}]`)
+				} else {
+					patch = []byte(`[{"op":"replace","path":"/spec/strategy","value":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1,"maxSurge":2}}}]`)
+				}
+				if _, err := admin.AppsV1().Deployments(appName).Patch(ctx, appName+"-web", types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: "other"}); err != nil {
+					t.Fatalf("foreign manager patch: %v", err)
+				}
+			}
+
+			app.Containers[0].Strategy = tc.target
+			if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
+				t.Fatalf("Deploy(%s): %v", name, err)
+			}
+			assertCleanStrategy(t, appName, appName+"-web", tc.wantRecr)
+		})
+	}
+}
+
 func TestADeployTakesOverWhatAnotherManagerSet(t *testing.T) {
 	t.Parallel()
 	name := unique("forced")
@@ -1550,6 +1698,7 @@ func TestSequencesOfDeploysMatchAModel(t *testing.T) {
 			} {
 				if rng.IntN(2) == 0 {
 					c.Image = fmt.Sprintf("%s-%d", c.Image, rng.IntN(3))
+					c.Strategy = []model.DeployStrategy{model.StrategyDefault, model.StrategyRolling, model.StrategyRecreate}[rng.IntN(3)]
 					app.Containers = append(app.Containers, c)
 				}
 			}
@@ -1580,6 +1729,22 @@ func TestSequencesOfDeploysMatchAModel(t *testing.T) {
 			}
 			if got, want := record(t, name), objectsOf(app); !slices.Equal(got, want) {
 				t.Fatalf("%s: the record lists %q, want %q", when, got, want)
+			}
+			for _, c := range app.Containers {
+				d, derr := admin.AppsV1().Deployments(name).Get(context.Background(), name+"-"+c.Name, metav1.GetOptions{})
+				if derr != nil {
+					t.Fatalf("%s: get deployment %s: %v", when, c.Name, derr)
+				}
+				if c.Recreate() {
+					if d.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || d.Spec.Strategy.RollingUpdate != nil {
+						t.Fatalf("%s: %s strategy = %+v, want Recreate", when, c.Name, d.Spec.Strategy)
+					}
+				} else {
+					ru := d.Spec.Strategy.RollingUpdate
+					if d.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType || ru == nil || ru.MaxUnavailable.IntVal != 0 || ru.MaxSurge.IntVal != 1 {
+						t.Fatalf("%s: %s strategy = %+v, want RollingUpdate(0,1)", when, c.Name, d.Spec.Strategy)
+					}
+				}
 			}
 		}
 	}

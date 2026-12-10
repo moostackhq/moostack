@@ -161,6 +161,49 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
+	t.Run("Check, CheckOnCluster, and Deploy obey container Strategy across containers with and without volumes", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		name := unique("strategy")
+		valid := model.App{
+			Project: project, Environment: environment, Name: name,
+			Containers: []model.Container{
+				{Name: "bot", Image: "example.test/bot:1", Replicas: 2, Strategy: model.StrategyRecreate},
+				{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}, Strategy: model.StrategyRolling},
+			},
+		}
+		if err := o.Check(valid); err != nil {
+			t.Fatalf("Check(valid strategy app): %v", err)
+		}
+		if err := o.CheckOnCluster(within(t), valid); err != nil {
+			t.Fatalf("CheckOnCluster(valid strategy app): %v", err)
+		}
+		deploy(t, o, valid)
+		got, ok := state(t, o, name)
+		if !ok || got.Want != 3 || got.Ready != 3 {
+			t.Errorf("Apps[%s] = %+v (ok=%t), want 3/3 ready", name, got, ok)
+		}
+		badName := unique("badstrategy")
+		removed(t, o, badName)
+		for _, badStrategy := range []model.DeployStrategy{model.DeployStrategy(-1), model.DeployStrategy(99)} {
+			bad := model.App{
+				Project: project, Environment: environment, Name: badName,
+				Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1, Strategy: badStrategy}},
+			}
+			for call, err := range map[string]error{
+				"Check":          o.Check(bad),
+				"CheckOnCluster": o.CheckOnCluster(within(t), bad),
+				"Deploy":         o.Deploy(within(t), bad, func(orchestrator.Progress) {}),
+			} {
+				if err == nil {
+					t.Errorf("%s accepted unknown strategy %d", call, badStrategy)
+				}
+			}
+		}
+		if _, ok := state(t, o, badName); ok {
+			t.Errorf("Apps has %s, refused for unknown strategy", badName)
+		}
+	})
+
 	t.Run("a deployed app is one of the cluster's apps, and ready", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name := unique("deployed")

@@ -29,7 +29,7 @@ const (
 	FieldReplicas
 	FieldEnv
 	FieldVolumes
-	FieldRolling
+	FieldStrategy
 	FieldPreStartCommand
 	FieldPreStartUser
 	FieldCron
@@ -105,8 +105,8 @@ func (e *ValidationError) fieldLabel() string {
 		return "env"
 	case FieldVolumes:
 		return "volumes"
-	case FieldRolling:
-		return "rolling"
+	case FieldStrategy:
+		return "strategy"
 	case FieldPreStartCommand:
 		return "pre-start: command"
 	case FieldPreStartUser:
@@ -342,8 +342,10 @@ func (a App) CheckFields() error {
 		if len(c.Volumes) > 0 && c.Replicas > 1 {
 			return &ValidationError{Field: FieldReplicas, Container: c.Name, Message: "a container with volumes runs as one replica"}
 		}
-		if c.Rolling && len(c.Volumes) == 0 {
-			return &ValidationError{Field: FieldRolling, Container: c.Name, Message: "only a container with volumes takes it"}
+		switch c.Strategy {
+		case StrategyDefault, StrategyRolling, StrategyRecreate:
+		default:
+			return &ValidationError{Field: FieldStrategy, Container: c.Name, Message: fmt.Sprintf("%d isn't a deploy strategy", c.Strategy)}
 		}
 		if c.PreStart != nil {
 			if err := checkCommand(c.Name, "", *c.PreStart, FieldPreStartCommand, FieldPreStartUser); err != nil {

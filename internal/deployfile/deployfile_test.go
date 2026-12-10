@@ -179,7 +179,7 @@ func TestReadDrupal(t *testing.T) {
 			PreStart:    &model.Command{Command: []string{"drupal-install"}, User: &model.User{ID: 33, Group: &gid}},
 			Cron:        []model.Cron{{Name: "drupal", Schedule: "*/5 * * * *", Command: model.Command{Command: []string{"drush", "cron"}, User: &model.User{ID: 33}}}},
 			Healthcheck: &model.Healthcheck{Path: "/user/login"},
-			Rolling:     true,
+			Strategy:    model.StrategyRolling,
 			StopDelay:   5,
 		},
 	}
@@ -311,10 +311,11 @@ func TestReadRefuses(t *testing.T) {
 		"volume: no path":                 {web + ", volumes: {data: }}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
 		"volume: one path":                {web + ", volumes: {a: /data, b: /data}}}\n", "containers: web: volumes: b: /data is a's already"},
 		"volume: a size":                  {web + ", volumes: {data: {path: /data, size: 5Gi}}}}\n", "cannot unmarshal !!map into string"},
-		"volume: two replicas":            {web + ", volumes: {data: /data}, replicas: 2}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
-		"rolling: no volumes":             {web + ", rolling: true}}\n", "containers: web: rolling: only a container with volumes takes it"},
-		"rolling: false, none":            {web + ", rolling: false}}\n", "containers: web: rolling: only a container with volumes takes it"},
-		"rolling: not a bool":             {web + ", volumes: {data: /data}, rolling: sometimes}}\n", "cannot unmarshal !!str `sometimes` into bool"},
+		"volume: two replicas":             {web + ", volumes: {data: /data}, replicas: 2}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
+		"volume: two replicas rolling":     {web + ", volumes: {data: /data}, replicas: 2, rolling: true}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
+		"volume: two replicas recreate":    {web + ", volumes: {data: /data}, replicas: 2, rolling: false}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
+		"rolling: not a bool":              {web + ", volumes: {data: /data}, rolling: sometimes}}\n", "cannot unmarshal !!str `sometimes` into bool"},
+		"rolling: not a bool without vols": {web + ", rolling: sometimes}}\n", "cannot unmarshal !!str `sometimes` into bool"},
 		"pre_start: a list":               {web + ", pre_start: [a]}}\n", "cannot unmarshal !!seq into deployfile.command"},
 		"pre_start: no command":           {web + ", pre_start: {user: '33'}}}\n", "containers: web: pre_start: command: give the program to run, and its arguments"},
 		"pre_start: empty":                {web + ", pre_start: {command: []}}}\n", "containers: web: pre_start: command: give the program to run, and its arguments"},
@@ -447,6 +448,190 @@ containers:
 	}
 }
 
+func TestRollingAppliesToAllContainers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		base            string
+		environment     string
+		environmentFile string
+		wantStrategy    model.DeployStrategy
+		wantRecreate    bool
+		wantReplicas    int
+	}{
+		"no volumes omitted": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx}}\n",
+			wantStrategy: model.StrategyDefault,
+			wantRecreate: false,
+			wantReplicas: 1,
+		},
+		"no volumes rolling true": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: true}}\n",
+			wantStrategy: model.StrategyRolling,
+			wantRecreate: false,
+			wantReplicas: 1,
+		},
+		"no volumes rolling false": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: false}}\n",
+			wantStrategy: model.StrategyRecreate,
+			wantRecreate: true,
+			wantReplicas: 1,
+		},
+		"no volumes rolling false multiple replicas": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: false, replicas: 3}}\n",
+			wantStrategy: model.StrategyRecreate,
+			wantRecreate: true,
+			wantReplicas: 3,
+		},
+		"no volumes rolling null": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: null}}\n",
+			wantStrategy: model.StrategyDefault,
+			wantRecreate: false,
+			wantReplicas: 1,
+		},
+		"volumes omitted": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}}}\n",
+			wantStrategy: model.StrategyDefault,
+			wantRecreate: true,
+			wantReplicas: 1,
+		},
+		"volumes rolling true": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}, rolling: true}}\n",
+			wantStrategy: model.StrategyRolling,
+			wantRecreate: false,
+			wantReplicas: 1,
+		},
+		"volumes rolling false": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}, rolling: false}}\n",
+			wantStrategy: model.StrategyRecreate,
+			wantRecreate: true,
+			wantReplicas: 1,
+		},
+		"volumes rolling null": {
+			base:         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}, rolling: null}}\n",
+			wantStrategy: model.StrategyDefault,
+			wantRecreate: true,
+			wantReplicas: 1,
+		},
+		"environment enables recreate without volumes": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx}}\n",
+			environment:     "prod",
+			environmentFile: "environment: prod\ncontainers: {web: {rolling: false, replicas: 2}}\n",
+			wantStrategy:    model.StrategyRecreate,
+			wantRecreate:    true,
+			wantReplicas:    2,
+		},
+		"environment enables rolling over recreate": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: false}}\n",
+			environment:     "prod",
+			environmentFile: "environment: prod\ncontainers: {web: {rolling: true}}\n",
+			wantStrategy:    model.StrategyRolling,
+			wantRecreate:    false,
+			wantReplicas:    1,
+		},
+		"environment clears rolling to default": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: false}}\n",
+			environment:     "prod",
+			environmentFile: "environment: prod\ncontainers: {web: {rolling: null}}\n",
+			wantStrategy:    model.StrategyDefault,
+			wantRecreate:    false,
+			wantReplicas:    1,
+		},
+		"environment clears rolling to default on volumes": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}, rolling: true}}\n",
+			environment:     "prod",
+			environmentFile: "environment: prod\ncontainers: {web: {rolling: null}}\n",
+			wantStrategy:    model.StrategyDefault,
+			wantRecreate:    true,
+			wantReplicas:    1,
+		},
+		"environment clears rolling with empty value on volumes": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}, rolling: true}}\n",
+			environment:     "prod",
+			environmentFile: "environment: prod\ncontainers: {web: {rolling: }}\n",
+			wantStrategy:    model.StrategyDefault,
+			wantRecreate:    true,
+			wantReplicas:    1,
+		},
+		"environment drops volumes keeping rolling true": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}, rolling: true}}\n",
+			environment:     "prod",
+			environmentFile: "environment: prod\ncontainers: {web: {volumes: null}}\n",
+			wantStrategy:    model.StrategyRolling,
+			wantRecreate:    false,
+			wantReplicas:    1,
+		},
+		"environment drops volumes keeping rolling false with replicas": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}, rolling: false}}\n",
+			environment:     "prod",
+			environmentFile: "environment: prod\ncontainers: {web: {volumes: null, replicas: 2}}\n",
+			wantStrategy:    model.StrategyRecreate,
+			wantRecreate:    true,
+			wantReplicas:    2,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{deployfile.FileName: tc.base}
+			if tc.environment != "" {
+				files[deployfile.EnvironmentFileName(tc.environment)] = tc.environmentFile
+			}
+			spec, err := deployfile.Read(appFiles(t, files), tc.environment)
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			c := spec.App.Containers[0]
+			if c.Strategy != tc.wantStrategy {
+				t.Errorf("Strategy = %v, want %v", c.Strategy, tc.wantStrategy)
+			}
+			if c.Recreate() != tc.wantRecreate {
+				t.Errorf("Recreate() = %t, want %t", c.Recreate(), tc.wantRecreate)
+			}
+			if c.Replicas != tc.wantReplicas {
+				t.Errorf("Replicas = %d, want %d", c.Replicas, tc.wantReplicas)
+			}
+		})
+	}
+}
+
+func TestRollingEnvironmentMergeRefusals(t *testing.T) {
+	for name, tc := range map[string]struct {
+		base            string
+		environmentFile string
+		wantFile        string
+		wantMessage     string
+	}{
+		"environment adds volume to multi-replica rolling false": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, replicas: 2, rolling: false}}\n",
+			environmentFile: "environment: prod\ncontainers: {web: {volumes: {data: /data}}}\n",
+			wantFile:        "deploy.yaml with deploy.prod.yaml",
+			wantMessage:     "containers: web: replicas: a container with volumes runs as one replica",
+		},
+		"environment adds volume to multi-replica rolling true": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, replicas: 2, rolling: true}}\n",
+			environmentFile: "environment: prod\ncontainers: {web: {volumes: {data: /data}}}\n",
+			wantFile:        "deploy.yaml with deploy.prod.yaml",
+			wantMessage:     "containers: web: replicas: a container with volumes runs as one replica",
+		},
+		"environment sets non-bool rolling": {
+			base:            "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx}}\n",
+			environmentFile: "environment: prod\ncontainers: {web: {rolling: maybe}}\n",
+			wantFile:        "deploy.prod.yaml:",
+			wantMessage:     "cannot unmarshal !!str `maybe` into bool",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := deployfile.Read(appFiles(t, map[string]string{
+				deployfile.FileName:                   tc.base,
+				deployfile.EnvironmentFileName("prod"): tc.environmentFile,
+			}), "prod")
+			if err == nil {
+				t.Fatal("Read succeeded, want error")
+			}
+			if !strings.Contains(err.Error(), tc.wantFile) || !strings.Contains(err.Error(), tc.wantMessage) {
+				t.Errorf("Read = %v, want %q and %q", err, tc.wantFile, tc.wantMessage)
+			}
+		})
+	}
+}
+
 func TestReadTakes(t *testing.T) {
 	for name, content := range map[string]string{
 		"an app named as its certificate's secret, without secrets": "name: web-tls\ncontainers: {web: {image: nginx, port: 80, host: a.example.com}}\n",
@@ -456,6 +641,8 @@ func TestReadTakes(t *testing.T) {
 		"a listed secret that no container names":                   "name: shop\ncontainers: {web: {image: nginx}}\nsecrets: [A]\n",
 		"a command as the check, without a port":                    "name: shop\ncontainers: {web: {image: nginx, healthcheck: {command: [a]}}}\n",
 		"rolling: false with volumes":                               "name: shop\ncontainers: {web: {image: nginx, volumes: {a: /a}, rolling: false}}\n",
+		"rolling: true without volumes":                             "name: shop\ncontainers: {web: {image: nginx, rolling: true}}\n",
+		"rolling: false without volumes":                            "name: shop\ncontainers: {web: {image: nginx, rolling: false}}\n",
 		"one replica with volumes":                                  "name: shop\ncontainers: {web: {image: nginx, volumes: {a: /a}, replicas: 1}}\n",
 		"an empty env":                                              "name: shop\ncontainers: {web: {image: nginx, env: {}}}\n",
 	} {
@@ -885,7 +1072,7 @@ func TestReadWantsTheEnvironmentsFile(t *testing.T) {
 
 type overrides struct {
 	Nothing                    bool
-	Host                       string
+	Host, Rolling              string
 	Port, Replicas, WorkerSize int
 	Command, Secrets           []string
 	Env                        map[string]string
@@ -902,6 +1089,7 @@ func (overrides) Generate(r *rand.Rand, _ int) reflect.Value {
 	}
 	o := overrides{
 		Host:       []string{"", "shop.example", "a.b.example"}[r.Intn(3)],
+		Rolling:    []string{"", "true", "false", "null"}[r.Intn(4)],
 		Port:       r.Intn(3) * 4040,
 		Replicas:   r.Intn(4),
 		WorkerSize: r.Intn(4),
@@ -935,6 +1123,9 @@ func (o overrides) file() string {
 	}
 	if o.Replicas != 0 {
 		fmt.Fprintf(&b, "    replicas: %d\n", o.Replicas)
+	}
+	if o.Rolling != "" {
+		fmt.Fprintf(&b, "    rolling: %s\n", o.Rolling)
 	}
 	if o.Command != nil {
 		fmt.Fprintf(&b, "    command: [%s]\n", strings.Join(o.Command, ", "))
@@ -987,6 +1178,12 @@ secrets: [DB_PASSWORD]
 		}
 		if o.Replicas != 0 {
 			web.Replicas = o.Replicas
+		}
+		switch o.Rolling {
+		case "true":
+			web.Strategy = model.StrategyRolling
+		case "false":
+			web.Strategy = model.StrategyRecreate
 		}
 		if o.Command != nil {
 			web.Command = o.Command
@@ -1263,6 +1460,11 @@ func FuzzRead(f *testing.F) {
 	f.Add(sample+"cluster:\n", "")
 	f.Add(sample, "x: &x {cluster: prod}\n<<: *x\n")
 	f.Add("k: &k cluster\n*k: prod\n"+sample, "")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: true}}\n", "")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: false, replicas: 3}}\n", "")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: false}}\n", "containers: {web: {rolling: null}}\n")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: /data}, rolling: true, replicas: 2}}\n", "")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: sometimes}}\n", "")
 	f.Fuzz(func(t *testing.T, base, environment string) {
 		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment})
 		ref, refErr := deployfile.ReadRef(dir, "prod")
@@ -1323,6 +1525,17 @@ func FuzzRead(f *testing.F) {
 			if hasBuild == (c.Image != "") {
 				t.Fatalf("the container %s is read with build=%t and the image %q, want one of them", c.Name, hasBuild, c.Image)
 			}
+			switch c.Strategy {
+			case model.StrategyDefault, model.StrategyRolling, model.StrategyRecreate:
+			default:
+				t.Fatalf("the container %s is read with unknown strategy %d", c.Name, c.Strategy)
+			}
+			if len(c.Volumes) > 0 && c.Replicas > 1 {
+				t.Fatalf("the container %s is read with volumes and %d replicas", c.Name, c.Replicas)
+			}
+		}
+		if err := app.App.CheckFields(); err != nil {
+			t.Fatalf("Read accepted app that CheckFields refused: %v", err)
 		}
 	})
 }
@@ -1414,7 +1627,7 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 		"env with item":         {&model.ValidationError{Field: model.FieldEnv, Container: "web", Item: "A", Message: "bad"}, "containers: web: env: A: bad"},
 		"volumes no item":       {&model.ValidationError{Field: model.FieldVolumes, Container: "web", Message: "bad"}, "containers: web: volumes: bad"},
 		"volumes item":          {&model.ValidationError{Field: model.FieldVolumes, Container: "web", Item: "data", Message: "bad"}, "containers: web: volumes: data: bad"},
-		"rolling":               {&model.ValidationError{Field: model.FieldRolling, Container: "web", Message: "bad"}, "containers: web: rolling: bad"},
+		"strategy":              {&model.ValidationError{Field: model.FieldStrategy, Container: "web", Message: "bad"}, "containers: web: rolling: bad"},
 		"pre_start command":     {&model.ValidationError{Field: model.FieldPreStartCommand, Container: "web", Message: "bad"}, "containers: web: pre_start: command: bad"},
 		"pre_start user":        {&model.ValidationError{Field: model.FieldPreStartUser, Container: "web", Message: "bad"}, "containers: web: pre_start: user: bad"},
 		"cron no item":          {&model.ValidationError{Field: model.FieldCron, Container: "web", Message: "bad"}, "containers: web: cron: bad"},
