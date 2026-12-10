@@ -1129,7 +1129,6 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 						time.Sleep(wait)
 					}
 				}
-				lastPublicSecond = time.Now().Unix()
 				address = fmt.Sprintf("192.0.2.%d", 30+step)
 				n.PublicAddress = netip.MustParseAddr(address)
 				h.onStart = func() { registers(t, name, "10.0.0.3", address) }
@@ -1139,15 +1138,22 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 			if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("step %d, AddNode: %v", step, err)
 			}
+			var created int64
 			err := retry(within(t, time.Minute), func() error {
 				node, err := admin.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
 				if err == nil && (len(node.Status.Addresses) == 2) != n.PublicAddress.IsValid() {
 					err = fmt.Errorf("%s has the addresses %v", name, node.Status.Addresses)
 				}
+				if err == nil {
+					created = node.CreationTimestamp.Unix()
+				}
 				return err
 			})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if n.PublicAddress.IsValid() {
+				lastPublicSecond = created
 			}
 			names, public[name] = append(names, name), address
 			did = fmt.Sprintf("a node joined, with the public address %q", address)
