@@ -407,11 +407,25 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 			return fmt.Errorf("listing the hosts that are served: %w", err)
 		}
 	}
-	taken := func(o asker) (other string, is bool) {
-		for _, i := range ingresses.Items {
-			if i.Namespace == namespaceOf(o.app.Project, o.app.Environment) && i.Name == defaultHostName(o.app.Name, o.container) && !ownedBy(o.app, &i) {
-				return appOf(&i), true
+	type ingressKey struct{ namespace, name string }
+	var byKey map[ingressKey]*networkingv1.Ingress
+	var byHost map[string][]*networkingv1.Ingress
+	if ingresses != nil {
+		byKey = make(map[ingressKey]*networkingv1.Ingress, len(ingresses.Items))
+		byHost = make(map[string][]*networkingv1.Ingress, len(ingresses.Items))
+		for n := range ingresses.Items {
+			i := &ingresses.Items[n]
+			byKey[ingressKey{i.Namespace, i.Name}] = i
+			for _, r := range i.Spec.Rules {
+				if r.Host != "" {
+					byHost[r.Host] = append(byHost[r.Host], i)
+				}
 			}
+		}
+	}
+	taken := func(o asker) (other string, is bool) {
+		if i := byKey[ingressKey{namespaceOf(o.app.Project, o.app.Environment), defaultHostName(o.app.Name, o.container)}]; i != nil && !ownedBy(o.app, i) {
+			return appOf(i), true
 		}
 		return "", false
 	}
@@ -428,13 +442,12 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 			if err != nil {
 				return err
 			}
-			for _, i := range ingresses.Items {
-				if i.Namespace == namespaceOf(o.app.Project, o.app.Environment) && (i.Name == defaultHostName(o.app.Name, o.container) || i.Labels[solverLabel] == "true") {
+			ns, name := namespaceOf(o.app.Project, o.app.Environment), defaultHostName(o.app.Name, o.container)
+			for _, i := range byHost[host] {
+				if i.Namespace == ns && (i.Name == name || i.Labels[solverLabel] == "true") {
 					continue
 				}
-				if slices.ContainsFunc(i.Spec.Rules, func(r networkingv1.IngressRule) bool { return r.Host == host }) {
-					return orchestrator.DefaultHostServed(o.app.Name, o.container, host, servedAs(environments, i))
-				}
+				return orchestrator.DefaultHostServed(o.app.Name, o.container, host, servedAs(environments, *i))
 			}
 			hosts[n] = host
 		}
@@ -444,7 +457,12 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 		for end < len(asking) && asking[end].app == app {
 			end++
 		}
-		err := a.serveDefaultHosts(ctx, app, asking[start:end], hosts[start:end])
+		ns := namespaceOf(app.Project, app.Environment)
+		known := make([]*networkingv1.Ingress, end-start)
+		for n, o := range asking[start:end] {
+			known[n] = byKey[ingressKey{ns, defaultHostName(o.app.Name, o.container)}]
+		}
+		err := a.serveDefaultHosts(ctx, app, asking[start:end], hosts[start:end], known)
 		if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") {
 			continue
 		}
@@ -468,19 +486,15 @@ func isGone(err error, kind string) bool {
 	return apierrors.IsNotFound(err) && errors.As(err, &status) && status.Status().Details != nil && status.Status().Details.Kind == kind
 }
 
-func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []asker, hosts []string) error {
+func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []asker, hosts []string, known []*networkingv1.Ingress) error {
 	ns := namespaceOf(app.Project, app.Environment)
-	var doc strings.Builder
+	ingresses := make([]*unstructured.Unstructured, len(asking))
 	for n, o := range asking {
-		writeDoc(&doc, defaultHostIngress(ns, app.Name, o.container, o.port, hosts[n]))
+		ingresses[n] = &unstructured.Unstructured{Object: defaultHostIngress(ns, app.Name, o.container, o.port, hosts[n])}
 	}
-	ingresses, err := parse(doc.String())
-	if err != nil {
-		return err
-	}
-	var entries []string
-	for _, i := range ingresses {
-		entries = append(entries, recorded(i))
+	entries := make([]string, len(ingresses))
+	for n, i := range ingresses {
+		entries[n] = recorded(i)
 	}
 	m, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
 	if isGone(err, "configmaps") || err == nil && m.Labels[appLabel] != app.Name {
@@ -494,9 +508,14 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 		return err
 	}
 	if hosts[0] != "" {
+		inRecord := make(map[string]struct{}, len(record))
+		for _, e := range record {
+			inRecord[e] = struct{}{}
+		}
 		all := slices.Clone(record)
 		for _, entry := range entries {
-			if !has(all, entry) {
+			if _, ok := inRecord[entry]; !ok {
+				inRecord[entry] = struct{}{}
 				all = append(all, entry)
 			}
 		}
@@ -505,8 +524,12 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 				return err
 			}
 		}
-		if err := each(ctx, len(ingresses), 8, func(ctx context.Context, n int) error {
-			return a.put(ctx, ingresses[n], func(live *unstructured.Unstructured) error {
+		if err := each(ctx, len(ingresses), 16, func(ctx context.Context, n int) error {
+			hint := knownObject{known: true}
+			if live := known[n]; live != nil && ownedBy(app, live) && live.DeletionTimestamp == nil {
+				hint.uid, hint.rv = live.UID, live.ResourceVersion
+			}
+			return a.putKnown(ctx, ingresses[n], hint, func(live *unstructured.Unstructured) error {
 				if ownedBy(app, live) {
 					return nil
 				}
@@ -519,6 +542,7 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 		if !isGone(err, "configmaps") {
 			return err
 		}
+		known = nil
 	}
 	var made []string
 	if hosts[0] == "" {
@@ -532,7 +556,22 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 			return err
 		}
 	}
-	if err := each(ctx, len(entries), 8, func(ctx context.Context, n int) error {
+	inRecord := make(map[string]struct{}, len(record))
+	for _, e := range record {
+		inRecord[e] = struct{}{}
+	}
+	if err := each(ctx, len(entries), 16, func(ctx context.Context, n int) error {
+		if known != nil {
+			if live := known[n]; live != nil && ownedBy(app, live) {
+				if err := a.deleteRecorded(ctx, ns, entries[n], live.UID, metav1.DeleteOptions{}); err != nil {
+					return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
+				}
+				return nil
+			}
+			if _, ok := inRecord[entries[n]]; !ok {
+				return nil
+			}
+		}
 		live, err := a.live(ctx, ingresses[n])
 		if err == nil && live != nil && ownedBy(app, live) {
 			err = a.deleteRecorded(ctx, ns, entries[n], live.GetUID(), metav1.DeleteOptions{})
@@ -544,7 +583,11 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 	}); err != nil {
 		return err
 	}
-	kept := slices.DeleteFunc(slices.Clone(record), func(e string) bool { return has(entries, e) })
+	toDrop := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		toDrop[e] = struct{}{}
+	}
+	kept := slices.DeleteFunc(slices.Clone(record), func(e string) bool { _, ok := toDrop[e]; return ok })
 	if len(kept) == len(record) {
 		return nil
 	}
@@ -768,7 +811,17 @@ func (a *api) resource(ctx context.Context, o *unstructured.Unstructured) (dynam
 	return a.dynamic.Resource(mapping.Resource), nil
 }
 
+type knownObject struct {
+	known bool
+	uid   types.UID
+	rv    string
+}
+
 func (a *api) put(ctx context.Context, o *unstructured.Unstructured, theirs func(live *unstructured.Unstructured) error) error {
+	return a.putKnown(ctx, o, knownObject{}, theirs)
+}
+
+func (a *api) putKnown(ctx context.Context, o *unstructured.Unstructured, hint knownObject, theirs func(live *unstructured.Unstructured) error) error {
 	r, err := a.resource(ctx, o)
 	if err != nil {
 		return err
@@ -777,35 +830,53 @@ func (a *api) put(ctx context.Context, o *unstructured.Unstructured, theirs func
 	var changed error
 	var kept types.UID
 	for makes := 0; ; {
-		live, err := a.live(ctx, o)
-		if err != nil {
-			return err
-		}
-		if live != nil {
-			if err := theirs(live); err != nil {
+		var uid types.UID
+		var rv string
+		fromHint := hint.known
+		hint.known = false
+		if fromHint {
+			uid, rv = hint.uid, hint.rv
+		} else {
+			live, err := a.live(ctx, o)
+			if err != nil {
 				return err
 			}
-			if kept != "" && live.GetUID() != kept {
-				return fmt.Errorf("%s: %w", kindAndName(o), changed)
+			if live != nil {
+				if err := theirs(live); err != nil {
+					return err
+				}
+				if kept != "" && live.GetUID() != kept {
+					return fmt.Errorf("%s: %w", kindAndName(o), changed)
+				}
+				uid, rv = live.GetUID(), live.GetResourceVersion()
 			}
-		} else {
+		}
+		if uid == "" {
 			if makes++; makes > 5 {
 				return fmt.Errorf("%s: another keeps making it", kindAndName(o))
 			}
 			made := o.DeepCopy()
 			made.SetUID("")
 			made.SetResourceVersion("")
-			live, err = r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager})
+			live, err := r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager + "-create"})
 			if err != nil && !apierrors.IsAlreadyExists(err) {
 				return fmt.Errorf("%s: %w", kindAndName(o), err)
 			}
+			if live != nil {
+				uid, rv = live.GetUID(), live.GetResourceVersion()
+			} else if fromHint {
+				continue
+			}
 		}
-		if live != nil {
-			o.SetUID(live.GetUID())
-			o.SetResourceVersion(live.GetResourceVersion())
+		if uid != "" {
+			o.SetUID(uid)
+			o.SetResourceVersion(rv)
 			applied, err := r.Apply(ctx, o.GetName(), o, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
 			if err == nil {
 				return a.asApplied(ctx, r, applied)
+			}
+			if fromHint && (apierrors.IsConflict(err) || apierrors.IsNotFound(err)) {
+				continue
 			}
 			if !apierrors.IsConflict(err) {
 				return fmt.Errorf("%s: %w", kindAndName(o), err)
@@ -814,10 +885,10 @@ func (a *api) put(ctx context.Context, o *unstructured.Unstructured, theirs func
 			if read != nil {
 				return read
 			}
-			if now == nil || now.GetUID() != live.GetUID() {
+			if now == nil || now.GetUID() != uid {
 				return fmt.Errorf("%s: %w", kindAndName(o), err)
 			}
-			if changed, kept = err, live.GetUID(); time.Now().After(until) {
+			if changed, kept = err, uid; time.Now().After(until) {
 				return fmt.Errorf("%s: %w", kindAndName(o), changed)
 			}
 		}
@@ -835,10 +906,10 @@ func (a *api) asApplied(ctx context.Context, r dynamic.ResourceInterface, o *uns
 		var patch []map[string]any
 		managed := o.GetManagedFields()
 		for n := len(managed) - 1; n >= 0; n-- {
-			if m := managed[n]; m.Manager == fieldManager && m.Operation == metav1.ManagedFieldsOperationUpdate && m.Subresource == "" {
+			if m := managed[n]; (m.Manager == fieldManager || m.Manager == fieldManager+"-create") && m.Operation == metav1.ManagedFieldsOperationUpdate && m.Subresource == "" {
 				at := fmt.Sprint("/metadata/managedFields/", n)
 				patch = append(patch,
-					map[string]any{"op": "test", "path": at + "/manager", "value": fieldManager},
+					map[string]any{"op": "test", "path": at + "/manager", "value": m.Manager},
 					map[string]any{"op": "test", "path": at + "/operation", "value": metav1.ManagedFieldsOperationUpdate},
 					map[string]any{"op": "remove", "path": at})
 			}
@@ -2014,6 +2085,7 @@ func (a *api) left(ctx context.Context, app model.AppRef, as types.UID) (recorde
 			}
 		}
 	}
+	var wantSecrets []string
 	for _, i := range ingresses.Items {
 		if !mine(&i) {
 			continue
@@ -2022,15 +2094,23 @@ func (a *api) left(ctx context.Context, app model.AppRef, as types.UID) (recorde
 			if tls.SecretName == "" || has(shared, "Secret/"+tls.SecretName) {
 				continue
 			}
-			secret, err := a.client.CoreV1().Secrets(ns).Get(ctx, tls.SecretName, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				continue
+			wantSecrets = append(wantSecrets, tls.SecretName)
+		}
+	}
+	if len(wantSecrets) > 0 {
+		secrets, err := a.listed.Resource(schema.GroupVersionResource{Version: "v1", Resource: "secrets"}).Namespace(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("reading %s's certificates: %w", app.Name, err)
+		}
+		issued := make(map[string]struct{}, len(secrets.Items))
+		for _, s := range secrets.Items {
+			if _, ok := s.Annotations[certificateAnnotation]; ok {
+				issued[s.Name] = struct{}{}
 			}
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("reading %s's certificates: %w", app.Name, err)
-			}
-			if _, issued := secret.Annotations[certificateAnnotation]; issued {
-				add("Secret", secret.Name)
+		}
+		for _, name := range wantSecrets {
+			if _, ok := issued[name]; ok {
+				add("Secret", name)
 			}
 		}
 	}

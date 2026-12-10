@@ -659,18 +659,18 @@ func ingress(namespace, app, container string, port int, name, host, secret stri
 		"metadata": map[string]any{
 			"name":        name,
 			"namespace":   namespace,
-			"labels":      map[string]string{appLabel: app, containerLabel: container},
-			"annotations": map[string]string{"cert-manager.io/cluster-issuer": issuer},
+			"labels":      map[string]any{appLabel: app, containerLabel: container},
+			"annotations": map[string]any{"cert-manager.io/cluster-issuer": issuer},
 		},
 		"spec": map[string]any{
 			"ingressClassName": "traefik",
-			"tls":              []any{map[string]any{"hosts": []string{host}, "secretName": secret}},
+			"tls":              []any{map[string]any{"hosts": []any{host}, "secretName": secret}},
 			"rules": []any{map[string]any{
 				"host": host,
 				"http": map[string]any{"paths": []any{map[string]any{
 					"path":     "/",
 					"pathType": "Prefix",
-					"backend":  map[string]any{"service": map[string]any{"name": objectOf(app, container), "port": map[string]any{"number": port}}},
+					"backend":  map[string]any{"service": map[string]any{"name": objectOf(app, container), "port": map[string]any{"number": int64(port)}}},
 				}}},
 			}},
 		},
