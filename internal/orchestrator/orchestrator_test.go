@@ -1,12 +1,30 @@
 package orchestrator_test
 
 import (
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
+
+func TestReaderHasFiveReadOnlyMethodsEmbeddedInOrchestrator(t *testing.T) {
+	readerType := reflect.TypeFor[orchestrator.Reader]()
+	orchType := reflect.TypeFor[orchestrator.Orchestrator]()
+	if !orchType.Implements(readerType) {
+		t.Fatal("Orchestrator does not implement Reader")
+	}
+	var got []string
+	for i := range readerType.NumMethod() {
+		got = append(got, readerType.Method(i).Name)
+	}
+	want := []string{"Apps", "ContainerLogs", "Environments", "Nodes", "Running"}
+	if !slices.Equal(got, want) {
+		t.Errorf("Reader methods = %v, want %v", got, want)
+	}
+}
 
 func TestANoCertificateErrorNamesEachHostWithWhyOrderedByHost(t *testing.T) {
 	err := &orchestrator.NoCertificateError{Why: map[string]string{}}

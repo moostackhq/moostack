@@ -18,7 +18,7 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 )
 
-func containerPage(t *testing.T, o orchestrator.Orchestrator, id string) (*http.Response, string) {
+func containerPage(t *testing.T, o orchestrator.Reader, id string) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
 	return send(t, c, http.MethodGet, "/console/container?id="+url.QueryEscape(id), newSession(t, c), nil)
@@ -47,7 +47,7 @@ func TestTheContainerPageShowsItsNameInstanceImageStartAndLogs(t *testing.T) {
 }
 
 func TestTheContainerPageOfAnAppsContainerShowsThatInstance(t *testing.T) {
-	counted := &countingReads{Orchestrator: cluster}
+	counted := &countingReads{Reader: cluster}
 	res, body := containerPage(t, counted, "acme/prod/shop/web-2/web")
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status %d, want 200:\n%s", res.StatusCode, body)
@@ -88,7 +88,7 @@ func TestTheContainerPageOfAnAppsContainerShowsThatInstance(t *testing.T) {
 }
 
 func TestSystemContainerPageShowsSystemBreadcrumbsDrawerWithoutCallingApps(t *testing.T) {
-	counted := &countingReads{Orchestrator: cluster}
+	counted := &countingReads{Reader: cluster}
 	res, body := containerPage(t, counted, "/coredns-7b98449c4-x2x9v/coredns")
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status %d, want 200:\n%s", res.StatusCode, body)
@@ -125,8 +125,8 @@ func TestContainerPageMultiProjectSameEnvNameDisambiguatesDrawer(t *testing.T) {
 		Instance: "web-1", Container: "web", Image: "example.test/web:1",
 		ID: "shop-prod/web-1/web", Started: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 	}
-	o := stubOrchestrator{
-		Orchestrator: &orchestratortest.Fake{
+	o := stubReader{
+		Reader: &orchestratortest.Fake{
 			Own:             []model.Running{rc},
 			ContainerLogged: map[string]string{rc.ID: "ok\n"},
 		},
@@ -155,7 +155,7 @@ func TestContainerPageMultiProjectSameEnvNameDisambiguatesDrawer(t *testing.T) {
 }
 
 type partialEnvsErr struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	partial []model.EnvironmentRef
 	err     error
 }
@@ -168,7 +168,7 @@ func TestContainerPageDegradesDrawerWhenEnvironmentsFail(t *testing.T) {
 	t.Run("system container still renders with fixed drawer links logs error and discards partial envs", func(t *testing.T) {
 		written := recordOutput(t)
 		o := partialEnvsErr{
-			Orchestrator: dns("up\n"),
+			Reader: dns("up\n"),
 			partial:      []model.EnvironmentRef{{Project: "leaked", Name: "prod"}},
 			err:          errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
@@ -194,8 +194,8 @@ func TestContainerPageDegradesDrawerWhenEnvironmentsFail(t *testing.T) {
 	})
 
 	t.Run("app container still renders breadcrumbs with fixed drawer links when Environments fail", func(t *testing.T) {
-		o := stubOrchestrator{
-			Orchestrator: cluster,
+		o := stubReader{
+			Reader: cluster,
 			envsErr:      errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
 		res, body := containerPage(t, o, "acme/prod/shop/web-1/web")
@@ -218,7 +218,7 @@ func TestContainerPageDegradesDrawerWhenEnvironmentsFail(t *testing.T) {
 
 	t.Run("502 when Running also fails keeps degraded drawer and logs error", func(t *testing.T) {
 		written := recordOutput(t)
-		o := stubOrchestrator{
+		o := stubReader{
 			envsErr:    errors.New("dial tcp 10.43.0.1:443: connection refused"),
 			runningErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
@@ -236,7 +236,7 @@ func TestContainerPageDegradesDrawerWhenEnvironmentsFail(t *testing.T) {
 
 	t.Run("502 when Running fails after Environments succeeded preserves drawer", func(t *testing.T) {
 		written := recordOutput(t)
-		o := stubOrchestrator{
+		o := stubReader{
 			envs:       []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
 			runningErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
@@ -268,17 +268,17 @@ func TestAContainerThatLoggedNothingSaysSo(t *testing.T) {
 }
 
 type asked struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	options []orchestrator.LogOptions
 }
 
 func (a *asked) ContainerLogs(ctx context.Context, id string, o orchestrator.LogOptions, w io.Writer) error {
 	a.options = append(a.options, o)
-	return a.Orchestrator.ContainerLogs(ctx, id, o, w)
+	return a.Reader.ContainerLogs(ctx, id, o, w)
 }
 
 func TestThePageAsksForTheLast100LinesAndDoesntFollow(t *testing.T) {
-	a := &asked{Orchestrator: dns("up\n")}
+	a := &asked{Reader: dns("up\n")}
 	containerPage(t, a, "sys/dns-1/dns")
 	if len(a.options) != 1 || a.options[0] != (orchestrator.LogOptions{Tail: 100}) {
 		t.Errorf("the page asked for the logs with %+v, want once, the last 100 lines", a.options)
@@ -355,7 +355,7 @@ func TestAContainerThatDoesntRunIsNotFound(t *testing.T) {
 	goneApp.Fail("ContainerLogs", orchestrator.ErrNoContainer)
 
 	for name, at := range map[string]struct {
-		cluster     orchestrator.Orchestrator
+		cluster     orchestrator.Reader
 		id          string
 		breadcrumbs []string
 		wantDrawer  bool
@@ -400,7 +400,7 @@ func TestAContainerThatDoesntRunIsNotFound(t *testing.T) {
 	}
 }
 
-type partialLogsErr struct{ orchestrator.Orchestrator }
+type partialLogsErr struct{ orchestrator.Reader }
 
 func (partialLogsErr) ContainerLogs(_ context.Context, _ string, _ orchestrator.LogOptions, w io.Writer) error {
 	w.Write([]byte("partial-secret-line\n"))
@@ -451,7 +451,7 @@ func TestTheContainerPageOfAClusterThatCantBeReadIsAnErrorPage(t *testing.T) {
 }
 
 type stalledLogs struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	started chan struct{}
 }
 
@@ -464,7 +464,7 @@ func (s stalledLogs) ContainerLogs(ctx context.Context, _ string, _ orchestrator
 }
 
 type slowContainerChain struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	envsDelay    time.Duration
 	runningDelay time.Duration
 	stallRunning bool
@@ -479,7 +479,7 @@ func (s slowContainerChain) Environments(ctx context.Context) ([]model.Environme
 			return nil, ctx.Err()
 		}
 	}
-	return s.Orchestrator.Environments(ctx)
+	return s.Reader.Environments(ctx)
 }
 
 func (s slowContainerChain) Running(ctx context.Context) ([]model.Running, error) {
@@ -494,7 +494,7 @@ func (s slowContainerChain) Running(ctx context.Context) ([]model.Running, error
 			return nil, ctx.Err()
 		}
 	}
-	return s.Orchestrator.Running(ctx)
+	return s.Reader.Running(ctx)
 }
 
 func (s slowContainerChain) ContainerLogs(ctx context.Context, id string, o orchestrator.LogOptions, w io.Writer) error {
@@ -502,13 +502,13 @@ func (s slowContainerChain) ContainerLogs(ctx context.Context, id string, o orch
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return s.Orchestrator.ContainerLogs(ctx, id, o, w)
+	return s.Reader.ContainerLogs(ctx, id, o, w)
 }
 
 func TestLogsThatDontComeAreAnErrorAfter20Seconds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		res, body := containerPage(t, stalledLogs{Orchestrator: dns("up\n")}, "sys/dns-1/dns")
+		res, body := containerPage(t, stalledLogs{Reader: dns("up\n")}, "sys/dns-1/dns")
 		if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The logs can&#39;t be read.") {
 			t.Errorf("status %d, want 502 and a page saying the logs can't be read:\n%s", res.StatusCode, body)
 		}
@@ -522,9 +522,9 @@ func TestContainerPageShared20sBudgetAndEnvironmentsTimeoutShortCircuit(t *testi
 	t.Run("Environments timeout short-circuits before Running", func(t *testing.T) {
 		written := recordOutput(t)
 		synctest.Test(t, func(t *testing.T) {
-			counted := &countingReads{Orchestrator: dns("up\n")}
+			counted := &countingReads{Reader: dns("up\n")}
 			start := time.Now()
-			res, body := containerPage(t, stalledEnvs{Orchestrator: counted}, "sys/dns-1/dns")
+			res, body := containerPage(t, stalledEnvs{Reader: counted}, "sys/dns-1/dns")
 			if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The cluster can&#39;t be read.") {
 				t.Errorf("status %d, want 502:\n%s", res.StatusCode, body)
 			}
@@ -543,7 +543,7 @@ func TestContainerPageShared20sBudgetAndEnvironmentsTimeoutShortCircuit(t *testi
 	t.Run("slow Environments and stalled Running share 20s budget", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
-			res, body := containerPage(t, slowContainerChain{Orchestrator: dns("up\n"), envsDelay: 12 * time.Second, stallRunning: true}, "sys/dns-1/dns")
+			res, body := containerPage(t, slowContainerChain{Reader: dns("up\n"), envsDelay: 12 * time.Second, stallRunning: true}, "sys/dns-1/dns")
 			if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The cluster can&#39;t be read.") {
 				t.Errorf("status %d, want 502:\n%s", res.StatusCode, body)
 			}
@@ -556,7 +556,7 @@ func TestContainerPageShared20sBudgetAndEnvironmentsTimeoutShortCircuit(t *testi
 	t.Run("slow Environments slow Running and stalled ContainerLogs share 20s budget", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
-			res, body := containerPage(t, slowContainerChain{Orchestrator: dns("up\n"), envsDelay: 7 * time.Second, runningDelay: 6 * time.Second, stallLogs: true}, "sys/dns-1/dns")
+			res, body := containerPage(t, slowContainerChain{Reader: dns("up\n"), envsDelay: 7 * time.Second, runningDelay: 6 * time.Second, stallLogs: true}, "sys/dns-1/dns")
 			if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The logs can&#39;t be read.") {
 				t.Errorf("status %d, want 502:\n%s", res.StatusCode, body)
 			}
@@ -568,15 +568,15 @@ func TestContainerPageShared20sBudgetAndEnvironmentsTimeoutShortCircuit(t *testi
 }
 
 func TestContainerPageClientLeavingIsNotLoggedAsClusterError(t *testing.T) {
-	for name, build := range map[string]func(started chan struct{}) orchestrator.Orchestrator{
-		"Environments": func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledEnvs{Orchestrator: cluster, started: started}
+	for name, build := range map[string]func(started chan struct{}) orchestrator.Reader{
+		"Environments": func(started chan struct{}) orchestrator.Reader {
+			return stalledEnvs{Reader: cluster, started: started}
 		},
-		"Running": func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledRunning{Orchestrator: cluster, started: started}
+		"Running": func(started chan struct{}) orchestrator.Reader {
+			return stalledRunning{Reader: cluster, started: started}
 		},
-		"ContainerLogs": func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledLogs{Orchestrator: cluster, started: started}
+		"ContainerLogs": func(started chan struct{}) orchestrator.Reader {
+			return stalledLogs{Reader: cluster, started: started}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -612,14 +612,14 @@ func TestEndToEndNavigationFollowingRenderedLinks(t *testing.T) {
 		Instance: "dns-1", Container: "dns", Image: "example.test/dns:1",
 		ID: "sys/dns-1/dns", Started: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
 	}
-	o := stubOrchestrator{
-		Orchestrator: &orchestratortest.Fake{
+	o := stubReader{
+		Reader: &orchestratortest.Fake{
 			Own:             []model.Running{rc, sysRC},
 			ContainerLogged: map[string]string{rc.ID: "ready\n", sysRC.ID: "serving dns\n"},
 		},
 		envs:  []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
 		apps:  []model.AppState{{Project: "acme", Environment: "prod", Name: "shop", Ready: 1, Want: 1, Images: []string{"example.test/web:1"}}},
-		nodes: []model.NodeState{{Name: "node1", ControlPlane: true, Ready: "yes", Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.2"}},
+		nodes: []model.NodeState{{Name: "node1", ControlPlane: true, Readiness: model.NodeReady, Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.2"}},
 	}
 	c := console.New(o)
 	session := newSession(t, c)
@@ -683,7 +683,7 @@ func TestEndToEndNavigationFollowingRenderedLinks(t *testing.T) {
 }
 
 func TestWithoutASessionTheContainerPageRedirectsToTheLoginPage(t *testing.T) {
-	counted := &countingReads{Orchestrator: cluster}
+	counted := &countingReads{Reader: cluster}
 	c := console.New(counted)
 	for name, session := range map[string]*http.Cookie{
 		"no cookie":      nil,

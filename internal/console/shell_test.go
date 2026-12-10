@@ -161,12 +161,12 @@ func TestShortImageAndUniqueShortImages(t *testing.T) {
 		"example.test/app:v1@sha256:0661d8f5d56599a9d355618bc035ff3ff": "example.test/app:v1@sha256:0661d8f5d565",
 		"example.test/app@sha256:a🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥":                        "example.test/app@sha256:a🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥",
 	} {
-		got := shortImage(image)
+		got := model.ShortImage(image)
 		if got != want {
-			t.Errorf("shortImage(%q) = %q, want %q", image, got, want)
+			t.Errorf("model.ShortImage(%q) = %q, want %q", image, got, want)
 		}
 		if !utf8.ValidString(got) {
-			t.Errorf("shortImage(%q) produced invalid UTF-8: %q", image, got)
+			t.Errorf("model.ShortImage(%q) produced invalid UTF-8: %q", image, got)
 		}
 	}
 
@@ -357,7 +357,7 @@ func FuzzProjectAndHostEncoding(f *testing.F) {
 						Container: app,
 						Href:      containerHref(cid),
 						Instance:  cid,
-						Image:     shortImage(image),
+						Image:     model.ShortImage(image),
 						Started:   time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 					}},
 				})
@@ -376,7 +376,7 @@ func FuzzProjectAndHostEncoding(f *testing.F) {
 		checkHTML("nodes.html", nodesPage{
 			shell: shell{Title: "Nodes", Section: sectionNodes, Drawer: drawer},
 			Nodes: buildNodes([]model.NodeState{{
-				Name: proj, ControlPlane: true, Ready: env, Version: app, Architecture: host, MemoryMiB: len(cid), Address: image,
+				Name: proj, ControlPlane: true, Readiness: model.NodeReadiness(len(env) % 4), Cordoned: len(app)%2 == 1, Version: app, Architecture: host, MemoryMiB: len(cid), Address: image,
 			}}),
 		})
 		checkHTML("system.html", systemPage{

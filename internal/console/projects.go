@@ -1,7 +1,6 @@
 package console
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -190,58 +189,38 @@ func (c *Console) readProjects(ctx context.Context) ([]projectView, []model.Envi
 }
 
 func groupProjects(envs []model.EnvironmentRef, apps []model.AppState) ([]projectView, []model.EnvironmentRef) {
-	byEnv := map[model.EnvironmentRef][]model.AppState{}
-	for _, e := range envs {
-		if e.Project == "" || e.Name == "" {
-			continue
-		}
-		if _, ok := byEnv[e]; !ok {
-			byEnv[e] = nil
-		}
-	}
-	for _, a := range apps {
-		if a.Project == "" || a.Environment == "" || a.Name == "" {
-			continue
-		}
-		ref := model.EnvironmentRef{Project: a.Project, Name: a.Environment}
-		byEnv[ref] = append(byEnv[ref], a)
-	}
-	if len(byEnv) == 0 {
+	groups := model.GroupProjects(envs, apps)
+	if len(groups) == 0 {
 		return nil, nil
 	}
-	refs := make([]model.EnvironmentRef, 0, len(byEnv))
-	for ref := range byEnv {
-		refs = append(refs, ref)
-	}
-	slices.SortFunc(refs, model.EnvironmentRef.Compare)
-
-	var projects []projectView
-	for _, ref := range refs {
-		envApps := byEnv[ref]
-		slices.SortFunc(envApps, func(a, b model.AppState) int { return cmp.Compare(a.Name, b.Name) })
-		views := make([]appView, len(envApps))
-		for i, a := range envApps {
-			views[i] = appView{
-				Name:   a.Name,
-				Href:   appHref(a.Project, a.Environment, a.Name),
-				Ready:  a.Ready,
-				Want:   a.Want,
-				Hosts:  buildHosts(a.Hosts),
-				Images: uniqueShortImages(a.Images),
+	var refs []model.EnvironmentRef
+	projects := make([]projectView, len(groups))
+	for i, g := range groups {
+		envViews := make([]environmentView, len(g.Environments))
+		for j, e := range g.Environments {
+			refs = append(refs, model.EnvironmentRef{Project: g.Name, Name: e.Name})
+			views := make([]appView, len(e.Apps))
+			for k, a := range e.Apps {
+				views[k] = appView{
+					Name:   a.Name,
+					Href:   appHref(a.Project, a.Environment, a.Name),
+					Ready:  a.Ready,
+					Want:   a.Want,
+					Hosts:  buildHosts(a.Hosts),
+					Images: uniqueShortImages(a.Images),
+				}
+			}
+			envViews[j] = environmentView{
+				Name: e.Name,
+				Href: environmentHref(g.Name, e.Name),
+				Apps: views,
 			}
 		}
-		if len(projects) == 0 || projects[len(projects)-1].Name != ref.Project {
-			projects = append(projects, projectView{
-				Name: ref.Project,
-				Href: projectHref(ref.Project),
-			})
+		projects[i] = projectView{
+			Name:         g.Name,
+			Href:         projectHref(g.Name),
+			Environments: envViews,
 		}
-		last := &projects[len(projects)-1]
-		last.Environments = append(last.Environments, environmentView{
-			Name: ref.Name,
-			Href: environmentHref(ref.Project, ref.Name),
-			Apps: views,
-		})
 	}
 	return projects, refs
 }

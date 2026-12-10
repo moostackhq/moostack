@@ -1,11 +1,15 @@
 package console_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -17,14 +21,14 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 )
 
-func projectsPage(t *testing.T, o orchestrator.Orchestrator) (*http.Response, string) {
+func projectsPage(t *testing.T, o orchestrator.Reader) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
 	return send(t, c, http.MethodGet, "/console/", newSession(t, c), nil)
 }
 
-type stubOrchestrator struct {
-	orchestrator.Orchestrator
+type stubReader struct {
+	Reader     orchestrator.Reader
 	envs       []model.EnvironmentRef
 	envsErr    error
 	apps       []model.AppState
@@ -35,48 +39,57 @@ type stubOrchestrator struct {
 	nodesErr   error
 }
 
-func (s stubOrchestrator) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
+var _ orchestrator.Reader = stubReader{}
+
+func (s stubReader) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
 	if s.envsErr != nil {
 		return nil, s.envsErr
 	}
-	if s.envs != nil || s.Orchestrator == nil {
+	if s.envs != nil || s.Reader == nil {
 		return s.envs, nil
 	}
-	return s.Orchestrator.Environments(ctx)
+	return s.Reader.Environments(ctx)
 }
 
-func (s stubOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
+func (s stubReader) Apps(ctx context.Context) ([]model.AppState, error) {
 	if s.appsErr != nil {
 		return nil, s.appsErr
 	}
-	if s.apps != nil || s.Orchestrator == nil {
+	if s.apps != nil || s.Reader == nil {
 		return s.apps, nil
 	}
-	return s.Orchestrator.Apps(ctx)
+	return s.Reader.Apps(ctx)
 }
 
-func (s stubOrchestrator) Running(ctx context.Context) ([]model.Running, error) {
+func (s stubReader) Running(ctx context.Context) ([]model.Running, error) {
 	if s.runningErr != nil {
 		return nil, s.runningErr
 	}
-	if s.running != nil || s.Orchestrator == nil {
+	if s.running != nil || s.Reader == nil {
 		return s.running, nil
 	}
-	return s.Orchestrator.Running(ctx)
+	return s.Reader.Running(ctx)
 }
 
-func (s stubOrchestrator) Nodes(ctx context.Context) ([]model.NodeState, error) {
+func (s stubReader) ContainerLogs(ctx context.Context, id string, o orchestrator.LogOptions, w io.Writer) error {
+	if s.Reader == nil {
+		return orchestrator.ErrNoContainer
+	}
+	return s.Reader.ContainerLogs(ctx, id, o, w)
+}
+
+func (s stubReader) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	if s.nodesErr != nil {
 		return nil, s.nodesErr
 	}
-	if s.nodes != nil || s.Orchestrator == nil {
+	if s.nodes != nil || s.Reader == nil {
 		return s.nodes, nil
 	}
-	return s.Orchestrator.Nodes(ctx)
+	return s.Reader.Nodes(ctx)
 }
 
 func TestProjectsOverviewRendersShellDrawerAndEnvironmentCards(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: "blog", Name: "prod"},
 			{Project: "shop", Name: "preview"},
@@ -151,7 +164,7 @@ func TestProjectsOverviewRendersShellDrawerAndEnvironmentCards(t *testing.T) {
 }
 
 func TestReadyBadgeBoundaryStates(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{{Project: "shop", Name: "prod"}},
 		apps: []model.AppState{
 			{Project: "shop", Environment: "prod", Name: "a-zero", Ready: 0, Want: 0},
@@ -178,7 +191,7 @@ func TestReadyBadgeBoundaryStates(t *testing.T) {
 }
 
 func TestEmptyNamesAreIgnoredOnProjectsViews(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: "", Name: "prod"},
 			{Project: "shop", Name: ""},
@@ -223,7 +236,7 @@ func TestEmptyClusterShowsNoProjectsAndOmitsDrawerQuickJump(t *testing.T) {
 }
 
 func TestProjectsOverviewUnionsEnvironmentsAndAppsInSortedOrder(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: "shop", Name: "preview"},
 		},
@@ -259,7 +272,7 @@ func TestProjectsOverviewUnionsEnvironmentsAndAppsInSortedOrder(t *testing.T) {
 }
 
 func TestProjectsOverviewEscapesNamesAndHosts(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: `<i>p</i>`, Name: `<s>e</s>`},
 		},
@@ -307,7 +320,7 @@ func TestProjectsOverviewEscapesNamesAndHosts(t *testing.T) {
 func TestProjectsOverviewClusterReadErrors(t *testing.T) {
 	t.Run("environments error degrades drawer to fixed links and logs error", func(t *testing.T) {
 		written := recordOutput(t)
-		o := stubOrchestrator{
+		o := stubReader{
 			envsErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
 		res, body := projectsPage(t, o)
@@ -341,7 +354,7 @@ func TestProjectsOverviewClusterReadErrors(t *testing.T) {
 
 	t.Run("apps error returns 502 with sorted deduplicated drawer", func(t *testing.T) {
 		written := recordOutput(t)
-		o := stubOrchestrator{
+		o := stubReader{
 			envs: []model.EnvironmentRef{
 				{Project: "shop", Name: "prod"},
 				{Project: "blog", Name: "prod"},
@@ -376,7 +389,7 @@ func TestProjectsOverviewClusterReadErrors(t *testing.T) {
 }
 
 type stalledEnvs struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	started chan struct{}
 }
 
@@ -389,7 +402,7 @@ func (s stalledEnvs) Environments(ctx context.Context) ([]model.EnvironmentRef, 
 }
 
 type stalledApps struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	started chan struct{}
 }
 
@@ -402,14 +415,14 @@ func (s stalledApps) Apps(ctx context.Context) ([]model.AppState, error) {
 }
 
 type slowEnvsStalledApps struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	delay time.Duration
 }
 
 func (s slowEnvsStalledApps) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
 	select {
 	case <-time.After(s.delay):
-		return s.Orchestrator.Environments(ctx)
+		return s.Reader.Environments(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -424,13 +437,13 @@ func TestProjectsOverviewTimesOutAfter20Seconds(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		path string
-		o    orchestrator.Orchestrator
+		o    orchestrator.Reader
 	}{
 		{"projects stalled Environments", "/console/", stalledEnvs{}},
-		{"projects stalled Apps", "/console/", stalledApps{Orchestrator: cluster}},
+		{"projects stalled Apps", "/console/", stalledApps{Reader: cluster}},
 		{"projects shared 20s budget across slow Environments and stalled Apps", "/console/", slowEnvsStalledApps{cluster, 12 * time.Second}},
 		{"single project stalled Environments", "/console/projects/acme", stalledEnvs{}},
-		{"single project stalled Apps", "/console/projects/acme", stalledApps{Orchestrator: cluster}},
+		{"single project stalled Apps", "/console/projects/acme", stalledApps{Reader: cluster}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -452,15 +465,15 @@ func TestAClientThatLeavesIsNotLoggedAsAClusterThatCantBeRead(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		path  string
-		build func(started chan struct{}) orchestrator.Orchestrator
+		build func(started chan struct{}) orchestrator.Reader
 	}{
-		{"projects during Environments", "/console/", func(started chan struct{}) orchestrator.Orchestrator { return stalledEnvs{started: started} }},
-		{"projects during Apps", "/console/", func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledApps{Orchestrator: cluster, started: started}
+		{"projects during Environments", "/console/", func(started chan struct{}) orchestrator.Reader { return stalledEnvs{started: started} }},
+		{"projects during Apps", "/console/", func(started chan struct{}) orchestrator.Reader {
+			return stalledApps{Reader: cluster, started: started}
 		}},
-		{"single project during Environments", "/console/projects/acme", func(started chan struct{}) orchestrator.Orchestrator { return stalledEnvs{started: started} }},
-		{"single project during Apps", "/console/projects/acme", func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledApps{Orchestrator: cluster, started: started}
+		{"single project during Environments", "/console/projects/acme", func(started chan struct{}) orchestrator.Reader { return stalledEnvs{started: started} }},
+		{"single project during Apps", "/console/projects/acme", func(started chan struct{}) orchestrator.Reader {
+			return stalledApps{Reader: cluster, started: started}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -471,7 +484,7 @@ func TestAClientThatLeavesIsNotLoggedAsAClusterThatCantBeRead(t *testing.T) {
 }
 
 type countingReads struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	reads        atomic.Int32
 	envsReads    atomic.Int32
 	appsReads    atomic.Int32
@@ -482,29 +495,29 @@ type countingReads struct {
 func (c *countingReads) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
 	c.reads.Add(1)
 	c.envsReads.Add(1)
-	return c.Orchestrator.Environments(ctx)
+	return c.Reader.Environments(ctx)
 }
 
 func (c *countingReads) Apps(ctx context.Context) ([]model.AppState, error) {
 	c.reads.Add(1)
 	c.appsReads.Add(1)
-	return c.Orchestrator.Apps(ctx)
+	return c.Reader.Apps(ctx)
 }
 
 func (c *countingReads) Running(ctx context.Context) ([]model.Running, error) {
 	c.reads.Add(1)
 	c.runningReads.Add(1)
-	return c.Orchestrator.Running(ctx)
+	return c.Reader.Running(ctx)
 }
 
 func (c *countingReads) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	c.reads.Add(1)
 	c.nodesReads.Add(1)
-	return c.Orchestrator.Nodes(ctx)
+	return c.Reader.Nodes(ctx)
 }
 
 func TestWithoutASessionProjectsRedirectsAndDoesNotReadCluster(t *testing.T) {
-	counted := &countingReads{Orchestrator: cluster}
+	counted := &countingReads{Reader: cluster}
 	c := console.New(counted)
 	for name, session := range map[string]*http.Cookie{
 		"no cookie":      nil,
@@ -538,14 +551,14 @@ func TestOnlyGetIsAllowedOnProjectsPage(t *testing.T) {
 	}
 }
 
-func projectPage(t *testing.T, o orchestrator.Orchestrator, project string) (*http.Response, string) {
+func projectPage(t *testing.T, o orchestrator.Reader, project string) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
 	return send(t, c, http.MethodGet, "/console/projects/"+project, newSession(t, c), nil)
 }
 
 func TestSingleProjectViewShowsOnlyThatProjectWithBreadcrumbsAndOpenDrawerGroup(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: "blog", Name: "prod"},
 			{Project: "shop", Name: "preview"},
@@ -619,7 +632,7 @@ func TestProjectsAndProjectViewsGolden(t *testing.T) {
 }
 
 func TestSingleProjectViewForEmptyEnvironmentAndAppsOnlyUnion(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: "emptyproj", Name: "staging"},
 		},
@@ -704,7 +717,7 @@ func TestUnknownProjectReturns404InsideConsoleShell(t *testing.T) {
 
 func TestSingleProjectClusterReadErrors(t *testing.T) {
 	t.Run("environments error degrades drawer to fixed links", func(t *testing.T) {
-		res, body := projectPage(t, stubOrchestrator{envsErr: errors.New("dial tcp 10.43.0.1:443: connection refused")}, "acme")
+		res, body := projectPage(t, stubReader{envsErr: errors.New("dial tcp 10.43.0.1:443: connection refused")}, "acme")
 		if res.StatusCode != http.StatusBadGateway {
 			t.Fatalf("status %d, want 502", res.StatusCode)
 		}
@@ -720,7 +733,7 @@ func TestSingleProjectClusterReadErrors(t *testing.T) {
 	})
 
 	t.Run("apps error keeps drawer quick-jump", func(t *testing.T) {
-		res, body := projectPage(t, stubOrchestrator{envs: []model.EnvironmentRef{{Project: "acme", Name: "prod"}}, appsErr: errors.New("dial tcp 10.43.0.1:443: connection refused")}, "acme")
+		res, body := projectPage(t, stubReader{envs: []model.EnvironmentRef{{Project: "acme", Name: "prod"}}, appsErr: errors.New("dial tcp 10.43.0.1:443: connection refused")}, "acme")
 		if res.StatusCode != http.StatusBadGateway {
 			t.Fatalf("status %d, want 502", res.StatusCode)
 		}
@@ -734,7 +747,7 @@ func TestSingleProjectClusterReadErrors(t *testing.T) {
 }
 
 func TestWithoutASessionProjectRedirectsAndDoesNotReadCluster(t *testing.T) {
-	counted := &countingReads{Orchestrator: cluster}
+	counted := &countingReads{Reader: cluster}
 	c := console.New(counted)
 	for name, session := range map[string]*http.Cookie{
 		"no cookie":      nil,
@@ -772,5 +785,130 @@ func TestStylesheetContainsPopoverAndCardRules(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("stylesheet lacks %s — rebuild with go generate ./internal/console", want)
 		}
+	}
+}
+
+func TestStubReaderImplementsFiveMethodReader(t *testing.T) {
+	ctx := context.Background()
+	empty := stubReader{}
+	if envs, err := empty.Environments(ctx); err != nil || envs != nil {
+		t.Errorf("empty Environments = %v, %v", envs, err)
+	}
+	if apps, err := empty.Apps(ctx); err != nil || apps != nil {
+		t.Errorf("empty Apps = %v, %v", apps, err)
+	}
+	if running, err := empty.Running(ctx); err != nil || running != nil {
+		t.Errorf("empty Running = %v, %v", running, err)
+	}
+	if nodes, err := empty.Nodes(ctx); err != nil || nodes != nil {
+		t.Errorf("empty Nodes = %v, %v", nodes, err)
+	}
+	if err := empty.ContainerLogs(ctx, "sys/dns-1/dns", orchestrator.LogOptions{}, io.Discard); !errors.Is(err, orchestrator.ErrNoContainer) {
+		t.Errorf("empty ContainerLogs = %v, want ErrNoContainer", err)
+	}
+
+	boom := errors.New("boom")
+	errOverData := stubReader{
+		Reader:     cluster,
+		envs:       []model.EnvironmentRef{{Project: "a", Name: "b"}},
+		envsErr:    boom,
+		apps:       []model.AppState{{Project: "a", Environment: "b", Name: "c"}},
+		appsErr:    boom,
+		running:    []model.Running{{ID: "x"}},
+		runningErr: boom,
+		nodes:      []model.NodeState{{Name: "n1"}},
+		nodesErr:   boom,
+	}
+	if _, err := errOverData.Environments(ctx); !errors.Is(err, boom) {
+		t.Errorf("envsErr = %v, want boom", err)
+	}
+	if _, err := errOverData.Apps(ctx); !errors.Is(err, boom) {
+		t.Errorf("appsErr = %v, want boom", err)
+	}
+	if _, err := errOverData.Running(ctx); !errors.Is(err, boom) {
+		t.Errorf("runningErr = %v, want boom", err)
+	}
+	if _, err := errOverData.Nodes(ctx); !errors.Is(err, boom) {
+		t.Errorf("nodesErr = %v, want boom", err)
+	}
+
+	var buf bytes.Buffer
+	delegating := stubReader{Reader: stubReader{
+		Reader:  dns("hello\n"),
+		envs:    []model.EnvironmentRef{{Project: "p", Name: "e"}},
+		apps:    []model.AppState{{Project: "p", Environment: "e", Name: "a"}},
+		running: []model.Running{{ID: "sys/dns-1/dns"}},
+		nodes:   []model.NodeState{{Name: "n1", Readiness: model.NodeReady}},
+	}}
+	if envs, err := delegating.Environments(ctx); err != nil || len(envs) != 1 || envs[0].Project != "p" {
+		t.Errorf("delegating Environments = %v, %v", envs, err)
+	}
+	if apps, err := delegating.Apps(ctx); err != nil || len(apps) != 1 || apps[0].Name != "a" {
+		t.Errorf("delegating Apps = %v, %v", apps, err)
+	}
+	if running, err := delegating.Running(ctx); err != nil || len(running) != 1 || running[0].ID != "sys/dns-1/dns" {
+		t.Errorf("delegating Running = %v, %v", running, err)
+	}
+	if nodes, err := delegating.Nodes(ctx); err != nil || len(nodes) != 1 || nodes[0].Name != "n1" {
+		t.Errorf("delegating Nodes = %v, %v", nodes, err)
+	}
+	if err := delegating.ContainerLogs(ctx, "sys/dns-1/dns", orchestrator.LogOptions{}, &buf); err != nil || buf.String() != "hello\n" {
+		t.Errorf("delegating ContainerLogs = %q, %v; want hello\\n", buf.String(), err)
+	}
+}
+
+func TestConcurrentProjectViewsWithSharedSlicesAndLogout(t *testing.T) {
+	sharedEnvs := []model.EnvironmentRef{
+		{Project: "shop", Name: "staging"},
+		{Project: "blog", Name: "prod"},
+		{Project: "shop", Name: "prod"},
+	}
+	sharedApps := []model.AppState{
+		{Project: "shop", Environment: "prod", Name: "web", Ready: 2, Want: 2, Images: []string{"example.test/web:1"}},
+		{Project: "shop", Environment: "prod", Name: "api", Ready: 1, Want: 1, Images: []string{"example.test/api:1"}},
+	}
+	sharedRunning := []model.Running{
+		{Project: "shop", Environment: "prod", App: "web", Instance: "web-2", Container: "web", Image: "example.test/web:1", ID: "shop-prod/web-2/web"},
+		{Project: "shop", Environment: "prod", App: "web", Instance: "web-1", Container: "web", Image: "example.test/web:1", ID: "shop-prod/web-1/web"},
+	}
+	envsOrig := slices.Clone(sharedEnvs)
+	appsOrig := slices.Clone(sharedApps)
+	runningOrig := slices.Clone(sharedRunning)
+
+	c := console.New(stubReader{
+		envs:    sharedEnvs,
+		apps:    sharedApps,
+		running: sharedRunning,
+	})
+	session := newSession(t, c)
+	paths := []string{
+		"/console/",
+		"/console/projects/shop",
+		"/console/projects/shop/prod",
+		"/console/projects/shop/prod/web",
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for _, path := range paths {
+				res, _ := send(t, c, http.MethodGet, path, session, nil)
+				if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusSeeOther {
+					t.Errorf("GET %s: status %d", path, res.StatusCode)
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		send(t, c, http.MethodPost, "/console/logout", session, nil)
+	})
+	wg.Wait()
+	if !slices.Equal(sharedEnvs, envsOrig) {
+		t.Errorf("concurrent project views mutated shared envs slice: %+v", sharedEnvs)
+	}
+	if len(sharedApps) != len(appsOrig) || sharedApps[0].Name != appsOrig[0].Name || sharedApps[1].Name != appsOrig[1].Name {
+		t.Errorf("concurrent project views mutated shared apps slice: %+v", sharedApps)
+	}
+	if !slices.Equal(sharedRunning, runningOrig) {
+		t.Errorf("concurrent project views mutated shared running slice: %+v", sharedRunning)
 	}
 }

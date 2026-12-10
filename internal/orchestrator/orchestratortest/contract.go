@@ -1508,7 +1508,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if !ok {
 			t.Fatalf("Nodes lacks %s once AddNode returned", name)
 		}
-		want := model.NodeState{Name: name, Address: n.PrivateAddress.String(), Architecture: n.Architecture, MemoryMiB: n.MemoryMiB, Ready: "yes", Version: got.Version}
+		want := model.NodeState{Name: name, Address: n.PrivateAddress.String(), Architecture: n.Architecture, MemoryMiB: n.MemoryMiB, Readiness: model.NodeReady, Version: got.Version}
 		if got != want {
 			t.Errorf("the node is %+v, want %+v", got, want)
 		}

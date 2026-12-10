@@ -90,7 +90,7 @@ func buildNodes(nodes []model.NodeState) []nodeView {
 		if n.ControlPlane {
 			role = "control plane"
 		}
-		state, label := nodeReady(n.Ready)
+		state, label := nodeReady(n.Readiness, n.Cordoned)
 		memory := ""
 		if n.MemoryMiB > 0 {
 			memory = fmt.Sprintf("%d MiB", n.MemoryMiB)
@@ -109,19 +109,22 @@ func buildNodes(nodes []model.NodeState) []nodeView {
 	return views
 }
 
-func nodeReady(raw string) (nodeReadyState, string) {
-	ready := strings.TrimSpace(raw)
-	if ready == "" {
+func nodeReady(readiness model.NodeReadiness, cordoned bool) (nodeReadyState, string) {
+	switch readiness {
+	case model.NodeReady:
+		if cordoned {
+			return nodeReadyWarn, "yes, cordoned"
+		}
+		return nodeReadyOK, "yes"
+	case model.NodeNotReady:
+		if cordoned {
+			return nodeReadyBad, "no, cordoned"
+		}
+		return nodeReadyBad, "no"
+	default:
+		if cordoned {
+			return nodeReadyBad, "?, cordoned"
+		}
 		return nodeReadyBad, "?"
 	}
-	if ready == "yes" {
-		return nodeReadyOK, "yes"
-	}
-	if suffix, ok := strings.CutPrefix(ready, "yes,"); ok {
-		if strings.TrimSpace(suffix) == "" {
-			return nodeReadyOK, "yes"
-		}
-		return nodeReadyWarn, ready
-	}
-	return nodeReadyBad, ready
 }

@@ -18,7 +18,7 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 )
 
-func appPage(t *testing.T, o orchestrator.Orchestrator, project, environment, app string) (*http.Response, string) {
+func appPage(t *testing.T, o orchestrator.Reader, project, environment, app string) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
 	return send(t, c, http.MethodGet, "/console/projects/"+project+"/"+environment+"/"+app, newSession(t, c), nil)
@@ -27,7 +27,7 @@ func appPage(t *testing.T, o orchestrator.Orchestrator, project, environment, ap
 func TestAppViewShowsBreadcrumbsSummaryAndRunningContainers(t *testing.T) {
 	d := "0661d8f5d565" + strings.Repeat("a", 52)
 	cet := time.FixedZone("CET", 3600)
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: "blog", Name: "prod"},
 			{Project: "shop", Name: "prod"},
@@ -128,7 +128,7 @@ func TestAppViewShowsBreadcrumbsSummaryAndRunningContainers(t *testing.T) {
 }
 
 func TestAppViewWithZeroRunningContainersShowsAlertWhenWantPositiveAndMutedNoteWhenWantZero(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{{Project: "shop", Name: "prod"}},
 		apps: []model.AppState{
 			{Project: "shop", Environment: "prod", Name: "api", Ready: 0, Want: 2, Hosts: []string{"api.shop.example.com"}, Images: []string{"example.test/api:1"}},
@@ -186,7 +186,7 @@ func TestAppViewWithZeroRunningContainersShowsAlertWhenWantPositiveAndMutedNoteW
 	})
 
 	t.Run("snapshot skew with ready positive and zero running keeps alert consistent", func(t *testing.T) {
-		skew := stubOrchestrator{
+		skew := stubReader{
 			envs:    []model.EnvironmentRef{{Project: "shop", Name: "prod"}},
 			apps:    []model.AppState{{Project: "shop", Environment: "prod", Name: "api", Ready: 1, Want: 2}},
 			running: []model.Running{},
@@ -203,7 +203,7 @@ func TestAppViewWithZeroRunningContainersShowsAlertWhenWantPositiveAndMutedNoteW
 
 func TestAppViewMultiCallClusterReadErrorsReturn502(t *testing.T) {
 	t.Run("environments failure returns 502 with degraded drawer", func(t *testing.T) {
-		res, body := appPage(t, stubOrchestrator{envsErr: errors.New("dial tcp 10.43.0.1:443: connection refused")}, "acme", "prod", "shop")
+		res, body := appPage(t, stubReader{envsErr: errors.New("dial tcp 10.43.0.1:443: connection refused")}, "acme", "prod", "shop")
 		if res.StatusCode != http.StatusBadGateway {
 			t.Fatalf("status %d, want 502", res.StatusCode)
 		}
@@ -213,7 +213,7 @@ func TestAppViewMultiCallClusterReadErrorsReturn502(t *testing.T) {
 	})
 
 	t.Run("apps failure returns 502 with populated drawer", func(t *testing.T) {
-		res, body := appPage(t, stubOrchestrator{
+		res, body := appPage(t, stubReader{
 			envs:    []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
 			appsErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}, "acme", "prod", "shop")
@@ -227,7 +227,7 @@ func TestAppViewMultiCallClusterReadErrorsReturn502(t *testing.T) {
 
 	t.Run("running failure returns 502 instead of misleading No running containers", func(t *testing.T) {
 		written := recordOutput(t)
-		res, body := appPage(t, stubOrchestrator{
+		res, body := appPage(t, stubReader{
 			envs:       []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
 			apps:       []model.AppState{{Project: "acme", Environment: "prod", Name: "shop", Ready: 1, Want: 1}},
 			runningErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
@@ -261,7 +261,7 @@ func TestAppViewMultiCallClusterReadErrorsReturn502(t *testing.T) {
 }
 
 type stalledRunning struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	started chan struct{}
 }
 
@@ -274,14 +274,14 @@ func (s stalledRunning) Running(ctx context.Context) ([]model.Running, error) {
 }
 
 type slowAppsStalledRunning struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	delay time.Duration
 }
 
 func (s slowAppsStalledRunning) Apps(ctx context.Context) ([]model.AppState, error) {
 	select {
 	case <-time.After(s.delay):
-		return s.Orchestrator.Apps(ctx)
+		return s.Reader.Apps(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -320,15 +320,15 @@ func TestAppViewTimesOutAfter20SecondsAndSilencesClientCancel(t *testing.T) {
 	})
 
 	t.Run("client leaving during Environments Apps or Running is not logged as cluster error", func(t *testing.T) {
-		for name, build := range map[string]func(started chan struct{}) orchestrator.Orchestrator{
-			"Environments": func(started chan struct{}) orchestrator.Orchestrator {
-				return stalledEnvs{Orchestrator: cluster, started: started}
+		for name, build := range map[string]func(started chan struct{}) orchestrator.Reader{
+			"Environments": func(started chan struct{}) orchestrator.Reader {
+				return stalledEnvs{Reader: cluster, started: started}
 			},
-			"Apps": func(started chan struct{}) orchestrator.Orchestrator {
-				return stalledApps{Orchestrator: cluster, started: started}
+			"Apps": func(started chan struct{}) orchestrator.Reader {
+				return stalledApps{Reader: cluster, started: started}
 			},
-			"Running": func(started chan struct{}) orchestrator.Orchestrator {
-				return stalledRunning{Orchestrator: cluster, started: started}
+			"Running": func(started chan struct{}) orchestrator.Reader {
+				return stalledRunning{Reader: cluster, started: started}
 			},
 		} {
 			t.Run(name, func(t *testing.T) {
@@ -340,14 +340,14 @@ func TestAppViewTimesOutAfter20SecondsAndSilencesClientCancel(t *testing.T) {
 }
 
 type slowEnvsAppsStalledRunning struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	delay time.Duration
 }
 
 func (s slowEnvsAppsStalledRunning) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
 	select {
 	case <-time.After(s.delay):
-		return s.Orchestrator.Environments(ctx)
+		return s.Reader.Environments(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -356,7 +356,7 @@ func (s slowEnvsAppsStalledRunning) Environments(ctx context.Context) ([]model.E
 func (s slowEnvsAppsStalledRunning) Apps(ctx context.Context) ([]model.AppState, error) {
 	select {
 	case <-time.After(s.delay):
-		return s.Orchestrator.Apps(ctx)
+		return s.Reader.Apps(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -437,7 +437,7 @@ func TestUnknownAppReturns404WithNearestValidParentBreadcrumbs(t *testing.T) {
 	})
 
 	t.Run("404 returns before calling Running even if Running is down", func(t *testing.T) {
-		counted := &countingReads{Orchestrator: stubOrchestrator{
+		counted := &countingReads{Reader: stubReader{
 			envs:       []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
 			apps:       []model.AppState{{Project: "acme", Environment: "prod", Name: "shop", Ready: 1, Want: 1}},
 			runningErr: errors.New("pods unavailable"),
@@ -453,7 +453,7 @@ func TestUnknownAppReturns404WithNearestValidParentBreadcrumbs(t *testing.T) {
 }
 
 func TestAppViewUnionsAppsOnlyEnvironmentInDrawer(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		apps: []model.AppState{
 			{Project: "shop", Environment: "canary", Name: "web", Ready: 1, Want: 1, Images: []string{"example.test/web:1"}},
 		},
@@ -495,7 +495,7 @@ func TestConcurrentEnvironmentAndAppViewsWithLogout(t *testing.T) {
 }
 
 func TestAppViewAuthAndMethodGuards(t *testing.T) {
-	counted := &countingReads{Orchestrator: cluster}
+	counted := &countingReads{Reader: cluster}
 	c := console.New(counted)
 	for name, session := range map[string]*http.Cookie{
 		"no cookie":      nil,
@@ -522,7 +522,7 @@ func TestAppViewAuthAndMethodGuards(t *testing.T) {
 }
 
 func TestAppViewEscapesAllFields(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{{Project: `<i>p</i>`, Name: `<s>e</s>`}},
 		apps: []model.AppState{{
 			Project:     `<i>p</i>`,

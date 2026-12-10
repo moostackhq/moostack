@@ -15,25 +15,30 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
+type Reader interface {
+	Environments(ctx context.Context) ([]model.EnvironmentRef, error)
+	Apps(ctx context.Context) ([]model.AppState, error)
+	Running(ctx context.Context) ([]model.Running, error)
+	ContainerLogs(ctx context.Context, id string, o LogOptions, w io.Writer) error
+	Nodes(ctx context.Context) ([]model.NodeState, error)
+}
+
 type Orchestrator interface {
+	Reader
+
 	Check(app model.App) error
 	CheckOnCluster(ctx context.Context, app model.App) error
 	Deploy(ctx context.Context, app model.App, tell func(Progress)) error
 	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(Progress)) error
 	Remove(ctx context.Context, app model.AppRef, tell func(Progress)) error
 	Environment(ctx context.Context, project, environment string) (Environment, error)
-	Environments(ctx context.Context) ([]model.EnvironmentRef, error)
 	RemoveEnvironment(ctx context.Context, e Environment, tell func(Progress)) error
 	Logs(ctx context.Context, app model.AppRef, o LogOptions, w io.Writer) error
-	Apps(ctx context.Context) ([]model.AppState, error)
-	Running(ctx context.Context) ([]model.Running, error)
-	ContainerLogs(ctx context.Context, id string, o LogOptions, w io.Writer) error
 
 	Preflight(ctx context.Context, host Host, want NodeRequest) (model.Node, error)
 	AddNode(ctx context.Context, host Host, n model.Node, tell func(Progress)) error
 	RemoveNode(ctx context.Context, name string, host Host, o RemoveOptions, tell func(Progress)) error
 	Uninstall(ctx context.Context, host Host, n model.Node) error
-	Nodes(ctx context.Context) ([]model.NodeState, error)
 
 	RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(Progress)) error
 	ConsoleToken(ctx context.Context) (string, error)

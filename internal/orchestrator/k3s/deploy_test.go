@@ -1319,8 +1319,10 @@ func TestNodesAreTheClustersNodesOrderedByName(t *testing.T) {
 	}
 	make(id+"-z", map[string]string{"node-role.kubernetes.io/control-plane": "true"}, false, status(corev1.ConditionTrue, "amd64", "10.0.0.2", "2021376Ki"))
 	make(id+"-a", nil, true, status(corev1.ConditionFalse, "arm64", "10.0.0.3", "2014832Ki"))
+	make(id+"-c", nil, true, status(corev1.ConditionTrue, "amd64", "10.0.0.5", "2021376Ki"))
 	make(id+"-g", nil, false, status(corev1.ConditionUnknown, "amd64", "10.0.0.4", "2Gi"))
 	make(id+"-m", map[string]string{"node-role.kubernetes.io/control-plane": "false"}, false, corev1.NodeStatus{})
+	make(id+"-u", nil, true, corev1.NodeStatus{})
 	all, err := deployer(t).Nodes(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -1332,10 +1334,12 @@ func TestNodesAreTheClustersNodesOrderedByName(t *testing.T) {
 		}
 	}
 	want := []model.NodeState{
-		{Name: id + "-a", Address: "10.0.0.3", Architecture: "arm64", Version: "v1.37.2+k3s1", MemoryMiB: 1967, Ready: "no, cordoned"},
-		{Name: id + "-g", Address: "10.0.0.4", Architecture: "amd64", Version: "v1.37.2+k3s1", MemoryMiB: 2048, Ready: "no"},
-		{Name: id + "-m", Ready: "?"},
-		{Name: id + "-z", Address: "10.0.0.2", Architecture: "amd64", Version: "v1.37.2+k3s1", MemoryMiB: 1974, ControlPlane: true, Ready: "yes"},
+		{Name: id + "-a", Address: "10.0.0.3", Architecture: "arm64", Version: "v1.37.2+k3s1", MemoryMiB: 1967, Readiness: model.NodeNotReady, Cordoned: true},
+		{Name: id + "-c", Address: "10.0.0.5", Architecture: "amd64", Version: "v1.37.2+k3s1", MemoryMiB: 1974, Readiness: model.NodeReady, Cordoned: true},
+		{Name: id + "-g", Address: "10.0.0.4", Architecture: "amd64", Version: "v1.37.2+k3s1", MemoryMiB: 2048, Readiness: model.NodeNotReady},
+		{Name: id + "-m", Readiness: model.NodeReadinessUnknown},
+		{Name: id + "-u", Readiness: model.NodeReadinessUnknown, Cordoned: true},
+		{Name: id + "-z", Address: "10.0.0.2", Architecture: "amd64", Version: "v1.37.2+k3s1", MemoryMiB: 1974, ControlPlane: true, Readiness: model.NodeReady},
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Nodes:\n got %+v\nwant %+v", got, want)

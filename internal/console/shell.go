@@ -110,28 +110,10 @@ func containerHref(id string) string {
 	return "/console/container?id=" + url.QueryEscape(id)
 }
 
-const shortDigest = 12
-
-func shortImage(image string) string {
-	name, digest, ok := strings.Cut(image, "@")
-	if !ok {
-		return image
-	}
-	algorithm, hex, ok := strings.Cut(digest, ":")
-	if !ok {
-		return image
-	}
-	runes := []rune(hex)
-	if len(runes) <= shortDigest {
-		return image
-	}
-	return name + "@" + algorithm + ":" + string(runes[:shortDigest])
-}
-
 func uniqueShortImages(images []string) []string {
 	var out []string
 	for _, image := range images {
-		if image = shortImage(strings.TrimSpace(image)); image != "" && !slices.Contains(out, image) {
+		if image = model.ShortImage(strings.TrimSpace(image)); image != "" && !slices.Contains(out, image) {
 			out = append(out, image)
 		}
 	}
@@ -139,33 +121,25 @@ func uniqueShortImages(images []string) []string {
 }
 
 func buildDrawer(envs []model.EnvironmentRef, activeProject, activeEnvironment string) []drawerProject {
-	sorted := make([]model.EnvironmentRef, 0, len(envs))
-	for _, e := range envs {
-		if e.Project == "" || e.Name == "" {
-			continue
-		}
-		sorted = append(sorted, e)
-	}
-	if len(sorted) == 0 {
+	groups := model.GroupProjects(envs, nil)
+	if len(groups) == 0 {
 		return nil
 	}
-	slices.SortFunc(sorted, model.EnvironmentRef.Compare)
-	sorted = slices.Compact(sorted)
-
-	var projects []drawerProject
-	for _, e := range sorted {
-		if len(projects) == 0 || projects[len(projects)-1].Name != e.Project {
-			projects = append(projects, drawerProject{
-				Name: e.Project,
-				Open: activeProject != "" && e.Project == activeProject,
-			})
+	projects := make([]drawerProject, len(groups))
+	for i, g := range groups {
+		envViews := make([]drawerEnvironment, len(g.Environments))
+		for j, e := range g.Environments {
+			envViews[j] = drawerEnvironment{
+				Name:    e.Name,
+				Href:    environmentHref(g.Name, e.Name),
+				Current: activeProject != "" && activeEnvironment != "" && g.Name == activeProject && e.Name == activeEnvironment,
+			}
 		}
-		last := &projects[len(projects)-1]
-		last.Environments = append(last.Environments, drawerEnvironment{
-			Name:    e.Name,
-			Href:    environmentHref(e.Project, e.Name),
-			Current: activeProject != "" && activeEnvironment != "" && e.Project == activeProject && e.Name == activeEnvironment,
-		})
+		projects[i] = drawerProject{
+			Name:         g.Name,
+			Open:         activeProject != "" && g.Name == activeProject,
+			Environments: envViews,
+		}
 	}
 	return projects
 }
@@ -196,7 +170,7 @@ func buildRunningContainers(matched []model.Running) []runningContainerView {
 			Container: rc.Container,
 			Href:      containerHref(rc.ID),
 			Instance:  rc.Instance,
-			Image:     shortImage(rc.Image),
+			Image:     model.ShortImage(rc.Image),
 			Started:   rc.Started,
 		}
 	}

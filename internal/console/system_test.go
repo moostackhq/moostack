@@ -14,7 +14,7 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-func systemPage(t *testing.T, o orchestrator.Orchestrator) (*http.Response, string) {
+func systemPage(t *testing.T, o orchestrator.Reader) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
 	return send(t, c, http.MethodGet, "/console/system", newSession(t, c), nil)
@@ -24,7 +24,7 @@ func TestSystemViewListsOnlyClusterServiceContainersAndNeverCallsApps(t *testing
 	d := "0661d8f5d565" + strings.Repeat("a", 52)
 	cet := time.FixedZone("CET", 3600)
 	o := &countingReads{
-		Orchestrator: stubOrchestrator{
+		Reader: stubReader{
 			envs: []model.EnvironmentRef{
 				{Project: "shop", Name: "prod"},
 				{Project: "blog", Name: "prod"},
@@ -101,7 +101,7 @@ func TestSystemViewListsOnlyClusterServiceContainersAndNeverCallsApps(t *testing
 
 func TestSystemViewEmptyPartialOwnershipAndEscaping(t *testing.T) {
 	t.Run("no system containers even when app containers run", func(t *testing.T) {
-		o := stubOrchestrator{
+		o := stubReader{
 			envs: []model.EnvironmentRef{{Project: "shop", Name: "prod"}},
 			running: []model.Running{
 				{Project: "shop", Environment: "prod", App: "web", Instance: "web-1", Container: "web", Image: "example.test/web:1", ID: "shop-prod/web-1/web", Started: time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)},
@@ -120,7 +120,7 @@ func TestSystemViewEmptyPartialOwnershipAndEscaping(t *testing.T) {
 	})
 
 	t.Run("partial ownership containers appear on system view and HTML/query values are escaped", func(t *testing.T) {
-		o := stubOrchestrator{
+		o := stubReader{
 			running: []model.Running{
 				{Project: "shop", Environment: "prod", App: "", Instance: "no-app-1", Container: "no-app", Image: "example.test/orphan:1", ID: "sys/orphan+1/c&x=1", Started: time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)},
 				{Project: "", Environment: "prod", App: "web", Instance: "no-proj-1", Container: "no-proj", Image: "example.test/orphan:2", ID: "sys/no-proj-1/no-proj", Started: time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)},
@@ -158,7 +158,7 @@ func TestSystemViewDrawerDegradationAndClusterErrors(t *testing.T) {
 	t.Run("environments failure degrades drawer while still rendering system containers and discarding partial envs", func(t *testing.T) {
 		written := recordOutput(t)
 		o := partialEnvsErr{
-			Orchestrator: stubOrchestrator{
+			Reader: stubReader{
 				running: []model.Running{{Instance: "dns-1", Container: "dns", Image: "example.test/dns:1", ID: "sys/dns-1/dns", Started: time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)}},
 			},
 			partial: []model.EnvironmentRef{{Project: "leaked", Name: "prod"}},
@@ -187,7 +187,7 @@ func TestSystemViewDrawerDegradationAndClusterErrors(t *testing.T) {
 
 	t.Run("running failure returns 502 with populated drawer when environments succeeded", func(t *testing.T) {
 		written := recordOutput(t)
-		o := stubOrchestrator{
+		o := stubReader{
 			envs:       []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
 			runningErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
@@ -217,7 +217,7 @@ func TestSystemViewDrawerDegradationAndClusterErrors(t *testing.T) {
 	})
 
 	t.Run("running failure returns 502 with degraded drawer when environments also failed", func(t *testing.T) {
-		o := stubOrchestrator{
+		o := stubReader{
 			envsErr:    errors.New("dial tcp 10.43.0.1:443: connection refused"),
 			runningErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
@@ -234,9 +234,9 @@ func TestSystemViewDrawerDegradationAndClusterErrors(t *testing.T) {
 func TestSystemViewStopsWaitingOnStalledCluster(t *testing.T) {
 	t.Run("during Environments short-circuits Running", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			counted := &countingReads{Orchestrator: cluster}
+			counted := &countingReads{Reader: cluster}
 			start := time.Now()
-			res, body := systemPage(t, stalledEnvs{Orchestrator: counted})
+			res, body := systemPage(t, stalledEnvs{Reader: counted})
 			if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The cluster can&#39;t be read.") {
 				t.Errorf("status %d:\n%s", res.StatusCode, body)
 			}
@@ -251,7 +251,7 @@ func TestSystemViewStopsWaitingOnStalledCluster(t *testing.T) {
 
 	t.Run("during Running shares single 20s deadline with Environments", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			o := slowEnvs{Orchestrator: stalledRunning{Orchestrator: cluster}, delay: 12 * time.Second}
+			o := slowEnvs{Reader: stalledRunning{Reader: cluster}, delay: 12 * time.Second}
 			start := time.Now()
 			res, body := systemPage(t, o)
 			if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The cluster can&#39;t be read.") {
@@ -267,13 +267,13 @@ func TestSystemViewStopsWaitingOnStalledCluster(t *testing.T) {
 func TestSystemViewDoesNotLogErrorWhenClientCancels(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		build func(started chan struct{}) orchestrator.Orchestrator
+		build func(started chan struct{}) orchestrator.Reader
 	}{
-		{"during Environments", func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledEnvs{Orchestrator: cluster, started: started}
+		{"during Environments", func(started chan struct{}) orchestrator.Reader {
+			return stalledEnvs{Reader: cluster, started: started}
 		}},
-		{"during Running", func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledRunning{Orchestrator: cluster, started: started}
+		{"during Running", func(started chan struct{}) orchestrator.Reader {
+			return stalledRunning{Reader: cluster, started: started}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -284,7 +284,7 @@ func TestSystemViewDoesNotLogErrorWhenClientCancels(t *testing.T) {
 }
 
 func TestWithoutASessionSystemRedirectsAndDoesNotReadCluster(t *testing.T) {
-	counted := &countingReads{Orchestrator: cluster}
+	counted := &countingReads{Reader: cluster}
 	c := console.New(counted)
 	for name, session := range map[string]*http.Cookie{
 		"no cookie":      nil,

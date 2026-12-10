@@ -15,7 +15,7 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 )
 
-func environmentPage(t *testing.T, o orchestrator.Orchestrator, project, environment string) (*http.Response, string) {
+func environmentPage(t *testing.T, o orchestrator.Reader, project, environment string) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
 	return send(t, c, http.MethodGet, "/console/projects/"+project+"/"+environment, newSession(t, c), nil)
@@ -25,7 +25,7 @@ func TestEnvironmentViewShowsBreadcrumbsDrawerAppsHostsAndShortDeduplicatedImage
 	d1 := "9f3a1c02e4b1" + strings.Repeat("a", 52)
 	d2 := "0661d8f5d565" + strings.Repeat("b", 52)
 	d2Dup := "0661d8f5d565" + strings.Repeat("c", 52)
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: "blog", Name: "prod"},
 			{Project: "shop", Name: "preview"},
@@ -129,7 +129,7 @@ func TestEnvironmentViewShowsBreadcrumbsDrawerAppsHostsAndShortDeduplicatedImage
 }
 
 func TestEmptyEnvironmentViewShowsNoAppsInThisEnvironment(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{
 			{Project: "shop", Name: "preview"},
 		},
@@ -207,7 +207,7 @@ func TestUnknownEnvironmentReturns404WithNearestValidParentBreadcrumbs(t *testin
 
 func TestEnvironmentViewClusterReadErrorsAndTimeouts(t *testing.T) {
 	t.Run("environments error returns 502 with degraded drawer", func(t *testing.T) {
-		res, body := environmentPage(t, stubOrchestrator{envsErr: errors.New("dial tcp 10.43.0.1:443: connection refused")}, "acme", "prod")
+		res, body := environmentPage(t, stubReader{envsErr: errors.New("dial tcp 10.43.0.1:443: connection refused")}, "acme", "prod")
 		if res.StatusCode != http.StatusBadGateway {
 			t.Fatalf("status %d, want 502", res.StatusCode)
 		}
@@ -217,7 +217,7 @@ func TestEnvironmentViewClusterReadErrorsAndTimeouts(t *testing.T) {
 	})
 
 	t.Run("apps error returns 502 with populated drawer", func(t *testing.T) {
-		res, body := environmentPage(t, stubOrchestrator{
+		res, body := environmentPage(t, stubReader{
 			envs:    []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
 			appsErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}, "acme", "prod")
@@ -232,7 +232,7 @@ func TestEnvironmentViewClusterReadErrorsAndTimeouts(t *testing.T) {
 	t.Run("times out after 20 seconds", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
-			res, body := environmentPage(t, stalledApps{Orchestrator: cluster}, "acme", "prod")
+			res, body := environmentPage(t, stalledApps{Reader: cluster}, "acme", "prod")
 			if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The cluster can&#39;t be read.") {
 				t.Errorf("status %d, want 502:\n%s", res.StatusCode, body)
 			}
@@ -244,12 +244,12 @@ func TestEnvironmentViewClusterReadErrorsAndTimeouts(t *testing.T) {
 
 	t.Run("client leaving is not logged as cluster error", func(t *testing.T) {
 		started := make(chan struct{})
-		assertClientCancelSilent(t, "/console/projects/acme/prod", stalledApps{Orchestrator: cluster, started: started}, started)
+		assertClientCancelSilent(t, "/console/projects/acme/prod", stalledApps{Reader: cluster, started: started}, started)
 	})
 }
 
 func TestEnvironmentViewAuthAndMethodGuards(t *testing.T) {
-	counted := &countingReads{Orchestrator: cluster}
+	counted := &countingReads{Reader: cluster}
 	c := console.New(counted)
 	for name, session := range map[string]*http.Cookie{
 		"no cookie":      nil,
@@ -276,7 +276,7 @@ func TestEnvironmentViewAuthAndMethodGuards(t *testing.T) {
 }
 
 func TestEnvironmentViewEscapesNamesHostsAndImages(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		envs: []model.EnvironmentRef{{Project: `<i>p</i>`, Name: `<s>e</s>`}},
 		apps: []model.AppState{{
 			Project:     `<i>p</i>`,
@@ -312,7 +312,7 @@ func TestEnvironmentViewEscapesNamesHostsAndImages(t *testing.T) {
 }
 
 func TestEnvironmentViewUnionsAppsOnlyEnvironment(t *testing.T) {
-	o := stubOrchestrator{
+	o := stubReader{
 		apps: []model.AppState{
 			{Project: "shop", Environment: "canary", Name: "web", Ready: 1, Want: 1, Images: []string{"example.test/web:1"}},
 		},

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -86,16 +85,17 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		i := slices.IndexFunc(onCluster, func(seen model.NodeState) bool { return seen.Name == n.Name })
 		if i < 0 {
 			nodeRows = append(nodeRows, statusNodeRow{
-				ready: "not on the cluster",
-				cols:  [6]string{tui.Clean(n.Name), role, "", tui.Clean(n.Architecture), mib(n.MemoryMiB), n.PrivateAddress.String()},
+				missing: true,
+				cols:    [6]string{tui.Clean(n.Name), role, "", tui.Clean(n.Architecture), mib(n.MemoryMiB), n.PrivateAddress.String()},
 			})
 			drift = append(drift, n.Name+" is in the cluster directory but not on the cluster")
 			continue
 		}
 		seen := onCluster[i]
 		nodeRows = append(nodeRows, statusNodeRow{
-			ready: tui.Clean(seen.Ready),
-			cols:  [6]string{tui.Clean(n.Name), role, tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), n.PrivateAddress.String()},
+			readiness: seen.Readiness,
+			cordoned:  seen.Cordoned,
+			cols:      [6]string{tui.Clean(n.Name), role, tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), n.PrivateAddress.String()},
 		})
 		if seen.Version != d.Cluster.K3s {
 			drift = append(drift, fmt.Sprintf("%s runs k3s %s, the cluster directory pins %s", n.Name, seen.Version, d.Cluster.K3s))
@@ -113,14 +113,22 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	for _, seen := range onCluster {
 		if !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Name == seen.Name }) {
 			nodeRows = append(nodeRows, statusNodeRow{
-				ready: tui.Clean(seen.Ready),
-				cols:  [6]string{tui.Clean(seen.Name), "", tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), tui.Clean(seen.Address)},
+				readiness: seen.Readiness,
+				cordoned:  seen.Cordoned,
+				cols:      [6]string{tui.Clean(seen.Name), "", tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), tui.Clean(seen.Address)},
 			})
 			drift = append(drift, seen.Name+" is on the cluster but not in the cluster directory; remove it with mooctl cluster node-remove "+seen.Name)
 		}
 	}
 
-	projects, envCount, appCount := buildProjectTree(envs, apps)
+	projects := model.GroupProjects(envs, apps)
+	envCount, appCount := 0, 0
+	for _, proj := range projects {
+		envCount += len(proj.Environments)
+		for _, e := range proj.Environments {
+			appCount += len(e.Apps)
+		}
+	}
 	counts := strings.Join([]string{
 		plural(len(nodeRows), "node"),
 		plural(len(projects), "project"),
@@ -155,34 +163,33 @@ func (p statusPrinter) header(ref, version, counts string) {
 }
 
 type statusNodeRow struct {
-	ready string
-	cols  [6]string
+	missing   bool
+	readiness model.NodeReadiness
+	cordoned  bool
+	cols      [6]string
 }
 
-func nodeStatus(ready string) (ok bool, note string, warn bool) {
-	ready = strings.TrimSpace(ready)
-	if ready == "" {
+func nodeStatus(r statusNodeRow) (ok bool, note string, warn bool) {
+	if r.missing {
+		return false, "(not on the cluster)", false
+	}
+	switch r.readiness {
+	case model.NodeReady:
+		if r.cordoned {
+			return true, "(cordoned)", true
+		}
+		return true, "", false
+	case model.NodeNotReady:
+		if r.cordoned {
+			return false, "(not ready, cordoned)", false
+		}
+		return false, "(not ready)", false
+	default:
+		if r.cordoned {
+			return false, "(?, cordoned)", false
+		}
 		return false, "(?)", false
 	}
-	if ready == "yes" {
-		return true, "", false
-	}
-	if suffix, ok := strings.CutPrefix(ready, "yes,"); ok {
-		if suffix = strings.TrimSpace(suffix); suffix != "" {
-			return true, "(" + suffix + ")", true
-		}
-		return true, "", false
-	}
-	if ready == "no" {
-		return false, "(not ready)", false
-	}
-	if suffix, ok := strings.CutPrefix(ready, "no,"); ok {
-		if suffix = strings.TrimSpace(suffix); suffix != "" {
-			return false, "(not ready, " + suffix + ")", false
-		}
-		return false, "(not ready)", false
-	}
-	return false, "(" + ready + ")", false
 }
 
 func (p statusPrinter) liveNodes(rows []statusNodeRow) {
@@ -194,7 +201,7 @@ func (p statusPrinter) liveNodes(rows []statusNodeRow) {
 		}
 	}
 	for _, r := range rows {
-		ok, note, warn := nodeStatus(r.ready)
+		ok, note, warn := nodeStatus(r)
 		mark := p.st.Bad()
 		if ok {
 			mark = p.st.OK()
@@ -258,50 +265,7 @@ func padRight(s string, width int) string {
 	return s
 }
 
-type statusProject struct {
-	name string
-	envs []statusEnvironment
-}
-
-type statusEnvironment struct {
-	name string
-	apps []model.AppState
-}
-
-func buildProjectTree(envs []model.EnvironmentRef, apps []model.AppState) (projects []statusProject, envCount, appCount int) {
-	byEnv := map[model.EnvironmentRef][]model.AppState{}
-	for _, e := range envs {
-		if _, ok := byEnv[e]; !ok {
-			byEnv[e] = nil
-		}
-	}
-	for _, a := range apps {
-		ref := model.EnvironmentRef{Project: a.Project, Name: a.Environment}
-		byEnv[ref] = append(byEnv[ref], a)
-	}
-	if len(byEnv) == 0 {
-		return nil, 0, 0
-	}
-	refs := make([]model.EnvironmentRef, 0, len(byEnv))
-	for ref := range byEnv {
-		refs = append(refs, ref)
-	}
-	slices.SortFunc(refs, model.EnvironmentRef.Compare)
-	for _, ref := range refs {
-		envApps := byEnv[ref]
-		slices.SortFunc(envApps, func(a, b model.AppState) int { return cmp.Compare(a.Name, b.Name) })
-		appCount += len(envApps)
-		envCount++
-		if len(projects) == 0 || projects[len(projects)-1].name != ref.Project {
-			projects = append(projects, statusProject{name: ref.Project})
-		}
-		last := &projects[len(projects)-1]
-		last.envs = append(last.envs, statusEnvironment{name: ref.Name, apps: envApps})
-	}
-	return projects, envCount, appCount
-}
-
-func (p statusPrinter) projects(projects []statusProject) {
+func (p statusPrinter) projects(projects []model.ProjectGroup) {
 	if len(projects) == 0 {
 		fmt.Fprintf(p.out, "\n%s\n", p.st.Dim("No projects."))
 		return
@@ -312,26 +276,26 @@ func (p statusPrinter) projects(projects []statusProject) {
 		if pIdx > 0 {
 			fmt.Fprintln(p.out)
 		}
-		fmt.Fprintf(p.out, "  %s\n", p.st.Bold(tui.Clean(proj.name)))
-		for eIdx, e := range proj.envs {
-			lastE := eIdx == len(proj.envs)-1
+		fmt.Fprintf(p.out, "  %s\n", p.st.Bold(tui.Clean(proj.Name)))
+		for eIdx, e := range proj.Environments {
+			lastE := eIdx == len(proj.Environments)-1
 			eBranch, eCont := tr.Tee, tr.Bar
 			if lastE {
 				eBranch, eCont = tr.End, tr.Space
 			}
-			if len(e.apps) == 0 {
-				fmt.Fprintf(p.out, "  %s%s  %s\n", p.st.Dim(eBranch), tui.Clean(e.name), p.st.Dim("(no apps)"))
+			if len(e.Apps) == 0 {
+				fmt.Fprintf(p.out, "  %s%s  %s\n", p.st.Dim(eBranch), tui.Clean(e.Name), p.st.Dim("(no apps)"))
 				continue
 			}
-			fmt.Fprintf(p.out, "  %s%s\n", p.st.Dim(eBranch), tui.Clean(e.name))
+			fmt.Fprintf(p.out, "  %s%s\n", p.st.Dim(eBranch), tui.Clean(e.Name))
 			appW, readyW := 0, 0
-			for _, a := range e.apps {
+			for _, a := range e.Apps {
 				appW = max(appW, utf8.RuneCountInString(tui.Clean(a.Name)))
 				readyW = max(readyW, len(fmt.Sprintf("%d/%d", a.Ready, a.Want)))
 			}
 			prefixPad := strings.Repeat(" ", 2+appW+2+readyW+2)
-			for aIdx, a := range e.apps {
-				lastA := aIdx == len(e.apps)-1
+			for aIdx, a := range e.Apps {
+				lastA := aIdx == len(e.Apps)-1
 				aBranch, aCont := tr.Tee, tr.Bar
 				if lastA {
 					aBranch, aCont = tr.End, tr.Space
@@ -367,29 +331,15 @@ func (p statusPrinter) projects(projects []statusProject) {
 func uniqueShortImages(images []string) []string {
 	var out []string
 	for _, image := range images {
-		if image = shortImage(strings.TrimSpace(tui.Clean(image))); image != "" && !slices.Contains(out, image) {
+		if image = model.ShortImage(strings.TrimSpace(tui.Clean(image))); image != "" && !slices.Contains(out, image) {
 			out = append(out, image)
 		}
 	}
 	return out
 }
 
-const shortDigest = 12
-
-func shortImage(image string) string {
-	name, digest, ok := strings.Cut(image, "@")
-	if !ok {
-		return image
-	}
-	algorithm, hex, ok := strings.Cut(digest, ":")
-	if !ok || len(hex) <= shortDigest {
-		return image
-	}
-	return name + "@" + algorithm + ":" + hex[:shortDigest]
-}
-
 func capacity(n model.NodeState) string {
-	if n.MemoryMiB == 0 {
+	if n.MemoryMiB <= 0 {
 		return ""
 	}
 	return mib(n.MemoryMiB)

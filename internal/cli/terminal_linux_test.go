@@ -148,8 +148,8 @@ func TestStatusOnTerminalUsesUTF8AndANSIAndRespectsNoColorAndDumbTerm(t *testing
 		t.Setenv("NO_COLOR", "")
 		c, home := fakeProd(t)
 		mustRun(t, c, home, "cluster", "node-add", "root@h1")
-		c.nodes["node1"] = fakeClusterNode{ip: "10.0.0.2", arch: "amd64", controlPlane: true, ready: "no"}
-		c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "amd64", ready: "yes"}
+		c.nodes["node1"] = fakeClusterNode{ip: "10.0.0.2", arch: "amd64", controlPlane: true, readiness: new(model.NodeNotReady)}
+		c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "amd64", readiness: new(model.NodeReady)}
 		raw := onTerminal(t, func(tty *os.File, _ func() string) {
 			env := fakeEnvFor(c, home, &bytes.Buffer{})
 			env.Stdout = tty

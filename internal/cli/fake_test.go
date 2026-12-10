@@ -599,12 +599,22 @@ func (o *fakeOrchestrator) Nodes(ctx context.Context) ([]model.NodeState, error)
 	defer o.c.mu.Unlock()
 	var nodes []model.NodeState
 	for name, n := range o.c.nodes {
-		s := model.NodeState{Name: name, Address: n.ip, Architecture: n.arch, Version: K3sVersion, MemoryMiB: 1974, Ready: cmp.Or(n.ready, "yes"), ControlPlane: n.controlPlane}
+		readiness := model.NodeReady
+		if n.readiness != nil {
+			readiness = *n.readiness
+		}
+		s := model.NodeState{
+			Name:         name,
+			Address:      n.ip,
+			Architecture: n.arch,
+			Version:      K3sVersion,
+			MemoryMiB:    1974,
+			ControlPlane: n.controlPlane,
+			Readiness:    readiness,
+			Cordoned:     n.cordoned || o.c.cordoned[name],
+		}
 		if n.noMemory {
 			s.MemoryMiB = 0
-		}
-		if o.c.cordoned[name] {
-			s.Ready += ", cordoned"
 		}
 		nodes = append(nodes, s)
 	}
@@ -627,7 +637,8 @@ func (o *fakeOrchestrator) made(prefix string) []string {
 type fakeClusterNode struct {
 	ip, arch     string
 	controlPlane bool
-	ready        string
+	readiness    *model.NodeReadiness
+	cordoned     bool
 	noMemory     bool
 }
 

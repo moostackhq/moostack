@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -133,14 +134,19 @@ func TestStatusShowsTwelveCharactersOfAnImagesDigestAndEachImageOnce(t *testing.
 		"moostack.local/shop/web@sha256:" + short + strings.Repeat("a", 52),
 		"moostack.local/shop/web@sha256:" + short + strings.Repeat("b", 52),
 		"moostack.local/shop/web@sha256:" + short,
+		"example.test/emoji@sha256:a🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥",
 		"valkey/valkey:8",
 	}, Hosts: []string{strings.Repeat("sub.", 12) + "example.com"}}}
 	out := mustRun(t, c, home, "cluster", "status")
 	want := "     `- + shop  3/3  " + strings.Repeat("sub.", 12) + "example.com\n" +
 		"                     moostack.local/shop/web@sha256:0661d8f5d565\n" +
+		"                     example.test/emoji@sha256:a🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥\n" +
 		"                     valkey/valkey:8\n"
 	if !strings.Contains(out, want) {
 		t.Errorf("no %q in:\n%s", want, out)
+	}
+	if !utf8.ValidString(out) {
+		t.Errorf("status emitted invalid UTF-8:\n%q", out)
 	}
 	if strings.Contains(out, "...") || strings.Contains(out, "…") {
 		t.Errorf("status truncated stdout:\n%s", out)
@@ -213,13 +219,13 @@ func TestStatusShowsANodeAsReadyAsTheClusterSaysAndNoMemoryItDoesntKnow(t *testi
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.3", arch: "amd64", ready: "no", noMemory: true}
+	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.3", arch: "amd64", readiness: new(model.NodeNotReady), noMemory: true}
 	out := mustRun(t, c, home, "cluster", "status")
 	want := "  ! node2  node           " + K3sVersion + "  amd64            10.0.0.3  (not ready)\n"
 	if !strings.Contains(out, want) || strings.Contains(out, "Drift") {
 		t.Errorf("no %q, or drift, in:\n%s", want, out)
 	}
-	c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "arm64", ready: "?", noMemory: true}
+	c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "arm64", readiness: new(model.NodeReadinessUnknown), noMemory: true}
 	out = mustRun(t, c, home, "cluster", "status")
 	want = "  ! stray                 " + K3sVersion + "  arm64            10.0.0.9  (?)\n"
 	if !strings.Contains(out, want) {
@@ -285,7 +291,8 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	c.nodes["a"] = fakeClusterNode{ip: "10.0.0.9", arch: "arm64", ready: "no", noMemory: true}
+	c.nodes["a"] = fakeClusterNode{ip: "10.0.0.9", arch: "arm64", readiness: new(model.NodeNotReady), noMemory: true}
+	c.nodes["b"] = fakeClusterNode{ip: "10.0.0.10", arch: "arm64", readiness: new(model.NodeReadinessUnknown), cordoned: true, noMemory: true}
 	c.cordoned = map[string]bool{"node2": true}
 	ctx := context.Background()
 	nodes, err := c.orch.Nodes(ctx)
@@ -293,9 +300,10 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 		t.Fatal(err)
 	}
 	want := []model.NodeState{
-		{Name: "a", Address: "10.0.0.9", Architecture: "arm64", Version: K3sVersion, Ready: "no"},
-		{Name: "node1", Address: "10.0.0.2", Architecture: "amd64", Version: K3sVersion, MemoryMiB: 1974, ControlPlane: true, Ready: "yes"},
-		{Name: "node2", Address: "10.0.0.3", Architecture: "amd64", Version: K3sVersion, MemoryMiB: 1974, Ready: "yes, cordoned"},
+		{Name: "a", Address: "10.0.0.9", Architecture: "arm64", Version: K3sVersion, Readiness: model.NodeNotReady},
+		{Name: "b", Address: "10.0.0.10", Architecture: "arm64", Version: K3sVersion, Readiness: model.NodeReadinessUnknown, Cordoned: true},
+		{Name: "node1", Address: "10.0.0.2", Architecture: "amd64", Version: K3sVersion, MemoryMiB: 1974, ControlPlane: true, Readiness: model.NodeReady},
+		{Name: "node2", Address: "10.0.0.3", Architecture: "amd64", Version: K3sVersion, MemoryMiB: 1974, Readiness: model.NodeReady, Cordoned: true},
 	}
 	if !slices.Equal(nodes, want) {
 		t.Errorf("Nodes:\n got %+v\nwant %+v", nodes, want)
@@ -341,22 +349,28 @@ func TestStatusAlignsNodeNotesAcrossVaryingIPsAndHandlesEdgeStates(t *testing.T)
 	c.host("root@h10", "10.0.0.10")
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h10")
-	c.nodes["node1"] = fakeClusterNode{ip: "10.0.0.2", arch: "amd64", controlPlane: true, ready: "no, cordoned"}
-	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.10", arch: "amd64", ready: "yes, cordoned"}
-	c.nodes["stray"] = fakeClusterNode{ip: "", arch: "arm64", ready: "?", noMemory: true}
+	c.nodes["node1"] = fakeClusterNode{ip: "10.0.0.2", arch: "amd64", controlPlane: true, readiness: new(model.NodeNotReady), cordoned: true}
+	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.10", arch: "amd64", readiness: new(model.NodeReady), cordoned: true}
+	c.nodes["stray"] = fakeClusterNode{ip: "", arch: "arm64", readiness: new(model.NodeReadinessUnknown), noMemory: true}
+	c.nodes["stray-c"] = fakeClusterNode{ip: "", arch: "arm64", readiness: new(model.NodeReadinessUnknown), cordoned: true, noMemory: true}
 	for _, tc := range []struct {
-		ready string
-		ok    bool
-		note  string
-		warn  bool
+		row  statusNodeRow
+		ok   bool
+		note string
+		warn bool
 	}{
-		{"", false, "(?)", false},
-		{"   ", false, "(?)", false},
-		{"yes, ", true, "", false},
-		{"no, ", false, "(not ready)", false},
+		{statusNodeRow{missing: true}, false, "(not on the cluster)", false},
+		{statusNodeRow{readiness: model.NodeReady}, true, "", false},
+		{statusNodeRow{readiness: model.NodeReady, cordoned: true}, true, "(cordoned)", true},
+		{statusNodeRow{readiness: model.NodeNotReady}, false, "(not ready)", false},
+		{statusNodeRow{readiness: model.NodeNotReady, cordoned: true}, false, "(not ready, cordoned)", false},
+		{statusNodeRow{readiness: model.NodeReadinessUnknown}, false, "(?)", false},
+		{statusNodeRow{readiness: model.NodeReadinessUnknown, cordoned: true}, false, "(?, cordoned)", false},
+		{statusNodeRow{readiness: model.NodeReadiness(99)}, false, "(?)", false},
+		{statusNodeRow{readiness: model.NodeReadiness(99), cordoned: true}, false, "(?, cordoned)", false},
 	} {
-		if ok, note, warn := nodeStatus(tc.ready); ok != tc.ok || note != tc.note || warn != tc.warn {
-			t.Errorf("nodeStatus(%q) = (%t, %q, %t), want (%t, %q, %t)", tc.ready, ok, note, warn, tc.ok, tc.note, tc.warn)
+		if ok, note, warn := nodeStatus(tc.row); ok != tc.ok || note != tc.note || warn != tc.warn {
+			t.Errorf("nodeStatus(%+v) = (%t, %q, %t), want (%t, %q, %t)", tc.row, ok, note, warn, tc.ok, tc.note, tc.warn)
 		}
 	}
 	c.orch.states = []model.AppState{
@@ -365,9 +379,10 @@ func TestStatusAlignsNodeNotesAcrossVaryingIPsAndHandlesEdgeStates(t *testing.T)
 	}
 	out := mustRun(t, c, home, "cluster", "status")
 	for _, want := range []string{
-		"  ! node1  control plane  " + K3sVersion + "  amd64  1974 MiB  10.0.0.2   (not ready, cordoned)\n",
-		"  + node2  node           " + K3sVersion + "  amd64  1974 MiB  10.0.0.10  (cordoned)\n",
-		"  ! stray                 " + K3sVersion + "  arm64                       (?)\n",
+		"  ! node1    control plane  " + K3sVersion + "  amd64  1974 MiB  10.0.0.2   (not ready, cordoned)\n",
+		"  + node2    node           " + K3sVersion + "  amd64  1974 MiB  10.0.0.10  (cordoned)\n",
+		"  ! stray                   " + K3sVersion + "  arm64                       (?)\n",
+		"  ! stray-c                 " + K3sVersion + "  arm64                       (?, cordoned)\n",
 		"     |- + a-small  1/1    a.example.com\n",
 		"     `- + z-big    10/10  z.example.com\n                          ghcr.io/example/z:1\n",
 	} {
@@ -385,6 +400,35 @@ func TestStatusAlignsNodeNotesAcrossVaryingIPsAndHandlesEdgeStates(t *testing.T)
 		if strings.TrimSpace(line) == "" && line != "" {
 			t.Errorf("status emitted whitespace-only line %q:\n%s", line, out)
 		}
+	}
+}
+
+func TestStatusSkipsEmptyRefsAndDeduplicatesEnvironmentsInHeaderCounts(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	c.orch.envs = []model.EnvironmentRef{
+		{Project: "", Name: "ignored"},
+		{Project: "ignored", Name: ""},
+		{Project: "shop", Name: "prod"},
+		{Project: "shop", Name: "prod"},
+		{Project: "shop", Name: "preview"},
+	}
+	c.orch.states = []model.AppState{
+		{Project: "", Environment: "prod", Name: "dropped", Ready: 1, Want: 1},
+		{Project: "shop", Environment: "", Name: "dropped", Ready: 1, Want: 1},
+		{Project: "shop", Environment: "prod", Name: "", Ready: 1, Want: 1},
+		{Project: "shop", Environment: "prod", Name: "web", Ready: 1, Want: 1, Images: []string{"ghcr.io/example/web:1"}},
+	}
+	out := mustRun(t, c, home, "cluster", "status")
+	if !strings.Contains(out, "1 node  1 project  2 environments  1 app") {
+		t.Errorf("header counts did not reflect filtered/deduplicated tree:\n%s", out)
+	}
+	if strings.Contains(out, "ignored") || strings.Contains(out, "dropped") {
+		t.Errorf("empty-ref entries leaked into status output:\n%s", out)
+	}
+	if got := capacity(model.NodeState{MemoryMiB: -1}); got != "" {
+		t.Errorf("capacity(-1) = %q, want empty", got)
 	}
 }
 

@@ -16,7 +16,7 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-func nodesPage(t *testing.T, o orchestrator.Orchestrator) (*http.Response, string) {
+func nodesPage(t *testing.T, o orchestrator.Reader) (*http.Response, string) {
 	t.Helper()
 	c := console.New(o)
 	return send(t, c, http.MethodGet, "/console/nodes", newSession(t, c), nil)
@@ -24,16 +24,16 @@ func nodesPage(t *testing.T, o orchestrator.Orchestrator) (*http.Response, strin
 
 func TestNodesViewShowsNodesTableDrawerAndNeverCallsApps(t *testing.T) {
 	o := &countingReads{
-		Orchestrator: stubOrchestrator{
+		Reader: stubReader{
 			envs: []model.EnvironmentRef{
 				{Project: "shop", Name: "prod"},
 				{Project: "blog", Name: "prod"},
 			},
 			nodes: []model.NodeState{
-				{Name: "node4", ControlPlane: false, Ready: "?", Version: "v1.37.2+k3s1", Architecture: "arm64", MemoryMiB: 4096, Address: "10.0.0.5"},
-				{Name: "node2", ControlPlane: false, Ready: "yes, cordoned", Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.3"},
-				{Name: "node1", ControlPlane: true, Ready: "yes", Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.2"},
-				{Name: "node3", ControlPlane: false, Ready: "no", Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 3948, Address: "10.0.0.4"},
+				{Name: "node4", ControlPlane: false, Readiness: model.NodeReadinessUnknown, Version: "v1.37.2+k3s1", Architecture: "arm64", MemoryMiB: 4096, Address: "10.0.0.5"},
+				{Name: "node2", ControlPlane: false, Readiness: model.NodeReady, Cordoned: true, Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.3"},
+				{Name: "node1", ControlPlane: true, Readiness: model.NodeReady, Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.2"},
+				{Name: "node3", ControlPlane: false, Readiness: model.NodeNotReady, Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 3948, Address: "10.0.0.4"},
 			},
 		},
 	}
@@ -98,7 +98,7 @@ func TestNodesViewShowsNodesTableDrawerAndNeverCallsApps(t *testing.T) {
 
 func TestNodesViewEmptyAndEdgeReadyStatesAndEscaping(t *testing.T) {
 	t.Run("empty nodes shows muted note and omits table", func(t *testing.T) {
-		res, body := nodesPage(t, stubOrchestrator{nodes: []model.NodeState{}})
+		res, body := nodesPage(t, stubReader{nodes: []model.NodeState{}})
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("status %d, want 200:\n%s", res.StatusCode, body)
 		}
@@ -111,18 +111,18 @@ func TestNodesViewEmptyAndEdgeReadyStatesAndEscaping(t *testing.T) {
 	})
 
 	t.Run("empty optional fields, trimming, tie-break sorting, ready edge states, and HTML escaping", func(t *testing.T) {
-		o := stubOrchestrator{
+		o := stubReader{
 			nodes: []model.NodeState{
-				{Name: "a-blank", Ready: "  ", Version: "   ", Architecture: "\t", Address: "  "},
-				{Name: "b-padded", Ready: "  yes  ", Version: " v1.37.2 ", Architecture: " amd64 ", MemoryMiB: 512, Address: " 10.0.0.9 "},
-				{Name: "b-trailing-comma", Ready: "yes,  "},
-				{Name: "c-no-space-comma", Ready: "yes,cordoned"},
-				{Name: "c-prefix-no-comma", Ready: "yesno"},
-				{Name: "c-no-cordoned", Ready: "no, cordoned"},
-				{Name: "d-unknown-cordoned", Ready: "?, cordoned"},
-				{Name: "dup", Ready: "yes", Address: "10.0.0.20"},
-				{Name: "dup", Ready: "yes", Address: "10.0.0.10"},
-				{Name: `<script>n()</script>`, Ready: `no, <b>bad</b>`, Version: `<v>`, Architecture: `<a>`, MemoryMiB: -1, Address: `<ip>`},
+				{Name: "a-blank", Readiness: model.NodeReadinessUnknown, Version: "   ", Architecture: "\t", Address: "  "},
+				{Name: "b-padded", Readiness: model.NodeReady, Version: " v1.37.2 ", Architecture: " amd64 ", MemoryMiB: 512, Address: " 10.0.0.9 "},
+				{Name: "c-ready-cordoned", Readiness: model.NodeReady, Cordoned: true},
+				{Name: "c-no-cordoned", Readiness: model.NodeNotReady, Cordoned: true},
+				{Name: "d-unknown-cordoned", Readiness: model.NodeReadinessUnknown, Cordoned: true},
+				{Name: "e-invalid-readiness", Readiness: model.NodeReadiness(99)},
+				{Name: "e-invalid-cordoned", Readiness: model.NodeReadiness(99), Cordoned: true},
+				{Name: "dup", Readiness: model.NodeReady, Address: "10.0.0.20"},
+				{Name: "dup", Readiness: model.NodeReady, Address: "10.0.0.10"},
+				{Name: `<script>n()</script>`, Readiness: model.NodeNotReady, Version: `<v>`, Architecture: `<a>`, MemoryMiB: -1, Address: `<ip>`},
 			},
 		}
 		res, body := nodesPage(t, o)
@@ -132,13 +132,12 @@ func TestNodesViewEmptyAndEdgeReadyStatesAndEscaping(t *testing.T) {
 		for _, want := range []string{
 			`<td class="font-medium">a-blank</td><td>node</td><td><span class="badge badge-error badge-soft badge-sm whitespace-nowrap">✗ ?</span></td><td><span class="text-base-content/70">—</span></td><td><span class="text-base-content/70">—</span></td><td><span class="text-base-content/70">—</span></td><td><span class="text-base-content/70">—</span></td>`,
 			`<td class="font-medium">b-padded</td><td>node</td><td><span class="badge badge-success badge-soft badge-sm whitespace-nowrap">✓ yes</span></td><td>v1.37.2</td><td>amd64</td><td>512 MiB</td><td>10.0.0.9</td>`,
-			`<td class="font-medium">b-trailing-comma</td><td>node</td><td><span class="badge badge-success badge-soft badge-sm whitespace-nowrap">✓ yes</span></td>`,
-			`<td class="font-medium">c-no-space-comma</td><td>node</td><td><span class="badge badge-warning badge-soft badge-sm whitespace-nowrap">! yes,cordoned</span></td>`,
-			`<td class="font-medium">c-prefix-no-comma</td><td>node</td><td><span class="badge badge-error badge-soft badge-sm whitespace-nowrap">✗ yesno</span></td>`,
+			`<td class="font-medium">c-ready-cordoned</td><td>node</td><td><span class="badge badge-warning badge-soft badge-sm whitespace-nowrap">! yes, cordoned</span></td>`,
 			`<td class="font-medium">c-no-cordoned</td><td>node</td><td><span class="badge badge-error badge-soft badge-sm whitespace-nowrap">✗ no, cordoned</span></td>`,
 			`<td class="font-medium">d-unknown-cordoned</td><td>node</td><td><span class="badge badge-error badge-soft badge-sm whitespace-nowrap">✗ ?, cordoned</span></td>`,
+			`<td class="font-medium">e-invalid-readiness</td><td>node</td><td><span class="badge badge-error badge-soft badge-sm whitespace-nowrap">✗ ?</span></td>`,
+			`<td class="font-medium">e-invalid-cordoned</td><td>node</td><td><span class="badge badge-error badge-soft badge-sm whitespace-nowrap">✗ ?, cordoned</span></td>`,
 			`&lt;script&gt;n()&lt;/script&gt;`,
-			`✗ no, &lt;b&gt;bad&lt;/b&gt;`,
 			`&lt;v&gt;`,
 			`&lt;a&gt;`,
 			`&lt;ip&gt;`,
@@ -152,7 +151,7 @@ func TestNodesViewEmptyAndEdgeReadyStatesAndEscaping(t *testing.T) {
 		if a10 < 0 || a20 < 0 || a10 >= a20 {
 			t.Errorf("same-name nodes not tie-broken by address (10=%d, 20=%d):\n%s", a10, a20, body)
 		}
-		if strings.Contains(body, "<script") || strings.Contains(body, "<b>bad</b>") || strings.Contains(body, "-1 MiB") {
+		if strings.Contains(body, "<script") || strings.Contains(body, "-1 MiB") {
 			t.Errorf("nodes edge page leaked unescaped HTML or negative memory:\n%s", body)
 		}
 	})
@@ -162,8 +161,8 @@ func TestNodesViewDrawerDegradationAndClusterErrors(t *testing.T) {
 	t.Run("environments failure degrades drawer while still rendering nodes and discarding partial envs", func(t *testing.T) {
 		written := recordOutput(t)
 		o := partialEnvsErr{
-			Orchestrator: stubOrchestrator{
-				nodes: []model.NodeState{{Name: "cp-1", ControlPlane: true, Ready: "yes", Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 2048, Address: "10.0.0.2"}},
+			Reader: stubReader{
+				nodes: []model.NodeState{{Name: "cp-1", ControlPlane: true, Readiness: model.NodeReady, Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 2048, Address: "10.0.0.2"}},
 			},
 			partial: []model.EnvironmentRef{{Project: "leaked", Name: "prod"}},
 			err:     errors.New("dial tcp 10.43.0.1:443: connection refused"),
@@ -191,7 +190,7 @@ func TestNodesViewDrawerDegradationAndClusterErrors(t *testing.T) {
 
 	t.Run("nodes failure returns 502 with populated drawer when environments succeeded", func(t *testing.T) {
 		written := recordOutput(t)
-		o := stubOrchestrator{
+		o := stubReader{
 			envs:     []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
 			nodesErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
@@ -221,7 +220,7 @@ func TestNodesViewDrawerDegradationAndClusterErrors(t *testing.T) {
 	})
 
 	t.Run("nodes failure returns 502 with degraded drawer when environments also failed", func(t *testing.T) {
-		o := stubOrchestrator{
+		o := stubReader{
 			envsErr:  errors.New("dial tcp 10.43.0.1:443: connection refused"),
 			nodesErr: errors.New("dial tcp 10.43.0.1:443: connection refused"),
 		}
@@ -236,7 +235,7 @@ func TestNodesViewDrawerDegradationAndClusterErrors(t *testing.T) {
 }
 
 type stalledNodes struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	started chan struct{}
 }
 
@@ -251,9 +250,9 @@ func (s stalledNodes) Nodes(ctx context.Context) ([]model.NodeState, error) {
 func TestNodesViewStopsWaitingOnStalledCluster(t *testing.T) {
 	t.Run("during Environments short-circuits Nodes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			counted := &countingReads{Orchestrator: stubOrchestrator{nodes: []model.NodeState{{Name: "n1", Ready: "yes"}}}}
+			counted := &countingReads{Reader: stubReader{nodes: []model.NodeState{{Name: "n1", Readiness: model.NodeReady}}}}
 			start := time.Now()
-			res, body := nodesPage(t, stalledEnvs{Orchestrator: counted})
+			res, body := nodesPage(t, stalledEnvs{Reader: counted})
 			if res.StatusCode != http.StatusBadGateway || !strings.Contains(body, "The cluster can&#39;t be read.") {
 				t.Errorf("status %d:\n%s", res.StatusCode, body)
 			}
@@ -269,7 +268,7 @@ func TestNodesViewStopsWaitingOnStalledCluster(t *testing.T) {
 	t.Run("during Nodes shares single 20s deadline with Environments", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			o := slowEnvs{
-				Orchestrator: stalledNodes{Orchestrator: cluster},
+				Reader: stalledNodes{Reader: cluster},
 				delay:        12 * time.Second,
 			}
 			start := time.Now()
@@ -285,7 +284,7 @@ func TestNodesViewStopsWaitingOnStalledCluster(t *testing.T) {
 }
 
 type slowEnvs struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	delay time.Duration
 }
 
@@ -300,11 +299,11 @@ func (s slowEnvs) Environments(ctx context.Context) ([]model.EnvironmentRef, err
 
 func TestConcurrentNodesAndSystemViewsWithLogout(t *testing.T) {
 	sharedNodes := []model.NodeState{
-		{Name: "node2", ControlPlane: false, Ready: "yes, cordoned", Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.3"},
-		{Name: "node1", ControlPlane: true, Ready: "yes", Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.2"},
+		{Name: "node2", ControlPlane: false, Readiness: model.NodeReady, Cordoned: true, Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.3"},
+		{Name: "node1", ControlPlane: true, Readiness: model.NodeReady, Version: "v1.37.2+k3s1", Architecture: "amd64", MemoryMiB: 1974, Address: "10.0.0.2"},
 	}
-	o := stubOrchestrator{
-		Orchestrator: cluster,
+	o := stubReader{
+		Reader: cluster,
 		nodes:        sharedNodes,
 	}
 	c := console.New(o)
@@ -332,13 +331,13 @@ func TestConcurrentNodesAndSystemViewsWithLogout(t *testing.T) {
 func TestNodesViewDoesNotLogErrorWhenClientCancels(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		build func(started chan struct{}) orchestrator.Orchestrator
+		build func(started chan struct{}) orchestrator.Reader
 	}{
-		{"during Environments", func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledEnvs{Orchestrator: cluster, started: started}
+		{"during Environments", func(started chan struct{}) orchestrator.Reader {
+			return stalledEnvs{Reader: cluster, started: started}
 		}},
-		{"during Nodes", func(started chan struct{}) orchestrator.Orchestrator {
-			return stalledNodes{Orchestrator: cluster, started: started}
+		{"during Nodes", func(started chan struct{}) orchestrator.Reader {
+			return stalledNodes{Reader: cluster, started: started}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -350,9 +349,9 @@ func TestNodesViewDoesNotLogErrorWhenClientCancels(t *testing.T) {
 
 func TestWithoutASessionNodesRedirectsAndDoesNotReadCluster(t *testing.T) {
 	counted := &countingReads{
-		Orchestrator: stubOrchestrator{
+		Reader: stubReader{
 			envs:  []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
-			nodes: []model.NodeState{{Name: "node1", ControlPlane: true, Ready: "yes"}},
+			nodes: []model.NodeState{{Name: "node1", ControlPlane: true, Readiness: model.NodeReady}},
 		},
 	}
 	c := console.New(counted)

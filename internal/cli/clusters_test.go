@@ -299,24 +299,6 @@ func TestClusterRemoveWaitsForNoOtherOperation(t *testing.T) {
 	}
 }
 
-func TestShortImage(t *testing.T) {
-	t.Parallel()
-	for image, want := range map[string]string{
-		"moostack.local/shop/web@sha256:0661d8f5d56599a9d355618bc035ff3ff6e45800674aa9e8063287a57637e17c": "moostack.local/shop/web@sha256:0661d8f5d565",
-		"moostack.local/shop/web@sha256:0661d8f5d565":                                                     "moostack.local/shop/web@sha256:0661d8f5d565",
-		"moostack.local/shop/web@sha256:0661d8f5d5659":                                                    "moostack.local/shop/web@sha256:0661d8f5d565",
-		"moostack.local/shop/jobs@sha256:1":                                                               "moostack.local/shop/jobs@sha256:1",
-		"valkey/valkey:8":                                                                                 "valkey/valkey:8",
-		"registry.example.com:5000/app:v1.2.3-0123456789abcdef":                                           "registry.example.com:5000/app:v1.2.3-0123456789abcdef",
-		"app@0123456789abcdef0123":                                                                        "app@0123456789abcdef0123",
-		"":                                                                                                "",
-	} {
-		if got := shortImage(image); got != want {
-			t.Errorf("%q is shown as %q, want %q", image, got, want)
-		}
-	}
-}
-
 func TestClusterRemoveRefusesANameThatIsntTheDirectorysCluster(t *testing.T) {
 	t.Parallel()
 	c, home := fakeProd(t)

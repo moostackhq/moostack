@@ -934,8 +934,8 @@ func TestTheFakeHasTheNodeItAddsOnlyOnceItToldThatItIsInTheCluster(t *testing.T)
 		switch p.State {
 		case "in the cluster, not Ready", "Ready":
 			after++
-			if want := map[string]string{"in the cluster, not Ready": "no", "Ready": "yes"}[p.State]; len(nodes) != 1 || nodes[0].Ready != want {
-				t.Errorf("told %+v while Nodes lists %+v, want the node, Ready %q", p, nodes, want)
+			if want := map[string]model.NodeReadiness{"in the cluster, not Ready": model.NodeNotReady, "Ready": model.NodeReady}[p.State]; len(nodes) != 1 || nodes[0].Readiness != want || nodes[0].Cordoned {
+				t.Errorf("told %+v while Nodes lists %+v, want the node with Readiness %v and uncordoned", p, nodes, want)
 			}
 		default:
 			before++
@@ -1020,7 +1020,7 @@ func TestANodeOfTheFakeRemovedWhileItIsStillAddedIsInTheClusterOnceTheAddReturns
 			}
 		}
 	})
-	if nodes, _ := f.Nodes(ctx); err != nil || len(nodes) != 1 || nodes[0].Ready != "yes" {
+	if nodes, _ := f.Nodes(ctx); err != nil || len(nodes) != 1 || nodes[0].Readiness != model.NodeReady || nodes[0].Cordoned {
 		t.Errorf("AddNode of a node removed while it was added: %v, with the nodes %+v; want the node, Ready", err, nodes)
 	}
 }

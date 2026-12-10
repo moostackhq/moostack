@@ -3,11 +3,14 @@ package model_test
 import (
 	"errors"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -460,6 +463,183 @@ func FuzzAppCheck(f *testing.F) {
 		}
 		if strings.ContainsFunc(image, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 			t.Fatalf("App.Check accepted whitespace/control in image %q", image)
+		}
+	})
+}
+
+func TestNodeStateReadinessZeroValueAndStates(t *testing.T) {
+	var zero model.NodeState
+	if zero.Readiness != model.NodeReadinessUnknown || zero.Cordoned {
+		t.Fatalf("zero NodeState = %+v, want NodeReadinessUnknown and Cordoned=false", zero)
+	}
+	if model.NodeReady == model.NodeReadinessUnknown || model.NodeNotReady == model.NodeReadinessUnknown || model.NodeReady == model.NodeNotReady {
+		t.Fatalf("NodeReadiness values collide: unknown=%d ready=%d notReady=%d", model.NodeReadinessUnknown, model.NodeReady, model.NodeNotReady)
+	}
+}
+
+func TestGroupProjectsUnionsFiltersSortsAndDoesNotMutateInputs(t *testing.T) {
+	if got := model.GroupProjects(nil, nil); got != nil {
+		t.Fatalf("GroupProjects(nil, nil) = %+v, want nil", got)
+	}
+	if got := model.GroupProjects(
+		[]model.EnvironmentRef{{Project: "", Name: "prod"}, {Project: "shop", Name: ""}},
+		[]model.AppState{
+			{Project: "", Environment: "prod", Name: "web"},
+			{Project: "shop", Environment: "", Name: "web"},
+			{Project: "shop", Environment: "prod", Name: ""},
+		},
+	); got != nil {
+		t.Fatalf("GroupProjects(only empty refs) = %+v, want nil", got)
+	}
+
+	envs := []model.EnvironmentRef{
+		{Project: "shop", Name: "staging"},
+		{Project: "", Name: "ignored"},
+		{Project: "ignored", Name: ""},
+		{Project: "blog", Name: "prod"},
+		{Project: "shop", Name: "preview"},
+		{Project: "shop", Name: "preview"},
+	}
+	envsOrig := slices.Clone(envs)
+	apps := []model.AppState{
+		{Project: "shop", Environment: "prod", Name: "web", Ready: 2, Want: 2},
+		{Project: "shop", Environment: "prod", Name: "api", Ready: 0, Want: 2},
+		{Project: "shop", Environment: "staging", Name: "worker", Ready: 1, Want: 1},
+		{Project: "alpha", Environment: "dev", Name: "svc", Ready: 1, Want: 1},
+		{Project: "", Environment: "prod", Name: "dropped"},
+		{Project: "shop", Environment: "", Name: "dropped"},
+		{Project: "shop", Environment: "prod", Name: ""},
+	}
+	appsOrig := slices.Clone(apps)
+
+	got := model.GroupProjects(envs, apps)
+	want := []model.ProjectGroup{
+		{
+			Name: "alpha",
+			Environments: []model.EnvironmentGroup{
+				{Name: "dev", Apps: []model.AppState{{Project: "alpha", Environment: "dev", Name: "svc", Ready: 1, Want: 1}}},
+			},
+		},
+		{
+			Name: "blog",
+			Environments: []model.EnvironmentGroup{
+				{Name: "prod", Apps: nil},
+			},
+		},
+		{
+			Name: "shop",
+			Environments: []model.EnvironmentGroup{
+				{Name: "preview", Apps: nil},
+				{Name: "prod", Apps: []model.AppState{
+					{Project: "shop", Environment: "prod", Name: "api", Ready: 0, Want: 2},
+					{Project: "shop", Environment: "prod", Name: "web", Ready: 2, Want: 2},
+				}},
+				{Name: "staging", Apps: []model.AppState{
+					{Project: "shop", Environment: "staging", Name: "worker", Ready: 1, Want: 1},
+				}},
+			},
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("GroupProjects:\n got %#v\nwant %#v", got, want)
+	}
+	if !slices.Equal(envs, envsOrig) {
+		t.Errorf("GroupProjects mutated envs input")
+	}
+	if !reflect.DeepEqual(apps, appsOrig) {
+		t.Errorf("GroupProjects mutated apps input")
+	}
+
+	var dupApps []model.AppState
+	for i := range 20 {
+		name := []string{"web", "api", "db"}[i%3]
+		dupApps = append(dupApps, model.AppState{Project: "shop", Environment: "prod", Name: name, Ready: i, Want: 20})
+	}
+	dupGot := model.GroupProjects(nil, dupApps)
+	if len(dupGot) != 1 || len(dupGot[0].Environments) != 1 || len(dupGot[0].Environments[0].Apps) != len(dupApps) {
+		t.Fatalf("GroupProjects(dupApps) = %#v, want %d apps", dupGot, len(dupApps))
+	}
+	gotApps := dupGot[0].Environments[0].Apps
+	for i := 1; i < len(gotApps); i++ {
+		if gotApps[i-1].Name > gotApps[i].Name {
+			t.Fatalf("GroupProjects apps out of order at %d: %q > %q", i, gotApps[i-1].Name, gotApps[i].Name)
+		}
+		if gotApps[i-1].Name == gotApps[i].Name && gotApps[i-1].Ready >= gotApps[i].Ready {
+			t.Errorf("GroupProjects did not preserve relative order for duplicate app %q: Ready %d before %d", gotApps[i].Name, gotApps[i-1].Ready, gotApps[i].Ready)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 100 {
+				if g := model.GroupProjects(envs, apps); len(g) != 3 {
+					t.Errorf("concurrent GroupProjects len = %d, want 3", len(g))
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestShortImageShortensDigestsByRune(t *testing.T) {
+	for image, want := range map[string]string{
+		"":                                                             "",
+		"valkey/valkey:8":                                              "valkey/valkey:8",
+		"registry.example.com:5000/app:v1.2.3-0123456789abcdef":        "registry.example.com:5000/app:v1.2.3-0123456789abcdef",
+		"app@0123456789abcdef0123":                                     "app@0123456789abcdef0123",
+		"example.test/app@nodigestcolon":                               "example.test/app@nodigestcolon",
+		"example.test/app@sha256:":                                     "example.test/app@sha256:",
+		"example.test/app@:0123456789abcdef":                           "example.test/app@:0123456789ab",
+		"@sha256:0123456789abcdef":                                     "@sha256:0123456789ab",
+		"moostack.local/shop/jobs@sha256:1":                            "moostack.local/shop/jobs@sha256:1",
+		"example.test/app@sha256:0123456789a":                          "example.test/app@sha256:0123456789a",
+		"example.test/app@sha256:0123456789ab":                         "example.test/app@sha256:0123456789ab",
+		"example.test/app@sha256:0123456789abc":                        "example.test/app@sha256:0123456789ab",
+		"example.test/app:v1@sha256:0661d8f5d56599a9d355618bc035ff3ff": "example.test/app:v1@sha256:0661d8f5d565",
+		"example.test/app@sha256:a🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥":                        "example.test/app@sha256:a🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥",
+		"example.test/app@sha256:éééééééééééé":                         "example.test/app@sha256:éééééééééééé",
+		"example.test/app@sha256:ééééééééééééé":                        "example.test/app@sha256:éééééééééééé",
+		"user@example.com/repo:tag@sha256:0123456789abcdef":            "user@example.com/repo:tag@sha256:0",
+	} {
+		got := model.ShortImage(image)
+		if got != want {
+			t.Errorf("ShortImage(%q) = %q, want %q", image, got, want)
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("ShortImage(%q) produced invalid UTF-8: %q", image, got)
+		}
+	}
+	if got := model.ShortImage("example.test/app@sha256:\xff" + strings.Repeat("a", 20)); got != "example.test/app@sha256:\ufffdaaaaaaaaaaa" {
+		t.Errorf("ShortImage(invalid UTF-8) = %q", got)
+	}
+}
+
+func FuzzShortImage(f *testing.F) {
+	for _, s := range []string{
+		"",
+		"valkey/valkey:8",
+		"example.test/app@nodigest",
+		"example.test/app@sha256:",
+		"example.test/app@sha256:0661d8f5d56599a9d355618bc035ff3ff",
+		"example.test/app@sha256:a🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥",
+		"example.test/app@sha256:ééééééééééééé",
+		"example.test/app@sha256:\xff" + strings.Repeat("a", 20),
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, image string) {
+		got := model.ShortImage(image)
+		if utf8.ValidString(image) && !utf8.ValidString(got) {
+			t.Fatalf("ShortImage(%q) produced invalid UTF-8: %q", image, got)
+		}
+		if model.ShortImage(got) != got {
+			t.Fatalf("ShortImage(%q) = %q is not idempotent: %q", image, got, model.ShortImage(got))
+		}
+		if _, digest, ok := strings.Cut(got, "@"); ok {
+			if _, hex, ok := strings.Cut(digest, ":"); ok && utf8.RuneCountInString(hex) > 12 {
+				t.Fatalf("ShortImage(%q) = %q left %d runes in digest", image, got, utf8.RuneCountInString(hex))
+			}
 		}
 	})
 }

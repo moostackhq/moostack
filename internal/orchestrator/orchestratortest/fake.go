@@ -714,13 +714,17 @@ func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 		if n.PrivateAddress.IsValid() {
 			address = n.PrivateAddress.String()
 		}
+		readiness := model.NodeReady
+		if f.adding[name] {
+			readiness = model.NodeNotReady
+		}
 		nodes = append(nodes, model.NodeState{
 			Name:         name,
 			Address:      address,
 			Architecture: n.Architecture,
 			MemoryMiB:    n.MemoryMiB,
 			ControlPlane: n.ControlPlane,
-			Ready:        map[bool]string{false: "yes", true: "no"}[f.adding[name]],
+			Readiness:    readiness,
 		})
 	}
 	return nodes, nil

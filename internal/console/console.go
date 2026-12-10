@@ -21,14 +21,14 @@ var files embed.FS
 var templates = template.Must(template.ParseFS(files, "templates/*.html"))
 
 type Console struct {
-	orchestrator orchestrator.Orchestrator
+	orchestrator orchestrator.Reader
 	tokens       *tokens
 	sessions     *sessions
 	mux          *http.ServeMux
 	sameOrigin   http.Handler
 }
 
-func New(o orchestrator.Orchestrator) *Console {
+func New(o orchestrator.Reader) *Console {
 	c := &Console{orchestrator: o, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
 	c.mux.Handle("GET /console", http.RedirectHandler("/console/", http.StatusPermanentRedirect))
 	c.mux.HandleFunc("GET /console/{$}", c.handleProjects)

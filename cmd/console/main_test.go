@@ -33,9 +33,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// startProcess starts the console command as a process of its own with
-// args, and returns it with what it writes to standard output and
-// standard error.
+// startProcess starts the console command in a subprocess.
 func startProcess(t *testing.T, args ...string) (cmd *exec.Cmd, stdout, stderr *bytes.Buffer) {
 	t.Helper()
 	stdout, stderr = &bytes.Buffer{}, &bytes.Buffer{}
@@ -94,7 +92,7 @@ func freeAddress(t *testing.T) string {
 	return free.Addr().String()
 }
 
-func fakeCluster() (orchestrator.Orchestrator, error) {
+func fakeCluster() (orchestrator.Reader, error) {
 	return &orchestratortest.Fake{}, nil
 }
 
@@ -110,8 +108,7 @@ func socketPath(t *testing.T) string {
 }
 
 // startConsole runs console on a free port and on a token socket in a
-// new directory. It returns the address, the socket's path and a
-// function that stops the console and returns what run returned.
+// new directory. stop stops it and returns what run returned.
 func startConsole(t *testing.T) (addr, socket string, stop func() error) {
 	t.Helper()
 	addr, socket = freeAddress(t), socketPath(t)
@@ -228,7 +225,7 @@ func TestAConsoleWhoseAddressIsTakenLeavesAFileAtTheSocketsPath(t *testing.T) {
 
 func TestConsoleWithoutAClusterSaysSoAndListensOnNothing(t *testing.T) {
 	addr, socket := freeAddress(t), socketPath(t)
-	noCluster := func() (orchestrator.Orchestrator, error) { return nil, errors.New("not in a cluster") }
+	noCluster := func() (orchestrator.Reader, error) { return nil, errors.New("not in a cluster") }
 	err := run(context.Background(), []string{"-listen", addr, "-socket", socket}, io.Discard, noCluster)
 	if err == nil || err.Error() != "not in a cluster" {
 		t.Errorf("console without a cluster: %v", err)

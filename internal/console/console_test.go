@@ -172,7 +172,7 @@ func refused(t *testing.T, what string, res *http.Response, body string, session
 	}
 }
 
-func assertClientCancelSilent(t *testing.T, path string, o orchestrator.Orchestrator, started <-chan struct{}) {
+func assertClientCancelSilent(t *testing.T, path string, o orchestrator.Reader, started <-chan struct{}) {
 	t.Helper()
 	if logged := runClientCancel(t, console.New(o), path, started); logged != "" {
 		t.Errorf("%s: logged error for cancelled client:\n%s", path, logged)
@@ -316,7 +316,7 @@ func TestEveryRouteForbidsFramingAndOtherOrigins(t *testing.T) {
 			}
 		}
 	}
-	failing := console.New(stubOrchestrator{envsErr: errors.New("down"), nodesErr: errors.New("down"), runningErr: errors.New("down")})
+	failing := console.New(stubReader{envsErr: errors.New("down"), nodesErr: errors.New("down"), runningErr: errors.New("down")})
 	failingSession := newSession(t, failing)
 	for _, path := range []string{"/console/", "/console/nodes", "/console/system"} {
 		res, _ := send(t, failing, http.MethodGet, path, failingSession, nil)

@@ -91,14 +91,14 @@ func untilClosed(conn net.Conn) time.Duration {
 }
 
 type gated struct {
-	orchestrator.Orchestrator
+	orchestrator.Reader
 	release chan struct{}
 }
 
 func (g gated) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
 	select {
 	case <-g.release:
-		return g.Orchestrator.Environments(ctx)
+		return g.Reader.Environments(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

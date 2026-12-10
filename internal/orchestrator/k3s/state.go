@@ -232,35 +232,37 @@ func (b *Backend) nodes(ctx context.Context) ([]model.NodeState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing nodes: %w", err)
 	}
-	var nodes []model.NodeState
+	nodes := make([]model.NodeState, 0, len(list.Items))
 	for _, n := range list.Items {
-		s := model.NodeState{
-			Name:         n.Name,
-			Architecture: n.Status.NodeInfo.Architecture,
-			Version:      n.Status.NodeInfo.KubeletVersion,
-			MemoryMiB:    int(n.Status.Capacity.Memory().Value() >> 20),
-			ControlPlane: n.Labels["node-role.kubernetes.io/control-plane"] == "true",
-			Ready:        "?",
-		}
-		for _, addr := range n.Status.Addresses {
-			if addr.Type == corev1.NodeInternalIP {
-				s.Address = addr.Address
-				break
-			}
-		}
-		for _, c := range n.Status.Conditions {
-			if c.Type == corev1.NodeReady {
-				s.Ready = "no"
-				if c.Status == corev1.ConditionTrue {
-					s.Ready = "yes"
-				}
-			}
-		}
-		if n.Spec.Unschedulable {
-			s.Ready += ", cordoned"
-		}
-		nodes = append(nodes, s)
+		nodes = append(nodes, nodeStateOf(n))
 	}
 	slices.SortFunc(nodes, func(x, y model.NodeState) int { return cmp.Compare(x.Name, y.Name) })
 	return nodes, nil
+}
+
+func nodeStateOf(n corev1.Node) model.NodeState {
+	s := model.NodeState{
+		Name:         n.Name,
+		Architecture: n.Status.NodeInfo.Architecture,
+		Version:      n.Status.NodeInfo.KubeletVersion,
+		MemoryMiB:    int(n.Status.Capacity.Memory().Value() >> 20),
+		ControlPlane: n.Labels["node-role.kubernetes.io/control-plane"] == "true",
+		Cordoned:     n.Spec.Unschedulable,
+	}
+	for _, addr := range n.Status.Addresses {
+		if addr.Type == corev1.NodeInternalIP {
+			s.Address = addr.Address
+			break
+		}
+	}
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			s.Readiness = model.NodeNotReady
+			if c.Status == corev1.ConditionTrue {
+				s.Readiness = model.NodeReady
+			}
+			break
+		}
+	}
+	return s
 }

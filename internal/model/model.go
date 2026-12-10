@@ -3,6 +3,8 @@ package model
 import (
 	"cmp"
 	"net/netip"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -135,9 +137,88 @@ type Node struct {
 	GOMEMLIMIT     string
 }
 
+type NodeReadiness int
+
+const (
+	NodeReadinessUnknown NodeReadiness = iota
+	NodeReady
+	NodeNotReady
+)
+
 type NodeState struct {
 	Name, Address, Architecture, Version string
 	MemoryMiB                            int
 	ControlPlane                         bool
-	Ready                                string
+	Readiness                            NodeReadiness
+	Cordoned                             bool
+}
+
+type ProjectGroup struct {
+	Name         string
+	Environments []EnvironmentGroup
+}
+
+type EnvironmentGroup struct {
+	Name string
+	Apps []AppState
+}
+
+func GroupProjects(envs []EnvironmentRef, apps []AppState) []ProjectGroup {
+	byEnv := map[EnvironmentRef][]AppState{}
+	for _, e := range envs {
+		if e.Project == "" || e.Name == "" {
+			continue
+		}
+		if _, ok := byEnv[e]; !ok {
+			byEnv[e] = nil
+		}
+	}
+	for _, a := range apps {
+		if a.Project == "" || a.Environment == "" || a.Name == "" {
+			continue
+		}
+		ref := EnvironmentRef{Project: a.Project, Name: a.Environment}
+		byEnv[ref] = append(byEnv[ref], a)
+	}
+	if len(byEnv) == 0 {
+		return nil
+	}
+	refs := make([]EnvironmentRef, 0, len(byEnv))
+	for ref := range byEnv {
+		refs = append(refs, ref)
+	}
+	slices.SortFunc(refs, EnvironmentRef.Compare)
+
+	var projects []ProjectGroup
+	for _, ref := range refs {
+		envApps := byEnv[ref]
+		slices.SortStableFunc(envApps, func(a, b AppState) int { return cmp.Compare(a.Name, b.Name) })
+		if len(projects) == 0 || projects[len(projects)-1].Name != ref.Project {
+			projects = append(projects, ProjectGroup{Name: ref.Project})
+		}
+		last := &projects[len(projects)-1]
+		last.Environments = append(last.Environments, EnvironmentGroup{
+			Name: ref.Name,
+			Apps: envApps,
+		})
+	}
+	return projects
+}
+
+const shortDigest = 12
+
+func ShortImage(image string) string {
+	name, digest, ok := strings.Cut(image, "@")
+	if !ok {
+		return image
+	}
+	algorithm, hex, ok := strings.Cut(digest, ":")
+	if !ok {
+		return image
+	}
+	runes := []rune(hex)
+	if len(runes) <= shortDigest {
+		return image
+	}
+	return name + "@" + algorithm + ":" + string(runes[:shortDigest])
 }

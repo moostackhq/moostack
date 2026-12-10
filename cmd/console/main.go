@@ -25,14 +25,14 @@ func main() {
 	os.Exit(command(os.Args[1:], os.Stdout, os.Stderr, inCluster))
 }
 
-func inCluster() (orchestrator.Orchestrator, error) {
+func inCluster() (orchestrator.Reader, error) {
 	return k3s.InCluster()
 }
 
 // command runs console with args until it ends, or until SIGTERM or an
 // interrupt stops it; a second one ends the process at once. It prints
 // an error to stderr and returns the exit code.
-func command(args []string, stdout, stderr io.Writer, connect func() (orchestrator.Orchestrator, error)) int {
+func command(args []string, stdout, stderr io.Writer, connect func() (orchestrator.Reader, error)) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	go func() {
@@ -46,16 +46,14 @@ func command(args []string, stdout, stderr io.Writer, connect func() (orchestrat
 	return 0
 }
 
-// run takes connect, which connects to the cluster the console is for,
-// and ctx, which ends when the console is to stop.
-func run(ctx context.Context, args []string, stdout io.Writer, connect func() (orchestrator.Orchestrator, error)) error {
+func run(ctx context.Context, args []string, stdout io.Writer, connect func() (orchestrator.Reader, error)) error {
 	if len(args) > 0 && args[0] == "token" {
 		return token(ctx, args[1:], stdout)
 	}
 	return serve(ctx, args, stdout, connect)
 }
 
-func serve(ctx context.Context, args []string, stdout io.Writer, connect func() (orchestrator.Orchestrator, error)) error {
+func serve(ctx context.Context, args []string, stdout io.Writer, connect func() (orchestrator.Reader, error)) error {
 	flags := flag.NewFlagSet("console", flag.ContinueOnError)
 	listen := flags.String("listen", ":8080", "the address to serve on")
 	socket := flags.String("socket", defaultTokenSocket, "the socket file to issue login tokens on")
