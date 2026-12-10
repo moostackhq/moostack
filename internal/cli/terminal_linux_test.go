@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -232,6 +233,9 @@ func screenOf(written string) string {
 
 func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+	const (
+		deployPlan = "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - api: image nginx, 1 replica, port 80, hosts: api.example.com\n    - web: image nginx, 1 replica, port 80, hosts: web.example.com\n✓ Checking prod\n"
+	)
 	for name, c := range map[string]struct {
 		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
 		lose    bool
@@ -241,15 +245,15 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 		"a deploy the cluster refuses once it told that it applies": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
 			refuse:  true,
-			want:    "Deploying web to prod\n✓ Connecting to prod\n✗ Applying web\n",
+			want:    deployPlan + "✗ Applying web\n",
 		},
 		"a deploy that succeeds": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
-			want:    "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✓ Waiting for certificates\n",
+			want:    deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\n✓ Waiting for certificates\n",
 		},
 		"a host that gets no certificate": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.unissued = "api.example.com" },
-			want:    "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\nWarning: api.example.com has no certificate yet: the challenge is pending\n✓ Waiting for certificates\n",
+			want:    deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\nWarning: api.example.com has no certificate yet: the challenge is pending\n✓ Waiting for certificates\n",
 		},
 		"a deploy the cluster refuses before anything is built": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
@@ -261,37 +265,37 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
 				c.orch.onDeploy = func(context.Context) error { return errors.New("web isn't ready") }
 			},
-			want: "Deploying web to prod\n✓ Connecting to prod\n",
+			want: deployPlan,
 		},
 		"an interrupt before the cluster's first step": {
 			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
 				c.orch.onDeploy = func(context.Context) error { interrupt(errors.New("interrupted")); return nil }
 			},
-			want: "Deploying web to prod\n✓ Connecting to prod\n",
+			want: deployPlan,
 		},
 		"a cluster that doesn't get ready for apps": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.servicesDown = true },
-			want: "Deploying web to prod\n✓ Connecting to prod\n✗ Waiting for the cluster to be ready for apps\n" +
+			want: deployPlan + "✗ Waiting for the cluster to be ready for apps\n" +
 				"    ✗ cert-manager        0 of 1 running\n    ✗ Traefik             installing\n    ✗ certificate issuer  waiting for cert-manager\n",
 		},
 		"an interrupt while the app is waited for": {
 			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
 				c.orch.onItem = func() { interrupt(errors.New("interrupted")) }
 			},
-			want: "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✗ Waiting for web to be ready\n" +
+			want: deployPlan + "✓ Applying web\n✗ Waiting for web to be ready\n" +
 				"    ✗ api  0 of 1 running: starting\n    ✗ web  0 of 1 running: starting\n",
 		},
 		"an interrupt while a certificate is waited for": {
 			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
 				c.orch.onCertificate = func() { interrupt(errors.New("interrupted")) }
 			},
-			want: "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n" +
+			want: deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n" +
 				"    ✗ api.example.com  requested\n    ✗ web.example.com  requested\n",
 		},
 		"a lock lost while a certificate is waited for": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
 			lose:    true,
-			want: "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n" +
+			want: deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n" +
 				"    ✗ api.example.com  requested\n    ✗ web.example.com  requested\n",
 		},
 	} {
@@ -317,7 +321,7 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy"})
+					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "-y"})
 				}()
 				select {
 				case <-done:
@@ -349,6 +353,8 @@ func (refusingOnceItApplies) Deploy(_ context.Context, _ model.App, tell func(or
 
 func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+	const removePlan = "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Volumes deleted: none\n  Registry images removed: none\n"
+	const removeChecked = removePlan + "✓ Checking prod\n"
 	for name, c := range map[string]struct {
 		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
 		app     string
@@ -356,7 +362,7 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 	}{
 		"a removal that succeeds": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
-			want:    "✓ Connecting to prod\n✓ Removing web from prod\n",
+			want:    removeChecked + "✓ Removing web from prod\n",
 		},
 		"an app the cluster doesn't have": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
@@ -371,19 +377,19 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 		},
 		"a registry that can't be reached": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.registry = "" },
-			want:    "✓ Connecting to prod\n✗ Removing web from prod\n",
+			want:    "✗ Connecting to prod\n",
 		},
 		"a removal the cluster fails": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
 				c.orch.Fail("Remove", errors.New("removing web: it is still there"))
 			},
-			want: "✓ Connecting to prod\n✗ Removing web from prod\n",
+			want: removeChecked + "✗ Removing web from prod\n",
 		},
 		"an interrupt while the replicas stop": {
 			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
 				c.orch.onItem = func() { interrupt(errors.New("interrupted")) }
 			},
-			want: "✓ Connecting to prod\n✗ Removing web from prod\n" +
+			want: removeChecked + "✗ Removing web from prod\n" +
 				"    ✗ api  1 replica stopping\n    ✗ web  1 replica stopping\n",
 		},
 		"a control plane that can't be reached": {
@@ -396,11 +402,11 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 		},
 		"a lock another operation holds": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
-			want:    "✗ Connecting to prod\n",
+			want:    removePlan + "✗ Checking prod\n",
 		},
 		"an app gone between the look for it and its removal": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.orch.Fail("Remove", orchestrator.ErrNoApp) },
-			want:    "✓ Connecting to prod\n✗ Removing web from prod\n",
+			want:    removeChecked + "✗ Removing web from prod\n",
 		},
 		"a lock lost while the replicas stop": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
@@ -409,7 +415,7 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 					time.Sleep(100 * time.Millisecond)
 				}
 			},
-			want: "✓ Connecting to prod\n✗ Removing web from prod\n" +
+			want: removeChecked + "✗ Removing web from prod\n" +
 				"    ✗ api  1 replica stopping\n    ✗ web  1 replica stopping\n",
 		},
 	} {
@@ -429,7 +435,7 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
+					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y", "prod"})
 				}()
 				select {
 				case <-done:
@@ -457,13 +463,13 @@ func TestARemovalOnATerminalPrintsItsResultOnceItsLastStepHasEnded(t *testing.T)
 	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 	written := onTerminal(t, func(tty *os.File, so func() string) {
 		env.Stderr, env.Stdout = tty, tty
-		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y", "prod"})
 	})
 	const shown = "\x1b[?25h"
 	if result := strings.Index(written, "Removed web from prod"); result < 0 || result < strings.LastIndex(written, shown) {
 		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
 	}
-	if want := "✓ Connecting to prod\n✓ Removing web from prod\nRemoved web from prod\n"; screenOf(written) != want {
+	if want := "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Volumes deleted: none\n  Registry images removed: none\n✓ Checking prod\n✓ Removing web from prod\nRemoved web from prod\n"; screenOf(written) != want {
 		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
 	}
 }
@@ -489,7 +495,7 @@ func TestASecondInterruptOfARemovalGivesTheCursorBackBeforeMooctlExits(t *testin
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y", "prod"})
 		}()
 		<-waiting
 		for range 2 {
@@ -510,7 +516,7 @@ func TestASecondInterruptOfARemovalGivesTheCursorBackBeforeMooctlExits(t *testin
 	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
 		t.Error("the cursor is hidden as mooctl exits")
 	}
-	if want := "✓ Connecting to prod\n✗ Removing web from prod\n    - api  1 replica stopping\n"; screenOf(shown) != want {
+	if want := "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Volumes deleted: none\n  Registry images removed: none\n✓ Checking prod\n✗ Removing web from prod\n    - api  1 replica stopping\n"; screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
 	}
 }
@@ -541,16 +547,17 @@ esac
 
 func TestABuildOnATerminalLeavesAllOfItsOutputWhenItFailsAndNoneWhenItIsInterrupted(t *testing.T) {
 	const built = "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"
+	const buildPlan = "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - web: build dockerfile ., 1 replica, port 80\n✓ Checking prod\n"
 	for name, c := range map[string]struct {
 		interrupt bool
 		want      string
 	}{
 		"a build that fails": {
-			want: "Deploying web to prod\n✓ Connecting to prod\n#1 a line of the build\n#2 a line of the build\n#3 a line of the build\n#4 a line of the build\n#5 a line of the build\n#6 a line of the build\n#7 a line of the build\n✗ Building web for linux/amd64\n",
+			want: buildPlan + "#1 a line of the build\n#2 a line of the build\n#3 a line of the build\n#4 a line of the build\n#5 a line of the build\n#6 a line of the build\n#7 a line of the build\n✗ Building web for linux/amd64\n",
 		},
 		"a build that is interrupted": {
 			interrupt: true,
-			want:      "Deploying web to prod\n✓ Connecting to prod\n✗ Building web for linux/amd64\n",
+			want:      buildPlan + "✗ Building web for linux/amd64\n",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -576,7 +583,7 @@ func TestABuildOnATerminalLeavesAllOfItsOutputWhenItFailsAndNoneWhenItIsInterrup
 			env.Docker = docker
 			written := onTerminal(t, func(stderr *os.File, so func() string) {
 				env.Stderr = stderr
-				New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy"})
+				New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "-y"})
 			})
 			if got := screenOf(written); got != c.want {
 				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
@@ -640,7 +647,7 @@ func TestADeployOnATerminalPrintsItsResultOnceTheStepOfTheCertificatesHasEnded(t
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy"})
+					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "-y"})
 				}()
 				select {
 				case <-done:
@@ -675,7 +682,7 @@ func TestASecondInterruptGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
 		}()
 		<-waiting
 		for range 2 {
@@ -699,7 +706,7 @@ func TestASecondInterruptGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
 	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
 		t.Error("the cursor is hidden as mooctl exits")
 	}
-	if want := "Deploying web to prod\n✓ Connecting to prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n    - api.example.com  requested\n    - web.example.com  requested\n"; screenOf(shown) != want {
+	if want := "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - api: image nginx, 1 replica, port 80, hosts: api.example.com\n    - web: image nginx, 1 replica, port 80, hosts: web.example.com\n✓ Checking prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n    - api.example.com  requested\n    - web.example.com  requested\n"; screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
 	}
 }
@@ -813,8 +820,26 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 	t.Parallel()
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
 	const (
-		first   = "✓ Connecting to root@h1 for prod\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
-		second  = "✓ Connecting to root@h2 for prod\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
+		firstPlan = "✓ Connecting to root@h1 for prod\n" +
+			"Plan for cluster prod:\n" +
+			"  Action: add node\n" +
+			"  Node: node1 (control plane)\n" +
+			"  SSH target: root@h1\n" +
+			"  Host: amd64, 1974 MiB RAM\n" +
+			"  Private address: 10.0.0.2 (ens10)\n" +
+			"  Public address: 192.0.2.10\n" +
+			"  k3s: v1.37.2+k3s1 (install control plane)\n"
+		secondPlan = "✓ Connecting to root@h2 for prod\n" +
+			"Plan for cluster prod:\n" +
+			"  Action: add node\n" +
+			"  Node: node2 (node)\n" +
+			"  SSH target: root@h2\n" +
+			"  Host: amd64, 1974 MiB RAM\n" +
+			"  Private address: 10.0.0.3 (ens10)\n" +
+			"  Public address: 192.0.2.10\n" +
+			"  k3s: v1.37.2+k3s1 (join node1)\n"
+		first   = firstPlan + "✓ Checking prod\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
+		second  = secondPlan + "✓ Checking prod\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
 		cluster = "✓ Downloading the console\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n"
 	)
 	for name, c := range map[string]struct {
@@ -842,7 +867,7 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 		"a lock another operation holds": {
 			joins:   true,
 			arrange: func(_ *testing.T, c *fakeCluster) { c.locked = true },
-			want:    "✗ Connecting to root@h2 for prod\n",
+			want:    secondPlan + "✗ Checking prod\n",
 		},
 		"a console that can't be downloaded": {
 			arrange: func(_ *testing.T, c *fakeCluster) { c.release += "/nothing" },
@@ -963,7 +988,7 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "node-add", target})
+					New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", target})
 				}()
 				if c.interrupts != "" {
 					for deadline := time.Now().Add(30 * time.Second); !strings.Contains(so(), c.interrupts); {
@@ -1007,13 +1032,22 @@ func TestAddingANodeOnATerminalPrintsItsResultAndItsWarningOnceItsLastStepHasEnd
 	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 	written := onTerminal(t, func(tty *os.File, so func() string) {
 		env.Stderr, env.Stdout = tty, tty
-		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "root@h2"})
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h2"})
 	})
 	const shown = "\x1b[?25h"
 	if result := strings.Index(written, "Added node2 to prod"); result < 0 || result < strings.LastIndex(written, shown) {
 		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
 	}
-	want := "✓ Connecting to root@h2 for prod\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\n✓ Installing k3s\n✓ Waiting for node2 to be Ready\nAdded node2 to prod\n" +
+	want := "✓ Connecting to root@h2 for prod\n" +
+		"Plan for cluster prod:\n" +
+		"  Action: add node\n" +
+		"  Node: node2 (node)\n" +
+		"  SSH target: root@h2\n" +
+		"  Host: arm64, 1974 MiB RAM\n" +
+		"  Private address: 10.0.0.3 (ens10)\n" +
+		"  Public address: 192.0.2.10\n" +
+		"  k3s: v1.37.2+k3s1 (join node1)\n" +
+		"✓ Checking prod\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\n✓ Installing k3s\n✓ Waiting for node2 to be Ready\nAdded node2 to prod\n" +
 		"Warning: node2 is the cluster's first arm64 node; deploy its built apps again to\n run them there.\n"
 	if screenOf(written) != want {
 		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
@@ -1041,7 +1075,7 @@ func TestAddingAControlPlaneToAClusterWithADomainOnATerminalAddsTheConsolesRoute
 			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 			written := onTerminal(t, func(stderr *os.File, so func() string) {
 				env.Stderr = stderr
-				New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "root@h1"})
+				New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h1"})
 			})
 			if got := screenOf(written); !strings.HasSuffix(got, c.want) {
 				t.Errorf("the terminal shows:\n%s\nwant it to end with:\n%s", got, c.want)
@@ -1073,7 +1107,7 @@ func TestASecondInterruptOfANodeAddGivesTheCursorBackBeforeMooctlExits(t *testin
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "root@h1"})
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h1"})
 		}()
 		<-waiting
 		for range 2 {
@@ -1157,9 +1191,53 @@ func ends(t *testing.T, ctx context.Context, env Env, args ...string) {
 func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
 	t.Parallel()
 	const (
-		node         = "Removing node2 from prod\n✓ Connecting to prod\n"
+		nodePlan = "Removing node2 from prod\n✓ Connecting to prod\n" +
+			"Plan for cluster prod:\n" +
+			"  Action: remove node\n" +
+			"  Node: node2 (node)\n" +
+			"  SSH target: root@h2\n" +
+			"  Consequences:\n" +
+			"    - drain node and uninstall k3s from root@h2\n" +
+			"    - remove node2 from cluster and cluster directory\n"
+		node = nodePlan + "✓ Checking prod\n"
+		nodeUnreachable = "Removing node2 from prod\n✓ Connecting to prod\n" +
+			"Plan for cluster prod:\n" +
+			"  Action: remove node\n" +
+			"  Node: node2 (node)\n" +
+			"  SSH target: root@h2\n" +
+			"  Consequences:\n" +
+			"    - root@h2 is unreachable; --unreachable leaves k3s on the host\n" +
+			"    - remove node2 from cluster and cluster directory\n" +
+			"✓ Checking prod\n"
+		withoutCPReachable = "Removing node2 from prod\n✓ Connecting to prod\n" +
+			"Plan for cluster prod:\n" +
+			"  Action: remove node\n" +
+			"  Node: node2 (node)\n" +
+			"  SSH target: root@h2\n" +
+			"  Consequences:\n" +
+			"    - uninstall k3s from root@h2 (control plane unreachable)\n" +
+			"    - remove node2 from cluster directory\n" +
+			"✓ Checking prod\n"
+		withoutCPUnreachable = "Removing node2 from prod\n✓ Connecting to prod\n" +
+			"Plan for cluster prod:\n" +
+			"  Action: remove node\n" +
+			"  Node: node2 (node)\n" +
+			"  SSH target: root@h2\n" +
+			"  Consequences:\n" +
+			"    - root@h2 is unreachable; --unreachable leaves k3s on the host\n" +
+			"    - remove node2 from cluster directory\n" +
+			"✓ Checking prod\n"
 		refused      = "Removing node2 from prod\n✗ Connecting to prod\n"
-		controlPlane = "Removing node1 from prod\n✓ Connecting to prod\n"
+		controlPlane = "Removing node1 from prod\n✓ Connecting to prod\n" +
+			"Plan for cluster prod:\n" +
+			"  Action: remove node\n" +
+			"  Node: node1 (control plane)\n" +
+			"  SSH target: root@h1\n" +
+			"  Consequences:\n" +
+			"    - uninstall k3s and registry from root@h1\n" +
+			"    - remove node1 from cluster directory\n" +
+			"  Warning: node1 is prod's last node; removing it deletes k3s and everything run\nning on the cluster.\n" +
+			"✓ Checking prod\n"
 	)
 	for name, c := range map[string]struct {
 		alone   bool
@@ -1177,8 +1255,8 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 		},
 		"a node that can't be reached, with --unreachable": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h2"].unreachable = true },
-			args:    []string{"--unreachable", "node2"},
-			want: node + "✓ Removing node2 from the cluster\n" +
+			args:    []string{"--unreachable", "-y", "node2"},
+			want: nodeUnreachable + "✓ Removing node2 from the cluster\n" +
 				"Warning: node2 can't be reached; if k3s still runs there, it registers again: ru\nn k3s-agent-uninstall.sh on it.\n",
 		},
 		"a control plane that can't be reached": {
@@ -1187,23 +1265,23 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 		},
 		"without the control plane": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
-			args:    []string{"--unreachable", "node2"},
-			want:    node + "✓ Uninstalling\n",
+			args:    []string{"--unreachable", "-y", "node2"},
+			want:    withoutCPReachable + "✓ Uninstalling\n",
 		},
 		"without the control plane, a node that can't be reached": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
 				c.hosts["root@h1"].unreachable, c.hosts["root@h2"].unreachable = true, true
 			},
-			args: []string{"--unreachable", "node2"},
-			want: node + "Warning: node2 can't be reached; if k3s still runs there, uninstall it there.\n",
+			args: []string{"--unreachable", "-y", "node2"},
+			want: withoutCPUnreachable + "Warning: node2 can't be reached; if k3s still runs there, uninstall it there.\n",
 		},
 		"without the control plane, an uninstall that fails": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
 				c.hosts["root@h1"].unreachable = true
 				c.orch.onUninstall = func(string) error { return errors.New("exit 1") }
 			},
-			args: []string{"--unreachable", "node2"},
-			want: node + "✗ Uninstalling\n",
+			args: []string{"--unreachable", "-y", "node2"},
+			want: withoutCPReachable + "✗ Uninstalling\n",
 		},
 		"without the control plane, the control plane before the node": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
@@ -1212,21 +1290,21 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 		},
 		"a lock another operation holds": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
-			want:    refused,
+			want:    nodePlan + "✗ Checking prod\n",
 		},
 		"an interrupt while it connects to the node, with --unreachable": {
 			connect: "root@h2",
-			args:    []string{"--unreachable", "node2"},
+			args:    []string{"--unreachable", "-y", "node2"},
 			want:    refused,
 		},
 		"an interrupt while it connects to the node, without the control plane": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
 			connect: "root@h2",
-			args:    []string{"--unreachable", "node2"},
+			args:    []string{"--unreachable", "-y", "node2"},
 			want:    refused,
 		},
 		"a node the cluster doesn't have": {
-			args: []string{"absent"},
+			args: []string{"-y", "absent"},
 			want: "Removing absent from prod\n✗ Connecting to prod\n",
 		},
 		"the control plane before the node": {
@@ -1308,7 +1386,7 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 				c.arrange(cluster, interrupt)
 			}
 			if c.args == nil {
-				c.args = []string{"node2"}
+				c.args = []string{"-y", "node2"}
 			}
 			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 			if c.connect != "" {
@@ -1334,13 +1412,21 @@ func TestRemovingANodeOnATerminalPrintsItsWarningAndItsResultOnceItsLastStepHasE
 	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 	written := onTerminal(t, func(tty *os.File, so func() string) {
 		env.Stderr, env.Stdout = tty, tty
-		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "stray"})
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "-y", "stray"})
 	})
 	const shown = "\x1b[?25h"
 	if result := strings.Index(written, "Removed stray from prod"); result < 0 || result < strings.LastIndex(written, shown) {
 		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
 	}
-	want := "Removing stray from prod\n✓ Connecting to prod\n✓ Draining stray\n✓ Removing stray from the cluster\n" +
+	want := "Removing stray from prod\n✓ Connecting to prod\n" +
+		"Plan for cluster prod:\n" +
+		"  Action: remove node\n" +
+		"  Node: stray (node)\n" +
+		"  SSH target: unknown (not in cluster directory)\n" +
+		"  Consequences:\n" +
+		"    - drain node; host is not in cluster directory, k3s may remain on the host\n" +
+		"    - remove stray from cluster\n" +
+		"✓ Checking prod\n✓ Draining stray\n✓ Removing stray from the cluster\n" +
 		"Warning: if k3s still runs on stray's host, it registers again: run k3s-agent-un\ninstall.sh there.\nRemoved stray from prod\n"
 	if screenOf(written) != want {
 		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
@@ -1369,7 +1455,7 @@ func TestASecondInterruptOfANodeRemovalGivesTheCursorBackBeforeMooctlExits(t *te
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "node2"})
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "-y", "node2"})
 		}()
 		<-waiting
 		for range 2 {
@@ -1390,7 +1476,16 @@ func TestASecondInterruptOfANodeRemovalGivesTheCursorBackBeforeMooctlExits(t *te
 	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
 		t.Error("the cursor is hidden as mooctl exits")
 	}
-	if want := "Removing node2 from prod\n✓ Connecting to prod\n✗ Draining node2\n    - web-web  1 replica stopping\n"; screenOf(shown) != want {
+	want := "Removing node2 from prod\n✓ Connecting to prod\n" +
+		"Plan for cluster prod:\n" +
+		"  Action: remove node\n" +
+		"  Node: node2 (node)\n" +
+		"  SSH target: root@h2\n" +
+		"  Consequences:\n" +
+		"    - drain node and uninstall k3s from root@h2\n" +
+		"    - remove node2 from cluster and cluster directory\n" +
+		"✓ Checking prod\n✗ Draining node2\n    - web-web  1 replica stopping\n"
+	if screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
 	}
 }
@@ -1630,12 +1725,35 @@ func shows(so func() string, text string, do func()) {
 func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
 	t.Parallel()
 	const (
-		giving     = "Giving prod the domain c1.example.com\n"
-		routed     = giving + "✓ Looking up console.c1.example.com\n✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n"
+		giving   = "Giving prod the domain c1.example.com\n"
+		givePlan = "Plan for cluster prod:\n" +
+			"  Domain: none -> c1.example.com\n" +
+			"  Console URL: https://console.c1.example.com\n" +
+			"  Resolved IP: 192.0.2.10\n" +
+			"  Default hosts: containers with default_host served under *.c1.example.com\n"
+		samePlan = "Plan for cluster prod:\n" +
+			"  Domain: c1.example.com (unchanged)\n" +
+			"  Console URL: https://console.c1.example.com\n" +
+			"  Default hosts: served under *.c1.example.com\n"
+		movePlan = "Plan for cluster prod:\n" +
+			"  Domain: c1.example.com -> c2.example.com\n" +
+			"  Console URL: https://console.c2.example.com\n" +
+			"  Resolved IP: 192.0.2.10\n" +
+			"  Default hosts: moved from *.c1.example.com to *.c2.example.com\n"
+		removePlan = "Plan for cluster prod:\n" +
+			"  Domain: c1.example.com -> none\n" +
+			"  Console URL: removed (was https://console.c1.example.com)\n" +
+			"  Default hosts: removed (was *.c1.example.com)\n"
+		removeEmptyPlan = "Plan for cluster prod:\n" +
+			"  Domain: none (unchanged)\n" +
+			"  Console URL: removed\n" +
+			"  Default hosts: removed\n"
+		lookedUp   = giving + "✓ Looking up console.c1.example.com\n" + givePlan
+		routed     = lookedUp + "✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n"
 		unanswered = routed + "✗ Waiting for https://console.c1.example.com/console/login to answer  it answe…\n"
-		moving     = "Moving prod from the domain c1.example.com to c2.example.com\n✓ Looking up console.c2.example.com\n✓ Connecting to prod\n" +
+		moving     = "Moving prod from the domain c1.example.com to c2.example.com\n✓ Looking up console.c2.example.com\n" + movePlan + "✓ Connecting to prod\n" +
 			"✓ Adding the console's route at console.c2.example.com\n"
-		removing = "Removing the domain c1.example.com from prod\n✓ Connecting to prod\n"
+		removing = "Removing the domain c1.example.com from prod\n" + removePlan + "✓ Connecting to prod\n"
 	)
 	broken := errors.New("the control plane's disk is full")
 	for name, c := range map[string]struct {
@@ -1661,15 +1779,15 @@ func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayO
 		},
 		"a control plane that can't be reached": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h1"].unreachable = true },
-			want:    giving + "✓ Looking up console.c1.example.com\n✗ Connecting to prod\n",
+			want:    lookedUp + "✗ Connecting to prod\n",
 		},
 		"a lock another operation holds": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
-			want:    giving + "✓ Looking up console.c1.example.com\n✗ Connecting to prod\n",
+			want:    lookedUp + "✗ Connecting to prod\n",
 		},
 		"a route that can't be added, nor removed": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.orch.Fail("ServeConsoleAt", broken) },
-			want: giving + "✓ Looking up console.c1.example.com\n✓ Connecting to prod\n✗ Adding the console's route at console.c1.example.com\n" +
+			want: lookedUp + "✓ Connecting to prod\n✗ Adding the console's route at console.c1.example.com\n" +
 				"✗ Removing the console's route at console.c1.example.com\n",
 		},
 		"an interrupt while the console is waited for": {
@@ -1695,7 +1813,7 @@ func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayO
 		},
 		"the domain that is set": {
 			set:  true,
-			want: giving + "✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n✓ Serving the default hosts under c1.example.com\n",
+			want: giving + samePlan + "✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n✓ Serving the default hosts under c1.example.com\n",
 		},
 		"another domain": {
 			set:  true,
@@ -1736,7 +1854,7 @@ func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayO
 		},
 		"a removal from a cluster without a domain": {
 			args: []string{"--remove", "--yes"},
-			want: "Removing the domain of prod\n✓ Connecting to prod\n✓ Removing the console's route at any name\n✓ Removing the default hosts\n",
+			want: "Removing the domain of prod\n" + removeEmptyPlan + "✓ Connecting to prod\n✓ Removing the console's route at any name\n✓ Removing the default hosts\n",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1753,7 +1871,7 @@ func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayO
 				c.arrange(cluster, interrupt)
 			}
 			if c.args == nil {
-				c.args = []string{"c1.example.com"}
+				c.args = []string{"-y", "c1.example.com"}
 			}
 			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 			written := onTerminal(t, func(stderr *os.File, so func() string) {
@@ -1778,7 +1896,7 @@ func TestAClustersDomainOnATerminalIsPrintedOnceItsLastStepHasEnded(t *testing.T
 	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 	written := onTerminal(t, func(tty *os.File, so func() string) {
 		env.Stderr, env.Stdout = tty, tty
-		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+		New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"})
 	})
 	const shown = "\x1b[?25h"
 	if result := strings.Index(written, "Cluster domain: c1.example.com"); result < 0 || result < strings.LastIndex(written, shown) {
@@ -1822,7 +1940,7 @@ func TestASecondInterruptOfAClustersDomainGivesTheCursorBackBeforeMooctlExits(t 
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"})
 		}()
 		shown = twice(t, waiting, exited, so)
 		close(release)
@@ -1968,7 +2086,7 @@ func TestASecondInterruptWhileAClustersDomainIsMovedBackGivesTheCursorBackBefore
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+			New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"})
 		}()
 		shown = twice(t, waiting, exited, so)
 		close(release)
@@ -1978,7 +2096,13 @@ func TestASecondInterruptWhileAClustersDomainIsMovedBackGivesTheCursorBackBefore
 	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
 		t.Error("the cursor is hidden as mooctl exits")
 	}
-	want := "Giving prod the domain c1.example.com\n✓ Looking up console.c1.example.com\n✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n" +
+	want := "Giving prod the domain c1.example.com\n✓ Looking up console.c1.example.com\n" +
+		"Plan for cluster prod:\n" +
+		"  Domain: none -> c1.example.com\n" +
+		"  Console URL: https://console.c1.example.com\n" +
+		"  Resolved IP: 192.0.2.10\n" +
+		"  Default hosts: containers with default_host served under *.c1.example.com\n" +
+		"✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n" +
 		"✓ Waiting for https://console.c1.example.com/console/login to answer\n✗ Serving the default hosts under c1.example.com\n" +
 		"✓ Removing the console's route at console.c1.example.com\n✗ Removing the default hosts\n"
 	if screenOf(shown) != want {
@@ -2014,8 +2138,27 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 		want    string
 		wantErr string
 	}{
-		"a change":  {[]string{"c3.example.com", "--yes"}, "Moving prod from the domain c1.example.com to c3.example.com\n✓ Looking up console.c3.example.com\n✗ Connecting to prod\n", "prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain c3.example.com again"},
-		"a removal": {[]string{"--remove", "--yes"}, "Removing the domain c1.example.com from prod\n✗ Connecting to prod\n", "prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain --remove --yes again"},
+		"a change": {
+			[]string{"c3.example.com", "--yes"},
+			"Moving prod from the domain c1.example.com to c3.example.com\n✓ Looking up console.c3.example.com\n" +
+				"Plan for cluster prod:\n" +
+				"  Domain: c1.example.com -> c3.example.com\n" +
+				"  Console URL: https://console.c3.example.com\n" +
+				"  Resolved IP: 192.0.2.10\n" +
+				"  Default hosts: moved from *.c1.example.com to *.c3.example.com\n" +
+				"✗ Connecting to prod\n",
+			"prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain c3.example.com again",
+		},
+		"a removal": {
+			[]string{"--remove", "--yes"},
+			"Removing the domain c1.example.com from prod\n" +
+				"Plan for cluster prod:\n" +
+				"  Domain: c1.example.com -> none\n" +
+				"  Console URL: removed (was https://console.c1.example.com)\n" +
+				"  Default hosts: removed (was *.c1.example.com)\n" +
+				"✗ Connecting to prod\n",
+			"prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain --remove again",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := prodDir(t, home)
@@ -2224,4 +2367,270 @@ func TestASecondInterruptOfAnEnvironmentsRemovalGivesTheCursorBackBeforeMooctlEx
 	if want := "remove it: acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✗ Removing acme/main from prod\n"; !strings.HasSuffix(screenOf(shown), want) {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant it to end with:\n%s", screenOf(shown), want)
 	}
+}
+
+func TestPlanConfirmationOnATerminalPrintsOutsideAnyStepAndKeepsCursorVisible(t *testing.T) {
+	t.Parallel()
+	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+
+	t.Run("accepting and declining a deploy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			answer string
+			want   string
+		}{
+			{"yes", "y", "✓ Checking prod\n"},
+			{"no", "n", "Apply? [y/N]: n\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cluster, home := prodWithANode(t)
+				dir := t.TempDir()
+				writeApp(t, dir, "name: web\ncontainers:\n  web:\n    image: nginx:1.27\n    port: 80\n")
+				env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+				env.Dir = dir
+				var atPrompt string
+				written := onTerminal(t, func(tty *os.File, so func() string) {
+					env.Stderr = tty
+					env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+						e := &echoing{tty: tty, line: tc.answer, asked: func() {
+							time.Sleep(100 * time.Millisecond)
+							atPrompt = so()
+						}}
+						return e, e
+					}
+					ends(t, t.Context(), env, "-c", "prod", "deploy")
+				})
+				if strings.LastIndex(atPrompt, shown) < strings.LastIndex(atPrompt, hidden) {
+					t.Errorf("cursor was hidden at the confirmation prompt:\n%s", screenOf(atPrompt))
+				}
+				if promptScreen := screenOf(atPrompt); !strings.Contains(promptScreen, "✓ Connecting to prod\nPlan for cluster prod:\n") || !strings.HasSuffix(promptScreen, "Apply? [y/N]:\n") {
+					t.Errorf("prompt screen:\n%s\nwant completed connecting step, plan, and Apply? [y/N]:", promptScreen)
+				}
+				if got := screenOf(written); !strings.Contains(got, tc.want) {
+					t.Errorf("terminal screen:\n%s\nwant %q", got, tc.want)
+				}
+				cursorBack(t, written)
+			})
+		}
+	})
+
+	t.Run("accepting and declining node-add, node-remove, and deploy --remove", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			setup  func(t *testing.T) (*fakeCluster, string, string)
+			args   []string
+			before string
+			answer string
+			want   string
+		}{
+			{
+				name:   "node-add accept",
+				setup:  func(t *testing.T) (*fakeCluster, string, string) { c, h := fakeProd(t); return c, h, h },
+				args:   []string{"-c", "prod", "cluster", "node-add", "root@h1"},
+				before: "✓ Connecting to root@h1 for prod\nPlan for cluster prod:\n",
+				answer: "y",
+				want:   "✓ Checking prod\n",
+			},
+			{
+				name:   "node-add decline",
+				setup:  func(t *testing.T) (*fakeCluster, string, string) { c, h := fakeProd(t); return c, h, h },
+				args:   []string{"-c", "prod", "cluster", "node-add", "root@h1"},
+				before: "✓ Connecting to root@h1 for prod\nPlan for cluster prod:\n",
+				answer: "n",
+				want:   "Apply? [y/N]: n\n",
+			},
+			{
+				name: "node-remove accept",
+				setup: func(t *testing.T) (*fakeCluster, string, string) {
+					c, h := fakeProd(t)
+					mustRun(t, c, h, "cluster", "node-add", "root@h1")
+					mustRun(t, c, h, "cluster", "node-add", "root@h2")
+					return c, h, h
+				},
+				args:   []string{"-c", "prod", "cluster", "node-remove", "node2"},
+				before: "✓ Connecting to prod\nPlan for cluster prod:\n",
+				answer: "y",
+				want:   "✓ Checking prod\n",
+			},
+			{
+				name: "deploy remove decline",
+				setup: func(t *testing.T) (*fakeCluster, string, string) {
+					c, h := prodWithANode(t)
+					dir := t.TempDir()
+					writeApp(t, dir, "name: web\ncontainers:\n  web:\n    image: nginx:1.27\n    port: 80\n")
+					if _, stderr, err := runPlanCmd(t, t.Context(), c, h, dir, nil, "deploy", "-y"); err != nil {
+						t.Fatalf("deploy: %v\n%s", err, stderr)
+					}
+					return c, h, dir
+				},
+				args:   []string{"-c", "prod", "deploy", "--remove"},
+				before: "✓ Connecting to prod\nPlan for cluster prod:\n",
+				answer: "n",
+				want:   "Apply? [y/N]: n\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cluster, home, dir := tc.setup(t)
+				env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+				env.Dir = dir
+				var atPrompt string
+				written := onTerminal(t, func(tty *os.File, so func() string) {
+					env.Stderr = tty
+					env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+						e := &echoing{tty: tty, line: tc.answer, asked: func() {
+							time.Sleep(100 * time.Millisecond)
+							atPrompt = so()
+						}}
+						return e, e
+					}
+					ends(t, t.Context(), env, tc.args...)
+				})
+				if strings.LastIndex(atPrompt, shown) < strings.LastIndex(atPrompt, hidden) {
+					t.Errorf("cursor was hidden at the confirmation prompt:\n%s", screenOf(atPrompt))
+				}
+				if promptScreen := screenOf(atPrompt); !strings.Contains(promptScreen, tc.before) || !strings.HasSuffix(promptScreen, "Apply? [y/N]:\n") {
+					t.Errorf("prompt screen:\n%s\nwant %q and Apply? [y/N]:", promptScreen, tc.before)
+				}
+				if got := screenOf(written); !strings.Contains(got, tc.want) {
+					t.Errorf("terminal screen:\n%s\nwant %q", got, tc.want)
+				}
+				cursorBack(t, written)
+			})
+		}
+	})
+
+	t.Run("interrupting at the confirmation prompt", func(t *testing.T) {
+		cluster, home := prodWithANode(t)
+		ctx, interrupt := context.WithCancelCause(t.Context())
+		defer interrupt(nil)
+		env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+		var atPrompt string
+		written := onTerminal(t, func(tty *os.File, so func() string) {
+			env.Stderr = tty
+			env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+				b := &blockingTerminal{tty: tty, done: make(chan struct{}), asked: func() {
+					time.Sleep(100 * time.Millisecond)
+					atPrompt = so()
+					interrupt(errors.New("interrupted"))
+				}}
+				return b, b
+			}
+			ends(t, ctx, env, "-c", "prod", "cluster", "domain", "c1.example.com")
+		})
+		if strings.LastIndex(atPrompt, shown) < strings.LastIndex(atPrompt, hidden) {
+			t.Errorf("cursor was hidden at the confirmation prompt:\n%s", screenOf(atPrompt))
+		}
+		if promptScreen := screenOf(atPrompt); !strings.Contains(promptScreen, "✓ Looking up console.c1.example.com\nPlan for cluster prod:\n") || !strings.HasSuffix(promptScreen, "Apply? [y/N]:\n") {
+			t.Errorf("prompt screen:\n%s\nwant completed lookup step, plan, and Apply? [y/N]:", promptScreen)
+		}
+		cursorBack(t, written)
+	})
+
+	t.Run("stdin y never confirms when terminal is absent or answers n", func(t *testing.T) {
+		runSub := func(stdin string, ttyAnswer string) (string, error) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestConfirmPlanReadsTerminalNotStdinHelper$")
+			cmd.Env = append(os.Environ(), "MOOCTL_CONFIRM_SUBPROCESS=1")
+			cmd.Stdin = strings.NewReader(stdin)
+			if ttyAnswer == "" {
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+				out, err := cmd.CombinedOutput()
+				return string(out), err
+			}
+			master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+			if err != nil {
+				t.Skipf("no pseudo-terminal: %v", err)
+			}
+			defer master.Close()
+			if err := unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0); err != nil {
+				t.Fatal(err)
+			}
+			n, err := unix.IoctlGetInt(int(master.Fd()), unix.TIOCGPTN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slave, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer slave.Close()
+			cmd.ExtraFiles = []*os.File{slave}
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 3}
+			var out bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &out, &out
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			slave.Close()
+			go func() {
+				buf := make([]byte, 256)
+				var seen bytes.Buffer
+				for {
+					n, err := master.Read(buf)
+					if n > 0 {
+						seen.Write(buf[:n])
+						if strings.Contains(seen.String(), "Apply? [y/N]: ") {
+							master.Write([]byte(ttyAnswer))
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			err = cmd.Wait()
+			return out.String(), err
+		}
+
+		out, err := runSub("y\n", "")
+		if err == nil || !strings.Contains(out, "pass -y or --yes to apply without asking") {
+			t.Fatalf("with piped stdin y and no /dev/tty: err=%v out=%q", err, out)
+		}
+		out, err = runSub("y\n", "n\n")
+		if err == nil || !strings.Contains(out, "aborted; nothing changed") {
+			t.Fatalf("with piped stdin y and /dev/tty n: err=%v out=%q", err, out)
+		}
+		out, err = runSub("n\n", "y\n")
+		if err != nil || !strings.Contains(out, "Cluster domain: c1.example.com") {
+			t.Fatalf("with piped stdin n and /dev/tty y: err=%v out=%q", err, out)
+		}
+	})
+}
+
+func TestConfirmPlanReadsTerminalNotStdinHelper(t *testing.T) {
+	if os.Getenv("MOOCTL_CONFIRM_SUBPROCESS") != "1" {
+		return
+	}
+	cluster, home := prodWithANode(t)
+	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+	env.Stdout, env.Stderr = os.Stdout, os.Stderr
+	env.Terminal = terminal.Open
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"}); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+type blockingTerminal struct {
+	tty   *os.File
+	asked func()
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (b *blockingTerminal) Write(p []byte) (int, error) { return b.tty.Write(p) }
+
+func (b *blockingTerminal) ReadLine() (string, error) {
+	if b.asked != nil {
+		b.asked()
+	}
+	<-b.done
+	return "", io.EOF
+}
+
+func (b *blockingTerminal) ReadPassword() ([]byte, error) { return nil, io.EOF }
+
+func (b *blockingTerminal) Close() error {
+	b.once.Do(func() { close(b.done) })
+	return nil
 }

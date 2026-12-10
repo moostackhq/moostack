@@ -21,13 +21,21 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 )
 
-func domainOn(t testing.TB, ctx context.Context, c *fakeCluster, home string, args ...string) (stdout, stderr string, err error) {
+func domainRaw(t testing.TB, ctx context.Context, c *fakeCluster, home string, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
 	env := fakeEnvFor(c, home, &out)
 	env.Stderr = &errOut
 	err = New(env).Run(ctx, append([]string{"mooctl", "-c", "prod", "cluster", "domain"}, args...))
 	return out.String(), errOut.String(), err
+}
+
+func domainOn(t testing.TB, ctx context.Context, c *fakeCluster, home string, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	if len(args) > 0 && !slices.Contains(args, "-y") && !slices.Contains(args, "--yes") && !slices.Contains(args, "--help") && !slices.Contains(args, "-h") {
+		args = append([]string{"-y"}, args...)
+	}
+	return domainRaw(t, ctx, c, home, args...)
 }
 
 func prodWithANode(t testing.TB) (*fakeCluster, string) {
@@ -76,7 +84,7 @@ func TestClusterDomainSetsTheDomainOnceTheConsoleAnswersAtItsName(t *testing.T) 
 	if want := "Cluster domain: c1.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\nServing the default hosts under c1.example.com...\n"; stderr != want {
+	if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nPlan for cluster prod:\n  Domain: none -> c1.example.com\n  Console URL: https://console.c1.example.com\n  Resolved IP: 192.0.2.10\n  Default hosts: containers with default_host served under *.c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\nServing the default hosts under c1.example.com...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	d := prodDir(t, home)
@@ -268,7 +276,7 @@ func TestClusterDomainSaysEachReasonItWaitsOnceAndSetsTheDomainWhenTheConsoleAns
 		if err != nil {
 			t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
 		}
-		if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\n  it answered 404\nServing the default hosts under c1.example.com...\n"; stderr != want {
+		if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nPlan for cluster prod:\n  Domain: none -> c1.example.com\n  Console URL: https://console.c1.example.com\n  Resolved IP: 192.0.2.10\n  Default hosts: containers with default_host served under *.c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\n  it answered 404\nServing the default hosts under c1.example.com...\n"; stderr != want {
 			t.Errorf("standard error is %q, want %q", stderr, want)
 		}
 		if took := time.Since(start); took != 6*time.Second {
@@ -289,7 +297,7 @@ func TestClusterDomainInterruptedWhileItWaitsLeavesNoRouteAndSucceedsWhenRunAgai
 	var out bytes.Buffer
 	env := fakeEnvFor(c, home, &out)
 	env.Stderr = &lineHook{on: "  it answered 404", do: func() { cancel(errors.New("interrupted")) }}
-	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"})
 	if err == nil || err.Error() != "interrupted" || out.Len() != 0 {
 		t.Fatalf("mooctl cluster domain interrupted while it waits: %v, printed %q; want the interrupt alone", err, out.String())
 	}
@@ -329,7 +337,7 @@ func TestClusterDomainRecordsNothingWhenTheRouteCantBeAddedAndSaysWhenItCantBeTa
 		c.orch.Fail("ServeConsoleAt", errors.New("the control plane's disk is full"))
 		cancel(errors.New("interrupted"))
 	}}
-	err = New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+	err = New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"})
 	want := "interrupted\nremoving the console's route at console.c1.example.com: the control plane's disk is full; run mooctl -c prod cluster domain c1.example.com again"
 	if err == nil || err.Error() != want {
 		t.Errorf("mooctl cluster domain whose route can't be taken away: %v\nwant %s", err, want)
@@ -348,7 +356,8 @@ func TestClusterDomainOfTheDomainThatIsSetChangesNothingAndSaysSo(t *testing.T) 
 	head, lookups, dials := headOf(t, home), len(c.lookups), len(c.ingressDials)
 	manifest := c.orch.Fake.ConsoleHost()
 	stdout, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com")
-	if err != nil || stdout != "c1.example.com is the cluster domain of prod already\n" || stderr != "Giving prod the domain c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nServing the default hosts under c1.example.com...\n" {
+	wantSame := "Giving prod the domain c1.example.com\nPlan for cluster prod:\n  Domain: c1.example.com (unchanged)\n  Console URL: https://console.c1.example.com\n  Default hosts: served under *.c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nServing the default hosts under c1.example.com...\n"
+	if err != nil || stdout != "c1.example.com is the cluster domain of prod already\n" || stderr != wantSame {
 		t.Errorf("mooctl cluster domain of the domain that is set: %v, printed %q and said %q", err, stdout, stderr)
 	}
 	if headOf(t, home) != head || len(c.lookups) != lookups || len(c.ingressDials) != dials || c.orch.Fake.ConsoleHost() != manifest || c.locked {
@@ -359,10 +368,7 @@ func TestClusterDomainOfTheDomainThatIsSetChangesNothingAndSaysSo(t *testing.T) 
 	}
 }
 
-const (
-	needsYesToChange = "the cluster domain of prod is c1.example.com: changing it moves the console and every default host to c2.example.com; pass --yes to change it"
-	needsYesToRemove = "removing the cluster domain of prod, c1.example.com, takes the console's name and every default host away; pass --yes to remove it"
-)
+const needsConfirmDomain = "mooctl cluster domain asks for confirmation on a terminal, and there is none; pass -y or --yes to apply without asking"
 
 func TestClusterDomainRefusesAnotherDomainThanTheOneThatIsSetWithoutYes(t *testing.T) {
 	t.Parallel()
@@ -371,12 +377,15 @@ func TestClusterDomainRefusesAnotherDomainThanTheOneThatIsSetWithoutYes(t *testi
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
 	}
-	head, calls, lookups := headOf(t, home), len(c.orch.made("")), len(c.lookups)
-	_, _, err := domainOn(t, t.Context(), c, home, "c2.example.com")
-	if err == nil || err.Error() != needsYesToChange {
+	head, calls := headOf(t, home), len(c.orch.made(""))
+	_, stderr, err := domainRaw(t, t.Context(), c, home, "c2.example.com")
+	if err == nil || err.Error() != needsConfirmDomain {
 		t.Errorf("mooctl cluster domain of another domain: %v", err)
 	}
-	if d := prodDir(t, home); d.Cluster.Domain != "c1.example.com" || headOf(t, home) != head || len(c.orch.made("")) != calls || len(c.lookups) != lookups || c.orch.Fake.ConsoleHost() != "console.c1.example.com" {
+	if !strings.Contains(stderr, "c1.example.com -> c2.example.com") {
+		t.Errorf("plan missing domain transition:\n%s", stderr)
+	}
+	if d := prodDir(t, home); d.Cluster.Domain != "c1.example.com" || headOf(t, home) != head || len(c.orch.made("")) != calls || c.orch.Fake.ConsoleHost() != "console.c1.example.com" {
 		t.Errorf("the refused change left the domain %q, the console at %q, the calls %q", d.Cluster.Domain, c.orch.Fake.ConsoleHost(), c.orch.made("")[calls:])
 	}
 }
@@ -486,7 +495,7 @@ func TestWhatClusterDomainPrints(t *testing.T) {
 	c, home := prodWithANode(t)
 	run := func(args ...string) string {
 		t.Helper()
-		stdout, stderr, err := domainOn(t, t.Context(), c, home, args...)
+		stdout, stderr, err := domainRaw(t, t.Context(), c, home, args...)
 		text := "$ mooctl cluster domain " + strings.Join(args, " ") + "\n" + stderr + stdout
 		if err != nil {
 			text += "Error: " + err.Error() + "\n"
@@ -498,7 +507,7 @@ func TestWhatClusterDomainPrints(t *testing.T) {
 	transcript := run() + run("c1.example.com")
 	c.dns["console.c1.example.com"] = record
 	c.dns["console.c2.example.com"] = record
-	transcript += run("c1.example.com") + run() + run("c1.example.com") + run("c2.example.com") + run("c2.example.com", "--yes") +
+	transcript += run("c1.example.com", "-y") + run() + run("c1.example.com", "-y") + run("c2.example.com") + run("c2.example.com", "--yes") +
 		run("--remove") + run("--remove", "--yes") + run() + run("--remove", "--yes") + run("--remove", "c2.example.com")
 	help, _, err := domainOn(t, t.Context(), c, home, "--help")
 	if err != nil {
@@ -542,7 +551,7 @@ func TestAControlPlaneWhoseConsoleCantBeServedAtTheDomainIsNotAdded(t *testing.T
 	}
 	mustRun(t, c, home, "cluster", "node-remove", "node1", "--yes")
 	c.orch.Fail("ServeConsoleAt", errors.New("the control plane's disk is full"))
-	_, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
+	_, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h1")
 	if err == nil || !strings.HasPrefix(err.Error(), "adding the console's route at console.c1.example.com: the control plane's disk is full") {
 		t.Errorf("node-add whose console can't be served at the domain: %v", err)
 	}
@@ -635,7 +644,7 @@ func TestClusterDomainWhoseLockIsLostWhileItWaitsEndsAndTakesTheRouteAway(t *tes
 	env := fakeEnvFor(c, home, &out)
 	env.Stderr = &lineHook{on: "  it answered 404", do: func() { c.lock.Close() }}
 	start := time.Now()
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"})
 	if err == nil || err.Error() != errLockLost.Error() || time.Since(start) > time.Minute {
 		t.Errorf("mooctl cluster domain whose lock is lost: %v after %s, want %v at once", err, time.Since(start).Round(time.Second), errLockLost)
 	}
@@ -669,7 +678,7 @@ func TestClusterDomainInterruptedBeforeItWaitsFailsWithTheInterruptAndLeavesNoth
 		var out bytes.Buffer
 		env := fakeEnvFor(c, home, &out)
 		env.Stderr = &lineHook{on: "Adding the console's route", do: func() { cancel(errors.New("interrupted")) }}
-		err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+		err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"})
 		if err == nil || err.Error() != "adding the console's route at console.c1.example.com: interrupted" {
 			t.Errorf("mooctl cluster domain interrupted as the route is added: %v", err)
 		}
@@ -692,7 +701,7 @@ func TestClusterDomainWhoseClusterFileCantBeWrittenTakesTheRouteAway(t *testing.
 	var out bytes.Buffer
 	env := fakeEnvFor(c, home, &out)
 	env.Stderr = &lineHook{on: "Waiting for", do: func() { os.Chmod(dir, 0o555) }}
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"})
 	os.Chmod(dir, 0o755)
 	if err == nil || !strings.Contains(err.Error(), "permission denied") {
 		t.Errorf("mooctl cluster domain whose cluster file can't be written: %v", err)
@@ -973,26 +982,30 @@ func TestClusterDomainGivesEachContainerThatAsksItsDefaultHostWithoutADeploy(t *
 func TestAChangeAndARemovalWithoutYesAreRefusedWithNothingChanged(t *testing.T) {
 	t.Parallel()
 	c, home := prodWithApps(t)
-	if _, _, err := domainOn(t, t.Context(), c, home, "--remove"); err == nil || err.Error() != "removing the cluster domain of prod takes the console's name and every default host away; pass --yes to remove it" {
+	if _, _, err := domainRaw(t, t.Context(), c, home, "--remove"); err == nil || err.Error() != needsConfirmDomain {
 		t.Errorf("mooctl cluster domain --remove of a cluster without a domain: %v", err)
 	}
 	if _, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com"); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
 	}
-	head, calls, lookups := headOf(t, home), len(c.orch.made("")), len(c.lookups)
+	head, calls := headOf(t, home), len(c.orch.made(""))
+	for _, args := range [][]string{{"c2.example.com"}, {"--remove"}} {
+		stdout, stderr, err := domainRaw(t, t.Context(), c, home, args...)
+		if err == nil || err.Error() != needsConfirmDomain || stdout != "" || !strings.Contains(stderr, "Plan for cluster prod:") {
+			t.Errorf("mooctl cluster domain %s: %v, printed %q and said %q; want %q with plan", strings.Join(args, " "), err, stdout, stderr, needsConfirmDomain)
+		}
+	}
 	for want, args := range map[string][]string{
-		needsYesToChange: {"c2.example.com"},
-		needsYesToRemove: {"--remove"},
 		"mooctl cluster domain --remove takes no domain; see --help": {"--remove", "--yes", "c1.example.com"},
 		"mooctl cluster domain takes 1 argument, not 2; see --help":  {"--yes", "c2.example.com", "c3.example.com"},
 	} {
-		stdout, stderr, err := domainOn(t, t.Context(), c, home, args...)
+		stdout, stderr, err := domainRaw(t, t.Context(), c, home, args...)
 		if err == nil || err.Error() != want || stdout != "" || stderr != "" {
 			t.Errorf("mooctl cluster domain %s: %v, printed %q and said %q; want %q alone", strings.Join(args, " "), err, stdout, stderr, want)
 		}
 	}
-	if headOf(t, home) != head || len(c.orch.made("")) != calls || len(c.lookups) != lookups {
-		t.Errorf("a refused command left the directory at %q, called %q or looked up %q", lastMessage(t, home), c.orch.made("")[calls:], c.lookups[lookups:])
+	if headOf(t, home) != head || len(c.orch.made("")) != calls {
+		t.Errorf("a refused command left the directory at %q, called %q", lastMessage(t, home), c.orch.made("")[calls:])
 	}
 	on(t, c, home, "c1.example.com")
 }
@@ -1012,7 +1025,7 @@ func TestAChangeWithYesMovesTheConsoleAndEveryDefaultHostAtOnce(t *testing.T) {
 	if want := "Cluster domain: c2.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Moving prod from the domain c1.example.com to c2.example.com\nLooking up console.c2.example.com...\nConnecting to prod...\nAdding the console's route at console.c2.example.com...\nWaiting for https://console.c2.example.com/console/login to answer...\nServing the default hosts under c2.example.com...\n"; stderr != want {
+	if want := "Moving prod from the domain c1.example.com to c2.example.com\nLooking up console.c2.example.com...\nPlan for cluster prod:\n  Domain: c1.example.com -> c2.example.com\n  Console URL: https://console.c2.example.com\n  Resolved IP: 192.0.2.10\n  Default hosts: moved from *.c1.example.com to *.c2.example.com\nConnecting to prod...\nAdding the console's route at console.c2.example.com...\nWaiting for https://console.c2.example.com/console/login to answer...\nServing the default hosts under c2.example.com...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	on(t, c, home, "c2.example.com")
@@ -1182,7 +1195,7 @@ func TestARemovalTakesAwayTheConsolesNameAndEveryDefaultHostAndADomainSetAgainBr
 	if want := "Removed the cluster domain c1.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Removing the domain c1.example.com from prod\nConnecting to prod...\nRemoving the console's route at console.c1.example.com...\nRemoving the default hosts...\n"; stderr != want {
+	if want := "Removing the domain c1.example.com from prod\nPlan for cluster prod:\n  Domain: c1.example.com -> none\n  Console URL: removed (was https://console.c1.example.com)\n  Default hosts: removed (was *.c1.example.com)\nConnecting to prod...\nRemoving the console's route at console.c1.example.com...\nRemoving the default hosts...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	on(t, c, home, "")
@@ -1217,7 +1230,8 @@ func TestARemovalOfAClusterWithoutADomainTakesAwayWhatAKilledMooctlLeft(t *testi
 		t.Fatal(err)
 	}
 	stdout, stderr, err := domainOn(t, ctx, c, home, "--remove", "--yes")
-	if err != nil || stdout != "prod has no cluster domain\n" || stderr != "Removing the domain of prod\nConnecting to prod...\nRemoving the console's route at any name...\nRemoving the default hosts...\n" {
+	wantNoDomain := "Removing the domain of prod\nPlan for cluster prod:\n  Domain: none (unchanged)\n  Console URL: removed\n  Default hosts: removed\nConnecting to prod...\nRemoving the console's route at any name...\nRemoving the default hosts...\n"
+	if err != nil || stdout != "prod has no cluster domain\n" || stderr != wantNoDomain {
 		t.Errorf("mooctl cluster domain --remove --yes of a cluster without a domain: %v, printed %q and said %q", err, stdout, stderr)
 	}
 	on(t, c, home, "")
@@ -1237,7 +1251,7 @@ func TestARemovalThatFailsSaysToRunItAgainAndThenFinishes(t *testing.T) {
 			head := headOf(t, home)
 			c.orch.Fail(method, errors.New("the control plane's disk is full"))
 			_, _, err := domainOn(t, t.Context(), c, home, "--remove", "--yes")
-			if err == nil || !strings.HasSuffix(err.Error(), ": the control plane's disk is full; run mooctl -c prod cluster domain --remove --yes again") {
+			if err == nil || !strings.HasSuffix(err.Error(), ": the control plane's disk is full; run mooctl -c prod cluster domain --remove again") {
 				t.Errorf("a removal whose %s fails: %v", method, err)
 			}
 			if d := prodDir(t, home); d.Cluster.Domain != "c1.example.com" || headOf(t, home) != head || c.locked {
@@ -1260,12 +1274,11 @@ func TestADomainWhoseClusterFileCantBeWrittenOnceTheDefaultHostsMovedMovesThemBa
 	for _, was := range []string{"", "c1.example.com"} {
 		t.Run("from the domain "+was, func(t *testing.T) {
 			c, home := prodWithApps(t)
-			args := []string{"mooctl", "-c", "prod", "cluster", "domain", "c2.example.com"}
+			args := []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c2.example.com"}
 			if was != "" {
 				if _, stderr, err := domainOn(t, t.Context(), c, home, was); err != nil {
 					t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
 				}
-				args = append(args, "--yes")
 			}
 			head := headOf(t, home)
 			dir := prodDir(t, home).Path
@@ -1329,7 +1342,7 @@ func TestAChangeOrARemovalOfADomainThatAnotherMachineChangedMeanwhileIsRefused(t
 			_, _, err = domainOn(t, t.Context(), c, home, args...)
 			wantErr := "prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain c3.example.com again"
 			if args[0] == "--remove" {
-				wantErr = "prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain --remove --yes again"
+				wantErr = "prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain --remove again"
 			}
 			if err == nil || err.Error() != wantErr {
 				t.Errorf("mooctl cluster domain %s, confirmed for a domain another machine changed: %v", strings.Join(args, " "), err)
@@ -1432,8 +1445,8 @@ func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
 func TestARemovalWhoseConsolesRouteCantBeRemovedNamesTheHostAndTheCommand(t *testing.T) {
 	t.Parallel()
 	for was, want := range map[string]string{
-		"c1.example.com": "removing the console's route at console.c1.example.com: the control plane's disk is full; run mooctl -c prod cluster domain --remove --yes again",
-		"":               "removing the console's route at any name: the control plane's disk is full; run mooctl -c prod cluster domain --remove --yes again",
+		"c1.example.com": "removing the console's route at console.c1.example.com: the control plane's disk is full; run mooctl -c prod cluster domain --remove again",
+		"":               "removing the console's route at any name: the control plane's disk is full; run mooctl -c prod cluster domain --remove again",
 	} {
 		c, home := prodWithApps(t)
 		if was != "" {
@@ -1467,7 +1480,7 @@ func TestARemovalWhoseClusterFileCantBeWrittenNamesTheCommandAndRunAgainFinishes
 	env.Stderr = &lineHook{on: "Removing the default hosts...", do: func() { os.Chmod(dir, 0o555) }}
 	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "--remove", "--yes"})
 	os.Chmod(dir, 0o755)
-	if err == nil || !strings.Contains(err.Error(), "permission denied") || !strings.HasSuffix(err.Error(), "; run mooctl -c prod cluster domain --remove --yes again") {
+	if err == nil || !strings.Contains(err.Error(), "permission denied") || !strings.HasSuffix(err.Error(), "; run mooctl -c prod cluster domain --remove again") {
 		t.Errorf("a removal whose cluster file can't be written: %v, want the cause and the command to run", err)
 	}
 	if d := prodDir(t, home); d.Cluster.Domain != "c1.example.com" || headOf(t, home) != head || c.locked {
@@ -1503,7 +1516,7 @@ func TestARemovalOfADomainThatAnotherMachineRemovedMeanwhileNamesTheHostItTakesA
 	c.hosts["root@h1"].files[AppliedCommitFile] = git(t, other, "rev-parse", "HEAD") + "\n"
 
 	stdout, stderr, err := domainOn(t, t.Context(), c, home, "--remove", "--yes")
-	if want := "Removing the domain c1.example.com from prod\nConnecting to prod...\nRemoving the console's route at console.c1.example.com...\nRemoving the default hosts...\n"; err != nil || stdout != "prod has no cluster domain\n" || stderr != want {
+	if want := "Removing the domain c1.example.com from prod\nPlan for cluster prod:\n  Domain: c1.example.com -> none\n  Console URL: removed (was https://console.c1.example.com)\n  Default hosts: removed (was *.c1.example.com)\nConnecting to prod...\nRemoving the console's route at console.c1.example.com...\nRemoving the default hosts...\n"; err != nil || stdout != "prod has no cluster domain\n" || stderr != want {
 		t.Errorf("a removal of a domain another machine removed meanwhile: %v, printed %q and said %q\nwant %q", err, stdout, stderr, want)
 	}
 	on(t, c, home, "")
@@ -1521,7 +1534,7 @@ func TestARemovalInterruptedBetweenItsCallsSaysTheCommandAndRunAgainFinishes(t *
 	env := fakeEnvFor(c, home, &out)
 	env.Stderr = &lineHook{on: "Removing the default hosts...", do: func() { cancel(errors.New("interrupted")) }}
 	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "domain", "--remove", "--yes"})
-	if want := "removing the default hosts: interrupted; run mooctl -c prod cluster domain --remove --yes again"; err == nil || err.Error() != want || out.Len() != 0 {
+	if want := "removing the default hosts: interrupted; run mooctl -c prod cluster domain --remove again"; err == nil || err.Error() != want || out.Len() != 0 {
 		t.Errorf("a removal interrupted between its calls: %v, printed %q\nwant %s", err, out.String(), want)
 	}
 	if d := prodDir(t, home); d.Cluster.Domain != "c1.example.com" || headOf(t, home) != head || c.orch.Fake.ConsoleHost() != "" || !slices.Equal(served(t, c), under("c1.example.com")) || c.locked {
@@ -1586,15 +1599,14 @@ func TestSequencesOfDomainCommandsLeaveTheClusterOnOneDomain(t *testing.T) {
 				method = []string{"ServeConsoleAt", "ServeDefaultHostsUnder"}[rng.IntN(2)]
 				c.orch.Fail(method, errors.New("the control plane's disk is full"))
 			}
-			_, _, err := domainOn(t, t.Context(), c, home, args...)
+			_, _, err := domainRaw(t, t.Context(), c, home, args...)
 			if method != "" {
 				c.orch.Fail(method, nil)
 			}
-			needsYes := to == "" || file != "" && file != to
 			switch {
-			case needsYes && !yes:
-				if err == nil || !strings.Contains(err.Error(), "pass --yes") {
-					t.Fatalf("seed %d, step %d: %v on a cluster under %q: %v, want a refusal for --yes", seed, step, args, file, err)
+			case !yes:
+				if err == nil || err.Error() != needsConfirmDomain {
+					t.Fatalf("seed %d, step %d: %v on a cluster under %q: %v, want a refusal for -y/--yes", seed, step, args, file, err)
 				}
 				refused++
 			case err == nil:
@@ -1611,7 +1623,7 @@ func TestSequencesOfDomainCommandsLeaveTheClusterOnOneDomain(t *testing.T) {
 					if _, stderr, err := domainOn(t, t.Context(), c, home, strings.Fields(command)...); err != nil {
 						t.Fatalf("seed %d, step %d: mooctl cluster domain %s, which the failed %v named: %v\n%s", seed, step, command, args, err, stderr)
 					}
-					if command != "--remove --yes" {
+					if command != "--remove" {
 						file = strings.Fields(command)[0]
 					} else {
 						file = ""

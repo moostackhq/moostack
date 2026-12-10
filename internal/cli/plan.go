@@ -1,0 +1,377 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"path/filepath"
+	"strings"
+
+	"github.com/urfave/cli/v3"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/deployfile"
+	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/terminal"
+	"github.com/moostackhq/moostack/internal/tui"
+)
+
+var errAborted = errors.New("aborted; nothing changed")
+
+func yesFlag() *cli.BoolFlag {
+	return &cli.BoolFlag{
+		Name:    "yes",
+		Aliases: []string{"y"},
+		Usage:   "apply the plan without asking for confirmation",
+	}
+}
+
+func cleanPlan(plan string) string {
+	lines := strings.Split(strings.TrimSuffix(plan, "\n"), "\n")
+	for i, line := range lines {
+		lines[i] = tui.Clean(line)
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func confirmPlan(ctx context.Context, env Env, cmd *cli.Command, plan string) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	fmt.Fprint(env.Stderr, cleanPlan(plan))
+	if cmd.Bool("yes") {
+		return nil
+	}
+	t, closeTerminal := openTerminal(env)
+	defer closeTerminal()
+	if t == nil {
+		return fmt.Errorf("%s asks for confirmation on a terminal, and there is none; pass -y or --yes to apply without asking", cmd.FullName())
+	}
+	fmt.Fprint(t, "Apply? [y/N]: ")
+	line, err := readConfirmLine(ctx, t)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return nil
+	default:
+		return errAborted
+	}
+}
+
+func readTerminalLine(ctx context.Context, t terminal.Terminal) (string, error) {
+	type answer struct {
+		line string
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		line, err := t.ReadLine()
+		answered <- answer{line, err}
+	}()
+	select {
+	case a := <-answered:
+		if ctx.Err() != nil {
+			fmt.Fprintln(t)
+			return "", context.Cause(ctx)
+		}
+		return a.line, a.err
+	case <-ctx.Done():
+		fmt.Fprintln(t)
+		return "", context.Cause(ctx)
+	}
+}
+
+func readConfirmLine(ctx context.Context, t terminal.Terminal) (string, error) {
+	line, err := readTerminalLine(ctx, t)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", context.Cause(ctx)
+		}
+		if errors.Is(err, io.EOF) {
+			fmt.Fprintln(t)
+			return "", errAborted
+		}
+		return "", fmt.Errorf("reading confirmation: %w", err)
+	}
+	return line, nil
+}
+
+func matchesAnyNode(resolved []netip.Addr, nodes []clusterdir.Node) bool {
+	for _, addr := range resolved {
+		if !addr.IsValid() {
+			continue
+		}
+		a := addr.Unmap()
+		for _, n := range nodes {
+			if n.PrivateAddress.IsValid() && a == n.PrivateAddress.Unmap() {
+				return true
+			}
+			if n.PublicAddress.IsValid() && a == n.PublicAddress.Unmap() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func formatDomainPlan(ref, was, domain string, resolved []netip.Addr, nodes []clusterdir.Node) string {
+	var b strings.Builder
+	ref, was, domain = tui.Clean(ref), tui.Clean(was), tui.Clean(domain)
+	fmt.Fprintf(&b, "Plan for cluster %s:\n", ref)
+	switch {
+	case domain == "" && was == "":
+		b.WriteString("  Domain: none (unchanged)\n")
+		b.WriteString("  Console URL: removed\n")
+		b.WriteString("  Default hosts: removed\n")
+	case domain == "":
+		fmt.Fprintf(&b, "  Domain: %s -> none\n", was)
+		fmt.Fprintf(&b, "  Console URL: removed (was https://%s)\n", tui.Clean(clusterdir.ConsoleHost(was)))
+		fmt.Fprintf(&b, "  Default hosts: removed (was *.%s)\n", was)
+	case was == "":
+		fmt.Fprintf(&b, "  Domain: none -> %s\n", domain)
+		fmt.Fprintf(&b, "  Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+		writeResolvedIPs(&b, resolved, nodes)
+		fmt.Fprintf(&b, "  Default hosts: containers with default_host served under *.%s\n", domain)
+	case domain == was:
+		fmt.Fprintf(&b, "  Domain: %s (unchanged)\n", domain)
+		fmt.Fprintf(&b, "  Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+		writeResolvedIPs(&b, resolved, nodes)
+		fmt.Fprintf(&b, "  Default hosts: served under *.%s\n", domain)
+	default:
+		fmt.Fprintf(&b, "  Domain: %s -> %s\n", was, domain)
+		fmt.Fprintf(&b, "  Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+		writeResolvedIPs(&b, resolved, nodes)
+		fmt.Fprintf(&b, "  Default hosts: moved from *.%s to *.%s\n", was, domain)
+	}
+	return b.String()
+}
+
+func writeResolvedIPs(b *strings.Builder, resolved []netip.Addr, nodes []clusterdir.Node) {
+	if len(resolved) == 0 {
+		return
+	}
+	ips := make([]string, len(resolved))
+	for i, a := range resolved {
+		ips[i] = a.Unmap().String()
+	}
+	label := "Resolved IP"
+	if len(ips) > 1 {
+		label = "Resolved IPs"
+	}
+	fmt.Fprintf(b, "  %s: %s\n", label, strings.Join(ips, ", "))
+	if !matchesAnyNode(resolved, nodes) {
+		b.WriteString("  Warning: resolved IPs do not match any node's public or private address\n")
+	}
+}
+
+func formatNodeAddPlan(ref string, node clusterdir.Node, cpName, version string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(ref))
+	b.WriteString("  Action: add node\n")
+	fmt.Fprintf(&b, "  Node: %s (%s)\n", tui.Clean(node.Name), roleName(node.ControlPlane))
+	fmt.Fprintf(&b, "  SSH target: %s\n", tui.Clean(node.Target))
+	fmt.Fprintf(&b, "  Host: %s, %d MiB RAM\n", tui.Clean(node.Architecture), node.MemoryMiB)
+	if node.Interface != "" {
+		fmt.Fprintf(&b, "  Private address: %s (%s)\n", node.PrivateAddress, tui.Clean(node.Interface))
+	} else {
+		fmt.Fprintf(&b, "  Private address: %s\n", node.PrivateAddress)
+	}
+	if node.PublicAddress.IsValid() {
+		fmt.Fprintf(&b, "  Public address: %s\n", node.PublicAddress)
+	} else {
+		b.WriteString("  Public address: none\n")
+	}
+	if node.ControlPlane {
+		fmt.Fprintf(&b, "  k3s: %s (install control plane)\n", tui.Clean(version))
+	} else {
+		fmt.Fprintf(&b, "  k3s: %s (join %s)\n", tui.Clean(version), tui.Clean(cpName))
+	}
+	return b.String()
+}
+
+type nodeRemovePlan struct {
+	ref           string
+	name          string
+	controlPlane  bool
+	target        string
+	hostKey       ssh.PublicKey
+	inDir         bool
+	onCluster     bool
+	lastNode      bool
+	withoutCP     bool
+	hostReachable bool
+	loseVolumes   bool
+}
+
+func formatNodeRemovePlan(p nodeRemovePlan) string {
+	var b strings.Builder
+	ref, name, target := tui.Clean(p.ref), tui.Clean(p.name), tui.Clean(p.target)
+	fmt.Fprintf(&b, "Plan for cluster %s:\n", ref)
+	b.WriteString("  Action: remove node\n")
+	fmt.Fprintf(&b, "  Node: %s (%s)\n", name, roleName(p.controlPlane))
+	if target != "" {
+		fmt.Fprintf(&b, "  SSH target: %s\n", target)
+	} else {
+		b.WriteString("  SSH target: unknown (not in cluster directory)\n")
+	}
+	b.WriteString("  Consequences:\n")
+	switch {
+	case p.withoutCP:
+		if p.hostReachable && p.controlPlane {
+			fmt.Fprintf(&b, "    - uninstall k3s and registry from %s\n", target)
+		} else if p.hostReachable {
+			fmt.Fprintf(&b, "    - uninstall k3s from %s (control plane unreachable)\n", target)
+		} else {
+			fmt.Fprintf(&b, "    - %s is unreachable; --unreachable leaves k3s on the host\n", target)
+		}
+		fmt.Fprintf(&b, "    - remove %s from cluster directory\n", name)
+	case p.inDir && p.controlPlane:
+		fmt.Fprintf(&b, "    - uninstall k3s and registry from %s\n", target)
+		fmt.Fprintf(&b, "    - remove %s from cluster directory\n", name)
+	case p.inDir && !p.onCluster:
+		if p.hostReachable {
+			fmt.Fprintf(&b, "    - uninstall k3s from %s\n", target)
+		} else {
+			fmt.Fprintf(&b, "    - %s is unreachable; --unreachable leaves k3s on the host\n", target)
+		}
+		fmt.Fprintf(&b, "    - remove %s from cluster directory\n", name)
+	default:
+		if p.hostReachable {
+			fmt.Fprintf(&b, "    - drain node and uninstall k3s from %s\n", target)
+		} else if p.inDir {
+			fmt.Fprintf(&b, "    - %s is unreachable; --unreachable leaves k3s on the host\n", target)
+		} else {
+			b.WriteString("    - drain node; host is not in cluster directory, k3s may remain on the host\n")
+		}
+		if p.loseVolumes {
+			fmt.Fprintf(&b, "    - delete volumes held on %s (--lose-volumes)\n", name)
+		}
+		if p.inDir {
+			fmt.Fprintf(&b, "    - remove %s from cluster and cluster directory\n", name)
+		} else {
+			fmt.Fprintf(&b, "    - remove %s from cluster\n", name)
+		}
+	}
+	if p.lastNode {
+		fmt.Fprintf(&b, "  Warning: %s is %s's last node; removing it deletes k3s and everything running on the cluster.\n", name, ref)
+	}
+	return b.String()
+}
+
+func buildSourceLabel(baseDir string, b deployfile.Build) string {
+	kind, path := "dockerfile", b.Dockerfile
+	if b.Railpack != "" {
+		kind, path = "railpack", b.Railpack
+	}
+	if baseDir != "" {
+		if rel, err := filepath.Rel(baseDir, path); err == nil {
+			path = filepath.ToSlash(rel)
+		}
+	}
+	return "build " + kind + " " + tui.Clean(path)
+}
+
+func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating bool) string {
+	var b strings.Builder
+	action := "create"
+	if updating {
+		action = "update"
+	}
+	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(ref))
+	fmt.Fprintf(&b, "  Action: %s app %s\n", action, tui.Clean(spec.App.Ref().String()))
+	preview := appWith(spec, placeholderImages(spec), nil, domain)
+	b.WriteString("  Containers:\n")
+	for _, c := range preview.Containers {
+		var parts []string
+		if build, ok := spec.Builds[c.Name]; ok {
+			parts = append(parts, buildSourceLabel(spec.Dir, build))
+		} else {
+			parts = append(parts, "image "+tui.Clean(c.Image))
+		}
+		replicas := c.Replicas
+		if replicas == 0 {
+			replicas = 1
+		}
+		parts = append(parts, plural(replicas, "replica"))
+		if c.Port != 0 {
+			parts = append(parts, fmt.Sprintf("port %d", c.Port))
+		}
+		rawHosts := preview.Hosts(c)
+		hosts := make([]string, 0, len(rawHosts)+1)
+		for _, h := range rawHosts {
+			hosts = append(hosts, tui.Clean(h))
+		}
+		if c.DefaultHost && domain == "" {
+			hosts = append(hosts, "default host (pending cluster domain)")
+		}
+		if len(hosts) > 0 {
+			parts = append(parts, "hosts: "+strings.Join(hosts, ", "))
+		}
+		if len(c.Volumes) > 0 {
+			vols := make([]string, len(c.Volumes))
+			for i, v := range c.Volumes {
+				vols[i] = tui.Clean(v.Name) + ":" + tui.Clean(v.Path)
+			}
+			parts = append(parts, "volumes: "+strings.Join(vols, ", "))
+		}
+		if len(c.Cron) > 0 {
+			crons := make([]string, len(c.Cron))
+			for i, cr := range c.Cron {
+				crons[i] = fmt.Sprintf("%s (%s)", tui.Clean(cr.Name), tui.Clean(cr.Schedule))
+			}
+			parts = append(parts, "cron: "+strings.Join(crons, ", "))
+		}
+		if c.Recreate() {
+			parts = append(parts, "recreate")
+		}
+		fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(c.Name), strings.Join(parts, ", "))
+	}
+	if len(spec.Secrets) > 0 {
+		secrets := make([]string, len(spec.Secrets))
+		for i, s := range spec.Secrets {
+			secrets[i] = tui.Clean(s)
+		}
+		fmt.Fprintf(&b, "  Secrets: %s\n", strings.Join(secrets, ", "))
+	}
+	return b.String()
+}
+
+func formatRemoveAppPlan(ref string, state model.AppState, pushed []registry.Pushed) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(ref))
+	fmt.Fprintf(&b, "  Action: remove app %s\n", tui.Clean(state.Ref().String()))
+	if len(state.Containers) > 0 {
+		containers := make([]string, len(state.Containers))
+		for i, c := range state.Containers {
+			containers[i] = tui.Clean(c)
+		}
+		fmt.Fprintf(&b, "  Containers deleted: %s\n", strings.Join(containers, ", "))
+	} else {
+		b.WriteString("  Containers deleted: none\n")
+	}
+	if len(state.Volumes) > 0 {
+		volumes := make([]string, len(state.Volumes))
+		for i, v := range state.Volumes {
+			volumes[i] = tui.Clean(v)
+		}
+		fmt.Fprintf(&b, "  Volumes deleted: %s\n", strings.Join(volumes, ", "))
+	} else {
+		b.WriteString("  Volumes deleted: none\n")
+	}
+	if len(pushed) > 0 {
+		images := make([]string, len(pushed))
+		for i, p := range pushed {
+			images[i] = tui.Clean(p.Repository) + ":" + tui.Clean(p.Tag)
+		}
+		fmt.Fprintf(&b, "  Registry images removed: %s\n", strings.Join(images, ", "))
+	} else {
+		b.WriteString("  Registry images removed: none\n")
+	}
+	return b.String()
+}

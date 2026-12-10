@@ -110,8 +110,8 @@ func TestNodeAndAppCommandsNameTheirClusterFirst(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"cluster", "node-add", "root@h1"}, "Connecting to root@h1 for prod...\nAdding node1 to prod ("},
-		{[]string{"cluster", "node-add", "root@h2"}, "Connecting to root@h2 for prod...\nAdding node2 to prod ("},
+		{[]string{"cluster", "node-add", "root@h1"}, "Connecting to root@h1 for prod...\nPlan for cluster prod:\n"},
+		{[]string{"cluster", "node-add", "root@h2"}, "Connecting to root@h2 for prod...\nPlan for cluster prod:\n"},
 		{[]string{"cluster", "node-remove", "node2"}, "Removing node2 from prod\n"},
 		{[]string{"cluster", "node-remove", "node1", "--yes"}, "Removing node1 from prod\n"},
 	} {
@@ -670,7 +670,7 @@ func TestACommandCutWhileItConnectsEndsWithTheCauseAlone(t *testing.T) {
 		{"root@h1", []string{"logs", "prod"}},
 		{"root@h1", []string{"console"}},
 		{"root@h1", []string{"cluster", "domain", "--remove", "--yes"}},
-		{"root@h1", []string{"cluster", "domain", "c1.example.com"}},
+		{"root@h1", []string{"cluster", "domain", "-y", "c1.example.com"}},
 	} {
 		t.Run(strings.Join(tc.args, " ")+" at "+tc.at, func(t *testing.T) {
 			c, home := fakeProd(t)

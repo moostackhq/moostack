@@ -6,6 +6,7 @@ USAGE:
 
 OPTIONS:
    --remove    remove the app in the current directory from its cluster instead
+   --yes, -y   apply the plan without asking for confirmation
    --help, -h  show help
 
 GLOBAL OPTIONS:

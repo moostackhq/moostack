@@ -487,12 +487,30 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 	for _, ref := range f.refs() {
 		a := f.apps[ref]
 		s := model.AppState{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
+		prefix := ref.Name + "-"
 		for _, c := range a.Containers {
 			s.Want += replicas(c)
+			if !slices.Contains(s.Containers, c.Name) {
+				s.Containers = append(s.Containers, c.Name)
+			}
+			for _, v := range c.Volumes {
+				vol := c.Name + "-" + v.Name
+				if !slices.Contains(s.Volumes, vol) {
+					s.Volumes = append(s.Volumes, vol)
+				}
+			}
 			if !slices.Contains(s.Images, c.Image) {
 				s.Images = append(s.Images, c.Image)
 			}
 		}
+		for _, claim := range f.claims[ref] {
+			vol := strings.TrimPrefix(claim, prefix)
+			if !slices.Contains(s.Volumes, vol) {
+				s.Volumes = append(s.Volumes, vol)
+			}
+		}
+		slices.Sort(s.Containers)
+		slices.Sort(s.Volumes)
 		s.Hosts = hostsOf(a)
 		if !f.NoReplicas[ref] {
 			s.Ready = s.Want

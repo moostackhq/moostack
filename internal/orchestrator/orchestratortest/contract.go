@@ -178,6 +178,41 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if !slices.Equal(got.Hosts, []string{name + ".example.test"}) {
 			t.Errorf("Hosts %q, want %s.example.test", got.Hosts, name)
 		}
+		if !slices.Equal(got.Containers, []string{"web", "worker"}) {
+			t.Errorf("Containers %q, want [web worker]", got.Containers)
+		}
+	})
+
+	t.Run("Apps lists an app's containers and volumes, including volumes kept across redeploys", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		name := unique("vols")
+		app := model.App{Project: project, Environment: environment, Name: name, Containers: []model.Container{
+			{Name: "web", Image: "example.test/web:1", Replicas: 1},
+			{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "zdata", Path: "/zdata"}, {Name: "adata", Path: "/adata"}}},
+		}}
+		deploy(t, o, app)
+		got, ok := state(t, o, name)
+		if !ok {
+			t.Fatalf("Apps lacks %s after its deploy", name)
+		}
+		if !slices.Equal(got.Containers, []string{"db", "web"}) {
+			t.Errorf("Containers = %q, want [db web]", got.Containers)
+		}
+		if !slices.Equal(got.Volumes, []string{"db-adata", "db-zdata"}) {
+			t.Errorf("Volumes = %q, want [db-adata db-zdata]", got.Volumes)
+		}
+		app.Containers = []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1}}
+		deploy(t, o, app)
+		got, ok = state(t, o, name)
+		if !ok {
+			t.Fatalf("Apps lacks %s after redeploy", name)
+		}
+		if !slices.Equal(got.Containers, []string{"web"}) {
+			t.Errorf("Containers after redeploy = %q, want [web]", got.Containers)
+		}
+		if !slices.Equal(got.Volumes, []string{"db-adata", "db-zdata"}) {
+			t.Errorf("Volumes after redeploy = %q, want [db-adata db-zdata]", got.Volumes)
+		}
 	})
 
 	t.Run("each replica of a deployed app's containers is running, with its image and a name of its own", func(t *testing.T) {

@@ -38,6 +38,7 @@ func deployCommand(env Env) *cli.Command {
 		ArgsUsage: "[environment]",
 		Flags: []cli.Flag{
 			&cli.BoolFlag{Name: "remove", Usage: "remove the app in the current directory from its cluster instead"},
+			yesFlag(),
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error { return deploy(ctx, env, cmd) },
 	}
@@ -87,10 +88,6 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
 	}
 	r.Say("Deploying %s to %s", spec.App.Name, d.Cluster.Ref)
-	secrets, err := readSecrets(env, cmd, d, spec.Secrets)
-	if err != nil {
-		return err
-	}
 	connecting := r.Step("Connecting to " + d.Cluster.Ref)
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
@@ -98,22 +95,90 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer cpClient.Close()
-	ctx, release, err := hold(ctx, cpClient)
-	if err != nil {
-		connecting.Fail()
-		return err
-	}
-	defer release()
-	if d, err = clusterdir.Open(d.Path); err != nil {
-		connecting.Fail()
-		return err
-	}
 	orch := orchestratorThrough(env, cpClient)
-	if err := orch.CheckOnCluster(ctx, appWith(spec, placeholders, nil, d.Cluster.Domain)); err != nil {
+	plannedDomain := d.Cluster.Domain
+	if err := orch.CheckOnCluster(ctx, appWith(spec, placeholders, nil, plannedDomain)); err != nil {
 		connecting.Fail()
 		return deployfile.FormatError(err)
 	}
+	apps, err := orch.Apps(ctx)
+	if err != nil {
+		connecting.Fail()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return fmt.Errorf("looking for %s: %w", spec.App.Name, err)
+	}
 	connecting.Done()
+
+	updating := slices.ContainsFunc(apps, func(a model.AppState) bool { return a.Ref() == spec.App.Ref() })
+	if err := confirmPlan(ctx, env, cmd, formatDeployPlan(d.Cluster.Ref, spec, plannedDomain, updating)); err != nil {
+		return err
+	}
+
+	var secretsBefore []byte
+	if len(spec.Secrets) > 0 {
+		secretsBefore, err = os.ReadFile(filepath.Join(d.Path, secretstore.FileName))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	secrets, err := readSecrets(env, cmd, d, spec.Secrets)
+	if err != nil {
+		return err
+	}
+
+	checking := r.Step("Checking " + d.Cluster.Ref)
+	ctx, release, err := hold(ctx, cpClient)
+	if err != nil {
+		checking.Fail()
+		return err
+	}
+	defer release()
+	if err := updateFromRemote(ctx, d.Path); err != nil {
+		checking.Fail()
+		return err
+	}
+	if d, err = clusterdir.Open(d.Path); err != nil {
+		checking.Fail()
+		return err
+	}
+	if err := sameControlPlane(d, cp); err != nil {
+		checking.Fail()
+		return err
+	}
+	if d.Cluster.Domain != plannedDomain {
+		checking.Fail()
+		return fmt.Errorf("%s's domain changed in the remote meanwhile; run again", d.Cluster.Ref)
+	}
+	if len(spec.Secrets) > 0 {
+		secretsAfter, err := os.ReadFile(filepath.Join(d.Path, secretstore.FileName))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			checking.Fail()
+			return err
+		}
+		if !bytes.Equal(secretsBefore, secretsAfter) {
+			checking.Fail()
+			return fmt.Errorf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref)
+		}
+	}
+	appsNow, err := orch.Apps(ctx)
+	if err != nil {
+		checking.Fail()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return fmt.Errorf("looking for %s: %w", spec.App.Name, err)
+	}
+	if slices.ContainsFunc(appsNow, func(a model.AppState) bool { return a.Ref() == spec.App.Ref() }) != updating {
+		checking.Fail()
+		return fmt.Errorf("app %s on %s changed meanwhile; run again", spec.App.Ref(), d.Cluster.Ref)
+	}
+	if err := orch.CheckOnCluster(ctx, appWith(spec, placeholders, nil, d.Cluster.Domain)); err != nil {
+		checking.Fail()
+		return deployfile.FormatError(err)
+	}
+	checking.Done()
 
 	images, err := buildAll(ctx, env, r, d, spec, cp, cpClient, orch)
 	if err != nil {

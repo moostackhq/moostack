@@ -1,5 +1,14 @@
-$ mooctl cluster node-add root@h1
+$ mooctl cluster node-add -y root@h1
 Connecting to root@h1 for prod...
+Plan for cluster prod:
+  Action: add node
+  Node: node1 (control plane)
+  SSH target: root@h1
+  Host: amd64, 1974 MiB RAM
+  Private address: 10.0.0.2 (ens10)
+  Public address: 192.0.2.10
+  k3s: v1.37.2+k3s1 (install control plane)
+Checking prod...
 Adding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)
 Downloading the console...
 Installing k3s and zot...
@@ -15,8 +24,17 @@ Waiting for the console to be ready...
   starting
   waiting for its health check
 Added node1 to prod
-$ mooctl cluster node-add root@h2
+$ mooctl cluster node-add -y root@h2
 Connecting to root@h2 for prod...
+Plan for cluster prod:
+  Action: add node
+  Node: node2 (node)
+  SSH target: root@h2
+  Host: amd64, 1974 MiB RAM
+  Private address: 10.0.0.3 (ens10)
+  Public address: 192.0.2.10
+  k3s: v1.37.2+k3s1 (join node1)
+Checking prod...
 Adding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)
 Installing k3s...
   downloading
@@ -25,8 +43,17 @@ Waiting for node2 to be Ready...
   in the cluster, not Ready
   Ready
 Added node2 to prod
-$ mooctl cluster node-add --name db root@h3
+$ mooctl cluster node-add -y --name db root@h3
 Connecting to root@h3 for prod...
+Plan for cluster prod:
+  Action: add node
+  Node: db (node)
+  SSH target: root@h3
+  Host: arm64, 1974 MiB RAM
+  Private address: 10.0.0.4 (ens10)
+  Public address: 192.0.2.10
+  k3s: v1.37.2+k3s1 (join node1)
+Checking prod...
 Adding db to prod (node, arm64, 1974 MiB, 10.0.0.4)
 Installing k3s...
   downloading
@@ -36,57 +63,109 @@ Waiting for db to be Ready...
   Ready
 Added db to prod
 Warning: db is the cluster's first arm64 node; deploy its built apps again to run them there.
-$ mooctl cluster node-add root@h4
+$ mooctl cluster node-add -y root@h4
 Connecting to root@h4 for prod...
+Plan for cluster prod:
+  Action: add node
+  Node: node3 (node)
+  SSH target: root@h4
+  Host: amd64, 1974 MiB RAM
+  Private address: 10.0.0.5 (ens10)
+  Public address: 192.0.2.10
+  k3s: v1.37.2+k3s1 (join node1)
+Checking prod...
 Adding node3 to prod (node, amd64, 1974 MiB, 10.0.0.5)
 Installing k3s...
   downloading
 Uninstalling...
 error: installing k3s: exit 1: install failed
-$ mooctl cluster node-add --name db root@h4
+$ mooctl cluster node-add -y --name db root@h4
 Connecting to root@h4 for prod...
 error: cluster prod has a node db already; choose another name with --name
-$ mooctl cluster node-remove node1
+$ mooctl cluster node-remove -y node1
 Removing node1 from prod
 Connecting to prod...
 error: node1 is prod's control plane, which goes last; remove db, node2 first
-$ mooctl cluster node-remove node2
+$ mooctl cluster node-remove -y node2
 Removing node2 from prod
 Connecting to prod...
+Plan for cluster prod:
+  Action: remove node
+  Node: node2 (node)
+  SSH target: root@h2
+  Consequences:
+    - drain node and uninstall k3s from root@h2
+    - remove node2 from cluster and cluster directory
+Checking prod...
 Draining node2...
   web-web: 1 replica stopping
   web-web: moved
 Uninstalling...
 Removing node2 from the cluster...
 Removed node2 from prod
-$ mooctl cluster node-remove stray
+$ mooctl cluster node-remove -y stray
 Removing stray from prod
 Connecting to prod...
+Plan for cluster prod:
+  Action: remove node
+  Node: stray (node)
+  SSH target: unknown (not in cluster directory)
+  Consequences:
+    - drain node; host is not in cluster directory, k3s may remain on the host
+    - remove stray from cluster
+Checking prod...
 Draining stray...
   web-web: 1 replica stopping
   web-web: moved
 Removing stray from the cluster...
 Warning: if k3s still runs on stray's host, it registers again: run k3s-agent-uninstall.sh there.
 Removed stray from prod
-$ mooctl cluster node-remove db
+$ mooctl cluster node-remove -y db
 Removing db from prod
 Connecting to prod...
 error: db: connecting to root@h3: no route to host
 Pass --unreachable to remove db from prod anyway, leaving k3s on it.
-$ mooctl cluster node-remove --unreachable db
+$ mooctl cluster node-remove -y --unreachable db
 Removing db from prod
 Connecting to prod...
+Plan for cluster prod:
+  Action: remove node
+  Node: db (node)
+  SSH target: root@h3
+  Consequences:
+    - root@h3 is unreachable; --unreachable leaves k3s on the host
+    - remove db from cluster and cluster directory
+Checking prod...
 Removing db from the cluster...
 Warning: db can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.
 Removed db from prod
-$ mooctl cluster node-remove absent
+$ mooctl cluster node-remove -y absent
 Removing absent from prod
 Connecting to prod...
 error: cluster prod has no node absent
 $ mooctl cluster node-remove node1
-error: node1 is prod's last node: removing it removes prod's k3s and everything running on it; pass --yes to remove it
+Removing node1 from prod
+Connecting to prod...
+Plan for cluster prod:
+  Action: remove node
+  Node: node1 (control plane)
+  SSH target: root@h1
+  Consequences:
+    - uninstall k3s and registry from root@h1
+    - remove node1 from cluster directory
+  Warning: node1 is prod's last node; removing it deletes k3s and everything running on the cluster.
+error: mooctl cluster node-remove asks for confirmation on a terminal, and there is none; pass -y or --yes to apply without asking
 $ mooctl cluster node-remove --yes node1
 Removing node1 from prod
 Connecting to prod...
+Plan for cluster prod:
+  Action: remove node
+  Node: node1 (control plane)
+  SSH target: root@h1
+  Consequences:
+    - uninstall k3s and registry from root@h1
+    - remove node1 from cluster directory
+  Warning: node1 is prod's last node; removing it deletes k3s and everything running on the cluster.
+Checking prod...
 Uninstalling...
 Removed node1 from prod

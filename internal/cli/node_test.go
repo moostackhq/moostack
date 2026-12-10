@@ -75,9 +75,31 @@ func nodeNames(t *testing.T, home string) []string {
 	return names
 }
 
+func withYes(args []string) []string {
+	if slices.Contains(args, "-y") || slices.Contains(args, "--yes") || slices.Contains(args, "--help") || slices.Contains(args, "-h") {
+		return args
+	}
+	for i, a := range args {
+		if a == "deploy" && (i == 0 || args[i-1] != "console") {
+			return slices.Insert(slices.Clone(args), i+1, "-y")
+		}
+		if a == "cluster" && i+1 < len(args) {
+			switch args[i+1] {
+			case "node-add", "node-remove":
+				return slices.Insert(slices.Clone(args), i+2, "-y")
+			case "domain":
+				if i+2 < len(args) {
+					return slices.Insert(slices.Clone(args), i+2, "-y")
+				}
+			}
+		}
+	}
+	return args
+}
+
 func mustRun(t testing.TB, c *fakeCluster, home string, args ...string) string {
 	t.Helper()
-	out, err := onFake(t, c, home, args...)
+	out, err := onFake(t, c, home, withYes(args)...)
 	if err != nil {
 		t.Fatalf("mooctl %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
@@ -111,7 +133,12 @@ func TestNodeAddMakesTheFirstTheControlPlaneAndJoinsTheOthers(t *testing.T) {
 	if !c.ran("root@h1", "set -e\ncurl ") {
 		t.Error("zot's install didn't run on the control plane")
 	}
-	asked := []orchestrator.NodeRequest{{Name: "node1", ControlPlane: true}, {Name: "node2"}}
+	asked := []orchestrator.NodeRequest{
+		{Name: "node1", ControlPlane: true},
+		{Name: "node1", ControlPlane: true},
+		{Name: "node2"},
+		{Name: "node2"},
+	}
 	if !slices.Equal(c.orch.asked, asked) {
 		t.Errorf("the hosts were checked as %+v, want %+v", c.orch.asked, asked)
 	}
@@ -214,11 +241,12 @@ func TestAFailedJoinIsUndone(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h2"].failInstall = true
-	out, err := onFake(t, c, home, "cluster", "node-add", "root@h2")
+	out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2")
 	if err == nil || err.Error() != "installing k3s: exit 1: install failed" {
 		t.Fatalf("a failed install: %v\n%s", err, out)
 	}
-	if want := "Connecting to root@h2 for prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"; out != want {
+	want := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"
+	if out != want {
 		t.Errorf("the output of a failed install:\n%s\nwant:\n%s", out, want)
 	}
 	if l := left(c.hosts["root@h2"]); l != "" {
@@ -237,7 +265,7 @@ func TestAJoinThatFailsToStartIsUndone(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h2"].failStart = true
-	out, err := onFake(t, c, home, "cluster", "node-add", "root@h2")
+	out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2")
 	if err == nil || !strings.Contains(err.Error(), "starting k3s: exit 1: k3s-agent: token is invalid") {
 		t.Fatalf("err %v:\n%s", err, out)
 	}
@@ -260,8 +288,9 @@ func TestNodeRemove(t *testing.T) {
 		t.Errorf("the control plane went before the agents:\n%s", out)
 	}
 	out := mustRun(t, c, home, "cluster", "node-remove", "node2")
-	if want := "Removing node2 from prod\nConnecting to prod...\nDraining node2...\nUninstalling...\nRemoving node2 from the cluster...\nRemoved node2 from prod\n"; out != want || c.hosts["root@h2"].k3s {
-		t.Errorf("output:\n%s\nwant:\n%s\nk3s on h2: %t", out, want, c.hosts["root@h2"].k3s)
+	wantRemove2 := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - drain node and uninstall k3s from root@h2\n    - remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\nUninstalling...\nRemoving node2 from the cluster...\nRemoved node2 from prod\n"
+	if out != wantRemove2 || c.hosts["root@h2"].k3s {
+		t.Errorf("output:\n%s\nwant:\n%s\nk3s on h2: %t", out, wantRemove2, c.hosts["root@h2"].k3s)
 	}
 	if got, want := c.orch.removals["node2"], (orchestrator.RemoveOptions{}); got != want || !slices.Equal(c.orch.made("RemoveNode"), []string{"RemoveNode node2"}) {
 		t.Errorf("the orchestrator was asked for the removals %q, node2's with %+v", c.orch.made("RemoveNode"), got)
@@ -278,8 +307,9 @@ func TestNodeRemove(t *testing.T) {
 	if _, found := c.nodes["node3"]; found {
 		t.Error("the cluster still has node3")
 	}
-	if want := "Removing node3 from prod\nConnecting to prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\nRemoved node3 from prod\n"; out != want || !c.orch.removals["node3"].Unreachable {
-		t.Errorf("output:\n%s\nwant:\n%s\nremoved with %+v", out, want, c.orch.removals["node3"])
+	wantRemove3 := "Removing node3 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node3 (node)\n  SSH target: root@h3\n  Consequences:\n    - root@h3 is unreachable; --unreachable leaves k3s on the host\n    - remove node3 from cluster and cluster directory\nChecking prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\nRemoved node3 from prod\n"
+	if out != wantRemove3 || !c.orch.removals["node3"].Unreachable {
+		t.Errorf("output:\n%s\nwant:\n%s\nremoved with %+v", out, wantRemove3, c.orch.removals["node3"])
 	}
 
 	if out, err := onFake(t, c, home, "cluster", "node-remove", "node1"); err == nil {
@@ -372,7 +402,7 @@ func TestAnOperationRefusesWhileAnotherHoldsTheLock(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.locked = true
-	if out, err := onFake(t, c, home, "cluster", "node-add", "root@h2"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
+	if out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
 		t.Errorf("node-add = %v\n%s", err, out)
 	}
 	if added := c.orch.made("AddNode"); len(added) != 1 {
@@ -393,8 +423,9 @@ func TestNodeRemoveFinishesAPartialRemoval(t *testing.T) {
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	delete(c.nodes, "node2")
 	out := mustRun(t, c, home, "cluster", "node-remove", "node2")
-	if want := "Removing node2 from prod\nConnecting to prod...\nUninstalling...\nRemoved node2 from prod\n"; out != want {
-		t.Errorf("output:\n%s\nwant:\n%s", out, want)
+	wantPartial := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - uninstall k3s from root@h2\n    - remove node2 from cluster directory\nChecking prod...\nUninstalling...\nRemoved node2 from prod\n"
+	if out != wantPartial {
+		t.Errorf("output:\n%s\nwant:\n%s", out, wantPartial)
 	}
 	if c.hosts["root@h2"].k3s {
 		t.Error("k3s is still on h2")
@@ -611,7 +642,7 @@ func TestAConsoleThatCantBeDownloadedRefusesTheNodeBeforeChangingIt(t *testing.T
 	t.Parallel()
 	c, home := fakeProd(t)
 	c.release += "/nothing"
-	out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
+	out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h1")
 	if err == nil || !strings.Contains(err.Error(), "sha256sums.txt: 404 Not Found") {
 		t.Errorf("node-add without a console to download: %v\n%s", err, out)
 	}
@@ -628,7 +659,7 @@ func TestAConsoleThatDoesntGetReadyUndoesTheControlPlane(t *testing.T) {
 	t.Parallel()
 	c, home := fakeProd(t)
 	c.consoleFails = true
-	out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
+	out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h1")
 	if err == nil || !strings.Contains(err.Error(), "the console isn't ready") {
 		t.Errorf("node-add with a console that doesn't get ready: %v\n%s", err, out)
 	}
@@ -685,7 +716,12 @@ func TestNodeAddAsksTheOrchestratorForTheNameAndTheAddressGiven(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "--name", "cp", "--private-address", "10.0.0.2", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	want := []orchestrator.NodeRequest{{Name: "cp", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2")}, {Name: "node1"}}
+	want := []orchestrator.NodeRequest{
+		{Name: "cp", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2")},
+		{Name: "cp", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2")},
+		{Name: "node1"},
+		{Name: "node1"},
+	}
 	if !slices.Equal(c.orch.asked, want) {
 		t.Errorf("the hosts were checked as %+v, want %+v", c.orch.asked, want)
 	}
@@ -736,7 +772,7 @@ func TestAControlPlaneWhoseAddFailsAtAnyStepLeavesNothingOnTheHost(t *testing.T)
 		t.Run(step, func(t *testing.T) {
 			c, home := fakeProd(t)
 			tc.fail(c)
-			out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
+			out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h1")
 			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
 				t.Fatalf("node-add: %v, want an error that starts with %q\n%s", err, tc.want, out)
 			}
@@ -765,7 +801,7 @@ func TestANodeWhoseAddFailsIsNotGivenTheControlPlanesOwnUninstall(t *testing.T) 
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.hosts["root@h2"].failStart = true
-	if _, err := onFake(t, c, home, "cluster", "node-add", "root@h2"); err == nil {
+	if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2"); err == nil {
 		t.Fatal("a join whose start fails passed")
 	}
 	if c.ran("root@h2", "") || len(c.orch.made("Uninstall")) != 0 || !c.hosts["root@h1"].zot {
@@ -778,12 +814,13 @@ func TestAJoinThatFailsBeforeItChangesTheHostSaysNothingOfAnUninstall(t *testing
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.orch.Fail("AddNode", errors.New("reading the join token on the control plane: exit 1"))
-	out, err := onFake(t, c, home, "cluster", "node-add", "root@h2")
+	out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2")
 	if err == nil || err.Error() != "reading the join token on the control plane: exit 1" {
 		t.Fatalf("node-add: %v\n%s", err, out)
 	}
-	if want := "Connecting to root@h2 for prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"; out != want {
-		t.Errorf("output:\n%s\nwant:\n%s", out, want)
+	wantJoinFail := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
+	if out != wantJoinFail {
+		t.Errorf("output:\n%s\nwant:\n%s", out, wantJoinFail)
 	}
 	if len(nodeNames(t, home)) != 1 || c.locked {
 		t.Errorf("the cluster directory has %v, and the lock is held: %t", nodeNames(t, home), c.locked)
@@ -817,13 +854,13 @@ func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardErro
 		args           []string
 		stdout, stderr string
 	}{
-		{[]string{"cluster", "node-add", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1 for prod...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node1 (control plane)\n  SSH target: root@h1\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.2 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (install control plane)\nChecking prod...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
 		{[]string{"deploy", "--remove", "none"}, "", ""},
-		{[]string{"cluster", "node-add", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2 for prod...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
-		{[]string{"cluster", "node-add", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3 for prod...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
-		{[]string{"cluster", "node-remove", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nConnecting to prod...\nDraining node2...\n  web-web: 1 replica stopping\n  web-web: moved\nUninstalling...\nRemoving node2 from the cluster...\n"},
-		{[]string{"cluster", "node-remove", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nConnecting to prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
-		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nConnecting to prod...\nUninstalling...\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: arm64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node3 (node)\n  SSH target: root@h3\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.4 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
+		{[]string{"cluster", "node-remove", "-y", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - drain node and uninstall k3s from root@h2\n    - remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\n  web-web: 1 replica stopping\n  web-web: moved\nUninstalling...\nRemoving node2 from the cluster...\n"},
+		{[]string{"cluster", "node-remove", "-y", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node3 (node)\n  SSH target: root@h3\n  Consequences:\n    - root@h3 is unreachable; --unreachable leaves k3s on the host\n    - remove node3 from cluster and cluster directory\nChecking prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
+		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node1 (control plane)\n  SSH target: root@h1\n  Consequences:\n    - uninstall k3s and registry from root@h1\n    - remove node1 from cluster directory\n  Warning: node1 is prod's last node; removing it deletes k3s and everything running on the cluster.\nChecking prod...\nUninstalling...\n"},
 	} {
 		switch tc.args[len(tc.args)-1] {
 		case "none":
@@ -840,7 +877,7 @@ func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardErro
 		}
 	}
 	c.host("root@h4", "10.0.0.5").failInstall = true
-	if _, _, err := streams(t, c, home, t.Context(), "cluster", "node-add", "root@h4"); err == nil {
+	if _, _, err := streams(t, c, home, t.Context(), "cluster", "node-add", "-y", "root@h4"); err == nil {
 		t.Fatal("node-add on a cluster without nodes, of a host whose install fails, passed")
 	}
 	stdout, stderr, err := streams(t, c, home, t.Context(), "cluster", "node-remove", "node9")
@@ -854,7 +891,7 @@ func TestAnInterruptedAddOfAControlPlaneStillLeavesNothingOnTheHost(t *testing.T
 	c, home := fakeProd(t)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	c.orch.onRunConsole = func() { cancel(errors.New("interrupted")) }
-	_, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h1")
+	_, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "-y", "root@h1")
 	if err == nil || !strings.Contains(err.Error(), "interrupted") {
 		t.Fatalf("node-add interrupted while the console is run: %v", err)
 	}
@@ -894,7 +931,7 @@ func TestARegistryInstallThatFailsEndsTheOrchestratorsAddAtOnce(t *testing.T) {
 	c, home := fakeProd(t)
 	c.zotFails, c.orch.lingers = true, true
 	start := time.Now()
-	out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
+	out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h1")
 	if err == nil || err.Error() != "installing zot: exit 1: zot doesn't answer at 10.0.0.2:5000" {
 		t.Errorf("node-add: %v\n%s", err, out)
 	}
@@ -932,24 +969,24 @@ func TestTheNodeCommandsPrintWhatTheyPrinted(t *testing.T) {
 	c.hosts["root@h3"].arch = "aarch64"
 	c.host("root@h4", "10.0.0.5").failInstall = true
 	got := transcript(t, c, home,
-		"cluster node-add root@h1",
-		"cluster node-add root@h2",
+		"cluster node-add -y root@h1",
+		"cluster node-add -y root@h2",
 	)
 	hasApp(t, c)
 	got += transcript(t, c, home,
-		"cluster node-add --name db root@h3",
-		"cluster node-add root@h4",
-		"cluster node-add --name db root@h4",
-		"cluster node-remove node1",
-		"cluster node-remove node2",
+		"cluster node-add -y --name db root@h3",
+		"cluster node-add -y root@h4",
+		"cluster node-add -y --name db root@h4",
+		"cluster node-remove -y node1",
+		"cluster node-remove -y node2",
 	)
 	c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "amd64"}
 	c.hosts["root@h3"].unreachable = true
 	got += transcript(t, c, home,
-		"cluster node-remove stray",
-		"cluster node-remove db",
-		"cluster node-remove --unreachable db",
-		"cluster node-remove absent",
+		"cluster node-remove -y stray",
+		"cluster node-remove -y db",
+		"cluster node-remove -y --unreachable db",
+		"cluster node-remove -y absent",
 		"cluster node-remove node1",
 		"cluster node-remove --yes node1",
 	)
@@ -960,18 +997,18 @@ func TestTheNodeCommandsWithoutTheControlPlanePrintWhatTheyPrinted(t *testing.T)
 	t.Parallel()
 	c, home := fakeProd(t)
 	got := transcript(t, c, home,
-		"cluster node-add root@h1",
-		"cluster node-add root@h2",
-		"cluster node-add root@h3",
+		"cluster node-add -y root@h1",
+		"cluster node-add -y root@h2",
+		"cluster node-add -y root@h3",
 	)
 	c.hosts["root@h1"].unreachable = true
 	c.hosts["root@h3"].unreachable = true
 	got += transcript(t, c, home,
-		"cluster node-add root@h2",
-		"cluster node-remove node2",
-		"cluster node-remove --unreachable node1",
-		"cluster node-remove --unreachable node2",
-		"cluster node-remove --unreachable node3",
+		"cluster node-add -y root@h2",
+		"cluster node-remove -y node2",
+		"cluster node-remove -y --unreachable node1",
+		"cluster node-remove -y --unreachable node2",
+		"cluster node-remove -y --unreachable node3",
 		"cluster node-remove --unreachable node1",
 		"cluster node-remove --unreachable --yes node1",
 	)
@@ -982,9 +1019,9 @@ func TestClusterRemovePrintsWhatItPrinted(t *testing.T) {
 	t.Parallel()
 	c, home := fakeProd(t)
 	got := transcript(t, c, home,
-		"cluster node-add root@h1",
-		"cluster node-add root@h2",
-		"cluster node-add root@h3",
+		"cluster node-add -y root@h1",
+		"cluster node-add -y root@h2",
+		"cluster node-add -y root@h3",
 	)
 	c.hosts["root@h3"].unreachable = true
 	got += transcript(t, c, home,
@@ -1056,7 +1093,7 @@ func TestSequencesOfNodeCommandsMatchAModel(t *testing.T) {
 					}
 					fails := taken || fault == "install" || (fault == "start" && len(model) > 0) || ((fault == "console" || fault == "zot") && len(model) == 0)
 					name := fmt.Sprintf("n%d", len(history))
-					out, err := onFake(t, c, home, "cluster", "node-add", "--name", name, target)
+					out, err := onFake(t, c, home, "cluster", "node-add", "-y", "--name", name, target)
 					history = append(history, fmt.Sprintf("node-add --name %s %s, fault %q: %v", name, target, fault, err))
 					if (err != nil) != fails {
 						t.Fatalf("seed %d: failed %t, want %t:\n%s\n%s", seed, err != nil, fails, strings.Join(history, "\n"), out)
@@ -1080,7 +1117,7 @@ func TestSequencesOfNodeCommandsMatchAModel(t *testing.T) {
 					if yes {
 						args = append(args, "--yes")
 					}
-					fails := at < 0 || (at == 0 && (len(model) > 1 || !yes)) || (at > 0 && fault != 0)
+					fails := at < 0 || !yes || (at == 0 && len(model) > 1) || (at > 0 && fault != 0)
 					out, err := onFake(t, c, home, args...)
 					history = append(history, fmt.Sprintf("%s, fault at step %d: %v", strings.Join(args[1:], " "), fault, err))
 					if (err != nil) != fails {
@@ -1088,9 +1125,9 @@ func TestSequencesOfNodeCommandsMatchAModel(t *testing.T) {
 					}
 					if err == nil {
 						model = slices.Delete(model, at, at+1)
-					} else if at > 0 && fault == orchestrator.Deleting {
+					} else if yes && at > 0 && fault == orchestrator.Deleting {
 						c.orch.failRemovalAt = nil
-						if out, err := onFake(t, c, home, "cluster", "node-remove", name); err != nil {
+						if out, err := onFake(t, c, home, "cluster", "node-remove", "-y", name); err != nil {
 							t.Fatalf("seed %d: the removal run again: %v\n%s\n%s", seed, err, strings.Join(history, "\n"), out)
 						}
 						history = append(history, "node-remove "+name+" again")
@@ -1112,7 +1149,7 @@ func TestTheFirstNodeOfAnotherArchitectureWarnsThoughAnInterruptArrivesWhileTheO
 	ctx, interrupt := context.WithCancel(t.Context())
 	defer interrupt()
 	c.onRecord = interrupt
-	stdout, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h2")
+	stdout, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "-y", "root@h2")
 	if err != nil || stdout != "Added node2 to prod\n" || !strings.HasSuffix(stderr, "Warning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n") {
 		t.Errorf("node-add interrupted as its commit is recorded: %v, printed %q and said:\n%s\nwant the node added, with the warning", err, stdout, stderr)
 	}
@@ -1122,7 +1159,7 @@ func TestAControlPlaneWhoseK3sFailsStopsItsRegistrysInstallAsItUninstallsAndFail
 	t.Parallel()
 	c, home := fakeProd(t)
 	c.zotHolds, c.hosts["root@h1"].failStart = make(chan struct{}), true
-	out, err := onFake(t, c, home, "cluster", "node-add", "root@h1")
+	out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h1")
 	if err == nil || err.Error() != "starting k3s: exit 1: k3s-agent: token is invalid" {
 		t.Errorf("node-add of a control plane whose k3s fails while its registry is installed: %v\n%s\nwant k3s's error alone", err, out)
 	}
@@ -1146,7 +1183,7 @@ func TestAnAddOfAControlPlaneInterruptedWhileK3sAndItsRegistryAreInstalledFailsW
 		time.Sleep(200 * time.Millisecond)
 		interrupt(errors.New("interrupted"))
 	}()
-	_, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h1")
+	_, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "-y", "root@h1")
 	if err == nil || err.Error() != "interrupted" {
 		t.Errorf("node-add interrupted while k3s and the registry are installed: %v\n%s\nwant the interrupt, once", err, stderr)
 	}
@@ -1192,7 +1229,7 @@ func TestTheFirstNodeOfAnotherArchitectureWarnsThoughAnInterruptArrivesAsTheApps
 	ctx, interrupt := context.WithCancel(t.Context())
 	defer interrupt()
 	c.orch.onApps = interrupt
-	stdout, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h2")
+	stdout, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "-y", "root@h2")
 	if err != nil || stdout != "Added node2 to prod\n" || !strings.HasSuffix(stderr, "Warning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n") {
 		t.Errorf("node-add interrupted as the cluster's apps are read: %v, printed %q and said:\n%s\nwant the node added, with the warning", err, stdout, stderr)
 	}
@@ -1215,7 +1252,7 @@ func TestAnInterruptInTheSecondAfterTheNodeIsReadyStartsNoStepOfTheRegistrysInst
 		}
 		interrupt(errors.New("interrupted"))
 	}()
-	_, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "root@h1")
+	_, stderr, err := streams(t, c, home, ctx, "cluster", "node-add", "-y", "root@h1")
 	if err == nil || err.Error() != "interrupted" || strings.Contains(stderr, "Installing zot...") || !strings.HasSuffix(stderr, "  Ready\nUninstalling...\n") {
 		t.Errorf("node-add interrupted in the second after its node was Ready: %v, said:\n%s\nwant the interrupt, and the uninstall right after the wait for the node", err, stderr)
 	}

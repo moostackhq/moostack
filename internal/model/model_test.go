@@ -643,3 +643,22 @@ func FuzzShortImage(f *testing.F) {
 		}
 	})
 }
+
+func TestContainerRecreate(t *testing.T) {
+	vol := []model.Volume{{Name: "data", Path: "/data"}}
+	for name, tc := range map[string]struct {
+		c    model.Container
+		want bool
+	}{
+		"no volumes rolling false": {model.Container{Name: "web"}, false},
+		"no volumes rolling true":  {model.Container{Name: "web", Rolling: true}, false},
+		"volumes rolling false":    {model.Container{Name: "db", Volumes: vol}, true},
+		"volumes rolling true":     {model.Container{Name: "db", Volumes: vol, Rolling: true}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := tc.c.Recreate(); got != tc.want {
+				t.Errorf("Recreate() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

@@ -44,6 +44,7 @@ func clusterCommand(env Env) *cli.Command {
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "name", Usage: "the node's name; the first free of node1, node2 and so on without it"},
 					&cli.StringFlag{Name: "private-address", Usage: "the host's address on the private network its nodes share, if mooctl can't tell"},
+					yesFlag(),
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error { return nodeAdd(ctx, env, cmd) },
 			},
@@ -54,7 +55,7 @@ func clusterCommand(env Env) *cli.Command {
 				Flags: []cli.Flag{
 					&cli.BoolFlag{Name: "unreachable", Usage: "remove the node even if it, or the control plane, can't be reached"},
 					&cli.BoolFlag{Name: "lose-volumes", Usage: "remove the node even if it holds volumes, which go with it"},
-					&cli.BoolFlag{Name: "yes", Usage: "remove the cluster's last node"},
+					yesFlag(),
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error { return nodeRemove(ctx, env, cmd) },
 			},
@@ -64,7 +65,7 @@ func clusterCommand(env Env) *cli.Command {
 				ArgsUsage: "[domain]",
 				Flags: []cli.Flag{
 					&cli.BoolFlag{Name: "remove", Usage: "remove the cluster's domain, and with it the console's name and every default host"},
-					&cli.BoolFlag{Name: "yes", Usage: "change the cluster's domain, or remove it"},
+					yesFlag(),
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterDomain(ctx, env, cmd) },
 			},

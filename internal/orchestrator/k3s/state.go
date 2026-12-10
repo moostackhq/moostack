@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -76,6 +77,11 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 			continue
 		}
 		s := model.AppState{Project: e.project, Environment: e.name, Name: record.Labels[appLabel]}
+		for _, entry := range strings.Split(record.Data["objects"], "\n") {
+			if claim, ok := strings.CutPrefix(entry, claimKind+"/"); ok {
+				appendVolume(&s.Volumes, claim, s.Name+"-")
+			}
+		}
 		byRef[s.Ref()] = len(apps)
 		apps = append(apps, s)
 	}
@@ -87,6 +93,22 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		s := &apps[i]
 		s.Want += int(want)
 		s.Ready += int(ready)
+		if name := o.GetLabels()[containerLabel]; name != "" {
+			if !slices.Contains(s.Containers, name) {
+				s.Containers = append(s.Containers, name)
+			}
+		} else {
+			for _, c := range pod.Containers {
+				if !slices.Contains(s.Containers, c.Name) {
+					s.Containers = append(s.Containers, c.Name)
+				}
+			}
+		}
+		for _, v := range pod.Volumes {
+			if v.PersistentVolumeClaim != nil {
+				appendVolume(&s.Volumes, v.PersistentVolumeClaim.ClaimName, s.Name+"-")
+			}
+		}
 		for _, c := range pod.Containers {
 			if !slices.Contains(s.Images, c.Image) {
 				s.Images = append(s.Images, c.Image)
@@ -100,6 +122,11 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	for i := range w.statefulSets {
 		d := &w.statefulSets[i]
 		runs(d, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
+		if idx, ok := byRef[whose.of(d)]; ok {
+			for _, tpl := range d.Spec.VolumeClaimTemplates {
+				appendVolume(&apps[idx].Volumes, tpl.Name, "")
+			}
+		}
 	}
 	for i := range w.daemonSets {
 		d := &w.daemonSets[i]
@@ -117,6 +144,10 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 				s.Hosts = append(s.Hosts, r.Host)
 			}
 		}
+	}
+	for i := range apps {
+		slices.Sort(apps[i].Containers)
+		slices.Sort(apps[i].Volumes)
 	}
 	slices.SortFunc(apps, func(x, y model.AppState) int { return x.Ref().Compare(y.Ref()) })
 	return apps, nil
@@ -221,6 +252,16 @@ func (b *Backend) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	}
 	nodes, err := b.nodes(ctx)
 	return nodes, causeIfEnded(ctx, err)
+}
+
+func appendVolume(vols *[]string, claim, prefix string) {
+	vol := strings.TrimPrefix(claim, prefix)
+	if vol == "" {
+		return
+	}
+	if !slices.Contains(*vols, vol) {
+		*vols = append(*vols, vol)
+	}
 }
 
 func (b *Backend) nodes(ctx context.Context) ([]model.NodeState, error) {

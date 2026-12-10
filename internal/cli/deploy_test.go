@@ -307,7 +307,7 @@ secrets: [GREETING]
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr, env.Docker = &stdout, &stderr, docker
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"}); err != nil {
 		t.Fatalf("%v\n%s%s", err, stderr.String(), stdout.String())
 	}
 	for file, got := range map[string]string{"deploy.stdout.golden": stdout.String(), "deploy.stderr.golden": stderr.String()} {
@@ -345,7 +345,7 @@ secrets: [GREETING]
 	if got := c.orch.deployed["shop"]; !reflect.DeepEqual(got, want) {
 		t.Errorf("the app deployed was\n%+v, want\n%+v", got, want)
 	}
-	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
+	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "Apps", "Apps", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
 		t.Errorf("the calls to the orchestrator were %q, want %q", calls, want)
 	}
 	if c.orch.hosts != 1 {
@@ -378,7 +378,7 @@ func TestADeployInterruptedWhileItWaitsForACertificateFailsWithoutAWarning(t *te
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr = &stdout, &stderr
-	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy"})
+	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "-y"})
 	if err == nil || err.Error() != "interrupted" {
 		t.Errorf("deploy: %v, want the interrupt", err)
 	}
@@ -405,7 +405,7 @@ func TestADeployWhoseLockIsLostEndsWithThatAsItsCause(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr = &stdout, &stderr
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
 	if err == nil || err.Error() != "the connection that holds the operation lock dropped" {
 		t.Errorf("deploy: %v, want the lost lock", err)
 	}
@@ -423,11 +423,12 @@ func TestADeployThatFailsPrintsNoResultAndWaitsForNoCertificate(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr = &stdout, &stderr
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
 	if want := "web isn't ready: deployment web: 0 of 1 replicas are updated and available"; err == nil || err.Error() != want {
 		t.Errorf("deploy: %v, want %q", err, want)
 	}
-	if stdout.Len() != 0 || stderr.String() != "Deploying web to prod\nConnecting to prod...\n" {
+	wantStderr := "Deploying web to prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - web: image nginx, 1 replica, port 80, hosts: web.example.com\nChecking prod...\n"
+	if stdout.Len() != 0 || stderr.String() != wantStderr {
 		t.Errorf("a failed deploy printed %q on stdout and %q on stderr", stdout.String(), stderr.String())
 	}
 	if calls := c.orch.made("Certificate"); len(calls) != 0 {
@@ -448,7 +449,7 @@ func TestDeployWaitsForTheClustersServices(t *testing.T) {
 	}
 
 	c.servicesDown, c.servicesComeUp = true, true
-	if out := mustRun(t, c, home, "deploy"); !strings.Contains(out, "Deploying web to prod\nConnecting to prod...\nWaiting for the cluster to be ready for apps...\n"+
+	if out := mustRun(t, c, home, "deploy"); !strings.Contains(out, "Checking prod...\nWaiting for the cluster to be ready for apps...\n"+
 		"  cert-manager: 0 of 1 running\n  Traefik: installing\n  certificate issuer: waiting for cert-manager\n"+
 		"  cert-manager: 1 of 1 running\n  Traefik: 1 of 1 running\n  certificate issuer: ready\nApplying web...\n") {
 		t.Errorf("output:\n%s", out)
@@ -457,12 +458,13 @@ func TestDeployWaitsForTheClustersServices(t *testing.T) {
 	c, home = deployingProd(t)
 	c.servicesDown = true
 	t.Chdir(app)
-	out, err := onFake(t, c, home, "deploy")
+	out, err := onFake(t, c, home, "deploy", "-y")
 	if err == nil || !strings.Contains(err.Error(), "the cluster isn't ready for apps: ") || !strings.Contains(err.Error(), "Traefik") {
 		t.Fatalf("deploy = %v\n%s", err, out)
 	}
-	if out != "Deploying web to prod\nConnecting to prod...\nWaiting for the cluster to be ready for apps...\n"+
-		"  cert-manager: 0 of 1 running\n  Traefik: installing\n  certificate issuer: waiting for cert-manager\n" {
+	wantDown := "Deploying web to prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - web: image nginx, 1 replica\nChecking prod...\nWaiting for the cluster to be ready for apps...\n" +
+		"  cert-manager: 0 of 1 running\n  Traefik: installing\n  certificate issuer: waiting for cert-manager\n"
+	if out != wantDown {
 		t.Errorf("output:\n%s", out)
 	}
 }
@@ -475,10 +477,10 @@ func TestDeployAndRemoveWaitForNoOtherOperation(t *testing.T) {
 	deploys := len(c.orch.made("Deploy"))
 
 	c.locked = true
-	if out, err := onFake(t, c, home, "deploy"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
+	if out, err := onFake(t, c, home, "deploy", "-y"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
 		t.Errorf("deploy = %v\n%s", err, out)
 	}
-	if out, err := onFake(t, c, home, "deploy", "--remove", "prod"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
+	if out, err := onFake(t, c, home, "deploy", "--remove", "-y", "prod"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
 		t.Errorf("deploy --remove = %v\n%s", err, out)
 	}
 	if got := len(c.orch.made("Deploy")); got != deploys || c.apps["web"] == nil {
@@ -548,7 +550,7 @@ func TestADeployIsOfTheDeployFileWithTheFileOfTheEnvironmentNamedMergedOntoIt(t 
 	run := func(args ...string) error {
 		t.Helper()
 		var out bytes.Buffer
-		err := New(fakeEnvFor(c, home, &out)).Run(t.Context(), append([]string{"mooctl", "deploy"}, args...))
+		err := New(fakeEnvFor(c, home, &out)).Run(t.Context(), append([]string{"mooctl", "deploy", "-y"}, args...))
 		fmt.Fprintf(&transcript, "$ mooctl deploy %s\n%s", typed(args), out.String())
 		if err != nil {
 			fmt.Fprintf(&transcript, "Error: %v\n", err)
@@ -621,7 +623,7 @@ func TestADeployLogsAndARemovalUseTheActiveClusterOrCFlag(t *testing.T) {
 	if out, err := run("deploy", "staging"); err == nil || err.Error() != "cluster other has no nodes yet; add one with mooctl -c other cluster node-add" {
 		t.Errorf("deploy staging on active cluster other: %v\n%s", err, out)
 	}
-	if out, err := run("-c", "prod", "deploy", "prod"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\nURL: https://shop.example.com\n") {
+	if out, err := run("-c", "prod", "deploy", "-y", "prod"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\nURL: https://shop.example.com\n") {
 		t.Errorf("-c prod deploy prod: %v\n%s", err, out)
 	}
 	if out, err := run("logs", "staging"); err == nil || err.Error() != "cluster other has no nodes" {
@@ -639,10 +641,10 @@ func TestADeployLogsAndARemovalUseTheActiveClusterOrCFlag(t *testing.T) {
 	if out, err := mooctl(t, home, home, "cluster", "use", "prod"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if out, err := run("deploy"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\n") {
+	if out, err := run("deploy", "-y"); err != nil || !strings.HasSuffix(out, "Deployed web to prod\n") {
 		t.Errorf("deploy on active cluster prod: %v\n%s", err, out)
 	}
-	if out, err := run("deploy", "--remove"); err != nil || !strings.HasSuffix(out, "Removed web from prod\n") {
+	if out, err := run("deploy", "--remove", "-y"); err != nil || !strings.HasSuffix(out, "Removed web from prod\n") {
 		t.Errorf("deploy --remove: %v\n%s", err, out)
 	}
 	if _, found := c.apps["web"]; found {
@@ -679,7 +681,7 @@ func appIn(t *testing.T, deployFile string) {
 func withDomain(t *testing.T, c *fakeCluster, home, domain string) {
 	t.Helper()
 	c.dns["console."+domain] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
-	if _, stderr, err := domainOn(t, t.Context(), c, home, domain); err != nil {
+	if _, stderr, err := domainOn(t, t.Context(), c, home, "-y", domain); err != nil {
 		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
 	}
 }
@@ -689,7 +691,7 @@ func deployOn(t *testing.T, c *fakeCluster, home, docker string) (stdout, stderr
 	var out, errOut bytes.Buffer
 	env := fakeEnvFor(c, home, &out)
 	env.Stderr, env.Docker = &errOut, docker
-	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
 	return out.String(), errOut.String(), err
 }
 
@@ -706,7 +708,7 @@ func TestDeployOnAClusterWithADomainReportsADefaultHostAsItDoesAHost(t *testing.
 	golden(t, "deploy-default-host.stdout.golden", stdout)
 	golden(t, "deploy-default-host.stderr.golden", stderr)
 	want := []string{
-		"Check shop", "CheckOnCluster shop", "Deploy shop",
+		"Check shop", "CheckOnCluster shop", "Apps", "Apps", "CheckOnCluster shop", "Deploy shop",
 		"Certificate shop shop-api.c1.example.com shop.example.com shop-web.c1.example.com",
 	}
 	if calls := c.orch.made("")[setup:]; !slices.Equal(calls, want) {
@@ -731,7 +733,11 @@ func TestDeployOnAClusterWithoutADomainGoesThroughAndReportsNoDefaultHost(t *tes
 	if want := "Deployed shop to prod\nURL: https://shop.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Deploying shop to prod\nConnecting to prod...\nApplying shop...\nWaiting for shop to be ready...\n" +
+	if want := "Deploying shop to prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: create app acme/main/shop\n  Containers:\n" +
+		"    - api: image nginx, 1 replica, port 3000, hosts: default host (pending cluster domain)\n" +
+		"    - cache: image valkey, 1 replica, port 6379\n" +
+		"    - web: image nginx, 1 replica, port 80, hosts: shop.example.com, default host (pending cluster domain)\n" +
+		"Checking prod...\nApplying shop...\nWaiting for shop to be ready...\n" +
 		"  api: 0 of 1 running: starting\n  cache: 0 of 1 running: starting\n  web: 0 of 1 running: starting\n" +
 		"  api: 1 of 1 running\n  cache: 1 of 1 running\n  web: 1 of 1 running\nWaiting for certificates...\n  shop.example.com: requested\n  shop.example.com: issued\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
@@ -879,11 +885,11 @@ func TestDeployChecksTheAppOnTheClusterOnceUnderTheOperationLock(t *testing.T) {
 			locked = c.locked
 		}}
 	}
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 		t.Fatalf("mooctl deploy: %v\n%s", err, out.String())
 	}
-	if checked != 1 || !locked {
-		t.Errorf("CheckOnCluster was called %d times, with the operation lock held: %t; want once, held", checked, locked)
+	if checked != 2 || !locked {
+		t.Errorf("CheckOnCluster was called %d times, final call with the operation lock held: %t; want twice, final held", checked, locked)
 	}
 }
 
@@ -921,14 +927,11 @@ func TestADeployGivesTheDefaultHostOfTheDomainTheClusterHasAsItGetsTheOperationL
 			t.Error(err)
 		}
 	}
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
-		t.Fatalf("mooctl deploy: %v\n%s", err, errOut.String())
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err == nil || !strings.Contains(err.Error(), "domain changed") {
+		t.Fatalf("mooctl deploy when domain changed before lock: %v, want domain-changed refusal\n%s", err, errOut.String())
 	}
-	if got := c.orch.deployed["shop"].Domain; got != "c1.example.com" {
-		t.Errorf("the app was deployed under the domain %q, want the one in the cluster file as the deploy got the lock", got)
-	}
-	if want := "Deployed shop to prod\nURL: https://shop-api.c1.example.com\nURL: https://shop.example.com\nURL: https://shop-web.c1.example.com\n"; out.String() != want {
-		t.Errorf("standard output is %q, want %q", out.String(), want)
+	if len(c.orch.deployed) != 0 {
+		t.Errorf("app was deployed despite domain changing after plan: %+v", c.orch.deployed)
 	}
 }
 
@@ -944,7 +947,7 @@ func TestADeployWaitsForTheCertificatesOfAllItsHostsInOneStepAndPrintsItsResultA
 		_, said, _ = strings.Cut(stderr.String(), "Waiting for certificates")
 		early += stdout.String()
 	}
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 		t.Fatal(err)
 	}
 	if want := "...\n  shop-api.c1.example.com: requested\n  shop.example.com: requested\n  shop-web.c1.example.com: requested\n"; said != want {
@@ -964,7 +967,7 @@ func TestADeployOfAnAppWithoutHostsWaitsForNoCertificates(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, &stdout)
 	env.Stderr = &stderr
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 		t.Fatal(err)
 	}
 	if calls := c.orch.made("Certificate"); len(calls) != 0 || strings.Contains(stderr.String(), "ertificate") || stdout.String() != "Deployed web to prod\n" {
@@ -986,7 +989,7 @@ func TestADeployWarnsOfEachHostAWaitGaveUpOnInTheOrderOfItsURLs(t *testing.T) {
 				"shop-api.c1.example.com": "the challenge is pending",
 			}}}
 		}
-		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 			t.Fatal(err)
 		}
 		if want := "Warning: shop-api.c1.example.com has no certificate yet: the challenge is pending\nWarning: shop-web.c1.example.com has no certificate yet: the order is pending\n"; !strings.HasSuffix(stderr.String(), want) || strings.Count(stderr.String(), "Warning") != 2 {
@@ -1015,7 +1018,7 @@ func TestADeployInterruptedAsItsWaitForCertificatesEndsFailsWithTheInterruptOnly
 		env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
 			return certifying{Orchestrator: c.orchestrator(h), err: tc.err, before: func() { interrupt(errors.New("interrupted")) }}
 		}
-		err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy"})
+		err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "-y"})
 		if (tc.want == "") != (err == nil) || err != nil && err.Error() != tc.want {
 			t.Errorf("a deploy interrupted with %s: %v, want %q", name, err, tc.want)
 		}
@@ -1047,7 +1050,7 @@ func TestADeployWhoseCertificatesCantBeWaitedForWarnsOfEachHostAndSucceeds(t *te
 	env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
 		return certifying{Orchestrator: c.orchestrator(h), err: errors.New("the cluster doesn't answer")}
 	}
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 		t.Fatal(err)
 	}
 	if want := "Warning: api.example.com has no certificate yet: the cluster doesn't answer\nWarning: web.example.com has no certificate yet: the cluster doesn't answer\n"; !strings.HasSuffix(stderr.String(), want) {
@@ -1079,12 +1082,12 @@ func TestADeployWhoseClusterFileCantBeReadAsItGetsTheLockFailsWithNothingChecked
 		}
 	}
 	setup := len(c.orch.made(""))
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
 	if err == nil || !strings.Contains(err.Error(), "no k3s version") {
 		t.Errorf("mooctl deploy: %v, want the cluster file's error", err)
 	}
-	if calls := c.orch.made("")[setup:]; c.locked || stdout.Len() != 0 || len(c.orch.deployed) != 0 || !slices.Equal(calls, []string{"Check web"}) {
-		t.Errorf("after it: the operation lock held: %t, standard output %q, %d apps, and the calls %q; want the lock free, nothing printed or deployed, and Check alone", c.locked, stdout.String(), len(c.orch.deployed), calls)
+	if calls := c.orch.made("")[setup:]; c.locked || stdout.Len() != 0 || len(c.orch.deployed) != 0 || !slices.Equal(calls, []string{"Check web", "CheckOnCluster web", "Apps"}) {
+		t.Errorf("after it: the operation lock held: %t, standard output %q, %d apps, and the calls %q; want the lock free, nothing printed or deployed, and no locked check", c.locked, stdout.String(), len(c.orch.deployed), calls)
 	}
 }
 
@@ -1105,7 +1108,7 @@ func (o losingTheLock) lose(ctx context.Context) error {
 }
 
 func (o losingTheLock) CheckOnCluster(ctx context.Context, app model.App) error {
-	if o.check {
+	if o.check && o.c.locked {
 		if err := o.lose(ctx); err != nil {
 			return err
 		}
@@ -1132,7 +1135,7 @@ func TestADeployWhoseLockIsLostWhileItChecksTheClusterOrWaitsForACertificateEnds
 		env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
 			return losingTheLock{Orchestrator: c.orchestrator(h), c: c, check: want == "", cert: want != ""}
 		}
-		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
 		if err == nil || err.Error() != errLockLost.Error() || stdout.String() != want || strings.Contains(stderr.String(), "Warning") {
 			t.Errorf("a deploy whose lock is lost in %s: %v, printed %q and said %q; want the lost lock, %q and no warning", phase, err, stdout.String(), stderr.String(), want)
 		}
@@ -1262,7 +1265,7 @@ func TestMidDeployActiveClusterSwitchDoesNotChangeTarget(t *testing.T) {
 	env := fakeEnvFor(c, home, &stderr)
 	env.Stdout = &stdout
 	env.Docker = docker
-	if err := New(env).Run(t.Context(), []string{"mooctl", "deploy"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "deploy", "-y"}); err != nil {
 		t.Fatalf("deploy: %v\n%s", err, stderr.String())
 	}
 	if !switched {
@@ -1284,7 +1287,7 @@ func TestDeployMissingSecretHintNamesCluster(t *testing.T) {
 	env := fakeEnvFor(c, home, &stderr)
 	env.Stdout = &stdout
 	env.Docker = docker
-	err := New(env).Run(t.Context(), []string{"mooctl", "--ssh-key", filepath.Join(home, "id_ed25519"), "deploy"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "--ssh-key", filepath.Join(home, "id_ed25519"), "deploy", "-y"})
 	want := "the secret store of prod has no secret DB_PASS; add it with mooctl -c prod secret edit"
 	if err == nil || err.Error() != want {
 		t.Errorf("deploy with missing secret = %v, want %q", err, want)

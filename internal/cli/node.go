@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/urfave/cli/v3"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/interrupt"
@@ -82,6 +84,14 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	connecting := r.Step("Connecting to " + target + " for " + d.Cluster.Ref)
+	defer connecting.Fail()
+	if err := updateFromRemote(ctx, d.Path); err != nil {
+		return err
+	}
+	if d, err = clusterdir.Open(d.Path); err != nil {
+		return err
+	}
 	cp, hasCP, err := d.ControlPlane()
 	if err != nil {
 		return err
@@ -93,13 +103,6 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := notANode(d, listed, target); err != nil {
 		return err
 	}
-	connecting := r.Step("Connecting to " + target + " for " + d.Cluster.Ref)
-	connected := false
-	defer func() {
-		if !connected {
-			connecting.Fail()
-		}
-	}()
 	host, key, err := connect(ctx, env, target, nil)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -121,21 +124,6 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 		lockOn = cpClient
 	}
 
-	op, ctx, err := begin(ctx, env, d.Path, remoteHost{lockOn}, hasCP)
-	if err != nil {
-		return err
-	}
-	defer op.release()
-	if d, err = clusterdir.Open(d.Path); err != nil {
-		return err
-	}
-	if err := sameControlPlane(d, cp); err != nil {
-		return err
-	}
-	nodes, err := d.Nodes()
-	if err != nil {
-		return err
-	}
 	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
 	var known []string
 	if hasCP {
@@ -143,22 +131,23 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 	}
+	explicitName := name != ""
 	if name == "" {
-		name = freeName(nodes, known)
-	} else if slices.Contains(known, name) && !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Name == name }) {
+		name = freeName(listed, known)
+	} else if slices.Contains(known, name) && !slices.ContainsFunc(listed, func(n clusterdir.Node) bool { return n.Name == name }) {
 		return fmt.Errorf("cluster %s has a Kubernetes node %s that isn't in the cluster directory; remove it with mooctl -c %s cluster node-remove %s, or choose another name", d.Cluster.Ref, name, d.Cluster.Ref, name)
 	}
-	for _, n := range nodes {
+	for _, n := range listed {
 		if n.Name == name {
 			return fmt.Errorf("cluster %s has a node %s already; choose another name with --name", d.Cluster.Ref, name)
 		}
 	}
-	if err := notANode(d, nodes, target); err != nil {
-		return err
-	}
 
 	found, err := orch.Preflight(ctx, orchestratorHost{host}, orchestrator.NodeRequest{Name: name, ControlPlane: !hasCP, PrivateAddress: override})
 	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return fmt.Errorf("%s: %w", target, err)
 	}
 	node := clusterdir.Node{
@@ -174,9 +163,66 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 		GOMEMLIMIT:     found.GOMEMLIMIT,
 		ControlPlane:   !hasCP,
 	}
+	plannedCluster := d.Cluster
 
-	connected = true
 	connecting.Done()
+	if err := confirmPlan(ctx, env, cmd, formatNodeAddPlan(d.Cluster.Ref, node, cp.Name, plannedCluster.K3s)); err != nil {
+		return err
+	}
+
+	checking := r.Step("Checking " + d.Cluster.Ref)
+	defer checking.Fail()
+	op, ctx, err := begin(ctx, env, d.Path, remoteHost{lockOn}, hasCP)
+	if err != nil {
+		return err
+	}
+	defer op.release()
+	if d, err = clusterdir.Open(d.Path); err != nil {
+		return err
+	}
+	if err := sameControlPlane(d, cp); err != nil {
+		return err
+	}
+	if d.Cluster.K3s != plannedCluster.K3s {
+		return fmt.Errorf("%s's k3s version changed in the remote meanwhile; run again", d.Cluster.Ref)
+	}
+	nodes, err := d.Nodes()
+	if err != nil {
+		return err
+	}
+	if d.Cluster != plannedCluster {
+		orch = orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	}
+	if hasCP {
+		if known, err = clusterNodeNames(ctx, orch); err != nil {
+			return err
+		}
+	}
+	if slices.Contains(known, name) && !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Name == name }) {
+		return fmt.Errorf("cluster %s has a Kubernetes node %s that isn't in the cluster directory; remove it with mooctl -c %s cluster node-remove %s, or choose another name", d.Cluster.Ref, name, d.Cluster.Ref, name)
+	}
+	for _, n := range nodes {
+		if n.Name == name {
+			if !explicitName {
+				return fmt.Errorf("cluster %s gained node %s meanwhile; run again", d.Cluster.Ref, name)
+			}
+			return fmt.Errorf("cluster %s has a node %s already; choose another name with --name", d.Cluster.Ref, name)
+		}
+	}
+	if err := notANode(d, nodes, target); err != nil {
+		return err
+	}
+	foundNow, err := orch.Preflight(ctx, orchestratorHost{host}, orchestrator.NodeRequest{Name: name, ControlPlane: !hasCP, PrivateAddress: override})
+	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return fmt.Errorf("%s: %w", target, err)
+	}
+	if foundNow.PrivateAddress != node.PrivateAddress || foundNow.PublicAddress != node.PublicAddress || foundNow.Architecture != node.Architecture {
+		return fmt.Errorf("%s changed meanwhile; run again", target)
+	}
+	checking.Done()
 	r.Say("Adding %s to %s (%s, %s, %d MiB, %s)", name, d.Cluster.Ref, roleName(node.ControlPlane), node.Architecture, node.MemoryMiB, node.PrivateAddress)
 	var console string
 	if node.ControlPlane {
@@ -238,6 +284,9 @@ func notANode(d *clusterdir.Dir, nodes []clusterdir.Node, target string) error {
 func clusterNodeNames(ctx context.Context, orch orchestrator.Orchestrator) ([]string, error) {
 	nodes, err := orch.Nodes(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		return nil, fmt.Errorf("listing the cluster's nodes: %w", err)
 	}
 	var names []string
@@ -479,13 +528,30 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return fmt.Errorf("cluster %s has no node %s", d.Cluster.Ref, name)
 	}
-	if inDir && len(nodes) == 1 && !cmd.Bool("yes") {
-		return lastNode(d.Cluster.Ref, name)
-	}
 
 	r.Say("Removing %s from %s", name, d.Cluster.Ref)
 	connecting := r.Step("Connecting to " + d.Cluster.Ref)
 	defer connecting.Fail()
+	if err := updateFromRemote(ctx, d.Path); err != nil {
+		return err
+	}
+	if d, err = clusterdir.Open(d.Path); err != nil {
+		return err
+	}
+	cp, hasCP, err = d.ControlPlane()
+	if err != nil {
+		return err
+	}
+	nodes, err = d.Nodes()
+	if err != nil {
+		return err
+	}
+	if !hasCP {
+		if _, inDir := findNode(nodes, name); inDir {
+			return fmt.Errorf("cluster %s's directory has nodes but no control plane", d.Cluster.Ref)
+		}
+		return fmt.Errorf("cluster %s has no node %s", d.Cluster.Ref, name)
+	}
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -494,9 +560,66 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		if !unreachable {
 			return fmt.Errorf("%s: %w\nPass --unreachable to remove nodes from %s without the control plane.", d.Cluster.Ref, err, d.Cluster.Ref)
 		}
-		return removeWithoutControlPlane(ctx, env, r, connecting, d, cp, name, cmd.Bool("yes"))
+		return removeWithoutControlPlane(ctx, env, cmd, r, connecting, d, cp, nodes, name)
 	}
 	defer cpClient.Close()
+
+	plannedCluster := d.Cluster
+	n, inDir := findNode(nodes, name)
+	lastControlPlane := inDir && n.ControlPlane && len(nodes) == 1
+	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	known, err := clusterNodeNames(ctx, orch)
+	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if !lastControlPlane {
+			return err
+		}
+	}
+	onCluster := slices.Contains(known, name)
+	if !inDir && !onCluster {
+		return fmt.Errorf("cluster %s has no node %s", d.Cluster.Ref, name)
+	}
+	if inDir && n.ControlPlane {
+		if others := otherNodes(nodes, known, name); len(others) > 0 {
+			return fmt.Errorf("%s is %s's control plane, which goes last; remove %s first", name, d.Cluster.Ref, strings.Join(others, ", "))
+		}
+	}
+	var host remote
+	if !n.ControlPlane && inDir {
+		if host, err = dialNode(ctx, env, n); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			if !unreachable {
+				return fmt.Errorf("%w\nPass --unreachable to remove %s from %s anyway, leaving k3s on it.", err, name, d.Cluster.Ref)
+			}
+			host = nil
+		} else {
+			defer host.Close()
+		}
+	}
+	connecting.Done()
+
+	plan := nodeRemovePlan{
+		ref:           d.Cluster.Ref,
+		name:          name,
+		controlPlane:  inDir && n.ControlPlane,
+		target:        n.Target,
+		hostKey:       n.HostKey,
+		inDir:         inDir,
+		onCluster:     onCluster,
+		lastNode:      lastControlPlane,
+		hostReachable: inDir && (n.ControlPlane || host != nil),
+		loseVolumes:   cmd.Bool("lose-volumes"),
+	}
+	if err := confirmPlan(ctx, env, cmd, formatNodeRemovePlan(plan)); err != nil {
+		return err
+	}
+
+	checking := r.Step("Checking " + d.Cluster.Ref)
+	defer checking.Fail()
 	op, ctx, err := begin(ctx, env, d.Path, remoteHost{cpClient}, true)
 	if err != nil {
 		return err
@@ -511,62 +634,45 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if nodes, err = d.Nodes(); err != nil {
 		return err
 	}
-	n, inDir := findNode(nodes, name)
-	lastControlPlane := inDir && n.ControlPlane && len(nodes) == 1
-	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
-	known, err := clusterNodeNames(ctx, orch)
-	if err != nil && !lastControlPlane {
-		return err
+	n, inDir = findNode(nodes, name)
+	lastControlPlane = inDir && n.ControlPlane && len(nodes) == 1
+	if d.Cluster != plannedCluster {
+		orch = orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
 	}
-	onCluster := slices.Contains(known, name)
+	known, err = clusterNodeNames(ctx, orch)
+	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if !lastControlPlane {
+			return err
+		}
+	}
+	onCluster = slices.Contains(known, name)
 	if !inDir && !onCluster {
 		return fmt.Errorf("cluster %s has no node %s", d.Cluster.Ref, name)
 	}
-	if lastControlPlane && !cmd.Bool("yes") {
-		return lastNode(d.Cluster.Ref, name)
+	if inDir && n.ControlPlane {
+		if others := otherNodes(nodes, known, name); len(others) > 0 {
+			return fmt.Errorf("%s is %s's control plane, which goes last; remove %s first", name, d.Cluster.Ref, strings.Join(others, ", "))
+		}
 	}
+	if plan.inDir != inDir || (!lastControlPlane && plan.onCluster != onCluster) || (inDir && (n.Target != plan.target || !sameHostKey(n.HostKey, plan.hostKey))) {
+		return fmt.Errorf("%s on %s changed in the remote meanwhile; run again", name, d.Cluster.Ref)
+	}
+	checking.Done()
 
 	var recordOn lockHost = remoteHost{cpClient}
 	switch {
 	case inDir && n.ControlPlane:
-		var others []string
-		for _, o := range nodes {
-			if o.Name != name {
-				others = append(others, o.Name)
-			}
-		}
-		for _, k := range known {
-			if k != name && !slices.Contains(others, k) {
-				others = append(others, k)
-			}
-		}
-		if len(others) > 0 {
-			return fmt.Errorf("%s is %s's control plane, which goes last; remove %s first", name, d.Cluster.Ref, strings.Join(others, ", "))
-		}
-		connecting.Done()
 		uninstalling := r.Step("Uninstalling")
 		if err := uninstall(ctx, orch, cpClient, n); err != nil {
 			uninstalling.Fail()
-			return fmt.Errorf("uninstalling from %s: %w; run mooctl -c %s cluster node-remove --yes %s again", name, err, d.Cluster.Ref, name)
+			return fmt.Errorf("uninstalling from %s: %w; run mooctl -c %s cluster node-remove %s again", name, err, d.Cluster.Ref, name)
 		}
 		uninstalling.Done()
 		recordOn = nil
 	default:
-		var host remote
-		if inDir {
-			if host, err = dialNode(ctx, env, n); err != nil {
-				if ctx.Err() != nil {
-					return err
-				}
-				if !unreachable {
-					return fmt.Errorf("%w\nPass --unreachable to remove %s from %s anyway, leaving k3s on it.", err, name, d.Cluster.Ref)
-				}
-				host = nil
-			} else {
-				defer host.Close()
-			}
-		}
-		connecting.Done()
 		var on orchestrator.Host
 		if host != nil {
 			on = orchestratorHost{host}
@@ -589,6 +695,9 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		case errors.As(err, &held):
 			return fmt.Errorf("%w; pass --lose-volumes to remove it anyway", err)
 		case err != nil && last == orchestrator.Uninstalling:
+			if cmd.Bool("lose-volumes") {
+				return fmt.Errorf("%w; run mooctl -c %s cluster node-remove --lose-volumes %s again", err, d.Cluster.Ref, name)
+			}
 			return fmt.Errorf("%w; run mooctl -c %s cluster node-remove %s again", err, d.Cluster.Ref, name)
 		case err != nil:
 			return err
@@ -612,6 +721,28 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
+func otherNodes(nodes []clusterdir.Node, known []string, name string) []string {
+	var others []string
+	for _, o := range nodes {
+		if o.Name != name {
+			others = append(others, o.Name)
+		}
+	}
+	for _, k := range known {
+		if k != name && !slices.Contains(others, k) {
+			others = append(others, k)
+		}
+	}
+	return others
+}
+
+func sameHostKey(a, b ssh.PublicKey) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return bytes.Equal(a.Marshal(), b.Marshal())
+}
+
 func findNode(nodes []clusterdir.Node, name string) (clusterdir.Node, bool) {
 	i := slices.IndexFunc(nodes, func(n clusterdir.Node) bool { return n.Name == name })
 	if i < 0 {
@@ -620,11 +751,44 @@ func findNode(nodes []clusterdir.Node, name string) (clusterdir.Node, bool) {
 	return nodes[i], true
 }
 
-func lastNode(ref, name string) error {
-	return fmt.Errorf("%s is %s's last node: removing it removes %s's k3s and everything running on it; pass --yes to remove it", name, ref, ref)
-}
+func removeWithoutControlPlane(ctx context.Context, env Env, cmd *cli.Command, r *tui.Report, connecting *tui.Step, d *clusterdir.Dir, cp clusterdir.Node, nodes []clusterdir.Node, name string) error {
+	defer connecting.Fail()
+	n, ok := findNode(nodes, name)
+	if !ok {
+		return fmt.Errorf("cluster %s has no node %s", d.Cluster.Ref, name)
+	}
+	if n.ControlPlane && len(nodes) > 1 {
+		return fmt.Errorf("%s is %s's control plane, which goes last; remove the other %s first, with --unreachable", name, d.Cluster.Ref, plural(len(nodes)-1, "node"))
+	}
+	host, err := dialNode(ctx, env, n)
+	if ctx.Err() != nil {
+		if err == nil {
+			host.Close()
+		}
+		return context.Cause(ctx)
+	}
+	if err == nil {
+		defer host.Close()
+	}
+	connecting.Done()
 
-func removeWithoutControlPlane(ctx context.Context, env Env, r *tui.Report, connecting *tui.Step, d *clusterdir.Dir, cp clusterdir.Node, name string, yes bool) error {
+	plan := nodeRemovePlan{
+		ref:           d.Cluster.Ref,
+		name:          name,
+		controlPlane:  n.ControlPlane,
+		target:        n.Target,
+		hostKey:       n.HostKey,
+		inDir:         true,
+		lastNode:      len(nodes) == 1,
+		withoutCP:     true,
+		hostReachable: err == nil,
+	}
+	if err := confirmPlan(ctx, env, cmd, formatNodeRemovePlan(plan)); err != nil {
+		return err
+	}
+
+	checking := r.Step("Checking " + d.Cluster.Ref)
+	defer checking.Fail()
 	op, ctx, err := begin(ctx, env, d.Path, nil, false)
 	if err != nil {
 		return err
@@ -636,39 +800,27 @@ func removeWithoutControlPlane(ctx context.Context, env Env, r *tui.Report, conn
 	if err := sameControlPlane(d, cp); err != nil {
 		return err
 	}
-	nodes, err := d.Nodes()
-	if err != nil {
+	if nodes, err = d.Nodes(); err != nil {
 		return err
 	}
-	n, ok := findNode(nodes, name)
+	n, ok = findNode(nodes, name)
 	if !ok {
 		return fmt.Errorf("cluster %s has no node %s", d.Cluster.Ref, name)
 	}
 	if n.ControlPlane && len(nodes) > 1 {
 		return fmt.Errorf("%s is %s's control plane, which goes last; remove the other %s first, with --unreachable", name, d.Cluster.Ref, plural(len(nodes)-1, "node"))
 	}
-	if len(nodes) == 1 && !yes {
-		return lastNode(d.Cluster.Ref, name)
+	if n.Target != plan.target || !sameHostKey(n.HostKey, plan.hostKey) {
+		return fmt.Errorf("%s on %s changed in the remote meanwhile; run again", name, d.Cluster.Ref)
 	}
-	host, err := dialNode(ctx, env, n)
-	if ctx.Err() != nil {
-		if err == nil {
-			host.Close()
-		}
-		return context.Cause(ctx)
-	}
-	connecting.Done()
-	if err == nil {
+	checking.Done()
+
+	if host != nil {
 		uninstalling := r.Step("Uninstalling")
 		err = uninstall(ctx, orchestratorOf(env, d.Cluster, cp.PrivateAddress, nil), host, n)
-		host.Close()
 		if err != nil {
 			uninstalling.Fail()
-			flags := "--unreachable "
-			if len(nodes) == 1 {
-				flags += "--yes "
-			}
-			return fmt.Errorf("uninstalling from %s: %w; run mooctl -c %s cluster node-remove %s%s again", name, err, d.Cluster.Ref, flags, name)
+			return fmt.Errorf("uninstalling from %s: %w; run mooctl -c %s cluster node-remove --unreachable %s again", name, err, d.Cluster.Ref, name)
 		}
 		uninstalling.Done()
 	} else {

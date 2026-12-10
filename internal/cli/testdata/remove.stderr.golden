@@ -1,4 +1,10 @@
 Connecting to prod...
+Plan for cluster prod:
+  Action: remove app acme/main/web
+  Containers deleted: api, web
+  Volumes deleted: none
+  Registry images removed: none
+Checking prod...
 Removing web from prod...
   api: 1 replica stopping
   web: 1 replica stopping

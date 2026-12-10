@@ -6,9 +6,14 @@ Looking up console.c1.example.com...
 Error: console.c1.example.com doesn't resolve; create the DNS records
   *.c1.example.com  A  192.0.2.10
 and run again
-$ mooctl cluster domain c1.example.com
+$ mooctl cluster domain c1.example.com -y
 Giving prod the domain c1.example.com
 Looking up console.c1.example.com...
+Plan for cluster prod:
+  Domain: none -> c1.example.com
+  Console URL: https://console.c1.example.com
+  Resolved IP: 192.0.2.10
+  Default hosts: containers with default_host served under *.c1.example.com
 Connecting to prod...
 Adding the console's route at console.c1.example.com...
 Waiting for https://console.c1.example.com/console/login to answer...
@@ -16,26 +21,51 @@ Serving the default hosts under c1.example.com...
 Cluster domain: c1.example.com
 $ mooctl cluster domain 
 c1.example.com
-$ mooctl cluster domain c1.example.com
+$ mooctl cluster domain c1.example.com -y
 Giving prod the domain c1.example.com
+Plan for cluster prod:
+  Domain: c1.example.com (unchanged)
+  Console URL: https://console.c1.example.com
+  Default hosts: served under *.c1.example.com
 Connecting to prod...
 Adding the console's route at console.c1.example.com...
 Serving the default hosts under c1.example.com...
 c1.example.com is the cluster domain of prod already
 $ mooctl cluster domain c2.example.com
-Error: the cluster domain of prod is c1.example.com: changing it moves the console and every default host to c2.example.com; pass --yes to change it
+Moving prod from the domain c1.example.com to c2.example.com
+Looking up console.c2.example.com...
+Plan for cluster prod:
+  Domain: c1.example.com -> c2.example.com
+  Console URL: https://console.c2.example.com
+  Resolved IP: 192.0.2.10
+  Default hosts: moved from *.c1.example.com to *.c2.example.com
+Error: mooctl cluster domain asks for confirmation on a terminal, and there is none; pass -y or --yes to apply without asking
 $ mooctl cluster domain c2.example.com --yes
 Moving prod from the domain c1.example.com to c2.example.com
 Looking up console.c2.example.com...
+Plan for cluster prod:
+  Domain: c1.example.com -> c2.example.com
+  Console URL: https://console.c2.example.com
+  Resolved IP: 192.0.2.10
+  Default hosts: moved from *.c1.example.com to *.c2.example.com
 Connecting to prod...
 Adding the console's route at console.c2.example.com...
 Waiting for https://console.c2.example.com/console/login to answer...
 Serving the default hosts under c2.example.com...
 Cluster domain: c2.example.com
 $ mooctl cluster domain --remove
-Error: removing the cluster domain of prod, c2.example.com, takes the console's name and every default host away; pass --yes to remove it
+Removing the domain c2.example.com from prod
+Plan for cluster prod:
+  Domain: c2.example.com -> none
+  Console URL: removed (was https://console.c2.example.com)
+  Default hosts: removed (was *.c2.example.com)
+Error: mooctl cluster domain asks for confirmation on a terminal, and there is none; pass -y or --yes to apply without asking
 $ mooctl cluster domain --remove --yes
 Removing the domain c2.example.com from prod
+Plan for cluster prod:
+  Domain: c2.example.com -> none
+  Console URL: removed (was https://console.c2.example.com)
+  Default hosts: removed (was *.c2.example.com)
 Connecting to prod...
 Removing the console's route at console.c2.example.com...
 Removing the default hosts...
@@ -44,6 +74,10 @@ $ mooctl cluster domain
 Error: cluster prod has no cluster domain; set one with mooctl -c prod cluster domain <domain>
 $ mooctl cluster domain --remove --yes
 Removing the domain of prod
+Plan for cluster prod:
+  Domain: none (unchanged)
+  Console URL: removed
+  Default hosts: removed
 Connecting to prod...
 Removing the console's route at any name...
 Removing the default hosts...
@@ -59,7 +93,7 @@ USAGE:
 
 OPTIONS:
    --remove    remove the cluster's domain, and with it the console's name and every default host
-   --yes       change the cluster's domain, or remove it
+   --yes, -y   apply the plan without asking for confirmation
    --help, -h  show help
 
 GLOBAL OPTIONS:

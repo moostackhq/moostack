@@ -75,6 +75,8 @@ type Container struct {
 	StopDelay   int
 }
 
+func (c Container) Recreate() bool { return len(c.Volumes) > 0 && !c.Rolling }
+
 type Volume struct {
 	Name, Path string
 }
@@ -110,6 +112,8 @@ type AppState struct {
 	Environment string
 	Name        string
 	Ready, Want int
+	Containers  []string
+	Volumes     []string
 	Images      []string
 	Hosts       []string
 }

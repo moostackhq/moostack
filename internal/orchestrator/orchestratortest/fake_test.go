@@ -543,8 +543,9 @@ func TestTheFakesAppHasEachImageOnceAndOneReplicaOfAContainerThatDoesntSay(t *te
 	}
 	want := model.AppState{
 		Project: "acme", Environment: "main", Name: "shop", Ready: 4, Want: 4,
-		Images: []string{"example.test/web:1", "example.test/worker:1"},
-		Hosts:  []string{"shop.example.test", "admin.example.test"},
+		Containers: []string{"admin", "web", "worker"},
+		Images:     []string{"example.test/web:1", "example.test/worker:1"},
+		Hosts:      []string{"shop.example.test", "admin.example.test"},
 	}
 	if len(apps) != 1 || !reflect.DeepEqual(apps[0], want) {
 		t.Errorf("Apps: %+v, want %+v", apps, want)

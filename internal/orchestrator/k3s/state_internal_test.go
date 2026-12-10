@@ -1,6 +1,7 @@
 package k3s
 
 import (
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -131,5 +132,19 @@ func TestNodeStateOfMapsAllReadinessAndCordonedCombinations(t *testing.T) {
 				t.Errorf("nodeStateOf.Readiness=%v disagrees with nodeReady=%t", got.Readiness, nodeReady(&tc.node))
 			}
 		})
+	}
+}
+
+func TestAppendVolume(t *testing.T) {
+	var vols []string
+	appendVolume(&vols, "", "shop-")
+	appendVolume(&vols, "shop-", "shop-")
+	appendVolume(&vols, "shop-db-data", "shop-")
+	appendVolume(&vols, "shop-db-data", "shop-")
+	appendVolume(&vols, "shop-shop-data", "shop-")
+	appendVolume(&vols, "shared-cache", "shop-")
+	want := []string{"db-data", "shop-data", "shared-cache"}
+	if !slices.Equal(vols, want) {
+		t.Errorf("appendVolume = %q, want %q", vols, want)
 	}
 }

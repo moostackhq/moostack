@@ -34,7 +34,7 @@ func removing(t *testing.T, c *fakeCluster, home string, args ...string) (stdout
 	var out, errs bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr = &out, &errs
-	err = New(env).Run(t.Context(), append([]string{"mooctl", "-c", "prod", "deploy", "--remove"}, args...))
+	err = New(env).Run(t.Context(), append([]string{"mooctl", "-c", "prod", "deploy", "--remove", "-y"}, args...))
 	return out.String(), errs.String(), err
 }
 
@@ -50,7 +50,7 @@ func TestDeployRemove(t *testing.T) {
 	}
 	golden(t, "remove.stdout.golden", stdout)
 	golden(t, "remove.stderr.golden", stderr)
-	if calls, want := c.orch.made("")[before:], []string{"Apps", "Remove web"}; !slices.Equal(calls, want) {
+	if calls, want := c.orch.made("")[before:], []string{"Apps", "Apps", "Remove web"}; !slices.Equal(calls, want) {
 		t.Errorf("the calls to the orchestrator were %q, want %q", calls, want)
 	}
 	if _, found := c.apps["web"]; found || c.locked {
@@ -76,7 +76,7 @@ func TestDeployRemoveUsesActiveClusterOrCFlagAndRefusesClusterInDeployFile(t *te
 		err := New(env).Run(t.Context(), append([]string{"mooctl"}, args...))
 		return out.String(), err
 	}
-	if out, err := run("deploy"); err != nil {
+	if out, err := run("deploy", "-y"); err != nil {
 		t.Fatalf("deploy: %v\n%s", err, out)
 	}
 	if out, err := run("deploy", "--remove", "staging"); err == nil || !strings.Contains(err.Error(), "deploy.staging.yaml: cluster:") {
@@ -88,7 +88,7 @@ func TestDeployRemoveUsesActiveClusterOrCFlagAndRefusesClusterInDeployFile(t *te
 	if _, found := c.apps["web"]; !found {
 		t.Fatal("a refused removal removed the app from prod's cluster")
 	}
-	if out, err := run("deploy", "--remove"); err != nil || !strings.HasSuffix(out, "Removed web from prod\n") {
+	if out, err := run("deploy", "--remove", "-y"); err != nil || !strings.HasSuffix(out, "Removed web from prod\n") {
 		t.Errorf("deploy --remove: %v\n%s", err, out)
 	}
 	if _, found := c.apps["web"]; found {
@@ -178,12 +178,18 @@ func TestARemovalWhoseLockIsLostWhileItLooksForTheAppRemovesNothing(t *testing.T
 	t.Chdir(webApp(t))
 	mustRun(t, c, home, "deploy")
 	c.orch.onApps = func() {
+		c.mu.Lock()
+		locked := c.locked
+		c.mu.Unlock()
+		if !locked {
+			return
+		}
 		c.lock.Close()
 		time.Sleep(100 * time.Millisecond)
 	}
 	stdout, stderr, err := removing(t, c, home, "prod")
-	if err == nil || stdout != "" || stderr != "Connecting to prod...\n" {
-		t.Errorf("deploy --remove: %v, printed %q and %q, want a failure and the one step", err, stdout, stderr)
+	if err == nil || stdout != "" || !strings.HasSuffix(stderr, "Checking prod...\n") {
+		t.Errorf("deploy --remove: %v, printed %q and %q, want a failure at Checking", err, stdout, stderr)
 	}
 	if calls := c.orch.made("Remove"); len(calls) != 0 || c.apps["web"] == nil {
 		t.Errorf("the removal went on without its lock, by the calls %q", calls)
@@ -218,7 +224,8 @@ func TestARemovalThatFailsOnTheClusterSaysWhyAndRunAgainFinishes(t *testing.T) {
 	if err == nil || err.Error() != "removing web: it is still there" {
 		t.Errorf("deploy --remove: %v, want the orchestrator's error", err)
 	}
-	if stdout != "" || stderr != "Connecting to prod...\nRemoving web from prod...\n" || c.locked {
+	wantStderr := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: web\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\nRemoving web from prod...\n"
+	if stdout != "" || stderr != wantStderr || c.locked {
 		t.Errorf("the failed removal printed %q on stdout and %q on stderr, and holds the lock: %t", stdout, stderr, c.locked)
 	}
 	c.orch.Fail("Remove", nil)
@@ -262,7 +269,7 @@ func TestARemovalInterruptedEndsWithItsCause(t *testing.T) {
 	ctx, interrupt := context.WithCancelCause(t.Context())
 	c.orch.onRemove = func() { interrupt(errors.New("interrupted")) }
 	var out bytes.Buffer
-	err := New(fakeEnvFor(c, home, &out)).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
+	err := New(fakeEnvFor(c, home, &out)).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y", "prod"})
 	if err == nil || err.Error() != "interrupted" || strings.Contains(out.String(), "Removed") {
 		t.Errorf("deploy --remove: %v, printed %q, want the interrupt and no result", err, out.String())
 	}
@@ -281,8 +288,13 @@ func TestARemovalCutWhileTheRegistryIsAskedEndsWithItsCauseAndRemovesNothing(t *
 			defer interrupt(nil)
 			images := ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0)))
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				cut(c, interrupt)
-				time.Sleep(200 * time.Millisecond)
+				c.mu.Lock()
+				locked := c.locked
+				c.mu.Unlock()
+				if locked {
+					cut(c, interrupt)
+					time.Sleep(200 * time.Millisecond)
+				}
 				images.ServeHTTP(w, r)
 			}))
 			t.Cleanup(server.Close)
@@ -290,11 +302,12 @@ func TestARemovalCutWhileTheRegistryIsAskedEndsWithItsCauseAndRemovesNothing(t *
 			var out, errs bytes.Buffer
 			env := fakeEnvFor(c, home, nil)
 			env.Stdout, env.Stderr = &out, &errs
-			err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
+			err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y", "prod"})
 			if err == nil || err.Error() != name {
 				t.Errorf("deploy --remove: %v, want %q alone", err, name)
 			}
-			if c.apps["web"] == nil || len(c.orch.made("Remove")) != 0 || out.String() != "" || errs.String() != "Connecting to prod...\nRemoving web from prod...\n" {
+			wantErrs := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: web\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\n"
+			if c.apps["web"] == nil || len(c.orch.made("Remove")) != 0 || out.String() != "" || errs.String() != wantErrs {
 				t.Errorf("the removal cut at the registry made the calls %q and printed %q and %q", c.orch.made("Remove"), out.String(), errs.String())
 			}
 		})
@@ -310,11 +323,11 @@ func TestARemovalInterruptedWhileTheReplicasStopSaysThroughAPipeWhatStillStopped
 	var out, errs bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr = &out, &errs
-	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "prod"})
+	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y", "prod"})
 	if err == nil || err.Error() != "interrupted" || out.String() != "" {
 		t.Errorf("deploy --remove: %v, printed %q, want the interrupt and no result", err, out.String())
 	}
-	if want := "Connecting to prod...\nRemoving web from prod...\n  api: 1 replica stopping\n  web: 1 replica stopping\n"; errs.String() != want {
+	if want := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\nRemoving web from prod...\n  api: 1 replica stopping\n  web: 1 replica stopping\n"; errs.String() != want {
 		t.Errorf("the interrupted removal said\n%s\nwant\n%s", errs.String(), want)
 	}
 }
@@ -984,8 +997,8 @@ func TestARemovalCutWhileItLooksForWhatToRemoveEndsWithTheCauseAlone(t *testing.
 			},
 			"interrupted": func(_ *fakeCluster, interrupt context.CancelCauseFunc) { interrupt(errors.New("interrupted")) },
 		} {
-			for _, args := range [][]string{{"cluster", "environment", "remove", "acme/main"}, {"deploy", "--remove"}} {
-				if args[0] == "deploy" && call == "its second look" {
+			for _, args := range [][]string{{"cluster", "environment", "remove", "acme/main"}, {"deploy", "--remove", "-y"}} {
+				if args[0] == "deploy" && call == "its first look" && cause != "interrupted" {
 					continue
 				}
 				t.Run(call+", "+cause+", "+args[0], func(t *testing.T) {
@@ -1012,7 +1025,8 @@ func TestARemovalCutWhileItLooksForWhatToRemoveEndsWithTheCauseAlone(t *testing.
 					if err == nil || err.Error() != cause {
 						t.Errorf("mooctl %s cut at %s: %v, want %q alone", strings.Join(args, " "), call, err, cause)
 					}
-					if asked := strings.Contains(out.String(), "to remove it: "); !strings.HasPrefix(out.String(), "Connecting to prod...\n") || asked != (call == "its second look") || strings.Contains(out.String(), "Remov"+"ing web") || len(c.orch.made("Remove")) != 0 || c.locked {
+					asked := strings.Contains(out.String(), "to remove it: ") || strings.Contains(out.String(), "Plan for cluster prod:")
+					if !strings.HasPrefix(out.String(), "Connecting to prod...\n") || asked != (call == "its second look") || strings.Contains(out.String(), "Remov"+"ing web") || len(c.orch.made("Remove")) != 0 || c.locked {
 						t.Errorf("the command cut as it looked printed %q, made the calls %q, and holds the lock: %t", out.String(), c.orch.made("Remove"), c.locked)
 					}
 				})

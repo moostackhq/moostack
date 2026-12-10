@@ -2108,8 +2108,9 @@ func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
 	}
 	want := model.AppState{
 		Project: projectOf(name), Environment: environmentOf(name), Name: name, Ready: 0, Want: 4,
-		Images: []string{"example.test/worker:1", "example.test/web:1"},
-		Hosts:  []string{name + ".example.test"},
+		Containers: []string{"cron", "web", "worker"},
+		Images:     []string{"example.test/worker:1", "example.test/web:1"},
+		Hosts:      []string{name + ".example.test"},
 	}
 	if got, _ := appNamed(t, b, name); !reflect.DeepEqual(got, want) {
 		t.Errorf("the app with no pod ready is\n%+v, want\n%+v", got, want)
@@ -2132,13 +2133,41 @@ func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
 	}
 }
 
+func TestAppsListsContainersAndVolumesIncludingRetainedVolumes(t *testing.T) {
+	t.Parallel()
+	b := deployer(t)
+	name := unique("appvols")
+	cleared(t, name)
+	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{
+		{Name: "web", Image: "example.test/web:1", Replicas: 1},
+		{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+	}}
+	deploy(t, b, app)
+	got, ok := appNamed(t, b, name)
+	if !ok {
+		t.Fatalf("Apps lacks %s", name)
+	}
+	if !slices.Equal(got.Containers, []string{"db", "web"}) || !slices.Equal(got.Volumes, []string{"db-data"}) {
+		t.Errorf("got containers=%q volumes=%q, want [db web] and [db-data]", got.Containers, got.Volumes)
+	}
+	app.Containers = []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1}}
+	deploy(t, b, app)
+	got, ok = appNamed(t, b, name)
+	if !ok {
+		t.Fatalf("Apps lacks %s after redeploy", name)
+	}
+	if !slices.Equal(got.Containers, []string{"web"}) || !slices.Equal(got.Volumes, []string{"db-data"}) {
+		t.Errorf("after redeploy got containers=%q volumes=%q, want [web] and [db-data]", got.Containers, got.Volumes)
+	}
+}
+
 func TestAnAppHasTheReplicasOfItsStatefulSetsAndDaemonSetsToo(t *testing.T) {
 	t.Parallel()
 	b := deployer(t)
 	name := unique("sets")
 	deploy(t, b, web(name, 1))
 	own(t, name, statefulSet, daemonSet)
-	want := model.AppState{Project: projectOf(name), Environment: environmentOf(name), Name: name, Ready: 4, Want: 4, Images: []string{"example.test/web:1", "example.test/db", "example.test/agent"}}
+	want := model.AppState{Project: projectOf(name), Environment: environmentOf(name), Name: name, Ready: 4, Want: 4, Containers: []string{"agent", "db", "web"}, Images: []string{"example.test/web:1", "example.test/db", "example.test/agent"}}
 	var got model.AppState
 	for until := time.Now().Add(30 * time.Second); time.Now().Before(until); time.Sleep(200 * time.Millisecond) {
 		var ok bool
@@ -2217,7 +2246,7 @@ spec:
     - host: `+name+`.example.test
       http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: web, port: {number: 80}}}}]}
     - http: {paths: [{path: /any, pathType: Prefix, backend: {service: {name: web, port: {number: 80}}}}]}`)
-	want := model.AppState{Project: projectOf(name), Environment: environmentOf(name), Name: name, Ready: 0, Want: 1, Images: []string{"example.test/web", "example.test/agent"}, Hosts: []string{name + ".example.test"}}
+	want := model.AppState{Project: projectOf(name), Environment: environmentOf(name), Name: name, Ready: 0, Want: 1, Containers: []string{"agent", "web"}, Images: []string{"example.test/web", "example.test/agent"}, Hosts: []string{name + ".example.test"}}
 	var got model.AppState
 	for until := time.Now().Add(30 * time.Second); time.Now().Before(until); time.Sleep(200 * time.Millisecond) {
 		if got, _ = appNamed(t, b, name); reflect.DeepEqual(got, want) {

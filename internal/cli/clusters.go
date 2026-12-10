@@ -238,25 +238,14 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 }
 
 func readName(ctx context.Context, t terminal.Terminal, of string) (string, error) {
-	type answer struct {
-		line string
-		err  error
-	}
-	answered := make(chan answer, 1)
-	go func() {
-		line, err := t.ReadLine()
-		answered <- answer{line, err}
-	}()
-	select {
-	case a := <-answered:
-		if a.err != nil {
-			return "", fmt.Errorf("reading the %s's name: %w", of, a.err)
+	line, err := readTerminalLine(ctx, t)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", context.Cause(ctx)
 		}
-		return strings.TrimSpace(a.line), nil
-	case <-ctx.Done():
-		fmt.Fprintln(t)
-		return "", context.Cause(ctx)
+		return "", fmt.Errorf("reading the %s's name: %w", of, err)
 	}
+	return strings.TrimSpace(line), nil
 }
 
 func forgetCluster(env Env, ref clusterdir.Ref, dir string) error {

@@ -270,12 +270,13 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 		}
 		return joiningConn{r.(*fakeConn), api.Listener.Addr().String(), kubeconfig, &asked}, k, nil
 	}
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "root@h2"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h2"})
 	if err == nil || err.Error() != "installing k3s: exit 1: no network" {
 		t.Fatalf("node-add through the k3s backend, of a host whose install fails: %v\n%s", err, out.String())
 	}
-	if want := "Connecting to root@h2 for prod...\nAdding node2 to prod (node, amd64, 1966 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading k3s " + K3sVersion + "\nUninstalling...\n"; out.String() != want {
-		t.Errorf("output:\n%s\nwant:\n%s", out.String(), want)
+	wantWire := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1966 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: none\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1966 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading k3s " + K3sVersion + "\nUninstalling...\n"
+	if out.String() != wantWire {
+		t.Errorf("output:\n%s\nwant:\n%s", out.String(), wantWire)
 	}
 	all := strings.Join(asked, "\n")
 	for what, want := range map[string]string{

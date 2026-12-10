@@ -54,9 +54,6 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	was := d.Cluster.Domain
-	if err := needsYes(d, domain, cmd.Bool("yes")); err != nil {
-		return err
-	}
 	cp, ok, err := d.ControlPlane()
 	if err != nil {
 		return err
@@ -104,6 +101,10 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 		looking.Done()
+	}
+
+	if err := confirmPlan(ctx, env, cmd, formatDomainPlan(d.Cluster.Ref, was, domain, resolved, nodes)); err != nil {
+		return err
 	}
 
 	connecting := r.Step("Connecting to " + d.Cluster.Ref)
@@ -211,25 +212,9 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-func needsYes(d *clusterdir.Dir, domain string, yes bool) error {
-	was := d.Cluster.Domain
-	switch {
-	case yes:
-		return nil
-	case domain == "":
-		if was == "" {
-			return fmt.Errorf("removing the cluster domain of %s takes the console's name and every default host away; pass --yes to remove it", d.Cluster.Ref)
-		}
-		return fmt.Errorf("removing the cluster domain of %s, %s, takes the console's name and every default host away; pass --yes to remove it", d.Cluster.Ref, was)
-	case was != "" && was != domain:
-		return fmt.Errorf("the cluster domain of %s is %s: changing it moves the console and every default host to %s; pass --yes to change it", d.Cluster.Ref, was, domain)
-	}
-	return nil
-}
-
 func again(ref, domain string) string {
 	if domain == "" {
-		return "mooctl -c " + ref + " cluster domain --remove --yes"
+		return "mooctl -c " + ref + " cluster domain --remove"
 	}
 	return "mooctl -c " + ref + " cluster domain " + domain
 }
@@ -263,14 +248,18 @@ func inStep(r *tui.Report, what string, do func() error) error {
 }
 
 func lookup(ctx context.Context, env Env, host string) ([]netip.Addr, error) {
+	var resolved []netip.Addr
+	var err error
 	if env.Lookup != nil {
-		return env.Lookup(ctx, host)
+		resolved, err = env.Lookup(ctx, host)
+	} else {
+		resolved, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	}
-	resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	out := make([]netip.Addr, len(resolved))
 	for i, a := range resolved {
-		resolved[i] = a.Unmap()
+		out[i] = a.Unmap()
 	}
-	return resolved, err
+	return out, err
 }
 
 func recordToCreate(domain string, nodes []clusterdir.Node) error {

@@ -112,7 +112,7 @@ func TestDeployRunsTheBuildByDigestOnEveryArchitecture(t *testing.T) {
 	var out strings.Builder
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr, env.Docker = &out, &out, docker
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 
@@ -216,7 +216,7 @@ func TestDeployOfImagesOnlyBuildsNothing(t *testing.T) {
 	env := fakeEnvFor(c, home, nil)
 	var out strings.Builder
 	env.Stdout, env.Stderr, env.Docker = &out, &out, filepath.Join(t.TempDir(), "no-docker")
-	if err := New(env).Run(t.Context(), []string{"mooctl", "deploy"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "deploy", "-y"}); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	if got := imageOf(t, c, "cache"); got != "valkey/valkey:8" {
@@ -274,7 +274,7 @@ func TestARailpackWithoutAPinnedFrontendIsRefused(t *testing.T) {
 	var out strings.Builder
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr, env.Docker, env.Railpack = &out, &out, docker, railpack
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
 	if err == nil || !strings.Contains(err.Error(), "railpack is 0.44.0; mooctl builds with Railpack 0.43.0") {
 		t.Errorf("deploy = %v\n%s", err, out.String())
 	}
@@ -285,7 +285,7 @@ func deployWith(t *testing.T, c *fakeCluster, home, docker string, args ...strin
 	var out strings.Builder
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr, env.Docker = &out, &out, docker
-	if err := New(env).Run(t.Context(), append([]string{"mooctl", "-c", "prod", "deploy"}, args...)); err != nil {
+	if err := New(env).Run(t.Context(), append([]string{"mooctl", "-c", "prod", "deploy", "-y"}, args...)); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	return out.String()
@@ -322,7 +322,7 @@ func TestTheRegistryKeepsTheImageThatRuns(t *testing.T) {
 	var out strings.Builder
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr, env.Docker = &out, &out, docker
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err == nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err == nil {
 		t.Fatalf("a deploy that doesn't become ready passed:\n%s", out.String())
 	}
 	repo, _ := name.NewRepository(c.registry+"/acme/main/web/web", name.Insecure)
