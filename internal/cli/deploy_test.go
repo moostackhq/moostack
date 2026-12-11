@@ -1397,3 +1397,83 @@ containers:
 		}
 	})
 }
+
+func TestDeployLogsAndRemoveVersionCompatibility(t *testing.T) {
+	c, home := deployingProd(t)
+	dir := t.TempDir()
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("deploy.yaml", "version: \"1.0\"\nproject: acme\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n")
+	write("deploy.prod.yaml", "environment: prod\n")
+	t.Chdir(dir)
+
+	mustRun(t, c, home, "deploy", "prod")
+	c.orch.Logged = map[model.AppRef]string{
+		{Project: "acme", Environment: "prod", Name: "web"}: "[pod/web-1/web] hello\n",
+	}
+
+	write("deploy.yaml", "version: \"1.5\"\nproject: acme\nenvironment: main\nname: web\ndatabases: {db: {engine: postgres}}\ncontainers: {web: {image: nginx}}\n")
+	write("deploy.prod.yaml", "environment: prod\ndatabases: {db: {size: 10Gi}}\n")
+
+	before := len(c.orch.made(""))
+	var out bytes.Buffer
+	err := New(fakeEnvFor(c, home, &out)).Run(t.Context(), []string{"mooctl", "deploy", "-y", "prod"})
+	wantUpgrade := `version: "1.5" requires a newer mooctl; this mooctl supports up to "1.0"`
+	if err == nil || !strings.Contains(err.Error(), wantUpgrade) {
+		t.Fatalf("deploy on 1.5 file = %v, want %q", err, wantUpgrade)
+	}
+	if calls := c.orch.made("")[before:]; len(calls) != 0 {
+		t.Errorf("refused deploy on 1.5 file made orchestrator calls %q", calls)
+	}
+
+	stdout, _, err := logsOn(t.Context(), c, home, "prod")
+	if err != nil || stdout != "[pod/web-1/web] hello\n" {
+		t.Fatalf("logs on 1.5 file = %v, stdout = %q", err, stdout)
+	}
+
+	stdout, _, err = removing(t, c, home, "prod")
+	if err != nil || stdout != "Removed web from prod\n" {
+		t.Fatalf("deploy --remove on 1.5 file = %v, stdout = %q", err, stdout)
+	}
+
+	for name, tc := range map[string]struct {
+		base, env, want string
+		args            []string
+	}{
+		"major 2": {
+			base: "version: \"2.0\"\nproject: acme\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n",
+			want: `version: "2.0" isn't a version this mooctl reads`,
+		},
+		"integer 1": {
+			base: "version: 1\nproject: acme\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n",
+			want: `version: give a quoted "major.minor" string, such as "1.0"`,
+		},
+		"version in env file": {
+			base: "version: \"1.0\"\nproject: acme\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n",
+			env:  "version: \"1.0\"\nenvironment: prod\n",
+			args: []string{"prod"},
+			want: "deploy.prod.yaml: version: deploy.yaml gives it",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			write("deploy.yaml", tc.base)
+			if tc.env != "" {
+				write("deploy.prod.yaml", tc.env)
+			}
+			for _, cmdArgs := range [][]string{
+				append([]string{"deploy", "-y"}, tc.args...),
+				append([]string{"logs"}, tc.args...),
+				append([]string{"deploy", "--remove", "-y"}, tc.args...),
+			} {
+				var buf bytes.Buffer
+				err := New(fakeEnvFor(c, home, &buf)).Run(t.Context(), append([]string{"mooctl", "-c", "prod"}, cmdArgs...))
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%v = %v, want error containing %q", cmdArgs, err, tc.want)
+				}
+			}
+		})
+	}
+}

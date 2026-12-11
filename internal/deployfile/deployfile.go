@@ -25,7 +25,11 @@ func EnvironmentFileName(environment string) string {
 
 const defaultStopDelay = 5
 
-const Version = 1
+const (
+	Version        = "1.0"
+	supportedMajor = "1"
+	supportedMinor = 0
+)
 
 type File struct {
 	App     model.App
@@ -317,16 +321,57 @@ func containerItemSubfield(container, key, item, sub string) string {
 	return containerField(container, key) + ": " + safeLabel(item) + ": " + sub
 }
 
-func checkVersion(n yaml.Node) error {
+type fileVersion struct {
+	raw       string
+	supported bool
+}
+
+func isCanonicalUint(s string) bool {
+	if s == "" {
+		return false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseVersion(s string) (major, minor string, ok bool) {
+	major, minor, found := strings.Cut(s, ".")
+	if !found || !isCanonicalUint(major) || !isCanonicalUint(minor) {
+		return "", "", false
+	}
+	return major, minor, true
+}
+
+func checkVersion(n yaml.Node) (fileVersion, error) {
 	if n.IsZero() {
-		return nil
+		return fileVersion{raw: Version, supported: true}, nil
 	}
-	v, err := strconv.Atoi(n.Value)
-	if n.Kind != yaml.ScalarNode || n.Tag != "!!int" || err != nil {
-		return fmt.Errorf("version: give a whole number, such as %d", Version)
+	v := aliased(&n)
+	var major, minorStr string
+	var ok bool
+	if v != nil && v.Kind == yaml.ScalarNode && v.Tag == "!!str" {
+		major, minorStr, ok = parseVersion(v.Value)
 	}
-	if v != Version {
-		return fmt.Errorf("version: %d isn't a version this mooctl reads", v)
+	if !ok {
+		return fileVersion{}, fmt.Errorf(`version: give a quoted "major.minor" string, such as %q`, Version)
+	}
+	if major != supportedMajor {
+		return fileVersion{}, fmt.Errorf("version: %q isn't a version this mooctl reads", v.Value)
+	}
+	minor, err := strconv.Atoi(minorStr)
+	return fileVersion{raw: v.Value, supported: err == nil && minor <= supportedMinor}, nil
+}
+
+func (v fileVersion) checkSupported() error {
+	if !v.supported {
+		return fmt.Errorf("version: %q requires a newer mooctl; this mooctl supports up to %q", v.raw, Version)
 	}
 	return nil
 }
@@ -366,7 +411,7 @@ func (s *sources) both() string {
 	return fmt.Sprintf("%s with %s", s.basePath, filepath.Base(s.environmentPath))
 }
 
-func (s *sources) ref() (Ref, error) {
+func (s *sources) ref() (Ref, fileVersion, error) {
 	type top struct {
 		Version     yaml.Node `yaml:"version"`
 		Project     yaml.Node `yaml:"project"`
@@ -375,68 +420,70 @@ func (s *sources) ref() (Ref, error) {
 		Cluster     yaml.Node `yaml:"cluster"`
 	}
 	var base, environment top
-	for _, f := range []struct {
-		path string
-		data []byte
-		into *top
-	}{{s.basePath, s.base, &base}, {s.environmentPath, s.environment, &environment}} {
-		if err := strictyaml.Fields(f.data, f.into); err != nil {
-			return Ref{}, fmt.Errorf("%s: %w", f.path, err)
-		}
-		if err := checkVersion(f.into.Version); err != nil {
-			return Ref{}, fmt.Errorf("%s: %w", f.path, err)
+	if err := strictyaml.Fields(s.base, &base); err != nil {
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: %w", s.basePath, err)
+	}
+	ver, err := checkVersion(base.Version)
+	if err != nil {
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: %w", s.basePath, err)
+	}
+	if s.environmentPath != "" {
+		if err := strictyaml.Fields(s.environment, &environment); err != nil {
+			return Ref{}, fileVersion{}, fmt.Errorf("%s: %w", s.environmentPath, err)
 		}
 	}
 	switch {
+	case !environment.Version.IsZero():
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: version: %s gives it", s.environmentPath, FileName)
 	case !environment.Project.IsZero():
-		return Ref{}, fmt.Errorf("%s: project: %s gives it", s.environmentPath, FileName)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: project: %s gives it", s.environmentPath, FileName)
 	case !environment.Name.IsZero():
-		return Ref{}, fmt.Errorf("%s: name: %s gives it", s.environmentPath, FileName)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: name: %s gives it", s.environmentPath, FileName)
 	}
 	var out Ref
 	if err := base.Project.Decode(&out.Project); err != nil {
-		return Ref{}, fmt.Errorf("%s: project: %w", s.basePath, err)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: project: %w", s.basePath, err)
 	}
 	if out.Project == "" {
-		return Ref{}, fmt.Errorf("%s: project: give the project the app belongs to", s.basePath)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: project: give the project the app belongs to", s.basePath)
 	}
 	if err := CheckName(out.Project); err != nil {
-		return Ref{}, fmt.Errorf("%s: project: %w", s.basePath, err)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: project: %w", s.basePath, err)
 	}
 	if err := base.Environment.Decode(&out.Environment); err != nil {
-		return Ref{}, fmt.Errorf("%s: environment: %w", s.basePath, err)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: environment: %w", s.basePath, err)
 	}
 	if out.Environment == "" {
-		return Ref{}, fmt.Errorf("%s: environment: give the environment the app is deployed to", s.basePath)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: environment: give the environment the app is deployed to", s.basePath)
 	}
 	if err := CheckName(out.Environment); err != nil {
-		return Ref{}, fmt.Errorf("%s: environment: %w", s.basePath, err)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: environment: %w", s.basePath, err)
 	}
 	if !environment.Environment.IsZero() {
 		var other string
 		if err := environment.Environment.Decode(&other); err != nil {
-			return Ref{}, fmt.Errorf("%s: environment: %w", s.environmentPath, err)
+			return Ref{}, fileVersion{}, fmt.Errorf("%s: environment: %w", s.environmentPath, err)
 		}
 		if err := CheckName(other); err != nil {
-			return Ref{}, fmt.Errorf("%s: environment: %w", s.environmentPath, err)
+			return Ref{}, fileVersion{}, fmt.Errorf("%s: environment: %w", s.environmentPath, err)
 		}
 		out.Environment = other
 	}
 	if err := base.Name.Decode(&out.Name); err != nil {
-		return Ref{}, fmt.Errorf("%s: name: %w", s.basePath, err)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: name: %w", s.basePath, err)
 	}
 	if err := CheckName(out.Name); err != nil {
-		return Ref{}, fmt.Errorf("%s: name: %w", s.basePath, err)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: name: %w", s.basePath, err)
 	}
 	for _, f := range []struct {
 		path    string
 		cluster yaml.Node
 	}{{s.basePath, base.Cluster}, {s.environmentPath, environment.Cluster}} {
 		if !f.cluster.IsZero() {
-			return Ref{}, fmt.Errorf("%s: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>", f.path)
+			return Ref{}, fileVersion{}, fmt.Errorf("%s: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>", f.path)
 		}
 	}
-	return out, nil
+	return out, ver, nil
 }
 
 func ReadRef(dir, environment string) (Ref, error) {
@@ -444,7 +491,8 @@ func ReadRef(dir, environment string) (Ref, error) {
 	if err != nil {
 		return Ref{}, err
 	}
-	return s.ref()
+	ref, _, err := s.ref()
+	return ref, err
 }
 
 func Read(dir, environment string) (*File, error) {
@@ -456,9 +504,12 @@ func Read(dir, environment string) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.ref()
+	r, ver, err := s.ref()
 	if err != nil {
 		return nil, err
+	}
+	if err := ver.checkSupported(); err != nil {
+		return nil, fmt.Errorf("%s: %w", s.basePath, err)
 	}
 	merged, err := document(s.base)
 	if err != nil {

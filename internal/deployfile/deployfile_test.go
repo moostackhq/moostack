@@ -49,7 +49,7 @@ func appDir(t *testing.T, content string) string {
 }
 
 func TestReadContainers(t *testing.T) {
-	dir := appDir(t, `version: 1
+	dir := appDir(t, `version: "1.0"
 name: shop
 containers:
   web:
@@ -107,7 +107,7 @@ secrets: [GREETING, DB_URL]
 	}
 }
 
-const drupal = `version: 1
+const drupal = `version: "1.0"
 name: drupal
 secrets:
   - DB_PASSWORD
@@ -250,7 +250,7 @@ func TestManifestsAndChartAreUnknownKeys(t *testing.T) {
 
 func TestAFileWithoutAVersionIsReadAsTheLatest(t *testing.T) {
 	const rest = "name: web\ncontainers: {web: {image: nginx}}\n"
-	stated, err := deployfile.Read(appDir(t, fmt.Sprintf("version: %d\n", deployfile.Version)+rest), "")
+	stated, err := deployfile.Read(appDir(t, fmt.Sprintf("version: %q\n", deployfile.Version)+rest), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,18 +262,65 @@ func TestAFileWithoutAVersionIsReadAsTheLatest(t *testing.T) {
 	if !reflect.DeepEqual(stated, without) {
 		t.Errorf("with the version %+v, without %+v", stated, without)
 	}
+
+	singleQuoted, err := deployfile.Read(appDir(t, "version: '1.0'\n"+rest), "")
+	if err != nil {
+		t.Fatalf("single-quoted version: %v", err)
+	}
+	singleQuoted.Dir = ""
+	if !reflect.DeepEqual(stated, singleQuoted) {
+		t.Errorf("single-quoted %+v, want %+v", singleQuoted, stated)
+	}
+
+	aliased, err := deployfile.Read(appDir(t, "name: web\ncontainers: {web: {image: nginx, env: {V: &v \"1.0\"}}}\nversion: *v\n"), "")
+	if err != nil {
+		t.Fatalf("aliased version: %v", err)
+	}
+	if aliased.App.Name != "web" {
+		t.Errorf("aliased version app = %+v", aliased.App)
+	}
 }
 
-func TestAVersionThatIsntTheLatestIsRefusedBeforeAnythingElse(t *testing.T) {
+func TestAVersionThatIsntValidIsRefusedBeforeAnythingElse(t *testing.T) {
+	const badFormat = `version: give a quoted "major.minor" string, such as "1.0"`
 	for version, want := range map[string]string{
-		"2":      "version: 2 isn't a version this mooctl reads",
-		"0":      "version: 0 isn't a version this mooctl reads",
-		"-1":     "version: -1 isn't a version this mooctl reads",
-		`"1"`:    "version: give a whole number, such as 1",
-		"1.0":    "version: give a whole number, such as 1",
-		"one":    "version: give a whole number, such as 1",
-		"[1]":    "version: give a whole number, such as 1",
-		"{a: 1}": "version: give a whole number, such as 1",
+		`"2.0"`:          `version: "2.0" isn't a version this mooctl reads`,
+		`"0.0"`:          `version: "0.0" isn't a version this mooctl reads`,
+		`"0.9"`:          `version: "0.9" isn't a version this mooctl reads`,
+		`"10.0"`:         `version: "10.0" isn't a version this mooctl reads`,
+		`"999999999999999999999999999999.0"`: `version: "999999999999999999999999999999.0" isn't a version this mooctl reads`,
+		"1":              badFormat,
+		"1.0":            badFormat,
+		"2":              badFormat,
+		"0":              badFormat,
+		"-1":             badFormat,
+		"true":           badFormat,
+		"null":           badFormat,
+		"~":              badFormat,
+		"":               badFormat,
+		`""`:             badFormat,
+		`"1"`:            badFormat,
+		`"1."`:           badFormat,
+		`".0"`:           badFormat,
+		`"1.0.0"`:        badFormat,
+		`"01.0"`:         badFormat,
+		`"1.01"`:         badFormat,
+		`"00.0"`:         badFormat,
+		`"1.00"`:         badFormat,
+		`" 1.0"`:         badFormat,
+		`"1.0 "`:         badFormat,
+		`"1. 0"`:         badFormat,
+		`"+1.0"`:         badFormat,
+		`"-1.0"`:         badFormat,
+		`"1.-1"`:         badFormat,
+		`"v1.0"`:         badFormat,
+		`"1.0-alpha"`:    badFormat,
+		`"one"`:          badFormat,
+		`"١.٠"`:          badFormat,
+		`!<custom> "1.0"`: badFormat,
+		"[1]":            badFormat,
+		`["1.0"]`:        badFormat,
+		"{a: 1}":         badFormat,
 	} {
 		dir := appDir(t, "name: Not A Name\nservices: {of: another version}\nversion: "+version+"\n")
 		if _, err := deployfile.Read(dir, ""); err == nil || !strings.HasSuffix(err.Error(), ": "+want) {
@@ -283,6 +330,132 @@ func TestAVersionThatIsntTheLatestIsRefusedBeforeAnythingElse(t *testing.T) {
 			t.Errorf("ReadRef of version %s: %v, want %q", version, err, want)
 		}
 	}
+
+	for name, anchor := range map[string]string{
+		"aliased float":   "1.0",
+		"aliased int":     "1",
+		"aliased null":    "null",
+		"aliased empty":   `""`,
+		"aliased major 2": `"2.0"`,
+	} {
+		want := badFormat
+		if name == "aliased major 2" {
+			want = `version: "2.0" isn't a version this mooctl reads`
+		}
+		dir := appDir(t, "name: Not A Name\nx: &v "+anchor+"\nversion: *v\n")
+		if _, err := deployfile.Read(dir, ""); err == nil || !strings.HasSuffix(err.Error(), ": "+want) {
+			t.Errorf("Read of %s: %v, want %q", name, err, want)
+		}
+		if _, err := deployfile.ReadRef(dir, ""); err == nil || !strings.HasSuffix(err.Error(), ": "+want) {
+			t.Errorf("ReadRef of %s: %v, want %q", name, err, want)
+		}
+	}
+}
+
+func TestReadRefAcceptsNewer1xMinorsAndReadRefusesBeforeStrictDecode(t *testing.T) {
+	const base = "project: shop\nenvironment: main\nname: web\n"
+	for _, tc := range []struct {
+		name        string
+		versionLine string
+		wantVersion string
+		extraBase   string
+		envFile     string
+		wantEnv     string
+	}{
+		{
+			name:        "1.1 with unknown top-level and container keys",
+			versionLine: `version: "1.1"`,
+			wantVersion: "1.1",
+			extraBase:   "databases: {db: {engine: postgres}}\ncontainers: {web: {image: nginx, future_option: true}}\n",
+			wantEnv:     "main",
+		},
+		{
+			name:        "1.5 with unknown keys in environment file",
+			versionLine: `version: "1.5"`,
+			wantVersion: "1.5",
+			extraBase:   "containers: {web: {image: nginx}}\n",
+			envFile:     "environment: prod\ndatabases: {db: {size: 20Gi}}\n",
+			wantEnv:     "prod",
+		},
+		{
+			name:        "1.10 with only header and future section",
+			versionLine: `version: "1.10"`,
+			wantVersion: "1.10",
+			extraBase:   "resources: {cache: {kind: valkey}}\n",
+			wantEnv:     "main",
+		},
+		{
+			name:        "1.x with huge minor overflows int",
+			versionLine: `version: "1.999999999999999999999999999999"`,
+			wantVersion: "1.999999999999999999999999999999",
+			extraBase:   "containers: {web: {image: nginx}}\n",
+			wantEnv:     "main",
+		},
+		{
+			name:        "1.5 via alias",
+			versionLine: "future: &v \"1.5\"\nversion: *v",
+			wantVersion: "1.5",
+			extraBase:   "containers: {web: {image: nginx}}\n",
+			wantEnv:     "main",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				deployfile.FileName: tc.versionLine + "\n" + base + tc.extraBase,
+			}
+			env := ""
+			if tc.envFile != "" {
+				files["deploy.prod.yaml"] = tc.envFile
+				env = "prod"
+			}
+			dir := appFiles(t, files)
+
+			ref, err := deployfile.ReadRef(dir, env)
+			if err != nil {
+				t.Fatalf("ReadRef() = %v, want accepted", err)
+			}
+			if ref != (deployfile.Ref{Project: "shop", Environment: tc.wantEnv, Name: "web"}) {
+				t.Errorf("ReadRef() = %+v, want shop/%s/web", ref, tc.wantEnv)
+			}
+
+			wantErr := filepath.Join(dir, deployfile.FileName) + `: version: "` + tc.wantVersion + `" requires a newer mooctl; this mooctl supports up to "1.0"`
+			_, err = deployfile.Read(dir, env)
+			if err == nil || err.Error() != wantErr {
+				t.Errorf("Read() = %v, want %q", err, wantErr)
+			}
+		})
+	}
+
+	t.Run("ReadRef still enforces file rules on 1.x files", func(t *testing.T) {
+		const v15 = "version: \"1.5\"\nproject: shop\nenvironment: main\nname: web\ndatabases: {db: {engine: postgres}}\n"
+		for name, tc := range map[string]struct{ base, env, want string }{
+			"multi-doc base":               {v15 + "---\nother: doc\n", "", "deploy.yaml: more than one YAML document"},
+			"multi-doc env":                {v15, "environment: prod\n---\nother: doc\n", "deploy.prod.yaml: more than one YAML document"},
+			"cluster in base":              {v15 + "cluster: prod\n", "", "deploy.yaml: cluster: a deploy file doesn't name a cluster"},
+			"cluster in env":               {v15, "cluster: prod\n", "deploy.prod.yaml: cluster: a deploy file doesn't name a cluster"},
+			"project in env":               {v15, "project: shop\n", "deploy.prod.yaml: project: deploy.yaml gives it"},
+			"name in env":                  {v15, "name: web\n", "deploy.prod.yaml: name: deploy.yaml gives it"},
+			"version in env":               {v15, "version: \"1.5\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+			"empty environment in env":     {v15, "environment: ''\n", "deploy.prod.yaml: environment: "},
+			"null environment in env":      {v15, "environment:\n", "deploy.prod.yaml: environment: "},
+		} {
+			t.Run(name, func(t *testing.T) {
+				files := map[string]string{deployfile.FileName: tc.base}
+				env := ""
+				if tc.env != "" {
+					files["deploy.prod.yaml"] = tc.env
+					env = "prod"
+				}
+				dir := appFiles(t, files)
+				if _, err := deployfile.ReadRef(dir, env); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("ReadRef() = %v, want error containing %q", err, tc.want)
+				}
+				if _, err := deployfile.Read(dir, env); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("Read() = %v, want error containing %q", err, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestReadRefuses(t *testing.T) {
@@ -1231,8 +1404,16 @@ func TestReadAndReadRefRefuseWhatAFileMayNotHold(t *testing.T) {
 		"a cluster key without a value in the deploy file":   {"project: shop\nenvironment: main\ncluster:\n" + rest, "", "deploy.yaml: cluster: a deploy file doesn't name a cluster"},
 		"a project key without a value in the environment's": {"project: shop\nenvironment: main\n" + rest, "project:\n", "deploy.prod.yaml: project: deploy.yaml gives it"},
 		"a name key without a value in the environment's":    {"project: shop\nenvironment: main\n" + rest, "name: ~\n", "deploy.prod.yaml: name: deploy.yaml gives it"},
-		"a project without a value":                          {"project:\n" + rest, "", "deploy.yaml: project: give the project the app belongs to"},
-		"a version there that isn't read":                    {"project: shop\nenvironment: main\n" + rest, "version: 2\n", "deploy.prod.yaml: version: 2 isn't a version this mooctl reads"},
+		"a project without a value":                             {"project:\n" + rest, "", "deploy.yaml: project: give the project the app belongs to"},
+		"a version in the environment's":                        {"project: shop\nenvironment: main\n" + rest, "version: \"1.0\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"a future major version in the environment's":           {"project: shop\nenvironment: main\n" + rest, "version: \"2.0\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"a future minor version in the environment's":           {"project: shop\nenvironment: main\n" + rest, "version: \"1.5\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"an unquoted version in the environment's":              {"project: shop\nenvironment: main\n" + rest, "version: 1\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"a null version in the environment's":                   {"project: shop\nenvironment: main\n" + rest, "version: null\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"a version key without a value in the environment's":    {"project: shop\nenvironment: main\n" + rest, "version:\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"an empty string version in the environment's":          {"project: shop\nenvironment: main\n" + rest, "version: \"\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"a version there through a merge":                       {"project: shop\nenvironment: main\n" + rest, "x: &x {version: \"1.0\"}\n<<: *x\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"a version there by key alias":                          {"project: shop\nenvironment: main\n" + rest, "k: &k version\n*k: \"1.0\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := appFiles(t, map[string]string{deployfile.FileName: tc.base, "deploy.prod.yaml": tc.environment})
@@ -1476,7 +1657,7 @@ secrets: [DB_PASSWORD]
 
 func TestAnEmptyEnvironmentsFileGivesTheDeployFile(t *testing.T) {
 	for name, base := range map[string]string{"the sample": sample, "drupal": "project: acme\nenvironment: main\n" + drupal, "an image alone": "project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n"} {
-		repeated := regexp.MustCompile(`(?m)^(project|name): .*\n`).ReplaceAllString(base, "")
+		repeated := regexp.MustCompile(`(?m)^(version|project|name): .*\n`).ReplaceAllString(base, "")
 		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.empty.yaml": "", "deploy.repeated.yaml": repeated})
 		empty, err := deployfile.Read(dir, "empty")
 		if err != nil {
@@ -1696,7 +1877,13 @@ func FuzzRead(f *testing.F) {
 		"name: shop\nchart: chart\ncontainers: {web: {build: {dockerfile: .}}}\n",
 		"name: shop\nmanifests: deploy\n",
 		"name: shop\ncontainers: {web: &web {image: nginx, port: 80, default_host: true}, api: *web}\n",
-		"version: 2\nname: shop\n",
+		"version: \"2.0\"\nname: shop\n",
+		"version: \"1.5\"\nname: shop\n",
+		"version: \"1.0\"\nname: shop\ncontainers: {web: {image: nginx}}\n",
+		"version: 1\nname: shop\ncontainers: {web: {image: nginx}}\n",
+		"version: 1.0\nname: shop\ncontainers: {web: {image: nginx}}\n",
+		"version: null\nname: shop\ncontainers: {web: {image: nginx}}\n",
+		"version: \"\"\nname: shop\ncontainers: {web: {image: nginx}}\n",
 		drupal,
 		"",
 	} {
@@ -1730,24 +1917,35 @@ func FuzzRead(f *testing.F) {
 	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, rolling: sometimes}}\n", "")
 	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, port: 80, hosts: [a.example.com], healthcheck: {path: /up, host: a.example.com}}}\n", "containers: {web: {hosts: [], healthcheck: {host: null}}}\n")
 	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: a.example.com}}}\n", "containers: {web: {healthcheck: {host: ''}}}\n")
+	f.Add(sample, "version: \"1.0\"\n")
+	f.Add(sample, "version:\n")
+	f.Add("version: \"1.5\"\n"+sample, "databases: {db: {engine: postgres}}\n")
 	f.Fuzz(func(t *testing.T, base, environment string) {
 		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment})
 		ref, refErr := deployfile.ReadRef(dir, "prod")
 		app, err := deployfile.Read(dir, "prod")
 		if err != nil {
-			if strings.Contains(err.Error(), "a deploy file doesn't name a cluster") && refErr == nil {
-				t.Fatalf("Read refused cluster (%v) but ReadRef succeeded: %+v", err, ref)
+			if (strings.Contains(err.Error(), "a deploy file doesn't name a cluster") ||
+				strings.Contains(err.Error(), "version: deploy.yaml gives it") ||
+				strings.Contains(err.Error(), `version: give a quoted "major.minor" string`) ||
+				strings.Contains(err.Error(), "isn't a version this mooctl reads")) && refErr == nil {
+				t.Fatalf("Read refused (%v) but ReadRef succeeded: %+v", err, ref)
 			}
 			return
 		}
 		if refErr != nil {
 			t.Fatalf("Read succeeded but ReadRef failed: %v", refErr)
 		}
-		for _, content := range []string{base, environment} {
+		for i, content := range []string{base, environment} {
 			var top map[string]any
 			if uerr := yaml.Unmarshal([]byte(content), &top); uerr == nil {
 				if _, hasCluster := top["cluster"]; hasCluster {
 					t.Fatalf("Read accepted a file with a cluster key")
+				}
+				if i == 1 {
+					if _, hasVersion := top["version"]; hasVersion {
+						t.Fatalf("Read accepted an environment file with a version key")
+					}
 				}
 			}
 		}
