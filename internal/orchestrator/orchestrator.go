@@ -31,8 +31,6 @@ type Orchestrator interface {
 	Deploy(ctx context.Context, app model.App, tell func(Progress)) error
 	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(Progress)) error
 	Remove(ctx context.Context, app model.AppRef, tell func(Progress)) error
-	Environment(ctx context.Context, project, environment string) (Environment, error)
-	RemoveEnvironment(ctx context.Context, e Environment, tell func(Progress)) error
 	Logs(ctx context.Context, app model.AppRef, o LogOptions, w io.Writer) error
 
 	Preflight(ctx context.Context, host Host, want NodeRequest) (model.Node, error)
@@ -47,20 +45,6 @@ type Orchestrator interface {
 }
 
 var ErrNoApp = errors.New("no such app")
-
-var ErrNoEnvironment = errors.New("no such environment")
-
-var ErrEnvironmentChanged = errors.New("holds apps it wasn't read with")
-
-type Environment struct {
-	Project, Name string
-	ID            string
-	Apps          []EnvironmentApp
-}
-
-type EnvironmentApp struct {
-	Name, ID string
-}
 
 var ErrNoReplicas = errors.New("the app has no replicas")
 
@@ -80,7 +64,6 @@ func (e *NoCertificateError) Error() string {
 
 type Progress struct {
 	Step    Step
-	App     string
 	Item    string
 	State   string
 	Outcome Outcome
@@ -158,16 +141,8 @@ func DefaultHostServed(app, container, host, other string) error {
 	return fmt.Errorf("%s, the default host of %s's %s, is a host of %s already; give that host up or rename the container", host, app, container, other)
 }
 
-func Taken(object, owner, app string) error {
-	return fmt.Errorf("%s is %s's; name %s's otherwise", object, owner, app)
-}
-
-func EnvironmentTaken(project, environment string, app model.AppRef) error {
-	return fmt.Errorf("the cluster has %s's environment %s, named as %s's environment %s is; name the project or the environment otherwise", project, environment, app.Project, app.Environment)
-}
-
-func EnvironmentChanged(project, environment string) error {
-	return fmt.Errorf("%s's environment %s %w", project, environment, ErrEnvironmentChanged)
+func AppTaken(other, app model.AppRef) error {
+	return fmt.Errorf("the cluster has %s, named as %s is; name the project, the environment or the app otherwise", other, app)
 }
 
 func DefaultHostUnder(app, container, domain string) (string, error) {

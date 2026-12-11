@@ -141,9 +141,6 @@ type fakeOrchestrator struct {
 	lingers                   bool
 	addEnded                  error
 	zotStoppedAsItUninstalled bool
-	environmentLeft           string
-	onEnvironment             func()
-	appStill                  string
 }
 
 func hostOf(host orchestrator.Host) *fakeNode {
@@ -535,50 +532,6 @@ func (o *fakeOrchestrator) Remove(ctx context.Context, app model.AppRef, tell fu
 	defer o.c.mu.Unlock()
 	delete(o.c.apps, app.Name)
 	delete(o.deployed, app.Name)
-	return nil
-}
-
-func (o *fakeOrchestrator) Environment(ctx context.Context, project, environment string) (orchestrator.Environment, error) {
-	o.called("Environment %s/%s", project, environment)
-	if o.onEnvironment != nil {
-		o.onEnvironment()
-	}
-	return o.Fake.Environment(ctx, project, environment)
-}
-
-func (o *fakeOrchestrator) RemoveEnvironment(ctx context.Context, e orchestrator.Environment, tell func(orchestrator.Progress)) error {
-	o.called("RemoveEnvironment %s/%s", e.Project, e.Name)
-	if o.environmentLeft != "" {
-		tell(orchestrator.Progress{Step: orchestrator.Removing})
-		tell(orchestrator.Progress{Step: orchestrator.Removing, State: o.environmentLeft})
-		return fmt.Errorf("removing %s's environment %s: it is still there: %s", e.Project, e.Name, o.environmentLeft)
-	}
-	if o.appStill != "" {
-		tell(orchestrator.Progress{Step: orchestrator.Removing})
-		tell(orchestrator.Progress{Step: orchestrator.Removing, App: o.appStill, Item: "web", State: "1 replica stopping"})
-		tell(orchestrator.Progress{Step: orchestrator.Removing, App: o.appStill, Item: "web", State: "1 replica stopping", Outcome: orchestrator.Failed})
-		return fmt.Errorf("removing %s: it is still there", o.appStill)
-	}
-	told, of := tell, ""
-	tell = func(p orchestrator.Progress) {
-		if p.App != "" && p.App != of && o.onRemove != nil {
-			o.onRemove()
-		}
-		of = cmp.Or(p.App, of)
-		told(p)
-		if p.Item != "" && o.onItem != nil {
-			o.onItem()
-		}
-	}
-	if err := o.Fake.RemoveEnvironment(ctx, e, tell); err != nil {
-		return err
-	}
-	o.c.mu.Lock()
-	defer o.c.mu.Unlock()
-	for _, app := range e.Apps {
-		delete(o.c.apps, app.Name)
-		delete(o.deployed, app.Name)
-	}
 	return nil
 }
 

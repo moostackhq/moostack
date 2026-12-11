@@ -31,7 +31,7 @@ func (b *Backend) logs(ctx context.Context, app model.AppRef, o orchestrator.Log
 	if err != nil {
 		return err
 	}
-	ns, _, err := a.find(ctx, app)
+	ns, err := a.find(ctx, app)
 	if err != nil {
 		return err
 	}

@@ -379,9 +379,6 @@ func tellingOn(step *tui.Step) func(orchestrator.Progress) {
 			step.State("%s", p.State)
 		default:
 			name := p.Item
-			if p.App != "" {
-				name = p.App + "/" + p.Item
-			}
 			item := items[name]
 			if item == nil {
 				item = step.Item(name)

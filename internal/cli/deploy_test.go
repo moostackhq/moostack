@@ -88,39 +88,39 @@ func deployingProd(t *testing.T) (*fakeCluster, string) {
 }
 
 func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
-	app, web := strings.Repeat("a", 20), strings.Repeat("w", 26)
-	project, environment := strings.Repeat("p", 31), strings.Repeat("e", 32)
+	web, cron := strings.Repeat("w", 47), strings.Repeat("c", 45)
+	project, environment, app := strings.Repeat("p", 20), strings.Repeat("e", 20), strings.Repeat("a", 22)
 	for why, tc := range map[string]struct{ file, environment, want string }{
-		"an app and a container that join to 47 characters": {
-			"project: acme\nenvironment: main\nname: " + app + "\ncontainers: {" + web + ": {image: busybox, port: 80, default_host: true}}\n",
+		"a container longer than 46 characters": {
+			"project: acme\nenvironment: main\nname: shop\ncontainers: {" + web + ": {image: busybox, port: 80, default_host: true}}\n",
 			"",
-			"containers: " + web + ": " + app + "-" + web + " is longer than 46 characters; shorten the app's name or the container's",
+			"containers: " + web + ": " + web + " is longer than 46 characters; shorten the container's name",
 		},
-		"a scheduled command that joins them to 47 characters": {
-			"project: acme\nenvironment: main\nname: " + app + "\ncontainers: {c: {image: busybox, cron: {" + web[:24] + ": {schedule: '* * * * *', command: [a]}}}}\n",
+		"a scheduled command that joins with its container to 47 characters": {
+			"project: acme\nenvironment: main\nname: shop\ncontainers: {c: {image: busybox, cron: {" + cron + ": {schedule: '* * * * *', command: [a]}}}}\n",
 			"",
-			"containers: c: cron: " + web[:24] + ": " + app + "-c-" + web[:24] + " is longer than 46 characters; shorten a name",
+			"containers: c: cron: " + cron + ": c-" + cron + " is longer than 46 characters; shorten the container's name or the scheduled command's",
 		},
-		"a project and an environment that join to 64 characters": {
-			"project: " + project + "\nenvironment: " + environment + "\nname: web\ncontainers: {web: {image: busybox}}\n",
+		"a project, environment and name that join to 64 characters": {
+			"project: " + project + "\nenvironment: " + environment + "\nname: " + app + "\ncontainers: {web: {image: busybox}}\n",
 			"",
-			"project and environment: " + project + "-" + environment + ", their namespace's name, is longer than 63 characters; shorten the project's name or the environment's",
+			"project, environment and name: " + project + "-" + environment + "-" + app + ", their namespace's name, is longer than 63 characters; shorten the project's name, the environment's or the app's",
 		},
-		"a project and an environment that join to kube-system": {
+		"a project, environment and name that join to kube-system-web": {
 			"project: kube\nenvironment: system\nname: web\ncontainers: {web: {image: busybox}}\n",
 			"",
-			`project and environment: "kube-system" is a namespace of the cluster's own`,
+			`project, environment and name: "kube-system-web" is a namespace of the cluster's own`,
 		},
-		"an environment's file that joins them to cert-manager": {
-			"project: cert\nenvironment: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
+		"an environment's file that joins them to kube-public-web": {
+			"project: kube\nenvironment: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
 			"other",
-			`project and environment: "cert-manager" is a namespace of the cluster's own`,
+			`project, environment and name: "kube-public-web" is a namespace of the cluster's own`,
 		},
 	} {
 		t.Run(why, func(t *testing.T) {
 			c, home := deployingProd(t)
 			dir := t.TempDir()
-			for name, content := range map[string]string{"deploy.yaml": tc.file, "deploy.other.yaml": "environment: manager\n"} {
+			for name, content := range map[string]string{"deploy.yaml": tc.file, "deploy.other.yaml": "environment: public\n"} {
 				if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -1195,10 +1195,10 @@ func TestDeployRefusesAnAppThatWouldTakeWhatIsAnothersBeforeAnythingIsBuilt(t *t
 	for _, tc := range []struct {
 		why, project, environment, app, container, want string
 	}{
-		{"an app whose name and container join as those of another app of its environment", "shop-eu", "prod", "shop-web", "api",
-			"deployment/shop-web-api is shop's; name shop-web's otherwise"},
-		{"an app of a project and an environment named on the cluster as another's", "shop", "eu-prod", "store", "web",
-			"the cluster has shop-eu's environment prod, named as shop's environment eu-prod is; name the project or the environment otherwise"},
+		{"an app whose project and environment join with its name as another app", "shop", "eu-prod", "shop", "web",
+			"the cluster has shop-eu/prod/shop, named as shop/eu-prod/shop is; name the project, the environment or the app otherwise"},
+		{"an app whose environment and name join with its project as another app", "shop", "eu", "prod-shop", "web",
+			"the cluster has shop-eu/prod/shop, named as shop/eu/prod-shop is; name the project, the environment or the app otherwise"},
 	} {
 		in(tc.project, tc.environment, tc.app, tc.container)
 		setup, deployed := len(c.orch.made("")), len(c.orch.deployed)

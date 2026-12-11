@@ -1160,7 +1160,6 @@ func TestConfirmPlanPartitionsAndFlagBoundaries(t *testing.T) {
 		for _, args := range [][]string{
 			{"-y", "cluster", "status"},
 			{"cluster", "remove", "-y", "prod"},
-			{"cluster", "environment", "remove", "-y", "acme/main"},
 		} {
 			_, _, err := runPlanCmd(t, t.Context(), c, home, home, nil, args...)
 			if err == nil {

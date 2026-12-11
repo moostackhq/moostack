@@ -5,8 +5,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: web
-  name: shop-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-shop
 spec:
   replicas: 1
   selector:
@@ -46,8 +46,8 @@ metadata:
     moostack.dev/app: shop
     moostack.dev/container: web
     moostack.dev/default-host: "true"
-  name: shop-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-shop
 spec:
   ports:
     - port: 8080
@@ -64,8 +64,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: web
-  name: shop-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-shop
 spec:
   ingressClassName: traefik
   rules:
@@ -74,7 +74,7 @@ spec:
         paths:
           - backend:
               service:
-                name: shop-web
+                name: web
                 port:
                   number: 8080
             path: /
@@ -84,7 +84,7 @@ spec:
         paths:
           - backend:
               service:
-                name: shop-web
+                name: web
                 port:
                   number: 8080
             path: /
@@ -92,10 +92,10 @@ spec:
   tls:
     - hosts:
         - shop.example.com
-      secretName: shop-web.951623a26f8b-tls
+      secretName: web.951623a26f8b-tls
     - hosts:
         - www.shop.example.com
-      secretName: shop-web.79653cfb8122-tls
+      secretName: web.79653cfb8122-tls
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -105,8 +105,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: web
-  name: shop-web.default-host
-  namespace: acme-prod
+  name: web.default-host
+  namespace: acme-prod-shop
 spec:
   ingressClassName: traefik
   rules:
@@ -115,7 +115,7 @@ spec:
         paths:
           - backend:
               service:
-                name: shop-web
+                name: web
                 port:
                   number: 8080
             path: /
@@ -123,4 +123,4 @@ spec:
   tls:
     - hosts:
         - shop-web.c1.example.com
-      secretName: shop-web.default-host-tls
+      secretName: web.default-host-tls

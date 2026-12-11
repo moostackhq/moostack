@@ -207,9 +207,9 @@ func TestMultipleHostsRenderOneIngressWithSeparateTLSSecrets(t *testing.T) {
 			continue
 		}
 		switch o.GetName() {
-		case "shop-web":
+		case "web":
 			customIng = o
-		case "shop-web.default-host":
+		case "web.default-host":
 			defaultIng = o
 		default:
 			t.Errorf("unexpected Ingress %q", o.GetName())
@@ -240,7 +240,7 @@ func TestMultipleHostsRenderOneIngressWithSeparateTLSSecrets(t *testing.T) {
 		if problems := validation.IsDNS1123Subdomain(sec); len(problems) > 0 || len(sec) > 63 {
 			t.Errorf("tls[%d].secretName = %q: invalid (%v) or too long (%d)", i, sec, problems, len(sec))
 		}
-		if seenSecrets[sec] || sec == "shop-web.default-host-tls" || sec == "shop.secrets" {
+		if seenSecrets[sec] || sec == "web.default-host-tls" || sec == "shop.secrets" {
 			t.Errorf("tls[%d].secretName = %q collides", i, sec)
 		}
 		seenSecrets[sec] = true
@@ -253,7 +253,7 @@ func TestMultipleHostsRenderOneIngressWithSeparateTLSSecrets(t *testing.T) {
 		t.Fatalf("Objects after reorder/remove: %v", err)
 	}
 	for _, o := range decode(t, own2) {
-		if o.GetKind() == "Ingress" && o.GetName() == "shop-web" {
+		if o.GetKind() == "Ingress" && o.GetName() == "web" {
 			tlsList, _, _ := unstructured.NestedSlice(o.Object, "spec", "tls")
 			if len(tlsList) != 2 {
 				t.Fatalf("after removing one host: got %d tls entries, want 2", len(tlsList))
@@ -270,8 +270,8 @@ func TestMultipleHostsRenderOneIngressWithSeparateTLSSecrets(t *testing.T) {
 
 	longest := strings.Repeat(strings.Repeat("a", 49)+".", 5) + "com"
 	maxApp := model.App{
-		Project: "acme", Environment: "prod", Name: strings.Repeat("a", 42),
-		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{longest}, Replicas: 1}},
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{{Name: strings.Repeat("a", 46), Image: "example.test/web:1", Port: 80, Hosts: []string{longest}, Replicas: 1}},
 	}
 	_, ownMax, err := k3s.Objects(maxApp)
 	if err != nil {
@@ -361,23 +361,21 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"no environment":                               {model.App{Project: "acme", Name: "shop", Containers: web}, "the app has no environment"},
 		"a project with a capital":                     {model.App{Project: "Acme", Environment: "main", Name: "shop", Containers: web}, `project: "Acme" may hold only lowercase letters, digits and hyphens`},
 		"an environment with a dot":                    {model.App{Project: "acme", Environment: "eu.prod", Name: "shop", Containers: web}, `environment: "eu.prod" may hold only lowercase letters, digits and hyphens`},
-		"a namespace's name of 62 characters":          {model.App{Project: long[:31], Environment: long[:30], Name: "shop", Containers: web}, ""},
-		"a container's object's name of 45 characters": {model.App{Project: "acme", Environment: "main", Name: long[:41], Containers: web}, ""},
-		"a CronJob's name of 45 characters":            {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:29], Image: "i", Cron: []model.Cron{{Name: long[:10], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
-		"a namespace's name of 63 characters":          {model.App{Project: long[:31], Environment: long[:31], Name: "shop", Containers: web}, ""},
-		"a namespace's name of 64 characters":          {model.App{Project: long[:32], Environment: long[:31], Name: "shop", Containers: web}, "project and environment: " + long[:32] + "-" + long[:31] + ", their namespace's name, is longer than 63 characters; shorten the project's name or the environment's"},
-		"a container's object's name of 47 characters, with a scheduled command": {model.App{Project: "acme", Environment: "main", Name: long[:20], Containers: []model.Container{{Name: long[:26], Image: "i", Cron: []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:26] + ": " + long[:20] + "-" + long[:26] + " is longer than 46 characters; shorten the app's name or the container's"},
-		"a container's object's name of 46 characters":                           {model.App{Project: "acme", Environment: "main", Name: long[:42], Containers: web}, ""},
-		"a container's object's name of 47 characters":                           {model.App{Project: "acme", Environment: "main", Name: long[:43], Containers: web}, "containers: web: " + long[:43] + "-web is longer than 46 characters; shorten the app's name or the container's"},
-		"a container's object's name of 64 characters":                           {model.App{Project: "acme", Environment: "main", Name: long[:20], Containers: []model.Container{{Name: long[:43], Image: "i"}}}, "containers: " + long[:43] + ": " + long[:20] + "-" + long[:43] + " is longer than 46 characters; shorten the app's name or the container's"},
+		"a namespace's name of 62 characters":                                    {model.App{Project: long[:20], Environment: long[:20], Name: long[:20], Containers: web}, ""},
+		"a container's object's name of 45 characters":                           {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:45], Image: "i"}}}, ""},
+		"a CronJob's name of 45 characters":                                      {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:30], Image: "i", Cron: []model.Cron{{Name: long[:14], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
+		"a namespace's name of 63 characters":                                    {model.App{Project: long[:21], Environment: long[:20], Name: long[:20], Containers: web}, ""},
+		"a namespace's name of 64 characters":                                    {model.App{Project: long[:22], Environment: long[:20], Name: long[:20], Containers: web}, "project, environment and name: " + long[:22] + "-" + long[:20] + "-" + long[:20] + ", their namespace's name, is longer than 63 characters; shorten the project's name, the environment's or the app's"},
+		"a container's object's name of 47 characters, with a scheduled command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i", Cron: []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
+		"a container's object's name of 46 characters":                           {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:46], Image: "i", Port: 80, DefaultHost: true}}}, ""},
+		"a container's object's name of 47 characters":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i"}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
 		"a name of 64 characters":                                                {model.App{Project: "acme", Environment: "main", Name: long + "a", Containers: web}, `name: "` + long + `a" must be 1 to 63 characters`},
 		"a name with a capital":                                                  {model.App{Project: "acme", Environment: "main", Name: "Shop", Containers: web}, `name: "Shop" may hold only lowercase letters, digits and hyphens`},
 		"a name that starts with a digit":                                        {model.App{Project: "acme", Environment: "main", Name: "1shop", Containers: web}, `name: "1shop" must start with a letter`},
-		"the namespace cert-manager":                                             {model.App{Project: "cert", Environment: "manager", Name: "shop", Containers: web}, `project and environment: "cert-manager" is a namespace of the cluster's own`},
-		"the namespace kube-system":                                              {model.App{Project: "kube", Environment: "system", Name: "shop", Containers: web}, `project and environment: "kube-system" is a namespace of the cluster's own`},
-		"a namespace that starts with kube-":                                     {model.App{Project: "kube", Environment: "web", Name: "shop", Containers: web}, `project and environment: "kube-web" is a namespace of the cluster's own`},
-		"a namespace of 64 characters that starts with kube-":                    {model.App{Project: "kube", Environment: long[:59], Name: "shop", Containers: web}, `project and environment: "kube-` + long[:59] + `" is a namespace of the cluster's own`},
-		"a container's name with a capital that joins to 47 characters":          {model.App{Project: "acme", Environment: "main", Name: long[:20], Containers: []model.Container{{Name: "Web" + long[:23], Image: "i"}}}, `containers: "Web` + long[:23] + `" may hold only lowercase letters, digits and hyphens`},
+		"the namespace kube-system-shop":                                         {model.App{Project: "kube", Environment: "system", Name: "shop", Containers: web}, `project, environment and name: "kube-system-shop" is a namespace of the cluster's own`},
+		"a namespace that starts with kube-":                                     {model.App{Project: "kube", Environment: "web", Name: "shop", Containers: web}, `project, environment and name: "kube-web-shop" is a namespace of the cluster's own`},
+		"a namespace of 64 characters that starts with kube-":                    {model.App{Project: "kube", Environment: long[:30], Name: long[:30], Containers: web}, `project, environment and name: "kube-` + long[:30] + "-" + long[:30] + `" is a namespace of the cluster's own`},
+		"a container's name with a capital of 47 characters":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "Web" + long[:44], Image: "i"}}}, `containers: "Web` + long[:44] + `" may hold only lowercase letters, digits and hyphens`},
 		"a container without a name beside an app's name of 46 characters":       {model.App{Project: "acme", Environment: "main", Name: long[:46], Containers: []model.Container{{Image: "i"}}}, `containers: "" must be 1 to 63 characters`},
 		"an app named as a namespace of the cluster's own":                       {model.App{Project: "acme", Environment: "main", Name: "kube-system", Containers: web}, ""},
 		"a namespace that starts with kube":                                      {model.App{Project: "kubernetes", Environment: "main", Name: "shop", Containers: web}, ""},
@@ -387,9 +385,9 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 			model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true}}},
 			"container web: default host: give the port the container serves HTTP on too",
 		},
-		"a default host's label of 64 characters, which the port refuses too": {
-			model.App{Project: "acme", Environment: "main", Name: long[:60], Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}},
-			"containers: web: " + long[:60] + "-web is longer than 46 characters; shorten the app's name or the container's",
+		"a default host's label of 64 characters": {
+			model.App{Project: "a", Environment: "b", Name: long[:30], Containers: []model.Container{{Name: long[:33], Image: "i", Port: 80, DefaultHost: true}}},
+			"container " + long[:33] + ": default host: " + long[:30] + "-" + long[:33] + " is longer than 63 characters; shorten the app's name or the container's",
 		},
 		"a default host of 253 characters": {
 			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(253 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}}, "",
@@ -423,13 +421,13 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"a secret the app doesn't have":                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"C": "1"}}, `container web: env: A: the secret "B" isn't in secrets`},
 		"a secret of escapes the app doesn't have":           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "\x1b[31mB\nC"}}}}}, `container web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
 		"a volume's name with a capital":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}}}, `container web: volumes: "Data" may hold only lowercase letters, digits and hyphens`},
-		"two volumes of one claim":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Volumes: []model.Volume{{Name: "b-c", Path: "/d"}}}, {Name: "a-b", Image: "i", Volumes: []model.Volume{{Name: "c", Path: "/d"}}}}}, "containers: a-b: volumes: c: another volume is shop-a-b-c on the cluster too; rename one"},
+		"two volumes of one claim":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Volumes: []model.Volume{{Name: "b-c", Path: "/d"}}}, {Name: "a-b", Image: "i", Volumes: []model.Volume{{Name: "c", Path: "/d"}}}}}, "containers: a-b: volumes: c: another volume is a-b-c on the cluster too; rename one"},
 		"an unknown deploy strategy":                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Strategy: model.DeployStrategy(3)}}}, "container web: strategy: 3 isn't a deploy strategy"},
 		"a volume with two replicas and rolling":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "db", Image: "i", Replicas: 2, Volumes: []model.Volume{{Name: "data", Path: "/d"}}, Strategy: model.StrategyRolling}}}, "container db: replicas: a container with volumes runs as one replica"},
 		"a scheduled command's name with a capital":          {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Cron: []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *", Command: cmd}}}}}, `container web: cron: "Nightly" may hold only lowercase letters, digits and hyphens`},
-		"two scheduled commands of one CronJob":              {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Cron: []model.Cron{{Name: "b-c", Schedule: "0 3 * * *", Command: cmd}}}, {Name: "a-b", Image: "i", Cron: []model.Cron{{Name: "c", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: a-b: cron: c: another scheduled command is shop-a-b-c on the cluster too; rename one"},
-		"a CronJob's name of 46 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:29], Image: "i", Cron: []model.Cron{{Name: long[:11], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
-		"a CronJob's name of 47 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:29], Image: "i", Cron: []model.Cron{{Name: long[:12], Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:29] + ": cron: " + long[:12] + ": shop-" + long[:29] + "-" + long[:12] + " is longer than 46 characters; shorten a name"},
+		"two scheduled commands of one CronJob":              {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Cron: []model.Cron{{Name: "b-c", Schedule: "0 3 * * *", Command: cmd}}}, {Name: "a-b", Image: "i", Cron: []model.Cron{{Name: "c", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: a-b: cron: c: another scheduled command is a-b-c on the cluster too; rename one"},
+		"a CronJob's name of 46 characters":                  {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:30], Image: "i", Cron: []model.Cron{{Name: long[:15], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
+		"a CronJob's name of 47 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:30], Image: "i", Cron: []model.Cron{{Name: long[:16], Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:30] + ": cron: " + long[:16] + ": " + long[:30] + "-" + long[:16] + " is longer than 46 characters; shorten the container's name or the scheduled command's"},
 		"a container named as its command before the start":  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i", PreStart: &model.Command{Command: []string{"a"}}}}}, "containers: pre-start: its command before the start is named so on the cluster; name the container otherwise"},
 		"a container named pre-start without such a command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i"}}}, ""},
 		"a secret the app has":                               {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"B": ""}}, ""},
@@ -619,15 +617,15 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 		filling := func(taken, limit int) string {
 			return strings.Repeat("f", max(1, limit-taken+rng.IntN(2)))
 		}
-		app := model.App{Project: valid(20), Environment: valid(20), Name: name(24)}
+		app := model.App{Project: valid(16), Environment: valid(16), Name: name(24)}
 		if rng.IntN(2) == 0 {
-			app.Name = valid(20)
+			app.Name = valid(16)
 		}
 		if rng.IntN(3) > 0 {
 			app.Domain = "c1.example.com"
 		}
 		if rng.IntN(2) == 0 {
-			app.Environment = filling(len(app.Project+"-"), 63)
+			app.Name = filling(len(app.Project+"-"+app.Environment+"-"), 63)
 		}
 		if rng.IntN(2) == 0 {
 			app.Secrets = map[string]string{"A": "1"}
@@ -635,7 +633,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 		for range 1 + rng.IntN(2) {
 			c := model.Container{Name: name(24), Image: "example.test/i:1", Replicas: 1}
 			if rng.IntN(3) == 0 {
-				c.Name = filling(len(app.Name+"-"), 46)
+				c.Name = filling(0, 46)
 			}
 			if rng.IntN(3) > 0 {
 				c.Port = 8080
@@ -651,7 +649,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 				c.Cron = []model.Cron{{Name: name(12), Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}}
 				if rng.IntN(2) == 0 {
 					c.Name = valid(8)
-					c.Cron[0].Name = filling(len(app.Name+"-"+c.Name+"-"), 46)
+					c.Cron[0].Name = filling(len(c.Name+"-"), 46)
 				}
 			}
 			if !containsName(app.Containers, c.Name) {
@@ -673,7 +671,8 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 				}}},
 			}}
 		}
-		if len(app.Project+"-"+app.Environment) == 63 {
+		appNS := app.Project + "-" + app.Environment + "-" + app.Name
+		if len(appNS) == 63 {
 			atLimit["Namespace"]++
 		}
 		podsOf := map[string]string{}
@@ -708,11 +707,11 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 			}
 			objs = append(objs, &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "v1", "kind": "Secret",
-				"metadata": map[string]any{"name": tls[0].(map[string]any)["secretName"], "namespace": app.Project + "-" + app.Environment},
+				"metadata": map[string]any{"name": tls[0].(map[string]any)["secretName"], "namespace": appNS},
 			}})
 		}
 		for _, o := range objs {
-			if o.GetNamespace() == app.Project+"-"+app.Environment {
+			if o.GetNamespace() == appNS {
 				o.SetNamespace(ns)
 			}
 			resource := map[string]schema.GroupVersionResource{
@@ -790,7 +789,7 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 			}
 			return
 		}
-		ns := project + "-" + environment
+		ns := project + "-" + environment + "-" + name
 		if ns == "default" || ns == "cert-manager" || strings.HasPrefix(ns, "kube-") {
 			t.Fatalf("an app is taken into %s, a namespace of the cluster's own", ns)
 		}
@@ -801,6 +800,9 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 			switch kind {
 			case "Namespace":
 				problems = validation.IsDNS1123Label(object)
+				if o.GetLabels()["moostack.dev/project"] != project || o.GetLabels()["moostack.dev/environment"] != environment || o.GetLabels()["moostack.dev/app"] != name {
+					problems = append(problems, fmt.Sprintf("namespace labels %v do not match (%q, %q, %q)", o.GetLabels(), project, environment, name))
+				}
 			case "Service":
 				problems = validation.IsDNS1035Label(object)
 			}
@@ -935,7 +937,7 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 		for _, o := range decode(t, own) {
 			if o.GetKind() == "Deployment" {
 				template, _, _ := unstructured.NestedMap(o.Object, "spec", "template")
-				out[strings.TrimPrefix(o.GetName(), "shop-")] = fmt.Sprint(template)
+				out[o.GetName()] = fmt.Sprint(template)
 			}
 		}
 		return out
@@ -962,29 +964,16 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 	}
 }
 
-func TestTwoAppsOfOneNamespaceShareNoNameButOfContainersWhoseNamesJoinAlike(t *testing.T) {
+func TestAnAcceptedAppsObjectsHaveDistinctNamesAndDistinctAppsHaveDistinctNamespaces(t *testing.T) {
 	t.Parallel()
-	named := func(app model.App) map[string]bool {
-		t.Helper()
-		_, own, err := k3s.Objects(app)
-		if err != nil {
-			t.Fatalf("%+v: %v", app, err)
-		}
-		out := map[string]bool{"ConfigMap/" + k3s.RecordOf(app.Name): false}
-		for _, o := range decode(t, own) {
-			out[o.GetKind()+"/"+o.GetName()] = o.GetKind() != "Secret" || o.GetName() != k3s.SecretOf(app.Name)
-		}
-		return out
-	}
-	shared, checked := 0, 0
-	for seed := range uint64(2000) {
+	checked := 0
+	for seed := range uint64(1000) {
 		rng := rand.New(rand.NewPCG(seed, 16))
-		plain := seed%2 == 0
 		name := func() string {
 			letters := "abc"
 			var b strings.Builder
 			for i := range 1 + rng.IntN(5) {
-				if !plain && i > 0 && rng.IntN(3) == 0 && b.String()[b.Len()-1] != '-' {
+				if i > 0 && rng.IntN(3) == 0 && b.String()[b.Len()-1] != '-' {
 					b.WriteByte('-')
 					continue
 				}
@@ -992,46 +981,48 @@ func TestTwoAppsOfOneNamespaceShareNoNameButOfContainersWhoseNamesJoinAlike(t *t
 			}
 			return strings.TrimRight(b.String(), "-")
 		}
-		app := func() model.App {
-			a := model.App{Project: "acme", Environment: "main", Name: name(), Domain: "c1.example.com", Secrets: map[string]string{"A": "1"}}
-			for range 1 + rng.IntN(3) {
-				c := model.Container{Name: name(), Image: "example.test/i:1", Replicas: 1, Port: 80, Hosts: []string{name() + ".example.com"}, DefaultHost: rng.IntN(2) == 0}
-				if rng.IntN(2) == 0 {
-					c.Volumes = []model.Volume{{Name: name(), Path: "/d"}}
-				}
-				if rng.IntN(2) == 0 {
-					c.Cron = []model.Cron{{Name: name(), Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}}
-				}
-				if !containsName(a.Containers, c.Name) {
-					a.Containers = append(a.Containers, c)
-				}
+		app := model.App{Project: "acme", Environment: "main", Name: name(), Domain: "c1.example.com", Secrets: map[string]string{"A": "1"}}
+		for range 1 + rng.IntN(3) {
+			c := model.Container{Name: name(), Image: "example.test/i:1", Replicas: 1, Port: 80, Hosts: []string{name() + ".example.com"}, DefaultHost: rng.IntN(2) == 0}
+			if rng.IntN(2) == 0 {
+				c.Volumes = []model.Volume{{Name: name(), Path: "/d"}}
 			}
-			return a
+			if rng.IntN(2) == 0 {
+				c.Cron = []model.Cron{{Name: name(), Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}}
+			}
+			if !containsName(app.Containers, c.Name) {
+				app.Containers = append(app.Containers, c)
+			}
 		}
-		one, other := app(), app()
-		if seed%4 == 1 {
-			x, y, z := name(), name(), name()
-			one.Name, one.Containers[0].Name = x+"-"+y, z
-			other.Name, other.Containers[0].Name = x, y+"-"+z
-			one.Containers, other.Containers = one.Containers[:1], other.Containers[:1]
-		}
-		if one.Name == other.Name || k3s.Through(nil, k3s.Cluster{}).Check(one) != nil || k3s.Through(nil, k3s.Cluster{}).Check(other) != nil {
+		space, own, err := k3s.Objects(app)
+		if err != nil {
 			continue
 		}
 		checked++
-		theirs := named(other)
-		for object, ofContainer := range named(one) {
-			theirsOfContainer, both := theirs[object]
-			if !both {
-				continue
+		nsObjs := decode(t, space)
+		if len(nsObjs) != 1 || nsObjs[0].GetName() != "acme-main-"+app.Name {
+			t.Fatalf("seed %d: namespace = %v, want acme-main-%s", seed, nsObjs, app.Name)
+		}
+		seen := map[string]bool{"ConfigMap/" + k3s.RecordOf(app.Name): true}
+		for _, o := range decode(t, own) {
+			key := o.GetKind() + "/" + o.GetName()
+			if seen[key] {
+				t.Fatalf("seed %d: duplicate object %s in app %+v", seed, key, app)
 			}
-			shared++
-			if plain || !ofContainer || !theirsOfContainer {
-				t.Fatalf("seed %d: the apps %s and %s of one namespace both have %s", seed, one.Name, other.Name, object)
+			seen[key] = true
+			if o.GetKind() == "Ingress" {
+				tlsEntries, _, _ := unstructured.NestedSlice(o.Object, "spec", "tls")
+				for _, entry := range tlsEntries {
+					sec := "Secret/" + entry.(map[string]any)["secretName"].(string)
+					if seen[sec] {
+						t.Fatalf("seed %d: TLS secret %s collides in app %+v", seed, sec, app)
+					}
+					seen[sec] = true
+				}
 			}
 		}
 	}
-	if checked < 500 || shared == 0 {
-		t.Errorf("%d pairs of apps checked, %d names shared: too few to say anything", checked, shared)
+	if checked < 300 {
+		t.Errorf("%d apps checked: too few to say anything", checked)
 	}
 }

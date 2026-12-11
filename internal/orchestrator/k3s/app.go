@@ -55,36 +55,34 @@ func ownNamespace(name string) bool {
 	return strings.HasPrefix(name, "kube-") || slices.Contains(ownNamespaces, name)
 }
 
-func namespaceOf(project, environment string) string { return project + "-" + environment }
+func namespaceOf(app model.AppRef) string { return app.Project + "-" + app.Environment + "-" + app.Name }
 
-func namespaceLabels(project, environment string) map[string]string {
-	return map[string]string{projectLabel: project, environmentLabel: environment}
+func namespaceLabels(app model.AppRef) map[string]string {
+	return map[string]string{projectLabel: app.Project, environmentLabel: app.Environment, appLabel: app.Name}
 }
-
-func objectOf(app, container string) string { return app + "-" + container }
 
 func secretOf(app string) string { return app + ".secrets" }
 func recordOf(app string) string { return app + ".objects" }
 
-func tlsSecret(app, container, host string) string {
+func tlsSecret(container, host string) string {
 	sum := sha256.Sum256([]byte(host))
-	return objectOf(app, container) + "." + hex.EncodeToString(sum[:6]) + "-tls"
+	return container + "." + hex.EncodeToString(sum[:6]) + "-tls"
 }
 
-func defaultHostName(app, container string) string {
-	return objectOf(app, container) + ".default-host"
+func defaultHostName(container string) string {
+	return container + ".default-host"
 }
 
-func defaultHostSecret(app, container string) string {
-	return objectOf(app, container) + ".default-host-tls"
+func defaultHostSecret(container string) string {
+	return container + ".default-host-tls"
 }
 
-func claimOf(app, container, volume string) string {
-	return objectOf(app, container) + "-" + volume
+func claimOf(container, volume string) string {
+	return container + "-" + volume
 }
 
-func cronJobOf(app, container, cron string) string {
-	return objectOf(app, container) + "-" + cron
+func cronJobOf(container, cron string) string {
+	return container + "-" + cron
 }
 
 func appOf(o metav1.Object) string { return o.GetLabels()[appLabel] }
@@ -98,7 +96,6 @@ type lineage struct {
 	ctx       context.Context
 	namespace string
 	known     map[types.UID]origin
-	sets      []appsv1.StatefulSet
 	err       error
 }
 
@@ -173,20 +170,21 @@ func (l *lineage) is(app model.AppRef, o metav1.Object) bool {
 	return l.of(o) == app.Name
 }
 
-type environment struct {
-	project, name string
+type appSpace struct {
+	ref         model.AppRef
+	terminating bool
 }
 
-func (a *api) environments(ctx context.Context) (map[string]environment, error) {
-	list, err := a.client.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: projectLabel + "," + environmentLabel})
+func (a *api) appNamespaces(ctx context.Context) (map[string]appSpace, error) {
+	list, err := a.client.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: projectLabel + "," + environmentLabel + "," + appLabel})
 	if err != nil {
-		return nil, fmt.Errorf("listing the environments: %w", err)
+		return nil, fmt.Errorf("listing the app namespaces: %w", err)
 	}
-	out := map[string]environment{}
+	out := map[string]appSpace{}
 	for _, ns := range list.Items {
-		e := environment{ns.Labels[projectLabel], ns.Labels[environmentLabel]}
-		if namespaceOf(e.project, e.name) == ns.Name && !ownNamespace(ns.Name) {
-			out[ns.Name] = e
+		ref := model.AppRef{Project: ns.Labels[projectLabel], Environment: ns.Labels[environmentLabel], Name: ns.Labels[appLabel]}
+		if ref.Project != "" && ref.Environment != "" && ref.Name != "" && namespaceOf(ref) == ns.Name && !ownNamespace(ns.Name) {
+			out[ns.Name] = appSpace{ref: ref, terminating: ns.DeletionTimestamp != nil}
 		}
 	}
 	return out, nil
@@ -295,7 +293,7 @@ func (c controllers) top(o metav1.Object) metav1.Object {
 }
 
 func (a *api) podsOf(ctx context.Context, app model.AppRef) ([]corev1.Pod, error) {
-	ns := namespaceOf(app.Project, app.Environment)
+	ns := namespaceOf(app)
 	c, err := a.controllers(ctx, ns)
 	if err != nil {
 		return nil, err
@@ -327,29 +325,29 @@ func checkNames(app model.App) error {
 	if err := app.CheckFields(); err != nil {
 		return err
 	}
-	ns := namespaceOf(app.Project, app.Environment)
+	ns := namespaceOf(app.Ref())
 	if ownNamespace(ns) {
-		return fmt.Errorf("project and environment: %q is a namespace of the cluster's own", ns)
+		return fmt.Errorf("project, environment and name: %q is a namespace of the cluster's own", ns)
 	}
 	if len(ns) > maxName {
-		return fmt.Errorf("project and environment: %s, their namespace's name, is longer than %d characters; shorten the project's name or the environment's", ns, maxName)
+		return fmt.Errorf("project, environment and name: %s, their namespace's name, is longer than %d characters; shorten the project's name, the environment's or the app's", ns, maxName)
 	}
 	var claims, cronJobs []string
 	for _, c := range app.Containers {
-		if name := objectOf(app.Name, c.Name); len(name) > maxObject {
-			return fmt.Errorf("containers: %s: %s is longer than %d characters; shorten the app's name or the container's", c.Name, name, maxObject)
+		if len(c.Name) > maxObject {
+			return fmt.Errorf("containers: %s: %s is longer than %d characters; shorten the container's name", c.Name, c.Name, maxObject)
 		}
 		for _, v := range c.Volumes {
-			claim := claimOf(app.Name, c.Name, v.Name)
+			claim := claimOf(c.Name, v.Name)
 			if slices.Contains(claims, claim) {
 				return fmt.Errorf("containers: %s: volumes: %s: another volume is %s on the cluster too; rename one", c.Name, v.Name, claim)
 			}
 			claims = append(claims, claim)
 		}
 		for _, cron := range c.Cron {
-			name := cronJobOf(app.Name, c.Name, cron.Name)
+			name := cronJobOf(c.Name, cron.Name)
 			if len(name) > maxCronJob {
-				return fmt.Errorf("containers: %s: cron: %s: %s is longer than %d characters; shorten a name", c.Name, cron.Name, name, maxCronJob)
+				return fmt.Errorf("containers: %s: cron: %s: %s is longer than %d characters; shorten the container's name or the scheduled command's", c.Name, cron.Name, name, maxCronJob)
 			}
 			if slices.Contains(cronJobs, name) {
 				return fmt.Errorf("containers: %s: cron: %s: another scheduled command is %s on the cluster too; rename one", c.Name, cron.Name, name)
@@ -375,7 +373,7 @@ func objectsOf(app model.App) (objects, error) {
 	writeDoc(&space, map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
-		"metadata":   map[string]any{"name": namespace(app), "labels": namespaceLabels(app.Project, app.Environment)},
+		"metadata":   map[string]any{"name": namespace(app), "labels": namespaceLabels(app.Ref())},
 	})
 	if len(app.Secrets) > 0 {
 		writeDoc(&own, secret(app))
@@ -467,7 +465,7 @@ func quoteTabNewlines(v any) any {
 	}
 }
 
-func namespace(app model.App) string { return namespaceOf(app.Project, app.Environment) }
+func namespace(app model.App) string { return namespaceOf(app.Ref()) }
 
 func appLabels(app model.App) map[string]string { return map[string]string{appLabel: app.Name} }
 
@@ -521,24 +519,24 @@ func env(app model.App, c model.Container) []any {
 func containerObjects(app model.App, c model.Container) []any {
 	labels := appLabels(app)
 	labels[containerLabel] = c.Name
-	name := objectOf(app.Name, c.Name)
 	named := func(name string) map[string]any {
 		return map[string]any{"name": name, "namespace": namespace(app), "labels": labels}
 	}
-	meta := func() map[string]any { return named(name) }
+	meta := func() map[string]any { return named(c.Name) }
 	var docs, mounts, volumes []any
 	for _, v := range c.Volumes {
+		claim := claimOf(c.Name, v.Name)
 		docs = append(docs, map[string]any{
 			"apiVersion": "v1",
 			"kind":       "PersistentVolumeClaim",
-			"metadata":   named(claimOf(app.Name, c.Name, v.Name)),
+			"metadata":   named(claim),
 			"spec": map[string]any{
 				"accessModes": []string{"ReadWriteOnce"},
 				"resources":   map[string]any{"requests": map[string]any{"storage": volumeRequest}},
 			},
 		})
 		mounts = append(mounts, map[string]any{"name": v.Name, "mountPath": v.Path})
-		volumes = append(volumes, map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": claimOf(app.Name, c.Name, v.Name)}})
+		volumes = append(volumes, map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": claim}})
 	}
 	runs := func(name string) map[string]any {
 		out := map[string]any{"name": name, "image": c.Image}
@@ -617,7 +615,7 @@ func containerObjects(app model.App, c model.Container) []any {
 		docs = append(docs, map[string]any{
 			"apiVersion": "batch/v1",
 			"kind":       "CronJob",
-			"metadata":   named(cronJobOf(app.Name, c.Name, cron.Name)),
+			"metadata":   named(cronJobOf(c.Name, cron.Name)),
 			"spec": map[string]any{
 				"schedule":          cron.Schedule,
 				"concurrencyPolicy": "Forbid",
@@ -662,7 +660,6 @@ type hostTLS struct {
 func ingress(namespace, app, container string, port int, name string, entries []hostTLS) map[string]any {
 	tls := make([]any, len(entries))
 	rules := make([]any, len(entries))
-	service := objectOf(app, container)
 	for i, e := range entries {
 		tls[i] = map[string]any{"hosts": []any{e.host}, "secretName": e.secret}
 		rules[i] = map[string]any{
@@ -670,7 +667,7 @@ func ingress(namespace, app, container string, port int, name string, entries []
 			"http": map[string]any{"paths": []any{map[string]any{
 				"path":     "/",
 				"pathType": "Prefix",
-				"backend":  map[string]any{"service": map[string]any{"name": service, "port": map[string]any{"number": int64(port)}}},
+				"backend":  map[string]any{"service": map[string]any{"name": container, "port": map[string]any{"number": int64(port)}}},
 			}}},
 		}
 	}
@@ -694,13 +691,13 @@ func ingress(namespace, app, container string, port int, name string, entries []
 func customHostsIngress(namespace, app, container string, port int, hosts []string) map[string]any {
 	entries := make([]hostTLS, len(hosts))
 	for i, h := range hosts {
-		entries[i] = hostTLS{host: h, secret: tlsSecret(app, container, h)}
+		entries[i] = hostTLS{host: h, secret: tlsSecret(container, h)}
 	}
-	return ingress(namespace, app, container, port, objectOf(app, container), entries)
+	return ingress(namespace, app, container, port, container, entries)
 }
 
 func defaultHostIngress(namespace, app, container string, port int, host string) map[string]any {
-	return ingress(namespace, app, container, port, defaultHostName(app, container), []hostTLS{{host: host, secret: defaultHostSecret(app, container)}})
+	return ingress(namespace, app, container, port, defaultHostName(container), []hostTLS{{host: host, secret: defaultHostSecret(container)}})
 }
 
 func readiness(c model.Container) map[string]any {

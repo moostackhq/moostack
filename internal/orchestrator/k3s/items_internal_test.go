@@ -272,11 +272,11 @@ func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePo
 		return labels
 	}
 	for want, p := range map[string]corev1.Pod{
-		"web":                      stoppingPod("shop-web-5d4f8c7b9-x", "ReplicaSet", "shop-web-5d4f8c7b9", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
+		"web":                      stoppingPod("web-5d4f8c7b9-x", "ReplicaSet", "web-5d4f8c7b9", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
 		"deployment/web":           stoppingPod("web-5d4f8c7b9-x", "ReplicaSet", "web-5d4f8c7b9", hash(map[string]string{containerLabel: "web"})),
 		"deployment/blog-web":      stoppingPod("blog-web-5d4f8c7b9-x", "ReplicaSet", "blog-web-5d4f8c7b9", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
 		"deployment/api":           stoppingPod("api-5d4f8c7b9-x", "ReplicaSet", "api-5d4f8c7b9", hash(nil)),
-		"deployment/shop-web-adm":  stoppingPod("shop-web-adm-5d4f8c7b9-x", "ReplicaSet", "shop-web-adm-5d4f8c7b9", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
+		"deployment/web-adm":       stoppingPod("web-adm-5d4f8c7b9-x", "ReplicaSet", "web-adm-5d4f8c7b9", hash(map[string]string{appLabel: "shop", containerLabel: "web"})),
 		"replicaset/bare":          stoppingPod("bare-x", "ReplicaSet", "bare", nil),
 		"replicaset/-5d4f8c7b9":    stoppingPod("hash-x", "ReplicaSet", "-5d4f8c7b9", hash(nil)),
 		"deployment/set":           stoppingPod("set-5d4f8c7b9-x", "ReplicaSet", "set-5d4f8c7b9", hash(nil)),
@@ -299,9 +299,9 @@ func TestTheItemOfAStoppingPodIsItsContainerOrWhatControlsItByKindAndNameOrThePo
 func TestTheStoppingItemsAreThePodsLeftCountedByWhatControlsThemButForOnesThatEndedAndArentDeleted(t *testing.T) {
 	t.Parallel()
 	web := func(name string) corev1.Pod {
-		return stoppingPod(name, "ReplicaSet", "shop-web-abc", map[string]string{"pod-template-hash": "abc", appLabel: "shop", containerLabel: "web"})
+		return stoppingPod(name, "ReplicaSet", "web-abc", map[string]string{"pod-template-hash": "abc", appLabel: "shop", containerLabel: "web"})
 	}
-	before := stoppingPod("web-old-x", "ReplicaSet", "shop-web-old", map[string]string{"pod-template-hash": "old", appLabel: "shop", containerLabel: "web"})
+	before := stoppingPod("web-old-x", "ReplicaSet", "web-old", map[string]string{"pod-template-hash": "old", appLabel: "shop", containerLabel: "web"})
 	is := func(p corev1.Pod, phase corev1.PodPhase, deleted bool) corev1.Pod {
 		p.Status.Phase = phase
 		if deleted {
@@ -342,7 +342,7 @@ func BenchmarkTheStoppingItemsOf50ContainersOf10ReplicasWithOnesOfBefore(b *test
 		name := fmt.Sprintf("container-%d", c)
 		for r := range 10 {
 			hash := fmt.Sprintf("hash%d", r%3)
-			pods = append(pods, stoppingPod(fmt.Sprintf("shop-%s-%s-%d", name, hash, r), "ReplicaSet", "shop-"+name+"-"+hash, map[string]string{"pod-template-hash": hash, appLabel: "shop", containerLabel: name}))
+			pods = append(pods, stoppingPod(fmt.Sprintf("%s-%s-%d", name, hash, r), "ReplicaSet", name+"-"+hash, map[string]string{"pod-template-hash": hash, appLabel: "shop", containerLabel: name}))
 		}
 	}
 	for b.Loop() {
@@ -400,12 +400,12 @@ func TestTheItemOfAPodOnADrainedNodeIsItsAppAndItsItemOrTheNameAloneOfWhatTheClu
 		app string
 		pod corev1.Pod
 	}{
-		"shop-web":                 {"shop", in("acme-prod", stoppingPod("shop-web-5d4f8c7b9-x", "ReplicaSet", "shop-web-5d4f8c7b9", container))},
-		"shop-deployment/api":      {"shop", in("acme-prod", stoppingPod("api-5d4f8c7b9-x", "ReplicaSet", "api-5d4f8c7b9", hash))},
-		"shop-statefulset/db":      {"shop", in("acme-prod", stoppingPod("db-0", "StatefulSet", "db", nil))},
-		"shop-job/web-backup-2938": {"shop", in("acme-prod", stoppingPod("web-backup-2938-x", "Job", "web-backup-2938", nil))},
-		"shop-pod/once":            {"shop", in("acme-prod", stoppingPod("once", "", "", nil))},
-		"deployment/stray":         {"", in("acme-prod", stoppingPod("stray-5d4f8c7b9-y", "ReplicaSet", "stray-5d4f8c7b9", hash))},
+		"shop-web":                 {"shop", in("acme-prod-shop", stoppingPod("web-5d4f8c7b9-x", "ReplicaSet", "web-5d4f8c7b9", container))},
+		"shop-deployment/api":      {"shop", in("acme-prod-shop", stoppingPod("api-5d4f8c7b9-x", "ReplicaSet", "api-5d4f8c7b9", hash))},
+		"shop-statefulset/db":      {"shop", in("acme-prod-shop", stoppingPod("db-0", "StatefulSet", "db", nil))},
+		"shop-job/web-backup-2938": {"shop", in("acme-prod-shop", stoppingPod("web-backup-2938-x", "Job", "web-backup-2938", nil))},
+		"shop-pod/once":            {"shop", in("acme-prod-shop", stoppingPod("once", "", "", nil))},
+		"deployment/stray":         {"", in("acme-prod-shop", stoppingPod("stray-5d4f8c7b9-y", "ReplicaSet", "stray-5d4f8c7b9", hash))},
 		"pod/alone":                {"", in("elsewhere", stoppingPod("alone", "", "", nil))},
 		"coredns":                  {"", in("kube-system", stoppingPod("coredns-5d4f8c7b9-x", "ReplicaSet", "coredns-5d4f8c7b9", hash))},
 		"console":                  {"", in("kube-system", stoppingPod("console-5d4f8c7b9-x", "ReplicaSet", "console-5d4f8c7b9", map[string]string{"pod-template-hash": "5d4f8c7b9", containerLabel: "console"}))},
@@ -452,9 +452,9 @@ func TestPodsOfTwoAppsThatADrainNamesAlikeAreOneItemWithTheReplicasOfBoth(t *tes
 		return map[string]string{"pod-template-hash": "abc", appLabel: app, containerLabel: container}
 	}
 	pods := []corev1.Pod{
-		in("acme-prod", stoppingPod("shop-web-api-abc-1", "ReplicaSet", "shop-web-api-abc", labels("shop", "web-api"))),
-		in("acme-staging", stoppingPod("shop-web-api-abc-1", "ReplicaSet", "shop-web-api-abc", labels("shop-web", "api"))),
-		in("acme-prod", stoppingPod("shop-web-api-abc-2", "ReplicaSet", "shop-web-api-abc", labels("shop", "web-api"))),
+		in("acme-prod-shop", stoppingPod("web-api-abc-1", "ReplicaSet", "web-api-abc", labels("shop", "web-api"))),
+		in("acme-staging-shop-web", stoppingPod("api-abc-1", "ReplicaSet", "api-abc", labels("shop-web", "api"))),
+		in("acme-prod-shop", stoppingPod("web-api-abc-2", "ReplicaSet", "web-api-abc", labels("shop", "web-api"))),
 	}
 	byLabel := func(p corev1.Pod) string { return drainingItem(p, p.Labels[appLabel]) }
 	if got, want := stoppingBy(pods, byLabel), []item{{name: "shop-web-api", state: "3 replicas stopping"}}; !slices.Equal(got, want) {
@@ -483,7 +483,7 @@ func BenchmarkTheItemsOfADrainOf500PodsOf50Apps(b *testing.B) {
 func TestAnObjectIsOfTheAppItsLabelNames(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct{ label, want string }{{"", ""}, {"shop", "shop"}, {"blog", "blog"}} {
-		meta := metav1.ObjectMeta{Namespace: "acme-prod", Labels: map[string]string{}}
+		meta := metav1.ObjectMeta{Namespace: "acme-prod-shop", Labels: map[string]string{}}
 		if c.label != "" {
 			meta.Labels[appLabel] = c.label
 		}
@@ -493,12 +493,12 @@ func TestAnObjectIsOfTheAppItsLabelNames(t *testing.T) {
 		if got := ownedBy(model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}, &meta); got != (c.want == "shop") {
 			t.Errorf("an object labelled %q is shop's: %t", c.label, got)
 		}
-		environments := map[string]environment{"acme-prod": {"acme", "prod"}}
-		want := "acme-prod"
-		if c.want != "" {
-			want = "acme/prod/" + c.want
+		apps := map[string]appSpace{"acme-prod-shop": {ref: model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}}}
+		want := "acme-prod-shop"
+		if c.want == "shop" {
+			want = "acme/prod/shop"
 		}
-		if got := servedAs(environments, networkingv1.Ingress{ObjectMeta: meta}); got != want {
+		if got := servedAs(apps, networkingv1.Ingress{ObjectMeta: meta}); got != want {
 			t.Errorf("an Ingress labelled %q is served as %q, want %q", c.label, got, want)
 		}
 	}
@@ -663,14 +663,14 @@ func TestOwnersOfResolvesAppRefFromEnvironmentsAndTopController(t *testing.T) {
 		return m
 	}
 
-	labelledDep := meta("acme-prod", "dep-web", "u-dep-web", map[string]string{appLabel: "web"}, "")
-	unlabelledDep := meta("acme-prod", "dep-none", "u-dep-none", nil, "")
-	otherNsDep := meta("other-prod", "dep-other", "u-dep-other", map[string]string{appLabel: "web"}, "")
-	cycA := meta("acme-prod", "cyc-a", "u-cyc-a", map[string]string{appLabel: "web"}, "u-cyc-b")
-	cycB := meta("acme-prod", "cyc-b", "u-cyc-b", nil, "u-cyc-a")
+	labelledDep := meta("acme-prod-web", "dep-web", "u-dep-web", map[string]string{appLabel: "web"}, "")
+	unlabelledDep := meta("acme-prod-web", "dep-none", "u-dep-none", nil, "")
+	otherNsDep := meta("other-prod-web", "dep-other", "u-dep-other", map[string]string{appLabel: "web"}, "")
+	cycA := meta("acme-prod-web", "cyc-a", "u-cyc-a", map[string]string{appLabel: "web"}, "u-cyc-b")
+	cycB := meta("acme-prod-web", "cyc-b", "u-cyc-b", nil, "u-cyc-a")
 
 	o := owners{
-		environments: map[string]environment{"acme-prod": {project: "acme", name: "prod"}},
+		apps: map[string]appSpace{"acme-prod-web": {ref: model.AppRef{Project: "acme", Environment: "prod", Name: "web"}}},
 		controllers: controllers{
 			labelledDep.UID:   labelledDep,
 			unlabelledDep.UID: unlabelledDep,
@@ -685,20 +685,40 @@ func TestOwnersOfResolvesAppRefFromEnvironmentsAndTopController(t *testing.T) {
 		obj  metav1.Object
 		want model.AppRef
 	}{
-		"non-environment namespace with label":      {meta("plain", "web", "u1", map[string]string{appLabel: "web"}, ""), model.AppRef{}},
+		"non-app namespace with label":              {meta("plain", "web", "u1", map[string]string{appLabel: "web"}, ""), model.AppRef{}},
 		"cluster-scoped object":                     {meta("", "cluster-obj", "u2", map[string]string{appLabel: "web"}, ""), model.AppRef{}},
-		"environment namespace unlabelled":          {meta("acme-prod", "bare", "u3", nil, ""), model.AppRef{}},
-		"empty app label":                           {meta("acme-prod", "empty", "u4", map[string]string{appLabel: ""}, ""), model.AppRef{}},
-		"direct app label":                          {meta("acme-prod", "own", "u5", map[string]string{appLabel: "web"}, ""), wantWeb},
-		"unlabelled under labelled controller":      {meta("acme-prod", "child", "u6", nil, "u-dep-web"), wantWeb},
-		"labelled under unlabelled controller":      {meta("acme-prod", "spoof", "u7", map[string]string{appLabel: "web"}, "u-dep-none"), model.AppRef{}},
-		"unlabelled under cross-ns controller":      {meta("acme-prod", "cross", "u8", nil, "u-dep-other"), model.AppRef{}},
-		"labelled under CRD controller":             {meta("acme-prod", "crd-labelled", "u9", map[string]string{appLabel: "web"}, "u-crd"), wantWeb},
-		"unlabelled under CRD controller":           {meta("acme-prod", "crd-solver", "u10", nil, "u-crd"), model.AppRef{}},
+		"app namespace unlabelled":                  {meta("acme-prod-web", "bare", "u3", nil, ""), model.AppRef{}},
+		"empty app label":                           {meta("acme-prod-web", "empty", "u4", map[string]string{appLabel: ""}, ""), model.AppRef{}},
+		"mismatched app label":                      {meta("acme-prod-web", "wrong", "u4b", map[string]string{appLabel: "other"}, ""), model.AppRef{}},
+		"direct app label":                          {meta("acme-prod-web", "own", "u5", map[string]string{appLabel: "web"}, ""), wantWeb},
+		"unlabelled under labelled controller":      {meta("acme-prod-web", "child", "u6", nil, "u-dep-web"), wantWeb},
+		"labelled under unlabelled controller":      {meta("acme-prod-web", "spoof", "u7", map[string]string{appLabel: "web"}, "u-dep-none"), model.AppRef{}},
+		"unlabelled under cross-ns controller":      {meta("acme-prod-web", "cross", "u8", nil, "u-dep-other"), model.AppRef{}},
+		"labelled under CRD controller":             {meta("acme-prod-web", "crd-labelled", "u9", map[string]string{appLabel: "web"}, "u-crd"), wantWeb},
+		"unlabelled under CRD controller":           {meta("acme-prod-web", "crd-solver", "u10", nil, "u-crd"), model.AppRef{}},
 		"object in cyclic controller ownerRef chain": {cycA, model.AppRef{}},
 	} {
 		if got := o.of(tc.obj); got != tc.want {
 			t.Errorf("%s: owners.of = %+v, want %+v", name, got, tc.want)
+		}
+	}
+}
+
+func TestContainerOfPartitions(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		obj    string
+		labels map[string]string
+		want   string
+	}{
+		"matching container and app": {obj: "web", labels: map[string]string{appLabel: "shop", containerLabel: "web"}, want: "web"},
+		"missing app label":          {obj: "web", labels: map[string]string{containerLabel: "web"}, want: ""},
+		"missing container label":    {obj: "web", labels: map[string]string{appLabel: "shop"}, want: ""},
+		"object name differs":        {obj: "extra", labels: map[string]string{appLabel: "shop", containerLabel: "web"}, want: ""},
+		"nil labels":                 {obj: "web", labels: nil, want: ""},
+	} {
+		if got := containerOf(tc.obj, tc.labels); got != tc.want {
+			t.Errorf("%s: containerOf(%q, %v) = %q, want %q", name, tc.obj, tc.labels, got, tc.want)
 		}
 	}
 }

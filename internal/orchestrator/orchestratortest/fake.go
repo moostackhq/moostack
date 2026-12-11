@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,10 +31,9 @@ type Fake struct {
 
 	mu          sync.Mutex
 	apps        map[model.AppRef]model.App
-	named       map[string]pair
-	timesMade   map[string]int
-	recorded    map[model.AppRef]int
-	records     int
+	gen         map[model.AppRef]uint64
+	nextGen     uint64
+	named       map[string]model.AppRef
 	claims      map[model.AppRef][]string
 	nodes       map[string]model.Node
 	adding      map[string]bool
@@ -85,57 +83,19 @@ func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 	return f.taken(app)
 }
 
-type pair struct{ project, environment string }
-
-func (p pair) name() string { return p.project + "-" + p.environment }
+func appKey(ref model.AppRef) string {
+	return ref.Project + "-" + ref.Environment + "-" + ref.Name
+}
 
 func (f *Fake) taken(app model.App) error {
 	if err := f.hostTaken(app); err != nil {
 		return err
 	}
-	in := pair{app.Project, app.Environment}
-	if there, ok := f.named[in.name()]; ok && there != in {
-		return orchestrator.EnvironmentTaken(there.project, there.environment, app.Ref())
-	}
-	own := joined(app)
-	for _, ref := range f.refs() {
-		if ref == app.Ref() || ref.Project != app.Project || ref.Environment != app.Environment {
-			continue
-		}
-		theirs := joined(f.apps[ref])
-		theirs[ofVolume] = append(theirs[ofVolume], f.claims[ref]...)
-		for kind, names := range own {
-			for _, name := range names {
-				if slices.Contains(theirs[kind], name) {
-					return orchestrator.Taken(kinds[kind]+"/"+name, ref.Name, app.Name)
-				}
-			}
-		}
+	ref := app.Ref()
+	if there, ok := f.named[appKey(ref)]; ok && there != ref {
+		return orchestrator.AppTaken(there, ref)
 	}
 	return nil
-}
-
-const (
-	ofContainer = iota
-	ofVolume
-	ofCron
-)
-
-var kinds = [...]string{ofContainer: "deployment", ofVolume: "persistentvolumeclaim", ofCron: "cronjob"}
-
-func joined(app model.App) [3][]string {
-	var names [3][]string
-	for _, c := range app.Containers {
-		name := app.Name + "-" + c.Name
-		names[ofContainer] = append(names[ofContainer], name)
-		for _, v := range c.Volumes {
-			names[ofVolume] = append(names[ofVolume], name+"-"+v.Name)
-		}
-		for _, cron := range c.Cron {
-			names[ofCron] = append(names[ofCron], name+"-"+cron.Name)
-		}
-	}
-	return names
 }
 
 func (f *Fake) hostTaken(app model.App) error {
@@ -198,23 +158,21 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 		return err
 	}
 	if f.apps == nil {
-		f.apps, f.named, f.claims, f.timesMade, f.recorded = map[model.AppRef]model.App{}, map[string]pair{}, map[model.AppRef][]string{}, map[string]int{}, map[model.AppRef]int{}
+		f.apps, f.gen, f.named, f.claims = map[model.AppRef]model.App{}, map[model.AppRef]uint64{}, map[string]model.AppRef{}, map[model.AppRef][]string{}
 	}
-	if _, there := f.apps[app.Ref()]; !there {
-		f.records++
-		f.recorded[app.Ref()] = f.records
-	}
-	f.apps[app.Ref()] = app
-	for _, claim := range joined(app)[ofVolume] {
-		if !slices.Contains(f.claims[app.Ref()], claim) {
-			f.claims[app.Ref()] = append(f.claims[app.Ref()], claim)
+	ref := app.Ref()
+	f.nextGen++
+	f.apps[ref] = app
+	f.gen[ref] = f.nextGen
+	for _, c := range app.Containers {
+		for _, v := range c.Volumes {
+			claim := c.Name + "-" + v.Name
+			if !slices.Contains(f.claims[ref], claim) {
+				f.claims[ref] = append(f.claims[ref], claim)
+			}
 		}
 	}
-	in := pair{app.Project, app.Environment}
-	if _, there := f.named[in.name()]; !there {
-		f.timesMade[in.name()]++
-	}
-	f.named[in.name()] = in
+	f.named[appKey(ref)] = ref
 	f.mu.Unlock()
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	type item struct{ name, waiting, done string }
@@ -269,7 +227,8 @@ func (f *Fake) Certificate(ctx context.Context, app model.AppRef, hosts []string
 
 func (f *Fake) Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Remove")
-	_, ok := f.apps[app]
+	a, ok := f.apps[app]
+	gen := f.gen[app]
 	f.mu.Unlock()
 	if err != nil {
 		return err
@@ -277,24 +236,8 @@ func (f *Fake) Remove(ctx context.Context, app model.AppRef, tell func(orchestra
 	if !ok {
 		return orchestrator.ErrNoApp
 	}
-	tell(orchestrator.Progress{Step: orchestrator.Removing})
-	return f.removeApp(ctx, app, 0, tell)
-}
-
-var errRecordedAnew = errors.New("it was recorded anew meanwhile; run again")
-
-func (f *Fake) removeApp(ctx context.Context, app model.AppRef, as int, tell func(orchestrator.Progress)) error {
 	const step = orchestrator.Removing
-	f.mu.Lock()
-	a, there := f.apps[app]
-	recorded := f.recorded[app]
-	f.mu.Unlock()
-	if !there {
-		return nil
-	}
-	if as != 0 && recorded != as {
-		return fmt.Errorf("removing %s: %w", app.Name, errRecordedAnew)
-	}
+	tell(orchestrator.Progress{Step: step})
 	type item struct{ name, waiting, done string }
 	var items []item
 	for _, c := range a.Containers {
@@ -310,9 +253,14 @@ func (f *Fake) removeApp(ctx context.Context, app model.AppRef, as int, tell fun
 		return err
 	}
 	f.mu.Lock()
-	delete(f.apps, app)
-	delete(f.claims, app)
-	delete(f.recorded, app)
+	if f.gen[app] == gen {
+		delete(f.apps, app)
+		delete(f.gen, app)
+		delete(f.claims, app)
+		if there, ok := f.named[appKey(app)]; ok && there == app {
+			delete(f.named, appKey(app))
+		}
+	}
 	f.mu.Unlock()
 	for _, t := range items {
 		tell(orchestrator.Progress{Step: step, Item: t.name, State: t.done, Outcome: orchestrator.Done})
@@ -320,108 +268,18 @@ func (f *Fake) removeApp(ctx context.Context, app model.AppRef, as int, tell fun
 	return nil
 }
 
-func (f *Fake) Environment(ctx context.Context, project, environment string) (orchestrator.Environment, error) {
-	defer f.mu.Unlock()
-	if err := f.begin(ctx, "Environment"); err != nil {
-		return orchestrator.Environment{}, err
-	}
-	in := pair{project, environment}
-	if !f.has(in) {
-		return orchestrator.Environment{}, orchestrator.ErrNoEnvironment
-	}
-	return orchestrator.Environment{Project: project, Name: environment, ID: f.id(in), Apps: f.appsOf(in)}, nil
-}
-
 func (f *Fake) Environments(ctx context.Context) ([]model.EnvironmentRef, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "Environments"); err != nil {
 		return nil, err
 	}
-	var envs []model.EnvironmentRef
-	for _, in := range f.named {
-		envs = append(envs, model.EnvironmentRef{Project: in.project, Name: in.environment})
+	seen := map[model.EnvironmentRef]struct{}{}
+	for ref := range f.apps {
+		seen[model.EnvironmentRef{Project: ref.Project, Name: ref.Environment}] = struct{}{}
 	}
+	envs := slices.Collect(maps.Keys(seen))
 	slices.SortFunc(envs, model.EnvironmentRef.Compare)
 	return envs, nil
-}
-
-func (f *Fake) has(in pair) bool {
-	there, ok := f.named[in.name()]
-	return ok && there == in
-}
-
-func (f *Fake) id(in pair) string {
-	return fmt.Sprintf("%s-%d", in.name(), f.timesMade[in.name()])
-}
-
-func (f *Fake) appsOf(in pair) []orchestrator.EnvironmentApp {
-	var apps []orchestrator.EnvironmentApp
-	for _, ref := range f.refs() {
-		if ref.Project == in.project && ref.Environment == in.environment {
-			apps = append(apps, orchestrator.EnvironmentApp{Name: ref.Name, ID: strconv.Itoa(f.recorded[ref])})
-		}
-	}
-	return apps
-}
-
-func (f *Fake) asRead(e orchestrator.Environment) ([]orchestrator.EnvironmentApp, error) {
-	in := pair{e.Project, e.Name}
-	if !f.has(in) || f.id(in) != e.ID {
-		return nil, orchestrator.ErrNoEnvironment
-	}
-	apps := f.appsOf(in)
-	if slices.ContainsFunc(apps, func(app orchestrator.EnvironmentApp) bool { return !slices.Contains(e.Apps, app) }) {
-		return nil, orchestrator.EnvironmentChanged(e.Project, e.Name)
-	}
-	return apps, nil
-}
-
-func (f *Fake) RemoveEnvironment(ctx context.Context, e orchestrator.Environment, tell func(orchestrator.Progress)) error {
-	err := f.begin(ctx, "RemoveEnvironment")
-	apps, read := f.asRead(e)
-	f.mu.Unlock()
-	if err = cmp.Or(err, read); err != nil {
-		return err
-	}
-	tell(orchestrator.Progress{Step: orchestrator.Removing})
-	for len(apps) > 0 {
-		app := model.AppRef{Project: e.Project, Environment: e.Name, Name: apps[0].Name}
-		as, _ := strconv.Atoi(apps[0].ID)
-		err := f.removeApp(ctx, app, as, func(p orchestrator.Progress) {
-			p.App = app.Name
-			tell(p)
-		})
-		if errors.Is(err, errRecordedAnew) {
-			return orchestrator.EnvironmentChanged(e.Project, e.Name)
-		}
-		if err != nil {
-			return err
-		}
-		f.mu.Lock()
-		apps, err = f.asRead(e)
-		f.mu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	in := pair{e.Project, e.Name}
-	if !f.has(in) || f.id(in) != e.ID {
-		return nil
-	}
-	for ref := range f.apps {
-		if ref.Project == e.Project && ref.Environment == e.Name {
-			delete(f.apps, ref)
-			delete(f.claims, ref)
-			delete(f.recorded, ref)
-		}
-	}
-	delete(f.named, in.name())
-	return nil
 }
 
 func (f *Fake) Logs(ctx context.Context, app model.AppRef, _ orchestrator.LogOptions, w io.Writer) error {
@@ -494,7 +352,6 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 	for _, ref := range f.refs() {
 		a := f.apps[ref]
 		s := model.AppState{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
-		prefix := ref.Name + "-"
 		for _, c := range a.Containers {
 			s.Want += replicas(c)
 			if !slices.Contains(s.Containers, c.Name) {
@@ -511,9 +368,8 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 			}
 		}
 		for _, claim := range f.claims[ref] {
-			vol := strings.TrimPrefix(claim, prefix)
-			if !slices.Contains(s.Volumes, vol) {
-				s.Volumes = append(s.Volumes, vol)
+			if !slices.Contains(s.Volumes, claim) {
+				s.Volumes = append(s.Volumes, claim)
 			}
 		}
 		slices.Sort(s.Containers)

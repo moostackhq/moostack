@@ -353,3 +353,28 @@ func TestEnvironmentAndAppViewsGolden(t *testing.T) {
 	}
 	golden(t, "app.golden.html", body)
 }
+
+func TestConsoleLifecycleDropsEnvironmentAfterLastAppRemoval(t *testing.T) {
+	f := &orchestratortest.Fake{}
+	app := model.App{
+		Project:     "acme",
+		Environment: "prod",
+		Name:        "shop",
+		Containers:  []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80}},
+	}
+	if err := f.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := environmentPage(t, f, "acme", "prod"); res.StatusCode != http.StatusOK {
+		t.Fatalf("before Remove: environment page status %d, want 200", res.StatusCode)
+	}
+	if err := f.Remove(t.Context(), app.Ref(), func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if res, body := environmentPage(t, f, "acme", "prod"); res.StatusCode != http.StatusNotFound || !strings.Contains(body, "No such environment.") {
+		t.Fatalf("after last Remove: environment page status %d, want 404:\n%s", res.StatusCode, body)
+	}
+	if res, body := projectsPage(t, f); res.StatusCode != http.StatusOK || !strings.Contains(body, "No projects.") {
+		t.Fatalf("after last Remove: projects page status %d, want 200 with No projects.:\n%s", res.StatusCode, body)
+	}
+}

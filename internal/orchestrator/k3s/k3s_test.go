@@ -136,7 +136,7 @@ func connect(ctx context.Context, name string) error {
 	role := &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: "reader"},
 		Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "replicationcontrollers"}, Verbs: []string{"list"}},
+			{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "configmaps", "replicationcontrollers"}, Verbs: []string{"list"}},
 			{APIGroups: []string{"apps"}, Resources: []string{"deployments", "replicasets", "statefulsets", "daemonsets"}, Verbs: []string{"list"}},
 			{APIGroups: []string{"batch"}, Resources: []string{"cronjobs", "jobs"}, Verbs: []string{"list"}},
 		},
@@ -303,6 +303,14 @@ func refOf(name string) model.AppRef {
 	return model.AppRef{Project: projectOf(name), Environment: environmentOf(name), Name: name}
 }
 
+func nsOf(ref model.AppRef) string {
+	return ref.Project + "-" + ref.Environment + "-" + ref.Name
+}
+
+func nsFor(name string) string {
+	return nsOf(refOf(name))
+}
+
 func projectOf(name string) string {
 	if i := strings.LastIndex(name, "-"); i > 0 {
 		return name[:i]
@@ -325,30 +333,50 @@ func createNamespace(t *testing.T, name string) {
 	}
 }
 
-func createEnvironment(t *testing.T, name string) {
+func createAppNamespace(t *testing.T, ref model.AppRef) string {
 	t.Helper()
-	labels := map[string]string{"moostack.dev/project": projectOf(name), "moostack.dev/environment": environmentOf(name)}
+	name := nsOf(ref)
+	labels := map[string]string{
+		"moostack.dev/project":     ref.Project,
+		"moostack.dev/environment": ref.Environment,
+		appLabel:                   ref.Name,
+	}
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
 	if _, err := admin.CoreV1().Namespaces().Create(context.Background(), ns, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatal(err)
 	}
+	return name
 }
 
-func createApp(t *testing.T, namespace, app string) {
+func createApp(t *testing.T, ref model.AppRef) string {
 	t.Helper()
-	createEnvironment(t, namespace)
-	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf(app), Labels: map[string]string{appLabel: app}}}
-	if _, err := admin.CoreV1().ConfigMaps(namespace).Create(context.Background(), record, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	ns := createAppNamespace(t, ref)
+	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf(ref.Name), Labels: map[string]string{appLabel: ref.Name}}}
+	if _, err := admin.CoreV1().ConfigMaps(ns).Create(context.Background(), record, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatal(err)
 	}
+	return ns
 }
 
-func pod(t *testing.T, namespace, name, app string, containers ...container) {
+func podInApp(t *testing.T, ref model.AppRef, name, label string, containers ...container) {
 	t.Helper()
-	createEnvironment(t, namespace)
-	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
-	if app != "" {
-		p.Labels = map[string]string{appLabel: app}
+	ns := createAppNamespace(t, ref)
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+	if label != "" {
+		p.Labels = map[string]string{appLabel: label}
+	}
+	for _, c := range containers {
+		p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: c.name, Image: c.image})
+	}
+	createPod(t, p, corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: status(containers)})
+}
+
+func podInNS(t *testing.T, ns, name, label string, containers ...container) {
+	t.Helper()
+	createNamespace(t, ns)
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+	if label != "" {
+		p.Labels = map[string]string{appLabel: label}
 	}
 	for _, c := range containers {
 		p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: c.name, Image: c.image})
@@ -379,7 +407,7 @@ func runningOf(t *testing.T, prefix string) []model.Running {
 func TestARunningContainerIsListedWithItsAppInstanceNameAndImage(t *testing.T) {
 	t.Parallel()
 	app := unique("shop")
-	pod(t, app, app+"-web-1", app, container{name: "web", image: "example.test/web:1", state: running})
+	podInApp(t, refOf(app), app+"-web-1", app, container{name: "web", image: "example.test/web:1", state: running})
 	want := []model.Running{ran(app, app+"-web-1", "web", "example.test/web:1")}
 	if got := runningOf(t, app); !slices.Equal(got, want) {
 		t.Errorf("Running:\n got %+v\nwant %+v", got, want)
@@ -388,16 +416,17 @@ func TestARunningContainerIsListedWithItsAppInstanceNameAndImage(t *testing.T) {
 
 func TestARunningContainersIDIsItsNamespacePodAndNameAndItsStartTheOneItsStatusHas(t *testing.T) {
 	t.Parallel()
-	ns := unique("ids")
+	app := unique("ids")
+	ns := nsFor(app)
 	before := time.Now().Add(-2 * time.Second)
-	pod(t, ns, "web-1", ns, container{name: "web", image: "example.test/web:1", state: running}, container{name: "proxy", image: "example.test/proxy:1", state: running})
+	podInApp(t, refOf(app), "web-1", app, container{name: "web", image: "example.test/web:1", state: running}, container{name: "proxy", image: "example.test/proxy:1", state: running})
 	all, err := backend(t).Running(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	var ids []string
 	for _, r := range all {
-		if r.App != ns {
+		if r.App != app {
 			continue
 		}
 		ids = append(ids, r.ID)
@@ -413,13 +442,12 @@ func TestARunningContainersIDIsItsNamespacePodAndNameAndItsStartTheOneItsStatusH
 func TestAContainerOfAPodWithoutAnAppsLabelIsTheClustersOwn(t *testing.T) {
 	t.Parallel()
 	id := unique("own")
-	pod(t, id, id+"-dns", "", container{name: "dns", image: "example.test/dns:1", state: running})
+	podInApp(t, refOf(id), id+"-dns", "", container{name: "dns", image: "example.test/dns:1", state: running})
 	labelled := unique("labelled")
-	createApp(t, labelled, labelled)
-	pod(t, labelled, id+"-job", "", container{name: "job", image: "example.test/job:1", state: running})
+	createApp(t, refOf(labelled))
+	podInApp(t, refOf(labelled), id+"-job", "", container{name: "job", image: "example.test/job:1", state: running})
 	plain := unique("plain")
-	createNamespace(t, plain)
-	pod(t, plain, id+"-stray", "shop", container{name: "web", image: "example.test/web:1", state: running})
+	podInNS(t, plain, id+"-stray", "shop", container{name: "web", image: "example.test/web:1", state: running})
 	want := []model.Running{
 		{Instance: id + "-dns", Container: "dns", Image: "example.test/dns:1"},
 		{Instance: id + "-job", Container: "job", Image: "example.test/job:1"},
@@ -469,13 +497,13 @@ func TestARunningContainerThePodDoesntAskForIsListedWithoutAnImage(t *testing.T)
 func TestWaitingAndTerminatedContainersAreLeftOut(t *testing.T) {
 	t.Parallel()
 	id := unique("states")
-	pod(t, id, id+"-mixed", id,
+	podInApp(t, refOf(id), id+"-mixed", id,
 		container{name: "up", image: "example.test/up:1", state: running},
 		container{name: "pulling", image: "example.test/pulling:1", state: waiting},
 		container{name: "done", image: "example.test/done:1", state: terminated},
 	)
-	pod(t, id, id+"-pending", id, container{name: "pulling", image: "example.test/pulling:1", state: waiting})
-	pod(t, id+"-idle", id+"-finished", "", container{name: "job", image: "example.test/job:1", state: terminated})
+	podInApp(t, refOf(id), id+"-pending", id, container{name: "pulling", image: "example.test/pulling:1", state: waiting})
+	podInNS(t, id+"-idle", id+"-finished", "", container{name: "job", image: "example.test/job:1", state: terminated})
 	want := []model.Running{ran(id, id+"-mixed", "up", "example.test/up:1")}
 	if got := runningOf(t, id); !slices.Equal(got, want) {
 		t.Errorf("Running:\n got %+v\nwant %+v", got, want)
@@ -486,15 +514,15 @@ func TestContainersAreOrderedByProjectThenEnvironmentThenAppThenReplicaThenConta
 	t.Parallel()
 	id := unique("order")
 	one := container{name: "c", image: "example.test/c:1", state: running}
-	pod(t, id+"-p-a", id+"-1", "z", one)
-	pod(t, id+"-p-b", id+"-b", "m",
+	podInApp(t, model.AppRef{Project: id + "-p", Environment: "a", Name: "z"}, id+"-1", "z", one)
+	podInApp(t, model.AppRef{Project: id + "-p", Environment: "b", Name: "m"}, id+"-b", "m",
 		container{name: "z", image: "example.test/z:1", state: running},
 		container{name: "a", image: "example.test/a:1", state: running},
 	)
-	pod(t, id+"-p-b", id+"-a2", "m", one)
-	pod(t, id+"-p-b", id+"-9", "k", one)
-	pod(t, id+"-p-z", id+"-z", "", one)
-	pod(t, id+"-a-z", id+"-5", "y", one)
+	podInApp(t, model.AppRef{Project: id + "-p", Environment: "b", Name: "m"}, id+"-a2", "m", one)
+	podInApp(t, model.AppRef{Project: id + "-p", Environment: "b", Name: "k"}, id+"-9", "k", one)
+	podInNS(t, id+"-p-z", id+"-z", "", one)
+	podInApp(t, model.AppRef{Project: id + "-a", Environment: "z", Name: "y"}, id+"-5", "y", one)
 	in := func(project, environment, app, instance, container string) model.Running {
 		return model.Running{Project: project, Environment: environment, App: app, Instance: instance, Container: container, Image: "example.test/" + container + ":1"}
 	}
@@ -515,11 +543,11 @@ func TestContainersAreOrderedByProjectThenEnvironmentThenAppThenReplicaThenConta
 func TestRunningInitAndEphemeralContainersAreListed(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	ns := unique("sidecars")
-	createEnvironment(t, ns)
+	app := unique("sidecars")
+	ns := createAppNamespace(t, refOf(app))
 	always := corev1.ContainerRestartPolicyAlways
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: ns, Namespace: ns, Labels: map[string]string{appLabel: ns}},
+		ObjectMeta: metav1.ObjectMeta{Name: app, Namespace: ns, Labels: map[string]string{appLabel: app}},
 		Spec: corev1.PodSpec{
 			InitContainers: []corev1.Container{
 				{Name: "migrate", Image: "example.test/migrate:1"},
@@ -540,14 +568,14 @@ func TestRunningInitAndEphemeralContainersAreListed(t *testing.T) {
 	deadline, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	err := retry(deadline, func() error {
-		created, err := pods.Get(ctx, ns, metav1.GetOptions{})
+		created, err := pods.Get(ctx, app, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
 		created.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
 			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", Image: "example.test/debug:1"},
 		}}
-		created, err = pods.UpdateEphemeralContainers(ctx, ns, created, metav1.UpdateOptions{})
+		created, err = pods.UpdateEphemeralContainers(ctx, app, created, metav1.UpdateOptions{})
 		if err != nil {
 			return err
 		}
@@ -560,11 +588,11 @@ func TestRunningInitAndEphemeralContainersAreListed(t *testing.T) {
 	}
 
 	want := []model.Running{
-		ran(ns, ns, "app", "example.test/app:1"),
-		ran(ns, ns, "debug", "example.test/debug:1"),
-		ran(ns, ns, "proxy", "example.test/proxy:1"),
+		ran(app, app, "app", "example.test/app:1"),
+		ran(app, app, "debug", "example.test/debug:1"),
+		ran(app, app, "proxy", "example.test/proxy:1"),
 	}
-	if got := runningOf(t, ns); !slices.Equal(got, want) {
+	if got := runningOf(t, app); !slices.Equal(got, want) {
 		t.Errorf("Running in %s:\n got %+v\nwant %+v", ns, got, want)
 	}
 }
@@ -675,18 +703,19 @@ func TestAnAccountWithoutTheRightToListPodsIsAnError(t *testing.T) {
 func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 	t.Parallel()
 	proj := unique("page")
-	prodNS := proj + "-prod"
-	emptyNS := proj + "-preview"
+	prodRef := model.AppRef{Project: proj, Environment: "prod", Name: "shop"}
+	previewRef := model.AppRef{Project: proj, Environment: "preview", Name: "demo"}
+	prodNS := createApp(t, prodRef)
+	previewNS := createApp(t, previewRef)
 	cleared(t, prodNS)
-	cleared(t, emptyNS)
-	createApp(t, prodNS, "shop")
+	cleared(t, previewNS)
 	if _, err := admin.AppsV1().Deployments(prodNS).Create(context.Background(), &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: map[string]string{appLabel: "shop"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: map[string]string{appLabel: "shop"}},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptr.To(int32(1)),
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "shop-web"}},
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "shop-web"}},
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
 				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/web:1"}}},
 			},
 		},
@@ -695,17 +724,16 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 	}
 	host := proj + ".example.test"
 	if _, err := admin.NetworkingV1().Ingresses(prodNS).Create(context.Background(), &networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: map[string]string{appLabel: "shop"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: map[string]string{appLabel: "shop"}},
 		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: host}}},
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	createEnvironment(t, emptyNS)
 	sysNS := unique("sys")
 	cleared(t, sysNS)
 	createNamespace(t, sysNS)
 	createPod(t, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "shop-web-1", Namespace: prodNS, Labels: map[string]string{appLabel: "shop"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: prodNS, Labels: map[string]string{appLabel: "shop"}},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/web:1"}}},
 	}, corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: status([]container{{name: "web", state: running}})})
 	createPod(t, &corev1.Pod{
@@ -778,10 +806,9 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 		`<li><a href="/console/projects/` + proj + `/prod">prod</a></li>`,
 		`<a class="link link-hover" href="/console/projects/` + proj + `">` + proj + `</a>`,
 		`<a class="link font-medium" href="/console/projects/` + proj + `/prod/shop">shop</a>`,
+		`<a class="link font-medium" href="/console/projects/` + proj + `/preview/demo">demo</a>`,
 		`href="https://` + host + `"`,
 		`<span class="badge badge-ghost badge-sm">1 app</span>`,
-		`<span class="badge badge-ghost badge-sm">0 apps</span>`,
-		`No apps.`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /console/ lacks %s:\n%s", want, body)
@@ -796,10 +823,9 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 		`<details open><summary>` + proj + `</summary>`,
 		`<h1 class="text-2xl font-bold mb-6">` + proj + `</h1>`,
 		`<a class="link font-medium" href="/console/projects/` + proj + `/prod/shop">shop</a>`,
+		`<a class="link font-medium" href="/console/projects/` + proj + `/preview/demo">demo</a>`,
 		`href="https://` + host + `"`,
 		`<span class="badge badge-ghost badge-sm">1 app</span>`,
-		`<span class="badge badge-ghost badge-sm">0 apps</span>`,
-		`No apps.`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /console/projects/%s lacks %s:\n%s", proj, want, body)
@@ -828,11 +854,11 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 	}
 
 	status, body = get("/console/projects/" + proj + "/preview")
-	if status != http.StatusOK || !strings.Contains(body, "No apps in this environment.") {
-		t.Errorf("GET empty environment: status %d:\n%s", status, body)
+	if status != http.StatusOK || !strings.Contains(body, `<a class="link font-medium" href="/console/projects/`+proj+`/preview/demo">demo</a>`) {
+		t.Errorf("GET preview environment: status %d:\n%s", status, body)
 	}
 
-	appContainerID := prodNS + "/shop-web-1/web"
+	appContainerID := prodNS + "/web-1/web"
 	status, body = get("/console/projects/" + proj + "/prod/shop")
 	if status != http.StatusOK {
 		t.Fatalf("GET /console/projects/%s/prod/shop: status %d, want 200:\n%s", proj, status, body)
@@ -843,7 +869,7 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 		`example.test/web:1`,
 		`Running containers`,
 		`href="/console/container?id=` + url.QueryEscape(appContainerID) + `"`,
-		`<td>shop-web-1</td>`,
+		`<td>web-1</td>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /console/projects/%s/prod/shop lacks %s:\n%s", proj, want, body)
@@ -858,7 +884,7 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 		`<li><a href="/console/projects/` + proj + `/prod" aria-current="page">prod</a></li>`,
 		`<li><a href="/console/projects/` + proj + `/prod/shop">shop</a></li>`,
 		`<h1 class="text-2xl font-bold mb-4">web</h1>`,
-		`<td class="break-all">shop-web-1</td>`,
+		`<td class="break-all">web-1</td>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET app container lacks %s:\n%s", want, body)
@@ -914,7 +940,7 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 			t.Errorf("GET /console/system lacks %s:\n%s", want, body)
 		}
 	}
-	if strings.Contains(body, "shop-web-1") {
+	if strings.Contains(body, prodNS+"/web-1/web") {
 		t.Errorf("GET /console/system unexpectedly listed app container:\n%s", body)
 	}
 
@@ -932,7 +958,7 @@ func TestTheConsolesPageShowsTheCluster(t *testing.T) {
 	}
 }
 
-func TestEnvironmentsListsLabelledNamespacesInOrderIncludingEmptyOnes(t *testing.T) {
+func TestEnvironmentsDerivesDistinctSortedPairsFromAppNamespaces(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	prefix := unique("envlist")
@@ -950,14 +976,15 @@ func TestEnvironmentsListsLabelledNamespacesInOrderIncludingEmptyOnes(t *testing
 	}
 
 	projA, projB := prefix+"-a", prefix+"-b"
-	create(projB+"-prod", map[string]string{"moostack.dev/project": projB, "moostack.dev/environment": "prod"})
-	create(projA+"-staging", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "staging"})
-	create(projA+"-preview", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "preview"})
+	create(projB+"-prod-web", map[string]string{"moostack.dev/project": projB, "moostack.dev/environment": "prod", appLabel: "web"})
+	create(projA+"-staging-api", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "staging", appLabel: "api"})
+	create(projA+"-staging-web", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "staging", appLabel: "web"})
+	create(projA+"-preview-web", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "preview", appLabel: "web"})
 	create(prefix+"-unlabelled", nil)
 	create(prefix+"-only-proj", map[string]string{"moostack.dev/project": projA})
-	create(prefix+"-only-env", map[string]string{"moostack.dev/environment": "orphan"})
-	create(prefix+"-mismatch", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "wrong"})
-	create("kube-"+prefix, map[string]string{"moostack.dev/project": "kube", "moostack.dev/environment": prefix})
+	create(projA+"-noapp", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "noapp"})
+	create(prefix+"-mismatch", map[string]string{"moostack.dev/project": projA, "moostack.dev/environment": "wrong", appLabel: "web"})
+	create("kube-"+prefix+"-app", map[string]string{"moostack.dev/project": "kube", "moostack.dev/environment": prefix, appLabel: "app"})
 
 	b := backend(t)
 	all, err := b.Environments(ctx)
@@ -993,8 +1020,8 @@ func TestEnvironmentsListsLabelledNamespacesInOrderIncludingEmptyOnes(t *testing
 		t.Errorf("Environments cancelled mid-list: %v, want %q alone", err, cause)
 	}
 	unread, _ := failing(t, 1)
-	if _, err := unread.Environments(ctx); err == nil || !strings.Contains(err.Error(), "listing the environments:") {
-		t.Errorf("Environments on API failure: %v, want error wrapping listing the environments", err)
+	if _, err := unread.Environments(ctx); err == nil || !strings.Contains(err.Error(), "listing the app namespaces:") {
+		t.Errorf("Environments on API failure: %v, want error wrapping listing the app namespaces", err)
 	}
 	if _, err := k3s.Through(nil, k3s.Cluster{}).Environments(ctx); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
 		t.Errorf("Environments without a host: %v", err)
@@ -1036,12 +1063,14 @@ func createChallengeSolver(t *testing.T, ns, challengeName string) []metav1.Owne
 func TestAppsResolvesOwnershipInMemoryWithZeroDynamicGetsAndIgnoresCRDOwnedObjects(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	ns := unique("leastpriv")
-	otherNS := unique("otherpriv")
+	id := unique("leastpriv")
+	otherID := unique("otherpriv")
+	ref := model.AppRef{Project: projectOf(id), Environment: environmentOf(id), Name: "web"}
+	otherRef := model.AppRef{Project: projectOf(otherID), Environment: environmentOf(otherID), Name: "web"}
+	ns := createApp(t, ref)
+	otherNS := createApp(t, otherRef)
 	cleared(t, ns)
 	cleared(t, otherNS)
-	createApp(t, ns, "web")
-	createApp(t, otherNS, "web")
 
 	crdOwner := createChallengeSolver(t, ns, "solver-challenge")
 
@@ -1179,28 +1208,28 @@ func TestAppsResolvesOwnershipInMemoryWithZeroDynamicGetsAndIgnoresCRDOwnedObjec
 	var gotNS, gotOther model.AppState
 	var foundNS, foundOther bool
 	for _, a := range apps {
-		if a.Project == projectOf(ns) && a.Environment == environmentOf(ns) && a.Name == "web" {
+		if a.Ref() == ref {
 			gotNS, foundNS = a, true
 		}
-		if a.Project == projectOf(otherNS) && a.Environment == environmentOf(otherNS) && a.Name == "web" {
+		if a.Ref() == otherRef {
 			gotOther, foundOther = a, true
 		}
 	}
 	if !foundNS {
-		t.Fatalf("Apps lacks %s/web", ns)
+		t.Fatalf("Apps lacks %s", ref)
 	}
 	wantImages := []string{"example.test/web:1", "example.test/db:1"}
 	wantHosts := []string{"crd-labelled." + ns + ".example.test", "controlled." + ns + ".example.test", "labelled." + ns + ".example.test"}
 	if gotNS.Want != 3 || !slices.Equal(gotNS.Images, wantImages) || !slices.Equal(gotNS.Hosts, wantHosts) {
-		t.Errorf("Apps[%s/web] = %+v, want Want=3 Images=%v Hosts=%v", ns, gotNS, wantImages, wantHosts)
+		t.Errorf("Apps[%s] = %+v, want Want=3 Images=%v Hosts=%v", ref, gotNS, wantImages, wantHosts)
 	}
 	for _, a := range apps {
-		if a.Project == projectOf(ns) && a.Environment == environmentOf(ns) && a.Name == "orphan" {
+		if a.Project == ref.Project && a.Environment == ref.Environment && a.Name == "orphan" {
 			t.Errorf("Apps listed unrecorded app %+v", a)
 		}
 	}
 	if !foundOther {
-		t.Fatalf("Apps lacks %s/web", otherNS)
+		t.Fatalf("Apps lacks %s", otherRef)
 	}
 	if len(gotOther.Hosts) != 0 {
 		t.Errorf("Apps[%s/web].Hosts = %v, want empty (cross-namespace ownerReference must not be followed)", otherNS, gotOther.Hosts)
@@ -1259,16 +1288,17 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 		t.Fatal(err)
 	}
 
-	ns := unique("consoleapps")
+	id := unique("consoleapps")
+	shopRef := model.AppRef{Project: projectOf(id), Environment: environmentOf(id), Name: "shop"}
+	ns := createApp(t, shopRef)
 	cleared(t, ns)
-	createApp(t, ns, "shop")
 	if _, err := admin.AppsV1().Deployments(ns).Create(ctx, &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: map[string]string{appLabel: "shop"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: map[string]string{appLabel: "shop"}},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: ptr.To(int32(1)),
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "shop-web"}},
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
 			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "shop-web"}},
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
 				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "example.test/shop:1"}}},
 			},
 		},
@@ -1276,7 +1306,7 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 		t.Fatal(err)
 	}
 	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, &networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: map[string]string{appLabel: "shop"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: map[string]string{appLabel: "shop"}},
 		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "shop." + ns + ".example.test"}}},
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -1284,7 +1314,7 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 	createChallengeSolver(t, ns, "http01")
 
 	envs, err := b.Environments(within(t, time.Minute))
-	if err != nil || !slices.Contains(envs, model.EnvironmentRef{Project: projectOf(ns), Name: environmentOf(ns)}) {
+	if err != nil || !slices.Contains(envs, model.EnvironmentRef{Project: shopRef.Project, Name: shopRef.Environment}) {
 		t.Errorf("Environments as console account: %v, %v", envs, err)
 	}
 	apps, err := b.Apps(within(t, time.Minute))
@@ -1293,15 +1323,15 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 	}
 	found := false
 	for _, a := range apps {
-		if a.Project == projectOf(ns) && a.Environment == environmentOf(ns) && a.Name == "shop" {
+		if a.Ref() == shopRef {
 			found = true
 			if a.Want != 1 || !slices.Equal(a.Images, []string{"example.test/shop:1"}) || !slices.Equal(a.Hosts, []string{"shop." + ns + ".example.test"}) {
-				t.Errorf("Apps[%s/shop] as console account = %+v", ns, a)
+				t.Errorf("Apps[%s] as console account = %+v", shopRef, a)
 			}
 		}
 	}
 	if !found {
-		t.Errorf("Apps as console account lacks %s/shop", ns)
+		t.Errorf("Apps as console account lacks %s", shopRef)
 	}
 	if _, err := b.Running(within(t, time.Minute)); err != nil {
 		t.Errorf("Running as console account: %v", err)

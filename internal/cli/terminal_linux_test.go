@@ -257,7 +257,10 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 		},
 		"a deploy the cluster refuses before anything is built": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.Fake.Fail("CheckOnCluster", errors.New("deployment/shop-web-api is shop's; name web's otherwise"))
+				c.orch.Fake.Fail("CheckOnCluster", orchestrator.AppTaken(
+					model.AppRef{Project: "shop-eu", Environment: "prod", Name: "web"},
+					model.AppRef{Project: "shop", Environment: "eu-prod", Name: "web"},
+				))
 			},
 			want: "Deploying web to prod\n✗ Connecting to prod\n",
 		},
@@ -348,7 +351,10 @@ type refusingOnceItApplies struct {
 
 func (refusingOnceItApplies) Deploy(_ context.Context, _ model.App, tell func(orchestrator.Progress)) error {
 	tell(orchestrator.Progress{Step: orchestrator.Applying})
-	return errors.New("deployment/web-api is shop's; name web's otherwise")
+	return orchestrator.AppTaken(
+		model.AppRef{Project: "shop-eu", Environment: "prod", Name: "web"},
+		model.AppRef{Project: "shop", Environment: "eu-prod", Name: "web"},
+	)
 }
 
 func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
@@ -2178,194 +2184,6 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 			cursorBack(t, written)
 			git(t, d.Path, "reset", "--quiet", "--hard", "HEAD~1")
 		})
-	}
-}
-
-func TestRemovingAnEnvironmentOnATerminalAsksOnceItConnectedAndEndsEveryStepOnEveryWayOut(t *testing.T) {
-	t.Parallel()
-	const (
-		connected = "✓ Connecting to prod\nRemoving environment acme/main from prod:\n"
-		asks      = "This can't be undone. Type acme/main to remove it: "
-	)
-	for name, c := range map[string]struct {
-		arrange      func(c *fakeCluster, interrupt context.CancelCauseFunc)
-		types        string
-		starts, ends string
-		asked        bool
-	}{
-		"an environment that is removed": {
-			types: "acme/main", asked: true, starts: connected,
-			ends: asks + "acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✓ Removing acme/main from prod\n",
-		},
-		"another name typed": {
-			types: "main", asked: true, starts: connected,
-			ends: asks + "main\n",
-		},
-		"a lock another operation holds": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
-			starts:  "✗ Connecting to prod\n",
-			ends:    "✗ Connecting to prod\n",
-		},
-		"an environment that isn't there": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.Fake.Remove(context.Background(), model.AppRef{Project: "acme", Environment: "main", Name: "web"}, func(orchestrator.Progress) {})
-				c.orch.Fake.Remove(context.Background(), model.AppRef{Project: "acme", Environment: "main", Name: "api"}, func(orchestrator.Progress) {})
-				removeEnvironmentOf(c.orch.Fake, context.Background(), "acme", "main", func(orchestrator.Progress) {})
-			},
-			starts: "✓ Connecting to prod\n",
-			ends:   "✓ Connecting to prod\n",
-		},
-		"a state told while the environment is removed, which then fails": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.environmentLeft = "configmaps. has 1 resource instances"
-			},
-			types: "acme/main", asked: true, starts: connected,
-			ends: asks + "acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✗ Removing acme/main from prod  configmaps. has 1 resource instances\n",
-		},
-		"an environment that can't be read": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.Fail("Environment", errors.New("the connection is lost"))
-			},
-			starts: "✗ Connecting to prod\n",
-			ends:   "✗ Connecting to prod\n",
-		},
-		"a long state told while the environment is removed": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.environmentLeft = "discovery failed for unanswered.example.test/v1: stale GroupVersion discovery: unanswered.example.test/v1"
-			},
-			types: "acme/main", asked: true, starts: connected,
-			ends: asks + "acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✗ Removing acme/main from prod  discovery failed for unanswered.example.test/v…\n",
-		},
-		"an environment that can't be read again once its name is typed": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.onEnvironment = func() {
-					if len(c.orch.made("Environment")) == 2 {
-						c.orch.Fail("Environment", errors.New("the connection is lost"))
-					}
-				}
-			},
-			types: "acme/main", asked: true, starts: connected,
-			ends: asks + "acme/main\n✗ Checking acme/main\n",
-		},
-		"an app whose removal fails": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.appStill = "api"
-			},
-			types: "acme/main", asked: true, starts: connected,
-			ends: asks + "acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✗ Removing acme/main from prod\n    ✗ api/web  1 replica stopping\n",
-		},
-		"an interrupt while an app's replicas stop": {
-			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
-				c.orch.onItem = func() { interrupt(errors.New("interrupted")) }
-			},
-			types: "acme/main", asked: true, starts: connected,
-			ends: asks + "acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✗ Removing acme/main from prod\n    ✗ api/web     2 replicas stopping\n    ✗ api/worker  1 replica stopping\n",
-		},
-		"an interrupt at the second app": {
-			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
-				apps := 0
-				c.orch.onRemove = func() {
-					if apps++; apps == 2 {
-						interrupt(errors.New("interrupted"))
-					}
-				}
-			},
-			types: "acme/main", asked: true, starts: connected,
-			ends: asks + "acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✗ Removing acme/main from prod\n    ✓ api/web     removed\n    ✓ api/worker  removed\n    ✗ web/web     2 replicas stopping\n    ✗ web/worker  1 replica stopping\n",
-		},
-		"an environment whose removal fails": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.Fail("RemoveEnvironment", errors.New("removing acme's environment main: it is still there"))
-			},
-			types: "acme/main", asked: true, starts: connected,
-			ends: asks + "acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✗ Removing acme/main from prod\n",
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			cluster, home := withEnvironment(t, "web", "api")
-			ctx, interrupt := context.WithCancelCause(t.Context())
-			defer interrupt(nil)
-			if c.arrange != nil {
-				c.arrange(cluster, interrupt)
-			}
-			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
-			var asked []string
-			written := onTerminal(t, func(tty *os.File, so func() string) {
-				env.Stderr = tty
-				env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
-					e := &echoing{tty: tty, line: c.types, asked: func() {
-						time.Sleep(200 * time.Millisecond)
-						asked = append(asked, so())
-					}}
-					return e, e
-				}
-				ends(t, ctx, env, "cluster", "environment", "remove", "acme/main")
-			})
-			got := screenOf(written)
-			if !strings.HasPrefix(got, c.starts) || !strings.HasSuffix(got, c.ends) {
-				t.Errorf("the terminal shows:\n%s\nwant it to start with:\n%s\nand to end with:\n%s", got, c.starts, c.ends)
-			}
-			cursorBack(t, written)
-			if (len(asked) == 1) != c.asked {
-				t.Fatalf("the operator was asked %d times, want asked: %t", len(asked), c.asked)
-			}
-			if c.asked {
-				const hidden, shown = "\x1b[?25l", "\x1b[?25h"
-				if before := asked[0]; strings.LastIndex(before, shown) < strings.LastIndex(before, hidden) || !strings.HasPrefix(screenOf(before), c.starts) {
-					t.Errorf("as the operator is asked the terminal shows, with the cursor hidden or the step that connects still running:\n%s", screenOf(before))
-				}
-			}
-			if cluster.locked && name != "a lock another operation holds" {
-				t.Error("the operation lock is held")
-			}
-		})
-	}
-}
-
-func TestASecondInterruptOfAnEnvironmentsRemovalGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
-	cluster, home := withEnvironment(t, "web")
-	waiting, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	cluster.orch.onRemove = func() {
-		once.Do(func() { close(waiting) })
-		<-release
-	}
-	exited := make(chan struct{}, 1)
-	env := fakeEnvFor(cluster, home, &bytes.Buffer{})
-	var shown string
-	onTerminal(t, func(tty *os.File, so func() string) {
-		env.Stderr = tty
-		env.Exit = func(int) { exited <- struct{}{} }
-		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
-			e := &echoing{tty: tty, line: "acme/main"}
-			return e, e
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			New(env).Run(t.Context(), []string{"mooctl", "cluster", "environment", "remove", "acme/main"})
-		}()
-		<-waiting
-		for range 2 {
-			syscall.Kill(os.Getpid(), syscall.SIGINT)
-			time.Sleep(200 * time.Millisecond)
-		}
-		select {
-		case <-exited:
-			time.Sleep(200 * time.Millisecond)
-			shown = so()
-		case <-time.After(10 * time.Second):
-			t.Error("the second interrupt didn't end mooctl")
-		}
-		close(release)
-		<-done
-	})
-	const hidden, back = "\x1b[?25l", "\x1b[?25h"
-	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
-		t.Error("the cursor is hidden as mooctl exits")
-	}
-	if want := "remove it: acme/main\n✓ Checking acme/main\n✓ Removing the images of acme/main from prod\n✗ Removing acme/main from prod\n"; !strings.HasSuffix(screenOf(shown), want) {
-		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant it to end with:\n%s", screenOf(shown), want)
 	}
 }
 

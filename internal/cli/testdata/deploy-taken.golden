@@ -1,10 +1,10 @@
-# an app whose name and container join as those of another app of its environment
+# an app whose project and environment join with its name as another app
 $ mooctl deploy
-Deploying shop-web to prod
+Deploying shop to prod
 Connecting to prod...
-Error: deployment/shop-web-api is shop's; name shop-web's otherwise
-# an app of a project and an environment named on the cluster as another's
+Error: the cluster has shop-eu/prod/shop, named as shop/eu-prod/shop is; name the project, the environment or the app otherwise
+# an app whose environment and name join with its project as another app
 $ mooctl deploy
-Deploying store to prod
+Deploying prod-shop to prod
 Connecting to prod...
-Error: the cluster has shop-eu's environment prod, named as shop's environment eu-prod is; name the project or the environment otherwise
+Error: the cluster has shop-eu/prod/shop, named as shop/eu/prod-shop is; name the project, the environment or the app otherwise

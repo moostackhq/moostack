@@ -84,18 +84,6 @@ func clusterCommand(env Env) *cli.Command {
 				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterRemove(ctx, env, cmd) },
 			},
 			{
-				Name:  "environment",
-				Usage: "work on an environment of a project on the cluster",
-				Commands: []*cli.Command{
-					{
-						Name:      "remove",
-						Usage:     "remove an environment from the cluster, with every app in it and their images, after asking for the environment's name",
-						ArgsUsage: "<project>/<environment>",
-						Action:    func(ctx context.Context, cmd *cli.Command) error { return removeEnvironment(ctx, env, cmd) },
-					},
-				},
-			},
-			{
 				Name:      "use",
 				Usage:     "set the active cluster, or print it",
 				ArgsUsage: "[cluster ref]",

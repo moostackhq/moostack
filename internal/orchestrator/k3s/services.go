@@ -133,17 +133,21 @@ func conditionIs(o *unstructured.Unstructured, conditionType, status string) boo
 
 const maxConditionMessage = 300
 
+func cleanConditionMessage(message string) string {
+	message = strings.Join(strings.FieldsFunc(strings.ToValidUTF8(message, " "), func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }), " ")
+	for len(message) > maxConditionMessage {
+		_, size := utf8.DecodeLastRuneInString(message)
+		message = message[:len(message)-size]
+	}
+	return message
+}
+
 func conditionMessage(o *unstructured.Unstructured, conditionType string) string {
 	conditions, _, _ := unstructured.NestedSlice(o.Object, "status", "conditions")
 	for _, c := range conditions {
 		if m, ok := c.(map[string]any); ok && m["type"] == conditionType {
 			message, _ := m["message"].(string)
-			message = strings.Join(strings.FieldsFunc(strings.ToValidUTF8(message, " "), func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }), " ")
-			for len(message) > maxConditionMessage {
-				_, size := utf8.DecodeLastRuneInString(message)
-				message = message[:len(message)-size]
-			}
-			return message
+			return cleanConditionMessage(message)
 		}
 	}
 	return ""

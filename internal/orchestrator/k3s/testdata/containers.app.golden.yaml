@@ -8,7 +8,7 @@ metadata:
   labels:
     moostack.dev/app: shop
   name: shop.secrets
-  namespace: acme-prod
+  namespace: acme-prod-shop
 type: Opaque
 ---
 apiVersion: apps/v1
@@ -17,8 +17,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: cache
-  name: shop-cache
-  namespace: acme-prod
+  name: cache
+  namespace: acme-prod-shop
 spec:
   replicas: 1
   selector:
@@ -56,8 +56,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: cache
-  name: shop-cache
-  namespace: acme-prod
+  name: cache
+  namespace: acme-prod-shop
 spec:
   ports:
     - port: 6379
@@ -72,8 +72,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: jobs
-  name: shop-jobs
-  namespace: acme-prod
+  name: jobs
+  namespace: acme-prod-shop
 spec:
   replicas: 3
   selector:
@@ -106,8 +106,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: web
-  name: shop-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-shop
 spec:
   replicas: 2
   selector:
@@ -159,8 +159,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: web
-  name: shop-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-shop
 spec:
   ports:
     - port: 8080
@@ -177,8 +177,8 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: web
-  name: shop-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-shop
 spec:
   ingressClassName: traefik
   rules:
@@ -187,7 +187,7 @@ spec:
         paths:
           - backend:
               service:
-                name: shop-web
+                name: web
                 port:
                   number: 8080
             path: /
@@ -195,4 +195,4 @@ spec:
   tls:
     - hosts:
         - shop.example.com
-      secretName: shop-web.951623a26f8b-tls
+      secretName: web.951623a26f8b-tls

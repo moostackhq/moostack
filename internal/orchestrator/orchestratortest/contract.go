@@ -503,12 +503,12 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("%d containers of %s run after its removal on an ended context, want 3", len(got), there)
 		}
 		_, apps := o.Apps(ctx)
+		_, envs := o.Environments(ctx)
 		_, all := o.Running(ctx)
 		_, nodes := o.Nodes(ctx)
 		_, token := o.ConsoleToken(ctx)
-		_, has := hasEnvironment(o, ctx, project, environment)
 		for method, err := range map[string]error{
-			"Environment":    has,
+			"Environments":   envs,
 			"Certificate":    o.Certificate(ctx, ref(there), []string{there + ".example.test"}, func(orchestrator.Progress) {}),
 			"CheckOnCluster": o.CheckOnCluster(ctx, shop(name)),
 			"Logs":           o.Logs(ctx, ref(there), orchestrator.LogOptions{}, &bytes.Buffer{}),
@@ -645,16 +645,17 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 
 	t.Run("a default host is refused for a container without a port, and when its label is longer than 63 characters", func(t *testing.T) {
 		o := cluster(t).Orchestrator
-		app := func(name string, port int) model.App {
-			return model.App{Project: project, Environment: environment, Name: name, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: port, DefaultHost: true, Replicas: 1}}}
+		app := func(name, container string, port int) model.App {
+			return model.App{Project: project, Environment: environment, Name: name, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: port, DefaultHost: true, Replicas: 1}}}
 		}
-		long := unique(strings.Repeat("a", 50))
+		longApp := unique(strings.Repeat("a", 15))
+		longContainer := strings.Repeat("b", 63-len(longApp))
 		for why, c := range map[string]struct {
 			app  model.App
 			want string
 		}{
-			"no port":                  {app(unique("portless"), 0), "default host"},
-			"a label of 64 characters": {app(long+"1", 8080), long + "1-web"},
+			"no port":                  {app(unique("portless"), "web", 0), "default host"},
+			"a label of 64 characters": {app(longApp, longContainer, 8080), longApp + "-" + longContainer},
 		} {
 			removed(t, o, c.app.Name)
 			for call, err := range map[string]error{
@@ -856,112 +857,48 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("an app whose name and a container's join to those of another app of its environment is refused before anything is built and by a deploy, whichever of the two is there, and nothing changes", func(t *testing.T) {
+	t.Run("apps of one environment are isolated and may share container, volume, scheduled command, and joined names without colliding", func(t *testing.T) {
 		o := cluster(t).Orchestrator
-		one := func(app, container string) model.App {
-			return model.App{Project: project, Environment: environment, Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Replicas: 1}}}
+		id := unique("isolated")
+		one := func(app, container, volume, cron string) model.App {
+			c := model.Container{Name: container, Image: "example.test/web:1", Replicas: 1}
+			if volume != "" {
+				c.Volumes = []model.Volume{{Name: volume, Path: "/data"}}
+			}
+			if cron != "" {
+				c.Cron = []model.Cron{{Name: cron, Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}}
+			}
+			return model.App{Project: project, Environment: environment, Name: app, Containers: []model.Container{c}}
 		}
-		for _, longer := range []bool{true, false} {
-			id := unique("joined")
-			there, refused := one(id+"-web", "api"), one(id, "web-api")
-			if !longer {
-				there, refused = refused, there
+		first := one(id+"-web", "api", "data", "nightly")
+		second := one(id, "web-api", "data", "nightly")
+		same := one(id+"-other", "api", "data", "nightly")
+		for _, app := range []model.App{first, second, same} {
+			if err := o.CheckOnCluster(within(t), app); err != nil {
+				t.Fatalf("CheckOnCluster of %s: %v", app.Name, err)
 			}
-			for what, with := range map[string]func(c *model.Container, name string){
-				"volume": func(c *model.Container, name string) { c.Volumes = []model.Volume{{Name: name, Path: "/data"}} },
-				"scheduled command": func(c *model.Container, name string) {
-					c.Cron = []model.Cron{{Name: name, Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}}
-				},
-			} {
-				kept, taking := one(id+"-kept", "web"), one(id+"-kept-web", "api")
-				with(&kept.Containers[0], "api-data")
-				with(&taking.Containers[0], "data")
-				if !longer {
-					kept, taking = taking, kept
-				}
-				deploy(t, o, kept)
-				removed(t, o, taking.Name)
-				for call, err := range map[string]error{
-					"CheckOnCluster": o.CheckOnCluster(within(t), taking),
-					"Deploy":         o.Deploy(within(t), taking, func(orchestrator.Progress) {}),
-				} {
-					if err == nil || !strings.Contains(err.Error(), id+"-kept-web-api-data is "+kept.Name+"'s") {
-						t.Errorf("%s of an app whose %s's name joins to that of another app's: %v, want a refusal that names %s-kept-web-api-data and %s as its owner", call, what, err, id, kept.Name)
-					}
-				}
-				if _, ok := state(t, o, taking.Name); ok {
-					t.Errorf("Apps has %s, refused for its %s", taking.Name, what)
-				}
-				if what == "volume" {
-					kept.Containers[0].Volumes = nil
-					deploy(t, o, kept)
-					if err := o.CheckOnCluster(within(t), taking); err == nil || !strings.Contains(err.Error(), id+"-kept-web-api-data is "+kept.Name+"'s") {
-						t.Errorf("CheckOnCluster of an app whose volume's name joins to that of a volume another app has dropped: %v, want the refusal still", err)
-					}
-				}
-				with(&taking.Containers[0], "other")
-				deploy(t, o, taking)
-				for _, app := range []string{kept.Name, taking.Name} {
-					if err := o.Remove(within(t), ref(app), func(orchestrator.Progress) {}); err != nil {
-						t.Fatalf("Remove: %v", err)
-					}
-				}
+			deploy(t, o, app)
+		}
+		for _, app := range []model.App{first, second, same} {
+			got, ok := state(t, o, app.Name)
+			if !ok {
+				t.Fatalf("Apps lacks %s", app.Name)
 			}
-			deploy(t, o, there)
-			before, _ := state(t, o, there.Name)
-			ran := running(t, o, there.Name)
-			deploy(t, o, one(refused.Name, "plain"))
-			was, _ := state(t, o, refused.Name)
-			var steps []orchestrator.Step
-			for call, err := range map[string]error{
-				"CheckOnCluster": o.CheckOnCluster(within(t), refused),
-				"Deploy":         o.Deploy(within(t), refused, func(p orchestrator.Progress) { steps = append(steps, p.Step) }),
-			} {
-				if err == nil || !strings.Contains(err.Error(), id+"-web-api is "+there.Name+"'s") {
-					t.Errorf("%s of %s's %s beside %s's %s: %v, want a refusal that names %s-web-api and %s as its owner", call, refused.Name, refused.Containers[0].Name, there.Name, there.Containers[0].Name, err, id, there.Name)
-				}
+			if want := []string{app.Containers[0].Name + "-data"}; !slices.Equal(got.Volumes, want) {
+				t.Errorf("Apps[%s].Volumes = %q, want %q", app.Name, got.Volumes, want)
 			}
-			if got, _ := state(t, o, refused.Name); !reflect.DeepEqual(got, was) || slices.Contains(steps, orchestrator.WaitingForReady) {
-				t.Errorf("after the refusal the app is %+v, want it as it was, %+v, and the steps told were %v", got, was, steps)
-			}
-			if got := containers(t, o, refused.Name); !slices.Equal(got, []string{"plain example.test/web:1"}) {
-				t.Errorf("after the refusal the app runs %q, want the container it had", got)
-			}
-			if got, _ := state(t, o, there.Name); !reflect.DeepEqual(got, before) {
-				t.Errorf("after the refusal the app that was there is %+v, want it as before, %+v", got, before)
-			}
-			if got := running(t, o, there.Name); !reflect.DeepEqual(got, ran) {
-				t.Errorf("after the refusal the app that was there runs %+v, want what ran before, %+v", got, ran)
-			}
-			if err := o.Check(refused); err != nil {
-				t.Errorf("Check, which reads no cluster: %v", err)
-			}
-			elsewhere := refused
-			elsewhere.Environment = "other"
-			t.Cleanup(func() { o.Remove(within(t), elsewhere.Ref(), func(orchestrator.Progress) {}) })
-			if err := o.CheckOnCluster(within(t), elsewhere); err != nil {
-				t.Errorf("CheckOnCluster of the app in another environment: %v", err)
-			}
-			if err := o.Deploy(within(t), elsewhere, func(orchestrator.Progress) {}); err != nil {
-				t.Errorf("Deploy of the app to another environment: %v", err)
-			}
-			if err := o.Remove(within(t), elsewhere.Ref(), func(orchestrator.Progress) {}); err != nil {
-				t.Errorf("Remove of the app from another environment: %v", err)
-			}
-			if err := o.Remove(within(t), ref(there.Name), func(orchestrator.Progress) {}); err != nil {
-				t.Fatalf("Remove: %v", err)
-			}
-			if err := o.CheckOnCluster(within(t), refused); err != nil {
-				t.Errorf("CheckOnCluster once the other app is removed: %v", err)
-			}
-			deploy(t, o, refused)
-			if got := containers(t, o, refused.Name); !slices.Equal(got, []string{refused.Containers[0].Name + " example.test/web:1"}) {
-				t.Errorf("deployed once the other app is removed, the app runs %q", got)
+		}
+		if err := o.Remove(within(t), ref(first.Name), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Remove of %s: %v", first.Name, err)
+		}
+		for _, app := range []model.App{second, same} {
+			if _, ok := state(t, o, app.Name); !ok {
+				t.Errorf("removing %s removed %s", first.Name, app.Name)
 			}
 		}
 	})
 
-	t.Run("an app of a project and an environment named on the cluster as another project's environment there is refused before anything is built and by a deploy, naming both, and nothing changes", func(t *testing.T) {
+	t.Run("an app named on the cluster as another app there is refused before anything is built and by a deploy, naming both, and allowed once that app is removed", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		id := unique("named")
 		in := func(project, environment, app string) model.App {
@@ -981,15 +918,27 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			return slices.DeleteFunc(apps, func(a model.AppState) bool { return a.Project != project })
 		}
 		before := of(there.Project)
-		for _, refused := range []model.App{in(id, "eu-prod", "api"), in(id, "eu-prod", "web")} {
+		other := in(id, "eu-prod", "api")
+		t.Cleanup(func() { o.Remove(within(t), other.Ref(), func(orchestrator.Progress) {}) })
+		if err := o.CheckOnCluster(within(t), other); err != nil {
+			t.Errorf("CheckOnCluster of %s, whose app name differs from %s: %v", other.Ref(), there.Ref(), err)
+		}
+		if err := o.Deploy(within(t), other, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy of %s: %v", other.Ref(), err)
+		}
+		if err := o.Remove(within(t), other.Ref(), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Remove of %s: %v", other.Ref(), err)
+		}
+		for _, refused := range []model.App{in(id, "eu-prod", "web"), in(id, "eu", "prod-web")} {
 			t.Cleanup(func() { o.Remove(within(t), refused.Ref(), func(orchestrator.Progress) {}) })
+			want := orchestrator.AppTaken(there.Ref(), refused.Ref()).Error()
 			var steps []orchestrator.Step
 			for call, err := range map[string]error{
 				"CheckOnCluster": o.CheckOnCluster(within(t), refused),
 				"Deploy":         o.Deploy(within(t), refused, func(p orchestrator.Progress) { steps = append(steps, p.Step) }),
 			} {
-				if err == nil || !strings.Contains(err.Error(), id+"-eu's environment prod") || !strings.Contains(err.Error(), id+"'s environment eu-prod") {
-					t.Errorf("%s of %s: %v, want a refusal that names %s-eu's environment prod and %s's environment eu-prod", call, refused.Ref(), err, id, id)
+				if err == nil || err.Error() != want {
+					t.Errorf("%s of %s: %v, want %q", call, refused.Ref(), err, want)
 				}
 			}
 			if slices.Contains(steps, orchestrator.WaitingForReady) || len(of(id)) != 0 {
@@ -998,13 +947,18 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if err := o.Check(refused); err != nil {
 				t.Errorf("Check of %s, which reads no cluster: %v", refused.Ref(), err)
 			}
+			var removeSteps []orchestrator.Progress
 			for call, err := range map[string]error{
-				"Remove": o.Remove(within(t), refused.Ref(), func(orchestrator.Progress) {}),
-				"Logs":   o.Logs(within(t), refused.Ref(), orchestrator.LogOptions{}, &bytes.Buffer{}),
+				"Remove":      o.Remove(within(t), refused.Ref(), func(p orchestrator.Progress) { removeSteps = append(removeSteps, p) }),
+				"Logs":        o.Logs(within(t), refused.Ref(), orchestrator.LogOptions{}, &bytes.Buffer{}),
+				"Certificate": o.Certificate(within(t), refused.Ref(), []string{"web.example.test"}, func(orchestrator.Progress) {}),
 			} {
 				if !errors.Is(err, orchestrator.ErrNoApp) {
 					t.Errorf("%s of %s: %v, want ErrNoApp", call, refused.Ref(), err)
 				}
+			}
+			if len(removeSteps) != 0 {
+				t.Errorf("Remove of colliding %s told %+v, want nothing", refused.Ref(), removeSteps)
 			}
 		}
 		if got := of(there.Project); !reflect.DeepEqual(got, before) {
@@ -1016,8 +970,18 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err := o.Remove(within(t), there.Ref(), func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Remove: %v", err)
 		}
-		if err := o.CheckOnCluster(within(t), in(id, "eu-prod", "api")); err == nil || !strings.Contains(err.Error(), id+"-eu's environment prod") || !strings.Contains(err.Error(), id+"'s environment eu-prod") {
-			t.Errorf("CheckOnCluster once the other environment's only app is removed, which leaves the environment: %v, want the refusal that names both still", err)
+		freed := in(id, "eu-prod", "web")
+		t.Cleanup(func() { o.Remove(within(t), freed.Ref(), func(orchestrator.Progress) {}) })
+		if err := o.CheckOnCluster(within(t), freed); err != nil {
+			t.Errorf("CheckOnCluster of %s once %s is removed: %v", freed.Ref(), there.Ref(), err)
+		}
+		if err := o.Deploy(within(t), freed, func(orchestrator.Progress) {}); err != nil {
+			t.Errorf("Deploy of %s once %s is removed: %v", freed.Ref(), there.Ref(), err)
+		}
+		sameProjCollision := in(id, "eu", "prod-web")
+		wantSameProj := orchestrator.AppTaken(freed.Ref(), sameProjCollision.Ref()).Error()
+		if err := o.CheckOnCluster(within(t), sameProjCollision); err == nil || err.Error() != wantSameProj {
+			t.Errorf("CheckOnCluster of same-project colliding %s: %v, want %q", sameProjCollision.Ref(), err, wantSameProj)
 		}
 	})
 
@@ -1274,92 +1238,43 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("an environment is removed once it holds no app, and no other with it", func(t *testing.T) {
+	t.Run("Environments derives distinct sorted pairs from live apps, drops an environment once its last app is removed, and an app can be redeployed right after removal", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name := unique("leaves")
 		gone, kept := unique("gone"), unique("kept")
-		in := func(project, environment string) model.App {
-			app := shop(name)
+		in := func(project, environment, appName string) model.App {
+			app := shop(appName)
 			app.Project, app.Environment = project, environment
-			app.Containers[0].Hosts = []string{project + "." + environment + ".example.test"}
+			app.Containers[0].Hosts = []string{project + "." + environment + "." + appName + ".example.test"}
 			return app
 		}
-		var told []orchestrator.Progress
-		tell := func(p orchestrator.Progress) { told = append(told, p) }
-		for _, environment := range []string{kept, gone} {
-			app := in(project, environment)
+		deployRef := func(app model.App) {
+			t.Helper()
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
 				if err := o.Remove(ctx, app.Ref(), func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
 					t.Errorf("removing %s: %v", app.Ref(), err)
 				}
-				if err := removeEnvironmentOf(o, ctx, project, environment, func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoEnvironment) {
-					t.Errorf("removing %s/%s: %v", project, environment, err)
-				}
 			})
 			if err := o.Deploy(within(t), app, func(orchestrator.Progress) {}); err != nil {
-				t.Fatalf("Deploy to %s: %v", environment, err)
+				t.Fatalf("Deploy %s: %v", app.Ref(), err)
 			}
 		}
-		there := func() (refs []model.AppRef) {
-			t.Helper()
-			apps, err := o.Apps(within(t))
-			if err != nil {
-				t.Fatalf("Apps: %v", err)
-			}
-			for _, a := range apps {
-				if a.Name == name {
-					refs = append(refs, a.Ref())
-				}
-			}
-			return refs
+		appGone := in(project, gone, name)
+		appGone.Containers[1].Volumes = []model.Volume{{Name: "data", Path: "/data"}}
+		appKept := in(project, kept, name)
+		appSecond := in(project, kept, "a-"+name)
+		appOtherProj := in("a-"+project+"-"+unique("too"), kept, name+"-too")
+		deployRef(appKept)
+		deployRef(appGone)
+		appGoneNoVols := in(project, gone, name)
+		if err := o.Deploy(within(t), appGoneNoVols, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy %s without volumes: %v", appGoneNoVols.Ref(), err)
 		}
-		both := []model.AppRef{in(project, gone).Ref(), in(project, kept).Ref()}
-		slices.SortFunc(both, model.AppRef.Compare)
-		has := func(project, environment string) bool {
-			t.Helper()
-			there, err := hasEnvironment(o, within(t), project, environment)
-			if err != nil {
-				t.Fatalf("Environment: %v", err)
-			}
-			return there
-		}
-		names := func(e orchestrator.Environment) (apps []string) {
-			for _, app := range e.Apps {
-				if app.ID == "" {
-					t.Errorf("Environment has the app %s without an ID", app.Name)
-				}
-				apps = append(apps, app.Name)
-			}
-			return apps
-		}
-		changed := project + "'s environment " + gone + " holds apps it wasn't read with"
-		unaware, err := o.Environment(within(t), project, gone)
-		if err != nil || !slices.Equal(names(unaware), []string{name}) {
-			t.Fatalf("Environment of %s, which an app was deployed to: %+v, %v; want its app %s", gone, unaware, err, name)
-		}
-		unaware.Apps = nil
-		if err := o.RemoveEnvironment(within(t), unaware, tell); !errors.Is(err, orchestrator.ErrEnvironmentChanged) || err.Error() != changed || len(told) != 0 {
-			t.Errorf("RemoveEnvironment of one that holds an app it wasn't read with: %v, after it told %+v; want ErrEnvironmentChanged as %q and nothing told", err, told, changed)
-		}
-		if got := there(); !slices.Equal(got, both) {
-			t.Errorf("after the refusal Apps lists %v, want %v", got, both)
-		}
-		if err := o.Remove(within(t), in(project, gone).Ref(), func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Remove: %v", err)
-		}
-		first, rest, _ := strings.Cut(gone, "-")
-		joined := in(project+"-"+first, rest)
-		if joined.Project+"-"+joined.Environment != project+"-"+gone {
-			t.Fatalf("%s and %s don't join as %s and %s do", joined.Project, joined.Environment, project, gone)
-		}
-		if err := o.CheckOnCluster(within(t), joined); err == nil || err.Error() != orchestrator.EnvironmentTaken(project, gone, joined.Ref()).Error() {
-			t.Errorf("an app of %s/%s with %s/%s there, without an app: %v, want environment-taken refusal", joined.Project, joined.Environment, project, gone, err)
-		}
-		if !has(project, gone) || has(joined.Project, joined.Environment) {
-			t.Errorf("with %s/%s there, without an app, Environment of it: %t, and of %s/%s: %t", project, gone, has(project, gone), joined.Project, joined.Environment, has(joined.Project, joined.Environment))
-		}
+		deployRef(appSecond)
+		deployRef(appOtherProj)
+
 		listed, err := o.Environments(within(t))
 		if err != nil {
 			t.Fatalf("Environments: %v", err)
@@ -1367,155 +1282,68 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if !slices.IsSortedFunc(listed, model.EnvironmentRef.Compare) {
 			t.Errorf("Environments isn't sorted by project then name: %v", listed)
 		}
-		for _, wantEnv := range []model.EnvironmentRef{{Project: project, Name: gone}, {Project: project, Name: kept}} {
-			if !slices.Contains(listed, wantEnv) {
+		for _, wantEnv := range []model.EnvironmentRef{
+			{Project: project, Name: gone},
+			{Project: project, Name: kept},
+			{Project: appOtherProj.Project, Name: kept},
+		} {
+			if n := slices.Index(listed, wantEnv); n < 0 {
 				t.Errorf("Environments %v lacks %s", listed, wantEnv)
+			} else if slices.Contains(listed[n+1:], wantEnv) {
+				t.Errorf("Environments %v lists %s more than once", listed, wantEnv)
 			}
 		}
-		if slices.Contains(listed, model.EnvironmentRef{Project: joined.Project, Name: joined.Environment}) {
-			t.Errorf("Environments %v lists %s/%s, which was never deployed", listed, joined.Project, joined.Environment)
-		}
-		if err := removeEnvironmentOf(o, within(t), joined.Project, joined.Environment, tell); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 {
-			t.Errorf("RemoveEnvironment of %s/%s, named as %s/%s is: %v, after it told %+v; want ErrNoEnvironment and nothing told", joined.Project, joined.Environment, project, gone, err, told)
-		}
-		read, err := o.Environment(within(t), project, gone)
-		if err != nil || read.Project != project || read.Name != gone || read.ID == "" || len(read.Apps) != 0 {
-			t.Fatalf("Environment of %s, without an app: %+v, %v; want it with an ID and no apps", gone, read, err)
-		}
-		if beside, err := o.Environment(within(t), project, kept); err != nil || !slices.Equal(names(beside), []string{name}) || beside.ID == read.ID {
-			t.Errorf("Environment of %s: %+v, %v; want its one app %s and an ID of its own", kept, beside, err, name)
-		}
+
 		endedCause := errors.New("ended for environments")
 		ended, cancel := context.WithCancelCause(context.Background())
 		cancel(endedCause)
-		if err := o.RemoveEnvironment(ended, read, tell); err == nil || len(told) != 0 || !has(project, gone) {
-			t.Errorf("RemoveEnvironment on an ended context: %v, after it told %+v, and the environment is there: %t; want a failure, nothing told and the environment kept", err, told, has(project, gone))
-		}
 		if _, err := o.Environments(ended); !errors.Is(err, endedCause) {
 			t.Errorf("Environments on an ended context: %v, want %v", err, endedCause)
 		}
-		other := read
-		other.ID += "-of-another"
-		if err := o.RemoveEnvironment(within(t), other, tell); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 || !has(project, gone) {
-			t.Errorf("RemoveEnvironment of %s by another ID than its own: %v, after it told %+v, and the environment is there: %t; want ErrNoEnvironment, nothing told and the environment kept", gone, err, told, has(project, gone))
+
+		if err := o.Remove(within(t), appSecond.Ref(), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Remove %s: %v", appSecond.Ref(), err)
 		}
-		elsewhere := in("a-"+project+"-"+unique("too"), kept)
-		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			o.Remove(ctx, elsewhere.Ref(), func(orchestrator.Progress) {})
-			removeEnvironmentOf(o, ctx, elsewhere.Project, elsewhere.Environment, func(orchestrator.Progress) {})
-		})
-		elsewhere.Name = name + "-too"
-		if err := o.Deploy(within(t), elsewhere, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy to another project's environment %s: %v", kept, err)
-		}
-		if beside, err := o.Environment(within(t), project, kept); err != nil || !slices.Equal(names(beside), []string{name}) {
-			t.Errorf("Environment of %s, with another project's environment of its name there: %+v, %v; want its one app %s", kept, beside, err, name)
-		}
-		bothProjects, err := o.Environments(within(t))
+		afterOne, err := o.Environments(within(t))
 		if err != nil {
-			t.Fatalf("Environments across projects: %v", err)
+			t.Fatalf("Environments: %v", err)
 		}
-		if !slices.IsSortedFunc(bothProjects, model.EnvironmentRef.Compare) ||
-			!slices.Contains(bothProjects, model.EnvironmentRef{Project: project, Name: kept}) ||
-			!slices.Contains(bothProjects, model.EnvironmentRef{Project: elsewhere.Project, Name: kept}) {
-			t.Errorf("Environments across projects %v lacks %s/%s and %s/%s or isn't sorted", bothProjects, project, kept, elsewhere.Project, kept)
+		if !slices.Contains(afterOne, model.EnvironmentRef{Project: project, Name: kept}) {
+			t.Errorf("Environments %v dropped %s/%s while %s still runs there", afterOne, project, kept, appKept.Name)
 		}
-		before := in(project, kept)
-		before.Name = "a-" + name
-		before.Containers[0].Hosts = []string{"a." + kept + ".example.test"}
-		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			o.Remove(ctx, before.Ref(), func(orchestrator.Progress) {})
-		})
-		if err := o.Deploy(within(t), before, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy of a second app to %s: %v", kept, err)
+
+		if err := o.Remove(within(t), appGone.Ref(), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Remove %s: %v", appGone.Ref(), err)
 		}
-		if beside, err := o.Environment(within(t), project, kept); err != nil || !slices.Equal(names(beside), []string{before.Name, name}) {
-			t.Errorf("Environment of %s with two apps: %+v, %v; want %s and then %s, ordered by name", kept, beside, err, before.Name, name)
-		}
-		if err := o.Remove(within(t), before.Ref(), func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Remove: %v", err)
-		}
-		if err := o.RemoveEnvironment(within(t), read, tell); err != nil {
-			t.Fatalf("RemoveEnvironment: %v", err)
-		}
-		if err := o.RemoveEnvironment(within(t), read, func(p orchestrator.Progress) { t.Errorf("a removal of an environment removed told %+v", p) }); !errors.Is(err, orchestrator.ErrNoEnvironment) {
-			t.Errorf("RemoveEnvironment of %s as it was read, once it is removed: %v, want ErrNoEnvironment", gone, err)
-		}
-		if len(told) == 0 || told[0] != (orchestrator.Progress{Step: orchestrator.Removing}) || slices.ContainsFunc(told, func(p orchestrator.Progress) bool { return p.Step != orchestrator.Removing || p.Item != "" }) {
-			t.Errorf("the removal told %+v, want the step of the removal and then only its states", told)
-		}
-		told = nil
-		if has(project, gone) || !has(project, kept) {
-			t.Errorf("after the removal of %s Environment of it: %t, and of %s: %t", gone, has(project, gone), kept, has(project, kept))
-		}
-		afterRemoval, err := o.Environments(within(t))
+		afterLast, err := o.Environments(within(t))
 		if err != nil {
-			t.Fatalf("Environments after removal: %v", err)
+			t.Fatalf("Environments: %v", err)
 		}
-		if slices.Contains(afterRemoval, model.EnvironmentRef{Project: project, Name: gone}) || !slices.Contains(afterRemoval, model.EnvironmentRef{Project: project, Name: kept}) {
-			t.Errorf("Environments after removing %s/%s: %v; want %s gone and %s kept", project, gone, afterRemoval, gone, kept)
+		if slices.Contains(afterLast, model.EnvironmentRef{Project: project, Name: gone}) {
+			t.Errorf("Environments %v still lists %s/%s after its last app was removed", afterLast, project, gone)
 		}
-		if err := o.CheckOnCluster(within(t), joined); err != nil {
-			t.Errorf("an app of %s/%s once %s/%s is removed: %v", joined.Project, joined.Environment, project, gone, err)
+		if !slices.Contains(afterLast, model.EnvironmentRef{Project: project, Name: kept}) {
+			t.Errorf("Environments %v lost %s/%s", afterLast, project, kept)
 		}
-		for when, environment := range map[string]string{"removed": gone, "never there": unique("absent")} {
-			if err := removeEnvironmentOf(o, within(t), project, environment, tell); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 {
-				t.Errorf("RemoveEnvironment of one %s: %v, after it told %+v; want ErrNoEnvironment and nothing told", when, err, told)
+
+		if err := o.Deploy(within(t), appGoneNoVols, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("immediate redeploy of %s after Remove: %v", appGoneNoVols.Ref(), err)
+		}
+		if apps, err := o.Apps(within(t)); err != nil {
+			t.Fatalf("Apps: %v", err)
+		} else {
+			for _, a := range apps {
+				if a.Ref() == appGoneNoVols.Ref() && len(a.Volumes) != 0 {
+					t.Errorf("redeployed %s retained old volumes %v after Remove, want none", a.Ref(), a.Volumes)
+				}
 			}
 		}
-		if got, want := there(), []model.AppRef{in(project, kept).Ref()}; !slices.Equal(got, want) {
-			t.Errorf("after the removal of %s Apps lists %v, want %v", gone, got, want)
-		}
-		ran := 0
-		for _, r := range running(t, o, name) {
-			if r.Environment == kept {
-				ran++
-			}
-		}
-		if ran != 3 {
-			t.Errorf("after the removal of %s there run %d containers of %s, want 3", gone, ran, kept)
-		}
-		if err := o.Deploy(within(t), in(project, gone), func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("Deploy to %s once it was removed: %v", gone, err)
-		}
-		anew, err := o.Environment(within(t), project, gone)
-		if err != nil || anew.ID == read.ID || !slices.Equal(names(anew), []string{name}) {
-			t.Fatalf("Environment of %s, made anew by a deploy: %+v, %v; want another ID than %s, the one it had, and its app", gone, anew, err, read.ID)
-		}
-		if err := o.RemoveEnvironment(within(t), read, tell); !errors.Is(err, orchestrator.ErrNoEnvironment) || !has(project, gone) {
-			t.Errorf("RemoveEnvironment of %s as it was read before it was removed and made anew: %v, and the environment is there: %t; want ErrNoEnvironment and the one made anew kept", gone, err, has(project, gone))
-		}
-		if err := o.Remove(within(t), in(project, gone).Ref(), func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Remove: %v", err)
-		}
-		if err := o.Deploy(within(t), in(project, gone), func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy: %v", err)
-		}
-		told = nil
-		if err := o.RemoveEnvironment(within(t), anew, tell); !errors.Is(err, orchestrator.ErrEnvironmentChanged) || len(told) != 0 || len(there()) != 2 {
-			t.Errorf("RemoveEnvironment of %s as it was read before its app was removed and deployed again: %v, after it told %+v, with the apps %v; want ErrEnvironmentChanged, nothing told and the app kept", gone, err, told, there())
-		}
-		with, err := o.Environment(within(t), project, gone)
+		afterRedeploy, err := o.Environments(within(t))
 		if err != nil {
-			t.Fatalf("Environment: %v", err)
+			t.Fatalf("Environments: %v", err)
 		}
-		if err := o.RemoveEnvironment(within(t), with, tell); err != nil {
-			t.Fatalf("RemoveEnvironment of %s with the app it was read with: %v", gone, err)
-		}
-		if len(told) < 2 || told[0] != (orchestrator.Progress{Step: orchestrator.Removing}) {
-			t.Errorf("the removal of %s with its app told %+v, want its step and then what stops of the app", gone, told)
-		}
-		for _, p := range told[min(1, len(told)):] {
-			if p.Step != orchestrator.Removing || p.Item != "" && p.App != name || p.Item == "" && p.State == "" {
-				t.Errorf("the removal of %s with its app told %+v, want each item of the app %s under the one step", gone, p, name)
-			}
-		}
-		if got, want := there(), []model.AppRef{in(project, kept).Ref()}; has(project, gone) || !slices.Equal(got, want) {
-			t.Errorf("after the removal of %s with its app the environment is there: %t, and Apps lists %v; want it gone and %v", gone, has(project, gone), got, want)
+		if !slices.Contains(afterRedeploy, model.EnvironmentRef{Project: project, Name: gone}) {
+			t.Errorf("Environments %v lacks %s/%s after redeploy", afterRedeploy, project, gone)
 		}
 	})
 
@@ -1904,20 +1732,4 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("ServeConsoleAt on an ended context: %v, want its cause", err)
 		}
 	})
-}
-
-func hasEnvironment(o orchestrator.Orchestrator, ctx context.Context, project, environment string) (bool, error) {
-	_, err := o.Environment(ctx, project, environment)
-	if errors.Is(err, orchestrator.ErrNoEnvironment) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-func removeEnvironmentOf(o orchestrator.Orchestrator, ctx context.Context, project, environment string, tell func(orchestrator.Progress)) error {
-	e, err := o.Environment(ctx, project, environment)
-	if err != nil {
-		return err
-	}
-	return o.RemoveEnvironment(ctx, e, tell)
 }

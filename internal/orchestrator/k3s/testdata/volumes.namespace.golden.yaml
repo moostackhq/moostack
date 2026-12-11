@@ -3,6 +3,7 @@ apiVersion: v1
 kind: Namespace
 metadata:
   labels:
+    moostack.dev/app: drupal
     moostack.dev/environment: prod
     moostack.dev/project: acme
-  name: acme-prod
+  name: acme-prod-drupal

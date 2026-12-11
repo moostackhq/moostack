@@ -27,13 +27,17 @@ func (b *Backend) environments(ctx context.Context) ([]model.EnvironmentRef, err
 	if err != nil {
 		return nil, err
 	}
-	found, err := a.environments(ctx)
+	found, err := a.appNamespaces(ctx)
 	if err != nil {
 		return nil, err
 	}
-	envs := make([]model.EnvironmentRef, 0, len(found))
-	for _, e := range found {
-		envs = append(envs, model.EnvironmentRef{Project: e.project, Name: e.name})
+	seen := map[model.EnvironmentRef]struct{}{}
+	for _, space := range found {
+		seen[model.EnvironmentRef{Project: space.ref.Project, Name: space.ref.Environment}] = struct{}{}
+	}
+	envs := make([]model.EnvironmentRef, 0, len(seen))
+	for e := range seen {
+		envs = append(envs, e)
 	}
 	slices.SortFunc(envs, model.EnvironmentRef.Compare)
 	return envs, nil
@@ -52,7 +56,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	if err != nil {
 		return nil, err
 	}
-	environments, err := a.environments(ctx)
+	appNamespaces, err := a.appNamespaces(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -68,22 +72,24 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing the apps' ingresses: %w", err)
 	}
-	whose := owners{environments, w.controllers}
+	whose := owners{appNamespaces, w.controllers}
 	byRef := map[model.AppRef]int{}
-	var apps []model.AppState
+	apps := make([]model.AppState, 0, len(appNamespaces))
+	for _, space := range appNamespaces {
+		byRef[space.ref] = len(apps)
+		apps = append(apps, model.AppState{Project: space.ref.Project, Environment: space.ref.Environment, Name: space.ref.Name})
+	}
 	for _, record := range records.Items {
-		e, ok := environments[record.Namespace]
-		if !ok || !isRecord(record) {
+		space, ok := appNamespaces[record.Namespace]
+		if !ok || record.Labels[appLabel] != space.ref.Name || !isRecord(record) {
 			continue
 		}
-		s := model.AppState{Project: e.project, Environment: e.name, Name: record.Labels[appLabel]}
+		s := &apps[byRef[space.ref]]
 		for _, entry := range strings.Split(record.Data["objects"], "\n") {
 			if claim, ok := strings.CutPrefix(entry, claimKind+"/"); ok {
-				appendVolume(&s.Volumes, claim, s.Name+"-")
+				appendVolume(&s.Volumes, claim)
 			}
 		}
-		byRef[s.Ref()] = len(apps)
-		apps = append(apps, s)
 	}
 	runs := func(o metav1.Object, want, ready int32, pod corev1.PodSpec) {
 		i, ok := byRef[whose.of(o)]
@@ -106,7 +112,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		}
 		for _, v := range pod.Volumes {
 			if v.PersistentVolumeClaim != nil {
-				appendVolume(&s.Volumes, v.PersistentVolumeClaim.ClaimName, s.Name+"-")
+				appendVolume(&s.Volumes, v.PersistentVolumeClaim.ClaimName)
 			}
 		}
 		for _, c := range pod.Containers {
@@ -124,7 +130,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		runs(d, ptr.Deref(d.Spec.Replicas, 1), d.Status.ReadyReplicas, d.Spec.Template.Spec)
 		if idx, ok := byRef[whose.of(d)]; ok {
 			for _, tpl := range d.Spec.VolumeClaimTemplates {
-				appendVolume(&apps[idx].Volumes, tpl.Name, "")
+				appendVolume(&apps[idx].Volumes, tpl.Name)
 			}
 		}
 	}
@@ -189,29 +195,28 @@ func (b *Backend) running(ctx context.Context) ([]model.Running, error) {
 }
 
 type owners struct {
-	environments map[string]environment
-	controllers  controllers
+	apps        map[string]appSpace
+	controllers controllers
 }
 
 func (a *api) owners(ctx context.Context) (owners, error) {
-	environments, err := a.environments(ctx)
+	apps, err := a.appNamespaces(ctx)
 	if err != nil {
 		return owners{}, err
 	}
 	controllers, err := a.controllers(ctx, metav1.NamespaceAll)
-	return owners{environments, controllers}, err
+	return owners{apps, controllers}, err
 }
 
 func (o owners) of(obj metav1.Object) model.AppRef {
-	e, ok := o.environments[obj.GetNamespace()]
+	space, ok := o.apps[obj.GetNamespace()]
 	if !ok {
 		return model.AppRef{}
 	}
-	name := appOf(o.controllers.top(obj))
-	if name == "" {
+	if appOf(o.controllers.top(obj)) != space.ref.Name {
 		return model.AppRef{}
 	}
-	return model.AppRef{Project: e.project, Environment: e.name, Name: name}
+	return space.ref
 }
 
 func runningIn(pod corev1.Pod, app model.AppRef) []model.Running {
@@ -254,13 +259,12 @@ func (b *Backend) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	return nodes, causeIfEnded(ctx, err)
 }
 
-func appendVolume(vols *[]string, claim, prefix string) {
-	vol := strings.TrimPrefix(claim, prefix)
-	if vol == "" {
+func appendVolume(vols *[]string, claim string) {
+	if claim == "" {
 		return
 	}
-	if !slices.Contains(*vols, vol) {
-		*vols = append(*vols, vol)
+	if !slices.Contains(*vols, claim) {
+		*vols = append(*vols, claim)
 	}
 }
 

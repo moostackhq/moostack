@@ -147,13 +147,14 @@ func logging(t *testing.T, logs map[string]containerLog) (*k3s.Backend, *kubelet
 func appOfPods(t *testing.T, name string, pods []string, containers ...string) {
 	t.Helper()
 	cleared(t, name)
-	createApp(t, name, name)
+	ref := refOf(name)
+	createApp(t, ref)
 	for _, p := range pods {
 		var cs []container
 		for _, c := range containers {
 			cs = append(cs, container{name: c, image: "example.test/" + c + ":1", state: running})
 		}
-		pod(t, name, p, name, cs...)
+		podInApp(t, ref, p, name, cs...)
 	}
 }
 
@@ -205,8 +206,9 @@ func TestLogsHasTheInitAndEphemeralContainersOfAReplica(t *testing.T) {
 	name := unique("sidelogs")
 	appOfPods(t, name, nil)
 	always := corev1.ContainerRestartPolicyAlways
+	ns := nsFor(name)
 	createPod(t, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: name, Labels: map[string]string{appLabel: name}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: ns, Labels: map[string]string{appLabel: name}},
 		Spec: corev1.PodSpec{
 			InitContainers: []corev1.Container{
 				{Name: "migrate", Image: "example.test/migrate:1"},
@@ -215,7 +217,7 @@ func TestLogsHasTheInitAndEphemeralContainersOfAReplica(t *testing.T) {
 			Containers: []corev1.Container{{Name: "web", Image: "example.test/web:1"}},
 		},
 	}, corev1.PodStatus{Phase: corev1.PodRunning})
-	pods := admin.CoreV1().Pods(name)
+	pods := admin.CoreV1().Pods(ns)
 	err := retry(within(t, time.Minute), func() error {
 		created, err := pods.Get(ctx, "web-1", metav1.GetOptions{})
 		if err != nil {
@@ -425,7 +427,7 @@ func TestLogsFollowsFiftyContainersAndRefusesOneMore(t *testing.T) {
 	if got := strings.Count(logsOf(t, b, name, orchestrator.LogOptions{Tail: 1, Follow: true}), "\n"); got != 50 {
 		t.Errorf("Logs following 50 containers wrote %d lines", got)
 	}
-	pod(t, name, "web-25", name, container{name: "a", image: "example.test/a:1", state: running})
+	podInApp(t, refOf(name), "web-25", name, container{name: "a", image: "example.test/a:1", state: running})
 	logs["web-25/a"] = containerLog{text: "line\n"}
 	kubelet.requests = nil
 	err := b.Logs(within(t, time.Minute), refOf(name), orchestrator.LogOptions{Tail: 1, Follow: true}, io.Discard)
@@ -528,29 +530,29 @@ func TestALogFollowedThroughAHostGoesOnPastTheTimeARequestHas(t *testing.T) {
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/api/v1/namespaces/shop-main":
+		case "/api/v1/namespaces/shop-main-shop":
 			json.NewEncoder(w).Encode(corev1.Namespace{
 				TypeMeta:   metav1.TypeMeta{Kind: "Namespace", APIVersion: "v1"},
-				ObjectMeta: metav1.ObjectMeta{Name: "shop-main", Labels: map[string]string{"moostack.dev/project": "shop", "moostack.dev/environment": "main"}},
+				ObjectMeta: metav1.ObjectMeta{Name: "shop-main-shop", Labels: map[string]string{"moostack.dev/project": "shop", "moostack.dev/environment": "main", appLabel: "shop"}},
 			})
-		case "/api/v1/namespaces/shop-main/configmaps/shop.objects":
+		case "/api/v1/namespaces/shop-main-shop/configmaps/shop.objects":
 			json.NewEncoder(w).Encode(corev1.ConfigMap{
 				TypeMeta:   metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
-				ObjectMeta: metav1.ObjectMeta{Name: "shop.objects", Namespace: "shop-main", Labels: map[string]string{appLabel: "shop"}},
+				ObjectMeta: metav1.ObjectMeta{Name: "shop.objects", Namespace: "shop-main-shop", Labels: map[string]string{appLabel: "shop"}},
 			})
-		case "/apis/apps/v1/namespaces/shop-main/deployments", "/apis/apps/v1/namespaces/shop-main/replicasets", "/apis/apps/v1/namespaces/shop-main/statefulsets",
-			"/apis/apps/v1/namespaces/shop-main/daemonsets", "/apis/batch/v1/namespaces/shop-main/cronjobs", "/apis/batch/v1/namespaces/shop-main/jobs",
-			"/api/v1/namespaces/shop-main/replicationcontrollers":
+		case "/apis/apps/v1/namespaces/shop-main-shop/deployments", "/apis/apps/v1/namespaces/shop-main-shop/replicasets", "/apis/apps/v1/namespaces/shop-main-shop/statefulsets",
+			"/apis/apps/v1/namespaces/shop-main-shop/daemonsets", "/apis/batch/v1/namespaces/shop-main-shop/cronjobs", "/apis/batch/v1/namespaces/shop-main-shop/jobs",
+			"/api/v1/namespaces/shop-main-shop/replicationcontrollers":
 			json.NewEncoder(w).Encode(metav1.List{TypeMeta: metav1.TypeMeta{Kind: "List", APIVersion: "v1"}})
-		case "/api/v1/namespaces/shop-main/pods":
+		case "/api/v1/namespaces/shop-main-shop/pods":
 			json.NewEncoder(w).Encode(corev1.PodList{
 				TypeMeta: metav1.TypeMeta{Kind: "PodList", APIVersion: "v1"},
 				Items: []corev1.Pod{{
-					ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "shop-main", Labels: map[string]string{appLabel: "shop"}},
+					ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "shop-main-shop", Labels: map[string]string{appLabel: "shop"}},
 					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
 				}},
 			})
-		case "/api/v1/namespaces/shop-main/pods/web-1/log":
+		case "/api/v1/namespaces/shop-main-shop/pods/web-1/log":
 			w.Header().Set("Content-Type", "text/plain")
 			io.WriteString(w, "early\n")
 			w.(http.Flusher).Flush()
@@ -619,7 +621,7 @@ func TestContainerLogsWritesTheLastLinesOfTheContainerAsItWroteThem(t *testing.T
 	} {
 		kubelet.requests = nil
 		var w bytes.Buffer
-		if err := b.ContainerLogs(within(t, time.Minute), name+"/web-a/web", orchestrator.LogOptions{Tail: c.tail}, &w); err != nil || w.String() != c.want {
+		if err := b.ContainerLogs(within(t, time.Minute), nsFor(name)+"/web-a/web", orchestrator.LogOptions{Tail: c.tail}, &w); err != nil || w.String() != c.want {
 			t.Errorf("ContainerLogs with the tail %d wrote %q, %v, want %q", c.tail, w.String(), err, c.want)
 		}
 		if got := kubelet.asked(); !slices.Equal(got, []string{c.requested}) {
@@ -636,17 +638,18 @@ func TestContainerLogsOfAContainerThatDoesntRunIsErrNoContainer(t *testing.T) {
 		"web-a/web":  {text: "a1\n"},
 		"web-a/init": {refusal: `container "init" in pod "web-a" is waiting to start: PodInitializing`},
 	})
+	ns := nsFor(name)
 	for what, id := range map[string]string{
 		"no ID":                        "",
 		"a name alone":                 "web-a",
-		"no container":                 name + "/web-a",
-		"a part too many":              name + "/web-a/web/x",
-		"an empty pod":                 name + "//web",
+		"no container":                 ns + "/web-a",
+		"a part too many":              ns + "/web-a/web/x",
+		"an empty pod":                 ns + "//web",
 		"an empty namespace":           "/web-a/web",
-		"a pod there isn't":            name + "/web-z/web",
+		"a pod there isn't":            ns + "/web-z/web",
 		"a namespace there isn't":      unique("nowhere") + "/web-a/web",
-		"a container that hasn't run":  name + "/web-a/init",
-		"a container the pod has none": name + "/web-a/sidecar",
+		"a container that hasn't run":  ns + "/web-a/init",
+		"a container the pod has none": ns + "/web-a/sidecar",
 	} {
 		var w bytes.Buffer
 		if err := b.ContainerLogs(within(t, time.Minute), id, orchestrator.LogOptions{Tail: 5}, &w); !errors.Is(err, orchestrator.ErrNoContainer) || w.Len() != 0 {
@@ -669,7 +672,7 @@ func TestContainerLogsFollowedWritesWhatComesUntilTheLogEnds(t *testing.T) {
 	w := make(lineWriter, 16)
 	done := make(chan error, 1)
 	go func() {
-		done <- b.ContainerLogs(within(t, time.Minute), name+"/web-a/web", orchestrator.LogOptions{Tail: 1, Follow: true}, w)
+		done <- b.ContainerLogs(within(t, time.Minute), nsFor(name)+"/web-a/web", orchestrator.LogOptions{Tail: 1, Follow: true}, w)
 	}()
 	if got, want := w.next(t), "last\n"; got != want {
 		t.Errorf("the first write was %q, want %q", got, want)
@@ -694,8 +697,9 @@ func TestContainerLogsFailsIfTheLogBreaksOffAndWritesWhatItReadOfIt(t *testing.T
 	appOfPods(t, name, []string{"web-a"}, "web")
 	b, _ := logging(t, map[string]containerLog{"web-a/web": {then: broken{strings.NewReader("a1\na2")}}})
 	var w bytes.Buffer
-	err := b.ContainerLogs(within(t, time.Minute), name+"/web-a/web", orchestrator.LogOptions{Tail: 5}, &w)
-	if want := "reading the log of " + name + "/web-a/web: the connection is lost"; err == nil || err.Error() != want {
+	ns := nsFor(name)
+	err := b.ContainerLogs(within(t, time.Minute), ns+"/web-a/web", orchestrator.LogOptions{Tail: 5}, &w)
+	if want := "reading the log of " + ns + "/web-a/web: the connection is lost"; err == nil || err.Error() != want {
 		t.Errorf("ContainerLogs: %v, want %q", err, want)
 	}
 	if w.String() != "a1\na2" {
@@ -714,7 +718,7 @@ func TestContainerLogsFailsWithTheWritersErrorOnceItCantWrite(t *testing.T) {
 		w := &failingWriter{}
 		done := make(chan error, 1)
 		go func() {
-			done <- b.ContainerLogs(within(t, time.Minute), name+"/web-a/web", orchestrator.LogOptions{Tail: 5, Follow: follow}, w)
+			done <- b.ContainerLogs(within(t, time.Minute), nsFor(name)+"/web-a/web", orchestrator.LogOptions{Tail: 5, Follow: follow}, w)
 		}()
 		if err := returned(t, done); err == nil || err.Error() != "the pipe is closed" {
 			t.Errorf("ContainerLogs to a writer that fails, following %t: %v, want the writer's error", follow, err)
@@ -734,7 +738,7 @@ func TestContainerLogsOnAnEndedContextFailsWithItsCauseAndAsksForNothing(t *test
 	cause := errors.New("interrupted")
 	cancel(cause)
 	var w bytes.Buffer
-	if err := b.ContainerLogs(ctx, name+"/web-a/web", orchestrator.LogOptions{Tail: 1}, &w); !errors.Is(err, cause) {
+	if err := b.ContainerLogs(ctx, nsFor(name)+"/web-a/web", orchestrator.LogOptions{Tail: 1}, &w); !errors.Is(err, cause) {
 		t.Errorf("ContainerLogs on an ended context: %v, want its cause", err)
 	}
 	if w.Len() != 0 || len(kubelet.asked()) != 0 {
@@ -754,7 +758,7 @@ func TestContainerLogsFollowedEndsWithItsContextsCause(t *testing.T) {
 	w := make(lineWriter, 16)
 	done := make(chan error, 1)
 	go func() {
-		done <- b.ContainerLogs(ctx, name+"/web-a/web", orchestrator.LogOptions{Tail: 1, Follow: true}, w)
+		done <- b.ContainerLogs(ctx, nsFor(name)+"/web-a/web", orchestrator.LogOptions{Tail: 1, Follow: true}, w)
 	}()
 	w.next(t)
 	cancel(cause)

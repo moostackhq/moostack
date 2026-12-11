@@ -35,7 +35,7 @@ func RecordOf(app string) string { return recordOf(app) }
 
 func SecretOf(app string) string { return secretOf(app) }
 
-func TLSSecret(app, container, host string) string { return tlsSecret(app, container, host) }
+func TLSSecret(container, host string) string { return tlsSecret(container, host) }
 
 func NodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) map[string]string {
 	files := map[string]string{}

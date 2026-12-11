@@ -1842,10 +1842,13 @@ func podsOn(t *testing.T, name string) []string {
 func worker(t *testing.T, count int, manifests string) string {
 	t.Helper()
 	name := unique("worker")
+	ns := nsFor(name)
 	registers(t, name, "10.0.9.9")
-	createEnvironment(t, name)
-	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{}) })
-	manifests = strings.ReplaceAll(manifests, "namespace: NODE}", "namespace: NODE, labels: {moostack.dev/app: NODE}}")
+	createAppNamespace(t, refOf(name))
+	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{}) })
+	manifests = strings.ReplaceAll(manifests, "namespace: NODE}", "namespace: NS, labels: {moostack.dev/app: NODE}}")
+	manifests = strings.ReplaceAll(manifests, "namespace: NODE,", "namespace: NS,")
+	manifests = strings.ReplaceAll(manifests, "NS", ns)
 	if err := create(context.Background(), strings.ReplaceAll(manifests, "NODE", name)); err != nil {
 		t.Fatal(err)
 	}
@@ -1857,7 +1860,7 @@ func worker(t *testing.T, count int, manifests string) string {
 		return nil
 	})
 	if err != nil {
-		pods, _ := admin.CoreV1().Pods(name).List(context.Background(), metav1.ListOptions{})
+		pods, _ := admin.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
 		for _, p := range pods.Items {
 			t.Logf("pod %s on %q: %s %+v", p.Name, p.Spec.NodeName, p.Status.Phase, p.Status.Conditions)
 		}
@@ -2017,8 +2020,9 @@ func installed(t *testing.T) *host {
 
 func TestRemoveNodeDrainsTheNodeUninstallsFromItsHostAndDeletesIt(t *testing.T) {
 	name := worker(t, 4, twoReplicas+daemon+static)
+	ns := nsFor(name)
 	done := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: name},
+		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: ns},
 		Spec:       corev1.PodSpec{NodeName: name, Containers: []corev1.Container{{Name: "job", Image: "example.test/job"}}},
 	}
 	createPod(t, done, corev1.PodStatus{Phase: corev1.PodSucceeded})
@@ -2049,7 +2053,7 @@ func TestRemoveNodeDrainsTheNodeUninstallsFromItsHostAndDeletesIt(t *testing.T) 
 	}; !slices.Equal(steps.items, want) {
 		t.Errorf("the items told were\n%+v, want the Deployment's two replicas alone, and then moved:\n%+v", steps.items, want)
 	}
-	if len(drained) != 2 || !strings.HasPrefix(drained[0], name+"/agent-") || drained[1] != name+"/static" || !draining {
+	if len(drained) != 2 || !strings.HasPrefix(drained[0], ns+"/agent-") || drained[1] != ns+"/static" || !draining {
 		t.Errorf("after the drain the node had the pods %q and kept new ones off: %t, want the DaemonSet's and the static one", drained, draining)
 	}
 	if !uninstalledBeforeDelete {
@@ -2066,12 +2070,13 @@ func TestRemoveNodeDrainsTheNodeUninstallsFromItsHostAndDeletesIt(t *testing.T) 
 
 func TestADrainRefusesAPodNoControllerWouldStartAgainAndEvictsNone(t *testing.T) {
 	name := worker(t, 3, twoReplicas+alone)
+	ns := nsFor(name)
 	before := podsOn(t, name)
 	h := installed(t)
 	var steps told
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
 	err := b.RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, steps.step)
-	want := "draining " + name + ": no controller would start these pods again: " + name + "/alone; delete them, or give them one"
+	want := "draining " + name + ": no controller would start these pods again: " + ns + "/alone; delete them, or give them one"
 	if err == nil || err.Error() != want {
 		t.Errorf("RemoveNode: %v\nwant %s", err, want)
 	}
@@ -2082,7 +2087,7 @@ func TestADrainRefusesAPodNoControllerWouldStartAgainAndEvictsNone(t *testing.T)
 		t.Errorf("after the refused drain the node takes pods: %t, is in the cluster: %t, has k3s: %t, after the steps %v and the items %+v", takesPods(t, name), hasNode(t, name), h.k3s, steps.all(), steps.items)
 	}
 
-	if err := admin.CoreV1().Pods(name).Delete(context.Background(), "alone", metav1.DeleteOptions{}); err != nil {
+	if err := admin.CoreV1().Pods(ns).Delete(context.Background(), "alone", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, steps.step); err != nil || hasNode(t, name) || h.left() != "" {
@@ -2092,8 +2097,9 @@ func TestADrainRefusesAPodNoControllerWouldStartAgainAndEvictsNone(t *testing.T)
 
 func TestAnEvictionABudgetHoldsBackIsTriedAgainUntilItPasses(t *testing.T) {
 	name := worker(t, 1, oneReplica+budget)
-	kubelet(t, name)
-	budgetHolds(t, name)
+	ns := nsFor(name)
+	kubelet(t, ns)
+	budgetHolds(t, ns)
 	done := make(chan error, 1)
 	go func() {
 		done <- k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
@@ -2106,7 +2112,7 @@ func TestAnEvictionABudgetHoldsBackIsTriedAgainUntilItPasses(t *testing.T) {
 	if on := podsOn(t, name); len(on) != 1 || takesPods(t, name) {
 		t.Errorf("held back by the budget, the node has the pods %q and takes new ones: %t", on, takesPods(t, name))
 	}
-	if err := objects.Resource(resources["PodDisruptionBudget"]).Namespace(name).Delete(context.Background(), "one", metav1.DeleteOptions{}); err != nil {
+	if err := objects.Resource(resources["PodDisruptionBudget"]).Namespace(ns).Delete(context.Background(), "one", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil || hasNode(t, name) {
@@ -2127,14 +2133,15 @@ func TestADrainWhoseTimeIsUpNamesWhatHeldItAndLetsTheNodeTakePodsAgain(t *testin
 		t.Run(what, func(t *testing.T) {
 			t.Parallel()
 			name := worker(t, 1, tc.manifests)
+			ns := nsFor(name)
 			if tc.ready {
-				kubelet(t, name)
-				budgetHolds(t, name)
+				kubelet(t, ns)
+				budgetHolds(t, ns)
 			}
 			h := installed(t)
 			r := &items{step: orchestrator.Draining}
 			err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RemoveNode(within(t, 6*time.Second), name, h, orchestrator.RemoveOptions{}, r.tell)
-			want := "draining " + name + ": " + strings.ReplaceAll(tc.want, "NODE", name)
+			want := "draining " + name + ": " + strings.ReplaceAll(tc.want, "NODE", ns)
 			if err == nil || !strings.HasPrefix(err.Error(), want) {
 				t.Errorf("RemoveNode: %v\nwant it to start with %s", err, want)
 			}
@@ -2591,7 +2598,7 @@ func TestTheWaitForK3ssDownloadEndsOnceItIsThereOrNoInstallRuns(t *testing.T) {
 const containers = `
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: NODE-web, namespace: NODE}
+metadata: {name: web, namespace: NODE}
 spec:
   replicas: 2
   selector: {matchLabels: {moostack.dev/container: web}}
@@ -2634,10 +2641,11 @@ spec:
 
 func TestADrainTellsEachContainerOnTheNodeWithItsReplicasThatStopAndAsMovedOnceNoneIsLeft(t *testing.T) {
 	name := worker(t, 6, containers+daemon+static)
+	ns := nsFor(name)
 	t.Cleanup(func() {
 		admin.AppsV1().Deployments("kube-system").Delete(context.Background(), "dns-"+name, metav1.DeleteOptions{})
 	})
-	release := lingering(t, name)
+	release := lingering(t, ns)
 	r := &items{step: orchestrator.Draining}
 	var late []orchestrator.Progress
 	last := orchestrator.Step(-1)
@@ -2659,11 +2667,11 @@ func TestADrainTellsEachContainerOnTheNodeWithItsReplicasThatStopAndAsMovedOnceN
 	release("app=api")
 	r.next(t, api+": moved (done)")
 	blocked(t, done, 2*time.Second, "with the replicas of web still on the node")
-	pods, err := admin.CoreV1().Pods(name).List(context.Background(), metav1.ListOptions{LabelSelector: "moostack.dev/container=web", FieldSelector: "spec.nodeName=" + name})
+	pods, err := admin.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{LabelSelector: "moostack.dev/container=web", FieldSelector: "spec.nodeName=" + name})
 	if err != nil || len(pods.Items) != 2 {
 		t.Fatalf("web has %d pods on the node, %v, want its two", len(pods.Items), err)
 	}
-	if _, err := admin.CoreV1().Pods(name).Patch(context.Background(), pods.Items[0].Name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); err != nil {
+	if _, err := admin.CoreV1().Pods(ns).Patch(context.Background(), pods.Items[0].Name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	r.next(t, web+": 1 replica stopping")
@@ -2680,13 +2688,14 @@ func TestADrainTellsEachContainerOnTheNodeWithItsReplicasThatStopAndAsMovedOnceN
 
 func TestADrainTellsAPodThatHasEndedOnlyOnceItIsEvictedAndStays(t *testing.T) {
 	name := worker(t, 2, twoReplicas)
+	ns := nsFor(name)
 	done := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: name, Labels: map[string]string{appLabel: name}, Finalizers: []string{"example.test/stopping"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: ns, Labels: map[string]string{appLabel: name}, Finalizers: []string{"example.test/stopping"}},
 		Spec:       corev1.PodSpec{NodeName: name, Containers: []corev1.Container{{Name: "job", Image: "example.test/job"}}},
 	}
 	createPod(t, done, corev1.PodStatus{Phase: corev1.PodSucceeded})
 	free := func() {
-		admin.CoreV1().Pods(name).Patch(context.Background(), "done", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+		admin.CoreV1().Pods(ns).Patch(context.Background(), "done", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
 	}
 	t.Cleanup(free)
 	r := &items{step: orchestrator.Draining}
@@ -2724,7 +2733,7 @@ func TestADrainThatFailsAtAnEvictionTellsEachItemStillStoppingAsFailed(t *testin
 	}
 	r := &items{step: orchestrator.Draining}
 	err = b.RemoveNode(within(t, 30*time.Second), name, nil, orchestrator.RemoveOptions{}, r.tell)
-	if err == nil || !strings.HasPrefix(err.Error(), "draining "+name+": evicting "+name+"/one-") || !strings.Contains(err.Error(), "the connection is lost") {
+	if err == nil || !strings.HasPrefix(err.Error(), "draining "+name+": evicting "+nsFor(name)+"/one-") || !strings.Contains(err.Error(), "the connection is lost") {
 		t.Errorf("RemoveNode: %v, want the eviction's error", err)
 	}
 	if all, item := r.all(), name+"-deployment/one"; !slices.Equal(all, []string{item + ": 1 replica stopping", item + ": 1 replica stopping (failed)"}) || len(r.early) > 0 {

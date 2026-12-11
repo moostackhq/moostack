@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -22,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -500,13 +503,14 @@ func newFakeClusterAPI(t *testing.T, namespaces []corev1.Namespace, services []c
 func TestCheckHostsRefusesCustomHostConflictsAcrossApps(t *testing.T) {
 	t.Parallel()
 	namespaces := []corev1.Namespace{
-		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod"}}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "acme-staging", Labels: map[string]string{projectLabel: "acme", environmentLabel: "staging"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-asker", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "asker"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-blog", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "blog"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "acme-staging-shop", Labels: map[string]string{projectLabel: "acme", environmentLabel: "staging", appLabel: "shop"}}},
 	}
 	services := []corev1.Service{
 		{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "asker-web", Namespace: "acme-prod",
+				Name: "web", Namespace: "acme-prod-asker",
 				Labels: map[string]string{appLabel: "asker", containerLabel: "web", defaultHostLabel: "true"},
 			},
 			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}},
@@ -514,7 +518,7 @@ func TestCheckHostsRefusesCustomHostConflictsAcrossApps(t *testing.T) {
 	}
 	ingresses := []networkingv1.Ingress{
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "blog-web", Namespace: "acme-prod", Labels: map[string]string{appLabel: "blog"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-blog", Labels: map[string]string{appLabel: "blog"}},
 			Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{
 				{Host: "blog.example.com"},
 				{Host: "www.blog.example.com"},
@@ -522,11 +526,11 @@ func TestCheckHostsRefusesCustomHostConflictsAcrossApps(t *testing.T) {
 			}},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver-own", Namespace: "acme-staging", Labels: map[string]string{solverLabel: "true"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver-own", Namespace: "acme-staging-shop", Labels: map[string]string{solverLabel: "true"}},
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "staging.example.com"}}},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver-other", Namespace: "acme-prod", Labels: map[string]string{solverLabel: "true"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver-other", Namespace: "acme-prod-blog", Labels: map[string]string{solverLabel: "true"}},
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "other-solver.example.com"}}},
 		},
 	}
@@ -558,7 +562,7 @@ func TestCheckHostsRefusesCustomHostConflictsAcrossApps(t *testing.T) {
 		},
 		"other-namespace solver ingress is refused": {
 			app:     model.App{Project: "acme", Environment: "staging", Name: "shop", Containers: []model.Container{{Name: "web", Port: 80, Hosts: []string{"other-solver.example.com"}}}},
-			wantErr: "containers: web: hosts: other-solver.example.com is a host of acme-prod already; give another host",
+			wantErr: "containers: web: hosts: other-solver.example.com is a host of acme-prod-blog already; give another host",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -579,10 +583,10 @@ func TestCheckHostsRefusesCustomHostConflictsAcrossApps(t *testing.T) {
 func TestCertificateItemsHandlesMultipleHostsOnOneIngress(t *testing.T) {
 	t.Parallel()
 	h1, h2, hDef := "shop.example.com", "www.shop.example.com", "shop-web.c1.example.com"
-	s1, s2, sDef := tlsSecret("shop", "web", h1), tlsSecret("shop", "web", h2), defaultHostSecret("shop", "web")
+	s1, s2, sDef := tlsSecret("web", h1), tlsSecret("web", h2), defaultHostSecret("web")
 	ingresses := []networkingv1.Ingress{
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 			Spec: networkingv1.IngressSpec{
 				TLS: []networkingv1.IngressTLS{
 					{Hosts: []string{h1}, SecretName: s1},
@@ -592,7 +596,7 @@ func TestCertificateItemsHandlesMultipleHostsOnOneIngress(t *testing.T) {
 			},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "shop-web.default-host", Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web.default-host", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 			Spec: networkingv1.IngressSpec{
 				TLS:   []networkingv1.IngressTLS{{Hosts: []string{hDef}, SecretName: sDef}},
 				Rules: []networkingv1.IngressRule{{Host: hDef}},
@@ -602,13 +606,13 @@ func TestCertificateItemsHandlesMultipleHostsOnOneIngress(t *testing.T) {
 	certs := []unstructured.Unstructured{
 		{Object: map[string]any{
 			"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-			"metadata": map[string]any{"name": s1, "namespace": "acme-prod", "generation": int64(1)},
+			"metadata": map[string]any{"name": s1, "namespace": "acme-prod-shop", "generation": int64(1)},
 			"spec":     map[string]any{"dnsNames": []any{h1}},
 			"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}}},
 		}},
 		{Object: map[string]any{
 			"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-			"metadata": map[string]any{"name": s2, "namespace": "acme-prod", "generation": int64(1)},
+			"metadata": map[string]any{"name": s2, "namespace": "acme-prod-shop", "generation": int64(1)},
 			"spec":     map[string]any{"dnsNames": []any{h2}},
 			"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "False", "message": "pending dns"}}},
 		}},
@@ -641,18 +645,18 @@ func TestCertificateItemsHandlesMultipleHostsOnOneIngress(t *testing.T) {
 func TestAppsCollectsAllHostsFromMultiHostAndDefaultHostIngresses(t *testing.T) {
 	t.Parallel()
 	namespaces := []corev1.Namespace{
-		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "shop"}}},
 	}
 	configMaps := []corev1.ConfigMap{
-		{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}}},
 	}
 	ingresses := []networkingv1.Ingress{
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "shop.example.com"}, {Host: "www.shop.example.com"}}},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "shop-web.default-host", Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web.default-host", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "shop-web.c1.example.com"}}},
 		},
 	}
@@ -667,198 +671,29 @@ func TestAppsCollectsAllHostsFromMultiHostAndDefaultHostIngresses(t *testing.T) 
 	}
 }
 
-func TestPlanAllowsDeployWhenDroppedHostsCertificateSecretIsTerminating(t *testing.T) {
+func TestPlanAllowsDroppedTerminatingPVCAndRefusesTerminatingRecordOrPlannedObject(t *testing.T) {
 	t.Parallel()
-	ns := "acme-prod"
-	h1, h2 := "a.example.com", "b.example.com"
-	s1, s2 := tlsSecret("shop", "web", h1), tlsSecret("shop", "web", h2)
-	now := metav1.Now()
-	writeJSON := func(w http.ResponseWriter, code int, v any) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(v)
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api":
-			writeJSON(w, 200, metav1.APIVersions{Versions: []string{"v1"}})
-		case "/api/v1":
-			writeJSON(w, 200, metav1.APIResourceList{
-				GroupVersion: "v1",
-				APIResources: []metav1.APIResource{
-					{Name: "namespaces", Namespaced: false, Kind: "Namespace"},
-					{Name: "configmaps", Namespaced: true, Kind: "ConfigMap"},
-					{Name: "secrets", Namespaced: true, Kind: "Secret"},
-					{Name: "services", Namespaced: true, Kind: "Service"},
-					{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim"},
-				},
-			})
-		case "/apis":
-			writeJSON(w, 200, metav1.APIGroupList{Groups: []metav1.APIGroup{
-				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
-				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
-				{Name: "cert-manager.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "cert-manager.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "cert-manager.io/v1", Version: "v1"}},
-			}})
-		case "/apis/cert-manager.io/v1":
-			writeJSON(w, 200, metav1.APIResourceList{
-				GroupVersion: "cert-manager.io/v1",
-				APIResources: []metav1.APIResource{{Name: "certificates", Namespaced: true, Kind: "Certificate"}},
-			})
-		case "/apis/cert-manager.io/v1/namespaces/" + ns + "/certificates/" + s2:
-			writeJSON(w, 200, map[string]any{
-				"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-				"metadata": map[string]any{
-					"name": s2, "namespace": ns, "uid": "uid-cert-s2",
-					"ownerReferences": []any{map[string]any{
-						"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "name": "shop-web", "uid": "uid-ing-web", "controller": true,
-					}},
-				},
-			})
-		case "/apis/networking.k8s.io/v1/namespaces/" + ns + "/ingresses/shop-web":
-			writeJSON(w, 200, map[string]any{
-				"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
-				"metadata":   map[string]any{"name": "shop-web", "namespace": ns, "uid": "uid-ing-web", "labels": map[string]any{appLabel: "shop"}},
-			})
-		case "/apis/apps/v1":
-			writeJSON(w, 200, metav1.APIResourceList{
-				GroupVersion: "apps/v1",
-				APIResources: []metav1.APIResource{
-					{Name: "deployments", Namespaced: true, Kind: "Deployment"},
-					{Name: "statefulsets", Namespaced: true, Kind: "StatefulSet"},
-				},
-			})
-		case "/apis/networking.k8s.io/v1":
-			writeJSON(w, 200, metav1.APIResourceList{
-				GroupVersion: "networking.k8s.io/v1",
-				APIResources: []metav1.APIResource{
-					{Name: "ingresses", Namespaced: true, Kind: "Ingress"},
-				},
-			})
-		case "/api/v1/namespaces/" + ns:
-			writeJSON(w, 200, corev1.Namespace{
-				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
-				ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod"}},
-			})
-		case "/api/v1/namespaces/" + ns + "/configmaps/" + recordOf("shop"):
-			writeJSON(w, 200, corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: ns, Labels: map[string]string{appLabel: "shop"}},
-				Data: map[string]string{
-					"objects": strings.Join([]string{
-						"Deployment.apps/shop-web",
-						"Service/shop-web",
-						"Ingress.networking.k8s.io/shop-web",
-						"Secret/" + s1,
-						"Secret/" + s2,
-					}, "\n"),
-				},
-			})
-		case "/api/v1/namespaces/" + ns + "/configmaps":
-			writeJSON(w, 200, metav1.PartialObjectMetadataList{
-				TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
-				Items:    []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: ns, Labels: map[string]string{appLabel: "shop"}}}},
-			})
-		case "/apis/networking.k8s.io/v1/namespaces/" + ns + "/ingresses":
-			if strings.Contains(r.Header.Get("Accept"), "PartialObjectMetadataList") {
-				writeJSON(w, 200, metav1.PartialObjectMetadataList{
-					TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
-					Items:    []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: ns, Labels: map[string]string{appLabel: "shop"}}}},
-				})
-				return
-			}
-			writeJSON(w, 200, networkingv1.IngressList{Items: []networkingv1.Ingress{{
-				ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: ns, Labels: map[string]string{appLabel: "shop"}},
-				Spec: networkingv1.IngressSpec{
-					TLS:   []networkingv1.IngressTLS{{Hosts: []string{h1}, SecretName: s1}},
-					Rules: []networkingv1.IngressRule{{Host: h1}},
-				},
-			}}})
-		case "/api/v1/namespaces/" + ns + "/secrets":
-			writeJSON(w, 200, metav1.PartialObjectMetadataList{
-				TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
-				Items: []metav1.PartialObjectMetadata{
-					{ObjectMeta: metav1.ObjectMeta{Name: s1, Namespace: ns, Annotations: map[string]string{certificateAnnotation: s1}}},
-					{ObjectMeta: metav1.ObjectMeta{
-						Name: s2, Namespace: ns, DeletionTimestamp: &now,
-						Annotations: map[string]string{certificateAnnotation: s2},
-						OwnerReferences: []metav1.OwnerReference{{
-							APIVersion: "cert-manager.io/v1", Kind: "Certificate", Name: s2, UID: "uid-cert-s2", Controller: new(true),
-						}},
-					}},
-				},
-			})
-		case "/apis/apps/v1/namespaces/" + ns + "/deployments":
-			writeJSON(w, 200, metav1.PartialObjectMetadataList{
-				TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
-				Items:    []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: ns, Labels: map[string]string{appLabel: "shop"}}}},
-			})
-		case "/api/v1/namespaces/" + ns + "/services":
-			writeJSON(w, 200, metav1.PartialObjectMetadataList{
-				TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
-				Items:    []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: ns, Labels: map[string]string{appLabel: "shop"}}}},
-			})
-		case "/apis/apps/v1/namespaces/" + ns + "/statefulsets":
-			writeJSON(w, 200, appsv1.StatefulSetList{})
-		case "/api/v1/namespaces/" + ns + "/persistentvolumeclaims":
-			writeJSON(w, 200, corev1.PersistentVolumeClaimList{})
-		default:
-			writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
-		}
-	}))
-	t.Cleanup(srv.Close)
-	a, err := newAPI(&rest.Config{Host: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	app := model.App{
-		Project: "acme", Environment: "prod", Name: "shop",
-		Containers: []model.Container{{Name: "web", Image: "nginx:1", Port: 80, Hosts: []string{h1}, Replicas: 1}},
-	}
-	space, own, err := parsed(app)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.plan(t.Context(), app, space, own); err != nil {
-		t.Fatalf("plan refused healthy app with terminating dropped-host certificate secret: %v", err)
-	}
-}
-
-func TestPlanRefusesRemovePhase2AndOwnSecretWithCertificateAnnotation(t *testing.T) {
-	t.Parallel()
-	ns := "acme-prod"
-	h1 := "a.example.com"
-	s1 := tlsSecret("shop", "web", h1)
+	ns := "acme-prod-shop"
 	now := metav1.Now()
 	for name, tc := range map[string]struct {
 		recordEntries []string
-		hasLiveWork   bool
-		otherDeploy   bool
-		secretMeta    metav1.ObjectMeta
+		terminating   string
+		wantErr       string
 	}{
-		"remove phase 2 with only terminating cert secret left": {
-			recordEntries: []string{"Deployment.apps/shop-web", "Service/shop-web", "Ingress.networking.k8s.io/shop-web", "Secret/" + s1},
-			hasLiveWork:   false,
-			secretMeta:    metav1.ObjectMeta{Name: s1, Namespace: ns, DeletionTimestamp: &now, Annotations: map[string]string{certificateAnnotation: s1}},
+		"dropped terminating PVC is allowed": {
+			recordEntries: []string{"Deployment.apps/web", "PersistentVolumeClaim/web-old"},
+			terminating:   "pvc",
+			wantErr:       "",
 		},
-		"remove phase 2 with dropped deployment now owned by another app": {
-			recordEntries: []string{"Deployment.apps/shop-old", "Secret/" + s1},
-			hasLiveWork:   false,
-			otherDeploy:   true,
-			secretMeta:    metav1.ObjectMeta{Name: s1, Namespace: ns, DeletionTimestamp: &now, Annotations: map[string]string{certificateAnnotation: s1}},
+		"terminating record refuses deploy": {
+			recordEntries: []string{"Deployment.apps/web"},
+			terminating:   "record",
+			wantErr:       "configmap/shop.objects is being deleted; deploy shop once it is gone",
 		},
-		"remove phase 2 with dropped CRD resource lost on list": {
-			recordEntries: []string{"Widget.example.io/w1", "Secret/" + s1},
-			hasLiveWork:   false,
-			secretMeta:    metav1.ObjectMeta{Name: s1, Namespace: ns, DeletionTimestamp: &now, Annotations: map[string]string{certificateAnnotation: s1}},
-		},
-		"app-owned secret carrying certificate annotation": {
-			recordEntries: []string{"Deployment.apps/shop-web", "Service/shop-web", "Ingress.networking.k8s.io/shop-web", "Secret/" + secretOf("shop")},
-			hasLiveWork:   true,
-			secretMeta:    metav1.ObjectMeta{Name: secretOf("shop"), Namespace: ns, DeletionTimestamp: &now, Labels: map[string]string{appLabel: "shop"}, Annotations: map[string]string{certificateAnnotation: "x"}},
-		},
-		"unlabelled secret without certificate annotation": {
-			recordEntries: []string{"Deployment.apps/shop-web", "Service/shop-web", "Ingress.networking.k8s.io/shop-web", "Secret/" + s1},
-			hasLiveWork:   true,
-			secretMeta:    metav1.ObjectMeta{Name: s1, Namespace: ns, DeletionTimestamp: &now},
+		"terminating planned deployment refuses deploy": {
+			recordEntries: nil,
+			terminating:   "deployment",
+			wantErr:       "deployment/web is being deleted; deploy shop once it is gone",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -877,39 +712,22 @@ func TestPlanRefusesRemovePhase2AndOwnSecretWithCertificateAnnotation(t *testing
 						APIResources: []metav1.APIResource{
 							{Name: "namespaces", Namespaced: false, Kind: "Namespace"},
 							{Name: "configmaps", Namespaced: true, Kind: "ConfigMap"},
-							{Name: "secrets", Namespaced: true, Kind: "Secret"},
-							{Name: "services", Namespaced: true, Kind: "Service"},
 							{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim"},
 						},
 					})
 				case "/apis":
 					writeJSON(w, 200, metav1.APIGroupList{Groups: []metav1.APIGroup{
 						{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
-						{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
-						{Name: "example.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "example.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.io/v1", Version: "v1"}},
 					}})
 				case "/apis/apps/v1":
 					writeJSON(w, 200, metav1.APIResourceList{
 						GroupVersion: "apps/v1",
-						APIResources: []metav1.APIResource{
-							{Name: "deployments", Namespaced: true, Kind: "Deployment"},
-							{Name: "statefulsets", Namespaced: true, Kind: "StatefulSet"},
-						},
-					})
-				case "/apis/networking.k8s.io/v1":
-					writeJSON(w, 200, metav1.APIResourceList{
-						GroupVersion: "networking.k8s.io/v1",
-						APIResources: []metav1.APIResource{{Name: "ingresses", Namespaced: true, Kind: "Ingress"}},
-					})
-				case "/apis/example.io/v1":
-					writeJSON(w, 200, metav1.APIResourceList{
-						GroupVersion: "example.io/v1",
-						APIResources: []metav1.APIResource{{Name: "widgets", Namespaced: true, Kind: "Widget"}},
+						APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment"}},
 					})
 				case "/api/v1/namespaces/" + ns:
 					writeJSON(w, 200, corev1.Namespace{
 						TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
-						ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod"}},
+						ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "shop"}},
 					})
 				case "/api/v1/namespaces/" + ns + "/configmaps/" + recordOf("shop"):
 					writeJSON(w, 200, corev1.ConfigMap{
@@ -917,44 +735,32 @@ func TestPlanRefusesRemovePhase2AndOwnSecretWithCertificateAnnotation(t *testing
 						Data:       map[string]string{"objects": strings.Join(tc.recordEntries, "\n")},
 					})
 				case "/api/v1/namespaces/" + ns + "/configmaps":
-					writeJSON(w, 200, metav1.PartialObjectMetadataList{
-						TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
-						Items:    []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: ns, Labels: map[string]string{appLabel: "shop"}}}},
-					})
-				case "/apis/networking.k8s.io/v1/namespaces/" + ns + "/ingresses":
-					if strings.Contains(r.Header.Get("Accept"), "PartialObjectMetadataList") {
-						var items []metav1.PartialObjectMetadata
-						if tc.hasLiveWork {
-							items = append(items, metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: ns, Labels: map[string]string{appLabel: "shop"}}})
-						}
-						writeJSON(w, 200, metav1.PartialObjectMetadataList{TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"}, Items: items})
-						return
+					item := metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: ns, Labels: map[string]string{appLabel: "shop"}}}
+					if tc.terminating == "record" {
+						item.DeletionTimestamp = &now
 					}
-					writeJSON(w, 200, networkingv1.IngressList{})
-				case "/api/v1/namespaces/" + ns + "/secrets":
 					writeJSON(w, 200, metav1.PartialObjectMetadataList{
 						TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
-						Items:    []metav1.PartialObjectMetadata{{ObjectMeta: tc.secretMeta}},
+						Items:    []metav1.PartialObjectMetadata{item},
 					})
 				case "/apis/apps/v1/namespaces/" + ns + "/deployments":
-					var items []metav1.PartialObjectMetadata
-					if tc.hasLiveWork {
-						items = append(items, metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: ns, Labels: map[string]string{appLabel: "shop"}}})
+					item := metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns, Labels: map[string]string{appLabel: "shop"}}}
+					if tc.terminating == "deployment" {
+						item.DeletionTimestamp = &now
 					}
-					if tc.otherDeploy {
-						items = append(items, metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "shop-old", Namespace: ns, Labels: map[string]string{appLabel: "other"}}})
-					}
-					writeJSON(w, 200, metav1.PartialObjectMetadataList{TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"}, Items: items})
-				case "/api/v1/namespaces/" + ns + "/services":
-					var items []metav1.PartialObjectMetadata
-					if tc.hasLiveWork {
-						items = append(items, metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: ns, Labels: map[string]string{appLabel: "shop"}}})
-					}
-					writeJSON(w, 200, metav1.PartialObjectMetadataList{TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"}, Items: items})
-				case "/apis/apps/v1/namespaces/" + ns + "/statefulsets":
-					writeJSON(w, 200, appsv1.StatefulSetList{})
+					writeJSON(w, 200, metav1.PartialObjectMetadataList{
+						TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
+						Items:    []metav1.PartialObjectMetadata{item},
+					})
 				case "/api/v1/namespaces/" + ns + "/persistentvolumeclaims":
-					writeJSON(w, 200, corev1.PersistentVolumeClaimList{})
+					var items []metav1.PartialObjectMetadata
+					if tc.terminating == "pvc" {
+						items = append(items, metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: "web-old", Namespace: ns, DeletionTimestamp: &now}})
+					}
+					writeJSON(w, 200, metav1.PartialObjectMetadataList{
+						TypeMeta: metav1.TypeMeta{APIVersion: "meta.k8s.io/v1", Kind: "PartialObjectMetadataList"},
+						Items:    items,
+					})
 				default:
 					writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
 				}
@@ -966,15 +772,21 @@ func TestPlanRefusesRemovePhase2AndOwnSecretWithCertificateAnnotation(t *testing
 			}
 			app := model.App{
 				Project: "acme", Environment: "prod", Name: "shop",
-				Containers: []model.Container{{Name: "web", Image: "nginx:1", Port: 80, Hosts: []string{h1}, Replicas: 1}},
+				Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
 			}
 			space, own, err := parsed(app)
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := "shop is being removed; remove it again, then deploy it"
-			if _, err := a.plan(t.Context(), app, space, own); err == nil || err.Error() != want {
-				t.Fatalf("plan = %v, want %q", err, want)
+			_, err = a.plan(t.Context(), app, space, own)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("plan = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("plan = %v, want %q", err, tc.wantErr)
 			}
 		})
 	}
@@ -998,13 +810,13 @@ func TestDeployRechecksHostsAfterWaitServices(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/namespaces":
 			writeJSON(w, 200, corev1.NamespaceList{Items: []corev1.Namespace{
-				{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-blog", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "blog"}}},
 			}})
 		case "/apis/networking.k8s.io/v1/ingresses":
 			var items []networkingv1.Ingress
 			if servicesCalls >= 2 {
 				items = append(items, networkingv1.Ingress{
-					ObjectMeta: metav1.ObjectMeta{Name: "blog-web", Namespace: "acme-prod", Labels: map[string]string{appLabel: "blog"}},
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-blog", Labels: map[string]string{appLabel: "blog"}},
 					Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "shared.example.com"}}},
 				})
 			}
@@ -1061,12 +873,11 @@ func TestDeployRechecksHostsAfterWaitServices(t *testing.T) {
 
 func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 	t.Parallel()
-	t.Run("same-namespace conflicts, CRD-owned own ingress, fast paths, and errors", func(t *testing.T) {
+	t.Run("cross-namespace conflicts, fast paths, and errors", func(t *testing.T) {
 		var (
 			mu          sync.Mutex
 			calls       []string
 			failIngress bool
-			failDynamic bool
 		)
 		writeJSON := func(w http.ResponseWriter, code int, v any) {
 			w.Header().Set("Content-Type", "application/json")
@@ -1075,30 +886,28 @@ func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 		}
 		ingresses := []networkingv1.Ingress{
 			{
-				ObjectMeta: metav1.ObjectMeta{Name: "blog-web", Namespace: "acme-prod", Labels: map[string]string{appLabel: "blog"}},
-				Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "samens.example.com"}}},
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-blog", Labels: map[string]string{appLabel: "blog"}},
+				Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "otherapp.example.com"}}},
 			},
 			{
-				ObjectMeta: metav1.ObjectMeta{Name: "foreign-web", Namespace: "acme-prod"},
+				ObjectMeta: metav1.ObjectMeta{Name: "foreign-web", Namespace: "foreign-ns"},
 				Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "unlabelled.example.com"}}},
 			},
 			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "crd-owned", Namespace: "acme-prod",
-					OwnerReferences: []metav1.OwnerReference{{APIVersion: "example.io/v1", Kind: "Widget", Name: "w1", Controller: new(true)}},
-				},
-				Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "crd-own.example.com"}}},
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
+				Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "own.example.com"}}},
 			},
 		}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
 			calls = append(calls, r.URL.Path)
-			fi, fd := failIngress, failDynamic
+			fi := failIngress
 			mu.Unlock()
 			switch r.URL.Path {
 			case "/api/v1/namespaces":
 				writeJSON(w, 200, corev1.NamespaceList{Items: []corev1.Namespace{
-					{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod"}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-blog", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "blog"}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "shop"}}},
 				}})
 			case "/apis/networking.k8s.io/v1/ingresses":
 				if fi {
@@ -1106,25 +915,6 @@ func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 					return
 				}
 				writeJSON(w, 200, networkingv1.IngressList{Items: ingresses})
-			case "/apis":
-				writeJSON(w, 200, metav1.APIGroupList{Groups: []metav1.APIGroup{{
-					Name: "example.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "example.io/v1", Version: "v1"}},
-					PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "example.io/v1", Version: "v1"},
-				}}})
-			case "/apis/example.io/v1":
-				writeJSON(w, 200, metav1.APIResourceList{
-					GroupVersion: "example.io/v1",
-					APIResources: []metav1.APIResource{{Name: "widgets", Namespaced: true, Kind: "Widget"}},
-				})
-			case "/apis/example.io/v1/namespaces/acme-prod/widgets/w1":
-				if fd {
-					writeJSON(w, 500, apierrors.NewInternalError(errors.New("crd read failed")).Status())
-					return
-				}
-				writeJSON(w, 200, map[string]any{
-					"apiVersion": "example.io/v1", "kind": "Widget",
-					"metadata": map[string]any{"name": "w1", "namespace": "acme-prod", "labels": map[string]any{appLabel: "shop"}},
-				})
 			default:
 				writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
 			}
@@ -1134,13 +924,10 @@ func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, b := a, func() *Backend {
-			bk, err := New(&rest.Config{Host: srv.URL})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return bk
-		}()
+		b, err := New(&rest.Config{Host: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
 		appWith := func(hosts ...string) model.App {
 			return model.App{
 				Project: "acme", Environment: "prod", Name: "shop",
@@ -1159,8 +946,8 @@ func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 			t.Errorf("checkHosts with no hosts made %d API calls, want 0", nNoHostCalls)
 		}
 
-		if err, want := a.checkHosts(t.Context(), appWith("samens.example.com")), "containers: web: hosts: samens.example.com is a host of acme/prod/blog already; give another host"; err == nil || err.Error() != want {
-			t.Errorf("same-ns another app = %v, want %q", err, want)
+		if err, want := a.checkHosts(t.Context(), appWith("otherapp.example.com")), "containers: web: hosts: otherapp.example.com is a host of acme/prod/blog already; give another host"; err == nil || err.Error() != want {
+			t.Errorf("other-app conflict = %v, want %q", err, want)
 		}
 		mu.Lock()
 		for _, p := range calls {
@@ -1170,21 +957,14 @@ func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 		}
 		mu.Unlock()
 
-		if err, want := a.checkHosts(t.Context(), appWith("unlabelled.example.com")), "containers: web: hosts: unlabelled.example.com is a host of acme-prod already; give another host"; err == nil || err.Error() != want {
-			t.Errorf("same-ns unlabelled foreign = %v, want %q", err, want)
+		if err, want := a.checkHosts(t.Context(), appWith("unlabelled.example.com")), "containers: web: hosts: unlabelled.example.com is a host of foreign-ns already; give another host"; err == nil || err.Error() != want {
+			t.Errorf("foreign namespace = %v, want %q", err, want)
 		}
-		if err := a.checkHosts(t.Context(), appWith("crd-own.example.com")); err != nil {
-			t.Errorf("same-ns CRD-owned own ingress refused: %v", err)
+		if err := a.checkHosts(t.Context(), appWith("own.example.com")); err != nil {
+			t.Errorf("own-namespace ingress refused: %v", err)
 		}
 
 		mu.Lock()
-		failDynamic = true
-		mu.Unlock()
-		if err := a.checkHosts(t.Context(), appWith("crd-own.example.com")); err == nil {
-			t.Errorf("lineage error did not fail closed")
-		}
-		mu.Lock()
-		failDynamic = false
 		failIngress = true
 		mu.Unlock()
 		if err := a.checkHosts(t.Context(), appWith("free.example.com")); err == nil || !strings.Contains(err.Error(), "listing the hosts that are served") {
@@ -1206,7 +986,7 @@ func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 func TestCertificateMultipleCustomHostsChallengeStaleGenAndCancel(t *testing.T) {
 	t.Parallel()
 	h1, h2, hDef := "shop.example.com", "www.shop.example.com", "shop-web.c1.example.com"
-	s1, s2, sDef := tlsSecret("shop", "web", h1), tlsSecret("shop", "web", h2), defaultHostSecret("shop", "web")
+	s1, s2, sDef := tlsSecret("web", h1), tlsSecret("web", h2), defaultHostSecret("web")
 	writeJSON := func(w http.ResponseWriter, code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
@@ -1217,21 +997,21 @@ func TestCertificateMultipleCustomHostsChallengeStaleGenAndCancel(t *testing.T) 
 	var polls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/api/v1/namespaces/acme-prod":
-			writeJSON(w, 200, corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod"}}})
-		case r.URL.Path == "/api/v1/namespaces/acme-prod/configmaps/"+recordOf("shop"):
-			writeJSON(w, 200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}}})
+		case r.URL.Path == "/api/v1/namespaces/acme-prod-shop":
+			writeJSON(w, 200, corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "shop"}}})
+		case r.URL.Path == "/api/v1/namespaces/acme-prod-shop/configmaps/"+recordOf("shop"):
+			writeJSON(w, 200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}}})
 		case strings.HasSuffix(r.URL.Path, "/ingresses"):
 			writeJSON(w, 200, networkingv1.IngressList{Items: []networkingv1.Ingress{
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}},
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 					Spec: networkingv1.IngressSpec{
 						TLS:   []networkingv1.IngressTLS{{Hosts: []string{h1}, SecretName: s1}, {Hosts: []string{h2}, SecretName: s2}},
 						Rules: []networkingv1.IngressRule{{Host: h1}, {Host: h2}},
 					},
 				},
 				{
-					ObjectMeta: metav1.ObjectMeta{Name: "shop-web.default-host", Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}},
+					ObjectMeta: metav1.ObjectMeta{Name: "web.default-host", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 					Spec: networkingv1.IngressSpec{
 						TLS:   []networkingv1.IngressTLS{{Hosts: []string{hDef}, SecretName: sDef}},
 						Rules: []networkingv1.IngressRule{{Host: hDef}},
@@ -1248,19 +1028,19 @@ func TestCertificateMultipleCustomHostsChallengeStaleGenAndCancel(t *testing.T) 
 				"items": []any{
 					map[string]any{
 						"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-						"metadata": map[string]any{"name": s1, "namespace": "acme-prod", "generation": int64(2)},
+						"metadata": map[string]any{"name": s1, "namespace": "acme-prod-shop", "generation": int64(2)},
 						"spec":     map[string]any{"dnsNames": []any{h1}},
 						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(2)}}},
 					},
 					map[string]any{
 						"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-						"metadata": map[string]any{"name": s2, "namespace": "acme-prod", "generation": int64(1)},
+						"metadata": map[string]any{"name": s2, "namespace": "acme-prod-shop", "generation": int64(1)},
 						"spec":     map[string]any{"dnsNames": []any{h2}},
 						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "False", "message": "Issuing"}}},
 					},
 					map[string]any{
 						"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-						"metadata": map[string]any{"name": sDef, "namespace": "acme-prod", "generation": int64(2)},
+						"metadata": map[string]any{"name": sDef, "namespace": "acme-prod-shop", "generation": int64(2)},
 						"spec":     map[string]any{"dnsNames": []any{hDef}},
 						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True", "observedGeneration": int64(1)}}},
 					},
@@ -1271,7 +1051,7 @@ func TestCertificateMultipleCustomHostsChallengeStaleGenAndCancel(t *testing.T) 
 				"apiVersion": "acme.cert-manager.io/v1", "kind": "ChallengeList",
 				"items": []any{map[string]any{
 					"apiVersion": "acme.cert-manager.io/v1", "kind": "Challenge",
-					"metadata": map[string]any{"name": "ch-h2", "namespace": "acme-prod"},
+					"metadata": map[string]any{"name": "ch-h2", "namespace": "acme-prod-shop"},
 					"spec":     map[string]any{"dnsName": h2},
 					"status":   map[string]any{"presented": true, "state": "pending"},
 				}},
@@ -1315,22 +1095,22 @@ func TestCertificateMultipleCustomHostsChallengeStaleGenAndCancel(t *testing.T) 
 func TestAppsDeduplicationSolverAndMultiContainer(t *testing.T) {
 	t.Parallel()
 	namespaces := []corev1.Namespace{
-		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "shop"}}},
 	}
 	configMaps := []corev1.ConfigMap{
-		{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}}},
 	}
 	ingresses := []networkingv1.Ingress{
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "shop-api", Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "api.example.com"}, {Host: ""}}},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Namespace: "acme-prod", Labels: map[string]string{appLabel: "shop"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "shop.example.com"}, {Host: "api.example.com"}, {Host: "www.shop.example.com"}}},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver", Namespace: "acme-prod", Labels: map[string]string{solverLabel: "true"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver", Namespace: "acme-prod-shop", Labels: map[string]string{solverLabel: "true"}},
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "solver.example.com"}}},
 		},
 	}
@@ -1343,4 +1123,341 @@ func TestAppsDeduplicationSolverAndMultiContainer(t *testing.T) {
 	if len(apps) != 1 || !slices.Equal(apps[0].Hosts, want) {
 		t.Fatalf("Apps = %+v, want hosts %v", apps, want)
 	}
+}
+
+func TestRemainingSanitizesControlCharactersAndBoundsLength(t *testing.T) {
+	t.Parallel()
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", Finalizers: []string{"example.test/f\x1b[31m\n1"}},
+		Status: corev1.NamespaceStatus{
+			Conditions: []corev1.NamespaceCondition{
+				{
+					Type:    corev1.NamespaceContentRemaining,
+					Status:  corev1.ConditionTrue,
+					Message: "Some resources are remaining: pods.\x1b[2J\nhas 1\tresource " + strings.Repeat("x", maxConditionMessage+50),
+				},
+			},
+		},
+	}
+	got := remaining(ns)
+	if len(got) == 0 || len(got) > maxConditionMessage {
+		t.Fatalf("len(remaining) = %d, want in (0, %d]: %q", len(got), maxConditionMessage, got)
+	}
+	if strings.ContainsAny(got, "\x1b\n\r\t") {
+		t.Errorf("remaining contains control characters: %q", got)
+	}
+	if !strings.HasPrefix(got, "pods. [2J has 1 resource ") {
+		t.Errorf("remaining = %q, want sanitized prefix", got)
+	}
+}
+
+func TestAppNamespaceAndRemoveRejectEmptyAppRefComponents(t *testing.T) {
+	t.Parallel()
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	b, err := New(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []model.AppRef{
+		{Project: "", Environment: "prod", Name: "shop"},
+		{Project: "acme", Environment: "", Name: "shop"},
+		{Project: "acme", Environment: "prod", Name: ""},
+	} {
+		var told []orchestrator.Progress
+		if err := b.Remove(t.Context(), ref, func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoApp) || len(told) != 0 {
+			t.Errorf("Remove(%+v) = %v, told %+v; want ErrNoApp and nothing told", ref, err, told)
+		}
+		if err := b.Logs(t.Context(), ref, orchestrator.LogOptions{}, io.Discard); !errors.Is(err, orchestrator.ErrNoApp) {
+			t.Errorf("Logs(%+v) = %v, want ErrNoApp", ref, err)
+		}
+		if err := b.Certificate(t.Context(), ref, []string{"shop.example.test"}, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
+			t.Errorf("Certificate(%+v) = %v, want ErrNoApp", ref, err)
+		}
+	}
+	if calls != 0 {
+		t.Errorf("incomplete AppRefs made %d API calls, want 0", calls)
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "acme--shop", Labels: map[string]string{projectLabel: "acme", appLabel: "shop"}}}
+	if matchesAppNamespace(ns, model.AppRef{Project: "acme", Environment: "", Name: "shop"}) {
+		t.Error("matchesAppNamespace matched an empty environment component")
+	}
+}
+
+func TestOrphanedAndTerminatingNamespacesAgreeAcrossAppsEnvironmentsRemoveAndLogs(t *testing.T) {
+	t.Parallel()
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}
+	nsName := namespaceOf(ref)
+	var mu sync.Mutex
+	deleted := false
+	terminating := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		isDeleted, isTerm := deleted, terminating
+		mu.Unlock()
+		writeJSON := func(code int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		nsObj := corev1.Namespace{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: nsName, UID: "uid-1", ResourceVersion: "1",
+				Labels: namespaceLabels(ref),
+			},
+		}
+		if isTerm {
+			now := metav1.Now()
+			nsObj.DeletionTimestamp = &now
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces":
+			items := []corev1.Namespace{}
+			if !isDeleted {
+				items = append(items, nsObj)
+			}
+			writeJSON(200, corev1.NamespaceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NamespaceList"}, Items: items})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/"+nsName:
+			if isDeleted {
+				writeJSON(404, apierrors.NewNotFound(corev1.Resource("namespaces"), nsName).Status())
+				return
+			}
+			writeJSON(200, nsObj)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/"+nsName:
+			mu.Lock()
+			deleted = true
+			mu.Unlock()
+			writeJSON(200, nsObj)
+		case r.Method == http.MethodGet && (strings.HasSuffix(r.URL.Path, "/configmaps") ||
+			strings.HasSuffix(r.URL.Path, "/deployments") ||
+			strings.HasSuffix(r.URL.Path, "/replicasets") ||
+			strings.HasSuffix(r.URL.Path, "/statefulsets") ||
+			strings.HasSuffix(r.URL.Path, "/daemonsets") ||
+			strings.HasSuffix(r.URL.Path, "/cronjobs") ||
+			strings.HasSuffix(r.URL.Path, "/jobs") ||
+			strings.HasSuffix(r.URL.Path, "/replicationcontrollers") ||
+			strings.HasSuffix(r.URL.Path, "/ingresses") ||
+			strings.HasSuffix(r.URL.Path, "/pods")):
+			writeJSON(200, map[string]any{"apiVersion": "v1", "kind": "List", "items": []any{}})
+		default:
+			writeJSON(404, apierrors.NewNotFound(corev1.Resource("objects"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, err := New(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps, err := b.Apps(t.Context())
+	if err != nil || len(apps) != 1 || apps[0].Ref() != ref {
+		t.Fatalf("Apps on orphaned namespace = %+v, %v; want [%s]", apps, err, ref)
+	}
+	envs, err := b.Environments(t.Context())
+	if err != nil || !slices.Equal(envs, []model.EnvironmentRef{{Project: "acme", Name: "prod"}}) {
+		t.Fatalf("Environments on orphaned namespace = %+v, %v", envs, err)
+	}
+	mu.Lock()
+	terminating = true
+	mu.Unlock()
+	if err := b.Logs(t.Context(), ref, orchestrator.LogOptions{}, io.Discard); !errors.Is(err, orchestrator.ErrNoReplicas) {
+		t.Fatalf("Logs on terminating namespace without record = %v, want ErrNoReplicas (not ErrNoApp)", err)
+	}
+	mu.Lock()
+	terminating = false
+	mu.Unlock()
+	if err := b.Remove(t.Context(), ref, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Remove on orphaned namespace = %v", err)
+	}
+	if !deleted {
+		t.Fatal("Remove did not delete the orphaned namespace")
+	}
+}
+
+func TestAnothersPartitions(t *testing.T) {
+	t.Parallel()
+	app := model.App{Project: "shop-eu", Environment: "prod", Name: "web"}
+	nsObj := func(labels map[string]string, terminating bool) *unstructured.Unstructured {
+		o := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1", "kind": "Namespace",
+			"metadata": map[string]any{"name": namespace(app)},
+		}}
+		if labels != nil {
+			o.SetLabels(labels)
+		}
+		if terminating {
+			now := metav1.Now()
+			o.SetDeletionTimestamp(&now)
+		}
+		return o
+	}
+	for name, tc := range map[string]struct {
+		live *unstructured.Unstructured
+		want string
+	}{
+		"own active":              {nsObj(namespaceLabels(app.Ref()), false), ""},
+		"own terminating":         {nsObj(namespaceLabels(app.Ref()), true), "the namespace shop-eu-prod-web is being removed; deploy web once it is gone"},
+		"project/env split clash": {nsObj(map[string]string{projectLabel: "shop", environmentLabel: "eu-prod", appLabel: "web"}, false), orchestrator.AppTaken(model.AppRef{Project: "shop", Environment: "eu-prod", Name: "web"}, app.Ref()).Error()},
+		"env/app split clash":     {nsObj(map[string]string{projectLabel: "shop", environmentLabel: "eu", appLabel: "prod-web"}, false), orchestrator.AppTaken(model.AppRef{Project: "shop", Environment: "eu", Name: "prod-web"}, app.Ref()).Error()},
+		"legacy 2-label ns":       {nsObj(map[string]string{projectLabel: "shop-eu", environmentLabel: "prod"}, false), "the cluster has a namespace shop-eu-prod-web that isn't shop-eu/prod/web's; name the project, the environment or the app otherwise"},
+		"mismatched labels":       {nsObj(map[string]string{projectLabel: "other", environmentLabel: "main", appLabel: "api"}, false), "the cluster has a namespace shop-eu-prod-web that isn't shop-eu/prod/web's; name the project, the environment or the app otherwise"},
+		"unlabelled namespace":    {nsObj(nil, false), "the cluster has a namespace shop-eu-prod-web that isn't shop-eu/prod/web's; name the project, the environment or the app otherwise"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := anothers(app, tc.live)
+			if tc.want == "" && err != nil {
+				t.Fatalf("anothers = %v, want nil", err)
+			}
+			if tc.want != "" && (err == nil || err.Error() != tc.want) {
+				t.Fatalf("anothers = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAskingSkipsTerminatingAppNamespaces(t *testing.T) {
+	t.Parallel()
+	now := metav1.Now()
+	liveRef := model.AppRef{Project: "acme", Environment: "prod", Name: "live"}
+	termRef := model.AppRef{Project: "acme", Environment: "prod", Name: "term"}
+	namespaces := []corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: namespaceOf(liveRef), Labels: namespaceLabels(liveRef)}},
+		{ObjectMeta: metav1.ObjectMeta{Name: namespaceOf(termRef), Labels: namespaceLabels(termRef), DeletionTimestamp: &now}},
+	}
+	services := []corev1.Service{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: namespaceOf(liveRef), Labels: map[string]string{appLabel: "live", containerLabel: "web", defaultHostLabel: "true"}},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: namespaceOf(termRef), Labels: map[string]string{appLabel: "term", containerLabel: "web", defaultHostLabel: "true"}},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}},
+		},
+	}
+	_, b := newFakeClusterAPI(t, namespaces, services, nil, nil, nil)
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps, err := a.appNamespaces(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.asking(t.Context(), apps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].app != liveRef {
+		t.Fatalf("asking = %+v, want only %s", got, liveRef)
+	}
+}
+
+func TestRemoveSuppressesConditionStateWhilePodsStopAndHandlesConcurrentDelete409(t *testing.T) {
+	t.Parallel()
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}
+	nsName := namespaceOf(ref)
+	var mu sync.Mutex
+	pollNum := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON := func(code int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/"+nsName:
+			writeJSON(409, apierrors.NewConflict(corev1.Resource("namespaces"), nsName, errors.New("modified")).Status())
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/"+nsName:
+			pollNum++
+			switch pollNum {
+			case 1:
+				writeJSON(200, corev1.Namespace{
+					ObjectMeta: metav1.ObjectMeta{Name: nsName, UID: "u1", ResourceVersion: "1", Labels: namespaceLabels(ref)},
+				})
+			case 2, 3, 4:
+				now := metav1.Now()
+				msg := "Some resources are remaining: pods. has 1 resource instances"
+				if pollNum == 4 {
+					msg = "Some content in the namespace has finalizers remaining: example.test/finalizer"
+				}
+				condType := corev1.NamespaceContentRemaining
+				if pollNum == 4 {
+					condType = corev1.NamespaceFinalizersRemaining
+				}
+				writeJSON(200, corev1.Namespace{
+					ObjectMeta: metav1.ObjectMeta{Name: nsName, UID: "u1", ResourceVersion: "2", Labels: namespaceLabels(ref), DeletionTimestamp: &now},
+					Status: corev1.NamespaceStatus{Conditions: []corev1.NamespaceCondition{{
+						Type: condType, Status: corev1.ConditionTrue, Message: msg,
+					}}},
+				})
+			default:
+				writeJSON(404, apierrors.NewNotFound(corev1.Resource("namespaces"), nsName).Status())
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/"+nsName+"/pods":
+			items := []corev1.Pod{}
+			if pollNum == 3 {
+				now := metav1.Now()
+				items = append(items, corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "web-abc12-xyz", Namespace: nsName, DeletionTimestamp: &now,
+						Labels:          map[string]string{appLabel: "shop", containerLabel: "web", appsv1.DefaultDeploymentUniqueLabelKey: "abc12"},
+						OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-abc12", Controller: ptr.To(true)}},
+					},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning},
+				})
+			}
+			writeJSON(200, corev1.PodList{Items: items})
+		default:
+			writeJSON(404, apierrors.NewNotFound(corev1.Resource("objects"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, err := New(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []orchestrator.Progress
+	if err := b.Remove(t.Context(), ref, func(p orchestrator.Progress) { events = append(events, p) }); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	var stepStates []string
+	for _, e := range events {
+		if e.Item == "" && e.State != "" {
+			stepStates = append(stepStates, e.State)
+		}
+	}
+	if !slices.Equal(stepStates, []string{"example.test/finalizer"}) {
+		t.Errorf("step states = %q, want only [example.test/finalizer] (suppressed while pods were stopping)", stepStates)
+	}
+}
+
+func FuzzCleanConditionMessage(f *testing.F) {
+	for _, seed := range []string{
+		"",
+		"plain message",
+		"line1\n\t\x1b[31mred\x00end",
+		string([]byte{0xff, 0xfe, 'a', '\n', 'b'}),
+		strings.Repeat("é", 200),
+		strings.Repeat("a", 500),
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		got := cleanConditionMessage(raw)
+		if len(got) > maxConditionMessage {
+			t.Fatalf("len(cleanConditionMessage) = %d > %d", len(got), maxConditionMessage)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("cleanConditionMessage produced invalid UTF-8: %q", got)
+		}
+		if strings.ContainsFunc(got, unicode.IsControl) {
+			t.Fatalf("cleanConditionMessage kept control character: %q", got)
+		}
+	})
 }

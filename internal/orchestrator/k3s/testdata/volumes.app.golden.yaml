@@ -7,7 +7,7 @@ metadata:
   labels:
     moostack.dev/app: drupal
   name: drupal.secrets
-  namespace: acme-prod
+  namespace: acme-prod-drupal
 type: Opaque
 ---
 apiVersion: v1
@@ -16,8 +16,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: db
-  name: drupal-db-data
-  namespace: acme-prod
+  name: db-data
+  namespace: acme-prod-drupal
 spec:
   accessModes:
     - ReadWriteOnce
@@ -31,8 +31,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: db
-  name: drupal-db
-  namespace: acme-prod
+  name: db
+  namespace: acme-prod-drupal
 spec:
   replicas: 1
   selector:
@@ -73,7 +73,7 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: drupal-db-data
+            claimName: db-data
 ---
 apiVersion: v1
 kind: Service
@@ -81,8 +81,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: db
-  name: drupal-db
-  namespace: acme-prod
+  name: db
+  namespace: acme-prod-drupal
 spec:
   ports:
     - port: 3306
@@ -97,8 +97,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: web
-  name: drupal-web-files
-  namespace: acme-prod
+  name: web-files
+  namespace: acme-prod-drupal
 spec:
   accessModes:
     - ReadWriteOnce
@@ -112,8 +112,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: web
-  name: drupal-web-private
-  namespace: acme-prod
+  name: web-private
+  namespace: acme-prod-drupal
 spec:
   accessModes:
     - ReadWriteOnce
@@ -127,8 +127,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: web
-  name: drupal-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-drupal
 spec:
   replicas: 1
   selector:
@@ -204,10 +204,10 @@ spec:
       volumes:
         - name: files
           persistentVolumeClaim:
-            claimName: drupal-web-files
+            claimName: web-files
         - name: private
           persistentVolumeClaim:
-            claimName: drupal-web-private
+            claimName: web-private
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -215,8 +215,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: web
-  name: drupal-web-drupal
-  namespace: acme-prod
+  name: web-drupal
+  namespace: acme-prod-drupal
 spec:
   concurrencyPolicy: Forbid
   jobTemplate:
@@ -253,10 +253,10 @@ spec:
           volumes:
             - name: files
               persistentVolumeClaim:
-                claimName: drupal-web-files
+                claimName: web-files
             - name: private
               persistentVolumeClaim:
-                claimName: drupal-web-private
+                claimName: web-private
   schedule: '*/5 * * * *'
 ---
 apiVersion: batch/v1
@@ -265,8 +265,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: web
-  name: drupal-web-report
-  namespace: acme-prod
+  name: web-report
+  namespace: acme-prod-drupal
 spec:
   concurrencyPolicy: Forbid
   jobTemplate:
@@ -301,10 +301,10 @@ spec:
           volumes:
             - name: files
               persistentVolumeClaim:
-                claimName: drupal-web-files
+                claimName: web-files
             - name: private
               persistentVolumeClaim:
-                claimName: drupal-web-private
+                claimName: web-private
   schedule: 0 3 * * 1
 ---
 apiVersion: v1
@@ -313,8 +313,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: web
-  name: drupal-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-drupal
 spec:
   ports:
     - port: 80
@@ -331,8 +331,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: web
-  name: drupal-web
-  namespace: acme-prod
+  name: web
+  namespace: acme-prod-drupal
 spec:
   ingressClassName: traefik
   rules:
@@ -341,7 +341,7 @@ spec:
         paths:
           - backend:
               service:
-                name: drupal-web
+                name: web
                 port:
                   number: 80
             path: /
@@ -349,7 +349,7 @@ spec:
   tls:
     - hosts:
         - drupal.example.com
-      secretName: drupal-web.2b1eb7e6bfe1-tls
+      secretName: web.2b1eb7e6bfe1-tls
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -357,8 +357,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: probe
-  name: drupal-probe
-  namespace: acme-prod
+  name: probe
+  namespace: acme-prod-drupal
 spec:
   replicas: 1
   selector:
@@ -399,8 +399,8 @@ metadata:
   labels:
     moostack.dev/app: drupal
     moostack.dev/container: probe
-  name: drupal-probe
-  namespace: acme-prod
+  name: probe
+  namespace: acme-prod-drupal
 spec:
   ports:
     - port: 8080

@@ -79,6 +79,16 @@ func TestHostConflictErrorsUseHostsKeyAndNameTheOwner(t *testing.T) {
 	}
 }
 
+func TestAppTakenNamesBothApps(t *testing.T) {
+	other := model.AppRef{Project: "acme-eu", Environment: "prod", Name: "web"}
+	app := model.AppRef{Project: "acme", Environment: "eu-prod", Name: "web"}
+	got := orchestrator.AppTaken(other, app).Error()
+	want := "the cluster has acme-eu/prod/web, named as acme/eu-prod/web is; name the project, the environment or the app otherwise"
+	if got != want {
+		t.Errorf("AppTaken = %q, want %q", got, want)
+	}
+}
+
 func FuzzADeployAndADomainTakeTheSameDefaultHosts(f *testing.F) {
 	f.Add("shop", "web", "c1.example.com")
 	f.Add("shop.c1", "web", "example.com")

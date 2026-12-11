@@ -137,12 +137,11 @@ func TestNodeStateOfMapsAllReadinessAndCordonedCombinations(t *testing.T) {
 
 func TestAppendVolume(t *testing.T) {
 	var vols []string
-	appendVolume(&vols, "", "shop-")
-	appendVolume(&vols, "shop-", "shop-")
-	appendVolume(&vols, "shop-db-data", "shop-")
-	appendVolume(&vols, "shop-db-data", "shop-")
-	appendVolume(&vols, "shop-shop-data", "shop-")
-	appendVolume(&vols, "shared-cache", "shop-")
+	appendVolume(&vols, "")
+	appendVolume(&vols, "db-data")
+	appendVolume(&vols, "db-data")
+	appendVolume(&vols, "shop-data")
+	appendVolume(&vols, "shared-cache")
 	want := []string{"db-data", "shop-data", "shared-cache"}
 	if !slices.Equal(vols, want) {
 		t.Errorf("appendVolume = %q, want %q", vols, want)

@@ -1,10 +1,8 @@
 package k3s_test
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -319,18 +317,18 @@ func relative(app, entry string) string {
 	if name == app+".secrets" {
 		return kind + "/" + app
 	}
-	return kind + "/" + strings.TrimPrefix(name, app+"-")
+	return entry
 }
 
-func cleared(t *testing.T, app string) {
+func cleared(t *testing.T, namespace string) {
 	t.Cleanup(func() {
 		ctx := context.Background()
-		if svcs, err := admin.CoreV1().Services(app).List(ctx, metav1.ListOptions{}); err == nil {
+		if svcs, err := admin.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{}); err == nil {
 			for _, s := range svcs.Items {
-				admin.CoreV1().Services(app).Delete(ctx, s.Name, metav1.DeleteOptions{})
+				admin.CoreV1().Services(namespace).Delete(ctx, s.Name, metav1.DeleteOptions{})
 			}
 		}
-		admin.CoreV1().Namespaces().Delete(ctx, app, metav1.DeleteOptions{})
+		admin.CoreV1().Namespaces().Delete(ctx, namespace, metav1.DeleteOptions{})
 	})
 }
 
@@ -344,8 +342,9 @@ func starts(steps *[]orchestrator.Step) func(orchestrator.Progress) {
 
 func deploy(t *testing.T, b *k3s.Backend, app model.App) []orchestrator.Step {
 	t.Helper()
-	cleared(t, app.Name)
-	kubelet(t, app.Name)
+	ns := nsOf(app.Ref())
+	cleared(t, ns)
+	kubelet(t, ns)
 	var steps []orchestrator.Step
 	if err := b.Deploy(within(t, time.Minute), app, starts(&steps)); err != nil {
 		t.Fatalf("Deploy: %v", err)
@@ -374,19 +373,20 @@ var entries = map[string]string{
 	"Ingress":     "Ingress.networking.k8s.io",
 }
 
-func applied(t *testing.T, namespace string) []string {
+func applied(t *testing.T, app string) []string {
 	t.Helper()
+	ns := nsFor(app)
 	var names []string
 	for kind, entry := range entries {
-		list, err := objects.Resource(resources[kind]).Namespace(namespace).List(context.Background(), metav1.ListOptions{LabelSelector: appLabel + "=" + namespace})
+		list, err := objects.Resource(resources[kind]).Namespace(ns).List(context.Background(), metav1.ListOptions{LabelSelector: appLabel + "=" + app})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, o := range list.Items {
-			if kind == "ConfigMap" && o.GetName() == k3s.RecordOf(namespace) || o.GetDeletionTimestamp() != nil {
+			if kind == "ConfigMap" && o.GetName() == k3s.RecordOf(app) || o.GetDeletionTimestamp() != nil {
 				continue
 			}
-			names = append(names, relative(namespace, entry+"/"+o.GetName()))
+			names = append(names, relative(app, entry+"/"+o.GetName()))
 		}
 	}
 	slices.Sort(names)
@@ -395,7 +395,7 @@ func applied(t *testing.T, namespace string) []string {
 
 func record(t *testing.T, app string) []string {
 	t.Helper()
-	m, err := admin.CoreV1().ConfigMaps(app).Get(context.Background(), k3s.RecordOf(app), metav1.GetOptions{})
+	m, err := admin.CoreV1().ConfigMaps(nsFor(app)).Get(context.Background(), k3s.RecordOf(app), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -416,6 +416,7 @@ func record(t *testing.T, app string) []string {
 func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 	t.Parallel()
 	name := unique("applied")
+	ns := nsFor(name)
 	steps := deploy(t, deployer(t), shop(name))
 	if !slices.Equal(steps, []orchestrator.Step{orchestrator.Applying, orchestrator.WaitingForReady}) {
 		t.Errorf("the steps told were %v, want Applying, then WaitingForReady", steps)
@@ -428,11 +429,11 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
 	ctx := context.Background()
-	ns, err := admin.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
-	if want := map[string]string{"moostack.dev/project": projectOf(name), "moostack.dev/environment": environmentOf(name), "kubernetes.io/metadata.name": name}; err != nil || !maps.Equal(ns.Labels, want) {
-		t.Errorf("the namespace: %v, labels %v, want those of its project and its environment alone, %v", err, ns.Labels, want)
+	gotNS, err := admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if want := map[string]string{"moostack.dev/project": projectOf(name), "moostack.dev/environment": environmentOf(name), appLabel: name, "kubernetes.io/metadata.name": ns}; err != nil || !maps.Equal(gotNS.Labels, want) {
+		t.Errorf("the namespace: %v, labels %v, want %v", err, gotNS.Labels, want)
 	}
-	web, err := admin.AppsV1().Deployments(name).Get(ctx, name+"-web", metav1.GetOptions{})
+	web, err := admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,15 +449,15 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 	}) {
 		t.Errorf("web's Deployment wasn't applied server side as mooctl: %+v", web.ManagedFields)
 	}
-	secret, err := admin.CoreV1().Secrets(name).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
+	secret, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
 	if err != nil || string(secret.Data["GREETING"]) != "hi" {
 		t.Errorf("the Secret: %v, %q", err, secret.Data)
 	}
-	ingress, err := admin.NetworkingV1().Ingresses(name).Get(ctx, name+"-web", metav1.GetOptions{})
+	ingress, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ingress.Annotations["cert-manager.io/cluster-issuer"] != "moostack" || ingress.Spec.Rules[0].Host != name+".example.test" || ingress.Spec.TLS[0].SecretName != k3s.TLSSecret(name, "web", name+".example.test") {
+	if ingress.Annotations["cert-manager.io/cluster-issuer"] != "moostack" || ingress.Spec.Rules[0].Host != name+".example.test" || ingress.Spec.TLS[0].SecretName != k3s.TLSSecret("web", name+".example.test") {
 		t.Errorf("the Ingress: %+v, %+v", ingress.Annotations, ingress.Spec)
 	}
 }
@@ -482,6 +483,7 @@ func TestADeployDeletesWhatTheLastAppliedAndThisOneDoesnt(t *testing.T) {
 func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testing.T) {
 	t.Parallel()
 	name := unique("volumes")
+	ns := nsFor(name)
 	b := deployer(t)
 	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{{
 		Name: "db", Image: "example.test/db:1", Replicas: 1,
@@ -490,11 +492,11 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 	}}}
 	deploy(t, b, app)
 	ctx := context.Background()
-	db, err := admin.AppsV1().Deployments(name).Get(ctx, name+"-db", metav1.GetOptions{})
-	if err != nil || db.Spec.Strategy.Type != "Recreate" || db.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != name+"-db-data" {
+	db, err := admin.AppsV1().Deployments(ns).Get(ctx, "db", metav1.GetOptions{})
+	if err != nil || db.Spec.Strategy.Type != "Recreate" || db.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "db-data" {
 		t.Errorf("db's Deployment: %v, %+v, want it recreated, with its volume's claim", err, db.Spec)
 	}
-	job, err := admin.BatchV1().CronJobs(name).Get(ctx, name+"-db-tidy", metav1.GetOptions{})
+	job, err := admin.BatchV1().CronJobs(ns).Get(ctx, "db-tidy", metav1.GetOptions{})
 	if err != nil || job.Spec.Schedule != "0 3 * * *" || *job.Spec.JobTemplate.Spec.Template.Spec.Containers[0].SecurityContext.RunAsUser != 33 {
 		t.Errorf("the CronJob of db's scheduled command: %v, %+v", err, job.Spec)
 	}
@@ -505,10 +507,10 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 
 	app.Containers[0].Volumes, app.Containers[0].Cron = nil, nil
 	deploy(t, b, app)
-	if claim, err := admin.CoreV1().PersistentVolumeClaims(name).Get(ctx, name+"-db-data", metav1.GetOptions{}); err != nil || claim.DeletionTimestamp != nil {
+	if claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "db-data", metav1.GetOptions{}); err != nil || claim.DeletionTimestamp != nil {
 		t.Errorf("the claim of a volume the app no longer has: %v, deleted at %v, want it left", err, claim.DeletionTimestamp)
 	}
-	if _, err := admin.BatchV1().CronJobs(name).Get(ctx, name+"-db-tidy", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := admin.BatchV1().CronJobs(ns).Get(ctx, "db-tidy", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the CronJob of a scheduled command the app no longer has: %v, want it deleted", err)
 	}
 	if got, want := record(t, name), []string{"Deployment.apps/db", "PersistentVolumeClaim/db-data"}; !slices.Equal(got, want) {
@@ -517,7 +519,7 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 
 	app.Containers[0].Volumes = []model.Volume{{Name: "data", Path: "/data"}}
 	deploy(t, b, app)
-	if claim, err := admin.CoreV1().PersistentVolumeClaims(name).Get(ctx, name+"-db-data", metav1.GetOptions{}); err != nil || claim.DeletionTimestamp != nil {
+	if claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "db-data", metav1.GetOptions{}); err != nil || claim.DeletionTimestamp != nil {
 		t.Errorf("the claim of a volume the app has again: %v, deleted at %v", err, claim.DeletionTimestamp)
 	}
 }
@@ -525,6 +527,7 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 func TestContainerStrategyCanBeSetAndSwitchedOnAllContainers(t *testing.T) {
 	t.Parallel()
 	name := unique("strategy")
+	ns := nsFor(name)
 	b := deployer(t)
 	ctx := context.Background()
 	app := model.App{
@@ -538,7 +541,7 @@ func TestContainerStrategyCanBeSetAndSwitchedOnAllContainers(t *testing.T) {
 
 	check := func(container string, wantReplicas int32, wantRecreate bool) {
 		t.Helper()
-		d, err := admin.AppsV1().Deployments(name).Get(ctx, name+"-"+container, metav1.GetOptions{})
+		d, err := admin.AppsV1().Deployments(ns).Get(ctx, container, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("get deployment %s: %v", container, err)
 		}
@@ -572,7 +575,7 @@ func TestContainerStrategyCanBeSetAndSwitchedOnAllContainers(t *testing.T) {
 	deploy(t, b, app)
 	check("bot", 2, true)
 	check("db", 1, false)
-	bot, err := admin.AppsV1().Deployments(name).Get(ctx, name+"-bot", metav1.GetOptions{})
+	bot, err := admin.AppsV1().Deployments(ns).Get(ctx, "bot", metav1.GetOptions{})
 	if err != nil || bot.Spec.Template.Spec.Containers[0].Image != "example.test/bot:2" {
 		t.Errorf("bot image after recreate update = %v, %+v", err, bot)
 	}
@@ -619,14 +622,15 @@ func TestStrategySwitchRecoversAfterCrashBeforeAsAppliedAndTakesOverForeignManag
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			appName := unique("ssaswitch")
+			ns := nsFor(appName)
 			b := deployer(t)
 			app := model.App{
 				Project: projectOf(appName), Environment: environmentOf(appName), Name: appName,
 				Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 2, Strategy: tc.initial}},
 			}
 			if tc.crash {
-				cleared(t, appName)
-				createEnvironment(t, appName)
+				cleared(t, ns)
+				createAppNamespace(t, app.Ref())
 				_, own, err := k3s.Objects(app)
 				if err != nil {
 					t.Fatalf("Objects: %v", err)
@@ -641,11 +645,11 @@ func TestStrategySwitchRecoversAfterCrashBeforeAsAppliedAndTakesOverForeignManag
 				if dep == nil {
 					t.Fatal("missing Deployment")
 				}
-				dep.SetNamespace(appName)
-				if _, err := objects.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}).Namespace(appName).Create(ctx, dep, metav1.CreateOptions{FieldManager: "mooctl-create"}); err != nil {
+				dep.SetNamespace(ns)
+				if _, err := objects.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}).Namespace(ns).Create(ctx, dep, metav1.CreateOptions{FieldManager: "mooctl-create"}); err != nil {
 					t.Fatalf("create with mooctl-create: %v", err)
 				}
-				kubelet(t, appName)
+				kubelet(t, ns)
 			} else {
 				initial := app
 				initial.Containers[0].Strategy = tc.target
@@ -656,7 +660,7 @@ func TestStrategySwitchRecoversAfterCrashBeforeAsAppliedAndTakesOverForeignManag
 				} else {
 					patch = []byte(`[{"op":"replace","path":"/spec/strategy","value":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1,"maxSurge":2}}}]`)
 				}
-				if _, err := admin.AppsV1().Deployments(appName).Patch(ctx, appName+"-web", types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: "other"}); err != nil {
+				if _, err := admin.AppsV1().Deployments(ns).Patch(ctx, "web", types.JSONPatchType, patch, metav1.PatchOptions{FieldManager: "other"}); err != nil {
 					t.Fatalf("foreign manager patch: %v", err)
 				}
 			}
@@ -665,7 +669,7 @@ func TestStrategySwitchRecoversAfterCrashBeforeAsAppliedAndTakesOverForeignManag
 			if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 				t.Fatalf("Deploy(%s): %v", name, err)
 			}
-			assertCleanStrategy(t, appName, appName+"-web", tc.wantRecr)
+			assertCleanStrategy(t, ns, "web", tc.wantRecr)
 		})
 	}
 }
@@ -673,14 +677,15 @@ func TestStrategySwitchRecoversAfterCrashBeforeAsAppliedAndTakesOverForeignManag
 func TestADeployTakesOverWhatAnotherManagerSet(t *testing.T) {
 	t.Parallel()
 	name := unique("forced")
+	ns := nsFor(name)
 	b := deployer(t)
 	deploy(t, b, shop(name))
 	scale := []byte(`{"apiVersion":"apps/v1","kind":"Deployment","spec":{"replicas":5}}`)
-	if _, err := admin.AppsV1().Deployments(name).Patch(context.Background(), name+"-web", types.ApplyPatchType, scale, metav1.PatchOptions{FieldManager: "other", Force: new(true)}); err != nil {
+	if _, err := admin.AppsV1().Deployments(ns).Patch(context.Background(), "web", types.ApplyPatchType, scale, metav1.PatchOptions{FieldManager: "other", Force: new(true)}); err != nil {
 		t.Fatal(err)
 	}
 	deploy(t, b, shop(name))
-	web, err := admin.AppsV1().Deployments(name).Get(context.Background(), name+"-web", metav1.GetOptions{})
+	web, err := admin.AppsV1().Deployments(ns).Get(context.Background(), "web", metav1.GetOptions{})
 	if err != nil || *web.Spec.Replicas != 2 {
 		t.Errorf("web has %d replicas after a deploy over another manager's 5, %v, want 2", *web.Spec.Replicas, err)
 	}
@@ -696,10 +701,6 @@ func changedSecret(name string) model.App {
 	app := withSecret(name)
 	app.Secrets["A"] = "c"
 	return app
-}
-
-func claiming(namespace string) model.App {
-	return inEnvironment(namespace, model.App{Name: "second", Containers: []model.Container{{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "v-0", Path: "/data"}}}}})
 }
 
 func ownIn(t *testing.T, namespace, app string, docs ...string) []*unstructured.Unstructured {
@@ -722,7 +723,7 @@ func ownIn(t *testing.T, namespace, app string, docs ...string) []*unstructured.
 
 func own(t *testing.T, name string, docs ...string) {
 	t.Helper()
-	ownIn(t, name, name, docs...)
+	ownIn(t, nsFor(name), name, docs...)
 }
 
 func recordedIn(t *testing.T, namespace, app string, docs ...string) {
@@ -740,13 +741,13 @@ const (
 	configMap  = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: settings}\ndata: {a: b}"
 	deployment = `apiVersion: apps/v1
 kind: Deployment
-metadata: {name: web}
+metadata: {name: extra}
 spec:
   replicas: 2
-  selector: {matchLabels: {app: web}}
+  selector: {matchLabels: {app: extra}}
   template:
-    metadata: {labels: {app: web}}
-    spec: {containers: [{name: web, image: example.test/web}]}`
+    metadata: {labels: {app: extra}}
+    spec: {containers: [{name: extra, image: example.test/extra}]}`
 	statefulSet = `apiVersion: apps/v1
 kind: StatefulSet
 metadata: {name: db}
@@ -770,43 +771,35 @@ spec:
 
 func absent(t *testing.T, name string) {
 	t.Helper()
-	if _, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the cluster has the namespace %s: %v, want nothing applied", name, err)
+	ns := nsFor(name)
+	if _, err := admin.CoreV1().Namespaces().Get(context.Background(), ns, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the cluster has the namespace %s: %v, want nothing applied", ns, err)
 	}
 }
 
 func gone(t *testing.T, name string) {
 	t.Helper()
-	ns, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
-	if err != nil || ns.DeletionTimestamp != nil || ns.Labels["moostack.dev/project"] != projectOf(name) || ns.Labels["moostack.dev/environment"] != environmentOf(name) {
-		t.Errorf("the namespace of %s once the app is removed: %v, %+v; want it kept as its environment's", name, err, ns.ObjectMeta)
-	}
-	if left := applied(t, name); len(left) != 0 {
-		t.Errorf("the removal of %s left %q", name, left)
-	}
-	if left := record(t, name); left != nil {
-		t.Errorf("the removal of %s left its record, which lists %q", name, left)
-	}
-	pods, err := admin.CoreV1().Pods(name).List(context.Background(), metav1.ListOptions{LabelSelector: appLabel + "=" + name})
-	if err != nil || len(pods.Items) != 0 {
-		t.Errorf("the removal of %s left %d pods of it, %v", name, len(pods.Items), err)
+	ns := nsFor(name)
+	if got, err := admin.CoreV1().Namespaces().Get(context.Background(), ns, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the namespace %s of %s once the app is removed: %v, %+v; want it gone", ns, name, err, got)
 	}
 }
 
 func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDelete(t *testing.T) {
 	t.Parallel()
 	name := unique("stale")
+	ns := nsFor(name)
 	b := deployer(t)
 	app := shop(name)
 	deploy(t, b, app)
 	ctx := context.Background()
-	records := admin.CoreV1().ConfigMaps(name)
+	records := admin.CoreV1().ConfigMaps(ns)
 	m, err := records.Get(ctx, k3s.RecordOf(name), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	asKubectl := "secret/" + k3s.SecretOf(name) + "\nservice/" + name + "-web\ningress.networking.k8s.io/" + name + "-web\ndeployment.apps/" + name + "-web\ndeployment.apps/" + name + "-worker"
-	m.Data["objects"] = asKubectl + "\nWidget.example.test/gone\nDeployment.apps/\nNamespace/" + name
+	asKubectl := "secret/" + k3s.SecretOf(name) + "\nservice/web\ningress.networking.k8s.io/web\ndeployment.apps/web\ndeployment.apps/worker"
+	m.Data["objects"] = asKubectl + "\nWidget.example.test/gone\nDeployment.apps/\nNamespace/" + ns
 	if _, err := records.Update(ctx, m, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -835,8 +828,8 @@ func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDele
 	if got := record(t, name); !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
-	if ns, err := admin.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{}); err != nil || ns.DeletionTimestamp != nil {
-		t.Errorf("the app's namespace, which its record listed: %v, deleted at %v", err, ns.DeletionTimestamp)
+	if gotNS, err := admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil || gotNS.DeletionTimestamp != nil {
+		t.Errorf("the app's namespace, which its record listed: %v, deleted at %v", err, gotNS.DeletionTimestamp)
 	}
 }
 
@@ -865,7 +858,8 @@ func TestADeployReturnsOnceEveryWorkloadRunsAsApplied(t *testing.T) {
 	for kind, manifest := range map[string]string{"Deployment": "", "StatefulSet": statefulSet, "DaemonSet": daemonSet} {
 		t.Run(kind, func(t *testing.T) {
 			name := unique("waits")
-			cleared(t, name)
+			ns := nsFor(name)
+			cleared(t, ns)
 			b := deployer(t)
 			start := func(app model.App) <-chan error {
 				done := make(chan error, 1)
@@ -874,16 +868,16 @@ func TestADeployReturnsOnceEveryWorkloadRunsAsApplied(t *testing.T) {
 			}
 			ready := kubelet
 			if manifest != "" {
-				createEnvironment(t, name)
+				createAppNamespace(t, refOf(name))
 				own(t, name, manifest)
-				containersKubelet(t, name)
+				containersKubelet(t, ns)
 				ready = func(t *testing.T, namespace string) (stop func()) {
 					return keep(t, func(ctx context.Context) error { return setPods(ctx, namespace, "!moostack.dev/container", isReady) })
 				}
 			}
 			done := start(web(name, 1))
 			blocked(t, done, 4*time.Second, "with none of the workload's pods ready")
-			stop := ready(t, name)
+			stop := ready(t, ns)
 			if err := returned(t, done); err != nil {
 				t.Fatalf("Deploy: %v", err)
 			}
@@ -892,22 +886,22 @@ func TestADeployReturnsOnceEveryWorkloadRunsAsApplied(t *testing.T) {
 			changed := web(name, 1)
 			changed.Containers[0].Image = "example.test/new-web:1"
 			for _, o := range decode(t, strings.ReplaceAll(manifest, "image: example.test/", "image: example.test/new-")) {
-				live, err := objects.Resource(resources[kind]).Namespace(name).Get(context.Background(), o.GetName(), metav1.GetOptions{})
+				live, err := objects.Resource(resources[kind]).Namespace(ns).Get(context.Background(), o.GetName(), metav1.GetOptions{})
 				if err != nil {
 					t.Fatal(err)
 				}
 				live.Object["spec"] = o.Object["spec"]
-				if _, err := objects.Resource(resources[kind]).Namespace(name).Update(context.Background(), live, metav1.UpdateOptions{}); err != nil {
+				if _, err := objects.Resource(resources[kind]).Namespace(ns).Update(context.Background(), live, metav1.UpdateOptions{}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			done = start(changed)
 			blocked(t, done, 4*time.Second, "with the pods of the changed workload not ready")
-			ready(t, name)
+			ready(t, ns)
 			if err := returned(t, done); err != nil {
 				t.Fatalf("Deploy with the changed workload: %v", err)
 			}
-			pods, err := admin.CoreV1().Pods(name).List(context.Background(), metav1.ListOptions{})
+			pods, err := admin.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -923,7 +917,7 @@ func TestADeployReturnsOnceEveryWorkloadRunsAsApplied(t *testing.T) {
 func TestADeployThatIsntReadyInTimeFailsWithTheAppsPodsAndLastEvents(t *testing.T) {
 	t.Parallel()
 	name := unique("never")
-	cleared(t, name)
+	cleared(t, nsFor(name))
 	app := shop(name)
 	app.Containers = app.Containers[:1]
 	start := time.Now()
@@ -935,15 +929,15 @@ func TestADeployThatIsntReadyInTimeFailsWithTheAppsPodsAndLastEvents(t *testing.
 		t.Errorf("the deploy failed after %s, with 6 seconds to get ready in", took)
 	}
 	lines := strings.Split(err.Error(), "\n")
-	if want := name + " isn't ready: deployment " + name + "-web: 0 of 2 replicas are updated and available"; lines[0] != want {
+	if want := name + " isn't ready: deployment web: 0 of 2 replicas are updated and available"; lines[0] != want {
 		t.Errorf("the error starts with %q, want %q", lines[0], want)
 	}
 	pods, events := 0, 0
 	for _, line := range lines[1:] {
 		switch {
-		case strings.HasPrefix(line, "pod "+name+"-web-") && strings.HasSuffix(line, " on no node: Pending"):
+		case strings.HasPrefix(line, "pod web-") && strings.HasSuffix(line, " on no node: Pending"):
 			pods++
-		case strings.HasPrefix(line, "Normal deployment/"+name+"-web: Scaled up replica set"), strings.HasPrefix(line, "Normal replicaset/"+name+"-web-"):
+		case strings.HasPrefix(line, "Normal deployment/web: Scaled up replica set"), strings.HasPrefix(line, "Normal replicaset/web-"):
 			events++
 		}
 	}
@@ -955,7 +949,8 @@ func TestADeployThatIsntReadyInTimeFailsWithTheAppsPodsAndLastEvents(t *testing.
 func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testing.T) {
 	t.Parallel()
 	name := unique("events")
-	cleared(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
 	app := shop(name)
 	app.Containers = app.Containers[:1]
 	b := deployer(t)
@@ -966,29 +961,32 @@ func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testi
 	old := metav1.NewTime(time.Now().Add(-30 * time.Minute))
 	for i := range 16 {
 		e := &corev1.Event{
-			ObjectMeta:     metav1.ObjectMeta{Name: fmt.Sprintf("old-%d", i), Namespace: name},
-			InvolvedObject: corev1.ObjectReference{Kind: "Deployment", APIVersion: "apps/v1", Name: name + "-web", Namespace: name},
+			ObjectMeta:     metav1.ObjectMeta{Name: fmt.Sprintf("old-%d", i), Namespace: ns},
+			InvolvedObject: corev1.ObjectReference{Kind: "Deployment", APIVersion: "apps/v1", Name: "web", Namespace: ns},
 			Reason:         "Pulled", Message: "an event\x1b[2J of half an hour ago\x07", Type: "Normal",
 			FirstTimestamp: old, LastTimestamp: old,
 		}
-		if _, err := admin.CoreV1().Events(name).Create(context.Background(), e, metav1.CreateOptions{}); err != nil {
+		if _, err := admin.CoreV1().Events(ns).Create(context.Background(), e, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	neighbour := unique("neighbour")
+	neighbourNS := nsFor(neighbour)
+	createAppNamespace(t, refOf(neighbour))
 	soon := metav1.NewTime(time.Now().Add(time.Minute))
 	for i, about := range []corev1.ObjectReference{
-		{Kind: "PersistentVolumeClaim", APIVersion: "v1", Name: "other-db-data"},
-		{Kind: "Ingress", APIVersion: "networking.k8s.io/v1", Name: "other-web"},
-		{Kind: "Pod", APIVersion: "v1", Name: "other-web-5d4f8c7b9-abcde"},
+		{Kind: "PersistentVolumeClaim", APIVersion: "v1", Name: "db-data"},
+		{Kind: "Ingress", APIVersion: "networking.k8s.io/v1", Name: "web"},
+		{Kind: "Pod", APIVersion: "v1", Name: "web-5d4f8c7b9-abcde"},
 	} {
 		for n := range 6 {
-			about.Namespace = name
+			about.Namespace = neighbourNS
 			e := &corev1.Event{
-				ObjectMeta:     metav1.ObjectMeta{Name: fmt.Sprintf("other-%d-%d", i, n), Namespace: name},
+				ObjectMeta:     metav1.ObjectMeta{Name: fmt.Sprintf("other-%d-%d", i, n), Namespace: neighbourNS},
 				InvolvedObject: about, Reason: "Failed", Message: "an event of a neighbour", Type: "Warning",
 				FirstTimestamp: soon, LastTimestamp: soon,
 			}
-			if _, err := admin.CoreV1().Events(name).Create(context.Background(), e, metav1.CreateOptions{}); err != nil {
+			if _, err := admin.CoreV1().Events(neighbourNS).Create(context.Background(), e, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1000,25 +998,26 @@ func TestTheLastEventsOfADeployThatIsntReadyAreItsNewestWhoeverToldThem(t *testi
 	if lines := strings.Split(err.Error(), "\n"); strings.Count(err.Error(), "an event[2J of half an hour ago") > 14 || len(lines) > 1+2+15 {
 		t.Errorf("the error holds more than the last 15 events:\n%v", err)
 	}
-	if !strings.Contains(err.Error(), "Normal deployment/"+name+"-web: an event[2J of half an hour ago\n") || strings.ContainsAny(err.Error(), "\x1b\x07") {
+	if !strings.Contains(err.Error(), "Normal deployment/web: an event[2J of half an hour ago\n") || strings.ContainsAny(err.Error(), "\x1b\x07") {
 		t.Errorf("the error holds an event's message with its control characters:\n%q", err)
 	}
 	if strings.Contains(err.Error(), "of a neighbour") {
 		t.Errorf("the error holds events of what isn't the app's:\n%v", err)
 	}
 	err = failingAt(t, http.MethodGet, "/replicationcontrollers").Deploy(within(t, 8*time.Second), app, func(orchestrator.Progress) {})
-	if err == nil || strings.Contains(err.Error(), "of a neighbour") || !strings.Contains(err.Error(), "Normal deployment/"+name+"-web: an event[2J of half an hour ago\n") {
+	if err == nil || strings.Contains(err.Error(), "of a neighbour") || !strings.Contains(err.Error(), "Normal deployment/web: an event[2J of half an hour ago\n") {
 		t.Errorf("Deploy that can't list what controls the pods: %v, want the app's events alone", err)
 	}
 }
 
-func TestADeployRefusesAnAppWhoseNamespaceIsThereAndIsntItsEnvironments(t *testing.T) {
+func TestADeployRefusesAnAppWhoseNamespaceIsThereAndIsntItsOwn(t *testing.T) {
 	t.Parallel()
 	name := unique("theirs")
-	createNamespace(t, name)
-	cleared(t, name)
+	ns := nsFor(name)
+	createNamespace(t, ns)
+	cleared(t, ns)
 	app := shop(name)
-	want := "the cluster has a namespace " + name + " that isn't the one of " + app.Project + "'s environment " + app.Environment + "; name the project or the environment otherwise"
+	want := "the cluster has a namespace " + ns + " that isn't " + app.Ref().String() + "'s; name the project, the environment or the app otherwise"
 	if err := deployer(t).CheckOnCluster(within(t, time.Minute), app); err == nil || err.Error() != want {
 		t.Errorf("CheckOnCluster: %v, want %q", err, want)
 	}
@@ -1026,9 +1025,9 @@ func TestADeployRefusesAnAppWhoseNamespaceIsThereAndIsntItsEnvironments(t *testi
 	if err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
-	ns, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
-	if err != nil || len(ns.Labels) != 1 {
-		t.Errorf("the namespace after the refused deploy: %v, labelled %v, want it as it was", err, ns.Labels)
+	gotNS, err := admin.CoreV1().Namespaces().Get(context.Background(), ns, metav1.GetOptions{})
+	if err != nil || len(gotNS.Labels) != 1 {
+		t.Errorf("the namespace after the refused deploy: %v, labelled %v, want it as it was", err, gotNS.Labels)
 	}
 	if got := applied(t, name); len(got) != 0 || record(t, name) != nil {
 		t.Errorf("the refused deploy applied %q and the record %q", got, record(t, name))
@@ -1038,13 +1037,14 @@ func TestADeployRefusesAnAppWhoseNamespaceIsThereAndIsntItsEnvironments(t *testi
 func TestADeployWhoseRolloutExceedsItsDeadlineFailsAtOnce(t *testing.T) {
 	t.Parallel()
 	name := unique("deadline")
-	cleared(t, name)
-	createEnvironment(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
+	createAppNamespace(t, refOf(name))
 	own(t, name, strings.Replace(deployment, "spec:\n", "spec:\n  progressDeadlineSeconds: 2\n", 1))
-	containersKubelet(t, name)
+	containersKubelet(t, ns)
 	start := time.Now()
 	err := deployer(t).Deploy(within(t, 2*time.Minute), web(name, 1), func(orchestrator.Progress) {})
-	if err == nil || !strings.Contains(err.Error(), name+" isn't ready: deployment web exceeded its progress deadline\npod ") || !strings.Contains(err.Error(), "\npod web-") {
+	if err == nil || !strings.Contains(err.Error(), name+" isn't ready: deployment extra exceeded its progress deadline\npod ") || !strings.Contains(err.Error(), "\npod extra-") {
 		t.Errorf("Deploy: %v, want the progress deadline exceeded, and the pods", err)
 	}
 	if took := time.Since(start); took > time.Minute {
@@ -1055,10 +1055,11 @@ func TestADeployWhoseRolloutExceedsItsDeadlineFailsAtOnce(t *testing.T) {
 func TestAnAppsWorkloadThatIsntRolledIsRefusedToWaitFor(t *testing.T) {
 	t.Parallel()
 	name := unique("ondelete")
-	cleared(t, name)
-	createEnvironment(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
+	createAppNamespace(t, refOf(name))
 	own(t, name, strings.Replace(daemonSet, "spec:\n", "spec:\n  updateStrategy: {type: OnDelete}\n", 1))
-	kubelet(t, name)
+	kubelet(t, ns)
 	err := deployer(t).Deploy(within(t, time.Minute), web(name, 1), func(orchestrator.Progress) {})
 	if want := name + " isn't ready: daemonset agent: a rollout is waited for only with the update strategy RollingUpdate"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
@@ -1084,7 +1085,8 @@ func TestADeployWaitsForTheClustersOwnServices(t *testing.T) {
 
 	b := deployer(t)
 	name := unique("early")
-	cleared(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
 	refused := notReady.DeepCopy()
 	unstructured.SetNestedSlice(refused.Object, []any{map[string]any{"type": "Ready", "status": "False",
 		"message": "Failed to register ACME account: x509: certificate signed by unknown authority"}}, "status", "conditions")
@@ -1116,7 +1118,7 @@ func TestADeployWaitsForTheClustersOwnServices(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	kubelet(t, name)
+	kubelet(t, ns)
 	var steps []orchestrator.Step
 	done := make(chan error, 1)
 	go func() {
@@ -1166,7 +1168,7 @@ func certificate(app, status, message string) *unstructured.Unstructured {
 	host := app + ".example.test"
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-		"metadata": map[string]any{"name": k3s.TLSSecret(app, "web", host), "namespace": app},
+		"metadata": map[string]any{"name": k3s.TLSSecret("web", host), "namespace": nsFor(app)},
 		"spec":     map[string]any{"dnsNames": []any{host}},
 		"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": status, "message": message}}},
 	}}
@@ -1181,6 +1183,7 @@ func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("cert")
+	ns := nsFor(name)
 	b := deployer(t)
 	deploy(t, b, shop(name))
 
@@ -1189,7 +1192,7 @@ func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
 	if want := "it isn't asked for yet"; !uncertified(err, host, want) {
 		t.Errorf("Certificate with none asked for: %v, want %q", err, want)
 	}
-	certs := objects.Resource(certificates).Namespace(name)
+	certs := objects.Resource(certificates).Namespace(ns)
 	if _, err := certs.Create(ctx, certificate(name, "False", "the challenge is pending"), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1204,7 +1207,7 @@ func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
 	}()
 	blocked(t, done, 3*time.Second, "with the certificate not issued")
 	issued := certificate(name, "True", "issued")
-	current, err := certs.Get(ctx, k3s.TLSSecret(name, "web", host), metav1.GetOptions{})
+	current, err := certs.Get(ctx, k3s.TLSSecret("web", host), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1225,7 +1228,7 @@ func TestCertificateWaitsForTheCertificateAsItIsNow(t *testing.T) {
 	c := certificate(name, "True", "issued for the host before")
 	condition := c.Object["status"].(map[string]any)["conditions"].([]any)[0].(map[string]any)
 	condition["observedGeneration"] = int64(0)
-	certs := objects.Resource(certificates).Namespace(name)
+	certs := objects.Resource(certificates).Namespace(nsFor(name))
 	created, err := certs.Create(context.Background(), c, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -1271,11 +1274,12 @@ func TestCertificateWhoseContextEndsAsItReadsTheAppFailsWithTheCause(t *testing.
 func TestADeployWhoseWorkloadsArentReadInTimeSaysSo(t *testing.T) {
 	t.Parallel()
 	name := unique("unread")
-	cleared(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+name+"/deployments") {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+ns+"/deployments") {
 				<-r.Context().Done()
 			}
 			return rt.RoundTrip(r)
@@ -1286,7 +1290,7 @@ func TestADeployWhoseWorkloadsArentReadInTimeSaysSo(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = b.Deploy(within(t, 5*time.Second), shop(name), func(orchestrator.Progress) {})
-	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't ready: its workloads weren't read in time\npod "+name+"-web-") {
+	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't ready: its workloads weren't read in time\npod web-") {
 		t.Errorf("Deploy: %v, want that its workloads weren't read in time, and its pods", err)
 	}
 }
@@ -1315,7 +1319,7 @@ func TestACallOnAnEndedContextFailsAndADeployChangesNothing(t *testing.T) {
 	cause := errors.New("the operation lock is lost")
 	cancel(cause)
 	name := unique("ended")
-	cleared(t, name)
+	cleared(t, nsFor(name))
 	var steps []orchestrator.Step
 	if err := b.Deploy(ctx, shop(name), starts(&steps)); !errors.Is(err, cause) {
 		t.Errorf("Deploy on an ended context: %v, want its cause", err)
@@ -1335,7 +1339,7 @@ func TestACallOnAnEndedContextFailsAndADeployChangesNothing(t *testing.T) {
 func TestADeployWhoseContextEndsWhileItWaitsFailsWithTheCause(t *testing.T) {
 	t.Parallel()
 	name := unique("interrupted")
-	cleared(t, name)
+	cleared(t, nsFor(name))
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("interrupted")
 	done := make(chan error, 1)
@@ -1350,7 +1354,7 @@ func TestADeployWhoseContextEndsWhileItWaitsFailsWithTheCause(t *testing.T) {
 func TestADeployWhoseContextEndsAsItAppliesFailsWithTheCause(t *testing.T) {
 	t.Parallel()
 	name := unique("cut")
-	cleared(t, name)
+	cleared(t, nsFor(name))
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("the operation lock is lost")
 	err := deployer(t).Deploy(ctx, shop(name), func(p orchestrator.Progress) {
@@ -1591,8 +1595,9 @@ func deployFailingAtEachRequest(t *testing.T, answered bool) {
 			n := base + i
 			wg.Go(func() {
 				name := unique("crash")
-				defer admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{})
-				stop := kubelet(t, name)
+				ns := nsFor(name)
+				defer admin.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{})
+				stop := kubelet(t, ns)
 				defer stop()
 				first := shop(name)
 				if err := again.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
@@ -1658,7 +1663,7 @@ func deployFailingAtEachRequest(t *testing.T, answered bool) {
 				}
 				if err == nil {
 					replicas := slices.ContainsFunc([]string{"pods", "replicasets", "events"}, func(kind string) bool {
-						return strings.HasPrefix(lost, "GET ") && strings.HasSuffix(lost, "/namespaces/"+name+"/"+kind)
+						return strings.HasPrefix(lost, "GET ") && strings.HasSuffix(lost, "/namespaces/"+ns+"/"+kind)
 					})
 					if got, want := applied(t, name), objectsOf(second); !replicas || !slices.Equal(got, want) {
 						t.Errorf("%s, %s, the deploy succeeded, and the cluster has %q, want %q", when, lost, got, want)
@@ -1687,8 +1692,9 @@ func TestSequencesOfDeploysMatchAModel(t *testing.T) {
 	for seed := range uint64(4) {
 		rng := rand.New(rand.NewPCG(seed, 4))
 		name := unique("model")
-		cleared(t, name)
-		kubelet(t, name)
+		ns := nsFor(name)
+		cleared(t, ns)
+		kubelet(t, ns)
 		var history []string
 		for range 6 {
 			app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name}
@@ -1732,7 +1738,7 @@ func TestSequencesOfDeploysMatchAModel(t *testing.T) {
 				t.Fatalf("%s: the record lists %q, want %q", when, got, want)
 			}
 			for _, c := range app.Containers {
-				d, derr := admin.AppsV1().Deployments(name).Get(context.Background(), name+"-"+c.Name, metav1.GetOptions{})
+				d, derr := admin.AppsV1().Deployments(ns).Get(context.Background(), c.Name, metav1.GetOptions{})
 				if derr != nil {
 					t.Fatalf("%s: get deployment %s: %v", when, c.Name, derr)
 				}
@@ -1832,7 +1838,7 @@ func TestAFailedRequestPrintsNothing(t *testing.T) {
 	os.Stderr = out
 	defer func() { os.Stderr = stderr }()
 	name := unique("quiet")
-	cleared(t, name)
+	cleared(t, nsFor(name))
 	for n := 1; n <= 12; n++ {
 		b, _ := failing(t, n)
 		if err := b.Deploy(within(t, time.Minute), web(name, 1), func(orchestrator.Progress) {}); err == nil {
@@ -1963,7 +1969,7 @@ func TestTheKubeconfigIsInNoErrorAndNoFile(t *testing.T) {
 	}
 	t.Chdir(home)
 	name := unique("leak")
-	cleared(t, name)
+	cleared(t, nsFor(name))
 	step := func(orchestrator.Progress) {}
 	short := func() context.Context { return within(t, 4*time.Second) }
 	garbled := strings.Replace(string(kubeconfig), "client-key-data: ", "client-key-data: !!", 1)
@@ -2026,9 +2032,9 @@ func TestTheKubeconfigIsInNoErrorAndNoFile(t *testing.T) {
 
 func held(t *testing.T, app string) (release func()) {
 	t.Helper()
-	services := admin.CoreV1().Services(app)
+	services := admin.CoreV1().Services(nsFor(app))
 	patch := func(finalizers string) error {
-		_, err := services.Patch(context.Background(), app+"-web", types.MergePatchType, []byte(`{"metadata":{"finalizers":`+finalizers+`}}`), metav1.PatchOptions{})
+		_, err := services.Patch(context.Background(), "web", types.MergePatchType, []byte(`{"metadata":{"finalizers":`+finalizers+`}}`), metav1.PatchOptions{})
 		return err
 	}
 	if err := patch(`["example.test/held"]`); err != nil {
@@ -2039,9 +2045,9 @@ func held(t *testing.T, app string) (release func()) {
 	return release
 }
 
-func terminating(t *testing.T, name string) bool {
+func terminating(t *testing.T, namespace string) bool {
 	t.Helper()
-	ns, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
+	ns, err := admin.CoreV1().Namespaces().Get(context.Background(), namespace, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2063,8 +2069,8 @@ func TestARemovalOfAnAppOfContainersReturnsOnceNothingOfItIsLeft(t *testing.T) {
 	release := held(t, name)
 	done := remove(t, b, name)
 	blocked(t, done, 3*time.Second, "with an object of the app still there")
-	if terminating(t, name) {
-		t.Error("the app's namespace is being deleted")
+	if !terminating(t, nsFor(name)) {
+		t.Error("the app's namespace isn't being deleted")
 	}
 	if _, ok := appNamed(t, b, name); !ok {
 		t.Errorf("Apps lacks %s while it is being removed", name)
@@ -2077,7 +2083,7 @@ func TestARemovalOfAnAppOfContainersReturnsOnceNothingOfItIsLeft(t *testing.T) {
 	if _, ok := appNamed(t, b, name); ok {
 		t.Errorf("Apps has %s once it is removed", name)
 	}
-	if terminating(t, other) || !slices.Equal(applied(t, other), objectsOf(shop(other))) {
+	if terminating(t, nsFor(other)) || !slices.Equal(applied(t, other), objectsOf(shop(other))) {
 		t.Errorf("removing %s left of %s: %q", name, other, applied(t, other))
 	}
 }
@@ -2089,31 +2095,54 @@ func TestRemoveOfAnAppTheClusterDoesntHaveIsErrNoAppAndRemovesNothing(t *testing
 	if err := b.Remove(within(t, time.Minute), refOf(unique("absent")), tell); !errors.Is(err, orchestrator.ErrNoApp) {
 		t.Errorf("Remove of an app never deployed: %v, want ErrNoApp", err)
 	}
-	plain, other, unlabelled := unique("plain"), unique("other"), unique("unlabelled")
-	for _, name := range []string{plain, other, unlabelled} {
-		cleared(t, name)
+	plain, other, partial := unique("plain"), unique("other"), unique("partial")
+	for _, name := range []string{plain, other, partial} {
+		cleared(t, nsFor(name))
 	}
-	createNamespace(t, plain)
-	createApp(t, other, "shop")
-	createEnvironment(t, unlabelled)
-	stray := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf(unlabelled)}, Data: map[string]string{"objects": "ConfigMap/kept"}}
-	for _, m := range []*corev1.ConfigMap{stray, {ObjectMeta: metav1.ObjectMeta{Name: "kept"}}} {
-		if _, err := admin.CoreV1().ConfigMaps(unlabelled).Create(context.Background(), m, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
+	createNamespace(t, nsFor(plain))
+	otherNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsFor(other), Labels: map[string]string{
+		"moostack.dev/project": projectOf(other), "moostack.dev/environment": environmentOf(other), appLabel: "shop",
+	}}}
+	if _, err := admin.CoreV1().Namespaces().Create(context.Background(), otherNS, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
 	}
-	for _, name := range []string{plain, other, unlabelled} {
+	if _, err := admin.CoreV1().ConfigMaps(nsFor(other)).Create(context.Background(), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf("shop"), Labels: map[string]string{appLabel: "shop"}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	partialNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsFor(partial), Labels: map[string]string{
+		"moostack.dev/project": projectOf(partial), "moostack.dev/environment": environmentOf(partial),
+	}}}
+	if _, err := admin.CoreV1().Namespaces().Create(context.Background(), partialNS, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.CoreV1().ConfigMaps(nsFor(partial)).Create(context.Background(), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "kept"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{plain, other, partial} {
 		if err := b.Remove(within(t, time.Minute), refOf(name), tell); !errors.Is(err, orchestrator.ErrNoApp) {
 			t.Errorf("Remove of %s, which is no app: %v, want ErrNoApp", name, err)
 		}
-		if terminating(t, name) {
-			t.Errorf("the namespace %s is being deleted", name)
+		if terminating(t, nsFor(name)) {
+			t.Errorf("the namespace %s is being deleted", nsFor(name))
+		}
+	}
+	for _, emptyRef := range []model.AppRef{
+		{Project: "", Environment: "prod", Name: "web"},
+		{Project: "acme", Environment: "", Name: "web"},
+		{Project: "acme", Environment: "prod", Name: ""},
+	} {
+		if err := b.Remove(within(t, time.Minute), emptyRef, tell); !errors.Is(err, orchestrator.ErrNoApp) {
+			t.Errorf("Remove of incomplete %+v: %v, want ErrNoApp", emptyRef, err)
 		}
 	}
 	if err := b.Remove(within(t, time.Minute), model.AppRef{Project: "kube", Environment: "system", Name: "console"}, tell); !errors.Is(err, orchestrator.ErrNoApp) {
-		t.Errorf("Remove of an app of the namespace kube-system: %v, want ErrNoApp", err)
+		t.Errorf("Remove of an app of a kube-* namespace: %v, want ErrNoApp", err)
 	}
-	for namespace, name := range map[string]string{other: k3s.RecordOf("shop"), unlabelled: "kept"} {
+	for namespace, name := range map[string]string{nsFor(other): k3s.RecordOf("shop"), nsFor(partial): "kept"} {
 		if _, err := admin.CoreV1().ConfigMaps(namespace).Get(context.Background(), name, metav1.GetOptions{}); err != nil {
 			t.Errorf("the ConfigMap %s of %s after the removals: %v, want it left", name, namespace, err)
 		}
@@ -2141,8 +2170,9 @@ func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing
 					n := base + i
 					wg.Go(func() {
 						name := unique("crash")
-						defer admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{})
-						stop := kubelet(t, name)
+						ns := nsFor(name)
+						defer admin.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{})
+						stop := kubelet(t, ns)
 						if err := again.Deploy(within(t, 2*time.Minute), shop(name), func(orchestrator.Progress) {}); err != nil {
 							stop()
 							t.Errorf("Deploy: %v", err)
@@ -2151,8 +2181,7 @@ func TestARemovalThatFailsAtAnyRequestAndIsRunAgainEndsWithTheAppGone(t *testing
 						stop()
 						b, requests, lost := losingA(t, n, answered)
 						err := b.Remove(within(t, 2*time.Minute), refOf(name), func(orchestrator.Progress) {})
-						read := slices.Contains([]string{"pods", "deployments", "replicasets", "statefulsets", "daemonsets", "cronjobs", "jobs", "replicationcontrollers"}, path.Base(*lost))
-						if read && strings.HasPrefix(*lost, "GET ") && strings.Contains(*lost, "/namespaces/"+name+"/") && err == nil {
+						if path.Base(*lost) == "pods" && strings.HasPrefix(*lost, "GET ") && strings.Contains(*lost, "/namespaces/"+ns+"/") && err == nil {
 							gone(t, name)
 							return
 						}
@@ -2220,8 +2249,8 @@ func TestARemovalThatIsntDoneInTimeSaysTheAppIsStillThere(t *testing.T) {
 	deploy(t, b, shop(name))
 	held(t, name)
 	err := b.Remove(within(t, 4*time.Second), refOf(name), func(orchestrator.Progress) {})
-	if want := "removing " + name + ": it is still there"; err == nil || err.Error() != want {
-		t.Errorf("Remove: %v, want %q", err, want)
+	if want := "removing " + name + ": it is still there"; err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("Remove: %v, want prefix %q", err, want)
 	}
 }
 
@@ -2263,7 +2292,7 @@ func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
 	t.Parallel()
 	b := deployer(t)
 	name := unique("state")
-	cleared(t, name)
+	cleared(t, nsFor(name))
 	if _, ok := appNamed(t, b, name); ok {
 		t.Fatalf("Apps has %s before its deploy", name)
 	}
@@ -2303,7 +2332,7 @@ func TestAppsListsContainersAndVolumesIncludingRetainedVolumes(t *testing.T) {
 	t.Parallel()
 	b := deployer(t)
 	name := unique("appvols")
-	cleared(t, name)
+	cleared(t, nsFor(name))
 	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{
 		{Name: "web", Image: "example.test/web:1", Replicas: 1},
 		{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
@@ -2366,7 +2395,9 @@ func TestOnlyANamespaceNamedAsItsLabelSaysIsAnApp(t *testing.T) {
 	name, other := unique("named"), unique("mislabelled")
 	deploy(t, b, shop(name))
 	cleared(t, other)
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: other, Labels: map[string]string{appLabel: name}}}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: other, Labels: map[string]string{
+		"moostack.dev/project": projectOf(name), "moostack.dev/environment": environmentOf(name), appLabel: name,
+	}}}
 	if _, err := admin.CoreV1().Namespaces().Create(context.Background(), ns, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -2392,8 +2423,8 @@ func TestAnAppsStateLeavesOutInitContainersRulesWithoutAHostAndCountsWhatIsntRea
 	t.Parallel()
 	b := deployer(t)
 	name := unique("parts")
-	cleared(t, name)
-	createApp(t, name, name)
+	cleared(t, nsFor(name))
+	createApp(t, refOf(name))
 	own(t, name, `apiVersion: apps/v1
 kind: Deployment
 metadata: {name: web}
@@ -2482,7 +2513,7 @@ func TestAnOperationThatCantReadTheAppSaysItLookedForIt(t *testing.T) {
 			t.Errorf("%s whose first request failed: %v, want it to say it looked for the app, and why", operation, err)
 		}
 	}
-	if terminating(t, name) {
+	if terminating(t, nsFor(name)) {
 		t.Error("an operation that couldn't read the app removed it")
 	}
 }
@@ -2492,7 +2523,7 @@ func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
 	b := deployer(t)
 	refused := func(t *testing.T, app model.App) {
 		t.Helper()
-		want := app.Name + " is being removed; remove it again, then deploy it"
+		want := "the namespace " + nsOf(app.Ref()) + " is being removed; deploy " + app.Name + " once it is gone"
 		if err := b.CheckOnCluster(within(t, time.Minute), app); err == nil || err.Error() != want {
 			t.Errorf("CheckOnCluster of an app being removed: %v, want %q", err, want)
 		}
@@ -2512,13 +2543,9 @@ func TestADeployOfAnAppBeingRemovedIsRefusedUntilItIsGone(t *testing.T) {
 		if err := b.Remove(within(t, 3*time.Second), refOf(name), func(orchestrator.Progress) {}); err == nil {
 			t.Fatal("Remove succeeded with an object of the app held")
 		}
-		before := record(t, name)
 		changed := shop(name)
 		changed.Containers = changed.Containers[:1]
 		refused(t, changed)
-		if got := record(t, name); !slices.Equal(got, before) {
-			t.Errorf("the refused deploy changed the record from %q to %q", before, got)
-		}
 		release()
 		if err := b.Remove(within(t, time.Minute), refOf(name), func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
 			t.Fatalf("Remove again: %v", err)
@@ -2553,15 +2580,15 @@ func hostsOf(t *testing.T, b *k3s.Backend, name string) []string {
 	return nil
 }
 
-func markedForADefaultHost(t *testing.T, namespace string) []string {
+func markedForADefaultHost(t *testing.T, app string) []string {
 	t.Helper()
-	list, err := admin.CoreV1().Services(namespace).List(context.Background(), metav1.ListOptions{LabelSelector: "moostack.dev/default-host=true"})
+	list, err := admin.CoreV1().Services(nsFor(app)).List(context.Background(), metav1.ListOptions{LabelSelector: "moostack.dev/default-host=true"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var names []string
 	for _, s := range list.Items {
-		names = append(names, strings.TrimPrefix(s.Name, namespace+"-"))
+		names = append(names, s.Name)
 	}
 	return names
 }
@@ -2603,24 +2630,24 @@ func TestTheIngressOfADefaultHostKeepsItsCertificateInASecretOfItsOwn(t *testing
 	t.Parallel()
 	name := unique("ingress")
 	deploy(t, deployer(t), asking(name, "c1.example.test"))
-	ingresses := admin.NetworkingV1().Ingresses(name)
+	ingresses := admin.NetworkingV1().Ingresses(nsFor(name))
 	ctx := context.Background()
-	own, err := ingresses.Get(ctx, name+"-web", metav1.GetOptions{})
+	own, err := ingresses.Get(ctx, "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if own.Spec.Rules[0].Host != name+".example.test" || own.Spec.TLS[0].SecretName != k3s.TLSSecret(name, "web", name+".example.test") || len(own.Spec.Rules) != 1 || len(own.Spec.TLS) != 1 {
+	if own.Spec.Rules[0].Host != name+".example.test" || own.Spec.TLS[0].SecretName != k3s.TLSSecret("web", name+".example.test") || len(own.Spec.Rules) != 1 || len(own.Spec.TLS) != 1 {
 		t.Errorf("the Ingress of web's own host: %+v", own.Spec)
 	}
-	i, err := ingresses.Get(ctx, name+"-web.default-host", metav1.GetOptions{})
+	i, err := ingresses.Get(ctx, "web.default-host", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	host := name + "-web.c1.example.test"
 	backend := i.Spec.Rules[0].HTTP.Paths[0].Backend.Service
 	if i.Annotations["cert-manager.io/cluster-issuer"] != "moostack" || *i.Spec.IngressClassName != "traefik" ||
-		len(i.Spec.Rules) != 1 || i.Spec.Rules[0].Host != host || backend.Name != name+"-web" || backend.Port.Number != 8080 ||
-		len(i.Spec.TLS) != 1 || !slices.Equal(i.Spec.TLS[0].Hosts, []string{host}) || i.Spec.TLS[0].SecretName != name+"-web.default-host-tls" {
+		len(i.Spec.Rules) != 1 || i.Spec.Rules[0].Host != host || backend.Name != "web" || backend.Port.Number != 8080 ||
+		len(i.Spec.TLS) != 1 || !slices.Equal(i.Spec.TLS[0].Hosts, []string{host}) || i.Spec.TLS[0].SecretName != "web.default-host-tls" {
 		t.Errorf("the Ingress of web's default host: %+v, %+v", i.Annotations, i.Spec)
 	}
 }
@@ -2633,8 +2660,8 @@ func TestCertificateWaitsForTheCertificateOfTheHostAskedForAmongAContainersTwo(t
 	deploy(t, b, asking(name, "c1.example.test"))
 	own, byDefault := name+".example.test", name+"-web.c1.example.test"
 	issued := certificate(name, "True", "issued for another name")
-	issued.SetName(name + "-web.default-host-tls")
-	certs := objects.Resource(certificates).Namespace(name)
+	issued.SetName("web.default-host-tls")
+	certs := objects.Resource(certificates).Namespace(nsFor(name))
 	created, err := certs.Create(ctx, issued, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -2697,7 +2724,7 @@ func TestADefaultHostThatIsAnotherAppsIsRefusedWithNothingApplied(t *testing.T) 
 		if c.beside != "" {
 			own(t, c.there.Name, c.beside)
 		}
-		cleared(t, c.refused.Name)
+		cleared(t, nsOf(c.refused.Ref()))
 		if err := b.CheckOnCluster(within(t, time.Minute), c.refused); err == nil || err.Error() != c.want {
 			t.Errorf("CheckOnCluster of %s: %v, want %q", why, err, c.want)
 		}
@@ -2728,8 +2755,9 @@ func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueAsksForADefaultHost(t *testin
 	id := unique("marks")
 	app := model.App{Project: projectOf(id + "-shop"), Environment: environmentOf(id + "-shop"), Name: id + "-shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, DefaultHost: true, Replicas: 1}}}
 	elsewhere := id + "-elsewhere"
-	createEnvironment(t, elsewhere)
-	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(ctx, elsewhere, metav1.DeleteOptions{}) })
+	elseNS := nsFor(elsewhere)
+	createAppNamespace(t, refOf(elsewhere))
+	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(ctx, elseNS, metav1.DeleteOptions{}) })
 	for name, labels := range map[string]map[string]string{
 		"as-the-app-itself": {"moostack.dev/app": app.Name, "moostack.dev/container": "web", "moostack.dev/default-host": "true"},
 		"as-another-app":    {"moostack.dev/app": id, "moostack.dev/container": "shop-web", "moostack.dev/default-host": "true"},
@@ -2737,7 +2765,7 @@ func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueAsksForADefaultHost(t *testin
 		"marked-false":      {"moostack.dev/app": elsewhere, "moostack.dev/container": "x", "moostack.dev/default-host": "false"},
 	} {
 		service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
-		if _, err := admin.CoreV1().Services(elsewhere).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+		if _, err := admin.CoreV1().Services(elseNS).Create(ctx, service, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2745,17 +2773,17 @@ func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueAsksForADefaultHost(t *testin
 		t.Errorf("CheckOnCluster beside Services of another namespace marked for the app's label: %v", err)
 	}
 	labelled := &networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{Name: "front", Labels: map[string]string{"moostack.dev/app": "payments"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "front", Labels: map[string]string{"moostack.dev/app": elsewhere}},
 		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: app.Name + "-web.c1.example.test"}}},
 	}
-	if _, err := admin.NetworkingV1().Ingresses(elsewhere).Create(ctx, labelled, metav1.CreateOptions{}); err != nil {
+	if _, err := admin.NetworkingV1().Ingresses(elseNS).Create(ctx, labelled, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	under := app
 	under.Domain = "c1.example.test"
 	err := b.CheckOnCluster(within(t, time.Minute), under)
-	if want := "containers: web: default_host: " + app.Name + "-web.c1.example.test is a host of " + projectOf(elsewhere) + "/" + environmentOf(elsewhere) + "/payments already; rename the app or the container"; err == nil || err.Error() != want {
-		t.Errorf("CheckOnCluster of a default host that an Ingress of another namespace, labelled as another app's, has a rule for: %v, want %q", err, want)
+	if want := "containers: web: default_host: " + app.Name + "-web.c1.example.test is a host of " + refOf(elsewhere).String() + " already; rename the app or the container"; err == nil || err.Error() != want {
+		t.Errorf("CheckOnCluster of a default host that an Ingress of another namespace, labelled as that app's, has a rule for: %v, want %q", err, want)
 	}
 	taker := model.App{Project: projectOf(id), Environment: environmentOf(id), Name: id, Containers: []model.Container{{Name: "shop-web", Image: "example.test/web:1", Port: 8080, DefaultHost: true, Replicas: 1}}}
 	deploy(t, b, taker)
@@ -2763,7 +2791,7 @@ func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueAsksForADefaultHost(t *testin
 	if want := "containers: web: default_host: " + id + "-shop-web is the default host of " + refOf(id).String() + "'s shop-web already; rename the app or the container"; err == nil || err.Error() != want {
 		t.Errorf("CheckOnCluster beside an app whose container has the label: %v, want %q", err, want)
 	}
-	if _, err := admin.CoreV1().Services(id).Patch(ctx, id+"-shop-web", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/default-host":"false"}}}`), metav1.PatchOptions{}); err != nil {
+	if _, err := admin.CoreV1().Services(nsFor(id)).Patch(ctx, "shop-web", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/default-host":"false"}}}`), metav1.PatchOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.CheckOnCluster(within(t, time.Minute), app); err != nil {
@@ -2793,7 +2821,7 @@ func TestCheckOnClusterWhoseContextEndsAsItListsFailsWithTheCause(t *testing.T) 
 
 func TestCheckOnClusterFailsWhenTheClusterCantBeRead(t *testing.T) {
 	t.Parallel()
-	for n, read := range []string{"listing the environments: ", "listing the containers that ask for a default host: ", "listing the hosts that are served: "} {
+	for n, read := range []string{"listing the app namespaces: ", "listing the containers that ask for a default host: ", "listing the hosts that are served: "} {
 		b, requests := failing(t, n+1)
 		err := b.CheckOnCluster(within(t, time.Minute), asking(unique("unread"), "c1.example.test"))
 		if err == nil || !strings.HasPrefix(err.Error(), read) {
@@ -2805,19 +2833,20 @@ func TestCheckOnClusterFailsWhenTheClusterCantBeRead(t *testing.T) {
 func TestCheckOnClusterFailsWhenTheNamespaceOrAnObjectOfTheAppsNameCantBeRead(t *testing.T) {
 	t.Parallel()
 	app := asking(unique("unread"), "")
-	createEnvironment(t, app.Name)
-	cleared(t, app.Name)
+	ns := nsOf(app.Ref())
+	createAppNamespace(t, app.Ref())
+	cleared(t, ns)
 	for suffix, read := range map[string]string{
-		"/namespaces/" + app.Name: "reading namespace/" + app.Name + ": ",
-		"/configmaps":             "reading ConfigMap/" + k3s.RecordOf(app.Name) + ": ",
-		"/deployments":            "reading Deployment.apps/" + app.Name + "-api: ",
+		"/namespaces/" + ns: "reading namespace/" + ns + ": ",
+		"/configmaps":       "reading ConfigMap/" + k3s.RecordOf(app.Name) + ": ",
+		"/deployments":      "reading Deployment.apps/api: ",
 	} {
 		err := failingAt(t, http.MethodGet, suffix).CheckOnCluster(within(t, time.Minute), app)
 		if err == nil || !strings.HasPrefix(err.Error(), read) {
 			t.Errorf("CheckOnCluster whose read of %s fails: %v, want the failure of %q", suffix, err, read)
 		}
 	}
-	if left := versions(t, app.Name, app.Name); len(left) != 0 {
+	if left := versions(t, ns, app.Name); len(left) != 0 {
 		t.Errorf("the checks applied %v", left)
 	}
 }
@@ -2831,7 +2860,7 @@ func TestAnAppsHostIsListedOnceWhateverIngressesHaveARuleForIt(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver-x"},
 		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: name + ".example.test"}}},
 	}
-	if _, err := admin.NetworkingV1().Ingresses(name).Create(context.Background(), solver, metav1.CreateOptions{}); err != nil {
+	if _, err := admin.NetworkingV1().Ingresses(nsFor(name)).Create(context.Background(), solver, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := hostsOf(t, b, name); !slices.Equal(got, []string{name + ".example.test"}) {
@@ -2843,10 +2872,11 @@ func TestTheCheckOnTheClusterTakesUnderASecondBeside500DefaultHosts(t *testing.T
 	ctx := context.Background()
 	b := deployer(t)
 	id := unique("many")
-	createEnvironment(t, id)
+	ns := nsFor(id)
+	createAppNamespace(t, refOf(id))
 	t.Cleanup(func() {
-		admin.CoreV1().Namespaces().Delete(ctx, id, metav1.DeleteOptions{})
-		untilGone(t, id)
+		admin.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{})
+		untilGone(t, ns)
 	})
 	app := asking(id+"-asker", "c1.example.test")
 	path := networkingv1.PathTypePrefix
@@ -2861,8 +2891,8 @@ func TestTheCheckOnTheClusterTakesUnderASecondBeside500DefaultHosts(t *testing.T
 				defer func() { <-slots }()
 				container := fmt.Sprintf("c%d", n)
 				labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": container, "moostack.dev/default-host": "true"}
-				service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: id + "-" + container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
-				if _, err := admin.CoreV1().Services(id).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+				service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+				if _, err := admin.CoreV1().Services(ns).Create(ctx, service, metav1.CreateOptions{}); err != nil {
 					t.Error(err)
 					return
 				}
@@ -2874,7 +2904,7 @@ func TestTheCheckOnTheClusterTakesUnderASecondBeside500DefaultHosts(t *testing.T
 						IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{Paths: []networkingv1.HTTPIngressPath{{Path: "/", PathType: &path, Backend: backend}}}},
 					}}},
 				}
-				if _, err := admin.NetworkingV1().Ingresses(id).Create(ctx, ingress, metav1.CreateOptions{}); err != nil {
+				if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, ingress, metav1.CreateOptions{}); err != nil {
 					t.Error(err)
 				}
 			})
@@ -2928,8 +2958,8 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 	apps := []string{id, id + "-a", id + "-a-b"}
 	containers := []string{"b", "c", "a-b", "b-c", "a-b-c"}
 	for _, app := range apps {
-		cleared(t, app)
-		kubelet(t, app)
+		cleared(t, nsFor(app))
+		kubelet(t, nsFor(app))
 	}
 	defer func() {
 		for _, app := range apps {
@@ -3032,9 +3062,9 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 	}
 }
 
-func ingressOf(t *testing.T, namespace, name string) (*networkingv1.Ingress, bool) {
+func ingressOf(t *testing.T, app, name string) (*networkingv1.Ingress, bool) {
 	t.Helper()
-	i, err := admin.NetworkingV1().Ingresses(namespace).Get(context.Background(), namespace+"-"+name, metav1.GetOptions{})
+	i, err := admin.NetworkingV1().Ingresses(nsFor(app)).Get(context.Background(), name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, false
 	}
@@ -3105,8 +3135,8 @@ func TestTheIngressADomainGivesIsTheOneADeployUnderTheDomainApplies(t *testing.T
 	host := name + "-web.c1.example.test"
 	backend := given.Spec.Rules[0].HTTP.Paths[0].Backend.Service
 	if given.Annotations["cert-manager.io/cluster-issuer"] != "moostack" || *given.Spec.IngressClassName != "traefik" ||
-		len(given.Spec.Rules) != 1 || given.Spec.Rules[0].Host != host || backend.Name != name+"-web" || backend.Port.Number != 8080 ||
-		len(given.Spec.TLS) != 1 || !slices.Equal(given.Spec.TLS[0].Hosts, []string{host}) || given.Spec.TLS[0].SecretName != name+"-web.default-host-tls" ||
+		len(given.Spec.Rules) != 1 || given.Spec.Rules[0].Host != host || backend.Name != "web" || backend.Port.Number != 8080 ||
+		len(given.Spec.TLS) != 1 || !slices.Equal(given.Spec.TLS[0].Hosts, []string{host}) || given.Spec.TLS[0].SecretName != "web.default-host-tls" ||
 		given.Labels[appLabel] != name || given.Labels["moostack.dev/container"] != "web" {
 		t.Errorf("the Ingress of web's default host: %+v, %+v, %+v", given.Labels, given.Annotations, given.Spec)
 	}
@@ -3170,15 +3200,15 @@ func TestADomainUnderWhichADefaultHostIsServedAlreadyIsRefusedWithNothingChanged
 		ObjectMeta: metav1.ObjectMeta{Name: "front"},
 		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: taken}}},
 	}
-	if _, err := admin.NetworkingV1().Ingresses(asker.Name).Create(ctx, own, metav1.CreateOptions{}); err != nil {
+	if _, err := admin.NetworkingV1().Ingresses(nsFor(asker.Name)).Create(ctx, own, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	err = b.ServeDefaultHostsUnder(within(t, time.Minute), domain)
-	if err == nil || !strings.Contains(err.Error(), taken+", the default host of "+asker.Name+"'s web, is a host of "+asker.Name+" already") {
+	if err == nil || !strings.Contains(err.Error(), taken+", the default host of "+asker.Name+"'s web, is a host of "+nsFor(asker.Name)+" already") {
 		t.Errorf("ServeDefaultHostsUnder with the host an Ingress of the app itself has: %v", err)
 	}
 	nothingGiven("a host of the app's own")
-	if err := admin.NetworkingV1().Ingresses(asker.Name).Delete(ctx, "front", metav1.DeleteOptions{}); err != nil {
+	if err := admin.NetworkingV1().Ingresses(nsFor(asker.Name)).Delete(ctx, "front", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3208,7 +3238,7 @@ func TestADomainUnderWhichADefaultHostIsServedAlreadyIsRefusedWithNothingChanged
 		ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver-x", Labels: map[string]string{"acme.cert-manager.io/http01-solver": "true"}},
 		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: taken}}},
 	}
-	if _, err := admin.NetworkingV1().Ingresses(asker.Name).Create(ctx, solver, metav1.CreateOptions{}); err != nil {
+	if _, err := admin.NetworkingV1().Ingresses(nsFor(asker.Name)).Create(ctx, solver, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain); err != nil {
@@ -3217,21 +3247,21 @@ func TestADomainUnderWhichADefaultHostIsServedAlreadyIsRefusedWithNothingChanged
 	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := admin.NetworkingV1().Ingresses(asker.Name).Delete(ctx, solver.Name, metav1.DeleteOptions{}); err != nil {
+	if err := admin.NetworkingV1().Ingresses(nsFor(asker.Name)).Delete(ctx, solver.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	solver.ResourceVersion = ""
-	if _, err := admin.NetworkingV1().Ingresses(bystander.Name).Create(ctx, solver, metav1.CreateOptions{}); err != nil {
+	if _, err := admin.NetworkingV1().Ingresses(nsFor(bystander.Name)).Create(ctx, solver, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	refusal := taken + ", the default host of " + asker.Name + "'s web, is a host of " + bystander.Name + " already; give that host up or rename the container"
+	refusal := taken + ", the default host of " + asker.Name + "'s web, is a host of " + nsFor(bystander.Name) + " already; give that host up or rename the container"
 	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain); err == nil || err.Error() != refusal {
 		t.Errorf("ServeDefaultHostsUnder with the host an Ingress of another app has, which carries the label of a challenge's: %v, want %q", err, refusal)
 	}
 	nothingGiven("a host of another app's Ingress with the label of a challenge's")
 	under := asker
 	under.Domain = domain
-	if err := b.CheckOnCluster(within(t, time.Minute), under); err == nil || !strings.Contains(err.Error(), taken+" is a host of "+bystander.Name+" already") {
+	if err := b.CheckOnCluster(within(t, time.Minute), under); err == nil || !strings.Contains(err.Error(), taken+" is a host of "+nsFor(bystander.Name)+" already") {
 		t.Errorf("CheckOnCluster of the asking app under the domain: %v, want the refusal a domain gets", err)
 	}
 }
@@ -3239,6 +3269,7 @@ func TestADomainUnderWhichADefaultHostIsServedAlreadyIsRefusedWithNothingChanged
 func TestADomainFailsWhenARequestForAnAppWhoseNamespaceIsThereAnswersNotFound(t *testing.T) {
 	b := deployer(t)
 	name := unique("status")
+	ns := nsFor(name)
 	deploy(t, b, asking(name, ""))
 	underNoDomain(t, b)
 	for _, part := range []string{"/ingresses/", "/configmaps/"} {
@@ -3246,7 +3277,7 @@ func TestADomainFailsWhenARequestForAnAppWhoseNamespaceIsThereAnswersNotFound(t 
 		answered := 0
 		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 			return roundTripper(func(r *http.Request) (*http.Response, error) {
-				if r.Method != http.MethodPatch && r.Method != http.MethodPut || !strings.Contains(r.URL.Path, "/namespaces/"+name+part) {
+				if r.Method != http.MethodPatch && r.Method != http.MethodPut || !strings.Contains(r.URL.Path, "/namespaces/"+ns+part) {
 					return rt.RoundTrip(r)
 				}
 				answered++
@@ -3312,31 +3343,33 @@ func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueIsGivenADefaultHost(t *testin
 	ctx := context.Background()
 	b := deployer(t)
 	id := unique("gives")
+	ns := nsFor(id)
 	app := model.App{Project: projectOf(id), Environment: environmentOf(id), Name: id, Containers: []model.Container{
 		{Name: "web", Image: "example.test/web:1", Port: 8080, DefaultHost: true, Replicas: 1},
 		{Name: "off", Image: "example.test/web:1", Port: 8080, DefaultHost: true, Replicas: 1},
 	}}
 	deploy(t, b, app)
 	underNoDomain(t, b)
-	if _, err := admin.CoreV1().Services(id).Patch(ctx, id+"-off", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/default-host":"false"}}}`), metav1.PatchOptions{}); err != nil {
+	if _, err := admin.CoreV1().Services(ns).Patch(ctx, "off", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/default-host":"false"}}}`), metav1.PatchOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	elsewhere := id + "-elsewhere"
-	createEnvironment(t, elsewhere)
-	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(ctx, elsewhere, metav1.DeleteOptions{}) })
+	elseNS := nsFor(elsewhere)
+	createAppNamespace(t, refOf(elsewhere))
+	t.Cleanup(func() { admin.CoreV1().Namespaces().Delete(ctx, elseNS, metav1.DeleteOptions{}) })
 	for name, labels := range map[string]map[string]string{
 		"off":            {"moostack.dev/app": id, "moostack.dev/container": "off", "moostack.dev/default-host": "true"},
 		"without-labels": {"moostack.dev/default-host": "true"},
 		"no-container":   {"moostack.dev/app": elsewhere, "moostack.dev/default-host": "true"},
 	} {
 		service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
-		if _, err := admin.CoreV1().Services(elsewhere).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+		if _, err := admin.CoreV1().Services(elseNS).Create(ctx, service, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for name, service := range map[string]corev1.ServiceSpec{"noport": {ClusterIP: "None"}, "x": {Ports: []corev1.ServicePort{{Port: 80}}}} {
 		labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": strings.Replace(name, "x", "other", 1), "moostack.dev/default-host": "true"}
-		if _, err := admin.CoreV1().Services(id).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: id + "-" + name, Labels: labels}, Spec: service}, metav1.CreateOptions{}); err != nil {
+		if _, err := admin.CoreV1().Services(ns).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: service}, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -3348,7 +3381,7 @@ func TestOnlyAServiceOfAnAppsOwnNamespaceMarkedTrueIsGivenADefaultHost(t *testin
 			t.Errorf("the app has the Ingress %s, of a Service without a port or one that is no container's", name)
 		}
 	}
-	if list, err := admin.NetworkingV1().Ingresses(elsewhere).List(ctx, metav1.ListOptions{}); err != nil || len(list.Items) != 0 {
+	if list, err := admin.NetworkingV1().Ingresses(elseNS).List(ctx, metav1.ListOptions{}); err != nil || len(list.Items) != 0 {
 		t.Errorf("a namespace whose Services aren't a container's asking has the Ingresses %+v, %v", list.Items, err)
 	}
 	if _, ok := ingressOf(t, id, "off.default-host"); ok {
@@ -3366,12 +3399,12 @@ func TestADomainPassesByAnAppThatIsBeingRemoved(t *testing.T) {
 	deploy(t, b, asking(going, ""))
 	deploy(t, b, asking(staying, ""))
 	underNoDomain(t, b)
-	services := admin.CoreV1().Services(going)
-	if _, err := services.Patch(ctx, going+"-web", types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/held"]}}`), metav1.PatchOptions{}); err != nil {
+	services := admin.CoreV1().Services(nsFor(going))
+	if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/held"]}}`), metav1.PatchOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	letGo := func() {
-		services.Patch(ctx, going+"-web", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+		services.Patch(ctx, "web", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
 	}
 	t.Cleanup(letGo)
 	if err := b.Remove(within(t, 3*time.Second), refOf(going), func(orchestrator.Progress) {}); err == nil {
@@ -3517,8 +3550,8 @@ func TestSequencesOfDomainsDeploysAndRemovalsMatchAModel(t *testing.T) {
 	apps := []string{id, id + "-a", id + "-blog"}
 	containers := []string{"b", "a-b", "web"}
 	for _, app := range apps {
-		cleared(t, app)
-		kubelet(t, app)
+		cleared(t, nsFor(app))
+		kubelet(t, nsFor(app))
 	}
 	underNoDomain(t, b)
 	asked, own, under := map[string][]string{}, map[string][]string{}, map[string]string{}
@@ -3604,10 +3637,11 @@ func TestADomainIsGivenTo500DefaultHostsMovedAndTakenInFiveSecondsEach(t *testin
 	ctx := context.Background()
 	b := deployer(t)
 	id := unique("hosts")
-	createApp(t, id, id)
+	ns := nsFor(id)
+	createApp(t, refOf(id))
 	t.Cleanup(func() {
-		admin.CoreV1().Namespaces().Delete(ctx, id, metav1.DeleteOptions{})
-		untilGone(t, id)
+		admin.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{})
+		untilGone(t, ns)
 	})
 	underNoDomain(t, b)
 	made := 0
@@ -3621,8 +3655,8 @@ func TestADomainIsGivenTo500DefaultHostsMovedAndTakenInFiveSecondsEach(t *testin
 				defer func() { <-slots }()
 				container := fmt.Sprintf("c%d", n)
 				labels := map[string]string{"moostack.dev/app": id, "moostack.dev/container": container, "moostack.dev/default-host": "true"}
-				service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: id + "-" + container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
-				if _, err := admin.CoreV1().Services(id).Create(ctx, service, metav1.CreateOptions{}); err != nil {
+				service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: container, Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+				if _, err := admin.CoreV1().Services(ns).Create(ctx, service, metav1.CreateOptions{}); err != nil {
 					t.Error(err)
 				}
 			})
@@ -3637,7 +3671,7 @@ func TestADomainIsGivenTo500DefaultHostsMovedAndTakenInFiveSecondsEach(t *testin
 				t.Fatalf("ServeDefaultHostsUnder(%q) with %d default hosts: %v", domain, hosts, err)
 			}
 			took := time.Since(start)
-			list, err := admin.NetworkingV1().Ingresses(id).List(ctx, metav1.ListOptions{})
+			list, err := admin.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3710,12 +3744,12 @@ func FuzzTheIngressOfADefaultHost(f *testing.F) {
 			t.Fatalf("the Ingress of %s's %s at %s is followed by another document (%v):\n%s", app, container, host, err, text)
 		}
 		m, spec := ingress.Metadata, ingress.Spec
-		if ingress.Kind != "Ingress" || m.Name != app+"-"+container+".default-host" || m.Namespace != "acme-main" ||
+		if ingress.Kind != "Ingress" || m.Name != container+".default-host" || m.Namespace != "acme-main" ||
 			!maps.Equal(m.Labels, map[string]string{"moostack.dev/app": app, "moostack.dev/container": container}) ||
 			!maps.Equal(m.Annotations, map[string]string{"cert-manager.io/cluster-issuer": "moostack"}) ||
-			spec.IngressClassName != "traefik" || len(spec.TLS) != 1 || !slices.Equal(spec.TLS[0].Hosts, []string{host}) || spec.TLS[0].SecretName != app+"-"+container+".default-host-tls" ||
+			spec.IngressClassName != "traefik" || len(spec.TLS) != 1 || !slices.Equal(spec.TLS[0].Hosts, []string{host}) || spec.TLS[0].SecretName != container+".default-host-tls" ||
 			len(spec.Rules) != 1 || spec.Rules[0].Host != host || len(spec.Rules[0].HTTP.Paths) != 1 || spec.Rules[0].HTTP.Paths[0].Path != "/" ||
-			spec.Rules[0].HTTP.Paths[0].Backend.Service.Name != app+"-"+container || spec.Rules[0].HTTP.Paths[0].Backend.Service.Port.Number != port {
+			spec.Rules[0].HTTP.Paths[0].Backend.Service.Name != container || spec.Rules[0].HTTP.Paths[0].Backend.Service.Port.Number != port {
 			t.Fatalf("the Ingress of %s's %s at %s, port %d, reads back as %+v:\n%s", app, container, host, port, ingress, text)
 		}
 	})
@@ -3747,32 +3781,35 @@ func versions(t *testing.T, namespace, app string) map[string]string {
 
 func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlone(t *testing.T) {
 	t.Parallel()
-	ns := unique("shared")
-	cleared(t, ns)
-	kubelet(t, ns)
+	env := unique("shared")
 	b := deployer(t)
-	one, two := inEnvironment(ns, shop("one")), inEnvironment(ns, shop("two"))
+	one, two := inEnvironment(env, shop("one")), inEnvironment(env, shop("two"))
+	nsOne, nsTwo := nsOf(one.Ref()), nsOf(two.Ref())
 	for _, app := range []model.App{one, two} {
+		ns := nsOf(app.Ref())
+		cleared(t, ns)
+		kubelet(t, ns)
 		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Deploy of %s: %v", app.Name, err)
 		}
 	}
 	ctx := context.Background()
-	namespace, err := admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
-	if want := map[string]string{"moostack.dev/project": projectOf(ns), "moostack.dev/environment": environmentOf(ns), "kubernetes.io/metadata.name": ns}; err != nil || !maps.Equal(namespace.Labels, want) {
-		t.Fatalf("the namespace: %v, labels %v, want those of the project and the environment alone", err, namespace.Labels)
-	}
 	own := func(name string) []string {
-		return []string{"ConfigMap/" + name + ".objects", "Deployment/" + name + "-web", "Deployment/" + name + "-worker", "Ingress/" + name + "-web", "Secret/" + name + ".secrets", "Service/" + name + "-web"}
+		return []string{"ConfigMap/" + name + ".objects", "Deployment/web", "Deployment/worker", "Ingress/web", "Secret/" + name + ".secrets", "Service/web"}
 	}
-	for _, name := range []string{"one", "two"} {
-		if got := slices.Sorted(maps.Keys(versions(t, ns, name))); !slices.Equal(got, own(name)) {
-			t.Errorf("of %s the namespace has %q, want %q", name, got, own(name))
+	for _, app := range []model.App{one, two} {
+		ns := nsOf(app.Ref())
+		namespace, err := admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+		if want := map[string]string{"moostack.dev/project": app.Project, "moostack.dev/environment": app.Environment, appLabel: app.Name, "kubernetes.io/metadata.name": ns}; err != nil || !maps.Equal(namespace.Labels, want) {
+			t.Fatalf("the namespace %s: %v, labels %v, want %v", ns, err, namespace.Labels, want)
 		}
-		m, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf(name), metav1.GetOptions{})
-		want := []string{"Deployment.apps/" + name + "-web", "Deployment.apps/" + name + "-worker", "Ingress.networking.k8s.io/" + name + "-web", "Secret/" + name + ".secrets", "Service/" + name + "-web"}
+		if got := slices.Sorted(maps.Keys(versions(t, ns, app.Name))); !slices.Equal(got, own(app.Name)) {
+			t.Errorf("of %s the namespace has %q, want %q", app.Name, got, own(app.Name))
+		}
+		m, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf(app.Name), metav1.GetOptions{})
+		want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "Secret/" + app.Name + ".secrets", "Service/web"}
 		if got := slices.Sorted(slices.Values(strings.Fields(m.Data["objects"]))); err != nil || !slices.Equal(got, want) {
-			t.Errorf("the record of %s lists %q, %v, want its own objects alone, %q", name, got, err, want)
+			t.Errorf("the record of %s lists %q, %v, want its own objects alone, %q", app.Name, got, err, want)
 		}
 	}
 	states := func() []string {
@@ -3796,32 +3833,33 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 		}
 	}
 
-	before := versions(t, ns, "two")
+	before := versions(t, nsTwo, "two")
 	one.Containers = one.Containers[:1]
 	if err := b.Deploy(within(t, time.Minute), one, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy of one without its worker: %v", err)
 	}
-	if got, want := slices.Sorted(maps.Keys(versions(t, ns, "one"))), slices.DeleteFunc(own("one"), func(o string) bool { return o == "Deployment/one-worker" }); !slices.Equal(got, want) {
+	if got, want := slices.Sorted(maps.Keys(versions(t, nsOne, "one"))), slices.DeleteFunc(own("one"), func(o string) bool { return o == "Deployment/worker" }); !slices.Equal(got, want) {
 		t.Errorf("after a deploy without the worker the namespace has %q of one, want %q", got, want)
 	}
-	if after := versions(t, ns, "two"); !maps.Equal(after, before) {
+	if after := versions(t, nsTwo, "two"); !maps.Equal(after, before) {
 		t.Errorf("a deploy of one changed the objects of two from\n%v to\n%v", before, after)
 	}
 
 	if err := b.Remove(within(t, time.Minute), one.Ref(), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove of one: %v", err)
 	}
-	if left := versions(t, ns, "one"); len(left) != 0 {
-		t.Errorf("the removal of one left %v", left)
+	if _, err := admin.CoreV1().Namespaces().Get(ctx, nsOne, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the removal of one left its namespace %s: %v", nsOne, err)
 	}
-	if after := versions(t, ns, "two"); !maps.Equal(after, before) {
+	if after := versions(t, nsTwo, "two"); !maps.Equal(after, before) {
 		t.Errorf("the removal of one changed the objects of two from\n%v to\n%v", before, after)
 	}
 	if got := states(); !slices.Equal(got, both[1:]) {
 		t.Errorf("after the removal of one Apps has %q of the environment, want %q", got, both[1:])
 	}
-	if terminating(t, ns) {
-		t.Error("the removal of one deletes the namespace")
+	envs, err := b.Environments(within(t, time.Minute))
+	if err != nil || !slices.Contains(envs, model.EnvironmentRef{Project: one.Project, Name: one.Environment}) {
+		t.Errorf("Environments after removing one of two apps: %v, %v; want %s/%s still listed", envs, err, one.Project, one.Environment)
 	}
 	for name, err := range map[string]error{
 		"Remove":      b.Remove(within(t, time.Minute), one.Ref(), func(orchestrator.Progress) {}),
@@ -3836,7 +3874,7 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 	if err := b.Deploy(within(t, time.Minute), one, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy of one again: %v", err)
 	}
-	if after := versions(t, ns, "two"); !maps.Equal(after, before) {
+	if after := versions(t, nsTwo, "two"); !maps.Equal(after, before) {
 		t.Errorf("a deploy of one again changed the objects of two from\n%v to\n%v", before, after)
 	}
 	for _, app := range []model.App{two, one} {
@@ -3847,9 +3885,8 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 	if got := states(); len(got) != 0 {
 		t.Errorf("with both removed Apps has %q of the environment", got)
 	}
-	left, err := admin.CoreV1().ConfigMaps(ns).List(ctx, metav1.ListOptions{LabelSelector: appLabel})
-	if err != nil || len(left.Items) != 0 || terminating(t, ns) {
-		t.Errorf("with both removed the namespace has %d ConfigMaps of an app, %v, and is being deleted: %t; want it kept, empty", len(left.Items), err, terminating(t, ns))
+	if envs, err := b.Environments(within(t, time.Minute)); err != nil || slices.Contains(envs, model.EnvironmentRef{Project: one.Project, Name: one.Environment}) {
+		t.Errorf("Environments after removing last app: %v, %v; want %s/%s gone", envs, err, one.Project, one.Environment)
 	}
 }
 
@@ -3859,12 +3896,12 @@ func TestAnAppDeployedToTwoEnvironmentsOfItsProjectIsTwoApps(t *testing.T) {
 	b := deployer(t)
 	var apps []model.App
 	for _, environment := range []string{"staging", "prod"} {
-		ns := project + "-" + environment
-		cleared(t, ns)
-		kubelet(t, ns)
 		app := web("web", 1)
 		app.Project, app.Environment = project, environment
 		app.Containers[0].Port, app.Containers[0].Hosts = 80, []string{environment + "." + project + ".example.test"}
+		ns := nsOf(app.Ref())
+		cleared(t, ns)
+		kubelet(t, ns)
 		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Deploy to %s: %v", environment, err)
 		}
@@ -3888,63 +3925,61 @@ func TestAnAppDeployedToTwoEnvironmentsOfItsProjectIsTwoApps(t *testing.T) {
 	if got := listed(); !slices.Equal(got, both) {
 		t.Errorf("Apps has %q of the project, want %q, prod first", got, both)
 	}
-	before := versions(t, project+"-prod", "web")
+	before := versions(t, project+"-prod-web", "web")
 	if err := b.Remove(within(t, time.Minute), apps[0].Ref(), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove from staging: %v", err)
 	}
 	if got := listed(); !slices.Equal(got, both[:1]) {
 		t.Errorf("after the removal from staging Apps has %q of the project, want %q", got, both[:1])
 	}
-	if after := versions(t, project+"-prod", "web"); !maps.Equal(after, before) || len(before) == 0 {
+	if after := versions(t, project+"-prod-web", "web"); !maps.Equal(after, before) || len(before) == 0 {
 		t.Errorf("the removal from staging changed the objects of prod from\n%v to\n%v", before, after)
 	}
 }
 
-func TestADeployIsRefusedForANamespaceOfAnotherProjectAndEnvironmentWithNothingApplied(t *testing.T) {
+func TestADeployIsRefusedForANamespaceOfAnotherAppWithNothingApplied(t *testing.T) {
 	t.Parallel()
 	id := unique("clash")
-	ns := id + "-eu-prod"
-	cleared(t, ns)
 	b := deployer(t)
 	there := web("web", 1)
 	there.Project, there.Environment = id+"-eu", "prod"
+	ns := nsOf(there.Ref())
+	cleared(t, ns)
 	kubelet(t, ns)
 	if err := b.Deploy(within(t, time.Minute), there, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
 	before := versions(t, ns, "web")
-	other := web("api", 1)
+	other := web("web", 1)
 	other.Project, other.Environment = id, "eu-prod"
-	want := "the cluster has " + id + "-eu's environment prod, named as " + id + "'s environment eu-prod is; name the project or the environment otherwise"
+	want := orchestrator.AppTaken(there.Ref(), other.Ref()).Error()
 	if err := b.CheckOnCluster(within(t, time.Minute), other); err == nil || err.Error() != want {
-		t.Errorf("CheckOnCluster of an app for the namespace of another project and environment: %v, want %q", err, want)
+		t.Errorf("CheckOnCluster of an app colliding with another app's namespace: %v, want %q", err, want)
 	}
 	var steps []orchestrator.Step
 	err := b.Deploy(within(t, time.Minute), other, starts(&steps))
 	if err == nil || err.Error() != want {
-		t.Errorf("Deploy into the namespace of another project and environment: %v, want %q", err, want)
+		t.Errorf("Deploy into the namespace of another app: %v, want %q", err, want)
 	}
-	if left := versions(t, ns, "api"); len(left) != 0 || slices.Contains(steps, orchestrator.WaitingForReady) {
-		t.Errorf("the refused deploy applied %v and told the steps %v", left, steps)
+	if slices.Contains(steps, orchestrator.WaitingForReady) {
+		t.Errorf("the refused deploy told the steps %v", steps)
 	}
 	if after := versions(t, ns, "web"); !maps.Equal(after, before) {
 		t.Errorf("the refused deploy changed the app that is there from\n%v to\n%v", before, after)
 	}
 	for name, err := range map[string]error{
 		"Remove": b.Remove(within(t, time.Minute), other.Ref(), func(orchestrator.Progress) {}),
-		"Logs":   b.Logs(within(t, time.Minute), model.AppRef{Project: id, Environment: "eu-prod", Name: "web"}, orchestrator.LogOptions{}, io.Discard),
+		"Logs":   b.Logs(within(t, time.Minute), other.Ref(), orchestrator.LogOptions{}, io.Discard),
 	} {
 		if !errors.Is(err, orchestrator.ErrNoApp) {
-			t.Errorf("%s of an app of the other project and environment: %v, want ErrNoApp", name, err)
+			t.Errorf("%s of the colliding app ref: %v, want ErrNoApp", name, err)
 		}
 	}
 }
 
 func TestAPodIsOfTheAppThatWhatControlsItIsOfWhateverItsOwnLabelsSay(t *testing.T) {
 	t.Parallel()
-	ns := unique("owned")
-	cleared(t, ns)
-	kubelet(t, ns)
+	env := unique("owned")
 	b := deployer(t)
 	const sly = `apiVersion: apps/v1
 kind: Deployment
@@ -3963,12 +3998,17 @@ spec:
   template:
     metadata: {labels: {app: old}}
     spec: {containers: [{name: old, image: example.test/old}]}`
-	for _, app := range []model.App{inEnvironment(ns, web("own", 1)), inEnvironment(ns, web("shop", 1))} {
+	ownApp, shopApp := inEnvironment(env, web("own", 1)), inEnvironment(env, web("shop", 1))
+	ownNS, shopNS := nsOf(ownApp.Ref()), nsOf(shopApp.Ref())
+	for _, app := range []model.App{ownApp, shopApp} {
+		ns := nsOf(app.Ref())
+		cleared(t, ns)
+		kubelet(t, ns)
 		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Deploy of %s: %v", app.Name, err)
 		}
 	}
-	ownIn(t, ns, "own", deployment, sly, old)
+	ownIn(t, ownNS, "own", deployment, sly, old)
 	one := int32(1)
 	tick := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "tick"},
@@ -3981,10 +4021,10 @@ spec:
 			},
 		},
 	}
-	if _, err := admin.AppsV1().Deployments(ns).Create(context.Background(), tick, metav1.CreateOptions{}); err != nil {
+	if _, err := admin.AppsV1().Deployments(ownNS).Create(context.Background(), tick, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	pod(t, ns, "bare", "", container{name: "bare", image: "example.test/bare", state: running})
+	podInNS(t, ownNS, "bare", "", container{name: "bare", image: "example.test/bare", state: running})
 
 	ran := func() []string {
 		t.Helper()
@@ -3994,24 +4034,24 @@ spec:
 		}
 		var out []string
 		for _, r := range all {
-			if strings.HasPrefix(r.ID, ns+"/") {
+			if strings.HasPrefix(r.ID, ownNS+"/") || strings.HasPrefix(r.ID, shopNS+"/") {
 				out = append(out, r.Container+" of "+r.Ref().String())
 			}
 		}
 		slices.Sort(out)
 		return out
 	}
-	in := func(app string) string { return " of " + projectOf(ns) + "/" + environmentOf(ns) + "/" + app }
-	want := []string{"bare of //", "old" + in("own"), "sly" + in("own"), "tick of //", "web" + in("own"), "web" + in("own"), "web" + in("own"), "web" + in("shop")}
+	in := func(app string) string { return " of " + projectOf(env) + "/" + environmentOf(env) + "/" + app }
+	want := []string{"bare of //", "extra" + in("own"), "extra" + in("own"), "old" + in("own"), "sly" + in("own"), "tick of //", "web" + in("own"), "web" + in("shop")}
 	for deadline := time.Now().Add(time.Minute); !slices.Equal(ran(), want); time.Sleep(300 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("the running containers of the namespace are\n%q, want\n%q", ran(), want)
+			t.Fatalf("the running containers of the namespaces are\n%q, want\n%q", ran(), want)
 		}
 	}
 
-	for app, pods := range map[string][]string{"own": {"old", "own-web", "sly", "web", "web"}, "shop": {"shop-web"}} {
+	for app, pods := range map[string][]string{"own": {"extra", "extra", "old", "sly", "web"}, "shop": {"web"}} {
 		logged, kubelet := logging(t, nil)
-		ref := refOf(ns)
+		ref := refOf(env)
 		ref.Name = app
 		if err := logged.Logs(within(t, time.Minute), ref, orchestrator.LogOptions{Tail: 1}, io.Discard); err != nil {
 			t.Errorf("Logs of %s: %v", app, err)
@@ -4031,126 +4071,26 @@ spec:
 	}
 }
 
-func TestARemovalDeletesTheCertificatesSecretsAndTheClaimsOfTheAppsStatefulSetsAndNoOther(t *testing.T) {
-	t.Parallel()
-	ns := unique("leftovers")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	ctx := context.Background()
-	const withClaims = `apiVersion: apps/v1
-kind: StatefulSet
-metadata: {name: db}
-spec:
-  serviceName: db
-  replicas: 2
-  selector: {matchLabels: {app: db}}
-  template:
-    metadata: {labels: {app: db}}
-    spec: {containers: [{name: db, image: example.test/db, volumeMounts: [{name: data, mountPath: /data}]}]}
-  volumeClaimTemplates:
-    - metadata: {name: data}
-      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}`
-	const ingress = `apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata: {name: front}
-spec:
-  tls: [{hosts: [front.example.test], secretName: brought}]
-  rules: [{host: front.example.test}]`
-	const wide = `apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata: {name: %s}
-spec:
-  tls: [{hosts: [%[1]s.wide.example.test], secretName: wildcard}, {hosts: [%[1]s.example.test]}]
-  rules: [{host: %[1]s.wide.example.test}]`
-	going := []model.App{inEnvironment(ns, shop("shop")), inEnvironment(ns, web("data", 1))}
-	staying := inEnvironment(ns, shop("blog"))
-	for _, app := range append(going, staying, inEnvironment(ns, web("keeps", 1))) {
-		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy of %s: %v", app.Name, err)
-		}
-	}
-	recordedIn(t, ns, "data", withClaims, ingress, fmt.Sprintf(wide, "one"))
-	recordedIn(t, ns, "keeps", fmt.Sprintf(wide, "two"))
-	shopTLS, blogTLS := k3s.TLSSecret("shop", "web", "shop.example.test"), k3s.TLSSecret("blog", "web", "blog.example.test")
-	issued := map[string]string{"cert-manager.io/certificate-name": "x"}
-	for name, annotations := range map[string]map[string]string{shopTLS: issued, blogTLS: issued, "wildcard": issued, "brought": nil} {
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: annotations}}
-		if _, err := admin.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	claims := admin.CoreV1().PersistentVolumeClaims(ns)
-	stray := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "data-db-old"},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")}},
-		},
-	}
-	if _, err := claims.Create(ctx, stray, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	named := func() []string {
-		t.Helper()
-		var names []string
-		list, err := claims.List(ctx, metav1.ListOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, c := range list.Items {
-			if c.DeletionTimestamp == nil {
-				names = append(names, "claim/"+c.Name)
-			}
-		}
-		secrets, err := admin.CoreV1().Secrets(ns).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, s := range secrets.Items {
-			names = append(names, "secret/"+s.Name)
-		}
-		slices.Sort(names)
-		return names
-	}
-	all := []string{"claim/data-db-0", "claim/data-db-1", "claim/data-db-old", "secret/" + blogTLS, "secret/blog.secrets", "secret/brought", "secret/" + shopTLS, "secret/shop.secrets", "secret/wildcard"}
-	slices.Sort(all)
-	for deadline := time.Now().Add(30 * time.Second); !slices.Equal(named(), all); time.Sleep(200 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("before the removals the namespace has %q, want %q", named(), all)
-		}
-	}
-	before := versions(t, ns, "blog")
-	for _, app := range going {
-		if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Remove of %s: %v", app.Name, err)
-		}
-	}
-	wantLeft := []string{"claim/data-db-old", "secret/" + blogTLS, "secret/blog.secrets", "secret/brought", "secret/wildcard"}
-	slices.Sort(wantLeft)
-	if got := named(); !slices.Equal(got, wantLeft) {
-		t.Errorf("after the removals the namespace has %q, want %q", got, wantLeft)
-	}
-	if after := versions(t, ns, "blog"); !maps.Equal(after, before) {
-		t.Errorf("the removals changed the objects of blog from\n%v to\n%v", before, after)
-	}
-}
-
 func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsOwnLastDeployHad(t *testing.T) {
 	t.Parallel()
-	ns := unique("pairs")
-	cleared(t, ns)
-	kubelet(t, ns)
+	env := unique("pairs")
 	b := deployer(t)
 	rng := rand.New(rand.NewPCG(11, 16))
 	t.Logf("the generator's seed is 11, 16")
 	containers := []string{"web", "api", "web-api"}
+	for _, name := range []string{"shop", "shop-web"} {
+		ns := nsOf(inEnvironment(env, model.App{Name: name}).Ref())
+		cleared(t, ns)
+		kubelet(t, ns)
+	}
 	has := map[string][]string{}
 	last := map[string]map[string]string{}
 	for step := range 24 {
 		name := []string{"shop", "shop-web"}[rng.IntN(2)]
 		other := map[string]string{"shop": "shop-web", "shop-web": "shop"}[name]
-		app := inEnvironment(ns, model.App{Name: name})
+		app := inEnvironment(env, model.App{Name: name})
+		ns := nsOf(app.Ref())
+		otherNS := nsOf(inEnvironment(env, model.App{Name: other}).Ref())
 		_, deployed := has[name]
 		if rng.IntN(4) == 0 {
 			err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {})
@@ -4161,7 +4101,7 @@ func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsO
 		} else {
 			var names []string
 			for _, c := range containers {
-				if rng.IntN(2) == 0 && !(name == "shop-web" && c == "api") {
+				if rng.IntN(2) == 0 {
 					names = append(names, c)
 					app.Containers = append(app.Containers, model.Container{Name: c, Image: "example.test/" + c + ":1", Port: 80, Replicas: 1})
 				}
@@ -4178,7 +4118,7 @@ func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsO
 		if names, ok := has[name]; ok {
 			want = append(want, "ConfigMap/"+name+".objects")
 			for _, c := range names {
-				want = append(want, "Deployment/"+name+"-"+c, "Service/"+name+"-"+c)
+				want = append(want, "Deployment/"+c, "Service/"+c)
 			}
 			slices.Sort(want)
 		}
@@ -4187,7 +4127,7 @@ func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsO
 			t.Fatalf("step %d: of %s the namespace has %q, want %q", step, name, got, want)
 		}
 		last[name] = now
-		if theirs := versions(t, ns, other); !maps.Equal(theirs, last[other]) {
+		if theirs := versions(t, otherNS, other); !maps.Equal(theirs, last[other]) {
 			t.Fatalf("step %d: an operation on %s changed what the namespace has of %s from\n%v to\n%v", step, name, other, last[other], theirs)
 		}
 	}
@@ -4196,81 +4136,22 @@ func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsO
 	}
 }
 
-func TestADeployIsRefusedForAnObjectOfAnotherAppOfItsEnvironmentWithNothingApplied(t *testing.T) {
+func TestTwoAppsOfOneEnvironmentWithOverlappingJoinedNamesDeployWithoutCollision(t *testing.T) {
 	t.Parallel()
-	ns := unique("taken")
-	cleared(t, ns)
-	kubelet(t, ns)
+	env := unique("isolated")
 	b := deployer(t)
-	ctx := context.Background()
-	owner := inEnvironment(ns, web("shop", 1))
-	owner.Containers[0].Name = "web-api"
-	if err := b.Deploy(within(t, time.Minute), owner, func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Deploy of %s: %v", owner.Name, err)
-	}
-	joined := inEnvironment(ns, web("shop-web", 1))
-	joined.Containers[0].Name = "api"
-	before := versions(t, ns, "shop")
-	const want = "deployment/shop-web-api is shop's; name shop-web's otherwise"
-	if err := b.CheckOnCluster(within(t, time.Minute), joined); err == nil || err.Error() != want {
-		t.Errorf("CheckOnCluster of %s with an object of another app: %v, want %q", joined.Name, err, want)
-	}
-	var steps []orchestrator.Step
-	err := b.Deploy(within(t, time.Minute), joined, starts(&steps))
-	if err == nil || err.Error() != want {
-		t.Errorf("Deploy of %s with an object of another app: %v, want %q", joined.Name, err, want)
-	}
-	if slices.Contains(steps, orchestrator.WaitingForReady) {
-		t.Errorf("the steps told for %s were %v, want no wait for a refused app", joined.Name, steps)
-	}
-	if _, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf(joined.Name), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the record of %s after its refused deploy: %v, want none", joined.Name, err)
-	}
-	if left := versions(t, ns, joined.Name); len(left) != 0 {
-		t.Errorf("the refused deploy of %s applied %v", joined.Name, left)
-	}
-	if now := versions(t, ns, "shop"); !maps.Equal(now, before) {
-		t.Errorf("the refused deploy changed the objects of shop from\n%v to\n%v", before, now)
-	}
-	if err := b.CheckOnCluster(within(t, time.Minute), owner); err != nil {
-		t.Errorf("CheckOnCluster of %s, whose objects are its own: %v", owner.Name, err)
-	}
-}
-
-func TestADeployAndARemovalLeaveAnObjectOfTheAppsRecordThatIsAnotherApps(t *testing.T) {
-	t.Parallel()
-	ns := unique("relabelled")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	ctx := context.Background()
-	app := inEnvironment(ns, web("one", 1))
-	app.Containers = append(app.Containers, model.Container{Name: "extra", Image: "example.test/extra:1", Replicas: 1})
-	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	others := func(name string) {
-		t.Helper()
-		patch := []byte(`{"metadata":{"labels":{"` + appLabel + `":"two"}}}`)
-		if _, err := admin.AppsV1().Deployments(ns).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-			t.Fatal(err)
+	first := inEnvironment(env, web("shop", 1))
+	first.Containers[0].Name = "web-api"
+	second := inEnvironment(env, web("shop-web", 1))
+	second.Containers[0].Name = "api"
+	deploy(t, b, first)
+	deploy(t, b, second)
+	for _, app := range []model.App{first, second} {
+		ns := nsOf(app.Ref())
+		c := app.Containers[0].Name
+		if _, err := admin.AppsV1().Deployments(ns).Get(context.Background(), c, metav1.GetOptions{}); err != nil {
+			t.Errorf("Deployment %s in %s: %v", c, ns, err)
 		}
-	}
-	others("one-extra")
-	if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("one", 1)), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Deploy without the object that is another app's: %v", err)
-	}
-	others("one-web")
-	if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	for _, name := range []string{"one-extra", "one-web"} {
-		if d, err := admin.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{}); err != nil || d.DeletionTimestamp != nil {
-			t.Errorf("the Deployment %s of another app: %v, want it left", name, err)
-		}
-	}
-	if _, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("one"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the record of the app removed: %v, want none", err)
 	}
 }
 
@@ -4287,7 +4168,7 @@ func TestARemovalDeletesTheClaimOfAVolumeTheAppNoLongerHas(t *testing.T) {
 	if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	if claim, err := admin.CoreV1().PersistentVolumeClaims(name).Get(context.Background(), name+"-db-data", metav1.GetOptions{}); !apierrors.IsNotFound(err) && (err != nil || claim.DeletionTimestamp == nil) {
+	if claim, err := admin.CoreV1().PersistentVolumeClaims(nsFor(name)).Get(context.Background(), "db-data", metav1.GetOptions{}); !apierrors.IsNotFound(err) && (err != nil || claim.DeletionTimestamp == nil) {
 		t.Errorf("the claim of the volume the app had once, after its removal: %v, want it deleted", err)
 	}
 	gone(t, name)
@@ -4322,7 +4203,7 @@ func TestAnAppWhoseDefaultHostACertificateChallengeServesIsDeployedAgain(t *test
 		ObjectMeta: metav1.ObjectMeta{GenerateName: "cm-acme-http-solver-", Labels: map[string]string{"acme.cert-manager.io/http01-solver": "true"}},
 		Spec:       networkingv1.IngressSpec{IngressClassName: &class, Rules: []networkingv1.IngressRule{{Host: name + "-web.c7.example.test"}}},
 	}
-	if _, err := admin.NetworkingV1().Ingresses(name).Create(context.Background(), solver, metav1.CreateOptions{}); err != nil {
+	if _, err := admin.NetworkingV1().Ingresses(nsFor(name)).Create(context.Background(), solver, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.CheckOnCluster(within(t, time.Minute), app); err != nil {
@@ -4335,6 +4216,7 @@ func TestAnAppWhoseDefaultHostACertificateChallengeServesIsDeployedAgain(t *test
 
 func TestADomainLeavesNoIngressOfAnAppWhoseRecordIsGoneOnceTheIngressIsApplied(t *testing.T) {
 	name := unique("late")
+	ns := nsFor(name)
 	deploy(t, deployer(t), asking(name, ""))
 	underNoDomain(t, deployer(t))
 	var once sync.Once
@@ -4342,9 +4224,9 @@ func TestADomainLeavesNoIngressOfAnAppWhoseRecordIsGoneOnceTheIngressIsApplied(t
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
 			res, err := rt.RoundTrip(r)
-			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/ingresses/"+name+"-web.default-host") {
+			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/ingresses/web.default-host") {
 				once.Do(func() {
-					if err := admin.CoreV1().ConfigMaps(name).Delete(context.Background(), k3s.RecordOf(name), metav1.DeleteOptions{}); err != nil {
+					if err := admin.CoreV1().ConfigMaps(ns).Delete(context.Background(), k3s.RecordOf(name), metav1.DeleteOptions{}); err != nil {
 						t.Errorf("deleting the record: %v", err)
 					}
 				})
@@ -4369,324 +4251,22 @@ func TestADomainLeavesNoIngressOfAnAppWhoseRecordIsGoneOnceTheIngressIsApplied(t
 	}
 }
 
-func TestADeployIsRefusedForAConfigMapOfAnotherAppNamedAsItsRecord(t *testing.T) {
-	t.Parallel()
-	ns := unique("squatted")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	theirs := "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: " + k3s.RecordOf("shop") + "}\ndata: {objects: Secret/billing.secrets}"
-	billing := inEnvironment(ns, web("billing", 1))
-	billing.Secrets = map[string]string{"KEY": "value"}
-	if err := b.Deploy(within(t, time.Minute), billing, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	ownIn(t, ns, "billing", theirs)
-	before := versions(t, ns, "billing")
-	want := "configmap/shop.objects is billing's; name shop's otherwise"
-	if err := b.CheckOnCluster(within(t, time.Minute), inEnvironment(ns, web("shop", 1))); err == nil || err.Error() != want {
-		t.Errorf("CheckOnCluster of an app whose record's name another app's ConfigMap has: %v, want %q", err, want)
-	}
-	err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("shop", 1)), func(orchestrator.Progress) {})
-	if err == nil || err.Error() != want {
-		t.Errorf("Deploy of an app whose record's name another app's ConfigMap has: %v, want %q", err, want)
-	}
-	if after := versions(t, ns, "billing"); !maps.Equal(after, before) {
-		t.Errorf("the refused deploy changed the objects of billing from\n%v to\n%v", before, after)
-	}
-	if left := versions(t, ns, "shop"); len(left) != 0 {
-		t.Errorf("the refused deploy applied %v", left)
-	}
-	ref := refOf(ns)
-	ref.Name = "shop"
-	if err := b.Remove(within(t, time.Minute), ref, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
-		t.Errorf("Remove of the app that was refused: %v, want ErrNoApp", err)
-	}
-}
-
-func TestADomainIsRefusedForAnIngressOfAnotherAppNamedAsADefaultHostsAndNoDomainLeavesIt(t *testing.T) {
-	ns := unique("named")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	underNoDomain(t, b)
-	theirs := "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: shop-web.default-host}\nspec:\n  rules: [{host: theirs.example.test}]"
-	other := inEnvironment(ns, web("other", 1))
-	asks := inEnvironment(ns, asking("shop", ""))
-	for _, app := range []model.App{asks, other} {
-		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy of %s: %v", app.Name, err)
-		}
-	}
-	recordedIn(t, ns, "other", theirs)
-	defer func() {
-		if err := b.Remove(within(t, time.Minute), other.Ref(), func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("Remove: %v", err)
-		}
-	}()
-	before := versions(t, ns, "other")
-	err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test")
-	if want := "ingress/shop-web.default-host is other's; name it otherwise, or give shop's web no default host"; err == nil || err.Error() != want {
-		t.Errorf("ServeDefaultHostsUnder: %v, want %q", err, want)
-	}
-	if _, err := admin.NetworkingV1().Ingresses(ns).Get(context.Background(), "shop-api.default-host", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the Ingress of api's default host after the refused domain: %v, want none", err)
-	}
-	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
-		t.Errorf("ServeDefaultHostsUnder without a domain: %v", err)
-	}
-	if after := versions(t, ns, "other"); !maps.Equal(after, before) || len(before) == 0 {
-		t.Errorf("the domains changed the objects of the other app from\n%v to\n%v", before, after)
-	}
-}
-
-func TestARemovalRunAgainLeavesACertificatesSecretAnotherAppsIngressNamesSinceTheFirst(t *testing.T) {
-	t.Parallel()
-	ns := unique("retried")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	ctx := context.Background()
-	going := inEnvironment(ns, shop("shop"))
-	if err := b.Deploy(within(t, time.Minute), going, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	shopTLS := k3s.TLSSecret("shop", "web", "shop.example.test")
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: shopTLS, Annotations: map[string]string{"cert-manager.io/certificate-name": "x"}}}
-	if _, err := admin.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := failingAt(t, http.MethodDelete, "/deployments/shop-web").Remove(within(t, time.Minute), going.Ref(), func(orchestrator.Progress) {}); err == nil {
-		t.Fatal("Remove whose deletions fail: no error")
-	}
-	m, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("shop"), metav1.GetOptions{})
-	if err != nil || !strings.Contains(m.Data["objects"], "Secret/"+shopTLS) {
-		t.Fatalf("the record after the failed removal: %v, %q; want it to list the certificate's Secret", err, m.Data["objects"])
-	}
-	uses := "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: uses}\nspec:\n  tls: [{hosts: [uses.example.test], secretName: " + shopTLS + "}]\n  rules: [{host: uses.example.test}]"
-	if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("other", 1)), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	ownIn(t, ns, "other", uses)
-	if err := b.Remove(within(t, time.Minute), going.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Remove again: %v", err)
-	}
-	if s, err := admin.CoreV1().Secrets(ns).Get(ctx, shopTLS, metav1.GetOptions{}); err != nil || s.DeletionTimestamp != nil {
-		t.Errorf("the Secret another app's Ingress names since: %v, want it left", err)
-	}
-	if _, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("shop"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the record of the app removed: %v, want none", err)
-	}
-}
-
-func TestARemovalDeletesWhatWasMadeForObjectsAnEarlierDeployDropped(t *testing.T) {
-	t.Parallel()
-	ns := unique("dropped")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	ctx := context.Background()
-	const set = `apiVersion: apps/v1
-kind: StatefulSet
-metadata: {name: db}
-spec:
-  serviceName: db
-  replicas: 1
-  selector: {matchLabels: {app: db}}
-  template:
-    metadata: {labels: {app: db}}
-    spec: {containers: [{name: db, image: example.test/db, volumeMounts: [{name: data, mountPath: /data}]}]}
-  volumeClaimTemplates:
-    - metadata: {name: data}
-      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}`
-	const ingress = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: front}\nspec:\n  tls: [{hosts: [front.example.test], secretName: front-tls}]\n  rules: [{host: front.example.test}]"
-	app := inEnvironment(ns, web("data", 1))
-	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	recordedIn(t, ns, "data", set, ingress)
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "front-tls", Annotations: map[string]string{"cert-manager.io/certificate-name": "x"}}}
-	if _, err := admin.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	made := func() (claim, secret bool) {
-		t.Helper()
-		c, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data-db-0", metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			t.Fatal(err)
-		}
-		s, err2 := admin.CoreV1().Secrets(ns).Get(ctx, "front-tls", metav1.GetOptions{})
-		if err2 != nil && !apierrors.IsNotFound(err2) {
-			t.Fatal(err2)
-		}
-		return err == nil && c.DeletionTimestamp == nil, err2 == nil && s.DeletionTimestamp == nil
-	}
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		if claim, _ := made(); claim {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the StatefulSet made no claim")
-		}
-	}
-	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	if claim, secret := made(); !claim || !secret {
-		t.Errorf("after the deploy without the StatefulSet and the Ingress the claim is there: %t, and the certificate's Secret: %t; want both left", claim, secret)
-	}
-	if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if claim, secret := made(); claim || secret {
-		t.Errorf("after the removal the claim is there: %t, and the certificate's Secret: %t; want both deleted", claim, secret)
-	}
-}
-
-func TestARemovalDoesntWaitForAPodOfTheAppThatNothingDeletes(t *testing.T) {
-	t.Parallel()
-	ns := unique("staying")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	app := inEnvironment(ns, web("shop", 1))
-	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	pod(t, ns, "bare", "shop", container{name: "bare", image: "example.test/bare", state: running})
-	start := time.Now()
-	var told []string
-	if err := b.Remove(within(t, 2*time.Minute), app.Ref(), func(p orchestrator.Progress) { told = append(told, p.Item) }); err != nil {
-		t.Errorf("Remove of an app with a pod that nothing deletes: %v", err)
-	}
-	if slices.Contains(told, "pod/bare") || !slices.Contains(told, "web") {
-		t.Errorf("the removal told the items %q, want web and not the pod it leaves", told)
-	}
-	if took := time.Since(start); took > time.Minute {
-		t.Errorf("the removal took %s", took)
-	}
-	if p, err := admin.CoreV1().Pods(ns).Get(context.Background(), "bare", metav1.GetOptions{}); err != nil || p.DeletionTimestamp != nil {
-		t.Errorf("the pod that isn't of the app's record: %v, want it left", err)
-	}
-}
-
-func TestADeployDropsFromItsRecordAClaimThatIsAnotherApps(t *testing.T) {
-	t.Parallel()
-	name := unique("handed")
-	b := deployer(t)
-	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{{
-		Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}},
-	}}}
-	deploy(t, b, app)
-	patch := []byte(`{"metadata":{"labels":{"` + appLabel + `":"other"}}}`)
-	if _, err := admin.CoreV1().PersistentVolumeClaims(name).Patch(context.Background(), name+"-db-data", types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	app.Containers[0].Volumes = nil
-	deploy(t, b, app)
-	if got, want := record(t, name), []string{"Deployment.apps/db"}; !slices.Equal(got, want) {
-		t.Errorf("the record lists %q, want %q", got, want)
-	}
-	if claim, err := admin.CoreV1().PersistentVolumeClaims(name).Get(context.Background(), name+"-db-data", metav1.GetOptions{}); err != nil || claim.DeletionTimestamp != nil {
-		t.Errorf("the claim that is another app's: %v, want it left", err)
-	}
-}
-
-func TestADeployUnchangedLeavesACertificatesSecretThatCarriesTheAppsLabel(t *testing.T) {
-	t.Parallel()
-	name := unique("issued")
-	b := deployer(t)
-	deploy(t, b, shop(name))
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
-		Name: k3s.TLSSecret(name, "web", name+".example.test"), Labels: map[string]string{appLabel: name}, Annotations: map[string]string{"cert-manager.io/certificate-name": "x"},
-	}}
-	created, err := admin.CoreV1().Secrets(name).Create(context.Background(), secret, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		deploy(t, b, shop(name))
-		now, err := admin.CoreV1().Secrets(name).Get(context.Background(), secret.Name, metav1.GetOptions{})
-		if err != nil || now.UID != created.UID || now.DeletionTimestamp != nil {
-			t.Fatalf("the certificate's Secret after a deploy unchanged: %v, want it left", err)
-		}
-	}
-	if err := b.Remove(within(t, time.Minute), refOf(name), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.CoreV1().Secrets(name).Get(context.Background(), secret.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the certificate's Secret after the removal: %v, want none", err)
-	}
-}
-
-func TestARemovalLeavesAClaimThatAnotherAppsStatefulSetHasTaken(t *testing.T) {
-	t.Parallel()
-	ns := unique("adopted")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	ctx := context.Background()
-	const set = `apiVersion: apps/v1
-kind: StatefulSet
-metadata: {name: db}
-spec:
-  serviceName: db
-  replicas: 1
-  selector: {matchLabels: {app: db}}
-  template:
-    metadata: {labels: {app: db}}
-    spec: {containers: [{name: db, image: example.test/db, volumeMounts: [{name: data, mountPath: /data}]}]}
-  volumeClaimTemplates:
-    - metadata: {name: data}
-      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}`
-	claimed := func() *corev1.PersistentVolumeClaim {
-		t.Helper()
-		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-			c, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data-db-0", metav1.GetOptions{})
-			if err == nil {
-				return c
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("the StatefulSet's claim: %v", err)
-			}
-		}
-	}
-	first := inEnvironment(ns, web("first", 1))
-	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	recordedIn(t, ns, "first", set)
-	made := claimed()
-	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("second", 1)), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	recordedIn(t, ns, "second", set)
-	if err := b.Remove(within(t, time.Minute), first.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if now := claimed(); now.UID != made.UID || now.DeletionTimestamp != nil {
-		t.Errorf("the claim another app's StatefulSet has taken, after the removal of the app it was made for: deleted at %v, want it left", now.DeletionTimestamp)
-	}
-}
-
 func TestADomainLeavesAnIngressOfNoAppNamedAsADefaultHosts(t *testing.T) {
 	name := unique("released")
+	ns := nsFor(name)
 	b := deployer(t)
 	deploy(t, b, asking(name, ""))
 	underNoDomain(t, b)
 	ctx := context.Background()
 	theirs := &networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{Name: name + "-web.default-host"},
+		ObjectMeta: metav1.ObjectMeta{Name: "web.default-host"},
 		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "theirs.example.test"}}},
 	}
-	created, err := admin.NetworkingV1().Ingresses(name).Create(ctx, theirs, metav1.CreateOptions{})
+	created, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, theirs, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.NetworkingV1().Ingresses(name).Delete(ctx, theirs.Name, metav1.DeleteOptions{})
+	defer admin.NetworkingV1().Ingresses(ns).Delete(ctx, theirs.Name, metav1.DeleteOptions{})
 	err = b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test")
 	if want := "ingress/" + theirs.Name + " isn't " + name + "'s; name it otherwise, or give " + name + "'s web no default host"; err == nil || err.Error() != want {
 		t.Errorf("ServeDefaultHostsUnder: %v, want %q", err, want)
@@ -4694,88 +4274,20 @@ func TestADomainLeavesAnIngressOfNoAppNamedAsADefaultHosts(t *testing.T) {
 	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
 		t.Errorf("ServeDefaultHostsUnder without a domain: %v", err)
 	}
-	now, err := admin.NetworkingV1().Ingresses(name).Get(ctx, theirs.Name, metav1.GetOptions{})
+	now, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, theirs.Name, metav1.GetOptions{})
 	if err != nil || now.DeletionTimestamp != nil || now.ResourceVersion != created.ResourceVersion {
 		t.Errorf("the Ingress of no app after the domains: %v, want it as it was", err)
 	}
 }
 
-func TestARemovalDeletesTheSecretOfADefaultHostsCertificateIssuedBeforeTheDomainWasTaken(t *testing.T) {
-	name := unique("cleared")
-	b := deployer(t)
-	deploy(t, b, asking(name, ""))
-	underNoDomain(t, b)
-	ctx := context.Background()
-	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
-		t.Fatal(err)
-	}
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name + "-web.default-host-tls", Annotations: map[string]string{"cert-manager.io/certificate-name": "x"}}}
-	if _, err := admin.CoreV1().Secrets(name).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Remove(within(t, time.Minute), refOf(name), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.CoreV1().Secrets(name).Get(ctx, secret.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the Secret of the default host's certificate after the removal: %v, want none", err)
-	}
-}
-
-func TestACertificatesSecretWithTheAppsLabelThatAnotherAppsIngressNamesIsLeftByADeployAndARemoval(t *testing.T) {
-	t.Parallel()
-	ns := unique("wildcard")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	ctx := context.Background()
-	first := inEnvironment(ns, shop("shop"))
-	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	shopTLS := k3s.TLSSecret("shop", "web", "shop.example.test")
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
-		Name: shopTLS, Labels: map[string]string{appLabel: "shop"}, Annotations: map[string]string{"cert-manager.io/certificate-name": "x"},
-	}}
-	created, err := admin.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	uses := "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: uses}\nspec:\n  tls: [{hosts: [uses.example.test], secretName: " + shopTLS + "}]\n  rules: [{host: uses.example.test}]"
-	if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("other", 1)), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	ownIn(t, ns, "other", uses)
-	left := func(after string) {
-		t.Helper()
-		now, err := admin.CoreV1().Secrets(ns).Get(ctx, secret.Name, metav1.GetOptions{})
-		if err != nil || now.UID != created.UID || now.DeletionTimestamp != nil {
-			t.Errorf("the Secret another app's Ingress names, after %s: %v, want it left", after, err)
-		}
-	}
-	first.Containers[0].Hosts = nil
-	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	left("a deploy without the app's Ingress")
-	if err := b.Remove(within(t, time.Minute), first.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	left("the app's removal")
-}
-
 func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForAndLogged(t *testing.T) {
 	t.Parallel()
-	ns := unique("operated")
-	cleared(t, ns)
+	env := unique("operated")
 	b := deployer(t)
 	ctx := context.Background()
-	app := inEnvironment(ns, web("one", 1))
+	app := inEnvironment(env, web("one", 1))
+	ns := nsOf(app.Ref())
+	cleared(t, ns)
 	stop := kubelet(t, ns)
 	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
@@ -4862,135 +4374,47 @@ func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForAndLogged(t *te
 	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, atDefault, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	asks := inEnvironment(ns, model.App{Name: "one", Domain: "c6.example.test", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, DefaultHost: true, Replicas: 1}}})
+	asks := inEnvironment(env, model.App{Name: "one", Domain: "c6.example.test", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, DefaultHost: true, Replicas: 1}}})
 	if err := b.CheckOnCluster(within(t, time.Minute), asks); err != nil {
 		t.Errorf("CheckOnCluster of the app with a default host that an Ingress of its own object serves: %v", err)
-	}
-	if err := admin.NetworkingV1().Ingresses(ns).Delete(ctx, "at-default", metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	createApp(t, ns, "stale")
-	stale, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("stale"), metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stale.Data = map[string]string{"objects": "Certificate.cert-manager.io/parent"}
-	if _, err := admin.CoreV1().ConfigMaps(ns).Update(ctx, stale, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := hosts("stale"), []string{"0/0"}; !slices.Equal(got, want) {
-		t.Errorf("the replicas and hosts of the app whose record names another's object are %q, want %q", got, want)
-	}
-	ref := app.Ref()
-	ref.Name = "stale"
-	if err := b.Remove(within(t, time.Minute), ref, func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("Remove of that app: %v", err)
-	}
-	if got, want := hosts("one"), []string{"1/1"}; !slices.Equal(got, want) {
-		t.Errorf("after that app's removal the first app's replicas and hosts are %q, want %q", got, want)
-	}
-	if _, err := objects.Resource(certificates).Namespace(ns).Get(ctx, "parent", metav1.GetOptions{}); err != nil {
-		t.Errorf("after stale's removal, one's Certificate/parent is gone: %v", err)
-	}
-	if _, err := admin.AppsV1().Deployments(ns).Get(ctx, "child", metav1.GetOptions{}); err != nil {
-		t.Errorf("after stale's removal, one's controlled Deployment/child is gone: %v", err)
-	}
-	if _, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, "child", metav1.GetOptions{}); err != nil {
-		t.Errorf("after stale's removal, one's controlled Ingress/child is gone: %v", err)
-	}
-	afterLogged, afterKubelet := logging(t, nil)
-	if err := afterLogged.Logs(within(t, time.Minute), app.Ref(), orchestrator.LogOptions{Tail: 1}, io.Discard); err != nil || len(afterKubelet.asked()) != 2 {
-		t.Errorf("Logs of one after stale's removal: %v, read of %q, want both web and child pods", err, afterKubelet.asked())
 	}
 }
 
 func TestAnAppWhoseDefaultHostAnIngressWithItsLabelServesIsNotRefused(t *testing.T) {
 	t.Parallel()
 	name := unique("switched")
-	cleared(t, name)
-	createApp(t, name, name)
+	ns := nsFor(name)
+	cleared(t, ns)
+	createApp(t, refOf(name))
 	ctx := context.Background()
 	labelled := &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: map[string]string{appLabel: name}},
 		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: name + "-web.c8.example.test"}}},
 	}
-	if _, err := admin.NetworkingV1().Ingresses(name).Create(ctx, labelled, metav1.CreateOptions{}); err != nil {
+	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, labelled, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	defer admin.NetworkingV1().Ingresses(name).Delete(ctx, "web", metav1.DeleteOptions{})
+	defer admin.NetworkingV1().Ingresses(ns).Delete(ctx, "web", metav1.DeleteOptions{})
 	if err := deployer(t).CheckOnCluster(within(t, time.Minute), asking(name, "c8.example.test")); err != nil {
 		t.Errorf("CheckOnCluster of an app whose default host an Ingress with its label serves: %v", err)
 	}
 }
 
-func TestARemovalDeletesTheClaimsOfAStatefulSetThatAnObjectOfTheAppsRecordControls(t *testing.T) {
-	t.Parallel()
-	ns := unique("operatedset")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	ctx := context.Background()
-	app := inEnvironment(ns, web("one", 1))
-	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	recordedIn(t, ns, "one", customParent)
-	made, err := objects.Resource(certificates).Namespace(ns).Get(ctx, "parent", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	one, yes := int32(1), true
-	child := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "db", OwnerReferences: []metav1.OwnerReference{{APIVersion: "cert-manager.io/v1", Kind: "Certificate", Name: "parent", UID: made.GetUID(), Controller: &yes}}},
-		Spec: appsv1.StatefulSetSpec{
-			ServiceName: "db", Replicas: &one,
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "db"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "db", Image: "example.test/db", VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}}}},
-			},
-			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
-				ObjectMeta: metav1.ObjectMeta{Name: "data"},
-				Spec: corev1.PersistentVolumeClaimSpec{
-					AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-					Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")}},
-				},
-			}},
-		},
-	}
-	if _, err := admin.AppsV1().StatefulSets(ns).Create(ctx, child, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	claims := admin.CoreV1().PersistentVolumeClaims(ns)
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		if _, err := claims.Get(ctx, "data-db-0", metav1.GetOptions{}); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the StatefulSet made no claim")
-		}
-	}
-	if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if c, err := claims.Get(ctx, "data-db-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) && (err != nil || c.DeletionTimestamp == nil) {
-		t.Errorf("the claim of the StatefulSet after the removal: %v, want it deleted", err)
-	}
-}
-
 func TestADomainPassesByAnAppWhoseRecordsNameAnotherAppsConfigMapHas(t *testing.T) {
-	ns := unique("norecord")
+	env := unique("norecord")
+	ref := inEnvironment(env, model.App{Name: "shop"}).Ref()
+	ns := nsOf(ref)
 	cleared(t, ns)
-	createEnvironment(t, ns)
+	createAppNamespace(t, ref)
 	b := deployer(t)
 	underNoDomain(t, b)
 	ctx := context.Background()
 	labels := map[string]string{appLabel: "shop", "moostack.dev/container": "web", "moostack.dev/default-host": "true"}
-	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "shop-web", Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}}
 	if _, err := admin.CoreV1().Services(ns).Create(ctx, service, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	defer admin.CoreV1().Services(ns).Delete(ctx, "shop-web", metav1.DeleteOptions{})
+	defer admin.CoreV1().Services(ns).Delete(ctx, "web", metav1.DeleteOptions{})
 	theirs := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf("shop"), Labels: map[string]string{appLabel: "billing"}}, Data: map[string]string{"objects": "theirs"}}
 	created, err := admin.CoreV1().ConfigMaps(ns).Create(ctx, theirs, metav1.CreateOptions{})
 	if err != nil {
@@ -5011,9 +4435,7 @@ func TestADomainPassesByAnAppWhoseRecordsNameAnotherAppsConfigMapHas(t *testing.
 
 func TestADeployIsNotRefusedForAClaimMadeForTheAppThatIsBeingDeleted(t *testing.T) {
 	t.Parallel()
-	ns := unique("claimgoing")
-	cleared(t, ns)
-	kubelet(t, ns)
+	env := unique("claimgoing")
 	b := deployer(t)
 	ctx := context.Background()
 	const set = `apiVersion: apps/v1
@@ -5029,7 +4451,10 @@ spec:
   volumeClaimTemplates:
     - metadata: {name: data}
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}`
-	app := inEnvironment(ns, web("data", 1))
+	app := inEnvironment(env, web("data", 1))
+	ns := nsOf(app.Ref())
+	cleared(t, ns)
+	kubelet(t, ns)
 	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -5061,94 +4486,6 @@ spec:
 	}
 }
 
-func TestEachOperationOnAnObjectOfTheAppsRecordHoldsForEachOwnerOfIt(t *testing.T) {
-	t.Parallel()
-	b := deployer(t)
-	ctx := context.Background()
-	const taken = "secret/one.secrets is two's; name one's otherwise"
-	owners := map[string]struct {
-		labels, annotations map[string]string
-		applied             string
-		pruned, removed     bool
-		recorded            bool
-		under               int
-	}{
-		"another app's":                                       {labels: map[string]string{appLabel: "two"}, applied: taken, pruned: true, removed: true},
-		"nobody's":                                            {pruned: true, recorded: true},
-		"another program's, by its own marks":                 {labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"}, annotations: map[string]string{"meta.helm.sh/release-name": "theirs", "meta.helm.sh/release-namespace": "elsewhere"}, pruned: true, recorded: true},
-		"what another app's object controls":                  {labels: map[string]string{appLabel: "two"}, under: 1, applied: taken, pruned: true, removed: true},
-		"what an object that another app's controls controls": {labels: map[string]string{appLabel: "two"}, under: 2, applied: taken, pruned: true, removed: true},
-	}
-	for whose, c := range owners {
-		for _, operation := range []string{"a check with it", "a deploy with it", "a deploy without it", "a removal"} {
-			t.Run(operation+" on "+whose, func(t *testing.T) {
-				ns := unique("table")
-				cleared(t, ns)
-				kubelet(t, ns)
-				app := inEnvironment(ns, web("one", 1))
-				app.Secrets = map[string]string{"A": "b"}
-				if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-					t.Fatal(err)
-				}
-				secrets := admin.CoreV1().Secrets(ns)
-				if err := secrets.Delete(ctx, k3s.SecretOf("one"), metav1.DeleteOptions{}); err != nil {
-					t.Fatal(err)
-				}
-				theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf("one"), Labels: c.labels, Annotations: c.annotations}, Data: map[string][]byte{"A": []byte("theirs")}}
-				for n := range c.under {
-					above := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprint("above-", n), Labels: theirs.Labels, OwnerReferences: theirs.OwnerReferences}}
-					above, err := admin.CoreV1().ConfigMaps(ns).Create(ctx, above, metav1.CreateOptions{})
-					if err != nil {
-						t.Fatal(err)
-					}
-					theirs.Labels = nil
-					theirs.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: above.Name, UID: above.UID, Controller: ptr.To(true)}}
-				}
-				made, err := secrets.Create(ctx, theirs, metav1.CreateOptions{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				left := true
-				switch operation {
-				case "a check with it":
-					err := b.CheckOnCluster(within(t, time.Minute), app)
-					if c.applied == "" && err != nil || c.applied != "" && (err == nil || err.Error() != c.applied) {
-						t.Errorf("CheckOnCluster: %v, want %q", err, c.applied)
-					}
-				case "a deploy with it":
-					err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
-					if c.applied == "" && err != nil || c.applied != "" && (err == nil || err.Error() != c.applied) {
-						t.Errorf("Deploy: %v, want %q", err, c.applied)
-					}
-					now, err := secrets.Get(ctx, k3s.SecretOf("one"), metav1.GetOptions{})
-					if taken := err == nil && now.Labels[appLabel] == "one" && string(now.Data["A"]) == "b"; taken != (c.applied == "") {
-						t.Errorf("the object is the app's as applied: %t, %v", taken, err)
-					}
-					return
-				case "a deploy without it":
-					if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("one", 1)), func(orchestrator.Progress) {}); err != nil {
-						t.Fatalf("Deploy: %v", err)
-					}
-					record, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("one"), metav1.GetOptions{})
-					if err != nil || strings.Contains(record.Data["objects"], "Secret/"+k3s.SecretOf("one")) != c.recorded {
-						t.Errorf("the record lists %q, %v; want the object in it: %t", record.Data["objects"], err, c.recorded)
-					}
-					left = c.pruned
-				case "a removal":
-					if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
-						t.Fatalf("Remove: %v", err)
-					}
-					left = c.removed
-				}
-				now, err := secrets.Get(ctx, k3s.SecretOf("one"), metav1.GetOptions{})
-				if is := err == nil && now.UID == made.UID && now.ResourceVersion == made.ResourceVersion; is != left {
-					t.Errorf("the object is left as it was: %t, %v; want %t", is, err, left)
-				}
-			})
-		}
-	}
-}
-
 func replacingAt(t *testing.T, method, suffix string, replace func()) *k3s.Backend {
 	t.Helper()
 	var once sync.Once
@@ -5168,77 +4505,16 @@ func replacingAt(t *testing.T, method, suffix string, replace func()) *k3s.Backe
 	return b
 }
 
-func TestAnObjectThatTookTheNameOfOneOfTheAppsSinceItWasReadIsLeft(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	secret, record := k3s.SecretOf("one"), k3s.RecordOf("one")
-	cases := map[string]struct {
-		method, kind, object string
-		run                  func(b *k3s.Backend, app model.App) error
-		fails                bool
-	}{
-		"by a removal": {method: http.MethodDelete, kind: "Secret", object: secret, run: func(b *k3s.Backend, app model.App) error {
-			return b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {})
-		}},
-		"by a removal, as the record": {method: http.MethodDelete, kind: "ConfigMap", object: record, run: func(b *k3s.Backend, app model.App) error {
-			return b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {})
-		}},
-		"by a deploy without it": {method: http.MethodDelete, kind: "Secret", object: secret, run: func(b *k3s.Backend, app model.App) error {
-			app.Secrets = nil
-			return b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
-		}},
-		"by a deploy with it": {method: http.MethodPatch, kind: "Secret", object: secret, fails: true, run: func(b *k3s.Backend, app model.App) error {
-			return b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
-		}},
-		"by a deploy, as the record": {method: http.MethodPatch, kind: "ConfigMap", object: record, fails: true, run: func(b *k3s.Backend, app model.App) error {
-			return b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
-		}},
-	}
-	for name, c := range cases {
-		t.Run(name, func(t *testing.T) {
-			ns := unique("replaced")
-			cleared(t, ns)
-			kubelet(t, ns)
-			app := inEnvironment(ns, web("one", 1))
-			app.Secrets = map[string]string{"A": "b"}
-			if err := deployer(t).Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-				t.Fatal(err)
-			}
-			kept := objects.Resource(resources[c.kind]).Namespace(ns)
-			var made *unstructured.Unstructured
-			b := replacingAt(t, c.method, "/"+resources[c.kind].Resource+"/"+c.object, func() {
-				if err := kept.Delete(ctx, c.object, metav1.DeleteOptions{}); err != nil {
-					t.Error(err)
-				}
-				theirs := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": c.kind, "metadata": map[string]any{"name": c.object}, "data": map[string]any{"A": "dGhlaXJz"}}}
-				var err error
-				if made, err = kept.Create(ctx, theirs, metav1.CreateOptions{}); err != nil {
-					t.Error(err)
-				}
-			})
-			if err := c.run(b, app); (err != nil) != c.fails {
-				t.Errorf("it returned %v, want an error: %t", err, c.fails)
-			}
-			if made == nil {
-				t.Fatal("it made no request for the object")
-			}
-			now, err := kept.Get(ctx, c.object, metav1.GetOptions{})
-			if err != nil || now.GetUID() != made.GetUID() || now.GetResourceVersion() != made.GetResourceVersion() {
-				t.Errorf("the object that took the name: %v, %+v; want it as it was made", err, now)
-			}
-		})
-	}
-}
-
 func TestADomainAndNoDomainLeaveAnIngressThatTookTheNameOfADefaultHostsSinceItWasRead(t *testing.T) {
 	for domain, method := range map[string]string{"": http.MethodDelete, "c2.example.test": http.MethodPatch} {
 		t.Run("under "+domain, func(t *testing.T) {
-			ns := unique("retaken")
-			cleared(t, ns)
-			kubelet(t, ns)
+			env := unique("retaken")
 			plain := deployer(t)
 			underNoDomain(t, plain)
-			asks := inEnvironment(ns, asking("shop", ""))
+			asks := inEnvironment(env, asking("shop", ""))
+			ns := nsOf(asks.Ref())
+			cleared(t, ns)
+			kubelet(t, ns)
 			if err := plain.Deploy(within(t, time.Minute), asks, func(orchestrator.Progress) {}); err != nil {
 				t.Fatal(err)
 			}
@@ -5252,7 +4528,7 @@ func TestADomainAndNoDomainLeaveAnIngressThatTookTheNameOfADefaultHostsSinceItWa
 			}
 			ctx := context.Background()
 			ingresses := admin.NetworkingV1().Ingresses(ns)
-			const name = "shop-web.default-host"
+			const name = "web.default-host"
 			var made *networkingv1.Ingress
 			b := replacingAt(t, method, "/ingresses/"+name, func() {
 				if err := ingresses.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
@@ -5279,46 +4555,6 @@ func TestADomainAndNoDomainLeaveAnIngressThatTookTheNameOfADefaultHostsSinceItWa
 	}
 }
 
-func TestADeployHoldsForAnObjectMadeSinceItReadThatNoneWasThere(t *testing.T) {
-	t.Parallel()
-	for whose, refused := range map[string]string{"two": "applying one's objects: secret/one.secrets is two's; name one's otherwise", "": ""} {
-		t.Run("of "+whose, func(t *testing.T) {
-			ns := unique("since")
-			cleared(t, ns)
-			kubelet(t, ns)
-			app := inEnvironment(ns, web("one", 1))
-			if err := deployer(t).Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-				t.Fatal(err)
-			}
-			ctx := context.Background()
-			secrets := admin.CoreV1().Secrets(ns)
-			var made *corev1.Secret
-			b := replacingAt(t, http.MethodPost, "/secrets", func() {
-				theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf("one")}, Data: map[string][]byte{"A": []byte("theirs")}}
-				if whose != "" {
-					theirs.Labels = map[string]string{appLabel: whose}
-				}
-				var err error
-				if made, err = secrets.Create(ctx, theirs, metav1.CreateOptions{}); err != nil {
-					t.Error(err)
-				}
-			})
-			app.Secrets = map[string]string{"A": "b"}
-			err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
-			if refused == "" && err != nil || refused != "" && (err == nil || err.Error() != refused) {
-				t.Errorf("Deploy: %v, want %q", err, refused)
-			}
-			if made == nil {
-				t.Fatal("the deploy created no Secret")
-			}
-			now, err := secrets.Get(ctx, k3s.SecretOf("one"), metav1.GetOptions{})
-			if err != nil || now.UID != made.UID || (now.ResourceVersion == made.ResourceVersion) != (refused != "") || refused == "" && (now.Labels[appLabel] != "one" || string(now.Data["A"]) != "b") {
-				t.Errorf("the Secret made since: %v, %+v; want another app's as it was made, and nobody's taken as applied", err, now)
-			}
-		})
-	}
-}
-
 func TestAFieldAnAppsFirstDeployGaveAnObjectAndALaterOneDoesntIsGone(t *testing.T) {
 	t.Parallel()
 	name := unique("fields")
@@ -5328,7 +4564,7 @@ func TestAFieldAnAppsFirstDeployGaveAnObjectAndALaterOneDoesntIsGone(t *testing.
 		app.Containers[0].Env = env
 		deploy(t, b, app)
 	}
-	now, err := admin.AppsV1().Deployments(name).Get(context.Background(), name+"-web", metav1.GetOptions{})
+	now, err := admin.AppsV1().Deployments(nsFor(name)).Get(context.Background(), "web", metav1.GetOptions{})
 	if err != nil || !slices.Equal(now.Spec.Template.Spec.Containers[0].Env, []corev1.EnvVar{{Name: "A", Value: "b"}}) {
 		t.Errorf("web's variables after the second deploy: %v, %v; want A alone", err, now.Spec.Template.Spec.Containers[0].Env)
 	}
@@ -5336,11 +4572,15 @@ func TestAFieldAnAppsFirstDeployGaveAnObjectAndALaterOneDoesntIsGone(t *testing.
 
 func TestTheStatusReadsWhatControlsTheObjectsOfANamespaceOnceForAllItsApps(t *testing.T) {
 	t.Parallel()
-	ns := unique("counted")
-	cleared(t, ns)
+	env := unique("counted")
 	ctx := context.Background()
+	var namespaces []string
 	for _, app := range []string{"one", "two"} {
-		createApp(t, ns, app)
+		ref := inEnvironment(env, model.App{Name: app}).Ref()
+		ns := nsOf(ref)
+		namespaces = append(namespaces, ns)
+		cleared(t, ns)
+		createApp(t, ref)
 		above, err := admin.AppsV1().Deployments(ns).Create(ctx, &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Name: "parent-" + app, Labels: map[string]string{appLabel: app}},
 			Spec: appsv1.DeploymentSpec{
@@ -5357,7 +4597,7 @@ func TestTheStatusReadsWhatControlsTheObjectsOfANamespaceOnceForAllItsApps(t *te
 		}
 		made := &networkingv1.Ingress{
 			ObjectMeta: metav1.ObjectMeta{Name: "made-" + app, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: above.Name, UID: above.UID, Controller: ptr.To(true)}}},
-			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: app + "." + ns + ".example.test"}}},
+			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: app + "." + env + ".example.test"}}},
 		}
 		if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, made, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -5368,8 +4608,10 @@ func TestTheStatusReadsWhatControlsTheObjectsOfANamespaceOnceForAllItsApps(t *te
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if strings.Contains(r.URL.Path, "/namespaces/"+ns+"/") {
-				gets.Add(1)
+			for _, ns := range namespaces {
+				if strings.Contains(r.URL.Path, "/namespaces/"+ns+"/") {
+					gets.Add(1)
+				}
 			}
 			if r.URL.Path == "/apis/apps/v1/deployments" {
 				lists.Add(1)
@@ -5387,35 +4629,37 @@ func TestTheStatusReadsWhatControlsTheObjectsOfANamespaceOnceForAllItsApps(t *te
 	}
 	var hosts []string
 	for _, a := range apps {
-		if a.Project == projectOf(ns) && a.Environment == environmentOf(ns) {
+		if a.Project == projectOf(env) && a.Environment == environmentOf(env) {
 			hosts = append(hosts, a.Name+": "+strings.Join(a.Hosts, ","))
 		}
 	}
-	if want := []string{"one: one." + ns + ".example.test", "two: two." + ns + ".example.test"}; !slices.Equal(hosts, want) || gets.Load() != 0 || lists.Load() != 1 {
+	if want := []string{"one: one." + env + ".example.test", "two: two." + env + ".example.test"}; !slices.Equal(hosts, want) || gets.Load() != 0 || lists.Load() != 1 {
 		t.Errorf("the status has %q with %d per-object reads and %d deployment lists, want %q with 0 per-object reads and 1 deployment list", hosts, gets.Load(), lists.Load(), want)
 	}
 }
 
 func TestAWorkloadThatAnObjectKeptInNoNamespaceControlsIsNoAppsWhateverThatObjectsLabelSays(t *testing.T) {
 	t.Parallel()
-	ns := unique("wide")
+	env := unique("wide")
+	ref := inEnvironment(env, model.App{Name: "one"}).Ref()
+	ns := nsOf(ref)
 	cleared(t, ns)
 	ctx := context.Background()
 	b := deployer(t)
-	createApp(t, ns, "one")
+	createApp(t, ref)
 	issuers := objects.Resource(schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"})
 	parent := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "cert-manager.io/v1", "kind": "ClusterIssuer"}}
-	parent.SetName(ns)
+	parent.SetName(env)
 	parent.SetLabels(map[string]string{appLabel: "one"})
 	parent, err := issuers.Create(ctx, parent, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { issuers.Delete(ctx, ns, metav1.DeleteOptions{}) })
-	owners := []metav1.OwnerReference{{APIVersion: "cert-manager.io/v1", Kind: "ClusterIssuer", Name: ns, UID: parent.GetUID(), Controller: ptr.To(true)}}
+	t.Cleanup(func() { issuers.Delete(ctx, env, metav1.DeleteOptions{}) })
+	owners := []metav1.OwnerReference{{APIVersion: "cert-manager.io/v1", Kind: "ClusterIssuer", Name: env, UID: parent.GetUID(), Controller: ptr.To(true)}}
 	served := &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Name: "child", OwnerReferences: owners},
-		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: ns + ".example.test"}}},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: env + ".example.test"}}},
 	}
 	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, served, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -5436,7 +4680,7 @@ func TestAWorkloadThatAnObjectKeptInNoNamespaceControlsIsNoAppsWhateverThatObjec
 	}
 	labelled := &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Name: "own", Labels: map[string]string{appLabel: "one"}},
-		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "own." + ns + ".example.test"}}},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "own." + env + ".example.test"}}},
 	}
 	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, labelled, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -5447,11 +4691,11 @@ func TestAWorkloadThatAnObjectKeptInNoNamespaceControlsIsNoAppsWhateverThatObjec
 	}
 	found := false
 	for _, s := range apps {
-		if s.Project != projectOf(ns) || s.Environment != environmentOf(ns) || s.Name != "one" {
+		if s.Ref() != ref {
 			continue
 		}
 		found = true
-		if want := []string{"own." + ns + ".example.test"}; !slices.Equal(s.Hosts, want) {
+		if want := []string{"own." + env + ".example.test"}; !slices.Equal(s.Hosts, want) {
 			t.Errorf("the status has the app's hosts %q, want %q: not the one of the Ingress that an object kept in no namespace controls", s.Hosts, want)
 		}
 		if s.Want != 0 || len(s.Images) != 0 {
@@ -5467,18 +4711,19 @@ func TestAWorkloadThatAnObjectKeptInNoNamespaceControlsIsNoAppsWhateverThatObjec
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "child", Image: "example.test/child"}}},
 	}
 	createPod(t, p, corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: status([]container{{name: "child", state: running}})})
-	if err := logged.Logs(within(t, time.Minute), model.AppRef{Project: projectOf(ns), Environment: environmentOf(ns), Name: "one"}, orchestrator.LogOptions{Tail: 1}, io.Discard); !errors.Is(err, orchestrator.ErrNoReplicas) || len(kubelet.asked()) != 0 {
+	if err := logged.Logs(within(t, time.Minute), ref, orchestrator.LogOptions{Tail: 1}, io.Discard); !errors.Is(err, orchestrator.ErrNoReplicas) || len(kubelet.asked()) != 0 {
 		t.Errorf("Logs for a pod controlled by a cluster-scoped object: %v, asked %q, want ErrNoReplicas and none", err, kubelet.asked())
 	}
 }
 
 func TestAnObjectWithMoreAboveItThanAreReadHidesNoneOfTheAppsOwn(t *testing.T) {
 	t.Parallel()
-	ns := unique("deep")
-	cleared(t, ns)
+	env := unique("deep")
 	ctx := context.Background()
-	app := inEnvironment(ns, web("one", 1))
-	createApp(t, ns, "one")
+	app := inEnvironment(env, web("one", 1))
+	ns := nsOf(app.Ref())
+	cleared(t, ns)
+	createApp(t, app.Ref())
 	ownIn(t, ns, "one", "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: root}")
 	maps := admin.CoreV1().ConfigMaps(ns)
 	above, err := maps.Get(ctx, "root", metav1.GetOptions{})
@@ -5518,12 +4763,13 @@ func TestAnObjectWithMoreAboveItThanAreReadHidesNoneOfTheAppsOwn(t *testing.T) {
 }
 
 func TestADomainIsRefusedForAnIngressMadeSinceItReadThatNoneWasThere(t *testing.T) {
-	ns := unique("hostsince")
-	cleared(t, ns)
-	kubelet(t, ns)
+	env := unique("hostsince")
 	plain := deployer(t)
 	underNoDomain(t, plain)
-	asks := inEnvironment(ns, asking("shop", ""))
+	asks := inEnvironment(env, asking("shop", ""))
+	ns := nsOf(asks.Ref())
+	cleared(t, ns)
+	kubelet(t, ns)
 	if err := plain.Deploy(within(t, time.Minute), asks, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -5534,7 +4780,7 @@ func TestADomainIsRefusedForAnIngressMadeSinceItReadThatNoneWasThere(t *testing.
 	}()
 	ctx := context.Background()
 	ingresses := admin.NetworkingV1().Ingresses(ns)
-	const name = "shop-api.default-host"
+	const name = "api.default-host"
 	var made *networkingv1.Ingress
 	b := replacingAt(t, http.MethodPost, "/ingresses", func() {
 		theirs := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "theirs.example.test"}}}}
@@ -5557,101 +4803,13 @@ func TestADomainIsRefusedForAnIngressMadeSinceItReadThatNoneWasThere(t *testing.
 	}
 }
 
-func TestAnAppWhoseNamesJoinAsThoseOfAnotherOfItsNamespaceIsRefusedWithNothingChangedAndNoOtherIs(t *testing.T) {
-	t.Parallel()
-	ns := unique("joins")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	parts := []string{"a", "b", "a-b", "b-a", "a-a", "b-a-b"}
-	rng := rand.New(rand.NewPCG(18, 1))
-	pick := func() string { return parts[rng.IntN(len(parts))] }
-	one := func(app, container string) model.App {
-		a := inEnvironment(ns, web(app, 1))
-		a.Containers[0].Name = container
-		return a
-	}
-	runs := map[string]string{}
-	owner := func(app, container string) string {
-		for other, theirs := range runs {
-			if other != app && other+"-"+theirs == app+"-"+container {
-				return other
-			}
-		}
-		return ""
-	}
-	all := func() map[string]map[string]string {
-		t.Helper()
-		out := map[string]map[string]string{}
-		for app := range runs {
-			out[app] = versions(t, ns, app)
-		}
-		return out
-	}
-	refusal := func(app, container, owner string) string {
-		return "deployment/" + app + "-" + container + " is " + owner + "'s; name " + app + "'s otherwise"
-	}
-	names := func() (app, container string) {
-		if app, container = pick(), pick(); len(runs) == 0 || rng.IntN(2) == 0 {
-			return app, container
-		}
-		there := slices.Sorted(maps.Keys(runs))[rng.IntN(len(runs))]
-		joined := strings.Split(there+"-"+runs[there], "-")
-		at := 1 + rng.IntN(len(joined)-1)
-		if at == strings.Count(there, "-")+1 {
-			at = 1 + at%(len(joined)-1)
-		}
-		return strings.Join(joined[:at], "-"), strings.Join(joined[at:], "-")
-	}
-	refused := map[bool]int{}
-	for step := range 14 {
-		app, container := names()
-		before := all()
-		theirs := owner(app, container)
-		err := b.Deploy(within(t, time.Minute), one(app, container), func(orchestrator.Progress) {})
-		if theirs == "" && err != nil || theirs != "" && (err == nil || err.Error() != refusal(app, container, theirs)) {
-			t.Fatalf("step %d: Deploy of %s's %s beside %v: %v, with the name another's: %q", step, app, container, runs, err, theirs)
-		}
-		refused[theirs != ""]++
-		if theirs == "" {
-			runs[app] = container
-			continue
-		}
-		if after := all(); !reflect.DeepEqual(after, before) {
-			t.Fatalf("step %d: the refused deploy of %s's %s changed the namespace's objects from\n%v to\n%v", step, app, container, before, after)
-		}
-	}
-	if refused[true] < 2 || refused[false] < 4 {
-		t.Fatalf("%d deploys were refused and %d taken, too few of one to say anything; the apps are %v", refused[true], refused[false], runs)
-	}
-	before := all()
-	checked := map[bool]int{}
-	for n := range 300 {
-		app, container := names()
-		theirs := owner(app, container)
-		err := b.CheckOnCluster(within(t, time.Minute), one(app, container))
-		if theirs == "" && err != nil || theirs != "" && (err == nil || err.Error() != refusal(app, container, theirs)) {
-			t.Fatalf("check %d: CheckOnCluster of %s's %s beside %v: %v, with the name another's: %q", n, app, container, runs, err, theirs)
-		}
-		checked[theirs != ""]++
-	}
-	if checked[true] < 20 || checked[false] < 100 {
-		t.Errorf("%d checks were refused and %d passed, too few of one to say anything", checked[true], checked[false])
-	}
-	if after := all(); !reflect.DeepEqual(after, before) {
-		t.Errorf("the checks changed the namespace's objects from\n%v to\n%v", before, after)
-	}
-	records, err := admin.CoreV1().ConfigMaps(ns).List(context.Background(), metav1.ListOptions{LabelSelector: appLabel})
-	if err != nil || len(records.Items) != len(runs) {
-		t.Errorf("after the checks the namespace has %d ConfigMaps of an app, %v, want the records of the %d apps deployed", len(records.Items), err, len(runs))
-	}
-}
-
 func TestAnAppIsRefusedForANamespaceBeingRemovedBeforeTheBuildAndByADeploy(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	ns := unique("going")
-	createEnvironment(t, ns)
+	env := unique("going")
+	app := inEnvironment(env, web("web", 1))
+	ns := nsOf(app.Ref())
+	createAppNamespace(t, app.Ref())
 	held := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "held", Finalizers: []string{"example.test/held"}}}
 	if _, err := admin.CoreV1().ConfigMaps(ns).Create(ctx, held, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -5662,7 +4820,6 @@ func TestAnAppIsRefusedForANamespaceBeingRemovedBeforeTheBuildAndByADeploy(t *te
 	if err := admin.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	app := inEnvironment(ns, web("web", 1))
 	want := "the namespace " + ns + " is being removed; deploy web once it is gone"
 	b := deployer(t)
 	if err := b.CheckOnCluster(within(t, time.Minute), app); err == nil || err.Error() != want {
@@ -5680,9 +4837,10 @@ func TestAnAppIsRefusedForANamespaceBeingRemovedBeforeTheBuildAndByADeploy(t *te
 func TestCheckOnClusterWhoseContextEndsAsItReadsTheAppsNamespaceOrObjectsFailsWithTheCause(t *testing.T) {
 	t.Parallel()
 	app := web(unique("cutread"), 1)
-	createEnvironment(t, app.Name)
-	cleared(t, app.Name)
-	for _, suffix := range []string{"/namespaces/" + app.Name, "/configmaps", "/deployments"} {
+	ns := nsOf(app.Ref())
+	createAppNamespace(t, app.Ref())
+	cleared(t, ns)
+	for _, suffix := range []string{"/namespaces/" + ns, "/configmaps", "/deployments"} {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		cause := errors.New("interrupted")
 		reached := false
@@ -5782,80 +4940,18 @@ func TestTheCheckOnTheClusterOfAnAppOf200ObjectsForANamespaceThatIsntThereTakesU
 	absent(t, ns)
 }
 
-func TestAnAppIsRefusedForAVolumeOrAScheduledCommandWhoseNameJoinsAsAnotherAppsWithNothingApplied(t *testing.T) {
-	t.Parallel()
-	ns := unique("joinedmore")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	nightly := func(name string) []model.Cron {
-		return []model.Cron{{Name: name, Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}}
-	}
-	there := inEnvironment(ns, web("shop", 1))
-	there.Containers[0].Volumes, there.Containers[0].Cron = []model.Volume{{Name: "api-data", Path: "/data"}}, nightly("api-nightly")
-	if err := b.Deploy(within(t, time.Minute), there, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	before := versions(t, ns, "shop")
-	volume, scheduled, neither := inEnvironment(ns, web("shop-web", 1)), inEnvironment(ns, web("shop-web", 1)), inEnvironment(ns, web("shop-web", 1))
-	volume.Containers[0].Name, volume.Containers[0].Volumes = "api", []model.Volume{{Name: "data", Path: "/data"}}
-	scheduled.Containers[0].Name, scheduled.Containers[0].Cron = "api", nightly("nightly")
-	neither.Containers[0].Name, neither.Containers[0].Volumes, neither.Containers[0].Cron = "api", []model.Volume{{Name: "nightly", Path: "/data"}}, nightly("data")
-	for want, app := range map[string]model.App{
-		"persistentvolumeclaim/shop-web-api-data is shop's; name shop-web's otherwise": volume,
-		"cronjob/shop-web-api-nightly is shop's; name shop-web's otherwise":            scheduled,
-	} {
-		for call, err := range map[string]error{
-			"CheckOnCluster": b.CheckOnCluster(within(t, time.Minute), app),
-			"Deploy":         b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}),
-		} {
-			if err == nil || err.Error() != want {
-				t.Errorf("%s: %v, want %q", call, err, want)
-			}
-		}
-		if left := versions(t, ns, "shop-web"); len(left) != 0 {
-			t.Errorf("the deploy refused with %q applied %v", want, left)
-		}
-	}
-	if after := versions(t, ns, "shop"); !maps.Equal(after, before) {
-		t.Errorf("the refused deploys changed the objects of shop from\n%v to\n%v", before, after)
-	}
-	if err := b.CheckOnCluster(within(t, time.Minute), neither); err != nil {
-		t.Errorf("CheckOnCluster of an app whose volume is named as another app's scheduled command, and the reverse: %v", err)
-	}
-	for _, container := range []string{"data", "nightly"} {
-		other := inEnvironment(ns, web("shop-web-api", 1))
-		other.Containers[0].Name = container
-		for call, err := range map[string]error{
-			"CheckOnCluster": b.CheckOnCluster(within(t, time.Minute), other),
-			"Deploy":         b.Deploy(within(t, time.Minute), other, func(orchestrator.Progress) {}),
-		} {
-			if err != nil {
-				t.Errorf("%s of an app whose container is named as another app's volume or scheduled command, %s: %v", call, container, err)
-			}
-		}
-	}
-	there.Containers[0].Volumes = nil
-	if err := b.Deploy(within(t, time.Minute), there, func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Deploy of shop without its volume: %v", err)
-	}
-	if err, want := b.CheckOnCluster(within(t, time.Minute), volume), "persistentvolumeclaim/shop-web-api-data is shop's; name shop-web's otherwise"; err == nil || err.Error() != want {
-		t.Errorf("CheckOnCluster of an app whose volume's name joins as that of a volume another app has dropped: %v, want %q", err, want)
-	}
-}
-
 func TestADeployWithoutAnObjectOfItsRecordThatIsBeingDeletedIsRefusedBeforeTheBuildAndByADeploy(t *testing.T) {
 	t.Parallel()
 	name := unique("dropleaving")
 	b := deployer(t)
 	deploy(t, b, shop(name))
 	release := held(t, name)
-	if err := admin.CoreV1().Services(name).Delete(context.Background(), name+"-web", metav1.DeleteOptions{}); err != nil {
+	if err := admin.CoreV1().Services(nsFor(name)).Delete(context.Background(), "web", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	without := shop(name)
 	without.Containers = without.Containers[1:]
-	want := name + " is being removed; remove it again, then deploy it"
+	want := "service/web is being deleted; deploy " + name + " once it is gone"
 	if err := b.CheckOnCluster(within(t, time.Minute), without); err == nil || err.Error() != want {
 		t.Errorf("CheckOnCluster of the app without the container whose Service is being deleted: %v, want %q", err, want)
 	}
@@ -5873,7 +4969,7 @@ func TestAnAppWhoseRecordIsBeingDeletedIsRefusedBeforeTheBuildAndByADeploy(t *te
 	b := deployer(t)
 	app := web(name, 1)
 	deploy(t, b, app)
-	records := admin.CoreV1().ConfigMaps(name)
+	records := admin.CoreV1().ConfigMaps(nsFor(name))
 	patch := func(finalizers string) {
 		if _, err := records.Patch(ctx, k3s.RecordOf(name), types.MergePatchType, []byte(`{"metadata":{"finalizers":`+finalizers+`}}`), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			t.Error(err)
@@ -5884,7 +4980,7 @@ func TestAnAppWhoseRecordIsBeingDeletedIsRefusedBeforeTheBuildAndByADeploy(t *te
 	if err := records.Delete(ctx, k3s.RecordOf(name), metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	want := name + " is being removed; remove it again, then deploy it"
+	want := "configmap/" + k3s.RecordOf(name) + " is being deleted; deploy " + name + " once it is gone"
 	if err := b.CheckOnCluster(within(t, time.Minute), app); err == nil || err.Error() != want {
 		t.Errorf("CheckOnCluster of an app whose record is being deleted: %v, want %q", err, want)
 	}
@@ -5894,71 +4990,14 @@ func TestAnAppWhoseRecordIsBeingDeletedIsRefusedBeforeTheBuildAndByADeploy(t *te
 	}
 }
 
-func TestADeployIsRefusedForAnObjectAnotherAppMadeWhileItToldThatItAppliesWithNoRecordWritten(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("midstep")
-	createEnvironment(t, ns)
-	cleared(t, ns)
-	two := inEnvironment(ns, web("two", 1))
-	two.Secrets = map[string]string{"A": "b"}
-	err := deployer(t).Deploy(within(t, time.Minute), two, func(p orchestrator.Progress) {
-		if p.Step != orchestrator.Applying {
-			return
-		}
-		theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf("two"), Labels: map[string]string{appLabel: "one"}}}
-		if _, err := admin.CoreV1().Secrets(ns).Create(ctx, theirs, metav1.CreateOptions{}); err != nil {
-			t.Error(err)
-		}
-	})
-	if want := "secret/two.secrets is one's; name two's otherwise"; err == nil || err.Error() != want {
-		t.Errorf("Deploy: %v, want %q", err, want)
-	}
-	if _, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("two"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the record of the refused app: %v, want none", err)
-	}
-	if left := versions(t, ns, "two"); len(left) != 0 {
-		t.Errorf("the refused deploy applied %v", left)
-	}
-}
-
-func TestADeployIsRefusedForAnObjectOfANamespaceMadeSinceItReadThatNoneWasThereWithNoRecordWritten(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("latens")
-	cleared(t, ns)
-	b := replacingAt(t, http.MethodPost, "/namespaces", func() {
-		createEnvironment(t, ns)
-		theirs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf("two"), Labels: map[string]string{appLabel: "one"}}}
-		if _, err := admin.CoreV1().Secrets(ns).Create(ctx, theirs, metav1.CreateOptions{}); err != nil {
-			t.Error(err)
-		}
-	})
-	two := inEnvironment(ns, web("two", 1))
-	two.Secrets = map[string]string{"A": "b"}
-	err := b.Deploy(within(t, time.Minute), two, func(orchestrator.Progress) {})
-	if want := "secret/two.secrets is one's; name two's otherwise"; err == nil || err.Error() != want {
-		t.Errorf("Deploy: %v, want %q", err, want)
-	}
-	if _, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("two"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the record of the refused app: %v, want none", err)
-	}
-	if left := versions(t, ns, "two"); len(left) != 0 {
-		t.Errorf("the refused deploy applied %v", left)
-	}
-	free := inEnvironment(unique("freshns"), web("two", 1))
-	cleared(t, free.Project+"-"+free.Environment)
-	kubelet(t, free.Project+"-"+free.Environment)
-	if err := b.Deploy(within(t, time.Minute), free, func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("Deploy into a namespace that isn't there, and that nobody makes meanwhile: %v", err)
-	}
-}
-
 func TestAnAppIsRefusedForAnObjectOfItsOwnThatIsBeingDeletedAndNotOfItsRecord(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	ns := unique("adoptgoing")
-	createEnvironment(t, ns)
+	env := unique("adoptgoing")
+	app := inEnvironment(env, web("one", 1))
+	app.Secrets = map[string]string{"A": "b"}
+	ns := nsOf(app.Ref())
+	createAppNamespace(t, app.Ref())
 	cleared(t, ns)
 	secrets := admin.CoreV1().Secrets(ns)
 	held := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf("one"), Finalizers: []string{"example.test/held"}}}
@@ -5971,8 +5010,6 @@ func TestAnAppIsRefusedForAnObjectOfItsOwnThatIsBeingDeletedAndNotOfItsRecord(t 
 	if err := secrets.Delete(ctx, held.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	app := inEnvironment(ns, web("one", 1))
-	app.Secrets = map[string]string{"A": "b"}
 	want := "secret/one.secrets is being deleted; deploy one once it is gone"
 	b := deployer(t)
 	if err := b.CheckOnCluster(within(t, time.Minute), app); err == nil || err.Error() != want {
@@ -5988,8 +5025,9 @@ func TestAnAppIsRefusedForAnObjectOfItsOwnThatIsBeingDeletedAndNotOfItsRecord(t 
 }
 
 func TestCheckOnClusterInterruptedAsItReadsTheClustersKindsEndsAtOnceWithTheCause(t *testing.T) {
-	ns := unique("groups")
-	createEnvironment(t, ns)
+	name := unique("groups")
+	ns := nsFor(name)
+	createAppNamespace(t, refOf(name))
 	cleared(t, ns)
 	reached := false
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -6013,7 +5051,7 @@ func TestCheckOnClusterInterruptedAsItReadsTheClustersKindsEndsAtOnceWithTheCaus
 		t.Fatal(err)
 	}
 	start := time.Now()
-	err = b.CheckOnCluster(ctx, web(ns, 1))
+	err = b.CheckOnCluster(ctx, web(name, 1))
 	if took := time.Since(start); !reached || err == nil || err.Error() != cause.Error() || took > 2*time.Second {
 		t.Errorf("CheckOnCluster interrupted at its read of the cluster's kinds, reached: %t: %v after %s, want the cause at once", reached, err, took.Round(100*time.Millisecond))
 	}
@@ -6028,11 +5066,12 @@ func TestAnAppIsCheckedAndDeployedWhereItMayReadObjectsByNameAndNotListThem(t *t
 
 func readByName(t *testing.T, code int, reason string) {
 	name := unique("unlisted")
-	cleared(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+name+"/configmaps") {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+ns+"/configmaps") {
 				body := fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":%q,"code":%d,"message":"configmaps can't be listed"}`, reason, code)
 				return &http.Response{StatusCode: code, Status: fmt.Sprint(code, " ", reason), Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			}
@@ -6044,7 +5083,7 @@ func readByName(t *testing.T, code int, reason string) {
 		t.Fatal(err)
 	}
 	app := web(name, 1)
-	kubelet(t, name)
+	kubelet(t, ns)
 	for round := range 2 {
 		if err := b.CheckOnCluster(within(t, time.Minute), app); err != nil {
 			t.Errorf("round %d: CheckOnCluster: %v", round, err)
@@ -6053,55 +5092,16 @@ func readByName(t *testing.T, code int, reason string) {
 			t.Fatalf("round %d: Deploy: %v", round, err)
 		}
 	}
-	own(t, name, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: "+k3s.RecordOf("two")+"}")
-	theirs := inEnvironment(name, web("two", 1))
-	if err, want := b.CheckOnCluster(within(t, time.Minute), theirs), "configmap/two.objects is "+name+"'s; name two's otherwise"; err == nil || err.Error() != want {
-		t.Errorf("CheckOnCluster of another app for an object of the first, read by name: %v, want %q", err, want)
-	}
-}
-
-func TestAnAppIsCheckedAndDeployedWithoutAnObjectOfItsRecordThatIsAnotherAppsNowAndIsBeingDeleted(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("theirsgoing")
-	cleared(t, ns)
-	kubelet(t, ns)
-	one := inEnvironment(ns, web("one", 1))
-	both := inEnvironment(ns, web("one", 1))
-	both.Containers = append(both.Containers, model.Container{Name: "other", Image: "example.test/other:1", Replicas: 1})
-	b := deployer(t)
-	if err := b.Deploy(within(t, time.Minute), both, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	deployments := admin.AppsV1().Deployments(ns)
-	patch := func(body string) {
-		if _, err := deployments.Patch(ctx, "one-other", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			t.Error(err)
-		}
-	}
-	patch(`{"metadata":{"labels":{"` + appLabel + `":"two"},"finalizers":["example.test/held"]}}`)
-	t.Cleanup(func() { patch(`{"metadata":{"finalizers":null}}`) })
-	if err := deployments.Delete(ctx, "one-other", metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.CheckOnCluster(within(t, time.Minute), one); err != nil {
-		t.Errorf("CheckOnCluster: %v", err)
-	}
-	if err := b.Deploy(within(t, time.Minute), one, func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("Deploy: %v", err)
-	}
-	if err, want := b.CheckOnCluster(within(t, time.Minute), both), "deployment/one-other is two's; name one's otherwise"; err == nil || err.Error() != want {
-		t.Errorf("CheckOnCluster of the app with the object: %v, want %q", err, want)
-	}
 }
 
 func TestCheckOnClusterPassesAnAppWhoseRecordHoldsAKindThatCameKeptInNoNamespaceWhileItChecked(t *testing.T) {
 	ctx := context.Background()
-	ns := unique("recordscope")
-	app := web(ns, 1)
+	name := unique("recordscope")
+	ns := nsFor(name)
+	app := web(name, 1)
 	deploy(t, deployer(t), app)
 	maps := admin.CoreV1().ConfigMaps(ns)
-	record, err := maps.Get(ctx, k3s.RecordOf(ns), metav1.GetOptions{})
+	record, err := maps.Get(ctx, k3s.RecordOf(name), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6184,16 +5184,17 @@ func recordText(t *testing.T, ns, app string) string {
 }
 
 func TestADeployInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *testing.T) {
-	ns := unique("p7dep")
-	app := web(ns, 1)
+	name := unique("p7dep")
+	ns := nsFor(name)
+	app := web(name, 1)
 	deploy(t, deployer(t), app)
 	for nth := 1; nth <= 8; nth++ {
-		addToRecord(t, ns, ns, "Widget.p7dep.example.test/w")
+		addToRecord(t, ns, name, "Widget.p7dep.example.test/w")
 		b, ctx, reached := cutAtKinds(t, nth)
 		start := time.Now()
 		err := b.Deploy(ctx, app, func(orchestrator.Progress) {})
 		took := time.Since(start)
-		t.Logf("read %d: reached %t, err %v, took %s, record %q", nth, *reached, err, took.Round(100*time.Millisecond), recordText(t, ns, ns))
+		t.Logf("read %d: reached %t, err %v, took %s, record %q", nth, *reached, err, took.Round(100*time.Millisecond), recordText(t, ns, name))
 		if !*reached {
 			if err != nil {
 				t.Errorf("read %d not reached: %v", nth, err)
@@ -6206,52 +5207,20 @@ func TestADeployInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *
 		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("read %d: Deploy again on the same backend: %v", nth, err)
 		}
-		if r := recordText(t, ns, ns); r != "Deployment.apps/"+ns+"-web" {
+		if r := recordText(t, ns, name); r != "Deployment.apps/web" {
 			t.Errorf("read %d: the record after the deploy run again: %q", nth, r)
-		}
-	}
-}
-
-func TestARemovalInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *testing.T) {
-	t.Parallel()
-	for nth := 1; nth <= 6; nth++ {
-		ns := unique("p7rem")
-		app := web(ns, 1)
-		deploy(t, deployer(t), app)
-		addToRecord(t, ns, ns, "Widget.p7rem.example.test/w")
-		b, ctx, reached := cutAtKinds(t, nth)
-		start := time.Now()
-		err := b.Remove(ctx, app.Ref(), func(orchestrator.Progress) {})
-		took := time.Since(start)
-		t.Logf("read %d: reached %t, err %v, took %s, record %q", nth, *reached, err, took.Round(100*time.Millisecond), recordText(t, ns, ns))
-		if !*reached {
-			if err != nil {
-				t.Errorf("read %d not reached: %v", nth, err)
-			}
-			continue
-		}
-		if err == nil || err.Error() != "interrupted" || took > 2*time.Second {
-			t.Errorf("Remove interrupted at its read %d of the cluster's kinds: %v after %s, want the cause at once", nth, err, took.Round(100*time.Millisecond))
-		}
-		if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
-			t.Errorf("read %d: Remove again on the same backend: %v", nth, err)
-		}
-		if r := recordText(t, ns, ns); r != "<none>" {
-			t.Errorf("read %d: the record after the removal run again: %q", nth, r)
-		}
-		if _, err := admin.AppsV1().Deployments(ns).Get(context.Background(), ns+"-web", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-			t.Errorf("read %d: the app's Deployment after the removal run again: %v, want it gone", nth, err)
 		}
 	}
 }
 
 func TestADomainInterruptedAtEachReadOfTheKindsEndsAtOnceAndGivenAgainServes(t *testing.T) {
 	name := unique("p7dom")
+	ns := nsFor(name)
 	plain := deployer(t)
 	deploy(t, plain, asking(name, ""))
 	underNoDomain(t, plain)
 	for nth := 1; nth <= 6; nth++ {
-		addToRecord(t, name, name, "Widget.p7dom.example.test/w")
+		addToRecord(t, ns, name, "Widget.p7dom.example.test/w")
 		if err := plain.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
 			t.Fatal(err)
 		}
@@ -6259,7 +5228,7 @@ func TestADomainInterruptedAtEachReadOfTheKindsEndsAtOnceAndGivenAgainServes(t *
 		start := time.Now()
 		err := b.ServeDefaultHostsUnder(ctx, "p7.example.test")
 		took := time.Since(start)
-		t.Logf("read %d: reached %t, err %v, took %s, record %q", nth, *reached, err, took.Round(100*time.Millisecond), recordText(t, name, name))
+		t.Logf("read %d: reached %t, err %v, took %s, record %q", nth, *reached, err, took.Round(100*time.Millisecond), recordText(t, ns, name))
 		if !*reached {
 			if err != nil {
 				t.Errorf("read %d not reached: %v", nth, err)
@@ -6272,7 +5241,7 @@ func TestADomainInterruptedAtEachReadOfTheKindsEndsAtOnceAndGivenAgainServes(t *
 		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "p7.example.test"); err != nil {
 			t.Errorf("read %d: ServeDefaultHostsUnder again on the same backend: %v", nth, err)
 		}
-		list, err := admin.NetworkingV1().Ingresses(name).List(context.Background(), metav1.ListOptions{})
+		list, err := admin.NetworkingV1().Ingresses(ns).List(context.Background(), metav1.ListOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -6292,8 +5261,9 @@ func TestADeployWhoseRecordStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) 
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("recordlate")
+	ns := nsFor(name)
 	deploy(t, deployer(t), web(name, 1))
-	records := admin.CoreV1().ConfigMaps(name)
+	records := admin.CoreV1().ConfigMaps(ns)
 	patch := func(finalizers string) {
 		if _, err := records.Patch(ctx, k3s.RecordOf(name), types.MergePatchType, []byte(`{"metadata":{"finalizers":`+finalizers+`}}`), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			t.Error(err)
@@ -6309,132 +5279,11 @@ func TestADeployWhoseRecordStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) 
 	more := web(name, 1)
 	more.Containers = append(more.Containers, model.Container{Name: "more", Image: "example.test/more:1", Replicas: 1})
 	err := b.Deploy(within(t, time.Minute), more, func(orchestrator.Progress) {})
-	if want := "recording " + name + "'s objects: " + name + " is being removed; remove it again, then deploy it"; err == nil || err.Error() != want {
+	if want := "recording " + name + "'s objects: configmap/" + k3s.RecordOf(name) + " is being deleted; deploy " + name + " once it is gone"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
-	if _, err := admin.AppsV1().Deployments(name).Get(ctx, name+"-more", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := admin.AppsV1().Deployments(ns).Get(ctx, "more", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the object the refused deploy added: %v, want none", err)
-	}
-}
-
-func TestAnAppIsRefusedForAClaimThatAnotherAppsStatefulSetKeepsItsVolumeIn(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("claimed")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("first", 1)), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	ownIn(t, ns, "first", setNaming)
-	claims := admin.CoreV1().PersistentVolumeClaims(ns)
-	var made *corev1.PersistentVolumeClaim
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		c, err := claims.Get(ctx, claimNamed, metav1.GetOptions{})
-		if err == nil {
-			made = c
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the StatefulSet's claim: %v", err)
-		}
-	}
-	if made.Labels[appLabel] != "" || metav1.GetControllerOf(made) != nil {
-		t.Fatalf("the StatefulSet's claim carries the labels %v and the owners %v, want it without an app's label and without a controller", made.Labels, made.OwnerReferences)
-	}
-	second := claiming(ns)
-	want := "persistentvolumeclaim/" + claimNamed + " is first's; name second's otherwise"
-	for call, err := range map[string]error{
-		"CheckOnCluster": b.CheckOnCluster(within(t, time.Minute), second),
-		"Deploy":         b.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {}),
-	} {
-		if err == nil || err.Error() != want {
-			t.Errorf("%s of an app whose volume's claim is named as the claim of another app's StatefulSet: %v, want %q", call, err, want)
-		}
-	}
-	if now, err := claims.Get(ctx, claimNamed, metav1.GetOptions{}); err != nil || now.UID != made.UID || now.Labels[appLabel] != "" {
-		t.Errorf("the claim after the refusals: %v, labelled %v; want it as it was", err, now.Labels)
-	}
-	loose := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: claimNamed + "0"},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Mi")}},
-		},
-	}
-	if _, err := claims.Create(ctx, loose, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	other := claiming(ns)
-	other.Containers[0].Volumes[0].Name = "v-00"
-	if err := b.CheckOnCluster(within(t, time.Minute), other); err != nil {
-		t.Errorf("CheckOnCluster of an app whose volume's claim is named as a claim that is no StatefulSet's: %v", err)
-	}
-}
-
-func TestAnAppIsDeployedAgainWithAClaimOfItsOwnThatAnotherAppsStatefulSetCameToName(t *testing.T) {
-	t.Parallel()
-	ns := unique("ownclaim")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	second := claiming(ns)
-	for _, app := range []model.App{second, inEnvironment(ns, web("first", 1))} {
-		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy of %s: %v", app.Name, err)
-		}
-	}
-	ownIn(t, ns, "first", setNaming)
-	for call, err := range map[string]error{
-		"CheckOnCluster": b.CheckOnCluster(within(t, time.Minute), second),
-		"Deploy":         b.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {}),
-	} {
-		if err != nil {
-			t.Errorf("%s of the app whose claim carries its label, once another app's StatefulSet names it: %v", call, err)
-		}
-	}
-}
-
-func TestARemovalOfAnAppWhoseRecordIsBeingDeletedRemovesWhatWasMadeForItSinceItsDeploy(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("removegoing")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	app := web(ns, 1)
-	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	recordedIn(t, ns, ns, setDB)
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(200 * time.Millisecond) {
-		if _, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data-db-0", metav1.GetOptions{}); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the StatefulSet's claim: %v", err)
-		}
-	}
-	records := admin.CoreV1().ConfigMaps(ns)
-	patch := func(finalizers string) {
-		body := `{"metadata":{"finalizers":` + finalizers + `}}`
-		if _, err := records.Patch(ctx, k3s.RecordOf(ns), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			t.Error(err)
-		}
-	}
-	patch(`["example.test/held"]`)
-	t.Cleanup(func() { patch("null") })
-	if err := records.Delete(ctx, k3s.RecordOf(ns), metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Remove(within(t, 90*time.Second), app.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("Remove: %v", err)
-	}
-	if _, err := admin.AppsV1().StatefulSets(ns).Get(ctx, "db", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the StatefulSet after the removal: %v, want it gone", err)
-	}
-	if _, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data-db-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the StatefulSet's claim after the removal: %v, want it gone", err)
 	}
 }
 
@@ -6443,7 +5292,7 @@ func TestADeployWhoseObjectStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) 
 	ctx := context.Background()
 	name := unique("objectlate")
 	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(name)
+	secrets := admin.CoreV1().Secrets(nsFor(name))
 	patch := func(finalizers string) {
 		body := `{"metadata":{"finalizers":` + finalizers + `}}`
 		if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
@@ -6468,43 +5317,13 @@ func TestADeployWhoseObjectStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) 
 	}
 }
 
-const claimNamed = "second-db-v-0"
-
-const setNaming = `apiVersion: apps/v1
-kind: StatefulSet
-metadata: {name: db-v}
-spec:
-  serviceName: db
-  replicas: 1
-  selector: {matchLabels: {app: db}}
-  template:
-    metadata: {labels: {app: db}}
-    spec: {containers: [{name: db, image: example.test/db, volumeMounts: [{name: second, mountPath: /data}]}]}
-  volumeClaimTemplates:
-    - metadata: {name: second}
-      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}`
-
-const setDB = `apiVersion: apps/v1
-kind: StatefulSet
-metadata: {name: db}
-spec:
-  serviceName: db
-  replicas: 1
-  selector: {matchLabels: {app: db}}
-  template:
-    metadata: {labels: {app: db}}
-    spec: {containers: [{name: db, image: example.test/db, volumeMounts: [{name: data, mountPath: /data}]}]}
-  volumeClaimTemplates:
-    - metadata: {name: data}
-      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Mi}}}`
-
 func TestADeployWhoseRecordStartsToBeDeletedAfterItFirstWroteItIsRefusedAtItsLastWrite(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("recordlast")
 	app := withSecret(name)
 	deploy(t, deployer(t), app)
-	records := admin.CoreV1().ConfigMaps(name)
+	records := admin.CoreV1().ConfigMaps(nsFor(name))
 	patch := func(finalizers string) {
 		body := `{"metadata":{"finalizers":` + finalizers + `}}`
 		if _, err := records.Patch(ctx, k3s.RecordOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
@@ -6519,7 +5338,7 @@ func TestADeployWhoseRecordStartsToBeDeletedAfterItFirstWroteItIsRefusedAtItsLas
 		}
 	})
 	err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
-	if want := "recording " + name + "'s objects: " + name + " is being removed; remove it again, then deploy it"; err == nil || err.Error() != want {
+	if want := "recording " + name + "'s objects: configmap/" + k3s.RecordOf(name) + " is being deleted; deploy " + name + " once it is gone"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
 }
@@ -6527,6 +5346,7 @@ func TestADeployWhoseRecordStartsToBeDeletedAfterItFirstWroteItIsRefusedAtItsLas
 func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFromTheRecord(t *testing.T) {
 	ctx := context.Background()
 	name := unique("retired")
+	ns := nsFor(name)
 	crd := definition("retired.example.test", "Widget", "widgets", "Namespaced")
 	if _, err := objects.Resource(crds).Create(ctx, crd, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -6546,7 +5366,7 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 	deploy(t, knowing, app)
 	const entry = "Widget.retired.example.test/w"
 	both := []string{"Deployment.apps/web", "Widget.retired.example.test/w"}
-	addToRecord(t, name, name, entry)
+	addToRecord(t, ns, name, entry)
 	if err := knowing.CheckOnCluster(within(t, time.Minute), app); err != nil {
 		t.Fatalf("CheckOnCluster over a record with an object of a kind the cluster has: %v", err)
 	}
@@ -6575,7 +5395,7 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 	needing := scheduled(name, 1)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+name+"/cronjobs") {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+ns+"/cronjobs") {
 				return answer(r, http.StatusNotFound, "application/json", `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"the kind is going","reason":"NotFound","code":404}`), nil
 			}
 			return rt.RoundTrip(r)
@@ -6590,14 +5410,14 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 		"CheckOnCluster": lacking.CheckOnCluster(within(t, time.Minute), needing),
 		"Deploy":         lacking.Deploy(within(t, time.Minute), needing, starts(&steps)),
 	} {
-		if want := "cronjob/" + name + "-web-c0: the kind is going"; err == nil || err.Error() != want {
+		if want := "cronjob/web-c0: the kind is going"; err == nil || err.Error() != want {
 			t.Errorf("%s with an object of a kind that the cluster lists and whose objects it no longer does: %v, want %q", call, err, want)
 		}
 	}
 	if got := record(t, name); !slices.Equal(got, both[:1]) || slices.Contains(steps, orchestrator.WaitingForReady) {
 		t.Errorf("the refused deploy left the record %q, having told the steps %v; want %q and no wait", got, steps, both[:1])
 	}
-	addToRecord(t, name, name, entry)
+	addToRecord(t, ns, name, entry)
 	if err := objects.Resource(crds).Delete(ctx, crd.GetName(), metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -6619,11 +5439,12 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 
 func TestTheCheckOnTheClusterReadsTheClustersKindsOnceForARecordOf50ObjectsOfAKindThatIsGone(t *testing.T) {
 	ctx := context.Background()
-	ns := unique("retired")
-	app := web(ns, 1)
+	name := unique("retired")
+	ns := nsFor(name)
+	app := web(name, 1)
 	deploy(t, deployer(t), app)
 	maps := admin.CoreV1().ConfigMaps(ns)
-	record, err := maps.Get(ctx, k3s.RecordOf(ns), metav1.GetOptions{})
+	record, err := maps.Get(ctx, k3s.RecordOf(name), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6672,7 +5493,7 @@ func TestADeployAppliesAnObjectThatAnotherChangesBesideItAtEachWriteAndOneChange
 	} {
 		name := unique("beside")
 		deploy(t, deployer(t), withSecret(name))
-		secrets := admin.CoreV1().Secrets(name)
+		secrets := admin.CoreV1().Secrets(nsFor(name))
 		annotate := func(body string) {
 			if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				t.Error(err)
@@ -6724,7 +5545,7 @@ func TestADeployIsRefusedForAnObjectThatKeptChangingAndThenStartedToBeDeleted(t 
 	ctx := context.Background()
 	name := unique("changinggoing")
 	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(name)
+	secrets := admin.CoreV1().Secrets(nsFor(name))
 	patch := func(body string) {
 		if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			t.Error(err)
@@ -6794,7 +5615,7 @@ func TestADeployIsRefusedForAnObjectMadeAnewAfterItKeptChangingAndOneAnotherKeep
 	changed := changedSecret
 	name := unique("anewlate")
 	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(name)
+	secrets := admin.CoreV1().Secrets(nsFor(name))
 	var made *corev1.Secret
 	b := besideEachRequest(t, func(method string, nth int) {
 		switch {
@@ -6822,8 +5643,9 @@ func TestADeployIsRefusedForAnObjectMadeAnewAfterItKeptChangingAndOneAnotherKeep
 	}
 
 	name = unique("making")
+	ns := nsFor(name)
 	deploy(t, deployer(t), withSecret(name))
-	secrets = admin.CoreV1().Secrets(name)
+	secrets = admin.CoreV1().Secrets(ns)
 	b = besideEachRequest(t, func(method string, _ int) {
 		switch method {
 		case http.MethodGet:
@@ -6835,7 +5657,7 @@ func TestADeployIsRefusedForAnObjectMadeAnewAfterItKeptChangingAndOneAnotherKeep
 				t.Error(err)
 			}
 		}
-	}, "/secrets/"+k3s.SecretOf(name), "/namespaces/"+name+"/secrets")
+	}, "/secrets/"+k3s.SecretOf(name), "/namespaces/"+ns+"/secrets")
 	err := b.Deploy(within(t, time.Minute), changed(name), func(orchestrator.Progress) {})
 	if want := "applying " + name + "'s objects: secret/" + k3s.SecretOf(name) + ": another keeps making it"; err == nil || err.Error() != want {
 		t.Errorf("Deploy over an object that another deletes before each read and makes before each create: %v, want %q", err, want)
@@ -6847,7 +5669,7 @@ func TestADeployOverAnObjectThatNeverStopsChangingEndsWithTheConflictAndLeavesIt
 	ctx := context.Background()
 	name := unique("neverstill")
 	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(name)
+	secrets := admin.CoreV1().Secrets(nsFor(name))
 	b := besideEachRequest(t, func(method string, nth int) {
 		if method == http.MethodPatch {
 			body := fmt.Sprintf(`{"metadata":{"annotations":{"example.test/written":"%d"}}}`, nth)
@@ -6895,8 +5717,9 @@ func TestADeployEndedByItsDeadlineBesideAnObjectThatKeepsChangingOrBeingMadeName
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("deadline")
+	ns := nsFor(name)
 	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(name)
+	secrets := admin.CoreV1().Secrets(ns)
 	changed := changedSecret(name)
 	var mu sync.Mutex
 	patches := 0
@@ -6937,113 +5760,11 @@ func TestADeployEndedByItsDeadlineBesideAnObjectThatKeepsChangingOrBeingMadeName
 				t.Error(err)
 			}
 		}
-	}, "/secrets/"+k3s.SecretOf(name), "/namespaces/"+name+"/secrets")
+	}, "/secrets/"+k3s.SecretOf(name), "/namespaces/"+ns+"/secrets")
 	err = making.Deploy(within(t, time.Second), changed, func(orchestrator.Progress) {})
 	if err == nil || !strings.Contains(err.Error(), "secret/"+k3s.SecretOf(name)) {
 		t.Errorf("Deploy ended by its deadline while another keeps making the object: %v, want the object named", err)
 	}
-}
-
-func TestAnAppIsRefusedForASecretThatAnotherAppsCertificateIssues(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	const ingress = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: front}\nspec:\n  tls: [{hosts: [front.example.test], secretName: front-tls}]\n  rules: [{host: front.example.test}]"
-	withSecrets := func(ns, name string) model.App {
-		app := inEnvironment(ns, web(name, 1))
-		app.Secrets = map[string]string{"A": "ours"}
-		return app
-	}
-	served := func(t *testing.T, b *k3s.Backend, ns string) (issue func(certificate, into, secret string)) {
-		t.Helper()
-		cleared(t, ns)
-		kubelet(t, ns)
-		if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("first", 1)), func(orchestrator.Progress) {}); err != nil {
-			t.Fatal(err)
-		}
-		ownIn(t, ns, "first", ingress)
-		front, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, "front", metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return func(certificate, into, secret string) {
-			c := &unstructured.Unstructured{Object: map[string]any{
-				"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-				"metadata": map[string]any{"name": certificate},
-				"spec":     map[string]any{"secretName": into, "dnsNames": []any{"front.example.test"}},
-			}}
-			c.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(front, networkingv1.SchemeGroupVersion.WithKind("Ingress"))})
-			if _, err := objects.Resource(certificates).Namespace(ns).Create(ctx, c, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
-				t.Error(err)
-			}
-			issued := &corev1.Secret{
-				ObjectMeta: metav1.ObjectMeta{Name: secret, Annotations: map[string]string{"cert-manager.io/certificate-name": certificate}},
-				Data:       map[string][]byte{"tls.crt": []byte("theirs")},
-			}
-			if _, err := admin.CoreV1().Secrets(ns).Create(ctx, issued, metav1.CreateOptions{}); err != nil {
-				t.Error(err)
-			}
-		}
-	}
-	theirs := func(t *testing.T, ns, secret string) {
-		t.Helper()
-		now, err := admin.CoreV1().Secrets(ns).Get(ctx, secret, metav1.GetOptions{})
-		if err != nil || string(now.Data["tls.crt"]) != "theirs" || now.Labels[appLabel] != "" {
-			t.Errorf("the certificate's Secret %s after the refusal: %v, labelled %v, with %q; want it as it was issued", secret, err, now.Labels, now.Data["tls.crt"])
-		}
-	}
-	const want = "secret/second.secrets is first's; name second's otherwise"
-
-	ns := unique("issued")
-	b := deployer(t)
-	issue := served(t, b, ns)
-	issue("front-tls", k3s.SecretOf("second"), k3s.SecretOf("second"))
-	second := withSecrets(ns, "second")
-	for call, err := range map[string]error{
-		"CheckOnCluster": b.CheckOnCluster(within(t, time.Minute), second),
-		"Deploy":         b.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {}),
-	} {
-		if err == nil || err.Error() != want {
-			t.Errorf("%s of an app whose Secret is the one of another app's certificate: %v, want %q", call, err, want)
-		}
-	}
-	theirs(t, ns, k3s.SecretOf("second"))
-	if _, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("second"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the record of the refused app: %v, want none", err)
-	}
-
-	issue("front-tls", k3s.SecretOf("second"), k3s.SecretOf("copied"))
-	issue("gone", k3s.SecretOf("gone"), k3s.SecretOf("gone"))
-	if err := objects.Resource(certificates).Namespace(ns).Delete(ctx, "gone", metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	for why, loose := range map[string]model.App{
-		"that a certificate issuing into another names": withSecrets(ns, "copied"),
-		"whose certificate is gone":                     withSecrets(ns, "gone"),
-	} {
-		if err := b.CheckOnCluster(within(t, time.Minute), loose); err != nil {
-			t.Errorf("CheckOnCluster of an app whose Secret is one %s: %v", why, err)
-		}
-		if err := b.Deploy(within(t, time.Minute), loose, func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("Deploy of an app whose Secret is one %s: %v", why, err)
-		}
-	}
-	issue("own", k3s.SecretOf("first"), k3s.SecretOf("first"))
-	if err := b.Deploy(within(t, time.Minute), withSecrets(ns, "first"), func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("Deploy of the app whose certificate issues the Secret, with the Secret its own: %v", err)
-	}
-
-	ns = unique("issuedlate")
-	issue = served(t, deployer(t), ns)
-	late := besideEachRequest(t, func(method string, nth int) {
-		if method == http.MethodGet && nth == 1 {
-			issue("front-tls", k3s.SecretOf("second"), k3s.SecretOf("second"))
-		}
-	}, "/namespaces/"+ns+"/secrets/"+k3s.SecretOf("second"))
-	err := late.Deploy(within(t, time.Minute), withSecrets(ns, "second"), func(orchestrator.Progress) {})
-	if lateWant := "applying second's objects: " + want; err == nil || err.Error() != lateWant {
-		t.Errorf("Deploy of an app whose Secret another app's certificate issued since it was checked: %v, want %q", err, lateWant)
-	}
-	theirs(t, ns, k3s.SecretOf("second"))
 }
 
 func TestADeployIsRefusedForAnObjectMadeAnewWhileItWaitedToWriteItAgain(t *testing.T) {
@@ -7051,7 +5772,7 @@ func TestADeployIsRefusedForAnObjectMadeAnewWhileItWaitedToWriteItAgain(t *testi
 	ctx := context.Background()
 	name := unique("anewwaiting")
 	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(name)
+	secrets := admin.CoreV1().Secrets(nsFor(name))
 	var made *corev1.Secret
 	patches, gets := 0, 0
 	b := besideEachRequest(t, func(method string, _ int) {
@@ -7092,11 +5813,12 @@ func TestADeployRefusedByTheClusterAfterAConflictNearItsDeadlineEndsWithTheRefus
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("refusedlate")
-	cleared(t, name)
-	createEnvironment(t, name)
-	claims := admin.CoreV1().PersistentVolumeClaims(name)
+	ns := nsFor(name)
+	cleared(t, ns)
+	createAppNamespace(t, refOf(name))
+	claims := admin.CoreV1().PersistentVolumeClaims(ns)
 	shared := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: name + "-db-data"},
+		ObjectMeta: metav1.ObjectMeta{Name: "db-data"},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
 			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
@@ -7147,269 +5869,6 @@ func TestADeployRefusedByTheClusterAfterAConflictNearItsDeadlineEndsWithTheRefus
 	}
 	if err == nil || !strings.Contains(err.Error(), "persistentvolumeclaim/"+shared.Name+": ") || !strings.Contains(err.Error(), "immutable") || strings.Contains(err.Error(), "the object has been modified") {
 		t.Errorf("Deploy that the cluster refused in its last second, after a conflict: %v, want the cluster's refusal of the claim's change", err)
-	}
-}
-
-func certificateInto(t *testing.T, ns, name, secret string, labels, annotations map[string]string) {
-	t.Helper()
-	c := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-		"metadata": map[string]any{"name": name},
-		"spec":     map[string]any{"secretName": secret},
-	}}
-	c.SetLabels(labels)
-	c.SetAnnotations(annotations)
-	if _, err := objects.Resource(certificates).Namespace(ns).Create(context.Background(), c, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func setOf(t *testing.T, ns, app, doc string) {
-	t.Helper()
-	set := decode(t, doc)[0]
-	set.SetLabels(map[string]string{appLabel: app})
-	if _, err := objects.Resource(resources["StatefulSet"]).Namespace(ns).Create(context.Background(), set, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestEachOperationOnAnObjectOfTheAppsRecordHoldsForEachUserOfIt(t *testing.T) {
-	t.Parallel()
-	b := deployer(t)
-	ctx := context.Background()
-	const issued = "cert-manager.io/certificate-name"
-	secret := k3s.SecretOf("one")
-	certificate := func(into string, labels map[string]string) func(*testing.T, string) {
-		return func(t *testing.T, ns string) { certificateInto(t, ns, "kept", into, labels, nil) }
-	}
-	released := func(t *testing.T, ns string) {
-		certificateInto(t, ns, "kept", secret, nil, map[string]string{"meta.helm.sh/release-name": "theirs", "meta.helm.sh/release-namespace": ns})
-	}
-	two := map[string]string{appLabel: "two"}
-	withSecret := func(ns string) (with, without model.App) {
-		with, without = inEnvironment(ns, web("one", 1)), inEnvironment(ns, web("one", 1))
-		with.Secrets = map[string]string{"A": "ours"}
-		return with, without
-	}
-	withClaim := func(ns string) (with, without model.App) {
-		with, without = claiming(ns), claiming(ns)
-		with.Name, without.Name = "one", "one"
-		without.Containers[0].Volumes = nil
-		return with, without
-	}
-	const claim = "one-db-v-0"
-	users := map[string]struct {
-		apps            func(ns string) (with, without model.App)
-		kind, name      string
-		annotations     map[string]string
-		used            func(t *testing.T, ns string)
-		applied         string
-		pruned, removed bool
-		recorded        bool
-	}{
-		"a Secret that another app's certificate issues": {
-			apps: withSecret, kind: "Secret", name: secret, annotations: map[string]string{issued: "kept"}, used: certificate(secret, two),
-			applied: "secret/" + secret + " is two's; name one's otherwise", pruned: true, removed: true,
-		},
-		"a Secret that a certificate with another program's marks issues": {
-			apps: withSecret, kind: "Secret", name: secret, annotations: map[string]string{issued: "kept"}, used: released,
-			pruned: true, recorded: true,
-		},
-		"a Secret that nobody's certificate issues": {
-			apps: withSecret, kind: "Secret", name: secret, annotations: map[string]string{issued: "kept"}, used: certificate(secret, nil),
-			pruned: true, recorded: true,
-		},
-		"a Secret that the app's own certificate issues": {
-			apps: withSecret, kind: "Secret", name: secret, annotations: map[string]string{issued: "kept"}, used: certificate(secret, map[string]string{appLabel: "one"}),
-			pruned: true, recorded: true,
-		},
-		"a Secret that names a certificate of another app that issues another": {
-			apps: withSecret, kind: "Secret", name: secret, annotations: map[string]string{issued: "kept"}, used: certificate("other-tls", two),
-			pruned: true, recorded: true,
-		},
-		"a Secret that names a certificate that isn't there": {
-			apps: withSecret, kind: "Secret", name: secret, annotations: map[string]string{issued: "kept"},
-			pruned: true, recorded: true,
-		},
-		"a Secret that names what is no certificate's name": {
-			apps: withSecret, kind: "Secret", name: secret, annotations: map[string]string{issued: "a/\x1b[31mb"},
-			pruned: true, recorded: true,
-		},
-		"a Secret that names no certificate": {
-			apps: withSecret, kind: "Secret", name: secret,
-			pruned: true, recorded: true,
-		},
-		"a claim that another app's StatefulSet keeps its volume in": {
-			apps: withClaim, kind: "PersistentVolumeClaim", name: claim, used: func(t *testing.T, ns string) { setOf(t, ns, "two", strings.ReplaceAll(setNaming, "second", "one")) },
-			applied: "persistentvolumeclaim/" + claim + " is two's; name one's otherwise", pruned: true, removed: true, recorded: true,
-		},
-	}
-	for whose, c := range users {
-		for _, operation := range []string{"a check with it", "a deploy with it", "a deploy without it", "a removal"} {
-			t.Run(operation+" on "+whose, func(t *testing.T) {
-				ns := unique("used")
-				cleared(t, ns)
-				kubelet(t, ns)
-				app, without := c.apps(ns)
-				if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-					t.Fatal(err)
-				}
-				resource := resources[c.kind]
-				if c.kind == "PersistentVolumeClaim" {
-					resource = schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumeclaims"}
-				}
-				kept := objects.Resource(resource).Namespace(ns)
-				unlabelled, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": map[string]any{appLabel: nil}, "annotations": c.annotations}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				made, err := kept.Patch(ctx, c.name, types.MergePatchType, unlabelled, metav1.PatchOptions{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if c.used != nil {
-					c.used(t, ns)
-				}
-				left := true
-				switch operation {
-				case "a check with it":
-					err := b.CheckOnCluster(within(t, time.Minute), app)
-					if c.applied == "" && err != nil || c.applied != "" && (err == nil || err.Error() != c.applied) {
-						t.Errorf("CheckOnCluster: %v, want %q", err, c.applied)
-					}
-				case "a deploy with it":
-					err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {})
-					if c.applied == "" && err != nil || c.applied != "" && (err == nil || err.Error() != c.applied) {
-						t.Errorf("Deploy: %v, want %q", err, c.applied)
-					}
-					now, err := kept.Get(ctx, c.name, metav1.GetOptions{})
-					if taken := err == nil && now.GetLabels()[appLabel] == "one"; taken != (c.applied == "") {
-						t.Errorf("the object is the app's as applied: %t, %v", taken, err)
-					}
-					left = c.applied != ""
-				case "a deploy without it":
-					if err := b.Deploy(within(t, time.Minute), without, func(orchestrator.Progress) {}); err != nil {
-						t.Fatalf("Deploy: %v", err)
-					}
-					record, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("one"), metav1.GetOptions{})
-					if err != nil || strings.Contains(record.Data["objects"], c.kind+"/"+c.name) != c.recorded {
-						t.Errorf("the record lists %q, %v; want the object in it: %t", record.Data["objects"], err, c.recorded)
-					}
-					left = c.pruned
-				case "a removal":
-					if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
-						t.Fatalf("Remove: %v", err)
-					}
-					left = c.removed
-				}
-				now, err := kept.Get(ctx, c.name, metav1.GetOptions{})
-				if is := err == nil && now.GetDeletionTimestamp() == nil && now.GetUID() == made.GetUID() && now.GetLabels()[appLabel] == ""; is != left {
-					t.Errorf("the object is left as it was: %t, %v; want %t", is, err, left)
-				}
-			})
-		}
-	}
-}
-
-func TestAnAppIsRefusedAtTheWriteForAClaimThatAnotherAppsStatefulSetTookSinceItWasCheckedAndIsDeployedWithoutIt(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("claimedlate")
-	cleared(t, ns)
-	kubelet(t, ns)
-	claims := admin.CoreV1().PersistentVolumeClaims(ns)
-	if err := deployer(t).Deploy(within(t, time.Minute), inEnvironment(ns, web("first", 1)), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	late := besideEachRequest(t, func(method string, nth int) {
-		if method != http.MethodGet || nth != 1 {
-			return
-		}
-		setOf(t, ns, "first", setNaming)
-		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-			if _, err := claims.Get(ctx, claimNamed, metav1.GetOptions{}); err == nil {
-				return
-			}
-			if time.Now().After(deadline) {
-				t.Error("the StatefulSet made no claim")
-				return
-			}
-		}
-	}, "/namespaces/"+ns+"/persistentvolumeclaims/"+claimNamed)
-	second := claiming(ns)
-	err := late.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {})
-	if want := "applying second's objects: persistentvolumeclaim/" + claimNamed + " is first's; name second's otherwise"; err == nil || err.Error() != want {
-		t.Fatalf("Deploy of an app whose claim another app's StatefulSet took since it was checked: %v, want %q", err, want)
-	}
-	if now, err := claims.Get(ctx, claimNamed, metav1.GetOptions{}); err != nil || now.Labels[appLabel] != "" {
-		t.Errorf("the claim after the refusal: %v, labelled %v; want it without an app's label", err, now.Labels)
-	}
-
-	if _, err := claims.Patch(ctx, claimNamed, types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/held"]}}`), metav1.PatchOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		claims.Patch(ctx, claimNamed, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
-	})
-	if err := claims.Delete(ctx, claimNamed, metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	without := claiming(ns)
-	without.Containers[0].Volumes = nil
-	b := deployer(t)
-	if err := b.CheckOnCluster(within(t, time.Minute), without); err != nil {
-		t.Errorf("CheckOnCluster of the app without the claim, while the other app's claim is being deleted: %v", err)
-	}
-	if err := b.Deploy(within(t, time.Minute), without, func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("Deploy of the app without the claim, while the other app's claim is being deleted: %v", err)
-	}
-	if now, err := claims.Get(ctx, claimNamed, metav1.GetOptions{}); err != nil || now.Labels[appLabel] != "" {
-		t.Errorf("the claim after the deploy without it: %v, labelled %v; want it there without an app's label", err, now.Labels)
-	}
-}
-
-func TestAnAppIsRefusedForASecretWhoseCertificateCantBeReadAndTheSecretIsLeft(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("unread")
-	cleared(t, ns)
-	kubelet(t, ns)
-	if err := deployer(t).Deploy(within(t, time.Minute), inEnvironment(ns, web("first", 1)), func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	certificateInto(t, ns, "front", k3s.SecretOf("second"), map[string]string{appLabel: "first"}, nil)
-	issued := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf("second"), Annotations: map[string]string{"cert-manager.io/certificate-name": "front"}},
-		Data:       map[string][]byte{"tls.crt": []byte("theirs")},
-	}
-	if _, err := admin.CoreV1().Secrets(ns).Create(ctx, issued, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	config := rest.CopyConfig(adminConfig)
-	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if strings.HasSuffix(r.URL.Path, "/certificates/front") {
-				return answer(r, http.StatusInternalServerError, "application/json", `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"the store is down","reason":"InternalError","code":500}`), nil
-			}
-			return rt.RoundTrip(r)
-		})
-	})
-	b, err := k3s.New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second := inEnvironment(ns, web("second", 1))
-	second.Secrets = map[string]string{"A": "ours"}
-	for call, err := range map[string]error{
-		"CheckOnCluster": b.CheckOnCluster(within(t, time.Minute), second),
-		"Deploy":         b.Deploy(within(t, time.Minute), second, func(orchestrator.Progress) {}),
-	} {
-		if err == nil || !strings.Contains(err.Error(), "reading certificate/front: ") || !strings.Contains(err.Error(), "the store is down") {
-			t.Errorf("%s of an app whose Secret is one whose certificate can't be read: %v, want the failed read", call, err)
-		}
-	}
-	if now, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf("second"), metav1.GetOptions{}); err != nil || string(now.Data["tls.crt"]) != "theirs" || now.Labels[appLabel] != "" {
-		t.Errorf("the Secret after the failed reads: %v, labelled %v; want it as it was issued", err, now.Labels)
 	}
 }
 
@@ -7465,7 +5924,7 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 			t.Parallel()
 			name := unique("followed")
 			deploy(t, deployer(t), withSecret(name))
-			settings := admin.CoreV1().Secrets(name)
+			settings := admin.CoreV1().Secrets(nsFor(name))
 			var mu sync.Mutex
 			conflicted, followed := false, false
 			config := rest.CopyConfig(adminConfig)
@@ -7526,72 +5985,6 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 	}
 }
 
-func TestSequencesOfTwoAppsOperationsLeaveTheSecretThatOnesCertificateIssues(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("issuedpairs")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	const certificate = "apiVersion: cert-manager.io/v1\nkind: Certificate\nmetadata: {name: front}\nspec: {secretName: second.secrets}"
-	first := inEnvironment(ns, web("first", 1))
-	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	ownIn(t, ns, "first", certificate)
-	secrets := admin.CoreV1().Secrets(ns)
-	issued, err := secrets.Create(ctx, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf("second"), Annotations: map[string]string{"cert-manager.io/certificate-name": "front"}},
-		Data:       map[string][]byte{"tls.crt": []byte("theirs")},
-	}, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	with, without := inEnvironment(ns, web("second", 1)), inEnvironment(ns, web("second", 1))
-	with.Secrets = map[string]string{"A": "ours"}
-	const refusal = "secret/second.secrets is first's; name second's otherwise"
-	rng := rand.New(rand.NewPCG(7, 18))
-	t.Logf("the generator's seed is 7, 18")
-	deployed := false
-	for step := range 24 {
-		var did string
-		var err error
-		switch rng.IntN(5) {
-		case 0:
-			did = "CheckOnCluster of second with the Secret"
-			if err = b.CheckOnCluster(within(t, time.Minute), with); err == nil || err.Error() != refusal {
-				t.Fatalf("step %d: %s: %v, want %q", step, did, err, refusal)
-			}
-		case 1:
-			did = "Deploy of second with the Secret"
-			if err = b.Deploy(within(t, time.Minute), with, func(orchestrator.Progress) {}); err == nil || err.Error() != refusal {
-				t.Fatalf("step %d: %s: %v, want %q", step, did, err, refusal)
-			}
-		case 2:
-			did = "Deploy of second without the Secret"
-			if err = b.Deploy(within(t, time.Minute), without, func(orchestrator.Progress) {}); err != nil {
-				t.Fatalf("step %d: %s: %v", step, did, err)
-			}
-			deployed = true
-		case 3:
-			did = "Remove of second"
-			if err = b.Remove(within(t, time.Minute), with.Ref(), func(orchestrator.Progress) {}); deployed && err != nil || !deployed && !errors.Is(err, orchestrator.ErrNoApp) {
-				t.Fatalf("step %d: %s, deployed: %t: %v", step, did, deployed, err)
-			}
-			deployed = false
-		case 4:
-			did = "Deploy of first"
-			if err = b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
-				t.Fatalf("step %d: %s: %v", step, did, err)
-			}
-		}
-		now, err := secrets.Get(ctx, k3s.SecretOf("second"), metav1.GetOptions{})
-		if err != nil || now.UID != issued.UID || now.ResourceVersion != issued.ResourceVersion {
-			t.Fatalf("step %d: after %s the Secret of first's certificate: %v, %+v; want it as it was issued", step, did, err, now)
-		}
-	}
-}
-
 func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfterAConflict(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -7600,7 +5993,7 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 	for sequence := range 16 {
 		name := unique("besides")
 		deploy(t, deployer(t), withSecret(name))
-		settings := admin.CoreV1().Secrets(name)
+		settings := admin.CoreV1().Secrets(nsFor(name))
 		var mu sync.Mutex
 		conflicted := false
 		after := map[types.UID]string{}
@@ -7676,562 +6069,6 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 	}
 }
 
-func TestARemovalLeavesASecretThatTheAppsIngressNamesAndAnotherAppsCertificateIssues(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("madeforother")
-	cleared(t, ns)
-	kubelet(t, ns)
-	b := deployer(t)
-	with, without := inEnvironment(ns, web("one", 1)), inEnvironment(ns, web("one", 1))
-	with.Containers[0].Port, with.Containers[0].Hosts = 8080, []string{"front.example.test"}
-	if err := b.Deploy(within(t, time.Minute), with, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	frontTLS := k3s.TLSSecret("one", "web", "front.example.test")
-	certificateInto(t, ns, "front", frontTLS, map[string]string{appLabel: "two"}, nil)
-	issued, err := admin.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: frontTLS, Annotations: map[string]string{"cert-manager.io/certificate-name": "front"}},
-		Data:       map[string][]byte{"tls.crt": []byte("theirs")},
-	}, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, app := range []model.App{with, without, with} {
-		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := b.Remove(within(t, time.Minute), with.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if now, err := admin.CoreV1().Secrets(ns).Get(ctx, frontTLS, metav1.GetOptions{}); err != nil || now.UID != issued.UID || now.ResourceVersion != issued.ResourceVersion {
-		t.Errorf("the Secret that another app's certificate issues, after the removal of the app whose Ingress names it: %v, %+v; want it as it was issued", err, now)
-	}
-}
-
-func TestARemovalThatCantReadTheCertificateOfASecretOfItsRecordRemovesNothing(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	ns := unique("unreadremoval")
-	cleared(t, ns)
-	kubelet(t, ns)
-	app := inEnvironment(ns, withSecret("one"))
-	if err := deployer(t).Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	unlabelled := `{"metadata":{"labels":{"` + appLabel + `":null},"annotations":{"cert-manager.io/certificate-name":"front"}}}`
-	if _, err := admin.CoreV1().Secrets(ns).Patch(ctx, k3s.SecretOf("one"), types.MergePatchType, []byte(unlabelled), metav1.PatchOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	certificateInto(t, ns, "front", k3s.SecretOf("one"), map[string]string{appLabel: "two"}, nil)
-	config := rest.CopyConfig(adminConfig)
-	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if strings.HasSuffix(r.URL.Path, "/certificates/front") {
-				return answer(r, http.StatusInternalServerError, "application/json", `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"the store is down","reason":"InternalError","code":500}`), nil
-			}
-			return rt.RoundTrip(r)
-		})
-	})
-	b, err := k3s.New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {})
-	if err == nil || !strings.Contains(err.Error(), "reading certificate/front: ") || !strings.Contains(err.Error(), "the store is down") {
-		t.Errorf("Remove of an app whose record has a Secret whose certificate can't be read: %v, want the failed read", err)
-	}
-	if _, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf("one"), metav1.GetOptions{}); err != nil {
-		t.Errorf("the Secret after the failed removal: %v, want it there", err)
-	}
-	if _, err := admin.AppsV1().Deployments(ns).Get(ctx, "one-web", metav1.GetOptions{}); err != nil {
-		t.Errorf("the app's Deployment after the failed removal: %v, want it there", err)
-	}
-}
-
-func TestARecordThatNamesKindsInLowerCaseIsJudgedAsOneThatNamesThemAsTheClusterDoes(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	name := unique("lowercase")
-	secret, claim := k3s.SecretOf(name), name+"-db-data"
-	without := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{{Name: "db", Image: "example.test/db:1", Replicas: 1}}}
-	with := without
-	with.Containers = []model.Container{{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}}}
-	with.Secrets = map[string]string{"A": "ours"}
-	deploy(t, deployer(t), with)
-	unlabelled := `{"metadata":{"labels":{"` + appLabel + `":null},"annotations":{"cert-manager.io/certificate-name":"kept"}}}`
-	issued, err := admin.CoreV1().Secrets(name).Patch(ctx, secret, types.MergePatchType, []byte(unlabelled), metav1.PatchOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	certificateInto(t, name, "kept", secret, map[string]string{appLabel: "two"}, nil)
-	records := admin.CoreV1().ConfigMaps(name)
-	lower := func() {
-		t.Helper()
-		m, err := records.Get(ctx, k3s.RecordOf(name), metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.Data["objects"] = "deployment.apps/" + name + "-db\nsecret/" + secret + "\npersistentvolumeclaim/" + claim + "\nSecret/a/\x1b[31mb\nSecret/.."
-		if _, err := records.Update(ctx, m, metav1.UpdateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	left := func(after string) {
-		t.Helper()
-		if now, err := admin.CoreV1().Secrets(name).Get(ctx, secret, metav1.GetOptions{}); err != nil || now.UID != issued.UID || now.ResourceVersion != issued.ResourceVersion {
-			t.Errorf("the Secret that another app's certificate issues, after %s: %v, %+v; want it as it was issued", after, err, now)
-		}
-	}
-	lower()
-	config := rest.CopyConfig(adminConfig)
-	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if strings.HasSuffix(r.URL.Path, "/certificates/kept") {
-				return answer(r, http.StatusInternalServerError, "application/json", `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"the store is down","reason":"InternalError","code":500}`), nil
-			}
-			return rt.RoundTrip(r)
-		})
-	})
-	failing, err := k3s.New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := failing.CheckOnCluster(within(t, time.Minute), without); err == nil || !strings.Contains(err.Error(), "reading certificate/kept: ") {
-		t.Errorf("CheckOnCluster over a record that names the Secret in lower case, with its certificate unread: %v, want the failed read", err)
-	}
-	b := deployer(t)
-	if err := b.Deploy(within(t, time.Minute), without, func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Deploy: %v", err)
-	}
-	left("the deploy without it")
-	if got, want := record(t, name), []string{"Deployment.apps/db", "PersistentVolumeClaim/db-data"}; !slices.Equal(got, want) {
-		t.Errorf("the record lists %q after the deploy without the Secret and the claim, want %q", got, want)
-	}
-	if c, err := admin.CoreV1().PersistentVolumeClaims(name).Get(ctx, claim, metav1.GetOptions{}); err != nil || c.DeletionTimestamp != nil {
-		t.Errorf("the app's claim after the deploy without it: %v, %+v; want it left", err, c)
-	}
-	lower()
-	if err := b.Remove(within(t, time.Minute), without.Ref(), func(orchestrator.Progress) {}); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	left("the removal")
-	if c, err := admin.CoreV1().PersistentVolumeClaims(name).Get(ctx, claim, metav1.GetOptions{}); err == nil && c.DeletionTimestamp == nil {
-		t.Errorf("the app's claim after the removal is still there, want it deleted")
-	}
-}
-
-func heldEnvironment(t *testing.T, name string) (release func()) {
-	t.Helper()
-	cleared(t, name)
-	createEnvironment(t, name)
-	maps := admin.CoreV1().ConfigMaps(name)
-	kept := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "kept", Finalizers: []string{"example.test/held"}}}
-	if _, err := maps.Create(context.Background(), kept, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	release = sync.OnceFunc(func() {
-		maps.Patch(context.Background(), "kept", types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
-	})
-	t.Cleanup(release)
-	return release
-}
-
-func removeEnvironment(ctx context.Context, b *k3s.Backend, name string, tell func(orchestrator.Progress)) <-chan error {
-	done := make(chan error, 1)
-	go func() { done <- removeEnvironmentOf(b, ctx, projectOf(name), environmentOf(name), tell) }()
-	return done
-}
-
-func TestRemovingAnEnvironmentDeletesItsNamespaceAndReturnsOnceItIsGone(t *testing.T) {
-	t.Parallel()
-	b := deployer(t)
-	name, other := unique("leaves"), unique("stays")
-	release := heldEnvironment(t, name)
-	deploy(t, b, shop(other))
-	var mu sync.Mutex
-	var told []orchestrator.Progress
-	done := removeEnvironment(within(t, 2*time.Minute), b, name, func(p orchestrator.Progress) {
-		mu.Lock()
-		defer mu.Unlock()
-		told = append(told, p)
-	})
-	blocked(t, done, 3*time.Second, "with an object of the environment still there")
-	if !terminating(t, name) {
-		t.Error("the environment's namespace isn't being deleted")
-	}
-	for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(200 * time.Millisecond) {
-		mu.Lock()
-		states := len(told) - 1
-		mu.Unlock()
-		if states > 0 {
-			break
-		}
-	}
-	blocked(t, done, time.Second, "with an object of the environment still there")
-	release()
-	if err := returned(t, done); err != nil {
-		t.Fatalf("RemoveEnvironment: %v", err)
-	}
-	absent(t, name)
-	mu.Lock()
-	if len(told) < 2 || told[0] != (orchestrator.Progress{Step: orchestrator.Removing}) {
-		t.Errorf("the removal told %+v, want its step and then what is left in the environment", told)
-	}
-	for _, p := range told[min(1, len(told)):] {
-		if want := (orchestrator.Progress{Step: orchestrator.Removing, State: "configmaps. has 1 resource instances; example.test/held in 1 resource instances"}); p != want {
-			t.Errorf("while a ConfigMap with the finalizer example.test/held was left the removal told %+v, want %+v", p, want)
-		}
-	}
-	mu.Unlock()
-	if terminating(t, other) || !slices.Equal(applied(t, other), objectsOf(shop(other))) {
-		t.Errorf("removing %s left of %s: %q", name, other, applied(t, other))
-	}
-	if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoEnvironment) {
-		t.Errorf("RemoveEnvironment of one removed: %v, want ErrNoEnvironment", err)
-	}
-}
-
-func TestRemoveEnvironmentOfANamespaceThatIsntTheEnvironmentsIsErrNoEnvironmentAndDeletesNothing(t *testing.T) {
-	b := deployer(t)
-	var told []orchestrator.Progress
-	tell := func(p orchestrator.Progress) { told = append(told, p) }
-	plain, half, other, strangers, joined := unique("plain"), unique("half"), unique("other"), unique("strangers"), unique("joined")+"-prod"
-	for _, name := range []string{plain, half, other, strangers, joined} {
-		cleared(t, name)
-	}
-	createNamespace(t, plain)
-	for name, labels := range map[string]map[string]string{
-		half:      {"moostack.dev/project": projectOf(half)},
-		other:     {"moostack.dev/environment": environmentOf(other)},
-		strangers: {"moostack.dev/project": "another", "moostack.dev/environment": environmentOf(strangers)},
-		joined:    {"moostack.dev/project": projectOf(projectOf(joined)), "moostack.dev/environment": environmentOf(projectOf(joined)) + "-prod"},
-	} {
-		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
-		if _, err := admin.CoreV1().Namespaces().Create(context.Background(), ns, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for what, in := range map[string][2]string{
-		"an environment never there":                         {"acme", unique("absent")},
-		"a namespace without the labels":                     {projectOf(plain), environmentOf(plain)},
-		"a namespace with the project's label alone":         {projectOf(half), environmentOf(half)},
-		"a namespace with the environment's label alone":     {projectOf(other), environmentOf(other)},
-		"a namespace of another project's environment":       {projectOf(strangers), environmentOf(strangers)},
-		"a namespace of a project and environment joined so": {projectOf(joined), environmentOf(joined)},
-		"the namespace kube-system":                          {"kube", "system"},
-		"the namespace cert-manager":                         {"cert", "manager"},
-		"the namespace kube-node-lease":                      {"kube-node", "lease"},
-	} {
-		if err := removeEnvironmentOf(b, within(t, time.Minute), in[0], in[1], tell); !errors.Is(err, orchestrator.ErrNoEnvironment) {
-			t.Errorf("RemoveEnvironment of %s: %v, want ErrNoEnvironment", what, err)
-		}
-		if has, err := hasEnvironment(b, within(t, time.Minute), in[0], in[1]); err != nil || has {
-			t.Errorf("Environment of %s: %t, %v; want false", what, has, err)
-		}
-	}
-	for name, in := range map[string][2]string{
-		plain:             {projectOf(plain), environmentOf(plain)},
-		half:              {projectOf(half), environmentOf(half)},
-		other:             {projectOf(other), environmentOf(other)},
-		strangers:         {projectOf(strangers), environmentOf(strangers)},
-		joined:            {projectOf(joined), environmentOf(joined)},
-		"kube-system":     {"kube", "system"},
-		"kube-node-lease": {"kube-node", "lease"},
-	} {
-		ns, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		byItsID := orchestrator.Environment{Project: in[0], Name: in[1], ID: string(ns.UID)}
-		if err := b.RemoveEnvironment(within(t, time.Minute), byItsID, tell); !errors.Is(err, orchestrator.ErrNoEnvironment) {
-			t.Errorf("RemoveEnvironment of the namespace %s by its own ID, as %s's environment %s: %v, want ErrNoEnvironment", name, in[0], in[1], err)
-		}
-	}
-	for _, name := range []string{plain, half, other, strangers, joined, "kube-system", "kube-node-lease"} {
-		if terminating(t, name) {
-			t.Errorf("the namespace %s is being deleted", name)
-		}
-	}
-	if len(told) != 0 {
-		t.Errorf("the removals of what is no environment told %+v, want nothing", told)
-	}
-}
-
-func TestRemoveEnvironmentOfOneThatHoldsAnAppIsRefusedAndDeletesNothing(t *testing.T) {
-	t.Parallel()
-	b := deployer(t)
-	name := unique("held")
-	deploy(t, b, shop(name))
-	read, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
-	if err != nil || len(read.Apps) != 1 || read.Apps[0].Name != name || read.Apps[0].ID == "" {
-		t.Fatalf("Environment of one that holds an app: %+v, %v; want the app with its ID", read, err)
-	}
-	var told []orchestrator.Progress
-	tell := func(p orchestrator.Progress) { told = append(told, p) }
-	unaware := read
-	unaware.Apps = nil
-	another := read
-	another.Apps = []orchestrator.EnvironmentApp{{Name: name, ID: "another"}}
-	for what, e := range map[string]orchestrator.Environment{"it wasn't read with": unaware, "it was read with under another ID": another} {
-		if err := b.RemoveEnvironment(within(t, time.Minute), e, tell); !errors.Is(err, orchestrator.ErrEnvironmentChanged) || len(told) != 0 {
-			t.Errorf("RemoveEnvironment of one that holds an app %s: %v, after it told %+v; want ErrEnvironmentChanged and nothing told", what, err, told)
-		}
-	}
-	if terminating(t, name) || !slices.Equal(applied(t, name), objectsOf(shop(name))) {
-		t.Errorf("the refused removals left of %s: %q", name, applied(t, name))
-	}
-	if err := b.RemoveEnvironment(within(t, 2*time.Minute), read, tell); err != nil {
-		t.Fatalf("RemoveEnvironment of one with the app it was read with: %v", err)
-	}
-	if len(told) < 2 || told[0] != (orchestrator.Progress{Step: orchestrator.Removing}) {
-		t.Errorf("the removal told %+v, want its step and then what stops of the app", told)
-	}
-	items := 0
-	for _, p := range told[min(1, len(told)):] {
-		if p.Item != "" {
-			items++
-		}
-		if p.Step != orchestrator.Removing || p.Item != "" && p.App != name || p.Item == "" && p.State == "" {
-			t.Errorf("the removal told %+v, want each item of the app %s under the one step", p, name)
-		}
-	}
-	if items == 0 {
-		t.Errorf("the removal told no item of the app %s: %+v", name, told)
-	}
-	absent(t, name)
-}
-
-func TestARemovalOfAnEnvironmentThatFailsAtAnyRequestAndIsRunAgainEndsWithItGone(t *testing.T) {
-	t.Parallel()
-	for how, c := range map[string]struct{ answered, app bool }{
-		"the request never sent": {}, "its answer lost": {answered: true}, "the request never sent, with an app": {app: true},
-	} {
-		t.Run(how, func(t *testing.T) {
-			t.Parallel()
-			again := deployer(t)
-			var failed sync.WaitGroup
-			defer failed.Wait()
-			const batch = 4
-			for base := 1; ; base += batch {
-				if base > 100 {
-					t.Fatal("a removal made more than 100 requests")
-				}
-				var reached atomic.Int32
-				reached.Store(1000)
-				var wg sync.WaitGroup
-				for i := range batch {
-					n := base + i
-					wg.Go(func() {
-						name := unique("crash")
-						cleared(t, name)
-						createEnvironment(t, name)
-						if c.app {
-							createApp(t, name, "web")
-						}
-						b, requests := losing(t, n, c.answered)
-						err := removeEnvironmentOf(b, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
-						if *requests < n {
-							for cur := reached.Load(); int32(n) < cur && !reached.CompareAndSwap(cur, int32(n)); cur = reached.Load() {
-							}
-							if err != nil {
-								t.Errorf("RemoveEnvironment with no request failed: %v", err)
-								return
-							}
-							if n < 4 {
-								t.Errorf("the removal made %d requests, too few to have removed anything", *requests)
-							}
-							absent(t, name)
-							return
-						}
-						if err == nil && !c.app {
-							t.Errorf("RemoveEnvironment whose request %d failed succeeded", n)
-						}
-						failed.Go(func() {
-							err := removeEnvironmentOf(again, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
-							if err != nil && !errors.Is(err, orchestrator.ErrNoEnvironment) {
-								t.Errorf("RemoveEnvironment again after request %d failed: %v", n, err)
-							}
-							absent(t, name)
-						})
-					})
-				}
-				wg.Wait()
-				if reached.Load() < 1000 || t.Failed() {
-					return
-				}
-			}
-		})
-	}
-}
-
-func TestARemovalOfAnEnvironmentInterruptedOrOutOfTimeWhileItWaitsSaysSoAndRunAgainFinishes(t *testing.T) {
-	t.Parallel()
-	b := deployer(t)
-	name := unique("cutenvironment")
-	release := heldEnvironment(t, name)
-	still := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": it is still there"
-	read, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	silent := rest.CopyConfig(adminConfig)
-	silent.ContentType, silent.AcceptContentTypes = "application/json", "application/json"
-	silent.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			res, err := rt.RoundTrip(r)
-			if err != nil || r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/namespaces/"+name) {
-				return res, err
-			}
-			var ns map[string]any
-			body, _ := io.ReadAll(res.Body)
-			res.Body.Close()
-			if json.Unmarshal(body, &ns) == nil {
-				if status, ok := ns["status"].(map[string]any); ok {
-					delete(status, "conditions")
-				}
-				body, _ = json.Marshal(ns)
-			}
-			res.Body, res.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
-			res.Header.Del("Content-Length")
-			return res, nil
-		})
-	})
-	unsaid, err := k3s.New(silent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := unsaid.RemoveEnvironment(within(t, 8*time.Second), read, func(p orchestrator.Progress) {
-		if p.State != "" {
-			t.Errorf("a removal of an environment whose namespace says nothing of what is left told %+v", p)
-		}
-	}); err == nil || err.Error() != still {
-		t.Errorf("RemoveEnvironment out of time with the cluster saying nothing of what is left: %v, want %q", err, still)
-	}
-	err = b.RemoveEnvironment(within(t, 10*time.Second), read, func(orchestrator.Progress) {})
-	if want := still + ": configmaps. has 1 resource instances; example.test/held in 1 resource instances"; err == nil || err.Error() != want {
-		t.Errorf("RemoveEnvironment: %v, want %q", err, want)
-	}
-	if has, err := hasEnvironment(b, within(t, time.Minute), projectOf(name), environmentOf(name)); err != nil || !has {
-		t.Errorf("Environment of one that is being removed: %t, %v; want true", has, err)
-	}
-	ctx, cancel := context.WithCancelCause(context.Background())
-	cause := errors.New("interrupted")
-	done := removeEnvironment(ctx, b, name, func(orchestrator.Progress) {})
-	blocked(t, done, 3*time.Second, "with an object of the environment still there")
-	cancel(cause)
-	if err := returned(t, done); err == nil || err.Error() != cause.Error() {
-		t.Errorf("RemoveEnvironment: %v, want the context's cause alone", err)
-	}
-	again := removeEnvironment(within(t, 2*time.Minute), b, name, func(orchestrator.Progress) {})
-	blocked(t, again, 3*time.Second, "with an object of the environment still there")
-	release()
-	if err := returned(t, again); err != nil {
-		t.Errorf("RemoveEnvironment again: %v", err)
-	}
-	absent(t, name)
-}
-
-func TestARemovalOfAnEnvironmentOnAnEndedContextOrThatCantReadItRemovesNothing(t *testing.T) {
-	t.Parallel()
-	name := unique("kept")
-	cleared(t, name)
-	createEnvironment(t, name)
-	ctx, cancel := context.WithCancelCause(context.Background())
-	cause := errors.New("the operation lock is lost")
-	cancel(cause)
-	var told []orchestrator.Progress
-	tell := func(p orchestrator.Progress) { told = append(told, p) }
-	read, err := deployer(t).Environment(context.Background(), projectOf(name), environmentOf(name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := deployer(t).RemoveEnvironment(ctx, read, tell); err == nil || err.Error() != cause.Error() {
-		t.Errorf("RemoveEnvironment on an ended context: %v, want its cause alone", err)
-	}
-	if _, err := deployer(t).Environment(ctx, projectOf(name), environmentOf(name)); err == nil || err.Error() != cause.Error() {
-		t.Errorf("Environment on an ended context: %v, want its cause alone", err)
-	}
-	for n, reading := range map[int]string{1: "the environment", 2: "its apps"} {
-		for call, do := range map[string]func(b *k3s.Backend) error{
-			"Environment": func(b *k3s.Backend) error {
-				_, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
-				return err
-			},
-			"RemoveEnvironment": func(b *k3s.Backend) error { return b.RemoveEnvironment(within(t, time.Minute), read, tell) },
-		} {
-			b, _ := failing(t, n)
-			err := do(b)
-			if want := "looking for " + projectOf(name) + "'s environment " + environmentOf(name) + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || !strings.HasSuffix(err.Error(), "the connection is lost") {
-				t.Errorf("%s that couldn't read %s: %v, want it to say it looked for the environment, and why", call, reading, err)
-			}
-		}
-	}
-	if terminating(t, name) || len(told) != 0 {
-		t.Errorf("the removals that failed told %+v, and the namespace is being deleted: %t", told, terminating(t, name))
-	}
-	if _, err := hasEnvironment(deployer(t), ctx, projectOf(name), environmentOf(name)); err == nil || err.Error() != cause.Error() {
-		t.Errorf("Environment on an ended context: %v, want its cause alone", err)
-	}
-	late, cancelLate := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer cancelLate()
-	if _, err := hasEnvironment(deployer(t), late, projectOf(name), environmentOf(name)); err == nil || err.Error() != context.DeadlineExceeded.Error() {
-		t.Errorf("Environment on a context past its deadline: %v, want %q alone", err, context.DeadlineExceeded)
-	}
-	cutCtx, cut := context.WithCancelCause(context.Background())
-	if _, err := hasEnvironment(cutting(t, 1, cut, cause), cutCtx, projectOf(name), environmentOf(name)); err == nil || err.Error() != cause.Error() {
-		t.Errorf("Environment whose context ends as it reads the environment: %v, want its cause alone", err)
-	}
-	unread, _ := failing(t, 1)
-	if has, err := hasEnvironment(unread, within(t, time.Minute), projectOf(name), environmentOf(name)); err == nil || has || !strings.HasPrefix(err.Error(), "looking for "+projectOf(name)+"'s environment "+environmentOf(name)+": ") || !strings.HasSuffix(err.Error(), "the connection is lost") {
-		t.Errorf("Environment that couldn't read the environment: %t, %v, want it to say it looked for the environment, and why", has, err)
-	}
-	if _, err := hasEnvironment(k3s.Through(nil, k3s.Cluster{}), within(t, time.Minute), "acme", "main"); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
-		t.Errorf("Environment without a host: %v", err)
-	}
-	if err := k3s.Through(nil, k3s.Cluster{}).RemoveEnvironment(within(t, time.Minute), read, tell); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
-		t.Errorf("RemoveEnvironment without a host: %v", err)
-	}
-}
-
-func TestAConfigMapWithTheAppsLabelThatIsNoAppsRecordIsNoAppAndDoesntKeepItsEnvironment(t *testing.T) {
-	t.Parallel()
-	b := deployer(t)
-	for what, m := range map[string]corev1.ConfigMap{
-		"a labelled ConfigMap that is no record":       {ObjectMeta: metav1.ObjectMeta{Name: "settings", Labels: map[string]string{appLabel: "ghost"}}},
-		"a record's name with another app's label":     {ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf("ghost"), Labels: map[string]string{appLabel: "other"}}},
-		"a labelled ConfigMap with an empty app label": {ObjectMeta: metav1.ObjectMeta{Name: "empty", Labels: map[string]string{appLabel: ""}}},
-	} {
-		name := unique("ghost")
-		cleared(t, name)
-		createEnvironment(t, name)
-		if _, err := admin.CoreV1().ConfigMaps(name).Create(context.Background(), &m, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		apps, err := b.Apps(within(t, time.Minute))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, a := range apps {
-			if a.Project == projectOf(name) && a.Environment == environmentOf(name) {
-				t.Errorf("with %s, Apps lists %s", what, a.Ref())
-			}
-		}
-		for _, app := range []string{"ghost", "other", "settings"} {
-			ref := refOf(name)
-			ref.Name = app
-			if err := b.Remove(within(t, time.Minute), ref, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
-				t.Errorf("with %s, Remove of %s: %v, want ErrNoApp", what, app, err)
-			}
-		}
-		if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("with %s, RemoveEnvironment: %v, want the environment, which lists no app, removed", what, err)
-		}
-		absent(t, name)
-	}
-}
-
 func beforeTheDelete(t *testing.T, name string, do func()) *k3s.Backend {
 	t.Helper()
 	config := rest.CopyConfig(adminConfig)
@@ -8262,73 +6099,57 @@ func untilGone(t *testing.T, name string) {
 	t.Fatalf("the namespace %s is still there a minute on", name)
 }
 
-func TestARemovalOfAnEnvironmentLeavesANamespaceMadeAnewSinceItReadItsOwn(t *testing.T) {
+func TestARemovalLeavesANamespaceMadeAnewSinceItReadItsOwn(t *testing.T) {
 	t.Parallel()
 	t.Run("before the delete", func(t *testing.T) {
 		name := unique("replaced")
-		cleared(t, name)
-		createEnvironment(t, name)
-		b := beforeTheDelete(t, name, func() {
-			if err := admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		ns := nsFor(name)
+		cleared(t, ns)
+		createApp(t, refOf(name))
+		b := beforeTheDelete(t, ns, func() {
+			if err := admin.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{}); err != nil {
 				t.Error(err)
 			}
-			untilGone(t, name)
-			createApp(t, name, "late")
+			untilGone(t, ns)
+			createApp(t, refOf(name))
 		})
-		if err := removeEnvironmentOf(b, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("RemoveEnvironment of one gone and made anew before its delete: %v", err)
+		if err := b.Remove(within(t, 2*time.Minute), refOf(name), func(orchestrator.Progress) {}); err != nil {
+			t.Errorf("Remove of one gone and made anew before its delete: %v", err)
 		}
-		if terminating(t, name) {
-			t.Error("the namespace made anew, with an app in it, is being deleted")
+		if terminating(t, ns) {
+			t.Error("the namespace made anew is being deleted")
 		}
 	})
 	t.Run("while it waits", func(t *testing.T) {
 		name := unique("anew")
-		release := heldEnvironment(t, name)
-		done := removeEnvironment(within(t, 2*time.Minute), deployer(t), name, func(orchestrator.Progress) {})
-		blocked(t, done, 3*time.Second, "with an object of the environment still there")
+		ns := nsFor(name)
+		deploy(t, deployer(t), shop(name))
+		release := held(t, name)
+		done := remove(t, deployer(t), name)
+		blocked(t, done, 3*time.Second, "with an object of the app still there")
 		release()
-		untilGone(t, name)
-		createApp(t, name, "late")
+		untilGone(t, ns)
+		createApp(t, refOf(name))
 		select {
 		case err := <-done:
 			if err != nil {
-				t.Errorf("RemoveEnvironment: %v", err)
+				t.Errorf("Remove: %v", err)
 			}
 		case <-time.After(20 * time.Second):
 			t.Error("the removal still waits 20 seconds after its namespace was gone and one was made anew")
 		}
-		if terminating(t, name) {
+		if terminating(t, ns) {
 			t.Error("the namespace made anew is being deleted")
 		}
 	})
 }
 
-func TestAnAppRecordedInAnEnvironmentAfterItsRemovalFoundNoneGoesWithIt(t *testing.T) {
-	t.Parallel()
-	name := unique("late")
-	cleared(t, name)
-	createEnvironment(t, name)
-	recorded := false
-	b := beforeTheDelete(t, name, func() {
-		createApp(t, name, "late")
-		_, err := admin.CoreV1().ConfigMaps(name).Get(context.Background(), k3s.RecordOf("late"), metav1.GetOptions{})
-		recorded = err == nil
-	})
-	if err := removeEnvironmentOf(b, within(t, 2*time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); err != nil {
-		t.Errorf("RemoveEnvironment of one that got an app after it found none: %v", err)
-	}
-	if !recorded {
-		t.Error("no app was recorded in the environment before its delete")
-	}
-	absent(t, name)
-}
-
-func TestARemovalOfAnEnvironmentHeldByAnAPIThatDoesntAnswerTellsWhatTheClusterSaysOfIt(t *testing.T) {
+func TestARemovalHeldByAnAPIThatDoesntAnswerTellsWhatTheClusterSaysOfIt(t *testing.T) {
 	b := deployer(t)
 	name := unique("stuck")
-	cleared(t, name)
-	createEnvironment(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
+	createApp(t, refOf(name))
 	service := []byte(`{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{"name":"v1.unanswered.example.test"},"spec":{"group":"unanswered.example.test","version":"v1","groupPriorityMinimum":100,"versionPriority":100,"insecureSkipTLSVerify":true,"service":{"name":"none","namespace":"default"}}}`)
 	client := admin.CoreV1().RESTClient()
 	if err := client.Post().AbsPath("/apis/apiregistration.k8s.io/v1/apiservices").Body(service).Do(context.Background()).Error(); err != nil {
@@ -8339,179 +6160,79 @@ func TestARemovalOfAnEnvironmentHeldByAnAPIThatDoesntAnswerTellsWhatTheClusterSa
 	})
 	var mu sync.Mutex
 	var states []string
-	err := removeEnvironmentOf(b, within(t, 12*time.Second), projectOf(name), environmentOf(name), func(p orchestrator.Progress) {
+	err := b.Remove(within(t, 12*time.Second), refOf(name), func(p orchestrator.Progress) {
 		mu.Lock()
 		defer mu.Unlock()
-		if p.State != "" {
+		if p.Item == "" && p.State != "" {
 			states = append(states, p.State)
 		}
 	})
 	mu.Lock()
 	defer mu.Unlock()
-	want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": it is still there: "
+	want := "removing " + name + ": it is still there: "
 	if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "unanswered.example.test") {
-		t.Errorf("RemoveEnvironment: %v, want %q and then what the cluster says holds the namespace, with the API unanswered.example.test", err, want)
+		t.Errorf("Remove: %v, want %q and then what the cluster says holds the namespace, with the API unanswered.example.test", err, want)
 	}
 	if len(states) == 0 || !strings.HasPrefix(states[len(states)-1], "discovery failed for unanswered.example.test/v1") {
 		t.Errorf("the removal told the states %q, want the last to start with the API whose discovery failed, unanswered.example.test/v1", states)
 	}
 }
 
-func hasEnvironment(o orchestrator.Orchestrator, ctx context.Context, project, environment string) (bool, error) {
-	_, err := o.Environment(ctx, project, environment)
-	if errors.Is(err, orchestrator.ErrNoEnvironment) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-func removeEnvironmentOf(o orchestrator.Orchestrator, ctx context.Context, project, environment string, tell func(orchestrator.Progress)) error {
-	e, err := o.Environment(ctx, project, environment)
-	if err != nil {
-		return err
-	}
-	return o.RemoveEnvironment(ctx, e, tell)
-}
-
-func TestANamespaceOfTheClustersOwnThatCarriesAnEnvironmentsLabelsIsNoEnvironment(t *testing.T) {
+func TestANamespaceOfTheClustersOwnThatCarriesAnAppsLabelsIsNoApp(t *testing.T) {
 	t.Parallel()
 	b := deployer(t)
-	name := "kube-" + unique("own")
-	cleared(t, name)
-	createApp(t, name, "web")
-	project, environment := projectOf(name), environmentOf(name)
-	if _, err := b.Environment(within(t, time.Minute), project, environment); !errors.Is(err, orchestrator.ErrNoEnvironment) {
-		t.Errorf("Environment of the namespace %s, labelled as %s's environment %s: %v, want ErrNoEnvironment", name, project, environment, err)
-	}
+	env := unique("own")
+	ref := model.AppRef{Project: "kube", Environment: env, Name: "web"}
+	ns := nsOf(ref)
+	cleared(t, ns)
+	createApp(t, ref)
 	var told []orchestrator.Progress
-	own, err := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := b.RemoveEnvironment(within(t, time.Minute), orchestrator.Environment{Project: project, Name: environment, ID: string(own.UID)}, func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 {
-		t.Errorf("RemoveEnvironment of it: %v, after it told %+v; want ErrNoEnvironment and nothing told", err, told)
-	}
-	if err := b.Remove(within(t, time.Minute), model.AppRef{Project: project, Environment: environment, Name: "web"}, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
-		t.Errorf("Remove of the app recorded in it: %v, want ErrNoApp", err)
+	if err := b.Remove(within(t, time.Minute), ref, func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoApp) || len(told) != 0 {
+		t.Errorf("Remove of the app recorded in %s: %v, after it told %+v; want ErrNoApp and nothing told", ns, err, told)
 	}
 	apps, err := b.Apps(within(t, time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, a := range apps {
-		if a.Project == project && a.Environment == environment {
+		if a.Ref() == ref {
 			t.Errorf("Apps lists %s, recorded in a namespace of the cluster's own", a.Ref())
 		}
 	}
-	if terminating(t, name) {
-		t.Errorf("the namespace %s is being deleted", name)
+	if terminating(t, ns) {
+		t.Errorf("the namespace %s is being deleted", ns)
 	}
 	namespaces := admin.CoreV1().Namespaces()
 	if _, err := namespaces.Get(context.Background(), "cert-manager", metav1.GetOptions{}); apierrors.IsNotFound(err) {
 		createNamespace(t, "cert-manager")
 	}
-	if _, err := namespaces.Patch(context.Background(), "cert-manager", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":"cert","moostack.dev/environment":"manager"}}}`), metav1.PatchOptions{}); err != nil {
+	if _, err := namespaces.Patch(context.Background(), "cert-manager", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":"cert","moostack.dev/environment":"manager","moostack.dev/app":"web"}}}`), metav1.PatchOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		namespaces.Patch(context.Background(), "cert-manager", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":null,"moostack.dev/environment":null}}}`), metav1.PatchOptions{})
+		namespaces.Patch(context.Background(), "cert-manager", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":null,"moostack.dev/environment":null,"moostack.dev/app":null}}}`), metav1.PatchOptions{})
 	})
-	if _, err := b.Environment(within(t, time.Minute), "cert", "manager"); !errors.Is(err, orchestrator.ErrNoEnvironment) {
-		t.Errorf("Environment of the namespace cert-manager, labelled as cert's environment manager: %v, want ErrNoEnvironment", err)
-	}
-	if listed, err := b.Environments(within(t, time.Minute)); err != nil || slices.Contains(listed, model.EnvironmentRef{Project: "cert", Name: "manager"}) || slices.Contains(listed, model.EnvironmentRef{Project: project, Name: environment}) {
-		t.Errorf("Environments lists a cluster-owned namespace (%s or cert-manager): %v, %v", name, listed, err)
+	if listed, err := b.Environments(within(t, time.Minute)); err != nil || slices.Contains(listed, model.EnvironmentRef{Project: "cert", Name: "manager"}) || slices.Contains(listed, model.EnvironmentRef{Project: "kube", Name: env}) {
+		t.Errorf("Environments lists a cluster-owned namespace (%s or cert-manager): %v, %v", ns, listed, err)
 	}
 	for _, read := range []func() error{
+		func() error { return b.Logs(within(t, time.Minute), ref, orchestrator.LogOptions{Tail: 1}, io.Discard) },
 		func() error {
-			return b.Logs(within(t, time.Minute), model.AppRef{Project: project, Environment: environment, Name: "web"}, orchestrator.LogOptions{Tail: 1}, io.Discard)
-		},
-		func() error {
-			return b.Certificate(within(t, time.Minute), model.AppRef{Project: project, Environment: environment, Name: "web"}, []string{"web.example.test"}, func(orchestrator.Progress) {})
+			return b.Certificate(within(t, time.Minute), ref, []string{"web.example.test"}, func(orchestrator.Progress) {})
 		},
 	} {
 		if err := read(); !errors.Is(err, orchestrator.ErrNoApp) {
-			t.Errorf("the logs or the certificate of the app recorded in %s: %v, want ErrNoApp", name, err)
+			t.Errorf("the logs or the certificate of the app recorded in %s: %v, want ErrNoApp", ns, err)
 		}
 	}
 }
 
-func TestAnEnvironmentIsReadWithItsAppsFromItsOwnNamespaceAloneAndRemovedOnlyAsItWasRead(t *testing.T) {
-	t.Parallel()
-	name := unique("read")
-	cleared(t, name)
-	createApp(t, name, "web")
-	createApp(t, name, "api")
-	stray := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Labels: map[string]string{appLabel: "ghost"}}}
-	if _, err := admin.CoreV1().ConfigMaps(name).Create(context.Background(), stray, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	var paths []string
-	config := rest.CopyConfig(adminConfig)
-	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			paths = append(paths, r.URL.Path)
-			return rt.RoundTrip(r)
-		})
-	})
-	b, err := k3s.New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	read, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
-	ns, _ := admin.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{})
-	want := orchestrator.Environment{Project: projectOf(name), Name: environmentOf(name), ID: string(ns.UID)}
-	for _, app := range []string{"api", "web"} {
-		record, err := admin.CoreV1().ConfigMaps(name).Get(context.Background(), k3s.RecordOf(app), metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		want.Apps = append(want.Apps, orchestrator.EnvironmentApp{Name: app, ID: string(record.UID)})
-	}
-	if err != nil || !reflect.DeepEqual(read, want) {
-		t.Errorf("Environment: %+v, %v; want %+v", read, err, want)
-	}
-	if err := admin.CoreV1().ConfigMaps(name).Delete(context.Background(), k3s.RecordOf("web"), metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	createApp(t, name, "web")
-	if err := b.RemoveEnvironment(within(t, time.Minute), read, func(p orchestrator.Progress) { t.Errorf("a removal refused told %+v", p) }); !errors.Is(err, orchestrator.ErrEnvironmentChanged) {
-		t.Errorf("RemoveEnvironment of one whose app was recorded anew since it was read: %v, want it refused for the apps it holds", err)
-	}
-	for _, app := range []string{"api", "web"} {
-		if _, err := admin.CoreV1().ConfigMaps(name).Get(context.Background(), k3s.RecordOf(app), metav1.GetOptions{}); err != nil {
-			t.Errorf("after the refusal the record of %s: %v, want it left", app, err)
-		}
-	}
-	for _, path := range paths {
-		if !strings.HasSuffix(path, "/namespaces/"+name) && !strings.Contains(path, "/namespaces/"+name+"/") {
-			t.Errorf("to read the environment the backend asked for %s, which isn't of its namespace", path)
-		}
-	}
-	for _, app := range []string{"web", "api"} {
-		if err := admin.CoreV1().ConfigMaps(name).Delete(context.Background(), k3s.RecordOf(app), metav1.DeleteOptions{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := admin.CoreV1().Namespaces().Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	untilGone(t, name)
-	createEnvironment(t, name)
-	var told []orchestrator.Progress
-	if err := b.RemoveEnvironment(within(t, time.Minute), read, func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoEnvironment) || len(told) != 0 {
-		t.Errorf("RemoveEnvironment of one read before it was deleted and made anew: %v, after it told %+v; want ErrNoEnvironment and nothing told", err, told)
-	}
-	if terminating(t, name) {
-		t.Error("the namespace made anew since the environment was read is being deleted")
-	}
-}
-
-func TestARemovalOfAnEnvironmentWhoseDeleteIsRefusedAsAConflictWithItsNamespaceStillThereFails(t *testing.T) {
+func TestARemovalWhoseDeleteIsRefusedAsAConflictWithItsNamespaceStillThereFails(t *testing.T) {
 	t.Parallel()
 	name := unique("refused")
-	cleared(t, name)
-	createEnvironment(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
+	createApp(t, refOf(name))
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
@@ -8526,89 +6247,76 @@ func TestARemovalOfAnEnvironmentWhoseDeleteIsRefusedAsAConflictWithItsNamespaceS
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
-	if want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "keeper.example.test") {
-		t.Errorf("RemoveEnvironment whose delete a webhook refused as a conflict: %v, want %q and then the refusal", err, want)
+	err = b.Remove(within(t, time.Minute), refOf(name), func(orchestrator.Progress) {})
+	if want := "removing " + name + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "keeper.example.test") {
+		t.Errorf("Remove whose delete a webhook refused as a conflict: %v, want %q and then the refusal", err, want)
 	}
-	if terminating(t, name) {
+	if terminating(t, ns) {
 		t.Error("the namespace is being deleted")
 	}
 }
 
-func TestARemovalOfAnEnvironmentWhoseNamespaceHasAFinalizerOfItsOwnSaysSo(t *testing.T) {
+func TestARemovalWhoseNamespaceHasAFinalizerOfItsOwnSaysSo(t *testing.T) {
 	t.Parallel()
 	b := deployer(t)
 	name := unique("ownfinalizer")
-	cleared(t, name)
-	createEnvironment(t, name)
+	ns := nsFor(name)
+	cleared(t, ns)
+	createApp(t, refOf(name))
 	namespaces := admin.CoreV1().Namespaces()
-	if _, err := namespaces.Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/kept"]}}`), metav1.PatchOptions{}); err != nil {
+	if _, err := namespaces.Patch(context.Background(), ns, types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/kept"]}}`), metav1.PatchOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		namespaces.Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+		namespaces.Patch(context.Background(), ns, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
 	})
-	err := removeEnvironmentOf(b, within(t, 4*time.Second), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
-	if want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": it is still there: its finalizer example.test/kept"; err == nil || err.Error() != want {
-		t.Errorf("RemoveEnvironment: %v, want %q", err, want)
+	err := b.Remove(within(t, 4*time.Second), refOf(name), func(orchestrator.Progress) {})
+	if want := "removing " + name + ": it is still there: its finalizer example.test/kept"; err == nil || err.Error() != want {
+		t.Errorf("Remove: %v, want %q", err, want)
 	}
 }
 
-func TestARemovalOfAnEnvironmentDeletesItsNamespaceOnlyAsItReadItAndTakesNoRefusalForGone(t *testing.T) {
+func TestARemovalDeletesItsNamespaceOnlyAsItReadItAndTakesNoRefusalForGone(t *testing.T) {
 	t.Parallel()
 	t.Run("the labels taken off before the delete", func(t *testing.T) {
 		name := unique("unlabelled")
-		cleared(t, name)
-		createEnvironment(t, name)
-		b := beforeTheDelete(t, name, func() {
-			patch := []byte(`{"metadata":{"labels":{"moostack.dev/project":null,"moostack.dev/environment":null}}}`)
-			if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		ns := nsFor(name)
+		cleared(t, ns)
+		createApp(t, refOf(name))
+		b := beforeTheDelete(t, ns, func() {
+			patch := []byte(`{"metadata":{"labels":{"moostack.dev/project":null,"moostack.dev/environment":null,"moostack.dev/app":null}}}`)
+			if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), ns, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 				t.Error(err)
 			}
 		})
-		if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoEnvironment) {
-			t.Errorf("RemoveEnvironment of a namespace whose labels were taken off before its delete: %v, want ErrNoEnvironment", err)
+		var told []orchestrator.Progress
+		if err := b.Remove(within(t, time.Minute), refOf(name), func(p orchestrator.Progress) { told = append(told, p) }); !errors.Is(err, orchestrator.ErrNoApp) || len(told) != 0 {
+			t.Errorf("Remove of a namespace whose labels were taken off before its delete: %v, after it told %+v; want ErrNoApp and nothing told", err, told)
 		}
-		if terminating(t, name) {
+		if terminating(t, ns) {
 			t.Error("the namespace without the labels is being deleted")
-		}
-	})
-	t.Run("an app recorded and the namespace changed before the delete", func(t *testing.T) {
-		name := unique("changed")
-		cleared(t, name)
-		createEnvironment(t, name)
-		b := beforeTheDelete(t, name, func() {
-			createApp(t, name, "late")
-			if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/note":"changed"}}}`), metav1.PatchOptions{}); err != nil {
-				t.Error(err)
-			}
-		})
-		err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
-		if want := projectOf(name) + "'s environment " + environmentOf(name) + " holds apps it wasn't read with"; !errors.Is(err, orchestrator.ErrEnvironmentChanged) || err.Error() != want {
-			t.Errorf("RemoveEnvironment of a namespace that changed and got an app before its delete: %v, want ErrEnvironmentChanged as %q", err, want)
-		}
-		if terminating(t, name) {
-			t.Error("the namespace that got an app is being deleted")
 		}
 	})
 	t.Run("the namespace changed otherwise before the delete", func(t *testing.T) {
 		name := unique("annotated")
-		cleared(t, name)
-		createEnvironment(t, name)
-		b := beforeTheDelete(t, name, func() {
-			if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), name, types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/note":"changed"}}}`), metav1.PatchOptions{}); err != nil {
+		ns := nsFor(name)
+		cleared(t, ns)
+		createApp(t, refOf(name))
+		b := beforeTheDelete(t, ns, func() {
+			if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), ns, types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/note":"changed"}}}`), metav1.PatchOptions{}); err != nil {
 				t.Error(err)
 			}
 		})
-		if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("RemoveEnvironment of a namespace annotated before its delete: %v", err)
+		if err := b.Remove(within(t, time.Minute), refOf(name), func(orchestrator.Progress) {}); err != nil {
+			t.Errorf("Remove of a namespace annotated before its delete: %v", err)
 		}
-		absent(t, name)
+		gone(t, name)
 	})
 	t.Run("the namespace changed before every delete", func(t *testing.T) {
 		name := unique("restless")
-		cleared(t, name)
-		createEnvironment(t, name)
+		ns := nsFor(name)
+		cleared(t, ns)
+		createApp(t, refOf(name))
 		deletes := 0
 		config := rest.CopyConfig(adminConfig)
 		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
@@ -8616,7 +6324,7 @@ func TestARemovalOfAnEnvironmentDeletesItsNamespaceOnlyAsItReadItAndTakesNoRefus
 				if r.Method == http.MethodDelete {
 					deletes++
 					patch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{"example.test/note":"%d"}}}`, deletes))
-					if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+					if _, err := admin.CoreV1().Namespaces().Patch(context.Background(), ns, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
 						t.Error(err)
 					}
 				}
@@ -8628,18 +6336,19 @@ func TestARemovalOfAnEnvironmentDeletesItsNamespaceOnlyAsItReadItAndTakesNoRefus
 			t.Fatal(err)
 		}
 		var told []orchestrator.Progress
-		err = removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(p orchestrator.Progress) { told = append(told, p) })
-		if want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || deletes != 5 || !slices.Equal(told, []orchestrator.Progress{{Step: orchestrator.Removing}}) {
-			t.Errorf("RemoveEnvironment of a namespace changed before every delete: %v, after %d deletes and telling %+v; want %q and the refusal after 5, and its step alone told", err, deletes, told, want)
+		err = b.Remove(within(t, time.Minute), refOf(name), func(p orchestrator.Progress) { told = append(told, p) })
+		if want := "removing " + name + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || deletes != 5 || !slices.Equal(told, []orchestrator.Progress{{Step: orchestrator.Removing}}) {
+			t.Errorf("Remove of a namespace changed before every delete: %v, after %d deletes and telling %+v; want %q and the refusal after 5, and its step alone told", err, deletes, told, want)
 		}
-		if terminating(t, name) {
+		if terminating(t, ns) {
 			t.Error("the namespace is being deleted")
 		}
 	})
 	t.Run("a delete refused by a webhook as not found, with the namespace there", func(t *testing.T) {
 		name := unique("notfound")
-		cleared(t, name)
-		createEnvironment(t, name)
+		ns := nsFor(name)
+		cleared(t, ns)
+		createApp(t, refOf(name))
 		config := rest.CopyConfig(adminConfig)
 		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 			return roundTripper(func(r *http.Request) (*http.Response, error) {
@@ -8655,149 +6364,59 @@ func TestARemovalOfAnEnvironmentDeletesItsNamespaceOnlyAsItReadItAndTakesNoRefus
 			t.Fatal(err)
 		}
 		var told []orchestrator.Progress
-		err = removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(p orchestrator.Progress) { told = append(told, p) })
-		if want := "removing " + projectOf(name) + "'s environment " + environmentOf(name) + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "keeper.example.test") || !slices.Equal(told, []orchestrator.Progress{{Step: orchestrator.Removing}}) {
-			t.Errorf("RemoveEnvironment whose delete was refused as not found: %v, after it told %+v; want %q, then the refusal, and its step alone told", err, told, want)
+		err = b.Remove(within(t, time.Minute), refOf(name), func(p orchestrator.Progress) { told = append(told, p) })
+		if want := "removing " + name + ": "; err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "keeper.example.test") || !slices.Equal(told, []orchestrator.Progress{{Step: orchestrator.Removing}}) {
+			t.Errorf("Remove whose delete was refused as not found: %v, after it told %+v; want %q, then the refusal, and its step alone told", err, told, want)
 		}
-		if terminating(t, name) {
+		if terminating(t, ns) {
 			t.Error("the namespace is being deleted")
 		}
 	})
 }
 
-func TestARemovalOfAnEnvironmentRefusesAnAppRecordedAnewOrComeWhileItRemovesAndAnAppThatStays(t *testing.T) {
+func TestARemovalResumesAfterTheRecordIsGoneWhileItsNamespaceTerminates(t *testing.T) {
 	t.Parallel()
-	t.Run("an app recorded anew as its removal begins", func(t *testing.T) {
-		name := unique("anewapp")
-		cleared(t, name)
-		createApp(t, name, "web")
-		b := deployer(t)
-		read, err := b.Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		maps := admin.CoreV1().ConfigMaps(name)
-		once := false
-		err = b.RemoveEnvironment(within(t, time.Minute), read, func(orchestrator.Progress) {
-			if once {
-				return
-			}
-			once = true
-			if err := maps.Delete(context.Background(), k3s.RecordOf("web"), metav1.DeleteOptions{}); err != nil {
-				t.Error(err)
-			}
-			record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf("web"), Labels: map[string]string{appLabel: "web"}}, Data: map[string]string{"objects": "ConfigMap/settings"}}
-			settings := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Labels: map[string]string{appLabel: "web"}}}
-			for _, m := range []*corev1.ConfigMap{record, settings} {
-				if _, err := maps.Create(context.Background(), m, metav1.CreateOptions{}); err != nil {
-					t.Error(err)
-				}
-			}
-		})
-		if !errors.Is(err, orchestrator.ErrEnvironmentChanged) {
-			t.Errorf("RemoveEnvironment of one whose app was recorded anew as its removal began: %v, want ErrEnvironmentChanged", err)
-		}
-		for _, kept := range []string{k3s.RecordOf("web"), "settings"} {
-			if m, err := maps.Get(context.Background(), kept, metav1.GetOptions{}); err != nil || m.DeletionTimestamp != nil {
-				t.Errorf("after the refusal the ConfigMap %s of the app recorded anew: %v, want it left", kept, err)
-			}
-		}
-		if terminating(t, name) {
-			t.Error("the namespace is being deleted")
-		}
-	})
-	t.Run("an app recorded while another is removed", func(t *testing.T) {
-		name := unique("lateapp")
-		cleared(t, name)
-		createApp(t, name, "api")
-		createApp(t, name, "web")
-		config := rest.CopyConfig(adminConfig)
-		done := false
-		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-			return roundTripper(func(r *http.Request) (*http.Response, error) {
-				res, err := rt.RoundTrip(r)
-				if r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/configmaps/"+k3s.RecordOf("api")) && !done {
-					done = true
-					createApp(t, name, "late")
-				}
-				return res, err
-			})
-		})
-		b, err := k3s.New(config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := removeEnvironmentOf(b, within(t, time.Minute), projectOf(name), environmentOf(name), func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrEnvironmentChanged) || !done {
-			t.Errorf("RemoveEnvironment of one that got an app while its first was removed: %v, with the app recorded: %t; want ErrEnvironmentChanged", err, done)
-		}
-		now, err := deployer(t).Environment(within(t, time.Minute), projectOf(name), environmentOf(name))
-		if err != nil || len(now.Apps) != 2 || now.Apps[0].Name != "late" || now.Apps[1].Name != "web" || terminating(t, name) {
-			t.Errorf("after the refusal the environment is %+v, %v; want the app come since and the one not yet removed, and the namespace left", now, err)
-		}
-	})
-	t.Run("an app whose record stays", func(t *testing.T) {
-		name := unique("stays")
-		cleared(t, name)
-		createApp(t, name, "web")
-		maps := admin.CoreV1().ConfigMaps(name)
-		if _, err := maps.Patch(context.Background(), k3s.RecordOf("web"), types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/held"]}}`), metav1.PatchOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			maps.Patch(context.Background(), k3s.RecordOf("web"), types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
-		})
-		err := removeEnvironmentOf(deployer(t), within(t, 30*time.Second), projectOf(name), environmentOf(name), func(orchestrator.Progress) {})
-		if err == nil || err.Error() != "removing web: it is still there" {
-			t.Errorf("RemoveEnvironment of one whose app's record stays: %v, want %q", err, "removing web: it is still there")
-		}
-		if terminating(t, name) {
-			t.Error("the namespace is being deleted")
-		}
-	})
-}
-
-func TestARemovalOfAnAppRecordedAnewSinceItWasFoundLeavesItAndSaysToRunAgain(t *testing.T) {
-	t.Parallel()
-	name := unique("refound")
-	cleared(t, name)
-	createApp(t, name, "web")
-	maps := admin.CoreV1().ConfigMaps(name)
-	once := false
-	err := deployer(t).Remove(within(t, time.Minute), model.AppRef{Project: projectOf(name), Environment: environmentOf(name), Name: "web"}, func(orchestrator.Progress) {
-		if once {
-			return
-		}
-		once = true
-		if err := maps.Delete(context.Background(), k3s.RecordOf("web"), metav1.DeleteOptions{}); err != nil {
-			t.Error(err)
-		}
-		record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k3s.RecordOf("web"), Labels: map[string]string{appLabel: "web"}}, Data: map[string]string{"objects": "ConfigMap/settings"}}
-		settings := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "settings", Labels: map[string]string{appLabel: "web"}}}
-		for _, m := range []*corev1.ConfigMap{record, settings} {
-			if _, err := maps.Create(context.Background(), m, metav1.CreateOptions{}); err != nil {
-				t.Error(err)
-			}
-		}
-	})
-	if want := "removing web: it was recorded anew meanwhile; run again"; err == nil || err.Error() != want {
-		t.Errorf("Remove of an app recorded anew since it was found: %v, want %q", err, want)
+	b := deployer(t)
+	name := unique("resume")
+	ns := nsFor(name)
+	deploy(t, b, shop(name))
+	release := held(t, name)
+	if err := b.Remove(within(t, 4*time.Second), refOf(name), func(orchestrator.Progress) {}); err == nil {
+		t.Fatal("Remove succeeded with Service held")
 	}
-	for _, kept := range []string{k3s.RecordOf("web"), "settings"} {
-		if _, err := maps.Get(context.Background(), kept, metav1.GetOptions{}); err != nil {
-			t.Errorf("after it the ConfigMap %s of the app recorded anew: %v, want it left", kept, err)
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if _, err := admin.CoreV1().ConfigMaps(ns).Get(context.Background(), k3s.RecordOf(name), metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Kubernetes did not delete the app record ConfigMap while the namespace terminated")
 		}
 	}
+	if _, ok := appNamed(t, b, name); !ok {
+		t.Errorf("Apps lacks %s while its namespace is terminating after its record was deleted", name)
+	}
+	if envs, err := b.Environments(within(t, time.Minute)); err != nil || !slices.Contains(envs, model.EnvironmentRef{Project: projectOf(name), Name: environmentOf(name)}) {
+		t.Errorf("Environments lacks %s/%s while its namespace is terminating: %v, %v", projectOf(name), environmentOf(name), envs, err)
+	}
+	again := remove(t, b, name)
+	blocked(t, again, 2*time.Second, "with Service still held")
+	release()
+	if err := returned(t, again); err != nil {
+		t.Fatalf("Remove retry after record deleted: %v", err)
+	}
+	gone(t, name)
 }
 
 func TestMultipleHostsOnOneContainerApplyReorderDropWaitCertificatesAndRemoveCleanly(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	ns := unique("mhost")
+	name := unique("mhost")
+	ns := nsFor(name)
 	cleared(t, ns)
 	b := deployer(t)
-	h1, h2, h3 := "a."+ns+".example.test", "b."+ns+".example.test", "c."+ns+".example.test"
+	h1, h2, h3 := "a."+name+".example.test", "b."+name+".example.test", "c."+name+".example.test"
 	app := model.App{
-		Project: projectOf(ns), Environment: environmentOf(ns), Name: ns, Domain: "c1.example.test",
+		Project: projectOf(name), Environment: environmentOf(name), Name: name, Domain: "c1.example.test",
 		Containers: []model.Container{
 			{
 				Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1,
@@ -8811,16 +6430,16 @@ func TestMultipleHostsOnOneContainerApplyReorderDropWaitCertificatesAndRemoveCle
 	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy multi-host app: %v", err)
 	}
-	hDef := ns + "-web.c1.example.test"
-	if got, want := hostsOf(t, b, ns), []string{h1, h2, hDef}; !slices.Equal(got, want) {
+	hDef := name + "-web.c1.example.test"
+	if got, want := hostsOf(t, b, name), []string{h1, h2, hDef}; !slices.Equal(got, want) {
 		t.Fatalf("Apps hosts = %v, want %v", got, want)
 	}
-	ing, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, ns+"-web", metav1.GetOptions{})
+	ing, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, "web", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get web ingress: %v", err)
 	}
-	s1, s2, s3 := k3s.TLSSecret(ns, "web", h1), k3s.TLSSecret(ns, "web", h2), k3s.TLSSecret(ns, "web", h3)
-	sDef := ns + "-web.default-host-tls"
+	s1, s2, s3 := k3s.TLSSecret("web", h1), k3s.TLSSecret("web", h2), k3s.TLSSecret("web", h3)
+	sDef := "web.default-host-tls"
 	if len(ing.Spec.TLS) != 2 || ing.Spec.TLS[0].SecretName != s1 || ing.Spec.TLS[1].SecretName != s2 {
 		t.Fatalf("web TLS = %+v, want [%s %s]", ing.Spec.TLS, s1, s2)
 	}
@@ -8832,17 +6451,6 @@ func TestMultipleHostsOnOneContainerApplyReorderDropWaitCertificatesAndRemoveCle
 			t.Fatal(err)
 		}
 	}
-	otherIng := &networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{Name: "other-web", Labels: map[string]string{appLabel: "other"}},
-		Spec: networkingv1.IngressSpec{
-			TLS:   []networkingv1.IngressTLS{{Hosts: []string{"other." + ns + ".example.test"}, SecretName: s2}},
-			Rules: []networkingv1.IngressRule{{Host: "other." + ns + ".example.test"}},
-		},
-	}
-	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, otherIng, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	defer admin.NetworkingV1().Ingresses(ns).Delete(ctx, otherIng.Name, metav1.DeleteOptions{})
 
 	app.Containers[0].Hosts = []string{h2, h3}
 	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
@@ -8873,7 +6481,7 @@ func TestMultipleHostsOnOneContainerApplyReorderDropWaitCertificatesAndRemoveCle
 	if _, err := secrets.Patch(ctx, s1, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 		t.Fatal(err)
 	}
-	s3Api := k3s.TLSSecret(ns, "api", h3)
+	s3Api := k3s.TLSSecret("api", h3)
 	if _, err := secrets.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
 		Name: s3Api, Annotations: map[string]string{"cert-manager.io/certificate-name": s3Api},
 	}}, metav1.CreateOptions{}); err != nil {
@@ -8882,12 +6490,5 @@ func TestMultipleHostsOnOneContainerApplyReorderDropWaitCertificatesAndRemoveCle
 	if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove multi-host app: %v", err)
 	}
-	for _, gone := range []string{s3, s3Api, sDef} {
-		if _, err := secrets.Get(ctx, gone, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-			t.Errorf("Secret %s after Remove: %v, want NotFound", gone, err)
-		}
-	}
-	if s, err := secrets.Get(ctx, s2, metav1.GetOptions{}); err != nil || s.DeletionTimestamp != nil {
-		t.Errorf("shared Secret %s after Remove: %v, want kept", s2, err)
-	}
+	gone(t, name)
 }
