@@ -52,6 +52,9 @@ func RequestToken(ctx context.Context, path string) (string, error) {
 	dialer := net.Dialer{Deadline: deadline}
 	conn, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", fmt.Errorf("no console is listening at %s: %w", path, err)
 	}
 	defer conn.Close()

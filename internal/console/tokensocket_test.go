@@ -389,11 +389,31 @@ func TestATokenRequestEndsAtOnceWhenItsContextEnds(t *testing.T) {
 	time.AfterFunc(100*time.Millisecond, cancel)
 	start := time.Now()
 	_, err := console.RequestToken(ctx, socket)
-	if !errors.Is(err, context.Canceled) {
+	if err != context.Canceled {
 		t.Errorf("RequestToken when its context ends: %v, want context.Canceled", err)
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Errorf("it ended %v after its context, want at once", took)
+	}
+}
+
+func TestATokenRequestOnAnEndedContextReturnsItsErrorWithoutWrapping(t *testing.T) {
+	socket := answering(t, func() []byte { return nil })
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, expire := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expire()
+	for name, tc := range map[string]struct {
+		ctx  context.Context
+		want error
+	}{
+		"canceled": {canceled, context.Canceled},
+		"expired":  {expired, context.DeadlineExceeded},
+	} {
+		token, err := console.RequestToken(tc.ctx, socket)
+		if err != tc.want || token != "" {
+			t.Errorf("RequestToken on %s context: %q, %v; want %q, %v", name, token, err, "", tc.want)
+		}
 	}
 }
 

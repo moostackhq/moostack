@@ -328,6 +328,11 @@ func cleared(t *testing.T, namespace string) {
 				admin.CoreV1().Services(namespace).Delete(ctx, s.Name, metav1.DeleteOptions{})
 			}
 		}
+		if ings, err := admin.NetworkingV1().Ingresses(namespace).List(ctx, metav1.ListOptions{}); err == nil {
+			for _, i := range ings.Items {
+				admin.NetworkingV1().Ingresses(namespace).Delete(ctx, i.Name, metav1.DeleteOptions{})
+			}
+		}
 		admin.CoreV1().Namespaces().Delete(ctx, namespace, metav1.DeleteOptions{})
 	})
 }
@@ -3784,6 +3789,8 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 	env := unique("shared")
 	b := deployer(t)
 	one, two := inEnvironment(env, shop("one")), inEnvironment(env, shop("two"))
+	one.Containers[0].Hosts = []string{"one." + env + ".example.test"}
+	two.Containers[0].Hosts = []string{"two." + env + ".example.test"}
 	nsOne, nsTwo := nsOf(one.Ref()), nsOf(two.Ref())
 	for _, app := range []model.App{one, two} {
 		ns := nsOf(app.Ref())
@@ -3826,7 +3833,7 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 		}
 		return out
 	}
-	both := []string{"one 3/3 [one.example.test]", "two 3/3 [two.example.test]"}
+	both := []string{"one 3/3 [one." + env + ".example.test]", "two 3/3 [two." + env + ".example.test]"}
 	for deadline := time.Now().Add(30 * time.Second); !slices.Equal(states(), both); time.Sleep(200 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("Apps has %q of the environment, want %q", states(), both)
@@ -4260,7 +4267,7 @@ func TestADomainLeavesAnIngressOfNoAppNamedAsADefaultHosts(t *testing.T) {
 	ctx := context.Background()
 	theirs := &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Name: "web.default-host"},
-		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "theirs.example.test"}}},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "theirs." + name + ".example.test"}}},
 	}
 	created, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, theirs, metav1.CreateOptions{})
 	if err != nil {
@@ -4369,12 +4376,12 @@ func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForAndLogged(t *te
 	}
 	atDefault := &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Name: "at-default", OwnerReferences: child.OwnerReferences},
-		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "one-web.c6.example.test"}}},
+		Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "one-web." + env + ".example.test"}}},
 	}
 	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, atDefault, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	asks := inEnvironment(env, model.App{Name: "one", Domain: "c6.example.test", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, DefaultHost: true, Replicas: 1}}})
+	asks := inEnvironment(env, model.App{Name: "one", Domain: env + ".example.test", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, DefaultHost: true, Replicas: 1}}})
 	if err := b.CheckOnCluster(within(t, time.Minute), asks); err != nil {
 		t.Errorf("CheckOnCluster of the app with a default host that an Ingress of its own object serves: %v", err)
 	}
@@ -4512,6 +4519,7 @@ func TestADomainAndNoDomainLeaveAnIngressThatTookTheNameOfADefaultHostsSinceItWa
 			plain := deployer(t)
 			underNoDomain(t, plain)
 			asks := inEnvironment(env, asking("shop", ""))
+			asks.Containers[2].Hosts = []string{"shop." + env + ".example.test"}
 			ns := nsOf(asks.Ref())
 			cleared(t, ns)
 			kubelet(t, ns)
@@ -4535,7 +4543,7 @@ func TestADomainAndNoDomainLeaveAnIngressThatTookTheNameOfADefaultHostsSinceItWa
 					t.Error(err)
 				}
 				var err error
-				theirs := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "theirs.example.test"}}}}
+				theirs := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "theirs." + env + ".example.test"}}}}
 				if made, err = ingresses.Create(ctx, theirs, metav1.CreateOptions{}); err != nil {
 					t.Error(err)
 				}
@@ -4767,6 +4775,7 @@ func TestADomainIsRefusedForAnIngressMadeSinceItReadThatNoneWasThere(t *testing.
 	plain := deployer(t)
 	underNoDomain(t, plain)
 	asks := inEnvironment(env, asking("shop", ""))
+	asks.Containers[2].Hosts = []string{"shop." + env + ".example.test"}
 	ns := nsOf(asks.Ref())
 	cleared(t, ns)
 	kubelet(t, ns)
@@ -4783,7 +4792,7 @@ func TestADomainIsRefusedForAnIngressMadeSinceItReadThatNoneWasThere(t *testing.
 	const name = "api.default-host"
 	var made *networkingv1.Ingress
 	b := replacingAt(t, http.MethodPost, "/ingresses", func() {
-		theirs := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "theirs.example.test"}}}}
+		theirs := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "theirs." + env + ".example.test"}}}}
 		var err error
 		if made, err = ingresses.Create(ctx, theirs, metav1.CreateOptions{}); err != nil {
 			t.Error(err)
