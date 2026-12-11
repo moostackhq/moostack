@@ -13,7 +13,8 @@ mirrors:
 
 ==> /etc/systemd/system/k3s-agent.service.d/memory.conf <==
 [Service]
-Environment=GOMEMLIMIT=1600MiB
+Environment=GOGC=25
+Environment=GOMEMLIMIT=512MiB
 
 ==> /var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf <==
 apiVersion: kubelet.config.k8s.io/v1beta1

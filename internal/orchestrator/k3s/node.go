@@ -34,11 +34,12 @@ type role struct {
 	uninstall       string
 	reservedMiB     int
 	memLimitPercent int
+	memLimitMaxMiB  int
 }
 
 var (
-	controlPlaneRole = role{controlPlane: true, name: "control plane", service: "k3s", exec: "server", uninstall: "k3s-uninstall.sh", reservedMiB: 650, memLimitPercent: 25}
-	agentRole        = role{name: "node", service: "k3s-agent", exec: "agent", uninstall: "k3s-agent-uninstall.sh", reservedMiB: 250, memLimitPercent: 10}
+	controlPlaneRole = role{controlPlane: true, name: "control plane", service: "k3s", exec: "server", uninstall: "k3s-uninstall.sh", reservedMiB: 650, memLimitPercent: 25, memLimitMaxMiB: 1024}
+	agentRole        = role{name: "node", service: "k3s-agent", exec: "agent", uninstall: "k3s-agent-uninstall.sh", reservedMiB: 250, memLimitPercent: 10, memLimitMaxMiB: 512}
 )
 
 func roleOf(controlPlane bool) role {
@@ -219,15 +220,10 @@ func (f facts) publicAddress() netip.Addr {
 	return first
 }
 
-const lowMemoryMiB = 4096
-
-const lowGOGC = "25"
+const k3sGOGC = "25"
 
 func memorySettings(memMiB int, r role) (gogc, gomemlimit string) {
-	if memMiB <= lowMemoryMiB {
-		gogc = lowGOGC
-	}
-	return gogc, strconv.Itoa(memMiB*r.memLimitPercent/100) + "MiB"
+	return k3sGOGC, strconv.Itoa(min(memMiB*r.memLimitPercent/100, r.memLimitMaxMiB)) + "MiB"
 }
 
 const (

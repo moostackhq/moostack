@@ -128,11 +128,11 @@ func TestTheFilesOfANodeAreTheGoldenOnes(t *testing.T) {
 			k3s.Cluster{Version: version, Registry: "moostack.local", RegistryPort: 5000},
 		},
 		"control-plane-private-with-an-email": {
-			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", Architecture: "arm64", MemoryMiB: 16000, GOMEMLIMIT: "4000MiB"},
+			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", Architecture: "arm64", MemoryMiB: 16000, GOGC: "25", GOMEMLIMIT: "1024MiB"},
 			k3s.Cluster{Version: version, Email: "ops@example.com", ACMEServer: "https://192.0.2.2:14000/dir", Registry: "moostack.local", RegistryPort: 5000},
 		},
 		"control-plane-self-signed": {
-			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", Architecture: "arm64", MemoryMiB: 16000, GOMEMLIMIT: "4000MiB"},
+			model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "ens10", Architecture: "arm64", MemoryMiB: 16000, GOGC: "25", GOMEMLIMIT: "1024MiB"},
 			k3s.Cluster{Version: version, Registry: "moostack.local", RegistryPort: 5000},
 		},
 		"node": {
@@ -140,7 +140,7 @@ func TestTheFilesOfANodeAreTheGoldenOnes(t *testing.T) {
 			k3s.Cluster{Version: version, Email: "ops@example.com", Registry: "moostack.local", RegistryPort: 5000, ControlPlane: cp},
 		},
 		"node-behind-nat": {
-			model.Node{Name: "node3", PrivateAddress: netip.MustParseAddr("10.0.0.4"), Interface: "eth1", Architecture: "arm64", MemoryMiB: 16000, GOMEMLIMIT: "1600MiB"},
+			model.Node{Name: "node3", PrivateAddress: netip.MustParseAddr("10.0.0.4"), Interface: "eth1", Architecture: "arm64", MemoryMiB: 16000, GOGC: "25", GOMEMLIMIT: "512MiB"},
 			k3s.Cluster{Version: version, Registry: "registry.test", RegistryPort: 5001, ControlPlane: cp},
 		},
 	} {
@@ -673,6 +673,21 @@ func TestPreflightReadsTheNodeAHostCanBeAndChangesNothingOnIt(t *testing.T) {
 		t.Errorf("Preflight ran %q and left %q on the host, want the read of its facts alone", cmds, h.left())
 	}
 
+	largeCP := aHost(t, "10.0.0.2")
+	largeCP.facts = hostFacts("x86_64", 8192, "eth0 192.0.2.10/32", "ens10 10.0.0.2/32") + "route=eth0\n"
+	got, err = b.Preflight(within(t, time.Minute), largeCP, orchestrator.NodeRequest{Name: "node1", ControlPlane: true})
+	if err != nil {
+		t.Fatalf("Preflight of a large control plane: %v", err)
+	}
+	want = model.Node{
+		Name: "node1", ControlPlane: true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"),
+		Architecture: "amd64", MemoryMiB: 8192, GOGC: "25", GOMEMLIMIT: "1024MiB",
+	}
+	if got != want {
+		t.Errorf("Preflight of a large control plane:\n got %+v\nwant %+v", got, want)
+	}
+
 	joining := aHost(t, "10.0.0.3")
 	joining.facts = hostFacts("aarch64", 16000, "eth0 10.0.0.3/24") + "route=eth0\n"
 	b = k3s.Through(aHost(t, "10.0.0.2"), theCluster())
@@ -680,7 +695,7 @@ func TestPreflightReadsTheNodeAHostCanBeAndChangesNothingOnIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Preflight of a host that joins: %v", err)
 	}
-	want = model.Node{Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "eth0", Architecture: "arm64", MemoryMiB: 16000, GOMEMLIMIT: "1600MiB"}
+	want = model.Node{Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "eth0", Architecture: "arm64", MemoryMiB: 16000, GOGC: "25", GOMEMLIMIT: "512MiB"}
 	if got != want {
 		t.Errorf("Preflight of a host that joins:\n got %+v\nwant %+v", got, want)
 	}

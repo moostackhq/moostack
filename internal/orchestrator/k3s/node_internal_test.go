@@ -160,9 +160,12 @@ func TestMemory(t *testing.T) {
 		{1966, true, "25", "491MiB"},
 		{1966, false, "25", "196MiB"},
 		{4096, true, "25", "1024MiB"},
+		{4100, true, "25", "1024MiB"},
 		{3900, false, "25", "390MiB"},
-		{7900, true, "", "1975MiB"},
-		{16000, false, "", "1600MiB"},
+		{5120, false, "25", "512MiB"},
+		{5130, false, "25", "512MiB"},
+		{7900, true, "25", "1024MiB"},
+		{16000, false, "25", "512MiB"},
 	} {
 		gogc, limit := memorySettings(c.mib, roleOf(c.controlPlane))
 		if gogc != c.wantGOGC || limit != c.wantMemLimit {
