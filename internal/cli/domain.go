@@ -12,6 +12,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/dnslookup"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/tui"
@@ -84,12 +85,15 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 			r.Say("Moving %s from the domain %s to %s", d.Cluster.Ref, was, domain)
 		}
 		looking := r.Step("Looking up " + host)
-		resolved, err = lookup(ctx, env, host)
+		resolved, err = lookup(ctx, env, host, !hasPublicAddress(nodes))
 		var dns *net.DNSError
+		var disagree *dnslookup.DisagreementError
 		switch {
 		case ctx.Err() != nil:
 			err = context.Cause(ctx)
-		case errors.As(err, &dns) && dns.IsNotFound, err == nil && len(resolved) == 0:
+		case errors.As(err, &disagree):
+			err = disagree
+		case errors.Is(err, dnslookup.ErrNotFound), errors.As(err, &dns) && dns.IsNotFound, err == nil && len(resolved) == 0:
 			err = recordToCreate(domain, nodes)
 		case errors.As(err, &dns):
 			err = fmt.Errorf("looking up %s: %s", host, dns.Err)
@@ -247,13 +251,22 @@ func inStep(r *tui.Report, what string, do func() error) error {
 	return nil
 }
 
-func lookup(ctx context.Context, env Env, host string) ([]netip.Addr, error) {
+func hasPublicAddress(nodes []clusterdir.Node) bool {
+	for _, n := range nodes {
+		if n.PublicAddress.IsValid() {
+			return true
+		}
+	}
+	return false
+}
+
+func lookup(ctx context.Context, env Env, host string, privateOnly bool) ([]netip.Addr, error) {
 	var resolved []netip.Addr
 	var err error
 	if env.Lookup != nil {
 		resolved, err = env.Lookup(ctx, host)
 	} else {
-		resolved, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		resolved, err = dnslookup.DefaultResolver.Lookup(ctx, host, dnslookup.Options{PrivateOnly: privateOnly})
 	}
 	out := make([]netip.Addr, len(resolved))
 	for i, a := range resolved {

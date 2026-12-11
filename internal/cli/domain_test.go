@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/dnslookup"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
@@ -201,6 +202,93 @@ func TestClusterDomainOfNodesWithoutPublicAddressesNamesTheirPrivateOnesInTheRec
 	_, _, err := domainOn(t, t.Context(), c, home, "c1.example.com")
 	if err == nil || !strings.Contains(err.Error(), "\n  *.c1.example.com  A  10.0.0.2\n") {
 		t.Errorf("mooctl cluster domain: %v, want the record to the node's private address", err)
+	}
+}
+
+func TestClusterDomainFailsFastOnNSDisagreementAndNotFound(t *testing.T) {
+	t.Parallel()
+	c, home := prodWithANode(t)
+	head, calls := headOf(t, home), len(c.orch.made(""))
+
+	t.Run("dnslookup.ErrNotFound prints record to create", func(t *testing.T) {
+		c.lookupFails = dnslookup.ErrNotFound
+		_, _, err := domainOn(t, t.Context(), c, home, "c1.example.com")
+		want := "console.c1.example.com doesn't resolve; create the DNS records\n  *.c1.example.com  A  192.0.2.10\nand run again"
+		if err == nil || err.Error() != want {
+			t.Fatalf("got %v\nwant %s", err, want)
+		}
+		unchanged(t, c, home, head)
+	})
+
+	t.Run("DisagreementError prints propagation diagnostic without recordToCreate", func(t *testing.T) {
+		c.lookupFails = &dnslookup.DisagreementError{
+			Host: "console.c1.example.com",
+			Answers: []dnslookup.NSAnswer{
+				{Nameserver: "ns1.example.com", Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}},
+				{Nameserver: "ns2.example.com", NotFound: true},
+			},
+		}
+		_, _, err := domainOn(t, t.Context(), c, home, "c1.example.com")
+		if err == nil {
+			t.Fatal("expected disagreement error")
+		}
+		var disagree *dnslookup.DisagreementError
+		if !errors.As(err, &disagree) {
+			t.Fatalf("got %T (%v), want *dnslookup.DisagreementError", err, err)
+		}
+		for _, want := range []string{"ns1.example.com: 192.0.2.10", "ns2.example.com: not found", "propagation"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q missing %q", err.Error(), want)
+			}
+		}
+		if strings.Contains(err.Error(), "create the DNS records") {
+			t.Errorf("disagreement error should not tell operator to create records: %s", err)
+		}
+		unchanged(t, c, home, head)
+	})
+
+	if len(c.orch.made("")) != calls {
+		t.Errorf("it called the orchestrator: %q", c.orch.made("")[calls:])
+	}
+}
+
+func TestClusterDomainWarnsOnMismatchedResolvedIPWithoutRefusing(t *testing.T) {
+	t.Parallel()
+	c, home := prodWithANode(t)
+	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
+	stdout, stderr, err := domainOn(t, t.Context(), c, home, "c1.example.com")
+	if err != nil {
+		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
+	}
+	if want := "Cluster domain: c1.example.com\n"; stdout != want {
+		t.Errorf("stdout = %q, want %q", stdout, want)
+	}
+	for _, want := range []string{
+		"  Resolved IP: 198.51.100.77\n",
+		"  Warning: resolved IPs do not match any node's public or private address\n",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr)
+		}
+	}
+}
+
+func TestHasPublicAddressDetectsPrivateOnlyClusters(t *testing.T) {
+	t.Parallel()
+	privateOnly := []clusterdir.Node{
+		{Name: "node1", PrivateAddress: netip.MustParseAddr("10.0.0.2")},
+		{Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3")},
+	}
+	if hasPublicAddress(privateOnly) {
+		t.Error("hasPublicAddress returned true for nodes without public addresses")
+	}
+	withPublic := append(slices.Clone(privateOnly), clusterdir.Node{
+		Name:           "node3",
+		PrivateAddress: netip.MustParseAddr("10.0.0.4"),
+		PublicAddress:  netip.MustParseAddr("192.0.2.10"),
+	})
+	if !hasPublicAddress(withPublic) {
+		t.Error("hasPublicAddress returned false when a node has a public address")
 	}
 }
 
@@ -871,7 +959,7 @@ func TestClusterDomainTakesALookupOfNoAddressForANameThatDoesntResolve(t *testin
 
 func TestWithoutALookupOfItsOwnTheMachinesResolverIsAsked(t *testing.T) {
 	t.Parallel()
-	resolved, err := lookup(t.Context(), Env{}, "localhost")
+	resolved, err := lookup(t.Context(), Env{}, "localhost", true)
 	if err != nil || len(resolved) == 0 {
 		t.Fatalf("localhost resolves to %v: %v", resolved, err)
 	}
@@ -880,9 +968,9 @@ func TestWithoutALookupOfItsOwnTheMachinesResolverIsAsked(t *testing.T) {
 			t.Errorf("localhost resolves to %v, want loopback addresses, none of IPv4 in IPv6's form", a)
 		}
 	}
-	_, err = lookup(t.Context(), Env{}, "no-such-name.invalid")
+	_, err = lookup(t.Context(), Env{}, "no-such-name.invalid", false)
 	var dns *net.DNSError
-	if !errors.As(err, &dns) || !dns.IsNotFound {
+	if !errors.Is(err, dnslookup.ErrNotFound) && (!errors.As(err, &dns) || !dns.IsNotFound) {
 		t.Errorf("a name under .invalid: %v, want that it isn't found", err)
 	}
 }
