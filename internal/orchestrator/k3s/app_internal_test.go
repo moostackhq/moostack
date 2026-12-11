@@ -52,10 +52,11 @@ func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
 						Name:        "web",
 						Image:       "nginx:1",
 						Replicas:    1,
-						Command:     []string{"sh", "-c", tc.val},
-						PreStart:    &model.Command{Command: []string{"sh", "-c", tc.val}},
+						Entrypoint:  []string{"sh", "-c", tc.val},
+						Command:     []string{"--arg", tc.val},
+						PreStart:    &model.Command{Entrypoint: []string{"sh", "-c", tc.val}, Command: []string{"--arg", tc.val}},
 						Healthcheck: &model.Healthcheck{Command: []string{"sh", "-c", tc.val}},
-						Cron:        []model.Cron{{Name: "job", Schedule: "0 * * * *", Command: model.Command{Command: []string{"sh", "-c", tc.val}}}},
+						Cron:        []model.Cron{{Name: "job", Schedule: "0 * * * *", Command: model.Command{Entrypoint: []string{"sh", "-c", tc.val}, Command: []string{"--arg", tc.val}}}},
 						Env:         map[string]model.Value{tc.name: {Value: tc.val}},
 					},
 				},
@@ -83,18 +84,27 @@ func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
 			if got := c["command"].([]any)[2]; got != tc.val {
 				t.Errorf("command[2] = %#v, want %q", got, tc.val)
 			}
+			if got := c["args"].([]any)[1]; got != tc.val {
+				t.Errorf("args[1] = %#v, want %q", got, tc.val)
+			}
 			initC := deploy["initContainers"].([]any)[0].(map[string]any)
 			if got := initC["command"].([]any)[2]; got != tc.val {
 				t.Errorf("pre_start command[2] = %#v, want %q", got, tc.val)
+			}
+			if got := initC["args"].([]any)[1]; got != tc.val {
+				t.Errorf("pre_start args[1] = %#v, want %q", got, tc.val)
 			}
 			probeCmd := c["readinessProbe"].(map[string]any)["exec"].(map[string]any)["command"].([]any)
 			if got := probeCmd[2]; got != tc.val {
 				t.Errorf("healthcheck command[2] = %#v, want %q", got, tc.val)
 			}
 			cronSpec := parsed[1].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
-			cronCmd := cronSpec["containers"].([]any)[0].(map[string]any)["command"].([]any)
-			if got := cronCmd[2]; got != tc.val {
+			cronC := cronSpec["containers"].([]any)[0].(map[string]any)
+			if got := cronC["command"].([]any)[2]; got != tc.val {
 				t.Errorf("cron command[2] = %#v, want %q", got, tc.val)
+			}
+			if got := cronC["args"].([]any)[1]; got != tc.val {
+				t.Errorf("cron args[1] = %#v, want %q", got, tc.val)
 			}
 		})
 	}
@@ -126,13 +136,14 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			secrets[envVal] = cmdArg
 		}
 		container := model.Container{
-			Name:     "web",
-			Image:    "nginx:1",
-			Replicas: 1,
-			Command:  []string{"sh", "-c", cmdArg},
-			Env:      map[string]model.Value{"K": {Value: envVal}},
-			Volumes:  volumes,
-			Strategy: strategy,
+			Name:       "web",
+			Image:      "nginx:1",
+			Replicas:   1,
+			Entrypoint: []string{"sh", "-c", cmdArg},
+			Command:    []string{"--arg", cmdArg},
+			Env:        map[string]model.Value{"K": {Value: envVal}},
+			Volumes:    volumes,
+			Strategy:   strategy,
 		}
 		app := model.App{
 			Project:     "acme",
@@ -181,6 +192,9 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		}
 		if got := c["command"].([]any)[2]; got != cmdArg {
 			t.Errorf("command[2] = %#v, want %q", got, cmdArg)
+		}
+		if got := c["args"].([]any)[1]; got != cmdArg {
+			t.Errorf("args[1] = %#v, want %q", got, cmdArg)
 		}
 		var rawSec strings.Builder
 		writeDoc(&rawSec, secret(model.App{Project: "acme", Environment: "prod", Name: "web", Secrets: map[string]string{envVal: cmdArg}}))

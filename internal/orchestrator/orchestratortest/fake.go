@@ -150,6 +150,16 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	}
 	app.Containers = slices.Clone(app.Containers)
 	for i, c := range app.Containers {
+		app.Containers[i].Entrypoint = slices.Clone(c.Entrypoint)
+		app.Containers[i].Command = slices.Clone(c.Command)
+		app.Containers[i].User = cloneUser(c.User)
+		if c.PreStart != nil {
+			ps := *c.PreStart
+			ps.Entrypoint = slices.Clone(ps.Entrypoint)
+			ps.Command = slices.Clone(ps.Command)
+			ps.User = cloneUser(ps.User)
+			app.Containers[i].PreStart = &ps
+		}
 		app.Containers[i].Hosts, app.Containers[i].Volumes, app.Containers[i].Cron = slices.Clone(c.Hosts), slices.Clone(c.Volumes), slices.Clone(c.Cron)
 	}
 	f.mu.Lock()
@@ -178,7 +188,7 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	type item struct{ name, waiting, done string }
 	var items []item
 	for _, c := range app.Containers {
-		items = append(items, item{c.Name, fmt.Sprintf("0 of %d running: starting", replicas(c)), fmt.Sprintf("%[1]d of %[1]d running", replicas(c))})
+		items = append(items, item{c.Name, fmt.Sprintf("0 of %d running: starting", c.Replicas), fmt.Sprintf("%[1]d of %[1]d running", c.Replicas)})
 	}
 	for _, t := range items {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: t.name, State: t.waiting})
@@ -241,7 +251,7 @@ func (f *Fake) Remove(ctx context.Context, app model.AppRef, tell func(orchestra
 	type item struct{ name, waiting, done string }
 	var items []item
 	for _, c := range a.Containers {
-		items = append(items, item{c.Name, stopping(replicas(c)), "removed"})
+		items = append(items, item{c.Name, stopping(c.Replicas), "removed"})
 	}
 	for _, t := range items {
 		tell(orchestrator.Progress{Step: step, Item: t.name, State: t.waiting})
@@ -353,7 +363,7 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 		a := f.apps[ref]
 		s := model.AppState{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
 		for _, c := range a.Containers {
-			s.Want += replicas(c)
+			s.Want += c.Replicas
 			if !slices.Contains(s.Containers, c.Name) {
 				s.Containers = append(s.Containers, c.Name)
 			}
@@ -401,7 +411,7 @@ func (f *Fake) running() []model.Running {
 			continue
 		}
 		for _, c := range a.Containers {
-			for i := range replicas(c) {
+			for i := range c.Replicas {
 				running = append(running, model.Running{Project: ref.Project, Environment: ref.Environment, App: ref.Name, Instance: fmt.Sprintf("%s-%d", c.Name, i+1), Container: c.Name, Image: c.Image, Started: Started})
 			}
 		}
@@ -429,8 +439,16 @@ func hostsOf(a model.App) []string {
 	return out
 }
 
-func replicas(c model.Container) int {
-	return max(c.Replicas, 1)
+func cloneUser(u *model.User) *model.User {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.Group != nil {
+		g := *u.Group
+		cp.Group = &g
+	}
+	return &cp
 }
 
 func stopping(n int) string {
@@ -528,7 +546,7 @@ func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Ho
 			if left[name] == 0 {
 				items = append(items, item{name: name})
 			}
-			left[name] += replicas(c)
+			left[name] += c.Replicas
 		}
 	}
 	for i, t := range items {

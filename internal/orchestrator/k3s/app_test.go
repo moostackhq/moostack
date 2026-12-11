@@ -362,83 +362,84 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"a project with a capital":                     {model.App{Project: "Acme", Environment: "main", Name: "shop", Containers: web}, `project: "Acme" may hold only lowercase letters, digits and hyphens`},
 		"an environment with a dot":                    {model.App{Project: "acme", Environment: "eu.prod", Name: "shop", Containers: web}, `environment: "eu.prod" may hold only lowercase letters, digits and hyphens`},
 		"a namespace's name of 62 characters":                                    {model.App{Project: long[:20], Environment: long[:20], Name: long[:20], Containers: web}, ""},
-		"a container's object's name of 45 characters":                           {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:45], Image: "i"}}}, ""},
-		"a CronJob's name of 45 characters":                                      {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:30], Image: "i", Cron: []model.Cron{{Name: long[:14], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
+		"a container's object's name of 45 characters":                           {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:45], Image: "i", Replicas: 1}}}, ""},
+		"a CronJob's name of 45 characters":                                      {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:30], Image: "i", Replicas: 1, Cron: []model.Cron{{Name: long[:14], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
 		"a namespace's name of 63 characters":                                    {model.App{Project: long[:21], Environment: long[:20], Name: long[:20], Containers: web}, ""},
 		"a namespace's name of 64 characters":                                    {model.App{Project: long[:22], Environment: long[:20], Name: long[:20], Containers: web}, "project, environment and name: " + long[:22] + "-" + long[:20] + "-" + long[:20] + ", their namespace's name, is longer than 63 characters; shorten the project's name, the environment's or the app's"},
-		"a container's object's name of 47 characters, with a scheduled command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i", Cron: []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
-		"a container's object's name of 46 characters":                           {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:46], Image: "i", Port: 80, DefaultHost: true}}}, ""},
-		"a container's object's name of 47 characters":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i"}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
+		"a container's object's name of 47 characters, with a scheduled command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i", Replicas: 1, Cron: []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
+		"a container's object's name of 46 characters":                           {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:46], Image: "i", Port: 80, DefaultHost: true, Replicas: 1}}}, ""},
+		"a container's object's name of 47 characters":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i", Replicas: 1}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
 		"a name of 64 characters":                                                {model.App{Project: "acme", Environment: "main", Name: long + "a", Containers: web}, `name: "` + long + `a" must be 1 to 63 characters`},
 		"a name with a capital":                                                  {model.App{Project: "acme", Environment: "main", Name: "Shop", Containers: web}, `name: "Shop" may hold only lowercase letters, digits and hyphens`},
 		"a name that starts with a digit":                                        {model.App{Project: "acme", Environment: "main", Name: "1shop", Containers: web}, `name: "1shop" must start with a letter`},
 		"the namespace kube-system-shop":                                         {model.App{Project: "kube", Environment: "system", Name: "shop", Containers: web}, `project, environment and name: "kube-system-shop" is a namespace of the cluster's own`},
 		"a namespace that starts with kube-":                                     {model.App{Project: "kube", Environment: "web", Name: "shop", Containers: web}, `project, environment and name: "kube-web-shop" is a namespace of the cluster's own`},
 		"a namespace of 64 characters that starts with kube-":                    {model.App{Project: "kube", Environment: long[:30], Name: long[:30], Containers: web}, `project, environment and name: "kube-` + long[:30] + "-" + long[:30] + `" is a namespace of the cluster's own`},
-		"a container's name with a capital of 47 characters":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "Web" + long[:44], Image: "i"}}}, `containers: "Web` + long[:44] + `" may hold only lowercase letters, digits and hyphens`},
-		"a container without a name beside an app's name of 46 characters":       {model.App{Project: "acme", Environment: "main", Name: long[:46], Containers: []model.Container{{Image: "i"}}}, `containers: "" must be 1 to 63 characters`},
+		"a container's name with a capital of 47 characters":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "Web" + long[:44], Image: "i", Replicas: 1}}}, `containers: "Web` + long[:44] + `" may hold only lowercase letters, digits and hyphens`},
+		"a container without a name beside an app's name of 46 characters":       {model.App{Project: "acme", Environment: "main", Name: long[:46], Containers: []model.Container{{Image: "i", Replicas: 1}}}, `containers: "" must be 1 to 63 characters`},
 		"an app named as a namespace of the cluster's own":                       {model.App{Project: "acme", Environment: "main", Name: "kube-system", Containers: web}, ""},
 		"a namespace that starts with kube":                                      {model.App{Project: "kubernetes", Environment: "main", Name: "shop", Containers: web}, ""},
-		"a container's name with a capital":                                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "Web", Image: "i"}}}, `containers: "Web" may hold only lowercase letters, digits and hyphens`},
-		"a container's name that starts a digit":                                 {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "1web", Image: "i"}}}, `containers: "1web" must start with a letter`},
+		"a container's name with a capital":                                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "Web", Image: "i", Replicas: 1}}}, `containers: "Web" may hold only lowercase letters, digits and hyphens`},
+		"a container's name that starts a digit":                                 {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "1web", Image: "i", Replicas: 1}}}, `containers: "1web" must start with a letter`},
+		"zero replicas":                                                          {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 0}}}, "container web: replicas: must be at least 1"},
 		"a default host without a port": {
-			model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true}}},
+			model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true, Replicas: 1}}},
 			"container web: default host: give the port the container serves HTTP on too",
 		},
 		"a default host's label of 64 characters": {
-			model.App{Project: "a", Environment: "b", Name: long[:30], Containers: []model.Container{{Name: long[:33], Image: "i", Port: 80, DefaultHost: true}}},
+			model.App{Project: "a", Environment: "b", Name: long[:30], Containers: []model.Container{{Name: long[:33], Image: "i", Port: 80, DefaultHost: true, Replicas: 1}}},
 			"container " + long[:33] + ": default host: " + long[:30] + "-" + long[:33] + " is longer than 63 characters; shorten the app's name or the container's",
 		},
 		"a default host of 253 characters": {
-			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(253 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}}, "",
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(253 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true, Replicas: 1}}}, "",
 		},
 		"a default host of 254 characters": {
-			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(254 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true}}},
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(254 - len("shop-web.")), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, DefaultHost: true, Replicas: 1}}},
 			"container web: default host: shop-web under the cluster domain is longer than 253 characters; shorten the app's name or the container's",
 		},
 		"a domain of 254 characters that no container asks for a host under": {
-			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(254), Containers: []model.Container{{Name: "web", Image: "i", Port: 80}}}, "",
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: domainOf(254), Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Replicas: 1}}}, "",
 		},
 		"a default host that is the host of a container of the app": {
 			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{
-				{Name: "api", Image: "i", Port: 80, Hosts: []string{"api.example.com", "shop-web.c1.example.com"}},
-				{Name: "web", Image: "i", Port: 80, DefaultHost: true},
+				{Name: "api", Image: "i", Port: 80, Hosts: []string{"api.example.com", "shop-web.c1.example.com"}, Replicas: 1},
+				{Name: "web", Image: "i", Port: 80, DefaultHost: true, Replicas: 1},
 			}},
 			"container web: default host: shop-web.c1.example.com is api's host already",
 		},
 		"a default host that is the container's own host": {
-			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"shop.example.com", "shop-web.c1.example.com"}, DefaultHost: true}}},
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"shop.example.com", "shop-web.c1.example.com"}, DefaultHost: true, Replicas: 1}}},
 			"container web: default host: shop-web.c1.example.com is web's host already",
 		},
 		"a host that would be a default host under another domain": {
 			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c2.example.com", Containers: []model.Container{
-				{Name: "api", Image: "i", Port: 80, Hosts: []string{"shop-web.c1.example.com"}},
-				{Name: "web", Image: "i", Port: 80, DefaultHost: true},
+				{Name: "api", Image: "i", Port: 80, Hosts: []string{"shop-web.c1.example.com"}, Replicas: 1},
+				{Name: "web", Image: "i", Port: 80, DefaultHost: true, Replicas: 1},
 			}}, "",
 		},
 		"nothing to run": {model.App{Project: "acme", Environment: "main", Name: "shop"}, "the app has no containers"},
-		"an environment variable with an equals sign":        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A=B": {Value: "1"}}}}}, `container web: env: "A=B" isn't a name an environment variable can have`},
-		"a secret the app doesn't have":                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"C": "1"}}, `container web: env: A: the secret "B" isn't in secrets`},
-		"a secret of escapes the app doesn't have":           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "\x1b[31mB\nC"}}}}}, `container web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
-		"a volume's name with a capital":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}}}, `container web: volumes: "Data" may hold only lowercase letters, digits and hyphens`},
-		"two volumes of one claim":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Volumes: []model.Volume{{Name: "b-c", Path: "/d"}}}, {Name: "a-b", Image: "i", Volumes: []model.Volume{{Name: "c", Path: "/d"}}}}}, "containers: a-b: volumes: c: another volume is a-b-c on the cluster too; rename one"},
-		"an unknown deploy strategy":                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Strategy: model.DeployStrategy(3)}}}, "container web: strategy: 3 isn't a deploy strategy"},
+		"an environment variable with an equals sign":        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A=B": {Value: "1"}}}}}, `container web: env: "A=B" isn't a name an environment variable can have`},
+		"a secret the app doesn't have":                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"C": "1"}}, `container web: env: A: the secret "B" isn't in secrets`},
+		"a secret of escapes the app doesn't have":           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A": {Secret: "\x1b[31mB\nC"}}}}}, `container web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
+		"a volume's name with a capital":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}}}, `container web: volumes: "Data" may hold only lowercase letters, digits and hyphens`},
+		"two volumes of one claim":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "b-c", Path: "/d"}}}, {Name: "a-b", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "c", Path: "/d"}}}}}, "containers: a-b: volumes: c: another volume is a-b-c on the cluster too; rename one"},
+		"an unknown deploy strategy":                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Strategy: model.DeployStrategy(3)}}}, "container web: strategy: 3 isn't a deploy strategy"},
 		"a volume with two replicas and rolling":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "db", Image: "i", Replicas: 2, Volumes: []model.Volume{{Name: "data", Path: "/d"}}, Strategy: model.StrategyRolling}}}, "container db: replicas: a container with volumes runs as one replica"},
-		"a scheduled command's name with a capital":          {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Cron: []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *", Command: cmd}}}}}, `container web: cron: "Nightly" may hold only lowercase letters, digits and hyphens`},
-		"two scheduled commands of one CronJob":              {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Cron: []model.Cron{{Name: "b-c", Schedule: "0 3 * * *", Command: cmd}}}, {Name: "a-b", Image: "i", Cron: []model.Cron{{Name: "c", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: a-b: cron: c: another scheduled command is a-b-c on the cluster too; rename one"},
-		"a CronJob's name of 46 characters":                  {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:30], Image: "i", Cron: []model.Cron{{Name: long[:15], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
-		"a CronJob's name of 47 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:30], Image: "i", Cron: []model.Cron{{Name: long[:16], Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:30] + ": cron: " + long[:16] + ": " + long[:30] + "-" + long[:16] + " is longer than 46 characters; shorten the container's name or the scheduled command's"},
-		"a container named as its command before the start":  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i", PreStart: &model.Command{Command: []string{"a"}}}}}, "containers: pre-start: its command before the start is named so on the cluster; name the container otherwise"},
-		"a container named pre-start without such a command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i"}}}, ""},
-		"a secret the app has":                               {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"B": ""}}, ""},
-		"two containers of one name":                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i"}, {Name: "api", Image: "i"}, {Name: "web", Image: "j"}}}, "containers: web is the name of two containers"},
-		"duplicate host in container":                        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"a.example.com", "a.example.com"}}}}, "container web: hosts: a.example.com is listed twice"},
-		"duplicate host across containers":                   {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "api", Image: "i", Port: 80, Hosts: []string{"a.example.com"}}, {Name: "web", Image: "i", Port: 80, Hosts: []string{"a.example.com"}}}}, "container web: hosts: a.example.com is api's already"},
-		"empty host entry":                                   {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"a.example.com", ""}}}}, `container web: hosts: "" isn't a host name`},
-		"hosts without port":                                 {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Hosts: []string{"a.example.com"}}}}, "container web: hosts: give the port"},
-		"healthcheck host with command":                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Healthcheck: &model.Healthcheck{Command: []string{"ok"}, Host: "a.example.com"}}}}, "container web: healthcheck host: only an HTTP healthcheck with path takes a host"},
-		"healthcheck host invalid":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Healthcheck: &model.Healthcheck{Path: "/up", Host: "bad host"}}}}, "container web: healthcheck host:"},
-		"healthcheck host valid":                             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"a.example.com", "b.example.com"}, Healthcheck: &model.Healthcheck{Path: "/up", Host: "health.example.com"}}}}, ""},
+		"a scheduled command's name with a capital":          {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Cron: []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *", Command: cmd}}}}}, `container web: cron: "Nightly" may hold only lowercase letters, digits and hyphens`},
+		"two scheduled commands of one CronJob":              {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Replicas: 1, Cron: []model.Cron{{Name: "b-c", Schedule: "0 3 * * *", Command: cmd}}}, {Name: "a-b", Image: "i", Replicas: 1, Cron: []model.Cron{{Name: "c", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: a-b: cron: c: another scheduled command is a-b-c on the cluster too; rename one"},
+		"a CronJob's name of 46 characters":                  {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:30], Image: "i", Replicas: 1, Cron: []model.Cron{{Name: long[:15], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
+		"a CronJob's name of 47 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:30], Image: "i", Replicas: 1, Cron: []model.Cron{{Name: long[:16], Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:30] + ": cron: " + long[:16] + ": " + long[:30] + "-" + long[:16] + " is longer than 46 characters; shorten the container's name or the scheduled command's"},
+		"a container named as its command before the start":  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i", Replicas: 1, PreStart: &model.Command{Command: []string{"a"}}}}}, "containers: pre-start: its command before the start is named so on the cluster; name the container otherwise"},
+		"a container named pre-start without such a command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i", Replicas: 1}}}, ""},
+		"a secret the app has":                               {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"B": ""}}, ""},
+		"two containers of one name":                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1}, {Name: "api", Image: "i", Replicas: 1}, {Name: "web", Image: "j", Replicas: 1}}}, "containers: web is the name of two containers"},
+		"duplicate host in container":                        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Replicas: 1, Hosts: []string{"a.example.com", "a.example.com"}}}}, "container web: hosts: a.example.com is listed twice"},
+		"duplicate host across containers":                   {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "api", Image: "i", Port: 80, Replicas: 1, Hosts: []string{"a.example.com"}}, {Name: "web", Image: "i", Port: 80, Replicas: 1, Hosts: []string{"a.example.com"}}}}, "container web: hosts: a.example.com is api's already"},
+		"empty host entry":                                   {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Replicas: 1, Hosts: []string{"a.example.com", ""}}}}, `container web: hosts: "" isn't a host name`},
+		"hosts without port":                                 {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Hosts: []string{"a.example.com"}}}}, "container web: hosts: give the port"},
+		"healthcheck host with command":                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Healthcheck: &model.Healthcheck{Command: []string{"ok"}, Host: "a.example.com"}}}}, "container web: healthcheck host: only an HTTP healthcheck with path takes a host"},
+		"healthcheck host invalid":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up", Host: "bad host"}}}}, "container web: healthcheck host:"},
+		"healthcheck host valid":                             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Replicas: 1, Hosts: []string{"a.example.com", "b.example.com"}, Healthcheck: &model.Healthcheck{Path: "/up", Host: "health.example.com"}}}}, ""},
 	} {
 		done := make(chan error, 1)
 		go func() { done <- k3s.Through(nil, k3s.Cluster{}).Check(c.app) }()
@@ -926,9 +927,9 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 	t.Parallel()
 	templates := func(secrets map[string]string) map[string]string {
 		_, own, err := k3s.Objects(model.App{Project: "acme", Environment: "main", Name: "shop", Secrets: secrets, Containers: []model.Container{
-			{Name: "db", Image: "i", Env: map[string]model.Value{"PASSWORD": {Secret: "DB"}}},
-			{Name: "plain", Image: "i", Env: map[string]model.Value{"LEVEL": {Value: "info"}}},
-			{Name: "web", Image: "i", Env: map[string]model.Value{"DB_PASSWORD": {Secret: "DB"}, "SALT": {Secret: "SALT"}}},
+			{Name: "db", Image: "i", Replicas: 1, Env: map[string]model.Value{"PASSWORD": {Secret: "DB"}}},
+			{Name: "plain", Image: "i", Replicas: 1, Env: map[string]model.Value{"LEVEL": {Value: "info"}}},
+			{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"DB_PASSWORD": {Secret: "DB"}, "SALT": {Secret: "SALT"}}},
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -1024,5 +1025,103 @@ func TestAnAcceptedAppsObjectsHaveDistinctNamesAndDistinctAppsHaveDistinctNamesp
 	}
 	if checked < 300 {
 		t.Errorf("%d apps checked: too few to say anything", checked)
+	}
+}
+
+func TestObjectsComposeCommandsAndUserInheritance(t *testing.T) {
+	t.Parallel()
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{
+			{
+				Name:        "inherit",
+				Image:       "example.test/api:1",
+				Replicas:    1,
+				Entrypoint:  []string{"/bin/api"},
+				Command:     []string{"", "--serve"},
+				User:        &model.User{ID: 1000, Group: new(int64(1001))},
+				PreStart:    &model.Command{Command: []string{"--migrate"}},
+				Healthcheck: &model.Healthcheck{Command: []string{"/bin/check", "--ok"}},
+			},
+			{
+				Name:       "override-root",
+				Image:      "example.test/api:1",
+				Replicas:   1,
+				Entrypoint: []string{"/bin/api"},
+				User:       &model.User{ID: 1000, Group: new(int64(1001))},
+				PreStart:   &model.Command{Entrypoint: []string{"bin/migrate"}, Command: []string{"--timeout", "30s"}, User: &model.User{ID: 0}},
+			},
+			{
+				Name:     "prestart-only-user",
+				Image:    "example.test/api:1",
+				Replicas: 1,
+				PreStart: &model.Command{Entrypoint: []string{"bin/init"}, User: &model.User{ID: 33}},
+			},
+		},
+	}
+	_, own, err := k3s.Objects(app)
+	if err != nil {
+		t.Fatalf("Objects: %v", err)
+	}
+	byName := map[string]*unstructured.Unstructured{}
+	for _, o := range decode(t, own) {
+		if o.GetKind() == "Deployment" {
+			byName[o.GetName()] = o
+		}
+	}
+	podSpec := func(name string) (main, init map[string]any) {
+		t.Helper()
+		o := byName[name]
+		if o == nil {
+			t.Fatalf("missing Deployment %s", name)
+		}
+		cs, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "containers")
+		is, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "initContainers")
+		return cs[0].(map[string]any), is[0].(map[string]any)
+	}
+
+	main, init := podSpec("inherit")
+	if cmd, _, _ := unstructured.NestedStringSlice(main, "command"); !slices.Equal(cmd, []string{"/bin/api"}) {
+		t.Errorf("inherit main.command = %v, want [/bin/api]", cmd)
+	}
+	if args, _, _ := unstructured.NestedStringSlice(main, "args"); !slices.Equal(args, []string{"", "--serve"}) {
+		t.Errorf("inherit main.args = %v, want [\"\" --serve]", args)
+	}
+	if sc, _, _ := unstructured.NestedMap(main, "securityContext"); sc["runAsUser"] != float64(1000) || sc["runAsGroup"] != float64(1001) {
+		t.Errorf("inherit main.securityContext = %#v, want 1000:1001", sc)
+	}
+	if hc, _, _ := unstructured.NestedStringSlice(main, "readinessProbe", "exec", "command"); !slices.Equal(hc, []string{"/bin/check", "--ok"}) {
+		t.Errorf("inherit healthcheck exec command = %v, want [/bin/check --ok]", hc)
+	}
+	if _, hasCmd := init["command"]; hasCmd {
+		t.Errorf("inherit initContainer must not inherit container entrypoint, got command=%v", init["command"])
+	}
+	if args, _, _ := unstructured.NestedStringSlice(init, "args"); !slices.Equal(args, []string{"--migrate"}) {
+		t.Errorf("inherit init.args = %v, want [--migrate]", args)
+	}
+	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != float64(1000) || sc["runAsGroup"] != float64(1001) {
+		t.Errorf("inherit init.securityContext = %#v, want inherited 1000:1001", sc)
+	}
+
+	main, init = podSpec("override-root")
+	if _, hasArgs := main["args"]; hasArgs {
+		t.Errorf("override-root main.args = %v, want absent", main["args"])
+	}
+	if cmd, _, _ := unstructured.NestedStringSlice(init, "command"); !slices.Equal(cmd, []string{"bin/migrate"}) {
+		t.Errorf("override-root init.command = %v, want [bin/migrate]", cmd)
+	}
+	if args, _, _ := unstructured.NestedStringSlice(init, "args"); !slices.Equal(args, []string{"--timeout", "30s"}) {
+		t.Errorf("override-root init.args = %v, want [--timeout 30s]", args)
+	}
+	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != float64(0) || sc["runAsGroup"] != nil {
+		t.Errorf("override-root init.securityContext = %#v, want runAsUser=0 without runAsGroup", sc)
+	}
+
+	main, init = podSpec("prestart-only-user")
+	if _, hasSC := main["securityContext"]; hasSC {
+		t.Errorf("prestart-only-user main.securityContext = %#v, want absent", main["securityContext"])
+	}
+	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != float64(33) || sc["runAsGroup"] != nil {
+		t.Errorf("prestart-only-user init.securityContext = %#v, want runAsUser=33", sc)
 	}
 }

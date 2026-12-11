@@ -72,7 +72,9 @@ const (
 type Container struct {
 	Name        string
 	Image       string
+	Entrypoint  []string
 	Command     []string
+	User        *User
 	Port        int
 	Hosts       []string
 	DefaultHost bool
@@ -102,8 +104,9 @@ type Volume struct {
 }
 
 type Command struct {
-	Command []string
-	User    *User
+	Entrypoint []string
+	Command    []string
+	User       *User
 }
 
 type User struct {

@@ -294,11 +294,7 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 		} else {
 			parts = append(parts, "image "+tui.Clean(c.Image))
 		}
-		replicas := c.Replicas
-		if replicas == 0 {
-			replicas = 1
-		}
-		parts = append(parts, plural(replicas, "replica"))
+		parts = append(parts, plural(c.Replicas, "replica"))
 		if c.Port != 0 {
 			parts = append(parts, fmt.Sprintf("port %d", c.Port))
 		}

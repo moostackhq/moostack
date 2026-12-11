@@ -491,8 +491,8 @@ func TestReadRefuses(t *testing.T) {
 		"rolling: not a bool":              {web + ", volumes: {data: /data}, rolling: sometimes}}\n", "cannot unmarshal !!str `sometimes` into bool"},
 		"rolling: not a bool without vols": {web + ", rolling: sometimes}}\n", "cannot unmarshal !!str `sometimes` into bool"},
 		"pre_start: a list":               {web + ", pre_start: [a]}}\n", "cannot unmarshal !!seq into deployfile.command"},
-		"pre_start: no command":           {web + ", pre_start: {user: '33'}}}\n", "containers: web: pre_start: command: give the program to run, and its arguments"},
-		"pre_start: empty":                {web + ", pre_start: {command: []}}}\n", "containers: web: pre_start: command: give the program to run, and its arguments"},
+		"pre_start: no command":           {web + ", pre_start: {user: '33'}}}\n", "containers: web: pre_start: give entrypoint or command"},
+		"pre_start: empty":                {web + ", pre_start: {command: []}}}\n", "containers: web: pre_start: command: give at least one argument"},
 		"pre_start: a name":               {web + ", pre_start: {command: [a], user: www-data}}}\n", `containers: web: pre_start: user: "www-data" isn't a user's ID`},
 		"pre_start: two colons":           {web + ", pre_start: {command: [a], user: '33:33:33'}}}\n", "containers: web: pre_start: user:"},
 		"pre_start: negative":             {web + ", pre_start: {command: [a], user: -1}}}\n", "containers: web: pre_start: user:"},
@@ -509,12 +509,16 @@ func TestReadRefuses(t *testing.T) {
 		"cron: a macro":                   {web + ", cron: {nightly: {schedule: '@daily', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
 		"cron: a newline in schedule":     {web + ", cron: {nightly: {schedule: \"0\\n3 * * *\", command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
 		"cron: a field's sign":            {web + ", cron: {nightly: {schedule: '0 3 * * $', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: no command":                {web + ", cron: {nightly: {schedule: '0 3 * * *'}}}}\n", "containers: web: cron: nightly: command: give the program to run, and its arguments"},
+		"cron: no command":                {web + ", cron: {nightly: {schedule: '0 3 * * *'}}}}\n", "containers: web: cron: nightly: give entrypoint or command"},
 		"cron: a user's name":             {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], user: root}}}}\n", "containers: web: cron: nightly: user:"},
 		"cron: uid over int32":            {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], user: '4294967296'}}}}\n", "containers: web: cron: nightly: user:"},
 		"cron: uid overflow":              {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], user: '99999999999999999999'}}}}\n", "containers: web: cron: nightly: user:"},
 		"cron: a field":                   {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], timezone: UTC}}}}\n", "timezone"},
-		"check: a bare path":              {web + ", healthcheck: /up}}\n", "cannot unmarshal !!str `/up` into struct"},
+		"check: empty shorthand":          {web + ", healthcheck: ''}}\n", "healthcheck"},
+		"check: int shorthand":            {web + ", healthcheck: 123}}\n", "cannot unmarshal !!int"},
+		"check: path int scalar":          {web + ", healthcheck: {path: 123}}}\n", "cannot unmarshal !!int"},
+		"check: path bool scalar":         {web + ", healthcheck: {path: true}}}\n", "cannot unmarshal !!bool"},
+		"check: empty path":               {web + ", healthcheck: {path: ''}}}\n", `containers: web: healthcheck: path: "" doesn't start with a slash`},
 		"check: neither":                  {web + ", healthcheck: {}}}\n", "containers: web: healthcheck: give one of path and command"},
 		"check: both":                     {web + ", healthcheck: {path: /up, command: [a]}}}\n", "containers: web: healthcheck: give one of path and command"},
 		"check: no slash":                 {web + ", healthcheck: {path: up}}}\n", `containers: web: healthcheck: path: "up" doesn't start with a slash`},
@@ -537,7 +541,18 @@ func TestReadRefuses(t *testing.T) {
 		"the old objects key":             {"name: web\nobjects: {web: {image: nginx}}\n", "objects"},
 		"no containers":                   {"name: shop\ncontainers: {}\n", "containers: give at least one"},
 		"a top-level build":               {web + "}}\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
-		"an empty container":              {"name: shop\ncontainers: {web: }\n", "containers: web: give one of build and image"},
+		"a null container alone":          {"name: shop\ncontainers: {web: }\n", "containers: give at least one"},
+		"an empty container map":          {"name: shop\ncontainers: {web: {}}\n", "containers: web: give one of build and image"},
+		"containers null":                 {"name: shop\ncontainers: null\n", "containers: give at least one"},
+		"empty image":                     {"name: shop\ncontainers: {web: {image: ''}}\n", "image"},
+		"int image":                       {"name: shop\ncontainers: {web: {image: 123}}\n", "cannot unmarshal !!int"},
+		"empty build shorthand":           {"name: shop\ncontainers: {web: {build: ''}}\n", "build"},
+		"int build shorthand":             {"name: shop\ncontainers: {web: {build: 123}}\n", "cannot unmarshal !!int"},
+		"bool build shorthand":            {"name: shop\ncontainers: {web: {build: true}}\n", "cannot unmarshal !!bool"},
+		"list build shorthand":            {"name: shop\ncontainers: {web: {build: [.]}}\n", "cannot unmarshal !!seq"},
+		"empty dockerfile in build map":   {"name: shop\ncontainers: {web: {build: {dockerfile: ''}}}\n", "dockerfile"},
+		"empty railpack in build map":     {"name: shop\ncontainers: {web: {build: {railpack: ''}}}\n", "railpack"},
+		"unknown field in build map":      {"name: shop\ncontainers: {web: {build: {dockerfile: ., target: prod}}}\n", "target"},
 		"no build nor image":              {"name: shop\ncontainers: {web: {port: 80}}\n", "containers: web: give one of build and image"},
 		"a build and an image":            {web + ", image: nginx}}\n", "containers: web: give one of build and image"},
 		"a container's builds":            {"name: shop\ncontainers: {web: {build: {dockerfile: ., railpack: .}}}\n", "containers: web: build: give one of dockerfile and railpack"},
@@ -548,7 +563,30 @@ func TestReadRefuses(t *testing.T) {
 		"a container's name":              {"name: shop\ncontainers: {Web: {image: nginx}}\n", "containers:"},
 		"a name with a digit":             {"name: shop\ncontainers: {1web: {image: nginx}}\n", "must start with a letter"},
 		"an empty command":                {web + ", command: []}}\n", "containers: web: command:"},
-		"an empty program":                {web + ", command: ['', -v]}}\n", "containers: web: command:"},
+		"an empty entrypoint":             {web + ", entrypoint: []}}\n", "containers: web: entrypoint:"},
+		"an empty entrypoint program":     {web + ", entrypoint: ['', -v]}}\n", "containers: web: entrypoint:"},
+		"command as string":               {web + ", command: echo hi}}\n", "cannot unmarshal !!str"},
+		"entrypoint as string":            {web + ", entrypoint: /bin/sh}}\n", "cannot unmarshal !!str"},
+		"command with null element":       {web + ", command: [a, null]}}\n", "cannot unmarshal !!null"},
+		"entrypoint with map element":     {web + ", entrypoint: [{a: b}]}}\n", "cannot unmarshal !!map"},
+		"command with nested list":        {web + ", command: [[a]]}}\n", "cannot unmarshal !!seq"},
+		"pre_start empty entrypoint arg0": {web + ", pre_start: {entrypoint: ['']}}}\n", "containers: web: pre_start: entrypoint:"},
+		"pre_start command as string":     {web + ", pre_start: {command: migrate}}}\n", "cannot unmarshal !!str"},
+		"healthcheck command as string":   {web + ", healthcheck: {command: ok}}}\n", "cannot unmarshal !!str"},
+		"healthcheck command null elem":   {web + ", healthcheck: {command: [ok, null]}}}\n", "cannot unmarshal !!null"},
+		"healthcheck command empty arg0":  {web + ", healthcheck: {command: ['']}}}\n", "containers: web: healthcheck: command:"},
+		"user empty string":               {web + ", user: ''}}\n", "containers: web: user:"},
+		"user bool":                       {web + ", user: true}}\n", "cannot unmarshal !!bool"},
+		"user float":                      {web + ", user: 1.5}}\n", "cannot unmarshal !!float"},
+		"user map":                        {web + ", user: {uid: 1000}}}\n", "cannot unmarshal !!map"},
+		"user list":                       {web + ", user: [1000]}}\n", "cannot unmarshal !!seq"},
+		"user leading zero int":           {web + ", user: 033}}\n", "containers: web: user:"},
+		"user negative int":               {web + ", user: -1}}\n", "containers: web: user:"},
+		"user name":                       {web + ", user: root}}\n", "containers: web: user:"},
+		"pre_start user bool":             {web + ", pre_start: {command: [a], user: true}}}\n", "cannot unmarshal !!bool"},
+		"pre_start user float":            {web + ", pre_start: {command: [a], user: 1.5}}}\n", "cannot unmarshal !!float"},
+		"pre_start user empty":            {web + ", pre_start: {command: [a], user: ''}}}\n", "containers: web: pre_start: user:"},
+		"zero replicas":                   {web + ", replicas: 0}}\n", "containers: web: replicas: must be at least 1"},
 		"port zero":                       {"name: shop\ncontainers: {web: {image: nginx, port: 0}}\n", "containers: web: port:"},
 		"a port too large":                {"name: shop\ncontainers: {web: {image: nginx, port: 65536}}\n", "containers: web: port:"},
 		"legacy host key":                 {web + ", host: a.example.com}}\n", "field host not found"},
@@ -565,7 +603,7 @@ func TestReadRefuses(t *testing.T) {
 		"a host without a port":           {"name: shop\ncontainers: {web: {image: nginx, hosts: [a.example.com]}}\n", "containers: web: hosts: give the port"},
 		"one host twice in container":     {web + ", hosts: [a.example.com, a.example.com]}}\n", "containers: web: hosts: a.example.com is listed twice"},
 		"one host twice across app":       {"name: shop\ncontainers: {api: {image: a, port: 80, hosts: [a.example.com, b.example.com]}, web: {image: b, port: 80, hosts: [b.example.com]}}\n", "containers: web: hosts: b.example.com is api's already"},
-		"negative replicas":               {web + ", replicas: -1}}\n", "containers: web: replicas:"},
+		"negative replicas":               {web + ", replicas: -1}}\n", "containers: web: replicas: must be at least 1"},
 		"secret name":                     {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [db-url]\n", "secrets:"},
 		"secret twice":                    {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [A, A]\n", "secrets:"},
 		"unknown field":                   {"name: web\ncontainers: {web: {image: nginx}}\nport: 80\n", "port"},
@@ -836,7 +874,12 @@ func TestReadTakes(t *testing.T) {
 		"null hosts without a port":                                 "name: shop\ncontainers: {jobs: {image: nginx, hosts: }}\n",
 		"two hosts":                                                 "name: shop\ncontainers: {api: {image: a, port: 80, hosts: [a.example.com]}, web: {image: b, port: 80, hosts: [b.example.com, www.b.example.com]}}\n",
 		"healthcheck host with path":                                "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: health.example.com}}}\n",
-		"replicas of zero as one":                                   "name: shop\ncontainers: {web: {image: nginx, replicas: 0}}\n",
+		"healthcheck shorthand path":                                "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: /up}}\n",
+		"build shorthand dir":                                       "name: shop\ncontainers: {web: {build: .}}\n",
+		"command with empty-string arg":                             "name: shop\ncontainers: {web: {image: nginx, command: ['', --flag]}}\n",
+		"pre_start command with empty-string arg":                   "name: shop\ncontainers: {web: {image: nginx, pre_start: {command: ['']}}}\n",
+		"container user int zero":                                   "name: shop\ncontainers: {web: {image: nginx, user: 0}}\n",
+		"container user uid gid":                                    "name: shop\ncontainers: {web: {image: nginx, user: '1000:1000'}}\n",
 		"a listed secret that no container names":                   "name: shop\ncontainers: {web: {image: nginx}}\nsecrets: [A]\n",
 		"a command as the check, without a port":                    "name: shop\ncontainers: {web: {image: nginx, healthcheck: {command: [a]}}}\n",
 		"rolling: false with volumes":                               "name: shop\ncontainers: {web: {image: nginx, volumes: {a: /a}, rolling: false}}\n",
@@ -1437,7 +1480,8 @@ func TestReadRefusesAnEnvironmentsFile(t *testing.T) {
 		"a merged app that isn't one":       {"containers: {worker: {hosts: [w.example]}}\n", "deploy.yaml with deploy.prod.yaml: containers: worker: hosts: give the port the container serves HTTP on too"},
 		"a host two containers end up with": {"containers: {web: {hosts: [a.example]}, api: {image: nginx, port: 80, hosts: [a.example]}}\n", "containers: web: hosts: a.example is api's already"},
 		"legacy host in environment file":   {"containers: {web: {host: a.example}}\n", "deploy.prod.yaml: "},
-		"a container made empty":            {"containers: {web: }\n", "deploy.yaml with deploy.prod.yaml: containers: web: give one of build and image"},
+		"a container's build cleared":       {"containers: {web: {build: null}}\n", "deploy.yaml with deploy.prod.yaml: containers: web: give one of build and image"},
+		"all containers dropped with null":  {"containers: {web: null, worker: null}\n", "containers: give at least one"},
 		"no containers left":                {"containers:\n", "containers: give at least one"},
 		"an image beside the build":         {"containers: {web: {image: nginx}}\n", "containers: web: give one of build and image"},
 	} {
@@ -2091,7 +2135,9 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 		"no containers":         {&model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "containers: give at least one"},
 		"containers":            {&model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
 		"image":                 {&model.ValidationError{Field: model.FieldImage, Container: "web", Message: "bad"}, "containers: web: image: bad"},
+		"entrypoint":            {&model.ValidationError{Field: model.FieldEntrypoint, Container: "web", Message: "bad"}, "containers: web: entrypoint: bad"},
 		"command":               {&model.ValidationError{Field: model.FieldCommand, Container: "web", Message: "bad"}, "containers: web: command: bad"},
+		"user":                  {&model.ValidationError{Field: model.FieldUser, Container: "web", Message: "bad"}, "containers: web: user: bad"},
 		"port":                  {&model.ValidationError{Field: model.FieldPort, Container: "web", Message: "bad"}, "containers: web: port: bad"},
 		"hosts":                 {&model.ValidationError{Field: model.FieldHosts, Container: "web", Message: "bad"}, "containers: web: hosts: bad"},
 		"default_host":          {&model.ValidationError{Field: model.FieldDefaultHost, Container: "web", Message: "bad"}, "containers: web: default_host: bad"},
@@ -2101,12 +2147,15 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 		"volumes no item":       {&model.ValidationError{Field: model.FieldVolumes, Container: "web", Message: "bad"}, "containers: web: volumes: bad"},
 		"volumes item":          {&model.ValidationError{Field: model.FieldVolumes, Container: "web", Item: "data", Message: "bad"}, "containers: web: volumes: data: bad"},
 		"strategy":              {&model.ValidationError{Field: model.FieldStrategy, Container: "web", Message: "bad"}, "containers: web: rolling: bad"},
+		"pre_start":             {&model.ValidationError{Field: model.FieldPreStart, Container: "web", Message: "bad"}, "containers: web: pre_start: bad"},
+		"pre_start entrypoint":  {&model.ValidationError{Field: model.FieldPreStartEntrypoint, Container: "web", Message: "bad"}, "containers: web: pre_start: entrypoint: bad"},
 		"pre_start command":     {&model.ValidationError{Field: model.FieldPreStartCommand, Container: "web", Message: "bad"}, "containers: web: pre_start: command: bad"},
 		"pre_start user":        {&model.ValidationError{Field: model.FieldPreStartUser, Container: "web", Message: "bad"}, "containers: web: pre_start: user: bad"},
 		"cron no item":          {&model.ValidationError{Field: model.FieldCron, Container: "web", Message: "bad"}, "containers: web: cron: bad"},
 		"cron item":             {&model.ValidationError{Field: model.FieldCron, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: bad"},
 		"cron schedule":         {&model.ValidationError{Field: model.FieldCronSchedule, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: schedule: bad"},
 		"cron schedule no item": {&model.ValidationError{Field: model.FieldCronSchedule, Container: "web", Message: "bad"}, "containers: web: cron: schedule: bad"},
+		"cron entrypoint":       {&model.ValidationError{Field: model.FieldCronEntrypoint, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: entrypoint: bad"},
 		"cron command":          {&model.ValidationError{Field: model.FieldCronCommand, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: command: bad"},
 		"cron user":             {&model.ValidationError{Field: model.FieldCronUser, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: user: bad"},
 		"healthcheck":           {&model.ValidationError{Field: model.FieldHealthcheck, Container: "web", Message: "bad"}, "containers: web: healthcheck: bad"},
@@ -2247,3 +2296,255 @@ type cyclicMultiErr struct{ errs []error }
 
 func (e *cyclicMultiErr) Error() string   { return "cycle-multi" }
 func (e *cyclicMultiErr) Unwrap() []error { return e.errs }
+
+func TestReadComposeCommandsAndUser(t *testing.T) {
+	base := `project: acme
+environment: staging
+name: shop
+containers:
+  api:
+    image: example.test/api:1
+    entrypoint: [/bin/api, 8080, true, 1.5, 0x10]
+    command: ["", --timeout, 30, false]
+    user: "1000:1000"
+    pre_start:
+      entrypoint: [bin/migrate]
+      command: ["--timeout", 30s, ""]
+      user: 0
+  worker:
+    image: example.test/worker:1
+    user: 1000
+    pre_start:
+      entrypoint: [bin/warm]
+`
+	dir := appFiles(t, map[string]string{
+		deployfile.FileName: base,
+		"deploy.prod.yaml": `environment: prod
+containers:
+  api:
+    entrypoint: null
+    command: null
+    user: null
+    pre_start:
+      command: null
+      user: null
+  worker:
+    user: "0"
+    pre_start: null
+`,
+	})
+	staging, err := deployfile.Read(dir, "")
+	if err != nil {
+		t.Fatalf("Read(staging): %v", err)
+	}
+	api, worker := staging.App.Containers[0], staging.App.Containers[1]
+	if !slices.Equal(api.Entrypoint, []string{"/bin/api", "8080", "true", "1.5", "0x10"}) {
+		t.Errorf("api.Entrypoint = %q", api.Entrypoint)
+	}
+	if !slices.Equal(api.Command, []string{"", "--timeout", "30", "false"}) {
+		t.Errorf("api.Command = %q", api.Command)
+	}
+	if api.User == nil || api.User.ID != 1000 || api.User.Group == nil || *api.User.Group != 1000 {
+		t.Errorf("api.User = %+v, want 1000:1000", api.User)
+	}
+	if api.PreStart == nil || !slices.Equal(api.PreStart.Entrypoint, []string{"bin/migrate"}) || !slices.Equal(api.PreStart.Command, []string{"--timeout", "30s", ""}) {
+		t.Errorf("api.PreStart = %+v", api.PreStart)
+	}
+	if api.PreStart.User == nil || api.PreStart.User.ID != 0 || api.PreStart.User.Group != nil {
+		t.Errorf("api.PreStart.User = %+v, want 0", api.PreStart.User)
+	}
+	if worker.User == nil || worker.User.ID != 1000 || worker.User.Group != nil {
+		t.Errorf("worker.User = %+v, want 1000", worker.User)
+	}
+	if worker.PreStart == nil || !slices.Equal(worker.PreStart.Entrypoint, []string{"bin/warm"}) || worker.PreStart.Command != nil || worker.PreStart.User != nil {
+		t.Errorf("worker.PreStart = %+v", worker.PreStart)
+	}
+
+	prod, err := deployfile.Read(dir, "prod")
+	if err != nil {
+		t.Fatalf("Read(prod): %v", err)
+	}
+	api, worker = prod.App.Containers[0], prod.App.Containers[1]
+	if api.Entrypoint != nil || api.Command != nil || api.User != nil {
+		t.Errorf("prod api not cleared: ep=%v cmd=%v user=%+v", api.Entrypoint, api.Command, api.User)
+	}
+	if api.PreStart == nil || !slices.Equal(api.PreStart.Entrypoint, []string{"bin/migrate"}) || api.PreStart.Command != nil || api.PreStart.User != nil {
+		t.Errorf("prod api.PreStart = %+v, want entrypoint only with nil user", api.PreStart)
+	}
+	if worker.User == nil || worker.User.ID != 0 || worker.User.Group != nil {
+		t.Errorf("prod worker.User = %+v, want 0", worker.User)
+	}
+	if worker.PreStart != nil {
+		t.Errorf("prod worker.PreStart = %+v, want nil", worker.PreStart)
+	}
+}
+
+func TestReadShorthandsAndADR0024Merge(t *testing.T) {
+	t.Run("build shorthand and scalar-vs-map merge", func(t *testing.T) {
+		dir := appFiles(t, map[string]string{
+			"api/Dockerfile":    "FROM scratch\n",
+			"rp/notes.txt":      "no Dockerfile here\n",
+			deployfile.FileName: "project: acme\nenvironment: staging\nname: shop\ncontainers:\n  web:\n    build: .\n  api:\n    build: {railpack: ./rp}\n",
+			"deploy.prod.yaml":  "environment: prod\ncontainers:\n  web:\n    build: {railpack: ./rp}\n  api:\n    build: ./api\n",
+			"deploy.img.yaml":   "environment: img\ncontainers:\n  web:\n    build: null\n    image: nginx:1\n  api:\n    build: {railpack: null, dockerfile: ./api}\n",
+		})
+		base, err := deployfile.Read(dir, "")
+		if err != nil {
+			t.Fatalf("Read(base): %v", err)
+		}
+		if got := base.Builds["web"]; got.Dockerfile != dir || got.Railpack != "" {
+			t.Errorf("base web build = %+v, want dockerfile=%s", got, dir)
+		}
+		if got := base.Builds["api"]; got.Railpack != filepath.Join(dir, "rp") || got.Dockerfile != "" {
+			t.Errorf("base api build = %+v, want railpack=%s", got, filepath.Join(dir, "rp"))
+		}
+
+		prod, err := deployfile.Read(dir, "prod")
+		if err != nil {
+			t.Fatalf("Read(prod): %v", err)
+		}
+		if got := prod.Builds["web"]; got.Railpack != filepath.Join(dir, "rp") || got.Dockerfile != "" {
+			t.Errorf("prod web build = %+v, want railpack=%s", got, filepath.Join(dir, "rp"))
+		}
+		if got := prod.Builds["api"]; got.Dockerfile != filepath.Join(dir, "api") || got.Railpack != "" {
+			t.Errorf("prod api build = %+v, want dockerfile=%s", got, filepath.Join(dir, "api"))
+		}
+
+		img, err := deployfile.Read(dir, "img")
+		if err != nil {
+			t.Fatalf("Read(img): %v", err)
+		}
+		if _, hasBuild := img.Builds["web"]; hasBuild || img.App.Containers[1].Image != "nginx:1" {
+			t.Errorf("img web: hasBuild=%t container=%+v", hasBuild, img.App.Containers[1])
+		}
+		if got := img.Builds["api"]; got.Dockerfile != filepath.Join(dir, "api") || got.Railpack != "" {
+			t.Errorf("img api build = %+v, want dockerfile=%s", got, filepath.Join(dir, "api"))
+		}
+	})
+
+	t.Run("build shorthand does not auto-detect railpack when Dockerfile is missing", func(t *testing.T) {
+		dir := appFiles(t, map[string]string{
+			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {build: ./deploy}}\n",
+		})
+		_, err := deployfile.Read(dir, "")
+		if err == nil || !strings.Contains(err.Error(), "has no Dockerfile") {
+			t.Fatalf("Read = %v, want missing Dockerfile error", err)
+		}
+	})
+
+	t.Run("healthcheck shorthand and scalar-vs-map merge", func(t *testing.T) {
+		dir := appFiles(t, map[string]string{
+			deployfile.FileName: "project: acme\nenvironment: staging\nname: shop\ncontainers:\n  web:\n    image: nginx\n    port: 8080\n    healthcheck: /healthz\n  api:\n    image: nginx\n    port: 3000\n    healthcheck: {path: /api/ready, host: api.example.com}\n",
+			"deploy.bad.yaml":   "containers: {web: {healthcheck: {host: prod.example.com}}}\n",
+			"deploy.good.yaml":  "containers:\n  web: {healthcheck: null}\n  api: {healthcheck: /ready}\n",
+		})
+		base, err := deployfile.Read(dir, "")
+		if err != nil {
+			t.Fatalf("Read(base): %v", err)
+		}
+		if hc := base.App.Containers[1].Healthcheck; hc == nil || hc.Path != "/healthz" || hc.Host != "" || hc.Command != nil {
+			t.Errorf("base web healthcheck = %+v, want path=/healthz", hc)
+		}
+		if _, err := deployfile.Read(dir, "bad"); err == nil || !strings.Contains(err.Error(), "containers: web: healthcheck: give one of path and command") {
+			t.Errorf("Read(bad) = %v, want scalar replaced whole and failing validation", err)
+		}
+		good, err := deployfile.Read(dir, "good")
+		if err != nil {
+			t.Fatalf("Read(good): %v", err)
+		}
+		if good.App.Containers[1].Healthcheck != nil {
+			t.Errorf("good web healthcheck = %+v, want nil", good.App.Containers[1].Healthcheck)
+		}
+		if hc := good.App.Containers[0].Healthcheck; hc == nil || hc.Path != "/ready" || hc.Host != "" {
+			t.Errorf("good api healthcheck = %+v, want path=/ready with cleared host", hc)
+		}
+	})
+
+	t.Run("invalid shorthand or empty string in base fails per-file even when overridden", func(t *testing.T) {
+		for name, badBase := range map[string]string{
+			"empty build":       "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {build: ''}}\n",
+			"int build":         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {build: 123}}\n",
+			"empty image":       "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: ''}}\n",
+			"empty healthcheck": "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: ''}}\n",
+			"int healthcheck":   "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: 123}}\n",
+			"bool user":         "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, user: true}}\n",
+			"string command":    "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, command: echo}}\n",
+		} {
+			t.Run(name, func(t *testing.T) {
+				dir := appFiles(t, map[string]string{
+					deployfile.FileName: badBase,
+					"deploy.prod.yaml":  "containers: {web: {build: null, image: nginx, healthcheck: /up, user: 1000, command: [ok]}}\n",
+				})
+				_, err := deployfile.Read(dir, "prod")
+				if err == nil || !strings.HasPrefix(err.Error(), filepath.Join(dir, "deploy.yaml")+": ") || strings.Contains(err.Error(), "deploy.prod.yaml") {
+					t.Errorf("Read = %v, want failure on deploy.yaml alone", err)
+				}
+			})
+		}
+	})
+}
+
+func TestReadNullClearingAndDropContainer(t *testing.T) {
+	base := `project: acme
+environment: staging
+name: shop
+containers:
+  web:
+    image: nginx:1
+    port: 8080
+    replicas: 4
+    rolling: false
+    stop_delay: 15
+  debug:
+    image: hashicorp/http-echo:1.0
+    port: 5678
+`
+	dir := appFiles(t, map[string]string{
+		deployfile.FileName: base,
+		"deploy.prod.yaml": `environment: prod
+containers:
+  web:
+    image: null
+    build: .
+    port: null
+    replicas: null
+    rolling: null
+    stop_delay: null
+  debug: null
+`,
+		"deploy.dropall.yaml": "containers: {web: null, debug: null}\n",
+		"deploy.nullall.yaml": "containers: null\n",
+	})
+	prod, err := deployfile.Read(dir, "prod")
+	if err != nil {
+		t.Fatalf("Read(prod): %v", err)
+	}
+	if len(prod.App.Containers) != 1 || prod.App.Containers[0].Name != "web" {
+		t.Fatalf("prod containers = %+v, want only web", prod.App.Containers)
+	}
+	web := prod.App.Containers[0]
+	if web.Image != "" || prod.Builds["web"].Dockerfile != dir {
+		t.Errorf("web image/build = %q / %+v, want dockerfile=%s", web.Image, prod.Builds["web"], dir)
+	}
+	if web.Port != 0 || web.Replicas != 1 || web.Strategy != model.StrategyDefault || web.StopDelay != 0 {
+		t.Errorf("web cleared fields = port:%d replicas:%d strategy:%d stopDelay:%d, want 0/1/default/0", web.Port, web.Replicas, web.Strategy, web.StopDelay)
+	}
+
+	dirWithPort := appFiles(t, map[string]string{
+		deployfile.FileName: base,
+		"deploy.prod.yaml":  "containers: {web: {stop_delay: null}, debug: null}\n",
+	})
+	withPort, err := deployfile.Read(dirWithPort, "prod")
+	if err != nil {
+		t.Fatalf("Read(withPort): %v", err)
+	}
+	if withPort.App.Containers[0].StopDelay != 5 {
+		t.Errorf("stop_delay with port cleared to null = %d, want 5", withPort.App.Containers[0].StopDelay)
+	}
+
+	for _, env := range []string{"dropall", "nullall"} {
+		if _, err := deployfile.Read(dir, env); err == nil || !strings.Contains(err.Error(), "containers: give at least one") {
+			t.Errorf("Read(%s) = %v, want containers: give at least one", env, err)
+		}
+	}
+}

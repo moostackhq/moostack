@@ -337,6 +337,25 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 			a.Containers[0].Hosts = []string{"shop.example.com", "www.shop.example.com"}
 			a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "www.shop.example.com"}
 		},
+		"command with empty-string argument": func(a *model.App) {
+			a.Containers[0].Command = []string{"", "--flag", ""}
+		},
+		"entrypoint and command": func(a *model.App) {
+			a.Containers[0].Entrypoint = []string{"/bin/app"}
+			a.Containers[0].Command = []string{"--serve"}
+		},
+		"container user uid and gid": func(a *model.App) {
+			a.Containers[0].User = &model.User{ID: 0, Group: new(int64(1000))}
+		},
+		"pre-start entrypoint only": func(a *model.App) {
+			a.Containers[0].PreStart = &model.Command{Entrypoint: []string{"bin/migrate"}}
+		},
+		"pre-start command with empty-string arg": func(a *model.App) {
+			a.Containers[0].PreStart = &model.Command{Command: []string{""}}
+		},
+		"pre-start entrypoint and command": func(a *model.App) {
+			a.Containers[0].PreStart = &model.Command{Entrypoint: []string{"bin/migrate"}, Command: []string{"--timeout", "30s"}}
+		},
 	} {
 		t.Run("valid/"+name, func(t *testing.T) {
 			app := valid()
@@ -366,8 +385,13 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"image whitespace":          {func(a *model.App) { a.Containers[0].Image = "nginx latest" }, model.FieldImage, "web", ""},
 		"image carriage return":     {func(a *model.App) { a.Containers[0].Image = "nginx:1\r" }, model.FieldImage, "web", ""},
 		"image escape sequence":     {func(a *model.App) { a.Containers[0].Image = "nginx:1\x1b[31m" }, model.FieldImage, "web", ""},
+		"empty entrypoint slice":    {func(a *model.App) { a.Containers[0].Entrypoint = []string{} }, model.FieldEntrypoint, "web", ""},
+		"empty entrypoint arg0":     {func(a *model.App) { a.Containers[0].Entrypoint = []string{""} }, model.FieldEntrypoint, "web", ""},
 		"empty command slice":       {func(a *model.App) { a.Containers[0].Command = []string{} }, model.FieldCommand, "web", ""},
-		"empty command arg0":        {func(a *model.App) { a.Containers[0].Command = []string{""} }, model.FieldCommand, "web", ""},
+		"container negative uid":    {func(a *model.App) { a.Containers[0].User = &model.User{ID: -1} }, model.FieldUser, "web", ""},
+		"container uid over int32":  {func(a *model.App) { a.Containers[0].User = &model.User{ID: math.MaxInt32 + 1} }, model.FieldUser, "web", ""},
+		"container negative gid":    {func(a *model.App) { a.Containers[0].User = &model.User{ID: 1, Group: new(int64(-1))} }, model.FieldUser, "web", ""},
+		"container gid over int32":  {func(a *model.App) { a.Containers[0].User = &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))} }, model.FieldUser, "web", ""},
 		"negative port":             {func(a *model.App) { a.Containers[0].Port = -1 }, model.FieldPort, "web", ""},
 		"port too high":             {func(a *model.App) { a.Containers[0].Port = 65536 }, model.FieldPort, "web", ""},
 		"bad host":                     {func(a *model.App) { a.Containers[0].Hosts = []string{"a b"} }, model.FieldHosts, "web", ""},
@@ -377,6 +401,7 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"duplicate host in container":  {func(a *model.App) { a.Containers[0].Hosts = []string{"a.example.com", "a.example.com"} }, model.FieldHosts, "web", ""},
 		"duplicate host across app":    {func(a *model.App) { a.Containers[0].Hosts = []string{"a.example.com", "b.example.com"}; a.Containers = append(a.Containers, model.Container{Name: "api", Port: 80, Hosts: []string{"b.example.com"}}) }, model.FieldHosts, "api", ""},
 		"default host without port": {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].DefaultHost = true }, model.FieldDefaultHost, "web", ""},
+		"zero replicas":             {func(a *model.App) { a.Containers[0].Replicas = 0 }, model.FieldReplicas, "web", ""},
 		"negative replicas":         {func(a *model.App) { a.Containers[0].Replicas = -1 }, model.FieldReplicas, "web", ""},
 		"bad env name":              {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1"}} }, model.FieldEnv, "web", ""},
 		"missing secret ref":        {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A": {Secret: "B"}} }, model.FieldEnv, "web", "A"},
@@ -391,7 +416,10 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"volume two replicas recreate": {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2; a.Containers[0].Strategy = model.StrategyRecreate }, model.FieldReplicas, "web", ""},
 		"invalid strategy negative":    {func(a *model.App) { a.Containers[0].Strategy = model.DeployStrategy(-1) }, model.FieldStrategy, "web", ""},
 		"invalid strategy unknown":     {func(a *model.App) { a.Containers[0].Strategy = model.DeployStrategy(3) }, model.FieldStrategy, "web", ""},
-		"pre-start empty cmd":       {func(a *model.App) { a.Containers[0].PreStart = &model.Command{} }, model.FieldPreStartCommand, "web", ""},
+		"pre-start neither":         {func(a *model.App) { a.Containers[0].PreStart = &model.Command{} }, model.FieldPreStart, "web", ""},
+		"pre-start empty ep":        {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Entrypoint: []string{}} }, model.FieldPreStartEntrypoint, "web", ""},
+		"pre-start empty ep arg0":   {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Entrypoint: []string{""}} }, model.FieldPreStartEntrypoint, "web", ""},
+		"pre-start empty cmd":       {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{}} }, model.FieldPreStartCommand, "web", ""},
 		"pre-start negative uid":    {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: -1}} }, model.FieldPreStartUser, "web", ""},
 		"pre-start uid over int32":  {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: math.MaxInt32 + 1}} }, model.FieldPreStartUser, "web", ""},
 		"pre-start negative gid":    {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(-1))}} }, model.FieldPreStartUser, "web", ""},
@@ -402,7 +430,9 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"cron schedule newline":     {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\n3 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
 		"cron schedule tab":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\t3 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
 		"cron schedule nbsp":        {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\u00a03 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
-		"empty cron cmd":            {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *"}} }, model.FieldCronCommand, "web", "a"},
+		"empty cron neither":        {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *"}} }, model.FieldCron, "web", "a"},
+		"empty cron ep":             {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Entrypoint: []string{""}}}} }, model.FieldCronEntrypoint, "web", "a"},
+		"empty cron cmd":            {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{}}}} }, model.FieldCronCommand, "web", "a"},
 		"cron negative uid":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: -1}}}} }, model.FieldCronUser, "web", "a"},
 		"cron negative gid":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: 1, Group: new(int64(-1))}}}} }, model.FieldCronUser, "web", "a"},
 		"cron uid over int32":       {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: math.MaxInt32 + 1}}}} }, model.FieldCronUser, "web", "a"},
@@ -429,6 +459,9 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 			if ve.Field != tc.field || ve.Container != tc.cont || ve.Item != tc.item {
 				t.Errorf("got %+v, want field=%v container=%q item=%q", ve, tc.field, tc.cont, tc.item)
 			}
+			if (name == "zero replicas" || name == "negative replicas") && ve.Message != "must be at least 1" {
+				t.Errorf("replicas error message = %q, want %q", ve.Message, "must be at least 1")
+			}
 			for _, yamlKey := range []string{"default_host", "pre_start", "stop_delay", "rolling"} {
 				if strings.Contains(err.Error(), yamlKey) {
 					t.Errorf("model error leaks YAML key %q: %q", yamlKey, err.Error())
@@ -454,7 +487,9 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		"containers":          {model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
 		"missing containers":  {model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "the app has no containers"},
 		"image":               {model.ValidationError{Field: model.FieldImage, Container: "web", Message: "bad"}, "container web: image: bad"},
+		"entrypoint":          {model.ValidationError{Field: model.FieldEntrypoint, Container: "web", Message: "bad"}, "container web: entrypoint: bad"},
 		"command":             {model.ValidationError{Field: model.FieldCommand, Container: "web", Message: "bad"}, "container web: command: bad"},
+		"user":                {model.ValidationError{Field: model.FieldUser, Container: "web", Message: "bad"}, "container web: user: bad"},
 		"port":                {model.ValidationError{Field: model.FieldPort, Container: "web", Message: "bad"}, "container web: port: bad"},
 		"hosts":               {model.ValidationError{Field: model.FieldHosts, Container: "web", Message: "bad"}, "container web: hosts: bad"},
 		"default host":        {model.ValidationError{Field: model.FieldDefaultHost, Container: "web", Message: "bad"}, "container web: default host: bad"},
@@ -462,10 +497,13 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		"env":                 {model.ValidationError{Field: model.FieldEnv, Container: "web", Item: "A", Message: "bad"}, "container web: env: A: bad"},
 		"volumes":             {model.ValidationError{Field: model.FieldVolumes, Container: "web", Item: "data", Message: "bad"}, "container web: volumes: data: bad"},
 		"strategy":            {model.ValidationError{Field: model.FieldStrategy, Container: "web", Message: "bad"}, "container web: strategy: bad"},
+		"pre-start":           {model.ValidationError{Field: model.FieldPreStart, Container: "web", Message: "bad"}, "container web: pre-start: bad"},
+		"pre-start entrypoint": {model.ValidationError{Field: model.FieldPreStartEntrypoint, Container: "web", Message: "bad"}, "container web: pre-start: entrypoint: bad"},
 		"pre-start command":   {model.ValidationError{Field: model.FieldPreStartCommand, Container: "web", Message: "bad"}, "container web: pre-start: command: bad"},
 		"pre-start user":      {model.ValidationError{Field: model.FieldPreStartUser, Container: "web", Message: "bad"}, "container web: pre-start: user: bad"},
 		"cron":                {model.ValidationError{Field: model.FieldCron, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron: nightly: bad"},
 		"cron schedule":       {model.ValidationError{Field: model.FieldCronSchedule, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron schedule: nightly: bad"},
+		"cron entrypoint":     {model.ValidationError{Field: model.FieldCronEntrypoint, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron entrypoint: nightly: bad"},
 		"cron command":        {model.ValidationError{Field: model.FieldCronCommand, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron command: nightly: bad"},
 		"cron user":           {model.ValidationError{Field: model.FieldCronUser, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron user: nightly: bad"},
 		"healthcheck":         {model.ValidationError{Field: model.FieldHealthcheck, Container: "web", Message: "bad"}, "container web: healthcheck: bad"},
@@ -569,7 +607,7 @@ func FuzzAppCheck(f *testing.F) {
 		if uid < 0 || uid > math.MaxInt32 || gid < 0 || gid > math.MaxInt32 {
 			t.Fatalf("App.Check accepted out-of-range user %d:%d", uid, gid)
 		}
-		if port < 0 || port > 65535 || replicas < 0 || (hasVol && replicas > 1) {
+		if port < 0 || port > 65535 || replicas < 1 || (hasVol && replicas > 1) {
 			t.Fatalf("App.Check accepted invalid port=%d replicas=%d hasVol=%t", port, replicas, hasVol)
 		}
 		if len(hosts) > 0 && port == 0 {

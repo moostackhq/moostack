@@ -1180,13 +1180,15 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				Name:        "shop",
 				Containers: []model.Container{
 					{
-						Name:    "web",
-						Image:   "nginx:1\x1b[31m\n  Action: fake",
-						Port:    80,
-						Volumes: []model.Volume{{Name: "data", Path: "/data\n  Warning: spoofed"}},
+						Name:     "web",
+						Image:    "nginx:1\x1b[31m\n  Action: fake",
+						Port:     80,
+						Replicas: 1,
+						Volumes:  []model.Volume{{Name: "data", Path: "/data\n  Warning: spoofed"}},
 					},
 					{
-						Name: "worker",
+						Name:     "worker",
+						Replicas: 1,
 					},
 				},
 			},

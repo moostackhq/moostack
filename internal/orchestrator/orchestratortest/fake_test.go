@@ -51,7 +51,7 @@ func TestWithoutHostsTheContractSkipsWhatItTestsOfNodesAndPasses(t *testing.T) {
 
 func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error {
 	host := orchestratortest.Host{}
-	web := []model.Container{{Name: "web", Image: "example.test/web:1"}}
+	web := []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}
 	return map[string]func(f *orchestratortest.Fake) error{
 		"Check": func(f *orchestratortest.Fake) error {
 			return f.Check(model.App{Project: "acme", Environment: "main", Name: "shop", Containers: web})
@@ -110,7 +110,7 @@ func cluster(t *testing.T) *orchestratortest.Fake {
 	t.Helper()
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
-	shop := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop.example.test", "www.shop.example.test"}}}}
+	shop := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop.example.test", "www.shop.example.test"}, Replicas: 1}}}
 	if err := errors.Join(
 		f.Deploy(ctx, shop, func(orchestrator.Progress) {}),
 		f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1"}, func(orchestrator.Progress) {}),
@@ -196,7 +196,7 @@ func TestADeployOfTheFakeWhoseContextEndsAtItsFirstStepFailsAndDeploysNothing(t 
 	f := cluster(t)
 	before := state(t, f)
 	var steps []orchestrator.Step
-	err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "new", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}, func(p orchestrator.Progress) {
+	err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "new", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}, func(p orchestrator.Progress) {
 		s := p.Step
 		steps = append(steps, s)
 		cancel(interrupted)
@@ -219,7 +219,7 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 			app := fmt.Sprintf("app-%d", w)
 			node := fmt.Sprintf("node-%d", w)
 			for i := range rounds {
-				deployed := model.App{Project: "acme", Environment: "main", Name: app, Domain: "c1.example.test", Containers: []model.Container{{Name: "web", Image: fmt.Sprintf("example.test/web:%d", i), Port: 80, Hosts: []string{app + ".example.test"}, DefaultHost: true}}}
+				deployed := model.App{Project: "acme", Environment: "main", Name: app, Domain: "c1.example.test", Containers: []model.Container{{Name: "web", Image: fmt.Sprintf("example.test/web:%d", i), Port: 80, Hosts: []string{app + ".example.test"}, DefaultHost: true, Replicas: 1}}}
 				err := errors.Join(
 					f.Deploy(ctx, deployed, func(orchestrator.Progress) {}),
 					f.CheckOnCluster(ctx, deployed),
@@ -252,7 +252,7 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
-			side := model.App{Project: "acme", Environment: "side", Name: fmt.Sprintf("app-%d", w), Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+			side := model.App{Project: "acme", Environment: "side", Name: fmt.Sprintf("app-%d", w), Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
 			for range rounds {
 				if err := f.Deploy(ctx, side, func(orchestrator.Progress) {}); err != nil {
 					t.Error(err)
@@ -293,7 +293,7 @@ func TestAStepAndASlowWriterDontHoldTheFake(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
 	var during []int
-	err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web"}}}, func(p orchestrator.Progress) {
+	err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 1}}}, func(p orchestrator.Progress) {
 		apps, err := f.Apps(ctx)
 		if err != nil {
 			t.Error(err)
@@ -319,7 +319,7 @@ func TestAStepAndASlowWriterDontHoldTheFake(t *testing.T) {
 	}
 
 	removed := &orchestratortest.Fake{}
-	if err := removed.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web"}}}, func(orchestrator.Progress) {}); err != nil {
+	if err := removed.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 1}}}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	during = nil
@@ -445,7 +445,7 @@ func TestTheFakeWritesALineForEachRunningContainerOfTheApp(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
 	for _, app := range []string{"shop", "blog"} {
-		if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: app, Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}, func(orchestrator.Progress) {}); err != nil {
+		if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: app, Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker", Replicas: 1}}}, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -456,7 +456,7 @@ func TestTheFakeWritesALineForEachRunningContainerOfTheApp(t *testing.T) {
 	if want := "web-1 web: running\nweb-2 web: running\nworker-1 worker: running\n"; w.String() != want {
 		t.Errorf("Logs wrote %q, want %q", w.String(), want)
 	}
-	if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "idle", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}, func(orchestrator.Progress) {}); err != nil {
+	if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "idle", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	f.NoReplicas = map[model.AppRef]bool{ref("idle"): true}
@@ -505,13 +505,25 @@ func TestTheFakeOrdersContainersOfOneReplicaByName(t *testing.T) {
 	}
 }
 
-func TestTheFakesAppHasEachImageOnceAndOneReplicaOfAContainerThatDoesntSay(t *testing.T) {
+func TestTheFakesAppHasEachImageOnceAndRefusesZeroReplicas(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
+	zero := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{
+		{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop.example.test"}},
+	}}
+	for name, err := range map[string]error{
+		"Check":          f.Check(zero),
+		"CheckOnCluster": f.CheckOnCluster(ctx, zero),
+		"Deploy":         f.Deploy(ctx, zero, func(orchestrator.Progress) {}),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "must be at least 1") {
+			t.Errorf("%s(replicas=0) = %v, want must be at least 1", name, err)
+		}
+	}
 	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{
-		{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop.example.test", "www.shop.example.test"}},
+		{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop.example.test", "www.shop.example.test"}, Replicas: 1},
 		{Name: "admin", Image: "example.test/web:1", Port: 80, Hosts: []string{"admin.example.test"}, Replicas: 2},
-		{Name: "worker", Image: "example.test/worker:1"},
+		{Name: "worker", Image: "example.test/worker:1", Replicas: 1},
 	}}
 	if err := f.Deploy(ctx, app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
@@ -563,7 +575,7 @@ func TestTheFakeRefusesWhatItCantDo(t *testing.T) {
 			t.Errorf("ServeDefaultHostsUnder(%q), which is no host name: no error", domain)
 		}
 	}
-	if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Port: 80, Hosts: []string{"shop.example.test"}}, {Name: "worker"}}}, func(orchestrator.Progress) {}); err != nil {
+	if err := f.Deploy(ctx, model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Port: 80, Hosts: []string{"shop.example.test"}, Replicas: 1}, {Name: "worker", Replicas: 1}}}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
 	var told []orchestrator.Progress
@@ -599,7 +611,7 @@ func TestTheFakeRefusesWhatItCantDo(t *testing.T) {
 	if err := f.RemoveNode(ctx, "node-7", nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("removing a node the cluster doesn't have: %v", err)
 	}
-	nameless := model.App{Project: "acme", Environment: "main", Containers: []model.Container{{Name: "web"}}}
+	nameless := model.App{Project: "acme", Environment: "main", Containers: []model.Container{{Name: "web", Replicas: 1}}}
 	if err := f.Check(nameless); err == nil {
 		t.Error("Check accepted an app without a name")
 	}
@@ -642,7 +654,7 @@ func TestTheFakesPreflightTakesTheAddressAskedForAndANodeWithoutOneHasNone(t *te
 func TestTheFakeKeepsTheAppAsDeployed(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
-	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
 	if err := f.Deploy(ctx, app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -1101,8 +1113,8 @@ func TestTheFakeKeepsEveryDefaultHostThroughACallThatIsRefusedOrFails(t *testing
 			hosts = []string{"api.example.test", host}
 		}
 		return model.App{Project: "acme", Environment: "main", Name: name, Containers: []model.Container{
-			{Name: "web", Image: "example.test/web:1", Port: 80, DefaultHost: true},
-			{Name: "api", Image: "example.test/api:1", Port: 80, DefaultHost: true, Hosts: hosts},
+			{Name: "web", Image: "example.test/web:1", Port: 80, DefaultHost: true, Replicas: 1},
+			{Name: "api", Image: "example.test/api:1", Port: 80, DefaultHost: true, Hosts: hosts, Replicas: 1},
 		}}
 	}
 	for _, app := range []model.App{asks("blog", ""), asks("shop", "blog-web.c2.example.test")} {
@@ -1176,7 +1188,7 @@ func TestADeployOfTheFakeIsRefusedForALabelDeployedWhileItToldItsFirstStep(t *te
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
 	one := func(app, container string) model.App {
-		return model.App{Project: "acme", Environment: "main", Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 80, DefaultHost: true}}}
+		return model.App{Project: "acme", Environment: "main", Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 80, DefaultHost: true, Replicas: 1}}}
 	}
 	var between error
 	err := f.Deploy(ctx, one("shop-a", "b"), func(p orchestrator.Progress) {
@@ -1198,8 +1210,8 @@ func TestFakeCustomHostContentionAndDefaultHostCollisionWithoutDomain(t *testing
 	ctx := context.Background()
 	t.Run("custom host claimed during Applying step", func(t *testing.T) {
 		f := &orchestratortest.Fake{}
-		first := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"a.example.test", "shared.example.test"}}}}
-		second := model.App{Project: "acme", Environment: "prod", Name: "blog", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shared.example.test"}}}}
+		first := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"a.example.test", "shared.example.test"}, Replicas: 1}}}
+		second := model.App{Project: "acme", Environment: "prod", Name: "blog", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shared.example.test"}, Replicas: 1}}}
 		var between error
 		err := f.Deploy(ctx, first, func(p orchestrator.Progress) {
 			if p.Step == orchestrator.Applying {
@@ -1218,11 +1230,11 @@ func TestFakeCustomHostContentionAndDefaultHostCollisionWithoutDomain(t *testing
 
 	t.Run("custom host colliding with existing default host when deploying without domain", func(t *testing.T) {
 		f := &orchestratortest.Fake{}
-		asker := model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.test", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, DefaultHost: true}}}
+		asker := model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.test", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, DefaultHost: true, Replicas: 1}}}
 		if err := f.Deploy(ctx, asker, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}
-		taker := model.App{Project: "acme", Environment: "main", Name: "blog", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"free.example.test", "shop-web.c1.example.test"}}}}
+		taker := model.App{Project: "acme", Environment: "main", Name: "blog", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"free.example.test", "shop-web.c1.example.test"}, Replicas: 1}}}
 		want := "containers: web: hosts: shop-web.c1.example.test is a host of acme/main/shop already; give another host"
 		if err := f.CheckOnCluster(ctx, taker); err == nil || err.Error() != want {
 			t.Errorf("CheckOnCluster = %v, want %q", err, want)
@@ -1256,7 +1268,7 @@ func TestSequencesOfDomainsDeploysAndRemovalsOfTheFakeMatchAModel(t *testing.T) 
 				app := model.App{Project: "acme", Environment: "main", Name: name, Domain: cluster}
 				var labels, hosts []string
 				for _, container := range containers {
-					c := model.Container{Name: container, Image: "example.test/web:1", Port: 80}
+					c := model.Container{Name: container, Image: "example.test/web:1", Port: 80, Replicas: 1}
 					switch rng.IntN(3) {
 					case 0:
 						h := names[rng.IntN(len(names))] + "-" + containers[rng.IntN(len(containers))] + "." + domains[1+rng.IntN(2)]
@@ -1347,7 +1359,7 @@ func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing
 					continue
 				}
 				names = append(names, app.Name+"-"+name)
-				c := model.Container{Name: name, Image: "example.test/web:1", Port: 80}
+				c := model.Container{Name: name, Image: "example.test/web:1", Port: 80, Replicas: 1}
 				switch rng.IntN(4) {
 				case 0:
 				case 1:
@@ -1415,7 +1427,7 @@ func TestSequencesOfDeploysOfTheFakeThatAskForDefaultHostsMatchAModel(t *testing
 
 func TestTheFakeTellsEachContainerAsWaitedForAndThenAsDoneOrAsFailedIfItsContextEnded(t *testing.T) {
 	const ready = orchestrator.WaitingForReady
-	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}
+	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker", Replicas: 1}}}
 	waited := []orchestrator.Progress{
 		{Step: ready, Item: "web", State: "0 of 2 running: starting"},
 		{Step: ready, Item: "worker", State: "0 of 1 running: starting"},
@@ -1456,7 +1468,7 @@ func TestTheFakeTellsEachContainerAsWaitedForAndThenAsDoneOrAsFailedIfItsContext
 
 func TestTheFakeTellsEachContainerOfARemovalAsStoppingAndThenAsRemovedOrAsFailedIfItsContextEnded(t *testing.T) {
 	const removing = orchestrator.Removing
-	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}}
+	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker", Replicas: 1}}}
 	waited := []orchestrator.Progress{
 		{Step: removing},
 		{Step: removing, Item: "web", State: "2 replicas stopping"},
@@ -1542,8 +1554,8 @@ func TestTheFakeTellsEachContainerOfADrainAsStoppingAndThenAsMovedOrAsFailedIfIt
 	} {
 		f := &orchestratortest.Fake{}
 		for _, app := range []model.App{
-			{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker"}}},
-			{Project: "acme", Environment: "main", Name: "blog", Containers: []model.Container{{Name: "web"}}},
+			{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Replicas: 2}, {Name: "worker", Replicas: 1}}},
+			{Project: "acme", Environment: "main", Name: "blog", Containers: []model.Container{{Name: "web", Replicas: 1}}},
 		} {
 			if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
 				t.Fatal(err)
@@ -1579,7 +1591,7 @@ func TestTheFakeTellsContainersOfOneNameAfterTheirAppsAsOneItemOfADrainWithTheRe
 	f := &orchestratortest.Fake{}
 	for _, app := range []model.App{
 		{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web-api", Replicas: 2}}},
-		{Project: "acme", Environment: "other", Name: "shop-web", Containers: []model.Container{{Name: "api"}}},
+		{Project: "acme", Environment: "other", Name: "shop-web", Containers: []model.Container{{Name: "api", Replicas: 1}}},
 	} {
 		if err := f.Deploy(context.Background(), app, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
@@ -1690,7 +1702,7 @@ func TestADeployOfTheFakeIsRefusedOnlyForCollidingAppNames(t *testing.T) {
 		rng := rand.New(rand.NewPCG(seed, 18))
 		pick := func() string { return parts[rng.IntN(len(parts))] }
 		app := func() model.App {
-			return model.App{Project: pick(), Environment: pick(), Name: pick(), Containers: []model.Container{{Name: pick(), Image: "example.test/web:1"}}}
+			return model.App{Project: pick(), Environment: pick(), Name: pick(), Containers: []model.Container{{Name: pick(), Image: "example.test/web:1", Replicas: 1}}}
 		}
 		there, second := app(), app()
 		switch x, y, z, w := pick(), pick(), pick(), pick(); rng.IntN(4) {
@@ -1735,7 +1747,7 @@ func TestADeployOfTheFakeIsRefusedOnlyForCollidingAppNames(t *testing.T) {
 func TestADeployOfTheFakeIsRefusedForAnAppNameDeployedWhileItToldItsFirstStep(t *testing.T) {
 	ctx := context.Background()
 	in := func(project, environment, app, container string) model.App {
-		return model.App{Project: project, Environment: environment, Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1"}}}
+		return model.App{Project: project, Environment: environment, Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Replicas: 1}}}
 	}
 	first := in("shop-eu", "prod", "web", "web")
 	second := in("shop", "eu-prod", "web", "web")
@@ -1763,7 +1775,7 @@ func TestTheFakeKeepsAnAppsValuesAsDeployedWhateverTheCallerDoesAfter(t *testing
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
 	there := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{
-		Name: "web", Image: "example.test/web:1",
+		Name: "web", Image: "example.test/web:1", Replicas: 1,
 		Volumes: []model.Volume{{Name: "api-data", Path: "/data"}},
 		Cron:    []model.Cron{{Name: "api-nightly", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}},
 	}}}
@@ -1787,7 +1799,7 @@ func TestTheFakeDerivesSortedEnvironmentsFromLiveAppsAndDropsEmptyOnes(t *testin
 	}
 
 	f := cluster(t)
-	one := []model.Container{{Name: "web", Image: "example.test/web:1"}}
+	one := []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}
 	if err := f.Deploy(ctx, model.App{Project: "blog", Environment: "prod", Name: "site", Containers: one}, silent); err != nil {
 		t.Fatal(err)
 	}
@@ -1922,8 +1934,8 @@ func TestFakeRemovePreservesAppRecreatedDuringTellAndCollidingNamedEntry(t *test
 
 	t.Run("same AppRef recreated during tell stays deployed", func(t *testing.T) {
 		f := &orchestratortest.Fake{}
-		v1 := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
-		v2 := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:2"}}}
+		v1 := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
+		v2 := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1}}}
 		if err := f.Deploy(ctx, v1, silent); err != nil {
 			t.Fatal(err)
 		}
@@ -1952,9 +1964,9 @@ func TestFakeRemovePreservesAppRecreatedDuringTellAndCollidingNamedEntry(t *test
 
 	t.Run("colliding app deployed during tell keeps named entry", func(t *testing.T) {
 		f := &orchestratortest.Fake{}
-		app1 := model.App{Project: "acme-eu", Environment: "prod", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
-		app2 := model.App{Project: "acme", Environment: "eu-prod", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:2"}}}
-		app3 := model.App{Project: "acme", Environment: "eu", Name: "prod-web", Containers: []model.Container{{Name: "web", Image: "example.test/web:3"}}}
+		app1 := model.App{Project: "acme-eu", Environment: "prod", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
+		app2 := model.App{Project: "acme", Environment: "eu-prod", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1}}}
+		app3 := model.App{Project: "acme", Environment: "eu", Name: "prod-web", Containers: []model.Container{{Name: "web", Image: "example.test/web:3", Replicas: 1}}}
 		if err := f.Deploy(ctx, app1, silent); err != nil {
 			t.Fatal(err)
 		}
@@ -1980,12 +1992,12 @@ func TestFakeRemovePreservesAppRecreatedDuringTellAndCollidingNamedEntry(t *test
 
 	t.Run("deploy refused after Applying does not leak new claims", func(t *testing.T) {
 		f := &orchestratortest.Fake{}
-		shop := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "db", Image: "example.test/db:1", Volumes: []model.Volume{{Name: "data", Path: "/data"}}}}}
+		shop := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}}}}
 		if err := f.Deploy(ctx, shop, silent); err != nil {
 			t.Fatal(err)
 		}
-		updated := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop.example.test"}, Volumes: []model.Volume{{Name: "cache", Path: "/cache"}}}}}
-		blog := model.App{Project: "acme", Environment: "main", Name: "blog", Containers: []model.Container{{Name: "web", Image: "example.test/blog:1", Port: 80, Hosts: []string{"shop.example.test"}}}}
+		updated := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop.example.test"}, Replicas: 1, Volumes: []model.Volume{{Name: "cache", Path: "/cache"}}}}}
+		blog := model.App{Project: "acme", Environment: "main", Name: "blog", Containers: []model.Container{{Name: "web", Image: "example.test/blog:1", Port: 80, Hosts: []string{"shop.example.test"}, Replicas: 1}}}
 		if err := f.Deploy(ctx, updated, func(p orchestrator.Progress) {
 			if p.Step == orchestrator.Applying {
 				if err := f.Deploy(ctx, blog, silent); err != nil {

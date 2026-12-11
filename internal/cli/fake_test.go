@@ -939,7 +939,7 @@ func certificateUntil(until time.Time, hosts ...string) tls.Certificate {
 
 func hasApp(t testing.TB, c *fakeCluster) {
 	t.Helper()
-	app := model.App{Project: "acme", Environment: "main", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1"}}}
+	app := model.App{Project: "acme", Environment: "main", Name: "web", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
 	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}

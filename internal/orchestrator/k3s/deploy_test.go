@@ -2937,7 +2937,7 @@ func TestTheCheckOnTheClusterTakesUnderASecondBeside500DefaultHosts(t *testing.T
 func TestCheckOnClusterRefusesWhatCheckDoesAndFailsOnAnEndedContextAndWithoutAControlPlane(t *testing.T) {
 	t.Parallel()
 	b := deployer(t)
-	portless := model.App{Project: "acme", Environment: "main", Name: unique("portless"), Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true}}}
+	portless := model.App{Project: "acme", Environment: "main", Name: unique("portless"), Containers: []model.Container{{Name: "web", Image: "i", DefaultHost: true, Replicas: 1}}}
 	err := b.CheckOnCluster(within(t, time.Minute), portless)
 	var ve *model.ValidationError
 	if err == nil || !errors.As(err, &ve) || ve.Field != model.FieldDefaultHost || err.Error() != "container web: default host: give the port the container serves HTTP on too" {

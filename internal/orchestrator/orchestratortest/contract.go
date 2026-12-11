@@ -204,6 +204,63 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
+	t.Run("Check, CheckOnCluster, and Deploy refuse zero replicas and accept Compose entrypoint, command, and user", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		badName := unique("zero")
+		removed(t, o, badName)
+		zero := model.App{
+			Project: project, Environment: environment, Name: badName,
+			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 0}},
+		}
+		for call, err := range map[string]error{
+			"Check":          o.Check(zero),
+			"CheckOnCluster": o.CheckOnCluster(within(t), zero),
+			"Deploy":         o.Deploy(within(t), zero, func(orchestrator.Progress) {}),
+		} {
+			var ve *model.ValidationError
+			if err == nil || !errors.As(err, &ve) || ve.Field != model.FieldReplicas || !strings.Contains(err.Error(), "must be at least 1") {
+				t.Errorf("%s with replicas=0: %v, want FieldReplicas must be at least 1", call, err)
+			}
+		}
+		if _, ok := state(t, o, badName); ok {
+			t.Errorf("Apps has %s, refused for replicas=0", badName)
+		}
+
+		okName := unique("compose")
+		app := model.App{
+			Project: project, Environment: environment, Name: okName,
+			Containers: []model.Container{
+				{
+					Name:       "api",
+					Image:      "example.test/api:1",
+					Replicas:   1,
+					Entrypoint: []string{"/bin/api"},
+					Command:    []string{"", "--serve"},
+					User:       &model.User{ID: 1000, Group: new(int64(1000))},
+					PreStart:   &model.Command{Entrypoint: []string{"bin/migrate"}, Command: []string{"--timeout", "30s"}},
+				},
+				{
+					Name:     "worker",
+					Image:    "example.test/worker:1",
+					Replicas: 1,
+					User:     &model.User{ID: 1000},
+					PreStart: &model.Command{Command: []string{"--warm"}, User: &model.User{ID: 0}},
+				},
+			},
+		}
+		if err := o.Check(app); err != nil {
+			t.Fatalf("Check(compose app): %v", err)
+		}
+		if err := o.CheckOnCluster(within(t), app); err != nil {
+			t.Fatalf("CheckOnCluster(compose app): %v", err)
+		}
+		deploy(t, o, app)
+		got, ok := state(t, o, okName)
+		if !ok || got.Want != 2 || got.Ready != 2 {
+			t.Errorf("Apps[%s] = %+v (ok=%t), want 2/2 ready", okName, got, ok)
+		}
+	})
+
 	t.Run("a deployed app is one of the cluster's apps, and ready", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name := unique("deployed")
@@ -1594,8 +1651,8 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("removing a node tells items only of Draining, with a state, while it is the step started last, each ending as done, as moved, or as failed, and as failed only last and only by a removal that fails", func(t *testing.T) {
 		c := cluster(t)
 		id := unique("drained")
-		deploy(t, c.Orchestrator, model.App{Project: project, Environment: environment, Name: id + "-a", Containers: []model.Container{{Name: "b", Image: "example.test/web:1"}}})
-		elsewhere := model.App{Project: project, Environment: "other", Name: id, Containers: []model.Container{{Name: "a-b", Image: "example.test/web:1"}}}
+		deploy(t, c.Orchestrator, model.App{Project: project, Environment: environment, Name: id + "-a", Containers: []model.Container{{Name: "b", Image: "example.test/web:1", Replicas: 1}}})
+		elsewhere := model.App{Project: project, Environment: "other", Name: id, Containers: []model.Container{{Name: "a-b", Image: "example.test/web:1", Replicas: 1}}}
 		t.Cleanup(func() { c.Orchestrator.Remove(within(t), elsewhere.Ref(), func(orchestrator.Progress) {}) })
 		if err := c.Orchestrator.Deploy(within(t), elsewhere, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Deploy: %v", err)

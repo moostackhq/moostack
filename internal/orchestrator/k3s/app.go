@@ -548,22 +548,28 @@ func containerObjects(app model.App, c model.Container) []any {
 		}
 		return out
 	}
-	command := func(name string, run model.Command) map[string]any {
-		out := runs(name)
-		out["command"] = run.Command
-		if run.User != nil {
-			user := map[string]any{"runAsUser": run.User.ID}
-			if run.User.Group != nil {
-				user["runAsGroup"] = *run.User.Group
-			}
-			out["securityContext"] = user
+	setSecurityContext := func(out map[string]any, u *model.User) {
+		if u == nil {
+			return
 		}
+		sc := map[string]any{"runAsUser": u.ID}
+		if u.Group != nil {
+			sc["runAsGroup"] = *u.Group
+		}
+		out["securityContext"] = sc
+	}
+	command := func(name string, run model.Command, fallbackUser *model.User) map[string]any {
+		out := runs(name)
+		if len(run.Entrypoint) > 0 {
+			out["command"] = run.Entrypoint
+		}
+		if len(run.Command) > 0 {
+			out["args"] = run.Command
+		}
+		setSecurityContext(out, cmp.Or(run.User, fallbackUser))
 		return out
 	}
-	container := runs(c.Name)
-	if len(c.Command) > 0 {
-		container["command"] = c.Command
-	}
+	container := command(c.Name, model.Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, nil)
 	if c.Port != 0 {
 		container["ports"] = []any{map[string]any{"containerPort": c.Port}}
 	}
@@ -577,7 +583,7 @@ func containerObjects(app model.App, c model.Container) []any {
 		pod["terminationGracePeriodSeconds"] = c.StopDelay + gracePeriod
 	}
 	if c.PreStart != nil {
-		pod["initContainers"] = []any{command(preStart, *c.PreStart)}
+		pod["initContainers"] = []any{command(preStart, *c.PreStart, c.User)}
 	}
 	if len(volumes) > 0 {
 		pod["volumes"] = volumes
@@ -605,7 +611,7 @@ func containerObjects(app model.App, c model.Container) []any {
 		},
 	})
 	for _, cron := range c.Cron {
-		run := map[string]any{"restartPolicy": "Never", "enableServiceLinks": false, "containers": []any{command(cron.Name, cron.Command)}}
+		run := map[string]any{"restartPolicy": "Never", "enableServiceLinks": false, "containers": []any{command(cron.Name, cron.Command, nil)}}
 		if len(volumes) > 0 {
 			run["volumes"] = volumes
 		}

@@ -22,7 +22,9 @@ const (
 	FieldSecrets
 	FieldContainers
 	FieldImage
+	FieldEntrypoint
 	FieldCommand
+	FieldUser
 	FieldPort
 	FieldHosts
 	FieldDefaultHost
@@ -30,10 +32,13 @@ const (
 	FieldEnv
 	FieldVolumes
 	FieldStrategy
+	FieldPreStart
+	FieldPreStartEntrypoint
 	FieldPreStartCommand
 	FieldPreStartUser
 	FieldCron
 	FieldCronSchedule
+	FieldCronEntrypoint
 	FieldCronCommand
 	FieldCronUser
 	FieldHealthcheck
@@ -92,8 +97,12 @@ func (e *ValidationError) fieldLabel() string {
 		return "containers"
 	case FieldImage:
 		return "image"
+	case FieldEntrypoint:
+		return "entrypoint"
 	case FieldCommand:
 		return "command"
+	case FieldUser:
+		return "user"
 	case FieldPort:
 		return "port"
 	case FieldHosts:
@@ -108,6 +117,10 @@ func (e *ValidationError) fieldLabel() string {
 		return "volumes"
 	case FieldStrategy:
 		return "strategy"
+	case FieldPreStart:
+		return "pre-start"
+	case FieldPreStartEntrypoint:
+		return "pre-start: entrypoint"
 	case FieldPreStartCommand:
 		return "pre-start: command"
 	case FieldPreStartUser:
@@ -116,6 +129,8 @@ func (e *ValidationError) fieldLabel() string {
 		return "cron"
 	case FieldCronSchedule:
 		return "cron schedule"
+	case FieldCronEntrypoint:
+		return "cron entrypoint"
 	case FieldCronCommand:
 		return "cron command"
 	case FieldCronUser:
@@ -290,8 +305,8 @@ func (a App) CheckFields() error {
 		if strings.ContainsFunc(c.Image, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 			return &ValidationError{Field: FieldImage, Container: c.Name, Message: fmt.Sprintf("%q isn't an image's name", c.Image)}
 		}
-		if c.Command != nil && (len(c.Command) == 0 || c.Command[0] == "") {
-			return &ValidationError{Field: FieldCommand, Container: c.Name, Message: "give the program to run, and its arguments"}
+		if err := checkCommand(c.Name, "", Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, false, FieldNone, FieldEntrypoint, FieldCommand, FieldUser); err != nil {
+			return err
 		}
 		if c.Port < 0 || c.Port > 65535 {
 			return &ValidationError{Field: FieldPort, Container: c.Name, Message: "give the port the container listens on, 1 to 65535"}
@@ -314,8 +329,8 @@ func (a App) CheckFields() error {
 		if c.DefaultHost && c.Port == 0 {
 			return &ValidationError{Field: FieldDefaultHost, Container: c.Name, Message: "give the port the container serves HTTP on too"}
 		}
-		if c.Replicas < 0 {
-			return &ValidationError{Field: FieldReplicas, Container: c.Name, Message: "can't be negative"}
+		if c.Replicas < 1 {
+			return &ValidationError{Field: FieldReplicas, Container: c.Name, Message: "must be at least 1"}
 		}
 		for _, variable := range slices.Sorted(maps.Keys(c.Env)) {
 			if err := CheckEnvName(variable); err != nil {
@@ -354,7 +369,7 @@ func (a App) CheckFields() error {
 			return &ValidationError{Field: FieldStrategy, Container: c.Name, Message: fmt.Sprintf("%d isn't a deploy strategy", c.Strategy)}
 		}
 		if c.PreStart != nil {
-			if err := checkCommand(c.Name, "", *c.PreStart, FieldPreStartCommand, FieldPreStartUser); err != nil {
+			if err := checkCommand(c.Name, "", *c.PreStart, true, FieldPreStart, FieldPreStartEntrypoint, FieldPreStartCommand, FieldPreStartUser); err != nil {
 				return err
 			}
 		}
@@ -372,7 +387,7 @@ func (a App) CheckFields() error {
 			if len(fields) != 5 || slices.ContainsFunc(fields, func(f string) bool { return !scheduleField.MatchString(f) }) {
 				return &ValidationError{Field: FieldCronSchedule, Container: c.Name, Item: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
 			}
-			if err := checkCommand(c.Name, cron.Name, cron.Command, FieldCronCommand, FieldCronUser); err != nil {
+			if err := checkCommand(c.Name, cron.Name, cron.Command, true, FieldCron, FieldCronEntrypoint, FieldCronCommand, FieldCronUser); err != nil {
 				return err
 			}
 		}
@@ -401,14 +416,25 @@ func (a App) CheckFields() error {
 	return nil
 }
 
-func checkCommand(container, item string, cmd Command, cmdField, userField Field) error {
-	if len(cmd.Command) == 0 || cmd.Command[0] == "" {
-		return &ValidationError{Field: cmdField, Container: container, Item: item, Message: "give the program to run, and its arguments"}
+func checkUser(container, item string, u *User, field Field) error {
+	if u == nil {
+		return nil
 	}
-	if cmd.User != nil {
-		if cmd.User.ID < 0 || cmd.User.ID > math.MaxInt32 || (cmd.User.Group != nil && (*cmd.User.Group < 0 || *cmd.User.Group > math.MaxInt32)) {
-			return &ValidationError{Field: userField, Container: container, Item: item, Message: "user and group IDs must be between 0 and 2147483647"}
-		}
+	if u.ID < 0 || u.ID > math.MaxInt32 || (u.Group != nil && (*u.Group < 0 || *u.Group > math.MaxInt32)) {
+		return &ValidationError{Field: field, Container: container, Item: item, Message: "user and group IDs must be between 0 and 2147483647"}
 	}
 	return nil
+}
+
+func checkCommand(container, item string, cmd Command, requireOne bool, parentField, epField, cmdField, userField Field) error {
+	if cmd.Entrypoint != nil && (len(cmd.Entrypoint) == 0 || cmd.Entrypoint[0] == "") {
+		return &ValidationError{Field: epField, Container: container, Item: item, Message: "give the program to run, and its arguments"}
+	}
+	if cmd.Command != nil && len(cmd.Command) == 0 {
+		return &ValidationError{Field: cmdField, Container: container, Item: item, Message: "give at least one argument"}
+	}
+	if requireOne && len(cmd.Entrypoint) == 0 && len(cmd.Command) == 0 {
+		return &ValidationError{Field: parentField, Container: container, Item: item, Message: "give entrypoint or command"}
+	}
+	return checkUser(container, item, cmd.User, userField)
 }

@@ -1477,3 +1477,109 @@ func TestDeployLogsAndRemoveVersionCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestDeploySupportsComposeCommandsUserShorthandsNullClearingAndRefusesZeroReplicas(t *testing.T) {
+	c, home := deployingProd(t)
+	appDir := t.TempDir()
+	for name, content := range map[string]string{
+		"Dockerfile": "FROM scratch\n",
+		"deploy.yaml": `version: "1.0"
+project: acme
+environment: staging
+name: shop
+containers:
+  web:
+    build: .
+    port: 8080
+    replicas: 3
+    user: "1000:1000"
+    entrypoint: [/bin/web]
+    command: ["", --serve]
+    healthcheck: /healthz
+    pre_start:
+      entrypoint: [bin/migrate]
+      command: [--timeout, 30s]
+      user: 0
+    rolling: false
+    stop_delay: 15
+  debug:
+    image: hashicorp/http-echo:1.0
+    port: 5678
+`,
+		"deploy.prod.yaml": `environment: prod
+containers:
+  web:
+    build: null
+    image: ghcr.io/acme/web:2.0
+    replicas: null
+    user: null
+    entrypoint: null
+    command: [--prod]
+    healthcheck: null
+    pre_start: null
+    rolling: null
+    stop_delay: null
+  debug: null
+`,
+		"deploy.zero.yaml": `containers:
+  web:
+    replicas: 0
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(appDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(appDir)
+
+	docker, _ := fakeDocker(t)
+	var out bytes.Buffer
+	env := fakeEnvFor(c, home, &out)
+	env.Docker = docker
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+		t.Fatalf("deploy base: %v\n%s", err, out.String())
+	}
+	gotBase := c.orch.deployed["shop"]
+	if len(gotBase.Containers) != 2 || gotBase.Containers[0].Name != "debug" || gotBase.Containers[1].Name != "web" {
+		t.Fatalf("base containers = %+v, want [debug web]", gotBase.Containers)
+	}
+	web := gotBase.Containers[1]
+	if !slices.Equal(web.Entrypoint, []string{"/bin/web"}) || !slices.Equal(web.Command, []string{"", "--serve"}) {
+		t.Errorf("base web entrypoint/command = %v / %v", web.Entrypoint, web.Command)
+	}
+	if web.User == nil || web.User.ID != 1000 || web.User.Group == nil || *web.User.Group != 1000 {
+		t.Errorf("base web user = %+v, want 1000:1000", web.User)
+	}
+	if web.Healthcheck == nil || web.Healthcheck.Path != "/healthz" {
+		t.Errorf("base web healthcheck = %+v, want path=/healthz", web.Healthcheck)
+	}
+	if web.PreStart == nil || !slices.Equal(web.PreStart.Entrypoint, []string{"bin/migrate"}) || !slices.Equal(web.PreStart.Command, []string{"--timeout", "30s"}) || web.PreStart.User == nil || web.PreStart.User.ID != 0 {
+		t.Errorf("base web pre_start = %+v", web.PreStart)
+	}
+
+	out.Reset()
+	if err := New(fakeEnvFor(c, home, &out)).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y", "prod"}); err != nil {
+		t.Fatalf("deploy prod: %v\n%s", err, out.String())
+	}
+	gotProd := c.orch.deployed["shop"]
+	wantProd := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{{
+			Name: "web", Image: "ghcr.io/acme/web:2.0", Port: 8080, Replicas: 1,
+			Command: []string{"--prod"}, StopDelay: 5,
+		}},
+	}
+	if !reflect.DeepEqual(gotProd, wantProd) {
+		t.Errorf("prod deployed\n%+v\nwant\n%+v", gotProd, wantProd)
+	}
+
+	callsBefore := len(c.orch.made(""))
+	out.Reset()
+	err := New(fakeEnvFor(c, home, &out)).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y", "zero"})
+	if err == nil || !strings.Contains(err.Error(), "containers: web: replicas: must be at least 1") {
+		t.Fatalf("deploy zero = %v, want containers: web: replicas: must be at least 1", err)
+	}
+	if len(c.orch.made("")) != callsBefore {
+		t.Errorf("deploy zero touched orchestrator: %v", c.orch.made("")[callsBefore:])
+	}
+}

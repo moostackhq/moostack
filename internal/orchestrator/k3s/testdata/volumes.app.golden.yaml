@@ -180,7 +180,7 @@ spec:
               name: private
       enableServiceLinks: false
       initContainers:
-        - command:
+        - args:
             - drupal-install
           env:
             - name: DB_PASSWORD
@@ -228,7 +228,7 @@ spec:
             moostack.dev/cron: drupal
         spec:
           containers:
-            - command:
+            - args:
                 - drush
                 - cron
               env:
@@ -278,7 +278,7 @@ spec:
             moostack.dev/cron: report
         spec:
           containers:
-            - command:
+            - args:
                 - drush
                 - report
               env:
@@ -388,7 +388,7 @@ spec:
             periodSeconds: 2
       enableServiceLinks: false
       initContainers:
-        - command:
+        - args:
             - warm
           image: example.test/probe:1
           name: pre-start

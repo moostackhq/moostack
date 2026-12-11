@@ -92,7 +92,7 @@ spec:
         moostack.dev/container: jobs
     spec:
       containers:
-        - command:
+        - args:
             - bin/jobs
             - --queue
             - mail

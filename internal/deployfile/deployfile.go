@@ -44,13 +44,15 @@ type Build struct {
 }
 
 type build struct {
-	Dockerfile string `yaml:"dockerfile"`
-	Railpack   string `yaml:"railpack"`
+	present    bool
+	Dockerfile strictString
+	Railpack   strictString
 }
 
 type command struct {
-	Command []string `yaml:"command"`
-	User    string   `yaml:"user"`
+	Entrypoint commandList `yaml:"entrypoint"`
+	Command    commandList `yaml:"command"`
+	User       userValue   `yaml:"user"`
 }
 
 func safeTag(tag string) string {
@@ -64,28 +66,231 @@ func safeTag(tag string) string {
 }
 
 func yamlTypeError(line int, tag, into string) error {
-	if line > 0 {
-		return fmt.Errorf("line %d: cannot unmarshal %s into %s", line, safeTag(tag), into)
-	}
-	return fmt.Errorf("cannot unmarshal %s into %s", safeTag(tag), into)
+	return yamlLineError(line, fmt.Sprintf("cannot unmarshal %s into %s", safeTag(tag), into))
 }
 
-type hostString struct {
+func yamlLineError(line int, msg string) error {
+	if line > 0 {
+		return fmt.Errorf("line %d: %s", line, msg)
+	}
+	return errors.New(msg)
+}
+
+type strictString struct {
 	set   bool
 	value string
 }
 
-func (h *hostString) UnmarshalYAML(value *yaml.Node) error {
+func unmarshalStrictString(value *yaml.Node, into string) (strictString, error) {
 	line := value.Line
 	v := aliased(value)
-	if v.Kind == yaml.ScalarNode && v.Tag == "!!null" {
-		*h = hostString{}
-		return nil
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		return strictString{}, nil
 	}
 	if v.Kind != yaml.ScalarNode || v.Tag != "!!str" {
-		return yamlTypeError(line, v.Tag, "a host name")
+		return strictString{}, yamlTypeError(line, v.Tag, into)
 	}
-	*h = hostString{set: true, value: v.Value}
+	return strictString{set: true, value: v.Value}, nil
+}
+
+func nodeTag(n *yaml.Node) string {
+	if n == nil {
+		return ""
+	}
+	return n.Tag
+}
+
+func unmarshalNonEmptyString(value *yaml.Node, into, emptyMsg string) (strictString, error) {
+	s, err := unmarshalStrictString(value, into)
+	if err != nil {
+		return strictString{}, err
+	}
+	if s.set && s.value == "" {
+		return strictString{}, yamlLineError(value.Line, emptyMsg)
+	}
+	return s, nil
+}
+
+type imageString struct {
+	strictString
+}
+
+func (img *imageString) UnmarshalYAML(value *yaml.Node) error {
+	s, err := unmarshalNonEmptyString(value, "an image name", "image can't be empty")
+	if err != nil {
+		return err
+	}
+	img.strictString = s
+	return nil
+}
+
+type hostString struct {
+	strictString
+}
+
+func (h *hostString) UnmarshalYAML(value *yaml.Node) error {
+	s, err := unmarshalStrictString(value, "a host name")
+	if err != nil {
+		return err
+	}
+	h.strictString = s
+	return nil
+}
+
+type userValue struct {
+	set bool
+	raw string
+}
+
+func (u *userValue) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*u = userValue{}
+		return nil
+	}
+	if v.Kind != yaml.ScalarNode || (v.Tag != "!!str" && v.Tag != "!!int") {
+		return yamlTypeError(line, v.Tag, "a user ID")
+	}
+	*u = userValue{set: true, raw: v.Value}
+	return nil
+}
+
+type commandList []string
+
+func (c *commandList) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*c = nil
+		return nil
+	}
+	if v.Kind != yaml.SequenceNode {
+		return yamlTypeError(line, v.Tag, "a list of command arguments")
+	}
+	out := make([]string, 0, len(v.Content))
+	for _, item := range v.Content {
+		elem := aliased(item)
+		if elem == nil || elem.Kind != yaml.ScalarNode || elem.Tag == "!!null" {
+			return yamlTypeError(item.Line, nodeTag(elem), "a command argument")
+		}
+		out = append(out, elem.Value)
+	}
+	*c = out
+	return nil
+}
+
+func decodeStrictMap(v *yaml.Node, handle func(keyLine int, key string, val *yaml.Node) error) error {
+	pairs, err := (&merger{flat: map[*yaml.Node][]*yaml.Node{}}).flatten(v)
+	if err != nil {
+		return err
+	}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		k := aliased(pairs[i])
+		if k == nil || k.Kind != yaml.ScalarNode || k.Tag != "!!str" {
+			return yamlTypeError(pairs[i].Line, nodeTag(k), "a field name")
+		}
+		if err := handle(pairs[i].Line, k.Value, pairs[i+1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *build) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*b = build{}
+		return nil
+	}
+	if v.Kind == yaml.ScalarNode && v.Tag == "!!str" {
+		if v.Value == "" {
+			return yamlLineError(line, "build directory can't be empty")
+		}
+		*b = build{present: true, Dockerfile: strictString{set: true, value: v.Value}}
+		return nil
+	}
+	if v.Kind != yaml.MappingNode {
+		return yamlTypeError(line, v.Tag, "a build directory or map")
+	}
+	out := build{present: true}
+	err := decodeStrictMap(v, func(keyLine int, key string, val *yaml.Node) error {
+		switch key {
+		case "dockerfile":
+			s, err := unmarshalNonEmptyString(val, "a build directory", "dockerfile directory can't be empty")
+			if err != nil {
+				return err
+			}
+			out.Dockerfile = s
+		case "railpack":
+			s, err := unmarshalNonEmptyString(val, "a build directory", "railpack directory can't be empty")
+			if err != nil {
+				return err
+			}
+			out.Railpack = s
+		default:
+			return yamlLineError(keyLine, fmt.Sprintf("field %s not found in build", safeLabel(key)))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	*b = out
+	return nil
+}
+
+type healthcheck struct {
+	present bool
+	Path    strictString
+	Host    hostString
+	Command commandList
+}
+
+func (h *healthcheck) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*h = healthcheck{}
+		return nil
+	}
+	if v.Kind == yaml.ScalarNode && v.Tag == "!!str" {
+		if v.Value == "" {
+			return yamlLineError(line, "healthcheck path can't be empty")
+		}
+		*h = healthcheck{present: true, Path: strictString{set: true, value: v.Value}}
+		return nil
+	}
+	if v.Kind != yaml.MappingNode {
+		return yamlTypeError(line, v.Tag, "a healthcheck")
+	}
+	out := healthcheck{present: true}
+	err := decodeStrictMap(v, func(keyLine int, key string, val *yaml.Node) error {
+		switch key {
+		case "path":
+			s, err := unmarshalStrictString(val, "a healthcheck path")
+			if err != nil {
+				return err
+			}
+			out.Path = s
+		case "host":
+			if err := out.Host.UnmarshalYAML(val); err != nil {
+				return err
+			}
+		case "command":
+			if err := out.Command.UnmarshalYAML(val); err != nil {
+				return err
+			}
+		default:
+			return yamlLineError(keyLine, fmt.Sprintf("field %s not found in healthcheck", safeLabel(key)))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	*h = out
 	return nil
 }
 
@@ -120,8 +325,10 @@ type file struct {
 	Name        string    `yaml:"name"`
 	Containers  map[string]*struct {
 		Build       *build               `yaml:"build"`
-		Image       string               `yaml:"image"`
-		Command     []string             `yaml:"command"`
+		Image       imageString          `yaml:"image"`
+		Entrypoint  commandList          `yaml:"entrypoint"`
+		Command     commandList          `yaml:"command"`
+		User        userValue            `yaml:"user"`
 		Port        *int                 `yaml:"port"`
 		Hosts       hostList             `yaml:"hosts"`
 		DefaultHost *bool                `yaml:"default_host"`
@@ -133,13 +340,9 @@ type file struct {
 			Schedule string `yaml:"schedule"`
 			command  `yaml:",inline"`
 		} `yaml:"cron"`
-		Healthcheck *struct {
-			Path    string     `yaml:"path"`
-			Host    hostString `yaml:"host"`
-			Command []string   `yaml:"command"`
-		} `yaml:"healthcheck"`
-		Rolling   *bool `yaml:"rolling"`
-		StopDelay *int  `yaml:"stop_delay"`
+		Healthcheck *healthcheck `yaml:"healthcheck"`
+		Rolling     *bool        `yaml:"rolling"`
+		StopDelay   *int         `yaml:"stop_delay"`
 	} `yaml:"containers"`
 	Build   yaml.Node `yaml:"build"`
 	Secrets []string  `yaml:"secrets"`
@@ -249,8 +452,12 @@ func formatValidationError(ve *model.ValidationError) string {
 		prefix = "containers"
 	case model.FieldImage:
 		prefix = containerField(ve.Container, "image")
+	case model.FieldEntrypoint:
+		prefix = containerField(ve.Container, "entrypoint")
 	case model.FieldCommand:
 		prefix = containerField(ve.Container, "command")
+	case model.FieldUser:
+		prefix = containerField(ve.Container, "user")
 	case model.FieldPort:
 		prefix = containerField(ve.Container, "port")
 	case model.FieldHosts:
@@ -265,6 +472,10 @@ func formatValidationError(ve *model.ValidationError) string {
 		prefix = containerItemField(ve.Container, "volumes", ve.Item)
 	case model.FieldStrategy:
 		prefix = containerField(ve.Container, "rolling")
+	case model.FieldPreStart:
+		prefix = containerField(ve.Container, "pre_start")
+	case model.FieldPreStartEntrypoint:
+		prefix = containerField(ve.Container, "pre_start: entrypoint")
 	case model.FieldPreStartCommand:
 		prefix = containerField(ve.Container, "pre_start: command")
 	case model.FieldPreStartUser:
@@ -273,6 +484,8 @@ func formatValidationError(ve *model.ValidationError) string {
 		prefix = containerItemField(ve.Container, "cron", ve.Item)
 	case model.FieldCronSchedule:
 		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "schedule")
+	case model.FieldCronEntrypoint:
+		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "entrypoint")
 	case model.FieldCronCommand:
 		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "command")
 	case model.FieldCronUser:
@@ -658,7 +871,7 @@ func find(pairs []*yaml.Node, key *yaml.Node) int {
 }
 
 func aliased(n *yaml.Node) *yaml.Node {
-	if n.Kind == yaml.AliasNode {
+	if n != nil && n.Kind == yaml.AliasNode {
 		return n.Alias
 	}
 	return n
@@ -673,38 +886,39 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 		},
 		Dir: dir,
 	}
-	switch {
-	case !f.Build.IsZero():
+	if !f.Build.IsZero() {
 		return nil, errors.New("build: each container gives its own")
-	case len(f.Containers) == 0:
-		return nil, errors.New("containers: give at least one")
-	}
-	if len(f.Secrets) > 0 {
-		spec.App.Secrets = make(map[string]string, len(f.Secrets))
-		for _, s := range f.Secrets {
-			if err := model.CheckEnvName(s); err != nil {
-				return nil, fmt.Errorf("secrets: %w", err)
-			}
-			if _, dup := spec.App.Secrets[s]; dup {
-				return nil, fmt.Errorf("secrets: %s is listed twice", s)
-			}
-			spec.Secrets = append(spec.Secrets, s)
-			spec.App.Secrets[s] = ""
-		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(f.Containers)) {
 		c := f.Containers[name]
 		if err := model.CheckName(name); err != nil {
 			return nil, fmt.Errorf("containers: %w", err)
 		}
-		if c == nil || (c.Build == nil) == (c.Image == "") {
+		if c == nil {
+			continue
+		}
+		hasBuild := c.Build != nil && c.Build.present
+		if hasBuild == c.Image.set {
 			return nil, fmt.Errorf("containers: %s: give one of build and image", name)
 		}
-		out := model.Container{Name: name, Image: c.Image, Command: c.Command, Replicas: 1}
+		out := model.Container{
+			Name:       name,
+			Image:      c.Image.value,
+			Entrypoint: []string(c.Entrypoint),
+			Command:    []string(c.Command),
+			Replicas:   1,
+		}
+		if c.User.set {
+			u, err := model.ParseUser(c.User.raw)
+			if err != nil {
+				return nil, fmt.Errorf("containers: %s: user: %w", name, err)
+			}
+			out.User = u
+		}
 		if len(c.Hosts) > 0 {
 			out.Hosts = []string(c.Hosts)
 		}
-		if c.Build != nil {
+		if hasBuild {
 			b, err := readBuild(dir, c.Build)
 			if err != nil {
 				return nil, fmt.Errorf("containers: %s: build: %w", name, err)
@@ -723,7 +937,7 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 		if c.DefaultHost != nil {
 			out.DefaultHost = *c.DefaultHost
 		}
-		if c.Replicas != nil && (*c.Replicas < 0 || *c.Replicas > 0) {
+		if c.Replicas != nil {
 			out.Replicas = *c.Replicas
 		}
 		var err error
@@ -767,8 +981,11 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 				Command:  *run,
 			})
 		}
-		if h := c.Healthcheck; h != nil {
-			out.Healthcheck = &model.Healthcheck{Path: h.Path, Host: h.Host.value, Command: h.Command}
+		if h := c.Healthcheck; h != nil && h.present {
+			if h.Path.set && h.Path.value == "" {
+				return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckPath, Container: name, Message: `"" doesn't start with a slash`})
+			}
+			out.Healthcheck = &model.Healthcheck{Path: h.Path.value, Host: h.Host.value, Command: []string(h.Command)}
 		}
 		if out.Port != 0 {
 			out.StopDelay = defaultStopDelay
@@ -778,15 +995,31 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 		}
 		spec.App.Containers = append(spec.App.Containers, out)
 	}
+	if len(spec.App.Containers) == 0 {
+		return nil, errors.New("containers: give at least one")
+	}
+	if len(f.Secrets) > 0 {
+		spec.App.Secrets = make(map[string]string, len(f.Secrets))
+		for _, s := range f.Secrets {
+			if err := model.CheckEnvName(s); err != nil {
+				return nil, fmt.Errorf("secrets: %w", err)
+			}
+			if _, dup := spec.App.Secrets[s]; dup {
+				return nil, fmt.Errorf("secrets: %s is listed twice", s)
+			}
+			spec.Secrets = append(spec.Secrets, s)
+			spec.App.Secrets[s] = ""
+		}
+	}
 	if err := spec.App.CheckFields(); err != nil {
 		return nil, FormatError(err)
 	}
 	for _, name := range slices.Sorted(maps.Keys(f.Containers)) {
 		c := f.Containers[name]
-		if c == nil || c.Healthcheck == nil || !c.Healthcheck.Host.set || c.Healthcheck.Host.value != "" {
+		if c == nil || c.Healthcheck == nil || !c.Healthcheck.present || !c.Healthcheck.Host.set || c.Healthcheck.Host.value != "" {
 			continue
 		}
-		if c.Healthcheck.Path == "" {
+		if !c.Healthcheck.Path.set || c.Healthcheck.Path.value == "" {
 			return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Container: name, Message: "only an HTTP healthcheck with path takes a host"})
 		}
 		return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Container: name, Message: model.CheckHost("").Error()})
@@ -796,13 +1029,13 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 
 func readCommand(c command) (*model.Command, error) {
 	var user *model.User
-	if c.User != "" {
+	if c.User.set {
 		var err error
-		if user, err = model.ParseUser(c.User); err != nil {
+		if user, err = model.ParseUser(c.User.raw); err != nil {
 			return nil, fmt.Errorf("user: %w", err)
 		}
 	}
-	return &model.Command{Command: c.Command, User: user}, nil
+	return &model.Command{Entrypoint: []string(c.Entrypoint), Command: []string(c.Command), User: user}, nil
 }
 
 func readEnv(env map[string]yaml.Node) (map[string]model.Value, error) {
@@ -841,10 +1074,10 @@ func readEnv(env map[string]yaml.Node) (map[string]model.Value, error) {
 
 func readBuild(dir string, b *build) (*Build, error) {
 	switch {
-	case (b.Dockerfile == "") == (b.Railpack == ""):
+	case b.Dockerfile.set == b.Railpack.set:
 		return nil, errors.New("give one of dockerfile and railpack")
-	case b.Dockerfile != "":
-		ctx, err := directory(dir, b.Dockerfile)
+	case b.Dockerfile.set:
+		ctx, err := directory(dir, b.Dockerfile.value)
 		if err != nil {
 			return nil, fmt.Errorf("dockerfile: %w", err)
 		}
@@ -853,7 +1086,7 @@ func readBuild(dir string, b *build) (*Build, error) {
 		}
 		return &Build{Dockerfile: ctx}, nil
 	default:
-		src, err := directory(dir, b.Railpack)
+		src, err := directory(dir, b.Railpack.value)
 		if err != nil {
 			return nil, fmt.Errorf("railpack: %w", err)
 		}

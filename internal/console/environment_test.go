@@ -360,7 +360,7 @@ func TestConsoleLifecycleDropsEnvironmentAfterLastAppRemoval(t *testing.T) {
 		Project:     "acme",
 		Environment: "prod",
 		Name:        "shop",
-		Containers:  []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80}},
+		Containers:  []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
 	}
 	if err := f.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
