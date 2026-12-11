@@ -3,7 +3,7 @@
 <!-- demo:start -->
 ![mooctl creating a cluster, deploying an app and adding a server, in a terminal](.github/demo.gif)
 
-These commands took 97 seconds on two local VMs of 2 CPUs and 2 GB each, running Debian 13; the recording shortens the waits. The app's certificate is self-signed there: on servers with public addresses it comes from Let's Encrypt.
+These commands took 98 seconds on two local VMs of 2 CPUs and 2 GB each, running Debian 13; the recording shortens the waits. The app's certificate is self-signed there: on servers with public addresses it comes from Let's Encrypt.
 
 ```sh
 mooctl cluster init demo --ssh-key ~/.ssh/id_ed25519
