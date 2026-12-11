@@ -212,7 +212,7 @@ spec:
   tls:
     - hosts:
         - shop.example.com
-      secretName: shop-web-tls
+      secretName: shop-web.951623a26f8b-tls
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress

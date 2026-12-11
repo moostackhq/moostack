@@ -43,10 +43,13 @@ func DefaultHostLabel(app, container string) string { return app + "-" + contain
 
 func (a App) Hosts(c Container) []string {
 	var hosts []string
-	for _, host := range []string{c.Host, a.DefaultHost(c)} {
+	for _, host := range c.Hosts {
 		if host != "" {
 			hosts = append(hosts, host)
 		}
+	}
+	if host := a.DefaultHost(c); host != "" {
+		hosts = append(hosts, host)
 	}
 	return hosts
 }
@@ -71,7 +74,7 @@ type Container struct {
 	Image       string
 	Command     []string
 	Port        int
-	Host        string
+	Hosts       []string
 	DefaultHost bool
 	Replicas    int
 	Env         map[string]Value
@@ -116,6 +119,7 @@ type Cron struct {
 
 type Healthcheck struct {
 	Path    string
+	Host    string
 	Command []string
 }
 

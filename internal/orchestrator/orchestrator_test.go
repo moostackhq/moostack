@@ -68,6 +68,17 @@ func TestDefaultHostServedNamesTheHostBothAppsAndWhatToDo(t *testing.T) {
 	}
 }
 
+func TestHostConflictErrorsUseHostsKeyAndNameTheOwner(t *testing.T) {
+	if got, want := orchestrator.HostTaken("web", "shop-web.c1.example.com", "acme/prod/shop", "web").Error(),
+		"containers: web: hosts: shop-web.c1.example.com is the default host of acme/prod/shop's web already; give another host"; got != want {
+		t.Errorf("HostTaken = %q, want %q", got, want)
+	}
+	if got, want := orchestrator.HostServed("web", "www.example.com", "acme/prod/blog").Error(),
+		"containers: web: hosts: www.example.com is a host of acme/prod/blog already; give another host"; got != want {
+		t.Errorf("HostServed = %q, want %q", got, want)
+	}
+}
+
 func FuzzADeployAndADomainTakeTheSameDefaultHosts(f *testing.F) {
 	f.Add("shop", "web", "c1.example.com")
 	f.Add("shop.c1", "web", "example.com")

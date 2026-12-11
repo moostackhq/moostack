@@ -49,6 +49,66 @@ type command struct {
 	User    string   `yaml:"user"`
 }
 
+func safeTag(tag string) string {
+	if tag == "" {
+		return "empty"
+	}
+	if len(tag) > 100 || strings.ContainsFunc(tag, func(r rune) bool { return unicode.IsControl(r) || r > unicode.MaxASCII }) {
+		return fmt.Sprintf("%.100q", tag)
+	}
+	return tag
+}
+
+func yamlTypeError(line int, tag, into string) error {
+	if line > 0 {
+		return fmt.Errorf("line %d: cannot unmarshal %s into %s", line, safeTag(tag), into)
+	}
+	return fmt.Errorf("cannot unmarshal %s into %s", safeTag(tag), into)
+}
+
+type hostString struct {
+	set   bool
+	value string
+}
+
+func (h *hostString) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v.Kind == yaml.ScalarNode && v.Tag == "!!null" {
+		*h = hostString{}
+		return nil
+	}
+	if v.Kind != yaml.ScalarNode || v.Tag != "!!str" {
+		return yamlTypeError(line, v.Tag, "a host name")
+	}
+	*h = hostString{set: true, value: v.Value}
+	return nil
+}
+
+type hostList []string
+
+func (h *hostList) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	value = aliased(value)
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
+		*h = nil
+		return nil
+	}
+	if value.Kind != yaml.SequenceNode {
+		return yamlTypeError(line, value.Tag, "a list of host names")
+	}
+	out := make([]string, 0, len(value.Content))
+	for _, item := range value.Content {
+		v := aliased(item)
+		if v.Kind != yaml.ScalarNode || v.Tag != "!!str" {
+			return yamlTypeError(item.Line, v.Tag, "a host name")
+		}
+		out = append(out, v.Value)
+	}
+	*h = out
+	return nil
+}
+
 type file struct {
 	Version     yaml.Node `yaml:"version"`
 	Project     string    `yaml:"project"`
@@ -59,7 +119,7 @@ type file struct {
 		Image       string               `yaml:"image"`
 		Command     []string             `yaml:"command"`
 		Port        *int                 `yaml:"port"`
-		Host        string               `yaml:"host"`
+		Hosts       hostList             `yaml:"hosts"`
 		DefaultHost *bool                `yaml:"default_host"`
 		Replicas    *int                 `yaml:"replicas"`
 		Env         map[string]yaml.Node `yaml:"env"`
@@ -70,8 +130,9 @@ type file struct {
 			command  `yaml:",inline"`
 		} `yaml:"cron"`
 		Healthcheck *struct {
-			Path    string   `yaml:"path"`
-			Command []string `yaml:"command"`
+			Path    string     `yaml:"path"`
+			Host    hostString `yaml:"host"`
+			Command []string   `yaml:"command"`
 		} `yaml:"healthcheck"`
 		Rolling   *bool `yaml:"rolling"`
 		StopDelay *int  `yaml:"stop_delay"`
@@ -188,8 +249,8 @@ func formatValidationError(ve *model.ValidationError) string {
 		prefix = containerField(ve.Container, "command")
 	case model.FieldPort:
 		prefix = containerField(ve.Container, "port")
-	case model.FieldHost:
-		prefix = containerField(ve.Container, "host")
+	case model.FieldHosts:
+		prefix = containerField(ve.Container, "hosts")
 	case model.FieldDefaultHost:
 		prefix = containerField(ve.Container, "default_host")
 	case model.FieldReplicas:
@@ -218,6 +279,8 @@ func formatValidationError(ve *model.ValidationError) string {
 		prefix = containerField(ve.Container, "healthcheck: path")
 	case model.FieldHealthcheckCommand:
 		prefix = containerField(ve.Container, "healthcheck: command")
+	case model.FieldHealthcheckHost:
+		prefix = containerField(ve.Container, "healthcheck: host")
 	case model.FieldStopDelay:
 		prefix = containerField(ve.Container, "stop_delay")
 	default:
@@ -586,7 +649,10 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 		if c == nil || (c.Build == nil) == (c.Image == "") {
 			return nil, fmt.Errorf("containers: %s: give one of build and image", name)
 		}
-		out := model.Container{Name: name, Image: c.Image, Command: c.Command, Host: c.Host, Replicas: 1}
+		out := model.Container{Name: name, Image: c.Image, Command: c.Command, Replicas: 1}
+		if len(c.Hosts) > 0 {
+			out.Hosts = []string(c.Hosts)
+		}
 		if c.Build != nil {
 			b, err := readBuild(dir, c.Build)
 			if err != nil {
@@ -651,7 +717,7 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			})
 		}
 		if h := c.Healthcheck; h != nil {
-			out.Healthcheck = &model.Healthcheck{Path: h.Path, Command: h.Command}
+			out.Healthcheck = &model.Healthcheck{Path: h.Path, Host: h.Host.value, Command: h.Command}
 		}
 		if out.Port != 0 {
 			out.StopDelay = defaultStopDelay
@@ -663,6 +729,16 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 	}
 	if err := spec.App.CheckFields(); err != nil {
 		return nil, FormatError(err)
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.Containers)) {
+		c := f.Containers[name]
+		if c == nil || c.Healthcheck == nil || !c.Healthcheck.Host.set || c.Healthcheck.Host.value != "" {
+			continue
+		}
+		if c.Healthcheck.Path == "" {
+			return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Container: name, Message: "only an HTTP healthcheck with path takes a host"})
+		}
+		return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Container: name, Message: model.CheckHost("").Error()})
 	}
 	return spec, nil
 }

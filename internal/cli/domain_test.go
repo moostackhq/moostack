@@ -903,7 +903,7 @@ func FuzzTheConsolesHostOfADomainIsAHostThePortTakes(f *testing.F) {
 
 func asks(t testing.TB, c *fakeCluster, name, domain string) {
 	t.Helper()
-	app := model.App{Project: "acme", Environment: "main", Name: name, Domain: domain, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: name + ".example.com", DefaultHost: true}}}
+	app := model.App{Project: "acme", Environment: "main", Name: name, Domain: domain, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{name + ".example.com"}, DefaultHost: true}}}
 	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -1090,7 +1090,7 @@ func TestAChangeWhoseLookupOrConsoleFailsLeavesTheClusterOnTheOldDomain(t *testi
 func TestADomainUnderWhichADefaultHostIsServedAlreadyLeavesTheClusterAsItWas(t *testing.T) {
 	t.Parallel()
 	c, home := prodWithApps(t)
-	holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c2.example.com"}}}
+	holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop-web.c2.example.com"}}}}
 	if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -1413,7 +1413,7 @@ func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
 	})
 	t.Run("the default hosts of a first domain", func(t *testing.T) {
 		c, home := prodWithApps(t)
-		holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "shop-web.c1.example.com"}}}
+		holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop-web.c1.example.com"}}}}
 		if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}

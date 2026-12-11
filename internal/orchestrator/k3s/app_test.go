@@ -38,7 +38,7 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 			Containers: []model.Container{
 				{Name: "cache", Image: "valkey/valkey:8", Port: 6379, Replicas: 1, Env: map[string]model.Value{"MAXMEMORY": {Value: "64mb"}}},
 				{Name: "jobs", Image: "moostack.local/shop/jobs@sha256:1111", Command: []string{"bin/jobs", "--queue", "mail"}, Replicas: 3},
-				{Name: "web", Image: "moostack.local/shop/jobs@sha256:1111", Port: 8080, Host: "shop.example.com", Replicas: 2, Env: map[string]model.Value{
+				{Name: "web", Image: "moostack.local/shop/jobs@sha256:1111", Port: 8080, Hosts: []string{"shop.example.com"}, Replicas: 2, Env: map[string]model.Value{
 					"KEY": {Secret: "API_KEY"}, "GREETING": {Secret: "GREETING"}, "LEVEL": {Value: "info"}, "EMPTY": {},
 				}},
 			},
@@ -55,7 +55,7 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 					Healthcheck: &model.Healthcheck{Command: []string{"healthcheck.sh", "--connect"}},
 				},
 				{
-					Name: "web", Image: "moostack.local/drupal/web@sha256:5555", Port: 80, Host: "drupal.example.com", Replicas: 1, Strategy: model.StrategyRolling, StopDelay: 5,
+					Name: "web", Image: "moostack.local/drupal/web@sha256:5555", Port: 80, Hosts: []string{"drupal.example.com"}, Replicas: 1, Strategy: model.StrategyRolling, StopDelay: 5,
 					Env:         map[string]model.Value{"DB_PASSWORD": {Secret: "DB_PASSWORD"}, "DRUPAL_HOST": {Value: "drupal.example.com"}},
 					Volumes:     []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}, {Name: "private", Path: "/opt/drupal/private"}},
 					Healthcheck: &model.Healthcheck{Path: "/user/login"},
@@ -75,7 +75,7 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 			Containers: []model.Container{
 				{Name: "api", Image: "example.test/api:1", Port: 8080, DefaultHost: true, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up"}},
 				{Name: "cache", Image: "valkey/valkey:8", Port: 6379, Replicas: 1},
-				{Name: "web", Image: "example.test/web:1", Port: 8080, Host: "shop.example.com", DefaultHost: true, Replicas: 1},
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{"shop.example.com"}, DefaultHost: true, Replicas: 1},
 			},
 		},
 		"default-host-no-domain": {
@@ -83,7 +83,19 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 			Containers: []model.Container{
 				{Name: "api", Image: "example.test/api:1", Port: 8080, DefaultHost: true, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up"}},
 				{Name: "cache", Image: "valkey/valkey:8", Port: 6379, Replicas: 1},
-				{Name: "web", Image: "example.test/web:1", Port: 8080, Host: "shop.example.com", DefaultHost: true, Replicas: 1},
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{"shop.example.com"}, DefaultHost: true, Replicas: 1},
+			},
+		},
+		"multiple-hosts": {
+			Name:   "shop",
+			Domain: "c1.example.com",
+			Containers: []model.Container{
+				{
+					Name: "web", Image: "example.test/web:1", Port: 8080,
+					Hosts:       []string{"shop.example.com", "www.shop.example.com"},
+					DefaultHost: true, Replicas: 1,
+					Healthcheck: &model.Healthcheck{Path: "/healthz", Host: "www.shop.example.com"},
+				},
 			},
 		},
 	} {
@@ -176,8 +188,167 @@ func TestDeploymentStrategyObeysContainerStrategy(t *testing.T) {
 	}
 }
 
+func TestMultipleHostsRenderOneIngressWithSeparateTLSSecrets(t *testing.T) {
+	t.Parallel()
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop", Domain: "c1.example.com",
+		Containers: []model.Container{
+			{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{"shop.example.com", "www.shop.example.com", "cdn.shop.example.com"}, DefaultHost: true, Replicas: 1},
+			{Name: "empty", Image: "example.test/worker:1", Port: 9000, Hosts: []string{}, Replicas: 1},
+		},
+	}
+	_, own, err := k3s.Objects(app)
+	if err != nil {
+		t.Fatalf("Objects: %v", err)
+	}
+	var customIng, defaultIng *unstructured.Unstructured
+	for _, o := range decode(t, own) {
+		if o.GetKind() != "Ingress" {
+			continue
+		}
+		switch o.GetName() {
+		case "shop-web":
+			customIng = o
+		case "shop-web.default-host":
+			defaultIng = o
+		default:
+			t.Errorf("unexpected Ingress %q", o.GetName())
+		}
+	}
+	if customIng == nil || defaultIng == nil {
+		t.Fatalf("ingresses: custom=%v default=%v, want both", customIng != nil, defaultIng != nil)
+	}
+	rules, _, _ := unstructured.NestedSlice(customIng.Object, "spec", "rules")
+	tlsList, _, _ := unstructured.NestedSlice(customIng.Object, "spec", "tls")
+	wantHosts := []string{"shop.example.com", "www.shop.example.com", "cdn.shop.example.com"}
+	if len(rules) != len(wantHosts) || len(tlsList) != len(wantHosts) {
+		t.Fatalf("got %d rules and %d tls entries, want %d each", len(rules), len(tlsList), len(wantHosts))
+	}
+	secrets := map[string]string{}
+	seenSecrets := map[string]bool{}
+	for i, wantHost := range wantHosts {
+		r := rules[i].(map[string]any)
+		if r["host"] != wantHost {
+			t.Errorf("rule[%d].host = %v, want %q", i, r["host"], wantHost)
+		}
+		tls := tlsList[i].(map[string]any)
+		tlsHosts := tls["hosts"].([]any)
+		if len(tlsHosts) != 1 || tlsHosts[0] != wantHost {
+			t.Errorf("tls[%d].hosts = %v, want [%q]", i, tlsHosts, wantHost)
+		}
+		sec, _ := tls["secretName"].(string)
+		if problems := validation.IsDNS1123Subdomain(sec); len(problems) > 0 || len(sec) > 63 {
+			t.Errorf("tls[%d].secretName = %q: invalid (%v) or too long (%d)", i, sec, problems, len(sec))
+		}
+		if seenSecrets[sec] || sec == "shop-web.default-host-tls" || sec == "shop.secrets" {
+			t.Errorf("tls[%d].secretName = %q collides", i, sec)
+		}
+		seenSecrets[sec] = true
+		secrets[wantHost] = sec
+	}
+
+	app.Containers[0].Hosts = []string{"cdn.shop.example.com", "shop.example.com"}
+	_, own2, err := k3s.Objects(app)
+	if err != nil {
+		t.Fatalf("Objects after reorder/remove: %v", err)
+	}
+	for _, o := range decode(t, own2) {
+		if o.GetKind() == "Ingress" && o.GetName() == "shop-web" {
+			tlsList, _, _ := unstructured.NestedSlice(o.Object, "spec", "tls")
+			if len(tlsList) != 2 {
+				t.Fatalf("after removing one host: got %d tls entries, want 2", len(tlsList))
+			}
+			for _, entry := range tlsList {
+				m := entry.(map[string]any)
+				h := m["hosts"].([]any)[0].(string)
+				if got := m["secretName"].(string); got != secrets[h] {
+					t.Errorf("secretName for %s changed from %q to %q after host list edit", h, secrets[h], got)
+				}
+			}
+		}
+	}
+
+	longest := strings.Repeat(strings.Repeat("a", 49)+".", 5) + "com"
+	maxApp := model.App{
+		Project: "acme", Environment: "prod", Name: strings.Repeat("a", 42),
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{longest}, Replicas: 1}},
+	}
+	_, ownMax, err := k3s.Objects(maxApp)
+	if err != nil {
+		t.Fatalf("Objects(max lengths): %v", err)
+	}
+	for _, o := range decode(t, ownMax) {
+		if o.GetKind() == "Ingress" {
+			tlsList, _, _ := unstructured.NestedSlice(o.Object, "spec", "tls")
+			sec := tlsList[0].(map[string]any)["secretName"].(string)
+			if problems := validation.IsDNS1123Subdomain(sec); len(problems) > 0 || len(sec) > 63 {
+				t.Errorf("max-length secretName %q: invalid (%v) or len=%d > 63", sec, problems, len(sec))
+			}
+		}
+	}
+}
+
+func TestReadinessProbeHostHeader(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		container model.Container
+		wantHost  string
+	}{
+		"no custom hosts and no healthcheck host": {
+			container: model.Container{Name: "web", Image: "i", Port: 80, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up"}},
+			wantHost:  "",
+		},
+		"default host only and no healthcheck host": {
+			container: model.Container{Name: "web", Image: "i", Port: 80, DefaultHost: true, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up"}},
+			wantHost:  "",
+		},
+		"multiple custom hosts falls back to first": {
+			container: model.Container{Name: "web", Image: "i", Port: 80, Hosts: []string{"first.example.com", "second.example.com"}, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up"}},
+			wantHost:  "first.example.com",
+		},
+		"explicit healthcheck host overrides custom hosts": {
+			container: model.Container{Name: "web", Image: "i", Port: 80, Hosts: []string{"first.example.com", "second.example.com"}, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up", Host: "second.example.com"}},
+			wantHost:  "second.example.com",
+		},
+		"explicit healthcheck host without custom hosts": {
+			container: model.Container{Name: "web", Image: "i", Port: 80, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up", Host: "internal.example.com"}},
+			wantHost:  "internal.example.com",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := model.App{Project: "acme", Environment: "prod", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{tc.container}}
+			_, own, err := k3s.Objects(app)
+			if err != nil {
+				t.Fatalf("Objects: %v", err)
+			}
+			for _, o := range decode(t, own) {
+				if o.GetKind() != "Deployment" {
+					continue
+				}
+				containers, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "containers")
+				probe := containers[0].(map[string]any)["readinessProbe"].(map[string]any)
+				httpGet := probe["httpGet"].(map[string]any)
+				headers, hasHeaders := httpGet["httpHeaders"]
+				if tc.wantHost == "" {
+					if hasHeaders {
+						t.Errorf("httpHeaders = %v, want absent", headers)
+					}
+					return
+				}
+				if !hasHeaders {
+					t.Fatalf("missing httpHeaders, want Host: %s", tc.wantHost)
+				}
+				hList := headers.([]any)
+				if len(hList) != 1 || hList[0].(map[string]any)["name"] != "Host" || hList[0].(map[string]any)["value"] != tc.wantHost {
+					t.Errorf("httpHeaders = %v, want Host=%q", hList, tc.wantHost)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
-	web := []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Host: "web.example.com", Replicas: 1}}
+	web := []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"web.example.com"}, Replicas: 1}}
 	cmd := model.Command{Command: []string{"a"}}
 	long := strings.Repeat("a", 63)
 	for name, c := range map[string]struct {
@@ -232,18 +403,18 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		},
 		"a default host that is the host of a container of the app": {
 			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{
-				{Name: "api", Image: "i", Port: 80, Host: "shop-web.c1.example.com"},
+				{Name: "api", Image: "i", Port: 80, Hosts: []string{"api.example.com", "shop-web.c1.example.com"}},
 				{Name: "web", Image: "i", Port: 80, DefaultHost: true},
 			}},
 			"container web: default host: shop-web.c1.example.com is api's host already",
 		},
 		"a default host that is the container's own host": {
-			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Host: "shop-web.c1.example.com", DefaultHost: true}}},
+			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"shop.example.com", "shop-web.c1.example.com"}, DefaultHost: true}}},
 			"container web: default host: shop-web.c1.example.com is web's host already",
 		},
 		"a host that would be a default host under another domain": {
 			model.App{Project: "acme", Environment: "main", Name: "shop", Domain: "c2.example.com", Containers: []model.Container{
-				{Name: "api", Image: "i", Port: 80, Host: "shop-web.c1.example.com"},
+				{Name: "api", Image: "i", Port: 80, Hosts: []string{"shop-web.c1.example.com"}},
 				{Name: "web", Image: "i", Port: 80, DefaultHost: true},
 			}}, "",
 		},
@@ -263,6 +434,13 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"a container named pre-start without such a command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i"}}}, ""},
 		"a secret the app has":                               {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"B": ""}}, ""},
 		"two containers of one name":                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i"}, {Name: "api", Image: "i"}, {Name: "web", Image: "j"}}}, "containers: web is the name of two containers"},
+		"duplicate host in container":                        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"a.example.com", "a.example.com"}}}}, "container web: hosts: a.example.com is listed twice"},
+		"duplicate host across containers":                   {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "api", Image: "i", Port: 80, Hosts: []string{"a.example.com"}}, {Name: "web", Image: "i", Port: 80, Hosts: []string{"a.example.com"}}}}, "container web: hosts: a.example.com is api's already"},
+		"empty host entry":                                   {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"a.example.com", ""}}}}, `container web: hosts: "" isn't a host name`},
+		"hosts without port":                                 {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Hosts: []string{"a.example.com"}}}}, "container web: hosts: give the port"},
+		"healthcheck host with command":                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Healthcheck: &model.Healthcheck{Command: []string{"ok"}, Host: "a.example.com"}}}}, "container web: healthcheck host: only an HTTP healthcheck with path takes a host"},
+		"healthcheck host invalid":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Healthcheck: &model.Healthcheck{Path: "/up", Host: "bad host"}}}}, "container web: healthcheck host:"},
+		"healthcheck host valid":                             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Port: 80, Hosts: []string{"a.example.com", "b.example.com"}, Healthcheck: &model.Healthcheck{Path: "/up", Host: "health.example.com"}}}}, ""},
 	} {
 		done := make(chan error, 1)
 		go func() { done <- k3s.Through(nil, k3s.Cluster{}).Check(c.app) }()
@@ -462,7 +640,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 			if rng.IntN(3) > 0 {
 				c.Port = 8080
 				if rng.IntN(2) == 0 {
-					c.Host = "a.example.com"
+					c.Hosts = []string{"a.example.com"}
 				}
 				c.DefaultHost = rng.IntN(2) == 0
 			}
@@ -565,27 +743,38 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 
 func FuzzTheNamesOfAnApp(f *testing.F) {
 	long := strings.Repeat("a", 63)
-	f.Add("acme", "main", "shop", "web", "data", "nightly")
-	f.Add("kube", "system", "shop", "web", "", "")
+	f.Add("acme", "main", "shop", "web", "data", "nightly", "a.example.com", "www.a.example.com", "health.example.com")
+	f.Add("kube", "system", "shop", "web", "", "", "a.example.com", "", "")
 	for _, word := range []string{"on", "no", "yes", "off", "y", "n", "true", "null"} {
-		f.Add("acme", "main", word, word, word, word)
+		f.Add("acme", "main", word, word, word, word, word+".example.com", "www."+word+".example.com", word+".health.example.com")
 	}
-	f.Add("kube", "web", "shop", "web", "", "")
-	f.Add(long[:31], long[:31], long[:42], "web", long, long[:3])
-	f.Add(long[:31], long[:32], "shop", "web", "", "")
-	f.Add("acme", "main", long[:43], "web", "", "")
-	f.Add("acme", "main", "shop", long[:29], "", long[:11])
-	f.Add("acme", "main", "shop", long[:29], "", long[:12])
-	f.Add("Acme", "eu.prod", "1shop", "pre-start", "Data", "a/b")
-	f.Add("acme", "main", long[:20], "\x1b[31m"+long[:26], "", "")
-	f.Add("acme", "main", "shop", "web", "", "\x1b[31m"+long)
-	f.Add("acme", "main", "shop", "\x1b[31m", "data", "nightly")
-	f.Add("a\n", "\xff", "", "-", ".", "..")
-	f.Add("cert", "manager", "shop", "web", "", "")
-	f.Add("acme", "main", "", "web", "", "")
-	f.Fuzz(func(t *testing.T, project, environment, name, container, volume, cron string) {
+	f.Add("kube", "web", "shop", "web", "", "", "0x1f.0o7.example.com", "", "")
+	f.Add(long[:31], long[:31], long[:42], "web", long, long[:3], domainOf(253), "", "health.example.com")
+	f.Add(long[:31], long[:32], "shop", "web", "", "", "a.example.com", "", "")
+	f.Add("acme", "main", long[:43], "web", "", "", "a.example.com", "", "")
+	f.Add("acme", "main", "shop", long[:29], "", long[:11], "a.example.com", "b.example.com", "")
+	f.Add("acme", "main", "shop", long[:29], "", long[:12], "a.example.com", "", "")
+	f.Add("Acme", "eu.prod", "1shop", "pre-start", "Data", "a/b", "A.example.com", "", "bad host")
+	f.Add("acme", "main", long[:20], "\x1b[31m"+long[:26], "", "", "a.example.com", "", "")
+	f.Add("acme", "main", "shop", "web", "", "\x1b[31m"+long, "a.example.com", "", "")
+	f.Add("acme", "main", "shop", "\x1b[31m", "data", "nightly", "a.example.com", "", "")
+	f.Add("a\n", "\xff", "", "-", ".", "..", "", "", "")
+	f.Add("cert", "manager", "shop", "web", "", "", "a.example.com", "", "")
+	f.Add("acme", "main", "", "web", "", "", "a.example.com", "", "")
+	f.Fuzz(func(t *testing.T, project, environment, name, container, volume, cron, host1, host2, hcHost string) {
 		app := model.App{Project: project, Environment: environment, Name: name}
-		c := model.Container{Name: container, Image: "example.test/i:1", Port: 80, Host: "a.example.com", Replicas: 1, PreStart: &model.Command{Command: []string{"a"}}}
+		var hosts []string
+		if host1 != "" {
+			hosts = append(hosts, host1)
+		}
+		if host2 != "" {
+			hosts = append(hosts, host2)
+		}
+		c := model.Container{
+			Name: container, Image: "example.test/i:1", Port: 80, Hosts: hosts, Replicas: 1,
+			PreStart:    &model.Command{Command: []string{"a"}},
+			Healthcheck: &model.Healthcheck{Path: "/up", Host: hcHost},
+		}
 		if volume != "" {
 			c.Volumes = []model.Volume{{Name: volume, Path: "/d"}}
 		}
@@ -639,6 +828,53 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 					inner, _ := item.(map[string]any)["name"].(string)
 					for _, p := range validation.IsDNS1123Label(inner) {
 						problems = append(problems, "one of its "+list+", "+inner+": "+p)
+					}
+				}
+			}
+			if kind == "Deployment" {
+				containers, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "containers")
+				if len(containers) > 0 {
+					headers, _, _ := unstructured.NestedSlice(containers[0].(map[string]any), "readinessProbe", "httpGet", "httpHeaders")
+					wantHost := hcHost
+					if wantHost == "" && len(hosts) > 0 {
+						wantHost = hosts[0]
+					}
+					if wantHost == "" {
+						if len(headers) != 0 {
+							problems = append(problems, fmt.Sprintf("readiness httpHeaders=%v, want empty", headers))
+						}
+					} else if len(headers) != 1 || headers[0].(map[string]any)["name"] != "Host" || headers[0].(map[string]any)["value"] != wantHost {
+						problems = append(problems, fmt.Sprintf("readiness httpHeaders=%v, want Host=%q", headers, wantHost))
+					}
+				}
+			}
+			if kind == "Ingress" {
+				rules, _, _ := unstructured.NestedSlice(o.Object, "spec", "rules")
+				tlsEntries, _, _ := unstructured.NestedSlice(o.Object, "spec", "tls")
+				if len(rules) != len(hosts) || len(tlsEntries) != len(hosts) {
+					problems = append(problems, fmt.Sprintf("ingress has %d rules and %d tls entries, want %d", len(rules), len(tlsEntries), len(hosts)))
+				}
+				seenSecrets := map[string]bool{}
+				for i, entry := range tlsEntries {
+					m := entry.(map[string]any)
+					sec, _ := m["secretName"].(string)
+					if p := validation.IsDNS1123Subdomain(sec); len(p) > 0 {
+						problems = append(problems, "tls secret "+sec+": "+strings.Join(p, ", "))
+					}
+					if len(sec) > 63 {
+						problems = append(problems, fmt.Sprintf("tls secret %s longer than 63 characters", sec))
+					}
+					if seenSecrets[sec] {
+						problems = append(problems, "duplicate tls secret "+sec)
+					}
+					seenSecrets[sec] = true
+					if i < len(hosts) {
+						if ruleHost, _ := rules[i].(map[string]any)["host"].(string); ruleHost != hosts[i] {
+							problems = append(problems, fmt.Sprintf("rule[%d].host=%q, want %q", i, ruleHost, hosts[i]))
+						}
+						if tlsHosts, _, _ := unstructured.NestedStringSlice(m, "hosts"); !slices.Equal(tlsHosts, []string{hosts[i]}) {
+							problems = append(problems, fmt.Sprintf("tls[%d].hosts=%v, want [%s]", i, tlsHosts, hosts[i]))
+						}
 					}
 				}
 			}
@@ -759,7 +995,7 @@ func TestTwoAppsOfOneNamespaceShareNoNameButOfContainersWhoseNamesJoinAlike(t *t
 		app := func() model.App {
 			a := model.App{Project: "acme", Environment: "main", Name: name(), Domain: "c1.example.com", Secrets: map[string]string{"A": "1"}}
 			for range 1 + rng.IntN(3) {
-				c := model.Container{Name: name(), Image: "example.test/i:1", Replicas: 1, Port: 80, Host: name() + ".example.com", DefaultHost: rng.IntN(2) == 0}
+				c := model.Container{Name: name(), Image: "example.test/i:1", Replicas: 1, Port: 80, Hosts: []string{name() + ".example.com"}, DefaultHost: rng.IntN(2) == 0}
 				if rng.IntN(2) == 0 {
 					c.Volumes = []model.Volume{{Name: name(), Path: "/d"}}
 				}

@@ -66,7 +66,10 @@ func objectOf(app, container string) string { return app + "-" + container }
 func secretOf(app string) string { return app + ".secrets" }
 func recordOf(app string) string { return app + ".objects" }
 
-func tlsSecret(app, container string) string { return objectOf(app, container) + "-tls" }
+func tlsSecret(app, container, host string) string {
+	sum := sha256.Sum256([]byte(host))
+	return objectOf(app, container) + "." + hex.EncodeToString(sum[:6]) + "-tls"
+}
 
 func defaultHostName(app, container string) string {
 	return objectOf(app, container) + ".default-host"
@@ -643,8 +646,8 @@ func containerObjects(app model.App, c model.Container) []any {
 			"ports":    []any{map[string]any{"port": c.Port, "targetPort": c.Port}},
 		},
 	})
-	if c.Host != "" {
-		docs = append(docs, ingress(namespace(app), app.Name, c.Name, c.Port, name, c.Host, tlsSecret(app.Name, c.Name)))
+	if len(c.Hosts) > 0 {
+		docs = append(docs, customHostsIngress(namespace(app), app.Name, c.Name, c.Port, c.Hosts))
 	}
 	if host := app.DefaultHost(c); host != "" {
 		docs = append(docs, defaultHostIngress(namespace(app), app.Name, c.Name, c.Port, host))
@@ -652,7 +655,25 @@ func containerObjects(app model.App, c model.Container) []any {
 	return docs
 }
 
-func ingress(namespace, app, container string, port int, name, host, secret string) map[string]any {
+type hostTLS struct {
+	host, secret string
+}
+
+func ingress(namespace, app, container string, port int, name string, entries []hostTLS) map[string]any {
+	tls := make([]any, len(entries))
+	rules := make([]any, len(entries))
+	service := objectOf(app, container)
+	for i, e := range entries {
+		tls[i] = map[string]any{"hosts": []any{e.host}, "secretName": e.secret}
+		rules[i] = map[string]any{
+			"host": e.host,
+			"http": map[string]any{"paths": []any{map[string]any{
+				"path":     "/",
+				"pathType": "Prefix",
+				"backend":  map[string]any{"service": map[string]any{"name": service, "port": map[string]any{"number": int64(port)}}},
+			}}},
+		}
+	}
 	return map[string]any{
 		"apiVersion": "networking.k8s.io/v1",
 		"kind":       "Ingress",
@@ -664,29 +685,34 @@ func ingress(namespace, app, container string, port int, name, host, secret stri
 		},
 		"spec": map[string]any{
 			"ingressClassName": "traefik",
-			"tls":              []any{map[string]any{"hosts": []any{host}, "secretName": secret}},
-			"rules": []any{map[string]any{
-				"host": host,
-				"http": map[string]any{"paths": []any{map[string]any{
-					"path":     "/",
-					"pathType": "Prefix",
-					"backend":  map[string]any{"service": map[string]any{"name": objectOf(app, container), "port": map[string]any{"number": int64(port)}}},
-				}}},
-			}},
+			"tls":              tls,
+			"rules":            rules,
 		},
 	}
 }
 
+func customHostsIngress(namespace, app, container string, port int, hosts []string) map[string]any {
+	entries := make([]hostTLS, len(hosts))
+	for i, h := range hosts {
+		entries[i] = hostTLS{host: h, secret: tlsSecret(app, container, h)}
+	}
+	return ingress(namespace, app, container, port, objectOf(app, container), entries)
+}
+
 func defaultHostIngress(namespace, app, container string, port int, host string) map[string]any {
-	return ingress(namespace, app, container, port, defaultHostName(app, container), host, defaultHostSecret(app, container))
+	return ingress(namespace, app, container, port, defaultHostName(app, container), []hostTLS{{host: host, secret: defaultHostSecret(app, container)}})
 }
 
 func readiness(c model.Container) map[string]any {
 	switch h := c.Healthcheck; {
 	case h != nil && h.Path != "":
 		get := map[string]any{"path": h.Path, "port": c.Port}
-		if c.Host != "" {
-			get["httpHeaders"] = []any{map[string]any{"name": "Host", "value": c.Host}}
+		host := h.Host
+		if host == "" && len(c.Hosts) > 0 {
+			host = c.Hosts[0]
+		}
+		if host != "" {
+			get["httpHeaders"] = []any{map[string]any{"name": "Host", "value": host}}
 		}
 		return map[string]any{"httpGet": get}
 	case h != nil:

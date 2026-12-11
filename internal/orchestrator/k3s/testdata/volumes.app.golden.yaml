@@ -349,7 +349,7 @@ spec:
   tls:
     - hosts:
         - drupal.example.com
-      secretName: drupal-web-tls
+      secretName: drupal-web.2b1eb7e6bfe1-tls
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -706,6 +706,10 @@ func challenge(app, host string, presented bool) *unstructured.Unstructured {
 	}}
 }
 
+func tlsHostSecret(app, container, host string) string {
+	return strings.TrimPrefix(k3s.TLSSecret(app, container, host), app+"-")
+}
+
 func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeepsNoOtherFromBeingIssued(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -718,8 +722,9 @@ func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeep
 	go func() { done <- b.Certificate(within(t, 40*time.Second), refOf(name), []string{api, own, web}, r.tell) }()
 	r.next(t, api+": not requested yet", own+": not requested yet", web+": not requested yet")
 
+	ownSecret := tlsHostSecret(name, "web", own)
 	certs := objects.Resource(certificates).Namespace(name)
-	for _, c := range []struct{ secret, host string }{{"web-tls", own}, {"web.default-host-tls", web}} {
+	for _, c := range []struct{ secret, host string }{{ownSecret, own}, {"web.default-host-tls", web}} {
 		if _, err := certs.Create(ctx, hostCertificate(name, c.secret, c.host, false), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -738,7 +743,7 @@ func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeep
 		t.Fatal(err)
 	}
 	blocked(t, done, 3*time.Second, "with no certificate issued")
-	issue(t, name, "web-tls", own)
+	issue(t, name, ownSecret, own)
 	r.next(t, own+": issued (done)")
 	issue(t, name, "web.default-host-tls", web)
 	r.next(t, web+": issued (done)")
@@ -770,8 +775,9 @@ func TestCertificateOfHostsThatAreIssuedAlreadyTellsEachAsIssuedAtOnce(t *testin
 	b := deployer(t)
 	deploy(t, b, asking(name, "c1.example.test"))
 	own, web := name+".example.test", name+"-web.c1.example.test"
+	ownSecret := tlsHostSecret(name, "web", own)
 	certs := objects.Resource(certificates).Namespace(name)
-	for secret, host := range map[string]string{"web-tls": own, "web.default-host-tls": web} {
+	for secret, host := range map[string]string{ownSecret: own, "web.default-host-tls": web} {
 		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, true), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -817,7 +823,8 @@ func TestCertificateWhoseReadsOfTheChallengesFailStillReturnsOnceTheHostIsIssued
 	name := unique("nochallenge")
 	deploy(t, deployer(t), shop(name))
 	host := name + ".example.test"
-	if _, err := objects.Resource(certificates).Namespace(name).Create(ctx, hostCertificate(name, "web-tls", host, false), metav1.CreateOptions{}); err != nil {
+	ownSecret := tlsHostSecret(name, "web", host)
+	if _, err := objects.Resource(certificates).Namespace(name).Create(ctx, hostCertificate(name, ownSecret, host, false), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := objects.Resource(challenges).Namespace(name).Create(ctx, challenge(name, host, true), metav1.CreateOptions{}); err != nil {
@@ -833,7 +840,7 @@ func TestCertificateWhoseReadsOfTheChallengesFailStillReturnsOnceTheHostIsIssued
 	for from := reads.Load(); reads.Load() < from+2; time.Sleep(50 * time.Millisecond) {
 	}
 	blocked(t, done, time.Second, "with the certificate not issued")
-	issue(t, name, "web-tls", host)
+	issue(t, name, ownSecret, host)
 	if err := returned(t, done); err != nil {
 		t.Errorf("Certificate once it is issued: %v", err)
 	}
@@ -847,7 +854,8 @@ func TestCertificateWhoseReadOfTheChallengesHangsTellsAnIssuedHostWithinSeconds(
 	name := unique("hungchallenge")
 	deploy(t, deployer(t), shop(name))
 	host := name + ".example.test"
-	if _, err := objects.Resource(certificates).Namespace(name).Create(context.Background(), hostCertificate(name, "web-tls", host, true), metav1.CreateOptions{}); err != nil {
+	ownSecret := tlsHostSecret(name, "web", host)
+	if _, err := objects.Resource(certificates).Namespace(name).Create(context.Background(), hostCertificate(name, ownSecret, host, true), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	config := rest.CopyConfig(adminConfig)
@@ -921,8 +929,9 @@ func TestCertificateWhoseReadFailsOnceAHostIsIssuedGivesUpOnTheOtherAlone(t *tes
 	name := unique("laterunread")
 	deploy(t, deployer(t), asking(name, "c1.example.test"))
 	own, web := name+".example.test", name+"-web.c1.example.test"
+	ownSecret := tlsHostSecret(name, "web", own)
 	certs := objects.Resource(certificates).Namespace(name)
-	for secret, host := range map[string]string{"web-tls": own, "web.default-host-tls": web} {
+	for secret, host := range map[string]string{ownSecret: own, "web.default-host-tls": web} {
 		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, host == own), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -950,7 +959,8 @@ func TestCertificateInterruptedWhileItWaitsTellsEachHostNotIssuedAsFailedAndFail
 	b := deployer(t)
 	deploy(t, b, asking(name, "c1.example.test"))
 	own, web := name+".example.test", name+"-web.c1.example.test"
-	if _, err := objects.Resource(certificates).Namespace(name).Create(context.Background(), hostCertificate(name, "web-tls", own, true), metav1.CreateOptions{}); err != nil {
+	ownSecret := tlsHostSecret(name, "web", own)
+	if _, err := objects.Resource(certificates).Namespace(name).Create(context.Background(), hostCertificate(name, ownSecret, own, true), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())

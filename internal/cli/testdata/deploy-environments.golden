@@ -101,7 +101,7 @@ Waiting for web to be ready...
   worker: 1 of 1 running
 Deployed web to prod
 $ mooctl deploy dev
-Error: <app>/deploy.yaml with deploy.dev.yaml: containers: worker: host: give the port the container serves HTTP on too
+Error: <app>/deploy.yaml with deploy.dev.yaml: containers: worker: hosts: give the port the container serves HTTP on too
 $ mooctl deploy dev
 Error: <app>/deploy.dev.yaml: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>
 $ mooctl deploy dev

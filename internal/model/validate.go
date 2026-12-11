@@ -24,7 +24,7 @@ const (
 	FieldImage
 	FieldCommand
 	FieldPort
-	FieldHost
+	FieldHosts
 	FieldDefaultHost
 	FieldReplicas
 	FieldEnv
@@ -39,6 +39,7 @@ const (
 	FieldHealthcheck
 	FieldHealthcheckPath
 	FieldHealthcheckCommand
+	FieldHealthcheckHost
 	FieldStopDelay
 )
 
@@ -95,8 +96,8 @@ func (e *ValidationError) fieldLabel() string {
 		return "command"
 	case FieldPort:
 		return "port"
-	case FieldHost:
-		return "host"
+	case FieldHosts:
+		return "hosts"
 	case FieldDefaultHost:
 		return "default host"
 	case FieldReplicas:
@@ -125,6 +126,8 @@ func (e *ValidationError) fieldLabel() string {
 		return "healthcheck path"
 	case FieldHealthcheckCommand:
 		return "healthcheck command"
+	case FieldHealthcheckHost:
+		return "healthcheck host"
 	case FieldStopDelay:
 		return "stop delay"
 	default:
@@ -236,7 +239,7 @@ func CheckDefaultHosts(app App) error {
 			return refused("%v", err)
 		}
 		for _, other := range app.Containers {
-			if other.Host == host {
+			if slices.Contains(other.Hosts, host) {
 				return refused("%s is %s's host already", host, safeLabel(other.Name))
 			}
 		}
@@ -293,17 +296,20 @@ func (a App) CheckFields() error {
 		if c.Port < 0 || c.Port > 65535 {
 			return &ValidationError{Field: FieldPort, Container: c.Name, Message: "give the port the container listens on, 1 to 65535"}
 		}
-		if c.Host != "" {
-			if err := CheckHost(c.Host); err != nil {
-				return &ValidationError{Field: FieldHost, Container: c.Name, Message: err.Error()}
+		for _, h := range c.Hosts {
+			if err := CheckHost(h); err != nil {
+				return &ValidationError{Field: FieldHosts, Container: c.Name, Message: err.Error()}
 			}
 			if c.Port == 0 {
-				return &ValidationError{Field: FieldHost, Container: c.Name, Message: "give the port the container serves HTTP on too"}
+				return &ValidationError{Field: FieldHosts, Container: c.Name, Message: "give the port the container serves HTTP on too"}
 			}
-			if other, ok := hosts[c.Host]; ok {
-				return &ValidationError{Field: FieldHost, Container: c.Name, Message: fmt.Sprintf("%s is %s's already", c.Host, other)}
+			if other, ok := hosts[h]; ok {
+				if other == c.Name {
+					return &ValidationError{Field: FieldHosts, Container: c.Name, Message: fmt.Sprintf("%s is listed twice", h)}
+				}
+				return &ValidationError{Field: FieldHosts, Container: c.Name, Message: fmt.Sprintf("%s is %s's already", h, other)}
 			}
-			hosts[c.Host] = c.Name
+			hosts[h] = c.Name
 		}
 		if c.DefaultHost && c.Port == 0 {
 			return &ValidationError{Field: FieldDefaultHost, Container: c.Name, Message: "give the port the container serves HTTP on too"}
@@ -380,6 +386,12 @@ func (a App) CheckFields() error {
 				return &ValidationError{Field: FieldHealthcheckPath, Container: c.Name, Message: "give the port the container serves HTTP on too"}
 			case h.Command != nil && (len(h.Command) == 0 || h.Command[0] == ""):
 				return &ValidationError{Field: FieldHealthcheckCommand, Container: c.Name, Message: "give the program to run, and its arguments"}
+			case h.Host != "" && h.Path == "":
+				return &ValidationError{Field: FieldHealthcheckHost, Container: c.Name, Message: "only an HTTP healthcheck with path takes a host"}
+			case h.Host != "":
+				if err := CheckHost(h.Host); err != nil {
+					return &ValidationError{Field: FieldHealthcheckHost, Container: c.Name, Message: err.Error()}
+				}
 			}
 		}
 		if c.StopDelay < 0 {

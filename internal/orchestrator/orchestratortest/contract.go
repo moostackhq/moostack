@@ -40,7 +40,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 
 	shop := func(name string) model.App {
 		return model.App{Project: project, Environment: environment, Name: name, Containers: []model.Container{
-			{Name: "web", Image: "example.test/web:1", Port: 8080, Host: name + ".example.test", Replicas: 2},
+			{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{name + ".example.test"}, Replicas: 2},
 			{Name: "worker", Image: "example.test/worker:1", Command: []string{"work"}, Replicas: 1},
 		}}
 	}
@@ -676,11 +676,15 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("a default host that is another app's is refused before anything is built and by a deploy, with or without a cluster domain, and nothing changes", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		id, domain := unique("taken"), unique("c")+".example.test"
-		one := func(app, container, host string, asks bool) model.App {
-			return model.App{Project: project, Environment: environment, Name: app, Domain: domain, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Host: host, DefaultHost: asks, Replicas: 1}}}
+		one := func(app, container string, hosts []string, asks bool) model.App {
+			return model.App{Project: project, Environment: environment, Name: app, Domain: domain, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Hosts: hosts, DefaultHost: asks, Replicas: 1}}}
 		}
-		first, second := one(id+"-a", "b", "", true), one(id, "a-b", "", true)
-		holder, asker := one(id+"-holder", "web", id+"-asker-web."+domain, false), one(id+"-asker", "web", "", true)
+		first, second := one(id+"-a", "b", nil, true), one(id, "a-b", nil, true)
+		holder, asker := one(id+"-holder", "web", []string{"extra." + domain, id + "-asker-web." + domain}, false), one(id+"-asker", "web", nil, true)
+		shared := one(id+"-shared", "web", []string{"one." + id + ".example.test", "two." + id + ".example.test"}, false)
+		shared.Domain = ""
+		taker := one(id+"-taker", "web", []string{"free." + id + ".example.test", "two." + id + ".example.test"}, false)
+		taker.Domain = ""
 		for why, c := range map[string]struct {
 			there, refused model.App
 			names          string
@@ -688,10 +692,11 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			"the label of another app's container, under a domain":       {first, second, id + "-a-b"},
 			"the host of another app's container":                        {holder, asker, id + "-asker-web." + domain},
 			"a host that is the default host of another app's container": {asker, holder, id + "-asker-web." + domain},
+			"a custom host already served by another app":                {shared, taker, "two." + id + ".example.test"},
 		} {
 			deploy(t, o, c.there)
 			before, _ := state(t, o, c.there.Name)
-			deploy(t, o, one(c.refused.Name, "plain", "", false))
+			deploy(t, o, one(c.refused.Name, "plain", nil, false))
 			was, _ := state(t, o, c.refused.Name)
 			var steps []orchestrator.Step
 			for call, err := range map[string]error{
@@ -729,7 +734,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			}
 		}
 
-		quiet := one(first.Name, first.Containers[0].Name, "", false)
+		quiet := one(first.Name, first.Containers[0].Name, nil, false)
 		quiet.Environment = "other"
 		t.Cleanup(func() { o.Remove(within(t), quiet.Ref(), func(orchestrator.Progress) {}) })
 		if err := o.Deploy(within(t), quiet, func(orchestrator.Progress) {}); err != nil {
@@ -759,6 +764,95 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 		if err := o.CheckOnCluster(within(t), asker); err != nil {
 			t.Errorf("CheckOnCluster of a default host that would be another app's host under a domain, without one: %v", err)
+		}
+	})
+
+	t.Run("a container with multiple custom hosts is served at all of them, allows redeploying or moving hosts within the same app, and blocks other apps until released", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		first := unique("multi")
+		second := unique("other")
+		h1, h2 := "a."+first+".example.test", "b."+first+".example.test"
+		app1 := model.App{
+			Project: project, Environment: environment, Name: first,
+			Containers: []model.Container{
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{h1, h2}, Replicas: 1},
+				{Name: "api", Image: "example.test/web:1", Port: 8080, Replicas: 1},
+			},
+		}
+		deploy(t, o, app1)
+		if got, want := served(t, o, first), []string{h1, h2}; !slices.Equal(got, want) {
+			t.Fatalf("Apps hosts = %v, want %v", got, want)
+		}
+		if err := o.Certificate(within(t), ref(first), []string{h1, h2}, func(orchestrator.Progress) {}); err != nil {
+			t.Errorf("Certificate for multiple hosts on one container: %v", err)
+		}
+		app1.Containers[0].Hosts = []string{h1}
+		app1.Containers[1].Hosts = []string{h2}
+		if err := o.CheckOnCluster(within(t), app1); err != nil {
+			t.Errorf("CheckOnCluster moving host between containers of same app: %v", err)
+		}
+		deploy(t, o, app1)
+		app2 := model.App{
+			Project: project, Environment: "other", Name: second,
+			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{"free." + second + ".example.test", h2}, Replicas: 1}},
+		}
+		if err := o.CheckOnCluster(within(t), app2); err == nil || !strings.Contains(err.Error(), h2) || !strings.Contains(err.Error(), first) {
+			t.Errorf("CheckOnCluster from another environment claiming %s: %v", h2, err)
+		}
+		if err := o.Deploy(within(t), app2, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), h2) || !strings.Contains(err.Error(), first) {
+			t.Errorf("Deploy from another environment claiming %s: %v", h2, err)
+		}
+		app1.Containers[1].Hosts = nil
+		deploy(t, o, app1)
+		if err := o.CheckOnCluster(within(t), app2); err != nil {
+			t.Errorf("CheckOnCluster after host released: %v", err)
+		}
+	})
+
+	t.Run("Check enforces container Hosts and Healthcheck.Host invariants", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		base := func() model.App {
+			return model.App{
+				Project: project, Environment: environment, Name: unique("chk"),
+				Containers: []model.Container{{
+					Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1,
+					Hosts:       []string{"a.example.test", "b.example.test"},
+					Healthcheck: &model.Healthcheck{Path: "/up", Host: "health.example.test"},
+				}},
+			}
+		}
+		if err := o.Check(base()); err != nil {
+			t.Fatalf("Check of valid multi-host app with healthcheck.host: %v", err)
+		}
+		for why, edit := range map[string]func(*model.App){
+			"duplicate host in container": func(a *model.App) {
+				a.Containers[0].Hosts = []string{"a.example.test", "a.example.test"}
+			},
+			"duplicate host across containers": func(a *model.App) {
+				a.Containers = append(a.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Hosts: []string{"b.example.test"}, Replicas: 1})
+			},
+			"empty host entry": func(a *model.App) {
+				a.Containers[0].Hosts = []string{"a.example.test", ""}
+			},
+			"hosts without port": func(a *model.App) {
+				a.Containers[0].Port = 0
+				a.Containers[0].Healthcheck = nil
+			},
+			"healthcheck.host without path": func(a *model.App) {
+				a.Containers[0].Healthcheck = &model.Healthcheck{Host: "health.example.test"}
+			},
+			"healthcheck.host with command": func(a *model.App) {
+				a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{"ok"}, Host: "health.example.test"}
+			},
+			"healthcheck.host invalid": func(a *model.App) {
+				a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "bad host"}
+			},
+		} {
+			app := base()
+			edit(&app)
+			if err := o.Check(app); err == nil {
+				t.Errorf("Check accepted %s", why)
+			}
 		}
 	})
 
@@ -999,14 +1093,14 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("a cluster domain under which a default host is a host that is served already is refused, and what is no host name, and on an ended context, each with every default host left under the domain before", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		id, before, domain := unique("served"), unique("b")+".example.test", unique("c")+".example.test"
-		one := func(app, container, host string, asks bool) model.App {
-			return model.App{Project: project, Environment: environment, Name: app, Domain: before, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Host: host, DefaultHost: asks, Replicas: 1}}}
+		one := func(app, container string, hosts []string, asks bool) model.App {
+			return model.App{Project: project, Environment: environment, Name: app, Domain: before, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Hosts: hosts, DefaultHost: asks, Replicas: 1}}}
 		}
-		bystander := one(id+"-a", "web", "", true)
-		asker := one(id+"-asker", "web", "", true)
-		holder := one(id+"-holder", "web", id+"-asker-web."+domain, false)
-		self := one(id+"-self", "web", "", true)
-		self.Containers = append(self.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Host: id + "-self-web." + domain, Replicas: 1})
+		bystander := one(id+"-a", "web", nil, true)
+		asker := one(id+"-asker", "web", nil, true)
+		holder := one(id+"-holder", "web", []string{"other." + domain, id + "-asker-web." + domain}, false)
+		self := one(id+"-self", "web", nil, true)
+		self.Containers = append(self.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Hosts: []string{"api." + domain, id + "-self-web." + domain}, Replicas: 1})
 		deploy(t, o, bystander)
 		t.Cleanup(func() {
 			if err := o.ServeDefaultHostsUnder(within(t), ""); err != nil {
@@ -1019,9 +1113,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		under := func(app model.App) []string {
 			var hosts []string
 			for _, c := range app.Containers {
-				if c.Host != "" {
-					hosts = append(hosts, c.Host)
-				}
+				hosts = append(hosts, c.Hosts...)
 				if c.DefaultHost {
 					hosts = append(hosts, app.Name+"-"+c.Name+"."+before)
 				}
@@ -1110,7 +1202,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		for _, r := range []model.AppRef{there, here} {
 			app := shop(name)
 			app.Environment = r.Environment
-			app.Containers[0].Host = r.Environment + "." + name + ".example.test"
+			app.Containers[0].Hosts = []string{r.Environment + "." + name + ".example.test"}
 			app.Containers[0].Image = "example.test/web:" + r.Environment
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -1189,7 +1281,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		in := func(project, environment string) model.App {
 			app := shop(name)
 			app.Project, app.Environment = project, environment
-			app.Containers[0].Host = project + "." + environment + ".example.test"
+			app.Containers[0].Hosts = []string{project + "." + environment + ".example.test"}
 			return app
 		}
 		var told []orchestrator.Progress
@@ -1332,7 +1424,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 		before := in(project, kept)
 		before.Name = "a-" + name
-		before.Containers[0].Host = "a." + kept + ".example.test"
+		before.Containers[0].Hosts = []string{"a." + kept + ".example.test"}
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()

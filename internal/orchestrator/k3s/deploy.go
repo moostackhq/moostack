@@ -59,7 +59,7 @@ func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	if err != nil {
 		return err
 	}
-	if err := a.checkDefaultHosts(ctx, app); err != nil {
+	if err := a.checkHosts(ctx, app); err != nil {
 		return causeIfEnded(ctx, err)
 	}
 	_, err = a.plan(ctx, app, space, own)
@@ -123,9 +123,19 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 			return plan{}, taken(app.Ref(), entry, o.owner)
 		}
 	}
+	active := false
+	for _, entry := range p.before {
+		if strings.HasPrefix(entry, "Secret/") || strings.HasPrefix(entry, claimKind+"/") {
+			continue
+		}
+		if o, ok := there[entry]; ok && o.lost == nil && !o.leaving && !another(o) {
+			active = true
+			break
+		}
+	}
 	for _, entry := range all {
 		switch {
-		case !there[entry].leaving, another(there[entry]), has(p.made, entry) && !has(p.planned, entry):
+		case !there[entry].leaving, another(there[entry]), (has(p.made, entry) || active && there[entry].certificate) && !has(p.planned, entry):
 		case entry == record || has(p.before, entry):
 			return plan{}, fmt.Errorf("%s is being removed; remove it again, then deploy it", app.Name)
 		default:
@@ -203,9 +213,10 @@ func (l *lineage) issuer(secret, certificate string) string {
 }
 
 type held struct {
-	owner   string
-	leaving bool
-	lost    error
+	owner       string
+	leaving     bool
+	certificate bool
+	lost        error
 }
 
 func (a *api) holders(ctx context.Context, app model.AppRef, entries []string) (map[string]held, error) {
@@ -265,7 +276,9 @@ func (a *api) holders(ctx context.Context, app model.AppRef, entries []string) (
 		if whose.err != nil {
 			return nil, fmt.Errorf("reading %s: %w", entry, whose.err)
 		}
-		there[entry] = held{owner: owner, leaving: o.DeletionTimestamp != nil}
+		_, certAnn := o.GetAnnotations()[certificateAnnotation]
+		cert := appOf(o) == "" && (owner == "" || owner == app.Name) && strings.HasPrefix(entry, "Secret/") && certAnn
+		there[entry] = held{owner: owner, leaving: o.DeletionTimestamp != nil, certificate: cert}
 	}
 	return there, nil
 }
@@ -285,54 +298,81 @@ func anothers(app model.App, live *unstructured.Unstructured) error {
 	return nil
 }
 
-func (a *api) checkDefaultHosts(ctx context.Context, app model.App) error {
+func (a *api) checkHosts(ctx context.Context, app model.App) error {
 	asks := slices.ContainsFunc(app.Containers, func(c model.Container) bool { return c.DefaultHost })
-	hosts := app.Domain != "" && slices.ContainsFunc(app.Containers, func(c model.Container) bool { return c.Host != "" })
-	if !asks && !hosts {
+	custom := slices.ContainsFunc(app.Containers, func(c model.Container) bool { return len(c.Hosts) > 0 })
+	if !asks && !custom {
 		return nil
 	}
 	environments, err := a.environments(ctx)
 	if err != nil {
 		return err
 	}
-	asking, err := a.asking(ctx, environments)
-	if err != nil {
-		return err
+	var asking []asker
+	if asks || (custom && app.Domain != "") {
+		asking, err = a.asking(ctx, environments)
+		if err != nil {
+			return err
+		}
+		asking = slices.DeleteFunc(asking, func(other asker) bool { return other.app == app.Ref() })
 	}
-	asking = slices.DeleteFunc(asking, func(other asker) bool { return other.app == app.Ref() })
-	var ingresses []networkingv1.Ingress
-	if asks && app.Domain != "" {
+	var byHost map[string][]*networkingv1.Ingress
+	if custom || (asks && app.Domain != "") {
 		list, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return fmt.Errorf("listing the hosts that are served: %w", err)
 		}
-		ingresses = list.Items
+		byHost = make(map[string][]*networkingv1.Ingress, len(list.Items))
+		for n := range list.Items {
+			ing := &list.Items[n]
+			for _, r := range ing.Spec.Rules {
+				if r.Host != "" {
+					byHost[r.Host] = append(byHost[r.Host], ing)
+				}
+			}
+		}
 	}
 	whose := a.lineage(ctx, namespace(app))
+	servedByOther := func(host string) (string, error) {
+		for _, i := range byHost[host] {
+			own := i.Namespace == namespace(app) && (i.Labels[solverLabel] == "true" || whose.is(app.Ref(), i))
+			if whose.err != nil {
+				return "", whose.err
+			}
+			if own {
+				continue
+			}
+			return servedAs(environments, *i), nil
+		}
+		return "", nil
+	}
 	for _, c := range app.Containers {
-		label, host := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
+		label, defHost := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
 		for _, other := range asking {
 			theirs := model.DefaultHostLabel(other.app.Name, other.container)
 			if c.DefaultHost && theirs == label {
 				return orchestrator.LabelTaken(c.Name, label, other.app.String(), other.container)
 			}
-			if c.Host != "" && app.Domain != "" && theirs+"."+app.Domain == c.Host {
-				return orchestrator.HostTaken(c.Name, c.Host, other.app.String(), other.container)
+			if app.Domain != "" && slices.Contains(c.Hosts, theirs+"."+app.Domain) {
+				return orchestrator.HostTaken(c.Name, theirs+"."+app.Domain, other.app.String(), other.container)
 			}
 		}
-		if host == "" {
-			continue
+		for _, h := range c.Hosts {
+			owner, err := servedByOther(h)
+			if err != nil {
+				return err
+			}
+			if owner != "" {
+				return orchestrator.HostServed(c.Name, h, owner)
+			}
 		}
-		for _, i := range ingresses {
-			own := i.Namespace == namespace(app) && (i.Labels[solverLabel] == "true" || whose.is(app.Ref(), &i))
-			if whose.err != nil {
-				return whose.err
+		if defHost != "" {
+			owner, err := servedByOther(defHost)
+			if err != nil {
+				return err
 			}
-			if own {
-				continue
-			}
-			if slices.ContainsFunc(i.Spec.Rules, func(r networkingv1.IngressRule) bool { return r.Host == host }) {
-				return orchestrator.DefaultHostTaken(c.Name, host, servedAs(environments, i))
+			if owner != "" {
+				return orchestrator.DefaultHostTaken(c.Name, defHost, owner)
 			}
 		}
 	}
@@ -667,7 +707,7 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 	if err != nil {
 		return err
 	}
-	if err := a.checkDefaultHosts(ctx, app); err != nil {
+	if err := a.checkHosts(ctx, app); err != nil {
 		return err
 	}
 	_, missing, err := a.services(ctx)
@@ -683,6 +723,11 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 		}
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Applying})
+	if len(missing) > 0 {
+		if err := a.checkHosts(ctx, app); err != nil {
+			return err
+		}
+	}
 	p, err := a.plan(ctx, app, space, own)
 	if err != nil {
 		return err

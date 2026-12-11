@@ -571,7 +571,7 @@ containers:
     image: nginx:1
     replicas: 2
     port: 8080
-    host: shop.example.com
+    hosts: [shop.example.com]
     default_host: true
   db:
     image: postgres:16

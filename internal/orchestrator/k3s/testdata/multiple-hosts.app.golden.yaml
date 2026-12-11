@@ -1,0 +1,126 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: web
+  name: shop-web
+  namespace: acme-prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      moostack.dev/app: shop
+      moostack.dev/container: web
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        moostack.dev/app: shop
+        moostack.dev/container: web
+    spec:
+      containers:
+        - image: example.test/web:1
+          name: web
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              httpHeaders:
+                - name: Host
+                  value: www.shop.example.com
+              path: /healthz
+              port: 8080
+            periodSeconds: 2
+      enableServiceLinks: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: web
+    moostack.dev/default-host: "true"
+  name: shop-web
+  namespace: acme-prod
+spec:
+  ports:
+    - port: 8080
+      targetPort: 8080
+  selector:
+    moostack.dev/app: shop
+    moostack.dev/container: web
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: moostack
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: web
+  name: shop-web
+  namespace: acme-prod
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: shop.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: shop-web
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix
+    - host: www.shop.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: shop-web
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - shop.example.com
+      secretName: shop-web.951623a26f8b-tls
+    - hosts:
+        - www.shop.example.com
+      secretName: shop-web.79653cfb8122-tls
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: moostack
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: web
+  name: shop-web.default-host
+  namespace: acme-prod
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: shop-web.c1.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: shop-web
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - shop-web.c1.example.com
+      secretName: shop-web.default-host-tls

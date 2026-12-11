@@ -217,9 +217,9 @@ func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
 		"a name with a dot, with a domain":       {asking("shop.c1", "example.com", web), "web", `"shop.c1-web" isn't one label of a host name`},
 		"a name with a dot, without a domain":    {asking("shop.c1", "", web), "", ""},
 		"a name that is no label, with a domain": {asking("sh_op", "c1.example.com", web), "web", `"sh_op-web.c1.example.com" isn't a host name`},
-		"the host of another container":          {asking("shop", "c1.example.com", model.Container{Name: "api", Port: 80, Host: "shop-web.c1.example.com"}, web), "web", "shop-web.c1.example.com is api's host already"},
-		"its own host":                           {asking("shop", "c1.example.com", model.Container{Name: "web", Port: 80, Host: "shop-web.c1.example.com", DefaultHost: true}), "web", "shop-web.c1.example.com is web's host already"},
-		"that host, without a domain":            {asking("shop", "", model.Container{Name: "api", Port: 80, Host: "shop-web.c1.example.com"}, web), "", ""},
+		"the host of another container":          {asking("shop", "c1.example.com", model.Container{Name: "api", Port: 80, Hosts: []string{"api.example.com", "shop-web.c1.example.com"}}, web), "web", "shop-web.c1.example.com is api's host already"},
+		"its own host":                           {asking("shop", "c1.example.com", model.Container{Name: "web", Port: 80, Hosts: []string{"shop.example.com", "shop-web.c1.example.com"}, DefaultHost: true}), "web", "shop-web.c1.example.com is web's host already"},
+		"that host, without a domain":            {asking("shop", "", model.Container{Name: "api", Port: 80, Hosts: []string{"shop-web.c1.example.com"}}, web), "", ""},
 		"the second of two that ask":             {asking("shop", "", web, model.Container{Name: "api", DefaultHost: true}), "api", "give the port the container serves HTTP on too"},
 	} {
 		err := model.CheckDefaultHosts(c.app)
@@ -240,16 +240,21 @@ func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
 }
 
 func FuzzCheckDefaultHosts(f *testing.F) {
-	f.Add("shop", "web", "c1.example.com", 80)
-	f.Add("shop", "web", "", 80)
-	f.Add("shop", "web", "c1.example.com", 0)
-	f.Add("Shop", "web", "c1.example.com", 80)
-	f.Add("shop", "web\n---", "c1.example.com", 80)
-	f.Add("shop", "web", "c1.example.com`) || PathPrefix(`/", 80)
-	f.Add("shop.c1", "web", "example.com", 80)
-	f.Add(strings.Repeat("a", 60), "web", "c1.example.com", 80)
-	f.Fuzz(func(t *testing.T, app, container, domain string, port int) {
-		a := model.App{Name: app, Domain: domain, Containers: []model.Container{{Name: container, Port: port, DefaultHost: true}}}
+	f.Add("shop", "web", "c1.example.com", "shop.example.com", 80)
+	f.Add("shop", "web", "c1.example.com", "shop-web.c1.example.com", 80)
+	f.Add("shop", "web", "", "shop.example.com", 80)
+	f.Add("shop", "web", "c1.example.com", "", 0)
+	f.Add("Shop", "web", "c1.example.com", "", 80)
+	f.Add("shop", "web\n---", "c1.example.com", "", 80)
+	f.Add("shop", "web", "c1.example.com`) || PathPrefix(`/", "", 80)
+	f.Add("shop.c1", "web", "example.com", "", 80)
+	f.Add(strings.Repeat("a", 60), "web", "c1.example.com", "", 80)
+	f.Fuzz(func(t *testing.T, app, container, domain, customHost string, port int) {
+		var hosts []string
+		if customHost != "" {
+			hosts = []string{customHost}
+		}
+		a := model.App{Name: app, Domain: domain, Containers: []model.Container{{Name: container, Port: port, Hosts: hosts, DefaultHost: true}}}
 		if err := model.CheckDefaultHosts(a); err != nil {
 			if strings.ContainsFunc(err.Error(), unicode.IsControl) {
 				t.Fatalf("CheckDefaultHosts refusal holds a control character: %q", err)
@@ -266,10 +271,43 @@ func FuzzCheckDefaultHosts(f *testing.F) {
 			}
 			return
 		}
+		if slices.Contains(hosts, host) {
+			t.Fatalf("CheckDefaultHosts accepted default host %q colliding with custom hosts %v", host, hosts)
+		}
 		if err := model.CheckHost(host); err != nil || host != app+"-"+container+"."+domain || strings.Contains(app+container, ".") {
 			t.Fatalf("the default host %q is taken: %v", host, err)
 		}
 	})
+}
+
+func TestAppHostsReturnsCustomHostsThenDefaultHost(t *testing.T) {
+	app := model.App{Name: "shop", Domain: "c1.example.com"}
+	if got := app.Hosts(model.Container{Name: "worker"}); len(got) != 0 {
+		t.Fatalf("Hosts(worker) = %v, want empty", got)
+	}
+	if got := app.Hosts(model.Container{Name: "empty", Hosts: []string{}}); len(got) != 0 {
+		t.Fatalf("Hosts(empty) = %v, want empty", got)
+	}
+	if got := app.Hosts(model.Container{Name: "def", Port: 80, DefaultHost: true}); !slices.Equal(got, []string{"shop-def.c1.example.com"}) {
+		t.Fatalf("Hosts(def) = %v, want [shop-def.c1.example.com]", got)
+	}
+	if got := app.Hosts(model.Container{Name: "blank", Port: 80, Hosts: []string{"", "shop.example.com", ""}}); !slices.Equal(got, []string{"shop.example.com"}) {
+		t.Fatalf("Hosts(blank) = %v, want [shop.example.com]", got)
+	}
+	c := model.Container{Name: "web", Port: 80, Hosts: []string{"shop.example.com", "www.shop.example.com"}, DefaultHost: true}
+	got := app.Hosts(c)
+	want := []string{"shop.example.com", "www.shop.example.com", "shop-web.c1.example.com"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Hosts(web) = %v, want %v", got, want)
+	}
+	got[0] = "mutated.example.com"
+	if c.Hosts[0] != "shop.example.com" {
+		t.Fatalf("Hosts mutated c.Hosts: %v", c.Hosts)
+	}
+	app.Domain = ""
+	if got := app.Hosts(c); !slices.Equal(got, []string{"shop.example.com", "www.shop.example.com"}) {
+		t.Fatalf("Hosts(web, no domain) = %v, want custom hosts only", got)
+	}
 }
 
 func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
@@ -283,6 +321,30 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 	}
 	if err := valid().Check(); err != nil {
 		t.Fatalf("valid app refused: %v", err)
+	}
+	for name, edit := range map[string]func(*model.App){
+		"empty hosts slice without port": func(a *model.App) {
+			a.Containers[0].Port = 0
+			a.Containers[0].Hosts = []string{}
+		},
+		"multiple hosts with port": func(a *model.App) {
+			a.Containers[0].Hosts = []string{"shop.example.com", "www.shop.example.com"}
+		},
+		"healthcheck host with path and no custom hosts": func(a *model.App) {
+			a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "internal.example.com"}
+		},
+		"healthcheck host with path and custom hosts": func(a *model.App) {
+			a.Containers[0].Hosts = []string{"shop.example.com", "www.shop.example.com"}
+			a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "www.shop.example.com"}
+		},
+	} {
+		t.Run("valid/"+name, func(t *testing.T) {
+			app := valid()
+			edit(&app)
+			if err := app.Check(); err != nil {
+				t.Fatalf("Check() = %v, want nil", err)
+			}
+		})
 	}
 	for name, tc := range map[string]struct {
 		edit  func(*model.App)
@@ -308,9 +370,12 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"empty command arg0":        {func(a *model.App) { a.Containers[0].Command = []string{""} }, model.FieldCommand, "web", ""},
 		"negative port":             {func(a *model.App) { a.Containers[0].Port = -1 }, model.FieldPort, "web", ""},
 		"port too high":             {func(a *model.App) { a.Containers[0].Port = 65536 }, model.FieldPort, "web", ""},
-		"bad host":                  {func(a *model.App) { a.Containers[0].Host = "a b" }, model.FieldHost, "web", ""},
-		"host without port":         {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].Host = "a.example.com" }, model.FieldHost, "web", ""},
-		"duplicate host":            {func(a *model.App) { a.Containers[0].Host = "a.example.com"; a.Containers = append(a.Containers, model.Container{Name: "api", Port: 80, Host: "a.example.com"}) }, model.FieldHost, "api", ""},
+		"bad host":                     {func(a *model.App) { a.Containers[0].Hosts = []string{"a b"} }, model.FieldHosts, "web", ""},
+		"bad second host":              {func(a *model.App) { a.Containers[0].Hosts = []string{"a.example.com", "a b"} }, model.FieldHosts, "web", ""},
+		"empty host entry":             {func(a *model.App) { a.Containers[0].Hosts = []string{""} }, model.FieldHosts, "web", ""},
+		"host without port":            {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].Hosts = []string{"a.example.com"} }, model.FieldHosts, "web", ""},
+		"duplicate host in container":  {func(a *model.App) { a.Containers[0].Hosts = []string{"a.example.com", "a.example.com"} }, model.FieldHosts, "web", ""},
+		"duplicate host across app":    {func(a *model.App) { a.Containers[0].Hosts = []string{"a.example.com", "b.example.com"}; a.Containers = append(a.Containers, model.Container{Name: "api", Port: 80, Hosts: []string{"b.example.com"}}) }, model.FieldHosts, "api", ""},
 		"default host without port": {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].DefaultHost = true }, model.FieldDefaultHost, "web", ""},
 		"negative replicas":         {func(a *model.App) { a.Containers[0].Replicas = -1 }, model.FieldReplicas, "web", ""},
 		"bad env name":              {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1"}} }, model.FieldEnv, "web", ""},
@@ -345,8 +410,12 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"healthcheck both":          {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Command: []string{"a"}} }, model.FieldHealthcheck, "web", ""},
 		"healthcheck bad path":      {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "up"} }, model.FieldHealthcheckPath, "web", ""},
 		"healthcheck path no port":  {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up"} }, model.FieldHealthcheckPath, "web", ""},
-		"healthcheck empty cmd":     {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{}} }, model.FieldHealthcheckCommand, "web", ""},
-		"healthcheck empty arg0":    {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{""}} }, model.FieldHealthcheckCommand, "web", ""},
+		"healthcheck empty cmd":        {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{}} }, model.FieldHealthcheckCommand, "web", ""},
+		"healthcheck empty arg0":       {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{""}} }, model.FieldHealthcheckCommand, "web", ""},
+		"healthcheck host alone":       {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Host: "a.example.com"} }, model.FieldHealthcheck, "web", ""},
+		"healthcheck host with cmd":    {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{"ok"}, Host: "a.example.com"} }, model.FieldHealthcheckHost, "web", ""},
+		"healthcheck bad host":         {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "a b"} }, model.FieldHealthcheckHost, "web", ""},
+		"healthcheck host with bad cmd":{func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{"ok"}, Host: "a b"} }, model.FieldHealthcheckHost, "web", ""},
 		"negative stop delay":       {func(a *model.App) { a.Containers[0].StopDelay = -1 }, model.FieldStopDelay, "web", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -387,7 +456,7 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		"image":               {model.ValidationError{Field: model.FieldImage, Container: "web", Message: "bad"}, "container web: image: bad"},
 		"command":             {model.ValidationError{Field: model.FieldCommand, Container: "web", Message: "bad"}, "container web: command: bad"},
 		"port":                {model.ValidationError{Field: model.FieldPort, Container: "web", Message: "bad"}, "container web: port: bad"},
-		"host":                {model.ValidationError{Field: model.FieldHost, Container: "web", Message: "bad"}, "container web: host: bad"},
+		"hosts":               {model.ValidationError{Field: model.FieldHosts, Container: "web", Message: "bad"}, "container web: hosts: bad"},
 		"default host":        {model.ValidationError{Field: model.FieldDefaultHost, Container: "web", Message: "bad"}, "container web: default host: bad"},
 		"replicas":            {model.ValidationError{Field: model.FieldReplicas, Container: "web", Message: "bad"}, "container web: replicas: bad"},
 		"env":                 {model.ValidationError{Field: model.FieldEnv, Container: "web", Item: "A", Message: "bad"}, "container web: env: A: bad"},
@@ -402,6 +471,7 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		"healthcheck":         {model.ValidationError{Field: model.FieldHealthcheck, Container: "web", Message: "bad"}, "container web: healthcheck: bad"},
 		"healthcheck path":    {model.ValidationError{Field: model.FieldHealthcheckPath, Container: "web", Message: "bad"}, "container web: healthcheck path: bad"},
 		"healthcheck command": {model.ValidationError{Field: model.FieldHealthcheckCommand, Container: "web", Message: "bad"}, "container web: healthcheck command: bad"},
+		"healthcheck host":    {model.ValidationError{Field: model.FieldHealthcheckHost, Container: "web", Message: "bad"}, "container web: healthcheck host: bad"},
 		"stop delay":          {model.ValidationError{Field: model.FieldStopDelay, Container: "web", Message: "bad"}, "container web: stop delay: bad"},
 		"control chars":       {model.ValidationError{Field: model.FieldEnv, Container: "w\x1b", Item: "a\nb", Message: "bad"}, `container "w\x1b": env: "a\nb": bad`},
 	} {
@@ -414,15 +484,60 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 }
 
 func FuzzAppCheck(f *testing.F) {
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyDefault))
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 3, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyRecreate))
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 2, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyRolling))
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), false, 3)
-	f.Add("Acme", "main", "1shop", "Web", "nginx\r", 0, "a b", "C1.example.com", true, -1, "1BAD", "0\n3 * * *", "/", int64(-1), int64(math.MaxInt32+1), true, -1)
-	f.Fuzz(func(t *testing.T, project, env, name, cname, image string, port int, host, domain string, defHost bool, replicas int, envKey, schedule, volPath string, uid, gid int64, hasVol bool, strategy int) {
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "www.shop.example.com", "api.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyDefault), "/up", "health.example.com", "", false)
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "", "", "c1.example.com", true, 3, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyRecreate), "", "", "", false)
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "shop.example.com", "", "c1.example.com", true, 2, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyRolling), "/up", "", "", false)
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "", "shop.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyDefault), "", "health.example.com", "ok", true)
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop-web.c1.example.com", "", "", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyDefault), "", "", "", true)
+	f.Add("Acme", "main", "1shop", "Web", "nginx\r", 0, "a b", "c d", "", "C1.example.com", true, -1, "1BAD", "0\n3 * * *", "/", int64(-1), int64(math.MaxInt32+1), true, -1, "up", "a b", "ok", false)
+	f.Fuzz(func(t *testing.T, project, env, name, cname, image string, port int, host1, host2, siblingHost, domain string, defHost bool, replicas int, envKey, schedule, volPath string, uid, gid int64, hasVol bool, strategy int, hcPath, hcHost, hcCmd string, includeEmptyHost bool) {
 		var volumes []model.Volume
 		if hasVol {
 			volumes = []model.Volume{{Name: cname, Path: volPath}}
+		}
+		var hosts []string
+		if host1 != "" {
+			hosts = append(hosts, host1)
+		}
+		if host2 != "" {
+			hosts = append(hosts, host2)
+		}
+		if includeEmptyHost {
+			hosts = append(hosts, "")
+		}
+		var hc *model.Healthcheck
+		if hcPath != "" || hcHost != "" || hcCmd != "" {
+			hc = &model.Healthcheck{Path: hcPath, Host: hcHost}
+			if hcCmd != "" {
+				hc.Command = []string{hcCmd}
+			}
+		}
+		containers := []model.Container{{
+			Name:        cname,
+			Image:       image,
+			Port:        port,
+			Hosts:       hosts,
+			DefaultHost: defHost,
+			Replicas:    replicas,
+			Env:         map[string]model.Value{envKey: {Secret: envKey}},
+			Volumes:     volumes,
+			Strategy:    model.DeployStrategy(strategy),
+			PreStart:    &model.Command{Command: []string{"init"}, User: &model.User{ID: uid, Group: &gid}},
+			Cron:        []model.Cron{{Name: cname, Schedule: schedule, Command: model.Command{Command: []string{"run"}, User: &model.User{ID: uid}}}},
+			Healthcheck: hc,
+		}}
+		if siblingHost != "" {
+			siblingName := "api"
+			if cname == siblingName {
+				siblingName = "other"
+			}
+			containers = append(containers, model.Container{
+				Name:     siblingName,
+				Image:    image,
+				Port:     port,
+				Hosts:    []string{siblingHost},
+				Replicas: 1,
+			})
 		}
 		app := model.App{
 			Project:     project,
@@ -430,19 +545,7 @@ func FuzzAppCheck(f *testing.F) {
 			Name:        name,
 			Domain:      domain,
 			Secrets:     map[string]string{envKey: "v"},
-			Containers: []model.Container{{
-				Name:        cname,
-				Image:       image,
-				Port:        port,
-				Host:        host,
-				DefaultHost: defHost,
-				Replicas:    replicas,
-				Env:         map[string]model.Value{envKey: {Secret: envKey}},
-				Volumes:     volumes,
-				Strategy:    model.DeployStrategy(strategy),
-				PreStart:    &model.Command{Command: []string{"init"}, User: &model.User{ID: uid, Group: &gid}},
-				Cron:        []model.Cron{{Name: cname, Schedule: schedule, Command: model.Command{Command: []string{"run"}, User: &model.User{ID: uid}}}},
-			}},
+			Containers:  containers,
 		}
 		err := app.Check()
 		if err != nil {
@@ -468,6 +571,27 @@ func FuzzAppCheck(f *testing.F) {
 		}
 		if port < 0 || port > 65535 || replicas < 0 || (hasVol && replicas > 1) {
 			t.Fatalf("App.Check accepted invalid port=%d replicas=%d hasVol=%t", port, replicas, hasVol)
+		}
+		if len(hosts) > 0 && port == 0 {
+			t.Fatalf("App.Check accepted hosts %v without port", hosts)
+		}
+		seenHosts := map[string]bool{}
+		for _, c := range containers {
+			for _, h := range c.Hosts {
+				if model.CheckHost(h) != nil {
+					t.Fatalf("App.Check accepted invalid host %q", h)
+				}
+				if seenHosts[h] {
+					t.Fatalf("App.Check accepted duplicate host %q", h)
+				}
+				seenHosts[h] = true
+			}
+			if dh := app.DefaultHost(c); dh != "" && seenHosts[dh] {
+				t.Fatalf("App.Check accepted default host %q colliding with custom hosts", dh)
+			}
+		}
+		if hc != nil && hc.Host != "" && (hc.Path == "" || hc.Command != nil || model.CheckHost(hc.Host) != nil) {
+			t.Fatalf("App.Check accepted invalid healthcheck host %q with path %q cmd %v", hc.Host, hc.Path, hc.Command)
 		}
 		switch model.DeployStrategy(strategy) {
 		case model.StrategyDefault, model.StrategyRolling, model.StrategyRecreate:

@@ -145,15 +145,22 @@ func (f *Fake) hostTaken(app model.App) error {
 			if ref == app.Ref() {
 				continue
 			}
-			for _, other := range f.apps[ref].Containers {
+			theirsApp := f.apps[ref]
+			for _, other := range theirsApp.Containers {
 				theirs := model.DefaultHostLabel(ref.Name, other.Name)
-				switch {
-				case c.DefaultHost && other.DefaultHost && theirs == label:
+				if c.DefaultHost && other.DefaultHost && theirs == label {
 					return orchestrator.LabelTaken(c.Name, label, ref.String(), other.Name)
-				case host != "" && other.Host == host:
+				}
+				if host != "" && slices.Contains(other.Hosts, host) {
 					return orchestrator.DefaultHostTaken(c.Name, host, ref.String())
-				case c.Host != "" && app.Domain != "" && other.DefaultHost && theirs+"."+app.Domain == c.Host:
-					return orchestrator.HostTaken(c.Name, c.Host, ref.String(), other.Name)
+				}
+				for _, h := range c.Hosts {
+					if app.Domain != "" && other.DefaultHost && theirs+"."+app.Domain == h {
+						return orchestrator.HostTaken(c.Name, h, ref.String(), other.Name)
+					}
+					if slices.Contains(other.Hosts, h) || theirsApp.DefaultHost(other) == h {
+						return orchestrator.HostServed(c.Name, h, ref.String())
+					}
 				}
 			}
 		}
@@ -183,7 +190,7 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	}
 	app.Containers = slices.Clone(app.Containers)
 	for i, c := range app.Containers {
-		app.Containers[i].Volumes, app.Containers[i].Cron = slices.Clone(c.Volumes), slices.Clone(c.Cron)
+		app.Containers[i].Hosts, app.Containers[i].Volumes, app.Containers[i].Cron = slices.Clone(c.Hosts), slices.Clone(c.Volumes), slices.Clone(c.Cron)
 	}
 	f.mu.Lock()
 	if err := f.taken(app); err != nil {
@@ -812,7 +819,7 @@ func (f *Fake) ServeDefaultHostsUnder(ctx context.Context, domain string) error 
 				return err
 			}
 			for _, other := range refs {
-				if slices.ContainsFunc(f.apps[other].Containers, func(o model.Container) bool { return o.Host == host }) {
+				if slices.ContainsFunc(f.apps[other].Containers, func(o model.Container) bool { return slices.Contains(o.Hosts, host) }) {
 					return orchestrator.DefaultHostServed(ref.Name, c.Name, host, other.String())
 				}
 			}

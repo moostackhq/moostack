@@ -357,7 +357,7 @@ func shop(name string) model.App {
 	return model.App{
 		Project: projectOf(name), Environment: environmentOf(name), Name: name,
 		Containers: []model.Container{
-			{Name: "web", Image: "example.test/web:1", Port: 8080, Host: name + ".example.test", Replicas: 2, Env: map[string]model.Value{"HELLO": {Secret: "GREETING"}, "LEVEL": {Value: "info"}}},
+			{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{name + ".example.test"}, Replicas: 2, Env: map[string]model.Value{"HELLO": {Secret: "GREETING"}, "LEVEL": {Value: "info"}}},
 			{Name: "worker", Image: "example.test/worker:1", Command: []string{"work"}, Replicas: 1},
 		},
 		Secrets: map[string]string{"GREETING": "hi"},
@@ -456,7 +456,7 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ingress.Annotations["cert-manager.io/cluster-issuer"] != "moostack" || ingress.Spec.Rules[0].Host != name+".example.test" || ingress.Spec.TLS[0].SecretName != name+"-web-tls" {
+	if ingress.Annotations["cert-manager.io/cluster-issuer"] != "moostack" || ingress.Spec.Rules[0].Host != name+".example.test" || ingress.Spec.TLS[0].SecretName != k3s.TLSSecret(name, "web", name+".example.test") {
 		t.Errorf("the Ingress: %+v, %+v", ingress.Annotations, ingress.Spec)
 	}
 }
@@ -1163,10 +1163,11 @@ func TestADeployNamesEachOfTheClustersServicesThatIsntReady(t *testing.T) {
 }
 
 func certificate(app, status, message string) *unstructured.Unstructured {
+	host := app + ".example.test"
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-		"metadata": map[string]any{"name": app + "-web-tls", "namespace": app},
-		"spec":     map[string]any{"dnsNames": []any{app + ".example.test"}},
+		"metadata": map[string]any{"name": k3s.TLSSecret(app, "web", host), "namespace": app},
+		"spec":     map[string]any{"dnsNames": []any{host}},
 		"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": status, "message": message}}},
 	}}
 }
@@ -1203,7 +1204,7 @@ func TestCertificateWaitsUntilTheHostsCertificateIsIssued(t *testing.T) {
 	}()
 	blocked(t, done, 3*time.Second, "with the certificate not issued")
 	issued := certificate(name, "True", "issued")
-	current, err := certs.Get(ctx, name+"-web-tls", metav1.GetOptions{})
+	current, err := certs.Get(ctx, k3s.TLSSecret(name, "web", host), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1558,7 +1559,7 @@ func objectsOf(app model.App) []string {
 		if c.Port != 0 {
 			names = append(names, "Service/"+c.Name)
 		}
-		if c.Host != "" {
+		if len(c.Hosts) > 0 {
 			names = append(names, "Ingress.networking.k8s.io/"+c.Name)
 		}
 	}
@@ -1599,7 +1600,7 @@ func deployFailingAtEachRequest(t *testing.T, answered bool) {
 					return
 				}
 				second := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{
-					{Name: "api", Image: "example.test/api:1", Port: 9000, Host: "api." + name + ".example.test", Replicas: 1},
+					{Name: "api", Image: "example.test/api:1", Port: 9000, Hosts: []string{"api." + name + ".example.test"}, Replicas: 1},
 					{Name: "worker", Image: "example.test/worker:2", Replicas: 1},
 				}}
 				var requests int
@@ -1692,7 +1693,7 @@ func TestSequencesOfDeploysMatchAModel(t *testing.T) {
 		for range 6 {
 			app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name}
 			for _, c := range []model.Container{
-				{Name: "web", Image: "example.test/web:1", Port: 8080, Host: name + ".example.test", Replicas: 1},
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{name + ".example.test"}, Replicas: 1},
 				{Name: "api", Image: "example.test/api:1", Port: 9000, Replicas: 1},
 				{Name: "worker", Image: "example.test/worker:1", Replicas: 1},
 			} {
@@ -2533,7 +2534,7 @@ func asking(name, domain string) model.App {
 	return model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Domain: domain, Containers: []model.Container{
 		{Name: "api", Image: "example.test/api:1", Port: 8080, DefaultHost: true, Replicas: 1},
 		{Name: "cache", Image: "example.test/cache:1", Port: 6379, Replicas: 1},
-		{Name: "web", Image: "example.test/web:1", Port: 8080, Host: name + ".example.test", DefaultHost: true, Replicas: 1},
+		{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{name + ".example.test"}, DefaultHost: true, Replicas: 1},
 	}}
 }
 
@@ -2608,7 +2609,7 @@ func TestTheIngressOfADefaultHostKeepsItsCertificateInASecretOfItsOwn(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if own.Spec.Rules[0].Host != name+".example.test" || own.Spec.TLS[0].SecretName != name+"-web-tls" || len(own.Spec.Rules) != 1 || len(own.Spec.TLS) != 1 {
+	if own.Spec.Rules[0].Host != name+".example.test" || own.Spec.TLS[0].SecretName != k3s.TLSSecret(name, "web", name+".example.test") || len(own.Spec.Rules) != 1 || len(own.Spec.TLS) != 1 {
 		t.Errorf("the Ingress of web's own host: %+v", own.Spec)
 	}
 	i, err := ingresses.Get(ctx, name+"-web.default-host", metav1.GetOptions{})
@@ -2661,30 +2662,35 @@ func TestADefaultHostThatIsAnotherAppsIsRefusedWithNothingApplied(t *testing.T) 
 	t.Parallel()
 	b := deployer(t)
 	id := unique("taken")
-	one := func(app, container, host string, asks bool) model.App {
-		return model.App{Project: projectOf(app), Environment: environmentOf(app), Name: app, Domain: "c1.example.test", Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Host: host, DefaultHost: asks, Replicas: 1}}}
+	one := func(app, container string, hosts []string, asks bool) model.App {
+		return model.App{Project: projectOf(app), Environment: environmentOf(app), Name: app, Domain: "c1.example.test", Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Hosts: hosts, DefaultHost: asks, Replicas: 1}}}
 	}
 	ingress := "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: front}\nspec:\n  rules:\n    - host: " + id + "-own-web.c1.example.test\n      http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: web, port: {number: 80}}}}]}"
 	for why, c := range map[string]struct {
-		there, refused model.App
-		want           string
-		beside         string
+		there, refused    model.App
+		want              string
+		beside            string
+		refusedNoDomain   bool
 	}{
 		"the label of another app's container": {
-			one(id+"-a", "b", "", true), one(id, "a-b", "", true),
-			"containers: a-b: default_host: " + id + "-a-b is the default host of " + refOf(id+"-a").String() + "'s b already; rename the app or the container", "",
+			one(id+"-a", "b", nil, true), one(id, "a-b", nil, true),
+			"containers: a-b: default_host: " + id + "-a-b is the default host of " + refOf(id+"-a").String() + "'s b already; rename the app or the container", "", true,
 		},
 		"the host of another app's container": {
-			one(id+"-holder", "web", id+"-asker-web.c1.example.test", false), one(id+"-asker", "web", "", true),
-			"containers: web: default_host: " + id + "-asker-web.c1.example.test is a host of " + refOf(id+"-holder").String() + " already; rename the app or the container", "",
+			one(id+"-holder", "web", []string{"other." + id + ".example.test", id + "-asker-web.c1.example.test"}, false), one(id+"-asker", "web", nil, true),
+			"containers: web: default_host: " + id + "-asker-web.c1.example.test is a host of " + refOf(id+"-holder").String() + " already; rename the app or the container", "", false,
 		},
 		"a host that is the default host of another app's container": {
-			one(id+"-owner", "web", "", true), one(id+"-squat", "web", id+"-owner-web.c1.example.test", false),
-			"containers: web: host: " + id + "-owner-web.c1.example.test is the default host of " + refOf(id+"-owner").String() + "'s web already; give another host", "",
+			one(id+"-owner", "web", nil, true), one(id+"-squat", "web", []string{id + "-owner-web.c1.example.test"}, false),
+			"containers: web: hosts: " + id + "-owner-web.c1.example.test is the default host of " + refOf(id+"-owner").String() + "'s web already; give another host", "", true,
+		},
+		"a custom host already served by another app": {
+			one(id+"-first", "web", []string{"a." + id + ".example.test", "b." + id + ".example.test"}, false), one(id+"-second", "web", []string{"b." + id + ".example.test"}, false),
+			"containers: web: hosts: b." + id + ".example.test is a host of " + refOf(id+"-first").String() + " already; give another host", "", true,
 		},
 		"a host of an Ingress that carries another app's label": {
-			web(id+"-labelled", 1), one(id+"-own", "web", "", true),
-			"containers: web: default_host: " + id + "-own-web.c1.example.test is a host of " + refOf(id+"-labelled").String() + " already; rename the app or the container", ingress,
+			web(id+"-labelled", 1), one(id+"-own", "web", nil, true),
+			"containers: web: default_host: " + id + "-own-web.c1.example.test is a host of " + refOf(id+"-labelled").String() + " already; rename the app or the container", ingress, false,
 		},
 	} {
 		deploy(t, b, c.there)
@@ -2709,8 +2715,8 @@ func TestADefaultHostThatIsAnotherAppsIsRefusedWithNothingApplied(t *testing.T) 
 		withoutDomain := c.refused
 		withoutDomain.Domain = ""
 		err := b.CheckOnCluster(within(t, time.Minute), withoutDomain)
-		if labelled := strings.Contains(c.want, "default_host: ") && strings.Contains(c.want, "is the default host of"); labelled != (err != nil) {
-			t.Errorf("CheckOnCluster of %s on a cluster without a domain: %v, want a refusal only of a label", why, err)
+		if c.refusedNoDomain != (err != nil) {
+			t.Errorf("CheckOnCluster of %s on a cluster without a domain: %v, want refused=%t", why, err, c.refusedNoDomain)
 		}
 	}
 }
@@ -2932,7 +2938,7 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 			}
 		}
 	}()
-	asked, own := map[string][]string{}, map[string][]string{}
+	asked, own, served := map[string][]string{}, map[string][]string{}, map[string][]string{}
 	rng := rand.New(rand.NewPCG(7, 15))
 	t.Logf("the generator's seed is 7, 15")
 	refusals := map[bool]int{}
@@ -2945,12 +2951,13 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 			}
 			delete(asked, app.Name)
 			delete(own, app.Name)
+			delete(served, app.Name)
 			continue
 		}
 		if rng.IntN(3) > 0 {
 			app.Domain = domain
 		}
-		var labels, hosts []string
+		var labels, hosts, at []string
 		for _, name := range containers {
 			if rng.IntN(2) == 0 {
 				continue
@@ -2963,15 +2970,19 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 				if other == app.Name {
 					break
 				}
-				c.Host = other + "-" + containers[rng.IntN(len(containers))] + "." + domain
-				if slices.Contains(hosts, c.Host) {
-					c.Host = ""
+				h := other + "-" + containers[rng.IntN(len(containers))] + "." + domain
+				if slices.Contains(hosts, h) {
 					break
 				}
-				hosts = append(hosts, c.Host)
+				c.Hosts = []string{h}
+				hosts = append(hosts, h)
+				at = append(at, h)
 			default:
 				c.DefaultHost = true
 				labels = append(labels, app.Name+"-"+name)
+				if app.Domain != "" {
+					at = append(at, app.Name+"-"+name+"."+domain)
+				}
 			}
 			app.Containers = append(app.Containers, c)
 		}
@@ -2990,7 +3001,7 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 				taken = taken || slices.Contains(asked[other], label) || app.Domain != "" && slices.Contains(own[other], label+"."+domain)
 			}
 			for _, host := range hosts {
-				taken = taken || app.Domain != "" && slices.Contains(asked[other], strings.TrimSuffix(host, "."+domain))
+				taken = taken || slices.Contains(served[other], host) || app.Domain != "" && slices.Contains(asked[other], strings.TrimSuffix(host, "."+domain))
 			}
 		}
 		checked := b.CheckOnCluster(within(t, time.Minute), app)
@@ -3000,7 +3011,7 @@ func TestNoTwoContainersOfAClusterShareADefaultHostsLabel(t *testing.T) {
 		}
 		refusals[taken]++
 		if !taken {
-			asked[app.Name], own[app.Name] = labels, hosts
+			asked[app.Name], own[app.Name], served[app.Name] = labels, hosts, at
 		}
 		seen := map[string]string{}
 		for _, name := range apps {
@@ -3120,7 +3131,11 @@ func TestADomainUnderWhichADefaultHostIsServedAlreadyIsRefusedWithNothingChanged
 	b := deployer(t)
 	id := unique("served")
 	one := func(app, container, host string, asks bool) model.App {
-		return model.App{Project: projectOf(app), Environment: environmentOf(app), Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Host: host, DefaultHost: asks, Replicas: 1}}}
+		var hosts []string
+		if host != "" {
+			hosts = []string{host}
+		}
+		return model.App{Project: projectOf(app), Environment: environmentOf(app), Name: app, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Hosts: hosts, DefaultHost: asks, Replicas: 1}}}
 	}
 	bystander, asker := one(id+"-a", "web", "", true), one(id+"-asker", "web", "", true)
 	deploy(t, b, bystander)
@@ -3261,7 +3276,7 @@ func TestADomainThatIsRefusedOrFailsLeavesEveryDefaultHostUnderTheDomainBefore(t
 	if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err != nil {
 		t.Fatal(err)
 	}
-	holder := model.App{Project: projectOf(name + "-holder"), Environment: environmentOf(name + "-holder"), Name: name + "-holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Host: name + "-web.c2.example.test", Replicas: 1}}}
+	holder := model.App{Project: projectOf(name + "-holder"), Environment: environmentOf(name + "-holder"), Name: name + "-holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{name + "-web.c2.example.test"}, Replicas: 1}}}
 	deploy(t, b, holder)
 	hosts, listed := hostsOf(t, b, name), record(t, name)
 	given, _ := ingressOf(t, name, "api.default-host")
@@ -3528,12 +3543,12 @@ func TestSequencesOfDomainsDeploysAndRemovalsMatchAModel(t *testing.T) {
 				c := model.Container{Name: container, Image: "example.test/web:1", Port: 8080, Replicas: 1}
 				switch rng.IntN(3) {
 				case 0:
-					c.Host = apps[rng.IntN(len(apps))] + "-" + containers[rng.IntN(len(containers))] + "." + domains[1+rng.IntN(2)]
-					if slices.Contains(hosts, c.Host) {
-						c.Host = ""
+					h := apps[rng.IntN(len(apps))] + "-" + containers[rng.IntN(len(containers))] + "." + domains[1+rng.IntN(2)]
+					if slices.Contains(hosts, h) {
 						break
 					}
-					hosts = append(hosts, c.Host)
+					c.Hosts = []string{h}
+					hosts = append(hosts, h)
 				case 1:
 					c.DefaultHost = true
 					labels = append(labels, name+"-"+container)
@@ -3849,7 +3864,7 @@ func TestAnAppDeployedToTwoEnvironmentsOfItsProjectIsTwoApps(t *testing.T) {
 		kubelet(t, ns)
 		app := web("web", 1)
 		app.Project, app.Environment = project, environment
-		app.Containers[0].Port, app.Containers[0].Host = 80, environment+"."+project+".example.test"
+		app.Containers[0].Port, app.Containers[0].Hosts = 80, []string{environment + "." + project + ".example.test"}
 		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Deploy to %s: %v", environment, err)
 		}
@@ -4057,8 +4072,9 @@ spec:
 	}
 	recordedIn(t, ns, "data", withClaims, ingress, fmt.Sprintf(wide, "one"))
 	recordedIn(t, ns, "keeps", fmt.Sprintf(wide, "two"))
+	shopTLS, blogTLS := k3s.TLSSecret("shop", "web", "shop.example.test"), k3s.TLSSecret("blog", "web", "blog.example.test")
 	issued := map[string]string{"cert-manager.io/certificate-name": "x"}
-	for name, annotations := range map[string]map[string]string{"shop-web-tls": issued, "blog-web-tls": issued, "wildcard": issued, "brought": nil} {
+	for name, annotations := range map[string]map[string]string{shopTLS: issued, blogTLS: issued, "wildcard": issued, "brought": nil} {
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: annotations}}
 		if _, err := admin.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -4097,7 +4113,8 @@ spec:
 		slices.Sort(names)
 		return names
 	}
-	all := []string{"claim/data-db-0", "claim/data-db-1", "claim/data-db-old", "secret/blog-web-tls", "secret/blog.secrets", "secret/brought", "secret/shop-web-tls", "secret/shop.secrets", "secret/wildcard"}
+	all := []string{"claim/data-db-0", "claim/data-db-1", "claim/data-db-old", "secret/" + blogTLS, "secret/blog.secrets", "secret/brought", "secret/" + shopTLS, "secret/shop.secrets", "secret/wildcard"}
+	slices.Sort(all)
 	for deadline := time.Now().Add(30 * time.Second); !slices.Equal(named(), all); time.Sleep(200 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("before the removals the namespace has %q, want %q", named(), all)
@@ -4109,8 +4126,10 @@ spec:
 			t.Fatalf("Remove of %s: %v", app.Name, err)
 		}
 	}
-	if got, want := named(), []string{"claim/data-db-old", "secret/blog-web-tls", "secret/blog.secrets", "secret/brought", "secret/wildcard"}; !slices.Equal(got, want) {
-		t.Errorf("after the removals the namespace has %q, want %q", got, want)
+	wantLeft := []string{"claim/data-db-old", "secret/" + blogTLS, "secret/blog.secrets", "secret/brought", "secret/wildcard"}
+	slices.Sort(wantLeft)
+	if got := named(); !slices.Equal(got, wantLeft) {
+		t.Errorf("after the removals the namespace has %q, want %q", got, wantLeft)
 	}
 	if after := versions(t, ns, "blog"); !maps.Equal(after, before) {
 		t.Errorf("the removals changed the objects of blog from\n%v to\n%v", before, after)
@@ -4432,7 +4451,8 @@ func TestARemovalRunAgainLeavesACertificatesSecretAnotherAppsIngressNamesSinceTh
 	if err := b.Deploy(within(t, time.Minute), going, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "shop-web-tls", Annotations: map[string]string{"cert-manager.io/certificate-name": "x"}}}
+	shopTLS := k3s.TLSSecret("shop", "web", "shop.example.test")
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: shopTLS, Annotations: map[string]string{"cert-manager.io/certificate-name": "x"}}}
 	if _, err := admin.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -4440,10 +4460,10 @@ func TestARemovalRunAgainLeavesACertificatesSecretAnotherAppsIngressNamesSinceTh
 		t.Fatal("Remove whose deletions fail: no error")
 	}
 	m, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("shop"), metav1.GetOptions{})
-	if err != nil || !strings.Contains(m.Data["objects"], "Secret/shop-web-tls") {
+	if err != nil || !strings.Contains(m.Data["objects"], "Secret/"+shopTLS) {
 		t.Fatalf("the record after the failed removal: %v, %q; want it to list the certificate's Secret", err, m.Data["objects"])
 	}
-	const uses = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: uses}\nspec:\n  tls: [{hosts: [uses.example.test], secretName: shop-web-tls}]\n  rules: [{host: uses.example.test}]"
+	uses := "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: uses}\nspec:\n  tls: [{hosts: [uses.example.test], secretName: " + shopTLS + "}]\n  rules: [{host: uses.example.test}]"
 	if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("other", 1)), func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -4451,7 +4471,7 @@ func TestARemovalRunAgainLeavesACertificatesSecretAnotherAppsIngressNamesSinceTh
 	if err := b.Remove(within(t, time.Minute), going.Ref(), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove again: %v", err)
 	}
-	if s, err := admin.CoreV1().Secrets(ns).Get(ctx, "shop-web-tls", metav1.GetOptions{}); err != nil || s.DeletionTimestamp != nil {
+	if s, err := admin.CoreV1().Secrets(ns).Get(ctx, shopTLS, metav1.GetOptions{}); err != nil || s.DeletionTimestamp != nil {
 		t.Errorf("the Secret another app's Ingress names since: %v, want it left", err)
 	}
 	if _, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf("shop"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -4578,7 +4598,7 @@ func TestADeployUnchangedLeavesACertificatesSecretThatCarriesTheAppsLabel(t *tes
 	b := deployer(t)
 	deploy(t, b, shop(name))
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
-		Name: name + "-web-tls", Labels: map[string]string{appLabel: name}, Annotations: map[string]string{"cert-manager.io/certificate-name": "x"},
+		Name: k3s.TLSSecret(name, "web", name+".example.test"), Labels: map[string]string{appLabel: name}, Annotations: map[string]string{"cert-manager.io/certificate-name": "x"},
 	}}
 	created, err := admin.CoreV1().Secrets(name).Create(context.Background(), secret, metav1.CreateOptions{})
 	if err != nil {
@@ -4715,8 +4735,9 @@ func TestACertificatesSecretWithTheAppsLabelThatAnotherAppsIngressNamesIsLeftByA
 	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
+	shopTLS := k3s.TLSSecret("shop", "web", "shop.example.test")
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
-		Name: "shop-web-tls", Labels: map[string]string{appLabel: "shop"}, Annotations: map[string]string{"cert-manager.io/certificate-name": "x"},
+		Name: shopTLS, Labels: map[string]string{appLabel: "shop"}, Annotations: map[string]string{"cert-manager.io/certificate-name": "x"},
 	}}
 	created, err := admin.CoreV1().Secrets(ns).Create(ctx, secret, metav1.CreateOptions{})
 	if err != nil {
@@ -4725,7 +4746,7 @@ func TestACertificatesSecretWithTheAppsLabelThatAnotherAppsIngressNamesIsLeftByA
 	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	const uses = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: uses}\nspec:\n  tls: [{hosts: [uses.example.test], secretName: shop-web-tls}]\n  rules: [{host: uses.example.test}]"
+	uses := "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: uses}\nspec:\n  tls: [{hosts: [uses.example.test], secretName: " + shopTLS + "}]\n  rules: [{host: uses.example.test}]"
 	if err := b.Deploy(within(t, time.Minute), inEnvironment(ns, web("other", 1)), func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -4737,7 +4758,7 @@ func TestACertificatesSecretWithTheAppsLabelThatAnotherAppsIngressNamesIsLeftByA
 			t.Errorf("the Secret another app's Ingress names, after %s: %v, want it left", after, err)
 		}
 	}
-	first.Containers[0].Host = ""
+	first.Containers[0].Hosts = nil
 	if err := b.Deploy(within(t, time.Minute), first, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -7663,13 +7684,14 @@ func TestARemovalLeavesASecretThatTheAppsIngressNamesAndAnotherAppsCertificateIs
 	kubelet(t, ns)
 	b := deployer(t)
 	with, without := inEnvironment(ns, web("one", 1)), inEnvironment(ns, web("one", 1))
-	with.Containers[0].Port, with.Containers[0].Host = 8080, "front.example.test"
+	with.Containers[0].Port, with.Containers[0].Hosts = 8080, []string{"front.example.test"}
 	if err := b.Deploy(within(t, time.Minute), with, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	certificateInto(t, ns, "front", "one-web-tls", map[string]string{appLabel: "two"}, nil)
+	frontTLS := k3s.TLSSecret("one", "web", "front.example.test")
+	certificateInto(t, ns, "front", frontTLS, map[string]string{appLabel: "two"}, nil)
 	issued, err := admin.CoreV1().Secrets(ns).Create(ctx, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "one-web-tls", Annotations: map[string]string{"cert-manager.io/certificate-name": "front"}},
+		ObjectMeta: metav1.ObjectMeta{Name: frontTLS, Annotations: map[string]string{"cert-manager.io/certificate-name": "front"}},
 		Data:       map[string][]byte{"tls.crt": []byte("theirs")},
 	}, metav1.CreateOptions{})
 	if err != nil {
@@ -7683,7 +7705,7 @@ func TestARemovalLeavesASecretThatTheAppsIngressNamesAndAnotherAppsCertificateIs
 	if err := b.Remove(within(t, time.Minute), with.Ref(), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	if now, err := admin.CoreV1().Secrets(ns).Get(ctx, "one-web-tls", metav1.GetOptions{}); err != nil || now.UID != issued.UID || now.ResourceVersion != issued.ResourceVersion {
+	if now, err := admin.CoreV1().Secrets(ns).Get(ctx, frontTLS, metav1.GetOptions{}); err != nil || now.UID != issued.UID || now.ResourceVersion != issued.ResourceVersion {
 		t.Errorf("the Secret that another app's certificate issues, after the removal of the app whose Ingress names it: %v, %+v; want it as it was issued", err, now)
 	}
 }
@@ -8764,5 +8786,108 @@ func TestARemovalOfAnAppRecordedAnewSinceItWasFoundLeavesItAndSaysToRunAgain(t *
 		if _, err := maps.Get(context.Background(), kept, metav1.GetOptions{}); err != nil {
 			t.Errorf("after it the ConfigMap %s of the app recorded anew: %v, want it left", kept, err)
 		}
+	}
+}
+
+func TestMultipleHostsOnOneContainerApplyReorderDropWaitCertificatesAndRemoveCleanly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ns := unique("mhost")
+	cleared(t, ns)
+	b := deployer(t)
+	h1, h2, h3 := "a."+ns+".example.test", "b."+ns+".example.test", "c."+ns+".example.test"
+	app := model.App{
+		Project: projectOf(ns), Environment: environmentOf(ns), Name: ns, Domain: "c1.example.test",
+		Containers: []model.Container{
+			{
+				Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1,
+				Hosts: []string{h1, h2}, DefaultHost: true,
+				Healthcheck: &model.Healthcheck{Path: "/up", Host: h2},
+			},
+			{Name: "api", Image: "example.test/api:1", Port: 8080, Replicas: 1},
+		},
+	}
+	kubelet(t, ns)
+	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy multi-host app: %v", err)
+	}
+	hDef := ns + "-web.c1.example.test"
+	if got, want := hostsOf(t, b, ns), []string{h1, h2, hDef}; !slices.Equal(got, want) {
+		t.Fatalf("Apps hosts = %v, want %v", got, want)
+	}
+	ing, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, ns+"-web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get web ingress: %v", err)
+	}
+	s1, s2, s3 := k3s.TLSSecret(ns, "web", h1), k3s.TLSSecret(ns, "web", h2), k3s.TLSSecret(ns, "web", h3)
+	sDef := ns + "-web.default-host-tls"
+	if len(ing.Spec.TLS) != 2 || ing.Spec.TLS[0].SecretName != s1 || ing.Spec.TLS[1].SecretName != s2 {
+		t.Fatalf("web TLS = %+v, want [%s %s]", ing.Spec.TLS, s1, s2)
+	}
+	secrets := admin.CoreV1().Secrets(ns)
+	for _, s := range []string{s1, s2, sDef} {
+		if _, err := secrets.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: s, Annotations: map[string]string{"cert-manager.io/certificate-name": s},
+		}}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	otherIng := &networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{Name: "other-web", Labels: map[string]string{appLabel: "other"}},
+		Spec: networkingv1.IngressSpec{
+			TLS:   []networkingv1.IngressTLS{{Hosts: []string{"other." + ns + ".example.test"}, SecretName: s2}},
+			Rules: []networkingv1.IngressRule{{Host: "other." + ns + ".example.test"}},
+		},
+	}
+	if _, err := admin.NetworkingV1().Ingresses(ns).Create(ctx, otherIng, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	defer admin.NetworkingV1().Ingresses(ns).Delete(ctx, otherIng.Name, metav1.DeleteOptions{})
+
+	app.Containers[0].Hosts = []string{h2, h3}
+	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy dropping h1: %v", err)
+	}
+	if _, err := secrets.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: s3, Annotations: map[string]string{"cert-manager.io/certificate-name": s3},
+	}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secrets.Patch(ctx, s1, types.MergePatchType, []byte(`{"metadata":{"finalizers":["example.test/held"]}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		secrets.Patch(ctx, s1, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+	})
+	if err := secrets.Delete(ctx, s1, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	app.Containers[0].Hosts = []string{h2}
+	app.Containers[1].Hosts = []string{h3}
+	if err := b.CheckOnCluster(within(t, time.Minute), app); err != nil {
+		t.Fatalf("CheckOnCluster while dropped-host secret is terminating: %v", err)
+	}
+	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy moving h3 while dropped-host secret is terminating: %v", err)
+	}
+	if _, err := secrets.Patch(ctx, s1, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	s3Api := k3s.TLSSecret(ns, "api", h3)
+	if _, err := secrets.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: s3Api, Annotations: map[string]string{"cert-manager.io/certificate-name": s3Api},
+	}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Remove multi-host app: %v", err)
+	}
+	for _, gone := range []string{s3, s3Api, sDef} {
+		if _, err := secrets.Get(ctx, gone, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Errorf("Secret %s after Remove: %v, want NotFound", gone, err)
+		}
+	}
+	if s, err := secrets.Get(ctx, s2, metav1.GetOptions{}); err != nil || s.DeletionTimestamp != nil {
+		t.Errorf("shared Secret %s after Remove: %v, want kept", s2, err)
 	}
 }

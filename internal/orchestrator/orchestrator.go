@@ -147,7 +147,11 @@ func DefaultHostTaken(container, host, app string) error {
 }
 
 func HostTaken(container, host, app, other string) error {
-	return fmt.Errorf("containers: %s: host: %s is the default host of %s's %s already; give another host", container, host, app, other)
+	return fmt.Errorf("containers: %s: hosts: %s is the default host of %s's %s already; give another host", container, host, app, other)
+}
+
+func HostServed(container, host, app string) error {
+	return fmt.Errorf("containers: %s: hosts: %s is a host of %s already; give another host", container, host, app)
 }
 
 func DefaultHostServed(app, container, host, other string) error {
