@@ -407,9 +407,13 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"missing secret ref":        {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A": {Secret: "B"}} }, model.FieldEnv, "web", "A"},
 		"value and secret both set": {func(a *model.App) { a.Secrets = map[string]string{"B": "1"}; a.Containers[0].Env = map[string]model.Value{"A": {Value: "x", Secret: "B"}} }, model.FieldEnv, "web", "A"},
 		"bad volume name":           {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "Data", Path: "/d"}} }, model.FieldVolumes, "web", ""},
+		"volume name too long":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: strings.Repeat("a", 64), Path: "/d"}} }, model.FieldVolumes, "web", ""},
 		"duplicate volume name":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}} }, model.FieldVolumes, "web", "d"},
 		"relative volume path":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "data"}} }, model.FieldVolumes, "web", "d"},
 		"root volume path":          {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/"}} }, model.FieldVolumes, "web", "d"},
+		"unclean trailing slash":    {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/data/"}} }, model.FieldVolumes, "web", "d"},
+		"unclean dotdot path":       {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/a/../b"}} }, model.FieldVolumes, "web", "d"},
+		"unclean double slash":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "//data"}} }, model.FieldVolumes, "web", "d"},
 		"duplicate volume path":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "a", Path: "/d"}, {Name: "b", Path: "/d"}} }, model.FieldVolumes, "web", "b"},
 		"volume two replicas":          {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2 }, model.FieldReplicas, "web", ""},
 		"volume two replicas rolling":  {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2; a.Containers[0].Strategy = model.StrategyRolling }, model.FieldReplicas, "web", ""},
@@ -840,6 +844,86 @@ func TestAppCheckAcceptsRollingAndRecreateOnAllContainers(t *testing.T) {
 				t.Errorf("Check() = %v, want nil", err)
 			}
 		})
+	}
+}
+
+func TestAppVolumes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		app  model.App
+		want []string
+	}{
+		"no containers": {
+			app:  model.App{Project: "acme", Environment: "main", Name: "shop"},
+			want: nil,
+		},
+		"no volumes": {
+			app: model.App{
+				Project: "acme", Environment: "main", Name: "shop",
+				Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
+			},
+			want: nil,
+		},
+		"shared and distinct volumes sorted and deduplicated": {
+			app: model.App{
+				Project: "acme", Environment: "main", Name: "shop",
+				Containers: []model.Container{
+					{Name: "web", Image: "nginx:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/app/uploads"}, {Name: "cache", Path: "/cache"}}},
+					{Name: "worker", Image: "worker:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/data/uploads"}, {Name: "assets", Path: "/assets"}}},
+				},
+			},
+			want: []string{"assets", "cache", "uploads"},
+		},
+		"skips empty volume names": {
+			app: model.App{
+				Project: "acme", Environment: "main", Name: "shop",
+				Containers: []model.Container{
+					{Name: "web", Image: "nginx:1", Replicas: 1, Volumes: []model.Volume{{Name: "", Path: "/x"}, {Name: "data", Path: "/data"}}},
+				},
+			},
+			want: []string{"data"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := tc.app.Volumes()
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("Volumes() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAppCheckAcceptsSharedNestedAndMaxLengthVolumes(t *testing.T) {
+	maxVol := strings.Repeat("v", 63)
+	app := model.App{
+		Project: "acme", Environment: "main", Name: "shop",
+		Containers: []model.Container{
+			{
+				Name: "web", Image: "nginx:1", Replicas: 1,
+				Volumes: []model.Volume{
+					{Name: "uploads", Path: "/srv/uploads"},
+					{Name: "nested", Path: "/srv/uploads/sub"},
+					{Name: maxVol, Path: "/max"},
+				},
+			},
+			{
+				Name: "worker", Image: "worker:1", Replicas: 1,
+				Volumes: []model.Volume{
+					{Name: "uploads", Path: "/var/work/uploads"},
+				},
+			},
+			{
+				Name: "sidecar", Image: "sidecar:1", Replicas: 1,
+				Volumes: []model.Volume{
+					{Name: "uploads", Path: "/srv/uploads"},
+				},
+			},
+		},
+	}
+	if err := app.CheckFields(); err != nil {
+		t.Fatalf("CheckFields() = %v, want nil", err)
+	}
+	if got, want := app.Volumes(), []string{"nested", "uploads", maxVol}; !slices.Equal(got, want) {
+		t.Errorf("Volumes() = %q, want %q", got, want)
 	}
 }
 

@@ -174,12 +174,9 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	f.nextGen++
 	f.apps[ref] = app
 	f.gen[ref] = f.nextGen
-	for _, c := range app.Containers {
-		for _, v := range c.Volumes {
-			claim := c.Name + "-" + v.Name
-			if !slices.Contains(f.claims[ref], claim) {
-				f.claims[ref] = append(f.claims[ref], claim)
-			}
+	for _, vol := range app.Volumes() {
+		if !slices.Contains(f.claims[ref], vol) {
+			f.claims[ref] = append(f.claims[ref], vol)
 		}
 	}
 	f.named[appKey(ref)] = ref
@@ -367,16 +364,11 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 			if !slices.Contains(s.Containers, c.Name) {
 				s.Containers = append(s.Containers, c.Name)
 			}
-			for _, v := range c.Volumes {
-				vol := c.Name + "-" + v.Name
-				if !slices.Contains(s.Volumes, vol) {
-					s.Volumes = append(s.Volumes, vol)
-				}
-			}
 			if !slices.Contains(s.Images, c.Image) {
 				s.Images = append(s.Images, c.Image)
 			}
 		}
+		s.Volumes = append(s.Volumes, a.Volumes()...)
 		for _, claim := range f.claims[ref] {
 			if !slices.Contains(s.Volumes, claim) {
 				s.Volumes = append(s.Volumes, claim)

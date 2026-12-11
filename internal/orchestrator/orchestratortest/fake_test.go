@@ -1785,8 +1785,8 @@ func TestTheFakeKeepsAnAppsValuesAsDeployedWhateverTheCallerDoesAfter(t *testing
 	there.Containers[0].Volumes[0].Name, there.Containers[0].Cron[0].Name = "other", "other"
 	there.Containers[0].Image = "example.test/web:2"
 	apps, err := f.Apps(ctx)
-	if err != nil || len(apps) != 1 || !slices.Equal(apps[0].Images, []string{"example.test/web:1"}) || !slices.Equal(apps[0].Volumes, []string{"web-api-data"}) {
-		t.Errorf("Apps after the caller changed its own value: %+v, %v; want image example.test/web:1 and volume web-api-data", apps, err)
+	if err != nil || len(apps) != 1 || !slices.Equal(apps[0].Images, []string{"example.test/web:1"}) || !slices.Equal(apps[0].Volumes, []string{"api-data"}) {
+		t.Errorf("Apps after the caller changed its own value: %+v, %v; want image example.test/web:1 and volume api-data", apps, err)
 	}
 }
 
@@ -2013,8 +2013,8 @@ func TestFakeRemovePreservesAppRecreatedDuringTellAndCollidingNamedEntry(t *test
 		}
 		for _, a := range apps {
 			if a.Ref() == shop.Ref() {
-				if !slices.Equal(a.Volumes, []string{"db-data"}) {
-					t.Fatalf("shop Volumes = %v, want [db-data] alone", a.Volumes)
+				if !slices.Equal(a.Volumes, []string{"data"}) {
+					t.Fatalf("shop Volumes = %v, want [data] alone", a.Volumes)
 				}
 				return
 			}

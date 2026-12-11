@@ -617,7 +617,7 @@ containers:
 			"shop.example.com",
 			"shop-web.c1.example.com",
 			"db:",
-			"volumes: data:/var/lib/postgresql/data",
+			"  Volumes:\n    - data: cache:/data, db:/var/lib/postgresql/data\n    - files: store:/files\n",
 			"recreate",
 			"worker:",
 			"cron: cleanup (0 * * * *)",
@@ -626,6 +626,9 @@ containers:
 			if !strings.Contains(stderr, want) {
 				t.Errorf("create plan missing %q:\n%s", want, stderr)
 			}
+		}
+		if strings.Contains(stderr, "volumes:") {
+			t.Errorf("create plan repeated mount paths inline under containers:\n%s", stderr)
 		}
 		if strings.Contains(stderr, "super-secret-value") {
 			t.Errorf("plan leaked secret value:\n%s", stderr)
@@ -913,7 +916,7 @@ containers:
 		"Plan for cluster prod:",
 		"remove app acme/main/shop",
 		"Containers deleted: db, web",
-		"Volumes deleted: db-data",
+		"Volumes deleted: data",
 		"acme/main/shop/web:live",
 	} {
 		if !strings.Contains(stderr, want) {
@@ -1207,6 +1210,42 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 		}
 		if !strings.Contains(plan, "build railpack app   Secrets: none") {
 			t.Errorf("plan missing sanitized railpack build source:\n%s", plan)
+		}
+	})
+
+	t.Run("deploy plan consolidates volumes sorted and omits Volumes section when empty", func(t *testing.T) {
+		noVols := &deployfile.File{
+			App: model.App{
+				Project: "acme", Environment: "main", Name: "shop",
+				Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
+			},
+		}
+		if got := formatDeployPlan("prod", noVols, "", false); strings.Contains(got, "Volumes:") {
+			t.Errorf("plan with no volumes unexpectedly included Volumes section:\n%s", got)
+		}
+
+		shared := &deployfile.File{
+			App: model.App{
+				Project: "acme", Environment: "main", Name: "shop",
+				Containers: []model.Container{
+					{Name: "api-worker", Image: "worker:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/work/uploads"}, {Name: "assets", Path: "/assets"}}},
+					{Name: "api", Image: "api:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/srv/uploads"}}},
+				},
+			},
+			Secrets: []string{"API_KEY"},
+		}
+		got := formatDeployPlan("prod", shared, "", true)
+		want := "Plan for cluster prod:\n" +
+			"  Action: update app acme/main/shop\n" +
+			"  Containers:\n" +
+			"    - api-worker: image worker:1, 1 replica, recreate\n" +
+			"    - api: image api:1, 1 replica, recreate\n" +
+			"  Volumes:\n" +
+			"    - assets: api-worker:/assets\n" +
+			"    - uploads: api:/srv/uploads, api-worker:/work/uploads\n" +
+			"  Secrets: API_KEY\n"
+		if got != want {
+			t.Errorf("formatDeployPlan:\n got:\n%s\nwant:\n%s", got, want)
 		}
 	})
 

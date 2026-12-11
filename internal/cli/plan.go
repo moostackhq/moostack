@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/urfave/cli/v3"
@@ -309,13 +311,6 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 		if len(hosts) > 0 {
 			parts = append(parts, "hosts: "+strings.Join(hosts, ", "))
 		}
-		if len(c.Volumes) > 0 {
-			vols := make([]string, len(c.Volumes))
-			for i, v := range c.Volumes {
-				vols[i] = tui.Clean(v.Name) + ":" + tui.Clean(v.Path)
-			}
-			parts = append(parts, "volumes: "+strings.Join(vols, ", "))
-		}
 		if len(c.Cron) > 0 {
 			crons := make([]string, len(c.Cron))
 			for i, cr := range c.Cron {
@@ -327,6 +322,32 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 			parts = append(parts, "recreate")
 		}
 		fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(c.Name), strings.Join(parts, ", "))
+	}
+	if vols := preview.Volumes(); len(vols) > 0 {
+		type volumeMount struct {
+			container, path string
+		}
+		mountsByVolume := make(map[string][]volumeMount, len(vols))
+		for _, c := range preview.Containers {
+			for _, v := range c.Volumes {
+				if v.Name == "" {
+					continue
+				}
+				mountsByVolume[v.Name] = append(mountsByVolume[v.Name], volumeMount{container: c.Name, path: v.Path})
+			}
+		}
+		b.WriteString("  Volumes:\n")
+		for _, vol := range vols {
+			mounts := mountsByVolume[vol]
+			slices.SortFunc(mounts, func(a, b volumeMount) int {
+				return cmp.Or(cmp.Compare(a.container, b.container), cmp.Compare(a.path, b.path))
+			})
+			formatted := make([]string, len(mounts))
+			for i, m := range mounts {
+				formatted[i] = tui.Clean(m.container) + ":" + tui.Clean(m.path)
+			}
+			fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(vol), strings.Join(formatted, ", "))
+		}
 	}
 	if len(spec.Secrets) > 0 {
 		secrets := make([]string, len(spec.Secrets))

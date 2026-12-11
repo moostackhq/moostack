@@ -77,10 +77,6 @@ func defaultHostSecret(container string) string {
 	return container + ".default-host-tls"
 }
 
-func claimOf(container, volume string) string {
-	return container + "-" + volume
-}
-
 func cronJobOf(container, cron string) string {
 	return container + "-" + cron
 }
@@ -332,17 +328,10 @@ func checkNames(app model.App) error {
 	if len(ns) > maxName {
 		return fmt.Errorf("project, environment and name: %s, their namespace's name, is longer than %d characters; shorten the project's name, the environment's or the app's", ns, maxName)
 	}
-	var claims, cronJobs []string
+	var cronJobs []string
 	for _, c := range app.Containers {
 		if len(c.Name) > maxObject {
 			return fmt.Errorf("containers: %s: %s is longer than %d characters; shorten the container's name", c.Name, c.Name, maxObject)
-		}
-		for _, v := range c.Volumes {
-			claim := claimOf(c.Name, v.Name)
-			if slices.Contains(claims, claim) {
-				return fmt.Errorf("containers: %s: volumes: %s: another volume is %s on the cluster too; rename one", c.Name, v.Name, claim)
-			}
-			claims = append(claims, claim)
 		}
 		for _, cron := range c.Cron {
 			name := cronJobOf(c.Name, cron.Name)
@@ -377,6 +366,9 @@ func objectsOf(app model.App) (objects, error) {
 	})
 	if len(app.Secrets) > 0 {
 		writeDoc(&own, secret(app))
+	}
+	for _, vol := range app.Volumes() {
+		writeDoc(&own, claim(app, vol))
 	}
 	for _, c := range app.Containers {
 		for _, d := range containerObjects(app, c) {
@@ -483,6 +475,18 @@ func secret(app model.App) any {
 	}
 }
 
+func claim(app model.App, name string) any {
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       claimKind,
+		"metadata":   map[string]any{"name": name, "namespace": namespace(app), "labels": appLabels(app)},
+		"spec": map[string]any{
+			"accessModes": []string{"ReadWriteOnce"},
+			"resources":   map[string]any{"requests": map[string]any{"storage": volumeRequest}},
+		},
+	}
+}
+
 func secretsHash(app model.App, c model.Container) string {
 	var names []string
 	for _, v := range c.Env {
@@ -525,18 +529,8 @@ func containerObjects(app model.App, c model.Container) []any {
 	meta := func() map[string]any { return named(c.Name) }
 	var docs, mounts, volumes []any
 	for _, v := range c.Volumes {
-		claim := claimOf(c.Name, v.Name)
-		docs = append(docs, map[string]any{
-			"apiVersion": "v1",
-			"kind":       "PersistentVolumeClaim",
-			"metadata":   named(claim),
-			"spec": map[string]any{
-				"accessModes": []string{"ReadWriteOnce"},
-				"resources":   map[string]any{"requests": map[string]any{"storage": volumeRequest}},
-			},
-		})
 		mounts = append(mounts, map[string]any{"name": v.Name, "mountPath": v.Path})
-		volumes = append(volumes, map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": claim}})
+		volumes = append(volumes, map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": v.Name}})
 	}
 	runs := func(name string) map[string]any {
 		out := map[string]any{"name": name, "image": c.Image}

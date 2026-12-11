@@ -137,6 +137,34 @@ func (h *hostString) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+type volumeMap map[string]strictString
+
+func (m *volumeMap) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*m = nil
+		return nil
+	}
+	if v.Kind != yaml.MappingNode {
+		return yamlTypeError(line, v.Tag, "a map of volumes")
+	}
+	out := make(volumeMap)
+	err := decodeStrictMap(v, func(_ int, key string, val *yaml.Node) error {
+		s, err := unmarshalNonEmptyString(val, "a mount path", "mount path can't be empty")
+		if err != nil {
+			return err
+		}
+		out[key] = s
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	*m = out
+	return nil
+}
+
 type userValue struct {
 	set bool
 	raw string
@@ -334,7 +362,7 @@ type file struct {
 		DefaultHost *bool                `yaml:"default_host"`
 		Replicas    *int                 `yaml:"replicas"`
 		Env         map[string]yaml.Node `yaml:"env"`
-		Volumes     map[string]string    `yaml:"volumes"`
+		Volumes     volumeMap            `yaml:"volumes"`
 		PreStart    *command             `yaml:"pre_start"`
 		Cron        map[string]*struct {
 			Schedule string `yaml:"schedule"`
@@ -945,7 +973,14 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			return nil, fmt.Errorf("containers: %s: env: %w", name, err)
 		}
 		for _, volume := range slices.Sorted(maps.Keys(c.Volumes)) {
-			out.Volumes = append(out.Volumes, model.Volume{Name: volume, Path: c.Volumes[volume]})
+			if err := model.CheckName(volume); err != nil {
+				return nil, fmt.Errorf("containers: %s: volumes: %w", name, err)
+			}
+			p := c.Volumes[volume]
+			if !p.set {
+				continue
+			}
+			out.Volumes = append(out.Volumes, model.Volume{Name: volume, Path: p.value})
 		}
 		if c.Rolling != nil {
 			if *c.Rolling {

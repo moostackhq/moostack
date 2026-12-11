@@ -39,6 +39,19 @@ type App struct {
 
 func (a App) Ref() AppRef { return AppRef{a.Project, a.Environment, a.Name} }
 
+func (a App) Volumes() []string {
+	var vols []string
+	for _, c := range a.Containers {
+		for _, v := range c.Volumes {
+			if v.Name != "" && !slices.Contains(vols, v.Name) {
+				vols = append(vols, v.Name)
+			}
+		}
+	}
+	slices.Sort(vols)
+	return vols
+}
+
 func DefaultHostLabel(app, container string) string { return app + "-" + container }
 
 func (a App) Hosts(c Container) []string {

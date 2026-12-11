@@ -280,3 +280,87 @@ func TestObjectsOfHandlesInvalidUTF8WithTabAndNewline(t *testing.T) {
 		t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
 	}
 }
+
+func TestObjectsOfEmitsSingleBareAppLevelPVCForSharedVolumes(t *testing.T) {
+	maxVol := strings.Repeat("v", 63)
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{
+			{
+				Name: "web", Image: "nginx:1", Replicas: 1,
+				Volumes: []model.Volume{{Name: "uploads", Path: "/srv/uploads"}, {Name: maxVol, Path: "/max"}},
+			},
+			{
+				Name: "worker", Image: "worker:1", Replicas: 1,
+				Volumes: []model.Volume{{Name: "uploads", Path: "/work/uploads"}, {Name: "assets", Path: "/assets"}},
+			},
+		},
+	}
+	objs, err := objectsOf(app)
+	if err != nil {
+		t.Fatalf("objectsOf: %v", err)
+	}
+	parsed, err := parse(objs.own)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	var pvcs []string
+	for _, o := range parsed {
+		if o.GetKind() != "PersistentVolumeClaim" {
+			continue
+		}
+		pvcs = append(pvcs, o.GetName())
+		labels := o.GetLabels()
+		if labels[appLabel] != "shop" {
+			t.Errorf("PVC %s label %s = %q, want shop", o.GetName(), appLabel, labels[appLabel])
+		}
+		if _, hasContainer := labels[containerLabel]; hasContainer {
+			t.Errorf("PVC %s unexpectedly carries %s label: %v", o.GetName(), containerLabel, labels)
+		}
+		spec := o.Object["spec"].(map[string]any)
+		if _, hasSC := spec["storageClassName"]; hasSC {
+			t.Errorf("PVC %s unexpectedly sets storageClassName: %v", o.GetName(), spec["storageClassName"])
+		}
+		modes := spec["accessModes"].([]any)
+		if len(modes) != 1 || modes[0] != "ReadWriteOnce" {
+			t.Errorf("PVC %s accessModes = %v, want [ReadWriteOnce]", o.GetName(), modes)
+		}
+		storage := spec["resources"].(map[string]any)["requests"].(map[string]any)["storage"]
+		if storage != "1Gi" {
+			t.Errorf("PVC %s storage = %v, want 1Gi", o.GetName(), storage)
+		}
+	}
+	wantPVCs := []string{"assets", "uploads", maxVol}
+	if len(pvcs) != len(wantPVCs) || pvcs[0] != wantPVCs[0] || pvcs[1] != wantPVCs[1] || pvcs[2] != wantPVCs[2] {
+		t.Fatalf("PVCs = %q, want %q", pvcs, wantPVCs)
+	}
+	claimsByDeployment := map[string][]string{}
+	for _, o := range parsed {
+		if o.GetKind() != "Deployment" {
+			continue
+		}
+		podSpec := o.Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+		for _, rawVol := range podSpec["volumes"].([]any) {
+			v := rawVol.(map[string]any)
+			pvc := v["persistentVolumeClaim"].(map[string]any)
+			claimsByDeployment[o.GetName()] = append(claimsByDeployment[o.GetName()], pvc["claimName"].(string))
+		}
+	}
+	if got := claimsByDeployment["web"]; len(got) != 2 || got[0] != "uploads" || got[1] != maxVol {
+		t.Errorf("web claimNames = %q, want [uploads %s]", got, maxVol)
+	}
+	if got := claimsByDeployment["worker"]; len(got) != 2 || got[0] != "uploads" || got[1] != "assets" {
+		t.Errorf("worker claimNames = %q, want [uploads assets]", got)
+	}
+
+	noCollision := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{
+			{Name: "a", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "b-c", Path: "/d"}}},
+			{Name: "a-b", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "c", Path: "/d"}}},
+		},
+	}
+	if _, err := objectsOf(noCollision); err != nil {
+		t.Errorf("objectsOf(a/b-c + a-b/c) = %v, want nil", err)
+	}
+}

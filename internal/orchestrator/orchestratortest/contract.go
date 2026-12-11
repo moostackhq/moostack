@@ -283,13 +283,19 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("Apps lists an app's containers and volumes, including volumes kept across redeploys", func(t *testing.T) {
+	t.Run("Apps lists an app's containers and bare shared volumes, including volumes kept across redeploys", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name := unique("vols")
 		app := model.App{Project: project, Environment: environment, Name: name, Containers: []model.Container{
-			{Name: "web", Image: "example.test/web:1", Replicas: 1},
+			{Name: "web", Image: "example.test/web:1", Replicas: 1, Volumes: []model.Volume{{Name: "adata", Path: "/srv/adata"}}},
 			{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "zdata", Path: "/zdata"}, {Name: "adata", Path: "/adata"}}},
 		}}
+		if err := o.Check(app); err != nil {
+			t.Fatalf("Check(shared volumes): %v", err)
+		}
+		if err := o.CheckOnCluster(within(t), app); err != nil {
+			t.Fatalf("CheckOnCluster(shared volumes): %v", err)
+		}
 		deploy(t, o, app)
 		got, ok := state(t, o, name)
 		if !ok {
@@ -298,20 +304,41 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if !slices.Equal(got.Containers, []string{"db", "web"}) {
 			t.Errorf("Containers = %q, want [db web]", got.Containers)
 		}
-		if !slices.Equal(got.Volumes, []string{"db-adata", "db-zdata"}) {
-			t.Errorf("Volumes = %q, want [db-adata db-zdata]", got.Volumes)
+		if !slices.Equal(got.Volumes, []string{"adata", "zdata"}) {
+			t.Errorf("Volumes = %q, want [adata zdata]", got.Volumes)
 		}
-		app.Containers = []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1}}
+		app.Containers = []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1, Volumes: []model.Volume{{Name: "adata", Path: "/srv/adata"}}}}
 		deploy(t, o, app)
 		got, ok = state(t, o, name)
 		if !ok {
-			t.Fatalf("Apps lacks %s after redeploy", name)
+			t.Fatalf("Apps lacks %s after dropping db", name)
 		}
 		if !slices.Equal(got.Containers, []string{"web"}) {
-			t.Errorf("Containers after redeploy = %q, want [web]", got.Containers)
+			t.Errorf("Containers after dropping db = %q, want [web]", got.Containers)
 		}
-		if !slices.Equal(got.Volumes, []string{"db-adata", "db-zdata"}) {
-			t.Errorf("Volumes after redeploy = %q, want [db-adata db-zdata]", got.Volumes)
+		if !slices.Equal(got.Volumes, []string{"adata", "zdata"}) {
+			t.Errorf("Volumes after dropping db = %q, want [adata zdata]", got.Volumes)
+		}
+		app.Containers = []model.Container{{Name: "web", Image: "example.test/web:3", Replicas: 1}}
+		deploy(t, o, app)
+		got, ok = state(t, o, name)
+		if !ok {
+			t.Fatalf("Apps lacks %s after unmounting all volumes", name)
+		}
+		if !slices.Equal(got.Containers, []string{"web"}) {
+			t.Errorf("Containers after unmounting all = %q, want [web]", got.Containers)
+		}
+		if !slices.Equal(got.Volumes, []string{"adata", "zdata"}) {
+			t.Errorf("Volumes after unmounting all = %q, want [adata zdata]", got.Volumes)
+		}
+		app.Containers = []model.Container{{Name: "web", Image: "example.test/web:4", Replicas: 1, Volumes: []model.Volume{{Name: "adata", Path: "/reattached"}}}}
+		deploy(t, o, app)
+		got, ok = state(t, o, name)
+		if !ok {
+			t.Fatalf("Apps lacks %s after reattaching adata", name)
+		}
+		if !slices.Equal(got.Volumes, []string{"adata", "zdata"}) {
+			t.Errorf("Volumes after reattaching adata = %q, want [adata zdata]", got.Volumes)
 		}
 	})
 
@@ -941,7 +968,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if !ok {
 				t.Fatalf("Apps lacks %s", app.Name)
 			}
-			if want := []string{app.Containers[0].Name + "-data"}; !slices.Equal(got.Volumes, want) {
+			if want := []string{"data"}; !slices.Equal(got.Volumes, want) {
 				t.Errorf("Apps[%s].Volumes = %q, want %q", app.Name, got.Volumes, want)
 			}
 		}

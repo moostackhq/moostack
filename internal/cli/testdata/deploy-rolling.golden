@@ -4,8 +4,10 @@ Plan for cluster prod:
   Action: create app acme/prod/shop
   Containers:
     - bot: image alpine:3, 1 replica
-    - store: image alpine:3, 1 replica, volumes: files:/files, recreate
+    - store: image alpine:3, 1 replica, recreate
     - web: image nginx:1, 2 replicas, recreate
+  Volumes:
+    - files: store:/files
 Checking prod...
 Applying shop...
 Waiting for shop to be ready...

@@ -477,14 +477,22 @@ func TestReadRefuses(t *testing.T) {
 		"env: an unlisted one":            {web + ", env: {A: {secret: B}}}}\nsecrets: [C]\n", `containers: web: env: A: the secret "B" isn't in secrets`},
 		"env: no secrets":                 {web + ", env: {A: {secret: B}}}}\n", `containers: web: env: A: the secret "B" isn't in secrets`},
 		"env: an unlisted one of escapes": {web + ", env: {A: {secret: \"\\e[31mB\\nC\"}}}}\nsecrets: [C]\n", `containers: web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
+		"top-level volumes":               {"name: shop\nvolumes: {data: {}}\ncontainers: {web: {image: nginx}}\n", "volumes"},
 		"volume: its name":                {web + ", volumes: {Data: /data}}}\n", "containers: web: volumes:"},
+		"volume: bad name with null":      {web + ", volumes: {Data: null}}}\n", "containers: web: volumes:"},
 		"volume: relative":                {web + ", volumes: {data: data}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
 		"volume: the root":                {web + ", volumes: {data: /}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
 		"volume: not clean":               {web + ", volumes: {data: /a/../b}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
 		"volume: a slash after":           {web + ", volumes: {data: /a/}}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
-		"volume: no path":                 {web + ", volumes: {data: }}}\n", "containers: web: volumes: data: give the directory's absolute path in the container"},
+		"volume: empty path":              {web + ", volumes: {data: ''}}}\n", "mount path can't be empty"},
+		"volume: int path":                {web + ", volumes: {data: 123}}}\n", "cannot unmarshal !!int into a mount path"},
+		"volume: bool path":               {web + ", volumes: {data: true}}}\n", "cannot unmarshal !!bool into a mount path"},
+		"volume: float path":              {web + ", volumes: {data: 1.5}}}\n", "cannot unmarshal !!float into a mount path"},
+		"volume: seq path":                {web + ", volumes: {data: [/data]}}}\n", "cannot unmarshal !!seq into a mount path"},
+		"volume: alias to int path":       {web + ", env: {N: &n 123}, volumes: {data: *n}}}\n", "cannot unmarshal !!int into a mount path"},
+		"volume: bool key":                {web + ", volumes: {true: /data}}}\n", "cannot unmarshal !!bool"},
 		"volume: one path":                {web + ", volumes: {a: /data, b: /data}}}\n", "containers: web: volumes: b: /data is a's already"},
-		"volume: a size":                  {web + ", volumes: {data: {path: /data, size: 5Gi}}}}\n", "cannot unmarshal !!map into string"},
+		"volume: a size":                  {web + ", volumes: {data: {path: /data, size: 5Gi}}}}\n", "cannot unmarshal !!map into a mount path"},
 		"volume: two replicas":             {web + ", volumes: {data: /data}, replicas: 2}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
 		"volume: two replicas rolling":     {web + ", volumes: {data: /data}, replicas: 2, rolling: true}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
 		"volume: two replicas recreate":    {web + ", volumes: {data: /data}, replicas: 2, rolling: false}}\n", "containers: web: replicas: a container with volumes runs as one replica"},
@@ -2547,4 +2555,152 @@ containers:
 			t.Errorf("Read(%s) = %v, want containers: give at least one", env, err)
 		}
 	}
+}
+
+func TestReadAppVolumesAndNullUnmounting(t *testing.T) {
+	t.Run("shared volumes across containers and nested paths derive sorted unique app volumes", func(t *testing.T) {
+		dir := appDir(t, `name: shop
+containers:
+  web:
+    image: nginx:1
+    volumes:
+      uploads: /srv/uploads
+      nested: /srv/uploads/sub
+      unmounted: null
+      empty-val:
+  worker:
+    image: worker:1
+    volumes:
+      uploads: /var/work/uploads
+      assets: /assets
+`)
+		spec, err := deployfile.Read(dir, "")
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if got, want := spec.App.Volumes(), []string{"assets", "nested", "uploads"}; !slices.Equal(got, want) {
+			t.Errorf("App.Volumes() = %q, want %q", got, want)
+		}
+		if got, want := spec.App.Containers[0].Volumes, []model.Volume{{Name: "nested", Path: "/srv/uploads/sub"}, {Name: "uploads", Path: "/srv/uploads"}}; !slices.Equal(got, want) {
+			t.Errorf("web volumes = %+v, want %+v", got, want)
+		}
+		if got, want := spec.App.Containers[1].Volumes, []model.Volume{{Name: "assets", Path: "/assets"}, {Name: "uploads", Path: "/var/work/uploads"}}; !slices.Equal(got, want) {
+			t.Errorf("worker volumes = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("environment merge unmounts one volume or clears all volumes with null", func(t *testing.T) {
+		base := `project: acme
+environment: staging
+name: shop
+containers:
+  web:
+    image: nginx:1
+    volumes:
+      uploads: /srv/uploads
+      cache: /var/cache
+  worker:
+    image: worker:1
+    volumes:
+      uploads: /work/uploads
+`
+		dir := appFiles(t, map[string]string{
+			deployfile.FileName: base,
+			"deploy.partial.yaml": `environment: partial
+containers:
+  web:
+    volumes:
+      cache: null
+`,
+			"deploy.unmountlast.yaml": `environment: unmountlast
+containers:
+  web:
+    volumes:
+      uploads: null
+      cache:
+    replicas: 2
+`,
+			"deploy.clearall.yaml": `environment: clearall
+containers:
+  web:
+    volumes: null
+    replicas: 3
+  worker:
+    volumes: null
+`,
+		})
+
+		partial, err := deployfile.Read(dir, "partial")
+		if err != nil {
+			t.Fatalf("Read(partial): %v", err)
+		}
+		if got, want := partial.App.Volumes(), []string{"uploads"}; !slices.Equal(got, want) {
+			t.Errorf("partial App.Volumes() = %q, want %q", got, want)
+		}
+		if got, want := partial.App.Containers[0].Volumes, []model.Volume{{Name: "uploads", Path: "/srv/uploads"}}; !slices.Equal(got, want) {
+			t.Errorf("partial web volumes = %+v, want %+v", got, want)
+		}
+
+		unmountLast, err := deployfile.Read(dir, "unmountlast")
+		if err != nil {
+			t.Fatalf("Read(unmountlast): %v", err)
+		}
+		if len(unmountLast.App.Containers[0].Volumes) != 0 {
+			t.Errorf("unmountlast web volumes = %+v, want empty", unmountLast.App.Containers[0].Volumes)
+		}
+		if unmountLast.App.Containers[0].Replicas != 2 || unmountLast.App.Containers[0].Recreate() {
+			t.Errorf("unmountlast web replicas=%d recreate=%t, want 2 and false", unmountLast.App.Containers[0].Replicas, unmountLast.App.Containers[0].Recreate())
+		}
+		if got, want := unmountLast.App.Volumes(), []string{"uploads"}; !slices.Equal(got, want) {
+			t.Errorf("unmountlast App.Volumes() = %q, want %q", got, want)
+		}
+
+		clearAll, err := deployfile.Read(dir, "clearall")
+		if err != nil {
+			t.Fatalf("Read(clearall): %v", err)
+		}
+		if len(clearAll.App.Volumes()) != 0 {
+			t.Errorf("clearall App.Volumes() = %q, want empty", clearAll.App.Volumes())
+		}
+		if clearAll.App.Containers[0].Replicas != 3 || clearAll.App.Containers[0].Recreate() {
+			t.Errorf("clearall web replicas=%d recreate=%t, want 3 and false", clearAll.App.Containers[0].Replicas, clearAll.App.Containers[0].Recreate())
+		}
+	})
+
+	t.Run("invalid volume value or top-level volumes fails per-file", func(t *testing.T) {
+		for name, badBase := range map[string]string{
+			"top-level volumes": "project: acme\nenvironment: main\nname: shop\nvolumes: {data: {}}\ncontainers: {web: {image: nginx}}\n",
+			"empty mount path":  "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: ''}}}\n",
+			"int mount path":    "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: 123}}}\n",
+			"bool mount path":   "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: true}}}\n",
+		} {
+			t.Run("base_"+name, func(t *testing.T) {
+				dir := appFiles(t, map[string]string{
+					deployfile.FileName: badBase,
+					"deploy.prod.yaml":  "containers: {web: {volumes: {data: /data}}}\n",
+				})
+				_, err := deployfile.Read(dir, "prod")
+				if err == nil || !strings.HasPrefix(err.Error(), filepath.Join(dir, "deploy.yaml")+": ") || strings.Contains(err.Error(), "deploy.prod.yaml") {
+					t.Errorf("Read = %v, want failure on deploy.yaml alone", err)
+				}
+			})
+		}
+
+		for name, badEnv := range map[string]string{
+			"top-level volumes": "volumes: {data: {}}\n",
+			"empty mount path":  "containers: {web: {volumes: {data: ''}}}\n",
+			"int mount path":    "containers: {web: {volumes: {data: 42}}}\n",
+		} {
+			t.Run("env_"+name, func(t *testing.T) {
+				dir := appFiles(t, map[string]string{
+					deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx}}\n",
+					"deploy.prod.yaml":  badEnv,
+				})
+				_, err := deployfile.Read(dir, "prod")
+				if err == nil || !strings.HasPrefix(err.Error(), filepath.Join(dir, "deploy.prod.yaml")+": ") {
+					t.Errorf("Read = %v, want failure on deploy.prod.yaml", err)
+				}
+			})
+		}
+	})
 }

@@ -15,8 +15,35 @@ kind: PersistentVolumeClaim
 metadata:
   labels:
     moostack.dev/app: drupal
-    moostack.dev/container: db
-  name: db-data
+  name: data
+  namespace: acme-prod-drupal
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    moostack.dev/app: drupal
+  name: files
+  namespace: acme-prod-drupal
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    moostack.dev/app: drupal
+  name: private
   namespace: acme-prod-drupal
 spec:
   accessModes:
@@ -73,7 +100,7 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: db-data
+            claimName: data
 ---
 apiVersion: v1
 kind: Service
@@ -90,36 +117,6 @@ spec:
   selector:
     moostack.dev/app: drupal
     moostack.dev/container: db
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  labels:
-    moostack.dev/app: drupal
-    moostack.dev/container: web
-  name: web-files
-  namespace: acme-prod-drupal
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 1Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  labels:
-    moostack.dev/app: drupal
-    moostack.dev/container: web
-  name: web-private
-  namespace: acme-prod-drupal
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -204,10 +201,10 @@ spec:
       volumes:
         - name: files
           persistentVolumeClaim:
-            claimName: web-files
+            claimName: files
         - name: private
           persistentVolumeClaim:
-            claimName: web-private
+            claimName: private
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -253,10 +250,10 @@ spec:
           volumes:
             - name: files
               persistentVolumeClaim:
-                claimName: web-files
+                claimName: files
             - name: private
               persistentVolumeClaim:
-                claimName: web-private
+                claimName: private
   schedule: '*/5 * * * *'
 ---
 apiVersion: batch/v1
@@ -301,10 +298,10 @@ spec:
           volumes:
             - name: files
               persistentVolumeClaim:
-                claimName: web-files
+                claimName: files
             - name: private
               persistentVolumeClaim:
-                claimName: web-private
+                claimName: private
   schedule: 0 3 * * 1
 ---
 apiVersion: v1

@@ -490,42 +490,69 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 	name := unique("volumes")
 	ns := nsFor(name)
 	b := deployer(t)
-	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{{
-		Name: "db", Image: "example.test/db:1", Replicas: 1,
-		Volumes: []model.Volume{{Name: "data", Path: "/data"}},
-		Cron:    []model.Cron{{Name: "tidy", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"tidy"}, User: &model.User{ID: 33}}}},
-	}}}
+	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{
+		{
+			Name: "db", Image: "example.test/db:1", Replicas: 1,
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+			Cron:    []model.Cron{{Name: "tidy", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"tidy"}, User: &model.User{ID: 33}}}},
+		},
+		{
+			Name: "worker", Image: "example.test/worker:1", Replicas: 1,
+			Volumes: []model.Volume{{Name: "data", Path: "/work/data"}},
+		},
+	}}
 	deploy(t, b, app)
 	ctx := context.Background()
 	db, err := admin.AppsV1().Deployments(ns).Get(ctx, "db", metav1.GetOptions{})
-	if err != nil || db.Spec.Strategy.Type != "Recreate" || db.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "db-data" {
-		t.Errorf("db's Deployment: %v, %+v, want it recreated, with its volume's claim", err, db.Spec)
+	if err != nil || db.Spec.Strategy.Type != "Recreate" || db.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "data" {
+		t.Errorf("db's Deployment: %v, %+v, want it recreated, with bare volume claim data", err, db.Spec)
 	}
+	worker, err := admin.AppsV1().Deployments(ns).Get(ctx, "worker", metav1.GetOptions{})
+	if err != nil || worker.Spec.Template.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "data" {
+		t.Errorf("worker's Deployment: %v, %+v, want bare volume claim data", err, worker.Spec)
+	}
+	claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data", metav1.GetOptions{})
+	if err != nil || claim.Labels[appLabel] != name {
+		t.Fatalf("PVC data: %v, labels=%v", err, claim.Labels)
+	}
+	if _, hasContainer := claim.Labels["moostack.dev/container"]; hasContainer {
+		t.Errorf("PVC data unexpectedly carries moostack.dev/container: %v", claim.Labels)
+	}
+	claimUID := claim.UID
 	job, err := admin.BatchV1().CronJobs(ns).Get(ctx, "db-tidy", metav1.GetOptions{})
 	if err != nil || job.Spec.Schedule != "0 3 * * *" || *job.Spec.JobTemplate.Spec.Template.Spec.Containers[0].SecurityContext.RunAsUser != 33 {
 		t.Errorf("the CronJob of db's scheduled command: %v, %+v", err, job.Spec)
 	}
-	want := []string{"CronJob.batch/db-tidy", "Deployment.apps/db", "PersistentVolumeClaim/db-data"}
+	want := []string{"CronJob.batch/db-tidy", "Deployment.apps/db", "Deployment.apps/worker", "PersistentVolumeClaim/data"}
 	if got := record(t, name); !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
 
+	app.Containers = app.Containers[:1]
+	deploy(t, b, app)
+	if _, err := admin.AppsV1().Deployments(ns).Get(ctx, "worker", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("worker Deployment after removal: %v, want NotFound", err)
+	}
+	if claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data", metav1.GetOptions{}); err != nil || claim.UID != claimUID || claim.DeletionTimestamp != nil {
+		t.Errorf("PVC data while still mounted by db: %v, uid=%s (want %s), deleted=%v", err, claim.UID, claimUID, claim.DeletionTimestamp)
+	}
+
 	app.Containers[0].Volumes, app.Containers[0].Cron = nil, nil
 	deploy(t, b, app)
-	if claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "db-data", metav1.GetOptions{}); err != nil || claim.DeletionTimestamp != nil {
-		t.Errorf("the claim of a volume the app no longer has: %v, deleted at %v, want it left", err, claim.DeletionTimestamp)
+	if claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data", metav1.GetOptions{}); err != nil || claim.UID != claimUID || claim.DeletionTimestamp != nil {
+		t.Errorf("the claim of a volume the app no longer has: %v, uid=%s (want %s), deleted at %v, want it left", err, claim.UID, claimUID, claim.DeletionTimestamp)
 	}
 	if _, err := admin.BatchV1().CronJobs(ns).Get(ctx, "db-tidy", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the CronJob of a scheduled command the app no longer has: %v, want it deleted", err)
 	}
-	if got, want := record(t, name), []string{"Deployment.apps/db", "PersistentVolumeClaim/db-data"}; !slices.Equal(got, want) {
+	if got, want := record(t, name), []string{"Deployment.apps/db", "PersistentVolumeClaim/data"}; !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
 
 	app.Containers[0].Volumes = []model.Volume{{Name: "data", Path: "/data"}}
 	deploy(t, b, app)
-	if claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "db-data", metav1.GetOptions{}); err != nil || claim.DeletionTimestamp != nil {
-		t.Errorf("the claim of a volume the app has again: %v, deleted at %v", err, claim.DeletionTimestamp)
+	if claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data", metav1.GetOptions{}); err != nil || claim.UID != claimUID || claim.DeletionTimestamp != nil {
+		t.Errorf("the claim of a volume the app has again: %v, uid=%s (want %s), deleted at %v", err, claim.UID, claimUID, claim.DeletionTimestamp)
 	}
 }
 
@@ -2339,16 +2366,16 @@ func TestAppsListsContainersAndVolumesIncludingRetainedVolumes(t *testing.T) {
 	name := unique("appvols")
 	cleared(t, nsFor(name))
 	app := model.App{Project: projectOf(name), Environment: environmentOf(name), Name: name, Containers: []model.Container{
-		{Name: "web", Image: "example.test/web:1", Replicas: 1},
-		{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+		{Name: "web", Image: "example.test/web:1", Replicas: 1, Volumes: []model.Volume{{Name: "shared", Path: "/srv/shared"}}},
+		{Name: "db", Image: "example.test/db:1", Replicas: 1, Volumes: []model.Volume{{Name: "shared", Path: "/db/shared"}, {Name: "data", Path: "/data"}}},
 	}}
 	deploy(t, b, app)
 	got, ok := appNamed(t, b, name)
 	if !ok {
 		t.Fatalf("Apps lacks %s", name)
 	}
-	if !slices.Equal(got.Containers, []string{"db", "web"}) || !slices.Equal(got.Volumes, []string{"db-data"}) {
-		t.Errorf("got containers=%q volumes=%q, want [db web] and [db-data]", got.Containers, got.Volumes)
+	if !slices.Equal(got.Containers, []string{"db", "web"}) || !slices.Equal(got.Volumes, []string{"data", "shared"}) {
+		t.Errorf("got containers=%q volumes=%q, want [db web] and [data shared]", got.Containers, got.Volumes)
 	}
 	app.Containers = []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1}}
 	deploy(t, b, app)
@@ -2356,8 +2383,8 @@ func TestAppsListsContainersAndVolumesIncludingRetainedVolumes(t *testing.T) {
 	if !ok {
 		t.Fatalf("Apps lacks %s after redeploy", name)
 	}
-	if !slices.Equal(got.Containers, []string{"web"}) || !slices.Equal(got.Volumes, []string{"db-data"}) {
-		t.Errorf("after redeploy got containers=%q volumes=%q, want [web] and [db-data]", got.Containers, got.Volumes)
+	if !slices.Equal(got.Containers, []string{"web"}) || !slices.Equal(got.Volumes, []string{"data", "shared"}) {
+		t.Errorf("after redeploy got containers=%q volumes=%q, want [web] and [data shared]", got.Containers, got.Volumes)
 	}
 }
 
@@ -4175,7 +4202,7 @@ func TestARemovalDeletesTheClaimOfAVolumeTheAppNoLongerHas(t *testing.T) {
 	if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	if claim, err := admin.CoreV1().PersistentVolumeClaims(nsFor(name)).Get(context.Background(), "db-data", metav1.GetOptions{}); !apierrors.IsNotFound(err) && (err != nil || claim.DeletionTimestamp == nil) {
+	if claim, err := admin.CoreV1().PersistentVolumeClaims(nsFor(name)).Get(context.Background(), "data", metav1.GetOptions{}); !apierrors.IsNotFound(err) && (err != nil || claim.DeletionTimestamp == nil) {
 		t.Errorf("the claim of the volume the app had once, after its removal: %v, want it deleted", err)
 	}
 	gone(t, name)
@@ -5827,7 +5854,7 @@ func TestADeployRefusedByTheClusterAfterAConflictNearItsDeadlineEndsWithTheRefus
 	createAppNamespace(t, refOf(name))
 	claims := admin.CoreV1().PersistentVolumeClaims(ns)
 	shared := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "db-data"},
+		ObjectMeta: metav1.ObjectMeta{Name: "data"},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
 			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
