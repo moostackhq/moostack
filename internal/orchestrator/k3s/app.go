@@ -36,7 +36,8 @@ const (
 	cronLabel         = "moostack.dev/cron"
 	volumeRequest     = "1Gi"
 	gracePeriod       = 30
-	defaultHostLabel  = "moostack.dev/default-host"
+	routeLabel        = "moostack.dev/route"
+	defaultHostsLabel = "moostack.dev/default-hosts"
 	solverLabel       = "acme.cert-manager.io/http01-solver"
 )
 
@@ -47,6 +48,7 @@ const (
 	timeSuffix = len("-") + 10
 	maxObject  = maxName - hashSuffix - podSuffix
 	maxCronJob = maxName - timeSuffix - podSuffix
+	maxRoute   = maxName - len(".default-host-tls")
 )
 
 var ownNamespaces = []string{"default", "cert-manager"}
@@ -64,17 +66,17 @@ func namespaceLabels(app model.AppRef) map[string]string {
 func secretOf(app string) string { return app + ".secrets" }
 func recordOf(app string) string { return app + ".objects" }
 
-func tlsSecret(container, host string) string {
+func tlsSecret(route, host string) string {
 	sum := sha256.Sum256([]byte(host))
-	return container + "." + hex.EncodeToString(sum[:6]) + "-tls"
+	return route + "." + hex.EncodeToString(sum[:6]) + "-tls"
 }
 
-func defaultHostName(container string) string {
-	return container + ".default-host"
+func defaultHostName(route string) string {
+	return route + ".default-host"
 }
 
-func defaultHostSecret(container string) string {
-	return container + ".default-host-tls"
+func defaultHostSecret(route string) string {
+	return route + ".default-host-tls"
 }
 
 func cronJobOf(container, cron string) string {
@@ -347,6 +349,15 @@ func checkNames(app model.App) error {
 			return fmt.Errorf("containers: %s: its command before the start is named so on the cluster; name the container otherwise", c.Name)
 		}
 	}
+	for _, r := range app.Routes {
+		if len(r.Name) > maxRoute {
+			return &model.ValidationError{
+				Field:   model.FieldRoutes,
+				Target:  r.Name,
+				Message: fmt.Sprintf("%s is longer than %d characters; shorten the route's name", r.Name, maxRoute),
+			}
+		}
+	}
 	return model.CheckDefaultHosts(app)
 }
 
@@ -370,9 +381,21 @@ func objectsOf(app model.App) (objects, error) {
 	for _, vol := range app.Volumes() {
 		writeDoc(&own, claim(app, vol))
 	}
+	ports := make(map[string]int, len(app.Containers))
 	for _, c := range app.Containers {
+		ports[c.Name] = c.Port
 		for _, d := range containerObjects(app, c) {
 			writeDoc(&own, d)
+		}
+	}
+	routes := slices.Clone(app.Routes)
+	slices.SortFunc(routes, func(x, y model.Route) int { return cmp.Compare(x.Name, y.Name) })
+	for _, r := range routes {
+		paths := routeBackends(r, ports)
+		if !r.DefaultHost {
+			writeDoc(&own, customHostIngress(namespace(app), app.Name, r.Name, paths, r.Host))
+		} else if host := app.RouteHost(r); host != "" {
+			writeDoc(&own, defaultHostIngress(namespace(app), app.Name, r.Name, paths, host))
 		}
 	}
 	return objects{namespace: space.String(), own: own.String()}, nil
@@ -567,7 +590,7 @@ func containerObjects(app model.App, c model.Container) []any {
 	if c.Port != 0 {
 		container["ports"] = []any{map[string]any{"containerPort": c.Port}}
 	}
-	if probe := readiness(c); probe != nil {
+	if probe := readiness(app, c); probe != nil {
 		probe["periodSeconds"] = 2
 		container["readinessProbe"] = probe
 	}
@@ -629,46 +652,45 @@ func containerObjects(app model.App, c model.Container) []any {
 	if c.Port == 0 {
 		return docs
 	}
-	service := meta()
-	if c.DefaultHost {
-		marked := maps.Clone(labels)
-		marked[defaultHostLabel] = "true"
-		service["labels"] = marked
-	}
 	docs = append(docs, map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Service",
-		"metadata":   service,
+		"metadata":   meta(),
 		"spec": map[string]any{
 			"selector": labels,
 			"ports":    []any{map[string]any{"port": c.Port, "targetPort": c.Port}},
 		},
 	})
-	if len(c.Hosts) > 0 {
-		docs = append(docs, customHostsIngress(namespace(app), app.Name, c.Name, c.Port, c.Hosts))
-	}
-	if host := app.DefaultHost(c); host != "" {
-		docs = append(docs, defaultHostIngress(namespace(app), app.Name, c.Name, c.Port, host))
-	}
 	return docs
 }
 
-type hostTLS struct {
-	host, secret string
+type routeBackend struct {
+	Path      string `json:"path"`
+	Container string `json:"container"`
+	Port      int    `json:"port"`
 }
 
-func ingress(namespace, app, container string, port int, name string, entries []hostTLS) map[string]any {
-	tls := make([]any, len(entries))
-	rules := make([]any, len(entries))
-	for i, e := range entries {
-		tls[i] = map[string]any{"hosts": []any{e.host}, "secretName": e.secret}
-		rules[i] = map[string]any{
-			"host": e.host,
-			"http": map[string]any{"paths": []any{map[string]any{
-				"path":     "/",
-				"pathType": "Prefix",
-				"backend":  map[string]any{"service": map[string]any{"name": container, "port": map[string]any{"number": int64(port)}}},
-			}}},
+type defaultHostRecord struct {
+	Route string            `json:"route"`
+	Paths []routeBackend `json:"paths"`
+}
+
+func routeBackends(r model.Route, ports map[string]int) []routeBackend {
+	paths := make([]routeBackend, len(r.Paths))
+	for i, p := range r.Paths {
+		paths[i] = routeBackend{Path: p.Path, Container: p.Container, Port: ports[p.Container]}
+	}
+	slices.SortFunc(paths, func(x, y routeBackend) int { return cmp.Compare(x.Path, y.Path) })
+	return paths
+}
+
+func routeIngress(namespace, app, route, name, host, secret string, paths []routeBackend) map[string]any {
+	httpPaths := make([]any, len(paths))
+	for i, p := range paths {
+		httpPaths[i] = map[string]any{
+			"path":     p.Path,
+			"pathType": "Prefix",
+			"backend":  map[string]any{"service": map[string]any{"name": p.Container, "port": map[string]any{"number": int64(p.Port)}}},
 		}
 	}
 	return map[string]any{
@@ -677,36 +699,35 @@ func ingress(namespace, app, container string, port int, name string, entries []
 		"metadata": map[string]any{
 			"name":        name,
 			"namespace":   namespace,
-			"labels":      map[string]any{appLabel: app, containerLabel: container},
+			"labels":      map[string]any{appLabel: app, routeLabel: route},
 			"annotations": map[string]any{"cert-manager.io/cluster-issuer": issuer},
 		},
 		"spec": map[string]any{
 			"ingressClassName": "traefik",
-			"tls":              tls,
-			"rules":            rules,
+			"tls":              []any{map[string]any{"hosts": []any{host}, "secretName": secret}},
+			"rules": []any{map[string]any{
+				"host": host,
+				"http": map[string]any{"paths": httpPaths},
+			}},
 		},
 	}
 }
 
-func customHostsIngress(namespace, app, container string, port int, hosts []string) map[string]any {
-	entries := make([]hostTLS, len(hosts))
-	for i, h := range hosts {
-		entries[i] = hostTLS{host: h, secret: tlsSecret(container, h)}
-	}
-	return ingress(namespace, app, container, port, container, entries)
+func customHostIngress(namespace, app, route string, paths []routeBackend, host string) map[string]any {
+	return routeIngress(namespace, app, route, route, host, tlsSecret(route, host), paths)
 }
 
-func defaultHostIngress(namespace, app, container string, port int, host string) map[string]any {
-	return ingress(namespace, app, container, port, defaultHostName(container), []hostTLS{{host: host, secret: defaultHostSecret(container)}})
+func defaultHostIngress(namespace, app, route string, paths []routeBackend, host string) map[string]any {
+	return routeIngress(namespace, app, route, defaultHostName(route), host, defaultHostSecret(route), paths)
 }
 
-func readiness(c model.Container) map[string]any {
+func readiness(app model.App, c model.Container) map[string]any {
 	switch h := c.Healthcheck; {
 	case h != nil && h.Path != "":
 		get := map[string]any{"path": h.Path, "port": c.Port}
 		host := h.Host
-		if host == "" && len(c.Hosts) > 0 {
-			host = c.Hosts[0]
+		if host == "" {
+			host = app.DefaultHealthcheckHost(c.Name)
 		}
 		if host != "" {
 			get["httpHeaders"] = []any{map[string]any{"name": "Host", "value": host}}

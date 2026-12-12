@@ -61,7 +61,7 @@ func clusterCommand(env Env) *cli.Command {
 			},
 			{
 				Name:      "domain",
-				Usage:     "give the cluster its domain, at which its console is served as console.<domain> and each container that asks at its default host, or print the domain",
+				Usage:     "give the cluster its domain, at which its console is served as console.<domain> and each route that asks at its default host, or print the domain",
 				ArgsUsage: "[domain]",
 				Flags: []cli.Flag{
 					&cli.BoolFlag{Name: "remove", Usage: "remove the cluster's domain, and with it the console's name and every default host"},

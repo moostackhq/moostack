@@ -55,10 +55,9 @@ containers:
   web:
     build: {dockerfile: .}
     port: 8080
-    hosts: [&host shop.example.com, www.shop.example.com]
     replicas: 2
     env:
-      HOST: *host
+      HOST: &host shop.example.com
       WORKERS: 4
       DEBUG: true
       EMPTY: ""
@@ -70,6 +69,13 @@ containers:
   cache:
     image: valkey/valkey:8
     port: 6379
+proxy:
+  site:
+    host: *host
+    to: web
+  www:
+    host: www.shop.example.com
+    to: web
 secrets: [GREETING, DB_URL]
 `)
 	spec, err := deployfile.Read(dir, "")
@@ -89,14 +95,21 @@ secrets: [GREETING, DB_URL]
 		t.Fatalf("containers = %+v", spec.App.Containers)
 	}
 	cache, jobs, web := spec.App.Containers[0], spec.App.Containers[1], spec.App.Containers[2]
-	if _, hasBuild := spec.Builds["cache"]; cache.Name != "cache" || cache.Image != "valkey/valkey:8" || hasBuild || cache.Port != 6379 || cache.Hosts != nil || cache.Replicas != 1 || cache.Command != nil {
+	if _, hasBuild := spec.Builds["cache"]; cache.Name != "cache" || cache.Image != "valkey/valkey:8" || hasBuild || cache.Port != 6379 || cache.Replicas != 1 || cache.Command != nil {
 		t.Errorf("cache = %+v, builds = %+v", cache, spec.Builds)
 	}
 	if jobsBuild, hasBuild := spec.Builds["jobs"]; jobs.Name != "jobs" || jobs.Image != "" || !hasBuild || jobsBuild.Railpack != dir || jobs.Port != 0 || jobs.Replicas != 1 || strings.Join(jobs.Command, " ") != "bin/jobs --queue mail" {
 		t.Errorf("jobs = %+v, builds = %+v", jobs, spec.Builds)
 	}
-	if webBuild, hasBuild := spec.Builds["web"]; web.Name != "web" || !hasBuild || webBuild.Dockerfile != dir || web.Port != 8080 || !slices.Equal(web.Hosts, []string{"shop.example.com", "www.shop.example.com"}) || web.Replicas != 2 {
+	if webBuild, hasBuild := spec.Builds["web"]; web.Name != "web" || !hasBuild || webBuild.Dockerfile != dir || web.Port != 8080 || web.Replicas != 2 {
 		t.Errorf("web = %+v, builds = %+v", web, spec.Builds)
+	}
+	wantRoutes := []model.Route{
+		{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+		{Name: "www", Host: "www.shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+	}
+	if !reflect.DeepEqual(spec.App.Routes, wantRoutes) {
+		t.Errorf("routes = %+v, want %+v", spec.App.Routes, wantRoutes)
 	}
 	env := map[string]model.Value{
 		"HOST": {Value: "shop.example.com"}, "WORKERS": {Value: "4"}, "DEBUG": {Value: "true"}, "EMPTY": {},
@@ -118,12 +131,11 @@ containers:
     build:
       dockerfile: .
     port: 80
-    hosts: [&host drupal.example.com]
     rolling: true
     healthcheck:
       path: /user/login
     env:
-      DRUPAL_HOST: *host
+      DRUPAL_HOST: &host drupal.example.com
       DB_PASSWORD: {secret: DB_PASSWORD}
       HASH_SALT: {secret: HASH_SALT}
       ADMIN_PASSWORD: {secret: ADMIN_PASSWORD}
@@ -151,6 +163,10 @@ containers:
     volumes:
       data: /var/lib/mysql
       logs: /var/log/mysql
+proxy:
+  web:
+    host: *host
+    to: web
 `
 
 func TestReadDrupal(t *testing.T) {
@@ -171,7 +187,7 @@ func TestReadDrupal(t *testing.T) {
 			Healthcheck: &model.Healthcheck{Command: []string{"healthcheck.sh", "--connect", "--innodb_initialized"}},
 		},
 		{
-			Name: "web", Port: 80, Hosts: []string{"drupal.example.com"}, Replicas: 1,
+			Name: "web", Port: 80, Replicas: 1,
 			Env: map[string]model.Value{
 				"DRUPAL_HOST": {Value: "drupal.example.com"}, "DB_PASSWORD": {Secret: "DB_PASSWORD"},
 				"HASH_SALT": {Secret: "HASH_SALT"}, "ADMIN_PASSWORD": {Secret: "ADMIN_PASSWORD"},
@@ -186,6 +202,10 @@ func TestReadDrupal(t *testing.T) {
 	}
 	if !reflect.DeepEqual(spec.App.Containers, want) {
 		t.Errorf("containers =\n%+v, want\n%+v", spec.App.Containers, want)
+	}
+	wantRoutes := []model.Route{{Name: "web", Host: "drupal.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+	if !reflect.DeepEqual(spec.App.Routes, wantRoutes) {
+		t.Errorf("routes = %+v, want %+v", spec.App.Routes, wantRoutes)
 	}
 	wantBuilds := map[string]deployfile.Build{"web": {Dockerfile: dir}}
 	if !maps.Equal(spec.Builds, wantBuilds) {
@@ -597,33 +617,44 @@ func TestReadRefuses(t *testing.T) {
 		"zero replicas":                   {web + ", replicas: 0}}\n", "containers: web: replicas: must be at least 1"},
 		"port zero":                       {"name: shop\ncontainers: {web: {image: nginx, port: 0}}\n", "containers: web: port:"},
 		"a port too large":                {"name: shop\ncontainers: {web: {image: nginx, port: 65536}}\n", "containers: web: port:"},
-		"legacy host key":                 {web + ", host: a.example.com}}\n", "field host not found"},
-		"hosts as a scalar string":        {web + ", hosts: a.example.com}}\n", "line 4: cannot unmarshal !!str into a list of host names"},
-		"hosts as a map":                  {web + ", hosts: {a: a.example.com}}}\n", "line 4: cannot unmarshal !!map into a list of host names"},
-		"bad host":                        {web + ", hosts: ['a b']}}\n", "containers: web: hosts:"},
-		"bad second host":                 {web + ", hosts: [a.example.com, 'a b']}}\n", "containers: web: hosts:"},
-		"empty host in list":              {web + ", hosts: ['']}}\n", "containers: web: hosts:"},
-		"null host in list":               {web + ", hosts: [null]}}\n", "line 4: cannot unmarshal !!null into a host name"},
-		"int host in list":                {web + ", hosts: [123]}}\n", "line 4: cannot unmarshal !!int into a host name"},
-		"bool host in list":               {web + ", hosts: [true]}}\n", "line 4: cannot unmarshal !!bool into a host name"},
-		"non-string alias in hosts":       {web + ", env: {N: &n 123}, hosts: [*n]}}\n", "line 4: cannot unmarshal !!int into a host name"},
-		"self-referencing hosts list":     {web + ", hosts: &h [*h]}}\n", "line 4: cannot unmarshal !!seq into a host name"},
-		"a host without a port":           {"name: shop\ncontainers: {web: {image: nginx, hosts: [a.example.com]}}\n", "containers: web: hosts: give the port"},
-		"one host twice in container":     {web + ", hosts: [a.example.com, a.example.com]}}\n", "containers: web: hosts: a.example.com is listed twice"},
-		"one host twice across app":       {"name: shop\ncontainers: {api: {image: a, port: 80, hosts: [a.example.com, b.example.com]}, web: {image: b, port: 80, hosts: [b.example.com]}}\n", "containers: web: hosts: b.example.com is api's already"},
-		"negative replicas":               {web + ", replicas: -1}}\n", "containers: web: replicas: must be at least 1"},
-		"secret name":                     {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [db-url]\n", "secrets:"},
-		"secret twice":                    {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [A, A]\n", "secrets:"},
-		"unknown field":                   {"name: web\ncontainers: {web: {image: nginx}}\nport: 80\n", "port"},
-		"a container's field":             {web + ", ports: [80]}}\n", "ports"},
-		"a default host without a port": {
-			"name: shop\ncontainers: {web: {image: nginx, default_host: true}}\n",
-			"containers: web: default_host: give the port the container serves HTTP on too",
-		},
-		"a default host that isn't true or false": {web + ", default_host: yes please}}\n", "default_host"},
-		"a default host that is a number":         {web + ", default_host: 1}}\n", "default_host"},
-		"a default host that is a string":         {web + ", default_host: \"true\"}}\n", "default_host"},
-		"a default host given twice":              {web + ", default_host: true, default_host: true}}\n", "default_host"},
+		"legacy container host key":          {web + ", host: a.example.com}}\n", "field host not found"},
+		"legacy container hosts key":         {web + ", hosts: [a.example.com]}}\n", "field hosts not found"},
+		"legacy container default_host key":  {web + ", default_host: true}}\n", "field default_host not found"},
+		"proxy unknown route field":          {web + "}}\nproxy: {site: {host: a.example.com, to: web, extra: 1}}\n", "field extra not found"},
+		"proxy bad route name":               {web + "}}\nproxy: {Site: {host: a.example.com, to: web}}\n", "proxy: "},
+		"proxy neither host nor default":     {web + "}}\nproxy: {site: {to: web}}\n", "proxy: site: give one of host and default_host"},
+		"proxy both host and default":        {web + "}}\nproxy: {site: {host: a.example.com, default_host: true, to: web}}\n", "proxy: site: give one of host and default_host"},
+		"proxy empty host":                   {web + "}}\nproxy: {site: {host: '', to: web}}\n", "host can't be empty"},
+		"proxy bad host":                     {web + "}}\nproxy: {site: {host: 'a b', to: web}}\n", "proxy: site: host:"},
+		"proxy host int":                     {web + "}}\nproxy: {site: {host: 123, to: web}}\n", "cannot unmarshal !!int into a host name"},
+		"proxy host list":                    {web + "}}\nproxy: {site: {host: [a.example.com], to: web}}\n", "cannot unmarshal !!seq into a host name"},
+		"proxy host alias to int":            {web + ", env: {N: &n 123}}}\nproxy: {site: {host: *n, to: web}}\n", "cannot unmarshal !!int into a host name"},
+		"proxy default_host string":          {web + "}}\nproxy: {site: {default_host: \"true\", to: web}}\n", "default_host"},
+		"proxy default_host int":             {web + "}}\nproxy: {site: {default_host: 1, to: web}}\n", "default_host"},
+		"proxy default_host bad bool":        {web + "}}\nproxy: {site: {default_host: yes please, to: web}}\n", "default_host"},
+		"proxy default_host duplicate key":   {web + "}}\nproxy: {site: {default_host: true, default_host: true, to: web}}\n", "default_host"},
+		"proxy no to or paths":               {web + "}}\nproxy: {site: {host: a.example.com}}\n", "proxy: site: give to or paths"},
+		"proxy empty paths map":              {web + "}}\nproxy: {site: {host: a.example.com, paths: {}}}\n", "proxy: site: give to or paths"},
+		"proxy to empty string":              {web + "}}\nproxy: {site: {host: a.example.com, to: ''}}\n", "target container can't be empty"},
+		"proxy to non-string":                {web + "}}\nproxy: {site: {host: a.example.com, to: 123}}\n", "cannot unmarshal !!int into a container name"},
+		"proxy to unknown container":         {web + "}}\nproxy: {site: {host: a.example.com, to: missing}}\n", `proxy: site: to: unknown container "missing"`},
+		"proxy to portless container":        {"name: shop\ncontainers: {web: {image: nginx}}\nproxy: {site: {host: a.example.com, to: web}}\n", "proxy: site: to: container web has no port"},
+		"proxy to and root path both":        {web + "}}\nproxy: {site: {host: a.example.com, to: web, paths: {'/': web}}}\n", "proxy: site: give / in to or paths, not both"},
+		"proxy paths not a map":              {web + "}}\nproxy: {site: {host: a.example.com, paths: [web]}}\n", "cannot unmarshal !!seq into a map of paths"},
+		"proxy path empty target":            {web + "}}\nproxy: {site: {host: a.example.com, paths: {'/api': ''}}}\n", "target container can't be empty"},
+		"proxy path int target":              {web + "}}\nproxy: {site: {host: a.example.com, paths: {'/api': 123}}}\n", "cannot unmarshal !!int into a container name"},
+		"proxy path trailing slash":          {web + "}}\nproxy: {site: {host: a.example.com, paths: {'/api/': web}}}\n", "proxy: site: paths:"},
+		"proxy path relative":                {web + "}}\nproxy: {site: {host: a.example.com, paths: {'api': web}}}\n", "proxy: site: paths:"},
+		"proxy path query":                   {web + "}}\nproxy: {site: {host: a.example.com, paths: {'/api?a=1': web}}}\n", "proxy: site: paths:"},
+		"proxy path fragment":                {web + "}}\nproxy: {site: {host: a.example.com, paths: {'/api#top': web}}}\n", "proxy: site: paths:"},
+		"proxy path unknown container":       {web + "}}\nproxy: {site: {host: a.example.com, paths: {'/api': missing}}}\n", `proxy: site: paths: /api: unknown container "missing"`},
+		"proxy path portless container":      {"name: shop\ncontainers: {web: {image: nginx}}\nproxy: {site: {host: a.example.com, paths: {'/api': web}}}\n", "proxy: site: paths: /api: container web has no port"},
+		"proxy duplicate custom host":        {web + "}}\nproxy: {a: {host: a.example.com, to: web}, b: {host: a.example.com, to: web}}\n", "proxy: b: host: a.example.com is a's already"},
+		"negative replicas":                  {web + ", replicas: -1}}\n", "containers: web: replicas: must be at least 1"},
+		"secret name":                        {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [db-url]\n", "secrets:"},
+		"secret twice":                       {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [A, A]\n", "secrets:"},
+		"unknown field":                      {"name: web\ncontainers: {web: {image: nginx}}\nport: 80\n", "port"},
+		"a container's field":                {web + ", ports: [80]}}\n", "ports"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := deployfile.Read(appDir(t, tc.content), "")
@@ -644,15 +675,16 @@ func TestANameIsCheckedOnlyAsADNSLabelThatStartsWithALetter(t *testing.T) {
 			t.Errorf("CheckName(%q): %v", name, err)
 		}
 		for file, content := range map[string]string{
-			"a host and secrets":   "name: " + name + "\ncontainers: {web: {image: nginx, port: 80, hosts: [a.example.com]}}\nsecrets: [A]\n",
+			"a host and secrets":   "name: " + name + "\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: a.example.com, to: web}}\nsecrets: [A]\n",
 			"a container so named": "name: shop\ncontainers: {" + name + ": {image: nginx}}\n",
+			"a route so named":     "name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {" + name + ": {host: a.example.com, to: web}}\n",
 			"an image alone":       "name: " + name + "\ncontainers: {web: {image: nginx}}\n",
 		} {
 			dir := appDir(t, content)
 			if _, err := deployfile.Read(dir, ""); err != nil {
 				t.Errorf("%s, named %q: %v", file, name, err)
 			}
-			if got, err := deployfile.ReadRef(dir, ""); err != nil || file != "a container so named" && got.Name != name {
+			if got, err := deployfile.ReadRef(dir, ""); err != nil || (file != "a container so named" && file != "a route so named" && got.Name != name) {
 				t.Errorf("ReadRef of %s, named %q: %+v, %v", file, name, got, err)
 			}
 		}
@@ -664,29 +696,37 @@ func TestANameIsCheckedOnlyAsADNSLabelThatStartsWithALetter(t *testing.T) {
 	}
 }
 
-func TestADefaultHostIsReadForTheContainerThatAsksForOne(t *testing.T) {
+func TestProxyRoutesReadCustomDefaultAndPaths(t *testing.T) {
 	app, err := deployfile.Read(appDir(t, `name: shop
 containers:
-  api: {image: a, port: 80, default_host: true}
-  both: {image: a, port: 80, hosts: [shop.example.com, www.shop.example.com], default_host: true}
-  jobs: {image: a, default_host: false}
-  not: {image: a, port: 80, default_host: false}
-  unsaid: {image: a, port: 80, default_host: }
-  web: {image: a, port: 80, hosts: [www.example.com]}
+  api: {image: a, port: 3000}
+  web: {image: a, port: 8080}
+proxy:
+  site:
+    host: shop.example.com
+    to: web
+    paths:
+      /api: api
+      /dropped: null
+  preview:
+    default_host: true
+    to: web
+  apionly:
+    host: api.example.com
+    paths:
+      /v1: api
+  gone: null
 `), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]bool{}
-	for _, c := range app.App.Containers {
-		got[c.Name] = c.DefaultHost
+	want := []model.Route{
+		{Name: "apionly", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/v1", Container: "api"}}},
+		{Name: "preview", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+		{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}, {Path: "/api", Container: "api"}}},
 	}
-	want := map[string]bool{"api": true, "both": true, "jobs": false, "not": false, "unsaid": false, "web": false}
-	if !maps.Equal(got, want) {
-		t.Errorf("the containers that ask for a default host: %v, want %v", got, want)
-	}
-	if both := app.App.Containers[1]; !slices.Equal(both.Hosts, []string{"shop.example.com", "www.shop.example.com"}) {
-		t.Errorf("the hosts of a container with a default host too are %v, want its own", both.Hosts)
+	if !reflect.DeepEqual(app.App.Routes, want) {
+		t.Errorf("routes =\n%+v\nwant\n%+v", app.App.Routes, want)
 	}
 }
 
@@ -876,11 +916,13 @@ func TestRollingEnvironmentMergeRefusals(t *testing.T) {
 
 func TestReadTakes(t *testing.T) {
 	for name, content := range map[string]string{
-		"an app named as its certificate's secret, without secrets": "name: web-tls\ncontainers: {web: {image: nginx, port: 80, hosts: [a.example.com]}}\n",
+		"an app named as its certificate's secret, without secrets": "name: web-tls\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: a.example.com, to: web}}\n",
 		"a container without a port":                                "name: shop\ncontainers: {jobs: {image: nginx}}\n",
-		"empty hosts list without a port":                           "name: shop\ncontainers: {jobs: {image: nginx, hosts: []}}\n",
-		"null hosts without a port":                                 "name: shop\ncontainers: {jobs: {image: nginx, hosts: }}\n",
-		"two hosts":                                                 "name: shop\ncontainers: {api: {image: a, port: 80, hosts: [a.example.com]}, web: {image: b, port: 80, hosts: [b.example.com, www.b.example.com]}}\n",
+		"empty proxy map":                                           "name: shop\ncontainers: {jobs: {image: nginx}}\nproxy: {}\n",
+		"null proxy section":                                        "name: shop\ncontainers: {jobs: {image: nginx}}\nproxy:\n",
+		"two routes":                                                "name: shop\ncontainers: {api: {image: a, port: 80}, web: {image: b, port: 80}}\nproxy: {api: {host: a.example.com, to: api}, web: {host: b.example.com, to: web}}\n",
+		"paths only with root":                                      "name: shop\ncontainers: {web: {image: b, port: 80}}\nproxy: {site: {host: b.example.com, paths: {'/': web}}}\n",
+		"default_host route with paths":                             "name: shop\ncontainers: {web: {image: b, port: 80}}\nproxy: {site: {default_host: true, paths: {'/api': web}}}\n",
 		"healthcheck host with path":                                "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: health.example.com}}}\n",
 		"healthcheck shorthand path":                                "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: /up}}\n",
 		"build shorthand dir":                                       "name: shop\ncontainers: {web: {build: .}}\n",
@@ -911,7 +953,7 @@ func TestReadTakes(t *testing.T) {
 func TestNamesAndAHostsLabelsAreDNSLabels(t *testing.T) {
 	for name, content := range map[string]string{
 		"leading digit":           "name: 1web\ncontainers: {web: {image: nginx}}\n",
-		"host label of 64":        "name: web\ncontainers: {web: {image: nginx, port: 80, hosts: [" + strings.Repeat("a", 64) + ".example.com]}}\n",
+		"host label of 64":        "name: web\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: " + strings.Repeat("a", 64) + ".example.com, to: web}}\n",
 		"container name of 64":    "name: web\ncontainers: {" + strings.Repeat("a", 64) + ": {image: nginx}}\n",
 		"container name's hyphen": "name: web\ncontainers: {web-: {image: nginx}}\n",
 	} {
@@ -924,7 +966,7 @@ func TestNamesAndAHostsLabelsAreDNSLabels(t *testing.T) {
 	for name, content := range map[string]string{
 		"app name of 63":       "name: " + strings.Repeat("a", 63) + "\ncontainers: {web: {image: nginx, port: 80}}\n",
 		"container name of 63": "name: web\ncontainers: {" + strings.Repeat("a", 63) + ": {image: nginx}}\n",
-		"host label of 63":     "name: web\ncontainers: {web: {image: nginx, port: 80, hosts: [" + strings.Repeat("a", 63) + ".example.com]}}\n",
+		"host label of 63":     "name: web\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: " + strings.Repeat("a", 63) + ".example.com, to: web}}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := deployfile.Read(appDir(t, content), ""); err != nil {
@@ -960,8 +1002,11 @@ secrets: [DB_PASSWORD]
 
 const sampleProd = `environment: prod
 containers:
-  web:    {hosts: [shop.example, www.shop.example], replicas: 3}
+  web:    {replicas: 3}
   worker: {replicas: 2}
+proxy:
+  site: {host: shop.example, to: web}
+  www:  {host: www.shop.example, to: web}
 `
 
 func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
@@ -976,8 +1021,12 @@ func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
 			Project: "shop", Environment: "prod", Name: "web",
 			Secrets: map[string]string{"DB_PASSWORD": ""},
 			Containers: []model.Container{
-				{Name: "web", Port: 8080, Hosts: []string{"shop.example", "www.shop.example"}, Replicas: 3, StopDelay: 5},
+				{Name: "web", Port: 8080, Replicas: 3, StopDelay: 5},
 				{Name: "worker", Command: []string{"bin/worker"}, Replicas: 2},
+			},
+			Routes: []model.Route{
+				{Name: "site", Host: "shop.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+				{Name: "www", Host: "www.shop.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 			},
 		},
 		Builds:  map[string]deployfile.Build{"web": build, "worker": build},
@@ -992,7 +1041,8 @@ func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	want.App.Environment = "staging"
-	want.App.Containers[0].Hosts, want.App.Containers[0].Replicas, want.App.Containers[1].Replicas = nil, 1, 1
+	want.App.Routes = nil
+	want.App.Containers[0].Replicas, want.App.Containers[1].Replicas = 1, 1
 	if !reflect.DeepEqual(staging, want) {
 		t.Errorf("staging =\n%+v, want\n%+v", staging, want)
 	}
@@ -1003,7 +1053,7 @@ func TestADeployFileIsReadAloneAndAnEnvironmentsFileOnlyWhenItIsNamed(t *testing
 	dir := appFiles(t, map[string]string{
 		deployfile.FileName:   base,
 		"deploy.prod.yaml":    "environment: prod\ncontainers: {web: {replicas: 3}}\n",
-		"deploy.staging.yaml": "containers: {web: {hosts: [staging.example.com]}}\n",
+		"deploy.staging.yaml": "proxy: {site: {host: staging.example.com, to: web}}\n",
 		"deploy.Broken.yaml":  "not: a deploy file\n",
 		"deploy.broken.yaml":  "project: other\n",
 	})
@@ -1020,7 +1070,7 @@ func TestADeployFileIsReadAloneAndAnEnvironmentsFileOnlyWhenItIsNamed(t *testing
 		if err != nil {
 			t.Fatalf("Read of %q: %v", environment, err)
 		}
-		if web := app.App.Containers[0]; app.App.Environment != want.env || !slices.Equal(web.Hosts, want.hosts) || web.Replicas != want.replicas || web.Port != 80 {
+		if web := app.App.Containers[0]; app.App.Environment != want.env || !slices.Equal(app.App.Hosts(), want.hosts) || web.Replicas != want.replicas || web.Port != 80 {
 			t.Errorf("of %q the app read is %+v, want env %s with hosts %v and %d replicas", environment, app, want.env, want.hosts, want.replicas)
 		}
 		if ref, err := deployfile.ReadRef(dir, environment); err != nil || ref.Environment != want.env || ref.Name != "web" {
@@ -1038,8 +1088,8 @@ func TestADeployFileIsReadAloneAndAnEnvironmentsFileOnlyWhenItIsNamed(t *testing
 	if app, err := deployfile.Read(alone, ""); err != nil || app.App.Environment != "main" || app.App.Project != "shop" {
 		t.Errorf("Read of a deploy file alone: %+v, %v", app, err)
 	}
-	_, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, hosts: [a.example.com]}}\n"}), "")
-	if err == nil || !strings.HasSuffix(err.Error(), "deploy.yaml: containers: web: hosts: give the port the container serves HTTP on too") || strings.Contains(err.Error(), " with ") {
+	_, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\nproxy: {site: {host: a.example.com, to: web}}\n"}), "")
+	if err == nil || !strings.HasSuffix(err.Error(), "deploy.yaml: proxy: site: to: container web has no port") || strings.Contains(err.Error(), " with ") {
 		t.Errorf("Read of a deploy file alone that isn't one: %v, want it named alone", err)
 	}
 }
@@ -1192,8 +1242,8 @@ secrets: [A, B]
 			return several.Name == "several" && several.Image == "api:1" && several.Port == 86 && slices.Equal(several.Command, []string{"serve", "--slow"})
 		}},
 		"a null file leaves the deploy file": {"~\n", func(spec *deployfile.File) bool { return web(spec).Port == 80 && len(spec.App.Containers) == 5 }},
-		"a default host asked for by the environment's file": {"containers: {web: {default_host: true}}\n", func(spec *deployfile.File) bool {
-			return web(spec).DefaultHost && !spec.App.Containers[0].DefaultHost
+		"a default host route added by the environment's file": {"proxy: {web: {default_host: true, to: web}}\n", func(spec *deployfile.File) bool {
+			return len(spec.App.Routes) == 1 && spec.App.Routes[0].Name == "web" && spec.App.Routes[0].DefaultHost
 		}},
 		"a healthcheck is switched by a null beside the new key": {"containers: {web: {healthcheck: {path: , command: [ok]}}}\n", func(spec *deployfile.File) bool {
 			h := web(spec).Healthcheck
@@ -1203,11 +1253,8 @@ secrets: [A, B]
 			h := web(spec).Healthcheck
 			return h != nil && h.Path == "/up" && h.Host == "prod.example.com"
 		}},
-		"hosts list is replaced wholesale by the environment's file": {"containers: {web: {hosts: [a.example.com, b.example.com]}}\n", func(spec *deployfile.File) bool {
-			return slices.Equal(web(spec).Hosts, []string{"a.example.com", "b.example.com"})
-		}},
-		"empty hosts list in environment file clears hosts": {"containers: {web: {hosts: []}}\n", func(spec *deployfile.File) bool {
-			return web(spec).Hosts == nil
+		"a custom proxy route is added by the environment's file": {"proxy: {site: {host: a.example.com, to: web}}\n", func(spec *deployfile.File) bool {
+			return len(spec.App.Routes) == 1 && spec.App.Routes[0].Host == "a.example.com"
 		}},
 		"an empty file leaves the deploy file":   {"", func(spec *deployfile.File) bool { return web(spec).Port == 80 && len(spec.App.Containers) == 5 }},
 		"a comment alone leaves the deploy file": {"# nothing differs\n", func(spec *deployfile.File) bool { return web(spec).Port == 80 }},
@@ -1235,12 +1282,13 @@ func TestHostTypeErrorsSanitizeTagsAndAcceptAliases(t *testing.T) {
 	t.Run("sanitized verbatim tags", func(t *testing.T) {
 		longTag := strings.Repeat("a", 5000)
 		for name, content := range map[string]string{
-			"hosts scalar control tag":        "name: shop\ncontainers: {web: {image: nginx, port: 80, hosts: !<foo%1b%5b31m%0aInjected> a}}\n",
-			"hosts item control tag":          "name: shop\ncontainers: {web: {image: nginx, port: 80, hosts: [!<foo%1b%5b31m%0aInjected> a]}}\n",
-			"hosts item huge tag":             "name: shop\ncontainers: {web: {image: nginx, port: 80, hosts: [!<" + longTag + "> a]}}\n",
-			"healthcheck host control tag":    "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: !<foo%1b%5b31m%0aInjected> a}}}\n",
-			"healthcheck host bidi tag":       "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: !<foo%e2%80%aeBar> a}}}\n",
-			"healthcheck host huge tag":       "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: !<" + longTag + "> a}}}\n",
+			"proxy host control tag":       "name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: !<foo%1b%5b31m%0aInjected> a, to: web}}\n",
+			"proxy host huge tag":          "name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: !<" + longTag + "> a, to: web}}\n",
+			"proxy to control tag":         "name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: a.example.com, to: !<foo%1b%5b31m%0aInjected> web}}\n",
+			"proxy paths target tag":       "name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: a.example.com, paths: {'/api': !<foo%1b%5b31m%0aInjected> web}}}\n",
+			"healthcheck host control tag": "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: !<foo%1b%5b31m%0aInjected> a}}}\n",
+			"healthcheck host bidi tag":    "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: !<foo%e2%80%aeBar> a}}}\n",
+			"healthcheck host huge tag":    "name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: !<" + longTag + "> a}}}\n",
 		} {
 			t.Run(name, func(t *testing.T) {
 				_, err := deployfile.Read(appDir(t, content), "")
@@ -1250,8 +1298,8 @@ func TestHostTypeErrorsSanitizeTagsAndAcceptAliases(t *testing.T) {
 				if strings.ContainsFunc(err.Error(), unicode.IsControl) || strings.ContainsRune(err.Error(), '\u202e') {
 					t.Errorf("error contains control or bidi char: %q", err.Error())
 				}
-				if !strings.Contains(err.Error(), "line 4: cannot unmarshal ") {
-					t.Errorf("error lacks line number: %q", err.Error())
+				if !strings.Contains(err.Error(), "cannot unmarshal ") {
+					t.Errorf("error lacks type error: %q", err.Error())
 				}
 				if len(err.Error()) > 400 {
 					t.Errorf("error too long (%d bytes)", len(err.Error()))
@@ -1260,7 +1308,7 @@ func TestHostTypeErrorsSanitizeTagsAndAcceptAliases(t *testing.T) {
 		}
 	})
 
-	t.Run("string and sequence aliases in hosts and healthcheck.host", func(t *testing.T) {
+	t.Run("string aliases in proxy host and healthcheck.host", func(t *testing.T) {
 		const content = `project: shop
 environment: main
 name: web
@@ -1271,18 +1319,21 @@ containers:
     env:
       PRIMARY: &primary shop.example.com
       ALT: &alt www.shop.example.com
-    hosts: [*primary, *alt]
     healthcheck:
       path: /up
       host: *alt
+proxy:
+  site:
+    host: *primary
+    to: web
 `
 		spec, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: content}), "")
 		if err != nil {
 			t.Fatalf("Read(): %v", err)
 		}
 		got := spec.App.Containers[0]
-		if !slices.Equal(got.Hosts, []string{"shop.example.com", "www.shop.example.com"}) {
-			t.Errorf("Hosts = %v, want [shop.example.com www.shop.example.com]", got.Hosts)
+		if len(spec.App.Routes) != 1 || spec.App.Routes[0].Host != "shop.example.com" {
+			t.Errorf("Routes = %+v, want site -> shop.example.com", spec.App.Routes)
 		}
 		if got.Healthcheck == nil || got.Healthcheck.Host != "www.shop.example.com" {
 			t.Errorf("Healthcheck = %+v, want Host=www.shop.example.com", got.Healthcheck)
@@ -1301,7 +1352,7 @@ containers:
 	})
 }
 
-func TestHostsAndHealthcheckHostMergeAndClear(t *testing.T) {
+func TestProxyAndHealthcheckHostMergeAndClear(t *testing.T) {
 	const base = `project: shop
 environment: main
 name: web
@@ -1309,41 +1360,64 @@ containers:
   web:
     image: nginx:1
     port: 80
-    hosts: [a.example.com, b.example.com]
     healthcheck:
       path: /up
       host: a.example.com
+  api:
+    image: api:1
+    port: 3000
+proxy:
+  site:
+    default_host: true
+    to: web
+    paths:
+      /api: api
+      /debug: api
+  extra:
+    host: extra.example.com
+    to: api
 `
 	for name, tc := range map[string]struct {
 		environment string
-		hosts       []string
+		routes      []model.Route
 		hcHost      string
 		hcCmd       []string
 		wantErr     string
 	}{
-		"replace hosts list wholesale": {
-			environment: "containers: {web: {hosts: [c.example.com]}}\n",
-			hosts:       []string{"c.example.com"},
+		"switch default_host to custom host and drop path and route": {
+			environment: "proxy:\n  site:\n    default_host: null\n    host: prod.example.com\n    paths:\n      /debug: null\n  extra: null\n",
+			routes: []model.Route{
+				{Name: "site", Host: "prod.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}, {Path: "/api", Container: "api"}}},
+			},
+			hcHost: "a.example.com",
+		},
+		"clear all proxy routes with null": {
+			environment: "proxy: null\n",
+			routes:      nil,
 			hcHost:      "a.example.com",
 		},
-		"clear hosts with empty list": {
-			environment: "containers: {web: {hosts: []}}\n",
-			hosts:       nil,
-			hcHost:      "a.example.com",
+		"replace to with root path via null": {
+			environment: "proxy: {site: {to: null, paths: {'/': api, /debug: null}}, extra: null}\n",
+			routes: []model.Route{
+				{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "api"}, {Path: "/api", Container: "api"}}},
+			},
+			hcHost: "a.example.com",
 		},
-		"clear hosts with null": {
-			environment: "containers: {web: {hosts: }}\n",
-			hosts:       nil,
-			hcHost:      "a.example.com",
+		"clear paths map while keeping to": {
+			environment: "proxy: {site: {paths: null}, extra: null}\n",
+			routes: []model.Route{
+				{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			},
+			hcHost: "a.example.com",
 		},
 		"override healthcheck host": {
-			environment: "containers: {web: {healthcheck: {host: c.example.com}}}\n",
-			hosts:       []string{"a.example.com", "b.example.com"},
+			environment: "containers: {web: {healthcheck: {host: c.example.com}}}\nproxy: null\n",
+			routes:      nil,
 			hcHost:      "c.example.com",
 		},
 		"clear healthcheck host with null": {
-			environment: "containers: {web: {healthcheck: {host: }}}\n",
-			hosts:       []string{"a.example.com", "b.example.com"},
+			environment: "containers: {web: {healthcheck: {host: }}}\nproxy: null\n",
+			routes:      nil,
 			hcHost:      "",
 		},
 		"empty string healthcheck host in environment file is refused": {
@@ -1355,24 +1429,32 @@ containers:
 			wantErr:     "containers: web: healthcheck: host: only an HTTP healthcheck with path takes a host",
 		},
 		"switching to command while clearing path and host succeeds": {
-			environment: "containers: {web: {healthcheck: {path: , host: , command: [ok]}}}\n",
-			hosts:       []string{"a.example.com", "b.example.com"},
+			environment: "containers: {web: {healthcheck: {path: , host: , command: [ok]}}}\nproxy: null\n",
+			routes:      nil,
 			hcCmd:       []string{"ok"},
 		},
-		"clearing port while keeping base hosts is refused": {
-			environment: "containers: {web: {port: , healthcheck: }}\n",
-			wantErr:     "deploy.yaml with deploy.prod.yaml: containers: web: hosts: give the port",
+		"setting custom host without clearing default_host is refused": {
+			environment: "proxy: {site: {host: prod.example.com}}\n",
+			wantErr:     "deploy.yaml with deploy.prod.yaml: proxy: site: give one of host and default_host",
 		},
-		"clearing port and hosts and healthcheck together succeeds": {
-			environment: "containers: {web: {port: , hosts: [], healthcheck: }}\n",
-			hosts:       nil,
+		"clearing port while keeping route to container is refused": {
+			environment: "containers: {web: {port: , healthcheck: }}\n",
+			wantErr:     "deploy.yaml with deploy.prod.yaml: proxy: site: to: container web has no port",
+		},
+		"dropping container while route still targets it is refused": {
+			environment: "containers: {api: null}\nproxy: {extra: null}\n",
+			wantErr:     `deploy.yaml with deploy.prod.yaml: proxy: site: paths: /api: unknown container "api"`,
+		},
+		"clearing port and proxy together succeeds": {
+			environment: "containers: {web: {port: , healthcheck: }}\nproxy: null\n",
+			routes:      nil,
 		},
 		"non-string healthcheck host in environment file names only environment file": {
 			environment: "containers: {web: {healthcheck: {host: 123}}}\n",
 			wantErr:     "deploy.prod.yaml: line 1: cannot unmarshal !!int into a host name",
 		},
-		"non-string hosts element in environment file names only environment file": {
-			environment: "containers: {web: {hosts: [123]}}\n",
+		"non-string proxy host in environment file names only environment file": {
+			environment: "proxy: {site: {host: 123}}\n",
 			wantErr:     "deploy.prod.yaml: line 1: cannot unmarshal !!int into a host name",
 		},
 	} {
@@ -1388,10 +1470,10 @@ containers:
 			if err != nil {
 				t.Fatalf("Read(): %v", err)
 			}
-			web := spec.App.Containers[0]
-			if !slices.Equal(web.Hosts, tc.hosts) {
-				t.Errorf("Hosts = %v, want %v", web.Hosts, tc.hosts)
+			if !reflect.DeepEqual(spec.App.Routes, tc.routes) {
+				t.Errorf("Routes = %+v, want %+v", spec.App.Routes, tc.routes)
 			}
+			web := spec.App.Containers[1]
 			if tc.hcCmd != nil {
 				if web.Healthcheck == nil || !slices.Equal(web.Healthcheck.Command, tc.hcCmd) || web.Healthcheck.Host != "" || web.Healthcheck.Path != "" {
 					t.Errorf("Healthcheck = %+v, want Command=%v", web.Healthcheck, tc.hcCmd)
@@ -1404,15 +1486,15 @@ containers:
 		})
 	}
 
-	t.Run("invalid base hosts or healthcheck.host fails on base alone even when overridden", func(t *testing.T) {
+	t.Run("invalid base proxy host or healthcheck.host fails on base alone even when overridden", func(t *testing.T) {
 		for name, badBase := range map[string]string{
-			"hosts int":            "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, port: 80, hosts: [123]}}\n",
+			"proxy host int":       "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: 123, to: web}}\n",
 			"healthcheck host int": "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: 123}}}\n",
 		} {
 			t.Run(name, func(t *testing.T) {
 				dir := appFiles(t, map[string]string{
 					deployfile.FileName: badBase,
-					"deploy.prod.yaml":  "containers: {web: {hosts: [good.example.com], healthcheck: {path: /up, host: good.example.com}}}\n",
+					"deploy.prod.yaml":  "containers: {web: {healthcheck: {path: /up, host: good.example.com}}}\nproxy: {site: {host: good.example.com, to: web}}\n",
 				})
 				_, err := deployfile.Read(dir, "prod")
 				if err == nil || !strings.HasPrefix(err.Error(), filepath.Join(dir, "deploy.yaml")+": ") || strings.Contains(err.Error(), "deploy.prod.yaml") {
@@ -1485,9 +1567,11 @@ func TestReadRefusesAnEnvironmentsFile(t *testing.T) {
 		"a value of another type":           {"containers: {web: {port: eighty}}\n", "deploy.prod.yaml: "},
 		"a list":                            {"[a]\n", "deploy.prod.yaml: "},
 		"a second document":                 {"environment: prod\n---\nenvironment: prod\n", "deploy.prod.yaml: more than one YAML document"},
-		"a merged app that isn't one":       {"containers: {worker: {hosts: [w.example]}}\n", "deploy.yaml with deploy.prod.yaml: containers: worker: hosts: give the port the container serves HTTP on too"},
-		"a host two containers end up with": {"containers: {web: {hosts: [a.example]}, api: {image: nginx, port: 80, hosts: [a.example]}}\n", "containers: web: hosts: a.example is api's already"},
+		"a merged app that isn't one":       {"proxy: {site: {host: w.example, to: worker}}\n", "deploy.yaml with deploy.prod.yaml: proxy: site: to: container worker has no port"},
+		"a host two routes end up with":     {"proxy: {a: {host: a.example, to: web}, b: {host: a.example, to: web}}\n", "proxy: b: host: a.example is a's already"},
 		"legacy host in environment file":   {"containers: {web: {host: a.example}}\n", "deploy.prod.yaml: "},
+		"legacy hosts in environment file":  {"containers: {web: {hosts: [a.example]}}\n", "deploy.prod.yaml: "},
+		"legacy default_host in env file":   {"containers: {web: {default_host: true}}\n", "deploy.prod.yaml: "},
 		"a container's build cleared":       {"containers: {web: {build: null}}\n", "deploy.yaml with deploy.prod.yaml: containers: web: give one of build and image"},
 		"all containers dropped with null":  {"containers: {web: null, worker: null}\n", "containers: give at least one"},
 		"no containers left":                {"containers:\n", "containers: give at least one"},
@@ -1536,7 +1620,7 @@ func TestReadWantsTheEnvironmentsFile(t *testing.T) {
 type overrides struct {
 	Nothing                    bool
 	Rolling                    string
-	Hosts                      []string
+	RouteHost                  string
 	HealthcheckHost            string
 	Port, Replicas, WorkerSize int
 	Command, Secrets           []string
@@ -1553,7 +1637,7 @@ func (overrides) Generate(r *rand.Rand, _ int) reflect.Value {
 		return slices.Compact(slices.Sorted(slices.Values(out)))
 	}
 	o := overrides{
-		Hosts:           [][]string{nil, {}, {"shop.example"}, {"shop.example", "www.shop.example"}}[r.Intn(4)],
+		RouteHost:       []string{"", "null", "shop.example", "default"}[r.Intn(4)],
 		HealthcheckHost: []string{"", "null", "health.example"}[r.Intn(3)],
 		Rolling:         []string{"", "true", "false", "null"}[r.Intn(4)],
 		Port:            r.Intn(3) * 4040,
@@ -1581,9 +1665,6 @@ func (o overrides) file() string {
 	}
 	var b strings.Builder
 	b.WriteString("containers:\n  web:\n    stop_delay: 7\n")
-	if o.Hosts != nil {
-		fmt.Fprintf(&b, "    hosts: [%s]\n", strings.Join(o.Hosts, ", "))
-	}
 	if o.HealthcheckHost != "" {
 		fmt.Fprintf(&b, "    healthcheck: {host: %s}\n", o.HealthcheckHost)
 	}
@@ -1612,6 +1693,14 @@ func (o overrides) file() string {
 	if o.Cache {
 		b.WriteString("  cache: {image: valkey:8}\n")
 	}
+	switch o.RouteHost {
+	case "null":
+		b.WriteString("proxy: null\n")
+	case "shop.example":
+		b.WriteString("proxy: {site: {host: shop.example}}\n")
+	case "default":
+		b.WriteString("proxy: {site: {host: null, default_host: true}}\n")
+	}
 	if o.Secrets != nil {
 		fmt.Fprintf(&b, "secrets: [%s]\n", strings.Join(o.Secrets, ", "))
 	}
@@ -1623,8 +1712,10 @@ func TestAnyOverridesAreTheOnlyDifferenceFromTheDeployFile(t *testing.T) {
 environment: main
 name: web
 containers:
-  web:    {build: {dockerfile: .}, port: 8080, hosts: [base.example], healthcheck: {path: /up, host: base.example}, command: [serve], env: {W0: zero, KEPT: kept}}
+  web:    {build: {dockerfile: .}, port: 8080, healthcheck: {path: /up, host: base.example}, command: [serve], env: {W0: zero, KEPT: kept}}
   worker: {build: {dockerfile: .}, command: [bin/worker]}
+proxy:
+  site: {host: base.example, to: web}
 secrets: [DB_PASSWORD]
 `
 	property := func(o overrides) bool {
@@ -1635,13 +1726,14 @@ secrets: [DB_PASSWORD]
 			return false
 		}
 		build := deployfile.Build{Dockerfile: dir}
-		wantHosts := []string{"base.example"}
-		if o.Hosts != nil {
-			if len(o.Hosts) > 0 {
-				wantHosts = o.Hosts
-			} else {
-				wantHosts = nil
-			}
+		wantRoutes := []model.Route{{Name: "site", Host: "base.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		switch o.RouteHost {
+		case "null":
+			wantRoutes = nil
+		case "shop.example":
+			wantRoutes = []model.Route{{Name: "site", Host: "shop.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		case "default":
+			wantRoutes = []model.Route{{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
 		}
 		wantHCHost := "base.example"
 		switch o.HealthcheckHost {
@@ -1651,7 +1743,7 @@ secrets: [DB_PASSWORD]
 			wantHCHost = "health.example"
 		}
 		web := model.Container{
-			Name: "web", Port: 8080, Hosts: wantHosts, Command: []string{"serve"}, Replicas: 1, StopDelay: 7,
+			Name: "web", Port: 8080, Command: []string{"serve"}, Replicas: 1, StopDelay: 7,
 			Healthcheck: &model.Healthcheck{Path: "/up", Host: wantHCHost},
 			Env:         map[string]model.Value{"W0": {Value: "zero"}, "KEPT": {Value: "kept"}},
 		}
@@ -1678,7 +1770,7 @@ secrets: [DB_PASSWORD]
 		}
 		worker := model.Container{Name: "worker", Command: []string{"bin/worker"}, Replicas: max(o.WorkerSize, 1)}
 		want := &deployfile.File{
-			App:     model.App{Project: "shop", Environment: "main", Name: "web"},
+			App:     model.App{Project: "shop", Environment: "main", Name: "web", Routes: wantRoutes},
 			Builds:  map[string]deployfile.Build{"web": build, "worker": build},
 			Secrets: []string{"DB_PASSWORD"},
 			Dir:     dir,
@@ -1910,12 +2002,12 @@ func FuzzCheckName(f *testing.F) {
 
 func FuzzRead(f *testing.F) {
 	for _, content := range []string{
-		"name: shop\ncontainers: {web: {image: nginx, port: 80, hosts: [shop.example.com, www.shop.example.com], default_host: true}}\n",
-		"name: shop\ncontainers: {web: {image: nginx, hosts: []}}\n",
-		"name: shop\ncontainers: {web: {image: nginx, port: 80, hosts: [shop.example.com, shop.example.com]}}\n",
-		"name: shop\ncontainers: {web: {image: nginx, port: 80, hosts: [123]}}\n",
-		"name: shop\ncontainers: {web: {image: nginx, port: 80, hosts: a.example.com}}\n",
-		"name: shop\ncontainers: {web: {image: nginx, port: 80, env: {H: &h a.example.com}, hosts: [*h]}}\n",
+		"name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: shop.example.com, to: web}, preview: {default_host: true, paths: {'/api': web}}}\n",
+		"name: shop\ncontainers: {web: {image: nginx}}\nproxy: {}\n",
+		"name: shop\ncontainers: {web: {image: nginx}}\nproxy: null\n",
+		"name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: shop.example.com, to: web, paths: {'/': web}}}\n",
+		"name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: 123, to: web}}\n",
+		"name: shop\ncontainers: {web: {image: nginx, port: 80, env: {H: &h a.example.com}}}\nproxy: {site: {host: *h, to: web}}\n",
 		"name: shop\ncontainers: {web: {image: nginx, port: 80, host: shop.example.com}}\n",
 		"name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: health.example.com}}}\n",
 		"name: shop\ncontainers: {web: {image: nginx, port: 80, healthcheck: {path: /up, host: ''}}}\n",
@@ -2033,14 +2125,6 @@ func FuzzRead(f *testing.F) {
 					t.Fatalf("a file is read with a container, a volume or a scheduled command whose name isn't one: %v", err)
 				}
 			}
-			if (c.DefaultHost || len(c.Hosts) > 0) && (c.Port < 1 || c.Port > 65535) {
-				t.Fatalf("the container %s is read with hosts %v, asking for a default host: %t, and the port %d", c.Name, c.Hosts, c.DefaultHost, c.Port)
-			}
-			for _, h := range c.Hosts {
-				if err := model.CheckHost(h); err != nil {
-					t.Fatalf("the container %s is read with invalid host %q: %v", c.Name, h, err)
-				}
-			}
 			if c.Healthcheck != nil && c.Healthcheck.Host != "" {
 				if c.Healthcheck.Path == "" || model.CheckHost(c.Healthcheck.Host) != nil {
 					t.Fatalf("the container %s is read with invalid healthcheck host %q (path=%q)", c.Name, c.Healthcheck.Host, c.Healthcheck.Path)
@@ -2142,35 +2226,39 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 		"secrets":               {&model.ValidationError{Field: model.FieldSecrets, Message: "bad"}, "secrets: bad"},
 		"no containers":         {&model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "containers: give at least one"},
 		"containers":            {&model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
-		"image":                 {&model.ValidationError{Field: model.FieldImage, Container: "web", Message: "bad"}, "containers: web: image: bad"},
-		"entrypoint":            {&model.ValidationError{Field: model.FieldEntrypoint, Container: "web", Message: "bad"}, "containers: web: entrypoint: bad"},
-		"command":               {&model.ValidationError{Field: model.FieldCommand, Container: "web", Message: "bad"}, "containers: web: command: bad"},
-		"user":                  {&model.ValidationError{Field: model.FieldUser, Container: "web", Message: "bad"}, "containers: web: user: bad"},
-		"port":                  {&model.ValidationError{Field: model.FieldPort, Container: "web", Message: "bad"}, "containers: web: port: bad"},
-		"hosts":                 {&model.ValidationError{Field: model.FieldHosts, Container: "web", Message: "bad"}, "containers: web: hosts: bad"},
-		"default_host":          {&model.ValidationError{Field: model.FieldDefaultHost, Container: "web", Message: "bad"}, "containers: web: default_host: bad"},
-		"replicas":              {&model.ValidationError{Field: model.FieldReplicas, Container: "web", Message: "bad"}, "containers: web: replicas: bad"},
-		"env without item":      {&model.ValidationError{Field: model.FieldEnv, Container: "web", Message: "bad"}, "containers: web: env: bad"},
-		"env with item":         {&model.ValidationError{Field: model.FieldEnv, Container: "web", Item: "A", Message: "bad"}, "containers: web: env: A: bad"},
-		"volumes no item":       {&model.ValidationError{Field: model.FieldVolumes, Container: "web", Message: "bad"}, "containers: web: volumes: bad"},
-		"volumes item":          {&model.ValidationError{Field: model.FieldVolumes, Container: "web", Item: "data", Message: "bad"}, "containers: web: volumes: data: bad"},
-		"strategy":              {&model.ValidationError{Field: model.FieldStrategy, Container: "web", Message: "bad"}, "containers: web: rolling: bad"},
-		"pre_start":             {&model.ValidationError{Field: model.FieldPreStart, Container: "web", Message: "bad"}, "containers: web: pre_start: bad"},
-		"pre_start entrypoint":  {&model.ValidationError{Field: model.FieldPreStartEntrypoint, Container: "web", Message: "bad"}, "containers: web: pre_start: entrypoint: bad"},
-		"pre_start command":     {&model.ValidationError{Field: model.FieldPreStartCommand, Container: "web", Message: "bad"}, "containers: web: pre_start: command: bad"},
-		"pre_start user":        {&model.ValidationError{Field: model.FieldPreStartUser, Container: "web", Message: "bad"}, "containers: web: pre_start: user: bad"},
-		"cron no item":          {&model.ValidationError{Field: model.FieldCron, Container: "web", Message: "bad"}, "containers: web: cron: bad"},
-		"cron item":             {&model.ValidationError{Field: model.FieldCron, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: bad"},
-		"cron schedule":         {&model.ValidationError{Field: model.FieldCronSchedule, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: schedule: bad"},
-		"cron schedule no item": {&model.ValidationError{Field: model.FieldCronSchedule, Container: "web", Message: "bad"}, "containers: web: cron: schedule: bad"},
-		"cron entrypoint":       {&model.ValidationError{Field: model.FieldCronEntrypoint, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: entrypoint: bad"},
-		"cron command":          {&model.ValidationError{Field: model.FieldCronCommand, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: command: bad"},
-		"cron user":             {&model.ValidationError{Field: model.FieldCronUser, Container: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: user: bad"},
-		"healthcheck":           {&model.ValidationError{Field: model.FieldHealthcheck, Container: "web", Message: "bad"}, "containers: web: healthcheck: bad"},
-		"healthcheck path":      {&model.ValidationError{Field: model.FieldHealthcheckPath, Container: "web", Message: "bad"}, "containers: web: healthcheck: path: bad"},
-		"healthcheck command":   {&model.ValidationError{Field: model.FieldHealthcheckCommand, Container: "web", Message: "bad"}, "containers: web: healthcheck: command: bad"},
-		"healthcheck host":      {&model.ValidationError{Field: model.FieldHealthcheckHost, Container: "web", Message: "bad"}, "containers: web: healthcheck: host: bad"},
-		"stop_delay":            {&model.ValidationError{Field: model.FieldStopDelay, Container: "web", Message: "bad"}, "containers: web: stop_delay: bad"},
+		"image":                 {&model.ValidationError{Field: model.FieldImage, Target: "web", Message: "bad"}, "containers: web: image: bad"},
+		"entrypoint":            {&model.ValidationError{Field: model.FieldEntrypoint, Target: "web", Message: "bad"}, "containers: web: entrypoint: bad"},
+		"command":               {&model.ValidationError{Field: model.FieldCommand, Target: "web", Message: "bad"}, "containers: web: command: bad"},
+		"user":                  {&model.ValidationError{Field: model.FieldUser, Target: "web", Message: "bad"}, "containers: web: user: bad"},
+		"port":                  {&model.ValidationError{Field: model.FieldPort, Target: "web", Message: "bad"}, "containers: web: port: bad"},
+		"routes":                {&model.ValidationError{Field: model.FieldRoutes, Message: "bad"}, "proxy: bad"},
+		"route target":          {&model.ValidationError{Field: model.FieldRoutes, Target: "site", Message: "bad"}, "proxy: site: bad"},
+		"route host":            {&model.ValidationError{Field: model.FieldRouteHost, Target: "site", Message: "bad"}, "proxy: site: host: bad"},
+		"route default_host":    {&model.ValidationError{Field: model.FieldRouteDefaultHost, Target: "site", Message: "bad"}, "proxy: site: default_host: bad"},
+		"route paths no item":   {&model.ValidationError{Field: model.FieldRoutePaths, Target: "site", Message: "bad"}, "proxy: site: paths: bad"},
+		"route paths with item": {&model.ValidationError{Field: model.FieldRoutePaths, Target: "site", Item: "/api", Message: "bad"}, "proxy: site: paths: /api: bad"},
+		"replicas":              {&model.ValidationError{Field: model.FieldReplicas, Target: "web", Message: "bad"}, "containers: web: replicas: bad"},
+		"env without item":      {&model.ValidationError{Field: model.FieldEnv, Target: "web", Message: "bad"}, "containers: web: env: bad"},
+		"env with item":         {&model.ValidationError{Field: model.FieldEnv, Target: "web", Item: "A", Message: "bad"}, "containers: web: env: A: bad"},
+		"volumes no item":       {&model.ValidationError{Field: model.FieldVolumes, Target: "web", Message: "bad"}, "containers: web: volumes: bad"},
+		"volumes item":          {&model.ValidationError{Field: model.FieldVolumes, Target: "web", Item: "data", Message: "bad"}, "containers: web: volumes: data: bad"},
+		"strategy":              {&model.ValidationError{Field: model.FieldStrategy, Target: "web", Message: "bad"}, "containers: web: rolling: bad"},
+		"pre_start":             {&model.ValidationError{Field: model.FieldPreStart, Target: "web", Message: "bad"}, "containers: web: pre_start: bad"},
+		"pre_start entrypoint":  {&model.ValidationError{Field: model.FieldPreStartEntrypoint, Target: "web", Message: "bad"}, "containers: web: pre_start: entrypoint: bad"},
+		"pre_start command":     {&model.ValidationError{Field: model.FieldPreStartCommand, Target: "web", Message: "bad"}, "containers: web: pre_start: command: bad"},
+		"pre_start user":        {&model.ValidationError{Field: model.FieldPreStartUser, Target: "web", Message: "bad"}, "containers: web: pre_start: user: bad"},
+		"cron no item":          {&model.ValidationError{Field: model.FieldCron, Target: "web", Message: "bad"}, "containers: web: cron: bad"},
+		"cron item":             {&model.ValidationError{Field: model.FieldCron, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: bad"},
+		"cron schedule":         {&model.ValidationError{Field: model.FieldCronSchedule, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: schedule: bad"},
+		"cron schedule no item": {&model.ValidationError{Field: model.FieldCronSchedule, Target: "web", Message: "bad"}, "containers: web: cron: schedule: bad"},
+		"cron entrypoint":       {&model.ValidationError{Field: model.FieldCronEntrypoint, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: entrypoint: bad"},
+		"cron command":          {&model.ValidationError{Field: model.FieldCronCommand, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: command: bad"},
+		"cron user":             {&model.ValidationError{Field: model.FieldCronUser, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: user: bad"},
+		"healthcheck":           {&model.ValidationError{Field: model.FieldHealthcheck, Target: "web", Message: "bad"}, "containers: web: healthcheck: bad"},
+		"healthcheck path":      {&model.ValidationError{Field: model.FieldHealthcheckPath, Target: "web", Message: "bad"}, "containers: web: healthcheck: path: bad"},
+		"healthcheck command":   {&model.ValidationError{Field: model.FieldHealthcheckCommand, Target: "web", Message: "bad"}, "containers: web: healthcheck: command: bad"},
+		"healthcheck host":      {&model.ValidationError{Field: model.FieldHealthcheckHost, Target: "web", Message: "bad"}, "containers: web: healthcheck: host: bad"},
+		"stop_delay":            {&model.ValidationError{Field: model.FieldStopDelay, Target: "web", Message: "bad"}, "containers: web: stop_delay: bad"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := deployfile.FormatError(tc.err)
@@ -2190,8 +2278,8 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 			}
 		})
 	}
-	ve1 := &model.ValidationError{Field: model.FieldImage, Container: "web", Message: "bad"}
-	ve2 := &model.ValidationError{Field: model.FieldStopDelay, Container: "web", Message: "can't be negative"}
+	ve1 := &model.ValidationError{Field: model.FieldImage, Target: "web", Message: "bad"}
+	ve2 := &model.ValidationError{Field: model.FieldStopDelay, Target: "web", Message: "can't be negative"}
 	prefixCollision := fmt.Errorf("while checking %s: %w", ve1.Error(), ve1)
 	if got, want := deployfile.FormatError(prefixCollision).Error(), "while checking "+ve1.Error()+": containers: web: image: bad"; got != want {
 		t.Errorf("FormatError(prefixCollision) = %q, want %q", got, want)
@@ -2264,14 +2352,14 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 	if got := deployfile.FormatError(uncompOnly); got.Error() != "boom" {
 		t.Errorf("FormatError(uncomparable only) = %q, want boom", got.Error())
 	}
-	ctrl := &model.ValidationError{Field: model.FieldEnv, Container: "w\x1b[31m", Item: "a\nb", Message: "bad"}
+	ctrl := &model.ValidationError{Field: model.FieldEnv, Target: "w\x1b[31m", Item: "a\nb", Message: "bad"}
 	if got, want := deployfile.FormatError(ctrl).Error(), `containers: "w\x1b[31m": env: "a\nb": bad`; got != want {
 		t.Errorf("FormatError(control chars) = %q, want %q", got, want)
 	}
 	if got, want := deployfile.FormatError(fmt.Errorf("wrap: %w", ctrl)).Error(), `wrap: containers: "w\x1b[31m": env: "a\nb": bad`; got != want {
 		t.Errorf("FormatError(wrapped control chars) = %q, want %q", got, want)
 	}
-	longCtrl := &model.ValidationError{Field: model.FieldImage, Container: "\x1b" + strings.Repeat("a", 400), Message: "bad"}
+	longCtrl := &model.ValidationError{Field: model.FieldImage, Target: "\x1b" + strings.Repeat("a", 400), Message: "bad"}
 	if got := deployfile.FormatError(longCtrl).Error(); len(got) > 350 || strings.Contains(got, "\x1b") {
 		t.Errorf("FormatError(long control container) len=%d, got %q", len(got), got)
 	}

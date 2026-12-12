@@ -154,6 +154,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	for i := range apps {
 		slices.Sort(apps[i].Containers)
 		slices.Sort(apps[i].Volumes)
+		slices.Sort(apps[i].Hosts)
 	}
 	slices.SortFunc(apps, func(x, y model.AppState) int { return x.Ref().Compare(y.Ref()) })
 	return apps, nil

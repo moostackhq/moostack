@@ -26,8 +26,10 @@ const (
 	FieldCommand
 	FieldUser
 	FieldPort
-	FieldHosts
-	FieldDefaultHost
+	FieldRoutes
+	FieldRouteHost
+	FieldRouteDefaultHost
+	FieldRoutePaths
 	FieldReplicas
 	FieldEnv
 	FieldVolumes
@@ -49,17 +51,22 @@ const (
 )
 
 type ValidationError struct {
-	Field     Field
-	Container string
-	Item      string
-	Message   string
-	Missing   bool
+	Field   Field
+	Target  string
+	Item    string
+	Message string
+	Missing bool
 }
 
 func (e *ValidationError) Error() string {
 	var parts []string
-	if e.Container != "" {
-		parts = append(parts, "container "+safeLabel(e.Container))
+	if e.Target != "" {
+		kind := "container "
+		switch e.Field {
+		case FieldRoutes, FieldRouteHost, FieldRouteDefaultHost, FieldRoutePaths:
+			kind = "route "
+		}
+		parts = append(parts, kind+safeLabel(e.Target))
 	}
 	if label := e.fieldLabel(); label != "" {
 		parts = append(parts, label)
@@ -105,10 +112,17 @@ func (e *ValidationError) fieldLabel() string {
 		return "user"
 	case FieldPort:
 		return "port"
-	case FieldHosts:
-		return "hosts"
-	case FieldDefaultHost:
+	case FieldRoutes:
+		if e.Target != "" {
+			return ""
+		}
+		return "routes"
+	case FieldRouteHost:
+		return "host"
+	case FieldRouteDefaultHost:
 		return "default host"
+	case FieldRoutePaths:
+		return "paths"
 	case FieldReplicas:
 		return "replicas"
 	case FieldEnv:
@@ -188,6 +202,15 @@ func CheckEnvName(name string) error {
 	return nil
 }
 
+func CheckRoutePath(p string) error {
+	if !strings.HasPrefix(p, "/") || path.Clean(p) != p || strings.ContainsFunc(p, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || r == '?' || r == '#'
+	}) {
+		return fmt.Errorf("%.300q must be a clean path starting with /", p)
+	}
+	return nil
+}
+
 func ParseUser(s string) (*User, error) {
 	userPart, groupPart, hasGroup := strings.Cut(s, ":")
 	uid, ok := parseID(userPart)
@@ -222,25 +245,21 @@ func parseID(s string) (int64, bool) {
 }
 
 func CheckDefaultHosts(app App) error {
-	const shorten = "shorten the app's name or the container's"
-	for _, c := range app.Containers {
-		if !c.DefaultHost {
+	const shorten = "shorten the app's name or the route's"
+	for _, r := range app.Routes {
+		if !r.DefaultHost {
 			continue
 		}
-		label := DefaultHostLabel(app.Name, c.Name)
+		label := DefaultHostLabel(app.Name, r.Name)
 		refused := func(format string, args ...any) error {
 			return &ValidationError{
-				Field:     FieldDefaultHost,
-				Container: c.Name,
-				Message:   fmt.Sprintf(format, args...),
+				Field:   FieldRouteDefaultHost,
+				Target:  r.Name,
+				Message: fmt.Sprintf(format, args...),
 			}
 		}
-		host := app.DefaultHost(c)
+		host := app.RouteHost(r)
 		switch {
-		case c.Port == 0:
-			return refused("give the port the container serves HTTP on too")
-		case c.Port < 0 || c.Port > 65535:
-			return refused("give the port the container listens on, 1 to 65535")
 		case len(label) > 63:
 			return refused("%s is longer than 63 characters; %s", safeLabel(label), shorten)
 		case host == "":
@@ -253,8 +272,8 @@ func CheckDefaultHosts(app App) error {
 		if err := CheckHost(host); err != nil {
 			return refused("%v", err)
 		}
-		for _, other := range app.Containers {
-			if slices.Contains(other.Hosts, host) {
+		for _, other := range app.Routes {
+			if !other.DefaultHost && other.Host == host {
 				return refused("%s is %s's host already", host, safeLabel(other.Name))
 			}
 		}
@@ -294,7 +313,7 @@ func (a App) CheckFields() error {
 			return &ValidationError{Field: FieldSecrets, Message: err.Error()}
 		}
 	}
-	hosts := map[string]string{}
+	containers := make(map[string]Container, len(a.Containers))
 	for i, c := range a.Containers {
 		if err := CheckName(c.Name); err != nil {
 			return &ValidationError{Field: FieldContainers, Message: err.Error()}
@@ -303,70 +322,52 @@ func (a App) CheckFields() error {
 			return &ValidationError{Field: FieldContainers, Message: fmt.Sprintf("%s is the name of two containers", c.Name)}
 		}
 		if strings.ContainsFunc(c.Image, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
-			return &ValidationError{Field: FieldImage, Container: c.Name, Message: fmt.Sprintf("%q isn't an image's name", c.Image)}
+			return &ValidationError{Field: FieldImage, Target: c.Name, Message: fmt.Sprintf("%q isn't an image's name", c.Image)}
 		}
 		if err := checkCommand(c.Name, "", Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, false, FieldNone, FieldEntrypoint, FieldCommand, FieldUser); err != nil {
 			return err
 		}
 		if c.Port < 0 || c.Port > 65535 {
-			return &ValidationError{Field: FieldPort, Container: c.Name, Message: "give the port the container listens on, 1 to 65535"}
-		}
-		for _, h := range c.Hosts {
-			if err := CheckHost(h); err != nil {
-				return &ValidationError{Field: FieldHosts, Container: c.Name, Message: err.Error()}
-			}
-			if c.Port == 0 {
-				return &ValidationError{Field: FieldHosts, Container: c.Name, Message: "give the port the container serves HTTP on too"}
-			}
-			if other, ok := hosts[h]; ok {
-				if other == c.Name {
-					return &ValidationError{Field: FieldHosts, Container: c.Name, Message: fmt.Sprintf("%s is listed twice", h)}
-				}
-				return &ValidationError{Field: FieldHosts, Container: c.Name, Message: fmt.Sprintf("%s is %s's already", h, other)}
-			}
-			hosts[h] = c.Name
-		}
-		if c.DefaultHost && c.Port == 0 {
-			return &ValidationError{Field: FieldDefaultHost, Container: c.Name, Message: "give the port the container serves HTTP on too"}
+			return &ValidationError{Field: FieldPort, Target: c.Name, Message: "give the port the container listens on, 1 to 65535"}
 		}
 		if c.Replicas < 1 {
-			return &ValidationError{Field: FieldReplicas, Container: c.Name, Message: "must be at least 1"}
+			return &ValidationError{Field: FieldReplicas, Target: c.Name, Message: "must be at least 1"}
 		}
 		for _, variable := range slices.Sorted(maps.Keys(c.Env)) {
 			if err := CheckEnvName(variable); err != nil {
-				return &ValidationError{Field: FieldEnv, Container: c.Name, Message: err.Error()}
+				return &ValidationError{Field: FieldEnv, Target: c.Name, Message: err.Error()}
 			}
 			v := c.Env[variable]
 			if v.Value != "" && v.Secret != "" {
-				return &ValidationError{Field: FieldEnv, Container: c.Name, Item: variable, Message: "give a value, or a secret, not both"}
+				return &ValidationError{Field: FieldEnv, Target: c.Name, Item: variable, Message: "give a value, or a secret, not both"}
 			}
 			if v.Secret != "" {
 				if _, ok := a.Secrets[v.Secret]; !ok {
-					return &ValidationError{Field: FieldEnv, Container: c.Name, Item: variable, Message: fmt.Sprintf("the secret %q isn't in secrets", v.Secret)}
+					return &ValidationError{Field: FieldEnv, Target: c.Name, Item: variable, Message: fmt.Sprintf("the secret %q isn't in secrets", v.Secret)}
 				}
 			}
 		}
 		for j, v := range c.Volumes {
 			if err := CheckName(v.Name); err != nil {
-				return &ValidationError{Field: FieldVolumes, Container: c.Name, Message: err.Error()}
+				return &ValidationError{Field: FieldVolumes, Target: c.Name, Message: err.Error()}
 			}
 			if slices.ContainsFunc(c.Volumes[:j], func(other Volume) bool { return other.Name == v.Name }) {
-				return &ValidationError{Field: FieldVolumes, Container: c.Name, Item: v.Name, Message: "is listed twice"}
+				return &ValidationError{Field: FieldVolumes, Target: c.Name, Item: v.Name, Message: "is listed twice"}
 			}
 			if !path.IsAbs(v.Path) || path.Clean(v.Path) != v.Path || v.Path == "/" {
-				return &ValidationError{Field: FieldVolumes, Container: c.Name, Item: v.Name, Message: "give the directory's absolute path in the container"}
+				return &ValidationError{Field: FieldVolumes, Target: c.Name, Item: v.Name, Message: "give the directory's absolute path in the container"}
 			}
 			if idx := slices.IndexFunc(c.Volumes[:j], func(other Volume) bool { return other.Path == v.Path }); idx >= 0 {
-				return &ValidationError{Field: FieldVolumes, Container: c.Name, Item: v.Name, Message: fmt.Sprintf("%s is %s's already", v.Path, c.Volumes[idx].Name)}
+				return &ValidationError{Field: FieldVolumes, Target: c.Name, Item: v.Name, Message: fmt.Sprintf("%s is %s's already", v.Path, c.Volumes[idx].Name)}
 			}
 		}
 		if len(c.Volumes) > 0 && c.Replicas > 1 {
-			return &ValidationError{Field: FieldReplicas, Container: c.Name, Message: "a container with volumes runs as one replica"}
+			return &ValidationError{Field: FieldReplicas, Target: c.Name, Message: "a container with volumes runs as one replica"}
 		}
 		switch c.Strategy {
 		case StrategyDefault, StrategyRolling, StrategyRecreate:
 		default:
-			return &ValidationError{Field: FieldStrategy, Container: c.Name, Message: fmt.Sprintf("%d isn't a deploy strategy", c.Strategy)}
+			return &ValidationError{Field: FieldStrategy, Target: c.Name, Message: fmt.Sprintf("%d isn't a deploy strategy", c.Strategy)}
 		}
 		if c.PreStart != nil {
 			if err := checkCommand(c.Name, "", *c.PreStart, true, FieldPreStart, FieldPreStartEntrypoint, FieldPreStartCommand, FieldPreStartUser); err != nil {
@@ -375,17 +376,17 @@ func (a App) CheckFields() error {
 		}
 		for j, cron := range c.Cron {
 			if err := CheckName(cron.Name); err != nil {
-				return &ValidationError{Field: FieldCron, Container: c.Name, Message: err.Error()}
+				return &ValidationError{Field: FieldCron, Target: c.Name, Message: err.Error()}
 			}
 			if slices.ContainsFunc(c.Cron[:j], func(other Cron) bool { return other.Name == cron.Name }) {
-				return &ValidationError{Field: FieldCron, Container: c.Name, Item: cron.Name, Message: "is listed twice"}
+				return &ValidationError{Field: FieldCron, Target: c.Name, Item: cron.Name, Message: "is listed twice"}
 			}
 			if strings.ContainsFunc(cron.Schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
-				return &ValidationError{Field: FieldCronSchedule, Container: c.Name, Item: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
+				return &ValidationError{Field: FieldCronSchedule, Target: c.Name, Item: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
 			}
 			fields := strings.Fields(cron.Schedule)
 			if len(fields) != 5 || slices.ContainsFunc(fields, func(f string) bool { return !scheduleField.MatchString(f) }) {
-				return &ValidationError{Field: FieldCronSchedule, Container: c.Name, Item: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
+				return &ValidationError{Field: FieldCronSchedule, Target: c.Name, Item: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
 			}
 			if err := checkCommand(c.Name, cron.Name, cron.Command, true, FieldCron, FieldCronEntrypoint, FieldCronCommand, FieldCronUser); err != nil {
 				return err
@@ -394,47 +395,87 @@ func (a App) CheckFields() error {
 		if h := c.Healthcheck; h != nil {
 			switch {
 			case (h.Path == "") == (h.Command == nil):
-				return &ValidationError{Field: FieldHealthcheck, Container: c.Name, Message: "give one of path and command"}
+				return &ValidationError{Field: FieldHealthcheck, Target: c.Name, Message: "give one of path and command"}
 			case h.Path != "" && !strings.HasPrefix(h.Path, "/"):
-				return &ValidationError{Field: FieldHealthcheckPath, Container: c.Name, Message: fmt.Sprintf("%q doesn't start with a slash", h.Path)}
+				return &ValidationError{Field: FieldHealthcheckPath, Target: c.Name, Message: fmt.Sprintf("%q doesn't start with a slash", h.Path)}
 			case h.Path != "" && c.Port == 0:
-				return &ValidationError{Field: FieldHealthcheckPath, Container: c.Name, Message: "give the port the container serves HTTP on too"}
+				return &ValidationError{Field: FieldHealthcheckPath, Target: c.Name, Message: "give the port the container serves HTTP on too"}
 			case h.Command != nil && (len(h.Command) == 0 || h.Command[0] == ""):
-				return &ValidationError{Field: FieldHealthcheckCommand, Container: c.Name, Message: "give the program to run, and its arguments"}
+				return &ValidationError{Field: FieldHealthcheckCommand, Target: c.Name, Message: "give the program to run, and its arguments"}
 			case h.Host != "" && h.Path == "":
-				return &ValidationError{Field: FieldHealthcheckHost, Container: c.Name, Message: "only an HTTP healthcheck with path takes a host"}
+				return &ValidationError{Field: FieldHealthcheckHost, Target: c.Name, Message: "only an HTTP healthcheck with path takes a host"}
 			case h.Host != "":
 				if err := CheckHost(h.Host); err != nil {
-					return &ValidationError{Field: FieldHealthcheckHost, Container: c.Name, Message: err.Error()}
+					return &ValidationError{Field: FieldHealthcheckHost, Target: c.Name, Message: err.Error()}
 				}
 			}
 		}
 		if c.StopDelay < 0 {
-			return &ValidationError{Field: FieldStopDelay, Container: c.Name, Message: "can't be negative"}
+			return &ValidationError{Field: FieldStopDelay, Target: c.Name, Message: "can't be negative"}
+		}
+		containers[c.Name] = c
+	}
+	hosts := map[string]string{}
+	for i, r := range a.Routes {
+		if err := CheckName(r.Name); err != nil {
+			return &ValidationError{Field: FieldRoutes, Message: err.Error()}
+		}
+		if slices.ContainsFunc(a.Routes[:i], func(other Route) bool { return other.Name == r.Name }) {
+			return &ValidationError{Field: FieldRoutes, Message: fmt.Sprintf("%s is the name of two routes", r.Name)}
+		}
+		if (r.Host != "") == r.DefaultHost {
+			return &ValidationError{Field: FieldRoutes, Target: r.Name, Message: "give one of host and default host"}
+		}
+		if r.Host != "" {
+			if err := CheckHost(r.Host); err != nil {
+				return &ValidationError{Field: FieldRouteHost, Target: r.Name, Message: err.Error()}
+			}
+			if other, ok := hosts[r.Host]; ok {
+				return &ValidationError{Field: FieldRouteHost, Target: r.Name, Message: fmt.Sprintf("%s is %s's already", r.Host, other)}
+			}
+			hosts[r.Host] = r.Name
+		}
+		if len(r.Paths) == 0 {
+			return &ValidationError{Field: FieldRoutePaths, Target: r.Name, Message: "give at least one path"}
+		}
+		for j, p := range r.Paths {
+			if err := CheckRoutePath(p.Path); err != nil {
+				return &ValidationError{Field: FieldRoutePaths, Target: r.Name, Message: err.Error()}
+			}
+			if slices.ContainsFunc(r.Paths[:j], func(other RoutePath) bool { return other.Path == p.Path }) {
+				return &ValidationError{Field: FieldRoutePaths, Target: r.Name, Item: p.Path, Message: "is listed twice"}
+			}
+			c, ok := containers[p.Container]
+			if !ok {
+				return &ValidationError{Field: FieldRoutePaths, Target: r.Name, Item: p.Path, Message: fmt.Sprintf("unknown container %q", p.Container)}
+			}
+			if c.Port == 0 {
+				return &ValidationError{Field: FieldRoutePaths, Target: r.Name, Item: p.Path, Message: fmt.Sprintf("container %s has no port", c.Name)}
+			}
 		}
 	}
 	return nil
 }
 
-func checkUser(container, item string, u *User, field Field) error {
+func checkUser(target, item string, u *User, field Field) error {
 	if u == nil {
 		return nil
 	}
 	if u.ID < 0 || u.ID > math.MaxInt32 || (u.Group != nil && (*u.Group < 0 || *u.Group > math.MaxInt32)) {
-		return &ValidationError{Field: field, Container: container, Item: item, Message: "user and group IDs must be between 0 and 2147483647"}
+		return &ValidationError{Field: field, Target: target, Item: item, Message: "user and group IDs must be between 0 and 2147483647"}
 	}
 	return nil
 }
 
-func checkCommand(container, item string, cmd Command, requireOne bool, parentField, epField, cmdField, userField Field) error {
+func checkCommand(target, item string, cmd Command, requireOne bool, parentField, epField, cmdField, userField Field) error {
 	if cmd.Entrypoint != nil && (len(cmd.Entrypoint) == 0 || cmd.Entrypoint[0] == "") {
-		return &ValidationError{Field: epField, Container: container, Item: item, Message: "give the program to run, and its arguments"}
+		return &ValidationError{Field: epField, Target: target, Item: item, Message: "give the program to run, and its arguments"}
 	}
 	if cmd.Command != nil && len(cmd.Command) == 0 {
-		return &ValidationError{Field: cmdField, Container: container, Item: item, Message: "give at least one argument"}
+		return &ValidationError{Field: cmdField, Target: target, Item: item, Message: "give at least one argument"}
 	}
 	if requireOne && len(cmd.Entrypoint) == 0 && len(cmd.Command) == 0 {
-		return &ValidationError{Field: parentField, Container: container, Item: item, Message: "give entrypoint or command"}
+		return &ValidationError{Field: parentField, Target: target, Item: item, Message: "give entrypoint or command"}
 	}
-	return checkUser(container, item, cmd.User, userField)
+	return checkUser(target, item, cmd.User, userField)
 }

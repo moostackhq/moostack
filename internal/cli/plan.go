@@ -139,7 +139,7 @@ func formatDomainPlan(ref, was, domain string, resolved []netip.Addr, nodes []cl
 		fmt.Fprintf(&b, "  Domain: none -> %s\n", domain)
 		fmt.Fprintf(&b, "  Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
 		writeResolvedIPs(&b, resolved, nodes)
-		fmt.Fprintf(&b, "  Default hosts: containers with default_host served under *.%s\n", domain)
+		fmt.Fprintf(&b, "  Default hosts: routes with default_host served under *.%s\n", domain)
 	case domain == was:
 		fmt.Fprintf(&b, "  Domain: %s (unchanged)\n", domain)
 		fmt.Fprintf(&b, "  Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
@@ -300,17 +300,6 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 		if c.Port != 0 {
 			parts = append(parts, fmt.Sprintf("port %d", c.Port))
 		}
-		rawHosts := preview.Hosts(c)
-		hosts := make([]string, 0, len(rawHosts)+1)
-		for _, h := range rawHosts {
-			hosts = append(hosts, tui.Clean(h))
-		}
-		if c.DefaultHost && domain == "" {
-			hosts = append(hosts, "default host (pending cluster domain)")
-		}
-		if len(hosts) > 0 {
-			parts = append(parts, "hosts: "+strings.Join(hosts, ", "))
-		}
 		if len(c.Cron) > 0 {
 			crons := make([]string, len(c.Cron))
 			for i, cr := range c.Cron {
@@ -347,6 +336,37 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 				formatted[i] = tui.Clean(m.container) + ":" + tui.Clean(m.path)
 			}
 			fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(vol), strings.Join(formatted, ", "))
+		}
+	}
+	if len(preview.Routes) > 0 {
+		b.WriteString("  Routes:\n")
+		routes := slices.Clone(preview.Routes)
+		slices.SortFunc(routes, func(a, b model.Route) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+		for _, r := range routes {
+			var hostLabel string
+			switch {
+			case !r.DefaultHost:
+				hostLabel = tui.Clean(r.Host)
+			case domain != "":
+				hostLabel = tui.Clean(preview.RouteHost(r)) + " (default)"
+			default:
+				hostLabel = "default host (pending cluster domain)"
+			}
+			paths := slices.Clone(r.Paths)
+			slices.SortFunc(paths, func(a, b model.RoutePath) int {
+				return cmp.Compare(a.Path, b.Path)
+			})
+			if len(paths) == 1 && paths[0].Path == "/" {
+				fmt.Fprintf(&b, "    - %s: %s -> %s\n", tui.Clean(r.Name), hostLabel, tui.Clean(paths[0].Container))
+				continue
+			}
+			formatted := make([]string, len(paths))
+			for i, p := range paths {
+				formatted[i] = tui.Clean(p.Path) + " -> " + tui.Clean(p.Container)
+			}
+			fmt.Fprintf(&b, "    - %s: %s (%s)\n", tui.Clean(r.Name), hostLabel, strings.Join(formatted, ", "))
 		}
 	}
 	if len(spec.Secrets) > 0 {

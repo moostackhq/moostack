@@ -137,27 +137,34 @@ func (h *hostString) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-type volumeMap map[string]strictString
-
-func (m *volumeMap) UnmarshalYAML(value *yaml.Node) error {
+func unmarshalNonEmptyStringMap(value *yaml.Node, mapInto, valInto, emptyMsg string) (map[string]strictString, error) {
 	line := value.Line
 	v := aliased(value)
 	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
-		*m = nil
-		return nil
+		return nil, nil
 	}
 	if v.Kind != yaml.MappingNode {
-		return yamlTypeError(line, v.Tag, "a map of volumes")
+		return nil, yamlTypeError(line, v.Tag, mapInto)
 	}
-	out := make(volumeMap)
+	out := make(map[string]strictString)
 	err := decodeStrictMap(v, func(_ int, key string, val *yaml.Node) error {
-		s, err := unmarshalNonEmptyString(val, "a mount path", "mount path can't be empty")
+		s, err := unmarshalNonEmptyString(val, valInto, emptyMsg)
 		if err != nil {
 			return err
 		}
 		out[key] = s
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type volumeMap map[string]strictString
+
+func (m *volumeMap) UnmarshalYAML(value *yaml.Node) error {
+	out, err := unmarshalNonEmptyStringMap(value, "a map of volumes", "a mount path", "mount path can't be empty")
 	if err != nil {
 		return err
 	}
@@ -322,28 +329,48 @@ func (h *healthcheck) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-type hostList []string
+type routeHostString struct {
+	strictString
+}
 
-func (h *hostList) UnmarshalYAML(value *yaml.Node) error {
-	line := value.Line
-	value = aliased(value)
-	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
-		*h = nil
-		return nil
+func (h *routeHostString) UnmarshalYAML(value *yaml.Node) error {
+	s, err := unmarshalNonEmptyString(value, "a host name", "host can't be empty")
+	if err != nil {
+		return err
 	}
-	if value.Kind != yaml.SequenceNode {
-		return yamlTypeError(line, value.Tag, "a list of host names")
-	}
-	out := make([]string, 0, len(value.Content))
-	for _, item := range value.Content {
-		v := aliased(item)
-		if v.Kind != yaml.ScalarNode || v.Tag != "!!str" {
-			return yamlTypeError(item.Line, v.Tag, "a host name")
-		}
-		out = append(out, v.Value)
-	}
-	*h = out
+	h.strictString = s
 	return nil
+}
+
+type targetString struct {
+	strictString
+}
+
+func (t *targetString) UnmarshalYAML(value *yaml.Node) error {
+	s, err := unmarshalNonEmptyString(value, "a container name", "target container can't be empty")
+	if err != nil {
+		return err
+	}
+	t.strictString = s
+	return nil
+}
+
+type pathMap map[string]strictString
+
+func (m *pathMap) UnmarshalYAML(value *yaml.Node) error {
+	out, err := unmarshalNonEmptyStringMap(value, "a map of paths", "a container name", "target container can't be empty")
+	if err != nil {
+		return err
+	}
+	*m = out
+	return nil
+}
+
+type route struct {
+	Host        routeHostString `yaml:"host"`
+	DefaultHost *bool           `yaml:"default_host"`
+	To          targetString    `yaml:"to"`
+	Paths       pathMap         `yaml:"paths"`
 }
 
 type file struct {
@@ -358,8 +385,6 @@ type file struct {
 		Command     commandList          `yaml:"command"`
 		User        userValue            `yaml:"user"`
 		Port        *int                 `yaml:"port"`
-		Hosts       hostList             `yaml:"hosts"`
-		DefaultHost *bool                `yaml:"default_host"`
 		Replicas    *int                 `yaml:"replicas"`
 		Env         map[string]yaml.Node `yaml:"env"`
 		Volumes     volumeMap            `yaml:"volumes"`
@@ -372,8 +397,9 @@ type file struct {
 		Rolling     *bool        `yaml:"rolling"`
 		StopDelay   *int         `yaml:"stop_delay"`
 	} `yaml:"containers"`
-	Build   yaml.Node `yaml:"build"`
-	Secrets []string  `yaml:"secrets"`
+	Proxy   map[string]*route `yaml:"proxy"`
+	Build   yaml.Node         `yaml:"build"`
+	Secrets []string          `yaml:"secrets"`
 }
 
 func CheckName(name string) error {
@@ -479,55 +505,63 @@ func formatValidationError(ve *model.ValidationError) string {
 		}
 		prefix = "containers"
 	case model.FieldImage:
-		prefix = containerField(ve.Container, "image")
+		prefix = containerField(ve.Target, "image")
 	case model.FieldEntrypoint:
-		prefix = containerField(ve.Container, "entrypoint")
+		prefix = containerField(ve.Target, "entrypoint")
 	case model.FieldCommand:
-		prefix = containerField(ve.Container, "command")
+		prefix = containerField(ve.Target, "command")
 	case model.FieldUser:
-		prefix = containerField(ve.Container, "user")
+		prefix = containerField(ve.Target, "user")
 	case model.FieldPort:
-		prefix = containerField(ve.Container, "port")
-	case model.FieldHosts:
-		prefix = containerField(ve.Container, "hosts")
-	case model.FieldDefaultHost:
-		prefix = containerField(ve.Container, "default_host")
+		prefix = containerField(ve.Target, "port")
+	case model.FieldRoutes:
+		if ve.Target == "" {
+			prefix = "proxy"
+		} else {
+			prefix = "proxy: " + safeLabel(ve.Target)
+		}
+	case model.FieldRouteHost:
+		prefix = routeField(ve.Target, "host")
+	case model.FieldRouteDefaultHost:
+		prefix = routeField(ve.Target, "default_host")
+	case model.FieldRoutePaths:
+		prefix = routeItemField(ve.Target, "paths", ve.Item)
 	case model.FieldReplicas:
-		prefix = containerField(ve.Container, "replicas")
+		prefix = containerField(ve.Target, "replicas")
 	case model.FieldEnv:
-		prefix = containerItemField(ve.Container, "env", ve.Item)
+		prefix = containerItemField(ve.Target, "env", ve.Item)
 	case model.FieldVolumes:
-		prefix = containerItemField(ve.Container, "volumes", ve.Item)
+		prefix = containerItemField(ve.Target, "volumes", ve.Item)
 	case model.FieldStrategy:
-		prefix = containerField(ve.Container, "rolling")
+		prefix = containerField(ve.Target, "rolling")
 	case model.FieldPreStart:
-		prefix = containerField(ve.Container, "pre_start")
+		prefix = containerField(ve.Target, "pre_start")
 	case model.FieldPreStartEntrypoint:
-		prefix = containerField(ve.Container, "pre_start: entrypoint")
+		prefix = containerField(ve.Target, "pre_start: entrypoint")
 	case model.FieldPreStartCommand:
-		prefix = containerField(ve.Container, "pre_start: command")
+		prefix = containerField(ve.Target, "pre_start: command")
 	case model.FieldPreStartUser:
-		prefix = containerField(ve.Container, "pre_start: user")
+		prefix = containerField(ve.Target, "pre_start: user")
 	case model.FieldCron:
-		prefix = containerItemField(ve.Container, "cron", ve.Item)
+		prefix = containerItemField(ve.Target, "cron", ve.Item)
 	case model.FieldCronSchedule:
-		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "schedule")
+		prefix = containerItemSubfield(ve.Target, "cron", ve.Item, "schedule")
 	case model.FieldCronEntrypoint:
-		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "entrypoint")
+		prefix = containerItemSubfield(ve.Target, "cron", ve.Item, "entrypoint")
 	case model.FieldCronCommand:
-		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "command")
+		prefix = containerItemSubfield(ve.Target, "cron", ve.Item, "command")
 	case model.FieldCronUser:
-		prefix = containerItemSubfield(ve.Container, "cron", ve.Item, "user")
+		prefix = containerItemSubfield(ve.Target, "cron", ve.Item, "user")
 	case model.FieldHealthcheck:
-		prefix = containerField(ve.Container, "healthcheck")
+		prefix = containerField(ve.Target, "healthcheck")
 	case model.FieldHealthcheckPath:
-		prefix = containerField(ve.Container, "healthcheck: path")
+		prefix = containerField(ve.Target, "healthcheck: path")
 	case model.FieldHealthcheckCommand:
-		prefix = containerField(ve.Container, "healthcheck: command")
+		prefix = containerField(ve.Target, "healthcheck: command")
 	case model.FieldHealthcheckHost:
-		prefix = containerField(ve.Container, "healthcheck: host")
+		prefix = containerField(ve.Target, "healthcheck: host")
 	case model.FieldStopDelay:
-		prefix = containerField(ve.Container, "stop_delay")
+		prefix = containerField(ve.Target, "stop_delay")
 	default:
 		return ve.Error()
 	}
@@ -560,6 +594,20 @@ func containerItemSubfield(container, key, item, sub string) string {
 		return containerField(container, key+": "+sub)
 	}
 	return containerField(container, key) + ": " + safeLabel(item) + ": " + sub
+}
+
+func routeField(route, key string) string {
+	if route == "" {
+		return "proxy: " + key
+	}
+	return "proxy: " + safeLabel(route) + ": " + key
+}
+
+func routeItemField(route, key, item string) string {
+	if item == "" {
+		return routeField(route, key)
+	}
+	return routeField(route, key) + ": " + safeLabel(item)
 }
 
 type fileVersion struct {
@@ -943,9 +991,6 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			}
 			out.User = u
 		}
-		if len(c.Hosts) > 0 {
-			out.Hosts = []string(c.Hosts)
-		}
 		if hasBuild {
 			b, err := readBuild(dir, c.Build)
 			if err != nil {
@@ -961,9 +1006,6 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 				return nil, fmt.Errorf("containers: %s: port: give the port the container listens on, 1 to 65535", name)
 			}
 			out.Port = *c.Port
-		}
-		if c.DefaultHost != nil {
-			out.DefaultHost = *c.DefaultHost
 		}
 		if c.Replicas != nil {
 			out.Replicas = *c.Replicas
@@ -1018,7 +1060,7 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 		}
 		if h := c.Healthcheck; h != nil && h.present {
 			if h.Path.set && h.Path.value == "" {
-				return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckPath, Container: name, Message: `"" doesn't start with a slash`})
+				return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckPath, Target: name, Message: `"" doesn't start with a slash`})
 			}
 			out.Healthcheck = &model.Healthcheck{Path: h.Path.value, Host: h.Host.value, Command: []string(h.Command)}
 		}
@@ -1032,6 +1074,65 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 	}
 	if len(spec.App.Containers) == 0 {
 		return nil, errors.New("containers: give at least one")
+	}
+	containersByName := make(map[string]model.Container, len(spec.App.Containers))
+	for _, c := range spec.App.Containers {
+		containersByName[c.Name] = c
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.Proxy)) {
+		if err := model.CheckName(name); err != nil {
+			return nil, fmt.Errorf("proxy: %w", err)
+		}
+		r := f.Proxy[name]
+		if r == nil {
+			continue
+		}
+		defaultHost := r.DefaultHost != nil && *r.DefaultHost
+		if r.Host.set == defaultHost {
+			return nil, fmt.Errorf("proxy: %s: give one of host and default_host", name)
+		}
+		if r.Host.set {
+			if err := model.CheckHost(r.Host.value); err != nil {
+				return nil, fmt.Errorf("proxy: %s: host: %w", name, err)
+			}
+		}
+		var paths []model.RoutePath
+		hasRootPath := false
+		for _, p := range slices.Sorted(maps.Keys(r.Paths)) {
+			if err := model.CheckRoutePath(p); err != nil {
+				return nil, fmt.Errorf("proxy: %s: paths: %w", name, err)
+			}
+			target := r.Paths[p]
+			if !target.set {
+				continue
+			}
+			if p == "/" {
+				hasRootPath = true
+			}
+			paths = append(paths, model.RoutePath{Path: p, Container: target.value})
+		}
+		if r.To.set && hasRootPath {
+			return nil, fmt.Errorf("proxy: %s: give / in to or paths, not both", name)
+		}
+		if !r.To.set && len(paths) == 0 {
+			return nil, fmt.Errorf("proxy: %s: give to or paths", name)
+		}
+		if r.To.set {
+			target, ok := containersByName[r.To.value]
+			if !ok {
+				return nil, fmt.Errorf("proxy: %s: to: unknown container %q", name, r.To.value)
+			}
+			if target.Port == 0 {
+				return nil, fmt.Errorf("proxy: %s: to: container %s has no port", name, target.Name)
+			}
+			paths = append([]model.RoutePath{{Path: "/", Container: r.To.value}}, paths...)
+		}
+		spec.App.Routes = append(spec.App.Routes, model.Route{
+			Name:        name,
+			Host:        r.Host.value,
+			DefaultHost: defaultHost,
+			Paths:       paths,
+		})
 	}
 	if len(f.Secrets) > 0 {
 		spec.App.Secrets = make(map[string]string, len(f.Secrets))
@@ -1055,9 +1156,9 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			continue
 		}
 		if !c.Healthcheck.Path.set || c.Healthcheck.Path.value == "" {
-			return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Container: name, Message: "only an HTTP healthcheck with path takes a host"})
+			return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Target: name, Message: "only an HTTP healthcheck with path takes a host"})
 		}
-		return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Container: name, Message: model.CheckHost("").Error()})
+		return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Target: name, Message: model.CheckHost("").Error()})
 	}
 	return spec, nil
 }

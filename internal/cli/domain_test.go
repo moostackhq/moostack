@@ -85,7 +85,7 @@ func TestClusterDomainSetsTheDomainOnceTheConsoleAnswersAtItsName(t *testing.T) 
 	if want := "Cluster domain: c1.example.com\n"; stdout != want {
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
-	if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nPlan for cluster prod:\n  Domain: none -> c1.example.com\n  Console URL: https://console.c1.example.com\n  Resolved IP: 192.0.2.10\n  Default hosts: containers with default_host served under *.c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\nServing the default hosts under c1.example.com...\n"; stderr != want {
+	if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nPlan for cluster prod:\n  Domain: none -> c1.example.com\n  Console URL: https://console.c1.example.com\n  Resolved IP: 192.0.2.10\n  Default hosts: routes with default_host served under *.c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\nServing the default hosts under c1.example.com...\n"; stderr != want {
 		t.Errorf("standard error is %q, want %q", stderr, want)
 	}
 	d := prodDir(t, home)
@@ -364,7 +364,7 @@ func TestClusterDomainSaysEachReasonItWaitsOnceAndSetsTheDomainWhenTheConsoleAns
 		if err != nil {
 			t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
 		}
-		if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nPlan for cluster prod:\n  Domain: none -> c1.example.com\n  Console URL: https://console.c1.example.com\n  Resolved IP: 192.0.2.10\n  Default hosts: containers with default_host served under *.c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\n  it answered 404\nServing the default hosts under c1.example.com...\n"; stderr != want {
+		if want := "Giving prod the domain c1.example.com\nLooking up console.c1.example.com...\nPlan for cluster prod:\n  Domain: none -> c1.example.com\n  Console URL: https://console.c1.example.com\n  Resolved IP: 192.0.2.10\n  Default hosts: routes with default_host served under *.c1.example.com\nConnecting to prod...\nAdding the console's route at console.c1.example.com...\nWaiting for https://console.c1.example.com/console/login to answer...\n  it answered 404\nServing the default hosts under c1.example.com...\n"; stderr != want {
 			t.Errorf("standard error is %q, want %q", stderr, want)
 		}
 		if took := time.Since(start); took != 6*time.Second {
@@ -991,7 +991,14 @@ func FuzzTheConsolesHostOfADomainIsAHostThePortTakes(f *testing.F) {
 
 func asks(t testing.TB, c *fakeCluster, name, domain string) {
 	t.Helper()
-	app := model.App{Project: "acme", Environment: "main", Name: name, Domain: domain, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{name + ".example.com"}, DefaultHost: true, Replicas: 1}}}
+	app := model.App{
+		Project: "acme", Environment: "main", Name: name, Domain: domain,
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+		Routes: []model.Route{
+			{Name: "site", Host: name + ".example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			{Name: "web", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+		},
+	}
 	if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -1014,7 +1021,7 @@ func under(domain string) []string {
 	if domain == "" {
 		return []string{"blog: blog.example.com", "shop: shop.example.com"}
 	}
-	return []string{"blog: blog.example.com blog-web." + domain, "shop: shop.example.com shop-web." + domain}
+	return []string{"blog: blog-web." + domain + " blog.example.com", "shop: shop-web." + domain + " shop.example.com"}
 }
 
 func prodWithApps(t testing.TB) (*fakeCluster, string) {
@@ -1178,11 +1185,15 @@ func TestAChangeWhoseLookupOrConsoleFailsLeavesTheClusterOnTheOldDomain(t *testi
 func TestADomainUnderWhichADefaultHostIsServedAlreadyLeavesTheClusterAsItWas(t *testing.T) {
 	t.Parallel()
 	c, home := prodWithApps(t)
-	holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop-web.c2.example.com"}, Replicas: 1}}}
+	holder := model.App{
+		Project: "acme", Environment: "main", Name: "holder",
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+		Routes:     []model.Route{{Name: "web", Host: "shop-web.c2.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}
 	if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	refusal := "serving the default hosts under c2.example.com: shop-web.c2.example.com, the default host of shop's web, is a host of acme/main/holder already; give that host up or rename the container"
+	refusal := "serving the default hosts under c2.example.com: shop-web.c2.example.com, the default host of shop's web, is a host of acme/main/holder already; give that host up or rename the route"
 	head := headOf(t, home)
 	_, stderr, err := domainOn(t, t.Context(), c, home, "c2.example.com")
 	if err == nil || err.Error() != refusal || !strings.HasSuffix(stderr, "Serving the default hosts under c2.example.com...\nRemoving the console's route at console.c2.example.com...\nRemoving the default hosts...\n") {
@@ -1198,7 +1209,7 @@ func TestADomainUnderWhichADefaultHostIsServedAlreadyLeavesTheClusterAsItWas(t *
 	if err == nil || err.Error() != refusal || !strings.HasSuffix(stderr, "Serving the default hosts under c2.example.com...\nMoving the console's route back to console.c1.example.com...\nMoving the default hosts back under c1.example.com...\n") {
 		t.Errorf("a change to a domain with a host that is served: %v, said %q", err, stderr)
 	}
-	want := []string{"blog: blog.example.com blog-web.c1.example.com", "holder: shop-web.c2.example.com", "shop: shop.example.com shop-web.c1.example.com"}
+	want := []string{"blog: blog-web.c1.example.com blog.example.com", "holder: shop-web.c2.example.com", "shop: shop-web.c1.example.com shop.example.com"}
 	if got := served(t, c); !slices.Equal(got, want) || c.orch.Fake.ConsoleHost() != "console.c1.example.com" || prodDir(t, home).Cluster.Domain != "c1.example.com" || headOf(t, home) != head || c.locked {
 		t.Errorf("after the refused change the apps are served at %q and the console at %q, the cluster file holds %q, at %q", got, c.orch.Fake.ConsoleHost(), prodDir(t, home).Cluster.Domain, lastMessage(t, home))
 	}
@@ -1501,7 +1512,11 @@ func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
 	})
 	t.Run("the default hosts of a first domain", func(t *testing.T) {
 		c, home := prodWithApps(t)
-		holder := model.App{Project: "acme", Environment: "main", Name: "holder", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Hosts: []string{"shop-web.c1.example.com"}, Replicas: 1}}}
+		holder := model.App{
+			Project: "acme", Environment: "main", Name: "holder",
+			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+			Routes:     []model.Route{{Name: "web", Host: "shop-web.c1.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+		}
 		if err := c.orch.Fake.Deploy(t.Context(), holder, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}
@@ -1511,7 +1526,7 @@ func TestAMoveBackThatFailsNamesTheCommandThatFinishesIt(t *testing.T) {
 			}
 		}
 		_, _, err := domainOn(t, t.Context(), c, home, "c1.example.com")
-		want := "serving the default hosts under c1.example.com: shop-web.c1.example.com, the default host of shop's web, is a host of acme/main/holder already; give that host up or rename the container\n" +
+		want := "serving the default hosts under c1.example.com: shop-web.c1.example.com, the default host of shop's web, is a host of acme/main/holder already; give that host up or rename the route\n" +
 			"removing the default hosts: the control plane's disk is full; run mooctl -c prod cluster domain c1.example.com again"
 		if err == nil || err.Error() != want {
 			t.Errorf("a first domain whose default hosts can't be taken away again: %v\nwant %s", err, want)

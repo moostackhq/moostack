@@ -438,7 +438,16 @@ func newFakeClusterAPI(t *testing.T, namespaces []corev1.Namespace, services []c
 		case "/api/v1/services":
 			writeJSON(w, 200, corev1.ServiceList{Items: services})
 		case "/api/v1/configmaps":
-			writeJSON(w, 200, corev1.ConfigMapList{Items: configMaps})
+			items := configMaps
+			if sel := r.URL.Query().Get("labelSelector"); sel == defaultHostsLabel+"=true" {
+				items = nil
+				for _, cm := range configMaps {
+					if cm.Labels[defaultHostsLabel] == "true" {
+						items = append(items, cm)
+					}
+				}
+			}
+			writeJSON(w, 200, corev1.ConfigMapList{Items: items})
 		case "/apis/apps/v1/deployments":
 			writeJSON(w, 200, appsv1.DeploymentList{})
 		case "/apis/apps/v1/replicasets":
@@ -507,13 +516,16 @@ func TestCheckHostsRefusesCustomHostConflictsAcrossApps(t *testing.T) {
 		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-blog", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "blog"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "acme-staging-shop", Labels: map[string]string{projectLabel: "acme", environmentLabel: "staging", appLabel: "shop"}}},
 	}
-	services := []corev1.Service{
+	configMaps := []corev1.ConfigMap{
 		{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "web", Namespace: "acme-prod-asker",
-				Labels: map[string]string{appLabel: "asker", containerLabel: "web", defaultHostLabel: "true"},
+				Name: recordOf("asker"), Namespace: "acme-prod-asker",
+				Labels: map[string]string{appLabel: "asker", defaultHostsLabel: "true"},
 			},
-			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}},
+			Data: map[string]string{
+				"objects":       "Service/web",
+				"default-hosts": `[{"route":"web","paths":[{"path":"/","container":"web","port":80}]}]`,
+			},
 		},
 	}
 	ingresses := []networkingv1.Ingress{
@@ -534,35 +546,66 @@ func TestCheckHostsRefusesCustomHostConflictsAcrossApps(t *testing.T) {
 			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "other-solver.example.com"}}},
 		},
 	}
-	a, _ := newFakeClusterAPI(t, namespaces, services, ingresses, nil, nil)
+	a, _ := newFakeClusterAPI(t, namespaces, nil, ingresses, nil, configMaps)
 
 	for name, tc := range map[string]struct {
 		app     model.App
 		wantErr string
 	}{
-		"second custom host served by another app without domain": {
-			app:     model.App{Project: "acme", Environment: "staging", Name: "shop", Containers: []model.Container{{Name: "web", Port: 80, Hosts: []string{"shop.example.com", "www.blog.example.com"}}}},
-			wantErr: "containers: web: hosts: www.blog.example.com is a host of acme/prod/blog already; give another host",
+		"second custom route host served by another app without domain": {
+			app: model.App{
+				Project: "acme", Environment: "staging", Name: "shop",
+				Containers: []model.Container{{Name: "web", Port: 80}},
+				Routes: []model.Route{
+					{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+					{Name: "clash", Host: "www.blog.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+				},
+			},
+			wantErr: "route clash: host: www.blog.example.com is a host of acme/prod/blog already; give another host",
 		},
 		"custom host matching another app default host under domain": {
-			app:     model.App{Project: "acme", Environment: "staging", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Port: 80, Hosts: []string{"asker-web.c1.example.com"}}}},
-			wantErr: "containers: web: hosts: asker-web.c1.example.com is the default host of acme/prod/asker's web already; give another host",
+			app: model.App{
+				Project: "acme", Environment: "staging", Name: "shop", Domain: "c1.example.com",
+				Containers: []model.Container{{Name: "web", Port: 80}},
+				Routes:     []model.Route{{Name: "web", Host: "asker-web.c1.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+			},
+			wantErr: "route web: host: asker-web.c1.example.com is the default host of acme/prod/asker's web already; give another host",
 		},
 		"default host matching custom host of another app": {
-			app:     model.App{Project: "acme", Environment: "staging", Name: "shop", Domain: "c1.example.com", Containers: []model.Container{{Name: "web", Port: 80, DefaultHost: true}}},
-			wantErr: "containers: web: default_host: shop-web.c1.example.com is a host of acme/prod/blog already; rename the app or the container",
+			app: model.App{
+				Project: "acme", Environment: "staging", Name: "shop", Domain: "c1.example.com",
+				Containers: []model.Container{{Name: "web", Port: 80}},
+				Routes:     []model.Route{{Name: "web", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+			},
+			wantErr: "route web: default host: shop-web.c1.example.com is a host of acme/prod/blog already; rename the app or the route",
 		},
 		"redeploying same app with its own hosts succeeds": {
-			app:     model.App{Project: "acme", Environment: "prod", Name: "blog", Containers: []model.Container{{Name: "web", Port: 80, Hosts: []string{"blog.example.com", "www.blog.example.com", "extra.blog.example.com"}}}},
+			app: model.App{
+				Project: "acme", Environment: "prod", Name: "blog",
+				Containers: []model.Container{{Name: "web", Port: 80}},
+				Routes: []model.Route{
+					{Name: "site", Host: "blog.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+					{Name: "www", Host: "www.blog.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+					{Name: "extra", Host: "extra.blog.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+				},
+			},
 			wantErr: "",
 		},
 		"same-namespace solver ingress is ignored": {
-			app:     model.App{Project: "acme", Environment: "staging", Name: "shop", Containers: []model.Container{{Name: "web", Port: 80, Hosts: []string{"staging.example.com"}}}},
+			app: model.App{
+				Project: "acme", Environment: "staging", Name: "shop",
+				Containers: []model.Container{{Name: "web", Port: 80}},
+				Routes:     []model.Route{{Name: "web", Host: "staging.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+			},
 			wantErr: "",
 		},
 		"other-namespace solver ingress is refused": {
-			app:     model.App{Project: "acme", Environment: "staging", Name: "shop", Containers: []model.Container{{Name: "web", Port: 80, Hosts: []string{"other-solver.example.com"}}}},
-			wantErr: "containers: web: hosts: other-solver.example.com is a host of acme-prod-blog already; give another host",
+			app: model.App{
+				Project: "acme", Environment: "staging", Name: "shop",
+				Containers: []model.Container{{Name: "web", Port: 80}},
+				Routes:     []model.Route{{Name: "web", Host: "other-solver.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+			},
+			wantErr: "route web: host: other-solver.example.com is a host of acme-prod-blog already; give another host",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -665,7 +708,7 @@ func TestAppsCollectsAllHostsFromMultiHostAndDefaultHostIngresses(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Apps: %v", err)
 	}
-	wantHosts := []string{"shop.example.com", "www.shop.example.com", "shop-web.c1.example.com"}
+	wantHosts := []string{"shop-web.c1.example.com", "shop.example.com", "www.shop.example.com"}
 	if len(apps) != 1 || !slices.Equal(apps[0].Hosts, wantHosts) {
 		t.Fatalf("Apps = %+v, want single app with hosts %v", apps, wantHosts)
 	}
@@ -858,11 +901,12 @@ func TestDeployRechecksHostsAfterWaitServices(t *testing.T) {
 	}
 	app := model.App{
 		Project: "acme", Environment: "prod", Name: "shop",
-		Containers: []model.Container{{Name: "web", Image: "nginx:1", Port: 80, Hosts: []string{"shared.example.com"}, Replicas: 1}},
+		Containers: []model.Container{{Name: "web", Image: "nginx:1", Port: 80, Replicas: 1}},
+		Routes:     []model.Route{{Name: "web", Host: "shared.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
 	}
 	var steps []orchestrator.Step
 	err = b.Deploy(t.Context(), app, func(p orchestrator.Progress) { steps = append(steps, p.Step) })
-	want := "containers: web: hosts: shared.example.com is a host of acme/prod/blog already; give another host"
+	want := "route web: host: shared.example.com is a host of acme/prod/blog already; give another host"
 	if err == nil || err.Error() != want {
 		t.Fatalf("Deploy = %v, want %q", err, want)
 	}
@@ -929,9 +973,18 @@ func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		appWith := func(hosts ...string) model.App {
+			var routes []model.Route
+			for i, h := range hosts {
+				routes = append(routes, model.Route{
+					Name:  fmt.Sprintf("r%d", i),
+					Host:  h,
+					Paths: []model.RoutePath{{Path: "/", Container: "web"}},
+				})
+			}
 			return model.App{
 				Project: "acme", Environment: "prod", Name: "shop",
-				Containers: []model.Container{{Name: "web", Image: "nginx:1", Port: 80, Hosts: hosts, Replicas: 1}},
+				Containers: []model.Container{{Name: "web", Image: "nginx:1", Port: 80, Replicas: 1}},
+				Routes:     routes,
 			}
 		}
 
@@ -946,18 +999,18 @@ func TestCheckHostsEdgeCasesAndFailClosed(t *testing.T) {
 			t.Errorf("checkHosts with no hosts made %d API calls, want 0", nNoHostCalls)
 		}
 
-		if err, want := a.checkHosts(t.Context(), appWith("otherapp.example.com")), "containers: web: hosts: otherapp.example.com is a host of acme/prod/blog already; give another host"; err == nil || err.Error() != want {
+		if err, want := a.checkHosts(t.Context(), appWith("otherapp.example.com")), "route r0: host: otherapp.example.com is a host of acme/prod/blog already; give another host"; err == nil || err.Error() != want {
 			t.Errorf("other-app conflict = %v, want %q", err, want)
 		}
 		mu.Lock()
 		for _, p := range calls {
-			if p == "/api/v1/services" {
-				t.Errorf("custom-host check without domain listed /api/v1/services")
+			if p == "/api/v1/configmaps" {
+				t.Errorf("custom-host check without domain listed /api/v1/configmaps")
 			}
 		}
 		mu.Unlock()
 
-		if err, want := a.checkHosts(t.Context(), appWith("unlabelled.example.com")), "containers: web: hosts: unlabelled.example.com is a host of foreign-ns already; give another host"; err == nil || err.Error() != want {
+		if err, want := a.checkHosts(t.Context(), appWith("unlabelled.example.com")), "route r0: host: unlabelled.example.com is a host of foreign-ns already; give another host"; err == nil || err.Error() != want {
 			t.Errorf("foreign namespace = %v, want %q", err, want)
 		}
 		if err := a.checkHosts(t.Context(), appWith("own.example.com")); err != nil {
@@ -1319,7 +1372,7 @@ func TestAnothersPartitions(t *testing.T) {
 	}
 }
 
-func TestAskingSkipsTerminatingAppNamespaces(t *testing.T) {
+func TestAskingReadsRecordsSkipsTerminatingAndFailsLoudlyOnMalformedData(t *testing.T) {
 	t.Parallel()
 	now := metav1.Now()
 	liveRef := model.AppRef{Project: "acme", Environment: "prod", Name: "live"}
@@ -1328,17 +1381,21 @@ func TestAskingSkipsTerminatingAppNamespaces(t *testing.T) {
 		{ObjectMeta: metav1.ObjectMeta{Name: namespaceOf(liveRef), Labels: namespaceLabels(liveRef)}},
 		{ObjectMeta: metav1.ObjectMeta{Name: namespaceOf(termRef), Labels: namespaceLabels(termRef), DeletionTimestamp: &now}},
 	}
-	services := []corev1.Service{
+	configMaps := []corev1.ConfigMap{
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: namespaceOf(liveRef), Labels: map[string]string{appLabel: "live", containerLabel: "web", defaultHostLabel: "true"}},
-			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}},
+			ObjectMeta: metav1.ObjectMeta{Name: recordOf("live"), Namespace: namespaceOf(liveRef), Labels: map[string]string{appLabel: "live", defaultHostsLabel: "true"}},
+			Data:       map[string]string{"default-hosts": `[{"route":"site","paths":[{"path":"/api","container":"api","port":3000},{"path":"/","container":"web","port":8080}]}]`},
 		},
 		{
-			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: namespaceOf(termRef), Labels: map[string]string{appLabel: "term", containerLabel: "web", defaultHostLabel: "true"}},
-			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}},
+			ObjectMeta: metav1.ObjectMeta{Name: recordOf("term"), Namespace: namespaceOf(termRef), Labels: map[string]string{appLabel: "term", defaultHostsLabel: "true"}},
+			Data:       map[string]string{"default-hosts": `{malformed`},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-cm", Namespace: namespaceOf(liveRef), Labels: map[string]string{appLabel: "live", defaultHostsLabel: "true"}},
+			Data:       map[string]string{"default-hosts": `{malformed`},
 		},
 	}
-	_, b := newFakeClusterAPI(t, namespaces, services, nil, nil, nil)
+	_, b := newFakeClusterAPI(t, namespaces, nil, nil, nil, configMaps)
 	a, err := b.connect(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -1351,8 +1408,83 @@ func TestAskingSkipsTerminatingAppNamespaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].app != liveRef {
-		t.Fatalf("asking = %+v, want only %s", got, liveRef)
+	wantPaths := []routeBackend{{Path: "/", Container: "web", Port: 8080}, {Path: "/api", Container: "api", Port: 3000}}
+	if len(got) != 1 || got[0].app != liveRef || got[0].route != "site" || !slices.Equal(got[0].paths, wantPaths) {
+		t.Fatalf("asking = %+v, want single live site with sorted paths %+v", got, wantPaths)
+	}
+
+	for name, badJSON := range map[string]string{
+		"empty data":        "",
+		"malformed json":    "{not json",
+		"empty list":        "[]",
+		"bad route name":    `[{"route":"Bad","paths":[{"path":"/","container":"web","port":80}]}]`,
+		"route too long":    `[{"route":"` + strings.Repeat("a", 47) + `","paths":[{"path":"/","container":"web","port":80}]}]`,
+		"duplicate route":   `[{"route":"site","paths":[{"path":"/","container":"web","port":80}]},{"route":"site","paths":[{"path":"/api","container":"web","port":80}]}]`,
+		"no paths":          `[{"route":"site","paths":[]}]`,
+		"unclean path":      `[{"route":"site","paths":[{"path":"/api/","container":"web","port":80}]}]`,
+		"duplicate path":    `[{"route":"site","paths":[{"path":"/api","container":"web","port":80},{"path":"/api","container":"api","port":80}]}]`,
+		"bad container":     `[{"route":"site","paths":[{"path":"/","container":"Web","port":80}]}]`,
+		"port zero":         `[{"route":"site","paths":[{"path":"/","container":"web","port":0}]}]`,
+		"port out of range": `[{"route":"site","paths":[{"path":"/","container":"web","port":70000}]}]`,
+	} {
+		t.Run("bad/"+name, func(t *testing.T) {
+			badCM := []corev1.ConfigMap{{
+				ObjectMeta: metav1.ObjectMeta{Name: recordOf("live"), Namespace: namespaceOf(liveRef), Labels: map[string]string{appLabel: "live", defaultHostsLabel: "true"}},
+				Data:       map[string]string{"default-hosts": badJSON},
+			}}
+			aBad, _ := newFakeClusterAPI(t, namespaces[:1], nil, nil, nil, badCM)
+			if _, err := aBad.asking(t.Context(), apps); err == nil {
+				t.Errorf("asking accepted %s (%q)", name, badJSON)
+			}
+		})
+	}
+}
+
+func TestDefaultHostsJSONCanonicalOrder(t *testing.T) {
+	t.Parallel()
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{
+			{Name: "web", Port: 8080, Replicas: 1},
+			{Name: "api", Port: 3000, Replicas: 1},
+		},
+		Routes: []model.Route{
+			{Name: "custom", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/api", Container: "api"}, {Path: "/", Container: "web"}}},
+		},
+	}
+	want := `[{"route":"site","paths":[{"path":"/","container":"web","port":8080},{"path":"/api","container":"api","port":3000}]}]`
+	if got := defaultHostsJSON(app); got != want {
+		t.Fatalf("defaultHostsJSON =\n%s\nwant\n%s", got, want)
+	}
+	app.Routes = app.Routes[:1]
+	if got := defaultHostsJSON(app); got != "" {
+		t.Fatalf("defaultHostsJSON with no default_host routes = %q, want empty", got)
+	}
+}
+
+func TestServeDefaultHostsUnderRefusesCollidingPlannedRoutes(t *testing.T) {
+	t.Parallel()
+	ref1 := model.AppRef{Project: "acme", Environment: "prod", Name: "shop-a"}
+	ref2 := model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}
+	namespaces := []corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: namespaceOf(ref1), Labels: namespaceLabels(ref1)}},
+		{ObjectMeta: metav1.ObjectMeta{Name: namespaceOf(ref2), Labels: namespaceLabels(ref2)}},
+	}
+	configMaps := []corev1.ConfigMap{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop-a"), Namespace: namespaceOf(ref1), Labels: map[string]string{appLabel: "shop-a", defaultHostsLabel: "true"}},
+			Data:       map[string]string{"default-hosts": `[{"route":"b","paths":[{"path":"/","container":"web","port":80}]}]`},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: namespaceOf(ref2), Labels: map[string]string{appLabel: "shop", defaultHostsLabel: "true"}},
+			Data:       map[string]string{"default-hosts": `[{"route":"a-b","paths":[{"path":"/","container":"web","port":80}]}]`},
+		},
+	}
+	a, _ := newFakeClusterAPI(t, namespaces, nil, nil, nil, configMaps)
+	err := a.serveDefaultHostsUnder(t.Context(), "c1.example.com")
+	if err == nil || !strings.Contains(err.Error(), "shop-a-b.c1.example.com") {
+		t.Fatalf("serveDefaultHostsUnder with colliding planned routes = %v, want collision naming shop-a-b.c1.example.com", err)
 	}
 }
 

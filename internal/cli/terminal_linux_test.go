@@ -234,7 +234,7 @@ func screenOf(written string) string {
 func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
 	const (
-		deployPlan = "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - api: image nginx, 1 replica, port 80, hosts: api.example.com\n    - web: image nginx, 1 replica, port 80, hosts: web.example.com\n✓ Checking prod\n"
+		deployPlan = "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - api: image nginx, 1 replica, port 80\n    - web: image nginx, 1 replica, port 80\n  Routes:\n    - api: api.example.com -> api\n    - web: web.example.com -> web\n✓ Checking prod\n"
 	)
 	for name, c := range map[string]struct {
 		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
@@ -712,7 +712,7 @@ func TestASecondInterruptGivesTheCursorBackBeforeMooctlExits(t *testing.T) {
 	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
 		t.Error("the cursor is hidden as mooctl exits")
 	}
-	if want := "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - api: image nginx, 1 replica, port 80, hosts: api.example.com\n    - web: image nginx, 1 replica, port 80, hosts: web.example.com\n✓ Checking prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n    - api.example.com  requested\n    - web.example.com  requested\n"; screenOf(shown) != want {
+	if want := "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - api: image nginx, 1 replica, port 80\n    - web: image nginx, 1 replica, port 80\n  Routes:\n    - api: api.example.com -> api\n    - web: web.example.com -> web\n✓ Checking prod\n✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n    - api.example.com  requested\n    - web.example.com  requested\n"; screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
 	}
 }
@@ -1736,7 +1736,7 @@ func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayO
 			"  Domain: none -> c1.example.com\n" +
 			"  Console URL: https://console.c1.example.com\n" +
 			"  Resolved IP: 192.0.2.10\n" +
-			"  Default hosts: containers with default_host served under *.c1.example.com\n"
+			"  Default hosts: routes with default_host served under *.c1.example.com\n"
 		samePlan = "Plan for cluster prod:\n" +
 			"  Domain: c1.example.com (unchanged)\n" +
 			"  Console URL: https://console.c1.example.com\n" +
@@ -2107,7 +2107,7 @@ func TestASecondInterruptWhileAClustersDomainIsMovedBackGivesTheCursorBackBefore
 		"  Domain: none -> c1.example.com\n" +
 		"  Console URL: https://console.c1.example.com\n" +
 		"  Resolved IP: 192.0.2.10\n" +
-		"  Default hosts: containers with default_host served under *.c1.example.com\n" +
+		"  Default hosts: routes with default_host served under *.c1.example.com\n" +
 		"✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n" +
 		"✓ Waiting for https://console.c1.example.com/console/login to answer\n✗ Serving the default hosts under c1.example.com\n" +
 		"✓ Removing the console's route at console.c1.example.com\n✗ Removing the default hosts\n"

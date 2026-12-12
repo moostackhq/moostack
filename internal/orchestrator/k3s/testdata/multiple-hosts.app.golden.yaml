@@ -4,6 +4,58 @@ kind: Deployment
 metadata:
   labels:
     moostack.dev/app: shop
+    moostack.dev/container: api
+  name: api
+  namespace: acme-prod-shop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      moostack.dev/app: shop
+      moostack.dev/container: api
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        moostack.dev/app: shop
+        moostack.dev/container: api
+    spec:
+      containers:
+        - image: example.test/api:1
+          name: api
+          ports:
+            - containerPort: 3000
+          readinessProbe:
+            periodSeconds: 2
+            tcpSocket:
+              port: 3000
+      enableServiceLinks: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/container: api
+  name: api
+  namespace: acme-prod-shop
+spec:
+  ports:
+    - port: 3000
+      targetPort: 3000
+  selector:
+    moostack.dev/app: shop
+    moostack.dev/container: api
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    moostack.dev/app: shop
     moostack.dev/container: web
   name: web
   namespace: acme-prod-shop
@@ -45,7 +97,6 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: web
-    moostack.dev/default-host: "true"
   name: web
   namespace: acme-prod-shop
 spec:
@@ -63,8 +114,43 @@ metadata:
     cert-manager.io/cluster-issuer: moostack
   labels:
     moostack.dev/app: shop
-    moostack.dev/container: web
-  name: web
+    moostack.dev/route: preview
+  name: preview.default-host
+  namespace: acme-prod-shop
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: shop-preview.c1.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: web
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix
+          - backend:
+              service:
+                name: api
+                port:
+                  number: 3000
+            path: /api
+            pathType: Prefix
+  tls:
+    - hosts:
+        - shop-preview.c1.example.com
+      secretName: preview.default-host-tls
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: moostack
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/route: site
+  name: site
   namespace: acme-prod-shop
 spec:
   ingressClassName: traefik
@@ -79,6 +165,31 @@ spec:
                   number: 8080
             path: /
             pathType: Prefix
+          - backend:
+              service:
+                name: api
+                port:
+                  number: 3000
+            path: /api
+            pathType: Prefix
+  tls:
+    - hosts:
+        - shop.example.com
+      secretName: site.951623a26f8b-tls
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: moostack
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/route: www
+  name: www
+  namespace: acme-prod-shop
+spec:
+  ingressClassName: traefik
+  rules:
     - host: www.shop.example.com
       http:
         paths:
@@ -91,36 +202,5 @@ spec:
             pathType: Prefix
   tls:
     - hosts:
-        - shop.example.com
-      secretName: web.951623a26f8b-tls
-    - hosts:
         - www.shop.example.com
-      secretName: web.79653cfb8122-tls
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  annotations:
-    cert-manager.io/cluster-issuer: moostack
-  labels:
-    moostack.dev/app: shop
-    moostack.dev/container: web
-  name: web.default-host
-  namespace: acme-prod-shop
-spec:
-  ingressClassName: traefik
-  rules:
-    - host: shop-web.c1.example.com
-      http:
-        paths:
-          - backend:
-              service:
-                name: web
-                port:
-                  number: 8080
-            path: /
-            pathType: Prefix
-  tls:
-    - hosts:
-        - shop-web.c1.example.com
-      secretName: web.default-host-tls
+      secretName: www.79653cfb8122-tls

@@ -157,10 +157,13 @@ func TestDeployBuildsEachBuildOfItsContainersOnce(t *testing.T) {
 	os.WriteFile(filepath.Join(app, "api", "Dockerfile"), []byte("FROM scratch\n"), 0o644)
 	writeApp(t, app, `name: shop
 containers:
-  api: {build: {dockerfile: api}, port: 3000, hosts: [api.example.com]}
+  api: {build: {dockerfile: api}, port: 3000}
   cache: {image: "valkey/valkey:8", port: 6379}
   jobs: {build: {dockerfile: .}, command: [bin/jobs]}
-  web: {build: {dockerfile: .}, port: 8080, hosts: [shop.example.com]}
+  web: {build: {dockerfile: .}, port: 8080}
+proxy:
+  api: {host: api.example.com, to: api}
+  web: {host: shop.example.com, to: web}
 `)
 	t.Chdir(app)
 	c.unissued = "api.example.com"

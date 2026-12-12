@@ -320,34 +320,6 @@ spec:
     moostack.dev/app: drupal
     moostack.dev/container: web
 ---
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  annotations:
-    cert-manager.io/cluster-issuer: moostack
-  labels:
-    moostack.dev/app: drupal
-    moostack.dev/container: web
-  name: web
-  namespace: acme-prod-drupal
-spec:
-  ingressClassName: traefik
-  rules:
-    - host: drupal.example.com
-      http:
-        paths:
-          - backend:
-              service:
-                name: web
-                port:
-                  number: 80
-            path: /
-            pathType: Prefix
-  tls:
-    - hosts:
-        - drupal.example.com
-      secretName: web.2b1eb7e6bfe1-tls
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -405,3 +377,31 @@ spec:
   selector:
     moostack.dev/app: drupal
     moostack.dev/container: probe
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: moostack
+  labels:
+    moostack.dev/app: drupal
+    moostack.dev/route: web
+  name: web
+  namespace: acme-prod-drupal
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: drupal.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: web
+                port:
+                  number: 80
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - drupal.example.com
+      secretName: web.2b1eb7e6bfe1-tls

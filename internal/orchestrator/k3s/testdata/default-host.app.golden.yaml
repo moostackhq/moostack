@@ -42,7 +42,6 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: api
-    moostack.dev/default-host: "true"
   name: api
   namespace: acme-prod-shop
 spec:
@@ -52,34 +51,6 @@ spec:
   selector:
     moostack.dev/app: shop
     moostack.dev/container: api
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  annotations:
-    cert-manager.io/cluster-issuer: moostack
-  labels:
-    moostack.dev/app: shop
-    moostack.dev/container: api
-  name: api.default-host
-  namespace: acme-prod-shop
-spec:
-  ingressClassName: traefik
-  rules:
-    - host: shop-api.c1.example.com
-      http:
-        paths:
-          - backend:
-              service:
-                name: api
-                port:
-                  number: 8080
-            path: /
-            pathType: Prefix
-  tls:
-    - hosts:
-        - shop-api.c1.example.com
-      secretName: api.default-host-tls
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -175,7 +146,6 @@ metadata:
   labels:
     moostack.dev/app: shop
     moostack.dev/container: web
-    moostack.dev/default-host: "true"
   name: web
   namespace: acme-prod-shop
 spec:
@@ -193,8 +163,36 @@ metadata:
     cert-manager.io/cluster-issuer: moostack
   labels:
     moostack.dev/app: shop
-    moostack.dev/container: web
-  name: web
+    moostack.dev/route: api
+  name: api.default-host
+  namespace: acme-prod-shop
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: shop-api.c1.example.com
+      http:
+        paths:
+          - backend:
+              service:
+                name: api
+                port:
+                  number: 8080
+            path: /
+            pathType: Prefix
+  tls:
+    - hosts:
+        - shop-api.c1.example.com
+      secretName: api.default-host-tls
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: moostack
+  labels:
+    moostack.dev/app: shop
+    moostack.dev/route: site
+  name: site
   namespace: acme-prod-shop
 spec:
   ingressClassName: traefik
@@ -212,7 +210,7 @@ spec:
   tls:
     - hosts:
         - shop.example.com
-      secretName: web.951623a26f8b-tls
+      secretName: site.951623a26f8b-tls
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -221,7 +219,7 @@ metadata:
     cert-manager.io/cluster-issuer: moostack
   labels:
     moostack.dev/app: shop
-    moostack.dev/container: web
+    moostack.dev/route: web
   name: web.default-host
   namespace: acme-prod-shop
 spec:
@@ -236,6 +234,13 @@ spec:
                 port:
                   number: 8080
             path: /
+            pathType: Prefix
+          - backend:
+              service:
+                name: api
+                port:
+                  number: 8080
+            path: /api
             pathType: Prefix
   tls:
     - hosts:

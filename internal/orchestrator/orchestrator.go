@@ -121,41 +121,57 @@ func (e *VolumesError) Error() string {
 	return fmt.Sprintf("%s holds the volumes %s, which go with it", e.Node, strings.Join(e.Volumes, ", "))
 }
 
-func LabelTaken(container, label, app, other string) error {
-	return fmt.Errorf("containers: %s: default_host: %s is the default host of %s's %s already; rename the app or the container", container, label, app, other)
+func LabelTaken(route, label, app, other string) error {
+	return &model.ValidationError{
+		Field:   model.FieldRouteDefaultHost,
+		Target:  route,
+		Message: fmt.Sprintf("%s is the default host of %s's %s already; rename the app or the route", label, app, other),
+	}
 }
 
-func DefaultHostTaken(container, host, app string) error {
-	return fmt.Errorf("containers: %s: default_host: %s is a host of %s already; rename the app or the container", container, host, app)
+func DefaultHostTaken(route, host, app string) error {
+	return &model.ValidationError{
+		Field:   model.FieldRouteDefaultHost,
+		Target:  route,
+		Message: fmt.Sprintf("%s is a host of %s already; rename the app or the route", host, app),
+	}
 }
 
-func HostTaken(container, host, app, other string) error {
-	return fmt.Errorf("containers: %s: hosts: %s is the default host of %s's %s already; give another host", container, host, app, other)
+func HostTaken(route, host, app, other string) error {
+	return &model.ValidationError{
+		Field:   model.FieldRouteHost,
+		Target:  route,
+		Message: fmt.Sprintf("%s is the default host of %s's %s already; give another host", host, app, other),
+	}
 }
 
-func HostServed(container, host, app string) error {
-	return fmt.Errorf("containers: %s: hosts: %s is a host of %s already; give another host", container, host, app)
+func HostServed(route, host, app string) error {
+	return &model.ValidationError{
+		Field:   model.FieldRouteHost,
+		Target:  route,
+		Message: fmt.Sprintf("%s is a host of %s already; give another host", host, app),
+	}
 }
 
-func DefaultHostServed(app, container, host, other string) error {
-	return fmt.Errorf("%s, the default host of %s's %s, is a host of %s already; give that host up or rename the container", host, app, container, other)
+func DefaultHostServed(app, route, host, other string) error {
+	return fmt.Errorf("%s, the default host of %s's %s, is a host of %s already; give that host up or rename the route", host, app, route, other)
 }
 
 func AppTaken(other, app model.AppRef) error {
 	return fmt.Errorf("the cluster has %s, named as %s is; name the project, the environment or the app otherwise", other, app)
 }
 
-func DefaultHostUnder(app, container, domain string) (string, error) {
-	label := model.DefaultHostLabel(app, container)
+func DefaultHostUnder(app, route, domain string) (string, error) {
+	label := model.DefaultHostLabel(app, route)
 	host := label + "." + domain
 	refused := func(format string, args ...any) (string, error) {
-		return "", fmt.Errorf("the default host of %s's %s: %s", app, container, fmt.Sprintf(format, args...))
+		return "", fmt.Errorf("the default host of %s's %s: %s", app, route, fmt.Sprintf(format, args...))
 	}
 	switch {
 	case strings.Contains(label, "."):
 		return refused("%.300q isn't one label of a host name", label)
 	case len(host) > 253:
-		return refused("%s under %s is longer than 253 characters; shorten the app's name or the container's, or give a shorter domain", label, domain)
+		return refused("%s under %s is longer than 253 characters; shorten the app's name or the route's, or give a shorter domain", label, domain)
 	}
 	if err := model.CheckHost(host); err != nil {
 		return refused("%v", err)

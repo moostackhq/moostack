@@ -3,9 +3,13 @@ Connecting to prod...
 Plan for cluster prod:
   Action: create app acme/main/shop
   Containers:
-    - api: image nginx, 1 replica, port 3000, hosts: shop-api.c1.example.com
+    - api: image nginx, 1 replica, port 3000
     - cache: image valkey, 1 replica, port 6379
-    - web: image nginx, 1 replica, port 80, hosts: shop.example.com, shop-web.c1.example.com
+    - web: image nginx, 1 replica, port 80
+  Routes:
+    - api: shop-api.c1.example.com (default) -> api
+    - site: shop.example.com -> web
+    - web: shop-web.c1.example.com (default) -> web
 Checking prod...
 Applying shop...
 Waiting for shop to be ready...

@@ -3,10 +3,13 @@ Connecting to prod...
 Plan for cluster prod:
   Action: create app acme/main/shop
   Containers:
-    - api: build dockerfile api, 1 replica, port 3000, hosts: api.example.com
+    - api: build dockerfile api, 1 replica, port 3000
     - cache: image valkey/valkey:8, 1 replica, port 6379
     - jobs: build dockerfile ., 3 replicas
-    - web: build dockerfile ., 1 replica, port 8080, hosts: shop.example.com
+    - web: build dockerfile ., 1 replica, port 8080
+  Routes:
+    - api: api.example.com -> api
+    - web: shop.example.com -> web
   Secrets: GREETING
 Checking prod...
 Building api for linux/amd64...

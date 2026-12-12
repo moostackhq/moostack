@@ -33,6 +33,7 @@ type App struct {
 	Environment string
 	Name        string
 	Containers  []Container
+	Routes      []Route
 	Secrets     map[string]string
 	Domain      string
 }
@@ -52,26 +53,59 @@ func (a App) Volumes() []string {
 	return vols
 }
 
-func DefaultHostLabel(app, container string) string { return app + "-" + container }
+func DefaultHostLabel(app, route string) string { return app + "-" + route }
 
-func (a App) Hosts(c Container) []string {
+func (a App) RouteHost(r Route) string {
+	if r.DefaultHost {
+		if a.Domain == "" {
+			return ""
+		}
+		return DefaultHostLabel(a.Name, r.Name) + "." + a.Domain
+	}
+	return r.Host
+}
+
+func (a App) Hosts() []string {
+	if len(a.Routes) == 0 {
+		return nil
+	}
+	routes := slices.Clone(a.Routes)
+	slices.SortFunc(routes, func(x, y Route) int { return cmp.Compare(x.Name, y.Name) })
 	var hosts []string
-	for _, host := range c.Hosts {
-		if host != "" {
+	for _, r := range routes {
+		if host := a.RouteHost(r); host != "" {
 			hosts = append(hosts, host)
 		}
-	}
-	if host := a.DefaultHost(c); host != "" {
-		hosts = append(hosts, host)
 	}
 	return hosts
 }
 
-func (a App) DefaultHost(c Container) string {
-	if !c.DefaultHost || a.Domain == "" {
-		return ""
+func (a App) DefaultHealthcheckHost(container string) string {
+	var bestName, bestHost string
+	for _, r := range a.Routes {
+		if r.DefaultHost || r.Host == "" {
+			continue
+		}
+		if !slices.ContainsFunc(r.Paths, func(p RoutePath) bool { return p.Container == container }) {
+			continue
+		}
+		if bestHost == "" || r.Name < bestName {
+			bestName, bestHost = r.Name, r.Host
+		}
 	}
-	return DefaultHostLabel(a.Name, c.Name) + "." + a.Domain
+	return bestHost
+}
+
+type Route struct {
+	Name        string
+	Host        string
+	DefaultHost bool
+	Paths       []RoutePath
+}
+
+type RoutePath struct {
+	Path      string
+	Container string
 }
 
 type DeployStrategy int
@@ -89,8 +123,6 @@ type Container struct {
 	Command     []string
 	User        *User
 	Port        int
-	Hosts       []string
-	DefaultHost bool
 	Replicas    int
 	Env         map[string]Value
 	Volumes     []Volume

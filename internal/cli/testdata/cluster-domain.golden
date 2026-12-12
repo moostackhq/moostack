@@ -13,7 +13,7 @@ Plan for cluster prod:
   Domain: none -> c1.example.com
   Console URL: https://console.c1.example.com
   Resolved IP: 192.0.2.10
-  Default hosts: containers with default_host served under *.c1.example.com
+  Default hosts: routes with default_host served under *.c1.example.com
 Connecting to prod...
 Adding the console's route at console.c1.example.com...
 Waiting for https://console.c1.example.com/console/login to answer...
@@ -86,7 +86,7 @@ $ mooctl cluster domain --remove c2.example.com
 Error: mooctl cluster domain --remove takes no domain; see --help
 $ mooctl cluster domain --help
 NAME:
-   mooctl cluster domain - give the cluster its domain, at which its console is served as console.<domain> and each container that asks at its default host, or print the domain
+   mooctl cluster domain - give the cluster its domain, at which its console is served as console.<domain> and each route that asks at its default host, or print the domain
 
 USAGE:
    mooctl cluster domain [options] [domain]

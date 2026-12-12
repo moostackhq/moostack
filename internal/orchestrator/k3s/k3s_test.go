@@ -1219,7 +1219,7 @@ func TestAppsResolvesOwnershipInMemoryWithZeroDynamicGetsAndIgnoresCRDOwnedObjec
 		t.Fatalf("Apps lacks %s", ref)
 	}
 	wantImages := []string{"example.test/web:1", "example.test/db:1"}
-	wantHosts := []string{"crd-labelled." + ns + ".example.test", "controlled." + ns + ".example.test", "labelled." + ns + ".example.test"}
+	wantHosts := []string{"controlled." + ns + ".example.test", "crd-labelled." + ns + ".example.test", "labelled." + ns + ".example.test"}
 	if gotNS.Want != 3 || !slices.Equal(gotNS.Images, wantImages) || !slices.Equal(gotNS.Hosts, wantHosts) {
 		t.Errorf("Apps[%s] = %+v, want Want=3 Images=%v Hosts=%v", ref, gotNS, wantImages, wantHosts)
 	}

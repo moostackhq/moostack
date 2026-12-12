@@ -99,27 +99,27 @@ func (f *Fake) taken(app model.App) error {
 }
 
 func (f *Fake) hostTaken(app model.App) error {
-	for _, c := range app.Containers {
-		label, host := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
+	for _, r := range app.Routes {
+		label, host := model.DefaultHostLabel(app.Name, r.Name), app.RouteHost(r)
 		for _, ref := range f.refs() {
 			if ref == app.Ref() {
 				continue
 			}
 			theirsApp := f.apps[ref]
-			for _, other := range theirsApp.Containers {
+			for _, other := range theirsApp.Routes {
 				theirs := model.DefaultHostLabel(ref.Name, other.Name)
-				if c.DefaultHost && other.DefaultHost && theirs == label {
-					return orchestrator.LabelTaken(c.Name, label, ref.String(), other.Name)
+				if r.DefaultHost && other.DefaultHost && theirs == label {
+					return orchestrator.LabelTaken(r.Name, label, ref.String(), other.Name)
 				}
-				if host != "" && slices.Contains(other.Hosts, host) {
-					return orchestrator.DefaultHostTaken(c.Name, host, ref.String())
+				if r.DefaultHost && host != "" && theirsApp.RouteHost(other) == host {
+					return orchestrator.DefaultHostTaken(r.Name, host, ref.String())
 				}
-				for _, h := range c.Hosts {
-					if app.Domain != "" && other.DefaultHost && theirs+"."+app.Domain == h {
-						return orchestrator.HostTaken(c.Name, h, ref.String(), other.Name)
+				if !r.DefaultHost && r.Host != "" {
+					if app.Domain != "" && other.DefaultHost && theirs+"."+app.Domain == r.Host {
+						return orchestrator.HostTaken(r.Name, r.Host, ref.String(), other.Name)
 					}
-					if slices.Contains(other.Hosts, h) || theirsApp.DefaultHost(other) == h {
-						return orchestrator.HostServed(c.Name, h, ref.String())
+					if theirsApp.RouteHost(other) == r.Host {
+						return orchestrator.HostServed(r.Name, r.Host, ref.String())
 					}
 				}
 			}
@@ -160,7 +160,11 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 			ps.User = cloneUser(ps.User)
 			app.Containers[i].PreStart = &ps
 		}
-		app.Containers[i].Hosts, app.Containers[i].Volumes, app.Containers[i].Cron = slices.Clone(c.Hosts), slices.Clone(c.Volumes), slices.Clone(c.Cron)
+		app.Containers[i].Volumes, app.Containers[i].Cron = slices.Clone(c.Volumes), slices.Clone(c.Cron)
+	}
+	app.Routes = slices.Clone(app.Routes)
+	for i, r := range app.Routes {
+		app.Routes[i].Paths = slices.Clone(r.Paths)
 	}
 	f.mu.Lock()
 	if err := f.taken(app); err != nil {
@@ -216,7 +220,7 @@ func (f *Fake) Certificate(ctx context.Context, app model.AppRef, hosts []string
 	for _, host := range hosts {
 		tell(orchestrator.Progress{Step: step, Item: host, State: "requested"})
 	}
-	served := hostsOf(a)
+	served := a.Hosts()
 	why := map[string]string{}
 	for _, host := range hosts {
 		if slices.Contains(served, host) {
@@ -376,7 +380,8 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 		}
 		slices.Sort(s.Containers)
 		slices.Sort(s.Volumes)
-		s.Hosts = hostsOf(a)
+		s.Hosts = a.Hosts()
+		slices.Sort(s.Hosts)
 		if !f.NoReplicas[ref] {
 			s.Ready = s.Want
 		}
@@ -421,14 +426,6 @@ func (f *Fake) running() []model.Running {
 		return cmp.Or(a.Ref().Compare(b.Ref()), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.Container, b.Container))
 	})
 	return running
-}
-
-func hostsOf(a model.App) []string {
-	var out []string
-	for _, c := range a.Containers {
-		out = append(out, a.Hosts(c)...)
-	}
-	return out
 }
 
 func cloneUser(u *model.User) *model.User {
@@ -675,20 +672,27 @@ func (f *Fake) ServeDefaultHostsUnder(ctx context.Context, domain string) error 
 		}
 	}
 	refs := f.refs()
+	planned := map[string]model.AppRef{}
 	for _, ref := range refs {
-		for _, c := range f.apps[ref].Containers {
-			if !c.DefaultHost || domain == "" {
+		routes := slices.Clone(f.apps[ref].Routes)
+		slices.SortFunc(routes, func(x, y model.Route) int { return cmp.Compare(x.Name, y.Name) })
+		for _, r := range routes {
+			if !r.DefaultHost || domain == "" {
 				continue
 			}
-			host, err := orchestrator.DefaultHostUnder(ref.Name, c.Name, domain)
+			host, err := orchestrator.DefaultHostUnder(ref.Name, r.Name, domain)
 			if err != nil {
 				return err
 			}
+			if prev, dup := planned[host]; dup {
+				return orchestrator.DefaultHostServed(ref.Name, r.Name, host, prev.String())
+			}
 			for _, other := range refs {
-				if slices.ContainsFunc(f.apps[other].Containers, func(o model.Container) bool { return slices.Contains(o.Hosts, host) }) {
-					return orchestrator.DefaultHostServed(ref.Name, c.Name, host, other.String())
+				if slices.ContainsFunc(f.apps[other].Routes, func(o model.Route) bool { return !o.DefaultHost && o.Host == host }) {
+					return orchestrator.DefaultHostServed(ref.Name, r.Name, host, other.String())
 				}
 			}
+			planned[host] = ref
 		}
 	}
 	for _, ref := range refs {

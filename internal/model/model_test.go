@@ -192,35 +192,44 @@ func FuzzCheckEnvName(f *testing.F) {
 	})
 }
 
-func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
-	long := strings.Repeat("a", 59)
-	asking := func(app, domain string, containers ...model.Container) model.App {
-		return model.App{Name: app, Domain: domain, Containers: containers}
+func TestCheckRoutePathAcceptsCleanPathsAndRefusesOthers(t *testing.T) {
+	for _, ok := range []string{"/", "/api", "/api/v1", "/a-b_c.d/1", "/foo:bar"} {
+		if err := model.CheckRoutePath(ok); err != nil {
+			t.Errorf("CheckRoutePath(%q) = %v, want nil", ok, err)
+		}
 	}
-	web := model.Container{Name: "web", Port: 80, DefaultHost: true}
+	for _, bad := range []string{"", "api", "api/", "/api/", "//api", "/.", "/..", "/a/./b", "/a/../b", "/a b", "/a\tb", "/a\nb", "/a\x00b", "/api?a=1", "/api#frag"} {
+		if err := model.CheckRoutePath(bad); err == nil {
+			t.Errorf("CheckRoutePath(%q) = nil, want refusal", bad)
+		}
+	}
+}
+
+func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
+	long := strings.Repeat("a", 58)
+	asking := func(app, domain string, routes ...model.Route) model.App {
+		return model.App{Name: app, Domain: domain, Routes: routes}
+	}
+	site := model.Route{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}
 	for name, c := range map[string]struct {
-		app       model.App
-		container string
-		wantMsg   string
+		app     model.App
+		route   string
+		wantMsg string
 	}{
-		"no container asks":                      {asking(long+"aaaa", "c1.example.com", model.Container{Name: "web"}), "", ""},
-		"a container asks":                       {asking("shop", "c1.example.com", web), "", ""},
-		"without a domain":                       {asking("shop", "", web), "", ""},
-		"no port":                                {asking("shop", "", model.Container{Name: "web", DefaultHost: true}), "web", "give the port the container serves HTTP on too"},
-		"negative port":                          {asking("shop", "", model.Container{Name: "web", Port: -1, DefaultHost: true}), "web", "give the port the container listens on, 1 to 65535"},
-		"port over 65535":                        {asking("shop", "", model.Container{Name: "web", Port: 65536, DefaultHost: true}), "web", "give the port the container listens on, 1 to 65535"},
-		"a label of 63 characters":               {asking(long, "", web), "", ""},
-		"a label of 64 characters":               {asking(long+"a", "", web), "web", long + "a-web is longer than 63 characters; shorten the app's name or the container's"},
-		"a host of 253 characters":               {asking("shop", strings.Repeat(strings.Repeat("d", 60)+".", 4)[:243]+"d", web), "", ""},
-		"a host of 254 characters":               {asking("shop", strings.Repeat(strings.Repeat("d", 60)+".", 4)[:243]+"dd", web), "web", "shop-web under the cluster domain is longer than 253 characters; shorten the app's name or the container's"},
-		"a domain that is no host name":          {asking("shop", "C1.example.com", web), "web", `"shop-web.C1.example.com" isn't a host name`},
-		"a name with a dot, with a domain":       {asking("shop.c1", "example.com", web), "web", `"shop.c1-web" isn't one label of a host name`},
-		"a name with a dot, without a domain":    {asking("shop.c1", "", web), "", ""},
-		"a name that is no label, with a domain": {asking("sh_op", "c1.example.com", web), "web", `"sh_op-web.c1.example.com" isn't a host name`},
-		"the host of another container":          {asking("shop", "c1.example.com", model.Container{Name: "api", Port: 80, Hosts: []string{"api.example.com", "shop-web.c1.example.com"}}, web), "web", "shop-web.c1.example.com is api's host already"},
-		"its own host":                           {asking("shop", "c1.example.com", model.Container{Name: "web", Port: 80, Hosts: []string{"shop.example.com", "shop-web.c1.example.com"}, DefaultHost: true}), "web", "shop-web.c1.example.com is web's host already"},
-		"that host, without a domain":            {asking("shop", "", model.Container{Name: "api", Port: 80, Hosts: []string{"shop-web.c1.example.com"}}, web), "", ""},
-		"the second of two that ask":             {asking("shop", "", web, model.Container{Name: "api", DefaultHost: true}), "api", "give the port the container serves HTTP on too"},
+		"no route asks":                          {asking(long+"aaaaa", "c1.example.com", model.Route{Name: "site", Host: "shop.example.com"}), "", ""},
+		"a route asks":                           {asking("shop", "c1.example.com", site), "", ""},
+		"without a domain":                       {asking("shop", "", site), "", ""},
+		"a label of 63 characters":               {asking(long, "", site), "", ""},
+		"a label of 64 characters":               {asking(long+"a", "", site), "site", long + "a-site is longer than 63 characters; shorten the app's name or the route's"},
+		"a host of 253 characters":               {asking("shop", strings.Repeat(strings.Repeat("d", 60)+".", 4)[:242]+"d", site), "", ""},
+		"a host of 254 characters":               {asking("shop", strings.Repeat(strings.Repeat("d", 60)+".", 4)[:242]+"dd", site), "site", "shop-site under the cluster domain is longer than 253 characters; shorten the app's name or the route's"},
+		"a domain that is no host name":          {asking("shop", "C1.example.com", site), "site", `"shop-site.C1.example.com" isn't a host name`},
+		"a name with a dot, with a domain":       {asking("shop.c1", "example.com", site), "site", `"shop.c1-site" isn't one label of a host name`},
+		"a name with a dot, without a domain":    {asking("shop.c1", "", site), "", ""},
+		"a name that is no label, with a domain": {asking("sh_op", "c1.example.com", site), "site", `"sh_op-site.c1.example.com" isn't a host name`},
+		"the host of another route":              {asking("shop", "c1.example.com", model.Route{Name: "custom", Host: "shop-site.c1.example.com"}, site), "site", "shop-site.c1.example.com is custom's host already"},
+		"that host, without a domain":            {asking("shop", "", model.Route{Name: "custom", Host: "shop-site.c1.example.com"}, site), "", ""},
+		"the second of two that ask":             {asking("shop", "C1.example.com", model.Route{Name: "a", Host: "a.example.com"}, model.Route{Name: "api", DefaultHost: true}), "api", `"shop-api.C1.example.com" isn't a host name`},
 	} {
 		err := model.CheckDefaultHosts(c.app)
 		if c.wantMsg == "" {
@@ -230,8 +239,8 @@ func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
 			continue
 		}
 		var ve *model.ValidationError
-		if !errors.As(err, &ve) || ve.Field != model.FieldDefaultHost || ve.Container != c.container || ve.Message != c.wantMsg {
-			t.Errorf("%s: got %#v (%v), want FieldDefaultHost container=%q msg=%q", name, ve, err, c.container, c.wantMsg)
+		if !errors.As(err, &ve) || ve.Field != model.FieldRouteDefaultHost || ve.Target != c.route || ve.Message != c.wantMsg {
+			t.Errorf("%s: got %#v (%v), want FieldRouteDefaultHost target=%q msg=%q", name, ve, err, c.route, c.wantMsg)
 		}
 		if strings.Contains(err.Error(), "default_host") {
 			t.Errorf("%s: model error leaks YAML key syntax: %q", name, err.Error())
@@ -240,73 +249,91 @@ func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
 }
 
 func FuzzCheckDefaultHosts(f *testing.F) {
-	f.Add("shop", "web", "c1.example.com", "shop.example.com", 80)
-	f.Add("shop", "web", "c1.example.com", "shop-web.c1.example.com", 80)
-	f.Add("shop", "web", "", "shop.example.com", 80)
-	f.Add("shop", "web", "c1.example.com", "", 0)
-	f.Add("Shop", "web", "c1.example.com", "", 80)
-	f.Add("shop", "web\n---", "c1.example.com", "", 80)
-	f.Add("shop", "web", "c1.example.com`) || PathPrefix(`/", "", 80)
-	f.Add("shop.c1", "web", "example.com", "", 80)
-	f.Add(strings.Repeat("a", 60), "web", "c1.example.com", "", 80)
-	f.Fuzz(func(t *testing.T, app, container, domain, customHost string, port int) {
-		var hosts []string
+	f.Add("shop", "site", "c1.example.com", "shop.example.com")
+	f.Add("shop", "site", "c1.example.com", "shop-site.c1.example.com")
+	f.Add("shop", "site", "", "shop.example.com")
+	f.Add("Shop", "site", "c1.example.com", "")
+	f.Add("shop", "site\n---", "c1.example.com", "")
+	f.Add("shop", "site", "c1.example.com`) || PathPrefix(`/", "")
+	f.Add("shop.c1", "site", "example.com", "")
+	f.Add(strings.Repeat("a", 60), "site", "c1.example.com", "")
+	f.Fuzz(func(t *testing.T, app, route, domain, customHost string) {
+		routes := []model.Route{{Name: route, DefaultHost: true}}
 		if customHost != "" {
-			hosts = []string{customHost}
+			routes = append(routes, model.Route{Name: "other", Host: customHost})
 		}
-		a := model.App{Name: app, Domain: domain, Containers: []model.Container{{Name: container, Port: port, Hosts: hosts, DefaultHost: true}}}
+		a := model.App{Name: app, Domain: domain, Routes: routes}
 		if err := model.CheckDefaultHosts(a); err != nil {
 			if strings.ContainsFunc(err.Error(), unicode.IsControl) {
 				t.Fatalf("CheckDefaultHosts refusal holds a control character: %q", err)
 			}
 			return
 		}
-		if port < 1 || port > 65535 || len(app)+1+len(container) > 63 {
-			t.Fatalf("the default host of %q's %q, with the port %d, is taken", app, container, port)
+		if len(app)+1+len(route) > 63 {
+			t.Fatalf("the default host of %q's %q is taken", app, route)
 		}
-		host := a.DefaultHost(a.Containers[0])
+		host := a.RouteHost(a.Routes[0])
 		if domain == "" {
 			if host != "" {
 				t.Fatalf("without a domain the default host is %q", host)
 			}
 			return
 		}
-		if slices.Contains(hosts, host) {
-			t.Fatalf("CheckDefaultHosts accepted default host %q colliding with custom hosts %v", host, hosts)
+		if customHost == host {
+			t.Fatalf("CheckDefaultHosts accepted default host %q colliding with custom host", host)
 		}
-		if err := model.CheckHost(host); err != nil || host != app+"-"+container+"."+domain || strings.Contains(app+container, ".") {
+		if err := model.CheckHost(host); err != nil || host != app+"-"+route+"."+domain || strings.Contains(app+route, ".") {
 			t.Fatalf("the default host %q is taken: %v", host, err)
 		}
 	})
 }
 
-func TestAppHostsReturnsCustomHostsThenDefaultHost(t *testing.T) {
-	app := model.App{Name: "shop", Domain: "c1.example.com"}
-	if got := app.Hosts(model.Container{Name: "worker"}); len(got) != 0 {
-		t.Fatalf("Hosts(worker) = %v, want empty", got)
+func TestAppRouteHelpersReturnHostsInRouteOrderAndHealthcheckFallback(t *testing.T) {
+	app := model.App{
+		Name:   "shop",
+		Domain: "c1.example.com",
+		Routes: []model.Route{
+			{Name: "zeta", Host: "z.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			{Name: "alpha", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}, {Path: "/api", Container: "api"}}},
+			{Name: "beta", Host: "b.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "api"}, {Path: "/", Container: "web"}}},
+			{Name: "gamma", Host: "g.example.com", Paths: []model.RoutePath{{Path: "/", Container: "api"}}},
+		},
 	}
-	if got := app.Hosts(model.Container{Name: "empty", Hosts: []string{}}); len(got) != 0 {
-		t.Fatalf("Hosts(empty) = %v, want empty", got)
+	if got := model.DefaultHostLabel("shop", "alpha"); got != "shop-alpha" {
+		t.Fatalf("DefaultHostLabel = %q, want shop-alpha", got)
 	}
-	if got := app.Hosts(model.Container{Name: "def", Port: 80, DefaultHost: true}); !slices.Equal(got, []string{"shop-def.c1.example.com"}) {
-		t.Fatalf("Hosts(def) = %v, want [shop-def.c1.example.com]", got)
+	if got := app.RouteHost(app.Routes[0]); got != "z.example.com" {
+		t.Fatalf("RouteHost(custom) = %q, want z.example.com", got)
 	}
-	if got := app.Hosts(model.Container{Name: "blank", Port: 80, Hosts: []string{"", "shop.example.com", ""}}); !slices.Equal(got, []string{"shop.example.com"}) {
-		t.Fatalf("Hosts(blank) = %v, want [shop.example.com]", got)
+	if got := app.RouteHost(app.Routes[1]); got != "shop-alpha.c1.example.com" {
+		t.Fatalf("RouteHost(default) = %q, want shop-alpha.c1.example.com", got)
 	}
-	c := model.Container{Name: "web", Port: 80, Hosts: []string{"shop.example.com", "www.shop.example.com"}, DefaultHost: true}
-	got := app.Hosts(c)
-	want := []string{"shop.example.com", "www.shop.example.com", "shop-web.c1.example.com"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("Hosts(web) = %v, want %v", got, want)
+	if got, want := app.Hosts(), []string{"shop-alpha.c1.example.com", "b.example.com", "g.example.com", "z.example.com"}; !slices.Equal(got, want) {
+		t.Fatalf("Hosts() = %v, want %v (route-name order)", got, want)
 	}
-	got[0] = "mutated.example.com"
-	if c.Hosts[0] != "shop.example.com" {
-		t.Fatalf("Hosts mutated c.Hosts: %v", c.Hosts)
+	if got := app.DefaultHealthcheckHost("web"); got != "b.example.com" {
+		t.Fatalf("DefaultHealthcheckHost(web) = %q, want b.example.com (skips default_host alpha, picks beta before zeta)", got)
+	}
+	if got := app.DefaultHealthcheckHost("api"); got != "b.example.com" {
+		t.Fatalf("DefaultHealthcheckHost(api) = %q, want b.example.com (beta before gamma)", got)
+	}
+	if got := app.DefaultHealthcheckHost("worker"); got != "" {
+		t.Fatalf("DefaultHealthcheckHost(worker) = %q, want empty", got)
+	}
+	onlyDefault := model.App{
+		Name:   "shop",
+		Domain: "c1.example.com",
+		Routes: []model.Route{{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}
+	if got := onlyDefault.DefaultHealthcheckHost("web"); got != "" {
+		t.Fatalf("DefaultHealthcheckHost with only default_host = %q, want empty", got)
 	}
 	app.Domain = ""
-	if got := app.Hosts(c); !slices.Equal(got, []string{"shop.example.com", "www.shop.example.com"}) {
-		t.Fatalf("Hosts(web, no domain) = %v, want custom hosts only", got)
+	if got := app.RouteHost(app.Routes[1]); got != "" {
+		t.Fatalf("RouteHost(default, no domain) = %q, want empty", got)
+	}
+	if got, want := app.Hosts(), []string{"b.example.com", "g.example.com", "z.example.com"}; !slices.Equal(got, want) {
+		t.Fatalf("Hosts(no domain) = %v, want %v", got, want)
 	}
 }
 
@@ -323,18 +350,22 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		t.Fatalf("valid app refused: %v", err)
 	}
 	for name, edit := range map[string]func(*model.App){
-		"empty hosts slice without port": func(a *model.App) {
+		"no routes without port": func(a *model.App) {
 			a.Containers[0].Port = 0
-			a.Containers[0].Hosts = []string{}
 		},
-		"multiple hosts with port": func(a *model.App) {
-			a.Containers[0].Hosts = []string{"shop.example.com", "www.shop.example.com"}
+		"multi-path custom and default routes": func(a *model.App) {
+			a.Domain = "c1.example.com"
+			a.Containers = append(a.Containers, model.Container{Name: "api", Image: "api:1", Port: 3000, Replicas: 1})
+			a.Routes = []model.Route{
+				{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}, {Path: "/api", Container: "api"}}},
+				{Name: "preview", DefaultHost: true, Paths: []model.RoutePath{{Path: "/api", Container: "api"}}},
+			}
 		},
-		"healthcheck host with path and no custom hosts": func(a *model.App) {
+		"healthcheck host with path and no routes": func(a *model.App) {
 			a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "internal.example.com"}
 		},
-		"healthcheck host with path and custom hosts": func(a *model.App) {
-			a.Containers[0].Hosts = []string{"shop.example.com", "www.shop.example.com"}
+		"healthcheck host with path and custom route": func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
 			a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "www.shop.example.com"}
 		},
 		"command with empty-string argument": func(a *model.App) {
@@ -392,15 +423,21 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"container uid over int32":  {func(a *model.App) { a.Containers[0].User = &model.User{ID: math.MaxInt32 + 1} }, model.FieldUser, "web", ""},
 		"container negative gid":    {func(a *model.App) { a.Containers[0].User = &model.User{ID: 1, Group: new(int64(-1))} }, model.FieldUser, "web", ""},
 		"container gid over int32":  {func(a *model.App) { a.Containers[0].User = &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))} }, model.FieldUser, "web", ""},
-		"negative port":             {func(a *model.App) { a.Containers[0].Port = -1 }, model.FieldPort, "web", ""},
-		"port too high":             {func(a *model.App) { a.Containers[0].Port = 65536 }, model.FieldPort, "web", ""},
-		"bad host":                     {func(a *model.App) { a.Containers[0].Hosts = []string{"a b"} }, model.FieldHosts, "web", ""},
-		"bad second host":              {func(a *model.App) { a.Containers[0].Hosts = []string{"a.example.com", "a b"} }, model.FieldHosts, "web", ""},
-		"empty host entry":             {func(a *model.App) { a.Containers[0].Hosts = []string{""} }, model.FieldHosts, "web", ""},
-		"host without port":            {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].Hosts = []string{"a.example.com"} }, model.FieldHosts, "web", ""},
-		"duplicate host in container":  {func(a *model.App) { a.Containers[0].Hosts = []string{"a.example.com", "a.example.com"} }, model.FieldHosts, "web", ""},
-		"duplicate host across app":    {func(a *model.App) { a.Containers[0].Hosts = []string{"a.example.com", "b.example.com"}; a.Containers = append(a.Containers, model.Container{Name: "api", Port: 80, Hosts: []string{"b.example.com"}}) }, model.FieldHosts, "api", ""},
-		"default host without port": {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].DefaultHost = true }, model.FieldDefaultHost, "web", ""},
+		"negative port":                {func(a *model.App) { a.Containers[0].Port = -1 }, model.FieldPort, "web", ""},
+		"port too high":                {func(a *model.App) { a.Containers[0].Port = 65536 }, model.FieldPort, "web", ""},
+		"bad route name":               {func(a *model.App) { a.Routes = []model.Route{{Name: "Site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutes, "", ""},
+		"duplicate route name":         {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "site", Host: "b.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutes, "", ""},
+		"route neither host nor def":   {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutes, "site", ""},
+		"route both host and def":      {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutes, "site", ""},
+		"route bad host":               {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a b", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRouteHost, "site", ""},
+		"duplicate custom host":        {func(a *model.App) { a.Routes = []model.Route{{Name: "a", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "b", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRouteHost, "b", ""},
+		"route empty paths":            {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com"}} }, model.FieldRoutePaths, "site", ""},
+		"route unclean path":           {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api/", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
+		"route query path":             {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api?x=1", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
+		"route duplicate path":         {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "web"}, {Path: "/api", Container: "web"}}}} }, model.FieldRoutePaths, "site", "/api"},
+		"route unknown container":      {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "missing"}}}} }, model.FieldRoutePaths, "site", "/api"},
+		"route target without port":    {func(a *model.App) { a.Containers[0].Port = 0; a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutePaths, "site", "/"},
+		"route custom vs default host": {func(a *model.App) { a.Domain = "c1.example.com"; a.Routes = []model.Route{{Name: "custom", Host: "shop-site.c1.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRouteDefaultHost, "site", ""},
 		"zero replicas":             {func(a *model.App) { a.Containers[0].Replicas = 0 }, model.FieldReplicas, "web", ""},
 		"negative replicas":         {func(a *model.App) { a.Containers[0].Replicas = -1 }, model.FieldReplicas, "web", ""},
 		"bad env name":              {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1"}} }, model.FieldEnv, "web", ""},
@@ -460,8 +497,8 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 			if !errors.As(err, &ve) {
 				t.Fatalf("Check() = %v (%T), want *model.ValidationError", err, err)
 			}
-			if ve.Field != tc.field || ve.Container != tc.cont || ve.Item != tc.item {
-				t.Errorf("got %+v, want field=%v container=%q item=%q", ve, tc.field, tc.cont, tc.item)
+			if ve.Field != tc.field || ve.Target != tc.cont || ve.Item != tc.item {
+				t.Errorf("got %+v, want field=%v target=%q item=%q", ve, tc.field, tc.cont, tc.item)
 			}
 			if (name == "zero replicas" || name == "negative replicas") && ve.Message != "must be at least 1" {
 				t.Errorf("replicas error message = %q, want %q", ve.Message, "must be at least 1")
@@ -490,32 +527,36 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		"secrets":             {model.ValidationError{Field: model.FieldSecrets, Message: "bad"}, "secrets: bad"},
 		"containers":          {model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
 		"missing containers":  {model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "the app has no containers"},
-		"image":               {model.ValidationError{Field: model.FieldImage, Container: "web", Message: "bad"}, "container web: image: bad"},
-		"entrypoint":          {model.ValidationError{Field: model.FieldEntrypoint, Container: "web", Message: "bad"}, "container web: entrypoint: bad"},
-		"command":             {model.ValidationError{Field: model.FieldCommand, Container: "web", Message: "bad"}, "container web: command: bad"},
-		"user":                {model.ValidationError{Field: model.FieldUser, Container: "web", Message: "bad"}, "container web: user: bad"},
-		"port":                {model.ValidationError{Field: model.FieldPort, Container: "web", Message: "bad"}, "container web: port: bad"},
-		"hosts":               {model.ValidationError{Field: model.FieldHosts, Container: "web", Message: "bad"}, "container web: hosts: bad"},
-		"default host":        {model.ValidationError{Field: model.FieldDefaultHost, Container: "web", Message: "bad"}, "container web: default host: bad"},
-		"replicas":            {model.ValidationError{Field: model.FieldReplicas, Container: "web", Message: "bad"}, "container web: replicas: bad"},
-		"env":                 {model.ValidationError{Field: model.FieldEnv, Container: "web", Item: "A", Message: "bad"}, "container web: env: A: bad"},
-		"volumes":             {model.ValidationError{Field: model.FieldVolumes, Container: "web", Item: "data", Message: "bad"}, "container web: volumes: data: bad"},
-		"strategy":            {model.ValidationError{Field: model.FieldStrategy, Container: "web", Message: "bad"}, "container web: strategy: bad"},
-		"pre-start":           {model.ValidationError{Field: model.FieldPreStart, Container: "web", Message: "bad"}, "container web: pre-start: bad"},
-		"pre-start entrypoint": {model.ValidationError{Field: model.FieldPreStartEntrypoint, Container: "web", Message: "bad"}, "container web: pre-start: entrypoint: bad"},
-		"pre-start command":   {model.ValidationError{Field: model.FieldPreStartCommand, Container: "web", Message: "bad"}, "container web: pre-start: command: bad"},
-		"pre-start user":      {model.ValidationError{Field: model.FieldPreStartUser, Container: "web", Message: "bad"}, "container web: pre-start: user: bad"},
-		"cron":                {model.ValidationError{Field: model.FieldCron, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron: nightly: bad"},
-		"cron schedule":       {model.ValidationError{Field: model.FieldCronSchedule, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron schedule: nightly: bad"},
-		"cron entrypoint":     {model.ValidationError{Field: model.FieldCronEntrypoint, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron entrypoint: nightly: bad"},
-		"cron command":        {model.ValidationError{Field: model.FieldCronCommand, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron command: nightly: bad"},
-		"cron user":           {model.ValidationError{Field: model.FieldCronUser, Container: "web", Item: "nightly", Message: "bad"}, "container web: cron user: nightly: bad"},
-		"healthcheck":         {model.ValidationError{Field: model.FieldHealthcheck, Container: "web", Message: "bad"}, "container web: healthcheck: bad"},
-		"healthcheck path":    {model.ValidationError{Field: model.FieldHealthcheckPath, Container: "web", Message: "bad"}, "container web: healthcheck path: bad"},
-		"healthcheck command": {model.ValidationError{Field: model.FieldHealthcheckCommand, Container: "web", Message: "bad"}, "container web: healthcheck command: bad"},
-		"healthcheck host":    {model.ValidationError{Field: model.FieldHealthcheckHost, Container: "web", Message: "bad"}, "container web: healthcheck host: bad"},
-		"stop delay":          {model.ValidationError{Field: model.FieldStopDelay, Container: "web", Message: "bad"}, "container web: stop delay: bad"},
-		"control chars":       {model.ValidationError{Field: model.FieldEnv, Container: "w\x1b", Item: "a\nb", Message: "bad"}, `container "w\x1b": env: "a\nb": bad`},
+		"image":               {model.ValidationError{Field: model.FieldImage, Target: "web", Message: "bad"}, "container web: image: bad"},
+		"entrypoint":          {model.ValidationError{Field: model.FieldEntrypoint, Target: "web", Message: "bad"}, "container web: entrypoint: bad"},
+		"command":             {model.ValidationError{Field: model.FieldCommand, Target: "web", Message: "bad"}, "container web: command: bad"},
+		"user":                {model.ValidationError{Field: model.FieldUser, Target: "web", Message: "bad"}, "container web: user: bad"},
+		"port":                {model.ValidationError{Field: model.FieldPort, Target: "web", Message: "bad"}, "container web: port: bad"},
+		"routes":              {model.ValidationError{Field: model.FieldRoutes, Message: "bad"}, "routes: bad"},
+		"route target":        {model.ValidationError{Field: model.FieldRoutes, Target: "site", Message: "bad"}, "route site: bad"},
+		"route host":          {model.ValidationError{Field: model.FieldRouteHost, Target: "site", Message: "bad"}, "route site: host: bad"},
+		"route default host":  {model.ValidationError{Field: model.FieldRouteDefaultHost, Target: "site", Message: "bad"}, "route site: default host: bad"},
+		"route paths":         {model.ValidationError{Field: model.FieldRoutePaths, Target: "site", Message: "bad"}, "route site: paths: bad"},
+		"route path item":     {model.ValidationError{Field: model.FieldRoutePaths, Target: "site", Item: "/api", Message: "bad"}, "route site: paths: /api: bad"},
+		"replicas":            {model.ValidationError{Field: model.FieldReplicas, Target: "web", Message: "bad"}, "container web: replicas: bad"},
+		"env":                 {model.ValidationError{Field: model.FieldEnv, Target: "web", Item: "A", Message: "bad"}, "container web: env: A: bad"},
+		"volumes":             {model.ValidationError{Field: model.FieldVolumes, Target: "web", Item: "data", Message: "bad"}, "container web: volumes: data: bad"},
+		"strategy":            {model.ValidationError{Field: model.FieldStrategy, Target: "web", Message: "bad"}, "container web: strategy: bad"},
+		"pre-start":           {model.ValidationError{Field: model.FieldPreStart, Target: "web", Message: "bad"}, "container web: pre-start: bad"},
+		"pre-start entrypoint": {model.ValidationError{Field: model.FieldPreStartEntrypoint, Target: "web", Message: "bad"}, "container web: pre-start: entrypoint: bad"},
+		"pre-start command":   {model.ValidationError{Field: model.FieldPreStartCommand, Target: "web", Message: "bad"}, "container web: pre-start: command: bad"},
+		"pre-start user":      {model.ValidationError{Field: model.FieldPreStartUser, Target: "web", Message: "bad"}, "container web: pre-start: user: bad"},
+		"cron":                {model.ValidationError{Field: model.FieldCron, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron: nightly: bad"},
+		"cron schedule":       {model.ValidationError{Field: model.FieldCronSchedule, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron schedule: nightly: bad"},
+		"cron entrypoint":     {model.ValidationError{Field: model.FieldCronEntrypoint, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron entrypoint: nightly: bad"},
+		"cron command":        {model.ValidationError{Field: model.FieldCronCommand, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron command: nightly: bad"},
+		"cron user":           {model.ValidationError{Field: model.FieldCronUser, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron user: nightly: bad"},
+		"healthcheck":         {model.ValidationError{Field: model.FieldHealthcheck, Target: "web", Message: "bad"}, "container web: healthcheck: bad"},
+		"healthcheck path":    {model.ValidationError{Field: model.FieldHealthcheckPath, Target: "web", Message: "bad"}, "container web: healthcheck path: bad"},
+		"healthcheck command": {model.ValidationError{Field: model.FieldHealthcheckCommand, Target: "web", Message: "bad"}, "container web: healthcheck command: bad"},
+		"healthcheck host":    {model.ValidationError{Field: model.FieldHealthcheckHost, Target: "web", Message: "bad"}, "container web: healthcheck host: bad"},
+		"stop delay":          {model.ValidationError{Field: model.FieldStopDelay, Target: "web", Message: "bad"}, "container web: stop delay: bad"},
+		"control chars":       {model.ValidationError{Field: model.FieldEnv, Target: "w\x1b", Item: "a\nb", Message: "bad"}, `container "w\x1b": env: "a\nb": bad`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := tc.ve.Error(); got != tc.want {
@@ -526,26 +567,15 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 }
 
 func FuzzAppCheck(f *testing.F) {
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "www.shop.example.com", "api.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyDefault), "/up", "health.example.com", "", false)
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "", "", "c1.example.com", true, 3, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyRecreate), "", "", "", false)
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "shop.example.com", "", "c1.example.com", true, 2, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyRolling), "/up", "", "", false)
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop.example.com", "", "shop.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyDefault), "", "health.example.com", "ok", true)
-	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "shop-web.c1.example.com", "", "", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyDefault), "", "", "", true)
-	f.Add("Acme", "main", "1shop", "Web", "nginx\r", 0, "a b", "c d", "", "C1.example.com", true, -1, "1BAD", "0\n3 * * *", "/", int64(-1), int64(math.MaxInt32+1), true, -1, "up", "a b", "ok", false)
-	f.Fuzz(func(t *testing.T, project, env, name, cname, image string, port int, host1, host2, siblingHost, domain string, defHost bool, replicas int, envKey, schedule, volPath string, uid, gid int64, hasVol bool, strategy int, hcPath, hcHost, hcCmd string, includeEmptyHost bool) {
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "site", "shop.example.com", "/", "api.example.com", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyDefault), "/up", "health.example.com", "")
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "site", "shop.example.com", "/api", "", "c1.example.com", false, 3, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyRecreate), "", "", "")
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "site", "shop.example.com", "/api/", "shop.example.com", "c1.example.com", true, 2, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyRolling), "/up", "", "")
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "site", "shop-site.c1.example.com", "/", "", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyDefault), "", "health.example.com", "ok")
+	f.Add("Acme", "main", "1shop", "Web", "nginx\r", 0, "Site", "a b", "bad", "", "C1.example.com", true, -1, "1BAD", "0\n3 * * *", "/", int64(-1), int64(math.MaxInt32+1), true, -1, "up", "a b", "ok")
+	f.Fuzz(func(t *testing.T, project, env, name, cname, image string, port int, rname, host1, rpath, siblingHost, domain string, defHost bool, replicas int, envKey, schedule, volPath string, uid, gid int64, hasVol bool, strategy int, hcPath, hcHost, hcCmd string) {
 		var volumes []model.Volume
 		if hasVol {
 			volumes = []model.Volume{{Name: cname, Path: volPath}}
-		}
-		var hosts []string
-		if host1 != "" {
-			hosts = append(hosts, host1)
-		}
-		if host2 != "" {
-			hosts = append(hosts, host2)
-		}
-		if includeEmptyHost {
-			hosts = append(hosts, "")
 		}
 		var hc *model.Healthcheck
 		if hcPath != "" || hcHost != "" || hcCmd != "" {
@@ -558,8 +588,6 @@ func FuzzAppCheck(f *testing.F) {
 			Name:        cname,
 			Image:       image,
 			Port:        port,
-			Hosts:       hosts,
-			DefaultHost: defHost,
 			Replicas:    replicas,
 			Env:         map[string]model.Value{envKey: {Secret: envKey}},
 			Volumes:     volumes,
@@ -568,17 +596,24 @@ func FuzzAppCheck(f *testing.F) {
 			Cron:        []model.Cron{{Name: cname, Schedule: schedule, Command: model.Command{Command: []string{"run"}, User: &model.User{ID: uid}}}},
 			Healthcheck: hc,
 		}}
+		var routes []model.Route
+		if host1 != "" || defHost {
+			routes = append(routes, model.Route{
+				Name:        rname,
+				Host:        host1,
+				DefaultHost: defHost,
+				Paths:       []model.RoutePath{{Path: rpath, Container: cname}},
+			})
+		}
 		if siblingHost != "" {
-			siblingName := "api"
-			if cname == siblingName {
-				siblingName = "other"
+			siblingName := "other"
+			if rname == siblingName {
+				siblingName = "extra"
 			}
-			containers = append(containers, model.Container{
-				Name:     siblingName,
-				Image:    image,
-				Port:     port,
-				Hosts:    []string{siblingHost},
-				Replicas: 1,
+			routes = append(routes, model.Route{
+				Name:  siblingName,
+				Host:  siblingHost,
+				Paths: []model.RoutePath{{Path: "/", Container: cname}},
 			})
 		}
 		app := model.App{
@@ -588,6 +623,7 @@ func FuzzAppCheck(f *testing.F) {
 			Domain:      domain,
 			Secrets:     map[string]string{envKey: "v"},
 			Containers:  containers,
+			Routes:      routes,
 		}
 		err := app.Check()
 		if err != nil {
@@ -614,22 +650,31 @@ func FuzzAppCheck(f *testing.F) {
 		if port < 0 || port > 65535 || replicas < 1 || (hasVol && replicas > 1) {
 			t.Fatalf("App.Check accepted invalid port=%d replicas=%d hasVol=%t", port, replicas, hasVol)
 		}
-		if len(hosts) > 0 && port == 0 {
-			t.Fatalf("App.Check accepted hosts %v without port", hosts)
-		}
 		seenHosts := map[string]bool{}
-		for _, c := range containers {
-			for _, h := range c.Hosts {
-				if model.CheckHost(h) != nil {
-					t.Fatalf("App.Check accepted invalid host %q", h)
-				}
-				if seenHosts[h] {
-					t.Fatalf("App.Check accepted duplicate host %q", h)
-				}
-				seenHosts[h] = true
+		for _, r := range routes {
+			if (r.Host != "") == r.DefaultHost {
+				t.Fatalf("App.Check accepted route %+v without host XOR default_host", r)
 			}
-			if dh := app.DefaultHost(c); dh != "" && seenHosts[dh] {
-				t.Fatalf("App.Check accepted default host %q colliding with custom hosts", dh)
+			if port == 0 {
+				t.Fatalf("App.Check accepted route %+v targeting portless container", r)
+			}
+			if r.Host != "" {
+				if model.CheckHost(r.Host) != nil || seenHosts[r.Host] {
+					t.Fatalf("App.Check accepted invalid/duplicate custom host %q", r.Host)
+				}
+				seenHosts[r.Host] = true
+			}
+			for _, p := range r.Paths {
+				if model.CheckRoutePath(p.Path) != nil {
+					t.Fatalf("App.Check accepted invalid route path %q", p.Path)
+				}
+			}
+		}
+		for _, r := range routes {
+			if r.DefaultHost {
+				if dh := app.RouteHost(r); dh != "" && seenHosts[dh] {
+					t.Fatalf("App.Check accepted default host %q colliding with custom hosts", dh)
+				}
 			}
 		}
 		if hc != nil && hc.Host != "" && (hc.Path == "" || hc.Command != nil || model.CheckHost(hc.Host) != nil) {

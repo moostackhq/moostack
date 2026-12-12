@@ -571,8 +571,6 @@ containers:
     image: nginx:1
     replicas: 2
     port: 8080
-    hosts: [shop.example.com]
-    default_host: true
   db:
     image: postgres:16
     volumes:
@@ -598,6 +596,13 @@ containers:
     volumes:
       files: /files
     rolling: false
+proxy:
+  site:
+    host: shop.example.com
+    to: web
+  web:
+    default_host: true
+    to: web
 `)
 
 		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, nil, "--ssh-key", keyPath, "deploy")
@@ -618,6 +623,7 @@ containers:
 			"shop-web.c1.example.com",
 			"db:",
 			"  Volumes:\n    - data: cache:/data, db:/var/lib/postgresql/data\n    - files: store:/files\n",
+			"  Routes:\n    - site: shop.example.com -> web\n    - web: shop-web.c1.example.com (default) -> web\n",
 			"recreate",
 			"worker:",
 			"cron: cleanup (0 * * * *)",
@@ -1607,4 +1613,64 @@ func (o *cancelOnSecondNodes) Nodes(ctx context.Context) ([]model.NodeState, err
 		return nil, context.Canceled
 	}
 	return o.Orchestrator.Nodes(ctx)
+}
+
+func TestFormatDeployPlanRoutes(t *testing.T) {
+	spec := &deployfile.File{
+		App: model.App{
+			Project: "acme", Environment: "main", Name: "shop",
+			Containers: []model.Container{
+				{Name: "api", Image: "nginx", Port: 3000, Replicas: 1},
+				{Name: "web", Image: "nginx", Port: 8080, Replicas: 1},
+			},
+			Routes: []model.Route{
+				{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "api"}, {Path: "/", Container: "web"}}},
+				{Name: "api", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/v1", Container: "api"}}},
+				{Name: "preview", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+				{Name: "split", DefaultHost: true, Paths: []model.RoutePath{{Path: "/api", Container: "api"}, {Path: "/", Container: "web"}}},
+				{Name: "www", Host: "www.shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			},
+		},
+	}
+	withDomain := formatDeployPlan("prod", spec, "c1.example.com", false)
+	wantWithDomain := "Plan for cluster prod:\n" +
+		"  Action: create app acme/main/shop\n" +
+		"  Containers:\n" +
+		"    - api: image nginx, 1 replica, port 3000\n" +
+		"    - web: image nginx, 1 replica, port 8080\n" +
+		"  Routes:\n" +
+		"    - api: api.example.com (/v1 -> api)\n" +
+		"    - preview: shop-preview.c1.example.com (default) -> web\n" +
+		"    - site: shop.example.com (/ -> web, /api -> api)\n" +
+		"    - split: shop-split.c1.example.com (default) (/ -> web, /api -> api)\n" +
+		"    - www: www.shop.example.com -> web\n"
+	if withDomain != wantWithDomain {
+		t.Errorf("formatDeployPlan with domain =\n%s\nwant\n%s", withDomain, wantWithDomain)
+	}
+
+	withoutDomain := formatDeployPlan("prod", spec, "", true)
+	wantWithoutDomain := "Plan for cluster prod:\n" +
+		"  Action: update app acme/main/shop\n" +
+		"  Containers:\n" +
+		"    - api: image nginx, 1 replica, port 3000\n" +
+		"    - web: image nginx, 1 replica, port 8080\n" +
+		"  Routes:\n" +
+		"    - api: api.example.com (/v1 -> api)\n" +
+		"    - preview: default host (pending cluster domain) -> web\n" +
+		"    - site: shop.example.com (/ -> web, /api -> api)\n" +
+		"    - split: default host (pending cluster domain) (/ -> web, /api -> api)\n" +
+		"    - www: www.shop.example.com -> web\n"
+	if withoutDomain != wantWithoutDomain {
+		t.Errorf("formatDeployPlan without domain =\n%s\nwant\n%s", withoutDomain, wantWithoutDomain)
+	}
+
+	noRoutes := &deployfile.File{
+		App: model.App{
+			Project: "acme", Environment: "main", Name: "worker",
+			Containers: []model.Container{{Name: "worker", Image: "alpine", Replicas: 1}},
+		},
+	}
+	if got := formatDeployPlan("prod", noRoutes, "c1.example.com", false); strings.Contains(got, "Routes:") {
+		t.Errorf("formatDeployPlan without routes unexpectedly printed Routes:\n%s", got)
+	}
 }

@@ -92,9 +92,14 @@ func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
 	project, environment, app := strings.Repeat("p", 20), strings.Repeat("e", 20), strings.Repeat("a", 22)
 	for why, tc := range map[string]struct{ file, environment, want string }{
 		"a container longer than 46 characters": {
-			"project: acme\nenvironment: main\nname: shop\ncontainers: {" + web + ": {image: busybox, port: 80, default_host: true}}\n",
+			"project: acme\nenvironment: main\nname: shop\ncontainers: {" + web + ": {image: busybox, port: 80}}\n",
 			"",
 			"containers: " + web + ": " + web + " is longer than 46 characters; shorten the container's name",
+		},
+		"a route longer than 46 characters": {
+			"project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: busybox, port: 80}}\nproxy: {" + web + ": {default_host: true, to: web}}\n",
+			"",
+			"proxy: " + web + ": " + web + " is longer than 46 characters; shorten the route's name",
 		},
 		"a scheduled command that joins with its container to 47 characters": {
 			"project: acme\nenvironment: main\nname: shop\ncontainers: {c: {image: busybox, cron: {" + cron + ": {schedule: '* * * * *', command: [a]}}}}\n",
@@ -222,15 +227,16 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 	env := fakeEnvFor(c, home, &bytes.Buffer{})
 	env.Orchestrator = func(orchestrator.Host) orchestrator.Orchestrator { return checking{c.orch, checked} }
 	for file, want := range map[string]model.App{
-		"name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 3000, hosts: [api.example.com], replicas: 2}\n  cache: {image: \"valkey/valkey:8\", command: [valkey, --save], env: {LEVEL: info, PASSWORD: {secret: B}}}\n" +
+		"name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 3000, replicas: 2}\n  cache: {image: \"valkey/valkey:8\", command: [valkey, --save], env: {LEVEL: info, PASSWORD: {secret: B}}}\n" +
 			"  db:\n    image: mariadb\n    port: 3306\n    stop_delay: 0\n    volumes: {data: /var/lib/mysql}\n    healthcheck: {command: [healthcheck.sh]}\n" +
 			"  bot:\n    image: bot\n    replicas: 2\n    rolling: false\n" +
 			"  web:\n    image: drupal\n    port: 80\n    volumes: {files: /files}\n    rolling: true\n    healthcheck: {path: /up}\n" +
 			"    pre_start: {command: [install], user: \"33:34\"}\n    cron: {tidy: {schedule: \"0 3 * * *\", command: [drush, cron], user: 33}, mail: {schedule: \"* * * * *\", command: [mail]}}\n" +
+			"proxy:\n  api: {host: api.example.com, to: api}\n" +
 			"secrets: [B, A]\n": {
 			Project: "acme", Environment: "main", Name: "shop",
 			Containers: []model.Container{
-				{Name: "api", Image: "moostack.local/acme/main/shop/api", Port: 3000, Hosts: []string{"api.example.com"}, Replicas: 2, StopDelay: 5},
+				{Name: "api", Image: "moostack.local/acme/main/shop/api", Port: 3000, Replicas: 2, StopDelay: 5},
 				{Name: "bot", Image: "bot", Replicas: 2, Strategy: model.StrategyRecreate},
 				{Name: "cache", Image: "valkey/valkey:8", Command: []string{"valkey", "--save"}, Replicas: 1, Env: map[string]model.Value{"LEVEL": {Value: "info"}, "PASSWORD": {Secret: "B"}}},
 				{Name: "db", Image: "mariadb", Port: 3306, Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/var/lib/mysql"}}, Healthcheck: &model.Healthcheck{Command: []string{"healthcheck.sh"}}},
@@ -244,6 +250,9 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 						{Name: "tidy", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"drush", "cron"}, User: &model.User{ID: 33}}},
 					},
 				},
+			},
+			Routes: []model.Route{
+				{Name: "api", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/", Container: "api"}}},
 			},
 			Secrets: map[string]string{"A": "", "B": ""},
 		},
@@ -290,14 +299,16 @@ func TestDeployPrintsItsStepsInOrderAndRunsTheAppBuilt(t *testing.T) {
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
 	os.WriteFile(filepath.Join(app, "api", "Dockerfile"), []byte("FROM scratch\n"), 0o644)
 	writeApp(t, app, `name: shop
+proxy:
+  api: {host: api.example.com, to: api}
+  web: {host: &host shop.example.com, to: web}
 containers:
-  api: {build: {dockerfile: api}, port: 3000, hosts: [api.example.com]}
+  api: {build: {dockerfile: api}, port: 3000}
   cache: {image: "valkey/valkey:8", port: 6379}
   jobs: {build: {dockerfile: .}, command: [bin/jobs], replicas: 3}
   web:
     build: {dockerfile: .}
     port: 8080
-    hosts: [&host shop.example.com]
     env: {GREETING: {secret: GREETING}, HELLO: {secret: GREETING}, HOST: *host, WORKERS: 4}
 secrets: [GREETING]
 `)
@@ -335,12 +346,16 @@ secrets: [GREETING]
 	want := model.App{
 		Project: "acme", Environment: "main", Name: "shop",
 		Containers: []model.Container{
-			{Name: "api", Image: ref("api"), Port: 3000, Hosts: []string{"api.example.com"}, Replicas: 1, StopDelay: 5},
+			{Name: "api", Image: ref("api"), Port: 3000, Replicas: 1, StopDelay: 5},
 			{Name: "cache", Image: "valkey/valkey:8", Port: 6379, Replicas: 1, StopDelay: 5},
 			{Name: "jobs", Image: ref("jobs"), Command: []string{"bin/jobs"}, Replicas: 3},
-			{Name: "web", Image: ref("jobs"), Port: 8080, Hosts: []string{"shop.example.com"}, Replicas: 1, StopDelay: 5, Env: map[string]model.Value{
+			{Name: "web", Image: ref("jobs"), Port: 8080, Replicas: 1, StopDelay: 5, Env: map[string]model.Value{
 				"GREETING": {Secret: "GREETING"}, "HELLO": {Secret: "GREETING"}, "HOST": {Value: "shop.example.com"}, "WORKERS": {Value: "4"},
 			}},
+		},
+		Routes: []model.Route{
+			{Name: "api", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/", Container: "api"}}},
+			{Name: "web", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 		},
 		Secrets: map[string]string{"GREETING": "hello"},
 	}
@@ -360,7 +375,7 @@ func TestDeployMarksTheImagesAsRunningBeforeItWaitsForACertificate(t *testing.T)
 	docker, _ := fakeDocker(t)
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80, hosts: [web.example.com]}}\n")
+	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\nproxy: {web: {host: web.example.com, to: web}}\n")
 	t.Chdir(app)
 	marked := "never asked"
 	c.orch.onCertificate = func() { marked = liveOf(t, c, "acme/main/web/web") }
@@ -373,7 +388,7 @@ func TestDeployMarksTheImagesAsRunningBeforeItWaitsForACertificate(t *testing.T)
 func TestADeployInterruptedWhileItWaitsForACertificateFailsWithoutAWarning(t *testing.T) {
 	c, home := deployingProd(t)
 	app := t.TempDir()
-	writeApp(t, app, "name: web\ncontainers:\n  api: {image: nginx, port: 80, hosts: [api.example.com]}\n  web: {image: nginx, port: 80, hosts: [web.example.com]}\n")
+	writeApp(t, app, "name: web\ncontainers:\n  api: {image: nginx, port: 80}\n  web: {image: nginx, port: 80}\nproxy:\n  api: {host: api.example.com, to: api}\n  web: {host: web.example.com, to: web}\n")
 	t.Chdir(app)
 	ctx, interrupt := context.WithCancelCause(t.Context())
 	c.orch.onCertificate = func() { interrupt(errors.New("interrupted")) }
@@ -419,7 +434,7 @@ func TestADeployWhoseLockIsLostEndsWithThatAsItsCause(t *testing.T) {
 func TestADeployThatFailsPrintsNoResultAndWaitsForNoCertificate(t *testing.T) {
 	c, home := deployingProd(t)
 	app := t.TempDir()
-	writeApp(t, app, "name: web\ncontainers: {web: {image: nginx, port: 80, hosts: [web.example.com]}}\n")
+	writeApp(t, app, "name: web\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {web: {host: web.example.com, to: web}}\n")
 	t.Chdir(app)
 	c.orch.Fail("Deploy", errors.New("web isn't ready: deployment web: 0 of 1 replicas are updated and available"))
 	var stdout, stderr bytes.Buffer
@@ -429,7 +444,7 @@ func TestADeployThatFailsPrintsNoResultAndWaitsForNoCertificate(t *testing.T) {
 	if want := "web isn't ready: deployment web: 0 of 1 replicas are updated and available"; err == nil || err.Error() != want {
 		t.Errorf("deploy: %v, want %q", err, want)
 	}
-	wantStderr := "Deploying web to prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - web: image nginx, 1 replica, port 80, hosts: web.example.com\nChecking prod...\n"
+	wantStderr := "Deploying web to prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - web: image nginx, 1 replica, port 80\n  Routes:\n    - web: web.example.com -> web\nChecking prod...\n"
 	if stdout.Len() != 0 || stderr.String() != wantStderr {
 		t.Errorf("a failed deploy printed %q on stdout and %q on stderr", stdout.String(), stderr.String())
 	}
@@ -518,11 +533,13 @@ containers:
   worker: {image: nginx, command: [bin/worker, --slow]}
 `,
 		"deploy.prod.yaml": `containers:
-  web:    {hosts: [shop.example.com], replicas: 3, env: {PLACE: prod}}
+  web:    {replicas: 3, env: {PLACE: prod}}
   worker: {replicas: 2, command: [bin/worker]}
+proxy:
+  web: {host: shop.example.com, to: web}
 `,
-		"deploy.staging.yaml": `containers:
-  web: {hosts: [staging.shop.example.com]}
+		"deploy.staging.yaml": `proxy:
+  web: {host: staging.shop.example.com, to: web}
 `,
 	} {
 		if err := os.WriteFile(filepath.Join(app, name), []byte(content), 0o644); err != nil {
@@ -540,14 +557,22 @@ func TestADeployIsOfTheDeployFileWithTheFileOfTheEnvironmentNamedMergedOntoIt(t 
 		{Name: "web", Image: "nginx", Port: 80, Replicas: 1, StopDelay: 5, Env: map[string]model.Value{"PLACE": {Value: "anywhere"}, "TIER": {Value: "web"}}},
 		{Name: "worker", Image: "nginx", Command: []string{"bin/worker", "--slow"}, Replicas: 1},
 	}}
-	prod := model.App{Project: "shop", Environment: "main", Name: "web", Containers: []model.Container{
-		{Name: "web", Image: "nginx", Port: 80, Hosts: []string{"shop.example.com"}, Replicas: 3, StopDelay: 5, Env: map[string]model.Value{"PLACE": {Value: "prod"}, "TIER": {Value: "web"}}},
-		{Name: "worker", Image: "nginx", Command: []string{"bin/worker"}, Replicas: 2},
-	}}
-	staging := model.App{Project: "shop", Environment: "main", Name: "web", Containers: []model.Container{
-		{Name: "web", Image: "nginx", Port: 80, Hosts: []string{"staging.shop.example.com"}, Replicas: 1, StopDelay: 5, Env: map[string]model.Value{"PLACE": {Value: "anywhere"}, "TIER": {Value: "web"}}},
-		{Name: "worker", Image: "nginx", Command: []string{"bin/worker", "--slow"}, Replicas: 1},
-	}}
+	prod := model.App{
+		Project: "shop", Environment: "main", Name: "web",
+		Containers: []model.Container{
+			{Name: "web", Image: "nginx", Port: 80, Replicas: 3, StopDelay: 5, Env: map[string]model.Value{"PLACE": {Value: "prod"}, "TIER": {Value: "web"}}},
+			{Name: "worker", Image: "nginx", Command: []string{"bin/worker"}, Replicas: 2},
+		},
+		Routes: []model.Route{{Name: "web", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}
+	staging := model.App{
+		Project: "shop", Environment: "main", Name: "web",
+		Containers: []model.Container{
+			{Name: "web", Image: "nginx", Port: 80, Replicas: 1, StopDelay: 5, Env: map[string]model.Value{"PLACE": {Value: "anywhere"}, "TIER": {Value: "web"}}},
+			{Name: "worker", Image: "nginx", Command: []string{"bin/worker", "--slow"}, Replicas: 1},
+		},
+		Routes: []model.Route{{Name: "web", Host: "staging.shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}
 	var transcript strings.Builder
 	run := func(args ...string) error {
 		t.Helper()
@@ -594,8 +619,8 @@ func TestADeployIsOfTheDeployFileWithTheFileOfTheEnvironmentNamedMergedOntoIt(t 
 	os.WriteFile("deploy.dev.yaml", []byte("project: shop\nenvironment: main\n"), 0o644)
 	refuses([]string{"dev"}, filepath.Join(app, "deploy.dev.yaml")+": project: deploy.yaml gives it")
 	deploys(nil, plain)
-	os.WriteFile("deploy.dev.yaml", []byte("containers: {web: {hosts: }, worker: {hosts: [w.example.com]}}\n"), 0o644)
-	refuses([]string{"dev"}, filepath.Join(app, "deploy.yaml")+" with deploy.dev.yaml: containers: worker: hosts: give the port the container serves HTTP on too")
+	os.WriteFile("deploy.dev.yaml", []byte("proxy: {web: , worker: {host: w.example.com, to: worker}}\n"), 0o644)
+	refuses([]string{"dev"}, filepath.Join(app, "deploy.yaml")+" with deploy.dev.yaml: proxy: worker: to: container worker has no port")
 	os.WriteFile("deploy.dev.yaml", []byte("cluster: ''\n"), 0o644)
 	refuses([]string{"dev"}, filepath.Join(app, "deploy.dev.yaml")+": cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>")
 	os.WriteFile("deploy.dev.yaml", []byte("cluster: nowhere\n"), 0o644)
@@ -667,9 +692,13 @@ func TestTheHelpOfDeployAndLogsSaysWhatTheirArgumentIs(t *testing.T) {
 
 const asksForDefaultHosts = `name: shop
 containers:
-  api: {image: nginx, port: 3000, default_host: true}
+  api: {image: nginx, port: 3000}
   cache: {image: valkey, port: 6379}
-  web: {image: nginx, port: 80, hosts: [shop.example.com], default_host: true}
+  web: {image: nginx, port: 80}
+proxy:
+  api: {default_host: true, to: api}
+  site: {host: shop.example.com, to: web}
+  web: {default_host: true, to: web}
 `
 
 func appIn(t *testing.T, deployFile string) {
@@ -736,9 +765,13 @@ func TestDeployOnAClusterWithoutADomainGoesThroughAndReportsNoDefaultHost(t *tes
 		t.Errorf("standard output is %q, want %q", stdout, want)
 	}
 	if want := "Deploying shop to prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: create app acme/main/shop\n  Containers:\n" +
-		"    - api: image nginx, 1 replica, port 3000, hosts: default host (pending cluster domain)\n" +
+		"    - api: image nginx, 1 replica, port 3000\n" +
 		"    - cache: image valkey, 1 replica, port 6379\n" +
-		"    - web: image nginx, 1 replica, port 80, hosts: shop.example.com, default host (pending cluster domain)\n" +
+		"    - web: image nginx, 1 replica, port 80\n" +
+		"  Routes:\n" +
+		"    - api: default host (pending cluster domain) -> api\n" +
+		"    - site: shop.example.com -> web\n" +
+		"    - web: default host (pending cluster domain) -> web\n" +
 		"Checking prod...\nApplying shop...\nWaiting for shop to be ready...\n" +
 		"  api: 0 of 1 running: starting\n  cache: 0 of 1 running: starting\n  web: 0 of 1 running: starting\n" +
 		"  api: 1 of 1 running\n  cache: 1 of 1 running\n  web: 1 of 1 running\nWaiting for certificates...\n  shop.example.com: requested\n  shop.example.com: issued\n"; stderr != want {
@@ -749,9 +782,9 @@ func TestDeployOnAClusterWithoutADomainGoesThroughAndReportsNoDefaultHost(t *tes
 	}
 	deployed := c.orch.deployed["shop"]
 	var asking []string
-	for _, container := range deployed.Containers {
-		if container.DefaultHost {
-			asking = append(asking, container.Name)
+	for _, route := range deployed.Routes {
+		if route.DefaultHost {
+			asking = append(asking, route.Name)
 		}
 	}
 	if deployed.Domain != "" || !slices.Equal(asking, []string{"api", "web"}) {
@@ -774,8 +807,8 @@ func TestDeployOnAClusterWithoutADomainGoesThroughAndReportsNoDefaultHost(t *tes
 func TestDeployRefusesADefaultHostItCantGiveBeforeAnythingIsBuilt(t *testing.T) {
 	long := strings.Repeat("a", 60)
 	longDomain := strings.Repeat(strings.Repeat("d", 60)+".", 3) + strings.Repeat("d", 50) + ".example.com"
-	one := func(app, container string) string {
-		return "name: " + app + "\ncontainers: {" + container + ": {build: {dockerfile: .}, port: 80, default_host: true}}\n"
+	one := func(app, route string) string {
+		return "name: " + app + "\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\nproxy: {" + route + ": {default_host: true, to: web}}\n"
 	}
 	for name, tc := range map[string]struct {
 		domain, there, refused, want string
@@ -783,40 +816,40 @@ func TestDeployRefusesADefaultHostItCantGiveBeforeAnythingIsBuilt(t *testing.T) 
 	}{
 		"a label longer than 63 characters": {
 			refused: one(long, "web"),
-			want:    "containers: web: default_host: " + long + "-web is longer than 63 characters; shorten the app's name or the container's",
+			want:    "proxy: web: default_host: " + long + "-web is longer than 63 characters; shorten the app's name or the route's",
 		},
 		"a host longer than 253 characters under the cluster's domain": {
 			domain: longDomain, refused: one(long[:20], "web"), opened: true,
-			want: "containers: web: default_host: " + long[:20] + "-web under the cluster domain is longer than 253 characters; shorten the app's name or the container's",
+			want: "proxy: web: default_host: " + long[:20] + "-web under the cluster domain is longer than 253 characters; shorten the app's name or the route's",
 		},
-		"the label of another app's container, on a cluster without a domain": {
+		"the label of another app's route, on a cluster without a domain": {
 			there: one("shop-a", "b"), refused: one("shop", "a-b"), opened: true,
-			want: "containers: a-b: default_host: shop-a-b is the default host of acme/main/shop-a's b already; rename the app or the container",
+			want: "proxy: a-b: default_host: shop-a-b is the default host of acme/main/shop-a's b already; rename the app or the route",
 		},
-		"the label of another app's container, on a cluster with a domain": {
+		"the label of another app's route, on a cluster with a domain": {
 			domain: "c1.example.com", there: one("shop-a", "b"), refused: one("shop", "a-b"), opened: true,
-			want: "containers: a-b: default_host: shop-a-b is the default host of acme/main/shop-a's b already; rename the app or the container",
+			want: "proxy: a-b: default_host: shop-a-b is the default host of acme/main/shop-a's b already; rename the app or the route",
 		},
-		"a host that is the default host of another app's container": {
+		"a host that is the default host of another app's route": {
 			domain: "c1.example.com", there: one("shop", "web"), opened: true,
-			refused: "name: other\ncontainers: {web: {build: {dockerfile: .}, port: 80, hosts: [shop-web.c1.example.com]}}\n",
-			want:    "containers: web: hosts: shop-web.c1.example.com is the default host of acme/main/shop's web already; give another host",
+			refused: "name: other\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\nproxy: {web: {host: shop-web.c1.example.com, to: web}}\n",
+			want:    "proxy: web: host: shop-web.c1.example.com is the default host of acme/main/shop's web already; give another host",
 		},
 		"a custom host already served by another app": {
-			there:   "name: other\ncontainers: {web: {image: nginx, port: 80, hosts: [one.example.com, two.example.com]}}\n",
-			refused: "name: shop\ncontainers: {web: {build: {dockerfile: .}, port: 80, hosts: [free.example.com, two.example.com]}}\n",
+			there:   "name: other\ncontainers: {web: {image: nginx, port: 80}}\nproxy:\n  one: {host: one.example.com, to: web}\n  two: {host: two.example.com, to: web}\n",
+			refused: "name: shop\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\nproxy:\n  free: {host: free.example.com, to: web}\n  web: {host: two.example.com, to: web}\n",
 			opened:  true,
-			want:    "containers: web: hosts: two.example.com is a host of acme/main/other already; give another host",
+			want:    "proxy: web: host: two.example.com is a host of acme/main/other already; give another host",
 		},
-		"the host of another app's container": {
+		"the host of another app's route": {
 			domain: "c1.example.com", refused: one("shop", "web"), opened: true,
-			there: "name: other\ncontainers: {web: {build: {dockerfile: .}, port: 80, hosts: [shop-web.c1.example.com]}}\n",
-			want:  "containers: web: default_host: shop-web.c1.example.com is a host of acme/main/other already; rename the app or the container",
+			there: "name: other\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\nproxy: {web: {host: shop-web.c1.example.com, to: web}}\n",
+			want:  "proxy: web: default_host: shop-web.c1.example.com is a host of acme/main/other already; rename the app or the route",
 		},
-		"a default host that is another container's host in the same app": {
+		"a default host that is another route's host in the same app": {
 			domain: "c1.example.com", opened: true,
-			refused: "name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 80, hosts: [shop-web.c1.example.com]}\n  web: {build: {dockerfile: .}, port: 80, default_host: true}\n",
-			want:    "containers: web: default_host: shop-web.c1.example.com is api's host already",
+			refused: "name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 80}\n  web: {build: {dockerfile: .}, port: 80}\nproxy:\n  api: {host: shop-web.c1.example.com, to: api}\n  web: {default_host: true, to: web}\n",
+			want:    "proxy: web: default_host: shop-web.c1.example.com is api's host already",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -904,7 +937,7 @@ func TestDeployChecksTheAppOnTheClusterOnceUnderTheOperationLock(t *testing.T) {
 func TestADeployInterruptedWhileItChecksTheAppOnTheClusterBuildsAndDeploysNothing(t *testing.T) {
 	c, home := deployingProd(t)
 	docker, dir := fakeDocker(t)
-	appIn(t, "name: shop\ncontainers: {web: {build: {dockerfile: .}, port: 80, default_host: true}}\n")
+	appIn(t, "name: shop\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\nproxy: {web: {default_host: true, to: web}}\n")
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, &stdout)
 	env.Stderr, env.Docker = &stderr, docker
@@ -1075,7 +1108,7 @@ func appNameOf(deployFile string) string {
 	return name
 }
 
-const twoHosts = "name: web\ncontainers:\n  api: {image: nginx, port: 80, hosts: [api.example.com]}\n  web: {image: nginx, port: 80, hosts: [web.example.com]}\n"
+const twoHosts = "name: web\ncontainers:\n  api: {image: nginx, port: 80}\n  web: {image: nginx, port: 80}\nproxy:\n  api: {host: api.example.com, to: api}\n  web: {host: web.example.com, to: web}\n"
 
 func TestADeployWhoseClusterFileCantBeReadAsItGetsTheLockFailsWithNothingCheckedOrBuilt(t *testing.T) {
 	c, home := deployingProd(t)
@@ -1232,8 +1265,8 @@ func TestDeployRefusesAnAppThatWouldTakeWhatIsAnothersBeforeAnythingIsBuilt(t *t
 }
 
 func TestDeployFormatsValidationErrorsFromCheckAndDeploy(t *testing.T) {
-	ve := &model.ValidationError{Field: model.FieldDefaultHost, Container: "web", Message: "problem"}
-	want := "containers: web: default_host: problem"
+	ve := &model.ValidationError{Field: model.FieldRouteDefaultHost, Target: "web", Message: "problem"}
+	want := "proxy: web: default_host: problem"
 	for _, method := range []string{"Check", "Deploy"} {
 		t.Run(method, func(t *testing.T) {
 			c, home := deployingProd(t)
@@ -1302,20 +1335,37 @@ func TestDeployMissingSecretHintNamesCluster(t *testing.T) {
 	}
 }
 
-func TestDeployMultipleHostsOnOneContainerPrintsAllURLsAndPlan(t *testing.T) {
+func TestDeployMultipleRoutesAndPathsPrintsAllURLsAndPlan(t *testing.T) {
 	c, home := deployingProd(t)
 	withDomain(t, c, home, "c1.example.com")
 	docker, _ := fakeDocker(t)
 	appIn(t, `name: shop
 containers:
+  api:
+    image: nginx
+    port: 3000
   web:
     image: nginx
     port: 8080
-    hosts: [shop.example.com, www.shop.example.com]
-    default_host: true
     healthcheck:
       path: /healthz
       host: www.shop.example.com
+proxy:
+  api:
+    host: api.shop.example.com
+    paths:
+      /api: api
+  preview:
+    default_host: true
+    to: web
+  site:
+    host: shop.example.com
+    to: web
+    paths:
+      /api: api
+  www:
+    host: www.shop.example.com
+    to: web
 `)
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, &stderr)
@@ -1325,18 +1375,24 @@ containers:
 		t.Fatalf("deploy: %v\n%s", err, stderr.String())
 	}
 	wantStdout := "Deployed shop to prod\n" +
+		"URL: https://api.shop.example.com\n" +
+		"URL: https://shop-preview.c1.example.com\n" +
 		"URL: https://shop.example.com\n" +
-		"URL: https://www.shop.example.com\n" +
-		"URL: https://shop-web.c1.example.com\n"
+		"URL: https://www.shop.example.com\n"
 	if stdout.String() != wantStdout {
 		t.Errorf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
 	}
-	if !strings.Contains(stderr.String(), "hosts: shop.example.com, www.shop.example.com, shop-web.c1.example.com") {
-		t.Errorf("stderr plan missing all hosts:\n%s", stderr.String())
+	wantRoutes := "  Routes:\n" +
+		"    - api: api.shop.example.com (/api -> api)\n" +
+		"    - preview: shop-preview.c1.example.com (default) -> web\n" +
+		"    - site: shop.example.com (/ -> web, /api -> api)\n" +
+		"    - www: www.shop.example.com -> web\n"
+	if !strings.Contains(stderr.String(), wantRoutes) {
+		t.Errorf("stderr plan missing formatted Routes:\n%s\nwant:\n%s", stderr.String(), wantRoutes)
 	}
-	got := c.orch.deployed["shop"].Containers[0]
-	if !slices.Equal(got.Hosts, []string{"shop.example.com", "www.shop.example.com"}) || got.Healthcheck == nil || got.Healthcheck.Host != "www.shop.example.com" {
-		t.Errorf("deployed container = %+v", got)
+	gotApp := c.orch.deployed["shop"]
+	if len(gotApp.Routes) != 4 || gotApp.Containers[1].Healthcheck == nil || gotApp.Containers[1].Healthcheck.Host != "www.shop.example.com" {
+		t.Errorf("deployed app = %+v", gotApp)
 	}
 
 	t.Run("environment override, partial certificate warning, status, remove and reclaim", func(t *testing.T) {
@@ -1349,8 +1405,8 @@ containers:
 				t.Fatal(err)
 			}
 		}
-		write("deploy.yaml", "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx\n    port: 8080\n    hosts: [shop.example.com, www.shop.example.com]\n    healthcheck: {path: /up, host: shop.example.com}\n")
-		write("deploy.staging.yaml", "environment: staging\ncontainers:\n  web:\n    hosts: [staging.example.com, www.staging.example.com]\n    healthcheck: {host: www.staging.example.com}\n")
+		write("deploy.yaml", "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx\n    port: 8080\n    healthcheck: {path: /up, host: shop.example.com}\nproxy:\n  site: {host: shop.example.com, to: web}\n  www: {host: www.shop.example.com, to: web}\n")
+		write("deploy.staging.yaml", "environment: staging\ncontainers:\n  web:\n    healthcheck: {host: www.staging.example.com}\nproxy:\n  site: {host: staging.example.com}\n  www: {host: www.staging.example.com}\n")
 		t.Chdir(dir)
 		var out, errBuf bytes.Buffer
 		e := fakeEnvFor(c2, home2, &errBuf)
@@ -1368,9 +1424,9 @@ containers:
 		if !strings.Contains(errBuf.String(), "Warning: www.staging.example.com") || strings.Contains(errBuf.String(), "Warning: staging.example.com") {
 			t.Errorf("stderr warnings = %s", errBuf.String())
 		}
-		st := c2.orch.deployed["shop"].Containers[0]
-		if !slices.Equal(st.Hosts, []string{"staging.example.com", "www.staging.example.com"}) || st.Healthcheck == nil || st.Healthcheck.Host != "www.staging.example.com" {
-			t.Errorf("deployed staging container = %+v", st)
+		st := c2.orch.deployed["shop"]
+		if !slices.Equal(st.Hosts(), []string{"staging.example.com", "www.staging.example.com"}) || st.Containers[0].Healthcheck == nil || st.Containers[0].Healthcheck.Host != "www.staging.example.com" {
+			t.Errorf("deployed staging app = %+v", st)
 		}
 
 		e.Orchestrator = c2.orchestrator
@@ -1389,7 +1445,7 @@ containers:
 			t.Fatalf("deploy --remove staging: %v\n%s", err, errBuf.String())
 		}
 
-		appIn(t, "name: other\ncontainers: {web: {image: nginx, port: 80, hosts: [www.staging.example.com]}}\n")
+		appIn(t, "name: other\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {web: {host: www.staging.example.com, to: web}}\n")
 		out.Reset()
 		errBuf.Reset()
 		if err := New(e).Run(t.Context(), []string{"mooctl", "deploy", "-y"}); err != nil {

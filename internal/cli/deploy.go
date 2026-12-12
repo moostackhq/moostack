@@ -215,10 +215,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			fmt.Fprintf(env.Stdout, "URL: https://%s\n", host)
 		}
 	}
-	var hosts []string
-	for _, c := range run.Containers {
-		hosts = append(hosts, run.Hosts(c)...)
-	}
+	hosts := run.Hosts()
 	if len(hosts) == 0 {
 		deployed(nil)
 		return nil

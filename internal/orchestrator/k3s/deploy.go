@@ -1,6 +1,7 @@
 package k3s
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -208,8 +209,8 @@ func anothers(app model.App, live *unstructured.Unstructured) error {
 }
 
 func (a *api) checkHosts(ctx context.Context, app model.App) error {
-	asks := slices.ContainsFunc(app.Containers, func(c model.Container) bool { return c.DefaultHost })
-	custom := slices.ContainsFunc(app.Containers, func(c model.Container) bool { return len(c.Hosts) > 0 })
+	asks := slices.ContainsFunc(app.Routes, func(r model.Route) bool { return r.DefaultHost })
+	custom := slices.ContainsFunc(app.Routes, func(r model.Route) bool { return !r.DefaultHost && r.Host != "" })
 	if !asks && !custom {
 		return nil
 	}
@@ -250,25 +251,25 @@ func (a *api) checkHosts(ctx context.Context, app model.App) error {
 		}
 		return ""
 	}
-	for _, c := range app.Containers {
-		label, defHost := model.DefaultHostLabel(app.Name, c.Name), app.DefaultHost(c)
+	for _, r := range app.Routes {
+		label, defHost := model.DefaultHostLabel(app.Name, r.Name), app.RouteHost(r)
 		for _, other := range asking {
-			theirs := model.DefaultHostLabel(other.app.Name, other.container)
-			if c.DefaultHost && theirs == label {
-				return orchestrator.LabelTaken(c.Name, label, other.app.String(), other.container)
+			theirs := model.DefaultHostLabel(other.app.Name, other.route)
+			if r.DefaultHost && theirs == label {
+				return orchestrator.LabelTaken(r.Name, label, other.app.String(), other.route)
 			}
-			if app.Domain != "" && slices.Contains(c.Hosts, theirs+"."+app.Domain) {
-				return orchestrator.HostTaken(c.Name, theirs+"."+app.Domain, other.app.String(), other.container)
-			}
-		}
-		for _, h := range c.Hosts {
-			if owner := servedByOther(h); owner != "" {
-				return orchestrator.HostServed(c.Name, h, owner)
+			if !r.DefaultHost && app.Domain != "" && r.Host == theirs+"."+app.Domain {
+				return orchestrator.HostTaken(r.Name, r.Host, other.app.String(), other.route)
 			}
 		}
-		if defHost != "" {
+		if !r.DefaultHost && r.Host != "" {
+			if owner := servedByOther(r.Host); owner != "" {
+				return orchestrator.HostServed(r.Name, r.Host, owner)
+			}
+		}
+		if r.DefaultHost && defHost != "" {
 			if owner := servedByOther(defHost); owner != "" {
-				return orchestrator.DefaultHostTaken(c.Name, defHost, owner)
+				return orchestrator.DefaultHostTaken(r.Name, defHost, owner)
 			}
 		}
 	}
@@ -283,30 +284,109 @@ func servedAs(apps map[string]appSpace, i networkingv1.Ingress) string {
 }
 
 type asker struct {
-	app       model.AppRef
-	container string
-	port      int
+	app   model.AppRef
+	route string
+	paths []routeBackend
+}
+
+func defaultHostsJSON(app model.App) string {
+	ports := make(map[string]int, len(app.Containers))
+	for _, c := range app.Containers {
+		ports[c.Name] = c.Port
+	}
+	var records []defaultHostRecord
+	for _, r := range app.Routes {
+		if !r.DefaultHost {
+			continue
+		}
+		records = append(records, defaultHostRecord{
+			Route: r.Name,
+			Paths: routeBackends(r, ports),
+		})
+	}
+	if len(records) == 0 {
+		return ""
+	}
+	slices.SortFunc(records, func(x, y defaultHostRecord) int { return cmp.Compare(x.Route, y.Route) })
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(records); err != nil {
+		panic(err)
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+func parseDefaultHosts(app model.AppRef, raw string) ([]asker, error) {
+	if raw == "" {
+		return nil, fmt.Errorf("reading the default hosts of %s: missing default-hosts data", app)
+	}
+	var records []defaultHostRecord
+	if err := json.Unmarshal([]byte(raw), &records); err != nil {
+		return nil, fmt.Errorf("reading the default hosts of %s: %w", app, err)
+	}
+	if len(records) == 0 {
+		return nil, fmt.Errorf("reading the default hosts of %s: empty default-hosts list", app)
+	}
+	seenRoutes := make(map[string]struct{}, len(records))
+	out := make([]asker, 0, len(records))
+	for _, rec := range records {
+		if err := model.CheckName(rec.Route); err != nil {
+			return nil, fmt.Errorf("reading the default hosts of %s: invalid route %q: %w", app, rec.Route, err)
+		}
+		if len(rec.Route) > maxRoute {
+			return nil, fmt.Errorf("reading the default hosts of %s: route %q is longer than %d characters", app, rec.Route, maxRoute)
+		}
+		if _, dup := seenRoutes[rec.Route]; dup {
+			return nil, fmt.Errorf("reading the default hosts of %s: duplicate route %q", app, rec.Route)
+		}
+		seenRoutes[rec.Route] = struct{}{}
+		if len(rec.Paths) == 0 {
+			return nil, fmt.Errorf("reading the default hosts of %s: route %q has no paths", app, rec.Route)
+		}
+		seenPaths := make(map[string]struct{}, len(rec.Paths))
+		paths := make([]routeBackend, 0, len(rec.Paths))
+		for _, p := range rec.Paths {
+			if err := model.CheckRoutePath(p.Path); err != nil {
+				return nil, fmt.Errorf("reading the default hosts of %s: route %q: %w", app, rec.Route, err)
+			}
+			if _, dup := seenPaths[p.Path]; dup {
+				return nil, fmt.Errorf("reading the default hosts of %s: route %q: duplicate path %q", app, rec.Route, p.Path)
+			}
+			seenPaths[p.Path] = struct{}{}
+			if err := model.CheckName(p.Container); err != nil {
+				return nil, fmt.Errorf("reading the default hosts of %s: route %q path %q: invalid container %q: %w", app, rec.Route, p.Path, p.Container, err)
+			}
+			if p.Port < 1 || p.Port > 65535 {
+				return nil, fmt.Errorf("reading the default hosts of %s: route %q path %q: invalid port %d", app, rec.Route, p.Path, p.Port)
+			}
+			paths = append(paths, p)
+		}
+		slices.SortFunc(paths, func(x, y routeBackend) int { return cmp.Compare(x.Path, y.Path) })
+		out = append(out, asker{app: app, route: rec.Route, paths: paths})
+	}
+	return out, nil
 }
 
 func (a *api) asking(ctx context.Context, apps map[string]appSpace) ([]asker, error) {
-	services, err := a.client.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: defaultHostLabel + "=true"})
+	records, err := a.client.CoreV1().ConfigMaps(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: defaultHostsLabel + "=true"})
 	if err != nil {
-		return nil, fmt.Errorf("listing the containers that ask for a default host: %w", err)
+		return nil, fmt.Errorf("listing the routes that ask for a default host: %w", err)
 	}
 	var asking []asker
-	for _, s := range services.Items {
-		space, ok := apps[s.Namespace]
-		o := asker{app: space.ref, container: s.Labels[containerLabel]}
-		if !ok || space.terminating || o.container == "" || s.Name != o.container || s.Labels[appLabel] != space.ref.Name || s.DeletionTimestamp != nil {
+	for _, cm := range records.Items {
+		space, ok := apps[cm.Namespace]
+		if !ok || space.terminating || cm.Name != recordOf(space.ref.Name) || cm.Labels[appLabel] != space.ref.Name || cm.DeletionTimestamp != nil {
 			continue
 		}
-		if len(s.Spec.Ports) > 0 {
-			o.port = int(s.Spec.Ports[0].Port)
+		parsed, err := parseDefaultHosts(space.ref, cm.Data["default-hosts"])
+		if err != nil {
+			return nil, err
 		}
-		asking = append(asking, o)
+		asking = append(asking, parsed...)
 	}
 	slices.SortFunc(asking, func(x, y asker) int {
-		return cmp.Or(x.app.Compare(y.app), cmp.Compare(x.container, y.container))
+		return cmp.Or(x.app.Compare(y.app), cmp.Compare(x.route, y.route))
 	})
 	return asking, nil
 }
@@ -336,7 +416,6 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 	if err != nil {
 		return err
 	}
-	asking = slices.DeleteFunc(asking, func(o asker) bool { return o.port == 0 })
 	var ingresses *networkingv1.IngressList
 	if len(asking) > 0 {
 		if ingresses, err = a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err != nil {
@@ -360,7 +439,7 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 		}
 	}
 	taken := func(o asker) (other string, is bool) {
-		if i := byKey[ingressKey{namespaceOf(o.app), defaultHostName(o.container)}]; i != nil && !ownedBy(o.app, i) {
+		if i := byKey[ingressKey{namespaceOf(o.app), defaultHostName(o.route)}]; i != nil && !ownedBy(o.app, i) {
 			return appOf(i), true
 		}
 		return "", false
@@ -370,21 +449,26 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 	}
 	hosts := make([]string, len(asking))
 	if domain != "" && len(asking) > 0 {
+		planned := make(map[string]asker, len(asking))
 		for n, o := range asking {
 			if other, is := taken(o); is {
-				return defaultHostTaken(o.app, o.container, other)
+				return defaultHostTaken(o.app, o.route, other)
 			}
-			host, err := orchestrator.DefaultHostUnder(o.app.Name, o.container, domain)
+			host, err := orchestrator.DefaultHostUnder(o.app.Name, o.route, domain)
 			if err != nil {
 				return err
 			}
-			ns, name := namespaceOf(o.app), defaultHostName(o.container)
+			if prev, dup := planned[host]; dup {
+				return orchestrator.DefaultHostServed(o.app.Name, o.route, host, prev.app.String())
+			}
+			ns, name := namespaceOf(o.app), defaultHostName(o.route)
 			for _, i := range byHost[host] {
 				if i.Namespace == ns && (i.Name == name || i.Labels[solverLabel] == "true") {
 					continue
 				}
-				return orchestrator.DefaultHostServed(o.app.Name, o.container, host, servedAs(apps, *i))
+				return orchestrator.DefaultHostServed(o.app.Name, o.route, host, servedAs(apps, *i))
 			}
+			planned[host] = o
 			hosts[n] = host
 		}
 	}
@@ -396,7 +480,7 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 		ns := namespaceOf(app)
 		known := make([]*networkingv1.Ingress, end-start)
 		for n, o := range asking[start:end] {
-			known[n] = byKey[ingressKey{ns, defaultHostName(o.container)}]
+			known[n] = byKey[ingressKey{ns, defaultHostName(o.route)}]
 		}
 		err := a.serveDefaultHosts(ctx, app, asking[start:end], hosts[start:end], known)
 		if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") {
@@ -409,12 +493,12 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 	return nil
 }
 
-func defaultHostTaken(app model.AppRef, container, other string) error {
+func defaultHostTaken(app model.AppRef, route, other string) error {
 	whose := "isn't " + app.Name + "'s"
 	if other != "" {
 		whose = "is " + other + "'s"
 	}
-	return fmt.Errorf("ingress/%s %s; name it otherwise, or give %s's %s no default host", defaultHostName(container), whose, app.Name, container)
+	return fmt.Errorf("ingress/%s %s; name it otherwise, or give %s's %s no default host", defaultHostName(route), whose, app.Name, route)
 }
 
 func isGone(err error, kind string) bool {
@@ -426,7 +510,7 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 	ns := namespaceOf(app)
 	ingresses := make([]*unstructured.Unstructured, len(asking))
 	for n, o := range asking {
-		ingresses[n] = &unstructured.Unstructured{Object: defaultHostIngress(ns, app.Name, o.container, o.port, hosts[n])}
+		ingresses[n] = &unstructured.Unstructured{Object: defaultHostIngress(ns, app.Name, o.route, o.paths, hosts[n])}
 	}
 	entries := make([]string, len(ingresses))
 	for n, i := range ingresses {
@@ -469,7 +553,7 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 				if ownedBy(app, live) {
 					return nil
 				}
-				return defaultHostTaken(app, asking[n].container, appOf(live))
+				return defaultHostTaken(app, asking[n].route, appOf(live))
 			})
 		}); err != nil {
 			return err
@@ -557,7 +641,10 @@ func each(ctx context.Context, n, limit int, f func(context.Context, int) error)
 
 func (a *api) updateRecord(ctx context.Context, m *corev1.ConfigMap, entries []string) (*corev1.ConfigMap, error) {
 	m = m.DeepCopy()
-	m.Data = map[string]string{"objects": strings.Join(entries, "\n")}
+	if m.Data == nil {
+		m.Data = map[string]string{}
+	}
+	m.Data["objects"] = strings.Join(entries, "\n")
 	written, err := a.client.CoreV1().ConfigMaps(m.Namespace).Update(ctx, m, metav1.UpdateOptions{FieldManager: fieldManager})
 	if isGone(err, "configmaps") {
 		return nil, nil
@@ -675,7 +762,7 @@ func (a *api) apply(ctx context.Context, app model.App, space *unstructured.Unst
 	if err := a.put(ctx, space, func(live *unstructured.Unstructured) error { return anothers(app, live) }); err != nil {
 		return err
 	}
-	if err := a.writeRecord(ctx, app.Ref(), union(before, planned)); err != nil {
+	if err := a.writeRecord(ctx, app, union(before, planned)); err != nil {
 		return err
 	}
 	for _, o := range own {
@@ -702,7 +789,7 @@ func (a *api) apply(ctx context.Context, app model.App, space *unstructured.Unst
 			return fmt.Errorf("deleting %s's %s, which it no longer has: %w", app.Name, entry, err)
 		}
 	}
-	return a.writeRecord(ctx, app.Ref(), planned)
+	return a.writeRecord(ctx, app, planned)
 }
 
 func (a *api) live(ctx context.Context, o *unstructured.Unstructured) (*unstructured.Unstructured, error) {
@@ -972,14 +1059,20 @@ func (a *api) entries(ctx context.Context, app model.AppRef, m *corev1.ConfigMap
 	return entries, nil
 }
 
-func (a *api) writeRecord(ctx context.Context, app model.AppRef, entries []string) error {
+func (a *api) writeRecord(ctx context.Context, app model.App, entries []string) error {
+	labels := map[string]any{appLabel: app.Name}
+	data := map[string]any{"objects": strings.Join(entries, "\n")}
+	if dh := defaultHostsJSON(app); dh != "" {
+		labels[defaultHostsLabel] = "true"
+		data["default-hosts"] = dh
+	}
 	m := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
-		"metadata":   map[string]any{"name": recordOf(app.Name), "namespace": namespaceOf(app), "labels": map[string]any{appLabel: app.Name}},
-		"data":       map[string]any{"objects": strings.Join(entries, "\n")},
+		"metadata":   map[string]any{"name": recordOf(app.Name), "namespace": namespaceOf(app.Ref()), "labels": labels},
+		"data":       data,
 	}}
-	if err := a.putOwn(ctx, app, m); err != nil {
+	if err := a.putOwn(ctx, app.Ref(), m); err != nil {
 		return fmt.Errorf("recording %s's objects: %w", app.Name, err)
 	}
 	return nil

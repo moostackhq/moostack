@@ -1,6 +1,7 @@
 package orchestrator_test
 
 import (
+	"errors"
 	"reflect"
 	"slices"
 	"strings"
@@ -39,22 +40,22 @@ func TestANoCertificateErrorNamesEachHostWithWhyOrderedByHost(t *testing.T) {
 }
 
 func TestDefaultHostUnderIsTheLabelUnderTheDomainOrSaysWhyItCantBeServed(t *testing.T) {
-	host, err := orchestrator.DefaultHostUnder("shop", "web", "c1.example.com")
-	if err != nil || host != "shop-web.c1.example.com" {
+	host, err := orchestrator.DefaultHostUnder("shop", "site", "c1.example.com")
+	if err != nil || host != "shop-site.c1.example.com" {
 		t.Errorf("DefaultHostUnder: %q, %v", host, err)
 	}
-	longest := strings.Repeat("a.", 121) + "ab"
-	if host, err := orchestrator.DefaultHostUnder("shop", "web", longest); err != nil || len(host) != 253 {
+	longest := strings.Repeat("a.", 121) + "a"
+	if host, err := orchestrator.DefaultHostUnder("shop", "site", longest); err != nil || len(host) != 253 {
 		t.Errorf("DefaultHostUnder of a host of 253 characters: %d characters, %v", len(host), err)
 	}
-	for why, c := range map[string]struct{ app, container, domain, want string }{
-		"a label with a dot":            {"shop", "web.v2", "c1.example.com", `the default host of shop's web.v2: "shop-web.v2" isn't one label of a host name`},
-		"a host of 254 characters":      {"shop", "webs", longest, "the default host of shop's webs: shop-webs under " + longest + " is longer than 253 characters; shorten the app's name or the container's, or give a shorter domain"},
+	for why, c := range map[string]struct{ app, route, domain, want string }{
+		"a label with a dot":            {"shop", "site.v2", "c1.example.com", `the default host of shop's site.v2: "shop-site.v2" isn't one label of a host name`},
+		"a host of 254 characters":      {"shop", "sites", longest, "the default host of shop's sites: shop-sites under " + longest + " is longer than 253 characters; shorten the app's name or the route's, or give a shorter domain"},
 		"a label of 64 characters":      {"shop", strings.Repeat("w", 59), "c1.example.com", `the default host of shop's ` + strings.Repeat("w", 59) + `: "shop-` + strings.Repeat("w", 59) + `.c1.example.com" isn't a host name`},
-		"a label with a capital":        {"shop", "Web", "c1.example.com", `the default host of shop's Web: "shop-Web.c1.example.com" isn't a host name`},
-		"a domain that is no host name": {"shop", "web", "c1..example.com", `the default host of shop's web: "shop-web.c1..example.com" isn't a host name`},
+		"a label with a capital":        {"shop", "Site", "c1.example.com", `the default host of shop's Site: "shop-Site.c1.example.com" isn't a host name`},
+		"a domain that is no host name": {"shop", "site", "c1..example.com", `the default host of shop's site: "shop-site.c1..example.com" isn't a host name`},
 	} {
-		host, err := orchestrator.DefaultHostUnder(c.app, c.container, c.domain)
+		host, err := orchestrator.DefaultHostUnder(c.app, c.route, c.domain)
 		if err == nil || err.Error() != c.want || host != "" {
 			t.Errorf("DefaultHostUnder with %s: %q, %v\nwant %s", why, host, err, c.want)
 		}
@@ -62,20 +63,47 @@ func TestDefaultHostUnderIsTheLabelUnderTheDomainOrSaysWhyItCantBeServed(t *test
 }
 
 func TestDefaultHostServedNamesTheHostBothAppsAndWhatToDo(t *testing.T) {
-	err := orchestrator.DefaultHostServed("shop", "web", "shop-web.c1.example.com", "blog")
-	if want := "shop-web.c1.example.com, the default host of shop's web, is a host of blog already; give that host up or rename the container"; err.Error() != want {
+	err := orchestrator.DefaultHostServed("shop", "site", "shop-site.c1.example.com", "blog")
+	if want := "shop-site.c1.example.com, the default host of shop's site, is a host of blog already; give that host up or rename the route"; err.Error() != want {
 		t.Errorf("DefaultHostServed: %v\nwant %s", err, want)
 	}
 }
 
-func TestHostConflictErrorsUseHostsKeyAndNameTheOwner(t *testing.T) {
-	if got, want := orchestrator.HostTaken("web", "shop-web.c1.example.com", "acme/prod/shop", "web").Error(),
-		"containers: web: hosts: shop-web.c1.example.com is the default host of acme/prod/shop's web already; give another host"; got != want {
-		t.Errorf("HostTaken = %q, want %q", got, want)
-	}
-	if got, want := orchestrator.HostServed("web", "www.example.com", "acme/prod/blog").Error(),
-		"containers: web: hosts: www.example.com is a host of acme/prod/blog already; give another host"; got != want {
-		t.Errorf("HostServed = %q, want %q", got, want)
+func TestHostConflictErrorsReturnStructuredValidationErrorsForRoutes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err     error
+		field   model.Field
+		target  string
+		wantMsg string
+	}{
+		"LabelTaken": {
+			orchestrator.LabelTaken("site", "shop-site", "acme/prod/other", "web"),
+			model.FieldRouteDefaultHost, "site",
+			"route site: default host: shop-site is the default host of acme/prod/other's web already; rename the app or the route",
+		},
+		"DefaultHostTaken": {
+			orchestrator.DefaultHostTaken("site", "shop-site.c1.example.com", "acme/prod/blog"),
+			model.FieldRouteDefaultHost, "site",
+			"route site: default host: shop-site.c1.example.com is a host of acme/prod/blog already; rename the app or the route",
+		},
+		"HostTaken": {
+			orchestrator.HostTaken("site", "shop-site.c1.example.com", "acme/prod/shop", "site"),
+			model.FieldRouteHost, "site",
+			"route site: host: shop-site.c1.example.com is the default host of acme/prod/shop's site already; give another host",
+		},
+		"HostServed": {
+			orchestrator.HostServed("site", "www.example.com", "acme/prod/blog"),
+			model.FieldRouteHost, "site",
+			"route site: host: www.example.com is a host of acme/prod/blog already; give another host",
+		},
+	} {
+		var ve *model.ValidationError
+		if !errors.As(tc.err, &ve) || ve.Field != tc.field || ve.Target != tc.target {
+			t.Errorf("%s: got %#v (%T), want ValidationError field=%v target=%q", name, tc.err, tc.err, tc.field, tc.target)
+		}
+		if got := tc.err.Error(); got != tc.wantMsg {
+			t.Errorf("%s = %q, want %q", name, got, tc.wantMsg)
+		}
 	}
 }
 
@@ -90,24 +118,24 @@ func TestAppTakenNamesBothApps(t *testing.T) {
 }
 
 func FuzzADeployAndADomainTakeTheSameDefaultHosts(f *testing.F) {
-	f.Add("shop", "web", "c1.example.com")
-	f.Add("shop.c1", "web", "example.com")
-	f.Add("Shop", "web", "c1.example.com")
-	f.Add("shop", "web", "c1..example.com")
-	f.Add(strings.Repeat("a", 63), "web", "c1.example.com")
-	f.Add("shop", "web", strings.Repeat("a.", 126)+"a")
-	f.Fuzz(func(t *testing.T, app, container, domain string) {
+	f.Add("shop", "site", "c1.example.com")
+	f.Add("shop.c1", "site", "example.com")
+	f.Add("Shop", "site", "c1.example.com")
+	f.Add("shop", "site", "c1..example.com")
+	f.Add(strings.Repeat("a", 63), "site", "c1.example.com")
+	f.Add("shop", "site", strings.Repeat("a.", 126)+"a")
+	f.Fuzz(func(t *testing.T, app, route, domain string) {
 		if domain == "" {
 			return
 		}
-		deployed := model.App{Name: app, Domain: domain, Containers: []model.Container{{Name: container, Port: 80, DefaultHost: true}}}
+		deployed := model.App{Name: app, Domain: domain, Routes: []model.Route{{Name: route, DefaultHost: true}}}
 		byDeploy := model.CheckDefaultHosts(deployed)
-		host, byDomain := orchestrator.DefaultHostUnder(app, container, domain)
+		host, byDomain := orchestrator.DefaultHostUnder(app, route, domain)
 		if (byDeploy == nil) != (byDomain == nil) {
-			t.Fatalf("%q's %q under %q: CheckDefaultHosts says %v, DefaultHostUnder %v", app, container, domain, byDeploy, byDomain)
+			t.Fatalf("%q's %q under %q: CheckDefaultHosts says %v, DefaultHostUnder %v", app, route, domain, byDeploy, byDomain)
 		}
-		if byDomain == nil && host != deployed.DefaultHost(deployed.Containers[0]) {
-			t.Fatalf("%q's %q under %q: DefaultHostUnder gives %q, the app's default host is %q", app, container, domain, host, deployed.DefaultHost(deployed.Containers[0]))
+		if byDomain == nil && host != deployed.RouteHost(deployed.Routes[0]) {
+			t.Fatalf("%q's %q under %q: DefaultHostUnder gives %q, the app's default host is %q", app, route, domain, host, deployed.RouteHost(deployed.Routes[0]))
 		}
 	})
 }

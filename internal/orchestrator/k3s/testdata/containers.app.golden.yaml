@@ -176,7 +176,7 @@ metadata:
     cert-manager.io/cluster-issuer: moostack
   labels:
     moostack.dev/app: shop
-    moostack.dev/container: web
+    moostack.dev/route: web
   name: web
   namespace: acme-prod-shop
 spec:

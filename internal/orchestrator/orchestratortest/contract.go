@@ -39,10 +39,16 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	}
 
 	shop := func(name string) model.App {
-		return model.App{Project: project, Environment: environment, Name: name, Containers: []model.Container{
-			{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{name + ".example.test"}, Replicas: 2},
-			{Name: "worker", Image: "example.test/worker:1", Command: []string{"work"}, Replicas: 1},
-		}}
+		return model.App{
+			Project: project, Environment: environment, Name: name,
+			Containers: []model.Container{
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 2},
+				{Name: "worker", Image: "example.test/worker:1", Command: []string{"work"}, Replicas: 1},
+			},
+			Routes: []model.Route{
+				{Name: "site", Host: name + ".example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			},
+		}
 	}
 	removed := func(t *testing.T, o orchestrator.Orchestrator, app string) {
 		t.Cleanup(func() {
@@ -370,12 +376,13 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("a deploy removes the container the app no longer has, and its host", func(t *testing.T) {
+	t.Run("a deploy removes the container the app no longer has, and its route", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name := unique("dropped")
 		app := shop(name)
 		deploy(t, o, app)
 		app.Containers = app.Containers[1:]
+		app.Routes = nil
 		deploy(t, o, app)
 		want := []string{"worker example.test/worker:1"}
 		if got := containers(t, o, name); !slices.Equal(got, want) {
@@ -646,8 +653,15 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	asking := func(name, domain string) model.App {
 		app := shop(name)
 		app.Domain = domain
-		app.Containers[0].DefaultHost = true
 		app.Containers = append(app.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Replicas: 1})
+		app.Routes = append(app.Routes, model.Route{
+			Name:        "web",
+			DefaultHost: true,
+			Paths: []model.RoutePath{
+				{Path: "/", Container: "web"},
+				{Path: "/api", Container: "api"},
+			},
+		})
 		return app
 	}
 	served := func(t *testing.T, o orchestrator.Orchestrator, app string) []string {
@@ -656,10 +670,10 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if !ok {
 			t.Fatalf("Apps lacks %s", app)
 		}
-		return slices.Sorted(slices.Values(got.Hosts))
+		return got.Hosts
 	}
 
-	t.Run("under a cluster domain the container that asks for a default host is served at it and at its own host, with a certificate for each, waited for in one call that tells each host until it is issued, and no other container is", func(t *testing.T) {
+	t.Run("under a cluster domain the route that asks for a default host is served at it alongside custom routes, with a certificate for each, waited for in one call that tells each host until it is issued", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name, domain := unique("asking"), unique("c")+".example.test"
 		app := asking(name, domain)
@@ -727,19 +741,24 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("a default host is refused for a container without a port, and when its label is longer than 63 characters", func(t *testing.T) {
+	t.Run("a route is refused targeting a container without a port, and when its default host label is longer than 63 characters", func(t *testing.T) {
 		o := cluster(t).Orchestrator
-		app := func(name, container string, port int) model.App {
-			return model.App{Project: project, Environment: environment, Name: name, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: port, DefaultHost: true, Replicas: 1}}}
+		app := func(name, route string, port int) model.App {
+			return model.App{
+				Project: project, Environment: environment, Name: name,
+				Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: port, Replicas: 1}},
+				Routes:     []model.Route{{Name: route, DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+			}
 		}
 		longApp := unique(strings.Repeat("a", 15))
-		longContainer := strings.Repeat("b", 63-len(longApp))
+		longRoute := strings.Repeat("b", 63-len(longApp))
 		for why, c := range map[string]struct {
-			app  model.App
-			want string
+			app   model.App
+			field model.Field
+			want  string
 		}{
-			"no port":                  {app(unique("portless"), "web", 0), "default host"},
-			"a label of 64 characters": {app(longApp, longContainer, 8080), longApp + "-" + longContainer},
+			"no port":                  {app(unique("portless"), "web", 0), model.FieldRoutePaths, "has no port"},
+			"a label of 64 characters": {app(longApp, longRoute, 8080), model.FieldRouteDefaultHost, longApp + "-" + longRoute},
 		} {
 			removed(t, o, c.app.Name)
 			for call, err := range map[string]error{
@@ -748,8 +767,8 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 				"Deploy":         o.Deploy(within(t), c.app, func(orchestrator.Progress) {}),
 			} {
 				var ve *model.ValidationError
-				if err == nil || !strings.Contains(err.Error(), c.want) || (why == "no port" && (!errors.As(err, &ve) || ve.Field != model.FieldDefaultHost)) {
-					t.Errorf("%s with %s: %v, want a refusal that names %s", call, why, err, c.want)
+				if err == nil || !strings.Contains(err.Error(), c.want) || !errors.As(err, &ve) || ve.Field != c.field {
+					t.Errorf("%s with %s: %v, want ValidationError field=%v naming %s", call, why, err, c.field, c.want)
 				}
 			}
 			if _, ok := state(t, o, c.app.Name); ok {
@@ -758,38 +777,47 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("a default host that is another app's is refused before anything is built and by a deploy, with or without a cluster domain, and nothing changes", func(t *testing.T) {
+	t.Run("a default host or custom host that is another app's is refused before anything is built and by a deploy, with or without a cluster domain, and nothing changes", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		id, domain := unique("taken"), unique("c")+".example.test"
-		one := func(app, container string, hosts []string, asks bool) model.App {
-			return model.App{Project: project, Environment: environment, Name: app, Domain: domain, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Hosts: hosts, DefaultHost: asks, Replicas: 1}}}
+		one := func(app, route string, host string, asks bool) model.App {
+			var routes []model.Route
+			if host != "" || asks {
+				routes = []model.Route{{Name: route, Host: host, DefaultHost: asks, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+			}
+			return model.App{
+				Project: project, Environment: environment, Name: app, Domain: domain,
+				Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}},
+				Routes:     routes,
+			}
 		}
-		first, second := one(id+"-a", "b", nil, true), one(id, "a-b", nil, true)
-		holder, asker := one(id+"-holder", "web", []string{"extra." + domain, id + "-asker-web." + domain}, false), one(id+"-asker", "web", nil, true)
-		shared := one(id+"-shared", "web", []string{"one." + id + ".example.test", "two." + id + ".example.test"}, false)
+		first, second := one(id+"-a", "b", "", true), one(id, "a-b", "", true)
+		holder, asker := one(id+"-holder", "web", id+"-asker-web."+domain, false), one(id+"-asker", "web", "", true)
+		shared := one(id+"-shared", "web", "two."+id+".example.test", false)
 		shared.Domain = ""
-		taker := one(id+"-taker", "web", []string{"free." + id + ".example.test", "two." + id + ".example.test"}, false)
+		taker := one(id+"-taker", "web", "two."+id+".example.test", false)
 		taker.Domain = ""
 		for why, c := range map[string]struct {
 			there, refused model.App
 			names          string
 		}{
-			"the label of another app's container, under a domain":       {first, second, id + "-a-b"},
-			"the host of another app's container":                        {holder, asker, id + "-asker-web." + domain},
-			"a host that is the default host of another app's container": {asker, holder, id + "-asker-web." + domain},
-			"a custom host already served by another app":                {shared, taker, "two." + id + ".example.test"},
+			"the label of another app's route, under a domain":       {first, second, id + "-a-b"},
+			"the host of another app's route":                        {holder, asker, id + "-asker-web." + domain},
+			"a host that is the default host of another app's route": {asker, holder, id + "-asker-web." + domain},
+			"a custom host already served by another app":            {shared, taker, "two." + id + ".example.test"},
 		} {
 			deploy(t, o, c.there)
 			before, _ := state(t, o, c.there.Name)
-			deploy(t, o, one(c.refused.Name, "plain", nil, false))
+			deploy(t, o, model.App{Project: project, Environment: environment, Name: c.refused.Name, Containers: []model.Container{{Name: "plain", Image: "example.test/web:1", Replicas: 1}}})
 			was, _ := state(t, o, c.refused.Name)
 			var steps []orchestrator.Step
 			for call, err := range map[string]error{
 				"CheckOnCluster": o.CheckOnCluster(within(t), c.refused),
 				"Deploy":         o.Deploy(within(t), c.refused, func(p orchestrator.Progress) { steps = append(steps, p.Step) }),
 			} {
-				if err == nil || !strings.Contains(err.Error(), "containers: "+c.refused.Containers[0].Name+": ") || !strings.Contains(err.Error(), c.there.Name) || !strings.Contains(err.Error(), c.names) {
-					t.Errorf("%s of %s: %v, want a refusal of the container %s that names %s and %s", call, why, err, c.refused.Containers[0].Name, c.there.Name, c.names)
+				var ve *model.ValidationError
+				if err == nil || !errors.As(err, &ve) || ve.Target != c.refused.Routes[0].Name || !strings.Contains(err.Error(), c.there.Name) || !strings.Contains(err.Error(), c.names) {
+					t.Errorf("%s of %s: %v, want ValidationError targeting route %s naming %s and %s", call, why, err, c.refused.Routes[0].Name, c.there.Name, c.names)
 				}
 			}
 			if got, _ := state(t, o, c.refused.Name); !reflect.DeepEqual(got, was) || slices.Contains(steps, orchestrator.Applying) {
@@ -819,21 +847,21 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			}
 		}
 
-		quiet := one(first.Name, first.Containers[0].Name, nil, false)
+		quiet := one(first.Name, first.Routes[0].Name, "", false)
 		quiet.Environment = "other"
 		t.Cleanup(func() { o.Remove(within(t), quiet.Ref(), func(orchestrator.Progress) {}) })
 		if err := o.Deploy(within(t), quiet, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Deploy: %v", err)
 		}
 		if err := o.CheckOnCluster(within(t), second); err != nil {
-			t.Errorf("CheckOnCluster of a label that a container of an app of another environment would have, if it asked: %v", err)
+			t.Errorf("CheckOnCluster of a label that an app of another environment would have, if it asked: %v", err)
 		}
 		deploy(t, o, second)
 		if err := o.CheckOnCluster(within(t), quiet); err != nil {
-			t.Errorf("CheckOnCluster of a container that asks for nothing, whose label a container of an app of another environment has: %v", err)
+			t.Errorf("CheckOnCluster of an app that asks for nothing, whose label a route of an app of another environment has: %v", err)
 		}
 		if err := o.Deploy(within(t), quiet, func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("Deploy of that container: %v", err)
+			t.Errorf("Deploy of that app: %v", err)
 		}
 		for _, app := range []model.AppRef{quiet.Ref(), second.Ref()} {
 			if err := o.Remove(within(t), app, func(orchestrator.Progress) {}); err != nil {
@@ -845,14 +873,14 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		deploy(t, o, first)
 		deploy(t, o, holder)
 		if err := o.CheckOnCluster(within(t), second); err == nil || !strings.Contains(err.Error(), id+"-a-b") {
-			t.Errorf("CheckOnCluster of the label of another app's container, without a domain: %v, want an error that names %s-a-b", err, id)
+			t.Errorf("CheckOnCluster of the label of another app's route, without a domain: %v, want an error that names %s-a-b", err, id)
 		}
 		if err := o.CheckOnCluster(within(t), asker); err != nil {
 			t.Errorf("CheckOnCluster of a default host that would be another app's host under a domain, without one: %v", err)
 		}
 	})
 
-	t.Run("a container with multiple custom hosts is served at all of them, allows redeploying or moving hosts within the same app, and blocks other apps until released", func(t *testing.T) {
+	t.Run("multi-path routes serve multiple containers, allow moving hosts between routes of the same app, and block other apps until released", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		first := unique("multi")
 		second := unique("other")
@@ -860,8 +888,12 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		app1 := model.App{
 			Project: project, Environment: environment, Name: first,
 			Containers: []model.Container{
-				{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{h1, h2}, Replicas: 1},
-				{Name: "api", Image: "example.test/web:1", Port: 8080, Replicas: 1},
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1},
+				{Name: "api", Image: "example.test/web:1", Port: 3000, Replicas: 1},
+			},
+			Routes: []model.Route{
+				{Name: "site", Host: h1, Paths: []model.RoutePath{{Path: "/", Container: "web"}, {Path: "/api", Container: "api"}}},
+				{Name: "alt", Host: h2, Paths: []model.RoutePath{{Path: "/v1", Container: "api"}}},
 			},
 		}
 		deploy(t, o, app1)
@@ -869,17 +901,20 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Fatalf("Apps hosts = %v, want %v", got, want)
 		}
 		if err := o.Certificate(within(t), ref(first), []string{h1, h2}, func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("Certificate for multiple hosts on one container: %v", err)
+			t.Errorf("Certificate for multiple routes: %v", err)
 		}
-		app1.Containers[0].Hosts = []string{h1}
-		app1.Containers[1].Hosts = []string{h2}
+		app1.Routes = []model.Route{
+			{Name: "site", Host: h2, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			{Name: "alt", Host: h1, Paths: []model.RoutePath{{Path: "/api", Container: "api"}}},
+		}
 		if err := o.CheckOnCluster(within(t), app1); err != nil {
-			t.Errorf("CheckOnCluster moving host between containers of same app: %v", err)
+			t.Errorf("CheckOnCluster swapping hosts between routes of same app: %v", err)
 		}
 		deploy(t, o, app1)
 		app2 := model.App{
 			Project: project, Environment: "other", Name: second,
-			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Hosts: []string{"free." + second + ".example.test", h2}, Replicas: 1}},
+			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}},
+			Routes:     []model.Route{{Name: "site", Host: h2, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
 		}
 		if err := o.CheckOnCluster(within(t), app2); err == nil || !strings.Contains(err.Error(), h2) || !strings.Contains(err.Error(), first) {
 			t.Errorf("CheckOnCluster from another environment claiming %s: %v", h2, err)
@@ -887,39 +922,51 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err := o.Deploy(within(t), app2, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), h2) || !strings.Contains(err.Error(), first) {
 			t.Errorf("Deploy from another environment claiming %s: %v", h2, err)
 		}
-		app1.Containers[1].Hosts = nil
+		app1.Routes = app1.Routes[1:]
 		deploy(t, o, app1)
 		if err := o.CheckOnCluster(within(t), app2); err != nil {
 			t.Errorf("CheckOnCluster after host released: %v", err)
 		}
 	})
 
-	t.Run("Check enforces container Hosts and Healthcheck.Host invariants", func(t *testing.T) {
+	t.Run("Check enforces Route and Healthcheck.Host invariants", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		base := func() model.App {
 			return model.App{
 				Project: project, Environment: environment, Name: unique("chk"),
 				Containers: []model.Container{{
 					Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1,
-					Hosts:       []string{"a.example.test", "b.example.test"},
 					Healthcheck: &model.Healthcheck{Path: "/up", Host: "health.example.test"},
 				}},
+				Routes: []model.Route{
+					{Name: "a", Host: "a.example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+					{Name: "b", Host: "b.example.test", Paths: []model.RoutePath{{Path: "/api", Container: "web"}}},
+				},
 			}
 		}
 		if err := o.Check(base()); err != nil {
-			t.Fatalf("Check of valid multi-host app with healthcheck.host: %v", err)
+			t.Fatalf("Check of valid multi-route app with healthcheck.host: %v", err)
 		}
 		for why, edit := range map[string]func(*model.App){
-			"duplicate host in container": func(a *model.App) {
-				a.Containers[0].Hosts = []string{"a.example.test", "a.example.test"}
+			"duplicate custom host across routes": func(a *model.App) {
+				a.Routes[1].Host = "a.example.test"
 			},
-			"duplicate host across containers": func(a *model.App) {
-				a.Containers = append(a.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Hosts: []string{"b.example.test"}, Replicas: 1})
+			"both host and default_host": func(a *model.App) {
+				a.Routes[0].DefaultHost = true
 			},
-			"empty host entry": func(a *model.App) {
-				a.Containers[0].Hosts = []string{"a.example.test", ""}
+			"neither host nor default_host": func(a *model.App) {
+				a.Routes[0].Host = ""
 			},
-			"hosts without port": func(a *model.App) {
+			"empty paths": func(a *model.App) {
+				a.Routes[0].Paths = nil
+			},
+			"unclean path": func(a *model.App) {
+				a.Routes[0].Paths[0].Path = "/api/"
+			},
+			"unknown container target": func(a *model.App) {
+				a.Routes[0].Paths[0].Container = "missing"
+			},
+			"route targeting container without port": func(a *model.App) {
 				a.Containers[0].Port = 0
 				a.Containers[0].Healthcheck = nil
 			},
@@ -1089,12 +1136,12 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("a cluster domain gives each container that asks its default host without a deploy, another moves it, none takes it away, and no other container gets one", func(t *testing.T) {
+	t.Run("a cluster domain gives each route that asks its default host without a deploy, another moves it, none takes it away, and no other route gets one", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		first, second, plain := unique("given"), unique("given"), unique("plain")
 		both := func(domain string) model.App {
 			app := asking(first, domain)
-			app.Containers[2].DefaultHost = true
+			app.Routes = append(app.Routes, model.Route{Name: "api", DefaultHost: true, Paths: []model.RoutePath{{Path: "/v1", Container: "api"}}})
 			return app
 		}
 		deploy(t, o, both(""))
@@ -1141,14 +1188,23 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("a cluster domain under which a default host is a host that is served already is refused, and what is no host name, and on an ended context, each with every default host left under the domain before", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		id, before, domain := unique("served"), unique("b")+".example.test", unique("c")+".example.test"
-		one := func(app, container string, hosts []string, asks bool) model.App {
-			return model.App{Project: project, Environment: environment, Name: app, Domain: before, Containers: []model.Container{{Name: container, Image: "example.test/web:1", Port: 8080, Hosts: hosts, DefaultHost: asks, Replicas: 1}}}
+		one := func(app, route string, host string, asks bool) model.App {
+			var routes []model.Route
+			if host != "" || asks {
+				routes = []model.Route{{Name: route, Host: host, DefaultHost: asks, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+			}
+			return model.App{
+				Project: project, Environment: environment, Name: app, Domain: before,
+				Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}},
+				Routes:     routes,
+			}
 		}
-		bystander := one(id+"-a", "web", nil, true)
-		asker := one(id+"-asker", "web", nil, true)
-		holder := one(id+"-holder", "web", []string{"other." + domain, id + "-asker-web." + domain}, false)
-		self := one(id+"-self", "web", nil, true)
-		self.Containers = append(self.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Hosts: []string{"api." + domain, id + "-self-web." + domain}, Replicas: 1})
+		bystander := one(id+"-a", "web", "", true)
+		asker := one(id+"-asker", "web", "", true)
+		holder := one(id+"-holder", "web", id+"-asker-web."+domain, false)
+		self := one(id+"-self", "web", "", true)
+		self.Containers = append(self.Containers, model.Container{Name: "api", Image: "example.test/api:1", Port: 8080, Replicas: 1})
+		self.Routes = append(self.Routes, model.Route{Name: "api", Host: id + "-self-web." + domain, Paths: []model.RoutePath{{Path: "/", Container: "api"}}})
 		deploy(t, o, bystander)
 		t.Cleanup(func() {
 			if err := o.ServeDefaultHostsUnder(within(t), ""); err != nil {
@@ -1159,13 +1215,8 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Fatalf("ServeDefaultHostsUnder(%q): %v", before, err)
 		}
 		under := func(app model.App) []string {
-			var hosts []string
-			for _, c := range app.Containers {
-				hosts = append(hosts, c.Hosts...)
-				if c.DefaultHost {
-					hosts = append(hosts, app.Name+"-"+c.Name+"."+before)
-				}
-			}
+			app.Domain = before
+			hosts := app.Hosts()
 			slices.Sort(hosts)
 			return hosts
 		}
@@ -1189,8 +1240,8 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			there []model.App
 			names []string
 		}{
-			"a default host that is another app's host":             {[]model.App{asker, holder}, []string{asker.Name, holder.Name, id + "-asker-web." + domain}},
-			"a default host that is the app's own container's host": {[]model.App{self}, []string{self.Name, id + "-self-web." + domain}},
+			"a default host that is another app's host":         {[]model.App{asker, holder}, []string{asker.Name, holder.Name, id + "-asker-web." + domain}},
+			"a default host that is the app's own route's host": {[]model.App{self}, []string{self.Name, id + "-self-web." + domain}},
 		} {
 			for _, app := range c.there {
 				deploy(t, o, app)
@@ -1250,7 +1301,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		for _, r := range []model.AppRef{there, here} {
 			app := shop(name)
 			app.Environment = r.Environment
-			app.Containers[0].Hosts = []string{r.Environment + "." + name + ".example.test"}
+			app.Routes[0].Host = r.Environment + "." + name + ".example.test"
 			app.Containers[0].Image = "example.test/web:" + r.Environment
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -1329,7 +1380,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		in := func(project, environment, appName string) model.App {
 			app := shop(appName)
 			app.Project, app.Environment = project, environment
-			app.Containers[0].Hosts = []string{project + "." + environment + "." + appName + ".example.test"}
+			app.Routes[0].Host = project + "." + environment + "." + appName + ".example.test"
 			return app
 		}
 		deployRef := func(app model.App) {

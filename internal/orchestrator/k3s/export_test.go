@@ -35,7 +35,7 @@ func RecordOf(app string) string { return recordOf(app) }
 
 func SecretOf(app string) string { return secretOf(app) }
 
-func TLSSecret(container, host string) string { return tlsSecret(container, host) }
+func TLSSecret(route, host string) string { return tlsSecret(route, host) }
 
 func NodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) map[string]string {
 	files := map[string]string{}
@@ -74,9 +74,9 @@ func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) str
 
 func ConsoleHostObjects(host string) string { return consoleHostObjects(host) }
 
-func DefaultHostIngress(namespace, app, container string, port int, host string) string {
+func DefaultHostIngress(namespace, app, route, container string, port int, host string) string {
 	var doc strings.Builder
-	writeDoc(&doc, defaultHostIngress(namespace, app, container, port, host))
+	writeDoc(&doc, defaultHostIngress(namespace, app, route, []routeBackend{{Path: "/", Container: container, Port: port}}, host))
 	return doc.String()
 }
 

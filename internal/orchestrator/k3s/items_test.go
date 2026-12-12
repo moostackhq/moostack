@@ -735,7 +735,7 @@ func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeep
 	go func() { done <- b.Certificate(within(t, 40*time.Second), refOf(name), []string{api, own, web}, r.tell) }()
 	r.next(t, api+": not requested yet", own+": not requested yet", web+": not requested yet")
 
-	ownSecret := tlsHostSecret("web", own)
+	ownSecret := tlsHostSecret("site", own)
 	certs := objects.Resource(certificates).Namespace(ns)
 	for _, c := range []struct{ secret, host string }{{ownSecret, own}, {"web.default-host-tls", web}} {
 		if _, err := certs.Create(ctx, hostCertificate(name, c.secret, c.host, false), metav1.CreateOptions{}); err != nil {
@@ -789,7 +789,7 @@ func TestCertificateOfHostsThatAreIssuedAlreadyTellsEachAsIssuedAtOnce(t *testin
 	b := deployer(t)
 	deploy(t, b, asking(name, "c1.example.test"))
 	own, web := name+".example.test", name+"-web.c1.example.test"
-	ownSecret := tlsHostSecret("web", own)
+	ownSecret := tlsHostSecret("site", own)
 	certs := objects.Resource(certificates).Namespace(ns)
 	for secret, host := range map[string]string{ownSecret: own, "web.default-host-tls": web} {
 		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, true), metav1.CreateOptions{}); err != nil {
@@ -946,7 +946,7 @@ func TestCertificateWhoseReadFailsOnceAHostIsIssuedGivesUpOnTheOtherAlone(t *tes
 	ns := nsFor(name)
 	deploy(t, deployer(t), asking(name, "c1.example.test"))
 	own, web := name+".example.test", name+"-web.c1.example.test"
-	ownSecret := tlsHostSecret("web", own)
+	ownSecret := tlsHostSecret("site", own)
 	certs := objects.Resource(certificates).Namespace(ns)
 	for secret, host := range map[string]string{ownSecret: own, "web.default-host-tls": web} {
 		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, host == own), metav1.CreateOptions{}); err != nil {
@@ -976,7 +976,7 @@ func TestCertificateInterruptedWhileItWaitsTellsEachHostNotIssuedAsFailedAndFail
 	b := deployer(t)
 	deploy(t, b, asking(name, "c1.example.test"))
 	own, web := name+".example.test", name+"-web.c1.example.test"
-	ownSecret := tlsHostSecret("web", own)
+	ownSecret := tlsHostSecret("site", own)
 	if _, err := objects.Resource(certificates).Namespace(nsFor(name)).Create(context.Background(), hostCertificate(name, ownSecret, own, true), metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
