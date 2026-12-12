@@ -10,20 +10,27 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"io/fs"
 	"math/big"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"testing/synctest"
 	"time"
 
 	"fmt"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"net/netip"
 	"os/exec"
 	"regexp"
@@ -35,6 +42,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 func factsOf(t *testing.T, addrs []string, routes ...string) facts {
@@ -466,6 +474,334 @@ func TestTraefikConfigKeepsTheVisitorsAddress(t *testing.T) {
 			t.Errorf("port %s has a host port, which stops a new Traefik from starting beside the old", name)
 		}
 	}
+}
+
+func TestTraefikConfigEnforcesStrictPrefixMatching(t *testing.T) {
+	t.Parallel()
+	var config struct {
+		Spec struct {
+			ValuesContent string `yaml:"valuesContent"`
+		}
+	}
+	if err := yaml.Unmarshal([]byte(traefikConfig), &config); err != nil {
+		t.Fatal(err)
+	}
+	var values struct {
+		Providers struct {
+			KubernetesIngress struct {
+				AllowExternalNameServices bool `yaml:"allowExternalNameServices"`
+				StrictPrefixMatching      bool `yaml:"strictPrefixMatching"`
+			} `yaml:"kubernetesIngress"`
+		}
+	}
+	if err := yaml.Unmarshal([]byte(config.Spec.ValuesContent), &values); err != nil {
+		t.Fatal(err)
+	}
+	if !values.Providers.KubernetesIngress.StrictPrefixMatching {
+		t.Error("providers.kubernetesIngress.strictPrefixMatching = false, want true")
+	}
+	if !values.Providers.KubernetesIngress.AllowExternalNameServices {
+		t.Error("providers.kubernetesIngress.allowExternalNameServices = false, want true")
+	}
+}
+
+type traefikConfigHost struct {
+	content      string
+	catErr       error
+	onCat        func()
+	uploadErr    error
+	uploaded     string
+	uploadedPath string
+	mode         fs.FileMode
+	uploads      int
+}
+
+func (h *traefikConfigHost) Run(_ context.Context, cmd string, _ io.Reader) (string, error) {
+	if strings.HasPrefix(cmd, "cat ") {
+		if h.onCat != nil {
+			h.onCat()
+		}
+		if h.catErr != nil {
+			return "", h.catErr
+		}
+		return h.content, nil
+	}
+	return "", nil
+}
+
+func (h *traefikConfigHost) RunStoppable(ctx context.Context, cmd string) (string, error) {
+	return h.Run(ctx, cmd, nil)
+}
+
+func (h *traefikConfigHost) Upload(_ context.Context, path string, r io.Reader, mode fs.FileMode) error {
+	if h.uploadErr != nil {
+		return h.uploadErr
+	}
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	h.uploads++
+	h.uploadedPath = path
+	h.uploaded = string(b)
+	h.mode = mode
+	return nil
+}
+
+func (h *traefikConfigHost) DialTCP(_ context.Context, _ string) (net.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+func TestEnsureTraefikConfigReconcilesOutdatedAndMissingManifests(t *testing.T) {
+	t.Parallel()
+	if err := ensureTraefikConfig(t.Context(), nil); err != nil {
+		t.Fatalf("ensureTraefikConfig(nil) = %v, want nil", err)
+	}
+
+	current := &traefikConfigHost{content: traefikConfig}
+	if err := ensureTraefikConfig(t.Context(), current); err != nil || current.uploads != 0 {
+		t.Fatalf("ensureTraefikConfig(current) = %v uploads=%d, want nil uploads=0", err, current.uploads)
+	}
+
+	wantPath := autoDeployFile("traefik-config")
+	outdated := &traefikConfigHost{content: strings.Replace(traefikConfig, "        strictPrefixMatching: true\n", "", 1)}
+	if err := ensureTraefikConfig(t.Context(), outdated); err != nil || outdated.uploads != 1 || outdated.uploadedPath != wantPath || outdated.uploaded != traefikConfig || outdated.mode != 0o600 {
+		t.Fatalf("ensureTraefikConfig(outdated) = %v uploads=%d path=%q mode=%o", err, outdated.uploads, outdated.uploadedPath, outdated.mode)
+	}
+
+	missing := &traefikConfigHost{catErr: errors.New("No such file or directory")}
+	if err := ensureTraefikConfig(t.Context(), missing); err != nil || missing.uploads != 1 || missing.uploadedPath != wantPath || missing.uploaded != traefikConfig {
+		t.Fatalf("ensureTraefikConfig(missing) = %v uploads=%d path=%q", err, missing.uploads, missing.uploadedPath)
+	}
+
+	failing := &traefikConfigHost{content: "old", uploadErr: errors.New("disk full")}
+	if err := ensureTraefikConfig(t.Context(), failing); err == nil || !strings.Contains(err.Error(), "writing Traefik's configuration: disk full") {
+		t.Fatalf("ensureTraefikConfig(uploadErr) = %v, want wrapped upload error", err)
+	}
+
+	cause := errors.New("cancelled")
+	ended, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	if err := ensureTraefikConfig(ended, &traefikConfigHost{content: "old"}); !errors.Is(err, cause) {
+		t.Fatalf("ensureTraefikConfig(ended) = %v, want %v", err, cause)
+	}
+
+	midCtx, midCancel := context.WithCancelCause(t.Context())
+	midHost := &traefikConfigHost{
+		catErr: errors.New("ssh closed"),
+		onCat:  func() { midCancel(cause) },
+	}
+	if err := ensureTraefikConfig(midCtx, midHost); !errors.Is(err, cause) || midHost.uploads != 0 {
+		t.Fatalf("ensureTraefikConfig(cancelled during read) = %v uploads=%d, want %v uploads=0", err, midHost.uploads, cause)
+	}
+}
+
+func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		cmd, args []string
+		want      bool
+	}{
+		"arg true":       {args: []string{"--providers.kubernetesingress.strictprefixmatching=true"}, want: true},
+		"arg bare":       {args: []string{"--providers.kubernetesingress.strictprefixmatching"}, want: true},
+		"arg mixed case": {args: []string{"--providers.kubernetesIngress.strictPrefixMatching=TRUE"}, want: true},
+		"command true":   {cmd: []string{"traefik", "--providers.kubernetesingress.strictprefixmatching=true"}, want: true},
+		"arg false":      {args: []string{"--providers.kubernetesingress.strictprefixmatching=false"}, want: false},
+		"arg absent":     {args: []string{"--providers.kubernetesingress"}, want: false},
+		"no containers":  {want: false},
+	} {
+		var containers []corev1.Container
+		if tc.cmd != nil || tc.args != nil {
+			containers = []corev1.Container{{Name: "traefik", Command: tc.cmd, Args: tc.args}}
+		}
+		d := appsv1.DaemonSet{Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: containers}}}}
+		if got := hasStrictPrefixMatching(d); got != tc.want {
+			t.Errorf("hasStrictPrefixMatching(%s) = %t, want %t", name, got, tc.want)
+		}
+	}
+
+	ds := func(gen, obsGen, desired, updated, avail int32, args ...string) *appsv1.DaemonSet {
+		return &appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "traefik", Namespace: "kube-system", Generation: int64(gen)},
+			Spec: appsv1.DaemonSetSpec{
+				UpdateStrategy: appsv1.DaemonSetUpdateStrategy{Type: appsv1.RollingUpdateDaemonSetStrategyType},
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "traefik", Args: args}}},
+				},
+			},
+			Status: appsv1.DaemonSetStatus{
+				ObservedGeneration:     int64(obsGen),
+				DesiredNumberScheduled: desired,
+				UpdatedNumberScheduled: updated,
+				NumberAvailable:        avail,
+			},
+		}
+	}
+
+	t.Run("traefikNeedsStrictPrefix partitions", func(t *testing.T) {
+		const flag = "--providers.kubernetesingress.strictprefixmatching=true"
+		for name, tc := range map[string]struct {
+			obj     *appsv1.DaemonSet
+			getErr  error
+			want    bool
+			wantErr string
+		}{
+			"not found":                     {want: true},
+			"api error":                     {getErr: errors.New("apiserver down"), wantErr: "reading Traefik: apiserver down"},
+			"missing flag":                  {obj: ds(1, 1, 1, 1, 1, "--other"), want: true},
+			"unobserved generation":         {obj: ds(2, 1, 1, 1, 1, flag), want: true},
+			"rolling out":                   {obj: ds(2, 2, 2, 1, 2, flag), want: true},
+			"desired zero":                  {obj: ds(2, 2, 0, 0, 0, flag), want: true},
+			"zero available":                {obj: ds(2, 2, 1, 1, 0, flag), want: true},
+			"degraded multi-node with flag": {obj: ds(2, 2, 3, 3, 2, flag), want: false},
+			"ready with flag":               {obj: ds(2, 2, 1, 1, 1, flag), want: false},
+		} {
+			t.Run(name, func(t *testing.T) {
+				var objs []runtime.Object
+				if tc.obj != nil {
+					objs = append(objs, tc.obj)
+				}
+				client := fake.NewClientset(objs...)
+				if tc.getErr != nil {
+					client.PrependReactor("get", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+						return true, nil, tc.getErr
+					})
+				}
+				got, err := (&api{client: client}).traefikNeedsStrictPrefix(t.Context())
+				if tc.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("traefikNeedsStrictPrefix() = (%t, %v), want error %q", got, err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil || got != tc.want {
+					t.Fatalf("traefikNeedsStrictPrefix() = (%t, %v), want (%t, nil)", got, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("rollout transitions report updating until rollout finishes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const flag = "--providers.kubernetesingress.strictprefixmatching=true"
+			steps := []struct {
+				obj *appsv1.DaemonSet
+				err error
+			}{
+				{err: apierrors.NewNotFound(appsv1.Resource("daemonsets"), "traefik")},
+				{obj: ds(1, 1, 1, 1, 1, "--other")},
+				{obj: ds(2, 2, 1, 0, 1, flag)},
+				{obj: ds(2, 2, 1, 1, 0, flag)},
+				{obj: ds(2, 2, 1, 1, 1, flag)},
+			}
+			call := 0
+			client := fake.NewClientset()
+			client.PrependReactor("get", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				s := steps[min(call, len(steps)-1)]
+				call++
+				return true, s.obj, s.err
+			})
+			var seen []orchestrator.Progress
+			it := &items{step: orchestrator.WaitingForCluster, tell: func(p orchestrator.Progress) { seen = append(seen, p) }}
+			if err := (&api{client: client}).waitTraefikStrictPrefix(t.Context(), it); err != nil {
+				t.Fatalf("waitTraefikStrictPrefix: %v", err)
+			}
+			want := []orchestrator.Progress{
+				{Step: orchestrator.WaitingForCluster, Item: "Traefik", State: "installing", Outcome: orchestrator.Waiting},
+				{Step: orchestrator.WaitingForCluster, Item: "Traefik", State: "updating", Outcome: orchestrator.Waiting},
+				{Step: orchestrator.WaitingForCluster, Item: "Traefik", State: "updating", Outcome: orchestrator.Waiting},
+				{Step: orchestrator.WaitingForCluster, Item: "Traefik", State: "updating", Outcome: orchestrator.Waiting},
+				{Step: orchestrator.WaitingForCluster, Item: "Traefik", State: "1 of 1 running", Outcome: orchestrator.Done},
+			}
+			if !slices.Equal(seen, want) {
+				t.Fatalf("progress =\n%+v\nwant\n%+v", seen, want)
+			}
+		})
+	})
+
+	t.Run("errors, timeout, and cancellation", func(t *testing.T) {
+		apiFail := fake.NewClientset()
+		apiFail.PrependReactor("get", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("connection refused")
+		})
+		if err := (&api{client: apiFail}).waitTraefikStrictPrefix(t.Context(), &items{tell: func(orchestrator.Progress) {}}); err == nil || !strings.Contains(err.Error(), "reading Traefik: connection refused") {
+			t.Fatalf("waitTraefikStrictPrefix(api error) = %v, want wrapped error", err)
+		}
+
+		synctest.Test(t, func(t *testing.T) {
+			stuck := fake.NewClientset(ds(1, 1, 1, 1, 1, "--other"))
+			err := (&api{client: stuck}).waitTraefikStrictPrefix(t.Context(), &items{tell: func(orchestrator.Progress) {}})
+			if err == nil || err.Error() != "Traefik did not finish updating its configuration in time" {
+				t.Fatalf("waitTraefikStrictPrefix(timeout) = %v, want timeout error", err)
+			}
+		})
+
+		cause := errors.New("operator stopped")
+		ended, cancel := context.WithCancelCause(t.Context())
+		cancel(cause)
+		if err := (&api{client: fake.NewClientset()}).waitTraefikStrictPrefix(ended, &items{step: orchestrator.WaitingForCluster, tell: func(orchestrator.Progress) {}}); !errors.Is(err, cause) {
+			t.Fatalf("waitTraefikStrictPrefix(ended) = %v, want %v", err, cause)
+		}
+	})
+
+	t.Run("deploy reconciles outdated Traefik config, waits, and re-checks hosts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const flag = "--providers.kubernetesingress.strictprefixmatching=true"
+			var traefikPolls, ingressLists int
+			client := fake.NewClientset(
+				&appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "cert-manager-webhook", Namespace: "cert-manager"},
+					Status:     appsv1.DeploymentStatus{AvailableReplicas: 1},
+				},
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "svclb-traefik", Namespace: "kube-system", Labels: map[string]string{"svccontroller.k3s.cattle.io/svcname": "traefik"}},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+				},
+			)
+			cp := &traefikConfigHost{content: strings.Replace(traefikConfig, "        strictPrefixMatching: true\n", "", 1)}
+			client.PrependReactor("get", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if cp.uploads == 0 {
+					return true, ds(1, 1, 1, 1, 1, "--other"), nil
+				}
+				traefikPolls++
+				if traefikPolls < 3 {
+					return true, ds(1, 1, 1, 1, 1, "--other"), nil
+				}
+				return true, ds(2, 2, 1, 1, 1, flag), nil
+			})
+			client.PrependReactor("list", "ingresses", func(k8stesting.Action) (bool, runtime.Object, error) {
+				ingressLists++
+				if ingressLists >= 2 {
+					return true, nil, errors.New("recheck-after-wait")
+				}
+				return false, nil, nil
+			})
+			dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "cert-manager.io/v1",
+				"kind":       "ClusterIssuer",
+				"metadata":   map[string]any{"name": issuer},
+				"status":     map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
+			}})
+			b := &Backend{host: cp, api: &api{client: client, dynamic: dyn}}
+			app := model.App{
+				Project: "acme", Environment: "prod", Name: "shop",
+				Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+				Routes:     []model.Route{{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+			}
+			var events []orchestrator.Progress
+			err := b.Deploy(t.Context(), app, func(p orchestrator.Progress) { events = append(events, p) })
+			if err == nil || !strings.Contains(err.Error(), "recheck-after-wait") {
+				t.Fatalf("Deploy = %v, want recheck-after-wait error proving post-wait checkHosts ran", err)
+			}
+			if cp.uploads != 1 || cp.uploadedPath != autoDeployFile("traefik-config") {
+				t.Fatalf("cp.uploads=%d path=%q, want 1 upload to traefik-config", cp.uploads, cp.uploadedPath)
+			}
+			if !slices.Contains(events, orchestrator.Progress{Step: orchestrator.WaitingForCluster, Item: "Traefik", State: "updating", Outcome: orchestrator.Waiting}) ||
+				!slices.Contains(events, orchestrator.Progress{Step: orchestrator.WaitingForCluster, Item: "Traefik", State: "1 of 1 running", Outcome: orchestrator.Done}) {
+				t.Fatalf("events = %+v, want WaitingForCluster Traefik updating then 1 of 1 running Done", events)
+			}
+		})
+	})
 }
 
 func TestTheCauseOfACutOffCallKeepsWhatItsUndoLeft(t *testing.T) {

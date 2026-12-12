@@ -1405,7 +1405,7 @@ func TestAskingReadsRecordsSkipsTerminatingAndFailsLoudlyOnMalformedData(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := a.asking(t.Context(), apps)
+	got, err := a.asking(t.Context(), apps, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1423,6 +1423,7 @@ func TestAskingReadsRecordsSkipsTerminatingAndFailsLoudlyOnMalformedData(t *test
 		"duplicate route":   `[{"route":"site","paths":[{"path":"/","container":"web","port":80}]},{"route":"site","paths":[{"path":"/api","container":"web","port":80}]}]`,
 		"no paths":          `[{"route":"site","paths":[]}]`,
 		"unclean path":      `[{"route":"site","paths":[{"path":"/api/","container":"web","port":80}]}]`,
+		"acme challenge":    `[{"route":"site","paths":[{"path":"/.well-known/acme-challenge","container":"web","port":80}]}]`,
 		"duplicate path":    `[{"route":"site","paths":[{"path":"/api","container":"web","port":80},{"path":"/api","container":"api","port":80}]}]`,
 		"bad container":     `[{"route":"site","paths":[{"path":"/","container":"Web","port":80}]}]`,
 		"port zero":         `[{"route":"site","paths":[{"path":"/","container":"web","port":0}]}]`,
@@ -1434,8 +1435,15 @@ func TestAskingReadsRecordsSkipsTerminatingAndFailsLoudlyOnMalformedData(t *test
 				Data:       map[string]string{"default-hosts": badJSON},
 			}}
 			aBad, _ := newFakeClusterAPI(t, namespaces[:1], nil, nil, nil, badCM)
-			if _, err := aBad.asking(t.Context(), apps); err == nil {
+			if _, err := aBad.asking(t.Context(), apps, nil); err == nil {
 				t.Errorf("asking accepted %s (%q)", name, badJSON)
+			}
+			otherRef := model.AppRef{Project: "acme", Environment: "prod", Name: "other"}
+			if _, err := aBad.asking(t.Context(), apps, &otherRef); err == nil {
+				t.Errorf("asking skipping unrelated %s accepted %s (%q)", otherRef, name, badJSON)
+			}
+			if skipped, err := aBad.asking(t.Context(), apps, &liveRef); err != nil || len(skipped) != 0 {
+				t.Errorf("asking skipping %s: got %+v, %v; want empty slice and nil error", liveRef, skipped, err)
 			}
 		})
 	}
@@ -1487,6 +1495,38 @@ func TestServeDefaultHostsUnderRefusesCollidingPlannedRoutes(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "shop-a-b.c1.example.com") {
 		t.Fatalf("serveDefaultHostsUnder with colliding planned routes = %v, want collision naming shop-a-b.c1.example.com", err)
 	}
+}
+
+func TestServeDefaultHostsUnderRefusesConsoleHostAndIgnoresSolverIngress(t *testing.T) {
+	t.Parallel()
+	squatter := model.AppRef{Project: "acme", Environment: "prod", Name: "squatter"}
+	namespaces := []corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: namespaceOf(squatter), Labels: namespaceLabels(squatter)}},
+	}
+
+	t.Run("refuses app serving console host", func(t *testing.T) {
+		ingresses := []networkingv1.Ingress{{
+			ObjectMeta: metav1.ObjectMeta{Name: "site", Namespace: namespaceOf(squatter), Labels: map[string]string{appLabel: "squatter"}},
+			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "console.c1.example.com"}}},
+		}}
+		a, _ := newFakeClusterAPI(t, namespaces, nil, ingresses, nil, nil)
+		b := &Backend{api: a}
+		err := b.ServeDefaultHostsUnder(t.Context(), "c1.example.com")
+		if err == nil || !strings.Contains(err.Error(), "console.c1.example.com, the console's host, is a host of acme/prod/squatter already") {
+			t.Fatalf("ServeDefaultHostsUnder = %v, want console host collision", err)
+		}
+	})
+
+	t.Run("ignores solver ingress for console host", func(t *testing.T) {
+		ingresses := []networkingv1.Ingress{{
+			ObjectMeta: metav1.ObjectMeta{Name: "cm-acme-http-solver-1", Namespace: consoleNamespace, Labels: map[string]string{solverLabel: "true"}},
+			Spec:       networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: "console.c1.example.com"}}},
+		}}
+		a, _ := newFakeClusterAPI(t, nil, nil, ingresses, nil, nil)
+		if err := a.serveDefaultHostsUnder(t.Context(), "c1.example.com"); err != nil {
+			t.Fatalf("serveDefaultHostsUnder with console solver ingress = %v, want nil", err)
+		}
+	})
 }
 
 func TestRemoveSuppressesConditionStateWhilePodsStopAndHandlesConcurrentDelete409(t *testing.T) {

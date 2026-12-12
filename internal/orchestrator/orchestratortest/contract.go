@@ -1977,4 +1977,43 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("ServeConsoleAt on an ended context: %v, want its cause", err)
 		}
 	})
+
+	t.Run("routes claiming the console host or ACME challenge path are refused", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		domain := unique("dom") + ".example.test"
+		name := unique("consoleclaim")
+		removed(t, o, name)
+		consoleClaim := model.App{
+			Project: project, Environment: environment, Name: name, Domain: domain,
+			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+			Routes:     []model.Route{{Name: "site", Host: "console." + domain, Paths: []model.RoutePath{{Path: "/console", Container: "web"}}}},
+		}
+		wantConsole := "console." + domain + " is a host of the cluster's console already; give another host"
+		if err := o.CheckOnCluster(within(t), consoleClaim); err == nil || !strings.Contains(err.Error(), wantConsole) {
+			t.Errorf("CheckOnCluster(console host) = %v, want %q", err, wantConsole)
+		}
+		if err := o.Deploy(within(t), consoleClaim, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), wantConsole) {
+			t.Errorf("Deploy(console host) = %v, want %q", err, wantConsole)
+		}
+
+		noDomainClaim := consoleClaim
+		noDomainClaim.Domain = ""
+		if err := o.CheckOnCluster(within(t), noDomainClaim); err != nil {
+			t.Errorf("CheckOnCluster(console host without cluster domain) = %v, want nil", err)
+		}
+		deploy(t, o, noDomainClaim)
+		wantReverse := "console." + domain + ", the console's host, is a host of " + ref(name).String() + " already"
+		if err := o.ServeDefaultHostsUnder(within(t), domain); err == nil || !strings.Contains(err.Error(), wantReverse) {
+			t.Errorf("ServeDefaultHostsUnder(%q) while app serves console host = %v, want %q", domain, err, wantReverse)
+		}
+
+		acmeClaim := model.App{
+			Project: project, Environment: environment, Name: unique("acmeclaim"),
+			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+			Routes:     []model.Route{{Name: "site", Host: unique("acme") + ".example.test", Paths: []model.RoutePath{{Path: "/.well-known/acme-challenge", Container: "web"}}}},
+		}
+		if err := o.Check(acmeClaim); err == nil || !strings.Contains(err.Error(), "reserved for certificate validation") {
+			t.Errorf("Check(acme challenge path) = %v, want reserved path refusal", err)
+		}
+	})
 }

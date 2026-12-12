@@ -125,7 +125,7 @@ spec:
   selector: {matchLabels: {app: traefik}}
   template:
     metadata: {labels: {app: traefik}}
-    spec: {containers: [{name: traefik, image: example.test/traefik}]}
+    spec: {containers: [{name: traefik, image: example.test/traefik, args: ["--providers.kubernetesingress.strictprefixmatching=true"]}]}
 ---
 apiVersion: v1
 kind: Pod
@@ -6856,4 +6856,113 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 		t.Fatalf("Remove(cronOnly): %v", err)
 	}
 	gone(t, name)
+}
+
+func TestRedeployRepairsAppsOwnCorruptedDefaultHostsRecord(t *testing.T) {
+	b := deployer(t)
+	ctx := within(t, 2*time.Minute)
+	name := unique("repair")
+	other := unique("other")
+	shop := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name, Domain: "c1.example.test",
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+		Routes:     []model.Route{{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}
+	t.Cleanup(func() {
+		_ = b.Remove(context.Background(), shop.Ref(), func(orchestrator.Progress) {})
+	})
+	deploy(t, b, shop)
+
+	ns := nsFor(name)
+	if _, err := admin.CoreV1().ConfigMaps(ns).Patch(ctx, k3s.RecordOf(name), types.MergePatchType, []byte(`{"data":{"default-hosts":"{not-json"}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatalf("corrupting %s record: %v", name, err)
+	}
+
+	otherApp := model.App{
+		Project: projectOf(other), Environment: environmentOf(other), Name: other, Domain: "c1.example.test",
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+		Routes:     []model.Route{{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}
+	if err := b.CheckOnCluster(ctx, otherApp); err == nil || !strings.Contains(err.Error(), "reading the default hosts of "+shop.Ref().String()) {
+		t.Errorf("CheckOnCluster(otherApp) with corrupted %s record = %v, want error naming %s", name, err, shop.Ref())
+	}
+	if err := b.ServeDefaultHostsUnder(ctx, "c2.example.test"); err == nil || !strings.Contains(err.Error(), "reading the default hosts of "+shop.Ref().String()) {
+		t.Errorf("ServeDefaultHostsUnder with corrupted %s record = %v, want error naming %s", name, err, shop.Ref())
+	}
+
+	if err := b.CheckOnCluster(ctx, shop); err != nil {
+		t.Fatalf("CheckOnCluster(shop) on its own corrupted record: %v", err)
+	}
+	deploy(t, b, shop)
+	cm, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf(name), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantRecord = `[{"route":"site","paths":[{"path":"/","container":"web","port":80}]}]`
+	if cm.Data["default-hosts"] != wantRecord {
+		t.Errorf("repaired default-hosts = %q, want %q", cm.Data["default-hosts"], wantRecord)
+	}
+	if err := b.CheckOnCluster(ctx, otherApp); err != nil {
+		t.Errorf("CheckOnCluster(otherApp) after repair: %v", err)
+	}
+
+	if _, err := admin.CoreV1().ConfigMaps(ns).Patch(ctx, k3s.RecordOf(name), types.MergePatchType, []byte(`{"data":{"default-hosts":"[]"}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatalf("corrupting %s record a second time: %v", name, err)
+	}
+	noDefault := shop
+	noDefault.Routes = nil
+	deploy(t, b, noDefault)
+	cm, err = admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf(name), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cm.Labels["moostack.dev/default-hosts"]; got != "" {
+		t.Errorf("moostack.dev/default-hosts label after dropping default_host route = %q, want removed", got)
+	}
+	if err := b.ServeDefaultHostsUnder(ctx, "c2.example.test"); err != nil {
+		t.Errorf("ServeDefaultHostsUnder after dropping default_host route: %v", err)
+	}
+}
+
+func TestCheckOnClusterAndDeployRefuseConsoleHostAndACMEChallengePath(t *testing.T) {
+	b := deployer(t)
+	ctx := within(t, 2*time.Minute)
+	domain := unique("dom") + ".example.test"
+	name := unique("claim")
+
+	consoleClaim := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name, Domain: domain,
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+		Routes:     []model.Route{{Name: "site", Host: "console." + domain, Paths: []model.RoutePath{{Path: "/console", Container: "web"}}}},
+	}
+	wantConsole := "console." + domain + " is a host of the cluster's console already; give another host"
+	if err := b.CheckOnCluster(ctx, consoleClaim); err == nil || !strings.Contains(err.Error(), wantConsole) {
+		t.Errorf("CheckOnCluster(console.%s) = %v, want %q", domain, err, wantConsole)
+	}
+	if err := b.Deploy(ctx, consoleClaim, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), wantConsole) {
+		t.Errorf("Deploy(console.%s) = %v, want %q", domain, err, wantConsole)
+	}
+
+	otherDomainClaim := consoleClaim
+	otherDomainClaim.Domain = ""
+	if err := b.CheckOnCluster(ctx, otherDomainClaim); err != nil {
+		t.Errorf("CheckOnCluster(console host without cluster domain) = %v, want nil", err)
+	}
+	t.Cleanup(func() {
+		_ = b.Remove(context.Background(), otherDomainClaim.Ref(), func(orchestrator.Progress) {})
+	})
+	deploy(t, b, otherDomainClaim)
+	wantReverse := "console." + domain + ", the console's host, is a host of " + otherDomainClaim.Ref().String() + " already"
+	if err := b.ServeDefaultHostsUnder(ctx, domain); err == nil || !strings.Contains(err.Error(), wantReverse) {
+		t.Errorf("ServeDefaultHostsUnder(%q) while app serves console host = %v, want %q", domain, err, wantReverse)
+	}
+
+	acmeClaim := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name,
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+		Routes:     []model.Route{{Name: "site", Host: name + ".example.test", Paths: []model.RoutePath{{Path: "/.well-known/acme-challenge", Container: "web"}}}},
+	}
+	if err := b.Check(acmeClaim); err == nil || !strings.Contains(err.Error(), "reserved for certificate validation") {
+		t.Errorf("Check(/.well-known/acme-challenge) = %v, want reserved path refusal", err)
+	}
 }

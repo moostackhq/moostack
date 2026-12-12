@@ -123,6 +123,7 @@ spec:
     providers:
       kubernetesIngress:
         allowExternalNameServices: true
+        strictPrefixMatching: true
     deployment:
       kind: DaemonSet
     service:

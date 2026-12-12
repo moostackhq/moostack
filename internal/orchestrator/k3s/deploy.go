@@ -220,11 +220,11 @@ func (a *api) checkHosts(ctx context.Context, app model.App) error {
 	}
 	var asking []asker
 	if asks || (custom && app.Domain != "") {
-		asking, err = a.asking(ctx, apps)
+		self := app.Ref()
+		asking, err = a.asking(ctx, apps, &self)
 		if err != nil {
 			return err
 		}
-		asking = slices.DeleteFunc(asking, func(other asker) bool { return other.app == app.Ref() })
 	}
 	var byHost map[string][]*networkingv1.Ingress
 	if custom || (asks && app.Domain != "") {
@@ -252,6 +252,9 @@ func (a *api) checkHosts(ctx context.Context, app model.App) error {
 		return ""
 	}
 	for _, r := range app.Routes {
+		if !r.DefaultHost && r.Host != "" && app.Domain != "" && r.Host == "console."+app.Domain {
+			return orchestrator.HostServed(r.Name, r.Host, "the cluster's console")
+		}
 		label, defHost := model.DefaultHostLabel(app.Name, r.Name), app.RouteHost(r)
 		for _, other := range asking {
 			theirs := model.DefaultHostLabel(other.app.Name, other.route)
@@ -368,7 +371,7 @@ func parseDefaultHosts(app model.AppRef, raw string) ([]asker, error) {
 	return out, nil
 }
 
-func (a *api) asking(ctx context.Context, apps map[string]appSpace) ([]asker, error) {
+func (a *api) asking(ctx context.Context, apps map[string]appSpace, skip *model.AppRef) ([]asker, error) {
 	records, err := a.client.CoreV1().ConfigMaps(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: defaultHostsLabel + "=true"})
 	if err != nil {
 		return nil, fmt.Errorf("listing the routes that ask for a default host: %w", err)
@@ -376,7 +379,7 @@ func (a *api) asking(ctx context.Context, apps map[string]appSpace) ([]asker, er
 	var asking []asker
 	for _, cm := range records.Items {
 		space, ok := apps[cm.Namespace]
-		if !ok || space.terminating || cm.Name != recordOf(space.ref.Name) || cm.Labels[appLabel] != space.ref.Name || cm.DeletionTimestamp != nil {
+		if !ok || space.terminating || (skip != nil && space.ref == *skip) || cm.Name != recordOf(space.ref.Name) || cm.Labels[appLabel] != space.ref.Name || cm.DeletionTimestamp != nil {
 			continue
 		}
 		parsed, err := parseDefaultHosts(space.ref, cm.Data["default-hosts"])
@@ -412,12 +415,12 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 	if err != nil {
 		return err
 	}
-	asking, err := a.asking(ctx, apps)
+	asking, err := a.asking(ctx, apps, nil)
 	if err != nil {
 		return err
 	}
 	var ingresses *networkingv1.IngressList
-	if len(asking) > 0 {
+	if len(asking) > 0 || domain != "" {
 		if ingresses, err = a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err != nil {
 			return fmt.Errorf("listing the hosts that are served: %w", err)
 		}
@@ -436,6 +439,15 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 					byHost[r.Host] = append(byHost[r.Host], i)
 				}
 			}
+		}
+	}
+	if domain != "" {
+		console := "console." + domain
+		for _, i := range byHost[console] {
+			if i.Labels[solverLabel] == "true" {
+				continue
+			}
+			return orchestrator.ConsoleHostServed(console, servedAs(apps, *i))
 		}
 	}
 	taken := func(o asker) (other string, is bool) {
@@ -681,20 +693,40 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 	if err := a.checkHosts(ctx, app); err != nil {
 		return err
 	}
+	cp, _ := b.controlPlane()
+	needStrict := false
+	if cp != nil {
+		if needStrict, err = a.traefikNeedsStrictPrefix(ctx); err != nil {
+			return err
+		}
+		if needStrict {
+			if err := ensureTraefikConfig(ctx, cp); err != nil {
+				return err
+			}
+		}
+	}
 	_, missing, err := a.services(ctx)
 	if err != nil {
 		return err
 	}
-	if len(missing) > 0 {
+	if len(missing) > 0 || needStrict {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForCluster})
 		services := items{tell: tell, step: orchestrator.WaitingForCluster}
-		if err := a.waitServices(ctx, &services); err != nil {
-			services.fail()
-			return err
+		if len(missing) > 0 {
+			if err := a.waitServices(ctx, &services); err != nil {
+				services.fail()
+				return err
+			}
+		}
+		if needStrict {
+			if err := a.waitTraefikStrictPrefix(ctx, &services); err != nil {
+				services.fail()
+				return err
+			}
 		}
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Applying})
-	if len(missing) > 0 {
+	if len(missing) > 0 || needStrict {
 		if err := a.checkHosts(ctx, app); err != nil {
 			return err
 		}

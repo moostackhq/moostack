@@ -219,6 +219,9 @@ func CheckRoutePath(p string) error {
 	}) {
 		return fmt.Errorf("%.300q must be a clean path starting with /", p)
 	}
+	if p == "/.well-known/acme-challenge" || strings.HasPrefix(p, "/.well-known/acme-challenge/") {
+		return fmt.Errorf("%.300q is reserved for certificate validation", p)
+	}
 	return nil
 }
 

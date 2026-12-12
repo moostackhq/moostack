@@ -1763,3 +1763,21 @@ func TestAChangeAndARemovalWhileAnotherOperationHoldsTheLockAreRefusedWithNothin
 	c.locked = false
 	on(t, c, home, "c1.example.com")
 }
+
+func TestClusterDomainRefusesWhenAnAppAlreadyServesTheConsolesHost(t *testing.T) {
+	t.Parallel()
+	c, home := prodWithANode(t)
+	if err := c.orch.Fake.Deploy(t.Context(), model.App{
+		Project: "acme", Environment: "prod", Name: "squatter",
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+		Routes:     []model.Route{{Name: "site", Host: "console.c1.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	head := headOf(t, home)
+	_, _, err := domainOn(t, t.Context(), c, home, "c1.example.com")
+	if err == nil || !strings.Contains(err.Error(), "console.c1.example.com, the console's host, is a host of acme/prod/squatter already") {
+		t.Fatalf("mooctl cluster domain c1.example.com = %v, want console host collision naming acme/prod/squatter", err)
+	}
+	unchanged(t, c, home, head)
+}

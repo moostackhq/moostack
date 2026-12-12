@@ -21,11 +21,13 @@ spec:
   routes:
     - match: Host(`console.c1.example.com`) && (Path(`/console`) || PathPrefix(`/console/`))
       kind: Rule
+      priority: 10000
       services:
         - name: moostack-console
           port: http
     - match: Host(`console.c1.example.com`) && Path(`/`)
       kind: Rule
+      priority: 10000
       middlewares:
         - name: moostack-console-host
       services:

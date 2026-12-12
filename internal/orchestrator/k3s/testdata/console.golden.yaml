@@ -109,6 +109,7 @@ spec:
   routes:
     - match: (Host(`203.0.113.7`) || Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))
       kind: Rule
+      priority: 10000
       services:
         - name: moostack-console
           port: http

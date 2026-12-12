@@ -69,6 +69,7 @@ spec:
   routes:
     - match: (Host(`192.0.2.11`) || Host(`192.0.2.12`) || Host(`192.0.2.13`) || Host(`192.0.2.14`) || Host(`192.0.2.15`) || Host(`192.0.2.16`) || Host(`192.0.2.17`) || Host(`192.0.2.18`) || Host(`192.0.2.19`) || Host(`192.0.2.20`) || Host(`192.0.2.21`) || Host(`192.0.2.22`) || Host(`192.0.2.23`) || Host(`192.0.2.24`) || Host(`192.0.2.25`) || Host(`192.0.2.26`) || Host(`192.0.2.27`) || Host(`192.0.2.28`) || Host(`192.0.2.29`) || Host(`192.0.2.30`) || Host(`192.0.2.31`) || Host(`192.0.2.32`) || Host(`192.0.2.33`) || Host(`192.0.2.34`) || Host(`192.0.2.35`)) && (Path(`/console`) || PathPrefix(`/console/`))
       kind: Rule
+      priority: 10000
       services:
         - name: moostack-console
           port: http

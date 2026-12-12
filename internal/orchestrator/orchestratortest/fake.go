@@ -100,6 +100,9 @@ func (f *Fake) taken(app model.App) error {
 
 func (f *Fake) hostTaken(app model.App) error {
 	for _, r := range app.Routes {
+		if !r.DefaultHost && r.Host != "" && app.Domain != "" && r.Host == "console."+app.Domain {
+			return orchestrator.HostServed(r.Name, r.Host, "the cluster's console")
+		}
 		label, host := model.DefaultHostLabel(app.Name, r.Name), app.RouteHost(r)
 		for _, ref := range f.refs() {
 			if ref == app.Ref() {
@@ -678,6 +681,14 @@ func (f *Fake) ServeDefaultHostsUnder(ctx context.Context, domain string) error 
 		}
 	}
 	refs := f.refs()
+	if domain != "" {
+		console := "console." + domain
+		for _, ref := range refs {
+			if slices.ContainsFunc(f.apps[ref].Routes, func(o model.Route) bool { return !o.DefaultHost && o.Host == console }) {
+				return orchestrator.ConsoleHostServed(console, ref.String())
+			}
+		}
+	}
 	planned := map[string]model.AppRef{}
 	for _, ref := range refs {
 		routes := slices.Clone(f.apps[ref].Routes)

@@ -157,6 +157,10 @@ func DefaultHostServed(app, route, host, other string) error {
 	return fmt.Errorf("%s, the default host of %s's %s, is a host of %s already; give that host up or rename the route", host, app, route, other)
 }
 
+func ConsoleHostServed(host, other string) error {
+	return fmt.Errorf("%s, the console's host, is a host of %s already; give that host up or choose another domain", host, other)
+}
+
 func AppTaken(other, app model.AppRef) error {
 	return fmt.Errorf("the cluster has %s, named as %s is; name the project, the environment or the app otherwise", other, app)
 }

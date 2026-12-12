@@ -198,12 +198,93 @@ spec:
     providers:
       kubernetesIngress:
         allowExternalNameServices: true
+        strictPrefixMatching: true
     deployment:
       kind: DaemonSet
     service:
       spec:
         externalTrafficPolicy: Local
 `
+
+func ensureTraefikConfig(ctx context.Context, cp orchestrator.Host) error {
+	if cp == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	path := autoDeployFile("traefik-config")
+	got, err := cp.Run(ctx, "cat "+shellQuote(path), nil)
+	if err == nil && got == traefikConfig {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err := write(ctx, cp, path, traefikConfig); err != nil {
+		return fmt.Errorf("writing Traefik's configuration: %w", err)
+	}
+	return nil
+}
+
+func hasStrictPrefixMatching(d appsv1.DaemonSet) bool {
+	for _, c := range d.Spec.Template.Spec.Containers {
+		for _, arg := range slices.Concat(c.Command, c.Args) {
+			if strings.EqualFold(arg, "--providers.kubernetesingress.strictprefixmatching=true") || strings.EqualFold(arg, "--providers.kubernetesingress.strictprefixmatching") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func traefikStrictPrefixReady(d appsv1.DaemonSet) bool {
+	if !hasStrictPrefixMatching(d) {
+		return false
+	}
+	st := d.Status
+	return d.Generation <= st.ObservedGeneration &&
+		st.DesiredNumberScheduled > 0 &&
+		st.UpdatedNumberScheduled >= st.DesiredNumberScheduled &&
+		st.NumberAvailable >= 1
+}
+
+func (a *api) traefikNeedsStrictPrefix(ctx context.Context) (bool, error) {
+	traefik, err := a.client.AppsV1().DaemonSets("kube-system").Get(ctx, "traefik", metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading Traefik: %w", err)
+	}
+	return !traefikStrictPrefixReady(*traefik), nil
+}
+
+func (a *api) waitTraefikStrictPrefix(ctx context.Context, t *items) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	err := poll(ctx, servicesTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
+		traefik, err := a.client.AppsV1().DaemonSets("kube-system").Get(ctx, "traefik", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			t.are(item{name: "Traefik", state: "installing"})
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("reading Traefik: %w", err)
+		}
+		if !traefikStrictPrefixReady(*traefik) {
+			t.are(item{name: "Traefik", state: "updating"})
+			return false, nil
+		}
+		t.are(item{name: "Traefik", state: running(traefik.Status.NumberAvailable, traefik.Status.DesiredNumberScheduled), done: true})
+		return true, nil
+	})
+	if errors.Is(err, errNotInTime) {
+		return errors.New("Traefik did not finish updating its configuration in time")
+	}
+	return err
+}
 
 const certManagerVersion = "v1.21.3"
 
@@ -331,6 +412,7 @@ spec:
   routes:
     - match: (%[3]s) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
       kind: Rule
+      priority: 10000
       services:
         - name: %[4]s
           port: http
@@ -522,6 +604,7 @@ spec:
   routes:
     - match: (%[3]s) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
       kind: Rule
+      priority: 10000
       services:
         - name: %[4]s
           port: http
@@ -668,11 +751,13 @@ spec:
   routes:
     - match: Host(`+"`%[5]s`"+`) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
       kind: Rule
+      priority: 10000
       services:
         - name: %[6]s
           port: http
     - match: Host(`+"`%[5]s`"+`) && Path(`+"`/`"+`)
       kind: Rule
+      priority: 10000
       middlewares:
         - name: %[1]s
       services:

@@ -194,16 +194,46 @@ func FuzzCheckEnvName(f *testing.F) {
 }
 
 func TestCheckRoutePathAcceptsCleanPathsAndRefusesOthers(t *testing.T) {
-	for _, ok := range []string{"/", "/api", "/api/v1", "/a-b_c.d/1", "/foo:bar"} {
+	for _, ok := range []string{"/", "/api", "/api/v1", "/a-b_c.d/1", "/foo:bar", "/.well-known", "/.well-known/security.txt", "/.well-known/acme-challenge-other"} {
 		if err := model.CheckRoutePath(ok); err != nil {
 			t.Errorf("CheckRoutePath(%q) = %v, want nil", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "api", "api/", "/api/", "//api", "/.", "/..", "/a/./b", "/a/../b", "/a b", "/a\tb", "/a\nb", "/a\x00b", "/api?a=1", "/api#frag"} {
+	for _, bad := range []string{"", "api", "api/", "/api/", "//api", "/.", "/..", "/a/./b", "/a/../b", "/a b", "/a\tb", "/a\nb", "/a\x00b", "/api?a=1", "/api#frag", "/.well-known/acme-challenge", "/.well-known/acme-challenge/token"} {
 		if err := model.CheckRoutePath(bad); err == nil {
 			t.Errorf("CheckRoutePath(%q) = nil, want refusal", bad)
 		}
 	}
+}
+
+func FuzzCheckRoutePath(f *testing.F) {
+	for _, s := range []string{
+		"", "/", "/api", "/api/", "//api", "/a/./b", "/a/../b",
+		"/.well-known", "/.well-known/acme-challenge", "/.well-known/acme-challenge/token",
+		"/.well-known/acme-challenge/" + strings.Repeat("a", 500),
+		"/.well-known/acme-challenge-other",
+		"/a\nb", "/api?x=1", "/api#f",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		err := model.CheckRoutePath(s)
+		clean := strings.HasPrefix(s, "/") && path.Clean(s) == s && !strings.ContainsFunc(s, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r) || r == '?' || r == '#'
+		})
+		reserved := s == "/.well-known/acme-challenge" || strings.HasPrefix(s, "/.well-known/acme-challenge/")
+		if (err == nil) != (clean && !reserved) {
+			t.Fatalf("CheckRoutePath(%q) = %v, want valid=%t", s, err, clean && !reserved)
+		}
+		if err != nil {
+			if strings.ContainsFunc(err.Error(), unicode.IsControl) {
+				t.Fatalf("CheckRoutePath(%q) error holds control character: %q", s, err)
+			}
+			if len(err.Error()) > 1500 {
+				t.Fatalf("CheckRoutePath(%q) error is unbounded (%d bytes)", s, len(err.Error()))
+			}
+		}
+	})
 }
 
 func TestCheckDefaultHostsRefusesAHostThatCantBeGivenAndNoOther(t *testing.T) {
@@ -470,6 +500,8 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"route empty paths":            {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com"}} }, model.FieldRoutePaths, "site", ""},
 		"route unclean path":           {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api/", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
 		"route query path":             {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api?x=1", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
+		"route acme challenge path":    {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/.well-known/acme-challenge", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
+		"route acme challenge subpath": {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/.well-known/acme-challenge/tok", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
 		"route duplicate path":         {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "web"}, {Path: "/api", Container: "web"}}}} }, model.FieldRoutePaths, "site", "/api"},
 		"route unknown container":      {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "missing"}}}} }, model.FieldRoutePaths, "site", "/api"},
 		"route target without port":    {func(a *model.App) { a.Containers[0].Port = 0; a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutePaths, "site", "/"},
