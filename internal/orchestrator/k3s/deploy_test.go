@@ -362,13 +362,12 @@ func shop(name string) model.App {
 	return model.App{
 		Project: projectOf(name), Environment: environmentOf(name), Name: name,
 		Containers: []model.Container{
-			{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 2, Env: map[string]model.Value{"HELLO": {Secret: "GREETING"}, "LEVEL": {Value: "info"}}},
+			{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 2, Env: map[string]model.Value{"HELLO": {Value: "hi", Secret: true}, "LEVEL": {Value: "info"}}},
 			{Name: "worker", Image: "example.test/worker:1", Command: []string{"work"}, Replicas: 1},
 		},
 		Routes: []model.Route{
 			{Name: "web", Host: name + ".example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 		},
-		Secrets: map[string]string{"GREETING": "hi"},
 	}
 }
 
@@ -447,7 +446,7 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c := web.Spec.Template.Spec.Containers[0]; *web.Spec.Replicas != 2 || c.Image != "example.test/web:1" || c.Ports[0].ContainerPort != 8080 ||
-		len(c.Env) != 2 || c.Env[0].Name != "HELLO" || c.Env[0].ValueFrom.SecretKeyRef.Name != k3s.SecretOf(name) || c.Env[0].ValueFrom.SecretKeyRef.Key != "GREETING" || c.Env[1] != (corev1.EnvVar{Name: "LEVEL", Value: "info"}) {
+		len(c.Env) != 2 || c.Env[0].Name != "HELLO" || c.Env[0].ValueFrom.SecretKeyRef.Name != k3s.SecretOf(name) || c.Env[0].ValueFrom.SecretKeyRef.Key != "container.web.HELLO" || c.Env[1] != (corev1.EnvVar{Name: "LEVEL", Value: "info"}) {
 		t.Errorf("web's Deployment has %d replicas of %+v", *web.Spec.Replicas, c)
 	}
 	if links := web.Spec.Template.Spec.EnableServiceLinks; links == nil || *links {
@@ -459,7 +458,7 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 		t.Errorf("web's Deployment wasn't applied server side as mooctl: %+v", web.ManagedFields)
 	}
 	secret, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
-	if err != nil || string(secret.Data["GREETING"]) != "hi" {
+	if err != nil || string(secret.Data["container.web.HELLO"]) != "hi" {
 		t.Errorf("the Secret: %v, %q", err, secret.Data)
 	}
 	ingress, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, "web", metav1.GetOptions{})
@@ -479,7 +478,6 @@ func TestADeployDeletesWhatTheLastAppliedAndThisOneDoesnt(t *testing.T) {
 	deploy(t, b, app)
 	app.Containers = app.Containers[1:]
 	app.Routes = nil
-	app.Secrets = nil
 	deploy(t, b, app)
 	want := []string{"Deployment.apps/worker"}
 	if got := applied(t, name); !slices.Equal(got, want) {
@@ -738,13 +736,13 @@ func TestADeployTakesOverWhatAnotherManagerSet(t *testing.T) {
 
 func withSecret(name string) model.App {
 	app := web(name, 1)
-	app.Secrets = map[string]string{"A": "b"}
+	app.Containers[0].Env = map[string]model.Value{"A": {Value: "b", Secret: true}}
 	return app
 }
 
 func changedSecret(name string) model.App {
 	app := withSecret(name)
-	app.Secrets["A"] = "c"
+	app.Containers[0].Env = map[string]model.Value{"A": {Value: "c", Secret: true}}
 	return app
 }
 
@@ -1598,9 +1596,27 @@ func recordHasWhatIsApplied(t *testing.T, app, when string) {
 	}
 }
 
+func hasSecretEnv(app model.App) bool {
+	for _, c := range app.Containers {
+		for _, v := range c.Env {
+			if v.Secret {
+				return true
+			}
+		}
+	}
+	for _, cr := range app.Cron {
+		for _, v := range cr.Env {
+			if v.Secret {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func objectsOf(app model.App) []string {
 	var names []string
-	if len(app.Secrets) > 0 {
+	if hasSecretEnv(app) {
 		names = append(names, "Secret/"+app.Name)
 	}
 	for _, c := range app.Containers {
@@ -1769,7 +1785,7 @@ func TestSequencesOfDeploysMatchAModel(t *testing.T) {
 				app.Containers = []model.Container{{Name: "worker", Image: "example.test/worker:1", Replicas: 1}}
 			}
 			if rng.IntN(2) == 0 {
-				app.Secrets = map[string]string{"A": fmt.Sprint(rng.IntN(3))}
+				app.Containers[0].Env = map[string]model.Value{"A": {Value: fmt.Sprint(rng.IntN(3)), Secret: true}}
 			}
 			fail := 0
 			if rng.IntN(2) == 0 {
@@ -5193,7 +5209,7 @@ func TestAnAppIsRefusedForAnObjectOfItsOwnThatIsBeingDeletedAndNotOfItsRecord(t 
 	ctx := context.Background()
 	env := unique("adoptgoing")
 	app := inEnvironment(env, web("one", 1))
-	app.Secrets = map[string]string{"A": "b"}
+	app.Containers[0].Env = map[string]model.Value{"A": {Value: "b", Secret: true}}
 	ns := nsOf(app.Ref())
 	createAppNamespace(t, app.Ref())
 	cleared(t, ns)
@@ -5504,13 +5520,12 @@ func TestADeployWhoseObjectStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) 
 			t.Error(err)
 		}
 	})
-	changed := withSecret(name)
-	changed.Secrets["A"] = "c"
+	changed := changedSecret(name)
 	err := b.Deploy(within(t, time.Minute), changed, func(orchestrator.Progress) {})
 	if want := "applying " + name + "'s objects: secret/" + k3s.SecretOf(name) + " is being deleted; deploy " + name + " once it is gone"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
-	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["A"]) != "b" {
+	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != "b" {
 		t.Errorf("the object being deleted after the refused deploy: %v, with %q; want it as it was", err, now.Data)
 	}
 }
@@ -5732,7 +5747,7 @@ func TestADeployAppliesAnObjectThatAnotherChangesBesideItAtEachWriteAndOneChange
 		if err := b.Deploy(within(t, time.Minute), changed, func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("Deploy over an object %s: %v", what, err)
 		}
-		if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["A"]) != "c" || now.Labels[appLabel] != name {
+		if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != "c" || now.Labels[appLabel] != name {
 			t.Errorf("the object %s, after the deploy: %v, %+v; want it the app's as applied", what, err, now)
 		}
 	}
@@ -5779,7 +5794,7 @@ func TestADeployIsRefusedForAnObjectThatKeptChangingAndThenStartedToBeDeleted(t 
 	if want := "applying " + name + "'s objects: secret/" + k3s.SecretOf(name) + " is being deleted; deploy " + name + " once it is gone"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
-	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["A"]) != "b" {
+	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != "b" {
 		t.Errorf("the object being deleted after the refused deploy: %v, with %q; want it as it was", err, now.Data)
 	}
 }
@@ -5881,7 +5896,7 @@ func TestADeployOverAnObjectThatNeverStopsChangingEndsWithTheConflictAndLeavesIt
 	if err == nil || !strings.Contains(err.Error(), "secret/"+k3s.SecretOf(name)+": ") || !strings.Contains(err.Error(), "the object has been modified") && !strings.Contains(err.Error(), "context deadline") {
 		t.Errorf("Deploy: %v, want the conflict, or the request that the deadline ended", err)
 	}
-	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["A"]) != "b" {
+	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != "b" {
 		t.Errorf("the object after the refused deploy: %v, with %q; want it as it was", err, now.Data)
 	}
 }
@@ -6176,7 +6191,7 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 				t.Errorf("Deploy: %v, want %q, and the conflict: %t", err, c.want, c.conflict)
 			}
 			data := map[bool]string{false: "b", true: "c"}[c.dropped]
-			if now, err := settings.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["A"]) != data {
+			if now, err := settings.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != data {
 				t.Errorf("the object after the failed deploy: %v, with %q; want A: %s", err, now.Data, data)
 			}
 		})
@@ -6260,7 +6275,7 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 			t.Fatal(read)
 		case read == nil && made && now.ResourceVersion != version:
 			t.Errorf("sequence %d, %q: Deploy: %v; the object made after a conflict was written: %+v", sequence, did, err, now)
-		case err == nil && (read != nil || string(now.Data["A"]) != "c" || now.Labels[appLabel] != name):
+		case err == nil && (read != nil || string(now.Data["container.web.A"]) != "c" || now.Labels[appLabel] != name):
 			t.Errorf("sequence %d, %q: Deploy succeeded and the object isn't the app's as applied: %v, %+v", sequence, did, read, now)
 		}
 		mu.Unlock()
@@ -6720,10 +6735,9 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 
 	cronOnly := model.App{
 		Project: projectOf(name), Environment: environmentOf(name), Name: name,
-		Secrets: map[string]string{"TOKEN": "s3cr3t"},
 		Cron: []model.Cron{
 			{Name: "zeta", Image: "example.test/zeta:1", Schedule: "0 4 * * *", Volumes: []model.Volume{{Name: "backups", Path: "/backups"}}},
-			{Name: "alpha", Image: "example.test/alpha:1", Schedule: "0 3 * * *", Command: []string{"run"}, Env: map[string]model.Value{"TOKEN": {Secret: "TOKEN"}}},
+			{Name: "alpha", Image: "example.test/alpha:1", Schedule: "0 3 * * *", Command: []string{"run"}, Env: map[string]model.Value{"TOKEN": {Value: "s3cr3t", Secret: true}}},
 		},
 	}
 	var steps []orchestrator.Step
@@ -6761,11 +6775,16 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 	if err := b.Logs(ctx, cronOnly.Ref(), orchestrator.LogOptions{}, io.Discard); !errors.Is(err, orchestrator.ErrNoReplicas) {
 		t.Errorf("Logs(cronOnly) = %v, want ErrNoReplicas", err)
 	}
+	sec, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
+	if err != nil || string(sec.Data["cron.alpha.TOKEN"]) != "s3cr3t" || len(sec.Data) != 1 {
+		t.Errorf("Secret(cronOnly) = %v, %q, want cron.alpha.TOKEN=s3cr3t", err, sec.Data)
+	}
 
 	mixed := model.App{
 		Project: projectOf(name), Environment: environmentOf(name), Name: name, Domain: "c1.example.test",
 		Containers: []model.Container{{
 			Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1,
+			Env:     map[string]model.Value{"KEY1": {Value: "v1", Secret: true}},
 			Volumes: []model.Volume{{Name: "backups", Path: "/backups"}},
 		}},
 		Cron:   []model.Cron{{Name: "alpha", Image: "example.test/alpha:1", Schedule: "0 3 * * *"}},
@@ -6776,6 +6795,40 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 	if st.Want != 1 || !slices.Equal(st.Containers, []string{"web"}) || !slices.Equal(st.Cron, []string{"alpha"}) || !slices.Equal(st.Volumes, []string{"backups"}) {
 		t.Errorf("Apps(mixed) = %+v", st)
 	}
+	sec, err = admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
+	if err != nil || string(sec.Data["container.web.KEY1"]) != "v1" || len(sec.Data) != 1 {
+		t.Errorf("Secret(mixed after key rename) = %v, %q, want only container.web.KEY1=v1", err, sec.Data)
+	}
+	dep, err := admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil || dep.Spec.Template.Annotations["moostack.dev/secrets"] == "" {
+		t.Errorf("Deployment(mixed) secrets annotation = %v, %v", err, dep.Spec.Template.Annotations)
+	}
+
+	mixedNoSec := mixed
+	mixedNoSec.Containers = []model.Container{{
+		Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1,
+		Volumes: []model.Volume{{Name: "backups", Path: "/backups"}},
+	}}
+	deploy(t, b, mixedNoSec)
+	if _, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("Secret after dropping all secrets = %v, want NotFound", err)
+	}
+	dep, err = admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil || dep.Spec.Template.Annotations["moostack.dev/secrets"] != "" {
+		t.Errorf("Deployment after dropping all secrets still has annotation: %v, %v", err, dep.Spec.Template.Annotations)
+	}
+
+	mixedEmptySec := mixed
+	mixedEmptySec.Containers = []model.Container{{
+		Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1,
+		Env:     map[string]model.Value{"EMPTY": {Value: "", Secret: true}},
+		Volumes: []model.Volume{{Name: "backups", Path: "/backups"}},
+	}}
+	deploy(t, b, mixedEmptySec)
+	sec, err = admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
+	if err != nil || len(sec.Data) != 1 || string(sec.Data["container.web.EMPTY"]) != "" {
+		t.Errorf("Secret(empty value) = %v, %q, want container.web.EMPTY=''", err, sec.Data)
+	}
 
 	backToCron := model.App{
 		Project: projectOf(name), Environment: environmentOf(name), Name: name,
@@ -6783,6 +6836,9 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 	}
 	if err := b.Deploy(ctx, backToCron, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy(mixed -> cronOnly): %v", err)
+	}
+	if _, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("Secret after mixed -> cronOnly (no secrets) = %v, want NotFound", err)
 	}
 	st = findApp()
 	if st.Want != 0 || st.Ready != 0 || len(st.Containers) != 0 || !slices.Equal(st.Cron, []string{"alpha"}) || !slices.Equal(st.Volumes, []string{"backups"}) || len(st.Hosts) != 0 {

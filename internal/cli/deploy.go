@@ -1,13 +1,12 @@
 package cli
 
 import (
-	"maps"
-
 	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -60,7 +59,11 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return notHere(err, "deploy", environment)
 	}
 	placeholders := placeholderImages(spec)
-	if err := orchestratorThrough(env, nil).Check(appWith(spec, placeholders, nil, "")); err != nil {
+	checkApp, err := spec.AppForCheck(placeholders.containers, placeholders.cron)
+	if err != nil {
+		return deployfile.FormatError(err)
+	}
+	if err := orchestratorThrough(env, nil).Check(checkApp); err != nil {
 		return deployfile.FormatError(err)
 	}
 	r := newReport(env)
@@ -80,6 +83,15 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d, err = clusterdir.Open(d.Path); err != nil {
 		return err
 	}
+	plannedDomain := d.Cluster.Domain
+	planned, err := spec.Resolve(deployfile.ResolveInput{
+		Domain:          plannedDomain,
+		ContainerImages: placeholders.containers,
+		CronImages:      placeholders.cron,
+	})
+	if err != nil {
+		return deployfile.FormatError(err)
+	}
 	cp, ok, err := d.ControlPlane()
 	if err != nil {
 		return err
@@ -87,7 +99,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if !ok {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
 	}
-	r.Say("Deploying %s to %s", spec.App.Name, d.Cluster.Ref)
+	r.Say("Deploying %s to %s", spec.Ref.Name, d.Cluster.Ref)
 	connecting := r.Step("Connecting to " + d.Cluster.Ref)
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
@@ -96,8 +108,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	defer cpClient.Close()
 	orch := orchestratorThrough(env, cpClient)
-	plannedDomain := d.Cluster.Domain
-	if err := orch.CheckOnCluster(ctx, appWith(spec, placeholders, nil, plannedDomain)); err != nil {
+	if err := orch.CheckOnCluster(ctx, planned); err != nil {
 		connecting.Fail()
 		return deployfile.FormatError(err)
 	}
@@ -107,12 +118,12 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		return fmt.Errorf("looking for %s: %w", spec.App.Name, err)
+		return fmt.Errorf("looking for %s: %w", spec.Ref.Name, err)
 	}
 	connecting.Done()
 
-	updating := slices.ContainsFunc(apps, func(a model.AppState) bool { return a.Ref() == spec.App.Ref() })
-	if err := confirmPlan(ctx, env, cmd, formatDeployPlan(d.Cluster.Ref, spec, plannedDomain, updating)); err != nil {
+	updating := slices.ContainsFunc(apps, func(a model.AppState) bool { return a.Ref() == spec.Ref })
+	if err := confirmPlan(ctx, env, cmd, formatDeployPlan(d.Cluster.Ref, spec, planned, updating)); err != nil {
 		return err
 	}
 
@@ -168,13 +179,13 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		return fmt.Errorf("looking for %s: %w", spec.App.Name, err)
+		return fmt.Errorf("looking for %s: %w", spec.Ref.Name, err)
 	}
-	if slices.ContainsFunc(appsNow, func(a model.AppState) bool { return a.Ref() == spec.App.Ref() }) != updating {
+	if slices.ContainsFunc(appsNow, func(a model.AppState) bool { return a.Ref() == spec.Ref }) != updating {
 		checking.Fail()
-		return fmt.Errorf("app %s on %s changed meanwhile; run again", spec.App.Ref(), d.Cluster.Ref)
+		return fmt.Errorf("app %s on %s changed meanwhile; run again", spec.Ref, d.Cluster.Ref)
 	}
-	if err := orch.CheckOnCluster(ctx, appWith(spec, placeholders, nil, d.Cluster.Domain)); err != nil {
+	if err := orch.CheckOnCluster(ctx, planned); err != nil {
 		checking.Fail()
 		return deployfile.FormatError(err)
 	}
@@ -184,15 +195,23 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	run := appWith(spec, images, secrets, d.Cluster.Domain)
+	run, err := spec.Resolve(deployfile.ResolveInput{
+		Domain:          d.Cluster.Domain,
+		ContainerImages: images.containers,
+		CronImages:      images.cron,
+		Secrets:         secrets,
+	})
+	if err != nil {
+		return deployfile.FormatError(err)
+	}
 	tell, end := telling(r, func(step orchestrator.Step) string {
 		switch step {
 		case orchestrator.WaitingForCluster:
 			return "Waiting for the cluster to be ready for apps"
 		case orchestrator.Applying:
-			return "Applying " + spec.App.Name
+			return "Applying " + spec.Ref.Name
 		}
-		return "Waiting for " + spec.App.Name + " to be ready"
+		return "Waiting for " + spec.Ref.Name + " to be ready"
 	})
 	err = orch.Deploy(ctx, run, tell)
 	end(err)
@@ -203,7 +222,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	deployed := func(hosts []string) {
-		fmt.Fprintf(env.Stdout, "Deployed %s to %s\n", spec.App.Name, d.Cluster.Ref)
+		fmt.Fprintf(env.Stdout, "Deployed %s to %s\n", spec.Ref.Name, d.Cluster.Ref)
 		var printed []string
 		printImage := func(ref string) {
 			if ref != "" && !slices.Contains(printed, ref) {
@@ -211,10 +230,10 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 				printed = append(printed, ref)
 			}
 		}
-		for _, c := range spec.App.Containers {
+		for _, c := range run.Containers {
 			printImage(images.containers[c.Name])
 		}
-		for _, cr := range spec.App.Cron {
+		for _, cr := range run.Cron {
 			printImage(images.cron[cr.Name])
 		}
 		for _, host := range hosts {
@@ -257,37 +276,9 @@ type builtImages struct {
 	cron       map[string]string
 }
 
-func appWith(spec *deployfile.File, images builtImages, secrets map[string]string, domain string) model.App {
-	app := spec.App
-	app.Domain = domain
-	if len(spec.Secrets) > 0 {
-		app.Secrets = make(map[string]string, len(spec.Secrets))
-		for _, name := range spec.Secrets {
-			app.Secrets[name] = secrets[name]
-		}
-	}
-	app.Containers = slices.Clone(spec.App.Containers)
-	for i, c := range app.Containers {
-		if img := images.containers[c.Name]; img != "" {
-			app.Containers[i].Image = img
-		}
-	}
-	app.Cron = slices.Clone(spec.App.Cron)
-	for i, cr := range app.Cron {
-		if src, ok := spec.CronFrom[cr.Name]; ok {
-			if img := images.containers[src]; img != "" {
-				app.Cron[i].Image = img
-			}
-		} else if img := images.cron[cr.Name]; img != "" {
-			app.Cron[i].Image = img
-		}
-	}
-	return app
-}
-
 func placeholderImages(spec *deployfile.File) builtImages {
 	var images builtImages
-	repo := registry.Name + "/" + repository(spec.App.Project, spec.App.Environment, spec.App.Name)
+	repo := registry.Name + "/" + repository(spec.Ref.Project, spec.Ref.Environment, spec.Ref.Name)
 	if len(spec.ContainerBuilds) > 0 {
 		images.containers = make(map[string]string, len(spec.ContainerBuilds))
 		for name := range spec.ContainerBuilds {
@@ -313,7 +304,7 @@ func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, sp
 		build       deployfile.Build
 	}
 	var jobs []job
-	baseRepo := repository(spec.App.Project, spec.App.Environment, spec.App.Name)
+	baseRepo := repository(spec.Ref.Project, spec.Ref.Environment, spec.Ref.Name)
 	addJobs := func(builds map[string]deployfile.Build, prefix string) {
 		for _, name := range slices.Sorted(maps.Keys(builds)) {
 			b := builds[name]
@@ -378,26 +369,36 @@ func architectures(ctx context.Context, d *clusterdir.Dir, orch orchestrator.Orc
 	return slices.Compact(arches), nil
 }
 
-func readSecrets(env Env, cmd *cli.Command, d *clusterdir.Dir, names []string) (map[string]string, error) {
-	if len(names) == 0 {
+func readSecrets(env Env, cmd *cli.Command, d *clusterdir.Dir, refs []deployfile.SecretRef) (map[string]string, error) {
+	if len(refs) == 0 {
 		return nil, nil
 	}
 	t, closeTerminal := openTerminal(env)
 	defer closeTerminal()
 	store, err := secretstore.Unlock(filepath.Join(d.Path, secretstore.FileName), keyOptions(env, cmd, t))
+	if errors.Is(err, secretstore.ErrNoStore) {
+		return nil, fmt.Errorf("%w on %s; create one with mooctl -c %s secret init", err, d.Cluster.Ref, d.Cluster.Ref)
+	}
 	if err != nil {
 		return nil, err
 	}
 	values := map[string]string{}
-	for _, name := range names {
-		s, err := store.Get(name)
+	for _, ref := range refs {
+		s, err := store.Get(ref.StoreKey)
 		if errors.Is(err, secretstore.ErrNotFound) {
-			return nil, fmt.Errorf("the secret store of %s has no secret %s; add it with mooctl -c %s secret edit", d.Cluster.Ref, name, d.Cluster.Ref)
+			storeKey := ref.StoreKey
+			if tui.Clean(storeKey) != storeKey {
+				storeKey = fmt.Sprintf("%q", storeKey)
+			}
+			if ref.Name != ref.StoreKey {
+				return nil, fmt.Errorf("the secret store of %s has no secret %s (mapped from %s); add it with mooctl -c %s secret edit", d.Cluster.Ref, storeKey, ref.Name, d.Cluster.Ref)
+			}
+			return nil, fmt.Errorf("the secret store of %s has no secret %s; add it with mooctl -c %s secret edit", d.Cluster.Ref, storeKey, d.Cluster.Ref)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("secret %s: %w", name, err)
+			return nil, err
 		}
-		values[name] = s.Value
+		values[ref.StoreKey] = s.Value
 	}
 	return values, nil
 }

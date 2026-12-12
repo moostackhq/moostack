@@ -35,7 +35,6 @@ type App struct {
 	Containers  []Container
 	Cron        []Cron
 	Routes      []Route
-	Secrets     map[string]string
 	Domain      string
 }
 
@@ -196,7 +195,7 @@ type Healthcheck struct {
 
 type Value struct {
 	Value  string
-	Secret string
+	Secret bool
 }
 
 type AppState struct {

@@ -43,13 +43,14 @@ const (
 )
 
 const (
-	maxName    = 63
-	podSuffix  = len("-") + 5
-	hashSuffix = len("-") + 10
-	timeSuffix = len("-") + 10
-	maxObject  = maxName - hashSuffix - podSuffix
-	maxCronJob = maxName - timeSuffix - podSuffix
-	maxRoute   = maxName - len(".default-host-tls")
+	maxName      = 63
+	podSuffix    = len("-") + 5
+	hashSuffix   = len("-") + 10
+	timeSuffix   = len("-") + 10
+	maxObject    = maxName - hashSuffix - podSuffix
+	maxCronJob   = maxName - timeSuffix - podSuffix
+	maxRoute     = maxName - len(".default-host-tls")
+	maxSecretKey = 253
 )
 
 var ownNamespaces = []string{"default", "cert-manager"}
@@ -66,6 +67,14 @@ func namespaceLabels(app model.AppRef) map[string]string {
 
 func secretOf(app string) string { return app + ".secrets" }
 func recordOf(app string) string { return app + ".objects" }
+
+func containerSecretKey(container, variable string) string {
+	return "container." + container + "." + variable
+}
+
+func cronSecretKey(cron, variable string) string {
+	return "cron." + cron + "." + variable
+}
 
 func tlsSecret(route, host string) string {
 	sum := sha256.Sum256([]byte(host))
@@ -318,6 +327,23 @@ func (b *Backend) Check(app model.App) error {
 	return err
 }
 
+func checkSecretKeys(env map[string]model.Value, field model.Field, target, noun string, keyOf func(string, string) string) error {
+	for _, variable := range slices.Sorted(maps.Keys(env)) {
+		if !env[variable].Secret {
+			continue
+		}
+		if key := keyOf(target, variable); len(key) > maxSecretKey {
+			return &model.ValidationError{
+				Field:   field,
+				Target:  target,
+				Item:    variable,
+				Message: fmt.Sprintf("secret key %s is longer than %d characters; shorten the %s's name or the variable's", key, maxSecretKey, noun),
+			}
+		}
+	}
+	return nil
+}
+
 func checkNames(app model.App) error {
 	if err := app.CheckFields(); err != nil {
 		return err
@@ -336,6 +362,9 @@ func checkNames(app model.App) error {
 		if c.PreStart != nil && c.Name == preStart {
 			return fmt.Errorf("containers: %s: its command before the start is named so on the cluster; name the container otherwise", c.Name)
 		}
+		if err := checkSecretKeys(c.Env, model.FieldEnv, c.Name, "container", containerSecretKey); err != nil {
+			return err
+		}
 	}
 	for _, cron := range app.Cron {
 		if len(cron.Name) > maxCronJob {
@@ -344,6 +373,9 @@ func checkNames(app model.App) error {
 				Target:  cron.Name,
 				Message: fmt.Sprintf("%s is longer than %d characters; shorten the cron job's name", cron.Name, maxCronJob),
 			}
+		}
+		if err := checkSecretKeys(cron.Env, model.FieldCronEnv, cron.Name, "cron job", cronSecretKey); err != nil {
+			return err
 		}
 	}
 	for _, r := range app.Routes {
@@ -372,8 +404,8 @@ func objectsOf(app model.App) (objects, error) {
 		"kind":       "Namespace",
 		"metadata":   map[string]any{"name": namespace(app), "labels": namespaceLabels(app.Ref())},
 	})
-	if len(app.Secrets) > 0 {
-		writeDoc(&own, secret(app))
+	if data := secretData(app); len(data) > 0 {
+		writeDoc(&own, secret(app, data))
 	}
 	for _, vol := range app.Volumes() {
 		writeDoc(&own, claim(app, vol))
@@ -484,11 +516,26 @@ func namespace(app model.App) string { return namespaceOf(app.Ref()) }
 
 func appLabels(app model.App) map[string]string { return map[string]string{appLabel: app.Name} }
 
-func secret(app model.App) any {
+func secretData(app model.App) map[string]string {
 	data := map[string]string{}
-	for name, value := range app.Secrets {
-		data[name] = base64.StdEncoding.EncodeToString([]byte(value))
+	for _, c := range app.Containers {
+		for variable, v := range c.Env {
+			if v.Secret {
+				data[containerSecretKey(c.Name, variable)] = base64.StdEncoding.EncodeToString([]byte(v.Value))
+			}
+		}
 	}
+	for _, cron := range app.Cron {
+		for variable, v := range cron.Env {
+			if v.Secret {
+				data[cronSecretKey(cron.Name, variable)] = base64.StdEncoding.EncodeToString([]byte(v.Value))
+			}
+		}
+	}
+	return data
+}
+
+func secret(app model.App, data map[string]string) any {
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Secret",
@@ -510,11 +557,11 @@ func claim(app model.App, name string) any {
 	}
 }
 
-func secretsHash(app model.App, c model.Container) string {
+func secretsHash(c model.Container) string {
 	var names []string
-	for _, v := range c.Env {
-		if v.Secret != "" && !slices.Contains(names, v.Secret) {
-			names = append(names, v.Secret)
+	for variable, v := range c.Env {
+		if v.Secret {
+			names = append(names, variable)
 		}
 	}
 	if len(names) == 0 {
@@ -523,21 +570,21 @@ func secretsHash(app model.App, c model.Container) string {
 	slices.Sort(names)
 	h := sha256.New()
 	for _, name := range names {
-		fmt.Fprintf(h, "%s=%q\n", name, app.Secrets[name])
+		fmt.Fprintf(h, "%s=%q\n", name, c.Env[name].Value)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func envVars(app model.App, m map[string]model.Value) []any {
+func envVars(app model.App, m map[string]model.Value, secretKey func(string) string) []any {
 	var out []any
 	for _, variable := range slices.Sorted(maps.Keys(m)) {
 		v := m[variable]
-		if v.Secret == "" {
+		if !v.Secret {
 			out = append(out, map[string]any{"name": variable, "value": v.Value})
 			continue
 		}
 		out = append(out, map[string]any{"name": variable, "valueFrom": map[string]any{
-			"secretKeyRef": map[string]any{"name": secretOf(app.Name), "key": v.Secret},
+			"secretKeyRef": map[string]any{"name": secretOf(app.Name), "key": secretKey(variable)},
 		}})
 	}
 	return out
@@ -562,7 +609,7 @@ func volumeSpecs(vs []model.Volume) (mounts, volumes []any) {
 	return mounts, volumes
 }
 
-func containerSpec(app model.App, name, image string, run model.Command, fallbackUser *model.User, env map[string]model.Value, mounts []any) map[string]any {
+func containerSpec(app model.App, name, image string, run model.Command, fallbackUser *model.User, env map[string]model.Value, secretKey func(string) string, mounts []any) map[string]any {
 	out := map[string]any{"name": name, "image": image}
 	if len(run.Entrypoint) > 0 {
 		out["command"] = run.Entrypoint
@@ -571,7 +618,7 @@ func containerSpec(app model.App, name, image string, run model.Command, fallbac
 		out["args"] = run.Command
 	}
 	setSecurityContext(out, cmp.Or(run.User, fallbackUser))
-	if e := envVars(app, env); len(e) > 0 {
+	if e := envVars(app, env, secretKey); len(e) > 0 {
 		out["env"] = e
 	}
 	if len(mounts) > 0 {
@@ -587,8 +634,9 @@ func containerObjects(app model.App, c model.Container) []any {
 		return map[string]any{"name": c.Name, "namespace": namespace(app), "labels": labels}
 	}
 	mounts, volumes := volumeSpecs(c.Volumes)
+	secretKey := func(v string) string { return containerSecretKey(c.Name, v) }
 	var docs []any
-	container := containerSpec(app, c.Name, c.Image, model.Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, nil, c.Env, mounts)
+	container := containerSpec(app, c.Name, c.Image, model.Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, nil, c.Env, secretKey, mounts)
 	if c.Port != 0 {
 		container["ports"] = []any{map[string]any{"containerPort": c.Port}}
 	}
@@ -602,13 +650,13 @@ func containerObjects(app model.App, c model.Container) []any {
 		pod["terminationGracePeriodSeconds"] = c.StopDelay + gracePeriod
 	}
 	if c.PreStart != nil {
-		pod["initContainers"] = []any{containerSpec(app, preStart, c.Image, *c.PreStart, c.User, c.Env, mounts)}
+		pod["initContainers"] = []any{containerSpec(app, preStart, c.Image, *c.PreStart, c.User, c.Env, secretKey, mounts)}
 	}
 	if len(volumes) > 0 {
 		pod["volumes"] = volumes
 	}
 	podMeta := map[string]any{"labels": labels}
-	if hash := secretsHash(app, c); hash != "" {
+	if hash := secretsHash(c); hash != "" {
 		podMeta["annotations"] = map[string]string{secretsAnnotation: hash}
 	}
 	strategy := map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}}
@@ -648,7 +696,8 @@ func cronObject(app model.App, cron model.Cron) map[string]any {
 	labels := appLabels(app)
 	labels[cronLabel] = cron.Name
 	mounts, volumes := volumeSpecs(cron.Volumes)
-	container := containerSpec(app, cron.Name, cron.Image, model.Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, nil, cron.Env, mounts)
+	secretKey := func(v string) string { return cronSecretKey(cron.Name, v) }
+	container := containerSpec(app, cron.Name, cron.Image, model.Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, nil, cron.Env, secretKey, mounts)
 	pod := map[string]any{
 		"restartPolicy":      "Never",
 		"enableServiceLinks": false,

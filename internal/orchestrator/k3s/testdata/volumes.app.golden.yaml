@@ -1,7 +1,10 @@
 ---
 apiVersion: v1
 data:
-  DB_PASSWORD: cA==
+  container.db.MARIADB_PASSWORD: cA==
+  container.web.DB_PASSWORD: cA==
+  cron.drupal.DB_PASSWORD: cA==
+  cron.report.DB_PASSWORD: cA==
 kind: Secret
 metadata:
   labels:
@@ -71,7 +74,7 @@ spec:
   template:
     metadata:
       annotations:
-        moostack.dev/secrets: cbfd56b4ab560dd3aad2d2a254a9c70cafc4c662a44e4e5a18d39891d6393df7
+        moostack.dev/secrets: 97ab86ccaca8262c556a5ae13bd5ee752db7bbc6f401fdfc5f421d8d8b2db47e
       labels:
         moostack.dev/app: drupal
         moostack.dev/container: db
@@ -81,7 +84,7 @@ spec:
             - name: MARIADB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  key: DB_PASSWORD
+                  key: container.db.MARIADB_PASSWORD
                   name: drupal.secrets
           image: mariadb:11.4
           name: db
@@ -150,7 +153,7 @@ spec:
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  key: DB_PASSWORD
+                  key: container.web.DB_PASSWORD
                   name: drupal.secrets
             - name: DRUPAL_HOST
               value: drupal.example.com
@@ -183,7 +186,7 @@ spec:
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  key: DB_PASSWORD
+                  key: container.web.DB_PASSWORD
                   name: drupal.secrets
             - name: DRUPAL_HOST
               value: drupal.example.com
@@ -310,7 +313,7 @@ spec:
                 - name: DB_PASSWORD
                   valueFrom:
                     secretKeyRef:
-                      key: DB_PASSWORD
+                      key: cron.drupal.DB_PASSWORD
                       name: drupal.secrets
                 - name: DRUPAL_HOST
                   value: drupal.example.com
@@ -364,7 +367,7 @@ spec:
                 - name: DB_PASSWORD
                   valueFrom:
                     secretKeyRef:
-                      key: DB_PASSWORD
+                      key: cron.report.DB_PASSWORD
                       name: drupal.secrets
                 - name: DRUPAL_HOST
                   value: drupal.example.com

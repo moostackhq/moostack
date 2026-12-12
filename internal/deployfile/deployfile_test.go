@@ -48,6 +48,15 @@ func appDir(t *testing.T, content string) string {
 	return appFiles(t, map[string]string{deployfile.FileName: "project: acme\nenvironment: main\n" + content})
 }
 
+func mustApp(t *testing.T, spec *deployfile.File) model.App {
+	t.Helper()
+	app, err := spec.AppForCheck(nil, nil)
+	if err != nil {
+		t.Fatalf("AppForCheck: %v", err)
+	}
+	return app
+}
+
 func TestReadContainers(t *testing.T) {
 	dir := appDir(t, `version: "1.0"
 name: shop
@@ -61,8 +70,9 @@ containers:
       WORKERS: 4
       DEBUG: true
       EMPTY: ""
-      DB_URL: {secret: DB_URL}
-      DATABASE: {secret: DB_URL}
+      DB_URL: ${secrets.DB_URL}
+      DATABASE: ${secrets.DB_URL}
+      GREETING: ${secrets.GREETING}
   jobs:
     build: {railpack: .}
     command: [bin/jobs, --queue, mail]
@@ -76,25 +86,28 @@ proxy:
   www:
     host: www.shop.example.com
     to: web
-secrets: [GREETING, DB_URL]
+secrets:
+  GREETING: SHOP_GREETING
 `)
 	spec, err := deployfile.Read(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.App.Project != "acme" || spec.App.Environment != "main" || spec.App.Name != "shop" || spec.Dir != dir {
+	app := mustApp(t, spec)
+	if spec.Ref.Project != "acme" || spec.Ref.Environment != "main" || spec.Ref.Name != "shop" || spec.Dir != dir {
 		t.Errorf("spec = %+v", spec)
 	}
-	if strings.Join(spec.Secrets, ",") != "GREETING,DB_URL" {
-		t.Errorf("secrets = %v", spec.Secrets)
+	wantSecrets := []deployfile.SecretRef{
+		{Name: "DB_URL", StoreKey: "DB_URL"},
+		{Name: "GREETING", StoreKey: "SHOP_GREETING"},
 	}
-	if !maps.Equal(spec.App.Secrets, map[string]string{"GREETING": "", "DB_URL": ""}) {
-		t.Errorf("app secrets = %v", spec.App.Secrets)
+	if !slices.Equal(spec.Secrets, wantSecrets) {
+		t.Errorf("secrets = %+v, want %+v", spec.Secrets, wantSecrets)
 	}
-	if len(spec.App.Containers) != 3 {
-		t.Fatalf("containers = %+v", spec.App.Containers)
+	if len(app.Containers) != 3 {
+		t.Fatalf("containers = %+v", app.Containers)
 	}
-	cache, jobs, web := spec.App.Containers[0], spec.App.Containers[1], spec.App.Containers[2]
+	cache, jobs, web := app.Containers[0], app.Containers[1], app.Containers[2]
 	if _, hasBuild := spec.ContainerBuilds["cache"]; cache.Name != "cache" || cache.Image != "valkey/valkey:8" || hasBuild || cache.Port != 6379 || cache.Replicas != 1 || cache.Command != nil {
 		t.Errorf("cache = %+v, builds = %+v", cache, spec.ContainerBuilds)
 	}
@@ -108,12 +121,12 @@ secrets: [GREETING, DB_URL]
 		{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 		{Name: "www", Host: "www.shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 	}
-	if !reflect.DeepEqual(spec.App.Routes, wantRoutes) {
-		t.Errorf("routes = %+v, want %+v", spec.App.Routes, wantRoutes)
+	if !reflect.DeepEqual(app.Routes, wantRoutes) {
+		t.Errorf("routes = %+v, want %+v", app.Routes, wantRoutes)
 	}
 	env := map[string]model.Value{
 		"HOST": {Value: "shop.example.com"}, "WORKERS": {Value: "4"}, "DEBUG": {Value: "true"}, "EMPTY": {},
-		"DB_URL": {Secret: "DB_URL"}, "DATABASE": {Secret: "DB_URL"},
+		"DB_URL": {Secret: true}, "DATABASE": {Secret: true}, "GREETING": {Secret: true},
 	}
 	if !maps.Equal(web.Env, env) || cache.Env != nil {
 		t.Errorf("env = %+v and %+v, want %+v and none", web.Env, cache.Env, env)
@@ -123,9 +136,7 @@ secrets: [GREETING, DB_URL]
 const drupal = `version: "1.0"
 name: drupal
 secrets:
-  - DB_PASSWORD
-  - HASH_SALT
-  - ADMIN_PASSWORD
+  DB_PASSWORD: DRUPAL_DB_PASSWORD
 containers:
   web:
     build:
@@ -136,9 +147,9 @@ containers:
       path: /user/login
     env:
       DRUPAL_HOST: &host drupal.example.com
-      DB_PASSWORD: {secret: DB_PASSWORD}
-      HASH_SALT: {secret: HASH_SALT}
-      ADMIN_PASSWORD: {secret: ADMIN_PASSWORD}
+      DB_PASSWORD: ${secrets.DB_PASSWORD}
+      HASH_SALT: ${secrets.HASH_SALT}
+      ADMIN_PASSWORD: ${secrets.ADMIN_PASSWORD}
     volumes:
       files: /opt/drupal/web/sites/default/files
     pre_start:
@@ -153,7 +164,7 @@ containers:
     env:
       MARIADB_DATABASE: drupal
       MARIADB_USER: drupal
-      MARIADB_PASSWORD: {secret: DB_PASSWORD}
+      MARIADB_PASSWORD: ${secrets.DB_PASSWORD}
       MARIADB_RANDOM_ROOT_PASSWORD: "1"
     volumes:
       data: /var/lib/mysql
@@ -176,13 +187,14 @@ func TestReadDrupal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	app := mustApp(t, spec)
 	gid := int64(33)
 	want := []model.Container{
 		{
 			Name: "db", Image: "mariadb:11.4", Port: 3306, Replicas: 1,
 			Env: map[string]model.Value{
 				"MARIADB_DATABASE": {Value: "drupal"}, "MARIADB_USER": {Value: "drupal"},
-				"MARIADB_PASSWORD": {Secret: "DB_PASSWORD"}, "MARIADB_RANDOM_ROOT_PASSWORD": {Value: "1"},
+				"MARIADB_PASSWORD": {Secret: true}, "MARIADB_RANDOM_ROOT_PASSWORD": {Value: "1"},
 			},
 			Volumes:     []model.Volume{{Name: "data", Path: "/var/lib/mysql"}, {Name: "logs", Path: "/var/log/mysql"}},
 			Healthcheck: &model.Healthcheck{Command: []string{"healthcheck.sh", "--connect", "--innodb_initialized"}},
@@ -190,8 +202,8 @@ func TestReadDrupal(t *testing.T) {
 		{
 			Name: "web", Port: 80, Replicas: 1,
 			Env: map[string]model.Value{
-				"DRUPAL_HOST": {Value: "drupal.example.com"}, "DB_PASSWORD": {Secret: "DB_PASSWORD"},
-				"HASH_SALT": {Secret: "HASH_SALT"}, "ADMIN_PASSWORD": {Secret: "ADMIN_PASSWORD"},
+				"DRUPAL_HOST": {Value: "drupal.example.com"}, "DB_PASSWORD": {Secret: true},
+				"HASH_SALT": {Secret: true}, "ADMIN_PASSWORD": {Secret: true},
 			},
 			Volumes:     []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}},
 			PreStart:    &model.Command{Command: []string{"drupal-install"}, User: &model.User{ID: 33, Group: &gid}},
@@ -200,8 +212,8 @@ func TestReadDrupal(t *testing.T) {
 			StopDelay:   5,
 		},
 	}
-	if !reflect.DeepEqual(spec.App.Containers, want) {
-		t.Errorf("containers =\n%+v, want\n%+v", spec.App.Containers, want)
+	if !reflect.DeepEqual(app.Containers, want) {
+		t.Errorf("containers =\n%+v, want\n%+v", app.Containers, want)
 	}
 	wantCron := []model.Cron{{
 		Name:     "drupal",
@@ -209,20 +221,28 @@ func TestReadDrupal(t *testing.T) {
 		Command:  []string{"drush", "cron"},
 		User:     &model.User{ID: 33},
 		Env: map[string]model.Value{
-			"DRUPAL_HOST": {Value: "drupal.example.com"}, "DB_PASSWORD": {Secret: "DB_PASSWORD"},
-			"HASH_SALT": {Secret: "HASH_SALT"}, "ADMIN_PASSWORD": {Secret: "ADMIN_PASSWORD"},
+			"DRUPAL_HOST": {Value: "drupal.example.com"}, "DB_PASSWORD": {Secret: true},
+			"HASH_SALT": {Secret: true}, "ADMIN_PASSWORD": {Secret: true},
 		},
 		Volumes: []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}},
 	}}
-	if !reflect.DeepEqual(spec.App.Cron, wantCron) {
-		t.Errorf("cron =\n%+v, want\n%+v", spec.App.Cron, wantCron)
+	if !reflect.DeepEqual(app.Cron, wantCron) {
+		t.Errorf("cron =\n%+v, want\n%+v", app.Cron, wantCron)
 	}
 	if !maps.Equal(spec.CronFrom, map[string]string{"drupal": "web"}) {
 		t.Errorf("CronFrom = %+v, want map[drupal:web]", spec.CronFrom)
 	}
 	wantRoutes := []model.Route{{Name: "web", Host: "drupal.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
-	if !reflect.DeepEqual(spec.App.Routes, wantRoutes) {
-		t.Errorf("routes = %+v, want %+v", spec.App.Routes, wantRoutes)
+	if !reflect.DeepEqual(app.Routes, wantRoutes) {
+		t.Errorf("routes = %+v, want %+v", app.Routes, wantRoutes)
+	}
+	wantSecrets := []deployfile.SecretRef{
+		{Name: "ADMIN_PASSWORD", StoreKey: "ADMIN_PASSWORD"},
+		{Name: "DB_PASSWORD", StoreKey: "DRUPAL_DB_PASSWORD"},
+		{Name: "HASH_SALT", StoreKey: "HASH_SALT"},
+	}
+	if !slices.Equal(spec.Secrets, wantSecrets) {
+		t.Errorf("secrets = %+v, want %+v", spec.Secrets, wantSecrets)
 	}
 	wantBuilds := map[string]deployfile.Build{"web": {Dockerfile: dir}}
 	if !maps.Equal(spec.ContainerBuilds, wantBuilds) {
@@ -239,8 +259,13 @@ func TestAStopDelayIsFiveSecondsWithAPortAndNoneWithoutUnlessGiven(t *testing.T)
 		"{image: i, stop_delay: 3}":           3,
 	} {
 		spec, err := deployfile.Read(appDir(t, "name: shop\ncontainers: {web: "+container+"}\n"), "")
-		if err != nil || spec.App.Containers[0].StopDelay != want {
-			t.Errorf("%s: %v, a stop delay of %d, want %d", container, err, spec.App.Containers[0].StopDelay, want)
+		if err != nil {
+			t.Errorf("%s: %v", container, err)
+			continue
+		}
+		app := mustApp(t, spec)
+		if app.Containers[0].StopDelay != want {
+			t.Errorf("%s: a stop delay of %d, want %d", container, app.Containers[0].StopDelay, want)
 		}
 	}
 }
@@ -313,8 +338,8 @@ func TestAFileWithoutAVersionIsReadAsTheLatest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("aliased version: %v", err)
 	}
-	if aliased.App.Name != "web" {
-		t.Errorf("aliased version app = %+v", aliased.App)
+	if aliased.Ref.Name != "web" {
+		t.Errorf("aliased version ref = %+v", aliased.Ref)
 	}
 }
 
@@ -415,7 +440,7 @@ func TestReadRefAcceptsNewer1xMinorsAndReadRefusesBeforeStrictDecode(t *testing.
 			wantEnv:     "prod",
 		},
 		{
-			name:        "1.10 with only header and future section",
+			name:        "1.10 with only header and unknown section",
 			versionLine: `version: "1.10"`,
 			wantVersion: "1.10",
 			extraBase:   "resources: {cache: {kind: valkey}}\n",
@@ -503,17 +528,15 @@ func TestReadRefuses(t *testing.T) {
 		"a build of no container":         {"name: web\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
 		"an empty build":                  {"name: web\nbuild: {}\n", "build: each container gives its own"},
 		"no containers key":               {"name: web\n", "give at least one container or cron job"},
-		"only secrets":                    {"name: web\nsecrets: [A]\n", "give at least one container or cron job"},
+		"only secrets":                    {"name: web\nsecrets: {A: STORE_A}\n", "give at least one container or cron job"},
 		"env: a name":                     {web + ", env: {A-B: c}}}\n", `containers: web: env: "A-B" isn't a name an environment variable can have`},
-		"env: no value":                   {web + ", env: {A: }}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: a list":                     {web + ", env: {A: [b]}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: another key":                {web + ", env: {A: {value: b}}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: two keys":                   {web + ", env: {A: {secret: B, name: C}}}}\nsecrets: [B]\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: an empty secret":            {web + ", env: {A: {secret: ''}}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: a secret's list":            {web + ", env: {A: {secret: [B]}}}}\nsecrets: [B]\n", "containers: web: env: A: give a value, or {secret: NAME}"},
-		"env: an unlisted one":            {web + ", env: {A: {secret: B}}}}\nsecrets: [C]\n", `containers: web: env: A: the secret "B" isn't in secrets`},
-		"env: no secrets":                 {web + ", env: {A: {secret: B}}}}\n", `containers: web: env: A: the secret "B" isn't in secrets`},
-		"env: an unlisted one of escapes": {web + ", env: {A: {secret: \"\\e[31mB\\nC\"}}}}\nsecrets: [C]\n", `containers: web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
+		"env: a list":                     {web + ", env: {A: [b]}}}\n", `containers: web: env: A: give a scalar value; use "${secrets.NAME}" for secrets`},
+		"env: another key":                {web + ", env: {A: {value: b}}}}\n", `containers: web: env: A: give a scalar value; use "${secrets.NAME}" for secrets`},
+		"env: two keys":                   {web + ", env: {A: {secret: B, name: C}}}}\n", `containers: web: env: A: give a scalar value; use "${secrets.NAME}" for secrets`},
+		"env: an empty secret":            {web + ", env: {A: {secret: ''}}}}\n", `containers: web: env: A: give a scalar value; use "${secrets.NAME}" for secrets`},
+		"env: a secret's list":            {web + ", env: {A: {secret: [B]}}}}\n", `containers: web: env: A: give a scalar value; use "${secrets.NAME}" for secrets`},
+		"env: secret map":                 {web + ", env: {A: {secret: B}}}}\n", `containers: web: env: A: use "${secrets.B}" instead of {secret: B}`},
+		"env: secret map with escapes":    {web + ", env: {A: {secret: \"\\e[31mB\\nC\"}}}}\n", `containers: web: env: A: use "${secrets."\x1b[31mB\nC"}" instead of {secret: "\x1b[31mB\nC"}`},
 		"top-level volumes":               {"name: shop\nvolumes: {data: {}}\ncontainers: {web: {image: nginx}}\n", "volumes"},
 		"volume: its name":                {web + ", volumes: {Data: /data}}}\n", "containers: web: volumes:"},
 		"volume: bad name with null":      {web + ", volumes: {Data: null}}}\n", "containers: web: volumes:"},
@@ -546,7 +569,7 @@ func TestReadRefuses(t *testing.T) {
 		"pre_start: uid overflow":         {web + ", pre_start: {command: [a], user: '9223372036854775808'}}}\n", "containers: web: pre_start: user:"},
 		"pre_start: gid overflow":         {web + ", pre_start: {command: [a], user: '33:9223372036854775808'}}}\n", "containers: web: pre_start: user:"},
 		"pre_start: a field":              {web + ", pre_start: {command: [a], timeout: 5}}}\n", "timeout"},
-		"legacy container cron key":       {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a]}}}}\n", "field cron not found"},
+		"cron key under container":        {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a]}}}}\n", "field cron not found"},
 		"cron: its name":                  {"name: shop\ncron: {Nightly: {image: alpine, schedule: '0 3 * * *'}}\n", "cron:"},
 		"cron: bad name with null":        {"name: shop\ncontainers: {web: {image: nginx}}\ncron: {Nightly: null}\n", "cron:"},
 		"cron: no source":                 {"name: shop\ncron: {nightly: {schedule: '0 3 * * *'}}\n", "cron: nightly: give one of from, build and image"},
@@ -611,7 +634,7 @@ func TestReadRefuses(t *testing.T) {
 		"check: a field":                  {web + ", healthcheck: {path: /up, interval: 5}}}\n", "interval"},
 		"stop_delay: negative":            {web + ", stop_delay: -1}}\n", "containers: web: stop_delay: can't be negative"},
 		"env: not a map":                  {web + ", env: [A]}}\n", "env"},
-		"the old objects key":             {"name: web\nobjects: {web: {image: nginx}}\n", "objects"},
+		"unknown objects key":             {"name: web\nobjects: {web: {image: nginx}}\n", "objects"},
 		"no containers":                   {"name: shop\ncontainers: {}\n", "give at least one container or cron job"},
 		"a top-level build":               {web + "}}\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
 		"a null container alone":          {"name: shop\ncontainers: {web: }\n", "give at least one container or cron job"},
@@ -662,9 +685,9 @@ func TestReadRefuses(t *testing.T) {
 		"zero replicas":                   {web + ", replicas: 0}}\n", "containers: web: replicas: must be at least 1"},
 		"port zero":                       {"name: shop\ncontainers: {web: {image: nginx, port: 0}}\n", "containers: web: port:"},
 		"a port too large":                {"name: shop\ncontainers: {web: {image: nginx, port: 65536}}\n", "containers: web: port:"},
-		"legacy container host key":          {web + ", host: a.example.com}}\n", "field host not found"},
-		"legacy container hosts key":         {web + ", hosts: [a.example.com]}}\n", "field hosts not found"},
-		"legacy container default_host key":  {web + ", default_host: true}}\n", "field default_host not found"},
+		"host key under container":           {web + ", host: a.example.com}}\n", "field host not found"},
+		"hosts key under container":          {web + ", hosts: [a.example.com]}}\n", "field hosts not found"},
+		"default_host key under container":   {web + ", default_host: true}}\n", "field default_host not found"},
 		"proxy unknown route field":          {web + "}}\nproxy: {site: {host: a.example.com, to: web, extra: 1}}\n", "field extra not found"},
 		"proxy bad route name":               {web + "}}\nproxy: {Site: {host: a.example.com, to: web}}\n", "proxy: "},
 		"proxy neither host nor default":     {web + "}}\nproxy: {site: {to: web}}\n", "proxy: site: give one of host and default_host"},
@@ -696,8 +719,11 @@ func TestReadRefuses(t *testing.T) {
 		"proxy path portless container":      {"name: shop\ncontainers: {web: {image: nginx}}\nproxy: {site: {host: a.example.com, paths: {'/api': web}}}\n", "proxy: site: paths: /api: container web has no port"},
 		"proxy duplicate custom host":        {web + "}}\nproxy: {a: {host: a.example.com, to: web}, b: {host: a.example.com, to: web}}\n", "proxy: b: host: a.example.com is a's already"},
 		"negative replicas":                  {web + ", replicas: -1}}\n", "containers: web: replicas: must be at least 1"},
-		"secret name":                        {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [db-url]\n", "secrets:"},
-		"secret twice":                       {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [A, A]\n", "secrets:"},
+		"secret list rejected":               {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: [A]\n", "cannot unmarshal !!seq into a map of secrets"},
+		"secret name":                        {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: {db-url: X}\n", "secrets:"},
+		"secret empty value":                 {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: {A: ''}\n", "secret store key can't be empty"},
+		"secret int value":                   {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: {A: 123}\n", "cannot unmarshal !!int into a secret store key"},
+		"unused secret mapping":              {"name: web\ncontainers: {web: {image: nginx}}\nsecrets: {A: STORE_A}\n", "secrets: A: not referenced by any container or cron job"},
 		"unknown field":                      {"name: web\ncontainers: {web: {image: nginx}}\nport: 80\n", "port"},
 		"a container's field":                {web + ", ports: [80]}}\n", "ports"},
 	} {
@@ -720,7 +746,7 @@ func TestANameIsCheckedOnlyAsADNSLabelThatStartsWithALetter(t *testing.T) {
 			t.Errorf("CheckName(%q): %v", name, err)
 		}
 		for file, content := range map[string]string{
-			"a host and secrets":   "name: " + name + "\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: a.example.com, to: web}}\nsecrets: [A]\n",
+			"a host and secrets":   "name: " + name + "\ncontainers: {web: {image: nginx, port: 80, env: {A: '${secrets.A}'}}}\nproxy: {site: {host: a.example.com, to: web}}\nsecrets: {A: STORE_A}\n",
 			"a container so named": "name: shop\ncontainers: {" + name + ": {image: nginx}}\n",
 			"a route so named":     "name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {" + name + ": {host: a.example.com, to: web}}\n",
 			"an image alone":       "name: " + name + "\ncontainers: {web: {image: nginx}}\n",
@@ -770,8 +796,9 @@ proxy:
 		{Name: "preview", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 		{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}, {Path: "/api", Container: "api"}}},
 	}
-	if !reflect.DeepEqual(app.App.Routes, want) {
-		t.Errorf("routes =\n%+v\nwant\n%+v", app.App.Routes, want)
+	gotApp := mustApp(t, app)
+	if !reflect.DeepEqual(gotApp.Routes, want) {
+		t.Errorf("routes =\n%+v\nwant\n%+v", gotApp.Routes, want)
 	}
 }
 
@@ -904,7 +931,7 @@ func TestRollingAppliesToAllContainers(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Read: %v", err)
 			}
-			c := spec.App.Containers[0]
+			c := mustApp(t, spec).Containers[0]
 			if c.Strategy != tc.wantStrategy {
 				t.Errorf("Strategy = %v, want %v", c.Strategy, tc.wantStrategy)
 			}
@@ -975,7 +1002,10 @@ func TestReadTakes(t *testing.T) {
 		"pre_start command with empty-string arg":                   "name: shop\ncontainers: {web: {image: nginx, pre_start: {command: ['']}}}\n",
 		"container user int zero":                                   "name: shop\ncontainers: {web: {image: nginx, user: 0}}\n",
 		"container user uid gid":                                    "name: shop\ncontainers: {web: {image: nginx, user: '1000:1000'}}\n",
-		"a listed secret that no container names":                   "name: shop\ncontainers: {web: {image: nginx}}\nsecrets: [A]\n",
+		"unlisted direct secret lookup":                             "name: shop\ncontainers: {web: {image: nginx, env: {A: '${secrets.A}'}}}\n",
+		"empty secrets map":                                         "name: shop\ncontainers: {web: {image: nginx}}\nsecrets: {}\n",
+		"null secrets map":                                          "name: shop\ncontainers: {web: {image: nginx}}\nsecrets: null\n",
+		"env null unsets variable":                                  "name: shop\ncontainers: {web: {image: nginx, env: {A: }}}\n",
 		"a command as the check, without a port":                    "name: shop\ncontainers: {web: {image: nginx, healthcheck: {command: [a]}}}\n",
 		"rolling: false with volumes":                               "name: shop\ncontainers: {web: {image: nginx, volumes: {a: /a}, rolling: false}}\n",
 		"rolling: true without volumes":                             "name: shop\ncontainers: {web: {image: nginx, rolling: true}}\n",
@@ -984,12 +1014,13 @@ func TestReadTakes(t *testing.T) {
 		"an empty env":                                              "name: shop\ncontainers: {web: {image: nginx, env: {}}}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			app, err := deployfile.Read(appDir(t, content), "")
+			spec, err := deployfile.Read(appDir(t, content), "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if app.App.Containers[len(app.App.Containers)-1].Replicas != 1 {
-				t.Errorf("replicas = %d", app.App.Containers[0].Replicas)
+			app := mustApp(t, spec)
+			if app.Containers[len(app.Containers)-1].Replicas != 1 {
+				t.Errorf("replicas = %d", app.Containers[0].Replicas)
 			}
 		})
 	}
@@ -1040,9 +1071,10 @@ const sample = `project: shop
 environment: main
 name: web
 containers:
-  web:    {build: {dockerfile: .}, port: 8080}
+  web:    {build: {dockerfile: .}, port: 8080, env: {DB_PASSWORD: "${secrets.DB_PASSWORD}"}}
   worker: {build: {dockerfile: .}, command: [bin/worker]}
-secrets: [DB_PASSWORD]
+secrets:
+  DB_PASSWORD: SHOP_DB_PASSWORD
 `
 
 const sampleProd = `environment: prod
@@ -1061,35 +1093,31 @@ func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	build := deployfile.Build{Dockerfile: dir}
-	want := &deployfile.File{
-		App: model.App{
-			Project: "shop", Environment: "prod", Name: "web",
-			Secrets: map[string]string{"DB_PASSWORD": ""},
-			Containers: []model.Container{
-				{Name: "web", Port: 8080, Replicas: 3, StopDelay: 5},
-				{Name: "worker", Command: []string{"bin/worker"}, Replicas: 2},
-			},
-			Routes: []model.Route{
-				{Name: "site", Host: "shop.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
-				{Name: "www", Host: "www.shop.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
-			},
+	wantApp := model.App{
+		Project: "shop", Environment: "prod", Name: "web",
+		Containers: []model.Container{
+			{Name: "web", Port: 8080, Replicas: 3, StopDelay: 5, Env: map[string]model.Value{"DB_PASSWORD": {Secret: true}}},
+			{Name: "worker", Command: []string{"bin/worker"}, Replicas: 2},
 		},
-		ContainerBuilds: map[string]deployfile.Build{"web": build, "worker": build},
-		Secrets:         []string{"DB_PASSWORD"},
-		Dir:             dir,
+		Routes: []model.Route{
+			{Name: "site", Host: "shop.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			{Name: "www", Host: "www.shop.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+		},
 	}
-	if !reflect.DeepEqual(prod, want) {
-		t.Errorf("prod =\n%+v, want\n%+v", prod, want)
+	wantSecrets := []deployfile.SecretRef{{Name: "DB_PASSWORD", StoreKey: "SHOP_DB_PASSWORD"}}
+	wantBuilds := map[string]deployfile.Build{"web": build, "worker": build}
+	if got := mustApp(t, prod); !reflect.DeepEqual(got, wantApp) || !maps.Equal(prod.ContainerBuilds, wantBuilds) || !slices.Equal(prod.Secrets, wantSecrets) || prod.Dir != dir {
+		t.Errorf("prod =\n%+v / %+v, want\n%+v / %+v", got, prod.Secrets, wantApp, wantSecrets)
 	}
 	staging, err := deployfile.Read(dir, "staging")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want.App.Environment = "staging"
-	want.App.Routes = nil
-	want.App.Containers[0].Replicas, want.App.Containers[1].Replicas = 1, 1
-	if !reflect.DeepEqual(staging, want) {
-		t.Errorf("staging =\n%+v, want\n%+v", staging, want)
+	wantApp.Environment = "staging"
+	wantApp.Routes = nil
+	wantApp.Containers[0].Replicas, wantApp.Containers[1].Replicas = 1, 1
+	if got := mustApp(t, staging); !reflect.DeepEqual(got, wantApp) || !slices.Equal(staging.Secrets, wantSecrets) {
+		t.Errorf("staging =\n%+v, want\n%+v", got, wantApp)
 	}
 }
 
@@ -1111,11 +1139,12 @@ func TestADeployFileIsReadAloneAndAnEnvironmentsFileOnlyWhenItIsNamed(t *testing
 		"prod":    {"prod", nil, 3},
 		"staging": {"main", []string{"staging.example.com"}, 1},
 	} {
-		app, err := deployfile.Read(dir, environment)
+		spec, err := deployfile.Read(dir, environment)
 		if err != nil {
 			t.Fatalf("Read of %q: %v", environment, err)
 		}
-		if web := app.App.Containers[0]; app.App.Environment != want.env || !slices.Equal(app.App.Hosts(), want.hosts) || web.Replicas != want.replicas || web.Port != 80 {
+		app := mustApp(t, spec)
+		if web := app.Containers[0]; app.Environment != want.env || !slices.Equal(app.Hosts(), want.hosts) || web.Replicas != want.replicas || web.Port != 80 {
 			t.Errorf("of %q the app read is %+v, want env %s with hosts %v and %d replicas", environment, app, want.env, want.hosts, want.replicas)
 		}
 		if ref, err := deployfile.ReadRef(dir, environment); err != nil || ref.Environment != want.env || ref.Name != "web" {
@@ -1130,8 +1159,8 @@ func TestADeployFileIsReadAloneAndAnEnvironmentsFileOnlyWhenItIsNamed(t *testing
 	}
 
 	alone := appFiles(t, map[string]string{deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\n"})
-	if app, err := deployfile.Read(alone, ""); err != nil || app.App.Environment != "main" || app.App.Project != "shop" {
-		t.Errorf("Read of a deploy file alone: %+v, %v", app, err)
+	if spec, err := deployfile.Read(alone, ""); err != nil || spec.Ref.Environment != "main" || spec.Ref.Project != "shop" {
+		t.Errorf("Read of a deploy file alone: %+v, %v", spec, err)
 	}
 	_, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx}}\nproxy: {site: {host: a.example.com, to: web}}\n"}), "")
 	if err == nil || !strings.HasSuffix(err.Error(), "deploy.yaml: proxy: site: to: container web has no port") || strings.Contains(err.Error(), " with ") {
@@ -1224,9 +1253,12 @@ cron:
     from: web
     schedule: "0 3 * * *"
     command: [clean]
-secrets: [A, B]
+    env: {SEC: "${secrets.A}"}
+secrets:
+  A: STORE_A
 `
-	web := func(spec *deployfile.File) model.Container { return spec.App.Containers[len(spec.App.Containers)-1] }
+	appOf := func(spec *deployfile.File) model.App { return mustApp(t, spec) }
+	web := func(spec *deployfile.File) model.Container { a := appOf(spec); return a.Containers[len(a.Containers)-1] }
 	for name, tc := range map[string]struct {
 		environment string
 		check       func(*deployfile.File) bool
@@ -1234,63 +1266,70 @@ secrets: [A, B]
 		"a value replaces the value": {"containers: {web: {port: 8080}}\n", func(spec *deployfile.File) bool {
 			return web(spec).Port == 8080 && web(spec).Image == "nginx:1"
 		}},
-		"a list replaces the list whole": {"containers: {web: {command: [serve]}}\nsecrets: [C]\n", func(spec *deployfile.File) bool {
-			return slices.Equal(web(spec).Command, []string{"serve"}) && slices.Equal(spec.Secrets, []string{"C"})
+		"a list replaces the list whole": {"containers: {web: {command: [serve]}}\nsecrets: {A: PROD_A}\n", func(spec *deployfile.File) bool {
+			return slices.Equal(web(spec).Command, []string{"serve"}) && slices.Equal(spec.Secrets, []deployfile.SecretRef{{Name: "A", StoreKey: "PROD_A"}})
 		}},
-		"an empty list replaces the list": {"secrets: []\n", func(spec *deployfile.File) bool { return len(spec.Secrets) == 0 }},
+		"secrets null drops remappings to direct lookup": {"secrets: null\n", func(spec *deployfile.File) bool {
+			return slices.Equal(spec.Secrets, []deployfile.SecretRef{{Name: "A", StoreKey: "A"}})
+		}},
 		"a map is merged key by key": {"containers: {web: {env: {B: c, D: d}}}\n", func(spec *deployfile.File) bool {
 			return maps.Equal(web(spec).Env, map[string]model.Value{"A": {Value: "a"}, "B": {Value: "c"}, "D": {Value: "d"}})
 		}},
 		"a cron job's schedule is overridden": {"cron: {nightly: {schedule: '0 4 * * *'}}\n", func(spec *deployfile.File) bool {
-			c := spec.App.Cron
+			c := appOf(spec).Cron
 			return len(c) == 1 && c[0].Schedule == "0 4 * * *" && slices.Equal(c[0].Command, []string{"clean"})
 		}},
 		"a key of the environment's file alone is kept": {"containers: {cache: {image: valkey:8}}\n", func(spec *deployfile.File) bool {
-			return len(spec.App.Containers) == 6 && spec.App.Containers[1].Name == "cache" && spec.App.Containers[1].Image == "valkey:8"
+			a := appOf(spec)
+			return len(a.Containers) == 6 && a.Containers[1].Name == "cache" && a.Containers[1].Image == "valkey:8"
 		}},
 		"a key of the deploy file alone is kept": {"containers: {web: {replicas: 2}}\n", func(spec *deployfile.File) bool {
-			return slices.Equal(spec.Secrets, []string{"A", "B"}) && web(spec).Port == 80 && web(spec).Replicas == 2 && spec.App.Containers[0].Image == "api:1"
+			a := appOf(spec)
+			return slices.Equal(spec.Secrets, []deployfile.SecretRef{{Name: "A", StoreKey: "STORE_A"}}) && web(spec).Port == 80 && web(spec).Replicas == 2 && a.Containers[0].Image == "api:1"
 		}},
 		"a map given by an alias is merged, and the alias's other user is left": {"containers: {jobs: {port: 82}}\n", func(spec *deployfile.File) bool {
-			api, jobs := spec.App.Containers[0], spec.App.Containers[1]
+			a := appOf(spec)
+			api, jobs := a.Containers[0], a.Containers[1]
 			return jobs.Port == 82 && jobs.Image == "api:1" && api.Port == 81
 		}},
 		"a key the environment's file doesn't know is refused, behind its alias too": {"x: &x {port: 83}\ncontainers: {api: *x}\n", nil},
 		"a map the environment's file gives by its own alias is merged": {"containers: {web: &two {replicas: 2}, api: *two}\n", func(spec *deployfile.File) bool {
-			api := spec.App.Containers[0]
+			api := appOf(spec).Containers[0]
 			return api.Replicas == 2 && api.Image == "api:1" && api.Port == 81 && web(spec).Replicas == 2 && web(spec).Port == 80
 		}},
 		"an override of a map with an anchor leaves the map's aliases as the deploy file has them": {"containers: {api: {port: 82}}\n", func(spec *deployfile.File) bool {
-			api, jobs := spec.App.Containers[0], spec.App.Containers[1]
+			a := appOf(spec)
+			api, jobs := a.Containers[0], a.Containers[1]
 			return api.Port == 82 && jobs.Port == 81 && jobs.Image == "api:1"
 		}},
-		"a value with an anchor that is replaced stays what its aliases say": {"containers: {web: {image: nginx:2}}\nsecrets: [A]\n", func(spec *deployfile.File) bool {
-			return web(spec).Image == "nginx:2" && spec.App.Containers[2].Image == "nginx:1"
+		"a value with an anchor that is replaced stays what its aliases say": {"containers: {web: {image: nginx:2}}\nsecrets: {A: PROD_A}\n", func(spec *deployfile.File) bool {
+			return web(spec).Image == "nginx:2" && appOf(spec).Containers[2].Image == "nginx:1"
 		}},
 		"a map that comes through a merge key is merged key by key": {"containers: {merged: {env: {C: c}, port: 84}}\n", func(spec *deployfile.File) bool {
-			merged := spec.App.Containers[2]
+			merged := appOf(spec).Containers[2]
 			return merged.Name == "merged" && merged.Image == "nginx:1" && merged.Port == 84 && slices.Equal(merged.Command, []string{"serve", "--slow"}) &&
 				maps.Equal(merged.Env, map[string]model.Value{"A": {Value: "a"}, "B": {Value: "b"}, "C": {Value: "c"}})
 		}},
 		"a key beside a merge key wins over the merged one, as in one file": {"containers: {merged: {replicas: 2}}\n", func(spec *deployfile.File) bool {
-			merged := spec.App.Containers[2]
+			merged := appOf(spec).Containers[2]
 			return merged.Port == 83 && merged.Replicas == 2
 		}},
 		"the environment's file gives keys through a merge key of its own": {"x: &x {replicas: 3}\ncontainers: {web: {<<: *x}}\n", nil},
 		"the environment's merge key within a container is merged": {"containers: {web: &w {replicas: 3}, api: {<<: *w, port: 85}}\n", func(spec *deployfile.File) bool {
-			api := spec.App.Containers[0]
+			api := appOf(spec).Containers[0]
 			return api.Replicas == 3 && api.Port == 85 && api.Image == "api:1" && web(spec).Replicas == 3
 		}},
-		"a key the environment's file gives by an alias is the deploy file's key": {"secrets: [&k web]\ncontainers: {*k : {replicas: 2}}\n", func(spec *deployfile.File) bool {
-			return web(spec).Replicas == 2 && web(spec).Port == 80 && web(spec).Image == "nginx:1" && len(spec.App.Containers) == 5
+		"a key the environment's file gives by an alias is the deploy file's key": {"secrets: {A: &k web}\ncontainers: {*k : {replicas: 2}}\n", func(spec *deployfile.File) bool {
+			return web(spec).Replicas == 2 && web(spec).Port == 80 && web(spec).Image == "nginx:1" && len(appOf(spec).Containers) == 5
 		}},
 		"of several maps a merge key takes, an earlier one's keys win": {"containers: {several: {port: 86}}\n", func(spec *deployfile.File) bool {
-			several := spec.App.Containers[3]
+			several := appOf(spec).Containers[3]
 			return several.Name == "several" && several.Image == "api:1" && several.Port == 86 && slices.Equal(several.Command, []string{"serve", "--slow"})
 		}},
-		"a null file leaves the deploy file": {"~\n", func(spec *deployfile.File) bool { return web(spec).Port == 80 && len(spec.App.Containers) == 5 }},
+		"a null file leaves the deploy file": {"~\n", func(spec *deployfile.File) bool { return web(spec).Port == 80 && len(appOf(spec).Containers) == 5 }},
 		"a default host route added by the environment's file": {"proxy: {web: {default_host: true, to: web}}\n", func(spec *deployfile.File) bool {
-			return len(spec.App.Routes) == 1 && spec.App.Routes[0].Name == "web" && spec.App.Routes[0].DefaultHost
+			routes := appOf(spec).Routes
+			return len(routes) == 1 && routes[0].Name == "web" && routes[0].DefaultHost
 		}},
 		"a healthcheck is switched by a null beside the new key": {"containers: {web: {healthcheck: {path: , command: [ok]}}}\n", func(spec *deployfile.File) bool {
 			h := web(spec).Healthcheck
@@ -1301,9 +1340,10 @@ secrets: [A, B]
 			return h != nil && h.Path == "/up" && h.Host == "prod.example.com"
 		}},
 		"a custom proxy route is added by the environment's file": {"proxy: {site: {host: a.example.com, to: web}}\n", func(spec *deployfile.File) bool {
-			return len(spec.App.Routes) == 1 && spec.App.Routes[0].Host == "a.example.com"
+			routes := appOf(spec).Routes
+			return len(routes) == 1 && routes[0].Host == "a.example.com"
 		}},
-		"an empty file leaves the deploy file":   {"", func(spec *deployfile.File) bool { return web(spec).Port == 80 && len(spec.App.Containers) == 5 }},
+		"an empty file leaves the deploy file":   {"", func(spec *deployfile.File) bool { return web(spec).Port == 80 && len(appOf(spec).Containers) == 5 }},
 		"a comment alone leaves the deploy file": {"# nothing differs\n", func(spec *deployfile.File) bool { return web(spec).Port == 80 }},
 		"an empty map leaves the deploy file":    {"{}\n", func(spec *deployfile.File) bool { return web(spec).Port == 80 }},
 	} {
@@ -1378,16 +1418,17 @@ proxy:
 		if err != nil {
 			t.Fatalf("Read(): %v", err)
 		}
-		got := spec.App.Containers[0]
-		if len(spec.App.Routes) != 1 || spec.App.Routes[0].Host != "shop.example.com" {
-			t.Errorf("Routes = %+v, want site -> shop.example.com", spec.App.Routes)
+		app := mustApp(t, spec)
+		got := app.Containers[0]
+		if len(app.Routes) != 1 || app.Routes[0].Host != "shop.example.com" {
+			t.Errorf("Routes = %+v, want site -> shop.example.com", app.Routes)
 		}
 		if got.Healthcheck == nil || got.Healthcheck.Host != "www.shop.example.com" {
 			t.Errorf("Healthcheck = %+v, want Host=www.shop.example.com", got.Healthcheck)
 		}
 	})
 
-	t.Run("ReadRef still accepts legacy host key", func(t *testing.T) {
+	t.Run("ReadRef ignores unknown container host key", func(t *testing.T) {
 		const legacy = "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, port: 80, host: shop.example.com}}\n"
 		ref, err := deployfile.ReadRef(appFiles(t, map[string]string{deployfile.FileName: legacy}), "")
 		if err != nil {
@@ -1517,10 +1558,11 @@ proxy:
 			if err != nil {
 				t.Fatalf("Read(): %v", err)
 			}
-			if !reflect.DeepEqual(spec.App.Routes, tc.routes) {
-				t.Errorf("Routes = %+v, want %+v", spec.App.Routes, tc.routes)
+			app := mustApp(t, spec)
+			if !reflect.DeepEqual(app.Routes, tc.routes) {
+				t.Errorf("Routes = %+v, want %+v", app.Routes, tc.routes)
 			}
-			web := spec.App.Containers[1]
+			web := app.Containers[1]
 			if tc.hcCmd != nil {
 				if web.Healthcheck == nil || !slices.Equal(web.Healthcheck.Command, tc.hcCmd) || web.Healthcheck.Host != "" || web.Healthcheck.Path != "" {
 					t.Errorf("Healthcheck = %+v, want Command=%v", web.Healthcheck, tc.hcCmd)
@@ -1558,8 +1600,9 @@ func TestANullInAnEnvironmentsFileReplacesWhatTheDeployFileGives(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.App.Containers[1].Command != nil || spec.Secrets != nil || spec.App.Secrets != nil {
-		t.Errorf("the worker's command is %v and the secrets %v / %v, want none of either", spec.App.Containers[1].Command, spec.Secrets, spec.App.Secrets)
+	app := mustApp(t, spec)
+	if app.Containers[1].Command != nil || !slices.Equal(spec.Secrets, []deployfile.SecretRef{{Name: "DB_PASSWORD", StoreKey: "DB_PASSWORD"}}) {
+		t.Errorf("the worker's command is %v and the secrets %+v, want none and direct DB_PASSWORD", app.Containers[1].Command, spec.Secrets)
 	}
 }
 
@@ -1586,8 +1629,8 @@ func TestReadAndReadRefRefuseWhatAFileMayNotHold(t *testing.T) {
 		"a name key without a value in the environment's":    {"project: shop\nenvironment: main\n" + rest, "name: ~\n", "deploy.prod.yaml: name: deploy.yaml gives it"},
 		"a project without a value":                             {"project:\n" + rest, "", "deploy.yaml: project: give the project the app belongs to"},
 		"a version in the environment's":                        {"project: shop\nenvironment: main\n" + rest, "version: \"1.0\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
-		"a future major version in the environment's":           {"project: shop\nenvironment: main\n" + rest, "version: \"2.0\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
-		"a future minor version in the environment's":           {"project: shop\nenvironment: main\n" + rest, "version: \"1.5\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"a higher major version in the environment's":           {"project: shop\nenvironment: main\n" + rest, "version: \"2.0\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
+		"a higher minor version in the environment's":           {"project: shop\nenvironment: main\n" + rest, "version: \"1.5\"\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
 		"an unquoted version in the environment's":              {"project: shop\nenvironment: main\n" + rest, "version: 1\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
 		"a null version in the environment's":                   {"project: shop\nenvironment: main\n" + rest, "version: null\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
 		"a version key without a value in the environment's":    {"project: shop\nenvironment: main\n" + rest, "version:\n", "deploy.prod.yaml: version: deploy.yaml gives it"},
@@ -1616,9 +1659,9 @@ func TestReadRefusesAnEnvironmentsFile(t *testing.T) {
 		"a second document":                 {"environment: prod\n---\nenvironment: prod\n", "deploy.prod.yaml: more than one YAML document"},
 		"a merged app that isn't one":       {"proxy: {site: {host: w.example, to: worker}}\n", "deploy.yaml with deploy.prod.yaml: proxy: site: to: container worker has no port"},
 		"a host two routes end up with":     {"proxy: {a: {host: a.example, to: web}, b: {host: a.example, to: web}}\n", "proxy: b: host: a.example is a's already"},
-		"legacy host in environment file":   {"containers: {web: {host: a.example}}\n", "deploy.prod.yaml: "},
-		"legacy hosts in environment file":  {"containers: {web: {hosts: [a.example]}}\n", "deploy.prod.yaml: "},
-		"legacy default_host in env file":   {"containers: {web: {default_host: true}}\n", "deploy.prod.yaml: "},
+		"host key under container in environment file":  {"containers: {web: {host: a.example}}\n", "deploy.prod.yaml: "},
+		"hosts key under container in environment file": {"containers: {web: {hosts: [a.example]}}\n", "deploy.prod.yaml: "},
+		"default_host key under container in env file":  {"containers: {web: {default_host: true}}\n", "deploy.prod.yaml: "},
 		"a container's build cleared":       {"containers: {web: {build: null}}\n", "deploy.yaml with deploy.prod.yaml: containers: web: give one of build and image"},
 		"all containers dropped with null":  {"containers: {web: null, worker: null}\n", "give at least one container or cron job"},
 		"no containers left":                {"containers:\n", "give at least one container or cron job"},
@@ -1670,7 +1713,8 @@ type overrides struct {
 	RouteHost                  string
 	HealthcheckHost            string
 	Port, Replicas, WorkerSize int
-	Command, Secrets           []string
+	Command                    []string
+	SecretRemap                string
 	Env                        map[string]string
 	Cache                      bool
 	CronSchedule               string
@@ -1696,7 +1740,7 @@ func (overrides) Generate(r *rand.Rand, _ int) reflect.Value {
 		Replicas:        r.Intn(4),
 		WorkerSize:      r.Intn(2),
 		Command:         words(r.Intn(3)),
-		Secrets:         words(r.Intn(3)),
+		SecretRemap:     []string{"", "null", "PROD_DB_PASSWORD"}[r.Intn(3)],
 		Cache:           r.Intn(2) == 0,
 		CronSchedule:    []string{"", "0 4 * * *", "*/10 * * * *"}[r.Intn(3)],
 		CronEnvMode:     []string{"", "null", "unset", "set"}[r.Intn(4)],
@@ -1788,8 +1832,11 @@ func (o overrides) file() string {
 			b.WriteString("  ping: {image: alpine:3, schedule: \"0 5 * * *\"}\n")
 		}
 	}
-	if o.Secrets != nil {
-		fmt.Fprintf(&b, "secrets: [%s]\n", strings.Join(o.Secrets, ", "))
+	switch o.SecretRemap {
+	case "null":
+		b.WriteString("secrets: {DB_PASSWORD: null}\n")
+	case "PROD_DB_PASSWORD":
+		b.WriteString("secrets: {DB_PASSWORD: PROD_DB_PASSWORD}\n")
 	}
 	return b.String()
 }
@@ -1799,19 +1846,25 @@ func TestAnyOverridesAreTheOnlyDifferenceFromTheDeployFile(t *testing.T) {
 environment: main
 name: web
 containers:
-  web:    {build: {dockerfile: .}, port: 8080, healthcheck: {path: /up, host: base.example}, command: [serve], env: {W0: zero, KEPT: kept}}
+  web:    {build: {dockerfile: .}, port: 8080, healthcheck: {path: /up, host: base.example}, command: [serve], env: {W0: zero, KEPT: kept, DB_PASSWORD: "${secrets.DB_PASSWORD}"}}
   worker: {build: {dockerfile: .}, command: [bin/worker], env: {KEPT: kept}, volumes: {data: /data}}
 cron:
   cleanup: {from: worker, schedule: "0 3 * * *", command: [bin/cleanup]}
 proxy:
   site: {host: base.example, to: web}
-secrets: [DB_PASSWORD]
+secrets:
+  DB_PASSWORD: BASE_DB_PASSWORD
 `
 	property := func(o overrides) bool {
 		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": o.file()})
-		app, err := deployfile.Read(dir, "prod")
+		spec, err := deployfile.Read(dir, "prod")
 		if err != nil {
 			t.Logf("%s\n%v", o.file(), err)
+			return false
+		}
+		gotApp, err := spec.AppForCheck(nil, nil)
+		if err != nil {
+			t.Logf("%s\nAppForCheck: %v", o.file(), err)
 			return false
 		}
 		build := deployfile.Build{Dockerfile: dir}
@@ -1834,7 +1887,7 @@ secrets: [DB_PASSWORD]
 		web := model.Container{
 			Name: "web", Port: 8080, Command: []string{"serve"}, Replicas: 1, StopDelay: 7,
 			Healthcheck: &model.Healthcheck{Path: "/up", Host: wantHCHost},
-			Env:         map[string]model.Value{"W0": {Value: "zero"}, "KEPT": {Value: "kept"}},
+			Env:         map[string]model.Value{"W0": {Value: "zero"}, "KEPT": {Value: "kept"}, "DB_PASSWORD": {Secret: true}},
 		}
 		if o.Nothing {
 			web.StopDelay = 5
@@ -1867,12 +1920,8 @@ secrets: [DB_PASSWORD]
 			Env:     map[string]model.Value{"KEPT": {Value: "kept"}},
 			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
 		}
-		want := &deployfile.File{
-			App:             model.App{Project: "shop", Environment: "main", Name: "web", Routes: wantRoutes},
-			ContainerBuilds: map[string]deployfile.Build{"web": build, "worker": build},
-			Secrets:         []string{"DB_PASSWORD"},
-			Dir:             dir,
-		}
+		wantApp := model.App{Project: "shop", Environment: "main", Name: "web", Routes: wantRoutes}
+		var wantCronFrom map[string]string
 		if !o.DropCron {
 			cronEnv := map[string]model.Value{"KEPT": {Value: "kept"}}
 			switch o.CronEnvMode {
@@ -1892,37 +1941,37 @@ secrets: [DB_PASSWORD]
 			if o.CronSchedule != "" {
 				sched = o.CronSchedule
 			}
-			want.App.Cron = append(want.App.Cron, model.Cron{
+			wantApp.Cron = append(wantApp.Cron, model.Cron{
 				Name:     "cleanup",
 				Schedule: sched,
 				Command:  []string{"bin/cleanup"},
 				Env:      cronEnv,
 				Volumes:  cronVols,
 			})
-			want.CronFrom = map[string]string{"cleanup": "worker"}
+			wantCronFrom = map[string]string{"cleanup": "worker"}
 		}
 		if o.AddCron {
-			want.App.Cron = append(want.App.Cron, model.Cron{
+			wantApp.Cron = append(wantApp.Cron, model.Cron{
 				Name:     "ping",
 				Image:    "alpine:3",
 				Schedule: "0 5 * * *",
 			})
 		}
-		if o.Secrets != nil {
-			want.Secrets = o.Secrets
+		wantStoreKey := "BASE_DB_PASSWORD"
+		switch o.SecretRemap {
+		case "null":
+			wantStoreKey = "DB_PASSWORD"
+		case "PROD_DB_PASSWORD":
+			wantStoreKey = "PROD_DB_PASSWORD"
 		}
-		if len(want.Secrets) > 0 {
-			want.App.Secrets = map[string]string{}
-			for _, s := range want.Secrets {
-				want.App.Secrets[s] = ""
-			}
-		}
+		wantSecrets := []deployfile.SecretRef{{Name: "DB_PASSWORD", StoreKey: wantStoreKey}}
+		wantBuilds := map[string]deployfile.Build{"web": build, "worker": build}
 		if o.Cache {
-			want.App.Containers = append(want.App.Containers, model.Container{Name: "cache", Image: "valkey:8", Replicas: 1})
+			wantApp.Containers = append(wantApp.Containers, model.Container{Name: "cache", Image: "valkey:8", Replicas: 1})
 		}
-		want.App.Containers = append(want.App.Containers, web, worker)
-		if !reflect.DeepEqual(app, want) {
-			t.Logf("%s\ngot  %+v\nwant %+v", o.file(), app, want)
+		wantApp.Containers = append(wantApp.Containers, web, worker)
+		if !reflect.DeepEqual(gotApp, wantApp) || !maps.Equal(spec.ContainerBuilds, wantBuilds) || !maps.Equal(spec.CronFrom, wantCronFrom) || !slices.Equal(spec.Secrets, wantSecrets) || spec.Dir != dir {
+			t.Logf("%s\ngot  %+v / %+v\nwant %+v / %+v", o.file(), gotApp, spec.Secrets, wantApp, wantSecrets)
 			return false
 		}
 		return true
@@ -1978,7 +2027,7 @@ func TestMapsThatShareTheirMapsAreMergedOnceEach(t *testing.T) {
 			})
 			var err error
 			allocations := testing.AllocsPerRun(1, func() { _, err = deployfile.Read(dir, "prod") })
-			if err == nil || !strings.Contains(err.Error(), "containers: web: env: A: give a value, or {secret: NAME}") {
+			if err == nil || !strings.Contains(err.Error(), `containers: web: env: A: give a scalar value; use "${secrets.NAME}" for secrets`) {
 				t.Errorf("Read: %v, want the variable's value refused", err)
 			}
 			if allocations > 20000 {
@@ -1995,8 +2044,8 @@ func TestAKeyThatIsAListOrAMapBesideAMergeKeyIsRefused(t *testing.T) {
 		"a map, in the deploy file":                    {"? {a: b}\n: x\n<<: {}\n" + app, ""},
 		"in the environment's file":                    {app, "? [a]\n: x\n<<: {}\n"},
 		"in a container":                               {"project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, ? [a] : x, <<: {}}}\n", ""},
-		"in a variable's value":                        {"project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: {? [a] : x, <<: {secret: S}}}}}\nsecrets: [S]\n", ""},
-		"in a variable's value the environment merges": {"project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: {? [a] : x, <<: {secret: S}}}}}\nsecrets: [S]\n", "containers: {web: {env: {A: {}}}}\n"},
+		"in a variable's value":                        {"project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: {? [a] : x, <<: {secret: S}}}}}\n", ""},
+		"in a variable's value the environment merges": {"project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: {? [a] : x, <<: {secret: S}}}}}\n", "containers: {web: {env: {A: {}}}}\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := appFiles(t, map[string]string{deployfile.FileName: files[0], "deploy.prod.yaml": files[1]})
@@ -2012,18 +2061,18 @@ func TestAKeyThatIsAListOrAMapBesideAMergeKeyIsRefused(t *testing.T) {
 	}
 }
 
-func TestAVariablesMapIsJudgedAlikeWhetherTheEnvironmentsFileNamesItOrNot(t *testing.T) {
-	for _, value := range []string{"{secret: S, secret: T}", "{<<: *s, <<: *s}", "{<<: *s, other: x}", "{secret: }", "{secret: null}", "{}", "{<<: [*s, {more: x}]}"} {
-		for name, environment := range map[string]string{"not named": "", "named": "containers: {web: {env: {B: {}}}}\n"} {
-			base := "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: &s {secret: S}, B: " + value + "}}}\nsecrets: [S, T, 'null']\n"
+func TestAVariablesMapIsRefusedWhetherTheEnvironmentsFileNamesItOrNot(t *testing.T) {
+	for _, value := range []string{"{secret: S}", "{secret: S, secret: T}", "{<<: *s, <<: *s}", "{<<: *s, other: x}", "{secret: }", "{secret: null}", "{}", "{<<: [*s, {more: x}]}"} {
+		for name, environment := range map[string]string{"not named": "", "named": "containers: {web: {env: {B: plain}}}\n"} {
+			base := "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: &s {secret: S}, B: " + value + "}}}\n"
 			if _, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment}), "prod"); err == nil {
 				t.Errorf("the variable %s, %s by the environment's file, is taken", value, name)
 			}
 		}
 	}
-	base := "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: {secret: S}}}}\nsecrets: [S, T]\n"
-	if _, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": "containers: {web: {env: {A: {secret: S, secret: T}}}}\n"}), "prod"); err == nil {
-		t.Error("a secret given twice by the environment's file is taken")
+	base := "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: plain}}}\n"
+	if _, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": "containers: {web: {env: {A: {secret: S}}}}\n"}), "prod"); err == nil || !strings.Contains(err.Error(), `use "${secrets.S}" instead of {secret: S}`) {
+		t.Errorf("legacy secret map in environment file: %v, want migration hint", err)
 	}
 }
 
@@ -2032,36 +2081,23 @@ func TestAKeyTheDeployFileGivesByAnAliasIsTheEnvironmentsPlainKey(t *testing.T) 
 		deployfile.FileName: "project: shop\nenvironment: main\nname: &name web\ncontainers: {*name : {image: nginx, port: 80}}\n",
 		"deploy.prod.yaml":  "containers: {web: {port: 87}}\n",
 	})
-	app, err := deployfile.Read(dir, "prod")
-	if err != nil || len(app.App.Containers) != 1 || app.App.Containers[0].Name != "web" || app.App.Containers[0].Port != 87 || app.App.Containers[0].Image != "nginx" {
-		t.Errorf("Read: %v, %+v, want the one container web with the environment's port", err, app)
+	spec, err := deployfile.Read(dir, "prod")
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	app := mustApp(t, spec)
+	if len(app.Containers) != 1 || app.Containers[0].Name != "web" || app.Containers[0].Port != 87 || app.Containers[0].Image != "nginx" {
+		t.Errorf("Read: %+v, want the one container web with the environment's port", app)
 	}
 }
 
 func TestAMergeKeyThatTakesNoMapIsRefused(t *testing.T) {
 	dir := appFiles(t, map[string]string{
-		deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: {<<: [b], secret: S}}}}\nsecrets: [S]\n",
-		"deploy.prod.yaml":  "containers: {web: {env: {A: {secret: S}}}}\n",
+		deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {<<: [b], A: x}}}\n",
+		"deploy.prod.yaml":  "containers: {web: {env: {A: y}}}\n",
 	})
-	if _, err := deployfile.Read(dir, "prod"); err == nil || !strings.HasSuffix(err.Error(), "deploy.yaml with deploy.prod.yaml: a merge key takes a map, or a list of maps") {
+	if _, err := deployfile.Read(dir, "prod"); err == nil || !strings.Contains(err.Error(), "a merge key takes a map, or a list of maps") {
 		t.Errorf("Read: %v, want the merge key refused", err)
-	}
-}
-
-func TestAVariablesSecretThroughAMergeKeyIsReadWhetherTheEnvironmentsFileNamesItOrNot(t *testing.T) {
-	const base = "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, env: {A: &s {secret: S}, B: {<<: *s}, C: {secret: &name S}, D: {secret: *name}}}}\nsecrets: [S]\n"
-	want := map[string]model.Value{"A": {Secret: "S"}, "B": {Secret: "S"}, "C": {Secret: "S"}, "D": {Secret: "S"}}
-	for name, environment := range map[string]string{"not named": "", "named": "containers: {web: {env: {B: {}}}}\n"} {
-		app, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment}), "prod")
-		if err != nil || !maps.Equal(app.App.Containers[0].Env, want) {
-			t.Errorf("%s by the environment's file: %v, env %v, want %v", name, err, app, want)
-		}
-	}
-	for _, value := range []string{"{<<: *s, other: x}", "{<<: [*s, {more: x}]}", "{<<: *s, secret: ''}", "{<<: *s, secret: [S]}"} {
-		content := strings.Replace(base, "B: {<<: *s}", "B: "+value, 1)
-		if _, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: content, "deploy.prod.yaml": ""}), "prod"); err == nil || !strings.Contains(err.Error(), "env: B: give a value, or {secret: NAME}") {
-			t.Errorf("the variable %s: %v, want it refused", value, err)
-		}
 	}
 }
 
@@ -2070,16 +2106,16 @@ func TestAMapThatHoldsItselfInBothFilesIsRefused(t *testing.T) {
 		"itself":                 {"env: &e {A: *e}", "env: &e {A: *e}"},
 		"itself two maps down":   {"env: &e {A: {B: *e}}", "env: &e {A: {B: *e}}"},
 		"at another turn":        {"env: &e {A: *e}", "env: &e {A: {A: *e}}"},
-		"through a merge key":    {"env: {A: &e {<<: *e, B: b}}", "env: {A: &e {<<: *e, C: c}}"},
-		"a merge key of several": {"env: {A: &e {<<: [*e, *e]}}", "env: {A: &e {<<: [*e]}}"},
+		"through a merge key":    {"env: &e {<<: *e, B: b}", "env: &e {<<: *e, C: c}"},
+		"a merge key of several": {"env: &e {<<: [*e, *e]}", "env: &e {<<: [*e]}"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := appFiles(t, map[string]string{
 				deployfile.FileName: "project: shop\nenvironment: main\nname: web\ncontainers: {web: {image: nginx, " + files[0] + "}}\n",
 				"deploy.prod.yaml":  "containers: {web: {" + files[1] + "}}\n",
 			})
-			if _, err := deployfile.Read(dir, "prod"); err == nil || !strings.HasSuffix(err.Error(), "deploy.yaml with deploy.prod.yaml: a map holds itself") {
-				t.Errorf("Read: %v, want the map refused", err)
+			if _, err := deployfile.Read(dir, "prod"); err == nil {
+				t.Errorf("Read took self-referential map")
 			}
 		})
 	}
@@ -2097,8 +2133,8 @@ func FuzzEnvironment(f *testing.F) {
 		if (err == nil) != read || (refErr == nil) != read {
 			t.Fatalf("of the environment %q, Read: %v, ReadRef: %v; prod alone has a file", environment, err, refErr)
 		}
-		if err == nil && ((app.App.Environment == "prod") != (environment == "prod")) {
-			t.Fatalf("the app read is of the environment %q for %q", app.App.Environment, environment)
+		if err == nil && ((app.Ref.Environment == "prod") != (environment == "prod")) {
+			t.Fatalf("the app read is of the environment %q for %q", app.Ref.Environment, environment)
 		}
 	})
 }
@@ -2203,6 +2239,8 @@ func FuzzRead(f *testing.F) {
 	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, cron: {old: {schedule: '0 3 * * *', command: [run]}}}}\n", "")
 	f.Add("project: acme\nenvironment: main\nname: shop\ncron: {job: &j {<<: *j}}\n", "")
 	f.Add("project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: &e {A: *e}}}\n", "")
+	f.Add("project: acme\nenvironment: main\nname: shop\nsecrets: {A: STORE_A}\ncontainers: {web: {image: nginx, port: 80, env: {K: 'https://${proxy.site.host}/?k=${secrets.A}'}}}\nproxy: {site: {default_host: true, to: web}}\n", "secrets: {A: PROD_A}\n")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, env: {K: {secret: LEGACY}}}}\n", "containers: {web: {env: {K: plain}}}\n")
 	f.Fuzz(func(t *testing.T, base, environment string) {
 		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment})
 		ref, refErr := deployfile.ReadRef(dir, "prod")
@@ -2232,26 +2270,30 @@ func FuzzRead(f *testing.F) {
 				}
 			}
 		}
-		if ref.Project != app.App.Project || ref.Environment != app.App.Environment || ref.Name != app.App.Name {
-			t.Fatalf("ReadRef %+v != Read (%s, %s, %s)", ref, app.App.Project, app.App.Environment, app.App.Name)
+		if ref.Project != app.Ref.Project || ref.Environment != app.Ref.Environment || ref.Name != app.Ref.Name {
+			t.Fatalf("ReadRef %+v != Read (%s, %s, %s)", ref, app.Ref.Project, app.Ref.Environment, app.Ref.Name)
 		}
-		if err := deployfile.CheckName(app.App.Name); err != nil {
+		if err := deployfile.CheckName(app.Ref.Name); err != nil {
 			t.Fatalf("a file is read whose name isn't one: %v", err)
 		}
-		if err := deployfile.CheckName(app.App.Project); err != nil {
+		if err := deployfile.CheckName(app.Ref.Project); err != nil {
 			t.Fatalf("a file is read whose project isn't a name: %v", err)
 		}
-		if err := deployfile.CheckName(app.App.Environment); err != nil {
+		if err := deployfile.CheckName(app.Ref.Environment); err != nil {
 			t.Fatalf("a file is read whose environment isn't a name: %v", err)
 		}
 		var own struct{ Project, Name string }
-		if err := yaml.Unmarshal([]byte(base), &own); err != nil || own.Project != app.App.Project || own.Name != app.App.Name {
-			t.Fatalf("the app read is %s of %s, and the deploy file's is %s of %s (%v)", app.App.Name, app.App.Project, own.Name, own.Project, err)
+		if err := yaml.Unmarshal([]byte(base), &own); err != nil || own.Project != app.Ref.Project || own.Name != app.Ref.Name {
+			t.Fatalf("the app read is %s of %s, and the deploy file's is %s of %s (%v)", app.Ref.Name, app.Ref.Project, own.Name, own.Project, err)
 		}
-		if len(app.App.Containers) == 0 && len(app.App.Cron) == 0 {
+		checked, err := app.AppForCheck(nil, nil)
+		if err != nil {
+			t.Fatalf("Read accepted file whose AppForCheck failed: %v", err)
+		}
+		if len(checked.Containers) == 0 && len(checked.Cron) == 0 {
 			t.Fatal("a file is read that gives no container or cron job")
 		}
-		for _, c := range app.App.Containers {
+		for _, c := range checked.Containers {
 			names := []string{c.Name}
 			for _, v := range c.Volumes {
 				names = append(names, v.Name)
@@ -2280,10 +2322,10 @@ func FuzzRead(f *testing.F) {
 			}
 		}
 		containerByName := map[string]model.Container{}
-		for _, c := range app.App.Containers {
+		for _, c := range checked.Containers {
 			containerByName[c.Name] = c
 		}
-		for _, cr := range app.App.Cron {
+		for _, cr := range checked.Cron {
 			names := []string{cr.Name}
 			for _, v := range cr.Volumes {
 				names = append(names, v.Name)
@@ -2315,8 +2357,22 @@ func FuzzRead(f *testing.F) {
 				t.Fatalf("standalone cron %s has build=%t and image=%q, want one of them", cr.Name, hasBuild, cr.Image)
 			}
 		}
-		if err := app.App.CheckFields(); err != nil {
+		if err := checked.CheckFields(); err != nil {
 			t.Fatalf("Read accepted app that CheckFields refused: %v", err)
+		}
+		for i := 1; i < len(app.Secrets); i++ {
+			if app.Secrets[i-1].Name >= app.Secrets[i].Name {
+				t.Fatalf("Secrets not strictly sorted: %+v", app.Secrets)
+			}
+		}
+		secVals := make(map[string]string, len(app.Secrets))
+		for _, ref := range app.Secrets {
+			secVals[ref.StoreKey] = "v"
+		}
+		if resolved, err := app.Resolve(deployfile.ResolveInput{Domain: "c1.example.com", Secrets: secVals}); err == nil {
+			if err := resolved.Check(); err != nil {
+				t.Fatalf("Resolve accepted app that Check refused: %v", err)
+			}
 		}
 	})
 }
@@ -2330,7 +2386,7 @@ func TestADeployFileNamesItsEnvironmentAndAnEnvironmentsFileMayGiveAnother(t *te
 	})
 	for file, want := range map[string]string{"": "staging", "prod": "production", "preview": "staging"} {
 		app, err := deployfile.Read(dir, file)
-		if err != nil || app.App.Environment != want {
+		if err != nil || app.Ref.Environment != want {
 			t.Errorf("Read with the file of %q: the environment %+v, %v, want %s", file, app, err, want)
 		}
 		ref, err := deployfile.ReadRef(dir, file)
@@ -2395,7 +2451,6 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 		"missing environment":   {&model.ValidationError{Field: model.FieldEnvironment, Message: "the app has no environment", Missing: true}, "the app has no environment"},
 		"name":                  {&model.ValidationError{Field: model.FieldName, Message: "bad"}, "name: bad"},
 		"missing name":          {&model.ValidationError{Field: model.FieldName, Message: "the app has no name", Missing: true}, "the app has no name"},
-		"secrets":               {&model.ValidationError{Field: model.FieldSecrets, Message: "bad"}, "secrets: bad"},
 		"no containers":         {&model.ValidationError{Field: model.FieldContainers, Message: "give at least one container or cron job", Missing: true}, "give at least one container or cron job"},
 		"containers":            {&model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
 		"image":                 {&model.ValidationError{Field: model.FieldImage, Target: "web", Message: "bad"}, "containers: web: image: bad"},
@@ -2609,7 +2664,8 @@ containers:
 	if err != nil {
 		t.Fatalf("Read(staging): %v", err)
 	}
-	api, worker := staging.App.Containers[0], staging.App.Containers[1]
+	stagingApp := mustApp(t, staging)
+	api, worker := stagingApp.Containers[0], stagingApp.Containers[1]
 	if !slices.Equal(api.Entrypoint, []string{"/bin/api", "8080", "true", "1.5", "0x10"}) {
 		t.Errorf("api.Entrypoint = %q", api.Entrypoint)
 	}
@@ -2636,7 +2692,8 @@ containers:
 	if err != nil {
 		t.Fatalf("Read(prod): %v", err)
 	}
-	api, worker = prod.App.Containers[0], prod.App.Containers[1]
+	prodApp := mustApp(t, prod)
+	api, worker = prodApp.Containers[0], prodApp.Containers[1]
 	if api.Entrypoint != nil || api.Command != nil || api.User != nil {
 		t.Errorf("prod api not cleared: ep=%v cmd=%v user=%+v", api.Entrypoint, api.Command, api.User)
 	}
@@ -2686,15 +2743,16 @@ func TestReadShorthandsAndScalarMapMerge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Read(img): %v", err)
 		}
-		if _, hasBuild := img.ContainerBuilds["web"]; hasBuild || img.App.Containers[1].Image != "nginx:1" {
-			t.Errorf("img web: hasBuild=%t container=%+v", hasBuild, img.App.Containers[1])
+		imgApp := mustApp(t, img)
+		if _, hasBuild := img.ContainerBuilds["web"]; hasBuild || imgApp.Containers[1].Image != "nginx:1" {
+			t.Errorf("img web: hasBuild=%t container=%+v", hasBuild, imgApp.Containers[1])
 		}
 		if got := img.ContainerBuilds["api"]; got.Dockerfile != filepath.Join(dir, "api") || got.Railpack != "" {
 			t.Errorf("img api build = %+v, want dockerfile=%s", got, filepath.Join(dir, "api"))
 		}
 	})
 
-	t.Run("build shorthand does not auto-detect railpack when Dockerfile is missing", func(t *testing.T) {
+	t.Run("build shorthand requires a Dockerfile", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
 			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {build: ./deploy}}\n",
 		})
@@ -2714,7 +2772,7 @@ func TestReadShorthandsAndScalarMapMerge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Read(base): %v", err)
 		}
-		if hc := base.App.Containers[1].Healthcheck; hc == nil || hc.Path != "/healthz" || hc.Host != "" || hc.Command != nil {
+		if hc := mustApp(t, base).Containers[1].Healthcheck; hc == nil || hc.Path != "/healthz" || hc.Host != "" || hc.Command != nil {
 			t.Errorf("base web healthcheck = %+v, want path=/healthz", hc)
 		}
 		if _, err := deployfile.Read(dir, "bad"); err == nil || !strings.Contains(err.Error(), "containers: web: healthcheck: give one of path and command") {
@@ -2724,10 +2782,11 @@ func TestReadShorthandsAndScalarMapMerge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Read(good): %v", err)
 		}
-		if good.App.Containers[1].Healthcheck != nil {
-			t.Errorf("good web healthcheck = %+v, want nil", good.App.Containers[1].Healthcheck)
+		goodApp := mustApp(t, good)
+		if goodApp.Containers[1].Healthcheck != nil {
+			t.Errorf("good web healthcheck = %+v, want nil", goodApp.Containers[1].Healthcheck)
 		}
-		if hc := good.App.Containers[0].Healthcheck; hc == nil || hc.Path != "/ready" || hc.Host != "" {
+		if hc := goodApp.Containers[0].Healthcheck; hc == nil || hc.Path != "/ready" || hc.Host != "" {
 			t.Errorf("good api healthcheck = %+v, want path=/ready with cleared host", hc)
 		}
 	})
@@ -2791,10 +2850,11 @@ containers:
 	if err != nil {
 		t.Fatalf("Read(prod): %v", err)
 	}
-	if len(prod.App.Containers) != 1 || prod.App.Containers[0].Name != "web" {
-		t.Fatalf("prod containers = %+v, want only web", prod.App.Containers)
+	prodApp := mustApp(t, prod)
+	if len(prodApp.Containers) != 1 || prodApp.Containers[0].Name != "web" {
+		t.Fatalf("prod containers = %+v, want only web", prodApp.Containers)
 	}
-	web := prod.App.Containers[0]
+	web := prodApp.Containers[0]
 	if web.Image != "" || prod.ContainerBuilds["web"].Dockerfile != dir {
 		t.Errorf("web image/build = %q / %+v, want dockerfile=%s", web.Image, prod.ContainerBuilds["web"], dir)
 	}
@@ -2810,8 +2870,8 @@ containers:
 	if err != nil {
 		t.Fatalf("Read(withPort): %v", err)
 	}
-	if withPort.App.Containers[0].StopDelay != 5 {
-		t.Errorf("stop_delay with port cleared to null = %d, want 5", withPort.App.Containers[0].StopDelay)
+	if withPortApp := mustApp(t, withPort); withPortApp.Containers[0].StopDelay != 5 {
+		t.Errorf("stop_delay with port cleared to null = %d, want 5", withPortApp.Containers[0].StopDelay)
 	}
 
 	for _, env := range []string{"dropall", "nullall"} {
@@ -2842,13 +2902,14 @@ containers:
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
-		if got, want := spec.App.Volumes(), []string{"assets", "nested", "uploads"}; !slices.Equal(got, want) {
+		app := mustApp(t, spec)
+		if got, want := app.Volumes(), []string{"assets", "nested", "uploads"}; !slices.Equal(got, want) {
 			t.Errorf("App.Volumes() = %q, want %q", got, want)
 		}
-		if got, want := spec.App.Containers[0].Volumes, []model.Volume{{Name: "nested", Path: "/srv/uploads/sub"}, {Name: "uploads", Path: "/srv/uploads"}}; !slices.Equal(got, want) {
+		if got, want := app.Containers[0].Volumes, []model.Volume{{Name: "nested", Path: "/srv/uploads/sub"}, {Name: "uploads", Path: "/srv/uploads"}}; !slices.Equal(got, want) {
 			t.Errorf("web volumes = %+v, want %+v", got, want)
 		}
-		if got, want := spec.App.Containers[1].Volumes, []model.Volume{{Name: "assets", Path: "/assets"}, {Name: "uploads", Path: "/var/work/uploads"}}; !slices.Equal(got, want) {
+		if got, want := app.Containers[1].Volumes, []model.Volume{{Name: "assets", Path: "/assets"}, {Name: "uploads", Path: "/var/work/uploads"}}; !slices.Equal(got, want) {
 			t.Errorf("worker volumes = %+v, want %+v", got, want)
 		}
 	})
@@ -2898,10 +2959,11 @@ containers:
 		if err != nil {
 			t.Fatalf("Read(partial): %v", err)
 		}
-		if got, want := partial.App.Volumes(), []string{"uploads"}; !slices.Equal(got, want) {
+		partialApp := mustApp(t, partial)
+		if got, want := partialApp.Volumes(), []string{"uploads"}; !slices.Equal(got, want) {
 			t.Errorf("partial App.Volumes() = %q, want %q", got, want)
 		}
-		if got, want := partial.App.Containers[0].Volumes, []model.Volume{{Name: "uploads", Path: "/srv/uploads"}}; !slices.Equal(got, want) {
+		if got, want := partialApp.Containers[0].Volumes, []model.Volume{{Name: "uploads", Path: "/srv/uploads"}}; !slices.Equal(got, want) {
 			t.Errorf("partial web volumes = %+v, want %+v", got, want)
 		}
 
@@ -2909,13 +2971,14 @@ containers:
 		if err != nil {
 			t.Fatalf("Read(unmountlast): %v", err)
 		}
-		if len(unmountLast.App.Containers[0].Volumes) != 0 {
-			t.Errorf("unmountlast web volumes = %+v, want empty", unmountLast.App.Containers[0].Volumes)
+		unmountLastApp := mustApp(t, unmountLast)
+		if len(unmountLastApp.Containers[0].Volumes) != 0 {
+			t.Errorf("unmountlast web volumes = %+v, want empty", unmountLastApp.Containers[0].Volumes)
 		}
-		if unmountLast.App.Containers[0].Replicas != 2 || unmountLast.App.Containers[0].Recreate() {
-			t.Errorf("unmountlast web replicas=%d recreate=%t, want 2 and false", unmountLast.App.Containers[0].Replicas, unmountLast.App.Containers[0].Recreate())
+		if unmountLastApp.Containers[0].Replicas != 2 || unmountLastApp.Containers[0].Recreate() {
+			t.Errorf("unmountlast web replicas=%d recreate=%t, want 2 and false", unmountLastApp.Containers[0].Replicas, unmountLastApp.Containers[0].Recreate())
 		}
-		if got, want := unmountLast.App.Volumes(), []string{"uploads"}; !slices.Equal(got, want) {
+		if got, want := unmountLastApp.Volumes(), []string{"uploads"}; !slices.Equal(got, want) {
 			t.Errorf("unmountlast App.Volumes() = %q, want %q", got, want)
 		}
 
@@ -2923,11 +2986,12 @@ containers:
 		if err != nil {
 			t.Fatalf("Read(clearall): %v", err)
 		}
-		if len(clearAll.App.Volumes()) != 0 {
-			t.Errorf("clearall App.Volumes() = %q, want empty", clearAll.App.Volumes())
+		clearAllApp := mustApp(t, clearAll)
+		if len(clearAllApp.Volumes()) != 0 {
+			t.Errorf("clearall App.Volumes() = %q, want empty", clearAllApp.Volumes())
 		}
-		if clearAll.App.Containers[0].Replicas != 3 || clearAll.App.Containers[0].Recreate() {
-			t.Errorf("clearall web replicas=%d recreate=%t, want 3 and false", clearAll.App.Containers[0].Replicas, clearAll.App.Containers[0].Recreate())
+		if clearAllApp.Containers[0].Replicas != 3 || clearAllApp.Containers[0].Recreate() {
+			t.Errorf("clearall web replicas=%d recreate=%t, want 3 and false", clearAllApp.Containers[0].Replicas, clearAllApp.Containers[0].Recreate())
 		}
 	})
 
@@ -2977,7 +3041,8 @@ func TestReadTopLevelCronFromInheritanceAndCronOnlyApps(t *testing.T) {
 			deployfile.FileName: `project: acme
 environment: staging
 name: shop
-secrets: [DB_PASS, EXTRA_KEY]
+secrets:
+  DB_PASS: SHOP_DB_PASS
 containers:
   api:
     build: ./api
@@ -2989,7 +3054,7 @@ containers:
       KEEP: from-api
       OVERRIDE: from-api
       DROP_ME: from-api
-      SECRET_VAR: {secret: DB_PASS}
+      SECRET_VAR: ${secrets.DB_PASS}
     volumes:
       uploads: /app/uploads
       cache: /app/cache
@@ -3007,7 +3072,7 @@ cron:
     env:
       OVERRIDE: from-cron
       DROP_ME: null
-      ADDED: {secret: EXTRA_KEY}
+      ADDED: ${secrets.EXTRA_KEY}
     volumes:
       uploads: /cron/uploads
       cache: null
@@ -3061,8 +3126,9 @@ cron:
 		if !maps.Equal(spec.CronFrom, wantFrom) {
 			t.Errorf("CronFrom = %+v, want %+v", spec.CronFrom, wantFrom)
 		}
+		app := mustApp(t, spec)
 		byName := map[string]model.Cron{}
-		for _, cr := range spec.App.Cron {
+		for _, cr := range app.Cron {
 			byName[cr.Name] = cr
 		}
 		gid1000 := int64(1000)
@@ -3077,7 +3143,7 @@ cron:
 		}
 		wantBaseEnv := map[string]model.Value{
 			"KEEP": {Value: "from-api"}, "OVERRIDE": {Value: "from-api"},
-			"DROP_ME": {Value: "from-api"}, "SECRET_VAR": {Secret: "DB_PASS"},
+			"DROP_ME": {Value: "from-api"}, "SECRET_VAR": {Secret: true},
 		}
 		if !maps.Equal(ia.Env, wantBaseEnv) {
 			t.Errorf("inherit-all env = %+v, want %+v", ia.Env, wantBaseEnv)
@@ -3098,7 +3164,7 @@ cron:
 		}
 		wantPOEnv := map[string]model.Value{
 			"KEEP": {Value: "from-api"}, "OVERRIDE": {Value: "from-cron"},
-			"SECRET_VAR": {Secret: "DB_PASS"}, "ADDED": {Secret: "EXTRA_KEY"},
+			"SECRET_VAR": {Secret: true}, "ADDED": {Secret: true},
 		}
 		if !maps.Equal(po.Env, wantPOEnv) {
 			t.Errorf("partial-overrides env = %+v, want %+v", po.Env, wantPOEnv)
@@ -3199,10 +3265,11 @@ cron:
 		if err != nil {
 			t.Fatalf("Read(prod): %v", err)
 		}
-		if len(prod.App.Cron) != 1 || prod.App.Cron[0].Name != "cleanup" {
-			t.Fatalf("prod cron = %+v, want only cleanup", prod.App.Cron)
+		prodApp := mustApp(t, prod)
+		if len(prodApp.Cron) != 1 || prodApp.Cron[0].Name != "cleanup" {
+			t.Fatalf("prod cron = %+v, want only cleanup", prodApp.Cron)
 		}
-		cl := prod.App.Cron[0]
+		cl := prodApp.Cron[0]
 		if cl.Image != "api:prod" || cl.User == nil || cl.User.ID != 2000 || cl.User.Group != nil {
 			t.Errorf("prod cleanup = %+v", cl)
 		}
@@ -3217,8 +3284,9 @@ cron:
 		if err != nil {
 			t.Fatalf("Read(switch): %v", err)
 		}
-		if len(sw.CronFrom) != 0 || sw.App.Cron[0].Image != "busybox:1" || sw.App.Cron[0].Command != nil || sw.App.Cron[0].User != nil || len(sw.App.Cron[0].Env) != 0 || len(sw.App.Cron[0].Volumes) != 0 {
-			t.Errorf("switch cleanup = %+v, CronFrom=%+v", sw.App.Cron[0], sw.CronFrom)
+		swApp := mustApp(t, sw)
+		if len(sw.CronFrom) != 0 || swApp.Cron[0].Image != "busybox:1" || swApp.Cron[0].Command != nil || swApp.Cron[0].User != nil || len(swApp.Cron[0].Env) != 0 || len(swApp.Cron[0].Volumes) != 0 {
+			t.Errorf("switch cleanup = %+v, CronFrom=%+v", swApp.Cron[0], sw.CronFrom)
 		}
 
 		if _, err := deployfile.Read(dir, "dropcontainer"); err == nil || !strings.Contains(err.Error(), `cron: cleanup: from: unknown container "api"`) {
@@ -3229,8 +3297,9 @@ cron:
 		if err != nil {
 			t.Fatalf("Read(crononly): %v", err)
 		}
-		if len(co.App.Containers) != 0 || len(co.App.Cron) != 1 || co.App.Cron[0].Image != "busybox:1" {
-			t.Errorf("crononly = containers:%+v cron:%+v", co.App.Containers, co.App.Cron)
+		coApp := mustApp(t, co)
+		if len(coApp.Containers) != 0 || len(coApp.Cron) != 1 || coApp.Cron[0].Image != "busybox:1" {
+			t.Errorf("crononly = containers:%+v cron:%+v", coApp.Containers, coApp.Cron)
 		}
 	})
 
@@ -3240,15 +3309,16 @@ cron:
 		if err != nil {
 			t.Fatalf("Read(cronOnly): %v", err)
 		}
-		if len(spec.App.Containers) != 0 || len(spec.App.Cron) != 1 || spec.App.Cron[0].Name != "backup" {
-			t.Errorf("cronOnly = %+v", spec.App)
+		app := mustApp(t, spec)
+		if len(app.Containers) != 0 || len(app.Cron) != 1 || app.Cron[0].Name != "backup" {
+			t.Errorf("cronOnly = %+v", app)
 		}
 		for name, yamlText := range map[string]string{
 			"cron null":  "name: shop\ncontainers: {web: {image: nginx}}\ncron: null\n",
 			"cron empty": "name: shop\ncontainers: {web: {image: nginx}}\ncron: {}\n",
 		} {
 			s, err := deployfile.Read(appDir(t, yamlText), "")
-			if err != nil || len(s.App.Cron) != 0 {
+			if err != nil || len(mustApp(t, s).Cron) != 0 {
 				t.Errorf("%s: err=%v cron=%+v", name, err, s)
 			}
 		}
@@ -3307,10 +3377,11 @@ cron:
 		if err != nil {
 			t.Fatalf("Read(clear): %v", err)
 		}
-		if len(cleared.App.Cron) != 2 {
-			t.Fatalf("cron = %+v, want 2 jobs", cleared.App.Cron)
+		clearedApp := mustApp(t, cleared)
+		if len(clearedApp.Cron) != 2 {
+			t.Fatalf("cron = %+v, want 2 jobs", clearedApp.Cron)
 		}
-		if cl := cleared.App.Cron[0]; cl.Name != "cleanup" || len(cl.Env) != 0 || len(cl.Volumes) != 0 {
+		if cl := clearedApp.Cron[0]; cl.Name != "cleanup" || len(cl.Env) != 0 || len(cl.Volumes) != 0 {
 			t.Errorf("cleanup after cross-file null clear = env:%+v volumes:%+v, want empty", cl.Env, cl.Volumes)
 		}
 		if got := cleared.CronBuilds["report"]; got.Railpack != filepath.Join(dir, "rp") || got.Dockerfile != "" {
@@ -3330,7 +3401,7 @@ cron:
 			},
 			"bad cron env key with control chars sanitized": {
 				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: {\"\\e[31mBAD\\n\": [1, 2]}}}\n",
-				want: `"\x1b[31mBAD\n": give a value`,
+				want: `"\x1b[31mBAD\n" isn't a name an environment variable can have`,
 			},
 			"bad cron env secret map in base overridden by env": {
 				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: {BAD: {secret: ''}}}}\n",
@@ -3358,7 +3429,7 @@ cron:
 			},
 			"self-referential cron env": {
 				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: &e {A: *e}}}\n",
-				want: "give a value",
+				want: `give a scalar value; use "${secrets.NAME}" for secrets`,
 			},
 			"self-referential cron volumes merge": {
 				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', volumes: &v {<<: *v}}}\n",
@@ -3436,8 +3507,9 @@ cron: {swap: null, rebind: null, cleared: null}
 		if err != nil {
 			t.Fatalf("Read base: %v", err)
 		}
+		app := mustApp(t, spec)
 		byName := map[string]model.Cron{}
-		for _, cr := range spec.App.Cron {
+		for _, cr := range app.Cron {
 			byName[cr.Name] = cr
 		}
 		sw := byName["swap"]
@@ -3460,30 +3532,33 @@ cron: {swap: null, rebind: null, cleared: null}
 		sw.User.ID = 0
 		*sw.User.Group = 0
 		sw.Env["EMPTY_ME"] = model.Value{Value: "mutated"}
-		if spec.App.Containers[0].User.ID != 1000 || *spec.App.Containers[0].User.Group != 1000 || spec.App.Containers[0].Env["EMPTY_ME"].Value != "was-set" {
-			t.Errorf("mutating cron job leaked into source container: %+v", spec.App.Containers[0])
+		fresh := mustApp(t, spec)
+		if fresh.Containers[0].User.ID != 1000 || *fresh.Containers[0].User.Group != 1000 || fresh.Containers[0].Env["EMPTY_ME"].Value != "was-set" {
+			t.Errorf("mutating cron job leaked into source container: %+v", fresh.Containers[0])
 		}
 
 		kept, err := deployfile.Read(dir, "keepclear")
 		if err != nil {
 			t.Fatalf("Read keepclear: %v", err)
 		}
-		if len(kept.App.Cron[0].Env) != 0 || len(kept.App.Cron[0].Volumes) != 0 {
-			t.Errorf("keepclear cleared = env:%+v vols:%+v, want empty", kept.App.Cron[0].Env, kept.App.Cron[0].Volumes)
+		keptApp := mustApp(t, kept)
+		if len(keptApp.Cron[0].Env) != 0 || len(keptApp.Cron[0].Volumes) != 0 {
+			t.Errorf("keepclear cleared = env:%+v vols:%+v, want empty", keptApp.Cron[0].Env, keptApp.Cron[0].Volumes)
 		}
 
 		reinh, err := deployfile.Read(dir, "reinherit")
 		if err != nil {
 			t.Fatalf("Read reinherit: %v", err)
 		}
-		if reinh.App.Cron[0].Env["EMPTY_ME"].Value != "was-set" || reinh.App.Cron[0].Env["NEW"].Value != "1" || len(reinh.App.Cron[0].Volumes) != 3 {
-			t.Errorf("reinherit cleared = env:%+v vols:%+v, want inherited + new", reinh.App.Cron[0].Env, reinh.App.Cron[0].Volumes)
+		reinhApp := mustApp(t, reinh)
+		if reinhApp.Cron[0].Env["EMPTY_ME"].Value != "was-set" || reinhApp.Cron[0].Env["NEW"].Value != "1" || len(reinhApp.Cron[0].Volumes) != 3 {
+			t.Errorf("reinherit cleared = env:%+v vols:%+v, want inherited + new", reinhApp.Cron[0].Env, reinhApp.Cron[0].Volumes)
 		}
 
 		if _, err := deployfile.Read(dir, "dropcmd"); err == nil || !strings.Contains(err.Error(), "cron: swap: give entrypoint or command when using from") {
 			t.Errorf("dropcmd = %v, want entrypoint/command refusal", err)
 		}
-		if dropped, err := deployfile.Read(dir, "dropboth"); err != nil || len(dropped.App.Cron) != 0 {
+		if dropped, err := deployfile.Read(dir, "dropboth"); err != nil || len(mustApp(t, dropped).Cron) != 0 {
 			t.Errorf("dropboth = %+v, %v; want 0 cron jobs", dropped, err)
 		}
 

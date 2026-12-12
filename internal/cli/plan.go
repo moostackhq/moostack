@@ -279,15 +279,14 @@ func buildSourceLabel(baseDir string, b deployfile.Build) string {
 	return "build " + kind + " " + tui.Clean(path)
 }
 
-func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating bool) string {
+func formatDeployPlan(ref string, spec *deployfile.File, preview model.App, updating bool) string {
 	var b strings.Builder
 	action := "create"
 	if updating {
 		action = "update"
 	}
 	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(ref))
-	fmt.Fprintf(&b, "  Action: %s app %s\n", action, tui.Clean(spec.App.Ref().String()))
-	preview := appWith(spec, placeholderImages(spec), nil, domain)
+	fmt.Fprintf(&b, "  Action: %s app %s\n", action, tui.Clean(preview.Ref().String()))
 	if len(preview.Containers) > 0 {
 		b.WriteString("  Containers:\n")
 		for _, c := range preview.Containers {
@@ -377,7 +376,7 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 			switch {
 			case !r.DefaultHost:
 				hostLabel = tui.Clean(r.Host)
-			case domain != "":
+			case preview.Domain != "":
 				hostLabel = tui.Clean(preview.RouteHost(r)) + " (default)"
 			default:
 				hostLabel = "default host (pending cluster domain)"
@@ -400,7 +399,11 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 	if len(spec.Secrets) > 0 {
 		secrets := make([]string, len(spec.Secrets))
 		for i, s := range spec.Secrets {
-			secrets[i] = tui.Clean(s)
+			if s.Name != s.StoreKey {
+				secrets[i] = tui.Clean(s.Name) + " -> " + tui.Clean(s.StoreKey)
+			} else {
+				secrets[i] = tui.Clean(s.Name)
+			}
 		}
 		fmt.Fprintf(&b, "  Secrets: %s\n", strings.Join(secrets, ", "))
 	}

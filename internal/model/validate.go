@@ -19,7 +19,6 @@ const (
 	FieldProject
 	FieldEnvironment
 	FieldName
-	FieldSecrets
 	FieldContainers
 	FieldImage
 	FieldEntrypoint
@@ -103,8 +102,6 @@ func (e *ValidationError) fieldLabel() string {
 		return "environment"
 	case FieldName:
 		return "name"
-	case FieldSecrets:
-		return "secrets"
 	case FieldContainers:
 		return "containers"
 	case FieldImage:
@@ -322,11 +319,6 @@ func (a App) CheckFields() error {
 	if len(a.Containers) == 0 && len(a.Cron) == 0 {
 		return &ValidationError{Field: FieldContainers, Message: "give at least one container or cron job", Missing: true}
 	}
-	for _, s := range slices.Sorted(maps.Keys(a.Secrets)) {
-		if err := CheckEnvName(s); err != nil {
-			return &ValidationError{Field: FieldSecrets, Message: err.Error()}
-		}
-	}
 	containers := make(map[string]Container, len(a.Containers))
 	for i, c := range a.Containers {
 		if err := CheckName(c.Name); err != nil {
@@ -347,7 +339,7 @@ func (a App) CheckFields() error {
 		if c.Replicas < 1 {
 			return &ValidationError{Field: FieldReplicas, Target: c.Name, Message: "must be at least 1"}
 		}
-		if err := checkEnv(c.Name, c.Env, a.Secrets, FieldEnv); err != nil {
+		if err := checkEnv(c.Name, c.Env, FieldEnv); err != nil {
 			return err
 		}
 		if err := checkVolumes(c.Name, c.Volumes, FieldVolumes); err != nil {
@@ -409,7 +401,7 @@ func (a App) CheckFields() error {
 		if err := checkCommand(cron.Name, "", Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, false, FieldNone, FieldCronEntrypoint, FieldCronCommand, FieldCronUser); err != nil {
 			return err
 		}
-		if err := checkEnv(cron.Name, cron.Env, a.Secrets, FieldCronEnv); err != nil {
+		if err := checkEnv(cron.Name, cron.Env, FieldCronEnv); err != nil {
 			return err
 		}
 		if err := checkVolumes(cron.Name, cron.Volumes, FieldCronVolumes); err != nil {
@@ -458,19 +450,10 @@ func (a App) CheckFields() error {
 	return nil
 }
 
-func checkEnv(target string, env map[string]Value, secrets map[string]string, field Field) error {
+func checkEnv(target string, env map[string]Value, field Field) error {
 	for _, variable := range slices.Sorted(maps.Keys(env)) {
 		if err := CheckEnvName(variable); err != nil {
 			return &ValidationError{Field: field, Target: target, Message: err.Error()}
-		}
-		v := env[variable]
-		if v.Value != "" && v.Secret != "" {
-			return &ValidationError{Field: field, Target: target, Item: variable, Message: "give a value, or a secret, not both"}
-		}
-		if v.Secret != "" {
-			if _, ok := secrets[v.Secret]; !ok {
-				return &ValidationError{Field: field, Target: target, Item: variable, Message: fmt.Sprintf("the secret %q isn't in secrets", v.Secret)}
-			}
 		}
 	}
 	return nil

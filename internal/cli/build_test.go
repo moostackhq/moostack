@@ -587,22 +587,23 @@ func TestDeployCronToCronDedupMultiArchAndCronOnlySecrets(t *testing.T) {
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
 	writeApp(t, app, `name: nightly
-secrets: [CRON_TOKEN]
+secrets:
+  CRON_TOKEN: NIGHTLY_CRON_TOKEN
 cron:
   zeta:
     build: .
     schedule: "0 4 * * *"
     env:
-      TOKEN: {secret: CRON_TOKEN}
+      TOKEN: "${secrets.CRON_TOKEN}"
   alpha:
     build: .
     schedule: "0 2 * * *"
     env:
-      TOKEN: {secret: CRON_TOKEN}
+      TOKEN: "Bearer ${secrets.CRON_TOKEN}"
 `)
 	t.Chdir(app)
 
-	editorWriting(t, "CRON_TOKEN:\n  value: s3cr3t\n")
+	editorWriting(t, "NIGHTLY_CRON_TOKEN:\n  value: s3cr3t\n")
 	key := filepath.Join(home, "id_ed25519")
 	if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -638,13 +639,17 @@ cron:
 		t.Errorf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
 	}
 	deployed := c.orch.deployed["nightly"]
-	if deployed.Secrets["CRON_TOKEN"] != "s3cr3t" {
-		t.Fatalf("deployed secrets = %+v, want CRON_TOKEN", deployed.Secrets)
-	}
 	wantRef := "moostack.local/acme/main/nightly/cron/alpha@" + live
 	for _, cr := range deployed.Cron {
 		if cr.Image != wantRef {
 			t.Errorf("cron %s image = %q, want %q", cr.Name, cr.Image, wantRef)
+		}
+		wantVal := "s3cr3t"
+		if cr.Name == "alpha" {
+			wantVal = "Bearer s3cr3t"
+		}
+		if got := cr.Env["TOKEN"]; got != (model.Value{Value: wantVal, Secret: true}) {
+			t.Errorf("cron %s TOKEN = %+v, want %+v", cr.Name, got, model.Value{Value: wantVal, Secret: true})
 		}
 	}
 }

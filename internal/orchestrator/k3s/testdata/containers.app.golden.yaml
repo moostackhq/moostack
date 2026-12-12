@@ -1,8 +1,8 @@
 ---
 apiVersion: v1
 data:
-  API_KEY: czNjcjN0OiAieCIK
-  GREETING: aGk=
+  container.web.GREETING: aGk=
+  container.web.KEY: czNjcjN0OiAieCIK
 kind: Secret
 metadata:
   labels:
@@ -122,7 +122,7 @@ spec:
   template:
     metadata:
       annotations:
-        moostack.dev/secrets: 3440f03b2523f4d57f833c5ad8710495b1f8ebcfbc7c3f6e856be1f2d87afb59
+        moostack.dev/secrets: 93073c2d2db939dffe06b3cdd5eaef5e39c124d50b016fe7b0f0795e0499a55d
       labels:
         moostack.dev/app: shop
         moostack.dev/container: web
@@ -134,12 +134,12 @@ spec:
             - name: GREETING
               valueFrom:
                 secretKeyRef:
-                  key: GREETING
+                  key: container.web.GREETING
                   name: shop.secrets
             - name: KEY
               valueFrom:
                 secretKeyRef:
-                  key: API_KEY
+                  key: container.web.KEY
                   name: shop.secrets
             - name: LEVEL
               value: info

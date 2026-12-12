@@ -565,13 +565,13 @@ func TestDeployPlanAndConfirmationFlow(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeApp(t, appDir, `name: shop
-secrets:
-  - DB_URL
 containers:
   web:
     image: nginx:1
     replicas: 2
     port: 8080
+    env:
+      DB_URL: "${secrets.DB_URL}"
   db:
     image: postgres:16
     volumes:
@@ -802,12 +802,12 @@ containers:
 			t.Fatal(err)
 		}
 		writeApp(t, appDir, `name: shop
-secrets:
-  - API_KEY
 containers:
   web:
     build:
       dockerfile: .
+    env:
+      API_KEY: "${secrets.API_KEY}"
 `)
 		dockerRan := filepath.Join(t.TempDir(), "docker-ran")
 		fakeDocker := filepath.Join(t.TempDir(), "fake-docker")
@@ -1029,14 +1029,12 @@ func TestDeployPullsUpdatedSecretFromRemoteAfterConfirmation(t *testing.T) {
 
 	appDir := t.TempDir()
 	writeApp(t, appDir, `name: shop
-secrets:
-  - API_KEY
 containers:
   web:
     image: nginx:1
     port: 80
     env:
-      API_KEY: $API_KEY
+      API_KEY: "${secrets.API_KEY}"
 `)
 
 	var asked bytes.Buffer
@@ -1186,36 +1184,37 @@ func TestConfirmPlanPartitionsAndFlagBoundaries(t *testing.T) {
 func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 	t.Parallel()
 	t.Run("ANSI and embedded newlines in untrusted fields cannot forge plan lines", func(t *testing.T) {
-		spec := &deployfile.File{
-			Dir: "/work",
-			App: model.App{
-				Project:     "acme",
-				Environment: "main",
-				Name:        "shop",
-				Containers: []model.Container{
-					{
-						Name:     "web",
-						Image:    "nginx:1\x1b[31m\n  Action: fake",
-						Port:     80,
-						Replicas: 1,
-						Volumes:  []model.Volume{{Name: "data", Path: "/data\n  Warning: spoofed"}},
-					},
-					{
-						Name:     "worker",
-						Replicas: 1,
-					},
+		preview := model.App{
+			Project:     "acme",
+			Environment: "main",
+			Name:        "shop",
+			Containers: []model.Container{
+				{
+					Name:     "web",
+					Image:    "nginx:1\x1b[31m\n  Action: fake",
+					Port:     80,
+					Replicas: 1,
+					Volumes:  []model.Volume{{Name: "data", Path: "/data\n  Warning: spoofed"}},
 				},
-				Cron: []model.Cron{
-					{
-						Name:     "c1\x1b[31m\n  ForgedCron: 1",
-						Image:    "alpine:3\x1b[32m\n  ForgedCronImg: 1",
-						Schedule: "0 3 * * *\x1b[33m\n  ForgedSched: 1",
-						Volumes:  []model.Volume{{Name: "data", Path: "/cron\x1b[34m\n  ForgedCronVol: 1"}},
-					},
-					{Name: "c2", Schedule: "0 4 * * *"},
-					{Name: "c3", Schedule: "0 5 * * *"},
+				{
+					Name:     "worker",
+					Replicas: 1,
 				},
 			},
+			Cron: []model.Cron{
+				{
+					Name:     "c1\x1b[31m\n  ForgedCron: 1",
+					Image:    "alpine:3\x1b[32m\n  ForgedCronImg: 1",
+					Schedule: "0 3 * * *\x1b[33m\n  ForgedSched: 1",
+					Volumes:  []model.Volume{{Name: "data", Path: "/cron\x1b[34m\n  ForgedCronVol: 1"}},
+				},
+				{Name: "c2", Schedule: "0 4 * * *"},
+				{Name: "c3", Schedule: "0 5 * * *"},
+			},
+		}
+		spec := &deployfile.File{
+			Ref: preview.Ref(),
+			Dir: "/work",
 			ContainerBuilds: map[string]deployfile.Build{
 				"worker": {Railpack: "/work/app\n  Secrets: none"},
 			},
@@ -1225,8 +1224,11 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			CronBuilds: map[string]deployfile.Build{
 				"c3": {Railpack: "/work/rp\x1b[36m\n  ForgedCronBuild: 1"},
 			},
+			Secrets: []deployfile.SecretRef{
+				{Name: "STRIPE", StoreKey: "PROD_KEY\x1b[31m\n  ForgedSecret: 1"},
+			},
 		}
-		rawPlan := formatDeployPlan("prod\x1b[32m\n  Forged: yes", spec, "", false)
+		rawPlan := formatDeployPlan("prod\x1b[32m\n  Forged: yes", spec, preview, false)
 		for label, p := range map[string]string{"raw": rawPlan, "cleaned": cleanPlan(rawPlan)} {
 			if strings.Contains(p, "\x1b") {
 				t.Errorf("%s plan contains ANSI escape:\n%q", label, p)
@@ -1234,7 +1236,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			for _, forged := range []string{
 				"\n  Action: fake", "\n  Warning: spoofed", "\n  Secrets: none", "\n  Forged: yes",
 				"\n  ForgedCron: 1", "\n  ForgedCronImg: 1", "\n  ForgedSched: 1", "\n  ForgedCronVol: 1",
-				"\n  ForgedFrom: 1", "\n  ForgedCronBuild: 1",
+				"\n  ForgedFrom: 1", "\n  ForgedCronBuild: 1", "\n  ForgedSecret: 1",
 			} {
 				if strings.Contains(p, forged) {
 					t.Errorf("%s plan allowed newline injection %q:\n%s", label, forged, p)
@@ -1255,28 +1257,31 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 		}
 	})
 
-	t.Run("deploy plan consolidates volumes sorted and omits Volumes section when empty", func(t *testing.T) {
-		noVols := &deployfile.File{
-			App: model.App{
-				Project: "acme", Environment: "main", Name: "shop",
-				Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
-			},
+	t.Run("deploy plan consolidates volumes sorted, formats remapped secrets, and omits Volumes section when empty", func(t *testing.T) {
+		noVolsApp := model.App{
+			Project: "acme", Environment: "main", Name: "shop",
+			Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
 		}
-		if got := formatDeployPlan("prod", noVols, "", false); strings.Contains(got, "Volumes:") {
+		noVols := &deployfile.File{Ref: noVolsApp.Ref()}
+		if got := formatDeployPlan("prod", noVols, noVolsApp, false); strings.Contains(got, "Volumes:") {
 			t.Errorf("plan with no volumes unexpectedly included Volumes section:\n%s", got)
 		}
 
-		shared := &deployfile.File{
-			App: model.App{
-				Project: "acme", Environment: "main", Name: "shop",
-				Containers: []model.Container{
-					{Name: "api-worker", Image: "worker:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/work/uploads"}, {Name: "assets", Path: "/assets"}}},
-					{Name: "api", Image: "api:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/srv/uploads"}}},
-				},
+		sharedApp := model.App{
+			Project: "acme", Environment: "main", Name: "shop",
+			Containers: []model.Container{
+				{Name: "api-worker", Image: "worker:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/work/uploads"}, {Name: "assets", Path: "/assets"}}},
+				{Name: "api", Image: "api:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/srv/uploads"}}},
 			},
-			Secrets: []string{"API_KEY"},
 		}
-		got := formatDeployPlan("prod", shared, "", true)
+		shared := &deployfile.File{
+			Ref: sharedApp.Ref(),
+			Secrets: []deployfile.SecretRef{
+				{Name: "DB_PASSWORD", StoreKey: "DB_PASSWORD"},
+				{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"},
+			},
+		}
+		got := formatDeployPlan("prod", shared, sharedApp, true)
 		want := "Plan for cluster prod:\n" +
 			"  Action: update app acme/main/shop\n" +
 			"  Containers:\n" +
@@ -1285,7 +1290,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			"  Volumes:\n" +
 			"    - assets: api-worker:/assets\n" +
 			"    - uploads: api:/srv/uploads, api-worker:/work/uploads\n" +
-			"  Secrets: API_KEY\n"
+			"  Secrets: DB_PASSWORD, STRIPE_KEY -> SHOP_PROD_STRIPE_KEY\n"
 		if got != want {
 			t.Errorf("formatDeployPlan:\n got:\n%s\nwant:\n%s", got, want)
 		}
@@ -1652,23 +1657,22 @@ func (o *cancelOnSecondNodes) Nodes(ctx context.Context) ([]model.NodeState, err
 }
 
 func TestFormatDeployPlanRoutes(t *testing.T) {
-	spec := &deployfile.File{
-		App: model.App{
-			Project: "acme", Environment: "main", Name: "shop",
-			Containers: []model.Container{
-				{Name: "api", Image: "nginx", Port: 3000, Replicas: 1},
-				{Name: "web", Image: "nginx", Port: 8080, Replicas: 1},
-			},
-			Routes: []model.Route{
-				{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "api"}, {Path: "/", Container: "web"}}},
-				{Name: "api", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/v1", Container: "api"}}},
-				{Name: "preview", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
-				{Name: "split", DefaultHost: true, Paths: []model.RoutePath{{Path: "/api", Container: "api"}, {Path: "/", Container: "web"}}},
-				{Name: "www", Host: "www.shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
-			},
+	app := model.App{
+		Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com",
+		Containers: []model.Container{
+			{Name: "api", Image: "nginx", Port: 3000, Replicas: 1},
+			{Name: "web", Image: "nginx", Port: 8080, Replicas: 1},
+		},
+		Routes: []model.Route{
+			{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "api"}, {Path: "/", Container: "web"}}},
+			{Name: "api", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/v1", Container: "api"}}},
+			{Name: "preview", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			{Name: "split", DefaultHost: true, Paths: []model.RoutePath{{Path: "/api", Container: "api"}, {Path: "/", Container: "web"}}},
+			{Name: "www", Host: "www.shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 		},
 	}
-	withDomain := formatDeployPlan("prod", spec, "c1.example.com", false)
+	spec := &deployfile.File{Ref: app.Ref()}
+	withDomain := formatDeployPlan("prod", spec, app, false)
 	wantWithDomain := "Plan for cluster prod:\n" +
 		"  Action: create app acme/main/shop\n" +
 		"  Containers:\n" +
@@ -1684,7 +1688,8 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 		t.Errorf("formatDeployPlan with domain =\n%s\nwant\n%s", withDomain, wantWithDomain)
 	}
 
-	withoutDomain := formatDeployPlan("prod", spec, "", true)
+	app.Domain = ""
+	withoutDomain := formatDeployPlan("prod", spec, app, true)
 	wantWithoutDomain := "Plan for cluster prod:\n" +
 		"  Action: update app acme/main/shop\n" +
 		"  Containers:\n" +
@@ -1700,40 +1705,40 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 		t.Errorf("formatDeployPlan without domain =\n%s\nwant\n%s", withoutDomain, wantWithoutDomain)
 	}
 
-	noRoutes := &deployfile.File{
-		App: model.App{
-			Project: "acme", Environment: "main", Name: "worker",
-			Containers: []model.Container{{Name: "worker", Image: "alpine", Replicas: 1}},
-		},
+	noRoutesApp := model.App{
+		Project: "acme", Environment: "main", Name: "worker", Domain: "c1.example.com",
+		Containers: []model.Container{{Name: "worker", Image: "alpine", Replicas: 1}},
 	}
-	if got := formatDeployPlan("prod", noRoutes, "c1.example.com", false); strings.Contains(got, "Routes:") {
+	noRoutes := &deployfile.File{Ref: noRoutesApp.Ref()}
+	if got := formatDeployPlan("prod", noRoutes, noRoutesApp, false); strings.Contains(got, "Routes:") {
 		t.Errorf("formatDeployPlan without routes unexpectedly printed Routes:\n%s", got)
 	}
 }
 
 func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
 	t.Parallel()
-	spec := &deployfile.File{
-		Dir: "/work",
-		App: model.App{
-			Project: "acme", Environment: "main", Name: "shop",
-			Containers: []model.Container{
-				{Name: "web", Image: "nginx:1", Port: 8080, Replicas: 2, Volumes: []model.Volume{{Name: "uploads", Path: "/var/www/uploads"}}},
-			},
-			Cron: []model.Cron{
-				{Name: "report", Schedule: "0 4 * * *"},
-				{Name: "cleanup", Image: "nginx:1", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "uploads", Path: "/uploads"}}},
-				{Name: "ping", Image: "curlimages/curl:8.11.0", Schedule: "*/5 * * * *"},
-				{Name: "sync", Schedule: "0 5 * * *"},
-			},
+	app := model.App{
+		Project: "acme", Environment: "main", Name: "shop",
+		Containers: []model.Container{
+			{Name: "web", Image: "nginx:1", Port: 8080, Replicas: 2, Volumes: []model.Volume{{Name: "uploads", Path: "/var/www/uploads"}}},
 		},
+		Cron: []model.Cron{
+			{Name: "report", Schedule: "0 4 * * *"},
+			{Name: "cleanup", Image: "nginx:1", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "uploads", Path: "/uploads"}}},
+			{Name: "ping", Image: "curlimages/curl:8.11.0", Schedule: "*/5 * * * *"},
+			{Name: "sync", Schedule: "0 5 * * *"},
+		},
+	}
+	spec := &deployfile.File{
+		Ref:      app.Ref(),
+		Dir:      "/work",
 		CronFrom: map[string]string{"cleanup": "web"},
 		CronBuilds: map[string]deployfile.Build{
 			"report": {Dockerfile: "/work/report"},
 			"sync":   {Railpack: "/work/sync"},
 		},
 	}
-	got := formatDeployPlan("prod", spec, "", false)
+	got := formatDeployPlan("prod", spec, app, false)
 	golden(t, "deploy-cron-plan.golden", got)
 
 	rmPlan := formatRemoveAppPlan("prod", model.AppState{
@@ -1747,16 +1752,36 @@ func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
 	})
 	golden(t, "remove-cron-plan.golden", rmPlan)
 
-	cronOnly := &deployfile.File{
-		App: model.App{
-			Project: "acme", Environment: "main", Name: "nightly",
-			Cron: []model.Cron{{Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *"}},
-		},
+	cronOnlyApp := model.App{
+		Project: "acme", Environment: "main", Name: "nightly",
+		Cron: []model.Cron{{Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *"}},
 	}
-	gotCronOnly := formatDeployPlan("prod", cronOnly, "", false)
+	cronOnly := &deployfile.File{Ref: cronOnlyApp.Ref()}
+	gotCronOnly := formatDeployPlan("prod", cronOnly, cronOnlyApp, false)
 	if strings.Contains(gotCronOnly, "Containers:") || !strings.Contains(gotCronOnly, "  Cron:\n    - backup: image alpine:3, schedule \"0 2 * * *\"\n") {
 		t.Errorf("cronOnly plan =\n%s", gotCronOnly)
 	}
+}
+
+func TestFormatDeployPlanRemappedSecretsGolden(t *testing.T) {
+	t.Parallel()
+	app := model.App{
+		Project: "acme", Environment: "main", Name: "shop", Domain: "c1.example.com",
+		Containers: []model.Container{
+			{Name: "web", Image: "nginx:1", Port: 8080, Replicas: 2},
+		},
+		Routes: []model.Route{
+			{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+		},
+	}
+	spec := &deployfile.File{
+		Ref: app.Ref(),
+		Secrets: []deployfile.SecretRef{
+			{Name: "DB_PASSWORD", StoreKey: "DB_PASSWORD"},
+			{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"},
+		},
+	}
+	golden(t, "deploy-remapped-secrets-plan.golden", formatDeployPlan("prod", spec, app, true))
 }
 
 func TestRemoveRefusesWhenCronJobsChangeBetweenConfirmAndLock(t *testing.T) {

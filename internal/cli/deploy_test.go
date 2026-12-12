@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -24,6 +25,8 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/secretstore"
+	"github.com/moostackhq/moostack/internal/terminal"
 )
 
 var update = flag.Bool("update", false, "write the golden files")
@@ -196,7 +199,7 @@ func TestDeployRefusesWhatTheOrchestratorCantRunBeforeAnythingElse(t *testing.T)
 	docker, dir := fakeDocker(t)
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\nsecrets: [NOT_IN_THE_STORE]\n")
+	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80, env: {K: '${secrets.NOT_IN_THE_STORE}'}}}\n")
 	t.Chdir(app)
 	c.orch.Fail("Check", errors.New(`name: "web" is a name the cluster keeps`))
 	before, setup := len(c.runs), len(c.orch.made(""))
@@ -227,23 +230,23 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 	env := fakeEnvFor(c, home, &bytes.Buffer{})
 	env.Orchestrator = func(orchestrator.Host) orchestrator.Orchestrator { return checking{c.orch, checked} }
 	for file, want := range map[string]model.App{
-		"name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 3000, replicas: 2}\n  cache: {image: \"valkey/valkey:8\", command: [valkey, --save], env: {LEVEL: info, PASSWORD: {secret: B}}}\n" +
+		"name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 3000, replicas: 2}\n  cache: {image: \"valkey/valkey:8\", command: [valkey, --save], env: {LEVEL: info, PASSWORD: '${secrets.B}'}}\n" +
 			"  db:\n    image: mariadb\n    port: 3306\n    stop_delay: 0\n    volumes: {data: /var/lib/mysql}\n    healthcheck: {command: [healthcheck.sh]}\n" +
 			"  bot:\n    image: bot\n    replicas: 2\n    rolling: false\n" +
-			"  web:\n    image: drupal\n    port: 80\n    volumes: {files: /files}\n    rolling: true\n    healthcheck: {path: /up}\n    env: {TOKEN: {secret: A}}\n" +
+			"  web:\n    image: drupal\n    port: 80\n    volumes: {files: /files}\n    rolling: true\n    healthcheck: {path: /up}\n    env: {TOKEN: '${secrets.A}'}\n" +
 			"    pre_start: {command: [install], user: \"33:34\"}\n" +
-			"cron:\n  tidy: {from: web, schedule: \"0 3 * * *\", entrypoint: [/bin/sh, -c], command: [drush, cron], user: 33}\n  mail: {from: api, schedule: \"* * * * *\", command: [mail]}\n  report: {build: ., schedule: \"0 4 * * *\", env: {KEY: {secret: B}}}\n" +
+			"cron:\n  tidy: {from: web, schedule: \"0 3 * * *\", entrypoint: [/bin/sh, -c], command: [drush, cron], user: 33}\n  mail: {from: api, schedule: \"* * * * *\", command: [mail]}\n  report: {build: ., schedule: \"0 4 * * *\", env: {KEY: '${secrets.B}'}}\n" +
 			"proxy:\n  api: {host: api.example.com, to: api}\n" +
-			"secrets: [B, A]\n": {
+			"secrets:\n  B: STORE_B\n": {
 			Project: "acme", Environment: "main", Name: "shop",
 			Containers: []model.Container{
 				{Name: "api", Image: "moostack.local/acme/main/shop/api", Port: 3000, Replicas: 2, StopDelay: 5},
 				{Name: "bot", Image: "bot", Replicas: 2, Strategy: model.StrategyRecreate},
-				{Name: "cache", Image: "valkey/valkey:8", Command: []string{"valkey", "--save"}, Replicas: 1, Env: map[string]model.Value{"LEVEL": {Value: "info"}, "PASSWORD": {Secret: "B"}}},
+				{Name: "cache", Image: "valkey/valkey:8", Command: []string{"valkey", "--save"}, Replicas: 1, Env: map[string]model.Value{"LEVEL": {Value: "info"}, "PASSWORD": {Secret: true}}},
 				{Name: "db", Image: "mariadb", Port: 3306, Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/var/lib/mysql"}}, Healthcheck: &model.Healthcheck{Command: []string{"healthcheck.sh"}}},
 				{
 					Name: "web", Image: "drupal", Port: 80, Replicas: 1, StopDelay: 5, Strategy: model.StrategyRolling,
-					Env:         map[string]model.Value{"TOKEN": {Secret: "A"}},
+					Env:         map[string]model.Value{"TOKEN": {Secret: true}},
 					Volumes:     []model.Volume{{Name: "files", Path: "/files"}},
 					Healthcheck: &model.Healthcheck{Path: "/up"},
 					PreStart:    &model.Command{Command: []string{"install"}, User: &model.User{ID: 33, Group: new(int64(34))}},
@@ -251,13 +254,12 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 			},
 			Cron: []model.Cron{
 				{Name: "mail", Image: "moostack.local/acme/main/shop/api", Schedule: "* * * * *", Command: []string{"mail"}},
-				{Name: "report", Image: "moostack.local/acme/main/shop/cron/report", Schedule: "0 4 * * *", Env: map[string]model.Value{"KEY": {Secret: "B"}}},
-				{Name: "tidy", Image: "drupal", Schedule: "0 3 * * *", Entrypoint: []string{"/bin/sh", "-c"}, Command: []string{"drush", "cron"}, User: &model.User{ID: 33}, Env: map[string]model.Value{"TOKEN": {Secret: "A"}}, Volumes: []model.Volume{{Name: "files", Path: "/files"}}},
+				{Name: "report", Image: "moostack.local/acme/main/shop/cron/report", Schedule: "0 4 * * *", Env: map[string]model.Value{"KEY": {Secret: true}}},
+				{Name: "tidy", Image: "drupal", Schedule: "0 3 * * *", Entrypoint: []string{"/bin/sh", "-c"}, Command: []string{"drush", "cron"}, User: &model.User{ID: 33}, Env: map[string]model.Value{"TOKEN": {Secret: true}}, Volumes: []model.Volume{{Name: "files", Path: "/files"}}},
 			},
 			Routes: []model.Route{
 				{Name: "api", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/", Container: "api"}}},
 			},
-			Secrets: map[string]string{"A": "", "B": ""},
 		},
 	} {
 		app := t.TempDir()
@@ -312,8 +314,7 @@ containers:
   web:
     build: {dockerfile: .}
     port: 8080
-    env: {GREETING: {secret: GREETING}, HELLO: {secret: GREETING}, HOST: *host, WORKERS: 4}
-secrets: [GREETING]
+    env: {GREETING: "${secrets.GREETING}", HELLO: "${secrets.GREETING}", HOST: *host, WORKERS: 4}
 `)
 	t.Chdir(app)
 	c.unissued = "api.example.com"
@@ -353,14 +354,13 @@ secrets: [GREETING]
 			{Name: "cache", Image: "valkey/valkey:8", Port: 6379, Replicas: 1, StopDelay: 5},
 			{Name: "jobs", Image: ref("jobs"), Command: []string{"bin/jobs"}, Replicas: 3},
 			{Name: "web", Image: ref("jobs"), Port: 8080, Replicas: 1, StopDelay: 5, Env: map[string]model.Value{
-				"GREETING": {Secret: "GREETING"}, "HELLO": {Secret: "GREETING"}, "HOST": {Value: "shop.example.com"}, "WORKERS": {Value: "4"},
+				"GREETING": {Value: "hello", Secret: true}, "HELLO": {Value: "hello", Secret: true}, "HOST": {Value: "shop.example.com"}, "WORKERS": {Value: "4"},
 			}},
 		},
 		Routes: []model.Route{
 			{Name: "api", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/", Container: "api"}}},
 			{Name: "web", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 		},
-		Secrets: map[string]string{"GREETING": "hello"},
 	}
 	if got := c.orch.deployed["shop"]; !reflect.DeepEqual(got, want) {
 		t.Errorf("the app deployed was\n%+v, want\n%+v", got, want)
@@ -822,7 +822,7 @@ func TestDeployRefusesADefaultHostItCantGiveBeforeAnythingIsBuilt(t *testing.T) 
 			want:    "proxy: web: default_host: " + long + "-web is longer than 63 characters; shorten the app's name or the route's",
 		},
 		"a host longer than 253 characters under the cluster's domain": {
-			domain: longDomain, refused: one(long[:20], "web"), opened: true,
+			domain: longDomain, refused: one(long[:20], "web"),
 			want: "proxy: web: default_host: " + long[:20] + "-web under the cluster domain is longer than 253 characters; shorten the app's name or the route's",
 		},
 		"the label of another app's route, on a cluster without a domain": {
@@ -850,7 +850,7 @@ func TestDeployRefusesADefaultHostItCantGiveBeforeAnythingIsBuilt(t *testing.T) 
 			want:  "proxy: web: default_host: shop-web.c1.example.com is a host of acme/main/other already; rename the app or the route",
 		},
 		"a default host that is another route's host in the same app": {
-			domain: "c1.example.com", opened: true,
+			domain: "c1.example.com",
 			refused: "name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 80}\n  web: {build: {dockerfile: .}, port: 80}\nproxy:\n  api: {host: shop-web.c1.example.com, to: api}\n  web: {default_host: true, to: web}\n",
 			want:    "proxy: web: default_host: shop-web.c1.example.com is api's host already",
 		},
@@ -1326,7 +1326,7 @@ func TestMidDeployActiveClusterSwitchDoesNotChangeTarget(t *testing.T) {
 func TestDeployMissingSecretHintNamesCluster(t *testing.T) {
 	c, home := deployingProd(t)
 	docker, _ := fakeDocker(t)
-	appIn(t, "name: shop\nsecrets: [DB_PASS]\ncontainers: {web: {image: nginx, env: {DB_PASS: {secret: DB_PASS}}}}\n")
+	appIn(t, "name: shop\ncontainers: {web: {image: nginx, env: {DB_PASS: '${secrets.DB_PASS}'}}}\n")
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, &stderr)
 	env.Stdout = &stdout
@@ -1334,8 +1334,655 @@ func TestDeployMissingSecretHintNamesCluster(t *testing.T) {
 	err := New(env).Run(t.Context(), []string{"mooctl", "--ssh-key", filepath.Join(home, "id_ed25519"), "deploy", "-y"})
 	want := "the secret store of prod has no secret DB_PASS; add it with mooctl -c prod secret edit"
 	if err == nil || err.Error() != want {
-		t.Errorf("deploy with missing secret = %v, want %q", err, want)
+		t.Errorf("deploy with missing unremapped secret = %v, want %q", err, want)
 	}
+
+	appIn(t, "name: shop\nsecrets:\n  STRIPE_KEY: SHOP_PROD_STRIPE_KEY\ncontainers: {web: {image: nginx, env: {KEY: '${secrets.STRIPE_KEY}'}}}\n")
+	stderr.Reset()
+	err = New(env).Run(t.Context(), []string{"mooctl", "--ssh-key", filepath.Join(home, "id_ed25519"), "deploy", "-y"})
+	wantRemapped := "the secret store of prod has no secret SHOP_PROD_STRIPE_KEY (mapped from STRIPE_KEY); add it with mooctl -c prod secret edit"
+	if err == nil || err.Error() != wantRemapped {
+		t.Errorf("deploy with missing remapped secret = %v, want %q", err, wantRemapped)
+	}
+}
+
+func TestDeployRefusesWiredDefaultHostWithoutDomainBeforeClusterCheckPlanOrBuilds(t *testing.T) {
+	c, home := deployingProd(t)
+	docker, dir := fakeDocker(t)
+	app := t.TempDir()
+	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+	writeApp(t, app, `name: shop
+containers:
+  web:
+    build: .
+    port: 8080
+    env:
+      WEBHOOK_URL: "https://${proxy.site.host}/hook?token=${secrets.WEBHOOK_SECRET}"
+proxy:
+  site:
+    default_host: true
+    to: web
+`)
+	t.Chdir(app)
+
+	beforeRuns, setupCalls := len(c.runs), len(c.orch.made(""))
+	var out bytes.Buffer
+	env := fakeEnvFor(c, home, &out)
+	env.Stdout = &out
+	env.Docker = docker
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+	if err == nil || !strings.Contains(err.Error(), "containers: web: env: WEBHOOK_URL:") || !strings.Contains(err.Error(), "mooctl cluster domain") {
+		t.Fatalf("deploy without domain = %v, want missing cluster domain refusal on WEBHOOK_URL", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("refused deploy printed output:\n%s", out.String())
+	}
+	if len(c.runs) != beforeRuns || c.orch.hosts != 0 || c.locked {
+		t.Errorf("refused deploy contacted cluster: runs=%v hosts=%d locked=%t", c.runs[beforeRuns:], c.orch.hosts, c.locked)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "builds")); err == nil {
+		t.Errorf("refused deploy started a build")
+	}
+	if calls := c.orch.made("")[setupCalls:]; !slices.Equal(calls, []string{"Check shop"}) {
+		t.Errorf("orchestrator calls = %q, want Check alone", calls)
+	}
+}
+
+func TestDeployResolvesMixedDefaultHostAndRemappedSecretsPostUnlock(t *testing.T) {
+	c, home := deployingProd(t)
+	withDomain(t, c, home, "c1.example.com")
+	editorWriting(t, "SHOP_WEBHOOK:\n  value: whsec_${environment}$$1\nDB_PASS:\n  value: p@ss\n")
+	key := filepath.Join(home, "id_ed25519")
+	if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	docker, _ := fakeDocker(t)
+	appIn(t, `name: shop
+secrets:
+  WEBHOOK: SHOP_WEBHOOK
+containers:
+  web:
+    image: nginx:1
+    port: 8080
+    healthcheck:
+      path: /ready/${environment}
+      host: ${proxy.site.host}
+    env:
+      WEBHOOK_URL: "https://${proxy.site.host}/hook?token=${secrets.WEBHOOK}"
+      DB_PASS: "${secrets.DB_PASS}"
+      PUBLIC_URL: "https://${proxy.site.host}"
+proxy:
+  site:
+    default_host: true
+    to: web
+`)
+	var stdout, stderr bytes.Buffer
+	env := fakeEnvFor(c, home, &stderr)
+	env.Stdout = &stdout
+	env.Docker = docker
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"}); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "  Secrets: DB_PASS, WEBHOOK -> SHOP_WEBHOOK\n") {
+		t.Errorf("deploy plan missing Secrets line:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "whsec_") || strings.Contains(stderr.String(), "p@ss") {
+		t.Errorf("deploy stderr leaked secret values:\n%s", stderr.String())
+	}
+	deployed := c.orch.deployed["shop"]
+	web := deployed.Containers[0]
+	if web.Healthcheck == nil || web.Healthcheck.Path != "/ready/main" || web.Healthcheck.Host != "shop-site.c1.example.com" {
+		t.Errorf("deployed healthcheck = %+v", web.Healthcheck)
+	}
+	wantEnv := map[string]model.Value{
+		"WEBHOOK_URL": {Value: "https://shop-site.c1.example.com/hook?token=whsec_${environment}$$1", Secret: true},
+		"DB_PASS":     {Value: "p@ss", Secret: true},
+		"PUBLIC_URL":  {Value: "https://shop-site.c1.example.com"},
+	}
+	if !maps.Equal(web.Env, wantEnv) {
+		t.Errorf("deployed env = %+v, want %+v", web.Env, wantEnv)
+	}
+}
+
+func TestDeployReadSecretsNoStoreUnsafeStoreKeyAndNoBuildOnMissing(t *testing.T) {
+	t.Run("missing secret store reports actionable secret init hint", func(t *testing.T) {
+		c, home := deployingProd(t)
+		if err := os.Remove(filepath.Join(prodDir(t, home).Path, secretstore.FileName)); err != nil {
+			t.Fatal(err)
+		}
+		appIn(t, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      K: \"${secrets.DB_PASS}\"\n")
+		var stderr bytes.Buffer
+		env := fakeEnvFor(c, home, &stderr)
+		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+		if err == nil || !errors.Is(err, secretstore.ErrNoStore) {
+			t.Fatalf("deploy = %v, want ErrNoStore", err)
+		}
+		if want := "create one with mooctl -c prod secret init"; !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want %q", err.Error(), want)
+		}
+		if c.locked {
+			t.Errorf("lock held after ErrNoStore")
+		}
+	})
+
+	t.Run("untrusted StoreKey is safely quoted on ErrNotFound and non-ErrNotFound without building", func(t *testing.T) {
+		c, home := deployingProd(t)
+		key := filepath.Join(home, "id_ed25519")
+		docker, dockerDir := fakeDocker(t)
+		appIn(t, "name: shop\nsecrets:\n  STRIPE: \"PROD_KEY\\x1b[31mRED\\n  Forged: yes\"\ncontainers:\n  web:\n    build: .\n    env:\n      K: \"${secrets.STRIPE}\"\n")
+		var stderr bytes.Buffer
+		env := fakeEnvFor(c, home, &stderr)
+		env.Docker = docker
+		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"})
+		if err == nil {
+			t.Fatal("deploy accepted missing remapped secret")
+		}
+		if strings.ContainsAny(err.Error(), "\x1b\n\r") {
+			t.Fatalf("missing secret error leaked raw ANSI or newline: %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), `"PROD_KEY\x1b[31mRED\n  Forged: yes"`) || !strings.Contains(err.Error(), "(mapped from STRIPE)") {
+			t.Errorf("err = %q, want quoted store key and mapped-from clause", err.Error())
+		}
+		if _, err := os.Stat(filepath.Join(dockerDir, "builds")); err == nil {
+			t.Errorf("deploy started build despite missing secret")
+		}
+		if c.locked {
+			t.Errorf("lock held after missing secret")
+		}
+
+		storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
+		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put("PROD_KEY\x1b[31mRED\n  Forged: yes", secretstore.Secret{Value: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(storePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupted := strings.Replace(string(raw), "enc:v1:", "broken:", 1)
+		if err := os.WriteFile(storePath, []byte(corrupted), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stderr.Reset()
+		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"})
+		if err == nil {
+			t.Fatal("deploy accepted corrupted secret ciphertext")
+		}
+		if strings.ContainsAny(err.Error(), "\x1b\n\r") {
+			t.Fatalf("decrypt error leaked raw ANSI or newline: %q", err.Error())
+		}
+		if strings.Count(err.Error(), "secret ") > 1 {
+			t.Errorf("decrypt error duplicated secret prefix: %q", err.Error())
+		}
+	})
+}
+
+func TestDeployOfflineRefusalsEnvRemappingAndSiblingCommands(t *testing.T) {
+	t.Run("refuses 254-char container and from-inherited cron secret keys offline before connecting", func(t *testing.T) {
+		c, home := deployingProd(t)
+		docker, dockerDir := fakeDocker(t)
+		longContainerVar := strings.Repeat("V", 240)
+		longCronInheritedVar := strings.Repeat("C", 239)
+		cases := map[string]struct {
+			yaml string
+			want string
+		}{
+			"container 254-char key": {
+				yaml: "name: shop\ncontainers:\n  web:\n    build: .\n    env:\n      " + longContainerVar + ": \"${secrets.S}\"\n",
+				want: "containers: web: env: " + longContainerVar + ":",
+			},
+			"cron from-inherited 254-char key": {
+				yaml: "name: shop\ncontainers:\n  web:\n    build: .\n    env:\n      " + longCronInheritedVar + ": \"${secrets.S}\"\ncron:\n  nightlyjob:\n    from: web\n    schedule: '0 3 * * *'\n    command: [run]\n",
+				want: "cron: nightlyjob: env: " + longCronInheritedVar + ":",
+			},
+		}
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				appIn(t, tc.yaml)
+				var out bytes.Buffer
+				env := fakeEnvFor(c, home, &out)
+				env.Stdout = &out
+				env.Orchestrator = nil
+				env.Docker = docker
+				beforeRuns := len(c.runs)
+				err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+				if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "253") {
+					t.Fatalf("deploy = %v, want %q and 253", err, tc.want)
+				}
+				if out.Len() != 0 || len(c.runs) != beforeRuns {
+					t.Errorf("refused deploy printed %q or ran SSH %v", out.String(), c.runs[beforeRuns:])
+				}
+				if _, err := os.Stat(filepath.Join(dockerDir, "builds")); err == nil {
+					t.Errorf("refused deploy started a build")
+				}
+			})
+		}
+	})
+
+	t.Run("refuses invalid resolved healthcheck host before dialing cluster or unlocking secrets", func(t *testing.T) {
+		c, home := deployingProd(t)
+		withDomain(t, c, home, "c1.example.com")
+		docker, dockerDir := fakeDocker(t)
+		appIn(t, `name: shop
+containers:
+  web:
+    build: .
+    port: 8080
+    healthcheck:
+      path: /up
+      host: "https://${proxy.site.host}"
+    env:
+      K: "${secrets.MISSING_KEY}"
+proxy:
+  site: {default_host: true, to: web}
+`)
+		setupCalls := len(c.orch.made(""))
+		beforeRuns := len(c.runs)
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Stdout = &out
+		env.Docker = docker
+		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+		if err == nil || !strings.Contains(err.Error(), "containers: web: healthcheck: host:") {
+			t.Fatalf("deploy = %v, want healthcheck.host refusal", err)
+		}
+		if len(c.runs) != beforeRuns || !slices.Equal(c.orch.made("")[setupCalls:], []string{"Check shop"}) {
+			t.Errorf("refused deploy ran SSH %v or calls %q", c.runs[beforeRuns:], c.orch.made("")[setupCalls:])
+		}
+		if _, err := os.Stat(filepath.Join(dockerDir, "builds")); err == nil {
+			t.Errorf("refused deploy started a build")
+		}
+	})
+
+	t.Run("env merge remaps slash store keys clears staging secret shares store key inherits into cron and handles empty secret", func(t *testing.T) {
+		c, home := deployingProd(t)
+		withDomain(t, c, home, "c1.example.com")
+		key := filepath.Join(home, "id_ed25519")
+		editorWriting(t, "\"shop/prod/shared\":\n  value: \"val_${environment}$$1\"\n")
+		if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
+		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put("EMPTY_SEC", secretstore.Secret{Value: ""}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(); err != nil {
+			t.Fatal(err)
+		}
+		app := t.TempDir()
+		writeApp(t, app, `name: shop
+secrets:
+  A: STAGING_A
+  STAGING_ONLY: STAGING_ONLY_KEY
+containers:
+  web:
+    image: nginx:1
+    port: 80
+    env:
+      ONE: "${secrets.A}"
+      TWO: "prefix-${secrets.B}"
+      EMPTY: "${secrets.EMPTY_SEC}"
+      STAGE: "${secrets.STAGING_ONLY}"
+cron:
+  nightly:
+    from: web
+    schedule: "0 3 * * *"
+    command: ["run"]
+`)
+		t.Chdir(app)
+		if err := os.WriteFile(filepath.Join(app, "deploy.prod.yaml"), []byte(`secrets:
+  A: "shop/prod/shared"
+  B: "shop/prod/shared"
+  STAGING_ONLY: null
+containers:
+  web:
+    env:
+      STAGE: null
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		env := fakeEnvFor(c, home, &stderr)
+		env.Stdout = &stdout
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y", "prod"}); err != nil {
+			t.Fatalf("deploy prod: %v\n%s", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "  Secrets: A -> shop/prod/shared, B -> shop/prod/shared, EMPTY_SEC\n") {
+			t.Errorf("plan missing expected remapped secrets:\n%s", stderr.String())
+		}
+		deployed := c.orch.deployed["shop"]
+		wantEnv := map[string]model.Value{
+			"ONE":   {Value: "val_${environment}$$1", Secret: true},
+			"TWO":   {Value: "prefix-val_${environment}$$1", Secret: true},
+			"EMPTY": {Value: "", Secret: true},
+		}
+		if !maps.Equal(deployed.Containers[0].Env, wantEnv) {
+			t.Errorf("container env = %+v, want %+v", deployed.Containers[0].Env, wantEnv)
+		}
+		if !maps.Equal(deployed.Cron[0].Env, wantEnv) {
+			t.Errorf("cron inherited env = %+v, want %+v", deployed.Cron[0].Env, wantEnv)
+		}
+	})
+
+	t.Run("logs and deploy --remove work without cluster domain or secret store on wired deploy file", func(t *testing.T) {
+		c, home := deployingProd(t)
+		withDomain(t, c, home, "c1.example.com")
+		key := filepath.Join(home, "id_ed25519")
+		editorWriting(t, "SHOP_TOK:\n  value: s3cr3t\n")
+		if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		appIn(t, `name: shop
+secrets:
+  TOK: SHOP_TOK
+containers:
+  web:
+    image: nginx:1
+    port: 80
+    env:
+      URL: "https://${proxy.site.host}/?t=${secrets.TOK}"
+proxy:
+  site: {default_host: true, to: web}
+`)
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Stdout = &out
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"}); err != nil {
+			t.Fatalf("deploy: %v\n%s", err, out.String())
+		}
+		if err := os.Remove(filepath.Join(prodDir(t, home).Path, secretstore.FileName)); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "--remove", "-y"}); err != nil {
+			t.Fatalf("cluster domain --remove: %v\n%s", err, out.String())
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "logs"}); err != nil {
+			t.Fatalf("logs without domain or store: %v", err)
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y"}); err != nil {
+			t.Fatalf("deploy --remove without domain or store: %v", err)
+		}
+		if c.apps["shop"] != nil {
+			t.Errorf("shop still present after deploy --remove")
+		}
+	})
+
+	t.Run("cluster domain change updates wired app on redeploy and domain removal refuses redeploy before connecting", func(t *testing.T) {
+		c, home := deployingProd(t)
+		withDomain(t, c, home, "c1.example.com")
+		appIn(t, `name: shop
+containers:
+  web:
+    image: nginx:1
+    port: 80
+    healthcheck:
+      path: /up
+      host: "${proxy.site.host}"
+    env:
+      URL: "https://${proxy.site.host}"
+proxy:
+  site: {default_host: true, to: web}
+`)
+		mustRun(t, c, home, "deploy")
+		if got := c.orch.deployed["shop"].Containers[0].Env["URL"].Value; got != "https://shop-site.c1.example.com" {
+			t.Fatalf("initial URL = %q", got)
+		}
+		withDomain(t, c, home, "c2.example.com")
+		mustRun(t, c, home, "deploy")
+		got := c.orch.deployed["shop"].Containers[0]
+		if got.Env["URL"].Value != "https://shop-site.c2.example.com" || got.Healthcheck.Host != "shop-site.c2.example.com" {
+			t.Fatalf("after domain change redeploy: env=%+v hc=%+v", got.Env, got.Healthcheck)
+		}
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Stdout = &out
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "--remove", "-y"}); err != nil {
+			t.Fatalf("cluster domain --remove: %v", err)
+		}
+		beforeRuns := len(c.runs)
+		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+		if err == nil || !strings.Contains(err.Error(), "needs a cluster domain") {
+			t.Fatalf("redeploy after domain removal = %v, want domain refusal", err)
+		}
+		if len(c.runs) != beforeRuns {
+			t.Errorf("refused redeploy dialed SSH: %v", c.runs[beforeRuns:])
+		}
+	})
+}
+
+func TestDeployWiredDefaultHostAndRemappedSecretDriftBetweenConfirmAndLock(t *testing.T) {
+	t.Run("pre-plan remote pull updates domain before Resolve", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			initialDom   string
+			remoteDom    string
+			wantErrSubstr string
+		}{
+			{"remote adds domain", "", "c1.example.com", ""},
+			{"remote removes domain", "c1.example.com", "", "needs a cluster domain"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, home := prodWithANode(t)
+				if tc.initialDom != "" {
+					withDomain(t, c, home, tc.initialDom)
+				}
+				remote := withRemote(t, c, home)
+				other := filepath.Join(t.TempDir(), "other")
+				git(t, home, "clone", "--quiet", remote, other)
+				git(t, other, "config", "user.name", "Other")
+				git(t, other, "config", "user.email", "other@example.com")
+				d, err := clusterdir.Open(other)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := d.SetDomain(tc.remoteDom); err != nil {
+					t.Fatal(err)
+				}
+				git(t, other, "commit", "--quiet", "-am", "update domain")
+				git(t, other, "push", "--quiet")
+
+				appDir := t.TempDir()
+				writeApp(t, appDir, `name: shop
+containers:
+  web:
+    image: nginx:1
+    port: 80
+    env:
+      URL: "https://${proxy.site.host}"
+proxy:
+  site: {default_host: true, to: web}
+`)
+				t.Chdir(appDir)
+				var out bytes.Buffer
+				env := fakeEnvFor(c, home, &out)
+				env.Stdout = &out
+				err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+				if tc.wantErrSubstr == "" {
+					if err != nil {
+						t.Fatalf("deploy: %v\n%s", err, out.String())
+					}
+					if got := c.orch.deployed["shop"].Containers[0].Env["URL"].Value; got != "https://shop-site.c1.example.com" {
+						t.Errorf("URL = %q", got)
+					}
+				} else {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+						t.Fatalf("deploy = %v, want %q", err, tc.wantErrSubstr)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("wired default_host domain drift between confirmPlan and lock refuses with zero builds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			newDomain string
+		}{
+			{"domain changed", "c2.example.com"},
+			{"domain removed", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, home := prodWithANode(t)
+				withDomain(t, c, home, "c1.example.com")
+				remote := withRemote(t, c, home)
+				docker, dockerDir := fakeDocker(t)
+
+				appDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(appDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				writeApp(t, appDir, `name: shop
+containers:
+  web:
+    build: .
+    port: 80
+    healthcheck:
+      path: /up
+      host: "${proxy.site.host}"
+    env:
+      URL: "https://${proxy.site.host}"
+proxy:
+  site: {default_host: true, to: web}
+`)
+				var asked bytes.Buffer
+				pt := &probeTerminal{
+					out: &asked,
+					readLine: func() (string, error) {
+						other := filepath.Join(t.TempDir(), "other")
+						git(t, home, "clone", "--quiet", remote, other)
+						git(t, other, "config", "user.name", "Other")
+						git(t, other, "config", "user.email", "other@example.com")
+						d, err := clusterdir.Open(other)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := d.SetDomain(tc.newDomain); err != nil {
+							t.Fatal(err)
+						}
+						git(t, other, "commit", "--quiet", "-am", "drift domain")
+						git(t, other, "push", "--quiet")
+						return "y", nil
+					},
+				}
+				t.Chdir(appDir)
+				var stdout, stderr bytes.Buffer
+				env := fakeEnvFor(c, home, &stderr)
+				env.Stdout = &stdout
+				env.Docker = docker
+				env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return pt, io.NopCloser(nil) }
+				err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
+				if err == nil || !strings.Contains(err.Error(), "domain changed in the remote meanwhile; run again") {
+					t.Fatalf("deploy = %v, want domain drift refusal\n%s", err, stderr.String())
+				}
+				if _, err := os.Stat(filepath.Join(dockerDir, "builds")); err == nil {
+					t.Errorf("deploy started a build despite domain drift")
+				}
+				if _, deployed := c.orch.deployed["shop"]; deployed || c.locked {
+					t.Errorf("deployed=%t locked=%t, want false/false", deployed, c.locked)
+				}
+			})
+		}
+	})
+
+	t.Run("remapped secret rotation and store deletion between confirmPlan and lock refuse with zero builds", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			delete bool
+		}{
+			{"rotated", false},
+			{"deleted", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, home := prodWithANode(t)
+				remote := withRemote(t, c, home)
+				keyPath := filepath.Join(home, "id_ed25519")
+				docker, dockerDir := fakeDocker(t)
+
+				storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
+				store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: keyPath})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Put("SHOP_STRIPE", secretstore.Secret{Value: "old"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Save(); err != nil {
+					t.Fatal(err)
+				}
+				git(t, prodDir(t, home).Path, "add", secretstore.FileName)
+				git(t, prodDir(t, home).Path, "commit", "--quiet", "-m", "add secret")
+				git(t, prodDir(t, home).Path, "push", "--quiet")
+
+				appDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(appDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				writeApp(t, appDir, `name: shop
+secrets:
+  STRIPE: SHOP_STRIPE
+containers:
+  web:
+    build: .
+    env:
+      AUTH: "Bearer ${secrets.STRIPE}"
+`)
+				var asked bytes.Buffer
+				pt := &probeTerminal{
+					out: &asked,
+					readLine: func() (string, error) {
+						other := filepath.Join(t.TempDir(), "other")
+						git(t, home, "clone", "--quiet", remote, other)
+						git(t, other, "config", "user.name", "Other")
+						git(t, other, "config", "user.email", "other@example.com")
+						if tc.delete {
+							git(t, other, "rm", "--quiet", secretstore.FileName)
+						} else {
+							s, err := secretstore.Unlock(filepath.Join(other, secretstore.FileName), secretstore.KeyOptions{Home: home, SSHKey: keyPath})
+							if err != nil {
+								t.Fatal(err)
+							}
+							if err := s.Put("SHOP_STRIPE", secretstore.Secret{Value: "new"}); err != nil {
+								t.Fatal(err)
+							}
+							if err := s.Save(); err != nil {
+								t.Fatal(err)
+							}
+						}
+						git(t, other, "commit", "--quiet", "-am", "change secrets")
+						git(t, other, "push", "--quiet")
+						return "y", nil
+					},
+				}
+				t.Chdir(appDir)
+				var stdout, stderr bytes.Buffer
+				env := fakeEnvFor(c, home, &stderr)
+				env.Stdout = &stdout
+				env.Docker = docker
+				env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return pt, io.NopCloser(nil) }
+				err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", keyPath, "deploy"})
+				if err == nil || !strings.Contains(err.Error(), "secrets changed in the remote meanwhile; run again") {
+					t.Fatalf("deploy = %v, want secrets drift refusal\n%s", err, stderr.String())
+				}
+				if _, err := os.Stat(filepath.Join(dockerDir, "builds")); err == nil {
+					t.Errorf("deploy started a build despite secret drift")
+				}
+				if _, deployed := c.orch.deployed["shop"]; deployed || c.locked {
+					t.Errorf("deployed=%t locked=%t, want false/false", deployed, c.locked)
+				}
+			})
+		}
+	})
 }
 
 func TestDeployMultipleRoutesAndPathsPrintsAllURLsAndPlan(t *testing.T) {

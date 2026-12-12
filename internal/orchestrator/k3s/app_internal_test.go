@@ -132,6 +132,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 	f.Add("hello", "cmd", false, int(model.StrategyRecreate))
 	f.Add("hello", "cmd", true, int(model.StrategyRolling))
 	f.Add("hello", "cmd", true, int(model.StrategyDefault))
+	f.Add("K", "cmd", false, 0)
 	f.Fuzz(func(t *testing.T, envVal, cmdArg string, hasVol bool, strategyIdx int) {
 		if !utf8.ValidString(envVal) || !utf8.ValidString(cmdArg) {
 			return
@@ -142,9 +143,12 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if hasVol {
 			volumes = []model.Volume{{Name: "data", Path: "/data"}}
 		}
-		secrets := map[string]string{"S": cmdArg}
-		if model.CheckEnvName(envVal) == nil {
-			secrets[envVal] = cmdArg
+		env := map[string]model.Value{
+			"K": {Value: envVal},
+			"S": {Value: cmdArg, Secret: true},
+		}
+		if envVal != "K" && envVal != "S" && model.CheckEnvName(envVal) == nil && len(containerSecretKey("web", envVal)) <= maxSecretKey {
+			env[envVal] = model.Value{Value: cmdArg, Secret: true}
 		}
 		container := model.Container{
 			Name:       "web",
@@ -152,7 +156,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			Replicas:   1,
 			Entrypoint: []string{"sh", "-c", cmdArg},
 			Command:    []string{"--arg", cmdArg},
-			Env:        map[string]model.Value{"K": {Value: envVal}},
+			Env:        env,
 			Volumes:    volumes,
 			Strategy:   strategy,
 		}
@@ -160,7 +164,6 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			Project:     "acme",
 			Environment: "prod",
 			Name:        "web",
-			Secrets:     secrets,
 			Containers:  []model.Container{container},
 			Cron: []model.Cron{{
 				Name:       "nightly",
@@ -168,7 +171,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 				Schedule:   "0 3 * * *",
 				Entrypoint: []string{"sh", "-c", cmdArg},
 				Command:    []string{"--arg", cmdArg},
-				Env:        map[string]model.Value{"K": {Value: envVal}},
+				Env:        map[string]model.Value{"K": {Value: envVal}, "S": {Value: cmdArg, Secret: true}},
 				Volumes:    volumes,
 			}},
 		}
@@ -188,7 +191,14 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			t.Fatalf("len(parsed) = %d, want %d", len(parsed), wantDocs)
 		}
 		secData := parsed[0].Object["data"].(map[string]any)
-		for k, v := range secrets {
+		wantSec := map[string]string{
+			containerSecretKey("web", "S"):    cmdArg,
+			cronSecretKey("nightly", "S"):     cmdArg,
+		}
+		if envVal != "K" && envVal != "S" && model.CheckEnvName(envVal) == nil && len(containerSecretKey("web", envVal)) <= maxSecretKey {
+			wantSec[containerSecretKey("web", envVal)] = cmdArg
+		}
+		for k, v := range wantSec {
 			if raw, ok := secData[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(v)) {
 				t.Errorf("secret[%q] = %#v, want base64(%q)", k, secData[k], v)
 			}
@@ -207,8 +217,25 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			}
 		}
 		c := depSpec["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
-		if got := c["env"].([]any)[0].(map[string]any)["value"]; got != envVal {
-			t.Errorf("env = %#v, want %q", got, envVal)
+		var gotK any
+		var gotS map[string]any
+		for _, item := range c["env"].([]any) {
+			m := item.(map[string]any)
+			switch m["name"] {
+			case "K":
+				gotK = m["value"]
+			case "S":
+				gotS = m
+			}
+		}
+		if gotK != envVal {
+			t.Errorf("env K = %#v, want %q", gotK, envVal)
+		}
+		if gotS == nil || gotS["value"] != nil {
+			t.Errorf("secret env S leaked plaintext value: %#v", gotS)
+		}
+		if ref, _ := gotS["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any); ref["key"] != containerSecretKey("web", "S") {
+			t.Errorf("secret env S secretKeyRef = %#v", gotS["valueFrom"])
 		}
 		if got := c["command"].([]any)[2]; got != cmdArg {
 			t.Errorf("command[2] = %#v, want %q", got, cmdArg)
@@ -228,7 +255,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			t.Errorf("cron args[1] = %#v, want %q", got, cmdArg)
 		}
 		var rawSec strings.Builder
-		writeDoc(&rawSec, secret(model.App{Project: "acme", Environment: "prod", Name: "web", Secrets: map[string]string{envVal: cmdArg}}))
+		writeDoc(&rawSec, secret(model.App{Project: "acme", Environment: "prod", Name: "web"}, map[string]string{envVal: base64.StdEncoding.EncodeToString([]byte(cmdArg))}))
 		parsedSec, err := parse(rawSec.String())
 		if err != nil || len(parsedSec) != 1 {
 			t.Fatalf("parse(secret(%q)): %v\n%s", envVal, err, rawSec.String())
@@ -245,11 +272,13 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 		Project:     "acme",
 		Environment: "prod",
 		Name:        "web",
-		Secrets: map[string]string{
-			"yes": "v3",
-			"no":  "v4",
-		},
-		Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
+		Containers: []model.Container{{
+			Name: "web", Image: "nginx:1", Replicas: 1,
+			Env: map[string]model.Value{
+				"yes": {Value: "v3", Secret: true},
+				"no":  {Value: "v4", Secret: true},
+			},
+		}},
 	}
 	objs, err := objectsOf(app)
 	if err != nil {
@@ -263,27 +292,27 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 		t.Fatalf("len(parsed) = %d, want 2", len(parsed))
 	}
 	data := parsed[0].Object["data"].(map[string]any)
-	for k, want := range app.Secrets {
+	for k, want := range map[string]string{"container.web.yes": "v3", "container.web.no": "v4"} {
 		if raw, ok := data[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
 			t.Errorf("secret %q = %#v, want base64(%q)\n%s", k, data[k], want, objs.own)
 		}
 	}
 	special := map[string]string{
-		"<<":   "v1",
-		"\t\n": "v2",
-		"yes":  "v3",
-		"no":   "v4",
+		"<<":   base64.StdEncoding.EncodeToString([]byte("v1")),
+		"\t\n": base64.StdEncoding.EncodeToString([]byte("v2")),
+		"yes":  base64.StdEncoding.EncodeToString([]byte("v3")),
+		"no":   base64.StdEncoding.EncodeToString([]byte("v4")),
 	}
 	var buf strings.Builder
-	writeDoc(&buf, secret(model.App{Project: "acme", Environment: "prod", Name: "web", Secrets: special}))
+	writeDoc(&buf, secret(model.App{Project: "acme", Environment: "prod", Name: "web"}, special))
 	parsedSec, err := parse(buf.String())
 	if err != nil || len(parsedSec) != 1 {
 		t.Fatalf("parse(secret): %v\n%s", err, buf.String())
 	}
 	secData := parsedSec[0].Object["data"].(map[string]any)
 	for k, want := range special {
-		if raw, ok := secData[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
-			t.Errorf("secret %q = %#v, want base64(%q)\n%s", k, secData[k], want, buf.String())
+		if raw, ok := secData[k].(string); !ok || raw != want {
+			t.Errorf("secret %q = %#v, want %q\n%s", k, secData[k], want, buf.String())
 		}
 	}
 }
@@ -400,7 +429,6 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 	gid := int64(2000)
 	app := model.App{
 		Project: "acme", Environment: "prod", Name: "shop",
-		Secrets: map[string]string{"TOKEN": "s3cr3t"},
 		Containers: []model.Container{
 			{Name: "web", Image: "example.test/web:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/app/uploads"}}},
 		},
@@ -412,7 +440,7 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 				Entrypoint: []string{"/bin/job"},
 				Command:    []string{"--dry-run"},
 				User:       &model.User{ID: 1000, Group: &gid},
-				Env:        map[string]model.Value{"TOKEN": {Secret: "TOKEN"}, "MODE": {Value: "fast"}},
+				Env:        map[string]model.Value{"TOKEN": {Value: "s3cr3t", Secret: true}, "MODE": {Value: "fast"}},
 				Volumes:    []model.Volume{{Name: "uploads", Path: "/uploads"}, {Name: "reports", Path: "/reports"}},
 			},
 		},
@@ -486,7 +514,7 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 		t.Errorf("CronJob env[0] = %v", gotEnv)
 	}
 	secRef := gotEnv[1].(map[string]any)["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
-	if gotEnv[1].(map[string]any)["name"] != "TOKEN" || secRef["name"] != "shop.secrets" || secRef["key"] != "TOKEN" {
+	if gotEnv[1].(map[string]any)["name"] != "TOKEN" || secRef["name"] != "shop.secrets" || secRef["key"] != "cron.web.TOKEN" {
 		t.Errorf("CronJob env[1] = %v", gotEnv[1])
 	}
 	gotMounts := c["volumeMounts"].([]any)
@@ -497,11 +525,10 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 
 	cronOnly := model.App{
 		Project: "acme", Environment: "prod", Name: "nightly",
-		Secrets: map[string]string{"KEY": "secret-val"},
 		Cron: []model.Cron{{
 			Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *",
 			User:    &model.User{ID: 0},
-			Env:     map[string]model.Value{"KEY": {Secret: "KEY"}},
+			Env:     map[string]model.Value{"KEY": {Value: "secret-val", Secret: true}},
 			Volumes: []model.Volume{{Name: "backups", Path: "/backups"}},
 		}},
 	}
@@ -520,4 +547,146 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 	if coSC := coC["securityContext"].(map[string]any); coSC["runAsUser"] != float64(0) || coSC["runAsGroup"] != nil {
 		t.Errorf("cronOnly root securityContext = %v, want runAsUser=0", coSC)
 	}
+}
+
+func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.T) {
+	t.Run("cron-only pre-unlock empty secret still emits app Secret", func(t *testing.T) {
+		app := model.App{
+			Project: "acme", Environment: "prod", Name: "nightly",
+			Cron: []model.Cron{{
+				Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *",
+				Env: map[string]model.Value{"KEY": {Secret: true}},
+			}},
+		}
+		objs, err := objectsOf(app)
+		if err != nil {
+			t.Fatalf("objectsOf: %v", err)
+		}
+		parsed, err := parse(objs.own)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if len(parsed) != 2 || parsed[0].GetKind() != "Secret" || parsed[0].GetName() != "nightly.secrets" {
+			t.Fatalf("objects = %v, want Secret/nightly.secrets and CronJob/backup", parsed)
+		}
+		data := parsed[0].Object["data"].(map[string]any)
+		if got, ok := data["cron.backup.KEY"].(string); !ok || got != "" {
+			t.Errorf("data[cron.backup.KEY] = %#v, want empty string", data["cron.backup.KEY"])
+		}
+	})
+
+	t.Run("secret values round-trip including scalar-looking base64 and never leak outside Secret", func(t *testing.T) {
+		const sentinel = "SUPER_SECRET_SENTINEL_9f8e7d"
+		app := model.App{
+			Project: "acme", Environment: "prod", Name: "shop", Domain: "c1.example.com",
+			Containers: []model.Container{{
+				Name: "web", Image: "nginx:1", Port: 80, Replicas: 1,
+				PreStart: &model.Command{Command: []string{"migrate"}},
+				Env: map[string]model.Value{
+					"TOKEN":   {Value: sentinel + "-$(PLAIN)-${secrets.X}-$$9.99\x00\nline", Secret: true},
+					"NUM":     {Value: "0404", Secret: true},
+					"BOOL":    {Value: "true", Secret: true},
+					"NULLSTR": {Value: "null", Secret: true},
+					"DIGITS":  {Value: "1234", Secret: true},
+					"PLAIN":   {Value: "public"},
+				},
+			}},
+			Cron: []model.Cron{{
+				Name: "web", Image: "alpine:3", Schedule: "0 3 * * *", Command: []string{"run"},
+				Env: map[string]model.Value{
+					"TOKEN": {Value: sentinel + "-cron", Secret: true},
+				},
+			}},
+			Routes: []model.Route{{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+		}
+		objs, err := objectsOf(app)
+		if err != nil {
+			t.Fatalf("objectsOf: %v", err)
+		}
+		parsed, err := parse(objs.own)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		var secData map[string]any
+		for _, doc := range parsed {
+			if doc.GetKind() == "Secret" {
+				secData = doc.Object["data"].(map[string]any)
+				continue
+			}
+			var raw strings.Builder
+			writeDoc(&raw, doc.Object)
+			if strings.Contains(raw.String(), sentinel) {
+				t.Fatalf("%s/%s leaked secret sentinel", doc.GetKind(), doc.GetName())
+			}
+		}
+		wantDecoded := map[string]string{
+			"container.web.TOKEN":   sentinel + "-$(PLAIN)-${secrets.X}-$$9.99\x00\nline",
+			"container.web.NUM":     "0404",
+			"container.web.BOOL":    "true",
+			"container.web.NULLSTR": "null",
+			"container.web.DIGITS":  "1234",
+			"cron.web.TOKEN":        sentinel + "-cron",
+		}
+		for k, want := range wantDecoded {
+			b64, ok := secData[k].(string)
+			if !ok {
+				t.Fatalf("Secret.data[%q] missing or non-string: %#v", k, secData[k])
+			}
+			got, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil || string(got) != want {
+				t.Errorf("Secret.data[%q] decoded = %q (%v), want %q", k, string(got), err, want)
+			}
+		}
+	})
+
+	t.Run("secretsHash is injective across quoting boundaries invalid utf8 and template changes", func(t *testing.T) {
+		h1 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "1\"\nB=\"2", Secret: true}}})
+		h2 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "1", Secret: true}, "B": {Value: "2", Secret: true}}})
+		if h1 == h2 {
+			t.Errorf("secretsHash collided across quoting boundary: %s", h1)
+		}
+		h3 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "https://a.example.com/?k=s", Secret: true}}})
+		h4 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "https://b.example.com/?k=s", Secret: true}}})
+		if h3 == h4 {
+			t.Errorf("secretsHash did not change on template-only change: %s", h3)
+		}
+		h5 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "\xff", Secret: true}}})
+		h6 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "\xef\xbf\xbd", Secret: true}}})
+		if h5 == h6 {
+			t.Errorf("secretsHash collided between raw invalid UTF-8 and replacement rune: %s", h5)
+		}
+	})
+
+	t.Run("checkSecretKeys orders multiple errors deterministically without echoing secret value and allows long cron plain env", func(t *testing.T) {
+		tooLongA := "A_" + strings.Repeat("X", 250)
+		tooLongB := "B_" + strings.Repeat("X", 250)
+		app := model.App{
+			Project: "acme", Environment: "prod", Name: "shop",
+			Containers: []model.Container{{
+				Name: "web", Image: "nginx:1", Replicas: 1,
+				Env: map[string]model.Value{
+					tooLongB: {Value: "TOP_SECRET_B", Secret: true},
+					tooLongA: {Value: "TOP_SECRET_A", Secret: true},
+				},
+			}},
+		}
+		err := checkNames(app)
+		if err == nil || !strings.Contains(err.Error(), tooLongA) {
+			t.Fatalf("checkNames = %v, want deterministic first key %s", err, tooLongA)
+		}
+		if strings.Contains(err.Error(), "TOP_SECRET") {
+			t.Fatalf("checkNames leaked secret value: %v", err)
+		}
+
+		longPlainCron := model.App{
+			Project: "acme", Environment: "prod", Name: "shop",
+			Cron: []model.Cron{{
+				Name: "job", Image: "alpine:3", Schedule: "0 3 * * *",
+				Env: map[string]model.Value{strings.Repeat("P", 260): {Value: "plain"}},
+			}},
+		}
+		if err := checkNames(longPlainCron); err != nil {
+			t.Errorf("checkNames refused 260-char plain cron env var: %v", err)
+		}
+	})
 }

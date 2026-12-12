@@ -1115,12 +1115,28 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err := o.Logs(within(t), ref(sharedName), orchestrator.LogOptions{}, &bytes.Buffer{}); !errors.Is(err, orchestrator.ErrNoReplicas) {
 			t.Errorf("Logs(%s) after mixed -> cron-only = %v, want ErrNoReplicas", sharedName, err)
 		}
-		shared.Containers = []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/app/uploads"}}}}
+		shared.Containers = []model.Container{{
+			Name: "web", Image: "example.test/web:2", Replicas: 1,
+			Env:     map[string]model.Value{"TOKEN": {Secret: true}, "PLAIN": {Value: "ok"}},
+			Volumes: []model.Volume{{Name: "uploads", Path: "/app/uploads"}},
+		}}
+		shared.Cron[0].Env = map[string]model.Value{"JOB_SECRET": {Secret: true}}
+		if err := o.Check(shared); err != nil {
+			t.Fatalf("Check(secret env pre-unlock): %v", err)
+		}
+		if err := o.CheckOnCluster(within(t), shared); err != nil {
+			t.Fatalf("CheckOnCluster(secret env pre-unlock): %v", err)
+		}
+		shared.Containers[0].Env["TOKEN"] = model.Value{Value: "https://host/hook?k=v", Secret: true}
+		shared.Cron[0].Env["JOB_SECRET"] = model.Value{Value: "postgres://u:pw@db/app", Secret: true}
 		deploy(t, o, shared)
 		got, ok = state(t, o, sharedName)
 		if !ok || got.Want != 1 || got.Ready != 1 || !slices.Equal(got.Containers, []string{"web"}) || !slices.Equal(got.Cron, []string{"web"}) {
 			t.Errorf("Apps[%s] after cron-only -> mixed = %+v", sharedName, got)
 		}
+		shared.Containers[0].Env = nil
+		shared.Cron[0].Env = nil
+		deploy(t, o, shared)
 	})
 
 	t.Run("an app named on the cluster as another app there is refused before anything is built and by a deploy, naming both, and allowed once that app is removed", func(t *testing.T) {

@@ -408,6 +408,22 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 			a.Containers = nil
 			a.Cron = []model.Cron{{Name: "report", Schedule: "0 4 * * *"}}
 		},
+		"secret-bearing env with empty and non-empty values": func(a *model.App) {
+			a.Containers[0].Env = map[string]model.Value{
+				"PRE_UNLOCK":  {Secret: true},
+				"POST_UNLOCK": {Value: "postgres://user:pw@db/app", Secret: true},
+				"PLAIN":       {Value: "info"},
+			}
+			a.Cron = []model.Cron{{
+				Name:     "nightly",
+				Image:    "alpine:3",
+				Schedule: "0 3 * * *",
+				Env: map[string]model.Value{
+					"TOKEN": {Value: "s3cr3t", Secret: true},
+					"EMPTY": {Secret: true},
+				},
+			}}
+		},
 	} {
 		t.Run("valid/"+name, func(t *testing.T) {
 			app := valid()
@@ -433,7 +449,6 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"no containers or cron":     {func(a *model.App) { a.Containers = nil }, model.FieldContainers, "", ""},
 		"bad container name":        {func(a *model.App) { a.Containers[0].Name = "Web" }, model.FieldContainers, "", ""},
 		"duplicate container":       {func(a *model.App) { a.Containers = append(a.Containers, model.Container{Name: "web", Image: "i"}) }, model.FieldContainers, "", ""},
-		"bad secret key":            {func(a *model.App) { a.Secrets = map[string]string{"bad-key": "1"} }, model.FieldSecrets, "", ""},
 		"image whitespace":          {func(a *model.App) { a.Containers[0].Image = "nginx latest" }, model.FieldImage, "web", ""},
 		"image carriage return":     {func(a *model.App) { a.Containers[0].Image = "nginx:1\r" }, model.FieldImage, "web", ""},
 		"image escape sequence":     {func(a *model.App) { a.Containers[0].Image = "nginx:1\x1b[31m" }, model.FieldImage, "web", ""},
@@ -462,8 +477,7 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"zero replicas":             {func(a *model.App) { a.Containers[0].Replicas = 0 }, model.FieldReplicas, "web", ""},
 		"negative replicas":         {func(a *model.App) { a.Containers[0].Replicas = -1 }, model.FieldReplicas, "web", ""},
 		"bad env name":              {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1"}} }, model.FieldEnv, "web", ""},
-		"missing secret ref":        {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A": {Secret: "B"}} }, model.FieldEnv, "web", "A"},
-		"value and secret both set": {func(a *model.App) { a.Secrets = map[string]string{"B": "1"}; a.Containers[0].Env = map[string]model.Value{"A": {Value: "x", Secret: "B"}} }, model.FieldEnv, "web", "A"},
+		"bad secret env name":       {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1", Secret: true}} }, model.FieldEnv, "web", ""},
 		"bad volume name":           {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "Data", Path: "/d"}} }, model.FieldVolumes, "web", ""},
 		"volume name too long":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: strings.Repeat("a", 64), Path: "/d"}} }, model.FieldVolumes, "web", ""},
 		"duplicate volume name":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}} }, model.FieldVolumes, "web", "d"},
@@ -505,8 +519,7 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"cron uid over int32":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: math.MaxInt32 + 1}}} }, model.FieldCronUser, "a", ""},
 		"cron gid over int32":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))}}} }, model.FieldCronUser, "a", ""},
 		"cron bad env name":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A-B": {Value: "1"}}}} }, model.FieldCronEnv, "a", ""},
-		"cron missing secret ref":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A": {Secret: "B"}}}} }, model.FieldCronEnv, "a", "A"},
-		"cron value and secret":     {func(a *model.App) { a.Secrets = map[string]string{"B": "1"}; a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A": {Value: "x", Secret: "B"}}}} }, model.FieldCronEnv, "a", "A"},
+		"cron bad secret env name":  {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A-B": {Value: "1", Secret: true}}}} }, model.FieldCronEnv, "a", ""},
 		"cron bad volume name":      {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}} }, model.FieldCronVolumes, "a", ""},
 		"cron duplicate vol name":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}}}} }, model.FieldCronVolumes, "a", "d"},
 		"cron relative vol path":    {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "data"}}}} }, model.FieldCronVolumes, "a", "d"},
@@ -563,7 +576,6 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		"missing environment": {model.ValidationError{Field: model.FieldEnvironment, Message: "the app has no environment", Missing: true}, "the app has no environment"},
 		"name":                {model.ValidationError{Field: model.FieldName, Message: "bad"}, "name: bad"},
 		"missing name":        {model.ValidationError{Field: model.FieldName, Message: "the app has no name", Missing: true}, "the app has no name"},
-		"secrets":             {model.ValidationError{Field: model.FieldSecrets, Message: "bad"}, "secrets: bad"},
 		"containers":          {model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
 		"missing containers":  {model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "the app has no containers"},
 		"image":               {model.ValidationError{Field: model.FieldImage, Target: "web", Message: "bad"}, "container web: image: bad"},
@@ -634,7 +646,7 @@ func FuzzAppCheck(f *testing.F) {
 			Image:       image,
 			Port:        port,
 			Replicas:    replicas,
-			Env:         map[string]model.Value{envKey: {Secret: envKey}},
+			Env:         map[string]model.Value{envKey: {Value: "v", Secret: true}},
 			Volumes:     volumes,
 			Strategy:    model.DeployStrategy(strategy),
 			PreStart:    &model.Command{Command: []string{"init"}, User: &model.User{ID: uid, Group: &gid}},
@@ -647,14 +659,13 @@ func FuzzAppCheck(f *testing.F) {
 			Entrypoint: []string{"/bin/sh"},
 			Command:    []string{"run"},
 			User:       &model.User{ID: uid, Group: &gid},
-			Env:        map[string]model.Value{envKey: {Secret: envKey}},
+			Env:        map[string]model.Value{envKey: {Value: "v", Secret: true}},
 			Volumes:    volumes,
 		}}
 		cronOnly := model.App{
 			Project:     "acme",
 			Environment: "main",
 			Name:        "nightly",
-			Secrets:     map[string]string{"A": "v"},
 			Cron: []model.Cron{{
 				Name:       cname,
 				Image:      image,
@@ -662,7 +673,7 @@ func FuzzAppCheck(f *testing.F) {
 				Entrypoint: []string{"/bin/sh"},
 				Command:    []string{"run"},
 				User:       &model.User{ID: uid, Group: &gid},
-				Env:        map[string]model.Value{envKey: {Value: "v"}},
+				Env:        map[string]model.Value{envKey: {Value: "v", Secret: true}},
 				Volumes:    volumes,
 			}},
 		}
@@ -713,7 +724,6 @@ func FuzzAppCheck(f *testing.F) {
 			Environment: env,
 			Name:        name,
 			Domain:      domain,
-			Secrets:     map[string]string{envKey: "v"},
 			Containers:  containers,
 			Cron:        crons,
 			Routes:      routes,

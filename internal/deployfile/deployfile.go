@@ -32,12 +32,16 @@ const (
 )
 
 type File struct {
-	App             model.App
+	Ref             model.AppRef
 	ContainerBuilds map[string]Build
 	CronBuilds      map[string]Build
 	CronFrom        map[string]string
-	Secrets         []string
+	Secrets         []SecretRef
 	Dir             string
+
+	containers []compiledContainer
+	cron       []compiledCron
+	routes     []model.Route
 }
 
 type Build struct {
@@ -394,16 +398,27 @@ func (sc *scheduleString) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-type cronEnv struct {
+type secretMap map[string]strictString
+
+func (m *secretMap) UnmarshalYAML(value *yaml.Node) error {
+	out, err := unmarshalNonEmptyStringMap(value, "a map of secrets", "a secret store key", "secret store key can't be empty")
+	if err != nil {
+		return err
+	}
+	*m = out
+	return nil
+}
+
+type envMap struct {
 	cleared bool
 	values  map[string]yaml.Node
 }
 
-func (e *cronEnv) UnmarshalYAML(value *yaml.Node) error {
+func (e *envMap) UnmarshalYAML(value *yaml.Node) error {
 	line := value.Line
 	v := aliased(value)
 	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
-		*e = cronEnv{cleared: true}
+		*e = envMap{cleared: true}
 		return nil
 	}
 	if v.Kind != yaml.MappingNode {
@@ -411,19 +426,13 @@ func (e *cronEnv) UnmarshalYAML(value *yaml.Node) error {
 	}
 	out := make(map[string]yaml.Node)
 	err := decodeStrictMap(v, func(_ int, key string, val *yaml.Node) error {
-		a := aliased(val)
-		if a != nil && !(a.Kind == yaml.ScalarNode && a.Tag == "!!null") {
-			if _, err := readEnvValue(safeLabel(key), *val); err != nil {
-				return yamlLineError(val.Line, err.Error())
-			}
-		}
 		out[key] = *val
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	*e = cronEnv{values: out}
+	*e = envMap{values: out}
 	return nil
 }
 
@@ -455,7 +464,7 @@ type cronJob struct {
 	Entrypoint commandList
 	Command    commandList
 	User       userValue
-	Env        cronEnv
+	Env        envMap
 	Volumes    cronVolumes
 }
 
@@ -526,17 +535,17 @@ type file struct {
 		User        userValue            `yaml:"user"`
 		Port        *int                 `yaml:"port"`
 		Replicas    *int                 `yaml:"replicas"`
-		Env         map[string]yaml.Node `yaml:"env"`
-		Volumes     volumeMap            `yaml:"volumes"`
-		PreStart    *command             `yaml:"pre_start"`
-		Healthcheck *healthcheck         `yaml:"healthcheck"`
-		Rolling     *bool                `yaml:"rolling"`
-		StopDelay   *int                 `yaml:"stop_delay"`
+		Env         envMap       `yaml:"env"`
+		Volumes     volumeMap    `yaml:"volumes"`
+		PreStart    *command     `yaml:"pre_start"`
+		Healthcheck *healthcheck `yaml:"healthcheck"`
+		Rolling     *bool        `yaml:"rolling"`
+		StopDelay   *int         `yaml:"stop_delay"`
 	} `yaml:"containers"`
 	Cron    map[string]*cronJob `yaml:"cron"`
 	Proxy   map[string]*route   `yaml:"proxy"`
-	Build   yaml.Node         `yaml:"build"`
-	Secrets []string          `yaml:"secrets"`
+	Build   yaml.Node           `yaml:"build"`
+	Secrets secretMap           `yaml:"secrets"`
 }
 
 func CheckName(name string) error {
@@ -634,8 +643,6 @@ func formatValidationError(ve *model.ValidationError) string {
 			return ve.Message
 		}
 		prefix = "name"
-	case model.FieldSecrets:
-		prefix = "secrets"
 	case model.FieldContainers:
 		if ve.Missing {
 			return "give at least one container or cron job"
@@ -991,10 +998,52 @@ func document(data []byte) (*yaml.Node, error) {
 	if err := strictyaml.Unmarshal(data, &f); err != nil {
 		return nil, err
 	}
+	if err := checkFileEntries(&f); err != nil {
+		return nil, err
+	}
 	if root := doc.Content[0]; root.Kind == yaml.MappingNode {
 		return root, nil
 	}
 	return empty, nil
+}
+
+func checkFileEntries(f *file) error {
+	for _, name := range slices.Sorted(maps.Keys(f.Containers)) {
+		c := f.Containers[name]
+		if c == nil {
+			continue
+		}
+		if err := checkEnvNodes(containerField(name, "env"), c.Env.values); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.Cron)) {
+		j := f.Cron[name]
+		if j == nil || !j.present {
+			continue
+		}
+		if err := checkEnvNodes(cronField(name, "env"), j.Env.values); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.Secrets)) {
+		if err := model.CheckEnvName(name); err != nil {
+			return fmt.Errorf("secrets: %w", err)
+		}
+	}
+	return nil
+}
+
+func checkEnvNodes(prefix string, env map[string]yaml.Node) error {
+	for _, variable := range slices.Sorted(maps.Keys(env)) {
+		if err := model.CheckEnvName(variable); err != nil {
+			return fmt.Errorf("%s: %w", prefix, err)
+		}
+		if _, _, err := readEnvScalar(prefix+": "+safeLabel(variable), env[variable]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var errHoldsItself = errors.New("a map holds itself")
@@ -1107,9 +1156,44 @@ func aliased(n *yaml.Node) *yaml.Node {
 	return n
 }
 
+type rawHealthcheck struct {
+	hasPath bool
+	path    string
+	hasHost bool
+	host    string
+	command []string
+}
+
+type rawContainer struct {
+	name        string
+	image       string
+	entrypoint  []string
+	command     []string
+	user        *model.User
+	port        int
+	replicas    int
+	env         map[string]string
+	volumes     []model.Volume
+	preStart    *model.Command
+	healthcheck *rawHealthcheck
+	strategy    model.DeployStrategy
+	stopDelay   int
+}
+
+type rawCron struct {
+	name       string
+	image      string
+	schedule   string
+	entrypoint []string
+	command    []string
+	user       *model.User
+	env        map[string]string
+	volumes    []model.Volume
+}
+
 func parse(dir string, r Ref, f *file) (*File, error) {
 	spec := &File{
-		App: model.App{
+		Ref: model.AppRef{
 			Project:     r.Project,
 			Environment: r.Environment,
 			Name:        r.Name,
@@ -1119,6 +1203,7 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 	if !f.Build.IsZero() {
 		return nil, errors.New("build: each container gives its own")
 	}
+	var rawContainers []rawContainer
 	for _, name := range slices.Sorted(maps.Keys(f.Containers)) {
 		c := f.Containers[name]
 		if err := model.CheckName(name); err != nil {
@@ -1131,19 +1216,19 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 		if hasBuild == c.Image.set {
 			return nil, fmt.Errorf("containers: %s: give one of build and image", name)
 		}
-		out := model.Container{
-			Name:       name,
-			Image:      c.Image.value,
-			Entrypoint: []string(c.Entrypoint),
-			Command:    []string(c.Command),
-			Replicas:   1,
+		out := rawContainer{
+			name:       name,
+			image:      c.Image.value,
+			entrypoint: []string(c.Entrypoint),
+			command:    []string(c.Command),
+			replicas:   1,
 		}
 		if c.User.set {
 			u, err := model.ParseUser(c.User.raw)
 			if err != nil {
 				return nil, fmt.Errorf("containers: %s: user: %w", name, err)
 			}
-			out.User = u
+			out.user = u
 		}
 		if hasBuild {
 			b, err := readBuild(dir, c.Build)
@@ -1159,14 +1244,14 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			if *c.Port < 1 {
 				return nil, fmt.Errorf("containers: %s: port: give the port the container listens on, 1 to 65535", name)
 			}
-			out.Port = *c.Port
+			out.port = *c.Port
 		}
 		if c.Replicas != nil {
-			out.Replicas = *c.Replicas
+			out.replicas = *c.Replicas
 		}
 		var err error
-		if out.Env, err = readEnv(c.Env); err != nil {
-			return nil, fmt.Errorf("containers: %s: env: %w", name, err)
+		if out.env, _, err = readRawEnv(containerField(name, "env"), c.Env.values); err != nil {
+			return nil, err
 		}
 		for _, volume := range slices.Sorted(maps.Keys(c.Volumes)) {
 			if err := model.CheckName(volume); err != nil {
@@ -1176,17 +1261,17 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			if !p.set {
 				continue
 			}
-			out.Volumes = append(out.Volumes, model.Volume{Name: volume, Path: p.value})
+			out.volumes = append(out.volumes, model.Volume{Name: volume, Path: p.value})
 		}
 		if c.Rolling != nil {
 			if *c.Rolling {
-				out.Strategy = model.StrategyRolling
+				out.strategy = model.StrategyRolling
 			} else {
-				out.Strategy = model.StrategyRecreate
+				out.strategy = model.StrategyRecreate
 			}
 		}
 		if c.PreStart != nil {
-			if out.PreStart, err = readCommand(*c.PreStart); err != nil {
+			if out.preStart, err = readCommand(*c.PreStart); err != nil {
 				return nil, fmt.Errorf("containers: %s: pre_start: %w", name, err)
 			}
 		}
@@ -1194,20 +1279,27 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			if h.Path.set && h.Path.value == "" {
 				return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckPath, Target: name, Message: `"" doesn't start with a slash`})
 			}
-			out.Healthcheck = &model.Healthcheck{Path: h.Path.value, Host: h.Host.value, Command: []string(h.Command)}
+			out.healthcheck = &rawHealthcheck{
+				hasPath: h.Path.set,
+				path:    h.Path.value,
+				hasHost: h.Host.set,
+				host:    h.Host.value,
+				command: []string(h.Command),
+			}
 		}
-		if out.Port != 0 {
-			out.StopDelay = defaultStopDelay
+		if out.port != 0 {
+			out.stopDelay = defaultStopDelay
 		}
 		if c.StopDelay != nil {
-			out.StopDelay = *c.StopDelay
+			out.stopDelay = *c.StopDelay
 		}
-		spec.App.Containers = append(spec.App.Containers, out)
+		rawContainers = append(rawContainers, out)
 	}
-	containersByName := make(map[string]model.Container, len(spec.App.Containers))
-	for _, c := range spec.App.Containers {
-		containersByName[c.Name] = c
+	containersByName := make(map[string]rawContainer, len(rawContainers))
+	for _, c := range rawContainers {
+		containersByName[c.name] = c
 	}
+	var rawCrons []rawCron
 	for _, name := range slices.Sorted(maps.Keys(f.Cron)) {
 		if err := model.CheckName(name); err != nil {
 			return nil, fmt.Errorf("cron: %w", err)
@@ -1236,22 +1328,22 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 		if !strings.ContainsFunc(schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
 			schedule = strings.Join(strings.Fields(schedule), " ")
 		}
-		out := model.Cron{
-			Name:       name,
-			Schedule:   schedule,
-			Entrypoint: []string(entry.Entrypoint),
-			Command:    []string(entry.Command),
+		out := rawCron{
+			name:       name,
+			schedule:   schedule,
+			entrypoint: []string(entry.Entrypoint),
+			command:    []string(entry.Command),
 		}
 		if entry.User.set {
 			u, err := model.ParseUser(entry.User.raw)
 			if err != nil {
 				return nil, fmt.Errorf("cron: %s: user: %w", name, err)
 			}
-			out.User = u
+			out.user = u
 		}
-		envSet, envUnset, err := readCronEnv(entry.Env.values)
+		envSet, envUnset, err := readRawEnv(cronField(name, "env"), entry.Env.values)
 		if err != nil {
-			return nil, fmt.Errorf("cron: %s: env: %w", name, err)
+			return nil, err
 		}
 		for _, vol := range slices.Sorted(maps.Keys(entry.Volumes.values)) {
 			if err := model.CheckName(vol); err != nil {
@@ -1269,15 +1361,15 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			if spec.CronFrom == nil {
 				spec.CronFrom = map[string]string{}
 			}
-			spec.CronFrom[name] = src.Name
-			out.Image = src.Image
-			if out.User == nil {
-				out.User = src.User.Clone()
+			spec.CronFrom[name] = src.name
+			out.image = src.image
+			if out.user == nil {
+				out.user = src.user.Clone()
 			}
 			if !entry.Env.cleared {
-				merged := maps.Clone(src.Env)
+				merged := maps.Clone(src.env)
 				if merged == nil && len(envSet) > 0 {
-					merged = map[string]model.Value{}
+					merged = map[string]string{}
 				}
 				for k := range envUnset {
 					delete(merged, k)
@@ -1286,12 +1378,12 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 					merged[k] = v
 				}
 				if len(merged) > 0 {
-					out.Env = merged
+					out.env = merged
 				}
 			}
 			if !entry.Volumes.cleared {
-				vols := make(map[string]string, len(src.Volumes)+len(entry.Volumes.values))
-				for _, v := range src.Volumes {
+				vols := make(map[string]string, len(src.volumes)+len(entry.Volumes.values))
+				for _, v := range src.volumes {
 					vols[v.Name] = v.Path
 				}
 				for vol, p := range entry.Volumes.values {
@@ -1302,7 +1394,7 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 					}
 				}
 				for _, vol := range slices.Sorted(maps.Keys(vols)) {
-					out.Volumes = append(out.Volumes, model.Volume{Name: vol, Path: vols[vol]})
+					out.volumes = append(out.volumes, model.Volume{Name: vol, Path: vols[vol]})
 				}
 			}
 		} else {
@@ -1316,46 +1408,47 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 				}
 				spec.CronBuilds[name] = *b
 			} else {
-				out.Image = entry.Image.value
+				out.image = entry.Image.value
 			}
 			if len(envSet) > 0 {
-				out.Env = envSet
+				out.env = envSet
 			}
 			for _, vol := range slices.Sorted(maps.Keys(entry.Volumes.values)) {
 				if p := entry.Volumes.values[vol]; p.set {
-					out.Volumes = append(out.Volumes, model.Volume{Name: vol, Path: p.value})
+					out.volumes = append(out.volumes, model.Volume{Name: vol, Path: p.value})
 				}
 			}
 		}
-		spec.App.Cron = append(spec.App.Cron, out)
+		rawCrons = append(rawCrons, out)
 	}
-	if len(spec.App.Containers) == 0 && len(spec.App.Cron) == 0 {
+	if len(rawContainers) == 0 && len(rawCrons) == 0 {
 		return nil, errors.New("give at least one container or cron job")
 	}
+	routesByName := make(map[string]model.Route, len(f.Proxy))
 	for _, name := range slices.Sorted(maps.Keys(f.Proxy)) {
 		if err := model.CheckName(name); err != nil {
 			return nil, fmt.Errorf("proxy: %w", err)
 		}
-		r := f.Proxy[name]
-		if r == nil {
+		rt := f.Proxy[name]
+		if rt == nil {
 			continue
 		}
-		defaultHost := r.DefaultHost != nil && *r.DefaultHost
-		if r.Host.set == defaultHost {
+		defaultHost := rt.DefaultHost != nil && *rt.DefaultHost
+		if rt.Host.set == defaultHost {
 			return nil, fmt.Errorf("proxy: %s: give one of host and default_host", name)
 		}
-		if r.Host.set {
-			if err := model.CheckHost(r.Host.value); err != nil {
+		if rt.Host.set {
+			if err := model.CheckHost(rt.Host.value); err != nil {
 				return nil, fmt.Errorf("proxy: %s: host: %w", name, err)
 			}
 		}
 		var paths []model.RoutePath
 		hasRootPath := false
-		for _, p := range slices.Sorted(maps.Keys(r.Paths)) {
+		for _, p := range slices.Sorted(maps.Keys(rt.Paths)) {
 			if err := model.CheckRoutePath(p); err != nil {
 				return nil, fmt.Errorf("proxy: %s: paths: %w", name, err)
 			}
-			target := r.Paths[p]
+			target := rt.Paths[p]
 			if !target.set {
 				continue
 			}
@@ -1364,54 +1457,164 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			}
 			paths = append(paths, model.RoutePath{Path: p, Container: target.value})
 		}
-		if r.To.set && hasRootPath {
+		if rt.To.set && hasRootPath {
 			return nil, fmt.Errorf("proxy: %s: give / in to or paths, not both", name)
 		}
-		if !r.To.set && len(paths) == 0 {
+		if !rt.To.set && len(paths) == 0 {
 			return nil, fmt.Errorf("proxy: %s: give to or paths", name)
 		}
-		if r.To.set {
-			target, ok := containersByName[r.To.value]
+		if rt.To.set {
+			target, ok := containersByName[rt.To.value]
 			if !ok {
-				return nil, fmt.Errorf("proxy: %s: to: unknown container %q", name, r.To.value)
+				return nil, fmt.Errorf("proxy: %s: to: unknown container %q", name, rt.To.value)
 			}
-			if target.Port == 0 {
-				return nil, fmt.Errorf("proxy: %s: to: container %s has no port", name, target.Name)
+			if target.port == 0 {
+				return nil, fmt.Errorf("proxy: %s: to: container %s has no port", name, target.name)
 			}
-			paths = append([]model.RoutePath{{Path: "/", Container: r.To.value}}, paths...)
+			paths = append([]model.RoutePath{{Path: "/", Container: rt.To.value}}, paths...)
 		}
-		spec.App.Routes = append(spec.App.Routes, model.Route{
+		route := model.Route{
 			Name:        name,
-			Host:        r.Host.value,
+			Host:        rt.Host.value,
 			DefaultHost: defaultHost,
 			Paths:       paths,
-		})
+		}
+		spec.routes = append(spec.routes, route)
+		routesByName[name] = route
 	}
-	if len(f.Secrets) > 0 {
-		spec.App.Secrets = make(map[string]string, len(f.Secrets))
-		for _, s := range f.Secrets {
-			if err := model.CheckEnvName(s); err != nil {
-				return nil, fmt.Errorf("secrets: %w", err)
+	remaps := map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(f.Secrets)) {
+		if err := model.CheckEnvName(name); err != nil {
+			return nil, fmt.Errorf("secrets: %w", err)
+		}
+		if v := f.Secrets[name]; v.set {
+			remaps[name] = v.value
+		}
+	}
+	comp := &compiler{
+		ref:         r,
+		routes:      routesByName,
+		remaps:      remaps,
+		usedSecrets: map[string]string{},
+	}
+	for _, c := range rawContainers {
+		ep, err := comp.compileList(containerField(c.name, "entrypoint"), c.entrypoint)
+		if err != nil {
+			return nil, err
+		}
+		cmd, err := comp.compileList(containerField(c.name, "command"), c.command)
+		if err != nil {
+			return nil, err
+		}
+		cc := compiledContainer{
+			name:       c.name,
+			image:      c.image,
+			entrypoint: ep,
+			command:    cmd,
+			user:       c.user,
+			port:       c.port,
+			replicas:   c.replicas,
+			volumes:    c.volumes,
+			strategy:   c.strategy,
+			stopDelay:  c.stopDelay,
+		}
+		if len(c.env) > 0 {
+			cc.env = make(map[string]template, len(c.env))
+			for _, k := range slices.Sorted(maps.Keys(c.env)) {
+				tpl, err := comp.compile(containerItemField(c.name, "env", k), c.env[k], true)
+				if err != nil {
+					return nil, err
+				}
+				cc.env[k] = tpl
 			}
-			if _, dup := spec.App.Secrets[s]; dup {
-				return nil, fmt.Errorf("secrets: %s is listed twice", s)
+		}
+		if c.preStart != nil {
+			psEp, err := comp.compileList(containerField(c.name, "pre_start: entrypoint"), c.preStart.Entrypoint)
+			if err != nil {
+				return nil, err
 			}
-			spec.Secrets = append(spec.Secrets, s)
-			spec.App.Secrets[s] = ""
+			psCmd, err := comp.compileList(containerField(c.name, "pre_start: command"), c.preStart.Command)
+			if err != nil {
+				return nil, err
+			}
+			cc.preStart = &compiledCommand{
+				entrypoint: psEp,
+				command:    psCmd,
+				user:       c.preStart.User,
+			}
+		}
+		if c.healthcheck != nil {
+			hc := &compiledHealthcheck{
+				hasPath: c.healthcheck.hasPath,
+				hasHost: c.healthcheck.hasHost,
+			}
+			if c.healthcheck.hasPath {
+				tpl, err := comp.compile(containerField(c.name, "healthcheck: path"), c.healthcheck.path, false)
+				if err != nil {
+					return nil, err
+				}
+				hc.path = tpl
+			}
+			if c.healthcheck.hasHost {
+				tpl, err := comp.compile(containerField(c.name, "healthcheck: host"), c.healthcheck.host, false)
+				if err != nil {
+					return nil, err
+				}
+				hc.host = tpl
+			}
+			hcCmd, err := comp.compileList(containerField(c.name, "healthcheck: command"), c.healthcheck.command)
+			if err != nil {
+				return nil, err
+			}
+			hc.command = hcCmd
+			cc.healthcheck = hc
+		}
+		spec.containers = append(spec.containers, cc)
+	}
+	for _, cr := range rawCrons {
+		ep, err := comp.compileList(cronField(cr.name, "entrypoint"), cr.entrypoint)
+		if err != nil {
+			return nil, err
+		}
+		cmd, err := comp.compileList(cronField(cr.name, "command"), cr.command)
+		if err != nil {
+			return nil, err
+		}
+		ccr := compiledCron{
+			name:       cr.name,
+			from:       spec.CronFrom[cr.name],
+			image:      cr.image,
+			schedule:   cr.schedule,
+			entrypoint: ep,
+			command:    cmd,
+			user:       cr.user,
+			volumes:    cr.volumes,
+		}
+		if len(cr.env) > 0 {
+			ccr.env = make(map[string]template, len(cr.env))
+			for _, k := range slices.Sorted(maps.Keys(cr.env)) {
+				tpl, err := comp.compile(cronItemField(cr.name, "env", k), cr.env[k], true)
+				if err != nil {
+					return nil, err
+				}
+				ccr.env[k] = tpl
+			}
+		}
+		spec.cron = append(spec.cron, ccr)
+	}
+	for _, name := range slices.Sorted(maps.Keys(remaps)) {
+		if _, used := comp.usedSecrets[name]; !used {
+			return nil, fmt.Errorf("secrets: %s: not referenced by any container or cron job", name)
 		}
 	}
-	if err := spec.App.CheckFields(); err != nil {
-		return nil, FormatError(err)
+	if len(comp.usedSecrets) > 0 {
+		spec.Secrets = make([]SecretRef, 0, len(comp.usedSecrets))
+		for _, name := range slices.Sorted(maps.Keys(comp.usedSecrets)) {
+			spec.Secrets = append(spec.Secrets, SecretRef{Name: name, StoreKey: comp.usedSecrets[name]})
+		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(f.Containers)) {
-		c := f.Containers[name]
-		if c == nil || c.Healthcheck == nil || !c.Healthcheck.present || !c.Healthcheck.Host.set || c.Healthcheck.Host.value != "" {
-			continue
-		}
-		if !c.Healthcheck.Path.set || c.Healthcheck.Path.value == "" {
-			return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Target: name, Message: "only an HTTP healthcheck with path takes a host"})
-		}
-		return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckHost, Target: name, Message: model.CheckHost("").Error()})
+	if _, err := spec.AppForCheck(nil, nil); err != nil {
+		return nil, err
 	}
 	return spec, nil
 }
@@ -1427,65 +1630,47 @@ func readCommand(c command) (*model.Command, error) {
 	return &model.Command{Entrypoint: []string(c.Entrypoint), Command: []string(c.Command), User: user}, nil
 }
 
-func readEnvValue(variable string, n yaml.Node) (model.Value, error) {
+func readEnvScalar(path string, n yaml.Node) (val string, set bool, err error) {
 	v := aliased(&n)
-	if v != nil && v.Kind == yaml.ScalarNode && v.Tag != "!!null" {
-		return model.Value{Value: v.Value}, nil
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		return "", false, nil
 	}
-	var keys []*yaml.Node
-	if v != nil && v.Kind == yaml.MappingNode {
-		keys, _ = (&merger{flat: map[*yaml.Node][]*yaml.Node{}}).flatten(v)
+	if v.Kind == yaml.ScalarNode {
+		return v.Value, true, nil
 	}
-	if len(keys) != 2 || find(keys, &yaml.Node{Kind: yaml.ScalarNode, Value: "secret"}) != 0 {
-		return model.Value{}, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
+	if v.Kind == yaml.MappingNode {
+		keys, flatErr := (&merger{flat: map[*yaml.Node][]*yaml.Node{}}).flatten(v)
+		if flatErr == nil && len(keys) == 2 && find(keys, &yaml.Node{Kind: yaml.ScalarNode, Value: "secret"}) == 0 {
+			if name := aliased(keys[1]); name != nil && name.Kind == yaml.ScalarNode && name.Tag != "!!null" && name.Value != "" {
+				sec := safeLabel(name.Value)
+				return "", false, fmt.Errorf("%s: use \"${secrets.%s}\" instead of {secret: %s}", path, sec, sec)
+			}
+		}
 	}
-	if name := aliased(keys[1]); name != nil && name.Kind == yaml.ScalarNode && name.Tag != "!!null" && name.Value != "" {
-		return model.Value{Secret: name.Value}, nil
-	}
-	return model.Value{}, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
+	return "", false, fmt.Errorf("%s: give a scalar value; use \"${secrets.NAME}\" for secrets", path)
 }
 
-func readEnv(env map[string]yaml.Node) (map[string]model.Value, error) {
-	if len(env) == 0 {
-		return nil, nil
-	}
-	out := map[string]model.Value{}
-	for _, variable := range slices.Sorted(maps.Keys(env)) {
-		if err := model.CheckEnvName(variable); err != nil {
-			return nil, err
-		}
-		val, err := readEnvValue(variable, env[variable])
-		if err != nil {
-			return nil, err
-		}
-		out[variable] = val
-	}
-	return out, nil
-}
-
-func readCronEnv(env map[string]yaml.Node) (set map[string]model.Value, unset map[string]bool, err error) {
+func readRawEnv(prefix string, env map[string]yaml.Node) (set map[string]string, unset map[string]bool, err error) {
 	if len(env) == 0 {
 		return nil, nil, nil
 	}
 	for _, variable := range slices.Sorted(maps.Keys(env)) {
 		if err := model.CheckEnvName(variable); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", prefix, err)
+		}
+		val, isSet, err := readEnvScalar(prefix+": "+safeLabel(variable), env[variable])
+		if err != nil {
 			return nil, nil, err
 		}
-		n := env[variable]
-		v := aliased(&n)
-		if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		if !isSet {
 			if unset == nil {
 				unset = map[string]bool{}
 			}
 			unset[variable] = true
 			continue
 		}
-		val, err := readEnvValue(variable, n)
-		if err != nil {
-			return nil, nil, err
-		}
 		if set == nil {
-			set = map[string]model.Value{}
+			set = map[string]string{}
 		}
 		set[variable] = val
 	}
