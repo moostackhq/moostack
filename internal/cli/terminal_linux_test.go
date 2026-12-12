@@ -95,6 +95,42 @@ func TestStatusOnTerminalUsesUTF8AndANSIAndRespectsNoColorAndDumbTerm(t *testing
 		golden(t, "status-tty.golden", strings.ReplaceAll(raw, "\r\n", "\n"))
 	})
 
+	t.Run("UTF-8 TTY styles cron-only and mixed cron apps", func(t *testing.T) {
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("LC_ALL", "C.UTF-8")
+		t.Setenv("NO_COLOR", "")
+		cCron, homeCron := fakeProd(t)
+		mustRun(t, cCron, homeCron, "cluster", "node-add", "root@h1")
+		cCron.orch.envs = []model.EnvironmentRef{{Project: "shop", Name: "prod"}}
+		cCron.orch.states = []model.AppState{
+			{Project: "shop", Environment: "prod", Name: "api", Ready: 0, Want: 2, Cron: []string{"sync"}, Images: []string{"api:1"}},
+			{Project: "shop", Environment: "prod", Name: "nightly", Cron: []string{"backup", "prune"}, Images: []string{"alpine:3"}},
+			{Project: "shop", Environment: "prod", Name: "web", Ready: 2, Want: 2, Hosts: []string{"shop.example.com"}, Cron: []string{"cleanup", "report"}, Images: []string{"web:1"}},
+		}
+		raw := onTerminal(t, func(tty *os.File, _ func() string) {
+			var errOut bytes.Buffer
+			env := fakeEnvFor(cCron, homeCron, &bytes.Buffer{})
+			env.Stdout = tty
+			env.Stderr = &errOut
+			if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "status"}); err != nil {
+				t.Fatalf("cluster status: %v", err)
+			}
+			if errOut.Len() != 0 {
+				t.Errorf("cluster status wrote to stderr: %s", errOut.String())
+			}
+		})
+		for _, want := range []string{
+			"\x1b[31m✗\x1b[0m api      \x1b[31m0/2\x1b[0m          \x1b[2m1 cron job\x1b[0m",
+			"\x1b[2m-\x1b[0m nightly  \x1b[2m2 cron jobs\x1b[0m",
+			"\x1b[32m✓\x1b[0m web      \x1b[32m2/2\x1b[0m          shop.example.com  \x1b[2m2 cron jobs\x1b[0m",
+		} {
+			if !strings.Contains(raw, want) {
+				t.Errorf("TTY cron status lacks %q:\n%q", want, raw)
+			}
+		}
+		golden(t, "status-cron-tty.golden", strings.ReplaceAll(raw, "\r\n", "\n"))
+	})
+
 	t.Run("empty TERM degrades to plain ASCII with no ANSI escapes", func(t *testing.T) {
 		raw := run(t, "", "C.UTF-8", "")
 		if strings.Contains(raw, "\x1b") {
@@ -359,7 +395,7 @@ func (refusingOnceItApplies) Deploy(_ context.Context, _ model.App, tell func(or
 
 func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *testing.T) {
 	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
-	const removePlan = "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Volumes deleted: none\n  Registry images removed: none\n"
+	const removePlan = "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Cron jobs deleted: none\n  Volumes deleted: none\n  Registry images removed: none\n"
 	const removeChecked = removePlan + "✓ Checking prod\n"
 	for name, c := range map[string]struct {
 		arrange func(c *fakeCluster, interrupt context.CancelCauseFunc)
@@ -475,7 +511,7 @@ func TestARemovalOnATerminalPrintsItsResultOnceItsLastStepHasEnded(t *testing.T)
 	if result := strings.Index(written, "Removed web from prod"); result < 0 || result < strings.LastIndex(written, shown) {
 		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
 	}
-	if want := "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Volumes deleted: none\n  Registry images removed: none\n✓ Checking prod\n✓ Removing web from prod\nRemoved web from prod\n"; screenOf(written) != want {
+	if want := "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Cron jobs deleted: none\n  Volumes deleted: none\n  Registry images removed: none\n✓ Checking prod\n✓ Removing web from prod\nRemoved web from prod\n"; screenOf(written) != want {
 		t.Errorf("the terminal shows:\n%s\nwant:\n%s", screenOf(written), want)
 	}
 }
@@ -522,7 +558,7 @@ func TestASecondInterruptOfARemovalGivesTheCursorBackBeforeMooctlExits(t *testin
 	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
 		t.Error("the cursor is hidden as mooctl exits")
 	}
-	if want := "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Volumes deleted: none\n  Registry images removed: none\n✓ Checking prod\n✗ Removing web from prod\n    - api  1 replica stopping\n"; screenOf(shown) != want {
+	if want := "✓ Connecting to prod\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Cron jobs deleted: none\n  Volumes deleted: none\n  Registry images removed: none\n✓ Checking prod\n✗ Removing web from prod\n    - api  1 replica stopping\n"; screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
 	}
 }

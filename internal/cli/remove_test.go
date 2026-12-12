@@ -217,7 +217,7 @@ func TestARemovalThatFailsOnTheClusterSaysWhyAndRunAgainFinishes(t *testing.T) {
 	if err == nil || err.Error() != "removing web: it is still there" {
 		t.Errorf("deploy --remove: %v, want the orchestrator's error", err)
 	}
-	wantStderr := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: web\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\nRemoving web from prod...\n"
+	wantStderr := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: web\n  Cron jobs deleted: none\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\nRemoving web from prod...\n"
 	if stdout != "" || stderr != wantStderr || c.locked {
 		t.Errorf("the failed removal printed %q on stdout and %q on stderr, and holds the lock: %t", stdout, stderr, c.locked)
 	}
@@ -299,7 +299,7 @@ func TestARemovalCutWhileTheRegistryIsAskedEndsWithItsCauseAndRemovesNothing(t *
 			if err == nil || err.Error() != name {
 				t.Errorf("deploy --remove: %v, want %q alone", err, name)
 			}
-			wantErrs := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: web\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\n"
+			wantErrs := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: web\n  Cron jobs deleted: none\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\n"
 			if c.apps["web"] == nil || len(c.orch.made("Remove")) != 0 || out.String() != "" || errs.String() != wantErrs {
 				t.Errorf("the removal cut at the registry made the calls %q and printed %q and %q", c.orch.made("Remove"), out.String(), errs.String())
 			}
@@ -320,7 +320,7 @@ func TestARemovalInterruptedWhileTheReplicasStopSaysThroughAPipeWhatStillStopped
 	if err == nil || err.Error() != "interrupted" || out.String() != "" {
 		t.Errorf("deploy --remove: %v, printed %q, want the interrupt and no result", err, out.String())
 	}
-	if want := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\nRemoving web from prod...\n  api: 1 replica stopping\n  web: 1 replica stopping\n"; errs.String() != want {
+	if want := "Connecting to prod...\nPlan for cluster prod:\n  Action: remove app acme/main/web\n  Containers deleted: api, web\n  Cron jobs deleted: none\n  Volumes deleted: none\n  Registry images removed: none\nChecking prod...\nRemoving web from prod...\n  api: 1 replica stopping\n  web: 1 replica stopping\n"; errs.String() != want {
 		t.Errorf("the interrupted removal said\n%s\nwant\n%s", errs.String(), want)
 	}
 }

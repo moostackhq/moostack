@@ -1901,6 +1901,9 @@ func stoppingItem(p corev1.Pod) string {
 		if o.Controller == nil || !*o.Controller {
 			continue
 		}
+		if o.Kind == "Job" && p.Labels[appLabel] != "" && p.Labels[cronLabel] != "" {
+			return "cron/" + p.Labels[cronLabel]
+		}
 		hash := p.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
 		of, deployed := strings.CutSuffix(o.Name, "-"+hash)
 		switch {

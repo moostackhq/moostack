@@ -3,6 +3,7 @@ package model_test
 import (
 	"errors"
 	"math"
+	"path"
 	"reflect"
 	"slices"
 	"strconv"
@@ -387,6 +388,26 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"pre-start entrypoint and command": func(a *model.App) {
 			a.Containers[0].PreStart = &model.Command{Entrypoint: []string{"bin/migrate"}, Command: []string{"--timeout", "30s"}}
 		},
+		"cron-only app without command or entrypoint": func(a *model.App) {
+			a.Containers = nil
+			a.Cron = []model.Cron{{Name: "nightly", Image: "alpine:3", Schedule: "0 3 * * *"}}
+		},
+		"cron job sharing name with container": func(a *model.App) {
+			a.Cron = []model.Cron{{
+				Name:       "web",
+				Image:      "alpine:3",
+				Schedule:   "*/5 * * * *",
+				Entrypoint: []string{"/bin/sh"},
+				Command:    []string{"-c", ""},
+				User:       &model.User{ID: 1000, Group: new(int64(1000))},
+				Env:        map[string]model.Value{"A": {Value: "1"}},
+				Volumes:    []model.Volume{{Name: "uploads", Path: "/uploads"}},
+			}}
+		},
+		"cron job with pre-build empty image": func(a *model.App) {
+			a.Containers = nil
+			a.Cron = []model.Cron{{Name: "report", Schedule: "0 4 * * *"}}
+		},
 	} {
 		t.Run("valid/"+name, func(t *testing.T) {
 			app := valid()
@@ -409,7 +430,7 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"dot in environment":        {func(a *model.App) { a.Environment = "eu.prod" }, model.FieldEnvironment, "", ""},
 		"missing name":              {func(a *model.App) { a.Name = "" }, model.FieldName, "", ""},
 		"digit-start name":          {func(a *model.App) { a.Name = "1shop" }, model.FieldName, "", ""},
-		"no containers":             {func(a *model.App) { a.Containers = nil }, model.FieldContainers, "", ""},
+		"no containers or cron":     {func(a *model.App) { a.Containers = nil }, model.FieldContainers, "", ""},
 		"bad container name":        {func(a *model.App) { a.Containers[0].Name = "Web" }, model.FieldContainers, "", ""},
 		"duplicate container":       {func(a *model.App) { a.Containers = append(a.Containers, model.Container{Name: "web", Image: "i"}) }, model.FieldContainers, "", ""},
 		"bad secret key":            {func(a *model.App) { a.Secrets = map[string]string{"bad-key": "1"} }, model.FieldSecrets, "", ""},
@@ -465,18 +486,36 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"pre-start uid over int32":  {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: math.MaxInt32 + 1}} }, model.FieldPreStartUser, "web", ""},
 		"pre-start negative gid":    {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(-1))}} }, model.FieldPreStartUser, "web", ""},
 		"pre-start gid over int32":  {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))}} }, model.FieldPreStartUser, "web", ""},
-		"bad cron name":             {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}} }, model.FieldCron, "web", ""},
-		"duplicate cron name":       {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}}}, {Name: "a", Schedule: "0 4 * * *", Command: model.Command{Command: []string{"y"}}}} }, model.FieldCron, "web", "a"},
-		"bad cron schedule":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "@daily", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
-		"cron schedule newline":     {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\n3 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
-		"cron schedule tab":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\t3 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
-		"cron schedule nbsp":        {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0\u00a03 * * *", Command: model.Command{Command: []string{"x"}}}} }, model.FieldCronSchedule, "web", "a"},
-		"empty cron neither":        {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *"}} }, model.FieldCron, "web", "a"},
-		"empty cron ep":             {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Entrypoint: []string{""}}}} }, model.FieldCronEntrypoint, "web", "a"},
-		"empty cron cmd":            {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{}}}} }, model.FieldCronCommand, "web", "a"},
-		"cron negative uid":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: -1}}}} }, model.FieldCronUser, "web", "a"},
-		"cron negative gid":         {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: 1, Group: new(int64(-1))}}}} }, model.FieldCronUser, "web", "a"},
-		"cron uid over int32":       {func(a *model.App) { a.Containers[0].Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"x"}, User: &model.User{ID: math.MaxInt32 + 1}}}} }, model.FieldCronUser, "web", "a"},
+		"bad cron name":             {func(a *model.App) { a.Cron = []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *"}} }, model.FieldCron, "", ""},
+		"duplicate cron name":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *"}, {Name: "a", Schedule: "0 4 * * *"}} }, model.FieldCron, "", ""},
+		"cron image whitespace":     {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Image: "alpine latest", Schedule: "0 3 * * *"}} }, model.FieldCronImage, "a", ""},
+		"cron image control char":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Image: "alpine:3\r", Schedule: "0 3 * * *"}} }, model.FieldCronImage, "a", ""},
+		"bad cron schedule":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "@daily"}} }, model.FieldCronSchedule, "a", ""},
+		"cron schedule newline":     {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0\n3 * * *"}} }, model.FieldCronSchedule, "a", ""},
+		"cron schedule tab":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0\t3 * * *"}} }, model.FieldCronSchedule, "a", ""},
+		"cron schedule nbsp":        {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0\u00a03 * * *"}} }, model.FieldCronSchedule, "a", ""},
+		"cron schedule tz prefix":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "CRON_TZ=UTC 0 3 * *"}} }, model.FieldCronSchedule, "a", ""},
+		"cron schedule spaces only": {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "     "}} }, model.FieldCronSchedule, "a", ""},
+		"cron schedule nul byte":    {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0\x003 * * *"}} }, model.FieldCronSchedule, "a", ""},
+		"empty cron ep":             {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Entrypoint: []string{""}}} }, model.FieldCronEntrypoint, "a", ""},
+		"empty cron ep slice":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Entrypoint: []string{}}} }, model.FieldCronEntrypoint, "a", ""},
+		"empty cron cmd":            {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: []string{}}} }, model.FieldCronCommand, "a", ""},
+		"cron negative uid":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: -1}}} }, model.FieldCronUser, "a", ""},
+		"cron negative gid":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: 1, Group: new(int64(-1))}}} }, model.FieldCronUser, "a", ""},
+		"cron uid over int32":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: math.MaxInt32 + 1}}} }, model.FieldCronUser, "a", ""},
+		"cron gid over int32":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))}}} }, model.FieldCronUser, "a", ""},
+		"cron bad env name":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A-B": {Value: "1"}}}} }, model.FieldCronEnv, "a", ""},
+		"cron missing secret ref":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A": {Secret: "B"}}}} }, model.FieldCronEnv, "a", "A"},
+		"cron value and secret":     {func(a *model.App) { a.Secrets = map[string]string{"B": "1"}; a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A": {Value: "x", Secret: "B"}}}} }, model.FieldCronEnv, "a", "A"},
+		"cron bad volume name":      {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}} }, model.FieldCronVolumes, "a", ""},
+		"cron duplicate vol name":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}}}} }, model.FieldCronVolumes, "a", "d"},
+		"cron relative vol path":    {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "data"}}}} }, model.FieldCronVolumes, "a", "d"},
+		"cron root vol path":        {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/"}}}} }, model.FieldCronVolumes, "a", "d"},
+		"cron trailing slash vol":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/data/"}}}} }, model.FieldCronVolumes, "a", "d"},
+		"cron dotdot vol path":      {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/a/../b"}}}} }, model.FieldCronVolumes, "a", "d"},
+		"cron double slash vol":     {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "//data"}}}} }, model.FieldCronVolumes, "a", "d"},
+		"cron duplicate vol path":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "x", Path: "/d"}, {Name: "y", Path: "/d"}}}} }, model.FieldCronVolumes, "a", "y"},
+		"cron-only proxy route":     {func(a *model.App) { a.Containers = nil; a.Cron = []model.Cron{{Name: "job", Image: "alpine:3", Schedule: "0 3 * * *"}}; a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "job"}}}} }, model.FieldRoutePaths, "site", "/"},
 		"healthcheck neither":       {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{} }, model.FieldHealthcheck, "web", ""},
 		"healthcheck both":          {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Command: []string{"a"}} }, model.FieldHealthcheck, "web", ""},
 		"healthcheck bad path":      {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "up"} }, model.FieldHealthcheckPath, "web", ""},
@@ -546,11 +585,15 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		"pre-start entrypoint": {model.ValidationError{Field: model.FieldPreStartEntrypoint, Target: "web", Message: "bad"}, "container web: pre-start: entrypoint: bad"},
 		"pre-start command":   {model.ValidationError{Field: model.FieldPreStartCommand, Target: "web", Message: "bad"}, "container web: pre-start: command: bad"},
 		"pre-start user":      {model.ValidationError{Field: model.FieldPreStartUser, Target: "web", Message: "bad"}, "container web: pre-start: user: bad"},
-		"cron":                {model.ValidationError{Field: model.FieldCron, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron: nightly: bad"},
-		"cron schedule":       {model.ValidationError{Field: model.FieldCronSchedule, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron schedule: nightly: bad"},
-		"cron entrypoint":     {model.ValidationError{Field: model.FieldCronEntrypoint, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron entrypoint: nightly: bad"},
-		"cron command":        {model.ValidationError{Field: model.FieldCronCommand, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron command: nightly: bad"},
-		"cron user":           {model.ValidationError{Field: model.FieldCronUser, Target: "web", Item: "nightly", Message: "bad"}, "container web: cron user: nightly: bad"},
+		"cron":                {model.ValidationError{Field: model.FieldCron, Message: "bad"}, "cron: bad"},
+		"cron target":         {model.ValidationError{Field: model.FieldCron, Target: "nightly", Message: "bad"}, "cron nightly: bad"},
+		"cron image":          {model.ValidationError{Field: model.FieldCronImage, Target: "nightly", Message: "bad"}, "cron nightly: image: bad"},
+		"cron schedule":       {model.ValidationError{Field: model.FieldCronSchedule, Target: "nightly", Message: "bad"}, "cron nightly: schedule: bad"},
+		"cron entrypoint":     {model.ValidationError{Field: model.FieldCronEntrypoint, Target: "nightly", Message: "bad"}, "cron nightly: entrypoint: bad"},
+		"cron command":        {model.ValidationError{Field: model.FieldCronCommand, Target: "nightly", Message: "bad"}, "cron nightly: command: bad"},
+		"cron user":           {model.ValidationError{Field: model.FieldCronUser, Target: "nightly", Message: "bad"}, "cron nightly: user: bad"},
+		"cron env":            {model.ValidationError{Field: model.FieldCronEnv, Target: "nightly", Item: "A", Message: "bad"}, "cron nightly: env: A: bad"},
+		"cron volumes":        {model.ValidationError{Field: model.FieldCronVolumes, Target: "nightly", Item: "data", Message: "bad"}, "cron nightly: volumes: data: bad"},
 		"healthcheck":         {model.ValidationError{Field: model.FieldHealthcheck, Target: "web", Message: "bad"}, "container web: healthcheck: bad"},
 		"healthcheck path":    {model.ValidationError{Field: model.FieldHealthcheckPath, Target: "web", Message: "bad"}, "container web: healthcheck path: bad"},
 		"healthcheck command": {model.ValidationError{Field: model.FieldHealthcheckCommand, Target: "web", Message: "bad"}, "container web: healthcheck command: bad"},
@@ -572,6 +615,8 @@ func FuzzAppCheck(f *testing.F) {
 	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "site", "shop.example.com", "/api/", "shop.example.com", "c1.example.com", true, 2, "A", "0 3 * * *", "/data", int64(33), int64(33), true, int(model.StrategyRolling), "/up", "", "")
 	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "site", "shop-site.c1.example.com", "/", "", "c1.example.com", true, 1, "A", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyDefault), "", "health.example.com", "ok")
 	f.Add("Acme", "main", "1shop", "Web", "nginx\r", 0, "Site", "a b", "bad", "", "C1.example.com", true, -1, "1BAD", "0\n3 * * *", "/", int64(-1), int64(math.MaxInt32+1), true, -1, "up", "a b", "ok")
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "site", "shop.example.com", "/", "", "c1.example.com", false, 1, "1BAD", "0 3 * * *", "/data", int64(33), int64(33), false, int(model.StrategyDefault), "", "", "")
+	f.Add("acme", "main", "shop", "web", "nginx:1", 80, "site", "shop.example.com", "/", "", "c1.example.com", false, 1, "A", "0 3 * * *", "/", int64(33), int64(33), true, int(model.StrategyDefault), "", "", "")
 	f.Fuzz(func(t *testing.T, project, env, name, cname, image string, port int, rname, host1, rpath, siblingHost, domain string, defHost bool, replicas int, envKey, schedule, volPath string, uid, gid int64, hasVol bool, strategy int, hcPath, hcHost, hcCmd string) {
 		var volumes []model.Volume
 		if hasVol {
@@ -593,9 +638,56 @@ func FuzzAppCheck(f *testing.F) {
 			Volumes:     volumes,
 			Strategy:    model.DeployStrategy(strategy),
 			PreStart:    &model.Command{Command: []string{"init"}, User: &model.User{ID: uid, Group: &gid}},
-			Cron:        []model.Cron{{Name: cname, Schedule: schedule, Command: model.Command{Command: []string{"run"}, User: &model.User{ID: uid}}}},
 			Healthcheck: hc,
 		}}
+		crons := []model.Cron{{
+			Name:       cname,
+			Image:      image,
+			Schedule:   schedule,
+			Entrypoint: []string{"/bin/sh"},
+			Command:    []string{"run"},
+			User:       &model.User{ID: uid, Group: &gid},
+			Env:        map[string]model.Value{envKey: {Secret: envKey}},
+			Volumes:    volumes,
+		}}
+		cronOnly := model.App{
+			Project:     "acme",
+			Environment: "main",
+			Name:        "nightly",
+			Secrets:     map[string]string{"A": "v"},
+			Cron: []model.Cron{{
+				Name:       cname,
+				Image:      image,
+				Schedule:   schedule,
+				Entrypoint: []string{"/bin/sh"},
+				Command:    []string{"run"},
+				User:       &model.User{ID: uid, Group: &gid},
+				Env:        map[string]model.Value{envKey: {Value: "v"}},
+				Volumes:    volumes,
+			}},
+		}
+		if cerr := cronOnly.Check(); cerr != nil {
+			var ve *model.ValidationError
+			if !errors.As(cerr, &ve) {
+				t.Fatalf("cron-only App.Check() returned non-ValidationError %T: %v", cerr, cerr)
+			}
+		} else {
+			if model.CheckName(cname) != nil || model.CheckEnvName(envKey) != nil {
+				t.Fatalf("cron-only App.Check accepted invalid name=%q or env=%q", cname, envKey)
+			}
+			if uid < 0 || uid > math.MaxInt32 || gid < 0 || gid > math.MaxInt32 {
+				t.Fatalf("cron-only App.Check accepted out-of-range user %d:%d", uid, gid)
+			}
+			if hasVol && (volPath == "/" || !strings.HasPrefix(volPath, "/") || path.Clean(volPath) != volPath) {
+				t.Fatalf("cron-only App.Check accepted invalid volume path %q", volPath)
+			}
+			if strings.ContainsFunc(image, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+				t.Fatalf("cron-only App.Check accepted invalid image %q", image)
+			}
+			if strings.ContainsFunc(schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
+				t.Fatalf("cron-only App.Check accepted invalid schedule %q", schedule)
+			}
+		}
 		var routes []model.Route
 		if host1 != "" || defHost {
 			routes = append(routes, model.Route{
@@ -623,6 +715,7 @@ func FuzzAppCheck(f *testing.F) {
 			Domain:      domain,
 			Secrets:     map[string]string{envKey: "v"},
 			Containers:  containers,
+			Cron:        crons,
 			Routes:      routes,
 		}
 		err := app.Check()
@@ -927,6 +1020,27 @@ func TestAppVolumes(t *testing.T) {
 			},
 			want: []string{"data"},
 		},
+		"containers and cron jobs share and add volumes": {
+			app: model.App{
+				Project: "acme", Environment: "main", Name: "shop",
+				Containers: []model.Container{
+					{Name: "web", Image: "nginx:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/app/uploads"}}},
+				},
+				Cron: []model.Cron{
+					{Name: "cleanup", Image: "nginx:1", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "uploads", Path: "/uploads"}, {Name: "reports", Path: "/reports"}}},
+				},
+			},
+			want: []string{"reports", "uploads"},
+		},
+		"cron-only app volumes": {
+			app: model.App{
+				Project: "acme", Environment: "main", Name: "nightly",
+				Cron: []model.Cron{
+					{Name: "backup", Image: "alpine:3", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "", Path: "/x"}, {Name: "backups", Path: "/backups"}}},
+				},
+			},
+			want: []string{"backups"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := tc.app.Volumes()
@@ -1001,5 +1115,32 @@ func TestContainerRecreate(t *testing.T) {
 				t.Errorf("Recreate() = %t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestUserCloneDeepCopiesUserAndGroup(t *testing.T) {
+	if (*model.User)(nil).Clone() != nil {
+		t.Fatal("nil User.Clone() != nil")
+	}
+	uidOnly := &model.User{ID: 1000}
+	gotUID := uidOnly.Clone()
+	if gotUID == uidOnly || gotUID.ID != 1000 || gotUID.Group != nil {
+		t.Fatalf("uid-only Clone() = %+v, want distinct copy of %+v", gotUID, uidOnly)
+	}
+	gotUID.ID = 0
+	if uidOnly.ID != 1000 {
+		t.Fatalf("mutating cloned UID changed original to %d", uidOnly.ID)
+	}
+
+	gid := int64(2000)
+	withGroup := &model.User{ID: 1000, Group: &gid}
+	gotGroup := withGroup.Clone()
+	if gotGroup == withGroup || gotGroup.Group == nil || gotGroup.Group == withGroup.Group || *gotGroup.Group != 2000 {
+		t.Fatalf("uid+gid Clone() = %+v, want deep copy of %+v", gotGroup, withGroup)
+	}
+	gotGroup.ID = 0
+	*gotGroup.Group = 0
+	if withGroup.ID != 1000 || *withGroup.Group != 2000 {
+		t.Fatalf("mutating cloned User/Group changed original to %d:%d", withGroup.ID, *withGroup.Group)
 	}
 }

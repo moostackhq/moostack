@@ -988,7 +988,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("apps of one environment are isolated and may share container, volume, scheduled command, and joined names without colliding", func(t *testing.T) {
+	t.Run("apps of one environment are isolated and may share container, volume, cron job, and joined names without colliding", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		id := unique("isolated")
 		one := func(app, container, volume, cron string) model.App {
@@ -996,10 +996,11 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if volume != "" {
 				c.Volumes = []model.Volume{{Name: volume, Path: "/data"}}
 			}
+			var crons []model.Cron
 			if cron != "" {
-				c.Cron = []model.Cron{{Name: cron, Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}}
+				crons = []model.Cron{{Name: cron, Image: "example.test/web:1", Schedule: "0 3 * * *", Command: []string{"run"}}}
 			}
-			return model.App{Project: project, Environment: environment, Name: app, Containers: []model.Container{c}}
+			return model.App{Project: project, Environment: environment, Name: app, Containers: []model.Container{c}, Cron: crons}
 		}
 		first := one(id+"-web", "api", "data", "nightly")
 		second := one(id, "web-api", "data", "nightly")
@@ -1018,6 +1019,9 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if want := []string{"data"}; !slices.Equal(got.Volumes, want) {
 				t.Errorf("Apps[%s].Volumes = %q, want %q", app.Name, got.Volumes, want)
 			}
+			if want := []string{"nightly"}; !slices.Equal(got.Cron, want) {
+				t.Errorf("Apps[%s].Cron = %q, want %q", app.Name, got.Cron, want)
+			}
 		}
 		if err := o.Remove(within(t), ref(first.Name), func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("Remove of %s: %v", first.Name, err)
@@ -1026,6 +1030,96 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if _, ok := state(t, o, app.Name); !ok {
 				t.Errorf("removing %s removed %s", first.Name, app.Name)
 			}
+		}
+	})
+
+	t.Run("cron-only apps and shared container-cron volumes report AppState.Cron, images, volumes, and ErrNoReplicas on Logs", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		cronOnlyName := unique("crononly")
+		cronOnly := model.App{
+			Project: project, Environment: environment, Name: cronOnlyName,
+			Cron: []model.Cron{
+				{Name: "zeta", Image: "example.test/zeta:1", Schedule: "0 4 * * *", Volumes: []model.Volume{{Name: "backups", Path: "/backups"}}},
+				{Name: "alpha", Image: "example.test/alpha:1", Schedule: "0 3 * * *", Command: []string{"run"}},
+			},
+		}
+		if err := o.Check(cronOnly); err != nil {
+			t.Fatalf("Check(cronOnly): %v", err)
+		}
+		if err := o.CheckOnCluster(within(t), cronOnly); err != nil {
+			t.Fatalf("CheckOnCluster(cronOnly): %v", err)
+		}
+		deploy(t, o, cronOnly)
+		got, ok := state(t, o, cronOnlyName)
+		if !ok {
+			t.Fatalf("Apps lacks %s after deploy", cronOnlyName)
+		}
+		if got.Want != 0 || got.Ready != 0 || len(got.Containers) != 0 {
+			t.Errorf("Apps[%s] = %+v, want 0/0 and no containers", cronOnlyName, got)
+		}
+		if !slices.Equal(got.Cron, []string{"alpha", "zeta"}) {
+			t.Errorf("Apps[%s].Cron = %q, want [alpha zeta]", cronOnlyName, got.Cron)
+		}
+		if !slices.Equal(got.Volumes, []string{"backups"}) {
+			t.Errorf("Apps[%s].Volumes = %q, want [backups]", cronOnlyName, got.Volumes)
+		}
+		if imgs := slices.Sorted(slices.Values(got.Images)); !slices.Equal(imgs, []string{"example.test/alpha:1", "example.test/zeta:1"}) {
+			t.Errorf("Apps[%s].Images = %q, want alpha and zeta", cronOnlyName, got.Images)
+		}
+		if err := o.Logs(within(t), ref(cronOnlyName), orchestrator.LogOptions{}, &bytes.Buffer{}); !errors.Is(err, orchestrator.ErrNoReplicas) {
+			t.Errorf("Logs(cronOnly) = %v, want ErrNoReplicas", err)
+		}
+		cronOnly.Cron = cronOnly.Cron[1:]
+		deploy(t, o, cronOnly)
+		got, ok = state(t, o, cronOnlyName)
+		if !ok || !slices.Equal(got.Cron, []string{"alpha"}) || !slices.Equal(got.Volumes, []string{"backups"}) {
+			t.Errorf("Apps[%s] after dropping zeta = %+v, want cron [alpha] and retained volume [backups]", cronOnlyName, got)
+		}
+		if err := o.Remove(within(t), ref(cronOnlyName), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Remove(cronOnly): %v", err)
+		}
+		if _, ok := state(t, o, cronOnlyName); ok {
+			t.Errorf("Apps still has %s after Remove", cronOnlyName)
+		}
+
+		sharedName := unique("sharedcron")
+		shared := model.App{
+			Project: project, Environment: environment, Name: sharedName,
+			Containers: []model.Container{
+				{Name: "web", Image: "example.test/web:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/app/uploads"}}},
+			},
+			Cron: []model.Cron{
+				{Name: "web", Image: "example.test/cron-web:1", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "uploads", Path: "/uploads"}, {Name: "reports", Path: "/reports"}}},
+			},
+		}
+		deploy(t, o, shared)
+		got, ok = state(t, o, sharedName)
+		if !ok {
+			t.Fatalf("Apps lacks %s", sharedName)
+		}
+		if got.Want != 1 || got.Ready != 1 || !slices.Equal(got.Containers, []string{"web"}) || !slices.Equal(got.Cron, []string{"web"}) {
+			t.Errorf("Apps[%s] = %+v, want 1/1, container web, cron web", sharedName, got)
+		}
+		if !slices.Equal(got.Volumes, []string{"reports", "uploads"}) {
+			t.Errorf("Apps[%s].Volumes = %q, want [reports uploads]", sharedName, got.Volumes)
+		}
+		if imgs := slices.Sorted(slices.Values(got.Images)); !slices.Equal(imgs, []string{"example.test/cron-web:1", "example.test/web:1"}) {
+			t.Errorf("Apps[%s].Images = %q, want web and cron-web", sharedName, got.Images)
+		}
+		shared.Containers = nil
+		deploy(t, o, shared)
+		got, ok = state(t, o, sharedName)
+		if !ok || got.Want != 0 || got.Ready != 0 || len(got.Containers) != 0 || !slices.Equal(got.Cron, []string{"web"}) || !slices.Equal(got.Volumes, []string{"reports", "uploads"}) {
+			t.Errorf("Apps[%s] after mixed -> cron-only = %+v", sharedName, got)
+		}
+		if err := o.Logs(within(t), ref(sharedName), orchestrator.LogOptions{}, &bytes.Buffer{}); !errors.Is(err, orchestrator.ErrNoReplicas) {
+			t.Errorf("Logs(%s) after mixed -> cron-only = %v, want ErrNoReplicas", sharedName, err)
+		}
+		shared.Containers = []model.Container{{Name: "web", Image: "example.test/web:2", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/app/uploads"}}}}
+		deploy(t, o, shared)
+		got, ok = state(t, o, sharedName)
+		if !ok || got.Want != 1 || got.Ready != 1 || !slices.Equal(got.Containers, []string{"web"}) || !slices.Equal(got.Cron, []string{"web"}) {
+			t.Errorf("Apps[%s] after cron-only -> mixed = %+v", sharedName, got)
 		}
 	})
 

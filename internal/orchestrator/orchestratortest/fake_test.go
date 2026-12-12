@@ -1836,19 +1836,27 @@ func TestADeployOfTheFakeIsRefusedForAnAppNameDeployedWhileItToldItsFirstStep(t 
 func TestTheFakeKeepsAnAppsValuesAsDeployedWhateverTheCallerDoesAfter(t *testing.T) {
 	ctx := context.Background()
 	f := &orchestratortest.Fake{}
-	there := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{
-		Name: "web", Image: "example.test/web:1", Replicas: 1,
-		Volumes: []model.Volume{{Name: "api-data", Path: "/data"}},
-		Cron:    []model.Cron{{Name: "api-nightly", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"run"}}}},
-	}}}
+	there := model.App{
+		Project: "acme", Environment: "main", Name: "shop",
+		Containers: []model.Container{{
+			Name: "web", Image: "example.test/web:1", Replicas: 1,
+			Volumes: []model.Volume{{Name: "api-data", Path: "/data"}},
+		}},
+		Cron: []model.Cron{{
+			Name: "api-nightly", Image: "example.test/cron:1", Schedule: "0 3 * * *",
+			Command: []string{"run"},
+			Volumes: []model.Volume{{Name: "cron-data", Path: "/cron"}},
+		}},
+	}
 	if err := f.Deploy(ctx, there, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	there.Containers[0].Volumes[0].Name, there.Containers[0].Cron[0].Name = "other", "other"
-	there.Containers[0].Image = "example.test/web:2"
+	there.Containers[0].Volumes[0].Name, there.Cron[0].Name = "other", "other"
+	there.Containers[0].Image, there.Cron[0].Image = "example.test/web:2", "example.test/cron:2"
+	there.Cron[0].Volumes[0].Name = "other-cron"
 	apps, err := f.Apps(ctx)
-	if err != nil || len(apps) != 1 || !slices.Equal(apps[0].Images, []string{"example.test/web:1"}) || !slices.Equal(apps[0].Volumes, []string{"api-data"}) {
-		t.Errorf("Apps after the caller changed its own value: %+v, %v; want image example.test/web:1 and volume api-data", apps, err)
+	if err != nil || len(apps) != 1 || !slices.Equal(apps[0].Images, []string{"example.test/web:1", "example.test/cron:1"}) || !slices.Equal(apps[0].Volumes, []string{"api-data", "cron-data"}) || !slices.Equal(apps[0].Cron, []string{"api-nightly"}) {
+		t.Errorf("Apps after the caller changed its own value: %+v, %v; want original images, volumes, and cron", apps, err)
 	}
 }
 
@@ -2090,5 +2098,58 @@ func TestFakeRemovePreservesAppRecreatedDuringTellAndCollidingNamedEntry(t *test
 			}
 		}
 		t.Fatalf("shop missing from Apps: %+v", apps)
+	})
+
+	t.Run("empty images omitted from Apps and concurrent cron-only lifecycle is race-free", func(t *testing.T) {
+		f := &orchestratortest.Fake{}
+		emptyImg := model.App{
+			Project: "acme", Environment: "main", Name: "emptyimg",
+			Containers: []model.Container{{Name: "web", Replicas: 1}},
+			Cron:       []model.Cron{{Name: "job", Schedule: "0 3 * * *"}},
+		}
+		if err := f.Deploy(ctx, emptyImg, silent); err != nil {
+			t.Fatalf("Deploy(emptyImg): %v", err)
+		}
+		apps, err := f.Apps(ctx)
+		if err != nil || len(apps) != 1 || len(apps[0].Images) != 0 {
+			t.Fatalf("Apps(emptyImg) = %+v, %v; want no images", apps, err)
+		}
+
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				name := fmt.Sprintf("cron-%d", id)
+				app := model.App{
+					Project: "acme", Environment: "batch", Name: name,
+					Cron: []model.Cron{{Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *", Volumes: []model.Volume{{Name: "backups", Path: "/backups"}}}},
+				}
+				if err := f.Deploy(ctx, app, silent); err != nil {
+					t.Errorf("Deploy(%s): %v", name, err)
+					return
+				}
+				if _, err := f.Apps(ctx); err != nil {
+					t.Errorf("Apps: %v", err)
+				}
+				if _, err := f.Environments(ctx); err != nil {
+					t.Errorf("Environments: %v", err)
+				}
+				if err := f.Logs(ctx, app.Ref(), orchestrator.LogOptions{}, io.Discard); !errors.Is(err, orchestrator.ErrNoReplicas) {
+					t.Errorf("Logs(%s) = %v, want ErrNoReplicas", name, err)
+				}
+				if err := f.Remove(ctx, app.Ref(), silent); err != nil {
+					t.Errorf("Remove(%s): %v", name, err)
+				}
+			}(i)
+		}
+		wg.Wait()
+		envs, err := f.Environments(ctx)
+		if err != nil {
+			t.Fatalf("Environments: %v", err)
+		}
+		if slices.Contains(envs, model.EnvironmentRef{Project: "acme", Name: "batch"}) {
+			t.Errorf("batch environment remained after removing all cron-only apps: %v", envs)
+		}
 	})
 }

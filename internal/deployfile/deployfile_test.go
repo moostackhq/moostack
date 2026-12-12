@@ -95,14 +95,14 @@ secrets: [GREETING, DB_URL]
 		t.Fatalf("containers = %+v", spec.App.Containers)
 	}
 	cache, jobs, web := spec.App.Containers[0], spec.App.Containers[1], spec.App.Containers[2]
-	if _, hasBuild := spec.Builds["cache"]; cache.Name != "cache" || cache.Image != "valkey/valkey:8" || hasBuild || cache.Port != 6379 || cache.Replicas != 1 || cache.Command != nil {
-		t.Errorf("cache = %+v, builds = %+v", cache, spec.Builds)
+	if _, hasBuild := spec.ContainerBuilds["cache"]; cache.Name != "cache" || cache.Image != "valkey/valkey:8" || hasBuild || cache.Port != 6379 || cache.Replicas != 1 || cache.Command != nil {
+		t.Errorf("cache = %+v, builds = %+v", cache, spec.ContainerBuilds)
 	}
-	if jobsBuild, hasBuild := spec.Builds["jobs"]; jobs.Name != "jobs" || jobs.Image != "" || !hasBuild || jobsBuild.Railpack != dir || jobs.Port != 0 || jobs.Replicas != 1 || strings.Join(jobs.Command, " ") != "bin/jobs --queue mail" {
-		t.Errorf("jobs = %+v, builds = %+v", jobs, spec.Builds)
+	if jobsBuild, hasBuild := spec.ContainerBuilds["jobs"]; jobs.Name != "jobs" || jobs.Image != "" || !hasBuild || jobsBuild.Railpack != dir || jobs.Port != 0 || jobs.Replicas != 1 || strings.Join(jobs.Command, " ") != "bin/jobs --queue mail" {
+		t.Errorf("jobs = %+v, builds = %+v", jobs, spec.ContainerBuilds)
 	}
-	if webBuild, hasBuild := spec.Builds["web"]; web.Name != "web" || !hasBuild || webBuild.Dockerfile != dir || web.Port != 8080 || web.Replicas != 2 {
-		t.Errorf("web = %+v, builds = %+v", web, spec.Builds)
+	if webBuild, hasBuild := spec.ContainerBuilds["web"]; web.Name != "web" || !hasBuild || webBuild.Dockerfile != dir || web.Port != 8080 || web.Replicas != 2 {
+		t.Errorf("web = %+v, builds = %+v", web, spec.ContainerBuilds)
 	}
 	wantRoutes := []model.Route{
 		{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
@@ -144,11 +144,6 @@ containers:
     pre_start:
       command: [drupal-install]
       user: "33:33"
-    cron:
-      drupal:
-        schedule: "*/5  * * * *"
-        command: [drush, cron]
-        user: 33
   db:
     image: mariadb:11.4
     port: 3306
@@ -163,6 +158,12 @@ containers:
     volumes:
       data: /var/lib/mysql
       logs: /var/log/mysql
+cron:
+  drupal:
+    from: web
+    schedule: "*/5  * * * *"
+    command: [drush, cron]
+    user: 33
 proxy:
   web:
     host: *host
@@ -194,7 +195,6 @@ func TestReadDrupal(t *testing.T) {
 			},
 			Volumes:     []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}},
 			PreStart:    &model.Command{Command: []string{"drupal-install"}, User: &model.User{ID: 33, Group: &gid}},
-			Cron:        []model.Cron{{Name: "drupal", Schedule: "*/5 * * * *", Command: model.Command{Command: []string{"drush", "cron"}, User: &model.User{ID: 33}}}},
 			Healthcheck: &model.Healthcheck{Path: "/user/login"},
 			Strategy:    model.StrategyRolling,
 			StopDelay:   5,
@@ -203,13 +203,30 @@ func TestReadDrupal(t *testing.T) {
 	if !reflect.DeepEqual(spec.App.Containers, want) {
 		t.Errorf("containers =\n%+v, want\n%+v", spec.App.Containers, want)
 	}
+	wantCron := []model.Cron{{
+		Name:     "drupal",
+		Schedule: "*/5 * * * *",
+		Command:  []string{"drush", "cron"},
+		User:     &model.User{ID: 33},
+		Env: map[string]model.Value{
+			"DRUPAL_HOST": {Value: "drupal.example.com"}, "DB_PASSWORD": {Secret: "DB_PASSWORD"},
+			"HASH_SALT": {Secret: "HASH_SALT"}, "ADMIN_PASSWORD": {Secret: "ADMIN_PASSWORD"},
+		},
+		Volumes: []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}},
+	}}
+	if !reflect.DeepEqual(spec.App.Cron, wantCron) {
+		t.Errorf("cron =\n%+v, want\n%+v", spec.App.Cron, wantCron)
+	}
+	if !maps.Equal(spec.CronFrom, map[string]string{"drupal": "web"}) {
+		t.Errorf("CronFrom = %+v, want map[drupal:web]", spec.CronFrom)
+	}
 	wantRoutes := []model.Route{{Name: "web", Host: "drupal.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
 	if !reflect.DeepEqual(spec.App.Routes, wantRoutes) {
 		t.Errorf("routes = %+v, want %+v", spec.App.Routes, wantRoutes)
 	}
 	wantBuilds := map[string]deployfile.Build{"web": {Dockerfile: dir}}
-	if !maps.Equal(spec.Builds, wantBuilds) {
-		t.Errorf("builds = %+v, want %+v", spec.Builds, wantBuilds)
+	if !maps.Equal(spec.ContainerBuilds, wantBuilds) {
+		t.Errorf("builds = %+v, want %+v", spec.ContainerBuilds, wantBuilds)
 	}
 }
 
@@ -485,8 +502,8 @@ func TestReadRefuses(t *testing.T) {
 		"bad name":                        {"name: Web\ncontainers: {web: {image: nginx}}\n", "name:"},
 		"a build of no container":         {"name: web\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
 		"an empty build":                  {"name: web\nbuild: {}\n", "build: each container gives its own"},
-		"no containers key":               {"name: web\n", "containers: give at least one"},
-		"only secrets":                    {"name: web\nsecrets: [A]\n", "containers: give at least one"},
+		"no containers key":               {"name: web\n", "give at least one container or cron job"},
+		"only secrets":                    {"name: web\nsecrets: [A]\n", "give at least one container or cron job"},
 		"env: a name":                     {web + ", env: {A-B: c}}}\n", `containers: web: env: "A-B" isn't a name an environment variable can have`},
 		"env: no value":                   {web + ", env: {A: }}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
 		"env: a list":                     {web + ", env: {A: [b]}}}\n", "containers: web: env: A: give a value, or {secret: NAME}"},
@@ -529,19 +546,47 @@ func TestReadRefuses(t *testing.T) {
 		"pre_start: uid overflow":         {web + ", pre_start: {command: [a], user: '9223372036854775808'}}}\n", "containers: web: pre_start: user:"},
 		"pre_start: gid overflow":         {web + ", pre_start: {command: [a], user: '33:9223372036854775808'}}}\n", "containers: web: pre_start: user:"},
 		"pre_start: a field":              {web + ", pre_start: {command: [a], timeout: 5}}}\n", "timeout"},
-		"cron: its name":                  {web + ", cron: {Nightly: {schedule: '0 3 * * *', command: [a]}}}}\n", "containers: web: cron:"},
-		"cron: empty":                     {web + ", cron: {nightly: }}}\n", "containers: web: cron: nightly: give its schedule and its command"},
-		"cron: no schedule":               {web + ", cron: {nightly: {command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: four fields":               {web + ", cron: {nightly: {schedule: '0 3 * *', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: six fields":                {web + ", cron: {nightly: {schedule: '0 0 3 * * *', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: a macro":                   {web + ", cron: {nightly: {schedule: '@daily', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: a newline in schedule":     {web + ", cron: {nightly: {schedule: \"0\\n3 * * *\", command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: a field's sign":            {web + ", cron: {nightly: {schedule: '0 3 * * $', command: [a]}}}}\n", "containers: web: cron: nightly: schedule: give a crontab expression of five fields"},
-		"cron: no command":                {web + ", cron: {nightly: {schedule: '0 3 * * *'}}}}\n", "containers: web: cron: nightly: give entrypoint or command"},
-		"cron: a user's name":             {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], user: root}}}}\n", "containers: web: cron: nightly: user:"},
-		"cron: uid over int32":            {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], user: '4294967296'}}}}\n", "containers: web: cron: nightly: user:"},
-		"cron: uid overflow":              {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], user: '99999999999999999999'}}}}\n", "containers: web: cron: nightly: user:"},
-		"cron: a field":                   {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a], timezone: UTC}}}}\n", "timezone"},
+		"legacy container cron key":       {web + ", cron: {nightly: {schedule: '0 3 * * *', command: [a]}}}}\n", "field cron not found"},
+		"cron: its name":                  {"name: shop\ncron: {Nightly: {image: alpine, schedule: '0 3 * * *'}}\n", "cron:"},
+		"cron: bad name with null":        {"name: shop\ncontainers: {web: {image: nginx}}\ncron: {Nightly: null}\n", "cron:"},
+		"cron: no source":                 {"name: shop\ncron: {nightly: {schedule: '0 3 * * *'}}\n", "cron: nightly: give one of from, build and image"},
+		"cron: from and image":            {web + "}}\ncron: {nightly: {from: web, image: alpine, schedule: '0 3 * * *', command: [a]}}\n", "cron: nightly: give one of from, build and image"},
+		"cron: from and build":            {web + "}}\ncron: {nightly: {from: web, build: ., schedule: '0 3 * * *', command: [a]}}\n", "cron: nightly: give one of from, build and image"},
+		"cron: image and build":           {"name: shop\ncron: {nightly: {image: alpine, build: ., schedule: '0 3 * * *'}}\n", "cron: nightly: give one of from, build and image"},
+		"cron: all three sources":         {web + "}}\ncron: {nightly: {from: web, image: alpine, build: ., schedule: '0 3 * * *', command: [a]}}\n", "cron: nightly: give one of from, build and image"},
+		"cron: from unknown container":    {web + "}}\ncron: {nightly: {from: missing, schedule: '0 3 * * *', command: [a]}}\n", `cron: nightly: from: unknown container "missing"`},
+		"cron: from another cron job":     {"name: shop\ncron: {a: {image: alpine, schedule: '0 3 * * *'}, b: {from: a, schedule: '0 4 * * *', command: [x]}}\n", `cron: b: from: unknown container "a"`},
+		"cron: from empty string":         {web + "}}\ncron: {nightly: {from: '', schedule: '0 3 * * *', command: [a]}}\n", "from"},
+		"cron: from int":                  {web + "}}\ncron: {nightly: {from: 123, schedule: '0 3 * * *', command: [a]}}\n", "cannot unmarshal !!int"},
+		"cron: from without cmd or ep":    {web + "}}\ncron: {nightly: {from: web, schedule: '0 3 * * *'}}\n", "cron: nightly: give entrypoint or command when using from"},
+		"cron: no schedule":               {"name: shop\ncron: {nightly: {image: alpine}}\n", "cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: null schedule":             {"name: shop\ncron: {nightly: {image: alpine, schedule: null}}\n", "cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: empty schedule":            {"name: shop\ncron: {nightly: {image: alpine, schedule: ''}}\n", "schedule"},
+		"cron: int schedule":              {"name: shop\ncron: {nightly: {image: alpine, schedule: 123}}\n", "cannot unmarshal !!int"},
+		"cron: four fields":               {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * *'}}\n", "cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: six fields":                {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 0 3 * * *'}}\n", "cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: a macro":                   {"name: shop\ncron: {nightly: {image: alpine, schedule: '@daily'}}\n", "cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: a newline in schedule":     {"name: shop\ncron: {nightly: {image: alpine, schedule: \"0\\n3 * * *\"}}\n", "cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: a field's sign":            {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * $'}}\n", "cron: nightly: schedule: give a crontab expression of five fields"},
+		"cron: a user's name":             {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', user: root}}\n", "cron: nightly: user:"},
+		"cron: uid over int32":            {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', user: '4294967296'}}\n", "cron: nightly: user:"},
+		"cron: uid overflow":              {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', user: '99999999999999999999'}}\n", "cron: nightly: user:"},
+		"cron: concurrency unknown":       {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', concurrency: forbid}}\n", "field concurrency not found"},
+		"cron: port unknown":              {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', port: 80}}\n", "field port not found"},
+		"cron: replicas unknown":          {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', replicas: 1}}\n", "field replicas not found"},
+		"cron: rolling unknown":           {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', rolling: true}}\n", "field rolling not found"},
+		"cron: stop_delay unknown":        {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', stop_delay: 5}}\n", "field stop_delay not found"},
+		"cron: healthcheck unknown":       {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', healthcheck: /up}}\n", "field healthcheck not found"},
+		"cron: pre_start unknown":         {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', pre_start: {command: [a]}}}\n", "field pre_start not found"},
+		"cron: host unknown":              {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', host: a.example.com}}\n", "field host not found"},
+		"cron: hosts unknown":             {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', hosts: [a.example.com]}}\n", "field hosts not found"},
+		"cron: default_host unknown":      {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', default_host: true}}\n", "field default_host not found"},
+		"cron: nested cron unknown":       {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', cron: {}}}\n", "field cron not found"},
+		"cron: bad env name with null":    {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', env: {A-B: null}}}\n", "cron: nightly: env:"},
+		"cron: bad vol name with null":    {"name: shop\ncron: {nightly: {image: alpine, schedule: '0 3 * * *', volumes: {Data: null}}}\n", "cron: nightly: volumes:"},
+		"cron: empty cron map alone":      {"name: shop\ncron: {}\n", "give at least one container or cron job"},
+		"cron: null cron alone":           {"name: shop\ncron: null\n", "give at least one container or cron job"},
+		"cron: null job alone":            {"name: shop\ncron: {nightly: null}\n", "give at least one container or cron job"},
 		"check: empty shorthand":          {web + ", healthcheck: ''}}\n", "healthcheck"},
 		"check: int shorthand":            {web + ", healthcheck: 123}}\n", "cannot unmarshal !!int"},
 		"check: path int scalar":          {web + ", healthcheck: {path: 123}}}\n", "cannot unmarshal !!int"},
@@ -567,11 +612,11 @@ func TestReadRefuses(t *testing.T) {
 		"stop_delay: negative":            {web + ", stop_delay: -1}}\n", "containers: web: stop_delay: can't be negative"},
 		"env: not a map":                  {web + ", env: [A]}}\n", "env"},
 		"the old objects key":             {"name: web\nobjects: {web: {image: nginx}}\n", "objects"},
-		"no containers":                   {"name: shop\ncontainers: {}\n", "containers: give at least one"},
+		"no containers":                   {"name: shop\ncontainers: {}\n", "give at least one container or cron job"},
 		"a top-level build":               {web + "}}\nbuild: {dockerfile: .}\n", "build: each container gives its own"},
-		"a null container alone":          {"name: shop\ncontainers: {web: }\n", "containers: give at least one"},
+		"a null container alone":          {"name: shop\ncontainers: {web: }\n", "give at least one container or cron job"},
 		"an empty container map":          {"name: shop\ncontainers: {web: {}}\n", "containers: web: give one of build and image"},
-		"containers null":                 {"name: shop\ncontainers: null\n", "containers: give at least one"},
+		"containers null":                 {"name: shop\ncontainers: null\n", "give at least one container or cron job"},
 		"empty image":                     {"name: shop\ncontainers: {web: {image: ''}}\n", "image"},
 		"int image":                       {"name: shop\ncontainers: {web: {image: 123}}\n", "cannot unmarshal !!int"},
 		"empty build shorthand":           {"name: shop\ncontainers: {web: {build: ''}}\n", "build"},
@@ -1029,9 +1074,9 @@ func TestAnEnvironmentsFileIsMergedOntoTheDeployFile(t *testing.T) {
 				{Name: "www", Host: "www.shop.example", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 			},
 		},
-		Builds:  map[string]deployfile.Build{"web": build, "worker": build},
-		Secrets: []string{"DB_PASSWORD"},
-		Dir:     dir,
+		ContainerBuilds: map[string]deployfile.Build{"web": build, "worker": build},
+		Secrets:         []string{"DB_PASSWORD"},
+		Dir:             dir,
 	}
 	if !reflect.DeepEqual(prod, want) {
 		t.Errorf("prod =\n%+v, want\n%+v", prod, want)
@@ -1165,18 +1210,20 @@ containers:
     command: [serve, --slow]
     env: {A: a, B: b}
     healthcheck: {path: /up}
-    cron:
-      nightly: {schedule: "0 3 * * *", command: [clean]}
   api: &api
     image: api:1
     port: 81
   jobs: *api
   merged:
     <<: *web
-    cron:
-      nightly: {schedule: "0 3 * * *", command: [sweep]}
+    port: 83
   several:
     <<: [*api, *web]
+cron:
+  nightly:
+    from: web
+    schedule: "0 3 * * *"
+    command: [clean]
 secrets: [A, B]
 `
 	web := func(spec *deployfile.File) model.Container { return spec.App.Containers[len(spec.App.Containers)-1] }
@@ -1194,9 +1241,9 @@ secrets: [A, B]
 		"a map is merged key by key": {"containers: {web: {env: {B: c, D: d}}}\n", func(spec *deployfile.File) bool {
 			return maps.Equal(web(spec).Env, map[string]model.Value{"A": {Value: "a"}, "B": {Value: "c"}, "D": {Value: "d"}})
 		}},
-		"a map four levels down is merged": {"containers: {web: {cron: {nightly: {schedule: '0 4 * * *'}}}}\n", func(spec *deployfile.File) bool {
-			c := web(spec).Cron
-			return len(c) == 1 && c[0].Schedule == "0 4 * * *" && slices.Equal(c[0].Command.Command, []string{"clean"})
+		"a cron job's schedule is overridden": {"cron: {nightly: {schedule: '0 4 * * *'}}\n", func(spec *deployfile.File) bool {
+			c := spec.App.Cron
+			return len(c) == 1 && c[0].Schedule == "0 4 * * *" && slices.Equal(c[0].Command, []string{"clean"})
 		}},
 		"a key of the environment's file alone is kept": {"containers: {cache: {image: valkey:8}}\n", func(spec *deployfile.File) bool {
 			return len(spec.App.Containers) == 6 && spec.App.Containers[1].Name == "cache" && spec.App.Containers[1].Image == "valkey:8"
@@ -1225,9 +1272,9 @@ secrets: [A, B]
 			return merged.Name == "merged" && merged.Image == "nginx:1" && merged.Port == 84 && slices.Equal(merged.Command, []string{"serve", "--slow"}) &&
 				maps.Equal(merged.Env, map[string]model.Value{"A": {Value: "a"}, "B": {Value: "b"}, "C": {Value: "c"}})
 		}},
-		"a key beside a merge key wins over the merged one, as in one file": {"containers: {merged: {cron: {nightly: {schedule: '0 5 * * *'}}}}\n", func(spec *deployfile.File) bool {
-			c := spec.App.Containers[2].Cron
-			return len(c) == 1 && c[0].Schedule == "0 5 * * *" && slices.Equal(c[0].Command.Command, []string{"sweep"})
+		"a key beside a merge key wins over the merged one, as in one file": {"containers: {merged: {replicas: 2}}\n", func(spec *deployfile.File) bool {
+			merged := spec.App.Containers[2]
+			return merged.Port == 83 && merged.Replicas == 2
 		}},
 		"the environment's file gives keys through a merge key of its own": {"x: &x {replicas: 3}\ncontainers: {web: {<<: *x}}\n", nil},
 		"the environment's merge key within a container is merged": {"containers: {web: &w {replicas: 3}, api: {<<: *w, port: 85}}\n", func(spec *deployfile.File) bool {
@@ -1573,8 +1620,8 @@ func TestReadRefusesAnEnvironmentsFile(t *testing.T) {
 		"legacy hosts in environment file":  {"containers: {web: {hosts: [a.example]}}\n", "deploy.prod.yaml: "},
 		"legacy default_host in env file":   {"containers: {web: {default_host: true}}\n", "deploy.prod.yaml: "},
 		"a container's build cleared":       {"containers: {web: {build: null}}\n", "deploy.yaml with deploy.prod.yaml: containers: web: give one of build and image"},
-		"all containers dropped with null":  {"containers: {web: null, worker: null}\n", "containers: give at least one"},
-		"no containers left":                {"containers:\n", "containers: give at least one"},
+		"all containers dropped with null":  {"containers: {web: null, worker: null}\n", "give at least one container or cron job"},
+		"no containers left":                {"containers:\n", "give at least one container or cron job"},
 		"an image beside the build":         {"containers: {web: {image: nginx}}\n", "containers: web: give one of build and image"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1626,6 +1673,11 @@ type overrides struct {
 	Command, Secrets           []string
 	Env                        map[string]string
 	Cache                      bool
+	CronSchedule               string
+	CronEnvMode                string
+	CronVolMode                string
+	DropCron                   bool
+	AddCron                    bool
 }
 
 func (overrides) Generate(r *rand.Rand, _ int) reflect.Value {
@@ -1642,10 +1694,15 @@ func (overrides) Generate(r *rand.Rand, _ int) reflect.Value {
 		Rolling:         []string{"", "true", "false", "null"}[r.Intn(4)],
 		Port:            r.Intn(3) * 4040,
 		Replicas:        r.Intn(4),
-		WorkerSize:      r.Intn(4),
+		WorkerSize:      r.Intn(2),
 		Command:         words(r.Intn(3)),
 		Secrets:         words(r.Intn(3)),
 		Cache:           r.Intn(2) == 0,
+		CronSchedule:    []string{"", "0 4 * * *", "*/10 * * * *"}[r.Intn(3)],
+		CronEnvMode:     []string{"", "null", "unset", "set"}[r.Intn(4)],
+		CronVolMode:     []string{"", "null", "unset", "override"}[r.Intn(4)],
+		DropCron:        r.Intn(4) == 0,
+		AddCron:         r.Intn(3) == 0,
 	}
 	if r.Intn(8) == 0 {
 		return reflect.ValueOf(overrides{Nothing: true})
@@ -1701,6 +1758,36 @@ func (o overrides) file() string {
 	case "default":
 		b.WriteString("proxy: {site: {host: null, default_host: true}}\n")
 	}
+	if o.DropCron || o.CronSchedule != "" || o.CronEnvMode != "" || o.CronVolMode != "" || o.AddCron {
+		b.WriteString("cron:\n")
+		if o.DropCron {
+			b.WriteString("  cleanup: null\n")
+		} else if o.CronSchedule != "" || o.CronEnvMode != "" || o.CronVolMode != "" {
+			b.WriteString("  cleanup:\n")
+			if o.CronSchedule != "" {
+				fmt.Fprintf(&b, "    schedule: %q\n", o.CronSchedule)
+			}
+			switch o.CronEnvMode {
+			case "null":
+				b.WriteString("    env: null\n")
+			case "unset":
+				b.WriteString("    env: {KEPT: null}\n")
+			case "set":
+				b.WriteString("    env: {EXTRA: from-cron}\n")
+			}
+			switch o.CronVolMode {
+			case "null":
+				b.WriteString("    volumes: null\n")
+			case "unset":
+				b.WriteString("    volumes: {data: null}\n")
+			case "override":
+				b.WriteString("    volumes: {data: /cron-data}\n")
+			}
+		}
+		if o.AddCron {
+			b.WriteString("  ping: {image: alpine:3, schedule: \"0 5 * * *\"}\n")
+		}
+	}
 	if o.Secrets != nil {
 		fmt.Fprintf(&b, "secrets: [%s]\n", strings.Join(o.Secrets, ", "))
 	}
@@ -1713,7 +1800,9 @@ environment: main
 name: web
 containers:
   web:    {build: {dockerfile: .}, port: 8080, healthcheck: {path: /up, host: base.example}, command: [serve], env: {W0: zero, KEPT: kept}}
-  worker: {build: {dockerfile: .}, command: [bin/worker]}
+  worker: {build: {dockerfile: .}, command: [bin/worker], env: {KEPT: kept}, volumes: {data: /data}}
+cron:
+  cleanup: {from: worker, schedule: "0 3 * * *", command: [bin/cleanup]}
 proxy:
   site: {host: base.example, to: web}
 secrets: [DB_PASSWORD]
@@ -1768,12 +1857,56 @@ secrets: [DB_PASSWORD]
 		for k, v := range o.Env {
 			web.Env[k] = model.Value{Value: v}
 		}
-		worker := model.Container{Name: "worker", Command: []string{"bin/worker"}, Replicas: max(o.WorkerSize, 1)}
+		workerReplicas := max(o.WorkerSize, 1)
+		if workerReplicas > 1 {
+			o.WorkerSize = 1
+			workerReplicas = 1
+		}
+		worker := model.Container{
+			Name: "worker", Command: []string{"bin/worker"}, Replicas: workerReplicas,
+			Env:     map[string]model.Value{"KEPT": {Value: "kept"}},
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+		}
 		want := &deployfile.File{
-			App:     model.App{Project: "shop", Environment: "main", Name: "web", Routes: wantRoutes},
-			Builds:  map[string]deployfile.Build{"web": build, "worker": build},
-			Secrets: []string{"DB_PASSWORD"},
-			Dir:     dir,
+			App:             model.App{Project: "shop", Environment: "main", Name: "web", Routes: wantRoutes},
+			ContainerBuilds: map[string]deployfile.Build{"web": build, "worker": build},
+			Secrets:         []string{"DB_PASSWORD"},
+			Dir:             dir,
+		}
+		if !o.DropCron {
+			cronEnv := map[string]model.Value{"KEPT": {Value: "kept"}}
+			switch o.CronEnvMode {
+			case "null", "unset":
+				cronEnv = nil
+			case "set":
+				cronEnv["EXTRA"] = model.Value{Value: "from-cron"}
+			}
+			cronVols := []model.Volume{{Name: "data", Path: "/data"}}
+			switch o.CronVolMode {
+			case "null", "unset":
+				cronVols = nil
+			case "override":
+				cronVols = []model.Volume{{Name: "data", Path: "/cron-data"}}
+			}
+			sched := "0 3 * * *"
+			if o.CronSchedule != "" {
+				sched = o.CronSchedule
+			}
+			want.App.Cron = append(want.App.Cron, model.Cron{
+				Name:     "cleanup",
+				Schedule: sched,
+				Command:  []string{"bin/cleanup"},
+				Env:      cronEnv,
+				Volumes:  cronVols,
+			})
+			want.CronFrom = map[string]string{"cleanup": "worker"}
+		}
+		if o.AddCron {
+			want.App.Cron = append(want.App.Cron, model.Cron{
+				Name:     "ping",
+				Image:    "alpine:3",
+				Schedule: "0 5 * * *",
+			})
 		}
 		if o.Secrets != nil {
 			want.Secrets = o.Secrets
@@ -1981,7 +2114,7 @@ func FuzzCheckName(f *testing.F) {
 			t.Fatalf("CheckName(%q): %v, and it is a DNS label that starts with a letter: %t", name, err, label.MatchString(name))
 		}
 		quoted := strconv.Quote(name)
-		dir := appFiles(t, map[string]string{deployfile.FileName: "project: " + quoted + "\nenvironment: " + quoted + "\nname: " + quoted + "\ncontainers: {" + quoted + ": {image: i, volumes: {" + quoted + ": /d}, cron: {" + quoted + ": {schedule: '0 3 * * *', command: [a]}}}}\n"})
+		dir := appFiles(t, map[string]string{deployfile.FileName: "project: " + quoted + "\nenvironment: " + quoted + "\nname: " + quoted + "\ncontainers: {" + quoted + ": {image: i, volumes: {" + quoted + ": /d}}}\ncron: {" + quoted + ": {image: i, schedule: '0 3 * * *'}}\n"})
 		if _, read := deployfile.Read(dir, ""); (read == nil) != (err == nil) {
 			t.Fatalf("CheckName(%q): %v, and a deploy file with it for every name is read: %v", name, err, read)
 		}
@@ -1991,7 +2124,7 @@ func FuzzCheckName(f *testing.F) {
 			"name":        "project: acme\nenvironment: main\nname: " + quoted + "\ncontainers: {web: {image: i}}\n",
 			"a container": "project: acme\nenvironment: main\nname: web\ncontainers: {" + quoted + ": {image: i}}\n",
 			"a volume":    "project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, volumes: {" + quoted + ": /d}}}\n",
-			"a command":   "project: acme\nenvironment: main\nname: web\ncontainers: {web: {image: i, cron: {" + quoted + ": {schedule: '0 3 * * *', command: [a]}}}}\n",
+			"a cron job":  "project: acme\nenvironment: main\nname: web\ncron: {" + quoted + ": {image: i, schedule: '0 3 * * *'}}\n",
 		} {
 			if _, read := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: content}), ""); (read == nil) != (err == nil) {
 				t.Fatalf("CheckName(%q): %v, and a deploy file with it for %s is read: %v", name, err, key, read)
@@ -2064,6 +2197,12 @@ func FuzzRead(f *testing.F) {
 	f.Add(sample, "version: \"1.0\"\n")
 	f.Add(sample, "version:\n")
 	f.Add("version: \"1.5\"\n"+sample, "databases: {db: {engine: postgres}}\n")
+	f.Add("project: acme\nenvironment: main\nname: nightly\ncron: {backup: {image: alpine:3, schedule: '0 2 * * *'}}\n", "")
+	f.Add("project: acme\nenvironment: main\nname: nightly\ncron: {backup: {build: ., schedule: '0 2 * * *'}}\n", "cron: {backup: null, ping: {image: alpine:3, schedule: '0 3 * * *'}}\n")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, env: {A: '1'}, volumes: {d: /d}}}\ncron: {job: {from: web, schedule: '0 3 * * *', command: [run], env: null, volumes: null}}\n", "cron: {job: {env: {A: null}, volumes: {d: null}}}\n")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, cron: {old: {schedule: '0 3 * * *', command: [run]}}}}\n", "")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncron: {job: &j {<<: *j}}\n", "")
+	f.Add("project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: &e {A: *e}}}\n", "")
 	f.Fuzz(func(t *testing.T, base, environment string) {
 		dir := appFiles(t, map[string]string{deployfile.FileName: base, "deploy.prod.yaml": environment})
 		ref, refErr := deployfile.ReadRef(dir, "prod")
@@ -2109,20 +2248,17 @@ func FuzzRead(f *testing.F) {
 		if err := yaml.Unmarshal([]byte(base), &own); err != nil || own.Project != app.App.Project || own.Name != app.App.Name {
 			t.Fatalf("the app read is %s of %s, and the deploy file's is %s of %s (%v)", app.App.Name, app.App.Project, own.Name, own.Project, err)
 		}
-		if len(app.App.Containers) == 0 {
-			t.Fatal("a file is read that gives no container")
+		if len(app.App.Containers) == 0 && len(app.App.Cron) == 0 {
+			t.Fatal("a file is read that gives no container or cron job")
 		}
 		for _, c := range app.App.Containers {
 			names := []string{c.Name}
 			for _, v := range c.Volumes {
 				names = append(names, v.Name)
 			}
-			for _, cron := range c.Cron {
-				names = append(names, cron.Name)
-			}
 			for _, name := range names {
 				if err := deployfile.CheckName(name); err != nil {
-					t.Fatalf("a file is read with a container, a volume or a scheduled command whose name isn't one: %v", err)
+					t.Fatalf("a file is read with a container or volume whose name isn't one: %v", err)
 				}
 			}
 			if c.Healthcheck != nil && c.Healthcheck.Host != "" {
@@ -2130,7 +2266,7 @@ func FuzzRead(f *testing.F) {
 					t.Fatalf("the container %s is read with invalid healthcheck host %q (path=%q)", c.Name, c.Healthcheck.Host, c.Healthcheck.Path)
 				}
 			}
-			_, hasBuild := app.Builds[c.Name]
+			_, hasBuild := app.ContainerBuilds[c.Name]
 			if hasBuild == (c.Image != "") {
 				t.Fatalf("the container %s is read with build=%t and the image %q, want one of them", c.Name, hasBuild, c.Image)
 			}
@@ -2141,6 +2277,42 @@ func FuzzRead(f *testing.F) {
 			}
 			if len(c.Volumes) > 0 && c.Replicas > 1 {
 				t.Fatalf("the container %s is read with volumes and %d replicas", c.Name, c.Replicas)
+			}
+		}
+		containerByName := map[string]model.Container{}
+		for _, c := range app.App.Containers {
+			containerByName[c.Name] = c
+		}
+		for _, cr := range app.App.Cron {
+			names := []string{cr.Name}
+			for _, v := range cr.Volumes {
+				names = append(names, v.Name)
+			}
+			for _, name := range names {
+				if err := deployfile.CheckName(name); err != nil {
+					t.Fatalf("a file is read with a cron job or volume whose name isn't one: %v", err)
+				}
+			}
+			src, hasFrom := app.CronFrom[cr.Name]
+			_, hasBuild := app.CronBuilds[cr.Name]
+			if hasFrom {
+				srcC, ok := containerByName[src]
+				if !ok {
+					t.Fatalf("cron %s references missing container %q", cr.Name, src)
+				}
+				if hasBuild {
+					t.Fatalf("cron %s has both from=%q and a standalone CronBuild", cr.Name, src)
+				}
+				if cr.Entrypoint == nil && cr.Command == nil {
+					t.Fatalf("cron %s uses from=%q without entrypoint or command", cr.Name, src)
+				}
+				if _, srcBuilt := app.ContainerBuilds[src]; srcBuilt && cr.Image != "" {
+					t.Fatalf("cron %s from built container %q has image %q", cr.Name, src, cr.Image)
+				} else if !srcBuilt && cr.Image != srcC.Image {
+					t.Fatalf("cron %s from image container %q has image %q, want %q", cr.Name, src, cr.Image, srcC.Image)
+				}
+			} else if hasBuild == (cr.Image != "") {
+				t.Fatalf("standalone cron %s has build=%t and image=%q, want one of them", cr.Name, hasBuild, cr.Image)
 			}
 		}
 		if err := app.App.CheckFields(); err != nil {
@@ -2224,7 +2396,7 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 		"name":                  {&model.ValidationError{Field: model.FieldName, Message: "bad"}, "name: bad"},
 		"missing name":          {&model.ValidationError{Field: model.FieldName, Message: "the app has no name", Missing: true}, "the app has no name"},
 		"secrets":               {&model.ValidationError{Field: model.FieldSecrets, Message: "bad"}, "secrets: bad"},
-		"no containers":         {&model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "containers: give at least one"},
+		"no containers":         {&model.ValidationError{Field: model.FieldContainers, Message: "give at least one container or cron job", Missing: true}, "give at least one container or cron job"},
 		"containers":            {&model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
 		"image":                 {&model.ValidationError{Field: model.FieldImage, Target: "web", Message: "bad"}, "containers: web: image: bad"},
 		"entrypoint":            {&model.ValidationError{Field: model.FieldEntrypoint, Target: "web", Message: "bad"}, "containers: web: entrypoint: bad"},
@@ -2247,13 +2419,17 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 		"pre_start entrypoint":  {&model.ValidationError{Field: model.FieldPreStartEntrypoint, Target: "web", Message: "bad"}, "containers: web: pre_start: entrypoint: bad"},
 		"pre_start command":     {&model.ValidationError{Field: model.FieldPreStartCommand, Target: "web", Message: "bad"}, "containers: web: pre_start: command: bad"},
 		"pre_start user":        {&model.ValidationError{Field: model.FieldPreStartUser, Target: "web", Message: "bad"}, "containers: web: pre_start: user: bad"},
-		"cron no item":          {&model.ValidationError{Field: model.FieldCron, Target: "web", Message: "bad"}, "containers: web: cron: bad"},
-		"cron item":             {&model.ValidationError{Field: model.FieldCron, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: bad"},
-		"cron schedule":         {&model.ValidationError{Field: model.FieldCronSchedule, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: schedule: bad"},
-		"cron schedule no item": {&model.ValidationError{Field: model.FieldCronSchedule, Target: "web", Message: "bad"}, "containers: web: cron: schedule: bad"},
-		"cron entrypoint":       {&model.ValidationError{Field: model.FieldCronEntrypoint, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: entrypoint: bad"},
-		"cron command":          {&model.ValidationError{Field: model.FieldCronCommand, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: command: bad"},
-		"cron user":             {&model.ValidationError{Field: model.FieldCronUser, Target: "web", Item: "nightly", Message: "bad"}, "containers: web: cron: nightly: user: bad"},
+		"cron":                  {&model.ValidationError{Field: model.FieldCron, Message: "bad"}, "cron: bad"},
+		"cron target":           {&model.ValidationError{Field: model.FieldCron, Target: "nightly", Message: "bad"}, "cron: nightly: bad"},
+		"cron image":            {&model.ValidationError{Field: model.FieldCronImage, Target: "nightly", Message: "bad"}, "cron: nightly: image: bad"},
+		"cron schedule":         {&model.ValidationError{Field: model.FieldCronSchedule, Target: "nightly", Message: "bad"}, "cron: nightly: schedule: bad"},
+		"cron entrypoint":       {&model.ValidationError{Field: model.FieldCronEntrypoint, Target: "nightly", Message: "bad"}, "cron: nightly: entrypoint: bad"},
+		"cron command":          {&model.ValidationError{Field: model.FieldCronCommand, Target: "nightly", Message: "bad"}, "cron: nightly: command: bad"},
+		"cron user":             {&model.ValidationError{Field: model.FieldCronUser, Target: "nightly", Message: "bad"}, "cron: nightly: user: bad"},
+		"cron env no item":      {&model.ValidationError{Field: model.FieldCronEnv, Target: "nightly", Message: "bad"}, "cron: nightly: env: bad"},
+		"cron env item":         {&model.ValidationError{Field: model.FieldCronEnv, Target: "nightly", Item: "A", Message: "bad"}, "cron: nightly: env: A: bad"},
+		"cron volumes no item":  {&model.ValidationError{Field: model.FieldCronVolumes, Target: "nightly", Message: "bad"}, "cron: nightly: volumes: bad"},
+		"cron volumes item":     {&model.ValidationError{Field: model.FieldCronVolumes, Target: "nightly", Item: "data", Message: "bad"}, "cron: nightly: volumes: data: bad"},
 		"healthcheck":           {&model.ValidationError{Field: model.FieldHealthcheck, Target: "web", Message: "bad"}, "containers: web: healthcheck: bad"},
 		"healthcheck path":      {&model.ValidationError{Field: model.FieldHealthcheckPath, Target: "web", Message: "bad"}, "containers: web: healthcheck: path: bad"},
 		"healthcheck command":   {&model.ValidationError{Field: model.FieldHealthcheckCommand, Target: "web", Message: "bad"}, "containers: web: healthcheck: command: bad"},
@@ -2310,7 +2486,7 @@ func TestFormatErrorMapsValidationErrorsToYAMLKeys(t *testing.T) {
 		t.Errorf("FormatError(wrappedJoined) = %q, want %q", got, want)
 	}
 	sub1 := &model.ValidationError{Field: model.FieldContainers, Missing: true, Message: "bad"}
-	if got, want := deployfile.FormatError(errors.Join(sub1, ve1)).Error(), "containers: give at least one\ncontainers: web: image: bad"; got != want {
+	if got, want := deployfile.FormatError(errors.Join(sub1, ve1)).Error(), "give at least one container or cron job\ncontainers: web: image: bad"; got != want {
 		t.Errorf("FormatError(substring collision) = %q, want %q", got, want)
 	}
 	emptyMsg := &model.ValidationError{Field: model.FieldContainers, Missing: true, Message: ""}
@@ -2475,7 +2651,7 @@ containers:
 	}
 }
 
-func TestReadShorthandsAndADR0024Merge(t *testing.T) {
+func TestReadShorthandsAndScalarMapMerge(t *testing.T) {
 	t.Run("build shorthand and scalar-vs-map merge", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
 			"api/Dockerfile":    "FROM scratch\n",
@@ -2488,10 +2664,10 @@ func TestReadShorthandsAndADR0024Merge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Read(base): %v", err)
 		}
-		if got := base.Builds["web"]; got.Dockerfile != dir || got.Railpack != "" {
+		if got := base.ContainerBuilds["web"]; got.Dockerfile != dir || got.Railpack != "" {
 			t.Errorf("base web build = %+v, want dockerfile=%s", got, dir)
 		}
-		if got := base.Builds["api"]; got.Railpack != filepath.Join(dir, "rp") || got.Dockerfile != "" {
+		if got := base.ContainerBuilds["api"]; got.Railpack != filepath.Join(dir, "rp") || got.Dockerfile != "" {
 			t.Errorf("base api build = %+v, want railpack=%s", got, filepath.Join(dir, "rp"))
 		}
 
@@ -2499,10 +2675,10 @@ func TestReadShorthandsAndADR0024Merge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Read(prod): %v", err)
 		}
-		if got := prod.Builds["web"]; got.Railpack != filepath.Join(dir, "rp") || got.Dockerfile != "" {
+		if got := prod.ContainerBuilds["web"]; got.Railpack != filepath.Join(dir, "rp") || got.Dockerfile != "" {
 			t.Errorf("prod web build = %+v, want railpack=%s", got, filepath.Join(dir, "rp"))
 		}
-		if got := prod.Builds["api"]; got.Dockerfile != filepath.Join(dir, "api") || got.Railpack != "" {
+		if got := prod.ContainerBuilds["api"]; got.Dockerfile != filepath.Join(dir, "api") || got.Railpack != "" {
 			t.Errorf("prod api build = %+v, want dockerfile=%s", got, filepath.Join(dir, "api"))
 		}
 
@@ -2510,10 +2686,10 @@ func TestReadShorthandsAndADR0024Merge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Read(img): %v", err)
 		}
-		if _, hasBuild := img.Builds["web"]; hasBuild || img.App.Containers[1].Image != "nginx:1" {
+		if _, hasBuild := img.ContainerBuilds["web"]; hasBuild || img.App.Containers[1].Image != "nginx:1" {
 			t.Errorf("img web: hasBuild=%t container=%+v", hasBuild, img.App.Containers[1])
 		}
-		if got := img.Builds["api"]; got.Dockerfile != filepath.Join(dir, "api") || got.Railpack != "" {
+		if got := img.ContainerBuilds["api"]; got.Dockerfile != filepath.Join(dir, "api") || got.Railpack != "" {
 			t.Errorf("img api build = %+v, want dockerfile=%s", got, filepath.Join(dir, "api"))
 		}
 	})
@@ -2619,8 +2795,8 @@ containers:
 		t.Fatalf("prod containers = %+v, want only web", prod.App.Containers)
 	}
 	web := prod.App.Containers[0]
-	if web.Image != "" || prod.Builds["web"].Dockerfile != dir {
-		t.Errorf("web image/build = %q / %+v, want dockerfile=%s", web.Image, prod.Builds["web"], dir)
+	if web.Image != "" || prod.ContainerBuilds["web"].Dockerfile != dir {
+		t.Errorf("web image/build = %q / %+v, want dockerfile=%s", web.Image, prod.ContainerBuilds["web"], dir)
 	}
 	if web.Port != 0 || web.Replicas != 1 || web.Strategy != model.StrategyDefault || web.StopDelay != 0 {
 		t.Errorf("web cleared fields = port:%d replicas:%d strategy:%d stopDelay:%d, want 0/1/default/0", web.Port, web.Replicas, web.Strategy, web.StopDelay)
@@ -2639,8 +2815,8 @@ containers:
 	}
 
 	for _, env := range []string{"dropall", "nullall"} {
-		if _, err := deployfile.Read(dir, env); err == nil || !strings.Contains(err.Error(), "containers: give at least one") {
-			t.Errorf("Read(%s) = %v, want containers: give at least one", env, err)
+		if _, err := deployfile.Read(dir, env); err == nil || !strings.Contains(err.Error(), "give at least one container or cron job") {
+			t.Errorf("Read(%s) = %v, want give at least one container or cron job", env, err)
 		}
 	}
 }
@@ -2787,6 +2963,539 @@ containers:
 				_, err := deployfile.Read(dir, "prod")
 				if err == nil || !strings.HasPrefix(err.Error(), filepath.Join(dir, "deploy.prod.yaml")+": ") {
 					t.Errorf("Read = %v, want failure on deploy.prod.yaml", err)
+				}
+			})
+		}
+	})
+}
+
+func TestReadTopLevelCronFromInheritanceAndCronOnlyApps(t *testing.T) {
+	t.Run("from inherits image/build, env, volumes, and user (not entrypoint/command) with tristate null clearing", func(t *testing.T) {
+		dir := appFiles(t, map[string]string{
+			"api/Dockerfile":    "FROM scratch\n",
+			"report/Dockerfile": "FROM scratch\n",
+			deployfile.FileName: `project: acme
+environment: staging
+name: shop
+secrets: [DB_PASS, EXTRA_KEY]
+containers:
+  api:
+    build: ./api
+    port: 3000
+    entrypoint: [/bin/server]
+    command: [--listen, ":3000"]
+    user: "1000:1000"
+    env:
+      KEEP: from-api
+      OVERRIDE: from-api
+      DROP_ME: from-api
+      SECRET_VAR: {secret: DB_PASS}
+    volumes:
+      uploads: /app/uploads
+      cache: /app/cache
+      keepvol: /app/keep
+cron:
+  inherit-all:
+    from: api
+    schedule: "0 3 * * *"
+    command: [bin/cleanup]
+  partial-overrides:
+    from: api
+    schedule: "0 4 * * *"
+    entrypoint: [bin/job]
+    user: 0
+    env:
+      OVERRIDE: from-cron
+      DROP_ME: null
+      ADDED: {secret: EXTRA_KEY}
+    volumes:
+      uploads: /cron/uploads
+      cache: null
+      extra: /cron/extra
+  cleared-maps:
+    from: api
+    schedule: "0 5 * * *"
+    command: [bin/bare]
+    user: null
+    env: null
+    volumes: null
+  empty-maps:
+    from: api
+    schedule: "0 6 * * *"
+    command: [bin/empty]
+    env: {}
+    volumes: {}
+  api:
+    build: ./report
+    schedule: "0 7 * * *"
+  standalone-img:
+    image: curlimages/curl:8.11.0
+    schedule: "*/5 * * * *"
+    env:
+      A: "1"
+      B: null
+    volumes:
+      logs: /logs
+      gone: null
+`,
+		})
+		spec, err := deployfile.Read(dir, "")
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if got := spec.ContainerBuilds["api"].Dockerfile; got != filepath.Join(dir, "api") {
+			t.Errorf("ContainerBuilds[api] = %+v", spec.ContainerBuilds["api"])
+		}
+		if got := spec.CronBuilds["api"].Dockerfile; got != filepath.Join(dir, "report") {
+			t.Errorf("CronBuilds[api] = %+v, want report Dockerfile", spec.CronBuilds["api"])
+		}
+		if len(spec.CronBuilds) != 1 {
+			t.Errorf("CronBuilds = %+v, want only standalone build api", spec.CronBuilds)
+		}
+		wantFrom := map[string]string{
+			"cleared-maps":      "api",
+			"empty-maps":        "api",
+			"inherit-all":       "api",
+			"partial-overrides": "api",
+		}
+		if !maps.Equal(spec.CronFrom, wantFrom) {
+			t.Errorf("CronFrom = %+v, want %+v", spec.CronFrom, wantFrom)
+		}
+		byName := map[string]model.Cron{}
+		for _, cr := range spec.App.Cron {
+			byName[cr.Name] = cr
+		}
+		gid1000 := int64(1000)
+		wantUser1000 := &model.User{ID: 1000, Group: &gid1000}
+
+		ia := byName["inherit-all"]
+		if ia.Image != "" || ia.Entrypoint != nil || !slices.Equal(ia.Command, []string{"bin/cleanup"}) {
+			t.Errorf("inherit-all cmd = %+v", ia)
+		}
+		if !reflect.DeepEqual(ia.User, wantUser1000) {
+			t.Errorf("inherit-all user = %+v, want 1000:1000", ia.User)
+		}
+		wantBaseEnv := map[string]model.Value{
+			"KEEP": {Value: "from-api"}, "OVERRIDE": {Value: "from-api"},
+			"DROP_ME": {Value: "from-api"}, "SECRET_VAR": {Secret: "DB_PASS"},
+		}
+		if !maps.Equal(ia.Env, wantBaseEnv) {
+			t.Errorf("inherit-all env = %+v, want %+v", ia.Env, wantBaseEnv)
+		}
+		wantBaseVols := []model.Volume{
+			{Name: "cache", Path: "/app/cache"}, {Name: "keepvol", Path: "/app/keep"}, {Name: "uploads", Path: "/app/uploads"},
+		}
+		if !reflect.DeepEqual(ia.Volumes, wantBaseVols) {
+			t.Errorf("inherit-all volumes = %+v, want %+v", ia.Volumes, wantBaseVols)
+		}
+
+		po := byName["partial-overrides"]
+		if !slices.Equal(po.Entrypoint, []string{"bin/job"}) || po.Command != nil {
+			t.Errorf("partial-overrides entrypoint/command = %q / %q", po.Entrypoint, po.Command)
+		}
+		if po.User == nil || po.User.ID != 0 || po.User.Group != nil {
+			t.Errorf("partial-overrides user = %+v, want 0", po.User)
+		}
+		wantPOEnv := map[string]model.Value{
+			"KEEP": {Value: "from-api"}, "OVERRIDE": {Value: "from-cron"},
+			"SECRET_VAR": {Secret: "DB_PASS"}, "ADDED": {Secret: "EXTRA_KEY"},
+		}
+		if !maps.Equal(po.Env, wantPOEnv) {
+			t.Errorf("partial-overrides env = %+v, want %+v", po.Env, wantPOEnv)
+		}
+		wantPOVols := []model.Volume{
+			{Name: "extra", Path: "/cron/extra"}, {Name: "keepvol", Path: "/app/keep"}, {Name: "uploads", Path: "/cron/uploads"},
+		}
+		if !reflect.DeepEqual(po.Volumes, wantPOVols) {
+			t.Errorf("partial-overrides volumes = %+v, want %+v", po.Volumes, wantPOVols)
+		}
+
+		cm := byName["cleared-maps"]
+		if !reflect.DeepEqual(cm.User, wantUser1000) {
+			t.Errorf("cleared-maps user = %+v, want inherited 1000:1000", cm.User)
+		}
+		if len(cm.Env) != 0 || len(cm.Volumes) != 0 {
+			t.Errorf("cleared-maps env=%+v volumes=%+v, want both empty", cm.Env, cm.Volumes)
+		}
+
+		em := byName["empty-maps"]
+		if !maps.Equal(em.Env, wantBaseEnv) || !reflect.DeepEqual(em.Volumes, wantBaseVols) {
+			t.Errorf("empty-maps env=%+v volumes=%+v, want inherited", em.Env, em.Volumes)
+		}
+
+		sa := byName["api"]
+		if sa.Image != "" || sa.Entrypoint != nil || sa.Command != nil || sa.User != nil {
+			t.Errorf("standalone build cron api = %+v", sa)
+		}
+		si := byName["standalone-img"]
+		if si.Image != "curlimages/curl:8.11.0" || !maps.Equal(si.Env, map[string]model.Value{"A": {Value: "1"}}) || !reflect.DeepEqual(si.Volumes, []model.Volume{{Name: "logs", Path: "/logs"}}) {
+			t.Errorf("standalone image cron = %+v", si)
+		}
+	})
+
+	t.Run("environment overrides flow through from: inheritance and switch sources cleanly", func(t *testing.T) {
+		dir := appFiles(t, map[string]string{
+			deployfile.FileName: `project: acme
+environment: staging
+name: shop
+containers:
+  api:
+    image: api:staging
+    user: "1000:1000"
+    env:
+      ENV: staging
+      DEBUG: "1"
+    volumes:
+      data: /staging
+cron:
+  cleanup:
+    from: api
+    schedule: "0 3 * * *"
+    command: [cleanup]
+  seed:
+    from: api
+    schedule: "0 6 * * *"
+    command: [seed]
+`,
+			"deploy.prod.yaml": `environment: prod
+containers:
+  api:
+    image: api:prod
+    user: 2000
+    env:
+      ENV: prod
+    volumes:
+      data: /prod
+cron:
+  cleanup:
+    env:
+      DEBUG: null
+  seed: null
+`,
+			"deploy.switch.yaml": `environment: switch
+cron:
+  cleanup:
+    from: null
+    image: busybox:1
+    command: null
+  seed: null
+`,
+			"deploy.dropcontainer.yaml": `environment: drop
+containers:
+  api: null
+cron:
+  seed: null
+`,
+			"deploy.crononly.yaml": `environment: crononly
+containers: null
+cron:
+  cleanup:
+    from: null
+    image: busybox:1
+  seed: null
+`,
+		})
+		prod, err := deployfile.Read(dir, "prod")
+		if err != nil {
+			t.Fatalf("Read(prod): %v", err)
+		}
+		if len(prod.App.Cron) != 1 || prod.App.Cron[0].Name != "cleanup" {
+			t.Fatalf("prod cron = %+v, want only cleanup", prod.App.Cron)
+		}
+		cl := prod.App.Cron[0]
+		if cl.Image != "api:prod" || cl.User == nil || cl.User.ID != 2000 || cl.User.Group != nil {
+			t.Errorf("prod cleanup = %+v", cl)
+		}
+		if !maps.Equal(cl.Env, map[string]model.Value{"ENV": {Value: "prod"}}) {
+			t.Errorf("prod cleanup env = %+v, want only ENV=prod", cl.Env)
+		}
+		if !reflect.DeepEqual(cl.Volumes, []model.Volume{{Name: "data", Path: "/prod"}}) {
+			t.Errorf("prod cleanup volumes = %+v", cl.Volumes)
+		}
+
+		sw, err := deployfile.Read(dir, "switch")
+		if err != nil {
+			t.Fatalf("Read(switch): %v", err)
+		}
+		if len(sw.CronFrom) != 0 || sw.App.Cron[0].Image != "busybox:1" || sw.App.Cron[0].Command != nil || sw.App.Cron[0].User != nil || len(sw.App.Cron[0].Env) != 0 || len(sw.App.Cron[0].Volumes) != 0 {
+			t.Errorf("switch cleanup = %+v, CronFrom=%+v", sw.App.Cron[0], sw.CronFrom)
+		}
+
+		if _, err := deployfile.Read(dir, "dropcontainer"); err == nil || !strings.Contains(err.Error(), `cron: cleanup: from: unknown container "api"`) {
+			t.Errorf("Read(dropcontainer) = %v, want unknown container api", err)
+		}
+
+		co, err := deployfile.Read(dir, "crononly")
+		if err != nil {
+			t.Fatalf("Read(crononly): %v", err)
+		}
+		if len(co.App.Containers) != 0 || len(co.App.Cron) != 1 || co.App.Cron[0].Image != "busybox:1" {
+			t.Errorf("crononly = containers:%+v cron:%+v", co.App.Containers, co.App.Cron)
+		}
+	})
+
+	t.Run("cron-only app without containers section and with cron: null/empty on container app", func(t *testing.T) {
+		cronOnly := appDir(t, "name: nightly\ncron:\n  backup:\n    image: alpine:3\n    schedule: '0 2 * * *'\n")
+		spec, err := deployfile.Read(cronOnly, "")
+		if err != nil {
+			t.Fatalf("Read(cronOnly): %v", err)
+		}
+		if len(spec.App.Containers) != 0 || len(spec.App.Cron) != 1 || spec.App.Cron[0].Name != "backup" {
+			t.Errorf("cronOnly = %+v", spec.App)
+		}
+		for name, yamlText := range map[string]string{
+			"cron null":  "name: shop\ncontainers: {web: {image: nginx}}\ncron: null\n",
+			"cron empty": "name: shop\ncontainers: {web: {image: nginx}}\ncron: {}\n",
+		} {
+			s, err := deployfile.Read(appDir(t, yamlText), "")
+			if err != nil || len(s.App.Cron) != 0 {
+				t.Errorf("%s: err=%v cron=%+v", name, err, s)
+			}
+		}
+	})
+
+	t.Run("from inheritance catches mount-path collision between inherited and cron volume", func(t *testing.T) {
+		dir := appDir(t, `name: shop
+containers:
+  api:
+    image: api:1
+    volumes:
+      uploads: /data
+cron:
+  job:
+    from: api
+    schedule: "0 3 * * *"
+    command: [run]
+    volumes:
+      other: /data
+`)
+		if _, err := deployfile.Read(dir, ""); err == nil || !strings.Contains(err.Error(), "cron: job: volumes: uploads: /data is other's already") {
+			t.Errorf("Read = %v, want mount-path collision error", err)
+		}
+	})
+
+	t.Run("cross-file tristate env and volumes clearing and railpack cron build", func(t *testing.T) {
+		dir := appFiles(t, map[string]string{
+			"rp/notes.txt": "railpack source\n",
+			deployfile.FileName: `project: acme
+environment: staging
+name: shop
+containers:
+  api:
+    image: api:1
+    env: {A: "1", B: "2"}
+    volumes: {data: /data, cache: /cache}
+cron:
+  cleanup:
+    from: api
+    schedule: "0 3 * * *"
+    command: [cleanup]
+    env: {C: "3"}
+    volumes: {logs: /logs}
+  report:
+    build: {railpack: ./rp}
+    schedule: "0 4 * * *"
+`,
+			"deploy.clear.yaml": `environment: clear
+cron:
+  cleanup:
+    env: null
+    volumes: null
+`,
+		})
+		cleared, err := deployfile.Read(dir, "clear")
+		if err != nil {
+			t.Fatalf("Read(clear): %v", err)
+		}
+		if len(cleared.App.Cron) != 2 {
+			t.Fatalf("cron = %+v, want 2 jobs", cleared.App.Cron)
+		}
+		if cl := cleared.App.Cron[0]; cl.Name != "cleanup" || len(cl.Env) != 0 || len(cl.Volumes) != 0 {
+			t.Errorf("cleanup after cross-file null clear = env:%+v volumes:%+v, want empty", cl.Env, cl.Volumes)
+		}
+		if got := cleared.CronBuilds["report"]; got.Railpack != filepath.Join(dir, "rp") || got.Dockerfile != "" {
+			t.Errorf("CronBuilds[report] = %+v, want railpack=%s", got, filepath.Join(dir, "rp"))
+		}
+	})
+
+	t.Run("per-file strict validation across merge and alias cycle safety", func(t *testing.T) {
+		const validCron = "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *'}}\n"
+		for name, tc := range map[string]struct {
+			base, env, want string
+		}{
+			"bad cron env list in base cleared by env null": {
+				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: {BAD: [1, 2]}}}\n",
+				env:  "cron: {job: {env: null}}\n",
+				want: "deploy.yaml:",
+			},
+			"bad cron env key with control chars sanitized": {
+				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: {\"\\e[31mBAD\\n\": [1, 2]}}}\n",
+				want: `"\x1b[31mBAD\n": give a value`,
+			},
+			"bad cron env secret map in base overridden by env": {
+				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: {BAD: {secret: ''}}}}\n",
+				env:  "cron: {job: {env: {BAD: ok}}}\n",
+				want: "deploy.yaml:",
+			},
+			"bad cron volumes type in base cleared by env null": {
+				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', volumes: {data: 123}}}\n",
+				env:  "cron: {job: {volumes: null}}\n",
+				want: "deploy.yaml:",
+			},
+			"bad cron field in env file": {
+				base: validCron,
+				env:  "cron: {job: {concurrency: forbid}}\n",
+				want: "deploy.prod.yaml:",
+			},
+			"bad cron env list in env file": {
+				base: validCron,
+				env:  "cron: {job: {env: {BAD: [1, 2]}}}\n",
+				want: "deploy.prod.yaml:",
+			},
+			"self-referential cron job merge": {
+				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: &j {<<: *j}}\n",
+				want: "holds itself",
+			},
+			"self-referential cron env": {
+				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', env: &e {A: *e}}}\n",
+				want: "give a value",
+			},
+			"self-referential cron volumes merge": {
+				base: "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *', volumes: &v {<<: *v}}}\n",
+				want: "holds itself",
+			},
+			"duplicate key in cron job": {
+				base: "project: acme\nenvironment: main\nname: shop\ncron:\n  job:\n    image: alpine:3\n    schedule: '0 3 * * *'\n    schedule: '0 4 * * *'\n",
+				want: "given twice",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				files := map[string]string{deployfile.FileName: tc.base}
+				envName := ""
+				if tc.env != "" {
+					files["deploy.prod.yaml"] = tc.env
+					envName = "prod"
+				}
+				dir := appFiles(t, files)
+				if _, err := deployfile.Read(dir, envName); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("Read = %v, want substring %q", err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("tristate partitions, empty string env, volume swaps, mutation isolation, standalone build refusals", func(t *testing.T) {
+		dir := appFiles(t, map[string]string{
+			deployfile.FileName: `project: acme
+environment: main
+name: shop
+containers:
+  api:
+    image: ghcr.io/acme/api:1
+    user: "1000:1000"
+    env: {EMPTY_ME: was-set, DROP_ME: gone, NULL_STR: old}
+    volumes: {v1: /a, v2: /b}
+cron:
+  swap:
+    from: api
+    schedule: "0 3 * * *"
+    command: [run]
+    env: {EMPTY_ME: "", DROP_ME: null, NULL_STR: "null"}
+    volumes: {v1: /b, v2: /a}
+  rebind:
+    from: api
+    schedule: "0 4 * * *"
+    command: [run]
+    volumes: {v1: null, v3: /a}
+  cleared:
+    from: api
+    schedule: "0 5 * * *"
+    command: [run]
+    env: null
+    volumes: null
+`,
+			"deploy.keepclear.yaml": `cron:
+  cleared:
+    schedule: "0 6 * * *"
+`,
+			"deploy.reinherit.yaml": `cron:
+  cleared:
+    env: {NEW: "1"}
+    volumes: {v3: /c}
+`,
+			"deploy.dropcmd.yaml": `cron:
+  swap:
+    command: null
+`,
+			"deploy.dropboth.yaml": `containers: {api: null, side: {image: alpine:3}}
+cron: {swap: null, rebind: null, cleared: null}
+`,
+		})
+
+		spec, err := deployfile.Read(dir, "")
+		if err != nil {
+			t.Fatalf("Read base: %v", err)
+		}
+		byName := map[string]model.Cron{}
+		for _, cr := range spec.App.Cron {
+			byName[cr.Name] = cr
+		}
+		sw := byName["swap"]
+		if v, ok := sw.Env["EMPTY_ME"]; !ok || v.Value != "" {
+			t.Errorf("swap EMPTY_ME = %+v (%t), want empty string", v, ok)
+		}
+		if _, ok := sw.Env["DROP_ME"]; ok {
+			t.Errorf("swap DROP_ME should be unset: %+v", sw.Env)
+		}
+		if v := sw.Env["NULL_STR"]; v.Value != "null" {
+			t.Errorf("swap NULL_STR = %+v, want literal \"null\"", v)
+		}
+		if want := []model.Volume{{Name: "v1", Path: "/b"}, {Name: "v2", Path: "/a"}}; !reflect.DeepEqual(sw.Volumes, want) {
+			t.Errorf("swap volumes = %+v, want %+v", sw.Volumes, want)
+		}
+		if want := []model.Volume{{Name: "v2", Path: "/b"}, {Name: "v3", Path: "/a"}}; !reflect.DeepEqual(byName["rebind"].Volumes, want) {
+			t.Errorf("rebind volumes = %+v, want %+v", byName["rebind"].Volumes, want)
+		}
+
+		sw.User.ID = 0
+		*sw.User.Group = 0
+		sw.Env["EMPTY_ME"] = model.Value{Value: "mutated"}
+		if spec.App.Containers[0].User.ID != 1000 || *spec.App.Containers[0].User.Group != 1000 || spec.App.Containers[0].Env["EMPTY_ME"].Value != "was-set" {
+			t.Errorf("mutating cron job leaked into source container: %+v", spec.App.Containers[0])
+		}
+
+		kept, err := deployfile.Read(dir, "keepclear")
+		if err != nil {
+			t.Fatalf("Read keepclear: %v", err)
+		}
+		if len(kept.App.Cron[0].Env) != 0 || len(kept.App.Cron[0].Volumes) != 0 {
+			t.Errorf("keepclear cleared = env:%+v vols:%+v, want empty", kept.App.Cron[0].Env, kept.App.Cron[0].Volumes)
+		}
+
+		reinh, err := deployfile.Read(dir, "reinherit")
+		if err != nil {
+			t.Fatalf("Read reinherit: %v", err)
+		}
+		if reinh.App.Cron[0].Env["EMPTY_ME"].Value != "was-set" || reinh.App.Cron[0].Env["NEW"].Value != "1" || len(reinh.App.Cron[0].Volumes) != 3 {
+			t.Errorf("reinherit cleared = env:%+v vols:%+v, want inherited + new", reinh.App.Cron[0].Env, reinh.App.Cron[0].Volumes)
+		}
+
+		if _, err := deployfile.Read(dir, "dropcmd"); err == nil || !strings.Contains(err.Error(), "cron: swap: give entrypoint or command when using from") {
+			t.Errorf("dropcmd = %v, want entrypoint/command refusal", err)
+		}
+		if dropped, err := deployfile.Read(dir, "dropboth"); err != nil || len(dropped.App.Cron) != 0 {
+			t.Errorf("dropboth = %+v, %v; want 0 cron jobs", dropped, err)
+		}
+
+		for name, yamlDoc := range map[string]string{
+			"missing dockerfile":  "project: acme\nenvironment: main\nname: shop\ncron: {job: {build: ./missing-dir, schedule: '0 3 * * *'}}\n",
+			"empty build map":     "project: acme\nenvironment: main\nname: shop\ncron: {job: {build: {}, schedule: '0 3 * * *'}}\n",
+			"both builders":       "project: acme\nenvironment: main\nname: shop\ncron: {job: {build: {dockerfile: ., railpack: .}, schedule: '0 3 * * *'}}\n",
+			"cron-only with proxy": "project: acme\nenvironment: main\nname: shop\ncron: {job: {image: alpine:3, schedule: '0 3 * * *'}}\nproxy: {site: {host: a.example.com, to: job}}\n",
+		} {
+			t.Run(name, func(t *testing.T) {
+				if _, err := deployfile.Read(appFiles(t, map[string]string{deployfile.FileName: yamlDoc}), ""); err == nil {
+					t.Errorf("%s: Read succeeded, want error", name)
 				}
 			})
 		}

@@ -39,10 +39,13 @@ const (
 	FieldPreStartCommand
 	FieldPreStartUser
 	FieldCron
+	FieldCronImage
 	FieldCronSchedule
 	FieldCronEntrypoint
 	FieldCronCommand
 	FieldCronUser
+	FieldCronEnv
+	FieldCronVolumes
 	FieldHealthcheck
 	FieldHealthcheckPath
 	FieldHealthcheckCommand
@@ -65,6 +68,8 @@ func (e *ValidationError) Error() string {
 		switch e.Field {
 		case FieldRoutes, FieldRouteHost, FieldRouteDefaultHost, FieldRoutePaths:
 			kind = "route "
+		case FieldCron, FieldCronImage, FieldCronSchedule, FieldCronEntrypoint, FieldCronCommand, FieldCronUser, FieldCronEnv, FieldCronVolumes:
+			kind = "cron "
 		}
 		parts = append(parts, kind+safeLabel(e.Target))
 	}
@@ -140,15 +145,24 @@ func (e *ValidationError) fieldLabel() string {
 	case FieldPreStartUser:
 		return "pre-start: user"
 	case FieldCron:
+		if e.Target != "" {
+			return ""
+		}
 		return "cron"
+	case FieldCronImage:
+		return "image"
 	case FieldCronSchedule:
-		return "cron schedule"
+		return "schedule"
 	case FieldCronEntrypoint:
-		return "cron entrypoint"
+		return "entrypoint"
 	case FieldCronCommand:
-		return "cron command"
+		return "command"
 	case FieldCronUser:
-		return "cron user"
+		return "user"
+	case FieldCronEnv:
+		return "env"
+	case FieldCronVolumes:
+		return "volumes"
 	case FieldHealthcheck:
 		return "healthcheck"
 	case FieldHealthcheckPath:
@@ -305,8 +319,8 @@ func (a App) CheckFields() error {
 			return &ValidationError{Field: part.field, Message: err.Error()}
 		}
 	}
-	if len(a.Containers) == 0 {
-		return &ValidationError{Field: FieldContainers, Message: "the app has no containers", Missing: true}
+	if len(a.Containers) == 0 && len(a.Cron) == 0 {
+		return &ValidationError{Field: FieldContainers, Message: "give at least one container or cron job", Missing: true}
 	}
 	for _, s := range slices.Sorted(maps.Keys(a.Secrets)) {
 		if err := CheckEnvName(s); err != nil {
@@ -333,33 +347,11 @@ func (a App) CheckFields() error {
 		if c.Replicas < 1 {
 			return &ValidationError{Field: FieldReplicas, Target: c.Name, Message: "must be at least 1"}
 		}
-		for _, variable := range slices.Sorted(maps.Keys(c.Env)) {
-			if err := CheckEnvName(variable); err != nil {
-				return &ValidationError{Field: FieldEnv, Target: c.Name, Message: err.Error()}
-			}
-			v := c.Env[variable]
-			if v.Value != "" && v.Secret != "" {
-				return &ValidationError{Field: FieldEnv, Target: c.Name, Item: variable, Message: "give a value, or a secret, not both"}
-			}
-			if v.Secret != "" {
-				if _, ok := a.Secrets[v.Secret]; !ok {
-					return &ValidationError{Field: FieldEnv, Target: c.Name, Item: variable, Message: fmt.Sprintf("the secret %q isn't in secrets", v.Secret)}
-				}
-			}
+		if err := checkEnv(c.Name, c.Env, a.Secrets, FieldEnv); err != nil {
+			return err
 		}
-		for j, v := range c.Volumes {
-			if err := CheckName(v.Name); err != nil {
-				return &ValidationError{Field: FieldVolumes, Target: c.Name, Message: err.Error()}
-			}
-			if slices.ContainsFunc(c.Volumes[:j], func(other Volume) bool { return other.Name == v.Name }) {
-				return &ValidationError{Field: FieldVolumes, Target: c.Name, Item: v.Name, Message: "is listed twice"}
-			}
-			if !path.IsAbs(v.Path) || path.Clean(v.Path) != v.Path || v.Path == "/" {
-				return &ValidationError{Field: FieldVolumes, Target: c.Name, Item: v.Name, Message: "give the directory's absolute path in the container"}
-			}
-			if idx := slices.IndexFunc(c.Volumes[:j], func(other Volume) bool { return other.Path == v.Path }); idx >= 0 {
-				return &ValidationError{Field: FieldVolumes, Target: c.Name, Item: v.Name, Message: fmt.Sprintf("%s is %s's already", v.Path, c.Volumes[idx].Name)}
-			}
+		if err := checkVolumes(c.Name, c.Volumes, FieldVolumes); err != nil {
+			return err
 		}
 		if len(c.Volumes) > 0 && c.Replicas > 1 {
 			return &ValidationError{Field: FieldReplicas, Target: c.Name, Message: "a container with volumes runs as one replica"}
@@ -371,24 +363,6 @@ func (a App) CheckFields() error {
 		}
 		if c.PreStart != nil {
 			if err := checkCommand(c.Name, "", *c.PreStart, true, FieldPreStart, FieldPreStartEntrypoint, FieldPreStartCommand, FieldPreStartUser); err != nil {
-				return err
-			}
-		}
-		for j, cron := range c.Cron {
-			if err := CheckName(cron.Name); err != nil {
-				return &ValidationError{Field: FieldCron, Target: c.Name, Message: err.Error()}
-			}
-			if slices.ContainsFunc(c.Cron[:j], func(other Cron) bool { return other.Name == cron.Name }) {
-				return &ValidationError{Field: FieldCron, Target: c.Name, Item: cron.Name, Message: "is listed twice"}
-			}
-			if strings.ContainsFunc(cron.Schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
-				return &ValidationError{Field: FieldCronSchedule, Target: c.Name, Item: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
-			}
-			fields := strings.Fields(cron.Schedule)
-			if len(fields) != 5 || slices.ContainsFunc(fields, func(f string) bool { return !scheduleField.MatchString(f) }) {
-				return &ValidationError{Field: FieldCronSchedule, Target: c.Name, Item: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
-			}
-			if err := checkCommand(c.Name, cron.Name, cron.Command, true, FieldCron, FieldCronEntrypoint, FieldCronCommand, FieldCronUser); err != nil {
 				return err
 			}
 		}
@@ -414,6 +388,33 @@ func (a App) CheckFields() error {
 			return &ValidationError{Field: FieldStopDelay, Target: c.Name, Message: "can't be negative"}
 		}
 		containers[c.Name] = c
+	}
+	for i, cron := range a.Cron {
+		if err := CheckName(cron.Name); err != nil {
+			return &ValidationError{Field: FieldCron, Message: err.Error()}
+		}
+		if slices.ContainsFunc(a.Cron[:i], func(other Cron) bool { return other.Name == cron.Name }) {
+			return &ValidationError{Field: FieldCron, Message: fmt.Sprintf("%s is the name of two cron jobs", cron.Name)}
+		}
+		if strings.ContainsFunc(cron.Image, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return &ValidationError{Field: FieldCronImage, Target: cron.Name, Message: fmt.Sprintf("%q isn't an image's name", cron.Image)}
+		}
+		if strings.ContainsFunc(cron.Schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
+			return &ValidationError{Field: FieldCronSchedule, Target: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
+		}
+		fields := strings.Fields(cron.Schedule)
+		if len(fields) != 5 || slices.ContainsFunc(fields, func(f string) bool { return !scheduleField.MatchString(f) }) {
+			return &ValidationError{Field: FieldCronSchedule, Target: cron.Name, Message: `give a crontab expression of five fields, such as "*/5 * * * *"`}
+		}
+		if err := checkCommand(cron.Name, "", Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, false, FieldNone, FieldCronEntrypoint, FieldCronCommand, FieldCronUser); err != nil {
+			return err
+		}
+		if err := checkEnv(cron.Name, cron.Env, a.Secrets, FieldCronEnv); err != nil {
+			return err
+		}
+		if err := checkVolumes(cron.Name, cron.Volumes, FieldCronVolumes); err != nil {
+			return err
+		}
 	}
 	hosts := map[string]string{}
 	for i, r := range a.Routes {
@@ -452,6 +453,42 @@ func (a App) CheckFields() error {
 			if c.Port == 0 {
 				return &ValidationError{Field: FieldRoutePaths, Target: r.Name, Item: p.Path, Message: fmt.Sprintf("container %s has no port", c.Name)}
 			}
+		}
+	}
+	return nil
+}
+
+func checkEnv(target string, env map[string]Value, secrets map[string]string, field Field) error {
+	for _, variable := range slices.Sorted(maps.Keys(env)) {
+		if err := CheckEnvName(variable); err != nil {
+			return &ValidationError{Field: field, Target: target, Message: err.Error()}
+		}
+		v := env[variable]
+		if v.Value != "" && v.Secret != "" {
+			return &ValidationError{Field: field, Target: target, Item: variable, Message: "give a value, or a secret, not both"}
+		}
+		if v.Secret != "" {
+			if _, ok := secrets[v.Secret]; !ok {
+				return &ValidationError{Field: field, Target: target, Item: variable, Message: fmt.Sprintf("the secret %q isn't in secrets", v.Secret)}
+			}
+		}
+	}
+	return nil
+}
+
+func checkVolumes(target string, volumes []Volume, field Field) error {
+	for j, v := range volumes {
+		if err := CheckName(v.Name); err != nil {
+			return &ValidationError{Field: field, Target: target, Message: err.Error()}
+		}
+		if slices.ContainsFunc(volumes[:j], func(other Volume) bool { return other.Name == v.Name }) {
+			return &ValidationError{Field: field, Target: target, Item: v.Name, Message: "is listed twice"}
+		}
+		if !path.IsAbs(v.Path) || path.Clean(v.Path) != v.Path || v.Path == "/" {
+			return &ValidationError{Field: field, Target: target, Item: v.Name, Message: "give the directory's absolute path in the container"}
+		}
+		if idx := slices.IndexFunc(volumes[:j], func(other Volume) bool { return other.Path == v.Path }); idx >= 0 {
+			return &ValidationError{Field: field, Target: target, Item: v.Name, Message: fmt.Sprintf("%s is %s's already", v.Path, volumes[idx].Name)}
 		}
 	}
 	return nil

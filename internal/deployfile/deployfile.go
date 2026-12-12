@@ -32,10 +32,12 @@ const (
 )
 
 type File struct {
-	App     model.App
-	Builds  map[string]Build
-	Secrets []string
-	Dir     string
+	App             model.App
+	ContainerBuilds map[string]Build
+	CronBuilds      map[string]Build
+	CronFrom        map[string]string
+	Secrets         []string
+	Dir             string
 }
 
 type Build struct {
@@ -366,6 +368,144 @@ func (m *pathMap) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+type fromString struct {
+	strictString
+}
+
+func (f *fromString) UnmarshalYAML(value *yaml.Node) error {
+	s, err := unmarshalNonEmptyString(value, "a container name", "from can't be empty")
+	if err != nil {
+		return err
+	}
+	f.strictString = s
+	return nil
+}
+
+type scheduleString struct {
+	strictString
+}
+
+func (sc *scheduleString) UnmarshalYAML(value *yaml.Node) error {
+	s, err := unmarshalNonEmptyString(value, "a cron schedule", "schedule can't be empty")
+	if err != nil {
+		return err
+	}
+	sc.strictString = s
+	return nil
+}
+
+type cronEnv struct {
+	cleared bool
+	values  map[string]yaml.Node
+}
+
+func (e *cronEnv) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*e = cronEnv{cleared: true}
+		return nil
+	}
+	if v.Kind != yaml.MappingNode {
+		return yamlTypeError(line, v.Tag, "a map of environment variables")
+	}
+	out := make(map[string]yaml.Node)
+	err := decodeStrictMap(v, func(_ int, key string, val *yaml.Node) error {
+		a := aliased(val)
+		if a != nil && !(a.Kind == yaml.ScalarNode && a.Tag == "!!null") {
+			if _, err := readEnvValue(safeLabel(key), *val); err != nil {
+				return yamlLineError(val.Line, err.Error())
+			}
+		}
+		out[key] = *val
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	*e = cronEnv{values: out}
+	return nil
+}
+
+type cronVolumes struct {
+	cleared bool
+	values  map[string]strictString
+}
+
+func (m *cronVolumes) UnmarshalYAML(value *yaml.Node) error {
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*m = cronVolumes{cleared: true}
+		return nil
+	}
+	out, err := unmarshalNonEmptyStringMap(value, "a map of volumes", "a mount path", "mount path can't be empty")
+	if err != nil {
+		return err
+	}
+	*m = cronVolumes{values: out}
+	return nil
+}
+
+type cronJob struct {
+	present    bool
+	From       fromString
+	Build      *build
+	Image      imageString
+	Schedule   scheduleString
+	Entrypoint commandList
+	Command    commandList
+	User       userValue
+	Env        cronEnv
+	Volumes    cronVolumes
+}
+
+func (j *cronJob) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*j = cronJob{}
+		return nil
+	}
+	if v.Kind != yaml.MappingNode {
+		return yamlTypeError(line, v.Tag, "a cron job")
+	}
+	out := cronJob{present: true}
+	err := decodeStrictMap(v, func(keyLine int, key string, val *yaml.Node) error {
+		switch key {
+		case "from":
+			return out.From.UnmarshalYAML(val)
+		case "build":
+			var b build
+			if err := b.UnmarshalYAML(val); err != nil {
+				return err
+			}
+			out.Build = &b
+			return nil
+		case "image":
+			return out.Image.UnmarshalYAML(val)
+		case "schedule":
+			return out.Schedule.UnmarshalYAML(val)
+		case "entrypoint":
+			return out.Entrypoint.UnmarshalYAML(val)
+		case "command":
+			return out.Command.UnmarshalYAML(val)
+		case "user":
+			return out.User.UnmarshalYAML(val)
+		case "env":
+			return out.Env.UnmarshalYAML(val)
+		case "volumes":
+			return out.Volumes.UnmarshalYAML(val)
+		default:
+			return yamlLineError(keyLine, fmt.Sprintf("field %s not found in cron job", safeLabel(key)))
+		}
+	})
+	if err != nil {
+		return err
+	}
+	*j = out
+	return nil
+}
+
 type route struct {
 	Host        routeHostString `yaml:"host"`
 	DefaultHost *bool           `yaml:"default_host"`
@@ -389,15 +529,12 @@ type file struct {
 		Env         map[string]yaml.Node `yaml:"env"`
 		Volumes     volumeMap            `yaml:"volumes"`
 		PreStart    *command             `yaml:"pre_start"`
-		Cron        map[string]*struct {
-			Schedule string `yaml:"schedule"`
-			command  `yaml:",inline"`
-		} `yaml:"cron"`
-		Healthcheck *healthcheck `yaml:"healthcheck"`
-		Rolling     *bool        `yaml:"rolling"`
-		StopDelay   *int         `yaml:"stop_delay"`
+		Healthcheck *healthcheck         `yaml:"healthcheck"`
+		Rolling     *bool                `yaml:"rolling"`
+		StopDelay   *int                 `yaml:"stop_delay"`
 	} `yaml:"containers"`
-	Proxy   map[string]*route `yaml:"proxy"`
+	Cron    map[string]*cronJob `yaml:"cron"`
+	Proxy   map[string]*route   `yaml:"proxy"`
 	Build   yaml.Node         `yaml:"build"`
 	Secrets []string          `yaml:"secrets"`
 }
@@ -501,7 +638,7 @@ func formatValidationError(ve *model.ValidationError) string {
 		prefix = "secrets"
 	case model.FieldContainers:
 		if ve.Missing {
-			return "containers: give at least one"
+			return "give at least one container or cron job"
 		}
 		prefix = "containers"
 	case model.FieldImage:
@@ -543,15 +680,25 @@ func formatValidationError(ve *model.ValidationError) string {
 	case model.FieldPreStartUser:
 		prefix = containerField(ve.Target, "pre_start: user")
 	case model.FieldCron:
-		prefix = containerItemField(ve.Target, "cron", ve.Item)
+		if ve.Target == "" {
+			prefix = "cron"
+		} else {
+			prefix = "cron: " + safeLabel(ve.Target)
+		}
+	case model.FieldCronImage:
+		prefix = cronField(ve.Target, "image")
 	case model.FieldCronSchedule:
-		prefix = containerItemSubfield(ve.Target, "cron", ve.Item, "schedule")
+		prefix = cronField(ve.Target, "schedule")
 	case model.FieldCronEntrypoint:
-		prefix = containerItemSubfield(ve.Target, "cron", ve.Item, "entrypoint")
+		prefix = cronField(ve.Target, "entrypoint")
 	case model.FieldCronCommand:
-		prefix = containerItemSubfield(ve.Target, "cron", ve.Item, "command")
+		prefix = cronField(ve.Target, "command")
 	case model.FieldCronUser:
-		prefix = containerItemSubfield(ve.Target, "cron", ve.Item, "user")
+		prefix = cronField(ve.Target, "user")
+	case model.FieldCronEnv:
+		prefix = cronItemField(ve.Target, "env", ve.Item)
+	case model.FieldCronVolumes:
+		prefix = cronItemField(ve.Target, "volumes", ve.Item)
 	case model.FieldHealthcheck:
 		prefix = containerField(ve.Target, "healthcheck")
 	case model.FieldHealthcheckPath:
@@ -589,11 +736,18 @@ func containerItemField(container, key, item string) string {
 	return containerField(container, key) + ": " + safeLabel(item)
 }
 
-func containerItemSubfield(container, key, item, sub string) string {
-	if item == "" {
-		return containerField(container, key+": "+sub)
+func cronField(cron, key string) string {
+	if cron == "" {
+		return "cron: " + key
 	}
-	return containerField(container, key) + ": " + safeLabel(item) + ": " + sub
+	return "cron: " + safeLabel(cron) + ": " + key
+}
+
+func cronItemField(cron, key, item string) string {
+	if item == "" {
+		return cronField(cron, key)
+	}
+	return cronField(cron, key) + ": " + safeLabel(item)
 }
 
 func routeField(route, key string) string {
@@ -996,10 +1150,10 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 			if err != nil {
 				return nil, fmt.Errorf("containers: %s: build: %w", name, err)
 			}
-			if spec.Builds == nil {
-				spec.Builds = map[string]Build{}
+			if spec.ContainerBuilds == nil {
+				spec.ContainerBuilds = map[string]Build{}
 			}
-			spec.Builds[name] = *b
+			spec.ContainerBuilds[name] = *b
 		}
 		if c.Port != nil {
 			if *c.Port < 1 {
@@ -1036,28 +1190,6 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 				return nil, fmt.Errorf("containers: %s: pre_start: %w", name, err)
 			}
 		}
-		for _, cron := range slices.Sorted(maps.Keys(c.Cron)) {
-			entry := c.Cron[cron]
-			if err := model.CheckName(cron); err != nil {
-				return nil, fmt.Errorf("containers: %s: cron: %w", name, err)
-			}
-			if entry == nil {
-				return nil, fmt.Errorf("containers: %s: cron: %s: give its schedule and its command", name, cron)
-			}
-			run, err := readCommand(entry.command)
-			if err != nil {
-				return nil, fmt.Errorf("containers: %s: cron: %s: %w", name, cron, err)
-			}
-			schedule := entry.Schedule
-			if !strings.ContainsFunc(schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
-				schedule = strings.Join(strings.Fields(schedule), " ")
-			}
-			out.Cron = append(out.Cron, model.Cron{
-				Name:     cron,
-				Schedule: schedule,
-				Command:  *run,
-			})
-		}
 		if h := c.Healthcheck; h != nil && h.present {
 			if h.Path.set && h.Path.value == "" {
 				return nil, FormatError(&model.ValidationError{Field: model.FieldHealthcheckPath, Target: name, Message: `"" doesn't start with a slash`})
@@ -1072,12 +1204,133 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 		}
 		spec.App.Containers = append(spec.App.Containers, out)
 	}
-	if len(spec.App.Containers) == 0 {
-		return nil, errors.New("containers: give at least one")
-	}
 	containersByName := make(map[string]model.Container, len(spec.App.Containers))
 	for _, c := range spec.App.Containers {
 		containersByName[c.Name] = c
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.Cron)) {
+		if err := model.CheckName(name); err != nil {
+			return nil, fmt.Errorf("cron: %w", err)
+		}
+		entry := f.Cron[name]
+		if entry == nil || !entry.present {
+			continue
+		}
+		hasFrom := entry.From.set
+		hasBuild := entry.Build != nil && entry.Build.present
+		hasImage := entry.Image.set
+		sources := 0
+		if hasFrom {
+			sources++
+		}
+		if hasBuild {
+			sources++
+		}
+		if hasImage {
+			sources++
+		}
+		if sources != 1 {
+			return nil, fmt.Errorf("cron: %s: give one of from, build and image", name)
+		}
+		schedule := entry.Schedule.value
+		if !strings.ContainsFunc(schedule, func(r rune) bool { return unicode.IsControl(r) || (unicode.IsSpace(r) && r != ' ') }) {
+			schedule = strings.Join(strings.Fields(schedule), " ")
+		}
+		out := model.Cron{
+			Name:       name,
+			Schedule:   schedule,
+			Entrypoint: []string(entry.Entrypoint),
+			Command:    []string(entry.Command),
+		}
+		if entry.User.set {
+			u, err := model.ParseUser(entry.User.raw)
+			if err != nil {
+				return nil, fmt.Errorf("cron: %s: user: %w", name, err)
+			}
+			out.User = u
+		}
+		envSet, envUnset, err := readCronEnv(entry.Env.values)
+		if err != nil {
+			return nil, fmt.Errorf("cron: %s: env: %w", name, err)
+		}
+		for _, vol := range slices.Sorted(maps.Keys(entry.Volumes.values)) {
+			if err := model.CheckName(vol); err != nil {
+				return nil, fmt.Errorf("cron: %s: volumes: %w", name, err)
+			}
+		}
+		if hasFrom {
+			src, ok := containersByName[entry.From.value]
+			if !ok {
+				return nil, fmt.Errorf("cron: %s: from: unknown container %q", name, entry.From.value)
+			}
+			if entry.Entrypoint == nil && entry.Command == nil {
+				return nil, fmt.Errorf("cron: %s: give entrypoint or command when using from", name)
+			}
+			if spec.CronFrom == nil {
+				spec.CronFrom = map[string]string{}
+			}
+			spec.CronFrom[name] = src.Name
+			out.Image = src.Image
+			if out.User == nil {
+				out.User = src.User.Clone()
+			}
+			if !entry.Env.cleared {
+				merged := maps.Clone(src.Env)
+				if merged == nil && len(envSet) > 0 {
+					merged = map[string]model.Value{}
+				}
+				for k := range envUnset {
+					delete(merged, k)
+				}
+				for k, v := range envSet {
+					merged[k] = v
+				}
+				if len(merged) > 0 {
+					out.Env = merged
+				}
+			}
+			if !entry.Volumes.cleared {
+				vols := make(map[string]string, len(src.Volumes)+len(entry.Volumes.values))
+				for _, v := range src.Volumes {
+					vols[v.Name] = v.Path
+				}
+				for vol, p := range entry.Volumes.values {
+					if !p.set {
+						delete(vols, vol)
+					} else {
+						vols[vol] = p.value
+					}
+				}
+				for _, vol := range slices.Sorted(maps.Keys(vols)) {
+					out.Volumes = append(out.Volumes, model.Volume{Name: vol, Path: vols[vol]})
+				}
+			}
+		} else {
+			if hasBuild {
+				b, err := readBuild(dir, entry.Build)
+				if err != nil {
+					return nil, fmt.Errorf("cron: %s: build: %w", name, err)
+				}
+				if spec.CronBuilds == nil {
+					spec.CronBuilds = map[string]Build{}
+				}
+				spec.CronBuilds[name] = *b
+			} else {
+				out.Image = entry.Image.value
+			}
+			if len(envSet) > 0 {
+				out.Env = envSet
+			}
+			for _, vol := range slices.Sorted(maps.Keys(entry.Volumes.values)) {
+				if p := entry.Volumes.values[vol]; p.set {
+					out.Volumes = append(out.Volumes, model.Volume{Name: vol, Path: p.value})
+				}
+			}
+		}
+		spec.App.Cron = append(spec.App.Cron, out)
+	}
+	if len(spec.App.Containers) == 0 && len(spec.App.Cron) == 0 {
+		return nil, errors.New("give at least one container or cron job")
 	}
 	for _, name := range slices.Sorted(maps.Keys(f.Proxy)) {
 		if err := model.CheckName(name); err != nil {
@@ -1174,6 +1427,24 @@ func readCommand(c command) (*model.Command, error) {
 	return &model.Command{Entrypoint: []string(c.Entrypoint), Command: []string(c.Command), User: user}, nil
 }
 
+func readEnvValue(variable string, n yaml.Node) (model.Value, error) {
+	v := aliased(&n)
+	if v != nil && v.Kind == yaml.ScalarNode && v.Tag != "!!null" {
+		return model.Value{Value: v.Value}, nil
+	}
+	var keys []*yaml.Node
+	if v != nil && v.Kind == yaml.MappingNode {
+		keys, _ = (&merger{flat: map[*yaml.Node][]*yaml.Node{}}).flatten(v)
+	}
+	if len(keys) != 2 || find(keys, &yaml.Node{Kind: yaml.ScalarNode, Value: "secret"}) != 0 {
+		return model.Value{}, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
+	}
+	if name := aliased(keys[1]); name != nil && name.Kind == yaml.ScalarNode && name.Tag != "!!null" && name.Value != "" {
+		return model.Value{Secret: name.Value}, nil
+	}
+	return model.Value{}, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
+}
+
 func readEnv(env map[string]yaml.Node) (map[string]model.Value, error) {
 	if len(env) == 0 {
 		return nil, nil
@@ -1183,29 +1454,42 @@ func readEnv(env map[string]yaml.Node) (map[string]model.Value, error) {
 		if err := model.CheckEnvName(variable); err != nil {
 			return nil, err
 		}
-		n := env[variable]
-		v := &n
-		if v.Kind == yaml.AliasNode {
-			v = v.Alias
+		val, err := readEnvValue(variable, env[variable])
+		if err != nil {
+			return nil, err
 		}
-		if v.Kind == yaml.ScalarNode && v.Tag != "!!null" {
-			out[variable] = model.Value{Value: v.Value}
-			continue
-		}
-		var keys []*yaml.Node
-		if v.Kind == yaml.MappingNode {
-			keys, _ = (&merger{flat: map[*yaml.Node][]*yaml.Node{}}).flatten(v)
-		}
-		if len(keys) != 2 || find(keys, &yaml.Node{Kind: yaml.ScalarNode, Value: "secret"}) != 0 {
-			return nil, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
-		}
-		if name := aliased(keys[1]); name.Kind == yaml.ScalarNode && name.Tag != "!!null" && name.Value != "" {
-			out[variable] = model.Value{Secret: name.Value}
-			continue
-		}
-		return nil, fmt.Errorf("%s: give a value, or {secret: NAME}", variable)
+		out[variable] = val
 	}
 	return out, nil
+}
+
+func readCronEnv(env map[string]yaml.Node) (set map[string]model.Value, unset map[string]bool, err error) {
+	if len(env) == 0 {
+		return nil, nil, nil
+	}
+	for _, variable := range slices.Sorted(maps.Keys(env)) {
+		if err := model.CheckEnvName(variable); err != nil {
+			return nil, nil, err
+		}
+		n := env[variable]
+		v := aliased(&n)
+		if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+			if unset == nil {
+				unset = map[string]bool{}
+			}
+			unset[variable] = true
+			continue
+		}
+		val, err := readEnvValue(variable, n)
+		if err != nil {
+			return nil, nil, err
+		}
+		if set == nil {
+			set = map[string]model.Value{}
+		}
+		set[variable] = val
+	}
+	return set, unset, nil
 }
 
 func readBuild(dir string, b *build) (*Build, error) {

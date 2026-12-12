@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -583,10 +584,6 @@ containers:
   worker:
     image: alpine:3
     rolling: true
-    cron:
-      cleanup:
-        schedule: "0 * * * *"
-        command: ["sh", "-c", "true"]
   bot:
     image: alpine:3
     replicas: 2
@@ -596,6 +593,13 @@ containers:
     volumes:
       files: /files
     rolling: false
+cron:
+  cleanup:
+    from: worker
+    schedule: "0 * * * *"
+    command: ["sh", "-c", "true"]
+    volumes:
+      files: /cron-files
 proxy:
   site:
     host: shop.example.com
@@ -622,11 +626,11 @@ proxy:
 			"shop.example.com",
 			"shop-web.c1.example.com",
 			"db:",
-			"  Volumes:\n    - data: cache:/data, db:/var/lib/postgresql/data\n    - files: store:/files\n",
+			"  Cron:\n    - cleanup: from worker, schedule \"0 * * * *\"\n",
+			"  Volumes:\n    - data: cache:/data, db:/var/lib/postgresql/data\n    - files: store:/files, cron/cleanup:/cron-files\n",
 			"  Routes:\n    - site: shop.example.com -> web\n    - web: shop-web.c1.example.com (default) -> web\n",
 			"recreate",
 			"worker:",
-			"cron: cleanup (0 * * * *)",
 			"Secrets: DB_URL",
 		} {
 			if !strings.Contains(stderr, want) {
@@ -922,6 +926,7 @@ containers:
 		"Plan for cluster prod:",
 		"remove app acme/main/shop",
 		"Containers deleted: db, web",
+		"Cron jobs deleted: none",
 		"Volumes deleted: data",
 		"acme/main/shop/web:live",
 	} {
@@ -1200,22 +1205,53 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 						Replicas: 1,
 					},
 				},
+				Cron: []model.Cron{
+					{
+						Name:     "c1\x1b[31m\n  ForgedCron: 1",
+						Image:    "alpine:3\x1b[32m\n  ForgedCronImg: 1",
+						Schedule: "0 3 * * *\x1b[33m\n  ForgedSched: 1",
+						Volumes:  []model.Volume{{Name: "data", Path: "/cron\x1b[34m\n  ForgedCronVol: 1"}},
+					},
+					{Name: "c2", Schedule: "0 4 * * *"},
+					{Name: "c3", Schedule: "0 5 * * *"},
+				},
 			},
-			Builds: map[string]deployfile.Build{
+			ContainerBuilds: map[string]deployfile.Build{
 				"worker": {Railpack: "/work/app\n  Secrets: none"},
 			},
+			CronFrom: map[string]string{
+				"c2": "web\x1b[35m\n  ForgedFrom: 1",
+			},
+			CronBuilds: map[string]deployfile.Build{
+				"c3": {Railpack: "/work/rp\x1b[36m\n  ForgedCronBuild: 1"},
+			},
 		}
-		plan := cleanPlan(formatDeployPlan("prod\x1b[32m\n  Forged: yes", spec, "", false))
-		if strings.Contains(plan, "\x1b") {
-			t.Errorf("plan contains ANSI escape:\n%q", plan)
-		}
-		for _, forged := range []string{"\n  Action: fake", "\n  Warning: spoofed", "\n  Secrets: none", "\n  Forged: yes"} {
-			if strings.Contains(plan, forged) {
-				t.Errorf("plan allowed newline injection %q:\n%s", forged, plan)
+		rawPlan := formatDeployPlan("prod\x1b[32m\n  Forged: yes", spec, "", false)
+		for label, p := range map[string]string{"raw": rawPlan, "cleaned": cleanPlan(rawPlan)} {
+			if strings.Contains(p, "\x1b") {
+				t.Errorf("%s plan contains ANSI escape:\n%q", label, p)
+			}
+			for _, forged := range []string{
+				"\n  Action: fake", "\n  Warning: spoofed", "\n  Secrets: none", "\n  Forged: yes",
+				"\n  ForgedCron: 1", "\n  ForgedCronImg: 1", "\n  ForgedSched: 1", "\n  ForgedCronVol: 1",
+				"\n  ForgedFrom: 1", "\n  ForgedCronBuild: 1",
+			} {
+				if strings.Contains(p, forged) {
+					t.Errorf("%s plan allowed newline injection %q:\n%s", label, forged, p)
+				}
 			}
 		}
-		if !strings.Contains(plan, "build railpack app   Secrets: none") {
-			t.Errorf("plan missing sanitized railpack build source:\n%s", plan)
+		if !strings.Contains(rawPlan, "build railpack app   Secrets: none") {
+			t.Errorf("plan missing sanitized railpack build source:\n%s", rawPlan)
+		}
+		rawRmPlan := formatRemoveAppPlan("prod", model.AppState{
+			Project: "acme", Environment: "main", Name: "shop",
+			Cron: []string{"backup\x1b[31m\n  ForgedRmCron: 1"},
+		}, nil)
+		for label, p := range map[string]string{"raw": rawRmPlan, "cleaned": cleanPlan(rawRmPlan)} {
+			if strings.Contains(p, "\x1b") || strings.Contains(p, "\n  ForgedRmCron: 1") {
+				t.Errorf("%s remove plan leaked ANSI or newline from state.Cron:\n%q", label, p)
+			}
 		}
 	})
 
@@ -1299,7 +1335,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			t.Errorf("addPlan:\n%s", addPlan)
 		}
 		rmPlan := formatRemoveAppPlan("prod", model.AppState{Project: "acme", Environment: "main", Name: "empty"}, nil)
-		for _, want := range []string{"Containers deleted: none", "Volumes deleted: none", "Registry images removed: none"} {
+		for _, want := range []string{"Containers deleted: none", "Cron jobs deleted: none", "Volumes deleted: none", "Registry images removed: none"} {
 			if !strings.Contains(rmPlan, want) {
 				t.Errorf("rmPlan missing %q:\n%s", want, rmPlan)
 			}
@@ -1672,5 +1708,87 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 	}
 	if got := formatDeployPlan("prod", noRoutes, "c1.example.com", false); strings.Contains(got, "Routes:") {
 		t.Errorf("formatDeployPlan without routes unexpectedly printed Routes:\n%s", got)
+	}
+}
+
+func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
+	t.Parallel()
+	spec := &deployfile.File{
+		Dir: "/work",
+		App: model.App{
+			Project: "acme", Environment: "main", Name: "shop",
+			Containers: []model.Container{
+				{Name: "web", Image: "nginx:1", Port: 8080, Replicas: 2, Volumes: []model.Volume{{Name: "uploads", Path: "/var/www/uploads"}}},
+			},
+			Cron: []model.Cron{
+				{Name: "report", Schedule: "0 4 * * *"},
+				{Name: "cleanup", Image: "nginx:1", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "uploads", Path: "/uploads"}}},
+				{Name: "ping", Image: "curlimages/curl:8.11.0", Schedule: "*/5 * * * *"},
+				{Name: "sync", Schedule: "0 5 * * *"},
+			},
+		},
+		CronFrom: map[string]string{"cleanup": "web"},
+		CronBuilds: map[string]deployfile.Build{
+			"report": {Dockerfile: "/work/report"},
+			"sync":   {Railpack: "/work/sync"},
+		},
+	}
+	got := formatDeployPlan("prod", spec, "", false)
+	golden(t, "deploy-cron-plan.golden", got)
+
+	rmPlan := formatRemoveAppPlan("prod", model.AppState{
+		Project: "acme", Environment: "main", Name: "shop",
+		Containers: []string{"web"},
+		Cron:       []string{"cleanup", "report"},
+		Volumes:    []string{"uploads"},
+	}, []registry.Pushed{
+		{Repository: "acme/main/shop/web", Tag: "live"},
+		{Repository: "acme/main/shop/cron/report", Tag: "live"},
+	})
+	golden(t, "remove-cron-plan.golden", rmPlan)
+
+	cronOnly := &deployfile.File{
+		App: model.App{
+			Project: "acme", Environment: "main", Name: "nightly",
+			Cron: []model.Cron{{Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *"}},
+		},
+	}
+	gotCronOnly := formatDeployPlan("prod", cronOnly, "", false)
+	if strings.Contains(gotCronOnly, "Containers:") || !strings.Contains(gotCronOnly, "  Cron:\n    - backup: image alpine:3, schedule \"0 2 * * *\"\n") {
+		t.Errorf("cronOnly plan =\n%s", gotCronOnly)
+	}
+}
+
+func TestRemoveRefusesWhenCronJobsChangeBetweenConfirmAndLock(t *testing.T) {
+	c, home := deployingProd(t)
+	appDir := t.TempDir()
+	writeApp(t, appDir, "name: nightly\ncron:\n  alpha: {image: alpine:3, schedule: '0 2 * * *'}\n")
+	t.Chdir(appDir)
+	mustRun(t, c, home, "deploy")
+
+	var asked bytes.Buffer
+	pt := &probeTerminal{
+		out: &asked,
+		readLine: func() (string, error) {
+			err := c.orch.Fake.Deploy(t.Context(), model.App{
+				Project: "acme", Environment: "main", Name: "nightly",
+				Cron: []model.Cron{
+					{Name: "alpha", Image: "alpine:3", Schedule: "0 2 * * *"},
+					{Name: "beta", Image: "alpine:3", Schedule: "0 3 * * *"},
+				},
+			}, func(orchestrator.Progress) {})
+			if err != nil {
+				t.Errorf("concurrent Deploy: %v", err)
+			}
+			return "y\n", nil
+		},
+	}
+	_, _, err := runPlanCmd(t, t.Context(), c, home, appDir, pt, "deploy", "--remove")
+	if err == nil || !strings.Contains(err.Error(), "changed meanwhile; run again") {
+		t.Fatalf("deploy --remove when cron jobs changed meanwhile = %v, want TOCTOU refusal", err)
+	}
+	apps, _ := c.orch.Fake.Apps(t.Context())
+	if len(apps) != 1 || !slices.Equal(apps[0].Cron, []string{"alpha", "beta"}) {
+		t.Errorf("app was mutated or removed despite TOCTOU refusal: %+v", apps)
 	}
 }

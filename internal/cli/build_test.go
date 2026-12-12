@@ -437,3 +437,214 @@ func TestAnAppOfTwoEnvironmentsIsDeployedReadAndRemovedInEachAlone(t *testing.T)
 		t.Errorf("a second removal from staging: %v\n%s", err, out)
 	}
 }
+
+func TestDeployBuildsStandaloneCronUnderCronRepoDeduplicatesAndTagsLive(t *testing.T) {
+	c, home := deployingProd(t)
+	docker, dir := fakeDocker(t)
+	app := t.TempDir()
+	os.MkdirAll(filepath.Join(app, "report"), 0o755)
+	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "report", "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+	writeApp(t, app, `name: shop
+containers:
+  web: {build: ., port: 8080}
+cron:
+  cleanup: {from: web, schedule: "0 3 * * *", command: [clean]}
+  shared: {build: ., schedule: "0 4 * * *"}
+  web: {build: ./report, schedule: "0 5 * * *"}
+`)
+	t.Chdir(app)
+
+	var stdout, stderr strings.Builder
+	env := fakeEnvFor(c, home, nil)
+	env.Stdout, env.Stderr, env.Docker = &stdout, &stderr, docker
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+		t.Fatalf("%v\nstderr:\n%s", err, stderr.String())
+	}
+
+	builds, _ := os.ReadFile(filepath.Join(dir, "builds"))
+	if got := strings.Fields(string(builds)); !slices.Equal(got, []string{"amd64", "amd64"}) {
+		t.Errorf("built for %v, want two builds", got)
+	}
+	for _, wantStep := range []string{
+		"Building web for linux/amd64...",
+		"Pushing web...",
+		"Building cron/web for linux/amd64...",
+		"Pushing cron/web...",
+	} {
+		if !strings.Contains(stderr.String(), wantStep) {
+			t.Errorf("stderr missing %q:\n%s", wantStep, stderr.String())
+		}
+	}
+	if strings.Contains(stderr.String(), "Building cron/shared") || strings.Contains(stderr.String(), "Building cron/cleanup") {
+		t.Errorf("stderr built deduplicated or from cron job:\n%s", stderr.String())
+	}
+
+	webLive := liveOf(t, c, "acme/main/shop/web")
+	cronWebLive := liveOf(t, c, "acme/main/shop/cron/web")
+	if webLive == "" || cronWebLive == "" {
+		t.Fatalf("live tags missing: web=%q cron/web=%q", webLive, cronWebLive)
+	}
+	webRef := "moostack.local/acme/main/shop/web@" + webLive
+	cronWebRef := "moostack.local/acme/main/shop/cron/web@" + cronWebLive
+
+	wantStdout := fmt.Sprintf("Deployed shop to prod\nImage: %s\nImage: %s\n", webRef, cronWebRef)
+	if stdout.String() != wantStdout {
+		t.Errorf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+	}
+
+	deployed := c.orch.deployed["shop"]
+	cronImgs := map[string]string{}
+	for _, cr := range deployed.Cron {
+		cronImgs[cr.Name] = cr.Image
+	}
+	if cronImgs["cleanup"] != webRef || cronImgs["shared"] != webRef || cronImgs["web"] != cronWebRef {
+		t.Errorf("deployed cron images = %+v, want cleanup=%s shared=%s web=%s", cronImgs, webRef, webRef, cronWebRef)
+	}
+
+	mustRun(t, c, home, "deploy", "--remove")
+	if liveOf(t, c, "acme/main/shop/web") != "" || liveOf(t, c, "acme/main/shop/cron/web") != "" {
+		t.Errorf("deploy --remove left registry tags behind")
+	}
+}
+
+func TestDeployAndRemoveCronOnlyAppWithBuild(t *testing.T) {
+	c, home := deployingProd(t)
+	docker, _ := fakeDocker(t)
+	app := t.TempDir()
+	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+	writeApp(t, app, `name: nightly
+cron:
+  backup:
+    build: .
+    schedule: "0 2 * * *"
+    volumes:
+      backups: /backups
+`)
+	t.Chdir(app)
+
+	var stdout, stderr strings.Builder
+	env := fakeEnvFor(c, home, nil)
+	env.Stdout, env.Stderr, env.Docker = &stdout, &stderr, docker
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+		t.Fatalf("%v\nstderr:\n%s", err, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "  Containers:") {
+		t.Errorf("cron-only deploy plan unexpectedly printed Containers:\n%s", stderr.String())
+	}
+	for _, want := range []string{
+		"  Cron:\n    - backup: build dockerfile ., schedule \"0 2 * * *\"\n",
+		"  Volumes:\n    - backups: cron/backup:/backups\n",
+		"Building cron/backup for linux/amd64...",
+		"Pushing cron/backup...",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+	live := liveOf(t, c, "acme/main/nightly/cron/backup")
+	if live == "" {
+		t.Fatalf("cron/backup image not tagged live")
+	}
+	wantStdout := fmt.Sprintf("Deployed nightly to prod\nImage: moostack.local/acme/main/nightly/cron/backup@%s\n", live)
+	if stdout.String() != wantStdout {
+		t.Errorf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+	}
+
+	status := mustRun(t, c, home, "cluster", "status")
+	if !strings.Contains(status, "`- - nightly  1 cron job\n") {
+		t.Errorf("cluster status for cron-only app:\n%s", status)
+	}
+
+	var rmOut, rmErr strings.Builder
+	rmEnv := fakeEnvFor(c, home, nil)
+	rmEnv.Stdout, rmEnv.Stderr = &rmOut, &rmErr
+	if err := New(rmEnv).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y"}); err != nil {
+		t.Fatalf("deploy --remove: %v\n%s", err, rmErr.String())
+	}
+	for _, want := range []string{
+		"  Containers deleted: none\n",
+		"  Cron jobs deleted: backup\n",
+		"  Volumes deleted: backups\n",
+		"acme/main/nightly/cron/backup:live",
+	} {
+		if !strings.Contains(rmErr.String(), want) {
+			t.Errorf("remove stderr missing %q:\n%s", want, rmErr.String())
+		}
+	}
+	if liveOf(t, c, "acme/main/nightly/cron/backup") != "" {
+		t.Errorf("cron/backup image still in registry after remove")
+	}
+}
+
+func TestDeployCronToCronDedupMultiArchAndCronOnlySecrets(t *testing.T) {
+	c, home := deployingProd(t)
+	c.host("root@h2", "10.0.0.3")
+	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.3", arch: "arm64"}
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+
+	docker, dir := fakeDocker(t)
+	app := t.TempDir()
+	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
+	writeApp(t, app, `name: nightly
+secrets: [CRON_TOKEN]
+cron:
+  zeta:
+    build: .
+    schedule: "0 4 * * *"
+    env:
+      TOKEN: {secret: CRON_TOKEN}
+  alpha:
+    build: .
+    schedule: "0 2 * * *"
+    env:
+      TOKEN: {secret: CRON_TOKEN}
+`)
+	t.Chdir(app)
+
+	editorWriting(t, "CRON_TOKEN:\n  value: s3cr3t\n")
+	key := filepath.Join(home, "id_ed25519")
+	if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	var stdout, stderr strings.Builder
+	env := fakeEnvFor(c, home, nil)
+	env.Stdout, env.Stderr, env.Docker = &stdout, &stderr, docker
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"}); err != nil {
+		t.Fatalf("%v\nstderr:\n%s", err, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "s3cr3t") {
+		t.Fatalf("deploy stderr leaked secret value:\n%s", stderr.String())
+	}
+	builds, _ := os.ReadFile(filepath.Join(dir, "builds"))
+	if got := strings.Fields(string(builds)); !slices.Equal(got, []string{"amd64", "arm64"}) {
+		t.Errorf("built for %v, want single deduplicated multi-arch build [amd64 arm64]", got)
+	}
+	if !strings.Contains(stderr.String(), "Building cron/alpha for linux/amd64...") || !strings.Contains(stderr.String(), "Building cron/alpha for linux/arm64...") {
+		t.Errorf("stderr missing multi-arch cron/alpha build steps:\n%s", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "Building cron/zeta") {
+		t.Errorf("stderr unexpectedly built deduplicated cron/zeta:\n%s", stderr.String())
+	}
+	live := liveOf(t, c, "acme/main/nightly/cron/alpha")
+	if live == "" {
+		t.Fatalf("cron/alpha live tag missing")
+	}
+	if liveOf(t, c, "acme/main/nightly/cron/zeta") != "" {
+		t.Errorf("deduplicated cron/zeta unexpectedly pushed to its own repo")
+	}
+	wantStdout := fmt.Sprintf("Deployed nightly to prod\nImage: moostack.local/acme/main/nightly/cron/alpha@%s\n", live)
+	if stdout.String() != wantStdout {
+		t.Errorf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+	}
+	deployed := c.orch.deployed["nightly"]
+	if deployed.Secrets["CRON_TOKEN"] != "s3cr3t" {
+		t.Fatalf("deployed secrets = %+v, want CRON_TOKEN", deployed.Secrets)
+	}
+	wantRef := "moostack.local/acme/main/nightly/cron/alpha@" + live
+	for _, cr := range deployed.Cron {
+		if cr.Image != wantRef {
+			t.Errorf("cron %s image = %q, want %q", cr.Name, cr.Image, wantRef)
+		}
+	}
+}

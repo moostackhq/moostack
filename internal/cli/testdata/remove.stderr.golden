@@ -2,6 +2,7 @@ Connecting to prod...
 Plan for cluster prod:
   Action: remove app acme/main/web
   Containers deleted: api, web
+  Cron jobs deleted: none
   Volumes deleted: none
   Registry images removed: none
 Checking prod...

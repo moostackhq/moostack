@@ -464,6 +464,26 @@ func TestStatusToPipedOSFileIsPlainASCII(t *testing.T) {
 	}
 }
 
+func TestStatusDisplaysCronOnlyAndMixedApps(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	c.orch.envs = []model.EnvironmentRef{{Project: "shop", Name: "prod"}}
+	c.orch.states = []model.AppState{
+		{Project: "shop", Environment: "prod", Name: "api", Ready: 0, Want: 2, Cron: []string{"sync"}, Images: []string{"api:1"}},
+		{Project: "shop", Environment: "prod", Name: "idle"},
+		{Project: "shop", Environment: "prod", Name: "nightly", Cron: []string{"backup", "prune"}, Images: []string{"alpine:3"}},
+		{Project: "shop", Environment: "prod", Name: "ping", Cron: []string{"ping"}, Images: []string{"curl:8"}},
+		{Project: "shop", Environment: "prod", Name: "web", Ready: 2, Want: 2, Hosts: []string{"shop.example.com"}, Cron: []string{"cleanup", "report"}, Images: []string{"web:1"}},
+		{Project: "shop", Environment: "prod", Name: "worker", Ready: 1, Want: 1, Cron: []string{"sweep"}, Images: []string{"worker:1"}},
+	}
+	out, err := status(t, c, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "status-cron.golden", out)
+}
+
 func BenchmarkStatus(b *testing.B) {
 	c, home := fakeProd(b)
 	for i := range 100 {

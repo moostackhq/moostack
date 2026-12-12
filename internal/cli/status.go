@@ -290,7 +290,8 @@ func (p statusPrinter) projects(projects []model.ProjectGroup) {
 			appW, readyW := 0, 0
 			for _, a := range e.Apps {
 				appW = max(appW, utf8.RuneCountInString(tui.Clean(a.Name)))
-				readyW = max(readyW, len(fmt.Sprintf("%d/%d", a.Ready, a.Want)))
+				rawReady, _ := appReadyLabel(a)
+				readyW = max(readyW, utf8.RuneCountInString(rawReady))
 			}
 			prefixPad := strings.Repeat(" ", 2+appW+2+readyW+2)
 			for aIdx, a := range e.Apps {
@@ -299,7 +300,7 @@ func (p statusPrinter) projects(projects []model.ProjectGroup) {
 				if lastA {
 					aBranch, aCont = tr.End, tr.Space
 				}
-				rawReady := fmt.Sprintf("%d/%d", a.Ready, a.Want)
+				rawReady, cronOnly := appReadyLabel(a)
 				var mark, readyText string
 				switch {
 				case a.Want == 0:
@@ -310,13 +311,20 @@ func (p statusPrinter) projects(projects []model.ProjectGroup) {
 					mark, readyText = p.st.OK(), p.st.Green(rawReady)
 				}
 				line := fmt.Sprintf("  %s%s %s  %s", p.st.Dim(eCont+aBranch), mark, padRight(tui.Clean(a.Name), appW), readyText)
+				var extra []string
 				if len(a.Hosts) > 0 {
 					hosts := make([]string, len(a.Hosts))
 					for i, h := range a.Hosts {
 						hosts[i] = tui.Clean(h)
 					}
-					readyPad := strings.Repeat(" ", readyW-len(rawReady))
-					line += readyPad + "  " + strings.Join(hosts, ", ")
+					extra = append(extra, strings.Join(hosts, ", "))
+				}
+				if !cronOnly && len(a.Cron) > 0 {
+					extra = append(extra, p.st.Dim(plural(len(a.Cron), "cron job")))
+				}
+				if len(extra) > 0 {
+					readyPad := strings.Repeat(" ", readyW-utf8.RuneCountInString(rawReady))
+					line += readyPad + "  " + strings.Join(extra, "  ")
 				}
 				fmt.Fprintln(p.out, strings.TrimRight(line, " "))
 				for _, img := range uniqueShortImages(a.Images) {
@@ -325,6 +333,13 @@ func (p statusPrinter) projects(projects []model.ProjectGroup) {
 			}
 		}
 	}
+}
+
+func appReadyLabel(a model.AppState) (raw string, cronOnly bool) {
+	if a.Want == 0 && len(a.Cron) > 0 {
+		return plural(len(a.Cron), "cron job"), true
+	}
+	return fmt.Sprintf("%d/%d", a.Ready, a.Want), false
 }
 
 func uniqueShortImages(images []string) []string {

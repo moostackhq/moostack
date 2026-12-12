@@ -152,15 +152,24 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	for i, c := range app.Containers {
 		app.Containers[i].Entrypoint = slices.Clone(c.Entrypoint)
 		app.Containers[i].Command = slices.Clone(c.Command)
-		app.Containers[i].User = cloneUser(c.User)
+		app.Containers[i].User = c.User.Clone()
 		if c.PreStart != nil {
 			ps := *c.PreStart
 			ps.Entrypoint = slices.Clone(ps.Entrypoint)
 			ps.Command = slices.Clone(ps.Command)
-			ps.User = cloneUser(ps.User)
+			ps.User = ps.User.Clone()
 			app.Containers[i].PreStart = &ps
 		}
-		app.Containers[i].Volumes, app.Containers[i].Cron = slices.Clone(c.Volumes), slices.Clone(c.Cron)
+		app.Containers[i].Env = maps.Clone(c.Env)
+		app.Containers[i].Volumes = slices.Clone(c.Volumes)
+	}
+	app.Cron = slices.Clone(app.Cron)
+	for i, cr := range app.Cron {
+		app.Cron[i].Entrypoint = slices.Clone(cr.Entrypoint)
+		app.Cron[i].Command = slices.Clone(cr.Command)
+		app.Cron[i].User = cr.User.Clone()
+		app.Cron[i].Env = maps.Clone(cr.Env)
+		app.Cron[i].Volumes = slices.Clone(cr.Volumes)
 	}
 	app.Routes = slices.Clone(app.Routes)
 	for i, r := range app.Routes {
@@ -368,8 +377,16 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 			if !slices.Contains(s.Containers, c.Name) {
 				s.Containers = append(s.Containers, c.Name)
 			}
-			if !slices.Contains(s.Images, c.Image) {
+			if c.Image != "" && !slices.Contains(s.Images, c.Image) {
 				s.Images = append(s.Images, c.Image)
+			}
+		}
+		for _, cr := range a.Cron {
+			if !slices.Contains(s.Cron, cr.Name) {
+				s.Cron = append(s.Cron, cr.Name)
+			}
+			if cr.Image != "" && !slices.Contains(s.Images, cr.Image) {
+				s.Images = append(s.Images, cr.Image)
 			}
 		}
 		s.Volumes = append(s.Volumes, a.Volumes()...)
@@ -379,6 +396,7 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 			}
 		}
 		slices.Sort(s.Containers)
+		slices.Sort(s.Cron)
 		slices.Sort(s.Volumes)
 		s.Hosts = a.Hosts()
 		slices.Sort(s.Hosts)
@@ -426,18 +444,6 @@ func (f *Fake) running() []model.Running {
 		return cmp.Or(a.Ref().Compare(b.Ref()), cmp.Compare(a.Instance, b.Instance), cmp.Compare(a.Container, b.Container))
 	})
 	return running
-}
-
-func cloneUser(u *model.User) *model.User {
-	if u == nil {
-		return nil
-	}
-	cp := *u
-	if u.Group != nil {
-		g := *u.Group
-		cp.Group = &g
-	}
-	return &cp
 }
 
 func stopping(n int) string {

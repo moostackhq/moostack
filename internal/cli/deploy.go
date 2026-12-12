@@ -205,11 +205,17 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	deployed := func(hosts []string) {
 		fmt.Fprintf(env.Stdout, "Deployed %s to %s\n", spec.App.Name, d.Cluster.Ref)
 		var printed []string
-		for _, c := range spec.App.Containers {
-			if ref, ok := images[c.Name]; ok && !slices.Contains(printed, ref) {
+		printImage := func(ref string) {
+			if ref != "" && !slices.Contains(printed, ref) {
 				fmt.Fprintf(env.Stdout, "Image: %s\n", ref)
 				printed = append(printed, ref)
 			}
+		}
+		for _, c := range spec.App.Containers {
+			printImage(images.containers[c.Name])
+		}
+		for _, cr := range spec.App.Cron {
+			printImage(images.cron[cr.Name])
 		}
 		for _, host := range hosts {
 			fmt.Fprintf(env.Stdout, "URL: https://%s\n", host)
@@ -246,7 +252,12 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-func appWith(spec *deployfile.File, images, secrets map[string]string, domain string) model.App {
+type builtImages struct {
+	containers map[string]string
+	cron       map[string]string
+}
+
+func appWith(spec *deployfile.File, images builtImages, secrets map[string]string, domain string) model.App {
 	app := spec.App
 	app.Domain = domain
 	if len(spec.Secrets) > 0 {
@@ -257,21 +268,37 @@ func appWith(spec *deployfile.File, images, secrets map[string]string, domain st
 	}
 	app.Containers = slices.Clone(spec.App.Containers)
 	for i, c := range app.Containers {
-		if img := images[c.Name]; img != "" {
+		if img := images.containers[c.Name]; img != "" {
 			app.Containers[i].Image = img
+		}
+	}
+	app.Cron = slices.Clone(spec.App.Cron)
+	for i, cr := range app.Cron {
+		if src, ok := spec.CronFrom[cr.Name]; ok {
+			if img := images.containers[src]; img != "" {
+				app.Cron[i].Image = img
+			}
+		} else if img := images.cron[cr.Name]; img != "" {
+			app.Cron[i].Image = img
 		}
 	}
 	return app
 }
 
-func placeholderImages(spec *deployfile.File) map[string]string {
-	if len(spec.Builds) == 0 {
-		return nil
-	}
-	images := make(map[string]string, len(spec.Builds))
+func placeholderImages(spec *deployfile.File) builtImages {
+	var images builtImages
 	repo := registry.Name + "/" + repository(spec.App.Project, spec.App.Environment, spec.App.Name)
-	for name := range spec.Builds {
-		images[name] = repo + "/" + name
+	if len(spec.ContainerBuilds) > 0 {
+		images.containers = make(map[string]string, len(spec.ContainerBuilds))
+		for name := range spec.ContainerBuilds {
+			images.containers[name] = repo + "/" + name
+		}
+	}
+	if len(spec.CronBuilds) > 0 {
+		images.cron = make(map[string]string, len(spec.CronBuilds))
+		for name := range spec.CronBuilds {
+			images.cron[name] = repo + "/cron/" + name
+		}
 	}
 	return images
 }
@@ -280,40 +307,53 @@ func repository(project, environment, app string) string {
 	return project + "/" + environment + "/" + app
 }
 
-func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, spec *deployfile.File, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (map[string]string, error) {
+func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, spec *deployfile.File, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (builtImages, error) {
 	type job struct {
 		repo, label string
 		build       deployfile.Build
 	}
 	var jobs []job
-	for _, c := range spec.App.Containers {
-		b, ok := spec.Builds[c.Name]
-		if ok && !slices.ContainsFunc(jobs, func(j job) bool { return j.build == b }) {
-			jobs = append(jobs, job{repository(spec.App.Project, spec.App.Environment, spec.App.Name) + "/" + c.Name, c.Name, b})
+	baseRepo := repository(spec.App.Project, spec.App.Environment, spec.App.Name)
+	addJobs := func(builds map[string]deployfile.Build, prefix string) {
+		for _, name := range slices.Sorted(maps.Keys(builds)) {
+			b := builds[name]
+			if !slices.ContainsFunc(jobs, func(j job) bool { return j.build == b }) {
+				label := prefix + name
+				jobs = append(jobs, job{baseRepo + "/" + label, label, b})
+			}
 		}
 	}
+	addJobs(spec.ContainerBuilds, "")
+	addJobs(spec.CronBuilds, "cron/")
 	if len(jobs) == 0 {
-		return nil, nil
+		return builtImages{}, nil
 	}
 	arches, err := architectures(ctx, d, orch)
 	if err != nil {
-		return nil, err
+		return builtImages{}, err
 	}
 	built := map[deployfile.Build]string{}
 	for _, j := range jobs {
 		ref, err := buildAndPush(ctx, env, r, j.repo, j.label, j.build, arches, cp, cpClient)
 		if err != nil {
-			return nil, err
+			return builtImages{}, err
 		}
 		built[j.build] = ref
 	}
-	images := map[string]string{}
-	for _, c := range spec.App.Containers {
-		if b, ok := spec.Builds[c.Name]; ok {
-			images[c.Name] = built[b]
+	resolve := func(builds map[string]deployfile.Build) map[string]string {
+		if len(builds) == 0 {
+			return nil
 		}
+		out := make(map[string]string, len(builds))
+		for name, b := range builds {
+			out[name] = built[b]
+		}
+		return out
 	}
-	return images, nil
+	return builtImages{
+		containers: resolve(spec.ContainerBuilds),
+		cron:       resolve(spec.CronBuilds),
+	}, nil
 }
 
 func architectures(ctx context.Context, d *clusterdir.Dir, orch orchestrator.Orchestrator) ([]string, error) {
@@ -413,20 +453,26 @@ func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label strin
 	return registry.Image(repo, digest), nil
 }
 
-func keepRunning(ctx context.Context, cp clusterdir.Node, cpClient remote, images map[string]string) error {
+func keepRunning(ctx context.Context, cp clusterdir.Node, cpClient remote, images builtImages) error {
 	var marked []string
-	for _, name := range slices.Sorted(maps.Keys(images)) {
-		ref := images[name]
-		repo, digest, ok := strings.Cut(strings.TrimPrefix(ref, registry.Name+"/"), "@sha256:")
-		if !ok || slices.Contains(marked, ref) {
-			continue
+	mark := func(byName map[string]string) error {
+		for _, name := range slices.Sorted(maps.Keys(byName)) {
+			ref := byName[name]
+			repo, digest, ok := strings.Cut(strings.TrimPrefix(ref, registry.Name+"/"), "@sha256:")
+			if !ok || slices.Contains(marked, ref) {
+				continue
+			}
+			if err := registry.Tag(ctx, registryAddr(cp), repo, digest, registry.LiveTag, cpClient.DialTCP); err != nil {
+				return err
+			}
+			marked = append(marked, ref)
 		}
-		if err := registry.Tag(ctx, registryAddr(cp), repo, digest, registry.LiveTag, cpClient.DialTCP); err != nil {
-			return err
-		}
-		marked = append(marked, ref)
+		return nil
 	}
-	return nil
+	if err := mark(images.containers); err != nil {
+		return err
+	}
+	return mark(images.cron)
 }
 
 func hold(ctx context.Context, cp remote) (_ context.Context, release func(), err error) {

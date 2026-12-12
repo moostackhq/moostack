@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1566,6 +1567,250 @@ func TestRemoveSuppressesConditionStateWhilePodsStopAndHandlesConcurrentDelete40
 	}
 	if !slices.Equal(stepStates, []string{"example.test/finalizer"}) {
 		t.Errorf("step states = %q, want only [example.test/finalizer] (suppressed while pods were stopping)", stepStates)
+	}
+}
+
+func TestAppsPopulatesCronImagesVolumesAndCronOnlyZeroWant(t *testing.T) {
+	t.Parallel()
+	writeJSON := func(w http.ResponseWriter, code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	namespaces := []corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-nightly", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "nightly"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "shop"}}},
+	}
+	configMaps := []corev1.ConfigMap{
+		{ObjectMeta: metav1.ObjectMeta{Name: recordOf("nightly"), Namespace: "acme-prod-nightly", Labels: map[string]string{appLabel: "nightly"}}, Data: map[string]string{"objects": "PersistentVolumeClaim/retained\nCronJob.batch/alpha\nCronJob.batch/zeta"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: recordOf("shop"), Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}}},
+	}
+	deployments := []appsv1.Deployment{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", UID: "dep-1", Labels: map[string]string{appLabel: "shop", containerLabel: "web"}},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: ptr.To(int32(2)),
+				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "web", Image: "example.test/web:1"}},
+					Volumes:    []corev1.Volume{{Name: "uploads", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "uploads"}}}},
+				}},
+			},
+			Status: appsv1.DeploymentStatus{ReadyReplicas: 2},
+		},
+	}
+	cronJobs := []batchv1.CronJob{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "zeta", Namespace: "acme-prod-nightly", UID: "cj-1", Labels: map[string]string{appLabel: "nightly", cronLabel: "zeta"}},
+			Spec: batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "zeta", Image: "alpine:3"}},
+				Volumes:    []corev1.Volume{{Name: "backups", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "backups"}}}},
+			}}}}},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "alpha", Namespace: "acme-prod-nightly", UID: "cj-2", Labels: map[string]string{appLabel: "nightly"}},
+			Spec: batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "alpha", Image: "busybox:1"}},
+			}}}}},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "cleanup", Namespace: "acme-prod-shop", UID: "cj-3", Labels: map[string]string{appLabel: "shop", cronLabel: "cleanup"}},
+			Spec: batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "cleanup", Image: "example.test/worker:1"}, {Name: "shared", Image: "example.test/web:1"}},
+				Volumes: []corev1.Volume{
+					{Name: "uploads", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "uploads"}}},
+					{Name: "reports", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "reports"}}},
+					{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+				},
+			}}}}},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: "acme-prod-shop", UID: "cj-4"},
+			Spec: batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "foreign", Image: "foreign:1"}},
+			}}}}},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "wrong-app", Namespace: "acme-prod-shop", UID: "cj-5", Labels: map[string]string{appLabel: "other", cronLabel: "wrong-app"}},
+			Spec: batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "wrong-app", Image: "wrong:1"}},
+			}}}}},
+		},
+	}
+	var cronListCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/namespaces":
+			writeJSON(w, 200, corev1.NamespaceList{Items: namespaces})
+		case "/api/v1/configmaps":
+			writeJSON(w, 200, corev1.ConfigMapList{Items: configMaps})
+		case "/apis/apps/v1/deployments":
+			writeJSON(w, 200, appsv1.DeploymentList{Items: deployments})
+		case "/apis/apps/v1/replicasets":
+			writeJSON(w, 200, appsv1.ReplicaSetList{})
+		case "/apis/apps/v1/statefulsets":
+			writeJSON(w, 200, appsv1.StatefulSetList{})
+		case "/apis/apps/v1/daemonsets":
+			writeJSON(w, 200, appsv1.DaemonSetList{})
+		case "/apis/batch/v1/cronjobs":
+			cronListCalls++
+			writeJSON(w, 200, batchv1.CronJobList{Items: cronJobs})
+		case "/apis/batch/v1/jobs":
+			writeJSON(w, 200, batchv1.JobList{})
+		case "/api/v1/replicationcontrollers":
+			writeJSON(w, 200, corev1.ReplicationControllerList{})
+		case "/apis/networking.k8s.io/v1/ingresses":
+			writeJSON(w, 200, networkingv1.IngressList{})
+		default:
+			writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, err := New(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apps, err := b.Apps(t.Context())
+	if err != nil {
+		t.Fatalf("Apps: %v", err)
+	}
+	if cronListCalls != 1 {
+		t.Errorf("cronjobs listed %d times, want 1 (zero extra API calls)", cronListCalls)
+	}
+	if len(apps) != 2 {
+		t.Fatalf("Apps = %+v, want 2 apps", apps)
+	}
+	nightly, shop := apps[0], apps[1]
+	if nightly.Name != "nightly" || nightly.Want != 0 || nightly.Ready != 0 || len(nightly.Containers) != 0 {
+		t.Errorf("nightly = %+v, want 0/0 and no containers", nightly)
+	}
+	if !slices.Equal(nightly.Cron, []string{"alpha", "zeta"}) {
+		t.Errorf("nightly.Cron = %q, want [alpha zeta]", nightly.Cron)
+	}
+	if !slices.Equal(nightly.Volumes, []string{"backups", "retained"}) {
+		t.Errorf("nightly.Volumes = %q, want [backups retained]", nightly.Volumes)
+	}
+	if imgs := slices.Sorted(slices.Values(nightly.Images)); !slices.Equal(imgs, []string{"alpine:3", "busybox:1"}) {
+		t.Errorf("nightly.Images = %q, want [alpine:3 busybox:1]", nightly.Images)
+	}
+	if shop.Name != "shop" || shop.Want != 2 || shop.Ready != 2 || !slices.Equal(shop.Containers, []string{"web"}) || !slices.Equal(shop.Cron, []string{"cleanup"}) {
+		t.Errorf("shop = %+v", shop)
+	}
+	if !slices.Equal(shop.Volumes, []string{"reports", "uploads"}) {
+		t.Errorf("shop.Volumes = %q, want [reports uploads]", shop.Volumes)
+	}
+	if imgs := slices.Sorted(slices.Values(shop.Images)); !slices.Equal(imgs, []string{"example.test/web:1", "example.test/worker:1"}) {
+		t.Errorf("shop.Images = %q", shop.Images)
+	}
+}
+
+func TestWaitRolloutCompletesImmediatelyForCronOnlyApp(t *testing.T) {
+	t.Parallel()
+	writeJSON := func(w http.ResponseWriter, code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/apis/apps/v1/namespaces/acme-prod-nightly/deployments":
+			writeJSON(w, 200, appsv1.DeploymentList{})
+		case "/apis/apps/v1/namespaces/acme-prod-nightly/statefulsets":
+			writeJSON(w, 200, appsv1.StatefulSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-nightly/daemonsets":
+			writeJSON(w, 200, appsv1.DaemonSetList{})
+		default:
+			writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+	a, err := newAPI(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "nightly",
+		Cron: []model.Cron{{Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *"}},
+	}
+	var events []orchestrator.Progress
+	ready := items{tell: func(p orchestrator.Progress) { events = append(events, p) }, step: orchestrator.WaitingForReady}
+	if err := a.waitRollout(t.Context(), app, &ready); err != nil {
+		t.Fatalf("waitRollout(cronOnly): %v", err)
+	}
+	if len(events) != 0 {
+		t.Errorf("waitRollout(cronOnly) emitted %+v, want no items", events)
+	}
+}
+
+func TestDeletedCronJobLeavesRunningJobAndPodAttributedToApp(t *testing.T) {
+	t.Parallel()
+	writeJSON := func(w http.ResponseWriter, code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	jobUID := types.UID("job-1")
+	ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-nightly", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "nightly"}}}
+	job := batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "backup-1", Namespace: ns.Name, UID: jobUID,
+		Labels: map[string]string{appLabel: "nightly", cronLabel: "backup"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "CronJob", Name: "backup", UID: "deleted-cj", Controller: ptr.To(true),
+		}},
+	}}
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "backup-1-pod", Namespace: ns.Name, UID: "pod-1",
+			Labels: map[string]string{appLabel: "nightly", cronLabel: "backup"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: jobUID, Controller: ptr.To(true),
+			}},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "backup", Image: "alpine:3"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "backup", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/namespaces":
+			writeJSON(w, 200, corev1.NamespaceList{Items: []corev1.Namespace{ns}})
+		case "/apis/apps/v1/deployments", "/apis/apps/v1/namespaces/acme-prod-nightly/deployments":
+			writeJSON(w, 200, appsv1.DeploymentList{})
+		case "/apis/apps/v1/replicasets", "/apis/apps/v1/namespaces/acme-prod-nightly/replicasets":
+			writeJSON(w, 200, appsv1.ReplicaSetList{})
+		case "/apis/apps/v1/statefulsets", "/apis/apps/v1/namespaces/acme-prod-nightly/statefulsets":
+			writeJSON(w, 200, appsv1.StatefulSetList{})
+		case "/apis/apps/v1/daemonsets", "/apis/apps/v1/namespaces/acme-prod-nightly/daemonsets":
+			writeJSON(w, 200, appsv1.DaemonSetList{})
+		case "/apis/batch/v1/cronjobs", "/apis/batch/v1/namespaces/acme-prod-nightly/cronjobs":
+			writeJSON(w, 200, batchv1.CronJobList{})
+		case "/apis/batch/v1/jobs", "/apis/batch/v1/namespaces/acme-prod-nightly/jobs":
+			writeJSON(w, 200, batchv1.JobList{Items: []batchv1.Job{job}})
+		case "/api/v1/replicationcontrollers", "/api/v1/namespaces/acme-prod-nightly/replicationcontrollers":
+			writeJSON(w, 200, corev1.ReplicationControllerList{})
+		case "/api/v1/pods", "/api/v1/namespaces/acme-prod-nightly/pods":
+			writeJSON(w, 200, corev1.PodList{Items: []corev1.Pod{pod}})
+		default:
+			writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, err := New(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	running, err := b.Running(t.Context())
+	if err != nil {
+		t.Fatalf("Running: %v", err)
+	}
+	if len(running) != 1 || running[0].Ref() != (model.AppRef{Project: "acme", Environment: "prod", Name: "nightly"}) {
+		t.Errorf("Running = %+v, want pod attributed to acme/prod/nightly", running)
+	}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pods, err := a.podsOf(t.Context(), model.AppRef{Project: "acme", Environment: "prod", Name: "nightly"})
+	if err != nil || len(pods) != 1 || pods[0].Name != "backup-1-pod" {
+		t.Errorf("podsOf = %+v, %v; want [backup-1-pod]", pods, err)
 	}
 }
 

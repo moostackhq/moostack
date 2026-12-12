@@ -33,6 +33,7 @@ type App struct {
 	Environment string
 	Name        string
 	Containers  []Container
+	Cron        []Cron
 	Routes      []Route
 	Secrets     map[string]string
 	Domain      string
@@ -42,12 +43,18 @@ func (a App) Ref() AppRef { return AppRef{a.Project, a.Environment, a.Name} }
 
 func (a App) Volumes() []string {
 	var vols []string
-	for _, c := range a.Containers {
-		for _, v := range c.Volumes {
+	add := func(vs []Volume) {
+		for _, v := range vs {
 			if v.Name != "" && !slices.Contains(vols, v.Name) {
 				vols = append(vols, v.Name)
 			}
 		}
+	}
+	for _, c := range a.Containers {
+		add(c.Volumes)
+	}
+	for _, j := range a.Cron {
+		add(j.Volumes)
 	}
 	slices.Sort(vols)
 	return vols
@@ -127,7 +134,6 @@ type Container struct {
 	Env         map[string]Value
 	Volumes     []Volume
 	PreStart    *Command
-	Cron        []Cron
 	Healthcheck *Healthcheck
 	Strategy    DeployStrategy
 	StopDelay   int
@@ -159,10 +165,27 @@ type User struct {
 	Group *int64
 }
 
+func (u *User) Clone() *User {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.Group != nil {
+		g := *u.Group
+		cp.Group = &g
+	}
+	return &cp
+}
+
 type Cron struct {
-	Name     string
-	Schedule string
-	Command
+	Name       string
+	Image      string
+	Schedule   string
+	Entrypoint []string
+	Command    []string
+	User       *User
+	Env        map[string]Value
+	Volumes    []Volume
 }
 
 type Healthcheck struct {
@@ -182,6 +205,7 @@ type AppState struct {
 	Name        string
 	Ready, Want int
 	Containers  []string
+	Cron        []string
 	Volumes     []string
 	Images      []string
 	Hosts       []string

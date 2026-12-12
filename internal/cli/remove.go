@@ -133,7 +133,7 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 		checking.Fail()
 		return noApp
 	}
-	if !slices.Equal(apps[idx].Containers, plannedApp.Containers) || !slices.Equal(apps[idx].Volumes, plannedApp.Volumes) {
+	if !slices.Equal(apps[idx].Containers, plannedApp.Containers) || !slices.Equal(apps[idx].Cron, plannedApp.Cron) || !slices.Equal(apps[idx].Volumes, plannedApp.Volumes) {
 		checking.Fail()
 		return fmt.Errorf("app %s on %s changed meanwhile; run again", app, d.Cluster.Ref)
 	}

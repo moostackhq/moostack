@@ -163,3 +163,15 @@ func TestLogsDialFailureNamesCluster(t *testing.T) {
 		t.Errorf("logs dial failure = %v, want error naming prod", err)
 	}
 }
+
+func TestLogsOnDeployedCronOnlyAppReportsNoPods(t *testing.T) {
+	c, home := deployingProd(t)
+	appDir := t.TempDir()
+	writeApp(t, appDir, "name: nightly\ncron:\n  backup: {image: alpine:3, schedule: '0 2 * * *'}\n")
+	t.Chdir(appDir)
+	mustRun(t, c, home, "deploy")
+	stdout, stderr, err := logsOn(t.Context(), c, home)
+	if err == nil || err.Error() != "nightly on prod has no pods" || stdout != "" || stderr != "" {
+		t.Errorf("logs on cron-only app = (%q, %q, %v), want error \"nightly on prod has no pods\"", stdout, stderr, err)
+	}
+}

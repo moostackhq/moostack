@@ -1,0 +1,19 @@
+Cluster prod  k3s v1.37.2+k3s1  1 node  1 project  1 environment  6 apps
+
+Nodes
+  + node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2
+
+Projects
+  shop
+  `- prod
+     |- ! api      0/2          1 cron job
+     |                          api:1
+     |- - idle     0/0
+     |- - nightly  2 cron jobs
+     |                          alpine:3
+     |- - ping     1 cron job
+     |                          curl:8
+     |- + web      2/2          shop.example.com  2 cron jobs
+     |                          web:1
+     `- + worker   1/1          1 cron job
+                                worker:1

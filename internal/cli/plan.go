@@ -288,33 +288,47 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(ref))
 	fmt.Fprintf(&b, "  Action: %s app %s\n", action, tui.Clean(spec.App.Ref().String()))
 	preview := appWith(spec, placeholderImages(spec), nil, domain)
-	b.WriteString("  Containers:\n")
-	for _, c := range preview.Containers {
-		var parts []string
-		if build, ok := spec.Builds[c.Name]; ok {
-			parts = append(parts, buildSourceLabel(spec.Dir, build))
-		} else {
-			parts = append(parts, "image "+tui.Clean(c.Image))
-		}
-		parts = append(parts, plural(c.Replicas, "replica"))
-		if c.Port != 0 {
-			parts = append(parts, fmt.Sprintf("port %d", c.Port))
-		}
-		if len(c.Cron) > 0 {
-			crons := make([]string, len(c.Cron))
-			for i, cr := range c.Cron {
-				crons[i] = fmt.Sprintf("%s (%s)", tui.Clean(cr.Name), tui.Clean(cr.Schedule))
+	if len(preview.Containers) > 0 {
+		b.WriteString("  Containers:\n")
+		for _, c := range preview.Containers {
+			var parts []string
+			if build, ok := spec.ContainerBuilds[c.Name]; ok {
+				parts = append(parts, buildSourceLabel(spec.Dir, build))
+			} else {
+				parts = append(parts, "image "+tui.Clean(c.Image))
 			}
-			parts = append(parts, "cron: "+strings.Join(crons, ", "))
+			parts = append(parts, plural(c.Replicas, "replica"))
+			if c.Port != 0 {
+				parts = append(parts, fmt.Sprintf("port %d", c.Port))
+			}
+			if c.Recreate() {
+				parts = append(parts, "recreate")
+			}
+			fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(c.Name), strings.Join(parts, ", "))
 		}
-		if c.Recreate() {
-			parts = append(parts, "recreate")
+	}
+	if len(preview.Cron) > 0 {
+		b.WriteString("  Cron:\n")
+		crons := slices.Clone(preview.Cron)
+		slices.SortFunc(crons, func(a, b model.Cron) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+		for _, cr := range crons {
+			var source string
+			if src, ok := spec.CronFrom[cr.Name]; ok {
+				source = "from " + tui.Clean(src)
+			} else if build, ok := spec.CronBuilds[cr.Name]; ok {
+				source = buildSourceLabel(spec.Dir, build)
+			} else {
+				source = "image " + tui.Clean(cr.Image)
+			}
+			fmt.Fprintf(&b, "    - %s: %s, schedule %q\n", tui.Clean(cr.Name), source, tui.Clean(cr.Schedule))
 		}
-		fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(c.Name), strings.Join(parts, ", "))
 	}
 	if vols := preview.Volumes(); len(vols) > 0 {
 		type volumeMount struct {
-			container, path string
+			isCron      bool
+			owner, path string
 		}
 		mountsByVolume := make(map[string][]volumeMount, len(vols))
 		for _, c := range preview.Containers {
@@ -322,18 +336,32 @@ func formatDeployPlan(ref string, spec *deployfile.File, domain string, updating
 				if v.Name == "" {
 					continue
 				}
-				mountsByVolume[v.Name] = append(mountsByVolume[v.Name], volumeMount{container: c.Name, path: v.Path})
+				mountsByVolume[v.Name] = append(mountsByVolume[v.Name], volumeMount{owner: c.Name, path: v.Path})
+			}
+		}
+		for _, cr := range preview.Cron {
+			for _, v := range cr.Volumes {
+				if v.Name == "" {
+					continue
+				}
+				mountsByVolume[v.Name] = append(mountsByVolume[v.Name], volumeMount{isCron: true, owner: "cron/" + cr.Name, path: v.Path})
 			}
 		}
 		b.WriteString("  Volumes:\n")
 		for _, vol := range vols {
 			mounts := mountsByVolume[vol]
 			slices.SortFunc(mounts, func(a, b volumeMount) int {
-				return cmp.Or(cmp.Compare(a.container, b.container), cmp.Compare(a.path, b.path))
+				if a.isCron != b.isCron {
+					if a.isCron {
+						return 1
+					}
+					return -1
+				}
+				return cmp.Or(cmp.Compare(a.owner, b.owner), cmp.Compare(a.path, b.path))
 			})
 			formatted := make([]string, len(mounts))
 			for i, m := range mounts {
-				formatted[i] = tui.Clean(m.container) + ":" + tui.Clean(m.path)
+				formatted[i] = tui.Clean(m.owner) + ":" + tui.Clean(m.path)
 			}
 			fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(vol), strings.Join(formatted, ", "))
 		}
@@ -391,6 +419,15 @@ func formatRemoveAppPlan(ref string, state model.AppState, pushed []registry.Pus
 		fmt.Fprintf(&b, "  Containers deleted: %s\n", strings.Join(containers, ", "))
 	} else {
 		b.WriteString("  Containers deleted: none\n")
+	}
+	if len(state.Cron) > 0 {
+		crons := make([]string, len(state.Cron))
+		for i, c := range state.Cron {
+			crons[i] = tui.Clean(c)
+		}
+		fmt.Fprintf(&b, "  Cron jobs deleted: %s\n", strings.Join(crons, ", "))
+	} else {
+		b.WriteString("  Cron jobs deleted: none\n")
 	}
 	if len(state.Volumes) > 0 {
 		volumes := make([]string, len(state.Volumes))

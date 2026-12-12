@@ -15,6 +15,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -77,10 +78,6 @@ func defaultHostName(route string) string {
 
 func defaultHostSecret(route string) string {
 	return route + ".default-host-tls"
-}
-
-func cronJobOf(container, cron string) string {
-	return container + "-" + cron
 }
 
 func appOf(o metav1.Object) string { return o.GetLabels()[appLabel] }
@@ -195,6 +192,7 @@ type workloads struct {
 	deployments  []appsv1.Deployment
 	statefulSets []appsv1.StatefulSet
 	daemonSets   []appsv1.DaemonSet
+	cronJobs     []batchv1.CronJob
 }
 
 func (a *api) workloads(ctx context.Context, namespace string) (workloads, error) {
@@ -254,6 +252,7 @@ func (a *api) workloads(ctx context.Context, namespace string) (workloads, error
 		deployments:  deployments.Items,
 		statefulSets: statefulSets.Items,
 		daemonSets:   daemonSets.Items,
+		cronJobs:     cronJobs.Items,
 	}, nil
 }
 
@@ -330,23 +329,21 @@ func checkNames(app model.App) error {
 	if len(ns) > maxName {
 		return fmt.Errorf("project, environment and name: %s, their namespace's name, is longer than %d characters; shorten the project's name, the environment's or the app's", ns, maxName)
 	}
-	var cronJobs []string
 	for _, c := range app.Containers {
 		if len(c.Name) > maxObject {
 			return fmt.Errorf("containers: %s: %s is longer than %d characters; shorten the container's name", c.Name, c.Name, maxObject)
 		}
-		for _, cron := range c.Cron {
-			name := cronJobOf(c.Name, cron.Name)
-			if len(name) > maxCronJob {
-				return fmt.Errorf("containers: %s: cron: %s: %s is longer than %d characters; shorten the container's name or the scheduled command's", c.Name, cron.Name, name, maxCronJob)
-			}
-			if slices.Contains(cronJobs, name) {
-				return fmt.Errorf("containers: %s: cron: %s: another scheduled command is %s on the cluster too; rename one", c.Name, cron.Name, name)
-			}
-			cronJobs = append(cronJobs, name)
-		}
 		if c.PreStart != nil && c.Name == preStart {
 			return fmt.Errorf("containers: %s: its command before the start is named so on the cluster; name the container otherwise", c.Name)
+		}
+	}
+	for _, cron := range app.Cron {
+		if len(cron.Name) > maxCronJob {
+			return &model.ValidationError{
+				Field:   model.FieldCron,
+				Target:  cron.Name,
+				Message: fmt.Sprintf("%s is longer than %d characters; shorten the cron job's name", cron.Name, maxCronJob),
+			}
 		}
 	}
 	for _, r := range app.Routes {
@@ -387,6 +384,9 @@ func objectsOf(app model.App) (objects, error) {
 		for _, d := range containerObjects(app, c) {
 			writeDoc(&own, d)
 		}
+	}
+	for _, cron := range app.Cron {
+		writeDoc(&own, cronObject(app, cron))
 	}
 	routes := slices.Clone(app.Routes)
 	slices.SortFunc(routes, func(x, y model.Route) int { return cmp.Compare(x.Name, y.Name) })
@@ -528,10 +528,10 @@ func secretsHash(app model.App, c model.Container) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func env(app model.App, c model.Container) []any {
+func envVars(app model.App, m map[string]model.Value) []any {
 	var out []any
-	for _, variable := range slices.Sorted(maps.Keys(c.Env)) {
-		v := c.Env[variable]
+	for _, variable := range slices.Sorted(maps.Keys(m)) {
+		v := m[variable]
 		if v.Secret == "" {
 			out = append(out, map[string]any{"name": variable, "value": v.Value})
 			continue
@@ -543,50 +543,52 @@ func env(app model.App, c model.Container) []any {
 	return out
 }
 
-func containerObjects(app model.App, c model.Container) []any {
-	labels := appLabels(app)
-	labels[containerLabel] = c.Name
-	named := func(name string) map[string]any {
-		return map[string]any{"name": name, "namespace": namespace(app), "labels": labels}
+func setSecurityContext(out map[string]any, u *model.User) {
+	if u == nil {
+		return
 	}
-	meta := func() map[string]any { return named(c.Name) }
-	var docs, mounts, volumes []any
-	for _, v := range c.Volumes {
+	sc := map[string]any{"runAsUser": u.ID}
+	if u.Group != nil {
+		sc["runAsGroup"] = *u.Group
+	}
+	out["securityContext"] = sc
+}
+
+func volumeSpecs(vs []model.Volume) (mounts, volumes []any) {
+	for _, v := range vs {
 		mounts = append(mounts, map[string]any{"name": v.Name, "mountPath": v.Path})
 		volumes = append(volumes, map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": v.Name}})
 	}
-	runs := func(name string) map[string]any {
-		out := map[string]any{"name": name, "image": c.Image}
-		if e := env(app, c); len(e) > 0 {
-			out["env"] = e
-		}
-		if len(mounts) > 0 {
-			out["volumeMounts"] = mounts
-		}
-		return out
+	return mounts, volumes
+}
+
+func containerSpec(app model.App, name, image string, run model.Command, fallbackUser *model.User, env map[string]model.Value, mounts []any) map[string]any {
+	out := map[string]any{"name": name, "image": image}
+	if len(run.Entrypoint) > 0 {
+		out["command"] = run.Entrypoint
 	}
-	setSecurityContext := func(out map[string]any, u *model.User) {
-		if u == nil {
-			return
-		}
-		sc := map[string]any{"runAsUser": u.ID}
-		if u.Group != nil {
-			sc["runAsGroup"] = *u.Group
-		}
-		out["securityContext"] = sc
+	if len(run.Command) > 0 {
+		out["args"] = run.Command
 	}
-	command := func(name string, run model.Command, fallbackUser *model.User) map[string]any {
-		out := runs(name)
-		if len(run.Entrypoint) > 0 {
-			out["command"] = run.Entrypoint
-		}
-		if len(run.Command) > 0 {
-			out["args"] = run.Command
-		}
-		setSecurityContext(out, cmp.Or(run.User, fallbackUser))
-		return out
+	setSecurityContext(out, cmp.Or(run.User, fallbackUser))
+	if e := envVars(app, env); len(e) > 0 {
+		out["env"] = e
 	}
-	container := command(c.Name, model.Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, nil)
+	if len(mounts) > 0 {
+		out["volumeMounts"] = mounts
+	}
+	return out
+}
+
+func containerObjects(app model.App, c model.Container) []any {
+	labels := appLabels(app)
+	labels[containerLabel] = c.Name
+	meta := func() map[string]any {
+		return map[string]any{"name": c.Name, "namespace": namespace(app), "labels": labels}
+	}
+	mounts, volumes := volumeSpecs(c.Volumes)
+	var docs []any
+	container := containerSpec(app, c.Name, c.Image, model.Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, nil, c.Env, mounts)
 	if c.Port != 0 {
 		container["ports"] = []any{map[string]any{"containerPort": c.Port}}
 	}
@@ -600,7 +602,7 @@ func containerObjects(app model.App, c model.Container) []any {
 		pod["terminationGracePeriodSeconds"] = c.StopDelay + gracePeriod
 	}
 	if c.PreStart != nil {
-		pod["initContainers"] = []any{command(preStart, *c.PreStart, c.User)}
+		pod["initContainers"] = []any{containerSpec(app, preStart, c.Image, *c.PreStart, c.User, c.Env, mounts)}
 	}
 	if len(volumes) > 0 {
 		pod["volumes"] = volumes
@@ -627,28 +629,6 @@ func containerObjects(app model.App, c model.Container) []any {
 			},
 		},
 	})
-	for _, cron := range c.Cron {
-		run := map[string]any{"restartPolicy": "Never", "enableServiceLinks": false, "containers": []any{command(cron.Name, cron.Command, nil)}}
-		if len(volumes) > 0 {
-			run["volumes"] = volumes
-		}
-		ran := maps.Clone(labels)
-		delete(ran, containerLabel)
-		ran[cronLabel] = cron.Name
-		docs = append(docs, map[string]any{
-			"apiVersion": "batch/v1",
-			"kind":       "CronJob",
-			"metadata":   named(cronJobOf(c.Name, cron.Name)),
-			"spec": map[string]any{
-				"schedule":          cron.Schedule,
-				"concurrencyPolicy": "Forbid",
-				"jobTemplate": map[string]any{"spec": map[string]any{"template": map[string]any{
-					"metadata": map[string]any{"labels": ran},
-					"spec":     run,
-				}}},
-			},
-		})
-	}
 	if c.Port == 0 {
 		return docs
 	}
@@ -662,6 +642,37 @@ func containerObjects(app model.App, c model.Container) []any {
 		},
 	})
 	return docs
+}
+
+func cronObject(app model.App, cron model.Cron) map[string]any {
+	labels := appLabels(app)
+	labels[cronLabel] = cron.Name
+	mounts, volumes := volumeSpecs(cron.Volumes)
+	container := containerSpec(app, cron.Name, cron.Image, model.Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, nil, cron.Env, mounts)
+	pod := map[string]any{
+		"restartPolicy":      "Never",
+		"enableServiceLinks": false,
+		"containers":         []any{container},
+	}
+	if len(volumes) > 0 {
+		pod["volumes"] = volumes
+	}
+	return map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "CronJob",
+		"metadata":   map[string]any{"name": cron.Name, "namespace": namespace(app), "labels": labels},
+		"spec": map[string]any{
+			"schedule":          cron.Schedule,
+			"concurrencyPolicy": "Forbid",
+			"jobTemplate": map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"spec": map[string]any{"template": map[string]any{
+					"metadata": map[string]any{"labels": labels},
+					"spec":     pod,
+				}},
+			},
+		},
+	}
 }
 
 type routeBackend struct {

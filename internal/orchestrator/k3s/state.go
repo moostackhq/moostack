@@ -91,6 +91,18 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 			}
 		}
 	}
+	addPodAssets := func(s *model.AppState, pod corev1.PodSpec) {
+		for _, v := range pod.Volumes {
+			if v.PersistentVolumeClaim != nil {
+				appendVolume(&s.Volumes, v.PersistentVolumeClaim.ClaimName)
+			}
+		}
+		for _, c := range pod.Containers {
+			if c.Image != "" && !slices.Contains(s.Images, c.Image) {
+				s.Images = append(s.Images, c.Image)
+			}
+		}
+	}
 	runs := func(o metav1.Object, want, ready int32, pod corev1.PodSpec) {
 		i, ok := byRef[whose.of(o)]
 		if !ok {
@@ -110,16 +122,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 				}
 			}
 		}
-		for _, v := range pod.Volumes {
-			if v.PersistentVolumeClaim != nil {
-				appendVolume(&s.Volumes, v.PersistentVolumeClaim.ClaimName)
-			}
-		}
-		for _, c := range pod.Containers {
-			if !slices.Contains(s.Images, c.Image) {
-				s.Images = append(s.Images, c.Image)
-			}
-		}
+		addPodAssets(s, pod)
 	}
 	for i := range w.deployments {
 		d := &w.deployments[i]
@@ -138,6 +141,22 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		d := &w.daemonSets[i]
 		runs(d, d.Status.DesiredNumberScheduled, d.Status.NumberReady, d.Spec.Template.Spec)
 	}
+	for i := range w.cronJobs {
+		cj := &w.cronJobs[i]
+		idx, ok := byRef[whose.of(cj)]
+		if !ok {
+			continue
+		}
+		s := &apps[idx]
+		name := cj.Labels[cronLabel]
+		if name == "" {
+			name = cj.Name
+		}
+		if !slices.Contains(s.Cron, name) {
+			s.Cron = append(s.Cron, name)
+		}
+		addPodAssets(s, cj.Spec.JobTemplate.Spec.Template.Spec)
+	}
 	for i := range ingresses.Items {
 		ing := &ingresses.Items[i]
 		idx, ok := byRef[whose.of(ing)]
@@ -153,6 +172,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	}
 	for i := range apps {
 		slices.Sort(apps[i].Containers)
+		slices.Sort(apps[i].Cron)
 		slices.Sort(apps[i].Volumes)
 		slices.Sort(apps[i].Hosts)
 	}

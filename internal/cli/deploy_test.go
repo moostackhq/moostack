@@ -88,7 +88,7 @@ func deployingProd(t *testing.T) (*fakeCluster, string) {
 }
 
 func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
-	web, cron := strings.Repeat("w", 47), strings.Repeat("c", 45)
+	web := strings.Repeat("w", 47)
 	project, environment, app := strings.Repeat("p", 20), strings.Repeat("e", 20), strings.Repeat("a", 22)
 	for why, tc := range map[string]struct{ file, environment, want string }{
 		"a container longer than 46 characters": {
@@ -101,10 +101,10 @@ func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
 			"",
 			"proxy: " + web + ": " + web + " is longer than 46 characters; shorten the route's name",
 		},
-		"a scheduled command that joins with its container to 47 characters": {
-			"project: acme\nenvironment: main\nname: shop\ncontainers: {c: {image: busybox, cron: {" + cron + ": {schedule: '* * * * *', command: [a]}}}}\n",
+		"a cron job longer than 46 characters": {
+			"project: acme\nenvironment: main\nname: shop\ncron: {" + web + ": {image: busybox, schedule: '* * * * *'}}\n",
 			"",
-			"containers: c: cron: " + cron + ": c-" + cron + " is longer than 46 characters; shorten the container's name or the scheduled command's",
+			"cron: " + web + ": " + web + " is longer than 46 characters; shorten the cron job's name",
 		},
 		"a project, environment and name that join to 64 characters": {
 			"project: " + project + "\nenvironment: " + environment + "\nname: " + app + "\ncontainers: {web: {image: busybox}}\n",
@@ -163,7 +163,7 @@ func TestDeployRefusesAFileWithManifestsAChartOrNoContainersBeforeAnythingElseAn
 	for file, want := range map[string]string{
 		head + "containers: {web: {image: nginx}}\nmanifests: k8s\n": filepath.Join(app, "deploy.yaml") + ": yaml: unmarshal errors:\n  line 5: field manifests not found in type deployfile.file",
 		head + "chart: chart\n": filepath.Join(app, "deploy.yaml") + ": yaml: unmarshal errors:\n  line 4: field chart not found in type deployfile.file",
-		head:                    filepath.Join(app, "deploy.yaml") + ": containers: give at least one",
+		head:                    filepath.Join(app, "deploy.yaml") + ": give at least one container or cron job",
 	} {
 		if err := os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte(file), 0o644); err != nil {
 			t.Fatal(err)
@@ -230,8 +230,9 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 		"name: shop\ncontainers:\n  api: {build: {dockerfile: .}, port: 3000, replicas: 2}\n  cache: {image: \"valkey/valkey:8\", command: [valkey, --save], env: {LEVEL: info, PASSWORD: {secret: B}}}\n" +
 			"  db:\n    image: mariadb\n    port: 3306\n    stop_delay: 0\n    volumes: {data: /var/lib/mysql}\n    healthcheck: {command: [healthcheck.sh]}\n" +
 			"  bot:\n    image: bot\n    replicas: 2\n    rolling: false\n" +
-			"  web:\n    image: drupal\n    port: 80\n    volumes: {files: /files}\n    rolling: true\n    healthcheck: {path: /up}\n" +
-			"    pre_start: {command: [install], user: \"33:34\"}\n    cron: {tidy: {schedule: \"0 3 * * *\", command: [drush, cron], user: 33}, mail: {schedule: \"* * * * *\", command: [mail]}}\n" +
+			"  web:\n    image: drupal\n    port: 80\n    volumes: {files: /files}\n    rolling: true\n    healthcheck: {path: /up}\n    env: {TOKEN: {secret: A}}\n" +
+			"    pre_start: {command: [install], user: \"33:34\"}\n" +
+			"cron:\n  tidy: {from: web, schedule: \"0 3 * * *\", entrypoint: [/bin/sh, -c], command: [drush, cron], user: 33}\n  mail: {from: api, schedule: \"* * * * *\", command: [mail]}\n  report: {build: ., schedule: \"0 4 * * *\", env: {KEY: {secret: B}}}\n" +
 			"proxy:\n  api: {host: api.example.com, to: api}\n" +
 			"secrets: [B, A]\n": {
 			Project: "acme", Environment: "main", Name: "shop",
@@ -242,14 +243,16 @@ func TestDeployChecksTheAppAsItWillRunBeforeItIsBuilt(t *testing.T) {
 				{Name: "db", Image: "mariadb", Port: 3306, Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/var/lib/mysql"}}, Healthcheck: &model.Healthcheck{Command: []string{"healthcheck.sh"}}},
 				{
 					Name: "web", Image: "drupal", Port: 80, Replicas: 1, StopDelay: 5, Strategy: model.StrategyRolling,
+					Env:         map[string]model.Value{"TOKEN": {Secret: "A"}},
 					Volumes:     []model.Volume{{Name: "files", Path: "/files"}},
 					Healthcheck: &model.Healthcheck{Path: "/up"},
 					PreStart:    &model.Command{Command: []string{"install"}, User: &model.User{ID: 33, Group: new(int64(34))}},
-					Cron: []model.Cron{
-						{Name: "mail", Schedule: "* * * * *", Command: model.Command{Command: []string{"mail"}}},
-						{Name: "tidy", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"drush", "cron"}, User: &model.User{ID: 33}}},
-					},
 				},
+			},
+			Cron: []model.Cron{
+				{Name: "mail", Image: "moostack.local/acme/main/shop/api", Schedule: "* * * * *", Command: []string{"mail"}},
+				{Name: "report", Image: "moostack.local/acme/main/shop/cron/report", Schedule: "0 4 * * *", Env: map[string]model.Value{"KEY": {Secret: "B"}}},
+				{Name: "tidy", Image: "drupal", Schedule: "0 3 * * *", Entrypoint: []string{"/bin/sh", "-c"}, Command: []string{"drush", "cron"}, User: &model.User{ID: 33}, Env: map[string]model.Value{"TOKEN": {Secret: "A"}}, Volumes: []model.Volume{{Name: "files", Path: "/files"}}},
 			},
 			Routes: []model.Route{
 				{Name: "api", Host: "api.example.com", Paths: []model.RoutePath{{Path: "/", Container: "api"}}},

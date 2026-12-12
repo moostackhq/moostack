@@ -566,3 +566,27 @@ func TestAppViewEscapesAllFields(t *testing.T) {
 		}
 	}
 }
+
+func TestAppPageAndProjectsRenderCronOnlyAppWithoutError(t *testing.T) {
+	t.Parallel()
+	o := stubReader{
+		envs: []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
+		apps: []model.AppState{{
+			Project: "acme", Environment: "prod", Name: "nightly",
+			Cron:   []string{"backup"},
+			Images: []string{"alpine:3"},
+		}},
+	}
+	res, body := appPage(t, o, "acme", "prod", "nightly")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("app page status %d, want 200:\n%s", res.StatusCode, body)
+	}
+	if strings.Contains(body, "alert-error") || !strings.Contains(body, "alpine:3") || !strings.Contains(body, "No running containers.") {
+		t.Errorf("unexpected cron-only app page:\n%s", body)
+	}
+	c := console.New(o)
+	pRes, pBody := send(t, c, http.MethodGet, "/console/", newSession(t, c), nil)
+	if pRes.StatusCode != http.StatusOK || strings.Contains(pBody, "alert-error") || !strings.Contains(pBody, "nightly") {
+		t.Errorf("unexpected cron-only projects page (%d):\n%s", pRes.StatusCode, pBody)
+	}
+}

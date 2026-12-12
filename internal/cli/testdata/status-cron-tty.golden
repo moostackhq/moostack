@@ -1,0 +1,14 @@
+Cluster [1mprod[0m  [2mk3s v1.37.2+k3s1  1 node  1 project  1 environment  3 apps[0m
+
+[1mNodes[0m
+  [32m✓[0m node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2
+
+[1mProjects[0m
+  [1mshop[0m
+  [2m└─ [0mprod
+  [2m   ├─ [0m[31m✗[0m api      [31m0/2[0m          [2m1 cron job[0m
+  [2m   │  [0m                        [2mapi:1[0m
+  [2m   ├─ [0m[2m-[0m nightly  [2m2 cron jobs[0m
+  [2m   │  [0m                        [2malpine:3[0m
+  [2m   └─ [0m[32m✓[0m web      [32m2/2[0m          shop.example.com  [2m2 cron jobs[0m
+  [2m      [0m                        [2mweb:1[0m

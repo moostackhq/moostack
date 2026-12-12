@@ -1,0 +1,11 @@
+Plan for cluster prod:
+  Action: create app acme/main/shop
+  Containers:
+    - web: image nginx:1, 2 replicas, port 8080, recreate
+  Cron:
+    - cleanup: from web, schedule "0 3 * * *"
+    - ping: image curlimages/curl:8.11.0, schedule "*/5 * * * *"
+    - report: build dockerfile report, schedule "0 4 * * *"
+    - sync: build railpack sync, schedule "0 5 * * *"
+  Volumes:
+    - uploads: web:/var/www/uploads, cron/cleanup:/uploads

@@ -1,0 +1,6 @@
+Plan for cluster prod:
+  Action: remove app acme/main/shop
+  Containers deleted: web
+  Cron jobs deleted: cleanup, report
+  Volumes deleted: uploads
+  Registry images removed: acme/main/shop/web:live, acme/main/shop/cron/report:live

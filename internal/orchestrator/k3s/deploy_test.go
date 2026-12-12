@@ -499,11 +499,16 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 		{
 			Name: "db", Image: "example.test/db:1", Replicas: 1,
 			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
-			Cron:    []model.Cron{{Name: "tidy", Schedule: "0 3 * * *", Command: model.Command{Command: []string{"tidy"}, User: &model.User{ID: 33}}}},
 		},
 		{
 			Name: "worker", Image: "example.test/worker:1", Replicas: 1,
 			Volumes: []model.Volume{{Name: "data", Path: "/work/data"}},
+		},
+	}, Cron: []model.Cron{
+		{
+			Name: "tidy", Image: "example.test/db:1", Schedule: "0 3 * * *",
+			Command: []string{"tidy"}, User: &model.User{ID: 33},
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
 		},
 	}}
 	deploy(t, b, app)
@@ -524,11 +529,14 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 		t.Errorf("PVC data unexpectedly carries moostack.dev/container: %v", claim.Labels)
 	}
 	claimUID := claim.UID
-	job, err := admin.BatchV1().CronJobs(ns).Get(ctx, "db-tidy", metav1.GetOptions{})
+	job, err := admin.BatchV1().CronJobs(ns).Get(ctx, "tidy", metav1.GetOptions{})
 	if err != nil || job.Spec.Schedule != "0 3 * * *" || *job.Spec.JobTemplate.Spec.Template.Spec.Containers[0].SecurityContext.RunAsUser != 33 {
-		t.Errorf("the CronJob of db's scheduled command: %v, %+v", err, job.Spec)
+		t.Errorf("the CronJob tidy: %v, %+v", err, job.Spec)
 	}
-	want := []string{"CronJob.batch/db-tidy", "Deployment.apps/db", "Deployment.apps/worker", "PersistentVolumeClaim/data"}
+	if job.Labels["moostack.dev/app"] != name || job.Labels["moostack.dev/cron"] != "tidy" || job.Labels["moostack.dev/container"] != "" {
+		t.Errorf("CronJob tidy labels = %v, want only app and cron labels", job.Labels)
+	}
+	want := []string{"CronJob.batch/tidy", "Deployment.apps/db", "Deployment.apps/worker", "PersistentVolumeClaim/data"}
 	if got := record(t, name); !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
@@ -542,13 +550,13 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 		t.Errorf("PVC data while still mounted by db: %v, uid=%s (want %s), deleted=%v", err, claim.UID, claimUID, claim.DeletionTimestamp)
 	}
 
-	app.Containers[0].Volumes, app.Containers[0].Cron = nil, nil
+	app.Containers[0].Volumes, app.Cron = nil, nil
 	deploy(t, b, app)
 	if claim, err := admin.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "data", metav1.GetOptions{}); err != nil || claim.UID != claimUID || claim.DeletionTimestamp != nil {
 		t.Errorf("the claim of a volume the app no longer has: %v, uid=%s (want %s), deleted at %v, want it left", err, claim.UID, claimUID, claim.DeletionTimestamp)
 	}
-	if _, err := admin.BatchV1().CronJobs(ns).Get(ctx, "db-tidy", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the CronJob of a scheduled command the app no longer has: %v, want it deleted", err)
+	if _, err := admin.BatchV1().CronJobs(ns).Get(ctx, "tidy", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the CronJob of a cron job the app no longer has: %v, want it deleted", err)
 	}
 	if got, want := record(t, name), []string{"Deployment.apps/db", "PersistentVolumeClaim/data"}; !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
@@ -5056,7 +5064,7 @@ func TestCheckOnClusterWhoseContextEndsAsItReadsTheAppsNamespaceOrObjectsFailsWi
 func scheduled(name string, commands int) model.App {
 	app := web(name, 1)
 	for n := range commands {
-		app.Containers[0].Cron = append(app.Containers[0].Cron, model.Cron{Name: fmt.Sprint("c", n), Schedule: "0 3 * * *", Command: model.Command{Command: []string{"tidy"}}})
+		app.Cron = append(app.Cron, model.Cron{Name: fmt.Sprint("c", n), Image: "example.test/web:1", Schedule: "0 3 * * *", Command: []string{"tidy"}})
 	}
 	return app
 }
@@ -5600,7 +5608,7 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 		"CheckOnCluster": lacking.CheckOnCluster(within(t, time.Minute), needing),
 		"Deploy":         lacking.Deploy(within(t, time.Minute), needing, starts(&steps)),
 	} {
-		if want := "cronjob/web-c0: the kind is going"; err == nil || err.Error() != want {
+		if want := "cronjob/c0: the kind is going"; err == nil || err.Error() != want {
 			t.Errorf("%s with an object of a kind that the cluster lists and whose objects it no longer does: %v, want %q", call, err, want)
 		}
 	}
@@ -6700,6 +6708,96 @@ func TestMultipleRoutesAndPathsApplyReorderDropWaitCertificatesAndRemoveCleanly(
 	}
 	if err := b.Remove(within(t, time.Minute), app.Ref(), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Remove multi-route app: %v", err)
+	}
+	gone(t, name)
+}
+
+func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
+	t.Parallel()
+	b, name := deployer(t), unique("cronlife")
+	ns := nsFor(name)
+	ctx := within(t, 2*time.Minute)
+
+	cronOnly := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name,
+		Secrets: map[string]string{"TOKEN": "s3cr3t"},
+		Cron: []model.Cron{
+			{Name: "zeta", Image: "example.test/zeta:1", Schedule: "0 4 * * *", Volumes: []model.Volume{{Name: "backups", Path: "/backups"}}},
+			{Name: "alpha", Image: "example.test/alpha:1", Schedule: "0 3 * * *", Command: []string{"run"}, Env: map[string]model.Value{"TOKEN": {Secret: "TOKEN"}}},
+		},
+	}
+	var steps []orchestrator.Step
+	if err := b.Deploy(ctx, cronOnly, starts(&steps)); err != nil {
+		t.Fatalf("Deploy(cronOnly): %v", err)
+	}
+	if !slices.Contains(steps, orchestrator.WaitingForReady) {
+		t.Errorf("Deploy(cronOnly) steps = %v, want WaitingForReady", steps)
+	}
+	jobs, err := admin.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
+	if err != nil || len(jobs.Items) != 0 {
+		t.Errorf("Jobs after Deploy(cronOnly) = %d, %v; want 0", len(jobs.Items), err)
+	}
+	findApp := func() model.AppState {
+		t.Helper()
+		apps, err := b.Apps(ctx)
+		if err != nil {
+			t.Fatalf("Apps: %v", err)
+		}
+		for _, a := range apps {
+			if a.Ref() == cronOnly.Ref() {
+				return a
+			}
+		}
+		t.Fatalf("app %s not found in Apps: %+v", name, apps)
+		return model.AppState{}
+	}
+	st := findApp()
+	if st.Want != 0 || st.Ready != 0 || len(st.Containers) != 0 || !slices.Equal(st.Cron, []string{"alpha", "zeta"}) || !slices.Equal(st.Volumes, []string{"backups"}) {
+		t.Errorf("Apps(cronOnly) = %+v", st)
+	}
+	if imgs := slices.Sorted(slices.Values(st.Images)); !slices.Equal(imgs, []string{"example.test/alpha:1", "example.test/zeta:1"}) {
+		t.Errorf("Apps(cronOnly).Images = %q", st.Images)
+	}
+	if err := b.Logs(ctx, cronOnly.Ref(), orchestrator.LogOptions{}, io.Discard); !errors.Is(err, orchestrator.ErrNoReplicas) {
+		t.Errorf("Logs(cronOnly) = %v, want ErrNoReplicas", err)
+	}
+
+	mixed := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name, Domain: "c1.example.test",
+		Containers: []model.Container{{
+			Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1,
+			Volumes: []model.Volume{{Name: "backups", Path: "/backups"}},
+		}},
+		Cron:   []model.Cron{{Name: "alpha", Image: "example.test/alpha:1", Schedule: "0 3 * * *"}},
+		Routes: []model.Route{{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}
+	deploy(t, b, mixed)
+	st = findApp()
+	if st.Want != 1 || !slices.Equal(st.Containers, []string{"web"}) || !slices.Equal(st.Cron, []string{"alpha"}) || !slices.Equal(st.Volumes, []string{"backups"}) {
+		t.Errorf("Apps(mixed) = %+v", st)
+	}
+
+	backToCron := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name,
+		Cron: []model.Cron{{Name: "alpha", Image: "example.test/alpha:1", Schedule: "0 3 * * *"}},
+	}
+	if err := b.Deploy(ctx, backToCron, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy(mixed -> cronOnly): %v", err)
+	}
+	st = findApp()
+	if st.Want != 0 || st.Ready != 0 || len(st.Containers) != 0 || !slices.Equal(st.Cron, []string{"alpha"}) || !slices.Equal(st.Volumes, []string{"backups"}) || len(st.Hosts) != 0 {
+		t.Errorf("Apps(mixed -> cronOnly) = %+v", st)
+	}
+	cm, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, name+".objects", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get record: %v", err)
+	}
+	if cm.Labels["moostack.dev/default-hosts"] != "" || cm.Data["default-hosts"] != "" {
+		t.Errorf("record still has default-hosts after mixed -> cronOnly: labels=%v data=%v", cm.Labels, cm.Data)
+	}
+
+	if err := b.Remove(ctx, cronOnly.Ref(), func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Remove(cronOnly): %v", err)
 	}
 	gone(t, name)
 }

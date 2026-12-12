@@ -61,12 +61,22 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 					Volumes:     []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}, {Name: "private", Path: "/opt/drupal/private"}},
 					Healthcheck: &model.Healthcheck{Path: "/user/login"},
 					PreStart:    &model.Command{Command: []string{"drupal-install"}, User: &model.User{ID: 33, Group: new(int64(33))}},
-					Cron: []model.Cron{
-						{Name: "drupal", Schedule: "*/5 * * * *", Command: model.Command{Command: []string{"drush", "cron"}, User: &model.User{ID: 33}}},
-						{Name: "report", Schedule: "0 3 * * 1", Command: model.Command{Command: []string{"drush", "report"}}},
-					},
 				},
 				{Name: "probe", Image: "example.test/probe:1", Port: 8080, Replicas: 1, Healthcheck: &model.Healthcheck{Path: "/up"}, PreStart: &model.Command{Command: []string{"warm"}}},
+			},
+			Cron: []model.Cron{
+				{
+					Name: "drupal", Image: "moostack.local/drupal/web@sha256:5555", Schedule: "*/5 * * * *",
+					Command: []string{"drush", "cron"}, User: &model.User{ID: 33},
+					Env:     map[string]model.Value{"DB_PASSWORD": {Secret: "DB_PASSWORD"}, "DRUPAL_HOST": {Value: "drupal.example.com"}},
+					Volumes: []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}, {Name: "private", Path: "/opt/drupal/private"}},
+				},
+				{
+					Name: "report", Image: "moostack.local/drupal/web@sha256:5555", Schedule: "0 3 * * 1",
+					Command: []string{"drush", "report"},
+					Env:     map[string]model.Value{"DB_PASSWORD": {Secret: "DB_PASSWORD"}, "DRUPAL_HOST": {Value: "drupal.example.com"}},
+					Volumes: []model.Volume{{Name: "files", Path: "/opt/drupal/web/sites/default/files"}, {Name: "private", Path: "/opt/drupal/private"}},
+				},
 			},
 			Routes: []model.Route{{Name: "web", Host: "drupal.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
 		},
@@ -358,7 +368,6 @@ func TestReadinessProbeHostHeader(t *testing.T) {
 func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 	web := []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}}
 	webRoute := []model.Route{{Name: "web", Host: "web.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
-	cmd := model.Command{Command: []string{"a"}}
 	long := strings.Repeat("a", 63)
 	for name, c := range map[string]struct {
 		app  model.App
@@ -372,10 +381,10 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"an environment with a dot":                    {model.App{Project: "acme", Environment: "eu.prod", Name: "shop", Containers: web}, `environment: "eu.prod" may hold only lowercase letters, digits and hyphens`},
 		"a namespace's name of 62 characters":                                    {model.App{Project: long[:20], Environment: long[:20], Name: long[:20], Containers: web}, ""},
 		"a container's object's name of 45 characters":                           {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:45], Image: "i", Replicas: 1}}}, ""},
-		"a CronJob's name of 45 characters":                                      {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:30], Image: "i", Replicas: 1, Cron: []model.Cron{{Name: long[:14], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
+		"a CronJob's name of 45 characters":                                      {model.App{Project: "acme", Environment: "main", Name: "longappname", Cron: []model.Cron{{Name: long[:45], Image: "i", Schedule: "0 3 * * *"}}}, ""},
 		"a namespace's name of 63 characters":                                    {model.App{Project: long[:21], Environment: long[:20], Name: long[:20], Containers: web}, ""},
 		"a namespace's name of 64 characters":                                    {model.App{Project: long[:22], Environment: long[:20], Name: long[:20], Containers: web}, "project, environment and name: " + long[:22] + "-" + long[:20] + "-" + long[:20] + ", their namespace's name, is longer than 63 characters; shorten the project's name, the environment's or the app's"},
-		"a container's object's name of 47 characters, with a scheduled command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i", Replicas: 1, Cron: []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
+		"a container's object's name of 47 characters, with a cron job":          {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i", Replicas: 1}}, Cron: []model.Cron{{Name: "a", Image: "i", Schedule: "0 3 * * *"}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
 		"a container's object's name of 46 characters":                           {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:46], Image: "i", Port: 80, Replicas: 1}}}, ""},
 		"a container's object's name of 47 characters":                           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:47], Image: "i", Replicas: 1}}}, "containers: " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the container's name"},
 		"a route's name of 46 characters":                                        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: web, Routes: []model.Route{{Name: long[:46], DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}}, ""},
@@ -424,7 +433,7 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 				{Name: "web", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 			}}, "",
 		},
-		"nothing to run": {model.App{Project: "acme", Environment: "main", Name: "shop"}, "the app has no containers"},
+		"nothing to run": {model.App{Project: "acme", Environment: "main", Name: "shop"}, "give at least one container or cron job"},
 		"an environment variable with an equals sign":        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A=B": {Value: "1"}}}}}, `container web: env: "A=B" isn't a name an environment variable can have`},
 		"a secret the app doesn't have":                      {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"C": "1"}}, `container web: env: A: the secret "B" isn't in secrets`},
 		"a secret of escapes the app doesn't have":           {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A": {Secret: "\x1b[31mB\nC"}}}}}, `container web: env: A: the secret "\x1b[31mB\nC" isn't in secrets`},
@@ -435,10 +444,10 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"two containers sharing one bare volume":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/srv/uploads"}}}, {Name: "worker", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/work/uploads"}}}}}, ""},
 		"an unknown deploy strategy":                         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Strategy: model.DeployStrategy(3)}}}, "container web: strategy: 3 isn't a deploy strategy"},
 		"a volume with two replicas and rolling":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "db", Image: "i", Replicas: 2, Volumes: []model.Volume{{Name: "data", Path: "/d"}}, Strategy: model.StrategyRolling}}}, "container db: replicas: a container with volumes runs as one replica"},
-		"a scheduled command's name with a capital":          {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Cron: []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *", Command: cmd}}}}}, `container web: cron: "Nightly" may hold only lowercase letters, digits and hyphens`},
-		"two scheduled commands of one CronJob":              {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "a", Image: "i", Replicas: 1, Cron: []model.Cron{{Name: "b-c", Schedule: "0 3 * * *", Command: cmd}}}, {Name: "a-b", Image: "i", Replicas: 1, Cron: []model.Cron{{Name: "c", Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: a-b: cron: c: another scheduled command is a-b-c on the cluster too; rename one"},
-		"a CronJob's name of 46 characters":                  {model.App{Project: "acme", Environment: "main", Name: "longappname", Containers: []model.Container{{Name: long[:30], Image: "i", Replicas: 1, Cron: []model.Cron{{Name: long[:15], Schedule: "0 3 * * *", Command: cmd}}}}}, ""},
-		"a CronJob's name of 47 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: long[:30], Image: "i", Replicas: 1, Cron: []model.Cron{{Name: long[:16], Schedule: "0 3 * * *", Command: cmd}}}}}, "containers: " + long[:30] + ": cron: " + long[:16] + ": " + long[:30] + "-" + long[:16] + " is longer than 46 characters; shorten the container's name or the scheduled command's"},
+		"a cron job's name with a capital":                   {model.App{Project: "acme", Environment: "main", Name: "shop", Cron: []model.Cron{{Name: "Nightly", Image: "i", Schedule: "0 3 * * *"}}}, `cron: "Nightly" may hold only lowercase letters, digits and hyphens`},
+		"a cron job sharing a name with a container":         {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: web, Cron: []model.Cron{{Name: "web", Image: "i", Schedule: "0 3 * * *"}}}, ""},
+		"a CronJob's name of 46 characters":                  {model.App{Project: "acme", Environment: "main", Name: "longappname", Cron: []model.Cron{{Name: long[:46], Image: "i", Schedule: "0 3 * * *"}}}, ""},
+		"a CronJob's name of 47 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Cron: []model.Cron{{Name: long[:47], Image: "i", Schedule: "0 3 * * *"}}}, "cron " + long[:47] + ": " + long[:47] + " is longer than 46 characters; shorten the cron job's name"},
 		"a container named as its command before the start":  {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i", Replicas: 1, PreStart: &model.Command{Command: []string{"a"}}}}}, "containers: pre-start: its command before the start is named so on the cluster; name the container otherwise"},
 		"a container named pre-start without such a command": {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "pre-start", Image: "i", Replicas: 1}}}, ""},
 		"a secret the app has":                               {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A": {Secret: "B"}}}}, Secrets: map[string]string{"B": ""}}, ""},
@@ -650,10 +659,12 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 				c.Volumes = []model.Volume{{Name: name(12), Path: "/d"}}
 			}
 			if rng.IntN(3) == 0 {
-				c.Cron = []model.Cron{{Name: name(12), Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}}
+				cronName := name(12)
 				if rng.IntN(2) == 0 {
-					c.Name = valid(8)
-					c.Cron[0].Name = filling(len(c.Name+"-"), 46)
+					cronName = filling(0, 46)
+				}
+				if !slices.ContainsFunc(app.Cron, func(j model.Cron) bool { return j.Name == cronName }) {
+					app.Cron = append(app.Cron, model.Cron{Name: cronName, Image: "example.test/i:1", Schedule: "0 3 * * *", Command: []string{"a"}})
 				}
 			}
 			if !containsName(app.Containers, c.Name) {
@@ -762,8 +773,10 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 	f.Add(long[:31], long[:31], long[:42], "web", long, long[:3], domainOf(253), "", "health.example.com")
 	f.Add(long[:31], long[:32], "shop", "web", "", "", "a.example.com", "", "")
 	f.Add("acme", "main", long[:43], "web", "", "", "a.example.com", "", "")
-	f.Add("acme", "main", "shop", long[:29], "", long[:11], "a.example.com", "b.example.com", "")
-	f.Add("acme", "main", "shop", long[:29], "", long[:12], "a.example.com", "", "")
+	f.Add("acme", "main", "shop", long[:29], "", long[:46], "a.example.com", "b.example.com", "")
+	f.Add("acme", "main", "shop", long[:29], "", long[:47], "a.example.com", "", "")
+	f.Add("acme", "main", "nightly", "", "backups", long[:46], "", "", "")
+	f.Add("acme", "main", "nightly", "", "", long[:47], "", "", "")
 	f.Add("Acme", "eu.prod", "1shop", "pre-start", "Data", "a/b", "A.example.com", "", "bad host")
 	f.Add("acme", "main", long[:20], "\x1b[31m"+long[:26], "", "", "a.example.com", "", "")
 	f.Add("acme", "main", "shop", "web", "", "\x1b[31m"+long, "a.example.com", "", "")
@@ -782,13 +795,15 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 			c.Volumes = []model.Volume{{Name: volume, Path: "/d"}}
 		}
 		if cron != "" {
-			c.Cron = []model.Cron{{Name: cron, Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}}
+			app.Cron = []model.Cron{{Name: cron, Image: "example.test/i:1", Schedule: "0 3 * * *", Command: []string{"a"}}}
 		}
-		app.Containers = []model.Container{c}
-		if host1 != "" {
+		if container != "" || cron == "" {
+			app.Containers = []model.Container{c}
+		}
+		if host1 != "" && len(app.Containers) > 0 {
 			app.Routes = append(app.Routes, model.Route{Name: "r1", Host: host1, Paths: []model.RoutePath{{Path: "/", Container: container}}})
 		}
-		if host2 != "" {
+		if host2 != "" && len(app.Containers) > 0 {
 			app.Routes = append(app.Routes, model.Route{Name: "r2", Host: host2, Paths: []model.RoutePath{{Path: "/api", Container: container}}})
 		}
 		app.Secrets = map[string]string{"A": "1"}
@@ -926,6 +941,8 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 			{Name: "db", Image: "i", Replicas: 1, Env: map[string]model.Value{"PASSWORD": {Secret: "DB"}}},
 			{Name: "plain", Image: "i", Replicas: 1, Env: map[string]model.Value{"LEVEL": {Value: "info"}}},
 			{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"DB_PASSWORD": {Secret: "DB"}, "SALT": {Secret: "SALT"}}},
+		}, Cron: []model.Cron{
+			{Name: "nightly", Image: "i", Schedule: "0 3 * * *", Env: map[string]model.Value{"DB_PASSWORD": {Secret: "DB"}}},
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -935,6 +952,10 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 			if o.GetKind() == "Deployment" {
 				template, _, _ := unstructured.NestedMap(o.Object, "spec", "template")
 				out[o.GetName()] = fmt.Sprint(template)
+			}
+			if o.GetKind() == "CronJob" {
+				template, _, _ := unstructured.NestedMap(o.Object, "spec", "jobTemplate", "spec", "template")
+				out["cron/"+o.GetName()] = fmt.Sprint(template)
 			}
 		}
 		return out
@@ -985,7 +1006,10 @@ func TestAnAcceptedAppsObjectsHaveDistinctNamesAndDistinctAppsHaveDistinctNamesp
 				c.Volumes = []model.Volume{{Name: name(), Path: "/d"}}
 			}
 			if rng.IntN(2) == 0 {
-				c.Cron = []model.Cron{{Name: name(), Schedule: "0 3 * * *", Command: model.Command{Command: []string{"a"}}}}
+				cronName := name()
+				if !slices.ContainsFunc(app.Cron, func(j model.Cron) bool { return j.Name == cronName }) {
+					app.Cron = append(app.Cron, model.Cron{Name: cronName, Image: "example.test/i:1", Schedule: "0 3 * * *", Command: []string{"a"}})
+				}
 			}
 			if !containsName(app.Containers, c.Name) {
 				app.Containers = append(app.Containers, c)
