@@ -895,13 +895,12 @@ func FuzzTheMessagesOfACommand(f *testing.F) {
 	f.Add([]byte{}, []byte{3}, []byte("\x03{"))
 	f.Add([]byte{9, 9}, []byte("\x03null"), []byte("\x03[]"))
 	f.Fuzz(func(t *testing.T, first, second, third []byte) {
-		var out execOutput
+		var stdout, stderr strings.Builder
+		d := execDemux{stdout: &stdout, stderr: &stderr}
 		var printed, said int
 		for _, message := range [][]byte{first, second, third} {
-			if err := out.take(message); err != nil {
-				if len(message) == 0 || message[0] != execStatus {
-					t.Errorf("the message %q is refused with %v, and is no status", message, err)
-				}
+			if err := d.take(message); err != nil {
+				t.Errorf("the message %q failed writing to buffers: %v", message, err)
 				continue
 			}
 			if len(message) > 0 && message[0] == execStdout {
@@ -911,8 +910,11 @@ func FuzzTheMessagesOfACommand(f *testing.F) {
 				said += len(message) - 1
 			}
 		}
-		if out.stdout.Len() != printed || out.stderr.Len() != said {
-			t.Errorf("of %d and %d bytes sent as output and error output, %d and %d were taken", printed, said, out.stdout.Len(), out.stderr.Len())
+		if stdout.Len() != printed || stderr.Len() != said {
+			t.Errorf("of %d and %d bytes sent as output and error output, %d and %d were taken", printed, said, stdout.Len(), stderr.Len())
+		}
+		if d.gotStatus {
+			_ = decodeExecStatus(d.statusBuf.Bytes(), d.statusTruncated)
 		}
 	})
 }

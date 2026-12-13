@@ -74,6 +74,9 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		"ContainerLogs": func(f *orchestratortest.Fake) error {
 			return f.ContainerLogs(ctx, "acme/main/shop/web-1/web", orchestrator.LogOptions{}, &bytes.Buffer{})
 		},
+		"Exec": func(f *orchestratortest.Fake) error {
+			return f.Exec(ctx, ref("shop"), orchestrator.ExecOptions{Command: []string{"true"}})
+		},
 		"Environments": func(f *orchestratortest.Fake) error { _, err := f.Environments(ctx); return err },
 		"Apps":         func(f *orchestratortest.Fake) error { _, err := f.Apps(ctx); return err },
 		"Running": func(f *orchestratortest.Fake) error { _, err := f.Running(ctx); return err },
@@ -2152,4 +2155,94 @@ func TestFakeRemovePreservesAppRecreatedDuringTellAndCollidingNamedEntry(t *test
 			t.Errorf("batch environment remained after removing all cron-only apps: %v", envs)
 		}
 	})
+}
+
+func TestFakeExecReplicasOnExecAndFail(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := &orchestratortest.Fake{}
+	app := model.App{
+		Project: "acme", Environment: "main", Name: "shop",
+		Containers: []model.Container{
+			{Name: "web", Image: "example.test/web:1", Replicas: 2},
+		},
+	}
+	if err := f.Deploy(ctx, app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotTarget orchestrator.ExecReplica
+	var gotCmd []string
+	var order []string
+	f.ExecReplicas = map[model.AppRef][]orchestrator.ExecReplica{
+		app.Ref(): {
+			{Instance: "web-old", Container: "web", Running: true, Ready: true, Started: orchestratortest.Started},
+			{Instance: "web-new", Container: "web", Running: true, Ready: true, Started: orchestratortest.Started.Add(time.Minute)},
+		},
+	}
+	f.OnExec = func(_ context.Context, target orchestrator.ExecReplica, o orchestrator.ExecOptions) error {
+		order = append(order, "exec")
+		gotTarget = target
+		gotCmd = o.Command
+		_, _ = io.WriteString(o.Stdout, "ok")
+		return nil
+	}
+
+	var out bytes.Buffer
+	err := f.Exec(ctx, app.Ref(), orchestrator.ExecOptions{
+		Command: []string{"echo", "ok"},
+		Stdout:  &out,
+		Ready: func() error {
+			order = append(order, "ready")
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if gotTarget.Instance != "web-new" || !slices.Equal(gotCmd, []string{"echo", "ok"}) || out.String() != "ok" {
+		t.Errorf("target=%+v cmd=%v out=%q", gotTarget, gotCmd, out.String())
+	}
+	if !slices.Equal(order, []string{"ready", "exec"}) {
+		t.Errorf("order=%v, want [ready exec]", order)
+	}
+
+	f.ExecReplicas = nil
+	f.NoReplicas = map[model.AppRef]bool{app.Ref(): true}
+	var noRep *orchestrator.NoRunningReplicasError
+	if err := f.Exec(ctx, app.Ref(), orchestrator.ExecOptions{Command: []string{"true"}}); !errors.As(err, &noRep) || !errors.Is(err, orchestrator.ErrNoReplicas) {
+		t.Errorf("NoReplicas Exec: %v, want NoRunningReplicasError", err)
+	}
+
+	wantFail := errors.New("injected exec failure")
+	f.Fail("Exec", wantFail)
+	if err := f.Exec(ctx, app.Ref(), orchestrator.ExecOptions{Command: []string{"true"}}); !errors.Is(err, wantFail) {
+		t.Errorf("Fail(Exec): %v, want %v", err, wantFail)
+	}
+	f.Fail("Exec", nil)
+
+	f.OnExec = func(ctx context.Context, _ orchestrator.ExecReplica, _ orchestrator.ExecOptions) error {
+		_, err := f.Apps(ctx)
+		return err
+	}
+	f.NoReplicas = nil
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = f.Exec(ctx, app.Ref(), orchestrator.ExecOptions{
+				Command: []string{"true"},
+				Ready: func() error {
+					_, err := f.Apps(ctx)
+					return err
+				},
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = f.Deploy(ctx, app, func(orchestrator.Progress) {})
+		}()
+	}
+	wg.Wait()
 }

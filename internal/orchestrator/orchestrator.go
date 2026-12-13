@@ -32,6 +32,7 @@ type Orchestrator interface {
 	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(Progress)) error
 	Remove(ctx context.Context, app model.AppRef, tell func(Progress)) error
 	Logs(ctx context.Context, app model.AppRef, o LogOptions, w io.Writer) error
+	Exec(ctx context.Context, app model.AppRef, o ExecOptions) error
 
 	Preflight(ctx context.Context, host Host, want NodeRequest) (model.Node, error)
 	AddNode(ctx context.Context, host Host, n model.Node, tell func(Progress)) error
@@ -99,6 +100,19 @@ const (
 type LogOptions struct {
 	Tail   int
 	Follow bool
+}
+
+type TerminalSize struct {
+	Width  uint16
+	Height uint16
+}
+
+type ExitError struct {
+	Code int
+}
+
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("exit status %d", e.Code)
 }
 
 type NodeRequest struct {

@@ -34,6 +34,7 @@ type Env struct {
 	Home             string
 	Dir              string
 	LocalUser        string
+	Stdin            io.Reader
 	Stdout           io.Writer
 	Stderr           io.Writer
 	Terminal         func(exit func(code int)) (terminal.Terminal, io.Closer)
@@ -60,6 +61,7 @@ func OSEnv() (Env, error) {
 	return Env{
 		Home:      home,
 		LocalUser: u.Username,
+		Stdin:     os.Stdin,
 		Stdout:    os.Stdout,
 		Stderr:    os.Stderr,
 		Terminal:  terminal.Open,
@@ -97,6 +99,7 @@ func New(env Env) *cli.Command {
 			secretCommand(env),
 			deployCommand(env),
 			logsCommand(env),
+			execCommand(env),
 			consoleCommand(env),
 		}, devCommands(env)...),
 	}

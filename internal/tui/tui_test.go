@@ -605,3 +605,54 @@ func TestThroughAPipeWhatFollowsOutputWithoutALineBreakIsOnALineOfItsOwn(t *test
 		})
 	}
 }
+
+func TestStepClearErasesSpinnerRestoresCursorAndIsIdempotent(t *testing.T) {
+	term := newTerminal(80, 24)
+	r := term.report()
+	defer r.Close()
+
+	r.Say("Header line")
+	s := r.Step("Connecting to prod")
+	term.redrawn(t)
+	if got := term.screen(); !strings.Contains(got, "Connecting to prod") {
+		t.Fatalf("spinner not drawn: %q", got)
+	}
+	if term.cursorShown() {
+		t.Error("cursor should be hidden while step runs")
+	}
+
+	s.Clear()
+	s.Clear()
+	s.Done()
+	s.Fail()
+	s.Interrupt()
+
+	if got := term.screen(); got != "Header line\n" {
+		t.Errorf("screen after Clear = %q, want Header line only", got)
+	}
+	if !term.cursorShown() {
+		t.Error("cursor not restored after Clear")
+	}
+
+	var plain bytes.Buffer
+	pr := New(&plain, Options{})
+	ps := pr.Step("Connecting to prod")
+	before := plain.String()
+	ps.Clear()
+	if plain.String() != before {
+		t.Errorf("non-terminal Clear wrote %q", plain.String()[len(before):])
+	}
+
+	raced := newTerminal(80, 24)
+	rr := raced.report()
+	rs := rr.Step("Connecting to prod")
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() { defer wg.Done(); rs.Clear() }()
+	go func() { defer wg.Done(); rs.Interrupt() }()
+	go func() { defer wg.Done(); rr.Close() }()
+	wg.Wait()
+	if !raced.cursorShown() {
+		t.Error("cursor not restored after concurrent Clear/Interrupt/Close")
+	}
+}

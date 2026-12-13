@@ -73,7 +73,7 @@ func (r *Report) Close() {
 	}
 	r.mu.Unlock()
 	if s != nil {
-		s.end(false, false)
+		s.end(false, false, false)
 	}
 }
 
@@ -209,13 +209,15 @@ func (w stepOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *Step) Done() { s.end(true, false) }
+func (s *Step) Done() { s.end(true, false, false) }
 
-func (s *Step) Fail() { s.end(false, true) }
+func (s *Step) Fail() { s.end(false, true, false) }
 
-func (s *Step) Interrupt() { s.end(false, false) }
+func (s *Step) Interrupt() { s.end(false, false, false) }
 
-func (s *Step) end(ok, output bool) {
+func (s *Step) Clear() { s.end(true, false, true) }
+
+func (s *Step) end(ok, output, clear bool) {
 	r := s.r
 	r.mu.Lock()
 	if s.ended {
@@ -224,7 +226,7 @@ func (s *Step) end(ok, output bool) {
 		return
 	}
 	s.ended = true
-	if !r.o.Terminal {
+	if !r.o.Terminal && !clear {
 		r.endLine()
 	}
 	r.mu.Unlock()
@@ -238,20 +240,22 @@ func (s *Step) end(ok, output bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var above []string
-	if partial := Clean(s.partial); partial != "" {
-		s.output = append(s.output, partial)
-		if r.o.Window == 0 {
-			above = append(above, partial)
+	if !clear {
+		if partial := Clean(s.partial); partial != "" {
+			s.output = append(s.output, partial)
+			if r.o.Window == 0 {
+				above = append(above, partial)
+			}
 		}
-	}
-	if output && r.o.Window > 0 {
-		above = append(above, s.output...)
-	}
-	width, _ := r.o.Size()
-	above = append(above, r.render(s.line(ok), width))
-	if !ok {
-		for _, it := range s.items {
-			above = append(above, r.render(it.line(s, true, width), math.MaxInt))
+		if output && r.o.Window > 0 {
+			above = append(above, s.output...)
+		}
+		width, _ := r.o.Size()
+		above = append(above, r.render(s.line(ok), width))
+		if !ok {
+			for _, it := range s.items {
+				above = append(above, r.render(it.line(s, true, width), math.MaxInt))
+			}
 		}
 	}
 	r.step = nil

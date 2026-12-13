@@ -4,12 +4,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -18,7 +14,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/gorilla/websocket"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -26,8 +21,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/rest"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -828,114 +821,3 @@ func (b *Backend) consoleToken(ctx context.Context) (string, error) {
 	}
 	return "", errors.New("the console isn't running")
 }
-
-const (
-	execProtocol = "v4.channel.k8s.io"
-	execStdout   = 1
-	execStderr   = 2
-	execStatus   = 3
-)
-
-type execOutput struct {
-	stdout, stderr strings.Builder
-	status         *metav1.Status
-}
-
-func (o *execOutput) take(message []byte) error {
-	if len(message) == 0 {
-		return nil
-	}
-	switch message[0] {
-	case execStdout:
-		o.stdout.Write(message[1:])
-	case execStderr:
-		o.stderr.Write(message[1:])
-	case execStatus:
-		status := &metav1.Status{}
-		if err := json.Unmarshal(message[1:], status); err != nil {
-			return fmt.Errorf("its status can't be read: %w", err)
-		}
-		o.status = status
-	}
-	return nil
-}
-
-func (a *api) exec(ctx context.Context, namespace, pod, container string, command ...string) (string, error) {
-	u := a.client.CoreV1().RESTClient().Post().Resource("pods").Namespace(namespace).Name(pod).SubResource("exec").Timeout(0).
-		VersionedParams(&corev1.PodExecOptions{Container: container, Command: command, Stdout: true, Stderr: true}, scheme.ParameterCodec).URL()
-	u.Scheme = "wss"
-	tlsConfig, err := rest.TLSConfigFor(a.config)
-	if err != nil {
-		return "", err
-	}
-	header := http.Header{}
-	switch {
-	case a.config.BearerToken != "":
-		header.Set("Authorization", "Bearer "+a.config.BearerToken)
-	case a.config.Username != "":
-		r := &http.Request{Header: header}
-		r.SetBasicAuth(a.config.Username, a.config.Password)
-	}
-	dial := a.config.Dial
-	if dial == nil {
-		dial = (&net.Dialer{}).DialContext
-	}
-	stop := func() bool { return true }
-	defer func() { stop() }()
-	dialer := websocket.Dialer{
-		TLSClientConfig: tlsConfig,
-		Subprotocols:    []string{execProtocol},
-		NetDialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
-			conn, err := dial(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			stop = context.AfterFunc(ctx, func() { conn.Close() })
-			return noDeadlines{conn}, nil
-		},
-	}
-	conn, res, err := dialer.DialContext(ctx, u.String(), header)
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", context.Cause(ctx)
-		}
-		if res != nil {
-			said, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
-			return "", fmt.Errorf("running %s in %s: %s: %s", strings.Join(command, " "), pod, res.Status, strings.TrimSpace(string(said)))
-		}
-		return "", fmt.Errorf("running %s in %s: %w", strings.Join(command, " "), pod, err)
-	}
-	defer conn.Close()
-
-	var out execOutput
-	for {
-		_, message, err := conn.ReadMessage()
-		if err != nil {
-			break
-		}
-		if err := out.take(message); err != nil {
-			return "", fmt.Errorf("running %s in %s: %w", strings.Join(command, " "), pod, err)
-		}
-	}
-	stdout, stderr, status := &out.stdout, &out.stderr, out.status
-	if status == nil && ctx.Err() != nil {
-		return "", context.Cause(ctx)
-	}
-	if status == nil {
-		return "", fmt.Errorf("running %s in %s: the connection ended before the command did", strings.Join(command, " "), pod)
-	}
-	if status.Status != metav1.StatusSuccess {
-		said := strings.TrimSpace(stderr.String())
-		if said == "" {
-			said = status.Message
-		}
-		return "", fmt.Errorf("running %s in %s: %s", strings.Join(command, " "), pod, said)
-	}
-	return stdout.String(), nil
-}
-
-type noDeadlines struct{ net.Conn }
-
-func (noDeadlines) SetDeadline(time.Time) error      { return nil }
-func (noDeadlines) SetReadDeadline(time.Time) error  { return nil }
-func (noDeadlines) SetWriteDeadline(time.Time) error { return nil }

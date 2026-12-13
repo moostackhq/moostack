@@ -28,6 +28,8 @@ type Fake struct {
 	ContainerLogged map[string]string
 	Volumes         map[string][]string
 	NoReplicas      map[model.AppRef]bool
+	ExecReplicas    map[model.AppRef][]orchestrator.ExecReplica
+	OnExec          func(ctx context.Context, target orchestrator.ExecReplica, o orchestrator.ExecOptions) error
 
 	mu          sync.Mutex
 	apps        map[model.AppRef]model.App
@@ -364,6 +366,64 @@ func (f *Fake) containerLogs(ctx context.Context, id string) (string, error) {
 		return fmt.Sprintf("%s %s: running\n", r.Instance, r.Container), nil
 	}
 	return "", orchestrator.ErrNoContainer
+}
+
+func (f *Fake) Exec(ctx context.Context, app model.AppRef, o orchestrator.ExecOptions) error {
+	deployed, replicas, onExec, err := f.execSnapshot(ctx, app, o)
+	if err != nil {
+		return err
+	}
+	target, err := orchestrator.SelectExecTarget(deployed, replicas, o.Container, o.Instance)
+	if err != nil {
+		return err
+	}
+	if o.Ready != nil {
+		if err := o.Ready(); err != nil {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if onExec != nil {
+		return onExec(ctx, target, o)
+	}
+	return nil
+}
+
+func (f *Fake) execSnapshot(ctx context.Context, app model.AppRef, o orchestrator.ExecOptions) ([]string, []orchestrator.ExecReplica, func(context.Context, orchestrator.ExecReplica, orchestrator.ExecOptions) error, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "Exec"); err != nil {
+		return nil, nil, nil, err
+	}
+	if len(o.Command) == 0 {
+		return nil, nil, nil, errors.New("exec requires a command")
+	}
+	a, ok := f.apps[app]
+	if !ok {
+		return nil, nil, nil, orchestrator.ErrNoApp
+	}
+	var deployed []string
+	for _, c := range a.Containers {
+		deployed = append(deployed, c.Name)
+	}
+	var replicas []orchestrator.ExecReplica
+	if custom, hasCustom := f.ExecReplicas[app]; hasCustom {
+		replicas = slices.Clone(custom)
+	} else if !f.NoReplicas[app] {
+		for _, c := range a.Containers {
+			for i := 1; i <= c.Replicas; i++ {
+				replicas = append(replicas, orchestrator.ExecReplica{
+					Instance:  fmt.Sprintf("%s-%d", c.Name, i),
+					Container: c.Name,
+					Running:   true,
+					Ready:     true,
+					Started:   Started,
+				})
+			}
+		}
+	}
+	return deployed, replicas, f.OnExec, nil
 }
 
 func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {

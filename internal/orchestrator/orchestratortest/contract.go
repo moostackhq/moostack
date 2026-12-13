@@ -2016,4 +2016,91 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("Check(acme challenge path) = %v, want reserved path refusal", err)
 		}
 	})
+
+	t.Run("Exec validates context, command, targeting, and Ready handoff", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+
+		readyCalls := 0
+		ready := func() error {
+			readyCalls++
+			return nil
+		}
+
+		ended, cancel := context.WithCancelCause(context.Background())
+		cause := errors.New("operator interrupted")
+		cancel(cause)
+		if err := o.Exec(ended, ref(unique("ended")), orchestrator.ExecOptions{Command: []string{"true"}, Ready: ready}); !errors.Is(err, cause) {
+			t.Errorf("Exec on ended context: %v, want %v", err, cause)
+		}
+
+		if err := o.Exec(within(t), ref(unique("nocmd")), orchestrator.ExecOptions{Ready: ready}); err == nil {
+			t.Errorf("Exec with empty Command: want error")
+		}
+
+		if err := o.Exec(within(t), ref(unique("missing")), orchestrator.ExecOptions{Command: []string{"true"}, Ready: ready}); !errors.Is(err, orchestrator.ErrNoApp) {
+			t.Errorf("Exec on missing app: %v, want ErrNoApp", err)
+		}
+
+		cronOnly := model.App{
+			Project: project, Environment: environment, Name: unique("crononly"),
+			Cron: []model.Cron{{Name: "cleanup", Image: "example.test/c:1", Schedule: "0 3 * * *"}},
+		}
+		deploy(t, o, cronOnly)
+		if err := o.Exec(within(t), cronOnly.Ref(), orchestrator.ExecOptions{Command: []string{"true"}, Ready: ready}); !errors.Is(err, orchestrator.ErrNoContainers) {
+			t.Errorf("Exec on cron-only app: %v, want ErrNoContainers", err)
+		}
+
+		multi := shop(unique("execmulti"))
+		deploy(t, o, multi)
+
+		var amb *orchestrator.AmbiguousContainerError
+		if err := o.Exec(within(t), multi.Ref(), orchestrator.ExecOptions{Command: []string{"true"}, Ready: ready}); !errors.As(err, &amb) || !slices.Equal(amb.Containers, []string{"web", "worker"}) {
+			t.Errorf("Exec on multi-container without selector: %v, want AmbiguousContainerError [web worker]", err)
+		}
+
+		var unk *orchestrator.UnknownContainerError
+		if err := o.Exec(within(t), multi.Ref(), orchestrator.ExecOptions{Container: "db", Command: []string{"true"}, Ready: ready}); !errors.As(err, &unk) || unk.Container != "db" || !slices.Equal(unk.Containers, []string{"web", "worker"}) {
+			t.Errorf("Exec with unknown container: %v, want UnknownContainerError db [web worker]", err)
+		}
+
+		var instErr *orchestrator.InstanceError
+		if err := o.Exec(within(t), multi.Ref(), orchestrator.ExecOptions{Instance: "no-such-instance", Command: []string{"true"}, Ready: ready}); !errors.As(err, &instErr) || instErr.Reason != orchestrator.InstanceNotFound {
+			t.Errorf("Exec with unknown instance: %v, want InstanceNotFound", err)
+		}
+
+		if readyCalls != 0 {
+			t.Errorf("Ready called %d times on failing calls, want 0", readyCalls)
+		}
+
+		if rs := running(t, o, multi.Name); len(rs) > 0 {
+			var webInst string
+			for _, r := range rs {
+				if r.Container == "web" {
+					webInst = r.Instance
+					break
+				}
+			}
+			if webInst != "" {
+				var mismatch *orchestrator.InstanceError
+				if err := o.Exec(within(t), multi.Ref(), orchestrator.ExecOptions{Container: "worker", Instance: webInst, Command: []string{"true"}, Ready: ready}); !errors.As(err, &mismatch) || mismatch.Reason != orchestrator.InstanceContainerMismatch {
+					t.Errorf("Exec with mismatched instance: %v, want InstanceContainerMismatch", err)
+				}
+				if readyCalls != 0 {
+					t.Errorf("Ready called %d times after mismatch, want 0", readyCalls)
+				}
+			}
+		}
+
+		if err := o.Exec(within(t), multi.Ref(), orchestrator.ExecOptions{Container: "web", Command: []string{"true"}, Ready: ready}); err != nil {
+			t.Errorf("Exec on valid target: %v", err)
+		}
+		if readyCalls != 1 {
+			t.Errorf("Ready called %d times on valid target, want 1", readyCalls)
+		}
+
+		readyErr := errors.New("terminal failed")
+		if err := o.Exec(within(t), multi.Ref(), orchestrator.ExecOptions{Container: "web", Command: []string{"true"}, Ready: func() error { return readyErr }}); !errors.Is(err, readyErr) {
+			t.Errorf("Exec when Ready fails: %v, want %v", err, readyErr)
+		}
+	})
 }

@@ -4,6 +4,7 @@ package interrupt_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"syscall"
 	"testing"
@@ -12,13 +13,10 @@ import (
 	"github.com/moostackhq/moostack/internal/interrupt"
 )
 
-// exits records the exit codes a Guard asks for.
 type exits chan int
 
-// exit records code.
 func (e exits) exit(code int) { e <- code }
 
-// wantExit fails unless the guard exits with code.
 func (e exits) wantExit(t *testing.T, code int) {
 	t.Helper()
 	select {
@@ -31,7 +29,6 @@ func (e exits) wantExit(t *testing.T, code int) {
 	}
 }
 
-// wantNoExit fails if the guard exits.
 func (e exits) wantNoExit(t *testing.T) {
 	t.Helper()
 	select {
@@ -41,7 +38,6 @@ func (e exits) wantNoExit(t *testing.T) {
 	}
 }
 
-// signal sends sig to the test process.
 func signal(t *testing.T, sig syscall.Signal) {
 	t.Helper()
 	if err := syscall.Kill(os.Getpid(), sig); err != nil {
@@ -152,4 +148,72 @@ func TestContextAfterStopLeavesSignalsAlone(t *testing.T) {
 	signal(t, syscall.SIGINT)
 	<-ctx2.Done()
 	e.wantNoExit(t)
+}
+
+func TestContextWithCodeReportsSignalExitCodeAndRunsSecondHandler(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		want := 128 + int(sig)
+		var firstCode int
+		e := make(exits, 1)
+		ctx, stop := interrupt.ContextWithCode(context.Background(), func(code int) {
+			firstCode = code
+		}, e.exit)
+		signal(t, sig)
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%v didn't cancel ctx", sig)
+		}
+		var sigErr *interrupt.SignalError
+		if !errors.As(context.Cause(ctx), &sigErr) || sigErr.Code != want || firstCode != want {
+			t.Errorf("%v: cause=%v firstCode=%d, want code %d", sig, context.Cause(ctx), firstCode, want)
+		}
+		signal(t, syscall.SIGTERM)
+		e.wantExit(t, 128+int(syscall.SIGTERM))
+		stop()
+	}
+}
+
+func TestContextWithCodeStopBeforeSignalLeavesCallbacksUnused(t *testing.T) {
+	called := false
+	ctx, stop := interrupt.ContextWithCode(context.Background(), func(int) { called = true }, func(int) { called = true })
+	stop()
+	stop()
+	if ctx.Err() == nil {
+		t.Error("stop did not end ctx")
+	}
+	if called {
+		t.Error("callbacks should not run when stopped without signal")
+	}
+}
+
+func TestContextCancelsWithContextCanceledNotSignalError(t *testing.T) {
+	e := make(exits, 1)
+	ctx, stop := interrupt.Context(context.Background(), e.exit)
+	defer stop()
+	signal(t, syscall.SIGINT)
+	<-ctx.Done()
+	if cause := context.Cause(ctx); cause != context.Canceled {
+		t.Errorf("Context cause = %v, want context.Canceled", cause)
+	}
+}
+
+func TestContextWithCodeSecondSignalExitsWhileOnFirstHangs(t *testing.T) {
+	hang := make(chan struct{})
+	defer close(hang)
+	entered := make(chan struct{})
+	e := make(exits, 1)
+	ctx, stop := interrupt.ContextWithCode(context.Background(), func(int) {
+		close(entered)
+		<-hang
+	}, e.exit)
+	defer stop()
+
+	signal(t, syscall.SIGINT)
+	<-entered
+	signal(t, syscall.SIGTERM)
+	e.wantExit(t, 128+int(syscall.SIGTERM))
+	if !errors.Is(context.Cause(ctx), context.Canceled) {
+		t.Errorf("ctx cause = %v, want wraps context.Canceled", context.Cause(ctx))
+	}
 }

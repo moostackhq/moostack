@@ -1,0 +1,63 @@
+# empty container flag
+$ mooctl exec --container '' -- true
+Error: --container is empty; give a container name
+# empty instance flag
+$ mooctl exec --instance '' -- true
+Error: --instance is empty; give an instance name
+# tty and no-tty conflict
+$ mooctl exec --tty -T -- true
+Error: --tty and --no-tty cannot be used together
+# trailing separator
+$ mooctl exec --
+Error: give a command after --
+# too many args before separator
+$ mooctl exec echo hi
+Error: too many arguments before --; place -- before the command
+# empty environment
+$ mooctl exec '' -- true
+Error: the environment named is empty
+# missing command without separator
+$ mooctl exec 
+Error: give a command after --
+# missing deploy.yaml
+$ mooctl exec -- true
+Error: there is no deploy.yaml here; run mooctl exec in the app's directory
+# missing deploy.env.yaml
+$ mooctl exec sh -- true
+Error: there is no deploy.sh.yaml here (commands in the default environment go after --)
+# missing app
+$ mooctl exec -- true
+Error: there is no app ghost on prod
+# cron-only app
+$ mooctl exec -- true
+Error: crononly on prod has no containers
+# ambiguous container
+$ mooctl exec -- true
+Error: multi on prod has containers web, worker; pass --container <name>
+# unknown container
+$ mooctl exec --container db -- true
+Error: multi on prod has no container db (it has web, worker)
+# no running replicas
+$ mooctl exec -- true
+Error: web in web on prod has no running replicas
+# instance not found
+$ mooctl exec --instance web-99 -- true
+Error: web on prod has no instance web-99
+# instance cron
+$ mooctl exec --instance cron-1 -- true
+Error: instance cron-1 belongs to a cron job; mooctl exec only targets app containers
+# instance stopping
+$ mooctl exec --instance web-term -- true
+Error: instance web-term is stopping
+# instance not running
+$ mooctl exec --instance web-wait -- true
+Error: instance web-wait is not running
+# instance mismatch
+$ mooctl exec --container worker --instance web-1 -- true
+Error: instance web-1 runs container web, not worker
+# pre-upgrade race without instance
+$ mooctl exec -- true
+Error: target replica stopped before the session started; try again
+# pre-upgrade race with instance
+$ mooctl exec --instance web-1 -- true
+Error: instance web-1 stopped before the session started

@@ -417,7 +417,7 @@ func (a *consoleAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "pods/exec is forbidden", http.StatusForbidden)
 			return
 		}
-		conn, err := (&websocket.Upgrader{Subprotocols: []string{"v4.channel.k8s.io"}}).Upgrade(w, r, nil)
+		conn, err := (&websocket.Upgrader{Subprotocols: []string{"v5.channel.k8s.io"}}).Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
@@ -516,7 +516,7 @@ func TestConsoleTokenFailsAsTheCommandOrTheClusterDoes(t *testing.T) {
 		},
 		"a connection that ends before the command": {
 			&consoleAPI{exec: frames("\x01AAAA")},
-			"running console token in moostack-console-b: the connection ended before the command did",
+			"running console token in moostack-console-b: connection to moostack-console-b ended before the command finished",
 		},
 		"a status that can't be read": {
 			&consoleAPI{exec: frames("\x03{")},

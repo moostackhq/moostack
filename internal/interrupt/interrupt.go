@@ -1,10 +1,9 @@
-// Package interrupt catches the signals that end a command, while it
-// holds something that mustn't be left behind, such as a terminal
-// without echo or a file of plaintext.
+// Package interrupt catches the signals that end a command.
 package interrupt
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"sync"
@@ -14,7 +13,7 @@ import (
 // Guard catches the signals that end a command until Stop: SIGINT,
 // SIGTERM and SIGHUP where the system has them. One of them runs the
 // cleanup and then exits, except that SIGINT is left to the program Pass
-// runs. SIGKILL can't be caught.
+// runs.
 type Guard struct {
 	signals  chan os.Signal
 	done     chan struct{}
@@ -23,9 +22,7 @@ type Guard struct {
 }
 
 // Catch catches the signals until Stop, running cleanup and then exit
-// with 128 plus the signal's number if one arrives. The
-// signals are caught rather than ignored, because a program started
-// meanwhile would inherit an ignored signal.
+// with 128 plus the signal's number if one arrives.
 func Catch(cleanup func(), exit func(code int)) *Guard {
 	g := &Guard{
 		signals:  make(chan os.Signal, 1),
@@ -41,8 +38,6 @@ func Catch(cleanup func(), exit func(code int)) *Guard {
 				if sig == os.Interrupt && g.passing.Load() {
 					continue
 				}
-				// A second signal ends the process even if the cleanup
-				// hangs.
 				cleaned := make(chan struct{})
 				go func() {
 					cleanup()
@@ -62,23 +57,16 @@ func Catch(cleanup func(), exit func(code int)) *Guard {
 	return g
 }
 
-// Pass runs f, during which SIGINT is left to the program f runs: it
-// shares the terminal, so Ctrl-C reaches it too. SIGTERM and SIGHUP
-// still run the cleanup, since they end the session the program runs
-// in.
+// Pass runs f, during which SIGINT is left to the program f runs.
+// SIGTERM and SIGHUP still run the cleanup.
 func (g *Guard) Pass(f func() error) error {
 	g.passing.Store(true)
 	defer g.passing.Store(false)
 	err := f()
-	// A Ctrl-C pressed as the program exited may be waiting; it was the
-	// program's. One that the runtime delivers after this still ends the
-	// command, with its cleanup.
 	for {
 		select {
 		case sig := <-g.signals:
 			if sig != os.Interrupt {
-				// Put it back for the guard. If the buffer has filled
-				// again, the guard has a signal to act on anyway.
 				select {
 				case g.signals <- sig:
 				default:
@@ -100,24 +88,83 @@ func (g *Guard) Stop() {
 
 // Context is parent, canceled when the first of the signals that end a
 // command arrives, until stop is called. That signal doesn't end the
-// program, so that the caller can undo what it was doing when ctx ends.
-// A second signal calls exit with 128 plus its number, even if the
-// undoing hangs.
+// program. A second signal calls exit with 128 plus its number, even if
+// the undoing hangs.
 func Context(parent context.Context, exit func(code int)) (ctx context.Context, stop func()) {
-	ctx, cancel := context.WithCancel(parent)
+	return contextWithSignals(parent, false, nil, exit)
+}
+
+// SignalError is the cancellation cause recorded by ContextWithCode when
+// a stop signal arrives.
+type SignalError struct {
+	Code int
+}
+
+func (e *SignalError) Error() string {
+	return fmt.Sprintf("interrupted (exit %d)", e.Code)
+}
+
+func (e *SignalError) Unwrap() error {
+	return context.Canceled
+}
+
+// ContextWithCode is parent, canceled with *SignalError{Code: 128+sig}
+// when the first stop signal arrives, until stop is called. When non-nil,
+// onFirst runs on the first signal before canceling ctx; a second signal
+// calls onSecond even if onFirst or cleanup hangs.
+func ContextWithCode(parent context.Context, onFirst func(code int), onSecond func(code int)) (ctx context.Context, stop func()) {
+	return contextWithSignals(parent, true, onFirst, onSecond)
+}
+
+func contextWithSignals(parent context.Context, withCode bool, onFirst func(code int), onSecond func(code int)) (ctx context.Context, stop func()) {
+	ctx, cancel := context.WithCancelCause(parent)
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, stopSignals...)
 	done := make(chan struct{})
+	finished := make(chan struct{})
+	cancelCause := func(code int) {
+		if withCode {
+			cancel(&SignalError{Code: code})
+			return
+		}
+		cancel(nil)
+	}
 	go func() {
+		defer close(finished)
 		select {
-		case <-signals:
-			cancel()
+		case sig := <-signals:
+			code := exitCode(sig)
+			if onFirst != nil {
+				ran := make(chan struct{})
+				go func() {
+					onFirst(code)
+					close(ran)
+				}()
+				select {
+				case <-ran:
+				case sig2 := <-signals:
+					code2 := exitCode(sig2)
+					cancelCause(code2)
+					if onSecond != nil {
+						onSecond(code2)
+					}
+					return
+				case <-done:
+					<-ran
+					return
+				}
+			}
+			cancelCause(code)
 		case <-done:
 			return
 		}
 		select {
 		case sig := <-signals:
-			exit(exitCode(sig))
+			code := exitCode(sig)
+			cancelCause(code)
+			if onSecond != nil {
+				onSecond(code)
+			}
 		case <-done:
 		}
 	}()
@@ -126,7 +173,8 @@ func Context(parent context.Context, exit func(code int)) (ctx context.Context, 
 		once.Do(func() {
 			signal.Stop(signals)
 			close(done)
-			cancel()
+			<-finished
+			cancel(nil)
 		})
 	}
 }
