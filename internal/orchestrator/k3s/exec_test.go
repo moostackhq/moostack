@@ -20,7 +20,6 @@ import (
 
 func TestExecLookupOnRealAPIResolvesWorkloadsPodsAndRefusals(t *testing.T) {
 	t.Parallel()
-	ctx := within(t, time.Minute)
 	b, err := k3s.New(adminConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -39,6 +38,7 @@ func TestExecLookupOnRealAPIResolvesWorkloadsPodsAndRefusals(t *testing.T) {
 
 	t.Run("cron-only app returns ErrNoContainers and cron pod returns InstanceIsCron", func(t *testing.T) {
 		t.Parallel()
+		ctx := within(t, time.Minute)
 		name := unique("cronexec")
 		app := model.AppRef{Project: "acme", Environment: "main", Name: name}
 		nsName := createAppNamespace(t, app)
@@ -115,6 +115,7 @@ func TestExecLookupOnRealAPIResolvesWorkloadsPodsAndRefusals(t *testing.T) {
 
 	t.Run("multi-container ambiguity, unknown container, pending pod, init pre-start, and terminating pod", func(t *testing.T) {
 		t.Parallel()
+		ctx := within(t, time.Minute)
 		name := unique("multiexec")
 		app := model.AppRef{Project: "acme", Environment: "main", Name: name}
 		nsName := createAppNamespace(t, app)
@@ -216,6 +217,7 @@ func TestExecLookupOnRealAPIResolvesWorkloadsPodsAndRefusals(t *testing.T) {
 
 	t.Run("deleting namespace marks replicas terminating", func(t *testing.T) {
 		t.Parallel()
+		ctx := within(t, time.Minute)
 		name := unique("termns")
 		app := model.AppRef{Project: "acme", Environment: "main", Name: name}
 		nsName := "acme-main-" + name
