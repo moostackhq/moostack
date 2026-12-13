@@ -13,7 +13,6 @@ import (
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
-	"github.com/moostackhq/moostack/internal/secretstore"
 )
 
 func clusterCommand(env Env) *cli.Command {
@@ -23,7 +22,7 @@ func clusterCommand(env Env) *cli.Command {
 		Commands: []*cli.Command{
 			{
 				Name:      "init",
-				Usage:     "create a cluster directory, with its secret store",
+				Usage:     "create a cluster directory",
 				ArgsUsage: "<cluster ref>",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "email", Usage: "the email of the ACME account that apps' certificates are issued to"},
@@ -149,13 +148,6 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := (gitrepo.Repo{Dir: env.Home}).CheckIdentity(ctx); err != nil {
 		return err
 	}
-	t, closeTerminal := openTerminal(env)
-	defer closeTerminal()
-	storePath := filepath.Join(dir, secretstore.FileName)
-	recipient, err := secretstore.ChooseKey(storePath, keyOptions(env, cmd, t))
-	if err != nil {
-		return err
-	}
 
 	if _, err := clusterdir.Init(dir, cluster); err != nil {
 		if errors.Is(err, clusterdir.ErrExists) {
@@ -169,12 +161,6 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 			os.RemoveAll(dir)
 		}
 	}()
-	if _, err := secretstore.Init(storePath, recipient); err != nil {
-		return err
-	}
-	if _, err := secretstore.IgnoreLockFile(dir); err != nil {
-		return err
-	}
 	if err := ignoreTemporaryFiles(dir); err != nil {
 		return err
 	}
@@ -230,7 +216,7 @@ func clusterUse(env Env, cmd *cli.Command) error {
 	return nil
 }
 
-const temporaryPatterns = "*.tmp\n." + secretstore.FileName + ".*\n"
+const temporaryPatterns = "*.tmp\n.*.enc.yaml.*\n"
 
 func ignoreTemporaryFiles(dir string) error {
 	f, err := os.OpenFile(filepath.Join(dir, ".gitignore"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)

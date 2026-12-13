@@ -94,3 +94,28 @@ func newValue(t *testing.T, g secretstore.Generate) string {
 	}
 	return v
 }
+
+func TestGenerateSummaryPartitions(t *testing.T) {
+	for _, tc := range []struct {
+		gen  secretstore.Generate
+		want string
+	}{
+		{secretstore.Generate{Type: "password"}, "password(32)"},
+		{secretstore.Generate{Type: "password", Length: 16}, "password(16)"},
+		{secretstore.Generate{Type: "password", Length: -5}, "password(32)"},
+		{secretstore.Generate{Type: "hex"}, "hex(32)"},
+		{secretstore.Generate{Type: "hex", Length: 24}, "hex(24)"},
+		{secretstore.Generate{Type: "base64"}, "base64(32)"},
+		{secretstore.Generate{Type: "base64", Length: 48}, "base64(48)"},
+		{secretstore.Generate{Type: "uuid"}, "uuid"},
+		{secretstore.Generate{Type: "uuid", Length: 16}, "uuid"},
+		{secretstore.Generate{Type: ""}, "-"},
+		{secretstore.Generate{Type: "custom"}, "custom"},
+		{secretstore.Generate{Type: "custom", Length: 10}, "custom(10)"},
+		{secretstore.Generate{Type: "custom", Length: -1}, "custom"},
+	} {
+		if got := tc.gen.Summary(); got != tc.want {
+			t.Errorf("Summary(%+v) = %q, want %q", tc.gen, got, tc.want)
+		}
+	}
+}

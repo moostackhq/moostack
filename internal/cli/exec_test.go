@@ -303,7 +303,7 @@ func TestExecDialFailureAndEmptyCluster(t *testing.T) {
 func TestSplitExecArgsHandlesFlagValueDashDash(t *testing.T) {
 	t.Parallel()
 	vf := map[string]bool{
-		"-c": true, "--cluster": true, "-C": true, "--dir": true, "--ssh-key": true,
+		"-c": true, "--cluster": true, "-C": true, "--dir": true, "--key": true,
 		"-container": true, "--container": true, "-instance": true, "--instance": true,
 	}
 	pos, cmd, has := splitExecArgs([]string{"--container", "--"}, vf)
@@ -427,7 +427,7 @@ func FuzzSplitExecArgs(f *testing.F) {
 	f.Add("--")
 	f.Add("")
 	vf := map[string]bool{
-		"-c": true, "--cluster": true, "-C": true, "--dir": true, "--ssh-key": true,
+		"-c": true, "--cluster": true, "-C": true, "--dir": true, "--key": true,
 		"-container": true, "--container": true, "-instance": true, "--instance": true,
 	}
 	f.Fuzz(func(t *testing.T, line string) {

@@ -605,13 +605,16 @@ cron:
 
 	editorWriting(t, "NIGHTLY_CRON_TOKEN:\n  value: s3cr3t\n")
 	key := filepath.Join(home, "id_ed25519")
-	if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+	if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/main/nightly"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "edit", "cluster:acme/main/nightly"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	var stdout, stderr strings.Builder
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr, env.Docker = &stdout, &stderr, docker
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y"}); err != nil {
 		t.Fatalf("%v\nstderr:\n%s", err, stderr.String())
 	}
 	if strings.Contains(stderr.String(), "s3cr3t") {

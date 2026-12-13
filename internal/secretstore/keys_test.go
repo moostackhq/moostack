@@ -166,7 +166,7 @@ func TestChooseKeyAsksAmongUsableKeys(t *testing.T) {
 
 	term := &terminal{lines: []string{"2"}}
 	var out bytes.Buffer
-	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, Terminal: term, Out: &out})
+	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: term, Out: &out})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,13 +186,30 @@ func TestChooseKeyAsksAmongUsableKeys(t *testing.T) {
 	}
 }
 
-func TestChooseKeyAsksEvenWithOneKey(t *testing.T) {
+func TestChooseKeyAutoSelectsWithOneKey(t *testing.T) {
 	home := t.TempDir()
 	ed := writeKey(t, filepath.Join(sshDir(home), "id_ed25519"), newEd25519(t), "alice@laptop")
 
-	// The first answer isn't a key; it is asked again.
+	term := &terminal{}
+	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: term, Out: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != ed.recipient.String() {
+		t.Errorf("chose %q, want %q", got, ed.recipient)
+	}
+	if term.out.Len() != 0 {
+		t.Errorf("ChooseKey prompted with a single key:\n%s", term.out.String())
+	}
+}
+
+func TestChooseKeyRepromptsOnInvalidSelection(t *testing.T) {
+	home := t.TempDir()
+	ed := writeKey(t, filepath.Join(sshDir(home), "id_ed25519"), newEd25519(t), "alice@laptop")
+	writeKey(t, filepath.Join(sshDir(home), "work_rsa"), newRSA(t), "alice@work")
+
 	term := &terminal{lines: []string{"7", "1"}}
-	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, Terminal: term, Out: io.Discard})
+	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: term, Out: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +217,7 @@ func TestChooseKeyAsksEvenWithOneKey(t *testing.T) {
 		t.Errorf("chose %q, want %q", got, ed.recipient)
 	}
 	if len(term.lines) != 0 {
-		t.Error("ChooseKey didn't ask until it got a key")
+		t.Error("ChooseKey didn't ask until it got a valid key")
 	}
 }
 
@@ -210,7 +227,7 @@ func TestChooseKeyWithSSHKeyDoesntAsk(t *testing.T) {
 	chosen := writeKey(t, filepath.Join(t.TempDir(), "elsewhere"), newEd25519(t), "alice@elsewhere")
 
 	term := &terminal{}
-	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, SSHKey: chosen.path, Terminal: term, Out: io.Discard})
+	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), KeyFile: chosen.path, Terminal: term, Out: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,28 +241,29 @@ func TestChooseKeyWithSSHKeyDoesntAsk(t *testing.T) {
 
 func TestChooseKeyWithSSHKeyRefusesOtherKeyTypes(t *testing.T) {
 	chosen := writeKey(t, filepath.Join(t.TempDir(), "id_ecdsa"), newECDSA(t), "ecdsa")
-	_, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), SSHKey: chosen.path, Out: io.Discard})
-	wantErr(t, err, "only ed25519 and RSA")
+	_, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), ConfigDir: t.TempDir(), KeyFile: chosen.path, Out: io.Discard})
+	wantErr(t, err, "only ed25519, RSA, and age")
 }
 
-func TestChooseKeyWithoutTerminalOrSSHKeyFails(t *testing.T) {
+func TestChooseKeyWithoutTerminalAndMultipleKeysFails(t *testing.T) {
 	home := t.TempDir()
 	writeKey(t, filepath.Join(sshDir(home), "id_ed25519"), newEd25519(t), "alice@laptop")
-	_, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, Out: io.Discard})
-	wantErr(t, err, "--ssh-key")
+	writeKey(t, filepath.Join(sshDir(home), "work_rsa"), newRSA(t), "alice@work")
+	_, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Out: io.Discard})
+	wantErr(t, err, "--key")
 }
 
 func TestChooseKeyWithoutUsableKeysFails(t *testing.T) {
 	home := t.TempDir()
 	writeKey(t, filepath.Join(sshDir(home), "id_ecdsa"), newECDSA(t), "ecdsa")
-	_, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, Terminal: &terminal{}, Out: io.Discard})
-	wantErr(t, err, "no ed25519 or RSA key", "--ssh-key")
+	_, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: &terminal{}, Out: io.Discard})
+	wantErr(t, err, "no usable key", "--key")
 }
 
 func TestChooseKeyWarnsThatLosingEveryKeyLosesTheStore(t *testing.T) {
 	chosen := writeKey(t, filepath.Join(t.TempDir(), "id_ed25519"), newEd25519(t), "alice")
 	var out bytes.Buffer
-	if _, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), SSHKey: chosen.path, Out: &out}); err != nil {
+	if _, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), ConfigDir: t.TempDir(), KeyFile: chosen.path, Out: &out}); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"every\nrecipient loses", "second recipient", "only backup"} {
@@ -299,7 +317,7 @@ func TestFindKeyMatchesRecipientInSSHDir(t *testing.T) {
 	someoneElse := newOperator(t, "bob")
 	path := storeFor(t, someoneElse.recipient, mine.recipient)
 
-	s := openWithKey(t, path, secretstore.KeyOptions{Home: home})
+	s := openWithKey(t, path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config")})
 	if got := value(t, s, "a"); got != "1" {
 		t.Errorf("a = %q, want %q", got, "1")
 	}
@@ -312,28 +330,28 @@ func TestFindKeyWithSSHKeyOverridesSSHDir(t *testing.T) {
 	// Only inDir is a recipient, so the chosen key must not fall back to it.
 	path := storeFor(t, inDir.recipient)
 
-	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, SSHKey: chosen.path})
+	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), KeyFile: chosen.path})
 	if !errors.Is(err, secretstore.ErrNotRecipient) {
 		t.Fatalf("err = %v, want ErrNotRecipient", err)
 	}
 	wantErr(t, err, inDir.recipient.Fingerprint(), "alice@laptop", "ask one of them to add you")
-	if strings.Contains(err.Error(), "--ssh-key") {
-		t.Errorf("err = %q, want no advice to use --ssh-key, which was used", err)
+	if strings.Contains(err.Error(), "--key") {
+		t.Errorf("err = %q, want no advice to use --key, which was used", err)
 	}
 
 	path = storeFor(t, inDir.recipient, chosen.recipient)
-	id, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, SSHKey: chosen.path})
+	id, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), KeyFile: chosen.path})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Only the chosen key reads the store once inDir is removed.
 	s := open(t, path, operator{identity: id})
-	if _, err := s.RemoveRecipient(inDir.recipient.Key); err != nil {
+	if _, err := s.RemoveRecipient(inDir.recipient); err != nil {
 		t.Fatal(err)
 	}
 	save(t, s)
 	if _, err := secretstore.Open(path, id); err != nil {
-		t.Errorf("the --ssh-key identity doesn't read the store: %v", err)
+		t.Errorf("the --key identity doesn't read the store: %v", err)
 	}
 }
 
@@ -343,7 +361,7 @@ func TestFindKeyWithoutMatchListsRecipients(t *testing.T) {
 	alice, bob := newOperator(t, "alice@laptop"), newOperator(t, "bob@desk")
 	path := storeFor(t, alice.recipient, bob.recipient)
 
-	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home})
+	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config")})
 	wantErr(t, err,
 		alice.recipient.Fingerprint(), "alice@laptop",
 		bob.recipient.Fingerprint(), "bob@desk",
@@ -356,7 +374,7 @@ func TestPassphraseProtectedKeyPromptsOnce(t *testing.T) {
 	path := storeFor(t, mine.recipient)
 
 	term := &terminal{passwords: []string{"correct horse"}}
-	id, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, Terminal: term})
+	id, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: term})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +401,7 @@ func TestPassphraseProtectedKeyWithWrongPassphraseFails(t *testing.T) {
 	mine := writeProtectedKey(t, filepath.Join(sshDir(home), "id_ed25519"), newEd25519(t), "alice", "correct horse")
 	path := storeFor(t, mine.recipient)
 
-	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, Terminal: &terminal{passwords: []string{"wrong"}}})
+	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: &terminal{passwords: []string{"wrong"}}})
 	wantErr(t, err, "wrong passphrase", mine.path)
 }
 
@@ -392,7 +410,7 @@ func TestPassphraseProtectedKeyWithoutTerminalFails(t *testing.T) {
 	mine := writeProtectedKey(t, filepath.Join(sshDir(home), "id_ed25519"), newEd25519(t), "alice", "correct horse")
 	path := storeFor(t, mine.recipient)
 
-	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home})
+	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config")})
 	wantErr(t, err, mine.path, "passphrase", "no terminal")
 }
 
@@ -403,7 +421,7 @@ func TestChooseKeyRefusesExistingStoreBeforeAsking(t *testing.T) {
 
 	term := &terminal{lines: []string{"1"}}
 	var out bytes.Buffer
-	_, err := secretstore.ChooseKey(path, secretstore.KeyOptions{Home: home, Terminal: term, Out: &out})
+	_, err := secretstore.ChooseKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: term, Out: &out})
 	wantErr(t, err, "already exists")
 	if !errors.Is(err, os.ErrExist) {
 		t.Errorf("err = %v, want os.ErrExist", err)
@@ -420,9 +438,9 @@ func TestFindKeyRefusesPubThatDoesntMatchPrivateKey(t *testing.T) {
 	// The private key is replaced, and the .pub left stale.
 	writePrivateKey(t, mine.path, newEd25519(t), "alice", "")
 
-	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home})
+	_, err := secretstore.FindKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config")})
 	wantErr(t, err, "none of your keys", "ask one of them to add you")
-	_, err = secretstore.FindKey(path, secretstore.KeyOptions{Home: home, SSHKey: mine.path})
+	_, err = secretstore.FindKey(path, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), KeyFile: mine.path})
 	wantErr(t, err, mine.path, "doesn't match")
 }
 
@@ -439,7 +457,7 @@ func TestChooseKeyListsOnlyKeysWhosePrivateKeyMatches(t *testing.T) {
 	writeFile(t, filepath.Join(sshDir(home), "notes.pub"), pubFile(t, other))
 
 	term := &terminal{lines: []string{"1"}}
-	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, Terminal: term, Out: io.Discard})
+	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: term, Out: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +476,7 @@ func TestChooseKeyListsPassphraseProtectedKeys(t *testing.T) {
 	mine := writeProtectedKey(t, filepath.Join(sshDir(home), "id_ed25519"), newEd25519(t), "alice", "correct horse")
 
 	term := &terminal{lines: []string{"1"}}
-	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, Terminal: term, Out: io.Discard})
+	got, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: term, Out: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,12 +491,12 @@ func TestChooseKeyListsPassphraseProtectedKeys(t *testing.T) {
 func TestChooseKeyWithSSHKeyRefusesKeyThatDoesntMatch(t *testing.T) {
 	stale := writeKey(t, filepath.Join(t.TempDir(), "stale"), newEd25519(t), "stale")
 	writePrivateKey(t, stale.path, newEd25519(t), "stale", "")
-	_, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), SSHKey: stale.path, Out: io.Discard})
+	_, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), ConfigDir: t.TempDir(), KeyFile: stale.path, Out: io.Discard})
 	wantErr(t, err, stale.path, "doesn't match")
 
 	corrupt := writeKey(t, filepath.Join(t.TempDir(), "corrupt"), newEd25519(t), "corrupt")
 	writeFile(t, corrupt.path, []byte("not a key"))
-	_, err = secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), SSHKey: corrupt.path, Out: io.Discard})
+	_, err = secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), ConfigDir: t.TempDir(), KeyFile: corrupt.path, Out: io.Discard})
 	wantErr(t, err, corrupt.path)
 }
 
@@ -499,7 +517,7 @@ func TestChooseKeyFailsWhenStorePathCantBeChecked(t *testing.T) {
 
 	term := &terminal{lines: []string{"1"}}
 	var out bytes.Buffer
-	_, err := secretstore.ChooseKey(filepath.Join(dir, secretstore.FileName), secretstore.KeyOptions{Home: home, Terminal: term, Out: &out})
+	_, err := secretstore.ChooseKey(filepath.Join(dir, "secrets.enc.yaml"), secretstore.KeyOptions{Home: home, Terminal: term, Out: &out})
 	wantErr(t, err, "permission denied")
 	if term.out.Len() != 0 || out.Len() != 0 {
 		t.Errorf("ChooseKey asked or warned:\n%s%s", term.out.String(), out.String())
@@ -508,7 +526,7 @@ func TestChooseKeyFailsWhenStorePathCantBeChecked(t *testing.T) {
 
 func TestChooseKeyWithoutOutStillChooses(t *testing.T) {
 	chosen := writeKey(t, filepath.Join(t.TempDir(), "id_ed25519"), newEd25519(t), "alice")
-	if _, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), SSHKey: chosen.path}); err != nil {
+	if _, err := secretstore.ChooseKey(storePath(t), secretstore.KeyOptions{Home: t.TempDir(), ConfigDir: t.TempDir(), KeyFile: chosen.path}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -536,7 +554,7 @@ func TestFindKeyMatchesKeyWhoseCommentWontReadBack(t *testing.T) {
 		path := storeFor(t, mine.recipient)
 		writePubComment(t, mine, c.raw)
 
-		for _, opts := range []secretstore.KeyOptions{{Home: home}, {Home: home, SSHKey: mine.path}} {
+		for _, opts := range []secretstore.KeyOptions{{Home: home, ConfigDir: filepath.Join(home, ".config")}, {Home: home, ConfigDir: filepath.Join(home, ".config"), KeyFile: mine.path}} {
 			openWithKey(t, path, opts)
 		}
 	}
@@ -549,8 +567,8 @@ func TestChooseKeyOffersKeyWhoseCommentWontReadBack(t *testing.T) {
 		writePubComment(t, mine, c.raw)
 
 		for _, opts := range []secretstore.KeyOptions{
-			{Home: home, Terminal: &terminal{lines: []string{"1"}}, Out: io.Discard},
-			{Home: home, SSHKey: mine.path, Out: io.Discard},
+			{Home: home, ConfigDir: filepath.Join(home, ".config"), Terminal: &terminal{lines: []string{"1"}}, Out: io.Discard},
+			{Home: home, ConfigDir: filepath.Join(home, ".config"), KeyFile: mine.path, Out: io.Discard},
 		} {
 			path := storePath(t)
 			r, err := secretstore.ChooseKey(path, opts)

@@ -108,7 +108,7 @@ func TestRemoveRecipientReturnsTheSecretsItMarked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	marked, err := s.RemoveRecipient(bob.recipient.Key)
+	marked, err := s.RemoveRecipient(bob.recipient)
 
 	if err != nil || !slices.Equal(marked, []string{"unmarked"}) {
 		t.Errorf("marked %v, %v; want [unmarked]", marked, err)

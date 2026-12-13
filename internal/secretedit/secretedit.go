@@ -80,8 +80,6 @@ func Edit(s *secretstore.Store, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	// The directory is named, and the guard set to remove it, before it
-	// exists, so that a signal can't leave it behind.
 	dir := filepath.Join(os.TempDir(), "mooctl-secrets-"+rand.Text())
 	guard := interrupt.Catch(func() { os.RemoveAll(dir) }, opts.Exit)
 	defer guard.Stop()
@@ -90,7 +88,7 @@ func Edit(s *secretstore.Store, opts Options) (Result, error) {
 	}
 	defer os.RemoveAll(dir)
 
-	path := filepath.Join(dir, "secrets.yml")
+	path := filepath.Join(dir, "secrets.yaml")
 	text = append([]byte(header), text...)
 	for {
 		if err := os.WriteFile(path, text, 0o600); err != nil {
@@ -125,7 +123,6 @@ func Edit(s *secretstore.Store, opts Options) (Result, error) {
 	}
 }
 
-// planText parses text and plans the edit from stored to it.
 func planText(stored []storedSecret, text []byte) (plan, error) {
 	edited, err := parse(text)
 	if err != nil {
@@ -134,7 +131,6 @@ func planText(stored []storedSecret, text []byte) (plan, error) {
 	return planEdit(stored, edited)
 }
 
-// askReopen asks on t whether to reopen the editor. The default is yes.
 func askReopen(t terminal.Terminal) (bool, error) {
 	fmt.Fprint(t, "Reopen the editor? [Y/n] ")
 	line, err := t.ReadLine()

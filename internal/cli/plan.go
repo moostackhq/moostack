@@ -279,7 +279,7 @@ func buildSourceLabel(baseDir string, b deployfile.Build) string {
 	return "build " + kind + " " + tui.Clean(path)
 }
 
-func formatDeployPlan(ref string, spec *deployfile.File, preview model.App, updating bool) string {
+func formatDeployPlan(ref string, spec *deployfile.File, preview model.App, updating bool, secretStoreLabel string) string {
 	var b strings.Builder
 	action := "create"
 	if updating {
@@ -397,6 +397,9 @@ func formatDeployPlan(ref string, spec *deployfile.File, preview model.App, upda
 		}
 	}
 	if len(spec.Secrets) > 0 {
+		if secretStoreLabel != "" {
+			fmt.Fprintf(&b, "  Secret store: %s\n", tui.Clean(secretStoreLabel))
+		}
 		secrets := make([]string, len(spec.Secrets))
 		for i, s := range spec.Secrets {
 			if s.Name != s.StoreKey {

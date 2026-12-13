@@ -1,21 +1,17 @@
-// Package secretstore keeps secrets in a file that is encrypted to its
-// recipients' SSH keys.
+// Package secretstore keeps secrets in a file encrypted to its recipients'
+// SSH and native age keys.
 //
-// A random data key encrypts each value with XChaCha20-Poly1305. The data
-// key is encrypted with age to every recipient, together with a copy of
-// the recipient list: the age plaintext is the JSON object {"id": the
-// data key's ID, "key": the key in base64, "recipients": the recipient
-// lines}. Secret names, generate settings and recipients stay readable.
-//
-// Anyone who can write the file can seal a new data key under any ID,
-// to the recipients alone or to themselves as well, and put values of their
-// own under it. A planted value reads like any other. So any change to data_key,
-// with or without a change to the recipients, must be reviewed.
+// A random 256-bit data key encrypts each value with XChaCha20-Poly1305.
+// The data key is encrypted with age to every recipient together with a copy
+// of the recipient list as the JSON object {"id", "key", "recipients"}.
+// Secret names, generate settings, rotate flags, and recipients stay plaintext
+// YAML.
 package secretstore
 
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -24,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -32,34 +29,27 @@ import (
 	"filippo.io/age/armor"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/filelock"
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
 
-// FileName is the store's file name in the cluster directory.
-const FileName = "secrets.enc.yml"
-
-// LockFileName is the file next to the store that Save locks and leaves
-// in place.
-const LockFileName = "." + FileName + ".lock"
-
 const formatVersion = 1
 
-// ErrNotFound is returned for a secret that isn't in the store.
+// ErrNotFound is returned for a secret or recipient that isn't in the store.
 var ErrNotFound = errors.New("not found")
 
 // ErrChanged is returned by Save when the file changed after the store
-// was opened, as when another mooctl saved it meanwhile.
+// was opened or last saved.
 var ErrChanged = errors.New("changed since it was opened")
 
-// ErrNotRecipient is returned when a key isn't one of the store's
-// recipients.
+// ErrNotRecipient is returned when a key isn't one of the store's recipients.
 var ErrNotRecipient = errors.New("not a recipient of the secret store")
 
-// Secret is a secret's value and settings. The YAML tags are the form
-// the operator sees and edits.
+// ErrConflict is returned when a store file contains git merge-conflict markers.
+var ErrConflict = errors.New("contains git merge conflict markers")
+
+// Secret is a secret's value and settings.
 type Secret struct {
 	Value    string    `yaml:"value"`
 	Generate *Generate `yaml:"generate,omitempty"`
@@ -67,8 +57,21 @@ type Secret struct {
 	Rotate bool `yaml:"rotate,omitempty"`
 }
 
-// Generate are the settings to generate a value with. The store keeps
-// them without checking them; Check does.
+// SecretInfo is a secret's plaintext metadata.
+type SecretInfo struct {
+	Name     string
+	Generate *Generate
+	Rotate   bool
+}
+
+// Metadata holds a store's plaintext recipients and secret metadata read
+// without decrypting the data key or secret values.
+type Metadata struct {
+	Recipients []Recipient
+	Secrets    []SecretInfo
+}
+
+// Generate holds the settings to generate a secret value.
 type Generate struct {
 	Type    string `yaml:"type" json:"type"`
 	Length  int    `yaml:"length,omitempty" json:"length,omitempty"`
@@ -78,15 +81,17 @@ type Generate struct {
 // Store is an opened secret store. Changes stay in memory until Save.
 type Store struct {
 	path       string
+	cacheDir   string
 	recipients []Recipient
 	key        dataKey
-	// sealedKey is the data key and recipients encrypted to the
-	// recipients, or empty if they changed and must be encrypted again.
+	// sealedKey is the armored age ciphertext of key and recipients, or empty
+	// when recipients or key changed and must be sealed again.
 	sealedKey string
 	secrets   []*entry
-	// saved is the file as it was opened or last saved, which Save
-	// checks it still is.
+	// saved holds the file bytes as opened or last saved.
 	saved []byte
+	// fault injects a failure at a named write step.
+	fault func(step string) error
 }
 
 type dataKey struct {
@@ -94,7 +99,6 @@ type dataKey struct {
 	key []byte
 }
 
-// entry is a secret as the file holds it.
 type entry struct {
 	Name     string    `yaml:"name"`
 	Generate *Generate `yaml:"generate,omitempty"`
@@ -106,41 +110,48 @@ type entry struct {
 type file struct {
 	Version    int      `yaml:"version"`
 	Recipients []string `yaml:"recipients"`
-	// DataKey is the sealed data key, armored.
-	DataKey string   `yaml:"data_key"`
-	Secrets []*entry `yaml:"secrets"`
-	// raw is the file as it was read.
-	raw []byte
+	DataKey    string   `yaml:"data_key"`
+	Secrets    []*entry `yaml:"secrets"`
+	raw        []byte
 }
 
-// sealed is what the data key's age encryption holds.
 type sealed struct {
 	ID         string   `json:"id"`
 	Key        []byte   `json:"key"`
 	Recipients []string `json:"recipients"`
 }
 
-// Init creates a store at path with one recipient. It refuses to
-// overwrite an existing file.
-func Init(path string, recipient Recipient) (*Store, error) {
-	if err := recipient.check(); err != nil {
-		return nil, err
+// Init creates a new store at path with one or more recipients (deduplicated
+// by public key material, keeping the first occurrence). It refuses 0
+// recipients and refuses to overwrite an existing file.
+func Init(path string, recipients ...Recipient) (*Store, error) {
+	if len(recipients) == 0 {
+		return nil, errors.New("at least one recipient is required")
+	}
+	var unique []Recipient
+	for _, r := range recipients {
+		if err := r.check(); err != nil {
+			return nil, err
+		}
+		if recipientIndex(unique, r) >= 0 {
+			continue
+		}
+		unique = append(unique, r)
 	}
 	key, err := newDataKey()
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{path: path, recipients: []Recipient{recipient}, key: key}
+	s := &Store{path: path, recipients: unique, key: key}
 	data, err := s.marshal()
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := writeTemp(path, data)
+	tmp, err := writeTemp(path, data, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer os.Remove(tmp)
-	// Init needs a filesystem with hard links.
 	if err := os.Link(tmp, path); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return nil, existsError(path)
@@ -151,6 +162,7 @@ func Init(path string, recipient Recipient) (*Store, error) {
 	return s, syncDir(path)
 }
 
+// Open reads and decrypts the store at path using identity.
 func Open(path string, identity age.Identity) (*Store, error) {
 	f, recipients, err := readStore(path)
 	if err != nil {
@@ -159,7 +171,7 @@ func Open(path string, identity age.Identity) (*Store, error) {
 	r, err := age.Decrypt(armor.NewReader(strings.NewReader(f.DataKey)), identity)
 	var noMatch *age.NoIdentityMatchError
 	if errors.As(err, &noMatch) {
-		return nil, fmt.Errorf("%s: your SSH key is %w", path, ErrNotRecipient)
+		return nil, fmt.Errorf("%s: your key is %w", path, ErrNotRecipient)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: decrypting the data key: %w", path, err)
@@ -185,6 +197,32 @@ func Open(path string, identity age.Identity) (*Store, error) {
 	}, nil
 }
 
+// Inspect reads the store's plaintext recipients and secret metadata without
+// decrypting the data key or any secret values. It still runs merge-conflict
+// marker detection, strict YAML decoding, required-field checks, and recipient
+// validation.
+func Inspect(path string) (Metadata, error) {
+	f, recipients, err := readStore(path)
+	if err != nil {
+		return Metadata{}, err
+	}
+	secrets := make([]SecretInfo, len(f.Secrets))
+	for i, e := range f.Secrets {
+		secrets[i] = SecretInfo{
+			Name:     e.Name,
+			Generate: cloneGenerate(e.Generate),
+			Rotate:   e.Rotate,
+		}
+	}
+	return Metadata{Recipients: recipients, Secrets: secrets}, nil
+}
+
+// SetCacheDir overrides the base cache directory used by Save for its lock
+// files. An empty dir selects os.UserCacheDir.
+func (s *Store) SetCacheDir(dir string) {
+	s.cacheDir = dir
+}
+
 func existsError(path string) error {
 	return fmt.Errorf("%s: %w", path, os.ErrExist)
 }
@@ -206,6 +244,9 @@ func readFile(path string) (*file, error) {
 	if err != nil {
 		return nil, err
 	}
+	if hasConflictMarkers(data) {
+		return nil, fmt.Errorf("%s: %w; encrypted secret stores cannot be line-merged — pick one side with git checkout --ours or git checkout --theirs and re-apply changes with mooctl secret", path, ErrConflict)
+	}
 	var f file
 	if err := strictyaml.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -214,10 +255,16 @@ func readFile(path string) (*file, error) {
 	if f.Version != formatVersion {
 		return nil, fmt.Errorf("%s: unsupported format version %d", path, f.Version)
 	}
+	if strings.TrimSpace(f.DataKey) == "" {
+		return nil, fmt.Errorf("%s: missing data_key", path)
+	}
 	seen := map[string]bool{}
 	for _, e := range f.Secrets {
 		if e == nil || e.Name == "" {
 			return nil, fmt.Errorf("%s: a secret has no name", path)
+		}
+		if e.Value == "" {
+			return nil, fmt.Errorf("%s: secret %q has no value", path, e.Name)
 		}
 		if seen[e.Name] {
 			return nil, fmt.Errorf("%s: secret %q appears more than once", path, e.Name)
@@ -225,6 +272,48 @@ func readFile(path string) (*file, error) {
 		seen[e.Name] = true
 	}
 	return &f, nil
+}
+
+// hasConflictMarkers reports whether data contains paired git merge-conflict
+// markers (<<<<<<< followed by >>>>>>>) starting at column 0.
+func hasConflictMarkers(data []byte) bool {
+	sawStart := false
+	for len(data) > 0 {
+		var line []byte
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line = data[:i]
+			data = data[i+1:]
+		} else {
+			line = data
+			data = nil
+		}
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if !sawStart {
+			if isConflictMarker(line, '<') {
+				sawStart = true
+			}
+			continue
+		}
+		if isConflictMarker(line, '>') {
+			return true
+		}
+	}
+	return false
+}
+
+func isConflictMarker(line []byte, ch byte) bool {
+	const minMarkers = 7
+	if len(line) < minMarkers {
+		return false
+	}
+	i := 0
+	for i < len(line) && line[i] == ch {
+		i++
+	}
+	if i < minMarkers {
+		return false
+	}
+	return i == len(line) || line[i] == ' '
 }
 
 func parseRecipients(path string, lines []string) ([]Recipient, error) {
@@ -243,12 +332,15 @@ func parseRecipients(path string, lines []string) ([]Recipient, error) {
 		if _, err := r.ageRecipient(); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
+		if recipientIndex(recipients, r) >= 0 {
+			return nil, fmt.Errorf("%s: recipient %s appears more than once", path, r.ID())
+		}
 		recipients = append(recipients, r)
 	}
 	return recipients, nil
 }
 
-// Names are the names of the secrets, in the file's order.
+// Names returns the names of the secrets, in the file's order.
 func (s *Store) Names() []string {
 	var names []string
 	for _, e := range s.secrets {
@@ -266,9 +358,8 @@ func (s *Store) Get(name string) (Secret, error) {
 	return s.key.decrypt(e)
 }
 
-// Settings are the generate settings and rotate flag of the secret called
-// name, as the file has them, without its value. They are checked only
-// when the value is decrypted, so they can be read even when it can't.
+// Settings returns the generate settings and rotate flag of the secret called
+// name without decrypting its value.
 func (s *Store) Settings(name string) (generate *Generate, rotate bool, err error) {
 	e := s.find(name)
 	if e == nil {
@@ -277,9 +368,8 @@ func (s *Store) Settings(name string) (generate *Generate, rotate bool, err erro
 	return cloneGenerate(e.Generate), e.Rotate, nil
 }
 
-// Put sets the secret called name, adding it if it is new. A secret that
-// doesn't change keeps its ciphertext. A value that can't be decrypted
-// is replaced, which is how one from another data key is set again.
+// Put sets the secret called name, adding it if it is new. An unchanged secret
+// keeps its ciphertext; an unreadable value is replaced.
 func (s *Store) Put(name string, secret Secret) error {
 	if name == "" {
 		return errors.New("a secret needs a name")
@@ -302,7 +392,7 @@ func (s *Store) Put(name string, secret Secret) error {
 	return nil
 }
 
-// Delete removes the secret called name. It needn't be readable.
+// Delete removes the secret called name.
 func (s *Store) Delete(name string) error {
 	i := s.secretIndex(name)
 	if i < 0 {
@@ -312,20 +402,23 @@ func (s *Store) Delete(name string) error {
 	return nil
 }
 
+// Recipients returns a copy of the store's recipient list.
 func (s *Store) Recipients() []Recipient {
 	return slices.Clone(s.recipients)
 }
 
-// FindRecipient finds the recipient whose fingerprint or comment is id.
-// A comment that more than one recipient has is refused, with an error
-// that lists their fingerprints.
+// FindRecipient finds the recipient matching id by SHA256 fingerprint (SSH),
+// age1... public key (native age), or unique comment.
 func (s *Store) FindRecipient(id string) (Recipient, error) {
+	if strings.TrimSpace(id) == "" {
+		return Recipient{}, fmt.Errorf("no recipient has the fingerprint, public key, or comment %q: %w", id, ErrNotFound)
+	}
 	var byComment []Recipient
 	for _, r := range s.recipients {
-		if r.Fingerprint() == id {
+		if r.ID() == id {
 			return r, nil
 		}
-		if r.Comment == id {
+		if r.Comment != "" && r.Comment == id {
 			byComment = append(byComment, r)
 		}
 	}
@@ -333,53 +426,80 @@ func (s *Store) FindRecipient(id string) (Recipient, error) {
 	case 1:
 		return byComment[0], nil
 	case 0:
-		return Recipient{}, fmt.Errorf("no recipient has the fingerprint or comment %q: %w", id, ErrNotFound)
+		return Recipient{}, fmt.Errorf("no recipient has the fingerprint, public key, or comment %q: %w", id, ErrNotFound)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "more than one recipient has the comment %q; use the fingerprint instead:", id)
+	fmt.Fprintf(&b, "more than one recipient has the comment %q; use the fingerprint or public key instead:", id)
 	for _, r := range byComment {
-		fmt.Fprintf(&b, "\n  %s %s", r.Fingerprint(), r.Comment)
+		fmt.Fprintf(&b, "\n  %s %s", r.ID(), r.Comment)
 	}
 	return Recipient{}, errors.New(b.String())
 }
 
-// AddRecipient adds a recipient. Only the data key is encrypted again;
-// the values keep their ciphertext.
+// AddRecipient adds a recipient and marks the data key for re-sealing. Secret
+// value ciphertexts remain unchanged.
 func (s *Store) AddRecipient(r Recipient) error {
 	if err := r.check(); err != nil {
 		return err
 	}
-	if recipientIndex(s.recipients, r.Key) >= 0 {
-		return fmt.Errorf("key %s is already a recipient", r.Fingerprint())
+	if recipientIndex(s.recipients, r) >= 0 {
+		return fmt.Errorf("key %s is already a recipient", r.ID())
 	}
 	s.recipients = append(s.recipients, r)
 	s.sealedKey = ""
 	return nil
 }
 
-// RemoveRecipient removes the recipient with key. The data key is
-// replaced and every value is encrypted again; the removed recipient
-// can't read anything written afterwards. Every secret with generate
-// settings is marked rotate, but nothing is generated again; marked are
-// the secrets that weren't marked before. The last recipient can't be
-// removed, nor can any recipient while a value can't be decrypted; the
-// error names that secret.
-func (s *Store) RemoveRecipient(key ssh.PublicKey) (marked []string, err error) {
-	i := recipientIndex(s.recipients, key)
+// RemoveRecipient removes target, replaces the data key, re-encrypts every
+// secret value, and marks generated secrets for rotation. It refuses to remove
+// the last recipient or to proceed when any secret value cannot be decrypted.
+func (s *Store) RemoveRecipient(target Recipient) (marked []string, err error) {
+	if err := target.check(); err != nil {
+		return nil, err
+	}
+	i := recipientIndex(s.recipients, target)
 	if i < 0 {
-		return nil, fmt.Errorf("key %s is %w", ssh.FingerprintSHA256(key), ErrNotRecipient)
+		return nil, fmt.Errorf("key %s is %w", target.ID(), ErrNotRecipient)
 	}
 	if len(s.recipients) == 1 {
 		return nil, errors.New("the last recipient can't be removed")
 	}
-	// A failure leaves the store unchanged.
+	next := slices.Delete(slices.Clone(s.recipients), i, i+1)
+	return s.rekey(next, true)
+}
+
+// ReplaceRecipient atomically swaps old for replacement (including on a
+// 1-recipient store), generates a fresh data key, re-encrypts every secret
+// value, and marks generated secrets for rotation only when markRotate is true.
+// It refuses if old is absent, replacement is invalid or already a recipient,
+// or any secret value cannot be decrypted.
+func (s *Store) ReplaceRecipient(old, replacement Recipient, markRotate bool) (marked []string, err error) {
+	if err := old.check(); err != nil {
+		return nil, err
+	}
+	if err := replacement.check(); err != nil {
+		return nil, err
+	}
+	i := recipientIndex(s.recipients, old)
+	if i < 0 {
+		return nil, fmt.Errorf("key %s is %w", old.ID(), ErrNotRecipient)
+	}
+	if recipientIndex(s.recipients, replacement) >= 0 {
+		return nil, fmt.Errorf("key %s is already a recipient", replacement.ID())
+	}
+	next := slices.Clone(s.recipients)
+	next[i] = replacement
+	return s.rekey(next, markRotate)
+}
+
+func (s *Store) rekey(nextRecipients []Recipient, markRotate bool) (marked []string, err error) {
 	secrets := make([]Secret, len(s.secrets))
 	for j, e := range s.secrets {
 		secret, err := s.key.decrypt(e)
 		if err != nil {
 			return nil, err
 		}
-		if !secret.Rotate && secret.Generate != nil {
+		if markRotate && !secret.Rotate && secret.Generate != nil {
 			secret.Rotate = true
 			marked = append(marked, e.Name)
 		}
@@ -399,28 +519,28 @@ func (s *Store) RemoveRecipient(key ssh.PublicKey) (marked []string, err error) 
 		e.Rotate, e.Value = secrets[j].Rotate, values[j]
 	}
 	s.key = newKey
-	s.recipients = slices.Delete(s.recipients, i, i+1)
+	s.recipients = nextRecipients
 	s.sealedKey = ""
 	return marked, nil
 }
 
-func recipientIndex(recipients []Recipient, key ssh.PublicKey) int {
-	return slices.IndexFunc(recipients, func(r Recipient) bool { return sameKey(r.Key, key) })
+func recipientIndex(recipients []Recipient, target Recipient) int {
+	return slices.IndexFunc(recipients, func(r Recipient) bool { return r.SameKey(target) })
 }
 
-// Save writes the store to its file atomically. It refuses, with
-// ErrChanged, if the file changed after the store was opened or last
-// saved. From the check to the rename it holds a lock on LockFileName,
-// next to the file, so that two saves at the same moment can't both pass
-// the check. That holds for every user of the directory, and across
-// machines where the filesystem supports the lock. On a system without
-// file locks, Save refuses to save.
+// Save writes the store atomically, serializing concurrent saves with a file
+// lock in <UserCacheDir>/moostack/locks/<sha256>.lock. It returns ErrChanged
+// if the file changed after the store was opened or last saved.
 func (s *Store) Save() error {
 	data, err := s.marshal()
 	if err != nil {
 		return err
 	}
-	unlock, err := filelock.Lock(filepath.Join(filepath.Dir(s.path), LockFileName))
+	lp, err := lockFilePath(s.path, s.cacheDir)
+	if err != nil {
+		return err
+	}
+	unlock, err := filelock.LockMode(lp, 0o600)
 	if err != nil {
 		return err
 	}
@@ -430,20 +550,62 @@ func (s *Store) Save() error {
 	} else if !ok {
 		return fmt.Errorf("%s %w; nothing was saved", s.path, ErrChanged)
 	}
-	tmp, err := writeTemp(s.path, data)
+	tmp, err := writeTemp(s.path, data, s.fault)
 	if err != nil {
+		return err
+	}
+	if err := s.inject("before-rename"); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, s.path); err != nil {
 		os.Remove(tmp)
 		return err
 	}
+	if err := s.inject("after-rename"); err != nil {
+		return err
+	}
 	s.saved = data
 	return syncDir(s.path)
 }
 
-// Unchanged reports whether the store's file is still as s opened it or
-// last saved it, which Save checks before it saves.
+func (s *Store) inject(step string) error {
+	if s.fault != nil {
+		return s.fault(step)
+	}
+	return nil
+}
+
+// lockFilePath returns <cacheDir>/moostack/locks/<sha256(canonical(path))>.lock
+// and ensures the locks directory exists with mode 0700.
+func lockFilePath(storePath, cacheDir string) (string, error) {
+	base := cacheDir
+	if base == "" {
+		var err error
+		base, err = os.UserCacheDir()
+		if err != nil {
+			return "", fmt.Errorf("cannot locate user cache directory for secret store lock (set XDG_CACHE_HOME or HOME): %w", err)
+		}
+	}
+	abs, err := filepath.Abs(storePath)
+	if err != nil {
+		return "", err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", err
+	}
+	canonical := filepath.Join(parent, filepath.Base(abs))
+	sum := sha256.Sum256([]byte(canonical))
+	locksDir := filepath.Join(base, "moostack", "locks")
+	if err := os.MkdirAll(locksDir, 0o700); err != nil {
+		return "", fmt.Errorf("creating lock directory %s: %w", locksDir, err)
+	}
+	return filepath.Join(locksDir, hex.EncodeToString(sum[:])+".lock"), nil
+}
+
+// Unchanged reports whether the store's file still matches the bytes as opened
+// or last saved.
 func (s *Store) Unchanged() (bool, error) {
 	current, err := os.ReadFile(s.path)
 	if err != nil {
@@ -516,8 +678,6 @@ func (s *Store) marshal() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// seal encrypts the data key and a copy of the recipient list to the
-// recipients.
 func (s *Store) seal() (string, error) {
 	contents := sealed{ID: s.key.id, Key: s.key.key}
 	var ageRecipients []age.Recipient
@@ -565,8 +725,6 @@ func (s *Store) find(name string) *entry {
 
 const valuePrefix = "enc:v1:"
 
-// encrypt encrypts secret's value under the data key, bound to name and
-// secret's settings.
 func (k dataKey) encrypt(name string, secret Secret) (string, error) {
 	aead, err := chacha20poly1305.NewX(k.key)
 	if err != nil {
@@ -603,8 +761,6 @@ func (k dataKey) decrypt(e *entry) (Secret, error) {
 	return secret, nil
 }
 
-// parseValue splits an encrypted value into its data key ID and the
-// nonce and ciphertext. ok is false if it is malformed.
 func parseValue(value string) (id string, raw []byte, ok bool) {
 	rest, prefixed := strings.CutPrefix(value, valuePrefix)
 	id, encoded, hasID := strings.Cut(rest, ":")
@@ -615,8 +771,6 @@ func parseValue(value string) (id string, raw []byte, ok bool) {
 	return id, raw, true
 }
 
-// associatedData binds a value to its data key, its secret's name and its
-// settings. secret's value isn't used.
 func associatedData(keyID, name string, secret Secret) []byte {
 	ad, _ := json.Marshal(struct {
 		Key      string    `json:"key"`
@@ -632,8 +786,8 @@ func (s Secret) Equal(o Secret) bool {
 	return s.Value == o.Value && s.SameSettings(o)
 }
 
-// SameSettings reports whether s and o have the same generate settings
-// and rotate flag.
+// SameSettings reports whether s and o have the same generate settings and
+// rotate flag.
 func (s Secret) SameSettings(o Secret) bool {
 	return s.Rotate == o.Rotate && (s.Generate == nil) == (o.Generate == nil) &&
 		(s.Generate == nil || *s.Generate == *o.Generate)
@@ -647,7 +801,6 @@ func cloneGenerate(g *Generate) *Generate {
 	return &c
 }
 
-// newDataKey makes a random data key with a random ID.
 func newDataKey() (dataKey, error) {
 	key := make([]byte, chacha20poly1305.KeySize)
 	id := make([]byte, 8)
@@ -660,25 +813,48 @@ func newDataKey() (dataKey, error) {
 	return dataKey{id: hex.EncodeToString(id), key: key}, nil
 }
 
-// writeTemp writes data to a new temporary file next to path, synced,
-// and returns its name.
-func writeTemp(path string, data []byte) (string, error) {
+func writeTemp(path string, data []byte, fault func(step string) error) (string, error) {
+	return writeTempMode(path, data, 0, fault)
+}
+
+func writeTempMode(path string, data []byte, perm os.FileMode, fault func(step string) error) (string, error) {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return "", err
 	}
+	name := f.Name()
+	if perm != 0 && runtime.GOOS != "windows" {
+		if err := f.Chmod(perm); err != nil {
+			f.Close()
+			os.Remove(name)
+			return "", err
+		}
+	}
+	if fault != nil {
+		if err := fault("before-write"); err != nil {
+			f.Close()
+			os.Remove(name)
+			return "", err
+		}
+	}
 	_, err = f.Write(data)
+	if err == nil && fault != nil {
+		err = fault("after-write")
+	}
 	if err == nil {
 		err = f.Sync()
+	}
+	if err == nil && fault != nil {
+		err = fault("after-sync")
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		os.Remove(f.Name())
+		os.Remove(name)
 		return "", err
 	}
-	return f.Name(), nil
+	return name, nil
 }
 
 func syncDir(path string) error {

@@ -61,7 +61,7 @@ func TestClusterListShowsEveryClusterItsNodesAndTheDefault(t *testing.T) {
 	}
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "acme/staging"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", key, "cluster", "init", "acme/staging"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	if err := os.WriteFile(filepath.Join(home, "clusters", "default", "notes.txt"), nil, 0o644); err != nil {
@@ -89,15 +89,15 @@ func TestClusterInitSaysWhichClusterIsActive(t *testing.T) {
 	t.Parallel()
 	home := newHome(t)
 	key := sshKey(t, home)
-	out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "first")
+	out, err := mooctl(t, home, home, "--key", key, "cluster", "init", "first")
 	if err != nil || !strings.HasPrefix(out, "Created cluster first\nActive cluster: first\n") {
 		t.Fatalf("init = %v\n%s", err, out)
 	}
-	out, err = mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "second")
+	out, err = mooctl(t, home, home, "--key", key, "cluster", "init", "second")
 	if err != nil || !strings.HasPrefix(out, "Created cluster second\nActive cluster: second\n") {
 		t.Fatalf("init = %v\n%s", err, out)
 	}
-	out, err = mooctl(t, home, home, "--ssh-key", key, "-C", filepath.Join(home, "elsewhere"), "cluster", "init", "third")
+	out, err = mooctl(t, home, home, "--key", key, "-C", filepath.Join(home, "elsewhere"), "cluster", "init", "third")
 	if err != nil || !strings.HasPrefix(out, "Created cluster third\n") || strings.Contains(out, "Active cluster") {
 		t.Fatalf("init = %v\n%s", err, out)
 	}
@@ -171,7 +171,7 @@ func TestClusterRemoveKeepsTheActiveClusterAndThePrefixOfOtherClusters(t *testin
 	t.Parallel()
 	c, home := fakeProd(t)
 	key := filepath.Join(home, "id_ed25519")
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "other"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", key, "cluster", "init", "other"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	if out, err := mooctl(t, home, home, "cluster", "use", "prod"); err != nil {

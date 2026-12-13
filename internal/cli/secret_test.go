@@ -22,7 +22,7 @@ func editorWriting(t *testing.T, text string) {
 func TestSecretCommandsCommitAndPushTheirChanges(t *testing.T) {
 	home := newHome(t)
 	key := sshKey(t, home)
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+	if out, err := mooctl(t, home, home, "cluster", "init", "prod"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	dir := filepath.Join(home, "clusters", "default", "prod")
@@ -33,7 +33,7 @@ func TestSecretCommandsCommitAndPushTheirChanges(t *testing.T) {
 	}
 	secret := func(args ...string) string {
 		t.Helper()
-		out, err := mooctl(t, home, home, append([]string{"--ssh-key", key, "secret"}, args...)...)
+		out, err := mooctl(t, home, home, append([]string{"--key", key, "secret"}, args...)...)
 		if err != nil {
 			t.Fatalf("secret %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
@@ -52,31 +52,44 @@ func TestSecretCommandsCommitAndPushTheirChanges(t *testing.T) {
 		}
 	}
 
+	target := "cluster:shop/prod/api"
+	out := secret("init", target)
+	pushed("secret init")
+	if !strings.Contains(out, "Committed and pushed to prod.") {
+		t.Errorf("init output missing push confirmation:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "secrets", "shop", "prod", "api.enc.yaml")); err != nil {
+		t.Fatalf("cluster app store missing: %v", err)
+	}
+
 	editorWriting(t, "db:\n  value: hunter2\nsession:\n  generate: {type: hex}\n")
-	secret("edit")
+	out = secret("edit", target)
 	pushed("secret edit")
-	if out := secret("view"); !strings.Contains(out, "hunter2") {
+	if !strings.Contains(out, "Saved cluster prod: secrets/shop/prod/api.enc.yaml") || !strings.Contains(out, "Committed and pushed to prod.") {
+		t.Errorf("edit output:\n%s", out)
+	}
+	if out := secret("view", target); !strings.Contains(out, "hunter2") {
 		t.Errorf("view:\n%s", out)
 	}
 	head := git(t, dir, "rev-parse", "HEAD")
-	secret("view")
+	secret("view", target)
 	if git(t, dir, "rev-parse", "HEAD") != head {
 		t.Error("view committed")
 	}
 
-	secret("rotate", "session")
+	secret("rotate", target, "session")
 	pushed("secret rotate")
 
 	other := t.TempDir()
 	teammate := sshKey(t, other)
-	secret("recipients", "add", teammate+".pub")
+	secret("recipients", "add", target, teammate+".pub")
 	pushed("secret recipients add")
 	data, _ := os.ReadFile(teammate + ".pub")
 	pub, _, _, _, err := ssh.ParseAuthorizedKey(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := secret("recipients", "rm", ssh.FingerprintSHA256(pub))
+	out = secret("recipients", "rm", target, ssh.FingerprintSHA256(pub))
 	pushed("secret recipients rm")
 	if strings.Contains(out, "Run mooctl secret rotate") {
 		t.Errorf("rm gives a tip:\n%s", out)
@@ -86,7 +99,10 @@ func TestSecretCommandsCommitAndPushTheirChanges(t *testing.T) {
 func TestSecretEditStartsFromTheRemote(t *testing.T) {
 	home := newHome(t)
 	key := sshKey(t, home)
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+	if out, err := mooctl(t, home, home, "cluster", "init", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "--key", key, "secret", "init", "cluster"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	dir := filepath.Join(home, "clusters", "default", "prod")
@@ -103,7 +119,7 @@ func TestSecretEditStartsFromTheRemote(t *testing.T) {
 	git(t, elsewhere, "push", "--quiet")
 
 	editorWriting(t, "db:\n  value: x\n")
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "secret", "edit"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", key, "secret", "edit", "cluster"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "note")); err != nil {
@@ -122,13 +138,16 @@ func TestASecretCommandChecksGitsIdentityFirst(t *testing.T) {
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
 	key := sshKey(t, home)
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+	if out, err := mooctl(t, home, home, "cluster", "init", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "--key", key, "secret", "init", "cluster"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	dir := filepath.Join(home, "clusters", "default", "prod")
 	git(t, home, "config", "--global", "--unset", "user.name")
 	editorWriting(t, "db:\n  value: hunter2\n")
-	out, err := mooctl(t, home, home, "--ssh-key", key, "secret", "edit")
+	out, err := mooctl(t, home, home, "--key", key, "secret", "edit", "cluster")
 	if err == nil {
 		t.Fatalf("committed without an identity:\n%s", out)
 	}
@@ -136,7 +155,7 @@ func TestASecretCommandChecksGitsIdentityFirst(t *testing.T) {
 		t.Errorf("refused (%v) after the store changed: %s", err, st)
 	}
 	git(t, home, "config", "--global", "user.name", "Op")
-	out, _ = mooctl(t, home, home, "--ssh-key", key, "secret", "edit")
+	out, _ = mooctl(t, home, home, "--key", key, "secret", "edit", "cluster")
 	if st := git(t, dir, "status", "--porcelain"); st != "" {
 		t.Errorf("the rerun left the change uncommitted (%s): %s", strings.TrimSpace(out), st)
 	}
@@ -145,7 +164,10 @@ func TestASecretCommandChecksGitsIdentityFirst(t *testing.T) {
 func TestSecretViewWorksWithoutTheRemote(t *testing.T) {
 	home := newHome(t)
 	key := sshKey(t, home)
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+	if out, err := mooctl(t, home, home, "cluster", "init", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "--key", key, "secret", "init", "cluster"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	remote := filepath.Join(t.TempDir(), "prod.git")
@@ -154,11 +176,11 @@ func TestSecretViewWorksWithoutTheRemote(t *testing.T) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	editorWriting(t, "db:\n  value: hunter2\n")
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "secret", "edit"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", key, "secret", "edit", "cluster"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	os.RemoveAll(remote)
-	out, err := mooctl(t, home, home, "--ssh-key", key, "secret", "view")
+	out, err := mooctl(t, home, home, "--key", key, "secret", "view", "cluster")
 	if err != nil || !strings.Contains(out, "hunter2") {
 		t.Errorf("view with the remote unreachable: %v\n%s", err, out)
 	}
@@ -167,11 +189,14 @@ func TestSecretViewWorksWithoutTheRemote(t *testing.T) {
 func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 	home := newHome(t)
 	key := sshKey(t, home)
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+	if out, err := mooctl(t, home, home, "cluster", "init", "prod"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "--key", key, "secret", "init", "cluster"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	dir := filepath.Join(home, "clusters", "default", "prod")
-	secretsPath := filepath.Join(dir, "secrets.enc.yml")
+	secretsPath := filepath.Join(dir, "secrets", "cluster.enc.yaml")
 	validSecrets, err := os.ReadFile(secretsPath)
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +204,7 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 
 	headBefore := git(t, dir, "rev-parse", "HEAD")
 	editorWriting(t, "foo:\n  ? [a]: x\n  <<: {}\n")
-	if _, err := mooctl(t, home, home, "--ssh-key", key, "secret", "edit"); err == nil {
+	if _, err := mooctl(t, home, home, "--key", key, "secret", "edit", "cluster"); err == nil {
 		t.Error("secret edit accepted unhashable nested key beside merge key")
 	}
 	if head := git(t, dir, "rev-parse", "HEAD"); head != headBefore {
@@ -202,17 +227,17 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, args := range [][]string{
-				{"secret", "view"},
-				{"secret", "edit"},
-				{"secret", "rotate"},
-				{"secret", "recipients", "ls"},
+				{"secret", "view", "cluster"},
+				{"secret", "edit", "cluster"},
+				{"secret", "rotate", "cluster"},
+				{"secret", "recipients", "ls", "cluster"},
 			} {
-				if _, err := mooctl(t, home, home, append([]string{"--ssh-key", key}, args...)...); err == nil {
-					t.Errorf("%v accepted %s secrets.enc.yml", args, name)
+				if _, err := mooctl(t, home, home, append([]string{"--key", key}, args...)...); err == nil {
+					t.Errorf("%v accepted %s store", args, name)
 				}
 			}
 			if _, err := os.Stat(marker); err == nil {
-				t.Errorf("$EDITOR ran despite invalid %s secrets.enc.yml", name)
+				t.Errorf("$EDITOR ran despite invalid %s store", name)
 			}
 		})
 	}
@@ -222,34 +247,31 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"cluster", "domain"},
-		{"secret", "view"},
+		{"secret", "view", "cluster"},
 	} {
-		if _, err := mooctl(t, home, home, append([]string{"--ssh-key", key}, args...)...); err == nil {
+		if _, err := mooctl(t, home, home, append([]string{"--key", key}, args...)...); err == nil {
 			t.Errorf("%v accepted unhashable cluster.yml", args)
 		}
 	}
 }
 
-func TestSecretStoreErrorHintsNameCluster(t *testing.T) {
+func TestSecretStoreErrorHintsNameStore(t *testing.T) {
 	home := newHome(t)
 	key := sshKey(t, home)
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+	if out, err := mooctl(t, home, home, "cluster", "init", "prod"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	secretsPath := filepath.Join(home, "clusters", "default", "prod", "secrets.enc.yml")
-	if err := os.Remove(secretsPath); err != nil {
-		t.Fatal(err)
+	if _, err := mooctl(t, home, home, "--key", key, "secret", "view", "cluster"); err == nil || !strings.Contains(err.Error(), "mooctl -c prod secret init cluster") {
+		t.Errorf("secret view without store: %v, want hint naming prod init cluster", err)
 	}
-	if _, err := mooctl(t, home, home, "--ssh-key", key, "secret", "view"); err == nil || !strings.Contains(err.Error(), "on prod; create one with mooctl -c prod secret init") {
-		t.Errorf("secret view without store: %v, want hint naming prod", err)
-	}
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "secret", "init"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", key, "secret", "init", "cluster"); err != nil {
 		t.Fatalf("secret init: %v\n%s", err, out)
 	}
 	editorWriting(t, "BROKEN:\n  value: hello\n")
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "secret", "edit"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", key, "secret", "edit", "cluster"); err != nil {
 		t.Fatalf("secret edit: %v\n%s", err, out)
 	}
+	secretsPath := filepath.Join(home, "clusters", "default", "prod", "secrets", "cluster.enc.yaml")
 	raw, err := os.ReadFile(secretsPath)
 	if err != nil {
 		t.Fatal(err)
@@ -261,7 +283,7 @@ func TestSecretStoreErrorHintsNameCluster(t *testing.T) {
 	if err := os.WriteFile(secretsPath, []byte(corrupted), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mooctl(t, home, home, "--ssh-key", key, "secret", "view"); err == nil || !strings.Contains(err.Error(), "on prod with mooctl -c prod secret edit") {
-		t.Errorf("secret view of unreadable store: %v, want hint naming prod", err)
+	if _, err := mooctl(t, home, home, "--key", key, "secret", "view", "cluster"); err == nil || !strings.Contains(err.Error(), "mooctl -c prod secret edit cluster") {
+		t.Errorf("secret view of unreadable store: %v, want hint naming prod edit cluster", err)
 	}
 }

@@ -10,6 +10,7 @@ Plan for cluster prod:
   Routes:
     - api: api.example.com -> api
     - web: shop.example.com -> web
+  Secret store: cluster prod (secrets/acme/main/shop.enc.yaml)
   Secrets: GREETING
 Checking prod...
 Building api for linux/amd64...

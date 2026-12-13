@@ -296,7 +296,10 @@ func TestDeployPrintsItsStepsInOrderAndRunsTheAppBuilt(t *testing.T) {
 	docker, _ := fakeDocker(t)
 	editorWriting(t, "GREETING:\n  value: hello\nUNUSED:\n  value: no\n")
 	key := filepath.Join(home, "id_ed25519")
-	if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+	if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/main/shop"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "edit", "cluster:acme/main/shop"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	app := t.TempDir()
@@ -324,7 +327,7 @@ containers:
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr, env.Docker = &stdout, &stderr, docker
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y"}); err != nil {
 		t.Fatalf("%v\n%s%s", err, stderr.String(), stdout.String())
 	}
 	for file, got := range map[string]string{"deploy.stdout.golden": stdout.String(), "deploy.stderr.golden": stderr.String()} {
@@ -641,7 +644,7 @@ func TestADeployIsOfTheDeployFileWithTheFileOfTheEnvironmentNamedMergedOntoIt(t 
 
 func TestADeployLogsAndARemovalUseTheActiveClusterOrCFlag(t *testing.T) {
 	c, home := deployingProd(t)
-	if out, err := mooctl(t, home, home, "--ssh-key", filepath.Join(home, "id_ed25519"), "cluster", "init", "other"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", filepath.Join(home, "id_ed25519"), "cluster", "init", "other"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	withEnvironments(t)
@@ -1287,7 +1290,7 @@ func TestDeployFormatsValidationErrorsFromCheckAndDeploy(t *testing.T) {
 func TestMidDeployActiveClusterSwitchDoesNotChangeTarget(t *testing.T) {
 	c, home := deployingProd(t)
 	key := filepath.Join(home, "id_ed25519")
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "staging"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", key, "cluster", "init", "staging"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	if out, err := mooctl(t, home, home, "cluster", "use", "prod"); err != nil {
@@ -1326,21 +1329,25 @@ func TestMidDeployActiveClusterSwitchDoesNotChangeTarget(t *testing.T) {
 func TestDeployMissingSecretHintNamesCluster(t *testing.T) {
 	c, home := deployingProd(t)
 	docker, _ := fakeDocker(t)
+	key := filepath.Join(home, "id_ed25519")
+	if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/main/shop"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
 	appIn(t, "name: shop\ncontainers: {web: {image: nginx, env: {DB_PASS: '${secrets.DB_PASS}'}}}\n")
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, &stderr)
 	env.Stdout = &stdout
 	env.Docker = docker
-	err := New(env).Run(t.Context(), []string{"mooctl", "--ssh-key", filepath.Join(home, "id_ed25519"), "deploy", "-y"})
-	want := "the secret store of prod has no secret DB_PASS; add it with mooctl -c prod secret edit"
+	err := New(env).Run(t.Context(), []string{"mooctl", "--key", key, "deploy", "-y"})
+	want := "secret store cluster prod (secrets/acme/main/shop.enc.yaml) has no secret DB_PASS; add it with mooctl -c prod secret set cluster:acme/main/shop DB_PASS (or mooctl -c prod secret edit cluster:acme/main/shop)"
 	if err == nil || err.Error() != want {
 		t.Errorf("deploy with missing unremapped secret = %v, want %q", err, want)
 	}
 
 	appIn(t, "name: shop\nsecrets:\n  STRIPE_KEY: SHOP_PROD_STRIPE_KEY\ncontainers: {web: {image: nginx, env: {KEY: '${secrets.STRIPE_KEY}'}}}\n")
 	stderr.Reset()
-	err = New(env).Run(t.Context(), []string{"mooctl", "--ssh-key", filepath.Join(home, "id_ed25519"), "deploy", "-y"})
-	wantRemapped := "the secret store of prod has no secret SHOP_PROD_STRIPE_KEY (mapped from STRIPE_KEY); add it with mooctl -c prod secret edit"
+	err = New(env).Run(t.Context(), []string{"mooctl", "--key", key, "deploy", "-y"})
+	wantRemapped := "secret store cluster prod (secrets/acme/main/shop.enc.yaml) has no secret SHOP_PROD_STRIPE_KEY (mapped from STRIPE_KEY); add it with mooctl -c prod secret set cluster:acme/main/shop SHOP_PROD_STRIPE_KEY (or mooctl -c prod secret edit cluster:acme/main/shop)"
 	if err == nil || err.Error() != wantRemapped {
 		t.Errorf("deploy with missing remapped secret = %v, want %q", err, wantRemapped)
 	}
@@ -1393,7 +1400,10 @@ func TestDeployResolvesMixedDefaultHostAndRemappedSecretsPostUnlock(t *testing.T
 	withDomain(t, c, home, "c1.example.com")
 	editorWriting(t, "SHOP_WEBHOOK:\n  value: whsec_${environment}$$1\nDB_PASS:\n  value: p@ss\n")
 	key := filepath.Join(home, "id_ed25519")
-	if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+	if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/main/shop"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "edit", "cluster:acme/main/shop"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	docker, _ := fakeDocker(t)
@@ -1420,7 +1430,7 @@ proxy:
 	env := fakeEnvFor(c, home, &stderr)
 	env.Stdout = &stdout
 	env.Docker = docker
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"}); err != nil {
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y"}); err != nil {
 		t.Fatalf("deploy: %v\n%s", err, stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "  Secrets: DB_PASS, WEBHOOK -> SHOP_WEBHOOK\n") {
@@ -1447,9 +1457,6 @@ proxy:
 func TestDeployReadSecretsNoStoreUnsafeStoreKeyAndNoBuildOnMissing(t *testing.T) {
 	t.Run("missing secret store reports actionable secret init hint", func(t *testing.T) {
 		c, home := deployingProd(t)
-		if err := os.Remove(filepath.Join(prodDir(t, home).Path, secretstore.FileName)); err != nil {
-			t.Fatal(err)
-		}
 		appIn(t, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      K: \"${secrets.DB_PASS}\"\n")
 		var stderr bytes.Buffer
 		env := fakeEnvFor(c, home, &stderr)
@@ -1457,7 +1464,10 @@ func TestDeployReadSecretsNoStoreUnsafeStoreKeyAndNoBuildOnMissing(t *testing.T)
 		if err == nil || !errors.Is(err, secretstore.ErrNoStore) {
 			t.Fatalf("deploy = %v, want ErrNoStore", err)
 		}
-		if want := "create one with mooctl -c prod secret init"; !strings.Contains(err.Error(), want) {
+		if want := "mooctl -c prod secret init cluster:acme/main/shop"; !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want %q", err.Error(), want)
+		}
+		if want := "mooctl secret init secrets.main.enc.yaml"; !strings.Contains(err.Error(), want) {
 			t.Errorf("err = %q, want %q", err.Error(), want)
 		}
 		if c.locked {
@@ -1468,12 +1478,15 @@ func TestDeployReadSecretsNoStoreUnsafeStoreKeyAndNoBuildOnMissing(t *testing.T)
 	t.Run("untrusted StoreKey is safely quoted on ErrNotFound and non-ErrNotFound without building", func(t *testing.T) {
 		c, home := deployingProd(t)
 		key := filepath.Join(home, "id_ed25519")
+		if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/main/shop"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
 		docker, dockerDir := fakeDocker(t)
 		appIn(t, "name: shop\nsecrets:\n  STRIPE: \"PROD_KEY\\x1b[31mRED\\n  Forged: yes\"\ncontainers:\n  web:\n    build: .\n    env:\n      K: \"${secrets.STRIPE}\"\n")
 		var stderr bytes.Buffer
 		env := fakeEnvFor(c, home, &stderr)
 		env.Docker = docker
-		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"})
+		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y"})
 		if err == nil {
 			t.Fatal("deploy accepted missing remapped secret")
 		}
@@ -1490,8 +1503,8 @@ func TestDeployReadSecretsNoStoreUnsafeStoreKeyAndNoBuildOnMissing(t *testing.T)
 			t.Errorf("lock held after missing secret")
 		}
 
-		storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
-		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: key})
+		storePath := filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")
+		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: key})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1510,7 +1523,7 @@ func TestDeployReadSecretsNoStoreUnsafeStoreKeyAndNoBuildOnMissing(t *testing.T)
 			t.Fatal(err)
 		}
 		stderr.Reset()
-		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"})
+		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y"})
 		if err == nil {
 			t.Fatal("deploy accepted corrupted secret ciphertext")
 		}
@@ -1605,11 +1618,14 @@ proxy:
 		withDomain(t, c, home, "c1.example.com")
 		key := filepath.Join(home, "id_ed25519")
 		editorWriting(t, "\"shop/prod/shared\":\n  value: \"val_${environment}$$1\"\n")
-		if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+		if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/main/shop"); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
-		storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
-		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: key})
+		if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "edit", "cluster:acme/main/shop"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		storePath := filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")
+		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: key})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1654,7 +1670,7 @@ containers:
 		var stdout, stderr bytes.Buffer
 		env := fakeEnvFor(c, home, &stderr)
 		env.Stdout = &stdout
-		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y", "prod"}); err != nil {
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y", "prod"}); err != nil {
 			t.Fatalf("deploy prod: %v\n%s", err, stderr.String())
 		}
 		if !strings.Contains(stderr.String(), "  Secrets: A -> shop/prod/shared, B -> shop/prod/shared, EMPTY_SEC\n") {
@@ -1679,7 +1695,10 @@ containers:
 		withDomain(t, c, home, "c1.example.com")
 		key := filepath.Join(home, "id_ed25519")
 		editorWriting(t, "SHOP_TOK:\n  value: s3cr3t\n")
-		if out, err := mooctl(t, home, home, "-c", "prod", "--ssh-key", key, "secret", "edit"); err != nil {
+		if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/main/shop"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "edit", "cluster:acme/main/shop"); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
 		appIn(t, `name: shop
@@ -1697,10 +1716,10 @@ proxy:
 		var out bytes.Buffer
 		env := fakeEnvFor(c, home, &out)
 		env.Stdout = &out
-		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", key, "deploy", "-y"}); err != nil {
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y"}); err != nil {
 			t.Fatalf("deploy: %v\n%s", err, out.String())
 		}
-		if err := os.Remove(filepath.Join(prodDir(t, home).Path, secretstore.FileName)); err != nil {
+		if err := os.Remove(filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")); err != nil {
 			t.Fatal(err)
 		}
 		out.Reset()
@@ -1909,8 +1928,12 @@ proxy:
 				keyPath := filepath.Join(home, "id_ed25519")
 				docker, dockerDir := fakeDocker(t)
 
-				storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
-				store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: keyPath})
+				relStore := filepath.Join("secrets", "acme", "main", "shop.enc.yaml")
+				if out, err := mooctl(t, home, home, "-c", "prod", "--key", keyPath, "secret", "init", "cluster:acme/main/shop"); err != nil {
+					t.Fatalf("%v\n%s", err, out)
+				}
+				storePath := filepath.Join(prodDir(t, home).Path, relStore)
+				store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: keyPath})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1920,7 +1943,7 @@ proxy:
 				if err := store.Save(); err != nil {
 					t.Fatal(err)
 				}
-				git(t, prodDir(t, home).Path, "add", secretstore.FileName)
+				git(t, prodDir(t, home).Path, "add", relStore)
 				git(t, prodDir(t, home).Path, "commit", "--quiet", "-m", "add secret")
 				git(t, prodDir(t, home).Path, "push", "--quiet")
 
@@ -1946,9 +1969,9 @@ containers:
 						git(t, other, "config", "user.name", "Other")
 						git(t, other, "config", "user.email", "other@example.com")
 						if tc.delete {
-							git(t, other, "rm", "--quiet", secretstore.FileName)
+							git(t, other, "rm", "--quiet", relStore)
 						} else {
-							s, err := secretstore.Unlock(filepath.Join(other, secretstore.FileName), secretstore.KeyOptions{Home: home, SSHKey: keyPath})
+							s, err := secretstore.Unlock(filepath.Join(other, relStore), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: keyPath})
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -1970,7 +1993,7 @@ containers:
 				env.Stdout = &stdout
 				env.Docker = docker
 				env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return pt, io.NopCloser(nil) }
-				err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", keyPath, "deploy"})
+				err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", keyPath, "deploy"})
 				if err == nil || !strings.Contains(err.Error(), "secrets changed in the remote meanwhile; run again") {
 					t.Fatalf("deploy = %v, want secrets drift refusal\n%s", err, stderr.String())
 				}

@@ -31,7 +31,7 @@ func newStore(t *testing.T, secrets map[string]secretstore.Secret) *secretstore.
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), secretstore.FileName)
+	path := filepath.Join(t.TempDir(), "secrets.enc.yaml")
 	s, err := secretstore.Init(path, secretstore.Recipient{Key: pub, Comment: "alice"})
 	if err != nil {
 		t.Fatal(err)
@@ -291,5 +291,41 @@ func TestViewAndEditRoundTripBinarySettingsAndRotate(t *testing.T) {
 		if !got.Equal(want) {
 			t.Errorf("%q = %+v (gen %+v), want %+v", name, got, got.Generate, want)
 		}
+	}
+}
+
+func TestEditUsesSecretsYAMLTempFileWithRestrictedPermissions(t *testing.T) {
+	s := newStore(t, map[string]secretstore.Secret{"API_KEY": {Value: "top-secret"}})
+	dir := t.TempDir()
+	capture := filepath.Join(dir, "path.txt")
+	script := filepath.Join(dir, "editor")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$1\" > '" + capture + "'\nls -ld \"$1\" >> '" + capture + "'\nls -ld \"$(dirname \"$1\")\" >> '" + capture + "'\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", script)
+	if _, err := secretedit.Edit(s, secretedit.Options{Errors: &strings.Builder{}, Exit: func(int) { t.Error("Edit exited") }}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("captured %q, want 3 lines", string(raw))
+	}
+	if filepath.Base(lines[0]) != "secrets.yaml" {
+		t.Errorf("temp file basename = %q, want secrets.yaml", filepath.Base(lines[0]))
+	}
+	if !strings.HasPrefix(lines[1], "-rw-------") {
+		t.Errorf("temp file listing = %q, want mode -rw-------", lines[1])
+	}
+	if !strings.HasPrefix(lines[2], "drwx------") {
+		t.Errorf("temp dir listing = %q, want mode drwx------", lines[2])
+	}
+	if _, err := os.Stat(filepath.Dir(lines[0])); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("temp dir %s still exists after Edit: %v", filepath.Dir(lines[0]), err)
 	}
 }

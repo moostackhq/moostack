@@ -547,9 +547,12 @@ func TestDeployPlanAndConfirmationFlow(t *testing.T) {
 			t.Fatalf("domain: %v\n%s", err, stderr)
 		}
 
-		storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
 		keyPath := filepath.Join(home, "id_ed25519")
-		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: keyPath})
+		if out, err := mooctl(t, home, home, "-c", "prod", "--key", keyPath, "secret", "init", "cluster:acme/main/shop"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		storePath := filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")
+		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: keyPath})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -609,7 +612,7 @@ proxy:
     to: web
 `)
 
-		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, nil, "--ssh-key", keyPath, "deploy")
+		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, nil, "--key", keyPath, "deploy")
 		if err == nil || !strings.Contains(err.Error(), "-y") {
 			t.Fatalf("expected non-interactive error pointing to -y, got %v\nstdout: %s\nstderr: %s", err, stdout, stderr)
 		}
@@ -664,7 +667,7 @@ proxy:
 			}
 		}
 
-		stdout, stderr, err = runPlanCmd(t, t.Context(), c, home, appDir, nil, "--ssh-key", keyPath, "deploy", "-y")
+		stdout, stderr, err = runPlanCmd(t, t.Context(), c, home, appDir, nil, "--key", keyPath, "deploy", "-y")
 		if err != nil {
 			t.Fatalf("deploy -y: %v\n%s", err, stderr)
 		}
@@ -692,7 +695,7 @@ proxy:
 			}
 		}
 
-		_, stderr, err = runPlanCmd(t, t.Context(), c, home, appDir, nil, "--ssh-key", keyPath, "deploy", "--yes")
+		_, stderr, err = runPlanCmd(t, t.Context(), c, home, appDir, nil, "--key", keyPath, "deploy", "--yes")
 		if err != nil {
 			t.Fatalf("second deploy --yes: %v\n%s", err, stderr)
 		}
@@ -730,7 +733,7 @@ containers:
 `), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, nil, "--ssh-key", keyPath, "deploy", "prod", "-y")
+		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, nil, "--key", keyPath, "deploy", "prod", "-y")
 		if err != nil {
 			t.Fatalf("deploy prod -y: %v\n%s", err, stderr)
 		}
@@ -777,9 +780,12 @@ containers:
 		if err := os.WriteFile(encKey+".pub", append(bytes.TrimSpace(ssh.MarshalAuthorizedKey(sp)), " op@test\n"...), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
 		keyPath := filepath.Join(home, "id_ed25519")
-		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: keyPath})
+		if out, err := mooctl(t, home, home, "-c", "prod", "--key", keyPath, "secret", "init", "cluster:acme/main/shop"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		storePath := filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")
+		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: keyPath})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -839,7 +845,7 @@ containers:
 		env.Stderr = &errOut
 		env.Docker = fakeDocker
 		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return declineTerm, declineTerm }
-		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", encKey, "deploy"})
+		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", encKey, "deploy"})
 		if err == nil {
 			t.Fatal("expected abort on decline")
 		}
@@ -872,7 +878,7 @@ containers:
 		out.Reset()
 		errOut.Reset()
 		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return acceptTerm, acceptTerm }
-		_ = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--ssh-key", encKey, "deploy"})
+		_ = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", encKey, "deploy"})
 		if len(events) != 2 || events[0] != "confirm" || events[1] != "passphrase" {
 			t.Errorf("events on accept = %v, want [confirm passphrase]", events)
 		}
@@ -1012,8 +1018,12 @@ func TestDeployPullsUpdatedSecretFromRemoteAfterConfirmation(t *testing.T) {
 	remote := withRemote(t, c, home)
 	keyPath := filepath.Join(home, "id_ed25519")
 
-	storePath := filepath.Join(prodDir(t, home).Path, secretstore.FileName)
-	store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, SSHKey: keyPath})
+	relStore := filepath.Join("secrets", "acme", "main", "shop.enc.yaml")
+	if out, err := mooctl(t, home, home, "-c", "prod", "--key", keyPath, "secret", "init", "cluster:acme/main/shop"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	storePath := filepath.Join(prodDir(t, home).Path, relStore)
+	store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: keyPath})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1023,7 +1033,7 @@ func TestDeployPullsUpdatedSecretFromRemoteAfterConfirmation(t *testing.T) {
 	if err := store.Save(); err != nil {
 		t.Fatal(err)
 	}
-	git(t, prodDir(t, home).Path, "add", secretstore.FileName)
+	git(t, prodDir(t, home).Path, "add", relStore)
 	git(t, prodDir(t, home).Path, "commit", "--quiet", "-m", "add secret")
 	git(t, prodDir(t, home).Path, "push", "--quiet")
 
@@ -1045,7 +1055,7 @@ containers:
 			git(t, home, "clone", "--quiet", remote, other)
 			git(t, other, "config", "user.name", "Other")
 			git(t, other, "config", "user.email", "other@example.com")
-			s, err := secretstore.Unlock(filepath.Join(other, secretstore.FileName), secretstore.KeyOptions{Home: home, SSHKey: keyPath})
+			s, err := secretstore.Unlock(filepath.Join(other, relStore), secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: keyPath})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1060,7 +1070,7 @@ containers:
 			return "y", nil
 		},
 	}
-	_, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, pt, "--ssh-key", keyPath, "deploy")
+	_, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, pt, "--key", keyPath, "deploy")
 	if err == nil || !strings.Contains(err.Error(), "secrets changed in the remote meanwhile; run again") {
 		t.Fatalf("expected secrets changed error, got %v\n%s", err, stderr)
 	}
@@ -1228,7 +1238,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				{Name: "STRIPE", StoreKey: "PROD_KEY\x1b[31m\n  ForgedSecret: 1"},
 			},
 		}
-		rawPlan := formatDeployPlan("prod\x1b[32m\n  Forged: yes", spec, preview, false)
+		rawPlan := formatDeployPlan("prod\x1b[32m\n  Forged: yes", spec, preview, false, "secrets.main.enc.yaml\x1b[31m\n  Injected: yes")
 		for label, p := range map[string]string{"raw": rawPlan, "cleaned": cleanPlan(rawPlan)} {
 			if strings.Contains(p, "\x1b") {
 				t.Errorf("%s plan contains ANSI escape:\n%q", label, p)
@@ -1236,7 +1246,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			for _, forged := range []string{
 				"\n  Action: fake", "\n  Warning: spoofed", "\n  Secrets: none", "\n  Forged: yes",
 				"\n  ForgedCron: 1", "\n  ForgedCronImg: 1", "\n  ForgedSched: 1", "\n  ForgedCronVol: 1",
-				"\n  ForgedFrom: 1", "\n  ForgedCronBuild: 1", "\n  ForgedSecret: 1",
+				"\n  ForgedFrom: 1", "\n  ForgedCronBuild: 1", "\n  ForgedSecret: 1", "\n  Injected: yes",
 			} {
 				if strings.Contains(p, forged) {
 					t.Errorf("%s plan allowed newline injection %q:\n%s", label, forged, p)
@@ -1263,7 +1273,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
 		}
 		noVols := &deployfile.File{Ref: noVolsApp.Ref()}
-		if got := formatDeployPlan("prod", noVols, noVolsApp, false); strings.Contains(got, "Volumes:") {
+		if got := formatDeployPlan("prod", noVols, noVolsApp, false, ""); strings.Contains(got, "Volumes:") {
 			t.Errorf("plan with no volumes unexpectedly included Volumes section:\n%s", got)
 		}
 
@@ -1281,7 +1291,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"},
 			},
 		}
-		got := formatDeployPlan("prod", shared, sharedApp, true)
+		got := formatDeployPlan("prod", shared, sharedApp, true, "secrets.main.enc.yaml")
 		want := "Plan for cluster prod:\n" +
 			"  Action: update app acme/main/shop\n" +
 			"  Containers:\n" +
@@ -1290,6 +1300,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			"  Volumes:\n" +
 			"    - assets: api-worker:/assets\n" +
 			"    - uploads: api:/srv/uploads, api-worker:/work/uploads\n" +
+			"  Secret store: secrets.main.enc.yaml\n" +
 			"  Secrets: DB_PASSWORD, STRIPE_KEY -> SHOP_PROD_STRIPE_KEY\n"
 		if got != want {
 			t.Errorf("formatDeployPlan:\n got:\n%s\nwant:\n%s", got, want)
@@ -1672,7 +1683,7 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 		},
 	}
 	spec := &deployfile.File{Ref: app.Ref()}
-	withDomain := formatDeployPlan("prod", spec, app, false)
+	withDomain := formatDeployPlan("prod", spec, app, false, "")
 	wantWithDomain := "Plan for cluster prod:\n" +
 		"  Action: create app acme/main/shop\n" +
 		"  Containers:\n" +
@@ -1689,7 +1700,7 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 	}
 
 	app.Domain = ""
-	withoutDomain := formatDeployPlan("prod", spec, app, true)
+	withoutDomain := formatDeployPlan("prod", spec, app, true, "")
 	wantWithoutDomain := "Plan for cluster prod:\n" +
 		"  Action: update app acme/main/shop\n" +
 		"  Containers:\n" +
@@ -1710,7 +1721,7 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 		Containers: []model.Container{{Name: "worker", Image: "alpine", Replicas: 1}},
 	}
 	noRoutes := &deployfile.File{Ref: noRoutesApp.Ref()}
-	if got := formatDeployPlan("prod", noRoutes, noRoutesApp, false); strings.Contains(got, "Routes:") {
+	if got := formatDeployPlan("prod", noRoutes, noRoutesApp, false, ""); strings.Contains(got, "Routes:") {
 		t.Errorf("formatDeployPlan without routes unexpectedly printed Routes:\n%s", got)
 	}
 }
@@ -1738,7 +1749,7 @@ func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
 			"sync":   {Railpack: "/work/sync"},
 		},
 	}
-	got := formatDeployPlan("prod", spec, app, false)
+	got := formatDeployPlan("prod", spec, app, false, "")
 	golden(t, "deploy-cron-plan.golden", got)
 
 	rmPlan := formatRemoveAppPlan("prod", model.AppState{
@@ -1757,7 +1768,7 @@ func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
 		Cron: []model.Cron{{Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *"}},
 	}
 	cronOnly := &deployfile.File{Ref: cronOnlyApp.Ref()}
-	gotCronOnly := formatDeployPlan("prod", cronOnly, cronOnlyApp, false)
+	gotCronOnly := formatDeployPlan("prod", cronOnly, cronOnlyApp, false, "")
 	if strings.Contains(gotCronOnly, "Containers:") || !strings.Contains(gotCronOnly, "  Cron:\n    - backup: image alpine:3, schedule \"0 2 * * *\"\n") {
 		t.Errorf("cronOnly plan =\n%s", gotCronOnly)
 	}
@@ -1781,7 +1792,7 @@ func TestFormatDeployPlanRemappedSecretsGolden(t *testing.T) {
 			{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"},
 		},
 	}
-	golden(t, "deploy-remapped-secrets-plan.golden", formatDeployPlan("prod", spec, app, true))
+	golden(t, "deploy-remapped-secrets-plan.golden", formatDeployPlan("prod", spec, app, true, "cluster prod (secrets/acme/main/shop.enc.yaml)"))
 }
 
 func TestRemoveRefusesWhenCronJobsChangeBetweenConfirmAndLock(t *testing.T) {

@@ -197,7 +197,7 @@ func replaceDataKey(t *testing.T, path string, owner, leaving operator) (old sto
 	save(t, s)
 	old = readStoreFile(t, path)
 	s = open(t, path, owner)
-	if _, err := s.RemoveRecipient(leaving.recipient.Key); err != nil {
+	if _, err := s.RemoveRecipient(leaving.recipient); err != nil {
 		t.Fatal(err)
 	}
 	save(t, s)
@@ -312,8 +312,8 @@ func TestSaveLeavesNoTempFiles(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if !slices.Equal(names, []string{secretstore.LockFileName, filepath.Base(path)}) {
-		t.Errorf("directory holds %v, want only the store and its lock", names)
+	if !slices.Equal(names, []string{filepath.Base(path)}) {
+		t.Errorf("directory holds %v, want only the store", names)
 	}
 }
 
@@ -512,9 +512,9 @@ func TestOnlyEd25519AndRSAKeysCanBeRecipients(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantErr(t, s.AddRecipient(secretstore.Recipient{Key: ecdsaPub}), "only ed25519 and RSA")
+	wantErr(t, s.AddRecipient(secretstore.Recipient{Key: ecdsaPub}), "only ed25519, RSA, and age")
 	_, err = secretstore.Init(storePath(t), secretstore.Recipient{Key: ecdsaPub})
-	wantErr(t, err, "only ed25519 and RSA")
+	wantErr(t, err, "only ed25519, RSA, and age")
 
 	if err := s.AddRecipient(newKeyOperator(t, newRSA(t), "carol").recipient); err != nil {
 		t.Errorf("adding an RSA key: %v", err)
@@ -570,7 +570,7 @@ func TestRemovingRecipientMarksGeneratedSecretsForRotation(t *testing.T) {
 	before := readStoreFile(t, path)
 
 	s = open(t, path, bob)
-	if _, err := s.RemoveRecipient(alice.recipient.Key); err != nil {
+	if _, err := s.RemoveRecipient(alice.recipient); err != nil {
 		t.Fatal(err)
 	}
 	save(t, s)
@@ -604,14 +604,14 @@ func TestRemovingRecipientMarksGeneratedSecretsForRotation(t *testing.T) {
 func TestRemovingLastRecipientIsRefused(t *testing.T) {
 	alice := newOperator(t, "alice")
 	s := open(t, initStore(t, alice, nil), alice)
-	_, err := s.RemoveRecipient(alice.recipient.Key)
+	_, err := s.RemoveRecipient(alice.recipient)
 	wantErr(t, err, "last recipient")
 }
 
 func TestRemovingUnknownRecipientFails(t *testing.T) {
 	alice, bob := newOperator(t, "alice"), newOperator(t, "bob")
 	s := open(t, initStore(t, alice, nil), alice)
-	_, err := s.RemoveRecipient(bob.recipient.Key)
+	_, err := s.RemoveRecipient(bob.recipient)
 	wantErr(t, err, "not a recipient")
 }
 
@@ -669,7 +669,7 @@ func TestRemovingRecipientFailsOnValueFromOldDataKey(t *testing.T) {
 	f.Secrets = append(f.Secrets, stale)
 	writeStoreFile(t, path, f)
 
-	_, err := open(t, path, alice).RemoveRecipient(carol.recipient.Key)
+	_, err := open(t, path, alice).RemoveRecipient(carol.recipient)
 	wantErr(t, err, `"merged"`, "remove it and set it again")
 }
 
@@ -999,7 +999,7 @@ func FuzzOpen(f *testing.F) {
 	}
 	alice := newOperator(&testing.T{}, "alice")
 	f.Fuzz(func(t *testing.T, data []byte) {
-		path := filepath.Join(t.TempDir(), secretstore.FileName)
+		path := filepath.Join(t.TempDir(), "secrets.enc.yaml")
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1081,7 +1081,7 @@ func FuzzSecretRoundTrip(f *testing.F) {
 		if name == "" {
 			return
 		}
-		path := filepath.Join(t.TempDir(), secretstore.FileName)
+		path := filepath.Join(t.TempDir(), "secrets.enc.yaml")
 		s, err := secretstore.Init(path, alice.recipient)
 		if err != nil {
 			t.Fatal(err)

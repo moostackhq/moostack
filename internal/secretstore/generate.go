@@ -20,16 +20,13 @@ const defaultCharset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123
 
 // generator is a type of generated value.
 type generator struct {
-	name string
-	// length says whether the type takes a length, and charset whether
-	// it takes a charset.
+	name            string
 	length, charset bool
 	// generate generates a value of length n, the default if none is
 	// set, with the settings g.
 	generate func(n int, g Generate) (string, error)
 }
 
-// generators are the types of generated value.
 var generators = []generator{
 	{name: "password", length: true, charset: true, generate: func(n int, g Generate) (string, error) {
 		chars := charset(defaultCharset)
@@ -52,8 +49,8 @@ var generators = []generator{
 	}},
 }
 
-// GeneratorTypes are the types a value can be generated as, for a
-// message: "password, hex, base64 or uuid".
+// GeneratorTypes returns the generator type names formatted as
+// "password, hex, base64 or uuid".
 func GeneratorTypes() string {
 	var names []string
 	for _, g := range generators {
@@ -93,7 +90,6 @@ func (g Generate) generator() (generator, error) {
 	return gen, nil
 }
 
-// NewValue generates a value with the settings.
 func (g Generate) NewValue() (string, error) {
 	gen, err := g.generator()
 	if err != nil {
@@ -106,7 +102,28 @@ func (g Generate) NewValue() (string, error) {
 	return gen.generate(n, g)
 }
 
-// password is n characters chosen at random from chars.
+// Summary formats g as a compact display token such as "password(32)",
+// "hex(32)", "base64(32)", or "uuid".
+func (g Generate) Summary() string {
+	switch g.Type {
+	case "":
+		return "-"
+	case "uuid":
+		return "uuid"
+	case "password", "hex", "base64":
+		n := g.Length
+		if n <= 0 {
+			n = defaultLength
+		}
+		return fmt.Sprintf("%s(%d)", g.Type, n)
+	default:
+		if g.Length > 0 {
+			return fmt.Sprintf("%s(%d)", g.Type, g.Length)
+		}
+		return g.Type
+	}
+}
+
 func password(n int, chars []rune) (string, error) {
 	count := big.NewInt(int64(len(chars)))
 	p := make([]rune, n)
@@ -131,7 +148,6 @@ func charset(s string) []rune {
 	return chars
 }
 
-// randomBytes is n random bytes. crypto/rand.Read never fails.
 func randomBytes(n int) []byte {
 	b := make([]byte, n)
 	rand.Read(b)

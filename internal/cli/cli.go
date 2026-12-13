@@ -32,6 +32,8 @@ var commit string
 
 type Env struct {
 	Home             string
+	ConfigDir        string
+	CacheDir         string
 	Dir              string
 	LocalUser        string
 	Stdin            io.Reader
@@ -86,12 +88,11 @@ func New(env Env) *cli.Command {
 			&cli.StringFlag{
 				Name:    "dir",
 				Aliases: []string{"C"},
-				Usage:   "the cluster directory, instead of the one the cluster ref names",
-				Sources: cli.EnvVars("MOOCTL_DIR"),
+				Usage:   "the cluster directory, instead of the one the cluster ref names (env: MOOCTL_DIR)",
 			},
 			&cli.StringFlag{
-				Name:  "ssh-key",
-				Usage: "the private key file to read the secret store with, instead of finding one in ~/.ssh",
+				Name:  "key",
+				Usage: "the private key file to read the secret store with, instead of ~/.config/moostack/keys.txt and ~/.ssh (env: MOOCTL_KEY_FILE; inline key: MOOCTL_KEY)",
 			},
 		},
 		Commands: append([]*cli.Command{
@@ -155,15 +156,18 @@ func refDir(env Env, cmd *cli.Command, s string) (clusterdir.Ref, string, error)
 }
 
 func dirFlag(cmd *cli.Command) (string, error) {
-	d := cmd.String("dir")
-	if d != "" {
+	if cmd.IsSet("dir") {
+		d := cmd.String("dir")
+		if d == "" {
+			return "", errors.New("-C is empty; give a cluster directory")
+		}
 		return filepath.Clean(d), nil
 	}
-	if v, ok := os.LookupEnv("MOOCTL_DIR"); ok && v == "" {
-		return "", errors.New("MOOCTL_DIR is set to nothing; unset it, or give a cluster directory")
-	}
-	if cmd.IsSet("dir") {
-		return "", errors.New("-C is empty; give a cluster directory")
+	if v, ok := os.LookupEnv("MOOCTL_DIR"); ok {
+		if v == "" {
+			return "", errors.New("MOOCTL_DIR is set to nothing; unset it, or give a cluster directory")
+		}
+		return filepath.Clean(v), nil
 	}
 	return "", nil
 }
@@ -326,8 +330,33 @@ func openTerminal(env Env) (terminal.Terminal, func()) {
 	return t, func() { closer.Close() }
 }
 
-func keyOptions(env Env, cmd *cli.Command, t terminal.Terminal) secretstore.KeyOptions {
-	return secretstore.KeyOptions{Home: env.Home, SSHKey: cmd.String("ssh-key"), Terminal: t, Out: env.Stderr}
+func keyOptions(env Env, cmd *cli.Command, t terminal.Terminal, cache *secretstore.KeyCache) secretstore.KeyOptions {
+	opts := secretstore.KeyOptions{
+		Home:      env.Home,
+		ConfigDir: env.ConfigDir,
+		CacheDir:  env.CacheDir,
+		Terminal:  t,
+		Out:       env.Stderr,
+		Cache:     cache,
+	}
+	if cmd.IsSet("key") {
+		opts.KeyFile = cmd.String("key")
+		opts.KeyFileSet = true
+		return opts
+	}
+	keyFile, hasFile := os.LookupEnv("MOOCTL_KEY_FILE")
+	keyInline, hasInline := os.LookupEnv("MOOCTL_KEY")
+	switch {
+	case hasFile && hasInline:
+		opts.KeyConflict = true
+	case hasFile:
+		opts.KeyFile = keyFile
+		opts.KeyFileSet = true
+	case hasInline:
+		opts.KeyInline = keyInline
+		opts.KeyInlineSet = true
+	}
+	return opts
 }
 
 func newReport(env Env) *tui.Report {

@@ -43,7 +43,7 @@ func fakeProd(t testing.TB) (*fakeCluster, string) {
 	t.Helper()
 	home := newHome(t)
 	key := sshKey(t, home)
-	if out, err := mooctl(t, home, home, "--ssh-key", key, "cluster", "init", "prod"); err != nil {
+	if out, err := mooctl(t, home, home, "--key", key, "cluster", "init", "prod"); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	c := newFakeCluster(t)
