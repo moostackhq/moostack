@@ -52,15 +52,49 @@ spec:
 ---
 apiVersion: v1
 data:
-  container.db.MARIADB_PASSWORD: cA==
-  container.web.DB_PASSWORD: cA==
-  cron.drupal.DB_PASSWORD: cA==
-  cron.report.DB_PASSWORD: cA==
+  MARIADB_PASSWORD: cA==
+immutable: true
 kind: Secret
 metadata:
   labels:
     moostack.dev/app: drupal
-  name: drupal.secrets
+  name: drupal.secrets.container.db-97ab86ccaca8
+  namespace: acme-prod-drupal
+type: Opaque
+---
+apiVersion: v1
+data:
+  DB_PASSWORD: cA==
+immutable: true
+kind: Secret
+metadata:
+  labels:
+    moostack.dev/app: drupal
+  name: drupal.secrets.container.web-cbfd56b4ab56
+  namespace: acme-prod-drupal
+type: Opaque
+---
+apiVersion: v1
+data:
+  DB_PASSWORD: cA==
+immutable: true
+kind: Secret
+metadata:
+  labels:
+    moostack.dev/app: drupal
+  name: drupal.secrets.cron.drupal-cbfd56b4ab56
+  namespace: acme-prod-drupal
+type: Opaque
+---
+apiVersion: v1
+data:
+  DB_PASSWORD: cA==
+immutable: true
+kind: Secret
+metadata:
+  labels:
+    moostack.dev/app: drupal
+  name: drupal.secrets.cron.report-cbfd56b4ab56
   namespace: acme-prod-drupal
 type: Opaque
 ---
@@ -124,8 +158,6 @@ spec:
     type: Recreate
   template:
     metadata:
-      annotations:
-        moostack.dev/secrets: 97ab86ccaca8262c556a5ae13bd5ee752db7bbc6f401fdfc5f421d8d8b2db47e
       labels:
         moostack.dev/app: drupal
         moostack.dev/container: db
@@ -136,12 +168,13 @@ spec:
             - name: MARIADB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  key: container.db.MARIADB_PASSWORD
-                  name: drupal.secrets
+                  key: MARIADB_PASSWORD
+                  name: drupal.secrets.container.db-97ab86ccaca8
           image: mariadb:11.4
           name: db
           ports:
             - containerPort: 3306
+              name: app
           readinessProbe:
             exec:
               command:
@@ -167,8 +200,9 @@ metadata:
   namespace: acme-prod-drupal
 spec:
   ports:
-    - port: 3306
-      targetPort: 3306
+    - name: p3306
+      port: 3306
+      targetPort: app
   selector:
     moostack.dev/app: drupal
     moostack.dev/container: db
@@ -194,8 +228,6 @@ spec:
     type: RollingUpdate
   template:
     metadata:
-      annotations:
-        moostack.dev/secrets: cbfd56b4ab560dd3aad2d2a254a9c70cafc4c662a44e4e5a18d39891d6393df7
       labels:
         moostack.dev/app: drupal
         moostack.dev/container: web
@@ -206,8 +238,8 @@ spec:
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  key: container.web.DB_PASSWORD
-                  name: drupal.secrets
+                  key: DB_PASSWORD
+                  name: drupal.secrets.container.web-cbfd56b4ab56
             - name: DRUPAL_HOST
               value: drupal.example.com
           image: moostack.local/drupal/web@sha256:5555
@@ -218,6 +250,7 @@ spec:
           name: web
           ports:
             - containerPort: 80
+              name: app
           readinessProbe:
             httpGet:
               httpHeaders:
@@ -239,8 +272,8 @@ spec:
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  key: container.web.DB_PASSWORD
-                  name: drupal.secrets
+                  key: DB_PASSWORD
+                  name: drupal.secrets.container.web-cbfd56b4ab56
             - name: DRUPAL_HOST
               value: drupal.example.com
           image: moostack.local/drupal/web@sha256:5555
@@ -272,8 +305,9 @@ metadata:
   namespace: acme-prod-drupal
 spec:
   ports:
-    - port: 80
-      targetPort: 80
+    - name: p80
+      port: 80
+      targetPort: app
   selector:
     moostack.dev/app: drupal
     moostack.dev/container: web
@@ -309,6 +343,7 @@ spec:
           name: probe
           ports:
             - containerPort: 8080
+              name: app
           readinessProbe:
             httpGet:
               path: /up
@@ -331,8 +366,9 @@ metadata:
   namespace: acme-prod-drupal
 spec:
   ports:
-    - port: 8080
-      targetPort: 8080
+    - name: p8080
+      port: 8080
+      targetPort: app
   selector:
     moostack.dev/app: drupal
     moostack.dev/container: probe
@@ -368,8 +404,8 @@ spec:
                 - name: DB_PASSWORD
                   valueFrom:
                     secretKeyRef:
-                      key: cron.drupal.DB_PASSWORD
-                      name: drupal.secrets
+                      key: DB_PASSWORD
+                      name: drupal.secrets.cron.drupal-cbfd56b4ab56
                 - name: DRUPAL_HOST
                   value: drupal.example.com
               image: moostack.local/drupal/web@sha256:5555
@@ -423,8 +459,8 @@ spec:
                 - name: DB_PASSWORD
                   valueFrom:
                     secretKeyRef:
-                      key: cron.report.DB_PASSWORD
-                      name: drupal.secrets
+                      key: DB_PASSWORD
+                      name: drupal.secrets.cron.report-cbfd56b4ab56
                 - name: DRUPAL_HOST
                   value: drupal.example.com
               image: moostack.local/drupal/web@sha256:5555

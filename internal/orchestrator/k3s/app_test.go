@@ -437,11 +437,11 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		},
 		"nothing to run": {model.App{Project: "acme", Environment: "main", Name: "shop"}, "give at least one container or cron job"},
 		"an environment variable with an equals sign":        {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"A=B": {Value: "1"}}}}}, `container web: env: "A=B" isn't a name an environment variable can have`},
-		"container secret key of 253 characters":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{strings.Repeat("A", 239): {Value: "1", Secret: true}}}}}, ""},
-		"container secret key of 254 characters":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{strings.Repeat("A", 240): {Value: "1", Secret: true}}}}}, "container web: env: " + strings.Repeat("A", 240) + ": secret key container.web." + strings.Repeat("A", 240) + " is longer than 253 characters; shorten the container's name or the variable's"},
+		"container secret key of 253 characters":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{strings.Repeat("A", 253): {Value: "1", Secret: true}}}}}, ""},
+		"container secret key of 254 characters":             {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{strings.Repeat("A", 254): {Value: "1", Secret: true}}}}}, "container web: env: " + strings.Repeat("A", 254) + ": secret key " + strings.Repeat("A", 254) + " is longer than 253 characters; shorten the variable's name"},
 		"container non-secret env var of 254 characters":     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{strings.Repeat("A", 254): {Value: "1"}}}}}, ""},
-		"cron secret key of 253 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Cron: []model.Cron{{Name: "job", Image: "i", Schedule: "0 3 * * *", Env: map[string]model.Value{strings.Repeat("A", 244): {Value: "1", Secret: true}}}}}, ""},
-		"cron secret key of 254 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Cron: []model.Cron{{Name: "job", Image: "i", Schedule: "0 3 * * *", Env: map[string]model.Value{strings.Repeat("A", 245): {Value: "1", Secret: true}}}}}, "cron job: env: " + strings.Repeat("A", 245) + ": secret key cron.job." + strings.Repeat("A", 245) + " is longer than 253 characters; shorten the cron job's name or the variable's"},
+		"cron secret key of 253 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Cron: []model.Cron{{Name: "job", Image: "i", Schedule: "0 3 * * *", Env: map[string]model.Value{strings.Repeat("A", 253): {Value: "1", Secret: true}}}}}, ""},
+		"cron secret key of 254 characters":                  {model.App{Project: "acme", Environment: "main", Name: "shop", Cron: []model.Cron{{Name: "job", Image: "i", Schedule: "0 3 * * *", Env: map[string]model.Value{strings.Repeat("A", 254): {Value: "1", Secret: true}}}}}, "cron job: env: " + strings.Repeat("A", 254) + ": secret key " + strings.Repeat("A", 254) + " is longer than 253 characters; shorten the variable's name"},
 		"a volume's name with a capital":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}}}, `container web: volumes: "Data" may hold only lowercase letters, digits and hyphens`},
 		"a volume's name of 63 characters":                   {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: long, Path: "/d"}}}}}, ""},
 		"a volume's name of 64 characters":                   {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: long + "a", Path: "/d"}}}}}, `container web: volumes: "` + long + `a" must be 1 to 63 characters`},
@@ -658,7 +658,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 			if withSecret {
 				varName := "A"
 				if rng.IntN(2) == 0 {
-					varName = strings.Repeat("V", max(1, 253-len("container."+c.Name+".")))
+					varName = strings.Repeat("V", 253)
 				}
 				c.Env = map[string]model.Value{varName: {Value: "1", Secret: true}}
 			}
@@ -676,7 +676,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 				if !slices.ContainsFunc(app.Cron, func(j model.Cron) bool { return j.Name == cronName }) {
 					cron := model.Cron{Name: cronName, Image: "example.test/i:1", Schedule: "0 3 * * *", Command: []string{"a"}}
 					if withSecret {
-						cronVar := strings.Repeat("C", max(1, 253-len("cron."+cronName+".")))
+						cronVar := strings.Repeat("C", 253)
 						cron.Env = map[string]model.Value{cronVar: {Value: "1", Secret: true}}
 					}
 					app.Cron = append(app.Cron, cron)
@@ -798,8 +798,8 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 	f.Add("acme", "main", long[:20], "\x1b[31m"+long[:26], "", "", "a.example.com", "", "", "A")
 	f.Add("acme", "main", "shop", "web", "", "\x1b[31m"+long, "a.example.com", "", "", "A")
 	f.Add("acme", "main", "shop", "web", "data", "nightly", "a.example.com", "", "", "A")
-	f.Add("acme", "main", "shop", "web", "data", "nightly", "a.example.com", "", "", strings.Repeat("V", 239))
-	f.Add("acme", "main", "shop", "web", "data", "nightly", "a.example.com", "", "", strings.Repeat("V", 250))
+	f.Add("acme", "main", "shop", "web", "data", "nightly", "a.example.com", "", "", strings.Repeat("V", 253))
+	f.Add("acme", "main", "shop", "web", "data", "nightly", "a.example.com", "", "", strings.Repeat("V", 254))
 	f.Add("acme", "main", "shop", "\x1b[31m", "data", "nightly", "a.example.com", "", "", "A")
 	f.Add("a\n", "\xff", "", "-", ".", "..", "", "", "", "A")
 	f.Add("cert", "manager", "shop", "web", "", "", "a.example.com", "", "", "A")
@@ -887,7 +887,11 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 			if kind == "Deployment" {
 				containers, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "containers")
 				if len(containers) > 0 {
-					headers, _, _ := unstructured.NestedSlice(containers[0].(map[string]any), "readinessProbe", "httpGet", "httpHeaders")
+					c0 := containers[0].(map[string]any)
+					if ports, _, _ := unstructured.NestedSlice(c0, "ports"); len(ports) != 1 || ports[0].(map[string]any)["name"] != "app" {
+						problems = append(problems, fmt.Sprintf("container ports = %v, want single port named app", ports))
+					}
+					headers, _, _ := unstructured.NestedSlice(c0, "readinessProbe", "httpGet", "httpHeaders")
 					wantHost := hcHost
 					if wantHost == "" {
 						wantHost = app.DefaultHealthcheckHost(container)
@@ -901,7 +905,28 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 					}
 				}
 			}
+			if kind == "Service" {
+				ports, _, _ := unstructured.NestedSlice(o.Object, "spec", "ports")
+				if len(ports) != 1 {
+					problems = append(problems, fmt.Sprintf("service ports = %v, want 1", ports))
+				} else {
+					p0 := ports[0].(map[string]any)
+					portName, _ := p0["name"].(string)
+					if p := validation.IsValidPortName(portName); len(p) > 0 {
+						problems = append(problems, "service port name "+portName+": "+strings.Join(p, ", "))
+					}
+					if portName != "p80" || p0["targetPort"] != "app" {
+						problems = append(problems, fmt.Sprintf("service port = %v, want name=p80 targetPort=app", p0))
+					}
+				}
+			}
 			if kind == "Secret" {
+				if imm, ok, _ := unstructured.NestedBool(o.Object, "immutable"); !ok || !imm {
+					problems = append(problems, "secret is not immutable")
+				}
+				if len(object) > 137 {
+					problems = append(problems, fmt.Sprintf("secret name %s longer than 137 characters", object))
+				}
 				data, _, _ := unstructured.NestedStringMap(o.Object, "data")
 				for key := range data {
 					if p := validation.IsConfigMapKey(key); len(p) > 0 {
@@ -1004,7 +1029,7 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 	}{
 		"one that two read":  {"A", "b", "c", []string{"db", "web"}},
 		"one that one reads": {"a", "B", "c", []string{"web"}},
-		"cron only":          {"a", "b", "C", nil},
+		"cron only":          {"a", "b", "C", []string{"cron/nightly"}},
 	} {
 		var changed []string
 		for container, template := range templates(tc.db, tc.salt, tc.cron) {
@@ -1018,33 +1043,38 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 		}
 	}
 
+	emptyEnv := map[string]model.Value{"TOKEN": {Secret: true}}
+	wantEmptySec := k3s.ContainerSecretOf("shop", "web", emptyEnv)
 	_, ownEmpty, err := k3s.Objects(model.App{
 		Project: "acme", Environment: "main", Name: "shop",
-		Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: map[string]model.Value{"TOKEN": {Secret: true}}, PreStart: &model.Command{Command: []string{"init"}}}},
+		Containers: []model.Container{{Name: "web", Image: "i", Replicas: 1, Env: emptyEnv, PreStart: &model.Command{Command: []string{"init"}}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	hasSecret := false
 	for _, o := range decode(t, ownEmpty) {
-		if o.GetKind() == "Secret" && o.GetName() == "shop.secrets" {
+		if o.GetKind() == "Secret" && o.GetName() == wantEmptySec {
 			hasSecret = true
+			if imm, ok, _ := unstructured.NestedBool(o.Object, "immutable"); !ok || !imm {
+				t.Errorf("Secret/%s immutable = (%v, %t), want true", wantEmptySec, imm, ok)
+			}
 			data, _, _ := unstructured.NestedStringMap(o.Object, "data")
-			if _, ok := data["container.web.TOKEN"]; !ok {
-				t.Errorf("Secret data = %+v, want container.web.TOKEN", data)
+			if _, ok := data["TOKEN"]; !ok {
+				t.Errorf("Secret data = %+v, want TOKEN", data)
 			}
 		}
 		if o.GetKind() == "Deployment" {
 			inits, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "initContainers")
 			envList := inits[0].(map[string]any)["env"].([]any)
 			keyRef := envList[0].(map[string]any)["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
-			if keyRef["name"] != "shop.secrets" || keyRef["key"] != "container.web.TOKEN" {
-				t.Errorf("pre_start secretKeyRef = %+v, want shop.secrets/container.web.TOKEN", keyRef)
+			if keyRef["name"] != wantEmptySec || keyRef["key"] != "TOKEN" {
+				t.Errorf("pre_start secretKeyRef = %+v, want %s/TOKEN", keyRef, wantEmptySec)
 			}
 		}
 	}
 	if !hasSecret {
-		t.Errorf("Secret/shop.secrets not emitted when Secret=true env has empty Value")
+		t.Errorf("Secret/%s not emitted when Secret=true env has empty Value", wantEmptySec)
 	}
 }
 
@@ -1074,7 +1104,7 @@ func TestAnAcceptedAppsObjectsHaveDistinctNamesAndDistinctAppsHaveDistinctNamesp
 			if rng.IntN(2) == 0 {
 				cronName := name()
 				if !slices.ContainsFunc(app.Cron, func(j model.Cron) bool { return j.Name == cronName }) {
-					app.Cron = append(app.Cron, model.Cron{Name: cronName, Image: "example.test/i:1", Schedule: "0 3 * * *", Command: []string{"a"}})
+					app.Cron = append(app.Cron, model.Cron{Name: cronName, Image: "example.test/i:1", Schedule: "0 3 * * *", Command: []string{"a"}, Env: map[string]model.Value{"A": {Value: "1", Secret: true}}})
 				}
 			}
 			if !containsName(app.Containers, c.Name) {

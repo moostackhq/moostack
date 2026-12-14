@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -314,14 +315,6 @@ func within(t *testing.T, d time.Duration) context.Context {
 	return ctx
 }
 
-func relative(app, entry string) string {
-	kind, name, _ := strings.Cut(entry, "/")
-	if name == app+".secrets" {
-		return kind + "/" + app
-	}
-	return entry
-}
-
 func cleared(t *testing.T, namespace string) {
 	t.Cleanup(func() {
 		ctx := context.Background()
@@ -396,7 +389,7 @@ func applied(t *testing.T, app string) []string {
 			if kind == "ConfigMap" && o.GetName() == k3s.RecordOf(app) || o.GetDeletionTimestamp() != nil {
 				continue
 			}
-			names = append(names, relative(app, entry+"/"+o.GetName()))
+			names = append(names, entry+"/"+o.GetName())
 		}
 	}
 	slices.Sort(names)
@@ -416,9 +409,6 @@ func record(t *testing.T, app string) []string {
 		t.Errorf("the record of %s carries the labels %v, want the app's", app, m.Labels)
 	}
 	names := strings.Fields(m.Data["objects"])
-	for i, entry := range names {
-		names[i] = relative(app, entry)
-	}
 	slices.Sort(names)
 	return names
 }
@@ -427,11 +417,13 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 	t.Parallel()
 	name := unique("applied")
 	ns := nsFor(name)
-	steps := deploy(t, deployer(t), shop(name))
+	app := shop(name)
+	steps := deploy(t, deployer(t), app)
 	if !slices.Equal(steps, []orchestrator.Step{orchestrator.Applying, orchestrator.WaitingForReady}) {
 		t.Errorf("the steps told were %v, want Applying, then WaitingForReady", steps)
 	}
-	want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + name, "Service/web"}
+	webSec := k3s.ContainerSecretOf(name, "web", app.Containers[0].Env)
+	want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + webSec, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, want) {
 		t.Errorf("the cluster has %q, want %q", got, want)
 	}
@@ -447,8 +439,11 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := web.Spec.Template.Spec.Containers[0]; *web.Spec.Replicas != 2 || c.Image != "example.test/web:1" || c.Ports[0].ContainerPort != 8080 ||
-		len(c.Env) != 2 || c.Env[0].Name != "HELLO" || c.Env[0].ValueFrom.SecretKeyRef.Name != k3s.SecretOf(name) || c.Env[0].ValueFrom.SecretKeyRef.Key != "container.web.HELLO" || c.Env[1] != (corev1.EnvVar{Name: "LEVEL", Value: "info"}) {
+	if len(web.Spec.Template.Annotations) != 0 {
+		t.Errorf("web's Deployment pod template carries annotations %v, want none", web.Spec.Template.Annotations)
+	}
+	if c := web.Spec.Template.Spec.Containers[0]; *web.Spec.Replicas != 2 || c.Image != "example.test/web:1" || c.Ports[0].Name != "app" || c.Ports[0].ContainerPort != 8080 ||
+		len(c.Env) != 2 || c.Env[0].Name != "HELLO" || c.Env[0].ValueFrom.SecretKeyRef.Name != webSec || c.Env[0].ValueFrom.SecretKeyRef.Key != "HELLO" || c.Env[1] != (corev1.EnvVar{Name: "LEVEL", Value: "info"}) {
 		t.Errorf("web's Deployment has %d replicas of %+v", *web.Spec.Replicas, c)
 	}
 	if links := web.Spec.Template.Spec.EnableServiceLinks; links == nil || *links {
@@ -459,9 +454,21 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 	}) {
 		t.Errorf("web's Deployment wasn't applied server side as mooctl: %+v", web.ManagedFields)
 	}
-	secret, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
-	if err != nil || string(secret.Data["container.web.HELLO"]) != "hi" {
-		t.Errorf("the Secret: %v, %q", err, secret.Data)
+	svc, err := admin.CoreV1().Services(ns).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(svc.Spec.Ports) != 1 || svc.Spec.Ports[0].Name != "p8080" || svc.Spec.Ports[0].Port != 8080 || svc.Spec.Ports[0].TargetPort != intstr.FromString("app") {
+		t.Errorf("web's Service ports = %+v, want [{Name:p8080 Port:8080 TargetPort:app}]", svc.Spec.Ports)
+	}
+	secret, err := admin.CoreV1().Secrets(ns).Get(ctx, webSec, metav1.GetOptions{})
+	if err != nil || secret.Immutable == nil || !*secret.Immutable || string(secret.Data["HELLO"]) != "hi" || len(secret.Data) != 1 {
+		t.Errorf("the Secret: %v, immutable=%v, data=%q", err, secret.Immutable, secret.Data)
+	}
+	if !slices.ContainsFunc(secret.ManagedFields, func(f metav1.ManagedFieldsEntry) bool {
+		return f.Manager == "mooctl"
+	}) {
+		t.Errorf("web's Secret wasn't created as mooctl: %+v", secret.ManagedFields)
 	}
 	ingress, err := admin.NetworkingV1().Ingresses(ns).Get(ctx, "web", metav1.GetOptions{})
 	if err != nil {
@@ -736,15 +743,15 @@ func TestADeployTakesOverWhatAnotherManagerSet(t *testing.T) {
 	}
 }
 
-func withSecret(name string) model.App {
+func withPort(name string) model.App {
 	app := web(name, 1)
-	app.Containers[0].Env = map[string]model.Value{"A": {Value: "b", Secret: true}}
+	app.Containers[0].Port = 8080
 	return app
 }
 
-func changedSecret(name string) model.App {
-	app := withSecret(name)
-	app.Containers[0].Env = map[string]model.Value{"A": {Value: "c", Secret: true}}
+func changedPort(name string) model.App {
+	app := withPort(name)
+	app.Containers[0].Port = 9090
 	return app
 }
 
@@ -843,13 +850,14 @@ func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDele
 	if err != nil {
 		t.Fatal(err)
 	}
-	asKubectl := "secret/" + k3s.SecretOf(name) + "\nservice/web\ningress.networking.k8s.io/web\ndeployment.apps/web\ndeployment.apps/worker"
+	webSec := k3s.ContainerSecretOf(name, "web", app.Containers[0].Env)
+	asKubectl := "secret/" + webSec + "\nservice/web\ningress.networking.k8s.io/web\ndeployment.apps/web\ndeployment.apps/worker"
 	m.Data["objects"] = asKubectl + "\nWidget.example.test/gone\nDeployment.apps/\nNamespace/" + ns
 	if _, err := records.Update(ctx, m, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	deploy(t, b, app)
-	all := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + name, "Service/web"}
+	all := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + webSec, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, all) {
 		t.Errorf("the cluster has %q after a deploy over a record that names the app's objects as kubectl does, want %q", got, all)
 	}
@@ -866,7 +874,7 @@ func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDele
 	}
 	app.Containers = app.Containers[:1]
 	deploy(t, b, app)
-	want := []string{"Deployment.apps/web", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + name, "Service/web"}
+	want := []string{"Deployment.apps/web", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + webSec, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, want) {
 		t.Errorf("the cluster has %q, want %q", got, want)
 	}
@@ -1598,34 +1606,22 @@ func recordHasWhatIsApplied(t *testing.T, app, when string) {
 	}
 }
 
-func hasSecretEnv(app model.App) bool {
-	for _, c := range app.Containers {
-		for _, v := range c.Env {
-			if v.Secret {
-				return true
-			}
-		}
-	}
-	for _, cr := range app.Cron {
-		for _, v := range cr.Env {
-			if v.Secret {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func objectsOf(app model.App) []string {
 	names := []string{"NetworkPolicy.networking.k8s.io/" + app.Name + ".default"}
-	if hasSecretEnv(app) {
-		names = append(names, "Secret/"+app.Name)
-	}
 	for _, c := range app.Containers {
+		if sec := k3s.ContainerSecretOf(app.Name, c.Name, c.Env); sec != "" {
+			names = append(names, "Secret/"+sec)
+		}
 		names = append(names, "Deployment.apps/"+c.Name)
 		if c.Port != 0 {
 			names = append(names, "Service/"+c.Name)
 		}
+	}
+	for _, cron := range app.Cron {
+		if sec := k3s.CronSecretOf(app.Name, cron.Name, cron.Env); sec != "" {
+			names = append(names, "Secret/"+sec)
+		}
+		names = append(names, "CronJob.batch/"+cron.Name)
 	}
 	for _, r := range app.Routes {
 		if r.DefaultHost {
@@ -4003,8 +3999,8 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 		}
 	}
 	ctx := context.Background()
-	own := func(name string) []string {
-		return []string{"ConfigMap/" + name + ".objects", "Deployment/web", "Deployment/worker", "Ingress/web", "NetworkPolicy/" + name + ".default", "Secret/" + name + ".secrets", "Service/web"}
+	own := func(app model.App) []string {
+		return []string{"ConfigMap/" + app.Name + ".objects", "Deployment/web", "Deployment/worker", "Ingress/web", "NetworkPolicy/" + app.Name + ".default", "Secret/" + k3s.ContainerSecretOf(app.Name, "web", app.Containers[0].Env), "Service/web"}
 	}
 	for _, app := range []model.App{one, two} {
 		ns := nsOf(app.Ref())
@@ -4012,11 +4008,11 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 		if want := map[string]string{"moostack.dev/project": app.Project, "moostack.dev/environment": app.Environment, appLabel: app.Name, "kubernetes.io/metadata.name": ns}; err != nil || !maps.Equal(namespace.Labels, want) {
 			t.Fatalf("the namespace %s: %v, labels %v, want %v", ns, err, namespace.Labels, want)
 		}
-		if got := slices.Sorted(maps.Keys(versions(t, ns, app.Name))); !slices.Equal(got, own(app.Name)) {
-			t.Errorf("of %s the namespace has %q, want %q", app.Name, got, own(app.Name))
+		if got := slices.Sorted(maps.Keys(versions(t, ns, app.Name))); !slices.Equal(got, own(app)) {
+			t.Errorf("of %s the namespace has %q, want %q", app.Name, got, own(app))
 		}
 		m, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf(app.Name), metav1.GetOptions{})
-		want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + app.Name + ".default", "Secret/" + app.Name + ".secrets", "Service/web"}
+		want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + app.Name + ".default", "Secret/" + k3s.ContainerSecretOf(app.Name, "web", app.Containers[0].Env), "Service/web"}
 		if got := slices.Sorted(slices.Values(strings.Fields(m.Data["objects"]))); err != nil || !slices.Equal(got, want) {
 			t.Errorf("the record of %s lists %q, %v, want its own objects alone, %q", app.Name, got, err, want)
 		}
@@ -4047,7 +4043,7 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 	if err := b.Deploy(within(t, time.Minute), one, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy of one without its worker: %v", err)
 	}
-	if got, want := slices.Sorted(maps.Keys(versions(t, nsOne, "one"))), slices.DeleteFunc(own("one"), func(o string) bool { return o == "Deployment/worker" }); !slices.Equal(got, want) {
+	if got, want := slices.Sorted(maps.Keys(versions(t, nsOne, "one"))), slices.DeleteFunc(own(one), func(o string) bool { return o == "Deployment/worker" }); !slices.Equal(got, want) {
 		t.Errorf("after a deploy without the worker the namespace has %q of one, want %q", got, want)
 	}
 	if after := versions(t, nsTwo, "two"); !maps.Equal(after, before) {
@@ -5220,7 +5216,8 @@ func TestAnAppIsRefusedForAnObjectOfItsOwnThatIsBeingDeletedAndNotOfItsRecord(t 
 	createAppNamespace(t, app.Ref())
 	cleared(t, ns)
 	secrets := admin.CoreV1().Secrets(ns)
-	held := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf("one"), Finalizers: []string{"example.test/held"}}}
+	wantSec := k3s.ContainerSecretOf("one", "web", app.Containers[0].Env)
+	held := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: wantSec, Finalizers: []string{"example.test/held"}}}
 	if _, err := secrets.Create(ctx, held, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -5230,7 +5227,7 @@ func TestAnAppIsRefusedForAnObjectOfItsOwnThatIsBeingDeletedAndNotOfItsRecord(t 
 	if err := secrets.Delete(ctx, held.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	want := "secret/one.secrets is being deleted; deploy one once it is gone"
+	want := "secret/" + wantSec + " is being deleted; deploy one once it is gone"
 	b := deployer(t)
 	if err := b.CheckOnCluster(within(t, time.Minute), app); err == nil || err.Error() != want {
 		t.Errorf("CheckOnCluster: %v, want %q", err, want)
@@ -5404,12 +5401,12 @@ func recordText(t *testing.T, ns, app string) string {
 }
 
 func TestADeployInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *testing.T) {
-	name := unique("p7dep")
+	name := unique("kindsdep")
 	ns := nsFor(name)
 	app := web(name, 1)
 	deploy(t, deployer(t), app)
 	for nth := 1; nth <= 8; nth++ {
-		addToRecord(t, ns, name, "Widget.p7dep.example.test/w")
+		addToRecord(t, ns, name, "Widget.kindsdep.example.test/w")
 		b, ctx, reached := cutAtKinds(t, nth)
 		start := time.Now()
 		err := b.Deploy(ctx, app, func(orchestrator.Progress) {})
@@ -5434,19 +5431,19 @@ func TestADeployInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *
 }
 
 func TestADomainInterruptedAtEachReadOfTheKindsEndsAtOnceAndGivenAgainServes(t *testing.T) {
-	name := unique("p7dom")
+	name := unique("kindsdom")
 	ns := nsFor(name)
 	plain := deployer(t)
 	deploy(t, plain, asking(name, ""))
 	underNoDomain(t, plain)
 	for nth := 1; nth <= 6; nth++ {
-		addToRecord(t, ns, name, "Widget.p7dom.example.test/w")
+		addToRecord(t, ns, name, "Widget.kindsdom.example.test/w")
 		if err := plain.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {
 			t.Fatal(err)
 		}
 		b, ctx, reached := cutAtKinds(t, nth)
 		start := time.Now()
-		err := b.ServeDefaultHostsUnder(ctx, "p7.example.test")
+		err := b.ServeDefaultHostsUnder(ctx, "kinds.example.test")
 		took := time.Since(start)
 		t.Logf("read %d: reached %t, err %v, took %s, record %q", nth, *reached, err, took.Round(100*time.Millisecond), recordText(t, ns, name))
 		if !*reached {
@@ -5458,7 +5455,7 @@ func TestADomainInterruptedAtEachReadOfTheKindsEndsAtOnceAndGivenAgainServes(t *
 		if err == nil || err.Error() != "interrupted" || took > 2*time.Second {
 			t.Errorf("ServeDefaultHostsUnder interrupted at its read %d of the cluster's kinds: %v after %s, want the cause at once", nth, err, took.Round(100*time.Millisecond))
 		}
-		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "p7.example.test"); err != nil {
+		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), "kinds.example.test"); err != nil {
 			t.Errorf("read %d: ServeDefaultHostsUnder again on the same backend: %v", nth, err)
 		}
 		list, err := admin.NetworkingV1().Ingresses(ns).List(context.Background(), metav1.ListOptions{})
@@ -5511,28 +5508,28 @@ func TestADeployWhoseObjectStartsToBeDeletedAsItWritesItIsRefused(t *testing.T) 
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("objectlate")
-	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(nsFor(name))
+	deploy(t, deployer(t), withPort(name))
+	services := admin.CoreV1().Services(nsFor(name))
 	patch := func(finalizers string) {
 		body := `{"metadata":{"finalizers":` + finalizers + `}}`
-		if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			t.Error(err)
 		}
 	}
 	patch(`["example.test/held"]`)
 	t.Cleanup(func() { patch("null") })
-	b := replacingAt(t, http.MethodPatch, "/secrets/"+k3s.SecretOf(name), func() {
-		if err := secrets.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil {
+	b := replacingAt(t, http.MethodPatch, "/services/web", func() {
+		if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil {
 			t.Error(err)
 		}
 	})
-	changed := changedSecret(name)
+	changed := changedPort(name)
 	err := b.Deploy(within(t, time.Minute), changed, func(orchestrator.Progress) {})
-	if want := "applying " + name + "'s objects: secret/" + k3s.SecretOf(name) + " is being deleted; deploy " + name + " once it is gone"; err == nil || err.Error() != want {
+	if want := "applying " + name + "'s objects: service/web is being deleted; deploy " + name + " once it is gone"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
-	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != "b" {
-		t.Errorf("the object being deleted after the refused deploy: %v, with %q; want it as it was", err, now.Data)
+	if now, err := services.Get(ctx, "web", metav1.GetOptions{}); err != nil || len(now.Spec.Ports) != 1 || now.Spec.Ports[0].Port != 8080 {
+		t.Errorf("the object being deleted after the refused deploy: %v, with %+v; want it as it was", err, now.Spec.Ports)
 	}
 }
 
@@ -5540,7 +5537,7 @@ func TestADeployWhoseRecordStartsToBeDeletedAfterItFirstWroteItIsRefusedAtItsLas
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("recordlast")
-	app := withSecret(name)
+	app := withPort(name)
 	deploy(t, deployer(t), app)
 	records := admin.CoreV1().ConfigMaps(nsFor(name))
 	patch := func(finalizers string) {
@@ -5551,7 +5548,7 @@ func TestADeployWhoseRecordStartsToBeDeletedAfterItFirstWroteItIsRefusedAtItsLas
 	}
 	patch(`["example.test/held"]`)
 	t.Cleanup(func() { patch("null") })
-	b := replacingAt(t, http.MethodPatch, "/secrets/"+k3s.SecretOf(name), func() {
+	b := replacingAt(t, http.MethodPatch, "/services/web", func() {
 		if err := records.Delete(ctx, k3s.RecordOf(name), metav1.DeleteOptions{}); err != nil {
 			t.Error(err)
 		}
@@ -5711,15 +5708,15 @@ func TestADeployAppliesAnObjectThatAnotherChangesBesideItAtEachWriteAndOneChange
 		},
 	} {
 		name := unique("beside")
-		deploy(t, deployer(t), withSecret(name))
-		secrets := admin.CoreV1().Secrets(nsFor(name))
+		deploy(t, deployer(t), withPort(name))
+		services := admin.CoreV1().Services(nsFor(name))
 		annotate := func(body string) {
-			if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				t.Error(err)
 			}
 		}
 		remove := func() {
-			if err := secrets.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil {
+			if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil {
 				t.Error(err)
 			}
 		}
@@ -5728,7 +5725,7 @@ func TestADeployAppliesAnObjectThatAnotherChangesBesideItAtEachWriteAndOneChange
 		config := rest.CopyConfig(adminConfig)
 		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 			return roundTripper(func(r *http.Request) (*http.Response, error) {
-				if strings.HasSuffix(r.URL.Path, "/secrets/"+k3s.SecretOf(name)) {
+				if strings.HasSuffix(r.URL.Path, "/services/web") {
 					mu.Lock()
 					switch r.Method {
 					case http.MethodPatch:
@@ -5749,11 +5746,11 @@ func TestADeployAppliesAnObjectThatAnotherChangesBesideItAtEachWriteAndOneChange
 		if err != nil {
 			t.Fatal(err)
 		}
-		changed := changedSecret(name)
+		changed := changedPort(name)
 		if err := b.Deploy(within(t, time.Minute), changed, func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("Deploy over an object %s: %v", what, err)
 		}
-		if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != "c" || now.Labels[appLabel] != name {
+		if now, err := services.Get(ctx, "web", metav1.GetOptions{}); err != nil || len(now.Spec.Ports) != 1 || now.Spec.Ports[0].Port != 9090 || now.Labels[appLabel] != name {
 			t.Errorf("the object %s, after the deploy: %v, %+v; want it the app's as applied", what, err, now)
 		}
 	}
@@ -5763,10 +5760,10 @@ func TestADeployIsRefusedForAnObjectThatKeptChangingAndThenStartedToBeDeleted(t 
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("changinggoing")
-	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(nsFor(name))
+	deploy(t, deployer(t), withPort(name))
+	services := admin.CoreV1().Services(nsFor(name))
 	patch := func(body string) {
-		if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			t.Error(err)
 		}
 	}
@@ -5777,12 +5774,12 @@ func TestADeployIsRefusedForAnObjectThatKeptChangingAndThenStartedToBeDeleted(t 
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/secrets/"+k3s.SecretOf(name)) {
+			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/services/web") {
 				mu.Lock()
 				if patches++; patches < 4 {
 					patch(fmt.Sprintf(`{"metadata":{"annotations":{"example.test/written":"%d"}}}`, patches))
 				} else if patches == 4 {
-					if err := secrets.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil {
+					if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil {
 						t.Error(err)
 					}
 				}
@@ -5795,13 +5792,13 @@ func TestADeployIsRefusedForAnObjectThatKeptChangingAndThenStartedToBeDeleted(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	changed := changedSecret(name)
+	changed := changedPort(name)
 	err = b.Deploy(within(t, time.Minute), changed, func(orchestrator.Progress) {})
-	if want := "applying " + name + "'s objects: secret/" + k3s.SecretOf(name) + " is being deleted; deploy " + name + " once it is gone"; err == nil || err.Error() != want {
+	if want := "applying " + name + "'s objects: service/web is being deleted; deploy " + name + " once it is gone"; err == nil || err.Error() != want {
 		t.Errorf("Deploy: %v, want %q", err, want)
 	}
-	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != "b" {
-		t.Errorf("the object being deleted after the refused deploy: %v, with %q; want it as it was", err, now.Data)
+	if now, err := services.Get(ctx, "web", metav1.GetOptions{}); err != nil || len(now.Spec.Ports) != 1 || now.Spec.Ports[0].Port != 8080 {
+		t.Errorf("the object being deleted after the refused deploy: %v, with %+v; want it as it was", err, now.Spec.Ports)
 	}
 }
 
@@ -5831,54 +5828,54 @@ func besideEachRequest(t *testing.T, at func(method string, nth int), suffixes .
 func TestADeployIsRefusedForAnObjectMadeAnewAfterItKeptChangingAndOneAnotherKeepsMaking(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	changed := changedSecret
+	changed := changedPort
 	name := unique("anewlate")
-	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(nsFor(name))
-	var made *corev1.Secret
+	deploy(t, deployer(t), withPort(name))
+	services := admin.CoreV1().Services(nsFor(name))
+	var made *corev1.Service
 	b := besideEachRequest(t, func(method string, nth int) {
 		switch {
 		case method != http.MethodPatch:
 		case nth < 4:
 			body := fmt.Sprintf(`{"metadata":{"annotations":{"example.test/written":"%d"}}}`, nth)
-			if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil {
+			if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil {
 				t.Error(err)
 			}
 		case nth == 4:
-			if err := secrets.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil {
+			if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil {
 				t.Error(err)
 			}
 			var err error
-			if made, err = secrets.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf(name)}, Data: map[string][]byte{"A": []byte("theirs")}}, metav1.CreateOptions{}); err != nil {
+			if made, err = services.Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "p7070", Port: 7070}}}}, metav1.CreateOptions{}); err != nil {
 				t.Error(err)
 			}
 		}
-	}, "/secrets/"+k3s.SecretOf(name))
+	}, "/services/web")
 	if err := b.Deploy(within(t, time.Minute), changed(name), func(orchestrator.Progress) {}); err == nil || made == nil {
 		t.Fatalf("Deploy over an object made anew before its fourth write, reached: %t: %v, want an error", made != nil, err)
 	}
-	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || now.UID != made.UID || now.ResourceVersion != made.ResourceVersion {
+	if now, err := services.Get(ctx, "web", metav1.GetOptions{}); err != nil || now.UID != made.UID || now.ResourceVersion != made.ResourceVersion {
 		t.Errorf("the object that took the name: %v, %+v; want it as it was made", err, now)
 	}
 
 	name = unique("making")
 	ns := nsFor(name)
-	deploy(t, deployer(t), withSecret(name))
-	secrets = admin.CoreV1().Secrets(ns)
+	deploy(t, deployer(t), withPort(name))
+	services = admin.CoreV1().Services(ns)
 	b = besideEachRequest(t, func(method string, _ int) {
 		switch method {
 		case http.MethodGet:
-			if err := secrets.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				t.Error(err)
 			}
 		case http.MethodPost:
-			if _, err := secrets.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf(name)}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			if _, err := services.Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "p7070", Port: 7070}}}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 				t.Error(err)
 			}
 		}
-	}, "/secrets/"+k3s.SecretOf(name), "/namespaces/"+ns+"/secrets")
+	}, "/services/web", "/namespaces/"+ns+"/services")
 	err := b.Deploy(within(t, time.Minute), changed(name), func(orchestrator.Progress) {})
-	if want := "applying " + name + "'s objects: secret/" + k3s.SecretOf(name) + ": another keeps making it"; err == nil || err.Error() != want {
+	if want := "applying " + name + "'s objects: service/web: another keeps making it"; err == nil || err.Error() != want {
 		t.Errorf("Deploy over an object that another deletes before each read and makes before each create: %v, want %q", err, want)
 	}
 }
@@ -5887,34 +5884,34 @@ func TestADeployOverAnObjectThatNeverStopsChangingEndsWithTheConflictAndLeavesIt
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("neverstill")
-	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(nsFor(name))
+	deploy(t, deployer(t), withPort(name))
+	services := admin.CoreV1().Services(nsFor(name))
 	b := besideEachRequest(t, func(method string, nth int) {
 		if method == http.MethodPatch {
 			body := fmt.Sprintf(`{"metadata":{"annotations":{"example.test/written":"%d"}}}`, nth)
-			if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil {
+			if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil {
 				t.Error(err)
 			}
 		}
-	}, "/secrets/"+k3s.SecretOf(name))
-	changed := changedSecret(name)
+	}, "/services/web")
+	changed := changedPort(name)
 	err := b.Deploy(within(t, 5*time.Second), changed, func(orchestrator.Progress) {})
-	if err == nil || !strings.Contains(err.Error(), "secret/"+k3s.SecretOf(name)+": ") || !strings.Contains(err.Error(), "the object has been modified") && !strings.Contains(err.Error(), "context deadline") {
+	if err == nil || !strings.Contains(err.Error(), "service/web: ") || !strings.Contains(err.Error(), "the object has been modified") && !strings.Contains(err.Error(), "context deadline") {
 		t.Errorf("Deploy: %v, want the conflict, or the request that the deadline ended", err)
 	}
-	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != "b" {
-		t.Errorf("the object after the refused deploy: %v, with %q; want it as it was", err, now.Data)
+	if now, err := services.Get(ctx, "web", metav1.GetOptions{}); err != nil || len(now.Spec.Ports) != 1 || now.Spec.Ports[0].Port != 8080 {
+		t.Errorf("the object after the refused deploy: %v, with %+v; want it as it was", err, now.Spec.Ports)
 	}
 }
 
 func TestADeployWhoseWriteGetsNoAnswerEndsNamingTheObjectAndTheCause(t *testing.T) {
 	t.Parallel()
 	name := unique("noanswer")
-	deploy(t, deployer(t), withSecret(name))
+	deploy(t, deployer(t), withPort(name))
 	config := rest.CopyConfig(adminConfig)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/secrets/"+k3s.SecretOf(name)) {
+			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/services/web") {
 				<-r.Context().Done()
 				return nil, r.Context().Err()
 			}
@@ -5925,9 +5922,9 @@ func TestADeployWhoseWriteGetsNoAnswerEndsNamingTheObjectAndTheCause(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	changed := changedSecret(name)
+	changed := changedPort(name)
 	err = b.Deploy(within(t, 4*time.Second), changed, func(orchestrator.Progress) {})
-	if err == nil || !strings.HasPrefix(err.Error(), "applying "+name+"'s objects: secret/"+k3s.SecretOf(name)+": ") || !strings.Contains(err.Error(), "context deadline exceeded") {
+	if err == nil || !strings.HasPrefix(err.Error(), "applying "+name+"'s objects: service/web: ") || !strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Errorf("Deploy whose write of an object gets no answer: %v, want the object and the request's failure", err)
 	}
 }
@@ -5937,21 +5934,21 @@ func TestADeployEndedByItsDeadlineBesideAnObjectThatKeepsChangingOrBeingMadeName
 	ctx := context.Background()
 	name := unique("deadline")
 	ns := nsFor(name)
-	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(ns)
-	changed := changedSecret(name)
+	deploy(t, deployer(t), withPort(name))
+	services := admin.CoreV1().Services(ns)
+	changed := changedPort(name)
 	var mu sync.Mutex
 	patches := 0
 	config := rest.CopyConfig(adminConfig)
 	config.QPS, config.Burst = 0, 0
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return roundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/secrets/"+k3s.SecretOf(name)) {
+			if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/services/web") {
 				mu.Lock()
 				patches++
 				body := fmt.Sprintf(`{"metadata":{"annotations":{"example.test/written":"%d"}}}`, patches)
 				mu.Unlock()
-				if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil {
+				if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil {
 					t.Error(err)
 				}
 			}
@@ -5964,24 +5961,24 @@ func TestADeployEndedByItsDeadlineBesideAnObjectThatKeepsChangingOrBeingMadeName
 	}
 	for range 4 {
 		err := limited.Deploy(within(t, 4*time.Second), changed, func(orchestrator.Progress) {})
-		if err == nil || !strings.Contains(err.Error(), "secret/"+k3s.SecretOf(name)+": ") || !strings.Contains(err.Error(), "the object has been modified") && !strings.Contains(err.Error(), "context deadline") {
+		if err == nil || !strings.Contains(err.Error(), "service/web: ") || !strings.Contains(err.Error(), "the object has been modified") && !strings.Contains(err.Error(), "context deadline") {
 			t.Errorf("Deploy, at the client's own limits, over an object that never stops changing: %v, want the conflict, or the request that the deadline ended", err)
 		}
 	}
 	making := besideEachRequest(t, func(method string, _ int) {
 		switch method {
 		case http.MethodGet:
-			if err := secrets.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				t.Error(err)
 			}
 		case http.MethodPost:
-			if _, err := secrets.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf(name)}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			if _, err := services.Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "p7070", Port: 7070}}}}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 				t.Error(err)
 			}
 		}
-	}, "/secrets/"+k3s.SecretOf(name), "/namespaces/"+ns+"/secrets")
+	}, "/services/web", "/namespaces/"+ns+"/services")
 	err = making.Deploy(within(t, time.Second), changed, func(orchestrator.Progress) {})
-	if err == nil || !strings.Contains(err.Error(), "secret/"+k3s.SecretOf(name)) {
+	if err == nil || !strings.Contains(err.Error(), "service/web") {
 		t.Errorf("Deploy ended by its deadline while another keeps making the object: %v, want the object named", err)
 	}
 }
@@ -5990,40 +5987,40 @@ func TestADeployIsRefusedForAnObjectMadeAnewWhileItWaitedToWriteItAgain(t *testi
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("anewwaiting")
-	deploy(t, deployer(t), withSecret(name))
-	secrets := admin.CoreV1().Secrets(nsFor(name))
-	var made *corev1.Secret
+	deploy(t, deployer(t), withPort(name))
+	services := admin.CoreV1().Services(nsFor(name))
+	var made *corev1.Service
 	patches, gets := 0, 0
 	b := besideEachRequest(t, func(method string, _ int) {
 		switch {
 		case method == http.MethodPatch:
 			if patches++; patches == 1 {
-				if _, err := secrets.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/written":"1"}}}`), metav1.PatchOptions{}); err != nil {
+				if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/written":"1"}}}`), metav1.PatchOptions{}); err != nil {
 					t.Error(err)
 				}
 			}
 		case method == http.MethodGet && patches > 0:
 			if gets++; gets == 2 {
-				if err := secrets.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil {
+				if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil {
 					t.Error(err)
 				}
-				restored := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf(name), Labels: map[string]string{appLabel: name}}, Data: map[string][]byte{"A": []byte("restored")}}
+				restored := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: map[string]string{appLabel: name}}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "p7070", Port: 7070}}}}
 				var err error
-				if made, err = secrets.Create(ctx, restored, metav1.CreateOptions{}); err != nil {
+				if made, err = services.Create(ctx, restored, metav1.CreateOptions{}); err != nil {
 					t.Error(err)
 				}
 			}
 		}
-	}, "/secrets/"+k3s.SecretOf(name))
-	changed := changedSecret(name)
+	}, "/services/web")
+	changed := changedPort(name)
 	err := b.Deploy(within(t, time.Minute), changed, func(orchestrator.Progress) {})
 	if made == nil {
 		t.Fatalf("Deploy: %v; the object wasn't made anew between its read after the conflict and its next", err)
 	}
-	if err == nil || !strings.Contains(err.Error(), "secret/"+k3s.SecretOf(name)+": ") || !strings.Contains(err.Error(), "the object has been modified") {
+	if err == nil || !strings.Contains(err.Error(), "service/web: ") || !strings.Contains(err.Error(), "the object has been modified") {
 		t.Errorf("Deploy over an object of the app made anew after a conflict, before it was read again: %v, want the conflict", err)
 	}
-	if now, err := secrets.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || now.UID != made.UID || string(now.Data["A"]) != "restored" {
+	if now, err := services.Get(ctx, "web", metav1.GetOptions{}); err != nil || now.UID != made.UID || len(now.Spec.Ports) != 1 || now.Spec.Ports[0].Port != 7070 {
 		t.Errorf("the object that took the name: %v, %+v; want it as it was made", err, now)
 	}
 }
@@ -6128,7 +6125,7 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 			},
 		},
 		"an answer that is no status to the next write, in its last second": {
-			method: http.MethodPatch, within: 5 * time.Second, want: ".secrets: ",
+			method: http.MethodPatch, within: 5 * time.Second, want: "service/web: ",
 			answered: func(r *http.Request) (*http.Response, error) {
 				return answer(r, http.StatusGatewayTimeout, "text/html", "<html>the gateway timed out</html>"), nil
 			},
@@ -6142,14 +6139,14 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 		t.Run(what, func(t *testing.T) {
 			t.Parallel()
 			name := unique("followed")
-			deploy(t, deployer(t), withSecret(name))
-			settings := admin.CoreV1().Secrets(nsFor(name))
+			deploy(t, deployer(t), withPort(name))
+			services := admin.CoreV1().Services(nsFor(name))
 			var mu sync.Mutex
 			conflicted, followed := false, false
 			config := rest.CopyConfig(adminConfig)
 			config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 				return roundTripper(func(r *http.Request) (*http.Response, error) {
-					if !strings.HasSuffix(r.URL.Path, "/secrets/"+k3s.SecretOf(name)) {
+					if !strings.HasSuffix(r.URL.Path, "/services/web") {
 						return rt.RoundTrip(r)
 					}
 					mu.Lock()
@@ -6159,7 +6156,7 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 					mu.Unlock()
 					switch {
 					case first:
-						if _, err := settings.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/written":"1"}}}`), metav1.PatchOptions{}); err != nil {
+						if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.test/written":"1"}}}`), metav1.PatchOptions{}); err != nil {
 							t.Error(err)
 						}
 						if at, _ := r.Context().Deadline(); c.within < time.Minute {
@@ -6185,7 +6182,7 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 			if err != nil {
 				t.Fatal(err)
 			}
-			changed := changedSecret(name)
+			changed := changedPort(name)
 			started := time.Now()
 			err = b.Deploy(within(t, c.within), changed, func(orchestrator.Progress) {})
 			mu.Lock()
@@ -6196,9 +6193,9 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 			if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "the object has been modified") != c.conflict {
 				t.Errorf("Deploy: %v, want %q, and the conflict: %t", err, c.want, c.conflict)
 			}
-			data := map[bool]string{false: "b", true: "c"}[c.dropped]
-			if now, err := settings.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); err != nil || string(now.Data["container.web.A"]) != data {
-				t.Errorf("the object after the failed deploy: %v, with %q; want A: %s", err, now.Data, data)
+			wantPort := map[bool]int32{false: 8080, true: 9090}[c.dropped]
+			if now, err := services.Get(ctx, "web", metav1.GetOptions{}); err != nil || len(now.Spec.Ports) != 1 || now.Spec.Ports[0].Port != wantPort {
+				t.Errorf("the object after the failed deploy: %v, with %+v; want port %d", err, now.Spec.Ports, wantPort)
 			}
 		})
 	}
@@ -6211,8 +6208,8 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 	t.Logf("the generator's seed is 3, 29")
 	for sequence := range 16 {
 		name := unique("besides")
-		deploy(t, deployer(t), withSecret(name))
-		settings := admin.CoreV1().Secrets(nsFor(name))
+		deploy(t, deployer(t), withPort(name))
+		services := admin.CoreV1().Services(nsFor(name))
 		var mu sync.Mutex
 		conflicted := false
 		after := map[types.UID]string{}
@@ -6221,7 +6218,7 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 		config := rest.CopyConfig(adminConfig)
 		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 			return roundTripper(func(r *http.Request) (*http.Response, error) {
-				if !strings.HasSuffix(r.URL.Path, "/secrets/"+k3s.SecretOf(name)) {
+				if !strings.HasSuffix(r.URL.Path, "/services/web") {
 					return rt.RoundTrip(r)
 				}
 				mu.Lock()
@@ -6231,13 +6228,13 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 						acts++
 						did = append(did, "changed before a "+r.Method)
 						body := fmt.Sprintf(`{"metadata":{"annotations":{"example.test/written":"%d"}}}`, acts)
-						if _, err := settings.Patch(ctx, k3s.SecretOf(name), types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+						if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 							t.Error(err)
 						}
 					case 1:
 						acts++
 						did = append(did, "deleted before a "+r.Method)
-						if err := settings.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+						if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 							t.Error(err)
 						}
 					case 2, 3:
@@ -6247,10 +6244,10 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 							labels = nil
 						}
 						did = append(did, fmt.Sprintf("made anew with the labels %v before a %s", labels, r.Method))
-						if err := settings.Delete(ctx, k3s.SecretOf(name), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+						if err := services.Delete(ctx, "web", metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 							t.Error(err)
 						}
-						made, err := settings.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k3s.SecretOf(name), Labels: labels}, Data: map[string][]byte{"A": []byte("theirs")}}, metav1.CreateOptions{})
+						made, err := services.Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Labels: labels}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "theirs", Port: 9090, TargetPort: intstr.FromInt32(7070)}}}}, metav1.CreateOptions{})
 						if err != nil {
 							t.Error(err)
 						} else if conflicted {
@@ -6272,16 +6269,16 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 		if err != nil {
 			t.Fatal(err)
 		}
-		changed := changedSecret(name)
+		changed := changedPort(name)
 		err = b.Deploy(within(t, time.Minute), changed, func(orchestrator.Progress) {})
 		mu.Lock()
-		now, read := settings.Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
+		now, read := services.Get(ctx, "web", metav1.GetOptions{})
 		switch version, made := after[now.UID]; {
 		case read != nil && !apierrors.IsNotFound(read):
 			t.Fatal(read)
 		case read == nil && made && now.ResourceVersion != version:
 			t.Errorf("sequence %d, %q: Deploy: %v; the object made after a conflict was written: %+v", sequence, did, err, now)
-		case err == nil && (read != nil || string(now.Data["container.web.A"]) != "c" || now.Labels[appLabel] != name):
+		case err == nil && (read != nil || len(now.Spec.Ports) != 1 || now.Spec.Ports[0].Port != 9090 || now.Spec.Ports[0].Name != "p9090" || now.Spec.Ports[0].TargetPort != intstr.FromString("app") || now.Labels[appLabel] != name):
 			t.Errorf("sequence %d, %q: Deploy succeeded and the object isn't the app's as applied: %v, %+v", sequence, did, read, now)
 		}
 		mu.Unlock()
@@ -6973,9 +6970,10 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 	if err := b.Logs(ctx, cronOnly.Ref(), orchestrator.LogOptions{}, io.Discard); !errors.Is(err, orchestrator.ErrNoReplicas) {
 		t.Errorf("Logs(cronOnly) = %v, want ErrNoReplicas", err)
 	}
-	sec, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
-	if err != nil || string(sec.Data["cron.alpha.TOKEN"]) != "s3cr3t" || len(sec.Data) != 1 {
-		t.Errorf("Secret(cronOnly) = %v, %q, want cron.alpha.TOKEN=s3cr3t", err, sec.Data)
+	cronSecName := k3s.CronSecretOf(name, "alpha", cronOnly.Cron[1].Env)
+	sec, err := admin.CoreV1().Secrets(ns).Get(ctx, cronSecName, metav1.GetOptions{})
+	if err != nil || sec.Immutable == nil || !*sec.Immutable || string(sec.Data["TOKEN"]) != "s3cr3t" || len(sec.Data) != 1 {
+		t.Errorf("Secret(cronOnly) = %v, immutable=%v, data=%q, want TOKEN=s3cr3t", err, sec.Immutable, sec.Data)
 	}
 
 	mixed := model.App{
@@ -6993,13 +6991,20 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 	if st.Want != 1 || !slices.Equal(st.Containers, []string{"web"}) || !slices.Equal(st.Cron, []string{"alpha"}) || !slices.Equal(st.Volumes, []string{"backups"}) {
 		t.Errorf("Apps(mixed) = %+v", st)
 	}
-	sec, err = admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
-	if err != nil || string(sec.Data["container.web.KEY1"]) != "v1" || len(sec.Data) != 1 {
-		t.Errorf("Secret(mixed after key rename) = %v, %q, want only container.web.KEY1=v1", err, sec.Data)
+	if _, err := admin.CoreV1().Secrets(ns).Get(ctx, cronSecName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("old cron Secret %s after transition = %v, want NotFound", cronSecName, err)
+	}
+	webSecName := k3s.ContainerSecretOf(name, "web", mixed.Containers[0].Env)
+	sec, err = admin.CoreV1().Secrets(ns).Get(ctx, webSecName, metav1.GetOptions{})
+	if err != nil || sec.Immutable == nil || !*sec.Immutable || string(sec.Data["KEY1"]) != "v1" || len(sec.Data) != 1 {
+		t.Errorf("Secret(mixed) = %v, immutable=%v, data=%q, want only KEY1=v1", err, sec.Immutable, sec.Data)
 	}
 	dep, err := admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
-	if err != nil || dep.Spec.Template.Annotations["moostack.dev/secrets"] == "" {
-		t.Errorf("Deployment(mixed) secrets annotation = %v, %v", err, dep.Spec.Template.Annotations)
+	if err != nil || len(dep.Spec.Template.Annotations) != 0 {
+		t.Errorf("Deployment(mixed) annotations = %v, %v, want none", err, dep.Spec.Template.Annotations)
+	}
+	if ref := dep.Spec.Template.Spec.Containers[0].Env[0].ValueFrom.SecretKeyRef; ref.Name != webSecName || ref.Key != "KEY1" {
+		t.Errorf("Deployment(mixed) secretKeyRef = %+v, want %s/KEY1", ref, webSecName)
 	}
 
 	mixedNoSec := mixed
@@ -7008,12 +7013,12 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 		Volumes: []model.Volume{{Name: "backups", Path: "/backups"}},
 	}}
 	deploy(t, b, mixedNoSec)
-	if _, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := admin.CoreV1().Secrets(ns).Get(ctx, webSecName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("Secret after dropping all secrets = %v, want NotFound", err)
 	}
 	dep, err = admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
-	if err != nil || dep.Spec.Template.Annotations["moostack.dev/secrets"] != "" {
-		t.Errorf("Deployment after dropping all secrets still has annotation: %v, %v", err, dep.Spec.Template.Annotations)
+	if err != nil || len(dep.Spec.Template.Annotations) != 0 {
+		t.Errorf("Deployment after dropping all secrets has annotations: %v, %v", err, dep.Spec.Template.Annotations)
 	}
 
 	mixedEmptySec := mixed
@@ -7023,9 +7028,10 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 		Volumes: []model.Volume{{Name: "backups", Path: "/backups"}},
 	}}
 	deploy(t, b, mixedEmptySec)
-	sec, err = admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{})
-	if err != nil || len(sec.Data) != 1 || string(sec.Data["container.web.EMPTY"]) != "" {
-		t.Errorf("Secret(empty value) = %v, %q, want container.web.EMPTY=''", err, sec.Data)
+	emptySecName := k3s.ContainerSecretOf(name, "web", mixedEmptySec.Containers[0].Env)
+	sec, err = admin.CoreV1().Secrets(ns).Get(ctx, emptySecName, metav1.GetOptions{})
+	if err != nil || sec.Immutable == nil || !*sec.Immutable || len(sec.Data) != 1 || string(sec.Data["EMPTY"]) != "" {
+		t.Errorf("Secret(empty value) = %v, immutable=%v, data=%q, want EMPTY=''", err, sec.Immutable, sec.Data)
 	}
 
 	backToCron := model.App{
@@ -7035,7 +7041,7 @@ func TestCronOnlyAndMixedTransitionLifecycleOnLiveCluster(t *testing.T) {
 	if err := b.Deploy(ctx, backToCron, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("Deploy(mixed -> cronOnly): %v", err)
 	}
-	if _, err := admin.CoreV1().Secrets(ns).Get(ctx, k3s.SecretOf(name), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := admin.CoreV1().Secrets(ns).Get(ctx, emptySecName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("Secret after mixed -> cronOnly (no secrets) = %v, want NotFound", err)
 	}
 	st = findApp()
@@ -7162,5 +7168,220 @@ func TestCheckOnClusterAndDeployRefuseConsoleHostAndACMEChallengePath(t *testing
 	}
 	if err := b.Check(acmeClaim); err == nil || !strings.Contains(err.Error(), "reserved for certificate validation") {
 		t.Errorf("Check(/.well-known/acme-challenge) = %v, want reserved path refusal", err)
+	}
+}
+
+func TestImmutablePerWorkloadSecretsIdempotentSelectiveRollAndTamperRefusal(t *testing.T) {
+	t.Parallel()
+	b, name := deployer(t), unique("immsec")
+	ns := nsFor(name)
+	ctx := within(t, 2*time.Minute)
+
+	app := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name,
+		Containers: []model.Container{
+			{
+				Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1,
+				PreStart: &model.Command{Command: []string{"migrate"}},
+				Env:      map[string]model.Value{"TOKEN": {Value: "web-v1", Secret: true}},
+			},
+			{
+				Name: "api", Image: "example.test/api:1", Port: 9000, Replicas: 1,
+				Env: map[string]model.Value{"TOKEN": {Value: "api-v1", Secret: true}},
+			},
+		},
+		Cron: []model.Cron{
+			{
+				Name: "nightly", Image: "example.test/cron:1", Schedule: "0 3 * * *",
+				Env: map[string]model.Value{"TOKEN": {Value: "cron-v1", Secret: true}},
+			},
+		},
+	}
+	deploy(t, b, app)
+
+	webSec1 := k3s.ContainerSecretOf(name, "web", app.Containers[0].Env)
+	apiSec1 := k3s.ContainerSecretOf(name, "api", app.Containers[1].Env)
+	cronSec1 := k3s.CronSecretOf(name, "nightly", app.Cron[0].Env)
+
+	secrets := admin.CoreV1().Secrets(ns)
+	getSec := func(secName string) *corev1.Secret {
+		t.Helper()
+		s, err := secrets.Get(ctx, secName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get secret %s: %v", secName, err)
+		}
+		if s.Immutable == nil || !*s.Immutable {
+			t.Errorf("secret %s immutable = %v, want true", secName, s.Immutable)
+		}
+		return s
+	}
+	sWeb1 := getSec(webSec1)
+	sAPI1 := getSec(apiSec1)
+	sCron1 := getSec(cronSec1)
+
+	webDep1, err := admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiDep1, err := admin.AppsV1().Deployments(ns).Get(ctx, "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref := webDep1.Spec.Template.Spec.InitContainers[0].Env[0].ValueFrom.SecretKeyRef; ref.Name != webSec1 || ref.Key != "TOKEN" {
+		t.Errorf("web pre-start secretKeyRef = %+v, want %s/TOKEN", ref, webSec1)
+	}
+
+	if err := b.Deploy(ctx, app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("idempotent redeploy: %v", err)
+	}
+	if s := getSec(webSec1); s.UID != sWeb1.UID || s.ResourceVersion != sWeb1.ResourceVersion {
+		t.Errorf("unchanged web Secret mutated on redeploy: %s/%s -> %s/%s", sWeb1.UID, sWeb1.ResourceVersion, s.UID, s.ResourceVersion)
+	}
+	if s := getSec(apiSec1); s.UID != sAPI1.UID || s.ResourceVersion != sAPI1.ResourceVersion {
+		t.Errorf("unchanged api Secret mutated on redeploy: %s/%s -> %s/%s", sAPI1.UID, sAPI1.ResourceVersion, s.UID, s.ResourceVersion)
+	}
+	if s := getSec(cronSec1); s.UID != sCron1.UID || s.ResourceVersion != sCron1.ResourceVersion {
+		t.Errorf("unchanged cron Secret mutated on redeploy: %s/%s -> %s/%s", sCron1.UID, sCron1.ResourceVersion, s.UID, s.ResourceVersion)
+	}
+
+	rotated := app
+	rotated.Containers = slices.Clone(app.Containers)
+	rotated.Containers[0].Env = map[string]model.Value{"TOKEN": {Value: "web-v2", Secret: true}}
+	if err := b.Deploy(ctx, rotated, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("selective secret rotation deploy: %v", err)
+	}
+	webSec2 := k3s.ContainerSecretOf(name, "web", rotated.Containers[0].Env)
+	if webSec2 == webSec1 {
+		t.Fatalf("rotated web Secret name stayed %s", webSec1)
+	}
+	if s := getSec(webSec2); string(s.Data["TOKEN"]) != "web-v2" {
+		t.Errorf("rotated web Secret data = %q, want web-v2", s.Data)
+	}
+	if _, err := secrets.Get(ctx, webSec1, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("old web Secret %s after rotation = %v, want NotFound", webSec1, err)
+	}
+	if s := getSec(apiSec1); s.UID != sAPI1.UID {
+		t.Errorf("unrelated api Secret UID changed: %s -> %s", sAPI1.UID, s.UID)
+	}
+	if s := getSec(cronSec1); s.UID != sCron1.UID {
+		t.Errorf("unrelated cron Secret UID changed: %s -> %s", sCron1.UID, s.UID)
+	}
+	webDep2, err := admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiDep2, err := admin.AppsV1().Deployments(ns).Get(ctx, "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if webDep2.Generation <= webDep1.Generation {
+		t.Errorf("rotated web Deployment generation = %d, want > %d", webDep2.Generation, webDep1.Generation)
+	}
+	if apiDep2.Generation != apiDep1.Generation {
+		t.Errorf("unrelated api Deployment generation changed: %d -> %d", apiDep1.Generation, apiDep2.Generation)
+	}
+
+	cronRotated := rotated
+	cronRotated.Cron = slices.Clone(rotated.Cron)
+	cronRotated.Cron[0].Env = map[string]model.Value{"TOKEN": {Value: "cron-v2", Secret: true}}
+	if err := b.Deploy(ctx, cronRotated, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("cron-only secret rotation deploy: %v", err)
+	}
+	cronSec2 := k3s.CronSecretOf(name, "nightly", cronRotated.Cron[0].Env)
+	if cronSec2 == cronSec1 {
+		t.Fatalf("rotated cron Secret name stayed %s", cronSec1)
+	}
+	if s := getSec(cronSec2); string(s.Data["TOKEN"]) != "cron-v2" {
+		t.Errorf("rotated cron Secret data = %q, want cron-v2", s.Data)
+	}
+	if _, err := secrets.Get(ctx, cronSec1, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("old cron Secret %s after cron rotation = %v, want NotFound", cronSec1, err)
+	}
+	webDepAfterCron, err := admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiDepAfterCron, err := admin.AppsV1().Deployments(ns).Get(ctx, "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if webDepAfterCron.Generation != webDep2.Generation || apiDepAfterCron.Generation != apiDep2.Generation {
+		t.Errorf("cron secret rotation changed Deployment generations: web %d->%d, api %d->%d", webDep2.Generation, webDepAfterCron.Generation, apiDep2.Generation, apiDepAfterCron.Generation)
+	}
+
+	next := cronRotated
+	next.Containers = slices.Clone(cronRotated.Containers)
+	next.Containers[0].Env = map[string]model.Value{"TOKEN": {Value: "web-v3-secret-sentinel", Secret: true}}
+	next.Containers[1].Env = map[string]model.Value{"TOKEN": {Value: "api-v2", Secret: true}}
+	webSec3 := k3s.ContainerSecretOf(name, "web", next.Containers[0].Env)
+	apiSec2 := k3s.ContainerSecretOf(name, "api", next.Containers[1].Env)
+
+	recordBefore := recordText(t, ns, name)
+	for kind, pre := range map[string]*corev1.Secret{
+		"mismatched immutable data": {
+			ObjectMeta: metav1.ObjectMeta{Name: webSec3, Labels: map[string]string{appLabel: name}},
+			Immutable:  ptr.To(true),
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"TOKEN": []byte("tampered-sentinel")},
+		},
+		"unowned immutable secret": {
+			ObjectMeta: metav1.ObjectMeta{Name: webSec3},
+			Immutable:  ptr.To(true),
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"TOKEN": []byte("web-v3-secret-sentinel")},
+		},
+		"mutable owned secret": {
+			ObjectMeta: metav1.ObjectMeta{Name: webSec3, Labels: map[string]string{appLabel: name}},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"TOKEN": []byte("web-v3-secret-sentinel")},
+		},
+	} {
+		created, err := secrets.Create(ctx, pre, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatalf("create %s: %v", kind, err)
+		}
+		if err := b.CheckOnCluster(ctx, next); err == nil {
+			t.Fatalf("CheckOnCluster succeeded over %s", kind)
+		}
+		err = b.Deploy(ctx, next, func(orchestrator.Progress) {})
+		if err == nil {
+			t.Fatalf("Deploy succeeded over %s", kind)
+		}
+		if strings.Contains(err.Error(), "web-v3-secret-sentinel") || strings.Contains(err.Error(), "tampered-sentinel") {
+			t.Errorf("Deploy error for %s leaked secret value: %v", kind, err)
+		}
+		if gotRec := recordText(t, ns, name); gotRec != recordBefore {
+			t.Errorf("refused Deploy over %s modified record: %q, want %q", kind, gotRec, recordBefore)
+		}
+		if _, serr := secrets.Get(ctx, apiSec2, metav1.GetOptions{}); !apierrors.IsNotFound(serr) {
+			t.Errorf("refused Deploy over %s created sibling Secret/%s: %v", kind, apiSec2, serr)
+		}
+		got, gerr := secrets.Get(ctx, webSec3, metav1.GetOptions{})
+		if gerr != nil || got.UID != created.UID || got.ResourceVersion != created.ResourceVersion {
+			t.Errorf("refused Deploy over %s mutated existing secret: %v, %+v", kind, gerr, got)
+		}
+		if err := secrets.Delete(ctx, webSec3, metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("cleanup %s: %v", kind, err)
+		}
+	}
+
+	unowned, err := secrets.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: webSec3},
+		Immutable:  ptr.To(true),
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"TOKEN": []byte("foreign")},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create unowned secret: %v", err)
+	}
+	addToRecord(t, ns, name, "Secret/"+webSec3)
+	v4 := cronRotated
+	v4.Containers = slices.Clone(cronRotated.Containers)
+	v4.Containers[0].Env = map[string]model.Value{"TOKEN": {Value: "web-v4", Secret: true}}
+	if err := b.Deploy(ctx, v4, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy v4 with unowned Secret recorded: %v", err)
+	}
+	if got, gerr := secrets.Get(ctx, webSec3, metav1.GetOptions{}); gerr != nil || got.UID != unowned.UID {
+		t.Errorf("pruning deleted or replaced unowned Secret/%s: %v, %+v", webSec3, gerr, got)
 	}
 }

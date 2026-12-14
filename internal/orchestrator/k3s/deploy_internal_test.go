@@ -2,6 +2,7 @@ package k3s
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1358,7 +1359,7 @@ func TestAnothersPartitions(t *testing.T) {
 		"own terminating":         {nsObj(namespaceLabels(app.Ref()), true), "the namespace shop-eu-prod-web is being removed; deploy web once it is gone"},
 		"project/env split clash": {nsObj(map[string]string{projectLabel: "shop", environmentLabel: "eu-prod", appLabel: "web"}, false), orchestrator.AppTaken(model.AppRef{Project: "shop", Environment: "eu-prod", Name: "web"}, app.Ref()).Error()},
 		"env/app split clash":     {nsObj(map[string]string{projectLabel: "shop", environmentLabel: "eu", appLabel: "prod-web"}, false), orchestrator.AppTaken(model.AppRef{Project: "shop", Environment: "eu", Name: "prod-web"}, app.Ref()).Error()},
-		"legacy 2-label ns":       {nsObj(map[string]string{projectLabel: "shop-eu", environmentLabel: "prod"}, false), "the cluster has a namespace shop-eu-prod-web that isn't shop-eu/prod/web's; name the project, the environment or the app otherwise"},
+		"2-label namespace":       {nsObj(map[string]string{projectLabel: "shop-eu", environmentLabel: "prod"}, false), "the cluster has a namespace shop-eu-prod-web that isn't shop-eu/prod/web's; name the project, the environment or the app otherwise"},
 		"mismatched labels":       {nsObj(map[string]string{projectLabel: "other", environmentLabel: "main", appLabel: "api"}, false), "the cluster has a namespace shop-eu-prod-web that isn't shop-eu/prod/web's; name the project, the environment or the app otherwise"},
 		"unlabelled namespace":    {nsObj(nil, false), "the cluster has a namespace shop-eu-prod-web that isn't shop-eu/prod/web's; name the project, the environment or the app otherwise"},
 	} {
@@ -2061,4 +2062,447 @@ func TestReconcileAppNetworkPoliciesSkipsTerminatingAndMidApplyConflict(t *testi
 	if err := a.reconcileAppNetworkPolicies(t.Context(), model.Node{}, ""); err != nil {
 		t.Fatalf("reconcileAppNetworkPolicies failed on terminating/conflicting apps: %v", err)
 	}
+}
+
+func TestPutOwnImmutableSecret(t *testing.T) {
+	t.Parallel()
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{{
+			Name: "web", Image: "example.test/web:1", Replicas: 1,
+			Env: map[string]model.Value{
+				"TOKEN": {Value: "super-secret-val", Secret: true},
+				"EMPTY": {Value: "", Secret: true},
+			},
+		}},
+	}
+	_, own, err := parsed(app)
+	if err != nil {
+		t.Fatalf("parsed: %v", err)
+	}
+	data, hash := workloadSecretData(app.Containers[0].Env)
+	secName := workloadSecretName(app.Name, "container", "web", hash)
+	var wantObj *unstructured.Unstructured
+	for _, o := range own {
+		if o.GetKind() == "Secret" && o.GetName() == secName {
+			wantObj = o
+		}
+	}
+	if wantObj == nil {
+		t.Fatalf("parsed(app) did not emit Secret/%s", secName)
+	}
+	ns := namespace(app)
+	secPath := "/api/v1/namespaces/" + ns + "/secrets"
+	secItemPath := secPath + "/" + secName
+
+	newServer := func(t *testing.T, handler func(w http.ResponseWriter, r *http.Request, methods *[]string)) (*api, *[]string) {
+		t.Helper()
+		var mu sync.Mutex
+		var methods []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api":
+				writeTestJSON(w, 200, metav1.APIVersions{Versions: []string{"v1"}})
+			case r.Method == http.MethodGet && r.URL.Path == "/apis":
+				writeTestJSON(w, 200, metav1.APIGroupList{})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1":
+				writeTestJSON(w, 200, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
+					{Name: "secrets", SingularName: "secret", Namespaced: true, Kind: "Secret"},
+				}})
+			default:
+				mu.Lock()
+				methods = append(methods, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery)
+				mu.Unlock()
+				handler(w, r, &methods)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		b, err := New(&rest.Config{Host: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := b.connect(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, &methods
+	}
+
+	t.Run("creates directly with fieldManager mooctl and no patch", func(t *testing.T) {
+		t.Parallel()
+		var gotFM string
+		var created map[string]any
+		a, calls := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+			if r.Method == http.MethodPost && r.URL.Path == secPath {
+				gotFM = r.URL.Query().Get("fieldManager")
+				if err := json.NewDecoder(r.Body).Decode(&created); err != nil {
+					t.Errorf("decode create body: %v", err)
+				}
+				writeTestJSON(w, 201, created)
+				return
+			}
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
+		})
+		if err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
+			t.Fatalf("putOwn: %v", err)
+		}
+		if gotFM != fieldManager {
+			t.Errorf("fieldManager = %q, want %q", gotFM, fieldManager)
+		}
+		if imm, _ := created["immutable"].(bool); !imm {
+			t.Errorf("created immutable = %#v, want true", created["immutable"])
+		}
+		if len(*calls) != 1 {
+			t.Errorf("calls = %v, want 1 POST", *calls)
+		}
+	})
+
+	t.Run("owned identical immutable secret is an idempotent no-op", func(t *testing.T) {
+		t.Parallel()
+		a, calls := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == secPath:
+				writeTestJSON(w, 409, apierrors.NewAlreadyExists(corev1.Resource("secrets"), secName).Status())
+			case r.Method == http.MethodGet && r.URL.Path == secItemPath:
+				writeTestJSON(w, 200, wantObj.Object)
+			default:
+				t.Errorf("unexpected mutation/request %s %s", r.Method, r.URL.String())
+				writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
+			}
+		})
+		if err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
+			t.Fatalf("putOwn idempotent: %v", err)
+		}
+		if len(*calls) != 2 {
+			t.Errorf("calls = %v, want POST then GET", *calls)
+		}
+	})
+
+	tamperedCases := map[string]struct {
+		live    map[string]any
+		wantErr string
+	}{
+		"data value differs": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": "Opaque",
+				"data": map[string]any{"TOKEN": base64.StdEncoding.EncodeToString([]byte("tampered-value")), "EMPTY": ""},
+			},
+			wantErr: "different data",
+		},
+		"extra key in live secret": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": "Opaque",
+				"data": map[string]any{"TOKEN": data["TOKEN"], "EMPTY": "", "EXTRA": base64.StdEncoding.EncodeToString([]byte("x"))},
+			},
+			wantErr: "different data",
+		},
+		"missing key in live secret": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": "Opaque",
+				"data": map[string]any{"TOKEN": data["TOKEN"]},
+			},
+			wantErr: "different data",
+		},
+		"unowned secret without app label": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns},
+				"immutable": true, "type": "Opaque",
+				"data": data,
+			},
+			wantErr: "isn't shop's",
+		},
+		"owned by another app": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "other"}},
+				"immutable": true, "type": "Opaque",
+				"data": data,
+			},
+			wantErr: "isn't shop's",
+		},
+		"mutable secret immutable false": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": false, "type": "Opaque",
+				"data": data,
+			},
+			wantErr: "isn't immutable",
+		},
+		"mutable secret immutable omitted": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata": map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"type":     "Opaque",
+				"data":     data,
+			},
+			wantErr: "isn't immutable",
+		},
+		"unexpected secret type": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": "kubernetes.io/tls",
+				"data": data,
+			},
+			wantErr: "has type",
+		},
+		"terminating secret": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata": map[string]any{
+					"name": secName, "namespace": ns,
+					"labels":            map[string]any{appLabel: "shop"},
+					"deletionTimestamp": "2026-12-14T12:00:00Z",
+				},
+				"immutable": true, "type": "Opaque",
+				"data": data,
+			},
+			wantErr: "is being deleted; deploy shop once it is gone",
+		},
+		"invalid base64 in live data": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": "Opaque",
+				"data": map[string]any{"TOKEN": "!!!not-base64!!!", "EMPTY": ""},
+			},
+			wantErr: "different data",
+		},
+		"stringData present on live secret": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":   map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable":  true, "type": "Opaque",
+				"data":       data,
+				"stringData": map[string]any{"EXTRA": "x"},
+			},
+			wantErr: "different data",
+		},
+		"non-bool immutable field": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": "true", "type": "Opaque",
+				"data": data,
+			},
+			wantErr: "isn't immutable",
+		},
+		"non-string type field": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": 123,
+				"data": data,
+			},
+			wantErr: "has type",
+		},
+		"omitted data map": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": "Opaque",
+			},
+			wantErr: "different data",
+		},
+		"non-map data field": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": "Opaque",
+				"data": "not-a-map",
+			},
+			wantErr: "different data",
+		},
+		"non-string data entry": {
+			live: map[string]any{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata":  map[string]any{"name": secName, "namespace": ns, "labels": map[string]any{appLabel: "shop"}},
+				"immutable": true, "type": "Opaque",
+				"data": map[string]any{"TOKEN": 42, "EMPTY": ""},
+			},
+			wantErr: "different data",
+		},
+	}
+	for name, tc := range tamperedCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			a, _ := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == secPath:
+					writeTestJSON(w, 409, apierrors.NewAlreadyExists(corev1.Resource("secrets"), secName).Status())
+				case r.Method == http.MethodGet && r.URL.Path == secItemPath:
+					writeTestJSON(w, 200, tc.live)
+				default:
+					t.Errorf("unexpected mutation %s %s", r.Method, r.URL.String())
+					writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
+				}
+			})
+			err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy())
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("putOwn = %v, want error containing %q", err, tc.wantErr)
+			}
+			for _, leaked := range []string{"super-secret-val", "tampered-value", data["TOKEN"]} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Errorf("putOwn error leaked secret material %q: %v", leaked, err)
+				}
+			}
+		})
+	}
+
+	t.Run("retries create if secret disappears between AlreadyExists and Get", func(t *testing.T) {
+		t.Parallel()
+		var posts int
+		a, _ := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == secPath:
+				posts++
+				if posts == 1 {
+					writeTestJSON(w, 409, apierrors.NewAlreadyExists(corev1.Resource("secrets"), secName).Status())
+					return
+				}
+				writeTestJSON(w, 201, wantObj.Object)
+			case r.Method == http.MethodGet && r.URL.Path == secItemPath:
+				writeTestJSON(w, 404, apierrors.NewNotFound(corev1.Resource("secrets"), secName).Status())
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+				writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
+			}
+		})
+		if err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
+			t.Fatalf("putOwn retry: %v", err)
+		}
+		if posts != 2 {
+			t.Errorf("posts = %d, want 2", posts)
+		}
+	})
+
+	t.Run("accepts owned identical immutable secret with omitted type", func(t *testing.T) {
+		t.Parallel()
+		live := wantObj.DeepCopy()
+		delete(live.Object, "type")
+		a, calls := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == secPath:
+				writeTestJSON(w, 409, apierrors.NewAlreadyExists(corev1.Resource("secrets"), secName).Status())
+			case r.Method == http.MethodGet && r.URL.Path == secItemPath:
+				writeTestJSON(w, 200, live.Object)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+				writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
+			}
+		})
+		if err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
+			t.Fatalf("putOwn with omitted type: %v", err)
+		}
+		if len(*calls) != 2 {
+			t.Errorf("calls = %v, want POST then GET", *calls)
+		}
+	})
+
+	t.Run("non-AlreadyExists create error fails immediately without Get or secret leak", func(t *testing.T) {
+		t.Parallel()
+		a, calls := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+			if r.Method == http.MethodPost && r.URL.Path == secPath {
+				st := apierrors.NewForbidden(corev1.Resource("secrets"), secName, errors.New("denied")).Status()
+				st.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}
+				writeTestJSON(w, 403, st)
+				return
+			}
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
+		})
+		err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy())
+		if err == nil || !strings.Contains(err.Error(), "denied") || len(*calls) != 1 {
+			t.Fatalf("putOwn forbidden = %v, calls = %v", err, *calls)
+		}
+		if strings.Contains(err.Error(), "super-secret-val") || strings.Contains(err.Error(), data["TOKEN"]) {
+			t.Errorf("error leaked secret: %v", err)
+		}
+	})
+
+	t.Run("live Get error after AlreadyExists fails immediately", func(t *testing.T) {
+		t.Parallel()
+		a, calls := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == secPath:
+				writeTestJSON(w, 409, apierrors.NewAlreadyExists(corev1.Resource("secrets"), secName).Status())
+			case r.Method == http.MethodGet && r.URL.Path == secItemPath:
+				st := apierrors.NewInternalError(errors.New("storage down")).Status()
+				st.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}
+				writeTestJSON(w, 500, st)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			}
+		})
+		err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy())
+		if err == nil || !strings.Contains(err.Error(), "storage down") || len(*calls) != 2 {
+			t.Fatalf("putOwn get error = %v, calls = %v", err, *calls)
+		}
+	})
+
+	t.Run("stops after repeated AlreadyExists and NotFound loop", func(t *testing.T) {
+		t.Parallel()
+		var posts int
+		a, _ := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == secPath:
+				posts++
+				writeTestJSON(w, 409, apierrors.NewAlreadyExists(corev1.Resource("secrets"), secName).Status())
+			case r.Method == http.MethodGet && r.URL.Path == secItemPath:
+				writeTestJSON(w, 404, apierrors.NewNotFound(corev1.Resource("secrets"), secName).Status())
+			}
+		})
+		err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy())
+		if err == nil || !strings.Contains(err.Error(), "another keeps deleting it") || posts != 6 {
+			t.Fatalf("putOwn repeated delete = %v (posts=%d), want exhaustion after 6 posts", err, posts)
+		}
+	})
+
+	t.Run("returns context cause if cancelled during retry backoff", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		wantCause := errors.New("operator interrupted")
+		a, _ := newServer(t, func(w http.ResponseWriter, r *http.Request, _ *[]string) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == secPath:
+				writeTestJSON(w, 409, apierrors.NewAlreadyExists(corev1.Resource("secrets"), secName).Status())
+			case r.Method == http.MethodGet && r.URL.Path == secItemPath:
+				cancel(wantCause)
+				writeTestJSON(w, 404, apierrors.NewNotFound(corev1.Resource("secrets"), secName).Status())
+			}
+		})
+		err := a.putOwn(ctx, app.Ref(), wantObj.DeepCopy())
+		if !errors.Is(err, wantCause) {
+			t.Fatalf("putOwn cancelled = %v, want %v", err, wantCause)
+		}
+	})
+
+	t.Run("isImmutableSecret distinguishes immutable Secrets from mutable Secrets and ConfigMaps", func(t *testing.T) {
+		t.Parallel()
+		if !isImmutableSecret(wantObj) {
+			t.Errorf("isImmutableSecret(immutable Secret) = false, want true")
+		}
+		mutableSec := wantObj.DeepCopy()
+		mutableSec.Object["immutable"] = false
+		if isImmutableSecret(mutableSec) {
+			t.Errorf("isImmutableSecret(mutable Secret) = true, want false")
+		}
+		immutableCM := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1", "kind": "ConfigMap",
+			"metadata":  map[string]any{"name": "cfg"},
+			"immutable": true,
+		}}
+		if isImmutableSecret(immutableCM) {
+			t.Errorf("isImmutableSecret(immutable ConfigMap) = true, want false")
+		}
+	})
 }

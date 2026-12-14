@@ -33,7 +33,21 @@ func EventTime(e corev1.Event) time.Time { return eventTime(e) }
 
 func RecordOf(app string) string { return recordOf(app) }
 
-func SecretOf(app string) string { return secretOf(app) }
+func ContainerSecretOf(app, container string, env map[string]model.Value) string {
+	_, hash := workloadSecretData(env)
+	if hash == "" {
+		return ""
+	}
+	return workloadSecretName(app, "container", container, hash)
+}
+
+func CronSecretOf(app, cron string, env map[string]model.Value) string {
+	_, hash := workloadSecretData(env)
+	if hash == "" {
+		return ""
+	}
+	return workloadSecretName(app, "cron", cron, hash)
+}
 
 func TLSSecret(route, host string) string { return tlsSecret(route, host) }
 

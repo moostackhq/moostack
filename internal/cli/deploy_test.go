@@ -923,6 +923,18 @@ func (o checkingOnCluster) CheckOnCluster(ctx context.Context, app model.App) er
 	return o.Orchestrator.CheckOnCluster(ctx, app)
 }
 
+type checkingOnClusterApp struct {
+	orchestrator.Orchestrator
+	check func(model.App) error
+}
+
+func (o checkingOnClusterApp) CheckOnCluster(ctx context.Context, app model.App) error {
+	if err := o.check(app); err != nil {
+		return err
+	}
+	return o.Orchestrator.CheckOnCluster(ctx, app)
+}
+
 func TestDeployChecksTheAppOnTheClusterOnceUnderTheOperationLock(t *testing.T) {
 	c, home := deployingProd(t)
 	appIn(t, asksForDefaultHosts)
@@ -1542,11 +1554,11 @@ func TestDeployReadSecretsNoStoreUnsafeStoreKeyAndNoBuildOnMissing(t *testing.T)
 }
 
 func TestDeployOfflineRefusalsEnvRemappingAndSiblingCommands(t *testing.T) {
-	t.Run("refuses 254-char container and from-inherited cron secret keys offline before connecting", func(t *testing.T) {
+	t.Run("refuses 254-char container and cron secret keys offline before connecting", func(t *testing.T) {
 		c, home := deployingProd(t)
 		docker, dockerDir := fakeDocker(t)
-		longContainerVar := strings.Repeat("V", 240)
-		longCronInheritedVar := strings.Repeat("C", 239)
+		longContainerVar := strings.Repeat("V", 254)
+		longCronVar := strings.Repeat("C", 254)
 		cases := map[string]struct {
 			yaml string
 			want string
@@ -1555,9 +1567,9 @@ func TestDeployOfflineRefusalsEnvRemappingAndSiblingCommands(t *testing.T) {
 				yaml: "name: shop\ncontainers:\n  web:\n    build: .\n    env:\n      " + longContainerVar + ": \"${secrets.S}\"\n",
 				want: "containers: web: env: " + longContainerVar + ":",
 			},
-			"cron from-inherited 254-char key": {
-				yaml: "name: shop\ncontainers:\n  web:\n    build: .\n    env:\n      " + longCronInheritedVar + ": \"${secrets.S}\"\ncron:\n  nightlyjob:\n    from: web\n    schedule: '0 3 * * *'\n    command: [run]\n",
-				want: "cron: nightlyjob: env: " + longCronInheritedVar + ":",
+			"cron 254-char key": {
+				yaml: "name: shop\ncontainers:\n  web:\n    build: .\ncron:\n  nightlyjob:\n    from: web\n    schedule: '0 3 * * *'\n    command: [run]\n    env:\n      " + longCronVar + ": \"${secrets.S}\"\n",
+				want: "cron: nightlyjob: env: " + longCronVar + ":",
 			},
 		}
 		for name, tc := range cases {
@@ -1615,6 +1627,55 @@ proxy:
 		}
 		if _, err := os.Stat(filepath.Join(dockerDir, "builds")); err == nil {
 			t.Errorf("refused deploy started a build")
+		}
+	})
+
+	t.Run("post-unlock CheckOnCluster receives unlocked secrets before builds", func(t *testing.T) {
+		c, home := deployingProd(t)
+		key := filepath.Join(home, "id_ed25519")
+		if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/main/shop"); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		storePath := filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")
+		store, err := secretstore.Unlock(storePath, secretstore.KeyOptions{Home: home, ConfigDir: filepath.Join(home, ".config"), CacheDir: filepath.Join(home, ".cache"), KeyFile: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put("API_KEY", secretstore.Secret{Value: "unlocked-value-42"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Save(); err != nil {
+			t.Fatal(err)
+		}
+		docker, dockerDir := fakeDocker(t)
+		appIn(t, "name: shop\ncontainers:\n  web:\n    build: .\n    env:\n      API_KEY: \"${secrets.API_KEY}\"\n")
+		var checkValues []string
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Stdout = &out
+		env.Docker = docker
+		env.Orchestrator = func(orchestrator.Host) orchestrator.Orchestrator {
+			return checkingOnClusterApp{
+				Orchestrator: c.orch,
+				check: func(app model.App) error {
+					val := app.Containers[0].Env["API_KEY"].Value
+					checkValues = append(checkValues, val)
+					if val == "unlocked-value-42" {
+						return errors.New("secret/shop.secrets.container.web-deadbeef0123 already exists with different data")
+					}
+					return nil
+				},
+			}
+		}
+		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y"})
+		if err == nil || !strings.Contains(err.Error(), "different data") {
+			t.Fatalf("deploy = %v, want post-unlock CheckOnCluster refusal", err)
+		}
+		if !slices.Equal(checkValues, []string{"", "unlocked-value-42"}) {
+			t.Errorf("CheckOnCluster API_KEY values = %q, want [\"\" \"unlocked-value-42\"]", checkValues)
+		}
+		if _, err := os.Stat(filepath.Join(dockerDir, "builds")); err == nil {
+			t.Errorf("post-unlock CheckOnCluster refusal still started a build")
 		}
 	})
 

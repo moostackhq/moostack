@@ -81,6 +81,7 @@ spec:
           name: api
           ports:
             - containerPort: 8080
+              name: app
           readinessProbe:
             httpGet:
               path: /up
@@ -98,8 +99,9 @@ metadata:
   namespace: acme-prod-shop
 spec:
   ports:
-    - port: 8080
-      targetPort: 8080
+    - name: p8080
+      port: 8080
+      targetPort: app
   selector:
     moostack.dev/app: shop
     moostack.dev/container: api
@@ -135,6 +137,7 @@ spec:
           name: cache
           ports:
             - containerPort: 6379
+              name: app
           readinessProbe:
             periodSeconds: 2
             tcpSocket:
@@ -151,8 +154,9 @@ metadata:
   namespace: acme-prod-shop
 spec:
   ports:
-    - port: 6379
-      targetPort: 6379
+    - name: p6379
+      port: 6379
+      targetPort: app
   selector:
     moostack.dev/app: shop
     moostack.dev/container: cache
@@ -188,6 +192,7 @@ spec:
           name: web
           ports:
             - containerPort: 8080
+              name: app
           readinessProbe:
             periodSeconds: 2
             tcpSocket:
@@ -204,8 +209,9 @@ metadata:
   namespace: acme-prod-shop
 spec:
   ports:
-    - port: 8080
-      targetPort: 8080
+    - name: p8080
+      port: 8080
+      targetPort: app
   selector:
     moostack.dev/app: shop
     moostack.dev/container: web

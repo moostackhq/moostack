@@ -81,6 +81,7 @@ spec:
           name: api
           ports:
             - containerPort: 3000
+              name: app
           readinessProbe:
             periodSeconds: 2
             tcpSocket:
@@ -97,8 +98,9 @@ metadata:
   namespace: acme-prod-shop
 spec:
   ports:
-    - port: 3000
-      targetPort: 3000
+    - name: p3000
+      port: 3000
+      targetPort: app
   selector:
     moostack.dev/app: shop
     moostack.dev/container: api
@@ -134,6 +136,7 @@ spec:
           name: web
           ports:
             - containerPort: 8080
+              name: app
           readinessProbe:
             httpGet:
               httpHeaders:
@@ -154,8 +157,9 @@ metadata:
   namespace: acme-prod-shop
 spec:
   ports:
-    - port: 8080
-      targetPort: 8080
+    - name: p8080
+      port: 8080
+      targetPort: app
   selector:
     moostack.dev/app: shop
     moostack.dev/container: web

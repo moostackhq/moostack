@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -125,6 +126,23 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 			kind, name, _ := strings.Cut(entry, "/")
 			kind, _, _ = strings.Cut(kind, ".")
 			return plan{}, fmt.Errorf("%s/%s is being deleted; deploy %s once it is gone", strings.ToLower(kind), name, app.Name)
+		}
+	}
+	for _, o := range own {
+		if !isImmutableSecret(o) {
+			continue
+		}
+		if _, ok := there[recorded(o)]; !ok {
+			continue
+		}
+		live, err := a.live(ctx, o)
+		if err != nil {
+			return plan{}, err
+		}
+		if live != nil {
+			if err := verifyImmutableSecret(app.Ref(), o, live); err != nil {
+				return plan{}, err
+			}
 		}
 	}
 	return p, nil
@@ -820,7 +838,7 @@ func (a *api) apply(ctx context.Context, app model.App, space *unstructured.Unst
 		if has(planned, entry) {
 			continue
 		}
-		uid, err := a.recordedUID(ctx, ns, entry)
+		uid, err := a.recordedUID(ctx, app.Ref(), entry)
 		if err != nil {
 			return fmt.Errorf("reading %s's %s, which it no longer has: %w", app.Name, entry, err)
 		}
@@ -1035,13 +1053,135 @@ func (a *api) asApplied(ctx context.Context, r dynamic.ResourceInterface, o *uns
 
 var errObjectTerminating = errors.New("is being deleted")
 
+func terminatingErr(o *unstructured.Unstructured, app model.AppRef) error {
+	return fmt.Errorf("%s %w; deploy %s once it is gone", kindAndName(o), errObjectTerminating, app.Name)
+}
+
 func (a *api) putOwn(ctx context.Context, app model.AppRef, o *unstructured.Unstructured) error {
+	if isImmutableSecret(o) {
+		return a.putImmutableSecret(ctx, app, o)
+	}
 	return a.put(ctx, o, func(live *unstructured.Unstructured) error {
 		if live.GetDeletionTimestamp() == nil {
 			return nil
 		}
-		return fmt.Errorf("%s %w; deploy %s once it is gone", kindAndName(o), errObjectTerminating, app.Name)
+		return terminatingErr(o, app)
 	})
+}
+
+func isImmutableSecret(o *unstructured.Unstructured) bool {
+	if o.GetAPIVersion() != "v1" || o.GetKind() != "Secret" {
+		return false
+	}
+	immutable, found, err := unstructured.NestedBool(o.Object, "immutable")
+	return err == nil && found && immutable
+}
+
+func (a *api) putImmutableSecret(ctx context.Context, app model.AppRef, o *unstructured.Unstructured) error {
+	r, err := a.resource(ctx, o)
+	if err != nil {
+		return err
+	}
+	for makes := 0; ; {
+		made := o.DeepCopy()
+		made.SetUID("")
+		made.SetResourceVersion("")
+		_, err := r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager})
+		if err == nil {
+			return nil
+		}
+		if !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("%s: %w", kindAndName(o), err)
+		}
+		live, err := a.live(ctx, o)
+		if err != nil {
+			return err
+		}
+		if live != nil {
+			return verifyImmutableSecret(app, o, live)
+		}
+		if makes++; makes > 5 {
+			return fmt.Errorf("%s: another keeps deleting it", kindAndName(o))
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s: %w", kindAndName(o), context.Cause(ctx))
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func verifyImmutableSecret(app model.AppRef, want, live *unstructured.Unstructured) error {
+	if live.GetDeletionTimestamp() != nil {
+		return terminatingErr(want, app)
+	}
+	if !ownedBy(app, live) {
+		return fmt.Errorf("%s isn't %s's", kindAndName(want), app.Name)
+	}
+	immutable, found, err := unstructured.NestedBool(live.Object, "immutable")
+	if err != nil || !found || !immutable {
+		return fmt.Errorf("%s isn't immutable", kindAndName(want))
+	}
+	liveType, _, err := unstructured.NestedString(live.Object, "type")
+	wantType, _, _ := unstructured.NestedString(want.Object, "type")
+	if err != nil || (liveType != "" && liveType != wantType) {
+		return fmt.Errorf("%s has type %q, want %q", kindAndName(want), liveType, wantType)
+	}
+	if !secretDataEqual(want, live) {
+		return fmt.Errorf("%s already exists with different data", kindAndName(want))
+	}
+	return nil
+}
+
+func secretDataEqual(want, live *unstructured.Unstructured) bool {
+	if sd, found, err := unstructured.NestedFieldNoCopy(live.Object, "stringData"); err != nil || (found && sd != nil) {
+		return false
+	}
+	wantData, ok := decodeSecretData(want.Object)
+	if !ok {
+		return false
+	}
+	liveData, ok := decodeSecretData(live.Object)
+	if !ok {
+		return false
+	}
+	if len(wantData) != len(liveData) {
+		return false
+	}
+	for k, wb := range wantData {
+		lb, exists := liveData[k]
+		if !exists || !bytes.Equal(wb, lb) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeSecretData(obj map[string]any) (map[string][]byte, bool) {
+	raw, found, err := unstructured.NestedFieldNoCopy(obj, "data")
+	if err != nil {
+		return nil, false
+	}
+	if !found || raw == nil {
+		return map[string][]byte{}, true
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string][]byte, len(m))
+	for k, v := range m {
+		s, ok := v.(string)
+		if !ok {
+			return nil, false
+		}
+		b, err := base64.StdEncoding.DecodeString(s)
+		if err != nil {
+			return nil, false
+		}
+		out[k] = b
+	}
+	return out, true
 }
 
 func union(entries, more []string) []string {
@@ -1144,7 +1284,7 @@ func (a *api) deleteRecorded(ctx context.Context, namespace, entry string, uid t
 	return err
 }
 
-func (a *api) recordedUID(ctx context.Context, namespace, entry string) (types.UID, error) {
+func (a *api) recordedUID(ctx context.Context, app model.AppRef, entry string) (types.UID, error) {
 	kind, object, _ := strings.Cut(entry, "/")
 	mapping, err := a.mapping(ctx, schema.ParseGroupKind(kind))
 	if meta.IsNoMatchError(err) {
@@ -1153,12 +1293,15 @@ func (a *api) recordedUID(ctx context.Context, namespace, entry string) (types.U
 	if err != nil {
 		return "", err
 	}
-	o, err := a.listed.Resource(mapping.Resource).Namespace(namespace).Get(ctx, object, metav1.GetOptions{})
+	o, err := a.listed.Resource(mapping.Resource).Namespace(namespaceOf(app)).Get(ctx, object, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
+	}
+	if !ownedBy(app, o) {
+		return "", nil
 	}
 	return o.GetUID(), nil
 }

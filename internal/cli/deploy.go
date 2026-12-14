@@ -220,7 +220,20 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		checking.Fail()
 		return fmt.Errorf("app %s on %s changed meanwhile; run again", spec.Ref, d.Cluster.Ref)
 	}
-	if err := orch.CheckOnCluster(ctx, planned); err != nil {
+	checked := planned
+	if len(spec.Secrets) > 0 {
+		checked, err = spec.Resolve(deployfile.ResolveInput{
+			Domain:          d.Cluster.Domain,
+			ContainerImages: placeholders.containers,
+			CronImages:      placeholders.cron,
+			Secrets:         secrets,
+		})
+		if err != nil {
+			checking.Fail()
+			return deployfile.FormatError(err)
+		}
+	}
+	if err := orch.CheckOnCluster(ctx, checked); err != nil {
 		checking.Fail()
 		return deployfile.FormatError(err)
 	}

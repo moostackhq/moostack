@@ -1,7 +1,9 @@
 package k3s
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"net/netip"
 	"slices"
 	"strings"
@@ -149,7 +151,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			"K": {Value: envVal},
 			"S": {Value: cmdArg, Secret: true},
 		}
-		if envVal != "K" && envVal != "S" && model.CheckEnvName(envVal) == nil && len(containerSecretKey("web", envVal)) <= maxSecretKey {
+		if envVal != "K" && envVal != "S" && model.CheckEnvName(envVal) == nil && len(envVal) <= maxSecretKey {
 			env[envVal] = model.Value{Value: cmdArg, Secret: true}
 		}
 		container := model.Container{
@@ -185,9 +187,9 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if err != nil {
 			t.Fatalf("parse(objs.own) for env=%q cmd=%q: %v\n%s", envVal, cmdArg, err, objs.own)
 		}
-		wantDocs := 4
+		wantDocs := 5
 		if hasVol {
-			wantDocs = 5
+			wantDocs = 6
 		}
 		if len(parsed) != wantDocs {
 			t.Fatalf("len(parsed) = %d, want %d", len(parsed), wantDocs)
@@ -195,18 +197,33 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if parsed[0].GetKind() != "NetworkPolicy" || parsed[0].GetName() != "web.default" {
 			t.Fatalf("parsed[0] = %s/%s, want NetworkPolicy/web.default", parsed[0].GetKind(), parsed[0].GetName())
 		}
-		secData := parsed[1].Object["data"].(map[string]any)
-		wantSec := map[string]string{
-			containerSecretKey("web", "S"):    cmdArg,
-			cronSecretKey("nightly", "S"):     cmdArg,
+		wantContainerSecName := ContainerSecretOf("web", "web", env)
+		wantCronSecName := CronSecretOf("web", "nightly", app.Cron[0].Env)
+		if parsed[1].GetKind() != "Secret" || parsed[1].GetName() != wantContainerSecName {
+			t.Fatalf("parsed[1] = %s/%s, want Secret/%s", parsed[1].GetKind(), parsed[1].GetName(), wantContainerSecName)
 		}
-		if envVal != "K" && envVal != "S" && model.CheckEnvName(envVal) == nil && len(containerSecretKey("web", envVal)) <= maxSecretKey {
-			wantSec[containerSecretKey("web", envVal)] = cmdArg
+		if parsed[2].GetKind() != "Secret" || parsed[2].GetName() != wantCronSecName {
+			t.Fatalf("parsed[2] = %s/%s, want Secret/%s", parsed[2].GetKind(), parsed[2].GetName(), wantCronSecName)
 		}
-		for k, v := range wantSec {
-			if raw, ok := secData[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(v)) {
-				t.Errorf("secret[%q] = %#v, want base64(%q)", k, secData[k], v)
+		if imm, ok, _ := unstructured.NestedBool(parsed[1].Object, "immutable"); !ok || !imm {
+			t.Errorf("container Secret immutable = (%v, %t), want true", imm, ok)
+		}
+		if imm, ok, _ := unstructured.NestedBool(parsed[2].Object, "immutable"); !ok || !imm {
+			t.Errorf("cron Secret immutable = (%v, %t), want true", imm, ok)
+		}
+		containerSecData := parsed[1].Object["data"].(map[string]any)
+		wantContainerSec := map[string]string{"S": cmdArg}
+		if envVal != "K" && envVal != "S" && model.CheckEnvName(envVal) == nil && len(envVal) <= maxSecretKey {
+			wantContainerSec[envVal] = cmdArg
+		}
+		for k, v := range wantContainerSec {
+			if raw, ok := containerSecData[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(v)) {
+				t.Errorf("container secret[%q] = %#v, want base64(%q)", k, containerSecData[k], v)
 			}
+		}
+		cronSecData := parsed[2].Object["data"].(map[string]any)
+		if raw, ok := cronSecData["S"].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(cmdArg)) {
+			t.Errorf("cron secret[S] = %#v, want base64(%q)", cronSecData["S"], cmdArg)
 		}
 		dep := parsed[len(parsed)-2]
 		depSpec := dep.Object["spec"].(map[string]any)
@@ -239,7 +256,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if gotS == nil || gotS["value"] != nil {
 			t.Errorf("secret env S leaked plaintext value: %#v", gotS)
 		}
-		if ref, _ := gotS["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any); ref["key"] != containerSecretKey("web", "S") {
+		if ref, _ := gotS["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any); ref["name"] != wantContainerSecName || ref["key"] != "S" {
 			t.Errorf("secret env S secretKeyRef = %#v", gotS["valueFrom"])
 		}
 		if got := c["command"].([]any)[2]; got != cmdArg {
@@ -260,7 +277,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			t.Errorf("cron args[1] = %#v, want %q", got, cmdArg)
 		}
 		var rawSec strings.Builder
-		writeDoc(&rawSec, secret(model.App{Project: "acme", Environment: "prod", Name: "web"}, map[string]string{envVal: base64.StdEncoding.EncodeToString([]byte(cmdArg))}))
+		writeDoc(&rawSec, workloadSecret(model.App{Project: "acme", Environment: "prod", Name: "web"}, "web.secrets.container.web-0123456789ab", map[string]string{envVal: base64.StdEncoding.EncodeToString([]byte(cmdArg))}))
 		parsedSec, err := parse(rawSec.String())
 		if err != nil || len(parsedSec) != 1 {
 			t.Fatalf("parse(secret(%q)): %v\n%s", envVal, err, rawSec.String())
@@ -273,16 +290,33 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 }
 
 func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
+	scalarB64 := func(b64 string) string {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			t.Fatalf("decode %q: %v", b64, err)
+		}
+		return string(raw)
+	}
+	wantPlain := map[string]string{
+		"yes":   scalarB64("null"),
+		"no":    scalarB64("true"),
+		"on":    scalarB64("0404"),
+		"off":   scalarB64("1234"),
+		"true":  scalarB64("1e10"),
+		"false": scalarB64("0x10"),
+		"null":  scalarB64("0o10"),
+	}
+	env := make(map[string]model.Value, len(wantPlain))
+	for k, v := range wantPlain {
+		env[k] = model.Value{Value: v, Secret: true}
+	}
 	app := model.App{
 		Project:     "acme",
 		Environment: "prod",
 		Name:        "web",
 		Containers: []model.Container{{
 			Name: "web", Image: "nginx:1", Replicas: 1,
-			Env: map[string]model.Value{
-				"yes": {Value: "v3", Secret: true},
-				"no":  {Value: "v4", Secret: true},
-			},
+			Env: env,
 		}},
 	}
 	objs, err := objectsOf(app)
@@ -297,7 +331,7 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 		t.Fatalf("len(parsed) = %d, want 3", len(parsed))
 	}
 	data := parsed[1].Object["data"].(map[string]any)
-	for k, want := range map[string]string{"container.web.yes": "v3", "container.web.no": "v4"} {
+	for k, want := range wantPlain {
 		if raw, ok := data[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
 			t.Errorf("secret %q = %#v, want base64(%q)\n%s", k, data[k], want, objs.own)
 		}
@@ -309,7 +343,7 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 		"no":   base64.StdEncoding.EncodeToString([]byte("v4")),
 	}
 	var buf strings.Builder
-	writeDoc(&buf, secret(model.App{Project: "acme", Environment: "prod", Name: "web"}, special))
+	writeDoc(&buf, workloadSecret(model.App{Project: "acme", Environment: "prod", Name: "web"}, "web.secrets.container.web-0123456789ab", special))
 	parsedSec, err := parse(buf.String())
 	if err != nil || len(parsedSec) != 1 {
 		t.Fatalf("parse(secret): %v\n%s", err, buf.String())
@@ -519,8 +553,9 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 		t.Errorf("CronJob env[0] = %v", gotEnv)
 	}
 	secRef := gotEnv[1].(map[string]any)["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
-	if gotEnv[1].(map[string]any)["name"] != "TOKEN" || secRef["name"] != "shop.secrets" || secRef["key"] != "cron.web.TOKEN" {
-		t.Errorf("CronJob env[1] = %v", gotEnv[1])
+	wantShopCronSec := CronSecretOf("shop", "web", app.Cron[0].Env)
+	if gotEnv[1].(map[string]any)["name"] != "TOKEN" || secRef["name"] != wantShopCronSec || secRef["key"] != "TOKEN" {
+		t.Errorf("CronJob env[1] = %v, want secretKeyRef %s/TOKEN", gotEnv[1], wantShopCronSec)
 	}
 	gotMounts := c["volumeMounts"].([]any)
 	gotVols := podSpec["volumes"].([]any)
@@ -545,8 +580,9 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 	if err != nil {
 		t.Fatalf("parse(cronOnly): %v", err)
 	}
-	if len(coParsed) != 4 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != "nightly.default" || coParsed[1].GetKind() != "Secret" || coParsed[1].GetName() != "nightly.secrets" || coParsed[2].GetKind() != "PersistentVolumeClaim" || coParsed[2].GetName() != "backups" || coParsed[3].GetKind() != "CronJob" || coParsed[3].GetName() != "backup" {
-		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/nightly.default, Secret, PVC/backups, CronJob/backup", coParsed)
+	wantCronOnlySec := CronSecretOf("nightly", "backup", cronOnly.Cron[0].Env)
+	if len(coParsed) != 4 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != "nightly.default" || coParsed[1].GetKind() != "Secret" || coParsed[1].GetName() != wantCronOnlySec || coParsed[2].GetKind() != "PersistentVolumeClaim" || coParsed[2].GetName() != "backups" || coParsed[3].GetKind() != "CronJob" || coParsed[3].GetName() != "backup" {
+		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/nightly.default, Secret/%s, PVC/backups, CronJob/backup", coParsed, wantCronOnlySec)
 	}
 	coC := coParsed[3].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 	if coSC := coC["securityContext"].(map[string]any); coSC["runAsUser"] != float64(0) || coSC["runAsGroup"] != nil {
@@ -571,12 +607,16 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 		if err != nil {
 			t.Fatalf("parse: %v", err)
 		}
-		if len(parsed) != 3 || parsed[0].GetKind() != "NetworkPolicy" || parsed[1].GetKind() != "Secret" || parsed[1].GetName() != "nightly.secrets" {
-			t.Fatalf("objects = %v, want NetworkPolicy/nightly.default, Secret/nightly.secrets, and CronJob/backup", parsed)
+		wantCronSec := CronSecretOf("nightly", "backup", app.Cron[0].Env)
+		if len(parsed) != 3 || parsed[0].GetKind() != "NetworkPolicy" || parsed[1].GetKind() != "Secret" || parsed[1].GetName() != wantCronSec {
+			t.Fatalf("objects = %v, want NetworkPolicy/nightly.default, Secret/%s, and CronJob/backup", parsed, wantCronSec)
+		}
+		if imm, ok, _ := unstructured.NestedBool(parsed[1].Object, "immutable"); !ok || !imm {
+			t.Errorf("Secret immutable = (%v, %t), want true", imm, ok)
 		}
 		data := parsed[1].Object["data"].(map[string]any)
-		if got, ok := data["cron.backup.KEY"].(string); !ok || got != "" {
-			t.Errorf("data[cron.backup.KEY] = %#v, want empty string", data["cron.backup.KEY"])
+		if got, ok := data["KEY"].(string); !ok || got != "" {
+			t.Errorf("data[KEY] = %#v, want empty string", data["KEY"])
 		}
 	})
 
@@ -612,10 +652,13 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 		if err != nil {
 			t.Fatalf("parse: %v", err)
 		}
-		var secData map[string]any
+		secByName := map[string]map[string]any{}
 		for _, doc := range parsed {
 			if doc.GetKind() == "Secret" {
-				secData = doc.Object["data"].(map[string]any)
+				if imm, ok, _ := unstructured.NestedBool(doc.Object, "immutable"); !ok || !imm {
+					t.Errorf("Secret/%s immutable = (%v, %t), want true", doc.GetName(), imm, ok)
+				}
+				secByName[doc.GetName()] = doc.Object["data"].(map[string]any)
 				continue
 			}
 			var raw strings.Builder
@@ -624,47 +667,70 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 				t.Fatalf("%s/%s leaked secret sentinel", doc.GetKind(), doc.GetName())
 			}
 		}
-		wantDecoded := map[string]string{
-			"container.web.TOKEN":   sentinel + "-$(PLAIN)-${secrets.X}-$$9.99\x00\nline",
-			"container.web.NUM":     "0404",
-			"container.web.BOOL":    "true",
-			"container.web.NULLSTR": "null",
-			"container.web.DIGITS":  "1234",
-			"cron.web.TOKEN":        sentinel + "-cron",
+		wantContainerSec := ContainerSecretOf("shop", "web", app.Containers[0].Env)
+		wantCronSec := CronSecretOf("shop", "web", app.Cron[0].Env)
+		wantDecoded := map[string]map[string]string{
+			wantContainerSec: {
+				"TOKEN":   sentinel + "-$(PLAIN)-${secrets.X}-$$9.99\x00\nline",
+				"NUM":     "0404",
+				"BOOL":    "true",
+				"NULLSTR": "null",
+				"DIGITS":  "1234",
+			},
+			wantCronSec: {
+				"TOKEN": sentinel + "-cron",
+			},
 		}
-		for k, want := range wantDecoded {
-			b64, ok := secData[k].(string)
+		if len(secByName) != len(wantDecoded) {
+			t.Fatalf("emitted %d secrets, want %d", len(secByName), len(wantDecoded))
+		}
+		for secName, wantEntries := range wantDecoded {
+			secData, ok := secByName[secName]
 			if !ok {
-				t.Fatalf("Secret.data[%q] missing or non-string: %#v", k, secData[k])
+				t.Fatalf("missing Secret/%s", secName)
 			}
-			got, err := base64.StdEncoding.DecodeString(b64)
-			if err != nil || string(got) != want {
-				t.Errorf("Secret.data[%q] decoded = %q (%v), want %q", k, string(got), err, want)
+			if len(secData) != len(wantEntries) {
+				t.Errorf("Secret/%s has %d keys, want %d", secName, len(secData), len(wantEntries))
+			}
+			for k, want := range wantEntries {
+				b64, ok := secData[k].(string)
+				if !ok {
+					t.Fatalf("Secret/%s data[%q] missing or non-string: %#v", secName, k, secData[k])
+				}
+				got, err := base64.StdEncoding.DecodeString(b64)
+				if err != nil || string(got) != want {
+					t.Errorf("Secret/%s data[%q] decoded = %q (%v), want %q", secName, k, string(got), err, want)
+				}
 			}
 		}
 	})
 
-	t.Run("secretsHash is injective across quoting boundaries invalid utf8 and template changes", func(t *testing.T) {
-		h1 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "1\"\nB=\"2", Secret: true}}})
-		h2 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "1", Secret: true}, "B": {Value: "2", Secret: true}}})
+	t.Run("workloadSecretData hash is deterministic and injective across quoting boundaries invalid utf8 and template changes", func(t *testing.T) {
+		_, h1 := workloadSecretData(map[string]model.Value{"A": {Value: "1\"\nB=\"2", Secret: true}})
+		_, h2 := workloadSecretData(map[string]model.Value{"A": {Value: "1", Secret: true}, "B": {Value: "2", Secret: true}})
 		if h1 == h2 {
-			t.Errorf("secretsHash collided across quoting boundary: %s", h1)
+			t.Errorf("workloadSecretData hash collided across quoting boundary: %s", h1)
 		}
-		h3 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "https://a.example.com/?k=s", Secret: true}}})
-		h4 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "https://b.example.com/?k=s", Secret: true}}})
+		_, h3 := workloadSecretData(map[string]model.Value{"A": {Value: "https://a.example.com/?k=s", Secret: true}})
+		_, h4 := workloadSecretData(map[string]model.Value{"A": {Value: "https://b.example.com/?k=s", Secret: true}})
 		if h3 == h4 {
-			t.Errorf("secretsHash did not change on template-only change: %s", h3)
+			t.Errorf("workloadSecretData hash did not change on template-only change: %s", h3)
 		}
-		h5 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "\xff", Secret: true}}})
-		h6 := secretsHash(model.Container{Env: map[string]model.Value{"A": {Value: "\xef\xbf\xbd", Secret: true}}})
+		_, h5 := workloadSecretData(map[string]model.Value{"A": {Value: "\xff", Secret: true}})
+		_, h6 := workloadSecretData(map[string]model.Value{"A": {Value: "\xef\xbf\xbd", Secret: true}})
 		if h5 == h6 {
-			t.Errorf("secretsHash collided between raw invalid UTF-8 and replacement rune: %s", h5)
+			t.Errorf("workloadSecretData hash collided between raw invalid UTF-8 and replacement rune: %s", h5)
+		}
+		_, hPlain := workloadSecretData(map[string]model.Value{"A": {Value: "1", Secret: true}, "PLAIN": {Value: "x"}})
+		_, hNoPlain := workloadSecretData(map[string]model.Value{"A": {Value: "1", Secret: true}})
+		if hPlain != hNoPlain || len(hPlain) != 12 {
+			t.Errorf("workloadSecretData hash affected by non-secret env or wrong length: %q vs %q", hPlain, hNoPlain)
 		}
 	})
 
 	t.Run("checkSecretKeys orders multiple errors deterministically without echoing secret value and allows long cron plain env", func(t *testing.T) {
-		tooLongA := "A_" + strings.Repeat("X", 250)
-		tooLongB := "B_" + strings.Repeat("X", 250)
+		tooLongA := "A_" + strings.Repeat("X", 252)
+		tooLongB := "B_" + strings.Repeat("X", 252)
 		app := model.App{
 			Project: "acme", Environment: "prod", Name: "shop",
 			Containers: []model.Container{{
@@ -900,6 +966,171 @@ func TestUniqueIPv4AndNetworkPolicyYAMLSpecialWords(t *testing.T) {
 	for side, labels := range map[string]map[string]any{"ingress": inLabels, "egress": outLabels} {
 		if labels[projectLabel] != "no" || labels[environmentLabel] != "on" {
 			t.Errorf("%s same-env labels = %#v, want project=no environment=on", side, labels)
+		}
+	}
+}
+
+func TestPerWorkloadImmutableSecretsAndNamedPorts(t *testing.T) {
+	t.Parallel()
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{
+			{
+				Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 2,
+				PreStart: &model.Command{Command: []string{"migrate"}},
+				Env: map[string]model.Value{
+					"DB_PASS": {Value: "p2", Secret: true},
+					"API_KEY": {Value: "p1", Secret: true},
+					"PLAIN":   {Value: "visible"},
+				},
+			},
+			{
+				Name: "worker", Image: "example.test/worker:1", Replicas: 1,
+				Env: map[string]model.Value{"MODE": {Value: "fast"}},
+			},
+		},
+		Cron: []model.Cron{
+			{
+				Name: "web", Image: "example.test/cron:1", Schedule: "0 3 * * *",
+				Env: map[string]model.Value{"TOKEN": {Value: "cron-val", Secret: true}},
+			},
+			{
+				Name: "cleanup", Image: "example.test/cleanup:1", Schedule: "0 4 * * *",
+				Env: map[string]model.Value{"DRY_RUN": {Value: "1"}},
+			},
+		},
+	}
+
+	webSum := sha256.Sum256([]byte("API_KEY=\"p1\"\nDB_PASS=\"p2\"\n"))
+	wantWebSecret := "shop.secrets.container.web-" + hex.EncodeToString(webSum[:6])
+	cronSum := sha256.Sum256([]byte("TOKEN=\"cron-val\"\n"))
+	wantCronSecret := "shop.secrets.cron.web-" + hex.EncodeToString(cronSum[:6])
+
+	objs, err := objectsOf(app)
+	if err != nil {
+		t.Fatalf("objectsOf: %v", err)
+	}
+	parsed, err := parse(objs.own)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+
+	secrets := map[string]*unstructured.Unstructured{}
+	deps := map[string]*unstructured.Unstructured{}
+	svcs := map[string]*unstructured.Unstructured{}
+	crons := map[string]*unstructured.Unstructured{}
+	for _, o := range parsed {
+		switch o.GetKind() {
+		case "Secret":
+			secrets[o.GetName()] = o
+		case "Deployment":
+			deps[o.GetName()] = o
+		case "Service":
+			svcs[o.GetName()] = o
+		case "CronJob":
+			crons[o.GetName()] = o
+		}
+	}
+
+	if len(secrets) != 2 {
+		t.Fatalf("emitted %d secrets (%v), want 2 (%s, %s)", len(secrets), secrets, wantWebSecret, wantCronSecret)
+	}
+	for name, wantData := range map[string]map[string]string{
+		wantWebSecret:  {"API_KEY": "p1", "DB_PASS": "p2"},
+		wantCronSecret: {"TOKEN": "cron-val"},
+	} {
+		s, ok := secrets[name]
+		if !ok {
+			t.Fatalf("missing Secret %s", name)
+		}
+		if imm, ok, _ := unstructured.NestedBool(s.Object, "immutable"); !ok || !imm {
+			t.Errorf("Secret %s immutable = (%v, %t), want true", name, imm, ok)
+		}
+		if s.GetLabels()[appLabel] != "shop" || len(s.GetLabels()) != 1 {
+			t.Errorf("Secret %s labels = %v, want {%s: shop}", name, s.GetLabels(), appLabel)
+		}
+		data, _, _ := unstructured.NestedStringMap(s.Object, "data")
+		if len(data) != len(wantData) {
+			t.Errorf("Secret %s data keys = %v, want %v", name, data, wantData)
+		}
+		for k, wantVal := range wantData {
+			raw, err := base64.StdEncoding.DecodeString(data[k])
+			if err != nil || string(raw) != wantVal {
+				t.Errorf("Secret %s data[%s] = %q (%v), want %q", name, k, string(raw), err, wantVal)
+			}
+		}
+	}
+
+	webDep := deps["web"]
+	if ann, found, _ := unstructured.NestedStringMap(webDep.Object, "spec", "template", "metadata", "annotations"); found && len(ann) > 0 {
+		t.Errorf("web Deployment pod template carries annotations %v, want none", ann)
+	}
+	webSpec, _, _ := unstructured.NestedMap(webDep.Object, "spec", "template", "spec")
+	for _, field := range []string{"containers", "initContainers"} {
+		ctr := webSpec[field].([]any)[0].(map[string]any)
+		for _, item := range ctr["env"].([]any) {
+			m := item.(map[string]any)
+			if m["name"] == "API_KEY" || m["name"] == "DB_PASS" {
+				ref := m["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
+				if ref["name"] != wantWebSecret || ref["key"] != m["name"] {
+					t.Errorf("web %s env %s secretKeyRef = %v, want %s/%s", field, m["name"], ref, wantWebSecret, m["name"])
+				}
+			}
+		}
+	}
+	mainCtr := webSpec["containers"].([]any)[0].(map[string]any)
+	ports := mainCtr["ports"].([]any)
+	if len(ports) != 1 {
+		t.Fatalf("web container ports = %v, want 1", ports)
+	}
+	p0 := ports[0].(map[string]any)
+	if p0["name"] != "app" || p0["containerPort"] != int64(8080) && p0["containerPort"] != float64(8080) {
+		t.Errorf("web container port = %#v, want name=app containerPort=8080", p0)
+	}
+
+	webSvc := svcs["web"]
+	svcPorts, _, _ := unstructured.NestedSlice(webSvc.Object, "spec", "ports")
+	if len(svcPorts) != 1 {
+		t.Fatalf("web Service ports = %v, want 1", svcPorts)
+	}
+	sp0 := svcPorts[0].(map[string]any)
+	if sp0["name"] != "p8080" || (sp0["port"] != int64(8080) && sp0["port"] != float64(8080)) || sp0["targetPort"] != "app" {
+		t.Errorf("web Service port = %#v, want name=p8080 port=8080 targetPort=app", sp0)
+	}
+	if _, ok := svcs["worker"]; ok {
+		t.Errorf("worker container without port unexpectedly emitted a Service")
+	}
+
+	cronWeb := crons["web"]
+	cronCtr, _, _ := unstructured.NestedSlice(cronWeb.Object, "spec", "jobTemplate", "spec", "template", "spec", "containers")
+	cronEnv := cronCtr[0].(map[string]any)["env"].([]any)[0].(map[string]any)
+	cronRef := cronEnv["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
+	if cronRef["name"] != wantCronSecret || cronRef["key"] != "TOKEN" {
+		t.Errorf("cron web env TOKEN secretKeyRef = %v, want %s/TOKEN", cronRef, wantCronSecret)
+	}
+
+	for _, port := range []int{1, 65535} {
+		boundaryApp := model.App{
+			Project: "acme", Environment: "prod", Name: "ports",
+			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: port, Replicas: 1}},
+		}
+		bObjs, err := objectsOf(boundaryApp)
+		if err != nil {
+			t.Fatalf("objectsOf(port=%d): %v", port, err)
+		}
+		bParsed, err := parse(bObjs.own)
+		if err != nil {
+			t.Fatalf("parse(port=%d): %v", port, err)
+		}
+		wantSvcPortName := servicePortName(port)
+		for _, o := range bParsed {
+			if o.GetKind() == "Service" {
+				ps, _, _ := unstructured.NestedSlice(o.Object, "spec", "ports")
+				p := ps[0].(map[string]any)
+				if p["name"] != wantSvcPortName || p["targetPort"] != "app" {
+					t.Errorf("port %d Service port = %#v, want name=%s targetPort=app", port, p, wantSvcPortName)
+				}
+			}
 		}
 	}
 }
