@@ -1,4 +1,55 @@
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    moostack.dev/app: drupal
+  name: drupal.default
+  namespace: acme-prod-drupal
+spec:
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              moostack.dev/environment: prod
+              moostack.dev/project: acme
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.42.0.0/16
+              - 10.43.0.0/16
+              - 169.254.0.0/16
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              moostack.dev/environment: prod
+              moostack.dev/project: acme
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
 apiVersion: v1
 data:
   container.db.MARIADB_PASSWORD: cA==
@@ -79,6 +130,7 @@ spec:
         moostack.dev/app: drupal
         moostack.dev/container: db
     spec:
+      automountServiceAccountToken: false
       containers:
         - env:
             - name: MARIADB_PASSWORD
@@ -148,6 +200,7 @@ spec:
         moostack.dev/app: drupal
         moostack.dev/container: web
     spec:
+      automountServiceAccountToken: false
       containers:
         - env:
             - name: DB_PASSWORD
@@ -250,6 +303,7 @@ spec:
         moostack.dev/app: drupal
         moostack.dev/container: probe
     spec:
+      automountServiceAccountToken: false
       containers:
         - image: example.test/probe:1
           name: probe
@@ -305,6 +359,7 @@ spec:
             moostack.dev/app: drupal
             moostack.dev/cron: drupal
         spec:
+          automountServiceAccountToken: false
           containers:
             - args:
                 - drush
@@ -359,6 +414,7 @@ spec:
             moostack.dev/app: drupal
             moostack.dev/cron: report
         spec:
+          automountServiceAccountToken: false
           containers:
             - args:
                 - drush

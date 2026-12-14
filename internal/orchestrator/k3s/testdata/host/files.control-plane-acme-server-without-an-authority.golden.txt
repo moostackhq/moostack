@@ -52,7 +52,7 @@ apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
   name: moostack-addresses
-  namespace: kube-system
+  namespace: moostack-system
 spec:
   secretName: moostack-addresses-tls
   issuerRef:
@@ -65,7 +65,7 @@ apiVersion: traefik.io/v1alpha1
 kind: TLSStore
 metadata:
   name: default
-  namespace: kube-system
+  namespace: moostack-system
 spec:
   defaultCertificate:
     secretName: moostack-addresses-tls
@@ -102,6 +102,89 @@ spec:
       - http01:
           ingress:
             ingressClassName: traefik
+
+==> /var/lib/rancher/k3s/server/manifests/moostack-system.yaml <==
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: moostack-system
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: moostack-system-default-deny
+  namespace: moostack-system
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: moostack-console
+  namespace: moostack-system
+spec:
+  podSelector:
+    matchLabels:
+      app: moostack-console
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.2/32
+      ports:
+        - protocol: TCP
+          port: 6443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: moostack-http01-solver
+  namespace: moostack-system
+spec:
+  podSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: "true"
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8089
 
 ==> /var/lib/rancher/k3s/server/manifests/moostack-traefik-config.yaml <==
 apiVersion: helm.cattle.io/v1

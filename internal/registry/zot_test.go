@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,5 +80,17 @@ func TestZotsUninstallWaitsForARunningInstall(t *testing.T) {
 	m := regexp.MustCompile(`pgrep -f '([^']+)'`).FindStringSubmatch(registry.ZotUninstallScript)
 	if install := registry.ZotScript("amd64", netip.MustParseAddr("10.0.0.2")); m == nil || !regexp.MustCompile(m[1]).MatchString(install) {
 		t.Errorf("the uninstall's pgrep pattern %q doesn't match the install's command line:\n%s", m, install)
+	}
+}
+
+func TestZotDeniesOverlayCIDRInServiceUnit(t *testing.T) {
+	got := registry.ZotScript("amd64", netip.MustParseAddr("10.0.0.2"))
+	_, afterService, ok := strings.Cut(got, "[Service]\n")
+	if !ok {
+		t.Fatalf("missing [Service] section:\n%s", got)
+	}
+	serviceSection, _, _ := strings.Cut(afterService, "\n[Install]\n")
+	if !slices.Contains(strings.Split(serviceSection, "\n"), "IPAddressDeny=10.42.0.0/16") {
+		t.Errorf("[Service] lacks exact IPAddressDeny=10.42.0.0/16 line:\n%s", serviceSection)
 	}
 }

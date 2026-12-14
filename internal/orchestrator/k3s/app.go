@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -53,10 +54,10 @@ const (
 	maxSecretKey = 253
 )
 
-var ownNamespaces = []string{"default", "cert-manager"}
+var ownNamespaces = []string{"default", "cert-manager", consoleNamespace}
 
 func ownNamespace(name string) bool {
-	return strings.HasPrefix(name, "kube-") || slices.Contains(ownNamespaces, name)
+	return strings.HasPrefix(name, "kube-") || strings.HasPrefix(name, consoleNamespace+"-") || slices.Contains(ownNamespaces, name)
 }
 
 func namespaceOf(app model.AppRef) string { return app.Project + "-" + app.Environment + "-" + app.Name }
@@ -65,8 +66,9 @@ func namespaceLabels(app model.AppRef) map[string]string {
 	return map[string]string{projectLabel: app.Project, environmentLabel: app.Environment, appLabel: app.Name}
 }
 
-func secretOf(app string) string { return app + ".secrets" }
-func recordOf(app string) string { return app + ".objects" }
+func secretOf(app string) string        { return app + ".secrets" }
+func recordOf(app string) string        { return app + ".objects" }
+func networkPolicyOf(app string) string { return app + ".default" }
 
 func containerSecretKey(container, variable string) string {
 	return "container." + container + "." + variable
@@ -394,7 +396,7 @@ type objects struct {
 	namespace, own string
 }
 
-func objectsOf(app model.App) (objects, error) {
+func objectsOf(app model.App, nodeIPs ...netip.Addr) (objects, error) {
 	if err := checkNames(app); err != nil {
 		return objects{}, err
 	}
@@ -404,6 +406,7 @@ func objectsOf(app model.App) (objects, error) {
 		"kind":       "Namespace",
 		"metadata":   map[string]any{"name": namespace(app), "labels": namespaceLabels(app.Ref())},
 	})
+	writeDoc(&own, networkPolicy(app.Ref(), nodeIPs))
 	if data := secretData(app); len(data) > 0 {
 		writeDoc(&own, secret(app, data))
 	}
@@ -535,6 +538,104 @@ func secretData(app model.App) map[string]string {
 	return data
 }
 
+func uniqueIPv4(addrs []netip.Addr) []netip.Addr {
+	var out []netip.Addr
+	for _, addr := range addrs {
+		if unmapped := addr.Unmap(); unmapped.Is4() {
+			out = append(out, unmapped)
+		}
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return slices.Compact(out)
+}
+
+func sameEnvPeer(app model.AppRef) map[string]any {
+	return map[string]any{
+		"namespaceSelector": map[string]any{
+			"matchLabels": map[string]any{
+				projectLabel:     app.Project,
+				environmentLabel: app.Environment,
+			},
+		},
+	}
+}
+
+func networkPolicy(app model.AppRef, nodeIPs []netip.Addr) map[string]any {
+	except := []any{podCIDR.String(), serviceCIDR.String(), "169.254.0.0/16"}
+	for _, addr := range uniqueIPv4(nodeIPs) {
+		except = append(except, addr.String()+"/32")
+	}
+	return map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata": map[string]any{
+			"name":      networkPolicyOf(app.Name),
+			"namespace": namespaceOf(app),
+			"labels":    map[string]any{appLabel: app.Name},
+		},
+		"spec": map[string]any{
+			"podSelector": map[string]any{},
+			"policyTypes": []any{"Ingress", "Egress"},
+			"ingress": []any{
+				map[string]any{
+					"from": []any{
+						map[string]any{
+							"namespaceSelector": map[string]any{
+								"matchLabels": map[string]any{
+									"kubernetes.io/metadata.name": "kube-system",
+								},
+							},
+							"podSelector": map[string]any{
+								"matchLabels": map[string]any{
+									"app.kubernetes.io/name": "traefik",
+								},
+							},
+						},
+					},
+				},
+				map[string]any{
+					"from": []any{sameEnvPeer(app)},
+				},
+			},
+			"egress": []any{
+				map[string]any{
+					"to": []any{
+						map[string]any{
+							"namespaceSelector": map[string]any{
+								"matchLabels": map[string]any{
+									"kubernetes.io/metadata.name": "kube-system",
+								},
+							},
+							"podSelector": map[string]any{
+								"matchLabels": map[string]any{
+									"k8s-app": "kube-dns",
+								},
+							},
+						},
+					},
+					"ports": []any{
+						map[string]any{"protocol": "UDP", "port": int64(53)},
+						map[string]any{"protocol": "TCP", "port": int64(53)},
+					},
+				},
+				map[string]any{
+					"to": []any{sameEnvPeer(app)},
+				},
+				map[string]any{
+					"to": []any{
+						map[string]any{
+							"ipBlock": map[string]any{
+								"cidr":   "0.0.0.0/0",
+								"except": except,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 func secret(app model.App, data map[string]string) any {
 	return map[string]any{
 		"apiVersion": "v1",
@@ -644,7 +745,7 @@ func containerObjects(app model.App, c model.Container) []any {
 		probe["periodSeconds"] = 2
 		container["readinessProbe"] = probe
 	}
-	pod := map[string]any{"enableServiceLinks": false, "containers": []any{container}}
+	pod := map[string]any{"automountServiceAccountToken": false, "enableServiceLinks": false, "containers": []any{container}}
 	if c.StopDelay > 0 {
 		container["lifecycle"] = map[string]any{"preStop": map[string]any{"sleep": map[string]any{"seconds": c.StopDelay}}}
 		pod["terminationGracePeriodSeconds"] = c.StopDelay + gracePeriod
@@ -699,9 +800,10 @@ func cronObject(app model.App, cron model.Cron) map[string]any {
 	secretKey := func(v string) string { return cronSecretKey(cron.Name, v) }
 	container := containerSpec(app, cron.Name, cron.Image, model.Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, nil, cron.Env, secretKey, mounts)
 	pod := map[string]any{
-		"restartPolicy":      "Never",
-		"enableServiceLinks": false,
-		"containers":         []any{container},
+		"restartPolicy":                "Never",
+		"automountServiceAccountToken": false,
+		"enableServiceLinks":           false,
+		"containers":                   []any{container},
 	}
 	if len(volumes) > 0 {
 		pod["volumes"] = volumes

@@ -17,7 +17,7 @@ apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
   name: moostack-addresses
-  namespace: kube-system
+  namespace: moostack-system
 spec:
   secretName: moostack-addresses-tls
   issuerRef:
@@ -30,7 +30,7 @@ apiVersion: traefik.io/v1alpha1
 kind: TLSStore
 metadata:
   name: default
-  namespace: kube-system
+  namespace: moostack-system
 spec:
   defaultCertificate:
     secretName: moostack-addresses-tls

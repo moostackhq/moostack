@@ -454,6 +454,72 @@ func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving str
 	return controlPlane, others, nil
 }
 
+func (a *api) nodeAddresses(ctx context.Context, added model.Node, leaving string) ([]netip.Addr, error) {
+	nodes, err := a.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("listing the cluster's nodes: %w", err)
+	}
+	var addrs []netip.Addr
+	joined := false
+	for _, n := range nodes.Items {
+		if n.Name == leaving {
+			continue
+		}
+		if added.Name != "" && n.Name == added.Name {
+			joined = true
+			addrs = append(addrs, added.PrivateAddress, added.PublicAddress)
+			continue
+		}
+		for _, said := range n.Status.Addresses {
+			if said.Type == corev1.NodeInternalIP || said.Type == corev1.NodeExternalIP {
+				if parsed, err := netip.ParseAddr(said.Address); err == nil {
+					addrs = append(addrs, parsed)
+				}
+			}
+		}
+	}
+	if added.Name != "" && !joined && added.Name != leaving {
+		addrs = append(addrs, added.PrivateAddress, added.PublicAddress)
+	}
+	return uniqueIPv4(addrs), nil
+}
+
+func (a *api) reconcileAppNetworkPolicies(ctx context.Context, added model.Node, leaving string) error {
+	nodeIPs, err := a.nodeAddresses(ctx, added, leaving)
+	if err != nil {
+		return err
+	}
+	apps, err := a.appNamespaces(ctx)
+	if err != nil {
+		return err
+	}
+	var refs []model.AppRef
+	for _, space := range apps {
+		if !space.terminating {
+			refs = append(refs, space.ref)
+		}
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	slices.SortFunc(refs, model.AppRef.Compare)
+	return each(ctx, len(refs), 16, func(ctx context.Context, i int) error {
+		ref := refs[i]
+		np := &unstructured.Unstructured{Object: networkPolicy(ref, nodeIPs)}
+		err := a.putOwn(ctx, ref, np)
+		if err == nil || apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") || errors.Is(err, errObjectTerminating) {
+			return nil
+		}
+		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			ns, gerr := a.client.CoreV1().Namespaces().Get(ctx, namespaceOf(ref), metav1.GetOptions{})
+			if apierrors.IsNotFound(gerr) || (gerr == nil && ns.DeletionTimestamp != nil) {
+				return nil
+			}
+		}
+		return fmt.Errorf("reconciling network policy for %s: %w", ref, err)
+	})
+}
+
 func (b *Backend) writeCertificates(ctx context.Context, a *api, cp orchestrator.Host, added model.Node, leaving string) error {
 	controlPlane, others, err := a.publicAddresses(ctx, added, leaving)
 	if err != nil {
@@ -473,13 +539,102 @@ func autoDeployFile(name string) string {
 }
 
 const (
-	consoleNamespace      = "kube-system"
+	consoleNamespace      = "moostack-system"
 	consoleName           = "moostack-console"
 	consoleContainer      = "console"
 	consoleAppliedTimeout = 2 * time.Minute
 	consoleReadyTimeout   = 5 * time.Minute
 	consoleStateRead      = 5 * time.Second
 )
+
+func systemObjects(controlPlane netip.Addr) string {
+	apiserverRule := ""
+	if cp := controlPlane.Unmap(); cp.Is4() {
+		apiserverRule = fmt.Sprintf(`    - to:
+        - ipBlock:
+            cidr: %s/32
+      ports:
+        - protocol: TCP
+          port: 6443
+`, cp.String())
+	}
+	return fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: %[1]s-default-deny
+  namespace: %[1]s
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: %[2]s
+  namespace: %[1]s
+spec:
+  podSelector:
+    matchLabels:
+      app: %[2]s
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+%[3]s---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: moostack-http01-solver
+  namespace: %[1]s
+spec:
+  podSelector:
+    matchLabels:
+      %[4]s: "true"
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8089
+`, consoleNamespace, consoleName, apiserverRule, solverLabel)
+}
 
 func consoleObjects(image string, addresses []netip.Addr) string {
 	var hosts []string

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -63,8 +64,8 @@ func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	return causeIfEnded(ctx, err)
 }
 
-func parsed(app model.App) (space *unstructured.Unstructured, own []*unstructured.Unstructured, err error) {
-	objs, err := objectsOf(app)
+func parsed(app model.App, nodeIPs ...netip.Addr) (space *unstructured.Unstructured, own []*unstructured.Unstructured, err error) {
+	objs, err := objectsOf(app, nodeIPs...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -618,6 +619,9 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 func each(ctx context.Context, n, limit int, f func(context.Context, int) error) error {
 	if n <= 1 {
 		for i := range n {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
 			if err := f(ctx, i); err != nil {
 				return err
 			}
@@ -648,6 +652,9 @@ func each(ctx context.Context, n, limit int, f func(context.Context, int) error)
 		})
 	}
 	wg.Wait()
+	if first == nil && ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	return first
 }
 
@@ -682,8 +689,7 @@ func causeIfEnded(ctx context.Context, err error) error {
 }
 
 func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
-	space, own, err := parsed(app)
-	if err != nil {
+	if err := checkNames(app); err != nil {
 		return err
 	}
 	a, err := b.connect(ctx)
@@ -730,6 +736,14 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 		if err := a.checkHosts(ctx, app); err != nil {
 			return err
 		}
+	}
+	nodeIPs, err := a.nodeAddresses(ctx, model.Node{}, "")
+	if err != nil {
+		return err
+	}
+	space, own, err := parsed(app, nodeIPs...)
+	if err != nil {
+		return err
 	}
 	p, err := a.plan(ctx, app, space, own)
 	if err != nil {
@@ -1019,12 +1033,14 @@ func (a *api) asApplied(ctx context.Context, r dynamic.ResourceInterface, o *uns
 	return fmt.Errorf("%s: it changes too fast to be taken as applied", kindAndName(o))
 }
 
+var errObjectTerminating = errors.New("is being deleted")
+
 func (a *api) putOwn(ctx context.Context, app model.AppRef, o *unstructured.Unstructured) error {
 	return a.put(ctx, o, func(live *unstructured.Unstructured) error {
 		if live.GetDeletionTimestamp() == nil {
 			return nil
 		}
-		return fmt.Errorf("%s is being deleted; deploy %s once it is gone", kindAndName(o), app.Name)
+		return fmt.Errorf("%s %w; deploy %s once it is gone", kindAndName(o), errObjectTerminating, app.Name)
 	})
 }
 

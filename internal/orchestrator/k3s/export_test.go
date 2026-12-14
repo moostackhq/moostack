@@ -12,8 +12,8 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-func Objects(app model.App) (namespace, own string, err error) {
-	o, err := objectsOf(app)
+func Objects(app model.App, nodeIPs ...netip.Addr) (namespace, own string, err error) {
+	o, err := objectsOf(app, nodeIPs...)
 	return o.namespace, o.own, err
 }
 
@@ -66,6 +66,10 @@ func Scripts(version string, controlPlane netip.Addr) (map[string]string, error)
 
 func ConsoleObjects(image string, addresses []netip.Addr) string {
 	return consoleObjects(image, addresses)
+}
+
+func SystemObjects(controlPlane netip.Addr) string {
+	return systemObjects(controlPlane)
 }
 
 func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) string {

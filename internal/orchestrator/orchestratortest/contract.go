@@ -167,6 +167,53 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
+	t.Run("Check, CheckOnCluster, and Deploy refuse apps claiming the reserved moostack-system scope", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		appName := unique("app")
+		reservedCases := []model.App{
+			{Project: "moostack", Environment: "system", Name: appName, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}}},
+			{Project: "moostack-system", Environment: "prod", Name: appName, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}}},
+			{Project: "moostack", Environment: "system-2", Name: appName, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}}},
+		}
+		for _, reserved := range reservedCases {
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				_ = o.Remove(ctx, reserved.Ref(), func(orchestrator.Progress) {})
+			})
+			var steps []orchestrator.Progress
+			for call, err := range map[string]error{
+				"Check":          o.Check(reserved),
+				"CheckOnCluster": o.CheckOnCluster(within(t), reserved),
+				"Deploy":         o.Deploy(within(t), reserved, func(p orchestrator.Progress) { steps = append(steps, p) }),
+			} {
+				if err == nil {
+					t.Errorf("%s accepted an app claiming moostack-system (%s)", call, reserved.Ref())
+				}
+			}
+			if len(steps) != 0 {
+				t.Errorf("Deploy emitted progress %v for refused reserved app %s", steps, reserved.Ref())
+			}
+		}
+		apps, err := o.Apps(within(t))
+		if err != nil {
+			t.Fatalf("Apps: %v", err)
+		}
+		for _, reserved := range reservedCases {
+			if slices.ContainsFunc(apps, func(a model.AppState) bool { return a.Ref() == reserved.Ref() }) {
+				t.Errorf("Apps lists %s, refused for claiming moostack-system", reserved.Ref())
+			}
+		}
+		for _, allowed := range []model.App{
+			{Project: "moostack", Environment: "prod", Name: appName, Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}}},
+			{Project: project, Environment: environment, Name: "moostack-system", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}}},
+		} {
+			if err := o.Check(allowed); err != nil {
+				t.Errorf("Check refused non-reserved sibling %s: %v", allowed.Ref(), err)
+			}
+		}
+	})
+
 	t.Run("Check, CheckOnCluster, and Deploy obey container Strategy across containers with and without volumes", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		name := unique("strategy")

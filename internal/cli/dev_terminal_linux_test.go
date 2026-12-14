@@ -128,7 +128,7 @@ func TestDevConsoleDeployOnATerminalPrintsItsResultOnceItsLastStepHasEnded(t *te
 	if result := strings.Index(written, "Deployed the console to prod"); result < 0 || result < strings.LastIndex(written, shown) {
 		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
 	}
-	if want := "✓ Waiting for the console to be ready\nDeployed the console to prod\nImage: moostack.local/kube-system/console@sha256:"; !strings.Contains(screenOf(written), want) {
+	if want := "✓ Waiting for the console to be ready\nDeployed the console to prod\nImage: moostack.local/moostack-system/console@sha256:"; !strings.Contains(screenOf(written), want) {
 		t.Errorf("the terminal shows:\n%s\nwant it to hold:\n%s", screenOf(written), want)
 	}
 }

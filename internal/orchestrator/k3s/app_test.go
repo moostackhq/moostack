@@ -391,6 +391,10 @@ func TestCheckRefusesWhatTheClusterCantRun(t *testing.T) {
 		"a name with a capital":                                                  {model.App{Project: "acme", Environment: "main", Name: "Shop", Containers: web}, `name: "Shop" may hold only lowercase letters, digits and hyphens`},
 		"a name that starts with a digit":                                        {model.App{Project: "acme", Environment: "main", Name: "1shop", Containers: web}, `name: "1shop" must start with a letter`},
 		"the namespace kube-system-shop":                                         {model.App{Project: "kube", Environment: "system", Name: "shop", Containers: web}, `project, environment and name: "kube-system-shop" is a namespace of the cluster's own`},
+		"the namespace moostack-system-shop":                                     {model.App{Project: "moostack", Environment: "system", Name: "shop", Containers: web}, `project, environment and name: "moostack-system-shop" is a namespace of the cluster's own`},
+		"a namespace of 64 characters that starts with moostack-system-":         {model.App{Project: "moostack", Environment: "system", Name: long[:48], Containers: web}, `project, environment and name: "moostack-system-` + long[:48] + `" is a namespace of the cluster's own`},
+		"an app in project moostack outside system":                              {model.App{Project: "moostack", Environment: "prod", Name: "shop", Containers: web}, ""},
+		"an app named moostack-system in another project":                        {model.App{Project: "acme", Environment: "main", Name: "moostack-system", Containers: web}, ""},
 		"a namespace that starts with kube-":                                     {model.App{Project: "kube", Environment: "web", Name: "shop", Containers: web}, `project, environment and name: "kube-web-shop" is a namespace of the cluster's own`},
 		"a namespace of 64 characters that starts with kube-":                    {model.App{Project: "kube", Environment: long[:30], Name: long[:30], Containers: web}, `project, environment and name: "kube-` + long[:30] + "-" + long[:30] + `" is a namespace of the cluster's own`},
 		"a container's name with a capital of 47 characters":                     {model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "Web" + long[:44], Image: "i", Replicas: 1}}}, `containers: "Web` + long[:44] + `" may hold only lowercase letters, digits and hyphens`},
@@ -753,6 +757,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 				"Service":               {Version: "v1", Resource: "services"},
 				"Deployment":            {Group: "apps", Version: "v1", Resource: "deployments"},
 				"Ingress":               {Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
+				"NetworkPolicy":         {Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"},
 				"Job":                   {Group: "batch", Version: "v1", Resource: "jobs"},
 				"CronJob":               {Group: "batch", Version: "v1", Resource: "cronjobs"},
 				"PersistentVolumeClaim": {Version: "v1", Resource: "persistentvolumeclaims"},
@@ -777,6 +782,7 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 	long := strings.Repeat("a", 63)
 	f.Add("acme", "main", "shop", "web", "data", "nightly", "a.example.com", "www.a.example.com", "health.example.com", "A")
 	f.Add("kube", "system", "shop", "web", "", "", "a.example.com", "", "", "A")
+	f.Add("moostack", "system", "shop", "web", "", "", "a.example.com", "", "", "A")
 	for _, word := range []string{"on", "no", "yes", "off", "y", "n", "true", "null"} {
 		f.Add("acme", "main", word, word, word, word, word+".example.com", "www."+word+".example.com", word+".health.example.com", "A")
 	}
@@ -835,7 +841,7 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 			return
 		}
 		ns := project + "-" + environment + "-" + name
-		if ns == "default" || ns == "cert-manager" || strings.HasPrefix(ns, "kube-") {
+		if ns == "default" || ns == "cert-manager" || ns == "moostack-system" || strings.HasPrefix(ns, "kube-") || strings.HasPrefix(ns, "moostack-system-") {
 			t.Fatalf("an app is taken into %s, a namespace of the cluster's own", ns)
 		}
 		limits := map[string]int{"Namespace": 63, "Service": 63, "PersistentVolumeClaim": 63, "Deployment": 46, "CronJob": 46}

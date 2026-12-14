@@ -194,6 +194,7 @@ var resources = map[string]schema.GroupVersionResource{
 	"StatefulSet":           {Group: "apps", Version: "v1", Resource: "statefulsets"},
 	"DaemonSet":             {Group: "apps", Version: "v1", Resource: "daemonsets"},
 	"Ingress":               {Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
+	"NetworkPolicy":         {Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"},
 	"Job":                   {Group: "batch", Version: "v1", Resource: "jobs"},
 	"Certificate":           certificates,
 }
@@ -378,7 +379,8 @@ var entries = map[string]string{
 	"Deployment":  "Deployment.apps",
 	"StatefulSet": "StatefulSet.apps",
 	"DaemonSet":   "DaemonSet.apps",
-	"Ingress":     "Ingress.networking.k8s.io",
+	"Ingress":       "Ingress.networking.k8s.io",
+	"NetworkPolicy": "NetworkPolicy.networking.k8s.io",
 }
 
 func applied(t *testing.T, app string) []string {
@@ -429,7 +431,7 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 	if !slices.Equal(steps, []orchestrator.Step{orchestrator.Applying, orchestrator.WaitingForReady}) {
 		t.Errorf("the steps told were %v, want Applying, then WaitingForReady", steps)
 	}
-	want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "Secret/" + name, "Service/web"}
+	want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + name, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, want) {
 		t.Errorf("the cluster has %q, want %q", got, want)
 	}
@@ -479,7 +481,7 @@ func TestADeployDeletesWhatTheLastAppliedAndThisOneDoesnt(t *testing.T) {
 	app.Containers = app.Containers[1:]
 	app.Routes = nil
 	deploy(t, b, app)
-	want := []string{"Deployment.apps/worker"}
+	want := []string{"Deployment.apps/worker", "NetworkPolicy.networking.k8s.io/" + name + ".default"}
 	if got := applied(t, name); !slices.Equal(got, want) {
 		t.Errorf("the cluster has %q after a deploy of worker alone, want %q", got, want)
 	}
@@ -534,7 +536,7 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 	if job.Labels["moostack.dev/app"] != name || job.Labels["moostack.dev/cron"] != "tidy" || job.Labels["moostack.dev/container"] != "" {
 		t.Errorf("CronJob tidy labels = %v, want only app and cron labels", job.Labels)
 	}
-	want := []string{"CronJob.batch/tidy", "Deployment.apps/db", "Deployment.apps/worker", "PersistentVolumeClaim/data"}
+	want := []string{"CronJob.batch/tidy", "Deployment.apps/db", "Deployment.apps/worker", "NetworkPolicy.networking.k8s.io/" + name + ".default", "PersistentVolumeClaim/data"}
 	if got := record(t, name); !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
@@ -556,7 +558,7 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 	if _, err := admin.BatchV1().CronJobs(ns).Get(ctx, "tidy", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the CronJob of a cron job the app no longer has: %v, want it deleted", err)
 	}
-	if got, want := record(t, name), []string{"Deployment.apps/db", "PersistentVolumeClaim/data"}; !slices.Equal(got, want) {
+	if got, want := record(t, name), []string{"Deployment.apps/db", "NetworkPolicy.networking.k8s.io/" + name + ".default", "PersistentVolumeClaim/data"}; !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
 
@@ -847,7 +849,7 @@ func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDele
 		t.Fatal(err)
 	}
 	deploy(t, b, app)
-	all := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "Secret/" + name, "Service/web"}
+	all := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + name, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, all) {
 		t.Errorf("the cluster has %q after a deploy over a record that names the app's objects as kubectl does, want %q", got, all)
 	}
@@ -864,7 +866,7 @@ func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDele
 	}
 	app.Containers = app.Containers[:1]
 	deploy(t, b, app)
-	want := []string{"Deployment.apps/web", "Ingress.networking.k8s.io/web", "Secret/" + name, "Service/web"}
+	want := []string{"Deployment.apps/web", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Secret/" + name, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, want) {
 		t.Errorf("the cluster has %q, want %q", got, want)
 	}
@@ -1615,7 +1617,7 @@ func hasSecretEnv(app model.App) bool {
 }
 
 func objectsOf(app model.App) []string {
-	var names []string
+	names := []string{"NetworkPolicy.networking.k8s.io/" + app.Name + ".default"}
 	if hasSecretEnv(app) {
 		names = append(names, "Secret/"+app.Name)
 	}
@@ -2387,7 +2389,7 @@ func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
 	if got, _ := appNamed(t, b, name); !reflect.DeepEqual(got, want) {
 		t.Errorf("the app deployed is\n%+v, want\n%+v", got, want)
 	}
-	for _, own := range []string{"kube-system", "cert-manager", "default"} {
+	for _, own := range []string{"kube-system", "cert-manager", "default", "moostack-system"} {
 		if _, ok := appNamed(t, b, own); ok {
 			t.Errorf("Apps has %s, a namespace of the cluster's own", own)
 		}
@@ -2701,7 +2703,7 @@ func TestADeployUnderADomainServesEachContainerThatAsksAtItsDefaultHostAndWithou
 	t.Parallel()
 	name := unique("asking")
 	b := deployer(t)
-	objectsOfAll := []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/site", "Service/api", "Service/cache", "Service/web"}
+	objectsOfAll := []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/site", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Service/api", "Service/cache", "Service/web"}
 	withHosts := slices.Sorted(slices.Values(append([]string{"Ingress.networking.k8s.io/api.default-host", "Ingress.networking.k8s.io/web.default-host"}, objectsOfAll...)))
 	for _, c := range []struct {
 		domain string
@@ -3261,17 +3263,21 @@ func TestADomainGivesMovesAndTakesTheDefaultHostsOfEveryAppWithoutADeploy(t *tes
 	deploy(t, b, asking(second, ""))
 	deploy(t, b, shop(plain))
 	underNoDomain(t, b)
-	objectsOfAll := []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/site", "Service/api", "Service/cache", "Service/web"}
-	withHosts := slices.Sorted(slices.Values(append([]string{"Ingress.networking.k8s.io/api.default-host", "Ingress.networking.k8s.io/web.default-host"}, objectsOfAll...)))
+	objectsOfAll := func(name string) []string {
+		return []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/site", "NetworkPolicy.networking.k8s.io/" + name + ".default", "Service/api", "Service/cache", "Service/web"}
+	}
+	withHosts := func(name string) []string {
+		return slices.Sorted(slices.Values(append([]string{"Ingress.networking.k8s.io/api.default-host", "Ingress.networking.k8s.io/web.default-host"}, objectsOfAll(name)...)))
+	}
 	ofPlain := applied(t, plain)
 	for _, domain := range []string{"c1.example.test", "c1.example.test", "c2.example.test", "", "c1.example.test", ""} {
 		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), domain); err != nil {
 			t.Fatalf("ServeDefaultHostsUnder(%q): %v", domain, err)
 		}
 		for _, name := range []string{first, second} {
-			want, hosts := objectsOfAll, []string{name + ".example.test"}
+			want, hosts := objectsOfAll(name), []string{name + ".example.test"}
 			if domain != "" {
-				want, hosts = withHosts, []string{name + "-api." + domain, name + "-web." + domain, name + ".example.test"}
+				want, hosts = withHosts(name), []string{name + "-api." + domain, name + "-web." + domain, name + ".example.test"}
 			}
 			if got := applied(t, name); !slices.Equal(got, want) {
 				t.Errorf("under the domain %q %s has %q, want %q", domain, name, got, want)
@@ -3998,7 +4004,7 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 	}
 	ctx := context.Background()
 	own := func(name string) []string {
-		return []string{"ConfigMap/" + name + ".objects", "Deployment/web", "Deployment/worker", "Ingress/web", "Secret/" + name + ".secrets", "Service/web"}
+		return []string{"ConfigMap/" + name + ".objects", "Deployment/web", "Deployment/worker", "Ingress/web", "NetworkPolicy/" + name + ".default", "Secret/" + name + ".secrets", "Service/web"}
 	}
 	for _, app := range []model.App{one, two} {
 		ns := nsOf(app.Ref())
@@ -4010,7 +4016,7 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 			t.Errorf("of %s the namespace has %q, want %q", app.Name, got, own(app.Name))
 		}
 		m, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf(app.Name), metav1.GetOptions{})
-		want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "Secret/" + app.Name + ".secrets", "Service/web"}
+		want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/" + app.Name + ".default", "Secret/" + app.Name + ".secrets", "Service/web"}
 		if got := slices.Sorted(slices.Values(strings.Fields(m.Data["objects"]))); err != nil || !slices.Equal(got, want) {
 			t.Errorf("the record of %s lists %q, %v, want its own objects alone, %q", app.Name, got, err, want)
 		}
@@ -4320,7 +4326,7 @@ func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsO
 		}
 		var want []string
 		if names, ok := has[name]; ok {
-			want = append(want, "ConfigMap/"+name+".objects")
+			want = append(want, "ConfigMap/"+name+".objects", "NetworkPolicy/"+name+".default")
 			for _, c := range names {
 				want = append(want, "Deployment/"+c, "Service/"+c)
 			}
@@ -5421,7 +5427,7 @@ func TestADeployInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *
 		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("read %d: Deploy again on the same backend: %v", nth, err)
 		}
-		if r := recordText(t, ns, name); r != "Deployment.apps/web" {
+		if r := recordText(t, ns, name); r != "NetworkPolicy.networking.k8s.io/"+name+".default Deployment.apps/web" {
 			t.Errorf("read %d: the record after the deploy run again: %q", nth, r)
 		}
 	}
@@ -5578,7 +5584,7 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 	knowing := deployer(t)
 	deploy(t, knowing, app)
 	const entry = "Widget.retired.example.test/w"
-	both := []string{"Deployment.apps/web", "Widget.retired.example.test/w"}
+	kept := []string{"Deployment.apps/web", "NetworkPolicy.networking.k8s.io/" + name + ".default"}
 	addToRecord(t, ns, name, entry)
 	if err := knowing.CheckOnCluster(within(t, time.Minute), app); err != nil {
 		t.Fatalf("CheckOnCluster over a record with an object of a kind the cluster has: %v", err)
@@ -5602,8 +5608,8 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 	if err := going.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Deploy over that record: %v", err)
 	}
-	if got := record(t, name); !slices.Equal(got, both[:1]) {
-		t.Errorf("the record lists %q after that deploy, want %q", got, both[:1])
+	if got := record(t, name); !slices.Equal(got, kept) {
+		t.Errorf("the record lists %q after that deploy, want %q", got, kept)
 	}
 	needing := scheduled(name, 1)
 	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
@@ -5627,8 +5633,8 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 			t.Errorf("%s with an object of a kind that the cluster lists and whose objects it no longer does: %v, want %q", call, err, want)
 		}
 	}
-	if got := record(t, name); !slices.Equal(got, both[:1]) || slices.Contains(steps, orchestrator.WaitingForReady) {
-		t.Errorf("the refused deploy left the record %q, having told the steps %v; want %q and no wait", got, steps, both[:1])
+	if got := record(t, name); !slices.Equal(got, kept) || slices.Contains(steps, orchestrator.WaitingForReady) {
+		t.Errorf("the refused deploy left the record %q, having told the steps %v; want %q and no wait", got, steps, kept)
 	}
 	addToRecord(t, ns, name, entry)
 	if err := objects.Resource(crds).Delete(ctx, crd.GetName(), metav1.DeleteOptions{}); err != nil {
@@ -5645,8 +5651,8 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 	if err := knowing.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("Deploy over that record: %v", err)
 	}
-	if got := record(t, name); !slices.Equal(got, both[:1]) {
-		t.Errorf("the record lists %q after the deploy over a kind the cluster lost, want %q", got, both[:1])
+	if got := record(t, name); !slices.Equal(got, kept) {
+		t.Errorf("the record lists %q after the deploy over a kind the cluster lost, want %q", got, kept)
 	}
 }
 
@@ -6425,18 +6431,210 @@ func TestANamespaceOfTheClustersOwnThatCarriesAnAppsLabelsIsNoApp(t *testing.T) 
 	t.Cleanup(func() {
 		namespaces.Patch(context.Background(), "cert-manager", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":null,"moostack.dev/environment":null,"moostack.dev/app":null}}}`), metav1.PatchOptions{})
 	})
-	if listed, err := b.Environments(within(t, time.Minute)); err != nil || slices.Contains(listed, model.EnvironmentRef{Project: "cert", Name: "manager"}) || slices.Contains(listed, model.EnvironmentRef{Project: "kube", Name: env}) {
-		t.Errorf("Environments lists a cluster-owned namespace (%s or cert-manager): %v, %v", ns, listed, err)
+	if _, err := namespaces.Patch(context.Background(), "moostack-system", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":"moostack","moostack.dev/environment":"system","moostack.dev/app":"web"}}}`), metav1.PatchOptions{}); err != nil {
+		t.Fatal(err)
 	}
-	for _, read := range []func() error{
-		func() error { return b.Logs(within(t, time.Minute), ref, orchestrator.LogOptions{Tail: 1}, io.Discard) },
-		func() error {
-			return b.Certificate(within(t, time.Minute), ref, []string{"web.example.test"}, func(orchestrator.Progress) {})
-		},
-	} {
-		if err := read(); !errors.Is(err, orchestrator.ErrNoApp) {
-			t.Errorf("the logs or the certificate of the app recorded in %s: %v, want ErrNoApp", ns, err)
+	t.Cleanup(func() {
+		namespaces.Patch(context.Background(), "moostack-system", types.MergePatchType, []byte(`{"metadata":{"labels":{"moostack.dev/project":null,"moostack.dev/environment":null,"moostack.dev/app":null}}}`), metav1.PatchOptions{})
+	})
+	sysRef := model.AppRef{Project: "moostack", Environment: "system", Name: unique("sys")}
+	sysNS := nsOf(sysRef)
+	cleared(t, sysNS)
+	createApp(t, sysRef)
+	if listed, err := b.Environments(within(t, time.Minute)); err != nil ||
+		slices.Contains(listed, model.EnvironmentRef{Project: "cert", Name: "manager"}) ||
+		slices.Contains(listed, model.EnvironmentRef{Project: "kube", Name: env}) ||
+		slices.Contains(listed, model.EnvironmentRef{Project: "moostack", Name: "system"}) {
+		t.Errorf("Environments lists a cluster-owned namespace (%s, %s, cert-manager, or moostack-system): %v, %v", ns, sysNS, listed, err)
+	}
+	for _, r := range []model.AppRef{ref, sysRef} {
+		if err := b.Remove(within(t, time.Minute), r, func(orchestrator.Progress) {}); !errors.Is(err, orchestrator.ErrNoApp) {
+			t.Errorf("Remove(%s): %v, want ErrNoApp", r, err)
 		}
+		for _, read := range []func() error{
+			func() error { return b.Logs(within(t, time.Minute), r, orchestrator.LogOptions{Tail: 1}, io.Discard) },
+			func() error {
+				return b.Certificate(within(t, time.Minute), r, []string{"web.example.test"}, func(orchestrator.Progress) {})
+			},
+			func() error {
+				return b.Exec(within(t, time.Minute), r, orchestrator.ExecOptions{Command: []string{"true"}})
+			},
+		} {
+			if err := read(); !errors.Is(err, orchestrator.ErrNoApp) {
+				t.Errorf("the logs or the certificate of the app recorded in %s: %v, want ErrNoApp", nsOf(r), err)
+			}
+		}
+	}
+}
+
+func TestDeployAppliesNetworkPolicyBeforeWorkloadsAndRecordsIt(t *testing.T) {
+	name := unique("netpol")
+	ns := nsFor(name)
+	cleared(t, ns)
+
+	n1 := unique("npnode1")
+	n2 := unique("npnode2")
+	registers(t, n1, "10.0.9.10", "198.51.100.20")
+	registers(t, n2, "10.0.9.11")
+	t.Cleanup(func() {
+		admin.CoreV1().Nodes().Delete(context.Background(), n1, metav1.DeleteOptions{})
+		admin.CoreV1().Nodes().Delete(context.Background(), n2, metav1.DeleteOptions{})
+	})
+
+	var mu sync.Mutex
+	var applied []string
+	config := rest.CopyConfig(adminConfig)
+	config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripper(func(r *http.Request) (*http.Response, error) {
+			if (r.Method == http.MethodPost || r.Method == http.MethodPatch) && strings.Contains(r.URL.Path, "/namespaces/"+ns+"/") {
+				mu.Lock()
+				applied = append(applied, r.Method+" "+r.URL.Path)
+				mu.Unlock()
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	b, err := k3s.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := model.App{
+		Project:     projectOf(name),
+		Environment: environmentOf(name),
+		Name:        name,
+		Containers:  []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}},
+		Cron:        []model.Cron{{Name: "nightly", Image: "example.test/cron:1", Schedule: "0 3 * * *"}},
+	}
+	kubelet(t, ns)
+	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+
+	npIdx, depIdx, cronIdx := -1, -1, -1
+	for i, call := range applied {
+		switch {
+		case npIdx < 0 && strings.Contains(call, "/networkpolicies"):
+			npIdx = i
+		case depIdx < 0 && strings.Contains(call, "/deployments"):
+			depIdx = i
+		case cronIdx < 0 && strings.Contains(call, "/cronjobs"):
+			cronIdx = i
+		}
+	}
+	if npIdx < 0 || depIdx < 0 || cronIdx < 0 || npIdx >= depIdx || npIdx >= cronIdx {
+		t.Fatalf("apply order violated (np=%d, deploy=%d, cron=%d):\n%s", npIdx, depIdx, cronIdx, strings.Join(applied, "\n"))
+	}
+
+	cm, err := admin.CoreV1().ConfigMaps(ns).Get(context.Background(), k3s.RecordOf(name), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("reading record: %v", err)
+	}
+	if want := "NetworkPolicy.networking.k8s.io/" + name + ".default"; !slices.Contains(strings.Split(cm.Data["objects"], "\n"), want) {
+		t.Errorf("record objects %q lacks %s", cm.Data["objects"], want)
+	}
+
+	readExcept := func() []string {
+		t.Helper()
+		np, err := admin.NetworkingV1().NetworkPolicies(ns).Get(context.Background(), name+".default", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("reading NetworkPolicy: %v", err)
+		}
+		if np.Labels[appLabel] != name {
+			t.Errorf("NetworkPolicy label = %v, want %s=%s", np.Labels, appLabel, name)
+		}
+		if len(np.Spec.Ingress) != 2 || len(np.Spec.Egress) != 3 {
+			t.Errorf("NetworkPolicy rules = %d ingress / %d egress, want 2 / 3", len(np.Spec.Ingress), len(np.Spec.Egress))
+		}
+		for _, e := range np.Spec.Egress {
+			for _, to := range e.To {
+				if to.IPBlock != nil {
+					return to.IPBlock.Except
+				}
+			}
+		}
+		t.Fatalf("NetworkPolicy lacks ipBlock egress rule")
+		return nil
+	}
+	except := readExcept()
+	for _, want := range []string{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16", "10.0.9.10/32", "10.0.9.11/32", "198.51.100.20/32"} {
+		if !slices.Contains(except, want) {
+			t.Errorf("NetworkPolicy except %v missing %s", except, want)
+		}
+	}
+
+	if err := admin.CoreV1().Nodes().Delete(context.Background(), n2, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("redeploy after node delete: %v", err)
+	}
+	except = readExcept()
+	if slices.Contains(except, "10.0.9.11/32") || !slices.Contains(except, "10.0.9.10/32") {
+		t.Errorf("after node removal + redeploy, except = %v, want 10.0.9.10/32 kept and 10.0.9.11/32 removed", except)
+	}
+
+	dep, err := admin.AppsV1().Deployments(ns).Get(context.Background(), "web", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dep.Spec.Template.Spec.AutomountServiceAccountToken == nil || *dep.Spec.Template.Spec.AutomountServiceAccountToken {
+		t.Errorf("Deployment automountServiceAccountToken = %v, want false", dep.Spec.Template.Spec.AutomountServiceAccountToken)
+	}
+	cj, err := admin.BatchV1().CronJobs(ns).Get(context.Background(), "nightly", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cj.Spec.JobTemplate.Spec.Template.Spec.AutomountServiceAccountToken == nil || *cj.Spec.JobTemplate.Spec.Template.Spec.AutomountServiceAccountToken {
+		t.Errorf("CronJob automountServiceAccountToken = %v, want false", cj.Spec.JobTemplate.Spec.Template.Spec.AutomountServiceAccountToken)
+	}
+}
+
+func TestDeployAbortsBeforeWorkloadsOnNetworkPolicyFailureAndNodesListError(t *testing.T) {
+	t.Parallel()
+	for name, failPath := range map[string]string{
+		"networkpolicy apply fails": "/networkpolicies/",
+		"nodes list fails":          "/api/v1/nodes",
+	} {
+		t.Run(name, func(t *testing.T) {
+			appName := unique("npabort")
+			ns := nsFor(appName)
+			cleared(t, ns)
+			config := rest.CopyConfig(adminConfig)
+			config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+				return roundTripper(func(r *http.Request) (*http.Response, error) {
+					if strings.Contains(r.URL.Path, failPath) && (failPath == "/api/v1/nodes" || r.Method == http.MethodPatch || r.Method == http.MethodPost) {
+						return &http.Response{
+							StatusCode: http.StatusInternalServerError,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"injected failure","code":500}`)),
+						}, nil
+					}
+					return rt.RoundTrip(r)
+				})
+			})
+			b, err := k3s.New(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app := model.App{
+				Project:     projectOf(appName),
+				Environment: environmentOf(appName),
+				Name:        appName,
+				Containers:  []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}},
+				Cron:        []model.Cron{{Name: "nightly", Image: "example.test/cron:1", Schedule: "0 3 * * *"}},
+			}
+			if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err == nil {
+				t.Fatalf("Deploy succeeded despite injected %s failure", name)
+			}
+			deps, err := admin.AppsV1().Deployments(ns).List(context.Background(), metav1.ListOptions{})
+			if err == nil && len(deps.Items) != 0 {
+				t.Errorf("Deploy created Deployment(s) %v after %s", deps.Items, name)
+			}
+			cjs, err := admin.BatchV1().CronJobs(ns).List(context.Background(), metav1.ListOptions{})
+			if err == nil && len(cjs.Items) != 0 {
+				t.Errorf("Deploy created CronJob(s) %v after %s", cjs.Items, name)
+			}
+		})
 	}
 }
 

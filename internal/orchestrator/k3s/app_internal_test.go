@@ -2,6 +2,8 @@ package k3s
 
 import (
 	"encoding/base64"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -81,10 +83,10 @@ func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
 			}
-			if len(parsed) != 2 {
-				t.Fatalf("len(parsed) = %d, want 2", len(parsed))
+			if len(parsed) != 3 {
+				t.Fatalf("len(parsed) = %d, want 3", len(parsed))
 			}
-			deploy := parsed[0].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			deploy := parsed[1].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 			c := deploy["containers"].([]any)[0].(map[string]any)
 			if got := c["env"].([]any)[0].(map[string]any)["value"]; got != tc.val {
 				t.Errorf("env value = %#v, want %q", got, tc.val)
@@ -106,7 +108,7 @@ func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
 			if got := probeCmd[2]; got != tc.val {
 				t.Errorf("healthcheck command[2] = %#v, want %q", got, tc.val)
 			}
-			cronSpec := parsed[1].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			cronSpec := parsed[2].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 			cronC := cronSpec["containers"].([]any)[0].(map[string]any)
 			if got := cronC["env"].([]any)[0].(map[string]any)["value"]; got != tc.val {
 				t.Errorf("cron env = %#v, want %q", got, tc.val)
@@ -183,14 +185,17 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if err != nil {
 			t.Fatalf("parse(objs.own) for env=%q cmd=%q: %v\n%s", envVal, cmdArg, err, objs.own)
 		}
-		wantDocs := 3
+		wantDocs := 4
 		if hasVol {
-			wantDocs = 4
+			wantDocs = 5
 		}
 		if len(parsed) != wantDocs {
 			t.Fatalf("len(parsed) = %d, want %d", len(parsed), wantDocs)
 		}
-		secData := parsed[0].Object["data"].(map[string]any)
+		if parsed[0].GetKind() != "NetworkPolicy" || parsed[0].GetName() != "web.default" {
+			t.Fatalf("parsed[0] = %s/%s, want NetworkPolicy/web.default", parsed[0].GetKind(), parsed[0].GetName())
+		}
+		secData := parsed[1].Object["data"].(map[string]any)
 		wantSec := map[string]string{
 			containerSecretKey("web", "S"):    cmdArg,
 			cronSecretKey("nightly", "S"):     cmdArg,
@@ -288,10 +293,10 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
 	}
-	if len(parsed) != 2 {
-		t.Fatalf("len(parsed) = %d, want 2", len(parsed))
+	if len(parsed) != 3 {
+		t.Fatalf("len(parsed) = %d, want 3", len(parsed))
 	}
-	data := parsed[0].Object["data"].(map[string]any)
+	data := parsed[1].Object["data"].(map[string]any)
 	for k, want := range map[string]string{"container.web.yes": "v3", "container.web.no": "v4"} {
 		if raw, ok := data[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
 			t.Errorf("secret %q = %#v, want base64(%q)\n%s", k, data[k], want, objs.own)
@@ -540,10 +545,10 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 	if err != nil {
 		t.Fatalf("parse(cronOnly): %v", err)
 	}
-	if len(coParsed) != 3 || coParsed[0].GetKind() != "Secret" || coParsed[0].GetName() != "nightly.secrets" || coParsed[1].GetKind() != "PersistentVolumeClaim" || coParsed[1].GetName() != "backups" || coParsed[2].GetKind() != "CronJob" || coParsed[2].GetName() != "backup" {
-		t.Fatalf("cronOnly objects = %v, want Secret, PVC/backups, CronJob/backup", coParsed)
+	if len(coParsed) != 4 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != "nightly.default" || coParsed[1].GetKind() != "Secret" || coParsed[1].GetName() != "nightly.secrets" || coParsed[2].GetKind() != "PersistentVolumeClaim" || coParsed[2].GetName() != "backups" || coParsed[3].GetKind() != "CronJob" || coParsed[3].GetName() != "backup" {
+		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/nightly.default, Secret, PVC/backups, CronJob/backup", coParsed)
 	}
-	coC := coParsed[2].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	coC := coParsed[3].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 	if coSC := coC["securityContext"].(map[string]any); coSC["runAsUser"] != float64(0) || coSC["runAsGroup"] != nil {
 		t.Errorf("cronOnly root securityContext = %v, want runAsUser=0", coSC)
 	}
@@ -566,10 +571,10 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 		if err != nil {
 			t.Fatalf("parse: %v", err)
 		}
-		if len(parsed) != 2 || parsed[0].GetKind() != "Secret" || parsed[0].GetName() != "nightly.secrets" {
-			t.Fatalf("objects = %v, want Secret/nightly.secrets and CronJob/backup", parsed)
+		if len(parsed) != 3 || parsed[0].GetKind() != "NetworkPolicy" || parsed[1].GetKind() != "Secret" || parsed[1].GetName() != "nightly.secrets" {
+			t.Fatalf("objects = %v, want NetworkPolicy/nightly.default, Secret/nightly.secrets, and CronJob/backup", parsed)
 		}
-		data := parsed[0].Object["data"].(map[string]any)
+		data := parsed[1].Object["data"].(map[string]any)
 		if got, ok := data["cron.backup.KEY"].(string); !ok || got != "" {
 			t.Errorf("data[cron.backup.KEY] = %#v, want empty string", data["cron.backup.KEY"])
 		}
@@ -689,4 +694,212 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 			t.Errorf("checkNames refused 260-char plain cron env var: %v", err)
 		}
 	})
+}
+
+func TestAppNetworkPolicyStructureAndAutomountDisabled(t *testing.T) {
+	app := model.App{
+		Project:     "acme",
+		Environment: "staging",
+		Name:        "shop",
+		Containers: []model.Container{{
+			Name:     "web",
+			Image:    "nginx:1",
+			Port:     8080,
+			Replicas: 1,
+		}},
+		Cron: []model.Cron{{
+			Name:     "nightly",
+			Image:    "alpine:3",
+			Schedule: "0 3 * * *",
+		}},
+	}
+	objs, err := objectsOf(
+		app,
+		netip.MustParseAddr("192.0.2.11"),
+		netip.MustParseAddr("10.0.1.3"),
+		netip.MustParseAddr("::ffff:10.0.1.4"),
+		netip.MustParseAddr("10.0.1.3"),
+		netip.MustParseAddr("2001:db8::1"),
+		netip.Addr{},
+		netip.MustParseAddr("192.0.2.10"),
+	)
+	if err != nil {
+		t.Fatalf("objectsOf: %v", err)
+	}
+	parsed, err := parse(objs.own)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(parsed) != 4 {
+		t.Fatalf("len(parsed) = %d, want 4 (NetworkPolicy, Deployment, Service, CronJob)", len(parsed))
+	}
+	np := parsed[0]
+	if np.GetKind() != "NetworkPolicy" || np.GetName() != "shop.default" || np.GetNamespace() != "acme-staging-shop" {
+		t.Fatalf("first object = %s/%s in %s, want NetworkPolicy/shop.default in acme-staging-shop", np.GetKind(), np.GetName(), np.GetNamespace())
+	}
+	if got := np.GetLabels()[appLabel]; got != "shop" {
+		t.Errorf("NetworkPolicy label %s = %q, want shop", appLabel, got)
+	}
+	spec := np.Object["spec"].(map[string]any)
+	if podSel := spec["podSelector"].(map[string]any); len(podSel) != 0 {
+		t.Errorf("podSelector = %v, want empty {}", podSel)
+	}
+	if pt := spec["policyTypes"].([]any); len(pt) != 2 || pt[0] != "Ingress" || pt[1] != "Egress" {
+		t.Errorf("policyTypes = %v, want [Ingress Egress]", pt)
+	}
+
+	ingress := spec["ingress"].([]any)
+	if len(ingress) != 2 {
+		t.Fatalf("len(ingress) = %d, want 2", len(ingress))
+	}
+	traefikRule := ingress[0].(map[string]any)
+	if _, hasPorts := traefikRule["ports"]; hasPorts {
+		t.Errorf("traefik ingress rule must omit ports (all ports for app + HTTP-01 solver): %v", traefikRule)
+	}
+	traefikFrom := traefikRule["from"].([]any)
+	if len(traefikFrom) != 1 {
+		t.Fatalf("traefik ingress from must be a single AND peer item, got %d: %v", len(traefikFrom), traefikFrom)
+	}
+	traefikPeer := traefikFrom[0].(map[string]any)
+	if nsSel := traefikPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any); nsSel["kubernetes.io/metadata.name"] != "kube-system" || len(nsSel) != 1 {
+		t.Errorf("traefik namespaceSelector = %v", nsSel)
+	}
+	if podSel := traefikPeer["podSelector"].(map[string]any)["matchLabels"].(map[string]any); podSel["app.kubernetes.io/name"] != "traefik" || len(podSel) != 1 {
+		t.Errorf("traefik podSelector = %v", podSel)
+	}
+
+	sameEnvIn := ingress[1].(map[string]any)["from"].([]any)
+	if len(sameEnvIn) != 1 {
+		t.Fatalf("same-env ingress from = %v", sameEnvIn)
+	}
+	sameEnvLabels := sameEnvIn[0].(map[string]any)["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if sameEnvLabels[projectLabel] != "acme" || sameEnvLabels[environmentLabel] != "staging" || len(sameEnvLabels) != 2 {
+		t.Errorf("same-env ingress labels = %v", sameEnvLabels)
+	}
+
+	egress := spec["egress"].([]any)
+	if len(egress) != 3 {
+		t.Fatalf("len(egress) = %d, want 3", len(egress))
+	}
+	dnsRule := egress[0].(map[string]any)
+	dnsTo := dnsRule["to"].([]any)
+	if len(dnsTo) != 1 {
+		t.Fatalf("CoreDNS egress to must be a single AND peer item, got %d: %v", len(dnsTo), dnsTo)
+	}
+	dnsPeer := dnsTo[0].(map[string]any)
+	if nsSel := dnsPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any); nsSel["kubernetes.io/metadata.name"] != "kube-system" || len(nsSel) != 1 {
+		t.Errorf("CoreDNS namespaceSelector = %v", nsSel)
+	}
+	if podSel := dnsPeer["podSelector"].(map[string]any)["matchLabels"].(map[string]any); podSel["k8s-app"] != "kube-dns" || len(podSel) != 1 {
+		t.Errorf("CoreDNS podSelector = %v", podSel)
+	}
+	dnsPorts := dnsRule["ports"].([]any)
+	if len(dnsPorts) != 2 || dnsPorts[0].(map[string]any)["protocol"] != "UDP" || dnsPorts[0].(map[string]any)["port"] != float64(53) ||
+		dnsPorts[1].(map[string]any)["protocol"] != "TCP" || dnsPorts[1].(map[string]any)["port"] != float64(53) {
+		t.Errorf("CoreDNS ports = %v, want UDP/53 and TCP/53", dnsPorts)
+	}
+
+	sameEnvOut := egress[1].(map[string]any)["to"].([]any)[0].(map[string]any)["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if sameEnvOut[projectLabel] != "acme" || sameEnvOut[environmentLabel] != "staging" || len(sameEnvOut) != 2 {
+		t.Errorf("same-env egress labels = %v", sameEnvOut)
+	}
+
+	ipBlock := egress[2].(map[string]any)["to"].([]any)[0].(map[string]any)["ipBlock"].(map[string]any)
+	if ipBlock["cidr"] != "0.0.0.0/0" {
+		t.Errorf("ipBlock cidr = %v, want 0.0.0.0/0", ipBlock["cidr"])
+	}
+	var gotExcept []string
+	for _, e := range ipBlock["except"].([]any) {
+		gotExcept = append(gotExcept, e.(string))
+	}
+	wantExcept := []string{
+		"10.42.0.0/16",
+		"10.43.0.0/16",
+		"169.254.0.0/16",
+		"10.0.1.3/32",
+		"10.0.1.4/32",
+		"192.0.2.10/32",
+		"192.0.2.11/32",
+	}
+	if !slices.Equal(gotExcept, wantExcept) {
+		t.Errorf("ipBlock except = %v, want %v", gotExcept, wantExcept)
+	}
+
+	deployPod := parsed[1].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if got, ok := deployPod["automountServiceAccountToken"].(bool); !ok || got {
+		t.Errorf("Deployment automountServiceAccountToken = %#v, want false", deployPod["automountServiceAccountToken"])
+	}
+	cronPod := parsed[3].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if got, ok := cronPod["automountServiceAccountToken"].(bool); !ok || got {
+		t.Errorf("CronJob automountServiceAccountToken = %#v, want false", cronPod["automountServiceAccountToken"])
+	}
+}
+
+func TestOwnNamespaceExactAndPrefix(t *testing.T) {
+	t.Parallel()
+	for name, want := range map[string]bool{
+		"default":              true,
+		"cert-manager":         true,
+		"moostack-system":      true,
+		"moostack-system-web":  true,
+		"moostack-system-a-b":  true,
+		"kube-system":          true,
+		"kube-public":          true,
+		"moostack-prod-web":    false,
+		"acme-main-moostack":   false,
+		"acme-moostack-system": false,
+	} {
+		if got := ownNamespace(name); got != want {
+			t.Errorf("ownNamespace(%q) = %t, want %t", name, got, want)
+		}
+	}
+}
+
+func TestUniqueIPv4AndNetworkPolicyYAMLSpecialWords(t *testing.T) {
+	t.Parallel()
+	in := []netip.Addr{
+		netip.MustParseAddr("10.0.1.10"),
+		netip.MustParseAddr("2001:db8::1"),
+		netip.MustParseAddr("fe80::1%eth0"),
+		netip.MustParseAddr("::ffff:10.0.1.2"),
+		netip.MustParseAddr("10.0.1.2"),
+		{},
+		netip.MustParseAddr("192.0.2.1"),
+	}
+	snapshot := slices.Clone(in)
+	got := uniqueIPv4(in)
+	want := []netip.Addr{
+		netip.MustParseAddr("10.0.1.2"),
+		netip.MustParseAddr("10.0.1.10"),
+		netip.MustParseAddr("192.0.2.1"),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("uniqueIPv4 = %v, want %v", got, want)
+	}
+	if !slices.Equal(in, snapshot) {
+		t.Errorf("uniqueIPv4 mutated input slice: %v != %v", in, snapshot)
+	}
+
+	app := model.App{
+		Project:     "no",
+		Environment: "on",
+		Name:        "yes",
+		Containers:  []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+	}
+	objs, err := objectsOf(app, got...)
+	if err != nil {
+		t.Fatalf("objectsOf: %v", err)
+	}
+	parsed, err := parse(objs.own)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	spec := parsed[0].Object["spec"].(map[string]any)
+	inLabels := spec["ingress"].([]any)[1].(map[string]any)["from"].([]any)[0].(map[string]any)["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	outLabels := spec["egress"].([]any)[1].(map[string]any)["to"].([]any)[0].(map[string]any)["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	for side, labels := range map[string]map[string]any{"ingress": inLabels, "egress": outLabels} {
+		if labels[projectLabel] != "no" || labels[environmentLabel] != "on" {
+			t.Errorf("%s same-env labels = %#v, want project=no environment=on", side, labels)
+		}
+	}
 }

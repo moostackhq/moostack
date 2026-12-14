@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: moostack-console
-  namespace: kube-system
+  namespace: moostack-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -36,13 +36,13 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: moostack-console
-    namespace: kube-system
+    namespace: moostack-system
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: moostack-console
-  namespace: kube-system
+  namespace: moostack-system
 spec:
   replicas: 1
   strategy:
@@ -65,7 +65,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: console
-          image: moostack.local/kube-system/console@sha256:0a1b2c
+          image: moostack.local/moostack-system/console@sha256:0a1b2c
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -90,7 +90,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: moostack-console
-  namespace: kube-system
+  namespace: moostack-system
 spec:
   selector:
     app: moostack-console
@@ -103,7 +103,7 @@ apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
   name: moostack-console
-  namespace: kube-system
+  namespace: moostack-system
 spec:
   entryPoints: [websecure]
   routes:

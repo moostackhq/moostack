@@ -158,12 +158,30 @@ func minMemoryMiB(r role) int {
 	return systemReservedMiB + r.reservedMiB + 100 + podRoomMiB
 }
 
-var skipped = []string{"lo", "cni", "flannel", "docker", "br-", "veth"}
+var (
+	skipped     = []string{"lo", "cni", "flannel", "docker", "br-", "veth"}
+	podCIDR     = netip.MustParsePrefix("10.42.0.0/16")
+	serviceCIDR = netip.MustParsePrefix("10.43.0.0/16")
+)
+
+func checkClusterNetworkOverlap(a netip.Addr) error {
+	switch {
+	case podCIDR.Contains(a):
+		return fmt.Errorf("%s overlaps the cluster's pod network (%s); use a private address outside %s and %s", a, podCIDR, podCIDR, serviceCIDR)
+	case serviceCIDR.Contains(a):
+		return fmt.Errorf("%s overlaps the cluster's service network (%s); use a private address outside %s and %s", a, serviceCIDR, podCIDR, serviceCIDR)
+	default:
+		return nil
+	}
+}
 
 func (f facts) privateAddress(override netip.Addr) (address, error) {
 	if override.IsValid() {
 		if !override.Is4() || !override.IsPrivate() {
 			return address{}, fmt.Errorf("%s isn't a private IPv4 address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)", override)
+		}
+		if err := checkClusterNetworkOverlap(override); err != nil {
+			return address{}, err
 		}
 		for _, a := range f.addresses {
 			if a.addr == override {
@@ -177,6 +195,13 @@ func (f facts) privateAddress(override netip.Addr) (address, error) {
 		if a.addr.Is4() && a.addr.IsPrivate() && !slices.ContainsFunc(skipped, func(p string) bool { return strings.HasPrefix(a.iface, p) }) {
 			candidates = append(candidates, a)
 		}
+	}
+	if len(candidates) > 0 {
+		usable := slices.DeleteFunc(slices.Clone(candidates), func(a address) bool { return checkClusterNetworkOverlap(a.addr) != nil })
+		if len(usable) == 0 {
+			return address{}, checkClusterNetworkOverlap(candidates[0].addr)
+		}
+		candidates = usable
 	}
 	if len(candidates) > 1 {
 		offRoute := slices.DeleteFunc(slices.Clone(candidates), func(a address) bool { return slices.Contains(f.routeInterfaces, a.iface) })
@@ -359,7 +384,7 @@ func uninstallScript(r role) string {
 	files := []string{configFile, registriesFile, dropIn(r), kubeletDropIn}
 	dirs := []string{"/etc/rancher/k3s", "/etc/rancher", "/etc/systemd/system/" + r.service + ".service.d"}
 	if r.controlPlane {
-		files = append(files, autoDeployFile("traefik-config"), autoDeployFile("cert-manager"), autoDeployFile("issuer"), autoDeployFile("addresses"))
+		files = append(files, autoDeployFile("system"), autoDeployFile("traefik-config"), autoDeployFile("cert-manager"), autoDeployFile("issuer"), autoDeployFile("addresses"))
 		dirs = append(dirs, stdpath.Dir(autoDeployFile("issuer")), "/var/lib/rancher/k3s/server")
 	}
 	for dir := stdpath.Dir(kubeletDropIn); dir != "/var/lib"; dir = stdpath.Dir(dir) {
@@ -395,6 +420,7 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 	}
 	if n.ControlPlane {
 		files = append(files,
+			file{autoDeployFile("system"), systemObjects(n.PrivateAddress)},
 			file{autoDeployFile("traefik-config"), traefikConfig},
 			file{autoDeployFile("cert-manager"), certManager()},
 			file{autoDeployFile("issuer"), issuerManifest(c, public(n.PublicAddress))},
@@ -550,6 +576,12 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	if err := checkNodeNames(n.Name, n.Interface); err != nil {
 		return err
 	}
+	if !n.PrivateAddress.Is4() {
+		return fmt.Errorf("%q isn't an IPv4 private address", n.PrivateAddress)
+	}
+	if err := checkClusterNetworkOverlap(n.PrivateAddress); err != nil {
+		return err
+	}
 	script, err := installScript(b.cluster.Version, r)
 	if err != nil {
 		return err
@@ -581,6 +613,22 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 		}
 	}
 
+	reconciled := false
+	if !n.ControlPlane {
+		reconciled = true
+		if err := a.reconcileAppNetworkPolicies(ctx, n, ""); err != nil {
+			if ctx.Err() == nil {
+				err = leftError{err}
+			}
+			undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
+			defer cancel()
+			if uerr := a.reconcileAppNetworkPolicies(undo, model.Node{}, n.Name); uerr != nil {
+				err = errors.Join(err, leftError{uerr})
+			}
+			return err
+		}
+	}
+
 	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, b.cluster, at, token), tell)
 	wrote := false
 	if err == nil && !n.ControlPlane {
@@ -604,6 +652,11 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 		}
 		if wrote {
 			if uerr := b.writeCertificates(undo, a, cp, model.Node{}, n.Name); uerr != nil {
+				err = errors.Join(err, leftError{uerr})
+			}
+		}
+		if reconciled {
+			if uerr := a.reconcileAppNetworkPolicies(undo, model.Node{}, n.Name); uerr != nil {
 				err = errors.Join(err, leftError{uerr})
 			}
 		}
@@ -803,6 +856,9 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 		if err := b.writeCertificates(ctx, a, cp, model.Node{}, name); err != nil {
 			return err
 		}
+	}
+	if err := a.reconcileAppNetworkPolicies(ctx, model.Node{}, name); err != nil {
+		return err
 	}
 	if there {
 		tell(orchestrator.Progress{Step: orchestrator.Deleting})

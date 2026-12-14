@@ -1,4 +1,55 @@
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    moostack.dev/app: plain
+  name: plain.default
+  namespace: acme-prod-plain
+spec:
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              moostack.dev/environment: prod
+              moostack.dev/project: acme
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.42.0.0/16
+              - 10.43.0.0/16
+              - 169.254.0.0/16
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              moostack.dev/environment: prod
+              moostack.dev/project: acme
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -24,6 +75,7 @@ spec:
         moostack.dev/app: plain
         moostack.dev/container: worker
     spec:
+      automountServiceAccountToken: false
       containers:
         - image: example.test/worker:1
           name: worker

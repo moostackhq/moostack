@@ -412,7 +412,7 @@ func TestTheItemOfAPodOnADrainedNodeIsItsAppAndItsItemOrTheNameAloneOfWhatTheClu
 		"deployment/stray":         {"", in("acme-prod-shop", stoppingPod("stray-5d4f8c7b9-y", "ReplicaSet", "stray-5d4f8c7b9", hash))},
 		"pod/alone":                {"", in("elsewhere", stoppingPod("alone", "", "", nil))},
 		"coredns":                  {"", in("kube-system", stoppingPod("coredns-5d4f8c7b9-x", "ReplicaSet", "coredns-5d4f8c7b9", hash))},
-		"console":                  {"", in("kube-system", stoppingPod("console-5d4f8c7b9-x", "ReplicaSet", "console-5d4f8c7b9", map[string]string{"pod-template-hash": "5d4f8c7b9", containerLabel: "console"}))},
+		"console":                  {"", in("moostack-system", stoppingPod("console-5d4f8c7b9-x", "ReplicaSet", "console-5d4f8c7b9", map[string]string{"pod-template-hash": "5d4f8c7b9", containerLabel: "console"}))},
 		"helm-install-traefik":     {"", in("kube-system", stoppingPod("helm-install-traefik-x", "Job", "helm-install-traefik", nil))},
 		"cert-manager-webhook":     {"", in("cert-manager", stoppingPod("cert-manager-webhook-5d4f8c7b9-x", "ReplicaSet", "cert-manager-webhook-5d4f8c7b9", hash))},
 		"lease-holder":             {"", in("kube-node-lease", stoppingPod("lease-holder", "", "", nil))},

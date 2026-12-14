@@ -71,7 +71,7 @@ func (f *Fake) Check(app model.App) error {
 	if err := f.failures["Check"]; err != nil {
 		return err
 	}
-	return app.Check()
+	return checkFakeApp(app)
 }
 
 func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
@@ -79,7 +79,7 @@ func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 	if err := f.begin(ctx, "CheckOnCluster"); err != nil {
 		return err
 	}
-	if err := app.Check(); err != nil {
+	if err := checkFakeApp(app); err != nil {
 		return err
 	}
 	return f.taken(app)
@@ -87,6 +87,16 @@ func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 
 func appKey(ref model.AppRef) string {
 	return ref.Project + "-" + ref.Environment + "-" + ref.Name
+}
+
+func checkFakeApp(app model.App) error {
+	if err := app.Check(); err != nil {
+		return err
+	}
+	if key := appKey(app.Ref()); key == "moostack-system" || strings.HasPrefix(key, "moostack-system-") {
+		return fmt.Errorf("project, environment and name: %q is reserved for the cluster", key)
+	}
+	return nil
 }
 
 func (f *Fake) taken(app model.App) error {
@@ -140,7 +150,7 @@ func (f *Fake) refs() []model.AppRef {
 func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Deploy")
 	if err == nil {
-		err = app.Check()
+		err = checkFakeApp(app)
 	}
 	if err == nil {
 		err = f.taken(app)

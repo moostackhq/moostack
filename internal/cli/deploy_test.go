@@ -119,6 +119,11 @@ func TestDeployRefusesANameTheClusterCantHaveBeforeItConnects(t *testing.T) {
 			"",
 			`project, environment and name: "kube-system-web" is a namespace of the cluster's own`,
 		},
+		"a project, environment and name that join to moostack-system-web": {
+			"project: moostack\nenvironment: system\nname: web\ncontainers: {web: {image: busybox}}\n",
+			"",
+			`project, environment and name: "moostack-system-web" is a namespace of the cluster's own`,
+		},
 		"an environment's file that joins them to kube-public-web": {
 			"project: kube\nenvironment: prod\nname: web\ncontainers: {web: {image: busybox}}\n",
 			"other",

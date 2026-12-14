@@ -78,7 +78,7 @@ func noConsole(t *testing.T) {
 	}
 	remove := func() {
 		serverHost{}.Run(ctx, "rm -f "+consoleManifest, nil)
-		deployments := admin.AppsV1().Deployments("kube-system")
+		deployments := admin.AppsV1().Deployments("moostack-system")
 		deployments.Delete(ctx, "moostack-console", metav1.DeleteOptions{})
 		gone, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
@@ -94,7 +94,7 @@ func noConsole(t *testing.T) {
 }
 
 func consoleRuns(t *testing.T) {
-	keep(t, func(ctx context.Context) error { return setPods(ctx, "kube-system", "app=moostack-console", isReady) })
+	keep(t, func(ctx context.Context) error { return setPods(ctx, "moostack-system", "app=moostack-console", isReady) })
 }
 
 func consoles(t *testing.T, b *k3s.Backend) []model.Running {
@@ -133,7 +133,7 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	image := "example.test/console@sha256:" + unique("abcd")
 	var stage atomic.Int32
 	keep(t, func(ctx context.Context) error {
-		return setPods(ctx, "kube-system", selector, func(p *corev1.Pod) bool {
+		return setPods(ctx, "moostack-system", selector, func(p *corev1.Pod) bool {
 			before := p.Status.DeepCopy()
 			switch stage.Load() {
 			case 0:
@@ -174,7 +174,7 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	}
 	stage.Store(1)
 	reaches("starting")
-	event(t, "kube-system", "Pulling", time.Now())
+	event(t, "moostack-system", "Pulling", time.Now())
 	reaches("pulling the image")
 	stage.Store(2)
 	reaches("waiting for its health check")
@@ -206,10 +206,10 @@ type consoleReads struct {
 }
 
 const (
-	consoleDeployment = "/apis/apps/v1/namespaces/kube-system/deployments/moostack-console"
-	consoleSets       = "/apis/apps/v1/namespaces/kube-system/replicasets"
-	consolePods       = "/api/v1/namespaces/kube-system/pods"
-	consoleEvents     = "/api/v1/namespaces/kube-system/events"
+	consoleDeployment = "/apis/apps/v1/namespaces/moostack-system/deployments/moostack-console"
+	consoleSets       = "/apis/apps/v1/namespaces/moostack-system/replicasets"
+	consolePods       = "/api/v1/namespaces/moostack-system/pods"
+	consoleEvents     = "/api/v1/namespaces/moostack-system/events"
 )
 
 func (a *consoleReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -227,7 +227,7 @@ func (a *consoleReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if n > 1 && n <= 1+a.rolling {
 			updated = 0
 		}
-		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"moostack-console","namespace":"kube-system","generation":1,"uid":"d1"},
+		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"moostack-console","namespace":"moostack-system","generation":1,"uid":"d1"},
 		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}},
 		"status":{"observedGeneration":1,"replicas":%[2]d,"updatedReplicas":%[2]d,"availableReplicas":%[2]d}}`, a.image, updated)
 	case consoleSets:
@@ -240,7 +240,7 @@ func (a *consoleReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			items := ""
 			if a.replica != "" {
-				items = fmt.Sprintf(`{"metadata":{"name":"moostack-console-1","namespace":"kube-system","uid":"s1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"moostack-console","uid":"d1","controller":true}]},
+				items = fmt.Sprintf(`{"metadata":{"name":"moostack-console-1","namespace":"moostack-system","uid":"s1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"moostack-console","uid":"d1","controller":true}]},
 				"spec":{"template":{"spec":{"containers":[{"name":"console","image":%q}]}}}}`, a.image)
 			}
 			fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"ReplicaSetList","items":[%s]}`, items)
@@ -252,7 +252,7 @@ func (a *consoleReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if a.replica == "started" {
 				state = `{"running":{}}`
 			}
-			items = fmt.Sprintf(`{"metadata":{"name":"moostack-console-1-1","namespace":"kube-system","uid":"p1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"moostack-console-1","uid":"s1","controller":true}]},
+			items = fmt.Sprintf(`{"metadata":{"name":"moostack-console-1-1","namespace":"moostack-system","uid":"p1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"moostack-console-1","uid":"s1","controller":true}]},
 			"spec":{"containers":[{"name":"console","image":%q}]},"status":{"phase":"Pending","containerStatuses":[{"name":"console","ready":false,"state":%s}]}}`, a.image, state)
 		}
 		fmt.Fprintf(w, `{"apiVersion":"v1","kind":"PodList","items":[%s]}`, items)
@@ -390,13 +390,13 @@ type consoleAPI struct {
 func (a *consoleAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	const pods = "/api/v1/namespaces/kube-system/pods"
+	const pods = "/api/v1/namespaces/moostack-system/pods"
 	switch {
 	case r.URL.Path == pods:
 		a.lists = append(a.lists, r.URL.RawQuery)
 		var items []map[string]any
 		for _, name := range slices.Sorted(maps.Keys(a.pods)) {
-			meta := map[string]any{"name": name, "namespace": "kube-system"}
+			meta := map[string]any{"name": name, "namespace": "moostack-system"}
 			if a.pods[name] {
 				meta["deletionTimestamp"] = "2026-11-24T10:00:00Z"
 			}
@@ -578,7 +578,7 @@ type consoleDeployments struct {
 }
 
 func (a *consoleDeployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/apis/apps/v1/namespaces/kube-system/deployments/moostack-console" {
+	if r.URL.Path != "/apis/apps/v1/namespaces/moostack-system/deployments/moostack-console" {
 		http.NotFound(w, r)
 		return
 	}
@@ -592,7 +592,7 @@ func (a *consoleDeployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":%q,"code":500}`, answer)
 		return
 	}
-	fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"moostack-console","namespace":"kube-system","generation":1},
+	fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"moostack-console","namespace":"moostack-system","generation":1},
 		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}},
 		"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1}}`, a.image)
 }
@@ -796,9 +796,9 @@ func TestTheConsolesObjectsAtAHostAreAppliedAndRemovedWithTheHost(t *testing.T) 
 		}
 	}
 	t.Cleanup(func() { serverHost{}.Run(ctx, "rm -f "+consoleHostManifest, nil) })
-	routes := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutes"}).Namespace("kube-system")
-	certificates := objects.Resource(schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}).Namespace("kube-system")
-	middlewares := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"}).Namespace("kube-system")
+	routes := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutes"}).Namespace("moostack-system")
+	certificates := objects.Resource(schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}).Namespace("moostack-system")
+	middlewares := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"}).Namespace("moostack-system")
 	has := func() (route, rest bool) {
 		_, rerr := routes.Get(ctx, "moostack-console-host", metav1.GetOptions{})
 		_, cerr := certificates.Get(ctx, "moostack-console-host", metav1.GetOptions{})

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -1877,4 +1878,187 @@ func FuzzCleanConditionMessage(f *testing.F) {
 			t.Fatalf("cleanConditionMessage kept control character: %q", got)
 		}
 	})
+}
+
+func TestEachReturnsContextCauseWhenCancelled(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("stopped by operator")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	for _, n := range []int{1, 4} {
+		runs := 0
+		err := each(ctx, n, 16, func(context.Context, int) error {
+			runs++
+			return nil
+		})
+		if !errors.Is(err, cause) || runs != 0 {
+			t.Errorf("each(cancelled, n=%d) = %v (runs=%d), want %v (runs=0)", n, err, runs, cause)
+		}
+	}
+}
+
+func writeTestJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func TestNodeAddressesPartitionsAndError(t *testing.T) {
+	t.Parallel()
+	failList := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/nodes" {
+			http.NotFound(w, r)
+			return
+		}
+		if failList {
+			writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("apiserver down")).Status())
+			return
+		}
+		writeTestJSON(w, 200, corev1.NodeList{Items: []corev1.Node{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "node1"},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
+					{Type: corev1.NodeInternalIP, Address: "10.0.1.10"},
+					{Type: corev1.NodeExternalIP, Address: "::ffff:192.0.2.10"},
+					{Type: corev1.NodeInternalIP, Address: "2001:db8::1"},
+					{Type: corev1.NodeExternalIP, Address: "fe80::1%eth0"},
+					{Type: corev1.NodeInternalIP, Address: "not-an-ip"},
+					{Type: corev1.NodeHostName, Address: "10.9.9.9"},
+				}},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "node2"},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
+					{Type: corev1.NodeInternalIP, Address: "10.0.1.2"},
+					{Type: corev1.NodeExternalIP, Address: "192.0.2.11"},
+				}},
+			},
+		}})
+	}))
+	t.Cleanup(srv.Close)
+	b, err := New(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := a.nodeAddresses(t.Context(), model.Node{
+		Name:           "node3",
+		PrivateAddress: netip.MustParseAddr("10.0.1.3"),
+		PublicAddress:  netip.MustParseAddr("192.0.2.12"),
+	}, "node2")
+	if err != nil {
+		t.Fatalf("nodeAddresses: %v", err)
+	}
+	want := []netip.Addr{
+		netip.MustParseAddr("10.0.1.3"),
+		netip.MustParseAddr("10.0.1.10"),
+		netip.MustParseAddr("192.0.2.10"),
+		netip.MustParseAddr("192.0.2.12"),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("nodeAddresses(add node3, leave node2) = %v, want %v", got, want)
+	}
+
+	got, err = a.nodeAddresses(t.Context(), model.Node{
+		Name:           "node2",
+		PrivateAddress: netip.MustParseAddr("10.0.1.99"),
+	}, "node2")
+	if err != nil {
+		t.Fatalf("nodeAddresses(added==leaving): %v", err)
+	}
+	want = []netip.Addr{
+		netip.MustParseAddr("10.0.1.10"),
+		netip.MustParseAddr("192.0.2.10"),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("nodeAddresses(added==leaving) = %v, want %v", got, want)
+	}
+
+	failList = true
+	if _, err := a.nodeAddresses(t.Context(), model.Node{}, ""); err == nil {
+		t.Errorf("nodeAddresses succeeded on apiserver 500, want error")
+	}
+}
+
+func TestReconcileAppNetworkPoliciesSkipsTerminatingAndMidApplyConflict(t *testing.T) {
+	t.Parallel()
+	now := metav1.Now()
+	var mu sync.Mutex
+	patched := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api":
+			writeTestJSON(w, 200, metav1.APIVersions{Versions: []string{"v1"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis":
+			writeTestJSON(w, 200, metav1.APIGroupList{Groups: []metav1.APIGroup{{
+				Name:             "networking.k8s.io",
+				Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"},
+			}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1":
+			writeTestJSON(w, 200, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
+				{Name: "namespaces", SingularName: "namespace", Namespaced: false, Kind: "Namespace"},
+				{Name: "nodes", SingularName: "node", Namespaced: false, Kind: "Node"},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/networking.k8s.io/v1":
+			writeTestJSON(w, 200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{
+				{Name: "networkpolicies", SingularName: "networkpolicy", Namespaced: true, Kind: "NetworkPolicy"},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes":
+			writeTestJSON(w, 200, corev1.NodeList{Items: []corev1.Node{{
+				ObjectMeta: metav1.ObjectMeta{Name: "node1"},
+				Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.1.2"}}},
+			}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces":
+			writeTestJSON(w, 200, corev1.NamespaceList{Items: []corev1.Namespace{
+				{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-deleting", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "deleting"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-conflict", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "conflict"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-vanished", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "vanished"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-gone", Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "gone"}, DeletionTimestamp: &now}},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/networking.k8s.io/v1/namespaces/acme-prod-deleting/networkpolicies/deleting.default":
+			writeTestJSON(w, 200, networkingv1.NetworkPolicy{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"}, ObjectMeta: metav1.ObjectMeta{Name: "deleting.default", Namespace: "acme-prod-deleting", DeletionTimestamp: &now}})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/networking.k8s.io/v1/namespaces/acme-prod-conflict/networkpolicies/conflict.default":
+			mu.Lock()
+			wasPatched := patched
+			mu.Unlock()
+			if wasPatched {
+				writeTestJSON(w, 404, apierrors.NewNotFound(networkingv1.Resource("networkpolicies"), "conflict.default").Status())
+				return
+			}
+			writeTestJSON(w, 200, networkingv1.NetworkPolicy{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"}, ObjectMeta: metav1.ObjectMeta{Name: "conflict.default", Namespace: "acme-prod-conflict", UID: "np-uid-1"}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/networking.k8s.io/v1/namespaces/acme-prod-conflict/networkpolicies/conflict.default":
+			mu.Lock()
+			patched = true
+			mu.Unlock()
+			writeTestJSON(w, 409, apierrors.NewConflict(networkingv1.Resource("networkpolicies"), "conflict.default", errors.New("the UID in the patch does not match")).Status())
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/acme-prod-conflict":
+			writeTestJSON(w, 200, corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-conflict", DeletionTimestamp: &now}})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/networking.k8s.io/v1/namespaces/acme-prod-vanished/networkpolicies/vanished.default":
+			writeTestJSON(w, 404, apierrors.NewNotFound(networkingv1.Resource("networkpolicies"), "vanished.default").Status())
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/networking.k8s.io/v1/namespaces/acme-prod-vanished/networkpolicies/vanished.default":
+			writeTestJSON(w, 404, apierrors.NewNotFound(networkingv1.Resource("networkpolicies"), "vanished.default").Status())
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/acme-prod-vanished":
+			writeTestJSON(w, 404, apierrors.NewNotFound(corev1.Resource("namespaces"), "acme-prod-vanished").Status())
+		default:
+			writeTestJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+	b, err := New(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.reconcileAppNetworkPolicies(t.Context(), model.Node{}, ""); err != nil {
+		t.Fatalf("reconcileAppNetworkPolicies failed on terminating/conflicting apps: %v", err)
+	}
 }

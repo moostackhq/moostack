@@ -881,7 +881,7 @@ func FuzzTheFactsOfAHost(f *testing.F) {
 			}
 		}
 		facts.check(agentRole)
-		if private, err := facts.privateAddress(netip.Addr{}); err == nil && (!private.addr.Is4() || !private.addr.IsPrivate()) {
+		if private, err := facts.privateAddress(netip.Addr{}); err == nil && (!private.addr.Is4() || !private.addr.IsPrivate() || checkClusterNetworkOverlap(private.addr) != nil) {
 			t.Errorf("the private address of the facts %q is %v", out, private.addr)
 		}
 		if public := facts.publicAddress(); public.IsValid() && (public.IsPrivate() || !public.Is4()) {

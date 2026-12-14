@@ -1,2 +1,2 @@
 Deployed the console to prod
-Image: moostack.local/kube-system/console@sha256:<digest>
+Image: moostack.local/moostack-system/console@sha256:<digest>

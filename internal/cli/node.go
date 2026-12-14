@@ -463,7 +463,7 @@ func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator,
 	return added, uninstalling, err
 }
 
-const consoleRepository = "kube-system/console"
+const consoleRepository = "moostack-system/console"
 
 func installConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console string) error {
 	pushing := r.Step("Pushing the console")

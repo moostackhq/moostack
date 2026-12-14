@@ -2,6 +2,7 @@ package k3s_test
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
@@ -149,7 +151,7 @@ func TestTheFilesOfANodeAreTheGoldenOnes(t *testing.T) {
 }
 
 func TestTheConsolesObjects(t *testing.T) {
-	got := k3s.ConsoleObjects("moostack.local/kube-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("10.0.0.2")})
+	got := k3s.ConsoleObjects("moostack.local/moostack-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("10.0.0.2")})
 	golden(t, "console.golden.yaml", got)
 	kinds := []string{}
 	documents := yaml.NewDecoder(strings.NewReader(got))
@@ -164,7 +166,7 @@ func TestTheConsolesObjects(t *testing.T) {
 			}
 			break
 		}
-		if object.Metadata.Namespace != "kube-system" && !strings.HasPrefix(object.Kind, "ClusterRole") {
+		if object.Metadata.Namespace != "moostack-system" && !strings.HasPrefix(object.Kind, "ClusterRole") {
 			t.Errorf("the %s is in the namespace %q", object.Kind, object.Metadata.Namespace)
 		}
 		kinds = append(kinds, object.Kind)
@@ -172,8 +174,157 @@ func TestTheConsolesObjects(t *testing.T) {
 	if got := strings.Join(kinds, " "); got != "ServiceAccount ClusterRole ClusterRoleBinding Deployment Service IngressRoute" {
 		t.Errorf("the objects are %s", got)
 	}
-	if one := k3s.ConsoleObjects("moostack.local/kube-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("10.0.0.2")}); !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))") {
+	if one := k3s.ConsoleObjects("moostack.local/moostack-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("10.0.0.2")}); !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))") {
 		t.Errorf("the route of a node with one address:\n%s", one)
+	}
+}
+
+func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *testing.T) {
+	t.Parallel()
+	cp := netip.MustParseAddr("10.0.1.3")
+	got := k3s.SystemObjects(cp)
+	var docs []map[string]any
+	dec := yaml.NewDecoder(strings.NewReader(got))
+	for {
+		var doc map[string]any
+		if err := dec.Decode(&doc); err != nil {
+			if err == io.EOF {
+				break
+			}
+			t.Fatalf("decoding SystemObjects: %v", err)
+		}
+		docs = append(docs, doc)
+	}
+	if len(docs) != 4 {
+		t.Fatalf("len(SystemObjects) = %d, want 4 (Namespace + 3 NetworkPolicies)", len(docs))
+	}
+	if docs[0]["kind"] != "Namespace" || docs[0]["metadata"].(map[string]any)["name"] != "moostack-system" {
+		t.Fatalf("doc[0] = %v, want Namespace/moostack-system", docs[0])
+	}
+	for i, wantName := range []string{"moostack-system-default-deny", "moostack-console", "moostack-http01-solver"} {
+		doc := docs[i+1]
+		meta := doc["metadata"].(map[string]any)
+		if doc["kind"] != "NetworkPolicy" || meta["name"] != wantName || meta["namespace"] != "moostack-system" {
+			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-system", i+1, doc["kind"], meta["name"], meta["namespace"], wantName)
+		}
+	}
+
+	denySpec := docs[1]["spec"].(map[string]any)
+	if len(denySpec["podSelector"].(map[string]any)) != 0 {
+		t.Errorf("default-deny podSelector = %v, want {}", denySpec["podSelector"])
+	}
+	if pt := denySpec["policyTypes"].([]any); len(pt) != 2 || pt[0] != "Ingress" || pt[1] != "Egress" {
+		t.Errorf("default-deny policyTypes = %v, want [Ingress Egress]", pt)
+	}
+	if _, hasIn := denySpec["ingress"]; hasIn {
+		t.Errorf("default-deny must have no ingress rules: %v", denySpec)
+	}
+	if _, hasOut := denySpec["egress"]; hasOut {
+		t.Errorf("default-deny must have no egress rules: %v", denySpec)
+	}
+
+	consoleSpec := docs[2]["spec"].(map[string]any)
+	if sel := consoleSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["app"] != "moostack-console" {
+		t.Errorf("moostack-console podSelector = %v", sel)
+	}
+	if pt := consoleSpec["policyTypes"].([]any); len(pt) != 2 || pt[0] != "Ingress" || pt[1] != "Egress" {
+		t.Errorf("moostack-console policyTypes = %v, want [Ingress Egress]", pt)
+	}
+	consoleIn := consoleSpec["ingress"].([]any)
+	if len(consoleIn) != 1 || len(consoleIn[0].(map[string]any)["from"].([]any)) != 1 {
+		t.Fatalf("moostack-console ingress = %v, want 1 rule with 1 AND peer", consoleIn)
+	}
+	inPeer := consoleIn[0].(map[string]any)["from"].([]any)[0].(map[string]any)
+	if inPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "kube-system" ||
+		inPeer["podSelector"].(map[string]any)["matchLabels"].(map[string]any)["app.kubernetes.io/name"] != "traefik" {
+		t.Errorf("moostack-console ingress peer = %v", inPeer)
+	}
+	inPorts := consoleIn[0].(map[string]any)["ports"].([]any)
+	if len(inPorts) != 1 || inPorts[0].(map[string]any)["port"] != 8080 || inPorts[0].(map[string]any)["protocol"] != "TCP" {
+		t.Errorf("moostack-console ingress ports = %v, want TCP 8080", inPorts)
+	}
+	consoleOut := consoleSpec["egress"].([]any)
+	if len(consoleOut) != 2 {
+		t.Fatalf("moostack-console egress = %v, want 2 rules (CoreDNS + API 6443)", consoleOut)
+	}
+	dnsRule := consoleOut[0].(map[string]any)
+	dnsTo := dnsRule["to"].([]any)
+	if len(dnsTo) != 1 {
+		t.Fatalf("moostack-console CoreDNS egress to = %v, want 1 AND peer", dnsTo)
+	}
+	dnsPeer := dnsTo[0].(map[string]any)
+	if dnsPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "kube-system" ||
+		dnsPeer["podSelector"].(map[string]any)["matchLabels"].(map[string]any)["k8s-app"] != "kube-dns" {
+		t.Errorf("moostack-console CoreDNS peer = %v", dnsPeer)
+	}
+	dnsPorts := dnsRule["ports"].([]any)
+	if len(dnsPorts) != 2 || dnsPorts[0].(map[string]any)["protocol"] != "UDP" || dnsPorts[0].(map[string]any)["port"] != 53 ||
+		dnsPorts[1].(map[string]any)["protocol"] != "TCP" || dnsPorts[1].(map[string]any)["port"] != 53 {
+		t.Errorf("moostack-console CoreDNS ports = %v, want UDP/53 and TCP/53", dnsPorts)
+	}
+	apiRule := consoleOut[1].(map[string]any)
+	if cidr := apiRule["to"].([]any)[0].(map[string]any)["ipBlock"].(map[string]any)["cidr"]; cidr != "10.0.1.3/32" {
+		t.Errorf("moostack-console API egress cidr = %v, want 10.0.1.3/32", cidr)
+	}
+	apiPorts := apiRule["ports"].([]any)
+	if len(apiPorts) != 1 || apiPorts[0].(map[string]any)["port"] != 6443 || apiPorts[0].(map[string]any)["protocol"] != "TCP" {
+		t.Errorf("moostack-console API egress ports = %v, want TCP 6443", apiPorts)
+	}
+
+	solverSpec := docs[3]["spec"].(map[string]any)
+	if sel := solverSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["acme.cert-manager.io/http01-solver"] != "true" {
+		t.Errorf("moostack-http01-solver podSelector = %v", sel)
+	}
+	if pt := solverSpec["policyTypes"].([]any); len(pt) != 1 || pt[0] != "Ingress" {
+		t.Errorf("moostack-http01-solver policyTypes = %v, want [Ingress]", pt)
+	}
+	if _, hasOut := solverSpec["egress"]; hasOut {
+		t.Errorf("moostack-http01-solver must have zero egress rules: %v", solverSpec)
+	}
+	solverIn := solverSpec["ingress"].([]any)
+	if len(solverIn) != 1 || len(solverIn[0].(map[string]any)["from"].([]any)) != 1 {
+		t.Fatalf("moostack-http01-solver ingress = %v, want 1 rule with 1 AND peer", solverIn)
+	}
+	solverPeer := solverIn[0].(map[string]any)["from"].([]any)[0].(map[string]any)
+	if solverPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "kube-system" ||
+		solverPeer["podSelector"].(map[string]any)["matchLabels"].(map[string]any)["app.kubernetes.io/name"] != "traefik" {
+		t.Errorf("moostack-http01-solver ingress peer = %v", solverPeer)
+	}
+	solverPorts := solverIn[0].(map[string]any)["ports"].([]any)
+	if len(solverPorts) != 1 || solverPorts[0].(map[string]any)["port"] != 8089 || solverPorts[0].(map[string]any)["protocol"] != "TCP" {
+		t.Errorf("moostack-http01-solver ingress ports = %v, want TCP 8089", solverPorts)
+	}
+
+	zoned := k3s.SystemObjects(netip.MustParseAddr("fe80::1%eth0\n---\nkind: ClusterRoleBinding"))
+	if strings.Contains(zoned, "ClusterRoleBinding") || strings.Contains(zoned, "ipBlock") {
+		t.Errorf("SystemObjects with non-IPv4 address emitted injected YAML or ipBlock:\n%s", zoned)
+	}
+
+	nps := objects.Resource(schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}).Namespace("moostack-system")
+	for _, doc := range docs[1:] {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var u unstructured.Unstructured
+		if err := json.Unmarshal(raw, &u.Object); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nps.Apply(within(t, time.Minute), u.GetName(), &u, metav1.ApplyOptions{FieldManager: "mooctl-test", DryRun: []string{metav1.DryRunAll}}); err != nil {
+			t.Errorf("server-side dry-run apply of %s failed: %v", u.GetName(), err)
+		}
+	}
+
+	files := k3s.NodeFiles(model.Node{Name: "node1", ControlPlane: true, PrivateAddress: cp, Interface: "eth0", MemoryMiB: 2048}, theCluster(), cp, "tok")
+	if strings.Contains(files["/var/lib/rancher/k3s/server/manifests/moostack-traefik-config.yaml"], "allocateLoadBalancerNodePorts") {
+		t.Errorf("traefik config must not set allocateLoadBalancerNodePorts:\n%s", files["/var/lib/rancher/k3s/server/manifests/moostack-traefik-config.yaml"])
+	}
+	if files["/var/lib/rancher/k3s/server/manifests/moostack-system.yaml"] != got {
+		t.Errorf("control-plane NodeFiles missing expected moostack-system.yaml")
+	}
+	workerFiles := k3s.NodeFiles(model.Node{Name: "node2", ControlPlane: false, PrivateAddress: netip.MustParseAddr("10.0.1.4"), Interface: "eth0", MemoryMiB: 2048}, theCluster(), cp, "tok")
+	if _, has := workerFiles["/var/lib/rancher/k3s/server/manifests/moostack-system.yaml"]; has {
+		t.Errorf("worker NodeFiles must not include moostack-system.yaml")
 	}
 }
 
@@ -259,8 +410,8 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 			if doc.RoleRef.APIGroup != "rbac.authorization.k8s.io" || doc.RoleRef.Kind != "ClusterRole" || doc.RoleRef.Name != "moostack-console" {
 				t.Fatalf("console ClusterRoleBinding roleRef = %+v, want ClusterRole/moostack-console", doc.RoleRef)
 			}
-			if len(doc.Subjects) != 1 || doc.Subjects[0].Kind != "ServiceAccount" || doc.Subjects[0].Name != "moostack-console" || doc.Subjects[0].Namespace != "kube-system" {
-				t.Fatalf("console ClusterRoleBinding subjects = %+v, want ServiceAccount kube-system/moostack-console", doc.Subjects)
+			if len(doc.Subjects) != 1 || doc.Subjects[0].Kind != "ServiceAccount" || doc.Subjects[0].Name != "moostack-console" || doc.Subjects[0].Namespace != "moostack-system" {
+				t.Fatalf("console ClusterRoleBinding subjects = %+v, want ServiceAccount moostack-system/moostack-console", doc.Subjects)
 			}
 		default:
 			t.Fatalf("console objects contain unexpected kind %q", header.Kind)
@@ -274,7 +425,7 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 
 func TestTheConsolesClusterRoleGrantsOnlyLeastPrivilegeReadRules(t *testing.T) {
 	t.Parallel()
-	manifest := k3s.ConsoleObjects("moostack.local/kube-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("10.0.0.2")})
+	manifest := k3s.ConsoleObjects("moostack.local/moostack-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("10.0.0.2")})
 	got := consoleClusterRoleRules(t, manifest)
 	want := []roleRule{
 		{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "replicationcontrollers", "nodes", "configmaps"}, Verbs: []string{"list"}},
@@ -705,6 +856,49 @@ func TestPreflightReadsTheNodeAHostCanBeAndChangesNothingOnIt(t *testing.T) {
 	}
 }
 
+func TestPreflightSkipsClusterCIDROverlapAndAcceptsBoundaryAddresses(t *testing.T) {
+	t.Parallel()
+	b := k3s.Through(nil, theCluster())
+	for _, tc := range []struct {
+		name  string
+		facts string
+		want  netip.Addr
+	}{
+		{
+			name:  "below pod CIDR boundary",
+			facts: hostFacts("x86_64", 1966, "ens10 10.41.255.255/16"),
+			want:  netip.MustParseAddr("10.41.255.255"),
+		},
+		{
+			name:  "above service CIDR boundary",
+			facts: hostFacts("x86_64", 1966, "ens10 10.44.0.0/16"),
+			want:  netip.MustParseAddr("10.44.0.0"),
+		},
+		{
+			name:  "skips off-route pod-CIDR address in favor of usable address",
+			facts: hostFacts("x86_64", 1966, "eth0 10.0.0.3/24", "ens11 10.42.0.5/24") + "route=eth0\n",
+			want:  netip.MustParseAddr("10.0.0.3"),
+		},
+		{
+			name:  "skips off-route service-CIDR address in favor of usable address",
+			facts: hostFacts("x86_64", 1966, "eth0 10.0.0.3/24", "ens11 10.43.0.5/24") + "route=eth0\n",
+			want:  netip.MustParseAddr("10.0.0.3"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := aHost(t, tc.want.String())
+			h.facts = tc.facts
+			got, err := b.Preflight(within(t, time.Minute), h, orchestrator.NodeRequest{Name: "node1", ControlPlane: true})
+			if err != nil {
+				t.Fatalf("Preflight: %v", err)
+			}
+			if got.PrivateAddress != tc.want {
+				t.Errorf("PrivateAddress = %s, want %s", got.PrivateAddress, tc.want)
+			}
+		})
+	}
+}
+
 func apiOfVersion(t *testing.T, version string) orchestrator.Host {
 	t.Helper()
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -754,6 +948,32 @@ func TestPreflightRefusesAHostThatCantBeTheNodeAskedFor(t *testing.T) {
 		"facts that can't be read":            {host: func(h *host) { h.failAt = "facts" }, err: "exit 1: facts failed"},
 		"a memory that is no number":          {host: facts("arch=x86_64\nmem_kib=lots\n"), err: `the host's memory: "lots"`},
 		"a public private address":            {want: orchestrator.NodeRequest{PrivateAddress: netip.MustParseAddr("203.0.113.5")}, err: "203.0.113.5 isn't a private IPv4 address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)"},
+		"a private address in the pod CIDR": {
+			host: facts(hostFacts("x86_64", 1966, "ens10 10.42.0.1/24")),
+			want: orchestrator.NodeRequest{PrivateAddress: netip.MustParseAddr("10.42.0.1")},
+			err:  "10.42.0.1 overlaps the cluster's pod network (10.42.0.0/16); use a private address outside 10.42.0.0/16 and 10.43.0.0/16",
+		},
+		"a private address in the service CIDR": {
+			host: facts(hostFacts("x86_64", 1966, "ens10 10.43.255.255/16")),
+			want: orchestrator.NodeRequest{PrivateAddress: netip.MustParseAddr("10.43.255.255")},
+			err:  "10.43.255.255 overlaps the cluster's service network (10.43.0.0/16); use a private address outside 10.42.0.0/16 and 10.43.0.0/16",
+		},
+		"only a pod-CIDR private address": {
+			host: facts(hostFacts("x86_64", 1966, "ens10 10.42.0.0/16")),
+			err:  "10.42.0.0 overlaps the cluster's pod network (10.42.0.0/16); use a private address outside 10.42.0.0/16 and 10.43.0.0/16",
+		},
+		"only a service-CIDR private address": {
+			host: facts(hostFacts("x86_64", 1966, "ens10 10.43.0.0/16")),
+			err:  "10.43.0.0 overlaps the cluster's service network (10.43.0.0/16); use a private address outside 10.42.0.0/16 and 10.43.0.0/16",
+		},
+		"only pod- and service-CIDR private addresses": {
+			host: facts(hostFacts("x86_64", 1966, "ens10 10.42.1.5/24", "ens11 10.43.1.5/24")),
+			err:  "10.42.1.5 overlaps the cluster's pod network (10.42.0.0/16); use a private address outside 10.42.0.0/16 and 10.43.0.0/16",
+		},
+		"two usable private addresses beside a pod-CIDR address": {
+			host: facts(hostFacts("x86_64", 1966, "ens10 10.0.0.3/24", "ens11 10.1.0.3/24", "ens12 10.42.0.5/24")),
+			err:  "the host has several private addresses, 10.0.0.3 on ens10, 10.1.0.3 on ens11; name the one its nodes share with --private-address",
+		},
 		"a private address the host lacks":    {want: orchestrator.NodeRequest{PrivateAddress: netip.MustParseAddr("10.9.9.9")}, err: "the host has no address 10.9.9.9"},
 		"an interface with a tab in its name": {host: facts("arch=x86_64\nmem_kib=2013456\nsystemd=yes\nhas=curl\nhas=flock\nhas=ip\naddr=ens\t10 10.0.0.3/32\n"), err: `"ens\t10" is no name of a network interface`},
 		"no private address":                  {host: facts(hostFacts("x86_64", 1966, "eth0 192.0.2.10/32")), err: "the host has no private IPv4 address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16); attach it to a private network, or name its address with --private-address"},
@@ -2741,5 +2961,135 @@ func TestADrainThatFailsAtAnEvictionTellsEachItemStillStoppingAsFailed(t *testin
 	}
 	if !takesPods(t, name) {
 		t.Error("the node takes no pods after the failed drain")
+	}
+}
+
+func TestAddRemoveAndFailedAddUndoReconcileAppNetworkPolicies(t *testing.T) {
+	cp := aHost(t, "10.0.0.2")
+	b := k3s.Through(cp, theCluster())
+
+	app1 := model.App{
+		Project: "acme", Environment: "main", Name: unique("np1"),
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+	}
+	app2 := model.App{
+		Project: "acme", Environment: unique("env"), Name: unique("np2"),
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
+	}
+	for _, app := range []model.App{app1, app2} {
+		ns := nsOf(app.Ref())
+		cleared(t, ns)
+		kubelet(t, ns)
+		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(%s): %v", app.Ref(), err)
+		}
+	}
+
+	exceptOf := func(app model.App) []string {
+		t.Helper()
+		np, err := admin.NetworkingV1().NetworkPolicies(nsOf(app.Ref())).Get(context.Background(), app.Name+".default", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("reading NetworkPolicy for %s: %v", app.Ref(), err)
+		}
+		for _, e := range np.Spec.Egress {
+			for _, to := range e.To {
+				if to.IPBlock != nil {
+					return to.IPBlock.Except
+				}
+			}
+		}
+		t.Fatalf("NetworkPolicy for %s has no ipBlock egress rule", app.Ref())
+		return nil
+	}
+
+	for _, badIP := range []netip.Addr{
+		netip.MustParseAddr("fe80::1%eth0\nkind: ClusterRoleBinding"),
+		netip.MustParseAddr("::ffff:10.0.1.3"),
+		netip.MustParseAddr("::ffff:10.0.1.3%eth0\nkind: Evil"),
+		netip.MustParseAddr("10.42.0.1"),
+		netip.MustParseAddr("10.42.255.255"),
+		netip.MustParseAddr("10.43.0.0"),
+		netip.MustParseAddr("10.43.255.255"),
+		{},
+	} {
+		badAddrHost := aHost(t, "10.0.8.9")
+		if err := k3s.Through(nil, theCluster()).AddNode(within(t, time.Minute), badAddrHost, model.Node{
+			Name:           unique("badip"),
+			ControlPlane:   true,
+			PrivateAddress: badIP,
+			Interface:      "ens10",
+			MemoryMiB:      2048,
+		}, func(orchestrator.Progress) {}); err == nil || len(badAddrHost.commands()) != 0 {
+			t.Errorf("AddNode with invalid or overlapping PrivateAddress %q = %v (cmds=%v), want refusal with zero host commands", badIP, err, badAddrHost.commands())
+		}
+	}
+
+	workerName := unique("npw")
+	workerHost := aHost(t, "10.0.8.10")
+	reconciledBeforeInstall := true
+	workerHost.onStart = func() {
+		for _, app := range []model.App{app1, app2} {
+			got := exceptOf(app)
+			if !slices.Contains(got, "10.0.8.10/32") || !slices.Contains(got, "198.51.100.10/32") {
+				reconciledBeforeInstall = false
+			}
+		}
+		registers(t, workerName, "10.0.8.10", "198.51.100.10")
+	}
+	t.Cleanup(func() { admin.CoreV1().Nodes().Delete(context.Background(), workerName, metav1.DeleteOptions{}) })
+	workerNode := model.Node{
+		Name:           workerName,
+		PrivateAddress: netip.MustParseAddr("10.0.8.10"),
+		PublicAddress:  netip.MustParseAddr("198.51.100.10"),
+		Interface:      "ens10",
+		MemoryMiB:      2048,
+	}
+	if err := b.AddNode(within(t, time.Minute), workerHost, workerNode, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("AddNode(%s): %v", workerName, err)
+	}
+	if !reconciledBeforeInstall {
+		t.Errorf("AddNode did not reconcile app NetworkPolicies before starting k3s-agent on %s", workerName)
+	}
+	for _, app := range []model.App{app1, app2} {
+		got := exceptOf(app)
+		if !slices.Contains(got, "10.0.8.10/32") || !slices.Contains(got, "198.51.100.10/32") {
+			t.Errorf("after AddNode, %s except = %v, want 10.0.8.10/32 and 198.51.100.10/32", app.Ref(), got)
+		}
+	}
+
+	failedName := unique("npfail")
+	failedCP := aHost(t, "10.0.0.2")
+	failedCP.failAt = "write 1"
+	failedHost := aHost(t, "10.0.8.11")
+	failedHost.onStart = func() { registers(t, failedName, "10.0.8.11", "198.51.100.11") }
+	t.Cleanup(func() { admin.CoreV1().Nodes().Delete(context.Background(), failedName, metav1.DeleteOptions{}) })
+	failedNode := model.Node{
+		Name:           failedName,
+		PrivateAddress: netip.MustParseAddr("10.0.8.11"),
+		PublicAddress:  netip.MustParseAddr("198.51.100.11"),
+		Interface:      "ens10",
+		MemoryMiB:      2048,
+	}
+	if err := k3s.Through(failedCP, theCluster()).AddNode(within(t, time.Minute), failedHost, failedNode, func(orchestrator.Progress) {}); err == nil {
+		t.Fatalf("AddNode(%s) with failing control-plane write succeeded, want error", failedName)
+	}
+	for _, app := range []model.App{app1, app2} {
+		got := exceptOf(app)
+		if slices.Contains(got, "10.0.8.11/32") || slices.Contains(got, "198.51.100.11/32") {
+			t.Errorf("after failed AddNode undo, %s except = %v still has failed node IPs", app.Ref(), got)
+		}
+		if !slices.Contains(got, "10.0.8.10/32") || !slices.Contains(got, "198.51.100.10/32") {
+			t.Errorf("after failed AddNode undo, %s except = %v lost live worker IPs", app.Ref(), got)
+		}
+	}
+
+	if err := b.RemoveNode(within(t, time.Minute), workerName, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("RemoveNode(%s): %v", workerName, err)
+	}
+	for _, app := range []model.App{app1, app2} {
+		got := exceptOf(app)
+		if slices.Contains(got, "10.0.8.10/32") || slices.Contains(got, "198.51.100.10/32") {
+			t.Errorf("after RemoveNode, %s except = %v still has removed node IPs", app.Ref(), got)
+		}
 	}
 }
