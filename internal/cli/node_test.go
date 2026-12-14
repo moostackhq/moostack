@@ -499,7 +499,7 @@ func TestNodeAddMakesThePublicAddressTheNodesExternalOne(t *testing.T) {
 	if n2.PublicAddress.IsValid() || c.orch.added["node2"].PublicAddress.IsValid() {
 		t.Errorf("node2, behind NAT, has the public address %s, and the orchestrator was given %s", n2.PublicAddress, c.orch.added["node2"].PublicAddress)
 	}
-	data, err := os.ReadFile(filepath.Join(d.Path, "nodes", "node2.yml"))
+	data, err := os.ReadFile(filepath.Join(d.Path, "nodes", "node2.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}

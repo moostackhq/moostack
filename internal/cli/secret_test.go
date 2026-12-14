@@ -242,7 +242,7 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 		})
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte("? [a]: x\n<<: {}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte("? [a]: x\n<<: {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
@@ -250,7 +250,7 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 		{"secret", "view", "cluster"},
 	} {
 		if _, err := mooctl(t, home, home, append([]string{"--key", key}, args...)...); err == nil {
-			t.Errorf("%v accepted unhashable cluster.yml", args)
+			t.Errorf("%v accepted unhashable cluster.yaml", args)
 		}
 	}
 }

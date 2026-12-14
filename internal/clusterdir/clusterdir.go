@@ -4,10 +4,13 @@ package clusterdir
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/netip"
 	"net/url"
@@ -26,7 +29,7 @@ import (
 )
 
 // FileName is the cluster file's name in the cluster directory.
-const FileName = "cluster.yml"
+const FileName = "cluster.yaml"
 
 const nodesDir = "nodes"
 
@@ -295,21 +298,155 @@ func Init(path string, c Cluster) (*Dir, error) {
 	return d, nil
 }
 
+func resolveNoSymlinkRoot(root *os.Root, displayDir, base string) (string, bool, error) {
+	yamlRel := base + ".yaml"
+	ymlRel := base + ".yml"
+	yamlInfo, yamlErr := root.Lstat(yamlRel)
+	if yamlErr != nil && !errors.Is(yamlErr, fs.ErrNotExist) {
+		return "", false, yamlErr
+	}
+	ymlInfo, ymlErr := root.Lstat(ymlRel)
+	if ymlErr != nil && !errors.Is(ymlErr, fs.ErrNotExist) {
+		return "", false, ymlErr
+	}
+	hasYAML := yamlErr == nil
+	hasYML := ymlErr == nil
+	if hasYAML && hasYML {
+		return "", false, fmt.Errorf("both %s and %s exist; remove one", filepath.Join(displayDir, yamlRel), filepath.Join(displayDir, ymlRel))
+	}
+	if hasYML {
+		if ymlInfo.Mode()&fs.ModeSymlink != 0 {
+			return "", false, fmt.Errorf("%s is a symbolic link", filepath.Join(displayDir, ymlRel))
+		}
+		return ymlRel, true, nil
+	}
+	if hasYAML {
+		if yamlInfo.Mode()&fs.ModeSymlink != 0 {
+			return "", false, fmt.Errorf("%s is a symbolic link", filepath.Join(displayDir, yamlRel))
+		}
+		return yamlRel, true, nil
+	}
+	return yamlRel, false, nil
+}
+
+func readFileNoSymlink(root *os.Root, displayDir, rel string) ([]byte, error) {
+	full := filepath.Join(displayDir, rel)
+	for range 3 {
+		li, err := root.Lstat(rel)
+		if err != nil {
+			return nil, err
+		}
+		if li.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s is a symbolic link", full)
+		}
+		f, err := root.Open(rel)
+		if err != nil {
+			if li2, lerr := root.Lstat(rel); lerr == nil && li2.Mode()&fs.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%s is a symbolic link", full)
+			}
+			return nil, err
+		}
+		fi, serr := f.Stat()
+		if serr != nil {
+			f.Close()
+			return nil, serr
+		}
+		if !os.SameFile(li, fi) {
+			li2, lerr := root.Lstat(rel)
+			if lerr == nil && li2.Mode()&fs.ModeSymlink != 0 {
+				f.Close()
+				return nil, fmt.Errorf("%s is a symbolic link", full)
+			}
+			if lerr != nil || !os.SameFile(li2, fi) {
+				f.Close()
+				continue
+			}
+		}
+		data, rerr := io.ReadAll(f)
+		f.Close()
+		return data, rerr
+	}
+	return nil, fmt.Errorf("%s changed while reading", full)
+}
+
+func openNodesRoot(root *os.Root, clusterDir string, create bool) (*os.Root, string, error) {
+	dir := filepath.Join(clusterDir, nodesDir)
+	li, err := root.Lstat(nodesDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		if !create {
+			return nil, dir, fs.ErrNotExist
+		}
+		if mkErr := root.Mkdir(nodesDir, 0o755); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+			return nil, "", mkErr
+		}
+		li, err = root.Lstat(nodesDir)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if li.Mode()&fs.ModeSymlink != 0 {
+		return nil, "", fmt.Errorf("%s is a symbolic link", dir)
+	}
+	if !li.IsDir() {
+		return nil, "", fmt.Errorf("%s isn't a directory", dir)
+	}
+	nr, err := root.OpenRoot(nodesDir)
+	if err != nil {
+		if li2, lerr := root.Lstat(nodesDir); lerr == nil && li2.Mode()&fs.ModeSymlink != 0 {
+			return nil, "", fmt.Errorf("%s is a symbolic link", dir)
+		}
+		return nil, "", err
+	}
+	fi, serr := nr.Stat(".")
+	if serr != nil {
+		nr.Close()
+		return nil, "", serr
+	}
+	if !os.SameFile(li, fi) {
+		nr.Close()
+		if li2, lerr := root.Lstat(nodesDir); lerr == nil && li2.Mode()&fs.ModeSymlink != 0 {
+			return nil, "", fmt.Errorf("%s is a symbolic link", dir)
+		}
+		return nil, "", fmt.Errorf("%s changed while opening", dir)
+	}
+	return nr, dir, nil
+}
+
+func splitYAMLName(name string) (string, bool) {
+	if base, ok := strings.CutSuffix(name, ".yaml"); ok {
+		return base, true
+	}
+	return strings.CutSuffix(name, ".yml")
+}
+
 // Open reads the cluster file of the directory at path. It refuses one
 // that holds what a cluster can't have, and holds its ACMECA as
 // ParseACMECA gives it.
 func Open(path string) (*Dir, error) {
-	data, err := os.ReadFile(filepath.Join(path, FileName))
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	rel, exists, err := resolveNoSymlinkRoot(root, path, "cluster")
+	if err != nil {
+		return nil, err
+	}
+	clusterPath := filepath.Join(path, rel)
+	if !exists {
+		return nil, &fs.PathError{Op: "open", Path: clusterPath, Err: fs.ErrNotExist}
+	}
+	data, err := readFileNoSymlink(root, path, rel)
 	if err != nil {
 		return nil, err
 	}
 	var c Cluster
 	if err := strictyaml.Unmarshal(data, &c); err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Join(path, FileName), err)
+		return nil, fmt.Errorf("%s: %w", clusterPath, err)
 	}
 	c, err = c.checked()
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Join(path, FileName), err)
+		return nil, fmt.Errorf("%s: %w", clusterPath, err)
 	}
 	return &Dir{Path: path, Cluster: c}, nil
 }
@@ -323,9 +460,18 @@ func (d *Dir) SetDomain(domain string) error {
 			return err
 		}
 	}
+	root, err := os.OpenRoot(d.Path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rel, _, err := resolveNoSymlinkRoot(root, d.Path, "cluster")
+	if err != nil {
+		return err
+	}
 	c := d.Cluster
 	c.Domain = domain
-	if err := d.write(FileName, c); err != nil {
+	if err := writeYAMLInRoot(root, rel, c); err != nil {
 		return err
 	}
 	d.Cluster = c
@@ -334,29 +480,58 @@ func (d *Dir) SetDomain(domain string) error {
 
 // Nodes are the cluster's nodes, the control plane first, then by name.
 func (d *Dir) Nodes() ([]Node, error) {
-	if info, err := os.Lstat(filepath.Join(d.Path, nodesDir)); err == nil && !info.IsDir() {
-		return nil, fmt.Errorf("%s isn't a directory", filepath.Join(d.Path, nodesDir))
+	root, err := os.OpenRoot(d.Path)
+	if err != nil {
+		return nil, err
 	}
-	entries, err := os.ReadDir(filepath.Join(d.Path, nodesDir))
+	defer root.Close()
+	nr, dir, err := openNodesRoot(root, d.Path, false)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var nodes []Node
+	defer nr.Close()
+	dirFile, err := nr.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	entries, err := dirFile.ReadDir(-1)
+	dirFile.Close()
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+	type candidate struct {
+		name  string
+		entry fs.DirEntry
+	}
+	var candidates []candidate
+	seen := make(map[string]string, len(entries))
 	for _, e := range entries {
-		name, ok := strings.CutSuffix(e.Name(), ".yml")
-		if !ok || e.IsDir() {
+		name, ok := splitYAMLName(e.Name())
+		if !ok {
 			continue
 		}
-		if e.Type()&fs.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%s is a symbolic link", filepath.Join(d.Path, nodesDir, e.Name()))
+		if prev, dup := seen[name]; dup {
+			return nil, fmt.Errorf("both %s and %s exist; remove one", filepath.Join(dir, prev), filepath.Join(dir, e.Name()))
 		}
-		if err := CheckName(name); err != nil {
-			return nil, fmt.Errorf("%s: %w", filepath.Join(d.Path, nodesDir, e.Name()), err)
+		seen[name] = e.Name()
+		candidates = append(candidates, candidate{name: name, entry: e})
+	}
+	var nodes []Node
+	for _, c := range candidates {
+		full := filepath.Join(dir, c.entry.Name())
+		if c.entry.Type()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s is a symbolic link", full)
 		}
-		n, err := d.readNode(name)
+		if err := CheckName(c.name); err != nil {
+			return nil, fmt.Errorf("%s: %w", full, err)
+		}
+		n, err := readNodeInRoot(nr, dir, c.name, c.entry.Name())
 		if err != nil {
 			return nil, err
 		}
@@ -402,16 +577,36 @@ func (d *Dir) Node(name string) (Node, error) {
 	if err := CheckName(name); err != nil {
 		return Node{}, err
 	}
-	n, err := d.readNode(name)
+	root, err := os.OpenRoot(d.Path)
+	if err != nil {
+		return Node{}, err
+	}
+	defer root.Close()
+	nr, dir, err := openNodesRoot(root, d.Path, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Node{}, fmt.Errorf("the cluster has no node %s", name)
+	}
+	if err != nil {
+		return Node{}, err
+	}
+	defer nr.Close()
+	rel, exists, err := resolveNoSymlinkRoot(nr, dir, name)
+	if err != nil {
+		return Node{}, err
+	}
+	if !exists {
+		return Node{}, fmt.Errorf("the cluster has no node %s", name)
+	}
+	n, err := readNodeInRoot(nr, dir, name, rel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Node{}, fmt.Errorf("the cluster has no node %s", name)
 	}
 	return n, err
 }
 
-func (d *Dir) readNode(name string) (Node, error) {
-	path := filepath.Join(d.Path, nodesDir, name+".yml")
-	data, err := os.ReadFile(path)
+func readNodeInRoot(nr *os.Root, dir, name, rel string) (Node, error) {
+	path := filepath.Join(dir, rel)
+	data, err := readFileNoSymlink(nr, dir, rel)
 	if err != nil {
 		return Node{}, err
 	}
@@ -432,23 +627,89 @@ func (d *Dir) WriteNode(n Node) error {
 	if err := CheckName(n.Name); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(d.Path, nodesDir), 0o755); err != nil {
+	root, err := os.OpenRoot(d.Path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	nr, dir, err := openNodesRoot(root, d.Path, true)
+	if err != nil {
+		return err
+	}
+	defer nr.Close()
+	rel, _, err := resolveNoSymlinkRoot(nr, dir, n.Name)
+	if err != nil {
 		return err
 	}
 	f := nodeFile{Node: n, HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(n.HostKey)))}
-	return d.write(filepath.Join(nodesDir, n.Name+".yml"), f)
+	return writeYAMLInRoot(nr, rel, f)
 }
 
 func (d *Dir) RemoveNode(name string) error {
-	return os.Remove(filepath.Join(d.Path, nodesDir, name+".yml"))
+	if err := CheckName(name); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(d.Path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	nr, dir, err := openNodesRoot(root, d.Path, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &fs.PathError{Op: "remove", Path: filepath.Join(dir, name+".yaml"), Err: fs.ErrNotExist}
+	}
+	if err != nil {
+		return err
+	}
+	defer nr.Close()
+	rel, _, err := resolveNoSymlinkRoot(nr, dir, name)
+	if err != nil {
+		return err
+	}
+	return nr.Remove(rel)
 }
 
 func (d *Dir) write(name string, v any) error {
+	root, err := os.OpenRoot(d.Path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return writeYAMLInRoot(root, name, v)
+}
+
+func writeYAMLInRoot(root *os.Root, name string, v any) error {
 	data, err := yaml.Marshal(v)
 	if err != nil {
 		return err
 	}
-	return WriteFile(filepath.Join(d.Path, name), data)
+	return writeFileInRoot(root, name, data)
+}
+
+func writeFileInRoot(root *os.Root, name string, data []byte) error {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return err
+	}
+	tmp := name + "." + hex.EncodeToString(b[:]) + ".tmp"
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = root.Rename(tmp, name)
+	}
+	if err != nil {
+		root.Remove(tmp)
+	}
+	return err
 }
 
 // WriteFile writes data to path, whole or not at all: to a temporary

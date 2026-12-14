@@ -47,7 +47,7 @@ func TestTheLastNodeNeedsYesAfterTheDirectoryIsBroughtUpToItsRemote(t *testing.T
 
 	elsewhere := filepath.Join(t.TempDir(), "prod")
 	git(t, home, "clone", "--quiet", remote, elsewhere)
-	if err := os.Remove(filepath.Join(elsewhere, "nodes", "node2.yml")); err != nil {
+	if err := os.Remove(filepath.Join(elsewhere, "nodes", "node2.yaml")); err != nil {
 		t.Fatal(err)
 	}
 	git(t, elsewhere, "commit", "--quiet", "-am", "node-remove node2")
@@ -175,9 +175,9 @@ func TestAnUnreachableRemovalDecidesOnTheDirectoryFromItsRemote(t *testing.T) {
 
 	elsewhere := filepath.Join(t.TempDir(), "prod")
 	git(t, home, "clone", "--quiet", remote, elsewhere)
-	node1, _ := os.ReadFile(filepath.Join(elsewhere, "nodes", "node1.yml"))
+	node1, _ := os.ReadFile(filepath.Join(elsewhere, "nodes", "node1.yaml"))
 	node2 := strings.NewReplacer("name: node1", "name: node2", "root@h1", "root@h2", "10.0.0.2", "10.0.0.3", "control_plane: true", "control_plane: false", "controlplane: true", "controlplane: false").Replace(string(node1))
-	os.WriteFile(filepath.Join(elsewhere, "nodes", "node2.yml"), []byte(node2), 0o644)
+	os.WriteFile(filepath.Join(elsewhere, "nodes", "node2.yaml"), []byte(node2), 0o644)
 	git(t, elsewhere, "add", ".")
 	git(t, elsewhere, "commit", "--quiet", "-m", "node-add node2")
 	git(t, elsewhere, "push", "--quiet")

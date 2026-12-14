@@ -207,7 +207,10 @@ func clusterUse(env Env, cmd *cli.Command) error {
 		return err
 	}
 	if _, err := clusterdir.Open(ref.Dir(r)); err != nil {
-		return fmt.Errorf("there is no cluster %s in %s; create it with mooctl cluster init, or get it with mooctl cluster clone", ref, r)
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("there is no cluster %s in %s; create it with mooctl cluster init, or get it with mooctl cluster clone", ref, r)
+		}
+		return err
 	}
 	if err := setActiveCluster(env, ref); err != nil {
 		return err
@@ -216,7 +219,7 @@ func clusterUse(env Env, cmd *cli.Command) error {
 	return nil
 }
 
-const temporaryPatterns = "*.tmp\n.*.enc.yaml.*\n"
+const temporaryPatterns = "*.tmp\n.*.enc.yaml.*\n.*.enc.yml.*\n"
 
 func ignoreTemporaryFiles(dir string) error {
 	f, err := os.OpenFile(filepath.Join(dir, ".gitignore"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)

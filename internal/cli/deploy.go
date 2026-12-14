@@ -191,6 +191,9 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		if afterSecret.path != resolvedSecret.path || afterSecret.inCluster != resolvedSecret.inCluster {
 			checking.Fail()
+			if !resolvedSecret.inCluster && !afterSecret.inCluster {
+				return fmt.Errorf("%s's resolved secret store changed meanwhile; run again", d.Cluster.Ref)
+			}
 			return fmt.Errorf("%s's resolved secret store changed in the remote meanwhile; run again", d.Cluster.Ref)
 		}
 		if resolvedSecret.inCluster {
@@ -441,6 +444,9 @@ func resolveDeploySecretStore(env Env, d *clusterdir.Dir, appRef model.AppRef, o
 	if override != nil {
 		if override.kind == storeLocal {
 			p := resolveLocalPath(env, override.raw)
+			if err := checkLocalBrokenSymlink(p, override.raw); err != nil {
+				return deploySecretStore{}, err
+			}
 			if _, err := os.Stat(p); err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					return deploySecretStore{}, fmt.Errorf("%w at %s; create one with mooctl secret init %s", secretstore.ErrNoStore, override.raw, override.raw)
@@ -454,17 +460,14 @@ func resolveDeploySecretStore(env Env, d *clusterdir.Dir, appRef model.AppRef, o
 				cmdTarget: override.raw,
 			}, nil
 		}
-		rel := clusterStoreRelPath(*override)
+		rel, exists, err := resolveClusterStoreRel(d.Path, *override, false)
+		if err != nil {
+			return deploySecretStore{}, err
+		}
+		if !exists {
+			return deploySecretStore{}, fmt.Errorf("%w at cluster %s (%s); create one with mooctl -c %s secret init %s", secretstore.ErrNoStore, d.Cluster.Ref, filepath.ToSlash(rel), d.Cluster.Ref, override.raw)
+		}
 		p := filepath.Join(d.Path, rel)
-		if err := checkNoSymlinkUnderClusterSecrets(d.Path, p); err != nil {
-			return deploySecretStore{}, err
-		}
-		if _, err := os.Stat(p); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return deploySecretStore{}, fmt.Errorf("%w at cluster %s (%s); create one with mooctl -c %s secret init %s", secretstore.ErrNoStore, d.Cluster.Ref, filepath.ToSlash(rel), d.Cluster.Ref, override.raw)
-			}
-			return deploySecretStore{}, err
-		}
 		return deploySecretStore{
 			path:       p,
 			inCluster:  true,
@@ -474,8 +477,8 @@ func resolveDeploySecretStore(env Env, d *clusterdir.Dir, appRef model.AppRef, o
 		}, nil
 	}
 
-	localName := fmt.Sprintf("secrets.%s.enc.yaml", appRef.Environment)
-	localPath := resolveLocalPath(env, localName)
+	localYAMLName := fmt.Sprintf("secrets.%s.enc.yaml", appRef.Environment)
+	localYMLName := fmt.Sprintf("secrets.%s.enc.yml", appRef.Environment)
 	appTarget := storeTarget{
 		kind:        storeClusterApp,
 		raw:         fmt.Sprintf("cluster:%s/%s/%s", appRef.Project, appRef.Environment, appRef.Name),
@@ -483,53 +486,95 @@ func resolveDeploySecretStore(env Env, d *clusterdir.Dir, appRef model.AppRef, o
 		environment: appRef.Environment,
 		app:         appRef.Name,
 	}
-	clusterRel := clusterStoreRelPath(appTarget)
-	clusterPath := filepath.Join(d.Path, clusterRel)
-	clusterTarget := appTarget.raw
-	if err := checkNoSymlinkUnderClusterSecrets(d.Path, clusterPath); err != nil {
+	clusterYAMLRel, clusterYMLRel := clusterStoreRelPaths(appTarget)
+	clusterYAMLPath := filepath.Join(d.Path, clusterYAMLRel)
+	clusterYMLPath := filepath.Join(d.Path, clusterYMLRel)
+	if err := checkNoSymlinkUnderClusterSecrets(d.Path, filepath.Dir(clusterYAMLPath)); err != nil {
 		return deploySecretStore{}, err
 	}
 
-	localExists, err := fileExists(localPath)
-	if err != nil {
-		return deploySecretStore{}, err
+	type candidate struct {
+		path      string
+		inCluster bool
+		planLabel string
+		cmdTarget string
+		info      os.FileInfo
 	}
-	clusterExists, err := fileExists(clusterPath)
-	if err != nil {
-		return deploySecretStore{}, err
-	}
-	switch {
-	case localExists && clusterExists:
-		return deploySecretStore{}, fmt.Errorf("ambiguous secret store: both %s and cluster %s (%s) exist; remove one or pass --secrets <store> (or MOOCTL_SECRETS)", localName, d.Cluster.Ref, filepath.ToSlash(clusterRel))
-	case !localExists && !clusterExists:
-		return deploySecretStore{}, fmt.Errorf("%w for %s; create one with:\n  mooctl secret init %s\n  or: mooctl -c %s secret init %s", secretstore.ErrNoStore, appRef, localName, d.Cluster.Ref, clusterTarget)
-	case localExists:
-		return deploySecretStore{
-			path:      localPath,
+	candidates := []candidate{
+		{
+			path:      resolveLocalPath(env, localYAMLName),
 			inCluster: false,
-			planLabel: localName,
-			cmdTarget: localName,
-		}, nil
-	default:
+			planLabel: localYAMLName,
+			cmdTarget: localYAMLName,
+		},
+		{
+			path:      resolveLocalPath(env, localYMLName),
+			inCluster: false,
+			planLabel: localYMLName,
+			cmdTarget: localYMLName,
+		},
+		{
+			path:      clusterYAMLPath,
+			inCluster: true,
+			planLabel: fmt.Sprintf("cluster %s (%s)", d.Cluster.Ref, filepath.ToSlash(clusterYAMLRel)),
+			cmdTarget: appTarget.raw,
+		},
+		{
+			path:      clusterYMLPath,
+			inCluster: true,
+			planLabel: fmt.Sprintf("cluster %s (%s)", d.Cluster.Ref, filepath.ToSlash(clusterYMLRel)),
+			cmdTarget: appTarget.raw,
+		},
+	}
+
+	var found []candidate
+	for _, c := range candidates {
+		info, err := os.Lstat(c.path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return deploySecretStore{}, err
+		}
+		c.info = info
+		found = append(found, c)
+	}
+
+	switch len(found) {
+	case 0:
+		return deploySecretStore{}, fmt.Errorf("%w for %s; create one with:\n  mooctl secret init %s\n  or: mooctl -c %s secret init %s", secretstore.ErrNoStore, appRef, localYAMLName, d.Cluster.Ref, appTarget.raw)
+	case 1:
+		chosen := found[0]
+		if chosen.inCluster {
+			if chosen.info.Mode()&os.ModeSymlink != 0 {
+				return deploySecretStore{}, fmt.Errorf("refusing symlink %s inside cluster secrets directory", chosen.path)
+			}
+		} else if chosen.info.Mode()&os.ModeSymlink != 0 {
+			if _, err := os.Stat(chosen.path); errors.Is(err, os.ErrNotExist) {
+				return deploySecretStore{}, fmt.Errorf("%s: broken symbolic link", chosen.path)
+			} else if err != nil {
+				return deploySecretStore{}, err
+			}
+		}
 		return deploySecretStore{
-			path:       clusterPath,
-			inCluster:  true,
-			planLabel:  fmt.Sprintf("cluster %s (%s)", d.Cluster.Ref, filepath.ToSlash(clusterRel)),
-			cmdTarget:  clusterTarget,
+			path:       chosen.path,
+			inCluster:  chosen.inCluster,
+			planLabel:  chosen.planLabel,
+			cmdTarget:  chosen.cmdTarget,
 			clusterRef: d.Cluster.Ref,
 		}, nil
+	case 2:
+		if found[0].inCluster && found[1].inCluster {
+			return deploySecretStore{}, fmt.Errorf("ambiguous secret store: both %s and %s exist; remove one", found[0].planLabel, found[1].planLabel)
+		}
+		return deploySecretStore{}, fmt.Errorf("ambiguous secret store: both %s and %s exist; remove one or pass --secrets <store> (or MOOCTL_SECRETS)", found[0].planLabel, found[1].planLabel)
+	default:
+		labels := make([]string, len(found))
+		for i, c := range found {
+			labels[i] = c.planLabel
+		}
+		return deploySecretStore{}, fmt.Errorf("ambiguous secret store: multiple stores exist (%s); remove all but one or pass --secrets <store> (or MOOCTL_SECRETS)", strings.Join(labels, ", "))
 	}
-}
-
-func fileExists(path string) (bool, error) {
-	_, err := os.Stat(path)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, err
 }
 
 func readSecrets(env Env, cmd *cli.Command, resolved deploySecretStore, refs []deployfile.SecretRef) (map[string]string, error) {

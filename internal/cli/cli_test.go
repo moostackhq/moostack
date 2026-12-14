@@ -132,8 +132,8 @@ func TestClusterInitCreatesTheDirectoryStoreAndFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(gitignore) != "*.tmp\n.*.enc.yaml.*\n" {
-		t.Errorf(".gitignore = %q, want %q", string(gitignore), "*.tmp\n.*.enc.yaml.*\n")
+	if string(gitignore) != "*.tmp\n.*.enc.yaml.*\n.*.enc.yml.*\n" {
+		t.Errorf(".gitignore = %q, want %q", string(gitignore), "*.tmp\n.*.enc.yaml.*\n.*.enc.yml.*\n")
 	}
 	if msg := git(t, dir, "log", "--format=%s"); msg != "cluster init acme/prod" {
 		t.Errorf("log = %q", msg)

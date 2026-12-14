@@ -48,19 +48,19 @@ func secretCommand(env Env) *cli.Command {
 					&cli.BoolFlag{Name: "unverified", Usage: "skip decrypting --from store (does not verify sealed recipients)"},
 					&cli.StringSliceFlag{Name: "recipient", Usage: "add a recipient (SSH .pub, age1... public key, or key file); repeatable"},
 				},
-				Action: secretStoreAction(env, 1, 1, true, initAllowsClusterFlagsOnLocal, validateSecretInit, secretInit),
+				Action: secretStoreAction(env, 1, 1, storeCreate, initAllowsClusterFlagsOnLocal, validateSecretInit, secretInit),
 			},
 			{
 				Name:      "ls",
 				Usage:     "list secret names and metadata without decrypting values",
 				ArgsUsage: "<store>",
-				Action:    secretStoreAction(env, 1, 1, false, nil, nil, secretLs),
+				Action:    secretStoreAction(env, 1, 1, storeRead, nil, nil, secretLs),
 			},
 			{
 				Name:      "get",
 				Usage:     "print the raw decrypted value of one secret",
 				ArgsUsage: "<store> <name>",
-				Action:    secretStoreAction(env, 2, 2, false, nil, nil, secretGet),
+				Action:    secretStoreAction(env, 2, 2, storeRead, nil, nil, secretGet),
 			},
 			{
 				Name:      "set",
@@ -78,25 +78,25 @@ func secretCommand(env Env) *cli.Command {
 				Name:      "unset",
 				Usage:     "remove one secret from a store",
 				ArgsUsage: "<store> <name>",
-				Action:    secretStoreAction(env, 2, 2, true, nil, nil, secretUnset),
+				Action:    secretStoreAction(env, 2, 2, storeMutate, nil, nil, secretUnset),
 			},
 			{
 				Name:      "edit",
 				Usage:     "edit secrets in $VISUAL or $EDITOR",
 				ArgsUsage: "<store>",
-				Action:    secretStoreAction(env, 1, 1, true, nil, nil, secretEdit),
+				Action:    secretStoreAction(env, 1, 1, storeMutate, nil, nil, secretEdit),
 			},
 			{
 				Name:      "view",
 				Usage:     "print decrypted secrets as YAML",
 				ArgsUsage: "<store>",
-				Action:    secretStoreAction(env, 1, 1, false, nil, nil, secretView),
+				Action:    secretStoreAction(env, 1, 1, storeRead, nil, nil, secretView),
 			},
 			{
 				Name:      "rotate",
 				Usage:     "generate new values for the named secrets, or for every secret marked rotate",
 				ArgsUsage: "<store> [name...]",
-				Action:    secretStoreAction(env, 1, anyArgs, true, nil, nil, secretRotate),
+				Action:    secretStoreAction(env, 1, anyArgs, storeMutate, nil, nil, secretRotate),
 			},
 			{
 				Name:  "recipients",
@@ -109,19 +109,19 @@ func secretCommand(env Env) *cli.Command {
 						Flags: []cli.Flag{
 							&cli.BoolFlag{Name: "unverified", Usage: "list plaintext recipients without decrypting or verifying the sealed data key"},
 						},
-						Action: secretStoreAction(env, 1, 1, false, nil, nil, recipientsLs),
+						Action: secretStoreAction(env, 1, 1, storeRead, nil, nil, recipientsLs),
 					},
 					{
 						Name:      "add",
 						Usage:     "add a recipient to a secret store",
 						ArgsUsage: `<store> <key-or-file>`,
-						Action:    secretStoreAction(env, 2, 2, true, nil, validateRecipientAdd, recipientsAdd),
+						Action:    secretStoreAction(env, 2, 2, storeMutate, nil, validateRecipientAdd, recipientsAdd),
 					},
 					{
 						Name:      "rm",
 						Usage:     "remove a recipient and mark generated secrets for rotation",
 						ArgsUsage: "<store> <fingerprint | pubkey | comment>",
-						Action:    secretStoreAction(env, 2, 2, true, nil, nil, recipientsRm),
+						Action:    secretStoreAction(env, 2, 2, storeMutate, nil, nil, recipientsRm),
 					},
 					{
 						Name:      "replace",
@@ -130,7 +130,7 @@ func secretCommand(env Env) *cli.Command {
 						Flags: []cli.Flag{
 							&cli.BoolFlag{Name: "mark-rotate", Usage: "mark generated secrets for rotation"},
 						},
-						Action: secretStoreAction(env, 3, 3, true, nil, validateRecipientReplace, recipientsReplace),
+						Action: secretStoreAction(env, 3, 3, storeMutate, nil, validateRecipientReplace, recipientsReplace),
 					},
 				},
 			},
@@ -165,7 +165,15 @@ func wantArgRange(cmd *cli.Command, minArgs, maxArgs int) error {
 	return nil
 }
 
-func secretStoreAction(env Env, minArgs, maxArgs int, changes bool, allowClusterOnLocal func(*cli.Command) bool, validate func(Env, *cli.Command, []string) error, run func(*secretSession) error) cli.ActionFunc {
+type storeAccess int
+
+const (
+	storeRead storeAccess = iota
+	storeMutate
+	storeCreate
+)
+
+func secretStoreAction(env Env, minArgs, maxArgs int, access storeAccess, allowClusterOnLocal func(*cli.Command) bool, validate func(Env, *cli.Command, []string) error, run func(*secretSession) error) cli.ActionFunc {
 	return func(ctx context.Context, cmd *cli.Command) error {
 		if err := wantArgRange(cmd, minArgs, maxArgs); err != nil {
 			return err
@@ -175,7 +183,8 @@ func secretStoreAction(env Env, minArgs, maxArgs int, changes bool, allowCluster
 			return err
 		}
 		allowCluster := allowClusterOnLocal != nil && allowClusterOnLocal(cmd)
-		resolved, err := resolveStoreTarget(env, cmd, target, allowCluster)
+		forInit := access == storeCreate
+		resolved, err := resolveStoreTarget(env, cmd, target, allowCluster, forInit)
 		if err != nil {
 			return err
 		}
@@ -185,7 +194,7 @@ func secretStoreAction(env Env, minArgs, maxArgs int, changes bool, allowCluster
 				return err
 			}
 		}
-		if changes && resolved.isCluster() {
+		if access != storeRead && resolved.isCluster() {
 			pullCtx, stopPull := interrupt.Context(ctx, env.Exit)
 			repo, err := gitrepo.Open(pullCtx, resolved.clusterDir)
 			if err != nil {
@@ -201,7 +210,8 @@ func secretStoreAction(env Env, minArgs, maxArgs int, changes bool, allowCluster
 				return err
 			}
 			stopPull()
-			if err := checkNoSymlinkUnderClusterSecrets(resolved.clusterDir, resolved.path); err != nil {
+			resolved, err = reResolveClusterStore(resolved.clusterDir, target, forInit)
+			if err != nil {
 				return err
 			}
 		}
@@ -319,6 +329,15 @@ func (s *secretSession) open() (*secretstore.Store, error) {
 const runAgain = "run the command again"
 
 func (s *secretSession) save(store *secretstore.Store, again string) error {
+	if s.store.isCluster() {
+		after, err := reResolveClusterStore(s.store.clusterDir, s.store.target, false)
+		if err != nil {
+			return err
+		}
+		if after.path != s.store.path {
+			return fmt.Errorf("%s changed meanwhile; %s", s.store.label, again)
+		}
+	}
 	err := store.Save()
 	if errors.Is(err, secretstore.ErrChanged) {
 		return fmt.Errorf("%w; %s", err, again)
@@ -546,7 +565,12 @@ func secretInit(s *secretSession) error {
 		if err != nil {
 			return fmt.Errorf("--from: %w", err)
 		}
-		srcResolved, err := resolveStoreTarget(s.env, s.cmd, srcTarget, true)
+		var srcResolved resolvedStore
+		if srcTarget.isCluster() && s.store.isCluster() {
+			srcResolved, err = reResolveClusterStore(s.store.clusterDir, srcTarget, false)
+		} else {
+			srcResolved, err = resolveStoreTarget(s.env, s.cmd, srcTarget, true, false)
+		}
 		if err != nil {
 			return fmt.Errorf("--from: %w", err)
 		}
@@ -598,6 +622,9 @@ func secretInit(s *secretSession) error {
 
 	var createdDirs []string
 	if s.store.isCluster() {
+		if _, err := reResolveClusterStore(s.store.clusterDir, s.store.target, true); err != nil {
+			return err
+		}
 		var err error
 		createdDirs, err = createClusterSecretDirs(s.store.clusterDir, s.store.path, nil)
 		if err != nil {
@@ -683,7 +710,7 @@ func secretGet(s *secretSession) error {
 }
 
 func secretSetAction(env Env) cli.ActionFunc {
-	base := secretStoreAction(env, 2, 2, true, nil, validateSecretSet, secretSet)
+	base := secretStoreAction(env, 2, 2, storeMutate, nil, validateSecretSet, secretSet)
 	return func(ctx context.Context, cmd *cli.Command) error {
 		if cmd.NArg() > 2 {
 			return errors.New("secret values are never passed on the command line; run mooctl secret set <store> <name> to enter it interactively or pipe it on stdin")

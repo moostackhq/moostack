@@ -10,6 +10,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 )
 
@@ -89,11 +90,53 @@ func (r resolvedStore) secretCmd(op string) string {
 	return fmt.Sprintf("mooctl secret %s %s", op, r.target.raw)
 }
 
-func clusterStoreRelPath(t storeTarget) string {
+func clusterStoreRelPaths(t storeTarget) (yamlRel, ymlRel string) {
 	if t.kind == storeCluster {
-		return filepath.Join("secrets", "cluster.enc.yaml")
+		return filepath.Join("secrets", "cluster.enc.yaml"), filepath.Join("secrets", "cluster.enc.yml")
 	}
-	return filepath.Join("secrets", t.project, t.environment, t.app+".enc.yaml")
+	return filepath.Join("secrets", t.project, t.environment, t.app+".enc.yaml"),
+		filepath.Join("secrets", t.project, t.environment, t.app+".enc.yml")
+}
+
+func resolveClusterStoreRel(clusterDir string, t storeTarget, forInit bool) (rel string, exists bool, err error) {
+	yamlRel, ymlRel := clusterStoreRelPaths(t)
+	yamlPath := filepath.Join(clusterDir, yamlRel)
+	ymlPath := filepath.Join(clusterDir, ymlRel)
+	if err := checkNoSymlinkUnderClusterSecrets(clusterDir, filepath.Dir(yamlPath)); err != nil {
+		return "", false, err
+	}
+	yamlInfo, yamlErr := os.Lstat(yamlPath)
+	if yamlErr != nil && !errors.Is(yamlErr, fs.ErrNotExist) {
+		return "", false, yamlErr
+	}
+	ymlInfo, ymlErr := os.Lstat(ymlPath)
+	if ymlErr != nil && !errors.Is(ymlErr, fs.ErrNotExist) {
+		return "", false, ymlErr
+	}
+	hasYAML := yamlErr == nil
+	hasYML := ymlErr == nil
+	if hasYAML && hasYML {
+		return "", false, fmt.Errorf("ambiguous secret store: both %s and %s exist; remove one", filepath.ToSlash(yamlRel), filepath.ToSlash(ymlRel))
+	}
+	if hasYAML && yamlInfo.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("refusing symlink %s inside cluster secrets directory", yamlPath)
+	}
+	if hasYML && ymlInfo.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("refusing symlink %s inside cluster secrets directory", ymlPath)
+	}
+	if forInit {
+		if hasYAML {
+			return "", true, fmt.Errorf("%s: %w", yamlPath, os.ErrExist)
+		}
+		if hasYML {
+			return "", true, fmt.Errorf("%s: %w", ymlPath, os.ErrExist)
+		}
+		return yamlRel, false, nil
+	}
+	if hasYML {
+		return ymlRel, true, nil
+	}
+	return yamlRel, hasYAML, nil
 }
 
 func resolveLocalPath(env Env, raw string) string {
@@ -103,14 +146,52 @@ func resolveLocalPath(env Env, raw string) string {
 	return filepath.Join(env.dir(), raw)
 }
 
-func resolveStoreTarget(env Env, cmd *cli.Command, target storeTarget, allowClusterFlagsOnLocal bool) (resolvedStore, error) {
+func checkLocalBrokenSymlink(path, label string) error {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return nil
+	}
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s: broken symbolic link", label)
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+func reResolveClusterStore(clusterDir string, target storeTarget, forInit bool) (resolvedStore, error) {
+	d, err := clusterdir.Open(clusterDir)
+	if err != nil {
+		return resolvedStore{}, err
+	}
+	rel, _, err := resolveClusterStoreRel(d.Path, target, forInit)
+	if err != nil {
+		return resolvedStore{}, err
+	}
+	return resolvedStore{
+		target:     target,
+		path:       filepath.Join(d.Path, rel),
+		relPath:    filepath.ToSlash(rel),
+		clusterDir: d.Path,
+		clusterRef: d.Cluster.Ref,
+		label:      fmt.Sprintf("cluster %s: %s", d.Cluster.Ref, filepath.ToSlash(rel)),
+	}, nil
+}
+
+func resolveStoreTarget(env Env, cmd *cli.Command, target storeTarget, allowClusterFlagsOnLocal, forInit bool) (resolvedStore, error) {
 	if !target.isCluster() {
 		if !allowClusterFlagsOnLocal && (cmd.IsSet("cluster") || cmd.IsSet("dir")) {
 			return resolvedStore{}, fmt.Errorf("local secret store %q does not take -c/--cluster or -C/--dir", target.raw)
 		}
+		p := resolveLocalPath(env, target.raw)
+		if !forInit {
+			if err := checkLocalBrokenSymlink(p, target.raw); err != nil {
+				return resolvedStore{}, err
+			}
+		}
 		return resolvedStore{
 			target: target,
-			path:   resolveLocalPath(env, target.raw),
+			path:   p,
 			label:  target.raw,
 		}, nil
 	}
@@ -118,14 +199,13 @@ func resolveStoreTarget(env Env, cmd *cli.Command, target storeTarget, allowClus
 	if err != nil {
 		return resolvedStore{}, err
 	}
-	rel := clusterStoreRelPath(target)
-	full := filepath.Join(d.Path, rel)
-	if err := checkNoSymlinkUnderClusterSecrets(d.Path, full); err != nil {
+	rel, _, err := resolveClusterStoreRel(d.Path, target, forInit)
+	if err != nil {
 		return resolvedStore{}, err
 	}
 	return resolvedStore{
 		target:     target,
-		path:       full,
+		path:       filepath.Join(d.Path, rel),
 		relPath:    filepath.ToSlash(rel),
 		clusterDir: d.Path,
 		clusterRef: d.Cluster.Ref,

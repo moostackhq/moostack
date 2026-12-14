@@ -1,0 +1,17 @@
+=== secret set cluster (.enc.yml) ===
+Set API_KEY in cluster prod: secrets/cluster.enc.yml
+Committed locally (no remote configured).
+
+=== secret init cluster (existing .enc.yml) ===
+<cluster>/secrets/cluster.enc.yml: file already exists
+
+=== deploy plan (secrets.main.enc.yml) ===
+  Secret store: secrets.main.enc.yml
+  Secrets: DB_PASS
+
+=== deploy 2-way local ambiguity ===
+ambiguous secret store: both secrets.main.enc.yaml and secrets.main.enc.yml exist; remove one or pass --secrets <store> (or MOOCTL_SECRETS)
+
+=== deploy --secrets dangling symlink ===
+secrets.main.enc.yml: broken symbolic link
+

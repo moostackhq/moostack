@@ -1490,7 +1490,7 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 		git(t, home2, "clone", "--quiet", remote, other)
 		git(t, other, "config", "user.name", "Other")
 		git(t, other, "config", "user.email", "other@example.com")
-		if err := os.Remove(filepath.Join(other, "nodes", "node2.yml")); err != nil {
+		if err := os.Remove(filepath.Join(other, "nodes", "node2.yaml")); err != nil {
 			t.Fatal(err)
 		}
 		git(t, other, "commit", "--quiet", "-am", "remove node2")
@@ -1514,7 +1514,7 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 				git(t, home, "clone", "--quiet", remote, other)
 				git(t, other, "config", "user.name", "Other")
 				git(t, other, "config", "user.email", "other@example.com")
-				if err := os.Remove(filepath.Join(other, "nodes", "node2.yml")); err != nil {
+				if err := os.Remove(filepath.Join(other, "nodes", "node2.yaml")); err != nil {
 					t.Fatal(err)
 				}
 				git(t, other, "commit", "--quiet", "-am", "drop node2 from dir")

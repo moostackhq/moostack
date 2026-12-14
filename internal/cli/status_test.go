@@ -94,7 +94,7 @@ func TestStatusListsEachKindOfDrift(t *testing.T) {
 	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.8", arch: "arm64", controlPlane: true}
 	delete(c.nodes, "node3")
 	c.hosts["root@h1"].files[AppliedCommitFile] = strings.Repeat("ab", 20) + "\n"
-	cluster := filepath.Join(prodDir(t, home).Path, "cluster.yml")
+	cluster := filepath.Join(prodDir(t, home).Path, "cluster.yaml")
 	data, err := os.ReadFile(cluster)
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +252,7 @@ func TestStatusOfADirectoryWithNodesButNoControlPlaneIsTheClusterDirectoryAlone(
 	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	path := filepath.Join(prodDir(t, home).Path, "nodes", "node1.yml")
+	path := filepath.Join(prodDir(t, home).Path, "nodes", "node1.yaml")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

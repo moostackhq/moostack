@@ -3,6 +3,7 @@ package deployfile
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -835,9 +836,42 @@ type sources struct {
 	base, environment         []byte
 }
 
+func resolveYAMLFile(dir, base string) (string, error) {
+	yamlPath := filepath.Join(dir, base+".yaml")
+	ymlPath := filepath.Join(dir, base+".yml")
+	yamlInfo, yamlErr := os.Lstat(yamlPath)
+	if yamlErr != nil && !errors.Is(yamlErr, fs.ErrNotExist) {
+		return "", yamlErr
+	}
+	ymlInfo, ymlErr := os.Lstat(ymlPath)
+	if ymlErr != nil && !errors.Is(ymlErr, fs.ErrNotExist) {
+		return "", ymlErr
+	}
+	hasYAML := yamlErr == nil
+	hasYML := ymlErr == nil
+	if hasYAML && hasYML {
+		return "", fmt.Errorf("both %s and %s exist; remove one", yamlPath, ymlPath)
+	}
+	chosen, info := yamlPath, yamlInfo
+	if hasYML {
+		chosen, info = ymlPath, ymlInfo
+	}
+	if (hasYAML || hasYML) && info.Mode()&fs.ModeSymlink != 0 {
+		if _, err := os.Stat(chosen); errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("%s: broken symbolic link", chosen)
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return chosen, nil
+}
+
 func open(dir, environment string) (*sources, error) {
-	s := &sources{basePath: filepath.Join(dir, FileName)}
-	var err error
+	basePath, err := resolveYAMLFile(dir, "deploy")
+	if err != nil {
+		return nil, err
+	}
+	s := &sources{basePath: basePath}
 	if s.base, err = os.ReadFile(s.basePath); err != nil {
 		return nil, err
 	}
@@ -847,7 +881,11 @@ func open(dir, environment string) (*sources, error) {
 	if err := CheckName(environment); err != nil {
 		return nil, fmt.Errorf("environment: %w", err)
 	}
-	s.environmentPath = filepath.Join(dir, EnvironmentFileName(environment))
+	envPath, err := resolveYAMLFile(dir, "deploy."+environment)
+	if err != nil {
+		return nil, err
+	}
+	s.environmentPath = envPath
 	if s.environment, err = os.ReadFile(s.environmentPath); err != nil {
 		return nil, err
 	}
@@ -884,11 +922,11 @@ func (s *sources) ref() (Ref, fileVersion, error) {
 	}
 	switch {
 	case !environment.Version.IsZero():
-		return Ref{}, fileVersion{}, fmt.Errorf("%s: version: %s gives it", s.environmentPath, FileName)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: version: %s gives it", s.environmentPath, filepath.Base(s.basePath))
 	case !environment.Project.IsZero():
-		return Ref{}, fileVersion{}, fmt.Errorf("%s: project: %s gives it", s.environmentPath, FileName)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: project: %s gives it", s.environmentPath, filepath.Base(s.basePath))
 	case !environment.Name.IsZero():
-		return Ref{}, fileVersion{}, fmt.Errorf("%s: name: %s gives it", s.environmentPath, FileName)
+		return Ref{}, fileVersion{}, fmt.Errorf("%s: name: %s gives it", s.environmentPath, filepath.Base(s.basePath))
 	}
 	var out Ref
 	if err := base.Project.Decode(&out.Project); err != nil {
