@@ -28,6 +28,9 @@ func (r *resolver) applyLine(f *file, line string) error {
 		return r.setProxy(f, keyword, rest)
 	}
 	if len(args) == 0 {
+		if keyword == "userknownhostsfile" || keyword == "globalknownhostsfile" {
+			return nil
+		}
 		return fmt.Errorf("no argument after keyword %q", keyword)
 	}
 	if !parsed[keyword] {
@@ -48,6 +51,10 @@ func (r *resolver) applyLine(f *file, line string) error {
 		return err
 	case "include":
 		return r.include(f, args)
+	case "userknownhostsfile":
+		return r.setKnownHosts(f, "UserKnownHostsFile", &r.userKnownHosts, args)
+	case "globalknownhostsfile":
+		return r.setKnownHosts(f, "GlobalKnownHostsFile", &r.globalKnownHosts, args)
 	}
 	if len(args) > 1 {
 		return fmt.Errorf("keyword %s has extra arguments at end of line", keyword)
@@ -100,16 +107,61 @@ func (r *resolver) applyLine(f *file, line string) error {
 			return err
 		}
 		setOnce(f.active, &r.connectTimeout, d)
+	case "stricthostkeychecking":
+		mode, err := parseStrictHostKeyChecking(arg)
+		if err != nil {
+			return err
+		}
+		setOnce(f.active, &r.strictHostKeyChecking, mode)
 	}
 	return nil
 }
 
+func parseStrictHostKeyChecking(arg string) (StrictHostKeyChecking, error) {
+	switch strings.ToLower(arg) {
+	case "yes", "true":
+		return StrictHostKeyYes, nil
+	case "no", "false", "off":
+		return StrictHostKeyNo, nil
+	case "ask":
+		return StrictHostKeyAsk, nil
+	case "accept-new":
+		return StrictHostKeyAcceptNew, nil
+	default:
+		return "", fmt.Errorf("bad StrictHostKeyChecking value %q", arg)
+	}
+}
+
+const maxKnownHostsFiles = 32
+
+func (r *resolver) setKnownHosts(f *file, keyword string, dst **knownHostsList, args []string) error {
+	for _, arg := range args {
+		if strings.EqualFold(arg, "none") {
+			if len(args) > 1 {
+				return fmt.Errorf("%s \"none\" must appear alone", keyword)
+			}
+			setOnce(f.active, dst, knownHostsList{})
+			return nil
+		}
+	}
+	if f.active && *dst == nil && len(args) > maxKnownHostsFiles {
+		return fmt.Errorf("too many %s entries", keyword)
+	}
+	files := make([]located, len(args))
+	for i, arg := range args {
+		files[i] = located{value: arg, at: f.at()}
+	}
+	setOnce(f.active, dst, knownHostsList{files: files})
+	return nil
+}
+
 // parsed are the keywords Settings depends on, besides ProxyCommand and
-// ProxyJump. Each option among them takes one argument.
+// ProxyJump.
 var parsed = map[string]bool{
 	"host": true, "match": true, "include": true,
 	"hostname": true, "user": true, "port": true, "identityfile": true, "identitiesonly": true,
-	"identityagent": true, "connecttimeout": true, "hostkeyalias": true,
+	"identityagent": true, "connecttimeout": true, "hostkeyalias": true, "stricthostkeychecking": true,
+	"userknownhostsfile": true, "globalknownhostsfile": true,
 }
 
 // setProxy applies a ProxyCommand or ProxyJump line, whose rest is

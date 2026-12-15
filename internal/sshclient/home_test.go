@@ -73,9 +73,10 @@ func (h *home) write(t *testing.T, name string, data []byte) {
 func (h *home) options() sshclient.Options {
 	return sshclient.Options{
 		SSH: sshconfig.Options{
-			UserConfig: filepath.Join(h.dir, ".ssh", "config"),
-			LocalUser:  "op",
-			Home:       h.dir,
+			UserConfig:                   filepath.Join(h.dir, ".ssh", "config"),
+			LocalUser:                    "op",
+			Home:                         h.dir,
+			DefaultGlobalKnownHostsFiles: []string{},
 		},
 		Getenv: func(name string) string { return h.env[name] },
 	}

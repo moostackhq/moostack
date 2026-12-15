@@ -137,15 +137,53 @@ func (s *server) serve(c net.Conn, config *ssh.ServerConfig) {
 	}
 	go s.answerGlobalRequests(reqs)
 	for nc := range chans {
-		if nc.ChannelType() != "session" {
-			nc.Reject(ssh.UnknownChannelType, "only sessions")
-			continue
+		switch nc.ChannelType() {
+		case "session":
+			ch, reqs, err := nc.Accept()
+			if err != nil {
+				continue
+			}
+			go s.serveSession(ch, reqs)
+		case "direct-tcpip":
+			var req struct {
+				Host       string
+				Port       uint32
+				OriginHost string
+				OriginPort uint32
+			}
+			if err := ssh.Unmarshal(nc.ExtraData(), &req); err != nil {
+				nc.Reject(ssh.ConnectionFailed, err.Error())
+				continue
+			}
+			target, err := net.Dial("tcp", net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port))))
+			if err != nil {
+				nc.Reject(ssh.ConnectionFailed, err.Error())
+				continue
+			}
+			ch, reqs, err := nc.Accept()
+			if err != nil {
+				target.Close()
+				continue
+			}
+			go ssh.DiscardRequests(reqs)
+			go func() {
+				defer ch.Close()
+				defer target.Close()
+				done := make(chan struct{})
+				go func() {
+					io.Copy(target, ch)
+					if tc, ok := target.(*net.TCPConn); ok {
+						tc.CloseWrite()
+					}
+					close(done)
+				}()
+				io.Copy(ch, target)
+				ch.CloseWrite()
+				<-done
+			}()
+		default:
+			nc.Reject(ssh.UnknownChannelType, "only sessions and direct-tcpip")
 		}
-		ch, reqs, err := nc.Accept()
-		if err != nil {
-			continue
-		}
-		go s.serveSession(ch, reqs)
 	}
 }
 

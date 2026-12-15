@@ -26,16 +26,15 @@ func (r *route) close() {
 	}
 }
 
-// maxJumpDepth is how deeply jump hosts' own ProxyJumps may nest, which
-// stops a loop of them.
+// maxJumpDepth is how deeply jump hosts' own ProxyJumps may nest.
 const maxJumpDepth = 8
 
 // routeTo returns the route to the host of the settings s, through the
-// jump hosts its ProxyJump names. As in OpenSSH, the first jump host is
-// reached through its own ProxyJump, and each later one through the jump
-// host before it.
+// jump hosts its ProxyJump names. The first jump host is reached through
+// its own ProxyJump, and each later one through the jump host before it.
 //
-// A jump host's key isn't checked: only the node's key is pinned.
+// Each jump host is verified against the operator's read-only OpenSSH
+// known_hosts files resolved independently for that hop.
 func routeTo(ctx context.Context, s sshconfig.Settings, opts Options, depth int) (*route, error) {
 	if s.ProxyJump == "" {
 		var d net.Dialer
@@ -69,7 +68,16 @@ func routeTo(ctx context.Context, s sshconfig.Settings, opts Options, depth int)
 			}
 			r = first
 		}
-		jump, _, err := connectAsOperator(ctx, r, hs, opts, hostKeyCheck{callback: ssh.InsecureIgnoreHostKey()})
+		if err := ctx.Err(); err != nil {
+			r.close()
+			return nil, err
+		}
+		check, err := jumpHostKeyCheck(hs, nil)
+		if err != nil {
+			r.close()
+			return nil, fmt.Errorf("connecting to jump host %s: %w", hop, err)
+		}
+		jump, _, err := connectAsOperator(ctx, r, hs, opts, check)
 		if err != nil {
 			r.close()
 			return nil, fmt.Errorf("connecting to jump host %s: %w", hop, err)
@@ -107,10 +115,8 @@ func resolveHop(ctx context.Context, hop string, opts Options) (sshconfig.Settin
 		}
 		target = user + "@" + target
 	}
-	s, err := sshconfig.Resolve(ctx, target, opts.SSH)
-	if err != nil {
-		return sshconfig.Settings{}, fmt.Errorf("jump host %s: %w", hop, err)
-	}
+	hopOpts := opts.SSH
+	hopOpts.Port = 0
 	if port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil {
@@ -119,7 +125,11 @@ func resolveHop(ctx context.Context, hop string, opts Options) (sshconfig.Settin
 		if err != nil || n < 1 || n > 65535 {
 			return sshconfig.Settings{}, fmt.Errorf("jump host %s: bad port %q", hop, port)
 		}
-		s.Port = n
+		hopOpts.Port = n
+	}
+	s, err := sshconfig.Resolve(ctx, target, hopOpts)
+	if err != nil {
+		return sshconfig.Settings{}, fmt.Errorf("jump host %s: %w", hop, err)
 	}
 	return s, nil
 }

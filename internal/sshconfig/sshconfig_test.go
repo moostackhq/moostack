@@ -941,7 +941,7 @@ Match exec "test %h/%n/%p/%k/%r/%j = Web1.Example.com/Web1/2200/alias1/deploy/::
 `},
 		target: "Web1",
 		want: sshconfig.Settings{HostName: "web1.example.com", User: "deploy", Port: 2200, IdentityFiles: defaultIdentityFiles,
-			IdentitiesOnly: true, ProxyJump: "a@first:1,b@[::1]:2"},
+			IdentitiesOnly: true, ProxyJump: "a@first:1,b@[::1]:2", HostKeyAlias: "alias1"},
 	},
 	{
 		name: "Match exec's %r is the target's user, or User before its tokens are expanded",
@@ -1627,6 +1627,27 @@ func withHome(s sshconfig.Settings, home string) sshconfig.Settings {
 		files = append(files, r.Replace(f))
 	}
 	s.IdentityFiles = files
+	if s.StrictHostKeyChecking == "" {
+		s.StrictHostKeyChecking = sshconfig.StrictHostKeyAsk
+	}
+	if s.UserKnownHostsFiles == nil {
+		s.UserKnownHostsFiles = []string{
+			filepath.Join(home, ".ssh", "known_hosts"),
+			filepath.Join(home, ".ssh", "known_hosts2"),
+		}
+	} else {
+		var ukh []string
+		for _, f := range s.UserKnownHostsFiles {
+			ukh = append(ukh, r.Replace(f))
+		}
+		s.UserKnownHostsFiles = ukh
+	}
+	if s.GlobalKnownHostsFiles == nil {
+		s.GlobalKnownHostsFiles = []string{
+			"/etc/ssh/ssh_known_hosts",
+			"/etc/ssh/ssh_known_hosts2",
+		}
+	}
 	return s
 }
 
@@ -1747,8 +1768,14 @@ func sshG(t *testing.T, config, target, home string) sshconfig.Settings {
 	if err != nil {
 		t.Fatalf("ssh -G: %v", err)
 	}
+	return parseSSHG(t, string(out), home)
+}
+
+func parseSSHG(t *testing.T, out, home string) sshconfig.Settings {
+	t.Helper()
 	var s sshconfig.Settings
-	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	var err error
+	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		key, value, _ := strings.Cut(sc.Text(), " ")
 		switch key {
@@ -1779,6 +1806,29 @@ func sshG(t *testing.T, config, target, home string) sshconfig.Settings {
 					t.Fatal(err)
 				}
 				s.ConnectTimeout = time.Duration(n) * time.Second
+			}
+		case "hostkeyalias":
+			s.HostKeyAlias = value
+		case "stricthostkeychecking":
+			switch value {
+			case "true", "yes":
+				s.StrictHostKeyChecking = sshconfig.StrictHostKeyYes
+			case "false", "no", "off":
+				s.StrictHostKeyChecking = sshconfig.StrictHostKeyNo
+			case "ask":
+				s.StrictHostKeyChecking = sshconfig.StrictHostKeyAsk
+			case "accept-new":
+				s.StrictHostKeyChecking = sshconfig.StrictHostKeyAcceptNew
+			default:
+				t.Fatalf("unexpected ssh -G stricthostkeychecking %q", value)
+			}
+		case "userknownhostsfile":
+			if value != "none" && value != "" {
+				s.UserKnownHostsFiles = strings.Split(value, " ")
+			}
+		case "globalknownhostsfile":
+			if value != "none" && value != "" {
+				s.GlobalKnownHostsFiles = strings.Split(value, " ")
 			}
 		}
 	}

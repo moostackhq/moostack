@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +28,26 @@ type Options struct {
 	LocalUser string
 	// Home is the local user's home directory.
 	Home string
+	// Port overrides the config's Port when non-zero, so %p expands to it
+	// during config resolution.
+	Port int
+	// DefaultGlobalKnownHostsFiles overrides the default
+	// /etc/ssh/ssh_known_hosts and /etc/ssh/ssh_known_hosts2 when the
+	// config doesn't set GlobalKnownHostsFile. Nil uses the defaults; a
+	// non-nil empty slice uses none.
+	DefaultGlobalKnownHostsFiles []string
 }
+
+// StrictHostKeyChecking is the resolved value of the StrictHostKeyChecking
+// directive.
+type StrictHostKeyChecking string
+
+const (
+	StrictHostKeyAsk       StrictHostKeyChecking = "ask"
+	StrictHostKeyYes       StrictHostKeyChecking = "yes"
+	StrictHostKeyNo        StrictHostKeyChecking = "no"
+	StrictHostKeyAcceptNew StrictHostKeyChecking = "accept-new"
+)
 
 // Settings are the resolved settings for one target.
 type Settings struct {
@@ -46,7 +66,22 @@ type Settings struct {
 	ProxyJump string
 	// ConnectTimeout is zero when the config doesn't set it.
 	ConnectTimeout time.Duration
+	// HostKeyAlias is empty when the config doesn't set it. It is
+	// ASCII-lowercased.
+	HostKeyAlias string
+	// StrictHostKeyChecking defaults to StrictHostKeyAsk.
+	StrictHostKeyChecking StrictHostKeyChecking
+	// UserKnownHostsFiles are the user's known_hosts files, expanded, or
+	// empty when UserKnownHostsFile is none.
+	UserKnownHostsFiles []string
+	// GlobalKnownHostsFiles are the system's known_hosts files, verbatim,
+	// or empty when GlobalKnownHostsFile is none.
+	GlobalKnownHostsFiles []string
 }
+
+// defaultGlobalKnownHostsFiles are the system-wide known_hosts files
+// OpenSSH reads when GlobalKnownHostsFile isn't set.
+var defaultGlobalKnownHostsFiles = []string{"/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"}
 
 // defaultIdentityFiles are the files in ~/.ssh that OpenSSH tries when the
 // config names none.
@@ -60,10 +95,16 @@ func Resolve(ctx context.Context, target string, opts Options) (Settings, error)
 	if err != nil {
 		return Settings{}, err
 	}
-	// The target's user is set first, so it wins.
+	if opts.Port < 0 || opts.Port > 65535 {
+		return Settings{}, fmt.Errorf("bad port %d", opts.Port)
+	}
 	r := &resolver{ctx: ctx, opts: opts, host: t.host}
 	if t.user != nil {
 		r.user = &located{value: *t.user}
+	}
+	if opts.Port > 0 {
+		p := opts.Port
+		r.port = &p
 	}
 	if opts.UserConfig != "" {
 		user := file{includeDir: filepath.Join(opts.Home, ".ssh"), enabled: true, checkPermissions: true, userConfig: true}
@@ -94,9 +135,16 @@ type resolver struct {
 	port                   *int
 	identitiesOnly         *bool
 	connectTimeout         *time.Duration
+	strictHostKeyChecking  *StrictHostKeyChecking
 	identityFiles          []located
+	userKnownHosts         *knownHostsList
+	globalKnownHosts       *knownHostsList
 	// proxy is the first ProxyJump or ProxyCommand.
 	proxy *proxy
+}
+
+type knownHostsList struct {
+	files []located
 }
 
 // proxy is a ProxyJump or ProxyCommand. Its value is the jump hosts, or
@@ -257,7 +305,75 @@ func (r *resolver) settings() (Settings, error) {
 	if r.connectTimeout != nil {
 		s.ConnectTimeout = *r.connectTimeout
 	}
+	if r.hostKeyAlias != nil {
+		s.HostKeyAlias = asciiLower(*r.hostKeyAlias)
+	}
+	s.StrictHostKeyChecking = StrictHostKeyAsk
+	if r.strictHostKeyChecking != nil {
+		s.StrictHostKeyChecking = *r.strictHostKeyChecking
+	}
+	if r.userKnownHosts == nil {
+		s.UserKnownHostsFiles = []string{
+			filepath.Join(r.opts.Home, ".ssh", "known_hosts"),
+			filepath.Join(r.opts.Home, ".ssh", "known_hosts2"),
+		}
+	} else if len(r.userKnownHosts.files) > 0 {
+		khTokens, err := r.knownHostsTokens(s)
+		if err != nil {
+			return Settings{}, err
+		}
+		s.UserKnownHostsFiles = make([]string, 0, len(r.userKnownHosts.files))
+		for _, f := range r.userKnownHosts.files {
+			path, err := r.expandAt(f, "UserKnownHostsFile", khTokens, true)
+			if err != nil {
+				return Settings{}, err
+			}
+			s.UserKnownHostsFiles = append(s.UserKnownHostsFiles, path)
+		}
+	}
+	if r.globalKnownHosts == nil {
+		if r.opts.DefaultGlobalKnownHostsFiles != nil {
+			if len(r.opts.DefaultGlobalKnownHostsFiles) > 0 {
+				s.GlobalKnownHostsFiles = slices.Clone(r.opts.DefaultGlobalKnownHostsFiles)
+			}
+		} else {
+			s.GlobalKnownHostsFiles = slices.Clone(defaultGlobalKnownHostsFiles)
+		}
+	} else if len(r.globalKnownHosts.files) > 0 {
+		s.GlobalKnownHostsFiles = make([]string, 0, len(r.globalKnownHosts.files))
+		for _, f := range r.globalKnownHosts.files {
+			s.GlobalKnownHostsFiles = append(s.GlobalKnownHostsFiles, f.value)
+		}
+	}
 	return s, nil
+}
+
+// knownHostsTokens builds the %-tokens available in UserKnownHostsFile.
+func (r *resolver) knownHostsTokens(s Settings) (map[byte]string, error) {
+	alias := r.host
+	if s.HostKeyAlias != "" {
+		alias = s.HostKeyAlias
+	}
+	jump := ""
+	if r.proxy != nil && !r.proxy.command {
+		jump = r.proxy.lastHost
+	}
+	return r.connectionTokens("UserKnownHostsFile", s.HostName, s.Port, s.User, alias, jump)
+}
+
+func asciiLower(s string) string {
+	b := []byte(s)
+	changed := false
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return string(b)
 }
 
 // readConfig reads the file at path, unless it is a directory. With
@@ -286,13 +402,9 @@ func readConfig(path string, checkPermissions bool) (data []byte, isDir bool, er
 // expandAt expands v's tokens, and a leading "~" if tilde is set, with an
 // error that names v's location.
 func (r *resolver) expandAt(v located, keyword string, tokens map[byte]string, tilde bool) (string, error) {
-	s := v.value
-	var err error
-	if tilde {
+	s, err := expand(v.value, keyword, tokens)
+	if err == nil && tilde {
 		s, err = r.expandTilde(s)
-	}
-	if err == nil {
-		s, err = expand(s, keyword, tokens)
 	}
 	if err != nil {
 		return "", &lineError{at: v.at, err: err}

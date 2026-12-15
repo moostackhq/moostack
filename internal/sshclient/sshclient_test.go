@@ -207,6 +207,10 @@ Host *
   IdentitiesOnly yes
 `)
 			h.write(t, ".ssh/key", file)
+			h.write(t, ".ssh/known_hosts", []byte(
+				khLine("[127.0.0.1]:"+d.port, d.hostKey)+
+					khLine("127.0.0.2", d.hostKey),
+			))
 			ctx := testContext(t)
 			cl, err := sshclient.Dial(ctx, d.node(), h.options())
 			if err != nil {

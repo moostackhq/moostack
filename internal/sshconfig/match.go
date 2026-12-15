@@ -82,13 +82,8 @@ func (r *resolver) match(criteria []string, enabled bool) (bool, error) {
 }
 
 // expandExec expands the tokens of a Match exec command from what the
-// config has set so far, as OpenSSH does.
+// config has set so far.
 func (r *resolver) expandExec(command string) (string, error) {
-	local, err := os.Hostname()
-	if err != nil {
-		return "", fmt.Errorf("Match exec: %w", err)
-	}
-	short, _, _ := strings.Cut(local, ".")
 	host := r.hostNameSoFar()
 	port := 22
 	if r.port != nil {
@@ -98,9 +93,24 @@ func (r *resolver) expandExec(command string) (string, error) {
 	if r.hostKeyAlias != nil {
 		alias = *r.hostKeyAlias
 	}
-	user, jump := r.userSoFar(), r.jumpHostSoFar()
-	hash := sha1.Sum([]byte(local + host + strconv.Itoa(port) + user + jump))
-	return expandTokens(command, "Match exec", map[byte]string{
+	tokens, err := r.connectionTokens("Match exec", host, port, r.userSoFar(), alias, r.jumpHostSoFar())
+	if err != nil {
+		return "", err
+	}
+	return expandTokens(command, "Match exec", tokens)
+}
+
+// connectionTokens builds the connection %-tokens for keyword from the
+// resolved host, port, user, host-key alias and jump host values.
+func (r *resolver) connectionTokens(keyword, host string, port int, user, alias, jump string) (map[byte]string, error) {
+	local, err := os.Hostname()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", keyword, err)
+	}
+	short, _, _ := strings.Cut(local, ".")
+	portStr := strconv.Itoa(port)
+	hash := sha1.Sum([]byte(local + host + portStr + user + jump))
+	return map[byte]string{
 		'C': hex.EncodeToString(hash[:]),
 		'L': short,
 		'd': r.opts.Home,
@@ -110,10 +120,10 @@ func (r *resolver) expandExec(command string) (string, error) {
 		'k': alias,
 		'l': local,
 		'n': r.host,
-		'p': strconv.Itoa(port),
+		'p': portStr,
 		'r': user,
 		'u': r.opts.LocalUser,
-	})
+	}, nil
 }
 
 // jumpHostSoFar is the host of the last hop of the ProxyJump the config has

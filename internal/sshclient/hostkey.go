@@ -101,22 +101,24 @@ func pinned(target string, keys []ssh.PublicKey) ssh.HostKeyCallback {
 
 func sameKey(a, b ssh.PublicKey) bool { return bytes.Equal(a.Marshal(), b.Marshal()) }
 
-// hostKeyAlgorithms are the algorithms that keys can be used with, so
-// that a server with several host keys presents a pinned one.
+// hostKeyAlgorithms returns the signature algorithms for keys.
 func hostKeyAlgorithms(keys []ssh.PublicKey) []string {
 	var algos []string
 	for _, k := range keys {
-		// An RSA key's or certificate's type names its legacy SHA-1
-		// algorithm. Its SHA-2 algorithms, which OpenSSH uses, have names
-		// of their own.
-		switch k.Type() {
-		case ssh.KeyAlgoRSA:
-			algos = append(algos, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256)
-		case ssh.CertAlgoRSAv01:
-			algos = append(algos, ssh.CertAlgoRSASHA512v01, ssh.CertAlgoRSASHA256v01)
-		default:
-			algos = append(algos, k.Type())
-		}
+		algos = append(algos, keyTypeAlgorithms(k.Type())...)
 	}
 	return algos
+}
+
+// keyTypeAlgorithms maps a public key or certificate type to its wire KEX
+// signature algorithms, expanding RSA types to SHA-2.
+func keyTypeAlgorithms(keyType string) []string {
+	switch keyType {
+	case ssh.KeyAlgoRSA:
+		return []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}
+	case ssh.CertAlgoRSAv01:
+		return []string{ssh.CertAlgoRSASHA512v01, ssh.CertAlgoRSASHA256v01}
+	default:
+		return []string{keyType}
+	}
 }
