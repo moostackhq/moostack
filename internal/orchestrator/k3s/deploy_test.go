@@ -6228,9 +6228,14 @@ func TestSequencesOfAnothersWritesBesideADeploysNeverHaveItWriteWhatWasMadeAfter
 					case 0:
 						acts++
 						did = append(did, "changed before a "+r.Method)
+						before, getErr := services.Get(ctx, "web", metav1.GetOptions{})
 						body := fmt.Sprintf(`{"metadata":{"annotations":{"example.test/written":"%d"}}}`, acts)
-						if _, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+						if patched, err := services.Patch(ctx, "web", types.MergePatchType, []byte(body), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
 							t.Error(err)
+						} else if err == nil && getErr == nil {
+							if wantRV, tracked := after[patched.UID]; tracked && before.UID == patched.UID && before.ResourceVersion == wantRV {
+								after[patched.UID] = patched.ResourceVersion
+							}
 						}
 					case 1:
 						acts++
