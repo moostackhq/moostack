@@ -27,6 +27,8 @@ type Fake struct {
 	Logged          map[model.AppRef]string
 	ContainerLogged map[string]string
 	Volumes         map[string][]string
+	StorageInUse    map[string][]string
+	Supported       *orchestrator.Capabilities
 	NoReplicas      map[model.AppRef]bool
 	FailRollout     map[model.AppRef]error
 	FailRollback    map[model.AppRef]error
@@ -43,6 +45,9 @@ type Fake struct {
 	adding      map[string]bool
 	console     string
 	consoleHost string
+	features    model.ClusterFeatures
+	acme        model.ACMEConfig
+	storage     map[string]model.StorageState
 	failures    map[string]error
 }
 
@@ -192,6 +197,7 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	for i, r := range app.Routes {
 		app.Routes[i].Paths = slices.Clone(r.Paths)
 	}
+	app.VolumeSpecs = slices.Clone(app.VolumeSpecs)
 	f.mu.Lock()
 	if err := f.taken(app); err != nil {
 		f.mu.Unlock()
@@ -840,6 +846,257 @@ func (f *Fake) ConsoleHost() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.consoleHost
+}
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+func isPublicIP(a netip.Addr) bool {
+	return a.Is4() && a.IsGlobalUnicast() && !a.IsPrivate() && !cgnat.Contains(a)
+}
+
+func (f *Fake) capabilitiesLocked() orchestrator.Capabilities {
+	if f.Supported != nil {
+		return orchestrator.Capabilities{
+			MetricsServer:   f.Supported.MetricsServer,
+			StorageBackends: slices.Clone(f.Supported.StorageBackends),
+		}
+	}
+	return orchestrator.Capabilities{
+		MetricsServer:   true,
+		StorageBackends: []string{"local"},
+	}
+}
+
+func (f *Fake) Capabilities() orchestrator.Capabilities {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.capabilitiesLocked()
+}
+
+func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "ClusterState"); err != nil {
+		return model.ClusterState{}, err
+	}
+	domain := f.consoleHost
+	if d, ok := strings.CutPrefix(domain, "console."); ok {
+		domain = d
+	}
+	caps := f.capabilitiesLocked()
+	byName := map[string]model.StorageState{}
+	if slices.Contains(caps.StorageBackends, "local") {
+		byName["local"] = model.StorageState{Name: "local", Ready: true}
+	}
+	for name, st := range f.storage {
+		st.InUseBy = nil
+		byName[name] = st
+	}
+	for name, st := range byName {
+		if inUse := f.StorageInUse[name]; len(inUse) > 0 {
+			st.InUseBy = slices.Clone(inUse)
+			slices.Sort(st.InUseBy)
+			byName[name] = st
+		}
+	}
+	storage := make([]model.StorageState, 0, len(byName))
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		storage = append(storage, byName[name])
+	}
+	return model.ClusterState{
+		Features: f.features,
+		ACME:     f.acme,
+		Domain:   domain,
+		Storage:  storage,
+	}, nil
+}
+
+func (f *Fake) ReconcileACME(ctx context.Context, acme model.ACMEConfig, nodes []model.Node, tell func(orchestrator.Progress)) error {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
+	err := f.begin(ctx, "ReconcileACME")
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(nodes, func(n model.Node) bool { return isPublicIP(n.PublicAddress) }) {
+		return nil
+	}
+	tell(orchestrator.Progress{Step: orchestrator.Applying})
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	const itemName = "certificate issuer"
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: itemName, State: "waiting for ready"})
+	if ctx.Err() != nil {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: itemName, State: "waiting for ready", Outcome: orchestrator.Failed})
+		return context.Cause(ctx)
+	}
+	f.mu.Lock()
+	f.acme = acme
+	f.mu.Unlock()
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: itemName, State: "ready", Outcome: orchestrator.Done})
+	return nil
+}
+
+func (f *Fake) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(orchestrator.Progress)) error {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
+	err := f.begin(ctx, "ReconcileFeatures")
+	caps := f.capabilitiesLocked()
+	was := f.features
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if want.MetricsServer && !caps.MetricsServer {
+		return errors.New("metrics-server isn't supported by this cluster backend")
+	}
+	const itemName = "metrics-server"
+	if want.MetricsServer {
+		tell(orchestrator.Progress{Step: orchestrator.Applying})
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: itemName, State: "0 of 1 running"})
+		if ctx.Err() != nil {
+			tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: itemName, State: "0 of 1 running", Outcome: orchestrator.Failed})
+			return context.Cause(ctx)
+		}
+		f.mu.Lock()
+		f.features = want
+		f.mu.Unlock()
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: itemName, State: "1 of 1 running", Outcome: orchestrator.Done})
+		return nil
+	}
+	if !was.MetricsServer {
+		return nil
+	}
+	tell(orchestrator.Progress{Step: orchestrator.Removing})
+	tell(orchestrator.Progress{Step: orchestrator.Removing, Item: itemName, State: "removing"})
+	if ctx.Err() != nil {
+		tell(orchestrator.Progress{Step: orchestrator.Removing, Item: itemName, State: "removing", Outcome: orchestrator.Failed})
+		return context.Cause(ctx)
+	}
+	f.mu.Lock()
+	f.features = want
+	f.mu.Unlock()
+	tell(orchestrator.Progress{Step: orchestrator.Removing, Item: itemName, State: "removed", Outcome: orchestrator.Done})
+	return nil
+}
+
+func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
+	err := f.begin(ctx, "ReconcileStorage")
+	caps := f.capabilitiesLocked()
+	had := maps.Clone(f.storage)
+	inUse := map[string][]string{}
+	for k, v := range f.StorageInUse {
+		inUse[k] = slices.Clone(v)
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	next := map[string]model.StorageState{}
+	seen := map[string]bool{}
+	for _, b := range want.Backends {
+		if b.Name == "" || !slices.Contains(caps.StorageBackends, b.Name) {
+			return fmt.Errorf("storage backend %q isn't supported", b.Name)
+		}
+		if seen[b.Name] {
+			return fmt.Errorf("storage backend %q is listed more than once", b.Name)
+		}
+		seen[b.Name] = true
+		if b.Name == "local" {
+			continue
+		}
+		next[b.Name] = model.StorageState{
+			Name:       b.Name,
+			FS:         b.FS,
+			Endpoint:   b.Endpoint,
+			CA:         b.CA,
+			SecretHash: b.SecretHash,
+			Ready:      true,
+		}
+	}
+	if want.Default != "" {
+		if want.Default == "local" {
+			if !slices.Contains(caps.StorageBackends, "local") {
+				return fmt.Errorf("storage backend %q isn't supported", want.Default)
+			}
+		} else if _, ok := next[want.Default]; !ok {
+			return fmt.Errorf("default storage backend %q isn't configured", want.Default)
+		}
+	}
+	var toRemove []string
+	for _, name := range slices.Sorted(maps.Keys(had)) {
+		if _, keep := next[name]; keep {
+			continue
+		}
+		if refs := inUse[name]; len(refs) > 0 {
+			slices.Sort(refs)
+			return fmt.Errorf("storage backend %q is still in use by %s", name, strings.Join(refs, ", "))
+		}
+		toRemove = append(toRemove, name)
+	}
+	toApply := slices.Sorted(maps.Keys(next))
+
+	if len(toRemove) > 0 {
+		tell(orchestrator.Progress{Step: orchestrator.Removing})
+		for _, name := range toRemove {
+			tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removing"})
+		}
+		if ctx.Err() != nil {
+			for _, name := range toRemove {
+				tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removing", Outcome: orchestrator.Failed})
+			}
+			return context.Cause(ctx)
+		}
+		f.mu.Lock()
+		if len(toApply) == 0 {
+			f.storage = nil
+		} else {
+			for _, name := range toRemove {
+				delete(f.storage, name)
+			}
+		}
+		f.mu.Unlock()
+		for _, name := range toRemove {
+			tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removed", Outcome: orchestrator.Done})
+		}
+	}
+	if len(toApply) > 0 {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		tell(orchestrator.Progress{Step: orchestrator.Applying})
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
+		for _, name := range toApply {
+			tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: name, State: "starting"})
+		}
+		if ctx.Err() != nil {
+			for _, name := range toApply {
+				tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: name, State: "starting", Outcome: orchestrator.Failed})
+			}
+			return context.Cause(ctx)
+		}
+		f.mu.Lock()
+		f.storage = maps.Clone(next)
+		f.mu.Unlock()
+		for _, name := range toApply {
+			tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: name, State: "ready", Outcome: orchestrator.Done})
+		}
+	}
+	return nil
 }
 
 type Host struct{}

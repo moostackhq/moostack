@@ -2,6 +2,9 @@ package model
 
 import (
 	"cmp"
+	"fmt"
+	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -36,6 +39,14 @@ type App struct {
 	Cron        []Cron
 	Routes      []Route
 	Domain      string
+	VolumeSpecs []VolumeSpec
+}
+
+type VolumeSpec struct {
+	Name      string
+	Storage   string
+	SizeBytes int64
+	SizeRaw   string
 }
 
 func (a App) Ref() AppRef { return AppRef{a.Project, a.Environment, a.Name} }
@@ -247,6 +258,85 @@ type NodeState struct {
 	ControlPlane                         bool
 	Readiness                            NodeReadiness
 	Cordoned                             bool
+}
+
+type ClusterFeatures struct {
+	MetricsServer bool
+}
+
+type ACMEConfig struct {
+	Email  string
+	Server string
+	CA     string
+}
+
+type StorageBackend struct {
+	Name        string
+	FS          string
+	Endpoint    string
+	CA          string
+	SecretHash  string
+	Credentials map[string]string `json:"-" yaml:"-"`
+}
+
+func (b StorageBackend) Clone() StorageBackend {
+	b.Credentials = maps.Clone(b.Credentials)
+	return b
+}
+
+func (b StorageBackend) String() string {
+	creds := "<none>"
+	if len(b.Credentials) > 0 {
+		creds = "<redacted>"
+	}
+	return fmt.Sprintf("{Name:%s FS:%s Endpoint:%s CA:%t SecretHash:%s Credentials:%s}", b.Name, b.FS, b.Endpoint, b.CA != "", b.SecretHash, creds)
+}
+
+func (b StorageBackend) GoString() string {
+	creds := "nil"
+	switch {
+	case len(b.Credentials) > 0:
+		creds = "map[string]string{/* redacted */}"
+	case b.Credentials != nil:
+		creds = "map[string]string{}"
+	}
+	return fmt.Sprintf("model.StorageBackend{Name:%q, FS:%q, Endpoint:%q, CA:%q, SecretHash:%q, Credentials:%s}", b.Name, b.FS, b.Endpoint, b.CA, b.SecretHash, creds)
+}
+
+func (b StorageBackend) LogValue() slog.Value {
+	attrs := []slog.Attr{
+		slog.String("name", b.Name),
+		slog.String("fs", b.FS),
+		slog.String("endpoint", b.Endpoint),
+		slog.Bool("has_ca", b.CA != ""),
+		slog.String("secret_hash", b.SecretHash),
+	}
+	if len(b.Credentials) > 0 {
+		attrs = append(attrs, slog.String("credentials", "<redacted>"))
+	}
+	return slog.GroupValue(attrs...)
+}
+
+type StorageConfig struct {
+	Default  string
+	Backends []StorageBackend
+}
+
+type StorageState struct {
+	Name       string
+	FS         string
+	Endpoint   string
+	CA         string
+	SecretHash string
+	Ready      bool
+	InUseBy    []string
+}
+
+type ClusterState struct {
+	Features ClusterFeatures
+	ACME     ACMEConfig
+	Domain   string
+	Storage  []StorageState
 }
 
 type ProjectGroup struct {

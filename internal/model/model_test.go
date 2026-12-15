@@ -1,8 +1,15 @@
 package model_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"log/slog"
 	"math"
+	"os"
 	"path"
 	"reflect"
 	"slices"
@@ -1184,5 +1191,186 @@ func TestUserCloneDeepCopiesUserAndGroup(t *testing.T) {
 	*gotGroup.Group = 0
 	if withGroup.ID != 1000 || *withGroup.Group != 2000 {
 		t.Fatalf("mutating cloned User/Group changed original to %d:%d", withGroup.ID, *withGroup.Group)
+	}
+}
+
+func TestStorageBackendNeverLogsOrSerializesCredentials(t *testing.T) {
+	const secretVal = "super-secret-api-token-98765"
+	const secretKey = "API_TOKEN"
+	b := model.StorageBackend{
+		Name:        "cloud",
+		FS:          "ext4",
+		Endpoint:    "https://api.example.test/v1",
+		CA:          "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+		SecretHash:  "0123456789abcdef",
+		Credentials: map[string]string{secretKey: secretVal},
+	}
+	cfg := model.StorageConfig{
+		Default:  "cloud",
+		Backends: []model.StorageBackend{b},
+	}
+
+	for name, out := range map[string]string{
+		"String":        b.String(),
+		"GoString":      b.GoString(),
+		"fmt %v":        fmt.Sprintf("%v", b),
+		"fmt %+v":       fmt.Sprintf("%+v", b),
+		"fmt %#v":       fmt.Sprintf("%#v", b),
+		"ptr fmt %+v":   fmt.Sprintf("%+v", &b),
+		"cfg fmt %+v":   fmt.Sprintf("%+v", cfg),
+		"cfg fmt %#v":   fmt.Sprintf("%#v", cfg),
+	} {
+		if strings.Contains(out, secretVal) || strings.Contains(out, secretKey) {
+			t.Errorf("%s leaked credentials: %s", name, out)
+		}
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	logger.Info("reconcile", "backend", b, "config", cfg)
+	if strings.Contains(logBuf.String(), secretVal) || strings.Contains(logBuf.String(), secretKey) {
+		t.Errorf("slog text leaked credentials: %s", logBuf.String())
+	}
+
+	var jsonLogBuf bytes.Buffer
+	jsonLogger := slog.New(slog.NewJSONHandler(&jsonLogBuf, nil))
+	jsonLogger.Info("reconcile", "backend", b, "config", cfg)
+	if strings.Contains(jsonLogBuf.String(), secretVal) || strings.Contains(jsonLogBuf.String(), secretKey) {
+		t.Errorf("slog json leaked credentials: %s", jsonLogBuf.String())
+	}
+
+	emptyVal := model.StorageBackend{Name: "cloud", Credentials: map[string]string{secretKey: ""}}
+	if strings.Contains(emptyVal.String(), secretKey) || strings.Contains(emptyVal.GoString(), secretKey) {
+		t.Errorf("empty-value credentials leaked key: %s / %s", emptyVal.String(), emptyVal.GoString())
+	}
+	var nilPtr *model.StorageBackend
+	if got := fmt.Sprintf("%v", nilPtr); got != "<nil>" {
+		t.Errorf("nil *StorageBackend fmt = %q, want <nil>", got)
+	}
+
+	nilCreds := model.StorageBackend{Name: "local"}
+	if !strings.Contains(nilCreds.String(), "Credentials:<none>") || !strings.Contains(nilCreds.GoString(), "Credentials:nil") {
+		t.Errorf("nil Credentials formatting = %s / %s", nilCreds.String(), nilCreds.GoString())
+	}
+	if cl := nilCreds.Clone(); cl.Credentials != nil {
+		t.Errorf("Clone of nil Credentials = %v, want nil", cl.Credentials)
+	}
+	emptyCreds := model.StorageBackend{Name: "local", Credentials: map[string]string{}}
+	if !strings.Contains(emptyCreds.String(), "Credentials:<none>") || !strings.Contains(emptyCreds.GoString(), "Credentials:map[string]string{}") {
+		t.Errorf("empty Credentials formatting = %s / %s", emptyCreds.String(), emptyCreds.GoString())
+	}
+	if cl := emptyCreds.Clone(); cl.Credentials == nil || len(cl.Credentials) != 0 {
+		t.Errorf("Clone of empty Credentials = %v, want empty non-nil map", cl.Credentials)
+	}
+	var emptyLogBuf bytes.Buffer
+	slog.New(slog.NewTextHandler(&emptyLogBuf, nil)).Info("empty", "backend", nilCreds)
+	if strings.Contains(emptyLogBuf.String(), "credentials=") || !strings.Contains(emptyLogBuf.String(), "has_ca=false") {
+		t.Errorf("slog for nil Credentials = %s", emptyLogBuf.String())
+	}
+
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatalf("json.Marshal(StorageBackend): %v", err)
+	}
+	if strings.Contains(string(raw), secretVal) || strings.Contains(string(raw), secretKey) || strings.Contains(string(raw), "Credentials") {
+		t.Errorf("json.Marshal(StorageBackend) serialized credentials: %s", raw)
+	}
+
+	rawCfg, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(StorageConfig): %v", err)
+	}
+	if strings.Contains(string(rawCfg), secretVal) || strings.Contains(string(rawCfg), secretKey) {
+		t.Errorf("json.Marshal(StorageConfig) serialized credentials: %s", rawCfg)
+	}
+
+	field, ok := reflect.TypeFor[model.StorageBackend]().FieldByName("Credentials")
+	if !ok {
+		t.Fatal("StorageBackend missing Credentials field")
+	}
+	if got := field.Tag.Get("json"); got != "-" {
+		t.Errorf("Credentials json tag = %q, want \"-\"", got)
+	}
+	if got := field.Tag.Get("yaml"); got != "-" {
+		t.Errorf("Credentials yaml tag = %q, want \"-\"", got)
+	}
+
+	cloned := b.Clone()
+	cloned.Credentials[secretKey] = "mutated"
+	if b.Credentials[secretKey] != secretVal {
+		t.Errorf("mutating Clone().Credentials changed original to %q", b.Credentials[secretKey])
+	}
+}
+
+func TestClusterStateAndVolumeSpecsHoldExpectedFields(t *testing.T) {
+	state := model.ClusterState{
+		Features: model.ClusterFeatures{MetricsServer: true},
+		ACME: model.ACMEConfig{
+			Email:  "ops@example.com",
+			Server: "https://acme.example.test/dir",
+			CA:     "pem",
+		},
+		Domain: "prod.example.com",
+		Storage: []model.StorageState{
+			{
+				Name:       "local",
+				FS:         "ext4",
+				Endpoint:   "https://storage.example.test/v1",
+				CA:         "ca-pem",
+				SecretHash: "abcdef0123456789",
+				Ready:      true,
+				InUseBy:    []string{"acme/prod/shop/data"},
+			},
+		},
+	}
+	if !state.Features.MetricsServer || state.ACME.Email != "ops@example.com" || state.Domain != "prod.example.com" || len(state.Storage) != 1 || !state.Storage[0].Ready {
+		t.Fatalf("unexpected ClusterState: %+v", state)
+	}
+
+	app := model.App{
+		Project:     "acme",
+		Environment: "prod",
+		Name:        "shop",
+		VolumeSpecs: []model.VolumeSpec{
+			{Name: "uploads", Storage: "block", SizeBytes: 20 << 30, SizeRaw: "20Gi"},
+		},
+	}
+	if len(app.VolumeSpecs) != 1 || app.VolumeSpecs[0].Name != "uploads" || app.VolumeSpecs[0].Storage != "block" || app.VolumeSpecs[0].SizeBytes != 20<<30 || app.VolumeSpecs[0].SizeRaw != "20Gi" {
+		t.Fatalf("unexpected App.VolumeSpecs: %+v", app.VolumeSpecs)
+	}
+}
+
+func TestModelIsStdlibOnlyAndProductFree(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{"k3s", "kubectl", "kubernetes", "docker", "traefik", "hetzner", "hcloud", "cert-manager", "namespace"}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := parser.ParseFile(fset, name, src, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, imp := range f.Imports {
+			p := strings.Trim(imp.Path.Value, `"`)
+			if strings.Contains(p, ".") {
+				t.Errorf("%s imports non-stdlib package %q", name, p)
+			}
+		}
+		lower := strings.ToLower(string(src))
+		for _, word := range forbidden {
+			if strings.Contains(lower, word) {
+				t.Errorf("%s mentions product term %q", name, word)
+			}
+		}
 	}
 }

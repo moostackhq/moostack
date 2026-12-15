@@ -1006,6 +1006,14 @@ func (a *api) putKnown(ctx context.Context, o *unstructured.Unstructured, hint k
 				} else {
 					retryInvalid = apierrors.IsInvalid(err)
 				}
+			} else if live != nil && needsReplaceClusterIssuerSpec(o, live) {
+				var patched *unstructured.Unstructured
+				patched, err = replaceClusterIssuerSpec(ctx, r, o.GetName(), uid, rv, o.Object["spec"])
+				if err == nil {
+					rv = patched.GetResourceVersion()
+				} else {
+					retryInvalid = apierrors.IsInvalid(err)
+				}
 			}
 			if err == nil {
 				o.SetUID(uid)
@@ -1058,6 +1066,40 @@ func clearRollingUpdate(ctx context.Context, r dynamic.ResourceInterface, name s
 		{"op": "test", "path": "/metadata/uid", "value": string(uid)},
 		{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
 		{"op": "replace", "path": "/spec/strategy", "value": map[string]any{"type": string(appsv1.RecreateDeploymentStrategyType)}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return r.Patch(ctx, name, types.JSONPatchType, body, metav1.PatchOptions{FieldManager: fieldManager + "-create"})
+}
+
+func needsReplaceClusterIssuerSpec(o, live *unstructured.Unstructured) bool {
+	if o.GetKind() != "ClusterIssuer" || o.GetAPIVersion() != "cert-manager.io/v1" {
+		return false
+	}
+	if _, hasSelfSigned, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "selfSigned"); hasSelfSigned {
+		return true
+	}
+	wantEmail, _, _ := unstructured.NestedString(o.Object, "spec", "acme", "email")
+	if wantEmail == "" {
+		if _, hasEmail, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "acme", "email"); hasEmail {
+			return true
+		}
+	}
+	wantCA, _, _ := unstructured.NestedString(o.Object, "spec", "acme", "caBundle")
+	if wantCA == "" {
+		if _, hasCA, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "acme", "caBundle"); hasCA {
+			return true
+		}
+	}
+	return false
+}
+
+func replaceClusterIssuerSpec(ctx context.Context, r dynamic.ResourceInterface, name string, uid types.UID, rv string, spec any) (*unstructured.Unstructured, error) {
+	body, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": string(uid)},
+		{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
+		{"op": "replace", "path": "/spec", "value": spec},
 	})
 	if err != nil {
 		return nil, err

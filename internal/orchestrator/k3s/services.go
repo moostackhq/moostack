@@ -525,10 +525,11 @@ func (b *Backend) writeCertificates(ctx context.Context, a *api, cp orchestrator
 	if err != nil {
 		return err
 	}
-	if err := write(ctx, cp, autoDeployFile("issuer"), issuerManifest(b.cluster, controlPlane.IsValid() || len(others) > 0)); err != nil {
+	c := b.clusterSnapshot()
+	if err := write(ctx, cp, autoDeployFile("issuer"), issuerManifest(c, controlPlane.IsValid() || len(others) > 0)); err != nil {
 		return fmt.Errorf("writing the issuer: %w", err)
 	}
-	if err := write(ctx, cp, autoDeployFile("addresses"), addressObjects(b.cluster, controlPlane, others)); err != nil {
+	if err := write(ctx, cp, autoDeployFile("addresses"), addressObjects(c, controlPlane, others)); err != nil {
 		return fmt.Errorf("writing the certificate of the nodes' addresses: %w", err)
 	}
 	return nil

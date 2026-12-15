@@ -102,6 +102,19 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		"ServeDefaultHostsUnder": func(f *orchestratortest.Fake) error {
 			return f.ServeDefaultHostsUnder(ctx, "c1.example.test")
 		},
+		"ClusterState": func(f *orchestratortest.Fake) error {
+			_, err := f.ClusterState(ctx)
+			return err
+		},
+		"ReconcileACME": func(f *orchestratortest.Fake) error {
+			return f.ReconcileACME(ctx, model.ACMEConfig{Email: "ops@example.test"}, []model.Node{{Name: "node-1", PublicAddress: netip.MustParseAddr("192.0.2.10")}}, func(orchestrator.Progress) {})
+		},
+		"ReconcileFeatures": func(f *orchestratortest.Fake) error {
+			return f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) {})
+		},
+		"ReconcileStorage": func(f *orchestratortest.Fake) error {
+			return f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, func(orchestrator.Progress) {})
+		},
 	}
 }
 
@@ -138,17 +151,18 @@ func state(t *testing.T, f *orchestratortest.Fake) string {
 	running, err2 := f.Running(ctx)
 	nodes, err3 := f.Nodes(ctx)
 	envs, err4 := f.Environments(ctx)
-	if err := errors.Join(err1, err2, err3, err4); err != nil {
+	cs, err5 := f.ClusterState(ctx)
+	if err := errors.Join(err1, err2, err3, err4, err5); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("%+v %+v %+v %s %+v", apps, running, nodes, f.ConsoleHost(), envs)
+	return fmt.Sprintf("%+v %+v %+v %s %+v %+v", apps, running, nodes, f.ConsoleHost(), envs, cs)
 }
 
 func TestAnyMethodOfTheFakeCanBeMadeToFail(t *testing.T) {
 	calls := calls(context.Background())
 	port := reflect.TypeFor[orchestrator.Orchestrator]()
 	for i := range port.NumMethod() {
-		if name := port.Method(i).Name; calls[name] == nil && name != "Can" {
+		if name := port.Method(i).Name; calls[name] == nil && name != "Capabilities" {
 			t.Errorf("no call of %s in this test", name)
 		}
 	}
@@ -261,7 +275,12 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 				_, err3 := f.Nodes(ctx)
 				_, err4 := f.ConsoleToken(ctx)
 				_, err5 := f.Environments(ctx)
-				if err := errors.Join(err1, err2, err3, err5); err != nil {
+				_, err6 := f.ClusterState(ctx)
+				_ = f.Capabilities()
+				err7 := f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true}, nil)
+				err8 := f.ReconcileACME(ctx, model.ACMEConfig{Email: "ops@example.test"}, []model.Node{{Name: "cp", PublicAddress: netip.MustParseAddr("192.0.2.10")}}, nil)
+				err9 := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil)
+				if err := errors.Join(err1, err2, err3, err5, err6, err7, err8, err9); err != nil {
 					t.Error(err)
 				}
 				_ = err4
@@ -2327,4 +2346,284 @@ func TestTheFakeSkipsRollbackOnLockLossAndReportsRollbackFailure(t *testing.T) {
 	if err != nil || len(apps) != 1 || !slices.Contains(apps[0].Containers, "web-v2") {
 		t.Errorf("Apps after FailRollback = %+v (%v), want staged web-v2 left in place", apps, err)
 	}
+}
+
+func TestFakeFailPanicsForCapabilities(t *testing.T) {
+	f := &orchestratortest.Fake{}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Fail(\"Capabilities\", ...) did not panic")
+		}
+	}()
+	f.Fail("Capabilities", errors.New("boom"))
+}
+
+func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *testing.T) {
+	ctx := context.Background()
+	pubNodes := []model.Node{{Name: "cp", ControlPlane: true, PublicAddress: netip.MustParseAddr("192.0.2.10")}}
+
+	t.Run("ReconcileACME lock-free tell and cancel mid-wait leaves state unchanged", func(t *testing.T) {
+		f := &orchestratortest.Fake{}
+		before, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cause := errors.New("acme stopped")
+		cctx, cancel := context.WithCancelCause(ctx)
+		var events []orchestrator.Progress
+		err = f.ReconcileACME(cctx, model.ACMEConfig{Email: "ops@example.test"}, pubNodes, func(p orchestrator.Progress) {
+			events = append(events, p)
+			if _, serr := f.ClusterState(ctx); serr != nil {
+				t.Errorf("ClusterState inside tell: %v", serr)
+			}
+			if p.Step == orchestrator.WaitingForReady && p.Item != "" && p.Outcome == orchestrator.Waiting {
+				cancel(cause)
+			}
+		})
+		if !errors.Is(err, cause) {
+			t.Fatalf("ReconcileACME = %v, want %v", err, cause)
+		}
+		if !slices.ContainsFunc(events, func(p orchestrator.Progress) bool { return p.Item != "" && p.Outcome == orchestrator.Failed }) {
+			t.Errorf("events = %+v, want Failed outcome for waited item", events)
+		}
+		after, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(after, before) {
+			t.Errorf("canceled ReconcileACME changed state from %+v to %+v", before, after)
+		}
+	})
+
+	t.Run("ReconcileFeatures lock-free tell, cancel mid-wait, and capability gate", func(t *testing.T) {
+		f := &orchestratortest.Fake{}
+		cause := errors.New("features stopped")
+		cctx, cancel := context.WithCancelCause(ctx)
+		var events []orchestrator.Progress
+		err := f.ReconcileFeatures(cctx, model.ClusterFeatures{MetricsServer: true}, func(p orchestrator.Progress) {
+			events = append(events, p)
+			if _, serr := f.ClusterState(ctx); serr != nil {
+				t.Errorf("ClusterState inside tell: %v", serr)
+			}
+			if p.Step == orchestrator.WaitingForReady && p.Item != "" && p.Outcome == orchestrator.Waiting {
+				cancel(cause)
+			}
+		})
+		if !errors.Is(err, cause) {
+			t.Fatalf("ReconcileFeatures = %v, want %v", err, cause)
+		}
+		if !slices.ContainsFunc(events, func(p orchestrator.Progress) bool { return p.Item != "" && p.Outcome == orchestrator.Failed }) {
+			t.Errorf("events = %+v, want Failed outcome for waited item", events)
+		}
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Features.MetricsServer {
+			t.Error("canceled ReconcileFeatures(enable) left MetricsServer=true")
+		}
+
+		noMetrics := &orchestratortest.Fake{
+			Supported: &orchestrator.Capabilities{MetricsServer: false, StorageBackends: []string{"local"}},
+		}
+		if err := noMetrics.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) {}); err == nil {
+			t.Error("ReconcileFeatures enabled metrics_server when capability is false")
+		}
+	})
+
+	t.Run("ReconcileStorage manages backends, refuses in-use removal, and keeps tell lock-free", func(t *testing.T) {
+		f := &orchestratortest.Fake{
+			Supported: &orchestrator.Capabilities{MetricsServer: true, StorageBackends: []string{"local", "block"}},
+		}
+		want := model.StorageConfig{
+			Default: "block",
+			Backends: []model.StorageBackend{
+				{
+					Name:        "block",
+					FS:          "ext4",
+					Endpoint:    "https://storage.example.test/v1",
+					CA:          "ca-pem",
+					SecretHash:  "0123456789abcdef",
+					Credentials: map[string]string{"TOKEN": "secret-token"},
+				},
+			},
+		}
+		if err := f.ReconcileStorage(ctx, want, func(p orchestrator.Progress) {
+			if _, serr := f.ClusterState(ctx); serr != nil {
+				t.Errorf("ClusterState inside tell: %v", serr)
+			}
+		}); err != nil {
+			t.Fatalf("ReconcileStorage(install): %v", err)
+		}
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Storage) != 2 || st.Storage[0].Name != "block" || !st.Storage[0].Ready || st.Storage[0].SecretHash != "0123456789abcdef" || st.Storage[1].Name != "local" {
+			t.Fatalf("ClusterState().Storage = %+v, want sorted [block, local]", st.Storage)
+		}
+
+		f.StorageInUse = map[string][]string{"block": {"acme/main/shop/uploads"}}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), "acme/main/shop/uploads") {
+			t.Errorf("ReconcileStorage(remove in-use) = %v, want error naming blocking volume", err)
+		}
+
+		f.StorageInUse = nil
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("ReconcileStorage(remove clear): %v", err)
+		}
+		st, err = f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Storage) != 1 || st.Storage[0].Name != "local" {
+			t.Fatalf("ClusterState().Storage after removal = %+v, want [local]", st.Storage)
+		}
+	})
+
+	t.Run("ReconcileStorage linearizability, deterministic in-use error, cancel before Applying, and Supported consistency", func(t *testing.T) {
+		for range 20 {
+			f := &orchestratortest.Fake{
+				Supported: &orchestrator.Capabilities{MetricsServer: true, StorageBackends: []string{"local", "a", "b"}},
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{Backends: []model.StorageBackend{{Name: "a"}}}, nil)
+			}()
+			go func() {
+				defer wg.Done()
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{Backends: []model.StorageBackend{{Name: "b"}}}, nil)
+			}()
+			wg.Wait()
+			st, err := f.ClusterState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, s := range st.Storage {
+				names = append(names, s.Name)
+			}
+			if !slices.Equal(names, []string{"a", "local"}) && !slices.Equal(names, []string{"b", "local"}) {
+				t.Fatalf("non-linearizable storage state: %v", names)
+			}
+		}
+
+		for range 20 {
+			f := &orchestratortest.Fake{
+				Supported: &orchestrator.Capabilities{MetricsServer: true, StorageBackends: []string{"local", "a", "b"}},
+			}
+			if err := f.ReconcileStorage(ctx, model.StorageConfig{Backends: []model.StorageBackend{{Name: "a"}}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{Backends: []model.StorageBackend{{Name: "a"}, {Name: "b"}}}, nil)
+			}()
+			go func() {
+				defer wg.Done()
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil)
+			}()
+			wg.Wait()
+			st, err := f.ClusterState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, s := range st.Storage {
+				names = append(names, s.Name)
+			}
+			if !slices.Equal(names, []string{"a", "b", "local"}) && !slices.Equal(names, []string{"local"}) {
+				t.Fatalf("non-linearizable clear-vs-add storage state: %v", names)
+			}
+		}
+
+		f := &orchestratortest.Fake{
+			Supported: &orchestrator.Capabilities{MetricsServer: true, StorageBackends: []string{"local", "alpha", "beta"}},
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Backends: []model.StorageBackend{{Name: "alpha"}, {Name: "beta"}},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.StorageInUse = map[string][]string{
+			"alpha": {"acme/main/app/v1"},
+			"beta":  {"acme/main/app/v2"},
+		}
+		for range 20 {
+			err := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil)
+			if err == nil || !strings.Contains(err.Error(), `"alpha"`) {
+				t.Fatalf("expected deterministic alpha-first in-use error, got %v", err)
+			}
+		}
+
+		f.StorageInUse = nil
+		cause := errors.New("stop during remove done")
+		cctx, cancel := context.WithCancelCause(ctx)
+		var events []orchestrator.Progress
+		err := f.ReconcileStorage(cctx, model.StorageConfig{
+			Backends: []model.StorageBackend{{Name: "beta"}},
+		}, func(p orchestrator.Progress) {
+			events = append(events, p)
+			if p.Step == orchestrator.Removing && p.Outcome == orchestrator.Done {
+				cancel(cause)
+			}
+		})
+		if !errors.Is(err, cause) {
+			t.Fatalf("ReconcileStorage = %v, want %v", err, cause)
+		}
+		if slices.ContainsFunc(events, func(p orchestrator.Progress) bool { return p.Step == orchestrator.Applying }) {
+			t.Errorf("emitted Applying after cancellation during Removing Done: %+v", events)
+		}
+
+		noLocal := &orchestratortest.Fake{Supported: &orchestrator.Capabilities{MetricsServer: false}}
+		st, err := noLocal.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Storage) != 0 {
+			t.Errorf("ClusterState with Supported omitting local = %+v, want empty", st.Storage)
+		}
+		if err := noLocal.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil); err == nil {
+			t.Error("ReconcileStorage accepted Default=local when Supported omits local")
+		}
+		if err := noLocal.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: false}, nil); err != nil {
+			t.Errorf("ReconcileFeatures(false) without capability: %v", err)
+		}
+	})
+
+	t.Run("Deploy clones VolumeSpecs and ReconcileACME public IP boundaries", func(t *testing.T) {
+		f := &orchestratortest.Fake{}
+		specs := []model.VolumeSpec{{Name: "data", Storage: "local", SizeBytes: 1 << 30, SizeRaw: "1Gi"}}
+		app := model.App{
+			Project: "acme", Environment: "main", Name: "volapp",
+			Containers:  []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}}},
+			VolumeSpecs: specs,
+		}
+		if err := f.Deploy(ctx, app, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		specs[0].Storage = "mutated"
+		if err := f.CheckOnCluster(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, addr := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.0", "100.127.255.255", "2001:db8::1"} {
+			told := false
+			err := f.ReconcileACME(ctx, model.ACMEConfig{Email: "nope@example.test"}, []model.Node{{Name: "n", PublicAddress: netip.MustParseAddr(addr)}}, func(orchestrator.Progress) { told = true })
+			if err != nil || told {
+				t.Errorf("ReconcileACME with non-public IP %s = %v (told=%t), want no-op", addr, err, told)
+			}
+		}
+		for _, addr := range []string{"100.63.255.255", "100.128.0.0", "192.0.2.10"} {
+			told := false
+			err := f.ReconcileACME(ctx, model.ACMEConfig{Email: "ok@example.test"}, []model.Node{{Name: "n", PublicAddress: netip.MustParseAddr(addr)}}, func(orchestrator.Progress) { told = true })
+			if err != nil || !told {
+				t.Errorf("ReconcileACME with public IP %s = %v (told=%t), want reconcile", addr, err, told)
+			}
+		}
+	})
 }

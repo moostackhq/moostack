@@ -3,6 +3,9 @@ package orchestrator_test
 import (
 	"context"
 	"errors"
+	"go/parser"
+	"go/token"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -188,5 +191,61 @@ func TestWithLockAndIsLockLost(t *testing.T) {
 	}
 	if !orchestrator.IsLockLost(detached, nil) {
 		t.Fatal("IsLockLost false on WithoutCancel after lock channel closed")
+	}
+}
+
+func TestOrchestratorPortExposesClusterReconcileMethodsAndCapabilities(t *testing.T) {
+	caps := orchestrator.Capabilities{
+		MetricsServer:   true,
+		StorageBackends: []string{"local"},
+	}
+	if !caps.MetricsServer || !slices.Equal(caps.StorageBackends, []string{"local"}) {
+		t.Fatalf("unexpected Capabilities: %+v", caps)
+	}
+
+	orchType := reflect.TypeFor[orchestrator.Orchestrator]()
+	readerType := reflect.TypeFor[orchestrator.Reader]()
+	for _, name := range []string{"Capabilities", "ClusterState", "ReconcileACME", "ReconcileFeatures", "ReconcileStorage"} {
+		if _, ok := orchType.MethodByName(name); !ok {
+			t.Errorf("Orchestrator missing method %s", name)
+		}
+		if _, ok := readerType.MethodByName(name); ok {
+			t.Errorf("Reader must not expose %s", name)
+		}
+	}
+}
+
+func TestOrchestratorPortIsProductFree(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{"k3s", "k8s", "kube", "kubectl", "kubernetes", "docker", "traefik", "hetzner", "hcloud", "cert-manager", "namespace"}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := parser.ParseFile(fset, name, src, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, imp := range f.Imports {
+			p := strings.Trim(imp.Path.Value, `"`)
+			if strings.Contains(p, ".") && p != "github.com/moostackhq/moostack/internal/model" {
+				t.Errorf("%s imports forbidden package %q", name, p)
+			}
+		}
+		lower := strings.ToLower(string(src))
+		for _, word := range forbidden {
+			if strings.Contains(lower, word) {
+				t.Errorf("%s mentions product term %q", name, word)
+			}
+		}
 	}
 }

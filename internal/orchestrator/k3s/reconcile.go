@@ -1,0 +1,1032 @@
+package k3s
+
+import (
+	"cmp"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/validation/path"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+
+	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
+)
+
+const (
+	metricsServerNamespace = "kube-system"
+	metricsServerName      = "metrics-server"
+	metricsServerImage     = "registry.k8s.io/metrics-server/metrics-server:v0.9.0"
+	metricsAPIServiceName  = "v1beta1.metrics.k8s.io"
+	metricsServerRecord    = "moostack-metrics-server.objects"
+	featureLabel           = "moostack.dev/feature"
+	reconcileTimeout       = 5 * time.Minute
+)
+
+var apiServices = schema.GroupVersionResource{Group: "apiregistration.k8s.io", Version: "v1", Resource: "apiservices"}
+
+func (b *Backend) Capabilities() orchestrator.Capabilities {
+	return orchestrator.Capabilities{
+		MetricsServer:   true,
+		StorageBackends: []string{"local"},
+	}
+}
+
+func (b *Backend) clusterSnapshot() Cluster {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cluster
+}
+
+func (b *Backend) setACME(acme model.ACMEConfig) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.cluster.Email = acme.Email
+	b.cluster.ACMEServer = acme.Server
+	b.cluster.ACMECA = acme.CA
+}
+
+func (b *Backend) ClusterState(ctx context.Context) (model.ClusterState, error) {
+	if ctx.Err() != nil {
+		return model.ClusterState{}, context.Cause(ctx)
+	}
+	state, err := b.clusterState(ctx)
+	return state, causeIfEnded(ctx, err)
+}
+
+func (b *Backend) clusterState(ctx context.Context) (model.ClusterState, error) {
+	a, err := b.connect(ctx)
+	if err != nil {
+		return model.ClusterState{}, err
+	}
+	state := model.ClusterState{
+		Storage: []model.StorageState{{Name: "local", Ready: true}},
+	}
+
+	metricsReady, err := a.metricsServerAvailable(ctx)
+	if err != nil {
+		return model.ClusterState{}, err
+	}
+	state.Features.MetricsServer = metricsReady
+
+	acme, err := a.readACME(ctx)
+	if err != nil {
+		return model.ClusterState{}, err
+	}
+	state.ACME = acme
+
+	domain, err := a.readConsoleDomain(ctx)
+	if err != nil {
+		return model.ClusterState{}, err
+	}
+	state.Domain = domain
+
+	return state, nil
+}
+
+func (a *api) metricsServerAvailable(ctx context.Context) (bool, error) {
+	dep, err := a.client.AppsV1().Deployments(metricsServerNamespace).Get(ctx, metricsServerName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading %s deployment: %w", metricsServerName, err)
+	}
+	if dep.DeletionTimestamp != nil || dep.Status.ObservedGeneration < dep.Generation || dep.Status.AvailableReplicas < 1 {
+		return false, nil
+	}
+	apiSvc, err := a.dynamic.Resource(apiServices).Get(ctx, metricsAPIServiceName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading %s APIService: %w", metricsAPIServiceName, err)
+	}
+	return apiSvc.GetDeletionTimestamp() == nil && conditionIs(apiSvc, "Available", "True"), nil
+}
+
+func (a *api) readACME(ctx context.Context) (model.ACMEConfig, error) {
+	mainACME, hasACME, err := a.readIssuerACME(ctx, issuer)
+	if err != nil || !hasACME {
+		return model.ACMEConfig{}, err
+	}
+	addrACME, hasAddr, err := a.readIssuerACME(ctx, addresses)
+	if err != nil {
+		return model.ACMEConfig{}, err
+	}
+	if !hasAddr {
+		return model.ACMEConfig{}, nil
+	}
+	if addrACME != mainACME {
+		return addrACME, nil
+	}
+	return mainACME, nil
+}
+
+func (a *api) readIssuerACME(ctx context.Context, name string) (model.ACMEConfig, bool, error) {
+	iss, err := a.dynamic.Resource(clusterIssuers).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return model.ACMEConfig{}, false, nil
+	}
+	if err != nil {
+		return model.ACMEConfig{}, false, fmt.Errorf("reading certificate issuer %s: %w", name, err)
+	}
+	if iss.GetDeletionTimestamp() != nil {
+		return model.ACMEConfig{}, false, nil
+	}
+	acmeMap, found, err := unstructured.NestedMap(iss.Object, "spec", "acme")
+	if err != nil {
+		return model.ACMEConfig{}, false, fmt.Errorf("reading certificate issuer %s: %w", name, err)
+	}
+	if !found {
+		return model.ACMEConfig{}, false, nil
+	}
+	email, _, _ := unstructured.NestedString(acmeMap, "email")
+	server, _, _ := unstructured.NestedString(acmeMap, "server")
+	if server == letsEncrypt {
+		server = ""
+	}
+	var ca string
+	if caB64, _, _ := unstructured.NestedString(acmeMap, "caBundle"); caB64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(caB64)
+		if err != nil {
+			return model.ACMEConfig{}, false, fmt.Errorf("decoding certificate issuer %s CA bundle: %w", name, err)
+		}
+		ca = string(decoded)
+	}
+	return model.ACMEConfig{
+		Email:  email,
+		Server: server,
+		CA:     ca,
+	}, true, nil
+}
+
+func (a *api) readConsoleDomain(ctx context.Context) (string, error) {
+	cert, err := a.dynamic.Resource(certificates).Namespace(consoleNamespace).Get(ctx, consoleHost, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reading console certificate: %w", err)
+	}
+	if cert.GetDeletionTimestamp() != nil {
+		return "", nil
+	}
+	dnsNames, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames")
+	if len(dnsNames) == 0 || dnsNames[0] == "" {
+		return "", nil
+	}
+	if domain, ok := strings.CutPrefix(dnsNames[0], "console."); ok {
+		return domain, nil
+	}
+	return dnsNames[0], nil
+}
+
+func (b *Backend) ReconcileACME(ctx context.Context, acme model.ACMEConfig, nodes []model.Node, tell func(orchestrator.Progress)) error {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if !slices.ContainsFunc(nodes, func(n model.Node) bool { return public(n.PublicAddress) }) {
+		b.setACME(acme)
+		return nil
+	}
+	return causeIfEnded(ctx, b.reconcileACME(ctx, acme, tell))
+}
+
+func (b *Backend) reconcileACME(ctx context.Context, acme model.ACMEConfig, tell func(orchestrator.Progress)) error {
+	a, err := b.connect(ctx)
+	if err != nil {
+		return err
+	}
+	tell(orchestrator.Progress{Step: orchestrator.Applying})
+
+	targets := []struct {
+		name    string
+		profile string
+		label   string
+	}{
+		{name: issuer, profile: "", label: "certificate issuer"},
+		{name: addresses, profile: "shortlived", label: "address certificate issuer"},
+	}
+	for _, target := range targets {
+		obj := acmeIssuerObject(acme, target.name, target.profile)
+		if err := a.put(ctx, obj, refuseClusterTerminating); err != nil {
+			return fmt.Errorf("applying %s: %w", target.label, err)
+		}
+	}
+
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
+	t := &items{tell: tell, step: orchestrator.WaitingForReady}
+	missing := []string{"certificate issuer", "address certificate issuer"}
+	err = poll(ctx, reconcileTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
+		var now []item
+		var still []string
+		for _, target := range targets {
+			iss, err := a.dynamic.Resource(clusterIssuers).Get(ctx, target.name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				now = append(now, item{name: target.label, state: "waiting for cert-manager"})
+				still = append(still, target.label)
+				continue
+			}
+			if err != nil {
+				return false, fmt.Errorf("reading %s: %w", target.label, err)
+			}
+			if clusterIssuerReady(iss) {
+				now = append(now, item{name: target.label, state: "ready", done: true})
+				continue
+			}
+			reason := conditionMessage(iss, "Ready")
+			if iss.GetDeletionTimestamp() != nil {
+				reason = "being deleted"
+			}
+			state := cmp.Or(reason, "waiting for ready")
+			now = append(now, item{name: target.label, state: state})
+			if reason != "" {
+				still = append(still, target.label+" ("+reason+")")
+			} else {
+				still = append(still, target.label)
+			}
+		}
+		t.are(now...)
+		missing = still
+		return len(missing) == 0, nil
+	})
+	if err != nil {
+		t.fail()
+		if errors.Is(err, errNotInTime) {
+			return fmt.Errorf("the certificate issuer isn't ready: still waiting for %s", strings.Join(missing, ", "))
+		}
+		return err
+	}
+	b.setACME(acme)
+	return nil
+}
+
+func acmeIssuerObject(acme model.ACMEConfig, name, profile string) *unstructured.Unstructured {
+	server := letsEncrypt
+	if acme.Server != "" {
+		server = acme.Server
+	}
+	acmeSpec := map[string]any{
+		"server": server,
+		"privateKeySecretRef": map[string]any{
+			"name": name + "-acme-account",
+		},
+		"solvers": []any{
+			map[string]any{
+				"http01": map[string]any{
+					"ingress": map[string]any{
+						"ingressClassName": "traefik",
+					},
+				},
+			},
+		},
+	}
+	if acme.CA != "" {
+		acmeSpec["caBundle"] = base64.StdEncoding.EncodeToString([]byte(acme.CA))
+	}
+	if acme.Email != "" {
+		acmeSpec["email"] = acme.Email
+	}
+	if profile != "" {
+		acmeSpec["profile"] = profile
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "cert-manager.io/v1",
+		"kind":       "ClusterIssuer",
+		"metadata": map[string]any{
+			"name": name,
+		},
+		"spec": map[string]any{
+			"acme": acmeSpec,
+		},
+	}}
+}
+
+func clusterIssuerReady(iss *unstructured.Unstructured) bool {
+	if iss.GetDeletionTimestamp() != nil {
+		return false
+	}
+	conditions, _, _ := unstructured.NestedSlice(iss.Object, "status", "conditions")
+	for _, c := range conditions {
+		m, ok := c.(map[string]any)
+		if !ok || m["type"] != "Ready" || m["status"] != "True" {
+			continue
+		}
+		switch seen := m["observedGeneration"].(type) {
+		case int64:
+			if seen < iss.GetGeneration() {
+				return false
+			}
+		case float64:
+			if int64(seen) < iss.GetGeneration() {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (b *Backend) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(orchestrator.Progress)) error {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	return causeIfEnded(ctx, b.reconcileFeatures(ctx, want, tell))
+}
+
+func (b *Backend) reconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(orchestrator.Progress)) error {
+	a, err := b.connect(ctx)
+	if err != nil {
+		return err
+	}
+	if want.MetricsServer {
+		return a.enableMetricsServer(ctx, tell)
+	}
+	return a.disableMetricsServer(ctx, tell)
+}
+
+func (a *api) enableMetricsServer(ctx context.Context, tell func(orchestrator.Progress)) error {
+	tell(orchestrator.Progress{Step: orchestrator.Applying})
+
+	before, _, err := a.readMetricsServerRecord(ctx)
+	if err != nil {
+		return err
+	}
+	objs := metricsServerObjects()
+	planned := make([]clusterEntry, 0, len(objs))
+	for _, o := range objs {
+		planned = append(planned, clusterEntryOf(o))
+	}
+	if err := a.writeMetricsServerRecord(ctx, unionClusterEntries(before, planned)); err != nil {
+		return fmt.Errorf("recording %s objects: %w", metricsServerName, err)
+	}
+	for _, o := range objs {
+		if err := a.put(ctx, o, refuseClusterTerminating); err != nil {
+			return fmt.Errorf("applying %s: %w", metricsServerName, err)
+		}
+	}
+	for _, entry := range before {
+		if !hasClusterEntry(planned, entry) {
+			if err := a.deleteRecordedCluster(ctx, entry); err != nil {
+				return fmt.Errorf("pruning %s: %w", metricsServerName, err)
+			}
+		}
+	}
+	if err := a.writeMetricsServerRecord(ctx, planned); err != nil {
+		return fmt.Errorf("recording %s objects: %w", metricsServerName, err)
+	}
+
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
+	t := &items{tell: tell, step: orchestrator.WaitingForReady}
+	missing := []string{metricsServerName + " deployment", metricsAPIServiceName}
+	err = poll(ctx, reconcileTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
+		var still []string
+
+		depItem := item{name: metricsServerName, state: "waiting for deployment"}
+		dep, err := a.client.AppsV1().Deployments(metricsServerNamespace).Get(ctx, metricsServerName, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("reading %s deployment: %w", metricsServerName, err)
+		}
+		if err == nil {
+			if dep.DeletionTimestamp != nil {
+				depItem.state = "being deleted"
+			} else {
+				waiting, err := deploymentRollingOut(*dep)
+				if err != nil {
+					return false, err
+				}
+				want := int32(1)
+				if dep.Spec.Replicas != nil {
+					want = *dep.Spec.Replicas
+				}
+				if waiting == "" && dep.Status.AvailableReplicas >= 1 {
+					depItem.state = running(dep.Status.AvailableReplicas, want)
+					depItem.done = true
+				} else if dep.Status.ObservedGeneration < dep.Generation {
+					depItem.state = "waiting for rollout"
+				} else {
+					depItem.state = running(dep.Status.AvailableReplicas, want)
+				}
+			}
+		}
+		if !depItem.done {
+			still = append(still, metricsServerName+" deployment")
+		}
+
+		apiItem := item{name: metricsAPIServiceName, state: "waiting for API service"}
+		apiSvc, err := a.dynamic.Resource(apiServices).Get(ctx, metricsAPIServiceName, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("reading %s APIService: %w", metricsAPIServiceName, err)
+		}
+		if err == nil {
+			switch {
+			case apiSvc.GetDeletionTimestamp() != nil:
+				apiItem.state = "being deleted"
+			case conditionIs(apiSvc, "Available", "True"):
+				apiItem.state = "available"
+				apiItem.done = true
+			case conditionMessage(apiSvc, "Available") != "":
+				apiItem.state = conditionMessage(apiSvc, "Available")
+			default:
+				apiItem.state = "waiting for availability"
+			}
+		}
+		if !apiItem.done {
+			still = append(still, metricsAPIServiceName)
+		}
+
+		t.are(depItem, apiItem)
+		missing = still
+		return len(missing) == 0, nil
+	})
+	if err != nil {
+		t.fail()
+		if errors.Is(err, errNotInTime) {
+			return fmt.Errorf("%s isn't ready: still waiting for %s", metricsServerName, strings.Join(missing, ", "))
+		}
+		return err
+	}
+	return nil
+}
+
+func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.Progress)) error {
+	objs := metricsServerObjects()
+	apiSvcObj := objs[len(objs)-1]
+	restObjs := objs[:len(objs)-1]
+
+	apiSvcLive, err := a.live(ctx, apiSvcObj)
+	if err != nil {
+		return err
+	}
+	before, hasRecord, err := a.readMetricsServerRecord(ctx)
+	if err != nil {
+		return err
+	}
+
+	present := apiSvcLive != nil || hasRecord
+	if !present {
+		for _, o := range restObjs {
+			live, err := a.live(ctx, o)
+			if err != nil {
+				return err
+			}
+			if live != nil {
+				present = true
+				break
+			}
+		}
+	}
+	if !present {
+		return nil
+	}
+
+	tell(orchestrator.Progress{Step: orchestrator.Removing})
+	t := &items{tell: tell, step: orchestrator.Removing, gone: "removed"}
+
+	if apiSvcLive != nil {
+		t.are(item{name: metricsAPIServiceName, state: "removing"})
+		deletedUID := apiSvcLive.GetUID()
+		if err := a.deleteObjectByUID(ctx, apiSvcObj, deletedUID); err != nil {
+			t.fail()
+			return fmt.Errorf("removing %s: %w", metricsAPIServiceName, err)
+		}
+		err := poll(ctx, reconcileTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
+			live, err := a.dynamic.Resource(apiServices).Get(ctx, metricsAPIServiceName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			if err != nil {
+				return false, fmt.Errorf("waiting for %s removal: %w", metricsAPIServiceName, err)
+			}
+			if live.GetUID() != deletedUID {
+				return false, fmt.Errorf("%s was recreated while removing", metricsAPIServiceName)
+			}
+			t.are(item{name: metricsAPIServiceName, state: "waiting for removal"})
+			return false, nil
+		})
+		if err != nil {
+			t.fail()
+			if errors.Is(err, errNotInTime) {
+				return fmt.Errorf("%s wasn't removed in time", metricsAPIServiceName)
+			}
+			return err
+		}
+		t.are(item{name: metricsAPIServiceName, state: "removed", done: true})
+	}
+
+	t.are(item{name: metricsServerName, state: "removing"})
+	handled := []clusterEntry{clusterEntryOf(apiSvcObj)}
+	for i := len(restObjs) - 1; i >= 0; i-- {
+		o := restObjs[i]
+		handled = append(handled, clusterEntryOf(o))
+		if err := a.deleteClusterObject(ctx, o); err != nil {
+			t.fail()
+			return fmt.Errorf("removing %s: %w", kindAndName(o), err)
+		}
+	}
+	for _, entry := range before {
+		if hasClusterEntry(handled, entry) {
+			continue
+		}
+		if err := a.deleteRecordedCluster(ctx, entry); err != nil {
+			t.fail()
+			return fmt.Errorf("removing %s: %w", entry.String(), err)
+		}
+	}
+	if hasRecord {
+		rec := metricsServerRecordObject(nil)
+		if err := a.deleteClusterObject(ctx, rec); err != nil {
+			t.fail()
+			return fmt.Errorf("removing %s record: %w", metricsServerName, err)
+		}
+	}
+	t.are(item{name: metricsServerName, state: "removed", done: true})
+	return nil
+}
+
+func (b *Backend) ReconcileStorage(ctx context.Context, want model.StorageConfig, _ func(orchestrator.Progress)) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	seen := map[string]bool{}
+	for _, sb := range want.Backends {
+		if sb.Name != "local" {
+			return fmt.Errorf("storage backend %q isn't supported", sb.Name)
+		}
+		if seen[sb.Name] {
+			return fmt.Errorf("storage backend %q is listed more than once", sb.Name)
+		}
+		seen[sb.Name] = true
+	}
+	if want.Default != "" && want.Default != "local" {
+		return fmt.Errorf("storage backend %q isn't supported", want.Default)
+	}
+	return nil
+}
+
+func refuseClusterTerminating(live *unstructured.Unstructured) error {
+	if live.GetDeletionTimestamp() == nil {
+		return nil
+	}
+	return fmt.Errorf("%s %w; retry once it is gone", kindAndName(live), errObjectTerminating)
+}
+
+type clusterEntry struct {
+	gk        schema.GroupKind
+	namespace string
+	name      string
+}
+
+func (e clusterEntry) String() string {
+	return e.gk.String() + "/" + e.namespace + "/" + e.name
+}
+
+func (e clusterEntry) equal(other clusterEntry) bool {
+	return e.name == other.name && e.namespace == other.namespace && strings.EqualFold(e.gk.String(), other.gk.String())
+}
+
+func clusterEntryOf(o *unstructured.Unstructured) clusterEntry {
+	return clusterEntry{
+		gk:        o.GroupVersionKind().GroupKind(),
+		namespace: o.GetNamespace(),
+		name:      o.GetName(),
+	}
+}
+
+func hasClusterEntry(entries []clusterEntry, entry clusterEntry) bool {
+	return slices.ContainsFunc(entries, entry.equal)
+}
+
+func unionClusterEntries(entries, more []clusterEntry) []clusterEntry {
+	all := slices.Clone(entries)
+	for _, entry := range more {
+		if !hasClusterEntry(all, entry) {
+			all = append(all, entry)
+		}
+	}
+	return all
+}
+
+func parseClusterEntry(line string) (clusterEntry, bool) {
+	kind, rest, ok := strings.Cut(line, "/")
+	if !ok || kind == "" {
+		return clusterEntry{}, false
+	}
+	ns, name, ok := strings.Cut(rest, "/")
+	if !ok || name == "" || len(path.IsValidPathSegmentName(name)) > 0 {
+		return clusterEntry{}, false
+	}
+	if ns != "" && len(path.IsValidPathSegmentName(ns)) > 0 {
+		return clusterEntry{}, false
+	}
+	return clusterEntry{gk: schema.ParseGroupKind(kind), namespace: ns, name: name}, true
+}
+
+func metricsServerRecordObject(entries []clusterEntry) *unstructured.Unstructured {
+	lines := make([]string, 0, len(entries))
+	for _, e := range entries {
+		lines = append(lines, e.String())
+	}
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      metricsServerRecord,
+			"namespace": metricsServerNamespace,
+			"labels": map[string]any{
+				featureLabel: metricsServerName,
+			},
+		},
+		"data": map[string]any{
+			"objects": strings.Join(lines, "\n"),
+		},
+	}}
+}
+
+func (a *api) readMetricsServerRecord(ctx context.Context) ([]clusterEntry, bool, error) {
+	cm, err := a.client.CoreV1().ConfigMaps(metricsServerNamespace).Get(ctx, metricsServerRecord, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("reading %s record: %w", metricsServerName, err)
+	}
+	var entries []clusterEntry
+	for _, line := range strings.Split(cm.Data["objects"], "\n") {
+		if entry, ok := parseClusterEntry(line); ok {
+			entries = append(entries, entry)
+		}
+	}
+	return entries, true, nil
+}
+
+func (a *api) writeMetricsServerRecord(ctx context.Context, entries []clusterEntry) error {
+	return a.put(ctx, metricsServerRecordObject(entries), refuseClusterTerminating)
+}
+
+func (a *api) deleteObjectByUID(ctx context.Context, o *unstructured.Unstructured, uid types.UID) error {
+	r, err := a.resource(ctx, o)
+	if err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil
+		}
+		return err
+	}
+	err = r.Delete(ctx, o.GetName(), metav1.DeleteOptions{
+		Preconditions: metav1.NewUIDPreconditions(string(uid)),
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface, name string, requireFeatureLabel bool) error {
+	live, err := r.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if requireFeatureLabel && live.GetLabels()[featureLabel] != metricsServerName {
+		return nil
+	}
+	err = r.Delete(ctx, name, metav1.DeleteOptions{
+		Preconditions: metav1.NewUIDPreconditions(string(live.GetUID())),
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if apierrors.IsConflict(err) {
+		if _, gerr := r.Get(ctx, name, metav1.GetOptions{}); apierrors.IsNotFound(gerr) {
+			return nil
+		}
+	}
+	return err
+}
+
+func (a *api) deleteClusterObject(ctx context.Context, o *unstructured.Unstructured) error {
+	r, err := a.resource(ctx, o)
+	if err != nil {
+		if meta.IsNoMatchError(err) {
+			return nil
+		}
+		return err
+	}
+	return a.deleteLiveObject(ctx, r, o.GetName(), false)
+}
+
+func (a *api) deleteRecordedCluster(ctx context.Context, entry clusterEntry) error {
+	mapping, err := a.mapping(ctx, entry.gk)
+	if meta.IsNoMatchError(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var r dynamic.ResourceInterface = a.dynamic.Resource(mapping.Resource)
+	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
+		if entry.namespace == "" {
+			return nil
+		}
+		r = a.dynamic.Resource(mapping.Resource).Namespace(entry.namespace)
+	}
+	return a.deleteLiveObject(ctx, r, entry.name, true)
+}
+
+func metricsServerObjects() []*unstructured.Unstructured {
+	labels := func() map[string]any {
+		return map[string]any{
+			"k8s-app":    metricsServerName,
+			featureLabel: metricsServerName,
+		}
+	}
+	aggLabels := map[string]any{
+		"k8s-app":                                      metricsServerName,
+		featureLabel:                                   metricsServerName,
+		"rbac.authorization.k8s.io/aggregate-to-admin": "true",
+		"rbac.authorization.k8s.io/aggregate-to-edit":  "true",
+		"rbac.authorization.k8s.io/aggregate-to-view":  "true",
+	}
+	return []*unstructured.Unstructured{
+		{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ServiceAccount",
+			"metadata": map[string]any{
+				"name":      metricsServerName,
+				"namespace": metricsServerNamespace,
+				"labels":    labels(),
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "ClusterRole",
+			"metadata": map[string]any{
+				"name":   "system:aggregated-metrics-reader",
+				"labels": aggLabels,
+			},
+			"rules": []any{
+				map[string]any{
+					"apiGroups": []any{"metrics.k8s.io"},
+					"resources": []any{"pods", "nodes"},
+					"verbs":     []any{"get", "list", "watch"},
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "ClusterRole",
+			"metadata": map[string]any{
+				"name":   "system:metrics-server",
+				"labels": labels(),
+			},
+			"rules": []any{
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"nodes/metrics"},
+					"verbs":     []any{"get"},
+				},
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"pods", "nodes"},
+					"verbs":     []any{"get", "list", "watch"},
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "RoleBinding",
+			"metadata": map[string]any{
+				"name":      "metrics-server-auth-reader",
+				"namespace": metricsServerNamespace,
+				"labels":    labels(),
+			},
+			"roleRef": map[string]any{
+				"apiGroup": "rbac.authorization.k8s.io",
+				"kind":     "Role",
+				"name":     "extension-apiserver-authentication-reader",
+			},
+			"subjects": []any{
+				map[string]any{
+					"kind":      "ServiceAccount",
+					"name":      metricsServerName,
+					"namespace": metricsServerNamespace,
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "ClusterRoleBinding",
+			"metadata": map[string]any{
+				"name":   "metrics-server:system:auth-delegator",
+				"labels": labels(),
+			},
+			"roleRef": map[string]any{
+				"apiGroup": "rbac.authorization.k8s.io",
+				"kind":     "ClusterRole",
+				"name":     "system:auth-delegator",
+			},
+			"subjects": []any{
+				map[string]any{
+					"kind":      "ServiceAccount",
+					"name":      metricsServerName,
+					"namespace": metricsServerNamespace,
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "ClusterRoleBinding",
+			"metadata": map[string]any{
+				"name":   "system:metrics-server",
+				"labels": labels(),
+			},
+			"roleRef": map[string]any{
+				"apiGroup": "rbac.authorization.k8s.io",
+				"kind":     "ClusterRole",
+				"name":     "system:metrics-server",
+			},
+			"subjects": []any{
+				map[string]any{
+					"kind":      "ServiceAccount",
+					"name":      metricsServerName,
+					"namespace": metricsServerNamespace,
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Service",
+			"metadata": map[string]any{
+				"name":      metricsServerName,
+				"namespace": metricsServerNamespace,
+				"labels":    labels(),
+			},
+			"spec": map[string]any{
+				"ports": []any{
+					map[string]any{
+						"name":       "https",
+						"port":       int64(443),
+						"protocol":   "TCP",
+						"targetPort": "https",
+					},
+				},
+				"selector": map[string]any{
+					"k8s-app": metricsServerName,
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      metricsServerName,
+				"namespace": metricsServerNamespace,
+				"labels":    labels(),
+			},
+			"spec": map[string]any{
+				"replicas": int64(1),
+				"selector": map[string]any{
+					"matchLabels": map[string]any{
+						"k8s-app": metricsServerName,
+					},
+				},
+				"strategy": map[string]any{
+					"type": "RollingUpdate",
+					"rollingUpdate": map[string]any{
+						"maxUnavailable": int64(0),
+					},
+				},
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"labels": map[string]any{
+							"k8s-app": metricsServerName,
+						},
+					},
+					"spec": map[string]any{
+						"serviceAccountName": metricsServerName,
+						"priorityClassName":  "system-node-critical",
+						"nodeSelector": map[string]any{
+							"kubernetes.io/os": "linux",
+						},
+						"securityContext": map[string]any{
+							"runAsNonRoot": true,
+							"runAsUser":    int64(1000),
+							"seccompProfile": map[string]any{
+								"type": "RuntimeDefault",
+							},
+						},
+						"containers": []any{
+							map[string]any{
+								"name":            metricsServerName,
+								"image":           metricsServerImage,
+								"imagePullPolicy": "IfNotPresent",
+								"args": []any{
+									"--cert-dir=/tmp",
+									"--secure-port=4443",
+									"--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname",
+									"--kubelet-use-node-status-port",
+									"--metric-resolution=15s",
+								},
+								"ports": []any{
+									map[string]any{
+										"name":          "https",
+										"containerPort": int64(4443),
+										"protocol":      "TCP",
+									},
+								},
+								"livenessProbe": map[string]any{
+									"failureThreshold": int64(3),
+									"httpGet": map[string]any{
+										"path":   "/livez",
+										"port":   "https",
+										"scheme": "HTTPS",
+									},
+									"periodSeconds": int64(10),
+								},
+								"readinessProbe": map[string]any{
+									"failureThreshold":    int64(3),
+									"initialDelaySeconds": int64(20),
+									"httpGet": map[string]any{
+										"path":   "/readyz",
+										"port":   "https",
+										"scheme": "HTTPS",
+									},
+									"periodSeconds": int64(10),
+								},
+								"resources": map[string]any{
+									"requests": map[string]any{
+										"cpu":    "100m",
+										"memory": "70Mi",
+									},
+								},
+								"securityContext": map[string]any{
+									"allowPrivilegeEscalation": false,
+									"capabilities": map[string]any{
+										"drop": []any{"ALL"},
+									},
+									"readOnlyRootFilesystem": true,
+									"runAsNonRoot":           true,
+									"runAsUser":              int64(1000),
+									"seccompProfile": map[string]any{
+										"type": "RuntimeDefault",
+									},
+								},
+								"volumeMounts": []any{
+									map[string]any{
+										"mountPath": "/tmp",
+										"name":      "tmp-dir",
+									},
+								},
+							},
+						},
+						"volumes": []any{
+							map[string]any{
+								"name":     "tmp-dir",
+								"emptyDir": map[string]any{},
+							},
+						},
+					},
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "apiregistration.k8s.io/v1",
+			"kind":       "APIService",
+			"metadata": map[string]any{
+				"name":   metricsAPIServiceName,
+				"labels": labels(),
+			},
+			"spec": map[string]any{
+				"group":                 "metrics.k8s.io",
+				"groupPriorityMinimum":  int64(100),
+				"insecureSkipTLSVerify": true,
+				"service": map[string]any{
+					"name":      metricsServerName,
+					"namespace": metricsServerNamespace,
+					"port":      int64(443),
+				},
+				"version":         "v1beta1",
+				"versionPriority": int64(100),
+			},
+		}},
+	}
+}

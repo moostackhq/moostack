@@ -498,7 +498,8 @@ func (b *Backend) preflight(ctx context.Context, host orchestrator.Host, want or
 	if err := checkNodeNames(want.Name, ""); err != nil {
 		return model.Node{}, err
 	}
-	if _, err := installScript(b.cluster.Version, r); err != nil {
+	c := b.clusterSnapshot()
+	if _, err := installScript(c.Version, r); err != nil {
 		return model.Node{}, err
 	}
 	out, err := host.Run(ctx, factsScript, nil)
@@ -538,8 +539,8 @@ func (b *Backend) preflight(ctx context.Context, host orchestrator.Host, want or
 		if err != nil {
 			return model.Node{}, fmt.Errorf("reading k3s's version on the control plane: %w", err)
 		}
-		if v.GitVersion != b.cluster.Version {
-			return model.Node{}, fmt.Errorf("the control plane runs k3s %s, and the cluster is to run %s", v.GitVersion, b.cluster.Version)
+		if v.GitVersion != c.Version {
+			return model.Node{}, fmt.Errorf("the control plane runs k3s %s, and the cluster is to run %s", v.GitVersion, c.Version)
 		}
 	}
 	gogc, gomemlimit := memorySettings(f.memoryMiB, r)
@@ -582,7 +583,8 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	if err := checkClusterNetworkOverlap(n.PrivateAddress); err != nil {
 		return err
 	}
-	script, err := installScript(b.cluster.Version, r)
+	c := b.clusterSnapshot()
+	script, err := installScript(c.Version, r)
 	if err != nil {
 		return err
 	}
@@ -629,7 +631,7 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 		}
 	}
 
-	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, b.cluster, at, token), tell)
+	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, c, at, token), tell)
 	wrote := false
 	if err == nil && !n.ControlPlane {
 		wrote = true
@@ -677,7 +679,7 @@ func (b *Backend) install(ctx context.Context, host orchestrator.Host, n model.N
 			return a, fmt.Errorf("writing %s: %w", f.path, err)
 		}
 	}
-	tell(orchestrator.Progress{Step: orchestrator.Installing, State: "downloading k3s " + b.cluster.Version})
+	tell(orchestrator.Progress{Step: orchestrator.Installing, State: "downloading k3s " + b.clusterSnapshot().Version})
 	tellStarting := func() {
 		tell(orchestrator.Progress{Step: orchestrator.Starting})
 		tell(orchestrator.Progress{Step: orchestrator.Starting, State: "starting k3s"})

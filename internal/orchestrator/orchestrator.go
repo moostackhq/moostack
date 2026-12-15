@@ -23,8 +23,19 @@ type Reader interface {
 	Nodes(ctx context.Context) ([]model.NodeState, error)
 }
 
+type Capabilities struct {
+	MetricsServer   bool
+	StorageBackends []string
+}
+
 type Orchestrator interface {
 	Reader
+
+	Capabilities() Capabilities
+	ClusterState(ctx context.Context) (model.ClusterState, error)
+	ReconcileACME(ctx context.Context, acme model.ACMEConfig, nodes []model.Node, tell func(Progress)) error
+	ReconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(Progress)) error
+	ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(Progress)) error
 
 	Check(app model.App) error
 	CheckOnCluster(ctx context.Context, app model.App) error

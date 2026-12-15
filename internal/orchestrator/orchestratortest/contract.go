@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -2294,4 +2295,290 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("lock-lost update deploy emitted RollingBack: %+v", lockSteps)
 		}
 	})
+
+	t.Run("Capabilities reports local storage and returns an independent slice", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		caps := o.Capabilities()
+		if !slices.Contains(caps.StorageBackends, "local") {
+			t.Fatalf("Capabilities().StorageBackends = %q, want it to include local", caps.StorageBackends)
+		}
+		orig := slices.Clone(caps.StorageBackends)
+		caps.StorageBackends[0] = "mutated"
+		if again := o.Capabilities().StorageBackends; !slices.Equal(again, orig) {
+			t.Errorf("mutating Capabilities().StorageBackends leaked into backend: got %q, want %q", again, orig)
+		}
+	})
+
+	t.Run("ClusterState reads live storage and domain and rejects ended context", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		ended, cancel := context.WithCancelCause(within(t))
+		cause := errors.New("state canceled")
+		cancel(cause)
+		if _, err := o.ClusterState(ended); !errors.Is(err, cause) {
+			t.Errorf("ClusterState on ended context = %v, want %v", err, cause)
+		}
+
+		initial, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState: %v", err)
+		}
+		localIdx := slices.IndexFunc(initial.Storage, func(s model.StorageState) bool { return s.Name == "local" })
+		if localIdx < 0 || !initial.Storage[localIdx].Ready {
+			t.Fatalf("ClusterState().Storage = %+v, want local with Ready=true", initial.Storage)
+		}
+
+		restoreHost := ""
+		if initial.Domain != "" {
+			restoreHost = "console." + initial.Domain
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if err := o.ServeConsoleAt(ctx, restoreHost); err != nil {
+				t.Errorf("restoring console host %q: %v", restoreHost, err)
+			}
+		})
+
+		domain := unique("cs") + ".example.test"
+		if err := o.ServeConsoleAt(within(t), "console."+domain); err != nil {
+			t.Fatalf("ServeConsoleAt: %v", err)
+		}
+		after, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after ServeConsoleAt: %v", err)
+		}
+		if after.Domain != domain {
+			t.Errorf("ClusterState().Domain = %q, want %q", after.Domain, domain)
+		}
+		if err := o.ServeConsoleAt(within(t), ""); err != nil {
+			t.Fatalf("ServeConsoleAt clear: %v", err)
+		}
+		cleared, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after clearing console host: %v", err)
+		}
+		if cleared.Domain != "" {
+			t.Errorf("ClusterState().Domain after clear = %q, want empty", cleared.Domain)
+		}
+	})
+
+	t.Run("ReconcileFeatures toggles metrics-server idempotently and enforces capabilities", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		initial, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState: %v", err)
+		}
+		ended, cancel := context.WithCancelCause(within(t))
+		cause := errors.New("features canceled")
+		cancel(cause)
+		toldEnded := false
+		if err := o.ReconcileFeatures(ended, model.ClusterFeatures{MetricsServer: !initial.Features.MetricsServer}, func(orchestrator.Progress) { toldEnded = true }); !errors.Is(err, cause) || toldEnded {
+			t.Errorf("ReconcileFeatures on ended context = %v (told=%t), want %v without telling", err, toldEnded, cause)
+		}
+		afterEnded, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after ended ReconcileFeatures: %v", err)
+		}
+		if !reflect.DeepEqual(afterEnded, initial) {
+			t.Errorf("ended ReconcileFeatures mutated ClusterState from %+v to %+v", initial, afterEnded)
+		}
+
+		if !o.Capabilities().MetricsServer {
+			told := false
+			if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) { told = true }); err == nil || told {
+				t.Errorf("ReconcileFeatures(MetricsServer: true) without capability = %v (told=%t), want error without telling", err, told)
+			}
+			return
+		}
+
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if err := o.ReconcileFeatures(ctx, initial.Features, func(orchestrator.Progress) {}); err != nil {
+				t.Errorf("restoring features %+v: %v", initial.Features, err)
+			}
+		})
+
+		var enableEvents []orchestrator.Progress
+		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true}, func(p orchestrator.Progress) {
+			enableEvents = append(enableEvents, p)
+		}); err != nil {
+			t.Fatalf("ReconcileFeatures(enable): %v", err)
+		}
+		checkItemsDone(t, "ReconcileFeatures(enable)", enableEvents, true)
+		st, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after enable: %v", err)
+		}
+		if !st.Features.MetricsServer {
+			t.Error("ClusterState().Features.MetricsServer = false after enable, want true")
+		}
+		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("ReconcileFeatures(re-enable): %v", err)
+		}
+
+		var disableEvents []orchestrator.Progress
+		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: false}, func(p orchestrator.Progress) {
+			disableEvents = append(disableEvents, p)
+		}); err != nil {
+			t.Fatalf("ReconcileFeatures(disable): %v", err)
+		}
+		checkItemsDone(t, "ReconcileFeatures(disable)", disableEvents, true)
+		st, err = o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after disable: %v", err)
+		}
+		if st.Features.MetricsServer {
+			t.Error("ClusterState().Features.MetricsServer = true after disable, want false")
+		}
+		toldRedisable := false
+		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: false}, func(orchestrator.Progress) { toldRedisable = true }); err != nil || toldRedisable {
+			t.Fatalf("ReconcileFeatures(re-disable) = %v (told=%t), want nil without telling", err, toldRedisable)
+		}
+	})
+
+	t.Run("ReconcileACME updates public clusters and no-ops on private-only clusters", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		pubNodes := []model.Node{{Name: "cp", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), PublicAddress: netip.MustParseAddr("192.0.2.10")}}
+		privNodes := []model.Node{
+			{Name: "cp", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2")},
+			{Name: "w1", PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("100.64.0.1")},
+		}
+
+		initial, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState: %v", err)
+		}
+		ended, cancel := context.WithCancelCause(within(t))
+		cause := errors.New("acme canceled")
+		cancel(cause)
+		toldEnded := false
+		if err := o.ReconcileACME(ended, model.ACMEConfig{Email: "ended@example.test"}, pubNodes, func(orchestrator.Progress) { toldEnded = true }); !errors.Is(err, cause) || toldEnded {
+			t.Errorf("ReconcileACME on ended context = %v (told=%t), want %v without telling", err, toldEnded, cause)
+		}
+		afterEnded, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after ended ReconcileACME: %v", err)
+		}
+		if !reflect.DeepEqual(afterEnded, initial) {
+			t.Errorf("ended ReconcileACME mutated ClusterState from %+v to %+v", initial, afterEnded)
+		}
+
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if err := o.ReconcileACME(ctx, initial.ACME, pubNodes, func(orchestrator.Progress) {}); err != nil {
+				t.Errorf("restoring ACME %+v: %v", initial.ACME, err)
+			}
+		})
+
+		toldPriv := false
+		if err := o.ReconcileACME(within(t), model.ACMEConfig{Email: "private@example.test"}, privNodes, func(orchestrator.Progress) { toldPriv = true }); err != nil || toldPriv {
+			t.Errorf("ReconcileACME on private-only cluster = %v (told=%t), want nil without telling", err, toldPriv)
+		}
+		afterPriv, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after private no-op: %v", err)
+		}
+		if afterPriv.ACME != initial.ACME {
+			t.Errorf("private-only ReconcileACME changed ClusterState().ACME from %+v to %+v", initial.ACME, afterPriv.ACME)
+		}
+
+		want := model.ACMEConfig{
+			Email:  "ops@example.test",
+			Server: "https://acme.example.test/directory",
+			CA:     "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+		}
+		var acmeEvents []orchestrator.Progress
+		if err := o.ReconcileACME(within(t), want, pubNodes, func(p orchestrator.Progress) {
+			acmeEvents = append(acmeEvents, p)
+		}); err != nil {
+			t.Fatalf("ReconcileACME(public): %v", err)
+		}
+		checkItemsDone(t, "ReconcileACME(public)", acmeEvents, true)
+		afterPub, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after public ReconcileACME: %v", err)
+		}
+		if afterPub.ACME != want {
+			t.Errorf("ClusterState().ACME = %+v, want %+v", afterPub.ACME, want)
+		}
+	})
+
+	t.Run("ReconcileStorage accepts local config and refuses unsupported backends", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		initial, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState: %v", err)
+		}
+		ended, cancel := context.WithCancelCause(within(t))
+		cause := errors.New("storage canceled")
+		cancel(cause)
+		toldEnded := false
+		if err := o.ReconcileStorage(ended, model.StorageConfig{Default: "local"}, func(orchestrator.Progress) { toldEnded = true }); !errors.Is(err, cause) || toldEnded {
+			t.Errorf("ReconcileStorage on ended context = %v (told=%t), want %v without telling", err, toldEnded, cause)
+		}
+		afterEnded, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after ended ReconcileStorage: %v", err)
+		}
+		if !reflect.DeepEqual(afterEnded, initial) {
+			t.Errorf("ended ReconcileStorage mutated ClusterState from %+v to %+v", initial, afterEnded)
+		}
+
+		for _, cfg := range []model.StorageConfig{
+			{},
+			{Default: "local"},
+			{Default: "local", Backends: []model.StorageBackend{{Name: "local"}}},
+		} {
+			if err := o.ReconcileStorage(within(t), cfg, func(orchestrator.Progress) {}); err != nil {
+				t.Errorf("ReconcileStorage(%+v): %v", cfg, err)
+			}
+		}
+
+		toldBad := false
+		err = o.ReconcileStorage(within(t), model.StorageConfig{
+			Default:  "unsupported-storage-xyz",
+			Backends: []model.StorageBackend{{Name: "unsupported-storage-xyz"}},
+		}, func(orchestrator.Progress) { toldBad = true })
+		if err == nil || toldBad {
+			t.Errorf("ReconcileStorage(unsupported) = %v (told=%t), want error without telling", err, toldBad)
+		}
+		afterBad, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after unsupported ReconcileStorage: %v", err)
+		}
+		if !reflect.DeepEqual(afterBad.Storage, initial.Storage) {
+			t.Errorf("unsupported ReconcileStorage mutated Storage from %+v to %+v", initial.Storage, afterBad.Storage)
+		}
+	})
+}
+
+func checkItemsDone(t *testing.T, label string, events []orchestrator.Progress, requireProgress bool) {
+	t.Helper()
+	hasStep := false
+	doneItems := 0
+	waiting := map[string]bool{}
+	for _, p := range events {
+		if p.Item == "" {
+			hasStep = true
+			continue
+		}
+		switch p.Outcome {
+		case orchestrator.Waiting:
+			waiting[p.Item] = true
+		case orchestrator.Done:
+			delete(waiting, p.Item)
+			doneItems++
+		case orchestrator.Failed:
+			t.Errorf("%s told Failed for item %q on a succeeding call", label, p.Item)
+			delete(waiting, p.Item)
+		}
+	}
+	if len(waiting) > 0 {
+		t.Errorf("%s left items waiting without Done: %v", label, waiting)
+	}
+	if requireProgress && (!hasStep || doneItems == 0) {
+		t.Errorf("%s reported insufficient progress (hasStep=%t, doneItems=%d): %+v", label, hasStep, doneItems, events)
+	}
 }
