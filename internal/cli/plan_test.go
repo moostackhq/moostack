@@ -93,7 +93,7 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 			"c1.example.com",
 			"https://console.c1.example.com",
 			"198.51.100.42",
-			"Warning:",
+			"Warnings:",
 			"default_host",
 		} {
 			if !strings.Contains(stderr, want) {
@@ -376,7 +376,7 @@ func TestNodeAddPlanAndConfirmationFlow(t *testing.T) {
 		if lockDuringPrompt {
 			t.Error("lock was held during worker node-add confirmation prompt")
 		}
-		for _, want := range []string{"node2", "(node)", "root@h2", "10.0.0.3", "Public address: none", defaultEngine().Version} {
+		for _, want := range []string{"node2", "(node)", "root@h2", "10.0.0.3", "public none", defaultEngine().Version} {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("worker plan missing %q:\n%s", want, stderr)
 			}
@@ -473,7 +473,7 @@ func TestNodeRemovePlanAndConfirmationFlow(t *testing.T) {
 		if lockDuringPrompt {
 			t.Error("lock was held during last-node prompt")
 		}
-		for _, want := range []string{"prod", "node1", "control plane", "root@h1", "Warning:", "last node", "everything running on the cluster"} {
+		for _, want := range []string{"prod", "node1", "control plane", "root@h1", "Warnings:", "last node", "everything running on the cluster"} {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("last-node plan missing %q:\n%s", want, stderr)
 			}
@@ -507,7 +507,7 @@ func TestNodeRemovePlanAndConfirmationFlow(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected abort on Enter")
 		}
-		for _, want := range []string{"prod", "node1", "control plane", "Warning:", "last node", "--unreachable"} {
+		for _, want := range []string{"prod", "node1", "control plane", "Warnings:", "last node", "--unreachable"} {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("without-CP plan missing %q:\n%s", want, stderr)
 			}
@@ -1320,34 +1320,59 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 		if matchesAnyNode([]netip.Addr{{}}, []clusterdir.Node{{Name: "n"}}) {
 			t.Error("matchesAnyNode falsely matched invalid zero netip.Addr")
 		}
-		plan := formatDomainPlan("prod", "", "c1.example.com", []netip.Addr{
-			netip.MustParseAddr("198.51.100.1"),
-			netip.MustParseAddr("198.51.100.2"),
-		}, nodes)
+		plan := formatClusterPlan(clusterPlan{
+			Ref:    "prod",
+			Engine: defaultEngine(),
+			Domain: &plannedDomainChange{
+				From: "",
+				To:   "c1.example.com",
+				Resolved: []netip.Addr{
+					netip.MustParseAddr("198.51.100.1"),
+					netip.MustParseAddr("198.51.100.2"),
+				},
+				Nodes: nodes,
+			},
+			Warnings: []string{"resolved IPs do not match any node's public or private address"},
+		})
 		for _, want := range []string{
 			"Resolved IPs: 198.51.100.1, 198.51.100.2",
-			"Warning: resolved IPs do not match any node's public or private address",
+			"Warnings:\n    - resolved IPs do not match any node's public or private address",
 		} {
 			if !strings.Contains(plan, want) {
 				t.Errorf("domain plan missing %q:\n%s", want, plan)
 			}
 		}
-		mappedPlan := formatDomainPlan("prod", "", "c1.example.com", mapped, nodes)
-		if !strings.Contains(mappedPlan, "Resolved IP: 192.0.2.10\n") || strings.Contains(mappedPlan, "Warning:") {
+		mappedPlan := formatClusterPlan(clusterPlan{
+			Ref:    "prod",
+			Engine: defaultEngine(),
+			Domain: &plannedDomainChange{
+				From:     "",
+				To:       "c1.example.com",
+				Resolved: mapped,
+				Nodes:    nodes,
+			},
+		})
+		if !strings.Contains(mappedPlan, "Resolved IP: 192.0.2.10\n") || strings.Contains(mappedPlan, "Warnings:") {
 			t.Errorf("mapped IP domain plan:\n%s", mappedPlan)
 		}
 	})
 
 	t.Run("node-add without interface, remove empty app, and removeWithoutCP control plane", func(t *testing.T) {
-		addPlan := formatNodeAddPlan("prod", clusterdir.Node{
-			Name:           "node1",
-			ControlPlane:   true,
-			Target:         "root@h1",
-			Architecture:   "amd64",
-			MemoryMiB:      1024,
-			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
-		}, "", defaultEngine())
-		if !strings.Contains(addPlan, "Private address: 10.0.0.2\n") || !strings.Contains(addPlan, "Public address: none\n") {
+		addPlan := formatClusterPlan(clusterPlan{
+			Ref:    "prod",
+			Engine: defaultEngine(),
+			AddCP: &plannedNodeAdd{
+				Node: clusterdir.Node{
+					Name:           "node1",
+					ControlPlane:   true,
+					Target:         "root@h1",
+					Architecture:   "amd64",
+					MemoryMiB:      1024,
+					PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+				},
+			},
+		})
+		if !strings.Contains(addPlan, "10.0.0.2, public none\n") {
 			t.Errorf("addPlan:\n%s", addPlan)
 		}
 		rmPlan := formatRemoveAppPlan("prod", model.AppState{Project: "acme", Environment: "main", Name: "empty"}, nil)
@@ -1356,15 +1381,18 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				t.Errorf("rmPlan missing %q:\n%s", want, rmPlan)
 			}
 		}
-		cpPlan := formatNodeRemovePlan(nodeRemovePlan{
-			ref:           "prod",
-			name:          "node1",
-			controlPlane:  true,
-			target:        "root@h1",
-			inDir:         true,
-			lastNode:      true,
-			withoutCP:     true,
-			hostReachable: true,
+		cpPlan := formatClusterPlan(clusterPlan{
+			Ref:    "prod",
+			Engine: defaultEngine(),
+			RemoveCP: &plannedNodeRemove{
+				Name:          "node1",
+				ControlPlane:  true,
+				Node:          clusterdir.Node{Name: "node1", Target: "root@h1", ControlPlane: true},
+				InDir:         true,
+				LastNode:      true,
+				WithoutCP:     true,
+				HostReachable: true,
+			},
 		})
 		if !strings.Contains(cpPlan, "uninstall k3s and registry from root@h1\n") || strings.Contains(cpPlan, "control plane unreachable") {
 			t.Errorf("cpPlan:\n%s", cpPlan)

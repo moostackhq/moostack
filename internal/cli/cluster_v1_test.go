@@ -81,9 +81,14 @@ func TestNodeAddAndRemoveUpdateClusterYAMLPreserveCommentsAndHandleStateOnlyNode
 	if _, err := repo.Commit(t.Context(), "drop declared node2"); err != nil {
 		t.Fatal(err)
 	}
-	mustRun(t, c, home, "cluster", "node-remove", "node2")
+	if _, err := onFake(t, c, home, "cluster", "node-remove", "-y", "node2"); err == nil || !strings.Contains(err.Error(), "cluster apply") {
+		t.Fatalf("node-remove with unapplied node removal drift = %v, want refusal pointing to cluster apply", err)
+	}
+	if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y"); err != nil {
+		t.Fatalf("cluster apply removing node2: %v\n%s", err, stderr)
+	}
 	if _, err := prodDir(t, home).Node("node2"); err == nil {
-		t.Error("state-only node2 still in cluster.state.yaml after node-remove")
+		t.Error("node2 still in cluster.state.yaml after cluster apply")
 	}
 
 	mustRun(t, c, home, "cluster", "node-remove", "node1")
@@ -118,13 +123,13 @@ func TestNodeAddRefusesDeclaredConflictsEngineMismatchAndPersistsFoundNow(t *tes
 		repo, _ := gitrepo.Open(t.Context(), d.Path)
 		_, _ = repo.Commit(t.Context(), "declare node1")
 
-		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "--name", "node2", "root@h2"); err == nil || !strings.Contains(err.Error(), "only one node may set control_plane: true") {
-			t.Fatalf("node-add second CP over hand-declared CP = %v", err)
+		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "--name", "node2", "root@h2"); err == nil || !strings.Contains(err.Error(), "cluster apply") {
+			t.Fatalf("node-add over hand-declared CP = %v", err)
 		}
 		if len(c.orch.calls) != 0 {
-			t.Errorf("node-add ran orchestrator calls before refusing declared CP conflict: %v", c.orch.calls)
+			t.Errorf("node-add ran orchestrator calls before refusing unapplied drift: %v", c.orch.calls)
 		}
-		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "only one node may set control_plane: true") {
+		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "cluster apply") {
 			t.Fatalf("node-add without --name over hand-declared CP = %v", err)
 		}
 		if got := prodDir(t, home).Cluster.Nodes["node1"].Target; got != "root@h1" {
@@ -134,23 +139,28 @@ func TestNodeAddRefusesDeclaredConflictsEngineMismatchAndPersistsFoundNow(t *tes
 			t.Errorf("cluster.state.yaml created after refused node-add: %v", err)
 		}
 
-		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "--name", "node1", "root@h2"); err == nil || !strings.Contains(err.Error(), "already declares node node1") {
-			t.Fatalf("node-add different target for declared name = %v", err)
+		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "--name", "node1", "root@h2"); err == nil || !strings.Contains(err.Error(), "cluster apply") {
+			t.Fatalf("node-add different target over unapplied declared node1 = %v", err)
 		}
 
-		mustRun(t, c, home, "cluster", "node-add", "--name", "node1", "root@h1")
+		if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y"); err != nil {
+			t.Fatalf("cluster apply node1: %v\n%s", err, stderr)
+		}
 		if err := prodDir(t, home).SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "root@h2"}); err != nil {
 			t.Fatal(err)
 		}
 		_, _ = repo.Commit(t.Context(), "declare node2")
 
-		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "--name", "node3", "root@h2"); err == nil || !strings.Contains(err.Error(), "already used by node2") {
-			t.Fatalf("node-add duplicate declared target = %v", err)
+		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "--name", "node3", "root@h2"); err == nil || !strings.Contains(err.Error(), "cluster apply") {
+			t.Fatalf("node-add over unapplied declared node2 = %v", err)
+		}
+		if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y"); err != nil {
+			t.Fatalf("cluster apply node2: %v\n%s", err, stderr)
 		}
 		mustRun(t, c, home, "cluster", "node-add", "root@h3")
 		d = prodDir(t, home)
 		if d.Cluster.Nodes["node2"].Target != "root@h2" || d.Cluster.Nodes["node3"].Target != "root@h3" {
-			t.Errorf("freeName did not skip declared node2: %+v", d.Cluster.Nodes)
+			t.Errorf("freeName did not pick node3 after node2 applied: %+v", d.Cluster.Nodes)
 		}
 	})
 
@@ -170,7 +180,7 @@ func TestNodeAddRefusesDeclaredConflictsEngineMismatchAndPersistsFoundNow(t *tes
 		repo, _ := gitrepo.Open(t.Context(), filepath.Dir(clusterPath))
 		_, _ = repo.Commit(t.Context(), "bump engine in cluster.yaml")
 
-		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "align engine before adding nodes") {
+		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "unapplied engine drift") {
 			t.Fatalf("node-add with engine mismatch = %v", err)
 		}
 		if nodes, _ := prodDir(t, home).Nodes(); len(nodes) != 1 {
@@ -268,7 +278,7 @@ func TestNodeRemoveRefusesControlPlaneWhenClusterYAMLDeclaresUnprovisionedWorker
 				args = []string{"cluster", "node-remove", "-y", "--unreachable", "node1"}
 			}
 			_, err := onFake(t, c, home, args...)
-			if err == nil || !strings.Contains(err.Error(), "cluster.yaml still declares node2") {
+			if err == nil || !strings.Contains(err.Error(), "unapplied node node2") {
 				t.Fatalf("node-remove CP with declared worker = %v", err)
 			}
 			if _, err := prodDir(t, home).Node("node1"); err != nil {
@@ -303,7 +313,7 @@ func TestNodeRemoveRefusesControlPlaneWhenClusterYAMLDeclaresUnprovisionedWorker
 					args = []string{"cluster", "node-remove", "-y", "--unreachable", "node2"}
 				}
 				_, err := onFake(t, c, home, args...)
-				if err == nil || !strings.Contains(err.Error(), "cluster.yaml still declares node1") {
+				if err == nil || !strings.Contains(err.Error(), "unapplied control_plane change") {
 					t.Fatalf("node-remove state-worker declared as CP (%s) = %v", mode, err)
 				}
 				if _, err := prodDir(t, home).Node("node2"); err != nil {
@@ -346,7 +356,7 @@ func TestNodeRemoveRefusesControlPlaneWhenClusterYAMLDeclaresUnprovisionedWorker
 					args = []string{"cluster", "node-remove", "--unreachable", "node2"}
 				}
 				_, _, err := runPlanCmd(t, t.Context(), c, home, home, pt, args...)
-				if err == nil || !strings.Contains(err.Error(), "cluster.yaml still declares node1") {
+				if err == nil || !strings.Contains(err.Error(), "unapplied control_plane change") {
 					t.Fatalf("post-lock node-remove state-worker declared as CP (%s) = %v", mode, err)
 				}
 				if _, err := prodDir(t, home).Node("node2"); err != nil {
@@ -474,14 +484,20 @@ func TestClusterCloneRefusesBadStateAndCLIRefusesFutureVersionAndLegacySchema(t 
 		if strings.Contains(buf.String(), "\x1b") || strings.Count(buf.String(), "\n") != 1 {
 			t.Errorf("status header did not sanitize engine ANSI/newline: %q", buf.String())
 		}
-		plan := formatNodeAddPlan("prod", clusterdir.Node{
-			Name:           "node1",
-			Target:         "root@h1",
-			ControlPlane:   true,
-			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
-			Architecture:   "amd64",
-			MemoryMiB:      2048,
-		}, "", clusterdir.Engine{Type: "custom\x1b[31m", Version: "2.0\nforged"})
+		plan := formatClusterPlan(clusterPlan{
+			Ref:    "prod",
+			Engine: clusterdir.Engine{Type: "custom\x1b[31m", Version: "2.0\nforged"},
+			AddCP: &plannedNodeAdd{
+				Node: clusterdir.Node{
+					Name:           "node1",
+					Target:         "root@h1",
+					ControlPlane:   true,
+					PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+					Architecture:   "amd64",
+					MemoryMiB:      2048,
+				},
+			},
+		})
 		if strings.Contains(plan, "\x1b") || strings.Contains(plan, "\nforged") {
 			t.Errorf("node-add plan did not sanitize engine ANSI/newline: %q", plan)
 		}

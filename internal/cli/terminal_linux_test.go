@@ -368,7 +368,13 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 					t.Error("the deploy didn't end")
 				}
 			})
-			if got := screenOf(written); got != c.want {
+			got := screenOf(written)
+			for _, h := range cluster.hosts {
+				if h.key != nil {
+					got = strings.ReplaceAll(got, ssh.FingerprintSHA256(h.key), "SHA256:<host>")
+				}
+			}
+			if got != c.want {
 				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
 			}
 			back := strings.LastIndex(written, shown)
@@ -485,7 +491,13 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 					t.Error("the removal didn't end")
 				}
 			})
-			if got := screenOf(written); got != c.want {
+			got := screenOf(written)
+			for _, h := range cluster.hosts {
+				if h.key != nil {
+					got = strings.ReplaceAll(got, ssh.FingerprintSHA256(h.key), "SHA256:<host>")
+				}
+			}
+			if got != c.want {
 				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
 			}
 			back := strings.LastIndex(written, shown)
@@ -627,7 +639,13 @@ func TestABuildOnATerminalLeavesAllOfItsOutputWhenItFailsAndNoneWhenItIsInterrup
 				env.Stderr = stderr
 				New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "-y"})
 			})
-			if got := screenOf(written); got != c.want {
+			got := screenOf(written)
+			for _, h := range cluster.hosts {
+				if h.key != nil {
+					got = strings.ReplaceAll(got, ssh.FingerprintSHA256(h.key), "SHA256:<host>")
+				}
+			}
+			if got != c.want {
 				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
 			}
 			if c.interrupt && !strings.Contains(written, "#7 a line of the build") {
@@ -1100,22 +1118,18 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 	const (
 		firstPlan = "✓ Connecting to root@h1 for prod\n" +
 			"Plan for cluster prod:\n" +
-			"  Action: add node\n" +
-			"  Node: node1 (control plane)\n" +
-			"  SSH target: root@h1\n" +
-			"  Host: amd64, 1974 MiB RAM\n" +
-			"  Private address: 10.0.0.2 (ens10)\n" +
-			"  Public address: 192.0.2.10\n" +
-			"  k3s: v1.37.2+k3s1 (install control plane)\n"
+			"  Nodes:\n" +
+			"    + node1 (control plane)  root@h1\n" +
+			"      Host: amd64, 1974 MiB RAM, 10.0.0.2 (ens10), public 192.0.2.10\n" +
+			"      Host key: SHA256:<host>\n" +
+			"      Engine: k3s v1.37.2+k3s1 (install control plane)\n"
 		secondPlan = "✓ Connecting to root@h2 for prod\n" +
 			"Plan for cluster prod:\n" +
-			"  Action: add node\n" +
-			"  Node: node2 (node)\n" +
-			"  SSH target: root@h2\n" +
-			"  Host: amd64, 1974 MiB RAM\n" +
-			"  Private address: 10.0.0.3 (ens10)\n" +
-			"  Public address: 192.0.2.10\n" +
-			"  k3s: v1.37.2+k3s1 (join node1)\n"
+			"  Nodes:\n" +
+			"    + node2 (node)  root@h2\n" +
+			"      Host: amd64, 1974 MiB RAM, 10.0.0.3 (ens10), public 192.0.2.10\n" +
+			"      Host key: SHA256:<host>\n" +
+			"      Engine: k3s v1.37.2+k3s1 (join node1)\n"
 		first   = firstPlan + "✓ Checking prod\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
 		second  = secondPlan + "✓ Checking prod\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
 		cluster = "✓ Downloading the console\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n"
@@ -1288,7 +1302,13 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 					t.Error("node-add didn't end")
 				}
 			})
-			if got := screenOf(written); got != c.want {
+			got := screenOf(written)
+			for _, h := range cluster.hosts {
+				if h.key != nil {
+					got = strings.ReplaceAll(got, ssh.FingerprintSHA256(h.key), "SHA256:<host>")
+				}
+			}
+			if got != c.want {
 				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
 			}
 			back := strings.LastIndex(written, shown)
@@ -1318,13 +1338,11 @@ func TestAddingANodeOnATerminalPrintsItsResultAndItsWarningOnceItsLastStepHasEnd
 	}
 	want := "✓ Connecting to root@h2 for prod\n" +
 		"Plan for cluster prod:\n" +
-		"  Action: add node\n" +
-		"  Node: node2 (node)\n" +
-		"  SSH target: root@h2\n" +
-		"  Host: arm64, 1974 MiB RAM\n" +
-		"  Private address: 10.0.0.3 (ens10)\n" +
-		"  Public address: 192.0.2.10\n" +
-		"  k3s: v1.37.2+k3s1 (join node1)\n" +
+		"  Nodes:\n" +
+		"    + node2 (node)  root@h2\n" +
+		"      Host: arm64, 1974 MiB RAM, 10.0.0.3 (ens10), public 192.0.2.10\n" +
+		"      Host key: " + ssh.FingerprintSHA256(cluster.hosts["root@h2"].key) + "\n" +
+		"      Engine: k3s v1.37.2+k3s1 (join node1)\n" +
 		"✓ Checking prod\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\n✓ Installing k3s\n✓ Waiting for node2 to be Ready\nAdded node2 to prod\n" +
 		"Warning: node2 is the cluster's first arm64 node; deploy its built apps again to\n run them there.\n"
 	if screenOf(written) != want {
@@ -1472,50 +1490,41 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 	const (
 		nodePlan = "Removing node2 from prod\n✓ Connecting to prod\n" +
 			"Plan for cluster prod:\n" +
-			"  Action: remove node\n" +
-			"  Node: node2 (node)\n" +
-			"  SSH target: root@h2\n" +
-			"  Consequences:\n" +
-			"    - drain node and uninstall k3s from root@h2\n" +
-			"    - remove node2 from cluster and cluster directory\n"
+			"  Nodes:\n" +
+			"    - node2 (node)  root@h2\n" +
+			"      drain node and uninstall k3s from root@h2\n" +
+			"      remove node2 from cluster and cluster directory\n"
 		node            = nodePlan + "✓ Checking prod\n"
 		nodeUnreachable = "Removing node2 from prod\n✓ Connecting to prod\n" +
 			"Plan for cluster prod:\n" +
-			"  Action: remove node\n" +
-			"  Node: node2 (node)\n" +
-			"  SSH target: root@h2\n" +
-			"  Consequences:\n" +
-			"    - root@h2 is unreachable; --unreachable leaves k3s on the host\n" +
-			"    - remove node2 from cluster and cluster directory\n" +
+			"  Nodes:\n" +
+			"    - node2 (node)  root@h2\n" +
+			"      root@h2 is unreachable; --unreachable leaves k3s on the host\n" +
+			"      remove node2 from cluster and cluster directory\n" +
 			"✓ Checking prod\n"
 		withoutCPReachable = "Removing node2 from prod\n✓ Connecting to prod\n" +
 			"Plan for cluster prod:\n" +
-			"  Action: remove node\n" +
-			"  Node: node2 (node)\n" +
-			"  SSH target: root@h2\n" +
-			"  Consequences:\n" +
-			"    - uninstall k3s from root@h2 (control plane unreachable)\n" +
-			"    - remove node2 from cluster directory\n" +
+			"  Nodes:\n" +
+			"    - node2 (node)  root@h2\n" +
+			"      uninstall k3s from root@h2 (control plane unreachable)\n" +
+			"      remove node2 from cluster directory\n" +
 			"✓ Checking prod\n"
 		withoutCPUnreachable = "Removing node2 from prod\n✓ Connecting to prod\n" +
 			"Plan for cluster prod:\n" +
-			"  Action: remove node\n" +
-			"  Node: node2 (node)\n" +
-			"  SSH target: root@h2\n" +
-			"  Consequences:\n" +
-			"    - root@h2 is unreachable; --unreachable leaves k3s on the host\n" +
-			"    - remove node2 from cluster directory\n" +
+			"  Nodes:\n" +
+			"    - node2 (node)  root@h2\n" +
+			"      root@h2 is unreachable; --unreachable leaves k3s on the host\n" +
+			"      remove node2 from cluster directory\n" +
 			"✓ Checking prod\n"
 		refused      = "Removing node2 from prod\n✗ Connecting to prod\n"
 		controlPlane = "Removing node1 from prod\n✓ Connecting to prod\n" +
 			"Plan for cluster prod:\n" +
-			"  Action: remove node\n" +
-			"  Node: node1 (control plane)\n" +
-			"  SSH target: root@h1\n" +
-			"  Consequences:\n" +
-			"    - uninstall k3s and registry from root@h1\n" +
-			"    - remove node1 from cluster directory\n" +
-			"  Warning: node1 is prod's last node; removing it deletes k3s and everything run\nning on the cluster.\n" +
+			"  Nodes:\n" +
+			"    - node1 (control plane)  root@h1\n" +
+			"      uninstall k3s and registry from root@h1\n" +
+			"      remove node1 from cluster directory\n" +
+			"  Warnings:\n" +
+			"    - node1 is prod's last node; removing it deletes k3s and everything running\non the cluster.\n" +
 			"✓ Checking prod\n"
 	)
 	for name, c := range map[string]struct {
@@ -1675,7 +1684,13 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 				env.Stderr = stderr
 				ends(t, ctx, env, append([]string{"-c", "prod", "cluster", "node-remove"}, c.args...)...)
 			})
-			if got := screenOf(written); got != c.want {
+			got := screenOf(written)
+			for _, h := range cluster.hosts {
+				if h.key != nil {
+					got = strings.ReplaceAll(got, ssh.FingerprintSHA256(h.key), "SHA256:<host>")
+				}
+			}
+			if got != c.want {
 				t.Errorf("the terminal shows:\n%s\nwant:\n%s", got, c.want)
 			}
 			cursorBack(t, written)
@@ -1699,12 +1714,10 @@ func TestRemovingANodeOnATerminalPrintsItsWarningAndItsResultOnceItsLastStepHasE
 	}
 	want := "Removing stray from prod\n✓ Connecting to prod\n" +
 		"Plan for cluster prod:\n" +
-		"  Action: remove node\n" +
-		"  Node: stray (node)\n" +
-		"  SSH target: unknown (not in cluster directory)\n" +
-		"  Consequences:\n" +
-		"    - drain node; host is not in cluster directory, k3s may remain on the host\n" +
-		"    - remove stray from cluster\n" +
+		"  Nodes:\n" +
+		"    - stray (node)  unknown (not in cluster directory)\n" +
+		"      drain node; host is not in cluster directory, k3s may remain on the host\n" +
+		"      remove stray from cluster\n" +
 		"✓ Checking prod\n✓ Draining stray\n✓ Removing stray from the cluster\n" +
 		"Warning: if k3s still runs on stray's host, it registers again: run k3s-agent-un\ninstall.sh there.\nRemoved stray from prod\n"
 	if screenOf(written) != want {
@@ -1757,12 +1770,10 @@ func TestASecondInterruptOfANodeRemovalGivesTheCursorBackBeforeMooctlExits(t *te
 	}
 	want := "Removing node2 from prod\n✓ Connecting to prod\n" +
 		"Plan for cluster prod:\n" +
-		"  Action: remove node\n" +
-		"  Node: node2 (node)\n" +
-		"  SSH target: root@h2\n" +
-		"  Consequences:\n" +
-		"    - drain node and uninstall k3s from root@h2\n" +
-		"    - remove node2 from cluster and cluster directory\n" +
+		"  Nodes:\n" +
+		"    - node2 (node)  root@h2\n" +
+		"      drain node and uninstall k3s from root@h2\n" +
+		"      remove node2 from cluster and cluster directory\n" +
 		"✓ Checking prod\n✗ Draining node2\n    - web-web  1 replica stopping\n"
 	if screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
@@ -2007,26 +2018,26 @@ func TestAClustersDomainOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayO
 		giving   = "Giving prod the domain c1.example.com\n"
 		givePlan = "Plan for cluster prod:\n" +
 			"  Domain: none -> c1.example.com\n" +
-			"  Console URL: https://console.c1.example.com\n" +
-			"  Resolved IP: 192.0.2.10\n" +
-			"  Default hosts: routes with default_host served under *.c1.example.com\n"
+			"    Console URL: https://console.c1.example.com\n" +
+			"    Resolved IP: 192.0.2.10\n" +
+			"    Default hosts: routes with default_host served under *.c1.example.com\n"
 		samePlan = "Plan for cluster prod:\n" +
 			"  Domain: c1.example.com (unchanged)\n" +
-			"  Console URL: https://console.c1.example.com\n" +
-			"  Default hosts: served under *.c1.example.com\n"
+			"    Console URL: https://console.c1.example.com\n" +
+			"    Default hosts: served under *.c1.example.com\n"
 		movePlan = "Plan for cluster prod:\n" +
 			"  Domain: c1.example.com -> c2.example.com\n" +
-			"  Console URL: https://console.c2.example.com\n" +
-			"  Resolved IP: 192.0.2.10\n" +
-			"  Default hosts: moved from *.c1.example.com to *.c2.example.com\n"
+			"    Console URL: https://console.c2.example.com\n" +
+			"    Resolved IP: 192.0.2.10\n" +
+			"    Default hosts: moved from *.c1.example.com to *.c2.example.com\n"
 		removePlan = "Plan for cluster prod:\n" +
 			"  Domain: c1.example.com -> none\n" +
-			"  Console URL: removed (was https://console.c1.example.com)\n" +
-			"  Default hosts: removed (was *.c1.example.com)\n"
+			"    Console URL: removed (was https://console.c1.example.com)\n" +
+			"    Default hosts: removed (was *.c1.example.com)\n"
 		removeEmptyPlan = "Plan for cluster prod:\n" +
 			"  Domain: none (unchanged)\n" +
-			"  Console URL: removed\n" +
-			"  Default hosts: removed\n"
+			"    Console URL: removed\n" +
+			"    Default hosts: removed\n"
 		lookedUp   = giving + "✓ Looking up console.c1.example.com\n" + givePlan
 		routed     = lookedUp + "✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n"
 		unanswered = routed + "✗ Waiting for https://console.c1.example.com/console/login to answer  it answe…\n"
@@ -2378,9 +2389,9 @@ func TestASecondInterruptWhileAClustersDomainIsMovedBackGivesTheCursorBackBefore
 	want := "Giving prod the domain c1.example.com\n✓ Looking up console.c1.example.com\n" +
 		"Plan for cluster prod:\n" +
 		"  Domain: none -> c1.example.com\n" +
-		"  Console URL: https://console.c1.example.com\n" +
-		"  Resolved IP: 192.0.2.10\n" +
-		"  Default hosts: routes with default_host served under *.c1.example.com\n" +
+		"    Console URL: https://console.c1.example.com\n" +
+		"    Resolved IP: 192.0.2.10\n" +
+		"    Default hosts: routes with default_host served under *.c1.example.com\n" +
 		"✓ Connecting to prod\n✓ Adding the console's route at console.c1.example.com\n" +
 		"✓ Waiting for https://console.c1.example.com/console/login to answer\n✗ Serving the default hosts under c1.example.com\n" +
 		"✓ Removing the console's route at console.c1.example.com\n✗ Removing the default hosts\n"
@@ -2422,9 +2433,9 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 			"Moving prod from the domain c1.example.com to c3.example.com\n✓ Looking up console.c3.example.com\n" +
 				"Plan for cluster prod:\n" +
 				"  Domain: c1.example.com -> c3.example.com\n" +
-				"  Console URL: https://console.c3.example.com\n" +
-				"  Resolved IP: 192.0.2.10\n" +
-				"  Default hosts: moved from *.c1.example.com to *.c3.example.com\n" +
+				"    Console URL: https://console.c3.example.com\n" +
+				"    Resolved IP: 192.0.2.10\n" +
+				"    Default hosts: moved from *.c1.example.com to *.c3.example.com\n" +
 				"✗ Connecting to prod\n",
 			"prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain c3.example.com again",
 		},
@@ -2433,8 +2444,8 @@ func TestADomainThatAnotherMachineChangedMeanwhileFailsTheStepThatConnectsOnATer
 			"Removing the domain c1.example.com from prod\n" +
 				"Plan for cluster prod:\n" +
 				"  Domain: c1.example.com -> none\n" +
-				"  Console URL: removed (was https://console.c1.example.com)\n" +
-				"  Default hosts: removed (was *.c1.example.com)\n" +
+				"    Console URL: removed (was https://console.c1.example.com)\n" +
+				"    Default hosts: removed (was *.c1.example.com)\n" +
 				"✗ Connecting to prod\n",
 			"prod's domain changed in the remote meanwhile; run mooctl -c prod cluster domain --remove again",
 		},
@@ -2724,4 +2735,57 @@ func (b *blockingTerminal) ReadPassword() ([]byte, error) { return nil, io.EOF }
 func (b *blockingTerminal) Close() error {
 	b.once.Do(func() { close(b.done) })
 	return nil
+}
+
+func TestClusterApplyOnATerminalEndsEveryStepAndGivesTheCursorBack(t *testing.T) {
+	t.Parallel()
+	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+	ver := defaultEngine().Version
+
+	for name, tc := range map[string]struct {
+		args       []string
+		failStage  string
+		wantSubstr []string
+	}{
+		"dry_run": {
+			args:       []string{"cluster", "apply", "--dry-run"},
+			wantSubstr: []string{"✓ Inspecting prod\nPlan for cluster prod:\n  Nodes:\n    + node1 (control plane)  root@h1\n", "Features:\n    + metrics_server: enabled\n"},
+		},
+		"apply_yes": {
+			args:       []string{"cluster", "apply", "-y"},
+			wantSubstr: []string{"✓ Inspecting prod\nPlan for cluster prod:\n", "✓ Checking prod\n", "✓ Applying cluster features\n"},
+		},
+		"apply_partial_failure": {
+			args:       []string{"cluster", "apply", "-y"},
+			failStage:  "ReconcileFeatures",
+			wantSubstr: []string{"✓ Inspecting prod\nPlan for cluster prod:\n", "✓ Checking prod\n", "✓ Waiting for the console to be ready\n"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, home := fakeProd(t)
+			writeClusterYAML(t, home, "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: "+ver+"\nfeatures:\n  metrics_server: true\nnodes:\n  node1:\n    target: root@h1\n    control_plane: true\n")
+			if tc.failStage != "" {
+				c.orch.Fail(tc.failStage, errors.New("feature failed"))
+			}
+			var out bytes.Buffer
+			env := fakeEnvFor(c, home, &out)
+			written := onTerminal(t, func(stderr *os.File, _ func() string) {
+				env.Stderr = stderr
+				New(env).Run(t.Context(), append([]string{"mooctl", "-c", "prod"}, tc.args...))
+			})
+			screen := screenOf(written)
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(screen, sub) {
+					t.Errorf("terminal screen missing %q:\n%s", sub, screen)
+				}
+			}
+			if strings.ContainsAny(screen, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏") {
+				t.Errorf("spinner left on terminal:\n%s", screen)
+			}
+			if strings.LastIndex(written, shown) < strings.LastIndex(written, hidden) {
+				t.Error("cursor left hidden on terminal")
+			}
+		})
+	}
 }

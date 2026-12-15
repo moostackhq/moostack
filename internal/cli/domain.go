@@ -2,9 +2,7 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -13,6 +11,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/dnslookup"
+	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/tui"
@@ -54,6 +53,21 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	if _, err := checkApplyGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
+		return err
+	}
+	if repo, rerr := gitrepo.Open(ctx, d.Path); rerr == nil {
+		if expectedRef := expectedClusterRef(ctx, env, d.Path, repo); expectedRef != "" && d.Cluster.Ref != expectedRef {
+			return fmt.Errorf("cluster.yaml ref %q cannot be changed away from the cluster directory's ref %q", d.Cluster.Ref, expectedRef)
+		}
+	}
+	state, hasState, err := d.State()
+	if err != nil {
+		return err
+	}
+	if err := checkClusterVsStateDrift(d, state, hasState); err != nil {
+		return err
+	}
 	was := d.Cluster.Domain
 	cp, ok, err := d.ControlPlane()
 	if err != nil {
@@ -62,15 +76,9 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if !ok {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
 	}
-	nodes, err := d.Nodes()
-	if err != nil {
-		return err
-	}
-	host := ""
-	if domain != "" {
-		host = clusterdir.ConsoleHost(domain)
-	}
+	nodes := state.Nodes
 	var resolved []netip.Addr
+	var warnings []string
 	switch {
 	case domain == "" && was == "":
 		r.Say("Removing the domain of %s", d.Cluster.Ref)
@@ -84,30 +92,29 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 		} else {
 			r.Say("Moving %s from the domain %s to %s", d.Cluster.Ref, was, domain)
 		}
-		looking := r.Step("Looking up " + host)
-		resolved, err = lookup(ctx, env, host, !hasPublicAddress(nodes))
-		var dns *net.DNSError
-		var disagree *dnslookup.DisagreementError
-		switch {
-		case ctx.Err() != nil:
-			err = context.Cause(ctx)
-		case errors.As(err, &disagree):
-			err = disagree
-		case errors.Is(err, dnslookup.ErrNotFound), errors.As(err, &dns) && dns.IsNotFound, err == nil && len(resolved) == 0:
-			err = recordToCreate(domain, nodes)
-		case errors.As(err, &dns):
-			err = fmt.Errorf("looking up %s: %s", host, dns.Err)
-		case err != nil:
-			err = fmt.Errorf("looking up %s: %w", host, err)
-		}
+		var warn string
+		resolved, warn, err = lookupDomainHost(ctx, env, r, domain, nodes)
 		if err != nil {
-			looking.Fail()
 			return err
 		}
-		looking.Done()
+		if warn != "" {
+			warnings = append(warnings, warn)
+		}
 	}
 
-	if err := confirmPlan(ctx, env, cmd, formatDomainPlan(d.Cluster.Ref, was, domain, resolved, nodes)); err != nil {
+	domainPlan := clusterPlan{
+		Ref:    d.Cluster.Ref,
+		Engine: d.Cluster.Engine,
+		Domain: &plannedDomainChange{
+			From:      was,
+			To:        domain,
+			Resolved:  resolved,
+			Nodes:     nodes,
+			Unchanged: domain == was,
+		},
+		Warnings: warnings,
+	}
+	if err := confirmPlan(ctx, env, cmd, formatClusterPlan(domainPlan)); err != nil {
 		return err
 	}
 
@@ -129,20 +136,39 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := sameControlPlane(d, cp); err != nil {
 		return err
 	}
+	stateNow, hasStateNow, err := d.State()
+	if err != nil {
+		return err
+	}
+	if err := checkClusterVsStateDrift(d, stateNow, hasStateNow); err != nil {
+		return err
+	}
+	if d.Cluster.Domain != domain && d.Cluster.Domain != was {
+		return fmt.Errorf("%s's domain changed in the remote meanwhile; run %s again", d.Cluster.Ref, again(d.Cluster.Ref, domain))
+	}
 	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
 	if err != nil {
 		return err
 	}
+	if liveState, err := orch.ClusterState(ctx); err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return fmt.Errorf("reading cluster state: %w", err)
+	} else if err := checkLiveNonDomainDrift(d, stateNow.Nodes, liveState); err != nil {
+		return err
+	}
 	if d.Cluster.Domain == domain {
 		connecting.Done()
-		if err := serveUnder(ctx, r, orch, domain, was); err != nil {
-			return fmt.Errorf("%w; run %s again", err, again(d.Cluster.Ref, domain))
+		dc := &plannedDomainChange{From: was, To: domain, Unchanged: true}
+		if err := reconcileDomainStage(ctx, r, orch, cpClient, d, dc, true); err != nil {
+			return err
 		}
 		message := "domain " + domain
 		if domain == "" {
 			message = "domain --remove"
 		}
-		if err := op.finish(ctx, message, remoteHost{cpClient}); err != nil {
+		if err := op.finishFiles(ctx, message, remoteHost{cpClient}, clusterCommitPaths...); err != nil {
 			return err
 		}
 		if domain == "" {
@@ -152,70 +178,29 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return nil
 	}
-	if d.Cluster.Domain != was {
-		return fmt.Errorf("%s's domain changed in the remote meanwhile; run %s again", d.Cluster.Ref, again(d.Cluster.Ref, domain))
-	}
 	connecting.Done()
 
+	dc := &plannedDomainChange{
+		From:     was,
+		To:       domain,
+		Resolved: resolved,
+		Nodes:    nodes,
+	}
+	if err := reconcileDomainStage(ctx, r, orch, cpClient, d, dc, true); err != nil {
+		return err
+	}
+	message := "domain " + domain
 	if domain == "" {
-		if err := serveUnder(ctx, r, orch, "", was); err != nil {
-			return fmt.Errorf("%w; run %s again", err, again(d.Cluster.Ref, domain))
-		}
-		if err := d.SetDomain(""); err != nil {
-			return fmt.Errorf("%w; run %s again", err, again(d.Cluster.Ref, domain))
-		}
-		if err := op.finish(ctx, "domain --remove", remoteHost{cpClient}); err != nil {
-			return err
-		}
+		message = "domain --remove"
+	}
+	if err := op.finishFiles(ctx, message, remoteHost{cpClient}, clusterCommitPaths...); err != nil {
+		return err
+	}
+	if domain == "" {
 		fmt.Fprintf(env.Stdout, "Removed the cluster domain %s\n", was)
-		return nil
+	} else {
+		fmt.Fprintf(env.Stdout, "Cluster domain: %s\n", domain)
 	}
-
-	moved := false
-	err = func() error {
-		if err := inStep(r, "adding the console's route at "+host, func() error { return orch.ServeConsoleAt(ctx, host) }); err != nil {
-			return err
-		}
-		url := consoleURLAt(host)
-		waiting := r.Step("Waiting for " + url + " to answer")
-		err := awaitLoginPage(ctx, ingressClient(cpClient, resolved, true), url, func(err error) { waiting.State("%s", err) })
-		if err != nil {
-			waiting.Fail()
-			return err
-		}
-		waiting.Done()
-		err = inStep(r, "serving the default hosts under "+domain, func() error {
-			moved = true
-			return orch.ServeDefaultHostsUnder(ctx, domain)
-		})
-		if err != nil {
-			return err
-		}
-		return d.SetDomain(domain)
-	}()
-	if err != nil {
-		undo, cancel := finishing(ctx)
-		defer cancel()
-		wasHost, rerun := "", again(d.Cluster.Ref, domain)
-		moveConsole, moveHosts := "removing the console's route at "+host, "removing the default hosts"
-		if was != "" {
-			wasHost, rerun = clusterdir.ConsoleHost(was), again(d.Cluster.Ref, was)
-			moveConsole, moveHosts = "moving the console's route back to "+wasHost, "moving the default hosts back under "+was
-		}
-		if uerr := inStep(r, moveConsole, func() error { return orch.ServeConsoleAt(undo, wasHost) }); uerr != nil {
-			err = errors.Join(err, fmt.Errorf("%w; run %s again", uerr, rerun))
-		}
-		if moved {
-			if uerr := inStep(r, moveHosts, func() error { return orch.ServeDefaultHostsUnder(undo, was) }); uerr != nil {
-				err = errors.Join(err, fmt.Errorf("%w; run %s again", uerr, rerun))
-			}
-		}
-		return err
-	}
-	if err := op.finish(ctx, "domain "+domain, remoteHost{cpClient}); err != nil {
-		return err
-	}
-	fmt.Fprintf(env.Stdout, "Cluster domain: %s\n", domain)
 	return nil
 }
 

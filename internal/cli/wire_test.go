@@ -304,7 +304,8 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 	if err == nil || err.Error() != "installing k3s: exit 1: no network" {
 		t.Fatalf("node-add through the k3s backend, of a host whose install fails: %v\n%s", err, out.String())
 	}
-	wantWire := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1966 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: none\n  k3s: " + k3s.DefaultVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1966 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading k3s " + k3s.DefaultVersion + "\nUninstalling...\n"
+	fp2 := ssh.FingerprintSHA256(c.hosts["root@h2"].key)
+	wantWire := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Nodes:\n    + node2 (node)  root@h2\n      Host: amd64, 1966 MiB RAM, 10.0.0.3 (ens10), public none\n      Host key: " + fp2 + "\n      Engine: k3s " + k3s.DefaultVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1966 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading k3s " + k3s.DefaultVersion + "\nUninstalling...\n"
 	if out.String() != wantWire {
 		t.Errorf("output:\n%s\nwant:\n%s", out.String(), wantWire)
 	}
@@ -379,15 +380,21 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 		if want := "Cluster prod  custom 2.3.4  1 node\n"; buf.String() != want {
 			t.Errorf("status header = %q, want %q", buf.String(), want)
 		}
-		plan := formatNodeAddPlan("prod", clusterdir.Node{
-			Name:           "node1",
-			Target:         "root@h1",
-			ControlPlane:   true,
-			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
-			Architecture:   "amd64",
-			MemoryMiB:      2048,
-		}, "", eng)
-		if !strings.Contains(plan, "  custom: 2.3.4 (install control plane)\n") {
+		plan := formatClusterPlan(clusterPlan{
+			Ref:    "prod",
+			Engine: eng,
+			AddCP: &plannedNodeAdd{
+				Node: clusterdir.Node{
+					Name:           "node1",
+					Target:         "root@h1",
+					ControlPlane:   true,
+					PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+					Architecture:   "amd64",
+					MemoryMiB:      2048,
+				},
+			},
+		})
+		if !strings.Contains(plan, "      Engine: custom 2.3.4 (install control plane)\n") {
 			t.Errorf("node-add plan did not render engine dynamically:\n%s", plan)
 		}
 		if strings.Contains(plan, "k3s") {

@@ -143,15 +143,29 @@ func finishing(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 func (o *operation) finish(ctx context.Context, message string, recordOn lockHost) error {
+	return o.finishWith(ctx, func(ctx context.Context) (string, error) {
+		return o.repo.Commit(ctx, message)
+	}, recordOn)
+}
+
+func (o *operation) finishFiles(ctx context.Context, message string, recordOn lockHost, paths ...string) error {
+	return o.finishWith(ctx, func(ctx context.Context) (string, error) {
+		return o.repo.CommitFiles(ctx, message, paths...)
+	}, recordOn)
+}
+
+func (o *operation) finishWith(ctx context.Context, commitFn func(context.Context) (string, error), recordOn lockHost) error {
 	ctx, cancel := finishing(ctx)
 	defer cancel()
-	commit, err := o.repo.Commit(ctx, message)
+	commit, err := commitFn(ctx)
 	if err != nil {
 		return fmt.Errorf("the cluster changed, but committing it failed: %w; commit %s yourself", err, o.repo.Dir)
 	}
 	var recordErr error
 	if recordOn != nil {
-		if err := recordOn.recordCommit(ctx, commit); err != nil {
+		if !commitID.MatchString(commit) {
+			recordErr = fmt.Errorf("the cluster changed, but committing it produced no valid commit ID (%q)", commit)
+		} else if err := recordOn.recordCommit(ctx, commit); err != nil {
 			recordErr = fmt.Errorf("the cluster changed, but recording commit %.12s on the control plane failed: %w", commit, err)
 		}
 	}

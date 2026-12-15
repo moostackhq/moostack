@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -247,7 +249,8 @@ func TestAFailedJoinIsUndone(t *testing.T) {
 	if err == nil || err.Error() != "installing k3s: exit 1: install failed" {
 		t.Fatalf("a failed install: %v\n%s", err, out)
 	}
-	want := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"
+	fp2 := ssh.FingerprintSHA256(c.hosts["root@h2"].key)
+	want := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Nodes:\n    + node2 (node)  root@h2\n      Host: amd64, 1974 MiB RAM, 10.0.0.3 (ens10), public 192.0.2.10\n      Host key: " + fp2 + "\n      Engine: k3s " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"
 	if out != want {
 		t.Errorf("the output of a failed install:\n%s\nwant:\n%s", out, want)
 	}
@@ -290,7 +293,7 @@ func TestNodeRemove(t *testing.T) {
 		t.Errorf("the control plane went before the agents:\n%s", out)
 	}
 	out := mustRun(t, c, home, "cluster", "node-remove", "node2")
-	wantRemove2 := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - drain node and uninstall k3s from root@h2\n    - remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\nUninstalling...\nRemoving node2 from the cluster...\nRemoved node2 from prod\n"
+	wantRemove2 := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node2 (node)  root@h2\n      drain node and uninstall k3s from root@h2\n      remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\nUninstalling...\nRemoving node2 from the cluster...\nRemoved node2 from prod\n"
 	if out != wantRemove2 || c.hosts["root@h2"].k3s {
 		t.Errorf("output:\n%s\nwant:\n%s\nk3s on h2: %t", out, wantRemove2, c.hosts["root@h2"].k3s)
 	}
@@ -309,7 +312,7 @@ func TestNodeRemove(t *testing.T) {
 	if _, found := c.nodes["node3"]; found {
 		t.Error("the cluster still has node3")
 	}
-	wantRemove3 := "Removing node3 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node3 (node)\n  SSH target: root@h3\n  Consequences:\n    - root@h3 is unreachable; --unreachable leaves k3s on the host\n    - remove node3 from cluster and cluster directory\nChecking prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\nRemoved node3 from prod\n"
+	wantRemove3 := "Removing node3 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node3 (node)  root@h3\n      root@h3 is unreachable; --unreachable leaves k3s on the host\n      remove node3 from cluster and cluster directory\nChecking prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\nRemoved node3 from prod\n"
 	if out != wantRemove3 || !c.orch.removals["node3"].Unreachable {
 		t.Errorf("output:\n%s\nwant:\n%s\nremoved with %+v", out, wantRemove3, c.orch.removals["node3"])
 	}
@@ -425,7 +428,7 @@ func TestNodeRemoveFinishesAPartialRemoval(t *testing.T) {
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	delete(c.nodes, "node2")
 	out := mustRun(t, c, home, "cluster", "node-remove", "node2")
-	wantPartial := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - uninstall k3s from root@h2\n    - remove node2 from cluster directory\nChecking prod...\nUninstalling...\nRemoved node2 from prod\n"
+	wantPartial := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node2 (node)  root@h2\n      uninstall k3s from root@h2\n      remove node2 from cluster directory\nChecking prod...\nUninstalling...\nRemoved node2 from prod\n"
 	if out != wantPartial {
 		t.Errorf("output:\n%s\nwant:\n%s", out, wantPartial)
 	}
@@ -588,7 +591,6 @@ type roundTrip func(*http.Request) (*http.Response, error)
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing.T) {
-	t.Parallel()
 	const github = "https://github.com/moostackhq/moostack/releases/download/"
 	const built = "861df463416c35c9042a9df97e5ba73b942469bb"
 	files := func(release string) []string {
@@ -821,7 +823,8 @@ func TestAJoinThatFailsBeforeItChangesTheHostSaysNothingOfAnUninstall(t *testing
 	if err == nil || err.Error() != "reading the join token on the control plane: exit 1" {
 		t.Fatalf("node-add: %v\n%s", err, out)
 	}
-	wantJoinFail := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
+	fp2 := ssh.FingerprintSHA256(c.hosts["root@h2"].key)
+	wantJoinFail := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Nodes:\n    + node2 (node)  root@h2\n      Host: amd64, 1974 MiB RAM, 10.0.0.3 (ens10), public 192.0.2.10\n      Host key: " + fp2 + "\n      Engine: k3s " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
 	if out != wantJoinFail {
 		t.Errorf("output:\n%s\nwant:\n%s", out, wantJoinFail)
 	}
@@ -853,17 +856,20 @@ func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardErro
 	t.Parallel()
 	c, home := fakeProd(t)
 	c.hosts["root@h2"].arch = "aarch64"
+	fp1 := ssh.FingerprintSHA256(c.hosts["root@h1"].key)
+	fp2 := ssh.FingerprintSHA256(c.hosts["root@h2"].key)
+	fp3 := ssh.FingerprintSHA256(c.hosts["root@h3"].key)
 	for _, tc := range []struct {
 		args           []string
 		stdout, stderr string
 	}{
-		{[]string{"cluster", "node-add", "-y", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node1 (control plane)\n  SSH target: root@h1\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.2 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (install control plane)\nChecking prod...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1 for prod...\nPlan for cluster prod:\n  Nodes:\n    + node1 (control plane)  root@h1\n      Host: amd64, 1974 MiB RAM, 10.0.0.2 (ens10), public 192.0.2.10\n      Host key: " + fp1 + "\n      Engine: k3s " + defaultEngine().Version + " (install control plane)\nChecking prod...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
 		{[]string{"deploy", "--remove", "none"}, "", ""},
-		{[]string{"cluster", "node-add", "-y", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: arm64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
-		{[]string{"cluster", "node-add", "-y", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node3 (node)\n  SSH target: root@h3\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.4 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
-		{[]string{"cluster", "node-remove", "-y", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - drain node and uninstall k3s from root@h2\n    - remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\n  web-web: 1 replica stopping\n  web-web: moved\nUninstalling...\nRemoving node2 from the cluster...\n"},
-		{[]string{"cluster", "node-remove", "-y", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node3 (node)\n  SSH target: root@h3\n  Consequences:\n    - root@h3 is unreachable; --unreachable leaves k3s on the host\n    - remove node3 from cluster and cluster directory\nChecking prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
-		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node1 (control plane)\n  SSH target: root@h1\n  Consequences:\n    - uninstall k3s and registry from root@h1\n    - remove node1 from cluster directory\n  Warning: node1 is prod's last node; removing it deletes k3s and everything running on the cluster.\nChecking prod...\nUninstalling...\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Nodes:\n    + node2 (node)  root@h2\n      Host: arm64, 1974 MiB RAM, 10.0.0.3 (ens10), public 192.0.2.10\n      Host key: " + fp2 + "\n      Engine: k3s " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3 for prod...\nPlan for cluster prod:\n  Nodes:\n    + node3 (node)  root@h3\n      Host: amd64, 1974 MiB RAM, 10.0.0.4 (ens10), public 192.0.2.10\n      Host key: " + fp3 + "\n      Engine: k3s " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
+		{[]string{"cluster", "node-remove", "-y", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node2 (node)  root@h2\n      drain node and uninstall k3s from root@h2\n      remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\n  web-web: 1 replica stopping\n  web-web: moved\nUninstalling...\nRemoving node2 from the cluster...\n"},
+		{[]string{"cluster", "node-remove", "-y", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node3 (node)  root@h3\n      root@h3 is unreachable; --unreachable leaves k3s on the host\n      remove node3 from cluster and cluster directory\nChecking prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
+		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node1 (control plane)  root@h1\n      uninstall k3s and registry from root@h1\n      remove node1 from cluster directory\n  Warnings:\n    - node1 is prod's last node; removing it deletes k3s and everything running on the cluster.\nChecking prod...\nUninstalling...\n"},
 	} {
 		switch tc.args[len(tc.args)-1] {
 		case "none":
@@ -914,17 +920,20 @@ func TestACommandThatActsOnNodesReachesTheClusterThroughItsControlPlane(t *testi
 	if c.orch.hosts != 0 {
 		t.Errorf("adding the first node built %d orchestrators through a control plane, of a cluster without one", c.orch.hosts)
 	}
-	for _, args := range [][]string{
-		{"cluster", "node-add", "root@h2"},
-		{"cluster", "node-remove", "node2"},
-		{"console"},
-		{"cluster", "domain", "c1.example.com"},
-		{"cluster", "domain", "c1.example.com"},
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"cluster", "node-add", "root@h2"}, 2},
+		{[]string{"cluster", "node-remove", "node2"}, 2},
+		{[]string{"console"}, 1},
+		{[]string{"cluster", "domain", "c1.example.com"}, 1},
+		{[]string{"cluster", "domain", "c1.example.com"}, 1},
 	} {
 		before := c.orch.hosts
-		mustRun(t, c, home, args...)
-		if got := c.orch.hosts - before; got != 1 {
-			t.Errorf("mooctl %s built %d orchestrators through the control plane, want 1", strings.Join(args, " "), got)
+		mustRun(t, c, home, tc.args...)
+		if got := c.orch.hosts - before; got != tc.want {
+			t.Errorf("mooctl %s built %d orchestrators through the control plane, want %d", strings.Join(tc.args, " "), got, tc.want)
 		}
 	}
 }
@@ -963,7 +972,15 @@ func transcript(t *testing.T, c *fakeCluster, home string, commands ...string) s
 			b.WriteString("error: " + err.Error() + "\n")
 		}
 	}
-	return strings.ReplaceAll(b.String(), home, "<home>")
+	s := strings.ReplaceAll(b.String(), home, "<home>")
+	c.mu.Lock()
+	for target, h := range c.hosts {
+		if h.key != nil {
+			s = strings.ReplaceAll(s, ssh.FingerprintSHA256(h.key), "SHA256:<"+target+">")
+		}
+	}
+	c.mu.Unlock()
+	return s
 }
 
 func TestTheNodeCommandsPrintWhatTheyPrinted(t *testing.T) {

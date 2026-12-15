@@ -11,9 +11,9 @@ Giving prod the domain c1.example.com
 Looking up console.c1.example.com...
 Plan for cluster prod:
   Domain: none -> c1.example.com
-  Console URL: https://console.c1.example.com
-  Resolved IP: 192.0.2.10
-  Default hosts: routes with default_host served under *.c1.example.com
+    Console URL: https://console.c1.example.com
+    Resolved IP: 192.0.2.10
+    Default hosts: routes with default_host served under *.c1.example.com
 Connecting to prod...
 Adding the console's route at console.c1.example.com...
 Waiting for https://console.c1.example.com/console/login to answer...
@@ -25,8 +25,8 @@ $ mooctl cluster domain c1.example.com -y
 Giving prod the domain c1.example.com
 Plan for cluster prod:
   Domain: c1.example.com (unchanged)
-  Console URL: https://console.c1.example.com
-  Default hosts: served under *.c1.example.com
+    Console URL: https://console.c1.example.com
+    Default hosts: served under *.c1.example.com
 Connecting to prod...
 Adding the console's route at console.c1.example.com...
 Serving the default hosts under c1.example.com...
@@ -36,18 +36,18 @@ Moving prod from the domain c1.example.com to c2.example.com
 Looking up console.c2.example.com...
 Plan for cluster prod:
   Domain: c1.example.com -> c2.example.com
-  Console URL: https://console.c2.example.com
-  Resolved IP: 192.0.2.10
-  Default hosts: moved from *.c1.example.com to *.c2.example.com
+    Console URL: https://console.c2.example.com
+    Resolved IP: 192.0.2.10
+    Default hosts: moved from *.c1.example.com to *.c2.example.com
 Error: mooctl cluster domain asks for confirmation on a terminal, and there is none; pass -y or --yes to apply without asking
 $ mooctl cluster domain c2.example.com --yes
 Moving prod from the domain c1.example.com to c2.example.com
 Looking up console.c2.example.com...
 Plan for cluster prod:
   Domain: c1.example.com -> c2.example.com
-  Console URL: https://console.c2.example.com
-  Resolved IP: 192.0.2.10
-  Default hosts: moved from *.c1.example.com to *.c2.example.com
+    Console URL: https://console.c2.example.com
+    Resolved IP: 192.0.2.10
+    Default hosts: moved from *.c1.example.com to *.c2.example.com
 Connecting to prod...
 Adding the console's route at console.c2.example.com...
 Waiting for https://console.c2.example.com/console/login to answer...
@@ -57,15 +57,15 @@ $ mooctl cluster domain --remove
 Removing the domain c2.example.com from prod
 Plan for cluster prod:
   Domain: c2.example.com -> none
-  Console URL: removed (was https://console.c2.example.com)
-  Default hosts: removed (was *.c2.example.com)
+    Console URL: removed (was https://console.c2.example.com)
+    Default hosts: removed (was *.c2.example.com)
 Error: mooctl cluster domain asks for confirmation on a terminal, and there is none; pass -y or --yes to apply without asking
 $ mooctl cluster domain --remove --yes
 Removing the domain c2.example.com from prod
 Plan for cluster prod:
   Domain: c2.example.com -> none
-  Console URL: removed (was https://console.c2.example.com)
-  Default hosts: removed (was *.c2.example.com)
+    Console URL: removed (was https://console.c2.example.com)
+    Default hosts: removed (was *.c2.example.com)
 Connecting to prod...
 Removing the console's route at console.c2.example.com...
 Removing the default hosts...
@@ -76,8 +76,8 @@ $ mooctl cluster domain --remove --yes
 Removing the domain of prod
 Plan for cluster prod:
   Domain: none (unchanged)
-  Console URL: removed
-  Default hosts: removed
+    Console URL: removed
+    Default hosts: removed
 Connecting to prod...
 Removing the console's route at any name...
 Removing the default hosts...

@@ -391,3 +391,39 @@ func TestTheLockAndTheAppliedCommitAreWhereEveryMooctlLooks(t *testing.T) {
 		t.Errorf("the lock isn't on /run/moostack/operation.lock:\n%s", LockScript)
 	}
 }
+
+func TestFinishFilesSelectiveCommitAndEmptyCommitGuard(t *testing.T) {
+	t.Parallel()
+	dir, other, _ := clusterRepos(t)
+	env, _ := testEnv()
+	host := &fakeHost{}
+	op, opCtx, err := begin(t.Context(), env, dir, host, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer op.release()
+
+	os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte("ref: prod\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "unrelated.txt"), []byte("keep-dirty\n"), 0o644)
+	if err := op.finishFiles(opCtx, "cluster apply", host, "cluster.yaml", "cluster.state.yaml"); err != nil {
+		t.Fatalf("finishFiles: %v", err)
+	}
+	head := git(t, dir, "rev-parse", "HEAD")
+	if len(host.recorded) != 1 || host.recorded[0] != head {
+		t.Errorf("recorded = %v, want [%s]", host.recorded, head)
+	}
+	git(t, other, "fetch", "--quiet")
+	if git(t, other, "rev-parse", "origin/main") != head {
+		t.Error("finishFiles did not push to remote")
+	}
+	if status := git(t, dir, "status", "--porcelain"); !strings.Contains(status, "unrelated.txt") {
+		t.Errorf("finishFiles committed unrelated.txt: %q", status)
+	}
+
+	if err := op.finishWith(opCtx, func(context.Context) (string, error) { return "", nil }, host); err == nil || !strings.Contains(err.Error(), "no valid commit ID") {
+		t.Fatalf("finishWith empty commit = %v, want refusal", err)
+	}
+	if len(host.recorded) != 1 {
+		t.Errorf("empty commit was written to host: %v", host.recorded)
+	}
+}

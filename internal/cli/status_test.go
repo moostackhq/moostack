@@ -239,13 +239,13 @@ func TestStatusReadsTheClusterThroughTheControlPlaneAlone(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	before, hosts := len(c.runs), c.orch.hosts
+	before, hosts, stateCalls := len(c.runs), c.orch.hosts, len(c.orch.made("ClusterState"))
 	mustRun(t, c, home, "cluster", "status")
 	if got := c.runs[before:]; len(got) != 1 || got[0] != "root@h1: "+AppliedCommitScript {
 		t.Errorf("status ran on the hosts:\n%s\nwant the read of the applied commit on root@h1 alone", strings.Join(got, "\n"))
 	}
-	if c.orch.hosts != hosts+1 || len(c.orch.made("Nodes")) == 0 || len(c.orch.made("Environments")) != 1 || len(c.orch.made("Apps")) != 1 {
-		t.Errorf("status built %d orchestrators and called %q, want one, asked for the nodes, environments and apps", c.orch.hosts-hosts, c.orch.calls)
+	if c.orch.hosts != hosts+1 || len(c.orch.made("Nodes")) == 0 || len(c.orch.made("ClusterState")) != stateCalls+1 || len(c.orch.made("Environments")) != 1 || len(c.orch.made("Apps")) != 1 {
+		t.Errorf("status built %d orchestrators and called %q, want one, asked for the nodes, cluster state, environments and apps", c.orch.hosts-hosts, c.orch.calls)
 	}
 }
 
@@ -483,6 +483,109 @@ func TestStatusDisplaysCronOnlyAndMixedApps(t *testing.T) {
 		t.Fatal(err)
 	}
 	golden(t, "status-cron.golden", out)
+}
+
+func TestStatusShowsEnabledFeaturesStorageBackendsAndDesiredDrift(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	ver := defaultEngine().Version
+
+	writeClusterYAML(t, home, `version: "1.0"
+ref: prod
+engine:
+  type: k3s
+  version: `+ver+`
+features:
+  metrics_server: true
+nodes:
+  node1:
+    target: root@h1
+    control_plane: true
+`)
+	out, err := status(t, c, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Features: metrics_server  Storage: local (default)\n",
+		"\nNo nodes.\n",
+		"Drift:\n- cluster.yaml declares 1 node not yet provisioned; run mooctl -c prod cluster apply\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("unprovisioned status missing %q:\n%s", want, out)
+		}
+	}
+
+	writeClusterYAML(t, home, `version: "1.0"
+ref: prod
+engine:
+  type: k3s
+  version: `+ver+`
+features:
+  metrics_server: true
+nodes:
+  node1:
+    target: root@h1
+    control_plane: true
+  node2:
+    target: root@h2
+`)
+	if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y"); err != nil {
+		t.Fatalf("apply: %v\n%s", err, stderr)
+	}
+	out, err = status(t, c, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Features: metrics_server  Storage: local (default)\n") {
+		t.Errorf("provisioned status missing enabled feature summary:\n%s", out)
+	}
+	if strings.Contains(out, "Drift:") {
+		t.Errorf("converged cluster reported drift:\n%s", out)
+	}
+
+	writeClusterYAML(t, home, `version: "1.0"
+ref: prod
+engine:
+  type: k3s
+  version: `+ver+`
+domain: c1.example.com
+acme:
+  email: ops@example.com
+features:
+  metrics_server: false
+nodes:
+  node1:
+    target: ops@h1-alt
+    control_plane: true
+  node3:
+    target: root@h3
+`)
+	out, err = status(t, c, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"- node1 target changed in cluster.yaml (root@h1 -> ops@h1-alt); run mooctl -c prod cluster apply",
+		"- node3 is declared in cluster.yaml but not provisioned; run mooctl -c prod cluster apply",
+		"- node2 is provisioned but removed from cluster.yaml; run mooctl -c prod cluster apply",
+		"- feature metrics_server is active on prod but disabled in cluster.yaml; run mooctl -c prod cluster apply",
+		"- domain c1.example.com is declared in cluster.yaml but not active on prod; run mooctl -c prod cluster apply",
+		"- ACME configuration on prod differs from cluster.yaml; run mooctl -c prod cluster apply",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("drifted status missing %q:\n%s", want, out)
+		}
+	}
+
+	c.orch.Fail("ClusterState", errors.New("reading cluster state: API down"))
+	out, err = status(t, c, home)
+	if err == nil || err.Error() != "reading cluster state: API down" {
+		t.Errorf("ClusterState failure err = %v", err)
+	}
+	if want := "Cluster prod  k3s " + ver + "\n"; out != want {
+		t.Errorf("ClusterState failure stdout = %q, want %q", out, want)
+	}
 }
 
 func BenchmarkStatus(b *testing.B) {

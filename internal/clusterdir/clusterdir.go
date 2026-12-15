@@ -4,6 +4,7 @@ package clusterdir
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/hex"
@@ -631,6 +632,11 @@ type clusterFile struct {
 	Storage  *storageFile                 `yaml:"storage"`
 }
 
+// ParseCluster decodes and validates a cluster file.
+func ParseCluster(data []byte) (Cluster, error) {
+	return parseCluster(data)
+}
+
 func parseCluster(data []byte) (Cluster, error) {
 	if err := checkFileVersion(data); err != nil {
 		return Cluster{}, err
@@ -791,7 +797,7 @@ func marshalCluster(c Cluster) ([]byte, error) {
 				}
 				return 1
 			}
-			return compareNames(a, b)
+			return CompareNames(a, b)
 		})
 		nm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 		for _, name := range names {
@@ -901,14 +907,44 @@ func readFileNoSymlink(root *os.Root, displayDir, rel string) ([]byte, error) {
 	return nil, fmt.Errorf("%s changed while reading", full)
 }
 
-// compareNames orders node2 before node10.
-func compareNames(a, b string) int {
-	an, aErr := strconv.Atoi(strings.TrimPrefix(a, "node"))
-	bn, bErr := strconv.Atoi(strings.TrimPrefix(b, "node"))
-	if aErr == nil && bErr == nil && strings.HasPrefix(a, "node") && strings.HasPrefix(b, "node") {
-		return an - bn
+func nodeDigits(s string) (string, bool) {
+	rest, ok := strings.CutPrefix(s, "node")
+	if !ok || len(rest) == 0 {
+		return "", false
 	}
-	return strings.Compare(a, b)
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return "", false
+		}
+	}
+	trimmed := strings.TrimLeft(rest, "0")
+	if trimmed == "" {
+		trimmed = "0"
+	}
+	return trimmed, true
+}
+
+// CompareNames orders numbered node names numerically before other names
+// ordered lexically.
+func CompareNames(a, b string) int {
+	ad, aOK := nodeDigits(a)
+	bd, bOK := nodeDigits(b)
+	switch {
+	case aOK && bOK:
+		if len(ad) != len(bd) {
+			return cmp.Compare(len(ad), len(bd))
+		}
+		if c := strings.Compare(ad, bd); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	case aOK:
+		return -1
+	case bOK:
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
 }
 
 func writeFileInRoot(root *os.Root, name string, data []byte) error {

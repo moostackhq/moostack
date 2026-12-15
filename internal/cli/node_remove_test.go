@@ -67,7 +67,7 @@ func TestTheLastNodeNeedsYesAfterTheDirectoryIsBroughtUpToItsRemote(t *testing.T
 	_ = dir
 
 	out, err := onFake(t, c, home, "cluster", "node-remove", "node1")
-	if err == nil || !strings.Contains(err.Error(), "pass -y or --yes to apply without asking") || !strings.Contains(out, "Warning: node1 is prod's last node") || !c.hosts["root@h1"].k3s {
+	if err == nil || !strings.Contains(err.Error(), "pass -y or --yes to apply without asking") || !strings.Contains(out, "node1 is prod's last node") || !c.hosts["root@h1"].k3s {
 		t.Errorf("node-remove node1 without --yes = %v, k3s on h1 %v:\n%s", err, c.hosts["root@h1"].k3s, out)
 	}
 	if out, err := onFake(t, c, home, "cluster", "node-remove", "--yes", "node1"); err != nil || c.hosts["root@h1"].k3s {
@@ -243,7 +243,7 @@ func TestAFailedUninstallKeepsTheNodeAndTheRemovalFinishesWhenRunAgain(t *testin
 	if err == nil || err.Error() != "uninstalling from node2: connection reset; run mooctl -c prod cluster node-remove node2 again" {
 		t.Errorf("node-remove with an uninstall that fails: %v\n%s", err, out)
 	}
-	wantFail := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - drain node and uninstall k3s from root@h2\n    - remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\nUninstalling...\n"
+	wantFail := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node2 (node)  root@h2\n      drain node and uninstall k3s from root@h2\n      remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\nUninstalling...\n"
 	if out != wantFail {
 		t.Errorf("output:\n%s\nwant:\n%s", out, wantFail)
 	}
@@ -286,7 +286,7 @@ func TestANodeThatHoldsVolumesIsRemovedOnlyWithLoseVolumes(t *testing.T) {
 	if err == nil || err.Error() != "node2 holds the volumes pvc-1, pvc-2, which go with it; pass --lose-volumes to remove it anyway" {
 		t.Errorf("node-remove of a node that holds volumes: %v", err)
 	}
-	wantVol := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - drain node and uninstall k3s from root@h2\n    - remove node2 from cluster and cluster directory\nChecking prod...\n"
+	wantVol := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node2 (node)  root@h2\n      drain node and uninstall k3s from root@h2\n      remove node2 from cluster and cluster directory\nChecking prod...\n"
 	if out != wantVol || !c.hosts["root@h2"].k3s || len(nodeNames(t, home)) != 2 {
 		t.Errorf("the refusal printed\n%s\nk3s is on h2: %t, the cluster directory has %v", out, c.hosts["root@h2"].k3s, nodeNames(t, home))
 	}
@@ -481,7 +481,7 @@ func TestARemovalInterruptedWhileTheContainersMoveSaysThroughAPipeWhatStillStopp
 	if err == nil || err.Error() != "interrupted" || stdout != "" {
 		t.Errorf("node-remove: %v, printed %q, want the interrupt and no result", err, stdout)
 	}
-	if want := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - drain node and uninstall k3s from root@h2\n    - remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\n  web-web: 1 replica stopping\n"; stderr != want {
+	if want := "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Nodes:\n    - node2 (node)  root@h2\n      drain node and uninstall k3s from root@h2\n      remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\n  web-web: 1 replica stopping\n"; stderr != want {
 		t.Errorf("the interrupted removal said\n%s\nwant\n%s", stderr, want)
 	}
 	if !slices.Contains(nodeNames(t, home), "node2") || !c.hosts["root@h2"].k3s || c.locked {

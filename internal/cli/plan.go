@@ -122,39 +122,286 @@ func matchesAnyNode(resolved []netip.Addr, nodes []clusterdir.Node) bool {
 	return false
 }
 
-func formatDomainPlan(ref, was, domain string, resolved []netip.Addr, nodes []clusterdir.Node) string {
+type plannedNodeAdd struct {
+	Node        clusterdir.Node
+	Declared    clusterdir.DeclaredNode
+	Preflight   model.Node
+	Fingerprint string
+}
+
+type plannedTargetUpdate struct {
+	Name         string
+	ControlPlane bool
+	OldTarget    string
+	NewTarget    string
+	HostKey      ssh.PublicKey
+}
+
+type plannedNodeRemove struct {
+	Name          string
+	ControlPlane  bool
+	Node          clusterdir.Node
+	InDir         bool
+	OnCluster     bool
+	LastNode      bool
+	WithoutCP     bool
+	HostReachable bool
+	LoseVolumes   bool
+}
+
+type plannedACMEChange struct {
+	From        model.ACMEConfig
+	To          model.ACMEConfig
+	PrivateOnly bool
+}
+
+type plannedStorageChange struct {
+	Lines []string
+}
+
+type plannedFeaturesChange struct {
+	From model.ClusterFeatures
+	To   model.ClusterFeatures
+}
+
+type plannedDomainChange struct {
+	From      string
+	To        string
+	Resolved  []netip.Addr
+	Nodes     []clusterdir.Node
+	Unchanged bool
+}
+
+type clusterPlan struct {
+	Ref           string
+	Engine        clusterdir.Engine
+	CPName        string
+	AddCP         *plannedNodeAdd
+	AddWorkers    []plannedNodeAdd
+	TargetUpdates []plannedTargetUpdate
+	RemoveWorkers []plannedNodeRemove
+	RemoveCP      *plannedNodeRemove
+	ACME          *plannedACMEChange
+	Storage       *plannedStorageChange
+	Features      *plannedFeaturesChange
+	Domain        *plannedDomainChange
+	Warnings      []string
+	StateDirty    bool
+}
+
+func (p clusterPlan) hasNodeChanges() bool {
+	return p.AddCP != nil || len(p.AddWorkers) > 0 || len(p.TargetUpdates) > 0 || len(p.RemoveWorkers) > 0 || p.RemoveCP != nil
+}
+
+func (p clusterPlan) isEmpty() bool {
+	return !p.hasNodeChanges() && p.ACME == nil && p.Storage == nil && p.Features == nil && p.Domain == nil
+}
+
+func formatClusterPlan(p clusterPlan) string {
 	var b strings.Builder
-	ref, was, domain = tui.Clean(ref), tui.Clean(was), tui.Clean(domain)
+	ref := tui.Clean(p.Ref)
+	engineType := tui.Clean(p.Engine.Type)
+	engineVersion := tui.Clean(p.Engine.Version)
 	fmt.Fprintf(&b, "Plan for cluster %s:\n", ref)
-	switch {
-	case domain == "" && was == "":
-		b.WriteString("  Domain: none (unchanged)\n")
-		b.WriteString("  Console URL: removed\n")
-		b.WriteString("  Default hosts: removed\n")
-	case domain == "":
-		fmt.Fprintf(&b, "  Domain: %s -> none\n", was)
-		fmt.Fprintf(&b, "  Console URL: removed (was https://%s)\n", tui.Clean(clusterdir.ConsoleHost(was)))
-		fmt.Fprintf(&b, "  Default hosts: removed (was *.%s)\n", was)
-	case was == "":
-		fmt.Fprintf(&b, "  Domain: none -> %s\n", domain)
-		fmt.Fprintf(&b, "  Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
-		writeResolvedIPs(&b, resolved, nodes)
-		fmt.Fprintf(&b, "  Default hosts: routes with default_host served under *.%s\n", domain)
-	case domain == was:
-		fmt.Fprintf(&b, "  Domain: %s (unchanged)\n", domain)
-		fmt.Fprintf(&b, "  Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
-		writeResolvedIPs(&b, resolved, nodes)
-		fmt.Fprintf(&b, "  Default hosts: served under *.%s\n", domain)
-	default:
-		fmt.Fprintf(&b, "  Domain: %s -> %s\n", was, domain)
-		fmt.Fprintf(&b, "  Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
-		writeResolvedIPs(&b, resolved, nodes)
-		fmt.Fprintf(&b, "  Default hosts: moved from *.%s to *.%s\n", was, domain)
+
+	if p.hasNodeChanges() {
+		b.WriteString("  Nodes:\n")
+		writeAdd := func(a plannedNodeAdd) {
+			n := a.Node
+			fmt.Fprintf(&b, "    + %s (%s)  %s\n", tui.Clean(n.Name), roleName(n.ControlPlane), tui.Clean(n.Target))
+			priv := n.PrivateAddress.String()
+			if n.Interface != "" {
+				priv += " (" + tui.Clean(n.Interface) + ")"
+			}
+			pub := "none"
+			if n.PublicAddress.IsValid() {
+				pub = n.PublicAddress.String()
+			}
+			fmt.Fprintf(&b, "      Host: %s, %d MiB RAM, %s, public %s\n", tui.Clean(n.Architecture), n.MemoryMiB, priv, pub)
+			if a.Fingerprint != "" {
+				fmt.Fprintf(&b, "      Host key: %s\n", tui.Clean(a.Fingerprint))
+			}
+			if n.ControlPlane {
+				fmt.Fprintf(&b, "      Engine: %s %s (install control plane)\n", engineType, engineVersion)
+			} else {
+				fmt.Fprintf(&b, "      Engine: %s %s (join %s)\n", engineType, engineVersion, tui.Clean(p.CPName))
+			}
+		}
+		if p.AddCP != nil {
+			writeAdd(*p.AddCP)
+		}
+		for _, w := range p.AddWorkers {
+			writeAdd(w)
+		}
+		for _, tu := range p.TargetUpdates {
+			fmt.Fprintf(&b, "    ~ %s (%s)  target %s -> %s (host key verified)\n",
+				tui.Clean(tu.Name), roleName(tu.ControlPlane), tui.Clean(tu.OldTarget), tui.Clean(tu.NewTarget))
+		}
+		writeRemove := func(rm plannedNodeRemove) {
+			name := tui.Clean(rm.Name)
+			target := tui.Clean(rm.Node.Target)
+			if target != "" {
+				fmt.Fprintf(&b, "    - %s (%s)  %s\n", name, roleName(rm.ControlPlane), target)
+			} else {
+				fmt.Fprintf(&b, "    - %s (%s)  unknown (not in cluster directory)\n", name, roleName(rm.ControlPlane))
+			}
+			switch {
+			case rm.WithoutCP:
+				if rm.HostReachable && rm.ControlPlane {
+					fmt.Fprintf(&b, "      uninstall %s and registry from %s\n", engineType, target)
+				} else if rm.HostReachable {
+					fmt.Fprintf(&b, "      uninstall %s from %s (control plane unreachable)\n", engineType, target)
+				} else {
+					fmt.Fprintf(&b, "      %s is unreachable; --unreachable leaves %s on the host\n", target, engineType)
+				}
+				fmt.Fprintf(&b, "      remove %s from cluster directory\n", name)
+			case rm.InDir && rm.ControlPlane:
+				fmt.Fprintf(&b, "      uninstall %s and registry from %s\n", engineType, target)
+				fmt.Fprintf(&b, "      remove %s from cluster directory\n", name)
+			case rm.InDir && !rm.OnCluster:
+				if rm.HostReachable {
+					fmt.Fprintf(&b, "      uninstall %s from %s\n", engineType, target)
+				} else {
+					fmt.Fprintf(&b, "      %s is unreachable; --unreachable leaves %s on the host\n", target, engineType)
+				}
+				fmt.Fprintf(&b, "      remove %s from cluster directory\n", name)
+			default:
+				if rm.HostReachable {
+					fmt.Fprintf(&b, "      drain node and uninstall %s from %s\n", engineType, target)
+				} else if rm.InDir {
+					fmt.Fprintf(&b, "      %s is unreachable; --unreachable leaves %s on the host\n", target, engineType)
+				} else {
+					fmt.Fprintf(&b, "      drain node; host is not in cluster directory, %s may remain on the host\n", engineType)
+				}
+				if rm.LoseVolumes {
+					fmt.Fprintf(&b, "      delete volumes held on %s (--lose-volumes)\n", name)
+				}
+				if rm.InDir {
+					fmt.Fprintf(&b, "      remove %s from cluster and cluster directory\n", name)
+				} else {
+					fmt.Fprintf(&b, "      remove %s from cluster\n", name)
+				}
+			}
+		}
+		for _, rm := range p.RemoveWorkers {
+			writeRemove(rm)
+		}
+		if p.RemoveCP != nil {
+			writeRemove(*p.RemoveCP)
+		}
 	}
+
+	if p.ACME != nil {
+		b.WriteString("  ACME:\n")
+		from, to := p.ACME.From, p.ACME.To
+		wroteField := false
+		if from.Email != to.Email {
+			wroteField = true
+			switch {
+			case from.Email == "":
+				fmt.Fprintf(&b, "    + email: %s\n", tui.Clean(to.Email))
+			case to.Email == "":
+				fmt.Fprintf(&b, "    - email: %s\n", tui.Clean(from.Email))
+			default:
+				fmt.Fprintf(&b, "    ~ email: %s -> %s\n", tui.Clean(from.Email), tui.Clean(to.Email))
+			}
+		}
+		if from.Server != to.Server {
+			wroteField = true
+			fromLabel := from.Server
+			if fromLabel == "" {
+				fromLabel = "Let's Encrypt"
+			}
+			toLabel := to.Server
+			if toLabel == "" {
+				toLabel = "Let's Encrypt"
+			}
+			fmt.Fprintf(&b, "    ~ server: %s -> %s\n", tui.Clean(fromLabel), tui.Clean(toLabel))
+		}
+		if from.CA != to.CA {
+			wroteField = true
+			switch {
+			case from.CA == "":
+				b.WriteString("    + ca: configured\n")
+			case to.CA == "":
+				b.WriteString("    - ca: removed\n")
+			default:
+				b.WriteString("    ~ ca: updated\n")
+			}
+		}
+		if !wroteField && !p.ACME.PrivateOnly {
+			serverLabel := to.Server
+			if serverLabel == "" {
+				serverLabel = "Let's Encrypt"
+			}
+			fmt.Fprintf(&b, "    + issuer: %s\n", tui.Clean(serverLabel))
+		}
+		if p.ACME.PrivateOnly {
+			b.WriteString("    note: ACME activates once a node with a public address joins\n")
+		}
+	}
+
+	if p.Storage != nil && len(p.Storage.Lines) > 0 {
+		b.WriteString("  Storage:\n")
+		for _, line := range p.Storage.Lines {
+			fmt.Fprintf(&b, "    %s\n", tui.Clean(line))
+		}
+	}
+
+	if p.Features != nil {
+		b.WriteString("  Features:\n")
+		if p.Features.To.MetricsServer && !p.Features.From.MetricsServer {
+			b.WriteString("    + metrics_server: enabled\n")
+		} else if !p.Features.To.MetricsServer && p.Features.From.MetricsServer {
+			b.WriteString("    - metrics_server: disabled\n")
+		}
+	}
+
+	if p.Domain != nil {
+		was, domain := tui.Clean(p.Domain.From), tui.Clean(p.Domain.To)
+		switch {
+		case domain == "" && was == "":
+			b.WriteString("  Domain: none (unchanged)\n")
+			b.WriteString("    Console URL: removed\n")
+			b.WriteString("    Default hosts: removed\n")
+		case domain == "":
+			fmt.Fprintf(&b, "  Domain: %s -> none\n", was)
+			fmt.Fprintf(&b, "    Console URL: removed (was https://%s)\n", tui.Clean(clusterdir.ConsoleHost(was)))
+			fmt.Fprintf(&b, "    Default hosts: removed (was *.%s)\n", was)
+		case was == "":
+			fmt.Fprintf(&b, "  Domain: none -> %s\n", domain)
+			fmt.Fprintf(&b, "    Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+			writeClusterPlanResolvedIPs(&b, p.Domain.Resolved)
+			fmt.Fprintf(&b, "    Default hosts: routes with default_host served under *.%s\n", domain)
+		case domain == was:
+			fmt.Fprintf(&b, "  Domain: %s (unchanged)\n", domain)
+			fmt.Fprintf(&b, "    Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+			writeClusterPlanResolvedIPs(&b, p.Domain.Resolved)
+			fmt.Fprintf(&b, "    Default hosts: served under *.%s\n", domain)
+		default:
+			fmt.Fprintf(&b, "  Domain: %s -> %s\n", was, domain)
+			fmt.Fprintf(&b, "    Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+			writeClusterPlanResolvedIPs(&b, p.Domain.Resolved)
+			fmt.Fprintf(&b, "    Default hosts: moved from *.%s to *.%s\n", was, domain)
+		}
+	}
+
+	if p.isEmpty() && p.StateDirty {
+		b.WriteString("  State:\n")
+		b.WriteString("    ~ commit pending cluster files and record generation\n")
+	}
+
+	if len(p.Warnings) > 0 {
+		b.WriteString("  Warnings:\n")
+		for _, w := range p.Warnings {
+			fmt.Fprintf(&b, "    - %s\n", tui.Clean(w))
+		}
+	}
+
 	return b.String()
 }
 
-func writeResolvedIPs(b *strings.Builder, resolved []netip.Addr, nodes []clusterdir.Node) {
+func writeClusterPlanResolvedIPs(b *strings.Builder, resolved []netip.Addr) {
 	if len(resolved) == 0 {
 		return
 	}
@@ -166,104 +413,7 @@ func writeResolvedIPs(b *strings.Builder, resolved []netip.Addr, nodes []cluster
 	if len(ips) > 1 {
 		label = "Resolved IPs"
 	}
-	fmt.Fprintf(b, "  %s: %s\n", label, strings.Join(ips, ", "))
-	if !matchesAnyNode(resolved, nodes) {
-		b.WriteString("  Warning: resolved IPs do not match any node's public or private address\n")
-	}
-}
-
-func formatNodeAddPlan(ref string, node clusterdir.Node, cpName string, engine clusterdir.Engine) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(ref))
-	b.WriteString("  Action: add node\n")
-	fmt.Fprintf(&b, "  Node: %s (%s)\n", tui.Clean(node.Name), roleName(node.ControlPlane))
-	fmt.Fprintf(&b, "  SSH target: %s\n", tui.Clean(node.Target))
-	fmt.Fprintf(&b, "  Host: %s, %d MiB RAM\n", tui.Clean(node.Architecture), node.MemoryMiB)
-	if node.Interface != "" {
-		fmt.Fprintf(&b, "  Private address: %s (%s)\n", node.PrivateAddress, tui.Clean(node.Interface))
-	} else {
-		fmt.Fprintf(&b, "  Private address: %s\n", node.PrivateAddress)
-	}
-	if node.PublicAddress.IsValid() {
-		fmt.Fprintf(&b, "  Public address: %s\n", node.PublicAddress)
-	} else {
-		b.WriteString("  Public address: none\n")
-	}
-	if node.ControlPlane {
-		fmt.Fprintf(&b, "  %s: %s (install control plane)\n", tui.Clean(engine.Type), tui.Clean(engine.Version))
-	} else {
-		fmt.Fprintf(&b, "  %s: %s (join %s)\n", tui.Clean(engine.Type), tui.Clean(engine.Version), tui.Clean(cpName))
-	}
-	return b.String()
-}
-
-type nodeRemovePlan struct {
-	ref           string
-	name          string
-	controlPlane  bool
-	target        string
-	hostKey       ssh.PublicKey
-	inDir         bool
-	onCluster     bool
-	lastNode      bool
-	withoutCP     bool
-	hostReachable bool
-	loseVolumes   bool
-}
-
-func formatNodeRemovePlan(p nodeRemovePlan) string {
-	var b strings.Builder
-	ref, name, target := tui.Clean(p.ref), tui.Clean(p.name), tui.Clean(p.target)
-	fmt.Fprintf(&b, "Plan for cluster %s:\n", ref)
-	b.WriteString("  Action: remove node\n")
-	fmt.Fprintf(&b, "  Node: %s (%s)\n", name, roleName(p.controlPlane))
-	if target != "" {
-		fmt.Fprintf(&b, "  SSH target: %s\n", target)
-	} else {
-		b.WriteString("  SSH target: unknown (not in cluster directory)\n")
-	}
-	b.WriteString("  Consequences:\n")
-	switch {
-	case p.withoutCP:
-		if p.hostReachable && p.controlPlane {
-			fmt.Fprintf(&b, "    - uninstall k3s and registry from %s\n", target)
-		} else if p.hostReachable {
-			fmt.Fprintf(&b, "    - uninstall k3s from %s (control plane unreachable)\n", target)
-		} else {
-			fmt.Fprintf(&b, "    - %s is unreachable; --unreachable leaves k3s on the host\n", target)
-		}
-		fmt.Fprintf(&b, "    - remove %s from cluster directory\n", name)
-	case p.inDir && p.controlPlane:
-		fmt.Fprintf(&b, "    - uninstall k3s and registry from %s\n", target)
-		fmt.Fprintf(&b, "    - remove %s from cluster directory\n", name)
-	case p.inDir && !p.onCluster:
-		if p.hostReachable {
-			fmt.Fprintf(&b, "    - uninstall k3s from %s\n", target)
-		} else {
-			fmt.Fprintf(&b, "    - %s is unreachable; --unreachable leaves k3s on the host\n", target)
-		}
-		fmt.Fprintf(&b, "    - remove %s from cluster directory\n", name)
-	default:
-		if p.hostReachable {
-			fmt.Fprintf(&b, "    - drain node and uninstall k3s from %s\n", target)
-		} else if p.inDir {
-			fmt.Fprintf(&b, "    - %s is unreachable; --unreachable leaves k3s on the host\n", target)
-		} else {
-			b.WriteString("    - drain node; host is not in cluster directory, k3s may remain on the host\n")
-		}
-		if p.loseVolumes {
-			fmt.Fprintf(&b, "    - delete volumes held on %s (--lose-volumes)\n", name)
-		}
-		if p.inDir {
-			fmt.Fprintf(&b, "    - remove %s from cluster and cluster directory\n", name)
-		} else {
-			fmt.Fprintf(&b, "    - remove %s from cluster\n", name)
-		}
-	}
-	if p.lastNode {
-		fmt.Fprintf(&b, "  Warning: %s is %s's last node; removing it deletes k3s and everything running on the cluster.\n", name, ref)
-	}
-	return b.String()
+	fmt.Fprintf(b, "    %s: %s\n", label, strings.Join(ips, ", "))
 }
 
 func buildSourceLabel(baseDir string, b appfile.Build) string {

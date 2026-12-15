@@ -37,6 +37,17 @@ func clusterCommand(env Env) *cli.Command {
 				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterStatus(ctx, env, cmd) },
 			},
 			{
+				Name:  "apply",
+				Usage: "reconcile the cluster with its cluster file",
+				Flags: []cli.Flag{
+					yesFlag(),
+					&cli.BoolFlag{Name: "dry-run", Usage: "print the plan and exit without locking, prompting, or changing the cluster"},
+					&cli.BoolFlag{Name: "unreachable", Usage: "remove deleted nodes even if they, or the control plane, can't be reached"},
+					&cli.BoolFlag{Name: "lose-volumes", Usage: "remove deleted nodes even if they hold volumes, which go with them"},
+				},
+				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterApply(ctx, env, cmd) },
+			},
+			{
 				Name:      "node-add",
 				Usage:     "install k3s on a host: the first becomes the control plane, the others join it",
 				ArgsUsage: "<ssh target>",

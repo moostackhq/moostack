@@ -1,4 +1,5 @@
 Cluster [1mprod[0m  [2mk3s v1.37.2+k3s1  1 node  1 project  1 environment  3 apps[0m
+[2mFeatures: none  Storage: local (default)[0m
 
 [1mNodes[0m
   [32m✓[0m node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2

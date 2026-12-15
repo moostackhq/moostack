@@ -1785,12 +1785,12 @@ proxy:
 		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y"}); err != nil {
 			t.Fatalf("deploy: %v\n%s", err, out.String())
 		}
-		if err := os.Remove(filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")); err != nil {
-			t.Fatal(err)
-		}
 		out.Reset()
 		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "--remove", "-y"}); err != nil {
 			t.Fatalf("cluster domain --remove: %v\n%s", err, out.String())
+		}
+		if err := os.Remove(filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")); err != nil {
+			t.Fatal(err)
 		}
 		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "logs"}); err != nil {
 			t.Fatalf("logs without domain or store: %v", err)

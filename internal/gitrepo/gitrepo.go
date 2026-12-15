@@ -72,21 +72,29 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func run(ctx context.Context, dir string, args ...string) (string, error) {
+func runRaw(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := command(ctx, dir, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("git %s: %w", args[0], context.Cause(ctx))
+			return nil, fmt.Errorf("git %s: %w", args[0], context.Cause(ctx))
 		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", fmt.Errorf("git %s: %s", redactArgs(args), redact(msg))
+		return nil, fmt.Errorf("git %s: %s", redactArgs(args), redact(msg))
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.Bytes(), nil
+}
+
+func run(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := runRaw(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // redactArgs is args joined by spaces, with any password in a URL among
@@ -105,9 +113,9 @@ func redact(s string) string {
 	return urlPassword.ReplaceAllString(s, "${1}:xxxxx@")
 }
 
-// httpUser matches the user, and password if any, of an http or https
-// URL, which may hold a token; urlPassword the password of a URL of any
-// other scheme. Each runs up to the last @ before the URL's path.
+// httpUser matches the user and password of an http or https URL;
+// urlPassword matches the password of a URL of any other scheme.
+// Each runs up to the last @ before the URL's path.
 var (
 	httpUser    = regexp.MustCompile(`(?i)(https?://)[^/\s]*@`)
 	urlPassword = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://[^/:@\s]*):[^/\s]*@`)
@@ -250,6 +258,9 @@ func (r Repo) Update(ctx context.Context) error {
 // Head is the commit HEAD is at, empty in a repo without commits.
 func (r Repo) Head(ctx context.Context) (string, error) {
 	if _, err := r.git(ctx, "rev-parse", "--verify", "--quiet", "HEAD"); err != nil {
+		if ctx.Err() != nil {
+			return "", context.Cause(ctx)
+		}
 		return "", nil
 	}
 	return r.git(ctx, "rev-parse", "HEAD")
@@ -261,7 +272,6 @@ func (r Repo) IsAncestor(ctx context.Context, commit string) (bool, error) {
 	return r.isAncestorOf(ctx, commit, "HEAD")
 }
 
-// isAncestorOf reports whether commit is of or one of its ancestors.
 func (r Repo) isAncestorOf(ctx context.Context, commit, of string) (bool, error) {
 	if _, err := r.git(ctx, "rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{commit}"); err != nil {
 		return false, nil
@@ -290,9 +300,27 @@ func (r Repo) isAncestorOf(ctx context.Context, commit, of string) (bool, error)
 // returns the commit HEAD is at after. While another git command holds
 // the index, it tries again, for 5 seconds.
 func (r Repo) Commit(ctx context.Context, message string) (string, error) {
+	return r.commitWithRetry(ctx, func() error {
+		return r.commit(ctx, message)
+	})
+}
+
+// CommitFiles stages and commits only the named paths (relative to the
+// repository root), skipping empty commits when none of those paths changed,
+// and returns the commit HEAD is at after.
+func (r Repo) CommitFiles(ctx context.Context, message string, paths ...string) (string, error) {
+	if len(paths) == 0 {
+		return r.Head(ctx)
+	}
+	return r.commitWithRetry(ctx, func() error {
+		return r.commitFiles(ctx, message, paths)
+	})
+}
+
+func (r Repo) commitWithRetry(ctx context.Context, fn func() error) (string, error) {
 	var err error
 	for range 25 {
-		if err = r.commit(ctx, message); err == nil || !strings.Contains(err.Error(), "index.lock") {
+		if err = fn(); err == nil || !strings.Contains(err.Error(), "index.lock") {
 			break
 		}
 		select {
@@ -317,6 +345,143 @@ func (r Repo) commit(ctx context.Context, message string) error {
 	}
 	_, err := r.git(ctx, "commit", "--quiet", "--no-verify", "--message", message)
 	return err
+}
+
+func (r Repo) commitFiles(ctx context.Context, message string, paths []string) error {
+	var toStage []string
+	var toCommit []string
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		inTree := false
+		if _, err := os.Lstat(filepath.Join(r.Dir, filepath.FromSlash(p))); err == nil {
+			inTree = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		inIndex := false
+		if !inTree {
+			if _, err := r.git(ctx, "ls-files", "--error-unmatch", "--", p); err == nil {
+				inIndex = true
+			} else if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+		}
+		if inTree || inIndex {
+			toStage = append(toStage, p)
+			toCommit = append(toCommit, p)
+			continue
+		}
+		if _, ok, err := r.ShowFile(ctx, "HEAD", p); err != nil {
+			return err
+		} else if ok {
+			toCommit = append(toCommit, p)
+		}
+	}
+	if len(toCommit) == 0 {
+		return nil
+	}
+	if len(toStage) > 0 {
+		addArgs := append([]string{"add", "-A", "--"}, toStage...)
+		if _, err := r.git(ctx, addArgs...); err != nil {
+			return err
+		}
+	}
+	diffArgs := append([]string{"diff", "--cached", "--quiet", "--"}, toCommit...)
+	if _, err := r.git(ctx, diffArgs...); err == nil {
+		return nil
+	} else if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	commitArgs := append([]string{"commit", "--quiet", "--no-verify", "--message", message, "--"}, toCommit...)
+	_, err := r.git(ctx, commitArgs...)
+	return err
+}
+
+// DirtyFiles returns the sorted list of repository-relative paths with
+// staged, unstaged, or untracked changes, excluding gitignored files.
+func (r Repo) DirtyFiles(ctx context.Context) ([]string, error) {
+	out, err := runRaw(ctx, r.Dir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	tokens := bytes.Split(out, []byte{0})
+	seen := map[string]struct{}{}
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 {
+			continue
+		}
+		x, y := tok[0], tok[1]
+		path := string(tok[3:])
+		if path != "" {
+			seen[path] = struct{}{}
+		}
+		if (x == 'R' || x == 'C' || y == 'R' || y == 'C') && i+1 < len(tokens) {
+			i++
+			if x == 'R' || y == 'R' {
+				if orig := string(tokens[i]); orig != "" {
+					seen[orig] = struct{}{}
+				}
+			}
+		}
+	}
+	files := make([]string, 0, len(seen))
+	for p := range seen {
+		files = append(files, p)
+	}
+	slices.Sort(files)
+	return files, nil
+}
+
+// ShowFile reads path from revision rev. If the revision or path does not
+// exist as a blob, it returns nil, false, nil.
+func (r Repo) ShowFile(ctx context.Context, rev, path string) ([]byte, bool, error) {
+	if rev == "" || path == "" {
+		return nil, false, nil
+	}
+	spec := rev + ":" + path
+	cmd := command(ctx, r.Dir, "rev-parse", "--verify", "--quiet", "--end-of-options", spec)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, context.Cause(ctx)
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && strings.TrimSpace(stderr.String()) == "" {
+			return nil, false, nil
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, false, fmt.Errorf("git rev-parse: %s", redact(msg))
+	}
+	oid := strings.TrimSpace(stdout.String())
+	if oid == "" {
+		return nil, false, nil
+	}
+	kind, err := r.git(ctx, "cat-file", "-t", oid)
+	if err != nil {
+		return nil, false, err
+	}
+	if kind != "blob" {
+		return nil, false, nil
+	}
+	data, err := runRaw(ctx, r.Dir, "cat-file", "blob", oid)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
 }
 
 // Push pushes the current branch to the remote.

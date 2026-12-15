@@ -807,3 +807,43 @@ func FuzzOpenAndState(f *testing.F) {
 		_, _, _ = d.State()
 	})
 }
+
+func TestCompareNamesTotalOrderAndParseCluster(t *testing.T) {
+	t.Parallel()
+	names := []string{
+		"node0", "node00", "node01", "node1", "node2", "node10",
+		"node999999999999999999999999",
+		"node-9223372036854775808", "node-1", "node1a", "node", "alpha", "worker1",
+	}
+	for _, a := range names {
+		if c := clusterdir.CompareNames(a, a); c != 0 {
+			t.Errorf("CompareNames(%q, %q) = %d, want 0", a, a, c)
+		}
+		for _, b := range names {
+			ab := clusterdir.CompareNames(a, b)
+			ba := clusterdir.CompareNames(b, a)
+			if (ab < 0) != (ba > 0) || (ab == 0) != (ba == 0) || (ab == 0) != (a == b) {
+				t.Errorf("antisymmetry/identity failed for (%q, %q): ab=%d ba=%d", a, b, ab, ba)
+			}
+			for _, c := range names {
+				bc := clusterdir.CompareNames(b, c)
+				ac := clusterdir.CompareNames(a, c)
+				if ab < 0 && bc < 0 && ac >= 0 {
+					t.Errorf("transitivity failed: %q < %q < %q but ac=%d", a, b, c, ac)
+				}
+			}
+		}
+	}
+	if clusterdir.CompareNames("node2", "node10") >= 0 {
+		t.Error("node2 should order before node10")
+	}
+
+	raw := []byte("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n")
+	c, err := clusterdir.ParseCluster(raw)
+	if err != nil || c.Ref != "prod" {
+		t.Fatalf("ParseCluster valid = (%+v, %v)", c, err)
+	}
+	if _, err := clusterdir.ParseCluster([]byte("version: \"9.0\"\nref: prod\n")); err == nil {
+		t.Fatal("ParseCluster accepted unsupported version")
+	}
+}

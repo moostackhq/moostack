@@ -1,4 +1,5 @@
 Cluster prod  k3s v1.37.2+k3s1  2 nodes  2 projects  4 environments  5 apps
+Features: none  Storage: local (default)
 
 Nodes
   + node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2

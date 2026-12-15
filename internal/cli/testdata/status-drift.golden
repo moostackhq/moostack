@@ -1,4 +1,5 @@
 Cluster prod  k3s v1.30.0+k3s1  4 nodes  0 projects  0 environments  0 apps
+Features: none  Storage: local (default)
 
 Nodes
   + node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2
@@ -17,3 +18,4 @@ Drift:
 - node2 is arm64 on the cluster, and amd64 in the cluster directory
 - node3 is in the cluster directory but not on the cluster
 - stray is on prod but not in the cluster directory; remove it with mooctl -c prod cluster node-remove stray
+- engine in cluster.yaml (k3s v1.30.0+k3s1) differs from cluster.state.yaml (k3s v1.37.2+k3s1; cannot change while provisioned)

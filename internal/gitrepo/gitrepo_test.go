@@ -1,6 +1,7 @@
 package gitrepo_test
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +17,6 @@ import (
 	"github.com/moostackhq/moostack/internal/gitrepo"
 )
 
-// isolate gives git an identity and no user or system config.
 func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -88,7 +89,6 @@ func TestUpdateFastForwards(t *testing.T) {
 	if head, _ := b.Head(ctx); head != first {
 		t.Errorf("b is at %s, want %s", head, first)
 	}
-	// Ahead of the remote is fine.
 	write(t, b.Dir, "node2.yml", "y\n")
 	if _, err := b.Commit(ctx, "node-add node2"); err != nil {
 		t.Fatal(err)
@@ -284,5 +284,248 @@ func TestAFetchFromARemoteThatAsksForALoginFailsWithoutAsking(t *testing.T) {
 	}
 	if took := time.Since(start); took > 5*time.Second {
 		t.Errorf("it took %v", took)
+	}
+}
+
+func TestDirtyFilesReportsTrackedUntrackedRenamedAndSkipsIgnored(t *testing.T) {
+	a, _ := setup(t)
+	ctx := t.Context()
+
+	write(t, a.Dir, ".gitignore", "*.tmp\n")
+	write(t, a.Dir, "cluster.yaml", "ref: c\n")
+	write(t, a.Dir, "old.txt", "old\n")
+	if _, err := a.Commit(ctx, "add files"); err != nil {
+		t.Fatal(err)
+	}
+
+	dirty, err := a.DirtyFiles(ctx)
+	if err != nil {
+		t.Fatalf("DirtyFiles clean: %v", err)
+	}
+	if len(dirty) != 0 {
+		t.Fatalf("DirtyFiles clean = %v, want empty", dirty)
+	}
+
+	write(t, a.Dir, "ignored.tmp", "tmp\n")
+	if dirty, err := a.DirtyFiles(ctx); err != nil || len(dirty) != 0 {
+		t.Fatalf("DirtyFiles with ignored file = %v, %v, want empty", dirty, err)
+	}
+
+	write(t, a.Dir, "cluster.yaml", "ref: c\ndomain: example.com\n")
+	if err := os.MkdirAll(filepath.Join(a.Dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a.Dir, "sub/my notes.txt", "note\n")
+	if out, err := exec.Command("git", "-C", a.Dir, "mv", "old.txt", "new name.txt").CombinedOutput(); err != nil {
+		t.Fatalf("git mv: %v\n%s", err, out)
+	}
+
+	dirty, err = a.DirtyFiles(ctx)
+	if err != nil {
+		t.Fatalf("DirtyFiles dirty: %v", err)
+	}
+	want := []string{"cluster.yaml", "new name.txt", "old.txt", "sub/my notes.txt"}
+	if !slices.Equal(dirty, want) {
+		t.Errorf("DirtyFiles = %q, want %q", dirty, want)
+	}
+}
+
+func TestCommitFilesStagesOnlyNamedPathsAndHandlesAdditionsDeletionsAndNoOp(t *testing.T) {
+	a, _ := setup(t)
+	ctx := t.Context()
+
+	write(t, a.Dir, "cluster.yaml", "ref: c\n")
+	write(t, a.Dir, "other.txt", "v1\n")
+	base, err := a.Commit(ctx, "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write(t, a.Dir, "other.txt", "v2\n")
+	write(t, a.Dir, "stray.txt", "untracked\n")
+	got, err := a.CommitFiles(ctx, "should skip", "cluster.yaml", "cluster.state.yaml")
+	if err != nil {
+		t.Fatalf("CommitFiles no-op: %v", err)
+	}
+	if got != base {
+		t.Errorf("CommitFiles no-op moved HEAD to %s, want %s", got, base)
+	}
+
+	write(t, a.Dir, "cluster.yaml", "ref: c\ndomain: example.com\n")
+	write(t, a.Dir, "cluster.state.yaml", "version: \"1.0\"\n")
+	c1, err := a.CommitFiles(ctx, "apply add", "cluster.yaml", "cluster.yml", "cluster.state.yaml", "cluster.state.yml")
+	if err != nil {
+		t.Fatalf("CommitFiles add: %v", err)
+	}
+	if c1 == base {
+		t.Fatal("CommitFiles add did not create a commit")
+	}
+	show, err := exec.Command("git", "-C", a.Dir, "show", "--name-only", "--format=", c1).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := strings.Fields(string(show))
+	slices.Sort(files)
+	if !slices.Equal(files, []string{"cluster.state.yaml", "cluster.yaml"}) {
+		t.Errorf("committed files = %q, want cluster.state.yaml and cluster.yaml only", files)
+	}
+
+	if err := os.Remove(filepath.Join(a.Dir, "cluster.state.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := a.CommitFiles(ctx, "apply delete", "cluster.yaml", "cluster.state.yaml")
+	if err != nil {
+		t.Fatalf("CommitFiles delete: %v", err)
+	}
+	if c2 == c1 {
+		t.Fatal("CommitFiles delete did not create a commit")
+	}
+	dirty, err := a.DirtyFiles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(dirty, []string{"other.txt", "stray.txt"}) {
+		t.Errorf("remaining dirty files = %q, want other.txt and stray.txt", dirty)
+	}
+}
+
+func TestCommitFilesPreStagedDeletionGitMvUnbornAndCanceled(t *testing.T) {
+	a, _ := setup(t)
+	ctx := t.Context()
+
+	if out, err := exec.Command("git", "-C", a.Dir, "rm", "--quiet", "cluster.yml").CombinedOutput(); err != nil {
+		t.Fatalf("git rm cluster.yml: %v\n%s", err, out)
+	}
+	if _, err := a.Commit(ctx, "remove initial cluster.yml"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a.Dir, "cluster.yaml", "ref: c\n")
+	write(t, a.Dir, "cluster.state.yaml", "version: \"1.0\"\n")
+	c0, err := a.Commit(ctx, "with state")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if out, err := exec.Command("git", "-C", a.Dir, "rm", "--quiet", "cluster.state.yaml").CombinedOutput(); err != nil {
+		t.Fatalf("git rm: %v\n%s", err, out)
+	}
+	c1, err := a.CommitFiles(ctx, "commit pre-staged rm", "cluster.yaml", "cluster.state.yaml")
+	if err != nil {
+		t.Fatalf("CommitFiles pre-staged rm: %v", err)
+	}
+	if c1 == c0 {
+		t.Fatal("CommitFiles dropped pre-staged deletion of cluster.state.yaml")
+	}
+	if _, ok, err := a.ShowFile(ctx, "HEAD", "cluster.state.yaml"); err != nil || ok {
+		t.Fatalf("cluster.state.yaml still in HEAD after pre-staged rm: ok=%t err=%v", ok, err)
+	}
+
+	if out, err := exec.Command("git", "-C", a.Dir, "mv", "cluster.yaml", "cluster.yml").CombinedOutput(); err != nil {
+		t.Fatalf("git mv: %v\n%s", err, out)
+	}
+	c2, err := a.CommitFiles(ctx, "commit git mv", "cluster.yaml", "cluster.yml")
+	if err != nil {
+		t.Fatalf("CommitFiles git mv: %v", err)
+	}
+	if c2 == c1 {
+		t.Fatal("CommitFiles did not commit git mv")
+	}
+	if _, ok, _ := a.ShowFile(ctx, "HEAD", "cluster.yaml"); ok {
+		t.Error("HEAD still holds cluster.yaml after git mv to cluster.yml")
+	}
+	if _, ok, _ := a.ShowFile(ctx, "HEAD", "cluster.yml"); !ok {
+		t.Error("HEAD missing cluster.yml after git mv")
+	}
+
+	if got, err := a.CommitFiles(ctx, "empty paths"); err != nil || got != c2 {
+		t.Fatalf("CommitFiles empty paths = (%q, %v), want (%q, nil)", got, err, c2)
+	}
+
+	canceled, cancel := context.WithCancelCause(ctx)
+	cancel(errors.New("stop"))
+	if _, err := a.CommitFiles(canceled, "canceled", "cluster.state.yaml"); err == nil {
+		t.Fatal("CommitFiles on canceled context succeeded")
+	}
+
+	unbornDir := filepath.Join(t.TempDir(), "unborn")
+	unborn, err := gitrepo.Init(ctx, unbornDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, unbornDir, "cluster.yaml", "ref: c\n")
+	write(t, unbornDir, "unrelated.txt", "staged\n")
+	if out, err := exec.Command("git", "-C", unbornDir, "add", "unrelated.txt").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, out)
+	}
+	cUnborn, err := unborn.CommitFiles(ctx, "initial cluster", "cluster.yaml")
+	if err != nil || cUnborn == "" {
+		t.Fatalf("CommitFiles on unborn HEAD = (%q, %v)", cUnborn, err)
+	}
+	dirty, err := unborn.DirtyFiles(ctx)
+	if err != nil || !slices.Equal(dirty, []string{"unrelated.txt"}) {
+		t.Fatalf("unborn dirty after selective commit = %q (%v), want [unrelated.txt]", dirty, err)
+	}
+}
+
+func TestDirtyFilesCopiesAndEdgeFilenames(t *testing.T) {
+	a, _ := setup(t)
+	ctx := t.Context()
+
+	write(t, a.Dir, "README.md", strings.Repeat("copied content line\n", 10))
+	if _, err := a.Commit(ctx, "add readme"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", a.Dir, "config", "status.renames", "copies").CombinedOutput(); err != nil {
+		t.Fatalf("git config: %v\n%s", err, out)
+	}
+	write(t, a.Dir, "cluster.yaml", strings.Repeat("copied content line\n", 10))
+	if out, err := exec.Command("git", "-C", a.Dir, "add", "cluster.yaml").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v\n%s", err, out)
+	}
+	dirty, err := a.DirtyFiles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(dirty, "README.md") || !slices.Contains(dirty, "cluster.yaml") {
+		t.Errorf("DirtyFiles with copy detection = %q, must include cluster.yaml and not unmodified README.md", dirty)
+	}
+}
+
+func TestShowFileReadsCommittedContentAndReportsMissing(t *testing.T) {
+	a, _ := setup(t)
+	ctx := t.Context()
+
+	data, ok, err := a.ShowFile(ctx, "HEAD", "cluster.yml")
+	if err != nil || !ok || string(data) != "ref: c\n" {
+		t.Fatalf("ShowFile(cluster.yml) = (%q, %t, %v)", data, ok, err)
+	}
+	data, ok, err = a.ShowFile(ctx, "HEAD", "missing.yaml")
+	if err != nil || ok || len(data) != 0 {
+		t.Fatalf("ShowFile(missing.yaml) = (%q, %t, %v), want empty/false/nil", data, ok, err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(a.Dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, a.Dir, "sub/file.txt", "nested\n")
+	if _, err := a.Commit(ctx, "nested"); err != nil {
+		t.Fatal(err)
+	}
+	if data, ok, err := a.ShowFile(ctx, "HEAD", "sub"); err != nil || ok || len(data) != 0 {
+		t.Fatalf("ShowFile(directory) = (%q, %t, %v), want empty/false/nil", data, ok, err)
+	}
+	if data, ok, err := a.ShowFile(ctx, "", "cluster.yml"); err != nil || ok || len(data) != 0 {
+		t.Fatalf("ShowFile(empty rev) = (%q, %t, %v), want empty/false/nil", data, ok, err)
+	}
+	if data, ok, err := a.ShowFile(ctx, "HEAD", ""); err != nil || ok || len(data) != 0 {
+		t.Fatalf("ShowFile(empty path) = (%q, %t, %v), want empty/false/nil", data, ok, err)
+	}
+	if _, _, err := (gitrepo.Repo{Dir: t.TempDir()}).ShowFile(ctx, "HEAD", "cluster.yml"); err == nil {
+		t.Fatal("ShowFile on non-git directory returned nil error")
+	}
+	canceled, cancel := context.WithCancelCause(ctx)
+	cancel(errors.New("stop"))
+	if _, _, err := a.ShowFile(canceled, "HEAD", "cluster.yml"); err == nil {
+		t.Fatal("ShowFile on canceled context returned nil error")
 	}
 }

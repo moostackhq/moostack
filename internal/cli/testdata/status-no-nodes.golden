@@ -1,3 +1,4 @@
 Cluster prod  k3s v1.37.2+k3s1
+Features: none  Storage: local (default)
 
 No nodes.

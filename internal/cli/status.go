@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -21,10 +22,11 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	nodes, err := d.Nodes()
+	state, hasState, err := d.State()
 	if err != nil {
 		return err
 	}
+	nodes := state.Nodes
 	p := statusPrinter{out: env.Stdout, st: tui.StyleFor(env.Stdout)}
 	cp, ok, err := d.ControlPlane()
 	if err != nil {
@@ -36,7 +38,11 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 			p.dirNodes(nodes)
 			return fmt.Errorf("cluster %s has nodes in its directory but no control plane", d.Cluster.Ref)
 		}
+		p.summary(toModelFeatures(d.Cluster.Features), nil, "local")
 		fmt.Fprintln(env.Stdout, "\nNo nodes.")
+		if drift := statusDesiredDrift(d, state, hasState, model.ClusterState{}, false); len(drift) > 0 {
+			p.drift(drift)
+		}
 		return nil
 	}
 	cpClient, err := dialNode(ctx, env, cp)
@@ -57,6 +63,11 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		p.dirNodes(nodes)
+		return err
+	}
+	liveState, err := orch.ClusterState(ctx)
+	if err != nil {
+		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		return err
 	}
 	envs, err := orch.Environments(ctx)
@@ -125,6 +136,8 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 	}
 
+	drift = append(drift, statusDesiredDrift(d, state, hasState, liveState, true)...)
+
 	projects := model.GroupProjects(envs, apps)
 	envCount, appCount := 0, 0
 	for _, proj := range projects {
@@ -140,17 +153,87 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		plural(appCount, "app"),
 	}, "  ")
 	p.header(d.Cluster.Ref, d.Cluster.Engine, counts)
+	p.summary(liveState.Features, liveState.Storage, "local")
 
 	p.liveNodes(nodeRows)
 	p.projects(projects)
 
 	if len(drift) > 0 {
-		fmt.Fprintf(p.out, "\n%s\n", p.st.Yellow("Drift:"))
-		for _, s := range drift {
-			fmt.Fprintln(p.out, "- "+tui.Clean(s))
-		}
+		p.drift(drift)
 	}
 	return nil
+}
+
+func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool, live model.ClusterState, hasLive bool) []string {
+	var drift []string
+	ref := d.Cluster.Ref
+	applyHint := "run mooctl -c " + ref + " cluster apply"
+	if !hasLive {
+		if len(d.Cluster.Nodes) > 0 {
+			drift = append(drift, fmt.Sprintf("cluster.yaml declares %s not yet provisioned; %s", plural(len(d.Cluster.Nodes), "node"), applyHint))
+		}
+		return drift
+	}
+	if hasState && d.Cluster.Engine != state.Engine {
+		drift = append(drift, fmt.Sprintf("engine in cluster.yaml (%s %s) differs from cluster.state.yaml (%s %s; cannot change while provisioned)",
+			d.Cluster.Engine.Type, d.Cluster.Engine.Version, state.Engine.Type, state.Engine.Version))
+	}
+	stateByName := make(map[string]clusterdir.Node, len(state.Nodes))
+	for _, n := range state.Nodes {
+		stateByName[n.Name] = n
+	}
+	for _, name := range sortedMapKeys(d.Cluster.Nodes) {
+		decl := d.Cluster.Nodes[name]
+		st, ok := stateByName[name]
+		if !ok {
+			drift = append(drift, fmt.Sprintf("%s is declared in cluster.yaml but not provisioned; %s", name, applyHint))
+			continue
+		}
+		if decl.ControlPlane != st.ControlPlane {
+			drift = append(drift, fmt.Sprintf("%s control_plane changed in cluster.yaml (cannot change while provisioned)", name))
+		}
+		if decl.PrivateAddress.IsValid() && decl.PrivateAddress != st.PrivateAddress {
+			drift = append(drift, fmt.Sprintf("%s private_address changed in cluster.yaml (%s -> %s; cannot change while provisioned)", name, st.PrivateAddress, decl.PrivateAddress))
+		}
+		if decl.Target != st.Target {
+			drift = append(drift, fmt.Sprintf("%s target changed in cluster.yaml (%s -> %s); %s", name, st.Target, decl.Target, applyHint))
+		}
+	}
+	if hasState {
+		for _, st := range state.Nodes {
+			if _, ok := d.Cluster.Nodes[st.Name]; !ok {
+				drift = append(drift, fmt.Sprintf("%s is provisioned but removed from cluster.yaml; %s", st.Name, applyHint))
+			}
+		}
+	}
+	wantFeatures := toModelFeatures(d.Cluster.Features)
+	if live.Features.MetricsServer != wantFeatures.MetricsServer {
+		if wantFeatures.MetricsServer {
+			drift = append(drift, fmt.Sprintf("feature metrics_server is enabled in cluster.yaml but not active on %s; %s", ref, applyHint))
+		} else {
+			drift = append(drift, fmt.Sprintf("feature metrics_server is active on %s but disabled in cluster.yaml; %s", ref, applyHint))
+		}
+	}
+	if live.Domain != d.Cluster.Domain {
+		switch {
+		case d.Cluster.Domain != "" && live.Domain == "":
+			drift = append(drift, fmt.Sprintf("domain %s is declared in cluster.yaml but not active on %s; %s", d.Cluster.Domain, ref, applyHint))
+		case d.Cluster.Domain == "" && live.Domain != "":
+			drift = append(drift, fmt.Sprintf("domain %s is active on %s but removed from cluster.yaml; %s", live.Domain, ref, applyHint))
+		default:
+			drift = append(drift, fmt.Sprintf("domain is %s on %s, but cluster.yaml declares %s; %s", live.Domain, ref, d.Cluster.Domain, applyHint))
+		}
+	}
+	wantACME := toModelACME(d.Cluster.ACME)
+	if hasPublicAddress(state.Nodes) && live.ACME != wantACME {
+		drift = append(drift, fmt.Sprintf("ACME configuration on %s differs from cluster.yaml; %s", ref, applyHint))
+	}
+	for _, s := range live.Storage {
+		if !s.Ready && s.Name != "" {
+			drift = append(drift, fmt.Sprintf("storage backend %s is not ready on %s; %s", s.Name, ref, applyHint))
+		}
+	}
+	return drift
 }
 
 type statusPrinter struct {
@@ -164,6 +247,53 @@ func (p statusPrinter) header(ref string, engine clusterdir.Engine, counts strin
 		meta += "  " + counts
 	}
 	fmt.Fprintf(p.out, "Cluster %s  %s\n", p.st.Bold(tui.Clean(ref)), p.st.Dim(meta))
+}
+
+func (p statusPrinter) summary(features model.ClusterFeatures, storage []model.StorageState, defaultStorage string) {
+	var enabled []string
+	if features.MetricsServer {
+		enabled = append(enabled, "metrics_server")
+	}
+	featLabel := "none"
+	if len(enabled) > 0 {
+		featLabel = strings.Join(enabled, ", ")
+	}
+	if defaultStorage == "" {
+		defaultStorage = "local"
+	}
+	backends := slices.Clone(storage)
+	if len(backends) == 0 {
+		backends = []model.StorageState{{Name: defaultStorage, Ready: true}}
+	}
+	slices.SortFunc(backends, func(a, b model.StorageState) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	var storageLabels []string
+	for _, s := range backends {
+		name := tui.Clean(s.Name)
+		if name == "" {
+			continue
+		}
+		label := name
+		if s.Name == defaultStorage {
+			label += " (default)"
+		}
+		if !s.Ready {
+			label += " (not ready)"
+		}
+		storageLabels = append(storageLabels, label)
+	}
+	if len(storageLabels) == 0 {
+		storageLabels = []string{tui.Clean(defaultStorage) + " (default)"}
+	}
+	fmt.Fprintf(p.out, "%s\n", p.st.Dim("Features: "+featLabel+"  Storage: "+strings.Join(storageLabels, ", ")))
+}
+
+func (p statusPrinter) drift(items []string) {
+	fmt.Fprintf(p.out, "\n%s\n", p.st.Yellow("Drift:"))
+	for _, s := range items {
+		fmt.Fprintln(p.out, "- "+tui.Clean(s))
+	}
 }
 
 type statusNodeRow struct {

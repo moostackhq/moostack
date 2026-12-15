@@ -1,0 +1,27 @@
+Plan for cluster prod:
+  Nodes:
+    + node1 (control plane)  root@h1
+      Host: amd64, 2048 MiB RAM, 10.0.0.2 (ens10), public 192.0.2.10
+      Host key: SHA256:test-cp-key
+      Engine: k3s v1.37.2+k3s1 (install control plane)
+    + node2 (node)  root@h2
+      Host: arm64, 1024 MiB RAM, 10.0.0.3 (ens10), public none
+      Host key: SHA256:test-worker-key
+      Engine: k3s v1.37.2+k3s1 (join node1)
+    ~ node3 (node)  target root@h3 -> ops@h3-alt (host key verified)
+    - node4 (node)  root@h4
+      drain node and uninstall k3s from root@h4
+      delete volumes held on node4 (--lose-volumes)
+      remove node4 from cluster and cluster directory
+  ACME:
+    ~ email: old@example.com -> new@example.com
+    ~ server: Let's Encrypt -> https://acme.example.test/dir
+    + ca: configured
+  Features:
+    + metrics_server: enabled
+  Domain: old.example.com -> new.example.com
+    Console URL: https://console.new.example.com
+    Resolved IP: 192.0.2.10
+    Default hosts: moved from *.old.example.com to *.new.example.com
+  Warnings:
+    - stray node stray is on prod but not in cluster.yaml or cluster.state.yaml; remove it with mooctl -c prod cluster node-remove stray

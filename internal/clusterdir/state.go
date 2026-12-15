@@ -62,7 +62,7 @@ func sortStateNodes(nodes []Node) {
 			}
 			return 1
 		}
-		return compareNames(a.Name, b.Name)
+		return CompareNames(a.Name, b.Name)
 	})
 }
 

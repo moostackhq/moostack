@@ -325,6 +325,10 @@ func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host
 	if err := o.Fake.Uninstall(ctx, host, n); err != nil {
 		return err
 	}
+	if n.ControlPlane {
+		_ = o.Fake.ReconcileACME(ctx, model.ACMEConfig{}, []model.Node{{Name: n.Name, PublicAddress: netip.MustParseAddr("192.0.2.1")}}, func(orchestrator.Progress) {})
+		_ = o.Fake.ReconcileFeatures(ctx, model.ClusterFeatures{}, func(orchestrator.Progress) {})
+	}
 	return o.uninstalled(host)
 }
 
@@ -376,6 +380,26 @@ func (o *fakeOrchestrator) ServeDefaultHostsUnder(ctx context.Context, domain st
 		o.onDefaultHosts(domain)
 	}
 	return o.Fake.ServeDefaultHostsUnder(ctx, domain)
+}
+
+func (o *fakeOrchestrator) ClusterState(ctx context.Context) (model.ClusterState, error) {
+	o.called("ClusterState")
+	return o.Fake.ClusterState(ctx)
+}
+
+func (o *fakeOrchestrator) ReconcileACME(ctx context.Context, acme model.ACMEConfig, nodes []model.Node, tell func(orchestrator.Progress)) error {
+	o.called("ReconcileACME %s %s", acme.Email, acme.Server)
+	return o.Fake.ReconcileACME(ctx, acme, nodes, tell)
+}
+
+func (o *fakeOrchestrator) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(orchestrator.Progress)) error {
+	o.called("ReconcileFeatures metrics_server=%t", want.MetricsServer)
+	return o.Fake.ReconcileFeatures(ctx, want, tell)
+}
+
+func (o *fakeOrchestrator) ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error {
+	o.called("ReconcileStorage %s", want.Default)
+	return o.Fake.ReconcileStorage(ctx, want, tell)
 }
 
 func (c *fakeCluster) stopConsole() {
@@ -692,7 +716,11 @@ func (c *fakeCluster) connect(ctx context.Context, target string, hostKey ssh.Pu
 		return nil, nil, fmt.Errorf("connecting to %s: no route to host", target)
 	}
 	if hostKey != nil && !bytes.Equal(hostKey.Marshal(), n.key.Marshal()) {
-		return nil, nil, fmt.Errorf("connecting to %s: host key mismatch", target)
+		return nil, nil, fmt.Errorf("connecting to %s: %w", target, &sshclient.HostKeyMismatchError{
+			Target: target,
+			Got:    n.key,
+			Pinned: []ssh.PublicKey{hostKey},
+		})
 	}
 	return &fakeConn{c: c, n: n}, n.key, nil
 }
