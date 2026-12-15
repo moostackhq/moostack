@@ -1,5 +1,5 @@
 NAME:
-   mooctl deploy - build the app in the current directory, as its deploy.yaml says, and deploy it; with an environment, deploy.<environment>.yaml is merged onto it first
+   mooctl deploy - build the app in the current directory, as its app.yaml says, and deploy it; with an environment, app.<environment>.yaml is merged onto it first
 
 USAGE:
    mooctl deploy [options] [environment]

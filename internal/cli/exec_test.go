@@ -85,7 +85,7 @@ func TestExecPipedStreamsFlagsAndArgvPassthrough(t *testing.T) {
 		t.Errorf("stdout=%q stderr=%q", stdout, stderr)
 	}
 
-	os.WriteFile("deploy.staging.yaml", []byte("environment: staging\n"), 0o644)
+	os.WriteFile("app.staging.yaml", []byte("environment: staging\n"), 0o644)
 	appStaging := model.App{
 		Project: "acme", Environment: "staging", Name: "web",
 		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}},
@@ -101,13 +101,13 @@ func TestExecPipedStreamsFlagsAndArgvPassthrough(t *testing.T) {
 		t.Errorf("staging cmd = %v", gotOpts.Command)
 	}
 
-	os.WriteFile("deploy.yaml", []byte("project: acme\nenvironment: main\nname: web\ncontainers:\n  renamed-local:\n    image: busybox\n"), 0o644)
+	os.WriteFile("app.yaml", []byte("project: acme\nenvironment: main\nname: web\ncontainers:\n  renamed-local:\n    image: busybox\n"), 0o644)
 	_, _, err = execOn(t.Context(), c, home, nil, "--", "env")
 	if err != nil {
-		t.Fatalf("exec with uncommitted container edit in deploy.yaml: %v", err)
+		t.Fatalf("exec with uncommitted container edit in app.yaml: %v", err)
 	}
 	if gotTarget.Container != "web" {
-		t.Errorf("expected live container web despite local deploy.yaml edit, got %q", gotTarget.Container)
+		t.Errorf("expected live container web despite local app.yaml edit, got %q", gotTarget.Container)
 	}
 }
 
@@ -231,8 +231,8 @@ func TestExecUsageDeployFileAndTargetingErrors(t *testing.T) {
 		{"too many args before separator", webDir, nil, []string{"echo", "hi"}, "too many arguments before --; place -- before the command"},
 		{"empty environment", webDir, nil, []string{"", "--", "true"}, "the environment named is empty"},
 		{"missing command without separator", webDir, nil, nil, "give a command after --"},
-		{"missing deploy.yaml", emptyDir, nil, []string{"--", "true"}, "there is no deploy.yaml here; run mooctl exec in the app's directory"},
-		{"missing deploy.env.yaml", webDir, nil, []string{"sh", "--", "true"}, "there is no deploy.sh.yaml here (commands in the default environment go after --)"},
+		{"missing app.yaml", emptyDir, nil, []string{"--", "true"}, "there is no app.yaml here; run mooctl exec in the app's directory"},
+		{"missing app.env.yaml", webDir, nil, []string{"sh", "--", "true"}, "there is no app.sh.yaml here (commands in the default environment go after --)"},
 		{"missing app", missingDir, nil, []string{"--", "true"}, "there is no app ghost on prod"},
 		{"cron-only app", cronDir, nil, []string{"--", "true"}, "crononly on prod has no containers"},
 		{"ambiguous container", multiDir, nil, []string{"--", "true"}, "multi on prod has containers web, worker; pass --container <name>"},
@@ -330,7 +330,7 @@ func TestSplitExecArgsHandlesFlagValueDashDash(t *testing.T) {
 
 func TestExecGlobalFlagsAfterSubcommandFlagsAfterEnvAndInstanceInfer(t *testing.T) {
 	c, home := execing(t)
-	os.WriteFile("deploy.staging.yaml", []byte("environment: staging\n"), 0o644)
+	os.WriteFile("app.staging.yaml", []byte("environment: staging\n"), 0o644)
 	appStaging := model.App{
 		Project: "acme", Environment: "staging", Name: "web",
 		Containers: []model.Container{
@@ -386,10 +386,10 @@ func TestExecGlobalFlagsAfterSubcommandFlagsAfterEnvAndInstanceInfer(t *testing.
 	}
 
 	badDir := t.TempDir()
-	os.WriteFile(filepath.Join(badDir, "deploy.yaml"), []byte(":::bad yaml\n"), 0o644)
+	os.WriteFile(filepath.Join(badDir, "app.yaml"), []byte(":::bad yaml\n"), 0o644)
 	t.Chdir(badDir)
-	if err := runRaw("exec", "-c", "prod", "--", "true"); err == nil || !strings.Contains(err.Error(), "deploy.yaml") {
-		t.Errorf("corrupt deploy.yaml err = %v", err)
+	if err := runRaw("exec", "-c", "prod", "--", "true"); err == nil || !strings.Contains(err.Error(), "app.yaml") {
+		t.Errorf("corrupt app.yaml err = %v", err)
 	}
 }
 

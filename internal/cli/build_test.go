@@ -281,6 +281,12 @@ func TestARailpackWithoutAPinnedFrontendIsRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "railpack is 0.44.0; mooctl builds with Railpack 0.43.0") {
 		t.Errorf("deploy = %v\n%s", err, out.String())
 	}
+
+	env.Railpack = filepath.Join(t.TempDir(), "missing-railpack")
+	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	if err == nil || !strings.Contains(err.Error(), "which builds apps whose app.yaml says railpack") || !strings.Contains(err.Error(), "; install it from https://railpack.com") {
+		t.Errorf("missing railpack deploy = %v", err)
+	}
 }
 
 func deployWith(t *testing.T, c *fakeCluster, home, docker string, args ...string) string {
@@ -377,7 +383,7 @@ func TestAnAppOfTwoEnvironmentsIsDeployedReadAndRemovedInEachAlone(t *testing.T)
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
 	writeApp(t, app, "name: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n")
-	os.WriteFile(filepath.Join(app, "deploy.staging.yaml"), []byte("environment: staging\ncontainers: {web: {replicas: 2}}\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "app.staging.yaml"), []byte("environment: staging\ncontainers: {web: {replicas: 2}}\n"), 0o644)
 	t.Chdir(app)
 	deployWith(t, c, home, docker)
 	deployWith(t, c, home, docker, "staging")

@@ -19,9 +19,9 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/buildx"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/deployfile"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -33,7 +33,7 @@ import (
 func deployCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      "deploy",
-		Usage:     "build the app in the current directory, as its deploy.yaml says, and deploy it; with an environment, deploy.<environment>.yaml is merged onto it first",
+		Usage:     "build the app in the current directory, as its app.yaml says, and deploy it; with an environment, app.<environment>.yaml is merged onto it first",
 		ArgsUsage: "[environment]",
 		Flags: []cli.Flag{
 			&cli.BoolFlag{Name: "remove", Usage: "remove the app in the current directory from its cluster instead"},
@@ -62,17 +62,17 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	spec, err := deployfile.Read(env.dir(), environment)
+	spec, err := appfile.Read(env.dir(), environment)
 	if err != nil {
-		return notHere(err, "deploy", environment)
+		return notHere(err, env.dir(), "deploy", environment, "")
 	}
 	placeholders := placeholderImages(spec)
 	checkApp, err := spec.AppForCheck(placeholders.containers, placeholders.cron)
 	if err != nil {
-		return deployfile.FormatError(err)
+		return appfile.FormatError(err)
 	}
 	if err := orchestratorThrough(env, nil).Check(checkApp); err != nil {
-		return deployfile.FormatError(err)
+		return appfile.FormatError(err)
 	}
 	r := newReport(env)
 	defer r.Close()
@@ -92,13 +92,13 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	plannedDomain := d.Cluster.Domain
-	planned, err := spec.Resolve(deployfile.ResolveInput{
+	planned, err := spec.Resolve(appfile.ResolveInput{
 		Domain:          plannedDomain,
 		ContainerImages: placeholders.containers,
 		CronImages:      placeholders.cron,
 	})
 	if err != nil {
-		return deployfile.FormatError(err)
+		return appfile.FormatError(err)
 	}
 	var resolvedSecret deploySecretStore
 	if len(spec.Secrets) > 0 {
@@ -128,7 +128,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	orch := orchestratorThrough(env, cpClient)
 	if err := orch.CheckOnCluster(ctx, planned); err != nil {
 		connecting.Fail()
-		return deployfile.FormatError(err)
+		return appfile.FormatError(err)
 	}
 	apps, err := orch.Apps(ctx)
 	if err != nil {
@@ -222,7 +222,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	checked := planned
 	if len(spec.Secrets) > 0 {
-		checked, err = spec.Resolve(deployfile.ResolveInput{
+		checked, err = spec.Resolve(appfile.ResolveInput{
 			Domain:          d.Cluster.Domain,
 			ContainerImages: placeholders.containers,
 			CronImages:      placeholders.cron,
@@ -230,12 +230,12 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		})
 		if err != nil {
 			checking.Fail()
-			return deployfile.FormatError(err)
+			return appfile.FormatError(err)
 		}
 	}
 	if err := orch.CheckOnCluster(ctx, checked); err != nil {
 		checking.Fail()
-		return deployfile.FormatError(err)
+		return appfile.FormatError(err)
 	}
 	checking.Done()
 
@@ -243,14 +243,14 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	run, err := spec.Resolve(deployfile.ResolveInput{
+	run, err := spec.Resolve(appfile.ResolveInput{
 		Domain:          d.Cluster.Domain,
 		ContainerImages: images.containers,
 		CronImages:      images.cron,
 		Secrets:         secrets,
 	})
 	if err != nil {
-		return deployfile.FormatError(err)
+		return appfile.FormatError(err)
 	}
 	tell, end := telling(r, func(step orchestrator.Step) string {
 		switch step {
@@ -266,7 +266,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	err = orch.Deploy(ctx, run, tell)
 	end(err)
 	if err != nil {
-		return deployfile.FormatError(err)
+		return appfile.FormatError(err)
 	}
 	if err := keepRunning(ctx, cp, cpClient, images); err != nil {
 		return err
@@ -326,7 +326,7 @@ type builtImages struct {
 	cron       map[string]string
 }
 
-func placeholderImages(spec *deployfile.File) builtImages {
+func placeholderImages(spec *appfile.File) builtImages {
 	var images builtImages
 	repo := registry.Name + "/" + repository(spec.Ref.Project, spec.Ref.Environment, spec.Ref.Name)
 	if len(spec.ContainerBuilds) > 0 {
@@ -348,14 +348,14 @@ func repository(project, environment, app string) string {
 	return project + "/" + environment + "/" + app
 }
 
-func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, spec *deployfile.File, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (builtImages, error) {
+func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, spec *appfile.File, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (builtImages, error) {
 	type job struct {
 		repo, label string
-		build       deployfile.Build
+		build       appfile.Build
 	}
 	var jobs []job
 	baseRepo := repository(spec.Ref.Project, spec.Ref.Environment, spec.Ref.Name)
-	addJobs := func(builds map[string]deployfile.Build, prefix string) {
+	addJobs := func(builds map[string]appfile.Build, prefix string) {
 		for _, name := range slices.Sorted(maps.Keys(builds)) {
 			b := builds[name]
 			if !slices.ContainsFunc(jobs, func(j job) bool { return j.build == b }) {
@@ -373,7 +373,7 @@ func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, sp
 	if err != nil {
 		return builtImages{}, err
 	}
-	built := map[deployfile.Build]string{}
+	built := map[appfile.Build]string{}
 	for _, j := range jobs {
 		ref, err := buildAndPush(ctx, env, r, j.repo, j.label, j.build, arches, cp, cpClient)
 		if err != nil {
@@ -381,7 +381,7 @@ func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, sp
 		}
 		built[j.build] = ref
 	}
-	resolve := func(builds map[string]deployfile.Build) map[string]string {
+	resolve := func(builds map[string]appfile.Build) map[string]string {
 		if len(builds) == 0 {
 			return nil
 		}
@@ -592,7 +592,7 @@ func resolveDeploySecretStore(env Env, d *clusterdir.Dir, appRef model.AppRef, o
 	}
 }
 
-func readSecrets(env Env, cmd *cli.Command, resolved deploySecretStore, refs []deployfile.SecretRef) (map[string]string, error) {
+func readSecrets(env Env, cmd *cli.Command, resolved deploySecretStore, refs []appfile.SecretRef) (map[string]string, error) {
 	if len(refs) == 0 {
 		return nil, nil
 	}
@@ -633,7 +633,7 @@ func readSecrets(env Env, cmd *cli.Command, resolved deploySecretStore, refs []d
 
 const buildDirPrefix = "mooctl-build-"
 
-func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label string, build deployfile.Build, arches []string, cp clusterdir.Node, cpClient remote) (string, error) {
+func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label string, build appfile.Build, arches []string, cp clusterdir.Node, cpClient remote) (string, error) {
 	docker := buildx.Docker{Path: env.Docker}
 	daemon, err := docker.Check(ctx)
 	if err != nil {
@@ -766,7 +766,7 @@ var railpackVersion = regexp.MustCompile(`v?([0-9]+\.[0-9]+\.[0-9]+)`)
 func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[string]string, error) {
 	railpack := cmp.Or(env.Railpack, "railpack")
 	if _, err := exec.LookPath(railpack); err != nil {
-		return "", nil, fmt.Errorf("there is no %s command, which builds apps whose deploy.yaml says railpack; install it from https://railpack.com", railpack)
+		return "", nil, fmt.Errorf("there is no %s command, which builds apps whose app.yaml says railpack; install it from https://railpack.com", railpack)
 	}
 	out, err := exec.CommandContext(ctx, railpack, "--version").Output()
 	if err != nil {

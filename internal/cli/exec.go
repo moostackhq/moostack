@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,7 +15,7 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/term"
 
-	"github.com/moostackhq/moostack/internal/deployfile"
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -38,7 +36,7 @@ func (e *ExitError) Error() string {
 func execCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      "exec",
-		Usage:     "run a command in a running replica of the app in the current directory, as its deploy.yaml names it; with an environment, deploy.<environment>.yaml is merged onto it first",
+		Usage:     "run a command in a running replica of the app in the current directory, as its app.yaml names it; with an environment, app.<environment>.yaml is merged onto it first",
 		ArgsUsage: "[environment] [-- command [args...]]",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "container", Usage: "container name to target"},
@@ -373,9 +371,9 @@ func runExec(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 
-	ref, err := deployfile.ReadRef(env.dir(), inv.environment)
+	ref, err := appfile.ReadRef(env.dir(), inv.environment)
 	if err != nil {
-		return execNotHere(err, inv.environment)
+		return notHere(err, env.dir(), "exec", inv.environment, "commands in the default environment go after --")
 	}
 
 	d, err := openCluster(env, cmd)
@@ -454,20 +452,6 @@ func runExec(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 	}
 	return mapped
-}
-
-func execNotHere(err error, environment string) error {
-	var missing *fs.PathError
-	if !errors.As(err, &missing) || !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	switch filepath.Base(missing.Path) {
-	case deployfile.FileName:
-		return fmt.Errorf("there is no %s here; run mooctl exec in the app's directory", deployfile.FileName)
-	case deployfile.EnvironmentFileName(environment):
-		return fmt.Errorf("there is no %s here (commands in the default environment go after --)", deployfile.EnvironmentFileName(environment))
-	}
-	return err
 }
 
 func interruptedCode(ctx context.Context) (int, bool) {

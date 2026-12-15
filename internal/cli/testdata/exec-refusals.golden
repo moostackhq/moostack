@@ -19,12 +19,12 @@ Error: the environment named is empty
 # missing command without separator
 $ mooctl exec 
 Error: give a command after --
-# missing deploy.yaml
+# missing app.yaml
 $ mooctl exec -- true
-Error: there is no deploy.yaml here; run mooctl exec in the app's directory
-# missing deploy.env.yaml
+Error: there is no app.yaml here; run mooctl exec in the app's directory
+# missing app.env.yaml
 $ mooctl exec sh -- true
-Error: there is no deploy.sh.yaml here (commands in the default environment go after --)
+Error: there is no app.sh.yaml here (commands in the default environment go after --)
 # missing app
 $ mooctl exec -- true
 Error: there is no app ghost on prod

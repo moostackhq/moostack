@@ -24,8 +24,8 @@ import (
 	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/deployfile"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
@@ -722,7 +722,7 @@ containers:
       files: /files
     rolling: true
 `)
-		if err := os.WriteFile(filepath.Join(appDir, "deploy.prod.yaml"), []byte(`environment: prod
+		if err := os.WriteFile(filepath.Join(appDir, "app.prod.yaml"), []byte(`environment: prod
 containers:
   web:
     rolling: false
@@ -1222,19 +1222,19 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				{Name: "c3", Schedule: "0 5 * * *"},
 			},
 		}
-		spec := &deployfile.File{
+		spec := &appfile.File{
 			Ref: preview.Ref(),
 			Dir: "/work",
-			ContainerBuilds: map[string]deployfile.Build{
+			ContainerBuilds: map[string]appfile.Build{
 				"worker": {Railpack: "/work/app\n  Secrets: none"},
 			},
 			CronFrom: map[string]string{
 				"c2": "web\x1b[35m\n  ForgedFrom: 1",
 			},
-			CronBuilds: map[string]deployfile.Build{
+			CronBuilds: map[string]appfile.Build{
 				"c3": {Railpack: "/work/rp\x1b[36m\n  ForgedCronBuild: 1"},
 			},
-			Secrets: []deployfile.SecretRef{
+			Secrets: []appfile.SecretRef{
 				{Name: "STRIPE", StoreKey: "PROD_KEY\x1b[31m\n  ForgedSecret: 1"},
 			},
 		}
@@ -1272,7 +1272,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			Project: "acme", Environment: "main", Name: "shop",
 			Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
 		}
-		noVols := &deployfile.File{Ref: noVolsApp.Ref()}
+		noVols := &appfile.File{Ref: noVolsApp.Ref()}
 		if got := formatDeployPlan("prod", noVols, noVolsApp, false, ""); strings.Contains(got, "Volumes:") {
 			t.Errorf("plan with no volumes unexpectedly included Volumes section:\n%s", got)
 		}
@@ -1284,9 +1284,9 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				{Name: "api", Image: "api:1", Replicas: 1, Volumes: []model.Volume{{Name: "uploads", Path: "/srv/uploads"}}},
 			},
 		}
-		shared := &deployfile.File{
+		shared := &appfile.File{
 			Ref: sharedApp.Ref(),
-			Secrets: []deployfile.SecretRef{
+			Secrets: []appfile.SecretRef{
 				{Name: "DB_PASSWORD", StoreKey: "DB_PASSWORD"},
 				{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"},
 			},
@@ -1682,7 +1682,7 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 			{Name: "www", Host: "www.shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 		},
 	}
-	spec := &deployfile.File{Ref: app.Ref()}
+	spec := &appfile.File{Ref: app.Ref()}
 	withDomain := formatDeployPlan("prod", spec, app, false, "")
 	wantWithDomain := "Plan for cluster prod:\n" +
 		"  Action: create app acme/main/shop\n" +
@@ -1720,7 +1720,7 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 		Project: "acme", Environment: "main", Name: "worker", Domain: "c1.example.com",
 		Containers: []model.Container{{Name: "worker", Image: "alpine", Replicas: 1}},
 	}
-	noRoutes := &deployfile.File{Ref: noRoutesApp.Ref()}
+	noRoutes := &appfile.File{Ref: noRoutesApp.Ref()}
 	if got := formatDeployPlan("prod", noRoutes, noRoutesApp, false, ""); strings.Contains(got, "Routes:") {
 		t.Errorf("formatDeployPlan without routes unexpectedly printed Routes:\n%s", got)
 	}
@@ -1740,11 +1740,11 @@ func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
 			{Name: "sync", Schedule: "0 5 * * *"},
 		},
 	}
-	spec := &deployfile.File{
+	spec := &appfile.File{
 		Ref:      app.Ref(),
 		Dir:      "/work",
 		CronFrom: map[string]string{"cleanup": "web"},
-		CronBuilds: map[string]deployfile.Build{
+		CronBuilds: map[string]appfile.Build{
 			"report": {Dockerfile: "/work/report"},
 			"sync":   {Railpack: "/work/sync"},
 		},
@@ -1767,7 +1767,7 @@ func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
 		Project: "acme", Environment: "main", Name: "nightly",
 		Cron: []model.Cron{{Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *"}},
 	}
-	cronOnly := &deployfile.File{Ref: cronOnlyApp.Ref()}
+	cronOnly := &appfile.File{Ref: cronOnlyApp.Ref()}
 	gotCronOnly := formatDeployPlan("prod", cronOnly, cronOnlyApp, false, "")
 	if strings.Contains(gotCronOnly, "Containers:") || !strings.Contains(gotCronOnly, "  Cron:\n    - backup: image alpine:3, schedule \"0 2 * * *\"\n") {
 		t.Errorf("cronOnly plan =\n%s", gotCronOnly)
@@ -1785,9 +1785,9 @@ func TestFormatDeployPlanRemappedSecretsGolden(t *testing.T) {
 			{Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
 		},
 	}
-	spec := &deployfile.File{
+	spec := &appfile.File{
 		Ref: app.Ref(),
-		Secrets: []deployfile.SecretRef{
+		Secrets: []appfile.SecretRef{
 			{Name: "DB_PASSWORD", StoreKey: "DB_PASSWORD"},
 			{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"},
 		},

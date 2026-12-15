@@ -75,9 +75,9 @@ Waiting for web to be ready...
   worker: 1 of 1 running
 Deployed web to prod
 $ mooctl deploy dev
-Error: there is no deploy.dev.yaml here
+Error: there is no app.dev.yaml here
 $ mooctl deploy web
-Error: there is no deploy.web.yaml here
+Error: there is no app.web.yaml here
 $ mooctl deploy Prod
 Error: environment: "Prod" may hold only lowercase letters, digits and hyphens
 $ mooctl deploy ../prod
@@ -87,7 +87,7 @@ Error: the environment named is empty
 $ mooctl deploy prod staging
 Error: mooctl deploy takes 1 argument, not 2; see --help
 $ mooctl deploy dev
-Error: <app>/deploy.dev.yaml: project: deploy.yaml gives it
+Error: <app>/app.dev.yaml: project: app.yaml gives it
 $ mooctl deploy 
 Deploying web to prod
 Connecting to prod...
@@ -105,16 +105,16 @@ Waiting for web to be ready...
   worker: 1 of 1 running
 Deployed web to prod
 $ mooctl deploy dev
-Error: <app>/deploy.yaml with deploy.dev.yaml: proxy: worker: to: container worker has no port
+Error: <app>/app.yaml with app.dev.yaml: proxy: worker: to: container worker has no port
 $ mooctl deploy dev
-Error: <app>/deploy.dev.yaml: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>
+Error: <app>/app.dev.yaml: cluster: an app file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>
 $ mooctl deploy dev
-Error: <app>/deploy.dev.yaml: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>
+Error: <app>/app.dev.yaml: cluster: an app file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>
 $ mooctl deploy 
-Error: <app>/deploy.yaml: project: give the project the app belongs to
+Error: <app>/app.yaml: project: give the project the app belongs to
 $ mooctl deploy prod
-Error: <app>/deploy.yaml: project: give the project the app belongs to
+Error: <app>/app.yaml: project: give the project the app belongs to
 $ mooctl deploy 
-Error: there is no deploy.yaml here; run mooctl deploy in the app's directory
+Error: there is no app.yaml here; run mooctl deploy in the app's directory
 $ mooctl deploy prod
-Error: there is no deploy.yaml here; run mooctl deploy in the app's directory
+Error: there is no app.yaml here; run mooctl deploy in the app's directory

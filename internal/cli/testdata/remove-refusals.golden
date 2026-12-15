@@ -11,10 +11,10 @@ $ mooctl deploy --remove ''
 Error: the environment named is empty
 # in an app on the cluster
 $ mooctl deploy --remove staging
-Error: there is no deploy.staging.yaml here
+Error: there is no app.staging.yaml here
 # in an app on the cluster
 $ mooctl deploy --remove web
-Error: there is no deploy.web.yaml here
+Error: there is no app.web.yaml here
 # in an app on the cluster
 $ mooctl deploy --remove Web;rm
 Error: environment: "Web;rm" may hold only lowercase letters, digits and hyphens
@@ -23,10 +23,10 @@ $ mooctl deploy --remove ../prod
 Error: environment: "../prod" may hold only lowercase letters, digits and hyphens
 # in no app's directory
 $ mooctl deploy --remove 
-Error: there is no deploy.yaml here; run mooctl deploy --remove in the app's directory
+Error: there is no app.yaml here; run mooctl deploy --remove in the app's directory
 # in no app's directory
 $ mooctl deploy --remove prod
-Error: there is no deploy.yaml here; run mooctl deploy --remove in the app's directory
+Error: there is no app.yaml here; run mooctl deploy --remove in the app's directory
 # in an app on the cluster
 $ mooctl deploy --remove prod staging
 Error: mooctl deploy takes 1 argument, not 2; see --help

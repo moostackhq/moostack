@@ -121,7 +121,6 @@ func TestClusterInitCreatesTheDirectoryStoreAndFirstCommit(t *testing.T) {
 	if d.Cluster.Ref != "acme/prod" || d.Cluster.K3s != K3sVersion || d.Cluster.Email != "op@example.com" {
 		t.Errorf("cluster = %+v", d.Cluster)
 	}
-	// cluster init does not create any secret store eagerly.
 	if _, err := os.Stat(filepath.Join(dir, "secrets")); !os.IsNotExist(err) {
 		t.Errorf("unexpected secrets dir after cluster init: %v", err)
 	}
@@ -169,7 +168,7 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	}
 	app := t.TempDir()
 	os.WriteFile(filepath.Join(app, "Dockerfile"), []byte("FROM scratch\n"), 0o644)
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "app.yaml"), []byte("project: acme\nenvironment: main\nname: web\ncontainers: {web: {build: {dockerfile: .}, port: 80}}\n"), 0o644)
 
 	status := func(wd string, args ...string) (string, error) {
 		return mooctl(t, home, wd, append(args, "cluster", "status")...)
@@ -205,9 +204,9 @@ func TestWhichClusterACommandActsOn(t *testing.T) {
 	if out, err := status(home); err != nil || !strings.Contains(out, "Cluster prod") {
 		t.Errorf("the active cluster: %v\n%s", err, out)
 	}
-	os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: acme/staging\nname: web\n"), 0o644)
+	os.WriteFile(filepath.Join(app, "app.yaml"), []byte("project: acme\nenvironment: main\ncluster: acme/staging\nname: web\n"), 0o644)
 	if out, err := status(app); err != nil || !strings.Contains(out, "Cluster prod") {
-		t.Errorf("cluster status ignores deploy.yaml even with legacy cluster key: %v\n%s", err, out)
+		t.Errorf("cluster status ignores app.yaml even with legacy cluster key: %v\n%s", err, out)
 	}
 	if out, err := status(home, "-c", "acme/staging"); err != nil || !strings.Contains(out, "Cluster acme/staging") {
 		t.Errorf("-c over the active cluster: %v\n%s", err, out)
@@ -801,7 +800,7 @@ func TestCommandsIgnoreDeployYamlClusterKey(t *testing.T) {
 		}
 	}
 	app := t.TempDir()
-	if err := os.WriteFile(filepath.Join(app, "deploy.yaml"), []byte("project: acme\nenvironment: main\ncluster: staging\nname: web\ncontainers: {web: {image: nginx}}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(app, "app.yaml"), []byte("project: acme\nenvironment: main\ncluster: staging\nname: web\ncontainers: {web: {image: nginx}}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -820,9 +819,9 @@ func TestCommandsIgnoreDeployYamlClusterKey(t *testing.T) {
 	if _, err := mooctl(t, home, app, "--key", key, "secret", "view", "cluster"); err != nil {
 		t.Errorf("secret view from app dir: %v", err)
 	}
-	for _, args := range [][]string{{"deploy"}, {"deploy", "--remove"}, {"logs"}} {
-		if _, err := mooctl(t, home, app, args...); err == nil || !strings.Contains(err.Error(), "a deploy file doesn't name a cluster") {
-			t.Errorf("%v with cluster in deploy.yaml: %v, want refusal", args, err)
+	for _, args := range [][]string{{"deploy"}, {"deploy", "--remove"}, {"logs"}, {"exec", "--", "true"}} {
+		if _, err := mooctl(t, home, app, args...); err == nil || !strings.Contains(err.Error(), "an app file doesn't name a cluster") {
+			t.Errorf("%v with cluster in app.yaml: %v, want refusal", args, err)
 		}
 	}
 }

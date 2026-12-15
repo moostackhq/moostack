@@ -14,8 +14,8 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/deployfile"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/terminal"
@@ -266,7 +266,7 @@ func formatNodeRemovePlan(p nodeRemovePlan) string {
 	return b.String()
 }
 
-func buildSourceLabel(baseDir string, b deployfile.Build) string {
+func buildSourceLabel(baseDir string, b appfile.Build) string {
 	kind, path := "dockerfile", b.Dockerfile
 	if b.Railpack != "" {
 		kind, path = "railpack", b.Railpack
@@ -279,7 +279,7 @@ func buildSourceLabel(baseDir string, b deployfile.Build) string {
 	return "build " + kind + " " + tui.Clean(path)
 }
 
-func formatDeployPlan(ref string, spec *deployfile.File, preview model.App, updating bool, secretStoreLabel string) string {
+func formatDeployPlan(ref string, spec *appfile.File, preview model.App, updating bool, secretStoreLabel string) string {
 	var b strings.Builder
 	action := "create"
 	if updating {

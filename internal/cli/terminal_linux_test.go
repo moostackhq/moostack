@@ -931,7 +931,7 @@ func TestDeployRollbackAndSecondInterruptOnRealTerminal(t *testing.T) {
 			if err := New(fakeEnvFor(cluster, home, &bytes.Buffer{})).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 				t.Fatalf("v1 deploy: %v", err)
 			}
-			if err := os.WriteFile("deploy.yaml", []byte("name: shop\nproject: acme\nenvironment: main\ncontainers:\n  web:\n    image: nginx:2\n    port: 8080\n"), 0o644); err != nil {
+			if err := os.WriteFile("app.yaml", []byte("name: shop\nproject: acme\nenvironment: main\ncontainers:\n  web:\n    image: nginx:2\n    port: 8080\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			cluster.orch.FailRollout = map[model.AppRef]error{ref: errors.New("rollout failed")}
@@ -967,7 +967,7 @@ func TestDeployRollbackAndSecondInterruptOnRealTerminal(t *testing.T) {
 		if err := New(fakeEnvFor(cluster, home, &bytes.Buffer{})).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 			t.Fatalf("v1 deploy: %v", err)
 		}
-		if err := os.WriteFile("deploy.yaml", []byte("name: shop\nproject: acme\nenvironment: main\ncontainers:\n  web:\n    image: nginx:2\n    port: 8080\n"), 0o644); err != nil {
+		if err := os.WriteFile("app.yaml", []byte("name: shop\nproject: acme\nenvironment: main\ncontainers:\n  web:\n    image: nginx:2\n    port: 8080\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		inWait := make(chan struct{})
@@ -1477,7 +1477,7 @@ func TestRemovingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut
 			"  Consequences:\n" +
 			"    - drain node and uninstall k3s from root@h2\n" +
 			"    - remove node2 from cluster and cluster directory\n"
-		node = nodePlan + "✓ Checking prod\n"
+		node            = nodePlan + "✓ Checking prod\n"
 		nodeUnreachable = "Removing node2 from prod\n✓ Connecting to prod\n" +
 			"Plan for cluster prod:\n" +
 			"  Action: remove node\n" +

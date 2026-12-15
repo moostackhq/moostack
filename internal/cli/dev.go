@@ -14,8 +14,8 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/deployfile"
 	"github.com/moostackhq/moostack/internal/interrupt"
 )
 
@@ -122,7 +122,7 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 	}
-	image, err := buildAndPush(ctx, env, r, consoleRepository, "the console", deployfile.Build{Dockerfile: build}, []string{cp.Architecture}, cp, cpClient)
+	image, err := buildAndPush(ctx, env, r, consoleRepository, "the console", appfile.Build{Dockerfile: build}, []string{cp.Architecture}, cp, cpClient)
 	if err != nil {
 		return err
 	}

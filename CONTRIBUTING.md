@@ -20,10 +20,10 @@ Open an issue if Moostack ever:
 
 - Leaves a cluster in a broken or partial state after a failed or interrupted command.
 - Drops traffic during a rolling deploy or node drain.
-- Mishandles `deploy.yaml` overrides or secrets.
+- Mishandles `app.yaml` overrides or secrets.
 - Prints a misleading error message.
 
-Include what you expected, what happened, a sanitized `deploy.yaml` if relevant, and the full output.
+Include what you expected, what happened, a sanitized `app.yaml` if relevant, and the full output.
 
 ### Bugs
 

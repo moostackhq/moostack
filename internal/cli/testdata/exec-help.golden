@@ -1,0 +1,18 @@
+NAME:
+   mooctl exec - run a command in a running replica of the app in the current directory, as its app.yaml names it; with an environment, app.<environment>.yaml is merged onto it first
+
+USAGE:
+   mooctl exec [options] [environment] [-- command [args...]]
+
+OPTIONS:
+   --container string  container name to target
+   --instance string   instance name to target
+   --tty               allocate a remote pseudo-terminal
+   --no-tty, -T        disable allocating a remote pseudo-terminal
+   --no-stdin          do not attach local stdin to the remote command
+   --help, -h          show help
+
+GLOBAL OPTIONS:
+   --cluster string, -c string  the cluster ref, name or prefix/name; without it, the active cluster
+   --dir string, -C string      the cluster directory, instead of the one the cluster ref names (env: MOOCTL_DIR)
+   --key string                 the private key file to read the secret store with, instead of ~/.config/moostack/keys.txt and ~/.ssh (env: MOOCTL_KEY_FILE; inline key: MOOCTL_KEY)

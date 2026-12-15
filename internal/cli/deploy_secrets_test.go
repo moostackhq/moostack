@@ -15,7 +15,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 	t.Run("in-repo secrets.<env>.enc.yaml auto-resolves and never falls back to cluster.enc.yaml", func(t *testing.T) {
 		c, home := deployingProd(t)
 		key := filepath.Join(home, "id_ed25519")
-		// Put a secret in the isolated cluster store; deploy must NEVER read it.
 		if out, err := mooctl(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster"); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
@@ -25,12 +24,11 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 
 		appDir := t.TempDir()
 		writeApp(t, appDir, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      DB_PASS: \"${secrets.DB_PASS}\"\n")
-		if err := os.WriteFile(filepath.Join(appDir, "deploy.staging.yaml"), []byte("environment: staging\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(appDir, "app.staging.yaml"), []byte("environment: staging\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		t.Chdir(appDir)
 
-		// Without any app store, deploy fails closed BEFORE dialing nodes even though cluster.enc.yaml has DB_PASS.
 		beforeRuns := len(c.runs)
 		var stderr bytes.Buffer
 		env := fakeEnvFor(c, home, &stderr)
@@ -45,7 +43,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 			t.Errorf("missing store error lacks both init hints: %v", err)
 		}
 
-		// Create in-repo secrets.staging.enc.yaml and deploy cleanly.
 		if _, errOut, err := runMooctlSplit(t, home, appDir, "--key", key, "secret", "init", "secrets.staging.enc.yaml"); err != nil {
 			t.Fatalf("init in-repo: %v\n%s", err, errOut)
 		}
@@ -63,7 +60,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 			t.Errorf("deployed DB_PASS = %q, want in-repo-pass", got)
 		}
 
-		// Adding the cluster-dir store too creates two-place ambiguity -> refused BEFORE dialing nodes!
 		if _, errOut, err := runMooctlSplit(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster:acme/staging/shop"); err != nil {
 			t.Fatalf("init cluster app store: %v\n%s", err, errOut)
 		}
@@ -80,7 +76,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 			t.Errorf("ambiguous deploy dialed cluster nodes before refusing")
 		}
 
-		// Passing --secrets disambiguates to the cluster-dir store (and overrides MOOCTL_SECRETS).
 		t.Setenv("MOOCTL_SECRETS", "secrets.staging.enc.yaml")
 		stderr.Reset()
 		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y", "--secrets", "cluster:acme/staging/shop", "staging"}); err != nil {
@@ -119,7 +114,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 			t.Errorf("refused --secrets/MOOCTL_SECRETS dialed cluster nodes")
 		}
 
-		// Valid --secrets on a zero-secret deploy does NOT require the store to exist and deploys cleanly.
 		t.Setenv("MOOCTL_SECRETS", "nonexistent-monorepo.enc.yaml")
 		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 			t.Fatalf("zero-secret deploy with valid --secrets failed: %v\n%s", err, stderr.String())
@@ -158,7 +152,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 			t.Errorf("SHARED = %q", got)
 		}
 
-		// Cross-app cluster store override (--secrets cluster:other/env/shared).
 		if _, errOut, err := runMooctlSplit(t, home, appDir, "-c", "prod", "--key", key, "secret", "init", "cluster:other/env/shared"); err != nil {
 			t.Fatalf("%v\n%s", err, errOut)
 		}
@@ -183,7 +176,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 		key := filepath.Join(home, "id_ed25519")
 		clusterDir := filepath.Join(home, "clusters", "default", "prod")
 
-		// Create isolated cluster store with INFRA_TOKEN.
 		if _, errOut, err := runMooctlSplit(t, home, home, "-c", "prod", "--key", key, "secret", "init", "cluster"); err != nil {
 			t.Fatalf("%v\n%s", err, errOut)
 		}
@@ -191,7 +183,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 			t.Fatalf("%v\n%s", err, errOut)
 		}
 
-		// Plant a git-committable symlink from app store -> ../../cluster.enc.yaml.
 		appStoreDir := filepath.Join(clusterDir, "secrets", "acme", "main")
 		if err := os.MkdirAll(appStoreDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -217,13 +208,11 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 		}
 		_ = os.Remove(symStore)
 
-		// --remove combined with --secrets must be refused.
 		err = New(fakeEnvFor(c, home, &bytes.Buffer{})).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "--remove", "-y", "--secrets", "cluster"})
 		if err == nil || !strings.Contains(err.Error(), "--secrets cannot be combined with --remove") {
 			t.Errorf("--remove --secrets = %v", err)
 		}
 
-		// Merge conflict markers in secret store refused during deploy.
 		if err := os.WriteFile(filepath.Join(appDir, "secrets.main.enc.yaml"), []byte("<<<<<<< HEAD\nversion: 1\n=======\nversion: 1\n>>>>>>> main\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -235,7 +224,7 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 
 		// Merged environment key differing from CLI environment filename selects secrets.<merged-env>.enc.yaml.
 		writeApp(t, appDir, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      API_KEY: \"${secrets.API_KEY}\"\n")
-		if err := os.WriteFile(filepath.Join(appDir, "deploy.preview.yaml"), []byte("environment: staging\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(appDir, "app.preview.yaml"), []byte("environment: staging\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if _, errOut, err := runMooctlSplit(t, home, appDir, "--key", key, "secret", "init", "secrets.staging.enc.yaml"); err != nil {
@@ -256,7 +245,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 			t.Errorf("merged env API_KEY = %q, want merged-env-secret", got)
 		}
 
-		// Missing space-containing StoreKey is quoted in hint.
 		writeApp(t, appDir, "name: shop\nsecrets:\n  TOK: \"FOO BAR\"\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      TOK: \"${secrets.TOK}\"\n")
 		err = New(fakeEnvFor(c, home, &bytes.Buffer{})).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y", "preview"})
 		if err == nil || !strings.Contains(err.Error(), `secret set secrets.staging.enc.yaml "FOO BAR"`) {
@@ -278,7 +266,6 @@ func TestDeployTwoPlaceResolutionOverridesAndZeroSecrets(t *testing.T) {
 			t.Fatalf("%v\n%s", err, errOut)
 		}
 
-		// During confirmPlan, another operator pushes cluster:acme/main/shop to the remote, introducing ambiguity!
 		var asked bytes.Buffer
 		pt := &probeTerminal{
 			out: &asked,

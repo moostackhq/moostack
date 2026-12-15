@@ -9,7 +9,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	"github.com/moostackhq/moostack/internal/deployfile"
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
@@ -17,7 +17,7 @@ import (
 func logsCommand(env Env) *cli.Command {
 	return &cli.Command{
 		Name:      "logs",
-		Usage:     "print the logs of the pods of the app in the current directory, as its deploy.yaml names it; with an environment, deploy.<environment>.yaml is merged onto it first",
+		Usage:     "print the logs of the pods of the app in the current directory, as its app.yaml names it; with an environment, app.<environment>.yaml is merged onto it first",
 		ArgsUsage: "[environment]",
 		Flags: []cli.Flag{
 			&cli.BoolFlag{Name: "follow", Aliases: []string{"f"}, Usage: "keep printing new lines"},
@@ -35,9 +35,9 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	ref, err := deployfile.ReadRef(env.dir(), environment)
+	ref, err := appfile.ReadRef(env.dir(), environment)
 	if err != nil {
-		return notHere(err, "logs", environment)
+		return notHere(err, env.dir(), "logs", environment, "")
 	}
 	app := ref.Name
 	tail := cmd.Int("tail")

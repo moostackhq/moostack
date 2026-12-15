@@ -62,7 +62,7 @@ func TestDeployRemove(t *testing.T) {
 func TestDeployRemoveUsesActiveClusterOrCFlagAndRefusesClusterInDeployFile(t *testing.T) {
 	c, home := deployingProd(t)
 	appIn(t, twoHosts)
-	os.WriteFile("deploy.staging.yaml", []byte("cluster: nowhere\n"), 0o644)
+	os.WriteFile("app.staging.yaml", []byte("cluster: nowhere\n"), 0o644)
 	run := func(args ...string) (string, error) {
 		var out bytes.Buffer
 		env := fakeEnvFor(c, home, &out)
@@ -72,7 +72,7 @@ func TestDeployRemoveUsesActiveClusterOrCFlagAndRefusesClusterInDeployFile(t *te
 	if out, err := run("deploy", "-y"); err != nil {
 		t.Fatalf("deploy: %v\n%s", err, out)
 	}
-	if out, err := run("deploy", "--remove", "staging"); err == nil || !strings.Contains(err.Error(), "deploy.staging.yaml: cluster:") {
+	if out, err := run("deploy", "--remove", "staging"); err == nil || !strings.Contains(err.Error(), "app.staging.yaml: cluster:") {
 		t.Errorf("deploy --remove staging with cluster key: %v, want cluster refusal\n%s", err, out)
 	}
 	if out, err := run("-c", "nowhere", "deploy", "--remove"); err == nil || !strings.Contains(err.Error(), "there is no cluster directory at") || !strings.Contains(err.Error(), "nowhere") {
@@ -106,12 +106,12 @@ func TestDeployRemoveRefusesWhatIsNoAppBeforeItRemovesAnything(t *testing.T) {
 		{other, nil, "there is no app other on prod", true},
 		{other, []string{"prod"}, "there is no app other on prod", true},
 		{web, []string{""}, "the environment named is empty", false},
-		{web, []string{"staging"}, "there is no deploy.staging.yaml here", false},
-		{web, []string{"web"}, "there is no deploy.web.yaml here", false},
+		{web, []string{"staging"}, "there is no app.staging.yaml here", false},
+		{web, []string{"web"}, "there is no app.web.yaml here", false},
 		{web, []string{"Web;rm"}, `environment: "Web;rm" may hold only lowercase letters, digits and hyphens`, false},
 		{web, []string{"../prod"}, `environment: "../prod" may hold only lowercase letters, digits and hyphens`, false},
-		{home, nil, "there is no deploy.yaml here; run mooctl deploy --remove in the app's directory", false},
-		{home, []string{"prod"}, "there is no deploy.yaml here; run mooctl deploy --remove in the app's directory", false},
+		{home, nil, "there is no app.yaml here; run mooctl deploy --remove in the app's directory", false},
+		{home, []string{"prod"}, "there is no app.yaml here; run mooctl deploy --remove in the app's directory", false},
 		{web, []string{"prod", "staging"}, "mooctl deploy takes 1 argument, not 2; see --help", false},
 	} {
 		t.Chdir(tc.in)

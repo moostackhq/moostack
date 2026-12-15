@@ -1,4 +1,4 @@
-package deployfile_test
+package appfile_test
 
 import (
 	"maps"
@@ -10,7 +10,7 @@ import (
 	"testing"
 	"testing/quick"
 
-	"github.com/moostackhq/moostack/internal/deployfile"
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/model"
 )
 
@@ -19,7 +19,7 @@ func TestWiringInterpolationEscapingAndAllowedFields(t *testing.T) {
 		dir := appFiles(t, map[string]string{
 			"Dockerfile":        "FROM scratch\n",
 			"report/Dockerfile": "FROM scratch\n",
-			deployfile.FileName: `version: "1.0"
+			appfile.FileName: `version: "1.0"
 project: shop
 environment: staging
 name: store
@@ -100,12 +100,12 @@ proxy:
 `,
 		})
 
-		spec, err := deployfile.Read(dir, "")
+		spec, err := appfile.Read(dir, "")
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
 
-		wantSecrets := []deployfile.SecretRef{
+		wantSecrets := []appfile.SecretRef{
 			{Name: "DB_PASS", StoreKey: "SHOP_STAGING_DB_PASS"},
 			{Name: "RAW_DOLLAR_KEY", StoreKey: "raw/$$literal/${not_interpolated}"},
 			{Name: "SENTRY_DSN", StoreKey: "SENTRY_DSN"},
@@ -137,13 +137,13 @@ proxy:
 			t.Errorf("cron images = %q, %q; want img/web:1, img/ping:1", checkApp.Cron[0].Image, checkApp.Cron[1].Image)
 		}
 
-		if _, err := spec.Resolve(deployfile.ResolveInput{Domain: ""}); err == nil ||
+		if _, err := spec.Resolve(appfile.ResolveInput{Domain: ""}); err == nil ||
 			!strings.Contains(err.Error(), "mooctl cluster domain") ||
 			!strings.Contains(err.Error(), `${proxy.site.host}`) {
 			t.Errorf("Resolve without domain = %v, want missing cluster domain refusal", err)
 		}
 
-		preUnlock, err := spec.Resolve(deployfile.ResolveInput{
+		preUnlock, err := spec.Resolve(appfile.ResolveInput{
 			Domain:          "c1.example.com",
 			ContainerImages: map[string]string{"web": "img/web:1"},
 			CronImages:      map[string]string{"health-ping": "img/ping:1"},
@@ -177,16 +177,16 @@ proxy:
 			t.Errorf("health-ping command = %q, want %q", got, want)
 		}
 
-		resolved, err := spec.Resolve(deployfile.ResolveInput{
+		resolved, err := spec.Resolve(appfile.ResolveInput{
 			Domain:          "c1.example.com",
 			ContainerImages: map[string]string{"web": "img/web:1"},
 			CronImages:      map[string]string{"health-ping": "img/ping:1"},
 			Secrets: map[string]string{
-				"SHOP_STAGING_DB_PASS":                "p@ss$${word}${secrets.SENTRY_DSN}",
-				"SHOP_STAGING_STRIPE_KEY":             "sk_test_123",
-				"SHOP_STAGING_WEBHOOK_SECRET":         "whsec_${environment}$$1",
-				"SENTRY_DSN":                          "",
-				"raw/$$literal/${not_interpolated}":   "rawval",
+				"SHOP_STAGING_DB_PASS":              "p@ss$${word}${secrets.SENTRY_DSN}",
+				"SHOP_STAGING_STRIPE_KEY":           "sk_test_123",
+				"SHOP_STAGING_WEBHOOK_SECRET":       "whsec_${environment}$$1",
+				"SENTRY_DSN":                        "",
+				"raw/$$literal/${not_interpolated}": "rawval",
 			},
 		})
 		if err != nil {
@@ -236,7 +236,7 @@ proxy:
 
 	t.Run("post-merge evaluation and unused secret refusal across environments", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: `project: shop
+			appfile.FileName: `project: shop
 environment: staging
 name: store
 secrets:
@@ -263,7 +263,7 @@ proxy:
     default_host: true
     to: web
 `,
-			"deploy.prod.yaml": `environment: prod
+			"app.prod.yaml": `environment: prod
 secrets:
   STRIPE_KEY: SHOP_PROD_STRIPE_KEY
   STAGING_SEED_TOKEN: null
@@ -278,17 +278,17 @@ proxy:
     default_host: null
     host: shop.example.com
 `,
-			"deploy.forgot.yaml": `environment: prod
+			"app.forgot.yaml": `environment: prod
 secrets:
   STRIPE_KEY: SHOP_PROD_STRIPE_KEY
 cron:
   staging-seed: null
 `,
-			"deploy.typo.yaml": `environment: prod
+			"app.typo.yaml": `environment: prod
 secrets:
   STRIPE_KYE: SHOP_PROD_STRIPE_KEY
 `,
-			"deploy.unsetenv.yaml": `environment: prod
+			"app.unsetenv.yaml": `environment: prod
 containers:
   web:
     env:
@@ -298,15 +298,15 @@ cron:
 `,
 		})
 
-		prod, err := deployfile.Read(dir, "prod")
+		prod, err := appfile.Read(dir, "prod")
 		if err != nil {
 			t.Fatalf("Read(prod): %v", err)
 		}
-		wantSecrets := []deployfile.SecretRef{{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"}}
+		wantSecrets := []appfile.SecretRef{{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"}}
 		if !slices.Equal(prod.Secrets, wantSecrets) {
 			t.Errorf("prod secrets = %+v, want %+v", prod.Secrets, wantSecrets)
 		}
-		app, err := prod.Resolve(deployfile.ResolveInput{
+		app, err := prod.Resolve(appfile.ResolveInput{
 			Secrets: map[string]string{"SHOP_PROD_STRIPE_KEY": "sk_live_1"},
 		})
 		if err != nil {
@@ -326,7 +326,7 @@ cron:
 			"typo":     "secrets: STRIPE_KYE: not referenced by any container or cron job",
 			"unsetenv": "secrets: STAGING_SEED_TOKEN: not referenced by any container or cron job",
 		} {
-			if _, err := deployfile.Read(dir, envName); err == nil || !strings.Contains(err.Error(), wantSub) {
+			if _, err := appfile.Read(dir, envName); err == nil || !strings.Contains(err.Error(), wantSub) {
 				t.Errorf("Read(%s) = %v, want %q", envName, err, wantSub)
 			}
 		}
@@ -334,11 +334,11 @@ cron:
 
 	t.Run("YAML flow-sequence quoting vs unquoted flow sequence", func(t *testing.T) {
 		quoted := appDir(t, "name: shop\ncontainers: {web: {image: nginx, port: 80}}\ncron: {ping: {image: curl, schedule: '*/5 * * * *', command: [-fsS, \"https://${proxy.site.host}/ready\"]}}\nproxy: {site: {host: shop.example.com, to: web}}\n")
-		spec, err := deployfile.Read(quoted, "")
+		spec, err := appfile.Read(quoted, "")
 		if err != nil {
 			t.Fatalf("quoted flow sequence failed: %v", err)
 		}
-		app, err := spec.Resolve(deployfile.ResolveInput{})
+		app, err := spec.Resolve(appfile.ResolveInput{})
 		if err != nil {
 			t.Fatalf("Resolve: %v", err)
 		}
@@ -347,11 +347,11 @@ cron:
 		}
 
 		block := appDir(t, "name: shop\ncontainers: {web: {image: nginx, port: 80}}\ncron:\n  ping:\n    image: curl\n    schedule: '*/5 * * * *'\n    command:\n      - -fsS\n      - https://${proxy.site.host}/ready\nproxy: {site: {host: shop.example.com, to: web}}\n")
-		specBlock, err := deployfile.Read(block, "")
+		specBlock, err := appfile.Read(block, "")
 		if err != nil {
 			t.Fatalf("block sequence failed: %v", err)
 		}
-		appBlock, err := specBlock.Resolve(deployfile.ResolveInput{})
+		appBlock, err := specBlock.Resolve(appfile.ResolveInput{})
 		if err != nil {
 			t.Fatalf("Resolve(block): %v", err)
 		}
@@ -360,7 +360,7 @@ cron:
 		}
 
 		unquoted := appDir(t, "name: shop\ncontainers: {web: {image: nginx, port: 80}}\ncron: {ping: {image: curl, schedule: '*/5 * * * *', command: [-fsS, https://${proxy.site.host}/ready]}}\nproxy: {site: {host: shop.example.com, to: web}}\n")
-		if _, err := deployfile.Read(unquoted, ""); err == nil {
+		if _, err := appfile.Read(unquoted, ""); err == nil {
 			t.Errorf("unquoted flow sequence with ${...} unexpectedly succeeded")
 		}
 	})
@@ -524,7 +524,7 @@ func TestWiringRefusesSyntaxUnknownNamespacesAndSecretsOutsideEnv(t *testing.T) 
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := deployfile.Read(appDir(t, tc.yaml), "")
+			_, err := appfile.Read(appDir(t, tc.yaml), "")
 			if err == nil {
 				t.Fatalf("Read succeeded, want error containing %q", tc.want)
 			}
@@ -549,28 +549,28 @@ proxy:
     default_host: true
     to: web
 `)
-		spec, err := deployfile.Read(dir, "")
+		spec, err := appfile.Read(dir, "")
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
 		if _, err := spec.AppForCheck(nil, nil); err != nil {
 			t.Fatalf("AppForCheck: %v", err)
 		}
-		_, err = spec.Resolve(deployfile.ResolveInput{Domain: "", Secrets: nil})
+		_, err = spec.Resolve(appfile.ResolveInput{Domain: "", Secrets: nil})
 		if err == nil || !strings.Contains(err.Error(), `containers: web: env: WEBHOOK: "${proxy.site.host}" needs a cluster domain; set one with mooctl cluster domain`) {
 			t.Fatalf("Resolve(Domain=\"\", Secrets=nil) = %v, want missing domain refusal naming WEBHOOK", err)
 		}
-		pre, err := spec.Resolve(deployfile.ResolveInput{Domain: "c1.example.com", Secrets: nil})
+		pre, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com", Secrets: nil})
 		if err != nil {
 			t.Fatalf("Resolve pre-unlock: %v", err)
 		}
 		if got := pre.Containers[0].Env["WEBHOOK"]; !got.Secret || got.Value != "" {
 			t.Errorf("pre-unlock WEBHOOK = %+v, want {Secret: true}", got)
 		}
-		if _, err := spec.Resolve(deployfile.ResolveInput{Domain: "c1.example.com", Secrets: map[string]string{}}); err == nil || !strings.Contains(err.Error(), `missing secret "TOKEN"`) {
+		if _, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com", Secrets: map[string]string{}}); err == nil || !strings.Contains(err.Error(), `missing secret "TOKEN"`) {
 			t.Errorf("Resolve with missing secret = %v, want missing secret error", err)
 		}
-		post, err := spec.Resolve(deployfile.ResolveInput{Domain: "c1.example.com", Secrets: map[string]string{"TOKEN": "s3cr3t"}})
+		post, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com", Secrets: map[string]string{"TOKEN": "s3cr3t"}})
 		if err != nil {
 			t.Fatalf("Resolve post-unlock: %v", err)
 		}
@@ -590,11 +590,11 @@ proxy:
     default_host: true
     to: web
 `)
-		spec, err := deployfile.Read(dir, "")
+		spec, err := appfile.Read(dir, "")
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
-		app, err := spec.Resolve(deployfile.ResolveInput{Domain: ""})
+		app, err := spec.Resolve(appfile.ResolveInput{Domain: ""})
 		if err != nil {
 			t.Fatalf("Resolve(Domain=\"\") for unwired default_host = %v, want nil", err)
 		}
@@ -617,7 +617,7 @@ proxy:
     default_host: true
     to: web
 `)
-		spec, err := deployfile.Read(dir, "")
+		spec, err := appfile.Read(dir, "")
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
@@ -628,10 +628,10 @@ proxy:
 		if checkApp.Containers[0].Healthcheck.Host != "" {
 			t.Errorf("offline healthcheck host = %q, want empty", checkApp.Containers[0].Healthcheck.Host)
 		}
-		if _, err := spec.Resolve(deployfile.ResolveInput{Domain: ""}); err == nil || !strings.Contains(err.Error(), "containers: web: healthcheck: host:") || !strings.Contains(err.Error(), "mooctl cluster domain") {
+		if _, err := spec.Resolve(appfile.ResolveInput{Domain: ""}); err == nil || !strings.Contains(err.Error(), "containers: web: healthcheck: host:") || !strings.Contains(err.Error(), "mooctl cluster domain") {
 			t.Errorf("Resolve without domain = %v, want missing domain error on healthcheck: host", err)
 		}
-		if _, err := spec.Resolve(deployfile.ResolveInput{Domain: "c1.example.com"}); err == nil || !strings.Contains(err.Error(), `containers: web: healthcheck: host: "https://shop-site.c1.example.com" isn't a host name`) {
+		if _, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com"}); err == nil || !strings.Contains(err.Error(), `containers: web: healthcheck: host: "https://shop-site.c1.example.com" isn't a host name`) {
 			t.Errorf("Resolve with domain = %v, want CheckHost refusal", err)
 		}
 	})
@@ -663,17 +663,17 @@ proxy:
 			},
 		} {
 			t.Run(name, func(t *testing.T) {
-				spec, err := deployfile.Read(appDir(t, tc.yaml), "")
+				spec, err := appfile.Read(appDir(t, tc.yaml), "")
 				if err != nil {
 					t.Fatalf("Read: %v", err)
 				}
 				if _, err := spec.AppForCheck(nil, nil); err != nil {
 					t.Fatalf("AppForCheck: %v", err)
 				}
-				if _, err := spec.Resolve(deployfile.ResolveInput{Domain: ""}); err == nil || !strings.Contains(err.Error(), tc.wantField) || !strings.Contains(err.Error(), "mooctl cluster domain") {
+				if _, err := spec.Resolve(appfile.ResolveInput{Domain: ""}); err == nil || !strings.Contains(err.Error(), tc.wantField) || !strings.Contains(err.Error(), "mooctl cluster domain") {
 					t.Errorf("Resolve without domain = %v, want %q and mooctl cluster domain", err, tc.wantField)
 				}
-				if _, err := spec.Resolve(deployfile.ResolveInput{Domain: "c1.example.com"}); err != nil {
+				if _, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com"}); err != nil {
 					t.Errorf("Resolve with domain = %v, want nil", err)
 				}
 			})
@@ -692,23 +692,23 @@ containers:
       FIRST: "${secrets.A}"
       SECOND: "prefix-${secrets.B}"
 `)
-		spec, err := deployfile.Read(dir, "")
+		spec, err := appfile.Read(dir, "")
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
-		wantRefs := []deployfile.SecretRef{
+		wantRefs := []appfile.SecretRef{
 			{Name: "A", StoreKey: "SHARED_KEY"},
 			{Name: "B", StoreKey: "SHARED_KEY"},
 		}
 		if !slices.Equal(spec.Secrets, wantRefs) {
 			t.Fatalf("Secrets = %+v, want %+v", spec.Secrets, wantRefs)
 		}
-		first, err := spec.Resolve(deployfile.ResolveInput{Secrets: map[string]string{"SHARED_KEY": "val1"}})
+		first, err := spec.Resolve(appfile.ResolveInput{Secrets: map[string]string{"SHARED_KEY": "val1"}})
 		if err != nil {
 			t.Fatalf("first Resolve: %v", err)
 		}
 		first.Containers[0].Env["FIRST"] = model.Value{Value: "tampered"}
-		second, err := spec.Resolve(deployfile.ResolveInput{Secrets: map[string]string{"SHARED_KEY": "val2"}})
+		second, err := spec.Resolve(appfile.ResolveInput{Secrets: map[string]string{"SHARED_KEY": "val2"}})
 		if err != nil {
 			t.Fatalf("second Resolve: %v", err)
 		}
@@ -725,9 +725,9 @@ containers:
 func TestSafeExprSanitizesControlCharsAndCapsLength(t *testing.T) {
 	t.Run("escapes control chars and ANSI sequences in invalid reference errors", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      A: \"${bad\\x1b[31m\\nline}\"\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      A: \"${bad\\x1b[31m\\nline}\"\n",
 		})
-		_, err := deployfile.Read(dir, "")
+		_, err := appfile.Read(dir, "")
 		if err == nil {
 			t.Fatal("Read accepted invalid reference with control chars")
 		}
@@ -742,9 +742,9 @@ func TestSafeExprSanitizesControlCharsAndCapsLength(t *testing.T) {
 	t.Run("caps long invalid reference errors at 200 chars", func(t *testing.T) {
 		longRef := "${" + strings.Repeat("a", 400) + "}"
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      A: " + yamlQuote(longRef) + "\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      A: " + yamlQuote(longRef) + "\n",
 		})
-		_, err := deployfile.Read(dir, "")
+		_, err := appfile.Read(dir, "")
 		if err == nil {
 			t.Fatal("Read accepted oversized invalid reference")
 		}
@@ -760,31 +760,31 @@ func TestSafeExprSanitizesControlCharsAndCapsLength(t *testing.T) {
 func TestPerFileValidationContainersAndSecretsAcrossMerge(t *testing.T) {
 	t.Run("refuses secret map in base containers env even when overridden by environment file", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      TOKEN: {secret: MY_KEY}\n",
-			"deploy.prod.yaml":  "containers:\n  web:\n    env:\n      TOKEN: plain\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      TOKEN: {secret: MY_KEY}\n",
+			"app.prod.yaml":  "containers:\n  web:\n    env:\n      TOKEN: plain\n",
 		})
-		_, err := deployfile.Read(dir, "prod")
-		if err == nil || !strings.Contains(err.Error(), deployfile.FileName) || !strings.Contains(err.Error(), "${secrets.MY_KEY}") {
-			t.Fatalf("Read = %v, want %s legacy secret migration error", err, deployfile.FileName)
+		_, err := appfile.Read(dir, "prod")
+		if err == nil || !strings.Contains(err.Error(), appfile.FileName) || !strings.Contains(err.Error(), "${secrets.MY_KEY}") {
+			t.Fatalf("Read = %v, want %s legacy secret migration error", err, appfile.FileName)
 		}
 	})
 
 	t.Run("refuses invalid key in base secrets map even when cleared to null in environment file", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\nsecrets:\n  BAD-KEY: STORE_KEY\ncontainers:\n  web:\n    image: nginx:1\n",
-			"deploy.prod.yaml":  "secrets:\n  BAD-KEY: null\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\nsecrets:\n  BAD-KEY: STORE_KEY\ncontainers:\n  web:\n    image: nginx:1\n",
+			"app.prod.yaml":  "secrets:\n  BAD-KEY: null\n",
 		})
-		_, err := deployfile.Read(dir, "prod")
-		if err == nil || !strings.Contains(err.Error(), deployfile.FileName) || !strings.Contains(err.Error(), "BAD-KEY") {
-			t.Fatalf("Read = %v, want %s invalid secrets key error", err, deployfile.FileName)
+		_, err := appfile.Read(dir, "prod")
+		if err == nil || !strings.Contains(err.Error(), appfile.FileName) || !strings.Contains(err.Error(), "BAD-KEY") {
+			t.Fatalf("Read = %v, want %s invalid secrets key error", err, appfile.FileName)
 		}
 	})
 
 	t.Run("refuses invalid secrets key with null value in single file", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\nsecrets:\n  BAD-KEY: null\ncontainers:\n  web:\n    image: nginx:1\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\nsecrets:\n  BAD-KEY: null\ncontainers:\n  web:\n    image: nginx:1\n",
 		})
-		_, err := deployfile.Read(dir, "")
+		_, err := appfile.Read(dir, "")
 		if err == nil || !strings.Contains(err.Error(), "BAD-KEY") {
 			t.Fatalf("Read = %v, want invalid secrets key error", err)
 		}
@@ -848,8 +848,8 @@ func TestSecretsMapStrictTypingRawFieldsAndEdgeCases(t *testing.T) {
 		}
 		for name, tc := range cases {
 			t.Run(name, func(t *testing.T) {
-				dir := appFiles(t, map[string]string{deployfile.FileName: tc.base})
-				if _, err := deployfile.Read(dir, ""); err == nil || !strings.Contains(err.Error(), tc.want) {
+				dir := appFiles(t, map[string]string{appfile.FileName: tc.base})
+				if _, err := appfile.Read(dir, ""); err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Errorf("Read = %v, want substring %q", err, tc.want)
 				}
 			})
@@ -858,14 +858,14 @@ func TestSecretsMapStrictTypingRawFieldsAndEdgeCases(t *testing.T) {
 
 	t.Run("containers env null clears inherited base env", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      A: one\n",
-			"deploy.prod.yaml":  "containers:\n  web:\n    env: null\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      A: one\n",
+			"app.prod.yaml":  "containers:\n  web:\n    env: null\n",
 		})
-		spec, err := deployfile.Read(dir, "prod")
+		spec, err := appfile.Read(dir, "prod")
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
-		app, err := spec.Resolve(deployfile.ResolveInput{})
+		app, err := spec.Resolve(appfile.ResolveInput{})
 		if err != nil {
 			t.Fatalf("Resolve: %v", err)
 		}
@@ -877,7 +877,7 @@ func TestSecretsMapStrictTypingRawFieldsAndEdgeCases(t *testing.T) {
 	t.Run("raw fields image volumes and build do not interpolate or unescape dollars", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
 			"dir$$1/Dockerfile": "FROM scratch\n",
-			deployfile.FileName: `project: acme
+			appfile.FileName: `project: acme
 environment: main
 name: shop
 containers:
@@ -889,14 +889,14 @@ containers:
     image: "registry.example.com/app:${environment}$$1"
 `,
 		})
-		spec, err := deployfile.Read(dir, "")
+		spec, err := appfile.Read(dir, "")
 		if err != nil {
 			t.Fatalf("Read: %v", err)
 		}
 		if got := spec.ContainerBuilds["web"].Dockerfile; !strings.HasSuffix(got, "/dir$$1") {
 			t.Errorf("build dockerfile = %q, want suffix /dir$$1", got)
 		}
-		app, err := spec.Resolve(deployfile.ResolveInput{})
+		app, err := spec.Resolve(appfile.ResolveInput{})
 		if err != nil {
 			t.Fatalf("Resolve: %v", err)
 		}
@@ -910,7 +910,7 @@ containers:
 
 	t.Run("post-merge from inheritance cron-only non-transitive secrets and dropped proxy route", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: `project: acme
+			appfile.FileName: `project: acme
 environment: main
 name: shop
 secrets:
@@ -926,14 +926,14 @@ cron:
     schedule: "0 3 * * *"
     command: ["run"]
 `,
-			"deploy.prod.yaml": "containers:\n  web:\n    env:\n      KEY: plain\n",
+			"app.prod.yaml": "containers:\n  web:\n    env:\n      KEY: plain\n",
 		})
-		if _, err := deployfile.Read(dir, "prod"); err == nil || !strings.Contains(err.Error(), "secrets: API_KEY: not referenced") {
+		if _, err := appfile.Read(dir, "prod"); err == nil || !strings.Contains(err.Error(), "secrets: API_KEY: not referenced") {
 			t.Errorf("expected unused secrets refusal after from: inheritance drop, got %v", err)
 		}
 
 		cronOnlyDir := appFiles(t, map[string]string{
-			deployfile.FileName: `project: acme
+			appfile.FileName: `project: acme
 environment: main
 name: nightly
 secrets:
@@ -948,18 +948,18 @@ cron:
       TWO: "${secrets.B}"
 `,
 		})
-		spec, err := deployfile.Read(cronOnlyDir, "")
+		spec, err := appfile.Read(cronOnlyDir, "")
 		if err != nil {
 			t.Fatalf("Read cron-only: %v", err)
 		}
-		wantRefs := []deployfile.SecretRef{
+		wantRefs := []appfile.SecretRef{
 			{Name: "A", StoreKey: "B"},
 			{Name: "B", StoreKey: "C"},
 		}
 		if !slices.Equal(spec.Secrets, wantRefs) {
 			t.Fatalf("Secrets = %+v, want %+v (non-transitive)", spec.Secrets, wantRefs)
 		}
-		app, err := spec.Resolve(deployfile.ResolveInput{Secrets: map[string]string{"B": "val-for-A", "C": "val-for-B"}})
+		app, err := spec.Resolve(appfile.ResolveInput{Secrets: map[string]string{"B": "val-for-A", "C": "val-for-B"}})
 		if err != nil {
 			t.Fatalf("Resolve cron-only: %v", err)
 		}
@@ -968,7 +968,7 @@ cron:
 		}
 
 		droppedRouteDir := appFiles(t, map[string]string{
-			deployfile.FileName: `project: acme
+			appfile.FileName: `project: acme
 environment: main
 name: shop
 containers:
@@ -980,9 +980,9 @@ containers:
 proxy:
   site: {default_host: true, to: web}
 `,
-			"deploy.prod.yaml": "proxy:\n  site: null\n",
+			"app.prod.yaml": "proxy:\n  site: null\n",
 		})
-		if _, err := deployfile.Read(droppedRouteDir, "prod"); err == nil || !strings.Contains(err.Error(), `unknown route "site"`) {
+		if _, err := appfile.Read(droppedRouteDir, "prod"); err == nil || !strings.Contains(err.Error(), `unknown route "site"`) {
 			t.Errorf("dropped proxy route = %v, want unknown route", err)
 		}
 	})
@@ -998,19 +998,19 @@ proxy:
 		for name, body := range cases {
 			t.Run(name, func(t *testing.T) {
 				dir := appFiles(t, map[string]string{
-					deployfile.FileName: "project: acme\nenvironment: main\nname: shop\n" + body,
+					appfile.FileName: "project: acme\nenvironment: main\nname: shop\n" + body,
 				})
-				spec, err := deployfile.Read(dir, "")
+				spec, err := appfile.Read(dir, "")
 				if err != nil {
 					t.Fatalf("Read: %v", err)
 				}
-				if _, err := spec.Resolve(deployfile.ResolveInput{}); err == nil || !strings.Contains(err.Error(), "needs a cluster domain") {
+				if _, err := spec.Resolve(appfile.ResolveInput{}); err == nil || !strings.Contains(err.Error(), "needs a cluster domain") {
 					t.Errorf("Resolve without domain = %v, want domain refusal", err)
 				}
-				if _, err := spec.Resolve(deployfile.ResolveInput{Domain: "BAD DOMAIN", Secrets: map[string]string{"TOK": "s"}}); err == nil {
+				if _, err := spec.Resolve(appfile.ResolveInput{Domain: "BAD DOMAIN", Secrets: map[string]string{"TOK": "s"}}); err == nil {
 					t.Errorf("Resolve with invalid domain succeeded")
 				}
-				if _, err := spec.Resolve(deployfile.ResolveInput{Domain: "c1.example.com", Secrets: map[string]string{"TOK": "s"}}); err != nil {
+				if _, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com", Secrets: map[string]string{"TOK": "s"}}); err != nil {
 					t.Errorf("Resolve with valid domain: %v", err)
 				}
 			})
@@ -1019,7 +1019,7 @@ proxy:
 
 	t.Run("offline healthcheck path starting with default_host quotes the template in the error", func(t *testing.T) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: `project: acme
+			appfile.FileName: `project: acme
 environment: main
 name: shop
 containers:
@@ -1032,7 +1032,7 @@ proxy:
   site: {default_host: true, to: web}
 `,
 		})
-		_, err := deployfile.Read(dir, "")
+		_, err := appfile.Read(dir, "")
 		if err == nil {
 			t.Fatal("Read accepted healthcheck.path without leading slash")
 		}
@@ -1046,24 +1046,24 @@ proxy:
 }
 
 func TestNilZeroFileMutationIsolationAndConcurrentResolve(t *testing.T) {
-	var nilFile *deployfile.File
-	if _, err := nilFile.AppForCheck(nil, nil); err == nil {
-		t.Error("(*File)(nil).AppForCheck succeeded")
+	var nilFile *appfile.File
+	if _, err := nilFile.AppForCheck(nil, nil); err == nil || err.Error() != "no app file" {
+		t.Errorf("(*File)(nil).AppForCheck = %v, want \"no app file\"", err)
 	}
-	if _, err := nilFile.Resolve(deployfile.ResolveInput{}); err == nil {
-		t.Error("(*File)(nil).Resolve succeeded")
+	if _, err := nilFile.Resolve(appfile.ResolveInput{}); err == nil || err.Error() != "no app file" {
+		t.Errorf("(*File)(nil).Resolve = %v, want \"no app file\"", err)
 	}
-	var zeroFile deployfile.File
+	var zeroFile appfile.File
 	if _, err := zeroFile.AppForCheck(nil, nil); err == nil {
 		t.Error("zero File.AppForCheck succeeded")
 	}
-	if _, err := zeroFile.Resolve(deployfile.ResolveInput{}); err == nil {
+	if _, err := zeroFile.Resolve(appfile.ResolveInput{}); err == nil {
 		t.Error("zero File.Resolve succeeded")
 	}
 
 	dir := appFiles(t, map[string]string{
 		"Dockerfile": "FROM scratch\n",
-		deployfile.FileName: `project: acme
+		appfile.FileName: `project: acme
 environment: main
 name: shop
 containers:
@@ -1093,14 +1093,14 @@ proxy:
       /api: web
 `,
 	})
-	spec, err := deployfile.Read(dir, "")
+	spec, err := appfile.Read(dir, "")
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
 	spec.CronFrom["nightly"] = "mutated-container"
 	delete(spec.CronFrom, "nightly")
 
-	first, err := spec.Resolve(deployfile.ResolveInput{
+	first, err := spec.Resolve(appfile.ResolveInput{
 		Domain:          "c1.example.com",
 		ContainerImages: map[string]string{"web": "reg/acme/main/shop/web@sha256:abc"},
 		Secrets:         map[string]string{"TOK": "s1"},
@@ -1118,7 +1118,7 @@ proxy:
 	first.Cron[0].Volumes[0].Path = "/mutated"
 	first.Routes[0].Paths[0].Path = "/mutated"
 
-	second, err := spec.Resolve(deployfile.ResolveInput{
+	second, err := spec.Resolve(appfile.ResolveInput{
 		Domain:          "c1.example.com",
 		ContainerImages: map[string]string{"web": "reg/acme/main/shop/web@sha256:abc"},
 		Secrets:         map[string]string{"TOK": "s2"},
@@ -1144,7 +1144,7 @@ proxy:
 			if _, err := spec.AppForCheck(map[string]string{"web": "reg/web:1"}, nil); err != nil {
 				t.Errorf("concurrent AppForCheck %d: %v", i, err)
 			}
-			app, err := spec.Resolve(deployfile.ResolveInput{
+			app, err := spec.Resolve(appfile.ResolveInput{
 				Domain:          "c1.example.com",
 				ContainerImages: map[string]string{"web": "reg/web:1"},
 				Secrets:         map[string]string{"TOK": "v"},
@@ -1216,25 +1216,25 @@ func TestTemplateCompilationEscapingAndResolveProperties(t *testing.T) {
 			}
 		}
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n    env:\n      V: " + yamlQuote(raw.String()) + "\nproxy:\n  site: {default_host: true, to: web}\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n    env:\n      V: " + yamlQuote(raw.String()) + "\nproxy:\n  site: {default_host: true, to: web}\n",
 		})
-		spec, err := deployfile.Read(dir, "")
+		spec, err := appfile.Read(dir, "")
 		if err != nil {
 			t.Errorf("Read(%q): %v", raw.String(), err)
 			return false
 		}
-		var wantRefs []deployfile.SecretRef
+		var wantRefs []appfile.SecretRef
 		if usedA {
-			wantRefs = append(wantRefs, deployfile.SecretRef{Name: "A", StoreKey: "A"})
+			wantRefs = append(wantRefs, appfile.SecretRef{Name: "A", StoreKey: "A"})
 		}
 		if usedB {
-			wantRefs = append(wantRefs, deployfile.SecretRef{Name: "B", StoreKey: "B"})
+			wantRefs = append(wantRefs, appfile.SecretRef{Name: "B", StoreKey: "B"})
 		}
 		if !slices.Equal(spec.Secrets, wantRefs) {
 			t.Errorf("Secrets(%q) = %+v, want %+v", raw.String(), spec.Secrets, wantRefs)
 			return false
 		}
-		pre, err := spec.Resolve(deployfile.ResolveInput{Domain: "c1.example.com"})
+		pre, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com"})
 		if err != nil {
 			t.Errorf("pre-unlock Resolve(%q): %v", raw.String(), err)
 			return false
@@ -1247,7 +1247,7 @@ func TestTemplateCompilationEscapingAndResolveProperties(t *testing.T) {
 			t.Errorf("pre-unlock secret value non-empty for %q: %q", raw.String(), pre.Containers[0].Env["V"].Value)
 			return false
 		}
-		post, err := spec.Resolve(deployfile.ResolveInput{
+		post, err := spec.Resolve(appfile.ResolveInput{
 			Domain:  "c1.example.com",
 			Secrets: map[string]string{"A": secretA, "B": secretB},
 		})
@@ -1289,9 +1289,9 @@ func FuzzInterpolateAndResolve(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, expr, secretVal string) {
 		dir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n    env:\n      V: " + yamlQuote(expr) + "\nproxy:\n  site: {default_host: true, to: web}\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n    env:\n      V: " + yamlQuote(expr) + "\nproxy:\n  site: {default_host: true, to: web}\n",
 		})
-		spec, err := deployfile.Read(dir, "")
+		spec, err := appfile.Read(dir, "")
 		if err != nil {
 			if strings.ContainsAny(err.Error(), "\x1b\n\r") {
 				t.Fatalf("Read error leaked control characters: %q", err.Error())
@@ -1305,7 +1305,7 @@ func FuzzInterpolateAndResolve(f *testing.F) {
 		for _, ref := range spec.Secrets {
 			secrets[ref.StoreKey] = secretVal
 		}
-		resolved, err := spec.Resolve(deployfile.ResolveInput{Domain: "c1.example.com", Secrets: secrets})
+		resolved, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com", Secrets: secrets})
 		if err != nil {
 			t.Fatalf("Resolve failed after Read succeeded: %v", err)
 		}
@@ -1317,9 +1317,9 @@ func FuzzInterpolateAndResolve(f *testing.F) {
 			t.Fatalf("resolved secret env %q does not contain literal secret %q", v.Value, secretVal)
 		}
 		cmdDir := appFiles(t, map[string]string{
-			deployfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n    command: [\"run\", " + yamlQuote(expr) + "]\nproxy:\n  site: {default_host: true, to: web}\n",
+			appfile.FileName: "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n    command: [\"run\", " + yamlQuote(expr) + "]\nproxy:\n  site: {default_host: true, to: web}\n",
 		})
-		cmdSpec, cmdErr := deployfile.Read(cmdDir, "")
+		cmdSpec, cmdErr := appfile.Read(cmdDir, "")
 		if cmdErr == nil && len(cmdSpec.Secrets) > 0 {
 			t.Fatalf("Read accepted secret in command: %+v", cmdSpec.Secrets)
 		}

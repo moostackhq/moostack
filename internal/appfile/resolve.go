@@ -1,4 +1,4 @@
-package deployfile
+package appfile
 
 import (
 	"errors"
@@ -327,7 +327,7 @@ func (f *File) Resolve(in ResolveInput) (model.App, error) {
 
 func (f *File) buildApp(in ResolveInput, offline bool) (model.App, error) {
 	if f == nil {
-		return model.App{}, errors.New("no deploy file")
+		return model.App{}, errors.New("no app file")
 	}
 	evalText := func(tpl template, fieldPath string, placeholderDefaultHost bool) (string, error) {
 		if offline {

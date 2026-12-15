@@ -66,8 +66,8 @@ func TestLogsPrintsTheAppsLogsAsAskedFor(t *testing.T) {
 
 func TestLogsUsesTheActiveClusterOrCFlagAndRefusesClusterInDeployFile(t *testing.T) {
 	c, home := logging(t)
-	os.WriteFile("deploy.staging.yaml", []byte("cluster: nowhere\n"), 0o644)
-	os.WriteFile("deploy.dev.yaml", nil, 0o644)
+	os.WriteFile("app.staging.yaml", []byte("cluster: nowhere\n"), 0o644)
+	os.WriteFile("app.dev.yaml", nil, 0o644)
 	run := func(args ...string) (string, error) {
 		var out bytes.Buffer
 		env := fakeEnvFor(c, home, nil)
@@ -81,7 +81,7 @@ func TestLogsUsesTheActiveClusterOrCFlagAndRefusesClusterInDeployFile(t *testing
 			t.Errorf("%q: %v, printed %q", args, err, out)
 		}
 	}
-	if out, err := run("logs", "staging"); err == nil || !strings.Contains(err.Error(), "deploy.staging.yaml: cluster:") || out != "" {
+	if out, err := run("logs", "staging"); err == nil || !strings.Contains(err.Error(), "app.staging.yaml: cluster:") || out != "" {
 		t.Errorf("logs staging with cluster key: %v, printed %q, want cluster refusal", err, out)
 	}
 	if out, err := run("-c", "nowhere", "logs"); err == nil || !strings.Contains(err.Error(), "there is no cluster directory at") || !strings.Contains(err.Error(), "nowhere") || out != "" {
@@ -106,13 +106,13 @@ func TestLogsRefusals(t *testing.T) {
 	}{
 		{"an app that isn't there", other, nil, "there is no app other on prod", 1},
 		{"an app that isn't there, with its environment", other, []string{"prod"}, "there is no app other on prod", 1},
-		{"an environment without a file", web, []string{"staging"}, "there is no deploy.staging.yaml here", 0},
-		{"the app's name", web, []string{"web"}, "there is no deploy.web.yaml here", 0},
+		{"an environment without a file", web, []string{"staging"}, "there is no app.staging.yaml here", 0},
+		{"the app's name", web, []string{"web"}, "there is no app.web.yaml here", 0},
 		{"a name that isn't an environment's", web, []string{"Web;rm"}, `environment: "Web;rm" may hold only lowercase letters, digits and hyphens`, 0},
 		{"an environment that is a path", web, []string{"../prod"}, `environment: "../prod" may hold only lowercase letters, digits and hyphens`, 0},
-		{"an app whose name isn't one", unnamed, nil, `deploy.yaml: name: "Web;rm" may hold only lowercase letters, digits and hyphens`, 0},
-		{"no app here", home, nil, "there is no deploy.yaml here; run mooctl logs in the app's directory", 0},
-		{"no app here, with an environment", home, []string{"prod"}, "there is no deploy.yaml here; run mooctl logs in the app's directory", 0},
+		{"an app whose name isn't one", unnamed, nil, `app.yaml: name: "Web;rm" may hold only lowercase letters, digits and hyphens`, 0},
+		{"no app here", home, nil, "there is no app.yaml here; run mooctl logs in the app's directory", 0},
+		{"no app here, with an environment", home, []string{"prod"}, "there is no app.yaml here; run mooctl logs in the app's directory", 0},
 		{"an empty environment", web, []string{""}, "the environment named is empty", 0},
 		{"two environments", web, []string{"prod", "staging"}, "mooctl logs takes 1 argument, not 2; see --help", 0},
 		{"a tail below -1", web, []string{"--tail", "-2"}, "--tail -2: it is a number of lines, or -1 for all", 0},

@@ -8,8 +8,8 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/deployfile"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -24,9 +24,9 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	ref, err := deployfile.ReadRef(env.dir(), environment)
+	ref, err := appfile.ReadRef(env.dir(), environment)
 	if err != nil {
-		return notHere(err, "deploy --remove", environment)
+		return notHere(err, env.dir(), "deploy --remove", environment, "")
 	}
 	name, app := ref.Name, model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
 	r := newReport(env)

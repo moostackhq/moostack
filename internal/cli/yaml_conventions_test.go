@@ -172,11 +172,11 @@ func TestDeployLogsExecAcceptDeployYMLAndRefuseConflict(t *testing.T) {
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 
 	appDir := t.TempDir()
-	deployYML := "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n"
-	if err := os.WriteFile(filepath.Join(appDir, "deploy.yml"), []byte(deployYML), 0o644); err != nil {
+	appYML := "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n"
+	if err := os.WriteFile(filepath.Join(appDir, "app.yml"), []byte(appYML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(appDir, "deploy.staging.yml"), []byte("environment: staging\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(appDir, "app.staging.yml"), []byte("environment: staging\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runInApp := func(args ...string) (string, error) {
@@ -188,10 +188,10 @@ func TestDeployLogsExecAcceptDeployYMLAndRefuseConflict(t *testing.T) {
 	}
 
 	if out, err := runInApp("deploy", "-y", "staging"); err != nil {
-		t.Fatalf("deploy with deploy.yml + deploy.staging.yml failed: %v\n%s", err, out)
+		t.Fatalf("deploy with app.yml + app.staging.yml failed: %v\n%s", err, out)
 	}
 	if out, err := runInApp("logs", "staging"); err != nil {
-		t.Fatalf("logs with deploy.yml + deploy.staging.yml failed: %v\n%s", err, out)
+		t.Fatalf("logs with app.yml + app.staging.yml failed: %v\n%s", err, out)
 	}
 	execCalled := false
 	c.orch.OnExec = func(_ context.Context, _ orchestrator.ExecReplica, _ orchestrator.ExecOptions) error {
@@ -199,13 +199,13 @@ func TestDeployLogsExecAcceptDeployYMLAndRefuseConflict(t *testing.T) {
 		return nil
 	}
 	if out, err := runInApp("exec", "staging", "--", "true"); err != nil || !execCalled {
-		t.Fatalf("exec with deploy.yml + deploy.staging.yml failed: called=%t err=%v\n%s", execCalled, err, out)
+		t.Fatalf("exec with app.yml + app.staging.yml failed: called=%t err=%v\n%s", execCalled, err, out)
 	}
 	if out, err := runInApp("deploy", "--remove", "-y", "staging"); err != nil {
-		t.Fatalf("deploy --remove with deploy.yml + deploy.staging.yml failed: %v\n%s", err, out)
+		t.Fatalf("deploy --remove with app.yml + app.staging.yml failed: %v\n%s", err, out)
 	}
 
-	if err := os.WriteFile(filepath.Join(appDir, "deploy.staging.yaml"), []byte("environment: staging\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(appDir, "app.staging.yaml"), []byte("environment: staging\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
@@ -215,13 +215,13 @@ func TestDeployLogsExecAcceptDeployYMLAndRefuseConflict(t *testing.T) {
 		{"exec", "staging", "--", "true"},
 	} {
 		_, err := runInApp(args...)
-		if err == nil || strings.Contains(err.Error(), "there is no deploy.staging.yaml") || !strings.Contains(err.Error(), "deploy.staging.yaml") || !strings.Contains(err.Error(), "deploy.staging.yml") {
+		if err == nil || strings.Contains(err.Error(), "there is no app.staging.yaml") || !strings.Contains(err.Error(), "app.staging.yaml") || !strings.Contains(err.Error(), "app.staging.yml") {
 			t.Errorf("%v env conflict = %v", args, err)
 		}
 	}
-	os.Remove(filepath.Join(appDir, "deploy.staging.yaml"))
+	os.Remove(filepath.Join(appDir, "app.staging.yaml"))
 
-	if err := os.WriteFile(filepath.Join(appDir, "deploy.yaml"), []byte(deployYML), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(appDir, "app.yaml"), []byte(appYML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
@@ -232,20 +232,20 @@ func TestDeployLogsExecAcceptDeployYMLAndRefuseConflict(t *testing.T) {
 	} {
 		_, err := runInApp(args...)
 		if err == nil {
-			t.Errorf("%v accepted conflicting deploy.yaml + deploy.yml", args)
+			t.Errorf("%v accepted conflicting app.yaml + app.yml", args)
 			continue
 		}
-		if strings.Contains(err.Error(), "there is no deploy.yaml") {
+		if strings.Contains(err.Error(), "there is no app.yaml") {
 			t.Errorf("%v masked conflict as missing file: %v", args, err)
 		}
-		if !strings.Contains(err.Error(), "deploy.yaml") || !strings.Contains(err.Error(), "deploy.yml") {
+		if !strings.Contains(err.Error(), "app.yaml") || !strings.Contains(err.Error(), "app.yml") {
 			t.Errorf("%v error should name both files: %v", args, err)
 		}
 	}
 
-	os.Remove(filepath.Join(appDir, "deploy.yaml"))
-	os.Remove(filepath.Join(appDir, "deploy.yml"))
-	if err := os.Symlink("missing-base.yml", filepath.Join(appDir, "deploy.yml")); err != nil {
+	os.Remove(filepath.Join(appDir, "app.yaml"))
+	os.Remove(filepath.Join(appDir, "app.yml"))
+	if err := os.Symlink("missing-base.yml", filepath.Join(appDir, "app.yml")); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
@@ -255,9 +255,175 @@ func TestDeployLogsExecAcceptDeployYMLAndRefuseConflict(t *testing.T) {
 		{"exec", "--", "true"},
 	} {
 		_, err := runInApp(args...)
-		if err == nil || strings.Contains(err.Error(), "there is no deploy.yaml") || !strings.Contains(err.Error(), "broken symbolic link") {
-			t.Errorf("%v dangling deploy.yml = %v", args, err)
+		if err == nil || strings.Contains(err.Error(), "there is no app.yaml") || !strings.Contains(err.Error(), "broken symbolic link") {
+			t.Errorf("%v dangling app.yml = %v", args, err)
 		}
+	}
+
+	os.Remove(filepath.Join(appDir, "app.yml"))
+	os.Remove(filepath.Join(appDir, "app.staging.yml"))
+	for _, pair := range [][2]string{
+		{"app.yaml", "app.staging.yml"},
+		{"app.yml", "app.staging.yaml"},
+	} {
+		if err := os.WriteFile(filepath.Join(appDir, pair[0]), []byte(appYML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(appDir, pair[1]), []byte("environment: staging\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runInApp("deploy", "-y", "staging"); err != nil {
+			t.Fatalf("deploy with %s + %s failed: %v\n%s", pair[0], pair[1], err, out)
+		}
+		if out, err := runInApp("logs", "staging"); err != nil {
+			t.Fatalf("logs with %s + %s failed: %v\n%s", pair[0], pair[1], err, out)
+		}
+		execCalled = false
+		if out, err := runInApp("exec", "staging", "--", "true"); err != nil || !execCalled {
+			t.Fatalf("exec with %s + %s failed: called=%t err=%v\n%s", pair[0], pair[1], execCalled, err, out)
+		}
+		if out, err := runInApp("deploy", "--remove", "-y", "staging"); err != nil {
+			t.Fatalf("deploy --remove with %s + %s failed: %v\n%s", pair[0], pair[1], err, out)
+		}
+		os.Remove(filepath.Join(appDir, pair[0]))
+		os.Remove(filepath.Join(appDir, pair[1]))
+	}
+
+	for _, otherBase := range []string{"deploy.yaml", "deploy.yml"} {
+		if err := os.WriteFile(filepath.Join(appDir, otherBase), []byte(appYML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		beforeCalls := len(c.orch.made(""))
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{"deploy", "-y"}, "there is no app.yaml here; run mooctl deploy in the app's directory"},
+			{[]string{"deploy", "--remove", "-y"}, "there is no app.yaml here; run mooctl deploy --remove in the app's directory"},
+			{[]string{"logs"}, "there is no app.yaml here; run mooctl logs in the app's directory"},
+			{[]string{"exec", "--", "true"}, "there is no app.yaml here; run mooctl exec in the app's directory"},
+		} {
+			_, err := runInApp(tc.args...)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("%v with %s alone = %v, want %q", tc.args, otherBase, err, tc.want)
+			}
+		}
+		if calls := c.orch.made("")[beforeCalls:]; len(calls) != 0 {
+			t.Errorf("%s clean break made orchestrator calls: %v", otherBase, calls)
+		}
+		os.Remove(filepath.Join(appDir, otherBase))
+	}
+
+	if err := os.WriteFile(filepath.Join(appDir, "app.yaml"), []byte(appYML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, otherEnv := range []string{"deploy.staging.yaml", "deploy.staging.yml"} {
+		if err := os.WriteFile(filepath.Join(appDir, otherEnv), []byte("environment: staging\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		beforeCalls := len(c.orch.made(""))
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{"deploy", "-y", "staging"}, "there is no app.staging.yaml here"},
+			{[]string{"deploy", "--remove", "-y", "staging"}, "there is no app.staging.yaml here"},
+			{[]string{"logs", "staging"}, "there is no app.staging.yaml here"},
+			{[]string{"exec", "staging", "--", "true"}, "there is no app.staging.yaml here (commands in the default environment go after --)"},
+		} {
+			_, err := runInApp(tc.args...)
+			if err == nil || err.Error() != tc.want {
+				t.Errorf("%v with %s alone = %v, want %q", tc.args, otherEnv, err, tc.want)
+			}
+		}
+		if calls := c.orch.made("")[beforeCalls:]; len(calls) != 0 {
+			t.Errorf("%s clean break made orchestrator calls: %v", otherEnv, calls)
+		}
+		os.Remove(filepath.Join(appDir, otherEnv))
+	}
+
+	t.Run("missing build directory named app.yaml or app.staging.yaml is not masked by notHere", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			files map[string]string
+			args  []string
+			want  string
+		}{
+			{
+				name: "app.yml with build app.yaml",
+				files: map[string]string{
+					"app.yml": "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    build: {dockerfile: app.yaml}\n",
+				},
+				args: []string{"deploy", "-y"},
+				want: "containers: web: build:",
+			},
+			{
+				name: "app.yaml with build sub/app.yaml",
+				files: map[string]string{
+					"app.yaml": "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    build: {dockerfile: ./sub/app.yaml}\n",
+				},
+				args: []string{"deploy", "-y"},
+				want: "containers: web: build:",
+			},
+			{
+				name: "app.staging.yaml with railpack sub/app.staging.yaml",
+				files: map[string]string{
+					"app.yaml":         "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    image: nginx:1\n",
+					"app.staging.yaml": "environment: staging\ncontainers:\n  web:\n    image: null\n    build: {railpack: ./sub/app.staging.yaml}\n",
+				},
+				args: []string{"deploy", "-y", "staging"},
+				want: "containers: web: build:",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d := t.TempDir()
+				for k, v := range tc.files {
+					if err := os.WriteFile(filepath.Join(d, k), []byte(v), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var stderr bytes.Buffer
+				env := fakeEnvFor(c, home, &stderr)
+				env.Dir = d
+				err := New(env).Run(t.Context(), append([]string{"mooctl", "-c", "prod"}, tc.args...))
+				if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "there is no app.") {
+					t.Fatalf("deploy = %v, want %q without missing-app-file rewrite", err, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestNotHereMatchesOnlyAppDirFiles(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(dir, "link")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+
+	pe := func(p string) error {
+		return &os.PathError{Op: "open", Path: p, Err: os.ErrNotExist}
+	}
+
+	if got := notHere(pe(filepath.Join(dir, "sub", "app.yaml")), dir, "deploy", "", ""); strings.Contains(got.Error(), "there is no app.yaml") {
+		t.Errorf("foreign-dir unwrapped PathError was rewritten: %v", got)
+	}
+	namedAppDir := filepath.Join(dir, "app.yaml")
+	if got := notHere(pe(namedAppDir), namedAppDir, "deploy", "", ""); strings.Contains(got.Error(), "there is no app.yaml") {
+		t.Errorf("missing dir named app.yaml was rewritten: %v", got)
+	}
+	if got := notHere(pe(filepath.Join(dir, "app..yaml")), dir, "deploy", "", ""); strings.Contains(got.Error(), "there is no app..yaml") {
+		t.Errorf("empty environment matched app..yaml: %v", got)
+	}
+	if got := notHere(pe(filepath.Join(symDir, "app.yaml")), symDir, "logs", "", ""); got.Error() != "there is no app.yaml here; run mooctl logs in the app's directory" {
+		t.Errorf("symlinked app dir = %v", got)
+	}
+	if got := notHere(pe(filepath.Join(symDir, "app.prod.yaml")), symDir, "exec", "prod", "commands in the default environment go after --"); got.Error() != "there is no app.prod.yaml here (commands in the default environment go after --)" {
+		t.Errorf("symlinked env file with hint = %v", got)
 	}
 }
 
@@ -479,7 +645,7 @@ func TestDeployFourWaySecretResolutionAndResolvedFilenames(t *testing.T) {
 	key := filepath.Join(home, "id_ed25519")
 	appDir := t.TempDir()
 	writeApp(t, appDir, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    env:\n      DB_PASS: \"${secrets.DB_PASS}\"\n")
-	if err := os.WriteFile(filepath.Join(appDir, "deploy.staging.yaml"), []byte("environment: staging\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(appDir, "app.staging.yaml"), []byte("environment: staging\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1144,6 +1310,23 @@ func TestYAMLConventionsOutputsGolden(t *testing.T) {
 	}
 	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "deploy", "-y", "--secrets", "secrets.main.enc.yml"}); err != nil {
 		out.WriteString("=== deploy --secrets dangling symlink ===\n")
+		out.WriteString(norm(err.Error()) + "\n\n")
+	}
+
+	if err := os.WriteFile(filepath.Join(appDir, "app.yml"), []byte("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx:1}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+		out.WriteString("=== deploy app.yaml + app.yml conflict ===\n")
+		out.WriteString(norm(err.Error()) + "\n\n")
+	}
+	os.Remove(filepath.Join(appDir, "app.yaml"))
+	os.Remove(filepath.Join(appDir, "app.yml"))
+	if err := os.WriteFile(filepath.Join(appDir, "deploy.yaml"), []byte("project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx:1}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+		out.WriteString("=== deploy with deploy.yaml alone ===\n")
 		out.WriteString(norm(err.Error()) + "\n\n")
 	}
 

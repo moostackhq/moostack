@@ -1,4 +1,4 @@
-package deployfile
+package appfile
 
 import (
 	"errors"
@@ -18,10 +18,10 @@ import (
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
 
-const FileName = "deploy.yaml"
+const FileName = "app.yaml"
 
 func EnvironmentFileName(environment string) string {
-	return "deploy." + environment + ".yaml"
+	return "app." + environment + ".yaml"
 }
 
 const defaultStopDelay = 5
@@ -529,13 +529,13 @@ type file struct {
 	Environment string    `yaml:"environment"`
 	Name        string    `yaml:"name"`
 	Containers  map[string]*struct {
-		Build       *build               `yaml:"build"`
-		Image       imageString          `yaml:"image"`
-		Entrypoint  commandList          `yaml:"entrypoint"`
-		Command     commandList          `yaml:"command"`
-		User        userValue            `yaml:"user"`
-		Port        *int                 `yaml:"port"`
-		Replicas    *int                 `yaml:"replicas"`
+		Build       *build       `yaml:"build"`
+		Image       imageString  `yaml:"image"`
+		Entrypoint  commandList  `yaml:"entrypoint"`
+		Command     commandList  `yaml:"command"`
+		User        userValue    `yaml:"user"`
+		Port        *int         `yaml:"port"`
+		Replicas    *int         `yaml:"replicas"`
 		Env         envMap       `yaml:"env"`
 		Volumes     volumeMap    `yaml:"volumes"`
 		PreStart    *command     `yaml:"pre_start"`
@@ -867,7 +867,7 @@ func resolveYAMLFile(dir, base string) (string, error) {
 }
 
 func open(dir, environment string) (*sources, error) {
-	basePath, err := resolveYAMLFile(dir, "deploy")
+	basePath, err := resolveYAMLFile(dir, "app")
 	if err != nil {
 		return nil, err
 	}
@@ -881,7 +881,7 @@ func open(dir, environment string) (*sources, error) {
 	if err := CheckName(environment); err != nil {
 		return nil, fmt.Errorf("environment: %w", err)
 	}
-	envPath, err := resolveYAMLFile(dir, "deploy."+environment)
+	envPath, err := resolveYAMLFile(dir, "app."+environment)
 	if err != nil {
 		return nil, err
 	}
@@ -968,7 +968,7 @@ func (s *sources) ref() (Ref, fileVersion, error) {
 		cluster yaml.Node
 	}{{s.basePath, base.Cluster}, {s.environmentPath, environment.Cluster}} {
 		if !f.cluster.IsZero() {
-			return Ref{}, fileVersion{}, fmt.Errorf("%s: cluster: a deploy file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>", f.path)
+			return Ref{}, fileVersion{}, fmt.Errorf("%s: cluster: an app file doesn't name a cluster; pass -c <cluster ref> or run mooctl cluster use <cluster ref>", f.path)
 		}
 	}
 	return out, ver, nil

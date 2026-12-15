@@ -15,3 +15,9 @@ ambiguous secret store: both secrets.main.enc.yaml and secrets.main.enc.yml exis
 === deploy --secrets dangling symlink ===
 secrets.main.enc.yml: broken symbolic link
 
+=== deploy app.yaml + app.yml conflict ===
+both <app>/app.yaml and <app>/app.yml exist; remove one
+
+=== deploy with deploy.yaml alone ===
+there is no app.yaml here; run mooctl deploy in the app's directory
+

@@ -16,8 +16,8 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/deployfile"
 	"github.com/moostackhq/moostack/internal/filelock"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -179,16 +179,19 @@ func environmentOf(cmd *cli.Command) (string, error) {
 	return cmd.Args().First(), nil
 }
 
-func notHere(err error, command, environment string) error {
-	var missing *fs.PathError
-	if !errors.As(err, &missing) || !errors.Is(err, fs.ErrNotExist) {
+func notHere(err error, dir, command, environment, envHint string) error {
+	missing, ok := err.(*fs.PathError)
+	if !ok || !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	switch filepath.Base(missing.Path) {
-	case deployfile.FileName:
-		return fmt.Errorf("there is no %s here; run mooctl %s in the app's directory", deployfile.FileName, command)
-	case deployfile.EnvironmentFileName(environment):
-		return fmt.Errorf("there is no %s here", deployfile.EnvironmentFileName(environment))
+	switch {
+	case samePath(missing.Path, filepath.Join(dir, appfile.FileName)):
+		return fmt.Errorf("there is no %s here; run mooctl %s in the app's directory", appfile.FileName, command)
+	case environment != "" && samePath(missing.Path, filepath.Join(dir, appfile.EnvironmentFileName(environment))):
+		if envHint != "" {
+			return fmt.Errorf("there is no %s here (%s)", appfile.EnvironmentFileName(environment), envHint)
+		}
+		return fmt.Errorf("there is no %s here", appfile.EnvironmentFileName(environment))
 	}
 	return err
 }
