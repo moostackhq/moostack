@@ -7,12 +7,15 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +25,7 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/sshclient"
@@ -74,7 +78,9 @@ func TestTheOrchestratorActsOnTheControlPlaneThroughItsConnection(t *testing.T) 
 		host = h
 		return &orchestratortest.Fake{}
 	}}
-	orchestratorThrough(env, cp)
+	if _, err := orchestratorThrough(env, clusterdir.Cluster{Engine: defaultEngine()}, cp); err != nil {
+		t.Fatalf("orchestratorThrough: %v", err)
+	}
 	if host == nil {
 		t.Fatal("the orchestrator was built without the control plane")
 	}
@@ -150,7 +156,9 @@ func TestWithoutAControlPlaneTheOrchestratorHasNoHost(t *testing.T) {
 		}
 		return &orchestratortest.Fake{}
 	}}
-	orchestratorThrough(env, nil)
+	if _, err := orchestratorThrough(env, clusterdir.Cluster{Engine: defaultEngine()}, nil); err != nil {
+		t.Fatalf("orchestratorThrough: %v", err)
+	}
 	if !built {
 		t.Error("the orchestrator wasn't built")
 	}
@@ -158,7 +166,7 @@ func TestWithoutAControlPlaneTheOrchestratorHasNoHost(t *testing.T) {
 
 func TestTheOrchestratorOfAnEnvThatBuildsNoneChecksAnAppAndReachesNoClusterWithoutAControlPlane(t *testing.T) {
 	t.Parallel()
-	o := orchestratorThrough(Env{}, nil)
+	o := orchestratorForCheck(Env{})
 	app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}}
 	if err := o.Check(app); err != nil {
 		t.Errorf("Check: %v", err)
@@ -176,10 +184,22 @@ func TestTheOrchestratorOfAnEnvThatBuildsNoneChecksAnAppAndReachesNoClusterWitho
 func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	cluster := clusterdir.Cluster{Ref: "prod", K3s: K3sVersion, Email: "ops@example.com", ACMEServer: "https://192.0.2.2:14000/dir", ACMECA: "an authority\n"}
+	cluster := clusterdir.Cluster{
+		Ref:    "prod",
+		Engine: defaultEngine(),
+		ACME: clusterdir.ACME{
+			Email:  "ops@example.com",
+			Server: "https://192.0.2.2:14000/dir",
+			CA:     "an authority\n",
+		},
+	}
 	host := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
 	n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), MemoryMiB: 1974}
-	if err := orchestratorOf(Env{}, cluster, netip.Addr{}, nil).AddNode(ctx, orchestratorHost{host}, n, func(orchestrator.Progress) {}); err == nil {
+	orch, err := orchestratorOf(Env{}, cluster, netip.Addr{}, nil)
+	if err != nil {
+		t.Fatalf("orchestratorOf: %v", err)
+	}
+	if err := orch.AddNode(ctx, orchestratorHost{host}, n, func(orchestrator.Progress) {}); err == nil {
 		t.Fatal("AddNode on a host without a kubeconfig succeeded")
 	}
 	written := strings.Join(host.asked, "\n")
@@ -193,19 +213,27 @@ func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t
 			t.Errorf("the host wasn't written %q:\n%s", want, written)
 		}
 	}
-	if !slices.ContainsFunc(host.stopped, func(cmd string) bool { return strings.Contains(cmd, "INSTALL_K3S_VERSION='"+K3sVersion+"'") }) {
-		t.Errorf("the host wasn't asked to install k3s %s: %q", K3sVersion, host.stopped)
+	if !slices.ContainsFunc(host.stopped, func(cmd string) bool { return strings.Contains(cmd, "INSTALL_K3S_VERSION='"+k3s.DefaultVersion+"'") }) {
+		t.Errorf("the host wasn't asked to install k3s %s: %q", k3s.DefaultVersion, host.stopped)
 	}
 
 	joining := &stubRemote{result: sshclient.Result{Stdout: []byte("arch=x86_64\nmem_kib=2013456\nsystemd=yes\nhas=curl\nhas=flock\nhas=ip\naddr=ens10 10.0.0.3/32\n")}}
 	cp := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
-	orchestratorOf(Env{}, cluster, netip.MustParseAddr("10.0.0.2"), cp).Preflight(ctx, orchestratorHost{joining}, orchestrator.NodeRequest{Name: "node2"})
+	orchJoin, err := orchestratorOf(Env{}, cluster, netip.MustParseAddr("10.0.0.2"), cp)
+	if err != nil {
+		t.Fatalf("orchestratorOf join: %v", err)
+	}
+	orchJoin.Preflight(ctx, orchestratorHost{joining}, orchestrator.NodeRequest{Name: "node2"})
 	if !slices.ContainsFunc(joining.asked, func(cmd string) bool { return strings.Contains(cmd, "https://10.0.0.2:6443/ping") }) {
 		t.Errorf("the host that joins wasn't asked to reach the control plane at 10.0.0.2: %q", joining.asked)
 	}
 
-	unknown := clusterdir.Cluster{Ref: "prod", K3s: "v1.38.0+k3s1"}
-	if _, err := orchestratorOf(Env{}, unknown, netip.Addr{}, nil).Preflight(ctx, orchestratorHost{host}, orchestrator.NodeRequest{Name: "node1", ControlPlane: true}); err == nil || err.Error() != "mooctl has no checksum of k3s v1.38.0+k3s1's install script" {
+	unknown := clusterdir.Cluster{Ref: "prod", Engine: clusterdir.Engine{Type: "k3s", Version: "v1.38.0+k3s1"}}
+	orchUnknown, err := orchestratorOf(Env{}, unknown, netip.Addr{}, nil)
+	if err != nil {
+		t.Fatalf("orchestratorOf unknown version: %v", err)
+	}
+	if _, err := orchUnknown.Preflight(ctx, orchestratorHost{host}, orchestrator.NodeRequest{Name: "node1", ControlPlane: true}); err == nil || err.Error() != "mooctl has no checksum of k3s v1.38.0+k3s1's install script" {
 		t.Errorf("Preflight for a cluster of another k3s version: %v", err)
 	}
 }
@@ -248,7 +276,7 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/version":
-			fmt.Fprintf(w, `{"gitVersion":%q}`, K3sVersion)
+			fmt.Fprintf(w, `{"gitVersion":%q}`, k3s.DefaultVersion)
 		case "/api/v1/nodes":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"node1"}}]}`)
 		case "/api/v1/namespaces":
@@ -276,14 +304,14 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 	if err == nil || err.Error() != "installing k3s: exit 1: no network" {
 		t.Fatalf("node-add through the k3s backend, of a host whose install fails: %v\n%s", err, out.String())
 	}
-	wantWire := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1966 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: none\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1966 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading k3s " + K3sVersion + "\nUninstalling...\n"
+	wantWire := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1966 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: none\n  k3s: " + k3s.DefaultVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1966 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading k3s " + k3s.DefaultVersion + "\nUninstalling...\n"
 	if out.String() != wantWire {
 		t.Errorf("output:\n%s\nwant:\n%s", out.String(), wantWire)
 	}
 	all := strings.Join(asked, "\n")
 	for what, want := range map[string]string{
 		"the host that joins asked to reach the control plane at its address": "root@h2: curl -sk --max-time 10 -o /dev/null https://10.0.0.2:6443/ping",
-		"the cluster's version of k3s installed":                              "INSTALL_K3S_VERSION='" + K3sVersion + "' INSTALL_K3S_EXEC=agent",
+		"the cluster's version of k3s installed":                              "INSTALL_K3S_VERSION='" + k3s.DefaultVersion + "' INSTALL_K3S_EXEC=agent",
 		"the join token read on the control plane":                            "root@h1: cat /var/lib/rancher/k3s/server/agent-token",
 	} {
 		if !strings.Contains(all, want) {
@@ -310,4 +338,84 @@ func TestTheCommandsFakeConnectionRunsNothingOnAnEndedContext(t *testing.T) {
 	if err := conn.Upload(ctx, AppliedCommitFile, strings.NewReader("x"), 0o644, "root"); !errors.Is(err, context.Canceled) || len(c.hosts["root@h1"].files) != 0 {
 		t.Errorf("an upload on an ended context: %v, with the files %v written", err, c.hosts["root@h1"].files)
 	}
+}
+
+func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("defaultEngine returns k3s and k3s.DefaultVersion", func(t *testing.T) {
+		got := defaultEngine()
+		want := clusterdir.Engine{Type: "k3s", Version: k3s.DefaultVersion}
+		if got != want {
+			t.Errorf("defaultEngine() = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("orchestratorOf dispatches k3s and refuses unknown engines", func(t *testing.T) {
+		orch, err := orchestratorOf(Env{}, clusterdir.Cluster{Engine: defaultEngine()}, netip.Addr{}, nil)
+		if err != nil {
+			t.Fatalf("orchestratorOf(k3s): %v", err)
+		}
+		if _, ok := orch.(*k3s.Backend); !ok {
+			t.Errorf("orchestratorOf(k3s) returned %T, want *k3s.Backend", orch)
+		}
+		for _, bad := range []string{"", "docker", "nomad"} {
+			for _, env := range []Env{
+				{},
+				{Orchestrator: func(orchestrator.Host) orchestrator.Orchestrator { return &orchestratortest.Fake{} }},
+			} {
+				_, err := orchestratorOf(env, clusterdir.Cluster{Engine: clusterdir.Engine{Type: bad, Version: "1.0"}}, netip.Addr{}, nil)
+				if err == nil || !strings.Contains(err.Error(), "unsupported cluster engine") || !strings.Contains(err.Error(), "k3s") {
+					t.Errorf("orchestratorOf(%q) = %v, want actionable unsupported engine error", bad, err)
+				}
+			}
+		}
+	})
+
+	t.Run("status header and node-add plan render engine type and version dynamically", func(t *testing.T) {
+		eng := clusterdir.Engine{Type: "custom", Version: "2.3.4"}
+		var buf bytes.Buffer
+		(statusPrinter{out: &buf}).header("prod", eng, "1 node")
+		if want := "Cluster prod  custom 2.3.4  1 node\n"; buf.String() != want {
+			t.Errorf("status header = %q, want %q", buf.String(), want)
+		}
+		plan := formatNodeAddPlan("prod", clusterdir.Node{
+			Name:           "node1",
+			Target:         "root@h1",
+			ControlPlane:   true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		}, "", eng)
+		if !strings.Contains(plan, "  custom: 2.3.4 (install control plane)\n") {
+			t.Errorf("node-add plan did not render engine dynamically:\n%s", plan)
+		}
+		if strings.Contains(plan, "k3s") {
+			t.Errorf("node-add plan hardcoded k3s:\n%s", plan)
+		}
+	})
+
+	t.Run("only wire.go imports an orchestrator backend in cli", func(t *testing.T) {
+		entries, err := os.ReadDir(".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fset := token.NewFileSet()
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			f, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+			if err != nil {
+				t.Fatalf("parse %s: %v", name, err)
+			}
+			for _, imp := range f.Imports {
+				path := strings.Trim(imp.Path.Value, `"`)
+				if strings.HasPrefix(path, "github.com/moostackhq/moostack/internal/orchestrator/") && name != "wire.go" {
+					t.Errorf("%s imports orchestrator backend %s; only wire.go may import a backend", name, path)
+				}
+			}
+		}
+	})
 }

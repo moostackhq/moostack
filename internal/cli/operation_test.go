@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -311,7 +312,7 @@ func TestAnOperationWithoutTheControlPlaneTakesNoLock(t *testing.T) {
 func TestSameControlPlaneComparesTheHost(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "c")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1"})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: defaultEngine()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +320,7 @@ func TestSameControlPlaneComparesTheHost(t *testing.T) {
 		t.Errorf("no control plane before or after: %v", err)
 	}
 	key := testHostKey(t)
-	cp := clusterdir.Node{Name: "node1", Target: "h1", HostKey: key, ControlPlane: true}
+	cp := clusterdir.Node{Name: "node1", Target: "h1", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.2"), ControlPlane: true}
 	if err := d.WriteNode(cp); err != nil {
 		t.Fatal(err)
 	}

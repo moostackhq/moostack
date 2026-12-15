@@ -127,7 +127,11 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	_, digest, _ := strings.Cut(image, "@sha256:")
-	if err := runConsole(ctx, r, orchestratorThrough(env, cpClient), cpClient, cp, digest); err != nil {
+	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
+	if err != nil {
+		return err
+	}
+	if err := runConsole(ctx, r, orch, cpClient, cp, digest); err != nil {
 		return err
 	}
 	fmt.Fprintf(env.Stdout, "Deployed the console to %s\nImage: %s\n", d.Cluster.Ref, image)

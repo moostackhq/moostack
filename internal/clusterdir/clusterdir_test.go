@@ -25,6 +25,8 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 )
 
+var defaultTestEngine = clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}
+
 func TestParseRef(t *testing.T) {
 	for in, want := range map[string]clusterdir.Ref{
 		"prod":      {Prefix: "default", Name: "prod"},
@@ -69,7 +71,7 @@ func TestRootIsUnderTheUserConfigDir(t *testing.T) {
 	}
 }
 
-func hostKey(t *testing.T) ssh.PublicKey {
+func hostKey(t testing.TB) ssh.PublicKey {
 	t.Helper()
 	k, _, _, _, err := ssh.ParseAuthorizedKey([]byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbHmd8BqC8tF5oS4yqF0g6z5gzK9g3s0aFZ7y2H8U5c"))
 	if err != nil {
@@ -80,11 +82,11 @@ func hostKey(t *testing.T) ssh.PublicKey {
 
 func TestNodesRoundTripControlPlaneFirst(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "default", "prod")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1"}); !errors.Is(err, clusterdir.ErrExists) {
+	if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: clusterdir.Engine{Type: "k3s", Version: "v1"}}); !errors.Is(err, clusterdir.ErrExists) {
 		t.Errorf("a second Init: %v", err)
 	}
 	if _, ok, err := d.ControlPlane(); ok || err != nil {
@@ -92,9 +94,9 @@ func TestNodesRoundTripControlPlaneFirst(t *testing.T) {
 	}
 	key := hostKey(t)
 	nodes := []clusterdir.Node{
-		{Name: "node10", Target: "op@h10", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Interface: "ens10", Architecture: "arm64", MemoryMiB: 3900, GOGC: "25", GOMEMLIMIT: "390MiB"},
-		{Name: "node2", Target: "h2", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 16000, GOMEMLIMIT: "1600MiB"},
-		{Name: "node3", Target: "h3", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, GOGC: "25", GOMEMLIMIT: "491MiB", ControlPlane: true},
+		{Name: "node10", Target: "op@h10", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Interface: "ens10", Architecture: "arm64", MemoryMiB: 3900},
+		{Name: "node2", Target: "h2", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 16000},
+		{Name: "node3", Target: "h3", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, ControlPlane: true},
 	}
 	for _, n := range nodes {
 		if err := d.WriteNode(n); err != nil {
@@ -119,7 +121,7 @@ func TestNodesRoundTripControlPlaneFirst(t *testing.T) {
 		t.Errorf("node2's public address = %v, %v; node3's = %v", n2.PublicAddress, err, got[0].PublicAddress)
 	}
 	cp, ok, _ := d.ControlPlane()
-	if !ok || cp.Name != "node3" || cp.PrivateAddress != netip.MustParseAddr("10.0.0.2") || cp.GOMEMLIMIT != "491MiB" || !cp.ControlPlane || string(cp.HostKey.Marshal()) != string(key.Marshal()) {
+	if !ok || cp.Name != "node3" || cp.PrivateAddress != netip.MustParseAddr("10.0.0.2") || !cp.ControlPlane || string(cp.HostKey.Marshal()) != string(key.Marshal()) {
 		t.Errorf("control plane = %+v", cp)
 	}
 	if err := d.RemoveNode("node2"); err != nil {
@@ -132,11 +134,11 @@ func TestNodesRoundTripControlPlaneFirst(t *testing.T) {
 
 func TestOpenRefusesAnUnknownField(t *testing.T) {
 	path := t.TempDir()
-	d, err := clusterdir.Init(filepath.Join(path, "c"), clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+	d, err := clusterdir.Init(filepath.Join(path, "c"), clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(d.Path, clusterdir.FileName), []byte("ref: c\nk3s: v1\nrelease: x\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(d.Path, clusterdir.FileName), []byte("version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1\nrelease: x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := clusterdir.Open(d.Path); err == nil {
@@ -148,7 +150,7 @@ func TestInitRefusesADirectoryMadeMeanwhileAndLeavesIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "acme", "prod")
 	os.MkdirAll(path, 0o755)
 	os.WriteFile(filepath.Join(path, "keep"), []byte("x"), 0o644)
-	if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "acme/prod", K3s: "v1"}); !errors.Is(err, clusterdir.ErrExists) {
+	if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "acme/prod", Engine: clusterdir.Engine{Type: "k3s", Version: "v1"}}); !errors.Is(err, clusterdir.ErrExists) {
 		t.Errorf("Init = %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(path, "keep")); err != nil {
@@ -156,24 +158,28 @@ func TestInitRefusesADirectoryMadeMeanwhileAndLeavesIt(t *testing.T) {
 	}
 }
 
-func TestNodesRefusesNamesAndLinksItWouldNotWrite(t *testing.T) {
+func TestStateRefusesBadNodeNamesAndLinks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1"})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: clusterdir.Engine{Type: "k3s", Version: "v1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.MkdirAll(filepath.Join(path, "nodes"), 0o755)
-	os.WriteFile(filepath.Join(path, "nodes", "Bad_Name.yml"), []byte("target: x\n"), 0o644)
-	if _, err := d.Nodes(); err == nil {
-		t.Error("a node file with a bad name was taken")
-	}
-	os.RemoveAll(filepath.Join(path, "nodes"))
-	elsewhere := t.TempDir()
-	if err := os.Symlink(elsewhere, filepath.Join(path, "nodes")); err != nil {
+	keyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey(t))))
+	badState := "version: \"1.0\"\nengine:\n  type: k3s\n  version: v1\nnodes:\n  Bad_Name:\n    target: root@x\n    host_key: " + keyStr + "\n    private_address: 10.0.0.1\n"
+	if err := os.WriteFile(filepath.Join(path, clusterdir.StateFileName), []byte(badState), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Nodes(); err == nil {
-		t.Error("a nodes symlink was followed")
+		t.Error("a state file with a bad node name was taken")
+	}
+	os.Remove(filepath.Join(path, clusterdir.StateFileName))
+	other := filepath.Join(t.TempDir(), "elsewhere.yaml")
+	os.WriteFile(other, []byte(badState), 0o644)
+	if err := os.Symlink(other, filepath.Join(path, clusterdir.StateFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Nodes(); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Errorf("Nodes with symlinked state = %v", err)
 	}
 }
 
@@ -192,20 +198,6 @@ func TestWriteFileReplacesWholeAndLeavesNoTemporaryFile(t *testing.T) {
 	}
 	if err := clusterdir.WriteFile(filepath.Join(dir, "missing", "f"), []byte("x")); err == nil {
 		t.Error("a write into a missing directory passed")
-	}
-}
-
-func TestNodesRefusesANodeFileThatIsALink(t *testing.T) {
-	d, err := clusterdir.Init(filepath.Join(t.TempDir(), "c"), clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	other := filepath.Join(t.TempDir(), "elsewhere.yml")
-	os.WriteFile(other, []byte("target: root@h\n"), 0o644)
-	os.MkdirAll(filepath.Join(d.Path, "nodes"), 0o755)
-	os.Symlink(other, filepath.Join(d.Path, "nodes", "node1.yml"))
-	if _, err := d.Nodes(); err == nil || !strings.Contains(err.Error(), "symbolic link") {
-		t.Errorf("Nodes = %v", err)
 	}
 }
 
@@ -251,7 +243,15 @@ func authority(t testing.TB) string {
 func TestTheACMEServerAndItsAuthorityRoundTrip(t *testing.T) {
 	ca := authority(t) + authority(t)
 	path := filepath.Join(t.TempDir(), "c")
-	want := clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com", ACMEServer: "https://192.0.2.2:14000/dir", ACMECA: ca}
+	want := clusterdir.Cluster{
+		Ref:    "c",
+		Engine: defaultTestEngine,
+		ACME: clusterdir.ACME{
+			Email:  "ops@example.com",
+			Server: "https://192.0.2.2:14000/dir",
+			CA:     ca,
+		},
+	}
 	if _, err := clusterdir.Init(path, want); err != nil {
 		t.Fatal(err)
 	}
@@ -259,28 +259,32 @@ func TestTheACMEServerAndItsAuthorityRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Cluster != want {
+	if !d.Cluster.Equal(want) {
 		t.Errorf("the cluster reads back as %+v, want %+v", d.Cluster, want)
 	}
 	file, err := os.ReadFile(filepath.Join(path, clusterdir.FileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(file), "acme_server: https://192.0.2.2:14000/dir\n") || !strings.Contains(string(file), "acme_ca: |\n") {
-		t.Errorf("the cluster file doesn't hold the server and its authority under their keys:\n%s", file)
+	if !strings.Contains(string(file), "acme:\n") || !strings.Contains(string(file), "  server: https://192.0.2.2:14000/dir\n") || !strings.Contains(string(file), "  ca: |\n") {
+		t.Errorf("the cluster file doesn't hold the server and its authority under acme:\n%s", file)
 	}
 }
 
 func TestAClusterWithoutAnACMEServerWritesNoKeyForIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c")
-	if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com"}); err != nil {
+	if _, err := clusterdir.Init(path, clusterdir.Cluster{
+		Ref:    "c",
+		Engine: defaultTestEngine,
+		ACME:   clusterdir.ACME{Email: "ops@example.com"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	file, err := os.ReadFile(filepath.Join(path, clusterdir.FileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "ref: c\nk3s: v1.37.2+k3s1\nemail: ops@example.com\n"; string(file) != want {
+	if want := "version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nacme:\n  email: ops@example.com\n"; string(file) != want {
 		t.Errorf("the cluster file is %q, want %q", file, want)
 	}
 }
@@ -290,35 +294,39 @@ func TestAnACMEServerOrAuthorityThatCannotBeUsedIsRefused(t *testing.T) {
 	for name, c := range map[string]struct {
 		server, ca, want string
 	}{
-		"an authority without a server":                              {"", ca, "acme_ca is set without acme_server"},
-		"a server over plain HTTP":                                   {"http://acme.example.com/dir", "", `acme_server: "http://acme.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII`},
-		"a server that is no URL":                                    {"acme.example.com/dir", "", `acme_server: "acme.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII`},
-		"a server without a host":                                    {"https:///dir", "", `acme_server: "https:///dir" names no host`},
-		"a server with a user":                                       {"https://user:secret@acme.example.com/dir", "", "acme_server: the URL holds an @, which isn't taken"},
-		"a server with a password that is no URL":                    {"https://user:secret@acme example.com/dir", "", "acme_server: the URL holds an @, which isn't taken"},
-		"a server with a space in its path":                          {"https://acme.example.com/a b", "", `acme_server: "https://acme.example.com/a b" isn't a URL that starts https:// and holds only printable ASCII`},
-		"an authority with text before it":                           {"https://acme.example.com/dir", "# a comment\n" + ca, "acme_ca: text that isn't a certificate in PEM"},
-		"an authority with text between":                             {"https://acme.example.com/dir", ca + "junk\n" + ca, "acme_ca: text that isn't a certificate in PEM"},
+		"an authority without a server":                              {"", ca, "acme: ca is set without server"},
+		"a server over plain HTTP":                                   {"http://acme.example.com/dir", "", `acme: server: "http://acme.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII`},
+		"a server that is no URL":                                    {"acme.example.com/dir", "", `acme: server: "acme.example.com/dir" isn't a URL that starts https:// and holds only printable ASCII`},
+		"a server without a host":                                    {"https:///dir", "", `acme: server: "https:///dir" names no host`},
+		"a server with a user":                                       {"https://user:secret@acme.example.com/dir", "", "acme: server: the URL holds an @, which isn't taken"},
+		"a server with a password that is no URL":                    {"https://user:secret@acme example.com/dir", "", "acme: server: the URL holds an @, which isn't taken"},
+		"a server with a space in its path":                          {"https://acme.example.com/a b", "", `acme: server: "https://acme.example.com/a b" isn't a URL that starts https:// and holds only printable ASCII`},
+		"an authority with text before it":                           {"https://acme.example.com/dir", "# a comment\n" + ca, "acme: ca: text that isn't a certificate in PEM"},
+		"an authority with text between":                             {"https://acme.example.com/dir", ca + "junk\n" + ca, "acme: ca: text that isn't a certificate in PEM"},
 		"a server with a line break":                                 {"https://acme.example.com/dir\nx: y", "", "isn't a URL that starts https:// and holds only printable ASCII"},
-		"an authority that is no PEM":                                {"https://acme.example.com/dir", "not a certificate\n", "acme_ca: text that isn't a certificate in PEM"},
-		"an authority with text after it":                            {"https://acme.example.com/dir", ca + "trailing\n", "acme_ca: text that isn't a certificate in PEM"},
-		"an authority with a damaged certificate before a whole one": {"https://acme.example.com/dir", strings.Replace(ca, "\n", "\n!", 1) + ca, "acme_ca: a block of PEM that isn't whole"},
-		"an authority with an unfinished block":                      {"https://acme.example.com/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n" + ca, "acme_ca: a block of PEM that isn't whole"},
-		"an authority with a header":                                 {"https://acme.example.com/dir", strings.Replace(ca, "\n", "\nComment: text\n\n", 1), "acme_ca: a certificate with headers"},
-		"an authority whose block's type holds an escape":            {"https://acme.example.com/dir", "-----BEGIN \x1b[31mEVIL-----\nAAAA\n-----END \x1b[31mEVIL-----\n", `acme_ca: a "\x1b[31mEVIL" where a CERTIFICATE belongs`},
-		"a text over the read limit":                                 {"https://acme.example.com/dir", strings.Repeat("\n", 4*(64<<10)) + ca, "acme_ca: more than 256 KiB of text"},
-		"a server over its length":                                   {"https://acme.example.com/" + strings.Repeat("a", 2048), "", "acme_server: the URL is longer than 2048 bytes"},
-		"an authority over the size limit":                           {"https://acme.example.com/dir", strings.Repeat(ca, 1+(64<<10)/len(ca)), "acme_ca: more than 64 KiB of certificates"},
-		"an authority over the size limit once written in lines":     {"https://acme.example.com/dir", strings.Repeat(oneLine(ca), (64<<10)/len(oneLine(ca))), "acme_ca: more than 64 KiB of certificates"},
+		"an authority that is no PEM":                                {"https://acme.example.com/dir", "not a certificate\n", "acme: ca: text that isn't a certificate in PEM"},
+		"an authority with text after it":                            {"https://acme.example.com/dir", ca + "trailing\n", "acme: ca: text that isn't a certificate in PEM"},
+		"an authority with a damaged certificate before a whole one": {"https://acme.example.com/dir", strings.Replace(ca, "\n", "\n!", 1) + ca, "acme: ca: a block of PEM that isn't whole"},
+		"an authority with an unfinished block":                      {"https://acme.example.com/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n" + ca, "acme: ca: a block of PEM that isn't whole"},
+		"an authority with a header":                                 {"https://acme.example.com/dir", strings.Replace(ca, "\n", "\nComment: text\n\n", 1), "acme: ca: a certificate with headers"},
+		"an authority whose block's type holds an escape":            {"https://acme.example.com/dir", "-----BEGIN \x1b[31mEVIL-----\nAAAA\n-----END \x1b[31mEVIL-----\n", `acme: ca: a "\x1b[31mEVIL" where a CERTIFICATE belongs`},
+		"a text over the read limit":                                 {"https://acme.example.com/dir", strings.Repeat("\n", 4*(64<<10)) + ca, "acme: ca: more than 256 KiB of text"},
+		"a server over its length":                                   {"https://acme.example.com/" + strings.Repeat("a", 2048), "", "acme: server: the URL is longer than 2048 bytes"},
+		"an authority over the size limit":                           {"https://acme.example.com/dir", strings.Repeat(ca, 1+(64<<10)/len(ca)), "acme: ca: more than 64 KiB of certificates"},
+		"an authority over the size limit once written in lines":     {"https://acme.example.com/dir", strings.Repeat(oneLine(ca), (64<<10)/len(oneLine(ca))), "acme: ca: more than 64 KiB of certificates"},
 		"a server with a letter beyond ASCII":                        {"https://acmé.example.com/dir", "", "isn't a URL that starts https:// and holds only printable ASCII"},
-		"an authority that is empty lines":                           {"https://acme.example.com/dir", "\n\n", "acme_ca: no certificate in PEM"},
+		"an authority that is empty lines":                           {"https://acme.example.com/dir", "\n\n", "acme: ca: no certificate in PEM"},
 		"a server with its scheme in capitals":                       {"HTTPS://acme.example.com/dir", "", "isn't a URL that starts https:// and holds only printable ASCII"},
-		"an authority that is a key":                                 {"https://acme.example.com/dir", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", "acme_ca: a \"PRIVATE KEY\" where a CERTIFICATE belongs"},
-		"an authority that doesn't parse":                            {"https://acme.example.com/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "acme_ca: "},
+		"an authority that is a key":                                 {"https://acme.example.com/dir", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", "acme: ca: a \"PRIVATE KEY\" where a CERTIFICATE belongs"},
+		"an authority that doesn't parse":                            {"https://acme.example.com/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "acme: ca: "},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "c")
-			cluster := clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", ACMEServer: c.server, ACMECA: c.ca}
+			cluster := clusterdir.Cluster{
+				Ref:    "c",
+				Engine: defaultTestEngine,
+				ACME:   clusterdir.ACME{Server: c.server, CA: c.ca},
+			}
 			_, err := clusterdir.Init(path, cluster)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Errorf("Init: %v, want an error holding %q", err, c.want)
@@ -330,12 +338,23 @@ func TestAnACMEServerOrAuthorityThatCannotBeUsedIsRefused(t *testing.T) {
 				t.Errorf("the refused cluster's directory is there: %v", statErr)
 			}
 
-			// The same values in a cluster file written by hand.
-			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine})
 			if err != nil {
 				t.Fatal(err)
 			}
-			data, err := yaml.Marshal(cluster)
+			acmeMap := map[string]string{}
+			if c.server != "" {
+				acmeMap["server"] = c.server
+			}
+			if c.ca != "" {
+				acmeMap["ca"] = c.ca
+			}
+			data, err := yaml.Marshal(map[string]any{
+				"version": "1.0",
+				"ref":     "c",
+				"engine":  map[string]string{"type": "k3s", "version": "v1.37.2+k3s1"},
+				"acme":    acmeMap,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -349,10 +368,6 @@ func TestAnACMEServerOrAuthorityThatCannotBeUsedIsRefused(t *testing.T) {
 	}
 }
 
-// A cluster that Init takes has an ACME server that starts https://, is
-// printable ASCII and holds no @, and an authority of whole certificates;
-// it reads back from its file as Init holds it. A refusal doesn't repeat
-// what is before the server's @.
 func FuzzACMEServerAndAuthority(f *testing.F) {
 	ca := authority(f)
 	for _, seed := range [][2]string{
@@ -364,7 +379,7 @@ func FuzzACMEServerAndAuthority(f *testing.F) {
 		f.Add(seed[0], seed[1])
 	}
 	f.Fuzz(func(t *testing.T, server, ca string) {
-		c := clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", ACMEServer: server, ACMECA: ca}
+		c := clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine, ACME: clusterdir.ACME{Server: server, CA: ca}}
 		path := filepath.Join(t.TempDir(), "c")
 		made, err := clusterdir.Init(path, c)
 		if err != nil {
@@ -390,14 +405,14 @@ func FuzzACMEServerAndAuthority(f *testing.F) {
 		if got, want := strings.Count(ca, "-----BEGIN "), strings.Count(ca, "-----END CERTIFICATE-----"); got != want || (ca != "" && got == 0) {
 			t.Fatalf("the authority %q was taken, with %d blocks begun and %d certificates ended", ca, got, want)
 		}
-		if made.Cluster.ACMEServer != server || strings.Count(made.Cluster.ACMECA, "-----BEGIN CERTIFICATE-----\n") != strings.Count(ca, "-----BEGIN ") {
-			t.Fatalf("Init holds the server %q and the authority %q of %q and %q", made.Cluster.ACMEServer, made.Cluster.ACMECA, server, ca)
+		if made.Cluster.ACME.Server != server || strings.Count(made.Cluster.ACME.CA, "-----BEGIN CERTIFICATE-----\n") != strings.Count(ca, "-----BEGIN ") {
+			t.Fatalf("Init holds the server %q and the authority %q of %q and %q", made.Cluster.ACME.Server, made.Cluster.ACME.CA, server, ca)
 		}
 		d, err := clusterdir.Open(path)
 		if err != nil {
 			t.Fatalf("the cluster of the server %q and the authority %q doesn't open: %v", server, ca, err)
 		}
-		if d.Cluster != made.Cluster {
+		if !d.Cluster.Equal(made.Cluster) {
 			t.Fatalf("the cluster reads back as %+v, want %+v", d.Cluster, made.Cluster)
 		}
 	})
@@ -406,26 +421,29 @@ func FuzzACMEServerAndAuthority(f *testing.F) {
 func TestAnAuthorityWrittenByHandInAnotherFormIsReadInMooctls(t *testing.T) {
 	ca := authority(t)
 	path := filepath.Join(t.TempDir(), "c")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", ACMEServer: "https://acme.example.com/dir", ACMECA: "\n" + strings.ReplaceAll(ca, "\n", "\r\n") + "\n" + ca})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{
+		Ref:    "c",
+		Engine: defaultTestEngine,
+		ACME:   clusterdir.ACME{Server: "https://acme.example.com/dir", CA: "\n" + strings.ReplaceAll(ca, "\n", "\r\n") + "\n" + ca},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Cluster.ACMECA != ca+ca {
-		t.Errorf("Init holds the authority as %q, want %q", d.Cluster.ACMECA, ca+ca)
+	if d.Cluster.ACME.CA != ca+ca {
+		t.Errorf("Init holds the authority as %q, want %q", d.Cluster.ACME.CA, ca+ca)
 	}
-	file := "ref: c\nk3s: v1.37.2+k3s1\nacme_server: https://acme.example.com/dir\nacme_ca: |-\n  " + strings.ReplaceAll(strings.TrimSpace(ca), "\n", "\n  ") + "\n"
+	file := "version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nacme:\n  server: https://acme.example.com/dir\n  ca: |-\n    " + strings.ReplaceAll(strings.TrimSpace(ca), "\n", "\n    ") + "\n"
 	if err := os.WriteFile(filepath.Join(path, clusterdir.FileName), []byte(file), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if d, err = clusterdir.Open(path); err != nil {
 		t.Fatal(err)
 	}
-	if d.Cluster.ACMECA != ca {
-		t.Errorf("Open holds the authority as %q, want %q", d.Cluster.ACMECA, ca)
+	if d.Cluster.ACME.CA != ca {
+		t.Errorf("Open holds the authority as %q, want %q", d.Cluster.ACME.CA, ca)
 	}
 }
 
-// oneLine is the certificate ca with its base64 on one line.
 func oneLine(ca string) string {
 	body := strings.TrimSuffix(strings.TrimPrefix(ca, "-----BEGIN CERTIFICATE-----\n"), "-----END CERTIFICATE-----\n")
 	return "-----BEGIN CERTIFICATE-----\n" + strings.ReplaceAll(body, "\n", "") + "\n-----END CERTIFICATE-----\n"
@@ -440,13 +458,17 @@ func TestAnAuthorityIsTakenUpToItsBounds(t *testing.T) {
 		"256 KiB of text with those certificates in": spaced,
 	} {
 		path := filepath.Join(t.TempDir(), "c")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", ACMEServer: "https://acme.example.com/" + strings.Repeat("a", 2048-len("https://acme.example.com/")), ACMECA: text})
+		d, err := clusterdir.Init(path, clusterdir.Cluster{
+			Ref:    "c",
+			Engine: defaultTestEngine,
+			ACME:   clusterdir.ACME{Server: "https://acme.example.com/" + strings.Repeat("a", 2048-len("https://acme.example.com/")), CA: text},
+		})
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		if d.Cluster.ACMECA != most {
-			t.Errorf("%s: %d bytes of certificates are held, want %d", name, len(d.Cluster.ACMECA), len(most))
+		if d.Cluster.ACME.CA != most {
+			t.Errorf("%s: %d bytes of certificates are held, want %d", name, len(d.Cluster.ACME.CA), len(most))
 		}
 		if _, err := clusterdir.Open(path); err != nil {
 			t.Errorf("%s, read again: %v", name, err)
@@ -456,7 +478,11 @@ func TestAnAuthorityIsTakenUpToItsBounds(t *testing.T) {
 
 func TestSetDomainWithoutADomainLeavesTheClusterFileWithoutTheKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com"})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{
+		Ref:    "c",
+		Engine: defaultTestEngine,
+		ACME:   clusterdir.ACME{Email: "ops@example.com"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +495,7 @@ func TestSetDomainWithoutADomainLeavesTheClusterFileWithoutTheKey(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "ref: c\nk3s: v1.37.2+k3s1\nemail: ops@example.com\n"; string(file) != want || d.Cluster.Domain != "" {
+	if want := "version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nacme:\n  email: ops@example.com\n"; string(file) != want || d.Cluster.Domain != "" {
 		t.Errorf("the cluster file is %q and the open directory's domain %q, want %q and none", file, d.Cluster.Domain, want)
 	}
 	again, err := clusterdir.Open(path)
@@ -480,7 +506,11 @@ func TestSetDomainWithoutADomainLeavesTheClusterFileWithoutTheKey(t *testing.T) 
 
 func TestTheDomainRoundTripsUnderItsKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1", Email: "ops@example.com"})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{
+		Ref:    "c",
+		Engine: defaultTestEngine,
+		ACME:   clusterdir.ACME{Email: "ops@example.com"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,7 +524,7 @@ func TestTheDomainRoundTripsUnderItsKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "ref: c\nk3s: v1.37.2+k3s1\nemail: ops@example.com\ndomain: c1.example.com\n"; string(file) != want {
+	if want := "version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ndomain: c1.example.com\nacme:\n  email: ops@example.com\n"; string(file) != want {
 		t.Errorf("the cluster file is %q, want %q", file, want)
 	}
 	again, err := clusterdir.Open(path)
@@ -506,8 +536,6 @@ func TestTheDomainRoundTripsUnderItsKey(t *testing.T) {
 	}
 }
 
-// refusedDomains are domains a cluster can't have, each with what its
-// refusal holds.
 var refusedDomains = map[string]struct{ domain, want string }{
 	"a label in capitals":           {"C1.example.com", "isn't a host name"},
 	"an underscore":                 {"c_1.example.com", "isn't a host name"},
@@ -539,7 +567,7 @@ func TestADomainThatIsNoHostNameOrLeavesNoRoomForTheConsoleIsRefused(t *testing.
 				t.Errorf("CheckDomain: %v, want an error holding %q", err, c.want)
 			}
 			path := filepath.Join(t.TempDir(), "c")
-			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -551,8 +579,12 @@ func TestADomainThatIsNoHostNameOrLeavesNoRoomForTheConsoleIsRefused(t *testing.
 				t.Errorf("the refused domain changed the cluster file to %q, and the open directory's domain to %q", after, d.Cluster.Domain)
 			}
 
-			// The same domain in a cluster file written by hand.
-			data, err := yaml.Marshal(map[string]string{"ref": "c", "k3s": "v1.37.2+k3s1", "domain": c.domain})
+			data, err := yaml.Marshal(map[string]any{
+				"version": "1.0",
+				"ref":     "c",
+				"engine":  map[string]string{"type": "k3s", "version": "v1.37.2+k3s1"},
+				"domain":  c.domain,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -578,9 +610,6 @@ func TestADomainIsTakenUpToItsLength(t *testing.T) {
 	}
 }
 
-// A domain that is taken is only lowercase letters, digits, hyphens and
-// dots, and console. in front of it is a host name a certificate can
-// name.
 func FuzzDomain(f *testing.F) {
 	for _, c := range refusedDomains {
 		f.Add(c.domain)
@@ -626,7 +655,7 @@ func TestSetDomainWithoutADomainThatCantWriteLeavesTheDomain(t *testing.T) {
 		t.Skip("root writes to a directory that isn't writable")
 	}
 	path := filepath.Join(t.TempDir(), "c")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,16 +675,12 @@ func TestSetDomainWithoutADomainThatCantWriteLeavesTheDomain(t *testing.T) {
 	}
 }
 
-// TestSequencesOfDomainsSetAndRemovedReadBackAsTheLastOneTaken sets
-// generated sequences of domains, none and what is no domain, and after
-// each reads the directory again: it holds the last domain that was
-// taken, and the file the key only while there is one.
 func TestSequencesOfDomainsSetAndRemovedReadBackAsTheLastOneTaken(t *testing.T) {
 	choices := []string{"", "", "c1.example.com", "c2.example.com", "a.b", "C1.example.com", "c1..example.com", "192.0.2.10"}
 	for seed := range uint64(20) {
 		rng := mathrand.New(mathrand.NewPCG(seed, 16))
 		path := filepath.Join(t.TempDir(), "c")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -683,7 +708,7 @@ func TestSetDomainThatCantWriteLeavesTheOpenDirectoryAndTheFileAsTheyWere(t *tes
 		t.Skip("root writes to a directory that isn't writable")
 	}
 	path := filepath.Join(t.TempDir(), "c")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -703,9 +728,10 @@ func TestSetDomainThatCantWriteLeavesTheOpenDirectoryAndTheFileAsTheyWere(t *tes
 	}
 }
 
-func TestClusterAndNodeFilesRefuseUnhashableMultiDocAndEmpty(t *testing.T) {
-	validCluster := "ref: c\nk3s: v1.37.2+k3s1\n"
-	validNode := "private_address: 10.0.0.1\nhost_key: ssh-ed25519 AAAA\n"
+func TestClusterAndStateFilesRefuseUnhashableMultiDocAndEmpty(t *testing.T) {
+	validCluster := "version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n"
+	keyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey(t))))
+	validState := "version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nnodes:\n  node1:\n    target: root@h1\n    control_plane: true\n    host_key: " + keyStr + "\n    private_address: 10.0.0.1\n"
 	cases := func(valid string) map[string]struct {
 		content string
 		want    string
@@ -737,18 +763,14 @@ func TestClusterAndNodeFilesRefuseUnhashableMultiDocAndEmpty(t *testing.T) {
 			}
 		})
 	}
-	for name, tc := range cases(validNode) {
-		t.Run("node/"+name, func(t *testing.T) {
+	for name, tc := range cases(validState) {
+		t.Run("state/"+name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "c")
-			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", K3s: "v1.37.2+k3s1"})
+			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine})
 			if err != nil {
 				t.Fatal(err)
 			}
-			nodesDir := filepath.Join(path, "nodes")
-			if err := os.MkdirAll(nodesDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(nodesDir, "node1.yml"), []byte(tc.content), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(path, clusterdir.StateFileName), []byte(tc.content), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			_, err = d.Nodes()
@@ -759,30 +781,29 @@ func TestClusterAndNodeFilesRefuseUnhashableMultiDocAndEmpty(t *testing.T) {
 	}
 }
 
-func FuzzOpenAndNodes(f *testing.F) {
+func FuzzOpenAndState(f *testing.F) {
+	keyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey(f))))
 	for _, seed := range [][2]string{
-		{"ref: c\nk3s: v1.37.2+k3s1\n", "name: n1\nrole: control-plane\nprivate_address: 10.0.0.1\n"},
+		{"version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n", "version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nnodes:\n  node1:\n    target: root@h1\n    control_plane: true\n    host_key: " + keyStr + "\n    private_address: 10.0.0.1\n"},
+		{"version: \"1.1\"\nunknown: true\n", "version: \"1.1\"\nunknown: true\n"},
 		{"? [a]: x\n<<: {}\n", "? {a: b}: x\n<<: {}\n"},
 		{"ref: c\n---\nref: d\n", ""},
 		{"a: &a\n  <<: *a\n", "a: &a\n  <<: *a\n"},
 	} {
 		f.Add([]byte(seed[0]), []byte(seed[1]))
 	}
-	f.Fuzz(func(t *testing.T, clusterData, nodeData []byte) {
+	f.Fuzz(func(t *testing.T, clusterData, stateData []byte) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), clusterData, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(filepath.Join(dir, "nodes"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "nodes", "n1.yml"), nodeData, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, clusterdir.StateFileName), stateData, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		d, err := clusterdir.Open(dir)
 		if err != nil {
 			return
 		}
-		_, _ = d.Nodes()
+		_, _, _ = d.State()
 	})
 }

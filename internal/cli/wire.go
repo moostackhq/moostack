@@ -16,19 +16,42 @@ import (
 	"github.com/moostackhq/moostack/internal/sshclient"
 )
 
-func orchestratorThrough(env Env, cp remote) orchestrator.Orchestrator {
-	return orchestratorOf(env, clusterdir.Cluster{}, netip.Addr{}, cp)
+func defaultEngine() clusterdir.Engine {
+	return clusterdir.Engine{Type: "k3s", Version: k3s.DefaultVersion}
 }
 
-func orchestratorOf(env Env, c clusterdir.Cluster, at netip.Addr, cp remote) orchestrator.Orchestrator {
+func orchestratorForCheck(env Env) orchestrator.Orchestrator {
+	orch, err := orchestratorOf(env, clusterdir.Cluster{Engine: defaultEngine()}, netip.Addr{}, nil)
+	if err != nil {
+		panic(err)
+	}
+	return orch
+}
+
+func orchestratorThrough(env Env, c clusterdir.Cluster, cp remote) (orchestrator.Orchestrator, error) {
+	return orchestratorOf(env, c, netip.Addr{}, cp)
+}
+
+func orchestratorOf(env Env, c clusterdir.Cluster, at netip.Addr, cp remote) (orchestrator.Orchestrator, error) {
+	if c.Engine.Type != "k3s" {
+		return nil, fmt.Errorf("unsupported cluster engine %q; supported engines: k3s", c.Engine.Type)
+	}
 	var host orchestrator.Host
 	if cp != nil {
 		host = orchestratorHost{cp}
 	}
 	if env.Orchestrator != nil {
-		return env.Orchestrator(host)
+		return env.Orchestrator(host), nil
 	}
-	return k3s.Through(host, k3s.Cluster{Version: c.K3s, Email: c.Email, ACMEServer: c.ACMEServer, ACMECA: c.ACMECA, Registry: registry.Name, RegistryPort: registry.Port, ControlPlane: at})
+	return k3s.Through(host, k3s.Cluster{
+		Version:      c.Engine.Version,
+		Email:        c.ACME.Email,
+		ACMEServer:   c.ACME.Server,
+		ACMECA:       c.ACME.CA,
+		Registry:     registry.Name,
+		RegistryPort: registry.Port,
+		ControlPlane: at,
+	}), nil
 }
 
 type orchestratorHost struct{ r remote }

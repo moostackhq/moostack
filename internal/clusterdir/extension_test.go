@@ -42,17 +42,29 @@ func testNode(t testing.TB, name string, cp bool) clusterdir.Node {
 		Interface:      "eth0",
 		Architecture:   "amd64",
 		MemoryMiB:      2048,
-		GOMEMLIMIT:     "512MiB",
 		ControlPlane:   cp,
 	}
+}
+
+const validClusterYAML = "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n"
+
+func validStateYAML(t testing.TB, key ssh.PublicKey) string {
+	t.Helper()
+	return clusterdir.StateHeader +
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nnodes:\n  node1:\n    target: root@n1\n    control_plane: true\n    host_key: " +
+		strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))) +
+		"\n    private_address: 10.0.0.2\n    interface: eth0\n    architecture: amd64\n    memory_mib: 2048\n"
 }
 
 func TestInitAndWriteNodeCreateCanonicalYAML(t *testing.T) {
 	if clusterdir.FileName != "cluster.yaml" {
 		t.Fatalf("FileName = %q, want cluster.yaml", clusterdir.FileName)
 	}
+	if clusterdir.StateFileName != "cluster.state.yaml" {
+		t.Fatalf("StateFileName = %q, want cluster.state.yaml", clusterdir.StateFileName)
+	}
 	path := filepath.Join(t.TempDir(), "prod")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,20 +74,23 @@ func TestInitAndWriteNodeCreateCanonicalYAML(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(path, "cluster.yml")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("unexpected cluster.yml: %v", err)
 	}
+	if _, err := os.Lstat(filepath.Join(path, "cluster.state.yaml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unexpected cluster.state.yaml before first node: %v", err)
+	}
 	if err := d.WriteNode(testNode(t, "node1", true)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(path, "nodes", "node1.yaml")); err != nil {
-		t.Fatalf("expected nodes/node1.yaml: %v", err)
+	if _, err := os.Lstat(filepath.Join(path, "cluster.state.yaml")); err != nil {
+		t.Fatalf("expected cluster.state.yaml: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(path, "nodes", "node1.yml")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("unexpected nodes/node1.yml: %v", err)
+	if _, err := os.Lstat(filepath.Join(path, "cluster.state.yml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unexpected cluster.state.yml: %v", err)
 	}
 }
 
 func TestYMLReadAndUpdateInPlaceWithMixedExtensions(t *testing.T) {
 	path := t.TempDir()
-	if err := os.WriteFile(filepath.Join(path, "cluster.yml"), []byte("ref: prod\nk3s: v1.37.2+k3s1\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(path, "cluster.yml"), []byte(validClusterYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	d, err := clusterdir.Open(path)
@@ -107,12 +122,15 @@ func TestYMLReadAndUpdateInPlaceWithMixedExtensions(t *testing.T) {
 	if err := d.WriteNode(n1); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(filepath.Join(path, "nodes", "node1.yaml"), filepath.Join(path, "nodes", "node1.yml")); err != nil {
+	if err := os.Rename(filepath.Join(path, "cluster.state.yaml"), filepath.Join(path, "cluster.state.yml")); err != nil {
 		t.Fatal(err)
 	}
 	n2 := testNode(t, "node2", false)
 	if err := d.WriteNode(n2); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(path, "cluster.state.yaml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("WriteNode created cluster.state.yaml alongside cluster.state.yml: %v", err)
 	}
 
 	nodes, err := d.Nodes()
@@ -133,41 +151,41 @@ func TestYMLReadAndUpdateInPlaceWithMixedExtensions(t *testing.T) {
 
 	n1.Target = "root@updated.example.com"
 	if err := d.WriteNode(n1); err != nil {
-		t.Fatalf("WriteNode update on node1.yml: %v", err)
+		t.Fatalf("WriteNode update on cluster.state.yml: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(path, "nodes", "node1.yaml")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("WriteNode created node1.yaml alongside node1.yml: %v", err)
+	if _, err := os.Lstat(filepath.Join(path, "cluster.state.yaml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("WriteNode created cluster.state.yaml alongside cluster.state.yml: %v", err)
 	}
 	got1, err = d.Node("node1")
 	if err != nil || got1.Target != "root@updated.example.com" {
 		t.Fatalf("Node(node1) after in-place update = %+v, %v", got1, err)
 	}
 
-	if err := d.RemoveNode("node1"); err != nil {
-		t.Fatalf("RemoveNode(node1.yml): %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(path, "nodes", "node1.yml")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("node1.yml still exists after RemoveNode")
-	}
 	if err := d.RemoveNode("node2"); err != nil {
-		t.Fatalf("RemoveNode(node2.yaml): %v", err)
+		t.Fatalf("RemoveNode(node2): %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(path, "nodes", "node2.yaml")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("node2.yaml still exists after RemoveNode")
+	if _, err := os.Lstat(filepath.Join(path, "cluster.state.yml")); err != nil {
+		t.Fatalf("cluster.state.yml missing with node1 remaining: %v", err)
 	}
-	if err := d.RemoveNode("node2"); !errors.Is(err, fs.ErrNotExist) {
+	if err := d.RemoveNode("node1"); err != nil {
+		t.Fatalf("RemoveNode(node1): %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(path, "cluster.state.yml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("cluster.state.yml still exists after removing last node")
+	}
+	if err := d.RemoveNode("node1"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("RemoveNode missing node = %v, want ErrNotExist", err)
 	}
 }
 
-func TestClusterAndNodeDualExtensionConflictsFailClosed(t *testing.T) {
+func TestClusterAndStateDualExtensionConflictsFailClosed(t *testing.T) {
 	t.Run("cluster.yaml and cluster.yml conflict on Open and SetDomain", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "prod")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(path, "cluster.yml"), []byte("ref: prod\nk3s: v1.37.2+k3s1\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(path, "cluster.yml"), []byte(validClusterYAML), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := clusterdir.Open(path); err == nil || errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "cluster.yaml") || !strings.Contains(err.Error(), "cluster.yml") {
@@ -180,7 +198,7 @@ func TestClusterAndNodeDualExtensionConflictsFailClosed(t *testing.T) {
 
 	t.Run("cluster.yml dangling symlink alongside cluster.yaml still conflicts", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "prod")
-		if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"}); err != nil {
+		if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine}); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink("missing.yaml", filepath.Join(path, "cluster.yml")); err != nil {
@@ -191,9 +209,9 @@ func TestClusterAndNodeDualExtensionConflictsFailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("nodes/node1.yaml and nodes/node1.yml conflict across all node operations", func(t *testing.T) {
+	t.Run("cluster.state.yaml and cluster.state.yml conflict across all state operations", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "prod")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -201,31 +219,34 @@ func TestClusterAndNodeDualExtensionConflictsFailClosed(t *testing.T) {
 		if err := d.WriteNode(n1); err != nil {
 			t.Fatal(err)
 		}
-		data, err := os.ReadFile(filepath.Join(path, "nodes", "node1.yaml"))
+		data, err := os.ReadFile(filepath.Join(path, "cluster.state.yaml"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(path, "nodes", "node1.yml"), data, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(path, "cluster.state.yml"), data, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		for name, err := range map[string]error{
-			"Nodes":      func() error { _, e := d.Nodes(); return e }(),
-			"Node":       func() error { _, e := d.Node("node1"); return e }(),
-			"WriteNode":  d.WriteNode(n1),
-			"RemoveNode": d.RemoveNode("node1"),
+			"State":       func() error { _, _, e := d.State(); return e }(),
+			"Nodes":       func() error { _, e := d.Nodes(); return e }(),
+			"Node":        func() error { _, e := d.Node("node1"); return e }(),
+			"WriteNode":   d.WriteNode(n1),
+			"WriteState":  d.WriteState(clusterdir.State{Engine: defaultTestEngine, Nodes: []clusterdir.Node{n1}}),
+			"RemoveNode":  d.RemoveNode("node1"),
+			"DeleteState": d.DeleteState(),
 		} {
-			if err == nil || !strings.Contains(err.Error(), "node1.yaml") || !strings.Contains(err.Error(), "node1.yml") {
+			if err == nil || !strings.Contains(err.Error(), "cluster.state.yaml") || !strings.Contains(err.Error(), "cluster.state.yml") {
 				t.Errorf("%s conflict = %v, want both filenames", name, err)
 			}
-			if err != nil && strings.Index(err.Error(), "node1.yaml") > strings.Index(err.Error(), "node1.yml") {
+			if err != nil && strings.Index(err.Error(), "cluster.state.yaml") > strings.Index(err.Error(), "cluster.state.yml") {
 				t.Errorf("%s conflict order not canonical (.yaml before .yml): %v", name, err)
 			}
 		}
 	})
 
-	t.Run("nodes/node1.yml directory alongside nodes/node1.yaml conflicts across all node operations", func(t *testing.T) {
+	t.Run("cluster.state.yml directory alongside cluster.state.yaml conflicts", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "prod")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -233,16 +254,19 @@ func TestClusterAndNodeDualExtensionConflictsFailClosed(t *testing.T) {
 		if err := d.WriteNode(n1); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Mkdir(filepath.Join(path, "nodes", "node1.yml"), 0o755); err != nil {
+		if err := os.Mkdir(filepath.Join(path, "cluster.state.yml"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		for name, err := range map[string]error{
-			"Nodes":      func() error { _, e := d.Nodes(); return e }(),
-			"Node":       func() error { _, e := d.Node("node1"); return e }(),
-			"WriteNode":  d.WriteNode(n1),
-			"RemoveNode": d.RemoveNode("node1"),
+			"State":       func() error { _, _, e := d.State(); return e }(),
+			"Nodes":       func() error { _, e := d.Nodes(); return e }(),
+			"Node":        func() error { _, e := d.Node("node1"); return e }(),
+			"WriteNode":   d.WriteNode(n1),
+			"WriteState":  d.WriteState(clusterdir.State{Engine: defaultTestEngine, Nodes: []clusterdir.Node{n1}}),
+			"RemoveNode":  d.RemoveNode("node1"),
+			"DeleteState": d.DeleteState(),
 		} {
-			if err == nil || !strings.Contains(err.Error(), "node1.yaml") || !strings.Contains(err.Error(), "node1.yml") {
+			if err == nil || !strings.Contains(err.Error(), "cluster.state.yaml") || !strings.Contains(err.Error(), "cluster.state.yml") {
 				t.Errorf("%s directory collision = %v, want both filenames", name, err)
 			}
 		}
@@ -254,7 +278,7 @@ func TestUniformClusterDirectorySymlinkRefusal(t *testing.T) {
 		for _, fname := range []string{"cluster.yaml", "cluster.yml"} {
 			dir := t.TempDir()
 			target := filepath.Join(t.TempDir(), "real.yaml")
-			if err := os.WriteFile(target, []byte("ref: prod\nk3s: v1.37.2+k3s1\n"), 0o644); err != nil {
+			if err := os.WriteFile(target, []byte(validClusterYAML), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Symlink(target, filepath.Join(dir, fname)); err != nil {
@@ -266,60 +290,38 @@ func TestUniformClusterDirectorySymlinkRefusal(t *testing.T) {
 		}
 	})
 
-	t.Run("nodes/ symlink refused across Node, WriteNode, RemoveNode, Nodes", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "prod")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(t.TempDir(), filepath.Join(path, "nodes")); err != nil {
-			t.Fatal(err)
-		}
-		for name, err := range map[string]error{
-			"Nodes":      func() error { _, e := d.Nodes(); return e }(),
-			"Node":       func() error { _, e := d.Node("node1"); return e }(),
-			"WriteNode":  d.WriteNode(testNode(t, "node1", true)),
-			"RemoveNode": d.RemoveNode("node1"),
-		} {
-			if err == nil || !strings.Contains(err.Error(), "symbolic link") {
-				t.Errorf("%s with symlinked nodes/ = %v", name, err)
-			}
-		}
-	})
-
-	t.Run("node file symlink (.yaml or .yml) refused across Node, WriteNode, RemoveNode, Nodes", func(t *testing.T) {
+	t.Run("cluster.state.{yaml,yml} symlinks refused across all state operations", func(t *testing.T) {
 		for _, ext := range []string{".yaml", ".yml"} {
 			path := filepath.Join(t.TempDir(), "prod")
-			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 			if err != nil {
 				t.Fatal(err)
 			}
 			n1 := testNode(t, "node1", true)
-			if err := os.MkdirAll(filepath.Join(path, "nodes"), 0o755); err != nil {
+			other := filepath.Join(t.TempDir(), "state"+ext)
+			if err := os.WriteFile(other, []byte(validStateYAML(t, n1.HostKey)), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			other := filepath.Join(t.TempDir(), "node1"+ext)
-			if err := os.WriteFile(other, []byte("target: root@h\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(other, filepath.Join(path, "nodes", "node1"+ext)); err != nil {
+			if err := os.Symlink(other, filepath.Join(path, "cluster.state"+ext)); err != nil {
 				t.Fatal(err)
 			}
 			for name, err := range map[string]error{
-				"Nodes":      func() error { _, e := d.Nodes(); return e }(),
-				"Node":       func() error { _, e := d.Node("node1"); return e }(),
-				"WriteNode":  d.WriteNode(n1),
-				"RemoveNode": d.RemoveNode("node1"),
+				"State":       func() error { _, _, e := d.State(); return e }(),
+				"Nodes":       func() error { _, e := d.Nodes(); return e }(),
+				"Node":        func() error { _, e := d.Node("node1"); return e }(),
+				"WriteNode":   d.WriteNode(n1),
+				"RemoveNode":  d.RemoveNode("node1"),
+				"DeleteState": d.DeleteState(),
 			} {
 				if err == nil || !strings.Contains(err.Error(), "symbolic link") {
-					t.Errorf("%s with symlinked node1%s = %v", name, ext, err)
+					t.Errorf("%s with symlinked cluster.state%s = %v", name, ext, err)
 				}
 			}
 		}
 	})
 }
 
-func TestParseErrorNamesResolvedClusterOrNodeYML(t *testing.T) {
+func TestParseErrorNamesResolvedClusterOrStateYML(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte("ref: prod\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -328,43 +330,29 @@ func TestParseErrorNamesResolvedClusterOrNodeYML(t *testing.T) {
 		t.Errorf("Open invalid cluster.yml = %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte("ref: prod\nk3s: v1.37.2+k3s1\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte(validClusterYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	d, err := clusterdir.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "nodes"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "cluster.state.yml"), []byte("version: \"1.0\"\nengine:\n  type: k3s\n  version: v1\nnodes:\n  node1:\n    target: x\n    host_key: not-a-key\n    private_address: 10.0.0.1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "nodes", "node1.yml"), []byte("target: x\nhost_key: not-a-key\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if _, err := d.Node("node1"); err == nil || !strings.Contains(err.Error(), "cluster.state.yml") {
+		t.Errorf("Node invalid cluster.state.yml = %v", err)
 	}
-	if _, err := d.Node("node1"); err == nil || !strings.Contains(err.Error(), "node1.yml") {
-		t.Errorf("Node invalid node1.yml = %v", err)
-	}
-	if _, err := d.Nodes(); err == nil || !strings.Contains(err.Error(), "node1.yml") {
-		t.Errorf("Nodes invalid node1.yml = %v", err)
+	if _, err := d.Nodes(); err == nil || !strings.Contains(err.Error(), "cluster.state.yml") {
+		t.Errorf("Nodes invalid cluster.state.yml = %v", err)
 	}
 }
 
-func TestRemoveNodeTraversalNodesRegularFileAndRefuseFirstInvariance(t *testing.T) {
-	t.Run("RemoveNode refuses invalid and traversal names without touching cluster files", func(t *testing.T) {
+func TestRemoveNodeValidationAndSetDomainSafety(t *testing.T) {
+	t.Run("RemoveNode refuses invalid names without touching files", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "prod")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(path, "nodes", "a"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		upperNode := filepath.Join(path, "nodes", "Node1.yaml")
-		nestedNode := filepath.Join(path, "nodes", "a", "b.yaml")
-		if err := os.WriteFile(upperNode, []byte("target: x\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(nestedNode, []byte("target: x\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		for _, bad := range []string{"../cluster", "", "Node1", "a/b"} {
@@ -373,39 +361,15 @@ func TestRemoveNodeTraversalNodesRegularFileAndRefuseFirstInvariance(t *testing.
 				t.Errorf("RemoveNode(%q) = %v, want non-ENOENT validation error", bad, err)
 			}
 		}
-		for _, keep := range []string{filepath.Join(path, "cluster.yaml"), upperNode, nestedNode} {
-			if _, err := os.Stat(keep); err != nil {
-				t.Fatalf("%s removed by invalid RemoveNode: %v", keep, err)
-			}
-		}
-	})
-
-	t.Run("nodes as regular file refused across Nodes, Node, WriteNode, RemoveNode", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "prod")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(path, "nodes"), []byte("not-a-dir"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		n1 := testNode(t, "node1", true)
-		for name, err := range map[string]error{
-			"Nodes":      func() error { _, e := d.Nodes(); return e }(),
-			"Node":       func() error { _, e := d.Node("node1"); return e }(),
-			"WriteNode":  d.WriteNode(n1),
-			"RemoveNode": d.RemoveNode("node1"),
-		} {
-			if err == nil || !strings.Contains(err.Error(), "isn't a directory") {
-				t.Errorf("%s with regular-file nodes = %v", name, err)
-			}
+		if _, err := os.Stat(filepath.Join(path, "cluster.yaml")); err != nil {
+			t.Fatalf("cluster.yaml removed by invalid RemoveNode: %v", err)
 		}
 	})
 
 	t.Run("SetDomain refuses symlinks and read-only failure without mutating cluster.yml or Dir", func(t *testing.T) {
 		path := t.TempDir()
 		yml := filepath.Join(path, "cluster.yml")
-		orig := []byte("ref: prod\nk3s: v1.37.2+k3s1\n")
+		orig := []byte(validClusterYAML)
 		if err := os.WriteFile(yml, orig, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -413,22 +377,23 @@ func TestRemoveNodeTraversalNodesRegularFileAndRefuseFirstInvariance(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(path, 0o555); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.Chmod(path, 0o755) })
-		if err := d.SetDomain("c1.example.com"); err == nil {
-			t.Fatal("SetDomain on read-only dir succeeded")
-		}
-		if d.Cluster.Domain != "" {
-			t.Errorf("Dir.Cluster.Domain mutated to %q on failed write", d.Cluster.Domain)
-		}
-		if err := os.Chmod(path, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		got, err := os.ReadFile(yml)
-		if err != nil || !bytes.Equal(got, orig) {
-			t.Errorf("cluster.yml changed after failed SetDomain: %q", got)
+		if os.Getuid() != 0 {
+			if err := os.Chmod(path, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.SetDomain("c1.example.com"); err == nil {
+				t.Fatal("SetDomain on read-only dir succeeded")
+			}
+			if d.Cluster.Domain != "" {
+				t.Errorf("Dir.Cluster.Domain mutated to %q on failed write", d.Cluster.Domain)
+			}
+			if err := os.Chmod(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(yml)
+			if err != nil || !bytes.Equal(got, orig) {
+				t.Errorf("cluster.yml changed after failed SetDomain: %q", got)
+			}
 		}
 
 		outside := filepath.Join(t.TempDir(), "outside.yml")
@@ -442,29 +407,14 @@ func TestRemoveNodeTraversalNodesRegularFileAndRefuseFirstInvariance(t *testing.
 		if err := d.SetDomain("c2.example.com"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
 			t.Errorf("SetDomain on symlinked cluster.yml = %v", err)
 		}
+		if err := d.SetDeclaredNode("node1", clusterdir.DeclaredNode{Target: "root@h1", ControlPlane: true}); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Errorf("SetDeclaredNode on symlinked cluster.yml = %v", err)
+		}
+		if err := d.RemoveDeclaredNode("node1"); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Errorf("RemoveDeclaredNode on symlinked cluster.yml = %v", err)
+		}
 		if gotOut, _ := os.ReadFile(outside); !bytes.Equal(gotOut, orig) {
-			t.Errorf("SetDomain wrote through symlink to outside file")
-		}
-	})
-
-	t.Run("standalone directory nodes/node1.yaml and uppercase node1.YAML", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "prod")
-		d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Join(path, "nodes", "node1.yaml"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := d.Nodes(); err == nil {
-			t.Errorf("Nodes accepted directory named nodes/node1.yaml")
-		}
-		os.Remove(filepath.Join(path, "nodes", "node1.yaml"))
-		if err := os.WriteFile(filepath.Join(path, "nodes", "node1.YAML"), []byte("bad"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if nodes, err := d.Nodes(); err != nil || len(nodes) != 0 {
-			t.Errorf("Nodes with uppercase node1.YAML = %v, %v", nodes, err)
+			t.Errorf("cluster.yml edit wrote through symlink to outside file")
 		}
 	})
 }
@@ -473,11 +423,11 @@ func TestOpenAndWriteNodeRefuseConcurrentSymlinkSwap(t *testing.T) {
 	t.Run("Open never follows symlink swapped concurrently", func(t *testing.T) {
 		dir := t.TempDir()
 		outside := filepath.Join(t.TempDir(), "evil.yaml")
-		if err := os.WriteFile(outside, []byte("ref: hijacked\nk3s: v1.37.2+k3s1\n"), 0o644); err != nil {
+		if err := os.WriteFile(outside, []byte("version: \"1.0\"\nref: hijacked\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		valid := filepath.Join(dir, "cluster.yaml")
-		goodBytes := []byte("ref: prod\nk3s: v1.37.2+k3s1\n")
+		goodBytes := []byte(validClusterYAML)
 		if err := os.WriteFile(valid, goodBytes, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -505,33 +455,36 @@ func TestOpenAndWriteNodeRefuseConcurrentSymlinkSwap(t *testing.T) {
 		<-done
 	})
 
-	t.Run("WriteNode never writes outside when nodes/ is swapped concurrently", func(t *testing.T) {
+	t.Run("WriteNode never writes outside when cluster.state.yaml is swapped concurrently", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "prod")
-		d, err := clusterdir.Init(dir, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+		d, err := clusterdir.Init(dir, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 		if err != nil {
 			t.Fatal(err)
 		}
-		outside := t.TempDir()
-		nodesPath := filepath.Join(dir, "nodes")
+		outsideFile := filepath.Join(t.TempDir(), "outside-state.yaml")
+		origOutside := []byte("untouched")
+		if err := os.WriteFile(outsideFile, origOutside, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		statePath := filepath.Join(dir, clusterdir.StateFileName)
 		n1 := testNode(t, "node1", true)
 		var stop atomic.Bool
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			for !stop.Load() {
-				_ = os.RemoveAll(nodesPath)
-				_ = os.Symlink(outside, nodesPath)
-				_ = os.Remove(nodesPath)
-				_ = os.Mkdir(nodesPath, 0o755)
+				_ = os.Remove(statePath)
+				_ = os.Symlink(outsideFile, statePath)
+				_ = os.Remove(statePath)
 			}
 		}()
 		deadline := time.Now().Add(150 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			_ = d.WriteNode(n1)
-			if entries, _ := os.ReadDir(outside); len(entries) > 0 {
+			if got, _ := os.ReadFile(outsideFile); !bytes.Equal(got, origOutside) {
 				stop.Store(true)
 				<-done
-				t.Fatalf("WriteNode wrote outside cluster dir through concurrent symlink: %v", entries[0].Name())
+				t.Fatalf("WriteNode wrote outside cluster dir through concurrent symlink: %q", got)
 			}
 		}
 		stop.Store(true)
@@ -541,7 +494,7 @@ func TestOpenAndWriteNodeRefuseConcurrentSymlinkSwap(t *testing.T) {
 
 func TestYMLStateMachineAndCrashRecoveryWithLeftoverTmp(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte("ref: prod\nk3s: v1.37.2+k3s1\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte(validClusterYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "cluster.yml.crashed.tmp"), []byte("corrupt"), 0o644); err != nil {
@@ -556,10 +509,10 @@ func TestYMLStateMachineAndCrashRecoveryWithLeftoverTmp(t *testing.T) {
 	if err := d.WriteNode(n1); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(filepath.Join(dir, "nodes", "node1.yaml"), filepath.Join(dir, "nodes", "node1.yml")); err != nil {
+	if err := os.Rename(filepath.Join(dir, "cluster.state.yaml"), filepath.Join(dir, "cluster.state.yml")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "nodes", "node1.yml.crashed.tmp"), []byte("corrupt"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "cluster.state.yml.crashed.tmp"), []byte("corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -617,8 +570,8 @@ func TestYMLStateMachineAndCrashRecoveryWithLeftoverTmp(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(dir, "cluster.yaml")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("step %d created cluster.yaml beside cluster.yml", i)
 		}
-		if _, err := os.Lstat(filepath.Join(dir, "nodes", "node1.yaml")); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("step %d created node1.yaml beside node1.yml", i)
+		if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yaml")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("step %d created cluster.state.yaml beside cluster.state.yml", i)
 		}
 		gotNodes, err := reopened.Nodes()
 		if err != nil {
@@ -635,21 +588,16 @@ func TestYMLStateMachineAndCrashRecoveryWithLeftoverTmp(t *testing.T) {
 	}
 }
 
-func checkClusterExtensionState(t *testing.T, validNode string, n1 clusterdir.Node, cYAML, cYML, nYAML, nYML uint8) {
+func checkClusterExtensionState(t *testing.T, validState string, n1 clusterdir.Node, cYAML, cYML, sYAML, sYML uint8) {
 	t.Helper()
-	validCluster := "ref: prod\nk3s: v1.37.2+k3s1\n"
 	dir := t.TempDir()
-	nodesDir := filepath.Join(dir, "nodes")
-	if err := os.MkdirAll(nodesDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	targetDir := t.TempDir()
 	cTarget := filepath.Join(targetDir, "c")
-	nTarget := filepath.Join(targetDir, "n")
-	if err := os.WriteFile(cTarget, []byte(validCluster), 0o644); err != nil {
+	sTarget := filepath.Join(targetDir, "s")
+	if err := os.WriteFile(cTarget, []byte(validClusterYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(nTarget, []byte(validNode), 0o644); err != nil {
+	if err := os.WriteFile(sTarget, []byte(validState), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -672,10 +620,10 @@ func checkClusterExtensionState(t *testing.T, validNode string, n1 clusterdir.No
 		return m
 	}
 
-	cm1 := setup(filepath.Join(dir, "cluster.yaml"), cYAML, validCluster, cTarget)
-	cm2 := setup(filepath.Join(dir, "cluster.yml"), cYML, validCluster, cTarget)
-	nm1 := setup(filepath.Join(nodesDir, "node1.yaml"), nYAML, validNode, nTarget)
-	nm2 := setup(filepath.Join(nodesDir, "node1.yml"), nYML, validNode, nTarget)
+	cm1 := setup(filepath.Join(dir, "cluster.yaml"), cYAML, validClusterYAML, cTarget)
+	cm2 := setup(filepath.Join(dir, "cluster.yml"), cYML, validClusterYAML, cTarget)
+	sm1 := setup(filepath.Join(dir, "cluster.state.yaml"), sYAML, validState, sTarget)
+	sm2 := setup(filepath.Join(dir, "cluster.state.yml"), sYML, validState, sTarget)
 
 	d, err := clusterdir.Open(dir)
 	switch {
@@ -703,9 +651,9 @@ func checkClusterExtensionState(t *testing.T, validNode string, n1 clusterdir.No
 	nodes, err := d.Nodes()
 	_, nodeErr := d.Node("node1")
 	switch {
-	case nm1 != 0 && nm2 != 0:
+	case sm1 != 0 && sm2 != 0:
 		if err == nil || nodeErr == nil {
-			t.Fatalf("node conflict must fail: Nodes=%v Node=%v", err, nodeErr)
+			t.Fatalf("state conflict must fail: Nodes=%v Node=%v", err, nodeErr)
 		}
 		if werr := d.WriteNode(n1); werr == nil {
 			t.Fatalf("WriteNode must fail on conflict")
@@ -713,26 +661,26 @@ func checkClusterExtensionState(t *testing.T, validNode string, n1 clusterdir.No
 		if rerr := d.RemoveNode("node1"); rerr == nil {
 			t.Fatalf("RemoveNode must fail on conflict")
 		}
-	case nm1 == 0 && nm2 == 0:
+	case sm1 == 0 && sm2 == 0:
 		if err != nil || len(nodes) != 0 || nodeErr == nil {
-			t.Fatalf("no nodes: Nodes=%v,%v Node=%v", nodes, err, nodeErr)
+			t.Fatalf("no state: Nodes=%v,%v Node=%v", nodes, err, nodeErr)
 		}
 		if rerr := d.RemoveNode("node1"); !errors.Is(rerr, fs.ErrNotExist) {
 			t.Fatalf("RemoveNode missing = %v, want ErrNotExist", rerr)
 		}
-	case nm1 >= 2 || nm2 >= 2:
+	case sm1 >= 2 || sm2 >= 2:
 		if err == nil || nodeErr == nil {
-			t.Fatalf("symlinked node must fail: Nodes=%v Node=%v", err, nodeErr)
+			t.Fatalf("symlinked state must fail: Nodes=%v Node=%v", err, nodeErr)
 		}
 		if werr := d.WriteNode(n1); werr == nil {
-			t.Fatalf("WriteNode must fail on symlinked node")
+			t.Fatalf("WriteNode must fail on symlinked state")
 		}
 		if rerr := d.RemoveNode("node1"); rerr == nil {
-			t.Fatalf("RemoveNode must fail on symlinked node")
+			t.Fatalf("RemoveNode must fail on symlinked state")
 		}
 	default:
 		if err != nil || len(nodes) != 1 || nodeErr != nil {
-			t.Fatalf("valid node: Nodes=%v,%v Node=%v", nodes, err, nodeErr)
+			t.Fatalf("valid state: Nodes=%v,%v Node=%v", nodes, err, nodeErr)
 		}
 		if werr := d.WriteNode(n1); werr != nil {
 			t.Fatalf("valid WriteNode failed: %v", werr)
@@ -748,12 +696,12 @@ func checkClusterExtensionState(t *testing.T, validNode string, n1 clusterdir.No
 
 func TestResolveClusterExtensionsExhaustiveProperty(t *testing.T) {
 	n1 := testNode(t, "node1", true)
-	validNode := "target: root@n1\nhost_key: " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(n1.HostKey))) + "\nprivate_address: 10.0.0.2\ninterface: eth0\narchitecture: amd64\nmemory_mib: 2048\ngomemlimit: 512MiB\ncontrol_plane: true\n"
+	validState := validStateYAML(t, n1.HostKey)
 	for c1 := range uint8(4) {
 		for c2 := range uint8(4) {
-			for nm1 := range uint8(4) {
-				for nm2 := range uint8(4) {
-					checkClusterExtensionState(t, validNode, n1, c1, c2, nm1, nm2)
+			for s1 := range uint8(4) {
+				for s2 := range uint8(4) {
+					checkClusterExtensionState(t, validState, n1, c1, c2, s1, s2)
 				}
 			}
 		}
@@ -776,12 +724,11 @@ func FuzzResolveClusterExtensions(f *testing.F) {
 		Interface:      "eth0",
 		Architecture:   "amd64",
 		MemoryMiB:      2048,
-		GOMEMLIMIT:     "512MiB",
 		ControlPlane:   true,
 	}
-	validNode := "target: root@n1\nhost_key: " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))) + "\nprivate_address: 10.0.0.2\ninterface: eth0\narchitecture: amd64\nmemory_mib: 2048\ngomemlimit: 512MiB\ncontrol_plane: true\n"
+	validState := validStateYAML(f, key)
 
-	f.Fuzz(func(t *testing.T, cYAML, cYML, nYAML, nYML uint8) {
-		checkClusterExtensionState(t, validNode, n1, cYAML, cYML, nYAML, nYML)
+	f.Fuzz(func(t *testing.T, cYAML, cYML, sYAML, sYML uint8) {
+		checkClusterExtensionState(t, validState, n1, cYAML, cYML, sYAML, sYML)
 	})
 }

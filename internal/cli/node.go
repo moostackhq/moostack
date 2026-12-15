@@ -48,8 +48,6 @@ func modelNode(n clusterdir.Node) model.Node {
 		PublicAddress:  n.PublicAddress,
 		Architecture:   n.Architecture,
 		MemoryMiB:      n.MemoryMiB,
-		GOGC:           n.GOGC,
-		GOMEMLIMIT:     n.GOMEMLIMIT,
 	}
 }
 
@@ -92,6 +90,9 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d, err = clusterdir.Open(d.Path); err != nil {
 		return err
 	}
+	if _, _, err := checkStateEngine(d); err != nil {
+		return err
+	}
 	cp, hasCP, err := d.ControlPlane()
 	if err != nil {
 		return err
@@ -102,6 +103,11 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	if err := notANode(d, listed, target); err != nil {
 		return err
+	}
+	if name != "" {
+		if _, err := checkDeclaredForAdd(d, name, target, !hasCP, override); err != nil {
+			return err
+		}
 	}
 	host, key, err := connect(ctx, env, target, nil)
 	if err != nil {
@@ -124,7 +130,10 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 		lockOn = cpClient
 	}
 
-	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	if err != nil {
+		return err
+	}
 	var known []string
 	if hasCP {
 		if known, err = clusterNodeNames(ctx, orch); err != nil {
@@ -133,7 +142,7 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	explicitName := name != ""
 	if name == "" {
-		name = freeName(listed, known)
+		name = freeName(listed, d.Cluster.Nodes, known)
 	} else if slices.Contains(known, name) && !slices.ContainsFunc(listed, func(n clusterdir.Node) bool { return n.Name == name }) {
 		return fmt.Errorf("cluster %s has a Kubernetes node %s that isn't in the cluster directory; remove it with mooctl -c %s cluster node-remove %s, or choose another name", d.Cluster.Ref, name, d.Cluster.Ref, name)
 	}
@@ -141,6 +150,9 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 		if n.Name == name {
 			return fmt.Errorf("cluster %s has a node %s already; choose another name with --name", d.Cluster.Ref, name)
 		}
+	}
+	if _, err := checkDeclaredForAdd(d, name, target, !hasCP, override); err != nil {
+		return err
 	}
 
 	found, err := orch.Preflight(ctx, orchestratorHost{host}, orchestrator.NodeRequest{Name: name, ControlPlane: !hasCP, PrivateAddress: override})
@@ -159,14 +171,12 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 		PublicAddress:  found.PublicAddress,
 		Architecture:   found.Architecture,
 		MemoryMiB:      found.MemoryMiB,
-		GOGC:           found.GOGC,
-		GOMEMLIMIT:     found.GOMEMLIMIT,
 		ControlPlane:   !hasCP,
 	}
 	plannedCluster := d.Cluster
 
 	connecting.Done()
-	if err := confirmPlan(ctx, env, cmd, formatNodeAddPlan(d.Cluster.Ref, node, cp.Name, plannedCluster.K3s)); err != nil {
+	if err := confirmPlan(ctx, env, cmd, formatNodeAddPlan(d.Cluster.Ref, node, cp.Name, plannedCluster.Engine)); err != nil {
 		return err
 	}
 
@@ -180,18 +190,24 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d, err = clusterdir.Open(d.Path); err != nil {
 		return err
 	}
+	if _, _, err := checkStateEngine(d); err != nil {
+		return err
+	}
 	if err := sameControlPlane(d, cp); err != nil {
 		return err
 	}
-	if d.Cluster.K3s != plannedCluster.K3s {
-		return fmt.Errorf("%s's k3s version changed in the remote meanwhile; run again", d.Cluster.Ref)
+	if d.Cluster.Engine != plannedCluster.Engine {
+		return fmt.Errorf("%s's engine changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
 	nodes, err := d.Nodes()
 	if err != nil {
 		return err
 	}
-	if d.Cluster != plannedCluster {
-		orch = orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	if !d.Cluster.Equal(plannedCluster) {
+		orch, err = orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+		if err != nil {
+			return err
+		}
 	}
 	if hasCP {
 		if known, err = clusterNodeNames(ctx, orch); err != nil {
@@ -212,6 +228,10 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := notANode(d, nodes, target); err != nil {
 		return err
 	}
+	declNode, err := checkDeclaredForAdd(d, name, target, !hasCP, override)
+	if err != nil {
+		return err
+	}
 	foundNow, err := orch.Preflight(ctx, orchestratorHost{host}, orchestrator.NodeRequest{Name: name, ControlPlane: !hasCP, PrivateAddress: override})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -222,6 +242,8 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if foundNow.PrivateAddress != node.PrivateAddress || foundNow.PublicAddress != node.PublicAddress || foundNow.Architecture != node.Architecture {
 		return fmt.Errorf("%s changed meanwhile; run again", target)
 	}
+	node.Interface = foundNow.Interface
+	node.MemoryMiB = foundNow.MemoryMiB
 	checking.Done()
 	r.Say("Adding %s to %s (%s, %s, %d MiB, %s)", name, d.Cluster.Ref, roleName(node.ControlPlane), node.Architecture, node.MemoryMiB, node.PrivateAddress)
 	var console string
@@ -245,7 +267,10 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d.Cluster.Domain != "" {
 		consoleAt = clusterdir.ConsoleHost(d.Cluster.Domain)
 	}
-	if err := add(ctx, r, orch, host, node, console, consoleAt); err != nil {
+	if err := add(ctx, r, orch, host, node, foundNow, console, consoleAt); err != nil {
+		return err
+	}
+	if err := d.SetDeclaredNode(name, declNode); err != nil {
 		return err
 	}
 	if err := d.WriteNode(node); err != nil {
@@ -296,10 +321,59 @@ func clusterNodeNames(ctx context.Context, orch orchestrator.Orchestrator) ([]st
 	return names, nil
 }
 
-func freeName(nodes []clusterdir.Node, known []string) string {
+func checkStateEngine(d *clusterdir.Dir) (clusterdir.State, bool, error) {
+	st, ok, err := d.State()
+	if err != nil {
+		return clusterdir.State{}, false, err
+	}
+	if ok && st.Engine != d.Cluster.Engine {
+		return clusterdir.State{}, false, fmt.Errorf("cluster %s state records %s %s, but cluster.yaml declares %s %s; align engine before adding nodes", d.Cluster.Ref, st.Engine.Type, st.Engine.Version, d.Cluster.Engine.Type, d.Cluster.Engine.Version)
+	}
+	return st, ok, nil
+}
+
+func checkDeclaredForAdd(d *clusterdir.Dir, name, target string, controlPlane bool, override netip.Addr) (clusterdir.DeclaredNode, error) {
+	decl := clusterdir.DeclaredNode{
+		Target:         target,
+		ControlPlane:   controlPlane,
+		PrivateAddress: override,
+	}
+	if existing, ok := d.Cluster.Nodes[name]; ok {
+		if existing.Target != target {
+			return clusterdir.DeclaredNode{}, fmt.Errorf("cluster %s already declares node %s with target %s in cluster.yaml; choose another name with --name", d.Cluster.Ref, name, existing.Target)
+		}
+		if !decl.PrivateAddress.IsValid() {
+			decl.PrivateAddress = existing.PrivateAddress
+		}
+	}
+	if err := d.ValidateDeclaredNode(name, decl); err != nil {
+		return clusterdir.DeclaredNode{}, err
+	}
+	return decl, nil
+}
+
+func checkRemoveDeclared(d *clusterdir.Dir, name string) error {
+	if err := d.ValidateRemoveDeclaredNode(name); err != nil {
+		var others []string
+		for n := range d.Cluster.Nodes {
+			if n != name {
+				others = append(others, n)
+			}
+		}
+		slices.Sort(others)
+		if len(others) > 0 {
+			return fmt.Errorf("%s is %s's control plane and cluster.yaml still declares %s; remove them from cluster.yaml first", name, d.Cluster.Ref, strings.Join(others, ", "))
+		}
+		return err
+	}
+	return nil
+}
+
+func freeName(nodes []clusterdir.Node, declared map[string]clusterdir.DeclaredNode, known []string) string {
 	for i := 1; ; i++ {
 		name := fmt.Sprintf("node%d", i)
-		if !slices.Contains(known, name) && !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Name == name }) {
+		_, isDeclared := declared[name]
+		if !isDeclared && !slices.Contains(known, name) && !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Name == name }) {
 			return name
 		}
 	}
@@ -317,8 +391,8 @@ func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote,
 	return err
 }
 
-func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console, consoleAt string) error {
-	added, uninstalling, err := install(ctx, r, orch, host, node)
+func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, console, consoleAt string) error {
+	added, uninstalling, err := install(ctx, r, orch, host, node, preflight)
 	if err == nil && node.ControlPlane {
 		err = installConsole(ctx, r, orch, host, node, console)
 	}
@@ -362,7 +436,7 @@ func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, hos
 	return err
 }
 
-func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node) (added bool, uninstalling *tui.Step, err error) {
+func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node) (added bool, uninstalling *tui.Step, err error) {
 	interrupted := ctx.Err
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -424,7 +498,7 @@ func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator,
 			uninstalling, on = running, func(orchestrator.Progress) {}
 		}
 	}
-	err = orch.AddNode(ctx, orchestratorHost{host}, modelNode(node), tell)
+	err = orch.AddNode(ctx, orchestratorHost{host}, preflight, tell)
 	added = err == nil
 	switch {
 	case running == nil || uninstalling != nil:
@@ -567,7 +641,10 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	plannedCluster := d.Cluster
 	n, inDir := findNode(nodes, name)
 	lastControlPlane := inDir && n.ControlPlane && len(nodes) == 1
-	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	if err != nil {
+		return err
+	}
 	known, err := clusterNodeNames(ctx, orch)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -584,6 +661,11 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if inDir && n.ControlPlane {
 		if others := otherNodes(nodes, known, name); len(others) > 0 {
 			return fmt.Errorf("%s is %s's control plane, which goes last; remove %s first", name, d.Cluster.Ref, strings.Join(others, ", "))
+		}
+	}
+	if inDir {
+		if err := checkRemoveDeclared(d, name); err != nil {
+			return err
 		}
 	}
 	var host remote
@@ -636,8 +718,11 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	n, inDir = findNode(nodes, name)
 	lastControlPlane = inDir && n.ControlPlane && len(nodes) == 1
-	if d.Cluster != plannedCluster {
-		orch = orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	if !d.Cluster.Equal(plannedCluster) {
+		orch, err = orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+		if err != nil {
+			return err
+		}
 	}
 	known, err = clusterNodeNames(ctx, orch)
 	if err != nil {
@@ -655,6 +740,11 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if inDir && n.ControlPlane {
 		if others := otherNodes(nodes, known, name); len(others) > 0 {
 			return fmt.Errorf("%s is %s's control plane, which goes last; remove %s first", name, d.Cluster.Ref, strings.Join(others, ", "))
+		}
+	}
+	if inDir {
+		if err := checkRemoveDeclared(d, name); err != nil {
+			return err
 		}
 	}
 	if plan.inDir != inDir || (!lastControlPlane && plan.onCluster != onCluster) || (inDir && (n.Target != plan.target || !sameHostKey(n.HostKey, plan.hostKey))) {
@@ -710,7 +800,7 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 	}
 	if inDir {
-		if err := d.RemoveNode(name); err != nil {
+		if err := removeNodeFromDir(d, name); err != nil {
 			return err
 		}
 	}
@@ -759,6 +849,9 @@ func removeWithoutControlPlane(ctx context.Context, env Env, cmd *cli.Command, r
 	}
 	if n.ControlPlane && len(nodes) > 1 {
 		return fmt.Errorf("%s is %s's control plane, which goes last; remove the other %s first, with --unreachable", name, d.Cluster.Ref, plural(len(nodes)-1, "node"))
+	}
+	if err := checkRemoveDeclared(d, name); err != nil {
+		return err
 	}
 	host, err := dialNode(ctx, env, n)
 	if ctx.Err() != nil {
@@ -810,14 +903,21 @@ func removeWithoutControlPlane(ctx context.Context, env Env, cmd *cli.Command, r
 	if n.ControlPlane && len(nodes) > 1 {
 		return fmt.Errorf("%s is %s's control plane, which goes last; remove the other %s first, with --unreachable", name, d.Cluster.Ref, plural(len(nodes)-1, "node"))
 	}
+	if err := checkRemoveDeclared(d, name); err != nil {
+		return err
+	}
 	if n.Target != plan.target || !sameHostKey(n.HostKey, plan.hostKey) {
 		return fmt.Errorf("%s on %s changed in the remote meanwhile; run again", name, d.Cluster.Ref)
 	}
 	checking.Done()
 
 	if host != nil {
+		orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, nil)
+		if err != nil {
+			return err
+		}
 		uninstalling := r.Step("Uninstalling")
-		err = uninstall(ctx, orchestratorOf(env, d.Cluster, cp.PrivateAddress, nil), host, n)
+		err = uninstall(ctx, orch, host, n)
 		if err != nil {
 			uninstalling.Fail()
 			return fmt.Errorf("uninstalling from %s: %w; run mooctl -c %s cluster node-remove --unreachable %s again", name, err, d.Cluster.Ref, name)
@@ -826,7 +926,7 @@ func removeWithoutControlPlane(ctx context.Context, env Env, cmd *cli.Command, r
 	} else {
 		r.Warn("%s can't be reached; if k3s still runs there, uninstall it there.", name)
 	}
-	if err := d.RemoveNode(name); err != nil {
+	if err := removeNodeFromDir(d, name); err != nil {
 		return err
 	}
 	if err := op.finish(ctx, "node-remove "+name, nil); err != nil {
@@ -834,4 +934,13 @@ func removeWithoutControlPlane(ctx context.Context, env Env, cmd *cli.Command, r
 	}
 	fmt.Fprintf(env.Stdout, "Removed %s from %s\n", name, d.Cluster.Ref)
 	return nil
+}
+
+func removeNodeFromDir(d *clusterdir.Dir, name string) error {
+	if _, declared := d.Cluster.Nodes[name]; declared {
+		if err := d.RemoveDeclaredNode(name); err != nil {
+			return err
+		}
+	}
+	return d.RemoveNode(name)
 }

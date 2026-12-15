@@ -129,7 +129,10 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := sameControlPlane(d, cp); err != nil {
 		return err
 	}
-	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
+	if err != nil {
+		return err
+	}
 	if d.Cluster.Domain == domain {
 		connecting.Done()
 		if err := serveUnder(ctx, r, orch, domain, was); err != nil {

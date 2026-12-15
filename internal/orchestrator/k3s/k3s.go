@@ -28,6 +28,9 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
+// DefaultVersion is the k3s version pinned by new clusters.
+const DefaultVersion = "v1.37.2+k3s1"
+
 const kubeconfigFile = "/etc/rancher/k3s/k3s.yaml"
 
 func init() {

@@ -118,7 +118,7 @@ func TestClusterInitCreatesTheDirectoryStoreAndFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Cluster.Ref != "acme/prod" || d.Cluster.K3s != K3sVersion || d.Cluster.Email != "op@example.com" {
+	if d.Cluster.Ref != "acme/prod" || d.Cluster.Engine != defaultEngine() || d.Cluster.ACME.Email != "op@example.com" {
 		t.Errorf("cluster = %+v", d.Cluster)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "secrets")); !os.IsNotExist(err) {
@@ -391,7 +391,7 @@ func TestClusterInitRecordsTheACMEServerAndItsAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Cluster.ACMEServer != "https://192.0.2.2:14000/dir" || d.Cluster.ACMECA != text || d.Cluster.Email != "op@example.com" {
+	if d.Cluster.ACME.Server != "https://192.0.2.2:14000/dir" || d.Cluster.ACME.CA != text || d.Cluster.ACME.Email != "op@example.com" {
 		t.Errorf("cluster = %+v", d.Cluster)
 	}
 	if status := git(t, dir, "status", "--porcelain"); status != "" {
@@ -410,7 +410,7 @@ func TestClusterInitWithoutAnACMEServerRecordsNone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(file), "acme") {
+	if strings.Contains(string(file), "server:") || strings.Contains(string(file), "ca:") {
 		t.Errorf("the cluster file names an ACME server:\n%s", file)
 	}
 }
@@ -481,8 +481,8 @@ func TestClusterInitStoresTheAuthorityInOneForm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Cluster.ACMECA != text+text {
-		t.Errorf("the authority is stored as %q, want its two certificates as %q", d.Cluster.ACMECA, text+text)
+	if d.Cluster.ACME.CA != text+text {
+		t.Errorf("the authority is stored as %q, want its two certificates as %q", d.Cluster.ACME.CA, text+text)
 	}
 }
 
@@ -507,7 +507,7 @@ func TestClusterInitRecordsAnACMEServerWithoutAnEmail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "ref: prod\nk3s: " + K3sVersion + "\nacme_server: https://acme.example.com/dir\n"; string(file) != want {
+	if want := "version: \"1.0\"\nref: prod\nengine:\n  type: " + defaultEngine().Type + "\n  version: " + defaultEngine().Version + "\nacme:\n  server: https://acme.example.com/dir\n"; string(file) != want {
 		t.Errorf("the cluster file is %q, want %q", file, want)
 	}
 }

@@ -71,7 +71,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return appfile.FormatError(err)
 	}
-	if err := orchestratorThrough(env, nil).Check(checkApp); err != nil {
+	if err := orchestratorForCheck(env).Check(checkApp); err != nil {
 		return appfile.FormatError(err)
 	}
 	r := newReport(env)
@@ -125,7 +125,11 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer cpClient.Close()
-	orch := orchestratorThrough(env, cpClient)
+	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
+	if err != nil {
+		connecting.Fail()
+		return err
+	}
 	if err := orch.CheckOnCluster(ctx, planned); err != nil {
 		connecting.Fail()
 		return appfile.FormatError(err)

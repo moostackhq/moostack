@@ -209,7 +209,10 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		return fmt.Errorf("that isn't %s; nothing was removed", ref)
 	}
 
-	orch := orchestratorOf(env, d.Cluster, cp.PrivateAddress, conns[cp.Name])
+	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, conns[cp.Name])
+	if err != nil {
+		return err
+	}
 	for _, n := range ordered {
 		c, ok := conns[n.Name]
 		if !ok {

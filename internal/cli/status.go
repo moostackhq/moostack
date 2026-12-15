@@ -31,7 +31,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	if !ok {
-		p.header(d.Cluster.Ref, d.Cluster.K3s, "")
+		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		if len(nodes) > 0 {
 			p.dirNodes(nodes)
 			return fmt.Errorf("cluster %s has nodes in its directory but no control plane", d.Cluster.Ref)
@@ -41,27 +41,32 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
-		p.header(d.Cluster.Ref, d.Cluster.K3s, "")
+		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		p.dirNodes(nodes)
 		return fmt.Errorf("the control plane of %s can't be reached, so this is the cluster directory alone: %w", d.Cluster.Ref, err)
 	}
 	defer cpClient.Close()
 
-	orch := orchestratorThrough(env, cpClient)
+	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
+	if err != nil {
+		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
+		p.dirNodes(nodes)
+		return err
+	}
 	onCluster, err := orch.Nodes(ctx)
 	if err != nil {
-		p.header(d.Cluster.Ref, d.Cluster.K3s, "")
+		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		p.dirNodes(nodes)
 		return err
 	}
 	envs, err := orch.Environments(ctx)
 	if err != nil {
-		p.header(d.Cluster.Ref, d.Cluster.K3s, "")
+		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		return err
 	}
 	apps, err := orch.Apps(ctx)
 	if err != nil {
-		p.header(d.Cluster.Ref, d.Cluster.K3s, "")
+		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		return err
 	}
 
@@ -96,8 +101,8 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 			cordoned:  seen.Cordoned,
 			cols:      [6]string{tui.Clean(n.Name), role, tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), n.PrivateAddress.String()},
 		})
-		if seen.Version != d.Cluster.K3s {
-			drift = append(drift, fmt.Sprintf("%s runs k3s %s, the cluster directory pins %s", n.Name, seen.Version, d.Cluster.K3s))
+		if seen.Version != d.Cluster.Engine.Version {
+			drift = append(drift, fmt.Sprintf("%s runs %s %s, the cluster directory pins %s", n.Name, d.Cluster.Engine.Type, seen.Version, d.Cluster.Engine.Version))
 		}
 		if n.ControlPlane != seen.ControlPlane {
 			drift = append(drift, n.Name+" is a control plane on one side and not on the other")
@@ -134,7 +139,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		plural(envCount, "environment"),
 		plural(appCount, "app"),
 	}, "  ")
-	p.header(d.Cluster.Ref, d.Cluster.K3s, counts)
+	p.header(d.Cluster.Ref, d.Cluster.Engine, counts)
 
 	p.liveNodes(nodeRows)
 	p.projects(projects)
@@ -153,8 +158,8 @@ type statusPrinter struct {
 	st  tui.Style
 }
 
-func (p statusPrinter) header(ref, version, counts string) {
-	meta := "k3s " + tui.Clean(version)
+func (p statusPrinter) header(ref string, engine clusterdir.Engine, counts string) {
+	meta := tui.Clean(engine.Type) + " " + tui.Clean(engine.Version)
 	if counts != "" {
 		meta += "  " + counts
 	}

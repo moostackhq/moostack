@@ -26,8 +26,6 @@ import (
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
-const K3sVersion = "v1.37.2+k3s1"
-
 var commit string
 
 type Env struct {

@@ -112,12 +112,19 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	cluster := clusterdir.Cluster{Ref: ref.String(), K3s: K3sVersion, Email: cmd.String("email"), ACMEServer: cmd.String("acme-server")}
+	cluster := clusterdir.Cluster{
+		Ref:    ref.String(),
+		Engine: defaultEngine(),
+		ACME: clusterdir.ACME{
+			Email:  cmd.String("email"),
+			Server: cmd.String("acme-server"),
+		},
+	}
 	if cmd.IsSet("acme-server") {
-		if cluster.ACMEServer == "" {
+		if cluster.ACME.Server == "" {
 			return errors.New("--acme-server is empty")
 		}
-		if err := clusterdir.CheckACMEServer(cluster.ACMEServer); err != nil {
+		if err := clusterdir.CheckACMEServer(cluster.ACME.Server); err != nil {
 			return fmt.Errorf("--acme-server: %w", err)
 		}
 	}
@@ -126,7 +133,7 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 		if file == "" {
 			return errors.New("--acme-ca is empty")
 		}
-		if cluster.ACMEServer == "" {
+		if cluster.ACME.Server == "" {
 			return errors.New("--acme-ca needs --acme-server")
 		}
 		f, err := os.Open(file)
@@ -138,7 +145,7 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 		if err != nil {
 			return fmt.Errorf("--acme-ca: %w", err)
 		}
-		if cluster.ACMECA, err = clusterdir.ParseACMECA(string(text)); err != nil {
+		if cluster.ACME.CA, err = clusterdir.ParseACMECA(string(text)); err != nil {
 			return fmt.Errorf("--acme-ca: %s: %w", file, err)
 		}
 	}
@@ -285,6 +292,9 @@ func clusterClone(ctx context.Context, env Env, cmd *cli.Command) error {
 		if got, _ := clusterdir.ParseRef(d.Cluster.Ref); got != ref {
 			err = fmt.Errorf("it is the cluster directory of %s, not of %s", d.Cluster.Ref, ref)
 		}
+	}
+	if err == nil {
+		_, _, err = d.State()
 	}
 	if err != nil {
 		os.RemoveAll(dir)

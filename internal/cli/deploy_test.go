@@ -1147,7 +1147,7 @@ func TestADeployWhoseClusterFileCantBeReadAsItGetsTheLockFailsWithNothingChecked
 	}
 	setup := len(c.orch.made(""))
 	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-	if err == nil || !strings.Contains(err.Error(), "no k3s version") {
+	if err == nil || !strings.Contains(err.Error(), "engine: type: required") {
 		t.Errorf("mooctl deploy: %v, want the cluster file's error", err)
 	}
 	if calls := c.orch.made("")[setup:]; c.locked || stdout.Len() != 0 || len(c.orch.deployed) != 0 || !slices.Equal(calls, []string{"Check web", "CheckOnCluster web", "Apps"}) {

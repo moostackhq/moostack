@@ -305,7 +305,7 @@ func TestNodeAddPlanAndConfirmationFlow(t *testing.T) {
 			"1974 MiB",
 			"10.0.0.2",
 			"192.0.2.10",
-			K3sVersion,
+			defaultEngine().Version,
 		} {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("stderr missing %q:\n%s", want, stderr)
@@ -376,7 +376,7 @@ func TestNodeAddPlanAndConfirmationFlow(t *testing.T) {
 		if lockDuringPrompt {
 			t.Error("lock was held during worker node-add confirmation prompt")
 		}
-		for _, want := range []string{"node2", "(node)", "root@h2", "10.0.0.3", "Public address: none", K3sVersion} {
+		for _, want := range []string{"node2", "(node)", "root@h2", "10.0.0.3", "Public address: none", defaultEngine().Version} {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("worker plan missing %q:\n%s", want, stderr)
 			}
@@ -395,7 +395,7 @@ func TestNodeAddPlanAndConfirmationFlow(t *testing.T) {
 		if stdout != "Added node1 to prod\n" {
 			t.Errorf("stdout = %q", stdout)
 		}
-		if !strings.Contains(stderr, "Plan for cluster prod:") || !strings.Contains(stderr, K3sVersion) {
+		if !strings.Contains(stderr, "Plan for cluster prod:") || !strings.Contains(stderr, defaultEngine().Version) {
 			t.Errorf("stderr missing plan:\n%s", stderr)
 		}
 	})
@@ -1346,7 +1346,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			Architecture:   "amd64",
 			MemoryMiB:      1024,
 			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
-		}, "", "v1.37.2+k3s1")
+		}, "", defaultEngine())
 		if !strings.Contains(addPlan, "Private address: 10.0.0.2\n") || !strings.Contains(addPlan, "Public address: none\n") {
 			t.Errorf("addPlan:\n%s", addPlan)
 		}
@@ -1490,7 +1490,14 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 		git(t, home2, "clone", "--quiet", remote, other)
 		git(t, other, "config", "user.name", "Other")
 		git(t, other, "config", "user.email", "other@example.com")
-		if err := os.Remove(filepath.Join(other, "nodes", "node2.yaml")); err != nil {
+		theirs, err := clusterdir.Open(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := theirs.RemoveNode("node2"); err != nil {
+			t.Fatal(err)
+		}
+		if err := theirs.RemoveDeclaredNode("node2"); err != nil {
 			t.Fatal(err)
 		}
 		git(t, other, "commit", "--quiet", "-am", "remove node2")
@@ -1514,8 +1521,15 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 				git(t, home, "clone", "--quiet", remote, other)
 				git(t, other, "config", "user.name", "Other")
 				git(t, other, "config", "user.email", "other@example.com")
-				if err := os.Remove(filepath.Join(other, "nodes", "node2.yaml")); err != nil {
-					t.Fatal(err)
+				theirs, err := clusterdir.Open(other)
+				if err != nil {
+					return "", err
+				}
+				if err := theirs.RemoveNode("node2"); err != nil {
+					return "", err
+				}
+				if err := theirs.RemoveDeclaredNode("node2"); err != nil {
+					return "", err
 				}
 				git(t, other, "commit", "--quiet", "-am", "drop node2 from dir")
 				git(t, other, "push", "--quiet")

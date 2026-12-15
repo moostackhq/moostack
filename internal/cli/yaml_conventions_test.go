@@ -104,7 +104,7 @@ func TestClusterUseSurfacesConflictAndInvalidClusterErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = mooctl(t, home, home, "cluster", "use", "prod")
-		if err == nil || strings.Contains(err.Error(), "there is no cluster") || !strings.Contains(err.Error(), "no k3s version") {
+		if err == nil || strings.Contains(err.Error(), "there is no cluster") || !strings.Contains(err.Error(), "engine: type: required") {
 			t.Errorf("got %v, want real validation error", err)
 		}
 	})
@@ -118,7 +118,7 @@ func TestClusterDirYMLAcrossClusterCommands(t *testing.T) {
 	if err := os.Rename(filepath.Join(dir, "cluster.yaml"), filepath.Join(dir, "cluster.yml")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(filepath.Join(dir, "nodes", "node1.yaml"), filepath.Join(dir, "nodes", "node1.yml")); err != nil {
+	if err := os.Rename(filepath.Join(dir, "cluster.state.yaml"), filepath.Join(dir, "cluster.state.yml")); err != nil {
 		t.Fatal(err)
 	}
 	git(t, dir, "add", "-A")
@@ -135,12 +135,19 @@ func TestClusterDirYMLAcrossClusterCommands(t *testing.T) {
 		t.Fatalf("cluster domain created cluster.yaml beside cluster.yml: %v", err)
 	}
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	if _, err := os.Lstat(filepath.Join(dir, "nodes", "node2.yaml")); err != nil {
-		t.Fatalf("node-add did not create canonical nodes/node2.yaml: %v", err)
+	if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("node-add created cluster.state.yaml beside cluster.state.yml: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yml")); err != nil {
+		t.Fatalf("node-add did not keep cluster.state.yml: %v", err)
 	}
 	mustRun(t, c, home, "cluster", "node-remove", "-y", "node2")
-	if _, err := os.Lstat(filepath.Join(dir, "nodes", "node2.yaml")); !os.IsNotExist(err) {
-		t.Fatalf("node-remove left nodes/node2.yaml: %v", err)
+	if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yml")); err != nil {
+		t.Fatalf("node-remove deleted cluster.state.yml while node1 remains: %v", err)
+	}
+	mustRun(t, c, home, "cluster", "node-remove", "-y", "node1")
+	if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yml")); !os.IsNotExist(err) {
+		t.Fatalf("node-remove left cluster.state.yml after removing last node: %v", err)
 	}
 
 	remote := filepath.Join(t.TempDir(), "conflict.git")
@@ -149,10 +156,11 @@ func TestClusterDirYMLAcrossClusterCommands(t *testing.T) {
 	git(t, home, "clone", "--quiet", remote, seed)
 	git(t, seed, "config", "user.name", "Test")
 	git(t, seed, "config", "user.email", "test@example.com")
-	if err := os.WriteFile(filepath.Join(seed, "cluster.yaml"), []byte("ref: dup\nk3s: "+K3sVersion+"\n"), 0o644); err != nil {
+	validDup := "version: \"1.0\"\nref: dup\nengine:\n  type: " + defaultEngine().Type + "\n  version: " + defaultEngine().Version + "\n"
+	if err := os.WriteFile(filepath.Join(seed, "cluster.yaml"), []byte(validDup), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(seed, "cluster.yml"), []byte("ref: dup\nk3s: "+K3sVersion+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(seed, "cluster.yml"), []byte(validDup), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	git(t, seed, "add", "-A")
@@ -1336,7 +1344,7 @@ func TestYAMLConventionsOutputsGolden(t *testing.T) {
 func checkClusterStoreRelState(t *testing.T, isApp, forInit bool, yMode, ymlMode uint8) {
 	t.Helper()
 	cDir := filepath.Join(t.TempDir(), "prod")
-	if _, err := clusterdir.Init(cDir, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"}); err != nil {
+	if _, err := clusterdir.Init(cDir, clusterdir.Cluster{Ref: "prod", Engine: defaultEngine()}); err != nil {
 		t.Fatal(err)
 	}
 	target := storeTarget{kind: storeCluster, raw: "cluster"}
@@ -1407,7 +1415,7 @@ func checkDeployFourWayState(t *testing.T, lYAML, lYML, cYAML, cYML uint8) {
 	t.Helper()
 	appDir := t.TempDir()
 	cDir := filepath.Join(t.TempDir(), "prod")
-	d, err := clusterdir.Init(cDir, clusterdir.Cluster{Ref: "prod", K3s: "v1.37.2+k3s1"})
+	d, err := clusterdir.Init(cDir, clusterdir.Cluster{Ref: "prod", Engine: defaultEngine()})
 	if err != nil {
 		t.Fatal(err)
 	}

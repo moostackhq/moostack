@@ -71,7 +71,11 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer cpClient.Close()
-	orch := orchestratorThrough(env, cpClient)
+	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
+	if err != nil {
+		connecting.Fail()
+		return err
+	}
 	apps, err := orch.Apps(ctx)
 	if err != nil {
 		connecting.Fail()

@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/terminal"
 )
 
@@ -326,7 +327,11 @@ func teammateAddsNode2(t *testing.T, c *fakeCluster, home string) string {
 	t.Helper()
 	dir := prodDir(t, home).Path
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	node2, err := os.ReadFile(filepath.Join(dir, "nodes", "node2.yaml"))
+	clusterBytes, err := os.ReadFile(filepath.Join(dir, clusterdir.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateBytes, err := os.ReadFile(filepath.Join(dir, clusterdir.StateFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +341,10 @@ func teammateAddsNode2(t *testing.T, c *fakeCluster, home string) string {
 	mustRun(t, c, home, "cluster", "remote", remote)
 	elsewhere := filepath.Join(t.TempDir(), "prod")
 	git(t, home, "clone", "--quiet", remote, elsewhere)
-	if err := os.WriteFile(filepath.Join(elsewhere, "nodes", "node2.yaml"), node2, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(elsewhere, clusterdir.FileName), clusterBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(elsewhere, clusterdir.StateFileName), stateBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	git(t, elsewhere, "add", ".")

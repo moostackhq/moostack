@@ -153,8 +153,10 @@ func TestNodeAddMakesTheFirstTheControlPlaneAndJoinsTheOthers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := modelNode(written); got != want {
-			t.Errorf("the cluster directory holds\n%+v, want\n%+v", got, want)
+		wantPersisted := want
+		wantPersisted.GOGC, wantPersisted.GOMEMLIMIT = "", ""
+		if got := modelNode(written); got != wantPersisted {
+			t.Errorf("the cluster directory holds\n%+v, want\n%+v", got, wantPersisted)
 		}
 	}
 	if c.locked {
@@ -245,7 +247,7 @@ func TestAFailedJoinIsUndone(t *testing.T) {
 	if err == nil || err.Error() != "installing k3s: exit 1: install failed" {
 		t.Fatalf("a failed install: %v\n%s", err, out)
 	}
-	want := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"
+	want := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nUninstalling...\n"
 	if out != want {
 		t.Errorf("the output of a failed install:\n%s\nwant:\n%s", out, want)
 	}
@@ -499,12 +501,13 @@ func TestNodeAddMakesThePublicAddressTheNodesExternalOne(t *testing.T) {
 	if n2.PublicAddress.IsValid() || c.orch.added["node2"].PublicAddress.IsValid() {
 		t.Errorf("node2, behind NAT, has the public address %s, and the orchestrator was given %s", n2.PublicAddress, c.orch.added["node2"].PublicAddress)
 	}
-	data, err := os.ReadFile(filepath.Join(d.Path, "nodes", "node2.yaml"))
+	data, err := os.ReadFile(filepath.Join(d.Path, clusterdir.StateFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "public_address: \"\"\n") {
-		t.Errorf("node2's file:\n%s", data)
+	_, node2Section, ok := strings.Cut(string(data), "  node2:\n")
+	if !ok || strings.Contains(node2Section, "public_address:") {
+		t.Errorf("node2 in cluster.state.yaml:\n%s", data)
 	}
 }
 
@@ -818,7 +821,7 @@ func TestAJoinThatFailsBeforeItChangesTheHostSaysNothingOfAnUninstall(t *testing
 	if err == nil || err.Error() != "reading the join token on the control plane: exit 1" {
 		t.Fatalf("node-add: %v\n%s", err, out)
 	}
-	wantJoinFail := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
+	wantJoinFail := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
 	if out != wantJoinFail {
 		t.Errorf("output:\n%s\nwant:\n%s", out, wantJoinFail)
 	}
@@ -854,10 +857,10 @@ func TestTheNodeCommandsPrintTheirResultOnStandardOutputAndTheRestOnStandardErro
 		args           []string
 		stdout, stderr string
 	}{
-		{[]string{"cluster", "node-add", "-y", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node1 (control plane)\n  SSH target: root@h1\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.2 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (install control plane)\nChecking prod...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h1"}, "Added node1 to prod\n", "Connecting to root@h1 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node1 (control plane)\n  SSH target: root@h1\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.2 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (install control plane)\nChecking prod...\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\nDownloading the console...\nInstalling k3s and zot...\n  downloading\n  starting\nWaiting for node1 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nPushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\n"},
 		{[]string{"deploy", "--remove", "none"}, "", ""},
-		{[]string{"cluster", "node-add", "-y", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: arm64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
-		{[]string{"cluster", "node-add", "-y", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node3 (node)\n  SSH target: root@h3\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.4 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + K3sVersion + " (join node1)\nChecking prod...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h2"}, "Added node2 to prod\n", "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node2 (node)\n  SSH target: root@h2\n  Host: arm64, 1974 MiB RAM\n  Private address: 10.0.0.3 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, arm64, 1974 MiB, 10.0.0.3)\nInstalling k3s...\n  downloading\nWaiting for node2 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\nWarning: node2 is the cluster's first arm64 node; deploy its built apps again to run them there.\n"},
+		{[]string{"cluster", "node-add", "-y", "root@h3"}, "Added node3 to prod\n", "Connecting to root@h3 for prod...\nPlan for cluster prod:\n  Action: add node\n  Node: node3 (node)\n  SSH target: root@h3\n  Host: amd64, 1974 MiB RAM\n  Private address: 10.0.0.4 (ens10)\n  Public address: 192.0.2.10\n  k3s: " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node3 to prod (node, amd64, 1974 MiB, 10.0.0.4)\nInstalling k3s...\n  downloading\nWaiting for node3 to be Ready...\n  not in the cluster yet\n  in the cluster, not Ready\n  Ready\n"},
 		{[]string{"cluster", "node-remove", "-y", "node2"}, "Removed node2 from prod\n", "Removing node2 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node2 (node)\n  SSH target: root@h2\n  Consequences:\n    - drain node and uninstall k3s from root@h2\n    - remove node2 from cluster and cluster directory\nChecking prod...\nDraining node2...\n  web-web: 1 replica stopping\n  web-web: moved\nUninstalling...\nRemoving node2 from the cluster...\n"},
 		{[]string{"cluster", "node-remove", "-y", "--unreachable", "node3"}, "Removed node3 from prod\n", "Removing node3 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node3 (node)\n  SSH target: root@h3\n  Consequences:\n    - root@h3 is unreachable; --unreachable leaves k3s on the host\n    - remove node3 from cluster and cluster directory\nChecking prod...\nRemoving node3 from the cluster...\nWarning: node3 can't be reached; if k3s still runs there, it registers again: run k3s-agent-uninstall.sh on it.\n"},
 		{[]string{"cluster", "node-remove", "--yes", "node1"}, "Removed node1 from prod\n", "Removing node1 from prod\nConnecting to prod...\nPlan for cluster prod:\n  Action: remove node\n  Node: node1 (control plane)\n  SSH target: root@h1\n  Consequences:\n    - uninstall k3s and registry from root@h1\n    - remove node1 from cluster directory\n  Warning: node1 is prod's last node; removing it deletes k3s and everything running on the cluster.\nChecking prod...\nUninstalling...\n"},
@@ -1282,7 +1285,7 @@ func TestAnOrchestratorThatFailsWithoutTellingThatItUninstallsStopsTheRegistrysI
 	node := clusterdir.Node{Name: "node1", ControlPlane: true, Architecture: "amd64", PrivateAddress: netip.MustParseAddr("10.0.0.2")}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node)
+		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node, modelNode(node))
 		done <- err
 	}()
 	select {

@@ -65,7 +65,11 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 		return fmt.Errorf("connecting to %s: %w", d.Cluster.Ref, err)
 	}
 	defer c.Close()
-	err = orchestratorThrough(env, c).Logs(ctx, model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}, orchestrator.LogOptions{Tail: tail, Follow: cmd.Bool("follow")}, env.Stdout)
+	orch, err := orchestratorThrough(env, d.Cluster, c)
+	if err != nil {
+		return err
+	}
+	err = orch.Logs(ctx, model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}, orchestrator.LogOptions{Tail: tail, Follow: cmd.Bool("follow")}, env.Stdout)
 	switch {
 	case ctx.Err() != nil:
 		return nil

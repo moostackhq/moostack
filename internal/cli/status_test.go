@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 )
 
@@ -99,10 +100,10 @@ func TestStatusListsEachKindOfDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), K3sVersion) {
-		t.Fatalf("the cluster file doesn't pin %s:\n%s", K3sVersion, data)
+	if !strings.Contains(string(data), defaultEngine().Version) {
+		t.Fatalf("the cluster file doesn't pin %s:\n%s", defaultEngine().Version, data)
 	}
-	if err := os.WriteFile(cluster, []byte(strings.Replace(string(data), K3sVersion, "v1.30.0+k3s1", 1)), 0o644); err != nil {
+	if err := os.WriteFile(cluster, []byte(strings.Replace(string(data), defaultEngine().Version, "v1.30.0+k3s1", 1)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out, err := status(t, c, home)
@@ -175,7 +176,7 @@ func TestStatusWhoseReadOfTheAppsFailsPrintsNoTable(t *testing.T) {
 	if err == nil || err.Error() != "listing the apps: the API is down" {
 		t.Errorf("status: %v", err)
 	}
-	if want := "Cluster prod  k3s " + K3sVersion + "\n"; out != want {
+	if want := "Cluster prod  k3s " + defaultEngine().Version + "\n"; out != want {
 		t.Errorf("status printed:\n%s\nwant:\n%s", out, want)
 	}
 }
@@ -189,7 +190,7 @@ func TestStatusWhoseReadOfTheEnvironmentsFailsPrintsNoTable(t *testing.T) {
 	if err == nil || err.Error() != "listing the environments: the API is down" {
 		t.Errorf("status: %v", err)
 	}
-	if want := "Cluster prod  k3s " + K3sVersion + "\n"; out != want {
+	if want := "Cluster prod  k3s " + defaultEngine().Version + "\n"; out != want {
 		t.Errorf("status printed:\n%s\nwant:\n%s", out, want)
 	}
 }
@@ -221,13 +222,13 @@ func TestStatusShowsANodeAsReadyAsTheClusterSaysAndNoMemoryItDoesntKnow(t *testi
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.3", arch: "amd64", readiness: new(model.NodeNotReady), noMemory: true}
 	out := mustRun(t, c, home, "cluster", "status")
-	want := "  ! node2  node           " + K3sVersion + "  amd64            10.0.0.3  (not ready)\n"
+	want := "  ! node2  node           " + defaultEngine().Version + "  amd64            10.0.0.3  (not ready)\n"
 	if !strings.Contains(out, want) || strings.Contains(out, "Drift") {
 		t.Errorf("no %q, or drift, in:\n%s", want, out)
 	}
 	c.nodes["stray"] = fakeClusterNode{ip: "10.0.0.9", arch: "arm64", readiness: new(model.NodeReadinessUnknown), noMemory: true}
 	out = mustRun(t, c, home, "cluster", "status")
-	want = "  ! stray                 " + K3sVersion + "  arm64            10.0.0.9  (?)\n"
+	want = "  ! stray                 " + defaultEngine().Version + "  arm64            10.0.0.9  (?)\n"
 	if !strings.Contains(out, want) {
 		t.Errorf("no %q in:\n%s", want, out)
 	}
@@ -252,12 +253,12 @@ func TestStatusOfADirectoryWithNodesButNoControlPlaneIsTheClusterDirectoryAlone(
 	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	path := filepath.Join(prodDir(t, home).Path, "nodes", "node1.yaml")
+	path := filepath.Join(prodDir(t, home).Path, clusterdir.StateFileName)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(strings.Replace(string(data), "control_plane: true\n", "", 1)), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(strings.Replace(string(data), "    control_plane: true\n", "", 1)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	hosts := c.orch.hosts
@@ -300,10 +301,10 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 		t.Fatal(err)
 	}
 	want := []model.NodeState{
-		{Name: "a", Address: "10.0.0.9", Architecture: "arm64", Version: K3sVersion, Readiness: model.NodeNotReady},
-		{Name: "b", Address: "10.0.0.10", Architecture: "arm64", Version: K3sVersion, Readiness: model.NodeReadinessUnknown, Cordoned: true},
-		{Name: "node1", Address: "10.0.0.2", Architecture: "amd64", Version: K3sVersion, MemoryMiB: 1974, ControlPlane: true, Readiness: model.NodeReady},
-		{Name: "node2", Address: "10.0.0.3", Architecture: "amd64", Version: K3sVersion, MemoryMiB: 1974, Readiness: model.NodeReady, Cordoned: true},
+		{Name: "a", Address: "10.0.0.9", Architecture: "arm64", Version: defaultEngine().Version, Readiness: model.NodeNotReady},
+		{Name: "b", Address: "10.0.0.10", Architecture: "arm64", Version: defaultEngine().Version, Readiness: model.NodeReadinessUnknown, Cordoned: true},
+		{Name: "node1", Address: "10.0.0.2", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, ControlPlane: true, Readiness: model.NodeReady},
+		{Name: "node2", Address: "10.0.0.3", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, Readiness: model.NodeReady, Cordoned: true},
 	}
 	if !slices.Equal(nodes, want) {
 		t.Errorf("Nodes:\n got %+v\nwant %+v", nodes, want)
@@ -379,10 +380,10 @@ func TestStatusAlignsNodeNotesAcrossVaryingIPsAndHandlesEdgeStates(t *testing.T)
 	}
 	out := mustRun(t, c, home, "cluster", "status")
 	for _, want := range []string{
-		"  ! node1    control plane  " + K3sVersion + "  amd64  1974 MiB  10.0.0.2   (not ready, cordoned)\n",
-		"  + node2    node           " + K3sVersion + "  amd64  1974 MiB  10.0.0.10  (cordoned)\n",
-		"  ! stray                   " + K3sVersion + "  arm64                       (?)\n",
-		"  ! stray-c                 " + K3sVersion + "  arm64                       (?, cordoned)\n",
+		"  ! node1    control plane  " + defaultEngine().Version + "  amd64  1974 MiB  10.0.0.2   (not ready, cordoned)\n",
+		"  + node2    node           " + defaultEngine().Version + "  amd64  1974 MiB  10.0.0.10  (cordoned)\n",
+		"  ! stray                   " + defaultEngine().Version + "  arm64                       (?)\n",
+		"  ! stray-c                 " + defaultEngine().Version + "  arm64                       (?, cordoned)\n",
 		"     |- + a-small  1/1    a.example.com\n",
 		"     `- + z-big    10/10  z.example.com\n                          ghcr.io/example/z:1\n",
 	} {

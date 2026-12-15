@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"slices"
 
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/sshclient"
 	"golang.org/x/crypto/ssh"
@@ -47,7 +49,14 @@ func TestTheLastNodeNeedsYesAfterTheDirectoryIsBroughtUpToItsRemote(t *testing.T
 
 	elsewhere := filepath.Join(t.TempDir(), "prod")
 	git(t, home, "clone", "--quiet", remote, elsewhere)
-	if err := os.Remove(filepath.Join(elsewhere, "nodes", "node2.yaml")); err != nil {
+	theirs, err := clusterdir.Open(elsewhere)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := theirs.RemoveNode("node2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := theirs.RemoveDeclaredNode("node2"); err != nil {
 		t.Fatal(err)
 	}
 	git(t, elsewhere, "commit", "--quiet", "-am", "node-remove node2")
@@ -175,9 +184,25 @@ func TestAnUnreachableRemovalDecidesOnTheDirectoryFromItsRemote(t *testing.T) {
 
 	elsewhere := filepath.Join(t.TempDir(), "prod")
 	git(t, home, "clone", "--quiet", remote, elsewhere)
-	node1, _ := os.ReadFile(filepath.Join(elsewhere, "nodes", "node1.yaml"))
-	node2 := strings.NewReplacer("name: node1", "name: node2", "root@h1", "root@h2", "10.0.0.2", "10.0.0.3", "control_plane: true", "control_plane: false", "controlplane: true", "controlplane: false").Replace(string(node1))
-	os.WriteFile(filepath.Join(elsewhere, "nodes", "node2.yaml"), []byte(node2), 0o644)
+	theirs, err := clusterdir.Open(elsewhere)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1, err := theirs.Node("node1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2 := n1
+	n2.Name = "node2"
+	n2.Target = "root@h2"
+	n2.PrivateAddress = netip.MustParseAddr("10.0.0.3")
+	n2.ControlPlane = false
+	if err := theirs.WriteNode(n2); err != nil {
+		t.Fatal(err)
+	}
+	if err := theirs.SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "root@h2"}); err != nil {
+		t.Fatal(err)
+	}
 	git(t, elsewhere, "add", ".")
 	git(t, elsewhere, "commit", "--quiet", "-m", "node-add node2")
 	git(t, elsewhere, "push", "--quiet")

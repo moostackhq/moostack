@@ -83,8 +83,12 @@ func console(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	step.Done()
+	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
+	if err != nil {
+		return err
+	}
 	step = r.Step("Getting a login token")
-	token, err := orchestratorThrough(env, cpClient).ConsoleToken(ctx)
+	token, err := orch.ConsoleToken(ctx)
 	if err != nil {
 		step.Fail()
 		if ctx.Err() != nil {

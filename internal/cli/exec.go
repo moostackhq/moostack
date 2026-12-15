@@ -425,7 +425,12 @@ func runExec(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 
 	appRef := model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
-	err = orchestratorThrough(env, c).Exec(ctx, appRef, orchestrator.ExecOptions{
+	orch, err := orchestratorThrough(env, d.Cluster, c)
+	if err != nil {
+		et.failBeforeReady(false)
+		return err
+	}
+	err = orch.Exec(ctx, appRef, orchestrator.ExecOptions{
 		Container: inv.container,
 		Instance:  inv.instance,
 		Command:   inv.command,

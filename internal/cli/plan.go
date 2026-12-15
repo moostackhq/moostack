@@ -172,7 +172,7 @@ func writeResolvedIPs(b *strings.Builder, resolved []netip.Addr, nodes []cluster
 	}
 }
 
-func formatNodeAddPlan(ref string, node clusterdir.Node, cpName, version string) string {
+func formatNodeAddPlan(ref string, node clusterdir.Node, cpName string, engine clusterdir.Engine) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(ref))
 	b.WriteString("  Action: add node\n")
@@ -190,9 +190,9 @@ func formatNodeAddPlan(ref string, node clusterdir.Node, cpName, version string)
 		b.WriteString("  Public address: none\n")
 	}
 	if node.ControlPlane {
-		fmt.Fprintf(&b, "  k3s: %s (install control plane)\n", tui.Clean(version))
+		fmt.Fprintf(&b, "  %s: %s (install control plane)\n", tui.Clean(engine.Type), tui.Clean(engine.Version))
 	} else {
-		fmt.Fprintf(&b, "  k3s: %s (join %s)\n", tui.Clean(version), tui.Clean(cpName))
+		fmt.Fprintf(&b, "  %s: %s (join %s)\n", tui.Clean(engine.Type), tui.Clean(engine.Version), tui.Clean(cpName))
 	}
 	return b.String()
 }

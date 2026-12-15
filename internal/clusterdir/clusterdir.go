@@ -1,5 +1,5 @@
 // Package clusterdir reads and writes a cluster directory: the cluster
-// file, one file per node, and where the directory of a cluster ref is.
+// file, the cluster state file, and where the directory of a cluster ref is.
 package clusterdir
 
 import (
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"net/url"
 	"os"
@@ -20,9 +21,9 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
-	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/strictyaml"
@@ -31,7 +32,19 @@ import (
 // FileName is the cluster file's name in the cluster directory.
 const FileName = "cluster.yaml"
 
-const nodesDir = "nodes"
+// StateFileName is the cluster state file's name in the cluster directory.
+const StateFileName = "cluster.state.yaml"
+
+// StateHeader is written at the top of the cluster state file.
+const StateHeader = "# Managed by mooctl — do not edit by hand.\n"
+
+// Version is the highest cluster file and cluster state file format version
+// supported by this package.
+const (
+	Version        = "1.0"
+	supportedMajor = "1"
+	supportedMinor = 0
+)
 
 // DefaultPrefix is the prefix of a cluster ref that has none.
 const DefaultPrefix = "default"
@@ -94,54 +107,165 @@ func CheckName(name string) error {
 	return nil
 }
 
-// Cluster is what the cluster file holds.
-type Cluster struct {
-	Ref string `yaml:"ref"`
-	// K3s is the pinned k3s version, such as v1.37.2+k3s1.
-	K3s string `yaml:"k3s"`
-	// Email is the ACME account's email; empty for an account without one.
-	Email  string `yaml:"email,omitempty"`
-	Domain string `yaml:"domain,omitempty"`
-	// ACMEServer is the directory URL of the ACME server that
-	// certificates are asked of; empty for Let's Encrypt's.
-	ACMEServer string `yaml:"acme_server,omitempty"`
-	// ACMECA is the certificates, in PEM, of the authority that signs
-	// ACMEServer's own certificate; empty for the publicly trusted
-	// authorities.
-	ACMECA string `yaml:"acme_ca,omitempty"`
+// Engine identifies the cluster engine and its pinned version.
+type Engine struct {
+	Type    string `yaml:"type"`
+	Version string `yaml:"version"`
 }
 
-// checked is c with its ACMECA as ParseACMECA gives it, or what of c a
-// cluster can't have.
+// ACME holds the cluster's ACME certificate issuer settings.
+type ACME struct {
+	Email  string `yaml:"email,omitempty"`
+	Server string `yaml:"server,omitempty"`
+	CA     string `yaml:"ca,omitempty"`
+}
+
+// IsZero reports whether no ACME setting is set.
+func (a ACME) IsZero() bool {
+	return a.Email == "" && a.Server == "" && a.CA == ""
+}
+
+// DeclaredNode is a node's operator-declared intent in the cluster file.
+type DeclaredNode struct {
+	Target         string
+	ControlPlane   bool
+	PrivateAddress netip.Addr
+}
+
+// Features holds optional cluster feature toggles.
+type Features struct {
+	MetricsServer bool `yaml:"metrics_server,omitempty"`
+}
+
+// IsZero reports whether no optional feature is enabled.
+func (f Features) IsZero() bool {
+	return !f.MetricsServer
+}
+
+// Storage holds the cluster file's storage section.
+type Storage struct{}
+
+// IsZero always reports true.
+func (Storage) IsZero() bool { return true }
+
+// Cluster is what the cluster file holds.
+type Cluster struct {
+	Ref      string
+	Engine   Engine
+	Domain   string
+	ACME     ACME
+	Nodes    map[string]DeclaredNode
+	Features Features
+	Storage  Storage
+}
+
+// Equal reports whether c and other declare the same cluster configuration.
+func (c Cluster) Equal(other Cluster) bool {
+	return c.Ref == other.Ref &&
+		c.Engine == other.Engine &&
+		c.Domain == other.Domain &&
+		c.ACME == other.ACME &&
+		c.Features == other.Features &&
+		c.Storage == other.Storage &&
+		maps.Equal(c.Nodes, other.Nodes)
+}
+
+func checkEngine(e Engine) error {
+	if e.Type == "" {
+		return errors.New("engine: type: required")
+	}
+	if e.Type != "k3s" {
+		return fmt.Errorf("engine: type: unsupported engine %q (supported: k3s)", e.Type)
+	}
+	if strings.TrimSpace(e.Version) == "" {
+		return errors.New("engine: version: required")
+	}
+	if !utf8.ValidString(e.Version) {
+		return errors.New("engine: version: must be valid UTF-8")
+	}
+	return nil
+}
+
+func checkDeclaredNodes(nodes map[string]DeclaredNode) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	targets := make(map[string]string, len(nodes))
+	controlPlanes := 0
+	for _, name := range slices.Sorted(maps.Keys(nodes)) {
+		if err := CheckName(name); err != nil {
+			return fmt.Errorf("nodes: %w", err)
+		}
+		n := nodes[name]
+		if strings.TrimSpace(n.Target) == "" {
+			return fmt.Errorf("nodes: %s: target: required", name)
+		}
+		if !utf8.ValidString(n.Target) {
+			return fmt.Errorf("nodes: %s: target: must be valid UTF-8", name)
+		}
+		if prev, dup := targets[n.Target]; dup {
+			return fmt.Errorf("nodes: %s: target %q is already used by %s", name, n.Target, prev)
+		}
+		targets[n.Target] = name
+		if n.ControlPlane {
+			controlPlanes++
+		}
+		if n.PrivateAddress.IsValid() {
+			if !n.PrivateAddress.Is4() || !n.PrivateAddress.IsPrivate() {
+				return fmt.Errorf("nodes: %s: private_address: %q must be a private IPv4 address", name, n.PrivateAddress.String())
+			}
+		}
+	}
+	if controlPlanes == 0 {
+		return errors.New("nodes: exactly one node must set control_plane: true")
+	}
+	if controlPlanes > 1 {
+		return errors.New("nodes: only one node may set control_plane: true")
+	}
+	return nil
+}
+
+// checked returns c with ACME.CA normalized by ParseACMECA and empty Nodes
+// normalized to nil, or an error if c violates the cluster file schema.
 func (c Cluster) checked() (Cluster, error) {
 	if _, err := ParseRef(c.Ref); err != nil {
 		return c, err
 	}
-	if c.K3s == "" {
-		return c, errors.New("no k3s version")
+	if err := checkEngine(c.Engine); err != nil {
+		return c, err
 	}
 	if c.Domain != "" {
 		if err := CheckDomain(c.Domain); err != nil {
 			return c, fmt.Errorf("domain: %w", err)
 		}
 	}
-	if c.ACMEServer == "" {
-		if c.ACMECA != "" {
-			return c, errors.New("acme_ca is set without acme_server")
+	if c.ACME.Email != "" && !utf8.ValidString(c.ACME.Email) {
+		return c, errors.New("acme: email: must be valid UTF-8")
+	}
+	if c.ACME.Server == "" {
+		if c.ACME.CA != "" {
+			return c, errors.New("acme: ca is set without server")
 		}
-		return c, nil
+	} else {
+		if err := CheckACMEServer(c.ACME.Server); err != nil {
+			return c, fmt.Errorf("acme: server: %w", err)
+		}
+		if c.ACME.CA != "" {
+			ca, err := ParseACMECA(c.ACME.CA)
+			if err != nil {
+				return c, fmt.Errorf("acme: ca: %w", err)
+			}
+			c.ACME.CA = ca
+		}
 	}
-	if err := CheckACMEServer(c.ACMEServer); err != nil {
-		return c, fmt.Errorf("acme_server: %w", err)
+	if len(c.Nodes) == 0 {
+		c.Nodes = nil
+	} else {
+		if err := checkDeclaredNodes(c.Nodes); err != nil {
+			return c, err
+		}
+		c.Nodes = maps.Clone(c.Nodes)
 	}
-	if c.ACMECA == "" {
-		return c, nil
-	}
-	ca, err := ParseACMECA(c.ACMECA)
-	if err != nil {
-		return c, fmt.Errorf("acme_ca: %w", err)
-	}
-	c.ACMECA = ca
 	return c, nil
 }
 
@@ -238,34 +362,6 @@ func ParseACMECA(text string) (string, error) {
 	return string(ca), nil
 }
 
-// Node is what a node file holds.
-type Node struct {
-	Name string `yaml:"-"`
-	// Target is the SSH target the node is reached at.
-	Target string `yaml:"target"`
-	// HostKey is the node's pinned SSH host key.
-	HostKey ssh.PublicKey `yaml:"-"`
-	PrivateAddress netip.Addr `yaml:"private_address"`
-	// Interface is the network interface that has PrivateAddress.
-	Interface string `yaml:"interface"`
-	// PublicAddress is the zero Addr, written as an empty string, if the
-	// node has no public address.
-	PublicAddress netip.Addr `yaml:"public_address"`
-	// Architecture is amd64 or arm64.
-	Architecture string `yaml:"architecture"`
-	MemoryMiB    int    `yaml:"memory_mib"`
-	// GOGC is the orchestrator's GOGC, empty for Go's default, and
-	// GOMEMLIMIT its GOMEMLIMIT.
-	GOGC         string `yaml:"gogc,omitempty"`
-	GOMEMLIMIT   string `yaml:"gomemlimit"`
-	ControlPlane bool   `yaml:"control_plane,omitempty"`
-}
-
-type nodeFile struct {
-	Node    `yaml:",inline"`
-	HostKey string `yaml:"host_key"`
-}
-
 // Dir is an open cluster directory.
 type Dir struct {
 	Path    string
@@ -277,9 +373,13 @@ var ErrExists = errors.New("exists already")
 
 // Init makes path a new cluster directory for c. It refuses a path that
 // exists, even one made meanwhile, and a c that a cluster can't have. It
-// holds and writes c's ACMECA as ParseACMECA gives it.
+// holds and writes c's ACME.CA as ParseACMECA gives it.
 func Init(path string, c Cluster) (*Dir, error) {
 	c, err := c.checked()
+	if err != nil {
+		return nil, err
+	}
+	data, err := marshalCluster(c)
 	if err != nil {
 		return nil, err
 	}
@@ -291,11 +391,437 @@ func Init(path string, c Cluster) (*Dir, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	d := &Dir{Path: path, Cluster: c}
-	if err := d.write(FileName, c); err != nil {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		os.RemoveAll(path)
 		return nil, err
 	}
-	return d, nil
+	defer root.Close()
+	if err := writeFileInRoot(root, FileName, data); err != nil {
+		os.RemoveAll(path)
+		return nil, err
+	}
+	return &Dir{Path: path, Cluster: c}, nil
+}
+
+// Open reads the cluster file of the directory at path. It refuses one
+// that holds what a cluster can't have, and holds its ACME.CA as
+// ParseACMECA gives it.
+func Open(path string) (*Dir, error) {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	rel, exists, err := resolveNoSymlinkRoot(root, path, "cluster")
+	if err != nil {
+		return nil, err
+	}
+	clusterPath := filepath.Join(path, rel)
+	if !exists {
+		return nil, &fs.PathError{Op: "open", Path: clusterPath, Err: fs.ErrNotExist}
+	}
+	data, err := readFileNoSymlink(root, path, rel)
+	if err != nil {
+		return nil, err
+	}
+	c, err := parseCluster(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", clusterPath, err)
+	}
+	return &Dir{Path: path, Cluster: c}, nil
+}
+
+type fileVersion struct {
+	raw       string
+	supported bool
+}
+
+func isCanonicalUint(s string) bool {
+	if s == "" {
+		return false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseVersion(s string) (major, minor string, ok bool) {
+	major, minor, found := strings.Cut(s, ".")
+	if !found || !isCanonicalUint(major) || !isCanonicalUint(minor) {
+		return "", "", false
+	}
+	return major, minor, true
+}
+
+func aliased(n *yaml.Node) *yaml.Node {
+	seen := map[*yaml.Node]struct{}{}
+	for n != nil && n.Kind == yaml.AliasNode {
+		if _, loop := seen[n]; loop {
+			return nil
+		}
+		seen[n] = struct{}{}
+		n = n.Alias
+	}
+	return n
+}
+
+func checkVersionNode(n yaml.Node) (fileVersion, error) {
+	if n.IsZero() {
+		return fileVersion{raw: Version, supported: true}, nil
+	}
+	v := aliased(&n)
+	var major, minorStr string
+	var ok bool
+	if v != nil && v.Kind == yaml.ScalarNode && v.Tag == "!!str" {
+		major, minorStr, ok = parseVersion(v.Value)
+	}
+	if !ok {
+		return fileVersion{}, fmt.Errorf(`version: give a quoted "major.minor" string, such as %q`, Version)
+	}
+	if major != supportedMajor {
+		return fileVersion{}, fmt.Errorf("version: %q isn't a version this mooctl reads", v.Value)
+	}
+	minor, err := strconv.Atoi(minorStr)
+	return fileVersion{raw: v.Value, supported: err == nil && minor <= supportedMinor}, nil
+}
+
+type versionHeader struct {
+	Version yaml.Node `yaml:"version"`
+}
+
+func checkFileVersion(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err == nil && doc.Kind == yaml.DocumentNode && len(doc.Content) == 1 && doc.Content[0].Kind != yaml.MappingNode {
+		return nil
+	}
+	var head versionHeader
+	if err := strictyaml.Fields(data, &head); err != nil {
+		return err
+	}
+	ver, err := checkVersionNode(head.Version)
+	if err != nil {
+		return err
+	}
+	if !ver.supported {
+		return fmt.Errorf("version: %q requires a newer mooctl; this mooctl supports up to %q", ver.raw, Version)
+	}
+	return nil
+}
+
+func safeTag(tag string) string {
+	if tag == "" {
+		return "empty"
+	}
+	if len(tag) > 100 || strings.ContainsFunc(tag, func(r rune) bool { return unicode.IsControl(r) || r > unicode.MaxASCII }) {
+		return fmt.Sprintf("%.100q", tag)
+	}
+	return tag
+}
+
+func yamlLineError(line int, msg string) error {
+	if line > 0 {
+		return fmt.Errorf("line %d: %s", line, msg)
+	}
+	return errors.New(msg)
+}
+
+type strictString struct {
+	set   bool
+	value string
+}
+
+func (s *strictString) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*s = strictString{}
+		return nil
+	}
+	if v.Kind != yaml.ScalarNode || v.Tag != "!!str" {
+		return yamlLineError(line, fmt.Sprintf("cannot unmarshal %s into a string", safeTag(v.Tag)))
+	}
+	*s = strictString{set: true, value: v.Value}
+	return nil
+}
+
+type strictBool struct {
+	set   bool
+	value bool
+}
+
+func (b *strictBool) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*b = strictBool{}
+		return nil
+	}
+	if v.Kind != yaml.ScalarNode || v.Tag != "!!bool" {
+		return yamlLineError(line, fmt.Sprintf("cannot unmarshal %s into a boolean", safeTag(v.Tag)))
+	}
+	var out bool
+	if err := v.Decode(&out); err != nil {
+		return err
+	}
+	*b = strictBool{set: true, value: out}
+	return nil
+}
+
+type strictInt struct {
+	set   bool
+	value int
+}
+
+func (n *strictInt) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*n = strictInt{}
+		return nil
+	}
+	if v.Kind != yaml.ScalarNode || v.Tag != "!!int" {
+		return yamlLineError(line, fmt.Sprintf("cannot unmarshal %s into an integer", safeTag(v.Tag)))
+	}
+	var out int
+	if err := v.Decode(&out); err != nil {
+		return err
+	}
+	*n = strictInt{set: true, value: out}
+	return nil
+}
+
+type engineFile struct {
+	Type    strictString `yaml:"type"`
+	Version strictString `yaml:"version"`
+}
+
+type acmeFile struct {
+	Email  strictString `yaml:"email"`
+	Server strictString `yaml:"server"`
+	CA     strictString `yaml:"ca"`
+}
+
+type declaredNodeFile struct {
+	Target         strictString `yaml:"target"`
+	ControlPlane   strictBool   `yaml:"control_plane"`
+	PrivateAddress strictString `yaml:"private_address"`
+}
+
+type featuresFile struct {
+	MetricsServer strictBool `yaml:"metrics_server"`
+}
+
+type storageFile struct{}
+
+type clusterFile struct {
+	Version  yaml.Node                    `yaml:"version"`
+	Ref      strictString                 `yaml:"ref"`
+	Engine   *engineFile                  `yaml:"engine"`
+	Domain   strictString                 `yaml:"domain"`
+	ACME     *acmeFile                    `yaml:"acme"`
+	Nodes    map[string]*declaredNodeFile `yaml:"nodes"`
+	Features *featuresFile                `yaml:"features"`
+	Storage  *storageFile                 `yaml:"storage"`
+}
+
+func parseCluster(data []byte) (Cluster, error) {
+	if err := checkFileVersion(data); err != nil {
+		return Cluster{}, err
+	}
+	var f clusterFile
+	if err := strictyaml.Unmarshal(data, &f); err != nil {
+		return Cluster{}, err
+	}
+	c := Cluster{
+		Ref: f.Ref.value,
+	}
+	if f.Engine != nil {
+		c.Engine = Engine{
+			Type:    f.Engine.Type.value,
+			Version: f.Engine.Version.value,
+		}
+	}
+	if f.Domain.set {
+		if f.Domain.value == "" {
+			return Cluster{}, fmt.Errorf("domain: %w", CheckDomain(""))
+		}
+		c.Domain = f.Domain.value
+	}
+	if f.ACME != nil {
+		if f.ACME.Server.set && f.ACME.Server.value == "" {
+			return Cluster{}, fmt.Errorf("acme: server: %w", CheckACMEServer(""))
+		}
+		if f.ACME.CA.set && f.ACME.CA.value == "" {
+			return Cluster{}, fmt.Errorf("acme: ca: %w", errors.New("no certificate in PEM"))
+		}
+		c.ACME = ACME{
+			Email:  f.ACME.Email.value,
+			Server: f.ACME.Server.value,
+			CA:     f.ACME.CA.value,
+		}
+	}
+	if len(f.Nodes) > 0 {
+		c.Nodes = make(map[string]DeclaredNode, len(f.Nodes))
+		for _, name := range slices.Sorted(maps.Keys(f.Nodes)) {
+			if err := CheckName(name); err != nil {
+				return Cluster{}, fmt.Errorf("nodes: %w", err)
+			}
+			nf := f.Nodes[name]
+			if nf == nil {
+				return Cluster{}, fmt.Errorf("nodes: %s: give a mapping with target", name)
+			}
+			var priv netip.Addr
+			if nf.PrivateAddress.set {
+				addr, err := netip.ParseAddr(nf.PrivateAddress.value)
+				if err != nil || !addr.Is4() || !addr.IsPrivate() {
+					return Cluster{}, fmt.Errorf("nodes: %s: private_address: %q must be a private IPv4 address", name, nf.PrivateAddress.value)
+				}
+				priv = addr
+			}
+			c.Nodes[name] = DeclaredNode{
+				Target:         nf.Target.value,
+				ControlPlane:   nf.ControlPlane.value,
+				PrivateAddress: priv,
+			}
+		}
+	}
+	if f.Features != nil {
+		c.Features = Features{
+			MetricsServer: f.Features.MetricsServer.value,
+		}
+	}
+	return c.checked()
+}
+
+func scalarNode(tag, val string, style yaml.Style) *yaml.Node {
+	return &yaml.Node{
+		Kind:  yaml.ScalarNode,
+		Tag:   tag,
+		Value: val,
+		Style: style,
+	}
+}
+
+func stringNode(val string) *yaml.Node {
+	style := yaml.Style(0)
+	switch {
+	case val == "<<",
+		strings.Contains(val, "\r"),
+		strings.HasPrefix(val, "\n"),
+		strings.Contains(val, "\t") && strings.Contains(val, "\n"):
+		style = yaml.DoubleQuotedStyle
+	case strings.Contains(val, "\n"):
+		style = yaml.LiteralStyle
+	}
+	return scalarNode("!!str", val, style)
+}
+
+func quotedStringNode(val string) *yaml.Node {
+	return scalarNode("!!str", val, yaml.DoubleQuotedStyle)
+}
+
+func boolNode(v bool) *yaml.Node {
+	if v {
+		return scalarNode("!!bool", "true", 0)
+	}
+	return scalarNode("!!bool", "false", 0)
+}
+
+func intNode(v int) *yaml.Node {
+	return scalarNode("!!int", strconv.Itoa(v), 0)
+}
+
+func mapAppend(m *yaml.Node, key string, val *yaml.Node) {
+	m.Content = append(m.Content, scalarNode("!!str", key, 0), val)
+}
+
+func engineNode(e Engine) *yaml.Node {
+	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	mapAppend(m, "type", stringNode(e.Type))
+	mapAppend(m, "version", stringNode(e.Version))
+	return m
+}
+
+func declaredNodeYAML(n DeclaredNode) *yaml.Node {
+	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	mapAppend(m, "target", stringNode(n.Target))
+	if n.ControlPlane {
+		mapAppend(m, "control_plane", boolNode(true))
+	}
+	if n.PrivateAddress.IsValid() {
+		mapAppend(m, "private_address", stringNode(n.PrivateAddress.String()))
+	}
+	return m
+}
+
+func marshalCluster(c Cluster) ([]byte, error) {
+	root := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	mapAppend(root, "version", quotedStringNode(Version))
+	mapAppend(root, "ref", stringNode(c.Ref))
+	mapAppend(root, "engine", engineNode(c.Engine))
+	if c.Domain != "" {
+		mapAppend(root, "domain", stringNode(c.Domain))
+	}
+	if !c.ACME.IsZero() {
+		am := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		if c.ACME.Email != "" {
+			mapAppend(am, "email", stringNode(c.ACME.Email))
+		}
+		if c.ACME.Server != "" {
+			mapAppend(am, "server", stringNode(c.ACME.Server))
+		}
+		if c.ACME.CA != "" {
+			mapAppend(am, "ca", stringNode(c.ACME.CA))
+		}
+		mapAppend(root, "acme", am)
+	}
+	if len(c.Nodes) > 0 {
+		names := slices.Collect(maps.Keys(c.Nodes))
+		slices.SortFunc(names, func(a, b string) int {
+			if c.Nodes[a].ControlPlane != c.Nodes[b].ControlPlane {
+				if c.Nodes[a].ControlPlane {
+					return -1
+				}
+				return 1
+			}
+			return compareNames(a, b)
+		})
+		nm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		for _, name := range names {
+			mapAppend(nm, name, declaredNodeYAML(c.Nodes[name]))
+		}
+		mapAppend(root, "nodes", nm)
+	}
+	if !c.Features.IsZero() {
+		fm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		if c.Features.MetricsServer {
+			mapAppend(fm, "metrics_server", boolNode(true))
+		}
+		mapAppend(root, "features", fm)
+	}
+	doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
+	return encodeYAMLNode(doc)
+}
+
+func encodeYAMLNode(doc *yaml.Node) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		enc.Close()
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func resolveNoSymlinkRoot(root *os.Root, displayDir, base string) (string, bool, error) {
@@ -318,11 +844,17 @@ func resolveNoSymlinkRoot(root *os.Root, displayDir, base string) (string, bool,
 		if ymlInfo.Mode()&fs.ModeSymlink != 0 {
 			return "", false, fmt.Errorf("%s is a symbolic link", filepath.Join(displayDir, ymlRel))
 		}
+		if ymlInfo.IsDir() {
+			return "", false, fmt.Errorf("%s is a directory", filepath.Join(displayDir, ymlRel))
+		}
 		return ymlRel, true, nil
 	}
 	if hasYAML {
 		if yamlInfo.Mode()&fs.ModeSymlink != 0 {
 			return "", false, fmt.Errorf("%s is a symbolic link", filepath.Join(displayDir, yamlRel))
+		}
+		if yamlInfo.IsDir() {
+			return "", false, fmt.Errorf("%s is a directory", filepath.Join(displayDir, yamlRel))
 		}
 		return yamlRel, true, nil
 	}
@@ -369,186 +901,6 @@ func readFileNoSymlink(root *os.Root, displayDir, rel string) ([]byte, error) {
 	return nil, fmt.Errorf("%s changed while reading", full)
 }
 
-func openNodesRoot(root *os.Root, clusterDir string, create bool) (*os.Root, string, error) {
-	dir := filepath.Join(clusterDir, nodesDir)
-	li, err := root.Lstat(nodesDir)
-	if errors.Is(err, fs.ErrNotExist) {
-		if !create {
-			return nil, dir, fs.ErrNotExist
-		}
-		if mkErr := root.Mkdir(nodesDir, 0o755); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
-			return nil, "", mkErr
-		}
-		li, err = root.Lstat(nodesDir)
-	}
-	if err != nil {
-		return nil, "", err
-	}
-	if li.Mode()&fs.ModeSymlink != 0 {
-		return nil, "", fmt.Errorf("%s is a symbolic link", dir)
-	}
-	if !li.IsDir() {
-		return nil, "", fmt.Errorf("%s isn't a directory", dir)
-	}
-	nr, err := root.OpenRoot(nodesDir)
-	if err != nil {
-		if li2, lerr := root.Lstat(nodesDir); lerr == nil && li2.Mode()&fs.ModeSymlink != 0 {
-			return nil, "", fmt.Errorf("%s is a symbolic link", dir)
-		}
-		return nil, "", err
-	}
-	fi, serr := nr.Stat(".")
-	if serr != nil {
-		nr.Close()
-		return nil, "", serr
-	}
-	if !os.SameFile(li, fi) {
-		nr.Close()
-		if li2, lerr := root.Lstat(nodesDir); lerr == nil && li2.Mode()&fs.ModeSymlink != 0 {
-			return nil, "", fmt.Errorf("%s is a symbolic link", dir)
-		}
-		return nil, "", fmt.Errorf("%s changed while opening", dir)
-	}
-	return nr, dir, nil
-}
-
-func splitYAMLName(name string) (string, bool) {
-	if base, ok := strings.CutSuffix(name, ".yaml"); ok {
-		return base, true
-	}
-	return strings.CutSuffix(name, ".yml")
-}
-
-// Open reads the cluster file of the directory at path. It refuses one
-// that holds what a cluster can't have, and holds its ACMECA as
-// ParseACMECA gives it.
-func Open(path string) (*Dir, error) {
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	rel, exists, err := resolveNoSymlinkRoot(root, path, "cluster")
-	if err != nil {
-		return nil, err
-	}
-	clusterPath := filepath.Join(path, rel)
-	if !exists {
-		return nil, &fs.PathError{Op: "open", Path: clusterPath, Err: fs.ErrNotExist}
-	}
-	data, err := readFileNoSymlink(root, path, rel)
-	if err != nil {
-		return nil, err
-	}
-	var c Cluster
-	if err := strictyaml.Unmarshal(data, &c); err != nil {
-		return nil, fmt.Errorf("%s: %w", clusterPath, err)
-	}
-	c, err = c.checked()
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", clusterPath, err)
-	}
-	return &Dir{Path: path, Cluster: c}, nil
-}
-
-// SetDomain makes domain the cluster domain, or leaves the cluster
-// without one if domain is empty, and writes the cluster file. It
-// refuses a domain that CheckDomain does.
-func (d *Dir) SetDomain(domain string) error {
-	if domain != "" {
-		if err := CheckDomain(domain); err != nil {
-			return err
-		}
-	}
-	root, err := os.OpenRoot(d.Path)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	rel, _, err := resolveNoSymlinkRoot(root, d.Path, "cluster")
-	if err != nil {
-		return err
-	}
-	c := d.Cluster
-	c.Domain = domain
-	if err := writeYAMLInRoot(root, rel, c); err != nil {
-		return err
-	}
-	d.Cluster = c
-	return nil
-}
-
-// Nodes are the cluster's nodes, the control plane first, then by name.
-func (d *Dir) Nodes() ([]Node, error) {
-	root, err := os.OpenRoot(d.Path)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	nr, dir, err := openNodesRoot(root, d.Path, false)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer nr.Close()
-	dirFile, err := nr.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	entries, err := dirFile.ReadDir(-1)
-	dirFile.Close()
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
-		return strings.Compare(a.Name(), b.Name())
-	})
-	type candidate struct {
-		name  string
-		entry fs.DirEntry
-	}
-	var candidates []candidate
-	seen := make(map[string]string, len(entries))
-	for _, e := range entries {
-		name, ok := splitYAMLName(e.Name())
-		if !ok {
-			continue
-		}
-		if prev, dup := seen[name]; dup {
-			return nil, fmt.Errorf("both %s and %s exist; remove one", filepath.Join(dir, prev), filepath.Join(dir, e.Name()))
-		}
-		seen[name] = e.Name()
-		candidates = append(candidates, candidate{name: name, entry: e})
-	}
-	var nodes []Node
-	for _, c := range candidates {
-		full := filepath.Join(dir, c.entry.Name())
-		if c.entry.Type()&fs.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%s is a symbolic link", full)
-		}
-		if err := CheckName(c.name); err != nil {
-			return nil, fmt.Errorf("%s: %w", full, err)
-		}
-		n, err := readNodeInRoot(nr, dir, c.name, c.entry.Name())
-		if err != nil {
-			return nil, err
-		}
-		nodes = append(nodes, n)
-	}
-	slices.SortFunc(nodes, func(a, b Node) int {
-		if a.ControlPlane != b.ControlPlane {
-			if a.ControlPlane {
-				return -1
-			}
-			return 1
-		}
-		return compareNames(a.Name, b.Name)
-	})
-	return nodes, nil
-}
-
 // compareNames orders node2 before node10.
 func compareNames(a, b string) int {
 	an, aErr := strconv.Atoi(strings.TrimPrefix(a, "node"))
@@ -557,133 +909,6 @@ func compareNames(a, b string) int {
 		return an - bn
 	}
 	return strings.Compare(a, b)
-}
-
-// ControlPlane is the cluster's control plane, and false if it has none.
-func (d *Dir) ControlPlane() (Node, bool, error) {
-	nodes, err := d.Nodes()
-	if err != nil {
-		return Node{}, false, err
-	}
-	for _, n := range nodes {
-		if n.ControlPlane {
-			return n, true, nil
-		}
-	}
-	return Node{}, false, nil
-}
-
-func (d *Dir) Node(name string) (Node, error) {
-	if err := CheckName(name); err != nil {
-		return Node{}, err
-	}
-	root, err := os.OpenRoot(d.Path)
-	if err != nil {
-		return Node{}, err
-	}
-	defer root.Close()
-	nr, dir, err := openNodesRoot(root, d.Path, false)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Node{}, fmt.Errorf("the cluster has no node %s", name)
-	}
-	if err != nil {
-		return Node{}, err
-	}
-	defer nr.Close()
-	rel, exists, err := resolveNoSymlinkRoot(nr, dir, name)
-	if err != nil {
-		return Node{}, err
-	}
-	if !exists {
-		return Node{}, fmt.Errorf("the cluster has no node %s", name)
-	}
-	n, err := readNodeInRoot(nr, dir, name, rel)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Node{}, fmt.Errorf("the cluster has no node %s", name)
-	}
-	return n, err
-}
-
-func readNodeInRoot(nr *os.Root, dir, name, rel string) (Node, error) {
-	path := filepath.Join(dir, rel)
-	data, err := readFileNoSymlink(nr, dir, rel)
-	if err != nil {
-		return Node{}, err
-	}
-	var f nodeFile
-	if err := strictyaml.Unmarshal(data, &f); err != nil {
-		return Node{}, fmt.Errorf("%s: %w", path, err)
-	}
-	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(f.HostKey))
-	if err != nil {
-		return Node{}, fmt.Errorf("%s: host_key: %w", path, err)
-	}
-	n := f.Node
-	n.Name, n.HostKey = name, key
-	return n, nil
-}
-
-func (d *Dir) WriteNode(n Node) error {
-	if err := CheckName(n.Name); err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(d.Path)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	nr, dir, err := openNodesRoot(root, d.Path, true)
-	if err != nil {
-		return err
-	}
-	defer nr.Close()
-	rel, _, err := resolveNoSymlinkRoot(nr, dir, n.Name)
-	if err != nil {
-		return err
-	}
-	f := nodeFile{Node: n, HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(n.HostKey)))}
-	return writeYAMLInRoot(nr, rel, f)
-}
-
-func (d *Dir) RemoveNode(name string) error {
-	if err := CheckName(name); err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(d.Path)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	nr, dir, err := openNodesRoot(root, d.Path, false)
-	if errors.Is(err, fs.ErrNotExist) {
-		return &fs.PathError{Op: "remove", Path: filepath.Join(dir, name+".yaml"), Err: fs.ErrNotExist}
-	}
-	if err != nil {
-		return err
-	}
-	defer nr.Close()
-	rel, _, err := resolveNoSymlinkRoot(nr, dir, name)
-	if err != nil {
-		return err
-	}
-	return nr.Remove(rel)
-}
-
-func (d *Dir) write(name string, v any) error {
-	root, err := os.OpenRoot(d.Path)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return writeYAMLInRoot(root, name, v)
-}
-
-func writeYAMLInRoot(root *os.Root, name string, v any) error {
-	data, err := yaml.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return writeFileInRoot(root, name, data)
 }
 
 func writeFileInRoot(root *os.Root, name string, data []byte) error {

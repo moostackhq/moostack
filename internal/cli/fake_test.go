@@ -189,8 +189,8 @@ func (o *fakeOrchestrator) Preflight(ctx context.Context, host orchestrator.Host
 	}
 	if !want.ControlPlane {
 		for _, cp := range o.c.hosts {
-			if cp.server && cp.version != K3sVersion {
-				return model.Node{}, fmt.Errorf("the control plane runs k3s %s, and the cluster is to run %s", cp.version, K3sVersion)
+			if cp.server && cp.version != defaultEngine().Version {
+				return model.Node{}, fmt.Errorf("the control plane runs k3s %s, and the cluster is to run %s", cp.version, defaultEngine().Version)
 			}
 		}
 	}
@@ -249,7 +249,7 @@ func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, 
 	}
 	o.c.mu.Lock()
 	defer o.c.mu.Unlock()
-	h.k3s, h.server, h.version, h.nodeName = true, n.ControlPlane, K3sVersion, n.Name
+	h.k3s, h.server, h.version, h.nodeName = true, n.ControlPlane, defaultEngine().Version, n.Name
 	o.c.nodes[n.Name] = fakeClusterNode{ip: n.PrivateAddress.String(), arch: n.Architecture, controlPlane: n.ControlPlane}
 	o.added[n.Name] = n
 	return nil
@@ -560,7 +560,7 @@ func (o *fakeOrchestrator) Nodes(ctx context.Context) ([]model.NodeState, error)
 			Name:         name,
 			Address:      n.ip,
 			Architecture: n.arch,
-			Version:      K3sVersion,
+			Version:      defaultEngine().Version,
 			MemoryMiB:    1974,
 			ControlPlane: n.controlPlane,
 			Readiness:    readiness,
