@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -254,5 +256,164 @@ func TestReconcileACMEAndClusterStateAgainstRealAPIServer(t *testing.T) {
 	}
 	if stCleared.ACME != (model.ACMEConfig{}) {
 		t.Errorf("ClusterState().ACME after clear = %+v, want zero ACMEConfig", stCleared.ACME)
+	}
+}
+
+func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
+	b, err := k3s.New(adminConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeName := unique("stnode")
+	registers(t, nodeName, "10.0.0.9")
+	t.Cleanup(func() {
+		_ = admin.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{})
+	})
+
+	keep(t, func(ctx context.Context) error {
+		if err := setPods(ctx, "kube-system", "moostack.dev/storage=hetzner", isReady); err != nil {
+			return err
+		}
+		if pods, err := admin.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{LabelSelector: "moostack.dev/storage=hetzner"}); err == nil {
+			zero := int64(0)
+			for _, p := range pods.Items {
+				if p.DeletionTimestamp != nil {
+					_ = admin.CoreV1().Pods("kube-system").Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: &zero})
+				}
+			}
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_ = b.ReconcileStorage(ctx, model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}},
+		}, nil)
+	})
+
+	cfg1 := model.StorageConfig{
+		Default: "hetzner",
+		Backends: []model.StorageBackend{
+			{Name: "local"},
+			{
+				Name:        "hetzner",
+				FS:          "ext4",
+				Credentials: map[string]string{"token": "hc_real_api_token_1"},
+			},
+		},
+	}
+	if err := b.ReconcileStorage(within(t, time.Minute), cfg1, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("ReconcileStorage(enable): %v", err)
+	}
+	if err := b.ReconcileStorage(within(t, time.Minute), cfg1, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("ReconcileStorage(idempotent): %v", err)
+	}
+
+	sc, err := admin.StorageV1().StorageClasses().Get(within(t, time.Minute), "hcloud-volumes", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get StorageClass/hcloud-volumes: %v", err)
+	}
+	if _, hasDefault := sc.Annotations["storageclass.kubernetes.io/is-default-class"]; hasDefault {
+		t.Errorf("StorageClass/hcloud-volumes set is-default-class: %v", sc.Annotations)
+	}
+	if sc.Parameters["fsType"] != "ext4" {
+		t.Errorf("fsType = %q, want ext4", sc.Parameters["fsType"])
+	}
+
+	cfg2 := model.StorageConfig{
+		Default: "hetzner",
+		Backends: []model.StorageBackend{
+			{Name: "local"},
+			{
+				Name:        "hetzner",
+				FS:          "xfs",
+				Credentials: map[string]string{"token": "hc_real_api_token_2"},
+			},
+		},
+	}
+	if err := b.ReconcileStorage(within(t, time.Minute), cfg2, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("ReconcileStorage(xfs+rotate): %v", err)
+	}
+	sc2, err := admin.StorageV1().StorageClasses().Get(within(t, time.Minute), "hcloud-volumes", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get StorageClass/hcloud-volumes after xfs update: %v", err)
+	}
+	if sc2.UID == sc.UID || sc2.Parameters["fsType"] != "xfs" {
+		t.Errorf("StorageClass not replaced cleanly: oldUID=%s newUID=%s fsType=%q", sc.UID, sc2.UID, sc2.Parameters["fsType"])
+	}
+
+	st, err := b.ClusterState(within(t, time.Minute))
+	if err != nil {
+		t.Fatalf("ClusterState: %v", err)
+	}
+	hi := slices.IndexFunc(st.Storage, func(x model.StorageState) bool { return x.Name == "hetzner" })
+	if hi < 0 || !st.Storage[hi].Ready || st.Storage[hi].FS != "xfs" || st.Storage[hi].SecretHash != model.StorageSecretHash("hc_real_api_token_2") {
+		t.Fatalf("ClusterState hetzner = %+v", st.Storage)
+	}
+
+	nsName := unique("stguard")
+	if _, err := admin.CoreV1().Namespaces().Create(within(t, time.Minute), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = admin.CoreV1().Namespaces().Delete(context.Background(), nsName, metav1.DeleteOptions{})
+	})
+	scName := "hcloud-volumes"
+	if _, err := admin.CoreV1().PersistentVolumeClaims(nsName).Create(within(t, time.Minute), &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "uploads",
+			Labels: map[string]string{
+				"moostack.dev/project":     "acme",
+				"moostack.dev/environment": "prod",
+				"moostack.dev/app":         "web",
+			},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: &scName,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.ReconcileStorage(within(t, time.Minute), model.StorageConfig{
+		Default:  "local",
+		Backends: []model.StorageBackend{{Name: "local"}},
+	}, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), "acme/prod/web/uploads") {
+		t.Fatalf("disable while PVC in use = %v, want acme/prod/web/uploads refusal", err)
+	}
+
+	if err := admin.CoreV1().PersistentVolumeClaims(nsName).Delete(within(t, time.Minute), "uploads", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		_, gerr := admin.CoreV1().PersistentVolumeClaims(nsName).Get(within(t, time.Minute), "uploads", metav1.GetOptions{})
+		if apierrors.IsNotFound(gerr) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("PVC uploads still present after delete: %v", gerr)
+		}
+	}
+	if err := b.ReconcileStorage(within(t, time.Minute), model.StorageConfig{
+		Default:  "local",
+		Backends: []model.StorageBackend{{Name: "local"}},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("ReconcileStorage(disable): %v", err)
+	}
+	ctx := within(t, time.Minute)
+	if _, err := admin.StorageV1().StorageClasses().Get(ctx, "hcloud-volumes", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("StorageClass/hcloud-volumes still exists: %v", err)
+	}
+	if _, err := admin.CoreV1().Secrets("kube-system").Get(ctx, "hcloud", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("Secret/hcloud still exists: %v", err)
+	}
+	if _, err := admin.CoreV1().ConfigMaps("kube-system").Get(ctx, "moostack-storage-hetzner.objects", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("storage record ConfigMap still exists: %v", err)
 	}
 }

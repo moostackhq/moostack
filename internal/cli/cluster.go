@@ -79,6 +79,7 @@ func clusterCommand(env Env) *cli.Command {
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterDomain(ctx, env, cmd) },
 			},
+			storageCommand(env),
 			{
 				Name:   "list",
 				Usage:  "list the clusters, with the active one marked",

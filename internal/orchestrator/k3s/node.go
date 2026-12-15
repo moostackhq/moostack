@@ -890,8 +890,13 @@ func (a *api) volumes(ctx context.Context, name string) ([]string, error) {
 			continue
 		}
 		for _, term := range pv.Spec.NodeAffinity.Required.NodeSelectorTerms {
-			for _, e := range slices.Concat(term.MatchExpressions, term.MatchFields) {
-				if slices.Contains(e.Values, name) && !slices.Contains(held, pv.Name) {
+			for _, e := range term.MatchExpressions {
+				if e.Key == corev1.LabelHostname && e.Operator == corev1.NodeSelectorOpIn && slices.Contains(e.Values, name) && !slices.Contains(held, pv.Name) {
+					held = append(held, pv.Name)
+				}
+			}
+			for _, e := range term.MatchFields {
+				if e.Key == "metadata.name" && e.Operator == corev1.NodeSelectorOpIn && slices.Contains(e.Values, name) && !slices.Contains(held, pv.Name) {
 					held = append(held, pv.Name)
 				}
 			}

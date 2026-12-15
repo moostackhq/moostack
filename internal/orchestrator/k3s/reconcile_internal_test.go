@@ -121,10 +121,20 @@ func kindToResource(kind string) string {
 		return "serviceaccounts"
 	case "ConfigMap":
 		return "configmaps"
+	case "Secret":
+		return "secrets"
+	case "Pod":
+		return "pods"
+	case "PersistentVolumeClaim":
+		return "persistentvolumeclaims"
+	case "PersistentVolume":
+		return "persistentvolumes"
 	case "Service":
 		return "services"
 	case "Deployment":
 		return "deployments"
+	case "DaemonSet":
+		return "daemonsets"
 	case "ClusterRole":
 		return "clusterroles"
 	case "ClusterRoleBinding":
@@ -137,6 +147,12 @@ func kindToResource(kind string) string {
 		return "clusterissuers"
 	case "Certificate":
 		return "certificates"
+	case "StorageClass":
+		return "storageclasses"
+	case "CSIDriver":
+		return "csidrivers"
+	case "VolumeAttachment":
+		return "volumeattachments"
 	default:
 		return strings.ToLower(kind) + "s"
 	}
@@ -169,7 +185,11 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[
 			{"name":"serviceaccounts","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"services","namespaced":true,"kind":"Service","verbs":["get","list","create","update","patch","delete"]},
-			{"name":"configmaps","namespaced":true,"kind":"ConfigMap","verbs":["get","list","create","update","patch","delete"]}
+			{"name":"configmaps","namespaced":true,"kind":"ConfigMap","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"secrets","namespaced":true,"kind":"Secret","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"pods","namespaced":true,"kind":"Pod","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"persistentvolumeclaims","namespaced":true,"kind":"PersistentVolumeClaim","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"persistentvolumes","namespaced":false,"kind":"PersistentVolume","verbs":["get","list","create","update","patch","delete"]}
 		]}`)
 		return
 	case "/apis":
@@ -177,12 +197,21 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			{"name":"apps","versions":[{"groupVersion":"apps/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apps/v1","version":"v1"}},
 			{"name":"rbac.authorization.k8s.io","versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}},
 			{"name":"apiregistration.k8s.io","versions":[{"groupVersion":"apiregistration.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apiregistration.k8s.io/v1","version":"v1"}},
-			{"name":"cert-manager.io","versions":[{"groupVersion":"cert-manager.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"cert-manager.io/v1","version":"v1"}}
+			{"name":"cert-manager.io","versions":[{"groupVersion":"cert-manager.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"cert-manager.io/v1","version":"v1"}},
+			{"name":"storage.k8s.io","versions":[{"groupVersion":"storage.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"storage.k8s.io/v1","version":"v1"}}
 		]}`)
 		return
 	case "/apis/apps/v1":
 		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"apps/v1","resources":[
-			{"name":"deployments","namespaced":true,"kind":"Deployment","verbs":["get","list","create","update","patch","delete"]}
+			{"name":"deployments","namespaced":true,"kind":"Deployment","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"daemonsets","namespaced":true,"kind":"DaemonSet","verbs":["get","list","create","update","patch","delete"]}
+		]}`)
+		return
+	case "/apis/storage.k8s.io/v1":
+		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"storage.k8s.io/v1","resources":[
+			{"name":"storageclasses","namespaced":false,"kind":"StorageClass","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"csidrivers","namespaced":false,"kind":"CSIDriver","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"volumeattachments","namespaced":false,"kind":"VolumeAttachment","verbs":["get","list","create","update","patch","delete"]}
 		]}`)
 		return
 	case "/apis/rbac.authorization.k8s.io/v1":
@@ -219,6 +248,41 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
+		if name == "" {
+			if s.onGet != nil {
+				if code, payload, handled := s.onGet(s, key, nil); handled {
+					w.WriteHeader(code)
+					json.NewEncoder(w).Encode(payload)
+					return
+				}
+			}
+			sel := parseSimpleSelector(r.URL.Query().Get("labelSelector"))
+			items := make([]map[string]any, 0)
+			prefix := group + "/" + resource + "/"
+			for _, k := range slices.Sorted(maps.Keys(s.objs)) {
+				if !strings.HasPrefix(k, prefix) {
+					continue
+				}
+				o := s.objs[k]
+				if namespace != "" && o.GetNamespace() != namespace {
+					continue
+				}
+				if !matchesSimpleSelector(o.GetLabels(), sel) {
+					continue
+				}
+				items = append(items, o.Object)
+			}
+			apiVersion := "v1"
+			if group != "" {
+				apiVersion = group + "/v1"
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": apiVersion,
+				"kind":       resourceToListKind(resource),
+				"items":      items,
+			})
+			return
+		}
 		obj := s.objs[key]
 		if s.onGet != nil {
 			if code, payload, handled := s.onGet(s, key, obj); handled {
@@ -346,6 +410,15 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				json.NewEncoder(w).Encode(apierrors.NewConflict(schema.GroupResource{Group: group, Resource: resource}, name, errors.New("rv mismatch")).Status())
 				return
 			}
+			if resource == "storageclasses" {
+				oldFS, _, _ := unstructured.NestedString(existing.Object, "parameters", "fsType")
+				newFS, _, _ := unstructured.NestedString(raw, "parameters", "fsType")
+				if oldFS != newFS {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+					json.NewEncoder(w).Encode(apierrors.NewInvalid(schema.GroupKind{Group: group, Kind: "StorageClass"}, name, nil).Status())
+					return
+				}
+			}
 			merged := mergeSSAMaps(existing.DeepCopy().Object, raw)
 			obj = &unstructured.Unstructured{Object: merged}
 			if resource == "clusterissuers" {
@@ -448,11 +521,11 @@ func TestCapabilitiesReportsMetricsServerAndLocalStorage(t *testing.T) {
 	if !caps.MetricsServer {
 		t.Error("Capabilities().MetricsServer = false, want true")
 	}
-	if !slices.Equal(caps.StorageBackends, []string{"local"}) {
-		t.Errorf("Capabilities().StorageBackends = %q, want [local]", caps.StorageBackends)
+	if !slices.Equal(caps.StorageBackends, []string{"local", "hetzner"}) {
+		t.Errorf("Capabilities().StorageBackends = %q, want [local hetzner]", caps.StorageBackends)
 	}
 	caps.StorageBackends[0] = "mutated"
-	if again := b.Capabilities().StorageBackends; !slices.Equal(again, []string{"local"}) {
+	if again := b.Capabilities().StorageBackends; !slices.Equal(again, []string{"local", "hetzner"}) {
 		t.Errorf("Capabilities() aliased internal slice: %q", again)
 	}
 }
@@ -980,8 +1053,8 @@ func TestReconcileStorageLocalAndUnsupported(t *testing.T) {
 		}
 	}
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
-		Default:  "hetzner",
-		Backends: []model.StorageBackend{{Name: "hetzner", Credentials: map[string]string{"HCLOUD_TOKEN": "top-secret-token"}}},
+		Default:  "s3",
+		Backends: []model.StorageBackend{{Name: "s3", Credentials: map[string]string{"token": "top-secret-token"}}},
 	}, func(orchestrator.Progress) {}); err == nil || strings.Contains(err.Error(), "top-secret-token") || strings.Contains(err.Error(), "HCLOUD_TOKEN") {
 		t.Errorf("ReconcileStorage(unsupported) = %v, want error without secret", err)
 	}

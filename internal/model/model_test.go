@@ -1374,3 +1374,12 @@ func TestModelIsStdlibOnlyAndProductFree(t *testing.T) {
 		}
 	}
 }
+
+func TestStorageSecretHashMatchesNISTVector(t *testing.T) {
+	if got, want := model.StorageSecretHash("abc"), "ba7816bf8f01cfea"; got != want {
+		t.Errorf("StorageSecretHash(\"abc\") = %q, want %q", got, want)
+	}
+	if got, want := model.StorageSecretHash(""), "e3b0c44298fc1c14"; got != want {
+		t.Errorf("StorageSecretHash(\"\") = %q, want %q", got, want)
+	}
+}

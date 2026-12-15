@@ -863,7 +863,7 @@ func (f *Fake) capabilitiesLocked() orchestrator.Capabilities {
 	}
 	return orchestrator.Capabilities{
 		MetricsServer:   true,
-		StorageBackends: []string{"local"},
+		StorageBackends: []string{"local", "hetzner"},
 	}
 }
 
@@ -871,6 +871,16 @@ func (f *Fake) Capabilities() orchestrator.Capabilities {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.capabilitiesLocked()
+}
+
+// SetStorageState sets the live storage state reported by ClusterState for st.Name.
+func (f *Fake) SetStorageState(st model.StorageState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.storage == nil {
+		f.storage = map[string]model.StorageState{}
+	}
+	f.storage[st.Name] = st
 }
 
 func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
@@ -1016,12 +1026,32 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 		if b.Name == "local" {
 			continue
 		}
+		fsType := b.FS
+		hash := b.SecretHash
+		if b.Name == "hetzner" {
+			if fsType == "" {
+				fsType = "ext4"
+			}
+			if fsType != "ext4" && fsType != "xfs" {
+				return fmt.Errorf("%s storage filesystem %q isn't supported (expected ext4 or xfs)", b.Name, fsType)
+			}
+			if b.CA != "" && b.Endpoint == "" {
+				return fmt.Errorf("%s storage CA requires endpoint", b.Name)
+			}
+			tok := b.Credentials["token"]
+			if tok == "" {
+				return fmt.Errorf("%s storage backend requires a token", b.Name)
+			}
+			if hash == "" {
+				hash = model.StorageSecretHash(tok)
+			}
+		}
 		next[b.Name] = model.StorageState{
 			Name:       b.Name,
-			FS:         b.FS,
+			FS:         fsType,
 			Endpoint:   b.Endpoint,
 			CA:         b.CA,
-			SecretHash: b.SecretHash,
+			SecretHash: hash,
 			Ready:      true,
 		}
 	}

@@ -2,6 +2,8 @@ package model
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -315,6 +317,12 @@ func (b StorageBackend) LogValue() slog.Value {
 		attrs = append(attrs, slog.String("credentials", "<redacted>"))
 	}
 	return slog.GroupValue(attrs...)
+}
+
+// StorageSecretHash returns the 16-hex-character SHA-256 prefix of value.
+func StorageSecretHash(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:8])
 }
 
 type StorageConfig struct {

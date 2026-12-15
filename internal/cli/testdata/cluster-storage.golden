@@ -1,0 +1,41 @@
+$ mooctl cluster storage
+local (default)
+$ mooctl --key <key> cluster storage set hetzner --fs xfs --default --token-stdin -y
+Connecting to prod...
+Plan for cluster prod:
+  Storage:
+    ~ default: local -> hetzner
+    + hetzner: enabled (fs=xfs)
+    Secret store: secrets/cluster.enc.yaml (HCLOUD_TOKEN, will create store)
+Checking prod...
+Applying storage backends...
+Waiting for storage backends to be ready...
+  hetzner: starting
+  hetzner: ready
+The secret store can be read only with its recipients' keys. If every
+recipient loses their key, the store is lost.
+Adding a second recipient is the only backup.
+Configured hetzner storage backend on prod
+$ mooctl cluster storage
+local
+hetzner (default)  fs=xfs  token=${secrets.HCLOUD_TOKEN}
+$ mooctl cluster storage remove hetzner -y
+error: cannot remove hetzner while it is the default storage backend; run mooctl -c prod cluster storage default local first
+$ mooctl cluster storage default local -y
+Connecting to prod...
+Plan for cluster prod:
+  Storage:
+    ~ default: hetzner -> local
+Checking prod...
+Default storage backend for prod: local
+$ mooctl cluster storage remove hetzner -y
+Connecting to prod...
+Plan for cluster prod:
+  Storage:
+    - hetzner: removed
+Checking prod...
+Removing storage backends...
+  hetzner: removing
+  hetzner: removed
+Removed hetzner storage backend from prod
+Secret HCLOUD_TOKEN was left in secrets/cluster.enc.yaml; remove it with: mooctl -c prod secret unset cluster HCLOUD_TOKEN

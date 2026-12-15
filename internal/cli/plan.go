@@ -156,7 +156,9 @@ type plannedACMEChange struct {
 }
 
 type plannedStorageChange struct {
-	Lines []string
+	Lines          []string
+	Config         model.StorageConfig
+	NeedsReconcile bool
 }
 
 type plannedFeaturesChange struct {
@@ -183,6 +185,9 @@ type clusterPlan struct {
 	RemoveCP      *plannedNodeRemove
 	ACME          *plannedACMEChange
 	Storage       *plannedStorageChange
+	SecretPath    string
+	SecretsBefore []byte
+	HadSecretFile bool
 	Features      *plannedFeaturesChange
 	Domain        *plannedDomainChange
 	Warnings      []string

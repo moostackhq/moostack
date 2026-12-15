@@ -38,7 +38,7 @@ var apiServices = schema.GroupVersionResource{Group: "apiregistration.k8s.io", V
 func (b *Backend) Capabilities() orchestrator.Capabilities {
 	return orchestrator.Capabilities{
 		MetricsServer:   true,
-		StorageBackends: []string{"local"},
+		StorageBackends: []string{"local", hcloudCSIStorageBackend},
 	}
 }
 
@@ -71,6 +71,12 @@ func (b *Backend) clusterState(ctx context.Context) (model.ClusterState, error) 
 	}
 	state := model.ClusterState{
 		Storage: []model.StorageState{{Name: "local", Ready: true}},
+	}
+
+	if hetzner, ok, err := a.readHetznerStorage(ctx); err != nil {
+		return model.ClusterState{}, err
+	} else if ok {
+		state.Storage = append(state.Storage, hetzner)
 	}
 
 	metricsReady, err := a.metricsServerAvailable(ctx)
@@ -561,26 +567,6 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 	return nil
 }
 
-func (b *Backend) ReconcileStorage(ctx context.Context, want model.StorageConfig, _ func(orchestrator.Progress)) error {
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	seen := map[string]bool{}
-	for _, sb := range want.Backends {
-		if sb.Name != "local" {
-			return fmt.Errorf("storage backend %q isn't supported", sb.Name)
-		}
-		if seen[sb.Name] {
-			return fmt.Errorf("storage backend %q is listed more than once", sb.Name)
-		}
-		seen[sb.Name] = true
-	}
-	if want.Default != "" && want.Default != "local" {
-		return fmt.Errorf("storage backend %q isn't supported", want.Default)
-	}
-	return nil
-}
-
 func refuseClusterTerminating(live *unstructured.Unstructured) error {
 	if live.GetDeletionTimestamp() == nil {
 		return nil
@@ -698,7 +684,7 @@ func (a *api) deleteObjectByUID(ctx context.Context, o *unstructured.Unstructure
 	return err
 }
 
-func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface, name string, requireFeatureLabel bool) error {
+func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface, name, labelKey, labelValue string) error {
 	live, err := r.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -706,7 +692,7 @@ func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface,
 	if err != nil {
 		return err
 	}
-	if requireFeatureLabel && live.GetLabels()[featureLabel] != metricsServerName {
+	if labelKey != "" && live.GetLabels()[labelKey] != labelValue {
 		return nil
 	}
 	err = r.Delete(ctx, name, metav1.DeleteOptions{
@@ -731,10 +717,14 @@ func (a *api) deleteClusterObject(ctx context.Context, o *unstructured.Unstructu
 		}
 		return err
 	}
-	return a.deleteLiveObject(ctx, r, o.GetName(), false)
+	return a.deleteLiveObject(ctx, r, o.GetName(), "", "")
 }
 
 func (a *api) deleteRecordedCluster(ctx context.Context, entry clusterEntry) error {
+	return a.deleteRecordedWithLabel(ctx, entry, featureLabel, metricsServerName)
+}
+
+func (a *api) deleteRecordedWithLabel(ctx context.Context, entry clusterEntry, labelKey, labelValue string) error {
 	mapping, err := a.mapping(ctx, entry.gk)
 	if meta.IsNoMatchError(err) {
 		return nil
@@ -749,7 +739,7 @@ func (a *api) deleteRecordedCluster(ctx context.Context, entry clusterEntry) err
 		}
 		r = a.dynamic.Resource(mapping.Resource).Namespace(entry.namespace)
 	}
-	return a.deleteLiveObject(ctx, r, entry.name, true)
+	return a.deleteLiveObject(ctx, r, entry.name, labelKey, labelValue)
 }
 
 func metricsServerObjects() []*unstructured.Unstructured {

@@ -334,7 +334,7 @@ func restoreBlankLines(out []byte, blanks map[string]blankCounts) []byte {
 	return []byte(b.String())
 }
 
-func (d *Dir) patchCluster(mutate func(doc, root *yaml.Node) error) error {
+func (d *Dir) patchCluster(mutate func(cur Cluster, doc, root *yaml.Node) error) error {
 	root, err := os.OpenRoot(d.Path)
 	if err != nil {
 		return err
@@ -352,7 +352,8 @@ func (d *Dir) patchCluster(mutate func(doc, root *yaml.Node) error) error {
 	if err != nil {
 		return err
 	}
-	if _, err := parseCluster(data); err != nil {
+	cur, err := parseCluster(data)
+	if err != nil {
 		return fmt.Errorf("%s: %w", clusterPath, err)
 	}
 	var doc yaml.Node
@@ -364,7 +365,7 @@ func (d *Dir) patchCluster(mutate func(doc, root *yaml.Node) error) error {
 	}
 	blanks := map[string]blankCounts{}
 	collectBlankLines(strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"), doc.Content[0], blanks)
-	if err := mutate(&doc, doc.Content[0]); err != nil {
+	if err := mutate(cur, &doc, doc.Content[0]); err != nil {
 		return err
 	}
 	out, err := encodeYAMLNode(&doc)
@@ -396,7 +397,7 @@ func (d *Dir) SetDomain(domain string) error {
 			return err
 		}
 	}
-	return d.patchCluster(func(doc, root *yaml.Node) error {
+	return d.patchCluster(func(_ Cluster, doc, root *yaml.Node) error {
 		if domain == "" {
 			if _, orphan := deleteMapKey(doc, root, "domain"); orphan != "" {
 				doc.FootComment = joinComments(doc.FootComment, orphan)
@@ -442,7 +443,7 @@ func (d *Dir) SetDeclaredNode(name string, n DeclaredNode) error {
 	if err := CheckName(name); err != nil {
 		return err
 	}
-	return d.patchCluster(func(doc, root *yaml.Node) error {
+	return d.patchCluster(func(_ Cluster, doc, root *yaml.Node) error {
 		var nodesMap *yaml.Node
 		if idx := findMapKey(root, "nodes"); idx >= 0 {
 			nodesMap = resolveEditableMap(root.Content[idx], root.Content[idx+1])
@@ -484,7 +485,7 @@ func (d *Dir) RemoveDeclaredNode(name string) error {
 	if err := CheckName(name); err != nil {
 		return err
 	}
-	return d.patchCluster(func(doc, root *yaml.Node) error {
+	return d.patchCluster(func(_ Cluster, doc, root *yaml.Node) error {
 		idx := findMapKey(root, "nodes")
 		if idx < 0 {
 			return fmt.Errorf("the cluster file has no node %s", name)
@@ -509,6 +510,167 @@ func (d *Dir) RemoveDeclaredNode(name string) error {
 				doc.FootComment = joinComments(doc.FootComment, orphan)
 			}
 		}
+		return nil
+	})
+}
+
+func storageMapInRoot(root *yaml.Node) (*yaml.Node, int) {
+	if idx := findMapKey(root, "storage"); idx >= 0 {
+		sm := resolveEditableMap(root.Content[idx], root.Content[idx+1])
+		root.Content[idx+1] = sm
+		return sm, idx
+	}
+	sm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	insertTopLevelKey(root, "storage", sm)
+	return sm, findMapKey(root, "storage")
+}
+
+func cleanupEmptyStorage(doc, root, sm *yaml.Node, idx int, orphan string) {
+	if len(sm.Content) == 0 {
+		if orphan != "" {
+			sm.FootComment = joinComments(sm.FootComment, orphan)
+		}
+		if _, rootOrphan := deleteMapKey(doc, root, "storage"); rootOrphan != "" {
+			doc.FootComment = joinComments(doc.FootComment, rootOrphan)
+		}
+		return
+	}
+	if orphan != "" {
+		if idx+2 < len(root.Content) {
+			root.Content[idx+2].HeadComment = joinComments(orphan, root.Content[idx+2].HeadComment)
+		} else {
+			doc.FootComment = joinComments(doc.FootComment, orphan)
+		}
+	}
+}
+
+// SetStorageHetzner configures or updates the hetzner storage backend in
+// cluster.yaml while preserving comments and formatting on untouched sections.
+// When makeDefault is true, storage.default is also set to "hetzner".
+func (d *Dir) SetStorageHetzner(h HetznerStorage, makeDefault bool) error {
+	checked, err := checkHetznerStorage(h)
+	if err != nil {
+		return fmt.Errorf("storage: hetzner: %w", err)
+	}
+	return d.patchCluster(func(_ Cluster, doc, root *yaml.Node) error {
+		sm, _ := storageMapInRoot(root)
+		if makeDefault {
+			if idx := findMapKey(sm, "default"); idx >= 0 {
+				setScalarInMap(sm, "default", stringNode("hetzner"), false)
+			} else {
+				if sm.Style == yaml.FlowStyle {
+					sm.Style = 0
+				}
+				sm.Content = slices.Insert(sm.Content, 0, scalarNode("!!str", "default", 0), stringNode("hetzner"))
+			}
+		}
+		var hm *yaml.Node
+		if idx := findMapKey(sm, "hetzner"); idx >= 0 {
+			hm = resolveEditableMap(sm.Content[idx], sm.Content[idx+1])
+			sm.Content[idx+1] = hm
+		} else {
+			hm = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			mapAppend(sm, "hetzner", hm)
+		}
+		merged := hasMergeKey(hm)
+		setScalarInMap(hm, "token", stringNode(checked.Token), false)
+		if checked.FS != "" && checked.FS != "ext4" {
+			setScalarInMap(hm, "fs", stringNode(checked.FS), false)
+		} else if merged {
+			setScalarInMap(hm, "fs", stringNode("ext4"), false)
+		} else if _, orphan := deleteMapKey(doc, hm, "fs"); orphan != "" {
+			hm.FootComment = joinComments(hm.FootComment, orphan)
+		}
+		if checked.Endpoint != "" {
+			setScalarInMap(hm, "endpoint", stringNode(checked.Endpoint), false)
+		} else if merged {
+			setScalarInMap(hm, "endpoint", scalarNode("!!null", "null", 0), false)
+		} else if _, orphan := deleteMapKey(doc, hm, "endpoint"); orphan != "" {
+			hm.FootComment = joinComments(hm.FootComment, orphan)
+		}
+		if checked.CA != "" {
+			setScalarInMap(hm, "ca", stringNode(checked.CA), false)
+		} else if merged {
+			setScalarInMap(hm, "ca", scalarNode("!!null", "null", 0), false)
+		} else if _, orphan := deleteMapKey(doc, hm, "ca"); orphan != "" {
+			hm.FootComment = joinComments(hm.FootComment, orphan)
+		}
+		return nil
+	})
+}
+
+// SetStorageDefault changes storage.default in cluster.yaml while preserving
+// comments and formatting on untouched sections.
+func (d *Dir) SetStorageDefault(backend string) error {
+	if backend == "" {
+		return fmt.Errorf("storage: default: must not be empty")
+	}
+	return d.patchCluster(func(cur Cluster, doc, root *yaml.Node) error {
+		next := cur.Storage
+		next.Default = backend
+		if _, err := checkStorage(next); err != nil {
+			return err
+		}
+		if backend == "local" {
+			idx := findMapKey(root, "storage")
+			if idx < 0 {
+				return nil
+			}
+			raw := aliased(root.Content[idx+1])
+			if raw == nil || raw.Kind != yaml.MappingNode || (!hasMergeKey(raw) && findMapKey(raw, "default") < 0) {
+				return nil
+			}
+			sm := resolveEditableMap(root.Content[idx], root.Content[idx+1])
+			root.Content[idx+1] = sm
+			if hasMergeKey(sm) {
+				setScalarInMap(sm, "default", stringNode("local"), false)
+				return nil
+			}
+			deleted, orphan := deleteMapKey(doc, sm, "default")
+			if deleted {
+				cleanupEmptyStorage(doc, root, sm, idx, orphan)
+			}
+			return nil
+		}
+		sm, _ := storageMapInRoot(root)
+		if idx := findMapKey(sm, "default"); idx >= 0 {
+			setScalarInMap(sm, "default", stringNode(backend), false)
+		} else {
+			if sm.Style == yaml.FlowStyle {
+				sm.Style = 0
+			}
+			sm.Content = slices.Insert(sm.Content, 0, scalarNode("!!str", "default", 0), stringNode(backend))
+		}
+		return nil
+	})
+}
+
+// RemoveStorageHetzner removes the hetzner storage backend from cluster.yaml
+// while preserving comments and formatting on untouched sections. It refuses
+// if hetzner is currently the default storage backend.
+func (d *Dir) RemoveStorageHetzner() error {
+	return d.patchCluster(func(cur Cluster, doc, root *yaml.Node) error {
+		if cur.Storage.EffectiveDefault() == "hetzner" {
+			return fmt.Errorf("storage: cannot remove hetzner while it is the default backend; set default to local first")
+		}
+		if cur.Storage.Hetzner == nil {
+			return fmt.Errorf("the cluster file has no hetzner storage backend")
+		}
+		idx := findMapKey(root, "storage")
+		if idx < 0 {
+			return fmt.Errorf("the cluster file has no hetzner storage backend")
+		}
+		sm := resolveEditableMap(root.Content[idx], root.Content[idx+1])
+		root.Content[idx+1] = sm
+		if hasMergeKey(sm) {
+			setScalarInMap(sm, "hetzner", scalarNode("!!null", "null", 0), false)
+			return nil
+		}
+		deleted, orphan := deleteMapKey(doc, sm, "hetzner")
+		if !deleted {
+			return fmt.Errorf("the cluster file has no hetzner storage backend")
+		}
+		cleanupEmptyStorage(doc, root, sm, idx, orphan)
 		return nil
 	})
 }

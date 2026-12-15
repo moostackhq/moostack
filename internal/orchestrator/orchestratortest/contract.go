@@ -2551,6 +2551,21 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if !reflect.DeepEqual(afterBad.Storage, initial.Storage) {
 			t.Errorf("unsupported ReconcileStorage mutated Storage from %+v to %+v", initial.Storage, afterBad.Storage)
 		}
+
+		if slices.Contains(o.Capabilities().StorageBackends, "hetzner") {
+			badHetzner := []model.StorageConfig{
+				{Default: "hetzner", Backends: []model.StorageBackend{{Name: "local"}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4"}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "btrfs", Credentials: map[string]string{"token": "tok"}}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", CA: "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", Credentials: map[string]string{"token": "tok"}}}},
+			}
+			for _, cfg := range badHetzner {
+				told := false
+				if err := o.ReconcileStorage(within(t), cfg, func(orchestrator.Progress) { told = true }); err == nil || told {
+					t.Errorf("ReconcileStorage(%+v) = %v (told=%t), want refusal without telling", cfg, err, told)
+				}
+			}
+		}
 	})
 }
 

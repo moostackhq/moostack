@@ -38,7 +38,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 			p.dirNodes(nodes)
 			return fmt.Errorf("cluster %s has nodes in its directory but no control plane", d.Cluster.Ref)
 		}
-		p.summary(toModelFeatures(d.Cluster.Features), nil, "local")
+		p.summary(toModelFeatures(d.Cluster.Features), declaredStorageStates(d.Cluster.Storage), d.Cluster.Storage.EffectiveDefault())
 		fmt.Fprintln(env.Stdout, "\nNo nodes.")
 		if drift := statusDesiredDrift(d, state, hasState, model.ClusterState{}, false); len(drift) > 0 {
 			p.drift(drift)
@@ -153,7 +153,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		plural(appCount, "app"),
 	}, "  ")
 	p.header(d.Cluster.Ref, d.Cluster.Engine, counts)
-	p.summary(liveState.Features, liveState.Storage, "local")
+	p.summary(liveState.Features, liveState.Storage, d.Cluster.Storage.EffectiveDefault())
 
 	p.liveNodes(nodeRows)
 	p.projects(projects)
@@ -227,6 +227,18 @@ func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool
 	wantACME := toModelACME(d.Cluster.ACME)
 	if hasPublicAddress(state.Nodes) && live.ACME != wantACME {
 		drift = append(drift, fmt.Sprintf("ACME configuration on %s differs from cluster.yaml; %s", ref, applyHint))
+	}
+	liveHetzner, hasLiveHetzner := findStorageState(live.Storage, "hetzner")
+	switch {
+	case d.Cluster.Storage.Hetzner != nil && !hasLiveHetzner:
+		drift = append(drift, fmt.Sprintf("storage backend hetzner is declared in cluster.yaml but not active on %s; %s", ref, applyHint))
+	case d.Cluster.Storage.Hetzner == nil && hasLiveHetzner:
+		drift = append(drift, fmt.Sprintf("storage backend hetzner is active on %s but removed from cluster.yaml; %s", ref, applyHint))
+	case d.Cluster.Storage.Hetzner != nil && hasLiveHetzner:
+		h := d.Cluster.Storage.Hetzner
+		if liveHetzner.FS != h.EffectiveFS() || liveHetzner.Endpoint != h.Endpoint || liveHetzner.CA != h.CA {
+			drift = append(drift, fmt.Sprintf("storage backend hetzner on %s differs from cluster.yaml; %s", ref, applyHint))
+		}
 	}
 	for _, s := range live.Storage {
 		if !s.Ready && s.Name != "" {

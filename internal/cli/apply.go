@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -247,15 +248,32 @@ func checkLiveNonDomainDrift(d *clusterdir.Dir, nodes []clusterdir.Node, live mo
 	if hasPublicAddress(nodes) && live.ACME != toModelACME(d.Cluster.ACME) {
 		return fmt.Errorf("cluster.yaml has unapplied ACME drift; run mooctl -c %s cluster apply first", ref)
 	}
+	if err := checkLiveStorageDrift(d, live, false); err != nil {
+		return err
+	}
 	return nil
 }
 
-func checkLiveShortcutDrift(d *clusterdir.Dir, nodes []clusterdir.Node, live model.ClusterState) error {
-	if err := checkLiveNonDomainDrift(d, nodes, live); err != nil {
-		return err
+func checkLiveNonStorageDrift(d *clusterdir.Dir, nodes []clusterdir.Node, live model.ClusterState) error {
+	ref := d.Cluster.Ref
+	if live.Features != toModelFeatures(d.Cluster.Features) {
+		return fmt.Errorf("cluster.yaml has unapplied feature drift; run mooctl -c %s cluster apply first", ref)
+	}
+	if hasPublicAddress(nodes) && live.ACME != toModelACME(d.Cluster.ACME) {
+		return fmt.Errorf("cluster.yaml has unapplied ACME drift; run mooctl -c %s cluster apply first", ref)
 	}
 	if live.Domain != d.Cluster.Domain {
-		return fmt.Errorf("cluster.yaml has unapplied domain drift; run mooctl -c %s cluster apply first", d.Cluster.Ref)
+		return fmt.Errorf("cluster.yaml has unapplied domain drift; run mooctl -c %s cluster apply first", ref)
+	}
+	return nil
+}
+
+func checkLiveShortcutDrift(d *clusterdir.Dir, nodes []clusterdir.Node, live model.ClusterState, allowStorageNotReady bool) error {
+	if err := checkLiveNonStorageDrift(d, nodes, live); err != nil {
+		return err
+	}
+	if err := checkLiveStorageDrift(d, live, allowStorageNotReady); err != nil {
+		return err
 	}
 	return nil
 }
@@ -354,7 +372,7 @@ func reconcileCluster(ctx context.Context, env Env, cmd *cli.Command, r *tui.Rep
 		}
 	}
 
-	plan, cpState, hasCPState, withoutCP, desired, err := planClusterReconcile(ctx, env, r, d, repo, state, hasState, stateDirty, &opts, doneConnecting)
+	plan, cpState, hasCPState, withoutCP, desired, err := planClusterReconcile(ctx, env, cmd, r, d, repo, state, hasState, stateDirty, &opts, doneConnecting)
 	if err != nil {
 		return reconcileResult{}, err
 	}
@@ -390,6 +408,7 @@ func reconcileCluster(ctx context.Context, env Env, cmd *cli.Command, r *tui.Rep
 func planClusterReconcile(
 	ctx context.Context,
 	env Env,
+	cmd *cli.Command,
 	r *tui.Report,
 	d *clusterdir.Dir,
 	repo gitrepo.Repo,
@@ -517,7 +536,7 @@ func planClusterReconcile(
 	}
 
 	if opts.Shortcut && hasLiveState {
-		if err := checkLiveShortcutDrift(d, state.Nodes, liveState); err != nil {
+		if err := checkLiveShortcutDrift(d, state.Nodes, liveState, opts.Unreachable); err != nil {
 			return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 		}
 	}
@@ -593,6 +612,9 @@ func planClusterReconcile(
 		if !orch.Capabilities().MetricsServer {
 			return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, errors.New("metrics-server isn't supported by this cluster engine")
 		}
+	}
+	if err := checkStorageCapabilities(orch, desired.Storage); err != nil {
+		return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 	}
 
 	plan := clusterPlan{
@@ -906,6 +928,30 @@ func planClusterReconcile(
 			}
 		}
 
+		if !opts.Shortcut {
+			doneConnecting()
+			desiredCfg, _, secretPath, secretsBefore, hadSecretFile, err := resolveClusterStorageSecrets(env, cmd, d, desired.Storage)
+			if err != nil {
+				return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
+			}
+			plan.SecretPath = secretPath
+			plan.SecretsBefore = secretsBefore
+			plan.HadSecretFile = hadSecretFile
+			fromDefault := "local"
+			if plan.AddCP == nil {
+				if headCluster, ok := readHeadCluster(ctx, repo); ok {
+					fromDefault = headCluster.Storage.EffectiveDefault()
+				}
+			}
+			sp, err := buildStoragePlan(desired.Storage, desiredCfg, fromDefault, liveState, plan.AddCP == nil && hasLiveState, "")
+			if err != nil {
+				return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
+			}
+			if sp != nil {
+				plan.Storage = sp
+			}
+		}
+
 		wantFeatures := toModelFeatures(desired.Features)
 		liveFeatures := model.ClusterFeatures{}
 		if plan.AddCP == nil && hasLiveState {
@@ -956,7 +1002,7 @@ func canProceedWithoutCP(ctx context.Context, repo gitrepo.Repo, desired cluster
 		return false
 	}
 	if head, ok := readHeadCluster(ctx, repo); ok {
-		if desired.Features != head.Features || desired.Domain != head.Domain || desired.ACME != head.ACME {
+		if desired.Features != head.Features || desired.Domain != head.Domain || desired.ACME != head.ACME || !desired.Storage.Equal(head.Storage) {
 			return false
 		}
 	}
@@ -1072,6 +1118,24 @@ func executeClusterReconcile(
 	if !opts.Shortcut && !d.Cluster.Equal(desired) {
 		return nil, fmt.Errorf("%s changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
+	if plan.SecretPath != "" {
+		afterResolved, afterExists, err := clusterSecretStorePath(d)
+		if err != nil {
+			return nil, err
+		}
+		if afterExists != plan.HadSecretFile || afterResolved.path != plan.SecretPath {
+			return nil, fmt.Errorf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref)
+		}
+		if plan.HadSecretFile {
+			secretsAfter, err := os.ReadFile(afterResolved.path)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(plan.SecretsBefore, secretsAfter) {
+				return nil, fmt.Errorf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref)
+			}
+		}
+	}
 
 	stateByName := make(map[string]clusterdir.Node, len(stateNow.Nodes))
 	for _, n := range stateNow.Nodes {
@@ -1155,7 +1219,7 @@ func executeClusterReconcile(
 						return nil, context.Cause(ctx)
 					}
 					return nil, fmt.Errorf("reading cluster state: %w", lerr)
-				} else if err := checkLiveShortcutDrift(d, stateNow.Nodes, liveNow); err != nil {
+				} else if err := checkLiveShortcutDrift(d, stateNow.Nodes, liveNow, opts.Unreachable); err != nil {
 					return nil, err
 				}
 			}
@@ -1420,6 +1484,13 @@ func executeClusterReconcile(
 		}
 	}
 
+	deferStorageAfterWorkers := plan.Storage != nil && plan.Storage.NeedsReconcile && len(plan.RemoveWorkers) > 0 && opts.Unreachable
+	if plan.Storage != nil && plan.Storage.NeedsReconcile && !deferStorageAfterWorkers {
+		if err := reconcileStorageStage(ctx, r, orch, plan.Storage.Config); err != nil {
+			return nil, partialErr(err)
+		}
+	}
+
 	if plan.Features != nil {
 		tell, end := telling(r, func(s orchestrator.Step) string {
 			switch s {
@@ -1550,6 +1621,12 @@ func executeClusterReconcile(
 			}
 			delete(stateByName, rm.Name)
 			checkpointed = true
+		}
+	}
+
+	if deferStorageAfterWorkers {
+		if err := reconcileStorageStage(ctx, r, orch, plan.Storage.Config); err != nil {
+			return nil, partialErr(err)
 		}
 	}
 
