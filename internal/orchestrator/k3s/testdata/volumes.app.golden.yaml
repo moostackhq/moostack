@@ -149,6 +149,7 @@ metadata:
   name: db
   namespace: acme-prod-drupal
 spec:
+  progressDeadlineSeconds: 300
   replicas: 1
   selector:
     matchLabels:
@@ -216,6 +217,7 @@ metadata:
   name: web
   namespace: acme-prod-drupal
 spec:
+  progressDeadlineSeconds: 300
   replicas: 1
   selector:
     matchLabels:
@@ -321,6 +323,7 @@ metadata:
   name: probe
   namespace: acme-prod-drupal
 spec:
+  progressDeadlineSeconds: 300
   replicas: 1
   selector:
     matchLabels:

@@ -28,6 +28,8 @@ type Fake struct {
 	ContainerLogged map[string]string
 	Volumes         map[string][]string
 	NoReplicas      map[model.AppRef]bool
+	FailRollout     map[model.AppRef]error
+	FailRollback    map[model.AppRef]error
 	ExecReplicas    map[model.AppRef][]orchestrator.ExecReplica
 	OnExec          func(ctx context.Context, target orchestrator.ExecReplica, o orchestrator.ExecOptions) error
 
@@ -199,15 +201,34 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 		f.apps, f.gen, f.named, f.claims = map[model.AppRef]model.App{}, map[model.AppRef]uint64{}, map[string]model.AppRef{}, map[model.AppRef][]string{}
 	}
 	ref := app.Ref()
+	prev, updating := f.apps[ref]
+	staged := app
+	if updating {
+		staged.Routes = prev.Routes
+		staged.Cron = prev.Cron
+		merged := slices.Clone(app.Containers)
+		for _, old := range prev.Containers {
+			if !slices.ContainsFunc(merged, func(c model.Container) bool { return c.Name == old.Name }) {
+				merged = append(merged, old)
+			}
+		}
+		staged.Containers = merged
+	} else {
+		staged.Routes = nil
+		staged.Cron = nil
+	}
 	f.nextGen++
-	f.apps[ref] = app
-	f.gen[ref] = f.nextGen
+	myGen := f.nextGen
+	f.apps[ref] = staged
+	f.gen[ref] = myGen
 	for _, vol := range app.Volumes() {
 		if !slices.Contains(f.claims[ref], vol) {
 			f.claims[ref] = append(f.claims[ref], vol)
 		}
 	}
 	f.named[appKey(ref)] = ref
+	rolloutErr := f.FailRollout[ref]
+	rollbackErr := f.FailRollback[ref]
 	f.mu.Unlock()
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	type item struct{ name, waiting, done string }
@@ -218,7 +239,7 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	for _, t := range items {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: t.name, State: t.waiting})
 	}
-	err = context.Cause(ctx)
+	err = cmp.Or(context.Cause(ctx), rolloutErr)
 	for _, t := range items {
 		p := orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: t.name, State: t.done, Outcome: orchestrator.Done}
 		if err != nil {
@@ -226,6 +247,31 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 		}
 		tell(p)
 	}
+	if err == nil {
+		f.mu.Lock()
+		if f.gen[ref] == myGen {
+			f.apps[ref] = app
+		}
+		f.mu.Unlock()
+		return nil
+	}
+	if !updating {
+		return err
+	}
+	if orchestrator.IsLockLost(ctx, err) {
+		return err
+	}
+	tell(orchestrator.Progress{Step: orchestrator.RollingBack})
+	if rollbackErr != nil {
+		tell(orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Failed})
+		return errors.Join(err, rollbackErr)
+	}
+	f.mu.Lock()
+	if f.gen[ref] == myGen {
+		f.apps[ref] = prev
+	}
+	f.mu.Unlock()
+	tell(orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Done})
 	return err
 }
 

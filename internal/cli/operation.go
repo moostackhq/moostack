@@ -11,6 +11,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 type operation struct {
@@ -67,7 +68,7 @@ var commitID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
 const finishTimeout = 2 * time.Minute
 
-var errLockLost = errors.New("the connection that holds the operation lock dropped")
+var errLockLost = orchestrator.ErrLockLost
 
 func begin(ctx context.Context, env Env, dir string, lockOn lockHost, checkApplied bool) (*operation, context.Context, error) {
 	repo, err := gitrepo.Open(ctx, dir)
@@ -87,7 +88,7 @@ func begin(ctx context.Context, env Env, dir string, lockOn lockHost, checkAppli
 			return nil, nil, fmt.Errorf("taking the operation lock: %w", err)
 		}
 	}
-	opCtx, cancel := context.WithCancelCause(ctx)
+	opCtx, cancel := context.WithCancelCause(orchestrator.WithLock(ctx, lock.Done()))
 	go func() {
 		select {
 		case <-lock.Done():

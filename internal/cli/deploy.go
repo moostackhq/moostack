@@ -258,6 +258,8 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			return "Waiting for the cluster to be ready for apps"
 		case orchestrator.Applying:
 			return "Applying " + spec.Ref.Name
+		case orchestrator.RollingBack:
+			return "Rolling back " + spec.Ref.Name
 		}
 		return "Waiting for " + spec.Ref.Name + " to be ready"
 	})
@@ -707,7 +709,7 @@ func hold(ctx context.Context, cp remote) (_ context.Context, release func(), er
 	if err != nil {
 		return nil, nil, fmt.Errorf("taking the operation lock: %w", err)
 	}
-	held, cancel := context.WithCancelCause(ctx)
+	held, cancel := context.WithCancelCause(orchestrator.WithLock(ctx, lock.Done()))
 	go func() {
 		select {
 		case <-lock.Done():

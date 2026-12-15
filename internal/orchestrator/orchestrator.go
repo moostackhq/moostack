@@ -51,6 +51,36 @@ var ErrNoReplicas = errors.New("the app has no replicas")
 
 var ErrNoContainer = errors.New("no such running container")
 
+var ErrLockLost = errors.New("the connection that holds the operation lock dropped")
+
+type lockKey struct{}
+
+func WithLock(ctx context.Context, lost <-chan struct{}) context.Context {
+	if lost == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, lockKey{}, lost)
+}
+
+func LockLost(ctx context.Context) <-chan struct{} {
+	lost, _ := ctx.Value(lockKey{}).(<-chan struct{})
+	return lost
+}
+
+func IsLockLost(ctx context.Context, err error) bool {
+	if errors.Is(err, ErrLockLost) || errors.Is(context.Cause(ctx), ErrLockLost) {
+		return true
+	}
+	if lost := LockLost(ctx); lost != nil {
+		select {
+		case <-lost:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
 type NoCertificateError struct {
 	Why map[string]string
 }
@@ -84,6 +114,7 @@ const (
 	WaitingForCluster Step = iota
 	Applying
 	WaitingForReady
+	RollingBack
 	WaitingForCertificates
 	Removing
 

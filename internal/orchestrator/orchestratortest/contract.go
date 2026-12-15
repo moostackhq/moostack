@@ -2150,4 +2150,148 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("Exec when Ready fails: %v, want %v", err, readyErr)
 		}
 	})
+
+	t.Run("a failed update deploy emits RollingBack and restores prior app state, while a failed first deploy leaves staged workloads inspectable without routes or cron jobs", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+
+		firstName := unique("firstfail")
+		removed(t, o, firstName)
+		firstApp := model.App{
+			Project: project, Environment: environment, Name: firstName,
+			Containers: []model.Container{
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+			},
+			Cron: []model.Cron{
+				{Name: "nightly", Image: "example.test/cron:1", Schedule: "0 2 * * *"},
+			},
+			Routes: []model.Route{
+				{Name: "site", Host: firstName + ".example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			},
+		}
+		firstCtx, cancelFirst := context.WithCancelCause(within(t))
+		defer cancelFirst(nil)
+		firstCause := errors.New("interrupted first deploy")
+		var firstSteps []orchestrator.Progress
+		err := o.Deploy(firstCtx, firstApp, func(p orchestrator.Progress) {
+			firstSteps = append(firstSteps, p)
+			if p.Step == orchestrator.WaitingForReady && p.Item != "" && p.Outcome == orchestrator.Waiting {
+				cancelFirst(firstCause)
+			}
+		})
+		if !errors.Is(err, firstCause) {
+			t.Fatalf("failed first deploy returned %v, want %v", err, firstCause)
+		}
+		if slices.ContainsFunc(firstSteps, func(p orchestrator.Progress) bool { return p.Step == orchestrator.RollingBack }) {
+			t.Errorf("failed first deploy emitted RollingBack: %+v", firstSteps)
+		}
+		gotFirst, ok := state(t, o, firstName)
+		if !ok {
+			t.Fatalf("failed first deploy left no inspectable app state")
+		}
+		if !slices.Equal(gotFirst.Containers, []string{"web"}) {
+			t.Errorf("failed first deploy Containers = %q, want [web]", gotFirst.Containers)
+		}
+		if !slices.Equal(gotFirst.Volumes, []string{"data"}) {
+			t.Errorf("failed first deploy Volumes = %q, want [data]", gotFirst.Volumes)
+		}
+		if len(gotFirst.Hosts) != 0 {
+			t.Errorf("failed first deploy committed Hosts = %q, want empty", gotFirst.Hosts)
+		}
+		if len(gotFirst.Cron) != 0 {
+			t.Errorf("failed first deploy committed Cron = %q, want empty", gotFirst.Cron)
+		}
+
+		updName := unique("updfail")
+		v1 := model.App{
+			Project: project, Environment: environment, Name: updName,
+			Containers: []model.Container{
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1},
+			},
+			Cron: []model.Cron{
+				{Name: "cleanup", Image: "example.test/cron:1", Schedule: "0 3 * * *"},
+			},
+			Routes: []model.Route{
+				{Name: "site", Host: updName + ".example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			},
+		}
+		deploy(t, o, v1)
+
+		v2 := model.App{
+			Project: project, Environment: environment, Name: updName,
+			Containers: []model.Container{
+				{Name: "web", Image: "example.test/web:2", Port: 9090, Replicas: 1, Volumes: []model.Volume{{Name: "added", Path: "/added"}}},
+				{Name: "worker", Image: "example.test/worker:2", Replicas: 1},
+			},
+			Cron: []model.Cron{
+				{Name: "billing", Image: "example.test/cron:2", Schedule: "0 4 * * *"},
+			},
+			Routes: []model.Route{
+				{Name: "site", Host: updName + "-v2.example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			},
+		}
+		updCtx, cancelUpd := context.WithCancelCause(within(t))
+		defer cancelUpd(nil)
+		updCause := errors.New("interrupted update deploy")
+		var updSteps []orchestrator.Progress
+		err = o.Deploy(updCtx, v2, func(p orchestrator.Progress) {
+			updSteps = append(updSteps, p)
+			if p.Step == orchestrator.WaitingForReady && p.Item != "" && p.Outcome == orchestrator.Waiting {
+				cancelUpd(updCause)
+			}
+		})
+		if !errors.Is(err, updCause) {
+			t.Fatalf("failed update deploy returned %v, want %v", err, updCause)
+		}
+		rbStart := slices.Index(updSteps, orchestrator.Progress{Step: orchestrator.RollingBack})
+		rbDone := slices.Index(updSteps, orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Done})
+		if rbStart < 0 || rbDone <= rbStart {
+			t.Errorf("failed update deploy progress = %+v, want RollingBack start followed by Done", updSteps)
+		}
+		for i, p := range updSteps {
+			if p.Step == orchestrator.WaitingForReady && p.Outcome == orchestrator.Failed && i > rbStart {
+				t.Errorf("WaitingForReady item failure at %d came after RollingBack start at %d: %+v", i, rbStart, updSteps)
+			}
+		}
+		gotUpd, ok := state(t, o, updName)
+		if !ok {
+			t.Fatalf("Apps lacks %s after rollback", updName)
+		}
+		if !slices.Equal(gotUpd.Containers, []string{"web"}) {
+			t.Errorf("after rollback Containers = %q, want [web]", gotUpd.Containers)
+		}
+		if images := slices.Sorted(slices.Values(gotUpd.Images)); !slices.Equal(images, []string{"example.test/cron:1", "example.test/web:1"}) {
+			t.Errorf("after rollback Images = %q, want v1 images", gotUpd.Images)
+		}
+		if !slices.Equal(gotUpd.Hosts, []string{updName + ".example.test"}) {
+			t.Errorf("after rollback Hosts = %q, want v1 host", gotUpd.Hosts)
+		}
+		if !slices.Equal(gotUpd.Cron, []string{"cleanup"}) {
+			t.Errorf("after rollback Cron = %q, want [cleanup]", gotUpd.Cron)
+		}
+		if !slices.Equal(gotUpd.Volumes, []string{"added"}) {
+			t.Errorf("after rollback Volumes = %q, want [added] preserved", gotUpd.Volumes)
+		}
+
+		lockCh := make(chan struct{})
+		lockCtx, cancelLock := context.WithCancelCause(orchestrator.WithLock(within(t), lockCh))
+		defer cancelLock(nil)
+		var lockSteps []orchestrator.Progress
+		err = o.Deploy(lockCtx, v2, func(p orchestrator.Progress) {
+			lockSteps = append(lockSteps, p)
+			if p.Step == orchestrator.WaitingForReady && p.Item != "" && p.Outcome == orchestrator.Waiting {
+				select {
+				case <-lockCh:
+				default:
+					close(lockCh)
+				}
+				cancelLock(orchestrator.ErrLockLost)
+			}
+		})
+		if !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("lock-lost update deploy returned %v, want ErrLockLost", err)
+		}
+		if slices.ContainsFunc(lockSteps, func(p orchestrator.Progress) bool { return p.Step == orchestrator.RollingBack }) {
+			t.Errorf("lock-lost update deploy emitted RollingBack: %+v", lockSteps)
+		}
+	})
 }

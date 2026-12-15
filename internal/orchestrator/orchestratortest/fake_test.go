@@ -2246,3 +2246,85 @@ func TestFakeExecReplicasOnExecAndFail(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTheFakeSkipsRollbackOnLockLossAndReportsRollbackFailure(t *testing.T) {
+	ctx := context.Background()
+	f := &orchestratortest.Fake{}
+	v1 := model.App{
+		Project: "acme", Environment: "main", Name: "shop",
+		Containers: []model.Container{{Name: "web-v1", Image: "example.test/web:1", Port: 8080, Replicas: 1}},
+		Routes:     []model.Route{{Name: "site", Host: "shop.example.test", Paths: []model.RoutePath{{Path: "/", Container: "web-v1"}}}},
+	}
+	if err := f.Deploy(ctx, v1, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy v1: %v", err)
+	}
+	v2 := model.App{
+		Project: "acme", Environment: "main", Name: "shop",
+		Containers: []model.Container{{Name: "web-v2", Image: "example.test/web:2", Port: 8080, Replicas: 1}},
+		Routes:     []model.Route{{Name: "site", Host: "shop-v2.example.test", Paths: []model.RoutePath{{Path: "/", Container: "web-v2"}}}},
+	}
+
+	lockCh := make(chan struct{})
+	lockCtx, cancelLock := context.WithCancelCause(orchestrator.WithLock(ctx, lockCh))
+	otherCause := errors.New("other")
+	var lockSteps []orchestrator.Progress
+	err := f.Deploy(lockCtx, v2, func(p orchestrator.Progress) {
+		lockSteps = append(lockSteps, p)
+		if p.Step == orchestrator.WaitingForReady && p.Item != "" && p.Outcome == orchestrator.Waiting {
+			close(lockCh)
+			cancelLock(otherCause)
+		}
+	})
+	if !errors.Is(err, otherCause) {
+		t.Fatalf("WithLock-closed Deploy returned %v, want %v", err, otherCause)
+	}
+	if slices.ContainsFunc(lockSteps, func(p orchestrator.Progress) bool { return p.Step == orchestrator.RollingBack }) {
+		t.Errorf("WithLock-closed Deploy emitted RollingBack: %+v", lockSteps)
+	}
+	apps, err := f.Apps(ctx)
+	if err != nil || len(apps) != 1 || !slices.Equal(apps[0].Containers, []string{"web-v1", "web-v2"}) {
+		t.Fatalf("Apps after Phase 1 lock loss = %+v (%v), want both web-v1 and web-v2 staged", apps, err)
+	}
+
+	if err := f.Deploy(ctx, v1, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy v1 reset: %v", err)
+	}
+	rolloutErr := errors.New("rollout failed")
+	f.FailRollout = map[model.AppRef]error{v1.Ref(): rolloutErr}
+	itemCancelCtx, cancelItem := context.WithCancelCause(ctx)
+	var itemSteps []orchestrator.Progress
+	err = f.Deploy(itemCancelCtx, v2, func(p orchestrator.Progress) {
+		itemSteps = append(itemSteps, p)
+		if p.Step == orchestrator.WaitingForReady && p.Outcome == orchestrator.Failed {
+			cancelItem(orchestrator.ErrLockLost)
+		}
+	})
+	if !errors.Is(err, rolloutErr) {
+		t.Fatalf("Deploy returned %v, want %v", err, rolloutErr)
+	}
+	if slices.ContainsFunc(itemSteps, func(p orchestrator.Progress) bool { return p.Step == orchestrator.RollingBack }) {
+		t.Errorf("Deploy emitted RollingBack after ErrLockLost arrived during item failure: %+v", itemSteps)
+	}
+
+	f.FailRollout = nil
+	if err := f.Deploy(ctx, v1, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy v1 reset: %v", err)
+	}
+	rollbackErr := errors.New("rollback failed")
+	f.FailRollout = map[model.AppRef]error{v1.Ref(): rolloutErr}
+	f.FailRollback = map[model.AppRef]error{v1.Ref(): rollbackErr}
+	var rbSteps []orchestrator.Progress
+	err = f.Deploy(ctx, v2, func(p orchestrator.Progress) { rbSteps = append(rbSteps, p) })
+	if !errors.Is(err, rolloutErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("failed rollback Deploy returned %v, want both rolloutErr and rollbackErr", err)
+	}
+	rbStart := slices.Index(rbSteps, orchestrator.Progress{Step: orchestrator.RollingBack})
+	rbFail := slices.Index(rbSteps, orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Failed})
+	if rbStart < 0 || rbFail <= rbStart {
+		t.Errorf("failed rollback progress = %+v, want RollingBack start followed by Failed", rbSteps)
+	}
+	apps, err = f.Apps(ctx)
+	if err != nil || len(apps) != 1 || !slices.Contains(apps[0].Containers, "web-v2") {
+		t.Errorf("Apps after FailRollback = %+v (%v), want staged web-v2 left in place", apps, err)
+	}
+}

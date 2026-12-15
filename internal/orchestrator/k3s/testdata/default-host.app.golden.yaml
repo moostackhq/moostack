@@ -59,6 +59,7 @@ metadata:
   name: api
   namespace: acme-prod-shop
 spec:
+  progressDeadlineSeconds: 300
   replicas: 1
   selector:
     matchLabels:
@@ -115,6 +116,7 @@ metadata:
   name: cache
   namespace: acme-prod-shop
 spec:
+  progressDeadlineSeconds: 300
   replicas: 1
   selector:
     matchLabels:
@@ -170,6 +172,7 @@ metadata:
   name: web
   namespace: acme-prod-shop
 spec:
+  progressDeadlineSeconds: 300
   replicas: 1
   selector:
     matchLabels:

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -82,6 +83,7 @@ func parsed(app model.App, nodeIPs ...netip.Addr) (space *unstructured.Unstructu
 
 type plan struct {
 	planned, before []string
+	beforeRecord    recordSnapshot
 	fresh           bool
 }
 
@@ -103,7 +105,7 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 		return plan{}, err
 	}
 	record := "ConfigMap/" + recordOf(app.Name)
-	if p.before, err = a.record(ctx, app.Ref()); err != nil {
+	if p.before, p.beforeRecord, err = a.recordState(ctx, app.Ref()); err != nil {
 		return plan{}, err
 	}
 	all := append([]string{record}, union(p.planned, p.before)...)
@@ -696,7 +698,7 @@ func (b *Backend) Deploy(ctx context.Context, app model.App, tell func(orchestra
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeIfEnded(ctx, b.deploy(ctx, app, tell))
+	return b.deploy(ctx, app, tell)
 }
 
 func causeIfEnded(ctx context.Context, err error) error {
@@ -712,26 +714,26 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 	}
 	a, err := b.connect(ctx)
 	if err != nil {
-		return err
+		return causeIfEnded(ctx, err)
 	}
 	if err := a.checkHosts(ctx, app); err != nil {
-		return err
+		return causeIfEnded(ctx, err)
 	}
 	cp, _ := b.controlPlane()
 	needStrict := false
 	if cp != nil {
 		if needStrict, err = a.traefikNeedsStrictPrefix(ctx); err != nil {
-			return err
+			return causeIfEnded(ctx, err)
 		}
 		if needStrict {
 			if err := ensureTraefikConfig(ctx, cp); err != nil {
-				return err
+				return causeIfEnded(ctx, err)
 			}
 		}
 	}
 	_, missing, err := a.services(ctx)
 	if err != nil {
-		return err
+		return causeIfEnded(ctx, err)
 	}
 	if len(missing) > 0 || needStrict {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForCluster})
@@ -739,44 +741,145 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 		if len(missing) > 0 {
 			if err := a.waitServices(ctx, &services); err != nil {
 				services.fail()
-				return err
+				return causeIfEnded(ctx, err)
 			}
 		}
 		if needStrict {
 			if err := a.waitTraefikStrictPrefix(ctx, &services); err != nil {
 				services.fail()
-				return err
+				return causeIfEnded(ctx, err)
 			}
 		}
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Applying})
 	if len(missing) > 0 || needStrict {
 		if err := a.checkHosts(ctx, app); err != nil {
-			return err
+			return causeIfEnded(ctx, err)
 		}
 	}
 	nodeIPs, err := a.nodeAddresses(ctx, model.Node{}, "")
 	if err != nil {
-		return err
+		return causeIfEnded(ctx, err)
 	}
 	space, own, err := parsed(app, nodeIPs...)
 	if err != nil {
-		return err
+		return causeIfEnded(ctx, err)
 	}
 	p, err := a.plan(ctx, app, space, own)
 	if err != nil {
-		return err
+		return causeIfEnded(ctx, err)
 	}
-	if err := a.apply(ctx, app, space, own, p); err != nil {
-		return err
+	return a.deployPlanned(ctx, app, space, own, p, tell)
+}
+
+func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured, p plan, tell func(orchestrator.Progress)) error {
+	if p.fresh {
+		r, err := a.resource(ctx, space)
+		if err != nil {
+			return causeIfEnded(ctx, err)
+		}
+		_, err = r.Create(ctx, space, metav1.CreateOptions{FieldManager: fieldManager})
+		if apierrors.IsAlreadyExists(err) {
+			if p, err = a.plan(ctx, app, space, own); err != nil {
+				return causeIfEnded(ctx, err)
+			}
+		} else if err != nil {
+			return causeIfEnded(ctx, fmt.Errorf("%s: %w", kindAndName(space), err))
+		}
 	}
+	if err := a.put(ctx, space, func(live *unstructured.Unstructured) error { return anothers(app, live) }); err != nil {
+		return causeIfEnded(ctx, err)
+	}
+	phases, err := a.preparePhases(ctx, app, own, p.fresh, p.before)
+	if err != nil {
+		return causeIfEnded(ctx, err)
+	}
+	if err := a.writeRecordWithDefaultHosts(ctx, app, union(p.before, p.planned), p.beforeRecord); err != nil {
+		return causeIfEnded(ctx, err)
+	}
+
+	touched := map[string]bool{}
+	var created []string
+	runRollback := func(rawErr, primaryErr error) error {
+		if p.fresh || shouldSkipRollback(ctx, rawErr) {
+			return primaryErr
+		}
+		tell(orchestrator.Progress{Step: orchestrator.RollingBack})
+		rbErr := a.rollback(ctx, app, p, phases, touched, created, tell)
+		if rbErr != nil {
+			tell(orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Failed})
+			return errors.Join(primaryErr, fmt.Errorf("rolling back %s: %w", app.Name, rbErr))
+		}
+		tell(orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Done})
+		return primaryErr
+	}
+
+	for _, o := range phases.phase1 {
+		entry := recorded(o)
+		touched[entry] = true
+		wasCreated := !has(p.before, entry) && !phases.existed[entry]
+		if wasCreated {
+			created = append(created, entry)
+		}
+		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
+			if errors.Is(err, errObjectTerminating) {
+				delete(touched, entry)
+				if wasCreated {
+					created = created[:len(created)-1]
+				}
+			}
+			primaryErr := causeIfEnded(ctx, fmt.Errorf("applying %s's objects: %w", app.Name, err))
+			return runRollback(err, primaryErr)
+		}
+	}
+
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 	ready := items{tell: tell, step: orchestrator.WaitingForReady}
 	if err := a.waitRollout(ctx, app, &ready); err != nil {
 		ready.fail()
-		return fmt.Errorf("%s isn't ready: %w", app.Name, err)
+		primaryErr := causeIfEnded(ctx, fmt.Errorf("%s isn't ready: %w", app.Name, err))
+		return runRollback(err, primaryErr)
 	}
-	return nil
+
+	return causeIfEnded(ctx, a.commitPhase2(ctx, app, p, phases))
+}
+
+func (a *api) commitPhase2(ctx context.Context, app model.App, p plan, phases deployPhases) error {
+	ns := namespace(app)
+	for _, o := range phases.phase2 {
+		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
+			return fmt.Errorf("applying %s's objects: %w", app.Name, err)
+		}
+	}
+	finalEntries := slices.Clone(p.planned)
+	var obsoleteOther, obsoleteSecrets []string
+	for _, entry := range p.before {
+		if has(p.planned, entry) {
+			continue
+		}
+		if strings.HasPrefix(entry, "Secret/") {
+			obsoleteSecrets = append(obsoleteSecrets, entry)
+		} else {
+			obsoleteOther = append(obsoleteOther, entry)
+		}
+	}
+	for _, entry := range slices.Concat(obsoleteOther, obsoleteSecrets) {
+		uid, err := a.recordedUID(ctx, app.Ref(), entry)
+		if err != nil {
+			return fmt.Errorf("reading %s's %s, which it no longer has: %w", app.Name, entry, err)
+		}
+		if uid == "" {
+			continue
+		}
+		if strings.HasPrefix(entry, claimKind+"/") {
+			finalEntries = append(finalEntries, entry)
+			continue
+		}
+		if err := a.deleteRecorded(ctx, ns, entry, uid); err != nil {
+			return fmt.Errorf("deleting %s's %s, which it no longer has: %w", app.Name, entry, err)
+		}
+	}
+	return a.writeRecord(ctx, app, finalEntries)
 }
 
 func parse(docs string) ([]*unstructured.Unstructured, error) {
@@ -804,56 +907,6 @@ func kindAndName(o *unstructured.Unstructured) string {
 
 func recorded(o *unstructured.Unstructured) string {
 	return o.GroupVersionKind().GroupKind().String() + "/" + o.GetName()
-}
-
-func (a *api) apply(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured, p plan) error {
-	ns := namespace(app)
-	if p.fresh {
-		r, err := a.resource(ctx, space)
-		if err != nil {
-			return err
-		}
-		_, err = r.Create(ctx, space, metav1.CreateOptions{FieldManager: fieldManager})
-		if apierrors.IsAlreadyExists(err) {
-			if p, err = a.plan(ctx, app, space, own); err != nil {
-				return err
-			}
-		} else if err != nil {
-			return fmt.Errorf("%s: %w", kindAndName(space), err)
-		}
-	}
-	planned, before := slices.Clone(p.planned), p.before
-	if err := a.put(ctx, space, func(live *unstructured.Unstructured) error { return anothers(app, live) }); err != nil {
-		return err
-	}
-	if err := a.writeRecord(ctx, app, union(before, planned)); err != nil {
-		return err
-	}
-	for _, o := range own {
-		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
-			return fmt.Errorf("applying %s's objects: %w", app.Name, err)
-		}
-	}
-	for _, entry := range before {
-		if has(planned, entry) {
-			continue
-		}
-		uid, err := a.recordedUID(ctx, app.Ref(), entry)
-		if err != nil {
-			return fmt.Errorf("reading %s's %s, which it no longer has: %w", app.Name, entry, err)
-		}
-		if uid == "" {
-			continue
-		}
-		if strings.HasPrefix(entry, claimKind+"/") {
-			planned = append(planned, entry)
-			continue
-		}
-		if err := a.deleteRecorded(ctx, ns, entry, uid); err != nil {
-			return fmt.Errorf("deleting %s's %s, which it no longer has: %w", app.Name, entry, err)
-		}
-	}
-	return a.writeRecord(ctx, app, planned)
 }
 
 func (a *api) live(ctx context.Context, o *unstructured.Unstructured) (*unstructured.Unstructured, error) {
@@ -1202,20 +1255,6 @@ func has(entries []string, entry string) bool {
 	})
 }
 
-func (a *api) record(ctx context.Context, app model.AppRef) ([]string, error) {
-	m, err := a.client.CoreV1().ConfigMaps(namespaceOf(app)).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
-	}
-	if m.Labels[appLabel] != app.Name {
-		return nil, nil
-	}
-	return a.entries(ctx, app, m)
-}
-
 func (a *api) entries(ctx context.Context, app model.AppRef, m *corev1.ConfigMap) ([]string, error) {
 	var entries []string
 	mapped := map[string]*meta.RESTMapping{}
@@ -1248,22 +1287,11 @@ func (a *api) entries(ctx context.Context, app model.AppRef, m *corev1.ConfigMap
 }
 
 func (a *api) writeRecord(ctx context.Context, app model.App, entries []string) error {
-	labels := map[string]any{appLabel: app.Name}
-	data := map[string]any{"objects": strings.Join(entries, "\n")}
-	if dh := defaultHostsJSON(app); dh != "" {
-		labels[defaultHostsLabel] = "true"
-		data["default-hosts"] = dh
-	}
-	m := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata":   map[string]any{"name": recordOf(app.Name), "namespace": namespaceOf(app.Ref()), "labels": labels},
-		"data":       data,
-	}}
-	if err := a.putOwn(ctx, app.Ref(), m); err != nil {
-		return fmt.Errorf("recording %s's objects: %w", app.Name, err)
-	}
-	return nil
+	dh := defaultHostsJSON(app)
+	return a.writeRecordWithDefaultHosts(ctx, app, entries, recordSnapshot{
+		defaultHosts: dh,
+		hasLabel:     dh != "",
+	})
 }
 
 func (a *api) deleteRecorded(ctx context.Context, namespace, entry string, uid types.UID) error {
@@ -1307,9 +1335,18 @@ func (a *api) recordedUID(ctx context.Context, app model.AppRef, entry string) (
 }
 
 func (a *api) waitRollout(ctx context.Context, app model.App, t *items) error {
+	if len(app.Containers) == 0 {
+		return nil
+	}
+	planned := make(map[string]bool, len(app.Containers))
+	for _, c := range app.Containers {
+		planned[c.Name] = true
+	}
+	tracker := &failFastTracker{}
+	var lastBehind []corev1.Pod
 	waiting := "its workloads weren't read in time"
-	err := poll(ctx, rolloutTimeout, time.Second, func(ctx context.Context) (bool, error) {
-		w, err := a.rollingOut(ctx, app, t)
+	err := poll(ctx, rolloutTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
+		w, err := a.rollingOut(ctx, app, planned, t, tracker, &lastBehind)
 		if err != nil {
 			return false, err
 		}
@@ -1317,7 +1354,7 @@ func (a *api) waitRollout(ctx context.Context, app model.App, t *items) error {
 		return w == "", nil
 	})
 	if errors.Is(err, errNotInTime) {
-		return fmt.Errorf("%s\n%s", waiting, a.diagnostics(ctx, namespace(app)))
+		return fmt.Errorf("%s\n%s", waiting, a.diagnosticsWithLogs(ctx, namespace(app), lastBehind))
 	}
 	return err
 }
@@ -1346,26 +1383,20 @@ type workload struct {
 	replicas   func(pods []corev1.Pod, sets []appsv1.ReplicaSet) replicas
 }
 
-func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, error) {
+func (a *api) rollingOut(ctx context.Context, app model.App, planned map[string]bool, t *items, tracker *failFastTracker, lastBehind *[]corev1.Pod) (string, error) {
 	namespace := namespace(app)
 	deployments, err := a.client.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "", err
 	}
-	sets, err := a.client.AppsV1().StatefulSets(namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return "", err
-	}
-	daemons, err := a.client.AppsV1().DaemonSets(namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return "", err
-	}
 	whose := a.lineage(ctx, namespace)
 	var all []workload
+	foundPlanned := make(map[string]bool, len(planned))
 	for _, d := range deployments.Items {
-		if !whose.is(app.Ref(), &d) {
+		if !planned[d.Name] || !whose.is(app.Ref(), &d) {
 			continue
 		}
+		foundPlanned[d.Name] = true
 		w := workload{kind: deploymentKind, name: d.Name, container: containerOf(d.Name, d.Spec.Template.Labels), want: 1, replicas: func(pods []corev1.Pod, sets []appsv1.ReplicaSet) replicas {
 			return deploymentReplicas(d, sets, pods)
 		}}
@@ -1375,39 +1406,26 @@ func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, 
 		w.waiting, w.err = deploymentRollingOut(d)
 		all = append(all, w)
 	}
-	for _, s := range sets.Items {
-		if !whose.is(app.Ref(), &s) {
-			continue
-		}
-		w := workload{kind: "statefulset", name: s.Name, want: 1, replicas: func(pods []corev1.Pod, _ []appsv1.ReplicaSet) replicas {
-			return setReplicas(s.UID, s.Status.ReadyReplicas, pods)
-		}}
-		if s.Spec.Replicas != nil {
-			w.want = *s.Spec.Replicas
-		}
-		w.waiting, w.err = statefulSetRollingOut(s)
-		all = append(all, w)
-	}
-	for _, d := range daemons.Items {
-		if !whose.is(app.Ref(), &d) {
-			continue
-		}
-		w := workload{kind: "daemonset", name: d.Name, unseen: d.Status.ObservedGeneration == 0, want: d.Status.DesiredNumberScheduled, replicas: func(pods []corev1.Pod, _ []appsv1.ReplicaSet) replicas {
-			return daemonSetReplicas(d, pods)
-		}}
-		w.waiting, w.err = daemonSetRollingOut(d)
-		all = append(all, w)
-	}
 	if whose.err != nil {
 		return "", whose.err
 	}
-	if now, err := a.rolloutItems(ctx, app, all); err == nil {
+	for _, name := range slices.Sorted(maps.Keys(planned)) {
+		if !foundPlanned[name] {
+			return "", fmt.Errorf("deployment %s was removed while waiting for it to be ready\n%s", name, a.diagnosticsWithLogs(ctx, namespace, *lastBehind))
+		}
+	}
+	if now, read, err := a.rolloutItems(ctx, app, all); err == nil {
 		t.are(now...)
+		ffErr, behind := tracker.check(a.clock(), all, read)
+		*lastBehind = behind
+		if ffErr != nil {
+			return "", fmt.Errorf("%w\n%s", ffErr, a.diagnosticsWithLogs(ctx, namespace, behind))
+		}
 	}
 
 	for _, w := range all {
 		if w.err != nil && w.kind == deploymentKind {
-			return "", fmt.Errorf("%w\n%s", w.err, a.diagnostics(ctx, namespace))
+			return "", fmt.Errorf("%w\n%s", w.err, a.diagnosticsWithLogs(ctx, namespace, *lastBehind))
 		}
 		if w.err != nil || w.waiting != "" {
 			return w.waiting, w.err
@@ -1416,14 +1434,14 @@ func (a *api) rollingOut(ctx context.Context, app model.App, t *items) (string, 
 	return "", nil
 }
 
-func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) ([]item, error) {
+func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) ([]item, []replicas, error) {
 	namespace := namespace(app)
 	unsettled := func(w workload) bool { return w.waiting != "" || w.err != nil }
 	var pods []corev1.Pod
 	if slices.ContainsFunc(all, unsettled) {
 		list, err := a.client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		pods = list.Items
 	}
@@ -1431,7 +1449,7 @@ func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) (
 	if slices.ContainsFunc(all, func(w workload) bool { return w.kind == deploymentKind && unsettled(w) }) {
 		list, err := a.client.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		sets = list.Items
 	}
@@ -1449,7 +1467,7 @@ func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) (
 	if creating {
 		var err error
 		if pulling, err = a.pulling(ctx, namespace); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var now []item
@@ -1468,7 +1486,7 @@ func (a *api) rolloutItems(ctx context.Context, app model.App, all []workload) (
 		}
 		now = append(now, n)
 	}
-	return now, nil
+	return now, read, nil
 }
 
 type replicas struct {
@@ -1657,13 +1675,19 @@ func (a *api) pulling(ctx context.Context, namespace string) (map[types.UID]bool
 }
 
 func deploymentRollingOut(d appsv1.Deployment) (string, error) {
+	return deploymentReadyState(d, true)
+}
+
+func deploymentReadyState(d appsv1.Deployment, checkDeadline bool) (string, error) {
 	s := d.Status
 	if d.Generation > s.ObservedGeneration {
 		return fmt.Sprintf("deployment %s: its change isn't seen yet", d.Name), nil
 	}
-	for _, c := range s.Conditions {
-		if c.Type == appsv1.DeploymentProgressing && c.Reason == "ProgressDeadlineExceeded" {
-			return "", fmt.Errorf("deployment %s exceeded its progress deadline", d.Name)
+	if checkDeadline {
+		for _, c := range s.Conditions {
+			if c.Type == appsv1.DeploymentProgressing && c.Reason == "ProgressDeadlineExceeded" {
+				return "", fmt.Errorf("deployment %s exceeded its progress deadline", d.Name)
+			}
 		}
 	}
 	want := int32(1)
@@ -1727,6 +1751,10 @@ func (a *api) diagnostics(ctx context.Context, namespace string) string {
 func (a *api) podsAndEvents(ctx context.Context, namespace string) string {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
+	return a.podsAndEventsWithCtx(ctx, namespace)
+}
+
+func (a *api) podsAndEventsWithCtx(ctx context.Context, namespace string) string {
 	var b strings.Builder
 	pods, err := a.client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {

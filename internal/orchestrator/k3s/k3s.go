@@ -54,12 +54,15 @@ type Cluster struct {
 }
 
 type api struct {
-	config  *rest.Config
-	client  kubernetes.Interface
-	streams kubernetes.Interface
-	dynamic dynamic.Interface
-	listed  metadata.Interface
-	mapper  *restmapper.DeferredDiscoveryRESTMapper
+	config         *rest.Config
+	client         kubernetes.Interface
+	streams        kubernetes.Interface
+	dynamic        dynamic.Interface
+	listed         metadata.Interface
+	mapper         *restmapper.DeferredDiscoveryRESTMapper
+	now            func() time.Time
+	rollbackBudget time.Duration
+	pollInterval   time.Duration
 }
 
 func New(config *rest.Config) (*Backend, error) {

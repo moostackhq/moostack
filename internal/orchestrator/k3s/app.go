@@ -761,9 +761,10 @@ func containerObjects(app model.App, c model.Container, secretName string) []any
 		"kind":       "Deployment",
 		"metadata":   meta(),
 		"spec": map[string]any{
-			"replicas": c.Replicas,
-			"selector": map[string]any{"matchLabels": labels},
-			"strategy": strategy,
+			"replicas":                c.Replicas,
+			"progressDeadlineSeconds": 300,
+			"selector":                map[string]any{"matchLabels": labels},
+			"strategy":                strategy,
 			"template": map[string]any{
 				"metadata": podMeta,
 				"spec":     pod,

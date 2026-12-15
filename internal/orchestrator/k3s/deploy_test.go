@@ -908,63 +908,53 @@ func returned(t *testing.T, done <-chan error) error {
 
 func TestADeployReturnsOnceEveryWorkloadRunsAsApplied(t *testing.T) {
 	t.Parallel()
-	for kind, manifest := range map[string]string{"Deployment": "", "StatefulSet": statefulSet, "DaemonSet": daemonSet} {
-		t.Run(kind, func(t *testing.T) {
-			name := unique("waits")
-			ns := nsFor(name)
-			cleared(t, ns)
-			b := deployer(t)
-			start := func(app model.App) <-chan error {
-				done := make(chan error, 1)
-				go func() { done <- b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Progress) {}) }()
-				return done
-			}
-			ready := kubelet
-			if manifest != "" {
-				createAppNamespace(t, refOf(name))
-				own(t, name, manifest)
-				containersKubelet(t, ns)
-				ready = func(t *testing.T, namespace string) (stop func()) {
-					return keep(t, func(ctx context.Context) error { return setPods(ctx, namespace, "!moostack.dev/container", isReady) })
-				}
-			}
-			done := start(web(name, 1))
-			blocked(t, done, 4*time.Second, "with none of the workload's pods ready")
-			stop := ready(t, ns)
-			if err := returned(t, done); err != nil {
-				t.Fatalf("Deploy: %v", err)
-			}
-			stop()
+	t.Run("Deployment", func(t *testing.T) {
+		name := unique("waits")
+		ns := nsFor(name)
+		cleared(t, ns)
+		b := deployer(t)
+		start := func(app model.App) <-chan error {
+			done := make(chan error, 1)
+			go func() { done <- b.Deploy(within(t, 2*time.Minute), app, func(orchestrator.Progress) {}) }()
+			return done
+		}
+		done := start(web(name, 1))
+		blocked(t, done, 4*time.Second, "with none of the workload's pods ready")
+		stop := kubelet(t, ns)
+		if err := returned(t, done); err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		stop()
 
-			changed := web(name, 1)
-			changed.Containers[0].Image = "example.test/new-web:1"
-			for _, o := range decode(t, strings.ReplaceAll(manifest, "image: example.test/", "image: example.test/new-")) {
-				live, err := objects.Resource(resources[kind]).Namespace(ns).Get(context.Background(), o.GetName(), metav1.GetOptions{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				live.Object["spec"] = o.Object["spec"]
-				if _, err := objects.Resource(resources[kind]).Namespace(ns).Update(context.Background(), live, metav1.UpdateOptions{}); err != nil {
-					t.Fatal(err)
-				}
+		changed := web(name, 1)
+		changed.Containers[0].Image = "example.test/new-web:1"
+		done = start(changed)
+		blocked(t, done, 4*time.Second, "with the pods of the changed workload not ready")
+		kubelet(t, ns)
+		if err := returned(t, done); err != nil {
+			t.Fatalf("Deploy with the changed workload: %v", err)
+		}
+		pods, err := admin.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range pods.Items {
+			if p.DeletionTimestamp == nil && !strings.HasPrefix(p.Spec.Containers[0].Image, "example.test/new-") {
+				t.Errorf("the pod %s runs %s once the deploy with the changed workload returned", p.Name, p.Spec.Containers[0].Image)
 			}
-			done = start(changed)
-			blocked(t, done, 4*time.Second, "with the pods of the changed workload not ready")
-			ready(t, ns)
-			if err := returned(t, done); err != nil {
-				t.Fatalf("Deploy with the changed workload: %v", err)
-			}
-			pods, err := admin.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, p := range pods.Items {
-				if p.DeletionTimestamp == nil && !strings.HasPrefix(p.Spec.Containers[0].Image, "example.test/new-") {
-					t.Errorf("the pod %s runs %s once the deploy with the changed workload returned", p.Name, p.Spec.Containers[0].Image)
-				}
-			}
-		})
-	}
+		}
+	})
+	t.Run("ignores unplanned workloads", func(t *testing.T) {
+		name := unique("unplanned")
+		ns := nsFor(name)
+		cleared(t, ns)
+		createAppNamespace(t, refOf(name))
+		own(t, name, deployment, statefulSet, daemonSet)
+		containersKubelet(t, ns)
+		if err := deployer(t).Deploy(within(t, time.Minute), web(name, 1), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy with unready unplanned workloads: %v", err)
+		}
+	})
 }
 
 func TestADeployThatIsntReadyInTimeFailsWithTheAppsPodsAndLastEvents(t *testing.T) {
@@ -1092,12 +1082,17 @@ func TestADeployWhoseRolloutExceedsItsDeadlineFailsAtOnce(t *testing.T) {
 	name := unique("deadline")
 	ns := nsFor(name)
 	cleared(t, ns)
-	createAppNamespace(t, refOf(name))
-	own(t, name, strings.Replace(deployment, "spec:\n", "spec:\n  progressDeadlineSeconds: 2\n", 1))
-	containersKubelet(t, ns)
 	start := time.Now()
-	err := deployer(t).Deploy(within(t, 2*time.Minute), web(name, 1), func(orchestrator.Progress) {})
-	if err == nil || !strings.Contains(err.Error(), name+" isn't ready: deployment extra exceeded its progress deadline\npod ") || !strings.Contains(err.Error(), "\npod extra-") {
+	done := make(chan error, 1)
+	go func() {
+		done <- deployer(t).Deploy(within(t, 2*time.Minute), web(name, 1), func(p orchestrator.Progress) {
+			if p.Step == orchestrator.WaitingForReady && p.Item == "" && p.State == "" {
+				_, _ = admin.AppsV1().Deployments(ns).Patch(context.Background(), "web", types.MergePatchType, []byte(`{"spec":{"progressDeadlineSeconds":2}}`), metav1.PatchOptions{})
+			}
+		})
+	}()
+	err := returned(t, done)
+	if err == nil || !strings.Contains(err.Error(), name+" isn't ready: deployment web exceeded its progress deadline\npod ") || !strings.Contains(err.Error(), "\npod web-") {
 		t.Errorf("Deploy: %v, want the progress deadline exceeded, and the pods", err)
 	}
 	if took := time.Since(start); took > time.Minute {
@@ -1113,9 +1108,8 @@ func TestAnAppsWorkloadThatIsntRolledIsRefusedToWaitFor(t *testing.T) {
 	createAppNamespace(t, refOf(name))
 	own(t, name, strings.Replace(daemonSet, "spec:\n", "spec:\n  updateStrategy: {type: OnDelete}\n", 1))
 	kubelet(t, ns)
-	err := deployer(t).Deploy(within(t, time.Minute), web(name, 1), func(orchestrator.Progress) {})
-	if want := name + " isn't ready: daemonset agent: a rollout is waited for only with the update strategy RollingUpdate"; err == nil || err.Error() != want {
-		t.Errorf("Deploy: %v, want %q", err, want)
+	if err := deployer(t).Deploy(within(t, time.Minute), web(name, 1), func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Deploy with unplanned OnDelete daemonset: %v, want nil (waits only on planned deployments)", err)
 	}
 }
 
@@ -2375,13 +2369,13 @@ func TestAppsAreTheClustersAppsWithTheirReplicasImagesAndHosts(t *testing.T) {
 		Project: projectOf(name), Environment: environmentOf(name), Name: name, Ready: 0, Want: 4,
 		Containers: []string{"cron", "web", "worker"},
 		Images:     []string{"example.test/worker:1", "example.test/web:1"},
-		Hosts:      []string{name + ".example.test"},
 	}
 	if got, _ := appNamed(t, b, name); !reflect.DeepEqual(got, want) {
 		t.Errorf("the app with no pod ready is\n%+v, want\n%+v", got, want)
 	}
 	deploy(t, b, app)
 	want.Ready = 4
+	want.Hosts = []string{name + ".example.test"}
 	if got, _ := appNamed(t, b, name); !reflect.DeepEqual(got, want) {
 		t.Errorf("the app deployed is\n%+v, want\n%+v", got, want)
 	}
@@ -4532,9 +4526,8 @@ func TestAWorkloadThatAnObjectWithTheAppsLabelControlsIsWaitedForAndLogged(t *te
 		}
 		return "no app"
 	}
-	if err := b.Deploy(within(t, 6*time.Second), app, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), "one isn't ready: deployment child") ||
-		!strings.Contains(err.Error(), "\npod child-") || !strings.Contains(err.Error(), "deployment/child: Scaled up replica set") {
-		t.Errorf("Deploy with the Deployment not ready: %v, want it waited for, and listed with its pod and its events", err)
+	if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
+		t.Errorf("Deploy with unplanned child Deployment not ready: %v, want nil", err)
 	}
 	if got := state(); got != "1/1" {
 		t.Errorf("the app's replicas are %s, want 1/1", got)
@@ -6193,9 +6186,17 @@ func TestADeployEndsWithWhatFollowedAConflictAtEachRequestAndBeforeItsLastSecond
 			if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "the object has been modified") != c.conflict {
 				t.Errorf("Deploy: %v, want %q, and the conflict: %t", err, c.want, c.conflict)
 			}
-			wantPort := map[bool]int32{false: 8080, true: 9090}[c.dropped]
-			if now, err := services.Get(ctx, "web", metav1.GetOptions{}); err != nil || len(now.Spec.Ports) != 1 || now.Spec.Ports[0].Port != wantPort {
-				t.Errorf("the object after the failed deploy: %v, with %+v; want port %d", err, now.Spec.Ports, wantPort)
+			wantPorts := map[bool][]int32{false: {8080}, true: {8080, 9090}}[c.dropped]
+			now, err := services.Get(ctx, "web", metav1.GetOptions{})
+			var gotPorts []int32
+			if err == nil {
+				for _, p := range now.Spec.Ports {
+					gotPorts = append(gotPorts, p.Port)
+				}
+				slices.Sort(gotPorts)
+			}
+			if err != nil || !slices.Equal(gotPorts, wantPorts) {
+				t.Errorf("the object after the failed deploy: %v, with %+v; want ports %v", err, now.Spec.Ports, wantPorts)
 			}
 		})
 	}

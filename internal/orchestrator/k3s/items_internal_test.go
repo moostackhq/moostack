@@ -215,7 +215,7 @@ func TestAWorkloadTheClusterHasntCountedYetIsToldNothingOf(t *testing.T) {
 		{kind: "daemonset", name: "seen", want: 2},
 		{kind: deploymentKind, name: "shop-web", container: "web", want: 1},
 	}
-	got, err := (&api{}).rolloutItems(context.Background(), app, all)
+	got, _, err := (&api{}).rolloutItems(context.Background(), app, all)
 	want := []item{{name: "daemonset/seen", state: "2 of 2 running", done: true}, {name: "web", state: "1 of 1 running", done: true}}
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("the items are %+v, %v; want %+v", got, err, want)

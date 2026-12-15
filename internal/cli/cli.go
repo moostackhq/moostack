@@ -375,11 +375,28 @@ func telling(r *tui.Report, label func(orchestrator.Step) string) (tell func(orc
 		defer mu.Unlock()
 		switch {
 		case p.Item == "" && p.State == "":
-			if running != nil {
-				running.Done()
+			switch p.Outcome {
+			case orchestrator.Done:
+				if running != nil {
+					running.Done()
+					running, on = nil, nil
+				}
+			case orchestrator.Failed:
+				if running != nil {
+					running.Fail()
+					running, on = nil, nil
+				}
+			default:
+				if running != nil {
+					if p.Step == orchestrator.RollingBack {
+						running.Fail()
+					} else {
+						running.Done()
+					}
+				}
+				running = r.Step(label(p.Step))
+				on = tellingOn(running)
 			}
-			running = r.Step(label(p.Step))
-			on = tellingOn(running)
 		case running != nil:
 			on(p)
 		}

@@ -234,7 +234,7 @@ func TestADeployTellsAContainerWhoseImageCantBePulledWhateverTheRegistrySaid(t *
 	ns := nsFor(name)
 	r, done := watched(t, deployer(t), web(name, 1), time.Minute)
 	r.next(t, "web: 0 of 1 running: starting")
-	for _, reason := range []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName"} {
+	for _, reason := range []string{"ErrImagePull", "ImagePullBackOff"} {
 		stop := replicas(t, ns, waits(reason))
 		r.next(t, "web: 0 of 1 running: can't pull the image")
 		stop()
@@ -248,6 +248,25 @@ func TestADeployTellsAContainerWhoseImageCantBePulledWhateverTheRegistrySaid(t *
 		}
 	}
 	runs(t, r, done, name, 1)
+
+	badName := unique("badimg")
+	badNS := nsFor(badName)
+	r2, done2 := watched(t, deployer(t), web(badName, 1), time.Minute)
+	stopBad := replicas(t, badNS, waits("InvalidImageName"))
+	err := returned(t, done2)
+	stopBad()
+	if err == nil || !strings.Contains(err.Error(), "InvalidImageName") {
+		t.Fatalf("InvalidImageName deploy = %v, want fail-fast InvalidImageName", err)
+	}
+	lines := r2.all()
+	if !slices.Contains(lines, "web: 0 of 1 running: can't pull the image") || !slices.Contains(lines, "web: 0 of 1 running: can't pull the image (failed)") {
+		t.Errorf("InvalidImageName deploy told %q, want can't pull the image then failed", lines)
+	}
+	for _, line := range lines {
+		if strings.ContainsAny(line, "\x1b") || strings.Contains(line, "registry") {
+			t.Errorf("the deploy told %q, with what the registry said", line)
+		}
+	}
 }
 
 func TestADeployTellsAContainerWhosePreStartCommandRuns(t *testing.T) {
@@ -387,11 +406,15 @@ func TestADeployTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAsFailedWhenItFails(
 	name := unique("own")
 	ns := nsFor(name)
 	b := deployer(t)
-	createAppNamespace(t, refOf(name))
-	own(t, name, deployment, statefulSet, daemonSet)
-	app := web(name, 1)
+	app := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name,
+		Containers: []model.Container{
+			{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1},
+			{Name: "worker", Image: "example.test/worker:1", Replicas: 2},
+		},
+	}
 	r, done := watched(t, b, app, 6*time.Second)
-	waiting := []string{"deployment/extra: 0 of 2 running: starting", "web: 0 of 1 running: starting", "statefulset/db: 0 of 2 running: starting", "daemonset/agent: 0 of 1 running: starting"}
+	waiting := []string{"web: 0 of 1 running: starting", "worker: 0 of 2 running: starting"}
 	r.next(t, waiting...)
 	if err := returned(t, done); err == nil {
 		t.Fatal("a deploy whose pods never run succeeded")
@@ -400,13 +423,13 @@ func TestADeployTellsAnObjectOfTheAppsOwnByItsKindAndNameAndAsFailedWhenItFails(
 	for _, line := range waiting {
 		failed = append(failed, line+" (failed)")
 	}
-	if got := r.all(); !slices.Equal(got[len(got)-4:], failed) {
-		t.Errorf("the deploy that failed told %q last, want %q", got[len(got)-4:], failed)
+	if got := r.all(); !slices.Equal(got[len(got)-2:], failed) {
+		t.Errorf("the deploy that failed told %q last, want %q", got[len(got)-2:], failed)
 	}
 
 	r, done = watched(t, b, app, time.Minute)
 	kubelet(t, ns)
-	r.next(t, "web: 1 of 1 running (done)", "deployment/extra: 2 of 2 running (done)", "statefulset/db: 2 of 2 running (done)", "daemonset/agent: 1 of 1 running (done)")
+	r.next(t, "web: 1 of 1 running (done)", "worker: 2 of 2 running (done)")
 	if err := returned(t, done); err != nil {
 		t.Fatalf("Deploy: %v", err)
 	}
@@ -419,19 +442,23 @@ func TestADeployTellsAnObjectThatIsGoneWhileItIsWaitedForAsDone(t *testing.T) {
 	t.Parallel()
 	name := unique("gone")
 	ns := nsFor(name)
-	createAppNamespace(t, refOf(name))
-	own(t, name, statefulSet)
-	r, done := watched(t, deployer(t), web(name, 2), time.Minute)
-	r.next(t, "web: 0 of 2 running: starting", "statefulset/db: 0 of 2 running: starting")
-	if err := admin.AppsV1().StatefulSets(ns).Delete(context.Background(), "db", metav1.DeleteOptions{}); err != nil {
+	app := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name,
+		Containers: []model.Container{
+			{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 2},
+			{Name: "worker", Image: "example.test/worker:1", Replicas: 1},
+		},
+	}
+	r, done := watched(t, deployer(t), app, time.Minute)
+	r.next(t, "web: 0 of 2 running: starting", "worker: 0 of 1 running: starting")
+	if err := admin.AppsV1().Deployments(ns).Delete(context.Background(), "worker", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	r.next(t, "statefulset/db: removed (done)")
-	kubelet(t, ns)
-	r.next(t, "web: 2 of 2 running (done)")
-	if err := returned(t, done); err != nil {
-		t.Fatalf("Deploy: %v", err)
+	err := returned(t, done)
+	if err == nil || !strings.Contains(err.Error(), "deployment worker was removed while waiting for it to be ready") {
+		t.Fatalf("Deploy = %v, want missing planned deployment failure", err)
 	}
+	r.next(t, "web: 0 of 2 running: starting (failed)", "worker: 0 of 1 running: starting (failed)")
 }
 
 const unready = `
@@ -1292,7 +1319,7 @@ spec:
 	createAppNamespace(t, refOf(name))
 	ownIn(t, ns, name, unlabelled, other)
 	w, deployed := watched(t, b, web(name, 2), time.Minute)
-	w.next(t, "web: 0 of 2 running: starting", "deployment/extra: 0 of 1 running: starting", "deployment/web-admin: 0 of 1 running: starting")
+	w.next(t, "web: 0 of 2 running: starting")
 	kubelet(t, ns)
 	if err := returned(t, deployed); err != nil {
 		t.Fatalf("Deploy: %v", err)

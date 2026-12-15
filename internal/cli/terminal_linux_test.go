@@ -805,6 +805,242 @@ func TestWhatABackendTellsIsShownAsStepsWithTheirStateAndEachItemByItsOutcome(t 
 	}
 }
 
+func TestDeployRollingBackMarksFailedStepAndShowsRollbackOutcomeOnTerminal(t *testing.T) {
+	t.Parallel()
+	deployLabel := func(step orchestrator.Step) string {
+		switch step {
+		case orchestrator.WaitingForCluster:
+			return "Waiting for the cluster to be ready for apps"
+		case orchestrator.Applying:
+			return "Applying shop"
+		case orchestrator.RollingBack:
+			return "Rolling back shop"
+		}
+		return "Waiting for shop to be ready"
+	}
+
+	for name, tc := range map[string]struct {
+		events []orchestrator.Progress
+		err    error
+		want   string
+	}{
+		"happy path unchanged": {
+			events: []orchestrator.Progress{
+				{Step: orchestrator.Applying},
+				{Step: orchestrator.WaitingForReady},
+				{Step: orchestrator.WaitingForReady, Item: "web", State: "0 of 1 running: starting"},
+				{Step: orchestrator.WaitingForReady, Item: "web", State: "1 of 1 running", Outcome: orchestrator.Done},
+			},
+			want: "✓ Applying shop\n✓ Waiting for shop to be ready\n",
+		},
+		"wait failure with clean rollback": {
+			events: []orchestrator.Progress{
+				{Step: orchestrator.Applying},
+				{Step: orchestrator.WaitingForReady},
+				{Step: orchestrator.WaitingForReady, Item: "web", State: "1 of 1 running", Outcome: orchestrator.Done},
+				{Step: orchestrator.WaitingForReady, Item: "worker", State: "0 of 1 running: can't pull the image", Outcome: orchestrator.Failed},
+				{Step: orchestrator.RollingBack},
+				{Step: orchestrator.RollingBack, Outcome: orchestrator.Done},
+			},
+			err:  errors.New("shop isn't ready"),
+			want: "✓ Applying shop\n✗ Waiting for shop to be ready\n    ✓ web     1 of 1 running\n    ✗ worker  0 of 1 running: can't pull the image\n✓ Rolling back shop\n",
+		},
+		"wait failure with failed rollback": {
+			events: []orchestrator.Progress{
+				{Step: orchestrator.Applying},
+				{Step: orchestrator.WaitingForReady},
+				{Step: orchestrator.WaitingForReady, Item: "web", State: "0 of 1 running: exited with code 1, restarted 2 times", Outcome: orchestrator.Failed},
+				{Step: orchestrator.RollingBack},
+				{Step: orchestrator.RollingBack, Outcome: orchestrator.Failed},
+			},
+			err:  errors.New("shop isn't ready; rolling back failed"),
+			want: "✓ Applying shop\n✗ Waiting for shop to be ready\n    ✗ web  0 of 1 running: exited with code 1, restarted 2 times\n✗ Rolling back shop\n",
+		},
+		"apply failure with clean rollback": {
+			events: []orchestrator.Progress{
+				{Step: orchestrator.Applying},
+				{Step: orchestrator.RollingBack},
+				{Step: orchestrator.RollingBack, Outcome: orchestrator.Done},
+			},
+			err:  errors.New("applying shop's objects failed"),
+			want: "✗ Applying shop\n✓ Rolling back shop\n",
+		},
+		"first deploy failure without rollback": {
+			events: []orchestrator.Progress{
+				{Step: orchestrator.Applying},
+				{Step: orchestrator.WaitingForReady},
+				{Step: orchestrator.WaitingForReady, Item: "web", State: "0 of 1 running: can't pull the image", Outcome: orchestrator.Failed},
+			},
+			err:  errors.New("shop isn't ready"),
+			want: "✓ Applying shop\n✗ Waiting for shop to be ready\n    ✗ web  0 of 1 running: can't pull the image\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var out lockedBuffer
+			r := tui.New(&out, tui.Options{Terminal: true})
+			tell, end := telling(r, deployLabel)
+			for _, ev := range tc.events {
+				tell(ev)
+			}
+			end(tc.err)
+			r.Close()
+			out.mu.Lock()
+			got := screenOf(out.b.String())
+			out.mu.Unlock()
+			if got != tc.want {
+				t.Errorf("terminal shows:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("telling ignores step outcomes before a step starts and handles concurrent progress", func(t *testing.T) {
+		t.Parallel()
+		var out lockedBuffer
+		r := tui.New(&out, tui.Options{})
+		tell, end := telling(r, deployLabel)
+		tell(orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Done})
+		tell(orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Failed})
+		tell(orchestrator.Progress{Step: orchestrator.Applying})
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: "web", State: "0 of 1 running"})
+			})
+		}
+		wg.Wait()
+		tell(orchestrator.Progress{Step: orchestrator.RollingBack})
+		tell(orchestrator.Progress{Step: orchestrator.RollingBack, State: "deployment web: 0 of 1 replicas are updated and available"})
+		tell(orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Done})
+		end(errors.New("failed"))
+		r.Close()
+	})
+}
+
+func TestDeployRollbackAndSecondInterruptOnRealTerminal(t *testing.T) {
+	const hidden, shown = "\x1b[?25l", "\x1b[?25h"
+	ref := model.AppRef{Project: "acme", Environment: "main", Name: "shop"}
+
+	for name, failRb := range map[string]error{
+		"clean rollback":  nil,
+		"failed rollback": errors.New("rollback failed"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster, home := deployingProd(t)
+			appIn(t, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 8080\n")
+			if err := New(fakeEnvFor(cluster, home, &bytes.Buffer{})).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+				t.Fatalf("v1 deploy: %v", err)
+			}
+			if err := os.WriteFile("deploy.yaml", []byte("name: shop\nproject: acme\nenvironment: main\ncontainers:\n  web:\n    image: nginx:2\n    port: 8080\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cluster.orch.FailRollout = map[model.AppRef]error{ref: errors.New("rollout failed")}
+			if failRb != nil {
+				cluster.orch.FailRollback = map[model.AppRef]error{ref: failRb}
+			}
+			var stdout bytes.Buffer
+			env := fakeEnvFor(cluster, home, &stdout)
+			written := onTerminal(t, func(stderr *os.File, _ func() string) {
+				env.Stderr = stderr
+				_ = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+			})
+			screen := screenOf(written)
+			if stdout.Len() != 0 {
+				t.Errorf("failed update printed stdout %q", stdout.String())
+			}
+			wantRb := "✓ Rolling back shop"
+			if failRb != nil {
+				wantRb = "✗ Rolling back shop"
+			}
+			if !strings.Contains(screen, "✗ Waiting for shop to be ready") || !strings.Contains(screen, wantRb) {
+				t.Errorf("terminal shows:\n%s\nwant failed wait and %q", screen, wantRb)
+			}
+			if strings.LastIndex(written, shown) < strings.LastIndex(written, hidden) {
+				t.Error("the cursor is left hidden")
+			}
+		})
+	}
+
+	t.Run("second interrupt during rollback exits immediately and restores cursor", func(t *testing.T) {
+		cluster, home := deployingProd(t)
+		appIn(t, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 8080\n")
+		if err := New(fakeEnvFor(cluster, home, &bytes.Buffer{})).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+			t.Fatalf("v1 deploy: %v", err)
+		}
+		if err := os.WriteFile("deploy.yaml", []byte("name: shop\nproject: acme\nenvironment: main\ncontainers:\n  web:\n    image: nginx:2\n    port: 8080\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		inWait := make(chan struct{})
+		inRollback := make(chan struct{})
+		releaseRollback := make(chan struct{})
+
+		env := fakeEnvFor(cluster, home, &bytes.Buffer{})
+		env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
+			return hangingRollback{
+				Orchestrator: cluster.orchestrator(h),
+				inWait:       inWait,
+				inRollback:   inRollback,
+				release:      releaseRollback,
+			}
+		}
+
+		exited := make(chan int, 1)
+		var captured string
+		onTerminal(t, func(stderr *os.File, so func() string) {
+			env.Stderr = stderr
+			env.Exit = func(code int) { exited <- code }
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+			}()
+			<-inWait
+			_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+			<-inRollback
+			_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+			select {
+			case code := <-exited:
+				if code != 130 {
+					t.Errorf("second interrupt exit code = %d, want 130", code)
+				}
+				time.Sleep(200 * time.Millisecond)
+				captured = so()
+			case <-time.After(10 * time.Second):
+				t.Error("second interrupt did not exit immediately")
+			}
+			close(releaseRollback)
+			<-done
+		})
+		screen := screenOf(captured)
+		if !strings.Contains(screen, "✗ Waiting for shop to be ready") || !strings.Contains(screen, "✗ Rolling back shop") {
+			t.Errorf("terminal shows:\n%s\nwant failed wait and failed rollback", screen)
+		}
+		if strings.LastIndex(captured, shown) < strings.LastIndex(captured, hidden) {
+			t.Error("the cursor is left hidden after second interrupt")
+		}
+	})
+}
+
+type hangingRollback struct {
+	orchestrator.Orchestrator
+	inWait     chan struct{}
+	inRollback chan struct{}
+	release    chan struct{}
+}
+
+func (h hangingRollback) Deploy(ctx context.Context, _ model.App, tell func(orchestrator.Progress)) error {
+	tell(orchestrator.Progress{Step: orchestrator.Applying})
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: "web", State: "0 of 1 running: starting"})
+	close(h.inWait)
+	<-ctx.Done()
+	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: "web", State: "0 of 1 running: starting", Outcome: orchestrator.Failed})
+	tell(orchestrator.Progress{Step: orchestrator.RollingBack})
+	close(h.inRollback)
+	<-h.release
+	return context.Cause(ctx)
+}
+
 func TestItemsToldOnAStepFromManyGoroutinesAreEachOneItem(t *testing.T) {
 	t.Parallel()
 	var out lockedBuffer

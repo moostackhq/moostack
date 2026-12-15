@@ -251,6 +251,8 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 			fmt.Fprintf(w, `{"gitVersion":%q}`, K3sVersion)
 		case "/api/v1/nodes":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"node1"}}]}`)
+		case "/api/v1/namespaces":
+			io.WriteString(w, `{"apiVersion":"v1","kind":"NamespaceList","items":[]}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)

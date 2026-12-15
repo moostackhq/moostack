@@ -2378,3 +2378,89 @@ containers:
 		t.Errorf("deploy zero touched orchestrator: %v", c.orch.made("")[callsBefore:])
 	}
 }
+
+func TestDeployRollbackGoldenAndFirstDeployNoRollback(t *testing.T) {
+	c, home := deployingProd(t)
+	appIn(t, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 8080\n")
+	ref := model.AppRef{Project: "acme", Environment: "main", Name: "shop"}
+
+	c.orch.FailRollout = map[model.AppRef]error{ref: errors.New("shop isn't ready: container web: ImagePullBackOff")}
+	var firstOut, firstErr bytes.Buffer
+	env := fakeEnvFor(c, home, &firstOut)
+	env.Stderr = &firstErr
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	if err == nil || !strings.Contains(err.Error(), "ImagePullBackOff") {
+		t.Fatalf("failed first deploy = %v, want ImagePullBackOff", err)
+	}
+	if strings.Contains(firstErr.String(), "Rolling back") {
+		t.Errorf("failed first deploy should not show Rolling back:\n%s", firstErr.String())
+	}
+
+	c.orch.FailRollout = nil
+	var okOut, okErr bytes.Buffer
+	env = fakeEnvFor(c, home, &okOut)
+	env.Stderr = &okErr
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+		t.Fatalf("clean deploy v1: %v", err)
+	}
+	if strings.Contains(okErr.String(), "Rolling back") {
+		t.Errorf("happy-path deploy showed Rolling back:\n%s", okErr.String())
+	}
+
+	if err := os.WriteFile("deploy.yaml", []byte("name: shop\nproject: acme\nenvironment: main\ncontainers:\n  web:\n    image: nginx:broken\n    port: 8080\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.orch.FailRollout = map[model.AppRef]error{ref: errors.New("shop isn't ready: container web: ImagePullBackOff")}
+	var updOut, updErr bytes.Buffer
+	env = fakeEnvFor(c, home, &updOut)
+	env.Stderr = &updErr
+	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	if err == nil || !strings.Contains(err.Error(), "ImagePullBackOff") {
+		t.Fatalf("failed update deploy = %v, want ImagePullBackOff", err)
+	}
+	if updOut.Len() != 0 {
+		t.Errorf("failed update printed stdout %q, want empty", updOut.String())
+	}
+	golden(t, "deploy-rollback.golden", updErr.String())
+
+	c.orch.FailRollback = map[model.AppRef]error{ref: errors.New("rolling back shop: timeout")}
+	var failRbOut, failRbErr bytes.Buffer
+	env = fakeEnvFor(c, home, &failRbOut)
+	env.Stderr = &failRbErr
+	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	if err == nil || !strings.Contains(err.Error(), "ImagePullBackOff") || !strings.Contains(err.Error(), "rolling back shop: timeout") {
+		t.Fatalf("failed rollback deploy = %v, want joined rollout and rollback errors", err)
+	}
+	if failRbOut.Len() != 0 {
+		t.Errorf("failed rollback printed stdout %q, want empty", failRbOut.String())
+	}
+	if !strings.Contains(failRbErr.String(), "Rolling back shop...") {
+		t.Errorf("failed rollback stderr missing Rolling back shop...:\n%s", failRbErr.String())
+	}
+
+	c.orch.FailRollout = nil
+	c.orch.FailRollback = nil
+	var sawLockChan bool
+	var sawLockSurviveWithoutCancel bool
+	c.orch.onDeploy = func(ctx context.Context) error {
+		ch := orchestrator.LockLost(ctx)
+		sawLockChan = ch != nil
+		sawLockSurviveWithoutCancel = orchestrator.LockLost(context.WithoutCancel(ctx)) == ch && ch != nil
+		c.lock.Close()
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}
+	var lockOut, lockErr bytes.Buffer
+	env = fakeEnvFor(c, home, &lockOut)
+	env.Stderr = &lockErr
+	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	if !errors.Is(err, orchestrator.ErrLockLost) {
+		t.Fatalf("lock-lost deploy = %v, want ErrLockLost", err)
+	}
+	if !sawLockChan || !sawLockSurviveWithoutCancel {
+		t.Errorf("hold() did not attach WithLock channel surviving WithoutCancel (saw=%v, survived=%v)", sawLockChan, sawLockSurviveWithoutCancel)
+	}
+	if strings.Contains(lockErr.String(), "Rolling back") {
+		t.Errorf("lock-lost deploy emitted Rolling back:\n%s", lockErr.String())
+	}
+}

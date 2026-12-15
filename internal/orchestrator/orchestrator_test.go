@@ -1,6 +1,7 @@
 package orchestrator_test
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"slices"
@@ -138,4 +139,54 @@ func FuzzADeployAndADomainTakeTheSameDefaultHosts(f *testing.F) {
 			t.Fatalf("%q's %q under %q: DefaultHostUnder gives %q, the app's default host is %q", app, route, domain, host, deployed.RouteHost(deployed.Routes[0]))
 		}
 	})
+}
+
+func TestWithLockAndIsLockLost(t *testing.T) {
+	t.Parallel()
+	base := context.Background()
+	if orchestrator.LockLost(base) != nil {
+		t.Fatal("LockLost(background) != nil")
+	}
+	if orchestrator.LockLost(orchestrator.WithLock(base, nil)) != nil {
+		t.Fatal("WithLock(ctx, nil) returned non-nil channel")
+	}
+
+	lost := make(chan struct{})
+	ctx := orchestrator.WithLock(base, lost)
+	if orchestrator.LockLost(ctx) != lost {
+		t.Fatal("LockLost did not return attached channel")
+	}
+	detached := context.WithoutCancel(ctx)
+	if orchestrator.LockLost(detached) != lost {
+		t.Fatal("LockLost did not survive context.WithoutCancel")
+	}
+	if orchestrator.IsLockLost(ctx, nil) {
+		t.Fatal("IsLockLost true while channel open")
+	}
+	otherErr := errors.New("other")
+	if orchestrator.IsLockLost(ctx, otherErr) {
+		t.Fatal("IsLockLost true for unrelated error")
+	}
+	if !orchestrator.IsLockLost(ctx, orchestrator.ErrLockLost) {
+		t.Fatal("IsLockLost false for ErrLockLost error")
+	}
+
+	cancelCtx, cancel := context.WithCancelCause(base)
+	cancel(orchestrator.ErrLockLost)
+	if !orchestrator.IsLockLost(cancelCtx, otherErr) {
+		t.Fatal("IsLockLost false for ErrLockLost context cause")
+	}
+
+	otherCancelCtx, cancelOther := context.WithCancelCause(ctx)
+	cancelOther(otherErr)
+	if orchestrator.IsLockLost(otherCancelCtx, otherErr) {
+		t.Fatal("IsLockLost true for unrelated cancel cause with open channel")
+	}
+	close(lost)
+	if !orchestrator.IsLockLost(otherCancelCtx, otherErr) {
+		t.Fatal("IsLockLost false after lock channel closed")
+	}
+	if !orchestrator.IsLockLost(detached, nil) {
+		t.Fatal("IsLockLost false on WithoutCancel after lock channel closed")
+	}
 }

@@ -59,6 +59,7 @@ metadata:
   name: worker
   namespace: acme-prod-plain
 spec:
+  progressDeadlineSeconds: 300
   replicas: 1
   selector:
     matchLabels:
