@@ -1,6 +1,8 @@
 package filelock_test
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -184,5 +186,34 @@ func TestLockModeMultiProcessExclusionAndCrashRecovery(t *testing.T) {
 	}
 	if err := p2.Wait(); err != nil {
 		t.Fatalf("process 2 exit: %v", err)
+	}
+}
+
+func TestLockModeContextCancellationAndSymlinkRefusal(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "ctx.lock")
+
+	unlock, err := filelock.LockModeContext(t.Context(), lockPath, 0o600)
+	if err != nil {
+		t.Fatalf("LockModeContext: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+	defer cancel()
+	if _, err := filelock.LockModeContext(ctx, lockPath, 0o600); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("contended LockModeContext = %v, want DeadlineExceeded", err)
+	}
+	unlock()
+
+	outside := filepath.Join(t.TempDir(), "outside.lock")
+	symPath := filepath.Join(dir, "sym.lock")
+	if err := os.Symlink(outside, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := filelock.LockModeContext(t.Context(), symPath, 0o600); err == nil {
+		t.Fatal("LockModeContext followed symlink")
+	}
+	if _, err := os.Stat(outside); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink target was created: %v", err)
 	}
 }

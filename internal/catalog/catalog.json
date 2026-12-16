@@ -1,0 +1,97 @@
+{
+  "schema": 1,
+  "serial": 1,
+  "published_at": "2026-12-16T00:00:00Z",
+  "components": {
+    "k3s": {
+      "default": "v1.37.2+k3s1",
+      "versions": {
+        "v1.37.2+k3s1": {
+          "min_mooctl": "v0.1.0",
+          "manifest_schema": 1,
+          "install_script_sha256": "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b",
+          "sha256": {
+            "amd64": "0000000000000000000000000000000000000000000000000000000000000001",
+            "arm64": "0000000000000000000000000000000000000000000000000000000000000002"
+          }
+        }
+      }
+    },
+    "zot": {
+      "default": "v2.1.23",
+      "versions": {
+        "v2.1.23": {
+          "min_mooctl": "v0.1.0",
+          "manifest_schema": 1,
+          "sha256": {
+            "amd64": "8a6e77686bc0e7751766c49828cff6c66b115c854d350c9d936b855463f6c973",
+            "arm64": "931d687899cc4b1fcad4c026d2792df6132e6de1b2f329aa730dccee14ec0395"
+          }
+        }
+      }
+    },
+    "console": {
+      "default": "v0.1.0",
+      "versions": {
+        "v0.1.0": {
+          "min_mooctl": "v0.1.0",
+          "manifest_schema": 1,
+          "image": "ghcr.io/moostackhq/console:v0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000003"
+        }
+      }
+    },
+    "cert_manager": {
+      "default": "v1.21.3",
+      "versions": {
+        "v1.21.3": {
+          "min_mooctl": "v0.1.0",
+          "manifest_schema": 1,
+          "chart": "oci://quay.io/jetstack/charts/cert-manager@sha256:e482675aec32862d323a9218293ff7de81192337998615e4378c56498473f240",
+          "images": {
+            "controller": "sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc",
+            "webhook": "sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458",
+            "cainjector": "sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f",
+            "acmesolver": "sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7",
+            "startupapicheck": "sha256:1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1"
+          }
+        }
+      }
+    },
+    "metrics_server": {
+      "default": "v0.9.0",
+      "versions": {
+        "v0.9.0": {
+          "min_mooctl": "v0.1.0",
+          "manifest_schema": 1,
+          "image": "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:0000000000000000000000000000000000000000000000000000000000000004"
+        }
+      }
+    },
+    "hetzner_csi": {
+      "default": "v2.25.0",
+      "versions": {
+        "v2.25.0": {
+          "min_mooctl": "v0.1.0",
+          "manifest_schema": 1,
+          "images": {
+            "driver": "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:0000000000000000000000000000000000000000000000000000000000000005",
+            "attacher": "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:0000000000000000000000000000000000000000000000000000000000000006",
+            "provisioner": "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:0000000000000000000000000000000000000000000000000000000000000007",
+            "resizer": "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:0000000000000000000000000000000000000000000000000000000000000008",
+            "node_driver_registrar": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:0000000000000000000000000000000000000000000000000000000000000009",
+            "livenessprobe": "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:000000000000000000000000000000000000000000000000000000000000000a"
+          }
+        }
+      }
+    },
+    "railpack_frontend": {
+      "versions": {
+        "0.43.0": {
+          "min_mooctl": "v0.1.0",
+          "manifest_schema": 1,
+          "image": "ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc"
+        }
+      }
+    }
+  }
+}

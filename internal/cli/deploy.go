@@ -21,6 +21,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/buildx"
+	"github.com/moostackhq/moostack/internal/catalog"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/model"
@@ -779,12 +780,6 @@ func buildError(app, arch, dockerArch string, err error) error {
 	return fmt.Errorf("building %s for linux/%s: %w", app, arch, err)
 }
 
-const railpackFrontend = "ghcr.io/railwayapp/railpack-frontend"
-
-var railpackFrontendDigests = map[string]string{
-	"0.43.0": "sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc",
-}
-
 var railpackVersion = regexp.MustCompile(`v?([0-9]+\.[0-9]+\.[0-9]+)`)
 
 func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[string]string, error) {
@@ -800,11 +795,22 @@ func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[st
 	if m == nil {
 		return "", nil, fmt.Errorf("%s --version printed no version: %q", railpack, strings.TrimSpace(string(out)))
 	}
-	digest, ok := railpackFrontendDigests[m[1]]
-	if !ok {
-		return "", nil, fmt.Errorf("railpack is %s; mooctl builds with Railpack %s", m[1], strings.Join(slices.Sorted(maps.Keys(railpackFrontendDigests)), ", "))
+	loaded, err := loadActiveCatalog(env)
+	if err != nil {
+		return "", nil, err
 	}
-	frontend := railpackFrontend + ":v" + m[1] + "@" + digest
+	mooctlVer := env.buildInfo().Version
+	frontend, err := loaded.Catalog.RailpackFrontend(m[1], mooctlVer)
+	if err != nil {
+		if errors.Is(err, catalog.ErrVersionNotFound) {
+			supported := loaded.Catalog.CompatibleRailpackVersions(mooctlVer)
+			if len(supported) > 0 {
+				return "", nil, fmt.Errorf("railpack is %s; the active component catalog supports Railpack %s; run mooctl catalog update to check for newer Railpack support", m[1], strings.Join(supported, ", "))
+			}
+			return "", nil, fmt.Errorf("railpack is %s; no compatible Railpack frontend is in the active component catalog; run mooctl catalog update or upgrade mooctl", m[1])
+		}
+		return "", nil, err
+	}
 	plan := filepath.Join(tmp, "railpack-plan.json")
 	prepare := exec.CommandContext(ctx, railpack, "prepare", dir, "--plan-out", plan, "--info-out", filepath.Join(tmp, "railpack-info.json"))
 	var stderr bytes.Buffer

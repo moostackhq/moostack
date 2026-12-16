@@ -11,3 +11,7 @@ import (
 func lockExclusive(*os.File) error {
 	return errors.New("this system has no file locks")
 }
+
+func tryLockExclusive(*os.File) error {
+	return errors.New("this system has no file locks")
+}

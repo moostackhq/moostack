@@ -1,0 +1,253 @@
+$ mooctl catalog
+source:     embedded
+serial:     1
+published:  2026-12-16T00:00:00Z
+
+components:
+  k3s                default: v1.37.2+k3s1   versions: v1.37.2+k3s1
+  zot                default: v2.1.23        versions: v2.1.23
+  console            default: v0.1.0         versions: v0.1.0
+  cert_manager       default: v1.21.3        versions: v1.21.3
+  metrics_server     default: v0.9.0         versions: v0.9.0
+  hetzner_csi        default: v2.25.0        versions: v2.25.0
+  railpack_frontend  versions: 0.43.0
+$ mooctl catalog show
+source:     embedded
+serial:     1
+published:  2026-12-16T00:00:00Z
+
+components:
+  k3s                default: v1.37.2+k3s1   versions: v1.37.2+k3s1
+  zot                default: v2.1.23        versions: v2.1.23
+  console            default: v0.1.0         versions: v0.1.0
+  cert_manager       default: v1.21.3        versions: v1.21.3
+  metrics_server     default: v0.9.0         versions: v0.9.0
+  hetzner_csi        default: v2.25.0        versions: v2.25.0
+  railpack_frontend  versions: 0.43.0
+$ mooctl catalog --json
+{
+  "source": "embedded",
+  "serial": 1,
+  "published_at": "2026-12-16T00:00:00Z",
+  "components": [
+    {
+      "name": "k3s",
+      "default": "v1.37.2+k3s1",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v1.37.2+k3s1"
+      ]
+    },
+    {
+      "name": "zot",
+      "default": "v2.1.23",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v2.1.23"
+      ]
+    },
+    {
+      "name": "console",
+      "default": "v0.1.0",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v0.1.0"
+      ]
+    },
+    {
+      "name": "cert_manager",
+      "default": "v1.21.3",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v1.21.3"
+      ]
+    },
+    {
+      "name": "metrics_server",
+      "default": "v0.9.0",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v0.9.0"
+      ]
+    },
+    {
+      "name": "hetzner_csi",
+      "default": "v2.25.0",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v2.25.0"
+      ]
+    },
+    {
+      "name": "railpack_frontend",
+      "compatible_versions": [
+        "0.43.0"
+      ]
+    }
+  ]
+}
+$ mooctl catalog show --json
+{
+  "source": "embedded",
+  "serial": 1,
+  "published_at": "2026-12-16T00:00:00Z",
+  "components": [
+    {
+      "name": "k3s",
+      "default": "v1.37.2+k3s1",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v1.37.2+k3s1"
+      ]
+    },
+    {
+      "name": "zot",
+      "default": "v2.1.23",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v2.1.23"
+      ]
+    },
+    {
+      "name": "console",
+      "default": "v0.1.0",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v0.1.0"
+      ]
+    },
+    {
+      "name": "cert_manager",
+      "default": "v1.21.3",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v1.21.3"
+      ]
+    },
+    {
+      "name": "metrics_server",
+      "default": "v0.9.0",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v0.9.0"
+      ]
+    },
+    {
+      "name": "hetzner_csi",
+      "default": "v2.25.0",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v2.25.0"
+      ]
+    },
+    {
+      "name": "railpack_frontend",
+      "compatible_versions": [
+        "0.43.0"
+      ]
+    }
+  ]
+}
+$ mooctl catalog update
+[stderr]
+Updating component catalog...
+[stdout]
+Updated component catalog to serial 2 (published 2026-12-17T00:00:00Z).
+Changes:
+  console: default v0.1.0 -> v0.1.1
+  console: added v0.1.1
+  console: added v0.2.0
+  metrics_server: added v1.0.0
+  railpack_frontend: added 0.44.0
+$ mooctl catalog (cached)
+source:     cached
+serial:     2
+published:  2026-12-17T00:00:00Z
+key_id:     test-key-1
+
+components:
+  k3s                default: v1.37.2+k3s1   versions: v1.37.2+k3s1
+  zot                default: v2.1.23        versions: v2.1.23
+  console            default: v0.1.1         versions: v0.1.0, v0.1.1
+  cert_manager       default: v1.21.3        versions: v1.21.3
+  metrics_server     default: v0.9.0         versions: v0.9.0
+  hetzner_csi        default: v2.25.0        versions: v2.25.0
+  railpack_frontend  versions: 0.43.0, 0.44.0
+
+Note: some newer catalog versions require a newer mooctl; upgrade mooctl to use them.
+$ mooctl catalog show --json (cached)
+{
+  "source": "cached",
+  "serial": 2,
+  "published_at": "2026-12-17T00:00:00Z",
+  "key_id": "test-key-1",
+  "components": [
+    {
+      "name": "k3s",
+      "default": "v1.37.2+k3s1",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v1.37.2+k3s1"
+      ]
+    },
+    {
+      "name": "zot",
+      "default": "v2.1.23",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v2.1.23"
+      ]
+    },
+    {
+      "name": "console",
+      "default": "v0.1.1",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v0.1.0",
+        "v0.1.1"
+      ],
+      "incompatible_versions": [
+        "v0.2.0"
+      ]
+    },
+    {
+      "name": "cert_manager",
+      "default": "v1.21.3",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v1.21.3"
+      ]
+    },
+    {
+      "name": "metrics_server",
+      "default": "v0.9.0",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v0.9.0"
+      ],
+      "incompatible_versions": [
+        "v1.0.0"
+      ]
+    },
+    {
+      "name": "hetzner_csi",
+      "default": "v2.25.0",
+      "default_compatible": true,
+      "compatible_versions": [
+        "v2.25.0"
+      ]
+    },
+    {
+      "name": "railpack_frontend",
+      "compatible_versions": [
+        "0.43.0",
+        "0.44.0"
+      ]
+    }
+  ]
+}
+$ mooctl catalog update (repeat)
+[stderr]
+Updating component catalog...
+[stdout]
+Component catalog is already up to date (serial 2, published 2026-12-17T00:00:00Z).
