@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1353,6 +1352,10 @@ func executeClusterReconcile(
 	if plan.AddCP != nil {
 		node := plan.AddCP.Node
 		r.Say("Adding %s to %s (%s, %s, %d MiB, %s)", node.Name, d.Cluster.Ref, roleName(true), node.Architecture, node.MemoryMiB, node.PrivateAddress)
+		releaseURL, err := consoleReleaseURL(env)
+		if err != nil {
+			return nil, partialErr(err)
+		}
 		downloading := r.Step("Downloading the console")
 		tmpDir, err := os.MkdirTemp("", "mooctl-console-")
 		if err != nil {
@@ -1360,7 +1363,7 @@ func executeClusterReconcile(
 			return nil, partialErr(err)
 		}
 		client := &http.Client{Timeout: 10 * time.Minute}
-		console, err := release.Fetch(ctx, client, cmp.Or(env.Release, release.URL(commit)), "console-linux-"+node.Architecture+".tar", tmpDir, downloading.Progress)
+		console, err := release.Fetch(ctx, client, releaseURL, "console-linux-"+node.Architecture+".tar", tmpDir, downloading.Progress)
 		if err != nil {
 			downloading.Fail()
 			os.RemoveAll(tmpDir)
@@ -1782,4 +1785,14 @@ func reconcileDomainStage(ctx context.Context, r *tui.Report, orch orchestrator.
 		return err
 	}
 	return nil
+}
+
+func consoleReleaseURL(env Env) (string, error) {
+	if env.ReleaseSet && env.Release == "" {
+		return "", errors.New("MOOCTL_RELEASE_URL is set to nothing; unset it, or give a release URL")
+	}
+	if env.Release != "" {
+		return env.Release, nil
+	}
+	return release.URL(env.buildInfo().ReleaseCommit()), nil
 }

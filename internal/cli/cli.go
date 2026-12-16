@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/appfile"
+	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/filelock"
 	"github.com/moostackhq/moostack/internal/gitrepo"
@@ -25,8 +27,6 @@ import (
 	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
-
-var commit string
 
 type Env struct {
 	Home             string
@@ -45,38 +45,46 @@ type Env struct {
 	Lookup           func(ctx context.Context, host string) ([]netip.Addr, error)
 	Root             string
 	Release          string
+	ReleaseSet       bool
+	BuildInfo        *buildinfo.Info
 	Connect          func(ctx context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error)
 	Orchestrator     func(host orchestrator.Host) orchestrator.Orchestrator
+	envErr           error
 }
 
 func OSEnv() (Env, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return Env{}, err
+	home, homeErr := os.UserHomeDir()
+	var username string
+	var userErr error
+	if u, err := user.Current(); err == nil {
+		username = u.Username
+	} else {
+		userErr = err
 	}
-	u, err := user.Current()
-	if err != nil {
-		return Env{}, err
-	}
+	releaseURL, releaseSet := os.LookupEnv("MOOCTL_RELEASE_URL")
 	return Env{
-		Home:      home,
-		LocalUser: u.Username,
-		Stdin:     os.Stdin,
-		Stdout:    os.Stdout,
-		Stderr:    os.Stderr,
-		Terminal:  terminal.Open,
-		Exit:      os.Exit,
-		Release:   os.Getenv("MOOCTL_RELEASE_URL"),
-		Browser:   openBrowser,
+		Home:       home,
+		LocalUser:  username,
+		Stdin:      os.Stdin,
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
+		Terminal:   terminal.Open,
+		Exit:       os.Exit,
+		Release:    releaseURL,
+		ReleaseSet: releaseSet,
+		Browser:    openBrowser,
+		envErr:     cmp.Or(homeErr, userErr),
 	}, nil
 }
 
 func New(env Env) *cli.Command {
-	return &cli.Command{
-		Name:      "mooctl",
-		Usage:     "operate a Moostack cluster",
-		Writer:    env.Stdout,
-		ErrWriter: env.Stderr,
+	var root *cli.Command
+	root = &cli.Command{
+		Name:        "mooctl",
+		Usage:       "operate a Moostack cluster",
+		HideVersion: true,
+		Writer:      env.Stdout,
+		ErrWriter:   env.Stderr,
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:    "cluster",
@@ -93,6 +101,24 @@ func New(env Env) *cli.Command {
 				Usage: "the private key file to read the secret store with, instead of ~/.config/moostack/keys.txt and ~/.ssh (env: MOOCTL_KEY_FILE; inline key: MOOCTL_KEY)",
 			},
 		},
+		Before: func(ctx context.Context, cmd *cli.Command) (context.Context, error) {
+			if env.envErr != nil {
+				if arg := cmd.Args().First(); arg != "" && arg != "version" && arg != "help" && arg != "h" && cmd.Command(arg) != nil {
+					return ctx, env.envErr
+				}
+			}
+			return ctx, nil
+		},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			if cmd.Bool("version") {
+				_, err := fmt.Fprintln(env.Stdout, env.buildInfo().Line("mooctl"))
+				return err
+			}
+			if arg := cmd.Args().First(); arg != "" {
+				return fmt.Errorf("unknown command %q; see --help", arg)
+			}
+			return cli.ShowRootCommandHelp(cmd)
+		},
 		Commands: append([]*cli.Command{
 			clusterCommand(env),
 			secretCommand(env),
@@ -100,8 +126,53 @@ func New(env Env) *cli.Command {
 			logsCommand(env),
 			execCommand(env),
 			consoleCommand(env),
+			versionCommand(env),
 		}, devCommands(env)...),
 	}
+	root.Flags = append(root.Flags, &versionFlag{
+		BoolFlag: &cli.BoolFlag{
+			Name:        "version",
+			Usage:       "print the version",
+			HideDefault: true,
+			Local:       true,
+		},
+		root: root,
+	})
+	setUsageErrorHandler(root)
+	return root
+}
+
+type versionFlag struct {
+	*cli.BoolFlag
+	root *cli.Command
+}
+
+func (f *versionFlag) PostParse() error {
+	if err := f.BoolFlag.PostParse(); err != nil {
+		return err
+	}
+	if f.root.Bool("version") && f.root.NArg() > 0 {
+		return errors.New("--version cannot be used with a command or arguments; run mooctl --version")
+	}
+	return nil
+}
+
+func setUsageErrorHandler(cmd *cli.Command) {
+	if cmd.OnUsageError == nil {
+		cmd.OnUsageError = func(_ context.Context, _ *cli.Command, err error, _ bool) error {
+			return err
+		}
+	}
+	for _, sub := range cmd.Commands {
+		setUsageErrorHandler(sub)
+	}
+}
+
+func (e Env) buildInfo() buildinfo.Info {
+	if e.BuildInfo != nil {
+		return *e.BuildInfo
+	}
+	return buildinfo.Current()
 }
 
 var devCommands = func(Env) []*cli.Command { return nil }

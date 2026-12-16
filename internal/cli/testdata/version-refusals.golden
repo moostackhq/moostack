@@ -1,0 +1,30 @@
+$ mooctl -v
+Error: flag provided but not defined: -v
+$ mooctl deploy --version
+Error: flag provided but not defined: -version
+$ mooctl version --version
+Error: flag provided but not defined: -version
+$ mooctl version -v
+Error: flag provided but not defined: -v
+$ mooctl cluster --version
+Error: flag provided but not defined: -version
+$ mooctl --version deploy
+Error: --version cannot be used with a command or arguments; run mooctl --version
+$ mooctl --version deploy --help
+Error: --version cannot be used with a command or arguments; run mooctl --version
+$ mooctl --version deploy --unknown
+Error: --version cannot be used with a command or arguments; run mooctl --version
+$ mooctl --version version
+Error: --version cannot be used with a command or arguments; run mooctl --version
+$ mooctl --version version --help
+Error: --version cannot be used with a command or arguments; run mooctl --version
+$ mooctl --version extra
+Error: --version cannot be used with a command or arguments; run mooctl --version
+$ mooctl --version -- extra
+Error: --version cannot be used with a command or arguments; run mooctl --version
+$ mooctl version --short --json
+Error: --short and --json cannot be used together; pick one
+$ mooctl version extra
+Error: mooctl version takes 0 arguments, not 1; see --help
+$ mooctl version -- extra
+Error: mooctl version takes 0 arguments, not 1; see --help

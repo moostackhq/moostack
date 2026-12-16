@@ -1,0 +1,15 @@
+NAME:
+   mooctl version - print build and version metadata
+
+USAGE:
+   mooctl version [options]
+
+OPTIONS:
+   --short     print only the bare version string
+   --json      print version metadata as JSON
+   --help, -h  show help
+
+GLOBAL OPTIONS:
+   --cluster string, -c string  the cluster ref, name or prefix/name; without it, the active cluster
+   --dir string, -C string      the cluster directory, instead of the one the cluster ref names (env: MOOCTL_DIR)
+   --key string                 the private key file to read the secret store with, instead of ~/.config/moostack/keys.txt and ~/.ssh (env: MOOCTL_KEY_FILE; inline key: MOOCTL_KEY)

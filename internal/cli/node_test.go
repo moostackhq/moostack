@@ -26,6 +26,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -609,17 +610,42 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 		return []string{github + release + "/sha256sums.txt", github + release + "/console-linux-amd64.tar"}
 	}
 	for name, c := range map[string]struct {
-		commit string
-		set    bool
-		want   []string
+		info *buildinfo.Info
+		set  bool
+		want []string
 	}{
-		"built from a commit":                    {commit: built, want: files("edge-" + built)},
-		"built from none":                        {want: files("edge")},
-		"built from a commit, a release URL set": {commit: built, set: true},
-		"built from none, a release URL set":     {set: true},
+		"ci edge build": {
+			info: &buildinfo.Info{Version: "edge", Channel: buildinfo.ChannelEdge, Commit: built, Release: true},
+			want: files("edge-" + built),
+		},
+		"dirty ci edge build": {
+			info: &buildinfo.Info{Version: "edge", Channel: buildinfo.ChannelEdge, Commit: built, Dirty: true, Release: true},
+			want: files("edge"),
+		},
+		"local dev build with vcs commit": {
+			info: &buildinfo.Info{Version: "dev", Channel: buildinfo.ChannelDev, Commit: built, Release: false},
+			want: files("edge"),
+		},
+		"tagged release build": {
+			info: &buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Commit: built, Release: true},
+			want: files("edge"),
+		},
+		"built from none": {
+			info: &buildinfo.Info{Version: "dev", Channel: buildinfo.ChannelDev},
+			want: files("edge"),
+		},
+		"ci edge build, a release URL set": {
+			info: &buildinfo.Info{Version: "edge", Channel: buildinfo.ChannelEdge, Commit: built, Release: true},
+			set:  true,
+		},
+		"built from none, a release URL set": {
+			info: &buildinfo.Info{Version: "dev", Channel: buildinfo.ChannelDev},
+			set:  true,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fake, home := fakeProd(t)
+			fake.buildInfo = c.info
 			served, err := url.Parse(fake.release)
 			if err != nil {
 				t.Fatal(err)
@@ -638,8 +664,7 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 				r.URL.Scheme, r.URL.Host, r.URL.Path = served.Scheme, served.Host, served.Path+"/"+path.Base(r.URL.Path)
 				return transport.RoundTrip(r)
 			})
-			commit = c.commit
-			t.Cleanup(func() { http.DefaultTransport, commit = transport, "" })
+			t.Cleanup(func() { http.DefaultTransport = transport })
 
 			mustRun(t, fake, home, "cluster", "node-add", "root@h1")
 			if !slices.Equal(asked, c.want) {

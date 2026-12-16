@@ -41,6 +41,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 
+	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
@@ -78,6 +79,8 @@ type fakeCluster struct {
 	lastRegistryFiles                                           map[string]string
 	lastRegistryAddr                                            netip.Addr
 	release                                                     string
+	releaseSet                                                  bool
+	buildInfo                                                   *buildinfo.Info
 	downloads                                                   atomic.Int32
 	consoles                                                    map[string]string
 	consoleRuns                                                 string
@@ -1060,7 +1063,7 @@ func goArchOf(uname string) string {
 }
 
 func fakeEnvFor(c *fakeCluster, home string, out *bytes.Buffer) Env {
-	return Env{Home: home, ConfigDir: home + "/.config", CacheDir: home + "/.cache", LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, Orchestrator: c.orchestrator, Lookup: c.lookup}
+	return Env{Home: home, ConfigDir: home + "/.config", CacheDir: home + "/.cache", LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, ReleaseSet: c.releaseSet, BuildInfo: c.buildInfo, Orchestrator: c.orchestrator, Lookup: c.lookup}
 }
 
 func (c *fakeCluster) ingress(addr string) net.Conn {

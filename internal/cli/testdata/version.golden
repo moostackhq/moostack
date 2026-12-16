@@ -1,0 +1,132 @@
+== release ==
+$ mooctl --version
+mooctl v0.1.0 (abc1234)
+$ mooctl version
+version:  v0.1.0
+channel:  release
+commit:   abc1234567890abcdef1234567890abcdef12345
+date:     2026-12-16T10:00:00Z
+go:       go1.27.0
+platform: linux/amd64
+$ mooctl version --short
+v0.1.0
+$ mooctl version --json
+{
+  "version": "v0.1.0",
+  "channel": "release",
+  "commit": "abc1234567890abcdef1234567890abcdef12345",
+  "commit_time": "2026-12-16T10:00:00Z",
+  "dirty": false,
+  "go_version": "go1.27.0",
+  "platform": "linux/amd64"
+}
+== edge ==
+$ mooctl --version
+mooctl edge (abc1234)
+$ mooctl version
+version:  edge
+channel:  edge
+commit:   abc1234567890abcdef1234567890abcdef12345
+date:     2026-12-16T10:00:00Z
+go:       go1.27.0
+platform: linux/amd64
+$ mooctl version --short
+edge-abc1234
+$ mooctl version --json
+{
+  "version": "edge",
+  "channel": "edge",
+  "commit": "abc1234567890abcdef1234567890abcdef12345",
+  "commit_time": "2026-12-16T10:00:00Z",
+  "dirty": false,
+  "go_version": "go1.27.0",
+  "platform": "linux/amd64"
+}
+== dev-clean ==
+$ mooctl --version
+mooctl dev (abc1234)
+$ mooctl version
+version:  dev
+channel:  dev
+commit:   abc1234567890abcdef1234567890abcdef12345
+date:     2026-12-16T10:00:00Z
+go:       go1.27.0
+platform: linux/amd64
+$ mooctl version --short
+dev
+$ mooctl version --json
+{
+  "version": "dev",
+  "channel": "dev",
+  "commit": "abc1234567890abcdef1234567890abcdef12345",
+  "commit_time": "2026-12-16T10:00:00Z",
+  "dirty": false,
+  "go_version": "go1.27.0",
+  "platform": "linux/amd64"
+}
+== dev-dirty ==
+$ mooctl --version
+mooctl dev (abc1234, dirty)
+$ mooctl version
+version:  dev
+channel:  dev
+commit:   abc1234567890abcdef1234567890abcdef12345 (dirty)
+date:     2026-12-16T10:00:00Z
+go:       go1.27.0
+platform: linux/amd64
+$ mooctl version --short
+dev+dirty
+$ mooctl version --json
+{
+  "version": "dev",
+  "channel": "dev",
+  "commit": "abc1234567890abcdef1234567890abcdef12345",
+  "commit_time": "2026-12-16T10:00:00Z",
+  "dirty": true,
+  "go_version": "go1.27.0",
+  "platform": "linux/amd64"
+}
+== dev-no-vcs ==
+$ mooctl --version
+mooctl dev
+$ mooctl version
+version:  dev
+channel:  dev
+commit:   unknown
+date:     unknown
+go:       go1.27.0
+platform: linux/amd64
+$ mooctl version --short
+dev
+$ mooctl version --json
+{
+  "version": "dev",
+  "channel": "dev",
+  "commit": "",
+  "commit_time": "",
+  "dirty": false,
+  "go_version": "go1.27.0",
+  "platform": "linux/amd64"
+}
+== dev-dirty-no-vcs ==
+$ mooctl --version
+mooctl dev (dirty)
+$ mooctl version
+version:  dev
+channel:  dev
+commit:   unknown (dirty)
+date:     unknown
+go:       go1.27.0
+platform: linux/amd64
+$ mooctl version --short
+dev+dirty
+$ mooctl version --json
+{
+  "version": "dev",
+  "channel": "dev",
+  "commit": "",
+  "commit_time": "",
+  "dirty": true,
+  "go_version": "go1.27.0",
+  "platform": "linux/amd64"
+}

@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/console"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
@@ -57,7 +58,15 @@ func serve(ctx context.Context, args []string, stdout io.Writer, connect func() 
 	flags := flag.NewFlagSet("console", flag.ContinueOnError)
 	listen := flags.String("listen", ":8080", "the address to serve on")
 	socket := flags.String("socket", defaultTokenSocket, "the socket file to issue login tokens on")
+	version := flags.Bool("version", false, "print the version")
 	if help, err := parse(flags, args, stdout); help || err != nil {
+		return err
+	}
+	if *version {
+		if flags.NArg() != 0 {
+			return errors.New("console -version takes no arguments")
+		}
+		_, err := fmt.Fprintln(stdout, buildinfo.Current().Line("console"))
 		return err
 	}
 	if flags.NArg() != 0 {

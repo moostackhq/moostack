@@ -269,8 +269,12 @@ func TestConsoleRefusesArgumentsItDoesntKnowInOneLine(t *testing.T) {
 	}{
 		{[]string{"tokens"}, "console takes no arguments but token"},
 		{[]string{"-nothing"}, "flag provided but not defined: -nothing"},
+		{[]string{"-v"}, "flag provided but not defined: -v"},
+		{[]string{"-version", "extra"}, "console -version takes no arguments"},
 		{[]string{"token", "-socket", socket, "extra"}, "console token takes no arguments"},
 		{[]string{"token", "-nothing"}, "flag provided but not defined: -nothing"},
+		{[]string{"token", "-version"}, "flag provided but not defined: -version"},
+		{[]string{"token", "-v"}, "flag provided but not defined: -v"},
 	} {
 		var stdout bytes.Buffer
 		err := run(context.Background(), c.args, &stdout, fakeCluster)
@@ -303,6 +307,50 @@ func TestConsoleRefusesAnEmptyAddressAndASocketPathThatIsntAbsolute(t *testing.T
 		}
 	}
 }
+
+func TestVersionFlagPrintsBuildMetadataWithoutConnecting(t *testing.T) {
+	t.Parallel()
+	connect := func() (orchestrator.Reader, error) {
+		t.Fatal("console -version must not connect to the cluster")
+		return nil, nil
+	}
+	pattern := regexp.MustCompile(`^console (dev|v[0-9]+\.[0-9]+\.[0-9]+[^\s]*)( \(([0-9a-f]{7}(, dirty)?|dirty)\))?\n$`)
+	for _, args := range [][]string{{"-version"}, {"--version"}, {"-version", "-listen", "", "-socket", "relative"}} {
+		var stdout bytes.Buffer
+		if err := run(context.Background(), args, &stdout, connect); err != nil {
+			t.Fatalf("console %v: %v", args, err)
+		}
+		if !pattern.MatchString(stdout.String()) {
+			t.Errorf("console %v = %q, want match %s", args, stdout.String(), pattern)
+		}
+	}
+
+	var helpOut bytes.Buffer
+	if err := run(context.Background(), []string{"-version", "-h"}, &helpOut, connect); err != nil {
+		t.Fatalf("console -version -h: %v", err)
+	}
+	if !strings.Contains(helpOut.String(), "Usage of console:") {
+		t.Errorf("console -version -h = %q, want usage", helpOut.String())
+	}
+
+	writeErr := errors.New("broken pipe")
+	if err := run(context.Background(), []string{"-version"}, errWriter{err: writeErr}, connect); !errors.Is(err, writeErr) {
+		t.Errorf("console -version with failing stdout = %v, want %v", err, writeErr)
+	}
+
+	var errBuf bytes.Buffer
+	if code := command([]string{"-version", "extra"}, io.Discard, &errBuf, connect); code != 1 || errBuf.String() != "console: console -version takes no arguments\n" {
+		t.Errorf("console -version extra: code=%d stderr=%q", code, errBuf.String())
+	}
+	errBuf.Reset()
+	if code := command([]string{"-v"}, io.Discard, &errBuf, connect); code != 1 || errBuf.String() != "console: flag provided but not defined: -v\n" {
+		t.Errorf("console -v: code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func TestHelpPrintsTheFlagsWithTheirDefaults(t *testing.T) {
 	for name, args := range map[string][]string{"help.golden": {"-h"}, "token-help.golden": {"token", "-h"}} {
