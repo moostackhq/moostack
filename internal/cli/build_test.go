@@ -120,8 +120,8 @@ func TestDeployRunsTheBuildByDigestOnEveryArchitecture(t *testing.T) {
 	if got := strings.Fields(string(builds)); !slices.Equal(got, []string{"amd64", "arm64"}) {
 		t.Errorf("built for %v", got)
 	}
-	repo, _ := name.NewRepository(c.registry+"/acme/main/web/web", name.Insecure)
-	tags, err := ggcrremote.List(repo)
+	repo, _ := name.NewRepository(c.registryHost() + "/acme/main/web/web")
+	tags, err := ggcrremote.List(repo, c.registryOpt())
 	tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == registry.LiveTag })
 	if err != nil || len(tags) != 1 {
 		t.Fatalf("zot has %v, %v", tags, err)
@@ -174,8 +174,8 @@ proxy:
 		t.Errorf("built for %v, want two builds", got)
 	}
 	ref := func(container string) string {
-		repo, _ := name.NewRepository(c.registry+"/acme/main/shop/"+container, name.Insecure)
-		tags, err := ggcrremote.List(repo)
+		repo, _ := name.NewRepository(c.registryHost() + "/acme/main/shop/" + container)
+		tags, err := ggcrremote.List(repo, c.registryOpt())
 		tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == registry.LiveTag })
 		if err != nil || len(tags) != 1 {
 			t.Fatalf("the registry has %v of %s, %v", tags, container, err)
@@ -184,8 +184,8 @@ proxy:
 	}
 	api, jobs := ref("api"), ref("jobs")
 	for _, container := range []string{"cache", "web"} {
-		repo, _ := name.NewRepository(c.registry+"/acme/main/shop/"+container, name.Insecure)
-		if tags, err := ggcrremote.List(repo); err == nil {
+		repo, _ := name.NewRepository(c.registryHost() + "/acme/main/shop/" + container)
+		if tags, err := ggcrremote.List(repo, c.registryOpt()); err == nil {
 			t.Errorf("the registry has %v of %s", tags, container)
 		}
 	}
@@ -248,11 +248,11 @@ func TestDeployRemoveDeletesTheImagesOfEveryContainer(t *testing.T) {
 	t.Chdir(dirs["shop"])
 	mustRun(t, c, home, "deploy", "--remove", "prod")
 	left := func(repo string) int {
-		r, _ := name.NewRepository(c.registry+"/"+repo, name.Insecure)
-		tags, _ := ggcrremote.List(r)
+		r, _ := name.NewRepository(c.registryHost() + "/" + repo)
+		tags, _ := ggcrremote.List(r, c.registryOpt())
 		n := 0
 		for _, tag := range tags {
-			if _, err := ggcrremote.Head(r.Tag(tag)); err == nil {
+			if _, err := ggcrremote.Head(r.Tag(tag), c.registryOpt()); err == nil {
 				n++
 			}
 		}
@@ -302,11 +302,11 @@ func deployWith(t *testing.T, c *fakeCluster, home, docker string, args ...strin
 
 func liveOf(t *testing.T, c *fakeCluster, repo string) string {
 	t.Helper()
-	ref, err := name.NewTag(c.registry+"/"+repo+":"+registry.LiveTag, name.Insecure)
+	ref, err := name.NewTag(c.registryHost() + "/" + repo + ":" + registry.LiveTag)
 	if err != nil {
 		t.Fatal(err)
 	}
-	desc, err := ggcrremote.Head(ref)
+	desc, err := ggcrremote.Head(ref, c.registryOpt())
 	if err != nil {
 		return ""
 	}
@@ -334,8 +334,8 @@ func TestTheRegistryKeepsTheImageThatRuns(t *testing.T) {
 	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err == nil {
 		t.Fatalf("a deploy that doesn't become ready passed:\n%s", out.String())
 	}
-	repo, _ := name.NewRepository(c.registry+"/acme/main/web/web", name.Insecure)
-	if tags, err := ggcrremote.List(repo); err != nil || len(tags) != 3 {
+	repo, _ := name.NewRepository(c.registryHost() + "/acme/main/web/web")
+	if tags, err := ggcrremote.List(repo, c.registryOpt()); err != nil || len(tags) != 3 {
 		t.Fatalf("the registry has %v, %v, want both images and the mark", tags, err)
 	}
 	if got := liveOf(t, c, "acme/main/web/web"); got != running {

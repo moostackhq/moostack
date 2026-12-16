@@ -191,10 +191,21 @@ func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote,
 	return err
 }
 
-func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, console, consoleAt string) error {
-	added, uninstalling, err := install(ctx, r, orch, host, node, preflight)
+func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, console, consoleAt string) (*model.RegistryTLS, error) {
+	var pki registry.PKI
+	var nodeTLS *model.RegistryTLS
+	if node.ControlPlane {
+		var err error
+		pki, err = registry.GeneratePKI(node.PrivateAddress)
+		if err != nil {
+			return nil, err
+		}
+		nodeTLS = modelRegistryTLS(pki.NodeTLS())
+		preflight.RegistryTLS = nodeTLS.Clone()
+	}
+	added, uninstalling, err := install(ctx, r, orch, host, node, preflight, pki)
 	if err == nil && node.ControlPlane {
-		err = installConsole(ctx, r, orch, host, node, console)
+		err = installConsole(ctx, r, orch, host, node, console, pki.AdminTLS())
 	}
 	if err == nil && node.ControlPlane && consoleAt != "" {
 		routing := r.Step("Adding the console's route at " + consoleAt)
@@ -206,7 +217,7 @@ func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, hos
 		}
 	}
 	if err == nil {
-		return nil
+		return nodeTLS, nil
 	}
 	undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 	defer cancel()
@@ -233,10 +244,10 @@ func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, hos
 	default:
 		uninstalling.Done()
 	}
-	return err
+	return nil, err
 }
 
-func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node) (added bool, uninstalling *tui.Step, err error) {
+func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, pki registry.PKI) (added bool, uninstalling *tui.Step, err error) {
 	interrupted := ctx.Err
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -274,7 +285,10 @@ func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator,
 			}
 			started = true
 			go func() {
-				_, err := runStoppable(installing, host, registry.ZotScript(node.Architecture, node.PrivateAddress))
+				err := uploadZotPKI(installing, host, pki)
+				if err == nil {
+					_, err = runStoppable(installing, host, registry.ZotScript(node.Architecture, node.PrivateAddress))
+				}
 				switch {
 				case err == nil:
 				case installing.Err() == nil:
@@ -339,18 +353,18 @@ func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator,
 
 const consoleRepository = "moostack-system/console"
 
-func installConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console string) error {
+func installConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console string, adminTLS registry.TLS) error {
 	pushing := r.Step("Pushing the console")
-	digest, err := registry.Push(ctx, map[string]string{node.Architecture: console}, registryAddr(node), consoleRepository, host.DialTCP, pushing.Progress)
+	digest, err := registry.Push(ctx, map[string]string{node.Architecture: console}, registryAddr(node), consoleRepository, host.DialTCP, adminTLS, pushing.Progress)
 	if err != nil {
 		pushing.Fail()
 		return fmt.Errorf("the console's image: %w", err)
 	}
 	pushing.Done()
-	return runConsole(ctx, r, orch, host, node, digest)
+	return runConsole(ctx, r, orch, host, node, digest, adminTLS)
 }
 
-func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, digest string) error {
+func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, digest string, adminTLS registry.TLS) error {
 	addresses := []netip.Addr{node.PrivateAddress}
 	if node.PublicAddress.IsValid() {
 		addresses = []netip.Addr{node.PublicAddress, node.PrivateAddress}
@@ -361,7 +375,7 @@ func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrat
 	if err != nil {
 		return err
 	}
-	if err := registry.Tag(ctx, registryAddr(node), consoleRepository, digest, registry.LiveTag, host.DialTCP); err != nil {
+	if err := registry.Tag(ctx, registryAddr(node), consoleRepository, digest, registry.LiveTag, host.DialTCP, adminTLS); err != nil {
 		return fmt.Errorf("the console's image: %w", err)
 	}
 	return nil

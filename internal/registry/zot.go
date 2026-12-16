@@ -21,9 +21,10 @@ func Image(repo, digest string) string {
 }
 
 const (
-	zotVersion = "v2.1.23"
-	zotUnit    = "moostack-zot.service"
-	zotConfig  = "/etc/moostack/zot.json"
+	zotVersion        = "v2.1.23"
+	zotUnit           = "moostack-zot.service"
+	zotConfig         = "/etc/moostack/zot.json"
+	zotCredentialsDir = "/run/credentials/" + zotUnit
 )
 
 var zotSHA256 = map[string]string{
@@ -34,6 +35,7 @@ var zotSHA256 = map[string]string{
 const downloadLimits = "--max-time 600 --speed-limit 10240 --speed-time 60"
 
 func ZotScript(arch string, private netip.Addr) string {
+	private = private.Unmap().WithZone("")
 	listen := netip.AddrPortFrom(private, Port)
 	config, err := json.Marshal(map[string]any{
 		"distSpecVersion": "1.1.1",
@@ -52,8 +54,37 @@ func ZotScript(arch string, private netip.Addr) string {
 				}},
 			},
 		},
-		"http": map[string]any{"address": private.String(), "port": fmt.Sprint(Port), "readTimeout": "30m", "writeTimeout": "30m"},
-		"log":  map[string]any{"level": "warn"},
+		"http": map[string]any{
+			"address":      private.String(),
+			"port":         fmt.Sprint(Port),
+			"readTimeout":  "30m",
+			"writeTimeout": "30m",
+			"tls": map[string]any{
+				"cert":   zotCredentialsDir + "/server.crt",
+				"key":    zotCredentialsDir + "/server.key",
+				"cacert": zotCredentialsDir + "/ca.crt",
+			},
+			"auth": map[string]any{
+				"mtls": map[string]any{
+					"identityAttributes": []string{"CommonName"},
+				},
+			},
+			"accessControl": map[string]any{
+				"repositories": map[string]any{
+					"**": map[string]any{
+						"policies": []any{
+							map[string]any{"users": []string{"node"}, "actions": []string{"read"}},
+							map[string]any{"users": []string{"admin"}, "actions": []string{"read", "create", "update", "delete"}},
+						},
+					},
+				},
+				"adminPolicy": map[string]any{
+					"users":   []string{"admin"},
+					"actions": []string{"read", "create", "update", "delete"},
+				},
+			},
+		},
+		"log": map[string]any{"level": "warn"},
 	})
 	if err != nil {
 		panic(err)
@@ -69,6 +100,9 @@ ExecStart=/usr/local/bin/zot serve ` + zotConfig + `
 DynamicUser=yes
 StateDirectory=zot
 IPAddressDeny=10.42.0.0/16
+LoadCredential=ca.crt:` + ZotCACert + `
+LoadCredential=server.crt:` + ZotServerCert + `
+LoadCredential=server.key:` + ZotServerKey + `
 Restart=always
 RestartSec=5
 
@@ -76,26 +110,31 @@ RestartSec=5
 WantedBy=multi-user.target
 `
 	url := fmt.Sprintf("https://github.com/project-zot/zot/releases/download/%s/zot-linux-%s-minimal", zotVersion, arch)
+	probeURL := sshclient.ShellQuote("https://" + listen.String() + "/v2/")
+	errMsg := sshclient.ShellQuote("zot doesn't answer at " + listen.String())
 	return fmt.Sprintf(`set -e
 curl -sfL --retry 3 %[7]s -o /usr/local/bin/zot.download %[1]s
 echo '%[2]s  /usr/local/bin/zot.download' | sha256sum -c --quiet
 chmod 755 /usr/local/bin/zot.download
 mv /usr/local/bin/zot.download /usr/local/bin/zot
 mkdir -p /etc/moostack
+chmod 755 /etc/moostack
 cat > %[8]s <<'EOF'
 %[3]s
 EOF
+chmod 644 %[8]s
 cat > /etc/systemd/system/%[4]s <<'EOF'
 %[5]sEOF
 systemctl daemon-reload
-systemctl enable --now %[4]s
+systemctl enable %[4]s
+systemctl restart %[4]s
 for i in $(seq 60); do
-	curl -sf -o /dev/null http://%[6]s/v2/ && exit 0
+	curl -sf --max-time 2 -o /dev/null --cacert %[9]s --cert %[10]s --key %[11]s %[6]s && exit 0
 	sleep 1
 done
-echo "zot doesn't answer at %[6]s" >&2
+echo %[12]s >&2
 journalctl -u %[4]s -n 20 --no-pager >&2
-exit 1`, sshclient.ShellQuote(url), zotSHA256[arch], config, zotUnit, unit, listen, downloadLimits, zotConfig)
+exit 1`, sshclient.ShellQuote(url), zotSHA256[arch], config, zotUnit, unit, probeURL, downloadLimits, zotConfig, ZotCACert, ZotNodeCert, ZotNodeKey, errMsg)
 }
 
 const ZotUninstallScript = `for i in $(seq 60); do
@@ -103,7 +142,7 @@ const ZotUninstallScript = `for i in $(seq 60); do
 	sleep 1
 done
 systemctl disable --now ` + zotUnit + ` 2>/dev/null
-rm -rf /var/lib/zot /var/lib/private/zot
+rm -rf /var/lib/zot /var/lib/private/zot ` + ZotDir + `
 rm -f /usr/local/bin/zot /usr/local/bin/zot.downloa"d" ` + zotConfig + ` /etc/systemd/system/` + zotUnit + `
 rmdir /etc/moostack 2>/dev/null
 systemctl daemon-reload`

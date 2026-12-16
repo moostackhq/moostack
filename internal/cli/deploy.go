@@ -251,9 +251,17 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		checking.Fail()
 		return appfile.FormatError(err)
 	}
+	var adminTLS registry.TLS
+	if len(spec.ContainerBuilds) > 0 || len(spec.CronBuilds) > 0 {
+		adminTLS, err = readRegistryAdminTLS(ctx, cpClient)
+		if err != nil {
+			checking.Fail()
+			return err
+		}
+	}
 	checking.Done()
 
-	images, err := buildAll(ctx, env, r, d, spec, cp, cpClient, orch)
+	images, err := buildAll(ctx, env, r, d, spec, cp, cpClient, orch, adminTLS)
 	if err != nil {
 		return err
 	}
@@ -284,7 +292,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return appfile.FormatError(err)
 	}
-	if err := keepRunning(ctx, cp, cpClient, images); err != nil {
+	if err := keepRunning(ctx, cp, cpClient, images, adminTLS); err != nil {
 		return err
 	}
 	deployed := func(hosts []string) {
@@ -364,7 +372,7 @@ func repository(project, environment, app string) string {
 	return project + "/" + environment + "/" + app
 }
 
-func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, spec *appfile.File, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator) (builtImages, error) {
+func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, spec *appfile.File, cp clusterdir.Node, cpClient remote, orch orchestrator.Orchestrator, adminTLS registry.TLS) (builtImages, error) {
 	type job struct {
 		repo, label string
 		build       appfile.Build
@@ -391,7 +399,7 @@ func buildAll(ctx context.Context, env Env, r *tui.Report, d *clusterdir.Dir, sp
 	}
 	built := map[appfile.Build]string{}
 	for _, j := range jobs {
-		ref, err := buildAndPush(ctx, env, r, j.repo, j.label, j.build, arches, cp, cpClient)
+		ref, err := buildAndPush(ctx, env, r, j.repo, j.label, j.build, arches, cp, cpClient, adminTLS)
 		if err != nil {
 			return builtImages{}, err
 		}
@@ -649,7 +657,7 @@ func readSecrets(env Env, cmd *cli.Command, resolved deploySecretStore, refs []a
 
 const buildDirPrefix = "mooctl-build-"
 
-func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label string, build appfile.Build, arches []string, cp clusterdir.Node, cpClient remote) (string, error) {
+func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label string, build appfile.Build, arches []string, cp clusterdir.Node, cpClient remote, adminTLS registry.TLS) (string, error) {
 	docker := buildx.Docker{Path: env.Docker}
 	daemon, err := docker.Check(ctx)
 	if err != nil {
@@ -689,7 +697,7 @@ func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label strin
 		layouts[arch] = dest
 	}
 	pushing := r.Step("Pushing " + label)
-	digest, err := registry.Push(ctx, layouts, registryAddr(cp), repo, cpClient.DialTCP, pushing.Progress)
+	digest, err := registry.Push(ctx, layouts, registryAddr(cp), repo, cpClient.DialTCP, adminTLS, pushing.Progress)
 	if err != nil {
 		pushing.Fail()
 		return "", err
@@ -698,7 +706,7 @@ func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label strin
 	return registry.Image(repo, digest), nil
 }
 
-func keepRunning(ctx context.Context, cp clusterdir.Node, cpClient remote, images builtImages) error {
+func keepRunning(ctx context.Context, cp clusterdir.Node, cpClient remote, images builtImages, adminTLS registry.TLS) error {
 	var marked []string
 	mark := func(byName map[string]string) error {
 		for _, name := range slices.Sorted(maps.Keys(byName)) {
@@ -707,7 +715,7 @@ func keepRunning(ctx context.Context, cp clusterdir.Node, cpClient remote, image
 			if !ok || slices.Contains(marked, ref) {
 				continue
 			}
-			if err := registry.Tag(ctx, registryAddr(cp), repo, digest, registry.LiveTag, cpClient.DialTCP); err != nil {
+			if err := registry.Tag(ctx, registryAddr(cp), repo, digest, registry.LiveTag, cpClient.DialTCP, adminTLS); err != nil {
 				return err
 			}
 			marked = append(marked, ref)

@@ -89,6 +89,10 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer release()
+	adminTLS, err := readRegistryAdminTLS(ctx, cpClient)
+	if err != nil {
+		return err
+	}
 	connecting.Done()
 
 	build, err := os.MkdirTemp("", buildDirPrefix+strconv.Itoa(os.Getpid())+"-")
@@ -122,7 +126,7 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 	}
-	image, err := buildAndPush(ctx, env, r, consoleRepository, "the console", appfile.Build{Dockerfile: build}, []string{cp.Architecture}, cp, cpClient)
+	image, err := buildAndPush(ctx, env, r, consoleRepository, "the console", appfile.Build{Dockerfile: build}, []string{cp.Architecture}, cp, cpClient, adminTLS)
 	if err != nil {
 		return err
 	}
@@ -131,7 +135,7 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	if err := runConsole(ctx, r, orch, cpClient, cp, digest); err != nil {
+	if err := runConsole(ctx, r, orch, cpClient, cp, digest, adminTLS); err != nil {
 		return err
 	}
 	fmt.Fprintf(env.Stdout, "Deployed the console to %s\nImage: %s\n", d.Cluster.Ref, image)

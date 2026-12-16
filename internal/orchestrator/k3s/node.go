@@ -252,10 +252,13 @@ func memorySettings(memMiB int, r role) (gogc, gomemlimit string) {
 }
 
 const (
-	configFile     = "/etc/rancher/k3s/config.yaml"
-	registriesFile = "/etc/rancher/k3s/registries.yaml"
-	agentTokenFile = "/var/lib/rancher/k3s/server/agent-token"
-	kubeletDropIn  = "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf"
+	configFile         = "/etc/rancher/k3s/config.yaml"
+	registriesFile     = "/etc/rancher/k3s/registries.yaml"
+	registryCACertFile = "/etc/rancher/k3s/registry-ca.crt"
+	registryCertFile   = "/etc/rancher/k3s/registry-client.crt"
+	registryKeyFile    = "/etc/rancher/k3s/registry-client.key"
+	agentTokenFile     = "/var/lib/rancher/k3s/server/agent-token"
+	kubeletDropIn      = "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf"
 )
 
 var installScriptSHA256 = map[string]string{
@@ -326,7 +329,16 @@ func registries(name string, addr netip.AddrPort) string {
 	return marshal(map[string]any{
 		"mirrors": map[string]any{
 			name: map[string]any{
-				"endpoint": []string{"http://" + addr.String()},
+				"endpoint": []string{"https://" + addr.String()},
+			},
+		},
+		"configs": map[string]any{
+			addr.String(): map[string]any{
+				"tls": map[string]any{
+					"ca_file":   registryCACertFile,
+					"cert_file": registryCertFile,
+					"key_file":  registryKeyFile,
+				},
 			},
 		},
 	})
@@ -381,7 +393,7 @@ func reachScript(addr netip.Addr) string {
 }
 
 func uninstallScript(r role) string {
-	files := []string{configFile, registriesFile, dropIn(r), kubeletDropIn}
+	files := []string{configFile, registriesFile, registryCACertFile, registryCertFile, registryKeyFile, dropIn(r), kubeletDropIn}
 	dirs := []string{"/etc/rancher/k3s", "/etc/rancher", "/etc/systemd/system/" + r.service + ".service.d"}
 	if r.controlPlane {
 		files = append(files, autoDeployFiles()...)
@@ -414,10 +426,21 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 	}
 	files := []file{
 		{configFile, config},
-		{registriesFile, registries(c.Registry, netip.AddrPortFrom(controlPlane, c.RegistryPort))},
-		{dropIn(r), memoryDropIn(n.GOGC, n.GOMEMLIMIT)},
-		{kubeletDropIn, kubeletConfig(n.MemoryMiB, r)},
 	}
+	if c.Registry != "" {
+		if n.RegistryTLS != nil && len(n.RegistryTLS.CACert) > 0 && len(n.RegistryTLS.ClientCert) > 0 && len(n.RegistryTLS.ClientKey) > 0 {
+			files = append(files,
+				file{registryCACertFile, string(n.RegistryTLS.CACert)},
+				file{registryCertFile, string(n.RegistryTLS.ClientCert)},
+				file{registryKeyFile, string(n.RegistryTLS.ClientKey)},
+			)
+		}
+		files = append(files, file{registriesFile, registries(c.Registry, netip.AddrPortFrom(controlPlane, c.RegistryPort))})
+	}
+	files = append(files,
+		file{dropIn(r), memoryDropIn(n.GOGC, n.GOMEMLIMIT)},
+		file{kubeletDropIn, kubeletConfig(n.MemoryMiB, r)},
+	)
 	if n.ControlPlane {
 		files = append(files,
 			file{autoDeployFile(manifestSystem), systemObjects(n.PrivateAddress)},
@@ -583,7 +606,21 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	if err := checkClusterNetworkOverlap(n.PrivateAddress); err != nil {
 		return err
 	}
+	n.RegistryTLS = n.RegistryTLS.Clone()
 	c := b.clusterSnapshot()
+	if n.RegistryTLS != nil {
+		if err := n.RegistryTLS.Validate(); err != nil {
+			return err
+		}
+	}
+	if c.Registry != "" {
+		if c.RegistryPort == 0 {
+			return errors.New("registry port is required")
+		}
+		if n.RegistryTLS == nil {
+			return errors.New("registry TLS credentials are required")
+		}
+	}
 	script, err := installScript(c.Version, r)
 	if err != nil {
 		return err
@@ -599,6 +636,9 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	} else {
 		if cp == nil {
 			return errNoControlPlane
+		}
+		if c.Registry != "" && !at.Is4() {
+			return fmt.Errorf("%q isn't an IPv4 control-plane address", at)
 		}
 		out, err := cp.Run(ctx, "cat "+agentTokenFile, nil)
 		if err != nil {

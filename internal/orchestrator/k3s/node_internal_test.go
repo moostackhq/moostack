@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	cryptorand "crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
@@ -36,6 +37,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -202,8 +204,20 @@ func TestConfigs(t *testing.T) {
 		}
 	}
 	reg := registries("moostack.local", netip.MustParseAddrPort("10.0.0.2:5000"))
-	if !strings.Contains(reg, "moostack.local:") || !strings.Contains(reg, "http://10.0.0.2:5000") {
-		t.Errorf("registries:\n%s", reg)
+	for _, want := range []string{
+		"moostack.local:",
+		"https://10.0.0.2:5000",
+		"10.0.0.2:5000:",
+		"ca_file: /etc/rancher/k3s/registry-ca.crt",
+		"cert_file: /etc/rancher/k3s/registry-client.crt",
+		"key_file: /etc/rancher/k3s/registry-client.key",
+	} {
+		if !strings.Contains(reg, want) {
+			t.Errorf("registries lacks %q:\n%s", want, reg)
+		}
+	}
+	if strings.Contains(reg, "http://") {
+		t.Errorf("registries uses plain http:\n%s", reg)
 	}
 }
 
@@ -342,8 +356,26 @@ func TestUninstallRemovesOnlyWhatMooctlWrote(t *testing.T) {
 
 func TestTheFilesOfANodeNameTheRegistryAndUninstallRemovesEachOfThem(t *testing.T) {
 	t.Parallel()
+	tlsMat := &model.RegistryTLS{
+		CACert:     []byte("CA-PEM\n"),
+		ClientCert: []byte("CLIENT-CERT-PEM\n"),
+		ClientKey:  []byte("CLIENT-KEY-PEM\n"),
+	}
+	wantReg := strings.Join([]string{
+		"configs:",
+		"    10.0.0.2:5001:",
+		"        tls:",
+		"            ca_file: /etc/rancher/k3s/registry-ca.crt",
+		"            cert_file: /etc/rancher/k3s/registry-client.crt",
+		"            key_file: /etc/rancher/k3s/registry-client.key",
+		"mirrors:",
+		"    registry.test:",
+		"        endpoint:",
+		"            - https://10.0.0.2:5001",
+		"",
+	}, "\n")
 	for _, r := range []role{controlPlaneRole, agentRole} {
-		n := model.Node{Name: "node2", ControlPlane: r.controlPlane, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 4096, GOMEMLIMIT: "409MiB"}
+		n := model.Node{Name: "node2", ControlPlane: r.controlPlane, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 4096, GOMEMLIMIT: "409MiB", RegistryTLS: tlsMat}
 		files := map[string]string{}
 		uninstall := uninstallScript(r)
 		for _, f := range nodeFiles(n, Cluster{Registry: "registry.test", RegistryPort: 5001}, netip.MustParseAddr("10.0.0.2"), "t") {
@@ -352,8 +384,204 @@ func TestTheFilesOfANodeNameTheRegistryAndUninstallRemovesEachOfThem(t *testing.
 				t.Errorf("%s: the uninstall leaves %s:\n%s", r, f.path, uninstall)
 			}
 		}
-		if got, want := files[registriesFile], "mirrors:\n    registry.test:\n        endpoint:\n            - http://10.0.0.2:5001\n"; got != want {
-			t.Errorf("%s: registries:\n%s\nwant:\n%s", r, got, want)
+		if got := files[registriesFile]; got != wantReg {
+			t.Errorf("%s: registries:\n%s\nwant:\n%s", r, got, wantReg)
+		}
+		if got := files[registryCACertFile]; got != "CA-PEM\n" {
+			t.Errorf("%s: %s = %q", r, registryCACertFile, got)
+		}
+		if got := files[registryCertFile]; got != "CLIENT-CERT-PEM\n" {
+			t.Errorf("%s: %s = %q", r, registryCertFile, got)
+		}
+		if got := files[registryKeyFile]; got != "CLIENT-KEY-PEM\n" {
+			t.Errorf("%s: %s = %q", r, registryKeyFile, got)
+		}
+	}
+}
+
+type uploadOrderHost struct {
+	mu           sync.Mutex
+	runs         []string
+	uploads      []string
+	modes        map[string]fs.FileMode
+	contents     map[string]string
+	failStop     error
+	uploadBefore bool
+}
+
+func (h *uploadOrderHost) Run(_ context.Context, cmd string, _ io.Reader) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.runs = append(h.runs, cmd)
+	return "", nil
+}
+
+func (h *uploadOrderHost) RunStoppable(_ context.Context, cmd string) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.runs = append(h.runs, cmd)
+	allPresent := true
+	for _, wantPath := range []string{registryCACertFile, registryCertFile, registryKeyFile, registriesFile} {
+		if _, ok := h.modes[wantPath]; !ok {
+			allPresent = false
+			break
+		}
+	}
+	if allPresent {
+		h.uploadBefore = true
+	}
+	return "", h.failStop
+}
+
+func (h *uploadOrderHost) Upload(_ context.Context, path string, r io.Reader, mode fs.FileMode) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.modes == nil {
+		h.modes = map[string]fs.FileMode{}
+		h.contents = map[string]string{}
+	}
+	h.uploads = append(h.uploads, path)
+	h.modes[path] = mode
+	h.contents[path] = string(data)
+	return nil
+}
+
+func (h *uploadOrderHost) DialTCP(context.Context, string) (net.Conn, error) {
+	return nil, errors.New("unexpected dial")
+}
+
+func validTestRegistryTLS(t *testing.T) *model.RegistryTLS {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(cryptorand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "node"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	leafDER, err := x509.CreateCertificate(cryptorand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &model.RegistryTLS{
+		CACert:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		ClientCert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		ClientKey:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}),
+	}
+}
+
+func TestAddNodeRegistryTLSValidationAnd0600Uploads(t *testing.T) {
+	t.Parallel()
+	valid := validTestRegistryTLS(t)
+	for name, tc := range map[string]struct {
+		cluster Cluster
+		tls     *model.RegistryTLS
+		wantErr string
+	}{
+		"missing with registry":      {Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 5000}, nil, "required"},
+		"zero port with registry":    {Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 0}, valid, "port"},
+		"missing ca with registry":   {Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 5000}, &model.RegistryTLS{ClientCert: valid.ClientCert, ClientKey: valid.ClientKey}, "incomplete"},
+		"missing cert with registry": {Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 5000}, &model.RegistryTLS{CACert: valid.CACert, ClientKey: valid.ClientKey}, "incomplete"},
+		"missing key with registry":  {Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 5000}, &model.RegistryTLS{CACert: valid.CACert, ClientCert: valid.ClientCert}, "incomplete"},
+		"corrupt pem with registry":  {Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 5000}, &model.RegistryTLS{CACert: []byte("bad"), ClientCert: []byte("bad"), ClientKey: []byte("bad")}, "PEM"},
+		"partial without registry":   {Cluster{Version: DefaultVersion}, &model.RegistryTLS{CACert: valid.CACert}, "incomplete"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &uploadOrderHost{}
+			told := false
+			b := Through(nil, tc.cluster)
+			n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 2048, RegistryTLS: tc.tls}
+			err := b.AddNode(t.Context(), h, n, func(orchestrator.Progress) { told = true })
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("AddNode err = %v, want substring %q", err, tc.wantErr)
+			}
+			if told || len(h.runs) != 0 || len(h.uploads) != 0 {
+				t.Errorf("AddNode mutated or told progress on refusal: told=%t runs=%v uploads=%v", told, h.runs, h.uploads)
+			}
+		})
+	}
+
+	t.Run("worker refusal before touching control plane or worker", func(t *testing.T) {
+		cpHost := &uploadOrderHost{}
+		workerHost := &uploadOrderHost{}
+		b := Through(cpHost, Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 5000, ControlPlane: netip.MustParseAddr("10.0.0.2")})
+		told := false
+		n := model.Node{Name: "node2", ControlPlane: false, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 2048}
+		if err := b.AddNode(t.Context(), workerHost, n, func(orchestrator.Progress) { told = true }); err == nil {
+			t.Fatal("worker AddNode without RegistryTLS succeeded")
+		}
+		if told || len(cpHost.runs) != 0 || len(workerHost.runs) != 0 || len(workerHost.uploads) != 0 {
+			t.Errorf("worker refusal touched hosts: told=%t cp=%v workerRuns=%v workerUploads=%v", told, cpHost.runs, workerHost.runs, workerHost.uploads)
+		}
+
+		bBadCP := Through(cpHost, Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 5000})
+		nWithTLS := model.Node{Name: "node2", ControlPlane: false, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 2048, RegistryTLS: valid}
+		if err := bBadCP.AddNode(t.Context(), workerHost, nWithTLS, func(orchestrator.Progress) { told = true }); err == nil {
+			t.Fatal("worker AddNode with invalid CP IP succeeded")
+		}
+		if told || len(cpHost.runs) != 0 || len(workerHost.runs) != 0 || len(workerHost.uploads) != 0 {
+			t.Errorf("worker bad-CP refusal touched hosts: told=%t cp=%v worker=%v", told, cpHost.runs, workerHost.runs)
+		}
+	})
+
+	h := &uploadOrderHost{failStop: errors.New("stop after upload")}
+	b := Through(nil, Cluster{Version: DefaultVersion, Registry: "moostack.local", RegistryPort: 5000})
+	n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 2048, RegistryTLS: valid}
+	if err := b.AddNode(t.Context(), h, n, func(orchestrator.Progress) {}); err == nil {
+		t.Fatal("expected install stop error")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.uploadBefore {
+		t.Error("not all 4 registry files were uploaded before k3s install started")
+	}
+	for _, wantPath := range []string{registryCACertFile, registryCertFile, registryKeyFile, registriesFile} {
+		if h.modes[wantPath] != 0o600 {
+			t.Errorf("%s uploaded with mode %o, want 0600", wantPath, h.modes[wantPath])
+		}
+	}
+	if h.contents[registryKeyFile] != string(valid.ClientKey) {
+		t.Errorf("%s content mismatch", registryKeyFile)
+	}
+	keyLines := strings.Split(strings.TrimSpace(string(valid.ClientKey)), "\n")
+	for _, cmd := range h.runs {
+		if strings.Contains(cmd, keyLines[1]) || strings.Contains(cmd, "PRIVATE KEY") {
+			t.Errorf("private key interpolated into shell command: %s", cmd)
 		}
 	}
 }
@@ -1305,15 +1533,35 @@ func FuzzNodeConfigs(f *testing.F) {
 			PublicAddress:  netip.MustParseAddr("203.0.113.1"),
 			Interface:      iface,
 		}
+		regAddr := netip.AddrPortFrom(n.PrivateAddress, port)
+		regName := "moostack.local"
+		if name != "" {
+			regName = name
+		}
 		for label, doc := range map[string]string{
 			"server":     serverConfig(n, token),
 			"agent":      agentConfig(n, n.PrivateAddress, token),
 			"kubelet":    kubeletConfig(memMiB, controlPlaneRole),
-			"registries": registries("moostack.local", netip.AddrPortFrom(n.PrivateAddress, port)),
+			"registries": registries(regName, regAddr),
 		} {
 			var parsed map[string]any
 			if err := yaml.Unmarshal([]byte(doc), &parsed); err != nil {
 				t.Fatalf("%s config invalid YAML: %v\n%s", label, err, doc)
+			}
+			if label == "registries" {
+				mirrors, _ := parsed["mirrors"].(map[string]any)
+				mirror, _ := mirrors[regName].(map[string]any)
+				endpoints, _ := mirror["endpoint"].([]any)
+				wantEndpoint := "https://" + regAddr.String()
+				if len(endpoints) != 1 || endpoints[0] != wantEndpoint {
+					t.Errorf("registries mirrors[%q].endpoint = %#v, want [%q]", regName, endpoints, wantEndpoint)
+				}
+				configs, _ := parsed["configs"].(map[string]any)
+				cfg, _ := configs[regAddr.String()].(map[string]any)
+				tlsCfg, _ := cfg["tls"].(map[string]any)
+				if tlsCfg["ca_file"] != registryCACertFile || tlsCfg["cert_file"] != registryCertFile || tlsCfg["key_file"] != registryKeyFile {
+					t.Errorf("registries configs[%q].tls = %#v", regAddr.String(), tlsCfg)
+				}
 			}
 			if label == "server" || label == "agent" {
 				if parsed["node-name"] != name {

@@ -39,10 +39,12 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/random"
+	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
+	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/sshclient"
 )
 
@@ -73,6 +75,8 @@ type fakeCluster struct {
 	lock                                                        *fakeLock
 	runs                                                        []string
 	registry                                                    string
+	lastRegistryFiles                                           map[string]string
+	lastRegistryAddr                                            netip.Addr
 	release                                                     string
 	downloads                                                   atomic.Int32
 	consoles                                                    map[string]string
@@ -630,6 +634,8 @@ type fakeNode struct {
 	zot                    bool
 	version                string
 	files                  map[string]string
+	modes                  map[string]fs.FileMode
+	owners                 map[string]string
 	unreachable            bool
 	failInstall, failStart bool
 	noReach                bool
@@ -669,9 +675,8 @@ func imageArchiveOf(t testing.TB, size int64) ([]byte, string) {
 func newFakeCluster(t testing.TB) *fakeCluster {
 	c := &fakeCluster{t: t, hosts: map[string]*fakeNode{}, nodes: map[string]fakeClusterNode{}, apps: map[string]map[string]bool{}, dns: map[string][]netip.Addr{}, refuses: map[string]bool{}, silent: map[string]bool{}}
 	c.orch = &fakeOrchestrator{Fake: &orchestratortest.Fake{Volumes: map[string][]string{}}, c: c, deployed: map[string]model.App{}, added: map[string]model.Node{}, removals: map[string]orchestrator.RemoveOptions{}}
-	registry := httptest.NewServer(ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0))))
-	t.Cleanup(registry.Close)
-	c.registry = registry.Listener.Addr().String()
+	reg := c.startMTLSRegistry(ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0))))
+	c.registry = reg.Listener.Addr().String()
 
 	files := map[string][]byte{}
 	var sums strings.Builder
@@ -700,9 +705,140 @@ func newFakeCluster(t testing.TB) *fakeCluster {
 
 func (c *fakeCluster) host(target, addr string) *fakeNode {
 	n := &fakeNode{target: target, key: testHostKey(c.t), arch: "x86_64", memMiB: 1974,
-		private: netip.MustParseAddr(addr), public: netip.MustParseAddr("192.0.2.10"), files: map[string]string{}}
+		private: netip.MustParseAddr(addr), public: netip.MustParseAddr("192.0.2.10"),
+		files: map[string]string{}, modes: map[string]fs.FileMode{}, owners: map[string]string{}}
 	c.hosts[target] = n
 	return n
+}
+
+func (c *fakeCluster) cpHost() *fakeNode {
+	var fallback *fakeNode
+	for _, n := range c.hosts {
+		if n.files[registry.ZotServerCert] != "" {
+			if n.server {
+				return n
+			}
+			fallback = n
+		}
+	}
+	return fallback
+}
+
+func (c *fakeCluster) startMTLSRegistry(next http.Handler) *httptest.Server {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 {
+			http.Error(w, "TLS 1.3 required", http.StatusUpgradeRequired)
+			return
+		}
+		if len(r.TLS.VerifiedChains) == 0 || r.TLS.PeerCertificates[0].Subject.CommonName != "admin" {
+			http.Error(w, "admin client cert required", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			c.mu.Lock()
+			files := c.registryFilesLocked()
+			c.mu.Unlock()
+			if len(files) == 0 {
+				return nil, errors.New("no registry TLS material on control plane")
+			}
+			caPEM := []byte(files[registry.ZotCACert])
+			certPEM := []byte(files[registry.ZotServerCert])
+			keyPEM := []byte(files[registry.ZotServerKey])
+			cert, err := tls.X509KeyPair(certPEM, keyPEM)
+			if err != nil {
+				return nil, err
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return nil, errors.New("invalid registry CA PEM")
+			}
+			return &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{cert},
+				ClientCAs:    pool,
+				ClientAuth:   tls.RequireAndVerifyClientCert,
+			}, nil
+		},
+	}
+	srv.StartTLS()
+	c.t.Cleanup(srv.Close)
+	return srv
+}
+
+func (c *fakeCluster) registryFilesLocked() map[string]string {
+	if cp := c.cpHost(); cp != nil {
+		return map[string]string{
+			registry.ZotCACert:     cp.files[registry.ZotCACert],
+			registry.ZotServerCert: cp.files[registry.ZotServerCert],
+			registry.ZotServerKey:  cp.files[registry.ZotServerKey],
+			registry.ZotAdminCert:  cp.files[registry.ZotAdminCert],
+			registry.ZotAdminKey:   cp.files[registry.ZotAdminKey],
+		}
+	}
+	return c.lastRegistryFiles
+}
+
+func (c *fakeCluster) registryHost() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cp := c.cpHost(); cp != nil {
+		return netip.AddrPortFrom(cp.private, registry.Port).String()
+	}
+	if c.lastRegistryAddr.IsValid() {
+		return netip.AddrPortFrom(c.lastRegistryAddr, registry.Port).String()
+	}
+	return c.registry
+}
+
+func (c *fakeCluster) registryTLS() registry.TLS {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	files := c.registryFilesLocked()
+	if len(files) == 0 {
+		return registry.TLS{}
+	}
+	return registry.TLS{
+		CACert:     []byte(files[registry.ZotCACert]),
+		ClientCert: []byte(files[registry.ZotAdminCert]),
+		ClientKey:  []byte(files[registry.ZotAdminKey]),
+	}
+}
+
+func (c *fakeCluster) registryTransport() *http.Transport {
+	tlsCfg := c.registryTLS()
+	cert, err := tls.X509KeyPair(tlsCfg.ClientCert, tlsCfg.ClientKey)
+	if err != nil {
+		c.t.Fatalf("fake registry client cert: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(tlsCfg.CACert) {
+		c.t.Fatal("fake registry CA cert invalid")
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", c.registry)
+		},
+		TLSClientConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			RootCAs:      pool,
+			Certificates: []tls.Certificate{cert},
+		},
+	}
+	c.t.Cleanup(tr.CloseIdleConnections)
+	return tr
+}
+
+func (c *fakeCluster) registryOpt() ggcrremote.Option {
+	return ggcrremote.WithTransport(c.registryTransport())
+}
+
+func (c *fakeCluster) registryHTTPClient() *http.Client {
+	return &http.Client{Transport: c.registryTransport()}
 }
 
 func (c *fakeCluster) connect(ctx context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error) {
@@ -776,8 +912,11 @@ func left(n *fakeNode) string {
 	return strings.Join(has, " ")
 }
 
-func (f *fakeConn) Upload(ctx context.Context, file string, r io.Reader, _ fs.FileMode, _ string) error {
+func (f *fakeConn) Upload(ctx context.Context, file string, r io.Reader, mode fs.FileMode, owner string) error {
 	if ctx.Err() != nil {
+		if f.c.zotHolds != nil && strings.HasPrefix(file, registry.ZotDir+"/") {
+			f.c.zotStopped.Store(true)
+		}
 		return ctx.Err()
 	}
 	data, err := io.ReadAll(r)
@@ -790,6 +929,15 @@ func (f *fakeConn) Upload(ctx context.Context, file string, r io.Reader, _ fs.Fi
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
 	f.n.files[file] = string(data)
+	f.n.modes[file] = mode
+	f.n.owners[file] = owner
+	if strings.HasPrefix(file, registry.ZotDir+"/") {
+		if f.c.lastRegistryFiles == nil {
+			f.c.lastRegistryFiles = map[string]string{}
+		}
+		f.c.lastRegistryFiles[file] = string(data)
+		f.c.lastRegistryAddr = f.n.private
+	}
 	return nil
 }
 
@@ -857,6 +1005,9 @@ func fail(code int, stderr string) (sshclient.Result, error) {
 
 func (f *fakeConn) Run(ctx context.Context, cmd string, _ io.Reader) (sshclient.Result, error) {
 	if ctx.Err() != nil {
+		if f.c.zotHolds != nil && cmd == zotDirScript {
+			f.c.zotStopped.Store(true)
+		}
 		return sshclient.Result{}, ctx.Err()
 	}
 	c, n := f.c, f.n
@@ -866,6 +1017,13 @@ func (f *fakeConn) Run(ctx context.Context, cmd string, _ io.Reader) (sshclient.
 	switch {
 	case strings.HasPrefix(cmd, "mkdir -p "):
 		return ok("")
+	case strings.HasPrefix(cmd, "cat "+registry.ZotDir+"/"):
+		p := strings.TrimPrefix(cmd, "cat ")
+		content, exists := n.files[p]
+		if !exists {
+			return fail(1, "cat: "+p+": No such file or directory")
+		}
+		return ok(content)
 	case cmd == AppliedCommitScript:
 		if c.commitUnread {
 			return fail(1, "cat: "+AppliedCommitFile+": Input/output error")
@@ -883,6 +1041,11 @@ func (f *fakeConn) Run(ctx context.Context, cmd string, _ io.Reader) (sshclient.
 		}
 		n.zot = false
 		delete(n.files, AppliedCommitFile)
+		for p := range n.files {
+			if strings.HasPrefix(p, registry.ZotDir+"/") {
+				delete(n.files, p)
+			}
+		}
 		return ok("")
 	}
 	c.t.Errorf("the fake cluster has no answer to a script on %s:\n%s", n.target, cmd)

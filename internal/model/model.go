@@ -1,9 +1,14 @@
 package model
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -235,6 +240,108 @@ type Running struct {
 
 func (r Running) Ref() AppRef { return AppRef{r.Project, r.Environment, r.App} }
 
+type RegistryTLS struct {
+	CACert     []byte `json:"-" yaml:"-"`
+	ClientCert []byte `json:"-" yaml:"-"`
+	ClientKey  []byte `json:"-" yaml:"-"`
+}
+
+func (r *RegistryTLS) Valid() bool {
+	return r.Validate() == nil
+}
+
+func (r *RegistryTLS) Validate() error {
+	if r == nil || len(r.CACert) == 0 || len(r.ClientCert) == 0 || len(r.ClientKey) == 0 {
+		return errors.New("registry TLS credentials are incomplete")
+	}
+	roots := x509.NewCertPool()
+	rest := bytes.TrimSpace(r.CACert)
+	count := 0
+	for len(rest) > 0 {
+		block, next := pem.Decode(rest)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return errors.New("registry CA certificate isn't valid PEM")
+		}
+		ca, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !ca.IsCA {
+			return errors.New("registry CA certificate isn't a valid CA")
+		}
+		roots.AddCert(ca)
+		count++
+		rest = bytes.TrimSpace(next)
+	}
+	if count == 0 {
+		return errors.New("registry CA certificate isn't valid PEM")
+	}
+	cert, err := tls.X509KeyPair(r.ClientCert, r.ClientKey)
+	if err != nil {
+		return errors.New("registry client certificate and key aren't a valid pair")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return errors.New("registry client certificate isn't valid X.509")
+	}
+	if leaf.IsCA {
+		return errors.New("registry client certificate must not be a CA")
+	}
+	var intermediates *x509.CertPool
+	if len(cert.Certificate) > 1 {
+		intermediates = x509.NewCertPool()
+		for _, der := range cert.Certificate[1:] {
+			ic, err := x509.ParseCertificate(der)
+			if err != nil {
+				return errors.New("registry client intermediate certificate isn't valid X.509")
+			}
+			intermediates.AddCert(ic)
+		}
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return errors.New("registry client certificate isn't valid for client auth under the registry CA")
+	}
+	return nil
+}
+
+func (r *RegistryTLS) Clone() *RegistryTLS {
+	if r == nil {
+		return nil
+	}
+	return &RegistryTLS{
+		CACert:     bytes.Clone(r.CACert),
+		ClientCert: bytes.Clone(r.ClientCert),
+		ClientKey:  bytes.Clone(r.ClientKey),
+	}
+}
+
+func redactedKey(b []byte) string {
+	if len(b) == 0 {
+		return "<none>"
+	}
+	return "<redacted>"
+}
+
+func (r RegistryTLS) String() string {
+	return fmt.Sprintf("{CACert:%dB ClientCert:%dB ClientKey:%s}", len(r.CACert), len(r.ClientCert), redactedKey(r.ClientKey))
+}
+
+func (r RegistryTLS) GoString() string {
+	return fmt.Sprintf("model.RegistryTLS{CACert:<%dB>, ClientCert:<%dB>, ClientKey:%s}", len(r.CACert), len(r.ClientCert), redactedKey(r.ClientKey))
+}
+
+func (r *RegistryTLS) LogValue() slog.Value {
+	if r == nil {
+		return slog.Value{}
+	}
+	return slog.GroupValue(
+		slog.Int("ca_cert_bytes", len(r.CACert)),
+		slog.Int("client_cert_bytes", len(r.ClientCert)),
+		slog.Bool("has_client_key", len(r.ClientKey) > 0),
+	)
+}
+
 type Node struct {
 	Name           string
 	ControlPlane   bool
@@ -245,6 +352,7 @@ type Node struct {
 	MemoryMiB      int
 	GOGC           string
 	GOMEMLIMIT     string
+	RegistryTLS    *RegistryTLS `json:"-" yaml:"-"`
 }
 
 type NodeReadiness int

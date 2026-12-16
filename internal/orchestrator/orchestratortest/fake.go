@@ -786,12 +786,16 @@ func (f *Fake) Preflight(ctx context.Context, _ orchestrator.Host, want orchestr
 
 func (f *Fake) AddNode(ctx context.Context, _ orchestrator.Host, n model.Node, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "AddNode")
+	if err == nil && n.RegistryTLS != nil {
+		err = n.RegistryTLS.Validate()
+	}
 	if err == nil {
 		_, has := f.nodes[n.Name]
 		if _, adds := f.adding[n.Name]; has || adds {
 			err = fmt.Errorf("the cluster has a node %s already", n.Name)
 		}
 	}
+	n.RegistryTLS = nil
 	if err == nil {
 		if f.adding == nil {
 			f.adding = map[string]bool{}

@@ -7,10 +7,31 @@ server: https://10.0.0.2:6443
 token: the-token
 
 ==> /etc/rancher/k3s/registries.yaml <==
+configs:
+    10.0.0.2:5000:
+        tls:
+            ca_file: /etc/rancher/k3s/registry-ca.crt
+            cert_file: /etc/rancher/k3s/registry-client.crt
+            key_file: /etc/rancher/k3s/registry-client.key
 mirrors:
     moostack.local:
         endpoint:
-            - http://10.0.0.2:5000
+            - https://10.0.0.2:5000
+
+==> /etc/rancher/k3s/registry-ca.crt <==
+-----BEGIN CERTIFICATE-----
+CA
+-----END CERTIFICATE-----
+
+==> /etc/rancher/k3s/registry-client.crt <==
+-----BEGIN CERTIFICATE-----
+NODE
+-----END CERTIFICATE-----
+
+==> /etc/rancher/k3s/registry-client.key <==
+-----BEGIN EC PRIVATE KEY-----
+NODEKEY
+-----END EC PRIVATE KEY-----
 
 ==> /etc/systemd/system/k3s-agent.service.d/memory.conf <==
 [Service]

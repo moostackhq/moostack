@@ -2,13 +2,21 @@ package model_test
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
 	"log/slog"
 	"math"
+	"math/big"
 	"os"
 	"path"
 	"reflect"
@@ -17,10 +25,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/moostackhq/moostack/internal/model"
+	"go.yaml.in/yaml/v3"
 )
 
 func TestEnvironmentRefFormatsAndCompares(t *testing.T) {
@@ -1345,7 +1355,7 @@ func TestModelIsStdlibOnlyAndProductFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	forbidden := []string{"k3s", "kubectl", "kubernetes", "docker", "traefik", "hetzner", "hcloud", "cert-manager", "namespace"}
+	forbidden := []string{"k3s", "kubectl", "kubernetes", "docker", "traefik", "hetzner", "hcloud", "cert-manager", "namespace", "zot"}
 	fset := token.NewFileSet()
 	for _, e := range entries {
 		name := e.Name()
@@ -1381,5 +1391,181 @@ func TestStorageSecretHashMatchesNISTVector(t *testing.T) {
 	}
 	if got, want := model.StorageSecretHash(""), "e3b0c44298fc1c14"; got != want {
 		t.Errorf("StorageSecretHash(\"\") = %q, want %q", got, want)
+	}
+}
+
+func testCAAndLeaf(t *testing.T, cn string, eku []x509.ExtKeyUsage, notBefore, notAfter time.Time) (caPEM, caKeyPEM, certPEM, keyPEM []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKeyDER, err := x509.MarshalECPrivateKey(caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           eku,
+		BasicConstraintsValid: true,
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: caKeyDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
+}
+
+func TestRegistryTLSValidCloneAndRedaction(t *testing.T) {
+	now := time.Now()
+	caPEM, caKeyPEM, certPEM, keyPEM := testCAAndLeaf(t, "node", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, now.Add(-time.Hour), now.Add(time.Hour))
+	otherCA, _, otherCert, otherKey := testCAAndLeaf(t, "node", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, now.Add(-time.Hour), now.Add(time.Hour))
+	srvCA, _, srvCert, srvKey := testCAAndLeaf(t, "server", []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, now.Add(-time.Hour), now.Add(time.Hour))
+	expCA, _, expCert, expKey := testCAAndLeaf(t, "node", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, now.Add(-2*time.Hour), now.Add(-time.Hour))
+
+	var nilTLS *model.RegistryTLS
+	if nilTLS.Valid() {
+		t.Error("nil RegistryTLS.Valid() = true")
+	}
+	if nilTLS.Clone() != nil {
+		t.Error("nil RegistryTLS.Clone() != nil")
+	}
+	for name, tc := range map[string]*model.RegistryTLS{
+		"empty":                  {},
+		"whitespace":             {CACert: []byte(" \n"), ClientCert: []byte(" \n"), ClientKey: []byte(" \n")},
+		"missing ca":             {ClientCert: certPEM, ClientKey: keyPEM},
+		"missing cert":           {CACert: caPEM, ClientKey: keyPEM},
+		"missing key":            {CACert: caPEM, ClientCert: certPEM},
+		"non-pem":                {CACert: []byte("not-pem"), ClientCert: []byte("not-pem"), ClientKey: []byte("not-pem")},
+		"trailing garbage in ca": {CACert: append(bytes.Clone(caPEM), []byte("garbage")...), ClientCert: certPEM, ClientKey: keyPEM},
+		"non-ca leaf as ca":      {CACert: certPEM, ClientCert: certPEM, ClientKey: keyPEM},
+		"mismatched pair":        {CACert: caPEM, ClientCert: certPEM, ClientKey: otherKey},
+		"ca cert as client":      {CACert: caPEM, ClientCert: caPEM, ClientKey: caKeyPEM},
+		"wrong ca":               {CACert: otherCA, ClientCert: certPEM, ClientKey: keyPEM},
+		"server auth only":       {CACert: srvCA, ClientCert: srvCert, ClientKey: srvKey},
+		"expired client":         {CACert: expCA, ClientCert: expCert, ClientKey: expKey},
+		"foreign cert and key":   {CACert: caPEM, ClientCert: otherCert, ClientKey: otherKey},
+	} {
+		if tc.Valid() {
+			t.Errorf("%s: Valid() = true", name)
+		}
+	}
+
+	orig := &model.RegistryTLS{
+		CACert:     caPEM,
+		ClientCert: certPEM,
+		ClientKey:  keyPEM,
+	}
+	if !orig.Valid() {
+		t.Fatalf("orig.Valid() = false: %v", orig.Validate())
+	}
+	origCA := string(orig.CACert)
+	origCert := string(orig.ClientCert)
+	origKey := string(orig.ClientKey)
+	cloned := orig.Clone()
+	cloned.CACert[0] = 'X'
+	cloned.ClientCert[0] = 'X'
+	cloned.ClientKey[0] = 'X'
+	if string(orig.CACert) != origCA || string(orig.ClientCert) != origCert || string(orig.ClientKey) != origKey {
+		t.Error("Clone aliased backing slices")
+	}
+
+	sentinel := &model.RegistryTLS{
+		CACert:     caPEM,
+		ClientCert: certPEM,
+		ClientKey:  []byte("SECRET-CLIENT-KEY-MATERIAL"),
+	}
+	sentinelVal := *sentinel
+	var jsonBuf, textBuf bytes.Buffer
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("node", "ptr", sentinel, "val", sentinelVal, "nil", nilTLS, "node", model.Node{Name: "n1", RegistryTLS: sentinel})
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("node", "ptr", sentinel, "val", sentinelVal, "nil", nilTLS, "node", model.Node{Name: "n1", RegistryTLS: sentinel})
+	nodeJSON, err := json.Marshal(model.Node{Name: "n1", RegistryTLS: sentinel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeYAML, err := yaml.Marshal(model.Node{Name: "n1", RegistryTLS: sentinel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsJSON, err := json.Marshal(sentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsYAML, err := yaml.Marshal(sentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := strings.Join([]string{
+		fmt.Sprintf("%v", sentinel),
+		fmt.Sprintf("%+v", sentinel),
+		fmt.Sprintf("%#v", sentinel),
+		fmt.Sprintf("%v", sentinelVal),
+		fmt.Sprintf("%+v", sentinelVal),
+		fmt.Sprintf("%#v", sentinelVal),
+		fmt.Sprintf("%v %#v", nilTLS, nilTLS),
+		fmt.Sprintf("%+v", model.Node{Name: "n1", RegistryTLS: sentinel}),
+		jsonBuf.String(),
+		textBuf.String(),
+		string(nodeJSON),
+		string(nodeYAML),
+		string(tlsJSON),
+		string(tlsYAML),
+	}, "\n")
+	if strings.Contains(rendered, "SECRET-CLIENT-KEY-MATERIAL") ||
+		strings.Contains(rendered, fmt.Sprintf("%v", sentinel.ClientKey)) ||
+		strings.Contains(rendered, fmt.Sprintf("%#v", sentinel.ClientKey)) ||
+		strings.Contains(rendered, base64.StdEncoding.EncodeToString(sentinel.ClientKey)) {
+		t.Fatalf("RegistryTLS leaked ClientKey:\n%s", rendered)
+	}
+	if !strings.Contains(fmt.Sprintf("%v", sentinelVal), "<redacted>") || !strings.Contains(fmt.Sprintf("%#v", sentinelVal), "<redacted>") {
+		t.Fatalf("value RegistryTLS was not redacted: %v / %#v", sentinelVal, sentinelVal)
+	}
+	if strings.Contains(strings.ToLower(rendered), "panic") {
+		t.Fatalf("typed-nil RegistryTLS panicked in slog:\n%s", rendered)
+	}
+	if !strings.Contains(jsonBuf.String(), `"nil":null`) || !strings.Contains(textBuf.String(), "nil=<nil>") {
+		t.Fatalf("typed-nil RegistryTLS unexpected slog output:\njson: %s\ntext: %s", jsonBuf.String(), textBuf.String())
+	}
+	for label, raw := range map[string]string{
+		"node json": string(nodeJSON),
+		"node yaml": string(nodeYAML),
+		"tls json":  string(tlsJSON),
+		"tls yaml":  string(tlsYAML),
+	} {
+		if strings.Contains(raw, "BEGIN CERTIFICATE") || strings.Contains(raw, "RegistryTLS") || strings.Contains(raw, "CACert") {
+			t.Errorf("%s did not omit RegistryTLS: %s", label, raw)
+		}
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -534,8 +533,7 @@ func TestDeployPlanAndConfirmationFlow(t *testing.T) {
 		if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "node-add", "-y", "root@h1"); err != nil {
 			t.Fatalf("add h1: %v\n%s", err, stderr)
 		}
-		server := httptest.NewServer(ggcrregistry.New())
-		t.Cleanup(server.Close)
+		server := c.startMTLSRegistry(ggcrregistry.New())
 		c.registry = server.Listener.Addr().String()
 		return c, home
 	}
@@ -895,8 +893,7 @@ func TestDeployRemovePlanAndConfirmationFlow(t *testing.T) {
 	if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "node-add", "-y", "root@h1"); err != nil {
 		t.Fatalf("add h1: %v\n%s", err, stderr)
 	}
-	server := httptest.NewServer(ggcrregistry.New())
-	t.Cleanup(server.Close)
+	server := c.startMTLSRegistry(ggcrregistry.New())
 	c.registry = server.Listener.Addr().String()
 
 	appDir := t.TempDir()
@@ -916,11 +913,11 @@ containers:
 	if err != nil {
 		t.Fatal(err)
 	}
-	tag, err := name.NewTag(c.registry+"/acme/main/shop/web:live", name.Insecure)
+	tag, err := name.NewTag(c.registryHost() + "/acme/main/shop/web:live")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ggcrremote.Write(tag, img); err != nil {
+	if err := ggcrremote.Write(tag, img, c.registryOpt()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1426,9 +1423,8 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 
 	t.Run("deploy --remove refuses when containers, volumes, or images change during prompt, and handles decline", func(t *testing.T) {
 		c, home := prodWithANode(t)
-		reg := httptest.NewServer(ggcrregistry.New())
-		t.Cleanup(reg.Close)
-		c.registry = strings.TrimPrefix(reg.URL, "http://")
+		reg := c.startMTLSRegistry(ggcrregistry.New())
+		c.registry = reg.Listener.Addr().String()
 		appDir := t.TempDir()
 		writeApp(t, appDir, "name: shop\ncontainers:\n  web:\n    image: nginx:1\n    port: 80\n")
 		if _, stderr, err := runPlanCmd(t, t.Context(), c, home, appDir, nil, "deploy", "-y"); err != nil {
@@ -1471,11 +1467,11 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				tag, err := name.NewTag(c.registry+"/acme/main/shop/db:v2", name.Insecure)
+				tag, err := name.NewTag(c.registryHost() + "/acme/main/shop/db:v2")
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := ggcrremote.Write(tag, img); err != nil {
+				if err := ggcrremote.Write(tag, img, c.registryOpt()); err != nil {
 					t.Fatal(err)
 				}
 				return "y", nil
@@ -1484,9 +1480,9 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 		if _, _, err := runPlanCmd(t, t.Context(), c, home, appDir, mutateImages, "deploy", "--remove"); err == nil || !strings.Contains(err.Error(), "images of acme/main/shop on prod changed meanwhile") {
 			t.Fatalf("expected image drift error, got %v", err)
 		}
-		pushed, err := registry.PushedUnder(t.Context(), c.registry, "acme/main/shop", func(ctx context.Context, addr string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-		})
+		pushed, err := registry.PushedUnder(t.Context(), c.registryHost(), "acme/main/shop", func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", c.registry)
+		}, c.registryTLS())
 		if err != nil || len(pushed) != 1 {
 			t.Fatalf("unplanned image was deleted despite drift: %v (%v)", pushed, err)
 		}

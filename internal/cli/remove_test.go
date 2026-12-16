@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -147,11 +146,10 @@ func TestRemovingAnAppThatIsntThereAsksTheRegistryNothing(t *testing.T) {
 	mustRun(t, c, home, "deploy")
 	var requests atomic.Int32
 	images := ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0)))
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := c.startMTLSRegistry(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		images.ServeHTTP(w, r)
 	}))
-	t.Cleanup(server.Close)
 	c.registry = server.Listener.Addr().String()
 	inAppNamed(t, "other")
 	if _, _, err := removing(t, c, home, "prod"); err == nil || err.Error() != "there is no app other on prod" {
@@ -280,7 +278,7 @@ func TestARemovalCutWhileTheRegistryIsAskedEndsWithItsCauseAndRemovesNothing(t *
 			ctx, interrupt := context.WithCancelCause(t.Context())
 			defer interrupt(nil)
 			images := ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0)))
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := c.startMTLSRegistry(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				c.mu.Lock()
 				locked := c.locked
 				c.mu.Unlock()
@@ -290,7 +288,6 @@ func TestARemovalCutWhileTheRegistryIsAskedEndsWithItsCauseAndRemovesNothing(t *
 				}
 				images.ServeHTTP(w, r)
 			}))
-			t.Cleanup(server.Close)
 			c.registry = server.Listener.Addr().String()
 			var out, errs bytes.Buffer
 			env := fakeEnvFor(c, home, nil)

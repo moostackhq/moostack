@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,7 +59,7 @@ func TestAPushThatStallsMidUploadEnds(t *testing.T) {
 	defer registry.SetTimeouts(time.Second, time.Second)()
 	reg := ggcrregistry.New()
 	block := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server, pki, _ := mtlsServer(t, netip.MustParseAddr("127.0.0.1"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPatch || r.Method == http.MethodPut {
 			head, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			if len(head) == 1<<20 {
@@ -71,7 +71,6 @@ func TestAPushThatStallsMidUploadEnds(t *testing.T) {
 		}
 		reg.ServeHTTP(w, r)
 	}))
-	defer server.Close()
 	defer close(block)
 	server.Config.SetKeepAlivesEnabled(false)
 	amd := bigArchive(t, 16<<20)
@@ -80,7 +79,7 @@ func TestAPushThatStallsMidUploadEnds(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := registry.Push(context.Background(), map[string]string{"amd64": amd}, server.Listener.Addr().String(), "web", dial, nil)
+		_, err := registry.Push(context.Background(), map[string]string{"amd64": amd}, server.Listener.Addr().String(), "web", dial, pki.AdminTLS(), nil)
 		done <- err
 	}()
 	select {

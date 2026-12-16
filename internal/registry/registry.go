@@ -27,7 +27,12 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 )
 
-func Push(ctx context.Context, layouts map[string]string, host, repo string, dial Dial, progress func(complete, total int64)) (string, error) {
+func Push(ctx context.Context, layouts map[string]string, host, repo string, dial Dial, tlsCfg TLS, progress func(complete, total int64)) (string, error) {
+	tr, closeIdle, err := httpTransport(dial, tlsCfg)
+	if err != nil {
+		return "", fmt.Errorf("pushing to the cluster's registry at %s: %w", host, err)
+	}
+	defer closeIdle()
 	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
 	arches := make([]string, 0, len(layouts))
 	for arch := range layouts {
@@ -49,11 +54,11 @@ func Push(ctx context.Context, layouts map[string]string, host, repo string, dia
 		return "", err
 	}
 	tag := digest.Hex
-	ref, err := name.NewTag(host+"/"+repo+":"+tag, name.Insecure)
+	ref, err := name.NewTag(host + "/" + repo + ":" + tag)
 	if err != nil {
 		return "", err
 	}
-	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(httpTransport(dial))}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(tr)}
 	reported := make(chan struct{})
 	var total int64
 	if progress == nil {
@@ -110,12 +115,17 @@ func pushSize(idx v1.ImageIndex) (int64, error) {
 	return total, nil
 }
 
-func Tag(ctx context.Context, host, repo, digest, tag string, dial Dial) error {
-	ref, err := name.NewDigest(host+"/"+repo+"@sha256:"+digest, name.Insecure)
+func Tag(ctx context.Context, host, repo, digest, tag string, dial Dial, tlsCfg TLS) error {
+	tr, closeIdle, err := httpTransport(dial, tlsCfg)
+	if err != nil {
+		return fmt.Errorf("tagging %s in the cluster's registry at %s: %w", repo, host, err)
+	}
+	defer closeIdle()
+	ref, err := name.NewDigest(host + "/" + repo + "@sha256:" + digest)
 	if err != nil {
 		return err
 	}
-	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(httpTransport(dial))}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(tr)}
 	desc, err := remote.Get(ref, opts...)
 	if err == nil {
 		err = remote.Tag(ref.Context().Tag(tag), desc, opts...)
@@ -133,8 +143,23 @@ var (
 	responseTimeout = 2 * time.Minute
 )
 
-func httpTransport(dial Dial) *http.Transport {
-	return &http.Transport{
+type httpsOnlyTransport struct {
+	base *http.Transport
+}
+
+func (t httpsOnlyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || req.URL.Scheme != "https" {
+		return nil, errors.New("refusing insecure HTTP request to the cluster's registry")
+	}
+	return t.base.RoundTrip(req)
+}
+
+func httpTransport(dial Dial, tlsCfg TLS) (http.RoundTripper, func(), error) {
+	cfg, err := tlsCfg.clientConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	base := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 			defer cancel()
@@ -144,17 +169,24 @@ func httpTransport(dial Dial) *http.Transport {
 			}
 			return watch(c, responseTimeout), nil
 		},
+		TLSClientConfig:       cfg,
 		TLSHandshakeTimeout:   dialTimeout,
 		ResponseHeaderTimeout: responseTimeout,
 	}
+	return httpsOnlyTransport{base: base}, base.CloseIdleConnections, nil
 }
 
-func Remove(ctx context.Context, host, repo string, dial Dial) error {
-	reg, err := name.NewRegistry(host, name.Insecure)
+func Remove(ctx context.Context, host, repo string, dial Dial, tlsCfg TLS) error {
+	tr, closeIdle, err := httpTransport(dial, tlsCfg)
+	if err != nil {
+		return fmt.Errorf("removing %s from the cluster's registry at %s: %w", repo, host, err)
+	}
+	defer closeIdle()
+	reg, err := name.NewRegistry(host)
 	if err != nil {
 		return err
 	}
-	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(httpTransport(dial))}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(tr)}
 	repos, err := repositories(ctx, reg, repo, opts)
 	if err != nil {
 		return err
@@ -171,12 +203,17 @@ type Pushed struct {
 	Repository, Tag, Digest string
 }
 
-func PushedUnder(ctx context.Context, host, repo string, dial Dial) ([]Pushed, error) {
-	reg, err := name.NewRegistry(host, name.Insecure)
+func PushedUnder(ctx context.Context, host, repo string, dial Dial, tlsCfg TLS) ([]Pushed, error) {
+	tr, closeIdle, err := httpTransport(dial, tlsCfg)
+	if err != nil {
+		return nil, fmt.Errorf("listing the cluster's registry: %w", err)
+	}
+	defer closeIdle()
+	reg, err := name.NewRegistry(host)
 	if err != nil {
 		return nil, err
 	}
-	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(httpTransport(dial))}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(tr)}
 	repos, err := repositories(ctx, reg, repo, opts)
 	if err != nil {
 		return nil, err
@@ -208,12 +245,17 @@ func PushedUnder(ctx context.Context, host, repo string, dial Dial) ([]Pushed, e
 	return all, nil
 }
 
-func RemovePushed(ctx context.Context, host string, pushed []Pushed, dial Dial) error {
-	reg, err := name.NewRegistry(host, name.Insecure)
+func RemovePushed(ctx context.Context, host string, pushed []Pushed, dial Dial, tlsCfg TLS) error {
+	tr, closeIdle, err := httpTransport(dial, tlsCfg)
+	if err != nil {
+		return fmt.Errorf("deleting images from the cluster's registry at %s: %w", host, err)
+	}
+	defer closeIdle()
+	reg, err := name.NewRegistry(host)
 	if err != nil {
 		return err
 	}
-	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(httpTransport(dial))}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(tr)}
 	for _, image := range pushed {
 		tag := reg.Repo(image.Repository).Tag(image.Tag)
 		desc, err := remote.Head(tag, opts...)

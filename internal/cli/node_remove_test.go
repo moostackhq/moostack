@@ -18,6 +18,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/sshclient"
 	"golang.org/x/crypto/ssh"
 )
@@ -363,7 +364,23 @@ func writeUnder(t *testing.T, root, path, content string, mode os.FileMode) {
 
 func TestTheControlPlanesOwnUninstallRemovesTheRegistryAndTheAppliedCommitAndNothingElse(t *testing.T) {
 	t.Parallel()
-	zots := []string{"/etc/moostack/zot.json", "/etc/systemd/system/moostack-zot.service", "/usr/local/bin/zot", "/usr/local/bin/zot.download", "/var/lib/zot/blob", "/var/lib/private/zot/blob"}
+	zots := []string{
+		"/etc/moostack/zot.json",
+		registry.ZotDir,
+		registry.ZotCACert,
+		registry.ZotCAKey,
+		registry.ZotServerCert,
+		registry.ZotServerKey,
+		registry.ZotNodeCert,
+		registry.ZotNodeKey,
+		registry.ZotAdminCert,
+		registry.ZotAdminKey,
+		"/etc/systemd/system/moostack-zot.service",
+		"/usr/local/bin/zot",
+		"/usr/local/bin/zot.download",
+		"/var/lib/zot/blob",
+		"/var/lib/private/zot/blob",
+	}
 	for name, c := range map[string]struct {
 		downloading   int
 		kept, removed []string

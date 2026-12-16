@@ -1955,6 +1955,28 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if _, ok := nodeState(t, c.Orchestrator, name); !ok || len(steps) != 0 {
 			t.Errorf("after the refusal the cluster has the node: %t, and the steps told were %v", ok, steps)
 		}
+		for kind, badTLS := range map[string]*model.RegistryTLS{
+			"missing cert and key": {CACert: []byte("ca")},
+			"missing ca":           {ClientCert: []byte("cert"), ClientKey: []byte("key")},
+			"missing key":          {CACert: []byte("ca"), ClientCert: []byte("cert")},
+			"corrupt pem":          {CACert: []byte("not-pem"), ClientCert: []byte("not-pem"), ClientKey: []byte("not-pem")},
+		} {
+			var badSteps []orchestrator.Step
+			badName := unique("badtls")
+			badNode := model.Node{
+				Name:           badName,
+				PrivateAddress: netip.MustParseAddr("10.0.0.9"),
+				Interface:      "eth0",
+				MemoryMiB:      2048,
+				RegistryTLS:    badTLS,
+			}
+			if err := c.Orchestrator.AddNode(within(t), c.Host(t), badNode, func(p orchestrator.Progress) { badSteps = append(badSteps, p.Step) }); err == nil || len(badSteps) != 0 {
+				t.Errorf("AddNode with %s RegistryTLS: err=%v steps=%v, want refusal with no step told", kind, err, badSteps)
+			}
+			if _, ok := nodeState(t, c.Orchestrator, badName); ok {
+				t.Errorf("AddNode with %s RegistryTLS registered node %s", kind, badName)
+			}
+		}
 	})
 
 	t.Run("removing a node the cluster doesn't have succeeds", func(t *testing.T) {

@@ -28,6 +28,7 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
@@ -1450,7 +1451,7 @@ func TestWhatAnOrchestratorTellsOfAnAddFromManyGoroutinesIsReportedOneAtATime(t 
 	t.Parallel()
 	var out lockedBuffer
 	node := clusterdir.Node{Name: "node2"}
-	added, uninstalling, err := install(t.Context(), tui.New(&out, tui.Options{}), tellsFromMany{}, nil, node, modelNode(node))
+	added, uninstalling, err := install(t.Context(), tui.New(&out, tui.Options{}), tellsFromMany{}, nil, node, modelNode(node), registry.PKI{})
 	if !added || uninstalling != nil || err != nil {
 		t.Fatalf("install: added %t, uninstalling %v, %v", added, uninstalling, err)
 	}

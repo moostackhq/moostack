@@ -1302,6 +1302,15 @@ func executeClusterReconcile(
 		}
 	}
 
+	var workerRegistryTLS *model.RegistryTLS
+	if plan.AddCP == nil && len(plan.AddWorkers) > 0 {
+		var err error
+		workerRegistryTLS, err = readRegistryNodeTLS(ctx, cpClient)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	doneChecking()
 
 	checkpointed := false
@@ -1363,11 +1372,13 @@ func executeClusterReconcile(
 		if opts.Shortcut && desired.Domain != "" {
 			cpConsoleHost = clusterdir.ConsoleHost(desired.Domain)
 		}
-		err = add(ctx, r, orch, cpClient, node, plan.AddCP.Preflight, console, cpConsoleHost)
+		var cpNodeTLS *model.RegistryTLS
+		cpNodeTLS, err = add(ctx, r, orch, cpClient, node, plan.AddCP.Preflight, console, cpConsoleHost)
 		os.RemoveAll(tmpDir)
 		if err != nil {
 			return nil, partialErr(err)
 		}
+		workerRegistryTLS = cpNodeTLS
 		if opts.Shortcut {
 			if err := d.SetDeclaredNode(node.Name, plan.AddCP.Declared); err != nil {
 				return nil, err
@@ -1436,8 +1447,9 @@ func executeClusterReconcile(
 				break
 			}
 		}
+		foundNow.RegistryTLS = workerRegistryTLS.Clone()
 		r.Say("Adding %s to %s (%s, %s, %d MiB, %s)", node.Name, d.Cluster.Ref, roleName(false), node.Architecture, node.MemoryMiB, node.PrivateAddress)
-		err = add(ctx, r, orch, workerConn, node, foundNow, "", "")
+		_, err = add(ctx, r, orch, workerConn, node, foundNow, "", "")
 		workerConn.Close()
 		if err != nil {
 			return nil, partialErr(err)

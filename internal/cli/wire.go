@@ -77,7 +77,7 @@ func hostResult(ctx context.Context, res sshclient.Result, err error) (string, e
 }
 
 func (h orchestratorHost) Upload(ctx context.Context, file string, r io.Reader, mode fs.FileMode) error {
-	return h.r.Upload(ctx, file, r, mode, "root")
+	return h.r.Upload(ctx, file, r, mode, "root:root")
 }
 
 func (h orchestratorHost) DialTCP(ctx context.Context, addr string) (net.Conn, error) {

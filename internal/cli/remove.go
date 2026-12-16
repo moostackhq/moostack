@@ -91,7 +91,15 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 		return noApp
 	}
 	plannedApp := apps[idx]
-	pushed, err := registry.PushedUnder(ctx, registryAddr(cp), repository(app.Project, app.Environment, app.Name), cpClient.DialTCP)
+	adminTLS, err := readRegistryAdminTLS(ctx, cpClient)
+	if err != nil {
+		connecting.Fail()
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return err
+	}
+	pushed, err := registry.PushedUnder(ctx, registryAddr(cp), repository(app.Project, app.Environment, app.Name), cpClient.DialTCP, adminTLS)
 	if err != nil {
 		connecting.Fail()
 		if ctx.Err() != nil {
@@ -141,7 +149,7 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 		checking.Fail()
 		return fmt.Errorf("app %s on %s changed meanwhile; run again", app, d.Cluster.Ref)
 	}
-	nowPushed, err := registry.PushedUnder(ctx, registryAddr(cp), repository(app.Project, app.Environment, app.Name), cpClient.DialTCP)
+	nowPushed, err := registry.PushedUnder(ctx, registryAddr(cp), repository(app.Project, app.Environment, app.Name), cpClient.DialTCP, adminTLS)
 	if err != nil {
 		checking.Fail()
 		if ctx.Err() != nil {
@@ -155,7 +163,7 @@ func removeApp(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	checking.Done()
 	removing := r.Step(fmt.Sprintf("Removing %s from %s", name, d.Cluster.Ref))
-	if err := registry.RemovePushed(ctx, registryAddr(cp), pushed, cpClient.DialTCP); err != nil {
+	if err := registry.RemovePushed(ctx, registryAddr(cp), pushed, cpClient.DialTCP, adminTLS); err != nil {
 		removing.Fail()
 		if ctx.Err() != nil {
 			return context.Cause(ctx)

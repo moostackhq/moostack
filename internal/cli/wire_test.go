@@ -96,7 +96,7 @@ func TestTheOrchestratorActsOnTheControlPlaneThroughItsConnection(t *testing.T) 
 	if conn, err := host.DialTCP(ctx, "127.0.0.1:6443"); conn != near || err != nil {
 		t.Errorf("DialTCP: %v, %v, want the control plane's connection", conn, err)
 	}
-	want := []string{"cat file < input", "upload /etc/file -rw------- root content", "dial 127.0.0.1:6443"}
+	want := []string{"cat file < input", "upload /etc/file -rw------- root:root content", "dial 127.0.0.1:6443"}
 	if strings.Join(cp.asked, "|") != strings.Join(want, "|") || strings.Join(cp.stopped, "|") != "wait" {
 		t.Errorf("the control plane was asked %q and, to stop with the context, %q, want %q and wait", cp.asked, cp.stopped, want)
 	}
@@ -193,8 +193,25 @@ func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t
 			CA:     "an authority\n",
 		},
 	}
+	pki, err := registry.GeneratePKI(netip.MustParseAddr("10.0.0.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeTLS := pki.NodeTLS()
 	host := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
-	n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), MemoryMiB: 1974}
+	n := model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+		Interface:      "ens10",
+		PublicAddress:  netip.MustParseAddr("192.0.2.10"),
+		MemoryMiB:      1974,
+		RegistryTLS: &model.RegistryTLS{
+			CACert:     nodeTLS.CACert,
+			ClientCert: nodeTLS.ClientCert,
+			ClientKey:  nodeTLS.ClientKey,
+		},
+	}
 	orch, err := orchestratorOf(Env{}, cluster, netip.Addr{}, nil)
 	if err != nil {
 		t.Fatalf("orchestratorOf: %v", err)
@@ -204,7 +221,10 @@ func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t
 	}
 	written := strings.Join(host.asked, "\n")
 	for _, want := range []string{
-		"upload /etc/rancher/k3s/registries.yaml -rw------- root mirrors:\n    " + registry.Name + ":\n        endpoint:\n            - http://10.0.0.2:5000\n",
+		"upload /etc/rancher/k3s/registry-ca.crt -rw------- root:root " + string(nodeTLS.CACert),
+		"upload /etc/rancher/k3s/registry-client.crt -rw------- root:root " + string(nodeTLS.ClientCert),
+		"upload /etc/rancher/k3s/registry-client.key -rw------- root:root " + string(nodeTLS.ClientKey),
+		"upload /etc/rancher/k3s/registries.yaml -rw------- root:root configs:\n    10.0.0.2:5000:\n        tls:\n            ca_file: /etc/rancher/k3s/registry-ca.crt\n            cert_file: /etc/rancher/k3s/registry-client.crt\n            key_file: /etc/rancher/k3s/registry-client.key\nmirrors:\n    " + registry.Name + ":\n        endpoint:\n            - https://10.0.0.2:5000\n",
 		`email: "ops@example.com"`,
 		`server: "https://192.0.2.2:14000/dir"`,
 		`caBundle: "YW4gYXV0aG9yaXR5Cg=="`,
@@ -254,6 +274,8 @@ func (j joiningConn) Run(ctx context.Context, cmd string, stdin io.Reader) (sshc
 		return sshclient.Result{Stdout: []byte("arch=x86_64\nmem_kib=2013456\nsystemd=yes\nhas=curl\nhas=flock\nhas=ip\naddr=ens10 10.0.0.3/32\n")}, nil
 	case cmd == "cat /etc/rancher/k3s/k3s.yaml":
 		return sshclient.Result{Stdout: []byte(j.kubeconfig)}, nil
+	case strings.HasPrefix(cmd, "cat "+registry.ZotDir+"/"):
+		return j.fakeConn.Run(ctx, cmd, stdin)
 	case strings.Contains(cmd, "INSTALL_K3S_EXEC="):
 		return sshclient.Result{ExitCode: 1, Stderr: []byte("no network")}, nil
 	}

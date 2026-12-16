@@ -3,10 +3,17 @@ package orchestratortest_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	cryptorand "crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"math/rand/v2"
 	"net/netip"
 	"reflect"
@@ -2729,4 +2736,81 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 			}
 		}
 	})
+}
+
+func TestFakeAddNodeValidatesAndStripsRegistryTLS(t *testing.T) {
+	t.Parallel()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(cryptorand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafDER, err := x509.CreateCertificate(cryptorand.Reader, &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "node"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validTLS := &model.RegistryTLS{
+		CACert:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		ClientCert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		ClientKey:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER}),
+	}
+
+	f := &orchestratortest.Fake{}
+	told := false
+	err = f.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "bad-node",
+		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+		Interface:      "eth0",
+		RegistryTLS:    &model.RegistryTLS{CACert: validTLS.CACert},
+	}, func(orchestrator.Progress) { told = true })
+	if err == nil || told {
+		t.Fatalf("Fake.AddNode with incomplete RegistryTLS: err=%v told=%t, want refusal with no steps", err, told)
+	}
+	if err := f.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "good-node",
+		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+		Interface:      "eth0",
+		RegistryTLS:    validTLS,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Fake.AddNode with valid RegistryTLS: %v", err)
+	}
+	nodes, err := f.Nodes(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0].Name != "good-node" {
+		t.Errorf("Nodes() = %+v, want single good-node", nodes)
+	}
 }

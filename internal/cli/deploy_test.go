@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -84,8 +82,7 @@ func deployingProd(t *testing.T) (*fakeCluster, string) {
 	t.Helper()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	server := httptest.NewServer(ggcrregistry.New())
-	t.Cleanup(server.Close)
+	server := c.startMTLSRegistry(ggcrregistry.New())
 	c.registry = server.Listener.Addr().String()
 	return c, home
 }
@@ -1227,7 +1224,7 @@ func TestDeployRefusesAnAppThatWouldTakeWhatIsAnothersBeforeAnythingIsBuilt(t *t
 	}
 	pushed := func() string {
 		t.Helper()
-		response, err := http.Get("http://" + c.registry + "/v2/_catalog")
+		response, err := c.registryHTTPClient().Get("https://" + c.registryHost() + "/v2/_catalog")
 		if err != nil {
 			t.Fatal(err)
 		}

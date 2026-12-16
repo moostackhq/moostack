@@ -105,11 +105,11 @@ func TestDevConsoleDeployRunsTheCheckoutsConsoleOnTheCluster(t *testing.T) {
 
 func consoleFileMode(t *testing.T, c *fakeCluster, digest string) int64 {
 	t.Helper()
-	repo, err := name.NewRepository(c.registry+"/"+consoleRepository, name.Insecure)
+	repo, err := name.NewRepository(c.registryHost() + "/" + consoleRepository)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := ggcrremote.Index(repo.Tag(digest))
+	idx, err := ggcrremote.Index(repo.Tag(digest), c.registryOpt())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,8 +197,8 @@ func TestADevConsoleThatDoesntGetReadyLeavesTheOneThatRunsMarked(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "the console isn't ready") {
 		t.Fatalf("deploy of a console that doesn't get ready: %v\n%s", err, out)
 	}
-	repo, _ := name.NewRepository(c.registry+"/"+consoleRepository, name.Insecure)
-	live, err := ggcrremote.Head(repo.Tag(registry.LiveTag))
+	repo, _ := name.NewRepository(c.registryHost() + "/" + consoleRepository)
+	live, err := ggcrremote.Head(repo.Tag(registry.LiveTag), c.registryOpt())
 	if err != nil {
 		t.Fatal(err)
 	}

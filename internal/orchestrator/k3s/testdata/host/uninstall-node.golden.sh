@@ -4,7 +4,7 @@ for i in $(seq 60); do
 done
 s=0
 if [ -x /usr/local/bin/k3s-agent-uninstall.sh ]; then /usr/local/bin/k3s-agent-uninstall.sh || s=$?; fi
-rm -f /etc/rancher/k3s/config.yaml /etc/rancher/k3s/registries.yaml /etc/systemd/system/k3s-agent.service.d/memory.conf /var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf
+rm -f /etc/rancher/k3s/config.yaml /etc/rancher/k3s/registries.yaml /etc/rancher/k3s/registry-ca.crt /etc/rancher/k3s/registry-client.crt /etc/rancher/k3s/registry-client.key /etc/systemd/system/k3s-agent.service.d/memory.conf /var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf
 for d in /etc/rancher/k3s /etc/rancher /etc/systemd/system/k3s-agent.service.d /var/lib/rancher/k3s/agent/etc/kubelet.conf.d /var/lib/rancher/k3s/agent/etc /var/lib/rancher/k3s/agent /var/lib/rancher/k3s /var/lib/rancher; do rmdir "$d" 2>/dev/null; done
 systemctl daemon-reload
 exit $s

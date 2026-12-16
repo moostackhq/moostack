@@ -30,6 +30,7 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/sshclient"
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
@@ -148,7 +149,18 @@ func TestNodeAddMakesTheFirstTheControlPlaneAndJoinsTheOthers(t *testing.T) {
 		"node1": {Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 1974, GOGC: "25", GOMEMLIMIT: "197MiB"},
 		"node2": {Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 1974, GOGC: "25", GOMEMLIMIT: "197MiB"},
 	} {
-		if got := c.orch.added[name]; got != want {
+		got := c.orch.added[name]
+		if !got.RegistryTLS.Valid() {
+			t.Errorf("%s: AddNode was called without valid RegistryTLS", name)
+		} else {
+			if string(got.RegistryTLS.CACert) != h1.files[registry.ZotCACert] ||
+				string(got.RegistryTLS.ClientCert) != h1.files[registry.ZotNodeCert] ||
+				string(got.RegistryTLS.ClientKey) != h1.files[registry.ZotNodeKey] {
+				t.Errorf("%s: AddNode RegistryTLS doesn't match control plane's ca.crt and node.{crt,key}", name)
+			}
+		}
+		got.RegistryTLS = nil
+		if got != want {
 			t.Errorf("the orchestrator was asked to add\n%+v, want what it found the host to be,\n%+v", got, want)
 		}
 		written, err := d.Node(name)
@@ -516,15 +528,15 @@ func TestNodeAddMakesThePublicAddressTheNodesExternalOne(t *testing.T) {
 
 func consoleImage(t *testing.T, c *fakeCluster, arch string) (tags []string, digest string) {
 	t.Helper()
-	repo, err := name.NewRepository(c.registry+"/"+consoleRepository, name.Insecure)
+	repo, err := name.NewRepository(c.registryHost() + "/" + consoleRepository)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tags, err = ggcrremote.List(repo); err != nil || len(tags) == 0 {
+	if tags, err = ggcrremote.List(repo, c.registryOpt()); err != nil || len(tags) == 0 {
 		return nil, ""
 	}
 	slices.Sort(tags)
-	idx, err := ggcrremote.Index(repo.Tag(tags[0]))
+	idx, err := ggcrremote.Index(repo.Tag(tags[0]), c.registryOpt())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -707,7 +719,7 @@ func TestRemovingAnAppNamedMoostackLeavesTheConsolesImage(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", c.registry)
 	}
 	for _, app := range []string{"moostack", "console", "moostack-console"} {
-		if err := registry.Remove(t.Context(), c.registry, app, dial); err != nil {
+		if err := registry.Remove(t.Context(), c.registryHost(), app, dial, c.registryTLS()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1300,9 +1312,13 @@ func TestAnOrchestratorThatFailsWithoutTellingThatItUninstallsStopsTheRegistrysI
 		t.Fatal(err)
 	}
 	node := clusterdir.Node{Name: "node1", ControlPlane: true, Architecture: "amd64", PrivateAddress: netip.MustParseAddr("10.0.0.2")}
+	pki, err := registry.GeneratePKI(node.PrivateAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node, modelNode(node))
+		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node, modelNode(node), pki)
 		done <- err
 	}()
 	select {
@@ -1312,5 +1328,100 @@ func TestAnOrchestratorThatFailsWithoutTellingThatItUninstallsStopsTheRegistrysI
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("install still waits for the registry's install 5 seconds after the orchestrator failed")
+	}
+}
+
+func TestZotPKIBootstrapPermissionsKeyIsolationAndNoClusterDirLeak(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	h1 := c.hosts["root@h1"]
+	h2 := c.hosts["root@h2"]
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+
+	wantCPFiles := []string{
+		registry.ZotCACert,
+		registry.ZotCAKey,
+		registry.ZotServerCert,
+		registry.ZotServerKey,
+		registry.ZotNodeCert,
+		registry.ZotNodeKey,
+		registry.ZotAdminCert,
+		registry.ZotAdminKey,
+	}
+	for _, p := range wantCPFiles {
+		if h1.files[p] == "" {
+			t.Errorf("control plane missing %s", p)
+		}
+		if h1.modes[p] != 0o600 {
+			t.Errorf("control plane %s mode = %o, want 0600", p, h1.modes[p])
+		}
+		if h1.owners[p] != "root:root" {
+			t.Errorf("control plane %s owner = %q, want root:root", p, h1.owners[p])
+		}
+	}
+	if !c.ran("root@h1", zotDirScript) {
+		t.Error("control plane did not create /etc/moostack/zot with 0700 root:root")
+	}
+
+	for _, forbidden := range []string{registry.ZotCAKey, registry.ZotServerKey, registry.ZotAdminCert, registry.ZotAdminKey} {
+		if h2.files[forbidden] != "" {
+			t.Errorf("worker received forbidden file %s", forbidden)
+		}
+		if c.ran("root@h1", "cat "+forbidden) {
+			t.Errorf("worker join read forbidden file %s from control plane", forbidden)
+		}
+	}
+
+	wTLS := c.orch.added["node2"].RegistryTLS
+	if !wTLS.Valid() {
+		t.Fatal("worker AddNode did not receive valid RegistryTLS")
+	}
+	if string(wTLS.CACert) != h1.files[registry.ZotCACert] ||
+		string(wTLS.ClientCert) != h1.files[registry.ZotNodeCert] ||
+		string(wTLS.ClientKey) != h1.files[registry.ZotNodeKey] {
+		t.Error("worker RegistryTLS does not match control plane's ca.crt and node.{crt,key}")
+	}
+
+	for _, secretFile := range []string{registry.ZotCAKey, registry.ZotServerKey, registry.ZotNodeKey, registry.ZotAdminKey} {
+		lines := strings.Split(strings.TrimSpace(h1.files[secretFile]), "\n")
+		if len(lines) < 3 {
+			t.Fatalf("unexpected PEM for %s", secretFile)
+		}
+		body := lines[1]
+		for _, cmd := range c.runs {
+			if strings.Contains(cmd, body) || strings.Contains(cmd, "BEGIN EC PRIVATE KEY") {
+				t.Errorf("private key %s interpolated into shell command: %s", secretFile, cmd)
+			}
+		}
+		err := filepath.WalkDir(filepath.Join(home, "clusters"), func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if strings.Contains(string(data), body) || strings.Contains(string(data), "BEGIN EC PRIVATE KEY") {
+				t.Errorf("private key %s leaked into cluster directory file %s", secretFile, p)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestReadRegistryTLSNeverLeaksKeyStdoutOnNonZeroExit(t *testing.T) {
+	t.Parallel()
+	const secret = "BEGIN EC PRIVATE KEY PARTIAL LEAK SENTINEL"
+	r := &stubRemote{result: sshclient.Result{ExitCode: 1, Stdout: []byte(secret)}}
+	_, err := readRegistryAdminTLS(t.Context(), r)
+	if err == nil {
+		t.Fatal("readRegistryAdminTLS succeeded on non-zero exit")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("error leaked stdout key material: %v", err)
 	}
 }
