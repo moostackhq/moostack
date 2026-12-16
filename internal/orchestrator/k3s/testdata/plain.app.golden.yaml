@@ -3,8 +3,11 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: plain
-  name: plain.default
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
+  name: app-default
   namespace: acme-prod-plain
 spec:
   egress:
@@ -54,8 +57,11 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: plain
     moostack.dev/container: worker
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
   name: worker
   namespace: acme-prod-plain
 spec:
@@ -73,8 +79,11 @@ spec:
   template:
     metadata:
       labels:
+        app.kubernetes.io/managed-by: moostack
         moostack.dev/app: plain
         moostack.dev/container: worker
+        moostack.dev/environment: prod
+        moostack.dev/project: acme
     spec:
       automountServiceAccountToken: false
       containers:

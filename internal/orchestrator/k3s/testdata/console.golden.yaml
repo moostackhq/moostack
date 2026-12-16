@@ -1,13 +1,21 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: moostack-console
+  name: console
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: moostack-console
+  name: console
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 rules:
   - apiGroups: [""]
     resources: [pods, namespaces, replicationcontrollers, nodes, configmaps]
@@ -28,34 +36,44 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: moostack-console
+  name: console
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: moostack-console
+  name: console
 subjects:
   - kind: ServiceAccount
-    name: moostack-console
+    name: console
     namespace: moostack-system
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: moostack-console
+  name: console
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 spec:
   replicas: 1
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      app: moostack-console
+      app.kubernetes.io/name: console
   template:
     metadata:
       labels:
-        app: moostack-console
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: console
+        app.kubernetes.io/part-of: moostack
     spec:
-      serviceAccountName: moostack-console
+      serviceAccountName: console
       nodeSelector:
         node-role.kubernetes.io/control-plane: "true"
       securityContext:
@@ -89,11 +107,15 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: moostack-console
+  name: console
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 spec:
   selector:
-    app: moostack-console
+    app.kubernetes.io/name: console
   ports:
     - name: http
       port: 80
@@ -102,8 +124,12 @@ spec:
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
-  name: moostack-console
+  name: console
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 spec:
   entryPoints: [websecure]
   routes:
@@ -111,6 +137,6 @@ spec:
       kind: Rule
       priority: 10000
       services:
-        - name: moostack-console
+        - name: console
           port: http
   tls: {}

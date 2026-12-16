@@ -26,8 +26,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
-const issuer = "moostack"
-
 const servicesTimeout = 5 * time.Minute
 
 var clusterIssuers = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}
@@ -46,14 +44,14 @@ func (a *api) services(ctx context.Context) (now []item, missing []string, err e
 	}
 
 	certificates := item{name: "certificate issuer", state: "waiting for cert-manager"}
-	iss, err := a.dynamic.Resource(clusterIssuers).Get(ctx, issuer, metav1.GetOptions{})
+	iss, err := a.dynamic.Resource(clusterIssuers).Get(ctx, defaultIssuerName, metav1.GetOptions{})
 	if absent(err) != nil {
 		return nil, nil, err
 	}
 	if err == nil && conditionIs(iss, "Ready", "True") {
 		certificates.state, certificates.done = "ready", true
 	} else {
-		waiting := "the issuer " + issuer
+		waiting := "the issuer " + defaultIssuerName
 		if iss != nil {
 			if reason := conditionMessage(iss, "Ready"); reason != "" {
 				waiting += " (" + reason + ")"
@@ -63,7 +61,7 @@ func (a *api) services(ctx context.Context) (now []item, missing []string, err e
 	}
 
 	certManager := item{name: "cert-manager", state: "installing"}
-	webhook, err := a.client.AppsV1().Deployments("cert-manager").Get(ctx, "cert-manager-webhook", metav1.GetOptions{})
+	webhook, err := a.client.AppsV1().Deployments(certManagerNamespace).Get(ctx, certManagerWebhookName, metav1.GetOptions{})
 	if absent(err) != nil {
 		return nil, nil, err
 	}
@@ -82,7 +80,7 @@ func (a *api) services(ctx context.Context) (now []item, missing []string, err e
 	}
 
 	proxy := item{name: "Traefik", state: "installing"}
-	traefik, err := a.client.AppsV1().DaemonSets("kube-system").Get(ctx, "traefik", metav1.GetOptions{})
+	traefik, err := a.client.AppsV1().DaemonSets(kubeSystemNamespace).Get(ctx, traefikName, metav1.GetOptions{})
 	if absent(err) != nil {
 		return nil, nil, err
 	}
@@ -94,8 +92,8 @@ func (a *api) services(ctx context.Context) (now []item, missing []string, err e
 		missing = append(missing, "Traefik")
 	}
 
-	ports, err := a.client.CoreV1().Pods("kube-system").List(ctx, metav1.ListOptions{
-		LabelSelector: "svccontroller.k3s.cattle.io/svcname=traefik",
+	ports, err := a.client.CoreV1().Pods(kubeSystemNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: svcControllerLabel + "=" + traefikName,
 		FieldSelector: "status.phase=" + string(corev1.PodRunning),
 		Limit:         1,
 	})
@@ -172,12 +170,14 @@ func (a *api) waitServices(ctx context.Context, t *items) error {
 	return err
 }
 
-const traefikConfig = `apiVersion: helm.cattle.io/v1
+func traefikConfig() string {
+	return fmt.Sprintf(`apiVersion: helm.cattle.io/v1
 kind: HelmChartConfig
 metadata:
-  name: traefik
-  namespace: kube-system
-spec:
+  name: %[1]s
+  namespace: %[2]s
+  labels:
+%[3]sspec:
   valuesContent: |-
     ports:
       web:
@@ -197,7 +197,8 @@ spec:
     service:
       spec:
         externalTrafficPolicy: Local
-`
+`, traefikName, kubeSystemNamespace, yamlMap(4, systemLabels(partTraefik)))
+}
 
 func ensureTraefikConfig(ctx context.Context, cp orchestrator.Host) error {
 	if cp == nil {
@@ -206,15 +207,16 @@ func ensureTraefikConfig(ctx context.Context, cp orchestrator.Host) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	path := autoDeployFile("traefik-config")
+	path := autoDeployFile(manifestTraefikConfig)
+	want := traefikConfig()
 	got, err := cp.Run(ctx, "cat "+shellQuote(path), nil)
-	if err == nil && got == traefikConfig {
+	if err == nil && got == want {
 		return nil
 	}
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	if err := write(ctx, cp, path, traefikConfig); err != nil {
+	if err := write(ctx, cp, path, want); err != nil {
 		return fmt.Errorf("writing Traefik's configuration: %w", err)
 	}
 	return nil
@@ -243,7 +245,7 @@ func traefikStrictPrefixReady(d appsv1.DaemonSet) bool {
 }
 
 func (a *api) traefikNeedsStrictPrefix(ctx context.Context) (bool, error) {
-	traefik, err := a.client.AppsV1().DaemonSets("kube-system").Get(ctx, "traefik", metav1.GetOptions{})
+	traefik, err := a.client.AppsV1().DaemonSets(kubeSystemNamespace).Get(ctx, traefikName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
@@ -258,7 +260,7 @@ func (a *api) waitTraefikStrictPrefix(ctx context.Context, t *items) error {
 		return context.Cause(ctx)
 	}
 	err := poll(ctx, servicesTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
-		traefik, err := a.client.AppsV1().DaemonSets("kube-system").Get(ctx, "traefik", metav1.GetOptions{})
+		traefik, err := a.client.AppsV1().DaemonSets(kubeSystemNamespace).Get(ctx, traefikName, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			t.are(item{name: "Traefik", state: "installing"})
 			return false, nil
@@ -285,19 +287,20 @@ func certManager() string {
 	return fmt.Sprintf(`apiVersion: helm.cattle.io/v1
 kind: HelmChart
 metadata:
-  name: cert-manager
-  namespace: kube-system
-spec:
+  name: %[1]s
+  namespace: %[2]s
+  labels:
+%[3]sspec:
   repo: https://charts.jetstack.io
-  chart: cert-manager
-  version: %s
-  targetNamespace: cert-manager
+  chart: %[1]s
+  version: %[4]s
+  targetNamespace: %[5]s
   createNamespace: true
   valuesContent: |-
     crds:
       enabled: true
     enableCertificateOwnerRef: true
-`, certManagerVersion)
+`, certManagerName, kubeSystemNamespace, yamlMap(4, systemLabels(partCertManager)), certManagerVersion, certManagerNamespace)
 }
 
 const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
@@ -307,12 +310,13 @@ func issuerManifest(c Cluster, public bool) string {
 		return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: %s
-spec:
+  name: %[1]s
+  labels:
+%[2]sspec:
   selfSigned: {}
-`, issuer)
+`, defaultIssuerName, yamlMap(4, issuerLabels(defaultIssuerName)))
 	}
-	return acmeIssuer(c, issuer, "")
+	return acmeIssuer(c, defaultIssuerName, "")
 }
 
 func acmeIssuer(c Cluster, name, profile string) string {
@@ -332,24 +336,21 @@ func acmeIssuer(c Cluster, name, profile string) string {
 	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: %s
-spec:
+  name: %[1]s
+  labels:
+%[2]sspec:
   acme:
-    server: %s
-%s%s%s    privateKeySecretRef:
-      name: %s-acme-account
+    server: %[3]s
+%[4]s%[5]s%[6]s    privateKeySecretRef:
+      name: %[7]s
     solvers:
       - http01:
           ingress:
-            ingressClassName: traefik
-`, name, server, authority, email, profile, name)
+            ingressClassName: %[8]s
+`, name, yamlMap(4, issuerLabels(name)), server, authority, email, profile, acmeAccountSecret(name), traefikName)
 }
 
-const (
-	addresses               = "moostack-addresses"
-	addressesSecret         = "moostack-addresses-tls"
-	maxCertificateAddresses = 25
-)
+const maxCertificateAddresses = 25
 
 func addressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) string {
 	others = slices.DeleteFunc(slices.Clone(others), func(a netip.Addr) bool { return !public(a) })
@@ -361,21 +362,23 @@ func addressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) str
 		return ""
 	}
 	named = named[:min(len(named), maxCertificateAddresses)]
+	labels := yamlMap(4, systemLabels(partNodeAddresses))
 	var b strings.Builder
-	b.WriteString(acmeIssuer(c, addresses, "shortlived"))
+	b.WriteString(acmeIssuer(c, nodeAddressesName, "shortlived"))
 	fmt.Fprintf(&b, `---
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
   name: %[1]s
   namespace: %[2]s
-spec:
+  labels:
+%[4]sspec:
   secretName: %[3]s
   issuerRef:
     kind: ClusterIssuer
     name: %[1]s
   ipAddresses:
-`, addresses, consoleNamespace, addressesSecret)
+`, nodeAddressesName, systemNamespace, nodeAddressesSecretName, labels)
 	for _, a := range named {
 		fmt.Fprintf(&b, "    - %q\n", a.String())
 	}
@@ -383,12 +386,13 @@ spec:
 apiVersion: traefik.io/v1alpha1
 kind: TLSStore
 metadata:
-  name: default
-  namespace: %s
-spec:
+  name: %[1]s
+  namespace: %[2]s
+  labels:
+%[4]sspec:
   defaultCertificate:
-    secretName: %s
-`, consoleNamespace, addressesSecret)
+    secretName: %[3]s
+`, tlsStoreDefaultName, systemNamespace, nodeAddressesSecretName, labels)
 	if len(others) > 0 {
 		var hosts []string
 		for _, a := range others {
@@ -400,7 +404,8 @@ kind: IngressRoute
 metadata:
   name: %[1]s
   namespace: %[2]s
-spec:
+  labels:
+%[5]sspec:
   entryPoints: [websecure]
   routes:
     - match: (%[3]s) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
@@ -410,7 +415,7 @@ spec:
         - name: %[4]s
           port: http
   tls: {}
-`, addresses, consoleNamespace, strings.Join(hosts, " || "), consoleName)
+`, nodeAddressesName, systemNamespace, strings.Join(hosts, " || "), consoleName, labels)
 	}
 	return b.String()
 }
@@ -440,7 +445,7 @@ func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving str
 		if added.Name != "" && n.Name == added.Name {
 			address, joined = added.PublicAddress, true
 		}
-		switch isControlPlane := n.Labels["node-role.kubernetes.io/control-plane"] == "true"; {
+		switch isControlPlane := n.Labels[controlPlaneRoleLabel] == "true"; {
 		case !public(address) || address == controlPlane || slices.Contains(others, address):
 		case isControlPlane && !controlPlane.IsValid():
 			controlPlane = address
@@ -526,23 +531,16 @@ func (b *Backend) writeCertificates(ctx context.Context, a *api, cp orchestrator
 		return err
 	}
 	c := b.clusterSnapshot()
-	if err := write(ctx, cp, autoDeployFile("issuer"), issuerManifest(c, controlPlane.IsValid() || len(others) > 0)); err != nil {
+	if err := write(ctx, cp, autoDeployFile(manifestIssuer), issuerManifest(c, controlPlane.IsValid() || len(others) > 0)); err != nil {
 		return fmt.Errorf("writing the issuer: %w", err)
 	}
-	if err := write(ctx, cp, autoDeployFile("addresses"), addressObjects(c, controlPlane, others)); err != nil {
+	if err := write(ctx, cp, autoDeployFile(manifestAddresses), addressObjects(c, controlPlane, others)); err != nil {
 		return fmt.Errorf("writing the certificate of the nodes' addresses: %w", err)
 	}
 	return nil
 }
 
-func autoDeployFile(name string) string {
-	return "/var/lib/rancher/k3s/server/manifests/moostack-" + name + ".yaml"
-}
-
 const (
-	consoleNamespace      = "moostack-system"
-	consoleName           = "moostack-console"
-	consoleContainer      = "console"
 	consoleAppliedTimeout = 2 * time.Minute
 	consoleReadyTimeout   = 5 * time.Minute
 	consoleStateRead      = 5 * time.Second
@@ -559,17 +557,26 @@ func systemObjects(controlPlane netip.Addr) string {
           port: 6443
 `, cp.String())
 	}
+	sysLabels := yamlMap(4, systemLabels(partSystem))
+	conLabels := yamlMap(4, systemLabels(partConsole))
+	conSel := yamlMap(6, consoleSelector())
+	kubeSysNS := yamlMap(14, namespaceSelectorLabels(kubeSystemNamespace))
+	traefikPeer := yamlMap(14, traefikPeerSelector())
+	dnsPeer := yamlMap(14, kubeDNSPeerSelector())
+	solverSel := yamlMap(6, solverSelector())
 	return fmt.Sprintf(`apiVersion: v1
 kind: Namespace
 metadata:
   name: %[1]s
----
+  labels:
+%[5]s---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: %[1]s-default-deny
+  name: %[12]s
   namespace: %[1]s
-spec:
+  labels:
+%[5]sspec:
   podSelector: {}
   policyTypes:
     - Ingress
@@ -580,33 +587,29 @@ kind: NetworkPolicy
 metadata:
   name: %[2]s
   namespace: %[1]s
-spec:
+  labels:
+%[6]sspec:
   podSelector:
     matchLabels:
-      app: %[2]s
-  policyTypes:
+%[7]s  policyTypes:
     - Ingress
     - Egress
   ingress:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
+%[8]s          podSelector:
             matchLabels:
-              app.kubernetes.io/name: traefik
-      ports:
+%[9]s      ports:
         - protocol: TCP
           port: 8080
   egress:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
+%[8]s          podSelector:
             matchLabels:
-              k8s-app: kube-dns
-      ports:
+%[10]s      ports:
         - protocol: UDP
           port: 53
         - protocol: TCP
@@ -615,26 +618,24 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: moostack-http01-solver
+  name: %[4]s
   namespace: %[1]s
-spec:
+  labels:
+%[5]sspec:
   podSelector:
     matchLabels:
-      %[4]s: "true"
-  policyTypes:
+%[11]s  policyTypes:
     - Ingress
   ingress:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
+%[8]s          podSelector:
             matchLabels:
-              app.kubernetes.io/name: traefik
-      ports:
+%[9]s      ports:
         - protocol: TCP
           port: 8089
-`, consoleNamespace, consoleName, apiserverRule, solverLabel)
+`, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName)
 }
 
 func consoleObjects(image string, addresses []netip.Addr) string {
@@ -642,17 +643,23 @@ func consoleObjects(image string, addresses []netip.Addr) string {
 	for _, a := range addresses {
 		hosts = append(hosts, "Host(`"+a.String()+"`)")
 	}
+	labels4 := yamlMap(4, systemLabels(partConsole))
+	labels8 := yamlMap(8, systemLabels(partConsole))
+	sel4 := yamlMap(4, consoleSelector())
+	sel6 := yamlMap(6, consoleSelector())
 	return fmt.Sprintf(`apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: %[4]s
   namespace: %[1]s
----
+  labels:
+%[6]s---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: %[4]s
-rules:
+  labels:
+%[6]srules:
   - apiGroups: [""]
     resources: [pods, namespaces, replicationcontrollers, nodes, configmaps]
     verbs: [list]
@@ -673,7 +680,8 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   name: %[4]s
-roleRef:
+  labels:
+%[6]sroleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: %[4]s
@@ -687,21 +695,20 @@ kind: Deployment
 metadata:
   name: %[4]s
   namespace: %[1]s
-spec:
+  labels:
+%[6]sspec:
   replicas: 1
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      app: %[4]s
-  template:
+%[9]s  template:
     metadata:
       labels:
-        app: %[4]s
-    spec:
+%[7]s    spec:
       serviceAccountName: %[4]s
       nodeSelector:
-        node-role.kubernetes.io/control-plane: "true"
+        %[10]s: "true"
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -735,10 +742,10 @@ kind: Service
 metadata:
   name: %[4]s
   namespace: %[1]s
-spec:
+  labels:
+%[6]sspec:
   selector:
-    app: %[4]s
-  ports:
+%[8]s  ports:
     - name: http
       port: 80
       targetPort: http
@@ -748,7 +755,8 @@ kind: IngressRoute
 metadata:
   name: %[4]s
   namespace: %[1]s
-spec:
+  labels:
+%[6]sspec:
   entryPoints: [websecure]
   routes:
     - match: (%[3]s) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
@@ -758,7 +766,7 @@ spec:
         - name: %[4]s
           port: http
   tls: {}
-`, consoleNamespace, image, strings.Join(hosts, " || "), consoleName, consoleContainer)
+`, systemNamespace, image, strings.Join(hosts, " || "), consoleName, consoleContainer, labels4, labels8, sel4, sel6, controlPlaneRoleLabel)
 }
 
 func (b *Backend) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
@@ -773,7 +781,7 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 	if host == nil {
 		return errNoControlPlane
 	}
-	if err := write(ctx, host, autoDeployFile("console"), consoleObjects(image, addresses)); err != nil {
+	if err := write(ctx, host, autoDeployFile(manifestConsole), consoleObjects(image, addresses)); err != nil {
 		return fmt.Errorf("writing the console's objects: %w", err)
 	}
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
@@ -784,7 +792,7 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 	if err != nil {
 		return err
 	}
-	deployments := a.client.AppsV1().Deployments(consoleNamespace)
+	deployments := a.client.AppsV1().Deployments(systemNamespace)
 	var why error
 	err = poll(ctx, consoleAppliedTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
 		d, err := deployments.Get(ctx, consoleName, metav1.GetOptions{})
@@ -836,7 +844,7 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 		return false, nil
 	})
 	if errors.Is(err, errNotInTime) {
-		return fmt.Errorf("the console isn't ready: %s\n%s", waiting, a.diagnostics(ctx, consoleNamespace))
+		return fmt.Errorf("the console isn't ready: %s\n%s", waiting, a.diagnostics(ctx, systemNamespace))
 	}
 	if err != nil {
 		return fmt.Errorf("the console isn't ready: %w", err)
@@ -845,19 +853,19 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 }
 
 func (a *api) consoleState(ctx context.Context, d appsv1.Deployment) (string, error) {
-	selector := metav1.ListOptions{LabelSelector: "app=" + consoleName}
-	sets, err := a.client.AppsV1().ReplicaSets(consoleNamespace).List(ctx, selector)
+	selector := metav1.ListOptions{LabelSelector: consoleSelectorString()}
+	sets, err := a.client.AppsV1().ReplicaSets(systemNamespace).List(ctx, selector)
 	if err != nil {
 		return "", err
 	}
-	pods, err := a.client.CoreV1().Pods(consoleNamespace).List(ctx, selector)
+	pods, err := a.client.CoreV1().Pods(systemNamespace).List(ctx, selector)
 	if err != nil {
 		return "", err
 	}
 	r := deploymentReplicas(d, sets.Items, pods.Items)
 	var pulling map[types.UID]bool
 	if slices.ContainsFunc(r.behind, isCreating) {
-		if pulling, err = a.pulling(ctx, consoleNamespace); err != nil {
+		if pulling, err = a.pulling(ctx, systemNamespace); err != nil {
 			return "", err
 		}
 	}
@@ -868,21 +876,18 @@ func (a *api) consoleState(ctx context.Context, d appsv1.Deployment) (string, er
 	return r.why(want, pulling), nil
 }
 
-const (
-	consoleHost       = "moostack-console-host"
-	consoleHostSecret = "moostack-console-host-tls"
-)
-
 func consoleHostObjects(host string) string {
 	if host == "" {
 		return ""
 	}
+	labels := yamlMap(4, systemLabels(partConsole, componentHost))
 	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
   name: %[1]s
   namespace: %[2]s
-spec:
+  labels:
+%[7]sspec:
   secretName: %[3]s
   issuerRef:
     kind: ClusterIssuer
@@ -895,7 +900,8 @@ kind: IngressRoute
 metadata:
   name: %[1]s
   namespace: %[2]s
-spec:
+  labels:
+%[7]sspec:
   entryPoints: [websecure]
   routes:
     - match: Host(`+"`%[5]s`"+`) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
@@ -920,11 +926,12 @@ kind: Middleware
 metadata:
   name: %[1]s
   namespace: %[2]s
-spec:
+  labels:
+%[7]sspec:
   redirectRegex:
     regex: ^https://([^/?#]+)/(\?.*)?$
     replacement: https://${1}/console/
-`, consoleHost, consoleNamespace, consoleHostSecret, issuer, host, consoleName)
+`, consoleHostName, systemNamespace, consoleHostSecretName, defaultIssuerName, host, consoleName, labels)
 }
 
 func (b *Backend) ServeConsoleAt(ctx context.Context, host string) error {
@@ -940,7 +947,7 @@ func (b *Backend) ServeConsoleAt(ctx context.Context, host string) error {
 	if cp == nil {
 		return errNoControlPlane
 	}
-	if err := write(ctx, cp, autoDeployFile("console-host"), consoleHostObjects(host)); err != nil {
+	if err := write(ctx, cp, autoDeployFile(manifestConsoleHost), consoleHostObjects(host)); err != nil {
 		if host == "" {
 			return causeIfEnded(ctx, fmt.Errorf("removing the console's objects at its host: %w", err))
 		}
@@ -962,8 +969,8 @@ func (b *Backend) consoleToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	pods, err := a.client.CoreV1().Pods(consoleNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app=" + consoleName,
+	pods, err := a.client.CoreV1().Pods(systemNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: consoleSelectorString(),
 		FieldSelector: "status.phase=" + string(corev1.PodRunning),
 	})
 	if err != nil {
@@ -971,7 +978,7 @@ func (b *Backend) consoleToken(ctx context.Context) (string, error) {
 	}
 	for _, p := range pods.Items {
 		if p.DeletionTimestamp == nil {
-			out, err := a.exec(ctx, consoleNamespace, p.Name, consoleContainer, "console", "token")
+			out, err := a.exec(ctx, systemNamespace, p.Name, consoleContainer, "console", "token")
 			return strings.TrimSpace(out), err
 		}
 	}

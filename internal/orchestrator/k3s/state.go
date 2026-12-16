@@ -352,7 +352,7 @@ func nodeStateOf(n corev1.Node) model.NodeState {
 		Architecture: n.Status.NodeInfo.Architecture,
 		Version:      n.Status.NodeInfo.KubeletVersion,
 		MemoryMiB:    int(n.Status.Capacity.Memory().Value() >> 20),
-		ControlPlane: n.Labels["node-role.kubernetes.io/control-plane"] == "true",
+		ControlPlane: n.Labels[controlPlaneRoleLabel] == "true",
 		Cordoned:     n.Spec.Unschedulable,
 	}
 	for _, addr := range n.Status.Addresses {

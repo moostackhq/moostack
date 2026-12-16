@@ -241,7 +241,7 @@ func TestRoutesRenderPerRouteIngressesWithSortedPrefixPathsAndTLSSecrets(t *test
 			ingresses[o.GetName()] = o
 		}
 	}
-	for _, wantName := range []string{"site", "www", "preview.default-host"} {
+	for _, wantName := range []string{"site", "www", "preview"} {
 		ing := ingresses[wantName]
 		if ing == nil {
 			t.Fatalf("missing Ingress %q (got %v)", wantName, ingresses)
@@ -250,12 +250,14 @@ func TestRoutesRenderPerRouteIngressesWithSortedPrefixPathsAndTLSSecrets(t *test
 		if labels["moostack.dev/app"] != "shop" {
 			t.Errorf("Ingress %s app label = %q, want shop", wantName, labels["moostack.dev/app"])
 		}
-		wantRoute := strings.TrimSuffix(wantName, ".default-host")
-		if labels["moostack.dev/route"] != wantRoute {
-			t.Errorf("Ingress %s route label = %q, want %q", wantName, labels["moostack.dev/route"], wantRoute)
+		if labels["moostack.dev/route"] != wantName {
+			t.Errorf("Ingress %s route label = %q, want %q", wantName, labels["moostack.dev/route"], wantName)
 		}
 		if _, hasContainer := labels["moostack.dev/container"]; hasContainer {
 			t.Errorf("Ingress %s unexpectedly carries moostack.dev/container label", wantName)
+		}
+		if (wantName == "preview") != (labels["moostack.dev/default-host"] == "true") {
+			t.Errorf("Ingress %s default-host label = %q", wantName, labels["moostack.dev/default-host"])
 		}
 	}
 	siteRules, _, _ := unstructured.NestedSlice(ingresses["site"].Object, "spec", "rules")
@@ -270,9 +272,9 @@ func TestRoutesRenderPerRouteIngressesWithSortedPrefixPathsAndTLSSecrets(t *test
 	if apiBackend["name"] != "api" || apiBackend["port"].(map[string]any)["number"] != float64(3000) {
 		t.Errorf("/api backend = %+v, want api:3000", apiBackend)
 	}
-	previewTLS, _, _ := unstructured.NestedSlice(ingresses["preview.default-host"].Object, "spec", "tls")
-	if sec := previewTLS[0].(map[string]any)["secretName"]; sec != "preview.default-host-tls" {
-		t.Errorf("preview TLS secret = %v, want preview.default-host-tls", sec)
+	previewTLS, _, _ := unstructured.NestedSlice(ingresses["preview"].Object, "spec", "tls")
+	if sec := previewTLS[0].(map[string]any)["secretName"]; sec != "tls-preview-default" {
+		t.Errorf("preview TLS secret = %v, want tls-preview-default", sec)
 	}
 
 	longest := strings.Repeat(strings.Repeat("a", 49)+".", 5) + "com"
@@ -924,8 +926,8 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 				if imm, ok, _ := unstructured.NestedBool(o.Object, "immutable"); !ok || !imm {
 					problems = append(problems, "secret is not immutable")
 				}
-				if len(object) > 137 {
-					problems = append(problems, fmt.Sprintf("secret name %s longer than 137 characters", object))
+				if len(object) > 73 {
+					problems = append(problems, fmt.Sprintf("secret name %s longer than 73 characters", object))
 				}
 				data, _, _ := unstructured.NestedStringMap(o.Object, "data")
 				for key := range data {

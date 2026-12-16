@@ -875,20 +875,20 @@ func TestReconcileACMEPublicVsPrivateAndNoCertificateTouch(t *testing.T) {
 	s.put(&unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "ClusterIssuer",
-		"metadata":   map[string]any{"name": issuer},
+		"metadata":   map[string]any{"name": defaultIssuerName},
 		"spec":       map[string]any{"selfSigned": map[string]any{}},
 	}})
-	certKey := fakeObjKey("cert-manager.io", "certificates", "moostack-system", consoleHost)
+	certKey := fakeObjKey("cert-manager.io", "certificates", "moostack-system", consoleHostName)
 	s.put(&unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "Certificate",
-		"metadata":   map[string]any{"name": consoleHost, "namespace": consoleNamespace},
+		"metadata":   map[string]any{"name": consoleHostName, "namespace": systemNamespace},
 		"spec":       map[string]any{"dnsNames": []any{"console.prod.example.test"}},
 	}})
 	certBeforeRV := s.get(certKey).GetResourceVersion()
 
-	issuerKey := fakeObjKey("cert-manager.io", "clusterissuers", "", issuer)
-	addrIssuerKey := fakeObjKey("cert-manager.io", "clusterissuers", "", addresses)
+	issuerKey := fakeObjKey("cert-manager.io", "clusterissuers", "", defaultIssuerName)
+	addrIssuerKey := fakeObjKey("cert-manager.io", "clusterissuers", "", nodeAddressesName)
 	polls := map[string]int{}
 	s.onGet = func(s *fakeClusterServer, key string, obj *unstructured.Unstructured) (int, any, bool) {
 		if obj == nil || (key != issuerKey && key != addrIssuerKey) {
@@ -930,24 +930,35 @@ func TestReconcileACMEPublicVsPrivateAndNoCertificateTouch(t *testing.T) {
 		t.Errorf("events missing Applying/WaitingForReady: %+v", events)
 	}
 
-	for _, key := range []string{issuerKey, addrIssuerKey} {
-		got := s.get(key)
+	for _, tc := range []struct {
+		key        string
+		wantName   string
+		wantSecret string
+	}{
+		{issuerKey, partCertificates, "acme-account-default"},
+		{addrIssuerKey, partNodeAddresses, "acme-account-node-addresses"},
+	} {
+		got := s.get(tc.key)
 		if got == nil {
-			t.Fatalf("ClusterIssuer %s not created", key)
+			t.Fatalf("ClusterIssuer %s not created", tc.key)
+		}
+		if got.GetLabels()[nameLabel] != tc.wantName || got.GetLabels()[managedByLabel] != managedByValue {
+			t.Errorf("%s labels = %v, want %s=%s and %s=%s", tc.key, got.GetLabels(), nameLabel, tc.wantName, managedByLabel, managedByValue)
 		}
 		if _, hasSelfSigned, _ := unstructured.NestedFieldNoCopy(got.Object, "spec", "selfSigned"); hasSelfSigned {
-			t.Errorf("%s still has spec.selfSigned", key)
+			t.Errorf("%s still has spec.selfSigned", tc.key)
 		}
 		email, _, _ := unstructured.NestedString(got.Object, "spec", "acme", "email")
 		server, _, _ := unstructured.NestedString(got.Object, "spec", "acme", "server")
 		caB64, _, _ := unstructured.NestedString(got.Object, "spec", "acme", "caBundle")
-		if email != want.Email || server != want.Server || caB64 != base64.StdEncoding.EncodeToString([]byte(want.CA)) {
-			t.Errorf("%s acme = email:%q server:%q ca:%q, want %+v", key, email, server, caB64, want)
+		secName, _, _ := unstructured.NestedString(got.Object, "spec", "acme", "privateKeySecretRef", "name")
+		if email != want.Email || server != want.Server || caB64 != base64.StdEncoding.EncodeToString([]byte(want.CA)) || secName != tc.wantSecret {
+			t.Errorf("%s acme = email:%q server:%q ca:%q secret:%q, want %+v / %q", tc.key, email, server, caB64, secName, want, tc.wantSecret)
 		}
 	}
 	addrProfile, _, _ := unstructured.NestedString(s.get(addrIssuerKey).Object, "spec", "acme", "profile")
 	if addrProfile != "shortlived" {
-		t.Errorf("moostack-addresses profile = %q, want shortlived", addrProfile)
+		t.Errorf("node-addresses profile = %q, want shortlived", addrProfile)
 	}
 	if s.get(certKey).GetResourceVersion() != certBeforeRV {
 		t.Error("ReconcileACME modified existing Certificate")
@@ -989,24 +1000,24 @@ func TestReconcileACMEDriftOnAddressIssuerAndConcurrentClusterSnapshot(t *testin
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
 
-	s.put(acmeIssuerObject(model.ACMEConfig{Email: "new@example.test"}, issuer, ""))
-	s.put(acmeIssuerObject(model.ACMEConfig{Email: "old@example.test"}, addresses, "shortlived"))
+	s.put(acmeIssuerObject(model.ACMEConfig{Email: "new@example.test"}, defaultIssuerName, ""))
+	s.put(acmeIssuerObject(model.ACMEConfig{Email: "old@example.test"}, nodeAddressesName, "shortlived"))
 	st, err := b.ClusterState(t.Context())
 	if err != nil {
 		t.Fatalf("ClusterState(addr drift): %v", err)
 	}
 	if st.ACME.Email == "new@example.test" {
-		t.Errorf("ClusterState().ACME = %+v, hid drift on %s", st.ACME, addresses)
+		t.Errorf("ClusterState().ACME = %+v, hid drift on %s", st.ACME, nodeAddressesName)
 	}
 
-	s.put(acmeIssuerObject(model.ACMEConfig{}, issuer, ""))
-	s.put(acmeIssuerObject(model.ACMEConfig{Email: "old@example.test"}, addresses, "shortlived"))
+	s.put(acmeIssuerObject(model.ACMEConfig{}, defaultIssuerName, ""))
+	s.put(acmeIssuerObject(model.ACMEConfig{Email: "old@example.test"}, nodeAddressesName, "shortlived"))
 	stResetDrift, err := b.ClusterState(t.Context())
 	if err != nil {
 		t.Fatalf("ClusterState(reset drift): %v", err)
 	}
 	if stResetDrift.ACME == (model.ACMEConfig{}) {
-		t.Errorf("ClusterState().ACME = %+v, hid reset drift on %s", stResetDrift.ACME, addresses)
+		t.Errorf("ClusterState().ACME = %+v, hid reset drift on %s", stResetDrift.ACME, nodeAddressesName)
 	}
 
 	s.onGet = func(s *fakeClusterServer, key string, obj *unstructured.Unstructured) (int, any, bool) {
@@ -1101,7 +1112,7 @@ func TestClusterStateEdgeCases(t *testing.T) {
 	dep := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
-		"metadata":   map[string]any{"name": metricsServerName, "namespace": metricsServerNamespace, "generation": int64(2)},
+		"metadata":   map[string]any{"name": metricsServerName, "namespace": metricsServerNamespace, "generation": int64(2), "labels": featureLabels(partMetricsServer, metricsServerName)},
 		"status":     map[string]any{"observedGeneration": int64(2), "availableReplicas": int64(1)},
 	}}
 	s.put(dep)
@@ -1113,7 +1124,7 @@ func TestClusterStateEdgeCases(t *testing.T) {
 	apiSvc := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "apiregistration.k8s.io/v1",
 		"kind":       "APIService",
-		"metadata":   map[string]any{"name": metricsAPIServiceName},
+		"metadata":   map[string]any{"name": metricsAPIServiceName, "labels": featureLabels(partMetricsServer, metricsServerName)},
 		"status":     map[string]any{"conditions": []any{map[string]any{"type": "Available", "status": "False"}}},
 	}}
 	s.put(apiSvc)
@@ -1147,13 +1158,13 @@ func TestClusterStateEdgeCases(t *testing.T) {
 	s.put(&unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "ClusterIssuer",
-		"metadata":   map[string]any{"name": issuer},
+		"metadata":   map[string]any{"name": defaultIssuerName},
 		"spec":       map[string]any{"selfSigned": map[string]any{}},
 	}})
 	certNoPrefix := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "Certificate",
-		"metadata":   map[string]any{"name": consoleHost, "namespace": consoleNamespace},
+		"metadata":   map[string]any{"name": consoleHostName, "namespace": systemNamespace},
 		"spec":       map[string]any{"dnsNames": []any{"panel.example.test"}},
 	}}
 	s.put(certNoPrefix)
@@ -1173,7 +1184,7 @@ func TestClusterStateEdgeCases(t *testing.T) {
 	s.put(&unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "ClusterIssuer",
-		"metadata":   map[string]any{"name": issuer},
+		"metadata":   map[string]any{"name": defaultIssuerName},
 		"spec":       map[string]any{"acme": map[string]any{"server": letsEncrypt, "caBundle": "!!!not-base64!!!"}},
 	}})
 	if _, err := b.ClusterState(t.Context()); err == nil || !strings.Contains(err.Error(), "CA bundle") {
@@ -1197,7 +1208,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 			"metadata": map[string]any{
 				"name":      "obsolete-ms-cm",
 				"namespace": metricsServerNamespace,
-				"labels":    map[string]any{featureLabel: metricsServerName},
+				"labels":    map[string]any{managedByLabel: managedByValue, featureLabel: metricsServerName},
 			},
 		}}
 		foreignCM := &unstructured.Unstructured{Object: map[string]any{
@@ -1254,7 +1265,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 				t.Errorf("%s still present after partial disable recovery", objectPathKey(o))
 			}
 		}
-		if s.get(fakeObjKey("", "configmaps", metricsServerNamespace, metricsServerRecord)) != nil {
+		if s.get(fakeObjKey("", "configmaps", systemNamespace, metricsServerStateName)) != nil {
 			t.Error("record ConfigMap still present after disable")
 		}
 	})
@@ -1305,7 +1316,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 		term := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "cert-manager.io/v1",
 			"kind":       "ClusterIssuer",
-			"metadata":   map[string]any{"name": issuer},
+			"metadata":   map[string]any{"name": defaultIssuerName},
 			"status":     map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
 		}}
 		term.SetDeletionTimestamp(&now)
@@ -1321,7 +1332,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 		s.put(&unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "cert-manager.io/v1",
 			"kind":       "ClusterIssuer",
-			"metadata":   map[string]any{"name": issuer},
+			"metadata":   map[string]any{"name": defaultIssuerName},
 		}})
 		cause := errors.New("acme wait canceled")
 		cctx, cancel := context.WithCancelCause(t.Context())
@@ -1555,6 +1566,143 @@ func FuzzClusterRecordEntryRoundTrip(f *testing.F) {
 		u := unionClusterEntries([]clusterEntry{parsed}, []clusterEntry{parsed})
 		if len(u) != 1 || !hasClusterEntry(u, parsed) {
 			t.Fatalf("unionClusterEntries dedup failed: %+v", u)
+		}
+	})
+}
+
+func TestDisableMetricsServerOwnershipGuard(t *testing.T) {
+	t.Parallel()
+	s, b := newFakeClusterServer(t)
+
+	unownedAPISvc := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apiregistration.k8s.io/v1",
+		"kind":       "APIService",
+		"metadata":   map[string]any{"name": metricsAPIServiceName, "labels": map[string]any{featureLabel: metricsServerName}},
+		"status":     map[string]any{"conditions": []any{map[string]any{"type": "Available", "status": "True"}}},
+	}}
+	missingManagedByDep := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":       metricsServerName,
+			"namespace":  metricsServerNamespace,
+			"generation": int64(1),
+			"labels":     map[string]any{featureLabel: metricsServerName},
+		},
+		"status": map[string]any{"observedGeneration": int64(1), "availableReplicas": int64(1)},
+	}}
+	wrongFeatureSvc := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata": map[string]any{
+			"name":      metricsServerName,
+			"namespace": metricsServerNamespace,
+			"labels":    map[string]any{managedByLabel: managedByValue, featureLabel: "other-feature"},
+		},
+	}}
+	extraUnowned := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "extra-unowned",
+			"namespace": metricsServerNamespace,
+			"labels":    map[string]any{featureLabel: metricsServerName},
+		},
+	}}
+	unownedRecord := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      metricsServerStateName,
+			"namespace": systemNamespace,
+			"labels":    map[string]any{featureLabel: metricsServerName},
+		},
+		"data": map[string]any{"objects": "ConfigMap/kube-system/extra-unowned"},
+	}}
+	for _, o := range []*unstructured.Unstructured{unownedAPISvc, missingManagedByDep, wrongFeatureSvc, extraUnowned, unownedRecord} {
+		s.put(o)
+	}
+
+	st, err := b.ClusterState(t.Context())
+	if err != nil {
+		t.Fatalf("ClusterState(foreign metrics-server): %v", err)
+	}
+	if st.Features.MetricsServer {
+		t.Error("ClusterState reported foreign metrics-server as managed")
+	}
+
+	var noopEvents []orchestrator.Progress
+	if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: false}, func(p orchestrator.Progress) {
+		noopEvents = append(noopEvents, p)
+	}); err != nil {
+		t.Fatalf("ReconcileFeatures(disable pure-unowned): %v", err)
+	}
+	if len(noopEvents) != 0 || len(s.deletes()) != 0 {
+		t.Errorf("pure-unowned disable emitted %v or deletes %v, want no-op", noopEvents, s.deletes())
+	}
+
+	if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, nil); err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
+		t.Fatalf("enable over foreign metrics-server = %v, want not managed by moostack refusal", err)
+	}
+
+	ownedSA := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ServiceAccount",
+		"metadata": map[string]any{
+			"name":      metricsServerName,
+			"namespace": metricsServerNamespace,
+			"labels":    featureLabels(partMetricsServer, metricsServerName),
+		},
+	}}
+	s.put(ownedSA)
+
+	if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: false}, nil); err != nil {
+		t.Fatalf("ReconcileFeatures(disable with unowned/mislabeled objects): %v", err)
+	}
+
+	if s.get(objectPathKey(ownedSA)) != nil {
+		t.Error("owned ServiceAccount/metrics-server was not deleted")
+	}
+	for name, obj := range map[string]*unstructured.Unstructured{
+		"unowned APIService":                  unownedAPISvc,
+		"Deployment missing managed-by label": missingManagedByDep,
+		"Service with wrong feature label":    wrongFeatureSvc,
+		"extra unowned ConfigMap":             extraUnowned,
+		"unowned state ConfigMap":             unownedRecord,
+	} {
+		if s.get(objectPathKey(obj)) == nil {
+			t.Errorf("disableMetricsServer deleted %s", name)
+		}
+	}
+
+	ownedRecordWithExtra := metricsServerRecordObject([]clusterEntry{{gk: schema.GroupKind{Kind: "ConfigMap"}, namespace: metricsServerNamespace, name: "extra-unowned"}})
+	s.put(ownedRecordWithExtra)
+	if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: false}, nil); err != nil {
+		t.Fatalf("disable with owned record pointing at partial-label extra: %v", err)
+	}
+	if s.get(objectPathKey(extraUnowned)) == nil {
+		t.Error("disableMetricsServer deleted recorded object missing managed-by label")
+	}
+	if s.get(objectPathKey(ownedRecordWithExtra)) != nil {
+		t.Error("disableMetricsServer did not delete owned state ConfigMap")
+	}
+
+	t.Run("preflight refuses late foreign APIService with no state ConfigMap before creating any object", func(t *testing.T) {
+		t.Parallel()
+		s2, b2 := newFakeClusterServer(t)
+		s2.put(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apiregistration.k8s.io/v1",
+			"kind":       "APIService",
+			"metadata":   map[string]any{"name": metricsAPIServiceName},
+		}})
+		if err := b2.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, nil); err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
+			t.Fatalf("enable over foreign APIService = %v, want not managed by moostack refusal", err)
+		}
+		if s2.get(fakeObjKey("", "configmaps", systemNamespace, metricsServerStateName)) != nil {
+			t.Error("enableMetricsServer wrote cluster-metrics-server-state despite late foreign APIService")
+		}
+		if s2.get(fakeObjKey("", "serviceaccounts", metricsServerNamespace, metricsServerName)) != nil {
+			t.Error("enableMetricsServer created ServiceAccount despite late foreign APIService")
 		}
 	})
 }

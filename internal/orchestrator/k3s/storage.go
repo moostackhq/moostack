@@ -28,18 +28,6 @@ import (
 )
 
 const (
-	hcloudCSINamespace       = "kube-system"
-	hcloudCSIStorageBackend  = "hetzner"
-	hcloudStorageClass       = "hcloud-volumes"
-	hcloudCSIDriverName      = "csi.hetzner.cloud"
-	hcloudSecretName         = "hcloud"
-	hcloudCAConfigMapName    = "hcloud-ca"
-	hcloudControllerName     = "hcloud-csi-controller"
-	hcloudNodeName           = "hcloud-csi-node"
-	hcloudStorageRecord      = "moostack-storage-hetzner.objects"
-	storageLabel             = "moostack.dev/storage"
-	secretHashAnnotation     = "moostack.dev/secret-hash"
-	caHashAnnotation         = "moostack.dev/ca-hash"
 	hcloudDriverImage        = "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0"
 	hcloudAttacherImage      = "registry.k8s.io/sig-storage/csi-attacher:v4.13.1"
 	hcloudResizerImage       = "registry.k8s.io/sig-storage/csi-resizer:v2.3.1"
@@ -245,37 +233,37 @@ func (a *api) readHetznerStorage(ctx context.Context) (model.StorageState, bool,
 	if scErr != nil && !apierrors.IsNotFound(scErr) {
 		return model.StorageState{}, false, fmt.Errorf("reading %s StorageClass: %w", hcloudStorageClass, scErr)
 	}
-	hasSC := scErr == nil && sc.DeletionTimestamp == nil && sc.Labels[storageLabel] == hcloudCSIStorageBackend
+	hasSC := scErr == nil && sc.DeletionTimestamp == nil && ownedByStorage(sc, hcloudCSIStorageBackend)
 
 	drv, drvErr := a.client.StorageV1().CSIDrivers().Get(ctx, hcloudCSIDriverName, metav1.GetOptions{})
 	if drvErr != nil && !apierrors.IsNotFound(drvErr) {
 		return model.StorageState{}, false, fmt.Errorf("reading %s CSIDriver: %w", hcloudCSIDriverName, drvErr)
 	}
-	hasDriver := drvErr == nil && drv.DeletionTimestamp == nil && drv.Labels[storageLabel] == hcloudCSIStorageBackend
+	hasDriver := drvErr == nil && drv.DeletionTimestamp == nil && ownedByStorage(drv, hcloudCSIStorageBackend)
 
 	sec, secErr := a.client.CoreV1().Secrets(hcloudCSINamespace).Get(ctx, hcloudSecretName, metav1.GetOptions{})
 	if secErr != nil && !apierrors.IsNotFound(secErr) {
 		return model.StorageState{}, false, fmt.Errorf("reading %s secret: %w", hcloudSecretName, secErr)
 	}
-	hasSecret := secErr == nil && sec.DeletionTimestamp == nil && sec.Labels[storageLabel] == hcloudCSIStorageBackend
+	hasSecret := secErr == nil && sec.DeletionTimestamp == nil && ownedByStorage(sec, hcloudCSIStorageBackend)
 
 	caCM, caErr := a.client.CoreV1().ConfigMaps(hcloudCSINamespace).Get(ctx, hcloudCAConfigMapName, metav1.GetOptions{})
 	if caErr != nil && !apierrors.IsNotFound(caErr) {
 		return model.StorageState{}, false, fmt.Errorf("reading %s ConfigMap: %w", hcloudCAConfigMapName, caErr)
 	}
-	hasCA := caErr == nil && caCM.DeletionTimestamp == nil && caCM.Labels[storageLabel] == hcloudCSIStorageBackend
+	hasCA := caErr == nil && caCM.DeletionTimestamp == nil && ownedByStorage(caCM, hcloudCSIStorageBackend)
 
 	dep, depErr := a.client.AppsV1().Deployments(hcloudCSINamespace).Get(ctx, hcloudControllerName, metav1.GetOptions{})
 	if depErr != nil && !apierrors.IsNotFound(depErr) {
 		return model.StorageState{}, false, fmt.Errorf("reading %s deployment: %w", hcloudControllerName, depErr)
 	}
-	hasDep := depErr == nil && dep.DeletionTimestamp == nil && dep.Labels[storageLabel] == hcloudCSIStorageBackend
+	hasDep := depErr == nil && dep.DeletionTimestamp == nil && ownedByStorage(dep, hcloudCSIStorageBackend)
 
 	ds, dsErr := a.client.AppsV1().DaemonSets(hcloudCSINamespace).Get(ctx, hcloudNodeName, metav1.GetOptions{})
 	if dsErr != nil && !apierrors.IsNotFound(dsErr) {
 		return model.StorageState{}, false, fmt.Errorf("reading %s daemonset: %w", hcloudNodeName, dsErr)
 	}
-	hasDS := dsErr == nil && ds.DeletionTimestamp == nil && ds.Labels[storageLabel] == hcloudCSIStorageBackend
+	hasDS := dsErr == nil && ds.DeletionTimestamp == nil && ownedByStorage(ds, hcloudCSIStorageBackend)
 
 	_, hasRecord, err := a.readStorageRecord(ctx)
 	if err != nil {
@@ -440,20 +428,26 @@ func (a *api) enableHetznerStorage(ctx context.Context, cfg model.StorageBackend
 		return err
 	}
 
-	if err := a.replaceStorageClassIfImmutableDiff(ctx, cfg.FS); err != nil {
-		return err
-	}
-
 	objs := hcloudCSIObjects(cfg)
 	planned := make([]clusterEntry, 0, len(objs))
 	for _, o := range objs {
 		planned = append(planned, clusterEntryOf(o))
 	}
+	ownedStorage := func(live metav1.Object) bool {
+		return ownedByStorage(live, hcloudCSIStorageBackend)
+	}
+	checkOwned := refuseForeignOrTerminating(ownedStorage)
+	if err := a.preflightOwnedClusterObjects(ctx, append([]*unstructured.Unstructured{storageRecordObject(planned)}, objs...), checkOwned); err != nil {
+		return err
+	}
 	if err := a.writeStorageRecord(ctx, unionClusterEntries(before, planned)); err != nil {
 		return fmt.Errorf("recording %s storage objects: %w", hcloudCSIStorageBackend, err)
 	}
+	if err := a.replaceStorageClassIfImmutableDiff(ctx, cfg.FS); err != nil {
+		return err
+	}
 	for _, o := range objs {
-		if err := a.put(ctx, o, refuseClusterTerminating); err != nil {
+		if err := a.put(ctx, o, checkOwned); err != nil {
 			return fmt.Errorf("applying %s: %w", kindAndName(o), err)
 		}
 	}
@@ -563,12 +557,15 @@ func (a *api) enableHetznerStorage(ctx context.Context, cfg model.StorageBackend
 
 func (a *api) hasStaleHCloudControllerPods(ctx context.Context, secretHash, caHash string) (bool, error) {
 	pods, err := a.client.CoreV1().Pods(hcloudCSINamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app=" + hcloudControllerName,
+		LabelSelector: hcloudCSIControllerPodSelectorString(),
 	})
 	if err != nil {
 		return false, fmt.Errorf("listing %s pods: %w", hcloudControllerName, err)
 	}
 	for _, p := range pods.Items {
+		if !ownedByStorage(&p, hcloudCSIStorageBackend) {
+			continue
+		}
 		if p.DeletionTimestamp != nil {
 			return true, nil
 		}
@@ -587,12 +584,15 @@ func (a *api) hasStaleHCloudControllerPods(ctx context.Context, secretHash, caHa
 
 func (a *api) checkHCloudControllerCrash(ctx context.Context, secretHash, caHash string) error {
 	pods, err := a.client.CoreV1().Pods(hcloudCSINamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app=" + hcloudControllerName,
+		LabelSelector: hcloudCSIControllerPodSelectorString(),
 	})
 	if err != nil {
 		return nil
 	}
 	for _, p := range pods.Items {
+		if !ownedByStorage(&p, hcloudCSIStorageBackend) {
+			continue
+		}
 		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
 			continue
 		}
@@ -628,7 +628,7 @@ func (a *api) replaceStorageClassIfImmutableDiff(ctx context.Context, wantFS str
 	if err != nil {
 		return fmt.Errorf("reading %s StorageClass: %w", hcloudStorageClass, err)
 	}
-	if live.Labels[storageLabel] != hcloudCSIStorageBackend {
+	if !ownedByStorage(live, hcloudCSIStorageBackend) {
 		return fmt.Errorf("StorageClass/%s exists and is not managed by moostack", hcloudStorageClass)
 	}
 	if live.DeletionTimestamp != nil {
@@ -671,7 +671,9 @@ func (a *api) deleteOwnedStorageObject(ctx context.Context, o *unstructured.Unst
 		}
 		return err
 	}
-	return a.deleteLiveObject(ctx, r, o.GetName(), storageLabel, hcloudCSIStorageBackend)
+	return a.deleteLiveObject(ctx, r, o.GetName(), func(live metav1.Object) bool {
+		return ownedByStorage(live, hcloudCSIStorageBackend)
+	})
 }
 
 func (a *api) disableHetznerStorage(ctx context.Context, tell func(orchestrator.Progress)) error {
@@ -697,7 +699,7 @@ func (a *api) disableHetznerStorage(ctx context.Context, tell func(orchestrator.
 				if err != nil {
 					return err
 				}
-				if live != nil && live.GetLabels()[storageLabel] == hcloudCSIStorageBackend {
+				if live != nil && ownedByStorage(live, hcloudCSIStorageBackend) {
 					present = true
 					break
 				}
@@ -768,10 +770,16 @@ func (a *api) waitPodsGone(ctx context.Context, namespace, selector, label strin
 		if err != nil {
 			return false, fmt.Errorf("waiting for %s pods to terminate: %w", label, err)
 		}
-		if len(pods.Items) == 0 {
+		remaining := 0
+		for i := range pods.Items {
+			if ownedByStorage(&pods.Items[i], hcloudCSIStorageBackend) {
+				remaining++
+			}
+		}
+		if remaining == 0 {
 			return true, nil
 		}
-		t.are(item{name: label, state: fmt.Sprintf("waiting for %d pod(s) to terminate", len(pods.Items))})
+		t.are(item{name: label, state: fmt.Sprintf("waiting for %d pod(s) to terminate", remaining)})
 		return false, nil
 	})
 	if errors.Is(err, errNotInTime) {
@@ -810,12 +818,12 @@ func hcloudCSITeardownObjects() []storageTeardownStage {
 		{
 			label:           hcloudControllerName,
 			objs:            []*unstructured.Unstructured{byKey["Deployment/"+hcloudControllerName]},
-			waitPodSelector: "app=" + hcloudControllerName,
+			waitPodSelector: hcloudCSIControllerPodSelectorString(),
 		},
 		{
 			label:           hcloudNodeName,
 			objs:            []*unstructured.Unstructured{byKey["DaemonSet/"+hcloudNodeName]},
-			waitPodSelector: "app=hcloud-csi",
+			waitPodSelector: hcloudCSINodePodSelectorString(),
 		},
 		{
 			label: "credentials and CA",
@@ -845,11 +853,9 @@ func storageRecordObject(entries []clusterEntry) *unstructured.Unstructured {
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
-			"name":      hcloudStorageRecord,
-			"namespace": hcloudCSINamespace,
-			"labels": map[string]any{
-				storageLabel: hcloudCSIStorageBackend,
-			},
+			"name":      hcloudStorageStateName,
+			"namespace": systemNamespace,
+			"labels":    storageLabels(partHCloudCSI, hcloudCSIStorageBackend, ""),
 		},
 		"data": map[string]any{
 			"objects": strings.Join(lines, "\n"),
@@ -858,12 +864,15 @@ func storageRecordObject(entries []clusterEntry) *unstructured.Unstructured {
 }
 
 func (a *api) readStorageRecord(ctx context.Context) ([]clusterEntry, bool, error) {
-	cm, err := a.client.CoreV1().ConfigMaps(hcloudCSINamespace).Get(ctx, hcloudStorageRecord, metav1.GetOptions{})
+	cm, err := a.client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, hcloudStorageStateName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("reading %s storage record: %w", hcloudCSIStorageBackend, err)
+	}
+	if !ownedByStorage(cm, hcloudCSIStorageBackend) {
+		return nil, false, nil
 	}
 	var entries []clusterEntry
 	for _, line := range strings.Split(cm.Data["objects"], "\n") {
@@ -875,11 +884,15 @@ func (a *api) readStorageRecord(ctx context.Context) ([]clusterEntry, bool, erro
 }
 
 func (a *api) writeStorageRecord(ctx context.Context, entries []clusterEntry) error {
-	return a.put(ctx, storageRecordObject(entries), refuseClusterTerminating)
+	return a.put(ctx, storageRecordObject(entries), refuseForeignOrTerminating(func(live metav1.Object) bool {
+		return ownedByStorage(live, hcloudCSIStorageBackend)
+	}))
 }
 
 func (a *api) deleteRecordedStorage(ctx context.Context, entry clusterEntry) error {
-	return a.deleteRecordedWithLabel(ctx, entry, storageLabel, hcloudCSIStorageBackend)
+	return a.deleteRecordedOwned(ctx, entry, func(live metav1.Object) bool {
+		return ownedByStorage(live, hcloudCSIStorageBackend)
+	})
 }
 
 func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
@@ -888,15 +901,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 		fsType = "ext4"
 	}
 	commonLabels := func(component string) map[string]any {
-		m := map[string]any{
-			"app.kubernetes.io/name":     "hcloud-csi",
-			"app.kubernetes.io/instance": "hcloud-csi",
-			storageLabel:                 hcloudCSIStorageBackend,
-		}
-		if component != "" {
-			m["app.kubernetes.io/component"] = component
-		}
-		return m
+		return storageLabels(partHCloudCSI, hcloudCSIStorageBackend, component)
 	}
 
 	driverEnv := []any{
@@ -957,11 +962,8 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 		ctrlPodAnnotations[caHashAnnotation] = model.StorageSecretHash(cfg.CA)
 	}
 
-	ctrlPodLabels := commonLabels("controller")
-	ctrlPodLabels["app"] = hcloudControllerName
-
-	nodePodLabels := commonLabels("node")
-	nodePodLabels["app"] = "hcloud-csi"
+	ctrlPodLabels := commonLabels(componentController)
+	nodePodLabels := commonLabels(componentNode)
 
 	objs := []*unstructured.Unstructured{
 		{Object: map[string]any{
@@ -1131,9 +1133,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 			"spec": map[string]any{
 				"replicas": int64(1),
 				"selector": map[string]any{
-					"matchLabels": map[string]any{
-						"app": hcloudControllerName,
-					},
+					"matchLabels": hcloudCSIControllerSelector(),
 				},
 				"template": map[string]any{
 					"metadata": map[string]any{
@@ -1217,9 +1217,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 			},
 			"spec": map[string]any{
 				"selector": map[string]any{
-					"matchLabels": map[string]any{
-						"app": "hcloud-csi",
-					},
+					"matchLabels": hcloudCSINodeSelector(),
 				},
 				"template": map[string]any{
 					"metadata": map[string]any{

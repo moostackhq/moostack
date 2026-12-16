@@ -384,8 +384,8 @@ func uninstallScript(r role) string {
 	files := []string{configFile, registriesFile, dropIn(r), kubeletDropIn}
 	dirs := []string{"/etc/rancher/k3s", "/etc/rancher", "/etc/systemd/system/" + r.service + ".service.d"}
 	if r.controlPlane {
-		files = append(files, autoDeployFile("system"), autoDeployFile("traefik-config"), autoDeployFile("cert-manager"), autoDeployFile("issuer"), autoDeployFile("addresses"))
-		dirs = append(dirs, stdpath.Dir(autoDeployFile("issuer")), "/var/lib/rancher/k3s/server")
+		files = append(files, autoDeployFiles()...)
+		dirs = append(dirs, autoDeployDir, "/var/lib/rancher/k3s/server")
 	}
 	for dir := stdpath.Dir(kubeletDropIn); dir != "/var/lib"; dir = stdpath.Dir(dir) {
 		dirs = append(dirs, dir)
@@ -420,11 +420,11 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 	}
 	if n.ControlPlane {
 		files = append(files,
-			file{autoDeployFile("system"), systemObjects(n.PrivateAddress)},
-			file{autoDeployFile("traefik-config"), traefikConfig},
-			file{autoDeployFile("cert-manager"), certManager()},
-			file{autoDeployFile("issuer"), issuerManifest(c, public(n.PublicAddress))},
-			file{autoDeployFile("addresses"), addressObjects(c, n.PublicAddress, nil)},
+			file{autoDeployFile(manifestSystem), systemObjects(n.PrivateAddress)},
+			file{autoDeployFile(manifestTraefikConfig), traefikConfig()},
+			file{autoDeployFile(manifestCertManager), certManager()},
+			file{autoDeployFile(manifestIssuer), issuerManifest(c, public(n.PublicAddress))},
+			file{autoDeployFile(manifestAddresses), addressObjects(c, n.PublicAddress, nil)},
 		)
 	}
 	return files

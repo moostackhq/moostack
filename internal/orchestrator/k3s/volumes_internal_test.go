@@ -161,9 +161,9 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 					Labels: map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "shop"},
 				},
 			})
-		case "/api/v1/namespaces/acme-prod-shop/configmaps/shop.objects":
+		case "/api/v1/namespaces/acme-prod-shop/configmaps/app-state":
 			write(200, corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{Name: "shop.objects", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
+				ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 				Data:       map[string]string{"objects": "PersistentVolumeClaim/data"},
 			})
 		case "/api/v1/namespaces/acme-prod-shop/configmaps":
@@ -194,7 +194,7 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 				return
 			}
 			write(200, storagev1.StorageClass{
-				ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageClass, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}},
+				ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageClass, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
 				Parameters: map[string]string{"fsType": "ext4"},
 			})
 		case "/apis/storage.k8s.io/v1/csidrivers/csi.hetzner.cloud":
@@ -203,9 +203,9 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 				return
 			}
 			write(200, storagev1.CSIDriver{
-				ObjectMeta: metav1.ObjectMeta{Name: hcloudCSIDriverName, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}},
+				ObjectMeta: metav1.ObjectMeta{Name: hcloudCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
 			})
-		case "/api/v1/namespaces/kube-system/secrets/hcloud":
+		case "/api/v1/namespaces/kube-system/secrets/" + hcloudSecretName:
 			if !s.hetznerEnabled {
 				write(404, apierrors.NewNotFound(corev1.Resource("secrets"), hcloudSecretName).Status())
 				return
@@ -214,19 +214,19 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:        hcloudSecretName,
 					Namespace:   hcloudCSINamespace,
-					Labels:      map[string]string{storageLabel: hcloudCSIStorageBackend},
+					Labels:      map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend},
 					Annotations: map[string]string{secretHashAnnotation: hash},
 				},
 				Data: map[string][]byte{"token": []byte(tok)},
 			})
-		case "/api/v1/namespaces/kube-system/configmaps/hcloud-ca":
+		case "/api/v1/namespaces/kube-system/configmaps/" + hcloudCAConfigMapName:
 			write(404, apierrors.NewNotFound(corev1.Resource("configmaps"), hcloudCAConfigMapName).Status())
-		case "/api/v1/namespaces/kube-system/configmaps/moostack-storage-hetzner.objects":
+		case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + hcloudStorageStateName:
 			if !s.hetznerEnabled {
-				write(404, apierrors.NewNotFound(corev1.Resource("configmaps"), hcloudStorageRecord).Status())
+				write(404, apierrors.NewNotFound(corev1.Resource("configmaps"), hcloudStorageStateName).Status())
 				return
 			}
-			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageRecord, Namespace: hcloudCSINamespace}})
+			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageStateName, Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}}})
 		case "/apis/apps/v1/namespaces/kube-system/deployments/hcloud-csi-controller":
 			if !s.hetznerEnabled {
 				write(404, apierrors.NewNotFound(appsv1.Resource("deployments"), hcloudControllerName).Status())
@@ -237,7 +237,7 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 				avail = 1
 			}
 			write(200, appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{Name: hcloudControllerName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}},
+				ObjectMeta: metav1.ObjectMeta{Name: hcloudControllerName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: ptr.To(int32(1)),
 					Template: corev1.PodTemplateSpec{
@@ -257,7 +257,7 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 				ready = 1
 			}
 			write(200, appsv1.DaemonSet{
-				ObjectMeta: metav1.ObjectMeta{Name: hcloudNodeName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}},
+				ObjectMeta: metav1.ObjectMeta{Name: hcloudNodeName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
 				Status:     appsv1.DaemonSetStatus{ObservedGeneration: 1, DesiredNumberScheduled: 1, UpdatedNumberScheduled: ready, NumberReady: ready},
 			})
 		case "/api/v1/namespaces/kube-system/pods":
@@ -667,25 +667,25 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 						Labels:          map[string]string{projectLabel: "acme", environmentLabel: "prod", appLabel: "shop"},
 					},
 				})
-			case "/api/v1/namespaces/acme-prod-shop/configmaps/moostack-shop.objects":
+			case "/api/v1/namespaces/acme-prod-shop/configmaps/" + appStateName:
 				write(200, corev1.ConfigMap{
 					TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-					ObjectMeta: metav1.ObjectMeta{Name: "moostack-shop.objects", Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: map[string]string{appLabel: "shop"}},
+					ObjectMeta: metav1.ObjectMeta{Name: appStateName, Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: appLabels(app.Ref())},
 					Data:       map[string]string{"objects": "PersistentVolumeClaim/data\nDeployment.apps/web\n"},
 				})
 			case "/api/v1/namespaces/acme-prod-shop/configmaps":
 				write(200, corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: []corev1.ConfigMap{
-					{ObjectMeta: metav1.ObjectMeta{Name: "moostack-shop.objects", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: appStateName, Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())}},
 				}})
 			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
 				write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: pvcs})
 			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments":
 				write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: []appsv1.Deployment{
 					{
-						ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: appLabels(app), Generation: 1},
+						ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref()), Generation: 1},
 						Spec: appsv1.DeploymentSpec{
 							Replicas: ptr.To(int32(1)),
-							Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{appLabel: "shop", containerLabel: "web"}}},
+							Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")}},
 						},
 						Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
 					},
@@ -693,10 +693,10 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
 				write(200, appsv1.Deployment{
 					TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", UID: "uid-web", ResourceVersion: "1", Labels: appLabels(app), Generation: 1},
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", UID: "uid-web", ResourceVersion: "1", Labels: appLabels(app.Ref()), Generation: 1},
 					Spec: appsv1.DeploymentSpec{
 						Replicas: ptr.To(int32(1)),
-						Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{appLabel: "shop", containerLabel: "web"}}},
+						Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")}},
 					},
 					Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
 				})
@@ -733,25 +733,25 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
 			case "/apis/storage.k8s.io/v1/storageclasses/hcloud-volumes":
 				write(200, storagev1.StorageClass{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageClass, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}},
+					ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageClass, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
 					Parameters: map[string]string{"fsType": "ext4"},
 				})
 			case "/apis/storage.k8s.io/v1/csidrivers/csi.hetzner.cloud":
 				write(200, storagev1.CSIDriver{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudCSIDriverName, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}},
+					ObjectMeta: metav1.ObjectMeta{Name: hcloudCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
 				})
-			case "/api/v1/namespaces/kube-system/secrets/hcloud":
+			case "/api/v1/namespaces/kube-system/secrets/" + hcloudSecretName:
 				write(200, corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudSecretName, Namespace: hcloudCSINamespace, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}, Annotations: map[string]string{secretHashAnnotation: hash}},
+					ObjectMeta: metav1.ObjectMeta{Name: hcloudSecretName, Namespace: hcloudCSINamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}, Annotations: map[string]string{secretHashAnnotation: hash}},
 					Data:       map[string][]byte{"token": []byte(tok)},
 				})
-			case "/api/v1/namespaces/kube-system/configmaps/hcloud-ca":
+			case "/api/v1/namespaces/kube-system/configmaps/" + hcloudCAConfigMapName:
 				write(404, apierrors.NewNotFound(corev1.Resource("configmaps"), hcloudCAConfigMapName).Status())
-			case "/api/v1/namespaces/kube-system/configmaps/moostack-storage-hetzner.objects":
-				write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageRecord, Namespace: hcloudCSINamespace}})
+			case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + hcloudStorageStateName:
+				write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageStateName, Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}}})
 			case "/apis/apps/v1/namespaces/kube-system/deployments/hcloud-csi-controller":
 				write(200, appsv1.Deployment{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudControllerName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}},
+					ObjectMeta: metav1.ObjectMeta{Name: hcloudControllerName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
 					Spec: appsv1.DeploymentSpec{
 						Replicas: ptr.To(int32(1)),
 						Template: corev1.PodTemplateSpec{
@@ -763,7 +763,7 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 				})
 			case "/apis/apps/v1/namespaces/kube-system/daemonsets/hcloud-csi-node":
 				write(200, appsv1.DaemonSet{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudNodeName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{storageLabel: hcloudCSIStorageBackend}},
+					ObjectMeta: metav1.ObjectMeta{Name: hcloudNodeName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
 					Status:     appsv1.DaemonSetStatus{ObservedGeneration: 1, DesiredNumberScheduled: 1, UpdatedNumberScheduled: 1, NumberReady: 1},
 				})
 			case "/api/v1/namespaces/kube-system/pods":

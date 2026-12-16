@@ -194,8 +194,8 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if len(parsed) != wantDocs {
 			t.Fatalf("len(parsed) = %d, want %d", len(parsed), wantDocs)
 		}
-		if parsed[0].GetKind() != "NetworkPolicy" || parsed[0].GetName() != "web.default" {
-			t.Fatalf("parsed[0] = %s/%s, want NetworkPolicy/web.default", parsed[0].GetKind(), parsed[0].GetName())
+		if parsed[0].GetKind() != "NetworkPolicy" || parsed[0].GetName() != appDefaultPolicyName {
+			t.Fatalf("parsed[0] = %s/%s, want NetworkPolicy/%s", parsed[0].GetKind(), parsed[0].GetName(), appDefaultPolicyName)
 		}
 		wantContainerSecName := ContainerSecretOf("web", "web", env)
 		wantCronSecName := CronSecretOf("web", "nightly", app.Cron[0].Env)
@@ -277,7 +277,8 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			t.Errorf("cron args[1] = %#v, want %q", got, cmdArg)
 		}
 		var rawSec strings.Builder
-		writeDoc(&rawSec, workloadSecret(model.App{Project: "acme", Environment: "prod", Name: "web"}, "web.secrets.container.web-0123456789ab", map[string]string{envVal: base64.StdEncoding.EncodeToString([]byte(cmdArg))}))
+		ref := model.AppRef{Project: "acme", Environment: "prod", Name: "web"}
+		writeDoc(&rawSec, workloadSecret(ref, "env-container-web-0123456789ab", containerLabels(ref, "web"), map[string]string{envVal: base64.StdEncoding.EncodeToString([]byte(cmdArg))}))
 		parsedSec, err := parse(rawSec.String())
 		if err != nil || len(parsedSec) != 1 {
 			t.Fatalf("parse(secret(%q)): %v\n%s", envVal, err, rawSec.String())
@@ -343,7 +344,8 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 		"no":   base64.StdEncoding.EncodeToString([]byte("v4")),
 	}
 	var buf strings.Builder
-	writeDoc(&buf, workloadSecret(model.App{Project: "acme", Environment: "prod", Name: "web"}, "web.secrets.container.web-0123456789ab", special))
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "web"}
+	writeDoc(&buf, workloadSecret(ref, "env-container-web-0123456789ab", containerLabels(ref, "web"), special))
 	parsedSec, err := parse(buf.String())
 	if err != nil || len(parsedSec) != 1 {
 		t.Fatalf("parse(secret): %v\n%s", err, buf.String())
@@ -508,8 +510,8 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 	if cj == nil || cj.GetName() != "web" {
 		t.Fatalf("CronJob = %v, want bare name web", cj)
 	}
-	wantLabels := map[string]string{appLabel: "shop", cronLabel: "web"}
-	if got := cj.GetLabels(); len(got) != 2 || got[appLabel] != "shop" || got[cronLabel] != "web" {
+	wantLabels := map[string]string{managedByLabel: managedByValue, projectLabel: "acme", environmentLabel: "prod", appLabel: "shop", cronLabel: "web"}
+	if got := cj.GetLabels(); len(got) != len(wantLabels) || got[managedByLabel] != managedByValue || got[projectLabel] != "acme" || got[environmentLabel] != "prod" || got[appLabel] != "shop" || got[cronLabel] != "web" {
 		t.Errorf("CronJob labels = %v, want %v", got, wantLabels)
 	}
 	spec := cj.Object["spec"].(map[string]any)
@@ -518,7 +520,7 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 	}
 	jt := spec["jobTemplate"].(map[string]any)
 	jtLabels := jt["metadata"].(map[string]any)["labels"].(map[string]any)
-	if len(jtLabels) != 2 || jtLabels[appLabel] != "shop" || jtLabels[cronLabel] != "web" {
+	if len(jtLabels) != len(wantLabels) || jtLabels[managedByLabel] != managedByValue || jtLabels[projectLabel] != "acme" || jtLabels[environmentLabel] != "prod" || jtLabels[appLabel] != "shop" || jtLabels[cronLabel] != "web" {
 		t.Errorf("CronJob jobTemplate labels = %v, want %v", jtLabels, wantLabels)
 	}
 	tpl := jt["spec"].(map[string]any)["template"].(map[string]any)
@@ -527,7 +529,7 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 		t.Errorf("CronJob pod template unexpectedly carries annotations: %v", tplMeta["annotations"])
 	}
 	tplLabels := tplMeta["labels"].(map[string]any)
-	if len(tplLabels) != 2 || tplLabels[appLabel] != "shop" || tplLabels[cronLabel] != "web" {
+	if len(tplLabels) != len(wantLabels) || tplLabels[managedByLabel] != managedByValue || tplLabels[projectLabel] != "acme" || tplLabels[environmentLabel] != "prod" || tplLabels[appLabel] != "shop" || tplLabels[cronLabel] != "web" {
 		t.Errorf("CronJob pod template labels = %v, want %v", tplLabels, wantLabels)
 	}
 	podSpec := tpl["spec"].(map[string]any)
@@ -581,8 +583,8 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 		t.Fatalf("parse(cronOnly): %v", err)
 	}
 	wantCronOnlySec := CronSecretOf("nightly", "backup", cronOnly.Cron[0].Env)
-	if len(coParsed) != 4 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != "nightly.default" || coParsed[1].GetKind() != "Secret" || coParsed[1].GetName() != wantCronOnlySec || coParsed[2].GetKind() != "PersistentVolumeClaim" || coParsed[2].GetName() != "backups" || coParsed[3].GetKind() != "CronJob" || coParsed[3].GetName() != "backup" {
-		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/nightly.default, Secret/%s, PVC/backups, CronJob/backup", coParsed, wantCronOnlySec)
+	if len(coParsed) != 4 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != appDefaultPolicyName || coParsed[1].GetKind() != "Secret" || coParsed[1].GetName() != wantCronOnlySec || coParsed[2].GetKind() != "PersistentVolumeClaim" || coParsed[2].GetName() != "backups" || coParsed[3].GetKind() != "CronJob" || coParsed[3].GetName() != "backup" {
+		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/%s, Secret/%s, PVC/backups, CronJob/backup", coParsed, appDefaultPolicyName, wantCronOnlySec)
 	}
 	coC := coParsed[3].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 	if coSC := coC["securityContext"].(map[string]any); coSC["runAsUser"] != float64(0) || coSC["runAsGroup"] != nil {
@@ -609,7 +611,7 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 		}
 		wantCronSec := CronSecretOf("nightly", "backup", app.Cron[0].Env)
 		if len(parsed) != 3 || parsed[0].GetKind() != "NetworkPolicy" || parsed[1].GetKind() != "Secret" || parsed[1].GetName() != wantCronSec {
-			t.Fatalf("objects = %v, want NetworkPolicy/nightly.default, Secret/%s, and CronJob/backup", parsed, wantCronSec)
+			t.Fatalf("objects = %v, want NetworkPolicy/%s, Secret/%s, and CronJob/backup", parsed, appDefaultPolicyName, wantCronSec)
 		}
 		if imm, ok, _ := unstructured.NestedBool(parsed[1].Object, "immutable"); !ok || !imm {
 			t.Errorf("Secret immutable = (%v, %t), want true", imm, ok)
@@ -800,8 +802,8 @@ func TestAppNetworkPolicyStructureAndAutomountDisabled(t *testing.T) {
 		t.Fatalf("len(parsed) = %d, want 4 (NetworkPolicy, Deployment, Service, CronJob)", len(parsed))
 	}
 	np := parsed[0]
-	if np.GetKind() != "NetworkPolicy" || np.GetName() != "shop.default" || np.GetNamespace() != "acme-staging-shop" {
-		t.Fatalf("first object = %s/%s in %s, want NetworkPolicy/shop.default in acme-staging-shop", np.GetKind(), np.GetName(), np.GetNamespace())
+	if np.GetKind() != "NetworkPolicy" || np.GetName() != "app-default" || np.GetNamespace() != "acme-staging-shop" {
+		t.Fatalf("first object = %s/%s in %s, want NetworkPolicy/app-default in acme-staging-shop", np.GetKind(), np.GetName(), np.GetNamespace())
 	}
 	if got := np.GetLabels()[appLabel]; got != "shop" {
 		t.Errorf("NetworkPolicy label %s = %q, want shop", appLabel, got)
@@ -1002,9 +1004,9 @@ func TestPerWorkloadImmutableSecretsAndNamedPorts(t *testing.T) {
 	}
 
 	webSum := sha256.Sum256([]byte("API_KEY=\"p1\"\nDB_PASS=\"p2\"\n"))
-	wantWebSecret := "shop.secrets.container.web-" + hex.EncodeToString(webSum[:6])
+	wantWebSecret := "env-container-web-" + hex.EncodeToString(webSum[:6])
 	cronSum := sha256.Sum256([]byte("TOKEN=\"cron-val\"\n"))
-	wantCronSecret := "shop.secrets.cron.web-" + hex.EncodeToString(cronSum[:6])
+	wantCronSecret := "env-cron-web-" + hex.EncodeToString(cronSum[:6])
 
 	objs, err := objectsOf(app)
 	if err != nil {
@@ -1046,8 +1048,8 @@ func TestPerWorkloadImmutableSecretsAndNamedPorts(t *testing.T) {
 		if imm, ok, _ := unstructured.NestedBool(s.Object, "immutable"); !ok || !imm {
 			t.Errorf("Secret %s immutable = (%v, %t), want true", name, imm, ok)
 		}
-		if s.GetLabels()[appLabel] != "shop" || len(s.GetLabels()) != 1 {
-			t.Errorf("Secret %s labels = %v, want {%s: shop}", name, s.GetLabels(), appLabel)
+		if s.GetLabels()[managedByLabel] != managedByValue || s.GetLabels()[projectLabel] != "acme" || s.GetLabels()[environmentLabel] != "prod" || s.GetLabels()[appLabel] != "shop" || len(s.GetLabels()) != 5 {
+			t.Errorf("Secret %s labels = %v, want full app + workload labels", name, s.GetLabels())
 		}
 		data, _, _ := unstructured.NestedStringMap(s.Object, "data")
 		if len(data) != len(wantData) {

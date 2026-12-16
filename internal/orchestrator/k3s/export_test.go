@@ -31,22 +31,22 @@ func RollingOut(workload any) (string, error) {
 
 func EventTime(e corev1.Event) time.Time { return eventTime(e) }
 
-func RecordOf(app string) string { return recordOf(app) }
+func RecordOf(_ string) string { return appStateName }
 
-func ContainerSecretOf(app, container string, env map[string]model.Value) string {
+func ContainerSecretOf(_, container string, env map[string]model.Value) string {
 	_, hash := workloadSecretData(env)
 	if hash == "" {
 		return ""
 	}
-	return workloadSecretName(app, "container", container, hash)
+	return containerSecretName(container, hash)
 }
 
-func CronSecretOf(app, cron string, env map[string]model.Value) string {
+func CronSecretOf(_, cron string, env map[string]model.Value) string {
 	_, hash := workloadSecretData(env)
 	if hash == "" {
 		return ""
 	}
-	return workloadSecretName(app, "cron", cron, hash)
+	return cronSecretName(cron, hash)
 }
 
 func TLSSecret(route, host string) string { return tlsSecret(route, host) }
@@ -92,9 +92,9 @@ func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) str
 
 func ConsoleHostObjects(host string) string { return consoleHostObjects(host) }
 
-func DefaultHostIngress(namespace, app, route, container string, port int, host string) string {
+func DefaultHostIngress(app model.AppRef, route, container string, port int, host string) string {
 	var doc strings.Builder
-	writeDoc(&doc, defaultHostIngress(namespace, app, route, []routeBackend{{Path: "/", Container: container, Port: port}}, host))
+	writeDoc(&doc, defaultHostIngress(app, route, []routeBackend{{Path: "/", Container: container, Port: port}}, host))
 	return doc.String()
 }
 

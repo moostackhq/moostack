@@ -812,29 +812,28 @@ func deploymentRestoredReady(d appsv1.Deployment) string {
 	return w
 }
 
-func (a *api) writeRecordWithDefaultHosts(ctx context.Context, app model.App, entries []string, snap recordSnapshot) error {
-	labels := map[string]any{appLabel: app.Name}
+func appStateObject(app model.App, entries []string, snap recordSnapshot) *unstructured.Unstructured {
 	data := map[string]any{"objects": strings.Join(entries, "\n")}
-	if snap.hasLabel {
-		labels[defaultHostsLabel] = "true"
-	}
 	if snap.defaultHosts != "" {
 		data["default-hosts"] = snap.defaultHosts
 	}
-	m := &unstructured.Unstructured{Object: map[string]any{
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
-		"metadata":   map[string]any{"name": recordOf(app.Name), "namespace": namespaceOf(app.Ref()), "labels": labels},
+		"metadata":   map[string]any{"name": appStateName, "namespace": namespaceOf(app.Ref()), "labels": appStateLabels(app.Ref(), snap.hasLabel)},
 		"data":       data,
 	}}
-	if err := a.putOwn(ctx, app.Ref(), m); err != nil {
+}
+
+func (a *api) writeRecordWithDefaultHosts(ctx context.Context, app model.App, entries []string, snap recordSnapshot) error {
+	if err := a.putOwn(ctx, app.Ref(), appStateObject(app, entries, snap)); err != nil {
 		return fmt.Errorf("recording %s's objects: %w", app.Name, err)
 	}
 	return nil
 }
 
 func (a *api) recordState(ctx context.Context, app model.AppRef) ([]string, recordSnapshot, error) {
-	m, err := a.client.CoreV1().ConfigMaps(namespaceOf(app)).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
+	m, err := a.client.CoreV1().ConfigMaps(namespaceOf(app)).Get(ctx, appStateName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, recordSnapshot{}, nil
 	}

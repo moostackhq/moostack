@@ -109,7 +109,7 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 		p.fresh = true
 		return p, nil
 	}
-	record := "ConfigMap/" + recordOf(app.Name)
+	record := "ConfigMap/" + appStateName
 	if p.before, p.beforeRecord, err = a.recordState(ctx, app.Ref()); err != nil {
 		return plan{}, err
 	}
@@ -534,7 +534,7 @@ func (a *api) asking(ctx context.Context, apps map[string]appSpace, skip *model.
 	var asking []asker
 	for _, cm := range records.Items {
 		space, ok := apps[cm.Namespace]
-		if !ok || space.terminating || (skip != nil && space.ref == *skip) || cm.Name != recordOf(space.ref.Name) || cm.Labels[appLabel] != space.ref.Name || cm.DeletionTimestamp != nil {
+		if !ok || space.terminating || (skip != nil && space.ref == *skip) || cm.Name != appStateName || cm.Labels[appLabel] != space.ref.Name || cm.DeletionTimestamp != nil {
 			continue
 		}
 		parsed, err := parseDefaultHosts(space.ref, cm.Data["default-hosts"])
@@ -606,7 +606,7 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 		}
 	}
 	taken := func(o asker) (other string, is bool) {
-		if i := byKey[ingressKey{namespaceOf(o.app), defaultHostName(o.route)}]; i != nil && !ownedBy(o.app, i) {
+		if i := byKey[ingressKey{namespaceOf(o.app), o.route}]; i != nil && !ownedDefaultHostIngress(o.app, i) {
 			return appOf(i), true
 		}
 		return "", false
@@ -628,9 +628,9 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 			if prev, dup := planned[host]; dup {
 				return orchestrator.DefaultHostServed(o.app.Name, o.route, host, prev.app.String())
 			}
-			ns, name := namespaceOf(o.app), defaultHostName(o.route)
+			ns, name := namespaceOf(o.app), o.route
 			for _, i := range byHost[host] {
-				if i.Namespace == ns && (i.Name == name || i.Labels[solverLabel] == "true") {
+				if i.Namespace == ns && ((i.Name == name && ownedDefaultHostIngress(o.app, i)) || i.Labels[solverLabel] == "true") {
 					continue
 				}
 				return orchestrator.DefaultHostServed(o.app.Name, o.route, host, servedAs(apps, *i))
@@ -647,7 +647,7 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 		ns := namespaceOf(app)
 		known := make([]*networkingv1.Ingress, end-start)
 		for n, o := range asking[start:end] {
-			known[n] = byKey[ingressKey{ns, defaultHostName(o.route)}]
+			known[n] = byKey[ingressKey{ns, o.route}]
 		}
 		err := a.serveDefaultHosts(ctx, app, asking[start:end], hosts[start:end], known)
 		if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") {
@@ -660,12 +660,22 @@ func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
 	return nil
 }
 
+type defaultHostTakenError struct {
+	msg string
+}
+
+func (e defaultHostTakenError) Error() string {
+	return e.msg
+}
+
 func defaultHostTaken(app model.AppRef, route, other string) error {
 	whose := "isn't " + app.Name + "'s"
-	if other != "" {
+	if other == app.Name {
+		whose = "isn't " + app.Name + "'s default-host ingress"
+	} else if other != "" {
 		whose = "is " + other + "'s"
 	}
-	return fmt.Errorf("ingress/%s %s; name it otherwise, or give %s's %s no default host", defaultHostName(route), whose, app.Name, route)
+	return defaultHostTakenError{msg: fmt.Sprintf("ingress/%s %s; name it otherwise, or give %s's %s no default host", route, whose, app.Name, route)}
 }
 
 func isGone(err error, kind string) bool {
@@ -677,13 +687,13 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 	ns := namespaceOf(app)
 	ingresses := make([]*unstructured.Unstructured, len(asking))
 	for n, o := range asking {
-		ingresses[n] = &unstructured.Unstructured{Object: defaultHostIngress(ns, app.Name, o.route, o.paths, hosts[n])}
+		ingresses[n] = &unstructured.Unstructured{Object: defaultHostIngress(app, o.route, o.paths, hosts[n])}
 	}
 	entries := make([]string, len(ingresses))
 	for n, i := range ingresses {
 		entries[n] = recorded(i)
 	}
-	m, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
+	m, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, appStateName, metav1.GetOptions{})
 	if isGone(err, "configmaps") || err == nil && m.Labels[appLabel] != app.Name {
 		return nil
 	}
@@ -700,10 +710,12 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 			inRecord[e] = struct{}{}
 		}
 		all := slices.Clone(record)
-		for _, entry := range entries {
+		added := make([]bool, len(entries))
+		for n, entry := range entries {
 			if _, ok := inRecord[entry]; !ok {
 				inRecord[entry] = struct{}{}
 				all = append(all, entry)
+				added[n] = true
 			}
 		}
 		if len(all) > len(record) {
@@ -711,21 +723,37 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 				return err
 			}
 		}
+		taken := make([]bool, len(entries))
 		if err := each(ctx, len(ingresses), 16, func(ctx context.Context, n int) error {
 			hint := knownObject{known: true}
-			if live := known[n]; live != nil && ownedBy(app, live) && live.DeletionTimestamp == nil {
+			if live := known[n]; live != nil && ownedDefaultHostIngress(app, live) && live.DeletionTimestamp == nil {
 				hint.uid, hint.rv = live.UID, live.ResourceVersion
 			}
-			return a.putKnown(ctx, ingresses[n], hint, func(live *unstructured.Unstructured) error {
-				if ownedBy(app, live) {
+			putErr := a.putKnown(ctx, ingresses[n], hint, func(live *unstructured.Unstructured) error {
+				if ownedDefaultHostIngress(app, live) {
 					return nil
 				}
 				return defaultHostTaken(app, asking[n].route, appOf(live))
 			})
+			var takenErr defaultHostTakenError
+			if errors.As(putErr, &takenErr) {
+				taken[n] = true
+			}
+			return putErr
 		}); err != nil {
+			rollback := make(map[string]struct{})
+			for n, entry := range entries {
+				if added[n] && taken[n] {
+					rollback[entry] = struct{}{}
+				}
+			}
+			if len(rollback) > 0 {
+				cleaned := slices.DeleteFunc(slices.Clone(all), func(e string) bool { _, ok := rollback[e]; return ok })
+				_, _ = a.updateRecord(ctx, m, cleaned)
+			}
 			return err
 		}
-		_, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, recordOf(app.Name), metav1.GetOptions{})
+		_, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, appStateName, metav1.GetOptions{})
 		if !isGone(err, "configmaps") {
 			return err
 		}
@@ -735,32 +763,63 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 	for _, e := range record {
 		inRecord[e] = struct{}{}
 	}
+	dropped := make([]bool, len(entries))
 	if err := each(ctx, len(entries), 16, func(ctx context.Context, n int) error {
-		if known != nil {
-			if live := known[n]; live != nil && ownedBy(app, live) {
-				if err := a.deleteRecorded(ctx, ns, entries[n], live.UID); err != nil {
-					return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
+		var live metav1.Object
+		if known != nil && known[n] != nil {
+			live = known[n]
+		} else {
+			if known != nil {
+				if _, ok := inRecord[entries[n]]; !ok {
+					return nil
 				}
+			}
+			u, err := a.live(ctx, ingresses[n])
+			if err != nil {
+				return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
+			}
+			if u == nil {
+				dropped[n] = true
 				return nil
 			}
-			if _, ok := inRecord[entries[n]]; !ok {
+			live = u
+		}
+		var lastConflict error
+		for range 3 {
+			if !ownedDefaultHostIngress(app, live) {
 				return nil
 			}
+			conflictErr, err := a.deleteRecordedVersion(ctx, ns, entries[n], live.GetUID(), live.GetResourceVersion())
+			if err != nil {
+				return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
+			}
+			if conflictErr == nil {
+				dropped[n] = true
+				return nil
+			}
+			lastConflict = conflictErr
+			u, err := a.live(ctx, ingresses[n])
+			if err != nil {
+				return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
+			}
+			if u == nil {
+				dropped[n] = true
+				return nil
+			}
+			live = u
 		}
-		live, err := a.live(ctx, ingresses[n])
-		if err == nil && live != nil && ownedBy(app, live) {
-			err = a.deleteRecorded(ctx, ns, entries[n], live.GetUID())
-		}
-		if err != nil {
-			return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
+		if ownedDefaultHostIngress(app, live) && lastConflict != nil {
+			return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), lastConflict)
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
 	toDrop := make(map[string]struct{}, len(entries))
-	for _, e := range entries {
-		toDrop[e] = struct{}{}
+	for n, e := range entries {
+		if dropped[n] {
+			toDrop[e] = struct{}{}
+		}
 	}
 	kept := slices.DeleteFunc(slices.Clone(record), func(e string) bool { _, ok := toDrop[e]; return ok })
 	if len(kept) == len(record) {
@@ -1489,6 +1548,31 @@ func (a *api) deleteRecorded(ctx context.Context, namespace, entry string, uid t
 		return nil
 	}
 	return err
+}
+
+func (a *api) deleteRecordedVersion(ctx context.Context, namespace, entry string, uid types.UID, rv string) (error, error) {
+	kind, name, _ := strings.Cut(entry, "/")
+	mapping, err := a.mapping(ctx, schema.ParseGroupKind(kind))
+	if meta.IsNoMatchError(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	pre := &metav1.Preconditions{UID: &uid}
+	if rv != "" {
+		pre.ResourceVersion = &rv
+	}
+	err = a.dynamic.Resource(mapping.Resource).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{
+		Preconditions: pre,
+	})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if apierrors.IsConflict(err) {
+		return err, nil
+	}
+	return nil, err
 }
 
 func (a *api) recordedUID(ctx context.Context, app model.AppRef, entry string) (types.UID, error) {
@@ -2261,7 +2345,7 @@ func remaining(ns *corev1.Namespace) string {
 	return cleanConditionMessage(strings.Join(messages, "; "))
 }
 
-func isRecord(m corev1.ConfigMap) bool { return m.Name == recordOf(m.Labels[appLabel]) }
+func isRecord(m corev1.ConfigMap) bool { return m.Name == appStateName }
 
 func stoppingItems(pods []corev1.Pod) []item {
 	return stoppingBy(pods, stoppingItem)

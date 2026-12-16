@@ -1,21 +1,31 @@
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: moostack-console-host
+  name: console-host
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/component: host
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 spec:
-  secretName: moostack-console-host-tls
+  secretName: tls-console-host
   issuerRef:
     kind: ClusterIssuer
-    name: moostack
+    name: default
   dnsNames:
     - "console.c1.example.com"
 ---
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
-  name: moostack-console-host
+  name: console-host
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/component: host
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 spec:
   entryPoints: [websecure]
   routes:
@@ -23,24 +33,29 @@ spec:
       kind: Rule
       priority: 10000
       services:
-        - name: moostack-console
+        - name: console
           port: http
     - match: Host(`console.c1.example.com`) && Path(`/`)
       kind: Rule
       priority: 10000
       middlewares:
-        - name: moostack-console-host
+        - name: console-host
       services:
-        - name: moostack-console
+        - name: console
           port: http
   tls:
-    secretName: moostack-console-host-tls
+    secretName: tls-console-host
 ---
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
-  name: moostack-console-host
+  name: console-host
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/component: host
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 spec:
   redirectRegex:
     regex: ^https://([^/?#]+)/(\?.*)?$

@@ -201,7 +201,7 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 	if docs[0]["kind"] != "Namespace" || docs[0]["metadata"].(map[string]any)["name"] != "moostack-system" {
 		t.Fatalf("doc[0] = %v, want Namespace/moostack-system", docs[0])
 	}
-	for i, wantName := range []string{"moostack-system-default-deny", "moostack-console", "moostack-http01-solver"} {
+	for i, wantName := range []string{"default-deny", "console", "http01-solver"} {
 		doc := docs[i+1]
 		meta := doc["metadata"].(map[string]any)
 		if doc["kind"] != "NetworkPolicy" || meta["name"] != wantName || meta["namespace"] != "moostack-system" {
@@ -224,75 +224,75 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 	}
 
 	consoleSpec := docs[2]["spec"].(map[string]any)
-	if sel := consoleSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["app"] != "moostack-console" {
-		t.Errorf("moostack-console podSelector = %v", sel)
+	if sel := consoleSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["app.kubernetes.io/name"] != "console" {
+		t.Errorf("console podSelector = %v", sel)
 	}
 	if pt := consoleSpec["policyTypes"].([]any); len(pt) != 2 || pt[0] != "Ingress" || pt[1] != "Egress" {
-		t.Errorf("moostack-console policyTypes = %v, want [Ingress Egress]", pt)
+		t.Errorf("console policyTypes = %v, want [Ingress Egress]", pt)
 	}
 	consoleIn := consoleSpec["ingress"].([]any)
 	if len(consoleIn) != 1 || len(consoleIn[0].(map[string]any)["from"].([]any)) != 1 {
-		t.Fatalf("moostack-console ingress = %v, want 1 rule with 1 AND peer", consoleIn)
+		t.Fatalf("console ingress = %v, want 1 rule with 1 AND peer", consoleIn)
 	}
 	inPeer := consoleIn[0].(map[string]any)["from"].([]any)[0].(map[string]any)
 	if inPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "kube-system" ||
 		inPeer["podSelector"].(map[string]any)["matchLabels"].(map[string]any)["app.kubernetes.io/name"] != "traefik" {
-		t.Errorf("moostack-console ingress peer = %v", inPeer)
+		t.Errorf("console ingress peer = %v", inPeer)
 	}
 	inPorts := consoleIn[0].(map[string]any)["ports"].([]any)
 	if len(inPorts) != 1 || inPorts[0].(map[string]any)["port"] != 8080 || inPorts[0].(map[string]any)["protocol"] != "TCP" {
-		t.Errorf("moostack-console ingress ports = %v, want TCP 8080", inPorts)
+		t.Errorf("console ingress ports = %v, want TCP 8080", inPorts)
 	}
 	consoleOut := consoleSpec["egress"].([]any)
 	if len(consoleOut) != 2 {
-		t.Fatalf("moostack-console egress = %v, want 2 rules (CoreDNS + API 6443)", consoleOut)
+		t.Fatalf("console egress = %v, want 2 rules (CoreDNS + API 6443)", consoleOut)
 	}
 	dnsRule := consoleOut[0].(map[string]any)
 	dnsTo := dnsRule["to"].([]any)
 	if len(dnsTo) != 1 {
-		t.Fatalf("moostack-console CoreDNS egress to = %v, want 1 AND peer", dnsTo)
+		t.Fatalf("console CoreDNS egress to = %v, want 1 AND peer", dnsTo)
 	}
 	dnsPeer := dnsTo[0].(map[string]any)
 	if dnsPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "kube-system" ||
 		dnsPeer["podSelector"].(map[string]any)["matchLabels"].(map[string]any)["k8s-app"] != "kube-dns" {
-		t.Errorf("moostack-console CoreDNS peer = %v", dnsPeer)
+		t.Errorf("console CoreDNS peer = %v", dnsPeer)
 	}
 	dnsPorts := dnsRule["ports"].([]any)
 	if len(dnsPorts) != 2 || dnsPorts[0].(map[string]any)["protocol"] != "UDP" || dnsPorts[0].(map[string]any)["port"] != 53 ||
 		dnsPorts[1].(map[string]any)["protocol"] != "TCP" || dnsPorts[1].(map[string]any)["port"] != 53 {
-		t.Errorf("moostack-console CoreDNS ports = %v, want UDP/53 and TCP/53", dnsPorts)
+		t.Errorf("console CoreDNS ports = %v, want UDP/53 and TCP/53", dnsPorts)
 	}
 	apiRule := consoleOut[1].(map[string]any)
 	if cidr := apiRule["to"].([]any)[0].(map[string]any)["ipBlock"].(map[string]any)["cidr"]; cidr != "10.0.1.3/32" {
-		t.Errorf("moostack-console API egress cidr = %v, want 10.0.1.3/32", cidr)
+		t.Errorf("console API egress cidr = %v, want 10.0.1.3/32", cidr)
 	}
 	apiPorts := apiRule["ports"].([]any)
 	if len(apiPorts) != 1 || apiPorts[0].(map[string]any)["port"] != 6443 || apiPorts[0].(map[string]any)["protocol"] != "TCP" {
-		t.Errorf("moostack-console API egress ports = %v, want TCP 6443", apiPorts)
+		t.Errorf("console API egress ports = %v, want TCP 6443", apiPorts)
 	}
 
 	solverSpec := docs[3]["spec"].(map[string]any)
 	if sel := solverSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["acme.cert-manager.io/http01-solver"] != "true" {
-		t.Errorf("moostack-http01-solver podSelector = %v", sel)
+		t.Errorf("http01-solver podSelector = %v", sel)
 	}
 	if pt := solverSpec["policyTypes"].([]any); len(pt) != 1 || pt[0] != "Ingress" {
-		t.Errorf("moostack-http01-solver policyTypes = %v, want [Ingress]", pt)
+		t.Errorf("http01-solver policyTypes = %v, want [Ingress]", pt)
 	}
 	if _, hasOut := solverSpec["egress"]; hasOut {
-		t.Errorf("moostack-http01-solver must have zero egress rules: %v", solverSpec)
+		t.Errorf("http01-solver must have zero egress rules: %v", solverSpec)
 	}
 	solverIn := solverSpec["ingress"].([]any)
 	if len(solverIn) != 1 || len(solverIn[0].(map[string]any)["from"].([]any)) != 1 {
-		t.Fatalf("moostack-http01-solver ingress = %v, want 1 rule with 1 AND peer", solverIn)
+		t.Fatalf("http01-solver ingress = %v, want 1 rule with 1 AND peer", solverIn)
 	}
 	solverPeer := solverIn[0].(map[string]any)["from"].([]any)[0].(map[string]any)
 	if solverPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "kube-system" ||
 		solverPeer["podSelector"].(map[string]any)["matchLabels"].(map[string]any)["app.kubernetes.io/name"] != "traefik" {
-		t.Errorf("moostack-http01-solver ingress peer = %v", solverPeer)
+		t.Errorf("http01-solver ingress peer = %v", solverPeer)
 	}
 	solverPorts := solverIn[0].(map[string]any)["ports"].([]any)
 	if len(solverPorts) != 1 || solverPorts[0].(map[string]any)["port"] != 8089 || solverPorts[0].(map[string]any)["protocol"] != "TCP" {
-		t.Errorf("moostack-http01-solver ingress ports = %v, want TCP 8089", solverPorts)
+		t.Errorf("http01-solver ingress ports = %v, want TCP 8089", solverPorts)
 	}
 
 	zoned := k3s.SystemObjects(netip.MustParseAddr("fe80::1%eth0\n---\nkind: ClusterRoleBinding"))
@@ -364,7 +364,8 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 				APIVersion string `yaml:"apiVersion"`
 				Kind       string `yaml:"kind"`
 				Metadata   struct {
-					Name string `yaml:"name"`
+					Name   string            `yaml:"name"`
+					Labels map[string]string `yaml:"labels"`
 				} `yaml:"metadata"`
 				Rules []roleRule `yaml:"rules"`
 			}
@@ -385,7 +386,8 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 				APIVersion string `yaml:"apiVersion"`
 				Kind       string `yaml:"kind"`
 				Metadata   struct {
-					Name string `yaml:"name"`
+					Name   string            `yaml:"name"`
+					Labels map[string]string `yaml:"labels"`
 				} `yaml:"metadata"`
 				RoleRef struct {
 					APIGroup string `yaml:"apiGroup"`
@@ -407,18 +409,18 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 			if err := strict.Decode(&doc); err != nil {
 				t.Fatalf("strict decoding ClusterRoleBinding: %v", err)
 			}
-			if doc.RoleRef.APIGroup != "rbac.authorization.k8s.io" || doc.RoleRef.Kind != "ClusterRole" || doc.RoleRef.Name != "moostack-console" {
-				t.Fatalf("console ClusterRoleBinding roleRef = %+v, want ClusterRole/moostack-console", doc.RoleRef)
+			if doc.RoleRef.APIGroup != "rbac.authorization.k8s.io" || doc.RoleRef.Kind != "ClusterRole" || doc.RoleRef.Name != "console" {
+				t.Fatalf("console ClusterRoleBinding roleRef = %+v, want ClusterRole/console", doc.RoleRef)
 			}
-			if len(doc.Subjects) != 1 || doc.Subjects[0].Kind != "ServiceAccount" || doc.Subjects[0].Name != "moostack-console" || doc.Subjects[0].Namespace != "moostack-system" {
-				t.Fatalf("console ClusterRoleBinding subjects = %+v, want ServiceAccount moostack-system/moostack-console", doc.Subjects)
+			if len(doc.Subjects) != 1 || doc.Subjects[0].Kind != "ServiceAccount" || doc.Subjects[0].Name != "console" || doc.Subjects[0].Namespace != "moostack-system" {
+				t.Fatalf("console ClusterRoleBinding subjects = %+v, want ServiceAccount moostack-system/console", doc.Subjects)
 			}
 		default:
 			t.Fatalf("console objects contain unexpected kind %q", header.Kind)
 		}
 	}
-	if clusterRoles != 1 || clusterRoleBindings != 1 || roleName != "moostack-console" {
-		t.Fatalf("console objects have %d ClusterRole (%q) and %d ClusterRoleBinding, want 1 moostack-console each", clusterRoles, roleName, clusterRoleBindings)
+	if clusterRoles != 1 || clusterRoleBindings != 1 || roleName != "console" {
+		t.Fatalf("console objects have %d ClusterRole (%q) and %d ClusterRoleBinding, want 1 console each", clusterRoles, roleName, clusterRoleBindings)
 	}
 	return found
 }
@@ -1175,12 +1177,16 @@ const (
 	acmeIssuer    = `apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: moostack
+  name: default
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: certificates
+    app.kubernetes.io/part-of: moostack
 spec:
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory
     privateKeySecretRef:
-      name: moostack-acme-account
+      name: acme-account-default
     solvers:
       - http01:
           ingress:
@@ -1189,7 +1195,11 @@ spec:
 	selfSignedIssuer = `apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: moostack
+  name: default
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: certificates
+    app.kubernetes.io/part-of: moostack
 spec:
   selfSigned: {}
 `
@@ -1293,14 +1303,18 @@ func TestTheIssuerOfAJoinSaysTheClustersEmailServerAndAuthority(t *testing.T) {
 	want := `apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: moostack
+  name: default
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: certificates
+    app.kubernetes.io/part-of: moostack
 spec:
   acme:
     server: "https://192.0.2.2:14000/dir"
     caBundle: "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkFBQUEKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo="
     email: "ops@example.com"
     privateKeySecretRef:
-      name: moostack-acme-account
+      name: acme-account-default
     solvers:
       - http01:
           ingress:
@@ -1545,7 +1559,7 @@ func TestTheCertificateNamesTheControlPlaneFirstAndAtMost25OfTheNodesAddresses(t
 		if objects["TLSStore"]["defaultCertificate"].(map[string]any)["secretName"] != objects["Certificate"]["secretName"] || objects["Certificate"]["renewBefore"] != nil {
 			t.Fatalf("the default certificate isn't the certificate's secret, or the certificate sets when it is renewed:\n%s", text)
 		}
-		if acme := objects["ClusterIssuer"]["acme"].(map[string]any); acme["profile"] != "shortlived" || acme["privateKeySecretRef"].(map[string]any)["name"] != "moostack-addresses-acme-account" {
+		if acme := objects["ClusterIssuer"]["acme"].(map[string]any); acme["profile"] != "shortlived" || acme["privateKeySecretRef"].(map[string]any)["name"] != "acme-account-node-addresses" {
 			t.Fatalf("the issuer of the addresses' certificate is %v, want the shortlived profile and an account of its own", acme)
 		}
 		routes, _ := objects["IngressRoute"]["routes"].([]any)
@@ -1893,7 +1907,10 @@ func uninstallUnder(root, script string) (int, string) {
 func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 	t.Parallel()
 	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
-	const config, registries, issuer = "/etc/rancher/k3s/config.yaml", "/etc/rancher/k3s/registries.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml"
+	const (
+		config, registries, issuer = "/etc/rancher/k3s/config.yaml", "/etc/rancher/k3s/registries.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml"
+		consoleFile, consoleHostFile = "/var/lib/rancher/k3s/server/manifests/moostack-console.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml"
+	)
 	others := []string{"/etc/moostack/zot.json", "/var/lib/moostack/applied-commit", "/usr/local/bin/zot", "/var/lib/zot/blob"}
 	for name, c := range map[string]struct {
 		controlPlane  bool
@@ -1905,7 +1922,7 @@ func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 		"a control plane": {
 			controlPlane: true,
 			kept:         append([]string{"/etc/other"}, others...),
-			removed:      []string{config, registries, issuer, "/etc/systemd/system/k3s.service.d/memory.conf", "/etc/rancher/k3s", "/etc/systemd/system/k3s.service.d"},
+			removed:      []string{config, registries, issuer, consoleFile, consoleHostFile, "/etc/systemd/system/k3s.service.d/memory.conf", "/etc/rancher/k3s", "/etc/systemd/system/k3s.service.d"},
 			calls:        "pgrep k3s-uninstall daemon-reload",
 		},
 		"a control plane whose k3s fails to uninstall": {
@@ -2005,6 +2022,7 @@ func TestSequencesOfInstallsAndUninstallsLeaveOnlyWhatIsntANodes(t *testing.T) {
 		mine := slices.Collect(maps.Keys(k3s.NodeFiles(model.Node{ControlPlane: controlPlane, PrivateAddress: netip.MustParseAddr("10.0.0.3")}, k3s.Cluster{}, netip.MustParseAddr("10.0.0.2"), "t")))
 		script, own := scripts["uninstall-node"], "/usr/local/bin/k3s-agent-uninstall.sh"
 		if controlPlane {
+			mine = append(mine, "/var/lib/rancher/k3s/server/manifests/moostack-console.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml")
 			script, own = scripts["uninstall-control-plane"], "/usr/local/bin/k3s-uninstall.sh"
 		}
 		writeUnder(t, root, "/fake/systemctl", "#!/bin/sh\n", 0o755)
@@ -2987,7 +3005,7 @@ func TestAddRemoveAndFailedAddUndoReconcileAppNetworkPolicies(t *testing.T) {
 
 	exceptOf := func(app model.App) []string {
 		t.Helper()
-		np, err := admin.NetworkingV1().NetworkPolicies(nsOf(app.Ref())).Get(context.Background(), app.Name+".default", metav1.GetOptions{})
+		np, err := admin.NetworkingV1().NetworkPolicies(nsOf(app.Ref())).Get(context.Background(), "app-default", metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("reading NetworkPolicy for %s: %v", app.Ref(), err)
 		}

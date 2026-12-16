@@ -3,8 +3,11 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: shop
-  name: shop.default
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
+  name: app-default
   namespace: acme-prod-shop
 spec:
   egress:
@@ -54,8 +57,11 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: shop
     moostack.dev/container: api
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
   name: api
   namespace: acme-prod-shop
 spec:
@@ -73,8 +79,11 @@ spec:
   template:
     metadata:
       labels:
+        app.kubernetes.io/managed-by: moostack
         moostack.dev/app: shop
         moostack.dev/container: api
+        moostack.dev/environment: prod
+        moostack.dev/project: acme
     spec:
       automountServiceAccountToken: false
       containers:
@@ -93,8 +102,11 @@ apiVersion: v1
 kind: Service
 metadata:
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: shop
     moostack.dev/container: api
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
   name: api
   namespace: acme-prod-shop
 spec:
@@ -110,8 +122,11 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: shop
     moostack.dev/container: web
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
   name: web
   namespace: acme-prod-shop
 spec:
@@ -129,8 +144,11 @@ spec:
   template:
     metadata:
       labels:
+        app.kubernetes.io/managed-by: moostack
         moostack.dev/app: shop
         moostack.dev/container: web
+        moostack.dev/environment: prod
+        moostack.dev/project: acme
     spec:
       automountServiceAccountToken: false
       containers:
@@ -153,8 +171,11 @@ apiVersion: v1
 kind: Service
 metadata:
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: shop
     moostack.dev/container: web
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
   name: web
   namespace: acme-prod-shop
 spec:
@@ -170,11 +191,15 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   annotations:
-    cert-manager.io/cluster-issuer: moostack
+    cert-manager.io/cluster-issuer: default
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: shop
+    moostack.dev/default-host: "true"
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
     moostack.dev/route: preview
-  name: preview.default-host
+  name: preview
   namespace: acme-prod-shop
 spec:
   ingressClassName: traefik
@@ -199,15 +224,18 @@ spec:
   tls:
     - hosts:
         - shop-preview.c1.example.com
-      secretName: preview.default-host-tls
+      secretName: tls-preview-default
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   annotations:
-    cert-manager.io/cluster-issuer: moostack
+    cert-manager.io/cluster-issuer: default
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: shop
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
     moostack.dev/route: site
   name: site
   namespace: acme-prod-shop
@@ -234,15 +262,18 @@ spec:
   tls:
     - hosts:
         - shop.example.com
-      secretName: site.951623a26f8b-tls
+      secretName: tls-site-951623a26f8b
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   annotations:
-    cert-manager.io/cluster-issuer: moostack
+    cert-manager.io/cluster-issuer: default
   labels:
+    app.kubernetes.io/managed-by: moostack
     moostack.dev/app: shop
+    moostack.dev/environment: prod
+    moostack.dev/project: acme
     moostack.dev/route: www
   name: www
   namespace: acme-prod-shop
@@ -262,4 +293,4 @@ spec:
   tls:
     - hosts:
         - www.shop.example.com
-      secretName: www.79653cfb8122-tls
+      secretName: tls-www-79653cfb8122

@@ -570,7 +570,7 @@ func TestADeployTellsTheClustersOwnServicesWithTheirStatesUntilTheyAreReady(t *t
 	}
 
 	issuers := objects.Resource(clusterIssuers)
-	if err := issuers.Delete(ctx, "moostack", metav1.DeleteOptions{}); err != nil {
+	if err := issuers.Delete(ctx, "default", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	restore := sync.OnceFunc(func() {
@@ -764,7 +764,7 @@ func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeep
 
 	ownSecret := tlsHostSecret("site", own)
 	certs := objects.Resource(certificates).Namespace(ns)
-	for _, c := range []struct{ secret, host string }{{ownSecret, own}, {"web.default-host-tls", web}} {
+	for _, c := range []struct{ secret, host string }{{ownSecret, own}, {"tls-web-default", web}} {
 		if _, err := certs.Create(ctx, hostCertificate(name, c.secret, c.host, false), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -785,7 +785,7 @@ func TestCertificateTellsEachHostAsFarAsItsCertificateIsAndOneThatNeverComesKeep
 	blocked(t, done, 3*time.Second, "with no certificate issued")
 	issue(t, name, ownSecret, own)
 	r.next(t, own+": issued (done)")
-	issue(t, name, "web.default-host-tls", web)
+	issue(t, name, "tls-web-default", web)
 	r.next(t, web+": issued (done)")
 
 	err := returned(t, done)
@@ -818,7 +818,7 @@ func TestCertificateOfHostsThatAreIssuedAlreadyTellsEachAsIssuedAtOnce(t *testin
 	own, web := name+".example.test", name+"-web.c1.example.test"
 	ownSecret := tlsHostSecret("site", own)
 	certs := objects.Resource(certificates).Namespace(ns)
-	for secret, host := range map[string]string{ownSecret: own, "web.default-host-tls": web} {
+	for secret, host := range map[string]string{ownSecret: own, "tls-web-default": web} {
 		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, true), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -975,7 +975,7 @@ func TestCertificateWhoseReadFailsOnceAHostIsIssuedGivesUpOnTheOtherAlone(t *tes
 	own, web := name+".example.test", name+"-web.c1.example.test"
 	ownSecret := tlsHostSecret("site", own)
 	certs := objects.Resource(certificates).Namespace(ns)
-	for secret, host := range map[string]string{ownSecret: own, "web.default-host-tls": web} {
+	for secret, host := range map[string]string{ownSecret: own, "tls-web-default": web} {
 		if _, err := certs.Create(ctx, hostCertificate(name, secret, host, host == own), metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}

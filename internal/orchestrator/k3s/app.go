@@ -28,74 +28,12 @@ import (
 )
 
 const (
-	claimKind         = "PersistentVolumeClaim"
-	projectLabel      = "moostack.dev/project"
-	environmentLabel  = "moostack.dev/environment"
-	appLabel          = "moostack.dev/app"
-	containerLabel    = "moostack.dev/container"
-	appPortName       = "app"
-	preStart          = "pre-start"
-	cronLabel         = "moostack.dev/cron"
-	localStorageBackend = "local"
-	localStorageClass   = "local-path"
-	localDefaultSize    = "1Gi"
-	hetznerDefaultSize  = "10Gi"
-	hetznerMinGB        = 10
-	hetznerMaxGB        = 10000
-	gracePeriod         = 30
-	routeLabel        = "moostack.dev/route"
-	defaultHostsLabel = "moostack.dev/default-hosts"
-	solverLabel       = "acme.cert-manager.io/http01-solver"
+	localDefaultSize   = "1Gi"
+	hetznerDefaultSize = "10Gi"
+	hetznerMinGB       = 10
+	hetznerMaxGB       = 10000
+	gracePeriod        = 30
 )
-
-const (
-	maxName      = 63
-	podSuffix    = len("-") + 5
-	hashSuffix   = len("-") + 10
-	timeSuffix   = len("-") + 10
-	maxObject    = maxName - hashSuffix - podSuffix
-	maxCronJob   = maxName - timeSuffix - podSuffix
-	maxRoute     = maxName - len(".default-host-tls")
-	maxSecretKey = 253
-)
-
-var ownNamespaces = []string{"default", "cert-manager", consoleNamespace}
-
-func ownNamespace(name string) bool {
-	return strings.HasPrefix(name, "kube-") || strings.HasPrefix(name, consoleNamespace+"-") || slices.Contains(ownNamespaces, name)
-}
-
-func namespaceOf(app model.AppRef) string { return app.Project + "-" + app.Environment + "-" + app.Name }
-
-func namespaceLabels(app model.AppRef) map[string]string {
-	return map[string]string{projectLabel: app.Project, environmentLabel: app.Environment, appLabel: app.Name}
-}
-
-func recordOf(app string) string        { return app + ".objects" }
-func networkPolicyOf(app string) string { return app + ".default" }
-
-func servicePortName(port int) string { return fmt.Sprintf("p%d", port) }
-
-func workloadSecretName(app, kind, name, hash string) string {
-	return app + ".secrets." + kind + "." + name + "-" + hash
-}
-
-func tlsSecret(route, host string) string {
-	sum := sha256.Sum256([]byte(host))
-	return route + "." + hex.EncodeToString(sum[:6]) + "-tls"
-}
-
-func defaultHostName(route string) string {
-	return route + ".default-host"
-}
-
-func defaultHostSecret(route string) string {
-	return route + ".default-host-tls"
-}
-
-func appOf(o metav1.Object) string { return o.GetLabels()[appLabel] }
-
-func ownedBy(app model.AppRef, o metav1.Object) bool { return appOf(o) == app.Name }
 
 const maxLineage = 8
 
@@ -406,23 +344,23 @@ func objectsOf(app model.App, nodeIPs ...netip.Addr) (objects, error) {
 	writeDoc(&space, map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
-		"metadata":   map[string]any{"name": namespace(app), "labels": namespaceLabels(app.Ref())},
+		"metadata":   map[string]any{"name": namespace(app), "labels": appLabels(app.Ref())},
 	})
 	writeDoc(&own, networkPolicy(app.Ref(), nodeIPs))
 	containerSecrets := make(map[string]string, len(app.Containers))
 	for _, c := range app.Containers {
 		if data, hash := workloadSecretData(c.Env); hash != "" {
-			name := workloadSecretName(app.Name, "container", c.Name, hash)
+			name := containerSecretName(c.Name, hash)
 			containerSecrets[c.Name] = name
-			writeDoc(&own, workloadSecret(app, name, data))
+			writeDoc(&own, workloadSecret(app.Ref(), name, containerLabels(app.Ref(), c.Name), data))
 		}
 	}
 	cronSecrets := make(map[string]string, len(app.Cron))
 	for _, cron := range app.Cron {
 		if data, hash := workloadSecretData(cron.Env); hash != "" {
-			name := workloadSecretName(app.Name, "cron", cron.Name, hash)
+			name := cronSecretName(cron.Name, hash)
 			cronSecrets[cron.Name] = name
-			writeDoc(&own, workloadSecret(app, name, data))
+			writeDoc(&own, workloadSecret(app.Ref(), name, cronLabels(app.Ref(), cron.Name), data))
 		}
 	}
 	vols, err := resolveAppVolumes(app)
@@ -447,9 +385,9 @@ func objectsOf(app model.App, nodeIPs ...netip.Addr) (objects, error) {
 	for _, r := range routes {
 		paths := routeBackends(r, ports)
 		if !r.DefaultHost {
-			writeDoc(&own, customHostIngress(namespace(app), app.Name, r.Name, paths, r.Host))
+			writeDoc(&own, customHostIngress(app.Ref(), r.Name, paths, r.Host))
 		} else if host := app.RouteHost(r); host != "" {
-			writeDoc(&own, defaultHostIngress(namespace(app), app.Name, r.Name, paths, host))
+			writeDoc(&own, defaultHostIngress(app.Ref(), r.Name, paths, host))
 		}
 	}
 	return objects{namespace: space.String(), own: own.String()}, nil
@@ -536,8 +474,6 @@ func quoteTabNewlines(v any) any {
 
 func namespace(app model.App) string { return namespaceOf(app.Ref()) }
 
-func appLabels(app model.App) map[string]string { return map[string]string{appLabel: app.Name} }
-
 func workloadSecretData(env map[string]model.Value) (map[string]string, string) {
 	var names []string
 	for variable, v := range env {
@@ -591,9 +527,9 @@ func networkPolicy(app model.AppRef, nodeIPs []netip.Addr) map[string]any {
 		"apiVersion": "networking.k8s.io/v1",
 		"kind":       "NetworkPolicy",
 		"metadata": map[string]any{
-			"name":      networkPolicyOf(app.Name),
+			"name":      appDefaultPolicyName,
 			"namespace": namespaceOf(app),
-			"labels":    map[string]any{appLabel: app.Name},
+			"labels":    appLabelsAny(app),
 		},
 		"spec": map[string]any{
 			"podSelector": map[string]any{},
@@ -603,14 +539,10 @@ func networkPolicy(app model.AppRef, nodeIPs []netip.Addr) map[string]any {
 					"from": []any{
 						map[string]any{
 							"namespaceSelector": map[string]any{
-								"matchLabels": map[string]any{
-									"kubernetes.io/metadata.name": "kube-system",
-								},
+								"matchLabels": namespaceSelectorLabels(kubeSystemNamespace),
 							},
 							"podSelector": map[string]any{
-								"matchLabels": map[string]any{
-									"app.kubernetes.io/name": "traefik",
-								},
+								"matchLabels": traefikPeerSelector(),
 							},
 						},
 					},
@@ -624,14 +556,10 @@ func networkPolicy(app model.AppRef, nodeIPs []netip.Addr) map[string]any {
 					"to": []any{
 						map[string]any{
 							"namespaceSelector": map[string]any{
-								"matchLabels": map[string]any{
-									"kubernetes.io/metadata.name": "kube-system",
-								},
+								"matchLabels": namespaceSelectorLabels(kubeSystemNamespace),
 							},
 							"podSelector": map[string]any{
-								"matchLabels": map[string]any{
-									"k8s-app": "kube-dns",
-								},
+								"matchLabels": kubeDNSPeerSelector(),
 							},
 						},
 					},
@@ -658,11 +586,11 @@ func networkPolicy(app model.AppRef, nodeIPs []netip.Addr) map[string]any {
 	}
 }
 
-func workloadSecret(app model.App, name string, data map[string]string) map[string]any {
+func workloadSecret(app model.AppRef, name string, labels, data map[string]string) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Secret",
-		"metadata":   map[string]any{"name": name, "namespace": namespace(app), "labels": appLabels(app)},
+		"metadata":   map[string]any{"name": name, "namespace": namespaceOf(app), "labels": labels},
 		"immutable":  true,
 		"type":       "Opaque",
 		"data":       data,
@@ -750,7 +678,7 @@ func pvcStorageClass(pvc corev1.PersistentVolumeClaim) (string, bool) {
 	if pvc.Spec.StorageClassName != nil {
 		return *pvc.Spec.StorageClassName, true
 	}
-	sc, ok := pvc.Annotations["volume.beta.kubernetes.io/storage-class"]
+	sc, ok := pvc.Annotations[betaStorageClassAnnotation]
 	return sc, ok
 }
 
@@ -782,7 +710,7 @@ func claim(app model.App, v resolvedVolume) any {
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       claimKind,
-		"metadata":   map[string]any{"name": v.name, "namespace": namespace(app), "labels": appLabels(app)},
+		"metadata":   map[string]any{"name": v.name, "namespace": namespace(app), "labels": appLabels(app.Ref())},
 		"spec": map[string]any{
 			"accessModes":      []string{"ReadWriteOnce"},
 			"storageClassName": v.storageClass,
@@ -844,8 +772,8 @@ func containerSpec(name, image string, run model.Command, fallbackUser *model.Us
 }
 
 func containerObjects(app model.App, c model.Container, secretName string) []any {
-	labels := appLabels(app)
-	labels[containerLabel] = c.Name
+	labels := containerLabels(app.Ref(), c.Name)
+	selector := containerSelector(app.Name, c.Name)
 	meta := func() map[string]any {
 		return map[string]any{"name": c.Name, "namespace": namespace(app), "labels": labels}
 	}
@@ -882,7 +810,7 @@ func containerObjects(app model.App, c model.Container, secretName string) []any
 		"spec": map[string]any{
 			"replicas":                c.Replicas,
 			"progressDeadlineSeconds": 300,
-			"selector":                map[string]any{"matchLabels": labels},
+			"selector":                map[string]any{"matchLabels": selector},
 			"strategy":                strategy,
 			"template": map[string]any{
 				"metadata": podMeta,
@@ -898,7 +826,7 @@ func containerObjects(app model.App, c model.Container, secretName string) []any
 		"kind":       "Service",
 		"metadata":   meta(),
 		"spec": map[string]any{
-			"selector": labels,
+			"selector": selector,
 			"ports":    []any{map[string]any{"name": servicePortName(c.Port), "port": c.Port, "targetPort": appPortName}},
 		},
 	})
@@ -906,8 +834,7 @@ func containerObjects(app model.App, c model.Container, secretName string) []any
 }
 
 func cronObject(app model.App, cron model.Cron, secretName string) map[string]any {
-	labels := appLabels(app)
-	labels[cronLabel] = cron.Name
+	labels := cronLabels(app.Ref(), cron.Name)
 	mounts, volumes := volumeSpecs(cron.Volumes)
 	container := containerSpec(cron.Name, cron.Image, model.Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, nil, cron.Env, secretName, mounts)
 	pod := map[string]any{
@@ -957,7 +884,7 @@ func routeBackends(r model.Route, ports map[string]int) []routeBackend {
 	return paths
 }
 
-func routeIngress(namespace, app, route, name, host, secret string, paths []routeBackend) map[string]any {
+func routeIngress(app model.AppRef, route, host, secret string, defaultHost bool, paths []routeBackend) map[string]any {
 	httpPaths := make([]any, len(paths))
 	for i, p := range paths {
 		httpPaths[i] = map[string]any{
@@ -970,13 +897,13 @@ func routeIngress(namespace, app, route, name, host, secret string, paths []rout
 		"apiVersion": "networking.k8s.io/v1",
 		"kind":       "Ingress",
 		"metadata": map[string]any{
-			"name":        name,
-			"namespace":   namespace,
-			"labels":      map[string]any{appLabel: app, routeLabel: route},
-			"annotations": map[string]any{"cert-manager.io/cluster-issuer": issuer},
+			"name":        route,
+			"namespace":   namespaceOf(app),
+			"labels":      routeLabels(app, route, defaultHost),
+			"annotations": ingressAnnotations(),
 		},
 		"spec": map[string]any{
-			"ingressClassName": "traefik",
+			"ingressClassName": traefikName,
 			"tls":              []any{map[string]any{"hosts": []any{host}, "secretName": secret}},
 			"rules": []any{map[string]any{
 				"host": host,
@@ -986,12 +913,12 @@ func routeIngress(namespace, app, route, name, host, secret string, paths []rout
 	}
 }
 
-func customHostIngress(namespace, app, route string, paths []routeBackend, host string) map[string]any {
-	return routeIngress(namespace, app, route, route, host, tlsSecret(route, host), paths)
+func customHostIngress(app model.AppRef, route string, paths []routeBackend, host string) map[string]any {
+	return routeIngress(app, route, host, tlsSecret(route, host), false, paths)
 }
 
-func defaultHostIngress(namespace, app, route string, paths []routeBackend, host string) map[string]any {
-	return routeIngress(namespace, app, route, defaultHostName(route), host, defaultHostSecret(route), paths)
+func defaultHostIngress(app model.AppRef, route string, paths []routeBackend, host string) map[string]any {
+	return routeIngress(app, route, host, defaultHostSecret(route), true, paths)
 }
 
 func readiness(app model.App, c model.Container) map[string]any {

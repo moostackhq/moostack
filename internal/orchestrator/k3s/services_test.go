@@ -79,11 +79,11 @@ func noConsole(t *testing.T) {
 	remove := func() {
 		serverHost{}.Run(ctx, "rm -f "+consoleManifest, nil)
 		deployments := admin.AppsV1().Deployments("moostack-system")
-		deployments.Delete(ctx, "moostack-console", metav1.DeleteOptions{})
+		deployments.Delete(ctx, "console", metav1.DeleteOptions{})
 		gone, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		retry(gone, func() error {
-			if _, err := deployments.Get(ctx, "moostack-console", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			if _, err := deployments.Get(ctx, "console", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 				return fmt.Errorf("the console's deployment is still there: %v", err)
 			}
 			return nil
@@ -94,7 +94,7 @@ func noConsole(t *testing.T) {
 }
 
 func consoleRuns(t *testing.T) {
-	keep(t, func(ctx context.Context) error { return setPods(ctx, "moostack-system", "app=moostack-console", isReady) })
+	keep(t, func(ctx context.Context) error { return setPods(ctx, "moostack-system", "app.kubernetes.io/name=console", isReady) })
 }
 
 func consoles(t *testing.T, b *k3s.Backend) []model.Running {
@@ -129,7 +129,7 @@ func TestRunConsoleWritesItsObjectsWhereK3sAppliesThemAndReturnsOnceItRuns(t *te
 func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplicaIs(t *testing.T) {
 	noConsole(t)
 	b := k3s.Through(serverHost{}, theCluster())
-	const selector = "app=moostack-console"
+	const selector = "app.kubernetes.io/name=console"
 	image := "example.test/console@sha256:" + unique("abcd")
 	var stage atomic.Int32
 	keep(t, func(ctx context.Context) error {
@@ -206,7 +206,7 @@ type consoleReads struct {
 }
 
 const (
-	consoleDeployment = "/apis/apps/v1/namespaces/moostack-system/deployments/moostack-console"
+	consoleDeployment = "/apis/apps/v1/namespaces/moostack-system/deployments/console"
 	consoleSets       = "/apis/apps/v1/namespaces/moostack-system/replicasets"
 	consolePods       = "/api/v1/namespaces/moostack-system/pods"
 	consoleEvents     = "/api/v1/namespaces/moostack-system/events"
@@ -227,10 +227,14 @@ func (a *consoleReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if n > 1 && n <= 1+a.rolling {
 			updated = 0
 		}
-		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"moostack-console","namespace":"moostack-system","generation":1,"uid":"d1"},
+		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1,"uid":"d1"},
 		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}},
 		"status":{"observedGeneration":1,"replicas":%[2]d,"updatedReplicas":%[2]d,"availableReplicas":%[2]d}}`, a.image, updated)
 	case consoleSets:
+		if got := r.URL.Query().Get("labelSelector"); got != "app.kubernetes.io/name=console" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		switch a.sets {
 		case "hang":
 			<-r.Context().Done()
@@ -240,19 +244,23 @@ func (a *consoleReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			items := ""
 			if a.replica != "" {
-				items = fmt.Sprintf(`{"metadata":{"name":"moostack-console-1","namespace":"moostack-system","uid":"s1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"moostack-console","uid":"d1","controller":true}]},
+				items = fmt.Sprintf(`{"metadata":{"name":"console-1","namespace":"moostack-system","uid":"s1","ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"console","uid":"d1","controller":true}]},
 				"spec":{"template":{"spec":{"containers":[{"name":"console","image":%q}]}}}}`, a.image)
 			}
 			fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"ReplicaSetList","items":[%s]}`, items)
 		}
 	case consolePods:
+		if got := r.URL.Query().Get("labelSelector"); got != "app.kubernetes.io/name=console" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		items := ""
 		if a.replica != "" {
 			state := `{"waiting":{"reason":"ContainerCreating"}}`
 			if a.replica == "started" {
 				state = `{"running":{}}`
 			}
-			items = fmt.Sprintf(`{"metadata":{"name":"moostack-console-1-1","namespace":"moostack-system","uid":"p1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"moostack-console-1","uid":"s1","controller":true}]},
+			items = fmt.Sprintf(`{"metadata":{"name":"console-1-1","namespace":"moostack-system","uid":"p1","ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"console-1","uid":"s1","controller":true}]},
 			"spec":{"containers":[{"name":"console","image":%q}]},"status":{"phase":"Pending","containerStatuses":[{"name":"console","ready":false,"state":%s}]}}`, a.image, state)
 		}
 		fmt.Fprintf(w, `{"apiVersion":"v1","kind":"PodList","items":[%s]}`, items)
@@ -341,7 +349,7 @@ func TestRunConsoleFailsInTimeForAConsoleThatDoesntGetReadyWithItsPods(t *testin
 	noConsole(t)
 	b := k3s.Through(serverHost{}, theCluster())
 	err := b.RunConsole(within(t, 20*time.Second), "example.test/console@sha256:3333", []netip.Addr{netip.MustParseAddr("10.0.0.2")}, func(orchestrator.Progress) {})
-	if err == nil || !strings.HasPrefix(err.Error(), "the console isn't ready: deployment moostack-console: 0 of 1 replicas are updated and available\n") || !strings.Contains(err.Error(), "pod moostack-console-") {
+	if err == nil || !strings.HasPrefix(err.Error(), "the console isn't ready: deployment console: 0 of 1 replicas are updated and available\n") || !strings.Contains(err.Error(), "pod console-") {
 		t.Errorf("RunConsole of a console that doesn't get ready: %v\nwant how far its deployment is, and its pods", err)
 	}
 }
@@ -350,7 +358,7 @@ func TestRunConsoleFailsWhenItsObjectsArentWrittenOrArentApplied(t *testing.T) {
 	noConsole(t)
 	nowhere := aHost(t, "10.0.0.2")
 	err := k3s.Through(nowhere, theCluster()).RunConsole(within(t, 5*time.Second), "example.test/console@sha256:4444", nil, func(orchestrator.Progress) {})
-	if want := `the console's objects weren't applied: deployments.apps "moostack-console" not found`; err == nil || err.Error() != want {
+	if want := `the console's objects weren't applied: deployments.apps "console" not found`; err == nil || err.Error() != want {
 		t.Errorf("RunConsole on a control plane that applies nothing: %v\nwant %s", err, want)
 	}
 	if _, written := nowhere.files[consoleManifest]; !written {
@@ -482,17 +490,17 @@ func frames(frames ...string) func(conn *websocket.Conn) {
 func TestConsoleTokenRunsTheConsolesTokenCommandInAPodOfItsThatRuns(t *testing.T) {
 	t.Parallel()
 	api := &consoleAPI{
-		pods: map[string]bool{"moostack-console-a": true, "moostack-console-b": false},
+		pods: map[string]bool{"console-a": true, "console-b": false},
 		exec: frames("", "\x01AAAAAAAAAAAA", "\x01BBBB\n", "\x02a warning\n", "\x03"+`{"metadata":{},"status":"Success"}`),
 	}
 	token, err := api.through(t).ConsoleToken(within(t, time.Minute))
 	if err != nil || token != "AAAAAAAAAAAABBBB" {
 		t.Errorf("ConsoleToken: %q, %v, want what the command printed", token, err)
 	}
-	if want := []string{"fieldSelector=status.phase%3DRunning&labelSelector=app%3Dmoostack-console"}; !slices.Equal(api.lists, want) {
+	if want := []string{"fieldSelector=status.phase%3DRunning&labelSelector=app.kubernetes.io%2Fname%3Dconsole"}; !slices.Equal(api.lists, want) {
 		t.Errorf("the pods were listed with %q, want the console's that run", api.lists)
 	}
-	if want := []string{"moostack-console-b?command=console&command=token&container=console&stderr=true&stdout=true"}; !slices.Equal(api.runs, want) {
+	if want := []string{"console-b?command=console&command=token&container=console&stderr=true&stdout=true"}; !slices.Equal(api.runs, want) {
 		t.Errorf("the commands run were %q, want %q", api.runs, want)
 	}
 	if !slices.Equal(api.tokens, []string{"Bearer t"}) {
@@ -508,32 +516,32 @@ func TestConsoleTokenFailsAsTheCommandOrTheClusterDoes(t *testing.T) {
 	}{
 		"a command that fails": {
 			&consoleAPI{exec: frames("\x01partial", "\x02the socket isn't there\n", "\x03"+`{"status":"Failure","message":"command terminated with non-zero exit code","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"1"}]}}`)},
-			"running console token in moostack-console-b: the socket isn't there",
+			"running console token in console-b: the socket isn't there",
 		},
 		"a command that fails and prints nothing": {
 			&consoleAPI{exec: frames("\x03" + `{"status":"Failure","message":"container not found (\"console\")"}`)},
-			`running console token in moostack-console-b: container not found ("console")`,
+			`running console token in console-b: container not found ("console")`,
 		},
 		"a connection that ends before the command": {
 			&consoleAPI{exec: frames("\x01AAAA")},
-			"running console token in moostack-console-b: connection to moostack-console-b ended before the command finished",
+			"running console token in console-b: connection to console-b ended before the command finished",
 		},
 		"a status that can't be read": {
 			&consoleAPI{exec: frames("\x03{")},
-			"running console token in moostack-console-b: its status can't be read: unexpected end of JSON input",
+			"running console token in console-b: its status can't be read: unexpected end of JSON input",
 		},
 		"a cluster that refuses the command": {
 			&consoleAPI{refuses: true},
-			"running console token in moostack-console-b: 403 Forbidden: pods/exec is forbidden",
+			"running console token in console-b: 403 Forbidden: pods/exec is forbidden",
 		},
 		"no pod of the console that runs": {
-			&consoleAPI{pods: map[string]bool{"moostack-console-a": true}},
+			&consoleAPI{pods: map[string]bool{"console-a": true}},
 			"the console isn't running",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if tc.api.pods == nil {
-				tc.api.pods = map[string]bool{"moostack-console-b": false}
+				tc.api.pods = map[string]bool{"console-b": false}
 			}
 			token, err := tc.api.through(t).ConsoleToken(within(t, time.Minute))
 			if err == nil || err.Error() != tc.want || token != "" {
@@ -549,7 +557,7 @@ func TestConsoleTokenEndsWithItsContextWhateverTheClusterIsDoing(t *testing.T) {
 		"a command that never ends":        {exec: func(conn *websocket.Conn) { conn.ReadMessage() }},
 		"a request that is never answered": {silent: make(chan struct{})},
 	} {
-		api.pods = map[string]bool{"moostack-console-b": false}
+		api.pods = map[string]bool{"console-b": false}
 		if api.silent != nil {
 			defer close(api.silent)
 		}
@@ -578,7 +586,7 @@ type consoleDeployments struct {
 }
 
 func (a *consoleDeployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/apis/apps/v1/namespaces/moostack-system/deployments/moostack-console" {
+	if r.URL.Path != "/apis/apps/v1/namespaces/moostack-system/deployments/console" {
 		http.NotFound(w, r)
 		return
 	}
@@ -592,7 +600,7 @@ func (a *consoleDeployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":%q,"code":500}`, answer)
 		return
 	}
-	fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"moostack-console","namespace":"moostack-system","generation":1},
+	fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1},
 		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}},
 		"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1}}`, a.image)
 }
@@ -800,9 +808,9 @@ func TestTheConsolesObjectsAtAHostAreAppliedAndRemovedWithTheHost(t *testing.T) 
 	certificates := objects.Resource(schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}).Namespace("moostack-system")
 	middlewares := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"}).Namespace("moostack-system")
 	has := func() (route, rest bool) {
-		_, rerr := routes.Get(ctx, "moostack-console-host", metav1.GetOptions{})
-		_, cerr := certificates.Get(ctx, "moostack-console-host", metav1.GetOptions{})
-		_, merr := middlewares.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+		_, rerr := routes.Get(ctx, "console-host", metav1.GetOptions{})
+		_, cerr := certificates.Get(ctx, "console-host", metav1.GetOptions{})
+		_, merr := middlewares.Get(ctx, "console-host", metav1.GetOptions{})
 		return rerr == nil, cerr == nil && merr == nil
 	}
 	b := k3s.Through(serverHost{}, theCluster())
@@ -819,14 +827,14 @@ func TestTheConsolesObjectsAtAHostAreAppliedAndRemovedWithTheHost(t *testing.T) 
 	}); err != nil {
 		t.Fatalf("the console's objects at a host weren't applied: %v", err)
 	}
-	route, err := routes.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+	route, err := routes.Get(ctx, "console-host", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if secret, _, _ := unstructured.NestedString(route.Object, "spec", "tls", "secretName"); secret != "moostack-console-host-tls" {
+	if secret, _, _ := unstructured.NestedString(route.Object, "spec", "tls", "secretName"); secret != "tls-console-host" {
 		t.Errorf("the applied route's certificate is in %q", secret)
 	}
-	redirect, err := middlewares.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+	redirect, err := middlewares.Get(ctx, "console-host", metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("the root's redirect wasn't applied: %v", err)
 	}
@@ -853,8 +861,8 @@ func TestTheConsolesObjectsAtAHostAreAppliedAndRemovedWithTheHost(t *testing.T) 
 	gone, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	if err := retry(gone, func() error {
-		_, cerr := certificates.Get(ctx, "moostack-console-host", metav1.GetOptions{})
-		_, merr := middlewares.Get(ctx, "moostack-console-host", metav1.GetOptions{})
+		_, cerr := certificates.Get(ctx, "console-host", metav1.GetOptions{})
+		_, merr := middlewares.Get(ctx, "console-host", metav1.GetOptions{})
 		if route, _ := has(); route || cerr == nil || merr == nil {
 			return fmt.Errorf("the route is there: %t, the certificate: %t, the redirect: %t", route, cerr == nil, merr == nil)
 		}

@@ -445,7 +445,7 @@ func TestTraefikConfigKeepsTheVisitorsAddress(t *testing.T) {
 			ValuesContent string `yaml:"valuesContent"`
 		}
 	}
-	if err := yaml.Unmarshal([]byte(traefikConfig), &config); err != nil {
+	if err := yaml.Unmarshal([]byte(traefikConfig()), &config); err != nil {
 		t.Fatal(err)
 	}
 	var values struct {
@@ -483,7 +483,7 @@ func TestTraefikConfigEnforcesStrictPrefixMatching(t *testing.T) {
 			ValuesContent string `yaml:"valuesContent"`
 		}
 	}
-	if err := yaml.Unmarshal([]byte(traefikConfig), &config); err != nil {
+	if err := yaml.Unmarshal([]byte(traefikConfig()), &config); err != nil {
 		t.Fatal(err)
 	}
 	var values struct {
@@ -558,19 +558,20 @@ func TestEnsureTraefikConfigReconcilesOutdatedAndMissingManifests(t *testing.T) 
 		t.Fatalf("ensureTraefikConfig(nil) = %v, want nil", err)
 	}
 
-	current := &traefikConfigHost{content: traefikConfig}
+	wantCfg := traefikConfig()
+	current := &traefikConfigHost{content: wantCfg}
 	if err := ensureTraefikConfig(t.Context(), current); err != nil || current.uploads != 0 {
 		t.Fatalf("ensureTraefikConfig(current) = %v uploads=%d, want nil uploads=0", err, current.uploads)
 	}
 
-	wantPath := autoDeployFile("traefik-config")
-	outdated := &traefikConfigHost{content: strings.Replace(traefikConfig, "        strictPrefixMatching: true\n", "", 1)}
-	if err := ensureTraefikConfig(t.Context(), outdated); err != nil || outdated.uploads != 1 || outdated.uploadedPath != wantPath || outdated.uploaded != traefikConfig || outdated.mode != 0o600 {
+	wantPath := autoDeployFile(manifestTraefikConfig)
+	outdated := &traefikConfigHost{content: strings.Replace(wantCfg, "        strictPrefixMatching: true\n", "", 1)}
+	if err := ensureTraefikConfig(t.Context(), outdated); err != nil || outdated.uploads != 1 || outdated.uploadedPath != wantPath || outdated.uploaded != wantCfg || outdated.mode != 0o600 {
 		t.Fatalf("ensureTraefikConfig(outdated) = %v uploads=%d path=%q mode=%o", err, outdated.uploads, outdated.uploadedPath, outdated.mode)
 	}
 
 	missing := &traefikConfigHost{catErr: errors.New("No such file or directory")}
-	if err := ensureTraefikConfig(t.Context(), missing); err != nil || missing.uploads != 1 || missing.uploadedPath != wantPath || missing.uploaded != traefikConfig {
+	if err := ensureTraefikConfig(t.Context(), missing); err != nil || missing.uploads != 1 || missing.uploadedPath != wantPath || missing.uploaded != wantCfg {
 		t.Fatalf("ensureTraefikConfig(missing) = %v uploads=%d path=%q", err, missing.uploads, missing.uploadedPath)
 	}
 
@@ -758,7 +759,7 @@ func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
 					Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 				},
 			)
-			cp := &traefikConfigHost{content: strings.Replace(traefikConfig, "        strictPrefixMatching: true\n", "", 1)}
+			cp := &traefikConfigHost{content: strings.Replace(traefikConfig(), "        strictPrefixMatching: true\n", "", 1)}
 			client.PrependReactor("get", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
 				if cp.uploads == 0 {
 					return true, ds(1, 1, 1, 1, 1, "--other"), nil
@@ -779,7 +780,7 @@ func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
 			dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "cert-manager.io/v1",
 				"kind":       "ClusterIssuer",
-				"metadata":   map[string]any{"name": issuer},
+				"metadata":   map[string]any{"name": defaultIssuerName},
 				"status":     map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
 			}})
 			b := &Backend{host: cp, api: &api{client: client, dynamic: dyn}}
@@ -793,7 +794,7 @@ func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "recheck-after-wait") {
 				t.Fatalf("Deploy = %v, want recheck-after-wait error proving post-wait checkHosts ran", err)
 			}
-			if cp.uploads != 1 || cp.uploadedPath != autoDeployFile("traefik-config") {
+			if cp.uploads != 1 || cp.uploadedPath != autoDeployFile(manifestTraefikConfig) {
 				t.Fatalf("cp.uploads=%d path=%q, want 1 upload to traefik-config", cp.uploads, cp.uploadedPath)
 			}
 			if !slices.Contains(events, orchestrator.Progress{Step: orchestrator.WaitingForCluster, Item: "Traefik", State: "updating", Outcome: orchestrator.Waiting}) ||

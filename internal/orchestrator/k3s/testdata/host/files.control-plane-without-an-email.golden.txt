@@ -35,13 +35,17 @@ systemReserved:
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: moostack-addresses
+  name: node-addresses
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: node-addresses
+    app.kubernetes.io/part-of: moostack
 spec:
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory
     profile: shortlived
     privateKeySecretRef:
-      name: moostack-addresses-acme-account
+      name: acme-account-node-addresses
     solvers:
       - http01:
           ingress:
@@ -50,13 +54,17 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: moostack-addresses
+  name: node-addresses
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: node-addresses
+    app.kubernetes.io/part-of: moostack
 spec:
-  secretName: moostack-addresses-tls
+  secretName: tls-node-addresses
   issuerRef:
     kind: ClusterIssuer
-    name: moostack-addresses
+    name: node-addresses
   ipAddresses:
     - "192.0.2.10"
 ---
@@ -65,9 +73,13 @@ kind: TLSStore
 metadata:
   name: default
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: node-addresses
+    app.kubernetes.io/part-of: moostack
 spec:
   defaultCertificate:
-    secretName: moostack-addresses-tls
+    secretName: tls-node-addresses
 
 ==> /var/lib/rancher/k3s/server/manifests/moostack-cert-manager.yaml <==
 apiVersion: helm.cattle.io/v1
@@ -75,6 +87,10 @@ kind: HelmChart
 metadata:
   name: cert-manager
   namespace: kube-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: cert-manager
+    app.kubernetes.io/part-of: moostack
 spec:
   repo: https://charts.jetstack.io
   chart: cert-manager
@@ -90,12 +106,16 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: moostack
+  name: default
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: certificates
+    app.kubernetes.io/part-of: moostack
 spec:
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory
     privateKeySecretRef:
-      name: moostack-acme-account
+      name: acme-account-default
     solvers:
       - http01:
           ingress:
@@ -106,12 +126,20 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: system
+    app.kubernetes.io/part-of: moostack
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: moostack-system-default-deny
+  name: default-deny
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: system
+    app.kubernetes.io/part-of: moostack
 spec:
   podSelector: {}
   policyTypes:
@@ -121,12 +149,16 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: moostack-console
+  name: console
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: console
+    app.kubernetes.io/part-of: moostack
 spec:
   podSelector:
     matchLabels:
-      app: moostack-console
+      app.kubernetes.io/name: console
   policyTypes:
     - Ingress
     - Egress
@@ -164,8 +196,12 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: moostack-http01-solver
+  name: http01-solver
   namespace: moostack-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: system
+    app.kubernetes.io/part-of: moostack
 spec:
   podSelector:
     matchLabels:
@@ -190,6 +226,10 @@ kind: HelmChartConfig
 metadata:
   name: traefik
   namespace: kube-system
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: traefik
+    app.kubernetes.io/part-of: moostack
 spec:
   valuesContent: |-
     ports:

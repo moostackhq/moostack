@@ -24,13 +24,8 @@ import (
 )
 
 const (
-	metricsServerNamespace = "kube-system"
-	metricsServerName      = "metrics-server"
-	metricsServerImage     = "registry.k8s.io/metrics-server/metrics-server:v0.9.0"
-	metricsAPIServiceName  = "v1beta1.metrics.k8s.io"
-	metricsServerRecord    = "moostack-metrics-server.objects"
-	featureLabel           = "moostack.dev/feature"
-	reconcileTimeout       = 5 * time.Minute
+	metricsServerImage = "registry.k8s.io/metrics-server/metrics-server:v0.9.0"
+	reconcileTimeout   = 5 * time.Minute
 )
 
 var apiServices = schema.GroupVersionResource{Group: "apiregistration.k8s.io", Version: "v1", Resource: "apiservices"}
@@ -108,7 +103,7 @@ func (a *api) metricsServerAvailable(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("reading %s deployment: %w", metricsServerName, err)
 	}
-	if dep.DeletionTimestamp != nil || dep.Status.ObservedGeneration < dep.Generation || dep.Status.AvailableReplicas < 1 {
+	if !ownedByFeature(dep, metricsServerName) || dep.DeletionTimestamp != nil || dep.Status.ObservedGeneration < dep.Generation || dep.Status.AvailableReplicas < 1 {
 		return false, nil
 	}
 	apiSvc, err := a.dynamic.Resource(apiServices).Get(ctx, metricsAPIServiceName, metav1.GetOptions{})
@@ -118,15 +113,15 @@ func (a *api) metricsServerAvailable(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("reading %s APIService: %w", metricsAPIServiceName, err)
 	}
-	return apiSvc.GetDeletionTimestamp() == nil && conditionIs(apiSvc, "Available", "True"), nil
+	return ownedByFeature(apiSvc, metricsServerName) && apiSvc.GetDeletionTimestamp() == nil && conditionIs(apiSvc, "Available", "True"), nil
 }
 
 func (a *api) readACME(ctx context.Context) (model.ACMEConfig, error) {
-	mainACME, hasACME, err := a.readIssuerACME(ctx, issuer)
+	mainACME, hasACME, err := a.readIssuerACME(ctx, defaultIssuerName)
 	if err != nil || !hasACME {
 		return model.ACMEConfig{}, err
 	}
-	addrACME, hasAddr, err := a.readIssuerACME(ctx, addresses)
+	addrACME, hasAddr, err := a.readIssuerACME(ctx, nodeAddressesName)
 	if err != nil {
 		return model.ACMEConfig{}, err
 	}
@@ -178,7 +173,7 @@ func (a *api) readIssuerACME(ctx context.Context, name string) (model.ACMEConfig
 }
 
 func (a *api) readConsoleDomain(ctx context.Context) (string, error) {
-	cert, err := a.dynamic.Resource(certificates).Namespace(consoleNamespace).Get(ctx, consoleHost, metav1.GetOptions{})
+	cert, err := a.dynamic.Resource(certificates).Namespace(systemNamespace).Get(ctx, consoleHostName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return "", nil
 	}
@@ -224,8 +219,8 @@ func (b *Backend) reconcileACME(ctx context.Context, acme model.ACMEConfig, tell
 		profile string
 		label   string
 	}{
-		{name: issuer, profile: "", label: "certificate issuer"},
-		{name: addresses, profile: "shortlived", label: "address certificate issuer"},
+		{name: defaultIssuerName, profile: "", label: "certificate issuer"},
+		{name: nodeAddressesName, profile: "shortlived", label: "address certificate issuer"},
 	}
 	for _, target := range targets {
 		obj := acmeIssuerObject(acme, target.name, target.profile)
@@ -289,13 +284,13 @@ func acmeIssuerObject(acme model.ACMEConfig, name, profile string) *unstructured
 	acmeSpec := map[string]any{
 		"server": server,
 		"privateKeySecretRef": map[string]any{
-			"name": name + "-acme-account",
+			"name": acmeAccountSecret(name),
 		},
 		"solvers": []any{
 			map[string]any{
 				"http01": map[string]any{
 					"ingress": map[string]any{
-						"ingressClassName": "traefik",
+						"ingressClassName": traefikName,
 					},
 				},
 			},
@@ -314,7 +309,8 @@ func acmeIssuerObject(acme model.ACMEConfig, name, profile string) *unstructured
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "ClusterIssuer",
 		"metadata": map[string]any{
-			"name": name,
+			"name":   name,
+			"labels": issuerLabels(name),
 		},
 		"spec": map[string]any{
 			"acme": acmeSpec,
@@ -380,11 +376,18 @@ func (a *api) enableMetricsServer(ctx context.Context, tell func(orchestrator.Pr
 	for _, o := range objs {
 		planned = append(planned, clusterEntryOf(o))
 	}
+	ownedMetrics := func(live metav1.Object) bool {
+		return ownedByFeature(live, metricsServerName)
+	}
+	checkOwned := refuseForeignOrTerminating(ownedMetrics)
+	if err := a.preflightOwnedClusterObjects(ctx, append([]*unstructured.Unstructured{metricsServerRecordObject(planned)}, objs...), checkOwned); err != nil {
+		return fmt.Errorf("applying %s: %w", metricsServerName, err)
+	}
 	if err := a.writeMetricsServerRecord(ctx, unionClusterEntries(before, planned)); err != nil {
 		return fmt.Errorf("recording %s objects: %w", metricsServerName, err)
 	}
 	for _, o := range objs {
-		if err := a.put(ctx, o, refuseClusterTerminating); err != nil {
+		if err := a.put(ctx, o, checkOwned); err != nil {
 			return fmt.Errorf("applying %s: %w", metricsServerName, err)
 		}
 	}
@@ -481,19 +484,20 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 	if err != nil {
 		return err
 	}
+	apiSvcOwned := apiSvcLive != nil && ownedByFeature(apiSvcLive, metricsServerName)
 	before, hasRecord, err := a.readMetricsServerRecord(ctx)
 	if err != nil {
 		return err
 	}
 
-	present := apiSvcLive != nil || hasRecord
+	present := apiSvcOwned || hasRecord
 	if !present {
 		for _, o := range restObjs {
 			live, err := a.live(ctx, o)
 			if err != nil {
 				return err
 			}
-			if live != nil {
+			if live != nil && ownedByFeature(live, metricsServerName) {
 				present = true
 				break
 			}
@@ -506,7 +510,7 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 	tell(orchestrator.Progress{Step: orchestrator.Removing})
 	t := &items{tell: tell, step: orchestrator.Removing, gone: "removed"}
 
-	if apiSvcLive != nil {
+	if apiSvcOwned {
 		t.are(item{name: metricsAPIServiceName, state: "removing"})
 		deletedUID := apiSvcLive.GetUID()
 		if err := a.deleteObjectByUID(ctx, apiSvcObj, deletedUID); err != nil {
@@ -542,7 +546,7 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 	for i := len(restObjs) - 1; i >= 0; i-- {
 		o := restObjs[i]
 		handled = append(handled, clusterEntryOf(o))
-		if err := a.deleteClusterObject(ctx, o); err != nil {
+		if err := a.deleteOwnedFeatureObject(ctx, o, metricsServerName); err != nil {
 			t.fail()
 			return fmt.Errorf("removing %s: %w", kindAndName(o), err)
 		}
@@ -558,7 +562,7 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 	}
 	if hasRecord {
 		rec := metricsServerRecordObject(nil)
-		if err := a.deleteClusterObject(ctx, rec); err != nil {
+		if err := a.deleteOwnedFeatureObject(ctx, rec, metricsServerName); err != nil {
 			t.fail()
 			return fmt.Errorf("removing %s record: %w", metricsServerName, err)
 		}
@@ -572,6 +576,34 @@ func refuseClusterTerminating(live *unstructured.Unstructured) error {
 		return nil
 	}
 	return fmt.Errorf("%s %w; retry once it is gone", kindAndName(live), errObjectTerminating)
+}
+
+func refuseForeignOrTerminating(owned func(metav1.Object) bool) func(*unstructured.Unstructured) error {
+	return func(live *unstructured.Unstructured) error {
+		if err := refuseClusterTerminating(live); err != nil {
+			return err
+		}
+		if !owned(live) {
+			return fmt.Errorf("%s already exists and is not managed by moostack", kindAndName(live))
+		}
+		return nil
+	}
+}
+
+func (a *api) preflightOwnedClusterObjects(ctx context.Context, objs []*unstructured.Unstructured, check func(*unstructured.Unstructured) error) error {
+	for _, o := range objs {
+		live, err := a.live(ctx, o)
+		if err != nil {
+			return err
+		}
+		if live == nil {
+			continue
+		}
+		if err := check(live); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type clusterEntry struct {
@@ -634,11 +666,9 @@ func metricsServerRecordObject(entries []clusterEntry) *unstructured.Unstructure
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
-			"name":      metricsServerRecord,
-			"namespace": metricsServerNamespace,
-			"labels": map[string]any{
-				featureLabel: metricsServerName,
-			},
+			"name":      metricsServerStateName,
+			"namespace": systemNamespace,
+			"labels":    featureLabels(partMetricsServer, metricsServerName),
 		},
 		"data": map[string]any{
 			"objects": strings.Join(lines, "\n"),
@@ -647,12 +677,15 @@ func metricsServerRecordObject(entries []clusterEntry) *unstructured.Unstructure
 }
 
 func (a *api) readMetricsServerRecord(ctx context.Context) ([]clusterEntry, bool, error) {
-	cm, err := a.client.CoreV1().ConfigMaps(metricsServerNamespace).Get(ctx, metricsServerRecord, metav1.GetOptions{})
+	cm, err := a.client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, metricsServerStateName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("reading %s record: %w", metricsServerName, err)
+	}
+	if !ownedByFeature(cm, metricsServerName) {
+		return nil, false, nil
 	}
 	var entries []clusterEntry
 	for _, line := range strings.Split(cm.Data["objects"], "\n") {
@@ -664,7 +697,9 @@ func (a *api) readMetricsServerRecord(ctx context.Context) ([]clusterEntry, bool
 }
 
 func (a *api) writeMetricsServerRecord(ctx context.Context, entries []clusterEntry) error {
-	return a.put(ctx, metricsServerRecordObject(entries), refuseClusterTerminating)
+	return a.put(ctx, metricsServerRecordObject(entries), refuseForeignOrTerminating(func(live metav1.Object) bool {
+		return ownedByFeature(live, metricsServerName)
+	}))
 }
 
 func (a *api) deleteObjectByUID(ctx context.Context, o *unstructured.Unstructured, uid types.UID) error {
@@ -684,7 +719,7 @@ func (a *api) deleteObjectByUID(ctx context.Context, o *unstructured.Unstructure
 	return err
 }
 
-func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface, name, labelKey, labelValue string) error {
+func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface, name string, owned func(metav1.Object) bool) error {
 	live, err := r.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -692,7 +727,7 @@ func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface,
 	if err != nil {
 		return err
 	}
-	if labelKey != "" && live.GetLabels()[labelKey] != labelValue {
+	if owned != nil && !owned(live) {
 		return nil
 	}
 	err = r.Delete(ctx, name, metav1.DeleteOptions{
@@ -709,7 +744,7 @@ func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface,
 	return err
 }
 
-func (a *api) deleteClusterObject(ctx context.Context, o *unstructured.Unstructured) error {
+func (a *api) deleteOwnedFeatureObject(ctx context.Context, o *unstructured.Unstructured, feature string) error {
 	r, err := a.resource(ctx, o)
 	if err != nil {
 		if meta.IsNoMatchError(err) {
@@ -717,14 +752,18 @@ func (a *api) deleteClusterObject(ctx context.Context, o *unstructured.Unstructu
 		}
 		return err
 	}
-	return a.deleteLiveObject(ctx, r, o.GetName(), "", "")
+	return a.deleteLiveObject(ctx, r, o.GetName(), func(live metav1.Object) bool {
+		return ownedByFeature(live, feature)
+	})
 }
 
 func (a *api) deleteRecordedCluster(ctx context.Context, entry clusterEntry) error {
-	return a.deleteRecordedWithLabel(ctx, entry, featureLabel, metricsServerName)
+	return a.deleteRecordedOwned(ctx, entry, func(live metav1.Object) bool {
+		return ownedByFeature(live, metricsServerName)
+	})
 }
 
-func (a *api) deleteRecordedWithLabel(ctx context.Context, entry clusterEntry, labelKey, labelValue string) error {
+func (a *api) deleteRecordedOwned(ctx context.Context, entry clusterEntry, owned func(metav1.Object) bool) error {
 	mapping, err := a.mapping(ctx, entry.gk)
 	if meta.IsNoMatchError(err) {
 		return nil
@@ -739,23 +778,14 @@ func (a *api) deleteRecordedWithLabel(ctx context.Context, entry clusterEntry, l
 		}
 		r = a.dynamic.Resource(mapping.Resource).Namespace(entry.namespace)
 	}
-	return a.deleteLiveObject(ctx, r, entry.name, labelKey, labelValue)
+	return a.deleteLiveObject(ctx, r, entry.name, owned)
 }
 
 func metricsServerObjects() []*unstructured.Unstructured {
 	labels := func() map[string]any {
-		return map[string]any{
-			"k8s-app":    metricsServerName,
-			featureLabel: metricsServerName,
-		}
+		return featureLabels(partMetricsServer, metricsServerName)
 	}
-	aggLabels := map[string]any{
-		"k8s-app":                                      metricsServerName,
-		featureLabel:                                   metricsServerName,
-		"rbac.authorization.k8s.io/aggregate-to-admin": "true",
-		"rbac.authorization.k8s.io/aggregate-to-edit":  "true",
-		"rbac.authorization.k8s.io/aggregate-to-view":  "true",
-	}
+	aggLabels := metricsServerAggregatedRoleLabels()
 	return []*unstructured.Unstructured{
 		{Object: map[string]any{
 			"apiVersion": "v1",
@@ -770,7 +800,7 @@ func metricsServerObjects() []*unstructured.Unstructured {
 			"apiVersion": "rbac.authorization.k8s.io/v1",
 			"kind":       "ClusterRole",
 			"metadata": map[string]any{
-				"name":   "system:aggregated-metrics-reader",
+				"name":   metricsServerAggregatedRole,
 				"labels": aggLabels,
 			},
 			"rules": []any{
@@ -785,7 +815,7 @@ func metricsServerObjects() []*unstructured.Unstructured {
 			"apiVersion": "rbac.authorization.k8s.io/v1",
 			"kind":       "ClusterRole",
 			"metadata": map[string]any{
-				"name":   "system:metrics-server",
+				"name":   metricsServerClusterRole,
 				"labels": labels(),
 			},
 			"rules": []any{
@@ -805,14 +835,14 @@ func metricsServerObjects() []*unstructured.Unstructured {
 			"apiVersion": "rbac.authorization.k8s.io/v1",
 			"kind":       "RoleBinding",
 			"metadata": map[string]any{
-				"name":      "metrics-server-auth-reader",
+				"name":      metricsServerAuthReaderRole,
 				"namespace": metricsServerNamespace,
 				"labels":    labels(),
 			},
 			"roleRef": map[string]any{
 				"apiGroup": "rbac.authorization.k8s.io",
 				"kind":     "Role",
-				"name":     "extension-apiserver-authentication-reader",
+				"name":     extensionAPIServerAuthReader,
 			},
 			"subjects": []any{
 				map[string]any{
@@ -826,13 +856,13 @@ func metricsServerObjects() []*unstructured.Unstructured {
 			"apiVersion": "rbac.authorization.k8s.io/v1",
 			"kind":       "ClusterRoleBinding",
 			"metadata": map[string]any{
-				"name":   "metrics-server:system:auth-delegator",
+				"name":   metricsServerAuthDelegatorRole,
 				"labels": labels(),
 			},
 			"roleRef": map[string]any{
 				"apiGroup": "rbac.authorization.k8s.io",
 				"kind":     "ClusterRole",
-				"name":     "system:auth-delegator",
+				"name":     systemAuthDelegatorRole,
 			},
 			"subjects": []any{
 				map[string]any{
@@ -846,13 +876,13 @@ func metricsServerObjects() []*unstructured.Unstructured {
 			"apiVersion": "rbac.authorization.k8s.io/v1",
 			"kind":       "ClusterRoleBinding",
 			"metadata": map[string]any{
-				"name":   "system:metrics-server",
+				"name":   metricsServerClusterRole,
 				"labels": labels(),
 			},
 			"roleRef": map[string]any{
 				"apiGroup": "rbac.authorization.k8s.io",
 				"kind":     "ClusterRole",
-				"name":     "system:metrics-server",
+				"name":     metricsServerClusterRole,
 			},
 			"subjects": []any{
 				map[string]any{
@@ -879,9 +909,7 @@ func metricsServerObjects() []*unstructured.Unstructured {
 						"targetPort": "https",
 					},
 				},
-				"selector": map[string]any{
-					"k8s-app": metricsServerName,
-				},
+				"selector": metricsServerSelector(),
 			},
 		}},
 		{Object: map[string]any{
@@ -895,9 +923,7 @@ func metricsServerObjects() []*unstructured.Unstructured {
 			"spec": map[string]any{
 				"replicas": int64(1),
 				"selector": map[string]any{
-					"matchLabels": map[string]any{
-						"k8s-app": metricsServerName,
-					},
+					"matchLabels": metricsServerSelector(),
 				},
 				"strategy": map[string]any{
 					"type": "RollingUpdate",
@@ -907,15 +933,13 @@ func metricsServerObjects() []*unstructured.Unstructured {
 				},
 				"template": map[string]any{
 					"metadata": map[string]any{
-						"labels": map[string]any{
-							"k8s-app": metricsServerName,
-						},
+						"labels": labels(),
 					},
 					"spec": map[string]any{
 						"serviceAccountName": metricsServerName,
 						"priorityClassName":  "system-node-critical",
 						"nodeSelector": map[string]any{
-							"kubernetes.io/os": "linux",
+							osLabel: "linux",
 						},
 						"securityContext": map[string]any{
 							"runAsNonRoot": true,

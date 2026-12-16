@@ -343,7 +343,7 @@ func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, address
 	if fails && ctx.Err() == nil {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: "waiting for the cluster to start it"})
-		return errors.New("the console isn't ready: deployment moostack-console: 0 of 1 replicas are updated and available")
+		return errors.New("the console isn't ready: deployment console: 0 of 1 replicas are updated and available")
 	}
 	if err := o.Fake.RunConsole(ctx, image, addresses, tell); err != nil {
 		return err
@@ -454,7 +454,7 @@ func (o *fakeOrchestrator) Deploy(ctx context.Context, app model.App, step func(
 				p.Outcome = orchestrator.Failed
 				step(p)
 			}
-			return errors.New("the cluster isn't ready for apps: still waiting for the issuer moostack, Traefik")
+			return errors.New("the cluster isn't ready for apps: still waiting for the issuer default, Traefik")
 		}
 		for i, state := range []string{"1 of 1 running", "1 of 1 running", "ready"} {
 			items[i].State, items[i].Outcome = state, orchestrator.Done

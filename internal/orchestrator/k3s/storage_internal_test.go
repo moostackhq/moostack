@@ -10,9 +10,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/big"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -194,7 +198,7 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 
 	sec := s.get(fakeObjKey("", "secrets", hcloudCSINamespace, hcloudSecretName))
 	if sec == nil {
-		t.Fatal("Secret/hcloud not created")
+		t.Fatal("Secret/hcloud-csi-token not created")
 	}
 	if sec.GetAnnotations()[secretHashAnnotation] != tok1HashLiteral {
 		t.Errorf("Secret secret-hash = %q, want %q", sec.GetAnnotations()[secretHashAnnotation], tok1HashLiteral)
@@ -222,7 +226,7 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 		t.Errorf("controller deployment missing HCLOUD_ENDPOINT or SSL_CERT_FILE")
 	}
 	if s.get(fakeObjKey("", "configmaps", hcloudCSINamespace, hcloudCAConfigMapName)) == nil {
-		t.Fatal("ConfigMap/hcloud-ca not created")
+		t.Fatal("ConfigMap/hcloud-csi-ca not created")
 	}
 
 	ds := s.get(fakeObjKey("apps", "daemonsets", hcloudCSINamespace, hcloudNodeName))
@@ -277,7 +281,7 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 		t.Errorf("updated StorageClass fsType = %q, want xfs", got)
 	}
 	if s.get(fakeObjKey("", "configmaps", hcloudCSINamespace, hcloudCAConfigMapName)) != nil {
-		t.Error("ConfigMap/hcloud-ca was not pruned when CA was removed")
+		t.Error("ConfigMap/hcloud-csi-ca was not pruned when CA was removed")
 	}
 	dep2 := s.get(fakeObjKey("apps", "deployments", hcloudCSINamespace, hcloudControllerName))
 	if got, _, _ := unstructured.NestedString(dep2.Object, "spec", "template", "metadata", "annotations", secretHashAnnotation); got != hash2 {
@@ -320,7 +324,7 @@ func TestReconcileStorageHetznerCrashLoopFailsFastWithoutTokenLeak(t *testing.T)
 		"metadata": map[string]any{
 			"name":      "hcloud-csi-controller-bad",
 			"namespace": hcloudCSINamespace,
-			"labels":    map[string]any{"app": hcloudControllerName},
+			"labels":    storageLabels(partHCloudCSI, hcloudCSIStorageBackend, componentController),
 			"annotations": map[string]any{
 				secretHashAnnotation: hash,
 			},
@@ -457,7 +461,7 @@ func TestReconcileStorageHetznerRemovalGuardsAndOrderedTeardown(t *testing.T) {
 		"metadata": map[string]any{
 			"name":      "hcloud-csi-controller-1",
 			"namespace": hcloudCSINamespace,
-			"labels":    map[string]any{"app": hcloudControllerName},
+			"labels":    storageLabels(partHCloudCSI, hcloudCSIStorageBackend, componentController),
 		},
 	}})
 	s.put(&unstructured.Unstructured{Object: map[string]any{
@@ -466,7 +470,7 @@ func TestReconcileStorageHetznerRemovalGuardsAndOrderedTeardown(t *testing.T) {
 		"metadata": map[string]any{
 			"name":      "hcloud-csi-node-1",
 			"namespace": hcloudCSINamespace,
-			"labels":    map[string]any{"app": "hcloud-csi"},
+			"labels":    storageLabels(partHCloudCSI, hcloudCSIStorageBackend, componentNode),
 		},
 	}})
 
@@ -525,7 +529,7 @@ func TestReconcileStorageHetznerRemovalGuardsAndOrderedTeardown(t *testing.T) {
 	caIdx := idx(fakeObjKey("", "configmaps", hcloudCSINamespace, hcloudCAConfigMapName))
 	crbIdx := idx(fakeObjKey("rbac.authorization.k8s.io", "clusterrolebindings", "", hcloudControllerName))
 	saIdx := idx(fakeObjKey("", "serviceaccounts", hcloudCSINamespace, hcloudControllerName))
-	recIdx := idx(fakeObjKey("", "configmaps", hcloudCSINamespace, hcloudStorageRecord))
+	recIdx := idx(fakeObjKey("", "configmaps", systemNamespace, hcloudStorageStateName))
 
 	if !(scIdx < ctrlIdx && drvIdx < ctrlIdx && ctrlIdx < nodeIdx && nodeIdx < secIdx && nodeIdx < caIdx && secIdx < crbIdx && crbIdx < saIdx && saIdx < recIdx) {
 		t.Errorf("teardown order violated:\n%v", dels)
@@ -608,9 +612,9 @@ func TestReconcileStoragePartialTeardownRecoveryAndForeignOwnershipGuard(t *test
 		t.Fatalf("disable with foreign Secret: %v", err)
 	}
 	if s.get(foreignSecret) == nil {
-		t.Fatal("disableHetznerStorage deleted foreign unlabeled Secret/hcloud")
+		t.Fatal("disableHetznerStorage deleted foreign unlabeled Secret/hcloud-csi-token")
 	}
-	if s.get(fakeObjKey("", "configmaps", hcloudCSINamespace, hcloudStorageRecord)) != nil {
+	if s.get(fakeObjKey("", "configmaps", systemNamespace, hcloudStorageStateName)) != nil {
 		t.Fatal("disableHetznerStorage did not delete owned storage record")
 	}
 
@@ -919,7 +923,7 @@ func TestReconcileStorageWaitsForOldControllerPodToDrain(t *testing.T) {
 			"name":              "hcloud-csi-controller-old",
 			"namespace":         hcloudCSINamespace,
 			"deletionTimestamp": "2026-12-15T20:00:00Z",
-			"labels":            map[string]any{"app": hcloudControllerName},
+			"labels":            storageLabels(partHCloudCSI, hcloudCSIStorageBackend, componentController),
 			"annotations":       map[string]any{secretHashAnnotation: "0000000000000000"},
 		},
 		"status": map[string]any{"phase": "Failed"},
@@ -930,7 +934,7 @@ func TestReconcileStorageWaitsForOldControllerPodToDrain(t *testing.T) {
 		"metadata": map[string]any{
 			"name":        "hcloud-csi-controller-evicted",
 			"namespace":   hcloudCSINamespace,
-			"labels":      map[string]any{"app": hcloudControllerName},
+			"labels":      storageLabels(partHCloudCSI, hcloudCSIStorageBackend, componentController),
 			"annotations": map[string]any{secretHashAnnotation: "0000000000000000"},
 		},
 		"status": map[string]any{"phase": "Failed"},
@@ -1023,5 +1027,262 @@ func TestReadHetznerStorageDetectsSecretAndCAMismatch(t *testing.T) {
 	hi := slices.IndexFunc(st.Storage, func(x model.StorageState) bool { return x.Name == "hetzner" })
 	if hi < 0 || st.Storage[hi].Ready || st.Storage[hi].SecretHash != "" {
 		t.Errorf("ClusterState with tampered secret data = %+v, want Ready=false SecretHash=\"\"", st.Storage)
+	}
+}
+
+func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("foreign helm hcloud-csi pods do not block teardown or readiness", func(t *testing.T) {
+		t.Parallel()
+		s, b := newFakeClusterServer(t)
+		makeHCloudCSIReadyHook(s)
+
+		s.put(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "helm-hcloud-csi-controller-0",
+				"namespace": hcloudCSINamespace,
+				"labels": map[string]any{
+					managedByLabel: "helm",
+					nameLabel:      partHCloudCSI,
+					componentLabel: componentController,
+				},
+			},
+			"status": map[string]any{
+				"phase": "Running",
+				"containerStatuses": []any{
+					map[string]any{
+						"name":         "hcloud-csi-driver",
+						"restartCount": int64(5),
+						"state":        map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}},
+					},
+				},
+			},
+		}})
+		s.put(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "helm-hcloud-csi-node-0",
+				"namespace": hcloudCSINamespace,
+				"labels": map[string]any{
+					managedByLabel: "helm",
+					nameLabel:      partHCloudCSI,
+					componentLabel: componentNode,
+				},
+			},
+			"status": map[string]any{"phase": "Running"},
+		}})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cfg := model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok1"}}},
+		}
+		if err := b.ReconcileStorage(ctx, cfg, nil); err != nil {
+			t.Fatalf("enable beside foreign helm pods: %v", err)
+		}
+		if err := b.ReconcileStorage(ctx, model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}},
+		}, nil); err != nil {
+			t.Fatalf("disable beside foreign helm pods: %v", err)
+		}
+		if s.get(fakeObjKey("", "pods", hcloudCSINamespace, "helm-hcloud-csi-controller-0")) == nil {
+			t.Error("foreign helm controller pod was unexpectedly deleted")
+		}
+	})
+
+	t.Run("partial-label ownership partitions on disable, read, and enable refusal before mutation", func(t *testing.T) {
+		t.Parallel()
+		s, b := newFakeClusterServer(t)
+
+		missingManagedBy := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]any{
+				"name":      hcloudSecretName,
+				"namespace": hcloudCSINamespace,
+				"labels":    map[string]any{storageLabel: hcloudCSIStorageBackend},
+			},
+		}}
+		wrongBackend := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":      hcloudCAConfigMapName,
+				"namespace": hcloudCSINamespace,
+				"labels":    map[string]any{managedByLabel: managedByValue, storageLabel: "other"},
+			},
+		}}
+		unownedState := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":      hcloudStorageStateName,
+				"namespace": systemNamespace,
+				"labels":    map[string]any{storageLabel: hcloudCSIStorageBackend},
+			},
+			"data": map[string]any{"objects": "Secret/kube-system/hcloud-csi-token"},
+		}}
+		ownedSA := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ServiceAccount",
+			"metadata": map[string]any{
+				"name":      hcloudNodeName,
+				"namespace": hcloudCSINamespace,
+				"labels":    storageLabels(partHCloudCSI, hcloudCSIStorageBackend, componentNode),
+			},
+		}}
+		for _, o := range []*unstructured.Unstructured{missingManagedBy, wrongBackend, unownedState, ownedSA} {
+			s.put(o)
+		}
+
+		if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}},
+		}, nil); err != nil {
+			t.Fatalf("disable with partial-label objects: %v", err)
+		}
+		if s.get(objectPathKey(ownedSA)) != nil {
+			t.Error("owned ServiceAccount was not deleted")
+		}
+		for name, o := range map[string]*unstructured.Unstructured{
+			"Secret missing managed-by":      missingManagedBy,
+			"ConfigMap with wrong storage":   wrongBackend,
+			"state ConfigMap missing labels": unownedState,
+		} {
+			if s.get(objectPathKey(o)) == nil {
+				t.Errorf("disableHetznerStorage deleted %s", name)
+			}
+		}
+
+		err := b.ReconcileStorage(t.Context(), model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
+			t.Fatalf("enable over partial-label foreign objects = %v, want not managed by moostack refusal", err)
+		}
+		if s.get(fakeObjKey("apps", "deployments", hcloudCSINamespace, hcloudControllerName)) != nil {
+			t.Error("enableHetznerStorage applied Deployment after foreign preflight should have refused")
+		}
+	})
+
+	t.Run("writeStorageRecord failure preserves existing StorageClass during fsType change", func(t *testing.T) {
+		t.Parallel()
+		s, b := newFakeClusterServer(t)
+		makeHCloudCSIReadyHook(s)
+
+		if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok1"}}},
+		}, nil); err != nil {
+			t.Fatalf("initial enable: %v", err)
+		}
+		scUID := s.get(fakeObjKey("storage.k8s.io", "storageclasses", "", hcloudStorageClass)).GetUID()
+
+		s.mu.Lock()
+		s.onApply = func(_ *fakeClusterServer, key string, _ []byte) (int, any, bool) {
+			if key == fakeObjKey("", "configmaps", systemNamespace, hcloudStorageStateName) {
+				return 404, apierrors.NewNotFound(corev1.Resource("namespaces"), systemNamespace).Status(), true
+			}
+			return 0, nil, false
+		}
+		s.mu.Unlock()
+
+		err := b.ReconcileStorage(t.Context(), model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "xfs", Credentials: map[string]string{"token": "tok1"}}},
+		}, nil)
+		if err == nil {
+			t.Fatal("expected fsType change to fail when moostack-system is unavailable")
+		}
+		scAfter := s.get(fakeObjKey("storage.k8s.io", "storageclasses", "", hcloudStorageClass))
+		if scAfter == nil || scAfter.GetUID() != scUID {
+			t.Fatalf("StorageClass/hcloud-volumes was deleted before writeStorageRecord succeeded")
+		}
+	})
+
+	t.Run("preflight refuses late foreign Deployment with no state ConfigMap before creating any object", func(t *testing.T) {
+		t.Parallel()
+		s, b := newFakeClusterServer(t)
+		s.put(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      hcloudControllerName,
+				"namespace": hcloudCSINamespace,
+				"labels":    map[string]any{storageLabel: hcloudCSIStorageBackend},
+			},
+		}})
+		err := b.ReconcileStorage(t.Context(), model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}}},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
+			t.Fatalf("enable over late foreign Deployment = %v, want not managed by moostack refusal", err)
+		}
+		if s.get(fakeObjKey("", "configmaps", systemNamespace, hcloudStorageStateName)) != nil {
+			t.Error("enableHetznerStorage wrote cluster-storage-hetzner-state despite late foreign Deployment")
+		}
+		if s.get(fakeObjKey("", "secrets", hcloudCSINamespace, hcloudSecretName)) != nil {
+			t.Error("enableHetznerStorage created Secret/hcloud-csi-token despite late foreign Deployment")
+		}
+	})
+}
+
+func TestReconcileStorageCleanupStateMachine(t *testing.T) {
+	t.Parallel()
+	s, b := newFakeClusterServer(t)
+	makeHCloudCSIReadyHook(s)
+
+	foreignCM := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      "user-extra",
+			"namespace": hcloudCSINamespace,
+			"labels":    map[string]any{storageLabel: hcloudCSIStorageBackend},
+		},
+	}}
+	s.put(foreignCM)
+
+	rng := mathrand.New(mathrand.NewPCG(12, 34))
+	for step := range 25 {
+		enable := rng.IntN(2) == 0
+		var cfg model.StorageConfig
+		if enable {
+			fs := "ext4"
+			if rng.IntN(2) == 0 {
+				fs = "xfs"
+			}
+			cfg = model.StorageConfig{
+				Default:  "local",
+				Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: fs, Credentials: map[string]string{"token": fmt.Sprintf("tok-%d", step)}}},
+			}
+		} else {
+			cfg = model.StorageConfig{
+				Default:  "local",
+				Backends: []model.StorageBackend{{Name: "local"}},
+			}
+		}
+		if err := b.ReconcileStorage(t.Context(), cfg, nil); err != nil {
+			t.Fatalf("step %d (enable=%t): %v", step, enable, err)
+		}
+		if s.get(objectPathKey(foreignCM)) == nil {
+			t.Fatalf("step %d: foreign ConfigMap missing managed-by was deleted", step)
+		}
+		st, err := b.ClusterState(t.Context())
+		if err != nil {
+			t.Fatalf("step %d ClusterState: %v", step, err)
+		}
+		hasHetzner := slices.ContainsFunc(st.Storage, func(x model.StorageState) bool { return x.Name == "hetzner" && x.Ready })
+		if hasHetzner != enable {
+			t.Fatalf("step %d: ClusterState hetzner ready = %t, want %t", step, hasHetzner, enable)
+		}
 	}
 }

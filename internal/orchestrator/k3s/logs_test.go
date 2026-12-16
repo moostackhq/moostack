@@ -535,10 +535,10 @@ func TestALogFollowedThroughAHostGoesOnPastTheTimeARequestHas(t *testing.T) {
 				TypeMeta:   metav1.TypeMeta{Kind: "Namespace", APIVersion: "v1"},
 				ObjectMeta: metav1.ObjectMeta{Name: "shop-main-shop", Labels: map[string]string{"moostack.dev/project": "shop", "moostack.dev/environment": "main", appLabel: "shop"}},
 			})
-		case "/api/v1/namespaces/shop-main-shop/configmaps/shop.objects":
+		case "/api/v1/namespaces/shop-main-shop/configmaps/app-state":
 			json.NewEncoder(w).Encode(corev1.ConfigMap{
 				TypeMeta:   metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
-				ObjectMeta: metav1.ObjectMeta{Name: "shop.objects", Namespace: "shop-main-shop", Labels: map[string]string{appLabel: "shop"}},
+				ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "shop-main-shop", Labels: map[string]string{appLabel: "shop"}},
 			})
 		case "/apis/apps/v1/namespaces/shop-main-shop/deployments", "/apis/apps/v1/namespaces/shop-main-shop/replicasets", "/apis/apps/v1/namespaces/shop-main-shop/statefulsets",
 			"/apis/apps/v1/namespaces/shop-main-shop/daemonsets", "/apis/batch/v1/namespaces/shop-main-shop/cronjobs", "/apis/batch/v1/namespaces/shop-main-shop/jobs",

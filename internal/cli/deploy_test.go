@@ -1661,7 +1661,7 @@ proxy:
 					val := app.Containers[0].Env["API_KEY"].Value
 					checkValues = append(checkValues, val)
 					if val == "unlocked-value-42" {
-						return errors.New("secret/shop.secrets.container.web-deadbeef0123 already exists with different data")
+						return errors.New("secret/env-container-web-deadbeef0123 already exists with different data")
 					}
 					return nil
 				},

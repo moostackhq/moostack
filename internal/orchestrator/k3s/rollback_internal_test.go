@@ -289,7 +289,7 @@ type fakeClusterStore struct {
 	pods    []corev1.Pod
 	sets    []appsv1.ReplicaSet
 	events  []corev1.Event
-	logs    map[string]string // "pod/container" or "pod/container/prev"
+	logs    map[string]string
 	rvSeq   int
 	uidSeq  int
 	writes  []string
@@ -718,12 +718,12 @@ func TestTwoPhaseOrderingDualPortBridgeAndPhase2NoRollback(t *testing.T) {
 	idxOf := func(sub string) int {
 		return slices.IndexFunc(st.writes, func(s string) bool { return strings.Contains(s, sub) })
 	}
-	npIdx := idxOf("networkpolicies/shop.default")
+	npIdx := idxOf("networkpolicies/app-default")
 	pvcIdx := idxOf("persistentvolumeclaims/keepvol")
-	secIdx := idxOf("secrets/shop.secrets.container.web-")
+	secIdx := idxOf("secrets/env-container-web-")
 	svcIdx := idxOf("services/web")
 	depIdx := idxOf("deployments/web")
-	ingIdx := idxOf("ingresses/site.default-host")
+	ingIdx := idxOf("ingresses/site")
 	cronIdx := idxOf("cronjobs/nightly")
 	if !(npIdx < pvcIdx && pvcIdx < secIdx && secIdx < svcIdx && svcIdx < depIdx && depIdx < ingIdx && ingIdx < cronIdx) {
 		t.Fatalf("wrong Phase 1/2 write order:\n%v", st.writes)
@@ -749,7 +749,7 @@ func TestTwoPhaseOrderingDualPortBridgeAndPhase2NoRollback(t *testing.T) {
 		if method == "APPLY" && resource == "services" && name == "web" && len(observedBridgedPorts) == 0 {
 			observedBridgedPorts = servicePortsOf(obj)
 		}
-		if method == "APPLY" && resource == "configmaps" && name == "shop.objects" && observedRecordDuringPhase1 == "" {
+		if method == "APPLY" && resource == "configmaps" && name == appStateName && observedRecordDuringPhase1 == "" {
 			dh, _, _ := unstructured.NestedString(obj.Object, "data", "default-hosts")
 			observedRecordDuringPhase1 = dh
 		}
@@ -778,7 +778,7 @@ func TestTwoPhaseOrderingDualPortBridgeAndPhase2NoRollback(t *testing.T) {
 	}
 	st.mu.Lock()
 	webDep := st.objs["deployments/acme-prod-shop/web"]
-	cmObj := st.objs["configmaps/acme-prod-shop/shop.objects"]
+	cmObj := st.objs["configmaps/acme-prod-shop/app-state"]
 	st.mu.Unlock()
 	containers, _, _ := unstructured.NestedSlice(webDep.Object, "spec", "template", "spec", "containers")
 	if gotImg := containers[0].(map[string]any)["image"]; gotImg != "img/web:2" {
@@ -800,7 +800,7 @@ func TestTwoPhaseOrderingDualPortBridgeAndPhase2NoRollback(t *testing.T) {
 	finalSvc := st.objs["services/acme-prod-shop/web"]
 	_, oldDepExists := st.objs["deployments/acme-prod-shop/old"]
 	_, keepPVCExists := st.objs["persistentvolumeclaims/acme-prod-shop/keepvol"]
-	finalCM := st.objs["configmaps/acme-prod-shop/shop.objects"]
+	finalCM := st.objs["configmaps/acme-prod-shop/app-state"]
 	st.mu.Unlock()
 	if got := servicePortsOf(finalSvc); !slices.Equal(got, []int64{9090}) {
 		t.Errorf("final Service ports = %v, want [9090]", got)
@@ -911,7 +911,7 @@ func TestRollbackStrategyTransitionsPreRollbackLogsBudgetAndPartialFailure(t *te
 		dbSvc := st.objs["services/acme-prod-shop/db"]
 		_, badDepExists := st.objs["deployments/acme-prod-shop/bad"]
 		_, extraPVCExists := st.objs["persistentvolumeclaims/acme-prod-shop/extra"]
-		cmObj := st.objs["configmaps/acme-prod-shop/shop.objects"]
+		cmObj := st.objs["configmaps/acme-prod-shop/app-state"]
 		var leftoverSecrets []string
 		for k := range st.objs {
 			if strings.HasPrefix(k, "secrets/") {
@@ -1031,7 +1031,7 @@ func TestRollbackStrategyTransitionsPreRollbackLogsBudgetAndPartialFailure(t *te
 			t.Errorf("expected RollingBack Failed, got %+v", stepsB)
 		}
 		st.mu.Lock()
-		rec, _, _ := unstructured.NestedString(st.objs["configmaps/acme-prod-shop/shop.objects"].Object, "data", "objects")
+		rec, _, _ := unstructured.NestedString(st.objs["configmaps/acme-prod-shop/app-state"].Object, "data", "objects")
 		st.mu.Unlock()
 		if !strings.Contains(rec, "Deployment.apps/extra") {
 			t.Errorf("undeleted object missing from restored record:\n%s", rec)
@@ -1074,7 +1074,7 @@ func TestRollbackStrategyTransitionsPreRollbackLogsBudgetAndPartialFailure(t *te
 			t.Errorf("lock-lost deploy ran rollback: %+v", steps)
 		}
 		st.mu.Lock()
-		cm := st.objs["configmaps/acme-prod-shop/shop.objects"]
+		cm := st.objs["configmaps/acme-prod-shop/app-state"]
 		rec, _, _ := unstructured.NestedString(cm.Object, "data", "objects")
 		dh, _, _ := unstructured.NestedString(cm.Object, "data", "default-hosts")
 		st.mu.Unlock()
@@ -1125,7 +1125,7 @@ func TestDeployLifecycleFollowsTheModel(t *testing.T) {
 
 	type appModel struct {
 		exists       bool
-		dirty        bool // true after failed first deploy, Phase 2 failure, or lock-lost
+		dirty        bool
 		committed    model.App
 		retainedPVCs map[string]bool
 	}
@@ -1251,20 +1251,20 @@ func TestDeployLifecycleFollowsTheModel(t *testing.T) {
 				wantSvcs[c.Name] = []int64{int64(c.Port)}
 			}
 			if _, hash := workloadSecretData(c.Env); hash != "" {
-				wantSecrets[workloadSecretName(want.Name, "container", c.Name, hash)] = true
+				wantSecrets[containerSecretName(c.Name, hash)] = true
 			}
 		}
 		wantCrons := map[string]bool{}
 		for _, cr := range want.Cron {
 			wantCrons[cr.Name] = true
 			if _, hash := workloadSecretData(cr.Env); hash != "" {
-				wantSecrets[workloadSecretName(want.Name, "cron", cr.Name, hash)] = true
+				wantSecrets[cronSecretName(cr.Name, hash)] = true
 			}
 		}
 		for _, r := range want.Routes {
 			if r.DefaultHost {
 				if want.Domain != "" {
-					wantIngresses[r.Name+".default-host"] = true
+					wantIngresses[r.Name] = true
 				}
 			} else if r.Host != "" {
 				wantIngresses[r.Name] = true
@@ -1288,17 +1288,17 @@ func TestDeployLifecycleFollowsTheModel(t *testing.T) {
 		if fmt.Sprint(gotIngresses) != fmt.Sprint(wantIngresses) {
 			t.Fatalf("%s: ingresses = %v, want %v", step, gotIngresses, wantIngresses)
 		}
-		if !gotNetPols[networkPolicyOf(want.Name)] {
-			t.Fatalf("%s: missing NetworkPolicy %s (got %v)", step, networkPolicyOf(want.Name), gotNetPols)
+		if !gotNetPols[appDefaultPolicyName] {
+			t.Fatalf("%s: missing NetworkPolicy %s (got %v)", step, appDefaultPolicyName, gotNetPols)
 		}
 		for pvc := range m.retainedPVCs {
 			if !gotPVCs[pvc] {
 				t.Fatalf("%s: retained PVC %s missing from cluster (got %v)", step, pvc, gotPVCs)
 			}
 		}
-		cm := st.objs["configmaps/"+ns+"/shop.objects"]
+		cm := st.objs["configmaps/"+ns+"/app-state"]
 		if cm == nil {
-			t.Fatalf("%s: missing shop.objects record", step)
+			t.Fatalf("%s: missing app-state record", step)
 		}
 		gotDH, _, _ := unstructured.NestedString(cm.Object, "data", "default-hosts")
 		wantDH := defaultHostsJSON(want)
@@ -1441,7 +1441,7 @@ func TestDeployLifecycleFollowsTheModel(t *testing.T) {
 								t.Fatalf("%s failed first deploy committed %s", label, k)
 							}
 						}
-						cm := st.objs["configmaps/"+ns+"/shop.objects"]
+						cm := st.objs["configmaps/"+ns+"/app-state"]
 						if cm != nil {
 							if dh, _, _ := unstructured.NestedString(cm.Object, "data", "default-hosts"); dh != "" {
 								t.Fatalf("%s failed first deploy published default-hosts %q", label, dh)
@@ -1586,7 +1586,7 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 			t.Fatalf("v1 deploy: %v", err)
 		}
 		st.mu.Lock()
-		_ = unstructured.SetNestedField(st.objs["configmaps/"+ns+"/shop.objects"].Object, "", "data", "objects")
+		_ = unstructured.SetNestedField(st.objs["configmaps/"+ns+"/app-state"].Object, "", "data", "objects")
 		st.autoReady = false
 		st.mu.Unlock()
 
@@ -1608,7 +1608,7 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 		}
 		st.mu.Lock()
 		_, webExists := st.objs["deployments/"+ns+"/web"]
-		_, npExists := st.objs["networkpolicies/"+ns+"/shop.default"]
+		_, npExists := st.objs["networkpolicies/"+ns+"/app-default"]
 		st.mu.Unlock()
 		if !webExists || !npExists {
 			t.Fatalf("rollback deleted pre-existing unrecorded objects: web=%t netpol=%t", webExists, npExists)
@@ -1676,7 +1676,7 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 			Containers: []model.Container{{Name: "web", Image: "img/web:2", Replicas: 1, Env: map[string]model.Value{"K": {Value: "s2", Secret: true}}}},
 		}
 		_, hash2 := workloadSecretData(v2.Containers[0].Env)
-		sec2Name := workloadSecretName("shop", "container", "web", hash2)
+		sec2Name := containerSecretName("web", hash2)
 
 		st.mu.Lock()
 		st.autoReady = false
@@ -1702,7 +1702,7 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 		}
 		st.mu.Lock()
 		_, sec2Exists := st.objs["secrets/"+ns+"/"+sec2Name]
-		rec, _, _ := unstructured.NestedString(st.objs["configmaps/"+ns+"/shop.objects"].Object, "data", "objects")
+		rec, _, _ := unstructured.NestedString(st.objs["configmaps/"+ns+"/app-state"].Object, "data", "objects")
 		st.mu.Unlock()
 		if !sec2Exists || !strings.Contains(rec, "Secret/"+sec2Name) {
 			t.Fatalf("rollback deleted Secret referenced by unrestored Deployment (exists=%t, rec=%q)", sec2Exists, rec)
@@ -1732,7 +1732,7 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 		}
 	})
 
-	t.Run("rollback wait timeout still restores shop.objects and drops deleted created objects", func(t *testing.T) {
+	t.Run("rollback wait timeout still restores app-state and drops deleted created objects", func(t *testing.T) {
 		t.Parallel()
 		st, a := newFakeRollbackAPI(t)
 		a.rollbackBudget = 40 * time.Millisecond
@@ -1773,10 +1773,10 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 			t.Error("RollingBack emitted no progress state while waiting for restored workloads")
 		}
 		st.mu.Lock()
-		rec, _, _ := unstructured.NestedString(st.objs["configmaps/"+ns+"/shop.objects"].Object, "data", "objects")
+		rec, _, _ := unstructured.NestedString(st.objs["configmaps/"+ns+"/app-state"].Object, "data", "objects")
 		st.mu.Unlock()
 		if strings.Contains(rec, "Deployment.apps/extra") || strings.Contains(rec, "Service/extra") {
-			t.Errorf("deleted Phase 1 objects leaked into shop.objects after timeout:\n%s", rec)
+			t.Errorf("deleted Phase 1 objects leaked into app-state after timeout:\n%s", rec)
 		}
 	})
 
@@ -2059,7 +2059,7 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 			t.Fatalf("v1 deploy: %v", err)
 		}
 		st.mu.Lock()
-		_ = unstructured.SetNestedField(st.objs["networkpolicies/"+ns+"/shop.default"].Object, "v1-sentinel", "spec", "sentinel")
+		_ = unstructured.SetNestedField(st.objs["networkpolicies/"+ns+"/app-default"].Object, "v1-sentinel", "spec", "sentinel")
 		st.mu.Unlock()
 
 		v2 := model.App{
@@ -2070,7 +2070,7 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 		ctx1, cancel1 := context.WithCancelCause(t.Context())
 		st.mu.Lock()
 		st.onWrite = func(method, resource, name string, _ *unstructured.Unstructured) {
-			if resource == "networkpolicies" && name == "shop.default" {
+			if resource == "networkpolicies" && name == appDefaultPolicyName {
 				cancel1(errors.New("ctrl-c in phase 1"))
 			}
 		}
@@ -2081,7 +2081,7 @@ func TestRollbackEdgeDefectsAndPartitions(t *testing.T) {
 			t.Fatalf("phase 1 ctrl-c = %v, steps=%+v, want RollingBack Done", err, steps1)
 		}
 		st.mu.Lock()
-		sentinel, _, _ := unstructured.NestedString(st.objs["networkpolicies/"+ns+"/shop.default"].Object, "spec", "sentinel")
+		sentinel, _, _ := unstructured.NestedString(st.objs["networkpolicies/"+ns+"/app-default"].Object, "spec", "sentinel")
 		st.onWrite = nil
 		st.mu.Unlock()
 		if sentinel != "v1-sentinel" {

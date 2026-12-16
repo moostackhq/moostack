@@ -99,8 +99,8 @@ func TestReconcileFeaturesMetricsServerAgainstRealAPIServer(t *testing.T) {
 	if _, err := objects.Resource(apiSvcGVR).Get(within(t, time.Minute), "v1beta1.metrics.k8s.io", metav1.GetOptions{}); err != nil {
 		t.Fatalf("Get APIService/v1beta1.metrics.k8s.io: %v", err)
 	}
-	if _, err := admin.CoreV1().ConfigMaps("kube-system").Get(within(t, time.Minute), "moostack-metrics-server.objects", metav1.GetOptions{}); err != nil {
-		t.Fatalf("Get ConfigMap/moostack-metrics-server.objects: %v", err)
+	if _, err := admin.CoreV1().ConfigMaps("moostack-system").Get(within(t, time.Minute), "cluster-metrics-server-state", metav1.GetOptions{}); err != nil {
+		t.Fatalf("Get ConfigMap/cluster-metrics-server-state: %v", err)
 	}
 
 	stWhileUnavailable, err := b.ClusterState(within(t, time.Minute))
@@ -140,7 +140,7 @@ func TestReconcileFeaturesMetricsServerAgainstRealAPIServer(t *testing.T) {
 			t.Errorf("ClusterRoleBinding/%s still exists after disable: %v", crb, err)
 		}
 	}
-	if _, err := admin.CoreV1().ConfigMaps("kube-system").Get(ctx, "moostack-metrics-server.objects", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := admin.CoreV1().ConfigMaps("moostack-system").Get(ctx, "cluster-metrics-server-state", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("record ConfigMap still exists after disable: %v", err)
 	}
 	if err := b.ReconcileFeatures(within(t, time.Minute), model.ClusterFeatures{MetricsServer: false}, func(orchestrator.Progress) {}); err != nil {
@@ -157,11 +157,11 @@ func TestReconcileACMEAndClusterStateAgainstRealAPIServer(t *testing.T) {
 	certGVR := schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
 
 	ctx := within(t, time.Minute)
-	_ = objects.Resource(issuerGVR).Delete(ctx, "moostack", metav1.DeleteOptions{})
+	_ = objects.Resource(issuerGVR).Delete(ctx, "default", metav1.DeleteOptions{})
 	_, err = objects.Resource(issuerGVR).Create(ctx, &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "ClusterIssuer",
-		"metadata":   map[string]any{"name": "moostack"},
+		"metadata":   map[string]any{"name": "default"},
 		"spec": map[string]any{
 			"selfSigned": map[string]any{},
 		},
@@ -172,7 +172,7 @@ func TestReconcileACMEAndClusterStateAgainstRealAPIServer(t *testing.T) {
 	_, err = objects.Resource(certGVR).Namespace("moostack-system").Create(ctx, &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cert-manager.io/v1",
 		"kind":       "Certificate",
-		"metadata":   map[string]any{"name": "moostack-console-host", "namespace": "moostack-system"},
+		"metadata":   map[string]any{"name": "console-host", "namespace": "moostack-system"},
 		"spec":       map[string]any{"dnsNames": []any{"console.realapi.example.test"}},
 	}}, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
@@ -181,14 +181,14 @@ func TestReconcileACMEAndClusterStateAgainstRealAPIServer(t *testing.T) {
 	t.Cleanup(func() {
 		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		_ = objects.Resource(issuerGVR).Delete(cctx, "moostack-addresses", metav1.DeleteOptions{})
-		_ = objects.Resource(certGVR).Namespace("moostack-system").Delete(cctx, "moostack-console-host", metav1.DeleteOptions{})
-		_ = objects.Resource(issuerGVR).Delete(cctx, "moostack", metav1.DeleteOptions{})
+		_ = objects.Resource(issuerGVR).Delete(cctx, "node-addresses", metav1.DeleteOptions{})
+		_ = objects.Resource(certGVR).Namespace("moostack-system").Delete(cctx, "console-host", metav1.DeleteOptions{})
+		_ = objects.Resource(issuerGVR).Delete(cctx, "default", metav1.DeleteOptions{})
 		_, _ = objects.Resource(issuerGVR).Create(cctx, theIssuer(), metav1.CreateOptions{})
 	})
 
 	keep(t, func(ctx context.Context) error {
-		for _, name := range []string{"moostack", "moostack-addresses"} {
+		for _, name := range []string{"default", "node-addresses"} {
 			iss, err := objects.Resource(issuerGVR).Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
 				continue
@@ -226,12 +226,12 @@ func TestReconcileACMEAndClusterStateAgainstRealAPIServer(t *testing.T) {
 	if err := b.ReconcileACME(within(t, time.Minute), want, pubNodes, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("ReconcileACME(selfSigned->custom): %v", err)
 	}
-	issLive, err := objects.Resource(issuerGVR).Get(within(t, time.Minute), "moostack", metav1.GetOptions{})
+	issLive, err := objects.Resource(issuerGVR).Get(within(t, time.Minute), "default", metav1.GetOptions{})
 	if err != nil {
-		t.Fatalf("Get ClusterIssuer/moostack: %v", err)
+		t.Fatalf("Get ClusterIssuer/default: %v", err)
 	}
 	if _, hasSelf, _ := unstructured.NestedFieldNoCopy(issLive.Object, "spec", "selfSigned"); hasSelf {
-		t.Error("ClusterIssuer/moostack still has spec.selfSigned after transition")
+		t.Error("ClusterIssuer/default still has spec.selfSigned after transition")
 	}
 	st, err := b.ClusterState(within(t, time.Minute))
 	if err != nil {
@@ -400,20 +400,26 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 			t.Fatalf("PVC uploads still present after delete: %v", gerr)
 		}
 	}
+	ctx := within(t, time.Minute)
+	if _, err := admin.CoreV1().Secrets("kube-system").Get(ctx, "hcloud-csi-token", metav1.GetOptions{}); err != nil {
+		t.Fatalf("Secret/hcloud-csi-token missing before disable: %v", err)
+	}
+	if _, err := admin.CoreV1().ConfigMaps("moostack-system").Get(ctx, "cluster-storage-hetzner-state", metav1.GetOptions{}); err != nil {
+		t.Fatalf("ConfigMap/cluster-storage-hetzner-state missing before disable: %v", err)
+	}
 	if err := b.ReconcileStorage(within(t, time.Minute), model.StorageConfig{
 		Default:  "local",
 		Backends: []model.StorageBackend{{Name: "local"}},
 	}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("ReconcileStorage(disable): %v", err)
 	}
-	ctx := within(t, time.Minute)
 	if _, err := admin.StorageV1().StorageClasses().Get(ctx, "hcloud-volumes", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("StorageClass/hcloud-volumes still exists: %v", err)
 	}
-	if _, err := admin.CoreV1().Secrets("kube-system").Get(ctx, "hcloud", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("Secret/hcloud still exists: %v", err)
+	if _, err := admin.CoreV1().Secrets("kube-system").Get(ctx, "hcloud-csi-token", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("Secret/hcloud-csi-token still exists: %v", err)
 	}
-	if _, err := admin.CoreV1().ConfigMaps("kube-system").Get(ctx, "moostack-storage-hetzner.objects", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+	if _, err := admin.CoreV1().ConfigMaps("moostack-system").Get(ctx, "cluster-storage-hetzner-state", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("storage record ConfigMap still exists: %v", err)
 	}
 }
