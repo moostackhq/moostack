@@ -80,6 +80,9 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if !ok {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
 	}
+	if cp.Architecture != "amd64" && cp.Architecture != "arm64" {
+		return fmt.Errorf("control plane %s has unsupported architecture %q", cp.Name, cp.Architecture)
+	}
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
 		return err
@@ -101,8 +104,9 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer os.RemoveAll(build)
+	consoleBin := filepath.Join(build, "console-"+cp.Architecture)
 	compiling := r.Step("Compiling the console for linux/" + cp.Architecture)
-	compile := exec.CommandContext(ctx, cmp.Or(env.Go, "go"), "build", "-trimpath", "-ldflags=-s", "-o", filepath.Join(build, "console"), "./cmd/console")
+	compile := exec.CommandContext(ctx, cmp.Or(env.Go, "go"), "build", "-trimpath", "-ldflags=-s", "-o", consoleBin, "./cmd/console")
 	compile.Dir = checkout
 	compile.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+cp.Architecture, "CGO_ENABLED=0")
 	compile.Stdout, compile.Stderr = compiling.Output(), compiling.Output()
@@ -115,7 +119,7 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return fmt.Errorf("compiling the console: %w", err)
 	}
 	compiling.Done()
-	if err := os.Chmod(filepath.Join(build, "console"), 0o755); err != nil {
+	if err := os.Chmod(consoleBin, 0o755); err != nil {
 		return err
 	}
 	for name, from := range map[string]string{"Dockerfile": dockerfile, "LICENSE": filepath.Join(checkout, "LICENSE")} {

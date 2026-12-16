@@ -15,9 +15,9 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
 
@@ -25,7 +25,7 @@ jobs:
         run: |
           go generate ./internal/console
           git diff --exit-code internal/console/static
-          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          docker run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
           go vet ./...
           go test -timeout 30m ./...
 
@@ -44,7 +44,7 @@ jobs:
           done
           for arch in amd64 arm64; do
             dir=$(mktemp -d)
-            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -buildid= -X github.com/moostackhq/moostack/internal/buildinfo.version=edge -X github.com/moostackhq/moostack/internal/buildinfo.commit=$GITHUB_SHA -X github.com/moostackhq/moostack/internal/buildinfo.channel=edge" -tags release -o "$dir/console" ./cmd/console
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -buildid= -X github.com/moostackhq/moostack/internal/buildinfo.version=edge -X github.com/moostackhq/moostack/internal/buildinfo.commit=$GITHUB_SHA -X github.com/moostackhq/moostack/internal/buildinfo.channel=edge" -tags release -o "$dir/console-$arch" ./cmd/console
             cp LICENSE "$dir/"
             docker buildx build --file cmd/console/Dockerfile --platform "linux/$arch" \
               --provenance=false --sbom=false --build-arg SOURCE_DATE_EPOCH=0 \

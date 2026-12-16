@@ -168,7 +168,7 @@ func TestTheConsoleOfACheckoutWhoseDockerfileSetsNoModeCanBeRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dockerfile := "FROM scratch\nCOPY console /usr/local/bin/console\nCOPY LICENSE /LICENSE\nUSER 65532:65532\nENTRYPOINT [\"/usr/local/bin/console\"]\n"
+	dockerfile := "FROM scratch\nARG TARGETARCH\nCOPY console-${TARGETARCH} /usr/local/bin/console\nCOPY LICENSE /LICENSE\nUSER 65532:65532\nENTRYPOINT [\"/usr/local/bin/console\"]\n"
 	if err := os.WriteFile(filepath.Join(older, "cmd", "console", "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -402,4 +402,105 @@ func TestDevConsoleDeployCutWhileItConnectsEndsWithTheCauseAlone(t *testing.T) {
 	if want := "Deploying the console of . to prod\nConnecting to prod...\n"; out.String() != want {
 		t.Errorf("it said %q, want %q", out.String(), want)
 	}
+}
+
+func TestDevConsoleDeployWritesArchSuffixedBinaryForSharedDockerfile(t *testing.T) {
+	for _, tc := range []struct {
+		goArch    string
+		unameArch string
+	}{
+		{"amd64", "x86_64"},
+		{"arm64", "aarch64"},
+	} {
+		t.Run("linux/"+tc.goArch, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			c, home := fakeProd(t)
+			c.hosts["root@h1"].arch = tc.unameArch
+			mustRun(t, c, home, "cluster", "node-add", "root@h1")
+			inFakeCheckout(t)
+
+			dockerDir := t.TempDir()
+			for _, arch := range []string{"amd64", "arm64"} {
+				ociArchive(t, filepath.Join(dockerDir, arch+".tar"))
+			}
+			docker := filepath.Join(dockerDir, "docker")
+			dockerScript := `#!/bin/sh
+fake='` + dockerDir + `'
+case "$1" in
+info) echo '29.7.2|x86_64|io.containerd.snapshotter.v1' ;;
+context) echo default ;;
+buildx)
+	if [ "$2" = version ]; then echo "github.com/docker/buildx v0.36.1"; exit 0; fi
+	if [ "$2" = inspect ]; then echo "Driver: docker"; exit 0; fi
+	ctx=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--platform) arch=${2#linux/}; shift 2 ;;
+		--output) dest=${2#type=oci,dest=}; dest=${dest%%,*}; shift 2 ;;
+		*) ctx=$1; shift ;;
+		esac
+	done
+	echo "$arch" > "$fake/platform"
+	ls -1 "$ctx" | sort > "$fake/context-files"
+	if [ -x "$ctx/console-$arch" ]; then echo ok > "$fake/exec-ok"; fi
+	mkdir "$dest" && tar -xf "$fake/$arch.tar" -C "$dest"
+	;;
+esac
+`
+			if err := os.WriteFile(docker, []byte(dockerScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			var out, errOut bytes.Buffer
+			env := fakeEnvFor(c, home, &out)
+			env.Stderr = &errOut
+			env.Docker = docker
+			env.Go, _ = fakeGo(t)
+			if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"}); err != nil {
+				t.Fatalf("dev console deploy: %v\n%s", err, errOut.String())
+			}
+			gotPlatform, err := os.ReadFile(filepath.Join(dockerDir, "platform"))
+			if err != nil || strings.TrimSpace(string(gotPlatform)) != tc.goArch {
+				t.Errorf("buildx platform arch = %q (err=%v), want %q", strings.TrimSpace(string(gotPlatform)), err, tc.goArch)
+			}
+			files, err := os.ReadFile(filepath.Join(dockerDir, "context-files"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFiles := "Dockerfile\nLICENSE\nconsole-" + tc.goArch
+			if got := strings.TrimSpace(string(files)); got != wantFiles {
+				t.Errorf("build context files = %q, want %q", got, wantFiles)
+			}
+			if _, err := os.Stat(filepath.Join(dockerDir, "exec-ok")); err != nil {
+				t.Errorf("console-%s in build context is not executable: %v", tc.goArch, err)
+			}
+		})
+	}
+
+	t.Run("unsupported control-plane architecture refused before compiling", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		statePath := filepath.Join(prodDir(t, home).Path, "cluster.state.yaml")
+		raw, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := strings.Replace(string(raw), "architecture: amd64", "architecture: ../evil", 1)
+		if updated == string(raw) {
+			t.Fatalf("could not mutate architecture in cluster.state.yaml:\n%s", raw)
+		}
+		if err := os.WriteFile(statePath, []byte(updated), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		inFakeCheckout(t)
+		var out, errOut bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Stderr = &errOut
+		env.Go = filepath.Join(t.TempDir(), "should-not-run-go")
+		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
+		if err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
+			t.Fatalf("dev console deploy with invalid arch = %v, want unsupported architecture error", err)
+		}
+	})
 }

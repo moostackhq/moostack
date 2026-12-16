@@ -173,7 +173,7 @@ func TestTheReleaseBuildSetsConsoleMetadataAndIsReproducible(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v\n%s", err, out)
 		}
-		built, err := os.ReadFile(filepath.Join(outDir, "console"))
+		built, err := os.ReadFile(filepath.Join(outDir, "console-"+arch))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -192,7 +192,7 @@ func TestTheReleaseBuildSetsConsoleMetadataAndIsReproducible(t *testing.T) {
 
 	if runtime.GOOS == "linux" {
 		var stdout, stderr bytes.Buffer
-		cmd := exec.Command(filepath.Join(out1, "console"), "--version")
+		cmd := exec.Command(filepath.Join(out1, "console-"+arch), "--version")
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("console --version: %v\nstderr: %s", err, stderr.String())

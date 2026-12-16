@@ -1,0 +1,148 @@
+name: release-mooctl
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-mooctl
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate tag
+        env:
+          LC_ALL: C
+        run: |
+          tag="$GITHUB_REF_NAME"
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ ${#tag} -gt 128 || "$tag" == *".."* || ! "$tag" =~ $re ]]; then
+            echo "invalid release tag: $tag" >&2
+            exit 1
+          fi
+
+      - name: Check release state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          errfile=$(mktemp)
+          trap 'rm -f "$errfile"' EXIT
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>"$errfile"); then
+            case "$draft" in
+            true) ;;
+            false)
+              echo "release $tag is already published" >&2
+              exit 1
+              ;;
+            *)
+              echo "unexpected release state for $tag: $draft" >&2
+              exit 1
+              ;;
+            esac
+          elif ! grep -qi 'release not found' "$errfile"; then
+            echo "checking release $tag failed: $(cat "$errfile")" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: |
+          go generate ./internal/console
+          git diff --exit-code internal/console/static
+          docker run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
+          go vet ./...
+          go test -timeout 30m ./...
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir dist
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${platform%/*}
+            arch=${platform#*/}
+            dir=$(mktemp -d)
+            GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w -buildid= -X github.com/moostackhq/moostack/internal/buildinfo.version=$GITHUB_REF_NAME -X github.com/moostackhq/moostack/internal/buildinfo.commit=$GITHUB_SHA -X github.com/moostackhq/moostack/internal/buildinfo.channel=release" -tags release -o "$dir/mooctl" ./cmd/mooctl
+            cp LICENSE "$dir/"
+            tar -C "$dir" -czf "dist/mooctl-$os-$arch.tar.gz" mooctl LICENSE
+          done
+          cd dist
+          sha256sum mooctl-*.tar.gz > sha256sums.txt
+
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/mooctl-*.tar.gz
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          errfile=$(mktemp)
+          trap 'rm -f "$errfile"' EXIT
+          draft=""
+          if out=$(gh release view "$tag" --json isDraft --jq .isDraft 2>"$errfile"); then
+            case "$out" in
+            true | false) draft="$out" ;;
+            *)
+              echo "unexpected release state for $tag: $out" >&2
+              exit 1
+              ;;
+            esac
+          elif ! grep -qi 'release not found' "$errfile"; then
+            echo "checking release $tag failed: $(cat "$errfile")" >&2
+            exit 1
+          fi
+          if [ "$draft" = false ]; then
+            echo "release $tag is already published" >&2
+            exit 1
+          fi
+          if [ "$draft" = true ]; then
+            gh release delete "$tag" --yes
+          fi
+          gh release create "$tag" --draft --verify-tag --title "$tag" --generate-notes
+          gh release upload "$tag" dist/mooctl-*.tar.gz dist/sha256sums.txt --clobber
+          if [[ "$tag" == *-* ]]; then
+            gh release edit "$tag" --draft=false --prerelease --latest=false
+          else
+            if git remote get-url origin >/dev/null 2>&1; then
+              git fetch --tags --force origin
+            fi
+            higher=$(git tag -l 'v*' | awk -v cur="$tag" '
+              function parse(v, a) {
+                sub(/^v/, "", v)
+                split(v, a, ".")
+                a[1] += 0; a[2] += 0; a[3] += 0
+              }
+              BEGIN { parse(cur, c) }
+              /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ {
+                parse($0, t)
+                if (t[1] > c[1] || (t[1] == c[1] && (t[2] > c[2] || (t[2] == c[2] && t[3] > c[3])))) {
+                  print $0
+                }
+              }
+            ')
+            if [ -n "$higher" ]; then
+              gh release edit "$tag" --draft=false --prerelease=false --latest=false
+            else
+              gh release edit "$tag" --draft=false --prerelease=false --latest
+            fi
+          fi

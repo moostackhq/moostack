@@ -1,0 +1,124 @@
+name: release-console
+
+on:
+  push:
+    tags:
+      - 'console/v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-console-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Validate tag
+        id: meta
+        env:
+          LC_ALL: C
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if [[ "$tag" != console/* ]]; then
+            echo "invalid console release tag: $tag" >&2
+            exit 1
+          fi
+          version="${tag#console/}"
+          re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
+          if [[ ${#version} -gt 128 || "$version" == *".."* || ! "$version" =~ $re ]]; then
+            echo "invalid console release version: $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: |
+          go generate ./internal/console
+          git diff --exit-code internal/console/static
+          go vet ./cmd/console/... ./internal/console/... ./internal/buildinfo/...
+          go test -timeout 15m ./cmd/console/... ./internal/console/... ./internal/buildinfo/...
+
+      - name: Build binaries
+        env:
+          CGO_ENABLED: "0"
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist/context
+          for arch in amd64 arm64; do
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -buildid= -X github.com/moostackhq/moostack/internal/buildinfo.version=$VERSION -X github.com/moostackhq/moostack/internal/buildinfo.commit=$GITHUB_SHA -X github.com/moostackhq/moostack/internal/buildinfo.channel=release" -tags release -o "dist/context/console-$arch" ./cmd/console
+          done
+          cp LICENSE dist/context/
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver: docker-container
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push image
+        id: push
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          docker buildx build \
+            --file cmd/console/Dockerfile \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg SOURCE_DATE_EPOCH=0 \
+            --label "org.opencontainers.image.source=https://github.com/moostackhq/moostack" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --annotation "index,manifest:org.opencontainers.image.source=https://github.com/moostackhq/moostack" \
+            --annotation "index,manifest:org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "index,manifest:org.opencontainers.image.version=$VERSION" \
+            --output "type=image,name=ghcr.io/moostackhq/console:$VERSION,push=true,oci-mediatypes=true,rewrite-timestamp=true" \
+            --metadata-file dist/metadata.json \
+            dist/context
+          digest=$(jq -r '."containerimage.digest"' dist/metadata.json)
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "unexpected image digest: $digest" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ghcr.io/moostackhq/console
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Print catalog snippet
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          image="ghcr.io/moostackhq/console:$VERSION@$DIGEST"
+          printf 'Canonical image reference:\n%s\n' "$image"
+          printf '\ncatalog.json snippet:\n"%s": {\n  "min_mooctl": "v0.1.0",\n  "manifest_schema": 1,\n  "image": "%s"\n}\n' "$VERSION" "$image"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              printf '### Published `console` image\n\n'
+              printf '```json\n"%s": {\n  "min_mooctl": "v0.1.0",\n  "manifest_schema": 1,\n  "image": "%s"\n}\n```\n' "$VERSION" "$image"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
