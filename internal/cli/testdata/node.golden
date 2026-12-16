@@ -77,7 +77,7 @@ error: cluster prod has a node db already; choose another name with --name
 $ mooctl cluster node-remove -y node1
 Removing node1 from prod
 Connecting to prod...
-error: node1 is prod's control plane, which goes last; remove db, node2 first
+error: node1 is prod's control plane, which goes last; remove node2, db first
 $ mooctl cluster node-remove -y node2
 Removing node2 from prod
 Connecting to prod...
