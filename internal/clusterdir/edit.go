@@ -21,6 +21,7 @@ var topLevelOrder = []string{
 	"nodes",
 	"features",
 	"storage",
+	"components",
 }
 
 func topLevelRank(key string) int {
@@ -664,6 +665,9 @@ func (d *Dir) RemoveStorageHetzner() error {
 		root.Content[idx+1] = sm
 		if hasMergeKey(sm) {
 			setScalarInMap(sm, "hetzner", scalarNode("!!null", "null", 0), false)
+			if cur.Components.HetznerCSI != nil {
+				removeComponentPin(doc, root, "hetzner_csi")
+			}
 			return nil
 		}
 		deleted, orphan := deleteMapKey(doc, sm, "hetzner")
@@ -671,6 +675,53 @@ func (d *Dir) RemoveStorageHetzner() error {
 			return fmt.Errorf("the cluster file has no hetzner storage backend")
 		}
 		cleanupEmptyStorage(doc, root, sm, idx, orphan)
+		if cur.Components.HetznerCSI != nil {
+			removeComponentPin(doc, root, "hetzner_csi")
+		}
 		return nil
 	})
+}
+
+func removeComponentPin(doc, root *yaml.Node, name string) {
+	idx := findMapKey(root, "components")
+	if idx < 0 {
+		if hasMergeKey(root) {
+			cm := &yaml.Node{
+				Kind: yaml.MappingNode,
+				Tag:  "!!map",
+				Content: []*yaml.Node{
+					scalarNode("!!str", name, 0),
+					scalarNode("!!null", "null", 0),
+				},
+			}
+			insertTopLevelKey(root, "components", cm)
+		}
+		return
+	}
+	cm := resolveEditableMap(root.Content[idx], root.Content[idx+1])
+	root.Content[idx+1] = cm
+	if hasMergeKey(cm) {
+		setScalarInMap(cm, name, scalarNode("!!null", "null", 0), false)
+		return
+	}
+	deleted, orphan := deleteMapKey(doc, cm, name)
+	if !deleted {
+		return
+	}
+	if len(cm.Content) == 0 {
+		if orphan != "" {
+			cm.FootComment = joinComments(cm.FootComment, orphan)
+		}
+		if _, rootOrphan := deleteMapKey(doc, root, "components"); rootOrphan != "" {
+			doc.FootComment = joinComments(doc.FootComment, rootOrphan)
+		}
+		return
+	}
+	if orphan != "" {
+		if idx+2 < len(root.Content) {
+			root.Content[idx+2].HeadComment = joinComments(orphan, root.Content[idx+2].HeadComment)
+		} else {
+			doc.FootComment = joinComments(doc.FootComment, orphan)
+		}
+	}
 }

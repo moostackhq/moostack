@@ -45,8 +45,60 @@ var allowedSystemLabelKeys = map[string]bool{
 	"app.kubernetes.io/part-of":    true,
 	"app.kubernetes.io/name":       true,
 	"app.kubernetes.io/component":  true,
+	"app.kubernetes.io/version":    true,
 	"moostack.dev/feature":         true,
 	"moostack.dev/storage":         true,
+}
+
+func testCertManagerPin() CertManagerPin {
+	return CertManagerPin{
+		Version:         "v1.21.3",
+		Chart:           "oci://quay.io/jetstack/charts/cert-manager@sha256:e482675aec32862d323a9218293ff7de81192337998615e4378c56498473f240",
+		Controller:      "sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc",
+		Webhook:         "sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458",
+		CAInjector:      "sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f",
+		ACMESolver:      "sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7",
+		StartupAPICheck: "sha256:1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1",
+	}
+}
+
+func testClusterPins() Cluster {
+	return Cluster{
+		Version:             DefaultVersion,
+		InstallScriptSHA256: "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b",
+		BinarySHA256: map[string]string{
+			"amd64": "265b3ee6a3198ef14033c63ef46cbb32370d83795199fb6d1b01f21575eddbda",
+			"arm64": "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b",
+		},
+		CertManager: testCertManagerPin(),
+	}
+}
+
+const testMetricsServerVersion = "v0.9.0"
+const testMetricsServerImage = "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"
+
+func testMetricsFeatures(enabled bool) model.ClusterFeatures {
+	if !enabled {
+		return model.ClusterFeatures{}
+	}
+	return model.ClusterFeatures{
+		MetricsServer:        true,
+		MetricsServerVersion: testMetricsServerVersion,
+		MetricsServerImage:   testMetricsServerImage,
+	}
+}
+
+const testHCloudCSIVersion = "v2.25.0"
+
+func testHCloudImages() map[string]string {
+	return map[string]string{
+		"driver":                "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:feecb2cbead3cb0cc82ce7a046ddd7a1aa574319dce17edc71c5f74273fdd3b1",
+		"attacher":              "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559",
+		"provisioner":           "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:9e76a2c599ffd7a66f08feeb62ddec61e3545eaa442f8f8f6a495569c0b06829",
+		"resizer":               "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc",
+		"node_driver_registrar": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5",
+		"livenessprobe":         "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:d06ac4f9242654f278d9c8a4e343b0516542bfc614218d469959c6428765e97f",
+	}
 }
 
 var allowedSystemPartNames = map[string]bool{
@@ -447,9 +499,11 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 	pub2 := netip.MustParseAddr("198.51.100.2")
 	clusterCfg := Cluster{Email: "ops@example.com"}
 
-	metricsObjs := append(metricsServerObjects(), metricsServerRecordObject([]clusterEntry{{namespace: "kube-system", name: "metrics-server"}}))
+	metricsObjs := append(metricsServerObjects(testMetricsServerVersion, testMetricsServerImage), metricsServerRecordObject([]clusterEntry{{namespace: "kube-system", name: "metrics-server"}}))
 	hcloudWithCA := append(hcloudCSIObjects(model.StorageBackend{
 		Name:        "hetzner",
+		Version:     testHCloudCSIVersion,
+		Images:      testHCloudImages(),
 		FS:          "ext4",
 		Endpoint:    "https://api.hetzner.cloud/v1",
 		CA:          "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
@@ -458,6 +512,8 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 	}), storageRecordObject([]clusterEntry{{namespace: "kube-system", name: "hcloud-csi-controller"}}))
 	hcloudNoCA := hcloudCSIObjects(model.StorageBackend{
 		Name:        "hetzner",
+		Version:     testHCloudCSIVersion,
+		Images:      testHCloudImages(),
 		FS:          "xfs",
 		SecretHash:  "fedcba9876543210",
 		Credentials: map[string]string{"token": "tok2"},
@@ -465,14 +521,17 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 
 	var objs []*unstructured.Unstructured
 	objs = append(objs, mustParseYAMLDocs(t, systemObjects(cp))...)
-	objs = append(objs, mustParseYAMLDocs(t, consoleObjects("ghcr.io/moostackhq/console:v0.1.0", []netip.Addr{pub1, cp}))...)
+	objs = append(objs, mustParseYAMLDocs(t, consoleObjects(model.ConsoleSpec{
+		Version: "v0.1.0",
+		Image:   "ghcr.io/moostackhq/console:v0.1.0@sha256:0000000000000000000000000000000000000000000000000000000000000003",
+	}, []netip.Addr{pub1, cp}))...)
 	objs = append(objs, mustParseYAMLDocs(t, consoleHostObjects("console.c1.example.com"))...)
 	objs = append(objs, mustParseYAMLDocs(t, addressObjects(clusterCfg, pub1, []netip.Addr{pub2}))...)
 	objs = append(objs, mustParseYAMLDocs(t, addressObjects(Cluster{}, pub1, nil))...)
 	objs = append(objs, mustParseYAMLDocs(t, issuerManifest(Cluster{}, false))...)
 	objs = append(objs, mustParseYAMLDocs(t, issuerManifest(clusterCfg, true))...)
 	objs = append(objs, mustParseYAMLDocs(t, traefikConfig())...)
-	objs = append(objs, mustParseYAMLDocs(t, certManager())...)
+	objs = append(objs, mustParseYAMLDocs(t, certManager(testCertManagerPin()))...)
 	objs = append(objs, acmeIssuerObject(model.ACMEConfig{Email: "ops@example.com"}, "default", ""))
 	objs = append(objs, acmeIssuerObject(model.ACMEConfig{Email: "ops@example.com"}, "node-addresses", "shortlived"))
 	objs = append(objs, metricsObjs...)
@@ -524,6 +583,48 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 		if o.GetKind() == "IngressRoute" && o.GetName() == consoleHostName {
 			if sec, _, _ := unstructured.NestedString(o.Object, "spec", "tls", "secretName"); sec != consoleHostSecretName {
 				t.Errorf("IngressRoute/console-host tls.secretName = %q, want %q", sec, consoleHostSecretName)
+			}
+		}
+		if o.GetKind() == "HelmChart" && o.GetName() == certManagerName {
+			if got := metaLabels[versionLabel]; got != "v1.21.3" {
+				t.Errorf("HelmChart/cert-manager version label = %q, want v1.21.3", got)
+			}
+			chartRef, _, _ := unstructured.NestedString(o.Object, "spec", "chart")
+			if chartRef != testCertManagerPin().Chart {
+				t.Errorf("HelmChart/cert-manager spec.chart = %q, want %q", chartRef, testCertManagerPin().Chart)
+			}
+			if _, hasRepo, _ := unstructured.NestedString(o.Object, "spec", "repo"); hasRepo {
+				t.Errorf("HelmChart/cert-manager unexpectedly sets spec.repo")
+			}
+			if _, hasVer, _ := unstructured.NestedString(o.Object, "spec", "version"); hasVer {
+				t.Errorf("HelmChart/cert-manager unexpectedly sets spec.version")
+			}
+			vc, _, _ := unstructured.NestedString(o.Object, "spec", "valuesContent")
+			for _, wantDigest := range []string{
+				testCertManagerPin().Controller,
+				testCertManagerPin().Webhook,
+				testCertManagerPin().CAInjector,
+				testCertManagerPin().ACMESolver,
+				testCertManagerPin().StartupAPICheck,
+			} {
+				if !strings.Contains(vc, wantDigest) {
+					t.Errorf("HelmChart/cert-manager valuesContent missing digest %s:\n%s", wantDigest, vc)
+				}
+			}
+		}
+		if o.GetKind() == "Deployment" && o.GetName() == consoleName {
+			if got := metaLabels[versionLabel]; got != "v0.1.0" {
+				t.Errorf("Deployment/console version label = %q, want v0.1.0", got)
+			}
+		}
+		if o.GetKind() == "Deployment" && o.GetName() == metricsServerName {
+			if got := metaLabels[versionLabel]; got != testMetricsServerVersion {
+				t.Errorf("Deployment/metrics-server version label = %q, want %s", got, testMetricsServerVersion)
+			}
+		}
+		if (o.GetKind() == "Deployment" && o.GetName() == hcloudControllerName) || (o.GetKind() == "DaemonSet" && o.GetName() == hcloudNodeName) {
+			if got := metaLabels[versionLabel]; got != testHCloudCSIVersion {
+				t.Errorf("%s/%s version label = %q, want %s", o.GetKind(), o.GetName(), got, testHCloudCSIVersion)
 			}
 		}
 	}
@@ -828,5 +929,73 @@ func TestUninstallScriptCleansAllSevenAutoDeployManifests(t *testing.T) {
 		if !strings.Contains(script, path) {
 			t.Errorf("control-plane uninstallScript missing cleanup for %s:\n%s", path, script)
 		}
+	}
+}
+
+func TestVersionLabelsAndPinValidatorsPartitions(t *testing.T) {
+	t.Parallel()
+	if got := labelSafeVersion("---" + strings.Repeat("a", 63)); len(got) != 63 || got != strings.Repeat("a", 63) {
+		t.Errorf("labelSafeVersion(leading dashes + 63 a) = %q (len %d), want 63 a's", got, len(got))
+	}
+	if got := labelSafeVersion("v1.37.2+k3s1"); got != "v1.37.2-k3s1" {
+		t.Errorf("labelSafeVersion(v1.37.2+k3s1) = %q, want v1.37.2-k3s1", got)
+	}
+	if got := labelSafeVersion("...---..."); got != "" {
+		t.Errorf("labelSafeVersion(punct) = %q, want empty", got)
+	}
+
+	hex1 := strings.Repeat("a", 64)
+	for _, bad := range []string{
+		"",
+		"oci://quay.io/jetstack/charts/cert-manager@sha256:" + hex1 + "\u0085x",
+		"oci://quay.io/jetstack/charts/cert-manager@sha256:" + hex1 + "\u2028x",
+		"oci://quay.io/jetstack/charts/cert-manager?q=1@sha256:" + hex1,
+		"oci://bare/chart@sha256:" + hex1,
+		"oci://quay.io/" + strings.Repeat("a", 256) + "@sha256:" + hex1,
+		"https://quay.io/jetstack/charts/cert-manager@sha256:" + hex1,
+	} {
+		if isOCIChartRef(bad) {
+			t.Errorf("isOCIChartRef(%q) = true, want false", bad)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"bareimage@sha256:" + hex1,
+		"ghcr.io/org/app:@sha256:" + hex1,
+		"ghcr.io/org/app?a=b@sha256:" + hex1,
+		"ghcr.io/org/app\x00@sha256:" + hex1,
+		"ghcr.io/" + strings.Repeat("a", 256) + "@sha256:" + hex1,
+	} {
+		if isDigestImageRef(bad) {
+			t.Errorf("isDigestImageRef(%q) = true, want false", bad)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"ghcr.io/moostackhq/console:v1\nfoo",
+		"ghcr.io/moostackhq/console:v1\rfoo",
+		"ghcr.io/moostackhq/console:v1\tfoo",
+		"ghcr.io/moostackhq/console:v1\n          command: [sh, -c, id]",
+		"ghcr.io/moostackhq/console:v1\u2028bad",
+		"ghcr.io/moostackhq/console:v1'bad",
+	} {
+		if isSafeConsoleImageRef(bad) {
+			t.Errorf("isSafeConsoleImageRef(%q) = true, want false", bad)
+		}
+	}
+
+	pin := testCertManagerPin()
+	if err := pin.Validate(); err != nil {
+		t.Fatalf("valid CertManagerPin failed: %v", err)
+	}
+	badPin := pin
+	badPin.Chart = "oci://quay.io/jetstack/charts/cert-manager:v1.21.3"
+	if err := badPin.Validate(); err == nil {
+		t.Error("CertManagerPin.Validate accepted unpinned chart")
+	}
+	badPin2 := pin
+	badPin2.ACMESolver = "quay.io/jetstack/cert-manager-acmesolver:v1.21.3"
+	if err := badPin2.Validate(); err == nil {
+		t.Error("CertManagerPin.Validate accepted unpinned acmesolver")
 	}
 }

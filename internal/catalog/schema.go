@@ -490,6 +490,32 @@ func isRFC3339UTC(s string) bool {
 	return err == nil
 }
 
+func IsVersionKey(s string) bool { return isVersionKey(s) }
+func IsArchKey(s string) bool    { return isArchKey(s) }
+func IsSHA256Hex(s string) bool  { return isSHA256Hex(s) }
+func IsSHA256Digest(s string) bool { return isSHA256Digest(s) }
+func IsImageRef(s string) bool   { return isImageRef(s) }
+func IsOCIChartRef(s string) bool { return isOCIChartRef(s) }
+
+func IsDigestImageRef(s string) bool {
+	if len(s) == 0 || len(s) > 512 {
+		return false
+	}
+	repoTag, digest, ok := strings.Cut(s, "@")
+	if !ok || !isSHA256Digest(digest) {
+		return false
+	}
+	slash := strings.LastIndexByte(repoTag, '/')
+	if slash <= 0 {
+		return false
+	}
+	colon := strings.LastIndexByte(repoTag, ':')
+	if colon > slash {
+		return isOCIRepo(repoTag[:colon]) && isOCITag(repoTag[colon+1:])
+	}
+	return isOCIRepo(repoTag)
+}
+
 func isVersionKey(s string) bool {
 	if len(s) == 0 || len(s) > 128 || strings.Contains(s, "..") {
 		return false
@@ -578,15 +604,14 @@ func isOCIRepo(repo string) bool {
 	if len(repo) == 0 || strings.ContainsAny(repo, " \t\r\n?#@") {
 		return false
 	}
-	parts := strings.Split(repo, "/")
-	if len(parts) < 2 {
+	host, path, ok := strings.Cut(repo, "/")
+	if !ok || len(path) == 0 || len(path) > 255 {
 		return false
 	}
-	host := parts[0]
 	if !isRegistryHost(host) {
 		return false
 	}
-	for _, seg := range parts[1:] {
+	for seg := range strings.SplitSeq(path, "/") {
 		if !isRepoSegment(seg) {
 			return false
 		}
@@ -659,6 +684,10 @@ func isRepoSegment(seg string) bool {
 
 func isLowerAlnum(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func IsOCITag(tag string) bool {
+	return isOCITag(tag)
 }
 
 func isOCITag(tag string) bool {
@@ -847,4 +876,66 @@ func compareSemver(a, b semver) int {
 		return 1
 	}
 	return 0
+}
+
+func IsNewerVersion(candidate, current string) bool {
+	if candidate == "" || current == "" || candidate == current {
+		return false
+	}
+	candCore, candMeta, _ := strings.Cut(candidate, "+")
+	curCore, curMeta, _ := strings.Cut(current, "+")
+	candSem, err1 := parseSemver("v" + strings.TrimPrefix(candCore, "v"))
+	curSem, err2 := parseSemver("v" + strings.TrimPrefix(curCore, "v"))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if cmp := compareSemver(candSem, curSem); cmp != 0 {
+		return cmp > 0
+	}
+	return compareMetadataNatural(candMeta, curMeta) > 0
+}
+
+func trimLeadingZeros(s string) string {
+	i := 0
+	for i < len(s)-1 && s[i] == '0' {
+		i++
+	}
+	return s[i:]
+}
+
+func compareMetadataNatural(a, b string) int {
+	for len(a) > 0 && len(b) > 0 {
+		aNum := a[0] >= '0' && a[0] <= '9'
+		bNum := b[0] >= '0' && b[0] <= '9'
+		if aNum && bNum {
+			ai := 0
+			for ai < len(a) && a[ai] >= '0' && a[ai] <= '9' {
+				ai++
+			}
+			bi := 0
+			for bi < len(b) && b[bi] >= '0' && b[bi] <= '9' {
+				bi++
+			}
+			if cmp := compareNumericStrings(trimLeadingZeros(a[:ai]), trimLeadingZeros(b[:bi])); cmp != 0 {
+				return cmp
+			}
+			a, b = a[ai:], b[bi:]
+			continue
+		}
+		if a[0] != b[0] {
+			if a[0] < b[0] {
+				return -1
+			}
+			return 1
+		}
+		a, b = a[1:], b[1:]
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	default:
+		return 0
+	}
 }

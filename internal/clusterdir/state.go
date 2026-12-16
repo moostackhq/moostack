@@ -33,8 +33,9 @@ type Node struct {
 
 // State is what the cluster state file holds.
 type State struct {
-	Engine Engine
-	Nodes  []Node
+	Engine     Engine
+	Components StateComponents
+	Nodes      []Node
 }
 
 type stateNodeFile struct {
@@ -49,9 +50,10 @@ type stateNodeFile struct {
 }
 
 type stateFile struct {
-	Version yaml.Node                 `yaml:"version"`
-	Engine  *engineFile               `yaml:"engine"`
-	Nodes   map[string]*stateNodeFile `yaml:"nodes"`
+	Version    yaml.Node                 `yaml:"version"`
+	Engine     *engineFile               `yaml:"engine"`
+	Components *stateComponentsFile      `yaml:"components"`
+	Nodes      map[string]*stateNodeFile `yaml:"nodes"`
 }
 
 func sortStateNodes(nodes []Node) {
@@ -98,6 +100,10 @@ func checkState(s State) (State, error) {
 	if err := checkEngine(s.Engine); err != nil {
 		return State{}, err
 	}
+	comps, err := checkStateComponents(s.Components)
+	if err != nil {
+		return State{}, err
+	}
 	seenNames := make(map[string]struct{}, len(s.Nodes))
 	seenTargets := make(map[string]string, len(s.Nodes))
 	controlPlanes := 0
@@ -123,7 +129,7 @@ func checkState(s State) (State, error) {
 		return State{}, errors.New("nodes: only one node may set control_plane: true")
 	}
 	sortStateNodes(out)
-	return State{Engine: s.Engine, Nodes: out}, nil
+	return State{Engine: s.Engine.Clone(), Components: comps, Nodes: out}, nil
 }
 
 func parseState(data []byte) (State, error) {
@@ -136,10 +142,25 @@ func parseState(data []byte) (State, error) {
 	}
 	var s State
 	if f.Engine != nil {
-		s.Engine = Engine{
-			Type:    f.Engine.Type.value,
-			Version: f.Engine.Version.value,
+		if f.Engine.InstallScriptSHA256.set && f.Engine.InstallScriptSHA256.value == "" {
+			return State{}, errors.New("engine: install_script_sha256: must not be empty")
 		}
+		if f.Engine.SHA256 != nil && len(f.Engine.SHA256) == 0 {
+			return State{}, errors.New("engine: sha256: must not be empty")
+		}
+		s.Engine = Engine{
+			Type:                f.Engine.Type.value,
+			Version:             f.Engine.Version.value,
+			InstallScriptSHA256: f.Engine.InstallScriptSHA256.value,
+			SHA256:              decodeStrictStringMap(f.Engine.SHA256),
+		}
+	}
+	if f.Components != nil {
+		comps, err := parseStateComponents(f.Components)
+		if err != nil {
+			return State{}, err
+		}
+		s.Components = comps
 	}
 	if len(f.Nodes) == 0 {
 		return State{}, errors.New("nodes: at least one node is required")
@@ -196,6 +217,9 @@ func marshalState(s State) ([]byte, error) {
 	root := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	mapAppend(root, "version", quotedStringNode(Version))
 	mapAppend(root, "engine", engineNode(s.Engine))
+	if !s.Components.IsZero() {
+		mapAppend(root, "components", stateComponentsNode(s.Components))
+	}
 	nm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	for _, n := range s.Nodes {
 		m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
@@ -364,7 +388,7 @@ func (d *Dir) updateState(mutate func(statePath string, exists bool, s *State) e
 		return err
 	}
 	statePath := filepath.Join(d.Path, rel)
-	s := State{Engine: d.Cluster.Engine}
+	s := State{Engine: d.Cluster.Engine.Clone()}
 	if exists {
 		data, err := readFileNoSymlink(root, d.Path, rel)
 		if err != nil {
@@ -392,6 +416,15 @@ func (d *Dir) updateState(mutate func(statePath string, exists bool, s *State) e
 		return err
 	}
 	return writeFileInRoot(root, rel, out)
+}
+
+// UpdateState reads the current cluster state file (initializing Engine from
+// d.Cluster.Engine when absent), invokes mutate, and atomically writes the
+// updated state file (or deletes it when no nodes remain).
+func (d *Dir) UpdateState(mutate func(s *State) error) error {
+	return d.updateState(func(_ string, _ bool, s *State) error {
+		return mutate(s)
+	})
 }
 
 // WriteNode records or updates n in the cluster state file, creating the file

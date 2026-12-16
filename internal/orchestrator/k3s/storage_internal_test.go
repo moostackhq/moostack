@@ -154,6 +154,8 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 				Endpoint:    "https://10.0.2.2:8443/v1",
 				CA:          caPEM,
 				Credentials: map[string]string{"token": tok1},
+				Version:     testHCloudCSIVersion,
+				Images:      testHCloudImages(),
 			},
 		},
 	}
@@ -213,8 +215,9 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 	if dep == nil {
 		t.Fatal("Deployment/hcloud-csi-controller not created")
 	}
+	imgs := testHCloudImages()
 	depJSON, _ := json.Marshal(dep.Object)
-	for _, wantImg := range []string{hcloudDriverImage, hcloudAttacherImage, hcloudResizerImage, hcloudProvisionerImage, hcloudLivenessProbeImage} {
+	for _, wantImg := range []string{imgs["driver"], imgs["attacher"], imgs["resizer"], imgs["provisioner"], imgs["livenessprobe"]} {
 		if !strings.Contains(string(depJSON), wantImg) {
 			t.Errorf("controller deployment missing pinned image %q", wantImg)
 		}
@@ -234,7 +237,7 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 		t.Fatal("DaemonSet/hcloud-csi-node not created")
 	}
 	dsJSON, _ := json.Marshal(ds.Object)
-	for _, wantImg := range []string{hcloudDriverImage, hcloudRegistrarImage, hcloudLivenessProbeImage} {
+	for _, wantImg := range []string{imgs["driver"], imgs["node_driver_registrar"], imgs["livenessprobe"]} {
 		if !strings.Contains(string(dsJSON), wantImg) {
 			t.Errorf("node daemonset missing pinned image %q", wantImg)
 		}
@@ -249,8 +252,8 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 		t.Fatalf("ClusterState.Storage missing hetzner: %+v", st.Storage)
 	}
 	hs := st.Storage[hi]
-	if !hs.Ready || hs.FS != "ext4" || hs.Endpoint != "https://10.0.2.2:8443/v1" || hs.CA != caPEM || hs.SecretHash != tok1HashLiteral {
-		t.Errorf("ClusterState hetzner = %+v, want Ready=true FS=ext4 Endpoint=https://10.0.2.2:8443/v1 SecretHash=%s", hs, tok1HashLiteral)
+	if !hs.Ready || hs.FS != "ext4" || hs.Endpoint != "https://10.0.2.2:8443/v1" || hs.CA != caPEM || hs.SecretHash != tok1HashLiteral || hs.Version != testHCloudCSIVersion || len(hs.Images) != 6 {
+		t.Errorf("ClusterState hetzner = %+v, want Ready=true FS=ext4 Endpoint=https://10.0.2.2:8443/v1 SecretHash=%s Version=%s", hs, tok1HashLiteral, testHCloudCSIVersion)
 	}
 
 	if err := b.ReconcileStorage(t.Context(), cfg, nil); err != nil {
@@ -270,6 +273,8 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 				Endpoint:    "https://10.0.2.2:8443/v1",
 				SecretHash:  hash2,
 				Credentials: map[string]string{"token": tok2},
+				Version:     testHCloudCSIVersion,
+				Images:      testHCloudImages(),
 			},
 		},
 	}
@@ -294,6 +299,42 @@ func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) 
 	hi2 := slices.IndexFunc(st2.Storage, func(x model.StorageState) bool { return x.Name == "hetzner" })
 	if hi2 < 0 || !st2.Storage[hi2].Ready || st2.Storage[hi2].SecretHash != hash2 || st2.Storage[hi2].FS != "xfs" || st2.Storage[hi2].CA != "" {
 		t.Errorf("ClusterState after rotation = %+v", st2.Storage)
+	}
+}
+
+func TestReconcileStorageRefusesMissingOrUnpinnedHCloudCSIImages(t *testing.T) {
+	t.Parallel()
+	s, b := newFakeClusterServer(t)
+
+	missing := testHCloudImages()
+	delete(missing, "livenessprobe")
+	unpinned := testHCloudImages()
+	unpinned["driver"] = "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0"
+
+	for name, imgs := range map[string]map[string]string{
+		"nil":      nil,
+		"missing":  missing,
+		"unpinned": unpinned,
+	} {
+		err := b.ReconcileStorage(t.Context(), model.StorageConfig{
+			Default: "local",
+			Backends: []model.StorageBackend{
+				{Name: "local"},
+				{
+					Name:        "hetzner",
+					FS:          "ext4",
+					Credentials: map[string]string{"token": "tok"},
+					Version:     testHCloudCSIVersion,
+					Images:      imgs,
+				},
+			},
+		}, nil)
+		if err == nil {
+			t.Errorf("%s: ReconcileStorage succeeded, want refusal for invalid images", name)
+		}
+	}
+	if len(s.keys()) != 0 {
+		t.Errorf("refused ReconcileStorage created objects: %v", s.keys())
 	}
 }
 
@@ -352,6 +393,8 @@ func TestReconcileStorageHetznerCrashLoopFailsFastWithoutTokenLeak(t *testing.T)
 				FS:          "ext4",
 				SecretHash:  hash,
 				Credentials: map[string]string{"token": secretTok},
+				Version:     testHCloudCSIVersion,
+				Images:      testHCloudImages(),
 			},
 		},
 	}, nil)
@@ -381,6 +424,8 @@ func TestReconcileStorageHetznerRemovalGuardsAndOrderedTeardown(t *testing.T) {
 				Endpoint:    "https://10.0.2.2:8443/v1",
 				CA:          caPEM,
 				Credentials: map[string]string{"token": "tok"},
+				Version:     testHCloudCSIVersion,
+				Images:      testHCloudImages(),
 			},
 		},
 	}, nil); err != nil {
@@ -554,7 +599,7 @@ func TestReconcileStoragePartialTeardownRecoveryAndForeignOwnershipGuard(t *test
 
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
 		Default:  "local",
-		Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}}},
+		Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}, Version: testHCloudCSIVersion, Images: testHCloudImages()}},
 	}, nil); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
@@ -626,7 +671,7 @@ func TestReconcileStoragePartialTeardownRecoveryAndForeignOwnershipGuard(t *test
 	}})
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
 		Default:  "local",
-		Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}}},
+		Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}, Version: testHCloudCSIVersion, Images: testHCloudImages()}},
 	}, nil); err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
 		t.Fatalf("enable with foreign StorageClass = %v, want not managed error", err)
 	}
@@ -815,6 +860,8 @@ func TestReconcileStorageVerifiesHetznerTokenBeforeMutatingCluster(t *testing.T)
 			Endpoint:    srv.URL + "/v1",
 			CA:          caPEM,
 			Credentials: map[string]string{"token": wrongTok},
+			Version:     testHCloudCSIVersion,
+			Images:      testHCloudImages(),
 		}},
 	}, func(p orchestrator.Progress) {
 		if strings.Contains(p.State, "verifying credentials") {
@@ -841,6 +888,8 @@ func TestReconcileStorageVerifiesHetznerTokenBeforeMutatingCluster(t *testing.T)
 			FS:          "ext4",
 			Endpoint:    "https://user:secretpass@127.0.0.1:443/v1",
 			Credentials: map[string]string{"token": validTok},
+			Version:     testHCloudCSIVersion,
+			Images:      testHCloudImages(),
 		}},
 	}, nil)
 	if err == nil || strings.Contains(err.Error(), "secretpass") {
@@ -856,6 +905,8 @@ func TestReconcileStorageVerifiesHetznerTokenBeforeMutatingCluster(t *testing.T)
 			Endpoint:    srv.URL + "/v1",
 			CA:          caPEM,
 			Credentials: map[string]string{"token": validTok},
+			Version:     testHCloudCSIVersion,
+			Images:      testHCloudImages(),
 		}},
 	}, nil); err == nil || !strings.Contains(err.Error(), "302") {
 		t.Fatalf("ReconcileStorage(302 redirect) = %v, want HTTP 302 refusal", err)
@@ -870,6 +921,8 @@ func TestReconcileStorageVerifiesHetznerTokenBeforeMutatingCluster(t *testing.T)
 			Endpoint:    srv.URL + "/v1",
 			CA:          caPEM,
 			Credentials: map[string]string{"token": validTok},
+			Version:     testHCloudCSIVersion,
+			Images:      testHCloudImages(),
 		}},
 	}, nil); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("ReconcileStorage(500) = %v, want HTTP 500 refusal", err)
@@ -883,6 +936,8 @@ func TestReconcileStorageVerifiesHetznerTokenBeforeMutatingCluster(t *testing.T)
 			FS:          "ext4",
 			Endpoint:    srv.URL + "/v1",
 			Credentials: map[string]string{"token": validTok},
+			Version:     testHCloudCSIVersion,
+			Images:      testHCloudImages(),
 		}},
 	}, nil)
 	if err == nil {
@@ -900,6 +955,8 @@ func TestReconcileStorageVerifiesHetznerTokenBeforeMutatingCluster(t *testing.T)
 			Endpoint:    srv.URL + "/v1",
 			CA:          caPEM,
 			Credentials: map[string]string{"token": validTok},
+			Version:     testHCloudCSIVersion,
+			Images:      testHCloudImages(),
 		}},
 	}, nil); err != nil {
 		t.Fatalf("ReconcileStorage(valid token + CA): %v", err)
@@ -983,6 +1040,8 @@ func TestReconcileStorageWaitsForOldControllerPodToDrain(t *testing.T) {
 			FS:          "ext4",
 			SecretHash:  newHash,
 			Credentials: map[string]string{"token": tok},
+			Version:     testHCloudCSIVersion,
+			Images:      testHCloudImages(),
 		}},
 	}, func(p orchestrator.Progress) {
 		if strings.Contains(p.State, "old controller pod") {
@@ -1010,6 +1069,8 @@ func TestReadHetznerStorageDetectsSecretAndCAMismatch(t *testing.T) {
 			Endpoint:    "https://10.0.2.2:8443/v1",
 			CA:          caPEM,
 			Credentials: map[string]string{"token": "tok1"},
+			Version:     testHCloudCSIVersion,
+			Images:      testHCloudImages(),
 		}},
 	}, nil); err != nil {
 		t.Fatalf("enable: %v", err)
@@ -1080,7 +1141,7 @@ func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
 		defer cancel()
 		cfg := model.StorageConfig{
 			Default:  "local",
-			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok1"}}},
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok1"}, Version: testHCloudCSIVersion, Images: testHCloudImages()}},
 		}
 		if err := b.ReconcileStorage(ctx, cfg, nil); err != nil {
 			t.Fatalf("enable beside foreign helm pods: %v", err)
@@ -1162,7 +1223,7 @@ func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
 
 		err := b.ReconcileStorage(t.Context(), model.StorageConfig{
 			Default:  "local",
-			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}}},
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}, Version: testHCloudCSIVersion, Images: testHCloudImages()}},
 		}, nil)
 		if err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
 			t.Fatalf("enable over partial-label foreign objects = %v, want not managed by moostack refusal", err)
@@ -1179,7 +1240,7 @@ func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
 
 		if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
 			Default:  "local",
-			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok1"}}},
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok1"}, Version: testHCloudCSIVersion, Images: testHCloudImages()}},
 		}, nil); err != nil {
 			t.Fatalf("initial enable: %v", err)
 		}
@@ -1196,7 +1257,7 @@ func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
 
 		err := b.ReconcileStorage(t.Context(), model.StorageConfig{
 			Default:  "local",
-			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "xfs", Credentials: map[string]string{"token": "tok1"}}},
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "xfs", Credentials: map[string]string{"token": "tok1"}, Version: testHCloudCSIVersion, Images: testHCloudImages()}},
 		}, nil)
 		if err == nil {
 			t.Fatal("expected fsType change to fail when moostack-system is unavailable")
@@ -1221,7 +1282,7 @@ func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
 		}})
 		err := b.ReconcileStorage(t.Context(), model.StorageConfig{
 			Default:  "local",
-			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}}},
+			Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "tok"}, Version: testHCloudCSIVersion, Images: testHCloudImages()}},
 		}, nil)
 		if err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
 			t.Fatalf("enable over late foreign Deployment = %v, want not managed by moostack refusal", err)
@@ -1262,7 +1323,7 @@ func TestReconcileStorageCleanupStateMachine(t *testing.T) {
 			}
 			cfg = model.StorageConfig{
 				Default:  "local",
-				Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: fs, Credentials: map[string]string{"token": fmt.Sprintf("tok-%d", step)}}},
+				Backends: []model.StorageBackend{{Name: "local"}, {Name: "hetzner", FS: fs, Credentials: map[string]string{"token": fmt.Sprintf("tok-%d", step)}, Version: testHCloudCSIVersion, Images: testHCloudImages()}},
 			}
 		} else {
 			cfg = model.StorageConfig{

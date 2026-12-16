@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	stdpath "path"
 	"slices"
 	"strconv"
@@ -259,11 +260,9 @@ const (
 	registryKeyFile    = "/etc/rancher/k3s/registry-client.key"
 	agentTokenFile     = "/var/lib/rancher/k3s/server/agent-token"
 	kubeletDropIn      = "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf"
+	k3sBinaryFile      = "/usr/local/bin/k3s"
+	k3sDownloadFile    = "/usr/local/bin/k3s.download"
 )
-
-var installScriptSHA256 = map[string]string{
-	"v1.37.2+k3s1": "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b",
-}
 
 const downloadLimits = "--max-time 600 --speed-limit 10240 --speed-time 60"
 
@@ -356,19 +355,63 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func installScript(version string, r role) (string, error) {
-	sum, ok := installScriptSHA256[version]
-	if !ok {
-		return "", fmt.Errorf("mooctl has no checksum of k3s %s's install script", version)
+func k3sBinaryAsset(arch string) (string, error) {
+	switch arch {
+	case "amd64":
+		return "k3s", nil
+	case "arm64":
+		return "k3s-arm64", nil
+	default:
+		return "", fmt.Errorf("k3s architecture %q is unsupported (expected amd64 or arm64)", arch)
 	}
+}
+
+func isValidK3sVersion(v string) bool {
+	if len(v) == 0 || len(v) > 128 || strings.Contains(v, "..") {
+		return false
+	}
+	c0 := v[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '+') {
+			return false
+		}
+	}
+	return true
+}
+
+func installScript(c Cluster, arch string, r role) (string, error) {
+	if !isValidK3sVersion(c.Version) {
+		return "", fmt.Errorf("k3s version %q is invalid", c.Version)
+	}
+	if !isSHA256Hex(c.InstallScriptSHA256) {
+		return "", fmt.Errorf("mooctl has no valid install script checksum for k3s %s", c.Version)
+	}
+	asset, err := k3sBinaryAsset(arch)
+	if err != nil {
+		return "", err
+	}
+	binSum := c.BinarySHA256[arch]
+	if !isSHA256Hex(binSum) {
+		return "", fmt.Errorf("mooctl has no valid %s binary checksum for k3s %s", arch, c.Version)
+	}
+	scriptURL := "https://raw.githubusercontent.com/k3s-io/k3s/" + c.Version + "/install.sh"
+	binaryURL := "https://github.com/k3s-io/k3s/releases/download/" + strings.ReplaceAll(url.PathEscape(c.Version), "+", "%2B") + "/" + asset
 	return fmt.Sprintf(`set -e
 script=$(mktemp)
-trap 'rm -f "$script"' EXIT
+trap 'rm -f "$script" %[8]s' EXIT
 trap 'exit 143' INT TERM
-curl -sfL --retry 3 %s -o "$script" %s
-echo "%s  $script" | sha256sum -c --quiet
-INSTALL_K3S_VERSION=%s INSTALL_K3S_EXEC=%s INSTALL_K3S_SKIP_START=%t sh "$script"`,
-		downloadLimits, shellQuote("https://raw.githubusercontent.com/k3s-io/k3s/"+version+"/install.sh"), sum, shellQuote(version), r.exec, !r.controlPlane), nil
+curl -sfL --retry 3 %[1]s -o "$script" %[2]s
+echo "%[3]s  $script" | sha256sum -c --quiet
+curl -sfL --retry 3 %[1]s -o %[8]s %[4]s
+echo "%[5]s  %[8]s" | sha256sum -c --quiet
+chmod 755 %[8]s
+mv %[8]s /usr/local/bin/k3s
+INSTALL_K3S_SKIP_DOWNLOAD=binary INSTALL_K3S_VERSION=%[6]s INSTALL_K3S_EXEC=%[7]s INSTALL_K3S_SKIP_START=%[9]t sh "$script"`,
+		downloadLimits, shellQuote(scriptURL), c.InstallScriptSHA256, shellQuote(binaryURL), binSum, shellQuote(c.Version), r.exec, k3sDownloadFile, !r.controlPlane), nil
 }
 
 const downloadedScript = `i=0
@@ -393,7 +436,7 @@ func reachScript(addr netip.Addr) string {
 }
 
 func uninstallScript(r role) string {
-	files := []string{configFile, registriesFile, registryCACertFile, registryCertFile, registryKeyFile, dropIn(r), kubeletDropIn}
+	files := []string{k3sBinaryFile, k3sDownloadFile, configFile, registriesFile, registryCACertFile, registryCertFile, registryKeyFile, dropIn(r), kubeletDropIn}
 	dirs := []string{"/etc/rancher/k3s", "/etc/rancher", "/etc/systemd/system/" + r.service + ".service.d"}
 	if r.controlPlane {
 		files = append(files, autoDeployFiles()...)
@@ -445,7 +488,7 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 		files = append(files,
 			file{autoDeployFile(manifestSystem), systemObjects(n.PrivateAddress)},
 			file{autoDeployFile(manifestTraefikConfig), traefikConfig()},
-			file{autoDeployFile(manifestCertManager), certManager()},
+			file{autoDeployFile(manifestCertManager), certManager(c.CertManager)},
 			file{autoDeployFile(manifestIssuer), issuerManifest(c, public(n.PublicAddress))},
 			file{autoDeployFile(manifestAddresses), addressObjects(c, n.PublicAddress, nil)},
 		)
@@ -522,8 +565,16 @@ func (b *Backend) preflight(ctx context.Context, host orchestrator.Host, want or
 		return model.Node{}, err
 	}
 	c := b.clusterSnapshot()
-	if _, err := installScript(c.Version, r); err != nil {
-		return model.Node{}, err
+	if !isValidK3sVersion(c.Version) {
+		return model.Node{}, fmt.Errorf("k3s version %q is invalid", c.Version)
+	}
+	if !isSHA256Hex(c.InstallScriptSHA256) {
+		return model.Node{}, fmt.Errorf("mooctl has no valid install script checksum for k3s %s", c.Version)
+	}
+	if want.ControlPlane {
+		if err := c.CertManager.Validate(); err != nil {
+			return model.Node{}, err
+		}
 	}
 	out, err := host.Run(ctx, factsScript, nil)
 	if err != nil {
@@ -535,6 +586,9 @@ func (b *Backend) preflight(ctx context.Context, host orchestrator.Host, want or
 	}
 	if err := f.check(r); err != nil {
 		return model.Node{}, fmt.Errorf("it can't be a %s: %w", r, err)
+	}
+	if _, err := installScript(c, f.architecture, r); err != nil {
+		return model.Node{}, err
 	}
 	private, err := f.privateAddress(want.PrivateAddress)
 	if err != nil {
@@ -621,22 +675,27 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 			return errors.New("registry TLS credentials are required")
 		}
 	}
-	script, err := installScript(c.Version, r)
+	cp, at := b.controlPlane()
+	if n.ControlPlane && cp != nil {
+		return errors.New("the cluster has a control plane already")
+	}
+	if !n.ControlPlane && cp == nil {
+		return errNoControlPlane
+	}
+	if n.ControlPlane {
+		if err := c.CertManager.Validate(); err != nil {
+			return err
+		}
+	}
+	script, err := installScript(c, n.Architecture, r)
 	if err != nil {
 		return err
 	}
-	cp, at := b.controlPlane()
 	var token string
 	var a *api
 	if n.ControlPlane {
-		if cp != nil {
-			return errors.New("the cluster has a control plane already")
-		}
 		token, at = rand.Text(), n.PrivateAddress
 	} else {
-		if cp == nil {
-			return errNoControlPlane
-		}
 		if c.Registry != "" && !at.Is4() {
 			return fmt.Errorf("%q isn't an IPv4 control-plane address", at)
 		}

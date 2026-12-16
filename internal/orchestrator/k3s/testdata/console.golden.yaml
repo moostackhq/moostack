@@ -7,6 +7,7 @@ metadata:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+    app.kubernetes.io/version: v0.1.0
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -16,6 +17,7 @@ metadata:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+    app.kubernetes.io/version: v0.1.0
 rules:
   - apiGroups: [""]
     resources: [pods, namespaces, replicationcontrollers, nodes, configmaps]
@@ -41,6 +43,7 @@ metadata:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+    app.kubernetes.io/version: v0.1.0
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -59,6 +62,7 @@ metadata:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+    app.kubernetes.io/version: v0.1.0
 spec:
   replicas: 1
   strategy:
@@ -72,6 +76,7 @@ spec:
         app.kubernetes.io/managed-by: moostack
         app.kubernetes.io/name: console
         app.kubernetes.io/part-of: moostack
+        app.kubernetes.io/version: v0.1.0
     spec:
       serviceAccountName: console
       nodeSelector:
@@ -113,6 +118,7 @@ metadata:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+    app.kubernetes.io/version: v0.1.0
 spec:
   selector:
     app.kubernetes.io/name: console
@@ -130,6 +136,7 @@ metadata:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+    app.kubernetes.io/version: v0.1.0
 spec:
   entryPoints: [websecure]
   routes:

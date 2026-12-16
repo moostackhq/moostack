@@ -192,7 +192,7 @@ func consoleBackend(t *testing.T) *k3s.Backend {
 	t.Helper()
 	ctx := context.Background()
 	name := unique("console-sa")
-	manifest := k3s.ConsoleObjects("example.test/console:1", []netip.Addr{netip.MustParseAddr("10.0.0.2")})
+	manifest := k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console:1"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})
 	parsed := consoleClusterRoleRules(t, manifest)
 	rules := make([]rbacv1.PolicyRule, len(parsed))
 	for i, r := range parsed {
@@ -1247,7 +1247,7 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("console-rbac")
-	manifest := k3s.ConsoleObjects("example.test/console:1", []netip.Addr{netip.MustParseAddr("10.0.0.2")})
+	manifest := k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console:1"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})
 	parsed := consoleClusterRoleRules(t, manifest)
 	rules := make([]rbacv1.PolicyRule, len(parsed))
 	for i, r := range parsed {

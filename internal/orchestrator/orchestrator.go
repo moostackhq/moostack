@@ -50,7 +50,7 @@ type Orchestrator interface {
 	RemoveNode(ctx context.Context, name string, host Host, o RemoveOptions, tell func(Progress)) error
 	Uninstall(ctx context.Context, host Host, n model.Node) error
 
-	RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(Progress)) error
+	RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(Progress)) error
 	ConsoleToken(ctx context.Context) (string, error)
 	ServeConsoleAt(ctx context.Context, host string) error
 	ServeDefaultHostsUnder(ctx context.Context, domain string) error

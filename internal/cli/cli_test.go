@@ -118,7 +118,7 @@ func TestClusterInitCreatesTheDirectoryStoreAndFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Cluster.Ref != "acme/prod" || d.Cluster.Engine != defaultEngine() || d.Cluster.ACME.Email != "op@example.com" {
+	if d.Cluster.Ref != "acme/prod" || !d.Cluster.Engine.Equal(defaultEngine()) || d.Cluster.ACME.Email != "op@example.com" {
 		t.Errorf("cluster = %+v", d.Cluster)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "secrets")); !os.IsNotExist(err) {

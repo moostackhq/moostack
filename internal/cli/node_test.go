@@ -134,7 +134,7 @@ func TestNodeAddMakesTheFirstTheControlPlaneAndJoinsTheOthers(t *testing.T) {
 	if !h1.zot || h2.zot {
 		t.Errorf("zot on h1 %v, on h2 %v", h1.zot, h2.zot)
 	}
-	if !c.ran("root@h1", "set -e\ncurl ") {
+	if !c.ran("root@h1", "zot serve") {
 		t.Error("zot's install didn't run on the control plane")
 	}
 	asked := []orchestrator.NodeRequest{
@@ -609,10 +609,20 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 	files := func(release string) []string {
 		return []string{github + release + "/sha256sums.txt", github + release + "/console-linux-amd64.tar"}
 	}
+	loadedCat, err := loadActiveCatalog(Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultConsoleVer := loadedCat.Catalog.Components.Console.Default
+	defaultConsoleEntry, err := loadedCat.Catalog.Console(defaultConsoleVer, "v0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, c := range map[string]struct {
-		info *buildinfo.Info
-		set  bool
-		want []string
+		info    *buildinfo.Info
+		set     bool
+		want    []string
+		wantOCI bool
 	}{
 		"ci edge build": {
 			info: &buildinfo.Info{Version: "edge", Channel: buildinfo.ChannelEdge, Commit: built, Release: true},
@@ -623,16 +633,16 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 			want: files("edge"),
 		},
 		"local dev build with vcs commit": {
-			info: &buildinfo.Info{Version: "dev", Channel: buildinfo.ChannelDev, Commit: built, Release: false},
-			want: files("edge"),
+			info:    &buildinfo.Info{Version: "dev", Channel: buildinfo.ChannelDev, Commit: built, Release: false},
+			wantOCI: true,
 		},
 		"tagged release build": {
-			info: &buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Commit: built, Release: true},
-			want: files("edge"),
+			info:    &buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Commit: built, Release: true},
+			wantOCI: true,
 		},
 		"built from none": {
-			info: &buildinfo.Info{Version: "dev", Channel: buildinfo.ChannelDev},
-			want: files("edge"),
+			info:    &buildinfo.Info{Version: "dev", Channel: buildinfo.ChannelDev},
+			wantOCI: true,
 		},
 		"ci edge build, a release URL set": {
 			info: &buildinfo.Info{Version: "edge", Channel: buildinfo.ChannelEdge, Commit: built, Release: true},
@@ -669,6 +679,15 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 			mustRun(t, fake, home, "cluster", "node-add", "root@h1")
 			if !slices.Equal(asked, c.want) {
 				t.Errorf("node-add downloaded %v from GitHub, want %v", asked, c.want)
+			}
+			if c.wantOCI {
+				if got := fake.downloads.Load(); got != 0 {
+					t.Errorf("OCI track downloaded %d files, want 0", got)
+				}
+				if fake.consoleRuns != defaultConsoleEntry.Image {
+					t.Errorf("console image = %q, want catalog OCI image %q", fake.consoleRuns, defaultConsoleEntry.Image)
+				}
+				return
 			}
 			if got := fake.downloads.Load(); got != 2 {
 				t.Errorf("node-add downloaded %d files of the release, want 2", got)
@@ -1343,7 +1362,14 @@ func TestAnOrchestratorThatFailsWithoutTellingThatItUninstallsStopsTheRegistrysI
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node, modelNode(node), pki)
+		zotPin := clusterdir.ZotState{
+			Version: "v2.1.15",
+			SHA256: map[string]string{
+				"amd64": "4a969bbef9351e840f513d8274d3bd7f9aa3b219225e17ac21e330c9d1b64246",
+				"arm64": "976fa96494954eb4d0557953878a5d6218a1736b17420856862141a8584da8ef",
+			},
+		}
+		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node, modelNode(node), pki, zotPin)
 		done <- err
 	}()
 	select {

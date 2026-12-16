@@ -503,7 +503,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 		starts("Remove", orchestrator.Removing)
 		told = nil
-		if err := o.RunConsole(within(t), "example.test/"+unique("console")+":1", nil, tell); err != nil {
+		if err := o.RunConsole(within(t), model.ConsoleSpec{Image: "example.test/" + unique("console") + ":1"}, nil, tell); err != nil {
 			t.Fatalf("RunConsole: %v", err)
 		}
 		starts("RunConsole", orchestrator.WaitingForConsole)
@@ -655,7 +655,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			"Apps":           apps,
 			"Running":        all,
 			"Nodes":          nodes,
-			"RunConsole":     o.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}),
+			"RunConsole":     o.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:1"}, nil, func(orchestrator.Progress) {}),
 			"ConsoleToken":   token,
 		} {
 			if err == nil {
@@ -1993,7 +1993,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("the console runs from its image, as none of the apps, and issues a token", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		image := "example.test/" + unique("console") + ":1"
-		if err := o.RunConsole(within(t), image, nil, func(orchestrator.Progress) {}); err != nil {
+		if err := o.RunConsole(within(t), model.ConsoleSpec{Image: image}, nil, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("RunConsole: %v", err)
 		}
 		all, err := o.Running(within(t))
@@ -2012,7 +2012,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 	t.Run("the console is served at a host and no longer, and goes on running", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		image := "example.test/" + unique("console") + ":1"
-		if err := o.RunConsole(within(t), image, nil, func(orchestrator.Progress) {}); err != nil {
+		if err := o.RunConsole(within(t), model.ConsoleSpec{Image: image}, nil, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("RunConsole: %v", err)
 		}
 		runs := func() bool {
@@ -2405,9 +2405,14 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("ended ReconcileFeatures mutated ClusterState from %+v to %+v", initial, afterEnded)
 		}
 
+		wantMetrics := model.ClusterFeatures{
+			MetricsServer:        true,
+			MetricsServerVersion: "v0.9.0",
+			MetricsServerImage:   "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0",
+		}
 		if !o.Capabilities().MetricsServer {
 			told := false
-			if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) { told = true }); err == nil || told {
+			if err := o.ReconcileFeatures(within(t), wantMetrics, func(orchestrator.Progress) { told = true }); err == nil || told {
 				t.Errorf("ReconcileFeatures(MetricsServer: true) without capability = %v (told=%t), want error without telling", err, told)
 			}
 			return
@@ -2421,8 +2426,13 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			}
 		})
 
+		toldUnpinned := false
+		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0"}, func(orchestrator.Progress) { toldUnpinned = true }); err == nil || toldUnpinned {
+			t.Errorf("ReconcileFeatures(unpinned image) = %v (told=%t), want refusal without telling", err, toldUnpinned)
+		}
+
 		var enableEvents []orchestrator.Progress
-		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true}, func(p orchestrator.Progress) {
+		if err := o.ReconcileFeatures(within(t), wantMetrics, func(p orchestrator.Progress) {
 			enableEvents = append(enableEvents, p)
 		}); err != nil {
 			t.Fatalf("ReconcileFeatures(enable): %v", err)
@@ -2432,10 +2442,10 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err != nil {
 			t.Fatalf("ClusterState after enable: %v", err)
 		}
-		if !st.Features.MetricsServer {
-			t.Error("ClusterState().Features.MetricsServer = false after enable, want true")
+		if !st.Features.MetricsServer || st.Features.MetricsServerVersion != wantMetrics.MetricsServerVersion || st.Features.MetricsServerImage != wantMetrics.MetricsServerImage {
+			t.Errorf("ClusterState().Features = %+v, want %+v", st.Features, wantMetrics)
 		}
-		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) {}); err != nil {
+		if err := o.ReconcileFeatures(within(t), wantMetrics, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("ReconcileFeatures(re-enable): %v", err)
 		}
 
@@ -2450,8 +2460,8 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err != nil {
 			t.Fatalf("ClusterState after disable: %v", err)
 		}
-		if st.Features.MetricsServer {
-			t.Error("ClusterState().Features.MetricsServer = true after disable, want false")
+		if st.Features.MetricsServer || st.Features.MetricsServerVersion != "" || st.Features.MetricsServerImage != "" {
+			t.Errorf("ClusterState().Features = %+v after disable, want zero", st.Features)
 		}
 		toldRedisable := false
 		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: false}, func(orchestrator.Progress) { toldRedisable = true }); err != nil || toldRedisable {

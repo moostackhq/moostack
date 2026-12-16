@@ -26,6 +26,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/moostackhq/moostack/internal/catalog"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
@@ -110,8 +111,46 @@ func CheckName(name string) error {
 
 // Engine identifies the cluster engine and its pinned version.
 type Engine struct {
-	Type    string `yaml:"type"`
-	Version string `yaml:"version"`
+	Type                string            `yaml:"type"`
+	Version             string            `yaml:"version"`
+	InstallScriptSHA256 string            `yaml:"install_script_sha256,omitempty"`
+	SHA256              map[string]string `yaml:"sha256,omitempty"`
+}
+
+func (e Engine) HasPin() bool {
+	return e.InstallScriptSHA256 != "" || len(e.SHA256) > 0
+}
+
+func (e Engine) Equal(other Engine) bool {
+	return e.Type == other.Type &&
+		e.Version == other.Version &&
+		e.InstallScriptSHA256 == other.InstallScriptSHA256 &&
+		maps.Equal(e.SHA256, other.SHA256)
+}
+
+func (e Engine) SameVersion(other Engine) bool {
+	return e.Type == other.Type && e.Version == other.Version
+}
+
+func (e Engine) MatchesProvisioned(provisioned Engine) bool {
+	if !e.SameVersion(provisioned) {
+		return false
+	}
+	if !provisioned.HasPin() {
+		return true
+	}
+	if e.InstallScriptSHA256 != "" && e.InstallScriptSHA256 != provisioned.InstallScriptSHA256 {
+		return false
+	}
+	if len(e.SHA256) > 0 && !maps.Equal(e.SHA256, provisioned.SHA256) {
+		return false
+	}
+	return true
+}
+
+func (e Engine) Clone() Engine {
+	e.SHA256 = maps.Clone(e.SHA256)
+	return e
 }
 
 // ACME holds the cluster's ACME certificate issuer settings.
@@ -239,22 +278,24 @@ func (s Storage) Equal(other Storage) bool {
 
 // Cluster is what the cluster file holds.
 type Cluster struct {
-	Ref      string
-	Engine   Engine
-	Domain   string
-	ACME     ACME
-	Nodes    map[string]DeclaredNode
-	Features Features
-	Storage  Storage
+	Ref        string
+	Engine     Engine
+	Domain     string
+	ACME       ACME
+	Nodes      map[string]DeclaredNode
+	Features   Features
+	Storage    Storage
+	Components ClusterComponents
 }
 
 func (c Cluster) Equal(other Cluster) bool {
 	return c.Ref == other.Ref &&
-		c.Engine == other.Engine &&
+		c.Engine.Equal(other.Engine) &&
 		c.Domain == other.Domain &&
 		c.ACME == other.ACME &&
 		c.Features == other.Features &&
 		c.Storage.Equal(other.Storage) &&
+		c.Components.Equal(other.Components) &&
 		maps.Equal(c.Nodes, other.Nodes)
 }
 
@@ -270,6 +311,22 @@ func checkEngine(e Engine) error {
 	}
 	if !utf8.ValidString(e.Version) {
 		return errors.New("engine: version: must be valid UTF-8")
+	}
+	hasScript := e.InstallScriptSHA256 != ""
+	hasSums := len(e.SHA256) > 0
+	if hasScript || hasSums {
+		if !hasScript {
+			return errors.New("engine: install_script_sha256 is required when sha256 is set")
+		}
+		if !hasSums {
+			return errors.New("engine: sha256 is required when install_script_sha256 is set")
+		}
+		if !catalog.IsSHA256Hex(e.InstallScriptSHA256) {
+			return fmt.Errorf("engine: install_script_sha256: %q must be 64 lowercase hex characters", e.InstallScriptSHA256)
+		}
+		if err := checkArchSHA256(e.SHA256); err != nil {
+			return fmt.Errorf("engine: %w", err)
+		}
 	}
 	return nil
 }
@@ -322,6 +379,7 @@ func (c Cluster) checked() (Cluster, error) {
 	if err := checkEngine(c.Engine); err != nil {
 		return c, err
 	}
+	c.Engine = c.Engine.Clone()
 	if c.Domain != "" {
 		if err := CheckDomain(c.Domain); err != nil {
 			return c, fmt.Errorf("domain: %w", err)
@@ -359,6 +417,11 @@ func (c Cluster) checked() (Cluster, error) {
 		return c, err
 	}
 	c.Storage = storage
+	components, err := checkClusterComponents(c.Components, c.Features, c.Storage)
+	if err != nil {
+		return c, err
+	}
+	c.Components = components
 	return c, nil
 }
 
@@ -771,8 +834,10 @@ func (n *strictInt) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type engineFile struct {
-	Type    strictString `yaml:"type"`
-	Version strictString `yaml:"version"`
+	Type                strictString            `yaml:"type"`
+	Version             strictString            `yaml:"version"`
+	InstallScriptSHA256 strictString            `yaml:"install_script_sha256"`
+	SHA256              map[string]strictString `yaml:"sha256"`
 }
 
 type acmeFile struct {
@@ -807,14 +872,15 @@ type storageFile struct {
 }
 
 type clusterFile struct {
-	Version  yaml.Node                    `yaml:"version"`
-	Ref      strictString                 `yaml:"ref"`
-	Engine   *engineFile                  `yaml:"engine"`
-	Domain   strictString                 `yaml:"domain"`
-	ACME     *acmeFile                    `yaml:"acme"`
-	Nodes    map[string]*declaredNodeFile `yaml:"nodes"`
-	Features *featuresFile                `yaml:"features"`
-	Storage  *storageFile                 `yaml:"storage"`
+	Version    yaml.Node                    `yaml:"version"`
+	Ref        strictString                 `yaml:"ref"`
+	Engine     *engineFile                  `yaml:"engine"`
+	Domain     strictString                 `yaml:"domain"`
+	ACME       *acmeFile                    `yaml:"acme"`
+	Nodes      map[string]*declaredNodeFile `yaml:"nodes"`
+	Features   *featuresFile                `yaml:"features"`
+	Storage    *storageFile                 `yaml:"storage"`
+	Components *clusterComponentsFile       `yaml:"components"`
 }
 
 // ParseCluster decodes and validates a cluster file.
@@ -834,9 +900,17 @@ func parseCluster(data []byte) (Cluster, error) {
 		Ref: f.Ref.value,
 	}
 	if f.Engine != nil {
+		if f.Engine.InstallScriptSHA256.set && f.Engine.InstallScriptSHA256.value == "" {
+			return Cluster{}, errors.New("engine: install_script_sha256: must not be empty")
+		}
+		if f.Engine.SHA256 != nil && len(f.Engine.SHA256) == 0 {
+			return Cluster{}, errors.New("engine: sha256: must not be empty")
+		}
 		c.Engine = Engine{
-			Type:    f.Engine.Type.value,
-			Version: f.Engine.Version.value,
+			Type:                f.Engine.Type.value,
+			Version:             f.Engine.Version.value,
+			InstallScriptSHA256: f.Engine.InstallScriptSHA256.value,
+			SHA256:              decodeStrictStringMap(f.Engine.SHA256),
 		}
 	}
 	if f.Domain.set {
@@ -911,6 +985,13 @@ func parseCluster(data []byte) (Cluster, error) {
 			}
 		}
 	}
+	if f.Components != nil {
+		comps, err := parseClusterComponents(f.Components)
+		if err != nil {
+			return Cluster{}, err
+		}
+		c.Components = comps
+	}
 	return c.checked()
 }
 
@@ -960,6 +1041,12 @@ func engineNode(e Engine) *yaml.Node {
 	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	mapAppend(m, "type", stringNode(e.Type))
 	mapAppend(m, "version", stringNode(e.Version))
+	if e.InstallScriptSHA256 != "" {
+		mapAppend(m, "install_script_sha256", stringNode(e.InstallScriptSHA256))
+	}
+	if len(e.SHA256) > 0 {
+		mapAppend(m, "sha256", sha256MapNode(e.SHA256))
+	}
 	return m
 }
 
@@ -1040,6 +1127,9 @@ func marshalCluster(c Cluster) ([]byte, error) {
 			mapAppend(sm, "hetzner", hm)
 		}
 		mapAppend(root, "storage", sm)
+	}
+	if !c.Components.IsZero() {
+		mapAppend(root, "components", clusterComponentsNode(c.Components))
 	}
 	doc := &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
 	return encodeYAMLNode(doc)

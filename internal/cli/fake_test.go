@@ -339,8 +339,8 @@ func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host
 	return o.uninstalled(host)
 }
 
-func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
-	o.called("RunConsole %s", image)
+func (o *fakeOrchestrator) RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
+	o.called("RunConsole %s", console.Image)
 	if o.onRunConsole != nil {
 		o.onRunConsole()
 	}
@@ -352,12 +352,12 @@ func (o *fakeOrchestrator) RunConsole(ctx context.Context, image string, address
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: "waiting for the cluster to start it"})
 		return errors.New("the console isn't ready: deployment console: 0 of 1 replicas are updated and available")
 	}
-	if err := o.Fake.RunConsole(ctx, image, addresses, tell); err != nil {
+	if err := o.Fake.RunConsole(ctx, console, addresses, tell); err != nil {
 		return err
 	}
 	o.c.mu.Lock()
 	defer o.c.mu.Unlock()
-	o.c.consoleRuns, o.c.consoleAt = image, nil
+	o.c.consoleRuns, o.c.consoleAt = console.Image, nil
 	for _, a := range addresses {
 		o.c.consoleAt = append(o.c.consoleAt, a.String())
 	}
@@ -410,7 +410,7 @@ func (o *fakeOrchestrator) ReconcileStorage(ctx context.Context, want model.Stor
 }
 
 func (c *fakeCluster) stopConsole() {
-	c.orch.Fake.RunConsole(context.Background(), "", nil, func(orchestrator.Progress) {})
+	c.orch.Fake.RunConsole(context.Background(), model.ConsoleSpec{}, nil, func(orchestrator.Progress) {})
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.consoleRuns = ""

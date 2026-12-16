@@ -2,10 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -159,6 +161,7 @@ func resolveClusterStorageSecrets(
 	cmd *cli.Command,
 	d *clusterdir.Dir,
 	storage clusterdir.Storage,
+	hcPin *clusterdir.HetznerCSIState,
 ) (cfg model.StorageConfig, secretRel, secretPath string, rawBefore []byte, hadFile bool, err error) {
 	cfg = model.StorageConfig{
 		Default:  storage.EffectiveDefault(),
@@ -205,14 +208,19 @@ func resolveClusterStorageSecrets(
 	if sec.Value == "" {
 		return model.StorageConfig{}, "", "", nil, false, fmt.Errorf("secret %q in %s is empty", secretKey, resolved.relPath)
 	}
-	cfg.Backends = append(cfg.Backends, model.StorageBackend{
+	hb := model.StorageBackend{
 		Name:        "hetzner",
 		FS:          storage.Hetzner.EffectiveFS(),
 		Endpoint:    storage.Hetzner.Endpoint,
 		CA:          storage.Hetzner.CA,
 		SecretHash:  model.StorageSecretHash(sec.Value),
 		Credentials: map[string]string{"token": sec.Value},
-	})
+	}
+	if hcPin != nil {
+		hb.Version = hcPin.Version
+		hb.Images = hcPin.Images.ToMap()
+	}
+	cfg.Backends = append(cfg.Backends, hb)
 	return cfg, resolved.relPath, resolved.path, rawBefore, true, nil
 }
 
@@ -232,6 +240,7 @@ func buildStoragePlan(
 	liveState model.ClusterState,
 	hasLive bool,
 	secretNotice string,
+	forcePinReconcile bool,
 ) (*plannedStorageChange, error) {
 	liveHetzner, hasLiveHetzner := model.StorageState{}, false
 	if hasLive {
@@ -319,6 +328,16 @@ func buildStoragePlan(
 		if liveHetzner.SecretHash != hb.SecretHash {
 			needsReconcile = true
 			lines = append(lines, "~ hetzner: token updated")
+		}
+		liveHasPins := liveHetzner.Version != "" || len(liveHetzner.Images) > 0
+		if hb.Version != "" && (liveHasPins || forcePinReconcile) {
+			if !sameLiveComponentVersion(liveHetzner.Version, hb.Version) {
+				needsReconcile = true
+				lines = append(lines, fmt.Sprintf("~ hetzner_csi: %s -> %s", cmp.Or(liveHetzner.Version, "unknown"), hb.Version))
+			} else if len(hb.Images) > 0 && !maps.Equal(liveHetzner.Images, hb.Images) {
+				needsReconcile = true
+				lines = append(lines, fmt.Sprintf("~ hetzner_csi: %s (images updated)", hb.Version))
+			}
 		}
 		if secretNotice != "" && (needsReconcile || len(lines) > 0) {
 			lines = append(lines, secretNotice)
@@ -487,7 +506,7 @@ func clusterStorageSetHetzner(ctx context.Context, env Env, cmd *cli.Command) er
 	})
 	defer stop()
 
-	d, state, _, err := prepareStorageShortcut(ctx, env, cmd, r)
+	d, state, hasState, err := prepareStorageShortcut(ctx, env, cmd, r)
 	if err != nil {
 		return err
 	}
@@ -601,11 +620,20 @@ func clusterStorageSetHetzner(ctx context.Context, env Env, cmd *cli.Command) er
 		}
 		return fmt.Errorf("reading cluster state: %w", err)
 	}
-	if err := checkLiveNonStorageDrift(d, state.Nodes, liveState); err != nil {
+	if err := checkLiveNonStorageDrift(d, state, liveState); err != nil {
 		connecting.Fail()
 		return err
 	}
 	connecting.Done()
+
+	wantCluster := d.Cluster
+	wantCluster.Storage = wantStorage
+	wantPins, err := loadAndResolveClusterPins(env, wantCluster, state, hasState)
+	if err != nil {
+		return err
+	}
+	beforeHetznerCSI := d.Cluster.Components.HetznerCSI.Clone()
+	beforeStateHetznerCSI := state.Components.HetznerCSI.Clone()
 
 	storeResolved, storeExists, err := clusterSecretStorePath(d)
 	if err != nil {
@@ -665,22 +693,24 @@ func clusterStorageSetHetzner(ctx context.Context, env Env, cmd *cli.Command) er
 		secretNotice = fmt.Sprintf("Secret store: %s (%s, will create store)", storeResolved.relPath, tokenKey)
 	}
 
+	hb := model.StorageBackend{
+		Name:        "hetzner",
+		FS:          wantHetzner.FS,
+		Endpoint:    wantHetzner.Endpoint,
+		CA:          wantHetzner.CA,
+		SecretHash:  model.StorageSecretHash(tokenValue),
+		Credentials: map[string]string{"token": tokenValue},
+	}
+	if wantPins.HetznerCSI != nil {
+		hb.Version = wantPins.HetznerCSI.Version
+		hb.Images = wantPins.HetznerCSI.Images.ToMap()
+	}
 	desiredCfg := model.StorageConfig{
-		Default: wantStorage.EffectiveDefault(),
-		Backends: []model.StorageBackend{
-			{Name: "local"},
-			{
-				Name:        "hetzner",
-				FS:          wantHetzner.FS,
-				Endpoint:    wantHetzner.Endpoint,
-				CA:          wantHetzner.CA,
-				SecretHash:  model.StorageSecretHash(tokenValue),
-				Credentials: map[string]string{"token": tokenValue},
-			},
-		},
+		Default:  wantStorage.EffectiveDefault(),
+		Backends: []model.StorageBackend{{Name: "local"}, hb},
 	}
 
-	storagePlan, err := buildStoragePlan(wantStorage, desiredCfg, d.Cluster.Storage.EffectiveDefault(), liveState, true, secretNotice)
+	storagePlan, err := buildStoragePlan(wantStorage, desiredCfg, d.Cluster.Storage.EffectiveDefault(), liveState, true, secretNotice, false)
 	if err != nil {
 		return err
 	}
@@ -754,7 +784,7 @@ func clusterStorageSetHetzner(ctx context.Context, env Env, cmd *cli.Command) er
 	if err := checkClusterVsStateDrift(d, stateNow, hasStateNow); err != nil {
 		return err
 	}
-	if !d.Cluster.Storage.Equal(beforeStorage) {
+	if !d.Cluster.Storage.Equal(beforeStorage) || !d.Cluster.Components.HetznerCSI.Equal(beforeHetznerCSI) || !stateNow.Components.HetznerCSI.Equal(beforeStateHetznerCSI) {
 		return fmt.Errorf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
 	afterStoreResolved, afterStoreExists, err := clusterSecretStorePath(d)
@@ -788,7 +818,7 @@ func clusterStorageSetHetzner(ctx context.Context, env Env, cmd *cli.Command) er
 		}
 		return fmt.Errorf("reading cluster state: %w", err)
 	}
-	if err := checkLiveNonStorageDrift(d, stateNow.Nodes, liveNow); err != nil {
+	if err := checkLiveNonStorageDrift(d, stateNow, liveNow); err != nil {
 		return err
 	}
 	doneChecking()
@@ -796,6 +826,14 @@ func clusterStorageSetHetzner(ctx context.Context, env Env, cmd *cli.Command) er
 	if storagePlan.NeedsReconcile {
 		if err := reconcileStorageStage(ctx, r, orch, storagePlan.Config); err != nil {
 			return err
+		}
+		if wantPins.HetznerCSI != nil {
+			if err := d.UpdateState(func(s *clusterdir.State) error {
+				s.Components.HetznerCSI = wantPins.HetznerCSI.Clone()
+				return nil
+			}); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -909,7 +947,7 @@ func clusterStorageDefault(ctx context.Context, env Env, cmd *cli.Command) error
 		}
 		return fmt.Errorf("reading cluster state: %w", err)
 	}
-	if err := checkLiveNonStorageDrift(d, state.Nodes, liveState); err != nil {
+	if err := checkLiveNonStorageDrift(d, state, liveState); err != nil {
 		connecting.Fail()
 		return err
 	}
@@ -925,6 +963,8 @@ func clusterStorageDefault(ctx context.Context, env Env, cmd *cli.Command) error
 	}
 
 	beforeStorage := d.Cluster.Storage
+	beforeHetznerCSI := d.Cluster.Components.HetznerCSI.Clone()
+	beforeStateHetznerCSI := state.Components.HetznerCSI.Clone()
 	plan := clusterPlan{
 		Ref:    d.Cluster.Ref,
 		Engine: d.Cluster.Engine,
@@ -982,7 +1022,7 @@ func clusterStorageDefault(ctx context.Context, env Env, cmd *cli.Command) error
 	if err := checkClusterVsStateDrift(d, stateNow, hasStateNow); err != nil {
 		return err
 	}
-	if !d.Cluster.Storage.Equal(beforeStorage) {
+	if !d.Cluster.Storage.Equal(beforeStorage) || !d.Cluster.Components.HetznerCSI.Equal(beforeHetznerCSI) || !stateNow.Components.HetznerCSI.Equal(beforeStateHetznerCSI) {
 		return fmt.Errorf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
 	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
@@ -996,7 +1036,7 @@ func clusterStorageDefault(ctx context.Context, env Env, cmd *cli.Command) error
 		}
 		return fmt.Errorf("reading cluster state: %w", err)
 	}
-	if err := checkLiveNonStorageDrift(d, stateNow.Nodes, liveNow); err != nil {
+	if err := checkLiveNonStorageDrift(d, stateNow, liveNow); err != nil {
 		return err
 	}
 	if err := checkLiveStorageDrift(d, liveNow, backend == "local"); err != nil {
@@ -1076,7 +1116,7 @@ func clusterStorageRemove(ctx context.Context, env Env, cmd *cli.Command) error 
 		}
 		return fmt.Errorf("reading cluster state: %w", err)
 	}
-	if err := checkLiveNonStorageDrift(d, state.Nodes, liveState); err != nil {
+	if err := checkLiveNonStorageDrift(d, state, liveState); err != nil {
 		connecting.Fail()
 		return err
 	}
@@ -1087,6 +1127,8 @@ func clusterStorageRemove(ctx context.Context, env Env, cmd *cli.Command) error 
 	}
 
 	beforeStorage := d.Cluster.Storage
+	beforeHetznerCSI := d.Cluster.Components.HetznerCSI.Clone()
+	beforeStateHetznerCSI := state.Components.HetznerCSI.Clone()
 	plan := clusterPlan{
 		Ref:    d.Cluster.Ref,
 		Engine: d.Cluster.Engine,
@@ -1145,7 +1187,7 @@ func clusterStorageRemove(ctx context.Context, env Env, cmd *cli.Command) error 
 	if err := checkClusterVsStateDrift(d, stateNow, hasStateNow); err != nil {
 		return err
 	}
-	if !d.Cluster.Storage.Equal(beforeStorage) {
+	if !d.Cluster.Storage.Equal(beforeStorage) || !d.Cluster.Components.HetznerCSI.Equal(beforeHetznerCSI) || !stateNow.Components.HetznerCSI.Equal(beforeStateHetznerCSI) {
 		return fmt.Errorf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
 	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
@@ -1159,7 +1201,7 @@ func clusterStorageRemove(ctx context.Context, env Env, cmd *cli.Command) error 
 		}
 		return fmt.Errorf("reading cluster state: %w", err)
 	}
-	if err := checkLiveNonStorageDrift(d, stateNow.Nodes, liveNow); err != nil {
+	if err := checkLiveNonStorageDrift(d, stateNow, liveNow); err != nil {
 		return err
 	}
 	doneChecking()
@@ -1177,6 +1219,12 @@ func clusterStorageRemove(ctx context.Context, env Env, cmd *cli.Command) error 
 	}
 
 	if err := d.RemoveStorageHetzner(); err != nil {
+		return err
+	}
+	if err := d.UpdateState(func(s *clusterdir.State) error {
+		s.Components.HetznerCSI = nil
+		return nil
+	}); err != nil {
 		return err
 	}
 	if err := op.finishFiles(ctx, "cluster storage remove hetzner", remoteHost{cpClient}, clusterCommitPaths...); err != nil {

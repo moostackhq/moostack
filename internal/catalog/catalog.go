@@ -85,12 +85,53 @@ func CheckCompat(component, version string, compat Compat, mooctlVersion string)
 	return nil
 }
 
-func (c Catalog) RailpackFrontend(version, mooctlVersion string) (string, error) {
-	entry, ok := c.Components.RailpackFrontend.Versions[version]
+func lookupComponent[T hasCompat](name string, comp Component[T], version, mooctlVersion string) (T, error) {
+	var zero T
+	entry, ok := comp.Versions[version]
 	if !ok {
-		return "", fmt.Errorf("%w: railpack_frontend %s", ErrVersionNotFound, version)
+		return zero, fmt.Errorf("%w: %s %s", ErrVersionNotFound, name, version)
 	}
-	if err := CheckCompat("railpack_frontend", version, entry.Compat, mooctlVersion); err != nil {
+	if err := CheckCompat(name, version, entry.compat(), mooctlVersion); err != nil {
+		return zero, err
+	}
+	return entry, nil
+}
+
+func (c Catalog) K3s(version, mooctlVersion string) (K3sVersion, error) {
+	v, err := lookupComponent("k3s", c.Components.K3s, version, mooctlVersion)
+	if err == nil {
+		v.SHA256 = maps.Clone(v.SHA256)
+	}
+	return v, err
+}
+
+func (c Catalog) Zot(version, mooctlVersion string) (ZotVersion, error) {
+	v, err := lookupComponent("zot", c.Components.Zot, version, mooctlVersion)
+	if err == nil {
+		v.SHA256 = maps.Clone(v.SHA256)
+	}
+	return v, err
+}
+
+func (c Catalog) Console(version, mooctlVersion string) (ImageVersion, error) {
+	return lookupComponent("console", c.Components.Console, version, mooctlVersion)
+}
+
+func (c Catalog) CertManager(version, mooctlVersion string) (CertManagerVersion, error) {
+	return lookupComponent("cert_manager", c.Components.CertManager, version, mooctlVersion)
+}
+
+func (c Catalog) MetricsServer(version, mooctlVersion string) (ImageVersion, error) {
+	return lookupComponent("metrics_server", c.Components.MetricsServer, version, mooctlVersion)
+}
+
+func (c Catalog) HetznerCSI(version, mooctlVersion string) (HetznerCSIVersion, error) {
+	return lookupComponent("hetzner_csi", c.Components.HetznerCSI, version, mooctlVersion)
+}
+
+func (c Catalog) RailpackFrontend(version, mooctlVersion string) (string, error) {
+	entry, err := lookupComponent("railpack_frontend", c.Components.RailpackFrontend, version, mooctlVersion)
+	if err != nil {
 		return "", err
 	}
 	return entry.Image, nil

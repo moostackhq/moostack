@@ -43,7 +43,7 @@ func TestClusterFileVersioningAndCeiling(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open without version: %v", err)
 		}
-		if d.Cluster.Ref != "acme/prod" || d.Cluster.Engine != (clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}) {
+		if d.Cluster.Ref != "acme/prod" || !d.Cluster.Engine.Equal(clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}) {
 			t.Errorf("Cluster = %+v", d.Cluster)
 		}
 	})

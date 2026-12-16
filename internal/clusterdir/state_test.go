@@ -92,7 +92,7 @@ func TestClusterStateFileLifecycleAndFormat(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("State: %t, %v", ok, err)
 	}
-	if st.Engine != engine || len(st.Nodes) != 2 || st.Nodes[0].Name != "node1" || st.Nodes[1].Name != "node2" {
+	if !st.Engine.Equal(engine) || len(st.Nodes) != 2 || st.Nodes[0].Name != "node1" || st.Nodes[1].Name != "node2" {
 		t.Fatalf("State = %+v", st)
 	}
 	if st.Nodes[1].PublicAddress != netip.MustParseAddr("203.0.113.11") {
@@ -351,7 +351,7 @@ func FuzzStateRoundTrip(f *testing.F) {
 			t.Fatalf("State: (%+v, %t, %v)", got, ok, err)
 		}
 		g := got.Nodes[0]
-		if got.Engine != eng || g.Target != n.Target || g.Interface != n.Interface || g.Architecture != n.Architecture || g.MemoryMiB != n.MemoryMiB {
+		if !got.Engine.Equal(eng) || g.Target != n.Target || g.Interface != n.Interface || g.Architecture != n.Architecture || g.MemoryMiB != n.MemoryMiB {
 			t.Fatalf("round-trip mismatch: got %+v want %+v", got, n)
 		}
 	})

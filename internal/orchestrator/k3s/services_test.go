@@ -111,17 +111,20 @@ func TestRunConsoleWritesItsObjectsWhereK3sAppliesThemAndReturnsOnceItRuns(t *te
 	consoleRuns(t)
 	b := k3s.Through(serverHost{}, theCluster())
 	addresses := []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("10.0.0.2")}
-	for _, image := range []string{"example.test/console@sha256:1111", "example.test/console@sha256:2222"} {
-		if err := b.RunConsole(within(t, 2*time.Minute), image, addresses, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("RunConsole of %s: %v", image, err)
+	for _, spec := range []model.ConsoleSpec{
+		{Version: "v0.1.0", Image: "example.test/console@sha256:1111"},
+		{Version: "v0.2.0", Image: "example.test/console@sha256:2222"},
+	} {
+		if err := b.RunConsole(within(t, 2*time.Minute), spec, addresses, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("RunConsole of %s: %v", spec.Image, err)
 		}
 		written, err := serverHost{}.Run(context.Background(), "cat "+consoleManifest, nil)
-		if err != nil || written != k3s.ConsoleObjects(image, addresses) {
-			t.Errorf("the console's objects on the control plane (%v):\n%s\nwant those of %s on the two addresses", err, written, image)
+		if err != nil || written != k3s.ConsoleObjects(spec, addresses) {
+			t.Errorf("the console's objects on the control plane (%v):\n%s\nwant those of %s on the two addresses", err, written, spec.Image)
 		}
 		running := consoles(t, b)
-		if len(running) != 1 || running[0].Image != image {
-			t.Errorf("once RunConsole returned the consoles running were %+v, want one, from %s", running, image)
+		if len(running) != 1 || running[0].Image != spec.Image {
+			t.Errorf("once RunConsole returned the consoles running were %+v, want one, from %s", running, spec.Image)
 		}
 	}
 }
@@ -151,7 +154,7 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	var steps told
 	done := make(chan error, 1)
 	go func() {
-		done <- b.RunConsole(within(t, 2*time.Minute), image, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, steps.step)
+		done <- b.RunConsole(within(t, 2*time.Minute), model.ConsoleSpec{Version: "v0.1.0", Image: image}, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, steps.step)
 	}()
 	state := func(text string) orchestrator.Progress {
 		return orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: text}
@@ -188,7 +191,7 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	steps.said(t, state("waiting for the cluster to start it"), state("starting"), state("pulling the image"), state("waiting for its health check"))
 
 	var again told
-	if err := b.RunConsole(within(t, 2*time.Minute), "example.test/console@sha256:"+unique("abcd"), nil, again.step); err != nil {
+	if err := b.RunConsole(within(t, 2*time.Minute), model.ConsoleSpec{Version: "v0.1.1", Image: "example.test/console@sha256:" + unique("abcd")}, nil, again.step); err != nil {
 		t.Fatalf("RunConsole of another image: %v", err)
 	}
 	if len(again.states) == 0 || again.states[0] != state("waiting for the cluster to start it") || len(again.early) > 0 || len(again.items) > 0 {
@@ -297,7 +300,7 @@ func TestRunConsoleWhoseReadForItsStateHangsReturnsWithinSecondsOfTheConsoleBein
 	t.Parallel()
 	api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 1, sets: "hang"}
 	began := time.Now()
-	if err := api.through(t).RunConsole(within(t, 3*time.Minute), api.image, nil, func(orchestrator.Progress) {}); err != nil {
+	if err := api.through(t).RunConsole(within(t, 3*time.Minute), model.ConsoleSpec{Image: api.image}, nil, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("RunConsole: %v", err)
 	}
 	if took := time.Since(began); took < 5*time.Second || took > 7*time.Second {
@@ -309,7 +312,7 @@ func TestRunConsoleWhoseReadForItsStateFailsTellsNothingOfItAndReturnsOnceTheCon
 	t.Parallel()
 	api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 2, sets: "fail"}
 	var steps told
-	if err := api.through(t).RunConsole(within(t, time.Minute), api.image, nil, steps.step); err != nil {
+	if err := api.through(t).RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: api.image}, nil, steps.step); err != nil {
 		t.Errorf("RunConsole: %v", err)
 	}
 	steps.said(t)
@@ -332,7 +335,7 @@ func TestAPollOfAConsoleThatIsntReadyReadsItsReplicaSetsAndItsPodsOnceAndTheEven
 			t.Parallel()
 			api := &consoleReads{image: "example.test/console@sha256:9999", rolling: 3, replica: replica}
 			var steps told
-			if err := api.through(t).RunConsole(within(t, time.Minute), api.image, nil, steps.step); err != nil {
+			if err := api.through(t).RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: api.image}, nil, steps.step); err != nil {
 				t.Errorf("RunConsole: %v", err)
 			}
 			steps.said(t, orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: c.state})
@@ -348,7 +351,7 @@ func TestAPollOfAConsoleThatIsntReadyReadsItsReplicaSetsAndItsPodsOnceAndTheEven
 func TestRunConsoleFailsInTimeForAConsoleThatDoesntGetReadyWithItsPods(t *testing.T) {
 	noConsole(t)
 	b := k3s.Through(serverHost{}, theCluster())
-	err := b.RunConsole(within(t, 20*time.Second), "example.test/console@sha256:3333", []netip.Addr{netip.MustParseAddr("10.0.0.2")}, func(orchestrator.Progress) {})
+	err := b.RunConsole(within(t, 20*time.Second), model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console@sha256:3333"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, func(orchestrator.Progress) {})
 	if err == nil || !strings.HasPrefix(err.Error(), "the console isn't ready: deployment console: 0 of 1 replicas are updated and available\n") || !strings.Contains(err.Error(), "pod console-") {
 		t.Errorf("RunConsole of a console that doesn't get ready: %v\nwant how far its deployment is, and its pods", err)
 	}
@@ -357,7 +360,7 @@ func TestRunConsoleFailsInTimeForAConsoleThatDoesntGetReadyWithItsPods(t *testin
 func TestRunConsoleFailsWhenItsObjectsArentWrittenOrArentApplied(t *testing.T) {
 	noConsole(t)
 	nowhere := aHost(t, "10.0.0.2")
-	err := k3s.Through(nowhere, theCluster()).RunConsole(within(t, 5*time.Second), "example.test/console@sha256:4444", nil, func(orchestrator.Progress) {})
+	err := k3s.Through(nowhere, theCluster()).RunConsole(within(t, 5*time.Second), model.ConsoleSpec{Image: "example.test/console@sha256:4444"}, nil, func(orchestrator.Progress) {})
 	if want := `the console's objects weren't applied: deployments.apps "console" not found`; err == nil || err.Error() != want {
 		t.Errorf("RunConsole on a control plane that applies nothing: %v\nwant %s", err, want)
 	}
@@ -366,21 +369,21 @@ func TestRunConsoleFailsWhenItsObjectsArentWrittenOrArentApplied(t *testing.T) {
 	}
 
 	consoleRuns(t)
-	if err := k3s.Through(serverHost{}, theCluster()).RunConsole(within(t, 2*time.Minute), "example.test/console@sha256:5555", nil, func(orchestrator.Progress) {}); err != nil {
+	if err := k3s.Through(serverHost{}, theCluster()).RunConsole(within(t, 2*time.Minute), model.ConsoleSpec{Image: "example.test/console@sha256:5555"}, nil, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	err = k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RunConsole(within(t, 5*time.Second), "example.test/console@sha256:6666", nil, func(orchestrator.Progress) {})
+	err = k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RunConsole(within(t, 5*time.Second), model.ConsoleSpec{Image: "example.test/console@sha256:6666"}, nil, func(orchestrator.Progress) {})
 	if want := "the console's objects weren't applied: the console runs example.test/console@sha256:5555"; err == nil || err.Error() != want {
 		t.Errorf("RunConsole whose objects never take: %v\nwant %s", err, want)
 	}
 
 	unwritable := aHost(t, "10.0.0.2")
 	unwritable.failAt = "write 1"
-	err = k3s.Through(unwritable, theCluster()).RunConsole(within(t, time.Minute), "example.test/console@sha256:7777", nil, func(orchestrator.Progress) {})
+	err = k3s.Through(unwritable, theCluster()).RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: "example.test/console@sha256:7777"}, nil, func(orchestrator.Progress) {})
 	if want := "writing the console's objects: exit 1: write 1 failed"; err == nil || err.Error() != want {
 		t.Errorf("RunConsole on a control plane that takes no file: %v\nwant %s", err, want)
 	}
-	if err := k3s.Through(nil, theCluster()).RunConsole(within(t, time.Minute), "example.test/console@sha256:8888", nil, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
+	if err := k3s.Through(nil, theCluster()).RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: "example.test/console@sha256:8888"}, nil, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
 		t.Errorf("RunConsole without a control plane: %v", err)
 	}
 }
@@ -637,7 +640,7 @@ func TestRunConsoleOutlivesAReadOfItsDeploymentThatFailsWhileItWaits(t *testing.
 		t.Fatal(err)
 	}
 	b := k3s.Through(apiHost{aHost(t, "10.0.0.2"), string(text), server.Listener.Addr().String()}, theCluster())
-	if err := b.RunConsole(within(t, time.Minute), api.image, nil, func(orchestrator.Progress) {}); err != nil {
+	if err := b.RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: api.image}, nil, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("RunConsole with one read that fails while it waits: %v", err)
 	}
 	if api.reads != 3 {
@@ -648,7 +651,7 @@ func TestRunConsoleOutlivesAReadOfItsDeploymentThatFailsWhileItWaits(t *testing.
 	failing := httptest.NewTLSServer(never)
 	defer failing.Close()
 	b = k3s.Through(apiHost{aHost(t, "10.0.0.2"), string(text), failing.Listener.Addr().String()}, theCluster())
-	err = b.RunConsole(within(t, 4*time.Second), api.image, nil, func(orchestrator.Progress) {})
+	err = b.RunConsole(within(t, 4*time.Second), model.ConsoleSpec{Image: api.image}, nil, func(orchestrator.Progress) {})
 	if err == nil || !strings.HasPrefix(err.Error(), "the console isn't ready: its deployment can't be read: ") || !strings.Contains(err.Error(), "etcdserver: request timed out") {
 		t.Errorf("RunConsole whose reads keep failing: %v\nwant that its deployment can't be read, and why", err)
 	}
@@ -658,7 +661,7 @@ func TestABackendInsideTheClusterMakesNoHostANodeAndRunsNoConsole(t *testing.T) 
 	t.Parallel()
 	b := deployer(t)
 	ctx := within(t, time.Minute)
-	if err := b.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
+	if err := b.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:1"}, nil, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
 		t.Errorf("RunConsole: %v", err)
 	}
 	h := aHost(t, "10.0.0.3")
@@ -682,7 +685,7 @@ func TestTheConsolesObjectsAtAHost(t *testing.T) {
 	if got := k3s.ConsoleHostObjects(""); got != "" {
 		t.Errorf("without a host the console has, beside its own objects:\n%s\nwant nothing", got)
 	}
-	if strings.Contains(k3s.ConsoleObjects("example.test/console@sha256:1111", []netip.Addr{netip.MustParseAddr("192.0.2.10")}), "console.c1.example.com") {
+	if strings.Contains(k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console@sha256:1111"}, []netip.Addr{netip.MustParseAddr("192.0.2.10")}), "console.c1.example.com") {
 		t.Error("the console's own objects name a host")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -46,14 +47,53 @@ type Backend struct {
 	api     *api
 }
 
+type CertManagerPin struct {
+	Version         string
+	Chart           string
+	Controller      string
+	Webhook         string
+	CAInjector      string
+	ACMESolver      string
+	StartupAPICheck string
+}
+
+func (p CertManagerPin) Validate() error {
+	if p.Version == "" || labelSafeVersion(p.Version) == "" {
+		return errors.New("cert-manager version is required")
+	}
+	if !isOCIChartRef(p.Chart) {
+		return fmt.Errorf("cert-manager chart %q must be oci://<repo>@sha256:<64hex>", p.Chart)
+	}
+	for _, img := range []struct{ name, digest string }{
+		{"controller", p.Controller},
+		{"webhook", p.Webhook},
+		{"cainjector", p.CAInjector},
+		{"acmesolver", p.ACMESolver},
+		{"startupapicheck", p.StartupAPICheck},
+	} {
+		if !isSHA256Digest(img.digest) {
+			return fmt.Errorf("cert-manager %s image digest %q must be sha256:<64hex>", img.name, img.digest)
+		}
+	}
+	return nil
+}
+
 type Cluster struct {
-	Version      string
-	Email        string
-	ACMEServer   string
-	ACMECA       string
-	Registry     string
-	RegistryPort uint16
-	ControlPlane netip.Addr
+	Version             string
+	InstallScriptSHA256 string
+	BinarySHA256        map[string]string
+	CertManager         CertManagerPin
+	Email               string
+	ACMEServer          string
+	ACMECA              string
+	Registry            string
+	RegistryPort        uint16
+	ControlPlane        netip.Addr
+}
+
+func (c Cluster) clone() Cluster {
+	c.BinarySHA256 = maps.Clone(c.BinarySHA256)
+	return c
 }
 
 type api struct {
@@ -85,7 +125,7 @@ func InCluster() (*Backend, error) {
 }
 
 func Through(host orchestrator.Host, cluster Cluster) *Backend {
-	return &Backend{host: host, cluster: cluster}
+	return &Backend{host: host, cluster: cluster.clone()}
 }
 
 func newAPI(config *rest.Config) (*api, error) {

@@ -155,7 +155,7 @@ func clusterDomain(ctx context.Context, env Env, cmd *cli.Command) error {
 			return context.Cause(ctx)
 		}
 		return fmt.Errorf("reading cluster state: %w", err)
-	} else if err := checkLiveNonDomainDrift(d, stateNow.Nodes, liveState); err != nil {
+	} else if err := checkLiveNonDomainDrift(d, stateNow, liveState); err != nil {
 		return err
 	}
 	if d.Cluster.Domain == domain {

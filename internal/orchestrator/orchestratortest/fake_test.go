@@ -44,7 +44,7 @@ func TestTheFakeKeepsThePortsPromises(t *testing.T) {
 	if hosts == 0 {
 		t.Error("the contract made no node")
 	}
-	f.RunConsole(context.Background(), "example.test/console:1", nil, func(orchestrator.Progress) {})
+	f.RunConsole(context.Background(), model.ConsoleSpec{Image: "example.test/console:1"}, nil, func(orchestrator.Progress) {})
 	if after := state(t, f); after != before {
 		t.Errorf("the contract left other apps or nodes than it found:\n from %s\n   to %s", before, after)
 	}
@@ -100,7 +100,7 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		"Uninstall": func(f *orchestratortest.Fake) error { return f.Uninstall(ctx, host, model.Node{Name: "node-1"}) },
 		"Nodes":     func(f *orchestratortest.Fake) error { _, err := f.Nodes(ctx); return err },
 		"RunConsole": func(f *orchestratortest.Fake) error {
-			return f.RunConsole(ctx, "example.test/console:2", nil, func(orchestrator.Progress) {})
+			return f.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:2"}, nil, func(orchestrator.Progress) {})
 		},
 		"ConsoleToken": func(f *orchestratortest.Fake) error { _, err := f.ConsoleToken(ctx); return err },
 		"ServeConsoleAt": func(f *orchestratortest.Fake) error {
@@ -117,7 +117,7 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 			return f.ReconcileACME(ctx, model.ACMEConfig{Email: "ops@example.test"}, []model.Node{{Name: "node-1", PublicAddress: netip.MustParseAddr("192.0.2.10")}}, func(orchestrator.Progress) {})
 		},
 		"ReconcileFeatures": func(f *orchestratortest.Fake) error {
-			return f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) {})
+			return f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"}, func(orchestrator.Progress) {})
 		},
 		"ReconcileStorage": func(f *orchestratortest.Fake) error {
 			return f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, func(orchestrator.Progress) {})
@@ -144,7 +144,7 @@ func cluster(t *testing.T) *orchestratortest.Fake {
 	if err := errors.Join(
 		f.Deploy(ctx, shop, func(orchestrator.Progress) {}),
 		f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-1"}, func(orchestrator.Progress) {}),
-		f.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}),
+		f.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:1"}, nil, func(orchestrator.Progress) {}),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 					f.Certificate(ctx, ref(app), []string{app + ".example.test"}, func(orchestrator.Progress) {}),
 					f.Logs(ctx, ref(app), orchestrator.LogOptions{}, io.Discard),
 					f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: node}, func(orchestrator.Progress) {}),
-					f.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}),
+					f.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:1"}, nil, func(orchestrator.Progress) {}),
 				)
 				if i < rounds-1 {
 					err = errors.Join(err, f.Remove(ctx, ref(app), func(orchestrator.Progress) {}), f.RemoveNode(ctx, node, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}))
@@ -284,7 +284,7 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 				_, err5 := f.Environments(ctx)
 				_, err6 := f.ClusterState(ctx)
 				_ = f.Capabilities()
-				err7 := f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true}, nil)
+				err7 := f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"}, nil)
 				err8 := f.ReconcileACME(ctx, model.ACMEConfig{Email: "ops@example.test"}, []model.Node{{Name: "cp", PublicAddress: netip.MustParseAddr("192.0.2.10")}}, nil)
 				err9 := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil)
 				if err := errors.Join(err1, err2, err3, err5, err6, err7, err8, err9); err != nil {
@@ -942,7 +942,7 @@ func TestTheFakeTellsHowFarANodeItAddsAndTheConsoleItRunsAre(t *testing.T) {
 		t.Errorf("AddNode of a node that joins told\n%+v\nwant\n%+v", told, joins)
 	}
 	told = nil
-	if err := f.RunConsole(ctx, "example.test/console:1", nil, tell); err != nil {
+	if err := f.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:1"}, nil, tell); err != nil {
 		t.Fatal(err)
 	}
 	want = []orchestrator.Progress{
@@ -1081,7 +1081,7 @@ func TestARunOfTheConsoleOfTheFakeWhoseContextEndsAtItsStepOrAnyStateFailsAndKee
 	for _, at := range []string{"", "waiting for the cluster to start it", "starting", "waiting for its health check"} {
 		f := &orchestratortest.Fake{}
 		ctx, cancel := context.WithCancelCause(context.Background())
-		err := f.RunConsole(ctx, "example.test/console:1", nil, func(p orchestrator.Progress) {
+		err := f.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:1"}, nil, func(p orchestrator.Progress) {
 			if p.State == at {
 				cancel(cause)
 			}
@@ -1089,11 +1089,11 @@ func TestARunOfTheConsoleOfTheFakeWhoseContextEndsAtItsStepOrAnyStateFailsAndKee
 		if _, terr := f.ConsoleToken(context.Background()); !errors.Is(err, cause) || terr == nil {
 			t.Errorf("RunConsole whose context ends at the state %q: %v, want the cause; the console runs afterwards: %t", at, err, terr == nil)
 		}
-		if err := f.RunConsole(context.Background(), "example.test/console:1", nil, func(orchestrator.Progress) {}); err != nil {
+		if err := f.RunConsole(context.Background(), model.ConsoleSpec{Image: "example.test/console:1"}, nil, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel = context.WithCancelCause(context.Background())
-		err = f.RunConsole(ctx, "example.test/console:2", nil, func(p orchestrator.Progress) {
+		err = f.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:2"}, nil, func(p orchestrator.Progress) {
 			if p.State == at {
 				cancel(cause)
 			}
@@ -2407,7 +2407,7 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		cause := errors.New("features stopped")
 		cctx, cancel := context.WithCancelCause(ctx)
 		var events []orchestrator.Progress
-		err := f.ReconcileFeatures(cctx, model.ClusterFeatures{MetricsServer: true}, func(p orchestrator.Progress) {
+		err := f.ReconcileFeatures(cctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"}, func(p orchestrator.Progress) {
 			events = append(events, p)
 			if _, serr := f.ClusterState(ctx); serr != nil {
 				t.Errorf("ClusterState inside tell: %v", serr)
@@ -2622,7 +2622,20 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 			Default: "local",
 			Backends: []model.StorageBackend{
 				{Name: "local"},
-				{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "hc_fake_token"}},
+				{
+					Name:        "hetzner",
+					Version:     "v2.25.0",
+					FS:          "ext4",
+					Credentials: map[string]string{"token": "hc_fake_token"},
+					Images: map[string]string{
+						"driver":                "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:" + strings.Repeat("1", 64),
+						"attacher":              "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:" + strings.Repeat("2", 64),
+						"provisioner":           "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:" + strings.Repeat("3", 64),
+						"resizer":               "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:" + strings.Repeat("4", 64),
+						"node_driver_registrar": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:" + strings.Repeat("5", 64),
+						"livenessprobe":         "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:" + strings.Repeat("6", 64),
+					},
+				},
 			},
 		}, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("ReconcileStorage(enable hetzner): %v", err)

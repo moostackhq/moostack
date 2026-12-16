@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -38,7 +39,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 			p.dirNodes(nodes)
 			return fmt.Errorf("cluster %s has nodes in its directory but no control plane", d.Cluster.Ref)
 		}
-		p.summary(toModelFeatures(d.Cluster.Features), declaredStorageStates(d.Cluster.Storage), d.Cluster.Storage.EffectiveDefault())
+		p.summary(toModelFeatures(d.Cluster.Features, nil), declaredStorageStates(d.Cluster.Storage), d.Cluster.Storage.EffectiveDefault())
 		fmt.Fprintln(env.Stdout, "\nNo nodes.")
 		if drift := statusDesiredDrift(d, state, hasState, model.ClusterState{}, false); len(drift) > 0 {
 			p.drift(drift)
@@ -154,9 +155,21 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	}, "  ")
 	p.header(d.Cluster.Ref, d.Cluster.Engine, counts)
 	p.summary(liveState.Features, liveState.Storage, d.Cluster.Storage.EffectiveDefault())
+	if hasState && !state.Components.IsZero() {
+		p.components(state.Components)
+	}
 
 	p.liveNodes(nodeRows)
 	p.projects(projects)
+
+	if hasState {
+		loaded, err := loadActiveCatalog(env)
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "Warning: could not check component updates: %v\n", err)
+		} else if updates := availableComponentUpdates(loaded.Catalog, state, env.buildInfo().Version); len(updates) > 0 {
+			p.updates(updates)
+		}
+	}
 
 	if len(drift) > 0 {
 		p.drift(drift)
@@ -174,9 +187,42 @@ func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool
 		}
 		return drift
 	}
-	if hasState && d.Cluster.Engine != state.Engine {
+	if hasState && !d.Cluster.Engine.MatchesProvisioned(state.Engine) {
 		drift = append(drift, fmt.Sprintf("engine in cluster.yaml (%s %s) differs from cluster.state.yaml (%s %s; cannot change while provisioned)",
 			d.Cluster.Engine.Type, d.Cluster.Engine.Version, state.Engine.Type, state.Engine.Version))
+	}
+	if hasState {
+		seenDrift := map[string]bool{}
+		for _, cd := range componentStateDrifts(d.Cluster.Components, state.Components) {
+			seenDrift[cd.Name] = true
+			if cd.Immutable {
+				drift = append(drift, fmt.Sprintf("component %s in cluster.yaml (%s) differs from cluster.state.yaml (%s; cannot change while provisioned)", cd.Name, cd.DesiredVersion, cd.StateVersion))
+			} else {
+				drift = append(drift, fmt.Sprintf("component %s in cluster.yaml (%s) differs from cluster.state.yaml; %s", cd.Name, cd.DesiredVersion, applyHint))
+			}
+		}
+		if !seenDrift["console"] && state.Components.Console != nil {
+			if live.Console.Image == "" || live.Console.Image != state.Components.Console.Image || !sameLiveComponentVersion(live.Console.Version, state.Components.Console.Version) {
+				drift = append(drift, fmt.Sprintf("component console on %s differs from cluster.state.yaml (%s); %s", ref, state.Components.Console.Version, applyHint))
+			}
+		}
+		if !seenDrift["metrics_server"] && state.Components.MetricsServer != nil && live.Features.MetricsServer && (live.Features.MetricsServerImage != "" || live.Features.MetricsServerVersion != "") {
+			if live.Features.MetricsServerImage != state.Components.MetricsServer.Image || !sameLiveComponentVersion(live.Features.MetricsServerVersion, state.Components.MetricsServer.Version) {
+				drift = append(drift, fmt.Sprintf("component metrics_server on %s differs from cluster.state.yaml (%s); %s", ref, state.Components.MetricsServer.Version, applyHint))
+			}
+		}
+		if !seenDrift["hetzner_csi"] && state.Components.HetznerCSI != nil {
+			for _, ss := range live.Storage {
+				if ss.Name != "hetzner" || (ss.Version == "" && len(ss.Images) == 0) {
+					continue
+				}
+				wantImgs := hetznerCSIImageMap(state.Components.HetznerCSI.Images)
+				if !sameLiveComponentVersion(ss.Version, state.Components.HetznerCSI.Version) || !maps.Equal(ss.Images, wantImgs) {
+					drift = append(drift, fmt.Sprintf("component hetzner_csi on %s differs from cluster.state.yaml (%s); %s", ref, state.Components.HetznerCSI.Version, applyHint))
+				}
+				break
+			}
+		}
 	}
 	stateByName := make(map[string]clusterdir.Node, len(state.Nodes))
 	for _, n := range state.Nodes {
@@ -206,7 +252,7 @@ func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool
 			}
 		}
 	}
-	wantFeatures := toModelFeatures(d.Cluster.Features)
+	wantFeatures := toModelFeatures(d.Cluster.Features, nil)
 	if live.Features.MetricsServer != wantFeatures.MetricsServer {
 		if wantFeatures.MetricsServer {
 			drift = append(drift, fmt.Sprintf("feature metrics_server is enabled in cluster.yaml but not active on %s; %s", ref, applyHint))
@@ -299,6 +345,19 @@ func (p statusPrinter) summary(features model.ClusterFeatures, storage []model.S
 		storageLabels = []string{tui.Clean(defaultStorage) + " (default)"}
 	}
 	fmt.Fprintf(p.out, "%s\n", p.st.Dim("Features: "+featLabel+"  Storage: "+strings.Join(storageLabels, ", ")))
+}
+
+func (p statusPrinter) components(sc clusterdir.StateComponents) {
+	if line := formatProvisionedComponents(sc); line != "" {
+		fmt.Fprintf(p.out, "%s\n", p.st.Dim("Components: "+line))
+	}
+}
+
+func (p statusPrinter) updates(updates []componentUpdate) {
+	fmt.Fprintf(p.out, "\n%s\n", p.st.Bold("Updates available:"))
+	for _, u := range updates {
+		fmt.Fprintf(p.out, "- %s: %s -> %s\n", tui.Clean(u.Component), tui.Clean(u.Current), tui.Clean(u.Available))
+	}
 }
 
 func (p statusPrinter) drift(items []string) {

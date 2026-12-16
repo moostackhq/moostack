@@ -49,12 +49,66 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 )
 
-const version = "v1.37.2+k3s1"
+const (
+	version                  = "v1.37.2+k3s1"
+	testInstallScriptSHA256  = "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b"
+	testK3sAMD64SHA256       = "265b3ee6a3198ef14033c63ef46cbb32370d83795199fb6d1b01f21575eddbda"
+	testK3sARM64SHA256       = "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b"
+	testMetricsServerVersion = "v0.9.0"
+	testMetricsServerImage   = "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"
+	testHCloudCSIVersion     = "v2.25.0"
+)
 
 const joinToken = "K10agent::node:token"
 
+func testCertManagerPin() k3s.CertManagerPin {
+	return k3s.CertManagerPin{
+		Version:         "v1.21.3",
+		Chart:           "oci://quay.io/jetstack/charts/cert-manager@sha256:e482675aec32862d323a9218293ff7de81192337998615e4378c56498473f240",
+		Controller:      "sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc",
+		Webhook:         "sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458",
+		CAInjector:      "sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f",
+		ACMESolver:      "sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7",
+		StartupAPICheck: "sha256:1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1",
+	}
+}
+
+func testBinarySHA256() map[string]string {
+	return map[string]string{
+		"amd64": testK3sAMD64SHA256,
+		"arm64": testK3sARM64SHA256,
+	}
+}
+
+func testHCloudImages() map[string]string {
+	return map[string]string{
+		"driver":                "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:feecb2cbead3cb0cc82ce7a046ddd7a1aa574319dce17edc71c5f74273fdd3b1",
+		"attacher":              "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559",
+		"provisioner":           "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:9e76a2c599ffd7a66f08feeb62ddec61e3545eaa442f8f8f6a495569c0b06829",
+		"resizer":               "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc",
+		"node_driver_registrar": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5",
+		"livenessprobe":         "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:d06ac4f9242654f278d9c8a4e343b0516542bfc614218d469959c6428765e97f",
+	}
+}
+
+func pinnedCluster(c k3s.Cluster) k3s.Cluster {
+	if c.Version == "" {
+		c.Version = version
+	}
+	if c.InstallScriptSHA256 == "" {
+		c.InstallScriptSHA256 = testInstallScriptSHA256
+	}
+	if len(c.BinarySHA256) == 0 {
+		c.BinarySHA256 = testBinarySHA256()
+	}
+	if c.CertManager == (k3s.CertManagerPin{}) {
+		c.CertManager = testCertManagerPin()
+	}
+	return c
+}
+
 func theCluster() k3s.Cluster {
-	return k3s.Cluster{Version: version, Registry: "moostack.local", RegistryPort: 5000, ControlPlane: netip.MustParseAddr("10.0.0.2")}
+	return pinnedCluster(k3s.Cluster{Version: version, Registry: "moostack.local", RegistryPort: 5000, ControlPlane: netip.MustParseAddr("10.0.0.2")})
 }
 
 var (
@@ -146,7 +200,7 @@ func golden(t *testing.T, name, got string) {
 
 func TestTheScriptsRunOnAHostAreTheGoldenOnes(t *testing.T) {
 	t.Parallel()
-	scripts, err := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
+	scripts, err := k3s.Scripts(theCluster(), "amd64", netip.MustParseAddr("10.0.0.2"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,8 +215,10 @@ func TestTheScriptsRunOnAHostAreTheGoldenOnes(t *testing.T) {
 			}
 		}
 	}
-	if _, err := k3s.Scripts("v0.0.0+k3s1", netip.MustParseAddr("10.0.0.2")); err == nil || err.Error() != "mooctl has no checksum of k3s v0.0.0+k3s1's install script" {
-		t.Errorf("the scripts of a version without a checksum: %v", err)
+	missing := theCluster()
+	missing.InstallScriptSHA256 = ""
+	if _, err := k3s.Scripts(missing, "amd64", netip.MustParseAddr("10.0.0.2")); err == nil || !strings.Contains(err.Error(), "install script checksum") {
+		t.Errorf("the scripts of a cluster without an install script checksum: %v", err)
 	}
 }
 
@@ -219,12 +275,13 @@ func TestTheFilesOfANodeAreTheGoldenOnes(t *testing.T) {
 		},
 	} {
 		tc.node.RegistryTLS = goldenRegistryTLS()
-		golden(t, "host/files."+name+".golden.txt", listed(k3s.NodeFiles(tc.node, tc.cluster, cp, "the-token")))
+		golden(t, "host/files."+name+".golden.txt", listed(k3s.NodeFiles(tc.node, pinnedCluster(tc.cluster), cp, "the-token")))
 	}
 }
 
 func TestTheConsolesObjects(t *testing.T) {
-	got := k3s.ConsoleObjects("moostack.local/moostack-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("10.0.0.2")})
+	spec := model.ConsoleSpec{Version: "v0.1.0", Image: "moostack.local/moostack-system/console@sha256:0a1b2c"}
+	got := k3s.ConsoleObjects(spec, []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("10.0.0.2")})
 	golden(t, "console.golden.yaml", got)
 	kinds := []string{}
 	documents := yaml.NewDecoder(strings.NewReader(got))
@@ -247,7 +304,7 @@ func TestTheConsolesObjects(t *testing.T) {
 	if got := strings.Join(kinds, " "); got != "ServiceAccount ClusterRole ClusterRoleBinding Deployment Service IngressRoute" {
 		t.Errorf("the objects are %s", got)
 	}
-	if one := k3s.ConsoleObjects("moostack.local/moostack-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("10.0.0.2")}); !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))") {
+	if one := k3s.ConsoleObjects(spec, []netip.Addr{netip.MustParseAddr("10.0.0.2")}); !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))") {
 		t.Errorf("the route of a node with one address:\n%s", one)
 	}
 }
@@ -500,7 +557,7 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 
 func TestTheConsolesClusterRoleGrantsOnlyLeastPrivilegeReadRules(t *testing.T) {
 	t.Parallel()
-	manifest := k3s.ConsoleObjects("moostack.local/moostack-system/console@sha256:0a1b2c", []netip.Addr{netip.MustParseAddr("10.0.0.2")})
+	manifest := k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "moostack.local/moostack-system/console@sha256:0a1b2c"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})
 	got := consoleClusterRoleRules(t, manifest)
 	want := []roleRule{
 		{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "replicationcontrollers", "nodes", "configmaps"}, Verbs: []string{"list"}},
@@ -815,7 +872,7 @@ func TestAddNodeTellsHowFarK3sIsOnTheHostAndThenHowFarTheNodeIsInTheCluster(t *t
 		return nil
 	})
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	if err := b.AddNode(within(t, time.Minute), h, n, tell); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -868,9 +925,9 @@ func TestAddNodeTellsNothingOfAReadOfTheNodeThatFailsAndGoesOnUntilItIsReady(t *
 		t.Fatal(err)
 	}
 	h := apiHost{aHost(t, "10.0.0.2"), string(text), server.Listener.Addr().String()}
-	n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 1966}
+	n := model.Node{Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966}
 	var steps told
-	if err := k3s.Through(nil, k3s.Cluster{Version: version}).AddNode(within(t, time.Minute), h, n, steps.step); err != nil {
+	if err := k3s.Through(nil, pinnedCluster(k3s.Cluster{Version: version})).AddNode(within(t, time.Minute), h, n, steps.step); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
 	steps.said(t, downloading, starting, waitingFor("Ready"))
@@ -882,7 +939,7 @@ func TestAddNodeTellsNothingOfAReadOfTheNodeThatFailsAndGoesOnUntilItIsReady(t *
 func TestPreflightReadsTheNodeAHostCanBeAndChangesNothingOnIt(t *testing.T) {
 	t.Parallel()
 	h := aHost(t, "10.0.0.2")
-	b := k3s.Through(nil, k3s.Cluster{Version: version})
+	b := k3s.Through(nil, pinnedCluster(k3s.Cluster{Version: version}))
 	got, err := b.Preflight(within(t, time.Minute), h, orchestrator.NodeRequest{Name: "node1", ControlPlane: true})
 	if err != nil {
 		t.Fatalf("Preflight: %v", err)
@@ -1054,7 +1111,7 @@ func TestPreflightRefusesAHostThatCantBeTheNodeAskedFor(t *testing.T) {
 		"no private address":                  {host: facts(hostFacts("x86_64", 1966, "eth0 192.0.2.10/32")), err: "the host has no private IPv4 address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16); attach it to a private network, or name its address with --private-address"},
 		"several private addresses":           {host: facts(hostFacts("x86_64", 1966, "ens10 10.0.0.3/32", "ens11 10.1.0.3/32")), err: "the host has several private addresses, 10.0.0.3 on ens10, 10.1.0.3 on ens11; name the one its nodes share with --private-address"},
 		"a host that doesn't reach the API":   {host: func(h *host) { h.failAt = "reach" }, err: "exit 1: reach failed"},
-		"a k3s version without a checksum":    {cluster: func(c *k3s.Cluster) { c.Version = "v1.38.0+k3s1" }, err: "mooctl has no checksum of k3s v1.38.0+k3s1's install script", first: true},
+		"a k3s version without a checksum":    {cluster: func(c *k3s.Cluster) { c.InstallScriptSHA256 = "" }, err: "mooctl has no valid install script checksum for k3s " + version, first: true},
 		"a cluster of another k3s version":    {cp: func(t *testing.T) orchestrator.Host { return apiOfVersion(t, "v1.36.0+k3s1") }, err: "the control plane runs k3s v1.36.0+k3s1, and the cluster is to run " + version},
 		"a control plane that can't be read":  {cp: func(*testing.T) orchestrator.Host { return &controlPlane{} }, err: "reading the control plane's /etc/rancher/k3s/k3s.yaml: exit 1: cat: /etc/rancher/k3s/k3s.yaml: No such file or directory"},
 		"a cluster without a control plane":   {cp: func(*testing.T) orchestrator.Host { return nil }, err: "the cluster has no control plane to reach it through"},
@@ -1106,7 +1163,7 @@ func TestACallOfANodeOperationOnAnEndedContextFailsWithItsCauseAndRunsNothing(t 
 		"AddNode":      b.AddNode(ctx, h, model.Node{Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, steps.step),
 		"RemoveNode":   b.RemoveNode(ctx, "node2", h, orchestrator.RemoveOptions{}, steps.step),
 		"Uninstall":    b.Uninstall(ctx, h, model.Node{Name: "node2"}),
-		"RunConsole":   b.RunConsole(ctx, "example.test/console:1", nil, func(orchestrator.Progress) {}),
+		"RunConsole":   b.RunConsole(ctx, model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console:1"}, nil, func(orchestrator.Progress) {}),
 		"ConsoleToken": token,
 	} {
 		if !errors.Is(err, cause) {
@@ -1122,7 +1179,7 @@ func TestAddNodeMakesAHostTheControlPlaneTheBackendThenReachesTheClusterThrough(
 	name := unique("cp")
 	h := aHost(t, "10.0.0.2")
 	h.onInstall = func() { registers(t, name, "10.0.0.2", "192.0.2.10") }
-	cluster := k3s.Cluster{Version: version, Email: "ops@example.com", Registry: "moostack.local", RegistryPort: 5000}
+	cluster := pinnedCluster(k3s.Cluster{Version: version, Email: "ops@example.com", Registry: "moostack.local", RegistryPort: 5000})
 	b := k3s.Through(nil, cluster)
 	if _, err := b.Nodes(within(t, time.Minute)); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
 		t.Fatalf("Nodes before the cluster has a control plane: %v", err)
@@ -1162,7 +1219,7 @@ func TestAddNodeMakesAHostTheControlPlaneTheBackendThenReachesTheClusterThrough(
 			installs = append(installs, cmd)
 		}
 	}
-	scripts, _ := k3s.Scripts(version, n.PrivateAddress)
+	scripts, _ := k3s.Scripts(cluster, n.Architecture, n.PrivateAddress)
 	if len(installs) != 1 || installs[0] != scripts["install-control-plane"] || !h.k3s {
 		t.Errorf("the installs run on the host were %q, want the control plane's once", installs)
 	}
@@ -1177,7 +1234,7 @@ func TestAddNodeMakesAHostTheControlPlaneTheBackendThenReachesTheClusterThrough(
 	joinName := unique("joins")
 	joining := aHost(t, "10.0.0.3")
 	joining.onStart = func() { registers(t, joinName, "10.0.0.3") }
-	joined := model.Node{Name: joinName, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	joined := model.Node{Name: joinName, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	if err := b.AddNode(within(t, time.Minute), joining, joined, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("AddNode of a node, by the backend that added the control plane: %v", err)
 	}
@@ -1196,8 +1253,8 @@ func TestTwoControlPlanesGetTwoTokens(t *testing.T) {
 		name := unique("cp")
 		h := aHost(t, "10.0.0.2")
 		h.onInstall = func() { registers(t, name, "10.0.0.2") }
-		n := model.Node{Name: name, ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 1966}
-		if err := k3s.Through(nil, k3s.Cluster{Version: version}).AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
+		n := model.Node{Name: name, ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966}
+		if err := k3s.Through(nil, pinnedCluster(k3s.Cluster{Version: version})).AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
 		}
 		tokens[h.files["/etc/rancher/k3s/config.yaml"]] = true
@@ -1227,7 +1284,7 @@ func TestAddNodeJoinsAHostToTheControlPlane(t *testing.T) {
 	if want := k3s.NodeFiles(n, theCluster(), netip.MustParseAddr("10.0.0.2"), joinToken); !maps.Equal(h.files, want) {
 		t.Errorf("the host has the files\n%s\nwant\n%s", listed(h.files), listed(want))
 	}
-	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
+	scripts, _ := k3s.Scripts(theCluster(), "amd64", netip.MustParseAddr("10.0.0.2"))
 	var ran []string
 	for _, cmd := range h.ran {
 		switch cmd {
@@ -1328,7 +1385,7 @@ func joins(t *testing.T, b *k3s.Backend) string {
 	name := unique("private")
 	h := aHost(t, "10.0.0.3")
 	h.onStart = func() { registers(t, name, "10.0.0.3") }
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("AddNode: %v", err)
 	}
@@ -1422,7 +1479,7 @@ func TestAJoinUndoneAfterItsIssuerLandedLeavesTheIssuerOfTheNodesLeft(t *testing
 	cp := &landsThenFails{host: aHost(t, "10.0.0.2")}
 	h := aHost(t, "10.0.0.3")
 	h.onStart = func() { registers(t, name, "10.0.0.3", "192.0.2.10") }
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	err := k3s.Through(cp, theCluster()).AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {})
 	if want := "writing the issuer: the connection was lost"; err == nil || err.Error() != want {
 		t.Errorf("AddNode: %v, want %s", err, want)
@@ -1445,7 +1502,7 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 		if len(names) == 0 || len(names) < 4 && rng.IntN(3) != 0 {
 			name := unique("seq")
 			h := aHost(t, "10.0.0.3")
-			n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+			n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 			address := ""
 			if rng.IntN(2) == 0 {
 				if lastPublicSecond > 0 {
@@ -1655,7 +1712,7 @@ func TestAJoinWhoseIssuerCantBeWrittenLeavesNothingOnTheHostOrInTheCluster(t *te
 		cp, h := aHost(t, "10.0.0.2"), aHost(t, "10.0.0.3")
 		cp.failAt = at
 		h.onStart = func() { registers(t, name, "10.0.0.3") }
-		n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+		n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 		var steps told
 		err := k3s.Through(cp, theCluster()).AddNode(within(t, time.Minute), h, n, steps.step)
 		if err == nil || !strings.HasPrefix(err.Error(), want) {
@@ -1735,7 +1792,7 @@ func TestAddNodeReturnsOnceTheNodeIsReadyAtItsPrivateAddress(t *testing.T) {
 	h := aHost(t, "10.0.0.3")
 	h.onStart = func() { registers(t, name, "10.0.0.99") }
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	var steps told
 	err := b.AddNode(within(t, 5*time.Second), h, n, steps.step)
 	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't Ready at 10.0.0.3 after 10m0s\n") || !strings.Contains(err.Error(), "\nnode "+name+" at 10.0.0.99: ready\n") {
@@ -1754,7 +1811,7 @@ func TestAddNodeReturnsOnceTheClusterSaysTheNodesPublicAddress(t *testing.T) {
 	h := aHost(t, "10.0.0.3")
 	h.onStart = func() { registers(t, name, "10.0.0.3") }
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	err := b.AddNode(within(t, 5*time.Second), h, n, func(orchestrator.Progress) {})
 	other := withPublicAddress(t)
 	if err == nil || !strings.HasPrefix(err.Error(), name+" isn't Ready at 10.0.0.3 after 10m0s, with the public address 192.0.2.10\n") ||
@@ -1762,7 +1819,7 @@ func TestAddNodeReturnsOnceTheClusterSaysTheNodesPublicAddress(t *testing.T) {
 		t.Errorf("AddNode of a node whose public address the cluster doesn't say: %v\nwant that it isn't Ready with it, and the node listed at its private address alone", err)
 	}
 	h2 := aHost(t, "10.0.0.3")
-	err = b.AddNode(within(t, 5*time.Second), h2, model.Node{Name: unique("unsaid"), PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}, func(orchestrator.Progress) {})
+	err = b.AddNode(within(t, 5*time.Second), h2, model.Node{Name: unique("unsaid"), PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}, func(orchestrator.Progress) {})
 	if err == nil || !strings.Contains(err.Error(), "\nnode "+other+" at 10.0.9.8 and 192.0.2.20: ready\n") {
 		t.Errorf("AddNode of a node that never registers, beside a node with a public address: %v\nwant that node listed with both its addresses", err)
 	}
@@ -1777,7 +1834,7 @@ func TestAStartThatHangsEndsOnceTheNodeIsReady(t *testing.T) {
 	h.hangs = true
 	h.onInstall = func() { registers(t, name, "10.0.0.3") }
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	if err := b.AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("AddNode of a node that is Ready while its start still waits: %v", err)
 	}
@@ -1814,7 +1871,7 @@ func TestAnAddNodeThatFailsAtAnyStepLeavesNothingOnTheHostOrInTheCluster(t *test
 				h.onStart = func() { registers(t, name, "10.0.0.3") }
 			}
 			var cp orchestrator.Host
-			cluster := k3s.Cluster{Version: version}
+			cluster := pinnedCluster(k3s.Cluster{Version: version})
 			if !tc.controlPlane {
 				cp, cluster = aHost(t, "10.0.0.2"), theCluster()
 				if tc.at == "start" {
@@ -1822,7 +1879,7 @@ func TestAnAddNodeThatFailsAtAnyStepLeavesNothingOnTheHostOrInTheCluster(t *test
 				}
 			}
 			b := k3s.Through(cp, cluster)
-			n := model.Node{Name: name, ControlPlane: tc.controlPlane, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, GOMEMLIMIT: "196MiB", RegistryTLS: testRegistryTLS()}
+			n := model.Node{Name: name, ControlPlane: tc.controlPlane, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, GOMEMLIMIT: "196MiB", RegistryTLS: testRegistryTLS()}
 			var steps told
 			d := time.Minute
 			if tc.never {
@@ -1863,7 +1920,7 @@ func TestAnAddNodeWhoseContextEndsUninstallsAllTheSameAndFailsWithTheCause(t *te
 	h := aHost(t, "10.0.0.3")
 	h.onInstall = func() { cancel(cause) }
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	var steps told
 	if err := b.AddNode(ctx, h, n, steps.step); err == nil || err.Error() != cause.Error() {
 		t.Errorf("AddNode: %v, want the context's cause alone", err)
@@ -1879,7 +1936,7 @@ func TestAnUndoThatFailsIsInTheErrorBesideWhatFailedFirst(t *testing.T) {
 	bad := &failingHost{host: h, at: "uninstall.sh"}
 	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
 	name := unique("stuck")
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	err := b.AddNode(within(t, time.Minute), bad, n, func(orchestrator.Progress) {})
 	want := "installing k3s: exit 1: install failed\nuninstalling from " + name + ": exit 3: k3s-agent-uninstall.sh failed"
 	if err == nil || err.Error() != want {
@@ -1936,8 +1993,8 @@ func TestANameANodeCantHaveIsRefusedBeforeAnythingRunsAndIsInNoCommand(t *testin
 
 func TestUninstallRunsTheRolesUninstallAndFailsAsItDoes(t *testing.T) {
 	t.Parallel()
-	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
-	b := k3s.Through(nil, k3s.Cluster{Version: version})
+	scripts, _ := k3s.Scripts(theCluster(), "amd64", netip.MustParseAddr("10.0.0.2"))
+	b := k3s.Through(nil, pinnedCluster(k3s.Cluster{Version: version}))
 	for name, controlPlane := range map[string]bool{"uninstall-control-plane": true, "uninstall-node": false} {
 		h := aHost(t, "10.0.0.3")
 		h.k3s = true
@@ -1981,7 +2038,7 @@ func uninstallUnder(root, script string) (int, string) {
 
 func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 	t.Parallel()
-	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
+	scripts, _ := k3s.Scripts(theCluster(), "amd64", netip.MustParseAddr("10.0.0.2"))
 	const (
 		config, registries, issuer = "/etc/rancher/k3s/config.yaml", "/etc/rancher/k3s/registries.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml"
 		regCA, regCert, regKey     = "/etc/rancher/k3s/registry-ca.crt", "/etc/rancher/k3s/registry-client.crt", "/etc/rancher/k3s/registry-client.key"
@@ -2010,7 +2067,7 @@ func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 		"a control plane whose k3s is gone": {
 			controlPlane: true,
 			status:       -1,
-			removed:      []string{config, issuer},
+			removed:      []string{"/usr/local/bin/k3s", "/usr/local/bin/k3s.download", config, issuer},
 			calls:        "pgrep daemon-reload",
 		},
 		"a control plane with files of others beside k3s's": {
@@ -2089,13 +2146,14 @@ func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 
 func TestSequencesOfInstallsAndUninstallsLeaveOnlyWhatIsntANodes(t *testing.T) {
 	t.Parallel()
-	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
+	scripts, _ := k3s.Scripts(theCluster(), "amd64", netip.MustParseAddr("10.0.0.2"))
 	others := []string{"/etc/other", "/etc/moostack/zot.json", "/etc/moostack/zot/ca.crt", "/etc/moostack/zot/admin.key", "/var/lib/moostack/applied-commit", "/etc/rancher/k3s/other", "/usr/local/bin/other", "/usr/local/bin/zot", "/var/lib/other/blob"}
 	for seed := range uint64(40) {
 		rng := rand.New(rand.NewPCG(seed, 1))
 		controlPlane := rng.IntN(2) == 0
 		root := t.TempDir()
 		mine := slices.Collect(maps.Keys(k3s.NodeFiles(model.Node{ControlPlane: controlPlane, PrivateAddress: netip.MustParseAddr("10.0.0.3"), RegistryTLS: testRegistryTLS()}, theCluster(), netip.MustParseAddr("10.0.0.2"), "t")))
+		mine = append(mine, "/usr/local/bin/k3s", "/usr/local/bin/k3s.download")
 		script, own := scripts["uninstall-node"], "/usr/local/bin/k3s-agent-uninstall.sh"
 		if controlPlane {
 			mine = append(mine, "/var/lib/rancher/k3s/server/manifests/moostack-console.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml")
@@ -2373,7 +2431,7 @@ func TestRemoveNodeDrainsTheNodeUninstallsFromItsHostAndDeletesIt(t *testing.T) 
 	if !uninstalledBeforeDelete {
 		t.Error("the node was deleted before its host was uninstalled from")
 	}
-	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
+	scripts, _ := k3s.Scripts(theCluster(), "amd64", netip.MustParseAddr("10.0.0.2"))
 	if len(h.ran) != 1 || h.ran[0] != scripts["uninstall-node"] || h.left() != "" {
 		t.Errorf("the host ran %q and still has %q, want a node's uninstall alone", h.commands(), h.left())
 	}
@@ -2643,7 +2701,7 @@ func TestAnAddNodeCutOffWhoseUndoFailsSaysWhatIsLeftBesideTheCause(t *testing.T)
 	h := aHost(t, "10.0.0.3")
 	h.onInstall = func() { cancel(cause) }
 	bad := &failingHost{host: h, at: "uninstall.sh"}
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, bad, n, func(orchestrator.Progress) {})
 	want := "the operation lock is lost\nuninstalling from " + name + ": exit 3: k3s-agent-uninstall.sh failed"
 	if err == nil || err.Error() != want || !errors.Is(err, cause) {
@@ -2663,7 +2721,7 @@ func TestAJoinCutOffAfterItsNodeRegisteredUninstallsAndDeletesTheNode(t *testing
 		registers(t, name, "10.0.0.99")
 		cancel(cause)
 	}
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	if err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, h, n, func(orchestrator.Progress) {}); err == nil || err.Error() != "interrupted" {
 		t.Errorf("AddNode: %v, want the cause alone", err)
 	}
@@ -2677,7 +2735,7 @@ func TestAddNodeRefusesTheNameOfANodeTheClusterHasAndLeavesThatNode(t *testing.T
 	registers(t, name, "10.0.0.7")
 	h := aHost(t, "10.0.0.3")
 	var steps told
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(within(t, time.Minute), h, n, steps.step)
 	if want := "the cluster has a node " + name + " already"; err == nil || err.Error() != want {
 		t.Errorf("AddNode: %v\nwant %s", err, want)
@@ -2692,11 +2750,11 @@ func TestAControlPlanesStartingIsToldOnlyOnceTheWaitForItsDownloadEnded(t *testi
 	h := aHost(t, "10.0.0.2")
 	h.downloaded = make(chan struct{})
 	h.onInstall = func() { registers(t, name, "10.0.0.2") }
-	n := model.Node{Name: name, ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 1966}
+	n := model.Node{Name: name, ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966}
 	var steps told
 	done := make(chan error, 1)
 	go func() {
-		done <- k3s.Through(nil, k3s.Cluster{Version: version}).AddNode(within(t, time.Minute), h, n, steps.step)
+		done <- k3s.Through(nil, pinnedCluster(k3s.Cluster{Version: version})).AddNode(within(t, time.Minute), h, n, steps.step)
 	}()
 	select {
 	case err := <-done:
@@ -2831,9 +2889,9 @@ func TestAControlPlaneWhoseDownloadOutlastsTheWaitForItIsStillToldToStart(t *tes
 		time.Sleep(500 * time.Millisecond)
 		registers(t, name, "10.0.0.2")
 	}
-	n := model.Node{Name: name, ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", MemoryMiB: 1966}
+	n := model.Node{Name: name, ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966}
 	var steps told
-	if err := k3s.Through(nil, k3s.Cluster{Version: version}).AddNode(within(t, time.Minute), h, n, steps.step); err != nil {
+	if err := k3s.Through(nil, pinnedCluster(k3s.Cluster{Version: version})).AddNode(within(t, time.Minute), h, n, steps.step); err != nil {
 		t.Fatal(err)
 	}
 	if want := []orchestrator.Step{orchestrator.Installing, orchestrator.Starting, orchestrator.WaitingForNode}; !slices.Equal(steps.all(), want) {
@@ -2847,7 +2905,7 @@ func TestAnAddNodeThatFailsAndIsThenCutOffDuringItsUndoStillSaysWhatFailed(t *te
 	h := aHost(t, "10.0.0.3")
 	h.failAt = "install"
 	cutting := &cutAt{host: h, at: "uninstall.sh", cut: func() { cancel(errors.New("interrupted")) }}
-	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
 	err := k3s.Through(aHost(t, "10.0.0.2"), theCluster()).AddNode(ctx, cutting, n, func(orchestrator.Progress) {})
 	if want := "interrupted\ninstalling k3s: exit 1: install failed"; err == nil || err.Error() != want {
 		t.Errorf("AddNode: %v\nwant %s", err, want)
@@ -2871,7 +2929,7 @@ func (c *cutAt) Run(ctx context.Context, cmd string, stdin io.Reader) (string, e
 }
 
 func TestTheWaitForK3ssDownloadEndsOnceItIsThereOrNoInstallRuns(t *testing.T) {
-	scripts, _ := k3s.Scripts(version, netip.MustParseAddr("10.0.0.2"))
+	scripts, _ := k3s.Scripts(theCluster(), "amd64", netip.MustParseAddr("10.0.0.2"))
 	for name, c := range map[string]struct {
 		installing, appears int
 		exit                int
@@ -3136,6 +3194,7 @@ func TestAddRemoveAndFailedAddUndoReconcileAppNetworkPolicies(t *testing.T) {
 		PrivateAddress: netip.MustParseAddr("10.0.8.10"),
 		PublicAddress:  netip.MustParseAddr("198.51.100.10"),
 		Interface:      "ens10",
+		Architecture:   "amd64",
 		MemoryMiB:      2048,
 		RegistryTLS:    testRegistryTLS(),
 	}
@@ -3163,6 +3222,7 @@ func TestAddRemoveAndFailedAddUndoReconcileAppNetworkPolicies(t *testing.T) {
 		PrivateAddress: netip.MustParseAddr("10.0.8.11"),
 		PublicAddress:  netip.MustParseAddr("198.51.100.11"),
 		Interface:      "ens10",
+		Architecture:   "amd64",
 		MemoryMiB:      2048,
 		RegistryTLS:    testRegistryTLS(),
 	}

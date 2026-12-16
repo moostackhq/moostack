@@ -99,6 +99,7 @@ const (
 	partOfValue       = "moostack"
 	nameLabel         = "app.kubernetes.io/name"
 	componentLabel    = "app.kubernetes.io/component"
+	versionLabel      = "app.kubernetes.io/version"
 	projectLabel      = "moostack.dev/project"
 	environmentLabel  = "moostack.dev/environment"
 	appLabel          = "moostack.dev/app"
@@ -270,6 +271,143 @@ func ingressAnnotations() map[string]any {
 	}
 }
 
+func labelSafeVersion(version string) string {
+	if version == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(version))
+	for i := 0; i < len(version); i++ {
+		c := version[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "._-")
+	if len(s) > maxName {
+		s = strings.TrimRight(s[:maxName], "._-")
+	}
+	return s
+}
+
+func withVersion(m map[string]any, version string) map[string]any {
+	if v := labelSafeVersion(version); v != "" {
+		m[versionLabel] = v
+	}
+	return m
+}
+
+func versionOf(o metav1.Object) string {
+	return o.GetLabels()[versionLabel]
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSHA256Digest(s string) bool {
+	hexPart, ok := strings.CutPrefix(s, "sha256:")
+	return ok && isSHA256Hex(hexPart)
+}
+
+func isSafeConsoleImageRef(s string) bool {
+	if len(s) == 0 || len(s) > 512 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x21 || c > 0x7e || c == '?' || c == '#' || c == '\'' || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidOCIRepo(repo string) bool {
+	if len(repo) == 0 || !isSafeConsoleImageRef(repo) || strings.Contains(repo, "@") {
+		return false
+	}
+	host, path, ok := strings.Cut(repo, "/")
+	if !ok || len(path) == 0 || len(path) > 255 || len(host) == 0 {
+		return false
+	}
+	if !strings.ContainsAny(host, ".:") && host != "localhost" {
+		return false
+	}
+	for seg := range strings.SplitSeq(path, "/") {
+		if len(seg) == 0 {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isValidOCITag(tag string) bool {
+	if len(tag) == 0 || len(tag) > 128 || tag[0] == '.' || tag[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(tag); i++ {
+		c := tag[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isDigestImageRef(s string) bool {
+	if !isSafeConsoleImageRef(s) {
+		return false
+	}
+	repoTag, digest, ok := strings.Cut(s, "@")
+	if !ok || !isSHA256Digest(digest) {
+		return false
+	}
+	slash := strings.LastIndexByte(repoTag, '/')
+	if slash < 0 {
+		return false
+	}
+	colon := strings.LastIndexByte(repoTag, ':')
+	if colon > slash {
+		return isValidOCIRepo(repoTag[:colon]) && isValidOCITag(repoTag[colon+1:])
+	}
+	return isValidOCIRepo(repoTag)
+}
+
+func isOCIChartRef(s string) bool {
+	if !isSafeConsoleImageRef(s) {
+		return false
+	}
+	rest, ok := strings.CutPrefix(s, "oci://")
+	if !ok {
+		return false
+	}
+	repo, digest, ok := strings.Cut(rest, "@")
+	return ok && isValidOCIRepo(repo) && isSHA256Digest(digest)
+}
+
+func ownedBySystem(o metav1.Object, name string) bool {
+	l := o.GetLabels()
+	return l[managedByLabel] == managedByValue && l[partOfLabel] == partOfValue && l[nameLabel] == name
+}
+
 func systemLabels(name string, component ...string) map[string]any {
 	m := map[string]any{
 		managedByLabel: managedByValue,
@@ -282,14 +420,22 @@ func systemLabels(name string, component ...string) map[string]any {
 	return m
 }
 
+func versionedSystemLabels(name, version string, component ...string) map[string]any {
+	return withVersion(systemLabels(name, component...), version)
+}
+
 func featureLabels(name, feature string) map[string]any {
 	m := systemLabels(name)
 	m[featureLabel] = feature
 	return m
 }
 
-func metricsServerAggregatedRoleLabels() map[string]any {
-	m := featureLabels(partMetricsServer, metricsServerName)
+func versionedFeatureLabels(name, feature, version string) map[string]any {
+	return withVersion(featureLabels(name, feature), version)
+}
+
+func metricsServerAggregatedRoleLabels(version string) map[string]any {
+	m := versionedFeatureLabels(partMetricsServer, metricsServerName, version)
 	m[aggregateAdminLabel] = "true"
 	m[aggregateEditLabel] = "true"
 	m[aggregateViewLabel] = "true"
@@ -300,6 +446,10 @@ func storageLabels(name, backend, component string) map[string]any {
 	m := systemLabels(name, component)
 	m[storageLabel] = backend
 	return m
+}
+
+func versionedStorageLabels(name, backend, component, version string) map[string]any {
+	return withVersion(storageLabels(name, backend, component), version)
 }
 
 func issuerLabels(issuerName string) map[string]any {

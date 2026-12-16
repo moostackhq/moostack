@@ -174,15 +174,22 @@ type plannedDomainChange struct {
 	Unchanged bool
 }
 
+type plannedConsoleChange struct {
+	From model.ComponentState
+	To   resolvedConsolePin
+}
+
 type clusterPlan struct {
 	Ref           string
 	Engine        clusterdir.Engine
+	Pins          resolvedClusterPins
 	CPName        string
 	AddCP         *plannedNodeAdd
 	AddWorkers    []plannedNodeAdd
 	TargetUpdates []plannedTargetUpdate
 	RemoveWorkers []plannedNodeRemove
 	RemoveCP      *plannedNodeRemove
+	Console       *plannedConsoleChange
 	ACME          *plannedACMEChange
 	Storage       *plannedStorageChange
 	SecretPath    string
@@ -190,8 +197,12 @@ type clusterPlan struct {
 	HadSecretFile bool
 	Features      *plannedFeaturesChange
 	Domain        *plannedDomainChange
-	Warnings      []string
-	StateDirty    bool
+	Warnings               []string
+	StateDirty             bool
+	SyncComponents         bool
+	HasPlannedState        bool
+	PlannedStateEngine     clusterdir.Engine
+	PlannedStateComponents clusterdir.StateComponents
 }
 
 func (p clusterPlan) hasNodeChanges() bool {
@@ -199,7 +210,7 @@ func (p clusterPlan) hasNodeChanges() bool {
 }
 
 func (p clusterPlan) isEmpty() bool {
-	return !p.hasNodeChanges() && p.ACME == nil && p.Storage == nil && p.Features == nil && p.Domain == nil
+	return !p.hasNodeChanges() && p.Console == nil && p.ACME == nil && p.Storage == nil && p.Features == nil && p.Domain == nil
 }
 
 func formatClusterPlan(p clusterPlan) string {
@@ -296,6 +307,20 @@ func formatClusterPlan(p clusterPlan) string {
 		}
 	}
 
+	if p.Console != nil {
+		b.WriteString("  Components:\n")
+		fromVer := tui.Clean(p.Console.From.Version)
+		toVer := tui.Clean(p.Console.To.Version)
+		switch {
+		case fromVer != "" && fromVer != toVer:
+			fmt.Fprintf(&b, "    ~ console: %s -> %s\n", fromVer, toVer)
+		case fromVer == "" && toVer != "":
+			fmt.Fprintf(&b, "    ~ console: -> %s\n", toVer)
+		default:
+			fmt.Fprintf(&b, "    ~ console: %s (image updated)\n", cmp.Or(toVer, "updated"))
+		}
+	}
+
 	if p.ACME != nil {
 		b.WriteString("  ACME:\n")
 		from, to := p.ACME.From, p.ACME.To
@@ -359,6 +384,16 @@ func formatClusterPlan(p clusterPlan) string {
 			b.WriteString("    + metrics_server: enabled\n")
 		} else if !p.Features.To.MetricsServer && p.Features.From.MetricsServer {
 			b.WriteString("    - metrics_server: disabled\n")
+		} else if p.Features.To.MetricsServer && p.Features.From.MetricsServer {
+			fromVer := tui.Clean(p.Features.From.MetricsServerVersion)
+			toVer := tui.Clean(p.Features.To.MetricsServerVersion)
+			if fromVer != "" && fromVer != toVer {
+				fmt.Fprintf(&b, "    ~ metrics_server: %s -> %s\n", fromVer, toVer)
+			} else if fromVer == "" && toVer != "" {
+				fmt.Fprintf(&b, "    ~ metrics_server: -> %s\n", toVer)
+			} else {
+				fmt.Fprintf(&b, "    ~ metrics_server: %s (image updated)\n", cmp.Or(toVer, "updated"))
+			}
 		}
 	}
 

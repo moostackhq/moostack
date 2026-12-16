@@ -1,5 +1,6 @@
 Cluster prod  k3s v1.37.2+k3s1  1 node  0 projects  0 environments  0 apps
 Features: none  Storage: local (default)
+Components: console dev (dev), zot v2.1.23, cert_manager v1.21.3
 
 Nodes
   + node1  control plane  v1.37.2+k3s1  amd64  1974 MiB  10.0.0.2

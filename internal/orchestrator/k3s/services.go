@@ -281,9 +281,7 @@ func (a *api) waitTraefikStrictPrefix(ctx context.Context, t *items) error {
 	return err
 }
 
-const certManagerVersion = "v1.21.3"
-
-func certManager() string {
+func certManager(pin CertManagerPin) string {
 	return fmt.Sprintf(`apiVersion: helm.cattle.io/v1
 kind: HelmChart
 metadata:
@@ -291,16 +289,28 @@ metadata:
   namespace: %[2]s
   labels:
 %[3]sspec:
-  repo: https://charts.jetstack.io
-  chart: %[1]s
-  version: %[4]s
+  chart: %[4]s
   targetNamespace: %[5]s
   createNamespace: true
   valuesContent: |-
     crds:
       enabled: true
     enableCertificateOwnerRef: true
-`, certManagerName, kubeSystemNamespace, yamlMap(4, systemLabels(partCertManager)), certManagerVersion, certManagerNamespace)
+    image:
+      digest: %[6]s
+    webhook:
+      image:
+        digest: %[7]s
+    cainjector:
+      image:
+        digest: %[8]s
+    acmesolver:
+      image:
+        digest: %[9]s
+    startupapicheck:
+      image:
+        digest: %[10]s
+`, certManagerName, kubeSystemNamespace, yamlMap(4, versionedSystemLabels(partCertManager, pin.Version)), pin.Chart, certManagerNamespace, pin.Controller, pin.Webhook, pin.CAInjector, pin.ACMESolver, pin.StartupAPICheck)
 }
 
 const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
@@ -638,13 +648,13 @@ metadata:
 `, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName)
 }
 
-func consoleObjects(image string, addresses []netip.Addr) string {
+func consoleObjects(console model.ConsoleSpec, addresses []netip.Addr) string {
 	var hosts []string
 	for _, a := range addresses {
 		hosts = append(hosts, "Host(`"+a.String()+"`)")
 	}
-	labels4 := yamlMap(4, systemLabels(partConsole))
-	labels8 := yamlMap(8, systemLabels(partConsole))
+	labels4 := yamlMap(4, versionedSystemLabels(partConsole, console.Version))
+	labels8 := yamlMap(8, versionedSystemLabels(partConsole, console.Version))
 	sel4 := yamlMap(4, consoleSelector())
 	sel6 := yamlMap(6, consoleSelector())
 	return fmt.Sprintf(`apiVersion: v1
@@ -766,22 +776,49 @@ metadata:
         - name: %[4]s
           port: http
   tls: {}
-`, systemNamespace, image, strings.Join(hosts, " || "), consoleName, consoleContainer, labels4, labels8, sel4, sel6, controlPlaneRoleLabel)
+`, systemNamespace, console.Image, strings.Join(hosts, " || "), consoleName, consoleContainer, labels4, labels8, sel4, sel6, controlPlaneRoleLabel)
 }
 
-func (b *Backend) RunConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
+func (a *api) readConsoleState(ctx context.Context) (model.ComponentState, error) {
+	d, err := a.client.AppsV1().Deployments(systemNamespace).Get(ctx, consoleName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return model.ComponentState{}, nil
+	}
+	if err != nil {
+		return model.ComponentState{}, fmt.Errorf("reading %s deployment: %w", consoleName, err)
+	}
+	if d.DeletionTimestamp != nil || !ownedBySystem(d, consoleName) || d.Status.AvailableReplicas < 1 {
+		return model.ComponentState{}, nil
+	}
+	if waiting, rollErr := deploymentRollingOut(*d); rollErr != nil || waiting != "" {
+		return model.ComponentState{}, nil
+	}
+	var image string
+	if len(d.Spec.Template.Spec.Containers) > 0 {
+		image = d.Spec.Template.Spec.Containers[0].Image
+	}
+	return model.ComponentState{
+		Version: versionOf(d),
+		Image:   image,
+	}, nil
+}
+
+func (b *Backend) RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	return causeIfEnded(ctx, b.runConsole(ctx, image, addresses, tell))
+	return causeIfEnded(ctx, b.runConsole(ctx, console, addresses, tell))
 }
 
-func (b *Backend) runConsole(ctx context.Context, image string, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
+func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
 	host, _ := b.controlPlane()
 	if host == nil {
 		return errNoControlPlane
 	}
-	if err := write(ctx, host, autoDeployFile(manifestConsole), consoleObjects(image, addresses)); err != nil {
+	if !isSafeConsoleImageRef(console.Image) {
+		return fmt.Errorf("console image %q is invalid", console.Image)
+	}
+	if err := write(ctx, host, autoDeployFile(manifestConsole), consoleObjects(console, addresses)); err != nil {
 		return fmt.Errorf("writing the console's objects: %w", err)
 	}
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
@@ -793,6 +830,7 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 		return err
 	}
 	deployments := a.client.AppsV1().Deployments(systemNamespace)
+	wantVersion := labelSafeVersion(console.Version)
 	var why error
 	err = poll(ctx, consoleAppliedTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
 		d, err := deployments.Get(ctx, consoleName, metav1.GetOptions{})
@@ -807,11 +845,19 @@ func (b *Backend) runConsole(ctx context.Context, image string, addresses []neti
 		if containers := d.Spec.Template.Spec.Containers; len(containers) > 0 {
 			runs = containers[0].Image
 		}
-		why = fmt.Errorf("the console runs %s", runs)
-		if runs != image {
+		runsVersion := versionOf(d)
+		versionMatch := wantVersion == "" || runsVersion == wantVersion
+		if runs != console.Image {
+			why = fmt.Errorf("the console runs %s", runs)
+		} else if !versionMatch {
+			why = fmt.Errorf("the console runs %s (version %q, want %q)", runs, runsVersion, wantVersion)
+		} else {
+			why = fmt.Errorf("the console runs %s", runs)
+		}
+		if runs != console.Image || !versionMatch {
 			state("waiting for the cluster to start it")
 		}
-		return runs == image, nil
+		return runs == console.Image && versionMatch, nil
 	})
 	if errors.Is(err, errNotInTime) {
 		return fmt.Errorf("the console's objects weren't applied: %w", why)

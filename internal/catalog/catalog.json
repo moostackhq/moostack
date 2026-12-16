@@ -11,8 +11,8 @@
           "manifest_schema": 1,
           "install_script_sha256": "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b",
           "sha256": {
-            "amd64": "0000000000000000000000000000000000000000000000000000000000000001",
-            "arm64": "0000000000000000000000000000000000000000000000000000000000000002"
+            "amd64": "265b3ee6a3198ef14033c63ef46cbb32370d83795199fb6d1b01f21575eddbda",
+            "arm64": "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b"
           }
         }
       }
@@ -63,7 +63,7 @@
         "v0.9.0": {
           "min_mooctl": "v0.1.0",
           "manifest_schema": 1,
-          "image": "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:0000000000000000000000000000000000000000000000000000000000000004"
+          "image": "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"
         }
       }
     },
@@ -74,12 +74,12 @@
           "min_mooctl": "v0.1.0",
           "manifest_schema": 1,
           "images": {
-            "driver": "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:0000000000000000000000000000000000000000000000000000000000000005",
-            "attacher": "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:0000000000000000000000000000000000000000000000000000000000000006",
-            "provisioner": "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:0000000000000000000000000000000000000000000000000000000000000007",
-            "resizer": "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:0000000000000000000000000000000000000000000000000000000000000008",
-            "node_driver_registrar": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:0000000000000000000000000000000000000000000000000000000000000009",
-            "livenessprobe": "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:000000000000000000000000000000000000000000000000000000000000000a"
+            "driver": "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:feecb2cbead3cb0cc82ce7a046ddd7a1aa574319dce17edc71c5f74273fdd3b1",
+            "attacher": "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559",
+            "provisioner": "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:9e76a2c599ffd7a66f08feeb62ddec61e3545eaa442f8f8f6a495569c0b06829",
+            "resizer": "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc",
+            "node_driver_registrar": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5",
+            "livenessprobe": "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:d06ac4f9242654f278d9c8a4e343b0516542bfc614218d469959c6428765e97f"
           }
         }
       }

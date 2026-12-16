@@ -59,7 +59,7 @@ func NodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) m
 	return files
 }
 
-func Scripts(version string, controlPlane netip.Addr) (map[string]string, error) {
+func Scripts(c Cluster, arch string, controlPlane netip.Addr) (map[string]string, error) {
 	scripts := map[string]string{
 		"facts":                   factsScript,
 		"downloaded":              downloadedScript,
@@ -69,7 +69,7 @@ func Scripts(version string, controlPlane netip.Addr) (map[string]string, error)
 		"uninstall-node":          uninstallScript(agentRole),
 	}
 	for name, r := range map[string]role{"install-control-plane": controlPlaneRole, "install-node": agentRole} {
-		script, err := installScript(version, r)
+		script, err := installScript(c, arch, r)
 		if err != nil {
 			return nil, err
 		}
@@ -78,8 +78,8 @@ func Scripts(version string, controlPlane netip.Addr) (map[string]string, error)
 	return scripts, nil
 }
 
-func ConsoleObjects(image string, addresses []netip.Addr) string {
-	return consoleObjects(image, addresses)
+func ConsoleObjects(console model.ConsoleSpec, addresses []netip.Addr) string {
+	return consoleObjects(console, addresses)
 }
 
 func SystemObjects(controlPlane netip.Addr) string {

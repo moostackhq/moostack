@@ -15,6 +15,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/appfile"
+	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/interrupt"
 )
@@ -135,7 +136,7 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	if err := runConsole(ctx, r, orch, cpClient, cp, digest, adminTLS); err != nil {
+	if err := runConsole(ctx, r, orch, cpClient, cp, buildinfo.ChannelDev, digest, adminTLS); err != nil {
 		return err
 	}
 	fmt.Fprintf(env.Stdout, "Deployed the console to %s\nImage: %s\n", d.Cluster.Ref, image)

@@ -191,21 +191,40 @@ func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote,
 	return err
 }
 
-func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, console, consoleAt string) (*model.RegistryTLS, error) {
+func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, pins resolvedClusterPins, consoleTar, consoleAt string) (*model.RegistryTLS, clusterdir.ConsoleState, error) {
 	var pki registry.PKI
 	var nodeTLS *model.RegistryTLS
+	var consoleState clusterdir.ConsoleState
 	if node.ControlPlane {
 		var err error
 		pki, err = registry.GeneratePKI(node.PrivateAddress)
 		if err != nil {
-			return nil, err
+			return nil, clusterdir.ConsoleState{}, err
 		}
 		nodeTLS = modelRegistryTLS(pki.NodeTLS())
 		preflight.RegistryTLS = nodeTLS.Clone()
 	}
-	added, uninstalling, err := install(ctx, r, orch, host, node, preflight, pki)
+	added, uninstalling, err := install(ctx, r, orch, host, node, preflight, pki, pins.Zot)
 	if err == nil && node.ControlPlane {
-		err = installConsole(ctx, r, orch, host, node, console, pki.AdminTLS())
+		if pins.Console.Track == consoleTrackOCI {
+			err = runConsoleOCI(ctx, r, orch, node, pins.Console.Version, pins.Console.Image)
+			if err == nil {
+				consoleState = clusterdir.ConsoleState{
+					Version: pins.Console.Version,
+					Image:   pins.Console.Image,
+				}
+			}
+		} else {
+			var pushedImage string
+			pushedImage, err = installConsole(ctx, r, orch, host, node, pins.Console.Version, consoleTar, pki.AdminTLS())
+			if err == nil {
+				consoleState = clusterdir.ConsoleState{
+					Version: pins.Console.Version,
+					Image:   pushedImage,
+					Channel: pins.Console.Channel,
+				}
+			}
+		}
 	}
 	if err == nil && node.ControlPlane && consoleAt != "" {
 		routing := r.Step("Adding the console's route at " + consoleAt)
@@ -217,7 +236,7 @@ func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, hos
 		}
 	}
 	if err == nil {
-		return nodeTLS, nil
+		return nodeTLS, consoleState, nil
 	}
 	undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 	defer cancel()
@@ -244,10 +263,10 @@ func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, hos
 	default:
 		uninstalling.Done()
 	}
-	return nil, err
+	return nil, clusterdir.ConsoleState{}, err
 }
 
-func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, pki registry.PKI) (added bool, uninstalling *tui.Step, err error) {
+func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, pki registry.PKI, zotPin clusterdir.ZotState) (added bool, uninstalling *tui.Step, err error) {
 	interrupted := ctx.Err
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -285,9 +304,12 @@ func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator,
 			}
 			started = true
 			go func() {
-				err := uploadZotPKI(installing, host, pki)
+				zotScript, err := registry.ZotScript(zotPin.Version, node.Architecture, zotPin.SHA256[node.Architecture], node.PrivateAddress)
 				if err == nil {
-					_, err = runStoppable(installing, host, registry.ZotScript(node.Architecture, node.PrivateAddress))
+					err = uploadZotPKI(installing, host, pki)
+				}
+				if err == nil {
+					_, err = runStoppable(installing, host, zotScript)
 				}
 				switch {
 				case err == nil:
@@ -353,24 +375,40 @@ func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator,
 
 const consoleRepository = "moostack-system/console"
 
-func installConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, console string, adminTLS registry.TLS) error {
+func installConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, version, console string, adminTLS registry.TLS) (string, error) {
 	pushing := r.Step("Pushing the console")
 	digest, err := registry.Push(ctx, map[string]string{node.Architecture: console}, registryAddr(node), consoleRepository, host.DialTCP, adminTLS, pushing.Progress)
 	if err != nil {
 		pushing.Fail()
-		return fmt.Errorf("the console's image: %w", err)
+		return "", fmt.Errorf("the console's image: %w", err)
 	}
 	pushing.Done()
-	return runConsole(ctx, r, orch, host, node, digest, adminTLS)
+	if err := runConsole(ctx, r, orch, host, node, version, digest, adminTLS); err != nil {
+		return "", err
+	}
+	return registry.Image(consoleRepository, digest), nil
 }
 
-func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, digest string, adminTLS registry.TLS) error {
+func runConsoleOCI(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, node clusterdir.Node, version, image string) error {
+	addresses := consoleAddresses(node)
+	tell, end := telling(r, func(orchestrator.Step) string { return "Waiting for the console to be ready" })
+	err := orch.RunConsole(ctx, model.ConsoleSpec{Version: version, Image: image}, addresses, tell)
+	end(err)
+	return err
+}
+
+func consoleAddresses(node clusterdir.Node) []netip.Addr {
 	addresses := []netip.Addr{node.PrivateAddress}
 	if node.PublicAddress.IsValid() {
 		addresses = []netip.Addr{node.PublicAddress, node.PrivateAddress}
 	}
+	return addresses
+}
+
+func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, version, digest string, adminTLS registry.TLS) error {
+	addresses := consoleAddresses(node)
 	tell, end := telling(r, func(orchestrator.Step) string { return "Waiting for the console to be ready" })
-	err := orch.RunConsole(ctx, registry.Image(consoleRepository, digest), addresses, tell)
+	err := orch.RunConsole(ctx, model.ConsoleSpec{Version: version, Image: registry.Image(consoleRepository, digest)}, addresses, tell)
 	end(err)
 	if err != nil {
 		return err

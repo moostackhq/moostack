@@ -52,7 +52,11 @@ func TestReconcileFeaturesMetricsServerAgainstRealAPIServer(t *testing.T) {
 		defer cancelEnable()
 		depDone := false
 		apiWaiting := false
-		err := b.ReconcileFeatures(enableCtx, model.ClusterFeatures{MetricsServer: true}, func(p orchestrator.Progress) {
+		err := b.ReconcileFeatures(enableCtx, model.ClusterFeatures{
+			MetricsServer:        true,
+			MetricsServerVersion: testMetricsServerVersion,
+			MetricsServerImage:   testMetricsServerImage,
+		}, func(p orchestrator.Progress) {
 			if p.Step == orchestrator.WaitingForReady && p.Item == "metrics-server" && p.Outcome == orchestrator.Done {
 				depDone = true
 			}
@@ -82,8 +86,8 @@ func TestReconcileFeaturesMetricsServerAgainstRealAPIServer(t *testing.T) {
 		t.Fatalf("containers = %+v, want 1", dep.Spec.Template.Spec.Containers)
 	}
 	c := dep.Spec.Template.Spec.Containers[0]
-	if c.Image != "registry.k8s.io/metrics-server/metrics-server:v0.9.0" {
-		t.Errorf("image = %q, want registry.k8s.io/metrics-server/metrics-server:v0.9.0", c.Image)
+	if c.Image != testMetricsServerImage {
+		t.Errorf("image = %q, want %s", c.Image, testMetricsServerImage)
 	}
 	if got := c.Resources.Requests.Memory().String(); got != "70Mi" {
 		t.Errorf("memory request = %q, want 70Mi", got)
@@ -301,6 +305,8 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 				Name:        "hetzner",
 				FS:          "ext4",
 				Credentials: map[string]string{"token": "hc_real_api_token_1"},
+				Version:     testHCloudCSIVersion,
+				Images:      testHCloudImages(),
 			},
 		},
 	}
@@ -330,6 +336,8 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 				Name:        "hetzner",
 				FS:          "xfs",
 				Credentials: map[string]string{"token": "hc_real_api_token_2"},
+				Version:     testHCloudCSIVersion,
+				Images:      testHCloudImages(),
 			},
 		},
 	}
@@ -497,7 +505,7 @@ func TestPVCExplicitStorageClassAndOnlineResizeAgainstRealAPIServer(t *testing.T
 		Default: "local",
 		Backends: []model.StorageBackend{
 			{Name: "local"},
-			{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "hc_real_resize_token"}},
+			{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "hc_real_resize_token"}, Version: testHCloudCSIVersion, Images: testHCloudImages()},
 		},
 	}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("ReconcileStorage(enable hetzner): %v", err)

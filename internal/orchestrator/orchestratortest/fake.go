@@ -42,10 +42,11 @@ type Fake struct {
 	named       map[string]model.AppRef
 	claims      map[model.AppRef][]string
 	claimSpecs  map[model.AppRef]map[string]model.VolumeSpec
-	nodes       map[string]model.Node
-	adding      map[string]bool
-	console     string
-	consoleHost string
+	nodes          map[string]model.Node
+	adding         map[string]bool
+	console        string
+	consoleVersion string
+	consoleHost    string
 	features    model.ClusterFeatures
 	acme        model.ACMEConfig
 	storage     map[string]model.StorageState
@@ -940,11 +941,61 @@ func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 	return nodes, nil
 }
 
-func (f *Fake) RunConsole(ctx context.Context, image string, _ []netip.Addr, tell func(orchestrator.Progress)) error {
+func fakeLabelSafeVersion(version string) string {
+	if version == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(version))
+	for i := 0; i < len(version); i++ {
+		c := version[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "._-")
+	if len(s) > 63 {
+		s = strings.TrimRight(s[:63], "._-")
+	}
+	return s
+}
+
+func isFakeDigestImageRef(s string) bool {
+	if len(s) == 0 || len(s) > 512 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	repoTag, digest, ok := strings.Cut(s, "@sha256:")
+	if !ok || repoTag == "" || len(digest) != 64 {
+		return false
+	}
+	for i := 0; i < len(digest); i++ {
+		c := digest[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *Fake) RunConsole(ctx context.Context, console model.ConsoleSpec, _ []netip.Addr, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "RunConsole")
 	f.mu.Unlock()
 	if err != nil {
 		return err
+	}
+	if console.Image != "" {
+		for i := 0; i < len(console.Image); i++ {
+			if console.Image[i] < 0x21 || console.Image[i] > 0x7e {
+				return fmt.Errorf("console image %q is invalid", console.Image)
+			}
+		}
 	}
 	for _, state := range []string{"", "waiting for the cluster to start it", "starting", "waiting for its health check"} {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: state})
@@ -953,7 +1004,8 @@ func (f *Fake) RunConsole(ctx context.Context, image string, _ []netip.Addr, tel
 		}
 	}
 	f.mu.Lock()
-	f.console = image
+	f.console = console.Image
+	f.consoleVersion = fakeLabelSafeVersion(console.Version)
 	f.mu.Unlock()
 	return nil
 }
@@ -1090,6 +1142,7 @@ func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
 	}
 	for name, st := range f.storage {
 		st.InUseBy = nil
+		st.Images = maps.Clone(st.Images)
 		byName[name] = st
 	}
 	inUse := f.storageInUseLocked()
@@ -1107,7 +1160,11 @@ func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
 		Features: f.features,
 		ACME:     f.acme,
 		Domain:   domain,
-		Storage:  storage,
+		Console: model.ComponentState{
+			Version: f.consoleVersion,
+			Image:   f.console,
+		},
+		Storage: storage,
 	}, nil
 }
 
@@ -1155,6 +1212,9 @@ func (f *Fake) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures
 	if want.MetricsServer && !caps.MetricsServer {
 		return errors.New("metrics-server isn't supported by this cluster backend")
 	}
+	if want.MetricsServer && !isFakeDigestImageRef(want.MetricsServerImage) {
+		return fmt.Errorf("metrics-server image %q must be pinned with @sha256:<64hex>", want.MetricsServerImage)
+	}
 	const itemName = "metrics-server"
 	if want.MetricsServer {
 		tell(orchestrator.Progress{Step: orchestrator.Applying})
@@ -1168,7 +1228,11 @@ func (f *Fake) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures
 			return context.Cause(ctx)
 		}
 		f.mu.Lock()
-		f.features = want
+		f.features = model.ClusterFeatures{
+			MetricsServer:        true,
+			MetricsServerVersion: fakeLabelSafeVersion(want.MetricsServerVersion),
+			MetricsServerImage:   want.MetricsServerImage,
+		}
 		f.mu.Unlock()
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: itemName, State: "1 of 1 running", Outcome: orchestrator.Done})
 		return nil
@@ -1183,7 +1247,7 @@ func (f *Fake) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures
 		return context.Cause(ctx)
 	}
 	f.mu.Lock()
-	f.features = want
+	f.features = model.ClusterFeatures{}
 	f.mu.Unlock()
 	tell(orchestrator.Progress{Step: orchestrator.Removing, Item: itemName, State: "removed", Outcome: orchestrator.Done})
 	return nil
@@ -1255,9 +1319,16 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 			if hash == "" {
 				hash = model.StorageSecretHash(tok)
 			}
+			for _, key := range []string{"driver", "attacher", "provisioner", "resizer", "node_driver_registrar", "livenessprobe"} {
+				if !isFakeDigestImageRef(b.Images[key]) {
+					return fmt.Errorf("%s storage image %q (%q) must be pinned with @sha256:<64hex>", b.Name, key, b.Images[key])
+				}
+			}
 		}
 		next[b.Name] = model.StorageState{
 			Name:       b.Name,
+			Version:    fakeLabelSafeVersion(b.Version),
+			Images:     maps.Clone(b.Images),
 			FS:         fsType,
 			Endpoint:   b.Endpoint,
 			CA:         b.CA,

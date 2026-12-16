@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
@@ -189,7 +190,7 @@ func TestConsoleWaitsForAConsoleThatIsntRunningAndIssuesNoTokenMeanwhile(t *test
 	synctest.Test(t, func(t *testing.T) {
 		go func() {
 			time.Sleep(30 * time.Second)
-			c.orch.RunConsole(t.Context(), image, nil, func(orchestrator.Progress) {})
+			c.orch.RunConsole(t.Context(), model.ConsoleSpec{Version: "v0.1.0", Image: image}, nil, func(orchestrator.Progress) {})
 		}()
 		start := time.Now()
 		stdout, _, opened, err := consoleOn(t, c, home, nil)

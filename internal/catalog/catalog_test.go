@@ -72,6 +72,38 @@ func TestEmbeddedCatalogIsValid(t *testing.T) {
 	if rpVer.Image != "ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc" {
 		t.Fatalf("railpack_frontend 0.43.0 image = %q", rpVer.Image)
 	}
+	if k3sVer.SHA256["amd64"] != "265b3ee6a3198ef14033c63ef46cbb32370d83795199fb6d1b01f21575eddbda" {
+		t.Fatalf("k3s amd64 sha256 = %q", k3sVer.SHA256["amd64"])
+	}
+	if k3sVer.SHA256["arm64"] != "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b" {
+		t.Fatalf("k3s arm64 sha256 = %q", k3sVer.SHA256["arm64"])
+	}
+	msVer, err := c.MetricsServer("v0.9.0", "v0.1.0")
+	if err != nil {
+		t.Fatalf("MetricsServer(v0.9.0): %v", err)
+	}
+	if msVer.Image != "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0" {
+		t.Fatalf("metrics_server v0.9.0 image = %q", msVer.Image)
+	}
+	hcVer, err := c.HetznerCSI("v2.25.0", "v0.1.0")
+	if err != nil {
+		t.Fatalf("HetznerCSI(v2.25.0): %v", err)
+	}
+	if hcVer.Images.Driver != "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:feecb2cbead3cb0cc82ce7a046ddd7a1aa574319dce17edc71c5f74273fdd3b1" {
+		t.Fatalf("hetzner_csi v2.25.0 driver = %q", hcVer.Images.Driver)
+	}
+	if _, err := c.K3s("v1.37.2+k3s1", "v0.0.9"); err == nil {
+		t.Fatal("expected K3s compat failure for mooctl v0.0.9")
+	}
+	if _, err := c.Zot("v9.9.9", "v0.1.0"); !errors.Is(err, catalog.ErrVersionNotFound) {
+		t.Fatalf("Zot(v9.9.9) err = %v, want ErrVersionNotFound", err)
+	}
+	if _, err := c.Console("v0.1.0", "v0.1.0"); err != nil {
+		t.Fatalf("Console(v0.1.0): %v", err)
+	}
+	if _, err := c.CertManager("v1.21.3", "v0.1.0"); err != nil {
+		t.Fatalf("CertManager(v1.21.3): %v", err)
+	}
 }
 
 func sampleCatalogMap() map[string]any {
@@ -1101,4 +1133,116 @@ func TestUpdateFetchVerifyAndAntiRollback(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestIsNewerVersionAndOCITag(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		cand, cur string
+		want      bool
+	}{
+		{"v1.37.2+k3s2", "v1.37.2+k3s1", true},
+		{"v1.37.2+k3s10", "v1.37.2+k3s9", true},
+		{"v1.37.2+k3s9", "v1.37.2+k3s10", false},
+		{"v1.37.2+k3s02", "v1.37.2+k3s9", false},
+		{"v1.0.0+001", "v1.0.0+9", false},
+		{"v1.0.0+01", "v1.0.0+1", false},
+		{"v1.37.3+k3s1", "v1.37.2+k3s10", true},
+		{"v1.37.2+k3s1", "v1.37.2+k3s1", false},
+		{"v0.9.1", "v0.9.0", true},
+		{"v0.9.0", "v0.9.1", false},
+		{"0.44.0", "0.43.0", true},
+		{"0.43.0", "0.44.0", false},
+		{"v0.9.0", "v0.9.0-rc.1", true},
+		{"v0.9.0-rc.1", "v0.9.0", false},
+		{"v0.9.0", "custom-build", false},
+		{"custom-build", "v0.9.0", false},
+		{"v0.9.0", "", false},
+		{"", "v0.9.0", false},
+	}
+	for _, tc := range cases {
+		if got := catalog.IsNewerVersion(tc.cand, tc.cur); got != tc.want {
+			t.Errorf("IsNewerVersion(%q, %q) = %t, want %t", tc.cand, tc.cur, got, tc.want)
+		}
+		if tc.want && catalog.IsNewerVersion(tc.cur, tc.cand) {
+			t.Errorf("IsNewerVersion asymmetric violation for (%q, %q)", tc.cand, tc.cur)
+		}
+	}
+	if !catalog.IsOCITag("v0.1.0-rc.1") || catalog.IsOCITag("v0.1.0+custom") || catalog.IsOCITag("") {
+		t.Error("IsOCITag returned unexpected result")
+	}
+	hex1 := strings.Repeat("a", 64)
+	repo255 := strings.Repeat("a", 255)
+	repo256 := strings.Repeat("a", 256)
+	if !catalog.IsDigestImageRef("ghcr.io/" + repo255 + "@sha256:" + hex1) {
+		t.Error("IsDigestImageRef rejected 255-byte repo")
+	}
+	if catalog.IsDigestImageRef("ghcr.io/" + repo256 + "@sha256:" + hex1) {
+		t.Error("IsDigestImageRef accepted 256-byte repo")
+	}
+	if catalog.IsImageRef("ghcr.io/" + repo256 + ":v1@sha256:" + hex1) {
+		t.Error("IsImageRef accepted 256-byte repo")
+	}
+	if catalog.IsDigestImageRef("bareimage@sha256:" + hex1) {
+		t.Error("IsDigestImageRef accepted hostless repo")
+	}
+}
+
+func TestCatalogComponentLookupsCloneAndEnforceCompat(t *testing.T) {
+	t.Parallel()
+	cat, err := catalog.Embedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k1, err := cat.K3s(cat.Components.K3s.Default, "v0.1.0")
+	if err != nil {
+		t.Fatalf("K3s: %v", err)
+	}
+	origAMD64 := k1.SHA256["amd64"]
+	k1.SHA256["amd64"] = "mutated"
+	k2, err := cat.K3s(cat.Components.K3s.Default, "v0.1.0")
+	if err != nil || k2.SHA256["amd64"] != origAMD64 {
+		t.Fatalf("K3s SHA256 map was mutated: %q (err=%v)", k2.SHA256["amd64"], err)
+	}
+	z1, err := cat.Zot(cat.Components.Zot.Default, "v0.1.0")
+	if err != nil {
+		t.Fatalf("Zot: %v", err)
+	}
+	origZot := z1.SHA256["amd64"]
+	z1.SHA256["amd64"] = "mutated"
+	z2, err := cat.Zot(cat.Components.Zot.Default, "v0.1.0")
+	if err != nil || z2.SHA256["amd64"] != origZot {
+		t.Fatalf("Zot SHA256 map was mutated: %q (err=%v)", z2.SHA256["amd64"], err)
+	}
+	for name, fn := range map[string]func() error{
+		"k3s":            func() error { _, err := cat.K3s("v9.9.9+k3s1", "v0.1.0"); return err },
+		"zot":            func() error { _, err := cat.Zot("v9.9.9", "v0.1.0"); return err },
+		"console":        func() error { _, err := cat.Console("v9.9.9", "v0.1.0"); return err },
+		"cert_manager":   func() error { _, err := cat.CertManager("v9.9.9", "v0.1.0"); return err },
+		"metrics_server": func() error { _, err := cat.MetricsServer("v9.9.9", "v0.1.0"); return err },
+		"hetzner_csi":    func() error { _, err := cat.HetznerCSI("v9.9.9", "v0.1.0"); return err },
+	} {
+		if err := fn(); !errors.Is(err, catalog.ErrVersionNotFound) {
+			t.Errorf("%s missing version = %v, want ErrVersionNotFound", name, err)
+		}
+	}
+}
+
+func FuzzIsDigestImageRefAndIsNewerVersion(f *testing.F) {
+	hex1 := strings.Repeat("a", 64)
+	f.Add("ghcr.io/moostackhq/console:v0.1.0@sha256:"+hex1, "v1.37.2+k3s10", "v1.37.2+k3s9")
+	f.Add("moostack.local/moostack-system/console@sha256:"+hex1, "v1.0.0+001", "v1.0.0+9")
+	f.Add("ghcr.io/"+strings.Repeat("a", 256)+"@sha256:"+hex1, "v0.9.0", "custom")
+	f.Fuzz(func(t *testing.T, ref, a, b string) {
+		_ = catalog.IsDigestImageRef(ref)
+		_ = catalog.IsImageRef(ref)
+		ab := catalog.IsNewerVersion(a, b)
+		ba := catalog.IsNewerVersion(b, a)
+		if ab && ba {
+			t.Fatalf("IsNewerVersion symmetric true for %q and %q", a, b)
+		}
+		if catalog.IsNewerVersion(a, a) {
+			t.Fatalf("IsNewerVersion(%q, %q) = true", a, a)
+		}
+	})
 }

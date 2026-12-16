@@ -2,9 +2,13 @@ package registry
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
+	"strings"
 
+	"github.com/moostackhq/moostack/internal/catalog"
 	"github.com/moostackhq/moostack/internal/sshclient"
 )
 
@@ -21,21 +25,30 @@ func Image(repo, digest string) string {
 }
 
 const (
-	zotVersion        = "v2.1.23"
 	zotUnit           = "moostack-zot.service"
 	zotConfig         = "/etc/moostack/zot.json"
 	zotCredentialsDir = "/run/credentials/" + zotUnit
 )
 
-var zotSHA256 = map[string]string{
-	"amd64": "8a6e77686bc0e7751766c49828cff6c66b115c854d350c9d936b855463f6c973",
-	"arm64": "931d687899cc4b1fcad4c026d2792df6132e6de1b2f329aa730dccee14ec0395",
-}
-
 const downloadLimits = "--max-time 600 --speed-limit 10240 --speed-time 60"
 
-func ZotScript(arch string, private netip.Addr) string {
+func ZotScript(version, arch, sha256sum string, private netip.Addr) (string, error) {
+	if !catalog.IsVersionKey(version) {
+		return "", fmt.Errorf("zot version %q is invalid", version)
+	}
+	if arch != "amd64" && arch != "arm64" {
+		return "", fmt.Errorf("zot architecture %q is unsupported (expected amd64 or arm64)", arch)
+	}
+	if !catalog.IsSHA256Hex(sha256sum) {
+		return "", fmt.Errorf("zot sha256 for %s %q must be 64 lowercase hex characters", arch, sha256sum)
+	}
+	if !private.IsValid() {
+		return "", errors.New("zot private address is invalid")
+	}
 	private = private.Unmap().WithZone("")
+	if private.IsUnspecified() {
+		return "", errors.New("zot private address must not be unspecified")
+	}
 	listen := netip.AddrPortFrom(private, Port)
 	config, err := json.Marshal(map[string]any{
 		"distSpecVersion": "1.1.1",
@@ -109,10 +122,12 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 `
-	url := fmt.Sprintf("https://github.com/project-zot/zot/releases/download/%s/zot-linux-%s-minimal", zotVersion, arch)
+	zotURL := fmt.Sprintf("https://github.com/project-zot/zot/releases/download/%s/zot-linux-%s-minimal", strings.ReplaceAll(url.PathEscape(version), "+", "%2B"), arch)
 	probeURL := sshclient.ShellQuote("https://" + listen.String() + "/v2/")
 	errMsg := sshclient.ShellQuote("zot doesn't answer at " + listen.String())
 	return fmt.Sprintf(`set -e
+trap 'rm -f /usr/local/bin/zot.download' EXIT
+trap 'exit 143' INT TERM
 curl -sfL --retry 3 %[7]s -o /usr/local/bin/zot.download %[1]s
 echo '%[2]s  /usr/local/bin/zot.download' | sha256sum -c --quiet
 chmod 755 /usr/local/bin/zot.download
@@ -134,7 +149,7 @@ for i in $(seq 60); do
 done
 echo %[12]s >&2
 journalctl -u %[4]s -n 20 --no-pager >&2
-exit 1`, sshclient.ShellQuote(url), zotSHA256[arch], config, zotUnit, unit, probeURL, downloadLimits, zotConfig, ZotCACert, ZotNodeCert, ZotNodeKey, errMsg)
+exit 1`, sshclient.ShellQuote(zotURL), sha256sum, config, zotUnit, unit, probeURL, downloadLimits, zotConfig, ZotCACert, ZotNodeCert, ZotNodeKey, errMsg), nil
 }
 
 const ZotUninstallScript = `for i in $(seq 60); do

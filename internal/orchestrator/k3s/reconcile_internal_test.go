@@ -545,7 +545,7 @@ func TestServerConfigPermanentlyDisablesBuiltInMetricsServer(t *testing.T) {
 
 func TestMetricsServerObjectsSpecHardeningAndFlags(t *testing.T) {
 	t.Parallel()
-	objs := metricsServerObjects()
+	objs := metricsServerObjects(testMetricsServerVersion, testMetricsServerImage)
 	wantKinds := []string{
 		"ServiceAccount/kube-system/metrics-server",
 		"ClusterRole//system:aggregated-metrics-reader",
@@ -586,8 +586,11 @@ func TestMetricsServerObjectsSpecHardeningAndFlags(t *testing.T) {
 		t.Fatalf("len(containers) = %d, want 1", len(containers))
 	}
 	c := containers[0].(map[string]any)
-	if img, _ := c["image"].(string); img != "registry.k8s.io/metrics-server/metrics-server:v0.9.0" {
-		t.Errorf("image = %q, want registry.k8s.io/metrics-server/metrics-server:v0.9.0", img)
+	if img, _ := c["image"].(string); img != testMetricsServerImage {
+		t.Errorf("image = %q, want %s", img, testMetricsServerImage)
+	}
+	if ver := dep.GetLabels()[versionLabel]; ver != testMetricsServerVersion {
+		t.Errorf("Deployment %s = %q, want %q", versionLabel, ver, testMetricsServerVersion)
 	}
 
 	args, _, _ := unstructured.NestedStringSlice(c, "args")
@@ -727,7 +730,7 @@ func TestReconcileFeaturesEnableWaitsForDeploymentAndAPIService(t *testing.T) {
 	}
 
 	var events []orchestrator.Progress
-	if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, func(p orchestrator.Progress) {
+	if err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), func(p orchestrator.Progress) {
 		events = append(events, p)
 	}); err != nil {
 		t.Fatalf("ReconcileFeatures(enable): %v", err)
@@ -745,11 +748,27 @@ func TestReconcileFeaturesEnableWaitsForDeploymentAndAPIService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClusterState: %v", err)
 	}
-	if !st.Features.MetricsServer {
-		t.Error("ClusterState().Features.MetricsServer = false after enable, want true")
+	if !st.Features.MetricsServer || st.Features.MetricsServerVersion != testMetricsServerVersion || st.Features.MetricsServerImage != testMetricsServerImage {
+		t.Errorf("ClusterState().Features = %+v, want enabled %s / %s", st.Features, testMetricsServerVersion, testMetricsServerImage)
 	}
-	if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) {}); err != nil {
+	if err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("ReconcileFeatures(re-enable): %v", err)
+	}
+}
+
+func TestReconcileFeaturesRefusesUnpinnedMetricsServerImage(t *testing.T) {
+	t.Parallel()
+	s, b := newFakeClusterServer(t)
+	for _, feat := range []model.ClusterFeatures{
+		{MetricsServer: true},
+		{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0"},
+	} {
+		if err := b.ReconcileFeatures(t.Context(), feat, nil); err == nil {
+			t.Errorf("ReconcileFeatures(%+v) = nil, want refusal for unpinned image", feat)
+		}
+	}
+	if len(s.keys()) != 0 {
+		t.Errorf("refused ReconcileFeatures created objects: %v", s.keys())
 	}
 }
 
@@ -757,7 +776,7 @@ func TestReconcileFeaturesDisableDeletesAPIServiceFirstAndWaitsUntilGone(t *test
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
 
-	for _, o := range metricsServerObjects() {
+	for _, o := range metricsServerObjects(testMetricsServerVersion, testMetricsServerImage) {
 		s.put(o)
 	}
 	apiKey := fakeObjKey("apiregistration.k8s.io", "apiservices", "", "v1beta1.metrics.k8s.io")
@@ -821,7 +840,7 @@ func TestReconcileFeaturesDisableDeletesAPIServiceFirstAndWaitsUntilGone(t *test
 func TestReconcileFeaturesDisableStopsIfAPIServiceRemovalIsCanceled(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
-	for _, o := range metricsServerObjects() {
+	for _, o := range metricsServerObjects(testMetricsServerVersion, testMetricsServerImage) {
 		s.put(o)
 	}
 	apiKey := fakeObjKey("apiregistration.k8s.io", "apiservices", "", "v1beta1.metrics.k8s.io")
@@ -1238,7 +1257,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 			}
 			return 0, nil, false
 		}
-		err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, nil)
+		err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), nil)
 		if err == nil || !strings.Contains(err.Error(), "progress deadline") {
 			t.Fatalf("ReconcileFeatures(ProgressDeadlineExceeded) = %v, want progress deadline error", err)
 		}
@@ -1252,7 +1271,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 
 	t.Run("disable recovers cleanly when APIService is already gone", func(t *testing.T) {
 		s, b := newFakeClusterServer(t)
-		objs := metricsServerObjects()
+		objs := metricsServerObjects(testMetricsServerVersion, testMetricsServerImage)
 		for _, o := range objs[:len(objs)-1] {
 			s.put(o)
 		}
@@ -1272,7 +1291,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 
 	t.Run("disable aborts without deleting Deployment if APIService is recreated with new UID", func(t *testing.T) {
 		s, b := newFakeClusterServer(t)
-		for _, o := range metricsServerObjects() {
+		for _, o := range metricsServerObjects(testMetricsServerVersion, testMetricsServerImage) {
 			s.put(o)
 		}
 		apiKey := fakeObjKey("apiregistration.k8s.io", "apiservices", "", metricsAPIServiceName)
@@ -1302,7 +1321,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 		cause := errors.New("canceled upfront")
 		cancel(cause)
 		told := false
-		if err := b.ReconcileFeatures(ended, model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) { told = true }); !errors.Is(err, cause) || told {
+		if err := b.ReconcileFeatures(ended, testMetricsFeatures(true), func(orchestrator.Progress) { told = true }); !errors.Is(err, cause) || told {
 			t.Errorf("ReconcileFeatures(ended) = %v (told=%t), want %v without telling", err, told, cause)
 		}
 		if err := b.ReconcileACME(ended, model.ACMEConfig{Email: "ops@example.test"}, []model.Node{{Name: "cp", PublicAddress: netip.MustParseAddr("192.0.2.10")}}, func(orchestrator.Progress) { told = true }); !errors.Is(err, cause) || told {
@@ -1362,7 +1381,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
 		defer cancel()
-		err := b.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true}, nil)
+		err := b.ReconcileFeatures(ctx, testMetricsFeatures(true), nil)
 		if err == nil || strings.HasSuffix(err.Error(), "still waiting for ") {
 			t.Errorf("first-poll timeout error = %v, want non-empty waiting target", err)
 		}
@@ -1408,7 +1427,7 @@ func TestReconcileFeaturesCrashPointsRecoverCleanly(t *testing.T) {
 			}
 			return 0, nil, false
 		}
-		if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, nil); err == nil {
+		if err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), nil); err == nil {
 			t.Fatalf("enable crash point %d unexpectedly succeeded", failAt)
 		}
 		s.mu.Lock()
@@ -1425,7 +1444,7 @@ func TestReconcileFeaturesCrashPointsRecoverCleanly(t *testing.T) {
 	for failAt := 1; failAt <= 10; failAt++ {
 		s, b := newFakeClusterServer(t)
 		s.onGet = readyOnGet
-		if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, nil); err != nil {
+		if err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), nil); err != nil {
 			t.Fatalf("seed enable for disable crash point %d: %v", failAt, err)
 		}
 		deletes := 0
@@ -1488,7 +1507,7 @@ func TestReconcileFeaturesCleanupStateMachine(t *testing.T) {
 	for step := range 40 {
 		switch rng.IntN(4) {
 		case 0:
-			if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, nil); err != nil {
+			if err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), nil); err != nil {
 				t.Fatalf("step %d enable: %v", step, err)
 			}
 			modelEnabled = true
@@ -1641,7 +1660,7 @@ func TestDisableMetricsServerOwnershipGuard(t *testing.T) {
 		t.Errorf("pure-unowned disable emitted %v or deletes %v, want no-op", noopEvents, s.deletes())
 	}
 
-	if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, nil); err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
+	if err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), nil); err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
 		t.Fatalf("enable over foreign metrics-server = %v, want not managed by moostack refusal", err)
 	}
 
@@ -1695,7 +1714,7 @@ func TestDisableMetricsServerOwnershipGuard(t *testing.T) {
 			"kind":       "APIService",
 			"metadata":   map[string]any{"name": metricsAPIServiceName},
 		}})
-		if err := b2.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: true}, nil); err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
+		if err := b2.ReconcileFeatures(t.Context(), testMetricsFeatures(true), nil); err == nil || !strings.Contains(err.Error(), "not managed by moostack") {
 			t.Fatalf("enable over foreign APIService = %v, want not managed by moostack refusal", err)
 		}
 		if s2.get(fakeObjKey("", "configmaps", systemNamespace, metricsServerStateName)) != nil {
