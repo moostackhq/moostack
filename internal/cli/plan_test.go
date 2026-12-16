@@ -630,7 +630,7 @@ proxy:
 			"shop-web.c1.example.com",
 			"db:",
 			"  Cron:\n    - cleanup: from worker, schedule \"0 * * * *\"\n",
-			"  Volumes:\n    - data: cache:/data, db:/var/lib/postgresql/data\n    - files: store:/files, cron/cleanup:/cron-files\n",
+			"  Volumes:\n    - data: local 1Gi (cache:/data, db:/var/lib/postgresql/data)\n    - files: local 1Gi (store:/files, cron/cleanup:/cron-files)\n",
 			"  Routes:\n    - site: shop.example.com -> web\n    - web: shop-web.c1.example.com (default) -> web\n",
 			"recreate",
 			"worker:",
@@ -1298,8 +1298,8 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			"    - api-worker: image worker:1, 1 replica, recreate\n" +
 			"    - api: image api:1, 1 replica, recreate\n" +
 			"  Volumes:\n" +
-			"    - assets: api-worker:/assets\n" +
-			"    - uploads: api:/srv/uploads, api-worker:/work/uploads\n" +
+			"    - assets: local 1Gi (api-worker:/assets)\n" +
+			"    - uploads: local 1Gi (api:/srv/uploads, api-worker:/work/uploads)\n" +
 			"  Secret store: secrets.main.enc.yaml\n" +
 			"  Secrets: DB_PASSWORD, STRIPE_KEY -> SHOP_PROD_STRIPE_KEY\n"
 		if got != want {

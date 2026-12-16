@@ -369,15 +369,10 @@ func (a *api) hetznerVolumesInUse(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("listing persistent volume claims: %w", err)
 	}
 	var inUse []string
+	var appNS map[string]appSpace
 	boundPVs := map[string]bool{}
 	for _, pvc := range list.Items {
-		scName := ""
-		if pvc.Spec.StorageClassName != nil {
-			scName = *pvc.Spec.StorageClassName
-		} else {
-			scName = pvc.Annotations["volume.beta.kubernetes.io/storage-class"]
-		}
-		if scName != hcloudStorageClass {
+		if scName, _ := pvcStorageClass(pvc); scName != hcloudStorageClass {
 			continue
 		}
 		if pvc.Spec.VolumeName != "" {
@@ -386,6 +381,18 @@ func (a *api) hetznerVolumesInUse(ctx context.Context) ([]string, error) {
 		proj := pvc.Labels[projectLabel]
 		env := pvc.Labels[environmentLabel]
 		app := pvc.Labels[appLabel]
+		if proj == "" || env == "" || app == "" {
+			if appNS == nil {
+				if spaces, nsErr := a.appNamespaces(ctx); nsErr == nil {
+					appNS = spaces
+				} else {
+					appNS = map[string]appSpace{}
+				}
+			}
+			if space, ok := appNS[pvc.Namespace]; ok && (app == "" || app == space.ref.Name) {
+				proj, env, app = space.ref.Project, space.ref.Environment, space.ref.Name
+			}
+		}
 		ref := pvc.Namespace + "/" + pvc.Name
 		if proj != "" && env != "" && app != "" {
 			ref = proj + "/" + env + "/" + app + "/" + pvc.Name

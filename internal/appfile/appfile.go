@@ -40,9 +40,36 @@ type File struct {
 	Secrets         []SecretRef
 	Dir             string
 
-	containers []compiledContainer
-	cron       []compiledCron
-	routes     []model.Route
+	containers  []compiledContainer
+	cron        []compiledCron
+	routes      []model.Route
+	volumeSpecs map[string]model.VolumeSpec
+}
+
+// HasUnpinnedVolumes reports whether any mounted volume omits an explicit storage backend.
+func (f *File) HasUnpinnedVolumes() bool {
+	if f == nil {
+		return false
+	}
+	check := func(vs []model.Volume) bool {
+		for _, v := range vs {
+			if v.Name != "" && f.volumeSpecs[v.Name].Storage == "" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, c := range f.containers {
+		if check(c.volumes) {
+			return true
+		}
+	}
+	for _, cr := range f.cron {
+		if check(cr.volumes) {
+			return true
+		}
+	}
+	return false
 }
 
 type Build struct {
@@ -172,6 +199,81 @@ type volumeMap map[string]strictString
 
 func (m *volumeMap) UnmarshalYAML(value *yaml.Node) error {
 	out, err := unmarshalNonEmptyStringMap(value, "a map of volumes", "a mount path", "mount path can't be empty")
+	if err != nil {
+		return err
+	}
+	*m = out
+	return nil
+}
+
+type volumeSpecEntry struct {
+	present bool
+	Size    strictString
+	Storage strictString
+}
+
+func (v *volumeSpecEntry) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	n := aliased(value)
+	if n == nil || (n.Kind == yaml.ScalarNode && n.Tag == "!!null") {
+		*v = volumeSpecEntry{}
+		return nil
+	}
+	if n.Kind != yaml.MappingNode {
+		return yamlTypeError(line, n.Tag, "a volume")
+	}
+	out := volumeSpecEntry{present: true}
+	err := decodeStrictMap(n, func(keyLine int, key string, val *yaml.Node) error {
+		switch key {
+		case "size":
+			s, err := unmarshalNonEmptyString(val, "a volume size", "size can't be empty")
+			if err != nil {
+				return err
+			}
+			out.Size = s
+		case "storage":
+			s, err := unmarshalNonEmptyString(val, "a storage backend name", "storage can't be empty")
+			if err != nil {
+				return err
+			}
+			out.Storage = s
+		default:
+			return yamlLineError(keyLine, fmt.Sprintf("field %s not found in volume", safeLabel(key)))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	*v = out
+	return nil
+}
+
+type volumeSpecMap map[string]*volumeSpecEntry
+
+func (m *volumeSpecMap) UnmarshalYAML(value *yaml.Node) error {
+	line := value.Line
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*m = nil
+		return nil
+	}
+	if v.Kind != yaml.MappingNode {
+		return yamlTypeError(line, v.Tag, "a map of volumes")
+	}
+	out := make(volumeSpecMap)
+	err := decodeStrictMap(v, func(_ int, key string, val *yaml.Node) error {
+		var entry volumeSpecEntry
+		if err := entry.UnmarshalYAML(val); err != nil {
+			return err
+		}
+		if entry.present {
+			out[key] = &entry
+		} else {
+			out[key] = nil
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
@@ -545,6 +647,7 @@ type file struct {
 	} `yaml:"containers"`
 	Cron    map[string]*cronJob `yaml:"cron"`
 	Proxy   map[string]*route   `yaml:"proxy"`
+	Volumes volumeSpecMap       `yaml:"volumes"`
 	Build   yaml.Node           `yaml:"build"`
 	Secrets secretMap           `yaml:"secrets"`
 }
@@ -717,6 +820,16 @@ func formatValidationError(ve *model.ValidationError) string {
 		prefix = containerField(ve.Target, "healthcheck: host")
 	case model.FieldStopDelay:
 		prefix = containerField(ve.Target, "stop_delay")
+	case model.FieldVolumeSpec:
+		if ve.Target == "" {
+			prefix = "volumes"
+		} else {
+			prefix = "volumes: " + safeLabel(ve.Target)
+		}
+	case model.FieldVolumeSize:
+		prefix = volumeField(ve.Target, "size")
+	case model.FieldVolumeStorage:
+		prefix = volumeField(ve.Target, "storage")
 	default:
 		return ve.Error()
 	}
@@ -770,6 +883,13 @@ func routeItemField(route, key, item string) string {
 		return routeField(route, key)
 	}
 	return routeField(route, key) + ": " + safeLabel(item)
+}
+
+func volumeField(volume, key string) string {
+	if volume == "" {
+		return "volumes: " + key
+	}
+	return "volumes: " + safeLabel(volume) + ": " + key
 }
 
 type fileVersion struct {
@@ -1067,6 +1187,25 @@ func checkFileEntries(f *file) error {
 	for _, name := range slices.Sorted(maps.Keys(f.Secrets)) {
 		if err := model.CheckEnvName(name); err != nil {
 			return fmt.Errorf("secrets: %w", err)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.Volumes)) {
+		if err := model.CheckName(name); err != nil {
+			return fmt.Errorf("volumes: %w", err)
+		}
+		v := f.Volumes[name]
+		if v == nil || !v.present {
+			continue
+		}
+		if v.Size.set {
+			if _, err := model.ParseVolumeSize(v.Size.value); err != nil {
+				return fmt.Errorf("volumes: %s: size: %w", name, err)
+			}
+		}
+		if v.Storage.set {
+			if err := model.CheckName(v.Storage.value); err != nil {
+				return fmt.Errorf("volumes: %s: storage: %w", name, err)
+			}
 		}
 	}
 	return nil
@@ -1461,6 +1600,48 @@ func parse(dir string, r Ref, f *file) (*File, error) {
 	}
 	if len(rawContainers) == 0 && len(rawCrons) == 0 {
 		return nil, errors.New("give at least one container or cron job")
+	}
+	mountedVolumes := map[string]bool{}
+	for _, c := range rawContainers {
+		for _, v := range c.volumes {
+			mountedVolumes[v.Name] = true
+		}
+	}
+	for _, cr := range rawCrons {
+		for _, v := range cr.volumes {
+			mountedVolumes[v.Name] = true
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.Volumes)) {
+		if err := model.CheckName(name); err != nil {
+			return nil, fmt.Errorf("volumes: %w", err)
+		}
+		v := f.Volumes[name]
+		if v == nil || !v.present {
+			continue
+		}
+		if !mountedVolumes[name] {
+			return nil, fmt.Errorf("volumes: %s: not mounted by any container or cron job", name)
+		}
+		vs := model.VolumeSpec{Name: name}
+		if v.Storage.set {
+			if err := model.CheckName(v.Storage.value); err != nil {
+				return nil, fmt.Errorf("volumes: %s: storage: %w", name, err)
+			}
+			vs.Storage = v.Storage.value
+		}
+		if v.Size.set {
+			n, err := model.ParseVolumeSize(v.Size.value)
+			if err != nil {
+				return nil, fmt.Errorf("volumes: %s: size: %w", name, err)
+			}
+			vs.SizeRaw = v.Size.value
+			vs.SizeBytes = n
+		}
+		if spec.volumeSpecs == nil {
+			spec.volumeSpecs = map[string]model.VolumeSpec{}
+		}
+		spec.volumeSpecs[name] = vs
 	}
 	routesByName := make(map[string]model.Route, len(f.Proxy))
 	for _, name := range slices.Sorted(maps.Keys(f.Proxy)) {

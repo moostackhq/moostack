@@ -50,6 +50,9 @@ const (
 	FieldHealthcheckCommand
 	FieldHealthcheckHost
 	FieldStopDelay
+	FieldVolumeSpec
+	FieldVolumeSize
+	FieldVolumeStorage
 )
 
 type ValidationError struct {
@@ -69,6 +72,8 @@ func (e *ValidationError) Error() string {
 			kind = "route "
 		case FieldCron, FieldCronImage, FieldCronSchedule, FieldCronEntrypoint, FieldCronCommand, FieldCronUser, FieldCronEnv, FieldCronVolumes:
 			kind = "cron "
+		case FieldVolumeSpec, FieldVolumeSize, FieldVolumeStorage:
+			kind = "volume "
 		}
 		parts = append(parts, kind+safeLabel(e.Target))
 	}
@@ -170,6 +175,15 @@ func (e *ValidationError) fieldLabel() string {
 		return "healthcheck host"
 	case FieldStopDelay:
 		return "stop delay"
+	case FieldVolumeSpec:
+		if e.Target != "" {
+			return ""
+		}
+		return "volumes"
+	case FieldVolumeSize:
+		return "size"
+	case FieldVolumeStorage:
+		return "storage"
 	default:
 		return ""
 	}
@@ -447,6 +461,101 @@ func (a App) CheckFields() error {
 			}
 			if c.Port == 0 {
 				return &ValidationError{Field: FieldRoutePaths, Target: r.Name, Item: p.Path, Message: fmt.Sprintf("container %s has no port", c.Name)}
+			}
+		}
+	}
+	return checkVolumeSpecs(a.Volumes(), a.VolumeSpecs)
+}
+
+func ParseVolumeSize(s string) (int64, error) {
+	invalid := func() error {
+		return fmt.Errorf("%.300q isn't a positive integer volume size with unit Mi, Gi, Ti, M, G or T (such as \"10Gi\")", s)
+	}
+	if s == "" {
+		return 0, invalid()
+	}
+	var unit string
+	var mult int64
+	switch {
+	case strings.HasSuffix(s, "Mi"):
+		unit, mult = "Mi", 1<<20
+	case strings.HasSuffix(s, "Gi"):
+		unit, mult = "Gi", 1<<30
+	case strings.HasSuffix(s, "Ti"):
+		unit, mult = "Ti", 1<<40
+	case strings.HasSuffix(s, "M"):
+		unit, mult = "M", 1_000_000
+	case strings.HasSuffix(s, "G"):
+		unit, mult = "G", 1_000_000_000
+	case strings.HasSuffix(s, "T"):
+		unit, mult = "T", 1_000_000_000_000
+	default:
+		return 0, invalid()
+	}
+	numStr := strings.TrimSuffix(s, unit)
+	if numStr == "" || numStr[0] < '1' || numStr[0] > '9' {
+		return 0, invalid()
+	}
+	for i := 1; i < len(numStr); i++ {
+		if numStr[i] < '0' || numStr[i] > '9' {
+			return 0, invalid()
+		}
+	}
+	n, err := strconv.ParseInt(numStr, 10, 64)
+	if err != nil || n <= 0 || n > math.MaxInt64/mult {
+		return 0, fmt.Errorf("%.300q is too large for a volume size", s)
+	}
+	return n * mult, nil
+}
+
+func FormatVolumeSize(n int64) string {
+	switch {
+	case n > 0 && n%(1<<40) == 0:
+		return fmt.Sprintf("%dTi", n/(1<<40))
+	case n > 0 && n%1_000_000_000_000 == 0:
+		return fmt.Sprintf("%dT", n/1_000_000_000_000)
+	case n > 0 && n%(1<<30) == 0:
+		return fmt.Sprintf("%dGi", n/(1<<30))
+	case n > 0 && n%1_000_000_000 == 0:
+		return fmt.Sprintf("%dG", n/1_000_000_000)
+	case n > 0 && n%(1<<20) == 0:
+		return fmt.Sprintf("%dMi", n/(1<<20))
+	case n > 0 && n%1_000_000 == 0:
+		return fmt.Sprintf("%dM", n/1_000_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func checkVolumeSpecs(mounted []string, specs []VolumeSpec) error {
+	for i, vs := range specs {
+		if err := CheckName(vs.Name); err != nil {
+			return &ValidationError{Field: FieldVolumeSpec, Message: err.Error()}
+		}
+		if slices.ContainsFunc(specs[:i], func(other VolumeSpec) bool { return other.Name == vs.Name }) {
+			return &ValidationError{Field: FieldVolumeSpec, Message: fmt.Sprintf("%s is listed twice", vs.Name)}
+		}
+		if !slices.Contains(mounted, vs.Name) {
+			return &ValidationError{Field: FieldVolumeSpec, Target: vs.Name, Message: "not mounted by any container or cron job"}
+		}
+		if vs.Storage != "" {
+			if err := CheckName(vs.Storage); err != nil {
+				return &ValidationError{Field: FieldVolumeStorage, Target: vs.Name, Message: err.Error()}
+			}
+		}
+		if vs.SizeRaw != "" {
+			n, err := ParseVolumeSize(vs.SizeRaw)
+			if err != nil {
+				return &ValidationError{Field: FieldVolumeSize, Target: vs.Name, Message: err.Error()}
+			}
+			if vs.SizeBytes != 0 && vs.SizeBytes != n {
+				return &ValidationError{Field: FieldVolumeSize, Target: vs.Name, Message: fmt.Sprintf("size %d does not match %q", vs.SizeBytes, vs.SizeRaw)}
+			}
+		} else if vs.SizeBytes < 0 {
+			return &ValidationError{Field: FieldVolumeSize, Target: vs.Name, Message: "must be positive"}
+		} else if vs.SizeBytes > 0 {
+			if _, err := ParseVolumeSize(FormatVolumeSize(vs.SizeBytes)); err != nil {
+				return &ValidationError{Field: FieldVolumeSize, Target: vs.Name, Message: err.Error()}
 			}
 		}
 	}

@@ -2595,6 +2595,101 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		}
 	})
 
+	t.Run("Hetzner volume guards, class mismatch priority, and online resize", func(t *testing.T) {
+		f := cluster(t)
+		mkApp := func(name, storage, size string, strategy model.DeployStrategy) model.App {
+			sizeBytes, _ := model.ParseVolumeSize(size)
+			return model.App{
+				Project: "acme", Environment: "main", Name: name,
+				Containers: []model.Container{{
+					Name: "web", Image: "example.test/web:1", Replicas: 1, Strategy: strategy,
+					Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+				}},
+				VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: storage, SizeRaw: size, SizeBytes: sizeBytes}},
+			}
+		}
+		if err := f.Deploy(ctx, mkApp("local-vol", "local", "2Gi", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(local 2Gi): %v", err)
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Default: "local",
+			Backends: []model.StorageBackend{
+				{Name: "local"},
+				{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "hc_fake_token"}},
+			},
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("ReconcileStorage(enable hetzner): %v", err)
+		}
+		if err := f.CheckOnCluster(ctx, mkApp("local-vol", "hetzner", "2Gi", model.StrategyRolling)); err == nil || !strings.Contains(err.Error(), "volumes.data.storage: local") {
+			t.Errorf("CheckOnCluster(local -> hetzner 2Gi+rolling) = %v, want storage-backend mismatch with pin hint", err)
+		}
+		for _, bad := range []model.App{
+			mkApp("hc-vol", "hetzner", "5Gi", model.StrategyDefault),
+			mkApp("hc-vol", "hetzner", "10001Gi", model.StrategyDefault),
+			mkApp("hc-vol", "hetzner", "10500Mi", model.StrategyDefault),
+			mkApp("hc-vol", "hetzner", "10Gi", model.StrategyRolling),
+		} {
+			if err := f.CheckOnCluster(ctx, bad); err == nil {
+				t.Errorf("CheckOnCluster(%+v) = nil, want refusal", bad.VolumeSpecs)
+			}
+		}
+		if err := f.Check(mkApp("bad-offline", "s3", "10Gi", model.StrategyDefault)); err == nil {
+			t.Error("Check accepted unknown storage backend offline")
+		}
+		if err := f.Deploy(ctx, mkApp("hc-vol", "hetzner", "10Gi", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(hetzner 10Gi): %v", err)
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}},
+		}, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), "acme/main/hc-vol/data") {
+			t.Errorf("ReconcileStorage(disable hetzner while in use) = %v, want in-use refusal", err)
+		}
+		if err := f.Deploy(ctx, mkApp("hc-vol", "hetzner", "20Gi", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(hetzner 10Gi -> 20Gi): %v", err)
+		}
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = f.Deploy(ctx, mkApp("hc-vol", "hetzner", "30Gi", model.StrategyDefault), func(orchestrator.Progress) {})
+				_, _ = f.Apps(ctx)
+				_, _ = f.ClusterState(ctx)
+			}()
+		}
+		wg.Wait()
+		if err := f.CheckOnCluster(ctx, mkApp("hc-vol", "hetzner", "20Gi", model.StrategyDefault)); err == nil {
+			t.Error("CheckOnCluster accepted hetzner shrink 30Gi -> 20Gi")
+		}
+		apps, err := f.Apps(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx := slices.IndexFunc(apps, func(a model.AppState) bool { return a.Name == "hc-vol" })
+		wantSpec := []model.VolumeSpec{{Name: "data", Storage: "hetzner", SizeRaw: "30Gi", SizeBytes: 30 << 30}}
+		if idx < 0 || !slices.Equal(apps[idx].VolumeSpecs, wantSpec) {
+			t.Errorf("Apps(hc-vol).VolumeSpecs = %+v, want %+v", apps[idx].VolumeSpecs, wantSpec)
+		}
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hcIdx := slices.IndexFunc(st.Storage, func(s model.StorageState) bool { return s.Name == "hetzner" })
+		if hcIdx < 0 || !slices.Contains(st.Storage[hcIdx].InUseBy, "acme/main/hc-vol/data") {
+			t.Errorf("ClusterState.Storage[hetzner].InUseBy = %+v, want acme/main/hc-vol/data", st.Storage)
+		}
+		if err := f.Remove(ctx, model.AppRef{Project: "acme", Environment: "main", Name: "hc-vol"}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Remove(hc-vol): %v", err)
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Default:  "local",
+			Backends: []model.StorageBackend{{Name: "local"}},
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Errorf("ReconcileStorage(disable hetzner after app remove): %v", err)
+		}
+	})
+
 	t.Run("Deploy clones VolumeSpecs and ReconcileACME public IP boundaries", func(t *testing.T) {
 		f := &orchestratortest.Fake{}
 		specs := []model.VolumeSpec{{Name: "data", Storage: "local", SizeBytes: 1 << 30, SizeRaw: "1Gi"}}
@@ -2607,6 +2702,14 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 			t.Fatal(err)
 		}
 		specs[0].Storage = "mutated"
+		apps, err := f.Apps(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(apps) != 1 || len(apps[0].VolumeSpecs) != 1 || apps[0].VolumeSpecs[0].Storage != "local" {
+			t.Fatalf("Apps after caller mutation = %+v, want VolumeSpecs[0].Storage=local", apps)
+		}
+		app.VolumeSpecs = []model.VolumeSpec{{Name: "data", Storage: "local", SizeBytes: 1 << 30, SizeRaw: "1Gi"}}
 		if err := f.CheckOnCluster(ctx, app); err != nil {
 			t.Fatal(err)
 		}

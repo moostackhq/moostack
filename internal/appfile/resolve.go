@@ -17,10 +17,12 @@ type SecretRef struct {
 }
 
 type ResolveInput struct {
-	Domain          string
-	ContainerImages map[string]string
-	CronImages      map[string]string
-	Secrets         map[string]string
+	Domain            string
+	DefaultStorage    string
+	DefaultVolumeSize func(storage string) string
+	ContainerImages   map[string]string
+	CronImages        map[string]string
+	Secrets           map[string]string
 }
 
 type tokenKind uint8
@@ -495,6 +497,36 @@ func (f *File) buildApp(in ResolveInput, offline bool) (model.App, error) {
 			Env:        env,
 			Volumes:    slices.Clone(cr.volumes),
 		})
+	}
+	if mounted := app.Volumes(); len(mounted) > 0 {
+		if !offline && (in.DefaultStorage != "" || in.DefaultVolumeSize != nil) {
+			app.VolumeSpecs = make([]model.VolumeSpec, 0, len(mounted))
+			for _, name := range mounted {
+				vs := f.volumeSpecs[name]
+				vs.Name = name
+				if vs.Storage == "" && in.DefaultStorage != "" {
+					vs.Storage = in.DefaultStorage
+				}
+				if vs.SizeRaw == "" && in.DefaultVolumeSize != nil && vs.Storage != "" {
+					if def := in.DefaultVolumeSize(vs.Storage); def != "" {
+						n, err := model.ParseVolumeSize(def)
+						if err != nil {
+							return model.App{}, FormatError(&model.ValidationError{Field: model.FieldVolumeSize, Target: name, Message: err.Error()})
+						}
+						vs.SizeRaw = def
+						vs.SizeBytes = n
+					}
+				}
+				app.VolumeSpecs = append(app.VolumeSpecs, vs)
+			}
+		} else if len(f.volumeSpecs) > 0 {
+			app.VolumeSpecs = make([]model.VolumeSpec, 0, len(f.volumeSpecs))
+			for _, name := range mounted {
+				if vs, ok := f.volumeSpecs[name]; ok {
+					app.VolumeSpecs = append(app.VolumeSpecs, vs)
+				}
+			}
+		}
 	}
 	return app, nil
 }

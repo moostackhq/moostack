@@ -434,7 +434,7 @@ func buildSourceLabel(baseDir string, b appfile.Build) string {
 	return "build " + kind + " " + tui.Clean(path)
 }
 
-func formatDeployPlan(ref string, spec *appfile.File, preview model.App, updating bool, secretStoreLabel string) string {
+func formatDeployPlan(ref string, spec *appfile.File, preview model.App, updating bool, secretStoreLabel string, existingVolumes ...model.VolumeSpec) string {
 	var b strings.Builder
 	action := "create"
 	if updating {
@@ -501,6 +501,14 @@ func formatDeployPlan(ref string, spec *appfile.File, preview model.App, updatin
 				mountsByVolume[v.Name] = append(mountsByVolume[v.Name], volumeMount{isCron: true, owner: "cron/" + cr.Name, path: v.Path})
 			}
 		}
+		specByVolume := make(map[string]model.VolumeSpec, len(preview.VolumeSpecs))
+		for _, vs := range preview.VolumeSpecs {
+			specByVolume[vs.Name] = vs
+		}
+		existingByVolume := make(map[string]model.VolumeSpec, len(existingVolumes))
+		for _, vs := range existingVolumes {
+			existingByVolume[vs.Name] = vs
+		}
 		b.WriteString("  Volumes:\n")
 		for _, vol := range vols {
 			mounts := mountsByVolume[vol]
@@ -517,7 +525,21 @@ func formatDeployPlan(ref string, spec *appfile.File, preview model.App, updatin
 			for i, m := range mounts {
 				formatted[i] = tui.Clean(m.owner) + ":" + tui.Clean(m.path)
 			}
-			fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(vol), strings.Join(formatted, ", "))
+			vs := specByVolume[vol]
+			storage := cmp.Or(vs.Storage, "local")
+			sizeRaw := vs.SizeRaw
+			sizeBytes := vs.SizeBytes
+			if sizeRaw == "" {
+				sizeRaw = cmp.Or(clusterdir.DefaultVolumeSize(storage), "1Gi")
+				if n, err := model.ParseVolumeSize(sizeRaw); err == nil {
+					sizeBytes = n
+				}
+			}
+			sizePart := tui.Clean(sizeRaw)
+			if old, ok := existingByVolume[vol]; ok && old.SizeRaw != "" && old.SizeBytes > 0 && sizeBytes > 0 && old.SizeBytes != sizeBytes {
+				sizePart = tui.Clean(old.SizeRaw) + " -> " + tui.Clean(sizeRaw)
+			}
+			fmt.Fprintf(&b, "    - %s: %s %s (%s)\n", tui.Clean(vol), tui.Clean(storage), sizePart, strings.Join(formatted, ", "))
 		}
 	}
 	if len(preview.Routes) > 0 {

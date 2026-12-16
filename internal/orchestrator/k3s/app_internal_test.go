@@ -417,8 +417,8 @@ func TestObjectsOfEmitsSingleBareAppLevelPVCForSharedVolumes(t *testing.T) {
 			t.Errorf("PVC %s unexpectedly carries %s label: %v", o.GetName(), containerLabel, labels)
 		}
 		spec := o.Object["spec"].(map[string]any)
-		if _, hasSC := spec["storageClassName"]; hasSC {
-			t.Errorf("PVC %s unexpectedly sets storageClassName: %v", o.GetName(), spec["storageClassName"])
+		if spec["storageClassName"] != "local-path" {
+			t.Errorf("PVC %s storageClassName = %v, want local-path", o.GetName(), spec["storageClassName"])
 		}
 		modes := spec["accessModes"].([]any)
 		if len(modes) != 1 || modes[0] != "ReadWriteOnce" {

@@ -121,7 +121,6 @@ type ACME struct {
 	CA     string `yaml:"ca,omitempty"`
 }
 
-// IsZero reports whether no ACME setting is set.
 func (a ACME) IsZero() bool {
 	return a.Email == "" && a.Server == "" && a.CA == ""
 }
@@ -138,7 +137,6 @@ type Features struct {
 	MetricsServer bool `yaml:"metrics_server,omitempty"`
 }
 
-// IsZero reports whether no optional feature is enabled.
 func (f Features) IsZero() bool {
 	return !f.MetricsServer
 }
@@ -159,7 +157,6 @@ func (h HetznerStorage) EffectiveFS() string {
 	return h.FS
 }
 
-// Equal reports whether h and other configure the same Hetzner storage backend.
 func (h *HetznerStorage) Equal(other *HetznerStorage) bool {
 	if h == nil || other == nil {
 		return h == other
@@ -199,6 +196,19 @@ func (s Storage) EnabledBackends() []string {
 	return out
 }
 
+// DefaultVolumeSize returns the per-backend default volume size for backend,
+// or "" if backend is unknown.
+func DefaultVolumeSize(backend string) string {
+	switch backend {
+	case "local":
+		return "1Gi"
+	case "hetzner":
+		return "10Gi"
+	default:
+		return ""
+	}
+}
+
 // HetznerTokenSecret returns the secret name referenced by storage.hetzner.token.
 func (s Storage) HetznerTokenSecret() (string, bool) {
 	if s.Hetzner == nil {
@@ -219,12 +229,10 @@ func (s Storage) SecretNames() []string {
 	return nil
 }
 
-// HasSecrets reports whether any storage backend references a secret.
 func (s Storage) HasSecrets() bool {
 	return len(s.SecretNames()) > 0
 }
 
-// Equal reports whether s and other declare the same storage configuration.
 func (s Storage) Equal(other Storage) bool {
 	return s.EffectiveDefault() == other.EffectiveDefault() && s.Hetzner.Equal(other.Hetzner)
 }
@@ -240,7 +248,6 @@ type Cluster struct {
 	Storage  Storage
 }
 
-// Equal reports whether c and other declare the same cluster configuration.
 func (c Cluster) Equal(other Cluster) bool {
 	return c.Ref == other.Ref &&
 		c.Engine == other.Engine &&
@@ -355,7 +362,6 @@ func (c Cluster) checked() (Cluster, error) {
 	return c, nil
 }
 
-// CheckStorageFS reports why fsType can't be a storage filesystem type.
 func CheckStorageFS(fsType string) error {
 	switch fsType {
 	case "ext4", "xfs":

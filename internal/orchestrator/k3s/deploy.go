@@ -97,12 +97,17 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 	if err != nil {
 		return plan{}, err
 	}
+	if live != nil {
+		if err := anothers(app, live); err != nil {
+			return plan{}, err
+		}
+	}
+	if err := a.checkClusterVolumes(ctx, app, live != nil); err != nil {
+		return plan{}, err
+	}
 	if live == nil {
 		p.fresh = true
 		return p, nil
-	}
-	if err := anothers(app, live); err != nil {
-		return plan{}, err
 	}
 	record := "ConfigMap/" + recordOf(app.Name)
 	if p.before, p.beforeRecord, err = a.recordState(ctx, app.Ref()); err != nil {
@@ -148,6 +153,135 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 		}
 	}
 	return p, nil
+}
+
+func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceExists bool) error {
+	vols, err := resolveAppVolumes(app)
+	if err != nil || len(vols) == 0 {
+		return err
+	}
+	byName := make(map[string]resolvedVolume, len(vols))
+	firstHetzner := ""
+	for _, v := range vols {
+		byName[v.name] = v
+		if v.storage == hcloudCSIStorageBackend && firstHetzner == "" {
+			firstHetzner = v.name
+		}
+	}
+	if firstHetzner != "" {
+		st, ok, err := a.readHetznerStorage(ctx)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return &model.ValidationError{
+				Field:   model.FieldVolumeStorage,
+				Target:  firstHetzner,
+				Message: `storage backend "hetzner" is not enabled on this cluster; enable it with mooctl cluster storage set hetzner`,
+			}
+		}
+		if !st.Ready {
+			return &model.ValidationError{
+				Field:   model.FieldVolumeStorage,
+				Target:  firstHetzner,
+				Message: `storage backend "hetzner" is not ready on this cluster; run mooctl cluster status to inspect it`,
+			}
+		}
+	}
+
+	var existing map[string]corev1.PersistentVolumeClaim
+	if namespaceExists {
+		ns := namespace(app)
+		list, err := a.client.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("listing %s's volumes: %w", app.Name, err)
+		}
+		existing = make(map[string]corev1.PersistentVolumeClaim, len(list.Items))
+		for _, pvc := range list.Items {
+			if pvc.DeletionTimestamp == nil {
+				existing[pvc.Name] = pvc
+			}
+		}
+		for _, v := range vols {
+			livePVC, ok := existing[v.name]
+			if !ok {
+				continue
+			}
+			liveSC, explicit := pvcStorageClass(livePVC)
+			effectiveLiveSC := liveSC
+			if !explicit && effectiveLiveSC == "" {
+				effectiveLiveSC = localStorageClass
+			}
+			if effectiveLiveSC != v.storageClass {
+				var msg string
+				switch effectiveLiveSC {
+				case localStorageClass, hcloudStorageClass:
+					liveBackend := storageBackendOfClass(effectiveLiveSC)
+					msg = fmt.Sprintf("existing volume uses %s storage and cannot be changed to %s; pin volumes.%s.storage: %s in app.yaml or migrate the data manually", liveBackend, v.storage, v.name, liveBackend)
+				case "":
+					msg = fmt.Sprintf("existing volume uses static provisioning and cannot be changed to %s; migrate the data manually", v.storage)
+				default:
+					msg = fmt.Sprintf("existing volume uses storage class %q and cannot be changed to %s; migrate the data manually", effectiveLiveSC, v.storage)
+				}
+				return &model.ValidationError{
+					Field:   model.FieldVolumeStorage,
+					Target:  v.name,
+					Message: msg,
+				}
+			}
+		}
+	}
+
+	if firstHetzner != "" {
+		for _, v := range vols {
+			if v.storage != hcloudCSIStorageBackend {
+				continue
+			}
+			if err := checkHetznerVolumeSize(v.name, v.sizeRaw, v.sizeBytes); err != nil {
+				return err
+			}
+		}
+		for _, c := range app.Containers {
+			if c.Strategy != model.StrategyRolling {
+				continue
+			}
+			for _, m := range c.Volumes {
+				if byName[m.Name].storage == hcloudCSIStorageBackend {
+					return &model.ValidationError{
+						Field:   model.FieldStrategy,
+						Target:  c.Name,
+						Message: fmt.Sprintf("rolling deploy cannot be used with hetzner volume %q; remove rolling: true or set rolling: false", m.Name),
+					}
+				}
+			}
+		}
+	}
+
+	for _, v := range vols {
+		livePVC, ok := existing[v.name]
+		if !ok {
+			continue
+		}
+		if qty, hasQty := livePVC.Spec.Resources.Requests[corev1.ResourceStorage]; hasQty {
+			liveBytes := qty.Value()
+			liveRaw := qty.String()
+			if v.sizeBytes < liveBytes {
+				return &model.ValidationError{
+					Field:   model.FieldVolumeSize,
+					Target:  v.name,
+					Message: fmt.Sprintf("cannot shrink existing volume from %s to %s", liveRaw, v.sizeRaw),
+				}
+			}
+			if v.sizeBytes > liveBytes && v.storage == localStorageBackend {
+				return &model.ValidationError{
+					Field:   model.FieldVolumeSize,
+					Target:  v.name,
+					Message: fmt.Sprintf("cannot grow existing local volume from %s to %s (local storage does not support volume expansion)", liveRaw, v.sizeRaw),
+				}
+			}
+		}
+	}
+	return nil
 }
 
 type existing struct {
@@ -710,6 +844,9 @@ func causeIfEnded(ctx context.Context, err error) error {
 
 func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	if err := checkNames(app); err != nil {
+		return err
+	}
+	if _, err := resolveAppVolumes(app); err != nil {
 		return err
 	}
 	a, err := b.connect(ctx)

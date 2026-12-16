@@ -1,0 +1,7 @@
+Plan for cluster prod:
+  Action: update app acme/prod/shop
+  Containers:
+    - web: image nginx:1, 1 replica, recreate
+  Volumes:
+    - cache: local 1Gi (web:/var/cache)
+    - uploads: hetzner 10Gi -> 20Gi (web:/app/uploads)

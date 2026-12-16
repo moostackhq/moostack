@@ -540,7 +540,7 @@ cron:
 	}
 	for _, want := range []string{
 		"  Cron:\n    - backup: build dockerfile ., schedule \"0 2 * * *\"\n",
-		"  Volumes:\n    - backups: cron/backup:/backups\n",
+		"  Volumes:\n    - backups: local 1Gi (cron/backup:/backups)\n",
 		"Building cron/backup for linux/amd64...",
 		"Pushing cron/backup...",
 	} {

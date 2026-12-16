@@ -467,6 +467,8 @@ func newFakeClusterAPI(t *testing.T, namespaces []corev1.Namespace, services []c
 			writeJSON(w, 200, map[string]any{"apiVersion": "batch/v1", "kind": "JobList", "items": []any{}})
 		case "/api/v1/replicationcontrollers":
 			writeJSON(w, 200, corev1.ReplicationControllerList{})
+		case "/api/v1/persistentvolumeclaims":
+			writeJSON(w, 200, corev1.PersistentVolumeClaimList{})
 		case "/apis/networking.k8s.io/v1/ingresses":
 			writeJSON(w, 200, networkingv1.IngressList{Items: ingresses})
 		default:
@@ -1298,6 +1300,7 @@ func TestOrphanedAndTerminatingNamespacesAgreeAcrossAppsEnvironmentsRemoveAndLog
 			strings.HasSuffix(r.URL.Path, "/jobs") ||
 			strings.HasSuffix(r.URL.Path, "/replicationcontrollers") ||
 			strings.HasSuffix(r.URL.Path, "/ingresses") ||
+			strings.HasSuffix(r.URL.Path, "/persistentvolumeclaims") ||
 			strings.HasSuffix(r.URL.Path, "/pods")):
 			writeJSON(200, map[string]any{"apiVersion": "v1", "kind": "List", "items": []any{}})
 		default:
@@ -1700,6 +1703,8 @@ func TestAppsPopulatesCronImagesVolumesAndCronOnlyZeroWant(t *testing.T) {
 			writeJSON(w, 200, batchv1.JobList{})
 		case "/api/v1/replicationcontrollers":
 			writeJSON(w, 200, corev1.ReplicationControllerList{})
+		case "/api/v1/persistentvolumeclaims":
+			writeJSON(w, 200, corev1.PersistentVolumeClaimList{})
 		case "/apis/networking.k8s.io/v1/ingresses":
 			writeJSON(w, 200, networkingv1.IngressList{})
 		default:

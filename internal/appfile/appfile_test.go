@@ -2173,6 +2173,8 @@ func FuzzRead(f *testing.F) {
 	for _, content := range []string{
 		"name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: shop.example.com, to: web}, preview: {default_host: true, paths: {'/api': web}}}\n",
 		"name: shop\ncontainers: {web: {image: nginx}}\nproxy: {}\n",
+		"version: \"1.0\"\nproject: acme\nenvironment: prod\nname: shop\nvolumes: {uploads: {size: 20Gi, storage: hetzner}}\ncontainers: {web: {image: nginx, volumes: {uploads: /uploads}}}\n",
+		"version: \"1.0\"\nproject: acme\nenvironment: prod\nname: shop\nvolumes: {}\ncontainers: {web: {image: nginx, volumes: {data: /data}}}\n",
 		"name: shop\ncontainers: {web: {image: nginx}}\nproxy: null\n",
 		"name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: shop.example.com, to: web, paths: {'/': web}}}\n",
 		"name: shop\ncontainers: {web: {image: nginx, port: 80}}\nproxy: {site: {host: 123, to: web}}\n",
@@ -2995,12 +2997,13 @@ containers:
 		}
 	})
 
-	t.Run("invalid volume value or top-level volumes fails per-file", func(t *testing.T) {
+	t.Run("invalid volume value or top-level volume field fails per-file", func(t *testing.T) {
 		for name, badBase := range map[string]string{
-			"top-level volumes": "project: acme\nenvironment: main\nname: shop\nvolumes: {data: {}}\ncontainers: {web: {image: nginx}}\n",
-			"empty mount path":  "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: ''}}}\n",
-			"int mount path":    "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: 123}}}\n",
-			"bool mount path":   "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: true}}}\n",
+			"unknown top-level volume field": "project: acme\nenvironment: main\nname: shop\nvolumes: {data: {fs: ext4}}\ncontainers: {web: {image: nginx}}\n",
+			"invalid top-level volume size":  "project: acme\nenvironment: main\nname: shop\nvolumes: {data: {size: 1.5Gi}}\ncontainers: {web: {image: nginx}}\n",
+			"empty mount path":               "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: ''}}}\n",
+			"int mount path":                 "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: 123}}}\n",
+			"bool mount path":                "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx, volumes: {data: true}}}\n",
 		} {
 			t.Run("base_"+name, func(t *testing.T) {
 				dir := appFiles(t, map[string]string{
@@ -3015,9 +3018,10 @@ containers:
 		}
 
 		for name, badEnv := range map[string]string{
-			"top-level volumes": "volumes: {data: {}}\n",
-			"empty mount path":  "containers: {web: {volumes: {data: ''}}}\n",
-			"int mount path":    "containers: {web: {volumes: {data: 42}}}\n",
+			"unknown top-level volume field": "volumes: {data: {fs: ext4}}\n",
+			"invalid top-level volume size":  "volumes: {data: {size: 0Gi}}\n",
+			"empty mount path":               "containers: {web: {volumes: {data: ''}}}\n",
+			"int mount path":                 "containers: {web: {volumes: {data: 42}}}\n",
 		} {
 			t.Run("env_"+name, func(t *testing.T) {
 				dir := appFiles(t, map[string]string{

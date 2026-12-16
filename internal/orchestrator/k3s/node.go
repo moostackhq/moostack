@@ -935,6 +935,9 @@ func (a *api) drain(ctx context.Context, name string, tell func(orchestrator.Pro
 		return fmt.Errorf("draining %s: %w", name, err)
 	}
 	err := a.evictAll(ctx, name, tell)
+	if err == nil {
+		err = a.waitVolumesDetached(ctx, name)
+	}
 	if err != nil {
 		err = fmt.Errorf("draining %s: %w", name, err)
 		back, cancel := context.WithTimeout(context.WithoutCancel(ctx), uncordonTimeout)
@@ -942,6 +945,31 @@ func (a *api) drain(ctx context.Context, name string, tell func(orchestrator.Pro
 		if uerr := a.schedulable(back, name, true); uerr != nil {
 			err = errors.Join(err, leftError{fmt.Errorf("uncordoning %s: %w", name, uerr)})
 		}
+	}
+	return err
+}
+
+func (a *api) waitVolumesDetached(ctx context.Context, name string) error {
+	var attached []string
+	err := poll(ctx, drainTimeout, time.Second, func(ctx context.Context) (bool, error) {
+		list, err := a.client.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("listing volume attachments: %w", err)
+		}
+		attached = nil
+		for _, va := range list.Items {
+			if va.Spec.NodeName == name {
+				attached = append(attached, va.Name)
+			}
+		}
+		return len(attached) == 0, nil
+	})
+	if errors.Is(err, errNotInTime) {
+		slices.Sort(attached)
+		return fmt.Errorf("volumes still attached after %s: %s", drainTimeout, strings.Join(attached, ", "))
 	}
 	return err
 }

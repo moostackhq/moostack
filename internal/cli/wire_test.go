@@ -281,6 +281,10 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 			io.WriteString(w, `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"node1"}}]}`)
 		case "/api/v1/namespaces":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"NamespaceList","items":[]}`)
+		case "/api/v1/persistentvolumeclaims":
+			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeClaimList","items":[]}`)
+		case "/api/v1/persistentvolumes":
+			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeList","items":[]}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)

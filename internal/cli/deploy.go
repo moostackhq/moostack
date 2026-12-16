@@ -92,10 +92,13 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	plannedDomain := d.Cluster.Domain
+	plannedDefaultStorage := d.Cluster.Storage.EffectiveDefault()
 	planned, err := spec.Resolve(appfile.ResolveInput{
-		Domain:          plannedDomain,
-		ContainerImages: placeholders.containers,
-		CronImages:      placeholders.cron,
+		Domain:            plannedDomain,
+		DefaultStorage:    plannedDefaultStorage,
+		DefaultVolumeSize: clusterdir.DefaultVolumeSize,
+		ContainerImages:   placeholders.containers,
+		CronImages:        placeholders.cron,
 	})
 	if err != nil {
 		return appfile.FormatError(err)
@@ -144,8 +147,8 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	connecting.Done()
 
-	updating := slices.ContainsFunc(apps, func(a model.AppState) bool { return a.Ref() == spec.Ref })
-	if err := confirmPlan(ctx, env, cmd, formatDeployPlan(d.Cluster.Ref, spec, planned, updating, resolvedSecret.planLabel)); err != nil {
+	updating, existingVolumes := existingAppState(apps, spec.Ref)
+	if err := confirmPlan(ctx, env, cmd, formatDeployPlan(d.Cluster.Ref, spec, planned, updating, resolvedSecret.planLabel, existingVolumes...)); err != nil {
 		return err
 	}
 
@@ -184,6 +187,10 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		checking.Fail()
 		return fmt.Errorf("%s's domain changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
+	if spec.HasUnpinnedVolumes() && d.Cluster.Storage.EffectiveDefault() != plannedDefaultStorage {
+		checking.Fail()
+		return fmt.Errorf("%s's default storage changed in the remote meanwhile; run again", d.Cluster.Ref)
+	}
 	if len(spec.Secrets) > 0 {
 		afterSecret, err := resolveDeploySecretStore(env, d, spec.Ref, overrideTarget)
 		if err != nil {
@@ -220,17 +227,20 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return fmt.Errorf("looking for %s: %w", spec.Ref.Name, err)
 	}
-	if slices.ContainsFunc(appsNow, func(a model.AppState) bool { return a.Ref() == spec.Ref }) != updating {
+	updatingNow, existingVolumesNow := existingAppState(appsNow, spec.Ref)
+	if updatingNow != updating || !slices.Equal(existingVolumesNow, existingVolumes) {
 		checking.Fail()
 		return fmt.Errorf("app %s on %s changed meanwhile; run again", spec.Ref, d.Cluster.Ref)
 	}
 	checked := planned
 	if len(spec.Secrets) > 0 {
 		checked, err = spec.Resolve(appfile.ResolveInput{
-			Domain:          d.Cluster.Domain,
-			ContainerImages: placeholders.containers,
-			CronImages:      placeholders.cron,
-			Secrets:         secrets,
+			Domain:            d.Cluster.Domain,
+			DefaultStorage:    d.Cluster.Storage.EffectiveDefault(),
+			DefaultVolumeSize: clusterdir.DefaultVolumeSize,
+			ContainerImages:   placeholders.containers,
+			CronImages:        placeholders.cron,
+			Secrets:           secrets,
 		})
 		if err != nil {
 			checking.Fail()
@@ -248,10 +258,12 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	run, err := spec.Resolve(appfile.ResolveInput{
-		Domain:          d.Cluster.Domain,
-		ContainerImages: images.containers,
-		CronImages:      images.cron,
-		Secrets:         secrets,
+		Domain:            d.Cluster.Domain,
+		DefaultStorage:    d.Cluster.Storage.EffectiveDefault(),
+		DefaultVolumeSize: clusterdir.DefaultVolumeSize,
+		ContainerImages:   images.containers,
+		CronImages:        images.cron,
+		Secrets:           secrets,
 	})
 	if err != nil {
 		return appfile.FormatError(err)
@@ -793,4 +805,13 @@ func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[st
 		return "", nil, fmt.Errorf("railpack prepare: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return plan, map[string]string{"BUILDKIT_SYNTAX": frontend}, nil
+}
+
+func existingAppState(apps []model.AppState, ref model.AppRef) (bool, []model.VolumeSpec) {
+	for _, a := range apps {
+		if a.Ref() == ref {
+			return true, a.VolumeSpecs
+		}
+	}
+	return false, nil
 }

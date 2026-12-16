@@ -417,3 +417,126 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 		t.Errorf("storage record ConfigMap still exists: %v", err)
 	}
 }
+
+func TestPVCExplicitStorageClassAndOnlineResizeAgainstRealAPIServer(t *testing.T) {
+	b, err := k3s.New(adminConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := within(t, 2*time.Minute)
+	appName := unique("volssa")
+	nsName := "acme-prod-" + appName
+
+	if _, err := admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: nsName,
+			Labels: map[string]string{
+				"moostack.dev/project":     "acme",
+				"moostack.dev/environment": "prod",
+				"moostack.dev/app":         appName,
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_ = admin.CoreV1().Namespaces().Delete(cctx, nsName, metav1.DeleteOptions{})
+	})
+
+	if _, err := admin.CoreV1().PersistentVolumeClaims(nsName).Create(ctx, &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "data",
+			Labels: map[string]string{"moostack.dev/app": appName},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	localApp := model.App{
+		Project: "acme", Environment: "prod", Name: appName,
+		Containers: []model.Container{{
+			Name: "web", Image: "nginx:1", Replicas: 1,
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+		}},
+		VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: "local", SizeRaw: "1Gi", SizeBytes: 1 << 30}},
+	}
+	if err := b.CheckOnCluster(ctx, localApp); err != nil {
+		t.Fatalf("CheckOnCluster(defaulted local PVC): %v", err)
+	}
+
+	nodeName := unique("vsnode")
+	registers(t, nodeName, "10.0.0.19")
+	t.Cleanup(func() {
+		_ = admin.CoreV1().Nodes().Delete(context.Background(), nodeName, metav1.DeleteOptions{})
+	})
+	keep(t, func(ctx context.Context) error {
+		return setPods(ctx, "kube-system", "moostack.dev/storage=hetzner", isReady)
+	})
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_ = admin.CoreV1().PersistentVolumeClaims(nsName).Delete(cctx, "hcdata", metav1.DeleteOptions{})
+		_ = b.ReconcileStorage(cctx, model.StorageConfig{Default: "local", Backends: []model.StorageBackend{{Name: "local"}}}, nil)
+	})
+
+	if err := b.ReconcileStorage(ctx, model.StorageConfig{
+		Default: "local",
+		Backends: []model.StorageBackend{
+			{Name: "local"},
+			{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "hc_real_resize_token"}},
+		},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("ReconcileStorage(enable hetzner): %v", err)
+	}
+
+	scName := "hcloud-volumes"
+	if _, err := admin.CoreV1().PersistentVolumeClaims(nsName).Create(ctx, &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "hcdata",
+			Labels: map[string]string{"moostack.dev/app": appName},
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: &scName,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+			},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	apps, err := b.Apps(ctx)
+	if err != nil {
+		t.Fatalf("Apps: %v", err)
+	}
+	idx := slices.IndexFunc(apps, func(a model.AppState) bool { return a.Name == appName })
+	if idx < 0 || len(apps[idx].VolumeSpecs) != 2 {
+		t.Fatalf("Apps[%s].VolumeSpecs = %+v, want 2 volumes", appName, apps)
+	}
+
+	hcGrow := model.App{
+		Project: "acme", Environment: "prod", Name: appName,
+		Containers: []model.Container{{
+			Name: "web", Image: "nginx:1", Replicas: 1,
+			Volumes: []model.Volume{{Name: "hcdata", Path: "/hcdata"}},
+		}},
+		VolumeSpecs: []model.VolumeSpec{{Name: "hcdata", Storage: "hetzner", SizeRaw: "20Gi", SizeBytes: 20 << 30}},
+	}
+	if err := b.CheckOnCluster(ctx, hcGrow); err != nil {
+		t.Fatalf("CheckOnCluster(hetzner 10Gi -> 20Gi): %v", err)
+	}
+	hcShrink := hcGrow
+	hcShrink.VolumeSpecs = []model.VolumeSpec{{Name: "hcdata", Storage: "hetzner", SizeRaw: "10G", SizeBytes: 10_000_000_000}}
+	if err := b.CheckOnCluster(ctx, hcShrink); err == nil {
+		t.Error("CheckOnCluster accepted hetzner shrink 10Gi -> 10G")
+	}
+}

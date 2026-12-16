@@ -10,6 +10,22 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 )
 
+func TestDefaultVolumeSizePartitions(t *testing.T) {
+	cases := map[string]string{
+		"local":   "1Gi",
+		"hetzner": "10Gi",
+		"":        "",
+		"unknown": "",
+		"LOCAL":   "",
+		"Hetzner": "",
+	}
+	for backend, want := range cases {
+		if got := clusterdir.DefaultVolumeSize(backend); got != want {
+			t.Errorf("DefaultVolumeSize(%q) = %q, want %q", backend, got, want)
+		}
+	}
+}
+
 func TestClusterStorageSchemaPartitions(t *testing.T) {
 	ca := authority(t)
 	base := "version: \"1.0\"\nref: acme/prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n"

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -71,6 +72,16 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 	ingresses, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing the apps' ingresses: %w", err)
+	}
+	var pvcs []corev1.PersistentVolumeClaim
+	if len(appNamespaces) > 0 {
+		pvcList, err := a.client.CoreV1().PersistentVolumeClaims(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		if err != nil && !apierrors.IsForbidden(err) {
+			return nil, fmt.Errorf("listing the apps' volumes: %w", err)
+		}
+		if err == nil {
+			pvcs = pvcList.Items
+		}
 	}
 	whose := owners{appNamespaces, w.controllers}
 	byRef := map[model.AppRef]int{}
@@ -170,10 +181,39 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 			}
 		}
 	}
+	for i := range pvcs {
+		pvc := &pvcs[i]
+		space, ok := appNamespaces[pvc.Namespace]
+		if !ok || pvc.DeletionTimestamp != nil {
+			continue
+		}
+		s := &apps[byRef[space.ref]]
+		if !ownedBy(space.ref, pvc) && !slices.Contains(s.Volumes, pvc.Name) {
+			continue
+		}
+		appendVolume(&s.Volumes, pvc.Name)
+		scName, explicit := pvcStorageClass(*pvc)
+		storage := ""
+		if !explicit || scName != "" {
+			storage = storageBackendOfClass(scName)
+		}
+		vs := model.VolumeSpec{
+			Name:    pvc.Name,
+			Storage: storage,
+		}
+		if qty, hasQty := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; hasQty {
+			vs.SizeRaw = qty.String()
+			vs.SizeBytes = qty.Value()
+		}
+		if !slices.ContainsFunc(s.VolumeSpecs, func(existing model.VolumeSpec) bool { return existing.Name == vs.Name }) {
+			s.VolumeSpecs = append(s.VolumeSpecs, vs)
+		}
+	}
 	for i := range apps {
 		slices.Sort(apps[i].Containers)
 		slices.Sort(apps[i].Cron)
 		slices.Sort(apps[i].Volumes)
+		slices.SortFunc(apps[i].VolumeSpecs, func(x, y model.VolumeSpec) int { return cmp.Compare(x.Name, y.Name) })
 		slices.Sort(apps[i].Hosts)
 	}
 	slices.SortFunc(apps, func(x, y model.AppState) int { return x.Ref().Compare(y.Ref()) })

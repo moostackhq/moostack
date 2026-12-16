@@ -41,6 +41,7 @@ type Fake struct {
 	nextGen     uint64
 	named       map[string]model.AppRef
 	claims      map[model.AppRef][]string
+	claimSpecs  map[model.AppRef]map[string]model.VolumeSpec
 	nodes       map[string]model.Node
 	adding      map[string]bool
 	console     string
@@ -78,7 +79,7 @@ func (f *Fake) Check(app model.App) error {
 	if err := f.failures["Check"]; err != nil {
 		return err
 	}
-	return checkFakeApp(app)
+	return f.checkFakeAppLocked(app)
 }
 
 func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
@@ -86,7 +87,10 @@ func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 	if err := f.begin(ctx, "CheckOnCluster"); err != nil {
 		return err
 	}
-	if err := checkFakeApp(app); err != nil {
+	if err := f.checkFakeAppLocked(app); err != nil {
+		return err
+	}
+	if _, err := f.checkVolumesLocked(app); err != nil {
 		return err
 	}
 	return f.taken(app)
@@ -94,6 +98,23 @@ func (f *Fake) CheckOnCluster(ctx context.Context, app model.App) error {
 
 func appKey(ref model.AppRef) string {
 	return ref.Project + "-" + ref.Environment + "-" + ref.Name
+}
+
+func (f *Fake) checkFakeAppLocked(app model.App) error {
+	if err := checkFakeApp(app); err != nil {
+		return err
+	}
+	caps := f.capabilitiesLocked()
+	for _, vs := range app.VolumeSpecs {
+		if vs.Storage != "" && !slices.Contains(caps.StorageBackends, vs.Storage) {
+			return &model.ValidationError{
+				Field:   model.FieldVolumeStorage,
+				Target:  vs.Name,
+				Message: fmt.Sprintf("unknown storage backend %q", vs.Storage),
+			}
+		}
+	}
+	return nil
 }
 
 func checkFakeApp(app model.App) error {
@@ -154,10 +175,156 @@ func (f *Fake) refs() []model.AppRef {
 	return slices.SortedFunc(maps.Keys(f.apps), model.AppRef.Compare)
 }
 
+func (f *Fake) checkVolumesLocked(app model.App) ([]model.VolumeSpec, error) {
+	mounted := app.Volumes()
+	if len(mounted) == 0 {
+		return nil, nil
+	}
+	caps := f.capabilitiesLocked()
+	byName := make(map[string]model.VolumeSpec, len(app.VolumeSpecs))
+	for _, vs := range app.VolumeSpecs {
+		byName[vs.Name] = vs
+	}
+	resolved := make([]model.VolumeSpec, 0, len(mounted))
+	resolvedMap := make(map[string]model.VolumeSpec, len(mounted))
+	for _, name := range mounted {
+		vs := byName[name]
+		vs.Name = name
+		if vs.Storage == "" {
+			vs.Storage = "local"
+		}
+		if !slices.Contains(caps.StorageBackends, vs.Storage) {
+			return nil, &model.ValidationError{
+				Field:   model.FieldVolumeStorage,
+				Target:  name,
+				Message: fmt.Sprintf("unknown storage backend %q (supported: %s)", vs.Storage, strings.Join(caps.StorageBackends, ", ")),
+			}
+		}
+		if vs.Storage != "local" {
+			st, ok := f.storage[vs.Storage]
+			if !ok {
+				return nil, &model.ValidationError{
+					Field:   model.FieldVolumeStorage,
+					Target:  name,
+					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; enable it with mooctl cluster storage set %s", vs.Storage, vs.Storage),
+				}
+			}
+			if !st.Ready {
+				return nil, &model.ValidationError{
+					Field:   model.FieldVolumeStorage,
+					Target:  name,
+					Message: fmt.Sprintf("storage backend %q is not ready on this cluster; run mooctl cluster status to inspect it", vs.Storage),
+				}
+			}
+		}
+		switch {
+		case vs.SizeRaw != "":
+			n, err := model.ParseVolumeSize(vs.SizeRaw)
+			if err != nil {
+				return nil, &model.ValidationError{Field: model.FieldVolumeSize, Target: name, Message: err.Error()}
+			}
+			vs.SizeBytes = n
+		case vs.SizeBytes > 0:
+			vs.SizeRaw = model.FormatVolumeSize(vs.SizeBytes)
+		case vs.Storage == "hetzner":
+			vs.SizeRaw = "10Gi"
+			vs.SizeBytes = 10 << 30
+		default:
+			vs.SizeRaw = "1Gi"
+			vs.SizeBytes = 1 << 30
+		}
+		resolved = append(resolved, vs)
+		resolvedMap[name] = vs
+	}
+	existing := f.claimSpecs[app.Ref()]
+	for _, vs := range resolved {
+		live, ok := existing[vs.Name]
+		if !ok {
+			continue
+		}
+		if live.Storage != vs.Storage {
+			return nil, &model.ValidationError{
+				Field:   model.FieldVolumeStorage,
+				Target:  vs.Name,
+				Message: fmt.Sprintf("existing volume uses %s storage and cannot be changed to %s; pin volumes.%s.storage: %s in app.yaml or migrate the data manually", live.Storage, vs.Storage, vs.Name, live.Storage),
+			}
+		}
+	}
+	for _, vs := range resolved {
+		if vs.Storage == "hetzner" {
+			if err := checkFakeHetznerSize(vs.Name, vs.SizeRaw, vs.SizeBytes); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, c := range app.Containers {
+		if c.Strategy != model.StrategyRolling {
+			continue
+		}
+		for _, m := range c.Volumes {
+			if resolvedMap[m.Name].Storage == "hetzner" {
+				return nil, &model.ValidationError{
+					Field:   model.FieldStrategy,
+					Target:  c.Name,
+					Message: fmt.Sprintf("rolling deploy cannot be used with hetzner volume %q; remove rolling: true or set rolling: false", m.Name),
+				}
+			}
+		}
+	}
+	for _, vs := range resolved {
+		live, ok := existing[vs.Name]
+		if !ok {
+			continue
+		}
+		if vs.SizeBytes < live.SizeBytes {
+			return nil, &model.ValidationError{
+				Field:   model.FieldVolumeSize,
+				Target:  vs.Name,
+				Message: fmt.Sprintf("cannot shrink existing volume from %s to %s", live.SizeRaw, vs.SizeRaw),
+			}
+		}
+		if vs.SizeBytes > live.SizeBytes && vs.Storage == "local" {
+			return nil, &model.ValidationError{
+				Field:   model.FieldVolumeSize,
+				Target:  vs.Name,
+				Message: fmt.Sprintf("cannot grow existing local volume from %s to %s (local storage does not support volume expansion)", live.SizeRaw, vs.SizeRaw),
+			}
+		}
+	}
+	return resolved, nil
+}
+
+func checkFakeHetznerSize(name, sizeRaw string, sizeBytes int64) error {
+	unit := int64(1_000_000_000)
+	isBinary := strings.HasSuffix(sizeRaw, "Mi") || strings.HasSuffix(sizeRaw, "Gi") || strings.HasSuffix(sizeRaw, "Ti")
+	if isBinary || (sizeRaw == "" && sizeBytes%(1<<30) == 0) {
+		unit = 1 << 30
+	}
+	if sizeBytes%unit != 0 {
+		return &model.ValidationError{
+			Field:   model.FieldVolumeSize,
+			Target:  name,
+			Message: fmt.Sprintf("hetzner volume size %s must be in whole-GB or whole-GiB increments (10 GB to 10,000 GB)", sizeRaw),
+		}
+	}
+	count := sizeBytes / unit
+	if count < 10 || count > 10000 {
+		return &model.ValidationError{
+			Field:   model.FieldVolumeSize,
+			Target:  name,
+			Message: fmt.Sprintf("hetzner volume size %s is outside the supported range of 10 GB to 10,000 GB", sizeRaw),
+		}
+	}
+	return nil
+}
+
 func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Deploy")
 	if err == nil {
-		err = checkFakeApp(app)
+		err = f.checkFakeAppLocked(app)
+	}
+	if err == nil {
+		_, err = f.checkVolumesLocked(app)
 	}
 	if err == nil {
 		err = f.taken(app)
@@ -199,12 +366,20 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	}
 	app.VolumeSpecs = slices.Clone(app.VolumeSpecs)
 	f.mu.Lock()
+	resolvedVols, volErr := f.checkVolumesLocked(app)
+	if volErr != nil {
+		f.mu.Unlock()
+		return volErr
+	}
 	if err := f.taken(app); err != nil {
 		f.mu.Unlock()
 		return err
 	}
 	if f.apps == nil {
-		f.apps, f.gen, f.named, f.claims = map[model.AppRef]model.App{}, map[model.AppRef]uint64{}, map[string]model.AppRef{}, map[model.AppRef][]string{}
+		f.apps, f.gen, f.named, f.claims, f.claimSpecs = map[model.AppRef]model.App{}, map[model.AppRef]uint64{}, map[string]model.AppRef{}, map[model.AppRef][]string{}, map[model.AppRef]map[string]model.VolumeSpec{}
+	}
+	if f.claimSpecs == nil {
+		f.claimSpecs = map[model.AppRef]map[string]model.VolumeSpec{}
 	}
 	ref := app.Ref()
 	prev, updating := f.apps[ref]
@@ -230,6 +405,14 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	for _, vol := range app.Volumes() {
 		if !slices.Contains(f.claims[ref], vol) {
 			f.claims[ref] = append(f.claims[ref], vol)
+		}
+	}
+	if len(resolvedVols) > 0 {
+		if f.claimSpecs[ref] == nil {
+			f.claimSpecs[ref] = map[string]model.VolumeSpec{}
+		}
+		for _, vs := range resolvedVols {
+			f.claimSpecs[ref][vs.Name] = vs
 		}
 	}
 	f.named[appKey(ref)] = ref
@@ -344,6 +527,7 @@ func (f *Fake) Remove(ctx context.Context, app model.AppRef, tell func(orchestra
 		delete(f.apps, app)
 		delete(f.gen, app)
 		delete(f.claims, app)
+		delete(f.claimSpecs, app)
 		if there, ok := f.named[appKey(app)]; ok && there == app {
 			delete(f.named, appKey(app))
 		}
@@ -519,6 +703,9 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 			if !slices.Contains(s.Volumes, claim) {
 				s.Volumes = append(s.Volumes, claim)
 			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(f.claimSpecs[ref])) {
+			s.VolumeSpecs = append(s.VolumeSpecs, f.claimSpecs[ref][name])
 		}
 		slices.Sort(s.Containers)
 		slices.Sort(s.Cron)
@@ -901,10 +1088,10 @@ func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
 		st.InUseBy = nil
 		byName[name] = st
 	}
+	inUse := f.storageInUseLocked()
 	for name, st := range byName {
-		if inUse := f.StorageInUse[name]; len(inUse) > 0 {
-			st.InUseBy = slices.Clone(inUse)
-			slices.Sort(st.InUseBy)
+		if refs := inUse[name]; len(refs) > 0 {
+			st.InUseBy = refs
 			byName[name] = st
 		}
 	}
@@ -998,6 +1185,28 @@ func (f *Fake) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures
 	return nil
 }
 
+func (f *Fake) storageInUseLocked() map[string][]string {
+	inUse := map[string][]string{}
+	for k, v := range f.StorageInUse {
+		inUse[k] = slices.Clone(v)
+	}
+	for ref, claims := range f.claimSpecs {
+		for _, vs := range claims {
+			if vs.Storage == "" || vs.Storage == "local" {
+				continue
+			}
+			label := ref.String() + "/" + vs.Name
+			if !slices.Contains(inUse[vs.Storage], label) {
+				inUse[vs.Storage] = append(inUse[vs.Storage], label)
+			}
+		}
+	}
+	for k := range inUse {
+		slices.Sort(inUse[k])
+	}
+	return inUse
+}
+
 func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error {
 	if tell == nil {
 		tell = func(orchestrator.Progress) {}
@@ -1005,10 +1214,7 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 	err := f.begin(ctx, "ReconcileStorage")
 	caps := f.capabilitiesLocked()
 	had := maps.Clone(f.storage)
-	inUse := map[string][]string{}
-	for k, v := range f.StorageInUse {
-		inUse[k] = slices.Clone(v)
-	}
+	inUse := f.storageInUseLocked()
 	f.mu.Unlock()
 	if err != nil {
 		return err
@@ -1089,6 +1295,16 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 			return context.Cause(ctx)
 		}
 		f.mu.Lock()
+		liveInUse := f.storageInUseLocked()
+		for _, name := range toRemove {
+			if refs := liveInUse[name]; len(refs) > 0 {
+				f.mu.Unlock()
+				for _, r := range toRemove {
+					tell(orchestrator.Progress{Step: orchestrator.Removing, Item: r, State: "removing", Outcome: orchestrator.Failed})
+				}
+				return fmt.Errorf("storage backend %q is still in use by %s", name, strings.Join(refs, ", "))
+			}
+		}
 		if len(toApply) == 0 {
 			f.storage = nil
 		} else {

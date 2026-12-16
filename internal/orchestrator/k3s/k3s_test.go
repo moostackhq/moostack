@@ -1175,6 +1175,7 @@ func TestAppsResolvesOwnershipInMemoryWithZeroDynamicGetsAndIgnoresCRDOwnedObjec
 		"/apis/batch/v1/cronjobs":              true,
 		"/apis/batch/v1/jobs":                  true,
 		"/apis/networking.k8s.io/v1/ingresses": true,
+		"/api/v1/persistentvolumeclaims":       true,
 	}
 	var mu sync.Mutex
 	var unexpected []string

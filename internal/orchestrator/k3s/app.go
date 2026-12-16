@@ -36,8 +36,13 @@ const (
 	appPortName       = "app"
 	preStart          = "pre-start"
 	cronLabel         = "moostack.dev/cron"
-	volumeRequest     = "1Gi"
-	gracePeriod       = 30
+	localStorageBackend = "local"
+	localStorageClass   = "local-path"
+	localDefaultSize    = "1Gi"
+	hetznerDefaultSize  = "10Gi"
+	hetznerMinGB        = 10
+	hetznerMaxGB        = 10000
+	gracePeriod         = 30
 	routeLabel        = "moostack.dev/route"
 	defaultHostsLabel = "moostack.dev/default-hosts"
 	solverLabel       = "acme.cert-manager.io/http01-solver"
@@ -420,7 +425,11 @@ func objectsOf(app model.App, nodeIPs ...netip.Addr) (objects, error) {
 			writeDoc(&own, workloadSecret(app, name, data))
 		}
 	}
-	for _, vol := range app.Volumes() {
+	vols, err := resolveAppVolumes(app)
+	if err != nil {
+		return objects{}, err
+	}
+	for _, vol := range vols {
 		writeDoc(&own, claim(app, vol))
 	}
 	ports := make(map[string]int, len(app.Containers))
@@ -660,14 +669,124 @@ func workloadSecret(app model.App, name string, data map[string]string) map[stri
 	}
 }
 
-func claim(app model.App, name string) any {
+type resolvedVolume struct {
+	name         string
+	storage      string
+	storageClass string
+	sizeRaw      string
+	sizeBytes    int64
+}
+
+func storageBackendOfClass(sc string) string {
+	switch sc {
+	case "", localStorageClass:
+		return localStorageBackend
+	case hcloudStorageClass:
+		return hcloudCSIStorageBackend
+	default:
+		return sc
+	}
+}
+
+func resolveAppVolumes(app model.App) ([]resolvedVolume, error) {
+	mounted := app.Volumes()
+	if len(mounted) == 0 {
+		return nil, nil
+	}
+	byName := make(map[string]model.VolumeSpec, len(app.VolumeSpecs))
+	for _, vs := range app.VolumeSpecs {
+		byName[vs.Name] = vs
+	}
+	out := make([]resolvedVolume, 0, len(mounted))
+	for _, name := range mounted {
+		vs := byName[name]
+		storage := vs.Storage
+		if storage == "" {
+			storage = localStorageBackend
+		}
+		var sc string
+		switch storage {
+		case localStorageBackend:
+			sc = localStorageClass
+		case hcloudCSIStorageBackend:
+			sc = hcloudStorageClass
+		default:
+			return nil, &model.ValidationError{
+				Field:   model.FieldVolumeStorage,
+				Target:  name,
+				Message: fmt.Sprintf("unknown storage backend %q (supported: local, hetzner)", storage),
+			}
+		}
+		sizeRaw := vs.SizeRaw
+		sizeBytes := vs.SizeBytes
+		switch {
+		case sizeRaw != "":
+			n, err := model.ParseVolumeSize(sizeRaw)
+			if err != nil {
+				return nil, &model.ValidationError{Field: model.FieldVolumeSize, Target: name, Message: err.Error()}
+			}
+			sizeBytes = n
+		case sizeBytes > 0:
+			sizeRaw = model.FormatVolumeSize(sizeBytes)
+		case storage == hcloudCSIStorageBackend:
+			sizeRaw = hetznerDefaultSize
+			sizeBytes = 10 << 30
+		default:
+			sizeRaw = localDefaultSize
+			sizeBytes = 1 << 30
+		}
+		out = append(out, resolvedVolume{
+			name:         name,
+			storage:      storage,
+			storageClass: sc,
+			sizeRaw:      sizeRaw,
+			sizeBytes:    sizeBytes,
+		})
+	}
+	return out, nil
+}
+
+func pvcStorageClass(pvc corev1.PersistentVolumeClaim) (string, bool) {
+	if pvc.Spec.StorageClassName != nil {
+		return *pvc.Spec.StorageClassName, true
+	}
+	sc, ok := pvc.Annotations["volume.beta.kubernetes.io/storage-class"]
+	return sc, ok
+}
+
+func checkHetznerVolumeSize(name, sizeRaw string, sizeBytes int64) error {
+	unit := int64(1_000_000_000)
+	isBinary := strings.HasSuffix(sizeRaw, "Mi") || strings.HasSuffix(sizeRaw, "Gi") || strings.HasSuffix(sizeRaw, "Ti")
+	if isBinary || (sizeRaw == "" && sizeBytes%(1<<30) == 0) {
+		unit = 1 << 30
+	}
+	if sizeBytes%unit != 0 {
+		return &model.ValidationError{
+			Field:   model.FieldVolumeSize,
+			Target:  name,
+			Message: fmt.Sprintf("hetzner volume size %s must be in whole-GB or whole-GiB increments (10 GB to 10,000 GB)", sizeRaw),
+		}
+	}
+	count := sizeBytes / unit
+	if count < hetznerMinGB || count > hetznerMaxGB {
+		return &model.ValidationError{
+			Field:   model.FieldVolumeSize,
+			Target:  name,
+			Message: fmt.Sprintf("hetzner volume size %s is outside the supported range of 10 GB to 10,000 GB", sizeRaw),
+		}
+	}
+	return nil
+}
+
+func claim(app model.App, v resolvedVolume) any {
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       claimKind,
-		"metadata":   map[string]any{"name": name, "namespace": namespace(app), "labels": appLabels(app)},
+		"metadata":   map[string]any{"name": v.name, "namespace": namespace(app), "labels": appLabels(app)},
 		"spec": map[string]any{
-			"accessModes": []string{"ReadWriteOnce"},
-			"resources":   map[string]any{"requests": map[string]any{"storage": volumeRequest}},
+			"accessModes":      []string{"ReadWriteOnce"},
+			"storageClassName": v.storageClass,
+			"resources":        map[string]any{"requests": map[string]any{"storage": v.sizeRaw}},
 		},
 	}
 }

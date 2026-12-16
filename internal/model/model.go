@@ -219,6 +219,7 @@ type AppState struct {
 	Containers  []string
 	Cron        []string
 	Volumes     []string
+	VolumeSpecs []VolumeSpec
 	Images      []string
 	Hosts       []string
 }
