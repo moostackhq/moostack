@@ -5,15 +5,14 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/tui"
@@ -42,7 +41,12 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		p.summary(toModelFeatures(d.Cluster.Features, ""), declaredStorageStates(d.Cluster.Storage), d.Cluster.Storage.EffectiveDefault())
 		fmt.Fprintln(env.Stdout, "\nNo nodes.")
-		if drift := statusDesiredDrift(d, state, hasState, model.ClusterState{}, false, orchestratorForCheck(env).Capabilities().StorageProviders); len(drift) > 0 {
+		if drift := formatClusterDrift(d.Cluster.Ref, cluster.DetectDrift(cluster.DriftInput{
+			Desired:      d.Cluster,
+			State:        state,
+			HasState:     hasState,
+			StorageSpecs: orchestratorForCheck(env).Capabilities().StorageProviders,
+		})); len(drift) > 0 {
 			p.drift(drift)
 		}
 		return nil
@@ -83,15 +87,16 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 
-	var drift []string
+	gen := cluster.GenerationStatus{Checked: true, ValidCommit: true, IsAncestor: true}
 	if applied, err := (remoteHost{cpClient}).appliedCommit(ctx); err != nil {
-		drift = append(drift, err.Error())
-	} else if applied != "" && !commitID.MatchString(applied) {
-		drift = append(drift, fmt.Sprintf("the control plane's %s doesn't hold a commit: %q; operations are refused until it does", AppliedCommitFile, applied))
+		gen.ReadErr = err
 	} else if applied != "" {
-		if repo, err := gitrepo.Open(ctx, d.Path); err == nil {
-			if ok, err := repo.IsAncestor(ctx, applied); err == nil && !ok {
-				drift = append(drift, fmt.Sprintf("the cluster applied commit %.12s, which the cluster directory doesn't have: fetch it", applied))
+		gen.AppliedCommit = applied
+		if !commitID.MatchString(applied) {
+			gen.ValidCommit = false
+		} else if repo, err := gitrepo.Open(ctx, d.Path); err == nil {
+			if ok, err := repo.IsAncestor(ctx, applied); err == nil {
+				gen.IsAncestor = ok
 			}
 		}
 	}
@@ -105,7 +110,6 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 				missing: true,
 				cols:    [6]string{tui.Clean(n.Name), role, "", tui.Clean(n.Architecture), mib(n.MemoryMiB), n.PrivateAddress.String()},
 			})
-			drift = append(drift, n.Name+" is in the cluster directory but not on the cluster")
 			continue
 		}
 		seen := onCluster[i]
@@ -114,18 +118,6 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 			cordoned:  seen.Cordoned,
 			cols:      [6]string{tui.Clean(n.Name), role, tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), n.PrivateAddress.String()},
 		})
-		if seen.Version != d.Cluster.Engine.Version {
-			drift = append(drift, fmt.Sprintf("%s runs %s %s, the cluster directory pins %s", n.Name, d.Cluster.Engine.Type, seen.Version, d.Cluster.Engine.Version))
-		}
-		if n.ControlPlane != seen.ControlPlane {
-			drift = append(drift, n.Name+" is a control plane on one side and not on the other")
-		}
-		if seen.Address != n.PrivateAddress.String() {
-			drift = append(drift, fmt.Sprintf("%s is at %s on the cluster, and at %s in the cluster directory", n.Name, seen.Address, n.PrivateAddress))
-		}
-		if seen.Architecture != n.Architecture {
-			drift = append(drift, fmt.Sprintf("%s is %s on the cluster, and %s in the cluster directory", n.Name, seen.Architecture, n.Architecture))
-		}
 	}
 	for _, seen := range onCluster {
 		if !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Name == seen.Name }) {
@@ -134,11 +126,20 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 				cordoned:  seen.Cordoned,
 				cols:      [6]string{tui.Clean(seen.Name), "", tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), tui.Clean(seen.Address)},
 			})
-			drift = append(drift, seen.Name+" is on "+d.Cluster.Ref+" but not in the cluster directory; remove it with mooctl -c "+d.Cluster.Ref+" cluster node-remove "+seen.Name)
 		}
 	}
 
-	drift = append(drift, statusDesiredDrift(d, state, hasState, liveState, true, orch.Capabilities().StorageProviders)...)
+	detected := cluster.DetectDrift(cluster.DriftInput{
+		Desired:      d.Cluster,
+		State:        state,
+		HasState:     hasState,
+		Live:         liveState,
+		LiveNodes:    onCluster,
+		HasLive:      true,
+		StorageSpecs: orch.Capabilities().StorageProviders,
+		Generation:   gen,
+	})
+	drift := formatClusterDrift(d.Cluster.Ref, detected)
 
 	projects := model.GroupProjects(envs, apps)
 	envCount, appCount := 0, 0
@@ -163,211 +164,14 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	p.liveNodes(nodeRows)
 	p.projects(projects)
 
-	if hasState {
-		if updates := availableComponentUpdates(state); len(updates) > 0 {
-			p.updates(updates)
-		}
+	if len(detected.Updates) > 0 {
+		p.updates(detected.Updates)
 	}
 
 	if len(drift) > 0 {
 		p.drift(drift)
 	}
 	return nil
-}
-
-func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool, live model.ClusterState, hasLive bool, specs []model.StorageProviderSpec) []string {
-	var drift []string
-	ref := d.Cluster.Ref
-	applyHint := "run mooctl -c " + ref + " cluster apply"
-	if !hasLive {
-		if len(d.Cluster.Nodes) > 0 {
-			drift = append(drift, fmt.Sprintf("cluster.yaml declares %s not yet provisioned; %s", plural(len(d.Cluster.Nodes), "node"), applyHint))
-		}
-		return drift
-	}
-	if hasState && d.Cluster.Engine != state.Engine {
-		drift = append(drift, fmt.Sprintf("engine in cluster.yaml (%s %s) differs from cluster.state.yaml (%s %s; cannot change while provisioned)",
-			d.Cluster.Engine.Type, d.Cluster.Engine.Version, state.Engine.Type, state.Engine.Version))
-	}
-	seenDrift := map[string]bool{}
-	if hasState {
-		for _, cd := range componentStateDrifts(d.Cluster.Components, state.Components) {
-			seenDrift[cd.Name] = true
-			if cd.Immutable {
-				drift = append(drift, fmt.Sprintf("component %s in cluster.yaml (%s) differs from cluster.state.yaml (%s; cannot change while provisioned)", cd.Name, cd.DesiredVersion, cd.StateVersion))
-			} else {
-				drift = append(drift, fmt.Sprintf("component %s in cluster.yaml (%s) differs from cluster.state.yaml; %s", cd.Name, cd.DesiredVersion, applyHint))
-			}
-		}
-		if !seenDrift["console"] && consoleLiveDrifted(d.Cluster, state, live) {
-			drift = append(drift, fmt.Sprintf("component console on %s differs from cluster.state.yaml (%s); %s", ref, state.Components.Console, applyHint))
-		}
-		if !seenDrift["metrics_server"] && state.Components.MetricsServer != "" {
-			if !d.Cluster.Features.MetricsServer {
-				drift = append(drift, fmt.Sprintf("component metrics_server in cluster.state.yaml (%s) is stale while disabled; %s", state.Components.MetricsServer, applyHint))
-			} else if live.Features.MetricsServer && live.Features.MetricsServerVersion != state.Components.MetricsServer {
-				drift = append(drift, fmt.Sprintf("component metrics_server on %s differs from cluster.state.yaml (%s); %s", ref, state.Components.MetricsServer, applyHint))
-			}
-		}
-		for _, sd := range storageStateDrifts(d.Cluster.Storage, state.Storage) {
-			seenDrift[sd.Name] = true
-			drift = append(drift, fmt.Sprintf("%s in cluster.yaml (%s) differs from cluster.state.yaml; %s", sd.Name, sd.DesiredVersion, applyHint))
-		}
-		for _, prov := range slices.Sorted(maps.Keys(state.Storage)) {
-			stateVer := state.Storage[prov]
-			if seenDrift["storage/"+prov] || stateVer == "" {
-				continue
-			}
-			if _, ok := d.Cluster.Storage.Providers[prov]; !ok {
-				drift = append(drift, fmt.Sprintf("storage/%s in cluster.state.yaml (%s) is stale while disabled; %s", prov, stateVer, applyHint))
-				seenDrift["storage/"+prov] = true
-				continue
-			}
-			if ss, ok := findStorageState(live.Storage, prov); ok && ss.Version != stateVer {
-				drift = append(drift, fmt.Sprintf("storage/%s on %s differs from cluster.state.yaml (%s); %s", prov, ref, stateVer, applyHint))
-				seenDrift["storage/"+prov] = true
-			}
-		}
-	}
-	stateByName := make(map[string]clusterdir.Node, len(state.Nodes))
-	for _, n := range state.Nodes {
-		stateByName[n.Name] = n
-	}
-	for _, name := range sortedMapKeys(d.Cluster.Nodes) {
-		decl := d.Cluster.Nodes[name]
-		st, ok := stateByName[name]
-		if !ok {
-			drift = append(drift, fmt.Sprintf("%s is declared in cluster.yaml but not provisioned; %s", name, applyHint))
-			continue
-		}
-		if decl.ControlPlane != st.ControlPlane {
-			drift = append(drift, fmt.Sprintf("%s control_plane changed in cluster.yaml (cannot change while provisioned)", name))
-		}
-		if decl.PrivateAddress.IsValid() && decl.PrivateAddress != st.PrivateAddress {
-			drift = append(drift, fmt.Sprintf("%s private_address changed in cluster.yaml (%s -> %s; cannot change while provisioned)", name, st.PrivateAddress, decl.PrivateAddress))
-		}
-		if decl.Target != st.Target {
-			drift = append(drift, fmt.Sprintf("%s target changed in cluster.yaml (%s -> %s); %s", name, st.Target, decl.Target, applyHint))
-		}
-	}
-	if hasState {
-		for _, st := range state.Nodes {
-			if _, ok := d.Cluster.Nodes[st.Name]; !ok {
-				drift = append(drift, fmt.Sprintf("%s is provisioned but removed from cluster.yaml; %s", st.Name, applyHint))
-			}
-		}
-	}
-	wantFeatures := toModelFeatures(d.Cluster.Features, "")
-	if live.Features.MetricsServer != wantFeatures.MetricsServer {
-		if wantFeatures.MetricsServer {
-			drift = append(drift, fmt.Sprintf("feature metrics_server is enabled in cluster.yaml but not active on %s; %s", ref, applyHint))
-		} else {
-			drift = append(drift, fmt.Sprintf("feature metrics_server is active on %s but disabled in cluster.yaml; %s", ref, applyHint))
-		}
-	}
-	if live.Domain != d.Cluster.Domain {
-		switch {
-		case d.Cluster.Domain != "" && live.Domain == "":
-			drift = append(drift, fmt.Sprintf("domain %s is declared in cluster.yaml but not active on %s; %s", d.Cluster.Domain, ref, applyHint))
-		case d.Cluster.Domain == "" && live.Domain != "":
-			drift = append(drift, fmt.Sprintf("domain %s is active on %s but removed from cluster.yaml; %s", live.Domain, ref, applyHint))
-		default:
-			drift = append(drift, fmt.Sprintf("domain is %s on %s, but cluster.yaml declares %s; %s", live.Domain, ref, d.Cluster.Domain, applyHint))
-		}
-	}
-	wantACME := toModelACME(d.Cluster.ACME)
-	if hasPublicAddress(state.Nodes) && live.ACME != wantACME {
-		drift = append(drift, fmt.Sprintf("ACME configuration on %s differs from cluster.yaml; %s", ref, applyHint))
-	}
-	specByName := storageProviderSpecIndex(specs)
-	liveStorageByName := map[string]model.StorageProviderState{}
-	for _, ls := range live.Storage {
-		if isBuiltInStorageProvider(ls.Name, specByName) {
-			continue
-		}
-		liveStorageByName[ls.Name] = ls
-	}
-	storageProvNames := map[string]struct{}{}
-	for prov := range d.Cluster.Storage.Providers {
-		storageProvNames[prov] = struct{}{}
-	}
-	for prov := range liveStorageByName {
-		storageProvNames[prov] = struct{}{}
-	}
-	for _, provName := range slices.Sorted(maps.Keys(storageProvNames)) {
-		wantProv, hasWantProv := d.Cluster.Storage.Providers[provName]
-		liveProv, hasLiveProv := liveStorageByName[provName]
-		sp := specByName[provName]
-		switch {
-		case hasWantProv && !hasLiveProv:
-			drift = append(drift, fmt.Sprintf("storage provider %s is declared in cluster.yaml but not active on %s; %s", provName, ref, applyHint))
-		case !hasWantProv && hasLiveProv:
-			drift = append(drift, fmt.Sprintf("storage provider %s is active on %s but removed from cluster.yaml; %s", provName, ref, applyHint))
-		case hasWantProv && hasLiveProv:
-			if !seenDrift["storage/"+provName] && sp.Versioned {
-				wantVer := cmp.Or(wantProv.Version, state.Storage[provName], defaults.Load().Storage[d.Cluster.Engine.Type][provName])
-				if wantVer != "" && liveProv.Version != wantVer {
-					drift = append(drift, fmt.Sprintf("storage/%s on %s (%s) differs from desired version (%s); %s",
-						provName, ref, cmp.Or(liveProv.Version, "unknown"), wantVer, applyHint))
-				}
-			}
-			wantProvOpts := nonEmptyMap(sp.EffectiveProviderOptions(rawProviderOptions(wantProv, sp)))
-			liveProvOpts := nonEmptyMap(sp.EffectiveProviderOptions(liveProv.Options))
-			if !maps.Equal(wantProvOpts, liveProvOpts) {
-				drift = append(drift, fmt.Sprintf("storage provider %s on %s differs from cluster.yaml; %s", provName, ref, applyHint))
-			}
-			liveBacks := make(map[string]model.StorageBackendState, len(liveProv.Backends))
-			for _, lb := range liveProv.Backends {
-				liveBacks[lb.Name] = lb
-			}
-			wantBacks := map[string]struct{}{}
-			for _, bn := range wantProv.BackendNames(provName) {
-				wantBacks[bn] = struct{}{}
-			}
-			allBacks := map[string]struct{}{}
-			for bn := range wantBacks {
-				allBacks[bn] = struct{}{}
-			}
-			for bn := range liveBacks {
-				allBacks[bn] = struct{}{}
-			}
-			for _, bn := range slices.Sorted(maps.Keys(allBacks)) {
-				_, hasWB := wantBacks[bn]
-				lb, hasLB := liveBacks[bn]
-				switch {
-				case hasWB && !hasLB:
-					drift = append(drift, fmt.Sprintf("storage backend %s is declared in cluster.yaml but not active on %s; %s", bn, ref, applyHint))
-				case !hasWB && hasLB:
-					drift = append(drift, fmt.Sprintf("storage backend %s is active on %s but removed from cluster.yaml; %s", bn, ref, applyHint))
-				case hasWB && hasLB:
-					wantBackOpts := nonEmptyMap(sp.EffectiveBackendOptions(rawBackendOptions(wantProv, bn, sp)))
-					liveBackOpts := nonEmptyMap(lb.Options)
-					if !maps.Equal(wantBackOpts, liveBackOpts) {
-						drift = append(drift, fmt.Sprintf("storage backend %s on %s differs from cluster.yaml; %s", bn, ref, applyHint))
-					}
-				}
-			}
-		}
-	}
-	for _, s := range live.Storage {
-		if s.Name == "" {
-			continue
-		}
-		if !s.Ready {
-			if len(s.Backends) == 0 || (len(s.Backends) == 1 && s.Backends[0].Name == s.Name) {
-				drift = append(drift, fmt.Sprintf("storage backend %s is not ready on %s; %s", s.Name, ref, applyHint))
-			} else {
-				drift = append(drift, fmt.Sprintf("storage provider %s is not ready on %s; %s", s.Name, ref, applyHint))
-			}
-			continue
-		}
-		for _, b := range s.Backends {
-			if !b.Ready && b.Name != "" {
-				drift = append(drift, fmt.Sprintf("storage backend %s is not ready on %s; %s", b.Name, ref, applyHint))
-			}
-		}
-	}
-	return drift
 }
 
 type statusPrinter struct {

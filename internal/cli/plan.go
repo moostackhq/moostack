@@ -6,15 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/urfave/cli/v3"
-	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/appfile"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/registry"
@@ -105,125 +106,19 @@ func readConfirmLine(ctx context.Context, t terminal.Terminal) (string, error) {
 }
 
 func matchesAnyNode(resolved []netip.Addr, nodes []clusterdir.Node) bool {
-	for _, addr := range resolved {
-		if !addr.IsValid() {
-			continue
-		}
-		a := addr.Unmap()
-		for _, n := range nodes {
-			if n.PrivateAddress.IsValid() && a == n.PrivateAddress.Unmap() {
-				return true
-			}
-			if n.PublicAddress.IsValid() && a == n.PublicAddress.Unmap() {
-				return true
-			}
-		}
-	}
-	return false
+	return cluster.MatchesAnyNode(resolved, nodes)
 }
 
-type plannedNodeAdd struct {
-	Node        clusterdir.Node
-	Declared    clusterdir.DeclaredNode
-	Preflight   model.Node
-	Fingerprint string
-}
-
-type plannedTargetUpdate struct {
-	Name         string
-	ControlPlane bool
-	OldTarget    string
-	NewTarget    string
-	HostKey      ssh.PublicKey
-}
-
-type plannedNodeRemove struct {
-	Name          string
-	ControlPlane  bool
-	Node          clusterdir.Node
-	InDir         bool
-	OnCluster     bool
-	LastNode      bool
-	WithoutCP     bool
-	HostReachable bool
-	LoseVolumes   bool
-}
-
-type plannedACMEChange struct {
-	From        model.ACMEConfig
-	To          model.ACMEConfig
-	PrivateOnly bool
-}
-
-type plannedStorageChange struct {
-	Lines          []string
-	Config         model.StorageConfig
-	NeedsReconcile bool
-}
-
-type plannedFeaturesChange struct {
-	From model.ClusterFeatures
-	To   model.ClusterFeatures
-}
-
-type plannedDomainChange struct {
-	From      string
-	To        string
-	Resolved  []netip.Addr
-	Nodes     []clusterdir.Node
-	Unchanged bool
-}
-
-type plannedConsoleChange struct {
-	From model.ComponentState
-	To   resolvedConsole
-}
-
-type clusterPlan struct {
-	Ref                    string
-	Engine                 clusterdir.Engine
-	Versions               resolvedClusterVersions
-	CPName                 string
-	AddCP                  *plannedNodeAdd
-	AddWorkers             []plannedNodeAdd
-	TargetUpdates          []plannedTargetUpdate
-	RemoveWorkers          []plannedNodeRemove
-	RemoveCP               *plannedNodeRemove
-	Console                *plannedConsoleChange
-	ACME                   *plannedACMEChange
-	Storage                *plannedStorageChange
-	SecretPath             string
-	SecretsBefore          []byte
-	HadSecretFile          bool
-	Features               *plannedFeaturesChange
-	Domain                 *plannedDomainChange
-	Warnings               []string
-	StateDirty             bool
-	SyncComponents         bool
-	HasPlannedState        bool
-	PlannedStateEngine     clusterdir.Engine
-	PlannedStateComponents clusterdir.Components
-	PlannedStateStorage    map[string]string
-}
-
-func (p clusterPlan) hasNodeChanges() bool {
-	return p.AddCP != nil || len(p.AddWorkers) > 0 || len(p.TargetUpdates) > 0 || len(p.RemoveWorkers) > 0 || p.RemoveCP != nil
-}
-
-func (p clusterPlan) isEmpty() bool {
-	return !p.hasNodeChanges() && p.Console == nil && p.ACME == nil && p.Storage == nil && p.Features == nil && p.Domain == nil
-}
-
-func formatClusterPlan(p clusterPlan) string {
+func formatClusterPlan(p *cluster.Plan) string {
 	var b strings.Builder
 	ref := tui.Clean(p.Ref)
 	engineType := tui.Clean(p.Engine.Type)
 	engineVersion := tui.Clean(p.Engine.Version)
 	fmt.Fprintf(&b, "Plan for cluster %s:\n", ref)
 
-	if p.hasNodeChanges() {
+	if p.HasNodeChanges() {
 		b.WriteString("  Nodes:\n")
-		writeAdd := func(a plannedNodeAdd) {
+		writeAdd := func(a cluster.PlannedNodeAdd) {
 			n := a.Node
 			fmt.Fprintf(&b, "    + %s (%s)  %s\n", tui.Clean(n.Name), roleName(n.ControlPlane), tui.Clean(n.Target))
 			priv := n.PrivateAddress.String()
@@ -254,7 +149,7 @@ func formatClusterPlan(p clusterPlan) string {
 			fmt.Fprintf(&b, "    ~ %s (%s)  target %s -> %s (host key verified)\n",
 				tui.Clean(tu.Name), roleName(tu.ControlPlane), tui.Clean(tu.OldTarget), tui.Clean(tu.NewTarget))
 		}
-		writeRemove := func(rm plannedNodeRemove) {
+		writeRemove := func(rm cluster.PlannedNodeRemove) {
 			name := tui.Clean(rm.Name)
 			target := tui.Clean(rm.Node.Target)
 			if target != "" {
@@ -372,10 +267,13 @@ func formatClusterPlan(p clusterPlan) string {
 		}
 	}
 
-	if p.Storage != nil && len(p.Storage.Lines) > 0 {
-		b.WriteString("  Storage:\n")
-		for _, line := range p.Storage.Lines {
-			fmt.Fprintf(&b, "    %s\n", tui.Clean(line))
+	if p.Storage != nil {
+		lines := formatPlannedStorageLines(p.Storage)
+		if len(lines) > 0 {
+			b.WriteString("  Storage:\n")
+			for _, line := range lines {
+				fmt.Fprintf(&b, "    %s\n", tui.Clean(line))
+			}
 		}
 	}
 
@@ -427,7 +325,7 @@ func formatClusterPlan(p clusterPlan) string {
 		}
 	}
 
-	if p.isEmpty() && p.StateDirty {
+	if p.IsEmpty() && p.StateDirty {
 		b.WriteString("  State:\n")
 		b.WriteString("    ~ commit pending cluster files and record generation\n")
 	}
@@ -440,6 +338,154 @@ func formatClusterPlan(p clusterPlan) string {
 	}
 
 	return b.String()
+}
+
+func formatPlannedStorageLines(sc *cluster.PlannedStorageChange) []string {
+	var lines []string
+	if sc.DefaultFrom != "" && sc.DefaultTo != "" && sc.DefaultFrom != sc.DefaultTo {
+		lines = append(lines, fmt.Sprintf("~ default: %s -> %s", sc.DefaultFrom, sc.DefaultTo))
+	}
+	for _, pp := range sc.Providers {
+		switch pp.Kind {
+		case cluster.StorageChangeAdd:
+			if pp.SingleShorthand && len(pp.Backends) == 1 {
+				details := formatStorageOptionsList(pp.Backends[0].Options, pp.Backends[0].OptionSpecs, true)
+				details = append(details, formatStorageOptionsList(pp.Options, pp.OptionSpecs, false)...)
+				if len(details) > 0 {
+					lines = append(lines, fmt.Sprintf("+ %s: enabled (%s)", pp.Name, strings.Join(details, ", ")))
+				} else {
+					lines = append(lines, fmt.Sprintf("+ %s: enabled", pp.Name))
+				}
+			} else {
+				provDetails := formatStorageOptionsList(pp.Options, pp.OptionSpecs, false)
+				if len(provDetails) > 0 {
+					lines = append(lines, fmt.Sprintf("+ %s: enabled (%s)", pp.Name, strings.Join(provDetails, ", ")))
+				} else {
+					lines = append(lines, fmt.Sprintf("+ %s: enabled", pp.Name))
+				}
+				for _, b := range pp.Backends {
+					bDetails := formatStorageOptionsList(b.Options, b.OptionSpecs, true)
+					if len(bDetails) > 0 {
+						lines = append(lines, fmt.Sprintf("+ %s/%s: added (%s)", pp.Name, b.Name, strings.Join(bDetails, ", ")))
+					} else {
+						lines = append(lines, fmt.Sprintf("+ %s/%s: added", pp.Name, b.Name))
+					}
+				}
+			}
+
+		case cluster.StorageChangeRemove:
+			lines = append(lines, fmt.Sprintf("- %s: removed", pp.Name))
+
+		case cluster.StorageChangeUpdate:
+			if pp.NotReady {
+				lines = append(lines, fmt.Sprintf("~ %s: reconcile (not ready)", pp.Name))
+			}
+			if pp.SingleShorthand && len(pp.Backends) == 1 {
+				b := pp.Backends[0]
+				if b.NotReady {
+					lines = append(lines, fmt.Sprintf("~ %s: reconcile (not ready)", pp.Name))
+				}
+				lines = append(lines, formatStorageOptionDiffs(pp.Name, b.OptionDiffs)...)
+			}
+			lines = append(lines, formatStorageOptionDiffs(pp.Name, pp.OptionDiffs)...)
+			if pp.CredentialsUpdated {
+				if pp.SingleCredName != "" {
+					lines = append(lines, fmt.Sprintf("~ %s: %s updated", pp.Name, pp.SingleCredName))
+				} else {
+					lines = append(lines, fmt.Sprintf("~ %s: credentials updated", pp.Name))
+				}
+			}
+			if pp.VersionTo != "" {
+				lines = append(lines, fmt.Sprintf("~ %s version: %s -> %s", pp.Name, cmp.Or(pp.VersionFrom, "unknown"), pp.VersionTo))
+			}
+			for _, ref := range pp.SecretRefChanges {
+				lines = append(lines, fmt.Sprintf("~ %s: %s secret -> %s", pp.Name, ref.Name, ref.To))
+			}
+			if pp.ConfigUpdatedOnly {
+				lines = append(lines, fmt.Sprintf("~ %s: configuration updated", pp.Name))
+			}
+			if !pp.SingleShorthand {
+				for _, b := range pp.Backends {
+					switch b.Kind {
+					case cluster.StorageChangeAdd:
+						bDetails := formatStorageOptionsList(b.Options, b.OptionSpecs, true)
+						if len(bDetails) > 0 {
+							lines = append(lines, fmt.Sprintf("+ %s/%s: added (%s)", pp.Name, b.Name, strings.Join(bDetails, ", ")))
+						} else {
+							lines = append(lines, fmt.Sprintf("+ %s/%s: added", pp.Name, b.Name))
+						}
+					case cluster.StorageChangeRemove:
+						lines = append(lines, fmt.Sprintf("- %s/%s: removed", pp.Name, b.Name))
+					case cluster.StorageChangeUpdate:
+						if b.NotReady {
+							lines = append(lines, fmt.Sprintf("~ %s/%s: reconcile (not ready)", pp.Name, b.Name))
+						}
+						lines = append(lines, formatStorageOptionDiffs(pp.Name+"/"+b.Name, b.OptionDiffs)...)
+					}
+				}
+			}
+		}
+	}
+	if len(sc.SecretKeys) > 0 && sc.SecretStoreRel != "" {
+		if sc.WillCreateStore {
+			lines = append(lines, fmt.Sprintf("Secret store: %s (%s, will create store)", sc.SecretStoreRel, strings.Join(sc.SecretKeys, ", ")))
+		} else {
+			lines = append(lines, fmt.Sprintf("Secret store: %s (%s)", sc.SecretStoreRel, strings.Join(sc.SecretKeys, ", ")))
+		}
+	}
+	return lines
+}
+
+func formatStorageOptionsList(opts map[string]string, specs []model.StorageOptionSpec, includeDefaults bool) []string {
+	var parts []string
+	seen := map[string]bool{}
+	for _, opt := range specs {
+		seen[opt.Name] = true
+		v := opts[opt.Name]
+		if v == "" {
+			continue
+		}
+		if !includeDefaults && v == opt.Default {
+			continue
+		}
+		o := opt
+		parts = append(parts, formatOptionDisplay(&o, opt.Name, v))
+	}
+	for _, k := range slices.Sorted(maps.Keys(opts)) {
+		if seen[k] || opts[k] == "" {
+			continue
+		}
+		parts = append(parts, formatOptionDisplay(nil, k, opts[k]))
+	}
+	return parts
+}
+
+func formatStorageOptionDiffs(prefix string, diffs []cluster.StorageOptionDiff) []string {
+	var lines []string
+	for _, d := range diffs {
+		if d.IsPEM {
+			switch {
+			case d.From == "":
+				lines = append(lines, fmt.Sprintf("+ %s: %s configured", prefix, d.Name))
+			case d.To == "":
+				lines = append(lines, fmt.Sprintf("- %s: %s removed", prefix, d.Name))
+			default:
+				lines = append(lines, fmt.Sprintf("~ %s: %s updated", prefix, d.Name))
+			}
+			continue
+		}
+		fromLabel := d.From
+		if fromLabel == "" {
+			if d.FromUnknown {
+				fromLabel = "unknown"
+			} else {
+				fromLabel = "default"
+			}
+		}
+		toLabel := cmp.Or(d.To, "default")
+		lines = append(lines, fmt.Sprintf("~ %s: %s %s -> %s", prefix, d.Name, fromLabel, toLabel))
+	}
+	return lines
 }
 
 func writeClusterPlanResolvedIPs(b *strings.Builder, resolved []netip.Addr) {

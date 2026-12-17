@@ -16,7 +16,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -33,7 +32,6 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/sshclient"
-	"github.com/moostackhq/moostack/internal/tui"
 )
 
 func onFake(t testing.TB, c *fakeCluster, home string, args ...string) (string, error) {
@@ -1342,29 +1340,23 @@ func (failsOnceStarted) AddNode(_ context.Context, _ orchestrator.Host, _ model.
 
 func TestAnOrchestratorThatFailsWithoutTellingThatItUninstallsStopsTheRegistrysInstall(t *testing.T) {
 	t.Parallel()
-	c, _ := fakeProd(t)
+	c, home := fakeProd(t)
 	c.zotHolds = make(chan struct{})
-	host, _, err := c.connect(t.Context(), "root@h1", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	node := clusterdir.Node{Name: "node1", ControlPlane: true, Architecture: "amd64", PrivateAddress: netip.MustParseAddr("10.0.0.2")}
-	pki, err := registry.GeneratePKI(node.PrivateAddress)
-	if err != nil {
-		t.Fatal(err)
+	env := fakeEnvFor(c, home, new(bytes.Buffer))
+	env.Orchestrator = func(orchestrator.Host) orchestrator.Orchestrator {
+		return failsOnceStarted{c.orch}
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node, modelNode(node), pki, "v2.1.23")
-		done <- err
+		done <- New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h1"})
 	}()
 	select {
 	case err := <-done:
 		if err == nil || err.Error() != "starting k3s: exit 1" || !c.zotStopped.Load() {
-			t.Errorf("install: %v, with the registry's install stopped: %t; want the orchestrator's error alone, and it stopped", err, c.zotStopped.Load())
+			t.Errorf("node-add: %v, with the registry's install stopped: %t; want the orchestrator's error alone, and it stopped", err, c.zotStopped.Load())
 		}
 	case <-time.After(5 * time.Second):
-		t.Error("install still waits for the registry's install 5 seconds after the orchestrator failed")
+		t.Error("node-add still waits for the registry's install 5 seconds after the orchestrator failed")
 	}
 }
 

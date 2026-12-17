@@ -9,19 +9,16 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/appfile"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/defaults"
-	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/model"
-	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
 	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
@@ -70,29 +67,6 @@ func optionFlagUsage(opt model.StorageOptionSpec) string {
 		return parts[0]
 	}
 	return fmt.Sprintf("%s (%s)", parts[0], strings.Join(meta, ", "))
-}
-
-func storageProviderSpecsForEnv(env Env, orch orchestrator.Orchestrator) []model.StorageProviderSpec {
-	if orch != nil {
-		return orch.Capabilities().StorageProviders
-	}
-	return orchestratorForCheck(env).Capabilities().StorageProviders
-}
-
-func storageProviderSpecIndex(specs []model.StorageProviderSpec) map[string]model.StorageProviderSpec {
-	byName := make(map[string]model.StorageProviderSpec, len(specs))
-	for _, sp := range specs {
-		byName[sp.Name] = sp
-	}
-	return byName
-}
-
-func isBuiltInStorageProvider(name string, specByName map[string]model.StorageProviderSpec) bool {
-	if name == "" || name == "local" {
-		return true
-	}
-	sp, ok := specByName[name]
-	return ok && sp.BuiltIn
 }
 
 func nonBuiltInStorageProviders(specs []model.StorageProviderSpec) []model.StorageProviderSpec {
@@ -342,20 +316,6 @@ func rawBackendOptions(p clusterdir.StorageProviderConfig, backend string, sp mo
 	return out
 }
 
-func nonEmptyMap(in map[string]string) map[string]string {
-	var out map[string]string
-	for k, v := range in {
-		if v == "" {
-			continue
-		}
-		if out == nil {
-			out = map[string]string{}
-		}
-		out[k] = v
-	}
-	return out
-}
-
 func volumeCapabilitiesForBackend(storage clusterdir.Storage, specs []model.StorageProviderSpec, backend string) (model.VolumeCapabilities, bool) {
 	provName, ok := storage.BackendProvider(backend)
 	if !ok {
@@ -419,26 +379,8 @@ func checkDeclaredVolumeBackends(storage clusterdir.Storage, specs []model.Stora
 	return nil
 }
 
-func singleSecretRef(raw string) (string, bool) {
-	if raw == "" {
-		return "", false
-	}
-	tpl, err := clusterdir.ParseTemplate(raw)
-	if err != nil {
-		return "", false
-	}
-	return tpl.IsSingleSecretRef()
-}
-
-func isPEMOptionValue(opt *model.StorageOptionSpec, val string) bool {
-	if opt != nil && opt.Kind == model.StorageOptionPEM {
-		return true
-	}
-	return strings.Contains(val, "-----BEGIN ")
-}
-
 func formatOptionDisplay(opt *model.StorageOptionSpec, key, val string) string {
-	if isPEMOptionValue(opt, val) {
+	if cluster.IsPEMOptionValue(opt, val) {
 		return tui.Clean(key) + "=configured"
 	}
 	return tui.Clean(key) + "=" + tui.Clean(val)
@@ -557,544 +499,6 @@ func clusterStorageProviders(env Env, cmd *cli.Command) error {
 		}
 	}
 	return nil
-}
-
-func clusterSecretStorePath(d *clusterdir.Dir) (resolvedStore, bool, error) {
-	target := storeTarget{kind: storeCluster, raw: "cluster"}
-	rel, exists, err := resolveClusterStoreRel(d.Path, target, false)
-	if err != nil {
-		return resolvedStore{}, false, err
-	}
-	return resolvedStore{
-		target:     target,
-		path:       filepath.Join(d.Path, rel),
-		relPath:    filepath.ToSlash(rel),
-		clusterDir: d.Path,
-		clusterRef: d.Cluster.Ref,
-		label:      fmt.Sprintf("cluster %s: %s", d.Cluster.Ref, filepath.ToSlash(rel)),
-	}, exists, nil
-}
-
-func checkStorageCapabilities(orch orchestrator.Orchestrator, storage clusterdir.Storage) error {
-	if orch == nil {
-		return nil
-	}
-	specs := orch.Capabilities().StorageProviders
-	supported := make([]string, 0, len(specs))
-	for _, sp := range specs {
-		supported = append(supported, sp.Name)
-	}
-	for _, prov := range slices.Sorted(maps.Keys(storage.Providers)) {
-		if !slices.Contains(supported, prov) {
-			return fmt.Errorf("storage provider %q isn't supported by this cluster engine", prov)
-		}
-	}
-	if def := storage.EffectiveDefault(); def != "local" {
-		prov, ok := storage.BackendProvider(def)
-		if !ok || !slices.Contains(supported, prov) {
-			return fmt.Errorf("storage backend %q isn't supported by this cluster engine", def)
-		}
-	}
-	return clusterdir.ValidateStorage(storage, specs)
-}
-
-func checkResolvedStorageVersions(storage clusterdir.Storage, storageVersions map[string]string, specs []model.StorageProviderSpec) error {
-	specByName := storageProviderSpecIndex(specs)
-	for _, prov := range slices.Sorted(maps.Keys(storage.Providers)) {
-		sp, ok := specByName[prov]
-		if !ok || !sp.Versioned {
-			continue
-		}
-		if storageVersions[prov] == "" {
-			return fmt.Errorf("storage provider %s requires a version, but none is set in cluster.yaml, cluster.state.yaml, or defaults.yaml; set storage.providers.%s.version in cluster.yaml", prov, prov)
-		}
-	}
-	return nil
-}
-
-func buildDesiredStorageConfig(
-	d *clusterdir.Dir,
-	storage clusterdir.Storage,
-	storageVersions map[string]string,
-	specs []model.StorageProviderSpec,
-	store *secretstore.Store,
-	storeRel string,
-	overrideCreds map[string]map[string]string,
-) (model.StorageConfig, error) {
-	cfg := model.StorageConfig{
-		Default: storage.EffectiveDefault(),
-		Providers: []model.StorageProvider{
-			{Name: "local", Backends: []model.StorageBackend{{Name: "local"}}},
-		},
-	}
-	for _, provName := range slices.Sorted(maps.Keys(storage.Providers)) {
-		pCfg := storage.Providers[provName]
-		sp, ok := storageProviderSpecByName(specs, provName)
-		if !ok || sp.BuiltIn {
-			return model.StorageConfig{}, fmt.Errorf("storage provider %q isn't supported by this cluster engine", provName)
-		}
-		var creds map[string]string
-		if pre, hasPre := overrideCreds[provName]; hasPre {
-			creds = maps.Clone(pre)
-		} else if len(sp.Credentials) > 0 {
-			creds = make(map[string]string, len(sp.Credentials))
-			for _, cred := range sp.Credentials {
-				rawRef := pCfg.Values[cred.Name]
-				if rawRef == "" {
-					if cred.Required {
-						return model.StorageConfig{}, fmt.Errorf("storage: providers: %s: %s: required (${secrets.<NAME>})", provName, cred.Name)
-					}
-					continue
-				}
-				secretKey, ok := singleSecretRef(rawRef)
-				if !ok {
-					return model.StorageConfig{}, fmt.Errorf("storage: providers: %s: %s: must be a ${secrets.<NAME>} reference", provName, cred.Name)
-				}
-				if store == nil {
-					return model.StorageConfig{}, fmt.Errorf(
-						"cluster.yaml references ${secrets.%s}, but %s does not exist; create it with mooctl -c %s secret init cluster",
-						secretKey, storeRel, d.Cluster.Ref,
-					)
-				}
-				sec, err := store.Get(secretKey)
-				if err != nil {
-					if errors.Is(err, secretstore.ErrNotFound) {
-						return model.StorageConfig{}, fmt.Errorf(
-							"secret %q not found in %s; set it with mooctl -c %s secret set cluster %s",
-							secretKey, storeRel, d.Cluster.Ref, secretKey,
-						)
-					}
-					return model.StorageConfig{}, err
-				}
-				if sec.Value == "" {
-					return model.StorageConfig{}, fmt.Errorf("secret %q in %s is empty", secretKey, storeRel)
-				}
-				creds[cred.Name] = sec.Value
-			}
-			if len(creds) == 0 {
-				creds = nil
-			}
-		}
-
-		pOpts := nonEmptyMap(sp.EffectiveProviderOptions(rawProviderOptions(pCfg, sp)))
-		bNames := pCfg.BackendNames(provName)
-		backends := make([]model.StorageBackend, 0, len(bNames))
-		for _, bn := range bNames {
-			bOpts := nonEmptyMap(sp.EffectiveBackendOptions(rawBackendOptions(pCfg, bn, sp)))
-			backends = append(backends, model.StorageBackend{
-				Name:    bn,
-				Options: bOpts,
-			})
-		}
-
-		if sp.Versioned && storageVersions[provName] == "" {
-			return model.StorageConfig{}, fmt.Errorf("storage provider %s requires a version, but none is set in cluster.yaml, cluster.state.yaml, or defaults.yaml; set storage.providers.%s.version in cluster.yaml", provName, provName)
-		}
-		cfg.Providers = append(cfg.Providers, model.StorageProvider{
-			Name:        provName,
-			Version:     storageVersions[provName],
-			Options:     pOpts,
-			SecretHash:  model.StorageSecretHash(creds),
-			Credentials: creds,
-			Backends:    backends,
-		})
-	}
-	return cfg, nil
-}
-
-func resolveClusterStorageSecrets(
-	env Env,
-	cmd *cli.Command,
-	d *clusterdir.Dir,
-	storage clusterdir.Storage,
-	storageVersions map[string]string,
-	specs []model.StorageProviderSpec,
-) (cfg model.StorageConfig, secretRel, secretPath string, rawBefore []byte, hadFile bool, err error) {
-	if len(storage.Providers) == 0 {
-		return model.StorageConfig{
-			Default: storage.EffectiveDefault(),
-			Providers: []model.StorageProvider{
-				{Name: "local", Backends: []model.StorageBackend{{Name: "local"}}},
-			},
-		}, "", "", nil, false, nil
-	}
-
-	secretNames := storage.SecretNames()
-	var store *secretstore.Store
-	if len(secretNames) > 0 {
-		resolved, exists, err := clusterSecretStorePath(d)
-		if err != nil {
-			return model.StorageConfig{}, "", "", nil, false, err
-		}
-		secretRel = resolved.relPath
-		secretPath = resolved.path
-		if !exists {
-			return model.StorageConfig{}, "", "", nil, false, fmt.Errorf(
-				"cluster.yaml references ${secrets.%s}, but %s does not exist; create it with mooctl -c %s secret init cluster",
-				secretNames[0], resolved.relPath, d.Cluster.Ref,
-			)
-		}
-		rawBefore, err = os.ReadFile(resolved.path)
-		if err != nil {
-			return model.StorageConfig{}, "", "", nil, false, err
-		}
-		hadFile = true
-		t, closeTerm := openTerminal(env)
-		defer closeTerm()
-		opts := keyOptions(env, cmd, t, secretstore.NewKeyCache())
-		store, err = secretstore.Unlock(resolved.path, opts)
-		if err != nil {
-			return model.StorageConfig{}, "", "", nil, false, fmt.Errorf("unlocking %s: %w", resolved.relPath, err)
-		}
-	}
-
-	cfg, err = buildDesiredStorageConfig(d, storage, storageVersions, specs, store, secretRel, nil)
-	if err != nil {
-		return model.StorageConfig{}, "", "", nil, false, err
-	}
-	return cfg, secretRel, secretPath, rawBefore, hadFile, nil
-}
-
-func findStorageState(storage []model.StorageProviderState, name string) (model.StorageProviderState, bool) {
-	for _, s := range storage {
-		if s.Name == name {
-			return s, true
-		}
-	}
-	return model.StorageProviderState{}, false
-}
-
-func findStorageBackendState(p model.StorageProviderState, backend string) (model.StorageBackendState, bool) {
-	for _, b := range p.Backends {
-		if b.Name == backend {
-			return b, true
-		}
-	}
-	return model.StorageBackendState{}, false
-}
-
-func providerInUseRefs(p model.StorageProviderState) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	add := func(list []string) {
-		for _, item := range list {
-			if item == "" {
-				continue
-			}
-			if _, ok := seen[item]; ok {
-				continue
-			}
-			seen[item] = struct{}{}
-			out = append(out, item)
-		}
-	}
-	add(p.InUseBy)
-	for _, b := range p.Backends {
-		add(b.InUseBy)
-	}
-	slices.Sort(out)
-	return out
-}
-
-func formatOptionsList(opts map[string]string, specs []model.StorageOptionSpec, includeDefaults bool) []string {
-	var parts []string
-	seen := map[string]bool{}
-	for _, opt := range specs {
-		seen[opt.Name] = true
-		v := opts[opt.Name]
-		if v == "" {
-			continue
-		}
-		if !includeDefaults && v == opt.Default {
-			continue
-		}
-		o := opt
-		parts = append(parts, formatOptionDisplay(&o, opt.Name, v))
-	}
-	for _, k := range slices.Sorted(maps.Keys(opts)) {
-		if seen[k] || opts[k] == "" {
-			continue
-		}
-		parts = append(parts, formatOptionDisplay(nil, k, opts[k]))
-	}
-	return parts
-}
-
-func diffOptionLines(prefix string, liveOpts, wantOpts map[string]string, specs []model.StorageOptionSpec, unknownWhenEmpty bool) []string {
-	var lines []string
-	specByName := make(map[string]model.StorageOptionSpec, len(specs))
-	order := make([]string, 0, len(specs))
-	for _, opt := range specs {
-		specByName[opt.Name] = opt
-		order = append(order, opt.Name)
-	}
-	extras := map[string]struct{}{}
-	for k := range liveOpts {
-		if _, ok := specByName[k]; !ok {
-			extras[k] = struct{}{}
-		}
-	}
-	for k := range wantOpts {
-		if _, ok := specByName[k]; !ok {
-			extras[k] = struct{}{}
-		}
-	}
-	order = append(order, slices.Sorted(maps.Keys(extras))...)
-
-	for _, k := range order {
-		liveVal := liveOpts[k]
-		wantVal := wantOpts[k]
-		if liveVal == wantVal {
-			continue
-		}
-		opt, hasOpt := specByName[k]
-		var optPtr *model.StorageOptionSpec
-		if hasOpt {
-			optPtr = &opt
-		}
-		if isPEMOptionValue(optPtr, liveVal) || isPEMOptionValue(optPtr, wantVal) {
-			switch {
-			case liveVal == "":
-				lines = append(lines, fmt.Sprintf("+ %s: %s configured", prefix, k))
-			case wantVal == "":
-				lines = append(lines, fmt.Sprintf("- %s: %s removed", prefix, k))
-			default:
-				lines = append(lines, fmt.Sprintf("~ %s: %s updated", prefix, k))
-			}
-			continue
-		}
-		fromLabel := liveVal
-		if fromLabel == "" {
-			if unknownWhenEmpty {
-				fromLabel = "unknown"
-			} else {
-				fromLabel = "default"
-			}
-		}
-		toLabel := cmp.Or(wantVal, "default")
-		lines = append(lines, fmt.Sprintf("~ %s: %s %s -> %s", prefix, k, fromLabel, toLabel))
-	}
-	return lines
-}
-
-func buildStoragePlan(
-	desired clusterdir.Storage,
-	desiredCfg model.StorageConfig,
-	specs []model.StorageProviderSpec,
-	fromDefault string,
-	liveState model.ClusterState,
-	hasLive bool,
-	secretNotices []string,
-) (*plannedStorageChange, error) {
-	specByName := storageProviderSpecIndex(specs)
-
-	liveByName := map[string]model.StorageProviderState{}
-	if hasLive {
-		for _, ls := range liveState.Storage {
-			if isBuiltInStorageProvider(ls.Name, specByName) {
-				continue
-			}
-			liveByName[ls.Name] = ls
-		}
-	}
-	wantByName := map[string]model.StorageProvider{}
-	for _, wp := range desiredCfg.Providers {
-		if isBuiltInStorageProvider(wp.Name, specByName) {
-			continue
-		}
-		wantByName[wp.Name] = wp
-	}
-
-	allNamesSet := map[string]struct{}{}
-	for k := range liveByName {
-		allNamesSet[k] = struct{}{}
-	}
-	for k := range wantByName {
-		allNamesSet[k] = struct{}{}
-	}
-	allNames := slices.Sorted(maps.Keys(allNamesSet))
-
-	for _, provName := range allNames {
-		liveProv, hasLiveProv := liveByName[provName]
-		wantProv, hasWantProv := wantByName[provName]
-		if !hasWantProv && hasLiveProv {
-			if inUse := providerInUseRefs(liveProv); len(inUse) > 0 {
-				return nil, fmt.Errorf("storage provider %s is in use by %s; remove those volumes first", provName, strings.Join(inUse, ", "))
-			}
-			continue
-		}
-		if hasWantProv && hasLiveProv {
-			wantBack := make(map[string]model.StorageBackend, len(wantProv.Backends))
-			for _, b := range wantProv.Backends {
-				wantBack[b.Name] = b
-			}
-			liveBacks := slices.Clone(liveProv.Backends)
-			slices.SortFunc(liveBacks, func(a, b model.StorageBackendState) int {
-				return cmp.Compare(a.Name, b.Name)
-			})
-			for _, lb := range liveBacks {
-				if _, kept := wantBack[lb.Name]; !kept && len(lb.InUseBy) > 0 {
-					return nil, fmt.Errorf("storage backend %s is in use by %s; remove those volumes first", lb.Name, strings.Join(lb.InUseBy, ", "))
-				}
-			}
-		}
-	}
-
-	var lines []string
-	needsReconcile := false
-
-	if fromDefault == "" {
-		fromDefault = "local"
-	}
-	if toDefault := desired.EffectiveDefault(); fromDefault != toDefault {
-		lines = append(lines, fmt.Sprintf("~ default: %s -> %s", fromDefault, toDefault))
-	}
-
-	for _, provName := range allNames {
-		liveProv, hasLiveProv := liveByName[provName]
-		wantProv, hasWantProv := wantByName[provName]
-		sp := specByName[provName]
-
-		switch {
-		case hasWantProv && !hasLiveProv:
-			needsReconcile = true
-			if len(wantProv.Backends) == 1 && wantProv.Backends[0].Name == provName {
-				details := formatOptionsList(wantProv.Backends[0].Options, sp.BackendOptions, true)
-				details = append(details, formatOptionsList(wantProv.Options, sp.ProviderOptions, false)...)
-				if len(details) > 0 {
-					lines = append(lines, fmt.Sprintf("+ %s: enabled (%s)", provName, strings.Join(details, ", ")))
-				} else {
-					lines = append(lines, fmt.Sprintf("+ %s: enabled", provName))
-				}
-			} else {
-				provDetails := formatOptionsList(wantProv.Options, sp.ProviderOptions, false)
-				if len(provDetails) > 0 {
-					lines = append(lines, fmt.Sprintf("+ %s: enabled (%s)", provName, strings.Join(provDetails, ", ")))
-				} else {
-					lines = append(lines, fmt.Sprintf("+ %s: enabled", provName))
-				}
-				backs := slices.Clone(wantProv.Backends)
-				slices.SortFunc(backs, func(a, b model.StorageBackend) int {
-					return cmp.Compare(a.Name, b.Name)
-				})
-				for _, b := range backs {
-					bDetails := formatOptionsList(b.Options, sp.BackendOptions, true)
-					if len(bDetails) > 0 {
-						lines = append(lines, fmt.Sprintf("+ %s/%s: added (%s)", provName, b.Name, strings.Join(bDetails, ", ")))
-					} else {
-						lines = append(lines, fmt.Sprintf("+ %s/%s: added", provName, b.Name))
-					}
-				}
-			}
-
-		case !hasWantProv && hasLiveProv:
-			needsReconcile = true
-			lines = append(lines, fmt.Sprintf("- %s: removed", provName))
-
-		case hasWantProv && hasLiveProv:
-			if !liveProv.Ready {
-				needsReconcile = true
-				lines = append(lines, fmt.Sprintf("~ %s: reconcile (not ready)", provName))
-			}
-
-			liveBackByName := make(map[string]model.StorageBackendState, len(liveProv.Backends))
-			for _, b := range liveProv.Backends {
-				liveBackByName[b.Name] = b
-			}
-			wantBackByName := make(map[string]model.StorageBackend, len(wantProv.Backends))
-			for _, b := range wantProv.Backends {
-				wantBackByName[b.Name] = b
-			}
-			isSingleShorthand := len(liveBackByName) == 1 && len(wantBackByName) == 1 &&
-				liveBackByName[provName].Name == provName && wantBackByName[provName].Name == provName
-
-			if isSingleShorthand {
-				lb := liveBackByName[provName]
-				wb := wantBackByName[provName]
-				if liveProv.Ready && !lb.Ready {
-					needsReconcile = true
-					lines = append(lines, fmt.Sprintf("~ %s: reconcile (not ready)", provName))
-				}
-				if bDiffs := diffOptionLines(provName, nonEmptyMap(lb.Options), nonEmptyMap(wb.Options), sp.BackendOptions, true); len(bDiffs) > 0 {
-					needsReconcile = true
-					lines = append(lines, bDiffs...)
-				}
-			}
-
-			liveProvEff := nonEmptyMap(sp.EffectiveProviderOptions(liveProv.Options))
-			wantProvEff := nonEmptyMap(sp.EffectiveProviderOptions(wantProv.Options))
-			if pDiffs := diffOptionLines(provName, liveProvEff, wantProvEff, sp.ProviderOptions, false); len(pDiffs) > 0 {
-				needsReconcile = true
-				lines = append(lines, pDiffs...)
-			}
-
-			if liveProv.SecretHash != wantProv.SecretHash {
-				needsReconcile = true
-				if len(sp.Credentials) == 1 {
-					lines = append(lines, fmt.Sprintf("~ %s: %s updated", provName, sp.Credentials[0].Name))
-				} else {
-					lines = append(lines, fmt.Sprintf("~ %s: credentials updated", provName))
-				}
-			}
-			if wantProv.Version != "" && liveProv.Version != wantProv.Version {
-				needsReconcile = true
-				lines = append(lines, fmt.Sprintf("~ %s version: %s -> %s", provName, cmp.Or(liveProv.Version, "unknown"), wantProv.Version))
-			}
-
-			if !isSingleShorthand {
-				bNamesSet := map[string]struct{}{}
-				for bn := range liveBackByName {
-					bNamesSet[bn] = struct{}{}
-				}
-				for bn := range wantBackByName {
-					bNamesSet[bn] = struct{}{}
-				}
-				for _, bn := range slices.Sorted(maps.Keys(bNamesSet)) {
-					lb, hasLB := liveBackByName[bn]
-					wb, hasWB := wantBackByName[bn]
-					switch {
-					case hasWB && !hasLB:
-						needsReconcile = true
-						bDetails := formatOptionsList(wb.Options, sp.BackendOptions, true)
-						if len(bDetails) > 0 {
-							lines = append(lines, fmt.Sprintf("+ %s/%s: added (%s)", provName, bn, strings.Join(bDetails, ", ")))
-						} else {
-							lines = append(lines, fmt.Sprintf("+ %s/%s: added", provName, bn))
-						}
-					case !hasWB && hasLB:
-						needsReconcile = true
-						lines = append(lines, fmt.Sprintf("- %s/%s: removed", provName, bn))
-					case hasWB && hasLB:
-						if liveProv.Ready && !lb.Ready {
-							needsReconcile = true
-							lines = append(lines, fmt.Sprintf("~ %s/%s: reconcile (not ready)", provName, bn))
-						}
-						if bDiffs := diffOptionLines(provName+"/"+bn, nonEmptyMap(lb.Options), nonEmptyMap(wb.Options), sp.BackendOptions, true); len(bDiffs) > 0 {
-							needsReconcile = true
-							lines = append(lines, bDiffs...)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if needsReconcile || len(lines) > 0 {
-		for _, notice := range secretNotices {
-			if notice != "" {
-				lines = append(lines, notice)
-			}
-		}
-	}
-
-	if len(lines) == 0 && !needsReconcile {
-		return nil, nil
-	}
-	return &plannedStorageChange{
-		Lines:          lines,
-		Config:         desiredCfg,
-		NeedsReconcile: needsReconcile,
-	}, nil
 }
 
 func readStorageCredentialInput(
@@ -1244,90 +648,37 @@ func readPEMOptionFile(flagName, file string) (string, error) {
 	return parsed, nil
 }
 
-func normalizePEMValue(opt model.StorageOptionSpec, val string) string {
-	if val != "" && opt.Kind == model.StorageOptionPEM {
-		if parsed, err := clusterdir.ParseACMECA(val); err == nil {
-			return parsed
-		}
-	}
-	return val
-}
-
-func parseOptionFlags(cmd *cli.Command, specs []model.StorageOptionSpec, existing map[string]string) (map[string]string, error) {
-	out := map[string]string{}
+func collectOptionFlagOverrides(cmd *cli.Command, specs []model.StorageOptionSpec) (vals map[string]string, isSet map[string]bool, err error) {
+	vals = map[string]string{}
+	isSet = map[string]bool{}
 	for _, opt := range specs {
 		flagName := kebabName(opt.Name)
-		val := existing[opt.Name]
-		if cmd.IsSet(flagName) {
-			raw := cmd.String(flagName)
-			if raw == "" {
-				if opt.Required {
-					return nil, fmt.Errorf("--%s is required and cannot be empty", flagName)
-				}
-				val = ""
-			} else if opt.Kind == model.StorageOptionPEM {
-				parsed, err := readPEMOptionFile(flagName, raw)
-				if err != nil {
-					return nil, err
-				}
-				val = parsed
-			} else {
-				if err := opt.ValidateValue(raw); err != nil {
-					return nil, fmt.Errorf("--%s: %w", flagName, err)
-				}
-				val = raw
+		if !cmd.IsSet(flagName) {
+			continue
+		}
+		isSet[opt.Name] = true
+		raw := cmd.String(flagName)
+		if raw == "" {
+			if opt.Required {
+				return nil, nil, fmt.Errorf("--%s is required and cannot be empty", flagName)
 			}
-		} else {
-			val = normalizePEMValue(opt, val)
+			vals[opt.Name] = ""
+			continue
 		}
-		if val != "" {
-			out[opt.Name] = val
+		if opt.Kind == model.StorageOptionPEM {
+			parsed, err := readPEMOptionFile(flagName, raw)
+			if err != nil {
+				return nil, nil, err
+			}
+			vals[opt.Name] = parsed
+			continue
 		}
-	}
-	return out, nil
-}
-
-func prepareStorageShortcut(ctx context.Context, env Env, cmd *cli.Command, r *tui.Report) (*clusterdir.Dir, clusterdir.State, bool, error) {
-	d, err := openCluster(env, cmd)
-	if err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	if _, err := checkApplyGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	repo, err := gitrepo.Open(ctx, d.Path)
-	if err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	hasRemote, err := repo.HasRemote(ctx)
-	if err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	if hasRemote {
-		syncing := r.Step("Updating " + d.Cluster.Ref)
-		if err := updateFromRemote(ctx, d.Path); err != nil {
-			syncing.Fail()
-			return nil, clusterdir.State{}, false, err
+		if err := opt.ValidateValue(raw); err != nil {
+			return nil, nil, fmt.Errorf("--%s: %w", flagName, err)
 		}
-		syncing.Done()
-		if d, err = clusterdir.Open(d.Path); err != nil {
-			return nil, clusterdir.State{}, false, err
-		}
-		if _, err := checkApplyGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
-			return nil, clusterdir.State{}, false, err
-		}
+		vals[opt.Name] = raw
 	}
-	if expectedRef := expectedClusterRef(ctx, env, d.Path, repo); expectedRef != "" && d.Cluster.Ref != expectedRef {
-		return nil, clusterdir.State{}, false, fmt.Errorf("cluster.yaml ref %q cannot be changed away from the cluster directory's ref %q", d.Cluster.Ref, expectedRef)
-	}
-	state, hasState, err := d.State()
-	if err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	if err := checkClusterVsStateDrift(d, state, hasState); err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	return d, state, hasState, nil
+	return vals, isSet, nil
 }
 
 func clusterStorageSetProvider(ctx context.Context, env Env, rootCmd, cmd *cli.Command, sp model.StorageProviderSpec) error {
@@ -1358,6 +709,31 @@ func clusterStorageSetProvider(ctx context.Context, env Env, rootCmd, cmd *cli.C
 		}
 	}
 
+	provVals, provSet, err := collectOptionFlagOverrides(cmd, sp.ProviderOptions)
+	if err != nil {
+		return err
+	}
+	backVals, backSet, err := collectOptionFlagOverrides(cmd, sp.BackendOptions)
+	if err != nil {
+		return err
+	}
+	creds := make(map[string]cluster.CredentialInput, len(sp.Credentials))
+	for _, cred := range sp.Credentials {
+		secFlag := kebabName(cred.Name) + "-secret"
+		stdinFlag := kebabName(cred.Name) + "-stdin"
+		ci := cluster.CredentialInput{
+			ExplicitKey: cmd.IsSet(secFlag),
+			FromStdin:   cmd.Bool(stdinFlag),
+		}
+		if ci.ExplicitKey {
+			ci.SecretKey = cmd.String(secFlag)
+			if err := model.CheckEnvName(ci.SecretKey); err != nil {
+				return fmt.Errorf("--%s: %w", secFlag, err)
+			}
+		}
+		creds[cred.Name] = ci
+	}
+
 	r := newReport(env)
 	defer r.Close()
 	ctx, stop := interrupt.Context(ctx, func(code int) {
@@ -1366,603 +742,115 @@ func clusterStorageSetProvider(ctx context.Context, env Env, rootCmd, cmd *cli.C
 	})
 	defer stop()
 
-	d, state, hasState, err := prepareStorageShortcut(ctx, env, rootCmd, r)
+	d, err := openCluster(env, rootCmd)
 	if err != nil {
 		return err
 	}
-	cp, ok, err := d.ControlPlane()
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
-	}
 
-	existing, hasExisting := d.Cluster.Storage.Providers[sp.Name]
-	providerOnlyUpdate := hasExisting && len(existing.Backends) > 0 && !backendFlagSet
-
-	if backendFlagSet {
-		if owner, ok := d.Cluster.Storage.BackendProvider(backendFlag); ok && owner != sp.Name {
-			return fmt.Errorf("storage backend %q is already configured under provider %s", backendFlag, owner)
+	var term terminal.Terminal
+	var closeTerm func()
+	termTried := false
+	ensureTerm := func() terminal.Terminal {
+		if !termTried {
+			termTried = true
+			term, closeTerm = openTerminal(env)
 		}
+		return term
 	}
-
-	if providerOnlyUpdate {
-		for _, opt := range sp.BackendOptions {
-			flagName := kebabName(opt.Name)
-			if cmd.IsSet(flagName) {
-				return fmt.Errorf("--%s is a backend option and provider %s has explicit backends (%s); pass --backend <name>",
-					flagName, sp.Name, strings.Join(existing.BackendNames(sp.Name), ", "))
-			}
-		}
-		if cmd.Bool("default") && len(existing.Backends) > 1 {
-			return fmt.Errorf("--default needs --backend <name> when provider %s has multiple backends (%s)",
-				sp.Name, strings.Join(existing.BackendNames(sp.Name), ", "))
-		}
-	}
-
-	targetBackend := sp.Name
-	switch {
-	case backendFlagSet:
-		targetBackend = backendFlag
-	case providerOnlyUpdate && len(existing.Backends) == 1:
-		targetBackend = existing.BackendNames(sp.Name)[0]
-	}
-
-	existingProvOpts := rawProviderOptions(existing, sp)
-	provOpts, err := parseOptionFlags(cmd, sp.ProviderOptions, existingProvOpts)
-	if err != nil {
-		return err
-	}
-	provEff := sp.EffectiveProviderOptions(provOpts)
-	for _, opt := range sp.ProviderOptions {
-		if opt.Required && provEff[opt.Name] == "" {
-			return fmt.Errorf("--%s is required", kebabName(opt.Name))
-		}
-		if opt.RequiresOption != "" && provEff[opt.Name] != "" && provEff[opt.RequiresOption] == "" {
-			return fmt.Errorf("--%s requires --%s", kebabName(opt.Name), kebabName(opt.RequiresOption))
-		}
-	}
-
-	var backOpts map[string]string
-	if !providerOnlyUpdate {
-		var existingBackOpts map[string]string
-		if hasExisting {
-			if len(existing.Backends) > 0 {
-				existingBackOpts = rawBackendOptions(existing, targetBackend, sp)
-			} else if targetBackend == sp.Name {
-				existingBackOpts = rawBackendOptions(existing, sp.Name, sp)
-			}
-		}
-		backOpts, err = parseOptionFlags(cmd, sp.BackendOptions, existingBackOpts)
-		if err != nil {
-			return err
-		}
-		backEff := sp.EffectiveBackendOptions(backOpts)
-		for _, opt := range sp.BackendOptions {
-			if opt.Required && backEff[opt.Name] == "" {
-				return fmt.Errorf("--%s is required", kebabName(opt.Name))
-			}
-			if opt.RequiresOption != "" && backEff[opt.Name] != "" && backEff[opt.RequiresOption] == "" && provEff[opt.RequiresOption] == "" {
-				return fmt.Errorf("--%s requires --%s", kebabName(opt.Name), kebabName(opt.RequiresOption))
-			}
-		}
-	}
-
-	credKeys := make(map[string]string, len(sp.Credentials))
-	for _, cred := range sp.Credentials {
-		secretKey := cred.DefaultSecretKey
-		if hasExisting {
-			if existingKey, ok := singleSecretRef(existing.Values[cred.Name]); ok {
-				secretKey = existingKey
-			}
-		}
-		secFlag := kebabName(cred.Name) + "-secret"
-		if cmd.IsSet(secFlag) {
-			secretKey = cmd.String(secFlag)
-			if err := model.CheckEnvName(secretKey); err != nil {
-				return fmt.Errorf("--%s: %w", secFlag, err)
-			}
-		}
-		credKeys[cred.Name] = secretKey
-	}
-
-	wantValues := map[string]string{}
-	for _, opt := range sp.ProviderOptions {
-		if v := provOpts[opt.Name]; v != "" && v != opt.Default {
-			wantValues[opt.Name] = v
-		}
-	}
-	for _, cred := range sp.Credentials {
-		if cred.Required || existing.Values[cred.Name] != "" || cmd.IsSet(kebabName(cred.Name)+"-secret") || cmd.Bool(kebabName(cred.Name)+"-stdin") {
-			wantValues[cred.Name] = "${secrets." + credKeys[cred.Name] + "}"
-		}
-	}
-
-	wantProv := clusterdir.StorageProviderConfig{
-		Version: existing.Version,
-		Values:  wantValues,
-	}
-	trimmedBackOpts := map[string]string{}
-	if !providerOnlyUpdate {
-		for _, opt := range sp.BackendOptions {
-			if v := backOpts[opt.Name]; v != "" && v != opt.Default {
-				trimmedBackOpts[opt.Name] = v
-			}
-		}
-	}
-	switch {
-	case !hasExisting && !backendFlagSet:
-		for k, v := range trimmedBackOpts {
-			wantProv.Values[k] = v
-		}
-	case !hasExisting && backendFlagSet:
-		wantProv.Backends = map[string]map[string]string{
-			targetBackend: trimmedBackOpts,
-		}
-	case hasExisting && len(existing.Backends) == 0 && !backendFlagSet:
-		for k, v := range trimmedBackOpts {
-			wantProv.Values[k] = v
-		}
-	case hasExisting && len(existing.Backends) == 0 && backendFlagSet && targetBackend == sp.Name:
-		for k, v := range trimmedBackOpts {
-			wantProv.Values[k] = v
-		}
-	case hasExisting && len(existing.Backends) == 0 && backendFlagSet && targetBackend != sp.Name:
-		origBack := map[string]string{}
-		for _, opt := range sp.BackendOptions {
-			if v := normalizePEMValue(opt, existing.Values[opt.Name]); v != "" && v != opt.Default {
-				origBack[opt.Name] = v
-			}
-		}
-		wantProv.Backends = map[string]map[string]string{
-			sp.Name:       origBack,
-			targetBackend: trimmedBackOpts,
-		}
-	case hasExisting && len(existing.Backends) > 0:
-		wantProv.Backends = make(map[string]map[string]string, len(existing.Backends)+1)
-		for bn, opts := range existing.Backends {
-			wantProv.Backends[bn] = maps.Clone(opts)
-		}
-		if !providerOnlyUpdate {
-			wantProv.Backends[targetBackend] = trimmedBackOpts
-		}
-	}
-
-	makeDefault := cmd.Bool("default")
-	wantStorage := d.Cluster.Storage.Clone()
-	if wantStorage.Providers == nil {
-		wantStorage.Providers = map[string]clusterdir.StorageProviderConfig{}
-	}
-	wantStorage.Providers[sp.Name] = wantProv
-	if makeDefault {
-		wantStorage.Default = targetBackend
-	}
-
-	connecting := r.Step("Connecting to " + d.Cluster.Ref)
-	cpPlanConn, err := dialNode(ctx, env, cp)
-	if err != nil {
-		connecting.Fail()
-		return err
-	}
-	orchPlan, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpPlanConn)
-	if err != nil {
-		cpPlanConn.Close()
-		connecting.Fail()
-		return err
-	}
-	if err := checkStorageCapabilities(orchPlan, wantStorage); err != nil {
-		cpPlanConn.Close()
-		connecting.Fail()
-		return err
-	}
-	liveSpecs := orchPlan.Capabilities().StorageProviders
-	liveState, err := orchPlan.ClusterState(ctx)
-	cpPlanConn.Close()
-	if err != nil {
-		connecting.Fail()
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return fmt.Errorf("reading cluster state: %w", err)
-	}
-	if err := checkLiveNonStorageDrift(d, state, liveState); err != nil {
-		connecting.Fail()
-		return err
-	}
-	if err := checkLiveOtherStorageDrift(d, state, liveState, liveSpecs, sp.Name); err != nil {
-		connecting.Fail()
-		return err
-	}
-	connecting.Done()
-
-	wantCluster := d.Cluster
-	wantCluster.Storage = wantStorage
-	wantVersions, err := loadAndResolveClusterVersions(env, wantCluster, state, hasState)
-	if err != nil {
-		return err
-	}
-	if err := checkResolvedStorageVersions(wantStorage, wantVersions.Storage, liveSpecs); err != nil {
-		return err
-	}
-	beforeStateStorage := maps.Clone(state.Storage)
-
-	storeResolved, storeExists, err := clusterSecretStorePath(d)
-	if err != nil {
-		return err
-	}
-	t, closeTerm := openTerminal(env)
-	termClosed := false
 	finishTerm := func() {
-		if !termClosed {
+		if closeTerm != nil {
 			closeTerm()
-			termClosed = true
+			closeTerm = nil
+			term = nil
 		}
+		termTried = false
 	}
 	defer finishTerm()
+
 	kCache := secretstore.NewKeyCache()
-	kOpts := keyOptions(env, rootCmd, t, kCache)
-
-	var rawBefore []byte
-	var existingStore *secretstore.Store
-	var selectedKey secretstore.SelectedKey
-	if storeExists && wantStorage.HasSecrets() {
-		rawBefore, err = os.ReadFile(storeResolved.path)
-		if err != nil {
-			return err
-		}
-		existingStore, err = secretstore.Unlock(storeResolved.path, kOpts)
-		if err != nil {
-			return fmt.Errorf("unlocking %s: %w", storeResolved.relPath, err)
-		}
+	secretAdapter := &lazyTermSecretStore{
+		env:        env,
+		cmd:        rootCmd,
+		kCache:     kCache,
+		ensureTerm: ensureTerm,
 	}
-
-	resolvedCreds := map[string]string{}
-	credRefs := map[string]string{}
-	toWrite := map[string]string{}
-	var refKeys []string
-	for _, cred := range sp.Credentials {
-		secretKey := credKeys[cred.Name]
-		var existingVal string
-		hasInStore := false
-		if existingStore != nil {
-			if sec, gerr := existingStore.Get(secretKey); gerr == nil && sec.Value != "" {
-				existingVal = sec.Value
-				hasInStore = true
-			}
-		}
-		val, keepExisting, rerr := readStorageCredentialInput(
-			ctx, env, t, cred, secretKey, d.Cluster.Ref,
-			cmd.Bool(kebabName(cred.Name)+"-stdin"), hasInStore,
-			cmd.IsSet(kebabName(cred.Name)+"-secret"), storeResolved.relPath,
-		)
-		if rerr != nil {
-			finishTerm()
-			return rerr
-		}
-		if keepExisting || (hasInStore && val == existingVal) {
-			val = existingVal
-		} else if val != "" {
-			toWrite[secretKey] = val
-		}
-		if val != "" {
-			resolvedCreds[cred.Name] = val
-			credRefs[cred.Name] = "${secrets." + secretKey + "}"
-			wantProv.Values[cred.Name] = "${secrets." + secretKey + "}"
-			if !slices.Contains(refKeys, secretKey) {
-				refKeys = append(refKeys, secretKey)
-			}
-		} else {
-			delete(wantProv.Values, cred.Name)
-		}
+	rec, err := newClusterReconciler(env, secretAdapter)
+	if err != nil {
+		return err
 	}
-	if len(toWrite) > 0 {
-		if !storeExists {
-			selectedKey, err = secretstore.SelectKey(kOpts)
-			if err != nil {
-				finishTerm()
-				return err
+	tell := tuiEventAdapter(r)
+	plan, err := rec.PlanChange(ctx, d.Path, cluster.StorageSet{
+		Provider:           sp.Name,
+		Backend:            backendFlag,
+		BackendSet:         backendFlagSet,
+		ProviderOptions:    provVals,
+		ProviderOptionsSet: provSet,
+		BackendOptions:     backVals,
+		BackendOptionsSet:  backSet,
+		MakeDefault:        cmd.Bool("default"),
+		Credentials:        creds,
+		ResolveCredential: func(ctx context.Context, q cluster.CredentialQuery) (string, bool, error) {
+			var promptTerm terminal.Terminal
+			if !q.FromStdin && (env.Stdin == nil || isTerminal(env.Stdin)) {
+				promptTerm = ensureTerm()
 			}
-		} else if existingStore == nil {
-			rawBefore, err = os.ReadFile(storeResolved.path)
-			if err != nil {
-				finishTerm()
-				return err
-			}
-			existingStore, err = secretstore.Unlock(storeResolved.path, kOpts)
-			if err != nil {
-				finishTerm()
-				return fmt.Errorf("unlocking %s: %w", storeResolved.relPath, err)
-			}
-		}
-	}
+			return readStorageCredentialInput(
+				ctx, env, promptTerm, q.Spec, q.SecretKey, q.ClusterRef,
+				q.FromStdin, q.HasExisting, q.ExplicitKey, q.StoreRel,
+			)
+		},
+	}, tell)
 	finishTerm()
-	wantStorage.Providers[sp.Name] = wantProv
-	needSecretStore := len(toWrite) > 0 || wantStorage.HasSecrets()
-
-	var secretNotices []string
-	if len(refKeys) > 0 {
-		if !storeExists && len(toWrite) > 0 {
-			secretNotices = append(secretNotices, fmt.Sprintf("Secret store: %s (%s, will create store)", storeResolved.relPath, strings.Join(refKeys, ", ")))
-		} else {
-			secretNotices = append(secretNotices, fmt.Sprintf("Secret store: %s (%s)", storeResolved.relPath, strings.Join(refKeys, ", ")))
+	if err != nil {
+		return formatClusterError(err)
+	}
+	if plan.IsNoOp() {
+		out, err := rec.Apply(ctx, plan, tell)
+		if err != nil {
+			return formatApplyError(out, err)
 		}
-	}
-
-	desiredCfg, err := buildDesiredStorageConfig(
-		d, wantStorage, wantVersions.Storage, liveSpecs,
-		existingStore, storeResolved.relPath,
-		map[string]map[string]string{sp.Name: resolvedCreds},
-	)
-	if err != nil {
-		return err
-	}
-
-	storagePlan, err := buildStoragePlan(wantStorage, desiredCfg, liveSpecs, d.Cluster.Storage.EffectiveDefault(), liveState, true, secretNotices)
-	if err != nil {
-		return err
-	}
-	wantVer := ""
-	if sp.Versioned {
-		wantVer = wantVersions.Storage[sp.Name]
-	}
-	needsStateCheckpoint := sp.Versioned && wantVer != "" && state.Storage[sp.Name] != wantVer
-	if storagePlan == nil && d.Cluster.Storage.Equal(wantStorage) && len(toWrite) == 0 && !needsStateCheckpoint {
-		if providerOnlyUpdate {
-			fmt.Fprintf(env.Stdout, "Storage provider %s on %s is already up to date\n", sp.Name, d.Cluster.Ref)
+		if out.ProviderOnlyUpdate {
+			fmt.Fprintf(env.Stdout, "Storage provider %s on %s is already up to date\n", out.TargetProvider, out.Ref)
 		} else {
-			fmt.Fprintf(env.Stdout, "Storage backend %s on %s is already up to date\n", targetBackend, d.Cluster.Ref)
+			fmt.Fprintf(env.Stdout, "Storage backend %s on %s is already up to date\n", out.TargetBackend, out.Ref)
 		}
 		return nil
-	}
-	if storagePlan == nil {
-		var refLines []string
-		for _, cred := range sp.Credentials {
-			if credRefs[cred.Name] != existing.Values[cred.Name] {
-				refLines = append(refLines, fmt.Sprintf("~ %s: %s secret -> %s", sp.Name, cred.Name, credRefs[cred.Name]))
-			}
-		}
-		if len(refLines) == 0 {
-			refLines = append(refLines, fmt.Sprintf("~ %s: configuration updated", sp.Name))
-		}
-		refLines = append(refLines, secretNotices...)
-		storagePlan = &plannedStorageChange{
-			Lines:          refLines,
-			Config:         desiredCfg,
-			NeedsReconcile: false,
-		}
-	}
-
-	beforeStorage := d.Cluster.Storage
-	plan := clusterPlan{
-		Ref:     d.Cluster.Ref,
-		Engine:  d.Cluster.Engine,
-		Storage: storagePlan,
 	}
 	if err := confirmPlan(ctx, env, cmd, formatClusterPlan(plan)); err != nil {
 		return err
 	}
-
-	checking := r.Step("Checking " + d.Cluster.Ref)
-	checkingEnded := false
-	failChecking := func() {
-		if !checkingEnded {
-			checking.Fail()
-			checkingEnded = true
-		}
+	out, err := rec.Apply(ctx, plan, tell)
+	if out.CreatedSecretStore {
+		fmt.Fprint(env.Stderr, secretstore.LossWarning)
 	}
-	doneChecking := func() {
-		if !checkingEnded {
-			checking.Done()
-			checkingEnded = true
-		}
-	}
-	defer failChecking()
-
-	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
-		return err
+		return formatApplyError(out, err)
 	}
-	defer cpClient.Close()
-	op, ctx, err := begin(ctx, env, d.Path, remoteHost{cpClient}, true)
-	if err != nil {
-		return err
-	}
-	defer op.release()
-
-	if d, err = clusterdir.Open(d.Path); err != nil {
-		return err
-	}
-	if _, err := checkApplyGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
-		return err
-	}
-	if repo, rerr := gitrepo.Open(ctx, d.Path); rerr == nil {
-		if expectedRef := expectedClusterRef(ctx, env, d.Path, repo); expectedRef != "" && d.Cluster.Ref != expectedRef {
-			return fmt.Errorf("cluster.yaml ref %q cannot be changed away from the cluster directory's ref %q", d.Cluster.Ref, expectedRef)
-		}
-	}
-	if err := sameControlPlane(d, cp); err != nil {
-		return err
-	}
-	stateNow, hasStateNow, err := d.State()
-	if err != nil {
-		return err
-	}
-	if err := checkClusterVsStateDrift(d, stateNow, hasStateNow); err != nil {
-		return err
-	}
-	if !d.Cluster.Storage.Equal(beforeStorage) || !maps.Equal(stateNow.Storage, beforeStateStorage) {
-		return fmt.Errorf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref)
-	}
-	if needSecretStore {
-		afterStoreResolved, afterStoreExists, err := clusterSecretStorePath(d)
-		if err != nil {
-			return err
-		}
-		if afterStoreExists != storeExists || afterStoreResolved.path != storeResolved.path {
-			return fmt.Errorf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref)
-		}
-		if storeExists {
-			rawAfter, err := os.ReadFile(afterStoreResolved.path)
-			if err != nil {
-				return err
-			}
-			if !bytes.Equal(rawBefore, rawAfter) {
-				return fmt.Errorf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref)
-			}
-		}
-	}
-
-	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
-	if err != nil {
-		return err
-	}
-	if err := checkStorageCapabilities(orch, wantStorage); err != nil {
-		return err
-	}
-	liveNow, err := orch.ClusterState(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return fmt.Errorf("reading cluster state: %w", err)
-	}
-	if err := checkLiveNonStorageDrift(d, stateNow, liveNow); err != nil {
-		return err
-	}
-	if err := checkLiveOtherStorageDrift(d, stateNow, liveNow, orch.Capabilities().StorageProviders, sp.Name); err != nil {
-		return err
-	}
-	doneChecking()
-
-	if storagePlan.NeedsReconcile {
-		if err := reconcileStorageStage(ctx, r, orch, storagePlan.Config); err != nil {
-			return err
-		}
-	}
-	if sp.Versioned && wantVer != "" && stateNow.Storage[sp.Name] != wantVer {
-		if err := d.UpdateState(func(s *clusterdir.State) error {
-			if s.Storage == nil {
-				s.Storage = map[string]string{}
-			}
-			s.Storage[sp.Name] = wantVer
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-
-	commitPaths := slices.Clone(clusterCommitPaths)
-	if len(toWrite) > 0 {
-		if !storeExists {
-			createdDirs, err := createClusterSecretDirs(d.Path, storeResolved.path, nil)
-			if err != nil {
-				return err
-			}
-			newStore, err := secretstore.Init(storeResolved.path, selectedKey.Recipient)
-			if err != nil {
-				pruneCreatedDirs(createdDirs)
-				return err
-			}
-			newStore.SetCacheDir(env.CacheDir)
-			for _, sk := range slices.Sorted(maps.Keys(toWrite)) {
-				if err := newStore.Put(sk, secretstore.Secret{Value: toWrite[sk]}); err != nil {
-					os.Remove(storeResolved.path)
-					pruneCreatedDirs(createdDirs)
-					return err
-				}
-			}
-			if err := newStore.Save(); err != nil {
-				if !errors.Is(err, secretstore.ErrChanged) {
-					os.Remove(storeResolved.path)
-					pruneCreatedDirs(createdDirs)
-				}
-				return err
-			}
-			fmt.Fprint(env.Stderr, secretstore.LossWarning)
-		} else {
-			for _, sk := range slices.Sorted(maps.Keys(toWrite)) {
-				if err := existingStore.Put(sk, secretstore.Secret{Value: toWrite[sk]}); err != nil {
-					return err
-				}
-			}
-			if err := existingStore.Save(); err != nil {
-				return err
-			}
-		}
-		commitPaths = append(commitPaths, storeResolved.relPath)
-	}
-
-	liveSpec, ok := storageProviderSpecByName(orch.Capabilities().StorageProviders, sp.Name)
-	if !ok {
-		return fmt.Errorf("storage provider %q isn't supported by this cluster engine", sp.Name)
-	}
-	defaultBackend := ""
-	if makeDefault {
-		defaultBackend = targetBackend
-	}
-
-	switch {
-	case !hasExisting && !backendFlagSet:
-		if err := d.SetStorageProvider(sp.Name, clusterdir.StorageProviderEdit{
-			Credentials:     credRefs,
-			ProviderOptions: provOpts,
-			BackendOptions:  backOpts,
-		}, liveSpec, defaultBackend); err != nil {
-			return err
-		}
-	case !hasExisting && backendFlagSet:
-		if err := d.SetStorageProvider(sp.Name, clusterdir.StorageProviderEdit{
-			Credentials:     credRefs,
-			ProviderOptions: provOpts,
-			Backends:        map[string]map[string]string{targetBackend: backOpts},
-		}, liveSpec, defaultBackend); err != nil {
-			return err
-		}
-	case hasExisting && !backendFlagSet && len(existing.Backends) == 0:
-		if err := d.SetStorageProvider(sp.Name, clusterdir.StorageProviderEdit{
-			Credentials:     credRefs,
-			ProviderOptions: provOpts,
-			BackendOptions:  backOpts,
-		}, liveSpec, defaultBackend); err != nil {
-			return err
-		}
-	case hasExisting && !backendFlagSet && len(existing.Backends) > 0:
-		if err := d.SetStorageProvider(sp.Name, clusterdir.StorageProviderEdit{
-			Credentials:     credRefs,
-			ProviderOptions: provOpts,
-		}, liveSpec, defaultBackend); err != nil {
-			return err
-		}
-	case hasExisting && backendFlagSet:
-		edit := clusterdir.StorageProviderEdit{
-			Credentials:     credRefs,
-			ProviderOptions: provOpts,
-		}
-		if len(existing.Backends) == 0 {
-			edit.BackendOptions = rawBackendOptions(existing, sp.Name, liveSpec)
-		}
-		if err := d.SetStorageProvider(sp.Name, edit, liveSpec, ""); err != nil {
-			return err
-		}
-		if err := d.SetStorageBackend(sp.Name, targetBackend, backOpts, liveSpec, makeDefault); err != nil {
-			return err
-		}
-	}
-
-	commitMsg := "cluster storage set " + sp.Name
-	if backendFlagSet {
-		commitMsg += " " + targetBackend
-	}
-	if err := op.finishFiles(ctx, commitMsg, remoteHost{cpClient}, commitPaths...); err != nil {
-		return err
-	}
-	if providerOnlyUpdate {
-		fmt.Fprintf(env.Stdout, "Configured %s storage provider on %s\n", sp.Name, d.Cluster.Ref)
+	if out.ProviderOnlyUpdate {
+		fmt.Fprintf(env.Stdout, "Configured %s storage provider on %s\n", out.TargetProvider, out.Ref)
 	} else {
-		fmt.Fprintf(env.Stdout, "Configured %s storage backend on %s\n", targetBackend, d.Cluster.Ref)
+		fmt.Fprintf(env.Stdout, "Configured %s storage backend on %s\n", out.TargetBackend, out.Ref)
 	}
 	return nil
+}
+
+type lazyTermSecretStore struct {
+	env        Env
+	cmd        *cli.Command
+	kCache     *secretstore.KeyCache
+	ensureTerm func() terminal.Terminal
+}
+
+func (s *lazyTermSecretStore) Snapshot(dir, ref string) (cluster.SecretSnapshot, error) {
+	return newCLIClusterSecretStore(s.env, s.cmd, nil, s.kCache).Snapshot(dir, ref)
+}
+
+func (s *lazyTermSecretStore) Unlock(dir, ref string) (cluster.UnlockedSecretStore, error) {
+	return newCLIClusterSecretStoreWithTerm(s.env, s.cmd, s.ensureTerm(), s.kCache).Unlock(dir, ref)
+}
+
+func (s *lazyTermSecretStore) PrepareCreate(dir, ref string) (cluster.SecretStoreCreator, error) {
+	return newCLIClusterSecretStoreWithTerm(s.env, s.cmd, s.ensureTerm(), s.kCache).PrepareCreate(dir, ref)
 }
 
 func clusterStorageDefault(ctx context.Context, env Env, cmd *cli.Command) error {
@@ -1978,159 +866,31 @@ func clusterStorageDefault(ctx context.Context, env Env, cmd *cli.Command) error
 	})
 	defer stop()
 
-	d, state, _, err := prepareStorageShortcut(ctx, env, cmd, r)
+	d, err := openCluster(env, cmd)
 	if err != nil {
 		return err
 	}
-	if backend != "local" {
-		if _, ok := d.Cluster.Storage.BackendProvider(backend); !ok {
-			if sp, found := storageProviderSpecByName(orchestratorForCheck(env).Capabilities().StorageProviders, backend); found && !sp.BuiltIn {
-				return fmt.Errorf("storage backend %s is not configured on %s; run mooctl -c %s cluster storage set %s first", backend, d.Cluster.Ref, d.Cluster.Ref, backend)
-			}
-			return fmt.Errorf("unknown storage backend %q (enabled: %s)", backend, strings.Join(d.Cluster.Storage.EnabledBackends(), ", "))
-		}
-	}
-
-	cp, ok, err := d.ControlPlane()
+	rec, err := newClusterReconciler(env, nil)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
-	}
-
-	connecting := r.Step("Connecting to " + d.Cluster.Ref)
-	cpPlanConn, err := dialNode(ctx, env, cp)
+	tell := tuiEventAdapter(r)
+	plan, err := rec.PlanChange(ctx, d.Path, cluster.StorageDefault{Backend: backend}, tell)
 	if err != nil {
-		connecting.Fail()
-		return err
+		return formatClusterError(err)
 	}
-	orchPlan, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpPlanConn)
-	if err != nil {
-		cpPlanConn.Close()
-		connecting.Fail()
-		return err
-	}
-	wantStorage := d.Cluster.Storage
-	wantStorage.Default = backend
-	if err := checkStorageCapabilities(orchPlan, wantStorage); err != nil {
-		cpPlanConn.Close()
-		connecting.Fail()
-		return err
-	}
-	specs := orchPlan.Capabilities().StorageProviders
-	liveState, err := orchPlan.ClusterState(ctx)
-	cpPlanConn.Close()
-	if err != nil {
-		connecting.Fail()
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return fmt.Errorf("reading cluster state: %w", err)
-	}
-	if err := checkLiveNonStorageDrift(d, state, liveState); err != nil {
-		connecting.Fail()
-		return err
-	}
-	if err := checkLiveStorageDrift(d, state, liveState, specs, backend == "local"); err != nil {
-		connecting.Fail()
-		return err
-	}
-	connecting.Done()
-
-	if d.Cluster.Storage.EffectiveDefault() == backend {
-		fmt.Fprintf(env.Stdout, "Default storage backend for %s is already %s\n", d.Cluster.Ref, backend)
+	if plan.IsNoOp() {
+		fmt.Fprintf(env.Stdout, "Default storage backend for %s is already %s\n", plan.Ref, backend)
 		return nil
-	}
-
-	beforeStorage := d.Cluster.Storage
-	beforeStateStorage := maps.Clone(state.Storage)
-	plan := clusterPlan{
-		Ref:    d.Cluster.Ref,
-		Engine: d.Cluster.Engine,
-		Storage: &plannedStorageChange{
-			Lines: []string{fmt.Sprintf("~ default: %s -> %s", d.Cluster.Storage.EffectiveDefault(), backend)},
-		},
 	}
 	if err := confirmPlan(ctx, env, cmd, formatClusterPlan(plan)); err != nil {
 		return err
 	}
-
-	checking := r.Step("Checking " + d.Cluster.Ref)
-	checkingEnded := false
-	failChecking := func() {
-		if !checkingEnded {
-			checking.Fail()
-			checkingEnded = true
-		}
-	}
-	doneChecking := func() {
-		if !checkingEnded {
-			checking.Done()
-			checkingEnded = true
-		}
-	}
-	defer failChecking()
-	cpClient, err := dialNode(ctx, env, cp)
+	out, err := rec.Apply(ctx, plan, tell)
 	if err != nil {
-		return err
+		return formatApplyError(out, err)
 	}
-	defer cpClient.Close()
-	op, ctx, err := begin(ctx, env, d.Path, remoteHost{cpClient}, true)
-	if err != nil {
-		return err
-	}
-	defer op.release()
-	if d, err = clusterdir.Open(d.Path); err != nil {
-		return err
-	}
-	if _, err := checkApplyGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
-		return err
-	}
-	if repo, rerr := gitrepo.Open(ctx, d.Path); rerr == nil {
-		if expectedRef := expectedClusterRef(ctx, env, d.Path, repo); expectedRef != "" && d.Cluster.Ref != expectedRef {
-			return fmt.Errorf("cluster.yaml ref %q cannot be changed away from the cluster directory's ref %q", d.Cluster.Ref, expectedRef)
-		}
-	}
-	if err := sameControlPlane(d, cp); err != nil {
-		return err
-	}
-	stateNow, hasStateNow, err := d.State()
-	if err != nil {
-		return err
-	}
-	if err := checkClusterVsStateDrift(d, stateNow, hasStateNow); err != nil {
-		return err
-	}
-	if !d.Cluster.Storage.Equal(beforeStorage) || !maps.Equal(stateNow.Storage, beforeStateStorage) {
-		return fmt.Errorf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref)
-	}
-	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
-	if err != nil {
-		return err
-	}
-	liveNow, err := orch.ClusterState(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return fmt.Errorf("reading cluster state: %w", err)
-	}
-	if err := checkLiveNonStorageDrift(d, stateNow, liveNow); err != nil {
-		return err
-	}
-	if err := checkLiveStorageDrift(d, stateNow, liveNow, orch.Capabilities().StorageProviders, backend == "local"); err != nil {
-		return err
-	}
-	doneChecking()
-
-	if err := d.SetStorageDefault(backend); err != nil {
-		return err
-	}
-	if err := op.finishFiles(ctx, "cluster storage default "+backend, remoteHost{cpClient}, clusterCommitPaths...); err != nil {
-		return err
-	}
-	fmt.Fprintf(env.Stdout, "Default storage backend for %s: %s\n", d.Cluster.Ref, backend)
+	fmt.Fprintf(env.Stdout, "Default storage backend for %s: %s\n", out.Ref, backend)
 	return nil
 }
 
@@ -2152,399 +912,41 @@ func clusterStorageRemove(ctx context.Context, env Env, cmd *cli.Command) error 
 	})
 	defer stop()
 
-	d, state, hasState, err := prepareStorageShortcut(ctx, env, cmd, r)
+	d, err := openCluster(env, cmd)
 	if err != nil {
 		return err
 	}
-
-	_, isProvider := d.Cluster.Storage.Providers[name]
-	ownerProv, isBackend := d.Cluster.Storage.BackendProvider(name)
-
-	removeSingleBackend := false
-	targetProv := ""
-	switch {
-	case forceProvider:
-		if !isProvider {
-			if isBackend {
-				return fmt.Errorf("%q is a storage backend of provider %s, not a storage provider; omit --provider to remove the backend or pass %s", name, ownerProv, ownerProv)
-			}
-			return fmt.Errorf("cluster %s has no %s storage provider", d.Cluster.Ref, name)
-		}
-		targetProv = name
-	case isBackend:
-		pCfg := d.Cluster.Storage.Providers[ownerProv]
-		if len(pCfg.BackendNames(ownerProv)) > 1 {
-			removeSingleBackend = true
-			targetProv = ownerProv
-		} else {
-			targetProv = ownerProv
-		}
-	case isProvider:
-		targetProv = name
-	default:
-		return fmt.Errorf("cluster %s has no %s storage backend or provider", d.Cluster.Ref, name)
-	}
-
-	def := d.Cluster.Storage.EffectiveDefault()
-	if removeSingleBackend {
-		if def == name {
-			return fmt.Errorf("cannot remove %s while it is the default storage backend; run mooctl -c %s cluster storage default local first", name, d.Cluster.Ref)
-		}
-	} else {
-		if defOwner, ok := d.Cluster.Storage.BackendProvider(def); ok && defOwner == targetProv {
-			if def == targetProv {
-				return fmt.Errorf("cannot remove %s while it is the default storage backend; run mooctl -c %s cluster storage default local first", targetProv, d.Cluster.Ref)
-			}
-			return fmt.Errorf("cannot remove %s while its backend %s is the default storage backend; run mooctl -c %s cluster storage default local first", targetProv, def, d.Cluster.Ref)
-		}
-	}
-
-	cp, ok, err := d.ControlPlane()
+	rec, err := newClusterReconciler(env, newCLIClusterSecretStore(env, cmd, nil, nil))
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
-	}
-
-	removedProvCfg := d.Cluster.Storage.Providers[targetProv]
-	wantStorage := d.Cluster.Storage.Clone()
-	if removeSingleBackend {
-		p := wantStorage.Providers[targetProv]
-		delete(p.Backends, name)
-		wantStorage.Providers[targetProv] = p
-	} else {
-		delete(wantStorage.Providers, targetProv)
-	}
-
-	connecting := r.Step("Connecting to " + d.Cluster.Ref)
-	cpPlanConn, err := dialNode(ctx, env, cp)
+	tell := tuiEventAdapter(r)
+	plan, err := rec.PlanChange(ctx, d.Path, cluster.StorageRemove{
+		Name:          name,
+		ForceProvider: forceProvider,
+	}, tell)
 	if err != nil {
-		connecting.Fail()
-		return err
-	}
-	orchPlan, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpPlanConn)
-	if err != nil {
-		cpPlanConn.Close()
-		connecting.Fail()
-		return err
-	}
-	liveSpecs := orchPlan.Capabilities().StorageProviders
-	liveState, err := orchPlan.ClusterState(ctx)
-	cpPlanConn.Close()
-	if err != nil {
-		connecting.Fail()
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return fmt.Errorf("reading cluster state: %w", err)
-	}
-	if err := checkLiveNonStorageDrift(d, state, liveState); err != nil {
-		connecting.Fail()
-		return err
-	}
-	if err := checkLiveStorageDriftWithPolicy(d, state, liveState, liveSpecs, "", false, targetProv); err != nil {
-		connecting.Fail()
-		return err
-	}
-	connecting.Done()
-
-	if liveProv, ok := findStorageState(liveState.Storage, targetProv); ok {
-		if removeSingleBackend {
-			if lb, found := findStorageBackendState(liveProv, name); found && len(lb.InUseBy) > 0 {
-				return fmt.Errorf("storage backend %s is in use by %s; remove those volumes first", name, strings.Join(lb.InUseBy, ", "))
-			}
-		} else if inUse := providerInUseRefs(liveProv); len(inUse) > 0 {
-			return fmt.Errorf("storage provider %s is in use by %s; remove those volumes first", targetProv, strings.Join(inUse, ", "))
-		}
-	}
-
-	wantCluster := d.Cluster
-	wantCluster.Storage = wantStorage
-	wantVersions, err := loadAndResolveClusterVersions(env, wantCluster, state, hasState)
-	if err != nil {
-		return err
-	}
-	desiredCfg, _, secretPath, secretsBefore, hadSecretFile, err := resolveClusterStorageSecrets(env, cmd, d, wantStorage, wantVersions.Storage, liveSpecs)
-	if err != nil {
-		return err
-	}
-
-	storagePlan, err := buildStoragePlan(wantStorage, desiredCfg, liveSpecs, d.Cluster.Storage.EffectiveDefault(), liveState, true, nil)
-	if err != nil {
-		return err
-	}
-	if storagePlan == nil {
-		planLine := fmt.Sprintf("- %s: removed", targetProv)
-		if removeSingleBackend {
-			planLine = fmt.Sprintf("- %s/%s: removed", targetProv, name)
-		}
-		storagePlan = &plannedStorageChange{
-			Lines:          []string{planLine},
-			Config:         desiredCfg,
-			NeedsReconcile: false,
-		}
-	}
-	beforeStorage := d.Cluster.Storage
-	beforeStateStorage := maps.Clone(state.Storage)
-	plan := clusterPlan{
-		Ref:     d.Cluster.Ref,
-		Engine:  d.Cluster.Engine,
-		Storage: storagePlan,
+		return formatClusterError(err)
 	}
 	if err := confirmPlan(ctx, env, cmd, formatClusterPlan(plan)); err != nil {
 		return err
 	}
-
-	checking := r.Step("Checking " + d.Cluster.Ref)
-	checkingEnded := false
-	failChecking := func() {
-		if !checkingEnded {
-			checking.Fail()
-			checkingEnded = true
-		}
-	}
-	doneChecking := func() {
-		if !checkingEnded {
-			checking.Done()
-			checkingEnded = true
-		}
-	}
-	defer failChecking()
-
-	cpClient, err := dialNode(ctx, env, cp)
+	out, err := rec.Apply(ctx, plan, tell)
 	if err != nil {
-		return err
+		return formatApplyError(out, err)
 	}
-	defer cpClient.Close()
-	op, ctx, err := begin(ctx, env, d.Path, remoteHost{cpClient}, true)
-	if err != nil {
-		return err
-	}
-	defer op.release()
-	if d, err = clusterdir.Open(d.Path); err != nil {
-		return err
-	}
-	if _, err := checkApplyGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
-		return err
-	}
-	if repo, rerr := gitrepo.Open(ctx, d.Path); rerr == nil {
-		if expectedRef := expectedClusterRef(ctx, env, d.Path, repo); expectedRef != "" && d.Cluster.Ref != expectedRef {
-			return fmt.Errorf("cluster.yaml ref %q cannot be changed away from the cluster directory's ref %q", d.Cluster.Ref, expectedRef)
-		}
-	}
-	if err := sameControlPlane(d, cp); err != nil {
-		return err
-	}
-	stateNow, hasStateNow, err := d.State()
-	if err != nil {
-		return err
-	}
-	if err := checkClusterVsStateDrift(d, stateNow, hasStateNow); err != nil {
-		return err
-	}
-	if !d.Cluster.Storage.Equal(beforeStorage) || !maps.Equal(stateNow.Storage, beforeStateStorage) {
-		return fmt.Errorf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref)
-	}
-	if secretPath != "" {
-		afterResolved, afterExists, err := clusterSecretStorePath(d)
-		if err != nil {
-			return err
-		}
-		if afterExists != hadSecretFile || afterResolved.path != secretPath {
-			return fmt.Errorf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref)
-		}
-		if hadSecretFile {
-			rawAfter, err := os.ReadFile(afterResolved.path)
-			if err != nil {
-				return err
-			}
-			if !bytes.Equal(secretsBefore, rawAfter) {
-				return fmt.Errorf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref)
-			}
-		}
-	}
-	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, cpClient)
-	if err != nil {
-		return err
-	}
-	liveNow, err := orch.ClusterState(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return fmt.Errorf("reading cluster state: %w", err)
-	}
-	if err := checkLiveNonStorageDrift(d, stateNow, liveNow); err != nil {
-		return err
-	}
-	if err := checkLiveStorageDriftWithPolicy(d, stateNow, liveNow, orch.Capabilities().StorageProviders, "", false, targetProv); err != nil {
-		return err
-	}
-	doneChecking()
-
-	if storagePlan.NeedsReconcile {
-		if err := reconcileStorageStage(ctx, r, orch, storagePlan.Config); err != nil {
-			return err
-		}
-	}
-
-	storeRel := "secrets/cluster.enc.yaml"
-	if resolved, _, rerr := clusterSecretStorePath(d); rerr == nil && resolved.relPath != "" {
-		storeRel = resolved.relPath
-	}
-
-	if removeSingleBackend {
-		if err := d.RemoveStorageBackend(targetProv, name); err != nil {
-			return err
-		}
-	} else {
-		if err := d.RemoveStorageProvider(targetProv); err != nil {
-			return err
-		}
-		if err := d.UpdateState(func(s *clusterdir.State) error {
-			delete(s.Storage, targetProv)
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	if err := op.finishFiles(ctx, "cluster storage remove "+name, remoteHost{cpClient}, clusterCommitPaths...); err != nil {
-		return err
-	}
-
-	if removeSingleBackend {
-		fmt.Fprintf(env.Stdout, "Removed %s storage backend from %s\n", name, d.Cluster.Ref)
+	if out.RemovedBackendOnly {
+		fmt.Fprintf(env.Stdout, "Removed %s storage backend from %s\n", out.TargetBackend, out.Ref)
 		return nil
 	}
-	if !forceProvider && len(removedProvCfg.Backends) == 0 {
-		fmt.Fprintf(env.Stdout, "Removed %s storage backend from %s\n", targetProv, d.Cluster.Ref)
+	if out.RemovedShorthand {
+		fmt.Fprintf(env.Stdout, "Removed %s storage backend from %s\n", out.TargetProvider, out.Ref)
 	} else {
-		fmt.Fprintf(env.Stdout, "Removed %s storage provider from %s\n", targetProv, d.Cluster.Ref)
+		fmt.Fprintf(env.Stdout, "Removed %s storage provider from %s\n", out.TargetProvider, out.Ref)
 	}
-	remainingSecrets := wantStorage.SecretNames()
-	for _, sk := range removedProvCfg.SecretNames() {
-		if slices.Contains(remainingSecrets, sk) {
-			continue
-		}
+	for _, sk := range out.LeftoverSecrets {
 		fmt.Fprintf(env.Stdout, "Secret %s was left in %s; remove it with: mooctl -c %s secret unset cluster %s\n",
-			tui.Clean(sk), tui.Clean(storeRel), tui.Clean(d.Cluster.Ref), tui.Clean(sk))
-	}
-	return nil
-}
-
-func reconcileStorageStage(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, cfg model.StorageConfig) error {
-	tell, end := telling(r, func(s orchestrator.Step) string {
-		switch s {
-		case orchestrator.Applying:
-			return "Applying storage"
-		case orchestrator.WaitingForReady:
-			return "Waiting for storage to be ready"
-		case orchestrator.Removing:
-			return "Removing storage"
-		}
-		return "Reconciling storage"
-	})
-	err := orch.ReconcileStorage(ctx, cfg, tell)
-	end(err)
-	return err
-}
-
-func checkLiveStorageDrift(d *clusterdir.Dir, state clusterdir.State, live model.ClusterState, specs []model.StorageProviderSpec, allowNotReady bool) error {
-	return checkLiveStorageDriftWithPolicy(d, state, live, specs, "", allowNotReady, "")
-}
-
-func checkLiveOtherStorageDrift(d *clusterdir.Dir, state clusterdir.State, live model.ClusterState, specs []model.StorageProviderSpec, excludeProv string) error {
-	return checkLiveStorageDriftWithPolicy(d, state, live, specs, excludeProv, false, "")
-}
-
-func checkLiveStorageDriftWithPolicy(
-	d *clusterdir.Dir,
-	state clusterdir.State,
-	live model.ClusterState,
-	specs []model.StorageProviderSpec,
-	excludeProv string,
-	allowNotReadyAll bool,
-	allowNotReadyProv string,
-) error {
-	driftErr := fmt.Errorf("cluster.yaml has unapplied storage drift; run mooctl -c %s cluster apply first", d.Cluster.Ref)
-	specByName := storageProviderSpecIndex(specs)
-
-	liveByName := map[string]model.StorageProviderState{}
-	for _, ls := range live.Storage {
-		if isBuiltInStorageProvider(ls.Name, specByName) || ls.Name == excludeProv {
-			continue
-		}
-		liveByName[ls.Name] = ls
-	}
-	wantProvCount := 0
-	for prov := range d.Cluster.Storage.Providers {
-		if prov == excludeProv {
-			continue
-		}
-		wantProvCount++
-	}
-	if len(liveByName) != wantProvCount {
-		return driftErr
-	}
-	for prov, ver := range state.Storage {
-		if ver == "" || prov == excludeProv {
-			continue
-		}
-		if _, ok := d.Cluster.Storage.Providers[prov]; !ok {
-			return driftErr
-		}
-	}
-	defs := defaults.Load()
-	for _, provName := range slices.Sorted(maps.Keys(d.Cluster.Storage.Providers)) {
-		if provName == excludeProv {
-			continue
-		}
-		want := d.Cluster.Storage.Providers[provName]
-		liveProv, ok := liveByName[provName]
-		if !ok {
-			return driftErr
-		}
-		allowNotReady := allowNotReadyAll || provName == allowNotReadyProv
-		if !allowNotReady && !liveProv.Ready {
-			return driftErr
-		}
-		sp := specByName[provName]
-		wantVer := state.Storage[provName]
-		if sp.Versioned {
-			wantVer = cmp.Or(want.Version, state.Storage[provName], defs.Storage[d.Cluster.Engine.Type][provName])
-		}
-		if wantVer != "" && liveProv.Version != wantVer {
-			return driftErr
-		}
-		wantProvOpts := nonEmptyMap(sp.EffectiveProviderOptions(rawProviderOptions(want, sp)))
-		liveProvOpts := nonEmptyMap(sp.EffectiveProviderOptions(liveProv.Options))
-		if !maps.Equal(wantProvOpts, liveProvOpts) {
-			return driftErr
-		}
-
-		wantBackNames := want.BackendNames(provName)
-		liveBacks := make(map[string]model.StorageBackendState, len(liveProv.Backends))
-		for _, lb := range liveProv.Backends {
-			liveBacks[lb.Name] = lb
-		}
-		if len(wantBackNames) != len(liveBacks) {
-			return driftErr
-		}
-		for _, bn := range wantBackNames {
-			lb, ok := liveBacks[bn]
-			if !ok {
-				return driftErr
-			}
-			if !allowNotReady && !lb.Ready {
-				return driftErr
-			}
-			wantBackOpts := nonEmptyMap(sp.EffectiveBackendOptions(rawBackendOptions(want, bn, sp)))
-			liveBackOpts := nonEmptyMap(lb.Options)
-			if !maps.Equal(wantBackOpts, liveBackOpts) {
-				return driftErr
-			}
-		}
+			tui.Clean(sk), tui.Clean(out.SecretStoreRel), tui.Clean(out.Ref), tui.Clean(sk))
 	}
 	return nil
 }

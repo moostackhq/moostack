@@ -28,7 +28,6 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
-	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
@@ -1449,15 +1448,19 @@ func (tellsFromMany) AddNode(_ context.Context, _ orchestrator.Host, _ model.Nod
 
 func TestWhatAnOrchestratorTellsOfAnAddFromManyGoroutinesIsReportedOneAtATime(t *testing.T) {
 	t.Parallel()
+	c, home := prodWithANode(t)
 	var out lockedBuffer
-	node := clusterdir.Node{Name: "node2"}
-	added, uninstalling, err := install(t.Context(), tui.New(&out, tui.Options{}), tellsFromMany{}, nil, node, modelNode(node), registry.PKI{}, "")
-	if !added || uninstalling != nil || err != nil {
-		t.Fatalf("install: added %t, uninstalling %v, %v", added, uninstalling, err)
+	env := fakeEnvFor(c, home, new(bytes.Buffer))
+	env.Stderr = &out
+	env.Orchestrator = func(orchestrator.Host) orchestrator.Orchestrator {
+		return tellsFromMany{c.orch}
+	}
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h2"}); err != nil {
+		t.Fatalf("node-add: %v", err)
 	}
 	said := out.String()
-	if !strings.HasPrefix(said, "Installing k3s...\n") || strings.Count(said, "Waiting for node2 to be Ready...\n") != 1 {
-		t.Errorf("install reported:\n%s\nwant the step that installs first and the wait for the node once", said)
+	if !strings.Contains(said, "Installing k3s...\n") || strings.Count(said, "Waiting for node2 to be Ready...\n") != 1 {
+		t.Errorf("node-add reported:\n%s\nwant the step that installs first and the wait for the node once", said)
 	}
 }
 

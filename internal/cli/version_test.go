@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/buildinfo"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/release"
 )
@@ -615,7 +616,11 @@ func TestConsoleReleaseURLSeparatesDiagnosticCommitFromEdgeRelease(t *testing.T)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := consoleReleaseURL(tc.env)
+			got, err := cluster.ConsoleReleaseURL(cluster.BuildConfig{
+				Info:          tc.env.buildInfo(),
+				ReleaseURL:    tc.env.Release,
+				ReleaseURLSet: tc.env.ReleaseSet,
+			})
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("consoleReleaseURL() err = %v, want substring %q", err, tc.wantErr)
@@ -641,7 +646,11 @@ func TestOSEnvTracksEmptyReleaseURL(t *testing.T) {
 	if !env.ReleaseSet || env.Release != "" {
 		t.Fatalf("OSEnv() ReleaseSet=%v Release=%q, want true/empty", env.ReleaseSet, env.Release)
 	}
-	if _, err := consoleReleaseURL(env); err == nil || !strings.Contains(err.Error(), "MOOCTL_RELEASE_URL is set to nothing") {
+	if _, err := cluster.ConsoleReleaseURL(cluster.BuildConfig{
+		Info:          env.buildInfo(),
+		ReleaseURL:    env.Release,
+		ReleaseURLSet: env.ReleaseSet,
+	}); err == nil || !strings.Contains(err.Error(), "MOOCTL_RELEASE_URL is set to nothing") {
 		t.Errorf("consoleReleaseURL(OSEnv with empty MOOCTL_RELEASE_URL) = %v, want refusal", err)
 	}
 }

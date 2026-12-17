@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -41,16 +42,24 @@ func orchestratorThrough(env Env, c clusterdir.Cluster, cp remote) (orchestrator
 	return orchestratorOf(env, c, netip.Addr{}, cp)
 }
 
-func k3sClusterFromVersions(c clusterdir.Cluster, versions resolvedClusterVersions, at netip.Addr) k3s.Cluster {
-	return k3s.Cluster{
-		Version:            versions.Engine.Version,
-		CertManagerVersion: versions.CertManager,
-		Email:              c.ACME.Email,
-		ACMEServer:         c.ACME.Server,
-		ACMECA:             c.ACME.CA,
-		Registry:           registry.Name,
-		RegistryPort:       registry.Port,
-		ControlPlane:       at,
+func clusterOrchestratorFactory(env Env) cluster.OrchestratorFactory {
+	return func(cp orchestrator.Host, spec cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+		if err := checkEngineType(spec.Engine.Type); err != nil {
+			return nil, err
+		}
+		if env.Orchestrator != nil {
+			return env.Orchestrator(cp), nil
+		}
+		return k3s.Through(cp, k3s.Cluster{
+			Version:            spec.Engine.Version,
+			CertManagerVersion: cmp.Or(spec.CertManagerVersion, defaults.Load().Components.CertManager),
+			Email:              spec.ACME.Email,
+			ACMEServer:         spec.ACME.Server,
+			ACMECA:             spec.ACME.CA,
+			Registry:           registry.Name,
+			RegistryPort:       registry.Port,
+			ControlPlane:       spec.ControlPlane,
+		}), nil
 	}
 }
 
@@ -77,19 +86,6 @@ func orchestratorOf(env Env, c clusterdir.Cluster, at netip.Addr, cp remote) (or
 	}), nil
 }
 
-func orchestratorWithVersions(env Env, c clusterdir.Cluster, versions resolvedClusterVersions, at netip.Addr, cp remote) (orchestrator.Orchestrator, error) {
-	if err := checkEngineType(c.Engine.Type); err != nil {
-		return nil, err
-	}
-	var host orchestrator.Host
-	if cp != nil {
-		host = orchestratorHost{cp}
-	}
-	if env.Orchestrator != nil {
-		return env.Orchestrator(host), nil
-	}
-	return k3s.Through(host, k3sClusterFromVersions(c, versions, at)), nil
-}
 
 type orchestratorHost struct{ r remote }
 

@@ -22,7 +22,9 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
@@ -420,10 +422,10 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 		if want := "Cluster prod  custom 2.3.4  1 node\n"; buf.String() != want {
 			t.Errorf("status header = %q, want %q", buf.String(), want)
 		}
-		plan := formatClusterPlan(clusterPlan{
+		plan := formatClusterPlan(&cluster.Plan{
 			Ref:    "prod",
 			Engine: eng,
-			AddCP: &plannedNodeAdd{
+			AddCP: &cluster.PlannedNodeAdd{
 				Node: clusterdir.Node{
 					Name:           "node1",
 					Target:         "root@h1",
@@ -466,18 +468,17 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("orchestratorWithVersions propagates engine and cert-manager versions into k3s backend", func(t *testing.T) {
-		versions := resolvedClusterVersions{
+	t.Run("clusterOrchestratorFactory propagates engine and cert-manager versions into k3s backend", func(t *testing.T) {
+		spec := cluster.OrchestratorSpec{
 			Engine: clusterdir.Engine{
 				Type:    "k3s",
 				Version: "v1.37.2+k3s1",
 			},
-			CertManager: "v1.21.9",
+			CertManagerVersion: "v1.21.9",
 		}
-		cluster := clusterdir.Cluster{Ref: "prod", Engine: versions.Engine}
-		orch, err := orchestratorWithVersions(Env{}, cluster, versions, netip.Addr{}, nil)
+		orch, err := clusterOrchestratorFactory(Env{})(nil, spec)
 		if err != nil {
-			t.Fatalf("orchestratorWithVersions: %v", err)
+			t.Fatalf("clusterOrchestratorFactory: %v", err)
 		}
 		pki, err := registry.GeneratePKI(netip.MustParseAddr("10.0.0.2"))
 		if err != nil {
@@ -512,4 +513,78 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestClusterOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
+	t.Parallel()
+	if _, err := clusterOrchestratorFactory(Env{})(nil, cluster.OrchestratorSpec{
+		Engine: clusterdir.Engine{Type: "nomad", Version: "1.0.0"},
+	}); err == nil {
+		t.Fatal("unsupported engine type succeeded, want error")
+	}
+
+	var gotHost orchestrator.Host
+	stubOrch := &orchestratortest.Fake{}
+	stubHost := orchestratorHost{&stubRemote{}}
+	overridden, err := clusterOrchestratorFactory(Env{
+		Orchestrator: func(cp orchestrator.Host) orchestrator.Orchestrator {
+			gotHost = cp
+			return stubOrch
+		},
+	})(stubHost, cluster.OrchestratorSpec{Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}})
+	if err != nil {
+		t.Fatalf("override factory: %v", err)
+	}
+	if overridden != stubOrch || gotHost != stubHost {
+		t.Fatalf("override factory returned (%v, host=%v), want (%v, %v)", overridden, gotHost, stubOrch, stubHost)
+	}
+
+	pki, err := registry.GeneratePKI(netip.MustParseAddr("10.0.0.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeTLS := pki.NodeTLS()
+	caPEM := string(nodeTLS.CACert)
+	spec := cluster.OrchestratorSpec{
+		Engine:       clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
+		ControlPlane: netip.MustParseAddr("10.0.0.2"),
+		ACME: clusterdir.ACME{
+			Email:  "ops@example.com",
+			Server: "https://acme.example.test/directory",
+			CA:     caPEM,
+		},
+	}
+	orch, err := clusterOrchestratorFactory(Env{})(nil, spec)
+	if err != nil {
+		t.Fatalf("clusterOrchestratorFactory: %v", err)
+	}
+	host := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
+	n := model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+		PublicAddress:  netip.MustParseAddr("203.0.113.10"),
+		Interface:      "ens10",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+		RegistryTLS: &model.RegistryTLS{
+			CACert:     nodeTLS.CACert,
+			ClientCert: nodeTLS.ClientCert,
+			ClientKey:  nodeTLS.ClientKey,
+		},
+	}
+	addErr := orch.AddNode(context.Background(), orchestratorHost{host}, n, func(orchestrator.Progress) {})
+	written := strings.Join(host.asked, "\n")
+	for _, want := range []string{
+		defaults.Load().Components.CertManager,
+		"ops@example.com",
+		"https://acme.example.test/directory",
+		registry.Name,
+		"10.0.0.2:5000",
+		"BEGIN CERTIFICATE",
+	} {
+		if !strings.Contains(written, want) {
+			t.Errorf("k3s uploads missing forwarded spec field %q (AddNode err=%v)", want, addErr)
+		}
+	}
 }

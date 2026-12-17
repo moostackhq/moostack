@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/model"
@@ -484,10 +485,10 @@ func TestClusterCloneRefusesBadStateAndCLIRefusesFutureVersionAndLegacySchema(t 
 		if strings.Contains(buf.String(), "\x1b") || strings.Count(buf.String(), "\n") != 1 {
 			t.Errorf("status header did not sanitize engine ANSI/newline: %q", buf.String())
 		}
-		plan := formatClusterPlan(clusterPlan{
+		plan := formatClusterPlan(&cluster.Plan{
 			Ref:    "prod",
 			Engine: clusterdir.Engine{Type: "custom\x1b[31m", Version: "2.0\nforged"},
-			AddCP: &plannedNodeAdd{
+			AddCP: &cluster.PlannedNodeAdd{
 				Node: clusterdir.Node{
 					Name:           "node1",
 					Target:         "root@h1",

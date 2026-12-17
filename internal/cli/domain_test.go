@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/dnslookup"
 	"github.com/moostackhq/moostack/internal/model"
@@ -279,16 +280,16 @@ func TestHasPublicAddressDetectsPrivateOnlyClusters(t *testing.T) {
 		{Name: "node1", PrivateAddress: netip.MustParseAddr("10.0.0.2")},
 		{Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.3")},
 	}
-	if hasPublicAddress(privateOnly) {
-		t.Error("hasPublicAddress returned true for nodes without public addresses")
+	if cluster.HasPublicAddress(privateOnly) {
+		t.Error("HasPublicAddress returned true for nodes without public addresses")
 	}
 	withPublic := append(slices.Clone(privateOnly), clusterdir.Node{
 		Name:           "node3",
 		PrivateAddress: netip.MustParseAddr("10.0.0.4"),
 		PublicAddress:  netip.MustParseAddr("192.0.2.10"),
 	})
-	if !hasPublicAddress(withPublic) {
-		t.Error("hasPublicAddress returned false when a node has a public address")
+	if !cluster.HasPublicAddress(withPublic) {
+		t.Error("HasPublicAddress returned false when a node has a public address")
 	}
 }
 
@@ -938,7 +939,7 @@ func TestTheRecordsToCreateAreOnePerAddressOfEachKind(t *testing.T) {
 		}
 		return n
 	}
-	err := recordToCreate("c1.example.com", []clusterdir.Node{node("2001:db8::7", "10.0.0.2"), node("192.0.2.10", "10.0.0.3"), node("192.0.2.10", "10.0.0.4"), node("", "10.0.0.5")})
+	err := &cluster.DNSNotFoundError{Domain: "c1.example.com", Nodes: []clusterdir.Node{node("2001:db8::7", "10.0.0.2"), node("192.0.2.10", "10.0.0.3"), node("192.0.2.10", "10.0.0.4"), node("", "10.0.0.5")}}
 	want := "console.c1.example.com doesn't resolve; create the DNS records\n  *.c1.example.com  AAAA  2001:db8::7\n  *.c1.example.com  A  192.0.2.10\nand run again"
 	if err.Error() != want {
 		t.Errorf("the refusal is\n%v\nwant\n%s", err, want)

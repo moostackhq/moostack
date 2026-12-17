@@ -143,23 +143,34 @@ func finishing(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 func (o *operation) finish(ctx context.Context, message string, recordOn lockHost) error {
-	return o.finishWith(ctx, func(ctx context.Context) (string, error) {
+	_, _, err := o.finishWithResult(ctx, func(ctx context.Context) (string, error) {
 		return o.repo.Commit(ctx, message)
 	}, recordOn)
+	return err
 }
 
 func (o *operation) finishFiles(ctx context.Context, message string, recordOn lockHost, paths ...string) error {
-	return o.finishWith(ctx, func(ctx context.Context) (string, error) {
+	_, _, err := o.finishFilesResult(ctx, message, recordOn, paths...)
+	return err
+}
+
+func (o *operation) finishFilesResult(ctx context.Context, message string, recordOn lockHost, paths ...string) (string, error, error) {
+	return o.finishWithResult(ctx, func(ctx context.Context) (string, error) {
 		return o.repo.CommitFiles(ctx, message, paths...)
 	}, recordOn)
 }
 
 func (o *operation) finishWith(ctx context.Context, commitFn func(context.Context) (string, error), recordOn lockHost) error {
+	_, _, err := o.finishWithResult(ctx, commitFn, recordOn)
+	return err
+}
+
+func (o *operation) finishWithResult(ctx context.Context, commitFn func(context.Context) (string, error), recordOn lockHost) (string, error, error) {
 	ctx, cancel := finishing(ctx)
 	defer cancel()
 	commit, err := commitFn(ctx)
 	if err != nil {
-		return fmt.Errorf("the cluster changed, but committing it failed: %w; commit %s yourself", err, o.repo.Dir)
+		return "", nil, fmt.Errorf("the cluster changed, but committing it failed: %w; commit %s yourself", err, o.repo.Dir)
 	}
 	var recordErr error
 	if recordOn != nil {
@@ -169,12 +180,14 @@ func (o *operation) finishWith(ctx context.Context, commitFn func(context.Contex
 			recordErr = fmt.Errorf("the cluster changed, but recording commit %.12s on the control plane failed: %w", commit, err)
 		}
 	}
+	var pushErr error
 	if o.remote {
 		if err := o.repo.Push(ctx); err != nil {
+			pushErr = err
 			fmt.Fprintf(o.env.Stderr, "Warning: pushing the cluster directory failed: %v\nPush %s before anyone else operates the cluster.\n", err, o.repo.Dir)
 		}
 	}
-	return recordErr
+	return commit, pushErr, recordErr
 }
 
 func (o *operation) release() {

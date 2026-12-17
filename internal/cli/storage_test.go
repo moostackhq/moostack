@@ -32,6 +32,24 @@ import (
 	"github.com/moostackhq/moostack/internal/terminal"
 )
 
+func findStorageState(storage []model.StorageProviderState, name string) (model.StorageProviderState, bool) {
+	for _, s := range storage {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return model.StorageProviderState{}, false
+}
+
+func findStorageBackendState(p model.StorageProviderState, backend string) (model.StorageBackendState, bool) {
+	for _, b := range p.Backends {
+		if b.Name == backend {
+			return b, true
+		}
+	}
+	return model.StorageBackendState{}, false
+}
+
 func runStorageCmd(t *testing.T, c *fakeCluster, home string, stdin io.Reader, term terminal.Terminal, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
 	var out, errOut bytes.Buffer

@@ -24,6 +24,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/appfile"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -1317,10 +1318,10 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 		if matchesAnyNode([]netip.Addr{{}}, []clusterdir.Node{{Name: "n"}}) {
 			t.Error("matchesAnyNode falsely matched invalid zero netip.Addr")
 		}
-		plan := formatClusterPlan(clusterPlan{
+		plan := formatClusterPlan(&cluster.Plan{
 			Ref:    "prod",
 			Engine: defaultEngine(),
-			Domain: &plannedDomainChange{
+			Domain: &cluster.PlannedDomainChange{
 				From: "",
 				To:   "c1.example.com",
 				Resolved: []netip.Addr{
@@ -1339,10 +1340,10 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				t.Errorf("domain plan missing %q:\n%s", want, plan)
 			}
 		}
-		mappedPlan := formatClusterPlan(clusterPlan{
+		mappedPlan := formatClusterPlan(&cluster.Plan{
 			Ref:    "prod",
 			Engine: defaultEngine(),
-			Domain: &plannedDomainChange{
+			Domain: &cluster.PlannedDomainChange{
 				From:     "",
 				To:       "c1.example.com",
 				Resolved: mapped,
@@ -1355,10 +1356,10 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 	})
 
 	t.Run("node-add without interface, remove empty app, and removeWithoutCP control plane", func(t *testing.T) {
-		addPlan := formatClusterPlan(clusterPlan{
+		addPlan := formatClusterPlan(&cluster.Plan{
 			Ref:    "prod",
 			Engine: defaultEngine(),
-			AddCP: &plannedNodeAdd{
+			AddCP: &cluster.PlannedNodeAdd{
 				Node: clusterdir.Node{
 					Name:           "node1",
 					ControlPlane:   true,
@@ -1378,10 +1379,10 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				t.Errorf("rmPlan missing %q:\n%s", want, rmPlan)
 			}
 		}
-		cpPlan := formatClusterPlan(clusterPlan{
+		cpPlan := formatClusterPlan(&cluster.Plan{
 			Ref:    "prod",
 			Engine: defaultEngine(),
-			RemoveCP: &plannedNodeRemove{
+			RemoveCP: &cluster.PlannedNodeRemove{
 				Name:          "node1",
 				ControlPlane:  true,
 				Node:          clusterdir.Node{Name: "node1", Target: "root@h1", ControlPlane: true},

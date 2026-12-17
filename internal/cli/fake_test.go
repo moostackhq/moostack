@@ -152,7 +152,14 @@ type fakeOrchestrator struct {
 }
 
 func hostOf(host orchestrator.Host) *fakeNode {
-	return host.(orchestratorHost).r.(interface{ node() *fakeNode }).node()
+	switch h := host.(type) {
+	case orchestratorHost:
+		return h.r.(interface{ node() *fakeNode }).node()
+	case cliClusterHost:
+		return h.r.(interface{ node() *fakeNode }).node()
+	default:
+		return host.(orchestratorHost).r.(interface{ node() *fakeNode }).node()
+	}
 }
 
 func (o *fakeOrchestrator) sync() {

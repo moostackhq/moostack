@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"net/netip"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/model"
@@ -714,11 +716,11 @@ func TestImperativeShortcutsRefuseDriftPreserveCommentsAndLeaveFileUntouchedOnAb
 
 func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 	t.Parallel()
-	plan := formatClusterPlan(clusterPlan{
+	plan := formatClusterPlan(&cluster.Plan{
 		Ref:    "prod",
 		Engine: defaultEngine(),
 		CPName: "node1",
-		AddCP: &plannedNodeAdd{
+		AddCP: &cluster.PlannedNodeAdd{
 			Node: clusterdir.Node{
 				Name:           "node1",
 				Target:         "root@h1",
@@ -731,7 +733,7 @@ func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 			},
 			Fingerprint: "SHA256:test-cp-key",
 		},
-		AddWorkers: []plannedNodeAdd{{
+		AddWorkers: []cluster.PlannedNodeAdd{{
 			Node: clusterdir.Node{
 				Name:           "node2",
 				Target:         "root@h2",
@@ -742,12 +744,12 @@ func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 			},
 			Fingerprint: "SHA256:test-worker-key",
 		}},
-		TargetUpdates: []plannedTargetUpdate{{
+		TargetUpdates: []cluster.PlannedTargetUpdate{{
 			Name:      "node3",
 			OldTarget: "root@h3",
 			NewTarget: "ops@h3-alt",
 		}},
-		RemoveWorkers: []plannedNodeRemove{{
+		RemoveWorkers: []cluster.PlannedNodeRemove{{
 			Name:          "node4",
 			Node:          clusterdir.Node{Name: "node4", Target: "root@h4"},
 			InDir:         true,
@@ -755,15 +757,15 @@ func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 			HostReachable: true,
 			LoseVolumes:   true,
 		}},
-		ACME: &plannedACMEChange{
+		ACME: &cluster.PlannedACMEChange{
 			From: model.ACMEConfig{Email: "old@example.com"},
 			To:   model.ACMEConfig{Email: "new@example.com", Server: "https://acme.example.test/dir", CA: "PEM"},
 		},
-		Features: &plannedFeaturesChange{
+		Features: &cluster.PlannedFeaturesChange{
 			From: model.ClusterFeatures{MetricsServer: false},
 			To:   model.ClusterFeatures{MetricsServer: true},
 		},
-		Domain: &plannedDomainChange{
+		Domain: &cluster.PlannedDomainChange{
 			From:     "old.example.com",
 			To:       "new.example.com",
 			Resolved: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
@@ -774,7 +776,7 @@ func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 	})
 	golden(t, "cluster-apply-plan.golden", plan)
 
-	dirty := formatClusterPlan(clusterPlan{
+	dirty := formatClusterPlan(&cluster.Plan{
 		Ref:      "prod\x1b[31m\ninjected",
 		Engine:   clusterdir.Engine{Type: "k3s\x1b[0m", Version: "v1\x07"},
 		Warnings: []string{"bad\x1b[31m\nforged"},
@@ -1059,7 +1061,9 @@ func TestClusterApplyModelStateMachine(t *testing.T) {
 		}
 		if m.cpTarget != "" {
 			b.WriteString("nodes:\n  node1:\n    target: " + m.cpTarget + "\n    control_plane: true\n")
-			for _, name := range sortedMapKeys(m.workers) {
+			workerNames := slices.Collect(maps.Keys(m.workers))
+			slices.SortFunc(workerNames, clusterdir.CompareNames)
+			for _, name := range workerNames {
 				b.WriteString("  " + name + ":\n    target: " + m.workers[name] + "\n")
 			}
 		}
