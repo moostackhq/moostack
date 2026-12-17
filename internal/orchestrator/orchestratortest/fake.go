@@ -3,7 +3,6 @@ package orchestratortest
 import (
 	"cmp"
 	"context"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +10,6 @@ import (
 	"maps"
 	"net"
 	"net/netip"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -37,22 +35,22 @@ type Fake struct {
 	ExecReplicas    map[model.AppRef][]orchestrator.ExecReplica
 	OnExec          func(ctx context.Context, target orchestrator.ExecReplica, o orchestrator.ExecOptions) error
 
-	mu          sync.Mutex
-	apps        map[model.AppRef]model.App
-	gen         map[model.AppRef]uint64
-	nextGen     uint64
-	named       map[string]model.AppRef
-	claims      map[model.AppRef][]string
-	claimSpecs  map[model.AppRef]map[string]model.VolumeSpec
+	mu             sync.Mutex
+	apps           map[model.AppRef]model.App
+	gen            map[model.AppRef]uint64
+	nextGen        uint64
+	named          map[string]model.AppRef
+	claims         map[model.AppRef][]string
+	claimSpecs     map[model.AppRef]map[string]model.VolumeSpec
 	nodes          map[string]model.Node
 	adding         map[string]bool
 	console        string
 	consoleVersion string
 	consoleHost    string
-	features    model.ClusterFeatures
-	acme        model.ACMEConfig
-	storage     map[string]model.StorageState
-	failures    map[string]error
+	features       model.ClusterFeatures
+	acme           model.ACMEConfig
+	storage        map[string]model.StorageProviderState
+	failures       map[string]error
 }
 
 func (f *Fake) Fail(method string, err error) {
@@ -104,20 +102,7 @@ func appKey(ref model.AppRef) string {
 }
 
 func (f *Fake) checkFakeAppLocked(app model.App) error {
-	if err := checkFakeApp(app); err != nil {
-		return err
-	}
-	caps := f.capabilitiesLocked()
-	for _, vs := range app.VolumeSpecs {
-		if vs.Storage != "" && !slices.Contains(caps.StorageBackends, vs.Storage) {
-			return &model.ValidationError{
-				Field:   model.FieldVolumeStorage,
-				Target:  vs.Name,
-				Message: fmt.Sprintf("unknown storage backend %q", vs.Storage),
-			}
-		}
-	}
-	return nil
+	return checkFakeApp(app)
 }
 
 func checkFakeApp(app model.App) error {
@@ -178,48 +163,97 @@ func (f *Fake) refs() []model.AppRef {
 	return slices.SortedFunc(maps.Keys(f.apps), model.AppRef.Compare)
 }
 
+type fakeLiveBackend struct {
+	provider      model.StorageProviderState
+	backend       model.StorageBackendState
+	spec          model.StorageProviderSpec
+	providerReady bool
+	backendReady  bool
+}
+
+func (f *Fake) liveBackendsLocked() (map[string]fakeLiveBackend, map[string]model.StorageProviderSpec) {
+	caps := f.capabilitiesLocked()
+	specs := make(map[string]model.StorageProviderSpec, len(caps.StorageProviders))
+	backends := map[string]fakeLiveBackend{}
+	for _, sp := range caps.StorageProviders {
+		specs[sp.Name] = sp
+		if sp.BuiltIn {
+			st := model.StorageProviderState{
+				Name:  sp.Name,
+				Ready: true,
+				Backends: []model.StorageBackendState{
+					{Name: sp.Name, Ready: true},
+				},
+			}
+			backends[sp.Name] = fakeLiveBackend{
+				provider:      st,
+				backend:       st.Backends[0],
+				spec:          sp,
+				providerReady: true,
+				backendReady:  true,
+			}
+		}
+	}
+	for name, st := range f.storage {
+		sp, ok := specs[name]
+		if !ok {
+			continue
+		}
+		for _, b := range st.Backends {
+			backends[b.Name] = fakeLiveBackend{
+				provider:      st,
+				backend:       b,
+				spec:          sp,
+				providerReady: st.Ready,
+				backendReady:  b.Ready,
+			}
+		}
+	}
+	return backends, specs
+}
+
 func (f *Fake) checkVolumesLocked(app model.App) ([]model.VolumeSpec, error) {
 	mounted := app.Volumes()
 	if len(mounted) == 0 {
 		return nil, nil
 	}
-	caps := f.capabilitiesLocked()
+	liveBackends, specs := f.liveBackendsLocked()
 	byName := make(map[string]model.VolumeSpec, len(app.VolumeSpecs))
 	for _, vs := range app.VolumeSpecs {
 		byName[vs.Name] = vs
 	}
 	resolved := make([]model.VolumeSpec, 0, len(mounted))
 	resolvedMap := make(map[string]model.VolumeSpec, len(mounted))
+	volCapsMap := make(map[string]model.VolumeCapabilities, len(mounted))
 	for _, name := range mounted {
 		vs := byName[name]
 		vs.Name = name
 		if vs.Storage == "" {
 			vs.Storage = "local"
 		}
-		if !slices.Contains(caps.StorageBackends, vs.Storage) {
-			return nil, &model.ValidationError{
-				Field:   model.FieldVolumeStorage,
-				Target:  name,
-				Message: fmt.Sprintf("unknown storage backend %q (supported: %s)", vs.Storage, strings.Join(caps.StorageBackends, ", ")),
-			}
-		}
-		if vs.Storage != "local" {
-			st, ok := f.storage[vs.Storage]
-			if !ok {
+		lb, ok := liveBackends[vs.Storage]
+		if !ok {
+			if sp, isProv := specs[vs.Storage]; isProv && !sp.BuiltIn {
 				return nil, &model.ValidationError{
 					Field:   model.FieldVolumeStorage,
 					Target:  name,
 					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; enable it with mooctl cluster storage set %s", vs.Storage, vs.Storage),
 				}
 			}
-			if !st.Ready {
-				return nil, &model.ValidationError{
-					Field:   model.FieldVolumeStorage,
-					Target:  name,
-					Message: fmt.Sprintf("storage backend %q is not ready on this cluster; run mooctl cluster status to inspect it", vs.Storage),
-				}
+			return nil, &model.ValidationError{
+				Field:   model.FieldVolumeStorage,
+				Target:  name,
+				Message: fmt.Sprintf("unknown or unconfigured storage backend %q", vs.Storage),
 			}
 		}
+		if !lb.providerReady || !lb.backendReady {
+			return nil, &model.ValidationError{
+				Field:   model.FieldVolumeStorage,
+				Target:  name,
+				Message: fmt.Sprintf("storage backend %q is not ready on this cluster; run mooctl cluster status to inspect it", vs.Storage),
+			}
+		}
+		vc := lb.spec.VolumeCapabilitiesFor(lb.backend.Options)
 		switch {
 		case vs.SizeRaw != "":
 			n, err := model.ParseVolumeSize(vs.SizeRaw)
@@ -229,15 +263,21 @@ func (f *Fake) checkVolumesLocked(app model.App) ([]model.VolumeSpec, error) {
 			vs.SizeBytes = n
 		case vs.SizeBytes > 0:
 			vs.SizeRaw = model.FormatVolumeSize(vs.SizeBytes)
-		case vs.Storage == "hetzner":
-			vs.SizeRaw = "10Gi"
-			vs.SizeBytes = 10 << 30
 		default:
-			vs.SizeRaw = "1Gi"
-			vs.SizeBytes = 1 << 30
+			def := vc.Bounds.DefaultSize
+			if def == "" {
+				def = "1Gi"
+			}
+			n, err := model.ParseVolumeSize(def)
+			if err != nil {
+				return nil, &model.ValidationError{Field: model.FieldVolumeSize, Target: name, Message: err.Error()}
+			}
+			vs.SizeRaw = def
+			vs.SizeBytes = n
 		}
 		resolved = append(resolved, vs)
 		resolvedMap[name] = vs
+		volCapsMap[name] = vc
 	}
 	existing := f.claimSpecs[app.Ref()]
 	for _, vs := range resolved {
@@ -254,10 +294,8 @@ func (f *Fake) checkVolumesLocked(app model.App) ([]model.VolumeSpec, error) {
 		}
 	}
 	for _, vs := range resolved {
-		if vs.Storage == "hetzner" {
-			if err := checkFakeHetznerSize(vs.Name, vs.SizeRaw, vs.SizeBytes); err != nil {
-				return nil, err
-			}
+		if err := volCapsMap[vs.Name].CheckSize(vs.Name, vs.Storage, vs.SizeRaw, vs.SizeBytes); err != nil {
+			return nil, err
 		}
 	}
 	for _, c := range app.Containers {
@@ -265,11 +303,11 @@ func (f *Fake) checkVolumesLocked(app model.App) ([]model.VolumeSpec, error) {
 			continue
 		}
 		for _, m := range c.Volumes {
-			if resolvedMap[m.Name].Storage == "hetzner" {
+			if volCapsMap[m.Name].Movable {
 				return nil, &model.ValidationError{
 					Field:   model.FieldStrategy,
 					Target:  c.Name,
-					Message: fmt.Sprintf("rolling deploy cannot be used with hetzner volume %q; remove rolling: true or set rolling: false", m.Name),
+					Message: fmt.Sprintf("rolling deploy cannot be used with %s volume %q; remove rolling: true or set rolling: false", resolvedMap[m.Name].Storage, m.Name),
 				}
 			}
 		}
@@ -286,39 +324,15 @@ func (f *Fake) checkVolumesLocked(app model.App) ([]model.VolumeSpec, error) {
 				Message: fmt.Sprintf("cannot shrink existing volume from %s to %s", live.SizeRaw, vs.SizeRaw),
 			}
 		}
-		if vs.SizeBytes > live.SizeBytes && vs.Storage == "local" {
+		if vs.SizeBytes > live.SizeBytes && volCapsMap[vs.Name].Resize == model.ResizeNone {
 			return nil, &model.ValidationError{
 				Field:   model.FieldVolumeSize,
 				Target:  vs.Name,
-				Message: fmt.Sprintf("cannot grow existing local volume from %s to %s (local storage does not support volume expansion)", live.SizeRaw, vs.SizeRaw),
+				Message: fmt.Sprintf("cannot grow existing %s volume from %s to %s (%s storage does not support volume expansion)", vs.Storage, live.SizeRaw, vs.SizeRaw, vs.Storage),
 			}
 		}
 	}
 	return resolved, nil
-}
-
-func checkFakeHetznerSize(name, sizeRaw string, sizeBytes int64) error {
-	unit := int64(1_000_000_000)
-	isBinary := strings.HasSuffix(sizeRaw, "Mi") || strings.HasSuffix(sizeRaw, "Gi") || strings.HasSuffix(sizeRaw, "Ti")
-	if isBinary || (sizeRaw == "" && sizeBytes%(1<<30) == 0) {
-		unit = 1 << 30
-	}
-	if sizeBytes%unit != 0 {
-		return &model.ValidationError{
-			Field:   model.FieldVolumeSize,
-			Target:  name,
-			Message: fmt.Sprintf("hetzner volume size %s must be in whole-GB or whole-GiB increments (10 GB to 10,000 GB)", sizeRaw),
-		}
-	}
-	count := sizeBytes / unit
-	if count < 10 || count > 10000 {
-		return &model.ValidationError{
-			Field:   model.FieldVolumeSize,
-			Target:  name,
-			Message: fmt.Sprintf("hetzner volume size %s is outside the supported range of 10 GB to 10,000 GB", sizeRaw),
-		}
-	}
-	return nil
 }
 
 func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
@@ -1073,16 +1087,46 @@ func isPublicIP(a netip.Addr) bool {
 	return a.Is4() && a.IsGlobalUnicast() && !a.IsPrivate() && !cgnat.Contains(a)
 }
 
+func defaultLocalStorageSpec() model.StorageProviderSpec {
+	return model.StorageProviderSpec{
+		Name:      "local",
+		BuiltIn:   true,
+		Versioned: false,
+		Volume: model.VolumeCapabilities{
+			Movable: false,
+			Resize:  model.ResizeNone,
+			Bounds: model.VolumeSizeBounds{
+				DefaultSize: "1Gi",
+				UnitRule:    model.SizeUnitAny,
+			},
+		},
+	}
+}
+
+func cloneProviderSpecs(src []model.StorageProviderSpec) []model.StorageProviderSpec {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]model.StorageProviderSpec, len(src))
+	for i, sp := range src {
+		out[i] = sp.Clone()
+	}
+	slices.SortFunc(out, func(a, b model.StorageProviderSpec) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
 func (f *Fake) capabilitiesLocked() orchestrator.Capabilities {
 	if f.Supported != nil {
 		return orchestrator.Capabilities{
-			MetricsServer:   f.Supported.MetricsServer,
-			StorageBackends: slices.Clone(f.Supported.StorageBackends),
+			MetricsServer:    f.Supported.MetricsServer,
+			StorageProviders: cloneProviderSpecs(f.Supported.StorageProviders),
 		}
 	}
 	return orchestrator.Capabilities{
-		MetricsServer:   true,
-		StorageBackends: []string{"local", "hetzner"},
+		MetricsServer:    true,
+		StorageProviders: []model.StorageProviderSpec{defaultLocalStorageSpec()},
 	}
 }
 
@@ -1092,24 +1136,21 @@ func (f *Fake) Capabilities() orchestrator.Capabilities {
 	return f.capabilitiesLocked()
 }
 
-// SetStorageState sets the live storage state reported by ClusterState for st.Name.
-func (f *Fake) SetStorageState(st model.StorageState) {
+func (f *Fake) SetStorageState(st model.StorageProviderState) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.storage == nil {
-		f.storage = map[string]model.StorageState{}
+		f.storage = map[string]model.StorageProviderState{}
 	}
-	f.storage[st.Name] = st
+	f.storage[st.Name] = st.Clone()
 }
 
-// SetFeaturesState sets the live feature state reported by ClusterState.
 func (f *Fake) SetFeaturesState(features model.ClusterFeatures) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.features = features
 }
 
-// SetConsoleState sets the live console state reported by ClusterState.
 func (f *Fake) SetConsoleState(st model.ConsoleSpec) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1127,22 +1168,34 @@ func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
 		domain = d
 	}
 	caps := f.capabilitiesLocked()
-	byName := map[string]model.StorageState{}
-	if slices.Contains(caps.StorageBackends, "local") {
-		byName["local"] = model.StorageState{Name: "local", Ready: true}
-	}
-	for name, st := range f.storage {
-		st.InUseBy = nil
-		byName[name] = st
-	}
-	inUse := f.storageInUseLocked()
-	for name, st := range byName {
-		if refs := inUse[name]; len(refs) > 0 {
-			st.InUseBy = refs
-			byName[name] = st
+	byName := map[string]model.StorageProviderState{}
+	for _, sp := range caps.StorageProviders {
+		if sp.BuiltIn {
+			byName[sp.Name] = model.StorageProviderState{
+				Name:  sp.Name,
+				Ready: true,
+				Backends: []model.StorageBackendState{
+					{Name: sp.Name, Ready: true},
+				},
+			}
 		}
 	}
-	storage := make([]model.StorageState, 0, len(byName))
+	inUse := f.storageInUseLocked()
+	for name, st := range f.storage {
+		cp := st.Clone()
+		groups := make([][]string, 0, len(cp.Backends)+2)
+		groups = append(groups, st.InUseBy, inUse[name])
+		for i := range cp.Backends {
+			cp.Backends[i].InUseBy = backendInUseRefs(cp.Backends[i], inUse)
+			groups = append(groups, cp.Backends[i].InUseBy)
+		}
+		cp.InUseBy = mergeUniqueSorted(groups...)
+		slices.SortFunc(cp.Backends, func(a, b model.StorageBackendState) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+		byName[name] = cp
+	}
+	storage := make([]model.StorageProviderState, 0, len(byName))
 	for _, name := range slices.Sorted(maps.Keys(byName)) {
 		storage = append(storage, byName[name])
 	}
@@ -1264,144 +1317,265 @@ func (f *Fake) storageInUseLocked() map[string][]string {
 	return inUse
 }
 
+func validateOptionsAgainstSpecs(scope string, raw map[string]string, specs []model.StorageOptionSpec, parentEff map[string]string) (map[string]string, error) {
+	byName := make(map[string]model.StorageOptionSpec, len(specs))
+	for _, sp := range specs {
+		byName[sp.Name] = sp
+	}
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		if _, ok := byName[k]; !ok {
+			return nil, fmt.Errorf("%s: unknown option %q", scope, k)
+		}
+	}
+	eff := map[string]string{}
+	for _, sp := range specs {
+		val := raw[sp.Name]
+		if val == "" && sp.Default != "" {
+			val = sp.Default
+		}
+		if err := sp.ValidateValue(val); err != nil {
+			return nil, fmt.Errorf("%s: %w", scope, err)
+		}
+		if val != "" {
+			eff[sp.Name] = val
+		}
+	}
+	for _, sp := range specs {
+		if sp.RequiresOption != "" && eff[sp.Name] != "" && eff[sp.RequiresOption] == "" && parentEff[sp.RequiresOption] == "" {
+			return nil, fmt.Errorf("%s: option %q requires %q", scope, sp.Name, sp.RequiresOption)
+		}
+	}
+	if len(eff) == 0 {
+		return nil, nil
+	}
+	return eff, nil
+}
+
+func mergeUniqueSorted(groups ...[]string) []string {
+	var out []string
+	for _, g := range groups {
+		for _, r := range g {
+			if r != "" && !slices.Contains(out, r) {
+				out = append(out, r)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func backendInUseRefs(b model.StorageBackendState, inUse map[string][]string) []string {
+	return mergeUniqueSorted(b.InUseBy, inUse[b.Name])
+}
+
+func providerInUseRefs(st model.StorageProviderState, inUse map[string][]string) []string {
+	groups := make([][]string, 0, len(st.Backends)*2+2)
+	groups = append(groups, st.InUseBy, inUse[st.Name])
+	for _, b := range st.Backends {
+		groups = append(groups, b.InUseBy, inUse[b.Name])
+	}
+	return mergeUniqueSorted(groups...)
+}
+
+func (f *Fake) commitStorageLocked(next map[string]model.StorageProviderState) error {
+	liveInUse := f.storageInUseLocked()
+	for _, name := range slices.Sorted(maps.Keys(f.storage)) {
+		liveProv := f.storage[name]
+		nextProv, keep := next[name]
+		if !keep {
+			if refs := providerInUseRefs(liveProv, liveInUse); len(refs) > 0 {
+				return fmt.Errorf("storage provider %q is still in use by %s", name, strings.Join(refs, ", "))
+			}
+			continue
+		}
+		wantBackends := map[string]bool{}
+		for _, b := range nextProv.Backends {
+			wantBackends[b.Name] = true
+		}
+		for _, lb := range liveProv.Backends {
+			if wantBackends[lb.Name] {
+				continue
+			}
+			if refs := backendInUseRefs(lb, liveInUse); len(refs) > 0 {
+				return fmt.Errorf("storage backend %q is still in use by %s", lb.Name, strings.Join(refs, ", "))
+			}
+		}
+	}
+	if len(next) == 0 {
+		f.storage = nil
+		return nil
+	}
+	replaced := make(map[string]model.StorageProviderState, len(next))
+	for k, v := range next {
+		st := v.Clone()
+		if prev, ok := f.storage[k]; ok {
+			st.InUseBy = slices.Clone(prev.InUseBy)
+			prevBackends := make(map[string][]string, len(prev.Backends))
+			for _, pb := range prev.Backends {
+				prevBackends[pb.Name] = pb.InUseBy
+			}
+			for i := range st.Backends {
+				st.Backends[i].InUseBy = slices.Clone(prevBackends[st.Backends[i].Name])
+			}
+		}
+		replaced[k] = st
+	}
+	f.storage = replaced
+	return nil
+}
+
 func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error {
 	if tell == nil {
 		tell = func(orchestrator.Progress) {}
 	}
 	err := f.begin(ctx, "ReconcileStorage")
 	caps := f.capabilitiesLocked()
-	had := maps.Clone(f.storage)
+	had := make(map[string]model.StorageProviderState, len(f.storage))
+	for k, v := range f.storage {
+		had[k] = v.Clone()
+	}
 	inUse := f.storageInUseLocked()
 	f.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	next := map[string]model.StorageState{}
-	seen := map[string]bool{}
-	for _, b := range want.Backends {
-		if b.Name == "" || !slices.Contains(caps.StorageBackends, b.Name) {
-			return fmt.Errorf("storage backend %q isn't supported", b.Name)
-		}
-		if seen[b.Name] {
-			return fmt.Errorf("storage backend %q is listed more than once", b.Name)
-		}
-		seen[b.Name] = true
-		if b.Name == "local" {
-			continue
-		}
-		fsType := b.FS
-		hash := b.SecretHash
-		if b.Name == "hetzner" {
-			if fsType == "" {
-				fsType = "ext4"
-			}
-			if fsType != "ext4" && fsType != "xfs" {
-				return fmt.Errorf("%s storage filesystem %q isn't supported (expected ext4 or xfs)", b.Name, fsType)
-			}
-			if b.Endpoint != "" {
-				if len(b.Endpoint) > 2048 || strings.Contains(b.Endpoint, "@") || !strings.HasPrefix(b.Endpoint, "https://") {
-					return fmt.Errorf("%s storage endpoint is invalid", b.Name)
-				}
-				for _, r := range b.Endpoint {
-					if r < 0x21 || r > 0x7e {
-						return fmt.Errorf("%s storage endpoint is invalid", b.Name)
-					}
-				}
-				u, uerr := url.Parse(b.Endpoint)
-				if uerr != nil || u.Scheme != "https" || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
-					return fmt.Errorf("%s storage endpoint is invalid", b.Name)
-				}
-			}
-			if b.CA != "" {
-				if b.Endpoint == "" {
-					return fmt.Errorf("%s storage CA requires endpoint", b.Name)
-				}
-				pool := x509.NewCertPool()
-				if !pool.AppendCertsFromPEM([]byte(b.CA)) {
-					return fmt.Errorf("%s storage CA has no valid PEM certificates", b.Name)
-				}
-			}
-			tok := b.Credentials["token"]
-			if tok == "" {
-				return fmt.Errorf("%s storage backend requires a token", b.Name)
-			}
-			if hash == "" {
-				hash = model.StorageSecretHash(tok)
-			}
-			if !model.IsOCITag(b.Version) {
-				return fmt.Errorf("%s storage version %q is invalid", b.Name, b.Version)
-			}
-		}
-		next[b.Name] = model.StorageState{
-			Name:       b.Name,
-			Version:    b.Version,
-			FS:         fsType,
-			Endpoint:   b.Endpoint,
-			CA:         b.CA,
-			SecretHash: hash,
-			Ready:      true,
+
+	specByName := make(map[string]model.StorageProviderSpec, len(caps.StorageProviders))
+	builtInNames := map[string]bool{}
+	for _, sp := range caps.StorageProviders {
+		specByName[sp.Name] = sp
+		if sp.BuiltIn {
+			builtInNames[sp.Name] = true
 		}
 	}
-	if want.Default != "" {
-		if want.Default == "local" {
-			if !slices.Contains(caps.StorageBackends, "local") {
-				return fmt.Errorf("storage backend %q isn't supported", want.Default)
+
+	next := map[string]model.StorageProviderState{}
+	seenProviders := map[string]bool{}
+	seenBackends := map[string]bool{}
+	for _, p := range want.Providers {
+		sp, ok := specByName[p.Name]
+		if p.Name == "" || !ok {
+			return fmt.Errorf("storage provider %q isn't supported", p.Name)
+		}
+		if seenProviders[p.Name] {
+			return fmt.Errorf("storage provider %q is listed more than once", p.Name)
+		}
+		seenProviders[p.Name] = true
+		if sp.BuiltIn {
+			if p.Version != "" {
+				return fmt.Errorf("built-in storage provider %q does not accept a version", p.Name)
 			}
-		} else if _, ok := next[want.Default]; !ok {
+			if len(p.Options) > 0 || len(p.Credentials) > 0 {
+				return fmt.Errorf("built-in storage provider %q does not accept options or credentials", p.Name)
+			}
+			for _, b := range p.Backends {
+				if b.Name != p.Name || len(b.Options) > 0 {
+					return fmt.Errorf("built-in storage provider %q cannot configure backend %q", p.Name, b.Name)
+				}
+			}
+			continue
+		}
+		if sp.Versioned {
+			if !model.IsOCITag(p.Version) {
+				return fmt.Errorf("storage provider %q version %q is invalid", p.Name, p.Version)
+			}
+		} else if p.Version != "" {
+			return fmt.Errorf("storage provider %q does not accept a version", p.Name)
+		}
+		effProvOpts, err := validateOptionsAgainstSpecs("storage provider "+p.Name, p.Options, sp.ProviderOptions, nil)
+		if err != nil {
+			return err
+		}
+		credSpecs := make(map[string]model.StorageCredentialSpec, len(sp.Credentials))
+		for _, cs := range sp.Credentials {
+			credSpecs[cs.Name] = cs
+		}
+		for _, k := range slices.Sorted(maps.Keys(p.Credentials)) {
+			if _, ok := credSpecs[k]; !ok {
+				return fmt.Errorf("storage provider %q: unknown credential %q", p.Name, k)
+			}
+		}
+		for _, cs := range sp.Credentials {
+			if cs.Required && p.Credentials[cs.Name] == "" {
+				return fmt.Errorf("storage provider %q requires credential %q", p.Name, cs.Name)
+			}
+		}
+		hash := model.StorageSecretHash(p.Credentials)
+		if p.SecretHash != "" && p.SecretHash != hash {
+			return fmt.Errorf("storage provider %q secret hash does not match credentials", p.Name)
+		}
+		if len(p.Backends) == 0 {
+			return fmt.Errorf("storage provider %q must declare at least one backend", p.Name)
+		}
+		backends := make([]model.StorageBackendState, 0, len(p.Backends))
+		for _, b := range p.Backends {
+			if err := model.CheckName(b.Name); err != nil {
+				return fmt.Errorf("storage provider %q backend %q: %w", p.Name, b.Name, err)
+			}
+			if builtInNames[b.Name] || b.Name == "local" {
+				return fmt.Errorf("storage backend name %q is reserved", b.Name)
+			}
+			if seenBackends[b.Name] {
+				return fmt.Errorf("storage backend %q is declared more than once", b.Name)
+			}
+			seenBackends[b.Name] = true
+			effBOpts, err := validateOptionsAgainstSpecs(fmt.Sprintf("storage backend %s", b.Name), b.Options, sp.BackendOptions, effProvOpts)
+			if err != nil {
+				return err
+			}
+			backends = append(backends, model.StorageBackendState{
+				Name:    b.Name,
+				Options: effBOpts,
+				Ready:   true,
+			})
+		}
+		slices.SortFunc(backends, func(a, b model.StorageBackendState) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+		next[p.Name] = model.StorageProviderState{
+			Name:       p.Name,
+			Version:    p.Version,
+			Options:    effProvOpts,
+			SecretHash: hash,
+			Ready:      true,
+			Backends:   backends,
+		}
+	}
+
+	if want.Default != "" {
+		if builtInNames[want.Default] {
+		} else if !seenBackends[want.Default] {
 			return fmt.Errorf("default storage backend %q isn't configured", want.Default)
 		}
 	}
+
 	var toRemove []string
 	for _, name := range slices.Sorted(maps.Keys(had)) {
-		if _, keep := next[name]; keep {
+		liveProv := had[name]
+		nextProv, keep := next[name]
+		if !keep {
+			if refs := providerInUseRefs(liveProv, inUse); len(refs) > 0 {
+				return fmt.Errorf("storage provider %q is still in use by %s", name, strings.Join(refs, ", "))
+			}
+			toRemove = append(toRemove, name)
 			continue
 		}
-		if refs := inUse[name]; len(refs) > 0 {
-			slices.Sort(refs)
-			return fmt.Errorf("storage backend %q is still in use by %s", name, strings.Join(refs, ", "))
+		wantBackends := map[string]bool{}
+		for _, b := range nextProv.Backends {
+			wantBackends[b.Name] = true
 		}
-		toRemove = append(toRemove, name)
+		for _, lb := range liveProv.Backends {
+			if wantBackends[lb.Name] {
+				continue
+			}
+			if refs := backendInUseRefs(lb, inUse); len(refs) > 0 {
+				return fmt.Errorf("storage backend %q is still in use by %s", lb.Name, strings.Join(refs, ", "))
+			}
+		}
 	}
 	toApply := slices.Sorted(maps.Keys(next))
 
-	if len(toRemove) > 0 {
-		tell(orchestrator.Progress{Step: orchestrator.Removing})
-		for _, name := range toRemove {
-			tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removing"})
-		}
-		if ctx.Err() != nil {
-			for _, name := range toRemove {
-				tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removing", Outcome: orchestrator.Failed})
-			}
-			return context.Cause(ctx)
-		}
-		f.mu.Lock()
-		liveInUse := f.storageInUseLocked()
-		for _, name := range toRemove {
-			if refs := liveInUse[name]; len(refs) > 0 {
-				f.mu.Unlock()
-				for _, r := range toRemove {
-					tell(orchestrator.Progress{Step: orchestrator.Removing, Item: r, State: "removing", Outcome: orchestrator.Failed})
-				}
-				return fmt.Errorf("storage backend %q is still in use by %s", name, strings.Join(refs, ", "))
-			}
-		}
-		if len(toApply) == 0 {
-			f.storage = nil
-		} else {
-			for _, name := range toRemove {
-				delete(f.storage, name)
-			}
-		}
-		f.mu.Unlock()
-		for _, name := range toRemove {
-			tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removed", Outcome: orchestrator.Done})
-		}
-	}
 	if len(toApply) > 0 {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
 		tell(orchestrator.Progress{Step: orchestrator.Applying})
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
@@ -1416,11 +1590,46 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 			}
 			return context.Cause(ctx)
 		}
-		f.mu.Lock()
-		f.storage = maps.Clone(next)
-		f.mu.Unlock()
+		if len(toRemove) == 0 {
+			f.mu.Lock()
+			commitErr := f.commitStorageLocked(next)
+			f.mu.Unlock()
+			if commitErr != nil {
+				for _, a := range toApply {
+					tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: a, State: "starting", Outcome: orchestrator.Failed})
+				}
+				return commitErr
+			}
+		}
 		for _, name := range toApply {
 			tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: name, State: "ready", Outcome: orchestrator.Done})
+		}
+	}
+	if len(toRemove) > 0 {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		tell(orchestrator.Progress{Step: orchestrator.Removing})
+		for _, name := range toRemove {
+			tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removing"})
+		}
+		if ctx.Err() != nil {
+			for _, name := range toRemove {
+				tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removing", Outcome: orchestrator.Failed})
+			}
+			return context.Cause(ctx)
+		}
+		f.mu.Lock()
+		commitErr := f.commitStorageLocked(next)
+		f.mu.Unlock()
+		if commitErr != nil {
+			for _, r := range toRemove {
+				tell(orchestrator.Progress{Step: orchestrator.Removing, Item: r, State: "removing", Outcome: orchestrator.Failed})
+			}
+			return commitErr
+		}
+		for _, name := range toRemove {
+			tell(orchestrator.Progress{Step: orchestrator.Removing, Item: name, State: "removed", Outcome: orchestrator.Done})
 		}
 	}
 	return nil

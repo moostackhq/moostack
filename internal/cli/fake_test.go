@@ -42,6 +42,7 @@ import (
 	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 
 	"github.com/moostackhq/moostack/internal/buildinfo"
+	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
@@ -675,9 +676,91 @@ func imageArchiveOf(t testing.TB, size int64) ([]byte, string) {
 	return archive.Bytes(), digest.String()
 }
 
+func testCLIStorageProviders() []model.StorageProviderSpec {
+	return []model.StorageProviderSpec{
+		{
+			Name:    "local",
+			BuiltIn: true,
+			Volume: model.VolumeCapabilities{
+				Resize: model.ResizeNone,
+				Bounds: model.VolumeSizeBounds{DefaultSize: "1Gi"},
+			},
+		},
+		{
+			Name:      "hetzner",
+			Versioned: true,
+			ProviderOptions: []model.StorageOptionSpec{
+				{Name: "endpoint", Kind: model.StorageOptionURL},
+				{Name: "ca", Kind: model.StorageOptionPEM, RequiresOption: "endpoint"},
+			},
+			BackendOptions: []model.StorageOptionSpec{
+				{Name: "fs", Kind: model.StorageOptionEnum, Default: "ext4", Allowed: []string{"ext4", "xfs"}},
+			},
+			Credentials: []model.StorageCredentialSpec{
+				{Name: "token", DefaultSecretKey: "HCLOUD_TOKEN", Required: true},
+			},
+			Volume: model.VolumeCapabilities{
+				Movable: true,
+				Resize:  model.ResizeOnline,
+				Bounds: model.VolumeSizeBounds{
+					DefaultSize: "10Gi",
+					MinUnits:    10,
+					MaxUnits:    10000,
+					UnitRule:    model.SizeUnitGBOrGiB,
+				},
+			},
+		},
+	}
+}
+
+func testHetznerProviderSpec() model.StorageProviderSpec {
+	return testCLIStorageProviders()[1]
+}
+
+func testSetHetznerStorage(t testing.TB, d *clusterdir.Dir, fs string, makeDefault bool) {
+	t.Helper()
+	def := ""
+	if makeDefault {
+		def = "hetzner"
+	}
+	var backOpts map[string]string
+	if fs != "" {
+		backOpts = map[string]string{"fs": fs}
+	}
+	if err := d.SetStorageProvider("hetzner", clusterdir.StorageProviderEdit{
+		Credentials:    map[string]string{"token": "${secrets.HCLOUD_TOKEN}"},
+		BackendOptions: backOpts,
+	}, testHetznerProviderSpec(), def); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testHetznerState(fs, secretHash, version string, ready bool) model.StorageProviderState {
+	return model.StorageProviderState{
+		Name:       "hetzner",
+		Version:    version,
+		SecretHash: secretHash,
+		Ready:      ready,
+		Backends: []model.StorageBackendState{{
+			Name:    "hetzner",
+			Options: map[string]string{"fs": fs},
+			Ready:   ready,
+		}},
+	}
+}
+
 func newFakeCluster(t testing.TB) *fakeCluster {
 	c := &fakeCluster{t: t, hosts: map[string]*fakeNode{}, nodes: map[string]fakeClusterNode{}, apps: map[string]map[string]bool{}, dns: map[string][]netip.Addr{}, refuses: map[string]bool{}, silent: map[string]bool{}}
-	c.orch = &fakeOrchestrator{Fake: &orchestratortest.Fake{Volumes: map[string][]string{}}, c: c, deployed: map[string]model.App{}, added: map[string]model.Node{}, removals: map[string]orchestrator.RemoveOptions{}}
+	c.orch = &fakeOrchestrator{
+		Fake: &orchestratortest.Fake{
+			Volumes: map[string][]string{},
+			Supported: &orchestrator.Capabilities{
+				MetricsServer:    true,
+				StorageProviders: testCLIStorageProviders(),
+			},
+		},
+		c: c, deployed: map[string]model.App{}, added: map[string]model.Node{}, removals: map[string]orchestrator.RemoveOptions{},
+	}
 	reg := c.startMTLSRegistry(ggcrregistry.New(ggcrregistry.Logger(log.New(io.Discard, "", 0))))
 	c.registry = reg.Listener.Addr().String()
 

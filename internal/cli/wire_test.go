@@ -315,6 +315,10 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeClaimList","items":[]}`)
 		case "/api/v1/persistentvolumes":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeList","items":[]}`)
+		case "/apis/storage.k8s.io/v1/storageclasses":
+			io.WriteString(w, `{"apiVersion":"storage.k8s.io/v1","kind":"StorageClassList","items":[]}`)
+		case "/apis/storage.k8s.io/v1/volumeattachments":
+			io.WriteString(w, `{"apiVersion":"storage.k8s.io/v1","kind":"VolumeAttachmentList","items":[]}`)
 		case "/apis/apps/v1/namespaces/moostack-system/deployments/console":
 			io.WriteString(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1,"labels":{"app.kubernetes.io/managed-by":"moostack","app.kubernetes.io/part-of":"moostack","app.kubernetes.io/name":"console","app.kubernetes.io/version":"dev"}},"spec":{"template":{"spec":{"containers":[{"name":"console","image":"moostack.local/moostack-system/console@sha256:0000000000000000000000000000000000000000000000000000000000000000"}]}}},"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1}}`)
 		default:

@@ -246,7 +246,8 @@ func TestReconcileACMEAndClusterStateAgainstRealAPIServer(t *testing.T) {
 	if st.Domain != "realapi.example.test" {
 		t.Errorf("ClusterState().Domain = %q, want realapi.example.test", st.Domain)
 	}
-	if !reflect.DeepEqual(st.Storage, []model.StorageState{{Name: "local", Ready: true}}) {
+	wantLocal := []model.StorageProviderState{{Name: "local", Ready: true, Backends: []model.StorageBackendState{{Name: "local", Ready: true}}}}
+	if !reflect.DeepEqual(st.Storage, wantLocal) {
 		t.Errorf("ClusterState().Storage = %+v, want [local]", st.Storage)
 	}
 
@@ -291,20 +292,18 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		_ = b.ReconcileStorage(ctx, model.StorageConfig{
-			Default:  "local",
-			Backends: []model.StorageBackend{{Name: "local"}},
+			Default: "local",
 		}, nil)
 	})
 
 	cfg1 := model.StorageConfig{
 		Default: "hetzner",
-		Backends: []model.StorageBackend{
-			{Name: "local"},
+		Providers: []model.StorageProvider{
 			{
 				Name:        "hetzner",
-				FS:          "ext4",
 				Credentials: map[string]string{"token": "hc_real_api_token_1"},
 				Version:     testHCloudCSIVersion,
+				Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "ext4"}}},
 			},
 		},
 	}
@@ -315,12 +314,12 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 		t.Fatalf("ReconcileStorage(idempotent): %v", err)
 	}
 
-	sc, err := admin.StorageV1().StorageClasses().Get(within(t, time.Minute), "hcloud-volumes", metav1.GetOptions{})
+	sc, err := admin.StorageV1().StorageClasses().Get(within(t, time.Minute), "hetzner", metav1.GetOptions{})
 	if err != nil {
-		t.Fatalf("Get StorageClass/hcloud-volumes: %v", err)
+		t.Fatalf("Get StorageClass/hetzner: %v", err)
 	}
 	if _, hasDefault := sc.Annotations["storageclass.kubernetes.io/is-default-class"]; hasDefault {
-		t.Errorf("StorageClass/hcloud-volumes set is-default-class: %v", sc.Annotations)
+		t.Errorf("StorageClass/hetzner set is-default-class: %v", sc.Annotations)
 	}
 	if sc.Parameters["fsType"] != "ext4" {
 		t.Errorf("fsType = %q, want ext4", sc.Parameters["fsType"])
@@ -328,22 +327,21 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 
 	cfg2 := model.StorageConfig{
 		Default: "hetzner",
-		Backends: []model.StorageBackend{
-			{Name: "local"},
+		Providers: []model.StorageProvider{
 			{
 				Name:        "hetzner",
-				FS:          "xfs",
 				Credentials: map[string]string{"token": "hc_real_api_token_2"},
 				Version:     testHCloudCSIVersion,
+				Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "xfs"}}},
 			},
 		},
 	}
 	if err := b.ReconcileStorage(within(t, time.Minute), cfg2, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("ReconcileStorage(xfs+rotate): %v", err)
 	}
-	sc2, err := admin.StorageV1().StorageClasses().Get(within(t, time.Minute), "hcloud-volumes", metav1.GetOptions{})
+	sc2, err := admin.StorageV1().StorageClasses().Get(within(t, time.Minute), "hetzner", metav1.GetOptions{})
 	if err != nil {
-		t.Fatalf("Get StorageClass/hcloud-volumes after xfs update: %v", err)
+		t.Fatalf("Get StorageClass/hetzner after xfs update: %v", err)
 	}
 	if sc2.UID == sc.UID || sc2.Parameters["fsType"] != "xfs" {
 		t.Errorf("StorageClass not replaced cleanly: oldUID=%s newUID=%s fsType=%q", sc.UID, sc2.UID, sc2.Parameters["fsType"])
@@ -353,8 +351,8 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClusterState: %v", err)
 	}
-	hi := slices.IndexFunc(st.Storage, func(x model.StorageState) bool { return x.Name == "hetzner" })
-	if hi < 0 || !st.Storage[hi].Ready || st.Storage[hi].FS != "xfs" || st.Storage[hi].SecretHash != model.StorageSecretHash("hc_real_api_token_2") {
+	hi := slices.IndexFunc(st.Storage, func(x model.StorageProviderState) bool { return x.Name == "hetzner" })
+	if hi < 0 || !st.Storage[hi].Ready || len(st.Storage[hi].Backends) != 1 || st.Storage[hi].Backends[0].Options["fs"] != "xfs" || st.Storage[hi].SecretHash != model.StorageSecretHash(map[string]string{"token": "hc_real_api_token_2"}) {
 		t.Fatalf("ClusterState hetzner = %+v", st.Storage)
 	}
 
@@ -365,7 +363,7 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 	t.Cleanup(func() {
 		_ = admin.CoreV1().Namespaces().Delete(context.Background(), nsName, metav1.DeleteOptions{})
 	})
-	scName := "hcloud-volumes"
+	scName := "hetzner"
 	if _, err := admin.CoreV1().PersistentVolumeClaims(nsName).Create(within(t, time.Minute), &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "uploads",
@@ -387,8 +385,7 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 	}
 
 	if err := b.ReconcileStorage(within(t, time.Minute), model.StorageConfig{
-		Default:  "local",
-		Backends: []model.StorageBackend{{Name: "local"}},
+		Default: "local",
 	}, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), "acme/prod/web/uploads") {
 		t.Fatalf("disable while PVC in use = %v, want acme/prod/web/uploads refusal", err)
 	}
@@ -413,13 +410,12 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 		t.Fatalf("ConfigMap/cluster-storage-hetzner-state missing before disable: %v", err)
 	}
 	if err := b.ReconcileStorage(within(t, time.Minute), model.StorageConfig{
-		Default:  "local",
-		Backends: []model.StorageBackend{{Name: "local"}},
+		Default: "local",
 	}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("ReconcileStorage(disable): %v", err)
 	}
-	if _, err := admin.StorageV1().StorageClasses().Get(ctx, "hcloud-volumes", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("StorageClass/hcloud-volumes still exists: %v", err)
+	if _, err := admin.StorageV1().StorageClasses().Get(ctx, "hetzner", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("StorageClass/hetzner still exists: %v", err)
 	}
 	if _, err := admin.CoreV1().Secrets("kube-system").Get(ctx, "hcloud-csi-token", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("Secret/hcloud-csi-token still exists: %v", err)
@@ -495,20 +491,24 @@ func TestPVCExplicitStorageClassAndOnlineResizeAgainstRealAPIServer(t *testing.T
 		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		_ = admin.CoreV1().PersistentVolumeClaims(nsName).Delete(cctx, "hcdata", metav1.DeleteOptions{})
-		_ = b.ReconcileStorage(cctx, model.StorageConfig{Default: "local", Backends: []model.StorageBackend{{Name: "local"}}}, nil)
+		_ = b.ReconcileStorage(cctx, model.StorageConfig{Default: "local"}, nil)
 	})
 
 	if err := b.ReconcileStorage(ctx, model.StorageConfig{
 		Default: "local",
-		Backends: []model.StorageBackend{
-			{Name: "local"},
-			{Name: "hetzner", FS: "ext4", Credentials: map[string]string{"token": "hc_real_resize_token"}, Version: testHCloudCSIVersion},
+		Providers: []model.StorageProvider{
+			{
+				Name:        "hetzner",
+				Credentials: map[string]string{"token": "hc_real_resize_token"},
+				Version:     testHCloudCSIVersion,
+				Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "ext4"}}},
+			},
 		},
 	}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("ReconcileStorage(enable hetzner): %v", err)
 	}
 
-	scName := "hcloud-volumes"
+	scName := "hetzner"
 	if _, err := admin.CoreV1().PersistentVolumeClaims(nsName).Create(ctx, &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   "hcdata",

@@ -15,6 +15,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/strictyaml"
 )
 
@@ -35,7 +36,30 @@ type Node struct {
 type State struct {
 	Engine     Engine
 	Components Components
+	Storage    map[string]string `yaml:"storage,omitempty"`
 	Nodes      []Node
+}
+
+type stateStorageMap map[string]strictString
+
+func (m *stateStorageMap) UnmarshalYAML(value *yaml.Node) error {
+	v := aliased(value)
+	if v == nil || (v.Kind == yaml.ScalarNode && v.Tag == "!!null") {
+		*m = nil
+		return nil
+	}
+	if v.Kind != yaml.MappingNode {
+		return yamlLineError(value.Line, "expected a YAML mapping")
+	}
+	if err := checkStringMapKeys(value, map[*yaml.Node]struct{}{}); err != nil {
+		return err
+	}
+	var raw map[string]strictString
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*m = raw
+	return nil
 }
 
 type stateNodeFile struct {
@@ -53,6 +77,7 @@ type stateFile struct {
 	Version    yaml.Node                 `yaml:"version"`
 	Engine     *engineFile               `yaml:"engine"`
 	Components *componentsFile           `yaml:"components"`
+	Storage    stateStorageMap           `yaml:"storage"`
 	Nodes      map[string]*stateNodeFile `yaml:"nodes"`
 }
 
@@ -96,11 +121,36 @@ func checkStateNode(n Node) error {
 	return nil
 }
 
+func checkStateStorage(storage map[string]string) (map[string]string, error) {
+	if len(storage) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(storage))
+	for _, prov := range slices.Sorted(maps.Keys(storage)) {
+		if prov == builtinLocalStorage {
+			return nil, fmt.Errorf("storage: %q is reserved for built-in local storage", builtinLocalStorage)
+		}
+		if err := CheckName(prov); err != nil {
+			return nil, fmt.Errorf("storage: %w", err)
+		}
+		ver := storage[prov]
+		if !defaults.IsValidVersion(ver) {
+			return nil, fmt.Errorf("storage: %s: %q is not a valid version", prov, clipVersionForError(ver))
+		}
+		out[prov] = ver
+	}
+	return out, nil
+}
+
 func checkState(s State) (State, error) {
 	if err := checkEngine(s.Engine); err != nil {
 		return State{}, err
 	}
 	comps, err := checkStateComponents(s.Components)
+	if err != nil {
+		return State{}, err
+	}
+	storage, err := checkStateStorage(s.Storage)
 	if err != nil {
 		return State{}, err
 	}
@@ -129,7 +179,7 @@ func checkState(s State) (State, error) {
 		return State{}, errors.New("nodes: only one node may set control_plane: true")
 	}
 	sortStateNodes(out)
-	return State{Engine: s.Engine, Components: comps, Nodes: out}, nil
+	return State{Engine: s.Engine, Components: comps, Storage: storage, Nodes: out}, nil
 }
 
 func parseState(data []byte) (State, error) {
@@ -153,6 +203,16 @@ func parseState(data []byte) (State, error) {
 			return State{}, err
 		}
 		s.Components = comps
+	}
+	if len(f.Storage) > 0 {
+		s.Storage = make(map[string]string, len(f.Storage))
+		for _, prov := range slices.Sorted(maps.Keys(f.Storage)) {
+			sv := f.Storage[prov]
+			if !sv.set || sv.value == "" {
+				return State{}, fmt.Errorf("storage: %s: must not be empty", prov)
+			}
+			s.Storage[prov] = sv.value
+		}
 	}
 	if len(f.Nodes) == 0 {
 		return State{}, errors.New("nodes: at least one node is required")
@@ -211,6 +271,13 @@ func marshalState(s State) ([]byte, error) {
 	mapAppend(root, "engine", engineNode(s.Engine))
 	if !s.Components.IsZero() {
 		mapAppend(root, "components", componentsNode(s.Components))
+	}
+	if len(s.Storage) > 0 {
+		sm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		for _, prov := range slices.Sorted(maps.Keys(s.Storage)) {
+			mapAppend(sm, prov, stringNode(s.Storage[prov]))
+		}
+		mapAppend(root, "storage", sm)
 	}
 	nm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	for _, n := range s.Nodes {

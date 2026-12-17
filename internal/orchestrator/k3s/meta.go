@@ -65,17 +65,9 @@ const (
 )
 
 const (
-	hcloudCSINamespace      = kubeSystemNamespace
-	hcloudCSIStorageBackend = "hetzner"
-	hcloudStorageClass      = "hcloud-volumes"
-	hcloudCSIDriverName     = "csi.hetzner.cloud"
-	hcloudSecretName        = "hcloud-csi-token"
-	hcloudCAConfigMapName   = "hcloud-csi-ca"
-	hcloudControllerName    = "hcloud-csi-controller"
-	hcloudNodeName          = "hcloud-csi-node"
-	hcloudStorageStateName  = "cluster-storage-hetzner-state"
-	localStorageBackend     = "local"
-	localStorageClass       = "local-path"
+	localStorageBackend = "local"
+	localStorageClass   = "local-path"
+	csiNamespace        = kubeSystemNamespace
 )
 
 const (
@@ -86,30 +78,30 @@ const (
 	partTraefik         = "traefik"
 	partCertManager     = "cert-manager"
 	partMetricsServer   = "metrics-server"
-	partHCloudCSI       = "hcloud-csi"
 	componentHost       = "host"
 	componentController = "controller"
 	componentNode       = "node"
 )
 
 const (
-	managedByLabel    = "app.kubernetes.io/managed-by"
-	managedByValue    = "moostack"
-	partOfLabel       = "app.kubernetes.io/part-of"
-	partOfValue       = "moostack"
-	nameLabel         = "app.kubernetes.io/name"
-	componentLabel    = "app.kubernetes.io/component"
-	versionLabel      = "app.kubernetes.io/version"
-	projectLabel      = "moostack.dev/project"
-	environmentLabel  = "moostack.dev/environment"
-	appLabel          = "moostack.dev/app"
-	containerLabel    = "moostack.dev/container"
-	cronLabel         = "moostack.dev/cron"
-	routeLabel        = "moostack.dev/route"
-	defaultHostLabel  = "moostack.dev/default-host"
-	defaultHostsLabel = "moostack.dev/default-hosts"
-	featureLabel      = "moostack.dev/feature"
-	storageLabel      = "moostack.dev/storage"
+	managedByLabel      = "app.kubernetes.io/managed-by"
+	managedByValue      = "moostack"
+	partOfLabel         = "app.kubernetes.io/part-of"
+	partOfValue         = "moostack"
+	nameLabel           = "app.kubernetes.io/name"
+	componentLabel      = "app.kubernetes.io/component"
+	versionLabel        = "app.kubernetes.io/version"
+	projectLabel        = "moostack.dev/project"
+	environmentLabel    = "moostack.dev/environment"
+	appLabel            = "moostack.dev/app"
+	containerLabel      = "moostack.dev/container"
+	cronLabel           = "moostack.dev/cron"
+	routeLabel          = "moostack.dev/route"
+	defaultHostLabel    = "moostack.dev/default-host"
+	defaultHostsLabel   = "moostack.dev/default-hosts"
+	featureLabel        = "moostack.dev/feature"
+	storageLabel        = "moostack.dev/storage"
+	storageBackendLabel = "moostack.dev/storage-backend"
 )
 
 const (
@@ -346,14 +338,38 @@ func metricsServerAggregatedRoleLabels(version string) map[string]any {
 	return m
 }
 
-func storageLabels(name, backend, component string) map[string]any {
-	m := systemLabels(name, component)
-	m[storageLabel] = backend
+func storageStateName(provider string) string {
+	return "cluster-storage-" + provider + "-state"
+}
+
+func storageClassName(backend string) string {
+	if backend == "" || backend == localStorageBackend {
+		return localStorageClass
+	}
+	return backend
+}
+
+func storageBackendOfClass(sc string) string {
+	if sc == "" || sc == localStorageClass {
+		return localStorageBackend
+	}
+	return sc
+}
+
+func storageLabels(partName, provider, component string) map[string]any {
+	m := systemLabels(partName, component)
+	m[storageLabel] = provider
 	return m
 }
 
-func versionedStorageLabels(name, backend, component, version string) map[string]any {
-	return withVersion(storageLabels(name, backend, component), version)
+func versionedStorageLabels(partName, provider, component, version string) map[string]any {
+	return withVersion(storageLabels(partName, provider, component), version)
+}
+
+func storageClassLabels(partName, provider, backend, version string) map[string]any {
+	m := versionedStorageLabels(partName, provider, "", version)
+	m[storageBackendLabel] = backend
+	return m
 }
 
 func issuerLabels(issuerName string) map[string]any {
@@ -387,26 +403,22 @@ func metricsServerSelector() map[string]any {
 	}
 }
 
-func hcloudCSIControllerSelector() map[string]any {
+func csiWorkloadSelector(partName, component string) map[string]any {
 	return map[string]any{
-		nameLabel:      partHCloudCSI,
-		componentLabel: componentController,
+		nameLabel:      partName,
+		componentLabel: component,
 	}
 }
 
-func hcloudCSIControllerPodSelectorString() string {
-	return selectorString(storageLabels(partHCloudCSI, hcloudCSIStorageBackend, componentController))
+func csiPodSelectorString(partName, provider, component string) string {
+	return selectorString(storageLabels(partName, provider, component))
 }
 
-func hcloudCSINodeSelector() map[string]any {
-	return map[string]any{
-		nameLabel:      partHCloudCSI,
-		componentLabel: componentNode,
-	}
-}
-
-func hcloudCSINodePodSelectorString() string {
-	return selectorString(storageLabels(partHCloudCSI, hcloudCSIStorageBackend, componentNode))
+func storageProviderSelectorString(provider string) string {
+	return selectorString(map[string]any{
+		managedByLabel: managedByValue,
+		storageLabel:   provider,
+	})
 }
 
 func traefikPeerSelector() map[string]any {

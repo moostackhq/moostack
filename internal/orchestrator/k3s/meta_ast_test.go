@@ -224,3 +224,180 @@ func TestAllAutoDeployFileCallsUseRegisteredManifestConstants(t *testing.T) {
 		t.Fatal("expected at least one autoDeployFile call outside meta.go")
 	}
 }
+
+func TestK3sStorageProviderIsolation(t *testing.T) {
+	t.Parallel()
+	providerTerms := map[string][]string{
+		"hetzner":      {"hetzner", "hcloud"},
+		"digitalocean": {"digitalocean"},
+		"linode":       {"linode"},
+		"vultr":        {"vultr"},
+		"scaleway":     {"scaleway"},
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading package directory: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(".", name))
+		if err != nil {
+			t.Fatalf("reading %s: %v", name, err)
+		}
+		if name == "storage.go" {
+			file, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+			if err != nil {
+				t.Fatalf("parsing storage.go: %v", err)
+			}
+			var regStart, regEnd int
+			for _, decl := range file.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok || len(vs.Names) == 0 || vs.Names[0].Name != "registeredStorageDrivers" {
+						continue
+					}
+					regStart = fset.Position(gd.Pos()).Line
+					regEnd = fset.Position(gd.End()).Line
+				}
+			}
+			if regStart == 0 {
+				t.Fatal("storage.go missing registeredStorageDrivers declaration")
+			}
+			for i, line := range strings.Split(string(src), "\n") {
+				lineNum := i + 1
+				if lineNum >= regStart && lineNum <= regEnd {
+					continue
+				}
+				lower := strings.ToLower(line)
+				for prov, terms := range providerTerms {
+					for _, term := range terms {
+						if strings.Contains(lower, term) {
+							t.Errorf("storage.go:%d references provider %s term %q outside registeredStorageDrivers", lineNum, prov, term)
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		ownProvider := ""
+		if trimmed, ok := strings.CutPrefix(name, "storage_"); ok {
+			ownProvider = strings.TrimSuffix(trimmed, ".go")
+		}
+		lower := strings.ToLower(string(src))
+		for prov, terms := range providerTerms {
+			if prov == ownProvider {
+				continue
+			}
+			for _, term := range terms {
+				if strings.Contains(lower, term) {
+					t.Errorf("%s references provider %s term %q (allowed only in storage_%s.go and storage.go registry)", name, prov, term, prov)
+				}
+			}
+		}
+	}
+}
+
+func scanFileForDriversWrites(fset *token.FileSet, name string, file *ast.File) []string {
+	var violations []string
+	var selectorWritesDrivers func(ast.Expr) bool
+	selectorWritesDrivers = func(e ast.Expr) bool {
+		switch x := e.(type) {
+		case *ast.SelectorExpr:
+			return x.Sel.Name == "drivers" || selectorWritesDrivers(x.X)
+		case *ast.IndexExpr:
+			return selectorWritesDrivers(x.X)
+		case *ast.ParenExpr:
+			return selectorWritesDrivers(x.X)
+		default:
+			return false
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				if selectorWritesDrivers(lhs) {
+					pos := fset.Position(lhs.Pos())
+					violations = append(violations, name+":"+strconv.Itoa(pos.Line)+": assigns Backend.drivers outside tests")
+				}
+			}
+		case *ast.KeyValueExpr:
+			if ident, ok := node.Key.(*ast.Ident); ok && ident.Name == "drivers" {
+				pos := fset.Position(node.Pos())
+				violations = append(violations, name+":"+strconv.Itoa(pos.Line)+": initializes Backend.drivers outside tests")
+			}
+		}
+		return true
+	})
+	return violations
+}
+
+func TestNoProductionWritesToBackendDrivers(t *testing.T) {
+	t.Parallel()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading package directory: %v", err)
+	}
+	fset := token.NewFileSet()
+	scanned := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		scanned++
+		file, err := parser.ParseFile(fset, filepath.Join(".", name), nil, 0)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", name, err)
+		}
+		for _, v := range scanFileForDriversWrites(fset, name, file) {
+			t.Error(v)
+		}
+	}
+	if scanned == 0 {
+		t.Fatal("AST enforcement test scanned zero files")
+	}
+}
+
+func TestBackendDriversWriteDetectorCatchesMutations(t *testing.T) {
+	t.Parallel()
+	bad := map[string]string{
+		"direct field assignment":   `package k3s; func f(b *Backend) { b.drivers = nil }`,
+		"indexed element mutation":  `package k3s; func f(b *Backend) { b.drivers[0] = nil }`,
+		"composite literal drivers": `package k3s; func f() *Backend { return &Backend{drivers: nil} }`,
+	}
+	for name, src := range bad {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "probe.go", src, 0)
+			if err != nil {
+				t.Fatalf("parsing probe %s: %v", name, err)
+			}
+			if got := scanFileForDriversWrites(fset, "probe.go", file); len(got) == 0 {
+				t.Errorf("detector missed %s: %s", name, src)
+			}
+		})
+	}
+	t.Run("read-only access allowed", func(t *testing.T) {
+		t.Parallel()
+		fset := token.NewFileSet()
+		src := `package k3s; func f(b *Backend) int { src := b.drivers; return len(src) }`
+		file, err := parser.ParseFile(fset, "probe.go", src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := scanFileForDriversWrites(fset, "probe.go", file); len(got) != 0 {
+			t.Errorf("detector flagged read-only access: %v", got)
+		}
+	})
+}

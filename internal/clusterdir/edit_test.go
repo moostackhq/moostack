@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/model"
 )
 
 func TestCommentPreservingYAMLNodeEdits(t *testing.T) {
@@ -679,6 +680,44 @@ func FuzzCommentPreservingEditsRoundTrip(f *testing.F) {
 					t.Fatalf("RemoveDeclaredNode(%q): %v", nodeName, err)
 				}
 			}
+		}
+		spec := model.StorageProviderSpec{
+			Name:      "block",
+			Versioned: true,
+			BackendOptions: []model.StorageOptionSpec{
+				{Name: "fs", Kind: model.StorageOptionEnum, Default: "ext4", Allowed: []string{"ext4", "xfs"}},
+			},
+			Credentials: []model.StorageCredentialSpec{
+				{Name: "token", DefaultSecretKey: "BLOCK_TOKEN", Required: true},
+			},
+		}
+		fsType := "ext4"
+		if len(comment)%2 == 1 {
+			fsType = "xfs"
+		}
+		if err := d.SetStorageProvider("block", clusterdir.StorageProviderEdit{
+			Credentials:    map[string]string{"token": "${secrets.BLOCK_TOKEN}"},
+			BackendOptions: map[string]string{"fs": fsType},
+		}, spec, "block"); err != nil {
+			t.Fatalf("SetStorageProvider: %v", err)
+		}
+		if nodeName != "" && nodeName != "local" && nodeName != "block" && clusterdir.CheckName(nodeName) == nil {
+			if err := d.SetStorageBackend("block", nodeName, map[string]string{"fs": fsType}, spec, true); err != nil {
+				t.Fatalf("SetStorageBackend(%q): %v", nodeName, err)
+			}
+			if err := d.SetStorageDefault("local"); err != nil {
+				t.Fatalf("SetStorageDefault(local): %v", err)
+			}
+			if err := d.RemoveStorageBackend("block", nodeName); err != nil {
+				t.Fatalf("RemoveStorageBackend(%q): %v", nodeName, err)
+			}
+		} else {
+			if err := d.SetStorageDefault("local"); err != nil {
+				t.Fatalf("SetStorageDefault(local): %v", err)
+			}
+		}
+		if err := d.RemoveStorageProvider("block"); err != nil {
+			t.Fatalf("RemoveStorageProvider: %v", err)
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, "cluster.yaml"))
 		if err != nil {

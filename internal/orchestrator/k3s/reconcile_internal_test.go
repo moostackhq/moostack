@@ -133,6 +133,8 @@ func kindToResource(kind string) string {
 		return "services"
 	case "Deployment":
 		return "deployments"
+	case "StatefulSet":
+		return "statefulsets"
 	case "DaemonSet":
 		return "daemonsets"
 	case "ClusterRole":
@@ -204,6 +206,7 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/apis/apps/v1":
 		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"apps/v1","resources":[
 			{"name":"deployments","namespaced":true,"kind":"Deployment","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"statefulsets","namespaced":true,"kind":"StatefulSet","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"daemonsets","namespaced":true,"kind":"DaemonSet","verbs":["get","list","create","update","patch","delete"]}
 		]}`)
 		return
@@ -521,12 +524,21 @@ func TestCapabilitiesReportsMetricsServerAndLocalStorage(t *testing.T) {
 	if !caps.MetricsServer {
 		t.Error("Capabilities().MetricsServer = false, want true")
 	}
-	if !slices.Equal(caps.StorageBackends, []string{"local", "hetzner"}) {
-		t.Errorf("Capabilities().StorageBackends = %q, want [local hetzner]", caps.StorageBackends)
+	gotNames := make([]string, len(caps.StorageProviders))
+	for i, sp := range caps.StorageProviders {
+		gotNames[i] = sp.Name
 	}
-	caps.StorageBackends[0] = "mutated"
-	if again := b.Capabilities().StorageBackends; !slices.Equal(again, []string{"local", "hetzner"}) {
-		t.Errorf("Capabilities() aliased internal slice: %q", again)
+	if !slices.Equal(gotNames, []string{"hetzner", "local"}) {
+		t.Errorf("Capabilities().StorageProviders names = %q, want [hetzner local]", gotNames)
+	}
+	caps.StorageProviders[0].Name = "mutated"
+	again := b.Capabilities().StorageProviders
+	againNames := make([]string, len(again))
+	for i, sp := range again {
+		againNames[i] = sp.Name
+	}
+	if !slices.Equal(againNames, []string{"hetzner", "local"}) {
+		t.Errorf("Capabilities() aliased internal slice: %q", againNames)
 	}
 }
 
@@ -994,8 +1006,9 @@ func TestReconcileACMEPublicVsPrivateAndNoCertificateTouch(t *testing.T) {
 	if st.Domain != "prod.example.test" {
 		t.Errorf("ClusterState().Domain = %q, want prod.example.test", st.Domain)
 	}
-	if !reflect.DeepEqual(st.Storage, []model.StorageState{{Name: "local", Ready: true}}) {
-		t.Errorf("ClusterState().Storage = %+v, want [{Name:local Ready:true}]", st.Storage)
+	wantLocalStorage := []model.StorageProviderState{{Name: "local", Ready: true, Backends: []model.StorageBackendState{{Name: "local", Ready: true}}}}
+	if !reflect.DeepEqual(st.Storage, wantLocalStorage) {
+		t.Errorf("ClusterState().Storage = %+v, want %+v", st.Storage, wantLocalStorage)
 	}
 
 	if err := b.ReconcileACME(t.Context(), model.ACMEConfig{}, pubNodes, func(orchestrator.Progress) {}); err != nil {
@@ -1076,7 +1089,7 @@ func TestReconcileStorageLocalAndUnsupported(t *testing.T) {
 	for _, cfg := range []model.StorageConfig{
 		{},
 		{Default: "local"},
-		{Default: "local", Backends: []model.StorageBackend{{Name: "local"}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "local"}}},
 	} {
 		told := false
 		if err := b.ReconcileStorage(t.Context(), cfg, func(orchestrator.Progress) { told = true }); err != nil || told {
@@ -1084,18 +1097,18 @@ func TestReconcileStorageLocalAndUnsupported(t *testing.T) {
 		}
 	}
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
-		Default:  "s3",
-		Backends: []model.StorageBackend{{Name: "s3", Credentials: map[string]string{"token": "top-secret-token"}}},
+		Default:   "s3",
+		Providers: []model.StorageProvider{{Name: "s3", Credentials: map[string]string{"token": "top-secret-token"}, Backends: []model.StorageBackend{{Name: "s3"}}}},
 	}, func(orchestrator.Progress) {}); err == nil || strings.Contains(err.Error(), "top-secret-token") || strings.Contains(err.Error(), "HCLOUD_TOKEN") {
 		t.Errorf("ReconcileStorage(unsupported) = %v, want error without secret", err)
 	}
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
-		Backends: []model.StorageBackend{{Name: ""}},
+		Providers: []model.StorageProvider{{Name: ""}},
 	}, nil); err == nil {
 		t.Error("ReconcileStorage(empty name) succeeded, want error")
 	}
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
-		Backends: []model.StorageBackend{{Name: "local"}, {Name: "local"}},
+		Providers: []model.StorageProvider{{Name: "local"}, {Name: "local"}},
 	}, func(orchestrator.Progress) {}); err == nil {
 		t.Error("ReconcileStorage(duplicate local) succeeded, want error")
 	}
@@ -1118,7 +1131,8 @@ func TestClusterStateEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClusterState(empty): %v", err)
 	}
-	if st.Features.MetricsServer || st.ACME != (model.ACMEConfig{}) || st.Domain != "" || !reflect.DeepEqual(st.Storage, []model.StorageState{{Name: "local", Ready: true}}) {
+	wantLocal := []model.StorageProviderState{{Name: "local", Ready: true, Backends: []model.StorageBackendState{{Name: "local", Ready: true}}}}
+	if st.Features.MetricsServer || st.ACME != (model.ACMEConfig{}) || st.Domain != "" || !reflect.DeepEqual(st.Storage, wantLocal) {
 		t.Fatalf("ClusterState(empty) = %+v", st)
 	}
 

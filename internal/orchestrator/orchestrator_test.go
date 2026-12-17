@@ -196,10 +196,12 @@ func TestWithLockAndIsLockLost(t *testing.T) {
 
 func TestOrchestratorPortExposesClusterReconcileMethodsAndCapabilities(t *testing.T) {
 	caps := orchestrator.Capabilities{
-		MetricsServer:   true,
-		StorageBackends: []string{"local"},
+		MetricsServer: true,
+		StorageProviders: []model.StorageProviderSpec{
+			{Name: "local", BuiltIn: true},
+		},
 	}
-	if !caps.MetricsServer || !slices.Equal(caps.StorageBackends, []string{"local"}) {
+	if !caps.MetricsServer || len(caps.StorageProviders) != 1 || caps.StorageProviders[0].Name != "local" || !caps.StorageProviders[0].BuiltIn {
 		t.Fatalf("unexpected Capabilities: %+v", caps)
 	}
 
@@ -220,7 +222,11 @@ func TestOrchestratorPortIsProductFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	forbidden := []string{"k3s", "k8s", "kube", "kubectl", "kubernetes", "docker", "traefik", "hetzner", "hcloud", "cert-manager", "namespace"}
+	forbidden := []string{
+		"k3s", "k8s", "kube", "kubectl", "kubernetes", "docker", "traefik", "cert-manager", "namespace",
+		"hetzner", "hcloud", "digitalocean", "linode", "vultr", "scaleway",
+		"csi", "storageclass", "persistentvolume", "volumeattachment", "statefulset", "daemonset", "local-path",
+	}
 	fset := token.NewFileSet()
 	for _, e := range entries {
 		name := e.Name()

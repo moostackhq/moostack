@@ -497,6 +497,7 @@ spec:
               persistentVolumeClaim:
                 claimName: private
   schedule: '*/5 * * * *'
+  suspend: false
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -559,6 +560,7 @@ spec:
               persistentVolumeClaim:
                 claimName: private
   schedule: 0 3 * * 1
+  suspend: false
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress

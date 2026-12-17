@@ -1,19 +1,19 @@
 package k3s
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
-	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -22,46 +22,214 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
+type csiControllerKind int
+
 const (
-	hcloudDriverImageRepo    = "docker.io/hetznercloud/hcloud-csi-driver"
-	hcloudAttacherImage      = "registry.k8s.io/sig-storage/csi-attacher:v4.13.1"
-	hcloudResizerImage       = "registry.k8s.io/sig-storage/csi-resizer:v2.3.1"
-	hcloudProvisionerImage   = "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1"
-	hcloudRegistrarImage     = "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1"
-	hcloudLivenessProbeImage = "registry.k8s.io/sig-storage/livenessprobe:v2.20.1"
-	defaultHCloudEndpoint    = "https://api.hetzner.cloud/v1"
-	hcloudVerifyTimeout      = 30 * time.Second
+	csiControllerDeployment csiControllerKind = iota
+	csiControllerStatefulSet
 )
 
-func hcloudDriverImage(version string) string {
-	return hcloudDriverImageRepo + ":" + version
+type storageTeardownStage struct {
+	label           string
+	objs            []*unstructured.Unstructured
+	waitPodSelector string
 }
 
-func validateHCloudEndpoint(raw string) (*url.URL, error) {
-	if raw == "" {
-		return url.Parse(defaultHCloudEndpoint)
+type csiPlan struct {
+	PartName           string
+	CSIDriverName      string
+	Namespace          string
+	ControllerKind     csiControllerKind
+	ControllerName     string
+	ControllerSelector string
+	DriverContainer    string
+	NodeDaemonSetName  string
+	NodeSelector       string
+	SecretName         string
+	CAConfigMapName    string
+	CAHash             string
+	StorageClasses     []*unstructured.Unstructured
+	Objects            []*unstructured.Unstructured
+	TeardownStages     []storageTeardownStage
+}
+
+type csiLiveSnapshot struct {
+	ProviderObjects map[string]*unstructured.Unstructured
+	StorageClasses  []storagev1.StorageClass
+}
+
+type storageDriver interface {
+	Spec() model.StorageProviderSpec
+	ValidateProvider(cfg model.StorageProvider) error
+	VerifyCredentials(ctx context.Context, host orchestrator.Host, cfg model.StorageProvider) error
+	BuildCSIPlan(cfg model.StorageProvider) (csiPlan, error)
+	InspectLive(snap csiLiveSnapshot) (version string, providerOpts map[string]string, backends []model.StorageBackendState, secretConsistent bool, imagesMatch bool)
+}
+
+var registeredStorageDrivers = []storageDriver{
+	localStorageDriver{},
+	hetznerStorageDriver{},
+}
+
+func (b *Backend) storageDrivers() []storageDriver {
+	src := b.drivers
+	if len(src) == 0 {
+		src = registeredStorageDrivers
 	}
-	if len(raw) > 2048 || strings.Contains(raw, "@") {
-		return nil, errors.New("invalid Hetzner Cloud API endpoint")
+	out := slices.Clone(src)
+	slices.SortFunc(out, func(a, c storageDriver) int {
+		return cmp.Compare(a.Spec().Name, c.Spec().Name)
+	})
+	return out
+}
+
+func (b *Backend) storageProviderSpecs() []model.StorageProviderSpec {
+	drivers := b.storageDrivers()
+	specs := make([]model.StorageProviderSpec, len(drivers))
+	for i, d := range drivers {
+		specs[i] = d.Spec().Clone()
 	}
-	for _, r := range raw {
-		if r < 0x21 || r > 0x7e {
-			return nil, errors.New("invalid Hetzner Cloud API endpoint")
+	return specs
+}
+
+func storageContentHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+func newStorageProbeClient(host orchestrator.Host, serverName, caPEM string) (*http.Client, func(), error) {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: serverName,
+	}
+	if caPEM != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM([]byte(caPEM)) {
+			return nil, nil, errors.New("contains no valid PEM certificates")
+		}
+		tlsCfg.RootCAs = pool
+	}
+	transport := &http.Transport{
+		TLSClientConfig: tlsCfg,
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return host.DialTCP(ctx, addr)
+		},
+		DisableKeepAlives: true,
+	}
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return client, transport.CloseIdleConnections, nil
+}
+
+func redactStorageSecrets(msg string, creds map[string]string) string {
+	vals := make([]string, 0, len(creds))
+	for _, v := range creds {
+		if v != "" {
+			vals = append(vals, v)
 		}
 	}
-	if !strings.HasPrefix(raw, "https://") {
-		return nil, errors.New("invalid Hetzner Cloud API endpoint")
+	slices.SortFunc(vals, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	for _, v := range vals {
+		msg = strings.ReplaceAll(msg, v, "<redacted>")
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errors.New("invalid Hetzner Cloud API endpoint")
+	return msg
+}
+
+func validateStorageOptions(scope string, raw map[string]string, specs []model.StorageOptionSpec, parentOpts map[string]string) (map[string]string, error) {
+	byName := make(map[string]model.StorageOptionSpec, len(specs))
+	for _, sp := range specs {
+		byName[sp.Name] = sp
 	}
-	return u, nil
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		if _, ok := byName[k]; !ok {
+			return nil, fmt.Errorf("%s: unknown option %q", scope, k)
+		}
+	}
+	eff := map[string]string{}
+	for _, sp := range specs {
+		val := raw[sp.Name]
+		if val == "" && sp.Default != "" {
+			val = sp.Default
+		}
+		if err := sp.ValidateValue(val); err != nil {
+			return nil, fmt.Errorf("%s: %w", scope, err)
+		}
+		if val != "" {
+			eff[sp.Name] = val
+		}
+	}
+	for _, sp := range specs {
+		if sp.RequiresOption != "" && eff[sp.Name] != "" && eff[sp.RequiresOption] == "" && parentOpts[sp.RequiresOption] == "" {
+			return nil, fmt.Errorf("%s: option %q requires %q", scope, sp.Name, sp.RequiresOption)
+		}
+	}
+	if len(eff) == 0 {
+		return nil, nil
+	}
+	return eff, nil
+}
+
+func placeholderCSIPlan(drv storageDriver) (csiPlan, error) {
+	spec := drv.Spec()
+	cfg := model.StorageProvider{
+		Name:        spec.Name,
+		Options:     map[string]string{},
+		Credentials: map[string]string{},
+		SecretHash:  "0000000000000000",
+		Backends:    []model.StorageBackend{{Name: spec.Name, Options: map[string]string{}}},
+	}
+	if spec.Versioned {
+		cfg.Version = "v0.0.0"
+	}
+	for _, opt := range spec.ProviderOptions {
+		switch opt.Kind {
+		case model.StorageOptionURL:
+			cfg.Options[opt.Name] = "https://placeholder.invalid"
+		case model.StorageOptionPEM:
+			cfg.Options[opt.Name] = "placeholder"
+		case model.StorageOptionEnum:
+			if opt.Default != "" {
+				cfg.Options[opt.Name] = opt.Default
+			} else if len(opt.Allowed) > 0 {
+				cfg.Options[opt.Name] = opt.Allowed[0]
+			}
+		default:
+			if opt.Default != "" {
+				cfg.Options[opt.Name] = opt.Default
+			} else if opt.Required {
+				cfg.Options[opt.Name] = "placeholder"
+			}
+		}
+	}
+	for _, opt := range spec.BackendOptions {
+		if opt.Default != "" {
+			cfg.Backends[0].Options[opt.Name] = opt.Default
+		} else if len(opt.Allowed) > 0 {
+			cfg.Backends[0].Options[opt.Name] = opt.Allowed[0]
+		} else if opt.Required {
+			cfg.Backends[0].Options[opt.Name] = "placeholder"
+		}
+	}
+	for _, cred := range spec.Credentials {
+		cfg.Credentials[cred.Name] = "placeholder"
+	}
+	return drv.BuildCSIPlan(cfg)
 }
 
 func (b *Backend) ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error {
@@ -75,306 +243,472 @@ func (b *Backend) ReconcileStorage(ctx context.Context, want model.StorageConfig
 }
 
 func (b *Backend) reconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error {
-	seen := map[string]bool{}
-	var hetzner *model.StorageBackend
-	for _, sb := range want.Backends {
-		switch sb.Name {
-		case "local", hcloudCSIStorageBackend:
-		default:
-			return fmt.Errorf("storage backend %q isn't supported", sb.Name)
-		}
-		if seen[sb.Name] {
-			return fmt.Errorf("storage backend %q is listed more than once", sb.Name)
-		}
-		seen[sb.Name] = true
-		if sb.Name == hcloudCSIStorageBackend {
-			cp := sb.Clone()
-			hetzner = &cp
-		}
-	}
-	switch want.Default {
-	case "", "local":
-	case hcloudCSIStorageBackend:
-		if hetzner == nil {
-			return errors.New("storage backend \"hetzner\" cannot be removed while it is the default")
-		}
-	default:
-		return fmt.Errorf("storage backend %q isn't supported", want.Default)
-	}
-
-	if hetzner != nil {
-		if hetzner.FS == "" {
-			hetzner.FS = "ext4"
-		}
-		if hetzner.FS != "ext4" && hetzner.FS != "xfs" {
-			return fmt.Errorf("hetzner storage filesystem %q isn't supported (expected ext4 or xfs)", hetzner.FS)
-		}
-		if hetzner.CA != "" && hetzner.Endpoint == "" {
-			return errors.New("hetzner storage CA requires endpoint")
-		}
-		if _, err := validateHCloudEndpoint(hetzner.Endpoint); err != nil {
-			return err
-		}
-		if hetzner.CA != "" {
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM([]byte(hetzner.CA)) {
-				return errors.New("hetzner storage CA contains no valid PEM certificates")
-			}
-		}
-		tok := hetzner.Credentials["token"]
-		if tok == "" {
-			return errors.New("hetzner storage backend requires a token")
-		}
-		if hetzner.SecretHash == "" {
-			hetzner.SecretHash = model.StorageSecretHash(tok)
-		}
-		if !model.IsOCITag(hetzner.Version) {
-			return fmt.Errorf("hetzner storage backend version %q is invalid", hetzner.Version)
+	drivers := b.storageDrivers()
+	drvByName := make(map[string]storageDriver, len(drivers))
+	builtInNames := map[string]bool{}
+	for _, d := range drivers {
+		sp := d.Spec()
+		drvByName[sp.Name] = d
+		if sp.BuiltIn {
+			builtInNames[sp.Name] = true
 		}
 	}
 
-	if hetzner != nil {
-		tell(orchestrator.Progress{Step: orchestrator.Applying})
-		b.mu.Lock()
-		host := b.host
-		b.mu.Unlock()
-		if host != nil {
-			tell(orchestrator.Progress{Step: orchestrator.Applying, Item: "storage/hetzner", State: "verifying credentials"})
-			if err := verifyHCloudToken(ctx, host, *hetzner); err != nil {
-				tell(orchestrator.Progress{Step: orchestrator.Applying, Item: "storage/hetzner", State: "verifying credentials", Outcome: orchestrator.Failed})
+	desired := map[string]model.StorageProvider{}
+	seenProviders := map[string]bool{}
+	seenBackends := map[string]bool{}
+	for _, rawProv := range want.Providers {
+		drv, ok := drvByName[rawProv.Name]
+		if rawProv.Name == "" || !ok {
+			return fmt.Errorf("storage provider %q isn't supported", rawProv.Name)
+		}
+		if seenProviders[rawProv.Name] {
+			return fmt.Errorf("storage provider %q is listed more than once", rawProv.Name)
+		}
+		seenProviders[rawProv.Name] = true
+		sp := drv.Spec()
+		p := rawProv.Clone()
+		if sp.BuiltIn {
+			if err := drv.ValidateProvider(p); err != nil {
 				return err
 			}
-			tell(orchestrator.Progress{Step: orchestrator.Applying, Item: "storage/hetzner", State: "verified", Outcome: orchestrator.Done})
+			continue
 		}
-		a, err := b.connect(ctx)
+		if sp.Versioned {
+			if !model.IsOCITag(p.Version) {
+				return fmt.Errorf("storage provider %q version %q is invalid", p.Name, p.Version)
+			}
+		} else if p.Version != "" {
+			return fmt.Errorf("storage provider %q does not accept a version", p.Name)
+		}
+		effProvOpts, err := validateStorageOptions("storage provider "+p.Name, p.Options, sp.ProviderOptions, nil)
 		if err != nil {
 			return err
 		}
-		return a.enableHetznerStorage(ctx, *hetzner, tell)
+		p.Options = effProvOpts
+
+		credSpecs := make(map[string]model.StorageCredentialSpec, len(sp.Credentials))
+		for _, cs := range sp.Credentials {
+			credSpecs[cs.Name] = cs
+		}
+		for _, k := range slices.Sorted(maps.Keys(p.Credentials)) {
+			if _, ok := credSpecs[k]; !ok {
+				return fmt.Errorf("storage provider %q: unknown credential %q", p.Name, k)
+			}
+		}
+		for _, cs := range sp.Credentials {
+			if cs.Required && p.Credentials[cs.Name] == "" {
+				return fmt.Errorf("storage provider %q requires credential %q", p.Name, cs.Name)
+			}
+		}
+		wantHash := model.StorageSecretHash(p.Credentials)
+		if p.SecretHash != "" && p.SecretHash != wantHash {
+			return fmt.Errorf("storage provider %q secret hash does not match credentials", p.Name)
+		}
+		p.SecretHash = wantHash
+		if len(p.Backends) == 0 {
+			return fmt.Errorf("storage provider %q must declare at least one backend", p.Name)
+		}
+		for i, bk := range p.Backends {
+			if err := model.CheckName(bk.Name); err != nil {
+				return fmt.Errorf("storage provider %q backend %q: %w", p.Name, bk.Name, err)
+			}
+			if builtInNames[bk.Name] || bk.Name == localStorageBackend || bk.Name == localStorageClass {
+				return fmt.Errorf("storage backend name %q is reserved", bk.Name)
+			}
+			if seenBackends[bk.Name] {
+				return fmt.Errorf("storage backend %q is declared more than once", bk.Name)
+			}
+			seenBackends[bk.Name] = true
+			effBOpts, err := validateStorageOptions("storage backend "+bk.Name, bk.Options, sp.BackendOptions, p.Options)
+			if err != nil {
+				return err
+			}
+			p.Backends[i].Options = effBOpts
+		}
+		slices.SortFunc(p.Backends, func(x, y model.StorageBackend) int {
+			return cmp.Compare(x.Name, y.Name)
+		})
+		if err := drv.ValidateProvider(p); err != nil {
+			return err
+		}
+		desired[p.Name] = p
 	}
+
+	if want.Default != "" && !builtInNames[want.Default] && !seenBackends[want.Default] {
+		return fmt.Errorf("default storage backend %q isn't configured", want.Default)
+	}
+
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
 	}
-	return a.disableHetznerStorage(ctx, tell)
+
+	var toRemove []string
+	for _, drv := range drivers {
+		sp := drv.Spec()
+		if sp.BuiltIn {
+			continue
+		}
+		st, present, err := a.readCSIProviderStorage(ctx, drv)
+		if err != nil {
+			return err
+		}
+		wantProv, keep := desired[sp.Name]
+		if !keep {
+			if present && len(st.InUseBy) > 0 {
+				return fmt.Errorf("storage provider %q is still in use by %s; remove those volumes first", sp.Name, strings.Join(st.InUseBy, ", "))
+			}
+			toRemove = append(toRemove, sp.Name)
+			continue
+		}
+		if !present {
+			continue
+		}
+		wantBackends := map[string]bool{}
+		for _, bk := range wantProv.Backends {
+			wantBackends[bk.Name] = true
+		}
+		for _, lb := range st.Backends {
+			if wantBackends[lb.Name] {
+				continue
+			}
+			if len(lb.InUseBy) > 0 {
+				return fmt.Errorf("storage backend %q is still in use by %s; remove those volumes first", lb.Name, strings.Join(lb.InUseBy, ", "))
+			}
+		}
+	}
+
+	toApply := slices.Sorted(maps.Keys(desired))
+	slices.Sort(toRemove)
+
+	plans := make(map[string]csiPlan, len(toApply))
+	plannedEntries := make(map[string][]clusterEntry, len(toApply))
+	for _, name := range toApply {
+		plan, err := drvByName[name].BuildCSIPlan(desired[name])
+		if err != nil {
+			return err
+		}
+		planned := make([]clusterEntry, 0, len(plan.Objects))
+		for _, o := range plan.Objects {
+			planned = append(planned, clusterEntryOf(o))
+		}
+		checkOwned := refuseForeignOrTerminating(func(live metav1.Object) bool {
+			return ownedByStorage(live, name)
+		})
+		recordObj := storageRecordObject(plan.PartName, name, planned)
+		if err := a.preflightOwnedClusterObjects(ctx, append([]*unstructured.Unstructured{recordObj}, plan.Objects...), checkOwned); err != nil {
+			return err
+		}
+		plans[name] = plan
+		plannedEntries[name] = planned
+	}
+
+	if len(toApply) > 0 {
+		tell(orchestrator.Progress{Step: orchestrator.Applying})
+
+		b.mu.Lock()
+		host := b.host
+		b.mu.Unlock()
+		if host != nil {
+			for _, name := range toApply {
+				itemName := "storage/" + name
+				tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verifying credentials"})
+				if err := drvByName[name].VerifyCredentials(ctx, host, desired[name]); err != nil {
+					tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verifying credentials", Outcome: orchestrator.Failed})
+					return err
+				}
+				tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verified", Outcome: orchestrator.Done})
+			}
+		}
+
+		for _, name := range toApply {
+			if err := a.applyCSIProvider(ctx, name, plans[name], plannedEntries[name], tell); err != nil {
+				return err
+			}
+		}
+
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
+		t := &items{tell: tell, step: orchestrator.WaitingForReady}
+		for _, name := range toApply {
+			if err := a.waitCSIProviderReady(ctx, name, desired[name], plans[name], t); err != nil {
+				t.fail()
+				return err
+			}
+		}
+	}
+
+	if len(toRemove) > 0 {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		removingStarted := false
+		var t *items
+		startRemoving := func() *items {
+			if !removingStarted {
+				removingStarted = true
+				tell(orchestrator.Progress{Step: orchestrator.Removing})
+				t = &items{tell: tell, step: orchestrator.Removing, gone: "removed"}
+			}
+			return t
+		}
+		for _, name := range toRemove {
+			if err := a.disableCSIProvider(ctx, drvByName[name], startRemoving); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
 
-func verifyHCloudToken(ctx context.Context, host orchestrator.Host, cfg model.StorageBackend) error {
-	base := cfg.Endpoint
-	if base == "" {
-		base = defaultHCloudEndpoint
-	}
-	u, err := validateHCloudEndpoint(base)
-	if err != nil {
-		return err
-	}
-	probeURL := strings.TrimRight(base, "/") + "/locations"
-
-	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ServerName: u.Hostname(),
-	}
-	if cfg.CA != "" {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM([]byte(cfg.CA)) {
-			return errors.New("hetzner storage CA contains no valid PEM certificates")
+func (a *api) readAllStorage(ctx context.Context, drivers []storageDriver) ([]model.StorageProviderState, error) {
+	var out []model.StorageProviderState
+	for _, drv := range drivers {
+		sp := drv.Spec()
+		if sp.BuiltIn {
+			out = append(out, model.StorageProviderState{
+				Name:  sp.Name,
+				Ready: true,
+				Backends: []model.StorageBackendState{
+					{Name: sp.Name, Ready: true},
+				},
+			})
+			continue
 		}
-		tlsCfg.RootCAs = pool
+		st, present, err := a.readCSIProviderStorage(ctx, drv)
+		if err != nil {
+			return nil, err
+		}
+		if present {
+			out = append(out, st)
+		}
 	}
+	slices.SortFunc(out, func(x, y model.StorageProviderState) int {
+		return cmp.Compare(x.Name, y.Name)
+	})
+	return out, nil
+}
 
-	transport := &http.Transport{
-		TLSClientConfig: tlsCfg,
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return host.DialTCP(ctx, addr)
-		},
-		DisableKeepAlives: true,
-	}
-	defer transport.CloseIdleConnections()
-
-	reqCtx, cancel := context.WithTimeout(ctx, hcloudVerifyTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
+func toUnstructuredObject(v any) (*unstructured.Unstructured, error) {
+	m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(v)
 	if err != nil {
-		return fmt.Errorf("building Hetzner Cloud API check request: %w", err)
+		return nil, err
 	}
-	tok := cfg.Credentials["token"]
-	req.Header.Set("Authorization", "Bearer "+tok)
+	return &unstructured.Unstructured{Object: m}, nil
+}
 
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("checking Hetzner Cloud API token at %s: %s", u.Host, sanitizeTokenError(err.Error(), tok))
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("Hetzner Cloud API rejected the token (HTTP %d); check your API token", resp.StatusCode)
-	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return fmt.Errorf("Hetzner Cloud API at %s returned unexpected HTTP %d", u.Host, resp.StatusCode)
+func (a *api) addRecordedOwnedSCNames(ctx context.Context, provider string, recorded []clusterEntry, ownedSCNames map[string]bool) error {
+	for _, entry := range recorded {
+		if entry.gk.Kind != "StorageClass" || entry.gk.Group != "storage.k8s.io" || ownedSCNames[entry.name] {
+			continue
+		}
+		liveSC, err := a.client.StorageV1().StorageClasses().Get(ctx, entry.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			ownedSCNames[entry.name] = true
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("reading %s StorageClass: %w", entry.name, err)
+		}
+		if ownedByStorage(liveSC, provider) {
+			ownedSCNames[entry.name] = true
+		}
 	}
 	return nil
 }
 
-func sanitizeTokenError(msg, tok string) string {
-	if tok == "" {
-		return msg
-	}
-	return strings.ReplaceAll(msg, tok, "<redacted>")
-}
-
-func (a *api) readHetznerStorage(ctx context.Context) (model.StorageState, bool, error) {
-	inUse, err := a.hetznerVolumesInUse(ctx)
+func (a *api) readCSIProviderStorage(ctx context.Context, drv storageDriver) (model.StorageProviderState, bool, error) {
+	spec := drv.Spec()
+	provider := spec.Name
+	plan, err := placeholderCSIPlan(drv)
 	if err != nil {
-		return model.StorageState{}, false, err
+		return model.StorageProviderState{}, false, err
 	}
 
-	sc, scErr := a.client.StorageV1().StorageClasses().Get(ctx, hcloudStorageClass, metav1.GetOptions{})
-	if scErr != nil && !apierrors.IsNotFound(scErr) {
-		return model.StorageState{}, false, fmt.Errorf("reading %s StorageClass: %w", hcloudStorageClass, scErr)
+	scList, err := a.client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{
+		LabelSelector: storageProviderSelectorString(provider),
+	})
+	if err != nil {
+		return model.StorageProviderState{}, false, fmt.Errorf("listing %s StorageClasses: %w", provider, err)
 	}
-	hasSC := scErr == nil && sc.DeletionTimestamp == nil && ownedByStorage(sc, hcloudCSIStorageBackend)
+	var ownedSCs []storagev1.StorageClass
+	ownedSCNames := map[string]bool{}
+	for _, sc := range scList.Items {
+		if sc.DeletionTimestamp == nil && ownedByStorage(&sc, provider) {
+			ownedSCs = append(ownedSCs, sc)
+			ownedSCNames[sc.Name] = true
+		}
+	}
+	slices.SortFunc(ownedSCs, func(x, y storagev1.StorageClass) int {
+		return cmp.Compare(x.Name, y.Name)
+	})
 
-	drv, drvErr := a.client.StorageV1().CSIDrivers().Get(ctx, hcloudCSIDriverName, metav1.GetOptions{})
+	recordedEntries, hasRecord, err := a.readStorageRecord(ctx, provider)
+	if err != nil {
+		return model.StorageProviderState{}, false, err
+	}
+	if err := a.addRecordedOwnedSCNames(ctx, provider, recordedEntries, ownedSCNames); err != nil {
+		return model.StorageProviderState{}, false, err
+	}
+
+	perBackendInUse, providerInUse, err := a.csiVolumesInUse(ctx, ownedSCNames, plan.CSIDriverName)
+	if err != nil {
+		return model.StorageProviderState{}, false, err
+	}
+
+	providerObjs := map[string]*unstructured.Unstructured{}
+
+	csiDrv, drvErr := a.client.StorageV1().CSIDrivers().Get(ctx, plan.CSIDriverName, metav1.GetOptions{})
 	if drvErr != nil && !apierrors.IsNotFound(drvErr) {
-		return model.StorageState{}, false, fmt.Errorf("reading %s CSIDriver: %w", hcloudCSIDriverName, drvErr)
+		return model.StorageProviderState{}, false, fmt.Errorf("reading %s CSIDriver: %w", plan.CSIDriverName, drvErr)
 	}
-	hasDriver := drvErr == nil && drv.DeletionTimestamp == nil && ownedByStorage(drv, hcloudCSIStorageBackend)
-
-	sec, secErr := a.client.CoreV1().Secrets(hcloudCSINamespace).Get(ctx, hcloudSecretName, metav1.GetOptions{})
-	if secErr != nil && !apierrors.IsNotFound(secErr) {
-		return model.StorageState{}, false, fmt.Errorf("reading %s secret: %w", hcloudSecretName, secErr)
-	}
-	hasSecret := secErr == nil && sec.DeletionTimestamp == nil && ownedByStorage(sec, hcloudCSIStorageBackend)
-
-	caCM, caErr := a.client.CoreV1().ConfigMaps(hcloudCSINamespace).Get(ctx, hcloudCAConfigMapName, metav1.GetOptions{})
-	if caErr != nil && !apierrors.IsNotFound(caErr) {
-		return model.StorageState{}, false, fmt.Errorf("reading %s ConfigMap: %w", hcloudCAConfigMapName, caErr)
-	}
-	hasCA := caErr == nil && caCM.DeletionTimestamp == nil && ownedByStorage(caCM, hcloudCSIStorageBackend)
-
-	dep, depErr := a.client.AppsV1().Deployments(hcloudCSINamespace).Get(ctx, hcloudControllerName, metav1.GetOptions{})
-	if depErr != nil && !apierrors.IsNotFound(depErr) {
-		return model.StorageState{}, false, fmt.Errorf("reading %s deployment: %w", hcloudControllerName, depErr)
-	}
-	hasDep := depErr == nil && dep.DeletionTimestamp == nil && ownedByStorage(dep, hcloudCSIStorageBackend)
-
-	ds, dsErr := a.client.AppsV1().DaemonSets(hcloudCSINamespace).Get(ctx, hcloudNodeName, metav1.GetOptions{})
-	if dsErr != nil && !apierrors.IsNotFound(dsErr) {
-		return model.StorageState{}, false, fmt.Errorf("reading %s daemonset: %w", hcloudNodeName, dsErr)
-	}
-	hasDS := dsErr == nil && ds.DeletionTimestamp == nil && ownedByStorage(ds, hcloudCSIStorageBackend)
-
-	_, hasRecord, err := a.readStorageRecord(ctx)
-	if err != nil {
-		return model.StorageState{}, false, err
-	}
-
-	present := hasSC || hasDriver || hasSecret || hasCA || hasDep || hasDS || hasRecord || len(inUse) > 0
-	if !present {
-		return model.StorageState{}, false, nil
-	}
-
-	st := model.StorageState{
-		Name:    hcloudCSIStorageBackend,
-		InUseBy: inUse,
-	}
-	if hasSC {
-		st.FS = sc.Parameters["fsType"]
-	}
-	var wantCAHash string
-	if hasCA {
-		st.CA = caCM.Data["hcloud-ca.pem"]
-		if st.CA != "" {
-			wantCAHash = model.StorageSecretHash(st.CA)
+	hasDriver := drvErr == nil && csiDrv.DeletionTimestamp == nil && ownedByStorage(csiDrv, provider)
+	if hasDriver {
+		if u, convErr := toUnstructuredObject(csiDrv); convErr == nil {
+			providerObjs["CSIDriver/"+plan.CSIDriverName] = u
 		}
 	}
 
+	hasSecret := false
 	var secHash string
-	secretConsistent := false
-	if hasSecret {
-		secHash = sec.Annotations[secretHashAnnotation]
-		if tok := string(sec.Data["token"]); tok != "" && secHash != "" && secHash == model.StorageSecretHash(tok) {
-			secretConsistent = true
+	if plan.SecretName != "" {
+		sec, secErr := a.client.CoreV1().Secrets(plan.Namespace).Get(ctx, plan.SecretName, metav1.GetOptions{})
+		if secErr != nil && !apierrors.IsNotFound(secErr) {
+			return model.StorageProviderState{}, false, fmt.Errorf("reading %s secret: %w", plan.SecretName, secErr)
+		}
+		hasSecret = secErr == nil && sec.DeletionTimestamp == nil && ownedByStorage(sec, provider)
+		if hasSecret {
+			secHash = sec.Annotations[secretHashAnnotation]
+			if u, convErr := toUnstructuredObject(sec); convErr == nil {
+				providerObjs["Secret/"+plan.SecretName] = u
+			}
 		}
 	}
 
+	hasCA := false
+	if plan.CAConfigMapName != "" {
+		caCM, caErr := a.client.CoreV1().ConfigMaps(plan.Namespace).Get(ctx, plan.CAConfigMapName, metav1.GetOptions{})
+		if caErr != nil && !apierrors.IsNotFound(caErr) {
+			return model.StorageProviderState{}, false, fmt.Errorf("reading %s ConfigMap: %w", plan.CAConfigMapName, caErr)
+		}
+		hasCA = caErr == nil && caCM.DeletionTimestamp == nil && ownedByStorage(caCM, provider)
+		if hasCA {
+			if u, convErr := toUnstructuredObject(caCM); convErr == nil {
+				providerObjs["ConfigMap/"+plan.CAConfigMapName] = u
+			}
+		}
+	}
+
+	hasController := false
 	controllerReady := false
-	caConsistent := false
-	var controllerContainers []corev1.Container
-	var controllerDriverImg string
-	if hasDep {
-		controllerContainers = dep.Spec.Template.Spec.Containers
-		for _, c := range controllerContainers {
-			if c.Name == "hcloud-csi-driver" {
-				controllerDriverImg = c.Image
-				for _, e := range c.Env {
-					if e.Name == "HCLOUD_ENDPOINT" {
-						st.Endpoint = e.Value
-					}
+	var podHash, podCAHash string
+	switch plan.ControllerKind {
+	case csiControllerStatefulSet:
+		sts, stsErr := a.client.AppsV1().StatefulSets(plan.Namespace).Get(ctx, plan.ControllerName, metav1.GetOptions{})
+		if stsErr != nil && !apierrors.IsNotFound(stsErr) {
+			return model.StorageProviderState{}, false, fmt.Errorf("reading %s statefulset: %w", plan.ControllerName, stsErr)
+		}
+		hasController = stsErr == nil && sts.DeletionTimestamp == nil && ownedByStorage(sts, provider)
+		if hasController {
+			if u, convErr := toUnstructuredObject(sts); convErr == nil {
+				providerObjs["StatefulSet/"+plan.ControllerName] = u
+			}
+			podHash = sts.Spec.Template.Annotations[secretHashAnnotation]
+			podCAHash = sts.Spec.Template.Annotations[caHashAnnotation]
+			if statefulSetReady(*sts) {
+				stale, staleErr := a.hasStaleCSIControllerPods(ctx, provider, plan, podHash, podCAHash)
+				if staleErr != nil {
+					return model.StorageProviderState{}, false, staleErr
 				}
+				controllerReady = !stale
 			}
 		}
-		podHash := dep.Spec.Template.Annotations[secretHashAnnotation]
-		podCAHash := dep.Spec.Template.Annotations[caHashAnnotation]
-		if secretConsistent && secHash == podHash {
-			st.SecretHash = secHash
+	default:
+		dep, depErr := a.client.AppsV1().Deployments(plan.Namespace).Get(ctx, plan.ControllerName, metav1.GetOptions{})
+		if depErr != nil && !apierrors.IsNotFound(depErr) {
+			return model.StorageProviderState{}, false, fmt.Errorf("reading %s deployment: %w", plan.ControllerName, depErr)
 		}
-		caConsistent = (hasCA && wantCAHash != "" && podCAHash == wantCAHash) || (!hasCA && podCAHash == "")
-		waiting, rollErr := deploymentRollingOut(*dep)
-		if rollErr == nil && waiting == "" && dep.Status.AvailableReplicas >= 1 {
-			stale, staleErr := a.hasStaleHCloudControllerPods(ctx, podHash, podCAHash)
-			if staleErr != nil {
-				return model.StorageState{}, false, staleErr
+		hasController = depErr == nil && dep.DeletionTimestamp == nil && ownedByStorage(dep, provider)
+		if hasController {
+			if u, convErr := toUnstructuredObject(dep); convErr == nil {
+				providerObjs["Deployment/"+plan.ControllerName] = u
 			}
-			controllerReady = !stale
+			podHash = dep.Spec.Template.Annotations[secretHashAnnotation]
+			podCAHash = dep.Spec.Template.Annotations[caHashAnnotation]
+			waiting, rollErr := deploymentRollingOut(*dep)
+			if rollErr == nil && waiting == "" && dep.Status.AvailableReplicas >= 1 {
+				stale, staleErr := a.hasStaleCSIControllerPods(ctx, provider, plan, podHash, podCAHash)
+				if staleErr != nil {
+					return model.StorageProviderState{}, false, staleErr
+				}
+				controllerReady = !stale
+			}
 		}
 	}
 
+	hasDS := false
 	nodeReady := false
-	if hasDS {
-		if hasDep {
-			if imgTag, ok := strings.CutPrefix(controllerDriverImg, hcloudDriverImageRepo+":"); ok &&
-				model.IsOCITag(imgTag) &&
-				labelSafeVersion(imgTag) == versionOf(dep) &&
-				versionOf(ds) == versionOf(dep) &&
-				hcloudControllerImagesMatch(controllerContainers, imgTag) &&
-				hcloudNodeImagesMatch(ds.Spec.Template.Spec.Containers, imgTag) {
-				st.Version = imgTag
-			}
+	if plan.NodeDaemonSetName != "" {
+		ds, dsErr := a.client.AppsV1().DaemonSets(plan.Namespace).Get(ctx, plan.NodeDaemonSetName, metav1.GetOptions{})
+		if dsErr != nil && !apierrors.IsNotFound(dsErr) {
+			return model.StorageProviderState{}, false, fmt.Errorf("reading %s daemonset: %w", plan.NodeDaemonSetName, dsErr)
 		}
-		nodeReady = daemonSetReady(*ds)
+		hasDS = dsErr == nil && ds.DeletionTimestamp == nil && ownedByStorage(ds, provider)
+		if hasDS {
+			if u, convErr := toUnstructuredObject(ds); convErr == nil {
+				providerObjs["DaemonSet/"+plan.NodeDaemonSetName] = u
+			}
+			nodeReady = daemonSetReady(*ds)
+		}
+	} else {
+		nodeReady = true
 	}
 
-	st.Ready = hasSC && hasDriver && secretConsistent && st.SecretHash != "" && caConsistent && controllerReady && nodeReady
+	present := len(ownedSCs) > 0 || hasDriver || hasSecret || hasCA || hasController || hasDS || hasRecord || len(providerInUse) > 0
+	if !present {
+		return model.StorageProviderState{}, false, nil
+	}
+
+	version, providerOpts, backends, secretConsistent, imagesMatch := drv.InspectLive(csiLiveSnapshot{
+		ProviderObjects: providerObjs,
+		StorageClasses:  ownedSCs,
+	})
+
+	wantCAHash := ""
+	if caPEM := providerOpts["ca"]; caPEM != "" {
+		wantCAHash = storageContentHash(caPEM)
+	}
+	caConsistent := (hasCA && wantCAHash != "" && podCAHash == wantCAHash) || (!hasCA && podCAHash == "")
+
+	effectiveSecretHash := ""
+	if plan.SecretName == "" {
+		secretConsistent = true
+	} else if secretConsistent && hasController && secHash != "" && secHash == podHash {
+		effectiveSecretHash = secHash
+	}
+
+	secretReady := plan.SecretName == "" || (secretConsistent && effectiveSecretHash != "")
+	providerReady := len(ownedSCs) > 0 && hasDriver && secretReady && caConsistent && controllerReady && nodeReady && imagesMatch
+
+	for i := range backends {
+		backends[i].Ready = backends[i].Ready && providerReady
+		backends[i].InUseBy = perBackendInUse[backends[i].Name]
+	}
+	slices.SortFunc(backends, func(x, y model.StorageBackendState) int {
+		return cmp.Compare(x.Name, y.Name)
+	})
+
+	st := model.StorageProviderState{
+		Name:       provider,
+		Version:    version,
+		Options:    providerOpts,
+		SecretHash: effectiveSecretHash,
+		Ready:      providerReady,
+		InUseBy:    providerInUse,
+		Backends:   backends,
+	}
 	return st, true, nil
-}
-
-func hcloudControllerImagesMatch(containers []corev1.Container, version string) bool {
-	want := map[string]string{
-		"csi-attacher":      hcloudAttacherImage,
-		"csi-resizer":       hcloudResizerImage,
-		"csi-provisioner":   hcloudProvisionerImage,
-		"hcloud-csi-driver": hcloudDriverImage(version),
-		"liveness-probe":    hcloudLivenessProbeImage,
-	}
-	return containersMatchImages(containers, want)
-}
-
-func hcloudNodeImagesMatch(containers []corev1.Container, version string) bool {
-	want := map[string]string{
-		"csi-node-driver-registrar": hcloudRegistrarImage,
-		"hcloud-csi-driver":         hcloudDriverImage(version),
-		"liveness-probe":            hcloudLivenessProbeImage,
-	}
-	return containersMatchImages(containers, want)
 }
 
 func containersMatchImages(containers []corev1.Container, want map[string]string) bool {
@@ -402,219 +736,400 @@ func daemonSetReady(ds appsv1.DaemonSet) bool {
 		ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled
 }
 
-func (a *api) hetznerVolumesInUse(ctx context.Context) ([]string, error) {
+func statefulSetReady(sts appsv1.StatefulSet) bool {
+	if sts.DeletionTimestamp != nil {
+		return false
+	}
+	if sts.Status.ObservedGeneration < sts.Generation {
+		return false
+	}
+	want := int32(1)
+	if sts.Spec.Replicas != nil {
+		want = *sts.Spec.Replicas
+	}
+	if want <= 0 {
+		return false
+	}
+	if sts.Status.UpdateRevision != sts.Status.CurrentRevision {
+		return false
+	}
+	return sts.Status.UpdatedReplicas >= want && sts.Status.ReadyReplicas >= want
+}
+
+func (a *api) pvcInUseRef(ctx context.Context, pvc corev1.PersistentVolumeClaim, appNS *map[string]appSpace) string {
+	proj := pvc.Labels[projectLabel]
+	env := pvc.Labels[environmentLabel]
+	app := pvc.Labels[appLabel]
+	if proj == "" || env == "" || app == "" {
+		if *appNS == nil {
+			if spaces, nsErr := a.appNamespaces(ctx); nsErr == nil {
+				*appNS = spaces
+			} else {
+				*appNS = map[string]appSpace{}
+			}
+		}
+		if space, ok := (*appNS)[pvc.Namespace]; ok && (app == "" || app == space.ref.Name) {
+			proj, env, app = space.ref.Project, space.ref.Environment, space.ref.Name
+		}
+	}
+	if proj != "" && env != "" && app != "" {
+		return proj + "/" + env + "/" + app + "/" + pvc.Name
+	}
+	return pvc.Namespace + "/" + pvc.Name
+}
+
+func (a *api) pvcsUsingStorageClass(ctx context.Context, scName string) ([]string, error) {
 	list, err := a.client.CoreV1().PersistentVolumeClaims(corev1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing persistent volume claims: %w", err)
 	}
 	var inUse []string
 	var appNS map[string]appSpace
+	for _, pvc := range list.Items {
+		if sc, _ := pvcStorageClass(pvc); sc != scName {
+			continue
+		}
+		inUse = append(inUse, a.pvcInUseRef(ctx, pvc, &appNS))
+	}
+	slices.Sort(inUse)
+	return inUse, nil
+}
+
+func (a *api) csiVolumesInUse(ctx context.Context, ownedSCNames map[string]bool, csiDriverName string) (map[string][]string, []string, error) {
+	list, err := a.client.CoreV1().PersistentVolumeClaims(corev1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing persistent volume claims: %w", err)
+	}
+	perBackend := map[string][]string{}
+	var providerInUse []string
+	var appNS map[string]appSpace
 	boundPVs := map[string]bool{}
 	for _, pvc := range list.Items {
-		if scName, _ := pvcStorageClass(pvc); scName != hcloudStorageClass {
+		scName, _ := pvcStorageClass(pvc)
+		if !ownedSCNames[scName] {
 			continue
 		}
 		if pvc.Spec.VolumeName != "" {
 			boundPVs[pvc.Spec.VolumeName] = true
 		}
-		proj := pvc.Labels[projectLabel]
-		env := pvc.Labels[environmentLabel]
-		app := pvc.Labels[appLabel]
-		if proj == "" || env == "" || app == "" {
-			if appNS == nil {
-				if spaces, nsErr := a.appNamespaces(ctx); nsErr == nil {
-					appNS = spaces
-				} else {
-					appNS = map[string]appSpace{}
-				}
-			}
-			if space, ok := appNS[pvc.Namespace]; ok && (app == "" || app == space.ref.Name) {
-				proj, env, app = space.ref.Project, space.ref.Environment, space.ref.Name
-			}
+		ref := a.pvcInUseRef(ctx, pvc, &appNS)
+		perBackend[scName] = append(perBackend[scName], ref)
+		if !slices.Contains(providerInUse, ref) {
+			providerInUse = append(providerInUse, ref)
 		}
-		ref := pvc.Namespace + "/" + pvc.Name
-		if proj != "" && env != "" && app != "" {
-			ref = proj + "/" + env + "/" + app + "/" + pvc.Name
-		}
-		inUse = append(inUse, ref)
+	}
+	for k := range perBackend {
+		slices.Sort(perBackend[k])
 	}
 
 	pvs, err := a.client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("listing persistent volumes: %w", err)
+		return nil, nil, fmt.Errorf("listing persistent volumes: %w", err)
 	}
 	for _, pv := range pvs.Items {
-		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != hcloudCSIDriverName {
+		if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != csiDriverName {
 			continue
 		}
 		if boundPVs[pv.Name] {
 			continue
 		}
-		inUse = append(inUse, "pv/"+pv.Name)
+		providerInUse = append(providerInUse, "pv/"+pv.Name)
 	}
 
 	vas, err := a.client.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("listing volume attachments: %w", err)
+		return nil, nil, fmt.Errorf("listing volume attachments: %w", err)
 	}
 	if err == nil {
 		for _, va := range vas.Items {
-			if va.Spec.Attacher != hcloudCSIDriverName {
+			if va.Spec.Attacher != csiDriverName {
 				continue
 			}
 			if va.Spec.Source.PersistentVolumeName != nil && boundPVs[*va.Spec.Source.PersistentVolumeName] {
 				continue
 			}
-			inUse = append(inUse, "volumeattachment/"+va.Name)
+			providerInUse = append(providerInUse, "volumeattachment/"+va.Name)
 		}
 	}
 
-	slices.Sort(inUse)
-	return inUse, nil
+	slices.Sort(providerInUse)
+	return perBackend, providerInUse, nil
 }
 
-func (a *api) enableHetznerStorage(ctx context.Context, cfg model.StorageBackend, tell func(orchestrator.Progress)) error {
-	before, _, err := a.readStorageRecord(ctx)
+func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPlan, planned []clusterEntry, tell func(orchestrator.Progress)) error {
+	before, _, err := a.readStorageRecord(ctx, provider)
 	if err != nil {
 		return err
 	}
 
-	objs := hcloudCSIObjects(cfg)
-	planned := make([]clusterEntry, 0, len(objs))
-	for _, o := range objs {
-		planned = append(planned, clusterEntryOf(o))
+	checkOwned := refuseForeignOrTerminating(func(live metav1.Object) bool {
+		return ownedByStorage(live, provider)
+	})
+	if err := a.writeStorageRecord(ctx, plan.PartName, provider, unionClusterEntries(before, planned)); err != nil {
+		return fmt.Errorf("recording %s storage objects: %w", provider, err)
 	}
-	ownedStorage := func(live metav1.Object) bool {
-		return ownedByStorage(live, hcloudCSIStorageBackend)
+	for _, scObj := range plan.StorageClasses {
+		if err := a.replaceStorageClassIfImmutableDiff(ctx, provider, scObj, tell); err != nil {
+			return err
+		}
 	}
-	checkOwned := refuseForeignOrTerminating(ownedStorage)
-	if err := a.preflightOwnedClusterObjects(ctx, append([]*unstructured.Unstructured{storageRecordObject(planned)}, objs...), checkOwned); err != nil {
-		return err
-	}
-	if err := a.writeStorageRecord(ctx, unionClusterEntries(before, planned)); err != nil {
-		return fmt.Errorf("recording %s storage objects: %w", hcloudCSIStorageBackend, err)
-	}
-	if err := a.replaceStorageClassIfImmutableDiff(ctx, cfg.FS); err != nil {
-		return err
-	}
-	for _, o := range objs {
+	for _, o := range plan.Objects {
 		if err := a.put(ctx, o, checkOwned); err != nil {
 			return fmt.Errorf("applying %s: %w", kindAndName(o), err)
 		}
 	}
-	for _, entry := range before {
-		if !hasClusterEntry(planned, entry) {
-			if err := a.deleteRecordedStorage(ctx, entry); err != nil {
+	liveSCList, err := a.client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{
+		LabelSelector: storageProviderSelectorString(provider),
+	})
+	if err != nil {
+		return fmt.Errorf("listing %s StorageClasses for pruning: %w", provider, err)
+	}
+	toPrune := slices.Clone(before)
+	var extraSCs []string
+	for _, sc := range liveSCList.Items {
+		if !ownedByStorage(&sc, provider) {
+			continue
+		}
+		entry := clusterEntry{
+			gk:   schema.GroupKind{Group: "storage.k8s.io", Kind: "StorageClass"},
+			name: sc.Name,
+		}
+		if !hasClusterEntry(toPrune, entry) {
+			extraSCs = append(extraSCs, sc.Name)
+		}
+	}
+	slices.Sort(extraSCs)
+	for _, scName := range extraSCs {
+		toPrune = append(toPrune, clusterEntry{
+			gk:   schema.GroupKind{Group: "storage.k8s.io", Kind: "StorageClass"},
+			name: scName,
+		})
+	}
+	for _, entry := range toPrune {
+		if hasClusterEntry(planned, entry) {
+			continue
+		}
+		if entry.gk.Kind == "StorageClass" && entry.gk.Group == "storage.k8s.io" {
+			liveSC, err := a.client.StorageV1().StorageClasses().Get(ctx, entry.name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
 				return fmt.Errorf("pruning %s: %w", entry.String(), err)
 			}
-		}
-	}
-	if err := a.writeStorageRecord(ctx, planned); err != nil {
-		return fmt.Errorf("recording %s storage objects: %w", hcloudCSIStorageBackend, err)
-	}
-
-	wantCAHash := ""
-	if cfg.CA != "" {
-		wantCAHash = model.StorageSecretHash(cfg.CA)
-	}
-
-	tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
-	t := &items{tell: tell, step: orchestrator.WaitingForReady}
-	missing := []string{hcloudControllerName, hcloudNodeName}
-	err = poll(ctx, reconcileTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
-		var still []string
-
-		ctrlItem := item{name: hcloudControllerName, state: "waiting for deployment"}
-		dep, err := a.client.AppsV1().Deployments(hcloudCSINamespace).Get(ctx, hcloudControllerName, metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return false, fmt.Errorf("reading %s deployment: %w", hcloudControllerName, err)
-		}
-		if err == nil {
-			if dep.DeletionTimestamp != nil {
-				ctrlItem.state = "being deleted"
-			} else {
-				waiting, err := deploymentRollingOut(*dep)
-				if err != nil {
-					return false, err
-				}
-				want := int32(1)
-				if dep.Spec.Replicas != nil {
-					want = *dep.Spec.Replicas
-				}
-				if waiting == "" && dep.Status.AvailableReplicas >= 1 {
-					stale, err := a.hasStaleHCloudControllerPods(ctx, cfg.SecretHash, wantCAHash)
-					if err != nil {
-						return false, err
-					}
-					if stale {
-						ctrlItem.state = "waiting for old controller pod to terminate"
-					} else {
-						ctrlItem.state = running(dep.Status.AvailableReplicas, want)
-						ctrlItem.done = true
-					}
-				} else {
-					if dep.Status.ObservedGeneration >= dep.Generation {
-						if crashErr := a.checkHCloudControllerCrash(ctx, cfg.SecretHash, wantCAHash); crashErr != nil {
-							return false, crashErr
-						}
-					}
-					if dep.Status.ObservedGeneration < dep.Generation {
-						ctrlItem.state = "waiting for rollout"
-					} else {
-						ctrlItem.state = running(dep.Status.AvailableReplicas, want)
-					}
-				}
+			if !ownedByStorage(liveSC, provider) {
+				continue
 			}
+			inUse, err := a.pvcsUsingStorageClass(ctx, entry.name)
+			if err != nil {
+				return err
+			}
+			if len(inUse) > 0 {
+				return fmt.Errorf("storage backend %q is still in use by %s; remove those volumes first", entry.name, strings.Join(inUse, ", "))
+			}
+			precond := metav1.NewUIDPreconditions(string(liveSC.UID))
+			if liveSC.ResourceVersion != "" {
+				rv := liveSC.ResourceVersion
+				precond.ResourceVersion = &rv
+			}
+			if err := a.client.StorageV1().StorageClasses().Delete(ctx, entry.name, metav1.DeleteOptions{
+				Preconditions: precond,
+			}); err != nil && !apierrors.IsNotFound(err) {
+				if apierrors.IsConflict(err) {
+					if _, gerr := a.client.StorageV1().StorageClasses().Get(ctx, entry.name, metav1.GetOptions{}); apierrors.IsNotFound(gerr) {
+						continue
+					}
+				}
+				return fmt.Errorf("pruning %s: %w", entry.String(), err)
+			}
+			continue
+		}
+		if err := a.deleteRecordedStorage(ctx, provider, entry); err != nil {
+			return fmt.Errorf("pruning %s: %w", entry.String(), err)
+		}
+	}
+	if err := a.writeStorageRecord(ctx, plan.PartName, provider, planned); err != nil {
+		return fmt.Errorf("recording %s storage objects: %w", provider, err)
+	}
+	return nil
+}
+
+func (a *api) waitCSIProviderReady(ctx context.Context, provider string, cfg model.StorageProvider, plan csiPlan, t *items) error {
+	missing := []string{plan.ControllerName}
+	if plan.NodeDaemonSetName != "" {
+		missing = append(missing, plan.NodeDaemonSetName)
+	}
+
+	err := poll(ctx, reconcileTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
+		var still []string
+		var updates []item
+
+		ctrlItem, ctrlErr := a.pollCSIController(ctx, provider, cfg.SecretHash, plan)
+		if ctrlErr != nil {
+			return false, ctrlErr
 		}
 		if !ctrlItem.done {
-			still = append(still, hcloudControllerName)
+			still = append(still, plan.ControllerName)
 		}
+		updates = append(updates, ctrlItem)
 
-		nodeItem := item{name: hcloudNodeName, state: "waiting for daemonset"}
-		ds, err := a.client.AppsV1().DaemonSets(hcloudCSINamespace).Get(ctx, hcloudNodeName, metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return false, fmt.Errorf("reading %s daemonset: %w", hcloudNodeName, err)
-		}
-		if err == nil {
-			switch {
-			case ds.DeletionTimestamp != nil:
-				nodeItem.state = "being deleted"
-			case daemonSetReady(*ds):
-				nodeItem.state = running(ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
-				nodeItem.done = true
-			case ds.Status.ObservedGeneration < ds.Generation || ds.Status.DesiredNumberScheduled <= 0:
-				nodeItem.state = "waiting for nodes"
-			default:
-				nodeItem.state = running(ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
+		if plan.NodeDaemonSetName != "" {
+			nodeItem := item{name: plan.NodeDaemonSetName, state: "waiting for daemonset"}
+			ds, err := a.client.AppsV1().DaemonSets(plan.Namespace).Get(ctx, plan.NodeDaemonSetName, metav1.GetOptions{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				return false, fmt.Errorf("reading %s daemonset: %w", plan.NodeDaemonSetName, err)
 			}
-		}
-		if !nodeItem.done {
-			still = append(still, hcloudNodeName)
+			if err == nil {
+				switch {
+				case !ownedByStorage(ds, provider):
+					return false, fmt.Errorf("DaemonSet/%s is not managed by moostack", plan.NodeDaemonSetName)
+				case ds.DeletionTimestamp != nil:
+					nodeItem.state = "being deleted"
+				case daemonSetReady(*ds):
+					nodeItem.state = running(ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
+					nodeItem.done = true
+				case ds.Status.ObservedGeneration < ds.Generation || ds.Status.DesiredNumberScheduled <= 0:
+					nodeItem.state = "waiting for nodes"
+				default:
+					nodeItem.state = running(ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
+				}
+			}
+			if !nodeItem.done {
+				still = append(still, plan.NodeDaemonSetName)
+			}
+			updates = append(updates, nodeItem)
 		}
 
-		t.are(ctrlItem, nodeItem)
+		t.are(updates...)
 		missing = still
 		return len(missing) == 0, nil
 	})
 	if err != nil {
-		t.fail()
 		if errors.Is(err, errNotInTime) {
-			return fmt.Errorf("%s storage isn't ready: still waiting for %s", hcloudCSIStorageBackend, strings.Join(missing, ", "))
+			return fmt.Errorf("%s storage isn't ready: still waiting for %s", provider, strings.Join(missing, ", "))
 		}
 		return err
 	}
 	return nil
 }
 
-func (a *api) hasStaleHCloudControllerPods(ctx context.Context, secretHash, caHash string) (bool, error) {
-	pods, err := a.client.CoreV1().Pods(hcloudCSINamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: hcloudCSIControllerPodSelectorString(),
+type csiControllerStatus struct {
+	found         bool
+	deleting      bool
+	ready         bool
+	generation    int64
+	observedGen   int64
+	readyReplicas int32
+	wantReplicas  int32
+}
+
+func (a *api) readCSIControllerStatus(ctx context.Context, provider string, plan csiPlan) (csiControllerStatus, string, error) {
+	if plan.ControllerKind == csiControllerStatefulSet {
+		sts, err := a.client.AppsV1().StatefulSets(plan.Namespace).Get(ctx, plan.ControllerName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return csiControllerStatus{}, "waiting for statefulset", nil
+		}
+		if err != nil {
+			return csiControllerStatus{}, "", fmt.Errorf("reading %s statefulset: %w", plan.ControllerName, err)
+		}
+		if !ownedByStorage(sts, provider) {
+			return csiControllerStatus{}, "", fmt.Errorf("StatefulSet/%s is not managed by moostack", plan.ControllerName)
+		}
+		want := int32(1)
+		if sts.Spec.Replicas != nil {
+			want = *sts.Spec.Replicas
+		}
+		return csiControllerStatus{
+			found:         true,
+			deleting:      sts.DeletionTimestamp != nil,
+			ready:         statefulSetReady(*sts),
+			generation:    sts.Generation,
+			observedGen:   sts.Status.ObservedGeneration,
+			readyReplicas: sts.Status.ReadyReplicas,
+			wantReplicas:  want,
+		}, "", nil
+	}
+
+	dep, err := a.client.AppsV1().Deployments(plan.Namespace).Get(ctx, plan.ControllerName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return csiControllerStatus{}, "waiting for deployment", nil
+	}
+	if err != nil {
+		return csiControllerStatus{}, "", fmt.Errorf("reading %s deployment: %w", plan.ControllerName, err)
+	}
+	if !ownedByStorage(dep, provider) {
+		return csiControllerStatus{}, "", fmt.Errorf("Deployment/%s is not managed by moostack", plan.ControllerName)
+	}
+	if dep.DeletionTimestamp != nil {
+		return csiControllerStatus{found: true, deleting: true}, "", nil
+	}
+	waiting, err := deploymentRollingOut(*dep)
+	if err != nil {
+		return csiControllerStatus{}, "", err
+	}
+	want := int32(1)
+	if dep.Spec.Replicas != nil {
+		want = *dep.Spec.Replicas
+	}
+	return csiControllerStatus{
+		found:         true,
+		ready:         waiting == "" && dep.Status.AvailableReplicas >= 1,
+		generation:    dep.Generation,
+		observedGen:   dep.Status.ObservedGeneration,
+		readyReplicas: dep.Status.AvailableReplicas,
+		wantReplicas:  want,
+	}, "", nil
+}
+
+func (a *api) pollCSIController(ctx context.Context, provider, secretHash string, plan csiPlan) (item, error) {
+	ctrlItem := item{name: plan.ControllerName}
+	st, missingState, err := a.readCSIControllerStatus(ctx, provider, plan)
+	if err != nil {
+		return ctrlItem, err
+	}
+	if !st.found {
+		ctrlItem.state = missingState
+		return ctrlItem, nil
+	}
+	if st.deleting {
+		ctrlItem.state = "being deleted"
+		return ctrlItem, nil
+	}
+	if st.ready {
+		stale, err := a.hasStaleCSIControllerPods(ctx, provider, plan, secretHash, plan.CAHash)
+		if err != nil {
+			return ctrlItem, err
+		}
+		if stale {
+			ctrlItem.state = "waiting for old controller pod to terminate"
+		} else {
+			ctrlItem.state = running(st.readyReplicas, st.wantReplicas)
+			ctrlItem.done = true
+		}
+		return ctrlItem, nil
+	}
+	if st.observedGen >= st.generation {
+		if crashErr := a.checkCSIControllerCrash(ctx, provider, secretHash, plan); crashErr != nil {
+			return ctrlItem, crashErr
+		}
+	}
+	if st.observedGen < st.generation {
+		ctrlItem.state = "waiting for rollout"
+	} else {
+		ctrlItem.state = running(st.readyReplicas, st.wantReplicas)
+	}
+	return ctrlItem, nil
+}
+
+func (a *api) hasStaleCSIControllerPods(ctx context.Context, provider string, plan csiPlan, secretHash, caHash string) (bool, error) {
+	pods, err := a.client.CoreV1().Pods(plan.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: plan.ControllerSelector,
 	})
 	if err != nil {
-		return false, fmt.Errorf("listing %s pods: %w", hcloudControllerName, err)
+		return false, fmt.Errorf("listing %s pods: %w", plan.ControllerName, err)
 	}
 	for _, p := range pods.Items {
-		if !ownedByStorage(&p, hcloudCSIStorageBackend) {
+		if !ownedByStorage(&p, provider) {
 			continue
 		}
 		if p.DeletionTimestamp != nil {
@@ -633,15 +1148,15 @@ func (a *api) hasStaleHCloudControllerPods(ctx context.Context, secretHash, caHa
 	return false, nil
 }
 
-func (a *api) checkHCloudControllerCrash(ctx context.Context, secretHash, caHash string) error {
-	pods, err := a.client.CoreV1().Pods(hcloudCSINamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: hcloudCSIControllerPodSelectorString(),
+func (a *api) checkCSIControllerCrash(ctx context.Context, provider, secretHash string, plan csiPlan) error {
+	pods, err := a.client.CoreV1().Pods(plan.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: plan.ControllerSelector,
 	})
 	if err != nil {
 		return nil
 	}
 	for _, p := range pods.Items {
-		if !ownedByStorage(&p, hcloudCSIStorageBackend) {
+		if !ownedByStorage(&p, provider) {
 			continue
 		}
 		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
@@ -650,71 +1165,117 @@ func (a *api) checkHCloudControllerCrash(ctx context.Context, secretHash, caHash
 		if secretHash != "" && p.Annotations[secretHashAnnotation] != secretHash {
 			continue
 		}
-		if p.Annotations[caHashAnnotation] != caHash {
+		if p.Annotations[caHashAnnotation] != plan.CAHash {
 			continue
 		}
 		for _, cs := range p.Status.ContainerStatuses {
-			if cs.Name != "hcloud-csi-driver" {
+			if plan.DriverContainer != "" && cs.Name != plan.DriverContainer {
 				continue
 			}
 			if cs.Ready && cs.State.Running != nil {
 				continue
 			}
 			if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
-				return errors.New("hcloud-csi-controller is crash-looping; check the Hetzner API token and endpoint")
+				return fmt.Errorf("%s is crash-looping; check the %s storage credentials and options", plan.ControllerName, provider)
 			}
 			if cs.RestartCount >= 2 && cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.ExitCode != 0 {
-				return errors.New("hcloud-csi-controller failed to start; check the Hetzner API token and endpoint")
+				return fmt.Errorf("%s failed to start; check the %s storage credentials and options", plan.ControllerName, provider)
 			}
 		}
 	}
 	return nil
 }
 
-func (a *api) replaceStorageClassIfImmutableDiff(ctx context.Context, wantFS string) error {
-	live, err := a.client.StorageV1().StorageClasses().Get(ctx, hcloudStorageClass, metav1.GetOptions{})
+func storageClassImmutableEqual(live *storagev1.StorageClass, want *unstructured.Unstructured) bool {
+	wantProv, _, _ := unstructured.NestedString(want.Object, "provisioner")
+	if live.Provisioner != wantProv {
+		return false
+	}
+	wantParams, _, _ := unstructured.NestedStringMap(want.Object, "parameters")
+	if len(live.Parameters) != len(wantParams) {
+		return false
+	}
+	for k, v := range wantParams {
+		if live.Parameters[k] != v {
+			return false
+		}
+	}
+	wantBinding, _, _ := unstructured.NestedString(want.Object, "volumeBindingMode")
+	if wantBinding != "" {
+		if live.VolumeBindingMode == nil || string(*live.VolumeBindingMode) != wantBinding {
+			return false
+		}
+	}
+	wantReclaim, _, _ := unstructured.NestedString(want.Object, "reclaimPolicy")
+	if wantReclaim != "" {
+		if live.ReclaimPolicy == nil || string(*live.ReclaimPolicy) != wantReclaim {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *api) replaceStorageClassIfImmutableDiff(ctx context.Context, provider string, want *unstructured.Unstructured, tell func(orchestrator.Progress)) error {
+	scName := want.GetName()
+	live, err := a.client.StorageV1().StorageClasses().Get(ctx, scName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("reading %s StorageClass: %w", hcloudStorageClass, err)
+		return fmt.Errorf("reading %s StorageClass: %w", scName, err)
 	}
-	if !ownedByStorage(live, hcloudCSIStorageBackend) {
-		return fmt.Errorf("StorageClass/%s exists and is not managed by moostack", hcloudStorageClass)
+	if !ownedByStorage(live, provider) {
+		return fmt.Errorf("StorageClass/%s exists and is not managed by moostack", scName)
 	}
 	if live.DeletionTimestamp != nil {
-		return fmt.Errorf("StorageClass/%s %w; retry once it is gone", hcloudStorageClass, errObjectTerminating)
+		return fmt.Errorf("StorageClass/%s %w; retry once it is gone", scName, errObjectTerminating)
 	}
-	same := live.Provisioner == hcloudCSIDriverName &&
-		len(live.Parameters) == 1 && live.Parameters["fsType"] == wantFS &&
-		live.VolumeBindingMode != nil && *live.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer &&
-		live.ReclaimPolicy != nil && *live.ReclaimPolicy == corev1.PersistentVolumeReclaimDelete
-	if same {
+	if storageClassImmutableEqual(live, want) {
 		return nil
 	}
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
+	t := &items{tell: tell, step: orchestrator.Applying}
+	t.are(item{name: scName, state: "replacing"})
 	uid := live.UID
-	if err := a.client.StorageV1().StorageClasses().Delete(ctx, hcloudStorageClass, metav1.DeleteOptions{
-		Preconditions: metav1.NewUIDPreconditions(string(uid)),
+	precond := metav1.NewUIDPreconditions(string(uid))
+	if live.ResourceVersion != "" {
+		rv := live.ResourceVersion
+		precond.ResourceVersion = &rv
+	}
+	if err := a.client.StorageV1().StorageClasses().Delete(ctx, scName, metav1.DeleteOptions{
+		Preconditions: precond,
 	}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("replacing %s StorageClass: %w", hcloudStorageClass, err)
+		t.fail()
+		return fmt.Errorf("replacing %s StorageClass: %w", scName, err)
 	}
 	err = poll(ctx, reconcileTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
-		cur, err := a.client.StorageV1().StorageClasses().Get(ctx, hcloudStorageClass, metav1.GetOptions{})
+		cur, err := a.client.StorageV1().StorageClasses().Get(ctx, scName, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
 		if err != nil {
-			return false, fmt.Errorf("waiting for %s StorageClass replacement: %w", hcloudStorageClass, err)
+			return false, fmt.Errorf("waiting for %s StorageClass replacement: %w", scName, err)
 		}
-		return cur.UID != uid, nil
+		if cur.UID != uid {
+			return true, nil
+		}
+		t.are(item{name: scName, state: "waiting for removal"})
+		return false, nil
 	})
-	if errors.Is(err, errNotInTime) {
-		return fmt.Errorf("StorageClass/%s didn't disappear in time for replacement", hcloudStorageClass)
+	if err != nil {
+		t.fail()
+		if errors.Is(err, errNotInTime) {
+			return fmt.Errorf("StorageClass/%s didn't disappear in time for replacement", scName)
+		}
+		return err
 	}
-	return err
+	t.are(item{name: scName, state: "replaced", done: true})
+	return nil
 }
 
-func (a *api) deleteOwnedStorageObject(ctx context.Context, o *unstructured.Unstructured) error {
+func (a *api) deleteOwnedStorageObject(ctx context.Context, provider string, o *unstructured.Unstructured) error {
 	r, err := a.resource(ctx, o)
 	if err != nil {
 		if meta.IsNoMatchError(err) {
@@ -723,26 +1284,79 @@ func (a *api) deleteOwnedStorageObject(ctx context.Context, o *unstructured.Unst
 		return err
 	}
 	return a.deleteLiveObject(ctx, r, o.GetName(), func(live metav1.Object) bool {
-		return ownedByStorage(live, hcloudCSIStorageBackend)
+		return ownedByStorage(live, provider)
 	})
 }
 
-func (a *api) disableHetznerStorage(ctx context.Context, tell func(orchestrator.Progress)) error {
-	inUse, err := a.hetznerVolumesInUse(ctx)
+func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, startRemoving func() *items) error {
+	provider := drv.Spec().Name
+	plan, err := placeholderCSIPlan(drv)
+	if err != nil {
+		return err
+	}
+
+	scList, err := a.client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{
+		LabelSelector: storageProviderSelectorString(provider),
+	})
+	if err != nil {
+		return fmt.Errorf("listing %s StorageClasses: %w", provider, err)
+	}
+	ownedSCNames := map[string]bool{}
+	var liveSCObjs []*unstructured.Unstructured
+	for _, sc := range scList.Items {
+		if ownedByStorage(&sc, provider) {
+			ownedSCNames[sc.Name] = true
+			liveSCObjs = append(liveSCObjs, &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "storage.k8s.io/v1",
+				"kind":       "StorageClass",
+				"metadata":   map[string]any{"name": sc.Name},
+			}})
+		}
+	}
+	slices.SortFunc(liveSCObjs, func(x, y *unstructured.Unstructured) int {
+		return cmp.Compare(x.GetName(), y.GetName())
+	})
+
+	before, hasRecord, err := a.readStorageRecord(ctx, provider)
+	if err != nil {
+		return err
+	}
+	if err := a.addRecordedOwnedSCNames(ctx, provider, before, ownedSCNames); err != nil {
+		return err
+	}
+
+	_, inUse, err := a.csiVolumesInUse(ctx, ownedSCNames, plan.CSIDriverName)
 	if err != nil {
 		return err
 	}
 	if len(inUse) > 0 {
-		return fmt.Errorf("storage backend %q is still in use by %s; remove those volumes first", hcloudCSIStorageBackend, strings.Join(inUse, ", "))
+		return fmt.Errorf("storage provider %q is still in use by %s; remove those volumes first", provider, strings.Join(inUse, ", "))
 	}
 
-	before, hasRecord, err := a.readStorageRecord(ctx)
-	if err != nil {
-		return err
+	teardownStages := make([]storageTeardownStage, len(plan.TeardownStages))
+	copy(teardownStages, plan.TeardownStages)
+	if len(teardownStages) > 0 {
+		var stage0 []*unstructured.Unstructured
+		seenStage0 := map[string]bool{}
+		for _, o := range liveSCObjs {
+			k := o.GetKind() + "/" + o.GetName()
+			seenStage0[k] = true
+			stage0 = append(stage0, o)
+		}
+		for _, o := range teardownStages[0].objs {
+			if o.GetKind() == "StorageClass" {
+				continue
+			}
+			k := o.GetKind() + "/" + o.GetName()
+			if !seenStage0[k] {
+				seenStage0[k] = true
+				stage0 = append(stage0, o)
+			}
+		}
+		teardownStages[0].objs = stage0
 	}
 
-	teardownStages := hcloudCSITeardownObjects()
-	present := hasRecord
+	present := hasRecord || len(liveSCObjs) > 0
 	if !present {
 		for _, stage := range teardownStages {
 			for _, o := range stage.objs {
@@ -750,7 +1364,7 @@ func (a *api) disableHetznerStorage(ctx context.Context, tell func(orchestrator.
 				if err != nil {
 					return err
 				}
-				if live != nil && ownedByStorage(live, hcloudCSIStorageBackend) {
+				if live != nil && ownedByStorage(live, provider) {
 					present = true
 					break
 				}
@@ -764,58 +1378,57 @@ func (a *api) disableHetznerStorage(ctx context.Context, tell func(orchestrator.
 		return nil
 	}
 
-	tell(orchestrator.Progress{Step: orchestrator.Removing})
-	t := &items{tell: tell, step: orchestrator.Removing, gone: "removed"}
-
+	t := startRemoving()
 	var handled []clusterEntry
 	for i, stage := range teardownStages {
-		t.are(item{name: stage.label, state: "removing"})
+		itemName := provider + "/" + stage.label
+		t.are(item{name: itemName, state: "removing"})
 		for _, o := range stage.objs {
 			handled = append(handled, clusterEntryOf(o))
-			if err := a.deleteOwnedStorageObject(ctx, o); err != nil {
+			if err := a.deleteOwnedStorageObject(ctx, provider, o); err != nil {
 				t.fail()
 				return fmt.Errorf("removing %s: %w", kindAndName(o), err)
 			}
 		}
 		if i == 0 {
-			inUseAfterSC, err := a.hetznerVolumesInUse(ctx)
+			_, inUseAfterSC, err := a.csiVolumesInUse(ctx, ownedSCNames, plan.CSIDriverName)
 			if err != nil {
 				t.fail()
 				return err
 			}
 			if len(inUseAfterSC) > 0 {
 				t.fail()
-				return fmt.Errorf("storage backend %q is still in use by %s; remove those volumes first", hcloudCSIStorageBackend, strings.Join(inUseAfterSC, ", "))
+				return fmt.Errorf("storage provider %q is still in use by %s; remove those volumes first", provider, strings.Join(inUseAfterSC, ", "))
 			}
 		}
 		if stage.waitPodSelector != "" {
-			if err := a.waitPodsGone(ctx, hcloudCSINamespace, stage.waitPodSelector, stage.label, t); err != nil {
+			if err := a.waitStoragePodsGone(ctx, provider, plan.Namespace, stage.waitPodSelector, itemName, t); err != nil {
 				t.fail()
 				return err
 			}
 		}
-		t.are(item{name: stage.label, state: "removed", done: true})
+		t.are(item{name: itemName, state: "removed", done: true})
 	}
 
 	for _, entry := range before {
 		if hasClusterEntry(handled, entry) {
 			continue
 		}
-		if err := a.deleteRecordedStorage(ctx, entry); err != nil {
+		if err := a.deleteRecordedStorage(ctx, provider, entry); err != nil {
 			t.fail()
 			return fmt.Errorf("removing %s: %w", entry.String(), err)
 		}
 	}
 	if hasRecord {
-		if err := a.deleteOwnedStorageObject(ctx, storageRecordObject(nil)); err != nil {
+		if err := a.deleteOwnedStorageObject(ctx, provider, storageRecordObject(plan.PartName, provider, nil)); err != nil {
 			t.fail()
-			return fmt.Errorf("removing %s storage record: %w", hcloudCSIStorageBackend, err)
+			return fmt.Errorf("removing %s storage record: %w", provider, err)
 		}
 	}
 	return nil
 }
 
-func (a *api) waitPodsGone(ctx context.Context, namespace, selector, label string, t *items) error {
+func (a *api) waitStoragePodsGone(ctx context.Context, provider, namespace, selector, label string, t *items) error {
 	err := poll(ctx, reconcileTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
 		pods, err := a.client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 		if err != nil {
@@ -823,7 +1436,7 @@ func (a *api) waitPodsGone(ctx context.Context, namespace, selector, label strin
 		}
 		remaining := 0
 		for i := range pods.Items {
-			if ownedByStorage(&pods.Items[i], hcloudCSIStorageBackend) {
+			if ownedByStorage(&pods.Items[i], provider) {
 				remaining++
 			}
 		}
@@ -839,63 +1452,7 @@ func (a *api) waitPodsGone(ctx context.Context, namespace, selector, label strin
 	return err
 }
 
-type storageTeardownStage struct {
-	label           string
-	objs            []*unstructured.Unstructured
-	waitPodSelector string
-}
-
-func hcloudCSITeardownObjects() []storageTeardownStage {
-	dummy := hcloudCSIObjects(model.StorageBackend{
-		Name:        hcloudCSIStorageBackend,
-		FS:          "ext4",
-		Endpoint:    "https://api.hetzner.cloud/v1",
-		CA:          "placeholder",
-		SecretHash:  "0000000000000000",
-		Credentials: map[string]string{"token": "placeholder"},
-	})
-	byKey := map[string]*unstructured.Unstructured{}
-	for _, o := range dummy {
-		byKey[o.GetKind()+"/"+o.GetName()] = o
-	}
-	return []storageTeardownStage{
-		{
-			label: "storage class and CSI driver",
-			objs: []*unstructured.Unstructured{
-				byKey["StorageClass/"+hcloudStorageClass],
-				byKey["CSIDriver/"+hcloudCSIDriverName],
-			},
-		},
-		{
-			label:           hcloudControllerName,
-			objs:            []*unstructured.Unstructured{byKey["Deployment/"+hcloudControllerName]},
-			waitPodSelector: hcloudCSIControllerPodSelectorString(),
-		},
-		{
-			label:           hcloudNodeName,
-			objs:            []*unstructured.Unstructured{byKey["DaemonSet/"+hcloudNodeName]},
-			waitPodSelector: hcloudCSINodePodSelectorString(),
-		},
-		{
-			label: "credentials and CA",
-			objs: []*unstructured.Unstructured{
-				byKey["Secret/"+hcloudSecretName],
-				byKey["ConfigMap/"+hcloudCAConfigMapName],
-			},
-		},
-		{
-			label: "RBAC and service accounts",
-			objs: []*unstructured.Unstructured{
-				byKey["ClusterRoleBinding/"+hcloudControllerName],
-				byKey["ClusterRole/"+hcloudControllerName],
-				byKey["ServiceAccount/"+hcloudNodeName],
-				byKey["ServiceAccount/"+hcloudControllerName],
-			},
-		},
-	}
-}
-
-func storageRecordObject(entries []clusterEntry) *unstructured.Unstructured {
+func storageRecordObject(partName, provider string, entries []clusterEntry) *unstructured.Unstructured {
 	lines := make([]string, 0, len(entries))
 	for _, e := range entries {
 		lines = append(lines, e.String())
@@ -904,9 +1461,9 @@ func storageRecordObject(entries []clusterEntry) *unstructured.Unstructured {
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata": map[string]any{
-			"name":      hcloudStorageStateName,
+			"name":      storageStateName(provider),
 			"namespace": systemNamespace,
-			"labels":    storageLabels(partHCloudCSI, hcloudCSIStorageBackend, ""),
+			"labels":    storageLabels(partName, provider, ""),
 		},
 		"data": map[string]any{
 			"objects": strings.Join(lines, "\n"),
@@ -914,15 +1471,15 @@ func storageRecordObject(entries []clusterEntry) *unstructured.Unstructured {
 	}}
 }
 
-func (a *api) readStorageRecord(ctx context.Context) ([]clusterEntry, bool, error) {
-	cm, err := a.client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, hcloudStorageStateName, metav1.GetOptions{})
+func (a *api) readStorageRecord(ctx context.Context, provider string) ([]clusterEntry, bool, error) {
+	cm, err := a.client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, storageStateName(provider), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("reading %s storage record: %w", hcloudCSIStorageBackend, err)
+		return nil, false, fmt.Errorf("reading %s storage record: %w", provider, err)
 	}
-	if !ownedByStorage(cm, hcloudCSIStorageBackend) {
+	if !ownedByStorage(cm, provider) {
 		return nil, false, nil
 	}
 	var entries []clusterEntry
@@ -934,475 +1491,14 @@ func (a *api) readStorageRecord(ctx context.Context) ([]clusterEntry, bool, erro
 	return entries, true, nil
 }
 
-func (a *api) writeStorageRecord(ctx context.Context, entries []clusterEntry) error {
-	return a.put(ctx, storageRecordObject(entries), refuseForeignOrTerminating(func(live metav1.Object) bool {
-		return ownedByStorage(live, hcloudCSIStorageBackend)
+func (a *api) writeStorageRecord(ctx context.Context, partName, provider string, entries []clusterEntry) error {
+	return a.put(ctx, storageRecordObject(partName, provider, entries), refuseForeignOrTerminating(func(live metav1.Object) bool {
+		return ownedByStorage(live, provider)
 	}))
 }
 
-func (a *api) deleteRecordedStorage(ctx context.Context, entry clusterEntry) error {
+func (a *api) deleteRecordedStorage(ctx context.Context, provider string, entry clusterEntry) error {
 	return a.deleteRecordedOwned(ctx, entry, func(live metav1.Object) bool {
-		return ownedByStorage(live, hcloudCSIStorageBackend)
+		return ownedByStorage(live, provider)
 	})
-}
-
-func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
-	fsType := cfg.FS
-	if fsType == "" {
-		fsType = "ext4"
-	}
-	commonLabels := func(component string) map[string]any {
-		return versionedStorageLabels(partHCloudCSI, hcloudCSIStorageBackend, component, cfg.Version)
-	}
-
-	driverEnv := []any{
-		map[string]any{"name": "CSI_ENDPOINT", "value": "unix:///run/csi/socket"},
-		map[string]any{
-			"name": "HCLOUD_TOKEN",
-			"valueFrom": map[string]any{
-				"secretKeyRef": map[string]any{
-					"name": hcloudSecretName,
-					"key":  "token",
-				},
-			},
-		},
-		map[string]any{
-			"name": "KUBE_NODE_NAME",
-			"valueFrom": map[string]any{
-				"fieldRef": map[string]any{
-					"apiVersion": "v1",
-					"fieldPath":  "spec.nodeName",
-				},
-			},
-		},
-		map[string]any{"name": "ENABLE_METRICS", "value": "false"},
-	}
-	driverMounts := []any{
-		map[string]any{
-			"name":      "socket-dir",
-			"mountPath": "/run/csi",
-		},
-	}
-	ctrlVolumes := []any{
-		map[string]any{
-			"name":     "socket-dir",
-			"emptyDir": map[string]any{},
-		},
-	}
-	ctrlPodAnnotations := map[string]any{
-		secretHashAnnotation: cfg.SecretHash,
-		caHashAnnotation:     "",
-	}
-	if cfg.Endpoint != "" {
-		driverEnv = append(driverEnv, map[string]any{"name": "HCLOUD_ENDPOINT", "value": cfg.Endpoint})
-	}
-	if cfg.CA != "" {
-		driverEnv = append(driverEnv, map[string]any{"name": "SSL_CERT_FILE", "value": "/etc/ssl/certs/hcloud-ca.pem"})
-		driverMounts = append(driverMounts, map[string]any{
-			"name":      "hcloud-ca",
-			"mountPath": "/etc/ssl/certs/hcloud-ca.pem",
-			"subPath":   "hcloud-ca.pem",
-			"readOnly":  true,
-		})
-		ctrlVolumes = append(ctrlVolumes, map[string]any{
-			"name": "hcloud-ca",
-			"configMap": map[string]any{
-				"name": hcloudCAConfigMapName,
-			},
-		})
-		ctrlPodAnnotations[caHashAnnotation] = model.StorageSecretHash(cfg.CA)
-	}
-
-	ctrlPodLabels := commonLabels(componentController)
-	nodePodLabels := commonLabels(componentNode)
-
-	objs := []*unstructured.Unstructured{
-		{Object: map[string]any{
-			"apiVersion": "v1",
-			"kind":       "ServiceAccount",
-			"metadata": map[string]any{
-				"name":      hcloudControllerName,
-				"namespace": hcloudCSINamespace,
-				"labels":    commonLabels("controller"),
-			},
-		}},
-		{Object: map[string]any{
-			"apiVersion": "v1",
-			"kind":       "ServiceAccount",
-			"metadata": map[string]any{
-				"name":      hcloudNodeName,
-				"namespace": hcloudCSINamespace,
-				"labels":    commonLabels("node"),
-			},
-		}},
-		{Object: map[string]any{
-			"apiVersion": "rbac.authorization.k8s.io/v1",
-			"kind":       "ClusterRole",
-			"metadata": map[string]any{
-				"name":   hcloudControllerName,
-				"labels": commonLabels("controller"),
-			},
-			"rules": []any{
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"events"},
-					"verbs":     []any{"get", "list", "watch", "create", "update", "patch"},
-				},
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"persistentvolumes"},
-					"verbs":     []any{"get", "list", "watch", "create", "delete", "patch"},
-				},
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"persistentvolumeclaims"},
-					"verbs":     []any{"get", "list", "watch", "update"},
-				},
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"persistentvolumeclaims/status"},
-					"verbs":     []any{"patch"},
-				},
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"nodes"},
-					"verbs":     []any{"get", "list", "watch"},
-				},
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"pods"},
-					"verbs":     []any{"get", "list", "watch"},
-				},
-				map[string]any{
-					"apiGroups": []any{"storage.k8s.io"},
-					"resources": []any{"storageclasses", "csinodes", "volumeattributesclasses"},
-					"verbs":     []any{"get", "list", "watch"},
-				},
-				map[string]any{
-					"apiGroups": []any{"storage.k8s.io"},
-					"resources": []any{"volumeattachments"},
-					"verbs":     []any{"get", "list", "watch", "patch"},
-				},
-				map[string]any{
-					"apiGroups": []any{"storage.k8s.io"},
-					"resources": []any{"volumeattachments/status"},
-					"verbs":     []any{"patch"},
-				},
-			},
-		}},
-		{Object: map[string]any{
-			"apiVersion": "rbac.authorization.k8s.io/v1",
-			"kind":       "ClusterRoleBinding",
-			"metadata": map[string]any{
-				"name":   hcloudControllerName,
-				"labels": commonLabels("controller"),
-			},
-			"roleRef": map[string]any{
-				"apiGroup": "rbac.authorization.k8s.io",
-				"kind":     "ClusterRole",
-				"name":     hcloudControllerName,
-			},
-			"subjects": []any{
-				map[string]any{
-					"kind":      "ServiceAccount",
-					"name":      hcloudControllerName,
-					"namespace": hcloudCSINamespace,
-				},
-			},
-		}},
-		{Object: map[string]any{
-			"apiVersion": "v1",
-			"kind":       "Secret",
-			"metadata": map[string]any{
-				"name":      hcloudSecretName,
-				"namespace": hcloudCSINamespace,
-				"labels":    commonLabels("controller"),
-				"annotations": map[string]any{
-					secretHashAnnotation: cfg.SecretHash,
-				},
-			},
-			"type": "Opaque",
-			"data": map[string]any{
-				"token": base64.StdEncoding.EncodeToString([]byte(cfg.Credentials["token"])),
-			},
-		}},
-	}
-
-	if cfg.CA != "" {
-		objs = append(objs, &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "v1",
-			"kind":       "ConfigMap",
-			"metadata": map[string]any{
-				"name":      hcloudCAConfigMapName,
-				"namespace": hcloudCSINamespace,
-				"labels":    commonLabels("controller"),
-			},
-			"data": map[string]any{
-				"hcloud-ca.pem": cfg.CA,
-			},
-		}})
-	}
-
-	objs = append(objs,
-		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "storage.k8s.io/v1",
-			"kind":       "CSIDriver",
-			"metadata": map[string]any{
-				"name":   hcloudCSIDriverName,
-				"labels": commonLabels(""),
-			},
-			"spec": map[string]any{
-				"attachRequired":       true,
-				"podInfoOnMount":       true,
-				"fsGroupPolicy":        "File",
-				"volumeLifecycleModes": []any{"Persistent"},
-			},
-		}},
-		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "storage.k8s.io/v1",
-			"kind":       "StorageClass",
-			"metadata": map[string]any{
-				"name":   hcloudStorageClass,
-				"labels": commonLabels(""),
-			},
-			"provisioner":          hcloudCSIDriverName,
-			"volumeBindingMode":    "WaitForFirstConsumer",
-			"allowVolumeExpansion": true,
-			"reclaimPolicy":        "Delete",
-			"parameters": map[string]any{
-				"fsType": fsType,
-			},
-		}},
-		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "apps/v1",
-			"kind":       "Deployment",
-			"metadata": map[string]any{
-				"name":      hcloudControllerName,
-				"namespace": hcloudCSINamespace,
-				"labels":    commonLabels("controller"),
-			},
-			"spec": map[string]any{
-				"replicas": int64(1),
-				"selector": map[string]any{
-					"matchLabels": hcloudCSIControllerSelector(),
-				},
-				"template": map[string]any{
-					"metadata": map[string]any{
-						"labels":      ctrlPodLabels,
-						"annotations": ctrlPodAnnotations,
-					},
-					"spec": map[string]any{
-						"serviceAccountName": hcloudControllerName,
-						"priorityClassName":  "system-cluster-critical",
-						"containers": []any{
-							map[string]any{
-								"name":            "hcloud-csi-driver",
-								"image":           hcloudDriverImage(cfg.Version),
-								"imagePullPolicy": "IfNotPresent",
-								"command":         []any{"/bin/hcloud-csi-driver", "-controller"},
-								"env":             driverEnv,
-								"livenessProbe": map[string]any{
-									"failureThreshold":    int64(5),
-									"initialDelaySeconds": int64(10),
-									"periodSeconds":       int64(2),
-									"timeoutSeconds":      int64(3),
-									"httpGet": map[string]any{
-										"path": "/healthz",
-										"port": int64(9808),
-									},
-								},
-								"volumeMounts": driverMounts,
-							},
-							map[string]any{
-								"name":            "csi-attacher",
-								"image":           hcloudAttacherImage,
-								"imagePullPolicy": "IfNotPresent",
-								"args":            []any{"--csi-address=/run/csi/socket", "--timeout=60s"},
-								"volumeMounts": []any{
-									map[string]any{"name": "socket-dir", "mountPath": "/run/csi"},
-								},
-							},
-							map[string]any{
-								"name":            "csi-resizer",
-								"image":           hcloudResizerImage,
-								"imagePullPolicy": "IfNotPresent",
-								"args":            []any{"--csi-address=/run/csi/socket", "--timeout=60s"},
-								"volumeMounts": []any{
-									map[string]any{"name": "socket-dir", "mountPath": "/run/csi"},
-								},
-							},
-							map[string]any{
-								"name":            "csi-provisioner",
-								"image":           hcloudProvisionerImage,
-								"imagePullPolicy": "IfNotPresent",
-								"args":            []any{"--csi-address=/run/csi/socket", "--feature-gates=Topology=true", "--default-fstype=" + fsType},
-								"volumeMounts": []any{
-									map[string]any{"name": "socket-dir", "mountPath": "/run/csi"},
-								},
-							},
-							map[string]any{
-								"name":            "liveness-probe",
-								"image":           hcloudLivenessProbeImage,
-								"imagePullPolicy": "IfNotPresent",
-								"args":            []any{"--csi-address=/run/csi/socket"},
-								"ports": []any{
-									map[string]any{"name": "healthz", "containerPort": int64(9808), "protocol": "TCP"},
-								},
-								"volumeMounts": []any{
-									map[string]any{"name": "socket-dir", "mountPath": "/run/csi"},
-								},
-							},
-						},
-						"volumes": ctrlVolumes,
-					},
-				},
-			},
-		}},
-		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "apps/v1",
-			"kind":       "DaemonSet",
-			"metadata": map[string]any{
-				"name":      hcloudNodeName,
-				"namespace": hcloudCSINamespace,
-				"labels":    commonLabels("node"),
-			},
-			"spec": map[string]any{
-				"selector": map[string]any{
-					"matchLabels": hcloudCSINodeSelector(),
-				},
-				"template": map[string]any{
-					"metadata": map[string]any{
-						"labels": nodePodLabels,
-					},
-					"spec": map[string]any{
-						"serviceAccountName": hcloudNodeName,
-						"priorityClassName":  "system-node-critical",
-						"tolerations": []any{
-							map[string]any{"effect": "NoExecute", "operator": "Exists"},
-							map[string]any{"effect": "NoSchedule", "operator": "Exists"},
-							map[string]any{"key": "CriticalAddonsOnly", "operator": "Exists"},
-						},
-						"affinity": map[string]any{
-							"nodeAffinity": map[string]any{
-								"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{
-									"nodeSelectorTerms": []any{
-										map[string]any{
-											"matchExpressions": []any{
-												map[string]any{
-													"key":      "instance.hetzner.cloud/is-root-server",
-													"operator": "NotIn",
-													"values":   []any{"true"},
-												},
-												map[string]any{
-													"key":      "instance.hetzner.cloud/provided-by",
-													"operator": "NotIn",
-													"values":   []any{"robot"},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-						"containers": []any{
-							map[string]any{
-								"name":            "hcloud-csi-driver",
-								"image":           hcloudDriverImage(cfg.Version),
-								"imagePullPolicy": "IfNotPresent",
-								"command":         []any{"/bin/hcloud-csi-driver", "-node"},
-								"env": []any{
-									map[string]any{"name": "CSI_ENDPOINT", "value": "unix:///csi/socket"},
-									map[string]any{"name": "ENABLE_METRICS", "value": "false"},
-								},
-								"livenessProbe": map[string]any{
-									"failureThreshold":    int64(5),
-									"initialDelaySeconds": int64(10),
-									"periodSeconds":       int64(2),
-									"timeoutSeconds":      int64(3),
-									"httpGet": map[string]any{
-										"path": "/healthz",
-										"port": int64(9808),
-									},
-								},
-								"securityContext": map[string]any{
-									"privileged": true,
-								},
-								"volumeMounts": []any{
-									map[string]any{
-										"name":             "kubelet-dir",
-										"mountPath":        "/var/lib/kubelet",
-										"mountPropagation": "Bidirectional",
-									},
-									map[string]any{
-										"name":      "plugin-dir",
-										"mountPath": "/csi",
-									},
-									map[string]any{
-										"name":      "device-dir",
-										"mountPath": "/dev",
-									},
-								},
-							},
-							map[string]any{
-								"name":            "csi-node-driver-registrar",
-								"image":           hcloudRegistrarImage,
-								"imagePullPolicy": "IfNotPresent",
-								"args": []any{
-									"--csi-address=/csi/socket",
-									"--kubelet-registration-path=/var/lib/kubelet/plugins/csi.hetzner.cloud/socket",
-								},
-								"volumeMounts": []any{
-									map[string]any{"name": "plugin-dir", "mountPath": "/csi"},
-									map[string]any{"name": "registration-dir", "mountPath": "/registration"},
-								},
-							},
-							map[string]any{
-								"name":            "liveness-probe",
-								"image":           hcloudLivenessProbeImage,
-								"imagePullPolicy": "IfNotPresent",
-								"args":            []any{"--csi-address=/csi/socket"},
-								"ports": []any{
-									map[string]any{"name": "healthz", "containerPort": int64(9808), "protocol": "TCP"},
-								},
-								"volumeMounts": []any{
-									map[string]any{"name": "plugin-dir", "mountPath": "/csi"},
-								},
-							},
-						},
-						"volumes": []any{
-							map[string]any{
-								"name": "kubelet-dir",
-								"hostPath": map[string]any{
-									"path": "/var/lib/kubelet",
-									"type": "Directory",
-								},
-							},
-							map[string]any{
-								"name": "plugin-dir",
-								"hostPath": map[string]any{
-									"path": "/var/lib/kubelet/plugins/csi.hetzner.cloud/",
-									"type": "DirectoryOrCreate",
-								},
-							},
-							map[string]any{
-								"name": "registration-dir",
-								"hostPath": map[string]any{
-									"path": "/var/lib/kubelet/plugins_registry/",
-									"type": "Directory",
-								},
-							},
-							map[string]any{
-								"name": "device-dir",
-								"hostPath": map[string]any{
-									"path": "/dev",
-									"type": "Directory",
-								},
-							},
-						},
-					},
-				},
-			},
-		}},
-	)
-	return objs
 }

@@ -14,7 +14,6 @@ type Components struct {
 	Zot           string `yaml:"zot,omitempty"`
 	CertManager   string `yaml:"cert_manager,omitempty"`
 	MetricsServer string `yaml:"metrics_server,omitempty"`
-	HetznerCSI    string `yaml:"hetzner_csi,omitempty"`
 }
 
 func (c Components) IsZero() bool {
@@ -26,7 +25,6 @@ type componentsFile struct {
 	Zot           strictString `yaml:"zot"`
 	CertManager   strictString `yaml:"cert_manager"`
 	MetricsServer strictString `yaml:"metrics_server"`
-	HetznerCSI    strictString `yaml:"hetzner_csi"`
 }
 
 func parseComponents(f *componentsFile) (Components, error) {
@@ -41,7 +39,6 @@ func parseComponents(f *componentsFile) (Components, error) {
 		{"zot", f.Zot},
 		{"cert_manager", f.CertManager},
 		{"metrics_server", f.MetricsServer},
-		{"hetzner_csi", f.HetznerCSI},
 	}
 	for _, field := range fields {
 		if field.val.set && field.val.value == "" {
@@ -53,7 +50,6 @@ func parseComponents(f *componentsFile) (Components, error) {
 		Zot:           f.Zot.value,
 		CertManager:   f.CertManager.value,
 		MetricsServer: f.MetricsServer.value,
-		HetznerCSI:    f.HetznerCSI.value,
 	}, nil
 }
 
@@ -69,7 +65,6 @@ func checkComponentVersions(c Components) error {
 	for _, oci := range []struct{ name, version string }{
 		{"console", c.Console},
 		{"metrics_server", c.MetricsServer},
-		{"hetzner_csi", c.HetznerCSI},
 	} {
 		if oci.version != "" && !defaults.IsOCITag(oci.version) {
 			return fmt.Errorf("components: %s: %q is not a valid version tag", oci.name, clipVersionForError(oci.version))
@@ -86,12 +81,9 @@ func checkComponentVersions(c Components) error {
 	return nil
 }
 
-func checkClusterComponents(c Components, features Features, storage Storage) (Components, error) {
+func checkClusterComponents(c Components, features Features) (Components, error) {
 	if c.MetricsServer != "" && !features.MetricsServer {
 		return Components{}, errors.New("components: metrics_server cannot be set while features.metrics_server is false")
-	}
-	if c.HetznerCSI != "" && storage.Hetzner == nil {
-		return Components{}, errors.New("components: hetzner_csi cannot be set while storage.hetzner is unset")
 	}
 	if err := checkComponentVersions(c); err != nil {
 		return Components{}, err
@@ -119,9 +111,6 @@ func componentsNode(c Components) *yaml.Node {
 	}
 	if c.MetricsServer != "" {
 		mapAppend(m, "metrics_server", stringNode(c.MetricsServer))
-	}
-	if c.HetznerCSI != "" {
-		mapAppend(m, "hetzner_csi", stringNode(c.HetznerCSI))
 	}
 	return m
 }

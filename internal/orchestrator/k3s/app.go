@@ -28,11 +28,8 @@ import (
 )
 
 const (
-	localDefaultSize   = "1Gi"
-	hetznerDefaultSize = "10Gi"
-	hetznerMinGB       = 10
-	hetznerMaxGB       = 10000
-	gracePeriod        = 30
+	localDefaultSize = "1Gi"
+	gracePeriod      = 30
 )
 
 const maxLineage = 8
@@ -603,17 +600,7 @@ type resolvedVolume struct {
 	storageClass string
 	sizeRaw      string
 	sizeBytes    int64
-}
-
-func storageBackendOfClass(sc string) string {
-	switch sc {
-	case "", localStorageClass:
-		return localStorageBackend
-	case hcloudStorageClass:
-		return hcloudCSIStorageBackend
-	default:
-		return sc
-	}
+	explicitSize bool
 }
 
 func resolveAppVolumes(app model.App) ([]resolvedVolume, error) {
@@ -632,21 +619,17 @@ func resolveAppVolumes(app model.App) ([]resolvedVolume, error) {
 		if storage == "" {
 			storage = localStorageBackend
 		}
-		var sc string
-		switch storage {
-		case localStorageBackend:
-			sc = localStorageClass
-		case hcloudCSIStorageBackend:
-			sc = hcloudStorageClass
-		default:
+		if storage == localStorageClass {
 			return nil, &model.ValidationError{
 				Field:   model.FieldVolumeStorage,
 				Target:  name,
-				Message: fmt.Sprintf("unknown storage backend %q (supported: local, hetzner)", storage),
+				Message: fmt.Sprintf("storage backend name %q is reserved; use %q", localStorageClass, localStorageBackend),
 			}
 		}
+		sc := storageClassName(storage)
 		sizeRaw := vs.SizeRaw
 		sizeBytes := vs.SizeBytes
+		explicitSize := sizeRaw != "" || sizeBytes > 0
 		switch {
 		case sizeRaw != "":
 			n, err := model.ParseVolumeSize(sizeRaw)
@@ -656,9 +639,6 @@ func resolveAppVolumes(app model.App) ([]resolvedVolume, error) {
 			sizeBytes = n
 		case sizeBytes > 0:
 			sizeRaw = model.FormatVolumeSize(sizeBytes)
-		case storage == hcloudCSIStorageBackend:
-			sizeRaw = hetznerDefaultSize
-			sizeBytes = 10 << 30
 		default:
 			sizeRaw = localDefaultSize
 			sizeBytes = 1 << 30
@@ -669,6 +649,7 @@ func resolveAppVolumes(app model.App) ([]resolvedVolume, error) {
 			storageClass: sc,
 			sizeRaw:      sizeRaw,
 			sizeBytes:    sizeBytes,
+			explicitSize: explicitSize,
 		})
 	}
 	return out, nil
@@ -680,30 +661,6 @@ func pvcStorageClass(pvc corev1.PersistentVolumeClaim) (string, bool) {
 	}
 	sc, ok := pvc.Annotations[betaStorageClassAnnotation]
 	return sc, ok
-}
-
-func checkHetznerVolumeSize(name, sizeRaw string, sizeBytes int64) error {
-	unit := int64(1_000_000_000)
-	isBinary := strings.HasSuffix(sizeRaw, "Mi") || strings.HasSuffix(sizeRaw, "Gi") || strings.HasSuffix(sizeRaw, "Ti")
-	if isBinary || (sizeRaw == "" && sizeBytes%(1<<30) == 0) {
-		unit = 1 << 30
-	}
-	if sizeBytes%unit != 0 {
-		return &model.ValidationError{
-			Field:   model.FieldVolumeSize,
-			Target:  name,
-			Message: fmt.Sprintf("hetzner volume size %s must be in whole-GB or whole-GiB increments (10 GB to 10,000 GB)", sizeRaw),
-		}
-	}
-	count := sizeBytes / unit
-	if count < hetznerMinGB || count > hetznerMaxGB {
-		return &model.ValidationError{
-			Field:   model.FieldVolumeSize,
-			Target:  name,
-			Message: fmt.Sprintf("hetzner volume size %s is outside the supported range of 10 GB to 10,000 GB", sizeRaw),
-		}
-	}
-	return nil
 }
 
 func claim(app model.App, v resolvedVolume) any {
@@ -852,6 +809,7 @@ func cronObject(app model.App, cron model.Cron, secretName string) map[string]an
 		"metadata":   map[string]any{"name": cron.Name, "namespace": namespace(app), "labels": labels},
 		"spec": map[string]any{
 			"schedule":          cron.Schedule,
+			"suspend":           false,
 			"concurrencyPolicy": "Forbid",
 			"jobTemplate": map[string]any{
 				"metadata": map[string]any{"labels": labels},
@@ -871,7 +829,7 @@ type routeBackend struct {
 }
 
 type defaultHostRecord struct {
-	Route string            `json:"route"`
+	Route string         `json:"route"`
 	Paths []routeBackend `json:"paths"`
 }
 

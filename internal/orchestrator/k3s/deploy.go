@@ -17,6 +17,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -62,7 +63,7 @@ func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	if err := a.checkHosts(ctx, app); err != nil {
 		return causeIfEnded(ctx, err)
 	}
-	_, err = a.plan(ctx, app, space, own)
+	_, err = a.plan(ctx, app, space, own, b.storageDrivers())
 	return causeIfEnded(ctx, err)
 }
 
@@ -81,13 +82,21 @@ func parsed(app model.App, nodeIPs ...netip.Addr) (space *unstructured.Unstructu
 	return spaces[0], own, nil
 }
 
-type plan struct {
-	planned, before []string
-	beforeRecord    recordSnapshot
-	fresh           bool
+type offlineResizeTarget struct {
+	name      string
+	boundPV   string
+	wantBytes int64
 }
 
-func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured) (plan, error) {
+type plan struct {
+	planned, before   []string
+	beforeRecord      recordSnapshot
+	fresh             bool
+	resolvedSizes     map[string]string
+	offlineResizeVols []offlineResizeTarget
+}
+
+func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured, drivers []storageDriver) (plan, error) {
 	a.mapper.ResetWithContext(ctx)
 	var p plan
 	for _, o := range own {
@@ -102,9 +111,12 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 			return plan{}, err
 		}
 	}
-	if err := a.checkClusterVolumes(ctx, app, live != nil); err != nil {
+	resolvedSizes, offlineResize, err := a.checkClusterVolumes(ctx, app, live != nil, drivers)
+	if err != nil {
 		return plan{}, err
 	}
+	p.resolvedSizes = resolvedSizes
+	p.offlineResizeVols = offlineResize
 	if live == nil {
 		p.fresh = true
 		return p, nil
@@ -155,38 +167,105 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 	return p, nil
 }
 
-func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceExists bool) error {
+type k3sLiveBackend struct {
+	spec          model.StorageProviderSpec
+	providerReady bool
+	backend       model.StorageBackendState
+}
+
+func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceExists bool, drivers []storageDriver) (map[string]string, []offlineResizeTarget, error) {
 	vols, err := resolveAppVolumes(app)
 	if err != nil || len(vols) == 0 {
-		return err
+		return nil, nil, err
 	}
-	byName := make(map[string]resolvedVolume, len(vols))
-	firstHetzner := ""
+	if len(drivers) == 0 {
+		drivers = registeredStorageDrivers
+	}
+
+	drvSpecs := make(map[string]model.StorageProviderSpec, len(drivers))
+	liveBackends := map[string]k3sLiveBackend{}
+	for _, d := range drivers {
+		sp := d.Spec()
+		drvSpecs[sp.Name] = sp
+		if sp.BuiltIn {
+			liveBackends[sp.Name] = k3sLiveBackend{
+				spec:          sp,
+				providerReady: true,
+				backend:       model.StorageBackendState{Name: sp.Name, Ready: true},
+			}
+		}
+	}
+
+	needsLiveStorage := false
 	for _, v := range vols {
-		byName[v.name] = v
-		if v.storage == hcloudCSIStorageBackend && firstHetzner == "" {
-			firstHetzner = v.name
+		if v.storage != localStorageBackend {
+			needsLiveStorage = true
+			break
 		}
 	}
-	if firstHetzner != "" {
-		st, ok, err := a.readHetznerStorage(ctx)
+	if needsLiveStorage {
+		allStorage, err := a.readAllStorage(ctx, drivers)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
+		for _, pst := range allStorage {
+			sp, ok := drvSpecs[pst.Name]
+			if !ok {
+				continue
+			}
+			for _, bst := range pst.Backends {
+				liveBackends[bst.Name] = k3sLiveBackend{
+					spec:          sp,
+					providerReady: pst.Ready,
+					backend:       bst,
+				}
+			}
+		}
+	}
+
+	byName := make(map[string]resolvedVolume, len(vols))
+	volCaps := make(map[string]model.VolumeCapabilities, len(vols))
+	var resolvedSizes map[string]string
+
+	for i := range vols {
+		v := &vols[i]
+		lb, ok := liveBackends[v.storage]
 		if !ok {
-			return &model.ValidationError{
+			if sp, isProv := drvSpecs[v.storage]; isProv && !sp.BuiltIn {
+				return nil, nil, &model.ValidationError{
+					Field:   model.FieldVolumeStorage,
+					Target:  v.name,
+					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; enable it with mooctl cluster storage set %s", v.storage, v.storage),
+				}
+			}
+			return nil, nil, &model.ValidationError{
 				Field:   model.FieldVolumeStorage,
-				Target:  firstHetzner,
-				Message: `storage backend "hetzner" is not enabled on this cluster; enable it with mooctl cluster storage set hetzner`,
+				Target:  v.name,
+				Message: fmt.Sprintf("storage backend %q is not enabled on this cluster", v.storage),
 			}
 		}
-		if !st.Ready {
-			return &model.ValidationError{
+		if !lb.providerReady || !lb.backend.Ready {
+			return nil, nil, &model.ValidationError{
 				Field:   model.FieldVolumeStorage,
-				Target:  firstHetzner,
-				Message: `storage backend "hetzner" is not ready on this cluster; run mooctl cluster status to inspect it`,
+				Target:  v.name,
+				Message: fmt.Sprintf("storage backend %q is not ready on this cluster; run mooctl cluster status to inspect it", v.storage),
 			}
 		}
+		vc := lb.spec.VolumeCapabilitiesFor(lb.backend.Options)
+		if !v.explicitSize && vc.Bounds.DefaultSize != "" && vc.Bounds.DefaultSize != v.sizeRaw {
+			n, perr := model.ParseVolumeSize(vc.Bounds.DefaultSize)
+			if perr != nil {
+				return nil, nil, &model.ValidationError{Field: model.FieldVolumeSize, Target: v.name, Message: perr.Error()}
+			}
+			v.sizeRaw = vc.Bounds.DefaultSize
+			v.sizeBytes = n
+			if resolvedSizes == nil {
+				resolvedSizes = map[string]string{}
+			}
+			resolvedSizes[v.name] = v.sizeRaw
+		}
+		byName[v.name] = *v
+		volCaps[v.name] = vc
 	}
 
 	var existing map[string]corev1.PersistentVolumeClaim
@@ -194,7 +273,7 @@ func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceE
 		ns := namespace(app)
 		list, err := a.client.CoreV1().PersistentVolumeClaims(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return fmt.Errorf("listing %s's volumes: %w", app.Name, err)
+			return nil, nil, fmt.Errorf("listing %s's volumes: %w", app.Name, err)
 		}
 		existing = make(map[string]corev1.PersistentVolumeClaim, len(list.Items))
 		for _, pvc := range list.Items {
@@ -214,16 +293,15 @@ func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceE
 			}
 			if effectiveLiveSC != v.storageClass {
 				var msg string
-				switch effectiveLiveSC {
-				case localStorageClass, hcloudStorageClass:
+				if effectiveLiveSC == "" {
+					msg = fmt.Sprintf("existing volume uses static provisioning and cannot be changed to %s; migrate the data manually", v.storage)
+				} else if a.isManagedStorageClass(ctx, effectiveLiveSC, liveBackends) {
 					liveBackend := storageBackendOfClass(effectiveLiveSC)
 					msg = fmt.Sprintf("existing volume uses %s storage and cannot be changed to %s; pin volumes.%s.storage: %s in app.yaml or migrate the data manually", liveBackend, v.storage, v.name, liveBackend)
-				case "":
-					msg = fmt.Sprintf("existing volume uses static provisioning and cannot be changed to %s; migrate the data manually", v.storage)
-				default:
+				} else {
 					msg = fmt.Sprintf("existing volume uses storage class %q and cannot be changed to %s; migrate the data manually", effectiveLiveSC, v.storage)
 				}
-				return &model.ValidationError{
+				return nil, nil, &model.ValidationError{
 					Field:   model.FieldVolumeStorage,
 					Target:  v.name,
 					Message: msg,
@@ -232,31 +310,27 @@ func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceE
 		}
 	}
 
-	if firstHetzner != "" {
-		for _, v := range vols {
-			if v.storage != hcloudCSIStorageBackend {
-				continue
-			}
-			if err := checkHetznerVolumeSize(v.name, v.sizeRaw, v.sizeBytes); err != nil {
-				return err
-			}
+	for _, v := range vols {
+		if err := volCaps[v.name].CheckSize(v.name, v.storage, v.sizeRaw, v.sizeBytes); err != nil {
+			return nil, nil, err
 		}
-		for _, c := range app.Containers {
-			if c.Strategy != model.StrategyRolling {
-				continue
-			}
-			for _, m := range c.Volumes {
-				if byName[m.Name].storage == hcloudCSIStorageBackend {
-					return &model.ValidationError{
-						Field:   model.FieldStrategy,
-						Target:  c.Name,
-						Message: fmt.Sprintf("rolling deploy cannot be used with hetzner volume %q; remove rolling: true or set rolling: false", m.Name),
-					}
+	}
+	for _, c := range app.Containers {
+		if c.Strategy != model.StrategyRolling {
+			continue
+		}
+		for _, m := range c.Volumes {
+			if volCaps[m.Name].Movable {
+				return nil, nil, &model.ValidationError{
+					Field:   model.FieldStrategy,
+					Target:  c.Name,
+					Message: fmt.Sprintf("rolling deploy cannot be used with %s volume %q; remove rolling: true or set rolling: false", byName[m.Name].storage, m.Name),
 				}
 			}
 		}
 	}
 
+	var offlineResize []offlineResizeTarget
 	for _, v := range vols {
 		livePVC, ok := existing[v.name]
 		if !ok {
@@ -266,22 +340,46 @@ func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceE
 			liveBytes := qty.Value()
 			liveRaw := qty.String()
 			if v.sizeBytes < liveBytes {
-				return &model.ValidationError{
+				return nil, nil, &model.ValidationError{
 					Field:   model.FieldVolumeSize,
 					Target:  v.name,
 					Message: fmt.Sprintf("cannot shrink existing volume from %s to %s", liveRaw, v.sizeRaw),
 				}
 			}
-			if v.sizeBytes > liveBytes && v.storage == localStorageBackend {
-				return &model.ValidationError{
-					Field:   model.FieldVolumeSize,
-					Target:  v.name,
-					Message: fmt.Sprintf("cannot grow existing local volume from %s to %s (local storage does not support volume expansion)", liveRaw, v.sizeRaw),
+			if v.sizeBytes > liveBytes {
+				switch volCaps[v.name].Resize {
+				case model.ResizeNone:
+					return nil, nil, &model.ValidationError{
+						Field:   model.FieldVolumeSize,
+						Target:  v.name,
+						Message: fmt.Sprintf("cannot grow existing %s volume from %s to %s (%s storage does not support volume expansion)", v.storage, liveRaw, v.sizeRaw, v.storage),
+					}
+				case model.ResizeOffline:
+					offlineResize = append(offlineResize, offlineResizeTarget{
+						name:      v.name,
+						boundPV:   livePVC.Spec.VolumeName,
+						wantBytes: v.sizeBytes,
+					})
 				}
 			}
 		}
 	}
-	return nil
+	return resolvedSizes, offlineResize, nil
+}
+
+func (a *api) isManagedStorageClass(ctx context.Context, scName string, liveBackends map[string]k3sLiveBackend) bool {
+	if scName == localStorageClass {
+		return true
+	}
+	if _, ok := liveBackends[scName]; ok {
+		return true
+	}
+	sc, err := a.client.StorageV1().StorageClasses().Get(ctx, scName, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	labels := sc.GetLabels()
+	return labels[managedByLabel] == managedByValue && labels[storageLabel] != ""
 }
 
 type existing struct {
@@ -961,14 +1059,45 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}
-	p, err := a.plan(ctx, app, space, own)
+	drivers := b.storageDrivers()
+	p, err := a.plan(ctx, app, space, own, drivers)
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}
-	return a.deployPlanned(ctx, app, space, own, p, tell)
+	return a.deployPlanned(ctx, app, space, own, p, drivers, tell)
 }
 
-func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured, p plan, tell func(orchestrator.Progress)) error {
+func applyResolvedVolumeSizes(own []*unstructured.Unstructured, resolved map[string]string) {
+	if len(resolved) == 0 {
+		return
+	}
+	for _, o := range own {
+		if o.GetKind() != claimKind {
+			continue
+		}
+		if sz, ok := resolved[o.GetName()]; ok {
+			_ = unstructured.SetNestedField(o.Object, sz, "spec", "resources", "requests", "storage")
+		}
+	}
+}
+
+type scaledDownDeployment struct {
+	name         string
+	uid          types.UID
+	prevReplicas *int32
+	wasReady     bool
+}
+
+type suspendedCronJob struct {
+	name        string
+	uid         types.UID
+	prevSuspend *bool
+}
+
+func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured, p plan, drivers []storageDriver, tell func(orchestrator.Progress)) error {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
 	if p.fresh {
 		r, err := a.resource(ctx, space)
 		if err != nil {
@@ -976,13 +1105,14 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 		}
 		_, err = r.Create(ctx, space, metav1.CreateOptions{FieldManager: fieldManager})
 		if apierrors.IsAlreadyExists(err) {
-			if p, err = a.plan(ctx, app, space, own); err != nil {
+			if p, err = a.plan(ctx, app, space, own, drivers); err != nil {
 				return causeIfEnded(ctx, err)
 			}
 		} else if err != nil {
 			return causeIfEnded(ctx, fmt.Errorf("%s: %w", kindAndName(space), err))
 		}
 	}
+	applyResolvedVolumeSizes(own, p.resolvedSizes)
 	if err := a.put(ctx, space, func(live *unstructured.Unstructured) error { return anothers(app, live) }); err != nil {
 		return causeIfEnded(ctx, err)
 	}
@@ -996,12 +1126,14 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 
 	touched := map[string]bool{}
 	var created []string
+	var scaledDeps []scaledDownDeployment
+	var suspendedCrons []suspendedCronJob
 	runRollback := func(rawErr, primaryErr error) error {
 		if p.fresh || shouldSkipRollback(ctx, rawErr) {
 			return primaryErr
 		}
 		tell(orchestrator.Progress{Step: orchestrator.RollingBack})
-		rbErr := a.rollback(ctx, app, p, phases, touched, created, tell)
+		rbErr := a.rollback(ctx, app, p, phases, touched, created, scaledDeps, suspendedCrons, tell)
 		if rbErr != nil {
 			tell(orchestrator.Progress{Step: orchestrator.RollingBack, Outcome: orchestrator.Failed})
 			return errors.Join(primaryErr, fmt.Errorf("rolling back %s: %w", app.Name, rbErr))
@@ -1010,8 +1142,19 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 		return primaryErr
 	}
 
+	appliedOfflinePVCs := map[string]bool{}
+	if !p.fresh && len(p.offlineResizeVols) > 0 {
+		if err := a.coordinateOfflineVolumeResize(ctx, app, phases.phase1, p.offlineResizeVols, touched, appliedOfflinePVCs, &scaledDeps, &suspendedCrons, tell); err != nil {
+			primaryErr := causeIfEnded(ctx, fmt.Errorf("resizing %s's volumes offline: %w", app.Name, err))
+			return runRollback(err, primaryErr)
+		}
+	}
+
 	for _, o := range phases.phase1 {
 		entry := recorded(o)
+		if appliedOfflinePVCs[entry] {
+			continue
+		}
 		touched[entry] = true
 		wasCreated := !has(p.before, entry) && !phases.existed[entry]
 		if wasCreated {
@@ -1037,14 +1180,461 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 		return runRollback(err, primaryErr)
 	}
 
-	return causeIfEnded(ctx, a.commitPhase2(ctx, app, p, phases))
+	return causeIfEnded(ctx, a.commitPhase2(ctx, app, p, phases, suspendedCrons))
 }
 
-func (a *api) commitPhase2(ctx context.Context, app model.App, p plan, phases deployPhases) error {
+func (a *api) scaleDownDeploymentForOfflineResize(ctx context.Context, app model.AppRef, dep *appsv1.Deployment) (*scaledDownDeployment, error) {
+	ns := namespaceOf(app)
+	origUID := dep.UID
+	cur := dep
+	for attempt := range 3 {
+		if attempt > 0 {
+			fresh, err := a.client.AppsV1().Deployments(ns).Get(ctx, dep.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !ownedBy(app, fresh) || fresh.DeletionTimestamp != nil {
+				return nil, nil
+			}
+			if origUID != "" && fresh.UID != origUID {
+				return nil, nil
+			}
+			cur = fresh
+		}
+		if cur.Spec.Replicas != nil && *cur.Spec.Replicas == 0 {
+			return nil, nil
+		}
+		var prev *int32
+		if cur.Spec.Replicas != nil {
+			v := *cur.Spec.Replicas
+			prev = &v
+		}
+		wasReady := deploymentRestoredReady(*cur) == ""
+		zero := int32(0)
+		scaled := cur.DeepCopy()
+		scaled.Spec.Replicas = &zero
+		_, err := a.client.AppsV1().Deployments(ns).Update(ctx, scaled, metav1.UpdateOptions{FieldManager: fieldManager})
+		if err == nil {
+			return &scaledDownDeployment{
+				name:         cur.Name,
+				uid:          cur.UID,
+				prevReplicas: prev,
+				wasReady:     wasReady,
+			}, nil
+		}
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		if !apierrors.IsConflict(err) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("deployment/%s: conflict scaling down for offline volume resize", dep.Name)
+}
+
+func (a *api) restoreScaledDeployment(ctx context.Context, app model.AppRef, sd scaledDownDeployment) (bool, error) {
+	ns := namespaceOf(app)
+	for range 3 {
+		dep, err := a.client.AppsV1().Deployments(ns).Get(ctx, sd.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !ownedBy(app, dep) || dep.DeletionTimestamp != nil {
+			return false, nil
+		}
+		if sd.uid != "" && dep.UID != sd.uid {
+			return false, nil
+		}
+		updated := dep.DeepCopy()
+		if sd.prevReplicas != nil {
+			v := *sd.prevReplicas
+			updated.Spec.Replicas = &v
+		} else {
+			updated.Spec.Replicas = nil
+		}
+		_, err = a.client.AppsV1().Deployments(ns).Update(ctx, updated, metav1.UpdateOptions{FieldManager: fieldManager})
+		if err == nil {
+			return true, nil
+		}
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		if !apierrors.IsConflict(err) {
+			return false, err
+		}
+	}
+	return false, fmt.Errorf("deployment/%s: conflict restoring replicas", sd.name)
+}
+
+func (a *api) suspendCronJobForOfflineResize(ctx context.Context, app model.AppRef, cj *batchv1.CronJob) (*suspendedCronJob, error) {
+	ns := namespaceOf(app)
+	origUID := cj.UID
+	cur := cj
+	for attempt := range 3 {
+		if attempt > 0 {
+			fresh, err := a.client.BatchV1().CronJobs(ns).Get(ctx, cj.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !ownedBy(app, fresh) || fresh.DeletionTimestamp != nil {
+				return nil, nil
+			}
+			if origUID != "" && fresh.UID != origUID {
+				return nil, nil
+			}
+			cur = fresh
+		}
+		if cur.Spec.Suspend != nil && *cur.Spec.Suspend {
+			return nil, nil
+		}
+		var prev *bool
+		if cur.Spec.Suspend != nil {
+			v := *cur.Spec.Suspend
+			prev = &v
+		}
+		suspend := true
+		paused := cur.DeepCopy()
+		paused.Spec.Suspend = &suspend
+		_, err := a.client.BatchV1().CronJobs(ns).Update(ctx, paused, metav1.UpdateOptions{FieldManager: fieldManager})
+		if err == nil {
+			return &suspendedCronJob{
+				name:        cur.Name,
+				uid:         cur.UID,
+				prevSuspend: prev,
+			}, nil
+		}
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		if !apierrors.IsConflict(err) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("cronjob/%s: conflict suspending for offline volume resize", cj.Name)
+}
+
+func (a *api) coordinateOfflineVolumeResize(
+	ctx context.Context,
+	app model.App,
+	phase1 []*unstructured.Unstructured,
+	targets []offlineResizeTarget,
+	touched map[string]bool,
+	appliedPVCs map[string]bool,
+	scaledDeps *[]scaledDownDeployment,
+	suspendedCrons *[]suspendedCronJob,
+	tell func(orchestrator.Progress),
+) (err error) {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
+	t := &items{tell: tell, step: orchestrator.Applying}
+	defer func() {
+		if err != nil {
+			t.fail()
+		}
+	}()
+
+	targets = slices.Clone(targets)
+	initialItems := make([]item, len(targets))
+	for i, target := range targets {
+		initialItems[i] = item{name: target.name, state: "detaching"}
+	}
+	t.are(initialItems...)
+
+	ns := namespace(app)
+	growingClaims := make(map[string]offlineResizeTarget, len(targets))
+	boundPVs := map[string]bool{}
+	for _, target := range targets {
+		growingClaims[target.name] = target
+		if target.boundPV != "" {
+			boundPVs[target.boundPV] = true
+		}
+	}
+
+	deps, err := a.client.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("listing deployments for offline resize: %w", err)
+	}
+	for i := range deps.Items {
+		dep := &deps.Items[i]
+		if !ownedBy(app.Ref(), dep) || dep.DeletionTimestamp != nil {
+			continue
+		}
+		mountsTarget := false
+		for _, v := range dep.Spec.Template.Spec.Volumes {
+			if v.PersistentVolumeClaim != nil {
+				if _, ok := growingClaims[v.PersistentVolumeClaim.ClaimName]; ok {
+					mountsTarget = true
+					break
+				}
+			}
+		}
+		if !mountsTarget {
+			continue
+		}
+		if dep.Spec.Replicas != nil && *dep.Spec.Replicas == 0 {
+			continue
+		}
+		sd, err := a.scaleDownDeploymentForOfflineResize(ctx, app.Ref(), dep)
+		if err != nil {
+			return fmt.Errorf("scaling down %s for offline volume resize: %w", dep.Name, err)
+		}
+		if sd != nil {
+			touched["Deployment.apps/"+dep.Name] = true
+			*scaledDeps = append(*scaledDeps, *sd)
+		}
+	}
+
+	cronJobs, err := a.client.BatchV1().CronJobs(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("listing cron jobs for offline resize: %w", err)
+	}
+	for i := range cronJobs.Items {
+		cj := &cronJobs.Items[i]
+		if !ownedBy(app.Ref(), cj) || cj.DeletionTimestamp != nil {
+			continue
+		}
+		mountsTarget := false
+		for _, v := range cj.Spec.JobTemplate.Spec.Template.Spec.Volumes {
+			if v.PersistentVolumeClaim != nil {
+				if _, ok := growingClaims[v.PersistentVolumeClaim.ClaimName]; ok {
+					mountsTarget = true
+					break
+				}
+			}
+		}
+		if !mountsTarget {
+			continue
+		}
+		if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
+			continue
+		}
+		sc, err := a.suspendCronJobForOfflineResize(ctx, app.Ref(), cj)
+		if err != nil {
+			return fmt.Errorf("suspending cron job %s for offline volume resize: %w", cj.Name, err)
+		}
+		if sc != nil {
+			*suspendedCrons = append(*suspendedCrons, *sc)
+		}
+	}
+
+	type preResizeState struct {
+		fsResizePending bool
+		lastTransition  metav1.Time
+	}
+	preState := make(map[string]preResizeState, len(targets))
+
+	err = poll(ctx, rolloutTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
+		pods, err := a.client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, fmt.Errorf("listing pods during offline volume resize: %w", err)
+		}
+		podBlocked := map[string]bool{}
+		for _, pod := range pods.Items {
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			for _, v := range pod.Spec.Volumes {
+				if v.PersistentVolumeClaim != nil {
+					if _, ok := growingClaims[v.PersistentVolumeClaim.ClaimName]; ok {
+						podBlocked[v.PersistentVolumeClaim.ClaimName] = true
+					}
+				}
+			}
+		}
+		if len(podBlocked) == 0 {
+			boundPVs = map[string]bool{}
+			for i := range targets {
+				pvc, err := a.client.CoreV1().PersistentVolumeClaims(ns).Get(ctx, targets[i].name, metav1.GetOptions{})
+				if err != nil && !apierrors.IsNotFound(err) {
+					return false, fmt.Errorf("reading volume %s before offline resize: %w", targets[i].name, err)
+				}
+				if err == nil {
+					targets[i].boundPV = pvc.Spec.VolumeName
+					growingClaims[targets[i].name] = targets[i]
+					var st preResizeState
+					for _, cond := range pvc.Status.Conditions {
+						if cond.Type == corev1.PersistentVolumeClaimFileSystemResizePending && cond.Status == corev1.ConditionTrue {
+							st.fsResizePending = true
+							st.lastTransition = cond.LastTransitionTime
+							break
+						}
+					}
+					preState[targets[i].name] = st
+				}
+				if targets[i].boundPV != "" {
+					boundPVs[targets[i].boundPV] = true
+				}
+			}
+		}
+		vaBlocked := map[string]bool{}
+		if len(podBlocked) == 0 && len(boundPVs) > 0 {
+			vas, err := a.client.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				return false, fmt.Errorf("listing volume attachments during offline volume resize: %w", err)
+			}
+			if err == nil {
+				for _, va := range vas.Items {
+					if va.Spec.Source.PersistentVolumeName != nil && boundPVs[*va.Spec.Source.PersistentVolumeName] {
+						vaBlocked[*va.Spec.Source.PersistentVolumeName] = true
+					}
+				}
+			}
+		}
+		if len(podBlocked) == 0 && len(vaBlocked) == 0 {
+			return true, nil
+		}
+		updates := make([]item, len(targets))
+		for i, target := range targets {
+			state := "detached"
+			if podBlocked[target.name] || (target.boundPV != "" && vaBlocked[target.boundPV]) {
+				state = "detaching"
+			}
+			updates[i] = item{name: target.name, state: state}
+		}
+		t.are(updates...)
+		return false, nil
+	})
+	if err != nil {
+		if errors.Is(err, errNotInTime) {
+			return errors.New("volumes did not detach in time for offline resize")
+		}
+		return err
+	}
+
+	for _, o := range phase1 {
+		if o.GetKind() != claimKind {
+			continue
+		}
+		if _, ok := growingClaims[o.GetName()]; !ok {
+			continue
+		}
+		entry := recorded(o)
+		touched[entry] = true
+		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
+			return err
+		}
+		appliedPVCs[entry] = true
+	}
+
+	var toWait []offlineResizeTarget
+	resizeStart := make([]item, len(targets))
+	for i, target := range targets {
+		if target.boundPV != "" {
+			toWait = append(toWait, target)
+			resizeStart[i] = item{name: target.name, state: "resizing"}
+		} else {
+			resizeStart[i] = item{name: target.name, state: "resized", done: true}
+		}
+	}
+	t.are(resizeStart...)
+	if len(toWait) == 0 {
+		return nil
+	}
+	resized := map[string]bool{}
+	err = poll(ctx, rolloutTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
+		var updates []item
+		for _, target := range toWait {
+			if resized[target.name] {
+				continue
+			}
+			pvc, err := a.client.CoreV1().PersistentVolumeClaims(ns).Get(ctx, target.name, metav1.GetOptions{})
+			if err != nil {
+				return false, fmt.Errorf("reading volume %s during offline resize: %w", target.name, err)
+			}
+			ready := false
+			if capQty, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && capQty.Value() >= target.wantBytes {
+				ready = true
+			}
+			if !ready {
+				for _, cond := range pvc.Status.Conditions {
+					if cond.Type == corev1.PersistentVolumeClaimFileSystemResizePending && cond.Status == corev1.ConditionTrue {
+						if allocQty, hasAlloc := pvc.Status.AllocatedResources[corev1.ResourceStorage]; hasAlloc {
+							if allocQty.Value() >= target.wantBytes {
+								ready = true
+							}
+						} else if prev := preState[target.name]; !prev.fsResizePending || (!cond.LastTransitionTime.IsZero() && cond.LastTransitionTime.After(prev.lastTransition.Time)) {
+							ready = true
+						}
+						break
+					}
+				}
+			}
+			if ready {
+				resized[target.name] = true
+				updates = append(updates, item{name: target.name, state: "resized", done: true})
+			} else {
+				updates = append(updates, item{name: target.name, state: "resizing"})
+			}
+		}
+		t.are(updates...)
+		return len(resized) == len(toWait), nil
+	})
+	if err != nil {
+		if errors.Is(err, errNotInTime) {
+			return errors.New("offline volume expansion did not complete in time")
+		}
+		return err
+	}
+	return nil
+}
+
+func (a *api) restoreSuspendedCronJob(ctx context.Context, app model.AppRef, sc suspendedCronJob) error {
+	ns := namespaceOf(app)
+	for range 3 {
+		cj, err := a.client.BatchV1().CronJobs(ns).Get(ctx, sc.name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !ownedBy(app, cj) || cj.DeletionTimestamp != nil {
+			return nil
+		}
+		if sc.uid != "" && cj.UID != sc.uid {
+			return nil
+		}
+		updated := cj.DeepCopy()
+		if sc.prevSuspend != nil {
+			v := *sc.prevSuspend
+			updated.Spec.Suspend = &v
+		} else {
+			updated.Spec.Suspend = nil
+		}
+		_, err = a.client.BatchV1().CronJobs(ns).Update(ctx, updated, metav1.UpdateOptions{FieldManager: fieldManager})
+		if err == nil || apierrors.IsNotFound(err) {
+			return nil
+		}
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("cronjob/%s: conflict restoring suspend state", sc.name)
+}
+
+func (a *api) commitPhase2(ctx context.Context, app model.App, p plan, phases deployPhases, suspendedCrons []suspendedCronJob) error {
 	ns := namespace(app)
 	for _, o := range phases.phase2 {
 		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
 			return fmt.Errorf("applying %s's objects: %w", app.Name, err)
+		}
+	}
+	for _, sc := range suspendedCrons {
+		if !has(p.planned, "CronJob.batch/"+sc.name) {
+			continue
+		}
+		if err := a.restoreSuspendedCronJob(ctx, app.Ref(), sc); err != nil {
+			return fmt.Errorf("restoring cron job %s: %w", sc.name, err)
 		}
 	}
 	finalEntries := slices.Clone(p.planned)

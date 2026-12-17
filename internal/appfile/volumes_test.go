@@ -805,3 +805,31 @@ func FuzzTopLevelVolumes(f *testing.F) {
 func quoteYAML(s string) string {
 	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
 }
+
+func TestAppfilePackageIsProviderAndCSIProductFree(t *testing.T) {
+	t.Parallel()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{
+		"hetzner", "hcloud", "digitalocean", "linode", "vultr", "scaleway",
+		"csi", "storageclass", "persistentvolume", "volumeattachment", "statefulset", "daemonset", "local-path",
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lower := strings.ToLower(string(src))
+		for _, word := range forbidden {
+			if strings.Contains(lower, word) {
+				t.Errorf("%s mentions forbidden term %q", name, word)
+			}
+		}
+	}
+}

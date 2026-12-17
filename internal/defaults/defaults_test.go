@@ -3,6 +3,8 @@ package defaults
 import (
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +19,25 @@ func TestLoadEmbeddedDefaults(t *testing.T) {
 	if d.Components.Console != "v0.1.0" ||
 		d.Components.Zot != "v2.1.23" ||
 		d.Components.CertManager != "v1.21.3" ||
-		d.Components.MetricsServer != "v0.9.0" ||
-		d.Components.HetznerCSI != "v2.25.0" {
+		d.Components.MetricsServer != "v0.9.0" {
 		t.Fatalf("components = %+v", d.Components)
+	}
+	if got := d.Storage["k3s"]["hetzner"]; got != "v2.25.0" {
+		t.Fatalf("storage[k3s][hetzner] = %q, want v2.25.0", got)
+	}
+}
+
+func TestLoadReturnsClonedStorageMap(t *testing.T) {
+	t.Parallel()
+	d1 := Load()
+	d1.Storage["k3s"]["hetzner"] = "mutated"
+	d1.Storage["other"] = map[string]string{"p": "v1.0.0"}
+	d2 := Load()
+	if got := d2.Storage["k3s"]["hetzner"]; got != "v2.25.0" {
+		t.Fatalf("Load() storage mutated across calls: got %q, want v2.25.0", got)
+	}
+	if _, ok := d2.Storage["other"]; ok {
+		t.Fatalf("Load() leaked caller-added engine key across calls")
 	}
 }
 
@@ -30,9 +48,10 @@ func TestLoadConcurrentRace(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			got := Load()
-			if got != want {
+			if !reflect.DeepEqual(got, want) {
 				t.Errorf("Load() = %+v, want %+v", got, want)
 			}
+			got.Storage["k3s"]["hetzner"] = "v9.9.9"
 		})
 	}
 	wg.Wait()
@@ -44,19 +63,34 @@ func TestParseDefaultsPartitions(t *testing.T) {
 	if _, err := parse([]byte(validBase)); err != nil {
 		t.Fatalf("parse(embedded): %v", err)
 	}
+	multiEngine := validBase + "  alt:\n    blockstore: v1.2.3+build1\n"
+	parsedMulti, err := parse([]byte(multiEngine))
+	if err != nil {
+		t.Fatalf("parse(multiEngine): %v", err)
+	}
+	if got := parsedMulti.Storage["alt"]["blockstore"]; got != "v1.2.3+build1" {
+		t.Fatalf("storage[alt][blockstore] = %q, want v1.2.3+build1", got)
+	}
 	cases := []struct {
 		name string
 		yaml string
 	}{
 		{"unknown field", validBase + "\nextra: 1\n"},
+		{"legacy hetzner_csi component", strings.Replace(validBase, "metrics_server: v0.9.0", "metrics_server: v0.9.0\n  hetzner_csi: v2.25.0", 1)},
 		{"empty engine type", strings.Replace(validBase, "type: k3s", "type: \"\"", 1)},
 		{"invalid engine type", strings.Replace(validBase, "type: k3s", "type: bad+type", 1)},
 		{"invalid engine version", strings.Replace(validBase, "v1.37.2+k3s1", "bad/ver", 1)},
 		{"plus in console oci tag", strings.Replace(validBase, "console: v0.1.0", "console: v0.1.0+meta", 1)},
 		{"plus in metrics_server oci tag", strings.Replace(validBase, "metrics_server: v0.9.0", "metrics_server: v0.9.0+meta", 1)},
-		{"plus in hetzner_csi oci tag", strings.Replace(validBase, "hetzner_csi: v2.25.0", "hetzner_csi: v2.25.0+meta", 1)},
 		{"invalid zot version", strings.Replace(validBase, "zot: v2.1.23", "zot: ..bad", 1)},
 		{"invalid cert_manager version", strings.Replace(validBase, "cert_manager: v1.21.3", "cert_manager: \"\"", 1)},
+		{"invalid storage engine key", validBase + "  bad+eng:\n    block: v1.0.0\n"},
+		{"empty storage engine map", validBase + "  alt: {}\n"},
+		{"null storage engine map", validBase + "  alt: null\n"},
+		{"invalid storage provider key", validBase + "  alt:\n    bad_prov: v1.0.0\n"},
+		{"empty storage provider version", validBase + "  alt:\n    block: \"\"\n"},
+		{"invalid storage provider version", validBase + "  alt:\n    block: v1..0\n"},
+		{"shell metachar in storage version", validBase + "  alt:\n    block: \"v1.0.0;id\"\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,6 +98,35 @@ func TestParseDefaultsPartitions(t *testing.T) {
 				t.Errorf("parse(%s) succeeded, want error", tc.name)
 			}
 		})
+	}
+}
+
+func TestDefaultsPackageIsProviderAndCSIProductFree(t *testing.T) {
+	t.Parallel()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{
+		"k3s", "k8s", "kube", "kubectl", "kubernetes",
+		"hetzner", "hcloud", "digitalocean", "linode", "vultr", "scaleway",
+		"csi", "storageclass", "persistentvolume", "volumeattachment", "statefulset", "daemonset", "local-path",
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lower := strings.ToLower(string(src))
+		for _, word := range forbidden {
+			if strings.Contains(lower, word) {
+				t.Errorf("%s mentions forbidden term %q", name, word)
+			}
+		}
 	}
 }
 
@@ -156,6 +219,45 @@ func TestIsNewerVersionProperties(t *testing.T) {
 		}
 		if IsNewerVersion(a, b) && IsNewerVersion(b, c) && !IsNewerVersion(a, c) {
 			t.Fatalf("transitivity violated for %q > %q > %q", a, b, c)
+		}
+	}
+}
+
+func TestParseDefaultsStorageProperties(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(7, 11))
+	engines := []string{"k3s", "alt", "engine-1", "eng2"}
+	providers := []string{"block", "disk", "vol-a", "store-2"}
+	for range 200 {
+		var b strings.Builder
+		b.WriteString("engine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0\n  zot: v2.1.23\n  cert_manager: v1.21.3\n  metrics_server: v0.9.0\nstorage:\n")
+		want := map[string]map[string]string{}
+		nEng := 1 + rng.IntN(len(engines))
+		for _, eng := range engines[:nEng] {
+			b.WriteString("  " + eng + ":\n")
+			want[eng] = map[string]string{}
+			nProv := 1 + rng.IntN(len(providers))
+			for _, prov := range providers[:nProv] {
+				ver := fmt.Sprintf("v%d.%d.%d", rng.IntN(5), rng.IntN(10), rng.IntN(20))
+				want[eng][prov] = ver
+				b.WriteString("    " + prov + ": " + ver + "\n")
+			}
+		}
+		got, err := parse([]byte(b.String()))
+		if err != nil {
+			t.Fatalf("parse valid generated defaults failed: %v\n%s", err, b.String())
+		}
+		if !reflect.DeepEqual(got.Storage, want) {
+			t.Fatalf("parsed storage = %+v, want %+v", got.Storage, want)
+		}
+		cloned := cloneStorageDefaults(got.Storage)
+		for eng, provs := range cloned {
+			for prov := range provs {
+				cloned[eng][prov] = "v99.99.99"
+			}
+		}
+		if !reflect.DeepEqual(got.Storage, want) {
+			t.Fatalf("cloneStorageDefaults aliased source map: %+v vs %+v", got.Storage, want)
 		}
 	}
 }

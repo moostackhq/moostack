@@ -44,6 +44,7 @@ type Backend struct {
 	host    orchestrator.Host
 	cluster Cluster
 	api     *api
+	drivers []storageDriver
 }
 
 type Cluster struct {

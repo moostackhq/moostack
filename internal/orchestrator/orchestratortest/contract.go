@@ -4,8 +4,14 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -2318,16 +2324,48 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("Capabilities reports local storage and returns an independent slice", func(t *testing.T) {
+	t.Run("Capabilities reports local storage and returns an independent deep clone", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		caps := o.Capabilities()
-		if !slices.Contains(caps.StorageBackends, "local") {
-			t.Fatalf("Capabilities().StorageBackends = %q, want it to include local", caps.StorageBackends)
+		if !slices.IsSortedFunc(caps.StorageProviders, func(a, b model.StorageProviderSpec) int {
+			return cmp.Compare(a.Name, b.Name)
+		}) {
+			t.Errorf("Capabilities().StorageProviders not sorted by Name: %+v", caps.StorageProviders)
 		}
-		orig := slices.Clone(caps.StorageBackends)
-		caps.StorageBackends[0] = "mutated"
-		if again := o.Capabilities().StorageBackends; !slices.Equal(again, orig) {
-			t.Errorf("mutating Capabilities().StorageBackends leaked into backend: got %q, want %q", again, orig)
+		localIdx := slices.IndexFunc(caps.StorageProviders, func(p model.StorageProviderSpec) bool {
+			return p.Name == "local" && p.BuiltIn
+		})
+		if localIdx < 0 {
+			t.Fatalf("Capabilities().StorageProviders = %+v, want built-in local", caps.StorageProviders)
+		}
+		orig := make([]model.StorageProviderSpec, len(caps.StorageProviders))
+		for i, sp := range caps.StorageProviders {
+			orig[i] = sp.Clone()
+		}
+		caps.StorageProviders[0].Name = "mutated"
+		for i := range caps.StorageProviders {
+			for j := range caps.StorageProviders[i].ProviderOptions {
+				caps.StorageProviders[i].ProviderOptions[j].Name = "mutated"
+				if len(caps.StorageProviders[i].ProviderOptions[j].Allowed) > 0 {
+					caps.StorageProviders[i].ProviderOptions[j].Allowed[0] = "mutated"
+				}
+			}
+			for j := range caps.StorageProviders[i].BackendOptions {
+				caps.StorageProviders[i].BackendOptions[j].Name = "mutated"
+				if len(caps.StorageProviders[i].BackendOptions[j].Allowed) > 0 {
+					caps.StorageProviders[i].BackendOptions[j].Allowed[0] = "mutated"
+				}
+			}
+			for j := range caps.StorageProviders[i].Credentials {
+				caps.StorageProviders[i].Credentials[j].Name = "mutated"
+			}
+			for j := range caps.StorageProviders[i].Volume.OptionOverrides {
+				caps.StorageProviders[i].Volume.OptionOverrides[j].Option = "mutated"
+				caps.StorageProviders[i].Volume.OptionOverrides[j].Bounds.DefaultSize = "mutated"
+			}
+		}
+		if again := o.Capabilities().StorageProviders; !reflect.DeepEqual(again, orig) {
+			t.Errorf("mutating Capabilities().StorageProviders leaked into backend:\n got %+v\nwant %+v", again, orig)
 		}
 	})
 
@@ -2344,9 +2382,13 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err != nil {
 			t.Fatalf("ClusterState: %v", err)
 		}
-		localIdx := slices.IndexFunc(initial.Storage, func(s model.StorageState) bool { return s.Name == "local" })
+		localIdx := slices.IndexFunc(initial.Storage, func(s model.StorageProviderState) bool { return s.Name == "local" })
 		if localIdx < 0 || !initial.Storage[localIdx].Ready {
 			t.Fatalf("ClusterState().Storage = %+v, want local with Ready=true", initial.Storage)
+		}
+		localBackendIdx := slices.IndexFunc(initial.Storage[localIdx].Backends, func(b model.StorageBackendState) bool { return b.Name == "local" })
+		if localBackendIdx < 0 || !initial.Storage[localIdx].Backends[localBackendIdx].Ready {
+			t.Fatalf("ClusterState().Storage[local].Backends = %+v, want local with Ready=true", initial.Storage[localIdx].Backends)
 		}
 
 		restoreHost := ""
@@ -2538,7 +2580,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		}
 	})
 
-	t.Run("ReconcileStorage accepts local config and refuses unsupported backends", func(t *testing.T) {
+	t.Run("ReconcileStorage validates providers and backends dynamically from Capabilities", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		initial, err := o.ClusterState(within(t))
 		if err != nil {
@@ -2559,53 +2601,247 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("ended ReconcileStorage mutated ClusterState from %+v to %+v", initial, afterEnded)
 		}
 
-		for _, cfg := range []model.StorageConfig{
-			{},
-			{Default: "local"},
-			{Default: "local", Backends: []model.StorageBackend{{Name: "local"}}},
-		} {
-			if err := o.ReconcileStorage(within(t), cfg, func(orchestrator.Progress) {}); err != nil {
-				t.Errorf("ReconcileStorage(%+v): %v", cfg, err)
-			}
-		}
-
-		toldBad := false
-		err = o.ReconcileStorage(within(t), model.StorageConfig{
-			Default:  "unsupported-storage-xyz",
-			Backends: []model.StorageBackend{{Name: "unsupported-storage-xyz"}},
-		}, func(orchestrator.Progress) { toldBad = true })
-		if err == nil || toldBad {
-			t.Errorf("ReconcileStorage(unsupported) = %v (told=%t), want error without telling", err, toldBad)
-		}
-		afterBad, err := o.ClusterState(within(t))
-		if err != nil {
-			t.Fatalf("ClusterState after unsupported ReconcileStorage: %v", err)
-		}
-		if !reflect.DeepEqual(afterBad.Storage, initial.Storage) {
-			t.Errorf("unsupported ReconcileStorage mutated Storage from %+v to %+v", initial.Storage, afterBad.Storage)
-		}
-
-		if slices.Contains(o.Capabilities().StorageBackends, "hetzner") {
-			badHetzner := []model.StorageConfig{
-				{Default: "hetzner", Backends: []model.StorageBackend{{Name: "local"}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0"}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "btrfs", Version: "v2.25.0", Credentials: map[string]string{"token": "tok"}}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", CA: "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", Credentials: map[string]string{"token": "tok"}}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "", Credentials: map[string]string{"token": "tok"}}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0+bad", Credentials: map[string]string{"token": "tok"}}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "http://127.0.0.1:8080", Credentials: map[string]string{"token": "tok"}}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://api.example.test", CA: "not-a-pem", Credentials: map[string]string{"token": "tok"}}}},
-			}
-			for _, cfg := range badHetzner {
-				told := false
-				if err := o.ReconcileStorage(within(t), cfg, func(orchestrator.Progress) { told = true }); err == nil || told {
-					t.Errorf("ReconcileStorage(%+v) = %v (told=%t), want refusal without telling", cfg, err, told)
+		if len(initial.Storage) == 1 && initial.Storage[0].Name == "local" {
+			for _, cfg := range []model.StorageConfig{
+				{},
+				{Default: "local"},
+			} {
+				if err := o.ReconcileStorage(within(t), cfg, func(orchestrator.Progress) {}); err != nil {
+					t.Errorf("ReconcileStorage(%+v): %v", cfg, err)
 				}
 			}
 		}
+
+		refuseWithoutTelling := func(label string, cfg model.StorageConfig) {
+			t.Helper()
+			told := false
+			err := o.ReconcileStorage(within(t), cfg, func(orchestrator.Progress) { told = true })
+			if err == nil || told {
+				t.Errorf("%s: ReconcileStorage = %v (told=%t), want error without telling", label, err, told)
+			}
+		}
+
+		refuseWithoutTelling("unknown provider", model.StorageConfig{
+			Default:   "unsupported-storage-xyz",
+			Providers: []model.StorageProvider{{Name: "unsupported-storage-xyz", Backends: []model.StorageBackend{{Name: "unsupported-storage-xyz"}}}},
+		})
+		refuseWithoutTelling("unconfigured default", model.StorageConfig{
+			Default: "missing-default",
+		})
+
+		validPEM := contractValidPEM(t)
+		validOptionValue := func(opt model.StorageOptionSpec) string {
+			if opt.Default != "" {
+				return opt.Default
+			}
+			switch opt.Kind {
+			case model.StorageOptionEnum:
+				if len(opt.Allowed) > 0 {
+					return opt.Allowed[0]
+				}
+				return "val"
+			case model.StorageOptionURL:
+				return "https://api.example.test/v1"
+			case model.StorageOptionPEM:
+				return validPEM
+			default:
+				return "val"
+			}
+		}
+		baseValidProvider := func(sp model.StorageProviderSpec) model.StorageProvider {
+			p := model.StorageProvider{
+				Name:        sp.Name,
+				Options:     map[string]string{},
+				Credentials: map[string]string{},
+				Backends:    []model.StorageBackend{{Name: sp.Name, Options: map[string]string{}}},
+			}
+			if sp.Versioned {
+				p.Version = "v1.0.0"
+			}
+			provOptByName := make(map[string]model.StorageOptionSpec, len(sp.ProviderOptions))
+			for _, opt := range sp.ProviderOptions {
+				provOptByName[opt.Name] = opt
+			}
+			for _, opt := range sp.ProviderOptions {
+				if !opt.Required {
+					continue
+				}
+				p.Options[opt.Name] = validOptionValue(opt)
+				if opt.RequiresOption != "" && p.Options[opt.RequiresOption] == "" {
+					if req, ok := provOptByName[opt.RequiresOption]; ok {
+						p.Options[opt.RequiresOption] = validOptionValue(req)
+					} else {
+						p.Options[opt.RequiresOption] = "val"
+					}
+				}
+			}
+			backOptByName := make(map[string]model.StorageOptionSpec, len(sp.BackendOptions))
+			for _, opt := range sp.BackendOptions {
+				backOptByName[opt.Name] = opt
+			}
+			for _, opt := range sp.BackendOptions {
+				if opt.Default != "" || opt.Required {
+					p.Backends[0].Options[opt.Name] = validOptionValue(opt)
+					if opt.RequiresOption != "" && p.Backends[0].Options[opt.RequiresOption] == "" && p.Options[opt.RequiresOption] == "" {
+						if req, ok := backOptByName[opt.RequiresOption]; ok {
+							p.Backends[0].Options[opt.RequiresOption] = validOptionValue(req)
+						} else if req, ok := provOptByName[opt.RequiresOption]; ok {
+							p.Options[opt.RequiresOption] = validOptionValue(req)
+						}
+					}
+				}
+			}
+			for _, cred := range sp.Credentials {
+				if cred.Required {
+					p.Credentials[cred.Name] = "tok"
+				}
+			}
+			return p
+		}
+
+		for _, sp := range o.Capabilities().StorageProviders {
+			if sp.BuiltIn {
+				continue
+			}
+			refuseWithoutTelling(sp.Name+"/default without provider", model.StorageConfig{
+				Default: sp.Name,
+			})
+			valid := baseValidProvider(sp)
+			refuseWithoutTelling(sp.Name+"/duplicate provider", model.StorageConfig{
+				Default:   "local",
+				Providers: []model.StorageProvider{valid.Clone(), valid.Clone()},
+			})
+			noBackends := valid.Clone()
+			noBackends.Backends = nil
+			refuseWithoutTelling(sp.Name+"/empty backends", model.StorageConfig{
+				Default:   "local",
+				Providers: []model.StorageProvider{noBackends},
+			})
+			dupBackend := valid.Clone()
+			dupBackend.Backends = []model.StorageBackend{{Name: sp.Name}, {Name: sp.Name}}
+			refuseWithoutTelling(sp.Name+"/duplicate backend", model.StorageConfig{
+				Default:   "local",
+				Providers: []model.StorageProvider{dupBackend},
+			})
+			reservedBackend := valid.Clone()
+			reservedBackend.Backends = []model.StorageBackend{{Name: "local"}}
+			refuseWithoutTelling(sp.Name+"/reserved local backend", model.StorageConfig{
+				Default:   "local",
+				Providers: []model.StorageProvider{reservedBackend},
+			})
+			if sp.Versioned {
+				for _, badVer := range []string{"", "v1.0.0+bad"} {
+					bad := valid.Clone()
+					bad.Version = badVer
+					refuseWithoutTelling(sp.Name+"/bad version "+badVer, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				}
+			}
+			for _, cred := range sp.Credentials {
+				if !cred.Required {
+					continue
+				}
+				bad := valid.Clone()
+				delete(bad.Credentials, cred.Name)
+				refuseWithoutTelling(sp.Name+"/missing cred "+cred.Name, model.StorageConfig{
+					Default:   "local",
+					Providers: []model.StorageProvider{bad},
+				})
+			}
+			provOptByName := make(map[string]model.StorageOptionSpec, len(sp.ProviderOptions))
+			for _, opt := range sp.ProviderOptions {
+				provOptByName[opt.Name] = opt
+			}
+			for _, opt := range sp.ProviderOptions {
+				switch opt.Kind {
+				case model.StorageOptionEnum:
+					bad := valid.Clone()
+					bad.Options[opt.Name] = "invalid-enum-xyz"
+					refuseWithoutTelling(sp.Name+"/bad provider enum "+opt.Name, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				case model.StorageOptionURL:
+					bad := valid.Clone()
+					bad.Options[opt.Name] = "http://127.0.0.1:8080"
+					refuseWithoutTelling(sp.Name+"/bad provider url "+opt.Name, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				case model.StorageOptionPEM:
+					bad := valid.Clone()
+					if opt.RequiresOption != "" {
+						if req, ok := provOptByName[opt.RequiresOption]; ok {
+							bad.Options[opt.RequiresOption] = validOptionValue(req)
+						} else {
+							bad.Options[opt.RequiresOption] = "https://api.example.test/v1"
+						}
+					}
+					bad.Options[opt.Name] = "not-a-pem"
+					refuseWithoutTelling(sp.Name+"/bad provider pem "+opt.Name, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				}
+				if opt.RequiresOption != "" {
+					bad := valid.Clone()
+					delete(bad.Options, opt.RequiresOption)
+					bad.Options[opt.Name] = validOptionValue(opt)
+					refuseWithoutTelling(sp.Name+"/missing requires "+opt.RequiresOption, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				}
+			}
+			for _, opt := range sp.BackendOptions {
+				switch opt.Kind {
+				case model.StorageOptionEnum:
+					bad := valid.Clone()
+					bad.Backends[0].Options[opt.Name] = "invalid-enum-xyz"
+					refuseWithoutTelling(sp.Name+"/bad backend enum "+opt.Name, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				case model.StorageOptionURL:
+					bad := valid.Clone()
+					bad.Backends[0].Options[opt.Name] = "http://127.0.0.1:8080"
+					refuseWithoutTelling(sp.Name+"/bad backend url "+opt.Name, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				case model.StorageOptionPEM:
+					bad := valid.Clone()
+					bad.Backends[0].Options[opt.Name] = "not-a-pem"
+					refuseWithoutTelling(sp.Name+"/bad backend pem "+opt.Name, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				}
+				if opt.RequiresOption != "" {
+					bad := valid.Clone()
+					delete(bad.Options, opt.RequiresOption)
+					delete(bad.Backends[0].Options, opt.RequiresOption)
+					bad.Backends[0].Options[opt.Name] = validOptionValue(opt)
+					refuseWithoutTelling(sp.Name+"/backend missing requires "+opt.RequiresOption, model.StorageConfig{
+						Default:   "local",
+						Providers: []model.StorageProvider{bad},
+					})
+				}
+			}
+		}
+
+		afterBad, err := o.ClusterState(within(t))
+		if err != nil {
+			t.Fatalf("ClusterState after refused ReconcileStorage: %v", err)
+		}
+		if !reflect.DeepEqual(afterBad.Storage, initial.Storage) {
+			t.Errorf("refused ReconcileStorage mutated Storage from %+v to %+v", initial.Storage, afterBad.Storage)
+		}
 	})
 
-	t.Run("CheckOnCluster and Deploy guard volume storage backends, bounds, rolling, shrink, and online resize", func(t *testing.T) {
+	t.Run("CheckOnCluster and Deploy guard volume storage backends, bounds, rolling, shrink, and resize", func(t *testing.T) {
 		o := cluster(t).Orchestrator
 		env := unique("volguard")
 		mkApp := func(name, storage, size string, strategy model.DeployStrategy) model.App {
@@ -2639,13 +2875,41 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err != nil {
 			t.Fatalf("ClusterState: %v", err)
 		}
-		hetznerEnabled := slices.ContainsFunc(st.Storage, func(b model.StorageState) bool {
-			return b.Name == "hetzner" && b.Ready
-		})
 
-		if slices.Contains(o.Capabilities().StorageBackends, "hetzner") && !hetznerEnabled {
-			if err := o.CheckOnCluster(within(t), mkApp("disabled-hc", "hetzner", "10Gi", model.StrategyDefault)); err == nil {
-				t.Errorf("CheckOnCluster accepted hetzner volume before hetzner backend is enabled")
+		specsByName := map[string]model.StorageProviderSpec{}
+		for _, sp := range o.Capabilities().StorageProviders {
+			specsByName[sp.Name] = sp
+		}
+
+		var liveProv *model.StorageProviderState
+		var liveBackend *model.StorageBackendState
+		for i := range st.Storage {
+			if st.Storage[i].Name == "local" || !st.Storage[i].Ready {
+				continue
+			}
+			for j := range st.Storage[i].Backends {
+				if st.Storage[i].Backends[j].Ready {
+					liveProv = &st.Storage[i]
+					liveBackend = &st.Storage[i].Backends[j]
+					break
+				}
+			}
+			if liveBackend != nil {
+				break
+			}
+		}
+
+		for _, sp := range o.Capabilities().StorageProviders {
+			if sp.BuiltIn {
+				continue
+			}
+			enabled := slices.ContainsFunc(st.Storage, func(p model.StorageProviderState) bool {
+				return p.Name == sp.Name && p.Ready
+			})
+			if !enabled {
+				if err := o.CheckOnCluster(within(t), mkApp("disabled-"+sp.Name, sp.Name, "10Gi", model.StrategyDefault)); err == nil {
+					t.Errorf("CheckOnCluster accepted %s volume before provider is enabled", sp.Name)
+				}
 			}
 		}
 
@@ -2680,54 +2944,90 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			t.Errorf("CheckOnCluster accepted local volume grow 2Gi -> 4Gi")
 		}
 
-		if !hetznerEnabled {
+		if liveBackend == nil {
 			return
 		}
-
-		if err := o.CheckOnCluster(within(t), mkApp("local-vol", "hetzner", "2Gi", model.StrategyRolling)); err == nil || !strings.Contains(err.Error(), "volumes.data.storage: local") {
-			t.Errorf("CheckOnCluster(local -> hetzner) = %v, want storage-backend mismatch with pin hint", err)
+		backendName := liveBackend.Name
+		volCaps := specsByName[liveProv.Name].VolumeCapabilitiesFor(liveBackend.Options)
+		defSize := volCaps.Bounds.DefaultSize
+		if defSize == "" {
+			defSize = "10Gi"
 		}
 
-		if err := o.CheckOnCluster(within(t), mkApp("hc-vol", "hetzner", "5Gi", model.StrategyDefault)); err == nil {
-			t.Errorf("CheckOnCluster accepted hetzner <10Gi")
+		if err := o.CheckOnCluster(within(t), mkApp("local-vol", backendName, "2Gi", model.StrategyRolling)); err == nil || !strings.Contains(err.Error(), "volumes.data.storage: local") {
+			t.Errorf("CheckOnCluster(local -> %s) = %v, want storage-backend mismatch with pin hint", backendName, err)
 		}
-		if err := o.CheckOnCluster(within(t), mkApp("hc-vol", "hetzner", "10001Gi", model.StrategyDefault)); err == nil {
-			t.Errorf("CheckOnCluster accepted hetzner >10000Gi")
+		if volCaps.Bounds.MinUnits > 1 {
+			tooSmall := "1Gi"
+			if volCaps.Bounds.UnitRule == model.SizeUnitGB {
+				tooSmall = "1G"
+			}
+			if err := o.CheckOnCluster(within(t), mkApp("dyn-vol", backendName, tooSmall, model.StrategyDefault)); err == nil {
+				t.Errorf("CheckOnCluster accepted %s < min units", tooSmall)
+			}
 		}
-		if err := o.CheckOnCluster(within(t), mkApp("hc-vol", "hetzner", "10Gi", model.StrategyRolling)); err == nil {
-			t.Errorf("CheckOnCluster accepted rolling: true with hetzner volume")
+		if volCaps.Movable {
+			if err := o.CheckOnCluster(within(t), mkApp("dyn-vol", backendName, defSize, model.StrategyRolling)); err == nil {
+				t.Errorf("CheckOnCluster accepted rolling: true with movable %s volume", backendName)
+			}
 		}
 
-		hcApp := mkApp("hc-vol", "hetzner", "10Gi", model.StrategyDefault)
-		if err := o.Deploy(within(t), hcApp, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy(hetzner 10Gi): %v", err)
+		dynApp := mkApp("dyn-vol", backendName, defSize, model.StrategyDefault)
+		if err := o.Deploy(within(t), dynApp, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(%s %s): %v", backendName, defSize, err)
 		}
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			_ = o.Remove(ctx, hcApp.Ref(), func(orchestrator.Progress) {})
+			_ = o.Remove(ctx, dynApp.Ref(), func(orchestrator.Progress) {})
 		})
 
-		hcGrown := mkApp("hc-vol", "hetzner", "20Gi", model.StrategyDefault)
-		if err := o.CheckOnCluster(within(t), hcGrown); err != nil {
-			t.Fatalf("CheckOnCluster(hetzner 10Gi -> 20Gi): %v", err)
-		}
-		if err := o.Deploy(within(t), hcGrown, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy(hetzner 10Gi -> 20Gi): %v", err)
-		}
-		apps2, err := o.Apps(within(t))
-		if err != nil {
-			t.Fatalf("Apps after resize: %v", err)
-		}
-		idx2 := slices.IndexFunc(apps2, func(a model.AppState) bool { return a.Ref() == hcApp.Ref() })
-		wantGrown := []model.VolumeSpec{{Name: "data", Storage: "hetzner", SizeRaw: "20Gi", SizeBytes: 20 << 30}}
-		if idx2 < 0 || !slices.Equal(apps2[idx2].VolumeSpecs, wantGrown) {
-			t.Errorf("Apps after resize = %+v, want VolumeSpecs %+v", apps2, wantGrown)
-		}
-		if err := o.CheckOnCluster(within(t), hcApp); err == nil {
-			t.Errorf("CheckOnCluster accepted hetzner shrink 20Gi -> 10Gi")
+		if volCaps.Resize != model.ResizeNone {
+			baseBytes, _ := model.ParseVolumeSize(defSize)
+			grownRaw := model.FormatVolumeSize(baseBytes * 2)
+			dynGrown := mkApp("dyn-vol", backendName, grownRaw, model.StrategyDefault)
+			if err := o.CheckOnCluster(within(t), dynGrown); err != nil {
+				t.Fatalf("CheckOnCluster(%s %s -> %s): %v", backendName, defSize, grownRaw, err)
+			}
+			if err := o.Deploy(within(t), dynGrown, func(orchestrator.Progress) {}); err != nil {
+				t.Fatalf("Deploy(%s %s -> %s): %v", backendName, defSize, grownRaw, err)
+			}
+			apps2, err := o.Apps(within(t))
+			if err != nil {
+				t.Fatalf("Apps after resize: %v", err)
+			}
+			idx2 := slices.IndexFunc(apps2, func(a model.AppState) bool { return a.Ref() == dynApp.Ref() })
+			wantGrown := []model.VolumeSpec{{Name: "data", Storage: backendName, SizeRaw: grownRaw, SizeBytes: baseBytes * 2}}
+			if idx2 < 0 || !slices.Equal(apps2[idx2].VolumeSpecs, wantGrown) {
+				t.Errorf("Apps after resize = %+v, want VolumeSpecs %+v", apps2, wantGrown)
+			}
+			if err := o.CheckOnCluster(within(t), dynApp); err == nil {
+				t.Errorf("CheckOnCluster accepted %s shrink %s -> %s", backendName, grownRaw, defSize)
+			}
 		}
 	})
+}
+
+func contractValidPEM(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate test key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "contract-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create test cert: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
 
 func checkItemsDone(t *testing.T, label string, events []orchestrator.Progress, requireProgress bool) {

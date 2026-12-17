@@ -687,11 +687,11 @@ func (st *fakeClusterStore) deploy(ctx context.Context, a *api, app model.App, t
 	if err != nil {
 		return err
 	}
-	p, err := a.plan(ctx, app, space, own)
+	p, err := a.plan(ctx, app, space, own, nil)
 	if err != nil {
 		return err
 	}
-	return a.deployPlanned(ctx, app, space, own, p, tell)
+	return a.deployPlanned(ctx, app, space, own, p, nil, tell)
 }
 
 func TestTwoPhaseOrderingDualPortBridgeAndPhase2NoRollback(t *testing.T) {

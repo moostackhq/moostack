@@ -826,7 +826,7 @@ func TestPlanAllowsDroppedTerminatingPVCAndRefusesTerminatingRecordOrPlannedObje
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = a.plan(t.Context(), app, space, own)
+			_, err = a.plan(t.Context(), app, space, own, nil)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("plan = %v, want nil", err)

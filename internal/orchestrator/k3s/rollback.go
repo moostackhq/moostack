@@ -663,7 +663,7 @@ func (a *api) restoreSnapshot(ctx context.Context, app model.AppRef, snap *objec
 	return true, nil
 }
 
-func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deployPhases, touched map[string]bool, created []string, tell func(orchestrator.Progress)) error {
+func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deployPhases, touched map[string]bool, created []string, scaledDeps []scaledDownDeployment, suspendedCrons []suspendedCronJob, tell func(orchestrator.Progress)) error {
 	rbCtx, cancel := rollbackContext(ctx, a.rollbackLimit())
 	defer cancel()
 	ns := namespace(app)
@@ -671,12 +671,16 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 
 	var waitReady []string
 	deploymentRestoreFailed := false
+	restoredBySnapshot := map[string]bool{}
 	restoreKindOrder := []string{"NetworkPolicy", "Deployment", "Service"}
 	for _, kind := range restoreKindOrder {
 		for _, entry := range phases.snapshotOrder {
 			snap := phases.snapshots[entry]
 			if snap == nil || snap.kind != kind || !touched[entry] {
 				continue
+			}
+			if snap.kind == "Deployment" {
+				restoredBySnapshot[snap.name] = true
 			}
 			restored, err := a.restoreSnapshot(rbCtx, app.Ref(), snap)
 			if err != nil {
@@ -689,6 +693,31 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 			if restored && snap.kind == "Deployment" && snap.wasReady {
 				waitReady = append(waitReady, snap.name)
 			}
+		}
+	}
+	for _, sd := range scaledDeps {
+		if restoredBySnapshot[sd.name] {
+			continue
+		}
+		if orchestrator.IsLockLost(rbCtx, nil) {
+			break
+		}
+		restored, err := a.restoreScaledDeployment(rbCtx, app.Ref(), sd)
+		if err != nil {
+			deploymentRestoreFailed = true
+			errs = append(errs, fmt.Errorf("restoring deployment/%s: %w", sd.name, err))
+			continue
+		}
+		if restored && sd.wasReady {
+			waitReady = append(waitReady, sd.name)
+		}
+	}
+	for _, sc := range suspendedCrons {
+		if orchestrator.IsLockLost(rbCtx, nil) {
+			break
+		}
+		if err := a.restoreSuspendedCronJob(rbCtx, app.Ref(), sc); err != nil {
+			errs = append(errs, fmt.Errorf("restoring cronjob/%s: %w", sc.name, err))
 		}
 	}
 

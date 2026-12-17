@@ -3,6 +3,7 @@ package clusterdir_test
 import (
 	"errors"
 	"io/fs"
+	"maps"
 	mathrand "math/rand/v2"
 	"net/netip"
 	"os"
@@ -320,13 +321,18 @@ func FuzzParseState(f *testing.F) {
 }
 
 func FuzzStateRoundTrip(f *testing.F) {
-	f.Add("v1.37.2+k3s1", "root@h1", "eth0", "amd64", 2048)
-	f.Add("v1.37.2+k3s1", "<<", "\ta\nb", "\narm64", 0)
-	f.Fuzz(func(t *testing.T, engVer, target, iface, arch string, mem int) {
+	f.Add("v1.37.2+k3s1", "root@h1", "eth0", "amd64", 2048, "block", "v2.25.0")
+	f.Add("v1.37.2+k3s1", "<<", "\ta\nb", "\narm64", 0, "", "")
+	f.Add("v1.37.2+k3s1", "op@host", "en0", "arm64", 4096, "vol-1", "v1.0.0-rc.1")
+	f.Fuzz(func(t *testing.T, engVer, target, iface, arch string, mem int, storageProv, storageVer string) {
 		if !defaults.IsValidVersion(engVer) ||
 			strings.TrimSpace(target) == "" || !utf8.ValidString(target) ||
 			!utf8.ValidString(iface) || !utf8.ValidString(arch) || mem < 0 {
 			return
+		}
+		var storage map[string]string
+		if storageProv != "" && storageProv != "local" && clusterdir.CheckName(storageProv) == nil && defaults.IsValidVersion(storageVer) {
+			storage = map[string]string{storageProv: storageVer}
 		}
 		path := filepath.Join(t.TempDir(), "prod")
 		eng := clusterdir.Engine{Type: "k3s", Version: engVer}
@@ -344,7 +350,7 @@ func FuzzStateRoundTrip(f *testing.F) {
 			Architecture:   arch,
 			MemoryMiB:      mem,
 		}
-		if err := d.WriteState(clusterdir.State{Engine: eng, Nodes: []clusterdir.Node{n}}); err != nil {
+		if err := d.WriteState(clusterdir.State{Engine: eng, Storage: storage, Nodes: []clusterdir.Node{n}}); err != nil {
 			t.Fatalf("WriteState: %v", err)
 		}
 		got, ok, err := d.State()
@@ -352,8 +358,8 @@ func FuzzStateRoundTrip(f *testing.F) {
 			t.Fatalf("State: (%+v, %t, %v)", got, ok, err)
 		}
 		g := got.Nodes[0]
-		if got.Engine != eng || g.Target != n.Target || g.Interface != n.Interface || g.Architecture != n.Architecture || g.MemoryMiB != n.MemoryMiB {
-			t.Fatalf("round-trip mismatch: got %+v want %+v", got, n)
+		if got.Engine != eng || !maps.Equal(got.Storage, storage) || g.Target != n.Target || g.Interface != n.Interface || g.Architecture != n.Architecture || g.MemoryMiB != n.MemoryMiB {
+			t.Fatalf("round-trip mismatch: got %+v want node=%+v storage=%+v", got, n, storage)
 		}
 	})
 }

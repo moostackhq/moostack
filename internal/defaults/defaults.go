@@ -3,6 +3,8 @@ package defaults
 import (
 	_ "embed"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -23,12 +25,12 @@ type Components struct {
 	Zot           string `yaml:"zot"`
 	CertManager   string `yaml:"cert_manager"`
 	MetricsServer string `yaml:"metrics_server"`
-	HetznerCSI    string `yaml:"hetzner_csi"`
 }
 
 type Defaults struct {
-	Engine     Engine     `yaml:"engine"`
-	Components Components `yaml:"components"`
+	Engine     Engine                       `yaml:"engine"`
+	Components Components                   `yaml:"components"`
+	Storage    map[string]map[string]string `yaml:"storage"`
 }
 
 var (
@@ -37,6 +39,17 @@ var (
 	loadErr      error
 )
 
+func cloneStorageDefaults(in map[string]map[string]string) map[string]map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]map[string]string, len(in))
+	for eng, providers := range in {
+		out[eng] = maps.Clone(providers)
+	}
+	return out
+}
+
 func Load() Defaults {
 	loadOnce.Do(func() {
 		loadDefaults, loadErr = parse(embeddedYAML)
@@ -44,7 +57,9 @@ func Load() Defaults {
 	if loadErr != nil {
 		panic(fmt.Sprintf("embedded defaults.yaml: %v", loadErr))
 	}
-	return loadDefaults
+	d := loadDefaults
+	d.Storage = cloneStorageDefaults(loadDefaults.Storage)
+	return d
 }
 
 func parse(data []byte) (Defaults, error) {
@@ -64,7 +79,6 @@ func parse(data []byte) (Defaults, error) {
 		{"components.zot", d.Components.Zot, false},
 		{"components.cert_manager", d.Components.CertManager, false},
 		{"components.metrics_server", d.Components.MetricsServer, true},
-		{"components.hetzner_csi", d.Components.HetznerCSI, true},
 	} {
 		ok := IsValidVersion(c.value)
 		if c.oci {
@@ -72,6 +86,24 @@ func parse(data []byte) (Defaults, error) {
 		}
 		if !ok {
 			return Defaults{}, fmt.Errorf("%s: invalid version %q", c.name, c.value)
+		}
+	}
+	for _, eng := range slices.Sorted(maps.Keys(d.Storage)) {
+		if err := model.CheckName(eng); err != nil {
+			return Defaults{}, fmt.Errorf("storage.%s: invalid engine name: %w", eng, err)
+		}
+		providers := d.Storage[eng]
+		if len(providers) == 0 {
+			return Defaults{}, fmt.Errorf("storage.%s: must define at least one storage provider", eng)
+		}
+		for _, prov := range slices.Sorted(maps.Keys(providers)) {
+			if err := model.CheckName(prov); err != nil {
+				return Defaults{}, fmt.Errorf("storage.%s.%s: invalid provider name: %w", eng, prov, err)
+			}
+			ver := providers[prov]
+			if !IsValidVersion(ver) {
+				return Defaults{}, fmt.Errorf("storage.%s.%s: invalid version %q", eng, prov, ver)
+			}
 		}
 	}
 	return d, nil

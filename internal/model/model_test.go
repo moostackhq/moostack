@@ -486,71 +486,128 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		cont  string
 		item  string
 	}{
-		"missing project":           {func(a *model.App) { a.Project = "" }, model.FieldProject, "", ""},
-		"bad project":               {func(a *model.App) { a.Project = "Acme" }, model.FieldProject, "", ""},
-		"digit-start project":       {func(a *model.App) { a.Project = "1acme" }, model.FieldProject, "", ""},
-		"missing environment":       {func(a *model.App) { a.Environment = "" }, model.FieldEnvironment, "", ""},
-		"dot in environment":        {func(a *model.App) { a.Environment = "eu.prod" }, model.FieldEnvironment, "", ""},
-		"missing name":              {func(a *model.App) { a.Name = "" }, model.FieldName, "", ""},
-		"digit-start name":          {func(a *model.App) { a.Name = "1shop" }, model.FieldName, "", ""},
-		"no containers or cron":     {func(a *model.App) { a.Containers = nil }, model.FieldContainers, "", ""},
-		"bad container name":        {func(a *model.App) { a.Containers[0].Name = "Web" }, model.FieldContainers, "", ""},
-		"duplicate container":       {func(a *model.App) { a.Containers = append(a.Containers, model.Container{Name: "web", Image: "i"}) }, model.FieldContainers, "", ""},
-		"image whitespace":          {func(a *model.App) { a.Containers[0].Image = "nginx latest" }, model.FieldImage, "web", ""},
-		"image carriage return":     {func(a *model.App) { a.Containers[0].Image = "nginx:1\r" }, model.FieldImage, "web", ""},
-		"image escape sequence":     {func(a *model.App) { a.Containers[0].Image = "nginx:1\x1b[31m" }, model.FieldImage, "web", ""},
-		"empty entrypoint slice":    {func(a *model.App) { a.Containers[0].Entrypoint = []string{} }, model.FieldEntrypoint, "web", ""},
-		"empty entrypoint arg0":     {func(a *model.App) { a.Containers[0].Entrypoint = []string{""} }, model.FieldEntrypoint, "web", ""},
-		"empty command slice":       {func(a *model.App) { a.Containers[0].Command = []string{} }, model.FieldCommand, "web", ""},
-		"container negative uid":    {func(a *model.App) { a.Containers[0].User = &model.User{ID: -1} }, model.FieldUser, "web", ""},
-		"container uid over int32":  {func(a *model.App) { a.Containers[0].User = &model.User{ID: math.MaxInt32 + 1} }, model.FieldUser, "web", ""},
-		"container negative gid":    {func(a *model.App) { a.Containers[0].User = &model.User{ID: 1, Group: new(int64(-1))} }, model.FieldUser, "web", ""},
-		"container gid over int32":  {func(a *model.App) { a.Containers[0].User = &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))} }, model.FieldUser, "web", ""},
-		"negative port":                {func(a *model.App) { a.Containers[0].Port = -1 }, model.FieldPort, "web", ""},
-		"port too high":                {func(a *model.App) { a.Containers[0].Port = 65536 }, model.FieldPort, "web", ""},
-		"bad route name":               {func(a *model.App) { a.Routes = []model.Route{{Name: "Site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutes, "", ""},
-		"duplicate route name":         {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "site", Host: "b.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutes, "", ""},
-		"route neither host nor def":   {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutes, "site", ""},
-		"route both host and def":      {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutes, "site", ""},
-		"route bad host":               {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a b", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRouteHost, "site", ""},
-		"duplicate custom host":        {func(a *model.App) { a.Routes = []model.Route{{Name: "a", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "b", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRouteHost, "b", ""},
-		"route empty paths":            {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com"}} }, model.FieldRoutePaths, "site", ""},
-		"route unclean path":           {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api/", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
-		"route query path":             {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api?x=1", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
-		"route acme challenge path":    {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/.well-known/acme-challenge", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
-		"route acme challenge subpath": {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/.well-known/acme-challenge/tok", Container: "web"}}}} }, model.FieldRoutePaths, "site", ""},
-		"route duplicate path":         {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "web"}, {Path: "/api", Container: "web"}}}} }, model.FieldRoutePaths, "site", "/api"},
-		"route unknown container":      {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "missing"}}}} }, model.FieldRoutePaths, "site", "/api"},
-		"route target without port":    {func(a *model.App) { a.Containers[0].Port = 0; a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRoutePaths, "site", "/"},
-		"route custom vs default host": {func(a *model.App) { a.Domain = "c1.example.com"; a.Routes = []model.Route{{Name: "custom", Host: "shop-site.c1.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}} }, model.FieldRouteDefaultHost, "site", ""},
-		"zero replicas":             {func(a *model.App) { a.Containers[0].Replicas = 0 }, model.FieldReplicas, "web", ""},
-		"negative replicas":         {func(a *model.App) { a.Containers[0].Replicas = -1 }, model.FieldReplicas, "web", ""},
-		"bad env name":              {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1"}} }, model.FieldEnv, "web", ""},
-		"bad secret env name":       {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1", Secret: true}} }, model.FieldEnv, "web", ""},
-		"bad volume name":           {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "Data", Path: "/d"}} }, model.FieldVolumes, "web", ""},
-		"volume name too long":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: strings.Repeat("a", 64), Path: "/d"}} }, model.FieldVolumes, "web", ""},
-		"duplicate volume name":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}} }, model.FieldVolumes, "web", "d"},
-		"relative volume path":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "data"}} }, model.FieldVolumes, "web", "d"},
-		"root volume path":          {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/"}} }, model.FieldVolumes, "web", "d"},
-		"unclean trailing slash":    {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/data/"}} }, model.FieldVolumes, "web", "d"},
-		"unclean dotdot path":       {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/a/../b"}} }, model.FieldVolumes, "web", "d"},
-		"unclean double slash":      {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "//data"}} }, model.FieldVolumes, "web", "d"},
-		"duplicate volume path":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "a", Path: "/d"}, {Name: "b", Path: "/d"}} }, model.FieldVolumes, "web", "b"},
-		"volume two replicas":          {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2 }, model.FieldReplicas, "web", ""},
-		"volume two replicas rolling":  {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2; a.Containers[0].Strategy = model.StrategyRolling }, model.FieldReplicas, "web", ""},
-		"volume two replicas recreate": {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}; a.Containers[0].Replicas = 2; a.Containers[0].Strategy = model.StrategyRecreate }, model.FieldReplicas, "web", ""},
-		"invalid strategy negative":    {func(a *model.App) { a.Containers[0].Strategy = model.DeployStrategy(-1) }, model.FieldStrategy, "web", ""},
-		"invalid strategy unknown":     {func(a *model.App) { a.Containers[0].Strategy = model.DeployStrategy(3) }, model.FieldStrategy, "web", ""},
+		"missing project":          {func(a *model.App) { a.Project = "" }, model.FieldProject, "", ""},
+		"bad project":              {func(a *model.App) { a.Project = "Acme" }, model.FieldProject, "", ""},
+		"digit-start project":      {func(a *model.App) { a.Project = "1acme" }, model.FieldProject, "", ""},
+		"missing environment":      {func(a *model.App) { a.Environment = "" }, model.FieldEnvironment, "", ""},
+		"dot in environment":       {func(a *model.App) { a.Environment = "eu.prod" }, model.FieldEnvironment, "", ""},
+		"missing name":             {func(a *model.App) { a.Name = "" }, model.FieldName, "", ""},
+		"digit-start name":         {func(a *model.App) { a.Name = "1shop" }, model.FieldName, "", ""},
+		"no containers or cron":    {func(a *model.App) { a.Containers = nil }, model.FieldContainers, "", ""},
+		"bad container name":       {func(a *model.App) { a.Containers[0].Name = "Web" }, model.FieldContainers, "", ""},
+		"duplicate container":      {func(a *model.App) { a.Containers = append(a.Containers, model.Container{Name: "web", Image: "i"}) }, model.FieldContainers, "", ""},
+		"image whitespace":         {func(a *model.App) { a.Containers[0].Image = "nginx latest" }, model.FieldImage, "web", ""},
+		"image carriage return":    {func(a *model.App) { a.Containers[0].Image = "nginx:1\r" }, model.FieldImage, "web", ""},
+		"image escape sequence":    {func(a *model.App) { a.Containers[0].Image = "nginx:1\x1b[31m" }, model.FieldImage, "web", ""},
+		"empty entrypoint slice":   {func(a *model.App) { a.Containers[0].Entrypoint = []string{} }, model.FieldEntrypoint, "web", ""},
+		"empty entrypoint arg0":    {func(a *model.App) { a.Containers[0].Entrypoint = []string{""} }, model.FieldEntrypoint, "web", ""},
+		"empty command slice":      {func(a *model.App) { a.Containers[0].Command = []string{} }, model.FieldCommand, "web", ""},
+		"container negative uid":   {func(a *model.App) { a.Containers[0].User = &model.User{ID: -1} }, model.FieldUser, "web", ""},
+		"container uid over int32": {func(a *model.App) { a.Containers[0].User = &model.User{ID: math.MaxInt32 + 1} }, model.FieldUser, "web", ""},
+		"container negative gid":   {func(a *model.App) { a.Containers[0].User = &model.User{ID: 1, Group: new(int64(-1))} }, model.FieldUser, "web", ""},
+		"container gid over int32": {func(a *model.App) { a.Containers[0].User = &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))} }, model.FieldUser, "web", ""},
+		"negative port":            {func(a *model.App) { a.Containers[0].Port = -1 }, model.FieldPort, "web", ""},
+		"port too high":            {func(a *model.App) { a.Containers[0].Port = 65536 }, model.FieldPort, "web", ""},
+		"bad route name": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "Site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		}, model.FieldRoutes, "", ""},
+		"duplicate route name": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "site", Host: "b.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		}, model.FieldRoutes, "", ""},
+		"route neither host nor def": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		}, model.FieldRoutes, "site", ""},
+		"route both host and def": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		}, model.FieldRoutes, "site", ""},
+		"route bad host": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a b", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		}, model.FieldRouteHost, "site", ""},
+		"duplicate custom host": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "a", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "b", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		}, model.FieldRouteHost, "b", ""},
+		"route empty paths": {func(a *model.App) { a.Routes = []model.Route{{Name: "site", Host: "a.example.com"}} }, model.FieldRoutePaths, "site", ""},
+		"route unclean path": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api/", Container: "web"}}}}
+		}, model.FieldRoutePaths, "site", ""},
+		"route query path": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api?x=1", Container: "web"}}}}
+		}, model.FieldRoutePaths, "site", ""},
+		"route acme challenge path": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/.well-known/acme-challenge", Container: "web"}}}}
+		}, model.FieldRoutePaths, "site", ""},
+		"route acme challenge subpath": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/.well-known/acme-challenge/tok", Container: "web"}}}}
+		}, model.FieldRoutePaths, "site", ""},
+		"route duplicate path": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "web"}, {Path: "/api", Container: "web"}}}}
+		}, model.FieldRoutePaths, "site", "/api"},
+		"route unknown container": {func(a *model.App) {
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/api", Container: "missing"}}}}
+		}, model.FieldRoutePaths, "site", "/api"},
+		"route target without port": {func(a *model.App) {
+			a.Containers[0].Port = 0
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		}, model.FieldRoutePaths, "site", "/"},
+		"route custom vs default host": {func(a *model.App) {
+			a.Domain = "c1.example.com"
+			a.Routes = []model.Route{{Name: "custom", Host: "shop-site.c1.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}, {Name: "site", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}}
+		}, model.FieldRouteDefaultHost, "site", ""},
+		"zero replicas":       {func(a *model.App) { a.Containers[0].Replicas = 0 }, model.FieldReplicas, "web", ""},
+		"negative replicas":   {func(a *model.App) { a.Containers[0].Replicas = -1 }, model.FieldReplicas, "web", ""},
+		"bad env name":        {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1"}} }, model.FieldEnv, "web", ""},
+		"bad secret env name": {func(a *model.App) { a.Containers[0].Env = map[string]model.Value{"A=B": {Value: "1", Secret: true}} }, model.FieldEnv, "web", ""},
+		"bad volume name":     {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "Data", Path: "/d"}} }, model.FieldVolumes, "web", ""},
+		"volume name too long": {func(a *model.App) {
+			a.Containers[0].Volumes = []model.Volume{{Name: strings.Repeat("a", 64), Path: "/d"}}
+		}, model.FieldVolumes, "web", ""},
+		"duplicate volume name": {func(a *model.App) {
+			a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}}
+		}, model.FieldVolumes, "web", "d"},
+		"relative volume path":   {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "data"}} }, model.FieldVolumes, "web", "d"},
+		"root volume path":       {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/"}} }, model.FieldVolumes, "web", "d"},
+		"unclean trailing slash": {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/data/"}} }, model.FieldVolumes, "web", "d"},
+		"unclean dotdot path":    {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/a/../b"}} }, model.FieldVolumes, "web", "d"},
+		"unclean double slash":   {func(a *model.App) { a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "//data"}} }, model.FieldVolumes, "web", "d"},
+		"duplicate volume path": {func(a *model.App) {
+			a.Containers[0].Volumes = []model.Volume{{Name: "a", Path: "/d"}, {Name: "b", Path: "/d"}}
+		}, model.FieldVolumes, "web", "b"},
+		"volume two replicas": {func(a *model.App) {
+			a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}
+			a.Containers[0].Replicas = 2
+		}, model.FieldReplicas, "web", ""},
+		"volume two replicas rolling": {func(a *model.App) {
+			a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}
+			a.Containers[0].Replicas = 2
+			a.Containers[0].Strategy = model.StrategyRolling
+		}, model.FieldReplicas, "web", ""},
+		"volume two replicas recreate": {func(a *model.App) {
+			a.Containers[0].Volumes = []model.Volume{{Name: "d", Path: "/d"}}
+			a.Containers[0].Replicas = 2
+			a.Containers[0].Strategy = model.StrategyRecreate
+		}, model.FieldReplicas, "web", ""},
+		"invalid strategy negative": {func(a *model.App) { a.Containers[0].Strategy = model.DeployStrategy(-1) }, model.FieldStrategy, "web", ""},
+		"invalid strategy unknown":  {func(a *model.App) { a.Containers[0].Strategy = model.DeployStrategy(3) }, model.FieldStrategy, "web", ""},
 		"pre-start neither":         {func(a *model.App) { a.Containers[0].PreStart = &model.Command{} }, model.FieldPreStart, "web", ""},
 		"pre-start empty ep":        {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Entrypoint: []string{}} }, model.FieldPreStartEntrypoint, "web", ""},
 		"pre-start empty ep arg0":   {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Entrypoint: []string{""}} }, model.FieldPreStartEntrypoint, "web", ""},
 		"pre-start empty cmd":       {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{}} }, model.FieldPreStartCommand, "web", ""},
-		"pre-start negative uid":    {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: -1}} }, model.FieldPreStartUser, "web", ""},
-		"pre-start uid over int32":  {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: math.MaxInt32 + 1}} }, model.FieldPreStartUser, "web", ""},
-		"pre-start negative gid":    {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(-1))}} }, model.FieldPreStartUser, "web", ""},
-		"pre-start gid over int32":  {func(a *model.App) { a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))}} }, model.FieldPreStartUser, "web", ""},
-		"bad cron name":             {func(a *model.App) { a.Cron = []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *"}} }, model.FieldCron, "", ""},
-		"duplicate cron name":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *"}, {Name: "a", Schedule: "0 4 * * *"}} }, model.FieldCron, "", ""},
+		"pre-start negative uid": {func(a *model.App) {
+			a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: -1}}
+		}, model.FieldPreStartUser, "web", ""},
+		"pre-start uid over int32": {func(a *model.App) {
+			a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: math.MaxInt32 + 1}}
+		}, model.FieldPreStartUser, "web", ""},
+		"pre-start negative gid": {func(a *model.App) {
+			a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(-1))}}
+		}, model.FieldPreStartUser, "web", ""},
+		"pre-start gid over int32": {func(a *model.App) {
+			a.Containers[0].PreStart = &model.Command{Command: []string{"a"}, User: &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))}}
+		}, model.FieldPreStartUser, "web", ""},
+		"bad cron name": {func(a *model.App) { a.Cron = []model.Cron{{Name: "Nightly", Schedule: "0 3 * * *"}} }, model.FieldCron, "", ""},
+		"duplicate cron name": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *"}, {Name: "a", Schedule: "0 4 * * *"}}
+		}, model.FieldCron, "", ""},
 		"cron image whitespace":     {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Image: "alpine latest", Schedule: "0 3 * * *"}} }, model.FieldCronImage, "a", ""},
 		"cron image control char":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Image: "alpine:3\r", Schedule: "0 3 * * *"}} }, model.FieldCronImage, "a", ""},
 		"bad cron schedule":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "@daily"}} }, model.FieldCronSchedule, "a", ""},
@@ -560,35 +617,78 @@ func TestAppCheckEnforcesProductWideInvariantsWithoutYAMLSyntax(t *testing.T) {
 		"cron schedule tz prefix":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "CRON_TZ=UTC 0 3 * *"}} }, model.FieldCronSchedule, "a", ""},
 		"cron schedule spaces only": {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "     "}} }, model.FieldCronSchedule, "a", ""},
 		"cron schedule nul byte":    {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0\x003 * * *"}} }, model.FieldCronSchedule, "a", ""},
-		"empty cron ep":             {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Entrypoint: []string{""}}} }, model.FieldCronEntrypoint, "a", ""},
-		"empty cron ep slice":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Entrypoint: []string{}}} }, model.FieldCronEntrypoint, "a", ""},
-		"empty cron cmd":            {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: []string{}}} }, model.FieldCronCommand, "a", ""},
-		"cron negative uid":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: -1}}} }, model.FieldCronUser, "a", ""},
-		"cron negative gid":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: 1, Group: new(int64(-1))}}} }, model.FieldCronUser, "a", ""},
-		"cron uid over int32":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: math.MaxInt32 + 1}}} }, model.FieldCronUser, "a", ""},
-		"cron gid over int32":       {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))}}} }, model.FieldCronUser, "a", ""},
-		"cron bad env name":         {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A-B": {Value: "1"}}}} }, model.FieldCronEnv, "a", ""},
-		"cron bad secret env name":  {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A-B": {Value: "1", Secret: true}}}} }, model.FieldCronEnv, "a", ""},
-		"cron bad volume name":      {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}} }, model.FieldCronVolumes, "a", ""},
-		"cron duplicate vol name":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}}}} }, model.FieldCronVolumes, "a", "d"},
-		"cron relative vol path":    {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "data"}}}} }, model.FieldCronVolumes, "a", "d"},
-		"cron root vol path":        {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/"}}}} }, model.FieldCronVolumes, "a", "d"},
-		"cron trailing slash vol":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/data/"}}}} }, model.FieldCronVolumes, "a", "d"},
-		"cron dotdot vol path":      {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/a/../b"}}}} }, model.FieldCronVolumes, "a", "d"},
-		"cron double slash vol":     {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "//data"}}}} }, model.FieldCronVolumes, "a", "d"},
-		"cron duplicate vol path":   {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "x", Path: "/d"}, {Name: "y", Path: "/d"}}}} }, model.FieldCronVolumes, "a", "y"},
-		"cron-only proxy route":     {func(a *model.App) { a.Containers = nil; a.Cron = []model.Cron{{Name: "job", Image: "alpine:3", Schedule: "0 3 * * *"}}; a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "job"}}}} }, model.FieldRoutePaths, "site", "/"},
-		"healthcheck neither":       {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{} }, model.FieldHealthcheck, "web", ""},
-		"healthcheck both":          {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Command: []string{"a"}} }, model.FieldHealthcheck, "web", ""},
-		"healthcheck bad path":      {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "up"} }, model.FieldHealthcheckPath, "web", ""},
-		"healthcheck path no port":  {func(a *model.App) { a.Containers[0].Port = 0; a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up"} }, model.FieldHealthcheckPath, "web", ""},
-		"healthcheck empty cmd":        {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{}} }, model.FieldHealthcheckCommand, "web", ""},
-		"healthcheck empty arg0":       {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{""}} }, model.FieldHealthcheckCommand, "web", ""},
-		"healthcheck host alone":       {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Host: "a.example.com"} }, model.FieldHealthcheck, "web", ""},
-		"healthcheck host with cmd":    {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{"ok"}, Host: "a.example.com"} }, model.FieldHealthcheckHost, "web", ""},
-		"healthcheck bad host":         {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "a b"} }, model.FieldHealthcheckHost, "web", ""},
-		"healthcheck host with bad cmd":{func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{"ok"}, Host: "a b"} }, model.FieldHealthcheckHost, "web", ""},
-		"negative stop delay":       {func(a *model.App) { a.Containers[0].StopDelay = -1 }, model.FieldStopDelay, "web", ""},
+		"empty cron ep": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Entrypoint: []string{""}}}
+		}, model.FieldCronEntrypoint, "a", ""},
+		"empty cron ep slice": {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Entrypoint: []string{}}} }, model.FieldCronEntrypoint, "a", ""},
+		"empty cron cmd":      {func(a *model.App) { a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Command: []string{}}} }, model.FieldCronCommand, "a", ""},
+		"cron negative uid": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: -1}}}
+		}, model.FieldCronUser, "a", ""},
+		"cron negative gid": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: 1, Group: new(int64(-1))}}}
+		}, model.FieldCronUser, "a", ""},
+		"cron uid over int32": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: math.MaxInt32 + 1}}}
+		}, model.FieldCronUser, "a", ""},
+		"cron gid over int32": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", User: &model.User{ID: 1, Group: new(int64(math.MaxInt32 + 1))}}}
+		}, model.FieldCronUser, "a", ""},
+		"cron bad env name": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A-B": {Value: "1"}}}}
+		}, model.FieldCronEnv, "a", ""},
+		"cron bad secret env name": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Env: map[string]model.Value{"A-B": {Value: "1", Secret: true}}}}
+		}, model.FieldCronEnv, "a", ""},
+		"cron bad volume name": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "Data", Path: "/d"}}}}
+		}, model.FieldCronVolumes, "a", ""},
+		"cron duplicate vol name": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/a"}, {Name: "d", Path: "/b"}}}}
+		}, model.FieldCronVolumes, "a", "d"},
+		"cron relative vol path": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "data"}}}}
+		}, model.FieldCronVolumes, "a", "d"},
+		"cron root vol path": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/"}}}}
+		}, model.FieldCronVolumes, "a", "d"},
+		"cron trailing slash vol": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/data/"}}}}
+		}, model.FieldCronVolumes, "a", "d"},
+		"cron dotdot vol path": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "/a/../b"}}}}
+		}, model.FieldCronVolumes, "a", "d"},
+		"cron double slash vol": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "d", Path: "//data"}}}}
+		}, model.FieldCronVolumes, "a", "d"},
+		"cron duplicate vol path": {func(a *model.App) {
+			a.Cron = []model.Cron{{Name: "a", Schedule: "0 3 * * *", Volumes: []model.Volume{{Name: "x", Path: "/d"}, {Name: "y", Path: "/d"}}}}
+		}, model.FieldCronVolumes, "a", "y"},
+		"cron-only proxy route": {func(a *model.App) {
+			a.Containers = nil
+			a.Cron = []model.Cron{{Name: "job", Image: "alpine:3", Schedule: "0 3 * * *"}}
+			a.Routes = []model.Route{{Name: "site", Host: "a.example.com", Paths: []model.RoutePath{{Path: "/", Container: "job"}}}}
+		}, model.FieldRoutePaths, "site", "/"},
+		"healthcheck neither": {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{} }, model.FieldHealthcheck, "web", ""},
+		"healthcheck both": {func(a *model.App) {
+			a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Command: []string{"a"}}
+		}, model.FieldHealthcheck, "web", ""},
+		"healthcheck bad path": {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "up"} }, model.FieldHealthcheckPath, "web", ""},
+		"healthcheck path no port": {func(a *model.App) {
+			a.Containers[0].Port = 0
+			a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up"}
+		}, model.FieldHealthcheckPath, "web", ""},
+		"healthcheck empty cmd":  {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{}} }, model.FieldHealthcheckCommand, "web", ""},
+		"healthcheck empty arg0": {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{""}} }, model.FieldHealthcheckCommand, "web", ""},
+		"healthcheck host alone": {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Host: "a.example.com"} }, model.FieldHealthcheck, "web", ""},
+		"healthcheck host with cmd": {func(a *model.App) {
+			a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{"ok"}, Host: "a.example.com"}
+		}, model.FieldHealthcheckHost, "web", ""},
+		"healthcheck bad host": {func(a *model.App) { a.Containers[0].Healthcheck = &model.Healthcheck{Path: "/up", Host: "a b"} }, model.FieldHealthcheckHost, "web", ""},
+		"healthcheck host with bad cmd": {func(a *model.App) {
+			a.Containers[0].Healthcheck = &model.Healthcheck{Command: []string{"ok"}, Host: "a b"}
+		}, model.FieldHealthcheckHost, "web", ""},
+		"negative stop delay": {func(a *model.App) { a.Containers[0].StopDelay = -1 }, model.FieldStopDelay, "web", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			app := valid()
@@ -618,49 +718,49 @@ func TestValidationErrorFormatsAllFieldsWithoutYAMLSyntax(t *testing.T) {
 		ve   model.ValidationError
 		want string
 	}{
-		"none":                {model.ValidationError{Field: model.FieldNone, Message: "bad"}, "bad"},
-		"project":             {model.ValidationError{Field: model.FieldProject, Message: "bad"}, "project: bad"},
-		"missing project":     {model.ValidationError{Field: model.FieldProject, Message: "the app has no project", Missing: true}, "the app has no project"},
-		"environment":         {model.ValidationError{Field: model.FieldEnvironment, Message: "bad"}, "environment: bad"},
-		"missing environment": {model.ValidationError{Field: model.FieldEnvironment, Message: "the app has no environment", Missing: true}, "the app has no environment"},
-		"name":                {model.ValidationError{Field: model.FieldName, Message: "bad"}, "name: bad"},
-		"missing name":        {model.ValidationError{Field: model.FieldName, Message: "the app has no name", Missing: true}, "the app has no name"},
-		"containers":          {model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
-		"missing containers":  {model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "the app has no containers"},
-		"image":               {model.ValidationError{Field: model.FieldImage, Target: "web", Message: "bad"}, "container web: image: bad"},
-		"entrypoint":          {model.ValidationError{Field: model.FieldEntrypoint, Target: "web", Message: "bad"}, "container web: entrypoint: bad"},
-		"command":             {model.ValidationError{Field: model.FieldCommand, Target: "web", Message: "bad"}, "container web: command: bad"},
-		"user":                {model.ValidationError{Field: model.FieldUser, Target: "web", Message: "bad"}, "container web: user: bad"},
-		"port":                {model.ValidationError{Field: model.FieldPort, Target: "web", Message: "bad"}, "container web: port: bad"},
-		"routes":              {model.ValidationError{Field: model.FieldRoutes, Message: "bad"}, "routes: bad"},
-		"route target":        {model.ValidationError{Field: model.FieldRoutes, Target: "site", Message: "bad"}, "route site: bad"},
-		"route host":          {model.ValidationError{Field: model.FieldRouteHost, Target: "site", Message: "bad"}, "route site: host: bad"},
-		"route default host":  {model.ValidationError{Field: model.FieldRouteDefaultHost, Target: "site", Message: "bad"}, "route site: default host: bad"},
-		"route paths":         {model.ValidationError{Field: model.FieldRoutePaths, Target: "site", Message: "bad"}, "route site: paths: bad"},
-		"route path item":     {model.ValidationError{Field: model.FieldRoutePaths, Target: "site", Item: "/api", Message: "bad"}, "route site: paths: /api: bad"},
-		"replicas":            {model.ValidationError{Field: model.FieldReplicas, Target: "web", Message: "bad"}, "container web: replicas: bad"},
-		"env":                 {model.ValidationError{Field: model.FieldEnv, Target: "web", Item: "A", Message: "bad"}, "container web: env: A: bad"},
-		"volumes":             {model.ValidationError{Field: model.FieldVolumes, Target: "web", Item: "data", Message: "bad"}, "container web: volumes: data: bad"},
-		"strategy":            {model.ValidationError{Field: model.FieldStrategy, Target: "web", Message: "bad"}, "container web: strategy: bad"},
-		"pre-start":           {model.ValidationError{Field: model.FieldPreStart, Target: "web", Message: "bad"}, "container web: pre-start: bad"},
+		"none":                 {model.ValidationError{Field: model.FieldNone, Message: "bad"}, "bad"},
+		"project":              {model.ValidationError{Field: model.FieldProject, Message: "bad"}, "project: bad"},
+		"missing project":      {model.ValidationError{Field: model.FieldProject, Message: "the app has no project", Missing: true}, "the app has no project"},
+		"environment":          {model.ValidationError{Field: model.FieldEnvironment, Message: "bad"}, "environment: bad"},
+		"missing environment":  {model.ValidationError{Field: model.FieldEnvironment, Message: "the app has no environment", Missing: true}, "the app has no environment"},
+		"name":                 {model.ValidationError{Field: model.FieldName, Message: "bad"}, "name: bad"},
+		"missing name":         {model.ValidationError{Field: model.FieldName, Message: "the app has no name", Missing: true}, "the app has no name"},
+		"containers":           {model.ValidationError{Field: model.FieldContainers, Message: "bad"}, "containers: bad"},
+		"missing containers":   {model.ValidationError{Field: model.FieldContainers, Message: "the app has no containers", Missing: true}, "the app has no containers"},
+		"image":                {model.ValidationError{Field: model.FieldImage, Target: "web", Message: "bad"}, "container web: image: bad"},
+		"entrypoint":           {model.ValidationError{Field: model.FieldEntrypoint, Target: "web", Message: "bad"}, "container web: entrypoint: bad"},
+		"command":              {model.ValidationError{Field: model.FieldCommand, Target: "web", Message: "bad"}, "container web: command: bad"},
+		"user":                 {model.ValidationError{Field: model.FieldUser, Target: "web", Message: "bad"}, "container web: user: bad"},
+		"port":                 {model.ValidationError{Field: model.FieldPort, Target: "web", Message: "bad"}, "container web: port: bad"},
+		"routes":               {model.ValidationError{Field: model.FieldRoutes, Message: "bad"}, "routes: bad"},
+		"route target":         {model.ValidationError{Field: model.FieldRoutes, Target: "site", Message: "bad"}, "route site: bad"},
+		"route host":           {model.ValidationError{Field: model.FieldRouteHost, Target: "site", Message: "bad"}, "route site: host: bad"},
+		"route default host":   {model.ValidationError{Field: model.FieldRouteDefaultHost, Target: "site", Message: "bad"}, "route site: default host: bad"},
+		"route paths":          {model.ValidationError{Field: model.FieldRoutePaths, Target: "site", Message: "bad"}, "route site: paths: bad"},
+		"route path item":      {model.ValidationError{Field: model.FieldRoutePaths, Target: "site", Item: "/api", Message: "bad"}, "route site: paths: /api: bad"},
+		"replicas":             {model.ValidationError{Field: model.FieldReplicas, Target: "web", Message: "bad"}, "container web: replicas: bad"},
+		"env":                  {model.ValidationError{Field: model.FieldEnv, Target: "web", Item: "A", Message: "bad"}, "container web: env: A: bad"},
+		"volumes":              {model.ValidationError{Field: model.FieldVolumes, Target: "web", Item: "data", Message: "bad"}, "container web: volumes: data: bad"},
+		"strategy":             {model.ValidationError{Field: model.FieldStrategy, Target: "web", Message: "bad"}, "container web: strategy: bad"},
+		"pre-start":            {model.ValidationError{Field: model.FieldPreStart, Target: "web", Message: "bad"}, "container web: pre-start: bad"},
 		"pre-start entrypoint": {model.ValidationError{Field: model.FieldPreStartEntrypoint, Target: "web", Message: "bad"}, "container web: pre-start: entrypoint: bad"},
-		"pre-start command":   {model.ValidationError{Field: model.FieldPreStartCommand, Target: "web", Message: "bad"}, "container web: pre-start: command: bad"},
-		"pre-start user":      {model.ValidationError{Field: model.FieldPreStartUser, Target: "web", Message: "bad"}, "container web: pre-start: user: bad"},
-		"cron":                {model.ValidationError{Field: model.FieldCron, Message: "bad"}, "cron: bad"},
-		"cron target":         {model.ValidationError{Field: model.FieldCron, Target: "nightly", Message: "bad"}, "cron nightly: bad"},
-		"cron image":          {model.ValidationError{Field: model.FieldCronImage, Target: "nightly", Message: "bad"}, "cron nightly: image: bad"},
-		"cron schedule":       {model.ValidationError{Field: model.FieldCronSchedule, Target: "nightly", Message: "bad"}, "cron nightly: schedule: bad"},
-		"cron entrypoint":     {model.ValidationError{Field: model.FieldCronEntrypoint, Target: "nightly", Message: "bad"}, "cron nightly: entrypoint: bad"},
-		"cron command":        {model.ValidationError{Field: model.FieldCronCommand, Target: "nightly", Message: "bad"}, "cron nightly: command: bad"},
-		"cron user":           {model.ValidationError{Field: model.FieldCronUser, Target: "nightly", Message: "bad"}, "cron nightly: user: bad"},
-		"cron env":            {model.ValidationError{Field: model.FieldCronEnv, Target: "nightly", Item: "A", Message: "bad"}, "cron nightly: env: A: bad"},
-		"cron volumes":        {model.ValidationError{Field: model.FieldCronVolumes, Target: "nightly", Item: "data", Message: "bad"}, "cron nightly: volumes: data: bad"},
-		"healthcheck":         {model.ValidationError{Field: model.FieldHealthcheck, Target: "web", Message: "bad"}, "container web: healthcheck: bad"},
-		"healthcheck path":    {model.ValidationError{Field: model.FieldHealthcheckPath, Target: "web", Message: "bad"}, "container web: healthcheck path: bad"},
-		"healthcheck command": {model.ValidationError{Field: model.FieldHealthcheckCommand, Target: "web", Message: "bad"}, "container web: healthcheck command: bad"},
-		"healthcheck host":    {model.ValidationError{Field: model.FieldHealthcheckHost, Target: "web", Message: "bad"}, "container web: healthcheck host: bad"},
-		"stop delay":          {model.ValidationError{Field: model.FieldStopDelay, Target: "web", Message: "bad"}, "container web: stop delay: bad"},
-		"control chars":       {model.ValidationError{Field: model.FieldEnv, Target: "w\x1b", Item: "a\nb", Message: "bad"}, `container "w\x1b": env: "a\nb": bad`},
+		"pre-start command":    {model.ValidationError{Field: model.FieldPreStartCommand, Target: "web", Message: "bad"}, "container web: pre-start: command: bad"},
+		"pre-start user":       {model.ValidationError{Field: model.FieldPreStartUser, Target: "web", Message: "bad"}, "container web: pre-start: user: bad"},
+		"cron":                 {model.ValidationError{Field: model.FieldCron, Message: "bad"}, "cron: bad"},
+		"cron target":          {model.ValidationError{Field: model.FieldCron, Target: "nightly", Message: "bad"}, "cron nightly: bad"},
+		"cron image":           {model.ValidationError{Field: model.FieldCronImage, Target: "nightly", Message: "bad"}, "cron nightly: image: bad"},
+		"cron schedule":        {model.ValidationError{Field: model.FieldCronSchedule, Target: "nightly", Message: "bad"}, "cron nightly: schedule: bad"},
+		"cron entrypoint":      {model.ValidationError{Field: model.FieldCronEntrypoint, Target: "nightly", Message: "bad"}, "cron nightly: entrypoint: bad"},
+		"cron command":         {model.ValidationError{Field: model.FieldCronCommand, Target: "nightly", Message: "bad"}, "cron nightly: command: bad"},
+		"cron user":            {model.ValidationError{Field: model.FieldCronUser, Target: "nightly", Message: "bad"}, "cron nightly: user: bad"},
+		"cron env":             {model.ValidationError{Field: model.FieldCronEnv, Target: "nightly", Item: "A", Message: "bad"}, "cron nightly: env: A: bad"},
+		"cron volumes":         {model.ValidationError{Field: model.FieldCronVolumes, Target: "nightly", Item: "data", Message: "bad"}, "cron nightly: volumes: data: bad"},
+		"healthcheck":          {model.ValidationError{Field: model.FieldHealthcheck, Target: "web", Message: "bad"}, "container web: healthcheck: bad"},
+		"healthcheck path":     {model.ValidationError{Field: model.FieldHealthcheckPath, Target: "web", Message: "bad"}, "container web: healthcheck path: bad"},
+		"healthcheck command":  {model.ValidationError{Field: model.FieldHealthcheckCommand, Target: "web", Message: "bad"}, "container web: healthcheck command: bad"},
+		"healthcheck host":     {model.ValidationError{Field: model.FieldHealthcheckHost, Target: "web", Message: "bad"}, "container web: healthcheck host: bad"},
+		"stop delay":           {model.ValidationError{Field: model.FieldStopDelay, Target: "web", Message: "bad"}, "container web: stop delay: bad"},
+		"control chars":        {model.ValidationError{Field: model.FieldEnv, Target: "w\x1b", Item: "a\nb", Message: "bad"}, `container "w\x1b": env: "a\nb": bad`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := tc.ve.Error(); got != tc.want {
@@ -963,8 +1063,8 @@ func TestGroupProjectsUnionsFiltersSortsAndDoesNotMutateInputs(t *testing.T) {
 
 func TestShortImageShortensDigestsByRune(t *testing.T) {
 	for image, want := range map[string]string{
-		"":                                                             "",
-		"valkey/valkey:8":                                              "valkey/valkey:8",
+		"":                "",
+		"valkey/valkey:8": "valkey/valkey:8",
 		"registry.example.com:5000/app:v1.2.3-0123456789abcdef":        "registry.example.com:5000/app:v1.2.3-0123456789abcdef",
 		"app@0123456789abcdef0123":                                     "app@0123456789abcdef0123",
 		"example.test/app@nodigestcolon":                               "example.test/app@nodigestcolon",
@@ -1026,14 +1126,14 @@ func FuzzShortImage(f *testing.F) {
 func TestAppCheckAcceptsRollingAndRecreateOnAllContainers(t *testing.T) {
 	vol := []model.Volume{{Name: "data", Path: "/data"}}
 	for name, c := range map[string]model.Container{
-		"no volumes default":            {Name: "web", Image: "nginx:1", Replicas: 1},
-		"no volumes rolling":            {Name: "web", Image: "nginx:1", Replicas: 1, Strategy: model.StrategyRolling},
-		"no volumes rolling replicas":   {Name: "web", Image: "nginx:1", Replicas: 3, Strategy: model.StrategyRolling},
-		"no volumes recreate":           {Name: "web", Image: "nginx:1", Replicas: 1, Strategy: model.StrategyRecreate},
-		"no volumes recreate replicas":  {Name: "web", Image: "nginx:1", Replicas: 3, Strategy: model.StrategyRecreate},
-		"volumes default":               {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol},
-		"volumes rolling":               {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol, Strategy: model.StrategyRolling},
-		"volumes recreate":              {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol, Strategy: model.StrategyRecreate},
+		"no volumes default":           {Name: "web", Image: "nginx:1", Replicas: 1},
+		"no volumes rolling":           {Name: "web", Image: "nginx:1", Replicas: 1, Strategy: model.StrategyRolling},
+		"no volumes rolling replicas":  {Name: "web", Image: "nginx:1", Replicas: 3, Strategy: model.StrategyRolling},
+		"no volumes recreate":          {Name: "web", Image: "nginx:1", Replicas: 1, Strategy: model.StrategyRecreate},
+		"no volumes recreate replicas": {Name: "web", Image: "nginx:1", Replicas: 3, Strategy: model.StrategyRecreate},
+		"volumes default":              {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol},
+		"volumes rolling":              {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol, Strategy: model.StrategyRolling},
+		"volumes recreate":             {Name: "db", Image: "postgres:17", Replicas: 1, Volumes: vol, Strategy: model.StrategyRecreate},
 	} {
 		t.Run(name, func(t *testing.T) {
 			app := model.App{Project: "acme", Environment: "main", Name: "shop", Containers: []model.Container{c}}
@@ -1204,114 +1304,6 @@ func TestUserCloneDeepCopiesUserAndGroup(t *testing.T) {
 	}
 }
 
-func TestStorageBackendNeverLogsOrSerializesCredentials(t *testing.T) {
-	const secretVal = "super-secret-api-token-98765"
-	const secretKey = "API_TOKEN"
-	b := model.StorageBackend{
-		Name:        "cloud",
-		FS:          "ext4",
-		Endpoint:    "https://api.example.test/v1",
-		CA:          "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
-		SecretHash:  "0123456789abcdef",
-		Credentials: map[string]string{secretKey: secretVal},
-	}
-	cfg := model.StorageConfig{
-		Default:  "cloud",
-		Backends: []model.StorageBackend{b},
-	}
-
-	for name, out := range map[string]string{
-		"String":        b.String(),
-		"GoString":      b.GoString(),
-		"fmt %v":        fmt.Sprintf("%v", b),
-		"fmt %+v":       fmt.Sprintf("%+v", b),
-		"fmt %#v":       fmt.Sprintf("%#v", b),
-		"ptr fmt %+v":   fmt.Sprintf("%+v", &b),
-		"cfg fmt %+v":   fmt.Sprintf("%+v", cfg),
-		"cfg fmt %#v":   fmt.Sprintf("%#v", cfg),
-	} {
-		if strings.Contains(out, secretVal) || strings.Contains(out, secretKey) {
-			t.Errorf("%s leaked credentials: %s", name, out)
-		}
-	}
-
-	var logBuf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
-	logger.Info("reconcile", "backend", b, "config", cfg)
-	if strings.Contains(logBuf.String(), secretVal) || strings.Contains(logBuf.String(), secretKey) {
-		t.Errorf("slog text leaked credentials: %s", logBuf.String())
-	}
-
-	var jsonLogBuf bytes.Buffer
-	jsonLogger := slog.New(slog.NewJSONHandler(&jsonLogBuf, nil))
-	jsonLogger.Info("reconcile", "backend", b, "config", cfg)
-	if strings.Contains(jsonLogBuf.String(), secretVal) || strings.Contains(jsonLogBuf.String(), secretKey) {
-		t.Errorf("slog json leaked credentials: %s", jsonLogBuf.String())
-	}
-
-	emptyVal := model.StorageBackend{Name: "cloud", Credentials: map[string]string{secretKey: ""}}
-	if strings.Contains(emptyVal.String(), secretKey) || strings.Contains(emptyVal.GoString(), secretKey) {
-		t.Errorf("empty-value credentials leaked key: %s / %s", emptyVal.String(), emptyVal.GoString())
-	}
-	var nilPtr *model.StorageBackend
-	if got := fmt.Sprintf("%v", nilPtr); got != "<nil>" {
-		t.Errorf("nil *StorageBackend fmt = %q, want <nil>", got)
-	}
-
-	nilCreds := model.StorageBackend{Name: "local"}
-	if !strings.Contains(nilCreds.String(), "Credentials:<none>") || !strings.Contains(nilCreds.GoString(), "Credentials:nil") {
-		t.Errorf("nil Credentials formatting = %s / %s", nilCreds.String(), nilCreds.GoString())
-	}
-	if cl := nilCreds.Clone(); cl.Credentials != nil {
-		t.Errorf("Clone of nil Credentials = %v, want nil", cl.Credentials)
-	}
-	emptyCreds := model.StorageBackend{Name: "local", Credentials: map[string]string{}}
-	if !strings.Contains(emptyCreds.String(), "Credentials:<none>") || !strings.Contains(emptyCreds.GoString(), "Credentials:map[string]string{}") {
-		t.Errorf("empty Credentials formatting = %s / %s", emptyCreds.String(), emptyCreds.GoString())
-	}
-	if cl := emptyCreds.Clone(); cl.Credentials == nil || len(cl.Credentials) != 0 {
-		t.Errorf("Clone of empty Credentials = %v, want empty non-nil map", cl.Credentials)
-	}
-	var emptyLogBuf bytes.Buffer
-	slog.New(slog.NewTextHandler(&emptyLogBuf, nil)).Info("empty", "backend", nilCreds)
-	if strings.Contains(emptyLogBuf.String(), "credentials=") || !strings.Contains(emptyLogBuf.String(), "has_ca=false") {
-		t.Errorf("slog for nil Credentials = %s", emptyLogBuf.String())
-	}
-
-	raw, err := json.Marshal(b)
-	if err != nil {
-		t.Fatalf("json.Marshal(StorageBackend): %v", err)
-	}
-	if strings.Contains(string(raw), secretVal) || strings.Contains(string(raw), secretKey) || strings.Contains(string(raw), "Credentials") {
-		t.Errorf("json.Marshal(StorageBackend) serialized credentials: %s", raw)
-	}
-
-	rawCfg, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatalf("json.Marshal(StorageConfig): %v", err)
-	}
-	if strings.Contains(string(rawCfg), secretVal) || strings.Contains(string(rawCfg), secretKey) {
-		t.Errorf("json.Marshal(StorageConfig) serialized credentials: %s", rawCfg)
-	}
-
-	field, ok := reflect.TypeFor[model.StorageBackend]().FieldByName("Credentials")
-	if !ok {
-		t.Fatal("StorageBackend missing Credentials field")
-	}
-	if got := field.Tag.Get("json"); got != "-" {
-		t.Errorf("Credentials json tag = %q, want \"-\"", got)
-	}
-	if got := field.Tag.Get("yaml"); got != "-" {
-		t.Errorf("Credentials yaml tag = %q, want \"-\"", got)
-	}
-
-	cloned := b.Clone()
-	cloned.Credentials[secretKey] = "mutated"
-	if b.Credentials[secretKey] != secretVal {
-		t.Errorf("mutating Clone().Credentials changed original to %q", b.Credentials[secretKey])
-	}
-}
-
 func TestClusterStateAndVolumeSpecsHoldExpectedFields(t *testing.T) {
 	state := model.ClusterState{
 		Features: model.ClusterFeatures{MetricsServer: true},
@@ -1321,19 +1313,25 @@ func TestClusterStateAndVolumeSpecsHoldExpectedFields(t *testing.T) {
 			CA:     "pem",
 		},
 		Domain: "prod.example.com",
-		Storage: []model.StorageState{
+		Storage: []model.StorageProviderState{
 			{
 				Name:       "local",
-				FS:         "ext4",
-				Endpoint:   "https://storage.example.test/v1",
-				CA:         "ca-pem",
+				Options:    map[string]string{"mode": "default"},
 				SecretHash: "abcdef0123456789",
 				Ready:      true,
 				InUseBy:    []string{"acme/prod/shop/data"},
+				Backends: []model.StorageBackendState{
+					{
+						Name:    "local",
+						Options: map[string]string{"fs": "ext4"},
+						Ready:   true,
+						InUseBy: []string{"acme/prod/shop/data"},
+					},
+				},
 			},
 		},
 	}
-	if !state.Features.MetricsServer || state.ACME.Email != "ops@example.com" || state.Domain != "prod.example.com" || len(state.Storage) != 1 || !state.Storage[0].Ready {
+	if !state.Features.MetricsServer || state.ACME.Email != "ops@example.com" || state.Domain != "prod.example.com" || len(state.Storage) != 1 || !state.Storage[0].Ready || len(state.Storage[0].Backends) != 1 {
 		t.Fatalf("unexpected ClusterState: %+v", state)
 	}
 
@@ -1355,7 +1353,11 @@ func TestModelIsStdlibOnlyAndProductFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	forbidden := []string{"k3s", "kubectl", "kubernetes", "docker", "traefik", "hetzner", "hcloud", "cert-manager", "namespace", "zot"}
+	forbidden := []string{
+		"k3s", "k8s", "kube", "kubectl", "kubernetes", "docker", "traefik", "cert-manager", "namespace", "zot",
+		"hetzner", "hcloud", "digitalocean", "linode", "vultr", "scaleway",
+		"csi", "storageclass", "persistentvolume", "volumeattachment", "statefulset", "daemonset", "local-path",
+	}
 	fset := token.NewFileSet()
 	for _, e := range entries {
 		name := e.Name()
@@ -1382,15 +1384,6 @@ func TestModelIsStdlibOnlyAndProductFree(t *testing.T) {
 				t.Errorf("%s mentions product term %q", name, word)
 			}
 		}
-	}
-}
-
-func TestStorageSecretHashMatchesNISTVector(t *testing.T) {
-	if got, want := model.StorageSecretHash("abc"), "ba7816bf8f01cfea"; got != want {
-		t.Errorf("StorageSecretHash(\"abc\") = %q, want %q", got, want)
-	}
-	if got, want := model.StorageSecretHash(""), "e3b0c44298fc1c14"; got != want {
-		t.Errorf("StorageSecretHash(\"\") = %q, want %q", got, want)
 	}
 }
 

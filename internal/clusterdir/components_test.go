@@ -1,12 +1,15 @@
 package clusterdir_test
 
 import (
+	"maps"
 	"math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 )
@@ -19,14 +22,18 @@ func TestClusterComponentsRoundTripAndValidation(t *testing.T) {
 		Engine:   clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
 		Features: clusterdir.Features{MetricsServer: true},
 		Storage: clusterdir.Storage{
-			Hetzner: &clusterdir.HetznerStorage{Token: "${secrets.HCLOUD_TOKEN}"},
+			Providers: map[string]clusterdir.StorageProviderConfig{
+				"block": {
+					Version: "v2.25.0",
+					Values:  map[string]string{"token": "${secrets.BLOCK_TOKEN}"},
+				},
+			},
 		},
 		Components: clusterdir.Components{
 			Console:       "v0.1.0",
 			Zot:           "v2.1.23",
 			CertManager:   "v1.21.3",
 			MetricsServer: "v0.9.0",
-			HetznerCSI:    "v2.25.0",
 		},
 	}
 	if _, err := clusterdir.Init(dir, want); err != nil {
@@ -49,7 +56,7 @@ func TestClusterComponentsRoundTripAndValidation(t *testing.T) {
 		"  zot: v2.1.23",
 		"  cert_manager: v1.21.3",
 		"  metrics_server: v0.9.0",
-		"  hetzner_csi: v2.25.0",
+		"      version: v2.25.0",
 	} {
 		if !strings.Contains(string(raw), line) {
 			t.Errorf("cluster.yaml missing %q:\n%s", line, raw)
@@ -83,16 +90,15 @@ func TestClusterComponentsRejectsInvalidAndLegacyPins(t *testing.T) {
 	t.Parallel()
 	oversized := strings.Repeat("a", 5000)
 	cases := []struct {
-		name    string
-		yaml    string
-		wantErr string
+		name string
+		yaml string
 	}{
 		{
 			name: "metrics_server set while disabled",
 			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  metrics_server: v0.9.0\n",
 		},
 		{
-			name: "hetzner_csi set while unset",
+			name: "legacy hetzner_csi component key",
 			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  hetzner_csi: v2.25.0\n",
 		},
 		{
@@ -130,10 +136,6 @@ func TestClusterComponentsRejectsInvalidAndLegacyPins(t *testing.T) {
 		{
 			name: "plus in metrics_server oci tag",
 			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nfeatures:\n  metrics_server: true\ncomponents:\n  metrics_server: v0.9.0+build1\n",
-		},
-		{
-			name: "plus in hetzner_csi oci tag",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents:\n  hetzner_csi: v2.25.0+build1\n",
 		},
 		{
 			name: "digest in console string",
@@ -176,7 +178,7 @@ func TestClusterComponentsRejectsInvalidAndLegacyPins(t *testing.T) {
 	}
 }
 
-func TestStateComponentsRoundTripAndRefusals(t *testing.T) {
+func TestStateComponentsAndStorageRoundTripAndRefusals(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "prod")
 	d, err := clusterdir.Init(dir, clusterdir.Cluster{
@@ -193,7 +195,10 @@ func TestStateComponentsRoundTripAndRefusals(t *testing.T) {
 			Zot:           "v2.1.23",
 			CertManager:   "v1.21.3",
 			MetricsServer: "v0.9.0",
-			HetznerCSI:    "v2.25.0",
+		},
+		Storage: map[string]string{
+			"alpha": "v2.25.0",
+			"beta":  "v1.2.3+build1",
 		},
 		Nodes: []clusterdir.Node{{
 			Name:           "node1",
@@ -213,13 +218,14 @@ func TestStateComponentsRoundTripAndRefusals(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("State: ok=%v err=%v", ok, err)
 	}
-	if got.Engine != want.Engine || got.Components != want.Components {
+	if got.Engine != want.Engine || got.Components != want.Components || !maps.Equal(got.Storage, want.Storage) {
 		t.Fatalf("state = %+v, want %+v", got, want)
 	}
 
 	if err := d.UpdateState(func(s *clusterdir.State) error {
 		s.Components.MetricsServer = ""
-		s.Components.HetznerCSI = ""
+		delete(s.Storage, "alpha")
+		delete(s.Storage, "beta")
 		return nil
 	}); err != nil {
 		t.Fatalf("UpdateState clear optional: %v", err)
@@ -228,15 +234,14 @@ func TestStateComponentsRoundTripAndRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "metrics_server:") || strings.Contains(string(raw), "hetzner_csi:") {
-		t.Errorf("cleared optional components remained in cluster.state.yaml:\n%s", raw)
+	if strings.Contains(string(raw), "metrics_server:") || strings.Contains(string(raw), "storage:") {
+		t.Errorf("cleared optional fields remained in cluster.state.yaml:\n%s", raw)
 	}
 
 	beforeBytes := raw
 	for _, bad := range []clusterdir.Components{
 		{Console: "v0.1.0+plus"},
 		{MetricsServer: "v0.9.0+plus"},
-		{HetznerCSI: "v2.25.0+plus"},
 		{Zot: "../evil"},
 		{CertManager: "v1.21.3;id"},
 		{Console: strings.Repeat("a", 5000)},
@@ -259,6 +264,25 @@ func TestStateComponentsRoundTripAndRefusals(t *testing.T) {
 			t.Errorf("UpdateState(%+v) succeeded, want refusal", bad)
 		}
 	}
+	for _, badStorage := range []map[string]string{
+		{"local": "v1.0.0"},
+		{"BadName": "v1.0.0"},
+		{"alpha": ""},
+		{"alpha": "../evil"},
+		{"alpha": "v1.0.0;id"},
+		{"alpha": strings.Repeat("a", 5000)},
+	} {
+		err := d.WriteState(clusterdir.State{
+			Engine:  want.Engine,
+			Storage: badStorage,
+			Nodes:   want.Nodes,
+		})
+		if err == nil {
+			t.Errorf("WriteState(Storage=%+v) succeeded, want refusal", badStorage)
+		} else if len(err.Error()) > 512 {
+			t.Errorf("WriteState(Storage) error too long: %d bytes", len(err.Error()))
+		}
+	}
 	afterBytes, err := os.ReadFile(filepath.Join(dir, clusterdir.StateFileName))
 	if err != nil {
 		t.Fatal(err)
@@ -267,12 +291,20 @@ func TestStateComponentsRoundTripAndRefusals(t *testing.T) {
 		t.Errorf("refused WriteState/UpdateState mutated cluster.state.yaml")
 	}
 
+	hk := strings.TrimSpace(string(hostKeyText(t)))
+	validNodeBlock := "nodes:\n  node1:\n    target: root@h1\n    control_plane: true\n    host_key: " + hk + "\n    private_address: 10.0.0.2\n"
 	for _, badYAML := range []string{
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: \"\"\nnodes: []\n",
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\nnodes: []\n",
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  install_script_sha256: abc\nnodes: []\n",
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  metrics_server: v0.9.0+plus\nnodes: []\n",
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  zot: v2..1\nnodes: []\n",
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: \"\"\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  hetzner_csi: v2.25.0\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  install_script_sha256: abc\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  metrics_server: v0.9.0+plus\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  zot: v2..1\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  local: v1.0.0\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  alpha: \"\"\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  alpha: null\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  alpha: 123\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  alpha: v1..0\n" + validNodeBlock,
 	} {
 		badDir := filepath.Join(t.TempDir(), "badstate")
 		bd, err := clusterdir.Init(badDir, clusterdir.Cluster{
@@ -291,110 +323,9 @@ func TestStateComponentsRoundTripAndRefusals(t *testing.T) {
 	}
 }
 
-func TestRemoveStorageHetznerRemovesComponentAndPreservesLayout(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name        string
-		yaml        string
-		wantContain []string
-		wantAbsent  []string
-	}{
-		{
-			name: "sole hetzner_csi removes components block",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents:\n  hetzner_csi: v2.25.0\n",
-			wantAbsent: []string{
-				"hetzner_csi",
-				"components:",
-				"hetzner:",
-			},
-		},
-		{
-			name: "sibling components and comments preserved",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\n# keep components header\ncomponents:\n  zot: v2.1.23 # keep zot\n  hetzner_csi: v2.25.0\n  cert_manager: v1.21.3\n",
-			wantContain: []string{
-				"# keep components header",
-				"zot: v2.1.23 # keep zot",
-				"cert_manager: v1.21.3",
-			},
-			wantAbsent: []string{
-				"hetzner_csi",
-				"hetzner:",
-			},
-		},
-		{
-			name: "components null preserved when hetzner_csi unset",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents: null # keep null\n",
-			wantContain: []string{
-				"components: null # keep null",
-			},
-			wantAbsent: []string{
-				"hetzner:",
-			},
-		},
-		{
-			name: "flow-style components removes only hetzner_csi",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents: {zot: v2.1.23, hetzner_csi: v2.25.0}\n",
-			wantContain: []string{
-				"zot: v2.1.23",
-			},
-			wantAbsent: []string{
-				"hetzner_csi",
-				"hetzner:",
-			},
-		},
-		{
-			name: "merge key fallback removes hetzner_csi cleanly",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents:\n  <<: &base {zot: v2.1.23, hetzner_csi: v2.25.0}\n",
-			wantContain: []string{
-				"zot: v2.1.23",
-			},
-			wantAbsent: []string{
-				"hetzner:",
-			},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "prod")
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), []byte(tc.yaml), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			d, err := clusterdir.Open(dir)
-			if err != nil {
-				t.Fatalf("Open: %v", err)
-			}
-			if err := d.RemoveStorageHetzner(); err != nil {
-				t.Fatalf("RemoveStorageHetzner: %v", err)
-			}
-			if d.Cluster.Storage.Hetzner != nil || d.Cluster.Components.HetznerCSI != "" {
-				t.Fatalf("in-memory cluster still has hetzner: %+v", d.Cluster)
-			}
-			reopened, err := clusterdir.Open(dir)
-			if err != nil {
-				t.Fatalf("re-Open after RemoveStorageHetzner: %v", err)
-			}
-			if reopened.Cluster.Storage.Hetzner != nil || reopened.Cluster.Components.HetznerCSI != "" {
-				t.Fatalf("reopened cluster still has hetzner: %+v", reopened.Cluster)
-			}
-			raw, err := os.ReadFile(filepath.Join(dir, clusterdir.FileName))
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, w := range tc.wantContain {
-				if !strings.Contains(string(raw), w) {
-					t.Errorf("cluster.yaml missing %q:\n%s", w, raw)
-				}
-			}
-			for _, f := range tc.wantAbsent {
-				if strings.Contains(string(raw), f) {
-					t.Errorf("cluster.yaml still contains %q:\n%s", f, raw)
-				}
-			}
-		})
-	}
+func hostKeyText(t *testing.T) []byte {
+	t.Helper()
+	return ssh.MarshalAuthorizedKey(hostKey(t))
 }
 
 func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
@@ -437,9 +368,18 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 		if c.Features.MetricsServer {
 			c.Components.MetricsServer = opt(ociTail)
 		}
+		var stateStorage map[string]string
 		if rng.IntN(2) == 1 {
-			c.Storage.Hetzner = &clusterdir.HetznerStorage{Token: "${secrets.T}"}
-			c.Components.HetznerCSI = opt(ociTail)
+			v := opt(verTail)
+			c.Storage.Providers = map[string]clusterdir.StorageProviderConfig{
+				"block": {
+					Version: v,
+					Values:  map[string]string{"token": "${secrets.T}"},
+				},
+			}
+			if v != "" {
+				stateStorage = map[string]string{"block": v}
+			}
 		}
 		dir := filepath.Join(t.TempDir(), "p")
 		d, err := clusterdir.Init(dir, c)
@@ -456,6 +396,7 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 		st := clusterdir.State{
 			Engine:     c.Engine,
 			Components: c.Components,
+			Storage:    stateStorage,
 			Nodes: []clusterdir.Node{{
 				Name:           "node1",
 				Target:         "root@h1",
@@ -474,7 +415,7 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("State: ok=%v err=%v", ok, err)
 		}
-		if gotSt.Engine != st.Engine || gotSt.Components != st.Components {
+		if gotSt.Engine != st.Engine || gotSt.Components != st.Components || !maps.Equal(gotSt.Storage, st.Storage) {
 			t.Fatalf("state round-trip mismatch: got %+v, want %+v", gotSt, st)
 		}
 	}
@@ -482,7 +423,7 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 
 func FuzzParseClusterAndStateComponents(f *testing.F) {
 	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0\n  zot: v2.1.23\n")
-	f.Add("version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: edge-abc1234\nnodes: []\n")
+	f.Add("version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  block: v2.25.0\nnodes: []\n")
 	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n")
 	f.Fuzz(func(t *testing.T, data string) {
 		dir := filepath.Join(t.TempDir(), "f")

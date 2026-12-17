@@ -136,101 +136,6 @@ func (f Features) IsZero() bool {
 	return !f.MetricsServer
 }
 
-// HetznerStorage configures the Hetzner Cloud CSI storage backend.
-type HetznerStorage struct {
-	Token    string `yaml:"token"`
-	FS       string `yaml:"fs,omitempty"`
-	Endpoint string `yaml:"endpoint,omitempty"`
-	CA       string `yaml:"ca,omitempty"`
-}
-
-// EffectiveFS returns the configured filesystem type, or "ext4" when omitted.
-func (h HetznerStorage) EffectiveFS() string {
-	if h.FS == "" {
-		return "ext4"
-	}
-	return h.FS
-}
-
-func (h *HetznerStorage) Equal(other *HetznerStorage) bool {
-	if h == nil || other == nil {
-		return h == other
-	}
-	return h.Token == other.Token &&
-		h.EffectiveFS() == other.EffectiveFS() &&
-		h.Endpoint == other.Endpoint &&
-		h.CA == other.CA
-}
-
-type Storage struct {
-	Default string          `yaml:"default,omitempty"`
-	Hetzner *HetznerStorage `yaml:"hetzner,omitempty"`
-}
-
-// IsZero reports whether no non-default storage settings are configured.
-func (s Storage) IsZero() bool {
-	return (s.Default == "" || s.Default == "local") && s.Hetzner == nil
-}
-
-// EffectiveDefault returns the configured default storage backend, or "local"
-// when storage.default is omitted.
-func (s Storage) EffectiveDefault() string {
-	if s.Default == "" {
-		return "local"
-	}
-	return s.Default
-}
-
-// EnabledBackends returns the enabled storage backend names in canonical order.
-func (s Storage) EnabledBackends() []string {
-	out := []string{"local"}
-	if s.Hetzner != nil {
-		out = append(out, "hetzner")
-	}
-	return out
-}
-
-// DefaultVolumeSize returns the per-backend default volume size for backend,
-// or "" if backend is unknown.
-func DefaultVolumeSize(backend string) string {
-	switch backend {
-	case "local":
-		return "1Gi"
-	case "hetzner":
-		return "10Gi"
-	default:
-		return ""
-	}
-}
-
-// HetznerTokenSecret returns the secret name referenced by storage.hetzner.token.
-func (s Storage) HetznerTokenSecret() (string, bool) {
-	if s.Hetzner == nil {
-		return "", false
-	}
-	tpl, err := ParseTemplate(s.Hetzner.Token)
-	if err != nil {
-		return "", false
-	}
-	return tpl.IsSingleSecretRef()
-}
-
-// SecretNames returns the sorted, deduplicated secret names referenced by storage.
-func (s Storage) SecretNames() []string {
-	if name, ok := s.HetznerTokenSecret(); ok {
-		return []string{name}
-	}
-	return nil
-}
-
-func (s Storage) HasSecrets() bool {
-	return len(s.SecretNames()) > 0
-}
-
-func (s Storage) Equal(other Storage) bool {
-	return s.EffectiveDefault() == other.EffectiveDefault() && s.Hetzner.Equal(other.Hetzner)
-}
-
 // Cluster is what the cluster file holds.
 type Cluster struct {
 	Ref        string
@@ -355,7 +260,7 @@ func (c Cluster) checked() (Cluster, error) {
 		return c, err
 	}
 	c.Storage = storage
-	components, err := checkClusterComponents(c.Components, c.Features, c.Storage)
+	components, err := checkClusterComponents(c.Components, c.Features)
 	if err != nil {
 		return c, err
 	}
@@ -363,88 +268,6 @@ func (c Cluster) checked() (Cluster, error) {
 	return c, nil
 }
 
-func CheckStorageFS(fsType string) error {
-	switch fsType {
-	case "ext4", "xfs":
-		return nil
-	default:
-		return fmt.Errorf("unsupported filesystem %q (expected ext4 or xfs)", fsType)
-	}
-}
-
-// CheckStorageEndpoint reports why endpoint can't be a storage provider API URL.
-// An endpoint with an @, or over maxACMEServer, is refused without being repeated.
-func CheckStorageEndpoint(endpoint string) error {
-	if err := CheckACMEServer(endpoint); err != nil {
-		return err
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil {
-		return fmt.Errorf("%q isn't a URL", endpoint)
-	}
-	if u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("%q must not contain a query or fragment", endpoint)
-	}
-	return nil
-}
-
-func checkHetznerStorage(h HetznerStorage) (HetznerStorage, error) {
-	if h.Token == "" {
-		return h, errors.New("token: required (${secrets.<NAME>})")
-	}
-	tpl, err := ParseTemplate(h.Token)
-	if err != nil {
-		return h, errors.New("token: must be a single ${secrets.<NAME>} reference; raw tokens are not allowed in cluster.yaml")
-	}
-	if _, ok := tpl.IsSingleSecretRef(); !ok {
-		return h, errors.New("token: must be a single ${secrets.<NAME>} reference; raw tokens are not allowed in cluster.yaml")
-	}
-	if h.FS == "" {
-		h.FS = "ext4"
-	} else if err := CheckStorageFS(h.FS); err != nil {
-		return h, fmt.Errorf("fs: %w", err)
-	}
-	if h.Endpoint == "" {
-		if h.CA != "" {
-			return h, errors.New("ca is set without endpoint")
-		}
-	} else {
-		if err := CheckStorageEndpoint(h.Endpoint); err != nil {
-			return h, fmt.Errorf("endpoint: %w", err)
-		}
-		if h.CA != "" {
-			ca, err := ParseACMECA(h.CA)
-			if err != nil {
-				return h, fmt.Errorf("ca: %w", err)
-			}
-			h.CA = ca
-		}
-	}
-	return h, nil
-}
-
-func checkStorage(s Storage) (Storage, error) {
-	if s.Hetzner != nil {
-		h, err := checkHetznerStorage(*s.Hetzner)
-		if err != nil {
-			return s, fmt.Errorf("storage: hetzner: %w", err)
-		}
-		s.Hetzner = &h
-	}
-	switch s.Default {
-	case "", "local":
-	case "hetzner":
-		if s.Hetzner == nil {
-			return s, errors.New("storage: default: hetzner is not configured")
-		}
-	default:
-		return s, fmt.Errorf("storage: default: unknown storage backend %q (enabled: %s)", s.Default, strings.Join(s.EnabledBackends(), ", "))
-	}
-	return s, nil
-}
-
-// ConsoleHost is the host the console answers at on a cluster whose
-// cluster domain is domain.
 func ConsoleHost(domain string) string { return "console." + domain }
 
 const maxHostName = 253
@@ -791,21 +614,6 @@ type featuresFile struct {
 	MetricsServer strictBool `yaml:"metrics_server"`
 }
 
-type localStorageFile struct{}
-
-type hetznerStorageFile struct {
-	Token    strictString `yaml:"token"`
-	FS       strictString `yaml:"fs"`
-	Endpoint strictString `yaml:"endpoint"`
-	CA       strictString `yaml:"ca"`
-}
-
-type storageFile struct {
-	Default strictString        `yaml:"default"`
-	Local   *localStorageFile   `yaml:"local"`
-	Hetzner *hetznerStorageFile `yaml:"hetzner"`
-}
-
 type clusterFile struct {
 	Version    yaml.Node                    `yaml:"version"`
 	Ref        strictString                 `yaml:"ref"`
@@ -890,27 +698,11 @@ func parseCluster(data []byte) (Cluster, error) {
 		}
 	}
 	if f.Storage != nil {
-		if f.Storage.Default.set && f.Storage.Default.value == "" {
-			return Cluster{}, errors.New("storage: default: must not be empty")
+		st, err := parseStorage(f.Storage)
+		if err != nil {
+			return Cluster{}, err
 		}
-		c.Storage.Default = f.Storage.Default.value
-		if hf := f.Storage.Hetzner; hf != nil {
-			if hf.FS.set && hf.FS.value == "" {
-				return Cluster{}, fmt.Errorf("storage: hetzner: fs: %w", CheckStorageFS(""))
-			}
-			if hf.Endpoint.set && hf.Endpoint.value == "" {
-				return Cluster{}, fmt.Errorf("storage: hetzner: endpoint: %w", CheckStorageEndpoint(""))
-			}
-			if hf.CA.set && hf.CA.value == "" {
-				return Cluster{}, errors.New("storage: hetzner: ca: no certificate in PEM")
-			}
-			c.Storage.Hetzner = &HetznerStorage{
-				Token:    hf.Token.value,
-				FS:       hf.FS.value,
-				Endpoint: hf.Endpoint.value,
-				CA:       hf.CA.value,
-			}
-		}
+		c.Storage = st
 	}
 	if f.Components != nil {
 		comps, err := parseComponents(f.Components)
@@ -1029,25 +821,7 @@ func marshalCluster(c Cluster) ([]byte, error) {
 		mapAppend(root, "features", fm)
 	}
 	if !c.Storage.IsZero() {
-		sm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		if c.Storage.Default != "" && c.Storage.Default != "local" {
-			mapAppend(sm, "default", stringNode(c.Storage.Default))
-		}
-		if c.Storage.Hetzner != nil {
-			hm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			mapAppend(hm, "token", stringNode(c.Storage.Hetzner.Token))
-			if c.Storage.Hetzner.FS != "" && c.Storage.Hetzner.FS != "ext4" {
-				mapAppend(hm, "fs", stringNode(c.Storage.Hetzner.FS))
-			}
-			if c.Storage.Hetzner.Endpoint != "" {
-				mapAppend(hm, "endpoint", stringNode(c.Storage.Hetzner.Endpoint))
-			}
-			if c.Storage.Hetzner.CA != "" {
-				mapAppend(hm, "ca", stringNode(c.Storage.Hetzner.CA))
-			}
-			mapAppend(sm, "hetzner", hm)
-		}
-		mapAppend(root, "storage", sm)
+		mapAppend(root, "storage", storageNode(c.Storage))
 	}
 	if !c.Components.IsZero() {
 		mapAppend(root, "components", componentsNode(c.Components))

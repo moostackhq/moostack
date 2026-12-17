@@ -267,7 +267,7 @@ func checkLiveConsoleDrift(d *clusterdir.Dir, state clusterdir.State, live model
 	return nil
 }
 
-func checkLiveNonDomainDrift(d *clusterdir.Dir, state clusterdir.State, live model.ClusterState) error {
+func checkLiveNonDomainDrift(d *clusterdir.Dir, state clusterdir.State, live model.ClusterState, specs []model.StorageProviderSpec) error {
 	ref := d.Cluster.Ref
 	if err := checkLiveMetricsServerDrift(d, state, live); err != nil {
 		return err
@@ -278,7 +278,7 @@ func checkLiveNonDomainDrift(d *clusterdir.Dir, state clusterdir.State, live mod
 	if hasPublicAddress(state.Nodes) && live.ACME != toModelACME(d.Cluster.ACME) {
 		return fmt.Errorf("cluster.yaml has unapplied ACME drift; run mooctl -c %s cluster apply first", ref)
 	}
-	if err := checkLiveStorageDrift(d, state, live, false); err != nil {
+	if err := checkLiveStorageDrift(d, state, live, specs, false); err != nil {
 		return err
 	}
 	return nil
@@ -301,11 +301,11 @@ func checkLiveNonStorageDrift(d *clusterdir.Dir, state clusterdir.State, live mo
 	return nil
 }
 
-func checkLiveShortcutDrift(d *clusterdir.Dir, state clusterdir.State, live model.ClusterState, allowStorageNotReady bool) error {
+func checkLiveShortcutDrift(d *clusterdir.Dir, state clusterdir.State, live model.ClusterState, specs []model.StorageProviderSpec, allowStorageNotReady bool) error {
 	if err := checkLiveNonStorageDrift(d, state, live); err != nil {
 		return err
 	}
-	if err := checkLiveStorageDrift(d, state, live, allowStorageNotReady); err != nil {
+	if err := checkLiveStorageDrift(d, state, live, specs, allowStorageNotReady); err != nil {
 		return err
 	}
 	return nil
@@ -567,7 +567,7 @@ func planClusterReconcile(
 	}
 
 	if opts.Shortcut && hasLiveState {
-		if err := checkLiveShortcutDrift(d, state, liveState, opts.Unreachable); err != nil {
+		if err := checkLiveShortcutDrift(d, state, liveState, storageProviderSpecsForEnv(env, orch), opts.Unreachable); err != nil {
 			return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 		}
 	}
@@ -645,7 +645,14 @@ func planClusterReconcile(
 			return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, errors.New("metrics-server isn't supported by this cluster engine")
 		}
 	}
-	if err := checkStorageCapabilities(orch, desired.Storage); err != nil {
+	capOrch := orch
+	if capOrch == nil {
+		capOrch = orchestratorForCheck(env)
+	}
+	if err := checkStorageCapabilities(capOrch, desired.Storage); err != nil {
+		return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
+	}
+	if err := checkResolvedStorageVersions(desired.Storage, versions.Storage, storageProviderSpecsForEnv(env, capOrch)); err != nil {
 		return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 	}
 
@@ -658,6 +665,7 @@ func planClusterReconcile(
 		HasPlannedState:        hasState,
 		PlannedStateEngine:     state.Engine,
 		PlannedStateComponents: state.Components,
+		PlannedStateStorage:    maps.Clone(state.Storage),
 	}
 
 	liveSet := make(map[string]bool, len(liveNodeNames))
@@ -1015,7 +1023,8 @@ func planClusterReconcile(
 
 		if !opts.Shortcut {
 			doneConnecting()
-			desiredCfg, _, secretPath, secretsBefore, hadSecretFile, err := resolveClusterStorageSecrets(env, cmd, d, desired.Storage, versions.HetznerCSI)
+			storageSpecs := storageProviderSpecsForEnv(env, orch)
+			desiredCfg, _, secretPath, secretsBefore, hadSecretFile, err := resolveClusterStorageSecrets(env, cmd, d, desired.Storage, versions.Storage, storageSpecs)
 			if err != nil {
 				return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 			}
@@ -1028,7 +1037,7 @@ func planClusterReconcile(
 					fromDefault = headCluster.Storage.EffectiveDefault()
 				}
 			}
-			sp, err := buildStoragePlan(desired.Storage, desiredCfg, fromDefault, liveState, plan.AddCP == nil && hasLiveState, "")
+			sp, err := buildStoragePlan(desired.Storage, desiredCfg, storageSpecs, fromDefault, liveState, plan.AddCP == nil && hasLiveState, nil)
 			if err != nil {
 				return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 			}
@@ -1062,9 +1071,8 @@ func planClusterReconcile(
 		if plan.AddCP == nil && hasState && hasLiveState && !opts.Shortcut {
 			msNeedSync := (!desired.Features.MetricsServer && state.Components.MetricsServer != "") ||
 				(desired.Features.MetricsServer && versions.MetricsServer != "" && state.Components.MetricsServer != versions.MetricsServer)
-			hcNeedSync := (desired.Storage.Hetzner == nil && state.Components.HetznerCSI != "") ||
-				(desired.Storage.Hetzner != nil && versions.HetznerCSI != "" && state.Components.HetznerCSI != versions.HetznerCSI)
-			if msNeedSync || hcNeedSync {
+			storageNeedSync := !maps.Equal(state.Storage, versions.Storage)
+			if msNeedSync || storageNeedSync {
 				plan.SyncComponents = true
 				plan.StateDirty = true
 			}
@@ -1217,7 +1225,7 @@ func executeClusterReconcile(
 		return nil, err
 	}
 	if plan.HasPlannedState && hasStateNow {
-		if stateNow.Engine != plan.PlannedStateEngine || stateNow.Components != plan.PlannedStateComponents {
+		if stateNow.Engine != plan.PlannedStateEngine || stateNow.Components != plan.PlannedStateComponents || !maps.Equal(stateNow.Storage, plan.PlannedStateStorage) {
 			return nil, fmt.Errorf("%s's component state changed in the remote meanwhile; run again", d.Cluster.Ref)
 		}
 	}
@@ -1330,7 +1338,7 @@ func executeClusterReconcile(
 						return nil, context.Cause(ctx)
 					}
 					return nil, fmt.Errorf("reading cluster state: %w", lerr)
-				} else if err := checkLiveShortcutDrift(d, stateNow, liveNow, opts.Unreachable); err != nil {
+				} else if err := checkLiveShortcutDrift(d, stateNow, liveNow, orch.Capabilities().StorageProviders, opts.Unreachable); err != nil {
 					return nil, err
 				}
 			}
@@ -1670,12 +1678,12 @@ func executeClusterReconcile(
 	}
 
 	deferStorageAfterWorkers := plan.Storage != nil && plan.Storage.NeedsReconcile && len(plan.RemoveWorkers) > 0 && opts.Unreachable
-	updateHetznerState := func() error {
+	updateStorageState := func() error {
 		return d.UpdateState(func(s *clusterdir.State) error {
-			if desired.Storage.Hetzner != nil {
-				s.Components.HetznerCSI = plan.Versions.HetznerCSI
+			if len(plan.Versions.Storage) > 0 {
+				s.Storage = maps.Clone(plan.Versions.Storage)
 			} else {
-				s.Components.HetznerCSI = ""
+				s.Storage = nil
 			}
 			return nil
 		})
@@ -1684,7 +1692,7 @@ func executeClusterReconcile(
 		if err := reconcileStorageStage(ctx, r, orch, plan.Storage.Config); err != nil {
 			return nil, partialErr(err)
 		}
-		if err := updateHetznerState(); err != nil {
+		if err := updateStorageState(); err != nil {
 			return nil, partialErr(err)
 		}
 		checkpointed = true
@@ -1838,7 +1846,7 @@ func executeClusterReconcile(
 		if err := reconcileStorageStage(ctx, r, orch, plan.Storage.Config); err != nil {
 			return nil, partialErr(err)
 		}
-		if err := updateHetznerState(); err != nil {
+		if err := updateStorageState(); err != nil {
 			return nil, partialErr(err)
 		}
 		checkpointed = true
@@ -1914,10 +1922,10 @@ func executeClusterReconcile(
 			} else {
 				s.Components.MetricsServer = ""
 			}
-			if desired.Storage.Hetzner != nil {
-				s.Components.HetznerCSI = plan.Versions.HetznerCSI
+			if len(plan.Versions.Storage) > 0 {
+				s.Storage = maps.Clone(plan.Versions.Storage)
 			} else {
-				s.Components.HetznerCSI = ""
+				s.Storage = nil
 			}
 			return nil
 		}); err != nil {

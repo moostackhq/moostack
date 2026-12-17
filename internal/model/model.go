@@ -3,15 +3,12 @@ package model
 import (
 	"bytes"
 	"cmp"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -392,82 +389,12 @@ type ACMEConfig struct {
 	CA     string
 }
 
-type StorageBackend struct {
-	Name        string
-	Version     string
-	FS          string
-	Endpoint    string
-	CA          string
-	SecretHash  string
-	Credentials map[string]string `json:"-" yaml:"-"`
-}
-
-func (b StorageBackend) Clone() StorageBackend {
-	b.Credentials = maps.Clone(b.Credentials)
-	return b
-}
-
-func (b StorageBackend) String() string {
-	creds := "<none>"
-	if len(b.Credentials) > 0 {
-		creds = "<redacted>"
-	}
-	return fmt.Sprintf("{Name:%s FS:%s Endpoint:%s CA:%t SecretHash:%s Credentials:%s}", b.Name, b.FS, b.Endpoint, b.CA != "", b.SecretHash, creds)
-}
-
-func (b StorageBackend) GoString() string {
-	creds := "nil"
-	switch {
-	case len(b.Credentials) > 0:
-		creds = "map[string]string{/* redacted */}"
-	case b.Credentials != nil:
-		creds = "map[string]string{}"
-	}
-	return fmt.Sprintf("model.StorageBackend{Name:%q, FS:%q, Endpoint:%q, CA:%q, SecretHash:%q, Credentials:%s}", b.Name, b.FS, b.Endpoint, b.CA, b.SecretHash, creds)
-}
-
-func (b StorageBackend) LogValue() slog.Value {
-	attrs := []slog.Attr{
-		slog.String("name", b.Name),
-		slog.String("fs", b.FS),
-		slog.String("endpoint", b.Endpoint),
-		slog.Bool("has_ca", b.CA != ""),
-		slog.String("secret_hash", b.SecretHash),
-	}
-	if len(b.Credentials) > 0 {
-		attrs = append(attrs, slog.String("credentials", "<redacted>"))
-	}
-	return slog.GroupValue(attrs...)
-}
-
-// StorageSecretHash returns the 16-hex-character SHA-256 prefix of value.
-func StorageSecretHash(value string) string {
-	sum := sha256.Sum256([]byte(value))
-	return hex.EncodeToString(sum[:8])
-}
-
-type StorageConfig struct {
-	Default  string
-	Backends []StorageBackend
-}
-
-type StorageState struct {
-	Name       string
-	Version    string
-	FS         string
-	Endpoint   string
-	CA         string
-	SecretHash string
-	Ready      bool
-	InUseBy    []string
-}
-
 type ClusterState struct {
 	Features ClusterFeatures
 	ACME     ACMEConfig
 	Domain   string
 	Console  ComponentState
-	Storage  []StorageState
+	Storage  []StorageProviderState
 }
 
 type ProjectGroup struct {

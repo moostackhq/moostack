@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -18,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 
@@ -72,8 +76,8 @@ func TestObjectsOfEmitsExplicitStorageClassNameAndSizes(t *testing.T) {
 	want := map[string]struct{ class, size string }{
 		"shorthand":   {"local-path", "1Gi"},
 		"local-big":   {"local-path", "5Gi"},
-		"hetzner-def": {"hcloud-volumes", "10Gi"},
-		"uploads":     {"hcloud-volumes", "20Gi"},
+		"hetzner-def": {"hetzner", "1Gi"},
+		"uploads":     {"hetzner", "20Gi"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got PVCs %+v, want %+v", got, want)
@@ -96,7 +100,25 @@ type volumeClusterStub struct {
 func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 	t.Helper()
 	tok := "hc_test_token"
-	hash := model.StorageSecretHash(tok)
+	hash := model.StorageSecretHash(map[string]string{"token": tok})
+	hcPlan, err := (hetznerStorageDriver{}).BuildCSIPlan(model.StorageProvider{
+		Name:        hetznerProviderName,
+		Version:     testHCloudCSIVersion,
+		SecretHash:  hash,
+		Credentials: map[string]string{"token": tok},
+		Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "ext4"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hcDepObj, hcDSObj *unstructured.Unstructured
+	for _, o := range hcPlan.Objects {
+		if o.GetKind() == "Deployment" {
+			hcDepObj = o.DeepCopy()
+		} else if o.GetKind() == "DaemonSet" {
+			hcDSObj = o.DeepCopy()
+		}
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		write := func(code int, v any) {
@@ -188,14 +210,45 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 			write(200, corev1.PersistentVolumeList{})
 		case "/apis/storage.k8s.io/v1/volumeattachments":
 			write(200, storagev1.VolumeAttachmentList{})
-		case "/apis/storage.k8s.io/v1/storageclasses/hcloud-volumes":
+		case "/apis/storage.k8s.io/v1/storageclasses":
+			var items []storagev1.StorageClass
+			if s.hetznerEnabled {
+				items = append(items, storagev1.StorageClass{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "hetzner",
+						Labels: map[string]string{
+							managedByLabel:      managedByValue,
+							storageLabel:        hetznerProviderName,
+							storageBackendLabel: "hetzner",
+						},
+					},
+					Provisioner:          hcloudCSIDriverName,
+					AllowVolumeExpansion: ptr.To(true),
+					VolumeBindingMode:    ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
+					ReclaimPolicy:        ptr.To(corev1.PersistentVolumeReclaimDelete),
+					Parameters:           map[string]string{"fsType": "ext4"},
+				})
+			}
+			write(200, storagev1.StorageClassList{Items: items})
+		case "/apis/storage.k8s.io/v1/storageclasses/hetzner":
 			if !s.hetznerEnabled {
-				write(404, apierrors.NewNotFound(storagev1.Resource("storageclasses"), hcloudStorageClass).Status())
+				write(404, apierrors.NewNotFound(storagev1.Resource("storageclasses"), "hetzner").Status())
 				return
 			}
 			write(200, storagev1.StorageClass{
-				ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageClass, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
-				Parameters: map[string]string{"fsType": "ext4"},
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "hetzner",
+					Labels: map[string]string{
+						managedByLabel:      managedByValue,
+						storageLabel:        hetznerProviderName,
+						storageBackendLabel: "hetzner",
+					},
+				},
+				Provisioner:          hcloudCSIDriverName,
+				AllowVolumeExpansion: ptr.To(true),
+				VolumeBindingMode:    ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
+				ReclaimPolicy:        ptr.To(corev1.PersistentVolumeReclaimDelete),
+				Parameters:           map[string]string{"fsType": "ext4"},
 			})
 		case "/apis/storage.k8s.io/v1/csidrivers/csi.hetzner.cloud":
 			if !s.hetznerEnabled {
@@ -203,7 +256,7 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 				return
 			}
 			write(200, storagev1.CSIDriver{
-				ObjectMeta: metav1.ObjectMeta{Name: hcloudCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
+				ObjectMeta: metav1.ObjectMeta{Name: hcloudCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hetznerProviderName}},
 			})
 		case "/api/v1/namespaces/kube-system/secrets/" + hcloudSecretName:
 			if !s.hetznerEnabled {
@@ -213,53 +266,57 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 			write(200, corev1.Secret{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:        hcloudSecretName,
-					Namespace:   hcloudCSINamespace,
-					Labels:      map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend},
+					Namespace:   csiNamespace,
+					Labels:      map[string]string{managedByLabel: managedByValue, storageLabel: hetznerProviderName},
 					Annotations: map[string]string{secretHashAnnotation: hash},
 				},
 				Data: map[string][]byte{"token": []byte(tok)},
 			})
 		case "/api/v1/namespaces/kube-system/configmaps/" + hcloudCAConfigMapName:
 			write(404, apierrors.NewNotFound(corev1.Resource("configmaps"), hcloudCAConfigMapName).Status())
-		case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + hcloudStorageStateName:
+		case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(hetznerProviderName):
 			if !s.hetznerEnabled {
-				write(404, apierrors.NewNotFound(corev1.Resource("configmaps"), hcloudStorageStateName).Status())
+				write(404, apierrors.NewNotFound(corev1.Resource("configmaps"), storageStateName(hetznerProviderName)).Status())
 				return
 			}
-			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageStateName, Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}}})
+			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(hetznerProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hetznerProviderName}}})
 		case "/apis/apps/v1/namespaces/kube-system/deployments/hcloud-csi-controller":
 			if !s.hetznerEnabled {
 				write(404, apierrors.NewNotFound(appsv1.Resource("deployments"), hcloudControllerName).Status())
 				return
 			}
-			avail := int32(0)
+			avail := int64(0)
 			if s.hetznerReady {
 				avail = 1
 			}
-			write(200, appsv1.Deployment{
-				ObjectMeta: metav1.ObjectMeta{Name: hcloudControllerName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
-				Spec: appsv1.DeploymentSpec{
-					Replicas: ptr.To(int32(1)),
-					Template: corev1.PodTemplateSpec{
-						ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{secretHashAnnotation: hash}},
-						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "hcloud-csi-driver"}}},
-					},
-				},
-				Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: avail, UpdatedReplicas: avail, ReadyReplicas: avail, AvailableReplicas: avail},
-			})
+			cp := hcDepObj.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{
+				"observedGeneration": int64(1),
+				"replicas":           avail,
+				"updatedReplicas":    avail,
+				"readyReplicas":      avail,
+				"availableReplicas":  avail,
+			}
+			write(200, cp.Object)
 		case "/apis/apps/v1/namespaces/kube-system/daemonsets/hcloud-csi-node":
 			if !s.hetznerEnabled {
 				write(404, apierrors.NewNotFound(appsv1.Resource("daemonsets"), hcloudNodeName).Status())
 				return
 			}
-			ready := int32(0)
+			ready := int64(0)
 			if s.hetznerReady {
 				ready = 1
 			}
-			write(200, appsv1.DaemonSet{
-				ObjectMeta: metav1.ObjectMeta{Name: hcloudNodeName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
-				Status:     appsv1.DaemonSetStatus{ObservedGeneration: 1, DesiredNumberScheduled: 1, UpdatedNumberScheduled: ready, NumberReady: ready},
-			})
+			cp := hcDSObj.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{
+				"observedGeneration":     int64(1),
+				"desiredNumberScheduled": int64(1),
+				"updatedNumberScheduled": ready,
+				"numberReady":            ready,
+			}
+			write(200, cp.Object)
 		case "/api/v1/namespaces/kube-system/pods":
 			write(200, corev1.PodList{})
 		case "/api/v1/configmaps":
@@ -285,7 +342,12 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	b, err := New(&rest.Config{Host: srv.URL})
+	b, err := New(&rest.Config{
+		Host:          srv.URL,
+		QPS:           100,
+		Burst:         100,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,8 +382,8 @@ func TestCheckOnClusterVolumeGuards(t *testing.T) {
 	t.Run("unknown backend refused", func(t *testing.T) {
 		b := (&volumeClusterStub{}).backend(t)
 		err := b.CheckOnCluster(t.Context(), makeVolumeApp("s3", "10Gi", model.StrategyDefault))
-		if err == nil || !strings.Contains(err.Error(), "unknown storage backend") {
-			t.Fatalf("CheckOnCluster = %v, want unknown storage backend error", err)
+		if err == nil || !strings.Contains(err.Error(), "not enabled") {
+			t.Fatalf("CheckOnCluster = %v, want not enabled error", err)
 		}
 	})
 
@@ -409,7 +471,7 @@ func TestCheckOnClusterVolumeGuards(t *testing.T) {
 						Name:        "data",
 						Namespace:   "acme-prod-shop",
 						Labels:      map[string]string{appLabel: "shop"},
-						Annotations: map[string]string{"volume.beta.kubernetes.io/storage-class": hcloudStorageClass},
+						Annotations: map[string]string{"volume.beta.kubernetes.io/storage-class": "hetzner"},
 					},
 					Spec: corev1.PersistentVolumeClaimSpec{
 						StorageClassName: ptr.To(""),
@@ -463,7 +525,7 @@ func TestCheckOnClusterVolumeGuards(t *testing.T) {
 			pvcs: []corev1.PersistentVolumeClaim{{
 				ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 				Spec: corev1.PersistentVolumeClaimSpec{
-					StorageClassName: ptr.To("hcloud-volumes"),
+					StorageClassName: ptr.To("hetzner"),
 					Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("20Gi")}},
 				},
 			}},
@@ -498,7 +560,7 @@ func TestCheckOnClusterVolumeGuards(t *testing.T) {
 			pvcs: []corev1.PersistentVolumeClaim{{
 				ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 				Spec: corev1.PersistentVolumeClaimSpec{
-					StorageClassName: ptr.To("hcloud-volumes"),
+					StorageClassName: ptr.To("hetzner"),
 					Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
 				},
 			}},
@@ -516,7 +578,7 @@ func TestAppsPopulatesVolumeSpecsAndGracefullySkipsWhenForbidden(t *testing.T) {
 			{
 				ObjectMeta: metav1.ObjectMeta{Name: "uploads", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 				Spec: corev1.PersistentVolumeClaimSpec{
-					StorageClassName: ptr.To("hcloud-volumes"),
+					StorageClassName: ptr.To("hetzner"),
 					Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
 				},
 			},
@@ -532,7 +594,7 @@ func TestAppsPopulatesVolumeSpecsAndGracefullySkipsWhenForbidden(t *testing.T) {
 					Name:        "staticvol",
 					Namespace:   "acme-prod-shop",
 					Labels:      map[string]string{appLabel: "shop"},
-					Annotations: map[string]string{"volume.beta.kubernetes.io/storage-class": hcloudStorageClass},
+					Annotations: map[string]string{"volume.beta.kubernetes.io/storage-class": "hetzner"},
 				},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					StorageClassName: ptr.To(""),
@@ -591,7 +653,25 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 	runDeploy := func(t *testing.T, existingPVC corev1.PersistentVolumeClaim, app model.App) (patchedPVC map[string]any, patchedDeploy map[string]any) {
 		t.Helper()
 		const tok = "hc_ssa_test_token"
-		hash := model.StorageSecretHash(tok)
+		hash := model.StorageSecretHash(map[string]string{"token": tok})
+		hcPlan, err := (hetznerStorageDriver{}).BuildCSIPlan(model.StorageProvider{
+			Name:        hetznerProviderName,
+			Version:     testHCloudCSIVersion,
+			SecretHash:  hash,
+			Credentials: map[string]string{"token": tok},
+			Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "ext4"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hcDepObj, hcDSObj *unstructured.Unstructured
+		for _, o := range hcPlan.Objects {
+			if o.GetKind() == "Deployment" {
+				hcDepObj = o.DeepCopy()
+			} else if o.GetKind() == "DaemonSet" {
+				hcDSObj = o.DeepCopy()
+			}
+		}
 		pvcs := []corev1.PersistentVolumeClaim{existingPVC}
 		var gotPVC, gotDeploy map[string]any
 		var pvcPatchCT, pvcPatchFM, pvcPatchForce, pvcMethod string
@@ -731,41 +811,72 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 				write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 			case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
-			case "/apis/storage.k8s.io/v1/storageclasses/hcloud-volumes":
+			case "/apis/storage.k8s.io/v1/storageclasses":
+				write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "hetzner",
+						Labels: map[string]string{
+							managedByLabel:      managedByValue,
+							storageLabel:        hetznerProviderName,
+							storageBackendLabel: "hetzner",
+						},
+					},
+					Provisioner:          hcloudCSIDriverName,
+					AllowVolumeExpansion: ptr.To(true),
+					VolumeBindingMode:    ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
+					ReclaimPolicy:        ptr.To(corev1.PersistentVolumeReclaimDelete),
+					Parameters:           map[string]string{"fsType": "ext4"},
+				}}})
+			case "/apis/storage.k8s.io/v1/storageclasses/hetzner":
 				write(200, storagev1.StorageClass{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageClass, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
-					Parameters: map[string]string{"fsType": "ext4"},
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "hetzner",
+						Labels: map[string]string{
+							managedByLabel:      managedByValue,
+							storageLabel:        hetznerProviderName,
+							storageBackendLabel: "hetzner",
+						},
+					},
+					Provisioner:          hcloudCSIDriverName,
+					AllowVolumeExpansion: ptr.To(true),
+					VolumeBindingMode:    ptr.To(storagev1.VolumeBindingWaitForFirstConsumer),
+					ReclaimPolicy:        ptr.To(corev1.PersistentVolumeReclaimDelete),
+					Parameters:           map[string]string{"fsType": "ext4"},
 				})
 			case "/apis/storage.k8s.io/v1/csidrivers/csi.hetzner.cloud":
 				write(200, storagev1.CSIDriver{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
+					ObjectMeta: metav1.ObjectMeta{Name: hcloudCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hetznerProviderName}},
 				})
 			case "/api/v1/namespaces/kube-system/secrets/" + hcloudSecretName:
 				write(200, corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudSecretName, Namespace: hcloudCSINamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}, Annotations: map[string]string{secretHashAnnotation: hash}},
+					ObjectMeta: metav1.ObjectMeta{Name: hcloudSecretName, Namespace: csiNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hetznerProviderName}, Annotations: map[string]string{secretHashAnnotation: hash}},
 					Data:       map[string][]byte{"token": []byte(tok)},
 				})
 			case "/api/v1/namespaces/kube-system/configmaps/" + hcloudCAConfigMapName:
 				write(404, apierrors.NewNotFound(corev1.Resource("configmaps"), hcloudCAConfigMapName).Status())
-			case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + hcloudStorageStateName:
-				write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hcloudStorageStateName, Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}}})
+			case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(hetznerProviderName):
+				write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(hetznerProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hetznerProviderName}}})
 			case "/apis/apps/v1/namespaces/kube-system/deployments/hcloud-csi-controller":
-				write(200, appsv1.Deployment{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudControllerName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
-					Spec: appsv1.DeploymentSpec{
-						Replicas: ptr.To(int32(1)),
-						Template: corev1.PodTemplateSpec{
-							ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{secretHashAnnotation: hash}},
-							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "hcloud-csi-driver"}}},
-						},
-					},
-					Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
-				})
+				cp := hcDepObj.DeepCopy()
+				cp.SetGeneration(1)
+				cp.Object["status"] = map[string]any{
+					"observedGeneration": int64(1),
+					"replicas":           int64(1),
+					"updatedReplicas":    int64(1),
+					"readyReplicas":      int64(1),
+					"availableReplicas":  int64(1),
+				}
+				write(200, cp.Object)
 			case "/apis/apps/v1/namespaces/kube-system/daemonsets/hcloud-csi-node":
-				write(200, appsv1.DaemonSet{
-					ObjectMeta: metav1.ObjectMeta{Name: hcloudNodeName, Namespace: hcloudCSINamespace, Generation: 1, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: hcloudCSIStorageBackend}},
-					Status:     appsv1.DaemonSetStatus{ObservedGeneration: 1, DesiredNumberScheduled: 1, UpdatedNumberScheduled: 1, NumberReady: 1},
-				})
+				cp := hcDSObj.DeepCopy()
+				cp.SetGeneration(1)
+				cp.Object["status"] = map[string]any{
+					"observedGeneration":     int64(1),
+					"desiredNumberScheduled": int64(1),
+					"updatedNumberScheduled": int64(1),
+					"numberReady":            int64(1),
+				}
+				write(200, cp.Object)
 			case "/api/v1/namespaces/kube-system/pods":
 				write(200, corev1.PodList{})
 			case "/api/v1/persistentvolumeclaims":
@@ -779,7 +890,12 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 			}
 		}))
 		t.Cleanup(srv.Close)
-		b, err := New(&rest.Config{Host: srv.URL})
+		b, err := New(&rest.Config{
+			Host:          srv.URL,
+			QPS:           100,
+			Burst:         100,
+			ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -791,11 +907,11 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, err := a.plan(t.Context(), app, space, own)
+		p, err := a.plan(t.Context(), app, space, own, b.storageDrivers())
 		if err != nil {
 			t.Fatalf("plan: %v", err)
 		}
-		if err := a.deployPlanned(t.Context(), app, space, own, p, func(orchestrator.Progress) {}); err != nil {
+		if err := a.deployPlanned(t.Context(), app, space, own, p, b.storageDrivers(), func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("deployPlanned: %v", err)
 		}
 		if pvcMethod != http.MethodPatch || pvcPatchCT != "application/apply-patch+yaml" || pvcPatchFM != fieldManager || pvcPatchForce != "true" {
@@ -808,7 +924,7 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 		existing := corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", Labels: map[string]string{appLabel: "shop"}},
 			Spec: corev1.PersistentVolumeClaimSpec{
-				StorageClassName: ptr.To(hcloudStorageClass),
+				StorageClassName: ptr.To("hetzner"),
 				Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
 			},
 		}
@@ -817,8 +933,8 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 			t.Fatalf("expected SSA PATCH for both PVC and Deployment; gotPVC=%v gotDeploy=%v", gotPVC != nil, gotDeploy != nil)
 		}
 		spec, _ := gotPVC["spec"].(map[string]any)
-		if spec["storageClassName"] != hcloudStorageClass {
-			t.Errorf("SSA PVC storageClassName = %v, want %q", spec["storageClassName"], hcloudStorageClass)
+		if spec["storageClassName"] != "hetzner" {
+			t.Errorf("SSA PVC storageClassName = %v, want %q", spec["storageClassName"], "hetzner")
 		}
 		reqs := spec["resources"].(map[string]any)["requests"].(map[string]any)
 		if reqs["storage"] != "20Gi" {
@@ -849,27 +965,32 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 	})
 }
 
-func TestDeployRejectsUnknownVolumeBackendBeforeConnecting(t *testing.T) {
+func TestDeployRejectsReservedLocalPathBackendBeforeConnecting(t *testing.T) {
 	hit := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hit = true
 		w.WriteHeader(500)
 	}))
 	t.Cleanup(srv.Close)
-	b, err := New(&rest.Config{Host: srv.URL})
+	b, err := New(&rest.Config{
+		Host:          srv.URL,
+		QPS:           100,
+		Burst:         100,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = b.Deploy(t.Context(), makeVolumeApp("s3", "10Gi", model.StrategyDefault), func(orchestrator.Progress) {})
-	if err == nil || !strings.Contains(err.Error(), `unknown storage backend "s3"`) {
-		t.Fatalf("Deploy(unknown backend) = %v, want unknown storage backend error", err)
+	err = b.Deploy(t.Context(), makeVolumeApp("local-path", "10Gi", model.StrategyDefault), func(orchestrator.Progress) {})
+	if err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("Deploy(local-path backend) = %v, want reserved backend error", err)
 	}
 	if hit {
-		t.Error("Deploy dialed API server before rejecting unknown storage backend")
+		t.Error("Deploy dialed API server before rejecting reserved local-path storage backend")
 	}
 }
 
-func TestHetznerVolumesInUseNamespaceFallbackAndStaticPVCIgnored(t *testing.T) {
+func TestCSIVolumesInUseNamespaceFallbackAndStaticPVCIgnored(t *testing.T) {
 	b := (&volumeClusterStub{
 		hetznerEnabled: true,
 		hetznerReady:   true,
@@ -882,7 +1003,7 @@ func TestHetznerVolumesInUseNamespaceFallbackAndStaticPVCIgnored(t *testing.T) {
 					Labels:    map[string]string{appLabel: "shop"},
 				},
 				Spec: corev1.PersistentVolumeClaimSpec{
-					StorageClassName: ptr.To(hcloudStorageClass),
+					StorageClassName: ptr.To("hetzner"),
 				},
 			},
 			{
@@ -890,7 +1011,7 @@ func TestHetznerVolumesInUseNamespaceFallbackAndStaticPVCIgnored(t *testing.T) {
 					Name:        "static",
 					Namespace:   "acme-prod-shop",
 					Labels:      map[string]string{appLabel: "shop"},
-					Annotations: map[string]string{"volume.beta.kubernetes.io/storage-class": hcloudStorageClass},
+					Annotations: map[string]string{"volume.beta.kubernetes.io/storage-class": "hetzner"},
 				},
 				Spec: corev1.PersistentVolumeClaimSpec{
 					StorageClassName: ptr.To(""),
@@ -903,13 +1024,13 @@ func TestHetznerVolumesInUseNamespaceFallbackAndStaticPVCIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inUse, err := a.hetznerVolumesInUse(t.Context())
+	_, inUse, err := a.csiVolumesInUse(t.Context(), map[string]bool{"hetzner": true}, hcloudCSIDriverName)
 	if err != nil {
-		t.Fatalf("hetznerVolumesInUse: %v", err)
+		t.Fatalf("csiVolumesInUse: %v", err)
 	}
 	want := []string{"acme/prod/shop/uploads"}
 	if !slices.Equal(inUse, want) {
-		t.Errorf("hetznerVolumesInUse = %v, want %v", inUse, want)
+		t.Errorf("csiVolumesInUse = %v, want %v", inUse, want)
 	}
 }
 
@@ -972,7 +1093,12 @@ func TestDrainWaitsForVolumeAttachmentsToDetach(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	b, err := New(&rest.Config{Host: srv.URL})
+	b, err := New(&rest.Config{
+		Host:          srv.URL,
+		QPS:           100,
+		Burst:         100,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1046,5 +1172,2378 @@ func TestDrainWaitsForVolumeAttachmentsToDetach(t *testing.T) {
 	}).backend(t)
 	if err := bStaticAnn.CheckOnCluster(t.Context(), makeVolumeApp("local", "1Gi", model.StrategyDefault)); err == nil || !strings.Contains(err.Error(), "static provisioning") {
 		t.Errorf("explicit empty beta annotation PVC -> local = %v, want static provisioning refusal", err)
+	}
+}
+
+func TestDeployOfflineResizeScalesDownWaitsDetachAndExpands(t *testing.T) {
+	t.Parallel()
+	drv := syntheticSTSDriver{resizeMode: model.ResizeOffline}
+	creds := map[string]string{"access_key": "ak-off", "secret_key": "sk-off"}
+	hash := model.StorageSecretHash(creds)
+	app := makeVolumeApp("synth-std", "20Gi", model.StrategyDefault)
+
+	synthPlan, err := drv.BuildCSIPlan(model.StorageProvider{
+		Name:        synthProviderName,
+		Version:     "v1.0.0",
+		SecretHash:  hash,
+		Credentials: creds,
+		Backends:    []model.StorageBackend{{Name: "synth-std", Options: map[string]string{"tier": "std"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synthSTS, synthDS *unstructured.Unstructured
+	for _, o := range synthPlan.Objects {
+		if o.GetKind() == "StatefulSet" {
+			synthSTS = o.DeepCopy()
+		} else if o.GetKind() == "DaemonSet" {
+			synthDS = o.DeepCopy()
+		}
+	}
+
+	var events []string
+	scaledDown := false
+	podGone := false
+	vaGone := false
+	pvcPatched := false
+	pvcExpanded := false
+	podPolls := 0
+	vaPolls := 0
+	pvcGetPolls := 0
+
+	existingPVC := corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			StorageClassName: ptr.To("synth-std"),
+			VolumeName:       "pv-offline-1",
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{
+			Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+		},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		write := func(code int, v any) {
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		if r.Method == http.MethodPut && r.URL.Path == "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web" {
+			var dep appsv1.Deployment
+			_ = json.NewDecoder(r.Body).Decode(&dep)
+			if dep.Spec.Replicas != nil && *dep.Spec.Replicas == 0 {
+				scaledDown = true
+				events = append(events, "scale-down-0")
+			}
+			write(200, dep)
+			return
+		}
+		if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if meta, ok := body["metadata"].(map[string]any); ok {
+				if _, hasUID := meta["uid"]; !hasUID {
+					meta["uid"] = "uid-created"
+				}
+				if _, hasRV := meta["resourceVersion"]; !hasRV {
+					meta["resourceVersion"] = "2"
+				}
+			}
+			switch r.URL.Path {
+			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+				if !scaledDown || !podGone || !vaGone {
+					t.Errorf("PVC patched before full detach: scaledDown=%t podGone=%t vaGone=%t", scaledDown, podGone, vaGone)
+				}
+				pvcPatched = true
+				events = append(events, "pvc-patch-20Gi")
+			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+				if !pvcPatched || !pvcExpanded {
+					t.Errorf("Deployment resumed before PVC expansion completed: pvcPatched=%t pvcExpanded=%t", pvcPatched, pvcExpanded)
+				}
+				events = append(events, "deploy-patch-1")
+			}
+			write(200, body)
+			return
+		}
+		switch r.URL.Path {
+		case "/api":
+			write(200, metav1.APIVersions{Versions: []string{"v1"}})
+		case "/api/v1":
+			write(200, metav1.APIResourceList{
+				GroupVersion: "v1",
+				APIResources: []metav1.APIResource{
+					{Name: "namespaces", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "secrets", Namespaced: true, Kind: "Secret", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "services", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "pods", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list"}},
+				},
+			})
+		case "/apis":
+			write(200, metav1.APIGroupList{
+				Groups: []metav1.APIGroup{
+					{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
+					{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+					{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
+				},
+			})
+		case "/apis/apps/v1":
+			write(200, metav1.APIResourceList{
+				GroupVersion: "apps/v1",
+				APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}},
+			})
+		case "/apis/networking.k8s.io/v1":
+			write(200, metav1.APIResourceList{
+				GroupVersion: "networking.k8s.io/v1",
+				APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}},
+			})
+		case "/apis/storage.k8s.io/v1":
+			write(200, metav1.APIResourceList{
+				GroupVersion: "storage.k8s.io/v1",
+				APIResources: []metav1.APIResource{
+					{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
+					{Name: "csidrivers", Namespaced: false, Kind: "CSIDriver", Verbs: metav1.Verbs{"get", "list"}},
+				},
+			})
+		case "/api/v1/namespaces/acme-prod-shop":
+			write(200, corev1.Namespace{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+				ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", UID: "uid-ns", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+			})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps/app-state":
+			write(200, corev1.ConfigMap{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+				ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+				Data:       map[string]string{"objects": "PersistentVolumeClaim/data\nDeployment.apps/web\n"},
+			})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps":
+			write(200, corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: []corev1.ConfigMap{
+				{ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())}},
+			}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/replicasets":
+			write(200, appsv1.ReplicaSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/statefulsets":
+			write(200, appsv1.StatefulSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/daemonsets":
+			write(200, appsv1.DaemonSetList{})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs":
+			write(200, batchv1.CronJobList{})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/jobs":
+			write(200, batchv1.JobList{})
+		case "/api/v1/namespaces/acme-prod-shop/replicationcontrollers":
+			write(200, corev1.ReplicationControllerList{})
+		case "/api/v1/namespaces/acme-prod-shop/secrets":
+			write(200, corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}})
+		case "/api/v1/namespaces/acme-prod-shop/services":
+			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
+		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
+			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{existingPVC}})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+			pvc := existingPVC
+			pvc.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"}
+			pvc.UID = "uid-pvc"
+			pvc.ResourceVersion = "1"
+			if pvcPatched {
+				pvcGetPolls++
+				if pvcGetPolls >= 2 {
+					if !pvcExpanded {
+						pvcExpanded = true
+						events = append(events, "pvc-expanded")
+					}
+					pvc.Status.Conditions = []corev1.PersistentVolumeClaimCondition{{
+						Type:   corev1.PersistentVolumeClaimFileSystemResizePending,
+						Status: corev1.ConditionTrue,
+					}}
+				}
+			}
+			write(200, pvc)
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments":
+			dep := appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "1", Generation: 1},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To(int32(1)),
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")},
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{
+								Name:         "data",
+								VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+							}},
+						},
+					},
+				},
+				Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			}
+			write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: []appsv1.Deployment{dep}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+			write(200, appsv1.Deployment{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "2", Generation: 1},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To(int32(1)),
+					Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")}},
+				},
+				Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			})
+		case "/api/v1/namespaces/acme-prod-shop/pods":
+			if !pvcPatched {
+				if scaledDown {
+					podPolls++
+					if podPolls >= 2 {
+						if !podGone {
+							podGone = true
+							events = append(events, "pod-cleared")
+						}
+						write(200, corev1.PodList{})
+						return
+					}
+				}
+				write(200, corev1.PodList{Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "web-old", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web")},
+					Spec: corev1.PodSpec{
+						Volumes: []corev1.Volume{{
+							Name:         "data",
+							VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+						}},
+					},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning},
+				}}})
+				return
+			}
+			write(200, corev1.PodList{Items: []corev1.Pod{{
+				ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web")},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", Ready: true}}},
+			}}})
+		case "/apis/storage.k8s.io/v1/volumeattachments":
+			if scaledDown && podGone {
+				vaPolls++
+				if vaPolls >= 2 {
+					if !vaGone {
+						vaGone = true
+						events = append(events, "va-cleared")
+					}
+					write(200, storagev1.VolumeAttachmentList{})
+					return
+				}
+				write(200, storagev1.VolumeAttachmentList{Items: []storagev1.VolumeAttachment{{
+					ObjectMeta: metav1.ObjectMeta{Name: "va-1"},
+					Spec:       storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv-offline-1")}},
+				}}})
+				return
+			}
+			write(200, storagev1.VolumeAttachmentList{})
+		case "/apis/storage.k8s.io/v1/storageclasses":
+			write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "synth-std",
+					Labels: map[string]string{
+						managedByLabel:      managedByValue,
+						storageLabel:        synthProviderName,
+						storageBackendLabel: "synth-std",
+					},
+				},
+				Parameters: map[string]string{"tier": "std"},
+			}}})
+		case "/apis/storage.k8s.io/v1/csidrivers/" + synthCSIDriverName:
+			write(200, storagev1.CSIDriver{
+				ObjectMeta: metav1.ObjectMeta{Name: synthCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}},
+			})
+		case "/api/v1/namespaces/kube-system/secrets/" + synthSecretName:
+			write(200, corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: synthSecretName, Namespace: csiNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}, Annotations: map[string]string{secretHashAnnotation: hash}},
+				Data:       map[string][]byte{"access_key": []byte("ak-off"), "secret_key": []byte("sk-off")},
+			})
+		case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(synthProviderName):
+			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(synthProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/apis/apps/v1/namespaces/kube-system/statefulsets/" + synthControllerName:
+			cp := synthSTS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{
+				"observedGeneration": int64(1),
+				"replicas":           int64(1),
+				"updatedReplicas":    int64(1),
+				"readyReplicas":      int64(1),
+				"currentRevision":    "rev-1",
+				"updateRevision":     "rev-1",
+			}
+			write(200, cp.Object)
+		case "/apis/apps/v1/namespaces/kube-system/daemonsets/" + synthNodeName:
+			cp := synthDS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{
+				"observedGeneration":     int64(1),
+				"desiredNumberScheduled": int64(1),
+				"updatedNumberScheduled": int64(1),
+				"numberReady":            int64(1),
+			}
+			write(200, cp.Object)
+		case "/api/v1/namespaces/kube-system/pods":
+			write(200, corev1.PodList{})
+		case "/api/v1/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{existingPVC}})
+		case "/api/v1/persistentvolumes":
+			write(200, corev1.PersistentVolumeList{})
+		default:
+			write(404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	b, err := New(&rest.Config{
+		Host:          srv.URL,
+		QPS:           100,
+		Burst:         100,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.drivers = []storageDriver{localStorageDriver{}, drv}
+
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.pollInterval = 5 * time.Millisecond
+	a.rollbackBudget = 200 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	space, own, err := parsed(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := a.plan(ctx, app, space, own, b.storageDrivers())
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if len(p.offlineResizeVols) != 1 || p.offlineResizeVols[0].name != "data" {
+		t.Fatalf("plan offlineResizeVols = %+v, want [data]", p.offlineResizeVols)
+	}
+	var progress []orchestrator.Progress
+	if err := a.deployPlanned(ctx, app, space, own, p, b.storageDrivers(), func(ev orchestrator.Progress) {
+		progress = append(progress, ev)
+	}); err != nil {
+		t.Fatalf("deployPlanned (events=%v): %v", events, err)
+	}
+	wantEvents := []string{"scale-down-0", "pod-cleared", "va-cleared", "pvc-patch-20Gi", "pvc-expanded", "deploy-patch-1"}
+	if !slices.Equal(events, wantEvents) {
+		t.Errorf("offline resize event order = %v, want %v", events, wantEvents)
+	}
+	var sawDetaching, sawResizing, sawResizedDone bool
+	for _, ev := range progress {
+		if ev.Step == orchestrator.Applying && ev.Item == "data" {
+			switch {
+			case ev.State == "detaching" && ev.Outcome == orchestrator.Waiting:
+				sawDetaching = true
+			case ev.State == "resizing" && ev.Outcome == orchestrator.Waiting:
+				sawResizing = true
+			case ev.State == "resized" && ev.Outcome == orchestrator.Done:
+				sawResizedDone = true
+			}
+		}
+	}
+	if !sawDetaching || !sawResizing || !sawResizedDone {
+		t.Errorf("offline resize progress = %+v, want detaching, resizing, and resized(Done) on Applying", progress)
+	}
+}
+
+func TestDeployOfflineResizeSuspendsAndRestoresCronJobs(t *testing.T) {
+	t.Parallel()
+
+	runScenario := func(t *testing.T, mode string) {
+		t.Helper()
+		drv := syntheticSTSDriver{resizeMode: model.ResizeOffline}
+		creds := map[string]string{"access_key": "ak-cj", "secret_key": "sk-cj"}
+		hash := model.StorageSecretHash(creds)
+		app := model.App{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "shop",
+			Containers: []model.Container{
+				{
+					Name:     "web",
+					Image:    "nginx:1",
+					Replicas: 1,
+					Volumes:  []model.Volume{{Name: "data", Path: "/data"}},
+				},
+			},
+			Cron: []model.Cron{
+				{
+					Name:     "backup",
+					Image:    "backup:1",
+					Schedule: "0 * * * *",
+					Volumes:  []model.Volume{{Name: "data", Path: "/data"}},
+				},
+				{
+					Name:     "unrelated",
+					Image:    "tidy:1",
+					Schedule: "0 2 * * *",
+				},
+			},
+			VolumeSpecs: []model.VolumeSpec{
+				{Name: "data", Storage: "synth-std", SizeRaw: "20Gi", SizeBytes: 20 << 30},
+			},
+		}
+
+		synthPlan, err := drv.BuildCSIPlan(model.StorageProvider{
+			Name:        synthProviderName,
+			Version:     "v1.0.0",
+			SecretHash:  hash,
+			Credentials: creds,
+			Backends:    []model.StorageBackend{{Name: "synth-std", Options: map[string]string{"tier": "std"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var synthSTS, synthDS *unstructured.Unstructured
+		for _, o := range synthPlan.Objects {
+			if o.GetKind() == "StatefulSet" {
+				synthSTS = o.DeepCopy()
+			} else if o.GetKind() == "DaemonSet" {
+				synthDS = o.DeepCopy()
+			}
+		}
+
+		liveBackup := batchv1.CronJob{
+			TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "CronJob"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "backup",
+				Namespace:       "acme-prod-shop",
+				UID:             "uid-cj-backup",
+				ResourceVersion: "1",
+				Labels:          cronLabels(app.Ref(), "backup"),
+			},
+			Spec: batchv1.CronJobSpec{
+				Schedule: "0 * * * *",
+				Suspend:  ptr.To(false),
+				JobTemplate: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Volumes: []corev1.Volume{{
+									Name:         "data",
+									VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+								}},
+							},
+						},
+					},
+				},
+			},
+		}
+		liveAlreadyPaused := batchv1.CronJob{
+			TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "CronJob"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "already-paused",
+				Namespace:       "acme-prod-shop",
+				UID:             "uid-cj-paused",
+				ResourceVersion: "1",
+				Labels:          cronLabels(app.Ref(), "already-paused"),
+			},
+			Spec: batchv1.CronJobSpec{
+				Schedule: "0 3 * * *",
+				Suspend:  ptr.To(true),
+				JobTemplate: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							Spec: corev1.PodSpec{
+								Volumes: []corev1.Volume{{
+									Name:         "data",
+									VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+								}},
+							},
+						},
+					},
+				},
+			},
+		}
+		liveUnrelated := batchv1.CronJob{
+			TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "CronJob"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "unrelated",
+				Namespace:       "acme-prod-shop",
+				UID:             "uid-cj-unrelated",
+				ResourceVersion: "1",
+				Labels:          cronLabels(app.Ref(), "unrelated"),
+			},
+			Spec: batchv1.CronJobSpec{
+				Schedule: "0 2 * * *",
+				Suspend:  ptr.To(false),
+			},
+		}
+
+		existingPVC := corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: ptr.To("synth-std"),
+				VolumeName:       "pv-offline-cj",
+				Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+			},
+		}
+
+		var events []string
+		backupSuspended := false
+		var otherCronUpdated []string
+		var pvcPatched bool
+
+		lost := make(chan struct{})
+		baseCtx, cancelBase := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancelBase()
+		ctx, cancelCause := context.WithCancelCause(orchestrator.WithLock(baseCtx, lost))
+		defer cancelCause(nil)
+		podPolls := 0
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			write := func(code int, v any) {
+				w.WriteHeader(code)
+				_ = json.NewEncoder(w).Encode(v)
+			}
+			if r.Method == http.MethodPut {
+				switch r.URL.Path {
+				case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+					var dep appsv1.Deployment
+					_ = json.NewDecoder(r.Body).Decode(&dep)
+					if dep.Spec.Replicas != nil && *dep.Spec.Replicas == 0 {
+						events = append(events, "dep-scale-0")
+					}
+					write(200, dep)
+					return
+				case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/backup":
+					var cj batchv1.CronJob
+					_ = json.NewDecoder(r.Body).Decode(&cj)
+					liveBackup.Spec.Suspend = cj.Spec.Suspend
+					if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
+						backupSuspended = true
+						events = append(events, "cj-suspend-true")
+					} else {
+						backupSuspended = false
+						events = append(events, "cj-suspend-false")
+					}
+					write(200, liveBackup)
+					return
+				case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/already-paused",
+					"/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/unrelated":
+					otherCronUpdated = append(otherCronUpdated, r.URL.Path)
+					write(200, batchv1.CronJob{})
+					return
+				}
+			}
+			if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if meta, ok := body["metadata"].(map[string]any); ok {
+					if _, hasUID := meta["uid"]; !hasUID {
+						meta["uid"] = "uid-created"
+					}
+					if _, hasRV := meta["resourceVersion"]; !hasRV {
+						meta["resourceVersion"] = "2"
+					}
+				}
+				switch r.URL.Path {
+				case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+					if !backupSuspended {
+						t.Errorf("PVC patched while CronJob backup was not suspended")
+					}
+					if mode == "fail" {
+						events = append(events, "pvc-patch-fail")
+						write(500, apierrors.NewInternalError(context.DeadlineExceeded).Status())
+						return
+					}
+					pvcPatched = true
+					events = append(events, "pvc-patch")
+				case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/backup":
+					events = append(events, "cj-apply")
+				}
+				write(200, body)
+				return
+			}
+			switch r.URL.Path {
+			case "/api":
+				write(200, metav1.APIVersions{Versions: []string{"v1"}})
+			case "/api/v1":
+				write(200, metav1.APIResourceList{
+					GroupVersion: "v1",
+					APIResources: []metav1.APIResource{
+						{Name: "namespaces", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+						{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+						{Name: "secrets", Namespaced: true, Kind: "Secret", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+						{Name: "services", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+						{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+						{Name: "pods", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list"}},
+					},
+				})
+			case "/apis":
+				write(200, metav1.APIGroupList{
+					Groups: []metav1.APIGroup{
+						{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
+						{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
+						{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+						{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
+					},
+				})
+			case "/apis/apps/v1":
+				write(200, metav1.APIResourceList{
+					GroupVersion: "apps/v1",
+					APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}},
+				})
+			case "/apis/batch/v1":
+				write(200, metav1.APIResourceList{
+					GroupVersion: "batch/v1",
+					APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update", "delete"}}},
+				})
+			case "/apis/networking.k8s.io/v1":
+				write(200, metav1.APIResourceList{
+					GroupVersion: "networking.k8s.io/v1",
+					APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}},
+				})
+			case "/apis/storage.k8s.io/v1":
+				write(200, metav1.APIResourceList{
+					GroupVersion: "storage.k8s.io/v1",
+					APIResources: []metav1.APIResource{
+						{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
+						{Name: "csidrivers", Namespaced: false, Kind: "CSIDriver", Verbs: metav1.Verbs{"get", "list"}},
+					},
+				})
+			case "/api/v1/namespaces/acme-prod-shop":
+				write(200, corev1.Namespace{
+					TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+					ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", UID: "uid-ns", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+				})
+			case "/api/v1/namespaces/acme-prod-shop/configmaps/app-state":
+				write(200, corev1.ConfigMap{
+					TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+					ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+					Data:       map[string]string{"objects": "PersistentVolumeClaim/data\nDeployment.apps/web\nCronJob.batch/backup\nCronJob.batch/unrelated\n"},
+				})
+			case "/api/v1/namespaces/acme-prod-shop/configmaps":
+				write(200, corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: []corev1.ConfigMap{
+					{ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())}},
+				}})
+			case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs":
+				write(200, batchv1.CronJobList{
+					TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "CronJobList"},
+					Items:    []batchv1.CronJob{liveBackup, liveAlreadyPaused, liveUnrelated},
+				})
+			case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/backup":
+				write(200, liveBackup)
+			case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/unrelated":
+				write(200, liveUnrelated)
+			case "/apis/apps/v1/namespaces/acme-prod-shop/replicasets":
+				write(200, appsv1.ReplicaSetList{})
+			case "/apis/apps/v1/namespaces/acme-prod-shop/statefulsets":
+				write(200, appsv1.StatefulSetList{})
+			case "/apis/apps/v1/namespaces/acme-prod-shop/daemonsets":
+				write(200, appsv1.DaemonSetList{})
+			case "/apis/batch/v1/namespaces/acme-prod-shop/jobs":
+				write(200, batchv1.JobList{})
+			case "/api/v1/namespaces/acme-prod-shop/replicationcontrollers":
+				write(200, corev1.ReplicationControllerList{})
+			case "/api/v1/namespaces/acme-prod-shop/secrets":
+				write(200, corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}})
+			case "/api/v1/namespaces/acme-prod-shop/services":
+				write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
+			case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
+				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
+				write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{existingPVC}})
+			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+				pvc := existingPVC
+				pvc.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"}
+				pvc.UID = "uid-pvc"
+				pvc.ResourceVersion = "1"
+				if pvcPatched {
+					pvc.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("20Gi")}
+				}
+				write(200, pvc)
+			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments":
+				dep := appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "1", Generation: 1},
+					Spec: appsv1.DeploymentSpec{
+						Replicas: ptr.To(int32(1)),
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")},
+							Spec: corev1.PodSpec{
+								Volumes: []corev1.Volume{{
+									Name:         "data",
+									VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+								}},
+							},
+						},
+					},
+					Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+				}
+				write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: []appsv1.Deployment{dep}})
+			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+				write(200, appsv1.Deployment{
+					TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "2", Generation: 1},
+					Spec: appsv1.DeploymentSpec{
+						Replicas: ptr.To(int32(1)),
+						Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")}},
+					},
+					Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+				})
+			case "/api/v1/namespaces/acme-prod-shop/pods":
+				if mode == "lock-lost" {
+					podPolls++
+					if podPolls == 1 {
+						close(lost)
+						cancelCause(orchestrator.ErrLockLost)
+					}
+					write(200, corev1.PodList{Items: []corev1.Pod{{
+						ObjectMeta: metav1.ObjectMeta{Name: "backup-123", Namespace: "acme-prod-shop"},
+						Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+							Name:         "data",
+							VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+						}}},
+						Status: corev1.PodStatus{Phase: corev1.PodRunning},
+					}}})
+					return
+				}
+				if !pvcPatched {
+					write(200, corev1.PodList{})
+					return
+				}
+				write(200, corev1.PodList{Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web")},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", Ready: true}}},
+				}}})
+			case "/apis/storage.k8s.io/v1/volumeattachments":
+				write(200, storagev1.VolumeAttachmentList{})
+			case "/apis/storage.k8s.io/v1/storageclasses":
+				write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "synth-std",
+						Labels: map[string]string{
+							managedByLabel:      managedByValue,
+							storageLabel:        synthProviderName,
+							storageBackendLabel: "synth-std",
+						},
+					},
+					Parameters: map[string]string{"tier": "std"},
+				}}})
+			case "/apis/storage.k8s.io/v1/csidrivers/" + synthCSIDriverName:
+				write(200, storagev1.CSIDriver{
+					ObjectMeta: metav1.ObjectMeta{Name: synthCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}},
+				})
+			case "/api/v1/namespaces/kube-system/secrets/" + synthSecretName:
+				write(200, corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: synthSecretName, Namespace: csiNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}, Annotations: map[string]string{secretHashAnnotation: hash}},
+					Data:       map[string][]byte{"access_key": []byte("ak-cj"), "secret_key": []byte("sk-cj")},
+				})
+			case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(synthProviderName):
+				write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(synthProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+			case "/apis/apps/v1/namespaces/kube-system/statefulsets/" + synthControllerName:
+				cp := synthSTS.DeepCopy()
+				cp.SetGeneration(1)
+				cp.Object["status"] = map[string]any{
+					"observedGeneration": int64(1),
+					"replicas":           int64(1),
+					"updatedReplicas":    int64(1),
+					"readyReplicas":      int64(1),
+					"currentRevision":    "rev-1",
+					"updateRevision":     "rev-1",
+				}
+				write(200, cp.Object)
+			case "/apis/apps/v1/namespaces/kube-system/daemonsets/" + synthNodeName:
+				cp := synthDS.DeepCopy()
+				cp.SetGeneration(1)
+				cp.Object["status"] = map[string]any{
+					"observedGeneration":     int64(1),
+					"desiredNumberScheduled": int64(1),
+					"updatedNumberScheduled": int64(1),
+					"numberReady":            int64(1),
+				}
+				write(200, cp.Object)
+			case "/api/v1/namespaces/kube-system/pods":
+				write(200, corev1.PodList{})
+			case "/api/v1/persistentvolumeclaims":
+				write(200, corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{existingPVC}})
+			case "/api/v1/persistentvolumes":
+				write(200, corev1.PersistentVolumeList{})
+			default:
+				write(404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		b, err := New(&rest.Config{
+			Host:          srv.URL,
+			QPS:           100,
+			Burst:         100,
+			ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.drivers = []storageDriver{localStorageDriver{}, drv}
+
+		a, err := b.connect(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.pollInterval = 5 * time.Millisecond
+		a.rollbackBudget = 200 * time.Millisecond
+		space, own, err := parsed(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := a.plan(ctx, app, space, own, b.storageDrivers())
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+
+		var progress []orchestrator.Progress
+		deployErr := a.deployPlanned(ctx, app, space, own, p, b.storageDrivers(), func(ev orchestrator.Progress) {
+			progress = append(progress, ev)
+		})
+
+		if len(otherCronUpdated) != 0 {
+			t.Errorf("unexpectedly updated already-paused or unrelated CronJobs: %v", otherCronUpdated)
+		}
+
+		switch mode {
+		case "success":
+			if deployErr != nil {
+				t.Fatalf("deployPlanned: %v", deployErr)
+			}
+			want := []string{"dep-scale-0", "cj-suspend-true", "pvc-patch", "cj-apply", "cj-suspend-false"}
+			if !slices.Equal(events, want) {
+				t.Errorf("events = %v, want %v", events, want)
+			}
+			if liveBackup.Spec.Suspend == nil || *liveBackup.Spec.Suspend {
+				t.Errorf("backup CronJob suspend after success = %v, want false", liveBackup.Spec.Suspend)
+			}
+		case "fail":
+			if deployErr == nil {
+				t.Fatal("deployPlanned succeeded despite PVC patch failure")
+			}
+			want := []string{"dep-scale-0", "cj-suspend-true", "pvc-patch-fail", "cj-suspend-false"}
+			if !slices.Equal(events, want) {
+				t.Errorf("events = %v, want %v", events, want)
+			}
+			if liveBackup.Spec.Suspend == nil || *liveBackup.Spec.Suspend {
+				t.Errorf("backup CronJob suspend after rollback = %v, want false", liveBackup.Spec.Suspend)
+			}
+			if !slices.ContainsFunc(progress, func(ev orchestrator.Progress) bool {
+				return ev.Step == orchestrator.Applying && ev.Item == "data" && ev.Outcome == orchestrator.Failed
+			}) {
+				t.Errorf("missing Failed progress for volume item on error: %+v", progress)
+			}
+		case "lock-lost":
+			if deployErr == nil {
+				t.Fatal("deployPlanned succeeded despite lock loss")
+			}
+			want := []string{"dep-scale-0", "cj-suspend-true"}
+			if !slices.Equal(events, want) {
+				t.Errorf("events on lock loss = %v, want %v (must skip rollback restore)", events, want)
+			}
+			if liveBackup.Spec.Suspend == nil || !*liveBackup.Spec.Suspend {
+				t.Errorf("backup CronJob was mutated during rollback despite lock loss")
+			}
+			if !slices.ContainsFunc(progress, func(ev orchestrator.Progress) bool {
+				return ev.Step == orchestrator.Applying && ev.Item == "data" && ev.Outcome == orchestrator.Failed
+			}) {
+				t.Errorf("missing Failed progress for volume item on lock loss: %+v", progress)
+			}
+		}
+	}
+
+	t.Run("success suspends before resize and restores on commit", func(t *testing.T) {
+		t.Parallel()
+		runScenario(t, "success")
+	})
+	t.Run("failure restores suspend during rollback", func(t *testing.T) {
+		t.Parallel()
+		runScenario(t, "fail")
+	})
+	t.Run("lock loss skips rollback restore", func(t *testing.T) {
+		t.Parallel()
+		runScenario(t, "lock-lost")
+	})
+}
+
+func TestDeployOfflineResizeRecoveryUnsuspendsCronJob(t *testing.T) {
+	t.Parallel()
+	drv := syntheticSTSDriver{resizeMode: model.ResizeOffline}
+	creds := map[string]string{"access_key": "ak", "secret_key": "sk"}
+	hash := model.StorageSecretHash(creds)
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{{
+			Name: "web", Image: "nginx:1", Replicas: 1,
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+		}},
+		Cron: []model.Cron{{
+			Name: "backup", Image: "backup:1", Schedule: "0 * * * *",
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+		}},
+		VolumeSpecs: []model.VolumeSpec{{
+			Name: "data", Storage: "synth-std", SizeRaw: "20Gi", SizeBytes: 20 << 30,
+		}},
+	}
+	synthPlan, err := drv.BuildCSIPlan(model.StorageProvider{
+		Name: synthProviderName, Version: "v1.0.0", SecretHash: hash, Credentials: creds,
+		Backends: []model.StorageBackend{{Name: "synth-std", Options: map[string]string{"tier": "std"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synthSTS, synthDS *unstructured.Unstructured
+	for _, o := range synthPlan.Objects {
+		if o.GetKind() == "StatefulSet" {
+			synthSTS = o.DeepCopy()
+		} else if o.GetKind() == "DaemonSet" {
+			synthDS = o.DeepCopy()
+		}
+	}
+
+	var mu sync.Mutex
+	liveBackup := batchv1.CronJob{
+		TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "CronJob"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "backup", Namespace: "acme-prod-shop", UID: "uid-cj-backup", ResourceVersion: "1",
+			Labels: cronLabels(app.Ref(), "backup"),
+		},
+		Spec: batchv1.CronJobSpec{
+			Schedule: "0 * * * *",
+			Suspend:  ptr.To(false),
+			JobTemplate: batchv1.JobTemplateSpec{
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{
+								Name:         "data",
+								VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	livePVC := corev1.PersistentVolumeClaim{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", UID: "uid-pvc", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			StorageClassName: ptr.To("synth-std"),
+			VolumeName:       "pv-1",
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{
+			Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+		},
+	}
+
+	lost := make(chan struct{})
+	baseCtx, cancelBase := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelBase()
+	ctx1, cancel1 := context.WithCancelCause(orchestrator.WithLock(baseCtx, lost))
+	defer cancel1(nil)
+	runNum := 1
+	pvcPatched := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		write := func(code int, v any) {
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		if r.Method == http.MethodPut {
+			switch r.URL.Path {
+			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+				var dep appsv1.Deployment
+				_ = json.NewDecoder(r.Body).Decode(&dep)
+				write(200, dep)
+				return
+			case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/backup":
+				var cj batchv1.CronJob
+				_ = json.NewDecoder(r.Body).Decode(&cj)
+				liveBackup.Spec.Suspend = cj.Spec.Suspend
+				write(200, liveBackup)
+				return
+			}
+		}
+		if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if m, ok := body["metadata"].(map[string]any); ok {
+				if _, hasUID := m["uid"]; !hasUID {
+					m["uid"] = "uid-created"
+				}
+				if _, hasRV := m["resourceVersion"]; !hasRV {
+					m["resourceVersion"] = "2"
+				}
+			}
+			switch r.URL.Path {
+			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+				pvcPatched = true
+				livePVC.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("20Gi")
+				livePVC.Status.Capacity[corev1.ResourceStorage] = resource.MustParse("20Gi")
+			case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/backup":
+				if spec, ok := body["spec"].(map[string]any); ok {
+					if v, has := spec["suspend"]; has {
+						if b, ok := v.(bool); ok {
+							liveBackup.Spec.Suspend = ptr.To(b)
+						}
+					}
+				}
+			}
+			write(200, body)
+			return
+		}
+		switch r.URL.Path {
+		case "/api":
+			write(200, metav1.APIVersions{Versions: []string{"v1"}})
+		case "/api/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
+				{Name: "namespaces", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "secrets", Namespaced: true, Kind: "Secret", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "services", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "pods", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list"}},
+			}})
+		case "/apis":
+			write(200, metav1.APIGroupList{Groups: []metav1.APIGroup{
+				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
+				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
+				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
+			}})
+		case "/apis/apps/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
+		case "/apis/batch/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update", "delete"}}}})
+		case "/apis/networking.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+		case "/apis/storage.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
+				{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
+				{Name: "csidrivers", Namespaced: false, Kind: "CSIDriver", Verbs: metav1.Verbs{"get", "list"}},
+			}})
+		case "/api/v1/namespaces/acme-prod-shop":
+			write(200, corev1.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", UID: "uid-ns", ResourceVersion: "1", Labels: appLabels(app.Ref())}})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps/app-state":
+			write(200, corev1.ConfigMap{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}, ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: appLabels(app.Ref())}, Data: map[string]string{"objects": "PersistentVolumeClaim/data\nDeployment.apps/web\nCronJob.batch/backup\n"}})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps":
+			write(200, corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: []corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())}}}})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs":
+			write(200, batchv1.CronJobList{TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "CronJobList"}, Items: []batchv1.CronJob{liveBackup}})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/backup":
+			write(200, liveBackup)
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments":
+			dep := appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "1", Generation: 1},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To(int32(1)),
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")},
+						Spec:       corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}},
+					},
+				},
+				Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			}
+			write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: []appsv1.Deployment{dep}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+			write(200, appsv1.Deployment{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "2", Generation: 1},
+				Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(1)), Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")}}},
+				Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			})
+		case "/api/v1/namespaces/acme-prod-shop/pods":
+			if runNum == 1 {
+				select {
+				case <-lost:
+				default:
+					close(lost)
+					cancel1(orchestrator.ErrLockLost)
+				}
+				write(200, corev1.PodList{Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "web-old", Namespace: "acme-prod-shop"},
+					Spec:       corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+				}}})
+				return
+			}
+			if !pvcPatched {
+				write(200, corev1.PodList{})
+				return
+			}
+			write(200, corev1.PodList{Items: []corev1.Pod{{
+				ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web")},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", Ready: true}}},
+			}}})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{livePVC}})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+			write(200, livePVC)
+		case "/apis/apps/v1/namespaces/acme-prod-shop/replicasets":
+			write(200, appsv1.ReplicaSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/statefulsets":
+			write(200, appsv1.StatefulSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/daemonsets":
+			write(200, appsv1.DaemonSetList{})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/jobs":
+			write(200, batchv1.JobList{})
+		case "/api/v1/namespaces/acme-prod-shop/replicationcontrollers":
+			write(200, corev1.ReplicationControllerList{})
+		case "/api/v1/namespaces/acme-prod-shop/secrets":
+			write(200, corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}})
+		case "/api/v1/namespaces/acme-prod-shop/services":
+			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
+		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
+			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/storage.k8s.io/v1/volumeattachments":
+			write(200, storagev1.VolumeAttachmentList{})
+		case "/apis/storage.k8s.io/v1/storageclasses":
+			write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
+				ObjectMeta: metav1.ObjectMeta{Name: "synth-std", Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName, storageBackendLabel: "synth-std"}},
+				Parameters: map[string]string{"tier": "std"},
+			}}})
+		case "/apis/storage.k8s.io/v1/csidrivers/" + synthCSIDriverName:
+			write(200, storagev1.CSIDriver{ObjectMeta: metav1.ObjectMeta{Name: synthCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/api/v1/namespaces/kube-system/secrets/" + synthSecretName:
+			write(200, corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: synthSecretName, Namespace: csiNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}, Annotations: map[string]string{secretHashAnnotation: hash}}, Data: map[string][]byte{"access_key": []byte("ak"), "secret_key": []byte("sk")}})
+		case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(synthProviderName):
+			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(synthProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/apis/apps/v1/namespaces/kube-system/statefulsets/" + synthControllerName:
+			cp := synthSTS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "replicas": int64(1), "updatedReplicas": int64(1), "readyReplicas": int64(1), "currentRevision": "rev-1", "updateRevision": "rev-1"}
+			write(200, cp.Object)
+		case "/apis/apps/v1/namespaces/kube-system/daemonsets/" + synthNodeName:
+			cp := synthDS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "desiredNumberScheduled": int64(1), "updatedNumberScheduled": int64(1), "numberReady": int64(1)}
+			write(200, cp.Object)
+		case "/api/v1/namespaces/kube-system/pods":
+			write(200, corev1.PodList{})
+		case "/api/v1/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{livePVC}})
+		case "/api/v1/persistentvolumes":
+			write(200, corev1.PersistentVolumeList{})
+		default:
+			write(404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	b, err := New(&rest.Config{Host: srv.URL, QPS: 100, Burst: 100, ContentConfig: rest.ContentConfig{ContentType: "application/json"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.drivers = []storageDriver{localStorageDriver{}, drv}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.pollInterval = 5 * time.Millisecond
+	a.rollbackBudget = 200 * time.Millisecond
+
+	space, own, err := parsed(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := a.plan(ctx1, app, space, own, b.storageDrivers())
+	if err != nil {
+		t.Fatalf("plan 1: %v", err)
+	}
+	if err := a.deployPlanned(ctx1, app, space, own, p1, b.storageDrivers(), nil); err == nil {
+		t.Fatal("run 1 unexpectedly succeeded despite lock loss")
+	}
+
+	mu.Lock()
+	runNum = 2
+	mu.Unlock()
+	space2, own2, err := parsed(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := a.plan(baseCtx, app, space2, own2, b.storageDrivers())
+	if err != nil {
+		t.Fatalf("plan 2: %v", err)
+	}
+	if err := a.deployPlanned(baseCtx, app, space2, own2, p2, b.storageDrivers(), nil); err != nil {
+		t.Fatalf("recovery deploy failed: %v", err)
+	}
+
+	mu.Lock()
+	stillSuspended := liveBackup.Spec.Suspend != nil && *liveBackup.Spec.Suspend
+	mu.Unlock()
+	if stillSuspended {
+		t.Error("CronJob/backup remained suspended after recovery Deploy succeeded")
+	}
+}
+
+func TestDeployOfflineResizeRollbackRestoresRemovedDeployment(t *testing.T) {
+	t.Parallel()
+	drv := syntheticSTSDriver{resizeMode: model.ResizeOffline}
+	creds := map[string]string{"access_key": "ak", "secret_key": "sk"}
+	hash := model.StorageSecretHash(creds)
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{{
+			Name: "web", Image: "nginx:2", Replicas: 1,
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+		}},
+		VolumeSpecs: []model.VolumeSpec{{
+			Name: "data", Storage: "synth-std", SizeRaw: "20Gi", SizeBytes: 20 << 30,
+		}},
+	}
+	synthPlan, err := drv.BuildCSIPlan(model.StorageProvider{
+		Name: synthProviderName, Version: "v1.0.0", SecretHash: hash, Credentials: creds,
+		Backends: []model.StorageBackend{{Name: "synth-std", Options: map[string]string{"tier": "std"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synthSTS, synthDS *unstructured.Unstructured
+	for _, o := range synthPlan.Objects {
+		if o.GetKind() == "StatefulSet" {
+			synthSTS = o.DeepCopy()
+		} else if o.GetKind() == "DaemonSet" {
+			synthDS = o.DeepCopy()
+		}
+	}
+
+	var mu sync.Mutex
+	workerReplicas := int32(2)
+	webReplicas := int32(1)
+	existingPVC := corev1.PersistentVolumeClaim{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", UID: "uid-pvc", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			StorageClassName: ptr.To("synth-std"),
+			VolumeName:       "pv-1",
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
+	}
+
+	makeDep := func(name string, reps int32) appsv1.Deployment {
+		return appsv1.Deployment{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), name), UID: types.UID("uid-" + name), ResourceVersion: "1", Generation: 1},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: ptr.To(reps),
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), name)},
+					Spec:       corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}},
+				},
+			},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: reps, UpdatedReplicas: reps, ReadyReplicas: reps, AvailableReplicas: reps},
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		write := func(code int, v any) {
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		if r.Method == http.MethodPut {
+			var dep appsv1.Deployment
+			_ = json.NewDecoder(r.Body).Decode(&dep)
+			if r.URL.Path == "/apis/apps/v1/namespaces/acme-prod-shop/deployments/worker" && dep.Spec.Replicas != nil {
+				workerReplicas = *dep.Spec.Replicas
+			}
+			if r.URL.Path == "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web" && dep.Spec.Replicas != nil {
+				webReplicas = *dep.Spec.Replicas
+			}
+			write(200, dep)
+			return
+		}
+		if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if m, ok := body["metadata"].(map[string]any); ok {
+				if _, hasUID := m["uid"]; !hasUID {
+					m["uid"] = "uid-created"
+				}
+				if _, hasRV := m["resourceVersion"]; !hasRV {
+					m["resourceVersion"] = "2"
+				}
+			}
+			if r.URL.Path == "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data" {
+				write(500, apierrors.NewInternalError(context.DeadlineExceeded).Status())
+				return
+			}
+			if r.URL.Path == "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web" {
+				if spec, ok := body["spec"].(map[string]any); ok {
+					if v, ok := spec["replicas"].(float64); ok {
+						webReplicas = int32(v)
+					}
+				}
+			}
+			if r.URL.Path == "/apis/apps/v1/namespaces/acme-prod-shop/deployments/worker" {
+				if spec, ok := body["spec"].(map[string]any); ok {
+					if v, ok := spec["replicas"].(float64); ok {
+						workerReplicas = int32(v)
+					}
+				}
+			}
+			write(200, body)
+			return
+		}
+		switch r.URL.Path {
+		case "/api":
+			write(200, metav1.APIVersions{Versions: []string{"v1"}})
+		case "/api/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
+				{Name: "namespaces", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "secrets", Namespaced: true, Kind: "Secret", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "services", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "pods", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list"}},
+			}})
+		case "/apis":
+			write(200, metav1.APIGroupList{Groups: []metav1.APIGroup{
+				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
+				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
+				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
+			}})
+		case "/apis/apps/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
+		case "/apis/batch/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
+		case "/apis/networking.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+		case "/apis/storage.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
+				{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
+				{Name: "csidrivers", Namespaced: false, Kind: "CSIDriver", Verbs: metav1.Verbs{"get", "list"}},
+			}})
+		case "/api/v1/namespaces/acme-prod-shop":
+			write(200, corev1.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", UID: "uid-ns", ResourceVersion: "1", Labels: appLabels(app.Ref())}})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps/app-state":
+			write(200, corev1.ConfigMap{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}, ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: appLabels(app.Ref())}, Data: map[string]string{"objects": "PersistentVolumeClaim/data\nDeployment.apps/web\nDeployment.apps/worker\n"}})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps":
+			write(200, corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: []corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())}}}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments":
+			write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: []appsv1.Deployment{makeDep("web", webReplicas), makeDep("worker", workerReplicas)}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+			write(200, makeDep("web", webReplicas))
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/worker":
+			write(200, makeDep("worker", workerReplicas))
+		case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs":
+			write(200, batchv1.CronJobList{})
+		case "/api/v1/namespaces/acme-prod-shop/pods":
+			write(200, corev1.PodList{})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{existingPVC}})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+			write(200, existingPVC)
+		case "/api/v1/namespaces/acme-prod-shop/secrets":
+			write(200, corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}})
+		case "/api/v1/namespaces/acme-prod-shop/services":
+			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
+		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
+			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/storage.k8s.io/v1/volumeattachments":
+			write(200, storagev1.VolumeAttachmentList{})
+		case "/apis/storage.k8s.io/v1/storageclasses":
+			write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
+				ObjectMeta: metav1.ObjectMeta{Name: "synth-std", Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName, storageBackendLabel: "synth-std"}},
+				Parameters: map[string]string{"tier": "std"},
+			}}})
+		case "/apis/storage.k8s.io/v1/csidrivers/" + synthCSIDriverName:
+			write(200, storagev1.CSIDriver{ObjectMeta: metav1.ObjectMeta{Name: synthCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/api/v1/namespaces/kube-system/secrets/" + synthSecretName:
+			write(200, corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: synthSecretName, Namespace: csiNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}, Annotations: map[string]string{secretHashAnnotation: hash}}, Data: map[string][]byte{"access_key": []byte("ak"), "secret_key": []byte("sk")}})
+		case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(synthProviderName):
+			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(synthProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/apis/apps/v1/namespaces/kube-system/statefulsets/" + synthControllerName:
+			cp := synthSTS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "replicas": int64(1), "updatedReplicas": int64(1), "readyReplicas": int64(1), "currentRevision": "rev-1", "updateRevision": "rev-1"}
+			write(200, cp.Object)
+		case "/apis/apps/v1/namespaces/kube-system/daemonsets/" + synthNodeName:
+			cp := synthDS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "desiredNumberScheduled": int64(1), "updatedNumberScheduled": int64(1), "numberReady": int64(1)}
+			write(200, cp.Object)
+		case "/api/v1/namespaces/kube-system/pods":
+			write(200, corev1.PodList{})
+		case "/api/v1/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{existingPVC}})
+		case "/api/v1/persistentvolumes":
+			write(200, corev1.PersistentVolumeList{})
+		default:
+			write(404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	b, err := New(&rest.Config{Host: srv.URL, QPS: 100, Burst: 100, ContentConfig: rest.ContentConfig{ContentType: "application/json"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.drivers = []storageDriver{localStorageDriver{}, drv}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.pollInterval = 5 * time.Millisecond
+	a.rollbackBudget = 200 * time.Millisecond
+
+	space, own, err := parsed(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := a.plan(t.Context(), app, space, own, b.storageDrivers())
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if err := a.deployPlanned(t.Context(), app, space, own, p, b.storageDrivers(), nil); err == nil {
+		t.Fatal("deployPlanned unexpectedly succeeded despite PVC patch 500")
+	}
+
+	mu.Lock()
+	gotWorker := workerReplicas
+	gotWeb := webReplicas
+	mu.Unlock()
+	if gotWeb != 1 {
+		t.Errorf("Deployment/web replicas after rollback = %d, want 1", gotWeb)
+	}
+	if gotWorker != 2 {
+		t.Errorf("Deployment/worker (removed in failed app.yaml) replicas after rollback = %d, want 2", gotWorker)
+	}
+}
+
+func TestDeployOfflineResizeRefreshesNewlyBoundPVBeforeDetachAndExpansionWait(t *testing.T) {
+	t.Parallel()
+	drv := syntheticSTSDriver{resizeMode: model.ResizeOffline}
+	creds := map[string]string{"access_key": "ak", "secret_key": "sk"}
+	hash := model.StorageSecretHash(creds)
+	app := makeVolumeApp("synth-std", "20Gi", model.StrategyDefault)
+
+	synthPlan, err := drv.BuildCSIPlan(model.StorageProvider{
+		Name: synthProviderName, Version: "v1.0.0", SecretHash: hash, Credentials: creds,
+		Backends: []model.StorageBackend{{Name: "synth-std", Options: map[string]string{"tier": "std"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synthSTS, synthDS *unstructured.Unstructured
+	for _, o := range synthPlan.Objects {
+		if o.GetKind() == "StatefulSet" {
+			synthSTS = o.DeepCopy()
+		} else if o.GetKind() == "DaemonSet" {
+			synthDS = o.DeepCopy()
+		}
+	}
+
+	var mu sync.Mutex
+	bound := false
+	vaPolls := 0
+	vaPresent := true
+	pvcPatched := false
+	pvcExpandPolls := 0
+	pvcExpanded := false
+	pvcPatchedWhileAttached := false
+	depResumedBeforeExpansion := false
+
+	getPVC := func() corev1.PersistentVolumeClaim {
+		volName := ""
+		if bound {
+			volName = "pv-late-1"
+		}
+		capQty := resource.MustParse("10Gi")
+		if pvcExpanded {
+			capQty = resource.MustParse("20Gi")
+		}
+		return corev1.PersistentVolumeClaim{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
+			ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", UID: "uid-pvc", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: ptr.To("synth-std"),
+				VolumeName:       volName,
+				Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{
+				Capacity: corev1.ResourceList{corev1.ResourceStorage: capQty},
+			},
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		write := func(code int, v any) {
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		if r.Method == http.MethodPut {
+			var dep appsv1.Deployment
+			_ = json.NewDecoder(r.Body).Decode(&dep)
+			write(200, dep)
+			return
+		}
+		if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if m, ok := body["metadata"].(map[string]any); ok {
+				if _, hasUID := m["uid"]; !hasUID {
+					m["uid"] = "uid-created"
+				}
+				if _, hasRV := m["resourceVersion"]; !hasRV {
+					m["resourceVersion"] = "2"
+				}
+			}
+			if r.URL.Path == "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data" {
+				if vaPresent {
+					pvcPatchedWhileAttached = true
+				}
+				pvcPatched = true
+			}
+			if r.URL.Path == "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web" && !pvcExpanded {
+				depResumedBeforeExpansion = true
+			}
+			write(200, body)
+			return
+		}
+		switch r.URL.Path {
+		case "/api":
+			write(200, metav1.APIVersions{Versions: []string{"v1"}})
+		case "/api/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
+				{Name: "namespaces", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "secrets", Namespaced: true, Kind: "Secret", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "services", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "pods", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list"}},
+			}})
+		case "/apis":
+			write(200, metav1.APIGroupList{Groups: []metav1.APIGroup{
+				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
+				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
+				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
+			}})
+		case "/apis/apps/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
+		case "/apis/batch/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list"}}}})
+		case "/apis/networking.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+		case "/apis/storage.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
+				{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
+				{Name: "csidrivers", Namespaced: false, Kind: "CSIDriver", Verbs: metav1.Verbs{"get", "list"}},
+			}})
+		case "/api/v1/namespaces/acme-prod-shop":
+			write(200, corev1.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", UID: "uid-ns", ResourceVersion: "1", Labels: appLabels(app.Ref())}})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps/app-state":
+			write(200, corev1.ConfigMap{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}, ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: appLabels(app.Ref())}, Data: map[string]string{"objects": "PersistentVolumeClaim/data\nDeployment.apps/web\n"}})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps":
+			write(200, corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: []corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())}}}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments":
+			dep := appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "1", Generation: 1},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To(int32(1)),
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")},
+						Spec:       corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}},
+					},
+				},
+				Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			}
+			write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: []appsv1.Deployment{dep}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+			write(200, appsv1.Deployment{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "2", Generation: 1},
+				Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(1)), Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")}}},
+				Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs":
+			write(200, batchv1.CronJobList{})
+		case "/api/v1/namespaces/acme-prod-shop/pods":
+			if pvcPatched {
+				write(200, corev1.PodList{Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web")},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", Ready: true}}},
+				}}})
+				return
+			}
+			write(200, corev1.PodList{})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{getPVC()}})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+			if pvcPatched {
+				pvcExpandPolls++
+				if pvcExpandPolls >= 2 {
+					pvcExpanded = true
+				}
+			}
+			write(200, getPVC())
+		case "/apis/apps/v1/namespaces/acme-prod-shop/replicasets":
+			write(200, appsv1.ReplicaSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/statefulsets":
+			write(200, appsv1.StatefulSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/daemonsets":
+			write(200, appsv1.DaemonSetList{})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/jobs":
+			write(200, batchv1.JobList{})
+		case "/api/v1/namespaces/acme-prod-shop/replicationcontrollers":
+			write(200, corev1.ReplicationControllerList{})
+		case "/api/v1/namespaces/acme-prod-shop/secrets":
+			write(200, corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}})
+		case "/api/v1/namespaces/acme-prod-shop/services":
+			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
+		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
+			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/storage.k8s.io/v1/volumeattachments":
+			if bound && vaPresent {
+				vaPolls++
+				if vaPolls >= 2 {
+					vaPresent = false
+				}
+			}
+			var items []storagev1.VolumeAttachment
+			if vaPresent {
+				items = append(items, storagev1.VolumeAttachment{
+					ObjectMeta: metav1.ObjectMeta{Name: "va-late"},
+					Spec:       storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: ptr.To("pv-late-1")}},
+				})
+			}
+			write(200, storagev1.VolumeAttachmentList{Items: items})
+		case "/apis/storage.k8s.io/v1/storageclasses":
+			write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
+				ObjectMeta: metav1.ObjectMeta{Name: "synth-std", Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName, storageBackendLabel: "synth-std"}},
+				Parameters: map[string]string{"tier": "std"},
+			}}})
+		case "/apis/storage.k8s.io/v1/csidrivers/" + synthCSIDriverName:
+			write(200, storagev1.CSIDriver{ObjectMeta: metav1.ObjectMeta{Name: synthCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/api/v1/namespaces/kube-system/secrets/" + synthSecretName:
+			write(200, corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: synthSecretName, Namespace: csiNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}, Annotations: map[string]string{secretHashAnnotation: hash}}, Data: map[string][]byte{"access_key": []byte("ak"), "secret_key": []byte("sk")}})
+		case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(synthProviderName):
+			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(synthProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/apis/apps/v1/namespaces/kube-system/statefulsets/" + synthControllerName:
+			cp := synthSTS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "replicas": int64(1), "updatedReplicas": int64(1), "readyReplicas": int64(1), "currentRevision": "rev-1", "updateRevision": "rev-1"}
+			write(200, cp.Object)
+		case "/apis/apps/v1/namespaces/kube-system/daemonsets/" + synthNodeName:
+			cp := synthDS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "desiredNumberScheduled": int64(1), "updatedNumberScheduled": int64(1), "numberReady": int64(1)}
+			write(200, cp.Object)
+		case "/api/v1/namespaces/kube-system/pods":
+			write(200, corev1.PodList{})
+		case "/api/v1/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{getPVC()}})
+		case "/api/v1/persistentvolumes":
+			write(200, corev1.PersistentVolumeList{})
+		default:
+			write(404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	b, err := New(&rest.Config{Host: srv.URL, QPS: 100, Burst: 100, ContentConfig: rest.ContentConfig{ContentType: "application/json"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.drivers = []storageDriver{localStorageDriver{}, drv}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.pollInterval = 5 * time.Millisecond
+	a.rollbackBudget = 100 * time.Millisecond
+
+	space, own, err := parsed(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := a.plan(t.Context(), app, space, own, b.storageDrivers())
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+
+	mu.Lock()
+	bound = true
+	mu.Unlock()
+
+	if err := a.deployPlanned(t.Context(), app, space, own, p, b.storageDrivers(), nil); err != nil {
+		t.Fatalf("deployPlanned: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if pvcPatchedWhileAttached {
+		t.Error("PVC was patched while VolumeAttachment for newly bound pv-late-1 was still attached")
+	}
+	if depResumedBeforeExpansion {
+		t.Error("Deployment resumed without waiting for newly bound pv-late-1 offline expansion")
+	}
+	if vaPolls < 2 {
+		t.Errorf("vaPolls = %d, want >= 2", vaPolls)
+	}
+	if pvcExpandPolls < 2 {
+		t.Errorf("pvcExpandPolls = %d, want >= 2", pvcExpandPolls)
+	}
+}
+
+func TestDeployOfflineResizeIgnoresStaleFileSystemResizePending(t *testing.T) {
+	t.Parallel()
+	runCase := func(t *testing.T, withAllocatedResources bool) {
+		t.Helper()
+		drv := syntheticSTSDriver{resizeMode: model.ResizeOffline}
+		creds := map[string]string{"access_key": "ak", "secret_key": "sk"}
+		hash := model.StorageSecretHash(creds)
+		app := makeVolumeApp("synth-std", "30Gi", model.StrategyDefault)
+
+		synthPlan, err := drv.BuildCSIPlan(model.StorageProvider{
+			Name: synthProviderName, Version: "v1.0.0", SecretHash: hash, Credentials: creds,
+			Backends: []model.StorageBackend{{Name: "synth-std", Options: map[string]string{"tier": "std"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var synthSTS, synthDS *unstructured.Unstructured
+		for _, o := range synthPlan.Objects {
+			if o.GetKind() == "StatefulSet" {
+				synthSTS = o.DeepCopy()
+			} else if o.GetKind() == "DaemonSet" {
+				synthDS = o.DeepCopy()
+			}
+		}
+
+		makeExistingPVC := func(expanded bool) corev1.PersistentVolumeClaim {
+			pvc := corev1.PersistentVolumeClaim{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
+				ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", UID: "uid-pvc", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					StorageClassName: ptr.To("synth-std"),
+					VolumeName:       "pv-1",
+					Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("20Gi")}},
+				},
+				Status: corev1.PersistentVolumeClaimStatus{
+					Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+					Conditions: []corev1.PersistentVolumeClaimCondition{{
+						Type:   corev1.PersistentVolumeClaimFileSystemResizePending,
+						Status: corev1.ConditionTrue,
+					}},
+				},
+			}
+			if withAllocatedResources {
+				alloc := "20Gi"
+				if expanded {
+					alloc = "30Gi"
+				}
+				pvc.Status.AllocatedResources = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(alloc)}
+			} else if expanded {
+				pvc.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("30Gi")}
+			}
+			return pvc
+		}
+
+		var mu sync.Mutex
+		pvcPatched := false
+		expandPolls := 0
+		expanded := false
+		resumedBeforeExpanded := false
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			write := func(code int, v any) {
+				w.WriteHeader(code)
+				_ = json.NewEncoder(w).Encode(v)
+			}
+			if r.Method == http.MethodPut {
+				var dep appsv1.Deployment
+				_ = json.NewDecoder(r.Body).Decode(&dep)
+				write(200, dep)
+				return
+			}
+			if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if m, ok := body["metadata"].(map[string]any); ok {
+					if _, hasUID := m["uid"]; !hasUID {
+						m["uid"] = "uid-created"
+					}
+					if _, hasRV := m["resourceVersion"]; !hasRV {
+						m["resourceVersion"] = "2"
+					}
+				}
+				if r.URL.Path == "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data" {
+					pvcPatched = true
+				}
+				if r.URL.Path == "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web" && !expanded {
+					resumedBeforeExpanded = true
+				}
+				write(200, body)
+				return
+			}
+			switch r.URL.Path {
+			case "/api":
+				write(200, metav1.APIVersions{Versions: []string{"v1"}})
+			case "/api/v1":
+				write(200, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
+					{Name: "namespaces", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "secrets", Namespaced: true, Kind: "Secret", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "services", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+					{Name: "pods", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list"}},
+				}})
+			case "/apis":
+				write(200, metav1.APIGroupList{Groups: []metav1.APIGroup{
+					{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
+					{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
+					{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+					{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
+				}})
+			case "/apis/apps/v1":
+				write(200, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
+			case "/apis/batch/v1":
+				write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list"}}}})
+			case "/apis/networking.k8s.io/v1":
+				write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+			case "/apis/storage.k8s.io/v1":
+				write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
+					{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
+					{Name: "csidrivers", Namespaced: false, Kind: "CSIDriver", Verbs: metav1.Verbs{"get", "list"}},
+				}})
+			case "/api/v1/namespaces/acme-prod-shop":
+				write(200, corev1.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", UID: "uid-ns", ResourceVersion: "1", Labels: appLabels(app.Ref())}})
+			case "/api/v1/namespaces/acme-prod-shop/configmaps/app-state":
+				write(200, corev1.ConfigMap{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}, ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: appLabels(app.Ref())}, Data: map[string]string{"objects": "PersistentVolumeClaim/data\nDeployment.apps/web\n"}})
+			case "/api/v1/namespaces/acme-prod-shop/configmaps":
+				write(200, corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: []corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())}}}})
+			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments":
+				dep := appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "1", Generation: 1},
+					Spec: appsv1.DeploymentSpec{
+						Replicas: ptr.To(int32(1)),
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")},
+							Spec:       corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}},
+						},
+					},
+					Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+				}
+				write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: []appsv1.Deployment{dep}})
+			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+				write(200, appsv1.Deployment{
+					TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+					ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "2", Generation: 1},
+					Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(1)), Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")}}},
+					Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+				})
+			case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs":
+				write(200, batchv1.CronJobList{})
+			case "/api/v1/namespaces/acme-prod-shop/pods":
+				if pvcPatched {
+					write(200, corev1.PodList{Items: []corev1.Pod{{
+						ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web")},
+						Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", Ready: true}}},
+					}}})
+					return
+				}
+				write(200, corev1.PodList{})
+			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
+				write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{makeExistingPVC(expanded)}})
+			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+				if pvcPatched {
+					expandPolls++
+					if expandPolls >= 3 {
+						expanded = true
+					}
+				}
+				write(200, makeExistingPVC(expanded))
+			case "/apis/apps/v1/namespaces/acme-prod-shop/replicasets":
+				write(200, appsv1.ReplicaSetList{})
+			case "/apis/apps/v1/namespaces/acme-prod-shop/statefulsets":
+				write(200, appsv1.StatefulSetList{})
+			case "/apis/apps/v1/namespaces/acme-prod-shop/daemonsets":
+				write(200, appsv1.DaemonSetList{})
+			case "/apis/batch/v1/namespaces/acme-prod-shop/jobs":
+				write(200, batchv1.JobList{})
+			case "/api/v1/namespaces/acme-prod-shop/replicationcontrollers":
+				write(200, corev1.ReplicationControllerList{})
+			case "/api/v1/namespaces/acme-prod-shop/secrets":
+				write(200, corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}})
+			case "/api/v1/namespaces/acme-prod-shop/services":
+				write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
+			case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
+				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+			case "/apis/storage.k8s.io/v1/volumeattachments":
+				write(200, storagev1.VolumeAttachmentList{})
+			case "/apis/storage.k8s.io/v1/storageclasses":
+				write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
+					ObjectMeta: metav1.ObjectMeta{Name: "synth-std", Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName, storageBackendLabel: "synth-std"}},
+					Parameters: map[string]string{"tier": "std"},
+				}}})
+			case "/apis/storage.k8s.io/v1/csidrivers/" + synthCSIDriverName:
+				write(200, storagev1.CSIDriver{ObjectMeta: metav1.ObjectMeta{Name: synthCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+			case "/api/v1/namespaces/kube-system/secrets/" + synthSecretName:
+				write(200, corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: synthSecretName, Namespace: csiNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}, Annotations: map[string]string{secretHashAnnotation: hash}}, Data: map[string][]byte{"access_key": []byte("ak"), "secret_key": []byte("sk")}})
+			case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(synthProviderName):
+				write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(synthProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+			case "/apis/apps/v1/namespaces/kube-system/statefulsets/" + synthControllerName:
+				cp := synthSTS.DeepCopy()
+				cp.SetGeneration(1)
+				cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "replicas": int64(1), "updatedReplicas": int64(1), "readyReplicas": int64(1), "currentRevision": "rev-1", "updateRevision": "rev-1"}
+				write(200, cp.Object)
+			case "/apis/apps/v1/namespaces/kube-system/daemonsets/" + synthNodeName:
+				cp := synthDS.DeepCopy()
+				cp.SetGeneration(1)
+				cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "desiredNumberScheduled": int64(1), "updatedNumberScheduled": int64(1), "numberReady": int64(1)}
+				write(200, cp.Object)
+			case "/api/v1/namespaces/kube-system/pods":
+				write(200, corev1.PodList{})
+			case "/api/v1/persistentvolumeclaims":
+				write(200, corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{makeExistingPVC(expanded)}})
+			case "/api/v1/persistentvolumes":
+				write(200, corev1.PersistentVolumeList{})
+			default:
+				write(404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		b, err := New(&rest.Config{Host: srv.URL, QPS: 100, Burst: 100, ContentConfig: rest.ContentConfig{ContentType: "application/json"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.drivers = []storageDriver{localStorageDriver{}, drv}
+		a, err := b.connect(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.pollInterval = 5 * time.Millisecond
+		a.rollbackBudget = 100 * time.Millisecond
+
+		space, own, err := parsed(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := a.plan(t.Context(), app, space, own, b.storageDrivers())
+		if err != nil {
+			t.Fatalf("plan: %v", err)
+		}
+		if err := a.deployPlanned(t.Context(), app, space, own, p, b.storageDrivers(), nil); err != nil {
+			t.Fatalf("deployPlanned: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if resumedBeforeExpanded {
+			t.Error("Deployment resumed on stale FileSystemResizePending before target expansion size was reached")
+		}
+		if expandPolls < 3 {
+			t.Errorf("expandPolls = %d, want >= 3", expandPolls)
+		}
+	}
+
+	t.Run("with AllocatedResources below target", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, true)
+	})
+	t.Run("without AllocatedResources when condition predated patch", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, false)
+	})
+}
+
+func TestDeployOfflineResizeRetriesConflictOnScaleDownAndCronSuspend(t *testing.T) {
+	t.Parallel()
+	drv := syntheticSTSDriver{resizeMode: model.ResizeOffline}
+	creds := map[string]string{"access_key": "ak", "secret_key": "sk"}
+	hash := model.StorageSecretHash(creds)
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{{
+			Name: "web", Image: "nginx:1", Replicas: 1,
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+		}},
+		Cron: []model.Cron{{
+			Name: "backup", Image: "backup:1", Schedule: "0 * * * *",
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+		}},
+		VolumeSpecs: []model.VolumeSpec{{
+			Name: "data", Storage: "synth-std", SizeRaw: "20Gi", SizeBytes: 20 << 30,
+		}},
+	}
+
+	synthPlan, err := drv.BuildCSIPlan(model.StorageProvider{
+		Name: synthProviderName, Version: "v1.0.0", SecretHash: hash, Credentials: creds,
+		Backends: []model.StorageBackend{{Name: "synth-std", Options: map[string]string{"tier": "std"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var synthSTS, synthDS *unstructured.Unstructured
+	for _, o := range synthPlan.Objects {
+		if o.GetKind() == "StatefulSet" {
+			synthSTS = o.DeepCopy()
+		} else if o.GetKind() == "DaemonSet" {
+			synthDS = o.DeepCopy()
+		}
+	}
+
+	var mu sync.Mutex
+	depPutAttempts := 0
+	cjPutAttempts := 0
+	pvcPatched := false
+	liveBackup := batchv1.CronJob{
+		TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "CronJob"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "backup", Namespace: "acme-prod-shop", UID: "uid-cj-backup", ResourceVersion: "1",
+			Labels: cronLabels(app.Ref(), "backup"),
+		},
+		Spec: batchv1.CronJobSpec{
+			Schedule: "0 * * * *",
+			Suspend:  ptr.To(false),
+			JobTemplate: batchv1.JobTemplateSpec{
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Volumes: []corev1.Volume{{
+								Name:         "data",
+								VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	existingPVC := corev1.PersistentVolumeClaim{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaim"},
+		ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "acme-prod-shop", UID: "uid-pvc", ResourceVersion: "1", Labels: appLabels(app.Ref())},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			StorageClassName: ptr.To("synth-std"),
+			VolumeName:       "pv-1",
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
+		},
+		Status: corev1.PersistentVolumeClaimStatus{Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")}},
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		write := func(code int, v any) {
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		if r.Method == http.MethodPut {
+			switch r.URL.Path {
+			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+				depPutAttempts++
+				if depPutAttempts == 1 {
+					write(409, apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "deployments"}, "web", nil).Status())
+					return
+				}
+				var dep appsv1.Deployment
+				_ = json.NewDecoder(r.Body).Decode(&dep)
+				write(200, dep)
+				return
+			case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/backup":
+				var cj batchv1.CronJob
+				_ = json.NewDecoder(r.Body).Decode(&cj)
+				if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
+					cjPutAttempts++
+					if cjPutAttempts == 1 {
+						write(409, apierrors.NewConflict(schema.GroupResource{Group: "batch", Resource: "cronjobs"}, "backup", nil).Status())
+						return
+					}
+				}
+				liveBackup.Spec.Suspend = cj.Spec.Suspend
+				write(200, liveBackup)
+				return
+			}
+		}
+		if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if m, ok := body["metadata"].(map[string]any); ok {
+				if _, hasUID := m["uid"]; !hasUID {
+					m["uid"] = "uid-created"
+				}
+				if _, hasRV := m["resourceVersion"]; !hasRV {
+					m["resourceVersion"] = "2"
+				}
+			}
+			if r.URL.Path == "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data" {
+				pvcPatched = true
+			}
+			write(200, body)
+			return
+		}
+		switch r.URL.Path {
+		case "/api":
+			write(200, metav1.APIVersions{Versions: []string{"v1"}})
+		case "/api/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
+				{Name: "namespaces", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "secrets", Namespaced: true, Kind: "Secret", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "services", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "persistentvolumeclaims", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: metav1.Verbs{"get", "list", "create", "patch"}},
+				{Name: "pods", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list"}},
+			}})
+		case "/apis":
+			write(200, metav1.APIGroupList{Groups: []metav1.APIGroup{
+				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
+				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
+				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
+			}})
+		case "/apis/apps/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{{Name: "deployments", Namespaced: true, Kind: "Deployment", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
+		case "/apis/batch/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
+		case "/apis/networking.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+		case "/apis/storage.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
+				{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
+				{Name: "csidrivers", Namespaced: false, Kind: "CSIDriver", Verbs: metav1.Verbs{"get", "list"}},
+			}})
+		case "/api/v1/namespaces/acme-prod-shop":
+			write(200, corev1.Namespace{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"}, ObjectMeta: metav1.ObjectMeta{Name: "acme-prod-shop", UID: "uid-ns", ResourceVersion: "1", Labels: appLabels(app.Ref())}})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps/app-state":
+			write(200, corev1.ConfigMap{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}, ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", UID: "uid-rec", ResourceVersion: "1", Labels: appLabels(app.Ref())}, Data: map[string]string{"objects": "PersistentVolumeClaim/data\nDeployment.apps/web\nCronJob.batch/backup\n"}})
+		case "/api/v1/namespaces/acme-prod-shop/configmaps":
+			write(200, corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: []corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: "app-state", Namespace: "acme-prod-shop", Labels: appLabels(app.Ref())}}}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments":
+			dep := appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "1", Generation: 1},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To(int32(1)),
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")},
+						Spec:       corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}},
+					},
+				},
+				Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			}
+			write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: []appsv1.Deployment{dep}})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
+			write(200, appsv1.Deployment{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web"), UID: "uid-web", ResourceVersion: "2", Generation: 1},
+				Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(1)), Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: containerLabels(app.Ref(), "web")}}},
+				Status:     appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1},
+			})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs":
+			write(200, batchv1.CronJobList{TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "CronJobList"}, Items: []batchv1.CronJob{liveBackup}})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/cronjobs/backup":
+			cj := liveBackup
+			cj.ResourceVersion = "2"
+			write(200, cj)
+		case "/api/v1/namespaces/acme-prod-shop/pods":
+			if pvcPatched {
+				write(200, corev1.PodList{Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "web-new", Namespace: "acme-prod-shop", Labels: containerLabels(app.Ref(), "web")},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "web", Ready: true}}},
+				}}})
+				return
+			}
+			write(200, corev1.PodList{})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{existingPVC}})
+		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
+			pvc := existingPVC
+			if pvcPatched {
+				pvc.Status.Capacity[corev1.ResourceStorage] = resource.MustParse("20Gi")
+			}
+			write(200, pvc)
+		case "/apis/apps/v1/namespaces/acme-prod-shop/replicasets":
+			write(200, appsv1.ReplicaSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/statefulsets":
+			write(200, appsv1.StatefulSetList{})
+		case "/apis/apps/v1/namespaces/acme-prod-shop/daemonsets":
+			write(200, appsv1.DaemonSetList{})
+		case "/apis/batch/v1/namespaces/acme-prod-shop/jobs":
+			write(200, batchv1.JobList{})
+		case "/api/v1/namespaces/acme-prod-shop/replicationcontrollers":
+			write(200, corev1.ReplicationControllerList{})
+		case "/api/v1/namespaces/acme-prod-shop/secrets":
+			write(200, corev1.SecretList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "SecretList"}})
+		case "/api/v1/namespaces/acme-prod-shop/services":
+			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
+		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
+			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/storage.k8s.io/v1/volumeattachments":
+			write(200, storagev1.VolumeAttachmentList{})
+		case "/apis/storage.k8s.io/v1/storageclasses":
+			write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
+				ObjectMeta: metav1.ObjectMeta{Name: "synth-std", Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName, storageBackendLabel: "synth-std"}},
+				Parameters: map[string]string{"tier": "std"},
+			}}})
+		case "/apis/storage.k8s.io/v1/csidrivers/" + synthCSIDriverName:
+			write(200, storagev1.CSIDriver{ObjectMeta: metav1.ObjectMeta{Name: synthCSIDriverName, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/api/v1/namespaces/kube-system/secrets/" + synthSecretName:
+			write(200, corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: synthSecretName, Namespace: csiNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}, Annotations: map[string]string{secretHashAnnotation: hash}}, Data: map[string][]byte{"access_key": []byte("ak"), "secret_key": []byte("sk")}})
+		case "/api/v1/namespaces/" + systemNamespace + "/configmaps/" + storageStateName(synthProviderName):
+			write(200, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: storageStateName(synthProviderName), Namespace: systemNamespace, Labels: map[string]string{managedByLabel: managedByValue, storageLabel: synthProviderName}}})
+		case "/apis/apps/v1/namespaces/kube-system/statefulsets/" + synthControllerName:
+			cp := synthSTS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "replicas": int64(1), "updatedReplicas": int64(1), "readyReplicas": int64(1), "currentRevision": "rev-1", "updateRevision": "rev-1"}
+			write(200, cp.Object)
+		case "/apis/apps/v1/namespaces/kube-system/daemonsets/" + synthNodeName:
+			cp := synthDS.DeepCopy()
+			cp.SetGeneration(1)
+			cp.Object["status"] = map[string]any{"observedGeneration": int64(1), "desiredNumberScheduled": int64(1), "updatedNumberScheduled": int64(1), "numberReady": int64(1)}
+			write(200, cp.Object)
+		case "/api/v1/namespaces/kube-system/pods":
+			write(200, corev1.PodList{})
+		case "/api/v1/persistentvolumeclaims":
+			write(200, corev1.PersistentVolumeClaimList{Items: []corev1.PersistentVolumeClaim{existingPVC}})
+		case "/api/v1/persistentvolumes":
+			write(200, corev1.PersistentVolumeList{})
+		default:
+			write(404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	b, err := New(&rest.Config{Host: srv.URL, QPS: 100, Burst: 100, ContentConfig: rest.ContentConfig{ContentType: "application/json"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.drivers = []storageDriver{localStorageDriver{}, drv}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.pollInterval = 5 * time.Millisecond
+	a.rollbackBudget = 100 * time.Millisecond
+
+	space, own, err := parsed(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := a.plan(t.Context(), app, space, own, b.storageDrivers())
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if err := a.deployPlanned(t.Context(), app, space, own, p, b.storageDrivers(), nil); err != nil {
+		t.Fatalf("deployPlanned failed on transient 409 Conflict during scale-down/suspend: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if depPutAttempts != 2 {
+		t.Errorf("deployment scale-down PUT attempts = %d, want 2", depPutAttempts)
+	}
+	if cjPutAttempts != 2 {
+		t.Errorf("cronjob suspend PUT attempts = %d, want 2", cjPutAttempts)
+	}
+}
+
+type optionOverrideSTSDriver struct{ syntheticSTSDriver }
+
+func (d optionOverrideSTSDriver) Spec() model.StorageProviderSpec {
+	sp := d.syntheticSTSDriver.Spec()
+	sp.Volume.OptionOverrides = []model.VolumeOptionOverride{{
+		Option: "tier",
+		Value:  "fast",
+		Bounds: model.VolumeSizeBounds{DefaultSize: "40Gi", MinUnits: 40, MaxUnits: 4000, UnitRule: model.SizeUnitGiB},
+	}}
+	return sp
+}
+
+func TestDeployVolumesOptionOverridesDefaultSizeAndBounds(t *testing.T) {
+	t.Parallel()
+	s, b := newFakeClusterServer(t)
+	drv := optionOverrideSTSDriver{}
+	b.drivers = []storageDriver{localStorageDriver{}, drv}
+
+	cfg := model.StorageConfig{
+		Default: "local",
+		Providers: []model.StorageProvider{{
+			Name:        synthProviderName,
+			Version:     "v1.0.0",
+			Credentials: map[string]string{"access_key": "ak", "secret_key": "sk"},
+			Backends:    []model.StorageBackend{{Name: "synth-fast", Options: map[string]string{"tier": "fast"}}},
+		}},
+	}
+	plan, err := drv.BuildCSIPlan(cfg.Providers[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeGenericCSIReadyHook(s, plan)
+	if err := b.ReconcileStorage(t.Context(), cfg, nil); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+
+	appDefault := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{{
+			Name: "web", Image: "nginx:1", Replicas: 1,
+			Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+		}},
+		VolumeSpecs: []model.VolumeSpec{{
+			Name: "data", Storage: "synth-fast",
+		}},
+	}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, _, err := a.checkClusterVolumes(t.Context(), appDefault, false, b.storageDrivers())
+	if err != nil {
+		t.Fatalf("checkClusterVolumes(omitted size on 40Gi override backend) failed: %v", err)
+	}
+	if resolved["data"] != "40Gi" {
+		t.Fatalf("resolvedSizes[data] = %q, want 40Gi", resolved["data"])
+	}
+	_, own, err := parsed(appDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyResolvedVolumeSizes(own, resolved)
+	var pvcSize string
+	for _, o := range own {
+		if o.GetKind() == claimKind && o.GetName() == "data" {
+			pvcSize, _, _ = unstructured.NestedString(o.Object, "spec", "resources", "requests", "storage")
+		}
+	}
+	if pvcSize != "40Gi" {
+		t.Errorf("PVC size after applyResolvedVolumeSizes = %q, want 40Gi", pvcSize)
+	}
+
+	appTooSmall := appDefault
+	appTooSmall.VolumeSpecs = []model.VolumeSpec{{
+		Name: "data", Storage: "synth-fast", SizeRaw: "20Gi", SizeBytes: 20 << 30,
+	}}
+	if _, _, err := a.checkClusterVolumes(t.Context(), appTooSmall, false, b.storageDrivers()); err == nil {
+		t.Error("checkClusterVolumes accepted 20Gi below override MinUnits=40")
+	}
+
+	appExactMin := appDefault
+	appExactMin.VolumeSpecs = []model.VolumeSpec{{
+		Name: "data", Storage: "synth-fast", SizeRaw: "40Gi", SizeBytes: 40 << 30,
+	}}
+	if _, _, err := a.checkClusterVolumes(t.Context(), appExactMin, false, b.storageDrivers()); err != nil {
+		t.Errorf("checkClusterVolumes rejected 40Gi at override MinUnits=40: %v", err)
 	}
 }

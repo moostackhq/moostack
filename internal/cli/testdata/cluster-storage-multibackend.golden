@@ -1,0 +1,69 @@
+$ mooctl cluster storage providers
+cloudblk
+  Credentials:
+    access_key (required, default secret: CLOUDBLK_ACCESS_KEY)
+    secret_key (required, default secret: CLOUDBLK_SECRET_KEY)
+  Provider options:
+    --region: Cloud region (required)
+    --endpoint: Custom https:// API endpoint (https:// URL)
+    --ca: PEM CA certificate(s) (PEM file path, requires --endpoint)
+  Backend options:
+    --tier: Performance tier (std|fast, default: std)
+    --fs: Filesystem type (ext4|xfs, default: ext4)
+
+hetzner
+  Credentials:
+    token (required, default secret: HCLOUD_TOKEN)
+  Provider options:
+    --endpoint: https:// URL
+    --ca: PEM file path, requires --endpoint
+  Backend options:
+    --fs: ext4|xfs, default: ext4
+$ mooctl --key <key> cluster storage set cloudblk --region eu-1 -y
+Connecting to prod...
+Plan for cluster prod:
+  Storage:
+    + cloudblk: enabled (tier=std, fs=ext4, region=eu-1)
+    Secret store: secrets/cluster.enc.yaml (CLOUDBLK_ACCESS_KEY, CLOUDBLK_SECRET_KEY)
+Checking prod...
+Applying storage...
+Waiting for storage to be ready...
+  cloudblk: starting
+  cloudblk: ready
+Configured cloudblk storage backend on prod
+$ mooctl --key <key> cluster storage set cloudblk --backend blk-fast --tier fast --fs xfs --default -y
+Connecting to prod...
+Plan for cluster prod:
+  Storage:
+    ~ default: local -> blk-fast
+    + cloudblk/blk-fast: added (tier=fast, fs=xfs)
+    Secret store: secrets/cluster.enc.yaml (CLOUDBLK_ACCESS_KEY, CLOUDBLK_SECRET_KEY)
+Checking prod...
+Applying storage...
+Waiting for storage to be ready...
+  cloudblk: starting
+  cloudblk: ready
+Configured blk-fast storage backend on prod
+$ mooctl cluster storage list
+local
+blk-fast (default)  provider=cloudblk  tier=fast  fs=xfs  access_key=${secrets.CLOUDBLK_ACCESS_KEY}  secret_key=${secrets.CLOUDBLK_SECRET_KEY}  region=eu-1
+cloudblk  access_key=${secrets.CLOUDBLK_ACCESS_KEY}  secret_key=${secrets.CLOUDBLK_SECRET_KEY}  region=eu-1
+$ mooctl cluster storage default local -y
+Connecting to prod...
+Plan for cluster prod:
+  Storage:
+    ~ default: blk-fast -> local
+Checking prod...
+Default storage backend for prod: local
+$ mooctl --key <key> cluster storage remove cloudblk --provider -y
+Connecting to prod...
+Plan for cluster prod:
+  Storage:
+    - cloudblk: removed
+Checking prod...
+Removing storage...
+  cloudblk: removing
+  cloudblk: removed
+Removed cloudblk storage provider from prod
+Secret CLOUDBLK_ACCESS_KEY was left in secrets/cluster.enc.yaml; remove it with: mooctl -c prod secret unset cluster CLOUDBLK_ACCESS_KEY
+Secret CLOUDBLK_SECRET_KEY was left in secrets/cluster.enc.yaml; remove it with: mooctl -c prod secret unset cluster CLOUDBLK_SECRET_KEY

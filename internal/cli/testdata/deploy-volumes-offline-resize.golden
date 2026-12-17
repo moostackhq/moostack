@@ -1,0 +1,7 @@
+Plan for cluster prod:
+  Action: update app acme/prod/shop
+  Containers:
+    - web: image nginx:1, 1 replica, recreate
+  Volumes:
+    - fastdata: blk-fast 40G -> 80G (web:/fast) (offline resize: app will briefly stop)
+    - stddata: blk-std 10G (web:/std)

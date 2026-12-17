@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -12,6 +13,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/tui"
@@ -40,7 +42,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		p.summary(toModelFeatures(d.Cluster.Features, ""), declaredStorageStates(d.Cluster.Storage), d.Cluster.Storage.EffectiveDefault())
 		fmt.Fprintln(env.Stdout, "\nNo nodes.")
-		if drift := statusDesiredDrift(d, state, hasState, model.ClusterState{}, false); len(drift) > 0 {
+		if drift := statusDesiredDrift(d, state, hasState, model.ClusterState{}, false, orchestratorForCheck(env).Capabilities().StorageProviders); len(drift) > 0 {
 			p.drift(drift)
 		}
 		return nil
@@ -136,7 +138,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 	}
 
-	drift = append(drift, statusDesiredDrift(d, state, hasState, liveState, true)...)
+	drift = append(drift, statusDesiredDrift(d, state, hasState, liveState, true, orch.Capabilities().StorageProviders)...)
 
 	projects := model.GroupProjects(envs, apps)
 	envCount, appCount := 0, 0
@@ -154,8 +156,8 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	}, "  ")
 	p.header(d.Cluster.Ref, d.Cluster.Engine, counts)
 	p.summary(liveState.Features, liveState.Storage, d.Cluster.Storage.EffectiveDefault())
-	if hasState && !state.Components.IsZero() {
-		p.components(state.Components)
+	if hasState && (!state.Components.IsZero() || len(state.Storage) > 0) {
+		p.components(state.Components, state.Storage)
 	}
 
 	p.liveNodes(nodeRows)
@@ -173,7 +175,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	return nil
 }
 
-func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool, live model.ClusterState, hasLive bool) []string {
+func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool, live model.ClusterState, hasLive bool, specs []model.StorageProviderSpec) []string {
 	var drift []string
 	ref := d.Cluster.Ref
 	applyHint := "run mooctl -c " + ref + " cluster apply"
@@ -187,8 +189,8 @@ func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool
 		drift = append(drift, fmt.Sprintf("engine in cluster.yaml (%s %s) differs from cluster.state.yaml (%s %s; cannot change while provisioned)",
 			d.Cluster.Engine.Type, d.Cluster.Engine.Version, state.Engine.Type, state.Engine.Version))
 	}
+	seenDrift := map[string]bool{}
 	if hasState {
-		seenDrift := map[string]bool{}
 		for _, cd := range componentStateDrifts(d.Cluster.Components, state.Components) {
 			seenDrift[cd.Name] = true
 			if cd.Immutable {
@@ -207,19 +209,23 @@ func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool
 				drift = append(drift, fmt.Sprintf("component metrics_server on %s differs from cluster.state.yaml (%s); %s", ref, state.Components.MetricsServer, applyHint))
 			}
 		}
-		if !seenDrift["hetzner_csi"] && state.Components.HetznerCSI != "" {
-			if d.Cluster.Storage.Hetzner == nil {
-				drift = append(drift, fmt.Sprintf("component hetzner_csi in cluster.state.yaml (%s) is stale while disabled; %s", state.Components.HetznerCSI, applyHint))
-			} else {
-				for _, ss := range live.Storage {
-					if ss.Name != "hetzner" {
-						continue
-					}
-					if ss.Version != state.Components.HetznerCSI {
-						drift = append(drift, fmt.Sprintf("component hetzner_csi on %s differs from cluster.state.yaml (%s); %s", ref, state.Components.HetznerCSI, applyHint))
-					}
-					break
-				}
+		for _, sd := range storageStateDrifts(d.Cluster.Storage, state.Storage) {
+			seenDrift[sd.Name] = true
+			drift = append(drift, fmt.Sprintf("%s in cluster.yaml (%s) differs from cluster.state.yaml; %s", sd.Name, sd.DesiredVersion, applyHint))
+		}
+		for _, prov := range slices.Sorted(maps.Keys(state.Storage)) {
+			stateVer := state.Storage[prov]
+			if seenDrift["storage/"+prov] || stateVer == "" {
+				continue
+			}
+			if _, ok := d.Cluster.Storage.Providers[prov]; !ok {
+				drift = append(drift, fmt.Sprintf("storage/%s in cluster.state.yaml (%s) is stale while disabled; %s", prov, stateVer, applyHint))
+				seenDrift["storage/"+prov] = true
+				continue
+			}
+			if ss, ok := findStorageState(live.Storage, prov); ok && ss.Version != stateVer {
+				drift = append(drift, fmt.Sprintf("storage/%s on %s differs from cluster.state.yaml (%s); %s", prov, ref, stateVer, applyHint))
+				seenDrift["storage/"+prov] = true
 			}
 		}
 	}
@@ -273,21 +279,92 @@ func statusDesiredDrift(d *clusterdir.Dir, state clusterdir.State, hasState bool
 	if hasPublicAddress(state.Nodes) && live.ACME != wantACME {
 		drift = append(drift, fmt.Sprintf("ACME configuration on %s differs from cluster.yaml; %s", ref, applyHint))
 	}
-	liveHetzner, hasLiveHetzner := findStorageState(live.Storage, "hetzner")
-	switch {
-	case d.Cluster.Storage.Hetzner != nil && !hasLiveHetzner:
-		drift = append(drift, fmt.Sprintf("storage backend hetzner is declared in cluster.yaml but not active on %s; %s", ref, applyHint))
-	case d.Cluster.Storage.Hetzner == nil && hasLiveHetzner:
-		drift = append(drift, fmt.Sprintf("storage backend hetzner is active on %s but removed from cluster.yaml; %s", ref, applyHint))
-	case d.Cluster.Storage.Hetzner != nil && hasLiveHetzner:
-		h := d.Cluster.Storage.Hetzner
-		if liveHetzner.FS != h.EffectiveFS() || liveHetzner.Endpoint != h.Endpoint || liveHetzner.CA != h.CA {
-			drift = append(drift, fmt.Sprintf("storage backend hetzner on %s differs from cluster.yaml; %s", ref, applyHint))
+	specByName := storageProviderSpecIndex(specs)
+	liveStorageByName := map[string]model.StorageProviderState{}
+	for _, ls := range live.Storage {
+		if isBuiltInStorageProvider(ls.Name, specByName) {
+			continue
+		}
+		liveStorageByName[ls.Name] = ls
+	}
+	storageProvNames := map[string]struct{}{}
+	for prov := range d.Cluster.Storage.Providers {
+		storageProvNames[prov] = struct{}{}
+	}
+	for prov := range liveStorageByName {
+		storageProvNames[prov] = struct{}{}
+	}
+	for _, provName := range slices.Sorted(maps.Keys(storageProvNames)) {
+		wantProv, hasWantProv := d.Cluster.Storage.Providers[provName]
+		liveProv, hasLiveProv := liveStorageByName[provName]
+		sp := specByName[provName]
+		switch {
+		case hasWantProv && !hasLiveProv:
+			drift = append(drift, fmt.Sprintf("storage provider %s is declared in cluster.yaml but not active on %s; %s", provName, ref, applyHint))
+		case !hasWantProv && hasLiveProv:
+			drift = append(drift, fmt.Sprintf("storage provider %s is active on %s but removed from cluster.yaml; %s", provName, ref, applyHint))
+		case hasWantProv && hasLiveProv:
+			if !seenDrift["storage/"+provName] && sp.Versioned {
+				wantVer := cmp.Or(wantProv.Version, state.Storage[provName], defaults.Load().Storage[d.Cluster.Engine.Type][provName])
+				if wantVer != "" && liveProv.Version != wantVer {
+					drift = append(drift, fmt.Sprintf("storage/%s on %s (%s) differs from desired version (%s); %s",
+						provName, ref, cmp.Or(liveProv.Version, "unknown"), wantVer, applyHint))
+				}
+			}
+			wantProvOpts := nonEmptyMap(sp.EffectiveProviderOptions(rawProviderOptions(wantProv, sp)))
+			liveProvOpts := nonEmptyMap(sp.EffectiveProviderOptions(liveProv.Options))
+			if !maps.Equal(wantProvOpts, liveProvOpts) {
+				drift = append(drift, fmt.Sprintf("storage provider %s on %s differs from cluster.yaml; %s", provName, ref, applyHint))
+			}
+			liveBacks := make(map[string]model.StorageBackendState, len(liveProv.Backends))
+			for _, lb := range liveProv.Backends {
+				liveBacks[lb.Name] = lb
+			}
+			wantBacks := map[string]struct{}{}
+			for _, bn := range wantProv.BackendNames(provName) {
+				wantBacks[bn] = struct{}{}
+			}
+			allBacks := map[string]struct{}{}
+			for bn := range wantBacks {
+				allBacks[bn] = struct{}{}
+			}
+			for bn := range liveBacks {
+				allBacks[bn] = struct{}{}
+			}
+			for _, bn := range slices.Sorted(maps.Keys(allBacks)) {
+				_, hasWB := wantBacks[bn]
+				lb, hasLB := liveBacks[bn]
+				switch {
+				case hasWB && !hasLB:
+					drift = append(drift, fmt.Sprintf("storage backend %s is declared in cluster.yaml but not active on %s; %s", bn, ref, applyHint))
+				case !hasWB && hasLB:
+					drift = append(drift, fmt.Sprintf("storage backend %s is active on %s but removed from cluster.yaml; %s", bn, ref, applyHint))
+				case hasWB && hasLB:
+					wantBackOpts := nonEmptyMap(sp.EffectiveBackendOptions(rawBackendOptions(wantProv, bn, sp)))
+					liveBackOpts := nonEmptyMap(lb.Options)
+					if !maps.Equal(wantBackOpts, liveBackOpts) {
+						drift = append(drift, fmt.Sprintf("storage backend %s on %s differs from cluster.yaml; %s", bn, ref, applyHint))
+					}
+				}
+			}
 		}
 	}
 	for _, s := range live.Storage {
-		if !s.Ready && s.Name != "" {
-			drift = append(drift, fmt.Sprintf("storage backend %s is not ready on %s; %s", s.Name, ref, applyHint))
+		if s.Name == "" {
+			continue
+		}
+		if !s.Ready {
+			if len(s.Backends) == 0 || (len(s.Backends) == 1 && s.Backends[0].Name == s.Name) {
+				drift = append(drift, fmt.Sprintf("storage backend %s is not ready on %s; %s", s.Name, ref, applyHint))
+			} else {
+				drift = append(drift, fmt.Sprintf("storage provider %s is not ready on %s; %s", s.Name, ref, applyHint))
+			}
+			continue
+		}
+		for _, b := range s.Backends {
+			if !b.Ready && b.Name != "" {
+				drift = append(drift, fmt.Sprintf("storage backend %s is not ready on %s; %s", b.Name, ref, applyHint))
+			}
 		}
 	}
 	return drift
@@ -306,7 +383,7 @@ func (p statusPrinter) header(ref string, engine clusterdir.Engine, counts strin
 	fmt.Fprintf(p.out, "Cluster %s  %s\n", p.st.Bold(tui.Clean(ref)), p.st.Dim(meta))
 }
 
-func (p statusPrinter) summary(features model.ClusterFeatures, storage []model.StorageState, defaultStorage string) {
+func (p statusPrinter) summary(features model.ClusterFeatures, storage []model.StorageProviderState, defaultStorage string) {
 	var enabled []string
 	if features.MetricsServer {
 		enabled = append(enabled, "metrics_server")
@@ -318,11 +395,27 @@ func (p statusPrinter) summary(features model.ClusterFeatures, storage []model.S
 	if defaultStorage == "" {
 		defaultStorage = "local"
 	}
-	backends := slices.Clone(storage)
-	if len(backends) == 0 {
-		backends = []model.StorageState{{Name: defaultStorage, Ready: true}}
+	var backends []model.StorageBackendState
+	for _, prov := range storage {
+		if len(prov.Backends) == 0 && prov.Name != "" {
+			backends = append(backends, model.StorageBackendState{Name: prov.Name, Ready: prov.Ready})
+			continue
+		}
+		for _, b := range prov.Backends {
+			b.Ready = b.Ready && prov.Ready
+			backends = append(backends, b)
+		}
 	}
-	slices.SortFunc(backends, func(a, b model.StorageState) int {
+	if len(backends) == 0 {
+		backends = []model.StorageBackendState{{Name: defaultStorage, Ready: true}}
+	}
+	slices.SortFunc(backends, func(a, b model.StorageBackendState) int {
+		if a.Name == "local" && b.Name != "local" {
+			return -1
+		}
+		if b.Name == "local" && a.Name != "local" {
+			return 1
+		}
 		return cmp.Compare(a.Name, b.Name)
 	})
 	var storageLabels []string
@@ -346,8 +439,8 @@ func (p statusPrinter) summary(features model.ClusterFeatures, storage []model.S
 	fmt.Fprintf(p.out, "%s\n", p.st.Dim("Features: "+featLabel+"  Storage: "+strings.Join(storageLabels, ", ")))
 }
 
-func (p statusPrinter) components(sc clusterdir.Components) {
-	if line := formatProvisionedComponents(sc); line != "" {
+func (p statusPrinter) components(sc clusterdir.Components, storage map[string]string) {
+	if line := formatProvisionedComponents(sc, storage); line != "" {
 		fmt.Fprintf(p.out, "%s\n", p.st.Dim("Components: "+line))
 	}
 }

@@ -3462,13 +3462,13 @@ func TestADomainFailsWhenARequestForAnAppWhoseNamespaceIsThereAnswersNotFound(t 
 	underNoDomain(t, b)
 	for _, part := range []string{"/ingresses/", "/configmaps/"} {
 		config := rest.CopyConfig(adminConfig)
-		answered := 0
+		var answered atomic.Int32
 		config.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 			return roundTripper(func(r *http.Request) (*http.Response, error) {
 				if r.Method != http.MethodPatch && r.Method != http.MethodPut || !strings.Contains(r.URL.Path, "/namespaces/"+ns+part) {
 					return rt.RoundTrip(r)
 				}
-				answered++
+				answered.Add(1)
 				body := `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"the server could not find the requested resource","reason":"NotFound","code":404}`
 				return &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found", Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})
@@ -3477,8 +3477,8 @@ func TestADomainFailsWhenARequestForAnAppWhoseNamespaceIsThereAnswersNotFound(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := faulty.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err == nil || answered == 0 {
-			t.Errorf("ServeDefaultHostsUnder with %d requests under %s of the app's namespace answered 404: %v, want one answered so and an error", answered, part, err)
+		if err := faulty.ServeDefaultHostsUnder(within(t, time.Minute), "c1.example.test"); err == nil || answered.Load() == 0 {
+			t.Errorf("ServeDefaultHostsUnder with %d requests under %s of the app's namespace answered 404: %v, want one answered so and an error", answered.Load(), part, err)
 		}
 		recordHasWhatIsApplied(t, name, "a request under "+part+" answered 404")
 		if err := b.ServeDefaultHostsUnder(within(t, time.Minute), ""); err != nil {

@@ -29,8 +29,8 @@ var apiServices = schema.GroupVersionResource{Group: "apiregistration.k8s.io", V
 
 func (b *Backend) Capabilities() orchestrator.Capabilities {
 	return orchestrator.Capabilities{
-		MetricsServer:   true,
-		StorageBackends: []string{"local", hcloudCSIStorageBackend},
+		MetricsServer:    true,
+		StorageProviders: b.storageProviderSpecs(),
 	}
 }
 
@@ -61,14 +61,12 @@ func (b *Backend) clusterState(ctx context.Context) (model.ClusterState, error) 
 	if err != nil {
 		return model.ClusterState{}, err
 	}
-	state := model.ClusterState{
-		Storage: []model.StorageState{{Name: "local", Ready: true}},
-	}
-
-	if hetzner, ok, err := a.readHetznerStorage(ctx); err != nil {
+	storageStates, err := a.readAllStorage(ctx, b.storageDrivers())
+	if err != nil {
 		return model.ClusterState{}, err
-	} else if ok {
-		state.Storage = append(state.Storage, hetzner)
+	}
+	state := model.ClusterState{
+		Storage: storageStates,
 	}
 
 	metricsReady, metricsVersion, err := a.readMetricsServer(ctx)

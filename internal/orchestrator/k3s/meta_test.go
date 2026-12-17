@@ -48,6 +48,7 @@ var allowedSystemLabelKeys = map[string]bool{
 	"app.kubernetes.io/version":    true,
 	"moostack.dev/feature":         true,
 	"moostack.dev/storage":         true,
+	"moostack.dev/storage-backend": true,
 }
 
 const testCertManagerVersion = "v1.21.3"
@@ -473,22 +474,32 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 	clusterCfg := Cluster{Email: "ops@example.com"}
 
 	metricsObjs := append(metricsServerObjects(testMetricsServerVersion), metricsServerRecordObject([]clusterEntry{{namespace: "kube-system", name: "metrics-server"}}))
-	hcloudWithCA := append(hcloudCSIObjects(model.StorageBackend{
-		Name:        "hetzner",
-		Version:     testHCloudCSIVersion,
-		FS:          "ext4",
-		Endpoint:    "https://api.hetzner.cloud/v1",
-		CA:          "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+	hcPlanWithCA, err := (hetznerStorageDriver{}).BuildCSIPlan(model.StorageProvider{
+		Name:    hetznerProviderName,
+		Version: testHCloudCSIVersion,
+		Options: map[string]string{
+			"endpoint": "https://api.hetzner.cloud/v1",
+			"ca":       "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+		},
 		SecretHash:  "0123456789abcdef",
 		Credentials: map[string]string{"token": "tok"},
-	}), storageRecordObject([]clusterEntry{{namespace: "kube-system", name: "hcloud-csi-controller"}}))
-	hcloudNoCA := hcloudCSIObjects(model.StorageBackend{
-		Name:        "hetzner",
+		Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "ext4"}}},
+	})
+	if err != nil {
+		t.Fatalf("BuildCSIPlan(with CA): %v", err)
+	}
+	hcloudWithCA := append(slices.Clone(hcPlanWithCA.Objects), storageRecordObject(partHCloudCSI, hetznerProviderName, []clusterEntry{{namespace: "kube-system", name: "hcloud-csi-controller"}}))
+	hcPlanNoCA, err := (hetznerStorageDriver{}).BuildCSIPlan(model.StorageProvider{
+		Name:        hetznerProviderName,
 		Version:     testHCloudCSIVersion,
-		FS:          "xfs",
 		SecretHash:  "fedcba9876543210",
 		Credentials: map[string]string{"token": "tok2"},
+		Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "xfs"}}},
 	})
+	if err != nil {
+		t.Fatalf("BuildCSIPlan(no CA): %v", err)
+	}
+	hcloudNoCA := hcPlanNoCA.Objects
 
 	var objs []*unstructured.Unstructured
 	objs = append(objs, mustParseYAMLDocs(t, systemObjects(cp))...)
@@ -599,7 +610,7 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 		}
 	}
 	for _, o := range append(slices.Clone(hcloudWithCA), hcloudNoCA...) {
-		if !ownedByStorage(o, hcloudCSIStorageBackend) {
+		if !ownedByStorage(o, hetznerProviderName) {
 			t.Errorf("hcloud-csi object %s/%s failed ownedByStorage: %v", o.GetKind(), o.GetName(), o.GetLabels())
 		}
 	}
@@ -634,9 +645,9 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 	}
 
 	for target, selStr := range map[string]string{
-		systemNamespace + "/" + consoleName:          consoleSelectorString(),
-		hcloudCSINamespace + "/" + hcloudControllerName: hcloudCSIControllerPodSelectorString(),
-		hcloudCSINamespace + "/" + hcloudNodeName:       hcloudCSINodePodSelectorString(),
+		systemNamespace + "/" + consoleName:  consoleSelectorString(),
+		csiNamespace + "/" + hcloudControllerName: csiPodSelectorString(partHCloudCSI, hetznerProviderName, componentController),
+		csiNamespace + "/" + hcloudNodeName:       csiPodSelectorString(partHCloudCSI, hetznerProviderName, componentNode),
 	} {
 		podLabels := workloadPodLabels[target]
 		if !matchesSimpleSelector(podLabels, parseSimpleSelector(selStr)) {
@@ -670,7 +681,7 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 		"kube-system/Secret/hcloud-csi-token",
 		"kube-system/ConfigMap/hcloud-csi-ca",
 		"/CSIDriver/csi.hetzner.cloud",
-		"/StorageClass/hcloud-volumes",
+		"/StorageClass/hetzner",
 		"/APIService/v1beta1.metrics.k8s.io",
 	}
 	for _, want := range wantObjects {

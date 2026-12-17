@@ -3,6 +3,8 @@ package cli
 import (
 	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/moostackhq/moostack/internal/buildinfo"
@@ -37,7 +39,7 @@ type resolvedClusterVersions struct {
 	CertManager   string
 	Console       resolvedConsole
 	MetricsServer string
-	HetznerCSI    string
+	Storage       map[string]string
 }
 
 func isTarballConsoleVersion(v string) bool {
@@ -92,13 +94,22 @@ func loadAndResolveClusterVersions(env Env, desired clusterdir.Cluster, state cl
 		}
 		msVer = cmp.Or(desired.Components.MetricsServer, stateMS, defs.Components.MetricsServer)
 	}
-	var hcVer string
-	if desired.Storage.Hetzner != nil {
-		stateHC := ""
-		if hasState {
-			stateHC = state.Components.HetznerCSI
+	var storageVersions map[string]string
+	if len(desired.Storage.Providers) > 0 {
+		storageVersions = make(map[string]string, len(desired.Storage.Providers))
+		for _, prov := range slices.Sorted(maps.Keys(desired.Storage.Providers)) {
+			p := desired.Storage.Providers[prov]
+			stateVer := ""
+			if hasState {
+				stateVer = state.Storage[prov]
+			}
+			if v := cmp.Or(p.Version, stateVer, defs.Storage[desired.Engine.Type][prov]); v != "" {
+				storageVersions[prov] = v
+			}
 		}
-		hcVer = cmp.Or(desired.Components.HetznerCSI, stateHC, defs.Components.HetznerCSI)
+		if len(storageVersions) == 0 {
+			storageVersions = nil
+		}
 	}
 
 	return resolvedClusterVersions{
@@ -107,7 +118,7 @@ func loadAndResolveClusterVersions(env Env, desired clusterdir.Cluster, state cl
 		CertManager:   cmVer,
 		Console:       consoleVer,
 		MetricsServer: msVer,
-		HetznerCSI:    hcVer,
+		Storage:       storageVersions,
 	}, nil
 }
 
@@ -233,8 +244,16 @@ func componentStateDrifts(c, s clusterdir.Components) []componentDrift {
 	if c.MetricsServer != "" && c.MetricsServer != s.MetricsServer {
 		drifts = append(drifts, componentDrift{Name: "metrics_server", DesiredVersion: c.MetricsServer})
 	}
-	if c.HetznerCSI != "" && c.HetznerCSI != s.HetznerCSI {
-		drifts = append(drifts, componentDrift{Name: "hetzner_csi", DesiredVersion: c.HetznerCSI})
+	return drifts
+}
+
+func storageStateDrifts(c clusterdir.Storage, s map[string]string) []componentDrift {
+	var drifts []componentDrift
+	for _, prov := range slices.Sorted(maps.Keys(c.Providers)) {
+		p := c.Providers[prov]
+		if p.Version != "" && p.Version != s[prov] {
+			drifts = append(drifts, componentDrift{Name: "storage/" + prov, DesiredVersion: p.Version, StateVersion: s[prov]})
+		}
 	}
 	return drifts
 }
@@ -246,6 +265,9 @@ func checkComponentStateDrift(d *clusterdir.Dir, state clusterdir.State, hasStat
 	drifts := componentStateDrifts(d.Cluster.Components, state.Components)
 	if len(drifts) > 0 {
 		return fmt.Errorf("cluster.yaml has unapplied component %s drift; run mooctl -c %s cluster apply first", drifts[0].Name, d.Cluster.Ref)
+	}
+	if sDrifts := storageStateDrifts(d.Cluster.Storage, state.Storage); len(sDrifts) > 0 {
+		return fmt.Errorf("cluster.yaml has unapplied %s version drift; run mooctl -c %s cluster apply first", sDrifts[0].Name, d.Cluster.Ref)
 	}
 	return nil
 }
@@ -314,11 +336,13 @@ func availableComponentUpdates(state clusterdir.State) []componentUpdate {
 	check("zot", state.Components.Zot, defs.Components.Zot)
 	check("cert_manager", state.Components.CertManager, defs.Components.CertManager)
 	check("metrics_server", state.Components.MetricsServer, defs.Components.MetricsServer)
-	check("hetzner_csi", state.Components.HetznerCSI, defs.Components.HetznerCSI)
+	for _, prov := range slices.Sorted(maps.Keys(state.Storage)) {
+		check("storage/"+prov, state.Storage[prov], defs.Storage[state.Engine.Type][prov])
+	}
 	return updates
 }
 
-func formatProvisionedComponents(sc clusterdir.Components) string {
+func formatProvisionedComponents(sc clusterdir.Components, storage map[string]string) string {
 	var parts []string
 	if sc.Console != "" {
 		parts = append(parts, "console "+sc.Console)
@@ -332,8 +356,10 @@ func formatProvisionedComponents(sc clusterdir.Components) string {
 	if sc.MetricsServer != "" {
 		parts = append(parts, "metrics_server "+sc.MetricsServer)
 	}
-	if sc.HetznerCSI != "" {
-		parts = append(parts, "hetzner_csi "+sc.HetznerCSI)
+	for _, prov := range slices.Sorted(maps.Keys(storage)) {
+		if ver := storage[prov]; ver != "" {
+			parts = append(parts, "storage/"+prov+" "+ver)
+		}
 	}
 	return strings.Join(parts, ", ")
 }

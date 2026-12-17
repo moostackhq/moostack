@@ -93,16 +93,22 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	plannedDomain := d.Cluster.Domain
-	plannedDefaultStorage := d.Cluster.Storage.EffectiveDefault()
+	plannedStorage := d.Cluster.Storage.Clone()
+	plannedDefaultStorage := plannedStorage.EffectiveDefault()
+	storageSpecs := orchestratorForCheck(env).Capabilities().StorageProviders
+	defaultVolSize := defaultVolumeSizeFunc(plannedStorage, storageSpecs)
 	planned, err := spec.Resolve(appfile.ResolveInput{
 		Domain:            plannedDomain,
 		DefaultStorage:    plannedDefaultStorage,
-		DefaultVolumeSize: clusterdir.DefaultVolumeSize,
+		DefaultVolumeSize: defaultVolSize,
 		ContainerImages:   placeholders.containers,
 		CronImages:        placeholders.cron,
 	})
 	if err != nil {
 		return appfile.FormatError(err)
+	}
+	if err := checkDeclaredVolumeBackends(d.Cluster.Storage, storageSpecs, planned.VolumeSpecs); err != nil {
+		return err
 	}
 	var resolvedSecret deploySecretStore
 	if len(spec.Secrets) > 0 {
@@ -149,7 +155,8 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	connecting.Done()
 
 	updating, existingVolumes := existingAppState(apps, spec.Ref)
-	if err := confirmPlan(ctx, env, cmd, formatDeployPlan(d.Cluster.Ref, spec, planned, updating, resolvedSecret.planLabel, existingVolumes...)); err != nil {
+	resizeModeOf := volumeResizeModeFunc(d.Cluster.Storage, orch.Capabilities().StorageProviders)
+	if err := confirmPlan(ctx, env, cmd, formatDeployPlanWithStorage(d.Cluster.Ref, spec, planned, updating, resolvedSecret.planLabel, existingVolumes, resizeModeOf)); err != nil {
 		return err
 	}
 
@@ -188,9 +195,9 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		checking.Fail()
 		return fmt.Errorf("%s's domain changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
-	if spec.HasUnpinnedVolumes() && d.Cluster.Storage.EffectiveDefault() != plannedDefaultStorage {
+	if len(planned.VolumeSpecs) > 0 && !d.Cluster.Storage.Equal(plannedStorage) {
 		checking.Fail()
-		return fmt.Errorf("%s's default storage changed in the remote meanwhile; run again", d.Cluster.Ref)
+		return fmt.Errorf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
 	if len(spec.Secrets) > 0 {
 		afterSecret, err := resolveDeploySecretStore(env, d, spec.Ref, overrideTarget)
@@ -238,7 +245,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		checked, err = spec.Resolve(appfile.ResolveInput{
 			Domain:            d.Cluster.Domain,
 			DefaultStorage:    d.Cluster.Storage.EffectiveDefault(),
-			DefaultVolumeSize: clusterdir.DefaultVolumeSize,
+			DefaultVolumeSize: defaultVolumeSizeFunc(d.Cluster.Storage, orch.Capabilities().StorageProviders),
 			ContainerImages:   placeholders.containers,
 			CronImages:        placeholders.cron,
 			Secrets:           secrets,
@@ -247,6 +254,10 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			checking.Fail()
 			return appfile.FormatError(err)
 		}
+	}
+	if err := checkDeclaredVolumeBackends(d.Cluster.Storage, orch.Capabilities().StorageProviders, checked.VolumeSpecs); err != nil {
+		checking.Fail()
+		return err
 	}
 	if err := orch.CheckOnCluster(ctx, checked); err != nil {
 		checking.Fail()
@@ -269,7 +280,7 @@ func deploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	run, err := spec.Resolve(appfile.ResolveInput{
 		Domain:            d.Cluster.Domain,
 		DefaultStorage:    d.Cluster.Storage.EffectiveDefault(),
-		DefaultVolumeSize: clusterdir.DefaultVolumeSize,
+		DefaultVolumeSize: defaultVolumeSizeFunc(d.Cluster.Storage, orch.Capabilities().StorageProviders),
 		ContainerImages:   images.containers,
 		CronImages:        images.cron,
 		Secrets:           secrets,

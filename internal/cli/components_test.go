@@ -111,8 +111,8 @@ func TestOnDemandComponentVersionsAndReconciliation(t *testing.T) {
 	if state.Components.Console != defs.Components.Console || state.Components.Zot != defs.Components.Zot || state.Components.CertManager != defs.Components.CertManager {
 		t.Fatalf("state.Components = %+v", state.Components)
 	}
-	if state.Components.MetricsServer != "" || state.Components.HetznerCSI != "" {
-		t.Fatalf("optional components recorded before enable: %+v", state.Components)
+	if state.Components.MetricsServer != "" || len(state.Storage) != 0 {
+		t.Fatalf("optional components/storage recorded before enable: comps=%+v storage=%+v", state.Components, state.Storage)
 	}
 	if c.consoleRuns != consoleImageRef(defs.Components.Console) {
 		t.Fatalf("console image = %q, want %q", c.consoleRuns, consoleImageRef(defs.Components.Console))
@@ -250,8 +250,8 @@ func TestHetznerCSIVersionReconcileAndRemoval(t *testing.T) {
 	key := sshKey(t, home)
 
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	if st, _, err := prodDir(t, home).State(); err != nil || st.Components.HetznerCSI != "" {
-		t.Fatalf("hetzner_csi recorded before enable: st=%q err=%v", st.Components.HetznerCSI, err)
+	if st, _, err := prodDir(t, home).State(); err != nil || st.Storage["hetzner"] != "" {
+		t.Fatalf("storage[hetzner] recorded before enable: st=%q err=%v", st.Storage["hetzner"], err)
 	}
 
 	_, stderr, err := runStorageCmd(t, c, home, strings.NewReader("hc_tok_1\n"), nil, "--key", key, "cluster", "storage", "set", "hetzner", "--token-stdin", "-y")
@@ -262,8 +262,8 @@ func TestHetznerCSIVersionReconcileAndRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Components.HetznerCSI != defaults.Load().Components.HetznerCSI {
-		t.Fatalf("hetzner_csi state after enable = %q", st.Components.HetznerCSI)
+	if st.Storage["hetzner"] != defaults.Load().Storage["k3s"]["hetzner"] {
+		t.Fatalf("storage[hetzner] state after enable = %q", st.Storage["hetzner"])
 	}
 
 	clusterPath := filepath.Join(prodDir(t, home).Path, "cluster.yaml")
@@ -271,41 +271,39 @@ func TestHetznerCSIVersionReconcileAndRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	withBump := string(raw) + "\n  hetzner_csi: v2.26.0\n"
-	if !strings.Contains(string(raw), "\ncomponents:\n") {
-		withBump = string(raw) + "\ncomponents:\n  hetzner_csi: v2.26.0\n"
-	} else {
-		withBump = strings.Replace(string(raw), "\ncomponents:\n", "\ncomponents:\n  hetzner_csi: v2.26.0\n", 1)
+	withBump := strings.Replace(string(raw), "    hetzner:\n", "    hetzner:\n      version: v2.26.0\n", 1)
+	if !strings.Contains(withBump, "version: v2.26.0") {
+		t.Fatalf("failed to inject storage provider version into cluster.yaml:\n%s", raw)
 	}
 	if err := os.WriteFile(clusterPath, []byte(withBump), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out := mustRun(t, c, home, "--key", key, "cluster", "apply", "-y")
-	if !strings.Contains(out, "~ hetzner_csi: v2.25.0 -> v2.26.0") {
-		t.Errorf("plan missing hetzner_csi version diff:\n%s", out)
+	if !strings.Contains(out, "~ hetzner version: v2.25.0 -> v2.26.0") {
+		t.Errorf("plan missing hetzner version diff:\n%s", out)
 	}
 	st2, _, err := prodDir(t, home).State()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st2.Components.HetznerCSI != "v2.26.0" {
-		t.Fatalf("hetzner_csi state after upgrade = %q, want v2.26.0", st2.Components.HetznerCSI)
+	if st2.Storage["hetzner"] != "v2.26.0" {
+		t.Fatalf("storage[hetzner] state after upgrade = %q, want v2.26.0", st2.Storage["hetzner"])
 	}
 
-	withTrailing := strings.Replace(withBump, "hetzner_csi: v2.26.0", "hetzner_csi: v2.26.0_", 1)
+	withTrailing := strings.Replace(withBump, "version: v2.26.0", "version: v2.26.0_", 1)
 	if err := os.WriteFile(clusterPath, []byte(withTrailing), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out2 := mustRun(t, c, home, "--key", key, "cluster", "apply", "-y")
-	if !strings.Contains(out2, "~ hetzner_csi: v2.26.0 -> v2.26.0_") {
-		t.Errorf("plan missed hetzner_csi exact-tag reconciliation from v2.26.0 to v2.26.0_:\n%s", out2)
+	if !strings.Contains(out2, "~ hetzner version: v2.26.0 -> v2.26.0_") {
+		t.Errorf("plan missed hetzner exact-tag reconciliation from v2.26.0 to v2.26.0_:\n%s", out2)
 	}
 	liveAfter, err := c.orch.ClusterState(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if hs, ok := findStorageState(liveAfter.Storage, "hetzner"); !ok || hs.Version != "v2.26.0_" {
-		t.Fatalf("live hetzner_csi version after exact-tag upgrade = %+v (ok=%t), want v2.26.0_", hs, ok)
+		t.Fatalf("live hetzner version after exact-tag upgrade = %+v (ok=%t), want v2.26.0_", hs, ok)
 	}
 
 	_, stderr, err = runStorageCmd(t, c, home, nil, nil, "--key", key, "cluster", "storage", "remove", "hetzner", "-y")
@@ -316,8 +314,8 @@ func TestHetznerCSIVersionReconcileAndRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st3.Components.HetznerCSI != "" {
-		t.Fatalf("hetzner_csi state remained after removal: %q", st3.Components.HetznerCSI)
+	if st3.Storage["hetzner"] != "" {
+		t.Fatalf("storage[hetzner] state remained after removal: %q", st3.Storage["hetzner"])
 	}
 }
 
@@ -344,25 +342,19 @@ func TestLiveImageDriftWithEmptyLiveVersionReportsStatusDriftAndReconciles(t *te
 		t.Fatal(err)
 	}
 	c.orch.Fake.SetFeaturesState(model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: ""})
-	c.orch.SetStorageState(model.StorageState{
-		Name:       "hetzner",
-		FS:         "ext4",
-		SecretHash: model.StorageSecretHash("hc_tok_1"),
-		Version:    "",
-		Ready:      true,
-	})
+	c.orch.SetStorageState(testHetznerState("ext4", model.StorageSecretHash(map[string]string{"token": "hc_tok_1"}), "", true))
 
 	statusOut := mustRun(t, c, home, "cluster", "status")
 	if !strings.Contains(statusOut, "component metrics_server on prod differs from cluster.state.yaml") {
 		t.Errorf("cluster status missed drifted metrics_server with empty live version:\n%s", statusOut)
 	}
-	if !strings.Contains(statusOut, "component hetzner_csi on prod differs from cluster.state.yaml") {
-		t.Errorf("cluster status missed drifted hetzner_csi with empty live version:\n%s", statusOut)
+	if !strings.Contains(statusOut, "storage/hetzner on prod differs from cluster.state.yaml") {
+		t.Errorf("cluster status missed drifted storage/hetzner with empty live version:\n%s", statusOut)
 	}
 
 	applyOut := mustRun(t, c, home, "--key", key, "cluster", "apply", "-y")
-	if !strings.Contains(applyOut, "~ hetzner_csi: unknown -> "+defaults.Load().Components.HetznerCSI) {
-		t.Errorf("cluster apply missed hetzner_csi reconciliation from unknown live version:\n%s", applyOut)
+	if !strings.Contains(applyOut, "~ hetzner version: unknown -> "+defaults.Load().Storage["k3s"]["hetzner"]) {
+		t.Errorf("cluster apply missed hetzner reconciliation from unknown live version:\n%s", applyOut)
 	}
 	live, err := c.orch.ClusterState(t.Context())
 	if err != nil {
@@ -402,14 +394,15 @@ func TestShortcutCommandsRefuseLiveMetricsHetznerAndConsoleDrift(t *testing.T) {
 		}
 	})
 
-	t.Run("hetzner_csi drifted live version blocks node-add", func(t *testing.T) {
-		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "ext4", SecretHash: model.StorageSecretHash("hc_tok_1"), Version: "v2.24.0", Ready: true})
-		defer c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "ext4", SecretHash: model.StorageSecretHash("hc_tok_1"), Version: defaults.Load().Components.HetznerCSI, Ready: true})
+	t.Run("hetzner drifted live version blocks node-add", func(t *testing.T) {
+		tokHash := model.StorageSecretHash(map[string]string{"token": "hc_tok_1"})
+		c.orch.SetStorageState(testHetznerState("ext4", tokHash, "v2.24.0", true))
+		defer c.orch.SetStorageState(testHetznerState("ext4", tokHash, defaults.Load().Storage["k3s"]["hetzner"], true))
 		var out strings.Builder
 		env := fakeEnvFor(c, home, nil)
 		env.Stdout, env.Stderr = &out, &out
 		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h2"}); err == nil || !strings.Contains(err.Error(), "storage drift") {
-			t.Fatalf("node-add with drifted hetzner_csi version = %v, want storage drift refusal", err)
+			t.Fatalf("node-add with drifted hetzner version = %v, want storage drift refusal", err)
 		}
 	})
 
@@ -547,11 +540,13 @@ func TestAvailableUpdatesSkipsNonSemverAndChecksOptionalComponents(t *testing.T)
 			Zot:           defs.Components.Zot,
 			CertManager:   defs.Components.CertManager,
 			MetricsServer: "v0.8.0",
-			HetznerCSI:    "v2.24.0",
+		},
+		Storage: map[string]string{
+			"hetzner": "v2.24.0",
 		},
 	})
-	if len(updates) != 2 || updates[0].Component != "metrics_server" || updates[1].Component != "hetzner_csi" {
-		t.Fatalf("availableComponentUpdates = %+v, want metrics_server and hetzner_csi only", updates)
+	if len(updates) != 2 || updates[0].Component != "metrics_server" || updates[1].Component != "storage/hetzner" {
+		t.Fatalf("availableComponentUpdates = %+v, want metrics_server and storage/hetzner only", updates)
 	}
 	devUpdates := availableComponentUpdates(clusterdir.State{
 		Engine: clusterdir.Engine{Type: "k3s", Version: defs.Engine.Version},
@@ -563,5 +558,54 @@ func TestAvailableUpdatesSkipsNonSemverAndChecksOptionalComponents(t *testing.T)
 	})
 	if len(devUpdates) != 0 {
 		t.Fatalf("availableComponentUpdates(dev) = %+v, want empty", devUpdates)
+	}
+}
+
+func TestStatusAndApplyAgreeWhenStateStorageMissingAndLiveDiffersFromDefault(t *testing.T) {
+	t.Parallel()
+	c, home := prodWithANode(t)
+	key := sshKey(t, home)
+	dir := filepath.Join(home, "clusters", "default", "prod")
+
+	if _, stderr, err := runStorageCmd(t, c, home, strings.NewReader("hc_tok\n"), nil, "--key", key,
+		"cluster", "storage", "set", "hetzner", "--token-stdin", "-y"); err != nil {
+		t.Fatalf("set hetzner: %v\n%s", err, stderr)
+	}
+	d, err := clusterdir.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateState(func(s *clusterdir.State) error {
+		s.Storage = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	commitClusterDir(t, home, "clear state storage")
+	liveBefore, _ := c.orch.ClusterState(t.Context())
+	for _, s := range liveBefore.Storage {
+		if s.Name == "hetzner" {
+			old := s.Clone()
+			old.Version = "v2.24.0"
+			c.orch.SetStorageState(old)
+		}
+	}
+
+	_, applyErrOut, err := runStorageCmd(t, c, home, nil, nil, "--key", key, "cluster", "apply", "--dry-run")
+	if err != nil {
+		t.Fatalf("apply --dry-run: %v\n%s", err, applyErrOut)
+	}
+	if !strings.Contains(applyErrOut, "v2.24.0 ->") {
+		t.Fatalf("apply --dry-run missing version upgrade:\n%s", applyErrOut)
+	}
+	statusOut, _, err := runStorageCmd(t, c, home, nil, nil, "cluster", "status")
+	if err != nil {
+		t.Fatalf("cluster status: %v", err)
+	}
+	if !strings.Contains(statusOut, "Drift:") || !strings.Contains(statusOut, "storage/hetzner") {
+		t.Fatalf("cluster status missed drift when state.Storage missing and live != default:\n%s", statusOut)
+	}
+	if _, _, err := runStorageCmd(t, c, home, nil, nil, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "storage drift") {
+		t.Fatalf("node-add with missing state.Storage and outdated live version = %v, want storage drift refusal", err)
 	}
 }

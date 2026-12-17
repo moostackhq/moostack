@@ -11,11 +11,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"maps"
 	"math/big"
 	"math/rand/v2"
 	"net/netip"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -56,6 +59,106 @@ func TestWithoutHostsTheContractSkipsWhatItTestsOfNodesAndPasses(t *testing.T) {
 	})
 }
 
+func TestTheFakeWithRichStorageProviderKeepsThePortsPromises(t *testing.T) {
+	localSpec := model.StorageProviderSpec{
+		Name:    "local",
+		BuiltIn: true,
+		Volume: model.VolumeCapabilities{
+			Resize: model.ResizeNone,
+			Bounds: model.VolumeSizeBounds{DefaultSize: "1Gi", UnitRule: model.SizeUnitAny},
+		},
+	}
+	cloudSpec := model.StorageProviderSpec{
+		Name:      "cloud",
+		Versioned: true,
+		ProviderOptions: []model.StorageOptionSpec{
+			{Name: "region", Kind: model.StorageOptionString, Required: true},
+			{Name: "mode", Kind: model.StorageOptionEnum, Default: "standard", Allowed: []string{"standard", "ha"}},
+			{Name: "endpoint", Kind: model.StorageOptionURL},
+			{Name: "ca", Kind: model.StorageOptionPEM, RequiresOption: "endpoint"},
+		},
+		BackendOptions: []model.StorageOptionSpec{
+			{Name: "tier", Kind: model.StorageOptionEnum, Default: "nvme", Allowed: []string{"nvme", "hdd"}},
+			{Name: "fs", Kind: model.StorageOptionEnum, Default: "ext4", Allowed: []string{"ext4", "xfs"}},
+			{Name: "profile_tag", Kind: model.StorageOptionString, RequiresOption: "endpoint"},
+		},
+		Credentials: []model.StorageCredentialSpec{
+			{Name: "token", DefaultSecretKey: "CLOUD_TOKEN", Required: true},
+		},
+		Volume: model.VolumeCapabilities{
+			Movable: true,
+			Resize:  model.ResizeOnline,
+			Bounds: model.VolumeSizeBounds{
+				DefaultSize: "10Gi",
+				MinUnits:    10,
+				MaxUnits:    10000,
+				UnitRule:    model.SizeUnitGBOrGiB,
+			},
+			OptionOverrides: []model.VolumeOptionOverride{
+				{
+					Option: "tier",
+					Value:  "hdd",
+					Bounds: model.VolumeSizeBounds{
+						DefaultSize: "40G",
+						MinUnits:    40,
+						MaxUnits:    40000,
+						UnitRule:    model.SizeUnitGB,
+					},
+				},
+			},
+		},
+	}
+	archiveSpec := model.StorageProviderSpec{
+		Name: "archive",
+		ProviderOptions: []model.StorageOptionSpec{
+			{Name: "endpoint", Kind: model.StorageOptionURL},
+			{Name: "ca", Kind: model.StorageOptionPEM, RequiresOption: "endpoint"},
+		},
+		Volume: model.VolumeCapabilities{
+			Movable: true,
+			Resize:  model.ResizeOffline,
+			Bounds:  model.VolumeSizeBounds{DefaultSize: "20Gi", MinUnits: 20, MaxUnits: 1000, UnitRule: model.SizeUnitGiB},
+		},
+	}
+
+	f := cluster(t)
+	f.Supported = &orchestrator.Capabilities{
+		MetricsServer:    true,
+		StorageProviders: []model.StorageProviderSpec{cloudSpec, localSpec, archiveSpec},
+	}
+	creds := map[string]string{"token": "rich-tok"}
+	if err := f.ReconcileStorage(context.Background(), model.StorageConfig{
+		Default: "cloud",
+		Providers: []model.StorageProvider{{
+			Name:        "cloud",
+			Version:     "v1.2.3",
+			Options:     map[string]string{"region": "eu-1"},
+			SecretHash:  model.StorageSecretHash(creds),
+			Credentials: creds,
+			Backends:    []model.StorageBackend{{Name: "cloud", Options: map[string]string{"tier": "nvme", "fs": "ext4"}}},
+		}},
+	}, nil); err != nil {
+		t.Fatalf("seed cloud storage: %v", err)
+	}
+
+	orchestratortest.Contract(t, func(t *testing.T) orchestratortest.Cluster {
+		return orchestratortest.Cluster{
+			Orchestrator: f,
+			Host: func(*testing.T) orchestrator.Host {
+				return orchestratortest.Host{}
+			},
+		}
+	})
+
+	st, err := f.ClusterState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "cloud" && s.Ready }) {
+		t.Fatalf("Contract disrupted cloud storage state: %+v", st.Storage)
+	}
+}
+
 func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error {
 	host := orchestratortest.Host{}
 	web := []model.Container{{Name: "web", Image: "example.test/web:1", Replicas: 1}}
@@ -86,7 +189,7 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		},
 		"Environments": func(f *orchestratortest.Fake) error { _, err := f.Environments(ctx); return err },
 		"Apps":         func(f *orchestratortest.Fake) error { _, err := f.Apps(ctx); return err },
-		"Running": func(f *orchestratortest.Fake) error { _, err := f.Running(ctx); return err },
+		"Running":      func(f *orchestratortest.Fake) error { _, err := f.Running(ctx); return err },
 		"Preflight": func(f *orchestratortest.Fake) error {
 			_, err := f.Preflight(ctx, host, orchestrator.NodeRequest{Name: "node-9"})
 			return err
@@ -732,11 +835,36 @@ func TestSequencesOfOperationsMatchAModel(t *testing.T) {
 		replicas int
 		image    string
 	}
+	localSpec := model.StorageProviderSpec{
+		Name:    "local",
+		BuiltIn: true,
+		Volume: model.VolumeCapabilities{
+			Resize: model.ResizeNone,
+			Bounds: model.VolumeSizeBounds{DefaultSize: "1Gi", UnitRule: model.SizeUnitAny},
+		},
+	}
+	mkSpec := func(name string) model.StorageProviderSpec {
+		return model.StorageProviderSpec{
+			Name: name,
+			Volume: model.VolumeCapabilities{
+				Movable: true,
+				Resize:  model.ResizeOnline,
+				Bounds:  model.VolumeSizeBounds{DefaultSize: "10Gi", MinUnits: 10, MaxUnits: 100, UnitRule: model.SizeUnitGBOrGiB},
+			},
+		}
+	}
 	for seed := range uint64(200) {
 		rng := rand.New(rand.NewPCG(seed, 2))
-		f := &orchestratortest.Fake{}
+		f := &orchestratortest.Fake{
+			Supported: &orchestrator.Capabilities{
+				MetricsServer:    true,
+				StorageProviders: []model.StorageProviderSpec{localSpec, mkSpec("a"), mkSpec("b")},
+			},
+		}
 		apps := map[string]map[string]container{}
+		appStorage := map[string]string{}
 		nodes := map[string]bool{}
+		storage := map[string]bool{}
 		var history []string
 		fail := func(format string, args ...any) {
 			t.Helper()
@@ -745,7 +873,7 @@ func TestSequencesOfOperationsMatchAModel(t *testing.T) {
 		for range 30 {
 			app := fmt.Sprintf("app-%d", rng.IntN(3))
 			node := fmt.Sprintf("node-%d", rng.IntN(3))
-			switch rng.IntN(4) {
+			switch rng.IntN(5) {
 			case 0:
 				deployed := model.App{Project: "acme", Environment: "main", Name: app}
 				want := map[string]container{}
@@ -762,11 +890,33 @@ func TestSequencesOfOperationsMatchAModel(t *testing.T) {
 					want["web"] = c
 					deployed.Containers = append(deployed.Containers, model.Container{Name: "web", Image: c.image, Replicas: c.replicas})
 				}
-				history = append(history, fmt.Sprintf("deploy %s %v", app, want))
+				bk, hadStorage := appStorage[app]
+				if !hadStorage && len(apps[app]) == 0 {
+					choices := []string{"", "local"}
+					if storage["a"] {
+						choices = append(choices, "a")
+					}
+					if storage["b"] {
+						choices = append(choices, "b")
+					}
+					bk = choices[rng.IntN(len(choices))]
+				}
+				if bk != "" {
+					deployed.Containers[0].Replicas = 1
+					c0 := want[deployed.Containers[0].Name]
+					c0.replicas = 1
+					want[deployed.Containers[0].Name] = c0
+					deployed.Containers[0].Volumes = []model.Volume{{Name: "data", Path: "/data"}}
+					deployed.VolumeSpecs = []model.VolumeSpec{{Name: "data", Storage: bk, SizeRaw: "10Gi", SizeBytes: 10 << 30}}
+				}
+				history = append(history, fmt.Sprintf("deploy %s(%s) %v", app, bk, want))
 				if err := f.Deploy(ctx, deployed, func(orchestrator.Progress) {}); err != nil {
 					fail("Deploy: %v", err)
 				}
 				apps[app] = want
+				if bk != "" {
+					appStorage[app] = bk
+				}
 			case 1:
 				history = append(history, "remove "+app)
 				_, had := apps[app]
@@ -775,6 +925,7 @@ func TestSequencesOfOperationsMatchAModel(t *testing.T) {
 					fail("Remove: %v, with the app there: %t", err, had)
 				}
 				delete(apps, app)
+				delete(appStorage, app)
 			case 2:
 				history = append(history, "add "+node)
 				err := f.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: node, PrivateAddress: netip.MustParseAddr("10.0.0.2")}, func(orchestrator.Progress) {})
@@ -788,6 +939,33 @@ func TestSequencesOfOperationsMatchAModel(t *testing.T) {
 					fail("RemoveNode: %v", err)
 				}
 				delete(nodes, node)
+			case 4:
+				mask := rng.IntN(4)
+				wantStorage := map[string]bool{}
+				cfg := model.StorageConfig{Default: "local"}
+				if mask&1 != 0 {
+					wantStorage["a"] = true
+					cfg.Providers = append(cfg.Providers, model.StorageProvider{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}})
+				}
+				if mask&2 != 0 {
+					wantStorage["b"] = true
+					cfg.Providers = append(cfg.Providers, model.StorageProvider{Name: "b", Backends: []model.StorageBackend{{Name: "b"}}})
+				}
+				blocked := false
+				for _, bk := range appStorage {
+					if bk != "" && bk != "local" && storage[bk] && !wantStorage[bk] {
+						blocked = true
+						break
+					}
+				}
+				history = append(history, fmt.Sprintf("reconcile-storage %v", wantStorage))
+				err := f.ReconcileStorage(ctx, cfg, func(orchestrator.Progress) {})
+				if (err != nil) != blocked {
+					fail("ReconcileStorage(%v) = %v, want blocked=%t", wantStorage, err, blocked)
+				}
+				if !blocked {
+					storage = wantStorage
+				}
 			}
 
 			states, err := f.Apps(ctx)
@@ -842,6 +1020,35 @@ func TestSequencesOfOperationsMatchAModel(t *testing.T) {
 				if !nodes[n.Name] {
 					fail("Nodes has %s, which the model doesn't", n.Name)
 				}
+			}
+			cs, err := f.ClusterState(ctx)
+			if err != nil {
+				fail("ClusterState: %v", err)
+			}
+			wantProvNames := []string{"local"}
+			for name := range storage {
+				wantProvNames = append(wantProvNames, name)
+			}
+			slices.Sort(wantProvNames)
+			var gotProvNames []string
+			for _, ps := range cs.Storage {
+				gotProvNames = append(gotProvNames, ps.Name)
+				if ps.Name == "local" {
+					continue
+				}
+				var wantRefs []string
+				for aName, bk := range appStorage {
+					if bk == ps.Name {
+						wantRefs = append(wantRefs, ref(aName).String()+"/data")
+					}
+				}
+				slices.Sort(wantRefs)
+				if !slices.Equal(ps.InUseBy, wantRefs) {
+					fail("ClusterState.Storage[%s].InUseBy = %v, want %v", ps.Name, ps.InUseBy, wantRefs)
+				}
+			}
+			if !slices.Equal(gotProvNames, wantProvNames) {
+				fail("ClusterState.Storage = %v, want %v", gotProvNames, wantProvNames)
 			}
 		}
 	}
@@ -2431,27 +2638,65 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		}
 
 		noMetrics := &orchestratortest.Fake{
-			Supported: &orchestrator.Capabilities{MetricsServer: false, StorageBackends: []string{"local"}},
+			Supported: &orchestrator.Capabilities{
+				MetricsServer:    false,
+				StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+			},
 		}
 		if err := noMetrics.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true}, func(orchestrator.Progress) {}); err == nil {
 			t.Error("ReconcileFeatures enabled metrics_server when capability is false")
 		}
 	})
 
-	t.Run("ReconcileStorage manages backends, refuses in-use removal, and keeps tell lock-free", func(t *testing.T) {
-		f := &orchestratortest.Fake{
-			Supported: &orchestrator.Capabilities{MetricsServer: true, StorageBackends: []string{"local", "block"}},
+	simpleSpec := func(name string) model.StorageProviderSpec {
+		return model.StorageProviderSpec{
+			Name: name,
+			ProviderOptions: []model.StorageOptionSpec{
+				{Name: "endpoint", Kind: model.StorageOptionURL},
+				{Name: "ca", Kind: model.StorageOptionPEM, RequiresOption: "endpoint"},
+			},
+			BackendOptions: []model.StorageOptionSpec{
+				{Name: "fs", Kind: model.StorageOptionEnum, Default: "ext4", Allowed: []string{"ext4", "xfs"}},
+			},
+			Credentials: []model.StorageCredentialSpec{
+				{Name: "token", DefaultSecretKey: "API_TOKEN", Required: false},
+			},
+			Volume: model.VolumeCapabilities{
+				Movable: true,
+				Resize:  model.ResizeOnline,
+				Bounds:  model.VolumeSizeBounds{DefaultSize: "10Gi", UnitRule: model.SizeUnitAny},
+			},
 		}
+	}
+	localSpec := model.StorageProviderSpec{
+		Name:    "local",
+		BuiltIn: true,
+		Volume: model.VolumeCapabilities{
+			Resize: model.ResizeNone,
+			Bounds: model.VolumeSizeBounds{DefaultSize: "1Gi", UnitRule: model.SizeUnitAny},
+		},
+	}
+
+	t.Run("ReconcileStorage manages providers, refuses in-use removal, and keeps tell lock-free", func(t *testing.T) {
+		f := &orchestratortest.Fake{
+			Supported: &orchestrator.Capabilities{
+				MetricsServer:    true,
+				StorageProviders: []model.StorageProviderSpec{localSpec, simpleSpec("block")},
+			},
+		}
+		creds := map[string]string{"token": "secret-token"}
+		wantHash := model.StorageSecretHash(creds)
 		want := model.StorageConfig{
 			Default: "block",
-			Backends: []model.StorageBackend{
+			Providers: []model.StorageProvider{
 				{
 					Name:        "block",
-					FS:          "ext4",
-					Endpoint:    "https://storage.example.test/v1",
-					CA:          "ca-pem",
-					SecretHash:  "0123456789abcdef",
-					Credentials: map[string]string{"TOKEN": "secret-token"},
+					Options:     map[string]string{"endpoint": "https://storage.example.test/v1"},
+					SecretHash:  wantHash,
+					Credentials: creds,
+					Backends: []model.StorageBackend{
+						{Name: "block", Options: map[string]string{"fs": "ext4"}},
+					},
 				},
 			},
 		}
@@ -2466,7 +2711,7 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(st.Storage) != 2 || st.Storage[0].Name != "block" || !st.Storage[0].Ready || st.Storage[0].SecretHash != "0123456789abcdef" || st.Storage[1].Name != "local" {
+		if len(st.Storage) != 2 || st.Storage[0].Name != "block" || !st.Storage[0].Ready || st.Storage[0].SecretHash != wantHash || st.Storage[1].Name != "local" {
 			t.Fatalf("ClusterState().Storage = %+v, want sorted [block, local]", st.Storage)
 		}
 
@@ -2488,20 +2733,27 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		}
 	})
 
-	t.Run("ReconcileStorage linearizability, deterministic in-use error, cancel before Applying, and Supported consistency", func(t *testing.T) {
+	t.Run("ReconcileStorage linearizability, deterministic in-use error, cancel before Removing, and Supported consistency", func(t *testing.T) {
 		for range 20 {
 			f := &orchestratortest.Fake{
-				Supported: &orchestrator.Capabilities{MetricsServer: true, StorageBackends: []string{"local", "a", "b"}},
+				Supported: &orchestrator.Capabilities{
+					MetricsServer:    true,
+					StorageProviders: []model.StorageProviderSpec{localSpec, simpleSpec("a"), simpleSpec("b")},
+				},
 			}
 			var wg sync.WaitGroup
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				_ = f.ReconcileStorage(ctx, model.StorageConfig{Backends: []model.StorageBackend{{Name: "a"}}}, nil)
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{
+					Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}}},
+				}, nil)
 			}()
 			go func() {
 				defer wg.Done()
-				_ = f.ReconcileStorage(ctx, model.StorageConfig{Backends: []model.StorageBackend{{Name: "b"}}}, nil)
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{
+					Providers: []model.StorageProvider{{Name: "b", Backends: []model.StorageBackend{{Name: "b"}}}},
+				}, nil)
 			}()
 			wg.Wait()
 			st, err := f.ClusterState(ctx)
@@ -2519,16 +2771,26 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 
 		for range 20 {
 			f := &orchestratortest.Fake{
-				Supported: &orchestrator.Capabilities{MetricsServer: true, StorageBackends: []string{"local", "a", "b"}},
+				Supported: &orchestrator.Capabilities{
+					MetricsServer:    true,
+					StorageProviders: []model.StorageProviderSpec{localSpec, simpleSpec("a"), simpleSpec("b")},
+				},
 			}
-			if err := f.ReconcileStorage(ctx, model.StorageConfig{Backends: []model.StorageBackend{{Name: "a"}}}, nil); err != nil {
+			if err := f.ReconcileStorage(ctx, model.StorageConfig{
+				Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}}},
+			}, nil); err != nil {
 				t.Fatal(err)
 			}
 			var wg sync.WaitGroup
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				_ = f.ReconcileStorage(ctx, model.StorageConfig{Backends: []model.StorageBackend{{Name: "a"}, {Name: "b"}}}, nil)
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{
+					Providers: []model.StorageProvider{
+						{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}},
+						{Name: "b", Backends: []model.StorageBackend{{Name: "b"}}},
+					},
+				}, nil)
 			}()
 			go func() {
 				defer wg.Done()
@@ -2549,10 +2811,16 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		}
 
 		f := &orchestratortest.Fake{
-			Supported: &orchestrator.Capabilities{MetricsServer: true, StorageBackends: []string{"local", "alpha", "beta"}},
+			Supported: &orchestrator.Capabilities{
+				MetricsServer:    true,
+				StorageProviders: []model.StorageProviderSpec{localSpec, simpleSpec("alpha"), simpleSpec("beta")},
+			},
 		}
 		if err := f.ReconcileStorage(ctx, model.StorageConfig{
-			Backends: []model.StorageBackend{{Name: "alpha"}, {Name: "beta"}},
+			Providers: []model.StorageProvider{
+				{Name: "alpha", Backends: []model.StorageBackend{{Name: "alpha"}}},
+				{Name: "beta", Backends: []model.StorageBackend{{Name: "beta"}}},
+			},
 		}, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -2568,22 +2836,22 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		}
 
 		f.StorageInUse = nil
-		cause := errors.New("stop during remove done")
+		cause := errors.New("stop during apply done")
 		cctx, cancel := context.WithCancelCause(ctx)
 		var events []orchestrator.Progress
 		err := f.ReconcileStorage(cctx, model.StorageConfig{
-			Backends: []model.StorageBackend{{Name: "beta"}},
+			Providers: []model.StorageProvider{{Name: "beta", Backends: []model.StorageBackend{{Name: "beta"}}}},
 		}, func(p orchestrator.Progress) {
 			events = append(events, p)
-			if p.Step == orchestrator.Removing && p.Outcome == orchestrator.Done {
+			if p.Step == orchestrator.WaitingForReady && p.Outcome == orchestrator.Done {
 				cancel(cause)
 			}
 		})
 		if !errors.Is(err, cause) {
 			t.Fatalf("ReconcileStorage = %v, want %v", err, cause)
 		}
-		if slices.ContainsFunc(events, func(p orchestrator.Progress) bool { return p.Step == orchestrator.Applying }) {
-			t.Errorf("emitted Applying after cancellation during Removing Done: %+v", events)
+		if slices.ContainsFunc(events, func(p orchestrator.Progress) bool { return p.Step == orchestrator.Removing }) {
+			t.Errorf("emitted Removing after cancellation during WaitingForReady Done: %+v", events)
 		}
 
 		noLocal := &orchestratortest.Fake{Supported: &orchestrator.Capabilities{MetricsServer: false}}
@@ -2602,103 +2870,168 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		}
 	})
 
-	t.Run("Hetzner volume guards, class mismatch priority, and online resize", func(t *testing.T) {
-		f := cluster(t)
+	t.Run("1:N multi-backend removal, multi-secret hash rotation, OptionOverrides, and ResizeOffline", func(t *testing.T) {
+		cloudSpec := model.StorageProviderSpec{
+			Name:      "cloud",
+			Versioned: true,
+			ProviderOptions: []model.StorageOptionSpec{
+				{Name: "region", Kind: model.StorageOptionString, Required: true},
+				{Name: "endpoint", Kind: model.StorageOptionURL},
+				{Name: "ca", Kind: model.StorageOptionPEM, RequiresOption: "endpoint"},
+			},
+			BackendOptions: []model.StorageOptionSpec{
+				{Name: "tier", Kind: model.StorageOptionEnum, Default: "nvme", Allowed: []string{"nvme", "hdd"}},
+				{Name: "fs", Kind: model.StorageOptionEnum, Default: "ext4", Allowed: []string{"ext4", "xfs"}},
+			},
+			Credentials: []model.StorageCredentialSpec{
+				{Name: "access_key", DefaultSecretKey: "CLOUD_ACCESS_KEY", Required: true},
+				{Name: "secret_key", DefaultSecretKey: "CLOUD_SECRET_KEY", Required: true},
+			},
+			Volume: model.VolumeCapabilities{
+				Movable: true,
+				Resize:  model.ResizeOffline,
+				Bounds: model.VolumeSizeBounds{
+					DefaultSize: "10G",
+					MinUnits:    10,
+					MaxUnits:    10000,
+					UnitRule:    model.SizeUnitGB,
+				},
+				OptionOverrides: []model.VolumeOptionOverride{
+					{
+						Option: "tier",
+						Value:  "hdd",
+						Bounds: model.VolumeSizeBounds{
+							DefaultSize: "40G",
+							MinUnits:    40,
+							MaxUnits:    40000,
+							UnitRule:    model.SizeUnitGB,
+						},
+					},
+				},
+			},
+		}
+		f := &orchestratortest.Fake{
+			Supported: &orchestrator.Capabilities{
+				MetricsServer:    true,
+				StorageProviders: []model.StorageProviderSpec{localSpec, cloudSpec},
+			},
+		}
+		credsV1 := map[string]string{"access_key": "ak-1", "secret_key": "sk-1"}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Default: "fast",
+			Providers: []model.StorageProvider{
+				{
+					Name:        "cloud",
+					Version:     "v1.2.0",
+					Options:     map[string]string{"region": "eu-1"},
+					Credentials: credsV1,
+					Backends: []model.StorageBackend{
+						{Name: "fast", Options: map[string]string{"tier": "nvme", "fs": "ext4"}},
+						{Name: "bulk", Options: map[string]string{"tier": "hdd", "fs": "xfs"}},
+					},
+				},
+			},
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("ReconcileStorage(cloud 2 backends): %v", err)
+		}
+
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cloudIdx := slices.IndexFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "cloud" })
+		if cloudIdx < 0 || st.Storage[cloudIdx].SecretHash != model.StorageSecretHash(credsV1) || len(st.Storage[cloudIdx].Backends) != 2 {
+			t.Fatalf("ClusterState.Storage = %+v, want cloud with 2 backends and v1 secret hash", st.Storage)
+		}
+
 		mkApp := func(name, storage, size string, strategy model.DeployStrategy) model.App {
-			sizeBytes, _ := model.ParseVolumeSize(size)
-			return model.App{
+			var sizeBytes int64
+			if size != "" {
+				sizeBytes, _ = model.ParseVolumeSize(size)
+			}
+			app := model.App{
 				Project: "acme", Environment: "main", Name: name,
 				Containers: []model.Container{{
 					Name: "web", Image: "example.test/web:1", Replicas: 1, Strategy: strategy,
 					Volumes: []model.Volume{{Name: "data", Path: "/data"}},
 				}},
-				VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: storage, SizeRaw: size, SizeBytes: sizeBytes}},
 			}
+			if storage != "" || size != "" {
+				app.VolumeSpecs = []model.VolumeSpec{{Name: "data", Storage: storage, SizeRaw: size, SizeBytes: sizeBytes}}
+			}
+			return app
 		}
-		if err := f.Deploy(ctx, mkApp("local-vol", "local", "2Gi", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy(local 2Gi): %v", err)
+
+		if err := f.CheckOnCluster(ctx, mkApp("bulk-small", "bulk", "20G", model.StrategyDefault)); err == nil {
+			t.Error("CheckOnCluster accepted 20G on hdd backend with 40G minimum")
+		}
+		if err := f.CheckOnCluster(ctx, mkApp("fast-rolling", "fast", "10G", model.StrategyRolling)); err == nil {
+			t.Error("CheckOnCluster accepted StrategyRolling on movable backend")
+		}
+
+		if err := f.Deploy(ctx, mkApp("fast-app", "fast", "10G", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(fast 10G): %v", err)
+		}
+		if err := f.Deploy(ctx, mkApp("bulk-app", "bulk", "", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(bulk default size): %v", err)
+		}
+		if err := f.CheckOnCluster(ctx, mkApp("fast-app", "bulk", "40G", model.StrategyDefault)); err == nil || !strings.Contains(err.Error(), "volumes.data.storage: fast") {
+			t.Errorf("CheckOnCluster(fast -> sibling bulk) = %v, want immutability pin hint", err)
+		}
+		if err := f.Deploy(ctx, mkApp("fast-app", "fast", "20G", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(ResizeOffline 10G -> 20G): %v", err)
+		}
+		if err := f.CheckOnCluster(ctx, mkApp("fast-app", "fast", "10G", model.StrategyDefault)); err == nil {
+			t.Error("CheckOnCluster accepted ResizeOffline shrink 20G -> 10G")
+		}
+
+		credsV2 := map[string]string{"access_key": "ak-1", "secret_key": "sk-2"}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Default: "fast",
+			Providers: []model.StorageProvider{
+				{
+					Name:        "cloud",
+					Version:     "v1.2.0",
+					Options:     map[string]string{"region": "eu-1"},
+					Credentials: credsV2,
+					Backends: []model.StorageBackend{
+						{Name: "fast", Options: map[string]string{"tier": "nvme", "fs": "ext4"}},
+					},
+				},
+			},
+		}, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), "acme/main/bulk-app/data") {
+			t.Errorf("ReconcileStorage(remove in-use backend bulk) = %v, want per-backend in-use refusal", err)
+		}
+
+		if err := f.Remove(ctx, ref("bulk-app"), func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Remove(bulk-app): %v", err)
 		}
 		if err := f.ReconcileStorage(ctx, model.StorageConfig{
-			Default: "local",
-			Backends: []model.StorageBackend{
-				{Name: "local"},
+			Default: "fast",
+			Providers: []model.StorageProvider{
 				{
-					Name:        "hetzner",
-					Version:     "v2.25.0",
-					FS:          "ext4",
-					Credentials: map[string]string{"token": "hc_fake_token"},
+					Name:        "cloud",
+					Version:     "v1.2.0",
+					Options:     map[string]string{"region": "eu-1"},
+					Credentials: credsV2,
+					Backends: []model.StorageBackend{
+						{Name: "fast", Options: map[string]string{"tier": "nvme", "fs": "ext4"}},
+					},
 				},
 			},
 		}, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("ReconcileStorage(enable hetzner): %v", err)
+			t.Fatalf("ReconcileStorage(prune bulk + rotate creds): %v", err)
 		}
-		if err := f.CheckOnCluster(ctx, mkApp("local-vol", "hetzner", "2Gi", model.StrategyRolling)); err == nil || !strings.Contains(err.Error(), "volumes.data.storage: local") {
-			t.Errorf("CheckOnCluster(local -> hetzner 2Gi+rolling) = %v, want storage-backend mismatch with pin hint", err)
-		}
-		for _, bad := range []model.App{
-			mkApp("hc-vol", "hetzner", "5Gi", model.StrategyDefault),
-			mkApp("hc-vol", "hetzner", "10001Gi", model.StrategyDefault),
-			mkApp("hc-vol", "hetzner", "10500Mi", model.StrategyDefault),
-			mkApp("hc-vol", "hetzner", "10Gi", model.StrategyRolling),
-		} {
-			if err := f.CheckOnCluster(ctx, bad); err == nil {
-				t.Errorf("CheckOnCluster(%+v) = nil, want refusal", bad.VolumeSpecs)
-			}
-		}
-		if err := f.Check(mkApp("bad-offline", "s3", "10Gi", model.StrategyDefault)); err == nil {
-			t.Error("Check accepted unknown storage backend offline")
-		}
-		if err := f.Deploy(ctx, mkApp("hc-vol", "hetzner", "10Gi", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy(hetzner 10Gi): %v", err)
-		}
-		if err := f.ReconcileStorage(ctx, model.StorageConfig{
-			Default:  "local",
-			Backends: []model.StorageBackend{{Name: "local"}},
-		}, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), "acme/main/hc-vol/data") {
-			t.Errorf("ReconcileStorage(disable hetzner while in use) = %v, want in-use refusal", err)
-		}
-		if err := f.Deploy(ctx, mkApp("hc-vol", "hetzner", "20Gi", model.StrategyDefault), func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Deploy(hetzner 10Gi -> 20Gi): %v", err)
-		}
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				_ = f.Deploy(ctx, mkApp("hc-vol", "hetzner", "30Gi", model.StrategyDefault), func(orchestrator.Progress) {})
-				_, _ = f.Apps(ctx)
-				_, _ = f.ClusterState(ctx)
-			}()
-		}
-		wg.Wait()
-		if err := f.CheckOnCluster(ctx, mkApp("hc-vol", "hetzner", "20Gi", model.StrategyDefault)); err == nil {
-			t.Error("CheckOnCluster accepted hetzner shrink 30Gi -> 20Gi")
-		}
-		apps, err := f.Apps(ctx)
+		st, err = f.ClusterState(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		idx := slices.IndexFunc(apps, func(a model.AppState) bool { return a.Name == "hc-vol" })
-		wantSpec := []model.VolumeSpec{{Name: "data", Storage: "hetzner", SizeRaw: "30Gi", SizeBytes: 30 << 30}}
-		if idx < 0 || !slices.Equal(apps[idx].VolumeSpecs, wantSpec) {
-			t.Errorf("Apps(hc-vol).VolumeSpecs = %+v, want %+v", apps[idx].VolumeSpecs, wantSpec)
+		cloudIdx = slices.IndexFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "cloud" })
+		if cloudIdx < 0 || st.Storage[cloudIdx].SecretHash != model.StorageSecretHash(credsV2) || len(st.Storage[cloudIdx].Backends) != 1 || st.Storage[cloudIdx].Backends[0].Name != "fast" {
+			t.Fatalf("ClusterState after prune+rotate = %+v", st.Storage)
 		}
-		st, err := f.ClusterState(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		hcIdx := slices.IndexFunc(st.Storage, func(s model.StorageState) bool { return s.Name == "hetzner" })
-		if hcIdx < 0 || !slices.Contains(st.Storage[hcIdx].InUseBy, "acme/main/hc-vol/data") {
-			t.Errorf("ClusterState.Storage[hetzner].InUseBy = %+v, want acme/main/hc-vol/data", st.Storage)
-		}
-		if err := f.Remove(ctx, model.AppRef{Project: "acme", Environment: "main", Name: "hc-vol"}, func(orchestrator.Progress) {}); err != nil {
-			t.Fatalf("Remove(hc-vol): %v", err)
-		}
-		if err := f.ReconcileStorage(ctx, model.StorageConfig{
-			Default:  "local",
-			Backends: []model.StorageBackend{{Name: "local"}},
-		}, func(orchestrator.Progress) {}); err != nil {
-			t.Errorf("ReconcileStorage(disable hetzner after app remove): %v", err)
+		if !slices.Contains(st.Storage[cloudIdx].InUseBy, "acme/main/fast-app/data") || !slices.Contains(st.Storage[cloudIdx].Backends[0].InUseBy, "acme/main/fast-app/data") {
+			t.Errorf("expected fast-app/data in provider and backend InUseBy: %+v", st.Storage[cloudIdx])
 		}
 	})
 
@@ -2738,6 +3071,500 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 			err := f.ReconcileACME(ctx, model.ACMEConfig{Email: "ok@example.test"}, []model.Node{{Name: "n", PublicAddress: netip.MustParseAddr(addr)}}, func(orchestrator.Progress) { told = true })
 			if err != nil || !told {
 				t.Errorf("ReconcileACME with public IP %s = %v (told=%t), want reconcile", addr, err, told)
+			}
+		}
+	})
+}
+
+func TestOrchestratorTestIsProductFree(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{
+		"k3s", "k8s", "kube", "kubectl", "kubernetes", "docker", "traefik", "cert-manager", "namespace",
+		"hetzner", "hcloud", "digitalocean", "linode", "vultr", "scaleway",
+		"csi", "storageclass", "persistentvolume", "volumeattachment", "statefulset", "daemonset", "local-path",
+	}
+	allowedNonStdlib := map[string]bool{
+		"github.com/moostackhq/moostack/internal/model":        true,
+		"github.com/moostackhq/moostack/internal/orchestrator": true,
+	}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := parser.ParseFile(fset, name, src, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, imp := range f.Imports {
+			p := strings.Trim(imp.Path.Value, `"`)
+			if strings.Contains(p, ".") && !allowedNonStdlib[p] {
+				t.Errorf("%s imports forbidden package %q", name, p)
+			}
+		}
+		lower := strings.ToLower(string(src))
+		for _, word := range forbidden {
+			if strings.Contains(lower, word) {
+				t.Errorf("%s mentions forbidden term %q", name, word)
+			}
+		}
+	}
+}
+
+func TestFakeReconcileStorageConcurrencyInUseAndCancellation(t *testing.T) {
+	ctx := context.Background()
+	localSpec := model.StorageProviderSpec{
+		Name:    "local",
+		BuiltIn: true,
+		Volume: model.VolumeCapabilities{
+			Resize: model.ResizeNone,
+			Bounds: model.VolumeSizeBounds{DefaultSize: "1Gi", UnitRule: model.SizeUnitAny},
+		},
+	}
+	mkSpec := func(name string) model.StorageProviderSpec {
+		return model.StorageProviderSpec{
+			Name: name,
+			ProviderOptions: []model.StorageOptionSpec{
+				{Name: "endpoint", Kind: model.StorageOptionURL},
+				{Name: "ca", Kind: model.StorageOptionPEM, RequiresOption: "endpoint"},
+			},
+			BackendOptions: []model.StorageOptionSpec{
+				{Name: "fs", Kind: model.StorageOptionEnum, Default: "ext4", Allowed: []string{"ext4", "xfs"}},
+				{Name: "iops", Kind: model.StorageOptionString},
+				{Name: "profile_tag", Kind: model.StorageOptionString, RequiresOption: "iops"},
+				{Name: "endpoint_tag", Kind: model.StorageOptionString, RequiresOption: "endpoint"},
+			},
+			Credentials: []model.StorageCredentialSpec{
+				{Name: "token", DefaultSecretKey: "API_TOKEN"},
+			},
+			Volume: model.VolumeCapabilities{
+				Movable: true,
+				Resize:  model.ResizeOnline,
+				Bounds:  model.VolumeSizeBounds{DefaultSize: "10Gi", MinUnits: 10, MaxUnits: 10000, UnitRule: model.SizeUnitGBOrGiB},
+			},
+		}
+	}
+	mkApp := func(name, backend string) model.App {
+		return model.App{
+			Project: "acme", Environment: "main", Name: name,
+			Containers: []model.Container{{
+				Name: "web", Image: "example.test/web:1", Replicas: 1,
+				Volumes: []model.Volume{{Name: "data", Path: "/data"}},
+			}},
+			VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: backend, SizeRaw: "10Gi", SizeBytes: 10 << 30}},
+		}
+	}
+	newFake := func() *orchestratortest.Fake {
+		return &orchestratortest.Fake{
+			Supported: &orchestrator.Capabilities{
+				MetricsServer:    true,
+				StorageProviders: []model.StorageProviderSpec{localSpec, mkSpec("a"), mkSpec("b")},
+			},
+		}
+	}
+
+	t.Run("concurrent apply does not wipe concurrently added in-use provider", func(t *testing.T) {
+		f := newFake()
+		injected := false
+		var events []orchestrator.Progress
+		err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}}},
+		}, func(p orchestrator.Progress) {
+			events = append(events, p)
+			if !injected && p.Step == orchestrator.WaitingForReady && p.Item == "a" && p.Outcome == orchestrator.Waiting {
+				injected = true
+				if err := f.ReconcileStorage(ctx, model.StorageConfig{
+					Providers: []model.StorageProvider{{Name: "b", Backends: []model.StorageBackend{{Name: "b"}}}},
+				}, nil); err != nil {
+					t.Errorf("concurrent install b: %v", err)
+				}
+				if err := f.Deploy(ctx, mkApp("bapp", "b"), func(orchestrator.Progress) {}); err != nil {
+					t.Errorf("concurrent deploy bapp: %v", err)
+				}
+			}
+		})
+		if err == nil || !strings.Contains(err.Error(), "acme/main/bapp/data") {
+			t.Fatalf("ReconcileStorage(a) = %v, want in-use refusal naming bapp/data", err)
+		}
+		if !slices.ContainsFunc(events, func(p orchestrator.Progress) bool {
+			return p.Step == orchestrator.WaitingForReady && p.Item == "a" && p.Outcome == orchestrator.Failed
+		}) {
+			t.Errorf("expected WaitingForReady Failed outcome for a: %+v", events)
+		}
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "b" }) {
+			t.Fatalf("in-use provider b was wiped: %+v", st.Storage)
+		}
+	})
+
+	t.Run("concurrent remove-all does not wipe concurrently added in-use provider", func(t *testing.T) {
+		f := newFake()
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}}},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		injected := false
+		err := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, func(p orchestrator.Progress) {
+			if !injected && p.Step == orchestrator.Removing && p.Item == "a" && p.Outcome == orchestrator.Waiting {
+				injected = true
+				if err := f.ReconcileStorage(ctx, model.StorageConfig{
+					Providers: []model.StorageProvider{
+						{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}},
+						{Name: "b", Backends: []model.StorageBackend{{Name: "b"}}},
+					},
+				}, nil); err != nil {
+					t.Errorf("concurrent install a+b: %v", err)
+				}
+				if err := f.Deploy(ctx, mkApp("bapp", "b"), func(orchestrator.Progress) {}); err != nil {
+					t.Errorf("concurrent deploy bapp: %v", err)
+				}
+			}
+		})
+		if err == nil || !strings.Contains(err.Error(), "acme/main/bapp/data") {
+			t.Fatalf("ReconcileStorage(local) = %v, want in-use refusal naming bapp/data", err)
+		}
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "b" }) {
+			t.Fatalf("in-use provider b was wiped: %+v", st.Storage)
+		}
+	})
+
+	t.Run("concurrent swap a,b->a vs a,b->b is linearizable", func(t *testing.T) {
+		for range 10 {
+			f := newFake()
+			if err := f.ReconcileStorage(ctx, model.StorageConfig{
+				Providers: []model.StorageProvider{
+					{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}},
+					{Name: "b", Backends: []model.StorageBackend{{Name: "b"}}},
+				},
+			}, nil); err != nil {
+				t.Fatal(err)
+			}
+			applied := make(chan struct{})
+			proceedRemove := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{
+					Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}}},
+				}, func(p orchestrator.Progress) {
+					if p.Step == orchestrator.WaitingForReady && p.Outcome == orchestrator.Done {
+						close(applied)
+						<-proceedRemove
+					}
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				<-applied
+				_ = f.ReconcileStorage(ctx, model.StorageConfig{
+					Providers: []model.StorageProvider{{Name: "b", Backends: []model.StorageBackend{{Name: "b"}}}},
+				}, func(p orchestrator.Progress) {
+					if p.Step == orchestrator.WaitingForReady && p.Outcome == orchestrator.Done {
+						close(proceedRemove)
+					}
+				})
+			}()
+			wg.Wait()
+			st, err := f.ClusterState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, s := range st.Storage {
+				names = append(names, s.Name)
+			}
+			if !slices.Equal(names, []string{"a", "local"}) && !slices.Equal(names, []string{"b", "local"}) {
+				t.Fatalf("non-linearizable {a,b}->{a} vs {a,b}->{b}: left %v", names)
+			}
+		}
+	})
+
+	t.Run("Deploy vs ReconcileStorage remove and backend prune are linearizable", func(t *testing.T) {
+		f := newFake()
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name: "a",
+				Backends: []model.StorageBackend{
+					{Name: "fast"},
+					{Name: "bulk"},
+				},
+			}},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		var deployErr error
+		injected := false
+		pruneErr := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name:     "a",
+				Backends: []model.StorageBackend{{Name: "fast"}},
+			}},
+		}, func(p orchestrator.Progress) {
+			if !injected && p.Step == orchestrator.WaitingForReady && p.Item == "a" && p.Outcome == orchestrator.Waiting {
+				injected = true
+				deployErr = f.Deploy(ctx, mkApp("bulkapp", "bulk"), func(orchestrator.Progress) {})
+			}
+		})
+		if deployErr != nil {
+			t.Fatalf("Deploy(bulk) failed: %v", deployErr)
+		}
+		if pruneErr == nil || !strings.Contains(pruneErr.Error(), "acme/main/bulkapp/data") {
+			t.Fatalf("ReconcileStorage(prune bulk) = %v, want in-use refusal", pruneErr)
+		}
+		if err := f.Remove(ctx, ref("bulkapp"), func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+
+		deployErr = nil
+		injected = false
+		removeErr := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, func(p orchestrator.Progress) {
+			if !injected && p.Step == orchestrator.Removing && p.Item == "a" && p.Outcome == orchestrator.Waiting {
+				injected = true
+				deployErr = f.Deploy(ctx, mkApp("app1", "fast"), func(orchestrator.Progress) {})
+			}
+		})
+		if deployErr != nil {
+			t.Fatalf("Deploy(fast) failed: %v", deployErr)
+		}
+		if removeErr == nil || !strings.Contains(removeErr.Error(), "in use") {
+			t.Fatalf("ReconcileStorage(remove a) after concurrent Deploy = %v, want in-use refusal", removeErr)
+		}
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "a" }) {
+			t.Fatalf("provider a removed while in use: %+v", st.Storage)
+		}
+	})
+
+	t.Run("SetStorageState preserves and enforces InUseBy", func(t *testing.T) {
+		f := newFake()
+		f.SetStorageState(model.StorageProviderState{
+			Name:    "a",
+			Ready:   true,
+			InUseBy: []string{"pv/provider-orphan"},
+			Backends: []model.StorageBackendState{
+				{Name: "fast", Ready: true, InUseBy: []string{"acme/main/shop/data"}},
+				{Name: "bulk", Ready: true},
+			},
+		})
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx := slices.IndexFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "a" })
+		if idx < 0 {
+			t.Fatalf("ClusterState missing provider a: %+v", st.Storage)
+		}
+		wantProvUse := []string{"acme/main/shop/data", "pv/provider-orphan"}
+		if !slices.Equal(st.Storage[idx].InUseBy, wantProvUse) {
+			t.Fatalf("provider InUseBy = %v, want %v", st.Storage[idx].InUseBy, wantProvUse)
+		}
+		fastIdx := slices.IndexFunc(st.Storage[idx].Backends, func(b model.StorageBackendState) bool { return b.Name == "fast" })
+		if fastIdx < 0 || !slices.Equal(st.Storage[idx].Backends[fastIdx].InUseBy, []string{"acme/main/shop/data"}) {
+			t.Fatalf("fast backend InUseBy = %+v", st.Storage[idx].Backends)
+		}
+
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil); err == nil || !strings.Contains(err.Error(), "pv/provider-orphan") {
+			t.Errorf("ReconcileStorage(remove a) = %v, want refusal citing seeded InUseBy", err)
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "bulk"}}}},
+		}, nil); err == nil || !strings.Contains(err.Error(), "acme/main/shop/data") {
+			t.Errorf("ReconcileStorage(drop fast) = %v, want refusal citing seeded backend InUseBy", err)
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "fast"}}}},
+		}, nil); err != nil {
+			t.Fatalf("ReconcileStorage(drop unused bulk, keep fast): %v", err)
+		}
+		st, err = f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx = slices.IndexFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "a" })
+		if idx < 0 || !slices.Equal(st.Storage[idx].InUseBy, wantProvUse) {
+			t.Fatalf("in-place update lost seeded InUseBy: %+v", st.Storage)
+		}
+	})
+
+	t.Run("backend RequiresOption accepts backend or provider option and SecretHash validates credentials", func(t *testing.T) {
+		f := newFake()
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name:     "a",
+				Backends: []model.StorageBackend{{Name: "a", Options: map[string]string{"profile_tag": "fast-io"}}},
+			}},
+		}, nil); err == nil {
+			t.Error("accepted backend option profile_tag without required iops")
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name:     "a",
+				Backends: []model.StorageBackend{{Name: "a", Options: map[string]string{"iops": "3000", "profile_tag": "fast-io"}}},
+			}},
+		}, nil); err != nil {
+			t.Errorf("rejected backend option profile_tag with backend option iops: %v", err)
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name:     "a",
+				Backends: []model.StorageBackend{{Name: "a", Options: map[string]string{"endpoint_tag": "custom"}}},
+			}},
+		}, nil); err == nil {
+			t.Error("accepted backend option endpoint_tag without required provider option endpoint")
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name:     "a",
+				Options:  map[string]string{"endpoint": "https://api.example.test/v1"},
+				Backends: []model.StorageBackend{{Name: "a", Options: map[string]string{"endpoint_tag": "custom"}}},
+			}},
+		}, nil); err != nil {
+			t.Errorf("rejected backend option endpoint_tag satisfied by provider option endpoint: %v", err)
+		}
+
+		told := false
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name:        "a",
+				SecretHash:  "deadbeef00000000",
+				Credentials: map[string]string{"token": "real-secret"},
+				Backends:    []model.StorageBackend{{Name: "a"}},
+			}},
+		}, func(orchestrator.Progress) { told = true }); err == nil || told {
+			t.Errorf("mismatched SecretHash = %v (told=%t), want refusal without telling", err, told)
+		}
+		told = false
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name:       "a",
+				SecretHash: "deadbeef00000000",
+				Backends:   []model.StorageBackend{{Name: "a"}},
+			}},
+		}, func(orchestrator.Progress) { told = true }); err == nil || told {
+			t.Errorf("non-empty SecretHash without credentials = %v (told=%t), want refusal without telling", err, told)
+		}
+		if err := f.ReconcileStorage(ctx, model.StorageConfig{
+			Providers: []model.StorageProvider{{
+				Name:        "a",
+				Credentials: map[string]string{"token": "real-secret"},
+				Backends:    []model.StorageBackend{{Name: "a"}},
+			}},
+		}, nil); err != nil {
+			t.Fatalf("empty SecretHash with credentials failed: %v", err)
+		}
+		st, err := f.ClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx := slices.IndexFunc(st.Storage, func(s model.StorageProviderState) bool { return s.Name == "a" })
+		wantHash := model.StorageSecretHash(map[string]string{"token": "real-secret"})
+		if idx < 0 || st.Storage[idx].SecretHash != wantHash {
+			t.Fatalf("derived SecretHash = %+v, want %q", st.Storage, wantHash)
+		}
+	})
+
+	t.Run("cancellation at every ReconcileStorage phase emits Failed and mutates nothing", func(t *testing.T) {
+		phases := []struct {
+			name     string
+			step     orchestrator.Step
+			outcome  orchestrator.Outcome
+			wantFail orchestrator.Step
+		}{
+			{name: "Applying", step: orchestrator.Applying, outcome: orchestrator.Waiting},
+			{name: "WaitingForReady Waiting", step: orchestrator.WaitingForReady, outcome: orchestrator.Waiting, wantFail: orchestrator.WaitingForReady},
+			{name: "WaitingForReady Done", step: orchestrator.WaitingForReady, outcome: orchestrator.Done},
+			{name: "Removing Waiting", step: orchestrator.Removing, outcome: orchestrator.Waiting, wantFail: orchestrator.Removing},
+		}
+		for _, ph := range phases {
+			t.Run(ph.name, func(t *testing.T) {
+				f := newFake()
+				if err := f.ReconcileStorage(ctx, model.StorageConfig{
+					Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "a"}}}},
+				}, nil); err != nil {
+					t.Fatal(err)
+				}
+				before, err := f.ClusterState(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cause := errors.New("cancel at " + ph.name)
+				cctx, cancel := context.WithCancelCause(ctx)
+				var events []orchestrator.Progress
+				canceled := false
+				err = f.ReconcileStorage(cctx, model.StorageConfig{
+					Providers: []model.StorageProvider{{Name: "b", Backends: []model.StorageBackend{{Name: "b"}}}},
+				}, func(p orchestrator.Progress) {
+					events = append(events, p)
+					if !canceled && p.Step == ph.step && p.Outcome == ph.outcome && (ph.step == orchestrator.Applying || p.Item != "") {
+						canceled = true
+						cancel(cause)
+					}
+				})
+				if !errors.Is(err, cause) {
+					t.Fatalf("ReconcileStorage = %v, want %v", err, cause)
+				}
+				if ph.wantFail != 0 {
+					if !slices.ContainsFunc(events, func(p orchestrator.Progress) bool {
+						return p.Step == ph.wantFail && p.Item != "" && p.Outcome == orchestrator.Failed
+					}) {
+						t.Errorf("expected %v Failed event, got %+v", ph.wantFail, events)
+					}
+				}
+				after, err := f.ClusterState(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(after.Storage, before.Storage) {
+					t.Errorf("cancel at %s mutated storage:\n before=%+v\n  after=%+v", ph.name, before.Storage, after.Storage)
+				}
+			})
+		}
+	})
+
+	t.Run("built-in, unversioned, unknown option/cred, and cross-provider backend collisions refused without telling", func(t *testing.T) {
+		f := newFake()
+		cases := map[string]model.StorageConfig{
+			"built-in version":         {Providers: []model.StorageProvider{{Name: "local", Version: "v1.0.0"}}},
+			"built-in options":         {Providers: []model.StorageProvider{{Name: "local", Options: map[string]string{"k": "v"}}}},
+			"built-in credentials":     {Providers: []model.StorageProvider{{Name: "local", Credentials: map[string]string{"k": "v"}}}},
+			"built-in foreign backend": {Providers: []model.StorageProvider{{Name: "local", Backends: []model.StorageBackend{{Name: "other"}}}}},
+			"unversioned with version": {Providers: []model.StorageProvider{{Name: "a", Version: "v1.0.0", Backends: []model.StorageBackend{{Name: "a"}}}}},
+			"unknown provider option":  {Providers: []model.StorageProvider{{Name: "a", Options: map[string]string{"bogus": "1"}, Backends: []model.StorageBackend{{Name: "a"}}}}},
+			"unknown backend option":   {Providers: []model.StorageProvider{{Name: "a", Backends: []model.StorageBackend{{Name: "a", Options: map[string]string{"bogus": "1"}}}}}},
+			"unknown credential":       {Providers: []model.StorageProvider{{Name: "a", Credentials: map[string]string{"bogus": "1"}, Backends: []model.StorageBackend{{Name: "a"}}}}},
+			"cross-provider dup backend": {
+				Providers: []model.StorageProvider{
+					{Name: "a", Backends: []model.StorageBackend{{Name: "shared"}}},
+					{Name: "b", Backends: []model.StorageBackend{{Name: "shared"}}},
+				},
+			},
+		}
+		for name, cfg := range cases {
+			told := false
+			err := f.ReconcileStorage(ctx, cfg, func(orchestrator.Progress) { told = true })
+			if err == nil || told {
+				t.Errorf("%s: ReconcileStorage = %v (told=%t), want refusal without telling", name, err, told)
 			}
 		}
 	})
@@ -2844,17 +3671,39 @@ func TestFakeSetFeaturesStateAndParityValidation(t *testing.T) {
 			t.Errorf("Fake.RunConsole(%q) succeeded, want refusal", badImg)
 		}
 	}
+	fWithProv := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			MetricsServer: true,
+			StorageProviders: []model.StorageProviderSpec{
+				{Name: "local", BuiltIn: true},
+				{
+					Name:      "cloud",
+					Versioned: true,
+					ProviderOptions: []model.StorageOptionSpec{
+						{Name: "endpoint", Kind: model.StorageOptionURL},
+						{Name: "ca", Kind: model.StorageOptionPEM, RequiresOption: "endpoint"},
+					},
+					BackendOptions: []model.StorageOptionSpec{
+						{Name: "fs", Kind: model.StorageOptionEnum, Default: "ext4", Allowed: []string{"ext4", "xfs"}},
+					},
+					Credentials: []model.StorageCredentialSpec{
+						{Name: "token", DefaultSecretKey: "API_TOKEN", Required: true},
+					},
+				},
+			},
+		},
+	}
 	for _, cfg := range []model.StorageConfig{
-		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "", Credentials: map[string]string{"token": "tok"}}}},
-		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0+bad", Credentials: map[string]string{"token": "tok"}}}},
-		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "http://127.0.0.1:8080", Credentials: map[string]string{"token": "tok"}}}},
-		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://:443", Credentials: map[string]string{"token": "tok"}}}},
-		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://api.example.test?a=1", Credentials: map[string]string{"token": "tok"}}}},
-		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://api.example.test#frag", Credentials: map[string]string{"token": "tok"}}}},
-		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://user:supersecret@api.example.test", Credentials: map[string]string{"token": "tok"}}}},
-		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://api.example.test", CA: "not-a-pem", Credentials: map[string]string{"token": "tok"}}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "cloud", Version: "", Credentials: map[string]string{"token": "tok"}, Backends: []model.StorageBackend{{Name: "cloud"}}}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "cloud", Version: "v2.25.0+bad", Credentials: map[string]string{"token": "tok"}, Backends: []model.StorageBackend{{Name: "cloud"}}}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "cloud", Version: "v2.25.0", Options: map[string]string{"endpoint": "http://127.0.0.1:8080"}, Credentials: map[string]string{"token": "tok"}, Backends: []model.StorageBackend{{Name: "cloud"}}}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "cloud", Version: "v2.25.0", Options: map[string]string{"endpoint": "https://:443"}, Credentials: map[string]string{"token": "tok"}, Backends: []model.StorageBackend{{Name: "cloud"}}}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "cloud", Version: "v2.25.0", Options: map[string]string{"endpoint": "https://api.example.test?a=1"}, Credentials: map[string]string{"token": "tok"}, Backends: []model.StorageBackend{{Name: "cloud"}}}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "cloud", Version: "v2.25.0", Options: map[string]string{"endpoint": "https://api.example.test#frag"}, Credentials: map[string]string{"token": "tok"}, Backends: []model.StorageBackend{{Name: "cloud"}}}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "cloud", Version: "v2.25.0", Options: map[string]string{"endpoint": "https://user:supersecret@api.example.test"}, Credentials: map[string]string{"token": "tok"}, Backends: []model.StorageBackend{{Name: "cloud"}}}}},
+		{Default: "local", Providers: []model.StorageProvider{{Name: "cloud", Version: "v2.25.0", Options: map[string]string{"endpoint": "https://api.example.test", "ca": "not-a-pem"}, Credentials: map[string]string{"token": "tok"}, Backends: []model.StorageBackend{{Name: "cloud"}}}}},
 	} {
-		err := f.ReconcileStorage(t.Context(), cfg, func(orchestrator.Progress) {})
+		err := fWithProv.ReconcileStorage(t.Context(), cfg, func(orchestrator.Progress) {})
 		if err == nil {
 			t.Errorf("Fake.ReconcileStorage(%+v) succeeded, want refusal", cfg)
 		} else if strings.Contains(err.Error(), "supersecret") {

@@ -180,29 +180,30 @@ type plannedConsoleChange struct {
 }
 
 type clusterPlan struct {
-	Ref           string
-	Engine        clusterdir.Engine
-	Versions      resolvedClusterVersions
-	CPName        string
-	AddCP         *plannedNodeAdd
-	AddWorkers    []plannedNodeAdd
-	TargetUpdates []plannedTargetUpdate
-	RemoveWorkers []plannedNodeRemove
-	RemoveCP      *plannedNodeRemove
-	Console       *plannedConsoleChange
-	ACME          *plannedACMEChange
-	Storage       *plannedStorageChange
-	SecretPath    string
-	SecretsBefore []byte
-	HadSecretFile bool
-	Features      *plannedFeaturesChange
-	Domain        *plannedDomainChange
+	Ref                    string
+	Engine                 clusterdir.Engine
+	Versions               resolvedClusterVersions
+	CPName                 string
+	AddCP                  *plannedNodeAdd
+	AddWorkers             []plannedNodeAdd
+	TargetUpdates          []plannedTargetUpdate
+	RemoveWorkers          []plannedNodeRemove
+	RemoveCP               *plannedNodeRemove
+	Console                *plannedConsoleChange
+	ACME                   *plannedACMEChange
+	Storage                *plannedStorageChange
+	SecretPath             string
+	SecretsBefore          []byte
+	HadSecretFile          bool
+	Features               *plannedFeaturesChange
+	Domain                 *plannedDomainChange
 	Warnings               []string
 	StateDirty             bool
 	SyncComponents         bool
 	HasPlannedState        bool
 	PlannedStateEngine     clusterdir.Engine
 	PlannedStateComponents clusterdir.Components
+	PlannedStateStorage    map[string]string
 }
 
 func (p clusterPlan) hasNodeChanges() bool {
@@ -470,6 +471,10 @@ func buildSourceLabel(baseDir string, b appfile.Build) string {
 }
 
 func formatDeployPlan(ref string, spec *appfile.File, preview model.App, updating bool, secretStoreLabel string, existingVolumes ...model.VolumeSpec) string {
+	return formatDeployPlanWithStorage(ref, spec, preview, updating, secretStoreLabel, existingVolumes, nil)
+}
+
+func formatDeployPlanWithStorage(ref string, spec *appfile.File, preview model.App, updating bool, secretStoreLabel string, existingVolumes []model.VolumeSpec, resizeModeOf func(backend string) model.ResizeMode) string {
 	var b strings.Builder
 	action := "create"
 	if updating {
@@ -565,16 +570,20 @@ func formatDeployPlan(ref string, spec *appfile.File, preview model.App, updatin
 			sizeRaw := vs.SizeRaw
 			sizeBytes := vs.SizeBytes
 			if sizeRaw == "" {
-				sizeRaw = cmp.Or(clusterdir.DefaultVolumeSize(storage), "1Gi")
+				sizeRaw = "1Gi"
 				if n, err := model.ParseVolumeSize(sizeRaw); err == nil {
 					sizeBytes = n
 				}
 			}
 			sizePart := tui.Clean(sizeRaw)
+			offlineNote := ""
 			if old, ok := existingByVolume[vol]; ok && old.SizeRaw != "" && old.SizeBytes > 0 && sizeBytes > 0 && old.SizeBytes != sizeBytes {
 				sizePart = tui.Clean(old.SizeRaw) + " -> " + tui.Clean(sizeRaw)
+				if sizeBytes > old.SizeBytes && resizeModeOf != nil && resizeModeOf(storage) == model.ResizeOffline {
+					offlineNote = " (offline resize: app will briefly stop)"
+				}
 			}
-			fmt.Fprintf(&b, "    - %s: %s %s (%s)\n", tui.Clean(vol), tui.Clean(storage), sizePart, strings.Join(formatted, ", "))
+			fmt.Fprintf(&b, "    - %s: %s %s (%s)%s\n", tui.Clean(vol), tui.Clean(storage), sizePart, strings.Join(formatted, ", "), offlineNote)
 		}
 	}
 	if len(preview.Routes) > 0 {

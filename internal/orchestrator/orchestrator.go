@@ -24,8 +24,8 @@ type Reader interface {
 }
 
 type Capabilities struct {
-	MetricsServer   bool
-	StorageBackends []string
+	MetricsServer    bool
+	StorageProviders []model.StorageProviderSpec
 }
 
 type Orchestrator interface {

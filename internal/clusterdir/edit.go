@@ -1,6 +1,7 @@
 package clusterdir
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -10,6 +11,9 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/moostackhq/moostack/internal/defaults"
+	"github.com/moostackhq/moostack/internal/model"
 )
 
 var topLevelOrder = []string{
@@ -545,57 +549,744 @@ func cleanupEmptyStorage(doc, root, sm *yaml.Node, idx int, orphan string) {
 	}
 }
 
-// SetStorageHetzner configures or updates the hetzner storage backend in
-// cluster.yaml while preserving comments and formatting on untouched sections.
-// When makeDefault is true, storage.default is also set to "hetzner".
-func (d *Dir) SetStorageHetzner(h HetznerStorage, makeDefault bool) error {
-	checked, err := checkHetznerStorage(h)
-	if err != nil {
-		return fmt.Errorf("storage: hetzner: %w", err)
+// StorageProviderEdit describes the desired fields for one storage provider
+// written by SetStorageProvider.
+type StorageProviderEdit struct {
+	// Version, when non-nil, sets storage.providers.<provider>.version
+	// (or removes it when pointing to an empty string). When nil, any
+	// existing version pin in cluster.yaml is preserved.
+	Version *string
+	// Credentials maps credential names to ${secrets.<NAME>} references.
+	Credentials map[string]string
+	// ProviderOptions maps provider-level option names to desired values.
+	// Empty values and values equal to the option's spec default are omitted.
+	ProviderOptions map[string]string
+	// BackendOptions maps backend-level option names to desired values when
+	// the provider uses single-backend shorthand. Empty values and values
+	// equal to the option's spec default are omitted.
+	BackendOptions map[string]string
+	// Backends, when non-nil, sets explicit named backends under
+	// storage.providers.<provider>.backends. When nil, any existing explicit
+	// backends block is preserved untouched.
+	Backends map[string]map[string]string
+}
+
+func expandMergeKeyInMap(m *yaml.Node) {
+	if m == nil || m.Kind != yaml.MappingNode || !hasMergeKey(m) {
+		return
 	}
-	return d.patchCluster(func(_ Cluster, doc, root *yaml.Node) error {
-		sm, _ := storageMapInRoot(root)
-		if makeDefault {
-			if idx := findMapKey(sm, "default"); idx >= 0 {
-				setScalarInMap(sm, "default", stringNode("hetzner"), false)
-			} else {
-				if sm.Style == yaml.FlowStyle {
-					sm.Style = 0
+	explicit := map[string]struct{}{}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k := aliased(m.Content[i])
+		if k != nil && k.Kind == yaml.ScalarNode && k.Tag != "!!merge" && k.Value != "<<" {
+			explicit[k.Value] = struct{}{}
+		}
+	}
+	var merged []*yaml.Node
+	seen := map[*yaml.Node]struct{}{m: {}}
+	var addFrom func(src *yaml.Node)
+	addFrom = func(src *yaml.Node) {
+		s := aliased(src)
+		if s == nil || s.Kind != yaml.MappingNode {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		for i := 0; i+1 < len(s.Content); i += 2 {
+			k := aliased(s.Content[i])
+			if k == nil || k.Kind != yaml.ScalarNode || k.Tag == "!!merge" || k.Value == "<<" {
+				continue
+			}
+			if _, ok := explicit[k.Value]; ok {
+				continue
+			}
+			explicit[k.Value] = struct{}{}
+			merged = append(merged, cloneYAMLNode(s.Content[i]), cloneYAMLNode(s.Content[i+1]))
+		}
+		for i := 0; i+1 < len(s.Content); i += 2 {
+			k := aliased(s.Content[i])
+			if k != nil && k.Kind == yaml.ScalarNode && (k.Tag == "!!merge" || k.Value == "<<") {
+				mv := aliased(s.Content[i+1])
+				if mv != nil {
+					switch mv.Kind {
+					case yaml.MappingNode:
+						addFrom(mv)
+					case yaml.SequenceNode:
+						for _, item := range mv.Content {
+							addFrom(item)
+						}
+					}
 				}
-				sm.Content = slices.Insert(sm.Content, 0, scalarNode("!!str", "default", 0), stringNode("hetzner"))
 			}
 		}
-		var hm *yaml.Node
-		if idx := findMapKey(sm, "hetzner"); idx >= 0 {
-			hm = resolveEditableMap(sm.Content[idx], sm.Content[idx+1])
-			sm.Content[idx+1] = hm
+	}
+	var kept []*yaml.Node
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k := aliased(m.Content[i])
+		if k != nil && k.Kind == yaml.ScalarNode && (k.Tag == "!!merge" || k.Value == "<<") {
+			mv := aliased(m.Content[i+1])
+			if mv != nil {
+				switch mv.Kind {
+				case yaml.MappingNode:
+					addFrom(mv)
+				case yaml.SequenceNode:
+					for _, item := range mv.Content {
+						addFrom(item)
+					}
+				}
+			}
+			continue
+		}
+		kept = append(kept, m.Content[i], m.Content[i+1])
+	}
+	m.Style = 0
+	m.Content = append(merged, kept...)
+}
+
+func propagateOrphanInParent(doc, parent *yaml.Node, keyIdx int, orphan string) {
+	if orphan == "" {
+		return
+	}
+	if keyIdx+2 < len(parent.Content) {
+		parent.Content[keyIdx+2].HeadComment = joinComments(orphan, parent.Content[keyIdx+2].HeadComment)
+		return
+	}
+	if doc != nil && len(doc.Content) == 1 && parent == doc.Content[0] {
+		doc.FootComment = joinComments(doc.FootComment, orphan)
+		return
+	}
+	parent.FootComment = joinComments(parent.FootComment, orphan)
+}
+
+func setStorageDefaultInMap(doc, root, sm *yaml.Node, storageIdx int, backend string) {
+	if backend == "" {
+		return
+	}
+	if backend == builtinLocalStorage {
+		if hasMergeKey(sm) {
+			setScalarInMap(sm, "default", stringNode(builtinLocalStorage), false)
+			return
+		}
+		if deleted, orphan := deleteMapKey(doc, sm, "default"); deleted {
+			cleanupEmptyStorage(doc, root, sm, storageIdx, orphan)
+		}
+		return
+	}
+	if idx := findMapKey(sm, "default"); idx >= 0 {
+		setScalarInMap(sm, "default", stringNode(backend), false)
+		return
+	}
+	if sm.Style == yaml.FlowStyle {
+		sm.Style = 0
+	}
+	sm.Content = slices.Insert(sm.Content, 0, scalarNode("!!str", "default", 0), stringNode(backend))
+}
+
+func cleanupEmptyProviders(doc, root, sm *yaml.Node, storageIdx int, pm *yaml.Node, provIdx int, orphan string) {
+	if len(pm.Content) > 0 {
+		propagateOrphanInParent(doc, sm, provIdx, orphan)
+		return
+	}
+	if orphan != "" {
+		pm.FootComment = joinComments(pm.FootComment, orphan)
+	}
+	_, smOrphan := deleteMapKey(doc, sm, "providers")
+	if !hasMergeKey(sm) && len(sm.Content) == 2 {
+		k := aliased(sm.Content[0])
+		v := aliased(sm.Content[1])
+		if k != nil && k.Kind == yaml.ScalarNode && k.Value == "default" &&
+			v != nil && v.Kind == yaml.ScalarNode && v.Value == builtinLocalStorage {
+			_, defOrphan := deleteMapKey(doc, sm, "default")
+			smOrphan = joinComments(smOrphan, defOrphan)
+		}
+	}
+	cleanupEmptyStorage(doc, root, sm, storageIdx, smOrphan)
+}
+
+func normalizeEditOptions(scope string, raw map[string]string, specs []model.StorageOptionSpec) (map[string]string, error) {
+	byName := make(map[string]model.StorageOptionSpec, len(specs))
+	for _, opt := range specs {
+		byName[opt.Name] = opt
+	}
+	out := map[string]string{}
+	for _, k := range slices.Sorted(maps.Keys(raw)) {
+		opt, ok := byName[k]
+		if !ok {
+			return nil, fmt.Errorf("%s: unknown option %q", scope, k)
+		}
+		v := raw[k]
+		if v == "" {
+			continue
+		}
+		if err := validateOptionValue(scope, opt, v); err != nil {
+			return nil, err
+		}
+		if opt.Kind == model.StorageOptionPEM {
+			ca, err := ParseACMECA(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %s: %w", scope, k, err)
+			}
+			v = ca
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+func setOrDeleteOption(doc, m *yaml.Node, opt model.StorageOptionSpec, val string, merged bool) {
+	if val != "" && val != opt.Default {
+		setScalarInMap(m, opt.Name, stringNode(val), false)
+		return
+	}
+	if merged {
+		if opt.Default != "" {
+			setScalarInMap(m, opt.Name, stringNode(opt.Default), false)
 		} else {
-			hm = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			mapAppend(sm, "hetzner", hm)
+			setScalarInMap(m, opt.Name, scalarNode("!!null", "null", 0), false)
 		}
-		merged := hasMergeKey(hm)
-		setScalarInMap(hm, "token", stringNode(checked.Token), false)
-		if checked.FS != "" && checked.FS != "ext4" {
-			setScalarInMap(hm, "fs", stringNode(checked.FS), false)
-		} else if merged {
-			setScalarInMap(hm, "fs", stringNode("ext4"), false)
-		} else if _, orphan := deleteMapKey(doc, hm, "fs"); orphan != "" {
-			hm.FootComment = joinComments(hm.FootComment, orphan)
+		return
+	}
+	if _, orphan := deleteMapKey(doc, m, opt.Name); orphan != "" {
+		m.FootComment = joinComments(m.FootComment, orphan)
+	}
+}
+
+func buildBackendOptionsNode(opts map[string]string, specs []model.StorageOptionSpec) *yaml.Node {
+	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	for _, opt := range specs {
+		if v := opts[opt.Name]; v != "" && v != opt.Default {
+			mapAppend(m, opt.Name, stringNode(v))
 		}
-		if checked.Endpoint != "" {
-			setScalarInMap(hm, "endpoint", stringNode(checked.Endpoint), false)
-		} else if merged {
-			setScalarInMap(hm, "endpoint", scalarNode("!!null", "null", 0), false)
-		} else if _, orphan := deleteMapKey(doc, hm, "endpoint"); orphan != "" {
-			hm.FootComment = joinComments(hm.FootComment, orphan)
+	}
+	return m
+}
+
+// SetStorageProvider configures or updates storage.providers.<provider> in
+// cluster.yaml while preserving comments, blank lines, and sibling sections.
+// Option values equal to their spec default are omitted. When defaultBackend is
+// non-empty, storage.default is updated to defaultBackend.
+func (d *Dir) SetStorageProvider(provider string, edit StorageProviderEdit, spec model.StorageProviderSpec, defaultBackend string) error {
+	if provider == builtinLocalStorage {
+		return fmt.Errorf("storage: providers: %q is reserved for built-in local storage", builtinLocalStorage)
+	}
+	if err := CheckName(provider); err != nil {
+		return fmt.Errorf("storage: providers: %w", err)
+	}
+	if spec.BuiltIn || spec.Name != provider {
+		return fmt.Errorf("storage: providers: spec %q does not match provider %q", spec.Name, provider)
+	}
+	scope := fmt.Sprintf("storage: providers: %s", provider)
+
+	credSpecs := make(map[string]model.StorageCredentialSpec, len(spec.Credentials))
+	for _, c := range spec.Credentials {
+		credSpecs[c.Name] = c
+	}
+	normCreds := map[string]string{}
+	for _, k := range slices.Sorted(maps.Keys(edit.Credentials)) {
+		if _, ok := credSpecs[k]; !ok {
+			return fmt.Errorf("%s: unknown credential %q", scope, k)
 		}
-		if checked.CA != "" {
-			setScalarInMap(hm, "ca", stringNode(checked.CA), false)
-		} else if merged {
-			setScalarInMap(hm, "ca", scalarNode("!!null", "null", 0), false)
-		} else if _, orphan := deleteMapKey(doc, hm, "ca"); orphan != "" {
-			hm.FootComment = joinComments(hm.FootComment, orphan)
+		v := edit.Credentials[k]
+		if v == "" {
+			continue
 		}
+		tpl, err := ParseTemplate(v)
+		if err != nil {
+			return fmt.Errorf("%s: %s: must be a single ${secrets.<NAME>} reference; raw credentials are not allowed in cluster.yaml", scope, k)
+		}
+		if _, ok := tpl.IsSingleSecretRef(); !ok {
+			return fmt.Errorf("%s: %s: must be a single ${secrets.<NAME>} reference; raw credentials are not allowed in cluster.yaml", scope, k)
+		}
+		normCreds[k] = v
+	}
+
+	normProvOpts, err := normalizeEditOptions(scope, edit.ProviderOptions, spec.ProviderOptions)
+	if err != nil {
+		return err
+	}
+	normBackOpts, err := normalizeEditOptions(scope, edit.BackendOptions, spec.BackendOptions)
+	if err != nil {
+		return err
+	}
+
+	var normBackends map[string]map[string]string
+	if edit.Backends != nil {
+		if len(edit.Backends) == 0 {
+			return fmt.Errorf("%s: backends: must not be empty", scope)
+		}
+		if len(normBackOpts) > 0 {
+			return fmt.Errorf("%s: backend options cannot be set at provider root when backends is present", scope)
+		}
+		normBackends = make(map[string]map[string]string, len(edit.Backends))
+		for _, bn := range slices.Sorted(maps.Keys(edit.Backends)) {
+			if bn == builtinLocalStorage {
+				return fmt.Errorf("%s: backends: %q is reserved for built-in local storage", scope, builtinLocalStorage)
+			}
+			if err := CheckName(bn); err != nil {
+				return fmt.Errorf("%s: backends: %w", scope, err)
+			}
+			bScope := fmt.Sprintf("%s: backends: %s", scope, bn)
+			bOpts, err := normalizeEditOptions(bScope, edit.Backends[bn], spec.BackendOptions)
+			if err != nil {
+				return err
+			}
+			trimmed := make(map[string]string, len(bOpts))
+			for _, opt := range spec.BackendOptions {
+				if v := bOpts[opt.Name]; v != "" && v != opt.Default {
+					trimmed[opt.Name] = v
+				}
+			}
+			normBackends[bn] = trimmed
+		}
+	}
+
+	if edit.Version != nil && *edit.Version != "" {
+		if !spec.Versioned {
+			return fmt.Errorf("%s: version is not supported by provider %s", scope, provider)
+		}
+		if !defaults.IsValidVersion(*edit.Version) {
+			return fmt.Errorf("%s: version: %q is not a valid version", scope, clipVersionForError(*edit.Version))
+		}
+	}
+
+	return d.patchCluster(func(cur Cluster, doc, root *yaml.Node) error {
+		curProv := cur.Storage.Providers[provider]
+		if edit.Backends == nil && len(curProv.Backends) > 0 && len(normBackOpts) > 0 {
+			return fmt.Errorf("%s: backend options cannot be set at provider root when backends is present", scope)
+		}
+
+		version := curProv.Version
+		if edit.Version != nil {
+			version = *edit.Version
+		}
+		values := map[string]string{}
+		for k, v := range normCreds {
+			values[k] = v
+		}
+		for _, opt := range spec.ProviderOptions {
+			if v := normProvOpts[opt.Name]; v != "" && v != opt.Default {
+				values[opt.Name] = v
+			}
+		}
+		var backends map[string]map[string]string
+		switch {
+		case normBackends != nil:
+			backends = normBackends
+		case len(curProv.Backends) > 0:
+			backends = curProv.Backends
+		default:
+			for _, opt := range spec.BackendOptions {
+				if v := normBackOpts[opt.Name]; v != "" && v != opt.Default {
+					values[opt.Name] = v
+				}
+			}
+		}
+
+		nextProv := StorageProviderConfig{
+			Version:  version,
+			Values:   values,
+			Backends: backends,
+		}
+		if err := validateProviderWithSpec(provider, nextProv, spec); err != nil {
+			return err
+		}
+		projected := cur.Storage.Clone()
+		if projected.Providers == nil {
+			projected.Providers = map[string]StorageProviderConfig{}
+		}
+		projected.Providers[provider] = nextProv
+		if defaultBackend != "" {
+			projected.Default = defaultBackend
+		}
+		if _, err := checkStorage(projected); err != nil {
+			return err
+		}
+
+		sm, storageIdx := storageMapInRoot(root)
+		if hasMergeKey(sm) && findMapKey(sm, "providers") < 0 {
+			expandMergeKeyInMap(sm)
+		}
+		var pm *yaml.Node
+		if idx := findMapKey(sm, "providers"); idx >= 0 {
+			pm = resolveEditableMap(sm.Content[idx], sm.Content[idx+1])
+			sm.Content[idx+1] = pm
+		} else {
+			pm = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			mapAppend(sm, "providers", pm)
+		}
+		if hasMergeKey(pm) && findMapKey(pm, provider) < 0 {
+			expandMergeKeyInMap(pm)
+		}
+		var provMap *yaml.Node
+		if idx := findMapKey(pm, provider); idx >= 0 {
+			provMap = resolveEditableMap(pm.Content[idx], pm.Content[idx+1])
+			pm.Content[idx+1] = provMap
+		} else {
+			provMap = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			mapAppend(pm, provider, provMap)
+		}
+
+		merged := hasMergeKey(provMap)
+		if edit.Version != nil {
+			if *edit.Version != "" {
+				if findMapKey(provMap, "version") >= 0 {
+					setScalarInMap(provMap, "version", stringNode(*edit.Version), false)
+				} else {
+					if provMap.Style == yaml.FlowStyle {
+						provMap.Style = 0
+					}
+					provMap.Content = slices.Insert(provMap.Content, 0, scalarNode("!!str", "version", 0), stringNode(*edit.Version))
+				}
+			} else if merged {
+				setScalarInMap(provMap, "version", scalarNode("!!null", "null", 0), false)
+			} else if _, orphan := deleteMapKey(doc, provMap, "version"); orphan != "" {
+				provMap.FootComment = joinComments(provMap.FootComment, orphan)
+			}
+		}
+
+		for _, c := range spec.Credentials {
+			if v := normCreds[c.Name]; v != "" {
+				setScalarInMap(provMap, c.Name, stringNode(v), false)
+			} else if merged {
+				setScalarInMap(provMap, c.Name, scalarNode("!!null", "null", 0), false)
+			} else if _, orphan := deleteMapKey(doc, provMap, c.Name); orphan != "" {
+				provMap.FootComment = joinComments(provMap.FootComment, orphan)
+			}
+		}
+		for _, opt := range spec.ProviderOptions {
+			setOrDeleteOption(doc, provMap, opt, normProvOpts[opt.Name], merged)
+		}
+
+		switch {
+		case normBackends != nil:
+			if merged {
+				expandMergeKeyInMap(provMap)
+			}
+			for _, opt := range spec.BackendOptions {
+				if _, orphan := deleteMapKey(doc, provMap, opt.Name); orphan != "" {
+					provMap.FootComment = joinComments(provMap.FootComment, orphan)
+				}
+			}
+			bm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			for _, bn := range slices.Sorted(maps.Keys(normBackends)) {
+				mapAppend(bm, bn, buildBackendOptionsNode(normBackends[bn], spec.BackendOptions))
+			}
+			if idx := findMapKey(provMap, "backends"); idx >= 0 {
+				old := provMap.Content[idx+1]
+				bm.HeadComment = old.HeadComment
+				bm.FootComment = old.FootComment
+				provMap.Content[idx+1] = bm
+			} else {
+				mapAppend(provMap, "backends", bm)
+			}
+		case len(curProv.Backends) == 0:
+			for _, opt := range spec.BackendOptions {
+				setOrDeleteOption(doc, provMap, opt, normBackOpts[opt.Name], merged)
+			}
+		}
+
+		if defaultBackend != "" {
+			setStorageDefaultInMap(doc, root, sm, storageIdx, defaultBackend)
+		}
+		return nil
+	})
+}
+
+// SetStorageBackend adds or updates a storage backend under an already
+// configured provider in cluster.yaml. Adding a second backend to a provider
+// using single-backend shorthand expands that provider cleanly into explicit
+// backends:, preserving the existing backend under the provider's name.
+func (d *Dir) SetStorageBackend(provider, backend string, opts map[string]string, spec model.StorageProviderSpec, makeDefault bool) error {
+	if provider == builtinLocalStorage {
+		return fmt.Errorf("storage: providers: %q is reserved for built-in local storage", builtinLocalStorage)
+	}
+	if err := CheckName(provider); err != nil {
+		return fmt.Errorf("storage: providers: %w", err)
+	}
+	if backend == builtinLocalStorage {
+		return fmt.Errorf("storage: backends: %q is reserved for built-in local storage", builtinLocalStorage)
+	}
+	if err := CheckName(backend); err != nil {
+		return fmt.Errorf("storage: backends: %w", err)
+	}
+	if spec.BuiltIn || spec.Name != provider {
+		return fmt.Errorf("storage: providers: spec %q does not match provider %q", spec.Name, provider)
+	}
+	bScope := fmt.Sprintf("storage: providers: %s: backends: %s", provider, backend)
+	normOpts, err := normalizeEditOptions(bScope, opts, spec.BackendOptions)
+	if err != nil {
+		return err
+	}
+	trimmedOpts := make(map[string]string, len(normOpts))
+	for _, opt := range spec.BackendOptions {
+		if v := normOpts[opt.Name]; v != "" && v != opt.Default {
+			trimmedOpts[opt.Name] = v
+		}
+	}
+
+	return d.patchCluster(func(cur Cluster, doc, root *yaml.Node) error {
+		curProv, exists := cur.Storage.Providers[provider]
+		if !exists {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		if owner, ok := cur.Storage.BackendProvider(backend); ok && owner != provider {
+			return fmt.Errorf("storage: backend %q is already declared by %s", backend, owner)
+		}
+
+		backOptNames := make(map[string]model.StorageOptionSpec, len(spec.BackendOptions))
+		for _, opt := range spec.BackendOptions {
+			backOptNames[opt.Name] = opt
+		}
+
+		nextProv := curProv.Clone()
+		expanding := false
+		switch {
+		case len(curProv.Backends) == 0 && backend == provider:
+			if nextProv.Values == nil {
+				nextProv.Values = map[string]string{}
+			}
+			for _, opt := range spec.BackendOptions {
+				if v := trimmedOpts[opt.Name]; v != "" {
+					nextProv.Values[opt.Name] = v
+				} else {
+					delete(nextProv.Values, opt.Name)
+				}
+			}
+		case len(curProv.Backends) == 0 && backend != provider:
+			expanding = true
+			origOpts := map[string]string{}
+			for _, opt := range spec.BackendOptions {
+				if v := nextProv.Values[opt.Name]; v != "" && v != opt.Default {
+					origOpts[opt.Name] = v
+				}
+				delete(nextProv.Values, opt.Name)
+			}
+			nextProv.Backends = map[string]map[string]string{
+				provider: origOpts,
+				backend:  trimmedOpts,
+			}
+		default:
+			nextProv.Backends[backend] = trimmedOpts
+		}
+
+		if err := validateProviderWithSpec(provider, nextProv, spec); err != nil {
+			return err
+		}
+		projected := cur.Storage.Clone()
+		projected.Providers[provider] = nextProv
+		if makeDefault {
+			projected.Default = backend
+		}
+		if _, err := checkStorage(projected); err != nil {
+			return err
+		}
+
+		sm, storageIdx := storageMapInRoot(root)
+		if hasMergeKey(sm) && findMapKey(sm, "providers") < 0 {
+			expandMergeKeyInMap(sm)
+		}
+		provIdx := findMapKey(sm, "providers")
+		if provIdx < 0 {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		pm := resolveEditableMap(sm.Content[provIdx], sm.Content[provIdx+1])
+		sm.Content[provIdx+1] = pm
+		if hasMergeKey(pm) && findMapKey(pm, provider) < 0 {
+			expandMergeKeyInMap(pm)
+		}
+		pIdx := findMapKey(pm, provider)
+		if pIdx < 0 {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		provMap := resolveEditableMap(pm.Content[pIdx], pm.Content[pIdx+1])
+		pm.Content[pIdx+1] = provMap
+
+		switch {
+		case len(curProv.Backends) == 0 && !expanding:
+			merged := hasMergeKey(provMap)
+			for _, opt := range spec.BackendOptions {
+				setOrDeleteOption(doc, provMap, opt, normOpts[opt.Name], merged)
+			}
+		case expanding:
+			if hasMergeKey(provMap) {
+				expandMergeKeyInMap(provMap)
+			}
+			origNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			for _, opt := range spec.BackendOptions {
+				if idx := findMapKey(provMap, opt.Name); idx >= 0 {
+					kNode := provMap.Content[idx]
+					vNode := provMap.Content[idx+1]
+					av := aliased(vNode)
+					keep := av != nil && av.Kind == yaml.ScalarNode && av.Value != "" && av.Value != opt.Default
+					if keep {
+						origNode.Content = append(origNode.Content, cloneYAMLNode(kNode), cloneYAMLNode(vNode))
+					}
+					if _, orphan := deleteMapKey(doc, provMap, opt.Name); orphan != "" {
+						provMap.FootComment = joinComments(provMap.FootComment, orphan)
+					}
+				}
+			}
+			bm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			mapAppend(bm, provider, origNode)
+			mapAppend(bm, backend, buildBackendOptionsNode(trimmedOpts, spec.BackendOptions))
+			mapAppend(provMap, "backends", bm)
+		default:
+			if hasMergeKey(provMap) && findMapKey(provMap, "backends") < 0 {
+				expandMergeKeyInMap(provMap)
+			}
+			bIdx := findMapKey(provMap, "backends")
+			if bIdx < 0 {
+				return fmt.Errorf("storage provider %s has no backends mapping", provider)
+			}
+			bm := resolveEditableMap(provMap.Content[bIdx], provMap.Content[bIdx+1])
+			provMap.Content[bIdx+1] = bm
+			if hasMergeKey(bm) && findMapKey(bm, backend) < 0 {
+				expandMergeKeyInMap(bm)
+			}
+			if idx := findMapKey(bm, backend); idx >= 0 {
+				entry := resolveEditableMap(bm.Content[idx], bm.Content[idx+1])
+				bm.Content[idx+1] = entry
+				merged := hasMergeKey(entry)
+				for _, opt := range spec.BackendOptions {
+					setOrDeleteOption(doc, entry, opt, normOpts[opt.Name], merged)
+				}
+			} else {
+				mapAppend(bm, backend, buildBackendOptionsNode(trimmedOpts, spec.BackendOptions))
+			}
+		}
+
+		if makeDefault {
+			setStorageDefaultInMap(doc, root, sm, storageIdx, backend)
+		}
+		return nil
+	})
+}
+
+// RemoveStorageBackend removes backend from storage.providers.<provider>.backends
+// while preserving sibling backends and comments. It refuses to remove "local",
+// the default backend, or the last remaining backend of a provider.
+func (d *Dir) RemoveStorageBackend(provider, backend string) error {
+	if provider == builtinLocalStorage {
+		return errors.New("storage: cannot remove built-in local storage")
+	}
+	if err := CheckName(provider); err != nil {
+		return fmt.Errorf("storage: providers: %w", err)
+	}
+	if backend == builtinLocalStorage {
+		return errors.New("storage: cannot remove built-in local storage")
+	}
+	if err := CheckName(backend); err != nil {
+		return fmt.Errorf("storage: backends: %w", err)
+	}
+	return d.patchCluster(func(cur Cluster, doc, root *yaml.Node) error {
+		curProv, exists := cur.Storage.Providers[provider]
+		if !exists {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		if cur.Storage.EffectiveDefault() == backend {
+			return fmt.Errorf("storage: cannot remove backend %s while it is the default backend; set default to another backend first", backend)
+		}
+		if len(curProv.Backends) == 0 {
+			if backend != provider {
+				return fmt.Errorf("storage provider %s has no backend %s", provider, backend)
+			}
+			return fmt.Errorf("storage: cannot remove the last backend %s of provider %s; remove the provider instead", backend, provider)
+		}
+		if _, ok := curProv.Backends[backend]; !ok {
+			return fmt.Errorf("storage provider %s has no backend %s", provider, backend)
+		}
+		if len(curProv.Backends) == 1 {
+			return fmt.Errorf("storage: cannot remove the last backend %s of provider %s; remove the provider instead", backend, provider)
+		}
+
+		storageIdx := findMapKey(root, "storage")
+		if storageIdx < 0 {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		sm := resolveEditableMap(root.Content[storageIdx], root.Content[storageIdx+1])
+		root.Content[storageIdx+1] = sm
+		if hasMergeKey(sm) && findMapKey(sm, "providers") < 0 {
+			expandMergeKeyInMap(sm)
+		}
+		provIdx := findMapKey(sm, "providers")
+		if provIdx < 0 {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		pm := resolveEditableMap(sm.Content[provIdx], sm.Content[provIdx+1])
+		sm.Content[provIdx+1] = pm
+		if hasMergeKey(pm) && findMapKey(pm, provider) < 0 {
+			expandMergeKeyInMap(pm)
+		}
+		pIdx := findMapKey(pm, provider)
+		if pIdx < 0 {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		provMap := resolveEditableMap(pm.Content[pIdx], pm.Content[pIdx+1])
+		pm.Content[pIdx+1] = provMap
+		if hasMergeKey(provMap) && findMapKey(provMap, "backends") < 0 {
+			expandMergeKeyInMap(provMap)
+		}
+		bIdx := findMapKey(provMap, "backends")
+		if bIdx < 0 {
+			return fmt.Errorf("storage provider %s has no backend %s", provider, backend)
+		}
+		bm := resolveEditableMap(provMap.Content[bIdx], provMap.Content[bIdx+1])
+		provMap.Content[bIdx+1] = bm
+		if hasMergeKey(bm) {
+			expandMergeKeyInMap(bm)
+		}
+		deleted, orphan := deleteMapKey(doc, bm, backend)
+		if !deleted {
+			return fmt.Errorf("storage provider %s has no backend %s", provider, backend)
+		}
+		propagateOrphanInParent(doc, provMap, bIdx, orphan)
+		return nil
+	})
+}
+
+// RemoveStorageProvider removes provider from storage.providers in cluster.yaml
+// while preserving comments, blank lines, and sibling providers. Empty
+// providers: and storage: blocks are removed when only default local remains.
+func (d *Dir) RemoveStorageProvider(provider string) error {
+	if provider == builtinLocalStorage {
+		return errors.New("storage: cannot remove built-in local storage")
+	}
+	if err := CheckName(provider); err != nil {
+		return fmt.Errorf("storage: providers: %w", err)
+	}
+	return d.patchCluster(func(cur Cluster, doc, root *yaml.Node) error {
+		if _, exists := cur.Storage.Providers[provider]; !exists {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		def := cur.Storage.EffectiveDefault()
+		if owner, ok := cur.Storage.BackendProvider(def); ok && owner == provider {
+			return fmt.Errorf("storage: cannot remove %s while its backend %s is the default backend; set default to another backend first", provider, def)
+		}
+		storageIdx := findMapKey(root, "storage")
+		if storageIdx < 0 {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		sm := resolveEditableMap(root.Content[storageIdx], root.Content[storageIdx+1])
+		root.Content[storageIdx+1] = sm
+		if hasMergeKey(sm) {
+			expandMergeKeyInMap(sm)
+		}
+		provIdx := findMapKey(sm, "providers")
+		if provIdx < 0 {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		pm := resolveEditableMap(sm.Content[provIdx], sm.Content[provIdx+1])
+		sm.Content[provIdx+1] = pm
+		if hasMergeKey(pm) {
+			expandMergeKeyInMap(pm)
+		}
+		deleted, orphan := deleteMapKey(doc, pm, provider)
+		if !deleted {
+			return fmt.Errorf("the cluster file has no %s storage provider", provider)
+		}
+		cleanupEmptyProviders(doc, root, sm, storageIdx, pm, provIdx, orphan)
 		return nil
 	})
 }
@@ -612,7 +1303,7 @@ func (d *Dir) SetStorageDefault(backend string) error {
 		if _, err := checkStorage(next); err != nil {
 			return err
 		}
-		if backend == "local" {
+		if backend == builtinLocalStorage {
 			idx := findMapKey(root, "storage")
 			if idx < 0 {
 				return nil
@@ -623,105 +1314,11 @@ func (d *Dir) SetStorageDefault(backend string) error {
 			}
 			sm := resolveEditableMap(root.Content[idx], root.Content[idx+1])
 			root.Content[idx+1] = sm
-			if hasMergeKey(sm) {
-				setScalarInMap(sm, "default", stringNode("local"), false)
-				return nil
-			}
-			deleted, orphan := deleteMapKey(doc, sm, "default")
-			if deleted {
-				cleanupEmptyStorage(doc, root, sm, idx, orphan)
-			}
+			setStorageDefaultInMap(doc, root, sm, idx, builtinLocalStorage)
 			return nil
 		}
-		sm, _ := storageMapInRoot(root)
-		if idx := findMapKey(sm, "default"); idx >= 0 {
-			setScalarInMap(sm, "default", stringNode(backend), false)
-		} else {
-			if sm.Style == yaml.FlowStyle {
-				sm.Style = 0
-			}
-			sm.Content = slices.Insert(sm.Content, 0, scalarNode("!!str", "default", 0), stringNode(backend))
-		}
+		sm, idx := storageMapInRoot(root)
+		setStorageDefaultInMap(doc, root, sm, idx, backend)
 		return nil
 	})
-}
-
-// RemoveStorageHetzner removes the hetzner storage backend from cluster.yaml
-// while preserving comments and formatting on untouched sections. It refuses
-// if hetzner is currently the default storage backend.
-func (d *Dir) RemoveStorageHetzner() error {
-	return d.patchCluster(func(cur Cluster, doc, root *yaml.Node) error {
-		if cur.Storage.EffectiveDefault() == "hetzner" {
-			return fmt.Errorf("storage: cannot remove hetzner while it is the default backend; set default to local first")
-		}
-		if cur.Storage.Hetzner == nil {
-			return fmt.Errorf("the cluster file has no hetzner storage backend")
-		}
-		idx := findMapKey(root, "storage")
-		if idx < 0 {
-			return fmt.Errorf("the cluster file has no hetzner storage backend")
-		}
-		sm := resolveEditableMap(root.Content[idx], root.Content[idx+1])
-		root.Content[idx+1] = sm
-		if hasMergeKey(sm) {
-			setScalarInMap(sm, "hetzner", scalarNode("!!null", "null", 0), false)
-			if cur.Components.HetznerCSI != "" {
-				removeComponentPin(doc, root, "hetzner_csi")
-			}
-			return nil
-		}
-		deleted, orphan := deleteMapKey(doc, sm, "hetzner")
-		if !deleted {
-			return fmt.Errorf("the cluster file has no hetzner storage backend")
-		}
-		cleanupEmptyStorage(doc, root, sm, idx, orphan)
-		if cur.Components.HetznerCSI != "" {
-			removeComponentPin(doc, root, "hetzner_csi")
-		}
-		return nil
-	})
-}
-
-func removeComponentPin(doc, root *yaml.Node, name string) {
-	idx := findMapKey(root, "components")
-	if idx < 0 {
-		if hasMergeKey(root) {
-			cm := &yaml.Node{
-				Kind: yaml.MappingNode,
-				Tag:  "!!map",
-				Content: []*yaml.Node{
-					scalarNode("!!str", name, 0),
-					scalarNode("!!null", "null", 0),
-				},
-			}
-			insertTopLevelKey(root, "components", cm)
-		}
-		return
-	}
-	cm := resolveEditableMap(root.Content[idx], root.Content[idx+1])
-	root.Content[idx+1] = cm
-	if hasMergeKey(cm) {
-		setScalarInMap(cm, name, scalarNode("!!null", "null", 0), false)
-		return
-	}
-	deleted, orphan := deleteMapKey(doc, cm, name)
-	if !deleted {
-		return
-	}
-	if len(cm.Content) == 0 {
-		if orphan != "" {
-			cm.FootComment = joinComments(cm.FootComment, orphan)
-		}
-		if _, rootOrphan := deleteMapKey(doc, root, "components"); rootOrphan != "" {
-			doc.FootComment = joinComments(doc.FootComment, rootOrphan)
-		}
-		return
-	}
-	if orphan != "" {
-		if idx+2 < len(root.Content) {
-			root.Content[idx+2].HeadComment = joinComments(orphan, root.Content[idx+2].HeadComment)
-		} else {
-			doc.FootComment = joinComments(doc.FootComment, orphan)
-		}
-	}
 }
