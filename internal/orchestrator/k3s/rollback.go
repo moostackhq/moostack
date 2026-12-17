@@ -67,13 +67,8 @@ func (a *api) pollEvery() time.Duration {
 	return rolloutPollInterval
 }
 
-type recordSnapshot struct {
-	defaultHosts string
-	hasLabel     bool
-}
-
 type objectSnapshot struct {
-	entry    string
+	entry    objectEntry
 	kind     string
 	name     string
 	uid      types.UID
@@ -85,12 +80,12 @@ type deployPhases struct {
 	phase1             []*unstructured.Unstructured
 	phase2             []*unstructured.Unstructured
 	plannedDeployments map[string]bool
-	existed            map[string]bool
-	snapshots          map[string]*objectSnapshot
-	snapshotOrder      []string
+	existed            map[objectEntry]bool
+	snapshots          map[objectEntry]*objectSnapshot
+	snapshotOrder      []objectEntry
 }
 
-func (a *api) preparePhases(ctx context.Context, app model.App, own []*unstructured.Unstructured, fresh bool, before []string) (deployPhases, error) {
+func (a *api) preparePhases(ctx context.Context, app model.App, own []*unstructured.Unstructured, fresh bool, before []objectEntry) (deployPhases, error) {
 	var netpols, claims, secrets, services, deployments, ingresses, crons, other []*unstructured.Unstructured
 	plannedDeployments := map[string]bool{}
 	for _, o := range own {
@@ -117,24 +112,25 @@ func (a *api) preparePhases(ctx context.Context, app model.App, own []*unstructu
 
 	out := deployPhases{
 		plannedDeployments: plannedDeployments,
-		existed:            map[string]bool{},
-		snapshots:          map[string]*objectSnapshot{},
+		existed:            map[objectEntry]bool{},
+		snapshots:          map[objectEntry]*objectSnapshot{},
 	}
 
 	var finalizeServices []*unstructured.Unstructured
 	phase1Services := make([]*unstructured.Unstructured, 0, len(services))
 
 	if !fresh {
+		rec := a.objects()
 		snapshotTargets := slices.Concat(netpols, services, deployments)
 		for _, o := range snapshotTargets {
-			live, err := a.live(ctx, o)
+			live, err := rec.live(ctx, o)
 			if err != nil {
 				return deployPhases{}, err
 			}
 			if live == nil {
 				continue
 			}
-			entry := recorded(o)
+			entry := objectEntryOf(o)
 			out.existed[entry] = true
 			if !ownedBy(app.Ref(), live) {
 				continue
@@ -151,12 +147,12 @@ func (a *api) preparePhases(ctx context.Context, app model.App, own []*unstructu
 			out.snapshotOrder = append(out.snapshotOrder, entry)
 		}
 		for _, o := range slices.Concat(claims, secrets, other) {
-			entry := recorded(o)
-			if has(before, entry) {
+			entry := objectEntryOf(o)
+			if hasEntry(before, entry) {
 				out.existed[entry] = true
 				continue
 			}
-			live, err := a.live(ctx, o)
+			live, err := rec.live(ctx, o)
 			if err != nil {
 				return deployPhases{}, err
 			}
@@ -165,7 +161,7 @@ func (a *api) preparePhases(ctx context.Context, app model.App, own []*unstructu
 			}
 		}
 		for _, svc := range services {
-			entry := recorded(svc)
+			entry := objectEntryOf(svc)
 			if snap := out.snapshots[entry]; snap != nil {
 				if bridged, changed := bridgeService(svc, snap.obj); changed {
 					phase1Services = append(phase1Services, bridged)
@@ -645,7 +641,7 @@ var errSnapshotReplaced = errors.New("replaced by another object")
 
 func (a *api) restoreSnapshot(ctx context.Context, app model.AppRef, snap *objectSnapshot) (bool, error) {
 	obj := snap.obj.DeepCopy()
-	err := a.put(ctx, obj, func(live *unstructured.Unstructured) error {
+	err := a.objects().put(ctx, obj, putOptions{check: func(live *unstructured.Unstructured) error {
 		if snap.uid != "" && live.GetUID() != snap.uid {
 			return errSnapshotReplaced
 		}
@@ -653,7 +649,7 @@ func (a *api) restoreSnapshot(ctx context.Context, app model.AppRef, snap *objec
 			return terminatingErr(obj, app)
 		}
 		return nil
-	})
+	}})
 	if errors.Is(err, errSnapshotReplaced) {
 		return false, nil
 	}
@@ -663,10 +659,13 @@ func (a *api) restoreSnapshot(ctx context.Context, app model.AppRef, snap *objec
 	return true, nil
 }
 
-func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deployPhases, touched map[string]bool, created []string, scaledDeps []scaledDownDeployment, suspendedCrons []suspendedCronJob, tell func(orchestrator.Progress)) error {
+func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deployPhases, touched map[objectEntry]bool, created []objectEntry, scaledDeps []scaledDownDeployment, suspendedCrons []suspendedCronJob, tell func(orchestrator.Progress)) error {
 	rbCtx, cancel := rollbackContext(ctx, a.rollbackLimit())
 	defer cancel()
+	rec := a.objects()
 	ns := namespace(app)
+	ref := app.Ref()
+	ownedApp := func(live metav1.Object) bool { return ownedBy(ref, live) }
 	var errs []error
 
 	var waitReady []string
@@ -682,7 +681,7 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 			if snap.kind == "Deployment" {
 				restoredBySnapshot[snap.name] = true
 			}
-			restored, err := a.restoreSnapshot(rbCtx, app.Ref(), snap)
+			restored, err := a.restoreSnapshot(rbCtx, ref, snap)
 			if err != nil {
 				if snap.kind == "Deployment" {
 					deploymentRestoreFailed = true
@@ -702,7 +701,7 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 		if orchestrator.IsLockLost(rbCtx, nil) {
 			break
 		}
-		restored, err := a.restoreScaledDeployment(rbCtx, app.Ref(), sd)
+		restored, err := a.restoreScaledDeployment(rbCtx, ref, sd)
 		if err != nil {
 			deploymentRestoreFailed = true
 			errs = append(errs, fmt.Errorf("restoring deployment/%s: %w", sd.name, err))
@@ -716,30 +715,30 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 		if orchestrator.IsLockLost(rbCtx, nil) {
 			break
 		}
-		if err := a.restoreSuspendedCronJob(rbCtx, app.Ref(), sc); err != nil {
+		if err := a.restoreSuspendedCronJob(rbCtx, ref, sc); err != nil {
 			errs = append(errs, fmt.Errorf("restoring cronjob/%s: %w", sc.name, err))
 		}
 	}
 
-	var retainedClaims []string
-	var undeleted []string
-	var createdDeployments, createdOther, createdSecrets []string
+	var retainedClaims []objectEntry
+	var undeleted []objectEntry
+	var createdDeployments, createdOther, createdSecrets []objectEntry
 	for _, entry := range created {
-		if has(p.before, entry) {
+		if hasEntry(p.before, entry) {
 			continue
 		}
 		switch {
-		case strings.HasPrefix(entry, claimKind+"/"):
-			uid, err := a.recordedUID(rbCtx, app.Ref(), entry)
+		case entry.isKind("", claimKind):
+			uid, err := rec.ownedUID(rbCtx, entry, ownedApp)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("checking %s: %w", entry, err))
+				errs = append(errs, fmt.Errorf("checking %s: %w", entry.scopedKey(), err))
 				retainedClaims = append(retainedClaims, entry)
 			} else if uid != "" {
 				retainedClaims = append(retainedClaims, entry)
 			}
-		case strings.HasPrefix(entry, "Deployment.apps/"):
+		case entry.isKind("apps", "Deployment"):
 			createdDeployments = append(createdDeployments, entry)
-		case strings.HasPrefix(entry, "Secret/"):
+		case entry.isKind("", "Secret"):
 			createdSecrets = append(createdSecrets, entry)
 		default:
 			createdOther = append(createdOther, entry)
@@ -748,7 +747,7 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 	deleteTargets := slices.Concat(createdDeployments, createdOther)
 	if deploymentRestoreFailed {
 		for _, entry := range createdSecrets {
-			uid, err := a.recordedUID(rbCtx, app.Ref(), entry)
+			uid, err := rec.ownedUID(rbCtx, entry, ownedApp)
 			if err != nil || uid != "" {
 				undeleted = append(undeleted, entry)
 			}
@@ -757,17 +756,17 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 		deleteTargets = append(deleteTargets, createdSecrets...)
 	}
 	for _, entry := range deleteTargets {
-		uid, err := a.recordedUID(rbCtx, app.Ref(), entry)
+		uid, err := rec.ownedUID(rbCtx, entry, ownedApp)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("reading %s: %w", entry, err))
+			errs = append(errs, fmt.Errorf("reading %s: %w", entry.scopedKey(), err))
 			undeleted = append(undeleted, entry)
 			continue
 		}
 		if uid == "" {
 			continue
 		}
-		if err := a.deleteRecorded(rbCtx, ns, entry, uid); err != nil {
-			errs = append(errs, fmt.Errorf("deleting %s: %w", entry, err))
+		if err := rec.deleteByUID(rbCtx, entry, uid, true); err != nil {
+			errs = append(errs, fmt.Errorf("deleting %s: %w", entry.scopedKey(), err))
 			undeleted = append(undeleted, entry)
 		}
 	}
@@ -786,7 +785,7 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 			}
 			seen := make(map[string]appsv1.Deployment, len(deps.Items))
 			for _, d := range deps.Items {
-				if waitSet[d.Name] && ownedBy(app.Ref(), &d) {
+				if waitSet[d.Name] && ownedBy(ref, &d) {
 					seen[d.Name] = d
 				}
 			}
@@ -819,8 +818,8 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 		}
 	}
 
-	finalRecord := union(p.before, retainedClaims)
-	finalRecord = union(finalRecord, undeleted)
+	finalRecord := unionEntries(p.before, retainedClaims)
+	finalRecord = unionEntries(finalRecord, undeleted)
 	if !orchestrator.IsLockLost(rbCtx, nil) {
 		recCtx := rbCtx
 		var recCancel context.CancelFunc
@@ -829,7 +828,7 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 			recCtx, recCancel = rollbackContext(ctx, budget)
 			defer recCancel()
 		}
-		if err := a.writeRecordWithDefaultHosts(recCtx, app, finalRecord, p.beforeRecord); err != nil {
+		if err := rec.writeAppRecord(recCtx, ref, finalRecord, p.beforeRecord); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -839,45 +838,4 @@ func (a *api) rollback(ctx context.Context, app model.App, p plan, phases deploy
 func deploymentRestoredReady(d appsv1.Deployment) string {
 	w, _ := deploymentReadyState(d, false)
 	return w
-}
-
-func appStateObject(app model.App, entries []string, snap recordSnapshot) *unstructured.Unstructured {
-	data := map[string]any{"objects": strings.Join(entries, "\n")}
-	if snap.defaultHosts != "" {
-		data["default-hosts"] = snap.defaultHosts
-	}
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata":   map[string]any{"name": appStateName, "namespace": namespaceOf(app.Ref()), "labels": appStateLabels(app.Ref(), snap.hasLabel)},
-		"data":       data,
-	}}
-}
-
-func (a *api) writeRecordWithDefaultHosts(ctx context.Context, app model.App, entries []string, snap recordSnapshot) error {
-	if err := a.putOwn(ctx, app.Ref(), appStateObject(app, entries, snap)); err != nil {
-		return fmt.Errorf("recording %s's objects: %w", app.Name, err)
-	}
-	return nil
-}
-
-func (a *api) recordState(ctx context.Context, app model.AppRef) ([]string, recordSnapshot, error) {
-	m, err := a.client.CoreV1().ConfigMaps(namespaceOf(app)).Get(ctx, appStateName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, recordSnapshot{}, nil
-	}
-	if err != nil {
-		return nil, recordSnapshot{}, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
-	}
-	if m.Labels[appLabel] != app.Name {
-		return nil, recordSnapshot{}, nil
-	}
-	entries, err := a.entries(ctx, app, m)
-	if err != nil {
-		return nil, recordSnapshot{}, err
-	}
-	return entries, recordSnapshot{
-		defaultHosts: m.Data["default-hosts"],
-		hasLabel:     m.Labels[defaultHostsLabel] == "true",
-	}, nil
 }

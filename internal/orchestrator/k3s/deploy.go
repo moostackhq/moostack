@@ -1,43 +1,27 @@
 package k3s
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/netip"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/validation/path"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/yaml"
-	"k8s.io/client-go/dynamic"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
-)
-
-var (
-	certificates = schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
-	challenges   = schema.GroupVersionResource{Group: "acme.cert-manager.io", Version: "v1", Resource: "challenges"}
 )
 
 const (
@@ -82,14 +66,8 @@ func parsed(app model.App, nodeIPs ...netip.Addr) (space *unstructured.Unstructu
 	return spaces[0], own, nil
 }
 
-type offlineResizeTarget struct {
-	name      string
-	boundPV   string
-	wantBytes int64
-}
-
 type plan struct {
-	planned, before   []string
+	planned, before   []objectEntry
 	beforeRecord      recordSnapshot
 	fresh             bool
 	resolvedSizes     map[string]string
@@ -98,11 +76,9 @@ type plan struct {
 
 func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured, drivers []storageDriver) (plan, error) {
 	a.mapper.ResetWithContext(ctx)
-	var p plan
-	for _, o := range own {
-		p.planned = append(p.planned, recorded(o))
-	}
-	live, err := a.live(ctx, space)
+	rec := a.objects()
+	p := plan{planned: entriesOf(own)}
+	live, err := rec.live(ctx, space)
 	if err != nil {
 		return plan{}, err
 	}
@@ -121,40 +97,38 @@ func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstr
 		p.fresh = true
 		return p, nil
 	}
-	record := "ConfigMap/" + appStateName
-	if p.before, p.beforeRecord, err = a.recordState(ctx, app.Ref()); err != nil {
+	ns := namespace(app)
+	record := objectEntry{gk: schema.GroupKind{Kind: "ConfigMap"}, namespace: ns, name: appStateName}
+	if p.before, p.beforeRecord, err = rec.readAppRecord(ctx, app.Ref()); err != nil {
 		return plan{}, err
 	}
-	all := append([]string{record}, union(p.planned, p.before)...)
-	there, err := a.existingObjects(ctx, app.Ref(), all)
+	all := append([]objectEntry{record}, unionEntries(p.planned, p.before)...)
+	there, err := rec.existingInNamespace(ctx, ns, all)
 	if err != nil {
 		return plan{}, err
 	}
 	for _, entry := range all[:1+len(p.planned)] {
-		if o := there[entry]; o.lost != nil {
-			kind, name, _ := strings.Cut(entry, "/")
-			kind, _, _ = strings.Cut(kind, ".")
-			return plan{}, fmt.Errorf("%s/%s: %w", strings.ToLower(kind), name, o.lost)
+		if o, _ := there.get(entry); o.lost != nil {
+			return plan{}, fmt.Errorf("%s: %w", entry.kindAndName(), o.lost)
 		}
 	}
 	for _, entry := range all {
+		o, _ := there.get(entry)
 		switch {
-		case !there[entry].leaving:
-		case strings.HasPrefix(entry, claimKind+"/") && !has(p.planned, entry):
+		case !o.leaving:
+		case entry.isKind("", claimKind) && !hasEntry(p.planned, entry):
 		default:
-			kind, name, _ := strings.Cut(entry, "/")
-			kind, _, _ = strings.Cut(kind, ".")
-			return plan{}, fmt.Errorf("%s/%s is being deleted; deploy %s once it is gone", strings.ToLower(kind), name, app.Name)
+			return plan{}, fmt.Errorf("%s is being deleted; deploy %s once it is gone", entry.kindAndName(), app.Name)
 		}
 	}
 	for _, o := range own {
 		if !isImmutableSecret(o) {
 			continue
 		}
-		if _, ok := there[recorded(o)]; !ok {
+		if _, ok := there.get(objectEntryOf(o)); !ok {
 			continue
 		}
-		live, err := a.live(ctx, o)
+		live, err := rec.live(ctx, o)
 		if err != nil {
 			return plan{}, err
 		}
@@ -382,68 +356,6 @@ func (a *api) isManagedStorageClass(ctx context.Context, scName string, liveBack
 	return labels[managedByLabel] == managedByValue && labels[storageLabel] != ""
 }
 
-type existing struct {
-	leaving bool
-	lost    error
-}
-
-func (a *api) existingObjects(ctx context.Context, app model.AppRef, entries []string) (map[string]existing, error) {
-	ns := namespaceOf(app)
-	listed := map[schema.GroupVersionResource]map[string]*metav1.PartialObjectMetadata{}
-	there := map[string]existing{}
-	mapped := map[string]*meta.RESTMapping{}
-	lost := map[schema.GroupVersionResource]error{}
-	for _, entry := range entries {
-		kind, name, _ := strings.Cut(entry, "/")
-		mapping, seen := mapped[kind]
-		if !seen {
-			var err error
-			if mapping, err = a.mapping(ctx, schema.ParseGroupKind(kind)); err != nil && !meta.IsNoMatchError(err) {
-				return nil, fmt.Errorf("reading %s: %w", entry, err)
-			}
-			mapped[kind] = mapping
-		}
-		if mapping == nil || mapping.Scope.Name() != meta.RESTScopeNameNamespace {
-			continue
-		}
-		kept := a.listed.Resource(mapping.Resource).Namespace(ns)
-		objects, read := listed[mapping.Resource]
-		if !read {
-			list, err := kept.List(ctx, metav1.ListOptions{})
-			switch {
-			case apierrors.IsForbidden(err), apierrors.IsMethodNotSupported(err):
-			case apierrors.IsNotFound(err):
-				lost[mapping.Resource] = err
-			case err != nil:
-				return nil, fmt.Errorf("reading %s: %w", entry, err)
-			default:
-				objects = map[string]*metav1.PartialObjectMetadata{}
-				for i := range list.Items {
-					objects[list.Items[i].Name] = &list.Items[i]
-				}
-			}
-			listed[mapping.Resource] = objects
-		}
-		if gone := lost[mapping.Resource]; gone != nil {
-			there[entry] = existing{lost: gone}
-			continue
-		}
-		o, is := objects[name]
-		if objects == nil {
-			var err error
-			o, err = kept.Get(ctx, name, metav1.GetOptions{})
-			if is = err == nil; err != nil && !apierrors.IsNotFound(err) {
-				return nil, fmt.Errorf("reading %s: %w", entry, err)
-			}
-		}
-		if !is {
-			continue
-		}
-		there[entry] = existing{leaving: o.DeletionTimestamp != nil}
-	}
-	return there, nil
-}
-
 func anothers(app model.App, live *unstructured.Unstructured) error {
 	ns := namespace(app)
 	l := live.GetLabels()
@@ -459,530 +371,6 @@ func anothers(app model.App, live *unstructured.Unstructured) error {
 		return fmt.Errorf("the cluster has a namespace %s that isn't %s's; name the project, the environment or the app otherwise", ns, app.Ref())
 	}
 	return nil
-}
-
-func (a *api) checkHosts(ctx context.Context, app model.App) error {
-	asks := slices.ContainsFunc(app.Routes, func(r model.Route) bool { return r.DefaultHost })
-	custom := slices.ContainsFunc(app.Routes, func(r model.Route) bool { return !r.DefaultHost && r.Host != "" })
-	if !asks && !custom {
-		return nil
-	}
-	apps, err := a.appNamespaces(ctx)
-	if err != nil {
-		return err
-	}
-	var asking []asker
-	if asks || (custom && app.Domain != "") {
-		self := app.Ref()
-		asking, err = a.asking(ctx, apps, &self)
-		if err != nil {
-			return err
-		}
-	}
-	var byHost map[string][]*networkingv1.Ingress
-	if custom || (asks && app.Domain != "") {
-		list, err := a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return fmt.Errorf("listing the hosts that are served: %w", err)
-		}
-		byHost = make(map[string][]*networkingv1.Ingress, len(list.Items))
-		for n := range list.Items {
-			ing := &list.Items[n]
-			for _, r := range ing.Spec.Rules {
-				if r.Host != "" {
-					byHost[r.Host] = append(byHost[r.Host], ing)
-				}
-			}
-		}
-	}
-	servedByOther := func(host string) string {
-		for _, i := range byHost[host] {
-			if i.Namespace == namespace(app) {
-				continue
-			}
-			return servedAs(apps, *i)
-		}
-		return ""
-	}
-	for _, r := range app.Routes {
-		if !r.DefaultHost && r.Host != "" && app.Domain != "" && r.Host == "console."+app.Domain {
-			return orchestrator.HostServed(r.Name, r.Host, "the cluster's console")
-		}
-		label, defHost := model.DefaultHostLabel(app.Name, r.Name), app.RouteHost(r)
-		for _, other := range asking {
-			theirs := model.DefaultHostLabel(other.app.Name, other.route)
-			if r.DefaultHost && theirs == label {
-				return orchestrator.LabelTaken(r.Name, label, other.app.String(), other.route)
-			}
-			if !r.DefaultHost && app.Domain != "" && r.Host == theirs+"."+app.Domain {
-				return orchestrator.HostTaken(r.Name, r.Host, other.app.String(), other.route)
-			}
-		}
-		if !r.DefaultHost && r.Host != "" {
-			if owner := servedByOther(r.Host); owner != "" {
-				return orchestrator.HostServed(r.Name, r.Host, owner)
-			}
-		}
-		if r.DefaultHost && defHost != "" {
-			if owner := servedByOther(defHost); owner != "" {
-				return orchestrator.DefaultHostTaken(r.Name, defHost, owner)
-			}
-		}
-	}
-	return nil
-}
-
-func servedAs(apps map[string]appSpace, i networkingv1.Ingress) string {
-	if space, ok := apps[i.Namespace]; ok && appOf(&i) == space.ref.Name {
-		return space.ref.String()
-	}
-	return i.Namespace
-}
-
-type asker struct {
-	app   model.AppRef
-	route string
-	paths []routeBackend
-}
-
-func defaultHostsJSON(app model.App) string {
-	ports := make(map[string]int, len(app.Containers))
-	for _, c := range app.Containers {
-		ports[c.Name] = c.Port
-	}
-	var records []defaultHostRecord
-	for _, r := range app.Routes {
-		if !r.DefaultHost {
-			continue
-		}
-		records = append(records, defaultHostRecord{
-			Route: r.Name,
-			Paths: routeBackends(r, ports),
-		})
-	}
-	if len(records) == 0 {
-		return ""
-	}
-	slices.SortFunc(records, func(x, y defaultHostRecord) int { return cmp.Compare(x.Route, y.Route) })
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(records); err != nil {
-		panic(err)
-	}
-	return strings.TrimSuffix(buf.String(), "\n")
-}
-
-func parseDefaultHosts(app model.AppRef, raw string) ([]asker, error) {
-	if raw == "" {
-		return nil, fmt.Errorf("reading the default hosts of %s: missing default-hosts data", app)
-	}
-	var records []defaultHostRecord
-	if err := json.Unmarshal([]byte(raw), &records); err != nil {
-		return nil, fmt.Errorf("reading the default hosts of %s: %w", app, err)
-	}
-	if len(records) == 0 {
-		return nil, fmt.Errorf("reading the default hosts of %s: empty default-hosts list", app)
-	}
-	seenRoutes := make(map[string]struct{}, len(records))
-	out := make([]asker, 0, len(records))
-	for _, rec := range records {
-		if err := model.CheckName(rec.Route); err != nil {
-			return nil, fmt.Errorf("reading the default hosts of %s: invalid route %q: %w", app, rec.Route, err)
-		}
-		if len(rec.Route) > maxRoute {
-			return nil, fmt.Errorf("reading the default hosts of %s: route %q is longer than %d characters", app, rec.Route, maxRoute)
-		}
-		if _, dup := seenRoutes[rec.Route]; dup {
-			return nil, fmt.Errorf("reading the default hosts of %s: duplicate route %q", app, rec.Route)
-		}
-		seenRoutes[rec.Route] = struct{}{}
-		if len(rec.Paths) == 0 {
-			return nil, fmt.Errorf("reading the default hosts of %s: route %q has no paths", app, rec.Route)
-		}
-		seenPaths := make(map[string]struct{}, len(rec.Paths))
-		paths := make([]routeBackend, 0, len(rec.Paths))
-		for _, p := range rec.Paths {
-			if err := model.CheckRoutePath(p.Path); err != nil {
-				return nil, fmt.Errorf("reading the default hosts of %s: route %q: %w", app, rec.Route, err)
-			}
-			if _, dup := seenPaths[p.Path]; dup {
-				return nil, fmt.Errorf("reading the default hosts of %s: route %q: duplicate path %q", app, rec.Route, p.Path)
-			}
-			seenPaths[p.Path] = struct{}{}
-			if err := model.CheckName(p.Container); err != nil {
-				return nil, fmt.Errorf("reading the default hosts of %s: route %q path %q: invalid container %q: %w", app, rec.Route, p.Path, p.Container, err)
-			}
-			if p.Port < 1 || p.Port > 65535 {
-				return nil, fmt.Errorf("reading the default hosts of %s: route %q path %q: invalid port %d", app, rec.Route, p.Path, p.Port)
-			}
-			paths = append(paths, p)
-		}
-		slices.SortFunc(paths, func(x, y routeBackend) int { return cmp.Compare(x.Path, y.Path) })
-		out = append(out, asker{app: app, route: rec.Route, paths: paths})
-	}
-	return out, nil
-}
-
-func (a *api) asking(ctx context.Context, apps map[string]appSpace, skip *model.AppRef) ([]asker, error) {
-	records, err := a.client.CoreV1().ConfigMaps(metav1.NamespaceAll).List(ctx, metav1.ListOptions{LabelSelector: defaultHostsLabel + "=true"})
-	if err != nil {
-		return nil, fmt.Errorf("listing the routes that ask for a default host: %w", err)
-	}
-	var asking []asker
-	for _, cm := range records.Items {
-		space, ok := apps[cm.Namespace]
-		if !ok || space.terminating || (skip != nil && space.ref == *skip) || cm.Name != appStateName || cm.Labels[appLabel] != space.ref.Name || cm.DeletionTimestamp != nil {
-			continue
-		}
-		parsed, err := parseDefaultHosts(space.ref, cm.Data["default-hosts"])
-		if err != nil {
-			return nil, err
-		}
-		asking = append(asking, parsed...)
-	}
-	slices.SortFunc(asking, func(x, y asker) int {
-		return cmp.Or(x.app.Compare(y.app), cmp.Compare(x.route, y.route))
-	})
-	return asking, nil
-}
-
-func (b *Backend) ServeDefaultHostsUnder(ctx context.Context, domain string) error {
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	if domain != "" {
-		if err := model.CheckHost(domain); err != nil {
-			return err
-		}
-	}
-	a, err := b.connect(ctx)
-	if err != nil {
-		return err
-	}
-	return causeIfEnded(ctx, a.serveDefaultHostsUnder(ctx, domain))
-}
-
-func (a *api) serveDefaultHostsUnder(ctx context.Context, domain string) error {
-	apps, err := a.appNamespaces(ctx)
-	if err != nil {
-		return err
-	}
-	asking, err := a.asking(ctx, apps, nil)
-	if err != nil {
-		return err
-	}
-	var ingresses *networkingv1.IngressList
-	if len(asking) > 0 || domain != "" {
-		if ingresses, err = a.client.NetworkingV1().Ingresses(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err != nil {
-			return fmt.Errorf("listing the hosts that are served: %w", err)
-		}
-	}
-	type ingressKey struct{ namespace, name string }
-	var byKey map[ingressKey]*networkingv1.Ingress
-	var byHost map[string][]*networkingv1.Ingress
-	if ingresses != nil {
-		byKey = make(map[ingressKey]*networkingv1.Ingress, len(ingresses.Items))
-		byHost = make(map[string][]*networkingv1.Ingress, len(ingresses.Items))
-		for n := range ingresses.Items {
-			i := &ingresses.Items[n]
-			byKey[ingressKey{i.Namespace, i.Name}] = i
-			for _, r := range i.Spec.Rules {
-				if r.Host != "" {
-					byHost[r.Host] = append(byHost[r.Host], i)
-				}
-			}
-		}
-	}
-	if domain != "" {
-		console := "console." + domain
-		for _, i := range byHost[console] {
-			if i.Labels[solverLabel] == "true" {
-				continue
-			}
-			return orchestrator.ConsoleHostServed(console, servedAs(apps, *i))
-		}
-	}
-	taken := func(o asker) (other string, is bool) {
-		if i := byKey[ingressKey{namespaceOf(o.app), o.route}]; i != nil && !ownedDefaultHostIngress(o.app, i) {
-			return appOf(i), true
-		}
-		return "", false
-	}
-	if domain == "" {
-		asking = slices.DeleteFunc(asking, func(o asker) bool { _, is := taken(o); return is })
-	}
-	hosts := make([]string, len(asking))
-	if domain != "" && len(asking) > 0 {
-		planned := make(map[string]asker, len(asking))
-		for n, o := range asking {
-			if other, is := taken(o); is {
-				return defaultHostTaken(o.app, o.route, other)
-			}
-			host, err := orchestrator.DefaultHostUnder(o.app.Name, o.route, domain)
-			if err != nil {
-				return err
-			}
-			if prev, dup := planned[host]; dup {
-				return orchestrator.DefaultHostServed(o.app.Name, o.route, host, prev.app.String())
-			}
-			ns, name := namespaceOf(o.app), o.route
-			for _, i := range byHost[host] {
-				if i.Namespace == ns && ((i.Name == name && ownedDefaultHostIngress(o.app, i)) || i.Labels[solverLabel] == "true") {
-					continue
-				}
-				return orchestrator.DefaultHostServed(o.app.Name, o.route, host, servedAs(apps, *i))
-			}
-			planned[host] = o
-			hosts[n] = host
-		}
-	}
-	for start, end := 0, 0; start < len(asking); start = end {
-		app := asking[start].app
-		for end < len(asking) && asking[end].app == app {
-			end++
-		}
-		ns := namespaceOf(app)
-		known := make([]*networkingv1.Ingress, end-start)
-		for n, o := range asking[start:end] {
-			known[n] = byKey[ingressKey{ns, o.route}]
-		}
-		err := a.serveDefaultHosts(ctx, app, asking[start:end], hosts[start:end], known)
-		if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("the default hosts of %s: %w", app, err)
-		}
-	}
-	return nil
-}
-
-type defaultHostTakenError struct {
-	msg string
-}
-
-func (e defaultHostTakenError) Error() string {
-	return e.msg
-}
-
-func defaultHostTaken(app model.AppRef, route, other string) error {
-	whose := "isn't " + app.Name + "'s"
-	if other == app.Name {
-		whose = "isn't " + app.Name + "'s default-host ingress"
-	} else if other != "" {
-		whose = "is " + other + "'s"
-	}
-	return defaultHostTakenError{msg: fmt.Sprintf("ingress/%s %s; name it otherwise, or give %s's %s no default host", route, whose, app.Name, route)}
-}
-
-func isGone(err error, kind string) bool {
-	var status apierrors.APIStatus
-	return apierrors.IsNotFound(err) && errors.As(err, &status) && status.Status().Details != nil && status.Status().Details.Kind == kind
-}
-
-func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []asker, hosts []string, known []*networkingv1.Ingress) error {
-	ns := namespaceOf(app)
-	ingresses := make([]*unstructured.Unstructured, len(asking))
-	for n, o := range asking {
-		ingresses[n] = &unstructured.Unstructured{Object: defaultHostIngress(app, o.route, o.paths, hosts[n])}
-	}
-	entries := make([]string, len(ingresses))
-	for n, i := range ingresses {
-		entries[n] = recorded(i)
-	}
-	m, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, appStateName, metav1.GetOptions{})
-	if isGone(err, "configmaps") || err == nil && m.Labels[appLabel] != app.Name {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
-	}
-	record, err := a.entries(ctx, app, m)
-	if err != nil {
-		return err
-	}
-	if hosts[0] != "" {
-		inRecord := make(map[string]struct{}, len(record))
-		for _, e := range record {
-			inRecord[e] = struct{}{}
-		}
-		all := slices.Clone(record)
-		added := make([]bool, len(entries))
-		for n, entry := range entries {
-			if _, ok := inRecord[entry]; !ok {
-				inRecord[entry] = struct{}{}
-				all = append(all, entry)
-				added[n] = true
-			}
-		}
-		if len(all) > len(record) {
-			if m, err = a.updateRecord(ctx, m, all); m == nil {
-				return err
-			}
-		}
-		taken := make([]bool, len(entries))
-		if err := each(ctx, len(ingresses), 16, func(ctx context.Context, n int) error {
-			hint := knownObject{known: true}
-			if live := known[n]; live != nil && ownedDefaultHostIngress(app, live) && live.DeletionTimestamp == nil {
-				hint.uid, hint.rv = live.UID, live.ResourceVersion
-			}
-			putErr := a.putKnown(ctx, ingresses[n], hint, func(live *unstructured.Unstructured) error {
-				if ownedDefaultHostIngress(app, live) {
-					return nil
-				}
-				return defaultHostTaken(app, asking[n].route, appOf(live))
-			})
-			var takenErr defaultHostTakenError
-			if errors.As(putErr, &takenErr) {
-				taken[n] = true
-			}
-			return putErr
-		}); err != nil {
-			rollback := make(map[string]struct{})
-			for n, entry := range entries {
-				if added[n] && taken[n] {
-					rollback[entry] = struct{}{}
-				}
-			}
-			if len(rollback) > 0 {
-				cleaned := slices.DeleteFunc(slices.Clone(all), func(e string) bool { _, ok := rollback[e]; return ok })
-				_, _ = a.updateRecord(ctx, m, cleaned)
-			}
-			return err
-		}
-		_, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, appStateName, metav1.GetOptions{})
-		if !isGone(err, "configmaps") {
-			return err
-		}
-		known = nil
-	}
-	inRecord := make(map[string]struct{}, len(record))
-	for _, e := range record {
-		inRecord[e] = struct{}{}
-	}
-	dropped := make([]bool, len(entries))
-	if err := each(ctx, len(entries), 16, func(ctx context.Context, n int) error {
-		var live metav1.Object
-		if known != nil && known[n] != nil {
-			live = known[n]
-		} else {
-			if known != nil {
-				if _, ok := inRecord[entries[n]]; !ok {
-					return nil
-				}
-			}
-			u, err := a.live(ctx, ingresses[n])
-			if err != nil {
-				return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
-			}
-			if u == nil {
-				dropped[n] = true
-				return nil
-			}
-			live = u
-		}
-		var lastConflict error
-		for range 3 {
-			if !ownedDefaultHostIngress(app, live) {
-				return nil
-			}
-			conflictErr, err := a.deleteRecordedVersion(ctx, ns, entries[n], live.GetUID(), live.GetResourceVersion())
-			if err != nil {
-				return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
-			}
-			if conflictErr == nil {
-				dropped[n] = true
-				return nil
-			}
-			lastConflict = conflictErr
-			u, err := a.live(ctx, ingresses[n])
-			if err != nil {
-				return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), err)
-			}
-			if u == nil {
-				dropped[n] = true
-				return nil
-			}
-			live = u
-		}
-		if ownedDefaultHostIngress(app, live) && lastConflict != nil {
-			return fmt.Errorf("deleting %s: %w", kindAndName(ingresses[n]), lastConflict)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	toDrop := make(map[string]struct{}, len(entries))
-	for n, e := range entries {
-		if dropped[n] {
-			toDrop[e] = struct{}{}
-		}
-	}
-	kept := slices.DeleteFunc(slices.Clone(record), func(e string) bool { _, ok := toDrop[e]; return ok })
-	if len(kept) == len(record) {
-		return nil
-	}
-	_, err = a.updateRecord(ctx, m, kept)
-	return err
-}
-
-func each(ctx context.Context, n, limit int, f func(context.Context, int) error) error {
-	if n <= 1 {
-		for i := range n {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			if err := f(ctx, i); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var mu sync.Mutex
-	var first error
-	slots := make(chan struct{}, min(n, limit))
-	var wg sync.WaitGroup
-	for i := range n {
-		if ctx.Err() != nil {
-			break
-		}
-		slots <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-slots }()
-			if err := f(ctx, i); err != nil {
-				mu.Lock()
-				if first == nil {
-					first = err
-					cancel()
-				}
-				mu.Unlock()
-			}
-		})
-	}
-	wg.Wait()
-	if first == nil && ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	return first
-}
-
-func (a *api) updateRecord(ctx context.Context, m *corev1.ConfigMap, entries []string) (*corev1.ConfigMap, error) {
-	m = m.DeepCopy()
-	if m.Data == nil {
-		m.Data = map[string]string{}
-	}
-	m.Data["objects"] = strings.Join(entries, "\n")
-	written, err := a.client.CoreV1().ConfigMaps(m.Namespace).Update(ctx, m, metav1.UpdateOptions{FieldManager: fieldManager})
-	if isGone(err, "configmaps") {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("recording %s's objects: %w", m.Labels[appLabel], err)
-	}
-	return written, nil
 }
 
 func (b *Backend) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
@@ -1081,25 +469,13 @@ func applyResolvedVolumeSizes(own []*unstructured.Unstructured, resolved map[str
 	}
 }
 
-type scaledDownDeployment struct {
-	name         string
-	uid          types.UID
-	prevReplicas *int32
-	wasReady     bool
-}
-
-type suspendedCronJob struct {
-	name        string
-	uid         types.UID
-	prevSuspend *bool
-}
-
 func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured, p plan, drivers []storageDriver, tell func(orchestrator.Progress)) error {
 	if tell == nil {
 		tell = func(orchestrator.Progress) {}
 	}
+	rec := a.objects()
 	if p.fresh {
-		r, err := a.resource(ctx, space)
+		r, err := rec.resource(ctx, space)
 		if err != nil {
 			return causeIfEnded(ctx, err)
 		}
@@ -1113,19 +489,19 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 		}
 	}
 	applyResolvedVolumeSizes(own, p.resolvedSizes)
-	if err := a.put(ctx, space, func(live *unstructured.Unstructured) error { return anothers(app, live) }); err != nil {
+	if err := rec.put(ctx, space, putOptions{check: func(live *unstructured.Unstructured) error { return anothers(app, live) }}); err != nil {
 		return causeIfEnded(ctx, err)
 	}
 	phases, err := a.preparePhases(ctx, app, own, p.fresh, p.before)
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}
-	if err := a.writeRecordWithDefaultHosts(ctx, app, union(p.before, p.planned), p.beforeRecord); err != nil {
+	if err := rec.writeAppRecord(ctx, app.Ref(), unionEntries(p.before, p.planned), p.beforeRecord); err != nil {
 		return causeIfEnded(ctx, err)
 	}
 
-	touched := map[string]bool{}
-	var created []string
+	touched := map[objectEntry]bool{}
+	var created []objectEntry
 	var scaledDeps []scaledDownDeployment
 	var suspendedCrons []suspendedCronJob
 	runRollback := func(rawErr, primaryErr error) error {
@@ -1142,7 +518,7 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 		return primaryErr
 	}
 
-	appliedOfflinePVCs := map[string]bool{}
+	appliedOfflinePVCs := map[objectEntry]bool{}
 	if !p.fresh && len(p.offlineResizeVols) > 0 {
 		if err := a.coordinateOfflineVolumeResize(ctx, app, phases.phase1, p.offlineResizeVols, touched, appliedOfflinePVCs, &scaledDeps, &suspendedCrons, tell); err != nil {
 			primaryErr := causeIfEnded(ctx, fmt.Errorf("resizing %s's volumes offline: %w", app.Name, err))
@@ -1151,16 +527,16 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 	}
 
 	for _, o := range phases.phase1 {
-		entry := recorded(o)
+		entry := objectEntryOf(o)
 		if appliedOfflinePVCs[entry] {
 			continue
 		}
 		touched[entry] = true
-		wasCreated := !has(p.before, entry) && !phases.existed[entry]
+		wasCreated := !hasEntry(p.before, entry) && !phases.existed[entry]
 		if wasCreated {
 			created = append(created, entry)
 		}
-		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
+		if err := rec.putApp(ctx, app.Ref(), o); err != nil {
 			if errors.Is(err, errObjectTerminating) {
 				delete(touched, entry)
 				if wasCreated {
@@ -1183,1008 +559,57 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 	return causeIfEnded(ctx, a.commitPhase2(ctx, app, p, phases, suspendedCrons))
 }
 
-func (a *api) scaleDownDeploymentForOfflineResize(ctx context.Context, app model.AppRef, dep *appsv1.Deployment) (*scaledDownDeployment, error) {
-	ns := namespaceOf(app)
-	origUID := dep.UID
-	cur := dep
-	for attempt := range 3 {
-		if attempt > 0 {
-			fresh, err := a.client.AppsV1().Deployments(ns).Get(ctx, dep.Name, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return nil, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			if !ownedBy(app, fresh) || fresh.DeletionTimestamp != nil {
-				return nil, nil
-			}
-			if origUID != "" && fresh.UID != origUID {
-				return nil, nil
-			}
-			cur = fresh
-		}
-		if cur.Spec.Replicas != nil && *cur.Spec.Replicas == 0 {
-			return nil, nil
-		}
-		var prev *int32
-		if cur.Spec.Replicas != nil {
-			v := *cur.Spec.Replicas
-			prev = &v
-		}
-		wasReady := deploymentRestoredReady(*cur) == ""
-		zero := int32(0)
-		scaled := cur.DeepCopy()
-		scaled.Spec.Replicas = &zero
-		_, err := a.client.AppsV1().Deployments(ns).Update(ctx, scaled, metav1.UpdateOptions{FieldManager: fieldManager})
-		if err == nil {
-			return &scaledDownDeployment{
-				name:         cur.Name,
-				uid:          cur.UID,
-				prevReplicas: prev,
-				wasReady:     wasReady,
-			}, nil
-		}
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		if !apierrors.IsConflict(err) {
-			return nil, err
-		}
-	}
-	return nil, fmt.Errorf("deployment/%s: conflict scaling down for offline volume resize", dep.Name)
-}
-
-func (a *api) restoreScaledDeployment(ctx context.Context, app model.AppRef, sd scaledDownDeployment) (bool, error) {
-	ns := namespaceOf(app)
-	for range 3 {
-		dep, err := a.client.AppsV1().Deployments(ns).Get(ctx, sd.name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if !ownedBy(app, dep) || dep.DeletionTimestamp != nil {
-			return false, nil
-		}
-		if sd.uid != "" && dep.UID != sd.uid {
-			return false, nil
-		}
-		updated := dep.DeepCopy()
-		if sd.prevReplicas != nil {
-			v := *sd.prevReplicas
-			updated.Spec.Replicas = &v
-		} else {
-			updated.Spec.Replicas = nil
-		}
-		_, err = a.client.AppsV1().Deployments(ns).Update(ctx, updated, metav1.UpdateOptions{FieldManager: fieldManager})
-		if err == nil {
-			return true, nil
-		}
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		if !apierrors.IsConflict(err) {
-			return false, err
-		}
-	}
-	return false, fmt.Errorf("deployment/%s: conflict restoring replicas", sd.name)
-}
-
-func (a *api) suspendCronJobForOfflineResize(ctx context.Context, app model.AppRef, cj *batchv1.CronJob) (*suspendedCronJob, error) {
-	ns := namespaceOf(app)
-	origUID := cj.UID
-	cur := cj
-	for attempt := range 3 {
-		if attempt > 0 {
-			fresh, err := a.client.BatchV1().CronJobs(ns).Get(ctx, cj.Name, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return nil, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-			if !ownedBy(app, fresh) || fresh.DeletionTimestamp != nil {
-				return nil, nil
-			}
-			if origUID != "" && fresh.UID != origUID {
-				return nil, nil
-			}
-			cur = fresh
-		}
-		if cur.Spec.Suspend != nil && *cur.Spec.Suspend {
-			return nil, nil
-		}
-		var prev *bool
-		if cur.Spec.Suspend != nil {
-			v := *cur.Spec.Suspend
-			prev = &v
-		}
-		suspend := true
-		paused := cur.DeepCopy()
-		paused.Spec.Suspend = &suspend
-		_, err := a.client.BatchV1().CronJobs(ns).Update(ctx, paused, metav1.UpdateOptions{FieldManager: fieldManager})
-		if err == nil {
-			return &suspendedCronJob{
-				name:        cur.Name,
-				uid:         cur.UID,
-				prevSuspend: prev,
-			}, nil
-		}
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
-		if !apierrors.IsConflict(err) {
-			return nil, err
-		}
-	}
-	return nil, fmt.Errorf("cronjob/%s: conflict suspending for offline volume resize", cj.Name)
-}
-
-func (a *api) coordinateOfflineVolumeResize(
-	ctx context.Context,
-	app model.App,
-	phase1 []*unstructured.Unstructured,
-	targets []offlineResizeTarget,
-	touched map[string]bool,
-	appliedPVCs map[string]bool,
-	scaledDeps *[]scaledDownDeployment,
-	suspendedCrons *[]suspendedCronJob,
-	tell func(orchestrator.Progress),
-) (err error) {
-	if tell == nil {
-		tell = func(orchestrator.Progress) {}
-	}
-	t := &items{tell: tell, step: orchestrator.Applying}
-	defer func() {
-		if err != nil {
-			t.fail()
-		}
-	}()
-
-	targets = slices.Clone(targets)
-	initialItems := make([]item, len(targets))
-	for i, target := range targets {
-		initialItems[i] = item{name: target.name, state: "detaching"}
-	}
-	t.are(initialItems...)
-
-	ns := namespace(app)
-	growingClaims := make(map[string]offlineResizeTarget, len(targets))
-	boundPVs := map[string]bool{}
-	for _, target := range targets {
-		growingClaims[target.name] = target
-		if target.boundPV != "" {
-			boundPVs[target.boundPV] = true
-		}
-	}
-
-	deps, err := a.client.AppsV1().Deployments(ns).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("listing deployments for offline resize: %w", err)
-	}
-	for i := range deps.Items {
-		dep := &deps.Items[i]
-		if !ownedBy(app.Ref(), dep) || dep.DeletionTimestamp != nil {
-			continue
-		}
-		mountsTarget := false
-		for _, v := range dep.Spec.Template.Spec.Volumes {
-			if v.PersistentVolumeClaim != nil {
-				if _, ok := growingClaims[v.PersistentVolumeClaim.ClaimName]; ok {
-					mountsTarget = true
-					break
-				}
-			}
-		}
-		if !mountsTarget {
-			continue
-		}
-		if dep.Spec.Replicas != nil && *dep.Spec.Replicas == 0 {
-			continue
-		}
-		sd, err := a.scaleDownDeploymentForOfflineResize(ctx, app.Ref(), dep)
-		if err != nil {
-			return fmt.Errorf("scaling down %s for offline volume resize: %w", dep.Name, err)
-		}
-		if sd != nil {
-			touched["Deployment.apps/"+dep.Name] = true
-			*scaledDeps = append(*scaledDeps, *sd)
-		}
-	}
-
-	cronJobs, err := a.client.BatchV1().CronJobs(ns).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return fmt.Errorf("listing cron jobs for offline resize: %w", err)
-	}
-	for i := range cronJobs.Items {
-		cj := &cronJobs.Items[i]
-		if !ownedBy(app.Ref(), cj) || cj.DeletionTimestamp != nil {
-			continue
-		}
-		mountsTarget := false
-		for _, v := range cj.Spec.JobTemplate.Spec.Template.Spec.Volumes {
-			if v.PersistentVolumeClaim != nil {
-				if _, ok := growingClaims[v.PersistentVolumeClaim.ClaimName]; ok {
-					mountsTarget = true
-					break
-				}
-			}
-		}
-		if !mountsTarget {
-			continue
-		}
-		if cj.Spec.Suspend != nil && *cj.Spec.Suspend {
-			continue
-		}
-		sc, err := a.suspendCronJobForOfflineResize(ctx, app.Ref(), cj)
-		if err != nil {
-			return fmt.Errorf("suspending cron job %s for offline volume resize: %w", cj.Name, err)
-		}
-		if sc != nil {
-			*suspendedCrons = append(*suspendedCrons, *sc)
-		}
-	}
-
-	type preResizeState struct {
-		fsResizePending bool
-		lastTransition  metav1.Time
-	}
-	preState := make(map[string]preResizeState, len(targets))
-
-	err = poll(ctx, rolloutTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
-		pods, err := a.client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return false, fmt.Errorf("listing pods during offline volume resize: %w", err)
-		}
-		podBlocked := map[string]bool{}
-		for _, pod := range pods.Items {
-			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-				continue
-			}
-			for _, v := range pod.Spec.Volumes {
-				if v.PersistentVolumeClaim != nil {
-					if _, ok := growingClaims[v.PersistentVolumeClaim.ClaimName]; ok {
-						podBlocked[v.PersistentVolumeClaim.ClaimName] = true
-					}
-				}
-			}
-		}
-		if len(podBlocked) == 0 {
-			boundPVs = map[string]bool{}
-			for i := range targets {
-				pvc, err := a.client.CoreV1().PersistentVolumeClaims(ns).Get(ctx, targets[i].name, metav1.GetOptions{})
-				if err != nil && !apierrors.IsNotFound(err) {
-					return false, fmt.Errorf("reading volume %s before offline resize: %w", targets[i].name, err)
-				}
-				if err == nil {
-					targets[i].boundPV = pvc.Spec.VolumeName
-					growingClaims[targets[i].name] = targets[i]
-					var st preResizeState
-					for _, cond := range pvc.Status.Conditions {
-						if cond.Type == corev1.PersistentVolumeClaimFileSystemResizePending && cond.Status == corev1.ConditionTrue {
-							st.fsResizePending = true
-							st.lastTransition = cond.LastTransitionTime
-							break
-						}
-					}
-					preState[targets[i].name] = st
-				}
-				if targets[i].boundPV != "" {
-					boundPVs[targets[i].boundPV] = true
-				}
-			}
-		}
-		vaBlocked := map[string]bool{}
-		if len(podBlocked) == 0 && len(boundPVs) > 0 {
-			vas, err := a.client.StorageV1().VolumeAttachments().List(ctx, metav1.ListOptions{})
-			if err != nil && !apierrors.IsNotFound(err) {
-				return false, fmt.Errorf("listing volume attachments during offline volume resize: %w", err)
-			}
-			if err == nil {
-				for _, va := range vas.Items {
-					if va.Spec.Source.PersistentVolumeName != nil && boundPVs[*va.Spec.Source.PersistentVolumeName] {
-						vaBlocked[*va.Spec.Source.PersistentVolumeName] = true
-					}
-				}
-			}
-		}
-		if len(podBlocked) == 0 && len(vaBlocked) == 0 {
-			return true, nil
-		}
-		updates := make([]item, len(targets))
-		for i, target := range targets {
-			state := "detached"
-			if podBlocked[target.name] || (target.boundPV != "" && vaBlocked[target.boundPV]) {
-				state = "detaching"
-			}
-			updates[i] = item{name: target.name, state: state}
-		}
-		t.are(updates...)
-		return false, nil
-	})
-	if err != nil {
-		if errors.Is(err, errNotInTime) {
-			return errors.New("volumes did not detach in time for offline resize")
-		}
-		return err
-	}
-
-	for _, o := range phase1 {
-		if o.GetKind() != claimKind {
-			continue
-		}
-		if _, ok := growingClaims[o.GetName()]; !ok {
-			continue
-		}
-		entry := recorded(o)
-		touched[entry] = true
-		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
-			return err
-		}
-		appliedPVCs[entry] = true
-	}
-
-	var toWait []offlineResizeTarget
-	resizeStart := make([]item, len(targets))
-	for i, target := range targets {
-		if target.boundPV != "" {
-			toWait = append(toWait, target)
-			resizeStart[i] = item{name: target.name, state: "resizing"}
-		} else {
-			resizeStart[i] = item{name: target.name, state: "resized", done: true}
-		}
-	}
-	t.are(resizeStart...)
-	if len(toWait) == 0 {
-		return nil
-	}
-	resized := map[string]bool{}
-	err = poll(ctx, rolloutTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
-		var updates []item
-		for _, target := range toWait {
-			if resized[target.name] {
-				continue
-			}
-			pvc, err := a.client.CoreV1().PersistentVolumeClaims(ns).Get(ctx, target.name, metav1.GetOptions{})
-			if err != nil {
-				return false, fmt.Errorf("reading volume %s during offline resize: %w", target.name, err)
-			}
-			ready := false
-			if capQty, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok && capQty.Value() >= target.wantBytes {
-				ready = true
-			}
-			if !ready {
-				for _, cond := range pvc.Status.Conditions {
-					if cond.Type == corev1.PersistentVolumeClaimFileSystemResizePending && cond.Status == corev1.ConditionTrue {
-						if allocQty, hasAlloc := pvc.Status.AllocatedResources[corev1.ResourceStorage]; hasAlloc {
-							if allocQty.Value() >= target.wantBytes {
-								ready = true
-							}
-						} else if prev := preState[target.name]; !prev.fsResizePending || (!cond.LastTransitionTime.IsZero() && cond.LastTransitionTime.After(prev.lastTransition.Time)) {
-							ready = true
-						}
-						break
-					}
-				}
-			}
-			if ready {
-				resized[target.name] = true
-				updates = append(updates, item{name: target.name, state: "resized", done: true})
-			} else {
-				updates = append(updates, item{name: target.name, state: "resizing"})
-			}
-		}
-		t.are(updates...)
-		return len(resized) == len(toWait), nil
-	})
-	if err != nil {
-		if errors.Is(err, errNotInTime) {
-			return errors.New("offline volume expansion did not complete in time")
-		}
-		return err
-	}
-	return nil
-}
-
-func (a *api) restoreSuspendedCronJob(ctx context.Context, app model.AppRef, sc suspendedCronJob) error {
-	ns := namespaceOf(app)
-	for range 3 {
-		cj, err := a.client.BatchV1().CronJobs(ns).Get(ctx, sc.name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !ownedBy(app, cj) || cj.DeletionTimestamp != nil {
-			return nil
-		}
-		if sc.uid != "" && cj.UID != sc.uid {
-			return nil
-		}
-		updated := cj.DeepCopy()
-		if sc.prevSuspend != nil {
-			v := *sc.prevSuspend
-			updated.Spec.Suspend = &v
-		} else {
-			updated.Spec.Suspend = nil
-		}
-		_, err = a.client.BatchV1().CronJobs(ns).Update(ctx, updated, metav1.UpdateOptions{FieldManager: fieldManager})
-		if err == nil || apierrors.IsNotFound(err) {
-			return nil
-		}
-		if !apierrors.IsConflict(err) {
-			return err
-		}
-	}
-	return fmt.Errorf("cronjob/%s: conflict restoring suspend state", sc.name)
-}
-
 func (a *api) commitPhase2(ctx context.Context, app model.App, p plan, phases deployPhases, suspendedCrons []suspendedCronJob) error {
+	rec := a.objects()
 	ns := namespace(app)
+	ref := app.Ref()
+	ownedApp := func(live metav1.Object) bool { return ownedBy(ref, live) }
 	for _, o := range phases.phase2 {
-		if err := a.putOwn(ctx, app.Ref(), o); err != nil {
+		if err := rec.putApp(ctx, ref, o); err != nil {
 			return fmt.Errorf("applying %s's objects: %w", app.Name, err)
 		}
 	}
 	for _, sc := range suspendedCrons {
-		if !has(p.planned, "CronJob.batch/"+sc.name) {
+		if !hasEntry(p.planned, objectEntry{gk: schema.GroupKind{Group: "batch", Kind: "CronJob"}, namespace: ns, name: sc.name}) {
 			continue
 		}
-		if err := a.restoreSuspendedCronJob(ctx, app.Ref(), sc); err != nil {
+		if err := a.restoreSuspendedCronJob(ctx, ref, sc); err != nil {
 			return fmt.Errorf("restoring cron job %s: %w", sc.name, err)
 		}
 	}
 	finalEntries := slices.Clone(p.planned)
-	var obsoleteOther, obsoleteSecrets []string
+	var obsoleteOther, obsoleteSecrets []objectEntry
 	for _, entry := range p.before {
-		if has(p.planned, entry) {
+		if hasEntry(p.planned, entry) {
 			continue
 		}
-		if strings.HasPrefix(entry, "Secret/") {
+		if entry.isKind("", "Secret") {
 			obsoleteSecrets = append(obsoleteSecrets, entry)
 		} else {
 			obsoleteOther = append(obsoleteOther, entry)
 		}
 	}
 	for _, entry := range slices.Concat(obsoleteOther, obsoleteSecrets) {
-		uid, err := a.recordedUID(ctx, app.Ref(), entry)
+		uid, err := rec.ownedUID(ctx, entry, ownedApp)
 		if err != nil {
-			return fmt.Errorf("reading %s's %s, which it no longer has: %w", app.Name, entry, err)
+			return fmt.Errorf("reading %s's %s, which it no longer has: %w", app.Name, entry.scopedKey(), err)
 		}
 		if uid == "" {
 			continue
 		}
-		if strings.HasPrefix(entry, claimKind+"/") {
+		if entry.isKind("", claimKind) {
 			finalEntries = append(finalEntries, entry)
 			continue
 		}
-		if err := a.deleteRecorded(ctx, ns, entry, uid); err != nil {
-			return fmt.Errorf("deleting %s's %s, which it no longer has: %w", app.Name, entry, err)
+		if err := rec.deleteByUID(ctx, entry, uid, true); err != nil {
+			return fmt.Errorf("deleting %s's %s, which it no longer has: %w", app.Name, entry.scopedKey(), err)
 		}
 	}
-	return a.writeRecord(ctx, app, finalEntries)
-}
-
-func parse(docs string) ([]*unstructured.Unstructured, error) {
-	var objs []*unstructured.Unstructured
-	dec := yaml.NewYAMLOrJSONDecoder(strings.NewReader(docs), 4096)
-	for {
-		var doc map[string]any
-		err := dec.Decode(&doc)
-		if errors.Is(err, io.EOF) {
-			return objs, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if len(doc) == 0 {
-			continue
-		}
-		objs = append(objs, &unstructured.Unstructured{Object: doc})
-	}
-}
-
-func kindAndName(o *unstructured.Unstructured) string {
-	return strings.ToLower(o.GetKind()) + "/" + o.GetName()
-}
-
-func recorded(o *unstructured.Unstructured) string {
-	return o.GroupVersionKind().GroupKind().String() + "/" + o.GetName()
-}
-
-func (a *api) live(ctx context.Context, o *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-	r, err := a.resource(ctx, o)
-	if err != nil {
-		return nil, err
-	}
-	live, err := r.Get(ctx, o.GetName(), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", kindAndName(o), err)
-	}
-	return live, nil
-}
-
-func (a *api) resource(ctx context.Context, o *unstructured.Unstructured) (dynamic.ResourceInterface, error) {
-	gvk := o.GroupVersionKind()
-	mapping, err := a.mapping(ctx, gvk.GroupKind(), gvk.Version)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", kindAndName(o), err)
-	}
-	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		return a.dynamic.Resource(mapping.Resource).Namespace(o.GetNamespace()), nil
-	}
-	return a.dynamic.Resource(mapping.Resource), nil
-}
-
-type knownObject struct {
-	known bool
-	uid   types.UID
-	rv    string
-}
-
-func (a *api) put(ctx context.Context, o *unstructured.Unstructured, theirs func(live *unstructured.Unstructured) error) error {
-	return a.putKnown(ctx, o, knownObject{}, theirs)
-}
-
-func (a *api) putKnown(ctx context.Context, o *unstructured.Unstructured, hint knownObject, theirs func(live *unstructured.Unstructured) error) error {
-	r, err := a.resource(ctx, o)
-	if err != nil {
-		return err
-	}
-	until := time.Now().Add(changeTimeout)
-	var changed error
-	var kept types.UID
-	for makes := 0; ; {
-		var uid types.UID
-		var rv string
-		var live *unstructured.Unstructured
-		fromHint := hint.known
-		hint.known = false
-		if fromHint {
-			uid, rv = hint.uid, hint.rv
-		} else {
-			var err error
-			live, err = a.live(ctx, o)
-			if err != nil {
-				return err
-			}
-			if live != nil {
-				if err := theirs(live); err != nil {
-					return err
-				}
-				if kept != "" && live.GetUID() != kept {
-					return fmt.Errorf("%s: %w", kindAndName(o), changed)
-				}
-				uid, rv = live.GetUID(), live.GetResourceVersion()
-			}
-		}
-		if uid == "" {
-			if makes++; makes > 5 {
-				return fmt.Errorf("%s: another keeps making it", kindAndName(o))
-			}
-			made := o.DeepCopy()
-			made.SetUID("")
-			made.SetResourceVersion("")
-			created, err := r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager + "-create"})
-			if err != nil && !apierrors.IsAlreadyExists(err) {
-				return fmt.Errorf("%s: %w", kindAndName(o), err)
-			}
-			if created != nil {
-				uid, rv = created.GetUID(), created.GetResourceVersion()
-			} else if fromHint {
-				continue
-			}
-		}
-		if uid != "" {
-			var err error
-			retryInvalid := false
-			if live != nil && needsClearRollingUpdate(o, live) {
-				var patched *unstructured.Unstructured
-				patched, err = clearRollingUpdate(ctx, r, o.GetName(), uid, rv)
-				if err == nil {
-					rv = patched.GetResourceVersion()
-				} else {
-					retryInvalid = apierrors.IsInvalid(err)
-				}
-			} else if live != nil && needsReplaceClusterIssuerSpec(o, live) {
-				var patched *unstructured.Unstructured
-				patched, err = replaceClusterIssuerSpec(ctx, r, o.GetName(), uid, rv, o.Object["spec"])
-				if err == nil {
-					rv = patched.GetResourceVersion()
-				} else {
-					retryInvalid = apierrors.IsInvalid(err)
-				}
-			}
-			if err == nil {
-				o.SetUID(uid)
-				o.SetResourceVersion(rv)
-				var applied *unstructured.Unstructured
-				applied, err = r.Apply(ctx, o.GetName(), o, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
-				if err == nil {
-					return a.asApplied(ctx, r, applied)
-				}
-			}
-			if fromHint && (apierrors.IsConflict(err) || apierrors.IsNotFound(err)) {
-				continue
-			}
-			if !apierrors.IsConflict(err) && !retryInvalid {
-				return fmt.Errorf("%s: %w", kindAndName(o), err)
-			}
-			now, read := a.live(ctx, o)
-			if read != nil {
-				return read
-			}
-			if now == nil || now.GetUID() != uid || retryInvalid && now.GetResourceVersion() == rv {
-				return fmt.Errorf("%s: %w", kindAndName(o), err)
-			}
-			if changed, kept = err, uid; time.Now().After(until) {
-				return fmt.Errorf("%s: %w", kindAndName(o), changed)
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%s: %w", kindAndName(o), cmp.Or(changed, context.Cause(ctx)))
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
-func needsClearRollingUpdate(o, live *unstructured.Unstructured) bool {
-	if o.GetKind() != "Deployment" || o.GetAPIVersion() != "apps/v1" {
-		return false
-	}
-	wantType, _, _ := unstructured.NestedString(o.Object, "spec", "strategy", "type")
-	if wantType != string(appsv1.RecreateDeploymentStrategyType) {
-		return false
-	}
-	val, hasRolling, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "strategy", "rollingUpdate")
-	return hasRolling && val != nil
-}
-
-func clearRollingUpdate(ctx context.Context, r dynamic.ResourceInterface, name string, uid types.UID, rv string) (*unstructured.Unstructured, error) {
-	body, err := json.Marshal([]map[string]any{
-		{"op": "test", "path": "/metadata/uid", "value": string(uid)},
-		{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
-		{"op": "replace", "path": "/spec/strategy", "value": map[string]any{"type": string(appsv1.RecreateDeploymentStrategyType)}},
-	})
-	if err != nil {
-		return nil, err
-	}
-	return r.Patch(ctx, name, types.JSONPatchType, body, metav1.PatchOptions{FieldManager: fieldManager + "-create"})
-}
-
-func needsReplaceClusterIssuerSpec(o, live *unstructured.Unstructured) bool {
-	if o.GetKind() != "ClusterIssuer" || o.GetAPIVersion() != "cert-manager.io/v1" {
-		return false
-	}
-	if _, hasSelfSigned, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "selfSigned"); hasSelfSigned {
-		return true
-	}
-	wantEmail, _, _ := unstructured.NestedString(o.Object, "spec", "acme", "email")
-	if wantEmail == "" {
-		if _, hasEmail, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "acme", "email"); hasEmail {
-			return true
-		}
-	}
-	wantCA, _, _ := unstructured.NestedString(o.Object, "spec", "acme", "caBundle")
-	if wantCA == "" {
-		if _, hasCA, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "acme", "caBundle"); hasCA {
-			return true
-		}
-	}
-	return false
-}
-
-func replaceClusterIssuerSpec(ctx context.Context, r dynamic.ResourceInterface, name string, uid types.UID, rv string, spec any) (*unstructured.Unstructured, error) {
-	body, err := json.Marshal([]map[string]any{
-		{"op": "test", "path": "/metadata/uid", "value": string(uid)},
-		{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
-		{"op": "replace", "path": "/spec", "value": spec},
-	})
-	if err != nil {
-		return nil, err
-	}
-	return r.Patch(ctx, name, types.JSONPatchType, body, metav1.PatchOptions{FieldManager: fieldManager + "-create"})
-}
-
-func (a *api) asApplied(ctx context.Context, r dynamic.ResourceInterface, o *unstructured.Unstructured) error {
-	made := o.GetUID()
-	for range 5 {
-		var patch []map[string]any
-		managed := o.GetManagedFields()
-		for n := len(managed) - 1; n >= 0; n-- {
-			if m := managed[n]; (m.Manager == fieldManager || m.Manager == fieldManager+"-create") && m.Operation == metav1.ManagedFieldsOperationUpdate && m.Subresource == "" {
-				at := fmt.Sprint("/metadata/managedFields/", n)
-				patch = append(patch,
-					map[string]any{"op": "test", "path": at + "/manager", "value": m.Manager},
-					map[string]any{"op": "test", "path": at + "/operation", "value": metav1.ManagedFieldsOperationUpdate},
-					map[string]any{"op": "remove", "path": at})
-			}
-		}
-		if patch == nil {
-			return nil
-		}
-		body, err := json.Marshal(patch)
-		if err != nil {
-			return err
-		}
-		if _, err = r.Patch(ctx, o.GetName(), types.JSONPatchType, body, metav1.PatchOptions{}); err == nil {
-			return nil
-		}
-		if !apierrors.IsConflict(err) && !apierrors.IsInvalid(err) {
-			return fmt.Errorf("%s: %w", kindAndName(o), err)
-		}
-		now, err := r.Get(ctx, o.GetName(), metav1.GetOptions{})
-		if err != nil {
-			return fmt.Errorf("%s: %w", kindAndName(o), err)
-		}
-		if now.GetUID() != made {
-			return fmt.Errorf("%s: another has made it anew", kindAndName(o))
-		}
-		o = now
-	}
-	return fmt.Errorf("%s: it changes too fast to be taken as applied", kindAndName(o))
-}
-
-var errObjectTerminating = errors.New("is being deleted")
-
-func terminatingErr(o *unstructured.Unstructured, app model.AppRef) error {
-	return fmt.Errorf("%s %w; deploy %s once it is gone", kindAndName(o), errObjectTerminating, app.Name)
-}
-
-func (a *api) putOwn(ctx context.Context, app model.AppRef, o *unstructured.Unstructured) error {
-	if isImmutableSecret(o) {
-		return a.putImmutableSecret(ctx, app, o)
-	}
-	return a.put(ctx, o, func(live *unstructured.Unstructured) error {
-		if live.GetDeletionTimestamp() == nil {
-			return nil
-		}
-		return terminatingErr(o, app)
-	})
-}
-
-func isImmutableSecret(o *unstructured.Unstructured) bool {
-	if o.GetAPIVersion() != "v1" || o.GetKind() != "Secret" {
-		return false
-	}
-	immutable, found, err := unstructured.NestedBool(o.Object, "immutable")
-	return err == nil && found && immutable
-}
-
-func (a *api) putImmutableSecret(ctx context.Context, app model.AppRef, o *unstructured.Unstructured) error {
-	r, err := a.resource(ctx, o)
-	if err != nil {
-		return err
-	}
-	for makes := 0; ; {
-		made := o.DeepCopy()
-		made.SetUID("")
-		made.SetResourceVersion("")
-		_, err := r.Create(ctx, made, metav1.CreateOptions{FieldManager: fieldManager})
-		if err == nil {
-			return nil
-		}
-		if !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("%s: %w", kindAndName(o), err)
-		}
-		live, err := a.live(ctx, o)
-		if err != nil {
-			return err
-		}
-		if live != nil {
-			return verifyImmutableSecret(app, o, live)
-		}
-		if makes++; makes > 5 {
-			return fmt.Errorf("%s: another keeps deleting it", kindAndName(o))
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%s: %w", kindAndName(o), context.Cause(ctx))
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-}
-
-func verifyImmutableSecret(app model.AppRef, want, live *unstructured.Unstructured) error {
-	if live.GetDeletionTimestamp() != nil {
-		return terminatingErr(want, app)
-	}
-	if !ownedBy(app, live) {
-		return fmt.Errorf("%s isn't %s's", kindAndName(want), app.Name)
-	}
-	immutable, found, err := unstructured.NestedBool(live.Object, "immutable")
-	if err != nil || !found || !immutable {
-		return fmt.Errorf("%s isn't immutable", kindAndName(want))
-	}
-	liveType, _, err := unstructured.NestedString(live.Object, "type")
-	wantType, _, _ := unstructured.NestedString(want.Object, "type")
-	if err != nil || (liveType != "" && liveType != wantType) {
-		return fmt.Errorf("%s has type %q, want %q", kindAndName(want), liveType, wantType)
-	}
-	if !secretDataEqual(want, live) {
-		return fmt.Errorf("%s already exists with different data", kindAndName(want))
-	}
-	return nil
-}
-
-func secretDataEqual(want, live *unstructured.Unstructured) bool {
-	if sd, found, err := unstructured.NestedFieldNoCopy(live.Object, "stringData"); err != nil || (found && sd != nil) {
-		return false
-	}
-	wantData, ok := decodeSecretData(want.Object)
-	if !ok {
-		return false
-	}
-	liveData, ok := decodeSecretData(live.Object)
-	if !ok {
-		return false
-	}
-	if len(wantData) != len(liveData) {
-		return false
-	}
-	for k, wb := range wantData {
-		lb, exists := liveData[k]
-		if !exists || !bytes.Equal(wb, lb) {
-			return false
-		}
-	}
-	return true
-}
-
-func decodeSecretData(obj map[string]any) (map[string][]byte, bool) {
-	raw, found, err := unstructured.NestedFieldNoCopy(obj, "data")
-	if err != nil {
-		return nil, false
-	}
-	if !found || raw == nil {
-		return map[string][]byte{}, true
-	}
-	m, ok := raw.(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	out := make(map[string][]byte, len(m))
-	for k, v := range m {
-		s, ok := v.(string)
-		if !ok {
-			return nil, false
-		}
-		b, err := base64.StdEncoding.DecodeString(s)
-		if err != nil {
-			return nil, false
-		}
-		out[k] = b
-	}
-	return out, true
-}
-
-func union(entries, more []string) []string {
-	all := slices.Clone(entries)
-	for _, entry := range more {
-		if !has(all, entry) {
-			all = append(all, entry)
-		}
-	}
-	return all
-}
-
-func has(entries []string, entry string) bool {
-	kind, name, _ := strings.Cut(entry, "/")
-	return slices.ContainsFunc(entries, func(e string) bool {
-		k, n, _ := strings.Cut(e, "/")
-		return n == name && strings.EqualFold(k, kind)
-	})
-}
-
-func (a *api) entries(ctx context.Context, app model.AppRef, m *corev1.ConfigMap) ([]string, error) {
-	var entries []string
-	mapped := map[string]*meta.RESTMapping{}
-	for _, entry := range strings.Split(m.Data["objects"], "\n") {
-		kind, name, _ := strings.Cut(entry, "/")
-		if name == "" || len(path.IsValidPathSegmentName(name)) > 0 {
-			continue
-		}
-		mapping, seen := mapped[kind]
-		if !seen {
-			var err error
-			if mapping, err = a.mapping(ctx, schema.ParseGroupKind(kind)); err != nil && !meta.IsNoMatchError(err) {
-				return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
-			}
-			mapped[kind] = mapping
-		}
-		if mapping != nil && mapping.Scope.Name() != meta.RESTScopeNameNamespace {
-			continue
-		}
-		if mapping != nil {
-			named, err := a.mapper.KindForWithContext(ctx, mapping.Resource)
-			if err != nil {
-				return nil, fmt.Errorf("reading what %s's last deploy applied: %w", app.Name, err)
-			}
-			entry = named.GroupKind().String() + "/" + name
-		}
-		entries = append(entries, entry)
-	}
-	return entries, nil
-}
-
-func (a *api) writeRecord(ctx context.Context, app model.App, entries []string) error {
 	dh := defaultHostsJSON(app)
-	return a.writeRecordWithDefaultHosts(ctx, app, entries, recordSnapshot{
+	return rec.writeAppRecord(ctx, ref, finalEntries, recordSnapshot{
 		defaultHosts: dh,
 		hasLabel:     dh != "",
 	})
-}
-
-func (a *api) deleteRecorded(ctx context.Context, namespace, entry string, uid types.UID) error {
-	kind, name, _ := strings.Cut(entry, "/")
-	mapping, err := a.mapping(ctx, schema.ParseGroupKind(kind))
-	if meta.IsNoMatchError(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	err = a.dynamic.Resource(mapping.Resource).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{
-		Preconditions: metav1.NewUIDPreconditions(string(uid)),
-	})
-	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-		return nil
-	}
-	return err
-}
-
-func (a *api) deleteRecordedVersion(ctx context.Context, namespace, entry string, uid types.UID, rv string) (error, error) {
-	kind, name, _ := strings.Cut(entry, "/")
-	mapping, err := a.mapping(ctx, schema.ParseGroupKind(kind))
-	if meta.IsNoMatchError(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	pre := &metav1.Preconditions{UID: &uid}
-	if rv != "" {
-		pre.ResourceVersion = &rv
-	}
-	err = a.dynamic.Resource(mapping.Resource).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{
-		Preconditions: pre,
-	})
-	if apierrors.IsNotFound(err) {
-		return nil, nil
-	}
-	if apierrors.IsConflict(err) {
-		return err, nil
-	}
-	return nil, err
-}
-
-func (a *api) recordedUID(ctx context.Context, app model.AppRef, entry string) (types.UID, error) {
-	kind, object, _ := strings.Cut(entry, "/")
-	mapping, err := a.mapping(ctx, schema.ParseGroupKind(kind))
-	if meta.IsNoMatchError(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	o, err := a.listed.Resource(mapping.Resource).Namespace(namespaceOf(app)).Get(ctx, object, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if !ownedBy(app, o) {
-		return "", nil
-	}
-	return o.GetUID(), nil
 }
 
 func (a *api) waitRollout(ctx context.Context, app model.App, t *items) error {
@@ -2642,349 +1067,4 @@ func eventTime(e corev1.Event) time.Time {
 		latest = e.Series.LastObservedTime.Time
 	}
 	return latest
-}
-
-func (b *Backend) Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	return causeIfEnded(ctx, b.certificate(ctx, app, hosts, tell))
-}
-
-func (b *Backend) certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
-	a, err := b.connect(ctx)
-	if err != nil {
-		return err
-	}
-	if _, err := a.find(ctx, app); err != nil {
-		return err
-	}
-	tell(orchestrator.Progress{Step: orchestrator.WaitingForCertificates})
-	t := items{tell: tell, step: orchestrator.WaitingForCertificates}
-	w := certificateWait{why: map[string]string{}, presented: map[string]bool{}}
-	for _, host := range hosts {
-		w.why[host] = "it isn't asked for yet"
-	}
-	err = poll(ctx, certificateTimeout, time.Second, func(ctx context.Context) (bool, error) {
-		now, err := a.certificateItems(ctx, app, hosts, &w)
-		if err != nil {
-			return false, err
-		}
-		t.are(now...)
-		return len(w.why) == 0, nil
-	})
-	if err == nil {
-		return nil
-	}
-	t.fail()
-	if ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return err
-	}
-	if len(hosts) == 0 {
-		return err
-	}
-	if !errors.Is(err, errNotInTime) {
-		for host := range w.why {
-			w.why[host] = err.Error()
-		}
-	}
-	return &orchestrator.NoCertificateError{Why: w.why}
-}
-
-type certificateWait struct {
-	why       map[string]string
-	presented map[string]bool
-}
-
-func (a *api) certificateItems(ctx context.Context, app model.AppRef, hosts []string, w *certificateWait) ([]item, error) {
-	ns := namespaceOf(app)
-	ingresses, err := a.client.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, err
-	}
-	secrets := map[string]string{}
-	for _, i := range ingresses.Items {
-		if i.Labels[solverLabel] == "true" {
-			continue
-		}
-		for _, tls := range i.Spec.TLS {
-			for _, host := range tls.Hosts {
-				secrets[host] = tls.SecretName
-			}
-		}
-	}
-	list, err := a.dynamic.Resource(certificates).Namespace(ns).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return nil, err
-	}
-	certs := map[string]*unstructured.Unstructured{}
-	for i := range list.Items {
-		certs[list.Items[i].GetName()] = &list.Items[i]
-	}
-	bounded, cancel := context.WithTimeout(ctx, time.Second)
-	pending, err := a.dynamic.Resource(challenges).Namespace(ns).List(bounded, metav1.ListOptions{})
-	cancel()
-	if err == nil {
-		for _, c := range pending.Items {
-			host, _, _ := unstructured.NestedString(c.Object, "spec", "dnsName")
-			if presented, _, _ := unstructured.NestedBool(c.Object, "status", "presented"); presented {
-				w.presented[host] = true
-			}
-		}
-	}
-	var now []item
-	for _, host := range hosts {
-		if _, waiting := w.why[host]; !waiting {
-			continue
-		}
-		cert := certs[secrets[host]]
-		var names []string
-		if cert != nil {
-			names, _, _ = unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames")
-		}
-		if !slices.Contains(names, host) {
-			now = append(now, item{name: host, state: "not requested yet"})
-			continue
-		}
-		issued := false
-		var messages []string
-		conditions, _, _ := unstructured.NestedSlice(cert.Object, "status", "conditions")
-		for _, c := range conditions {
-			m, ok := c.(map[string]any)
-			if !ok {
-				continue
-			}
-			seen, told := m["observedGeneration"].(int64)
-			if m["type"] == "Ready" && m["status"] == "True" && (!told || seen >= cert.GetGeneration()) {
-				issued = true
-			}
-			if m["message"] != nil {
-				messages = append(messages, fmt.Sprint(m["message"]))
-			}
-		}
-		switch {
-		case issued:
-			delete(w.why, host)
-			now = append(now, item{name: host, state: "issued", done: true})
-		case w.presented[host]:
-			now = append(now, item{name: host, state: "waiting for the challenge"})
-		default:
-			now = append(now, item{name: host, state: "requested"})
-		}
-		if !issued && len(messages) > 0 {
-			w.why[host] = strings.Join(messages, "; ")
-		}
-	}
-	return now, nil
-}
-
-func matchesAppNamespace(ns *corev1.Namespace, app model.AppRef) bool {
-	return app.Project != "" && app.Environment != "" && app.Name != "" &&
-		ns.Labels[projectLabel] == app.Project &&
-		ns.Labels[environmentLabel] == app.Environment &&
-		ns.Labels[appLabel] == app.Name
-}
-
-func (a *api) appNamespace(ctx context.Context, app model.AppRef) (*corev1.Namespace, error) {
-	if app.Project == "" || app.Environment == "" || app.Name == "" {
-		return nil, orchestrator.ErrNoApp
-	}
-	name := namespaceOf(app)
-	if ownNamespace(name) {
-		return nil, orchestrator.ErrNoApp
-	}
-	ns, err := a.client.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) || err == nil && !matchesAppNamespace(ns, app) {
-		return nil, orchestrator.ErrNoApp
-	}
-	if err != nil {
-		return nil, fmt.Errorf("looking for %s: %w", app.Name, err)
-	}
-	return ns, nil
-}
-
-func (a *api) find(ctx context.Context, app model.AppRef) (string, error) {
-	ns, err := a.appNamespace(ctx, app)
-	if err != nil {
-		return "", err
-	}
-	return ns.Name, nil
-}
-
-func (b *Backend) Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	return causeIfEnded(ctx, b.remove(ctx, app, tell))
-}
-
-func (b *Backend) remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {
-	a, err := b.connect(ctx)
-	if err != nil {
-		return err
-	}
-	ns, err := a.appNamespace(ctx, app)
-	if err != nil {
-		return err
-	}
-	namespaces := a.client.CoreV1().Namespaces()
-	if ns.DeletionTimestamp == nil {
-		for try := 0; ; try++ {
-			refused := namespaces.Delete(ctx, ns.Name, metav1.DeleteOptions{
-				Preconditions: &metav1.Preconditions{UID: &ns.UID, ResourceVersion: &ns.ResourceVersion},
-			})
-			if refused == nil {
-				break
-			}
-			if !apierrors.IsConflict(refused) && !apierrors.IsNotFound(refused) {
-				tell(orchestrator.Progress{Step: orchestrator.Removing})
-				return fmt.Errorf("removing %s: %w", app.Name, refused)
-			}
-			now, err := namespaces.Get(ctx, ns.Name, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) || err == nil && now.UID != ns.UID {
-				tell(orchestrator.Progress{Step: orchestrator.Removing})
-				return nil
-			}
-			if err != nil {
-				tell(orchestrator.Progress{Step: orchestrator.Removing})
-				return fmt.Errorf("removing %s: %w", app.Name, err)
-			}
-			if !matchesAppNamespace(now, app) {
-				return orchestrator.ErrNoApp
-			}
-			if now.DeletionTimestamp != nil {
-				ns = now
-				break
-			}
-			if now.ResourceVersion == ns.ResourceVersion || try == 4 {
-				tell(orchestrator.Progress{Step: orchestrator.Removing})
-				return fmt.Errorf("removing %s: %w", app.Name, refused)
-			}
-			ns = now
-		}
-	}
-	tell(orchestrator.Progress{Step: orchestrator.Removing})
-	told := items{tell: tell, step: orchestrator.Removing}
-	left, lastLeft := "", ""
-	var stopping []item
-	err = poll(ctx, rolloutTimeout, time.Second, func(ctx context.Context) (bool, error) {
-		now, err := namespaces.Get(ctx, ns.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return true, nil
-		}
-		if err != nil || now.UID != ns.UID {
-			return err == nil, err
-		}
-		bounded, cancel := context.WithTimeout(ctx, stoppingRead)
-		pods, podErr := a.client.CoreV1().Pods(ns.Name).List(bounded, metav1.ListOptions{})
-		cancel()
-		if podErr == nil {
-			stopping = stoppingItems(pods.Items)
-		}
-		told.are(stopping...)
-		if left = remaining(now); len(stopping) == 0 && left != "" && left != lastLeft {
-			lastLeft = left
-			tell(orchestrator.Progress{Step: orchestrator.Removing, State: left})
-		}
-		return false, nil
-	})
-	if err != nil {
-		told.fail()
-	}
-	switch {
-	case errors.Is(err, errNotInTime) && left != "":
-		return fmt.Errorf("removing %s: it is still there: %s", app.Name, left)
-	case errors.Is(err, errNotInTime):
-		return fmt.Errorf("removing %s: it is still there", app.Name)
-	case err != nil:
-		return fmt.Errorf("removing %s: %w", app.Name, err)
-	}
-	told.are()
-	return nil
-}
-
-func remaining(ns *corev1.Namespace) string {
-	var messages []string
-	for _, c := range ns.Status.Conditions {
-		if c.Status != corev1.ConditionTrue || c.Message == "" {
-			continue
-		}
-		switch c.Type {
-		case corev1.NamespaceContentRemaining:
-			messages = append(messages, strings.TrimPrefix(c.Message, "Some resources are remaining: "))
-		case corev1.NamespaceFinalizersRemaining:
-			messages = append(messages, strings.TrimPrefix(c.Message, "Some content in the namespace has finalizers remaining: "))
-		case corev1.NamespaceDeletionDiscoveryFailure:
-			if _, apis, found := strings.Cut(c.Message, "unable to retrieve the complete list of server APIs: "); found {
-				messages = append(messages, "discovery failed for "+apis)
-			} else {
-				messages = append(messages, c.Message)
-			}
-		case corev1.NamespaceDeletionGVParsingFailure, corev1.NamespaceDeletionContentFailure:
-			messages = append(messages, c.Message)
-		}
-	}
-	for _, finalizer := range ns.Spec.Finalizers {
-		if finalizer != corev1.FinalizerKubernetes {
-			messages = append(messages, "its finalizer "+string(finalizer))
-		}
-	}
-	for _, finalizer := range ns.Finalizers {
-		messages = append(messages, "its finalizer "+finalizer)
-	}
-	return cleanConditionMessage(strings.Join(messages, "; "))
-}
-
-func isRecord(m corev1.ConfigMap) bool { return m.Name == appStateName }
-
-func stoppingItems(pods []corev1.Pod) []item {
-	return stoppingBy(pods, stoppingItem)
-}
-
-func stoppingBy(pods []corev1.Pod, named func(corev1.Pod) string) []item {
-	var names []string
-	left := map[string]int{}
-	for _, p := range pods {
-		if p.DeletionTimestamp == nil && (p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed) {
-			continue
-		}
-		name := named(p)
-		if left[name] == 0 {
-			names = append(names, name)
-		}
-		left[name]++
-	}
-	var now []item
-	for _, name := range names {
-		state := fmt.Sprintf("%d replicas stopping", left[name])
-		if left[name] == 1 {
-			state = "1 replica stopping"
-		}
-		now = append(now, item{name: name, state: state})
-	}
-	return now
-}
-
-func stoppingItem(p corev1.Pod) string {
-	if p.Labels[solverLabel] == "true" {
-		return "certificate challenge"
-	}
-	for _, o := range p.OwnerReferences {
-		if o.Controller == nil || !*o.Controller {
-			continue
-		}
-		if o.Kind == "Job" && p.Labels[appLabel] != "" && p.Labels[cronLabel] != "" {
-			return "cron/" + p.Labels[cronLabel]
-		}
-		hash := p.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
-		of, deployed := strings.CutSuffix(o.Name, "-"+hash)
-		switch {
-		case o.Kind != "ReplicaSet" || hash == "" || !deployed || of == "":
-			return strings.ToLower(o.Kind) + "/" + o.Name
-		case containerOf(of, p.Labels) != "":
-			return containerOf(of, p.Labels)
-		}
-		return deploymentKind + "/" + of
-	}
-	return "pod/" + p.Name
 }

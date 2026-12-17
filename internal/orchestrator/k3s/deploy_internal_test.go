@@ -261,7 +261,7 @@ func TestPutKnownClearRollingUpdateRacesAndErrors(t *testing.T) {
 			s.obj = nil
 			return 0, nil, false
 		}
-		err := a.putKnown(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), knownObject{}, func(*unstructured.Unstructured) error { return nil })
+		err := a.objects().put(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), putOptions{})
 		if err == nil || !apierrors.IsNotFound(err) {
 			t.Fatalf("err = %v, want NotFound", err)
 		}
@@ -276,7 +276,7 @@ func TestPutKnownClearRollingUpdateRacesAndErrors(t *testing.T) {
 			s.obj = makeTestDeployment("uid-2", "1", rollingStrategy, "other")
 			return 0, nil, false
 		}
-		err := a.putKnown(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), knownObject{}, func(*unstructured.Unstructured) error { return nil })
+		err := a.objects().put(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), putOptions{})
 		if err == nil || !apierrors.IsInvalid(err) {
 			t.Fatalf("err = %v, want Invalid", err)
 		}
@@ -302,8 +302,8 @@ func TestPutKnownClearRollingUpdateRacesAndErrors(t *testing.T) {
 			}
 			return 0, nil, false
 		}
-		if err := a.putKnown(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), knownObject{}, func(*unstructured.Unstructured) error { return nil }); err != nil {
-			t.Fatalf("putKnown: %v", err)
+		if err := a.objects().put(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), putOptions{}); err != nil {
+			t.Fatalf("put: %v", err)
 		}
 		if len(s.patches) != 3 {
 			t.Errorf("patches = %d, want 3", len(s.patches))
@@ -323,7 +323,7 @@ func TestPutKnownClearRollingUpdateRacesAndErrors(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		err := a.putKnown(ctx, makeTestDeployment("", "", recreateStrategy, "shop"), knownObject{}, func(*unstructured.Unstructured) error { return nil })
+		err := a.objects().put(ctx, makeTestDeployment("", "", recreateStrategy, "shop"), putOptions{})
 		if err == nil || !strings.Contains(err.Error(), "policy forbids Recreate") {
 			t.Fatalf("err = %v, want policy error", err)
 		}
@@ -340,7 +340,7 @@ func TestPutKnownClearRollingUpdateRacesAndErrors(t *testing.T) {
 			}
 			return 0, nil, false
 		}
-		err := a.putKnown(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), knownObject{}, func(*unstructured.Unstructured) error { return nil })
+		err := a.objects().put(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), putOptions{})
 		if err == nil || !strings.Contains(err.Error(), "selector immutable") {
 			t.Fatalf("err = %v, want immutable error", err)
 		}
@@ -359,12 +359,12 @@ func TestPutKnownClearRollingUpdateRacesAndErrors(t *testing.T) {
 			}
 			return 0, nil, false
 		}
-		err := a.putKnown(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), knownObject{}, func(live *unstructured.Unstructured) error {
+		err := a.objects().put(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), putOptions{check: func(live *unstructured.Unstructured) error {
 			if live.GetLabels()[appLabel] != "shop" {
 				return errors.New("owned by other")
 			}
 			return nil
-		})
+		}})
 		if err == nil || !strings.Contains(err.Error(), "owned by other") {
 			t.Fatalf("err = %v, want ownership error", err)
 		}
@@ -392,11 +392,11 @@ func TestPutKnownClearRollingUpdateRacesAndErrors(t *testing.T) {
 					}
 					return 0, nil, false
 				}
-				if err := a.putKnown(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), knownObject{}, func(*unstructured.Unstructured) error { return nil }); err == nil {
+				if err := a.objects().put(t.Context(), makeTestDeployment("", "", recreateStrategy, "shop"), putOptions{}); err == nil {
 					t.Fatal("expected error on simulated crash")
 				}
-				if err := a.putKnown(t.Context(), makeTestDeployment("", "", tc.strategy, "shop"), knownObject{}, func(*unstructured.Unstructured) error { return nil }); err != nil {
-					t.Fatalf("rerun putKnown: %v", err)
+				if err := a.objects().put(t.Context(), makeTestDeployment("", "", tc.strategy, "shop"), putOptions{}); err != nil {
+					t.Fatalf("rerun put: %v", err)
 				}
 				if gotType, _, _ := unstructured.NestedString(s.obj.Object, "spec", "strategy", "type"); gotType != tc.wantType {
 					t.Errorf("strategy.type = %q, want %q", gotType, tc.wantType)
@@ -416,8 +416,8 @@ func TestPutKnownClearRollingUpdateRacesAndErrors(t *testing.T) {
 		} {
 			t.Run(name, func(t *testing.T) {
 				s, a := newFakeDeploymentServer(t, makeTestDeployment("uid-1", "1", tc.liveStrategy, "shop"))
-				if err := a.putKnown(t.Context(), makeTestDeployment("", "", tc.wantStrategy, "shop"), knownObject{}, func(*unstructured.Unstructured) error { return nil }); err != nil {
-					t.Fatalf("putKnown: %v", err)
+				if err := a.objects().put(t.Context(), makeTestDeployment("", "", tc.wantStrategy, "shop"), putOptions{}); err != nil {
+					t.Fatalf("put: %v", err)
 				}
 				if len(s.patches) != 1 || s.patches[0].contentType != string(types.ApplyPatchType) {
 					t.Errorf("patches = %+v, want single Apply patch", s.patches)
@@ -2149,7 +2149,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
 			writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
 		})
-		if err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
+		if err := a.objects().putApp(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
 			t.Fatalf("putOwn: %v", err)
 		}
 		if gotFM != fieldManager {
@@ -2176,7 +2176,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 				writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
 			}
 		})
-		if err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
+		if err := a.objects().putApp(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
 			t.Fatalf("putOwn idempotent: %v", err)
 		}
 		if len(*calls) != 2 {
@@ -2351,7 +2351,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 					writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
 				}
 			})
-			err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy())
+			err := a.objects().putApp(t.Context(), app.Ref(), wantObj.DeepCopy())
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("putOwn = %v, want error containing %q", err, tc.wantErr)
 			}
@@ -2382,7 +2382,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 				writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
 			}
 		})
-		if err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
+		if err := a.objects().putApp(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
 			t.Fatalf("putOwn retry: %v", err)
 		}
 		if posts != 2 {
@@ -2405,7 +2405,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 				writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
 			}
 		})
-		if err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
+		if err := a.objects().putApp(t.Context(), app.Ref(), wantObj.DeepCopy()); err != nil {
 			t.Fatalf("putOwn with omitted type: %v", err)
 		}
 		if len(*calls) != 2 {
@@ -2425,7 +2425,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
 			writeTestJSON(w, 500, apierrors.NewInternalError(errors.New("unexpected")).Status())
 		})
-		err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy())
+		err := a.objects().putApp(t.Context(), app.Ref(), wantObj.DeepCopy())
 		if err == nil || !strings.Contains(err.Error(), "denied") || len(*calls) != 1 {
 			t.Fatalf("putOwn forbidden = %v, calls = %v", err, *calls)
 		}
@@ -2448,7 +2448,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 				t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
 			}
 		})
-		err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy())
+		err := a.objects().putApp(t.Context(), app.Ref(), wantObj.DeepCopy())
 		if err == nil || !strings.Contains(err.Error(), "storage down") || len(*calls) != 2 {
 			t.Fatalf("putOwn get error = %v, calls = %v", err, *calls)
 		}
@@ -2466,7 +2466,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 				writeTestJSON(w, 404, apierrors.NewNotFound(corev1.Resource("secrets"), secName).Status())
 			}
 		})
-		err := a.putOwn(t.Context(), app.Ref(), wantObj.DeepCopy())
+		err := a.objects().putApp(t.Context(), app.Ref(), wantObj.DeepCopy())
 		if err == nil || !strings.Contains(err.Error(), "another keeps deleting it") || posts != 6 {
 			t.Fatalf("putOwn repeated delete = %v (posts=%d), want exhaustion after 6 posts", err, posts)
 		}
@@ -2485,7 +2485,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 				writeTestJSON(w, 404, apierrors.NewNotFound(corev1.Resource("secrets"), secName).Status())
 			}
 		})
-		err := a.putOwn(ctx, app.Ref(), wantObj.DeepCopy())
+		err := a.objects().putApp(ctx, app.Ref(), wantObj.DeepCopy())
 		if !errors.Is(err, wantCause) {
 			t.Fatalf("putOwn cancelled = %v, want %v", err, wantCause)
 		}

@@ -469,10 +469,15 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(body) > 0 {
 			var opts metav1.DeleteOptions
-			if err := json.Unmarshal(body, &opts); err == nil && opts.Preconditions != nil && opts.Preconditions.UID != nil {
-				if *opts.Preconditions.UID != existing.GetUID() {
+			if err := json.Unmarshal(body, &opts); err == nil && opts.Preconditions != nil {
+				if opts.Preconditions.UID != nil && *opts.Preconditions.UID != "" && *opts.Preconditions.UID != existing.GetUID() {
 					w.WriteHeader(http.StatusConflict)
 					json.NewEncoder(w).Encode(apierrors.NewConflict(schema.GroupResource{Group: group, Resource: resource}, name, errors.New("uid precondition failed")).Status())
+					return
+				}
+				if opts.Preconditions.ResourceVersion != nil && *opts.Preconditions.ResourceVersion != "" && *opts.Preconditions.ResourceVersion != existing.GetResourceVersion() {
+					w.WriteHeader(http.StatusConflict)
+					json.NewEncoder(w).Encode(apierrors.NewConflict(schema.GroupResource{Group: group, Resource: resource}, name, errors.New("resourceVersion precondition failed")).Status())
 					return
 				}
 			}
@@ -1252,9 +1257,9 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 		}}
 		s.put(ownedObsolete)
 		s.put(foreignCM)
-		s.put(metricsServerRecordObject([]clusterEntry{
-			clusterEntryOf(ownedObsolete),
-			clusterEntryOf(foreignCM),
+		s.put(metricsServerRecordObject([]objectEntry{
+			objectEntryOf(ownedObsolete),
+			objectEntryOf(foreignCM),
 			{gk: schema.GroupKind{Kind: "ConfigMap"}, namespace: "", name: "bad-empty-ns"},
 		}))
 
@@ -1290,7 +1295,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 		for _, o := range objs[:len(objs)-1] {
 			s.put(o)
 		}
-		s.put(metricsServerRecordObject([]clusterEntry{clusterEntryOf(objs[0])}))
+		s.put(metricsServerRecordObject([]objectEntry{objectEntryOf(objs[0])}))
 		if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: false}, nil); err != nil {
 			t.Fatalf("ReconcileFeatures(partial disable): %v", err)
 		}
@@ -1597,9 +1602,9 @@ func FuzzClusterRecordEntryRoundTrip(f *testing.F) {
 		if !ok2 || !parsed.equal(again) {
 			t.Fatalf("round-trip mismatch: %+v -> %q -> %+v (%t)", parsed, parsed.String(), again, ok2)
 		}
-		u := unionClusterEntries([]clusterEntry{parsed}, []clusterEntry{parsed})
-		if len(u) != 1 || !hasClusterEntry(u, parsed) {
-			t.Fatalf("unionClusterEntries dedup failed: %+v", u)
+		u := unionEntries([]objectEntry{parsed}, []objectEntry{parsed})
+		if len(u) != 1 || !hasEntry(u, parsed) {
+			t.Fatalf("unionEntries dedup failed: %+v", u)
 		}
 	})
 }
@@ -1709,7 +1714,7 @@ func TestDisableMetricsServerOwnershipGuard(t *testing.T) {
 		}
 	}
 
-	ownedRecordWithExtra := metricsServerRecordObject([]clusterEntry{{gk: schema.GroupKind{Kind: "ConfigMap"}, namespace: metricsServerNamespace, name: "extra-unowned"}})
+	ownedRecordWithExtra := metricsServerRecordObject([]objectEntry{{gk: schema.GroupKind{Kind: "ConfigMap"}, namespace: metricsServerNamespace, name: "extra-unowned"}})
 	s.put(ownedRecordWithExtra)
 	if err := b.ReconcileFeatures(t.Context(), model.ClusterFeatures{MetricsServer: false}, nil); err != nil {
 		t.Fatalf("disable with owned record pointing at partial-label extra: %v", err)
@@ -1783,4 +1788,97 @@ func TestReadMetricsServerDriftEmptyContainersAndLongOCITag(t *testing.T) {
 	if ready, got := makeState("v0.9.0", "", true); !ready || got != "" {
 		t.Errorf("zero containers: ready=%t got=%q, want true empty", ready, got)
 	}
+}
+
+func TestReconcileACMEPreApplyRacesAndStateMachine(t *testing.T) {
+	t.Parallel()
+
+	pubNodes := []model.Node{{Name: "cp", PublicAddress: netip.MustParseAddr("198.51.100.1")}}
+
+	t.Run("state-machine transitions across selfSigned, custom CA+email, email-only, and default reset", func(t *testing.T) {
+		t.Parallel()
+		s, b := newFakeClusterServer(t)
+		s.onGet = func(_ *fakeClusterServer, key string, obj *unstructured.Unstructured) (int, any, bool) {
+			if strings.HasPrefix(key, "cert-manager.io/clusterissuers//") && obj != nil {
+				cp := obj.DeepCopy()
+				cp.Object["status"] = map[string]any{
+					"conditions": []any{
+						map[string]any{"type": "Ready", "status": "True", "observedGeneration": cp.GetGeneration()},
+					},
+				}
+				return http.StatusOK, cp.Object, true
+			}
+			return 0, nil, false
+		}
+		for _, name := range []string{defaultIssuerName, nodeAddressesName} {
+			s.put(&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "cert-manager.io/v1",
+				"kind":       "ClusterIssuer",
+				"metadata":   map[string]any{"name": name, "labels": issuerLabels(name)},
+				"spec":       map[string]any{"selfSigned": map[string]any{}},
+			}})
+		}
+
+		steps := []model.ACMEConfig{
+			{Email: "ops@example.com", Server: "https://acme.test/dir", CA: "-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----"},
+			{Email: "ops@example.com", Server: "https://acme.test/dir"},
+			{Server: "https://acme.test/dir", CA: "-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----"},
+			{},
+			{Email: "alt@example.com"},
+			{},
+		}
+		for i, want := range steps {
+			if err := b.ReconcileACME(t.Context(), want, pubNodes, nil); err != nil {
+				t.Fatalf("step %d ReconcileACME(%+v): %v", i, want, err)
+			}
+			st, err := b.ClusterState(t.Context())
+			if err != nil {
+				t.Fatalf("step %d ClusterState: %v", i, err)
+			}
+			if st.ACME != want {
+				t.Fatalf("step %d ClusterState.ACME = %+v, want %+v", i, st.ACME, want)
+			}
+			for _, name := range []string{defaultIssuerName, nodeAddressesName} {
+				iss := s.get(fakeObjKey("cert-manager.io", "clusterissuers", "", name))
+				if _, hasSelf, _ := unstructured.NestedFieldNoCopy(iss.Object, "spec", "selfSigned"); hasSelf {
+					t.Fatalf("step %d %s retained spec.selfSigned", i, name)
+				}
+			}
+		}
+	})
+
+	t.Run("replaceClusterIssuerSpecIfNeeded refuses UID change without mutating replacement", func(t *testing.T) {
+		t.Parallel()
+		s, b := newFakeClusterServer(t)
+		s.put(&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "cert-manager.io/v1",
+			"kind":       "ClusterIssuer",
+			"metadata":   map[string]any{"name": defaultIssuerName, "uid": "uid-orig", "resourceVersion": "1", "labels": issuerLabels(defaultIssuerName)},
+			"spec":       map[string]any{"selfSigned": map[string]any{}},
+		}})
+		replaced := false
+		s.onPatch = func(s *fakeClusterServer, key, ct string, _ []byte) (int, any, bool) {
+			if !replaced && key == fakeObjKey("cert-manager.io", "clusterissuers", "", defaultIssuerName) && ct == string(types.JSONPatchType) {
+				replaced = true
+				s.objs[key] = &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": "cert-manager.io/v1",
+					"kind":       "ClusterIssuer",
+					"metadata":   map[string]any{"name": defaultIssuerName, "uid": "uid-new", "resourceVersion": "1", "labels": issuerLabels(defaultIssuerName)},
+					"spec":       map[string]any{"selfSigned": map[string]any{}},
+				}}
+			}
+			return 0, nil, false
+		}
+		err := b.ReconcileACME(t.Context(), model.ACMEConfig{Email: "ops@example.com"}, pubNodes, nil)
+		if err == nil || !apierrors.IsInvalid(err) {
+			t.Fatalf("ReconcileACME(UID replaced before preApply) = %v, want Invalid", err)
+		}
+		got := s.get(fakeObjKey("cert-manager.io", "clusterissuers", "", defaultIssuerName))
+		if got.GetUID() != "uid-new" {
+			t.Fatalf("uid = %q, want uid-new", got.GetUID())
+		}
+		if _, hasSelf, _ := unstructured.NestedFieldNoCopy(got.Object, "spec", "selfSigned"); !hasSelf {
+			t.Error("replacement ClusterIssuer was wrongly mutated")
+		}
+	})
 }

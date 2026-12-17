@@ -1319,7 +1319,7 @@ func TestDeployLifecycleFollowsTheModel(t *testing.T) {
 		_, wantOwn, _ := parsed(want)
 		wantRecSet := map[string]bool{}
 		for _, o := range wantOwn {
-			wantRecSet[recorded(o)] = true
+			wantRecSet[objectEntryOf(o).scopedKey()] = true
 		}
 		for pvc := range m.retainedPVCs {
 			wantRecSet[claimKind+"/"+pvc] = true

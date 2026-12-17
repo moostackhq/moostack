@@ -12,6 +12,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -457,8 +458,8 @@ func TestRenderedAppObjectsContractNormalAndMaxLength(t *testing.T) {
 			}
 			objs := append(mustParseYAMLDocs(t, raw.namespace), mustParseYAMLDocs(t, raw.own)...)
 			objs = append(objs,
-				appStateObject(app, []string{"NetworkPolicy.networking.k8s.io/app-default"}, recordSnapshot{defaultHosts: defaultHostsJSON(app), hasLabel: true}),
-				appStateObject(app, []string{"NetworkPolicy.networking.k8s.io/app-default"}, recordSnapshot{}),
+				appStateObject(app, []objectEntry{{gk: schema.GroupKind{Group: "networking.k8s.io", Kind: "NetworkPolicy"}, namespace: namespace(app), name: appDefaultPolicyName}}, recordSnapshot{defaultHosts: defaultHostsJSON(app), hasLabel: true}),
+				appStateObject(app, []objectEntry{{gk: schema.GroupKind{Group: "networking.k8s.io", Kind: "NetworkPolicy"}, namespace: namespace(app), name: appDefaultPolicyName}}, recordSnapshot{}),
 			)
 			checkAppObjectContract(t, app, objs)
 		})
@@ -473,7 +474,7 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 	pub2 := netip.MustParseAddr("198.51.100.2")
 	clusterCfg := Cluster{Email: "ops@example.com"}
 
-	metricsObjs := append(metricsServerObjects(testMetricsServerVersion), metricsServerRecordObject([]clusterEntry{{namespace: "kube-system", name: "metrics-server"}}))
+	metricsObjs := append(metricsServerObjects(testMetricsServerVersion), metricsServerRecordObject([]objectEntry{{namespace: "kube-system", name: "metrics-server"}}))
 	hcPlanWithCA, err := (hetznerStorageDriver{}).BuildCSIPlan(model.StorageProvider{
 		Name:    hetznerProviderName,
 		Version: testHCloudCSIVersion,
@@ -488,7 +489,7 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildCSIPlan(with CA): %v", err)
 	}
-	hcloudWithCA := append(slices.Clone(hcPlanWithCA.Objects), storageRecordObject(partHCloudCSI, hetznerProviderName, []clusterEntry{{namespace: "kube-system", name: "hcloud-csi-controller"}}))
+	hcloudWithCA := append(slices.Clone(hcPlanWithCA.Objects), storageRecordObject(partHCloudCSI, hetznerProviderName, []objectEntry{{namespace: "kube-system", name: "hcloud-csi-controller"}}))
 	hcPlanNoCA, err := (hetznerStorageDriver{}).BuildCSIPlan(model.StorageProvider{
 		Name:        hetznerProviderName,
 		Version:     testHCloudCSIVersion,

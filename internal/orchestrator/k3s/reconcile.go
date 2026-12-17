@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,8 +12,6 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/validation/path"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -244,9 +243,13 @@ func (b *Backend) reconcileACME(ctx context.Context, acme model.ACMEConfig, tell
 		{name: defaultIssuerName, profile: "", label: "certificate issuer"},
 		{name: nodeAddressesName, profile: "shortlived", label: "address certificate issuer"},
 	}
+	rec := a.objects()
 	for _, target := range targets {
 		obj := acmeIssuerObject(acme, target.name, target.profile)
-		if err := a.put(ctx, obj, refuseClusterTerminating); err != nil {
+		if err := rec.put(ctx, obj, putOptions{
+			check:    refuseClusterTerminating,
+			preApply: replaceClusterIssuerSpecIfNeeded,
+		}); err != nil {
 			return fmt.Errorf("applying %s: %w", target.label, err)
 		}
 	}
@@ -340,6 +343,44 @@ func acmeIssuerObject(acme model.ACMEConfig, name, profile string) *unstructured
 	}}
 }
 
+func needsReplaceClusterIssuerSpec(o, live *unstructured.Unstructured) bool {
+	if o.GetKind() != "ClusterIssuer" || o.GetAPIVersion() != "cert-manager.io/v1" {
+		return false
+	}
+	if _, hasSelfSigned, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "selfSigned"); hasSelfSigned {
+		return true
+	}
+	wantEmail, _, _ := unstructured.NestedString(o.Object, "spec", "acme", "email")
+	if wantEmail == "" {
+		if _, hasEmail, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "acme", "email"); hasEmail {
+			return true
+		}
+	}
+	wantCA, _, _ := unstructured.NestedString(o.Object, "spec", "acme", "caBundle")
+	if wantCA == "" {
+		if _, hasCA, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "acme", "caBundle"); hasCA {
+			return true
+		}
+	}
+	return false
+}
+
+func replaceClusterIssuerSpecIfNeeded(ctx context.Context, r dynamic.ResourceInterface, o, live *unstructured.Unstructured, uid types.UID, rv string) (*unstructured.Unstructured, bool, error) {
+	if !needsReplaceClusterIssuerSpec(o, live) {
+		return nil, false, nil
+	}
+	body, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": string(uid)},
+		{"op": "test", "path": "/metadata/resourceVersion", "value": rv},
+		{"op": "replace", "path": "/spec", "value": o.Object["spec"]},
+	})
+	if err != nil {
+		return nil, true, err
+	}
+	patched, err := r.Patch(ctx, o.GetName(), types.JSONPatchType, body, metav1.PatchOptions{FieldManager: fieldManager + "-create"})
+	return patched, true, err
+}
+
 func clusterIssuerReady(iss *unstructured.Unstructured) bool {
 	if iss.GetDeletionTimestamp() != nil {
 		return false
@@ -393,41 +434,52 @@ func (b *Backend) reconcileFeatures(ctx context.Context, want model.ClusterFeatu
 	return a.disableMetricsServer(ctx, tell)
 }
 
+func metricsServerRecordSpec() recordSpec {
+	owned := func(live metav1.Object) bool {
+		return ownedByFeature(live, metricsServerName)
+	}
+	return recordSpec{
+		namespace: systemNamespace,
+		name:      metricsServerStateName,
+		labels:    featureLabels(partMetricsServer, metricsServerName),
+		owned:     owned,
+		check:     refuseForeignOrTerminating(owned),
+		readLabel: metricsServerName + " record",
+	}
+}
+
+func metricsServerRecordObject(entries []objectEntry) *unstructured.Unstructured {
+	return recordObject(metricsServerRecordSpec(), entries)
+}
+
 func (a *api) enableMetricsServer(ctx context.Context, version string, tell func(orchestrator.Progress)) error {
 	tell(orchestrator.Progress{Step: orchestrator.Applying})
 
-	before, _, err := a.readMetricsServerRecord(ctx)
+	rec := a.objects()
+	spec := metricsServerRecordSpec()
+	before, _, _, err := rec.readRecord(ctx, spec)
 	if err != nil {
 		return err
 	}
 	objs := metricsServerObjects(version)
-	planned := make([]clusterEntry, 0, len(objs))
-	for _, o := range objs {
-		planned = append(planned, clusterEntryOf(o))
-	}
-	ownedMetrics := func(live metav1.Object) bool {
-		return ownedByFeature(live, metricsServerName)
-	}
-	checkOwned := refuseForeignOrTerminating(ownedMetrics)
-	if err := a.preflightOwnedClusterObjects(ctx, append([]*unstructured.Unstructured{metricsServerRecordObject(planned)}, objs...), checkOwned); err != nil {
+	planned := entriesOf(objs)
+	if err := rec.preflight(ctx, append([]*unstructured.Unstructured{recordObject(spec, planned)}, objs...), spec.check); err != nil {
 		return fmt.Errorf("applying %s: %w", metricsServerName, err)
 	}
-	if err := a.writeMetricsServerRecord(ctx, unionClusterEntries(before, planned)); err != nil {
+	if err := rec.writeRecord(ctx, spec, unionEntries(before, planned)); err != nil {
 		return fmt.Errorf("recording %s objects: %w", metricsServerName, err)
 	}
 	for _, o := range objs {
-		if err := a.put(ctx, o, checkOwned); err != nil {
+		if err := rec.put(ctx, o, putOptions{check: spec.check}); err != nil {
 			return fmt.Errorf("applying %s: %w", metricsServerName, err)
 		}
 	}
-	for _, entry := range before {
-		if !hasClusterEntry(planned, entry) {
-			if err := a.deleteRecordedCluster(ctx, entry); err != nil {
-				return fmt.Errorf("pruning %s: %w", metricsServerName, err)
-			}
-		}
+	if err := rec.pruneOwned(ctx, before, planned, spec.owned, func(_ objectEntry, err error) error {
+		return fmt.Errorf("pruning %s: %w", metricsServerName, err)
+	}); err != nil {
+		return err
 	}
-	if err := a.writeMetricsServerRecord(ctx, planned); err != nil {
+	if err := rec.writeRecord(ctx, spec, planned); err != nil {
 		return fmt.Errorf("recording %s objects: %w", metricsServerName, err)
 	}
 
@@ -505,16 +557,18 @@ func (a *api) enableMetricsServer(ctx context.Context, version string, tell func
 }
 
 func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.Progress)) error {
+	rec := a.objects()
+	spec := metricsServerRecordSpec()
 	objs := metricsServerObjects("")
 	apiSvcObj := objs[len(objs)-1]
 	restObjs := objs[:len(objs)-1]
 
-	apiSvcLive, err := a.live(ctx, apiSvcObj)
+	apiSvcLive, err := rec.live(ctx, apiSvcObj)
 	if err != nil {
 		return err
 	}
-	apiSvcOwned := apiSvcLive != nil && ownedByFeature(apiSvcLive, metricsServerName)
-	before, hasRecord, err := a.readMetricsServerRecord(ctx)
+	apiSvcOwned := apiSvcLive != nil && spec.owned(apiSvcLive)
+	before, _, hasRecord, err := rec.readRecord(ctx, spec)
 	if err != nil {
 		return err
 	}
@@ -522,11 +576,11 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 	present := apiSvcOwned || hasRecord
 	if !present {
 		for _, o := range restObjs {
-			live, err := a.live(ctx, o)
+			live, err := rec.live(ctx, o)
 			if err != nil {
 				return err
 			}
-			if live != nil && ownedByFeature(live, metricsServerName) {
+			if live != nil && spec.owned(live) {
 				present = true
 				break
 			}
@@ -542,7 +596,7 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 	if apiSvcOwned {
 		t.are(item{name: metricsAPIServiceName, state: "removing"})
 		deletedUID := apiSvcLive.GetUID()
-		if err := a.deleteObjectByUID(ctx, apiSvcObj, deletedUID); err != nil {
+		if err := rec.deleteByUID(ctx, objectEntryOf(apiSvcObj), deletedUID, false); err != nil {
 			t.fail()
 			return fmt.Errorf("removing %s: %w", metricsAPIServiceName, err)
 		}
@@ -571,243 +625,31 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 	}
 
 	t.are(item{name: metricsServerName, state: "removing"})
-	handled := []clusterEntry{clusterEntryOf(apiSvcObj)}
+	recordObj := recordObject(spec, nil)
+	handled := []objectEntry{objectEntryOf(apiSvcObj), objectEntryOf(recordObj)}
 	for i := len(restObjs) - 1; i >= 0; i-- {
 		o := restObjs[i]
-		handled = append(handled, clusterEntryOf(o))
-		if err := a.deleteOwnedFeatureObject(ctx, o, metricsServerName); err != nil {
+		entry := objectEntryOf(o)
+		handled = append(handled, entry)
+		if err := rec.deleteOwned(ctx, entry, spec.owned); err != nil {
 			t.fail()
 			return fmt.Errorf("removing %s: %w", kindAndName(o), err)
 		}
 	}
-	for _, entry := range before {
-		if hasClusterEntry(handled, entry) {
-			continue
-		}
-		if err := a.deleteRecordedCluster(ctx, entry); err != nil {
-			t.fail()
-			return fmt.Errorf("removing %s: %w", entry.String(), err)
-		}
+	if err := rec.pruneOwned(ctx, before, handled, spec.owned, func(entry objectEntry, err error) error {
+		return fmt.Errorf("removing %s: %w", entry.String(), err)
+	}); err != nil {
+		t.fail()
+		return err
 	}
 	if hasRecord {
-		rec := metricsServerRecordObject(nil)
-		if err := a.deleteOwnedFeatureObject(ctx, rec, metricsServerName); err != nil {
+		if err := rec.deleteOwned(ctx, objectEntryOf(recordObj), spec.owned); err != nil {
 			t.fail()
 			return fmt.Errorf("removing %s record: %w", metricsServerName, err)
 		}
 	}
 	t.are(item{name: metricsServerName, state: "removed", done: true})
 	return nil
-}
-
-func refuseClusterTerminating(live *unstructured.Unstructured) error {
-	if live.GetDeletionTimestamp() == nil {
-		return nil
-	}
-	return fmt.Errorf("%s %w; retry once it is gone", kindAndName(live), errObjectTerminating)
-}
-
-func refuseForeignOrTerminating(owned func(metav1.Object) bool) func(*unstructured.Unstructured) error {
-	return func(live *unstructured.Unstructured) error {
-		if err := refuseClusterTerminating(live); err != nil {
-			return err
-		}
-		if !owned(live) {
-			return fmt.Errorf("%s already exists and is not managed by moostack", kindAndName(live))
-		}
-		return nil
-	}
-}
-
-func (a *api) preflightOwnedClusterObjects(ctx context.Context, objs []*unstructured.Unstructured, check func(*unstructured.Unstructured) error) error {
-	for _, o := range objs {
-		live, err := a.live(ctx, o)
-		if err != nil {
-			return err
-		}
-		if live == nil {
-			continue
-		}
-		if err := check(live); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-type clusterEntry struct {
-	gk        schema.GroupKind
-	namespace string
-	name      string
-}
-
-func (e clusterEntry) String() string {
-	return e.gk.String() + "/" + e.namespace + "/" + e.name
-}
-
-func (e clusterEntry) equal(other clusterEntry) bool {
-	return e.name == other.name && e.namespace == other.namespace && strings.EqualFold(e.gk.String(), other.gk.String())
-}
-
-func clusterEntryOf(o *unstructured.Unstructured) clusterEntry {
-	return clusterEntry{
-		gk:        o.GroupVersionKind().GroupKind(),
-		namespace: o.GetNamespace(),
-		name:      o.GetName(),
-	}
-}
-
-func hasClusterEntry(entries []clusterEntry, entry clusterEntry) bool {
-	return slices.ContainsFunc(entries, entry.equal)
-}
-
-func unionClusterEntries(entries, more []clusterEntry) []clusterEntry {
-	all := slices.Clone(entries)
-	for _, entry := range more {
-		if !hasClusterEntry(all, entry) {
-			all = append(all, entry)
-		}
-	}
-	return all
-}
-
-func parseClusterEntry(line string) (clusterEntry, bool) {
-	kind, rest, ok := strings.Cut(line, "/")
-	if !ok || kind == "" {
-		return clusterEntry{}, false
-	}
-	ns, name, ok := strings.Cut(rest, "/")
-	if !ok || name == "" || len(path.IsValidPathSegmentName(name)) > 0 {
-		return clusterEntry{}, false
-	}
-	if ns != "" && len(path.IsValidPathSegmentName(ns)) > 0 {
-		return clusterEntry{}, false
-	}
-	return clusterEntry{gk: schema.ParseGroupKind(kind), namespace: ns, name: name}, true
-}
-
-func metricsServerRecordObject(entries []clusterEntry) *unstructured.Unstructured {
-	lines := make([]string, 0, len(entries))
-	for _, e := range entries {
-		lines = append(lines, e.String())
-	}
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]any{
-			"name":      metricsServerStateName,
-			"namespace": systemNamespace,
-			"labels":    featureLabels(partMetricsServer, metricsServerName),
-		},
-		"data": map[string]any{
-			"objects": strings.Join(lines, "\n"),
-		},
-	}}
-}
-
-func (a *api) readMetricsServerRecord(ctx context.Context) ([]clusterEntry, bool, error) {
-	cm, err := a.client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, metricsServerStateName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("reading %s record: %w", metricsServerName, err)
-	}
-	if !ownedByFeature(cm, metricsServerName) {
-		return nil, false, nil
-	}
-	var entries []clusterEntry
-	for _, line := range strings.Split(cm.Data["objects"], "\n") {
-		if entry, ok := parseClusterEntry(line); ok {
-			entries = append(entries, entry)
-		}
-	}
-	return entries, true, nil
-}
-
-func (a *api) writeMetricsServerRecord(ctx context.Context, entries []clusterEntry) error {
-	return a.put(ctx, metricsServerRecordObject(entries), refuseForeignOrTerminating(func(live metav1.Object) bool {
-		return ownedByFeature(live, metricsServerName)
-	}))
-}
-
-func (a *api) deleteObjectByUID(ctx context.Context, o *unstructured.Unstructured, uid types.UID) error {
-	r, err := a.resource(ctx, o)
-	if err != nil {
-		if meta.IsNoMatchError(err) {
-			return nil
-		}
-		return err
-	}
-	err = r.Delete(ctx, o.GetName(), metav1.DeleteOptions{
-		Preconditions: metav1.NewUIDPreconditions(string(uid)),
-	})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	return err
-}
-
-func (a *api) deleteLiveObject(ctx context.Context, r dynamic.ResourceInterface, name string, owned func(metav1.Object) bool) error {
-	live, err := r.Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if owned != nil && !owned(live) {
-		return nil
-	}
-	err = r.Delete(ctx, name, metav1.DeleteOptions{
-		Preconditions: metav1.NewUIDPreconditions(string(live.GetUID())),
-	})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if apierrors.IsConflict(err) {
-		if _, gerr := r.Get(ctx, name, metav1.GetOptions{}); apierrors.IsNotFound(gerr) {
-			return nil
-		}
-	}
-	return err
-}
-
-func (a *api) deleteOwnedFeatureObject(ctx context.Context, o *unstructured.Unstructured, feature string) error {
-	r, err := a.resource(ctx, o)
-	if err != nil {
-		if meta.IsNoMatchError(err) {
-			return nil
-		}
-		return err
-	}
-	return a.deleteLiveObject(ctx, r, o.GetName(), func(live metav1.Object) bool {
-		return ownedByFeature(live, feature)
-	})
-}
-
-func (a *api) deleteRecordedCluster(ctx context.Context, entry clusterEntry) error {
-	return a.deleteRecordedOwned(ctx, entry, func(live metav1.Object) bool {
-		return ownedByFeature(live, metricsServerName)
-	})
-}
-
-func (a *api) deleteRecordedOwned(ctx context.Context, entry clusterEntry, owned func(metav1.Object) bool) error {
-	mapping, err := a.mapping(ctx, entry.gk)
-	if meta.IsNoMatchError(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var r dynamic.ResourceInterface = a.dynamic.Resource(mapping.Resource)
-	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
-		if entry.namespace == "" {
-			return nil
-		}
-		r = a.dynamic.Resource(mapping.Resource).Namespace(entry.namespace)
-	}
-	return a.deleteLiveObject(ctx, r, entry.name, owned)
 }
 
 func metricsServerObjects(version string) []*unstructured.Unstructured {

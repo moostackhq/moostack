@@ -29,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 
@@ -628,7 +629,7 @@ func TestReconcileStoragePartialTeardownRecoveryAndForeignOwnershipGuard(t *test
 		t.Fatalf("leftover objects after recovery teardown: %v", s.keys())
 	}
 
-	s.put(storageRecordObject(hetznerProviderName, partHCloudCSI, nil))
+	s.put(storageRecordObject(partHCloudCSI, hetznerProviderName, nil))
 	foreignSecret := fakeObjKey("", "secrets", csiNamespace, hcloudSecretName)
 	s.put(&unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
@@ -1812,7 +1813,6 @@ func TestStatefulSetStorageDriverRolloutStalePodCrashLoopAndTeardown(t *testing.
 			t.Fatalf("ClusterState synth = %+v", st.Storage)
 		}
 
-		// Attach PVC to synth-fast and confirm pruning synth-fast is refused.
 		pvcKey := fakeObjKey("", "persistentvolumeclaims", "acme-prod-api", "wal")
 		s.put(&unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "v1",
@@ -1838,7 +1838,6 @@ func TestStatefulSetStorageDriverRolloutStalePodCrashLoopAndTeardown(t *testing.
 			t.Fatalf("prune in-use backend = %v, want acme/prod/api/wal error", err)
 		}
 
-		// Remove PVC; pruning synth-fast now succeeds while keeping synth-std.
 		s.mu.Lock()
 		delete(s.objs, pvcKey)
 		s.mu.Unlock()
@@ -1852,7 +1851,6 @@ func TestStatefulSetStorageDriverRolloutStalePodCrashLoopAndTeardown(t *testing.
 			t.Error("StorageClass/synth-std was unexpectedly deleted")
 		}
 
-		// Staged teardown of StatefulSet driver.
 		ctrlPodKey := fakeObjKey("", "pods", csiNamespace, "synth-csi-controller-0")
 		nodePodKey := fakeObjKey("", "pods", csiNamespace, "synth-csi-node-0")
 		s.put(&unstructured.Unstructured{Object: map[string]any{
@@ -2123,7 +2121,6 @@ func TestReconcileStorageProgressImmutableSCReplaceAndMultiProviderTeardown(t *t
 		t.Fatalf("enable both providers: %v", err)
 	}
 
-	// Delay StorageClass deletion so replaceStorageClassIfImmutableDiff polls at least once.
 	scKey := fakeObjKey("storage.k8s.io", "storageclasses", "", "hetzner")
 	scDeleteHeld := false
 	scGetAfterDelete := 0
@@ -2178,7 +2175,6 @@ func TestReconcileStorageProgressImmutableSCReplaceAndMultiProviderTeardown(t *t
 		t.Errorf("immutable SC replacement progress = %+v, want replacing, waiting for removal, and replaced(Done)", replaceEvents)
 	}
 
-	// Remove both providers in a single ReconcileStorage call and verify unique namespaced items.
 	s.onDelete = nil
 	s.onGet = nil
 	var removeEvents []orchestrator.Progress
@@ -2827,5 +2823,57 @@ func TestLocalStorageDriverValidateProviderRejectsDuplicateAndSecretHash(t *test
 		if err := drv.ValidateProvider(cfg); err == nil {
 			t.Errorf("localStorageDriver.ValidateProvider(%s) = nil, want error", name)
 		}
+	}
+}
+
+func TestApplyCSIProviderLowercaseRecordedStorageClassEnforcesInUseGuard(t *testing.T) {
+	t.Parallel()
+	s, b := newFakeClusterServer(t)
+
+	s.put(&unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "storage.k8s.io/v1",
+		"kind":       "StorageClass",
+		"metadata": map[string]any{
+			"name":   "hetzner-old",
+			"labels": storageClassLabels(partHCloudCSI, hetznerProviderName, "hetzner-old", testHCloudCSIVersion),
+		},
+		"provisioner": hcloudCSIDriverName,
+	}})
+	s.put(storageRecordObject(partHCloudCSI, hetznerProviderName, []objectEntry{
+		{gk: schema.GroupKind{Group: "storage.k8s.io", Kind: "storageclass"}, name: "hetzner-old"},
+	}))
+	s.put(&unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PersistentVolumeClaim",
+		"metadata": map[string]any{
+			"name":      "data",
+			"namespace": "acme-prod-api",
+			"labels":    map[string]any{projectLabel: "acme", environmentLabel: "prod", appLabel: "api"},
+		},
+		"spec": map[string]any{"storageClassName": "hetzner-old"},
+	}})
+
+	cfg := testHetznerProvider("ext4", "", "", "tok-1", testHCloudCSIVersion)
+	plan, err := (hetznerStorageDriver{}).BuildCSIPlan(cfg)
+	if err != nil {
+		t.Fatalf("BuildCSIPlan: %v", err)
+	}
+	err = b.api.applyCSIProvider(t.Context(), hetznerProviderName, plan, entriesOf(plan.Objects), nil)
+	if err == nil || !strings.Contains(err.Error(), "acme/prod/api/data") {
+		t.Fatalf("applyCSIProvider(lowercase recorded SC in use) = %v, want in-use refusal naming acme/prod/api/data", err)
+	}
+	if s.get(fakeObjKey("storage.k8s.io", "storageclasses", "", "hetzner-old")) == nil {
+		t.Fatal("in-use StorageClass/hetzner-old was deleted via lowercase record entry")
+	}
+
+	s2, b2 := newFakeClusterServer(t)
+	s2.put(storageRecordObject(partHCloudCSI, hetznerProviderName, []objectEntry{
+		{gk: schema.GroupKind{Group: "storage.k8s.io", Kind: "StorageClass"}, namespace: kubeSystemNamespace, name: "hetzner"},
+	}))
+	if err := b2.api.applyCSIProvider(t.Context(), hetznerProviderName, plan, entriesOf(plan.Objects), nil); err != nil {
+		t.Fatalf("applyCSIProvider(malformed namespaced StorageClass record entry): %v", err)
+	}
+	if s2.get(fakeObjKey("storage.k8s.io", "storageclasses", "", "hetzner")) == nil {
+		t.Fatal("planned StorageClass/hetzner was deleted by malformed namespaced StorageClass record entry")
 	}
 }

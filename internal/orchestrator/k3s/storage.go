@@ -19,7 +19,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -382,22 +381,18 @@ func (b *Backend) reconcileStorage(ctx context.Context, want model.StorageConfig
 	toApply := slices.Sorted(maps.Keys(desired))
 	slices.Sort(toRemove)
 
+	rec := a.objects()
 	plans := make(map[string]csiPlan, len(toApply))
-	plannedEntries := make(map[string][]clusterEntry, len(toApply))
+	plannedEntries := make(map[string][]objectEntry, len(toApply))
 	for _, name := range toApply {
 		plan, err := drvByName[name].BuildCSIPlan(desired[name])
 		if err != nil {
 			return err
 		}
-		planned := make([]clusterEntry, 0, len(plan.Objects))
-		for _, o := range plan.Objects {
-			planned = append(planned, clusterEntryOf(o))
-		}
-		checkOwned := refuseForeignOrTerminating(func(live metav1.Object) bool {
-			return ownedByStorage(live, name)
-		})
-		recordObj := storageRecordObject(plan.PartName, name, planned)
-		if err := a.preflightOwnedClusterObjects(ctx, append([]*unstructured.Unstructured{recordObj}, plan.Objects...), checkOwned); err != nil {
+		planned := entriesOf(plan.Objects)
+		spec := storageRecordSpec(plan.PartName, name)
+		recordObj := recordObject(spec, planned)
+		if err := rec.preflight(ctx, append([]*unstructured.Unstructured{recordObj}, plan.Objects...), spec.check); err != nil {
 			return err
 		}
 		plans[name] = plan
@@ -498,9 +493,9 @@ func toUnstructuredObject(v any) (*unstructured.Unstructured, error) {
 	return &unstructured.Unstructured{Object: m}, nil
 }
 
-func (a *api) addRecordedOwnedSCNames(ctx context.Context, provider string, recorded []clusterEntry, ownedSCNames map[string]bool) error {
+func (a *api) addRecordedOwnedSCNames(ctx context.Context, provider string, recorded []objectEntry, ownedSCNames map[string]bool) error {
 	for _, entry := range recorded {
-		if entry.gk.Kind != "StorageClass" || entry.gk.Group != "storage.k8s.io" || ownedSCNames[entry.name] {
+		if entry.namespace != "" || !entry.isKind("storage.k8s.io", "StorageClass") || ownedSCNames[entry.name] {
 			continue
 		}
 		liveSC, err := a.client.StorageV1().StorageClasses().Get(ctx, entry.name, metav1.GetOptions{})
@@ -544,7 +539,7 @@ func (a *api) readCSIProviderStorage(ctx context.Context, drv storageDriver) (mo
 		return cmp.Compare(x.Name, y.Name)
 	})
 
-	recordedEntries, hasRecord, err := a.readStorageRecord(ctx, provider)
+	recordedEntries, _, hasRecord, err := a.objects().readRecord(ctx, storageRecordSpec(plan.PartName, provider))
 	if err != nil {
 		return model.StorageProviderState{}, false, err
 	}
@@ -856,16 +851,15 @@ func (a *api) csiVolumesInUse(ctx context.Context, ownedSCNames map[string]bool,
 	return perBackend, providerInUse, nil
 }
 
-func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPlan, planned []clusterEntry, tell func(orchestrator.Progress)) error {
-	before, _, err := a.readStorageRecord(ctx, provider)
+func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPlan, planned []objectEntry, tell func(orchestrator.Progress)) error {
+	rec := a.objects()
+	spec := storageRecordSpec(plan.PartName, provider)
+	before, _, _, err := rec.readRecord(ctx, spec)
 	if err != nil {
 		return err
 	}
 
-	checkOwned := refuseForeignOrTerminating(func(live metav1.Object) bool {
-		return ownedByStorage(live, provider)
-	})
-	if err := a.writeStorageRecord(ctx, plan.PartName, provider, unionClusterEntries(before, planned)); err != nil {
+	if err := rec.writeRecord(ctx, spec, unionEntries(before, planned)); err != nil {
 		return fmt.Errorf("recording %s storage objects: %w", provider, err)
 	}
 	for _, scObj := range plan.StorageClasses {
@@ -874,7 +868,7 @@ func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPla
 		}
 	}
 	for _, o := range plan.Objects {
-		if err := a.put(ctx, o, checkOwned); err != nil {
+		if err := rec.put(ctx, o, putOptions{check: spec.check}); err != nil {
 			return fmt.Errorf("applying %s: %w", kindAndName(o), err)
 		}
 	}
@@ -890,26 +884,26 @@ func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPla
 		if !ownedByStorage(&sc, provider) {
 			continue
 		}
-		entry := clusterEntry{
+		entry := objectEntry{
 			gk:   schema.GroupKind{Group: "storage.k8s.io", Kind: "StorageClass"},
 			name: sc.Name,
 		}
-		if !hasClusterEntry(toPrune, entry) {
+		if !hasEntry(toPrune, entry) {
 			extraSCs = append(extraSCs, sc.Name)
 		}
 	}
 	slices.Sort(extraSCs)
 	for _, scName := range extraSCs {
-		toPrune = append(toPrune, clusterEntry{
+		toPrune = append(toPrune, objectEntry{
 			gk:   schema.GroupKind{Group: "storage.k8s.io", Kind: "StorageClass"},
 			name: scName,
 		})
 	}
 	for _, entry := range toPrune {
-		if hasClusterEntry(planned, entry) {
+		if hasEntry(planned, entry) {
 			continue
 		}
-		if entry.gk.Kind == "StorageClass" && entry.gk.Group == "storage.k8s.io" {
+		if entry.namespace == "" && entry.isKind("storage.k8s.io", "StorageClass") {
 			liveSC, err := a.client.StorageV1().StorageClasses().Get(ctx, entry.name, metav1.GetOptions{})
 			if apierrors.IsNotFound(err) {
 				continue
@@ -944,11 +938,11 @@ func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPla
 			}
 			continue
 		}
-		if err := a.deleteRecordedStorage(ctx, provider, entry); err != nil {
+		if err := rec.deleteOwned(ctx, entry, spec.owned); err != nil {
 			return fmt.Errorf("pruning %s: %w", entry.String(), err)
 		}
 	}
-	if err := a.writeStorageRecord(ctx, plan.PartName, provider, planned); err != nil {
+	if err := rec.writeRecord(ctx, spec, planned); err != nil {
 		return fmt.Errorf("recording %s storage objects: %w", provider, err)
 	}
 	return nil
@@ -1275,25 +1269,32 @@ func (a *api) replaceStorageClassIfImmutableDiff(ctx context.Context, provider s
 	return nil
 }
 
-func (a *api) deleteOwnedStorageObject(ctx context.Context, provider string, o *unstructured.Unstructured) error {
-	r, err := a.resource(ctx, o)
-	if err != nil {
-		if meta.IsNoMatchError(err) {
-			return nil
-		}
-		return err
-	}
-	return a.deleteLiveObject(ctx, r, o.GetName(), func(live metav1.Object) bool {
+func storageRecordSpec(partName, provider string) recordSpec {
+	owned := func(live metav1.Object) bool {
 		return ownedByStorage(live, provider)
-	})
+	}
+	return recordSpec{
+		namespace: systemNamespace,
+		name:      storageStateName(provider),
+		labels:    storageLabels(partName, provider, ""),
+		owned:     owned,
+		check:     refuseForeignOrTerminating(owned),
+		readLabel: provider + " storage record",
+	}
+}
+
+func storageRecordObject(partName, provider string, entries []objectEntry) *unstructured.Unstructured {
+	return recordObject(storageRecordSpec(partName, provider), entries)
 }
 
 func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, startRemoving func() *items) error {
+	rec := a.objects()
 	provider := drv.Spec().Name
 	plan, err := placeholderCSIPlan(drv)
 	if err != nil {
 		return err
 	}
+	spec := storageRecordSpec(plan.PartName, provider)
 
 	scList, err := a.client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{
 		LabelSelector: storageProviderSelectorString(provider),
@@ -1317,7 +1318,7 @@ func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, startRe
 		return cmp.Compare(x.GetName(), y.GetName())
 	})
 
-	before, hasRecord, err := a.readStorageRecord(ctx, provider)
+	before, _, hasRecord, err := rec.readRecord(ctx, spec)
 	if err != nil {
 		return err
 	}
@@ -1360,11 +1361,11 @@ func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, startRe
 	if !present {
 		for _, stage := range teardownStages {
 			for _, o := range stage.objs {
-				live, err := a.live(ctx, o)
+				live, err := rec.live(ctx, o)
 				if err != nil {
 					return err
 				}
-				if live != nil && ownedByStorage(live, provider) {
+				if live != nil && spec.owned(live) {
 					present = true
 					break
 				}
@@ -1379,13 +1380,15 @@ func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, startRe
 	}
 
 	t := startRemoving()
-	var handled []clusterEntry
+	recordObj := recordObject(spec, nil)
+	handled := []objectEntry{objectEntryOf(recordObj)}
 	for i, stage := range teardownStages {
 		itemName := provider + "/" + stage.label
 		t.are(item{name: itemName, state: "removing"})
 		for _, o := range stage.objs {
-			handled = append(handled, clusterEntryOf(o))
-			if err := a.deleteOwnedStorageObject(ctx, provider, o); err != nil {
+			entry := objectEntryOf(o)
+			handled = append(handled, entry)
+			if err := rec.deleteOwned(ctx, entry, spec.owned); err != nil {
 				t.fail()
 				return fmt.Errorf("removing %s: %w", kindAndName(o), err)
 			}
@@ -1410,17 +1413,14 @@ func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, startRe
 		t.are(item{name: itemName, state: "removed", done: true})
 	}
 
-	for _, entry := range before {
-		if hasClusterEntry(handled, entry) {
-			continue
-		}
-		if err := a.deleteRecordedStorage(ctx, provider, entry); err != nil {
-			t.fail()
-			return fmt.Errorf("removing %s: %w", entry.String(), err)
-		}
+	if err := rec.pruneOwned(ctx, before, handled, spec.owned, func(entry objectEntry, err error) error {
+		return fmt.Errorf("removing %s: %w", entry.String(), err)
+	}); err != nil {
+		t.fail()
+		return err
 	}
 	if hasRecord {
-		if err := a.deleteOwnedStorageObject(ctx, provider, storageRecordObject(plan.PartName, provider, nil)); err != nil {
+		if err := rec.deleteOwned(ctx, objectEntryOf(recordObj), spec.owned); err != nil {
 			t.fail()
 			return fmt.Errorf("removing %s storage record: %w", provider, err)
 		}
@@ -1450,55 +1450,4 @@ func (a *api) waitStoragePodsGone(ctx context.Context, provider, namespace, sele
 		return fmt.Errorf("%s pods didn't terminate in time", label)
 	}
 	return err
-}
-
-func storageRecordObject(partName, provider string, entries []clusterEntry) *unstructured.Unstructured {
-	lines := make([]string, 0, len(entries))
-	for _, e := range entries {
-		lines = append(lines, e.String())
-	}
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]any{
-			"name":      storageStateName(provider),
-			"namespace": systemNamespace,
-			"labels":    storageLabels(partName, provider, ""),
-		},
-		"data": map[string]any{
-			"objects": strings.Join(lines, "\n"),
-		},
-	}}
-}
-
-func (a *api) readStorageRecord(ctx context.Context, provider string) ([]clusterEntry, bool, error) {
-	cm, err := a.client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, storageStateName(provider), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("reading %s storage record: %w", provider, err)
-	}
-	if !ownedByStorage(cm, provider) {
-		return nil, false, nil
-	}
-	var entries []clusterEntry
-	for _, line := range strings.Split(cm.Data["objects"], "\n") {
-		if entry, ok := parseClusterEntry(line); ok {
-			entries = append(entries, entry)
-		}
-	}
-	return entries, true, nil
-}
-
-func (a *api) writeStorageRecord(ctx context.Context, partName, provider string, entries []clusterEntry) error {
-	return a.put(ctx, storageRecordObject(partName, provider, entries), refuseForeignOrTerminating(func(live metav1.Object) bool {
-		return ownedByStorage(live, provider)
-	}))
-}
-
-func (a *api) deleteRecordedStorage(ctx context.Context, provider string, entry clusterEntry) error {
-	return a.deleteRecordedOwned(ctx, entry, func(live metav1.Object) bool {
-		return ownedByStorage(live, provider)
-	})
 }
