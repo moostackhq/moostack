@@ -188,6 +188,7 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 			return f.Exec(ctx, ref("shop"), orchestrator.ExecOptions{Command: []string{"true"}})
 		},
 		"Environments": func(f *orchestratortest.Fake) error { _, err := f.Environments(ctx); return err },
+		"App":          func(f *orchestratortest.Fake) error { _, err := f.App(ctx, ref("shop")); return err },
 		"Apps":         func(f *orchestratortest.Fake) error { _, err := f.Apps(ctx); return err },
 		"Running":      func(f *orchestratortest.Fake) error { _, err := f.Running(ctx); return err },
 		"Preflight": func(f *orchestratortest.Fake) error {
@@ -381,6 +382,10 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 		wg.Go(func() {
 			for range rounds {
 				_, err1 := f.Apps(ctx)
+				_, errApp := f.App(ctx, ref(fmt.Sprintf("app-%d", w)))
+				if errors.Is(errApp, orchestrator.ErrNoApp) {
+					errApp = nil
+				}
 				_, err2 := f.Running(ctx)
 				_, err3 := f.Nodes(ctx)
 				_, err4 := f.ConsoleToken(ctx)
@@ -390,7 +395,7 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 				err7 := f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0"}, nil)
 				err8 := f.ReconcileACME(ctx, model.ACMEConfig{Email: "ops@example.test"}, []model.Node{{Name: "cp", PublicAddress: netip.MustParseAddr("192.0.2.10")}}, nil)
 				err9 := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil)
-				if err := errors.Join(err1, err2, err3, err5, err6, err7, err8, err9); err != nil {
+				if err := errors.Join(err1, errApp, err2, err3, err5, err6, err7, err8, err9); err != nil {
 					t.Error(err)
 				}
 				_ = err4
@@ -990,6 +995,13 @@ func TestSequencesOfOperationsMatchAModel(t *testing.T) {
 				if s.Want != replicas || s.Ready != replicas {
 					fail("%s has %d of %d replicas ready, the model %d", s.Name, s.Ready, s.Want, replicas)
 				}
+				one, err := f.App(ctx, s.Ref())
+				if err != nil || !reflect.DeepEqual(one, s) {
+					fail("App(%s) = %+v, %v; want %+v", s.Ref(), one, err, s)
+				}
+			}
+			if _, err := f.App(ctx, ref("never-deployed")); !errors.Is(err, orchestrator.ErrNoApp) {
+				fail("App(never-deployed) = %v, want ErrNoApp", err)
 			}
 			running, err := f.Running(ctx)
 			if err != nil {
@@ -3709,5 +3721,89 @@ func TestFakeSetFeaturesStateAndParityValidation(t *testing.T) {
 		} else if strings.Contains(err.Error(), "supersecret") {
 			t.Errorf("Fake.ReconcileStorage leaked userinfo secret in error: %v", err)
 		}
+	}
+}
+
+func TestFakeAppMatchesAppsIsolatesSlicesAndReturnsErrNoApp(t *testing.T) {
+	t.Parallel()
+	f := &orchestratortest.Fake{
+		NoReplicas: map[model.AppRef]bool{},
+	}
+	ctx := t.Context()
+	appRef := model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}
+	if _, err := f.App(ctx, appRef); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Fatalf("App(empty fake) = %v, want ErrNoApp", err)
+	}
+	if _, err := f.App(ctx, model.AppRef{}); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Fatalf("App(zero ref) = %v, want ErrNoApp", err)
+	}
+
+	shop := model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{
+			{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+		},
+		Cron: []model.Cron{
+			{Name: "backup", Schedule: "0 3 * * *", Image: "example.test/backup:1", Command: []string{"run"}, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+		},
+		Routes: []model.Route{
+			{Name: "site", Host: "shop.example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+		},
+		VolumeSpecs: []model.VolumeSpec{
+			{Name: "data", Storage: "local", SizeRaw: "1Gi", SizeBytes: 1 << 30},
+		},
+	}
+	if err := f.Deploy(ctx, shop, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+
+	got, err := f.App(ctx, appRef)
+	if err != nil {
+		t.Fatalf("App: %v", err)
+	}
+	apps, err := f.Apps(ctx)
+	if err != nil || len(apps) != 1 {
+		t.Fatalf("Apps = %+v, %v", apps, err)
+	}
+	if !reflect.DeepEqual(got, apps[0]) {
+		t.Fatalf("App = %+v, want %+v", got, apps[0])
+	}
+
+	got.Containers[0] = "mutated"
+	got.Cron[0] = "mutated"
+	got.Volumes[0] = "mutated"
+	got.VolumeSpecs[0].Storage = "mutated"
+	got.Images[0] = "mutated"
+	got.Hosts[0] = "mutated"
+	again, err := f.App(ctx, appRef)
+	if err != nil {
+		t.Fatalf("App again: %v", err)
+	}
+	if !reflect.DeepEqual(again, apps[0]) {
+		t.Fatalf("App aliased internal state: %+v, want %+v", again, apps[0])
+	}
+
+	f.NoReplicas[appRef] = true
+	zeroReady, err := f.App(ctx, appRef)
+	if err != nil || zeroReady.Ready != 0 || zeroReady.Want != 1 {
+		t.Fatalf("App with NoReplicas = %+v, %v", zeroReady, err)
+	}
+
+	cause := errors.New("canceled")
+	cctx, cancel := context.WithCancelCause(ctx)
+	cancel(cause)
+	if _, err := f.App(cctx, appRef); !errors.Is(err, cause) {
+		t.Fatalf("App(canceled) = %v, want %v", err, cause)
+	}
+
+	if _, err := f.App(ctx, model.AppRef{Project: "acme", Environment: "staging", Name: "shop"}); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Fatalf("App(other env) = %v, want ErrNoApp", err)
+	}
+
+	if err := f.Remove(ctx, appRef, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if _, err := f.App(ctx, appRef); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Fatalf("App(after remove) = %v, want ErrNoApp", err)
 	}
 }

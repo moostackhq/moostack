@@ -9,6 +9,7 @@ import (
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
@@ -160,13 +161,23 @@ func (dep *Deployer) Plan(ctx context.Context, req PlanRequest, tell func(Event)
 		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
 		return nil, appfile.FormatError(err)
 	}
-	apps, err := orch.Apps(ctx)
+	existing, err := orch.App(ctx, spec.Ref)
+	var updating bool
+	var existingVolumes []model.VolumeSpec
 	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
 		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
+			cause := context.Cause(ctx)
+			emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: cause})
+			return nil, cause
 		}
-		return nil, fmt.Errorf("looking for %s: %w", spec.Ref.Name, err)
+		if !errors.Is(err, orchestrator.ErrNoApp) {
+			wrapped := wrapLookupError(spec.Ref.Name, err)
+			emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: wrapped})
+			return nil, wrapped
+		}
+	} else {
+		updating = true
+		existingVolumes = existing.VolumeSpecs
 	}
 	var plannedArches []string
 	if len(spec.ContainerBuilds) > 0 || len(spec.CronBuilds) > 0 {
@@ -181,7 +192,6 @@ func (dep *Deployer) Plan(ctx context.Context, req PlanRequest, tell func(Event)
 	}
 	emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
 
-	updating, existingVolumes := existingAppState(apps, spec.Ref)
 	resizeModes := volumeResizeModesForApp(d.Cluster.Storage, orch.Capabilities().StorageProviders, planned)
 
 	var overrideCopy *SecretStoreTarget
@@ -244,13 +254,4 @@ func placeholderImages(spec *appfile.File) builtImages {
 		}
 	}
 	return images
-}
-
-func existingAppState(apps []model.AppState, ref model.AppRef) (bool, []model.VolumeSpec) {
-	for _, a := range apps {
-		if a.Ref() == ref {
-			return true, a.VolumeSpecs
-		}
-	}
-	return false, nil
 }

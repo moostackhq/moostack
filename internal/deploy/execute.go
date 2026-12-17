@@ -269,14 +269,20 @@ func (dep *Deployer) verifyClusterState(
 		}
 	}
 
-	appsNow, err := exec.orch.Apps(ctx)
+	existingNow, err := exec.orch.App(ctx, spec.Ref)
+	var updatingNow bool
+	var existingVolumesNow []model.VolumeSpec
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, context.Cause(ctx)
 		}
-		return nil, nil, fmt.Errorf("looking for %s: %w", spec.Ref.Name, err)
+		if !errors.Is(err, orchestrator.ErrNoApp) {
+			return nil, nil, wrapLookupError(spec.Ref.Name, err)
+		}
+	} else {
+		updatingNow = true
+		existingVolumesNow = existingNow.VolumeSpecs
 	}
-	updatingNow, existingVolumesNow := existingAppState(appsNow, spec.Ref)
 	if updatingNow != exec.updating || !slices.Equal(existingVolumesNow, exec.existingVolumes) {
 		return nil, nil, &ConcurrentChangeError{
 			ClusterRef: d.Cluster.Ref,

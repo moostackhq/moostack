@@ -2444,6 +2444,9 @@ func TestAppsAndRunningOnAnEndedContextFailWithItsCause(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := errors.New("interrupted")
 	cancel(cause)
+	if _, err := deployer(t).App(ctx, refOf("shop")); err == nil || err.Error() != cause.Error() {
+		t.Errorf("App on an ended context: %v, want its cause alone", err)
+	}
 	if _, err := deployer(t).Apps(ctx); err == nil || err.Error() != cause.Error() {
 		t.Errorf("Apps on an ended context: %v, want its cause alone", err)
 	}
@@ -2538,13 +2541,16 @@ func cutting(t *testing.T, n int, cancel context.CancelCauseFunc, cause error) *
 func TestAReadOfTheClustersStateWhoseContextEndsAtARequestFailsWithTheCause(t *testing.T) {
 	t.Parallel()
 	cause := errors.New("the operation lock is lost")
+	appName := unique("cutapp")
+	deploy(t, deployer(t), shop(appName))
 	for name, read := range map[string]func(b *k3s.Backend, ctx context.Context) error{
+		"App":     func(b *k3s.Backend, ctx context.Context) error { _, err := b.App(ctx, refOf(appName)); return err },
 		"Apps":    func(b *k3s.Backend, ctx context.Context) error { _, err := b.Apps(ctx); return err },
 		"Nodes":   func(b *k3s.Backend, ctx context.Context) error { _, err := b.Nodes(ctx); return err },
 		"Running": func(b *k3s.Backend, ctx context.Context) error { _, err := b.Running(ctx); return err },
 	} {
-		for n := 1; n <= 10; n++ {
-			if name != "Apps" && n > 1 {
+		for n := 1; n <= 11; n++ {
+			if name != "Apps" && name != "App" && n > 1 {
 				continue
 			}
 			ctx, cancel := context.WithCancelCause(context.Background())
@@ -2555,11 +2561,83 @@ func TestAReadOfTheClustersStateWhoseContextEndsAtARequestFailsWithTheCause(t *t
 	}
 }
 
+func TestAppReadsSingleAppMatchingAppsAndRejectsAbsentOrMismatched(t *testing.T) {
+	t.Parallel()
+	b := deployer(t)
+	name := unique("single")
+	other := unique("sibling")
+	appRef := refOf(name)
+
+	if _, err := b.App(within(t, time.Minute), appRef); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Fatalf("App(absent) = %v, want ErrNoApp", err)
+	}
+
+	app := model.App{
+		Project: projectOf(name), Environment: environmentOf(name), Name: name,
+		Containers: []model.Container{
+			{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+		},
+		Cron: []model.Cron{
+			{Name: "nightly", Schedule: "0 2 * * *", Image: "example.test/cron:1", Command: []string{"run"}, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+		},
+		Routes: []model.Route{
+			{Name: "site", Host: name + ".example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+		},
+		VolumeSpecs: []model.VolumeSpec{
+			{Name: "data", Storage: "local", SizeRaw: "1Gi", SizeBytes: 1 << 30},
+		},
+	}
+	deploy(t, b, app)
+	deploy(t, b, shop(other))
+
+	got, err := b.App(within(t, time.Minute), appRef)
+	if err != nil {
+		t.Fatalf("App(%s): %v", appRef, err)
+	}
+	want, ok := appNamed(t, b, name)
+	if !ok {
+		t.Fatalf("Apps missing %s", name)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("App(%s) =\n%+v\nwant same as Apps:\n%+v", appRef, got, want)
+	}
+	if len(got.VolumeSpecs) != 1 || got.VolumeSpecs[0].Name != "data" || got.VolumeSpecs[0].Storage != "local" {
+		t.Errorf("App.VolumeSpecs = %+v, want [data local]", got.VolumeSpecs)
+	}
+
+	collidingOwner := model.AppRef{Project: "col-" + name, Environment: "prod", Name: "web"}
+	collidingNS := createApp(t, collidingOwner)
+	cleared(t, collidingNS)
+	if _, err := b.App(within(t, time.Minute), model.AppRef{Project: "col", Environment: name + "-prod", Name: "web"}); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Errorf("App(colliding labels) = %v, want ErrNoApp", err)
+	}
+
+	release := held(t, name)
+	_ = b.Remove(within(t, 2*time.Second), appRef, func(orchestrator.Progress) {})
+	gotTerm, err := b.App(within(t, time.Minute), appRef)
+	if err != nil {
+		t.Errorf("App(terminating) = %v, want AppState", err)
+	} else if gotTerm.Ref() != appRef {
+		t.Errorf("App(terminating).Ref() = %s, want %s", gotTerm.Ref(), appRef)
+	}
+	release()
+	if err := b.Remove(within(t, time.Minute), appRef, func(orchestrator.Progress) {}); err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Fatalf("Remove(%s): %v", appRef, err)
+	}
+	if _, err := b.App(within(t, time.Minute), appRef); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Errorf("App(after remove) = %v, want ErrNoApp", err)
+	}
+}
+
 func TestAnOperationThatCantReadTheAppSaysItLookedForIt(t *testing.T) {
 	t.Parallel()
 	name := unique("unread")
 	deploy(t, deployer(t), shop(name))
 	for operation, call := range map[string]func(b *k3s.Backend, ctx context.Context) error{
+		"App": func(b *k3s.Backend, ctx context.Context) error {
+			_, err := b.App(ctx, refOf(name))
+			return err
+		},
 		"Remove": func(b *k3s.Backend, ctx context.Context) error {
 			return b.Remove(ctx, refOf(name), func(orchestrator.Progress) {})
 		},

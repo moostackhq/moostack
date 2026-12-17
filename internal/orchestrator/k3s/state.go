@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -42,6 +43,49 @@ func (b *Backend) environments(ctx context.Context) ([]model.EnvironmentRef, err
 	}
 	slices.SortFunc(envs, model.EnvironmentRef.Compare)
 	return envs, nil
+}
+
+func (b *Backend) App(ctx context.Context, ref model.AppRef) (model.AppState, error) {
+	if ctx.Err() != nil {
+		return model.AppState{}, context.Cause(ctx)
+	}
+	app, err := b.app(ctx, ref)
+	return app, causeIfEnded(ctx, err)
+}
+
+func (b *Backend) app(ctx context.Context, ref model.AppRef) (model.AppState, error) {
+	a, err := b.connect(ctx)
+	if err != nil {
+		return model.AppState{}, err
+	}
+	ns, err := a.appNamespace(ctx, ref)
+	if err != nil {
+		return model.AppState{}, err
+	}
+	var records []corev1.ConfigMap
+	cm, err := a.client.CoreV1().ConfigMaps(ns.Name).Get(ctx, appStateName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return model.AppState{}, fmt.Errorf("reading %s's state: %w", ref.Name, err)
+	}
+	if err == nil {
+		records = []corev1.ConfigMap{*cm}
+	}
+	w, err := a.workloads(ctx, ns.Name)
+	if err != nil {
+		return model.AppState{}, err
+	}
+	ingresses, err := a.client.NetworkingV1().Ingresses(ns.Name).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return model.AppState{}, fmt.Errorf("listing %s's ingresses: %w", ref.Name, err)
+	}
+	pvcList, err := a.client.CoreV1().PersistentVolumeClaims(ns.Name).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return model.AppState{}, fmt.Errorf("listing %s's volumes: %w", ref.Name, err)
+	}
+	spaces := map[string]appSpace{
+		ns.Name: {ref: ref, terminating: ns.DeletionTimestamp != nil},
+	}
+	return assembleAppStates(spaces, records, w, ingresses.Items, pvcList.Items)[0], nil
 }
 
 func (b *Backend) Apps(ctx context.Context) ([]model.AppState, error) {
@@ -83,6 +127,16 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 			pvcs = pvcList.Items
 		}
 	}
+	return assembleAppStates(appNamespaces, records.Items, w, ingresses.Items, pvcs), nil
+}
+
+func assembleAppStates(
+	appNamespaces map[string]appSpace,
+	records []corev1.ConfigMap,
+	w workloads,
+	ingresses []networkingv1.Ingress,
+	pvcs []corev1.PersistentVolumeClaim,
+) []model.AppState {
 	whose := owners{appNamespaces, w.controllers}
 	byRef := map[model.AppRef]int{}
 	apps := make([]model.AppState, 0, len(appNamespaces))
@@ -90,7 +144,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		byRef[space.ref] = len(apps)
 		apps = append(apps, model.AppState{Project: space.ref.Project, Environment: space.ref.Environment, Name: space.ref.Name})
 	}
-	for _, record := range records.Items {
+	for _, record := range records {
 		space, ok := appNamespaces[record.Namespace]
 		if !ok || record.Labels[appLabel] != space.ref.Name || !isRecord(record) {
 			continue
@@ -168,8 +222,8 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		}
 		addPodAssets(s, cj.Spec.JobTemplate.Spec.Template.Spec)
 	}
-	for i := range ingresses.Items {
-		ing := &ingresses.Items[i]
+	for i := range ingresses {
+		ing := &ingresses[i]
 		idx, ok := byRef[whose.of(ing)]
 		if !ok {
 			continue
@@ -217,7 +271,7 @@ func (b *Backend) apps(ctx context.Context) ([]model.AppState, error) {
 		slices.Sort(apps[i].Hosts)
 	}
 	slices.SortFunc(apps, func(x, y model.AppState) int { return x.Ref().Compare(y.Ref()) })
-	return apps, nil
+	return apps
 }
 
 func (b *Backend) Running(ctx context.Context) ([]model.Running, error) {

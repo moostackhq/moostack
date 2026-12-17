@@ -14,6 +14,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
 func status(t *testing.T, c *fakeCluster, home string) (string, error) {
@@ -309,15 +310,49 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 	if !slices.Equal(nodes, want) {
 		t.Errorf("Nodes:\n got %+v\nwant %+v", nodes, want)
 	}
-	states := []model.AppState{{Name: "shop", Ready: 1, Want: 2}}
+	states := []model.AppState{{
+		Project:     "acme",
+		Environment: "main",
+		Name:        "shop",
+		Ready:       1,
+		Want:        2,
+		Containers:  []string{"web"},
+		Cron:        []string{"nightly"},
+		Volumes:     []string{"data"},
+		VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: "local", SizeRaw: "1Gi", SizeBytes: 1 << 30}},
+		Images:      []string{"img/web:1"},
+		Hosts:       []string{"shop.example.test"},
+	}}
 	c.orch.states = states
 	apps, err := c.orch.Apps(ctx)
 	if err != nil || len(apps) != 1 || apps[0].Name != "shop" || apps[0].Want != 2 {
 		t.Errorf("Apps: %+v, %v, want the states given", apps, err)
 	}
 	apps[0].Name = "changed"
-	if states[0].Name != "shop" {
+	apps[0].Containers[0] = "changed"
+	if states[0].Name != "shop" || states[0].Containers[0] != "web" {
 		t.Error("Apps handed out the states it was given, not a copy")
+	}
+
+	hooked := false
+	c.orch.onApp = func() { hooked = true }
+	shopRef := model.AppRef{Project: "acme", Environment: "main", Name: "shop"}
+	gotApp, err := c.orch.App(ctx, shopRef)
+	if err != nil || !hooked || gotApp.Name != "shop" || gotApp.Want != 2 {
+		t.Errorf("App: %+v, %v, hooked=%t", gotApp, err, hooked)
+	}
+	c.orch.onApp = nil
+	gotApp.Containers[0] = "mutated"
+	gotApp.Cron[0] = "mutated"
+	gotApp.Volumes[0] = "mutated"
+	gotApp.VolumeSpecs[0].Storage = "mutated"
+	gotApp.Images[0] = "mutated"
+	gotApp.Hosts[0] = "mutated"
+	if states[0].Containers[0] != "web" || states[0].Cron[0] != "nightly" || states[0].Volumes[0] != "data" || states[0].VolumeSpecs[0].Storage != "local" || states[0].Images[0] != "img/web:1" || states[0].Hosts[0] != "shop.example.test" {
+		t.Error("App handed out aliased inner slices from states")
+	}
+	if _, err := c.orch.App(ctx, model.AppRef{Project: "acme", Environment: "main", Name: "absent"}); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Errorf("App(absent) with states given = %v, want ErrNoApp", err)
 	}
 	envs := []model.EnvironmentRef{{Project: "shop", Name: "prod"}}
 	c.orch.envs = envs
@@ -333,6 +368,7 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 	c.orch.Fail("Nodes", down)
 	c.orch.Fail("Environments", down)
 	c.orch.Fail("Apps", down)
+	c.orch.Fail("App", down)
 	if _, err := c.orch.Nodes(ctx); !errors.Is(err, down) {
 		t.Errorf("Nodes told to fail: %v", err)
 	}
@@ -341,6 +377,26 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 	}
 	if _, err := c.orch.Apps(ctx); !errors.Is(err, down) {
 		t.Errorf("Apps told to fail, with states given: %v", err)
+	}
+	if _, err := c.orch.App(ctx, shopRef); !errors.Is(err, down) {
+		t.Errorf("App told to fail, with states given: %v", err)
+	}
+	c.orch.Fail("App", orchestrator.ErrNoApp)
+	if _, err := c.orch.App(ctx, shopRef); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Errorf("App told to fail with ErrNoApp, with states given: %v", err)
+	}
+	c.orch.Fail("App", down)
+	cancelCause := errors.New("ctx-beats-fail")
+	cctx2, cancel2 := context.WithCancelCause(ctx)
+	cancel2(cancelCause)
+	if _, err := c.orch.App(cctx2, shopRef); !errors.Is(err, cancelCause) {
+		t.Errorf("App on canceled ctx with Fail also set = %v, want %v", err, cancelCause)
+	}
+	c.orch.Fail("App", nil)
+	cctx, cancel := context.WithCancelCause(ctx)
+	cancel(orchestrator.ErrNoApp)
+	if _, err := c.orch.App(cctx, shopRef); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Errorf("App on canceled ctx with ErrNoApp cause, with states given: %v", err)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -28,7 +29,7 @@ func (a *api) appNamespace(ctx context.Context, app model.AppRef) (*corev1.Names
 		return nil, orchestrator.ErrNoApp
 	}
 	name := namespaceOf(app)
-	if ownNamespace(name) {
+	if ownNamespace(name) || len(validation.IsDNS1123Label(name)) > 0 {
 		return nil, orchestrator.ErrNoApp
 	}
 	ns, err := a.client.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})

@@ -111,20 +111,22 @@ func (dep *Deployer) PlanRemove(ctx context.Context, req RemoveRequest, tell fun
 		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
 		return nil, err
 	}
-	apps, err := orch.Apps(ctx)
+	foundApp, err := orch.App(ctx, app)
 	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
 		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
+			cause := context.Cause(ctx)
+			emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: cause})
+			return nil, cause
 		}
-		return nil, fmt.Errorf("looking for %s: %w", name, err)
+		if errors.Is(err, orchestrator.ErrNoApp) {
+			emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
+			return nil, &AppNotFoundError{ClusterRef: d.Cluster.Ref, AppName: name}
+		}
+		wrapped := wrapLookupError(name, err)
+		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: wrapped})
+		return nil, wrapped
 	}
-	idx := slices.IndexFunc(apps, func(a model.AppState) bool { return a.Ref() == app })
-	if idx < 0 {
-		emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
-		return nil, &AppNotFoundError{ClusterRef: d.Cluster.Ref, AppName: name}
-	}
-	plannedApp := cloneAppState(apps[idx])
+	plannedApp := cloneAppState(foundApp)
 
 	regSession, err := dep.deps.Registry.Open(ctx, cpClient, cp)
 	if err != nil {
@@ -213,21 +215,23 @@ func (dep *Deployer) Remove(ctx context.Context, plan *RemovePlan, tell func(Eve
 		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
 		return RemoveOutcome{}, err
 	}
-	apps, err := exec.orch.Apps(ctx)
+	nowApp, err := exec.orch.App(ctx, app)
 	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
 		if ctx.Err() != nil {
-			return RemoveOutcome{}, context.Cause(ctx)
+			cause := context.Cause(ctx)
+			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: cause})
+			return RemoveOutcome{}, cause
 		}
-		return RemoveOutcome{}, fmt.Errorf("looking for %s: %w", name, err)
+		if errors.Is(err, orchestrator.ErrNoApp) {
+			err := &AppNotFoundError{ClusterRef: d.Cluster.Ref, AppName: name}
+			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
+			return RemoveOutcome{}, err
+		}
+		wrapped := wrapLookupError(name, err)
+		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: wrapped})
+		return RemoveOutcome{}, wrapped
 	}
-	idx := slices.IndexFunc(apps, func(a model.AppState) bool { return a.Ref() == app })
-	if idx < 0 {
-		err := &AppNotFoundError{ClusterRef: d.Cluster.Ref, AppName: name}
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		return RemoveOutcome{}, err
-	}
-	if !slices.Equal(apps[idx].Containers, exec.plannedApp.Containers) || !slices.Equal(apps[idx].Cron, exec.plannedApp.Cron) || !slices.Equal(apps[idx].Volumes, exec.plannedApp.Volumes) {
+	if !slices.Equal(nowApp.Containers, exec.plannedApp.Containers) || !slices.Equal(nowApp.Cron, exec.plannedApp.Cron) || !slices.Equal(nowApp.Volumes, exec.plannedApp.Volumes) {
 		err := &ConcurrentChangeError{
 			ClusterRef: d.Cluster.Ref,
 			Message:    fmt.Sprintf("app %s on %s changed meanwhile; run again", app, d.Cluster.Ref),

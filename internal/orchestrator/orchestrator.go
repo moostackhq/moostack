@@ -39,6 +39,7 @@ type Orchestrator interface {
 
 	Check(app model.App) error
 	CheckOnCluster(ctx context.Context, app model.App) error
+	App(ctx context.Context, app model.AppRef) (model.AppState, error)
 	Deploy(ctx context.Context, app model.App, tell func(Progress)) error
 	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(Progress)) error
 	Remove(ctx context.Context, app model.AppRef, tell func(Progress)) error

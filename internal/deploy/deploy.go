@@ -24,7 +24,7 @@ type Orchestrator interface {
 	Capabilities() orchestrator.Capabilities
 	Check(app model.App) error
 	CheckOnCluster(ctx context.Context, app model.App) error
-	Apps(ctx context.Context) ([]model.AppState, error)
+	App(ctx context.Context, app model.AppRef) (model.AppState, error)
 	Nodes(ctx context.Context) ([]model.NodeState, error)
 	Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error
 	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error
@@ -437,6 +437,14 @@ func sanitizeDisplay(s string) string {
 		i += width
 	}
 	return b.String()
+}
+
+func wrapLookupError(name string, err error) error {
+	prefix := fmt.Sprintf("looking for %s: ", name)
+	if strings.HasPrefix(err.Error(), prefix) {
+		return err
+	}
+	return fmt.Errorf("%s%w", prefix, err)
 }
 
 func emit(tell func(Event), e Event) {

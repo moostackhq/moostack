@@ -31,6 +31,7 @@ import (
 	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
@@ -1093,6 +1094,21 @@ func TestTestHarnessFakesKeepContract(t *testing.T) {
 	mb := &memBuilder{}
 	if _, _, err := mb.Build(ctx, deploy.BuildRequest{Arches: []string{"amd64"}}, deploy.BuildCallbacks{}); !errors.Is(err, want) {
 		t.Errorf("memBuilder.Build on canceled ctx = %v", err)
+	}
+
+	ho := &hookOrch{Fake: &orchestratortest.Fake{}}
+	if _, err := ho.App(ctx, model.AppRef{Project: "acme", Environment: "main", Name: "web"}); !errors.Is(err, want) {
+		t.Errorf("hookOrch.App on canceled ctx = %v", err)
+	}
+	if _, err := ho.App(t.Context(), model.AppRef{Project: "acme", Environment: "main", Name: "web"}); !errors.Is(err, orchestrator.ErrNoApp) {
+		t.Errorf("hookOrch.App(missing) = %v, want ErrNoApp", err)
+	}
+	hooked := errors.New("hooked-app")
+	ho.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+		return model.AppState{}, hooked
+	}
+	if _, err := ho.App(t.Context(), model.AppRef{Project: "acme", Environment: "main", Name: "web"}); !errors.Is(err, hooked) {
+		t.Errorf("hookOrch.App(onApp) = %v, want %v", err, hooked)
 	}
 }
 

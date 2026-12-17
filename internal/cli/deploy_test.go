@@ -370,7 +370,7 @@ containers:
 	if got := c.orch.deployed["shop"]; !reflect.DeepEqual(got, want) {
 		t.Errorf("the app deployed was\n%+v, want\n%+v", got, want)
 	}
-	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "Apps", "Nodes", "Apps", "CheckOnCluster shop", "Nodes", "Apps", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
+	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "App shop", "Nodes", "App shop", "CheckOnCluster shop", "Nodes", "App shop", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
 		t.Errorf("the calls to the orchestrator were %q, want %q", calls, want)
 	}
 	if c.orch.hosts != 1 {
@@ -747,7 +747,7 @@ func TestDeployOnAClusterWithADomainReportsADefaultHostAsItDoesAHost(t *testing.
 	golden(t, "deploy-default-host.stdout.golden", stdout)
 	golden(t, "deploy-default-host.stderr.golden", stderr)
 	want := []string{
-		"Check shop", "CheckOnCluster shop", "Apps", "Apps", "CheckOnCluster shop", "Deploy shop",
+		"Check shop", "CheckOnCluster shop", "App shop", "App shop", "CheckOnCluster shop", "Deploy shop",
 		"Certificate shop shop-api.c1.example.com shop.example.com shop-web.c1.example.com",
 	}
 	if calls := c.orch.made("")[setup:]; !slices.Equal(calls, want) {
@@ -1147,7 +1147,7 @@ func TestADeployWhoseClusterFileCantBeReadAsItGetsTheLockFailsWithNothingChecked
 	if err == nil || !strings.Contains(err.Error(), "engine: type: required") {
 		t.Errorf("mooctl deploy: %v, want the cluster file's error", err)
 	}
-	if calls := c.orch.made("")[setup:]; c.locked || stdout.Len() != 0 || len(c.orch.deployed) != 0 || !slices.Equal(calls, []string{"Check web", "CheckOnCluster web", "Apps"}) {
+	if calls := c.orch.made("")[setup:]; c.locked || stdout.Len() != 0 || len(c.orch.deployed) != 0 || !slices.Equal(calls, []string{"Check web", "CheckOnCluster web", "App web"}) {
 		t.Errorf("after it: the operation lock held: %t, standard output %q, %d apps, and the calls %q; want the lock free, nothing printed or deployed, and no locked check", c.locked, stdout.String(), len(c.orch.deployed), calls)
 	}
 }

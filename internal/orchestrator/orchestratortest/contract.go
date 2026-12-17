@@ -647,6 +647,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if got := containers(t, o, there); len(got) != 3 {
 			t.Errorf("%d containers of %s run after its removal on an ended context, want 3", len(got), there)
 		}
+		_, oneApp := o.App(ctx, ref(there))
 		_, apps := o.Apps(ctx)
 		_, envs := o.Environments(ctx)
 		_, all := o.Running(ctx)
@@ -654,6 +655,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		_, token := o.ConsoleToken(ctx)
 		for method, err := range map[string]error{
 			"Environments":   envs,
+			"App":            oneApp,
 			"Certificate":    o.Certificate(ctx, ref(there), []string{there + ".example.test"}, func(orchestrator.Progress) {}),
 			"CheckOnCluster": o.CheckOnCluster(ctx, shop(name)),
 			"Logs":           o.Logs(ctx, ref(there), orchestrator.LogOptions{}, &bytes.Buffer{}),
@@ -3004,6 +3006,116 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			if err := o.CheckOnCluster(within(t), dynApp); err == nil {
 				t.Errorf("CheckOnCluster accepted %s shrink %s -> %s", backendName, grownRaw, defSize)
 			}
+		}
+	})
+
+	t.Run("App reads one app's full state matching Apps and returns ErrNoApp when absent or removed", func(t *testing.T) {
+		o := cluster(t).Orchestrator
+		name := unique("single")
+		otherName := unique("other")
+		cronName := unique("crononly")
+		appRef := ref(name)
+		for _, badRef := range []model.AppRef{
+			appRef,
+			{},
+			{Project: "", Environment: environment, Name: name},
+			{Project: project, Environment: "", Name: name},
+			{Project: project, Environment: environment, Name: ""},
+			{Project: "moostack", Environment: "system", Name: name},
+			{Project: "../system", Environment: "prod", Name: name},
+		} {
+			if _, err := o.App(within(t), badRef); !errors.Is(err, orchestrator.ErrNoApp) {
+				t.Errorf("App(%+v) = %v, want ErrNoApp", badRef, err)
+			}
+		}
+
+		app := model.App{
+			Project: project, Environment: environment, Name: name,
+			Containers: []model.Container{
+				{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+			},
+			Cron: []model.Cron{
+				{Name: "nightly", Schedule: "0 2 * * *", Image: "example.test/cron:1", Command: []string{"run"}, Volumes: []model.Volume{{Name: "data", Path: "/data"}}},
+			},
+			Routes: []model.Route{
+				{Name: "site", Host: name + ".example.test", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			},
+			VolumeSpecs: []model.VolumeSpec{
+				{Name: "data", Storage: "local", SizeRaw: "1Gi", SizeBytes: 1 << 30},
+			},
+		}
+		deploy(t, o, app)
+		deploy(t, o, shop(otherName))
+
+		got, err := o.App(within(t), appRef)
+		if err != nil {
+			t.Fatalf("App(%s): %v", appRef, err)
+		}
+		want, ok := state(t, o, name)
+		if !ok {
+			t.Fatalf("Apps missing %s", name)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("App(%s) =\n%+v\nwant same as Apps:\n%+v", appRef, got, want)
+		}
+
+		got.Containers[0] = "mutated"
+		got.Cron[0] = "mutated"
+		got.Volumes[0] = "mutated"
+		got.VolumeSpecs[0].Storage = "mutated"
+		got.Images[0] = "mutated"
+		got.Hosts[0] = "mutated"
+		again, err := o.App(within(t), appRef)
+		if err != nil || !reflect.DeepEqual(again, want) {
+			t.Errorf("App(%s) after mutating returned slices = %+v, %v; want %+v", appRef, again, err, want)
+		}
+
+		cause := errors.New("app-read-canceled")
+		cctx, cancel := context.WithCancelCause(within(t))
+		cancel(cause)
+		if _, err := o.App(cctx, appRef); !errors.Is(err, cause) {
+			t.Errorf("App(canceled with cause) = %v, want %v", err, cause)
+		}
+
+		if _, err := o.App(within(t), model.AppRef{Project: project, Environment: "staging", Name: name}); !errors.Is(err, orchestrator.ErrNoApp) {
+			t.Errorf("App(other environment) = %v, want ErrNoApp", err)
+		}
+
+		droppedVol := app
+		droppedVol.Containers = []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}}
+		droppedVol.Cron = nil
+		droppedVol.VolumeSpecs = nil
+		if err := o.Deploy(within(t), droppedVol, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Deploy(dropped volume): %v", err)
+		}
+		gotRetained, err := o.App(within(t), appRef)
+		if err != nil {
+			t.Fatalf("App(retained volume): %v", err)
+		}
+		wantRetained, ok := state(t, o, name)
+		if !ok || !reflect.DeepEqual(gotRetained, wantRetained) || !slices.Contains(gotRetained.Volumes, "data") {
+			t.Errorf("App(retained volume) = %+v, want parity with Apps %+v including data", gotRetained, wantRetained)
+		}
+
+		cronOnly := model.App{
+			Project: project, Environment: environment, Name: cronName,
+			Cron: []model.Cron{{Name: "job", Schedule: "0 1 * * *", Image: "example.test/job:1"}},
+		}
+		deploy(t, o, cronOnly)
+		gotCron, err := o.App(within(t), cronOnly.Ref())
+		if err != nil {
+			t.Fatalf("App(cron-only): %v", err)
+		}
+		wantCron, ok := state(t, o, cronName)
+		if !ok || !reflect.DeepEqual(gotCron, wantCron) || gotCron.Want != 0 || gotCron.Ready != 0 {
+			t.Errorf("App(cron-only) = %+v, want parity with Apps %+v (0/0)", gotCron, wantCron)
+		}
+
+		if err := o.Remove(within(t), appRef, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Remove(%s): %v", appRef, err)
+		}
+		if _, err := o.App(within(t), appRef); !errors.Is(err, orchestrator.ErrNoApp) {
+			t.Errorf("App(after remove) = %v, want ErrNoApp", err)
 		}
 	})
 }

@@ -418,7 +418,7 @@ func TestARemovalOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *t
 		},
 		"apps that can't be read": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
-				c.orch.Fail("Apps", errors.New("the connection is lost"))
+				c.orch.Fail("App", errors.New("the connection is lost"))
 			},
 			want: "✗ Connecting to prod\n",
 		},

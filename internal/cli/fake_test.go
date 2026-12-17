@@ -135,8 +135,9 @@ type fakeOrchestrator struct {
 	onDeploy                  func(ctx context.Context) error
 	onItem                    func()
 	onDefaultHosts            func(domain string)
-	onApps, onRemove, onLogs  func()
-	states                    []model.AppState
+	onApp, onApps, onRemove, onLogs func()
+	failed                          map[string]error
+	states                          []model.AppState
 	envs                      []model.EnvironmentRef
 	asked                     []orchestrator.NodeRequest
 	added                     map[string]model.Node
@@ -538,6 +539,52 @@ func (o *fakeOrchestrator) Environments(ctx context.Context) ([]model.Environmen
 	return slices.Clone(o.envs), nil
 }
 
+func (o *fakeOrchestrator) Fail(method string, err error) {
+	o.Fake.Fail(method, err)
+	o.c.mu.Lock()
+	if o.failed == nil {
+		o.failed = map[string]error{}
+	}
+	o.failed[method] = err
+	o.c.mu.Unlock()
+}
+
+func cloneFakeAppState(s model.AppState) model.AppState {
+	out := s
+	out.Containers = slices.Clone(s.Containers)
+	out.Cron = slices.Clone(s.Cron)
+	out.Volumes = slices.Clone(s.Volumes)
+	out.VolumeSpecs = slices.Clone(s.VolumeSpecs)
+	out.Images = slices.Clone(s.Images)
+	out.Hosts = slices.Clone(s.Hosts)
+	return out
+}
+
+func (o *fakeOrchestrator) App(ctx context.Context, app model.AppRef) (model.AppState, error) {
+	o.called("App %s", app.Name)
+	if o.onApp != nil {
+		o.onApp()
+	}
+	if o.states == nil {
+		return o.Fake.App(ctx, app)
+	}
+	if ctx.Err() != nil {
+		return model.AppState{}, context.Cause(ctx)
+	}
+	o.c.mu.Lock()
+	failErr := o.failed["App"]
+	o.c.mu.Unlock()
+	if failErr != nil {
+		return model.AppState{}, failErr
+	}
+	for _, s := range o.states {
+		if s.Ref() == app {
+			return cloneFakeAppState(s), nil
+		}
+	}
+	return model.AppState{}, orchestrator.ErrNoApp
+}
+
 func (o *fakeOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
 	o.called("Apps")
 	if o.onApps != nil {
@@ -547,7 +594,11 @@ func (o *fakeOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
 	if err != nil || o.states == nil {
 		return apps, err
 	}
-	return slices.Clone(o.states), nil
+	out := make([]model.AppState, len(o.states))
+	for i, s := range o.states {
+		out[i] = cloneFakeAppState(s)
+	}
+	return out, nil
 }
 
 func (o *fakeOrchestrator) Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {

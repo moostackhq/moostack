@@ -42,7 +42,7 @@ func TestDeployRemove(t *testing.T) {
 	}
 	golden(t, "remove.stdout.golden", stdout)
 	golden(t, "remove.stderr.golden", stderr)
-	if calls, want := c.orch.made("")[before:], []string{"Apps", "Apps", "Remove web"}; !slices.Equal(calls, want) {
+	if calls, want := c.orch.made("")[before:], []string{"App web", "App web", "Remove web"}; !slices.Equal(calls, want) {
 		t.Errorf("the calls to the orchestrator were %q, want %q", calls, want)
 	}
 	if _, found := c.apps["web"]; found || c.locked {
@@ -123,7 +123,7 @@ func TestDeployRemoveRefusesWhatIsNoAppBeforeItRemovesAnything(t *testing.T) {
 		var want []string
 		said := ""
 		if tc.reached {
-			want = []string{"Apps"}
+			want = []string{"App other"}
 			said = "Connecting to prod...\n"
 		}
 		if stdout != "" || stderr != said {
@@ -168,7 +168,7 @@ func TestARemovalWhoseLockIsLostWhileItLooksForTheAppRemovesNothing(t *testing.T
 	c, home := deployingProd(t)
 	t.Chdir(webApp(t))
 	mustRun(t, c, home, "deploy")
-	c.orch.onApps = func() {
+	c.orch.onApp = func() {
 		c.mu.Lock()
 		locked := c.locked
 		c.mu.Unlock()
@@ -225,11 +225,11 @@ func TestARemovalThatFailsOnTheClusterSaysWhyAndRunAgainFinishes(t *testing.T) {
 	}
 
 	mustRun(t, c, home, "deploy")
-	c.orch.Fail("Apps", errors.New("the connection is lost"))
+	c.orch.Fail("App", errors.New("the connection is lost"))
 	if _, stderr, err := removing(t, c, home, "prod"); err == nil || err.Error() != "looking for web: the connection is lost" || stderr != "Connecting to prod...\n" {
-		t.Errorf("deploy --remove with the apps unread: %v, printed %q", err, stderr)
+		t.Errorf("deploy --remove with the app unread: %v, printed %q", err, stderr)
 	}
-	c.orch.Fail("Apps", nil)
+	c.orch.Fail("App", nil)
 	c.orch.Fail("Remove", orchestrator.ErrNoApp)
 	if stdout, _, err := removing(t, c, home, "prod"); err == nil || err.Error() != "there is no app web on prod" || stdout != "" {
 		t.Errorf("deploy --remove of an app gone meanwhile: %v, printed %q", err, stdout)
@@ -327,11 +327,11 @@ type failingAt struct {
 	op func() error
 }
 
-func (o failingAt) Apps(ctx context.Context) ([]model.AppState, error) {
+func (o failingAt) App(ctx context.Context, app model.AppRef) (model.AppState, error) {
 	if err := o.op(); err != nil {
-		return nil, err
+		return model.AppState{}, err
 	}
-	return o.Orchestrator.Apps(ctx)
+	return o.Orchestrator.App(ctx, app)
 }
 
 func (o failingAt) Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {

@@ -507,7 +507,7 @@ func (b *memBuilder) Build(ctx context.Context, req deploy.BuildRequest, cb depl
 type hookOrch struct {
 	*orchestratortest.Fake
 	onCheckOnCluster func(ctx context.Context, app model.App) error
-	onApps           func(ctx context.Context) ([]model.AppState, error)
+	onApp            func(ctx context.Context, app model.AppRef) (model.AppState, error)
 	onNodes          func(ctx context.Context) ([]model.NodeState, error)
 	onDeploy         func(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error
 	onCertificate    func(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error
@@ -521,11 +521,11 @@ func (h *hookOrch) CheckOnCluster(ctx context.Context, app model.App) error {
 	return h.Fake.CheckOnCluster(ctx, app)
 }
 
-func (h *hookOrch) Apps(ctx context.Context) ([]model.AppState, error) {
-	if h.onApps != nil {
-		return h.onApps(ctx)
+func (h *hookOrch) App(ctx context.Context, app model.AppRef) (model.AppState, error) {
+	if h.onApp != nil {
+		return h.onApp(ctx, app)
 	}
-	return h.Fake.Apps(ctx)
+	return h.Fake.App(ctx, app)
 }
 
 func (h *hookOrch) Nodes(ctx context.Context) ([]model.NodeState, error) {
@@ -1405,4 +1405,342 @@ func TestParseSecretStoreTarget(t *testing.T) {
 	if err != nil || loc.Kind != deploy.SecretStoreLocal || loc.Raw != "../shared.enc.yaml" {
 		t.Fatalf("local target = %+v, %v", loc, err)
 	}
+}
+
+func TestDeployAndRemoveUseTargetedAppReadWithoutErrorStutter(t *testing.T) {
+	t.Parallel()
+	appYAML := `name: shop
+project: acme
+environment: prod
+containers:
+  web:
+    image: example.test/web:1
+    port: 8080
+`
+	wantRef := model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}
+
+	t.Run("Plan and Execute pass exact AppRef and handle ErrNoApp and lookup errors", func(t *testing.T) {
+		t.Parallel()
+		rig := newTestRig(t, appYAML)
+		var seen []model.AppRef
+		rig.orch.onApp = func(ctx context.Context, app model.AppRef) (model.AppState, error) {
+			seen = append(seen, app)
+			return rig.orch.Fake.App(ctx, app)
+		}
+		plan, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		defer plan.Close()
+		if plan.Updating {
+			t.Fatal("first deploy Plan.Updating = true, want false")
+		}
+		if _, err := rig.deployer.Execute(t.Context(), plan, nil); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(seen) != 2 || seen[0] != wantRef || seen[1] != wantRef {
+			t.Fatalf("App calls = %+v, want 2 calls for %s", seen, wantRef)
+		}
+
+		sentinel := errors.New("dial tcp failed")
+		prefixed := fmt.Errorf("looking for shop: %w", sentinel)
+		otherPrefixed := fmt.Errorf("looking for other: %w", sentinel)
+		bare := errors.New("the connection is lost")
+
+		for _, tc := range []struct {
+			name    string
+			retErr  error
+			wantMsg string
+			wantIs  error
+		}{
+			{"prefixed", prefixed, "looking for shop: dial tcp failed", sentinel},
+			{"other-name prefix", otherPrefixed, "looking for shop: looking for other: dial tcp failed", sentinel},
+			{"bare", bare, "looking for shop: the connection is lost", bare},
+		} {
+			var failEv *deploy.Event
+			tell := func(e deploy.Event) {
+				if e.Kind == deploy.EventStepFail {
+					cp := e
+					failEv = &cp
+				}
+			}
+			rig.orch.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+				return model.AppState{}, tc.retErr
+			}
+			_, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, tell)
+			if err == nil || err.Error() != tc.wantMsg || !errors.Is(err, tc.wantIs) {
+				t.Errorf("Plan(%s) = %v, want %q wrapping %v", tc.name, err, tc.wantMsg, tc.wantIs)
+			}
+			if failEv == nil || failEv.Err == nil || failEv.Err.Error() != tc.wantMsg {
+				t.Errorf("Plan(%s) EventStepFail.Err = %v, want %q", tc.name, failEv, tc.wantMsg)
+			}
+
+			rig.orch.onApp = nil
+			p, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+			if err != nil {
+				t.Fatalf("Plan for Execute(%s): %v", tc.name, err)
+			}
+			failEv = nil
+			rig.orch.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+				return model.AppState{}, tc.retErr
+			}
+			_, err = rig.deployer.Execute(t.Context(), p, tell)
+			p.Close()
+			if err == nil || err.Error() != tc.wantMsg || !errors.Is(err, tc.wantIs) {
+				t.Errorf("Execute(%s) = %v, want %q wrapping %v", tc.name, err, tc.wantMsg, tc.wantIs)
+			}
+			if failEv == nil || failEv.Err == nil || failEv.Err.Error() != tc.wantMsg {
+				t.Errorf("Execute(%s) EventStepFail.Err = %v, want %q", tc.name, failEv, tc.wantMsg)
+			}
+
+			failEv = nil
+			_, err = rig.deployer.PlanRemove(t.Context(), deploy.RemoveRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, tell)
+			if err == nil || err.Error() != tc.wantMsg || !errors.Is(err, tc.wantIs) {
+				t.Errorf("PlanRemove(%s) = %v, want %q wrapping %v", tc.name, err, tc.wantMsg, tc.wantIs)
+			}
+			if failEv == nil || failEv.Err == nil || failEv.Err.Error() != tc.wantMsg {
+				t.Errorf("PlanRemove(%s) EventStepFail.Err = %v, want %q", tc.name, failEv, tc.wantMsg)
+			}
+
+			rig.orch.onApp = nil
+			rp, err := rig.deployer.PlanRemove(t.Context(), deploy.RemoveRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+			if err != nil {
+				t.Fatalf("PlanRemove for Remove(%s): %v", tc.name, err)
+			}
+			failEv = nil
+			rig.orch.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+				return model.AppState{}, tc.retErr
+			}
+			_, err = rig.deployer.Remove(t.Context(), rp, tell)
+			rp.Close()
+			if err == nil || err.Error() != tc.wantMsg || !errors.Is(err, tc.wantIs) {
+				t.Errorf("Remove(%s) = %v, want %q wrapping %v", tc.name, err, tc.wantMsg, tc.wantIs)
+			}
+			if failEv == nil || failEv.Err == nil || failEv.Err.Error() != tc.wantMsg {
+				t.Errorf("Remove(%s) EventStepFail.Err = %v, want %q", tc.name, failEv, tc.wantMsg)
+			}
+		}
+	})
+
+	t.Run("ctx cancellation takes precedence over ErrNoApp and matches EventStepFail.Err across all 4 call sites", func(t *testing.T) {
+		t.Parallel()
+		cause := errors.New("interrupted-mid-app")
+		rig := newTestRig(t, appYAML)
+
+		var failEv *deploy.Event
+		tell := func(e deploy.Event) {
+			if e.Kind == deploy.EventStepFail {
+				cp := e
+				failEv = &cp
+			}
+		}
+
+		ctx1, cancel1 := context.WithCancelCause(t.Context())
+		rig.orch.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+			cancel1(cause)
+			return model.AppState{}, orchestrator.ErrNoApp
+		}
+		if _, err := rig.deployer.Plan(ctx1, deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, tell); !errors.Is(err, cause) {
+			t.Fatalf("Plan(ctx cancel + ErrNoApp) = %v, want %v", err, cause)
+		}
+		if failEv == nil || !errors.Is(failEv.Err, cause) {
+			t.Fatalf("Plan EventStepFail.Err = %v, want %v", failEv, cause)
+		}
+
+		rig.orch.onApp = nil
+		planFirst, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatalf("Plan first deploy: %v", err)
+		}
+		defer planFirst.Close()
+		failEv = nil
+		ctx2, cancel2 := context.WithCancelCause(t.Context())
+		checkCalled := false
+		rig.orch.onCheckOnCluster = func(context.Context, model.App) error {
+			checkCalled = true
+			return nil
+		}
+		rig.orch.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+			cancel2(cause)
+			return model.AppState{}, orchestrator.ErrNoApp
+		}
+		if _, err := rig.deployer.Execute(ctx2, planFirst, tell); !errors.Is(err, cause) {
+			t.Fatalf("Execute(first deploy, ctx cancel + ErrNoApp) = %v, want %v", err, cause)
+		}
+		if checkCalled {
+			t.Fatal("Execute called CheckOnCluster after App canceled context and returned ErrNoApp")
+		}
+		if failEv == nil || !errors.Is(failEv.Err, cause) {
+			t.Fatalf("Execute EventStepFail.Err = %v, want %v", failEv, cause)
+		}
+		rig.orch.onCheckOnCluster = nil
+
+		failEv = nil
+		ctx3, cancel3 := context.WithCancelCause(t.Context())
+		rig.orch.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+			cancel3(cause)
+			return model.AppState{}, orchestrator.ErrNoApp
+		}
+		if _, err := rig.deployer.PlanRemove(ctx3, deploy.RemoveRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, tell); !errors.Is(err, cause) {
+			t.Fatalf("PlanRemove(ctx cancel + ErrNoApp) = %v, want %v", err, cause)
+		}
+		if failEv == nil || !errors.Is(failEv.Err, cause) {
+			t.Fatalf("PlanRemove EventStepFail.Err = %v, want %v", failEv, cause)
+		}
+
+		rig.orch.onApp = nil
+		deployPlan, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatalf("Plan deploy: %v", err)
+		}
+		if _, err := rig.deployer.Execute(t.Context(), deployPlan, nil); err != nil {
+			t.Fatalf("Execute deploy: %v", err)
+		}
+		deployPlan.Close()
+
+		planUpdate, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil || !planUpdate.Updating {
+			t.Fatalf("Plan update = %+v, %v", planUpdate, err)
+		}
+		defer planUpdate.Close()
+		failEv = nil
+		ctxUpdate, cancelUpdate := context.WithCancelCause(t.Context())
+		rig.orch.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+			cancelUpdate(cause)
+			return model.AppState{}, orchestrator.ErrNoApp
+		}
+		if _, err := rig.deployer.Execute(ctxUpdate, planUpdate, tell); !errors.Is(err, cause) {
+			t.Fatalf("Execute(update deploy, ctx cancel + ErrNoApp) = %v, want %v", err, cause)
+		}
+		if failEv == nil || !errors.Is(failEv.Err, cause) {
+			t.Fatalf("Execute(update) EventStepFail.Err = %v, want %v", failEv, cause)
+		}
+		rig.orch.onApp = nil
+
+		remPlan, err := rig.deployer.PlanRemove(t.Context(), deploy.RemoveRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatalf("PlanRemove: %v", err)
+		}
+		defer remPlan.Close()
+		failEv = nil
+		ctx4, cancel4 := context.WithCancelCause(t.Context())
+		rig.orch.onApp = func(context.Context, model.AppRef) (model.AppState, error) {
+			cancel4(cause)
+			return model.AppState{}, orchestrator.ErrNoApp
+		}
+		if _, err := rig.deployer.Remove(ctx4, remPlan, tell); !errors.Is(err, cause) {
+			t.Fatalf("Remove(ctx cancel + ErrNoApp) = %v, want %v", err, cause)
+		}
+		if failEv == nil || !errors.Is(failEv.Err, cause) {
+			t.Fatalf("Remove EventStepFail.Err = %v, want %v", failEv, cause)
+		}
+	})
+
+	t.Run("Execute refuses concurrent app deletion and lock loss mid-App", func(t *testing.T) {
+		t.Parallel()
+		rig := newTestRig(t, appYAML)
+		p0, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rig.deployer.Execute(t.Context(), p0, nil); err != nil {
+			t.Fatal(err)
+		}
+		p0.Close()
+
+		pUpdate, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil || !pUpdate.Updating {
+			t.Fatalf("Plan update = %+v, %v", pUpdate, err)
+		}
+		defer pUpdate.Close()
+		if err := rig.orch.Fake.Remove(t.Context(), wantRef, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		var conc *deploy.ConcurrentChangeError
+		if _, err := rig.deployer.Execute(t.Context(), pUpdate, nil); !errors.As(err, &conc) {
+			t.Fatalf("Execute after concurrent removal = %v, want *ConcurrentChangeError", err)
+		}
+
+		pLock, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pLock.Close()
+		var activeLock *memLock
+		rig.dialer.mu.Lock()
+		rig.dialer.hosts["root@h1"].onLock = func(l *memLock) { activeLock = l }
+		rig.dialer.mu.Unlock()
+		rig.orch.onApp = func(ctx context.Context, app model.AppRef) (model.AppState, error) {
+			_ = activeLock.Close()
+			<-ctx.Done()
+			return model.AppState{}, orchestrator.ErrNoApp
+		}
+		if _, err := rig.deployer.Execute(t.Context(), pLock, nil); !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("Execute lock loss mid-App = %v, want ErrLockLost", err)
+		}
+	})
+
+	t.Run("PlanRemove and Remove pass exact AppRef, map ErrNoApp, and guard concurrent Close", func(t *testing.T) {
+		t.Parallel()
+		rig := newTestRig(t, appYAML)
+		var seen []model.AppRef
+		rig.orch.onApp = func(ctx context.Context, app model.AppRef) (model.AppState, error) {
+			seen = append(seen, app)
+			return rig.orch.Fake.App(ctx, app)
+		}
+		var notFound *deploy.AppNotFoundError
+		if _, err := rig.deployer.PlanRemove(t.Context(), deploy.RemoveRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil); !errors.As(err, &notFound) {
+			t.Fatalf("PlanRemove(absent) = %v, want *AppNotFoundError", err)
+		}
+		if len(seen) != 1 || seen[0] != wantRef {
+			t.Fatalf("PlanRemove(absent) App calls = %+v, want [%s]", seen, wantRef)
+		}
+
+		seen = nil
+		plan, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if _, err := rig.deployer.Execute(t.Context(), plan, nil); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		plan.Close()
+
+		seen = nil
+		remPlan, err := rig.deployer.PlanRemove(t.Context(), deploy.RemoveRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatalf("PlanRemove(present): %v", err)
+		}
+		defer remPlan.Close()
+		if err := rig.orch.Fake.Remove(t.Context(), wantRef, func(orchestrator.Progress) {}); err != nil {
+			t.Fatalf("Fake.Remove: %v", err)
+		}
+		notFound = nil
+		if _, err := rig.deployer.Remove(t.Context(), remPlan, nil); !errors.As(err, &notFound) {
+			t.Fatalf("Remove(gone meanwhile) = %v, want *AppNotFoundError", err)
+		}
+		if len(seen) != 2 || seen[0] != wantRef || seen[1] != wantRef {
+			t.Fatalf("PlanRemove+Remove App calls = %+v, want 2 calls for %s", seen, wantRef)
+		}
+
+		rig.orch.onApp = nil
+		pAgain, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rig.deployer.Execute(t.Context(), pAgain, nil); err != nil {
+			t.Fatal(err)
+		}
+		pAgain.Close()
+
+		rpRace, err := rig.deployer.PlanRemove(t.Context(), deploy.RemoveRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() { _, _ = rig.deployer.Remove(t.Context(), rpRace, nil) })
+		wg.Go(func() { _, _ = rig.deployer.Remove(t.Context(), rpRace, nil) })
+		wg.Go(func() { _ = rpRace.Close() })
+		wg.Wait()
+	})
 }

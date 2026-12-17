@@ -689,6 +689,18 @@ func (f *Fake) execSnapshot(ctx context.Context, app model.AppRef, o orchestrato
 	return deployed, replicas, f.OnExec, nil
 }
 
+func (f *Fake) App(ctx context.Context, app model.AppRef) (model.AppState, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "App"); err != nil {
+		return model.AppState{}, err
+	}
+	a, ok := f.apps[app]
+	if !ok {
+		return model.AppState{}, orchestrator.ErrNoApp
+	}
+	return f.appState(app, a), nil
+}
+
 func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "Apps"); err != nil {
@@ -696,45 +708,48 @@ func (f *Fake) Apps(ctx context.Context) ([]model.AppState, error) {
 	}
 	var apps []model.AppState
 	for _, ref := range f.refs() {
-		a := f.apps[ref]
-		s := model.AppState{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
-		for _, c := range a.Containers {
-			s.Want += c.Replicas
-			if !slices.Contains(s.Containers, c.Name) {
-				s.Containers = append(s.Containers, c.Name)
-			}
-			if c.Image != "" && !slices.Contains(s.Images, c.Image) {
-				s.Images = append(s.Images, c.Image)
-			}
-		}
-		for _, cr := range a.Cron {
-			if !slices.Contains(s.Cron, cr.Name) {
-				s.Cron = append(s.Cron, cr.Name)
-			}
-			if cr.Image != "" && !slices.Contains(s.Images, cr.Image) {
-				s.Images = append(s.Images, cr.Image)
-			}
-		}
-		s.Volumes = append(s.Volumes, a.Volumes()...)
-		for _, claim := range f.claims[ref] {
-			if !slices.Contains(s.Volumes, claim) {
-				s.Volumes = append(s.Volumes, claim)
-			}
-		}
-		for _, name := range slices.Sorted(maps.Keys(f.claimSpecs[ref])) {
-			s.VolumeSpecs = append(s.VolumeSpecs, f.claimSpecs[ref][name])
-		}
-		slices.Sort(s.Containers)
-		slices.Sort(s.Cron)
-		slices.Sort(s.Volumes)
-		s.Hosts = a.Hosts()
-		slices.Sort(s.Hosts)
-		if !f.NoReplicas[ref] {
-			s.Ready = s.Want
-		}
-		apps = append(apps, s)
+		apps = append(apps, f.appState(ref, f.apps[ref]))
 	}
 	return apps, nil
+}
+
+func (f *Fake) appState(ref model.AppRef, a model.App) model.AppState {
+	s := model.AppState{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
+	for _, c := range a.Containers {
+		s.Want += c.Replicas
+		if !slices.Contains(s.Containers, c.Name) {
+			s.Containers = append(s.Containers, c.Name)
+		}
+		if c.Image != "" && !slices.Contains(s.Images, c.Image) {
+			s.Images = append(s.Images, c.Image)
+		}
+	}
+	for _, cr := range a.Cron {
+		if !slices.Contains(s.Cron, cr.Name) {
+			s.Cron = append(s.Cron, cr.Name)
+		}
+		if cr.Image != "" && !slices.Contains(s.Images, cr.Image) {
+			s.Images = append(s.Images, cr.Image)
+		}
+	}
+	s.Volumes = append(s.Volumes, a.Volumes()...)
+	for _, claim := range f.claims[ref] {
+		if !slices.Contains(s.Volumes, claim) {
+			s.Volumes = append(s.Volumes, claim)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(f.claimSpecs[ref])) {
+		s.VolumeSpecs = append(s.VolumeSpecs, f.claimSpecs[ref][name])
+	}
+	slices.Sort(s.Containers)
+	slices.Sort(s.Cron)
+	slices.Sort(s.Volumes)
+	s.Hosts = a.Hosts()
+	slices.Sort(s.Hosts)
+	if !f.NoReplicas[ref] {
+		s.Ready = s.Want
+	}
+	return s
 }
 
 func (f *Fake) Running(ctx context.Context) ([]model.Running, error) {
