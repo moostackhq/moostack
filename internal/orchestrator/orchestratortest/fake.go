@@ -3,6 +3,7 @@ package orchestratortest
 import (
 	"cmp"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -962,40 +964,14 @@ func fakeLabelSafeVersion(version string) string {
 	return s
 }
 
-func isFakeDigestImageRef(s string) bool {
-	if len(s) == 0 || len(s) > 512 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x21 || s[i] > 0x7e {
-			return false
-		}
-	}
-	repoTag, digest, ok := strings.Cut(s, "@sha256:")
-	if !ok || repoTag == "" || len(digest) != 64 {
-		return false
-	}
-	for i := 0; i < len(digest); i++ {
-		c := digest[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
 func (f *Fake) RunConsole(ctx context.Context, console model.ConsoleSpec, _ []netip.Addr, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "RunConsole")
 	f.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	if console.Image != "" {
-		for i := 0; i < len(console.Image); i++ {
-			if console.Image[i] < 0x21 || console.Image[i] > 0x7e {
-				return fmt.Errorf("console image %q is invalid", console.Image)
-			}
-		}
+	if !model.IsSafeImageRef(console.Image) {
+		return fmt.Errorf("console image %q is invalid", console.Image)
 	}
 	for _, state := range []string{"", "waiting for the cluster to start it", "starting", "waiting for its health check"} {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: state})
@@ -1126,6 +1102,21 @@ func (f *Fake) SetStorageState(st model.StorageState) {
 	f.storage[st.Name] = st
 }
 
+// SetFeaturesState sets the live feature state reported by ClusterState.
+func (f *Fake) SetFeaturesState(features model.ClusterFeatures) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.features = features
+}
+
+// SetConsoleState sets the live console state reported by ClusterState.
+func (f *Fake) SetConsoleState(st model.ConsoleSpec) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.console = st.Image
+	f.consoleVersion = st.Version
+}
+
 func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
 	defer f.mu.Unlock()
 	if err := f.begin(ctx, "ClusterState"); err != nil {
@@ -1142,7 +1133,6 @@ func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
 	}
 	for name, st := range f.storage {
 		st.InUseBy = nil
-		st.Images = maps.Clone(st.Images)
 		byName[name] = st
 	}
 	inUse := f.storageInUseLocked()
@@ -1212,8 +1202,8 @@ func (f *Fake) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures
 	if want.MetricsServer && !caps.MetricsServer {
 		return errors.New("metrics-server isn't supported by this cluster backend")
 	}
-	if want.MetricsServer && !isFakeDigestImageRef(want.MetricsServerImage) {
-		return fmt.Errorf("metrics-server image %q must be pinned with @sha256:<64hex>", want.MetricsServerImage)
+	if want.MetricsServer && !model.IsOCITag(want.MetricsServerVersion) {
+		return fmt.Errorf("metrics-server version %q is invalid", want.MetricsServerVersion)
 	}
 	const itemName = "metrics-server"
 	if want.MetricsServer {
@@ -1230,8 +1220,7 @@ func (f *Fake) ReconcileFeatures(ctx context.Context, want model.ClusterFeatures
 		f.mu.Lock()
 		f.features = model.ClusterFeatures{
 			MetricsServer:        true,
-			MetricsServerVersion: fakeLabelSafeVersion(want.MetricsServerVersion),
-			MetricsServerImage:   want.MetricsServerImage,
+			MetricsServerVersion: want.MetricsServerVersion,
 		}
 		f.mu.Unlock()
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: itemName, State: "1 of 1 running", Outcome: orchestrator.Done})
@@ -1309,8 +1298,28 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 			if fsType != "ext4" && fsType != "xfs" {
 				return fmt.Errorf("%s storage filesystem %q isn't supported (expected ext4 or xfs)", b.Name, fsType)
 			}
-			if b.CA != "" && b.Endpoint == "" {
-				return fmt.Errorf("%s storage CA requires endpoint", b.Name)
+			if b.Endpoint != "" {
+				if len(b.Endpoint) > 2048 || strings.Contains(b.Endpoint, "@") || !strings.HasPrefix(b.Endpoint, "https://") {
+					return fmt.Errorf("%s storage endpoint is invalid", b.Name)
+				}
+				for _, r := range b.Endpoint {
+					if r < 0x21 || r > 0x7e {
+						return fmt.Errorf("%s storage endpoint is invalid", b.Name)
+					}
+				}
+				u, uerr := url.Parse(b.Endpoint)
+				if uerr != nil || u.Scheme != "https" || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" {
+					return fmt.Errorf("%s storage endpoint is invalid", b.Name)
+				}
+			}
+			if b.CA != "" {
+				if b.Endpoint == "" {
+					return fmt.Errorf("%s storage CA requires endpoint", b.Name)
+				}
+				pool := x509.NewCertPool()
+				if !pool.AppendCertsFromPEM([]byte(b.CA)) {
+					return fmt.Errorf("%s storage CA has no valid PEM certificates", b.Name)
+				}
 			}
 			tok := b.Credentials["token"]
 			if tok == "" {
@@ -1319,16 +1328,13 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 			if hash == "" {
 				hash = model.StorageSecretHash(tok)
 			}
-			for _, key := range []string{"driver", "attacher", "provisioner", "resizer", "node_driver_registrar", "livenessprobe"} {
-				if !isFakeDigestImageRef(b.Images[key]) {
-					return fmt.Errorf("%s storage image %q (%q) must be pinned with @sha256:<64hex>", b.Name, key, b.Images[key])
-				}
+			if !model.IsOCITag(b.Version) {
+				return fmt.Errorf("%s storage version %q is invalid", b.Name, b.Version)
 			}
 		}
 		next[b.Name] = model.StorageState{
 			Name:       b.Name,
-			Version:    fakeLabelSafeVersion(b.Version),
-			Images:     maps.Clone(b.Images),
+			Version:    b.Version,
 			FS:         fsType,
 			Endpoint:   b.Endpoint,
 			CA:         b.CA,

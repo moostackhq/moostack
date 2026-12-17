@@ -107,18 +107,3 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
-
-      - name: Print catalog snippet
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          image="ghcr.io/moostackhq/console:$VERSION@$DIGEST"
-          printf 'Canonical image reference:\n%s\n' "$image"
-          printf '\ncatalog.json snippet:\n"%s": {\n  "min_mooctl": "v0.1.0",\n  "manifest_schema": 1,\n  "image": "%s"\n}\n' "$VERSION" "$image"
-          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            {
-              printf '### Published `console` image\n\n'
-              printf '```json\n"%s": {\n  "min_mooctl": "v0.1.0",\n  "manifest_schema": 1,\n  "image": "%s"\n}\n```\n' "$VERSION" "$image"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi

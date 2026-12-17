@@ -545,7 +545,7 @@ func TestServerConfigPermanentlyDisablesBuiltInMetricsServer(t *testing.T) {
 
 func TestMetricsServerObjectsSpecHardeningAndFlags(t *testing.T) {
 	t.Parallel()
-	objs := metricsServerObjects(testMetricsServerVersion, testMetricsServerImage)
+	objs := metricsServerObjects(testMetricsServerVersion)
 	wantKinds := []string{
 		"ServiceAccount/kube-system/metrics-server",
 		"ClusterRole//system:aggregated-metrics-reader",
@@ -748,23 +748,24 @@ func TestReconcileFeaturesEnableWaitsForDeploymentAndAPIService(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClusterState: %v", err)
 	}
-	if !st.Features.MetricsServer || st.Features.MetricsServerVersion != testMetricsServerVersion || st.Features.MetricsServerImage != testMetricsServerImage {
-		t.Errorf("ClusterState().Features = %+v, want enabled %s / %s", st.Features, testMetricsServerVersion, testMetricsServerImage)
+	if !st.Features.MetricsServer || st.Features.MetricsServerVersion != testMetricsServerVersion {
+		t.Errorf("ClusterState().Features = %+v, want enabled %s", st.Features, testMetricsServerVersion)
 	}
 	if err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), func(orchestrator.Progress) {}); err != nil {
 		t.Fatalf("ReconcileFeatures(re-enable): %v", err)
 	}
 }
 
-func TestReconcileFeaturesRefusesUnpinnedMetricsServerImage(t *testing.T) {
+func TestReconcileFeaturesRefusesInvalidMetricsServerVersion(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
 	for _, feat := range []model.ClusterFeatures{
 		{MetricsServer: true},
-		{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0"},
+		{MetricsServer: true, MetricsServerVersion: "v0.9.0+bad"},
+		{MetricsServer: true, MetricsServerVersion: "v0.9.0;id"},
 	} {
 		if err := b.ReconcileFeatures(t.Context(), feat, nil); err == nil {
-			t.Errorf("ReconcileFeatures(%+v) = nil, want refusal for unpinned image", feat)
+			t.Errorf("ReconcileFeatures(%+v) = nil, want refusal for invalid version", feat)
 		}
 	}
 	if len(s.keys()) != 0 {
@@ -776,7 +777,7 @@ func TestReconcileFeaturesDisableDeletesAPIServiceFirstAndWaitsUntilGone(t *test
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
 
-	for _, o := range metricsServerObjects(testMetricsServerVersion, testMetricsServerImage) {
+	for _, o := range metricsServerObjects(testMetricsServerVersion) {
 		s.put(o)
 	}
 	apiKey := fakeObjKey("apiregistration.k8s.io", "apiservices", "", "v1beta1.metrics.k8s.io")
@@ -840,7 +841,7 @@ func TestReconcileFeaturesDisableDeletesAPIServiceFirstAndWaitsUntilGone(t *test
 func TestReconcileFeaturesDisableStopsIfAPIServiceRemovalIsCanceled(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
-	for _, o := range metricsServerObjects(testMetricsServerVersion, testMetricsServerImage) {
+	for _, o := range metricsServerObjects(testMetricsServerVersion) {
 		s.put(o)
 	}
 	apiKey := fakeObjKey("apiregistration.k8s.io", "apiservices", "", "v1beta1.metrics.k8s.io")
@@ -1132,7 +1133,7 @@ func TestClusterStateEdgeCases(t *testing.T) {
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
 		"metadata":   map[string]any{"name": metricsServerName, "namespace": metricsServerNamespace, "generation": int64(2), "labels": featureLabels(partMetricsServer, metricsServerName)},
-		"status":     map[string]any{"observedGeneration": int64(2), "availableReplicas": int64(1)},
+		"status":     map[string]any{"observedGeneration": int64(2), "replicas": int64(1), "updatedReplicas": int64(1), "availableReplicas": int64(1)},
 	}}
 	s.put(dep)
 	st, err = b.ClusterState(t.Context())
@@ -1271,7 +1272,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 
 	t.Run("disable recovers cleanly when APIService is already gone", func(t *testing.T) {
 		s, b := newFakeClusterServer(t)
-		objs := metricsServerObjects(testMetricsServerVersion, testMetricsServerImage)
+		objs := metricsServerObjects(testMetricsServerVersion)
 		for _, o := range objs[:len(objs)-1] {
 			s.put(o)
 		}
@@ -1291,7 +1292,7 @@ func TestReconcileFeaturesPruningProgressDeadlinePartialRecoveryAndRecreate(t *t
 
 	t.Run("disable aborts without deleting Deployment if APIService is recreated with new UID", func(t *testing.T) {
 		s, b := newFakeClusterServer(t)
-		for _, o := range metricsServerObjects(testMetricsServerVersion, testMetricsServerImage) {
+		for _, o := range metricsServerObjects(testMetricsServerVersion) {
 			s.put(o)
 		}
 		apiKey := fakeObjKey("apiregistration.k8s.io", "apiservices", "", metricsAPIServiceName)
@@ -1724,4 +1725,48 @@ func TestDisableMetricsServerOwnershipGuard(t *testing.T) {
 			t.Error("enableMetricsServer created ServiceAccount despite late foreign APIService")
 		}
 	})
+}
+
+func TestReadMetricsServerDriftEmptyContainersAndLongOCITag(t *testing.T) {
+	t.Parallel()
+	makeState := func(ver, image string, dropContainers bool) (bool, string) {
+		t.Helper()
+		s, b := newFakeClusterServer(t)
+		objs := metricsServerObjects(ver)
+		for _, o := range objs {
+			if o.GetKind() == "Deployment" {
+				if dropContainers {
+					_ = unstructured.SetNestedSlice(o.Object, nil, "spec", "template", "spec", "containers")
+				} else if image != "" {
+					containers, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "containers")
+					containers[0].(map[string]any)["image"] = image
+					_ = unstructured.SetNestedSlice(o.Object, containers, "spec", "template", "spec", "containers")
+				}
+				o.SetGeneration(1)
+				o.Object["status"] = map[string]any{"observedGeneration": int64(1), "replicas": int64(1), "updatedReplicas": int64(1), "availableReplicas": int64(1)}
+			}
+			if o.GetKind() == "APIService" {
+				o.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Available", "status": "True"}}}
+			}
+			s.put(o)
+		}
+		st, err := b.ClusterState(t.Context())
+		if err != nil {
+			t.Fatalf("ClusterState: %v", err)
+		}
+		return st.Features.MetricsServer, st.Features.MetricsServerVersion
+	}
+
+	for _, tag := range []string{"v0.9.0", "v0.9.0_", "v0.9.0-", "v0.9.0-" + strings.Repeat("a", 65)} {
+		ready, got := makeState(tag, "", false)
+		if !ready || got != tag {
+			t.Errorf("valid OCI tag %q: ready=%t got=%q, want true %q", tag, ready, got, tag)
+		}
+	}
+	if ready, got := makeState("v0.9.0", "registry.k8s.io/metrics-server/metrics-server:v0.8.0", false); !ready || got != "" {
+		t.Errorf("drifted image: ready=%t got=%q, want true empty", ready, got)
+	}
+	if ready, got := makeState("v0.9.0", "", true); !ready || got != "" {
+		t.Errorf("zero containers: ready=%t got=%q, want true empty", ready, got)
+	}
 }

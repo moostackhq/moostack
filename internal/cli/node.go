@@ -191,38 +191,30 @@ func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote,
 	return err
 }
 
-func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, pins resolvedClusterPins, consoleTar, consoleAt string) (*model.RegistryTLS, clusterdir.ConsoleState, error) {
+func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, versions resolvedClusterVersions, consoleTar, consoleAt string) (*model.RegistryTLS, string, error) {
 	var pki registry.PKI
 	var nodeTLS *model.RegistryTLS
-	var consoleState clusterdir.ConsoleState
+	var consoleVersion string
 	if node.ControlPlane {
 		var err error
 		pki, err = registry.GeneratePKI(node.PrivateAddress)
 		if err != nil {
-			return nil, clusterdir.ConsoleState{}, err
+			return nil, "", err
 		}
 		nodeTLS = modelRegistryTLS(pki.NodeTLS())
 		preflight.RegistryTLS = nodeTLS.Clone()
 	}
-	added, uninstalling, err := install(ctx, r, orch, host, node, preflight, pki, pins.Zot)
+	added, uninstalling, err := install(ctx, r, orch, host, node, preflight, pki, versions.Zot)
 	if err == nil && node.ControlPlane {
-		if pins.Console.Track == consoleTrackOCI {
-			err = runConsoleOCI(ctx, r, orch, node, pins.Console.Version, pins.Console.Image)
+		if versions.Console.Track == consoleTrackOCI {
+			err = runConsoleOCI(ctx, r, orch, node, versions.Console.Version, versions.Console.Image)
 			if err == nil {
-				consoleState = clusterdir.ConsoleState{
-					Version: pins.Console.Version,
-					Image:   pins.Console.Image,
-				}
+				consoleVersion = versions.Console.Version
 			}
 		} else {
-			var pushedImage string
-			pushedImage, err = installConsole(ctx, r, orch, host, node, pins.Console.Version, consoleTar, pki.AdminTLS())
+			_, err = installConsole(ctx, r, orch, host, node, versions.Console.Version, consoleTar, pki.AdminTLS())
 			if err == nil {
-				consoleState = clusterdir.ConsoleState{
-					Version: pins.Console.Version,
-					Image:   pushedImage,
-					Channel: pins.Console.Channel,
-				}
+				consoleVersion = versions.Console.Version
 			}
 		}
 	}
@@ -236,7 +228,7 @@ func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, hos
 		}
 	}
 	if err == nil {
-		return nodeTLS, consoleState, nil
+		return nodeTLS, consoleVersion, nil
 	}
 	undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 	defer cancel()
@@ -263,10 +255,10 @@ func add(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, hos
 	default:
 		uninstalling.Done()
 	}
-	return nil, clusterdir.ConsoleState{}, err
+	return nil, "", err
 }
 
-func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, pki registry.PKI, zotPin clusterdir.ZotState) (added bool, uninstalling *tui.Step, err error) {
+func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, preflight model.Node, pki registry.PKI, zotVersion string) (added bool, uninstalling *tui.Step, err error) {
 	interrupted := ctx.Err
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -304,7 +296,7 @@ func install(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator,
 			}
 			started = true
 			go func() {
-				zotScript, err := registry.ZotScript(zotPin.Version, node.Architecture, zotPin.SHA256[node.Architecture], node.PrivateAddress)
+				zotScript, err := registry.ZotScript(zotVersion, node.Architecture, node.PrivateAddress)
 				if err == nil {
 					err = uploadZotPKI(installing, host, pki)
 				}

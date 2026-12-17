@@ -28,6 +28,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
@@ -609,15 +610,7 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 	files := func(release string) []string {
 		return []string{github + release + "/sha256sums.txt", github + release + "/console-linux-amd64.tar"}
 	}
-	loadedCat, err := loadActiveCatalog(Env{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defaultConsoleVer := loadedCat.Catalog.Components.Console.Default
-	defaultConsoleEntry, err := loadedCat.Catalog.Console(defaultConsoleVer, "v0.1.0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	defaultConsoleImg := consoleImageRef(defaults.Load().Components.Console)
 	for name, c := range map[string]struct {
 		info    *buildinfo.Info
 		set     bool
@@ -684,8 +677,8 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 				if got := fake.downloads.Load(); got != 0 {
 					t.Errorf("OCI track downloaded %d files, want 0", got)
 				}
-				if fake.consoleRuns != defaultConsoleEntry.Image {
-					t.Errorf("console image = %q, want catalog OCI image %q", fake.consoleRuns, defaultConsoleEntry.Image)
+				if fake.consoleRuns != defaultConsoleImg {
+					t.Errorf("console image = %q, want OCI image %q", fake.consoleRuns, defaultConsoleImg)
 				}
 				return
 			}
@@ -1362,14 +1355,7 @@ func TestAnOrchestratorThatFailsWithoutTellingThatItUninstallsStopsTheRegistrysI
 	}
 	done := make(chan error, 1)
 	go func() {
-		zotPin := clusterdir.ZotState{
-			Version: "v2.1.15",
-			SHA256: map[string]string{
-				"amd64": "4a969bbef9351e840f513d8274d3bd7f9aa3b219225e17ac21e330c9d1b64246",
-				"arm64": "976fa96494954eb4d0557953878a5d6218a1736b17420856862141a8584da8ef",
-			},
-		}
-		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node, modelNode(node), pki, zotPin)
+		_, _, err := install(t.Context(), tui.New(io.Discard, tui.Options{}), failsOnceStarted{}, host, node, modelNode(node), pki, "v2.1.23")
 		done <- err
 	}()
 	select {

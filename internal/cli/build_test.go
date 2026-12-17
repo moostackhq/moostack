@@ -2,8 +2,6 @@ package cli
 
 import (
 	"archive/tar"
-	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -21,8 +19,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 
-	"github.com/moostackhq/moostack/internal/buildinfo"
-	"github.com/moostackhq/moostack/internal/catalog"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/registry"
 )
@@ -270,30 +266,42 @@ func TestDeployRemoveDeletesTheImagesOfEveryContainer(t *testing.T) {
 	}
 }
 
-func TestARailpackWithoutAPinnedFrontendIsRefused(t *testing.T) {
+func TestRailpackMissingOrInvalidVersionIsRefused(t *testing.T) {
 	c, home := deployingProd(t)
 	docker, _ := fakeDocker(t)
-	railpack := filepath.Join(t.TempDir(), "railpack")
-	os.WriteFile(railpack, []byte("#!/bin/sh\necho 'railpack 0.44.0'\n"), 0o755)
 	app := t.TempDir()
 	writeApp(t, app, "name: web\ncontainers: {web: {build: {railpack: .}, port: 80}}\n")
 	t.Chdir(app)
 	var out strings.Builder
 	env := fakeEnvFor(c, home, nil)
-	env.Stdout, env.Stderr, env.Docker, env.Railpack = &out, &out, docker, railpack
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-	if err == nil || !strings.Contains(err.Error(), "railpack is 0.44.0") || !strings.Contains(err.Error(), "0.43.0") || !strings.Contains(err.Error(), "mooctl catalog update") {
-		t.Errorf("deploy = %v\n%s", err, out.String())
-	}
+	env.Stdout, env.Stderr, env.Docker = &out, &out, docker
 
 	env.Railpack = filepath.Join(t.TempDir(), "missing-railpack")
-	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
 	if err == nil || !strings.Contains(err.Error(), "which builds apps whose app.yaml says railpack") || !strings.Contains(err.Error(), "; install it from https://railpack.com") {
 		t.Errorf("missing railpack deploy = %v", err)
 	}
+
+	badRailpack := filepath.Join(t.TempDir(), "railpack-bad")
+	os.WriteFile(badRailpack, []byte("#!/bin/sh\necho 'railpack unknown'\n"), 0o755)
+	env.Railpack = badRailpack
+	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	if err == nil || !strings.Contains(err.Error(), "printed no version") {
+		t.Errorf("bad railpack version deploy = %v", err)
+	}
+
+	for _, badOut := range []string{"railpack 0.44.0+build1", "railpack 0.44.0;id", "railpack 0.44.0/" + strings.Repeat("a", 130)} {
+		badTag := filepath.Join(t.TempDir(), "railpack-badtag")
+		os.WriteFile(badTag, []byte("#!/bin/sh\necho '"+badOut+"'\n"), 0o755)
+		env.Railpack = badTag
+		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+		if err == nil || !strings.Contains(err.Error(), "returned invalid version") {
+			t.Errorf("railpack %q deploy = %v, want returned invalid version", badOut, err)
+		}
+	}
 }
 
-func TestRailpackFrontendResolvedFromActiveCatalog(t *testing.T) {
+func TestRailpackFrontendDerivedFromLocalRailpackVersion(t *testing.T) {
 	c, home := deployingProd(t)
 	dockerDir := t.TempDir()
 	for _, arch := range []string{"amd64", "arm64"} {
@@ -324,9 +332,23 @@ esac
 		t.Fatal(err)
 	}
 
-	railpack := filepath.Join(t.TempDir(), "railpack")
-	rpScript := `#!/bin/sh
-if [ "$1" = --version ]; then echo 'railpack 0.44.0'; exit 0; fi
+	app := t.TempDir()
+	writeApp(t, app, "name: web\ncontainers: {web: {build: {railpack: .}, port: 80}}\n")
+	t.Chdir(app)
+
+	for _, tc := range []struct {
+		versionOut string
+		wantImage  string
+	}{
+		{"railpack 0.44.0", "ghcr.io/railwayapp/railpack-frontend:v0.44.0"},
+		{"railpack v0.44.0", "ghcr.io/railwayapp/railpack-frontend:v0.44.0"},
+		{"railpack 0.44.0-rc.1", "ghcr.io/railwayapp/railpack-frontend:v0.44.0-rc.1"},
+	} {
+		t.Run(tc.versionOut, func(t *testing.T) {
+			_ = os.Remove(filepath.Join(dockerDir, "build-args"))
+			railpack := filepath.Join(t.TempDir(), "railpack")
+			rpScript := `#!/bin/sh
+if [ "$1" = --version ]; then echo '` + tc.versionOut + `'; exit 0; fi
 if [ "$1" = prepare ]; then
 	while [ $# -gt 0 ]; do
 		case "$1" in
@@ -339,96 +361,21 @@ if [ "$1" = prepare ]; then
 fi
 exit 1
 `
-	if err := os.WriteFile(railpack, []byte(rpScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+			if err := os.WriteFile(railpack, []byte(rpScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
 
-	app := t.TempDir()
-	writeApp(t, app, "name: web\ncontainers: {web: {build: {railpack: .}, port: 80}}\n")
-	t.Chdir(app)
-
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	trusted := map[string]ed25519.PublicKey{"k1": pub}
-	wantImage := "ghcr.io/railwayapp/railpack-frontend:v0.44.0@sha256:" + strings.Repeat("e", 64)
-
-	catDir := filepath.Join(home, ".cache", "moostack")
-	if err := os.MkdirAll(catDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rawCompat, sigCompat := makeCLITestCatalog(t, 2, "2026-12-17T00:00:00Z", "k1", priv, func(cat *catalog.Catalog) {
-		cat.Components.RailpackFrontend.Versions["0.44.0"] = catalog.ImageVersion{
-			Compat: catalog.Compat{MinMooctl: "v0.1.0", ManifestSchema: 1},
-			Image:  wantImage,
-		}
-	})
-	if err := os.WriteFile(filepath.Join(catDir, "catalog.json"), rawCompat, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(catDir, "catalog.json.sig"), sigCompat, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	info := buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}
-	var out strings.Builder
-	env := fakeEnvFor(c, home, nil)
-	env.Stdout, env.Stderr, env.Docker, env.Railpack = &out, &out, docker, railpack
-	env.BuildInfo = &info
-	env.CatalogKeys = trusted
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
-		t.Fatalf("deploy with cached catalog 0.44.0 = %v\n%s", err, out.String())
-	}
-	argsData, err := os.ReadFile(filepath.Join(dockerDir, "build-args"))
-	if err != nil || !strings.Contains(string(argsData), "BUILDKIT_SYNTAX="+wantImage) {
-		t.Fatalf("docker build-args = %q (err=%v), want BUILDKIT_SYNTAX=%s", string(argsData), err, wantImage)
-	}
-
-	rawIncompat, sigIncompat := makeCLITestCatalog(t, 3, "2026-12-18T00:00:00Z", "k1", priv, func(cat *catalog.Catalog) {
-		cat.Components.RailpackFrontend.Versions["0.44.0"] = catalog.ImageVersion{
-			Compat: catalog.Compat{MinMooctl: "v0.2.0", ManifestSchema: 1},
-			Image:  wantImage,
-		}
-	})
-	if err := os.WriteFile(filepath.Join(catDir, "catalog.json"), rawIncompat, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(catDir, "catalog.json.sig"), sigIncompat, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	out.Reset()
-	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-	if err == nil || !strings.Contains(err.Error(), "upgrade mooctl") {
-		t.Fatalf("deploy with incompatible railpack_frontend = %v, want upgrade mooctl error", err)
-	}
-
-	if err := os.WriteFile(filepath.Join(catDir, "catalog.json"), append(rawIncompat, ' '), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	out.Reset()
-	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-	if err == nil || !strings.Contains(err.Error(), "mooctl catalog update") {
-		t.Fatalf("deploy with tampered catalog cache = %v, want fail-closed tamper error", err)
-	}
-
-	rawNoCompat, sigNoCompat := makeCLITestCatalog(t, 4, "2026-12-19T00:00:00Z", "k1", priv, func(cat *catalog.Catalog) {
-		v := cat.Components.RailpackFrontend.Versions["0.43.0"]
-		v.ManifestSchema = 2
-		cat.Components.RailpackFrontend.Versions["0.43.0"] = v
-	})
-	if err := os.WriteFile(filepath.Join(catDir, "catalog.json"), rawNoCompat, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(catDir, "catalog.json.sig"), sigNoCompat, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	env.CatalogURL = "http://127.0.0.1:1"
-	env.CatalogURLSet = true
-	out.Reset()
-	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-	if err == nil || !strings.Contains(err.Error(), "no compatible Railpack frontend") || !strings.Contains(err.Error(), "mooctl catalog update") {
-		t.Fatalf("deploy with 0 compatible railpack frontends = %v", err)
+			var out strings.Builder
+			env := fakeEnvFor(c, home, nil)
+			env.Stdout, env.Stderr, env.Docker, env.Railpack = &out, &out, docker, railpack
+			if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+				t.Fatalf("deploy with %q = %v\n%s", tc.versionOut, err, out.String())
+			}
+			argsData, err := os.ReadFile(filepath.Join(dockerDir, "build-args"))
+			if err != nil || !strings.Contains(string(argsData), "BUILDKIT_SYNTAX="+tc.wantImage) {
+				t.Fatalf("docker build-args = %q (err=%v), want BUILDKIT_SYNTAX=%s", string(argsData), err, tc.wantImage)
+			}
+		})
 	}
 }
 

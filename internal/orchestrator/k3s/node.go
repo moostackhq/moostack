@@ -366,52 +366,21 @@ func k3sBinaryAsset(arch string) (string, error) {
 	}
 }
 
-func isValidK3sVersion(v string) bool {
-	if len(v) == 0 || len(v) > 128 || strings.Contains(v, "..") {
-		return false
-	}
-	c0 := v[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')) {
-		return false
-	}
-	for i := 0; i < len(v); i++ {
-		c := v[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '+') {
-			return false
-		}
-	}
-	return true
-}
-
 func installScript(c Cluster, arch string, r role) (string, error) {
-	if !isValidK3sVersion(c.Version) {
+	if !model.IsValidVersion(c.Version) {
 		return "", fmt.Errorf("k3s version %q is invalid", c.Version)
 	}
-	if !isSHA256Hex(c.InstallScriptSHA256) {
-		return "", fmt.Errorf("mooctl has no valid install script checksum for k3s %s", c.Version)
-	}
-	asset, err := k3sBinaryAsset(arch)
-	if err != nil {
+	if _, err := k3sBinaryAsset(arch); err != nil {
 		return "", err
 	}
-	binSum := c.BinarySHA256[arch]
-	if !isSHA256Hex(binSum) {
-		return "", fmt.Errorf("mooctl has no valid %s binary checksum for k3s %s", arch, c.Version)
-	}
-	scriptURL := "https://raw.githubusercontent.com/k3s-io/k3s/" + c.Version + "/install.sh"
-	binaryURL := "https://github.com/k3s-io/k3s/releases/download/" + strings.ReplaceAll(url.PathEscape(c.Version), "+", "%2B") + "/" + asset
+	scriptURL := "https://raw.githubusercontent.com/k3s-io/k3s/" + strings.ReplaceAll(url.PathEscape(c.Version), "+", "%2B") + "/install.sh"
 	return fmt.Sprintf(`set -e
 script=$(mktemp)
-trap 'rm -f "$script" %[8]s' EXIT
+trap 'rm -f "$script"' EXIT
 trap 'exit 143' INT TERM
 curl -sfL --retry 3 %[1]s -o "$script" %[2]s
-echo "%[3]s  $script" | sha256sum -c --quiet
-curl -sfL --retry 3 %[1]s -o %[8]s %[4]s
-echo "%[5]s  %[8]s" | sha256sum -c --quiet
-chmod 755 %[8]s
-mv %[8]s /usr/local/bin/k3s
-INSTALL_K3S_SKIP_DOWNLOAD=binary INSTALL_K3S_VERSION=%[6]s INSTALL_K3S_EXEC=%[7]s INSTALL_K3S_SKIP_START=%[9]t sh "$script"`,
-		downloadLimits, shellQuote(scriptURL), c.InstallScriptSHA256, shellQuote(binaryURL), binSum, shellQuote(c.Version), r.exec, k3sDownloadFile, !r.controlPlane), nil
+INSTALL_K3S_VERSION=%[3]s INSTALL_K3S_EXEC=%[4]s INSTALL_K3S_SKIP_START=%[5]t sh "$script"`,
+		downloadLimits, shellQuote(scriptURL), shellQuote(c.Version), r.exec, !r.controlPlane), nil
 }
 
 const downloadedScript = `i=0
@@ -488,7 +457,7 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 		files = append(files,
 			file{autoDeployFile(manifestSystem), systemObjects(n.PrivateAddress)},
 			file{autoDeployFile(manifestTraefikConfig), traefikConfig()},
-			file{autoDeployFile(manifestCertManager), certManager(c.CertManager)},
+			file{autoDeployFile(manifestCertManager), certManager(c.CertManagerVersion)},
 			file{autoDeployFile(manifestIssuer), issuerManifest(c, public(n.PublicAddress))},
 			file{autoDeployFile(manifestAddresses), addressObjects(c, n.PublicAddress, nil)},
 		)
@@ -565,15 +534,12 @@ func (b *Backend) preflight(ctx context.Context, host orchestrator.Host, want or
 		return model.Node{}, err
 	}
 	c := b.clusterSnapshot()
-	if !isValidK3sVersion(c.Version) {
+	if !model.IsValidVersion(c.Version) {
 		return model.Node{}, fmt.Errorf("k3s version %q is invalid", c.Version)
 	}
-	if !isSHA256Hex(c.InstallScriptSHA256) {
-		return model.Node{}, fmt.Errorf("mooctl has no valid install script checksum for k3s %s", c.Version)
-	}
 	if want.ControlPlane {
-		if err := c.CertManager.Validate(); err != nil {
-			return model.Node{}, err
+		if !model.IsValidVersion(c.CertManagerVersion) {
+			return model.Node{}, fmt.Errorf("cert-manager version %q is invalid", c.CertManagerVersion)
 		}
 	}
 	out, err := host.Run(ctx, factsScript, nil)
@@ -683,8 +649,8 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 		return errNoControlPlane
 	}
 	if n.ControlPlane {
-		if err := c.CertManager.Validate(); err != nil {
-			return err
+		if !model.IsValidVersion(c.CertManagerVersion) {
+			return fmt.Errorf("cert-manager version %q is invalid", c.CertManagerVersion)
 		}
 	}
 	script, err := installScript(c, n.Architecture, r)

@@ -2408,7 +2408,6 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		wantMetrics := model.ClusterFeatures{
 			MetricsServer:        true,
 			MetricsServerVersion: "v0.9.0",
-			MetricsServerImage:   "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0",
 		}
 		if !o.Capabilities().MetricsServer {
 			told := false
@@ -2426,9 +2425,11 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 			}
 		})
 
-		toldUnpinned := false
-		if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0"}, func(orchestrator.Progress) { toldUnpinned = true }); err == nil || toldUnpinned {
-			t.Errorf("ReconcileFeatures(unpinned image) = %v (told=%t), want refusal without telling", err, toldUnpinned)
+		for _, badVer := range []string{"", "v0.9.0+bad"} {
+			toldInvalid := false
+			if err := o.ReconcileFeatures(within(t), model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: badVer}, func(orchestrator.Progress) { toldInvalid = true }); err == nil || toldInvalid {
+				t.Errorf("ReconcileFeatures(invalid version %q) = %v (told=%t), want refusal without telling", badVer, err, toldInvalid)
+			}
 		}
 
 		var enableEvents []orchestrator.Progress
@@ -2442,7 +2443,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err != nil {
 			t.Fatalf("ClusterState after enable: %v", err)
 		}
-		if !st.Features.MetricsServer || st.Features.MetricsServerVersion != wantMetrics.MetricsServerVersion || st.Features.MetricsServerImage != wantMetrics.MetricsServerImage {
+		if !st.Features.MetricsServer || st.Features.MetricsServerVersion != wantMetrics.MetricsServerVersion {
 			t.Errorf("ClusterState().Features = %+v, want %+v", st.Features, wantMetrics)
 		}
 		if err := o.ReconcileFeatures(within(t), wantMetrics, func(orchestrator.Progress) {}); err != nil {
@@ -2460,7 +2461,7 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if err != nil {
 			t.Fatalf("ClusterState after disable: %v", err)
 		}
-		if st.Features.MetricsServer || st.Features.MetricsServerVersion != "" || st.Features.MetricsServerImage != "" {
+		if st.Features.MetricsServer || st.Features.MetricsServerVersion != "" {
 			t.Errorf("ClusterState().Features = %+v after disable, want zero", st.Features)
 		}
 		toldRedisable := false
@@ -2587,9 +2588,13 @@ func Contract(t *testing.T, cluster func(t *testing.T) Cluster) {
 		if slices.Contains(o.Capabilities().StorageBackends, "hetzner") {
 			badHetzner := []model.StorageConfig{
 				{Default: "hetzner", Backends: []model.StorageBackend{{Name: "local"}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4"}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "btrfs", Credentials: map[string]string{"token": "tok"}}}},
-				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", CA: "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", Credentials: map[string]string{"token": "tok"}}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0"}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "btrfs", Version: "v2.25.0", Credentials: map[string]string{"token": "tok"}}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", CA: "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", Credentials: map[string]string{"token": "tok"}}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "", Credentials: map[string]string{"token": "tok"}}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0+bad", Credentials: map[string]string{"token": "tok"}}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "http://127.0.0.1:8080", Credentials: map[string]string{"token": "tok"}}}},
+				{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://api.example.test", CA: "not-a-pem", Credentials: map[string]string{"token": "tok"}}}},
 			}
 			for _, cfg := range badHetzner {
 				told := false

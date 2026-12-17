@@ -15,19 +15,11 @@ import (
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
-const (
-	testZotVersion = "v2.1.23"
-	testZotAMD64   = "8a6e77686bc0e7751766c49828cff6c66b115c854d350c9d936b855463f6c973"
-	testZotARM64   = "931d687899cc4b1fcad4c026d2792df6132e6de1b2f329aa730dccee14ec0395"
-)
+const testZotVersion = "v2.1.23"
 
 func mustZotScript(t testing.TB, arch string, private netip.Addr) string {
 	t.Helper()
-	sum := testZotAMD64
-	if arch == "arm64" {
-		sum = testZotARM64
-	}
-	script, err := registry.ZotScript(testZotVersion, arch, sum, private)
+	script, err := registry.ZotScript(testZotVersion, arch, private)
 	if err != nil {
 		t.Fatalf("ZotScript(%q, %q): %v", testZotVersion, arch, err)
 	}
@@ -123,67 +115,29 @@ func TestZotsInstallStartsWithItsDownload(t *testing.T) {
 	}
 }
 
-func TestZotScriptUsesResolvedPinAndRefusesInvalidPins(t *testing.T) {
-	customSum := strings.Repeat("a", 64)
-	got, err := registry.ZotScript("v2.2.0+rc1", "arm64", customSum, netip.MustParseAddr("10.0.0.2"))
+func TestZotScriptUsesVersionAndRefusesInvalidInputs(t *testing.T) {
+	got, err := registry.ZotScript("v2.2.0+rc1", "arm64", netip.MustParseAddr("10.0.0.2"))
 	if err != nil {
 		t.Fatalf("ZotScript(custom): %v", err)
 	}
-	for _, want := range []string{
-		"https://github.com/project-zot/zot/releases/download/v2.2.0%2Brc1/zot-linux-arm64-minimal",
-		customSum + "  /usr/local/bin/zot.download",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("custom ZotScript missing %q:\n%s", want, got)
-		}
+	wantURL := "https://github.com/project-zot/zot/releases/download/v2.2.0%2Brc1/zot-linux-arm64-minimal"
+	if !strings.Contains(got, wantURL) {
+		t.Errorf("custom ZotScript missing %q:\n%s", wantURL, got)
+	}
+	if strings.Contains(got, "sha256sum") {
+		t.Errorf("ZotScript should not run sha256sum:\n%s", got)
 	}
 	for name, call := range map[string]func() (string, error){
-		"empty version":         func() (string, error) { return registry.ZotScript("", "amd64", customSum, netip.MustParseAddr("10.0.0.2")) },
-		"bad version":           func() (string, error) { return registry.ZotScript("v2.1.23;id", "amd64", customSum, netip.MustParseAddr("10.0.0.2")) },
-		"unsupported arch":      func() (string, error) { return registry.ZotScript("v2.1.23", "riscv64", customSum, netip.MustParseAddr("10.0.0.2")) },
-		"bad sha256":            func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", "deadbeef", netip.MustParseAddr("10.0.0.2")) },
-		"invalid addr":          func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", customSum, netip.Addr{}) },
-		"unspecified v4":        func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", customSum, netip.MustParseAddr("0.0.0.0")) },
-		"unspecified v6":        func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", customSum, netip.MustParseAddr("::")) },
-		"unspecified v4-mapped": func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", customSum, netip.MustParseAddr("::ffff:0.0.0.0")) },
+		"empty version":         func() (string, error) { return registry.ZotScript("", "amd64", netip.MustParseAddr("10.0.0.2")) },
+		"bad version":           func() (string, error) { return registry.ZotScript("v2.1.23;id", "amd64", netip.MustParseAddr("10.0.0.2")) },
+		"unsupported arch":      func() (string, error) { return registry.ZotScript("v2.1.23", "riscv64", netip.MustParseAddr("10.0.0.2")) },
+		"invalid addr":          func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", netip.Addr{}) },
+		"unspecified v4":        func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", netip.MustParseAddr("0.0.0.0")) },
+		"unspecified v6":        func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", netip.MustParseAddr("::")) },
+		"unspecified v4-mapped": func() (string, error) { return registry.ZotScript("v2.1.23", "amd64", netip.MustParseAddr("::ffff:0.0.0.0")) },
 	} {
 		if _, err := call(); err == nil {
 			t.Errorf("ZotScript(%s) succeeded, want error", name)
-		}
-	}
-}
-
-func TestZotScriptFailsClosedOnChecksumMismatch(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	binDir := filepath.Join(root, "fake")
-	if err := os.MkdirAll(filepath.Join(root, "usr", "local", "bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fakeCurl := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf 'tampered-zot-binary' > \"$out\"\n"
-	if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(fakeCurl), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte("#!/bin/sh\necho systemctl-called >&2\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	script := mustZotScript(t, "amd64", netip.MustParseAddr("10.0.0.2"))
-	script = regexp.MustCompile(`(^|[\s'"])(/usr/local/bin/|/etc/)`).ReplaceAllString(script, "${1}"+root+"${2}")
-	cmd := exec.Command("sh", "-c", script)
-	cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin"}
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("ZotScript succeeded on tampered binary:\n%s", out)
-	}
-	if strings.Contains(string(out), "systemctl-called") {
-		t.Errorf("systemctl was invoked after checksum mismatch:\n%s", out)
-	}
-	for _, p := range []string{"/usr/local/bin/zot", "/usr/local/bin/zot.download"} {
-		if _, err := os.Stat(filepath.Join(root, p)); err == nil {
-			t.Errorf("%s exists after checksum mismatch", p)
 		}
 	}
 }
@@ -345,18 +299,18 @@ func TestZotUninstallRemovesPKIDirectory(t *testing.T) {
 }
 
 func FuzzZotScript(f *testing.F) {
-	f.Add(testZotVersion, "amd64", testZotAMD64, "10.0.1.2")
-	f.Add("v2.1.23+rc1", "arm64", testZotARM64, "::ffff:10.0.1.2")
-	f.Add("v2.1.23", "amd64", testZotAMD64, "fd00::1")
-	f.Add("v2.1.23", "amd64", testZotAMD64, "fe80::1%eth0;id")
-	f.Add("v2.1.23;id", "amd64", testZotAMD64, "10.0.1.2")
-	f.Add("v2.1.23", "amd64", testZotAMD64, "0.0.0.0")
-	f.Fuzz(func(t *testing.T, version, arch, sum, ipStr string) {
+	f.Add(testZotVersion, "amd64", "10.0.1.2")
+	f.Add("v2.1.23+rc1", "arm64", "::ffff:10.0.1.2")
+	f.Add("v2.1.23", "amd64", "fd00::1")
+	f.Add("v2.1.23", "amd64", "fe80::1%eth0;id")
+	f.Add("v2.1.23;id", "amd64", "10.0.1.2")
+	f.Add("v2.1.23", "amd64", "0.0.0.0")
+	f.Fuzz(func(t *testing.T, version, arch, ipStr string) {
 		addr, err := netip.ParseAddr(ipStr)
 		if err != nil {
 			return
 		}
-		script, err := registry.ZotScript(version, arch, sum, addr)
+		script, err := registry.ZotScript(version, arch, addr)
 		if err != nil {
 			return
 		}
@@ -383,4 +337,58 @@ func FuzzZotScript(f *testing.F) {
 			t.Errorf("http.address = %v, want %q", got, want)
 		}
 	})
+}
+
+func TestZotScriptRealShellFailureAndTrapCleanup(t *testing.T) {
+	t.Parallel()
+	for _, badVer := range []string{"../evil", "v2..1", "v2/1", "v2?x=1", "v2#frag"} {
+		if _, err := registry.ZotScript(badVer, "amd64", netip.MustParseAddr("10.0.0.2")); err == nil {
+			t.Errorf("ZotScript(%q) succeeded, want refusal", badVer)
+		}
+	}
+	script, err := registry.ZotScript("v2.1.23+rc1", "amd64", netip.MustParseAddr("10.0.0.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(filepath.Join(root, "usr/local/bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	curlLog := filepath.Join(root, "curl.log")
+	systemctlLog := filepath.Join(root, "systemctl.log")
+	curlScript := "#!/bin/sh\necho \"$@\" > " + curlLog + "\nfor a in \"$@\"; do if [ \"$prev\" = -o ]; then echo partial > \"$a\"; fi; prev=\"$a\"; done\nexit 22\n"
+	if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(curlScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte("#!/bin/sh\necho \"$@\" > "+systemctlLog+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rewritten := strings.ReplaceAll(script, "/usr/local/bin/zot", filepath.Join(root, "usr/local/bin/zot"))
+	rewritten = strings.ReplaceAll(rewritten, "/etc/moostack", filepath.Join(root, "etc/moostack"))
+	rewritten = strings.ReplaceAll(rewritten, "/etc/systemd/system", filepath.Join(root, "etc/systemd/system"))
+	cmd := exec.Command("sh", "-c", rewritten)
+	cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin"}
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("ZotScript with failing curl succeeded:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "usr/local/bin/zot.download")); !os.IsNotExist(err) {
+		t.Errorf("zot.download remained after failed curl: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "usr/local/bin/zot")); !os.IsNotExist(err) {
+		t.Errorf("zot binary created after failed curl: err=%v", err)
+	}
+	if _, err := os.Stat(systemctlLog); !os.IsNotExist(err) {
+		t.Errorf("systemctl was called despite failed curl")
+	}
+	logged, err := os.ReadFile(curlLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logged), "https://github.com/project-zot/zot/releases/download/v2.1.23%2Brc1/zot-linux-amd64-minimal") {
+		t.Errorf("curl args = %q, want %%2B-escaped release URL", string(logged))
+	}
 }

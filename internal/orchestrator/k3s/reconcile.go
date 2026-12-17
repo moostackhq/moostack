@@ -37,7 +37,7 @@ func (b *Backend) Capabilities() orchestrator.Capabilities {
 func (b *Backend) clusterSnapshot() Cluster {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.cluster.clone()
+	return b.cluster
 }
 
 func (b *Backend) setACME(acme model.ACMEConfig) {
@@ -71,14 +71,13 @@ func (b *Backend) clusterState(ctx context.Context) (model.ClusterState, error) 
 		state.Storage = append(state.Storage, hetzner)
 	}
 
-	metricsReady, metricsVersion, metricsImage, err := a.readMetricsServer(ctx)
+	metricsReady, metricsVersion, err := a.readMetricsServer(ctx)
 	if err != nil {
 		return model.ClusterState{}, err
 	}
 	state.Features = model.ClusterFeatures{
 		MetricsServer:        metricsReady,
 		MetricsServerVersion: metricsVersion,
-		MetricsServerImage:   metricsImage,
 	}
 
 	acme, err := a.readACME(ctx)
@@ -102,35 +101,43 @@ func (b *Backend) clusterState(ctx context.Context) (model.ClusterState, error) 
 	return state, nil
 }
 
-func (a *api) readMetricsServer(ctx context.Context) (ready bool, version, image string, err error) {
+const metricsServerImageRepo = "registry.k8s.io/metrics-server/metrics-server"
+
+func metricsServerImage(version string) string {
+	return metricsServerImageRepo + ":" + version
+}
+
+func (a *api) readMetricsServer(ctx context.Context) (ready bool, version string, err error) {
 	dep, err := a.client.AppsV1().Deployments(metricsServerNamespace).Get(ctx, metricsServerName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return false, "", "", nil
+		return false, "", nil
 	}
 	if err != nil {
-		return false, "", "", fmt.Errorf("reading %s deployment: %w", metricsServerName, err)
+		return false, "", fmt.Errorf("reading %s deployment: %w", metricsServerName, err)
 	}
 	if !ownedByFeature(dep, metricsServerName) || dep.DeletionTimestamp != nil || dep.Status.AvailableReplicas < 1 {
-		return false, "", "", nil
+		return false, "", nil
 	}
 	if waiting, rollErr := deploymentRollingOut(*dep); rollErr != nil || waiting != "" {
-		return false, "", "", nil
+		return false, "", nil
 	}
 	apiSvc, err := a.dynamic.Resource(apiServices).Get(ctx, metricsAPIServiceName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return false, "", "", nil
+		return false, "", nil
 	}
 	if err != nil {
-		return false, "", "", fmt.Errorf("reading %s APIService: %w", metricsAPIServiceName, err)
+		return false, "", fmt.Errorf("reading %s APIService: %w", metricsAPIServiceName, err)
 	}
 	if !ownedByFeature(apiSvc, metricsServerName) || apiSvc.GetDeletionTimestamp() != nil || !conditionIs(apiSvc, "Available", "True") {
-		return false, "", "", nil
+		return false, "", nil
 	}
-	var img string
+	ver := ""
 	if len(dep.Spec.Template.Spec.Containers) > 0 {
-		img = dep.Spec.Template.Spec.Containers[0].Image
+		if imgTag, ok := strings.CutPrefix(dep.Spec.Template.Spec.Containers[0].Image, metricsServerImageRepo+":"); ok && model.IsOCITag(imgTag) && labelSafeVersion(imgTag) == versionOf(dep) {
+			ver = imgTag
+		}
 	}
-	return true, versionOf(dep), img, nil
+	return true, ver, nil
 }
 
 func (a *api) readACME(ctx context.Context) (model.ACMEConfig, error) {
@@ -372,14 +379,14 @@ func (b *Backend) ReconcileFeatures(ctx context.Context, want model.ClusterFeatu
 
 func (b *Backend) reconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(orchestrator.Progress)) error {
 	if want.MetricsServer {
-		if !isDigestImageRef(want.MetricsServerImage) {
-			return fmt.Errorf("metrics-server image %q must be pinned with @sha256:<64hex>", want.MetricsServerImage)
+		if !model.IsOCITag(want.MetricsServerVersion) {
+			return fmt.Errorf("metrics-server version %q is invalid", want.MetricsServerVersion)
 		}
 		a, err := b.connect(ctx)
 		if err != nil {
 			return err
 		}
-		return a.enableMetricsServer(ctx, want.MetricsServerVersion, want.MetricsServerImage, tell)
+		return a.enableMetricsServer(ctx, want.MetricsServerVersion, tell)
 	}
 	a, err := b.connect(ctx)
 	if err != nil {
@@ -388,14 +395,14 @@ func (b *Backend) reconcileFeatures(ctx context.Context, want model.ClusterFeatu
 	return a.disableMetricsServer(ctx, tell)
 }
 
-func (a *api) enableMetricsServer(ctx context.Context, version, image string, tell func(orchestrator.Progress)) error {
+func (a *api) enableMetricsServer(ctx context.Context, version string, tell func(orchestrator.Progress)) error {
 	tell(orchestrator.Progress{Step: orchestrator.Applying})
 
 	before, _, err := a.readMetricsServerRecord(ctx)
 	if err != nil {
 		return err
 	}
-	objs := metricsServerObjects(version, image)
+	objs := metricsServerObjects(version)
 	planned := make([]clusterEntry, 0, len(objs))
 	for _, o := range objs {
 		planned = append(planned, clusterEntryOf(o))
@@ -500,7 +507,7 @@ func (a *api) enableMetricsServer(ctx context.Context, version, image string, te
 }
 
 func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.Progress)) error {
-	objs := metricsServerObjects("", "")
+	objs := metricsServerObjects("")
 	apiSvcObj := objs[len(objs)-1]
 	restObjs := objs[:len(objs)-1]
 
@@ -805,7 +812,7 @@ func (a *api) deleteRecordedOwned(ctx context.Context, entry clusterEntry, owned
 	return a.deleteLiveObject(ctx, r, entry.name, owned)
 }
 
-func metricsServerObjects(version, image string) []*unstructured.Unstructured {
+func metricsServerObjects(version string) []*unstructured.Unstructured {
 	labels := func() map[string]any {
 		return versionedFeatureLabels(partMetricsServer, metricsServerName, version)
 	}
@@ -975,7 +982,7 @@ func metricsServerObjects(version, image string) []*unstructured.Unstructured {
 						"containers": []any{
 							map[string]any{
 								"name":            metricsServerName,
-								"image":           image,
+								"image":           metricsServerImage(version),
 								"imagePullPolicy": "IfNotPresent",
 								"args": []any{
 									"--cert-dir=/tmp",

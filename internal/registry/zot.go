@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/moostackhq/moostack/internal/catalog"
+	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/sshclient"
 )
 
@@ -32,15 +32,12 @@ const (
 
 const downloadLimits = "--max-time 600 --speed-limit 10240 --speed-time 60"
 
-func ZotScript(version, arch, sha256sum string, private netip.Addr) (string, error) {
-	if !catalog.IsVersionKey(version) {
+func ZotScript(version, arch string, private netip.Addr) (string, error) {
+	if !defaults.IsValidVersion(version) {
 		return "", fmt.Errorf("zot version %q is invalid", version)
 	}
 	if arch != "amd64" && arch != "arm64" {
 		return "", fmt.Errorf("zot architecture %q is unsupported (expected amd64 or arm64)", arch)
-	}
-	if !catalog.IsSHA256Hex(sha256sum) {
-		return "", fmt.Errorf("zot sha256 for %s %q must be 64 lowercase hex characters", arch, sha256sum)
 	}
 	if !private.IsValid() {
 		return "", errors.New("zot private address is invalid")
@@ -128,28 +125,27 @@ WantedBy=multi-user.target
 	return fmt.Sprintf(`set -e
 trap 'rm -f /usr/local/bin/zot.download' EXIT
 trap 'exit 143' INT TERM
-curl -sfL --retry 3 %[7]s -o /usr/local/bin/zot.download %[1]s
-echo '%[2]s  /usr/local/bin/zot.download' | sha256sum -c --quiet
+curl -sfL --retry 3 %[6]s -o /usr/local/bin/zot.download %[1]s
 chmod 755 /usr/local/bin/zot.download
 mv /usr/local/bin/zot.download /usr/local/bin/zot
 mkdir -p /etc/moostack
 chmod 755 /etc/moostack
-cat > %[8]s <<'EOF'
-%[3]s
+cat > %[7]s <<'EOF'
+%[2]s
 EOF
-chmod 644 %[8]s
-cat > /etc/systemd/system/%[4]s <<'EOF'
-%[5]sEOF
+chmod 644 %[7]s
+cat > /etc/systemd/system/%[3]s <<'EOF'
+%[4]sEOF
 systemctl daemon-reload
-systemctl enable %[4]s
-systemctl restart %[4]s
+systemctl enable %[3]s
+systemctl restart %[3]s
 for i in $(seq 60); do
-	curl -sf --max-time 2 -o /dev/null --cacert %[9]s --cert %[10]s --key %[11]s %[6]s && exit 0
+	curl -sf --max-time 2 -o /dev/null --cacert %[8]s --cert %[9]s --key %[10]s %[5]s && exit 0
 	sleep 1
 done
-echo %[12]s >&2
-journalctl -u %[4]s -n 20 --no-pager >&2
-exit 1`, sshclient.ShellQuote(zotURL), sha256sum, config, zotUnit, unit, probeURL, downloadLimits, zotConfig, ZotCACert, ZotNodeCert, ZotNodeKey, errMsg), nil
+echo %[11]s >&2
+journalctl -u %[3]s -n 20 --no-pager >&2
+exit 1`, sshclient.ShellQuote(zotURL), config, zotUnit, unit, probeURL, downloadLimits, zotConfig, ZotCACert, ZotNodeCert, ZotNodeKey, errMsg), nil
 }
 
 const ZotUninstallScript = `for i in $(seq 60); do

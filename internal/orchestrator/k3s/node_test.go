@@ -51,58 +51,20 @@ import (
 
 const (
 	version                  = "v1.37.2+k3s1"
-	testInstallScriptSHA256  = "ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b"
-	testK3sAMD64SHA256       = "265b3ee6a3198ef14033c63ef46cbb32370d83795199fb6d1b01f21575eddbda"
-	testK3sARM64SHA256       = "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b"
+	testCertManagerVersion   = "v1.21.3"
 	testMetricsServerVersion = "v0.9.0"
-	testMetricsServerImage   = "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"
+	testMetricsServerImage   = "registry.k8s.io/metrics-server/metrics-server:v0.9.0"
 	testHCloudCSIVersion     = "v2.25.0"
 )
 
 const joinToken = "K10agent::node:token"
 
-func testCertManagerPin() k3s.CertManagerPin {
-	return k3s.CertManagerPin{
-		Version:         "v1.21.3",
-		Chart:           "oci://quay.io/jetstack/charts/cert-manager@sha256:e482675aec32862d323a9218293ff7de81192337998615e4378c56498473f240",
-		Controller:      "sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc",
-		Webhook:         "sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458",
-		CAInjector:      "sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f",
-		ACMESolver:      "sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7",
-		StartupAPICheck: "sha256:1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1",
-	}
-}
-
-func testBinarySHA256() map[string]string {
-	return map[string]string{
-		"amd64": testK3sAMD64SHA256,
-		"arm64": testK3sARM64SHA256,
-	}
-}
-
-func testHCloudImages() map[string]string {
-	return map[string]string{
-		"driver":                "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:feecb2cbead3cb0cc82ce7a046ddd7a1aa574319dce17edc71c5f74273fdd3b1",
-		"attacher":              "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:b398d0f5a30202b5261412023b24057bc5a493d8b2b5dad25ebf5c89966e1559",
-		"provisioner":           "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:9e76a2c599ffd7a66f08feeb62ddec61e3545eaa442f8f8f6a495569c0b06829",
-		"resizer":               "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc",
-		"node_driver_registrar": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5",
-		"livenessprobe":         "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:d06ac4f9242654f278d9c8a4e343b0516542bfc614218d469959c6428765e97f",
-	}
-}
-
 func pinnedCluster(c k3s.Cluster) k3s.Cluster {
 	if c.Version == "" {
 		c.Version = version
 	}
-	if c.InstallScriptSHA256 == "" {
-		c.InstallScriptSHA256 = testInstallScriptSHA256
-	}
-	if len(c.BinarySHA256) == 0 {
-		c.BinarySHA256 = testBinarySHA256()
-	}
-	if c.CertManager == (k3s.CertManagerPin{}) {
-		c.CertManager = testCertManagerPin()
+	if c.CertManagerVersion == "" {
+		c.CertManagerVersion = testCertManagerVersion
 	}
 	return c
 }
@@ -215,10 +177,10 @@ func TestTheScriptsRunOnAHostAreTheGoldenOnes(t *testing.T) {
 			}
 		}
 	}
-	missing := theCluster()
-	missing.InstallScriptSHA256 = ""
-	if _, err := k3s.Scripts(missing, "amd64", netip.MustParseAddr("10.0.0.2")); err == nil || !strings.Contains(err.Error(), "install script checksum") {
-		t.Errorf("the scripts of a cluster without an install script checksum: %v", err)
+	badVer := theCluster()
+	badVer.Version = "v1.37.2;id"
+	if _, err := k3s.Scripts(badVer, "amd64", netip.MustParseAddr("10.0.0.2")); err == nil || !strings.Contains(err.Error(), "is invalid") {
+		t.Errorf("the scripts of a cluster with an invalid k3s version: %v", err)
 	}
 }
 
@@ -1111,7 +1073,7 @@ func TestPreflightRefusesAHostThatCantBeTheNodeAskedFor(t *testing.T) {
 		"no private address":                  {host: facts(hostFacts("x86_64", 1966, "eth0 192.0.2.10/32")), err: "the host has no private IPv4 address (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16); attach it to a private network, or name its address with --private-address"},
 		"several private addresses":           {host: facts(hostFacts("x86_64", 1966, "ens10 10.0.0.3/32", "ens11 10.1.0.3/32")), err: "the host has several private addresses, 10.0.0.3 on ens10, 10.1.0.3 on ens11; name the one its nodes share with --private-address"},
 		"a host that doesn't reach the API":   {host: func(h *host) { h.failAt = "reach" }, err: "exit 1: reach failed"},
-		"a k3s version without a checksum":    {cluster: func(c *k3s.Cluster) { c.InstallScriptSHA256 = "" }, err: "mooctl has no valid install script checksum for k3s " + version, first: true},
+		"an invalid k3s version":              {cluster: func(c *k3s.Cluster) { c.Version = "v1.37.2;id" }, err: `k3s version "v1.37.2;id" is invalid`, first: true},
 		"a cluster of another k3s version":    {cp: func(t *testing.T) orchestrator.Host { return apiOfVersion(t, "v1.36.0+k3s1") }, err: "the control plane runs k3s v1.36.0+k3s1, and the cluster is to run " + version},
 		"a control plane that can't be read":  {cp: func(*testing.T) orchestrator.Host { return &controlPlane{} }, err: "reading the control plane's /etc/rancher/k3s/k3s.yaml: exit 1: cat: /etc/rancher/k3s/k3s.yaml: No such file or directory"},
 		"a cluster without a control plane":   {cp: func(*testing.T) orchestrator.Host { return nil }, err: "the cluster has no control plane to reach it through"},

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 )
 
 func TestClusterFileVersioningAndCeiling(t *testing.T) {
@@ -43,7 +44,7 @@ func TestClusterFileVersioningAndCeiling(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open without version: %v", err)
 		}
-		if d.Cluster.Ref != "acme/prod" || !d.Cluster.Engine.Equal(clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}) {
+		if d.Cluster.Ref != "acme/prod" || d.Cluster.Engine != (clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}) {
 			t.Errorf("Cluster = %+v", d.Cluster)
 		}
 	})
@@ -376,7 +377,7 @@ nodes:
 			path := filepath.Join(t.TempDir(), "prod")
 			want := clusterdir.Cluster{
 				Ref:    "prod",
-				Engine: clusterdir.Engine{Type: "k3s", Version: special},
+				Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
 				ACME:   clusterdir.ACME{Email: special},
 				Nodes: map[string]clusterdir.DeclaredNode{
 					"node1": {Target: special, ControlPlane: true},
@@ -437,10 +438,10 @@ nodes:
 
 func FuzzClusterRoundTrip(f *testing.F) {
 	f.Add("v1.37.2+k3s1", "ops@example.com", "root@10.0.0.1", true)
-	f.Add("<<", "\ta\nb", "root@<<", false)
-	f.Add("\nlead", "a\r\nb", "true", true)
+	f.Add("v1.37.2+k3s1", "\ta\nb", "root@<<", false)
+	f.Add("v1.37.2+k3s1", "a\r\nb", "true", true)
 	f.Fuzz(func(t *testing.T, engVer, email, target string, metrics bool) {
-		if strings.TrimSpace(engVer) == "" || !utf8.ValidString(engVer) || !utf8.ValidString(email) || strings.TrimSpace(target) == "" || !utf8.ValidString(target) {
+		if !defaults.IsValidVersion(engVer) || !utf8.ValidString(email) || strings.TrimSpace(target) == "" || !utf8.ValidString(target) {
 			return
 		}
 		want := clusterdir.Cluster{

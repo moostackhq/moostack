@@ -124,13 +124,11 @@ func clusterInit(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	eng, err := defaultEngineFor(env)
-	if err != nil {
-		return err
-	}
+	eng, comps := defaultClusterInit(env)
 	cluster := clusterdir.Cluster{
-		Ref:    ref.String(),
-		Engine: eng,
+		Ref:        ref.String(),
+		Engine:     eng,
+		Components: comps,
 		ACME: clusterdir.ACME{
 			Email:  cmd.String("email"),
 			Server: cmd.String("acme-server"),

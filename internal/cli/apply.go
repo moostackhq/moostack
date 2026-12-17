@@ -18,6 +18,7 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/dnslookup"
 	"github.com/moostackhq/moostack/internal/gitrepo"
@@ -52,13 +53,12 @@ func toModelACME(a clusterdir.ACME) model.ACMEConfig {
 	}
 }
 
-func toModelFeatures(f clusterdir.Features, ms *clusterdir.MetricsServerState) model.ClusterFeatures {
+func toModelFeatures(f clusterdir.Features, msVersion string) model.ClusterFeatures {
 	out := model.ClusterFeatures{
 		MetricsServer: f.MetricsServer,
 	}
-	if f.MetricsServer && ms != nil {
-		out.MetricsServerVersion = ms.Version
-		out.MetricsServerImage = ms.Image
+	if f.MetricsServer {
+		out.MetricsServerVersion = msVersion
 	}
 	return out
 }
@@ -212,7 +212,7 @@ func checkClusterVsStateDrift(d *clusterdir.Dir, state clusterdir.State, hasStat
 		}
 		return nil
 	}
-	if !d.Cluster.Engine.MatchesProvisioned(state.Engine) {
+	if d.Cluster.Engine != state.Engine {
 		return fmt.Errorf("cluster.yaml has unapplied engine drift (%s %s vs %s %s); run mooctl -c %s cluster apply first",
 			d.Cluster.Engine.Type, d.Cluster.Engine.Version, state.Engine.Type, state.Engine.Version, ref)
 	}
@@ -252,10 +252,17 @@ func checkLiveMetricsServerDrift(d *clusterdir.Dir, state clusterdir.State, live
 	if live.Features.MetricsServer != d.Cluster.Features.MetricsServer {
 		return fmt.Errorf("cluster.yaml has unapplied feature drift; run mooctl -c %s cluster apply first", ref)
 	}
-	if d.Cluster.Features.MetricsServer && state.Components.MetricsServer != nil && (live.Features.MetricsServerImage != "" || live.Features.MetricsServerVersion != "") {
-		if live.Features.MetricsServerImage != state.Components.MetricsServer.Image || !sameLiveComponentVersion(live.Features.MetricsServerVersion, state.Components.MetricsServer.Version) {
+	if d.Cluster.Features.MetricsServer && state.Components.MetricsServer != "" {
+		if live.Features.MetricsServerVersion != state.Components.MetricsServer {
 			return fmt.Errorf("cluster.yaml has unapplied feature drift; run mooctl -c %s cluster apply first", ref)
 		}
+	}
+	return nil
+}
+
+func checkLiveConsoleDrift(d *clusterdir.Dir, state clusterdir.State, live model.ClusterState) error {
+	if consoleLiveDrifted(d.Cluster, state, live) {
+		return fmt.Errorf("cluster.yaml has unapplied console drift; run mooctl -c %s cluster apply first", d.Cluster.Ref)
 	}
 	return nil
 }
@@ -265,10 +272,13 @@ func checkLiveNonDomainDrift(d *clusterdir.Dir, state clusterdir.State, live mod
 	if err := checkLiveMetricsServerDrift(d, state, live); err != nil {
 		return err
 	}
+	if err := checkLiveConsoleDrift(d, state, live); err != nil {
+		return err
+	}
 	if hasPublicAddress(state.Nodes) && live.ACME != toModelACME(d.Cluster.ACME) {
 		return fmt.Errorf("cluster.yaml has unapplied ACME drift; run mooctl -c %s cluster apply first", ref)
 	}
-	if err := checkLiveStorageDrift(d, live, false); err != nil {
+	if err := checkLiveStorageDrift(d, state, live, false); err != nil {
 		return err
 	}
 	return nil
@@ -277,6 +287,9 @@ func checkLiveNonDomainDrift(d *clusterdir.Dir, state clusterdir.State, live mod
 func checkLiveNonStorageDrift(d *clusterdir.Dir, state clusterdir.State, live model.ClusterState) error {
 	ref := d.Cluster.Ref
 	if err := checkLiveMetricsServerDrift(d, state, live); err != nil {
+		return err
+	}
+	if err := checkLiveConsoleDrift(d, state, live); err != nil {
 		return err
 	}
 	if hasPublicAddress(state.Nodes) && live.ACME != toModelACME(d.Cluster.ACME) {
@@ -292,7 +305,7 @@ func checkLiveShortcutDrift(d *clusterdir.Dir, state clusterdir.State, live mode
 	if err := checkLiveNonStorageDrift(d, state, live); err != nil {
 		return err
 	}
-	if err := checkLiveStorageDrift(d, live, allowStorageNotReady); err != nil {
+	if err := checkLiveStorageDrift(d, state, live, allowStorageNotReady); err != nil {
 		return err
 	}
 	return nil
@@ -453,7 +466,7 @@ func planClusterReconcile(
 		return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, fmt.Errorf("cluster %s's directory has nodes but no control plane", ref)
 	}
 
-	pins, err := loadAndResolveClusterPins(env, d.Cluster, state, hasState)
+	versions, err := loadAndResolveClusterVersions(env, d.Cluster, state, hasState)
 	if err != nil {
 		return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 	}
@@ -519,7 +532,7 @@ func planClusterReconcile(
 	var orch orchestrator.Orchestrator
 	if cpClient != nil {
 		var err error
-		orch, err = orchestratorWithPins(env, d.Cluster, pins, stateCP.PrivateAddress, cpClient)
+		orch, err = orchestratorWithVersions(env, d.Cluster, versions, stateCP.PrivateAddress, cpClient)
 		if err != nil {
 			return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 		}
@@ -547,7 +560,7 @@ func planClusterReconcile(
 		}
 	} else if !withoutCP {
 		var err error
-		orch, err = orchestratorWithPins(env, d.Cluster, pins, netip.Addr{}, nil)
+		orch, err = orchestratorWithVersions(env, d.Cluster, versions, netip.Addr{}, nil)
 		if err != nil {
 			return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 		}
@@ -570,7 +583,7 @@ func planClusterReconcile(
 
 	if opts.Shortcut {
 		var err error
-		pins, err = loadAndResolveClusterPins(env, desired, state, hasState)
+		versions, err = loadAndResolveClusterVersions(env, desired, state, hasState)
 		if err != nil {
 			return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 		}
@@ -639,12 +652,12 @@ func planClusterReconcile(
 	plan := clusterPlan{
 		Ref:                    ref,
 		Engine:                 desired.Engine,
-		Pins:                   pins,
+		Versions:               versions,
 		CPName:                 desiredCPName,
 		StateDirty:             stateDirty,
 		HasPlannedState:        hasState,
-		PlannedStateEngine:     state.Engine.Clone(),
-		PlannedStateComponents: state.Components.Clone(),
+		PlannedStateEngine:     state.Engine,
+		PlannedStateComponents: state.Components,
 	}
 
 	liveSet := make(map[string]bool, len(liveNodeNames))
@@ -780,7 +793,7 @@ func planClusterReconcile(
 		}
 		preflightOrch := orch
 		if preflightOrch == nil {
-			preflightOrch, err = orchestratorWithPins(env, desired, pins, netip.Addr{}, nil)
+			preflightOrch, err = orchestratorWithVersions(env, desired, versions, netip.Addr{}, nil)
 			if err != nil {
 				host.Close()
 				return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
@@ -928,23 +941,49 @@ func planClusterReconcile(
 
 	if hasDesiredCP && !withoutCP {
 		if plan.AddCP == nil && hasLiveState && !opts.Shortcut {
-			wantConsole := pins.Console
+			wantConsole := versions.Console
 			liveConsole := liveState.Console
 			stateConsole := state.Components.Console
-			if desired.Components.Console != nil {
+			if desired.Components.Console == "" && stateConsole != "" && strings.HasPrefix(liveConsole.Image, defaultConsoleImageRepo+":") {
+				wantConsole = resolvedConsole{
+					Track:   consoleTrackOCI,
+					Version: stateConsole,
+					Image:   consoleImageRef(stateConsole),
+				}
+			}
+			if desired.Components.Console != "" {
 				liveDiff := liveConsole.Image != wantConsole.Image || !sameLiveComponentVersion(liveConsole.Version, wantConsole.Version)
-				stateDiff := stateConsole == nil || stateConsole.Version != wantConsole.Version || stateConsole.Image != wantConsole.Image || stateConsole.Channel != wantConsole.Channel
+				stateDiff := stateConsole != wantConsole.Version
 				if liveDiff || stateDiff {
 					plan.Console = &plannedConsoleChange{
 						From: liveConsole,
 						To:   wantConsole,
 					}
 				}
-			} else if stateConsole != nil && wantConsole.Image != "" {
+			} else if stateConsole != "" && wantConsole.Image != "" {
 				if liveConsole.Image != wantConsole.Image || !sameLiveComponentVersion(liveConsole.Version, wantConsole.Version) {
 					plan.Console = &plannedConsoleChange{
 						From: liveConsole,
 						To:   wantConsole,
+					}
+				}
+			} else if stateConsole != "" && wantConsole.Track == consoleTrackTarball {
+				if liveConsole.Image == "" || !sameLiveComponentVersion(liveConsole.Version, stateConsole) {
+					if env.buildInfo().Channel == buildinfo.ChannelEdge || env.ReleaseSet || env.Release != "" {
+						relURL, err := consoleReleaseURL(env)
+						if err != nil {
+							return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
+						}
+						wantConsole.ReleaseURL = relURL
+						plan.Console = &plannedConsoleChange{
+							From: liveConsole,
+							To:   wantConsole,
+						}
+					} else {
+						return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, fmt.Errorf(
+							"component console on %s is missing or drifted (%s); set MOOCTL_RELEASE_URL or set components.console in cluster.yaml and run mooctl -c %s cluster apply",
+							d.Cluster.Ref, stateConsole, d.Cluster.Ref,
+						)
 					}
 				}
 			}
@@ -976,7 +1015,7 @@ func planClusterReconcile(
 
 		if !opts.Shortcut {
 			doneConnecting()
-			desiredCfg, _, secretPath, secretsBefore, hadSecretFile, err := resolveClusterStorageSecrets(env, cmd, d, desired.Storage, pins.HetznerCSI)
+			desiredCfg, _, secretPath, secretsBefore, hadSecretFile, err := resolveClusterStorageSecrets(env, cmd, d, desired.Storage, versions.HetznerCSI)
 			if err != nil {
 				return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 			}
@@ -989,8 +1028,7 @@ func planClusterReconcile(
 					fromDefault = headCluster.Storage.EffectiveDefault()
 				}
 			}
-			forcePinReconcile := desired.Components.HetznerCSI != nil && (state.Components.HetznerCSI == nil || !state.Components.HetznerCSI.Equal(pins.HetznerCSI))
-			sp, err := buildStoragePlan(desired.Storage, desiredCfg, fromDefault, liveState, plan.AddCP == nil && hasLiveState, "", forcePinReconcile)
+			sp, err := buildStoragePlan(desired.Storage, desiredCfg, fromDefault, liveState, plan.AddCP == nil && hasLiveState, "")
 			if err != nil {
 				return clusterPlan{}, clusterdir.Node{}, false, false, clusterdir.Cluster{}, err
 			}
@@ -1000,17 +1038,16 @@ func planClusterReconcile(
 		}
 
 		if !opts.Shortcut || plan.AddCP != nil {
-			wantFeatures := toModelFeatures(desired.Features, pins.MetricsServer)
+			wantFeatures := toModelFeatures(desired.Features, versions.MetricsServer)
 			liveFeatures := model.ClusterFeatures{}
 			if plan.AddCP == nil && hasLiveState {
 				liveFeatures = liveState.Features
 			}
 			featuresChanged := wantFeatures.MetricsServer != liveFeatures.MetricsServer
 			if !featuresChanged && wantFeatures.MetricsServer {
-				liveHasPin := liveFeatures.MetricsServerVersion != "" || liveFeatures.MetricsServerImage != ""
-				if liveHasPin && (liveFeatures.MetricsServerImage != wantFeatures.MetricsServerImage || !sameLiveComponentVersion(liveFeatures.MetricsServerVersion, wantFeatures.MetricsServerVersion)) {
+				if liveFeatures.MetricsServerVersion != wantFeatures.MetricsServerVersion {
 					featuresChanged = true
-				} else if desired.Components.MetricsServer != nil && (state.Components.MetricsServer == nil || !state.Components.MetricsServer.Equal(pins.MetricsServer)) {
+				} else if desired.Components.MetricsServer != "" && state.Components.MetricsServer != versions.MetricsServer {
 					featuresChanged = true
 				}
 			}
@@ -1023,10 +1060,10 @@ func planClusterReconcile(
 		}
 
 		if plan.AddCP == nil && hasState && hasLiveState && !opts.Shortcut {
-			msNeedSync := (!desired.Features.MetricsServer && state.Components.MetricsServer != nil) ||
-				(desired.Features.MetricsServer && pins.MetricsServer != nil && (state.Components.MetricsServer == nil || !state.Components.MetricsServer.Equal(pins.MetricsServer)))
-			hcNeedSync := (desired.Storage.Hetzner == nil && state.Components.HetznerCSI != nil) ||
-				(desired.Storage.Hetzner != nil && pins.HetznerCSI != nil && (state.Components.HetznerCSI == nil || !state.Components.HetznerCSI.Equal(pins.HetznerCSI)))
+			msNeedSync := (!desired.Features.MetricsServer && state.Components.MetricsServer != "") ||
+				(desired.Features.MetricsServer && versions.MetricsServer != "" && state.Components.MetricsServer != versions.MetricsServer)
+			hcNeedSync := (desired.Storage.Hetzner == nil && state.Components.HetznerCSI != "") ||
+				(desired.Storage.Hetzner != nil && versions.HetznerCSI != "" && state.Components.HetznerCSI != versions.HetznerCSI)
 			if msNeedSync || hcNeedSync {
 				plan.SyncComponents = true
 				plan.StateDirty = true
@@ -1071,7 +1108,7 @@ func canProceedWithoutCP(ctx context.Context, repo gitrepo.Repo, desired cluster
 		return false
 	}
 	if head, ok := readHeadCluster(ctx, repo); ok {
-		if desired.Features != head.Features || desired.Domain != head.Domain || desired.ACME != head.ACME || !desired.Storage.Equal(head.Storage) || !desired.Components.Equal(head.Components) {
+		if desired.Features != head.Features || desired.Domain != head.Domain || desired.ACME != head.ACME || !desired.Storage.Equal(head.Storage) || desired.Components != head.Components {
 			return false
 		}
 	}
@@ -1172,7 +1209,7 @@ func executeClusterReconcile(
 	if err := sameControlPlane(d, cpState); err != nil {
 		return nil, err
 	}
-	if !d.Cluster.Engine.Equal(plan.Engine) {
+	if d.Cluster.Engine != plan.Engine {
 		return nil, fmt.Errorf("%s's engine changed in the remote meanwhile; run again", d.Cluster.Ref)
 	}
 	stateNow, hasStateNow, err := d.State()
@@ -1180,7 +1217,7 @@ func executeClusterReconcile(
 		return nil, err
 	}
 	if plan.HasPlannedState && hasStateNow {
-		if !stateNow.Engine.Equal(plan.PlannedStateEngine) || !stateNow.Components.Equal(plan.PlannedStateComponents) {
+		if stateNow.Engine != plan.PlannedStateEngine || stateNow.Components != plan.PlannedStateComponents {
 			return nil, fmt.Errorf("%s's component state changed in the remote meanwhile; run again", d.Cluster.Ref)
 		}
 	}
@@ -1251,7 +1288,7 @@ func executeClusterReconcile(
 		if opts.Shortcut {
 			orchCluster = d.Cluster
 		}
-		orch, err = orchestratorWithPins(env, orchCluster, plan.Pins, cpAddr, orchCP)
+		orch, err = orchestratorWithVersions(env, orchCluster, plan.Versions, cpAddr, orchCP)
 		if err != nil {
 			return nil, err
 		}
@@ -1429,7 +1466,7 @@ func executeClusterReconcile(
 		r.Say("Adding %s to %s (%s, %s, %d MiB, %s)", node.Name, d.Cluster.Ref, roleName(true), node.Architecture, node.MemoryMiB, node.PrivateAddress)
 		var consoleTar string
 		var tmpDir string
-		if plan.Pins.Console.Track == consoleTrackTarball {
+		if plan.Versions.Console.Track == consoleTrackTarball {
 			downloading := r.Step("Downloading the console")
 			var err error
 			tmpDir, err = os.MkdirTemp("", "mooctl-console-")
@@ -1438,7 +1475,7 @@ func executeClusterReconcile(
 				return nil, partialErr(err)
 			}
 			client := &http.Client{Timeout: 10 * time.Minute}
-			consoleTar, err = release.Fetch(ctx, client, plan.Pins.Console.ReleaseURL, "console-linux-"+node.Architecture+".tar", tmpDir, downloading.Progress)
+			consoleTar, err = release.Fetch(ctx, client, plan.Versions.Console.ReleaseURL, "console-linux-"+node.Architecture+".tar", tmpDir, downloading.Progress)
 			if err != nil {
 				downloading.Fail()
 				os.RemoveAll(tmpDir)
@@ -1452,8 +1489,8 @@ func executeClusterReconcile(
 			cpConsoleHost = clusterdir.ConsoleHost(desired.Domain)
 		}
 		var cpNodeTLS *model.RegistryTLS
-		var consoleState clusterdir.ConsoleState
-		cpNodeTLS, consoleState, err = add(ctx, r, orch, cpClient, node, plan.AddCP.Preflight, plan.Pins, consoleTar, cpConsoleHost)
+		var consoleVersion string
+		cpNodeTLS, consoleVersion, err = add(ctx, r, orch, cpClient, node, plan.AddCP.Preflight, plan.Versions, consoleTar, cpConsoleHost)
 		if tmpDir != "" {
 			os.RemoveAll(tmpDir)
 		}
@@ -1467,13 +1504,10 @@ func executeClusterReconcile(
 			}
 		}
 		if err := d.UpdateState(func(s *clusterdir.State) error {
-			s.Engine = plan.Pins.Engine.Clone()
-			cs := consoleState
-			zs := plan.Pins.Zot
-			cms := plan.Pins.CertManager
-			s.Components.Console = &cs
-			s.Components.Zot = zs.Clone()
-			s.Components.CertManager = cms.Clone()
+			s.Engine = plan.Versions.Engine
+			s.Components.Console = consoleVersion
+			s.Components.Zot = plan.Versions.Zot
+			s.Components.CertManager = plan.Versions.CertManager
 			for i := range s.Nodes {
 				if s.Nodes[i].Name == node.Name {
 					s.Nodes[i] = node
@@ -1489,7 +1523,7 @@ func executeClusterReconcile(
 		checkpointed = true
 		recordOn = remoteHost{cpClient}
 		if len(plan.AddWorkers) > 0 || plan.ACME != nil || plan.Storage != nil || plan.Features != nil || plan.Domain != nil {
-			orch, err = orchestratorWithPins(env, desired, plan.Pins, node.PrivateAddress, cpClient)
+			orch, err = orchestratorWithVersions(env, desired, plan.Versions, node.PrivateAddress, cpClient)
 			if err != nil {
 				return nil, partialErr(err)
 			}
@@ -1547,7 +1581,7 @@ func executeClusterReconcile(
 		}
 		foundNow.RegistryTLS = workerRegistryTLS.Clone()
 		r.Say("Adding %s to %s (%s, %s, %d MiB, %s)", node.Name, d.Cluster.Ref, roleName(false), node.Architecture, node.MemoryMiB, node.PrivateAddress)
-		_, _, err = add(ctx, r, orch, workerConn, node, foundNow, plan.Pins, "", "")
+		_, _, err = add(ctx, r, orch, workerConn, node, foundNow, plan.Versions, "", "")
 		workerConn.Close()
 		if err != nil {
 			return nil, partialErr(err)
@@ -1575,15 +1609,38 @@ func executeClusterReconcile(
 
 	if plan.Console != nil {
 		to := plan.Console.To
-		if err := runConsoleOCI(ctx, r, orch, cpState, to.Version, to.Image); err != nil {
-			return nil, partialErr(err)
+		if to.Track == consoleTrackTarball {
+			downloading := r.Step("Downloading the console")
+			tmpDir, err := os.MkdirTemp("", "mooctl-console-")
+			if err != nil {
+				downloading.Fail()
+				return nil, partialErr(err)
+			}
+			client := &http.Client{Timeout: 10 * time.Minute}
+			consoleTar, err := release.Fetch(ctx, client, to.ReleaseURL, "console-linux-"+cpState.Architecture+".tar", tmpDir, downloading.Progress)
+			if err != nil {
+				downloading.Fail()
+				os.RemoveAll(tmpDir)
+				return nil, partialErr(err)
+			}
+			downloading.Done()
+			adminTLS, err := readRegistryAdminTLS(ctx, cpClient)
+			if err != nil {
+				os.RemoveAll(tmpDir)
+				return nil, partialErr(err)
+			}
+			_, err = installConsole(ctx, r, orch, cpClient, cpState, to.Version, consoleTar, adminTLS)
+			os.RemoveAll(tmpDir)
+			if err != nil {
+				return nil, partialErr(err)
+			}
+		} else {
+			if err := runConsoleOCI(ctx, r, orch, cpState, to.Version, to.Image); err != nil {
+				return nil, partialErr(err)
+			}
 		}
 		if err := d.UpdateState(func(s *clusterdir.State) error {
-			s.Components.Console = &clusterdir.ConsoleState{
-				Version: to.Version,
-				Image:   to.Image,
-				Channel: to.Channel,
-			}
+			s.Components.Console = to.Version
 			return nil
 		}); err != nil {
 			return nil, partialErr(err)
@@ -1615,10 +1672,10 @@ func executeClusterReconcile(
 	deferStorageAfterWorkers := plan.Storage != nil && plan.Storage.NeedsReconcile && len(plan.RemoveWorkers) > 0 && opts.Unreachable
 	updateHetznerState := func() error {
 		return d.UpdateState(func(s *clusterdir.State) error {
-			if desired.Storage.Hetzner != nil && plan.Pins.HetznerCSI != nil {
-				s.Components.HetznerCSI = plan.Pins.HetznerCSI.Clone()
+			if desired.Storage.Hetzner != nil {
+				s.Components.HetznerCSI = plan.Versions.HetznerCSI
 			} else {
-				s.Components.HetznerCSI = nil
+				s.Components.HetznerCSI = ""
 			}
 			return nil
 		})
@@ -1651,10 +1708,10 @@ func executeClusterReconcile(
 			return nil, partialErr(err)
 		}
 		if err := d.UpdateState(func(s *clusterdir.State) error {
-			if plan.Features.To.MetricsServer && plan.Pins.MetricsServer != nil {
-				s.Components.MetricsServer = plan.Pins.MetricsServer.Clone()
+			if plan.Features.To.MetricsServer {
+				s.Components.MetricsServer = plan.Versions.MetricsServer
 			} else {
-				s.Components.MetricsServer = nil
+				s.Components.MetricsServer = ""
 			}
 			return nil
 		}); err != nil {
@@ -1852,15 +1909,15 @@ func executeClusterReconcile(
 
 	if plan.SyncComponents && plan.RemoveCP == nil {
 		if err := d.UpdateState(func(s *clusterdir.State) error {
-			if desired.Features.MetricsServer && plan.Pins.MetricsServer != nil {
-				s.Components.MetricsServer = plan.Pins.MetricsServer.Clone()
+			if desired.Features.MetricsServer {
+				s.Components.MetricsServer = plan.Versions.MetricsServer
 			} else {
-				s.Components.MetricsServer = nil
+				s.Components.MetricsServer = ""
 			}
-			if desired.Storage.Hetzner != nil && plan.Pins.HetznerCSI != nil {
-				s.Components.HetznerCSI = plan.Pins.HetznerCSI.Clone()
+			if desired.Storage.Hetzner != nil {
+				s.Components.HetznerCSI = plan.Versions.HetznerCSI
 			} else {
-				s.Components.HetznerCSI = nil
+				s.Components.HetznerCSI = ""
 			}
 			return nil
 		}); err != nil {

@@ -665,7 +665,7 @@ func (d *Dir) RemoveStorageHetzner() error {
 		root.Content[idx+1] = sm
 		if hasMergeKey(sm) {
 			setScalarInMap(sm, "hetzner", scalarNode("!!null", "null", 0), false)
-			if cur.Components.HetznerCSI != nil {
+			if cur.Components.HetznerCSI != "" {
 				removeComponentPin(doc, root, "hetzner_csi")
 			}
 			return nil
@@ -675,7 +675,7 @@ func (d *Dir) RemoveStorageHetzner() error {
 			return fmt.Errorf("the cluster file has no hetzner storage backend")
 		}
 		cleanupEmptyStorage(doc, root, sm, idx, orphan)
-		if cur.Components.HetznerCSI != nil {
+		if cur.Components.HetznerCSI != "" {
 			removeComponentPin(doc, root, "hetzner_csi")
 		}
 		return nil

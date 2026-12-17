@@ -34,7 +34,7 @@ type Node struct {
 // State is what the cluster state file holds.
 type State struct {
 	Engine     Engine
-	Components StateComponents
+	Components Components
 	Nodes      []Node
 }
 
@@ -52,7 +52,7 @@ type stateNodeFile struct {
 type stateFile struct {
 	Version    yaml.Node                 `yaml:"version"`
 	Engine     *engineFile               `yaml:"engine"`
-	Components *stateComponentsFile      `yaml:"components"`
+	Components *componentsFile           `yaml:"components"`
 	Nodes      map[string]*stateNodeFile `yaml:"nodes"`
 }
 
@@ -129,7 +129,7 @@ func checkState(s State) (State, error) {
 		return State{}, errors.New("nodes: only one node may set control_plane: true")
 	}
 	sortStateNodes(out)
-	return State{Engine: s.Engine.Clone(), Components: comps, Nodes: out}, nil
+	return State{Engine: s.Engine, Components: comps, Nodes: out}, nil
 }
 
 func parseState(data []byte) (State, error) {
@@ -142,21 +142,13 @@ func parseState(data []byte) (State, error) {
 	}
 	var s State
 	if f.Engine != nil {
-		if f.Engine.InstallScriptSHA256.set && f.Engine.InstallScriptSHA256.value == "" {
-			return State{}, errors.New("engine: install_script_sha256: must not be empty")
-		}
-		if f.Engine.SHA256 != nil && len(f.Engine.SHA256) == 0 {
-			return State{}, errors.New("engine: sha256: must not be empty")
-		}
 		s.Engine = Engine{
-			Type:                f.Engine.Type.value,
-			Version:             f.Engine.Version.value,
-			InstallScriptSHA256: f.Engine.InstallScriptSHA256.value,
-			SHA256:              decodeStrictStringMap(f.Engine.SHA256),
+			Type:    f.Engine.Type.value,
+			Version: f.Engine.Version.value,
 		}
 	}
 	if f.Components != nil {
-		comps, err := parseStateComponents(f.Components)
+		comps, err := parseComponents(f.Components)
 		if err != nil {
 			return State{}, err
 		}
@@ -218,7 +210,7 @@ func marshalState(s State) ([]byte, error) {
 	mapAppend(root, "version", quotedStringNode(Version))
 	mapAppend(root, "engine", engineNode(s.Engine))
 	if !s.Components.IsZero() {
-		mapAppend(root, "components", stateComponentsNode(s.Components))
+		mapAppend(root, "components", componentsNode(s.Components))
 	}
 	nm := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	for _, n := range s.Nodes {
@@ -388,7 +380,7 @@ func (d *Dir) updateState(mutate func(statePath string, exists bool, s *State) e
 		return err
 	}
 	statePath := filepath.Join(d.Path, rel)
-	s := State{Engine: d.Cluster.Engine.Clone()}
+	s := State{Engine: d.Cluster.Engine}
 	if exists {
 		data, err := readFileNoSymlink(root, d.Path, rel)
 		if err != nil {

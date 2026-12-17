@@ -1451,7 +1451,7 @@ func TestWhatAnOrchestratorTellsOfAnAddFromManyGoroutinesIsReportedOneAtATime(t 
 	t.Parallel()
 	var out lockedBuffer
 	node := clusterdir.Node{Name: "node2"}
-	added, uninstalling, err := install(t.Context(), tui.New(&out, tui.Options{}), tellsFromMany{}, nil, node, modelNode(node), registry.PKI{}, clusterdir.ZotState{})
+	added, uninstalling, err := install(t.Context(), tui.New(&out, tui.Options{}), tellsFromMany{}, nil, node, modelNode(node), registry.PKI{}, "")
 	if !added || uninstalling != nil || err != nil {
 		t.Fatalf("install: added %t, uninstalling %v, %v", added, uninstalling, err)
 	}

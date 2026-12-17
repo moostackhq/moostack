@@ -19,7 +19,6 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/moostackhq/moostack/internal/buildinfo"
-	"github.com/moostackhq/moostack/internal/catalog"
 )
 
 type workflowDoc struct {
@@ -258,6 +257,9 @@ func TestWorkflowPermissionsTriggersAndContracts(t *testing.T) {
 
 	t.Run("release-console.yml", func(t *testing.T) {
 		raw, doc := loadWorkflow(t, "release-console.yml")
+		if strings.Contains(strings.ToLower(raw), "catalog") {
+			t.Errorf("release-console.yml still references catalog")
+		}
 		if len(doc.On.Push.Branches) != 0 || strings.Join(doc.On.Push.Tags, ",") != "console/v[0-9]+.[0-9]+.[0-9]+*" {
 			t.Errorf("release-console.yml triggers = branches:%v tags:%v", doc.On.Push.Branches, doc.On.Push.Tags)
 		}
@@ -327,10 +329,6 @@ func TestWorkflowPermissionsTriggersAndContracts(t *testing.T) {
 			attest.With["create-storage-record"] != "false" ||
 			!strings.Contains(attest.With["subject-digest"], "steps.push.outputs.digest") {
 			t.Errorf("release-console.yml Attest step = uses:%q with:%v", attest.Uses, attest.With)
-		}
-		summary := findStep(t, doc, "Print catalog snippet")
-		if !strings.Contains(summary.Run, "ghcr.io/moostackhq/console:$VERSION@$DIGEST") {
-			t.Errorf("release-console.yml Print catalog snippet missing canonical image@digest snippet:\n%s", summary.Run)
 		}
 	})
 }
@@ -624,13 +622,12 @@ exit 0
 	})
 }
 
-func TestReleaseConsoleTagValidationAndCatalogSnippet(t *testing.T) {
+func TestReleaseConsoleTagValidation(t *testing.T) {
 	_, doc := loadWorkflow(t, "release-console.yml")
 	validate := findStep(t, doc, "Validate tag")
 	if validate.Env["LC_ALL"] != "C" {
 		t.Fatalf("release-console.yml Validate tag env LC_ALL = %q, want C", validate.Env["LC_ALL"])
 	}
-	snippet := findStep(t, doc, "Print catalog snippet")
 
 	longTag := "console/v0.1.0-" + strings.Repeat("a", 130)
 	for _, tc := range []struct {
@@ -681,33 +678,6 @@ func TestReleaseConsoleTagValidationAndCatalogSnippet(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("Print catalog snippet emits valid catalog.ImageVersion JSON", func(t *testing.T) {
-		summaryFile := filepath.Join(t.TempDir(), "summary.md")
-		digest := "sha256:" + strings.Repeat("a", 64)
-		cmd := exec.Command("bash", "-euo", "pipefail", "-c", snippet.Run)
-		cmd.Env = append(os.Environ(), "VERSION=v0.1.0", "DIGEST="+digest, "GITHUB_STEP_SUMMARY="+summaryFile)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("Print catalog snippet failed: %v\n%s", err, out)
-		}
-		_, after, ok := strings.Cut(string(out), "catalog.json snippet:\n")
-		if !ok {
-			t.Fatalf("output missing catalog.json snippet:\n%s", out)
-		}
-		var parsed map[string]catalog.ImageVersion
-		if err := json.Unmarshal([]byte("{"+strings.TrimSpace(after)+"}"), &parsed); err != nil {
-			t.Fatalf("snippet is not valid catalog JSON: %v\n%s", err, after)
-		}
-		wantImg := "ghcr.io/moostackhq/console:v0.1.0@" + digest
-		if got := parsed["v0.1.0"]; got.Image != wantImg || got.MinMooctl != "v0.1.0" || got.ManifestSchema != 1 {
-			t.Errorf("parsed snippet = %+v, want image=%s min_mooctl=v0.1.0 manifest_schema=1", got, wantImg)
-		}
-		summaryBytes, err := os.ReadFile(summaryFile)
-		if err != nil || !strings.Contains(string(summaryBytes), wantImg) {
-			t.Errorf("GITHUB_STEP_SUMMARY missing %s (err=%v):\n%s", wantImg, err, summaryBytes)
-		}
-	})
 }
 
 func TestReleaseWorkflowsBuildStepsProduceValidReleaseBinaries(t *testing.T) {

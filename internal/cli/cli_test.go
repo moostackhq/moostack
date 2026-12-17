@@ -24,6 +24,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 )
 
 func sshKey(t testing.TB, dir string) string {
@@ -118,7 +119,7 @@ func TestClusterInitCreatesTheDirectoryStoreAndFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Cluster.Ref != "acme/prod" || !d.Cluster.Engine.Equal(defaultEngine()) || d.Cluster.ACME.Email != "op@example.com" {
+	if d.Cluster.Ref != "acme/prod" || d.Cluster.Engine != defaultEngine() || d.Cluster.ACME.Email != "op@example.com" {
 		t.Errorf("cluster = %+v", d.Cluster)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "secrets")); !os.IsNotExist(err) {
@@ -507,7 +508,8 @@ func TestClusterInitRecordsAnACMEServerWithoutAnEmail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "version: \"1.0\"\nref: prod\nengine:\n  type: " + defaultEngine().Type + "\n  version: " + defaultEngine().Version + "\nacme:\n  server: https://acme.example.com/dir\n"; string(file) != want {
+	defs := defaults.Load()
+	if want := "version: \"1.0\"\nref: prod\nengine:\n  type: " + defaultEngine().Type + "\n  version: " + defaultEngine().Version + "\nacme:\n  server: https://acme.example.com/dir\ncomponents:\n  zot: " + defs.Components.Zot + "\n  cert_manager: " + defs.Components.CertManager + "\n"; string(file) != want {
 		t.Errorf("the cluster file is %q, want %q", file, want)
 	}
 }

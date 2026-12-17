@@ -5,11 +5,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	cryptorand "crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -302,96 +300,42 @@ func TestOnlyTheServerConfigTurnsOffMetricsServer(t *testing.T) {
 	}
 }
 
-func TestInstallScriptNeedsAChecksumOfTheVersionsScript(t *testing.T) {
+func TestInstallScriptValidatesVersionAndArchAndFormatsURL(t *testing.T) {
 	t.Parallel()
-	if _, err := installScript(Cluster{Version: "v0.0.0+k3s1"}, "amd64", agentRole); err == nil {
-		t.Error("a version without a checksum was taken")
+	if _, err := installScript(Cluster{Version: ""}, "amd64", agentRole); err == nil {
+		t.Error("an empty version was taken")
+	}
+	if _, err := installScript(Cluster{Version: "v1.37.2;id"}, "amd64", agentRole); err == nil {
+		t.Error("an invalid version was taken")
 	}
 	c := testClusterPins()
 	if _, err := installScript(c, "riscv64", agentRole); err == nil {
 		t.Error("an unsupported arch was taken")
 	}
-	got, err := installScript(c, "amd64", agentRole)
+	got, err := installScript(Cluster{Version: "v1.38.0+k3s1"}, "amd64", agentRole)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"sha256sum -c",
-		"INSTALL_K3S_SKIP_DOWNLOAD=binary",
+		"INSTALL_K3S_VERSION='v1.38.0+k3s1'",
 		"INSTALL_K3S_EXEC=agent",
 		"--max-time",
 		"mktemp",
-		c.InstallScriptSHA256,
-		c.BinarySHA256["amd64"],
-		"https://github.com/k3s-io/k3s/releases/download/v1.37.2%2Bk3s1/k3s",
+		"https://raw.githubusercontent.com/k3s-io/k3s/v1.38.0%2Bk3s1/install.sh",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("lacks %q:\n%s", want, got)
 		}
 	}
+	if strings.Contains(got, "sha256sum") {
+		t.Errorf("installScript should not run sha256sum:\n%s", got)
+	}
 	arm, err := installScript(c, "arm64", controlPlaneRole)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{
-		c.BinarySHA256["arm64"],
-		"https://github.com/k3s-io/k3s/releases/download/v1.37.2%2Bk3s1/k3s-arm64",
-	} {
-		if !strings.Contains(arm, want) {
-			t.Errorf("arm64 script lacks %q:\n%s", want, arm)
-		}
-	}
-}
-
-func TestInstallScriptFailsClosedOnBinaryChecksumMismatch(t *testing.T) {
-	t.Parallel()
-	root := t.TempDir()
-	binDir := filepath.Join(root, "fake")
-	if err := os.MkdirAll(filepath.Join(root, "usr", "local", "bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	scriptBody := "#!/bin/sh\necho install-sh-ran >&2\nexit 0\n"
-	scriptSum := sha256.Sum256([]byte(scriptBody))
-	c := testClusterPins()
-	c.InstallScriptSHA256 = hex.EncodeToString(scriptSum[:])
-
-	fakeCurl := fmt.Sprintf(`#!/bin/sh
-out=""
-url=""
-while [ $# -gt 0 ]; do
-  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
-  url="$1"
-  shift
-done
-case "$url" in
-  *install.sh) printf '%%s' %q > "$out" ;;
-  *) printf 'tampered-k3s-binary' > "$out" ;;
-esac
-`, scriptBody)
-	if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(fakeCurl), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	script, err := installScript(c, "amd64", controlPlaneRole)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script = strings.ReplaceAll(script, "/usr/local/bin/", filepath.Join(root, "usr", "local", "bin")+"/")
-	cmd := exec.Command("sh", "-c", script)
-	cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin"}
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("installScript succeeded on tampered k3s binary:\n%s", out)
-	}
-	if strings.Contains(string(out), "install-sh-ran") {
-		t.Errorf("install.sh ran despite k3s binary checksum mismatch:\n%s", out)
-	}
-	for _, p := range []string{"k3s", "k3s.download"} {
-		if _, err := os.Stat(filepath.Join(root, "usr", "local", "bin", p)); err == nil {
-			t.Errorf("%s exists after checksum mismatch", p)
-		}
+	if !strings.Contains(arm, "INSTALL_K3S_EXEC=server") {
+		t.Errorf("arm64 script lacks server exec:\n%s", arm)
 	}
 }
 
@@ -1665,9 +1609,8 @@ func FuzzNodeConfigs(f *testing.F) {
 	})
 }
 
-func TestInstallScriptRejectsPathTraversalAndFailsClosedOnInstallScriptMismatch(t *testing.T) {
+func TestInstallScriptRejectsPathTraversal(t *testing.T) {
 	t.Parallel()
-	hex1 := strings.Repeat("a", 64)
 	for _, badVer := range []string{
 		"",
 		"v1.37.2+k3s1/extra",
@@ -1677,49 +1620,10 @@ func TestInstallScriptRejectsPathTraversalAndFailsClosedOnInstallScriptMismatch(
 		"v1.37.2%2Fk3s1",
 		"../v1.37.2+k3s1",
 	} {
-		c := Cluster{
-			Version:             badVer,
-			InstallScriptSHA256: hex1,
-			BinarySHA256:        map[string]string{"amd64": hex1, "arm64": hex1},
-		}
+		c := Cluster{Version: badVer}
 		if _, err := installScript(c, "amd64", controlPlaneRole); err == nil {
 			t.Errorf("installScript accepted bad version %q", badVer)
 		}
-	}
-
-	root := t.TempDir()
-	binDir := filepath.Join(root, "fake")
-	if err := os.MkdirAll(filepath.Join(root, "usr", "local", "bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fakePayload := "#!/bin/sh\necho tampered\n"
-	fakeCurl := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nprintf '#!/bin/sh\\necho tampered\\n' > \"$out\"\n"
-	if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(fakeCurl), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	payloadSum := sha256.Sum256([]byte(fakePayload))
-	realBinHex := hex.EncodeToString(payloadSum[:])
-	c := Cluster{
-		Version:             DefaultVersion,
-		InstallScriptSHA256: hex1,
-		BinarySHA256:        map[string]string{"amd64": realBinHex, "arm64": realBinHex},
-	}
-	rawScript, err := installScript(c, "amd64", controlPlaneRole)
-	if err != nil {
-		t.Fatalf("installScript: %v", err)
-	}
-	rewritten := strings.ReplaceAll(rawScript, "/usr/local/bin/", filepath.Join(root, "usr", "local", "bin")+"/")
-	cmd := exec.Command("sh", "-c", rewritten)
-	cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin"}
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("mismatched install.sh checksum succeeded:\n%s", out)
-	}
-	if _, statErr := os.Stat(filepath.Join(root, "usr", "local", "bin", "k3s")); !os.IsNotExist(statErr) {
-		t.Fatalf("install.sh mismatch still reached binary install")
 	}
 }
 
@@ -1809,26 +1713,21 @@ func TestReadConsoleMetricsAndHetznerRolloutAndContainerAbsence(t *testing.T) {
 	}
 	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), apiSvcObj)
 	a2 := &api{client: msClient, dynamic: dyn}
-	ready, ver, img, err := a2.readMetricsServer(t.Context())
+	ready, ver, err := a2.readMetricsServer(t.Context())
 	if err != nil {
 		t.Fatalf("readMetricsServer: %v", err)
 	}
-	if ready || ver != "" || img != "" {
-		t.Fatalf("readMetricsServer reported rolling-out deployment as ready=%t ver=%q img=%q", ready, ver, img)
+	if ready || ver != "" {
+		t.Fatalf("readMetricsServer reported rolling-out deployment as ready=%t ver=%q", ready, ver)
 	}
 }
 
 func FuzzInstallScript(f *testing.F) {
-	hex1 := strings.Repeat("a", 64)
-	f.Add("v1.37.2+k3s1", "amd64", hex1, hex1)
-	f.Add("../../evil", "amd64", hex1, hex1)
-	f.Add("v1.37.2+k3s1;id", "arm64", hex1, hex1)
-	f.Fuzz(func(t *testing.T, ver, arch, scriptSum, binSum string) {
-		c := Cluster{
-			Version:             ver,
-			InstallScriptSHA256: scriptSum,
-			BinarySHA256:        map[string]string{arch: binSum},
-		}
+	f.Add("v1.37.2+k3s1", "amd64")
+	f.Add("../../evil", "amd64")
+	f.Add("v1.37.2+k3s1;id", "arm64")
+	f.Fuzz(func(t *testing.T, ver, arch string) {
+		c := Cluster{Version: ver}
 		script, err := installScript(c, arch, controlPlaneRole)
 		if err != nil {
 			return
@@ -1837,4 +1736,169 @@ func FuzzInstallScript(f *testing.F) {
 			t.Fatalf("accepted installScript failed sh -n: %v\n%s", err, out)
 		}
 	})
+}
+
+func TestInstallScriptRealShellExecutionAndCleanup(t *testing.T) {
+	t.Parallel()
+	script, err := installScript(Cluster{Version: "v1.38.0+k3s1"}, "amd64", controlPlaneRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("curl failure removes temp script", func(t *testing.T) {
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		workTmp := filepath.Join(tmp, "tmp")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(workTmp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte("#!/bin/sh\nexit 22\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin", "TMPDIR=" + workTmp}
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("installScript with failing curl succeeded:\n%s", out)
+		}
+		entries, err := os.ReadDir(workTmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("leftover temp files after curl failure: %v", entries)
+		}
+	})
+
+	t.Run("curl success passes escaped URL and INSTALL_K3S env then cleans temp script", func(t *testing.T) {
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		workTmp := filepath.Join(tmp, "tmp")
+		curlLog := filepath.Join(tmp, "curl.log")
+		runLog := filepath.Join(tmp, "run.log")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(workTmp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		curlStub := "#!/bin/sh\necho \"$@\" > " + curlLog + "\nfor a in \"$@\"; do if [ \"$prev\" = -o ]; then cat > \"$a\" <<'INNER'\n#!/bin/sh\necho \"ver=$INSTALL_K3S_VERSION exec=$INSTALL_K3S_EXEC skip=$INSTALL_K3S_SKIP_START\" > " + runLog + "\nINNER\nfi; prev=\"$a\"; done\n"
+		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(curlStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin", "TMPDIR=" + workTmp}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("installScript with stub curl failed: %v\n%s", err, out)
+		}
+		gotCurl, err := os.ReadFile(curlLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(gotCurl), "https://raw.githubusercontent.com/k3s-io/k3s/v1.38.0%2Bk3s1/install.sh") {
+			t.Errorf("curl args = %q", string(gotCurl))
+		}
+		gotRun, err := os.ReadFile(runLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(gotRun)) != "ver=v1.38.0+k3s1 exec=server skip=false" {
+			t.Errorf("install.sh env = %q", string(gotRun))
+		}
+		entries, err := os.ReadDir(workTmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("leftover temp files after success: %v", entries)
+		}
+	})
+}
+
+func TestCertManagerAndConsoleYAMLQuoting(t *testing.T) {
+	t.Parallel()
+	for _, ver := range []string{"v1.21.3", "1.0", "123", "true", "false", "null", "1e5", "2026-01-01"} {
+		doc := certManager(ver)
+		var parsed map[string]any
+		if err := yaml.Unmarshal([]byte(doc), &parsed); err != nil {
+			t.Fatalf("yaml.Unmarshal certManager(%q): %v\n%s", ver, err, doc)
+		}
+		spec, _ := parsed["spec"].(map[string]any)
+		gotVer, ok := spec["version"].(string)
+		if !ok || gotVer != ver {
+			t.Errorf("certManager(%q) spec.version = %#v (%T), want string %q", ver, spec["version"], spec["version"], ver)
+		}
+	}
+	for _, img := range []string{"ghcr.io/moostackhq/console:v0.1.0", "ghcr.io/moostackhq/console:1.0", "true", "null", "123"} {
+		doc := consoleObjects(model.ConsoleSpec{Image: img, Version: "v0.1.0"}, nil)
+		found := false
+		for _, part := range strings.Split(doc, "\n---\n") {
+			var obj map[string]any
+			if err := yaml.Unmarshal([]byte(part), &obj); err != nil {
+				t.Fatalf("yaml.Unmarshal consoleObjects(%q): %v", img, err)
+			}
+			if obj["kind"] != "Deployment" {
+				continue
+			}
+			found = true
+			spec := obj["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			containers := spec["containers"].([]any)
+			gotImg, ok := containers[0].(map[string]any)["image"].(string)
+			if !ok || gotImg != img {
+				t.Errorf("consoleObjects(%q) image = %#v (%T), want string %q", img, containers[0].(map[string]any)["image"], containers[0].(map[string]any)["image"], img)
+			}
+		}
+		if !found {
+			t.Fatalf("consoleObjects(%q) had no Deployment document", img)
+		}
+	}
+}
+
+func FuzzCertManagerManifest(f *testing.F) {
+	for _, seed := range []string{"v1.21.3", "1.0", "true", "null", "123", "v1.21.3+meta"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, ver string) {
+		if !model.IsValidVersion(ver) {
+			return
+		}
+		doc := certManager(ver)
+		var parsed map[string]any
+		if err := yaml.Unmarshal([]byte(doc), &parsed); err != nil {
+			t.Fatalf("certManager(%q) invalid YAML: %v\n%s", ver, err, doc)
+		}
+		spec, _ := parsed["spec"].(map[string]any)
+		gotVer, ok := spec["version"].(string)
+		if !ok || gotVer != ver {
+			t.Fatalf("certManager(%q) spec.version = %#v (%T), want %q", ver, spec["version"], spec["version"], ver)
+		}
+	})
+}
+
+func TestPreflightAndAddNodeRefuseInvalidCertManagerVersion(t *testing.T) {
+	t.Parallel()
+	h := &uploadOrderHost{}
+	b := Through(nil, Cluster{Version: DefaultVersion, CertManagerVersion: "v1.21.3/bad"})
+	if _, err := b.Preflight(t.Context(), h, orchestrator.NodeRequest{Name: "node1", ControlPlane: true}); err == nil {
+		t.Fatal("Preflight accepted invalid CertManagerVersion")
+	}
+	if len(h.runs) != 0 {
+		t.Errorf("Preflight ran SSH despite invalid CertManagerVersion: %v", h.runs)
+	}
+	if err := b.AddNode(t.Context(), h, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+		Interface:      "ens10",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+		RegistryTLS:    validTestRegistryTLS(t),
+	}, func(orchestrator.Progress) {}); err == nil {
+		t.Fatal("AddNode accepted invalid CertManagerVersion")
+	}
+	if len(h.runs) != 0 || len(h.uploads) != 0 {
+		t.Errorf("AddNode mutated host despite invalid CertManagerVersion: runs=%v uploads=%v", h.runs, h.uploads)
+	}
 }

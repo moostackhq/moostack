@@ -14,6 +14,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 )
 
 func TestClusterStateFileLifecycleAndFormat(t *testing.T) {
@@ -92,7 +93,7 @@ func TestClusterStateFileLifecycleAndFormat(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("State: %t, %v", ok, err)
 	}
-	if !st.Engine.Equal(engine) || len(st.Nodes) != 2 || st.Nodes[0].Name != "node1" || st.Nodes[1].Name != "node2" {
+	if st.Engine != engine || len(st.Nodes) != 2 || st.Nodes[0].Name != "node1" || st.Nodes[1].Name != "node2" {
 		t.Fatalf("State = %+v", st)
 	}
 	if st.Nodes[1].PublicAddress != netip.MustParseAddr("203.0.113.11") {
@@ -320,9 +321,9 @@ func FuzzParseState(f *testing.F) {
 
 func FuzzStateRoundTrip(f *testing.F) {
 	f.Add("v1.37.2+k3s1", "root@h1", "eth0", "amd64", 2048)
-	f.Add("<<", "<<", "\ta\nb", "\narm64", 0)
+	f.Add("v1.37.2+k3s1", "<<", "\ta\nb", "\narm64", 0)
 	f.Fuzz(func(t *testing.T, engVer, target, iface, arch string, mem int) {
-		if strings.TrimSpace(engVer) == "" || !utf8.ValidString(engVer) ||
+		if !defaults.IsValidVersion(engVer) ||
 			strings.TrimSpace(target) == "" || !utf8.ValidString(target) ||
 			!utf8.ValidString(iface) || !utf8.ValidString(arch) || mem < 0 {
 			return
@@ -351,7 +352,7 @@ func FuzzStateRoundTrip(f *testing.F) {
 			t.Fatalf("State: (%+v, %t, %v)", got, ok, err)
 		}
 		g := got.Nodes[0]
-		if !got.Engine.Equal(eng) || g.Target != n.Target || g.Interface != n.Interface || g.Architecture != n.Architecture || g.MemoryMiB != n.MemoryMiB {
+		if got.Engine != eng || g.Target != n.Target || g.Interface != n.Interface || g.Architecture != n.Architecture || g.MemoryMiB != n.MemoryMiB {
 			t.Fatalf("round-trip mismatch: got %+v want %+v", got, n)
 		}
 	})

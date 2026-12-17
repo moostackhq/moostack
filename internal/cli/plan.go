@@ -176,13 +176,13 @@ type plannedDomainChange struct {
 
 type plannedConsoleChange struct {
 	From model.ComponentState
-	To   resolvedConsolePin
+	To   resolvedConsole
 }
 
 type clusterPlan struct {
 	Ref           string
 	Engine        clusterdir.Engine
-	Pins          resolvedClusterPins
+	Versions      resolvedClusterVersions
 	CPName        string
 	AddCP         *plannedNodeAdd
 	AddWorkers    []plannedNodeAdd
@@ -202,7 +202,7 @@ type clusterPlan struct {
 	SyncComponents         bool
 	HasPlannedState        bool
 	PlannedStateEngine     clusterdir.Engine
-	PlannedStateComponents clusterdir.StateComponents
+	PlannedStateComponents clusterdir.Components
 }
 
 func (p clusterPlan) hasNodeChanges() bool {

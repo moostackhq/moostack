@@ -374,7 +374,6 @@ type NodeState struct {
 type ClusterFeatures struct {
 	MetricsServer        bool
 	MetricsServerVersion string
-	MetricsServerImage   string
 }
 
 type ConsoleSpec struct {
@@ -396,7 +395,6 @@ type ACMEConfig struct {
 type StorageBackend struct {
 	Name        string
 	Version     string
-	Images      map[string]string
 	FS          string
 	Endpoint    string
 	CA          string
@@ -405,7 +403,6 @@ type StorageBackend struct {
 }
 
 func (b StorageBackend) Clone() StorageBackend {
-	b.Images = maps.Clone(b.Images)
 	b.Credentials = maps.Clone(b.Credentials)
 	return b
 }
@@ -457,7 +454,6 @@ type StorageConfig struct {
 type StorageState struct {
 	Name       string
 	Version    string
-	Images     map[string]string
 	FS         string
 	Endpoint   string
 	CA         string

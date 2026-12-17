@@ -338,7 +338,7 @@ func TestCommentPreservingEditEdgeCasesAnchorsMergeKeysAndStateMachine(t *testin
 	})
 
 	t.Run("does not corrupt literal block scalars with hash lines or keep-chomping and preserves flow mapping inline comments", func(t *testing.T) {
-		hashScalar := "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: |-\n    line1\n    # line2\ndomain: old.example.com\n\nfeatures:\n  metrics_server: true\n"
+		hashScalar := "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nacme:\n  email: |-\n    line1\n    # line2\ndomain: old.example.com\n\nfeatures:\n  metrics_server: true\n"
 		dir := t.TempDir()
 		p := filepath.Join(dir, "cluster.yaml")
 		if err := os.WriteFile(p, []byte(hashScalar), 0o644); err != nil {
@@ -348,7 +348,7 @@ func TestCommentPreservingEditEdgeCasesAnchorsMergeKeysAndStateMachine(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantVer := d.Cluster.Engine.Version
+		wantEmail := d.Cluster.ACME.Email
 		if err := d.SetDomain(""); err != nil {
 			t.Fatal(err)
 		}
@@ -356,15 +356,15 @@ func TestCommentPreservingEditEdgeCasesAnchorsMergeKeysAndStateMachine(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		if reopened.Cluster.Engine.Version != wantVer {
-			t.Errorf("hash-prefixed literal scalar corrupted: got %q, want %q", reopened.Cluster.Engine.Version, wantVer)
+		if reopened.Cluster.ACME.Email != wantEmail {
+			t.Errorf("hash-prefixed literal scalar corrupted: got %q, want %q", reopened.Cluster.ACME.Email, wantEmail)
 		}
 		gotHash, _ := os.ReadFile(p)
 		if !strings.Contains(string(gotHash), "    # line2\n\nfeatures:\n") {
 			t.Errorf("blank line after hash-prefixed literal scalar lost:\n%s", gotHash)
 		}
 
-		keepScalar := "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: |+\n    line1\n\ndomain: old.example.com\n\n\nfeatures:\n  metrics_server: true\n"
+		keepScalar := "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nacme:\n  email: |+\n    line1\n\ndomain: old.example.com\n\n\nfeatures:\n  metrics_server: true\n"
 		dir2 := t.TempDir()
 		p2 := filepath.Join(dir2, "cluster.yaml")
 		if err := os.WriteFile(p2, []byte(keepScalar), 0o644); err != nil {
@@ -374,7 +374,7 @@ func TestCommentPreservingEditEdgeCasesAnchorsMergeKeysAndStateMachine(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantVer2 := d2.Cluster.Engine.Version
+		wantEmail2 := d2.Cluster.ACME.Email
 		if err := d2.SetDomain(""); err != nil {
 			t.Fatal(err)
 		}
@@ -382,8 +382,8 @@ func TestCommentPreservingEditEdgeCasesAnchorsMergeKeysAndStateMachine(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		if reopened2.Cluster.Engine.Version != wantVer2 {
-			t.Errorf("keep-chomping literal scalar corrupted: got %q, want %q", reopened2.Cluster.Engine.Version, wantVer2)
+		if reopened2.Cluster.ACME.Email != wantEmail2 {
+			t.Errorf("keep-chomping literal scalar corrupted: got %q, want %q", reopened2.Cluster.ACME.Email, wantEmail2)
 		}
 
 		for name, tc := range map[string]struct {

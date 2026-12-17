@@ -281,7 +281,9 @@ func (a *api) waitTraefikStrictPrefix(ctx context.Context, t *items) error {
 	return err
 }
 
-func certManager(pin CertManagerPin) string {
+const certManagerChartRef = "oci://quay.io/jetstack/charts/cert-manager"
+
+func certManager(version string) string {
 	return fmt.Sprintf(`apiVersion: helm.cattle.io/v1
 kind: HelmChart
 metadata:
@@ -290,27 +292,14 @@ metadata:
   labels:
 %[3]sspec:
   chart: %[4]s
-  targetNamespace: %[5]s
+  version: %[5]q
+  targetNamespace: %[6]s
   createNamespace: true
   valuesContent: |-
     crds:
       enabled: true
     enableCertificateOwnerRef: true
-    image:
-      digest: %[6]s
-    webhook:
-      image:
-        digest: %[7]s
-    cainjector:
-      image:
-        digest: %[8]s
-    acmesolver:
-      image:
-        digest: %[9]s
-    startupapicheck:
-      image:
-        digest: %[10]s
-`, certManagerName, kubeSystemNamespace, yamlMap(4, versionedSystemLabels(partCertManager, pin.Version)), pin.Chart, certManagerNamespace, pin.Controller, pin.Webhook, pin.CAInjector, pin.ACMESolver, pin.StartupAPICheck)
+`, certManagerName, kubeSystemNamespace, yamlMap(4, versionedSystemLabels(partCertManager, version)), certManagerChartRef, version, certManagerNamespace)
 }
 
 const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
@@ -726,7 +715,7 @@ metadata:
         fsGroup: 65532
       containers:
         - name: %[5]s
-          image: %[2]s
+          image: %[2]q
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

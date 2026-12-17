@@ -20,6 +20,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
@@ -525,12 +526,13 @@ func TestClusterStorageDeadWorkerRepairDriftAndPartitions(t *testing.T) {
 			t.Fatalf("repair hetzner via set: %v\n%s", err, stderr)
 		}
 
-		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "xfs", Ready: true})
+		hcVer := defaults.Load().Components.HetznerCSI
+		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "xfs", Version: hcVer, Ready: true})
 		if _, _, err := runStorageCmd(t, c, home, nil, nil, "cluster", "storage", "default", "local", "-y"); err == nil || !strings.Contains(err.Error(), "storage drift") {
 			t.Fatalf("default local with storage config drift = %v, want storage drift refusal", err)
 		}
 
-		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "ext4", Ready: false})
+		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "ext4", Version: hcVer, Ready: false})
 		if _, stderr, err := runStorageCmd(t, c, home, nil, nil, "cluster", "storage", "default", "local", "-y"); err != nil {
 			t.Fatalf("default local on unready hetzner: %v\n%s", err, stderr)
 		}
@@ -550,10 +552,12 @@ func TestClusterStorageDeadWorkerRepairDriftAndPartitions(t *testing.T) {
 		}
 
 		c.hosts["root@h2"].unreachable = true
+		hcVer := defaults.Load().Components.HetznerCSI
 		c.orch.SetStorageState(model.StorageState{
 			Name:       "hetzner",
 			FS:         "ext4",
 			SecretHash: model.StorageSecretHash("tok1"),
+			Version:    hcVer,
 			Ready:      false,
 		})
 
@@ -561,12 +565,12 @@ func TestClusterStorageDeadWorkerRepairDriftAndPartitions(t *testing.T) {
 			t.Fatalf("node-remove --unreachable with unready storage: %v\n%s", err, stderr)
 		}
 
-		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "ext4", SecretHash: model.StorageSecretHash("tok1"), Ready: true})
+		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "ext4", SecretHash: model.StorageSecretHash("tok1"), Version: hcVer, Ready: true})
 		if _, stderr, err := runStorageCmd(t, c, home, nil, nil, "cluster", "node-add", "-y", "root@h3"); err != nil {
 			t.Fatalf("add node2 on h3: %v\n%s", err, stderr)
 		}
 		c.hosts["root@h3"].unreachable = true
-		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "ext4", SecretHash: model.StorageSecretHash("tok1"), Ready: false})
+		c.orch.SetStorageState(model.StorageState{Name: "hetzner", FS: "ext4", SecretHash: model.StorageSecretHash("tok1"), Version: hcVer, Ready: false})
 		dir := filepath.Join(home, "clusters", "default", "prod")
 		d, err := clusterdir.Open(dir)
 		if err != nil {

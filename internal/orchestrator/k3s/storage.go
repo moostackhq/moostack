@@ -28,17 +28,18 @@ import (
 )
 
 const (
-	defaultHCloudEndpoint = "https://api.hetzner.cloud/v1"
-	hcloudVerifyTimeout   = 30 * time.Second
+	hcloudDriverImageRepo    = "docker.io/hetznercloud/hcloud-csi-driver"
+	hcloudAttacherImage      = "registry.k8s.io/sig-storage/csi-attacher:v4.13.1"
+	hcloudResizerImage       = "registry.k8s.io/sig-storage/csi-resizer:v2.3.1"
+	hcloudProvisionerImage   = "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1"
+	hcloudRegistrarImage     = "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1"
+	hcloudLivenessProbeImage = "registry.k8s.io/sig-storage/livenessprobe:v2.20.1"
+	defaultHCloudEndpoint    = "https://api.hetzner.cloud/v1"
+	hcloudVerifyTimeout      = 30 * time.Second
 )
 
-var hcloudCSIRequiredImages = []string{
-	"driver",
-	"attacher",
-	"provisioner",
-	"resizer",
-	"node_driver_registrar",
-	"livenessprobe",
+func hcloudDriverImage(version string) string {
+	return hcloudDriverImageRepo + ":" + version
 }
 
 func validateHCloudEndpoint(raw string) (*url.URL, error) {
@@ -127,10 +128,8 @@ func (b *Backend) reconcileStorage(ctx context.Context, want model.StorageConfig
 		if hetzner.SecretHash == "" {
 			hetzner.SecretHash = model.StorageSecretHash(tok)
 		}
-		for _, key := range hcloudCSIRequiredImages {
-			if !isDigestImageRef(hetzner.Images[key]) {
-				return fmt.Errorf("hetzner storage backend image %q (%q) must be pinned with @sha256:<64hex>", key, hetzner.Images[key])
-			}
+		if !model.IsOCITag(hetzner.Version) {
+			return fmt.Errorf("hetzner storage backend version %q is invalid", hetzner.Version)
 		}
 	}
 
@@ -309,26 +308,18 @@ func (a *api) readHetznerStorage(ctx context.Context) (model.StorageState, bool,
 
 	controllerReady := false
 	caConsistent := false
-	liveImages := map[string]string{}
+	var controllerContainers []corev1.Container
+	var controllerDriverImg string
 	if hasDep {
-		st.Version = versionOf(dep)
-		for _, c := range dep.Spec.Template.Spec.Containers {
-			switch c.Name {
-			case "hcloud-csi-driver":
-				liveImages["driver"] = c.Image
+		controllerContainers = dep.Spec.Template.Spec.Containers
+		for _, c := range controllerContainers {
+			if c.Name == "hcloud-csi-driver" {
+				controllerDriverImg = c.Image
 				for _, e := range c.Env {
 					if e.Name == "HCLOUD_ENDPOINT" {
 						st.Endpoint = e.Value
 					}
 				}
-			case "csi-attacher":
-				liveImages["attacher"] = c.Image
-			case "csi-resizer":
-				liveImages["resizer"] = c.Image
-			case "csi-provisioner":
-				liveImages["provisioner"] = c.Image
-			case "liveness-probe":
-				liveImages["livenessprobe"] = c.Image
 			}
 		}
 		podHash := dep.Spec.Template.Annotations[secretHashAnnotation]
@@ -349,40 +340,52 @@ func (a *api) readHetznerStorage(ctx context.Context) (model.StorageState, bool,
 
 	nodeReady := false
 	if hasDS {
-		var dsHasDriver, dsHasLiveness bool
-		for _, c := range ds.Spec.Template.Spec.Containers {
-			switch c.Name {
-			case "csi-node-driver-registrar":
-				liveImages["node_driver_registrar"] = c.Image
-			case "hcloud-csi-driver":
-				dsHasDriver = true
-				if liveImages["driver"] != "" && liveImages["driver"] != c.Image {
-					delete(liveImages, "driver")
-				}
-			case "liveness-probe":
-				dsHasLiveness = true
-				if liveImages["livenessprobe"] != "" && liveImages["livenessprobe"] != c.Image {
-					delete(liveImages, "livenessprobe")
-				}
+		if hasDep {
+			if imgTag, ok := strings.CutPrefix(controllerDriverImg, hcloudDriverImageRepo+":"); ok &&
+				model.IsOCITag(imgTag) &&
+				labelSafeVersion(imgTag) == versionOf(dep) &&
+				versionOf(ds) == versionOf(dep) &&
+				hcloudControllerImagesMatch(controllerContainers, imgTag) &&
+				hcloudNodeImagesMatch(ds.Spec.Template.Spec.Containers, imgTag) {
+				st.Version = imgTag
 			}
 		}
-		if !dsHasDriver {
-			delete(liveImages, "driver")
-		}
-		if !dsHasLiveness {
-			delete(liveImages, "livenessprobe")
-		}
-		if st.Version != "" && versionOf(ds) != st.Version {
-			st.Version = ""
-		}
 		nodeReady = daemonSetReady(*ds)
-	}
-	if len(liveImages) > 0 {
-		st.Images = liveImages
 	}
 
 	st.Ready = hasSC && hasDriver && secretConsistent && st.SecretHash != "" && caConsistent && controllerReady && nodeReady
 	return st, true, nil
+}
+
+func hcloudControllerImagesMatch(containers []corev1.Container, version string) bool {
+	want := map[string]string{
+		"csi-attacher":      hcloudAttacherImage,
+		"csi-resizer":       hcloudResizerImage,
+		"csi-provisioner":   hcloudProvisionerImage,
+		"hcloud-csi-driver": hcloudDriverImage(version),
+		"liveness-probe":    hcloudLivenessProbeImage,
+	}
+	return containersMatchImages(containers, want)
+}
+
+func hcloudNodeImagesMatch(containers []corev1.Container, version string) bool {
+	want := map[string]string{
+		"csi-node-driver-registrar": hcloudRegistrarImage,
+		"hcloud-csi-driver":         hcloudDriverImage(version),
+		"liveness-probe":            hcloudLivenessProbeImage,
+	}
+	return containersMatchImages(containers, want)
+}
+
+func containersMatchImages(containers []corev1.Container, want map[string]string) bool {
+	seen := make(map[string]bool, len(want))
+	for _, c := range containers {
+		img, ok := want[c.Name]
+		if ok && c.Image == img {
+			seen[c.Name] = true
+		}
+	}
+	return len(seen) == len(want)
 }
 
 func daemonSetReady(ds appsv1.DaemonSet) bool {
@@ -1194,7 +1197,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 						"containers": []any{
 							map[string]any{
 								"name":            "hcloud-csi-driver",
-								"image":           cfg.Images["driver"],
+								"image":           hcloudDriverImage(cfg.Version),
 								"imagePullPolicy": "IfNotPresent",
 								"command":         []any{"/bin/hcloud-csi-driver", "-controller"},
 								"env":             driverEnv,
@@ -1212,7 +1215,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 							},
 							map[string]any{
 								"name":            "csi-attacher",
-								"image":           cfg.Images["attacher"],
+								"image":           hcloudAttacherImage,
 								"imagePullPolicy": "IfNotPresent",
 								"args":            []any{"--csi-address=/run/csi/socket", "--timeout=60s"},
 								"volumeMounts": []any{
@@ -1221,7 +1224,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 							},
 							map[string]any{
 								"name":            "csi-resizer",
-								"image":           cfg.Images["resizer"],
+								"image":           hcloudResizerImage,
 								"imagePullPolicy": "IfNotPresent",
 								"args":            []any{"--csi-address=/run/csi/socket", "--timeout=60s"},
 								"volumeMounts": []any{
@@ -1230,7 +1233,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 							},
 							map[string]any{
 								"name":            "csi-provisioner",
-								"image":           cfg.Images["provisioner"],
+								"image":           hcloudProvisionerImage,
 								"imagePullPolicy": "IfNotPresent",
 								"args":            []any{"--csi-address=/run/csi/socket", "--feature-gates=Topology=true", "--default-fstype=" + fsType},
 								"volumeMounts": []any{
@@ -1239,7 +1242,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 							},
 							map[string]any{
 								"name":            "liveness-probe",
-								"image":           cfg.Images["livenessprobe"],
+								"image":           hcloudLivenessProbeImage,
 								"imagePullPolicy": "IfNotPresent",
 								"args":            []any{"--csi-address=/run/csi/socket"},
 								"ports": []any{
@@ -1304,7 +1307,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 						"containers": []any{
 							map[string]any{
 								"name":            "hcloud-csi-driver",
-								"image":           cfg.Images["driver"],
+								"image":           hcloudDriverImage(cfg.Version),
 								"imagePullPolicy": "IfNotPresent",
 								"command":         []any{"/bin/hcloud-csi-driver", "-node"},
 								"env": []any{
@@ -1342,7 +1345,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 							},
 							map[string]any{
 								"name":            "csi-node-driver-registrar",
-								"image":           cfg.Images["node_driver_registrar"],
+								"image":           hcloudRegistrarImage,
 								"imagePullPolicy": "IfNotPresent",
 								"args": []any{
 									"--csi-address=/csi/socket",
@@ -1355,7 +1358,7 @@ func hcloudCSIObjects(cfg model.StorageBackend) []*unstructured.Unstructured {
 							},
 							map[string]any{
 								"name":            "liveness-probe",
-								"image":           cfg.Images["livenessprobe"],
+								"image":           hcloudLivenessProbeImage,
 								"imagePullPolicy": "IfNotPresent",
 								"args":            []any{"--csi-address=/csi/socket"},
 								"ports": []any{

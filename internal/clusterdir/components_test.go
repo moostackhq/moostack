@@ -1,7 +1,7 @@
 package clusterdir_test
 
 import (
-	"errors"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -11,447 +11,355 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 )
 
-func TestClusterFileComponentsParsingAndRoundTrip(t *testing.T) {
+func TestClusterComponentsRoundTripAndValidation(t *testing.T) {
 	t.Parallel()
-	hex1 := strings.Repeat("1", 64)
-	hex2 := strings.Repeat("2", 64)
-	hex3 := strings.Repeat("3", 64)
-	hex4 := strings.Repeat("4", 64)
-	hex5 := strings.Repeat("5", 64)
-	hex6 := strings.Repeat("6", 64)
-
-	t.Run("version-only components round-trip", func(t *testing.T) {
-		t.Parallel()
-		want := clusterdir.Cluster{
-			Ref:      "acme/prod",
-			Engine:   clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
-			Features: clusterdir.Features{MetricsServer: true},
-			Storage: clusterdir.Storage{
-				Hetzner: &clusterdir.HetznerStorage{Token: "${secrets.HCLOUD_TOKEN}"},
-			},
-			Components: clusterdir.ClusterComponents{
-				Console:       &clusterdir.ImageComponentPin{Version: "v0.1.0"},
-				Zot:           &clusterdir.BinaryComponentPin{Version: "v2.1.23"},
-				CertManager:   &clusterdir.CertManagerComponentPin{Version: "v1.21.3"},
-				MetricsServer: &clusterdir.ImageComponentPin{Version: "v0.9.0"},
-				HetznerCSI:    &clusterdir.HetznerCSIComponentPin{Version: "v2.25.0"},
-			},
-		}
-		path := filepath.Join(t.TempDir(), "prod")
-		if _, err := clusterdir.Init(path, want); err != nil {
-			t.Fatalf("Init: %v", err)
-		}
-		got, err := clusterdir.Open(path)
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		if !got.Cluster.Equal(want) {
-			t.Fatalf("round-trip mismatch:\n got: %+v\nwant: %+v", got.Cluster, want)
-		}
-	})
-
-	t.Run("cryptographic escape-hatch pins round-trip", func(t *testing.T) {
-		t.Parallel()
-		want := clusterdir.Cluster{
-			Ref: "acme/prod",
-			Engine: clusterdir.Engine{
-				Type:                "k3s",
-				Version:             "v1.37.9+k3s1",
-				InstallScriptSHA256: hex1,
-				SHA256:              map[string]string{"amd64": hex2, "arm64": hex3},
-			},
-			Features: clusterdir.Features{MetricsServer: true},
-			Storage: clusterdir.Storage{
-				Hetzner: &clusterdir.HetznerStorage{Token: "${secrets.HCLOUD_TOKEN}"},
-			},
-			Components: clusterdir.ClusterComponents{
-				Console: &clusterdir.ImageComponentPin{
-					Version: "v0.2.0",
-					Digest:  "sha256:" + hex1,
-				},
-				Zot: &clusterdir.BinaryComponentPin{
-					Version: "v2.2.0",
-					SHA256:  map[string]string{"amd64": hex2, "arm64": hex3},
-				},
-				CertManager: &clusterdir.CertManagerComponentPin{
-					Version: "v1.22.0",
-					Chart:   "oci://quay.io/jetstack/charts/cert-manager@sha256:" + hex4,
-					Images: &clusterdir.CertManagerImages{
-						Controller:      "sha256:" + hex1,
-						Webhook:         "sha256:" + hex2,
-						CAInjector:      "sha256:" + hex3,
-						ACMESolver:      "sha256:" + hex4,
-						StartupAPICheck: "sha256:" + hex5,
-					},
-				},
-				MetricsServer: &clusterdir.ImageComponentPin{
-					Version: "v0.9.1",
-					Image:   "registry.k8s.io/metrics-server/metrics-server:v0.9.1@sha256:" + hex5,
-				},
-				HetznerCSI: &clusterdir.HetznerCSIComponentPin{
-					Version: "v2.26.0",
-					Images: &clusterdir.HetznerCSIImages{
-						Driver:              "docker.io/hetznercloud/hcloud-csi-driver:v2.26.0@sha256:" + hex1,
-						Attacher:            "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:" + hex2,
-						Provisioner:         "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:" + hex3,
-						Resizer:             "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:" + hex4,
-						NodeDriverRegistrar: "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:" + hex5,
-						LivenessProbe:       "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:" + hex6,
-					},
-				},
-			},
-		}
-		path := filepath.Join(t.TempDir(), "prod")
-		if _, err := clusterdir.Init(path, want); err != nil {
-			t.Fatalf("Init: %v", err)
-		}
-		got, err := clusterdir.Open(path)
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		if !got.Cluster.Equal(want) {
-			t.Fatalf("escape-hatch round-trip mismatch:\n got: %+v\nwant: %+v", got.Cluster, want)
-		}
-	})
-}
-
-func TestClusterFileComponentsValidationRefusals(t *testing.T) {
-	t.Parallel()
-	hexA := strings.Repeat("a", 64)
-	hexB := strings.Repeat("b", 64)
-	base := "version: \"1.0\"\nref: acme/prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n"
-
-	cases := map[string]struct {
-		yaml string
-		want string
-	}{
-		"metrics_server without feature": {
-			yaml: base + "components:\n  metrics_server:\n    version: v0.9.0\n",
-			want: "features.metrics_server",
+	dir := filepath.Join(t.TempDir(), "prod")
+	want := clusterdir.Cluster{
+		Ref:      "prod",
+		Engine:   clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
+		Features: clusterdir.Features{MetricsServer: true},
+		Storage: clusterdir.Storage{
+			Hetzner: &clusterdir.HetznerStorage{Token: "${secrets.HCLOUD_TOKEN}"},
 		},
-		"hetzner_csi without storage": {
-			yaml: base + "components:\n  hetzner_csi:\n    version: v2.25.0\n",
-			want: "storage.hetzner",
-		},
-		"console unverified mutable tag image": {
-			yaml: base + "components:\n  console:\n    version: v0.1.0\n    image: ghcr.io/moostackhq/console:v0.1.0\n",
-			want: "@sha256:",
-		},
-		"console invalid digest": {
-			yaml: base + "components:\n  console:\n    version: v0.1.0\n    digest: sha256:nothex\n",
-			want: "digest",
-		},
-		"console both digest and image": {
-			yaml: base + "components:\n  console:\n    version: v0.1.0\n    digest: sha256:" + hexA + "\n    image: ghcr.io/moostackhq/console:v0.1.0@sha256:" + hexA + "\n",
-			want: "mutually exclusive",
-		},
-		"console missing version": {
-			yaml: base + "components:\n  console:\n    digest: sha256:" + hexA + "\n",
-			want: "version",
-		},
-		"zot partial sha256 missing arm64": {
-			yaml: base + "components:\n  zot:\n    version: v2.1.23\n    sha256:\n      amd64: " + hexA + "\n",
-			want: "arm64",
-		},
-		"engine partial escape hatch script only": {
-			yaml: "version: \"1.0\"\nref: acme/prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  install_script_sha256: " + hexA + "\n",
-			want: "sha256",
-		},
-		"engine partial escape hatch sha256 only": {
-			yaml: "version: \"1.0\"\nref: acme/prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  sha256:\n    amd64: " + hexA + "\n    arm64: " + hexB + "\n",
-			want: "install_script_sha256",
-		},
-		"cert_manager chart without images": {
-			yaml: base + "components:\n  cert_manager:\n    version: v1.21.3\n    chart: oci://quay.io/jetstack/charts/cert-manager@sha256:" + hexA + "\n",
-			want: "images",
-		},
-		"cert_manager non-oci chart": {
-			yaml: base + "components:\n  cert_manager:\n    version: v1.21.3\n    chart: https://charts.jetstack.io/cert-manager\n    images:\n      controller: sha256:" + hexA + "\n      webhook: sha256:" + hexA + "\n      cainjector: sha256:" + hexA + "\n      acmesolver: sha256:" + hexA + "\n      startupapicheck: sha256:" + hexA + "\n",
-			want: "oci://",
-		},
-		"hetzner_csi mutable tag image": {
-			yaml: base + "storage:\n  hetzner:\n    token: \"${secrets.HCLOUD_TOKEN}\"\ncomponents:\n  hetzner_csi:\n    version: v2.25.0\n    images:\n      driver: docker.io/hetznercloud/hcloud-csi-driver:v2.25.0\n      attacher: registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:" + hexA + "\n      provisioner: registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:" + hexA + "\n      resizer: registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:" + hexA + "\n      node_driver_registrar: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:" + hexA + "\n      livenessprobe: registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:" + hexA + "\n",
-			want: "@sha256:",
-		},
-		"unknown component key": {
-			yaml: base + "components:\n  traefik:\n    version: v3.0.0\n",
-			want: "traefik",
+		Components: clusterdir.Components{
+			Console:       "v0.1.0",
+			Zot:           "v2.1.23",
+			CertManager:   "v1.21.3",
+			MetricsServer: "v0.9.0",
+			HetznerCSI:    "v2.25.0",
 		},
 	}
+	if _, err := clusterdir.Init(dir, want); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	opened, err := clusterdir.Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if !opened.Cluster.Equal(want) {
+		t.Fatalf("opened = %+v, want %+v", opened.Cluster, want)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, clusterdir.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"components:",
+		"  console: v0.1.0",
+		"  zot: v2.1.23",
+		"  cert_manager: v1.21.3",
+		"  metrics_server: v0.9.0",
+		"  hetzner_csi: v2.25.0",
+	} {
+		if !strings.Contains(string(raw), line) {
+			t.Errorf("cluster.yaml missing %q:\n%s", line, raw)
+		}
+	}
+	for _, special := range []string{"1.0", "true", "null", "123", "0x10", "1e5", "2026-01-01"} {
+		spDir := filepath.Join(t.TempDir(), "sp-"+special)
+		c := clusterdir.Cluster{
+			Ref:    "prod",
+			Engine: clusterdir.Engine{Type: "k3s", Version: special},
+			Components: clusterdir.Components{
+				Console:     special,
+				Zot:         special,
+				CertManager: special,
+			},
+		}
+		if _, err := clusterdir.Init(spDir, c); err != nil {
+			t.Fatalf("Init(%s): %v", special, err)
+		}
+		got, err := clusterdir.Open(spDir)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", special, err)
+		}
+		if !got.Cluster.Equal(c) {
+			t.Errorf("special scalar %q round-trip mismatch: got %+v, want %+v", special, got.Cluster, c)
+		}
+	}
+}
 
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			_, err := clusterdir.ParseCluster([]byte(tc.yaml))
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("ParseCluster(%s) = %v, want error containing %q", name, err, tc.want)
+func TestClusterComponentsRejectsInvalidAndLegacyPins(t *testing.T) {
+	t.Parallel()
+	oversized := strings.Repeat("a", 5000)
+	cases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "metrics_server set while disabled",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  metrics_server: v0.9.0\n",
+		},
+		{
+			name: "hetzner_csi set while unset",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  hetzner_csi: v2.25.0\n",
+		},
+		{
+			name: "legacy nested console mapping",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n    digest: sha256:0000\n",
+		},
+		{
+			name: "legacy engine sha256 field",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  install_script_sha256: deadbeef\n",
+		},
+		{
+			name: "legacy unknown component key",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  images: {}\n",
+		},
+		{
+			name: "empty component version",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: \"\"\n",
+		},
+		{
+			name: "empty zot version",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  zot: \"\"\n",
+		},
+		{
+			name: "empty cert_manager version",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  cert_manager: \"\"\n",
+		},
+		{
+			name: "shell metachar in engine version",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: \"v1.37.2;rm -rf /\"\n",
+		},
+		{
+			name: "plus in console oci tag",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0+build1\n",
+		},
+		{
+			name: "plus in metrics_server oci tag",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nfeatures:\n  metrics_server: true\ncomponents:\n  metrics_server: v0.9.0+build1\n",
+		},
+		{
+			name: "plus in hetzner_csi oci tag",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents:\n  hetzner_csi: v2.25.0+build1\n",
+		},
+		{
+			name: "digest in console string",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0@sha256:0000\n",
+		},
+		{
+			name: "traversal in zot version",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  zot: v2..1\n",
+		},
+		{
+			name: "invalid cert_manager version",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  cert_manager: v1.21.3/bad\n",
+		},
+		{
+			name: "oversized engine version truncated in error",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: " + oversized + "\n",
+		},
+		{
+			name: "oversized component version truncated in error",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: " + oversized + "\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "prod")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), []byte(tc.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := clusterdir.Open(dir)
+			if err == nil {
+				t.Fatalf("Open accepted invalid cluster.yaml:\n%s", tc.yaml)
+			}
+			if len(err.Error()) > 512 {
+				t.Errorf("error length = %d, want <= 512: %q", len(err.Error()), err.Error()[:160])
 			}
 		})
 	}
 }
 
-func TestClusterStateComponentsRoundTripAndOnDemandLifecycle(t *testing.T) {
+func TestStateComponentsRoundTripAndRefusals(t *testing.T) {
 	t.Parallel()
-	hex1 := strings.Repeat("1", 64)
-	hex2 := strings.Repeat("2", 64)
-	hex3 := strings.Repeat("3", 64)
-	hex4 := strings.Repeat("4", 64)
-	hex5 := strings.Repeat("5", 64)
-	hex6 := strings.Repeat("6", 64)
-
-	path := filepath.Join(t.TempDir(), "prod")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{
-		Ref:    "acme/prod",
+	dir := filepath.Join(t.TempDir(), "prod")
+	d, err := clusterdir.Init(dir, clusterdir.Cluster{
+		Ref:    "prod",
 		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	st := clusterdir.State{
-		Engine: clusterdir.Engine{
-			Type:                "k3s",
-			Version:             "v1.37.2+k3s1",
-			InstallScriptSHA256: hex1,
-			SHA256:              map[string]string{"amd64": hex2, "arm64": hex3},
-		},
-		Components: clusterdir.StateComponents{
-			Console: &clusterdir.ConsoleState{
-				Version: "edge-abc1234",
-				Image:   "moostack.local/moostack-system/console@sha256:" + hex1,
-				Channel: "edge",
-			},
-			Zot: &clusterdir.ZotState{
-				Version: "v2.1.23",
-				SHA256:  map[string]string{"amd64": hex2, "arm64": hex3},
-			},
-			CertManager: &clusterdir.CertManagerState{
-				Version: "v1.21.3",
-				Chart:   "oci://quay.io/jetstack/charts/cert-manager@sha256:" + hex4,
-				Images: clusterdir.CertManagerImages{
-					Controller:      "sha256:" + hex1,
-					Webhook:         "sha256:" + hex2,
-					CAInjector:      "sha256:" + hex3,
-					ACMESolver:      "sha256:" + hex4,
-					StartupAPICheck: "sha256:" + hex5,
-				},
-			},
+	want := clusterdir.State{
+		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
+		Components: clusterdir.Components{
+			Console:       "edge-abc1234",
+			Zot:           "v2.1.23",
+			CertManager:   "v1.21.3",
+			MetricsServer: "v0.9.0",
+			HetznerCSI:    "v2.25.0",
 		},
 		Nodes: []clusterdir.Node{{
 			Name:           "node1",
-			Target:         "root@203.0.113.10",
-			ControlPlane:   true,
+			Target:         "root@h1",
 			HostKey:        hostKey(t),
-			PrivateAddress: netip.MustParseAddr("10.0.0.10"),
-			Interface:      "eth0",
+			ControlPlane:   true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+			Interface:      "ens10",
 			Architecture:   "amd64",
 			MemoryMiB:      2048,
 		}},
 	}
-	if err := d.WriteState(st); err != nil {
+	if err := d.WriteState(want); err != nil {
 		t.Fatalf("WriteState: %v", err)
 	}
-
-	raw, err := os.ReadFile(filepath.Join(path, clusterdir.StateFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(raw)
-	for _, want := range []string{
-		`install_script_sha256: "` + hex1 + `"`,
-		"channel: edge",
-		"moostack.local/moostack-system/console@sha256:" + hex1,
-		"oci://quay.io/jetstack/charts/cert-manager@sha256:" + hex4,
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("cluster.state.yaml missing %q:\n%s", want, text)
-		}
-	}
-	for _, absent := range []string{"metrics_server:", "hetzner_csi:"} {
-		if strings.Contains(text, absent) {
-			t.Errorf("cluster.state.yaml unexpectedly contains %q before enabled:\n%s", absent, text)
-		}
-	}
-
 	got, ok, err := d.State()
 	if err != nil || !ok {
-		t.Fatalf("State: ok=%t err=%v", ok, err)
+		t.Fatalf("State: ok=%v err=%v", ok, err)
 	}
-	if !got.Engine.Equal(st.Engine) || !got.Components.Equal(st.Components) {
-		t.Fatalf("State mismatch:\n got: %+v\nwant: %+v", got, st)
+	if got.Engine != want.Engine || got.Components != want.Components {
+		t.Fatalf("state = %+v, want %+v", got, want)
 	}
 
-	err = d.UpdateState(func(s *clusterdir.State) error {
-		s.Components.MetricsServer = &clusterdir.MetricsServerState{
-			Version: "v0.9.0",
-			Image:   "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:" + hex5,
-		}
-		s.Components.HetznerCSI = &clusterdir.HetznerCSIState{
-			Version: "v2.25.0",
-			Images: clusterdir.HetznerCSIImages{
-				Driver:              "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:" + hex1,
-				Attacher:            "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:" + hex2,
-				Provisioner:         "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:" + hex3,
-				Resizer:             "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:" + hex4,
-				NodeDriverRegistrar: "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:" + hex5,
-				LivenessProbe:       "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:" + hex6,
-			},
-		}
+	if err := d.UpdateState(func(s *clusterdir.State) error {
+		s.Components.MetricsServer = ""
+		s.Components.HetznerCSI = ""
 		return nil
-	})
-	if err != nil {
-		t.Fatalf("UpdateState(enable): %v", err)
+	}); err != nil {
+		t.Fatalf("UpdateState clear optional: %v", err)
 	}
-	got, _, err = d.State()
+	raw, err := os.ReadFile(filepath.Join(dir, clusterdir.StateFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Components.MetricsServer == nil || got.Components.MetricsServer.Version != "v0.9.0" {
-		t.Fatalf("MetricsServer after enable = %+v", got.Components.MetricsServer)
-	}
-	if got.Components.HetznerCSI == nil || got.Components.HetznerCSI.Version != "v2.25.0" {
-		t.Fatalf("HetznerCSI after enable = %+v", got.Components.HetznerCSI)
+	if strings.Contains(string(raw), "metrics_server:") || strings.Contains(string(raw), "hetzner_csi:") {
+		t.Errorf("cleared optional components remained in cluster.state.yaml:\n%s", raw)
 	}
 
-	err = d.UpdateState(func(s *clusterdir.State) error {
-		s.Components.MetricsServer = nil
-		s.Components.HetznerCSI = nil
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("UpdateState(disable): %v", err)
+	beforeBytes := raw
+	for _, bad := range []clusterdir.Components{
+		{Console: "v0.1.0+plus"},
+		{MetricsServer: "v0.9.0+plus"},
+		{HetznerCSI: "v2.25.0+plus"},
+		{Zot: "../evil"},
+		{CertManager: "v1.21.3;id"},
+		{Console: strings.Repeat("a", 5000)},
+	} {
+		err := d.WriteState(clusterdir.State{
+			Engine:     want.Engine,
+			Components: bad,
+			Nodes:      want.Nodes,
+		})
+		if err == nil {
+			t.Errorf("WriteState(%+v) succeeded, want refusal", bad)
+		} else if len(err.Error()) > 512 {
+			t.Errorf("WriteState error too long: %d bytes", len(err.Error()))
+		}
+		err = d.UpdateState(func(s *clusterdir.State) error {
+			s.Components = bad
+			return nil
+		})
+		if err == nil {
+			t.Errorf("UpdateState(%+v) succeeded, want refusal", bad)
+		}
 	}
-	raw, err = os.ReadFile(filepath.Join(path, clusterdir.StateFileName))
+	afterBytes, err := os.ReadFile(filepath.Join(dir, clusterdir.StateFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, absent := range []string{"metrics_server:", "hetzner_csi:"} {
-		if strings.Contains(string(raw), absent) {
-			t.Errorf("cluster.state.yaml still contains %q after disable:\n%s", absent, raw)
+	if string(afterBytes) != string(beforeBytes) {
+		t.Errorf("refused WriteState/UpdateState mutated cluster.state.yaml")
+	}
+
+	for _, badYAML := range []string{
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: \"\"\nnodes: []\n",
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\nnodes: []\n",
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  install_script_sha256: abc\nnodes: []\n",
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  metrics_server: v0.9.0+plus\nnodes: []\n",
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  zot: v2..1\nnodes: []\n",
+	} {
+		badDir := filepath.Join(t.TempDir(), "badstate")
+		bd, err := clusterdir.Init(badDir, clusterdir.Cluster{
+			Ref:    "prod",
+			Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badDir, clusterdir.StateFileName), []byte(badYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := bd.State(); err == nil {
+			t.Errorf("State() accepted invalid cluster.state.yaml:\n%s", badYAML)
 		}
 	}
 }
 
-func TestEmptyEscapeHatchMapsAndNonOCITagDigestAreRefused(t *testing.T) {
+func TestRemoveStorageHetznerRemovesComponentAndPreservesLayout(t *testing.T) {
 	t.Parallel()
-	hex1 := strings.Repeat("a", 64)
-	cases := map[string]string{
-		"empty engine sha256 without install_script_sha256": `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-  sha256: {}
-`,
-		"empty engine sha256": `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-  install_script_sha256: ` + hex1 + `
-  sha256: {}
-`,
-		"empty zot sha256": `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-components:
-  zot:
-    version: v2.1.23
-    sha256: {}
-`,
-		"empty cert_manager images": `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-components:
-  cert_manager:
-    version: v1.21.3
-    images: {}
-`,
-		"empty hetzner_csi images": `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-storage:
-  hetzner:
-    token: ${secrets.HCLOUD_TOKEN}
-components:
-  hetzner_csi:
-    version: v2.25.0
-    images: {}
-`,
-		"non-OCI-tag version with digest": `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-components:
-  console:
-    version: v0.1.0+custom
-    digest: sha256:` + hex1 + `
-`,
+	cases := []struct {
+		name        string
+		yaml        string
+		wantContain []string
+		wantAbsent  []string
+	}{
+		{
+			name: "sole hetzner_csi removes components block",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents:\n  hetzner_csi: v2.25.0\n",
+			wantAbsent: []string{
+				"hetzner_csi",
+				"components:",
+				"hetzner:",
+			},
+		},
+		{
+			name: "sibling components and comments preserved",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\n# keep components header\ncomponents:\n  zot: v2.1.23 # keep zot\n  hetzner_csi: v2.25.0\n  cert_manager: v1.21.3\n",
+			wantContain: []string{
+				"# keep components header",
+				"zot: v2.1.23 # keep zot",
+				"cert_manager: v1.21.3",
+			},
+			wantAbsent: []string{
+				"hetzner_csi",
+				"hetzner:",
+			},
+		},
+		{
+			name: "components null preserved when hetzner_csi unset",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents: null # keep null\n",
+			wantContain: []string{
+				"components: null # keep null",
+			},
+			wantAbsent: []string{
+				"hetzner:",
+			},
+		},
+		{
+			name: "flow-style components removes only hetzner_csi",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents: {zot: v2.1.23, hetzner_csi: v2.25.0}\n",
+			wantContain: []string{
+				"zot: v2.1.23",
+			},
+			wantAbsent: []string{
+				"hetzner_csi",
+				"hetzner:",
+			},
+		},
+		{
+			name: "merge key fallback removes hetzner_csi cleanly",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  hetzner:\n    token: ${secrets.T}\ncomponents:\n  <<: &base {zot: v2.1.23, hetzner_csi: v2.25.0}\n",
+			wantContain: []string{
+				"zot: v2.1.23",
+			},
+			wantAbsent: []string{
+				"hetzner:",
+			},
+		},
 	}
-	for name, body := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(body), 0o644); err != nil {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "prod")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := clusterdir.Open(dir); err == nil {
-				t.Fatalf("Open(%s) succeeded, want validation error", name)
-			}
-		})
-	}
-}
-
-func TestRemoveStorageHetznerAlsoRemovesHetznerCSIComponentPin(t *testing.T) {
-	t.Parallel()
-	for name, extra := range map[string]struct {
-		yaml           string
-		wantConsolePin bool
-	}{
-		"sole component pin removes components block": {
-			yaml: `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-storage:
-  hetzner:
-    token: ${secrets.HCLOUD_TOKEN}
-components:
-  hetzner_csi:
-    version: v2.25.0
-`,
-			wantConsolePin: false,
-		},
-		"sibling component pin preserved": {
-			yaml: `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-storage:
-  hetzner:
-    token: ${secrets.HCLOUD_TOKEN}
-components:
-  console:
-    version: v0.1.0
-  hetzner_csi:
-    version: v2.25.0
-`,
-			wantConsolePin: true,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(extra.yaml), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), []byte(tc.yaml), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			d, err := clusterdir.Open(dir)
@@ -460,226 +368,136 @@ components:
 			}
 			if err := d.RemoveStorageHetzner(); err != nil {
 				t.Fatalf("RemoveStorageHetzner: %v", err)
+			}
+			if d.Cluster.Storage.Hetzner != nil || d.Cluster.Components.HetznerCSI != "" {
+				t.Fatalf("in-memory cluster still has hetzner: %+v", d.Cluster)
 			}
 			reopened, err := clusterdir.Open(dir)
 			if err != nil {
-				t.Fatalf("reopen: %v", err)
+				t.Fatalf("re-Open after RemoveStorageHetzner: %v", err)
 			}
-			if reopened.Cluster.Storage.Hetzner != nil || reopened.Cluster.Components.HetznerCSI != nil {
-				t.Fatalf("hetzner or hetzner_csi still present: %+v", reopened.Cluster)
+			if reopened.Cluster.Storage.Hetzner != nil || reopened.Cluster.Components.HetznerCSI != "" {
+				t.Fatalf("reopened cluster still has hetzner: %+v", reopened.Cluster)
 			}
-			if (reopened.Cluster.Components.Console != nil) != extra.wantConsolePin {
-				t.Fatalf("console pin = %+v, want present=%t", reopened.Cluster.Components.Console, extra.wantConsolePin)
-			}
-			raw, err := os.ReadFile(filepath.Join(dir, "cluster.yaml"))
+			raw, err := os.ReadFile(filepath.Join(dir, clusterdir.FileName))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !extra.wantConsolePin && strings.Contains(string(raw), "components:") {
-				t.Errorf("empty components block left in cluster.yaml:\n%s", raw)
+			for _, w := range tc.wantContain {
+				if !strings.Contains(string(raw), w) {
+					t.Errorf("cluster.yaml missing %q:\n%s", w, raw)
+				}
+			}
+			for _, f := range tc.wantAbsent {
+				if strings.Contains(string(raw), f) {
+					t.Errorf("cluster.yaml still contains %q:\n%s", f, raw)
+				}
 			}
 		})
 	}
 }
 
-func TestRemoveStorageHetznerPreservesUntouchedComponentsAndComments(t *testing.T) {
+func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 	t.Parallel()
-	cases := map[string]struct {
-		yaml     string
-		wantSub  string
-	}{
-		"null components with comment": {
-			yaml: `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-storage:
-  hetzner:
-    token: ${secrets.HCLOUD_TOKEN}
-components: null # keep me
-`,
-			wantSub: "components: null # keep me",
-		},
-		"empty map components with comment": {
-			yaml: `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-storage:
-  hetzner:
-    token: ${secrets.HCLOUD_TOKEN}
-components: {} # keep me
-`,
-			wantSub: "components: {} # keep me",
-		},
-		"flow style components without hetzner_csi": {
-			yaml: `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-storage:
-  hetzner:
-    token: ${secrets.HCLOUD_TOKEN}
-components: {console: {version: v0.1.0}}
-`,
-			wantSub: "components: {console: {version: v0.1.0}}",
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(tc.yaml), 0o644); err != nil {
-				t.Fatal(err)
+	rng := rand.New(rand.NewPCG(5, 6))
+	const head = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	const ociTail = head + "._-"
+	const verTail = head + "._+-"
+	genTag := func(tail string) string {
+		for {
+			n := 1 + rng.IntN(24)
+			b := make([]byte, n)
+			b[0] = head[rng.IntN(len(head))]
+			for i := 1; i < n; i++ {
+				b[i] = tail[rng.IntN(len(tail))]
 			}
-			d, err := clusterdir.Open(dir)
-			if err != nil {
-				t.Fatalf("Open: %v", err)
+			s := string(b)
+			if !strings.Contains(s, "..") {
+				return s
 			}
-			if err := d.RemoveStorageHetzner(); err != nil {
-				t.Fatalf("RemoveStorageHetzner: %v", err)
-			}
-			raw, err := os.ReadFile(filepath.Join(dir, "cluster.yaml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(raw), tc.wantSub) {
-				t.Errorf("RemoveStorageHetzner mutated untouched components:\ngot:\n%s\nwant substring: %q", raw, tc.wantSub)
-			}
-		})
+		}
 	}
-}
-
-func TestStateComponentsRefusalsUpdateStateCloneAndEngineMatchesProvisioned(t *testing.T) {
-	t.Parallel()
-	hex1 := strings.Repeat("a", 64)
-	baseState := func(extra string) string {
-		return `version: "1.0"
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-` + extra + `nodes:
-  node1:
-    target: root@10.0.0.2
-    control_plane: true
-    host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForTestingOnly0000000000000000000001
-    private_address: 10.0.0.2
-    interface: ens10
-    architecture: amd64
-    memory_mib: 2048
-`
+	opt := func(tail string) string {
+		if rng.IntN(3) == 0 {
+			return ""
+		}
+		return genTag(tail)
 	}
-	badStates := map[string]string{
-		"empty engine sha256": baseState("  sha256: {}\n"),
-		"empty console channel": baseState(`components:
-  console:
-    version: v0.1.0
-    image: ghcr.io/moostackhq/console:v0.1.0@sha256:` + hex1 + `
-    channel: ""
-`),
-		"invalid console channel": baseState(`components:
-  console:
-    version: v0.1.0
-    image: ghcr.io/moostackhq/console:v0.1.0@sha256:` + hex1 + `
-    channel: nightly
-`),
-		"unpinned console image": baseState(`components:
-  console:
-    version: v0.1.0
-    image: ghcr.io/moostackhq/console:v0.1.0
-`),
-		"invalid zot sha256": baseState(`components:
-  zot:
-    version: v2.1.23
-    sha256:
-      amd64: bad
-      arm64: ` + hex1 + `
-`),
-	}
-	for name, body := range badStates {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, clusterdir.StateFileName), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			d, err := clusterdir.Open(dir)
-			if err != nil {
-				t.Fatalf("Open: %v", err)
-			}
-			if _, _, err := d.State(); err == nil {
-				t.Fatalf("State(%s) succeeded, want validation refusal", name)
-			}
-		})
-	}
-
-	dir := t.TempDir()
-	clusterYAML := `version: "1.0"
-ref: prod
-engine:
-  type: k3s
-  version: v1.37.2+k3s1
-  install_script_sha256: ` + hex1 + `
-  sha256:
-    amd64: ` + hex1 + `
-    arm64: ` + hex1 + `
-`
-	if err := os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte(clusterYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	d, err := clusterdir.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	abortErr := errors.New("abort")
-	if err := d.UpdateState(func(s *clusterdir.State) error {
-		s.Engine.SHA256["amd64"] = "mutated"
-		return abortErr
-	}); !errors.Is(err, abortErr) {
-		t.Fatalf("UpdateState = %v, want %v", err, abortErr)
-	}
-	if d.Cluster.Engine.SHA256["amd64"] != hex1 {
-		t.Fatalf("aborted UpdateState mutated d.Cluster.Engine.SHA256 to %q", d.Cluster.Engine.SHA256["amd64"])
-	}
-
-	unpinnedProvisioned := clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}
-	pinnedDesired := clusterdir.Engine{
-		Type:                "k3s",
-		Version:             "v1.37.2+k3s1",
-		InstallScriptSHA256: hex1,
-		SHA256:              map[string]string{"amd64": hex1, "arm64": hex1},
-	}
-	if !pinnedDesired.MatchesProvisioned(unpinnedProvisioned) {
-		t.Error("pinned desired Engine should match unpinned legacy provisioned Engine of same version")
-	}
-	pinnedProvisioned := pinnedDesired.Clone()
-	pinnedDesiredOther := pinnedDesired.Clone()
-	pinnedDesiredOther.SHA256["amd64"] = strings.Repeat("b", 64)
-	if pinnedDesiredOther.MatchesProvisioned(pinnedProvisioned) {
-		t.Error("pinned desired Engine with mismatched SHA256 should not match pinned provisioned Engine")
+	for range 60 {
+		c := clusterdir.Cluster{
+			Ref:      "prod",
+			Engine:   clusterdir.Engine{Type: "k3s", Version: genTag(verTail)},
+			Features: clusterdir.Features{MetricsServer: rng.IntN(2) == 1},
+			Components: clusterdir.Components{
+				Console:     opt(ociTail),
+				Zot:         opt(verTail),
+				CertManager: opt(verTail),
+			},
+		}
+		if c.Features.MetricsServer {
+			c.Components.MetricsServer = opt(ociTail)
+		}
+		if rng.IntN(2) == 1 {
+			c.Storage.Hetzner = &clusterdir.HetznerStorage{Token: "${secrets.T}"}
+			c.Components.HetznerCSI = opt(ociTail)
+		}
+		dir := filepath.Join(t.TempDir(), "p")
+		d, err := clusterdir.Init(dir, c)
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		got, err := clusterdir.Open(dir)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if !got.Cluster.Equal(c) {
+			t.Fatalf("cluster round-trip mismatch: got %+v, want %+v", got.Cluster, c)
+		}
+		st := clusterdir.State{
+			Engine:     c.Engine,
+			Components: c.Components,
+			Nodes: []clusterdir.Node{{
+				Name:           "node1",
+				Target:         "root@h1",
+				HostKey:        hostKey(t),
+				ControlPlane:   true,
+				PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+				Interface:      "ens10",
+				Architecture:   "amd64",
+				MemoryMiB:      2048,
+			}},
+		}
+		if err := d.WriteState(st); err != nil {
+			t.Fatalf("WriteState: %v", err)
+		}
+		gotSt, ok, err := d.State()
+		if err != nil || !ok {
+			t.Fatalf("State: ok=%v err=%v", ok, err)
+		}
+		if gotSt.Engine != st.Engine || gotSt.Components != st.Components {
+			t.Fatalf("state round-trip mismatch: got %+v, want %+v", gotSt, st)
+		}
 	}
 }
 
 func FuzzParseClusterAndStateComponents(f *testing.F) {
-	hex1 := strings.Repeat("a", 64)
-	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n    digest: sha256:"+hex1+"\n")
-	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  sha256: {}\n")
-	f.Fuzz(func(t *testing.T, raw string) {
-		if c, err := clusterdir.ParseCluster([]byte(raw)); err == nil {
-			dir := filepath.Join(t.TempDir(), "cluster")
-			if _, err := clusterdir.Init(dir, c); err == nil {
-				if d, err := clusterdir.Open(dir); err == nil {
-					if !d.Cluster.Equal(c) {
-						t.Fatalf("cluster round-trip mismatch:\n got: %+v\nwant: %+v", d.Cluster, c)
-					}
-				}
+	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0\n  zot: v2.1.23\n")
+	f.Add("version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: edge-abc1234\nnodes: []\n")
+	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n")
+	f.Fuzz(func(t *testing.T, data string) {
+		dir := filepath.Join(t.TempDir(), "f")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d, err := clusterdir.Open(dir)
+		if err == nil {
+			if err := os.WriteFile(filepath.Join(dir, clusterdir.StateFileName), []byte(data), 0o644); err != nil {
+				t.Fatal(err)
 			}
+			_, _, _ = d.State()
 		}
 	})
 }

@@ -3,7 +3,6 @@ package cli
 import (
 	"cmp"
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -44,16 +43,13 @@ type Env struct {
 	Go               string
 	Browser          func(url string) error
 	Lookup           func(ctx context.Context, host string) ([]netip.Addr, error)
-	Root             string
-	Release          string
-	ReleaseSet       bool
-	CatalogURL       string
-	CatalogURLSet    bool
-	CatalogKeys      map[string]ed25519.PublicKey
-	BuildInfo        *buildinfo.Info
-	Connect          func(ctx context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error)
-	Orchestrator     func(host orchestrator.Host) orchestrator.Orchestrator
-	envErr           error
+	Root         string
+	Release      string
+	ReleaseSet   bool
+	BuildInfo    *buildinfo.Info
+	Connect      func(ctx context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error)
+	Orchestrator func(host orchestrator.Host) orchestrator.Orchestrator
+	envErr       error
 }
 
 func OSEnv() (Env, error) {
@@ -66,21 +62,18 @@ func OSEnv() (Env, error) {
 		userErr = err
 	}
 	releaseURL, releaseSet := os.LookupEnv("MOOCTL_RELEASE_URL")
-	catalogURL, catalogSet := os.LookupEnv("MOOCTL_CATALOG_URL")
 	return Env{
-		Home:          home,
-		LocalUser:     username,
-		Stdin:         os.Stdin,
-		Stdout:        os.Stdout,
-		Stderr:        os.Stderr,
-		Terminal:      terminal.Open,
-		Exit:          os.Exit,
-		Release:       releaseURL,
-		ReleaseSet:    releaseSet,
-		CatalogURL:    catalogURL,
-		CatalogURLSet: catalogSet,
-		Browser:       openBrowser,
-		envErr:        cmp.Or(homeErr, userErr),
+		Home:       home,
+		LocalUser:  username,
+		Stdin:      os.Stdin,
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
+		Terminal:   terminal.Open,
+		Exit:       os.Exit,
+		Release:    releaseURL,
+		ReleaseSet: releaseSet,
+		Browser:    openBrowser,
+		envErr:     cmp.Or(homeErr, userErr),
 	}, nil
 }
 
@@ -110,7 +103,7 @@ func New(env Env) *cli.Command {
 		},
 		Before: func(ctx context.Context, cmd *cli.Command) (context.Context, error) {
 			if env.envErr != nil {
-				if arg := cmd.Args().First(); arg != "" && arg != "version" && arg != "catalog" && arg != "help" && arg != "h" && cmd.Command(arg) != nil {
+				if arg := cmd.Args().First(); arg != "" && arg != "version" && arg != "help" && arg != "h" && cmd.Command(arg) != nil {
 					return ctx, env.envErr
 				}
 			}
@@ -133,7 +126,6 @@ func New(env Env) *cli.Command {
 			logsCommand(env),
 			execCommand(env),
 			consoleCommand(env),
-			catalogCommand(env),
 			versionCommand(env),
 		}, devCommands(env)...),
 	}

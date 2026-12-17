@@ -21,8 +21,8 @@ import (
 
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/buildx"
-	"github.com/moostackhq/moostack/internal/catalog"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -780,7 +780,7 @@ func buildError(app, arch, dockerArch string, err error) error {
 	return fmt.Errorf("building %s for linux/%s: %w", app, arch, err)
 }
 
-var railpackVersion = regexp.MustCompile(`v?([0-9]+\.[0-9]+\.[0-9]+)`)
+var railpackVersion = regexp.MustCompile(`v?([0-9]+\.[0-9]+\.[0-9]+[^\s]*)`)
 
 func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[string]string, error) {
 	railpack := cmp.Or(env.Railpack, "railpack")
@@ -795,22 +795,11 @@ func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[st
 	if m == nil {
 		return "", nil, fmt.Errorf("%s --version printed no version: %q", railpack, strings.TrimSpace(string(out)))
 	}
-	loaded, err := loadActiveCatalog(env)
-	if err != nil {
-		return "", nil, err
+	ver := strings.TrimPrefix(m[1], "v")
+	if !defaults.IsOCITag("v" + ver) {
+		return "", nil, fmt.Errorf("%s --version returned invalid version %q", railpack, m[1])
 	}
-	mooctlVer := env.buildInfo().Version
-	frontend, err := loaded.Catalog.RailpackFrontend(m[1], mooctlVer)
-	if err != nil {
-		if errors.Is(err, catalog.ErrVersionNotFound) {
-			supported := loaded.Catalog.CompatibleRailpackVersions(mooctlVer)
-			if len(supported) > 0 {
-				return "", nil, fmt.Errorf("railpack is %s; the active component catalog supports Railpack %s; run mooctl catalog update to check for newer Railpack support", m[1], strings.Join(supported, ", "))
-			}
-			return "", nil, fmt.Errorf("railpack is %s; no compatible Railpack frontend is in the active component catalog; run mooctl catalog update or upgrade mooctl", m[1])
-		}
-		return "", nil, err
-	}
+	frontend := "ghcr.io/railwayapp/railpack-frontend:v" + ver
 	plan := filepath.Join(tmp, "railpack-plan.json")
 	prepare := exec.CommandContext(ctx, railpack, "prepare", dir, "--plan-out", plan, "--info-out", filepath.Join(tmp, "railpack-info.json"))
 	var stderr bytes.Buffer

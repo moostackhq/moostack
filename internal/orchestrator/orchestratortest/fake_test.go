@@ -117,7 +117,7 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 			return f.ReconcileACME(ctx, model.ACMEConfig{Email: "ops@example.test"}, []model.Node{{Name: "node-1", PublicAddress: netip.MustParseAddr("192.0.2.10")}}, func(orchestrator.Progress) {})
 		},
 		"ReconcileFeatures": func(f *orchestratortest.Fake) error {
-			return f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"}, func(orchestrator.Progress) {})
+			return f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0"}, func(orchestrator.Progress) {})
 		},
 		"ReconcileStorage": func(f *orchestratortest.Fake) error {
 			return f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, func(orchestrator.Progress) {})
@@ -284,7 +284,7 @@ func TestCallsOfTheFakeAtOnceLeaveWhatSomeOrderOfThemWould(t *testing.T) {
 				_, err5 := f.Environments(ctx)
 				_, err6 := f.ClusterState(ctx)
 				_ = f.Capabilities()
-				err7 := f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"}, nil)
+				err7 := f.ReconcileFeatures(ctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0"}, nil)
 				err8 := f.ReconcileACME(ctx, model.ACMEConfig{Email: "ops@example.test"}, []model.Node{{Name: "cp", PublicAddress: netip.MustParseAddr("192.0.2.10")}}, nil)
 				err9 := f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil)
 				if err := errors.Join(err1, err2, err3, err5, err6, err7, err8, err9); err != nil {
@@ -2407,7 +2407,7 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 		cause := errors.New("features stopped")
 		cctx, cancel := context.WithCancelCause(ctx)
 		var events []orchestrator.Progress
-		err := f.ReconcileFeatures(cctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0", MetricsServerImage: "registry.k8s.io/metrics-server/metrics-server:v0.9.0@sha256:d9862115e7c7881280d3d75ca26bda8ffc0fc213315979575bf23ce9826205c0"}, func(p orchestrator.Progress) {
+		err := f.ReconcileFeatures(cctx, model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0"}, func(p orchestrator.Progress) {
 			events = append(events, p)
 			if _, serr := f.ClusterState(ctx); serr != nil {
 				t.Errorf("ClusterState inside tell: %v", serr)
@@ -2627,14 +2627,6 @@ func TestFakeReconcileMethodsTellWithoutLockAndRespectContextCancellation(t *tes
 					Version:     "v2.25.0",
 					FS:          "ext4",
 					Credentials: map[string]string{"token": "hc_fake_token"},
-					Images: map[string]string{
-						"driver":                "docker.io/hetznercloud/hcloud-csi-driver:v2.25.0@sha256:" + strings.Repeat("1", 64),
-						"attacher":              "registry.k8s.io/sig-storage/csi-attacher:v4.13.1@sha256:" + strings.Repeat("2", 64),
-						"provisioner":           "registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:" + strings.Repeat("3", 64),
-						"resizer":               "registry.k8s.io/sig-storage/csi-resizer:v2.3.1@sha256:" + strings.Repeat("4", 64),
-						"node_driver_registrar": "registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:" + strings.Repeat("5", 64),
-						"livenessprobe":         "registry.k8s.io/sig-storage/livenessprobe:v2.20.1@sha256:" + strings.Repeat("6", 64),
-					},
 				},
 			},
 		}, func(orchestrator.Progress) {}); err != nil {
@@ -2825,5 +2817,48 @@ func TestFakeAddNodeValidatesAndStripsRegistryTLS(t *testing.T) {
 	}
 	if len(nodes) != 1 || nodes[0].Name != "good-node" {
 		t.Errorf("Nodes() = %+v, want single good-node", nodes)
+	}
+}
+
+func TestFakeSetFeaturesStateAndParityValidation(t *testing.T) {
+	t.Parallel()
+	f := &orchestratortest.Fake{}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				f.SetFeaturesState(model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.0"})
+				_, _ = f.ClusterState(t.Context())
+				f.SetFeaturesState(model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: ""})
+			}
+		})
+	}
+	wg.Wait()
+	f.SetFeaturesState(model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.9.1"})
+	st, err := f.ClusterState(t.Context())
+	if err != nil || !st.Features.MetricsServer || st.Features.MetricsServerVersion != "v0.9.1" {
+		t.Fatalf("ClusterState after SetFeaturesState = %+v, %v", st.Features, err)
+	}
+	for _, badImg := range []string{"", "ghcr.io/a b:1", "ghcr.io/a?x=1", "ghcr.io/a#f", "[a,b]", "{a:1}", "*alias", strings.Repeat("a", 513)} {
+		if err := f.RunConsole(t.Context(), model.ConsoleSpec{Image: badImg}, nil, func(orchestrator.Progress) {}); err == nil {
+			t.Errorf("Fake.RunConsole(%q) succeeded, want refusal", badImg)
+		}
+	}
+	for _, cfg := range []model.StorageConfig{
+		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "", Credentials: map[string]string{"token": "tok"}}}},
+		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0+bad", Credentials: map[string]string{"token": "tok"}}}},
+		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "http://127.0.0.1:8080", Credentials: map[string]string{"token": "tok"}}}},
+		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://:443", Credentials: map[string]string{"token": "tok"}}}},
+		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://api.example.test?a=1", Credentials: map[string]string{"token": "tok"}}}},
+		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://api.example.test#frag", Credentials: map[string]string{"token": "tok"}}}},
+		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://user:supersecret@api.example.test", Credentials: map[string]string{"token": "tok"}}}},
+		{Default: "local", Backends: []model.StorageBackend{{Name: "hetzner", FS: "ext4", Version: "v2.25.0", Endpoint: "https://api.example.test", CA: "not-a-pem", Credentials: map[string]string{"token": "tok"}}}},
+	} {
+		err := f.ReconcileStorage(t.Context(), cfg, func(orchestrator.Progress) {})
+		if err == nil {
+			t.Errorf("Fake.ReconcileStorage(%+v) succeeded, want refusal", cfg)
+		} else if strings.Contains(err.Error(), "supersecret") {
+			t.Errorf("Fake.ReconcileStorage leaked userinfo secret in error: %v", err)
+		}
 	}
 }

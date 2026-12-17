@@ -249,13 +249,20 @@ func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t
 		t.Errorf("the host that joins wasn't asked to reach the control plane at 10.0.0.2: %q", joining.asked)
 	}
 
-	unknown := clusterdir.Cluster{Ref: "prod", Engine: clusterdir.Engine{Type: "k3s", Version: "v1.38.0+k3s1"}}
-	orchUnknown, err := orchestratorOf(Env{}, unknown, netip.Addr{}, nil)
+	custom := clusterdir.Cluster{Ref: "prod", Engine: clusterdir.Engine{Type: "k3s", Version: "v1.38.0+k3s1"}}
+	orchCustom, err := orchestratorOf(Env{}, custom, netip.Addr{}, nil)
 	if err != nil {
-		t.Fatalf("orchestratorOf unknown version: %v", err)
+		t.Fatalf("orchestratorOf custom version: %v", err)
 	}
-	if _, err := orchUnknown.Preflight(ctx, orchestratorHost{host}, orchestrator.NodeRequest{Name: "node1", ControlPlane: true}); err == nil || !strings.Contains(err.Error(), "install script checksum") {
-		t.Errorf("Preflight for a cluster of another k3s version: %v", err)
+	otherHost := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
+	if err := orchCustom.AddNode(ctx, orchestratorHost{otherHost}, n, func(orchestrator.Progress) {}); err == nil {
+		t.Fatal("AddNode on a host without a kubeconfig succeeded")
+	}
+	if !slices.ContainsFunc(otherHost.stopped, func(cmd string) bool {
+		return strings.Contains(cmd, "INSTALL_K3S_VERSION='v1.38.0+k3s1'") &&
+			strings.Contains(cmd, "https://raw.githubusercontent.com/k3s-io/k3s/v1.38.0%2Bk3s1/install.sh")
+	}) {
+		t.Errorf("the host wasn't asked to install custom k3s v1.38.0+k3s1: %q", otherHost.stopped)
 	}
 }
 
@@ -308,6 +315,8 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeClaimList","items":[]}`)
 		case "/api/v1/persistentvolumes":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeList","items":[]}`)
+		case "/apis/apps/v1/namespaces/moostack-system/deployments/console":
+			io.WriteString(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1,"labels":{"app.kubernetes.io/managed-by":"moostack","app.kubernetes.io/part-of":"moostack","app.kubernetes.io/name":"console","app.kubernetes.io/version":"dev"}},"spec":{"template":{"spec":{"containers":[{"name":"console","image":"moostack.local/moostack-system/console@sha256:0000000000000000000000000000000000000000000000000000000000000000"}]}}},"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)
@@ -374,7 +383,7 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 	t.Run("defaultEngine returns k3s and k3s.DefaultVersion", func(t *testing.T) {
 		got := defaultEngine()
 		want := clusterdir.Engine{Type: "k3s", Version: k3s.DefaultVersion}
-		if !got.Equal(want) {
+		if got != want {
 			t.Errorf("defaultEngine() = %+v, want %+v", got, want)
 		}
 	})
@@ -453,39 +462,18 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("orchestratorWithPins propagates engine and cert-manager pins into k3s backend", func(t *testing.T) {
-		hexScript := strings.Repeat("1", 64)
-		hexAMD64 := strings.Repeat("2", 64)
-		hexARM64 := strings.Repeat("3", 64)
-		hexChart := strings.Repeat("4", 64)
-		hexCtrl := strings.Repeat("5", 64)
-		hexWh := strings.Repeat("6", 64)
-		hexCA := strings.Repeat("7", 64)
-		hexACME := strings.Repeat("8", 64)
-		hexCheck := strings.Repeat("9", 64)
-		pins := resolvedClusterPins{
+	t.Run("orchestratorWithVersions propagates engine and cert-manager versions into k3s backend", func(t *testing.T) {
+		versions := resolvedClusterVersions{
 			Engine: clusterdir.Engine{
-				Type:                "k3s",
-				Version:             "v1.37.2+k3s1",
-				InstallScriptSHA256: hexScript,
-				SHA256:              map[string]string{"amd64": hexAMD64, "arm64": hexARM64},
+				Type:    "k3s",
+				Version: "v1.37.2+k3s1",
 			},
-			CertManager: clusterdir.CertManagerState{
-				Version: "v1.21.9",
-				Chart:   "oci://quay.io/jetstack/charts/cert-manager@sha256:" + hexChart,
-				Images: clusterdir.CertManagerImages{
-					Controller:      "sha256:" + hexCtrl,
-					Webhook:         "sha256:" + hexWh,
-					CAInjector:      "sha256:" + hexCA,
-					ACMESolver:      "sha256:" + hexACME,
-					StartupAPICheck: "sha256:" + hexCheck,
-				},
-			},
+			CertManager: "v1.21.9",
 		}
-		cluster := clusterdir.Cluster{Ref: "prod", Engine: pins.Engine}
-		orch, err := orchestratorWithPins(Env{}, cluster, pins, netip.Addr{}, nil)
+		cluster := clusterdir.Cluster{Ref: "prod", Engine: versions.Engine}
+		orch, err := orchestratorWithVersions(Env{}, cluster, versions, netip.Addr{}, nil)
 		if err != nil {
-			t.Fatalf("orchestratorWithPins: %v", err)
+			t.Fatalf("orchestratorWithVersions: %v", err)
 		}
 		pki, err := registry.GeneratePKI(netip.MustParseAddr("10.0.0.2"))
 		if err != nil {
@@ -509,14 +497,14 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 		addErr := orch.AddNode(context.Background(), orchestratorHost{host}, n, func(orchestrator.Progress) {})
 		written := strings.Join(host.asked, "\n")
 		stopped := strings.Join(host.stopped, "\n")
-		for _, want := range []string{hexChart, hexCtrl, hexWh, hexCA, hexACME, hexCheck, "app.kubernetes.io/version: v1.21.9"} {
+		for _, want := range []string{"chart: oci://quay.io/jetstack/charts/cert-manager", `version: "v1.21.9"`, "app.kubernetes.io/version: v1.21.9"} {
 			if !strings.Contains(written, want) {
-				t.Errorf("k3s uploads missing cert-manager pin %q (AddNode err=%v)", want, addErr)
+				t.Errorf("k3s uploads missing cert-manager config %q (AddNode err=%v)", want, addErr)
 			}
 		}
-		for _, want := range []string{hexScript, hexAMD64} {
+		for _, want := range []string{"https://raw.githubusercontent.com/k3s-io/k3s/v1.37.2%2Bk3s1/install.sh", "INSTALL_K3S_VERSION='v1.37.2+k3s1'"} {
 			if !strings.Contains(stopped, want) {
-				t.Errorf("k3s install script missing checksum %q (AddNode err=%v)", want, addErr)
+				t.Errorf("k3s install script missing %q (AddNode err=%v)", want, addErr)
 			}
 		}
 	})
