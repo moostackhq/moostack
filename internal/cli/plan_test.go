@@ -26,6 +26,7 @@ import (
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
@@ -1236,7 +1237,12 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				{Name: "STRIPE", StoreKey: "PROD_KEY\x1b[31m\n  ForgedSecret: 1"},
 			},
 		}
-		rawPlan := formatDeployPlan("prod\x1b[32m\n  Forged: yes", spec, preview, false, "secrets.main.enc.yaml\x1b[31m\n  Injected: yes")
+		rawPlan := formatDeployPlan(&deploy.DeployPlan{
+			ClusterRef:  "prod\x1b[32m\n  Forged: yes",
+			Spec:        spec,
+			App:         preview,
+			SecretStore: deploy.SecretStoreInfo{PlanLabel: "secrets.main.enc.yaml\x1b[31m\n  Injected: yes"},
+		})
 		for label, p := range map[string]string{"raw": rawPlan, "cleaned": cleanPlan(rawPlan)} {
 			if strings.Contains(p, "\x1b") {
 				t.Errorf("%s plan contains ANSI escape:\n%q", label, p)
@@ -1254,10 +1260,13 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 		if !strings.Contains(rawPlan, "build railpack app   Secrets: none") {
 			t.Errorf("plan missing sanitized railpack build source:\n%s", rawPlan)
 		}
-		rawRmPlan := formatRemoveAppPlan("prod", model.AppState{
-			Project: "acme", Environment: "main", Name: "shop",
-			Cron: []string{"backup\x1b[31m\n  ForgedRmCron: 1"},
-		}, nil)
+		rawRmPlan := formatRemoveAppPlan(&deploy.RemovePlan{
+			ClusterRef: "prod",
+			App: model.AppState{
+				Project: "acme", Environment: "main", Name: "shop",
+				Cron: []string{"backup\x1b[31m\n  ForgedRmCron: 1"},
+			},
+		})
 		for label, p := range map[string]string{"raw": rawRmPlan, "cleaned": cleanPlan(rawRmPlan)} {
 			if strings.Contains(p, "\x1b") || strings.Contains(p, "\n  ForgedRmCron: 1") {
 				t.Errorf("%s remove plan leaked ANSI or newline from state.Cron:\n%q", label, p)
@@ -1271,7 +1280,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
 		}
 		noVols := &appfile.File{Ref: noVolsApp.Ref()}
-		if got := formatDeployPlan("prod", noVols, noVolsApp, false, ""); strings.Contains(got, "Volumes:") {
+		if got := formatDeployPlan(&deploy.DeployPlan{ClusterRef: "prod", Spec: noVols, App: noVolsApp}); strings.Contains(got, "Volumes:") {
 			t.Errorf("plan with no volumes unexpectedly included Volumes section:\n%s", got)
 		}
 
@@ -1289,7 +1298,13 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 				{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"},
 			},
 		}
-		got := formatDeployPlan("prod", shared, sharedApp, true, "secrets.main.enc.yaml")
+		got := formatDeployPlan(&deploy.DeployPlan{
+			ClusterRef:  "prod",
+			Spec:        shared,
+			App:         sharedApp,
+			Updating:    true,
+			SecretStore: deploy.SecretStoreInfo{PlanLabel: "secrets.main.enc.yaml"},
+		})
 		want := "Plan for cluster prod:\n" +
 			"  Action: update app acme/main/shop\n" +
 			"  Containers:\n" +
@@ -1373,7 +1388,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 		if !strings.Contains(addPlan, "10.0.0.2, public none\n") {
 			t.Errorf("addPlan:\n%s", addPlan)
 		}
-		rmPlan := formatRemoveAppPlan("prod", model.AppState{Project: "acme", Environment: "main", Name: "empty"}, nil)
+		rmPlan := formatRemoveAppPlan(&deploy.RemovePlan{ClusterRef: "prod", App: model.AppState{Project: "acme", Environment: "main", Name: "empty"}})
 		for _, want := range []string{"Containers deleted: none", "Cron jobs deleted: none", "Volumes deleted: none", "Registry images removed: none"} {
 			if !strings.Contains(rmPlan, want) {
 				t.Errorf("rmPlan missing %q:\n%s", want, rmPlan)
@@ -1722,7 +1737,7 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 		},
 	}
 	spec := &appfile.File{Ref: app.Ref()}
-	withDomain := formatDeployPlan("prod", spec, app, false, "")
+	withDomain := formatDeployPlan(&deploy.DeployPlan{ClusterRef: "prod", Spec: spec, App: app})
 	wantWithDomain := "Plan for cluster prod:\n" +
 		"  Action: create app acme/main/shop\n" +
 		"  Containers:\n" +
@@ -1739,7 +1754,7 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 	}
 
 	app.Domain = ""
-	withoutDomain := formatDeployPlan("prod", spec, app, true, "")
+	withoutDomain := formatDeployPlan(&deploy.DeployPlan{ClusterRef: "prod", Spec: spec, App: app, Updating: true})
 	wantWithoutDomain := "Plan for cluster prod:\n" +
 		"  Action: update app acme/main/shop\n" +
 		"  Containers:\n" +
@@ -1760,7 +1775,7 @@ func TestFormatDeployPlanRoutes(t *testing.T) {
 		Containers: []model.Container{{Name: "worker", Image: "alpine", Replicas: 1}},
 	}
 	noRoutes := &appfile.File{Ref: noRoutesApp.Ref()}
-	if got := formatDeployPlan("prod", noRoutes, noRoutesApp, false, ""); strings.Contains(got, "Routes:") {
+	if got := formatDeployPlan(&deploy.DeployPlan{ClusterRef: "prod", Spec: noRoutes, App: noRoutesApp}); strings.Contains(got, "Routes:") {
 		t.Errorf("formatDeployPlan without routes unexpectedly printed Routes:\n%s", got)
 	}
 }
@@ -1788,17 +1803,21 @@ func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
 			"sync":   {Railpack: "/work/sync"},
 		},
 	}
-	got := formatDeployPlan("prod", spec, app, false, "")
+	got := formatDeployPlan(&deploy.DeployPlan{ClusterRef: "prod", Spec: spec, App: app})
 	golden(t, "deploy-cron-plan.golden", got)
 
-	rmPlan := formatRemoveAppPlan("prod", model.AppState{
-		Project: "acme", Environment: "main", Name: "shop",
-		Containers: []string{"web"},
-		Cron:       []string{"cleanup", "report"},
-		Volumes:    []string{"uploads"},
-	}, []registry.Pushed{
-		{Repository: "acme/main/shop/web", Tag: "live"},
-		{Repository: "acme/main/shop/cron/report", Tag: "live"},
+	rmPlan := formatRemoveAppPlan(&deploy.RemovePlan{
+		ClusterRef: "prod",
+		App: model.AppState{
+			Project: "acme", Environment: "main", Name: "shop",
+			Containers: []string{"web"},
+			Cron:       []string{"cleanup", "report"},
+			Volumes:    []string{"uploads"},
+		},
+		Pushed: []registry.Pushed{
+			{Repository: "acme/main/shop/web", Tag: "live"},
+			{Repository: "acme/main/shop/cron/report", Tag: "live"},
+		},
 	})
 	golden(t, "remove-cron-plan.golden", rmPlan)
 
@@ -1807,7 +1826,7 @@ func TestFormatDeployPlanCronSectionSharedVolumesAndCronOnlyApp(t *testing.T) {
 		Cron: []model.Cron{{Name: "backup", Image: "alpine:3", Schedule: "0 2 * * *"}},
 	}
 	cronOnly := &appfile.File{Ref: cronOnlyApp.Ref()}
-	gotCronOnly := formatDeployPlan("prod", cronOnly, cronOnlyApp, false, "")
+	gotCronOnly := formatDeployPlan(&deploy.DeployPlan{ClusterRef: "prod", Spec: cronOnly, App: cronOnlyApp})
 	if strings.Contains(gotCronOnly, "Containers:") || !strings.Contains(gotCronOnly, "  Cron:\n    - backup: image alpine:3, schedule \"0 2 * * *\"\n") {
 		t.Errorf("cronOnly plan =\n%s", gotCronOnly)
 	}
@@ -1831,7 +1850,13 @@ func TestFormatDeployPlanRemappedSecretsGolden(t *testing.T) {
 			{Name: "STRIPE_KEY", StoreKey: "SHOP_PROD_STRIPE_KEY"},
 		},
 	}
-	golden(t, "deploy-remapped-secrets-plan.golden", formatDeployPlan("prod", spec, app, true, "cluster prod (secrets/acme/main/shop.enc.yaml)"))
+	golden(t, "deploy-remapped-secrets-plan.golden", formatDeployPlan(&deploy.DeployPlan{
+		ClusterRef:  "prod",
+		Spec:        spec,
+		App:         app,
+		Updating:    true,
+		SecretStore: deploy.SecretStoreInfo{PlanLabel: "cluster prod (secrets/acme/main/shop.enc.yaml)"},
+	}))
 }
 
 func TestRemoveRefusesWhenCronJobsChangeBetweenConfirmAndLock(t *testing.T) {

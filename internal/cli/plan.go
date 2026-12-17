@@ -17,8 +17,8 @@ import (
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
-	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
@@ -516,12 +516,17 @@ func buildSourceLabel(baseDir string, b appfile.Build) string {
 	return "build " + kind + " " + tui.Clean(path)
 }
 
-func formatDeployPlan(ref string, spec *appfile.File, preview model.App, updating bool, secretStoreLabel string, existingVolumes ...model.VolumeSpec) string {
-	return formatDeployPlanWithStorage(ref, spec, preview, updating, secretStoreLabel, existingVolumes, nil)
-}
-
-func formatDeployPlanWithStorage(ref string, spec *appfile.File, preview model.App, updating bool, secretStoreLabel string, existingVolumes []model.VolumeSpec, resizeModeOf func(backend string) model.ResizeMode) string {
+func formatDeployPlan(p *deploy.DeployPlan) string {
+	if p == nil || p.Spec == nil {
+		return ""
+	}
 	var b strings.Builder
+	ref := p.ClusterRef
+	spec := p.Spec
+	preview := p.App
+	updating := p.Updating
+	secretStoreLabel := p.SecretStore.PlanLabel
+	existingVolumes := p.ExistingVolumes
 	action := "create"
 	if updating {
 		action = "update"
@@ -625,7 +630,7 @@ func formatDeployPlanWithStorage(ref string, spec *appfile.File, preview model.A
 			offlineNote := ""
 			if old, ok := existingByVolume[vol]; ok && old.SizeRaw != "" && old.SizeBytes > 0 && sizeBytes > 0 && old.SizeBytes != sizeBytes {
 				sizePart = tui.Clean(old.SizeRaw) + " -> " + tui.Clean(sizeRaw)
-				if sizeBytes > old.SizeBytes && resizeModeOf != nil && resizeModeOf(storage) == model.ResizeOffline {
+				if sizeBytes > old.SizeBytes && p.ResizeMode(storage) == model.ResizeOffline {
 					offlineNote = " (offline resize: app will briefly stop)"
 				}
 			}
@@ -680,8 +685,14 @@ func formatDeployPlanWithStorage(ref string, spec *appfile.File, preview model.A
 	return b.String()
 }
 
-func formatRemoveAppPlan(ref string, state model.AppState, pushed []registry.Pushed) string {
+func formatRemoveAppPlan(p *deploy.RemovePlan) string {
+	if p == nil {
+		return ""
+	}
 	var b strings.Builder
+	ref := p.ClusterRef
+	state := p.App
+	pushed := p.Pushed
 	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(ref))
 	fmt.Fprintf(&b, "  Action: remove app %s\n", tui.Clean(state.Ref().String()))
 	if len(state.Containers) > 0 {
@@ -713,8 +724,8 @@ func formatRemoveAppPlan(ref string, state model.AppState, pushed []registry.Pus
 	}
 	if len(pushed) > 0 {
 		images := make([]string, len(pushed))
-		for i, p := range pushed {
-			images[i] = tui.Clean(p.Repository) + ":" + tui.Clean(p.Tag)
+		for i, img := range pushed {
+			images[i] = tui.Clean(img.Repository) + ":" + tui.Clean(img.Tag)
 		}
 		fmt.Fprintf(&b, "  Registry images removed: %s\n", strings.Join(images, ", "))
 	} else {

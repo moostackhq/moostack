@@ -11,7 +11,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/deploy"
 )
 
 type storeKind int
@@ -35,39 +35,26 @@ func (t storeTarget) isCluster() bool {
 }
 
 func parseStoreTarget(arg string) (storeTarget, error) {
-	if strings.TrimSpace(arg) == "" {
-		return storeTarget{}, errors.New("secret store target is empty")
+	parsed, err := deploy.ParseSecretStoreTarget(arg)
+	if err != nil {
+		return storeTarget{}, err
 	}
-	if arg == "cluster" {
-		return storeTarget{kind: storeCluster, raw: arg}, nil
+	var kind storeKind
+	switch parsed.Kind {
+	case deploy.SecretStoreCluster:
+		kind = storeCluster
+	case deploy.SecretStoreClusterApp:
+		kind = storeClusterApp
+	default:
+		kind = storeLocal
 	}
-	if rest, ok := strings.CutPrefix(arg, "cluster:"); ok {
-		parts := strings.Split(rest, "/")
-		if len(parts) != 3 {
-			return storeTarget{}, fmt.Errorf("invalid cluster secret store target %q: expected cluster:<project>/<environment>/<app>", arg)
-		}
-		names := [3]struct {
-			label string
-			val   string
-		}{
-			{"project", parts[0]},
-			{"environment", parts[1]},
-			{"app", parts[2]},
-		}
-		for _, n := range names {
-			if err := model.CheckName(n.val); err != nil {
-				return storeTarget{}, fmt.Errorf("invalid cluster secret store target %q: %s %w", arg, n.label, err)
-			}
-		}
-		return storeTarget{
-			kind:        storeClusterApp,
-			raw:         arg,
-			project:     parts[0],
-			environment: parts[1],
-			app:         parts[2],
-		}, nil
-	}
-	return storeTarget{kind: storeLocal, raw: arg}, nil
+	return storeTarget{
+		kind:        kind,
+		raw:         parsed.Raw,
+		project:     parsed.Project,
+		environment: parsed.Environment,
+		app:         parsed.App,
+	}, nil
 }
 
 type resolvedStore struct {

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
@@ -1456,9 +1457,8 @@ func checkDeployFourWayState(t *testing.T, lYAML, lYML, cYAML, cYML uint8) {
 		}
 	}
 
-	env := Env{Dir: appDir}
 	ref := model.AppRef{Project: "acme", Environment: "main", Name: "shop"}
-	got, err := resolveDeploySecretStore(env, d, ref, nil)
+	got, err := deploy.ResolveSecretStore(appDir, d, ref, nil)
 	switch {
 	case count == 0:
 		if err == nil {

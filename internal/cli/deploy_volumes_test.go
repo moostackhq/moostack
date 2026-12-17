@@ -11,6 +11,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
@@ -45,7 +46,7 @@ containers:
 	}
 	preview, err := spec.Resolve(appfile.ResolveInput{
 		DefaultStorage:    "hetzner",
-		DefaultVolumeSize: defaultVolumeSizeFunc(clusterdir.Storage{}, testCLIStorageProviders()),
+		DefaultVolumeSize: deploy.DefaultVolumeSizeFunc(clusterdir.Storage{}, testCLIStorageProviders()),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +55,13 @@ containers:
 		{Name: "cache", Storage: "local", SizeRaw: "1Gi", SizeBytes: 1 << 30},
 		{Name: "uploads", Storage: "hetzner", SizeRaw: "10Gi", SizeBytes: 10 << 30},
 	}
-	got := formatDeployPlan("prod", spec, preview, true, "", existing...)
+	got := formatDeployPlan(&deploy.DeployPlan{
+		ClusterRef:      "prod",
+		Spec:            spec,
+		App:             preview,
+		Updating:        true,
+		ExistingVolumes: existing,
+	})
 	golden(t, "deploy-volumes-resize.golden", got)
 }
 
@@ -286,19 +293,31 @@ containers:
 		}
 		app, err := spec.Resolve(appfile.ResolveInput{
 			DefaultStorage:    "local",
-			DefaultVolumeSize: defaultVolumeSizeFunc(clusterdir.Storage{}, testCLIStorageProviders()),
+			DefaultVolumeSize: deploy.DefaultVolumeSizeFunc(clusterdir.Storage{}, testCLIStorageProviders()),
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		plan := formatDeployPlan("prod", spec, app, true, "", model.VolumeSpec{
-			Name: "data", Storage: "hetzner", SizeRaw: "10Gi", SizeBytes: 10 << 30,
+		plan := formatDeployPlan(&deploy.DeployPlan{
+			ClusterRef: "prod",
+			Spec:       spec,
+			App:        app,
+			Updating:   true,
+			ExistingVolumes: []model.VolumeSpec{{
+				Name: "data", Storage: "hetzner", SizeRaw: "10Gi", SizeBytes: 10 << 30,
+			}},
 		})
 		if strings.Contains(plan, "->") {
 			t.Errorf("equal-bytes plan printed resize arrow:\n%s", plan)
 		}
-		dirty := formatDeployPlan("prod", spec, app, true, "", model.VolumeSpec{
-			Name: "data", Storage: "hetzner", SizeRaw: "\x1b[31m5Gi", SizeBytes: 5 << 30,
+		dirty := formatDeployPlan(&deploy.DeployPlan{
+			ClusterRef: "prod",
+			Spec:       spec,
+			App:        app,
+			Updating:   true,
+			ExistingVolumes: []model.VolumeSpec{{
+				Name: "data", Storage: "hetzner", SizeRaw: "\x1b[31m5Gi", SizeBytes: 5 << 30,
+			}},
 		})
 		if strings.Contains(dirty, "\x1b") {
 			t.Errorf("plan did not sanitize ANSI escapes:\n%s", dirty)
@@ -548,7 +567,6 @@ func TestDeployVolumesOptionOverrideDefaultSizeOfflineResizeAndUnconfiguredFailF
 		return out.String(), errOut.String(), err
 	}
 
-	// Initial deploy omitting sizes: blk-fast uses 40G override, blk-std uses 10G default.
 	writeApp(`version: "1.0"
 project: acme
 environment: prod
@@ -579,7 +597,6 @@ containers:
 		t.Errorf("expected 10G default for blk-std:\n%s", stderr)
 	}
 
-	// 2. Unchanged redeploy must NOT show offline resize note.
 	_, stderr, err = runDeploy()
 	if err != nil {
 		t.Fatalf("unchanged redeploy failed: %v\n%s", err, stderr)
@@ -588,7 +605,6 @@ containers:
 		t.Errorf("unchanged redeploy must not annotate offline resize:\n%s", stderr)
 	}
 
-	// 3. Growing fastdata on ResizeOffline backend annotates plan with (offline resize: app will briefly stop).
 	writeApp(`version: "1.0"
 project: acme
 environment: prod
@@ -619,7 +635,6 @@ containers:
 		t.Errorf("non-growing volume must not have offline resize note:\n%s", stderr)
 	}
 
-	// 4. Unconfigured backend fails fast before image builds and lists enabled backends.
 	buildDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(buildDir, "Dockerfile"), []byte("FROM scratch\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -705,7 +720,7 @@ containers:
 	}
 	preview, err := spec.Resolve(appfile.ResolveInput{
 		DefaultStorage:    "blk-fast",
-		DefaultVolumeSize: defaultVolumeSizeFunc(storage, specs),
+		DefaultVolumeSize: deploy.DefaultVolumeSizeFunc(storage, specs),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -714,7 +729,18 @@ containers:
 		{Name: "fastdata", Storage: "blk-fast", SizeRaw: "40G", SizeBytes: 40_000_000_000},
 		{Name: "stddata", Storage: "blk-std", SizeRaw: "10G", SizeBytes: 10_000_000_000},
 	}
-	got := formatDeployPlanWithStorage("prod", spec, preview, true, "", existing, volumeResizeModeFunc(storage, specs))
+	resizeOf := deploy.VolumeResizeModeFunc(storage, specs)
+	got := formatDeployPlan(&deploy.DeployPlan{
+		ClusterRef:      "prod",
+		Spec:            spec,
+		App:             preview,
+		Updating:        true,
+		ExistingVolumes: existing,
+		VolumeResizeModes: map[string]model.ResizeMode{
+			"blk-fast": resizeOf("blk-fast"),
+			"blk-std":  resizeOf("blk-std"),
+		},
+	})
 	golden(t, "deploy-volumes-offline-resize.golden", got)
 }
 

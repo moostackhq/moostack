@@ -14,7 +14,6 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/interrupt"
@@ -314,69 +313,6 @@ func rawBackendOptions(p clusterdir.StorageProviderConfig, backend string, sp mo
 		}
 	}
 	return out
-}
-
-func volumeCapabilitiesForBackend(storage clusterdir.Storage, specs []model.StorageProviderSpec, backend string) (model.VolumeCapabilities, bool) {
-	provName, ok := storage.BackendProvider(backend)
-	if !ok {
-		if sp, found := storageProviderSpecByName(specs, backend); found {
-			return sp.VolumeCapabilitiesFor(nil), true
-		}
-		return model.VolumeCapabilities{}, false
-	}
-	sp, found := storageProviderSpecByName(specs, provName)
-	if !found {
-		return model.VolumeCapabilities{}, false
-	}
-	if sp.BuiltIn {
-		return sp.VolumeCapabilitiesFor(nil), true
-	}
-	p := storage.Providers[provName]
-	return sp.VolumeCapabilitiesFor(rawBackendOptions(p, backend, sp)), true
-}
-
-func defaultVolumeSizeFunc(storage clusterdir.Storage, specs []model.StorageProviderSpec) func(backend string) string {
-	return func(backend string) string {
-		if caps, ok := volumeCapabilitiesForBackend(storage, specs, backend); ok {
-			return caps.Bounds.DefaultSize
-		}
-		return ""
-	}
-}
-
-func volumeResizeModeFunc(storage clusterdir.Storage, specs []model.StorageProviderSpec) func(backend string) model.ResizeMode {
-	return func(backend string) model.ResizeMode {
-		if caps, ok := volumeCapabilitiesForBackend(storage, specs, backend); ok {
-			return caps.Resize
-		}
-		return model.ResizeNone
-	}
-}
-
-func checkDeclaredVolumeBackends(storage clusterdir.Storage, specs []model.StorageProviderSpec, volumes []model.VolumeSpec) error {
-	if len(volumes) == 0 {
-		return nil
-	}
-	enabled := storage.EnabledBackends()
-	for _, vs := range volumes {
-		backend := cmp.Or(vs.Storage, "local")
-		if _, ok := storage.BackendProvider(backend); ok {
-			continue
-		}
-		if sp, isProv := storageProviderSpecByName(specs, backend); isProv && !sp.BuiltIn {
-			return appfile.FormatError(&model.ValidationError{
-				Field:   model.FieldVolumeStorage,
-				Target:  vs.Name,
-				Message: fmt.Sprintf("storage backend %q is not enabled on this cluster (enabled: %s); enable it with mooctl cluster storage set %s", backend, strings.Join(enabled, ", "), backend),
-			})
-		}
-		return appfile.FormatError(&model.ValidationError{
-			Field:   model.FieldVolumeStorage,
-			Target:  vs.Name,
-			Message: fmt.Sprintf("storage backend %q is not configured on this cluster (enabled: %s)", backend, strings.Join(enabled, ", ")),
-		})
-	}
-	return nil
 }
 
 func formatOptionDisplay(opt *model.StorageOptionSpec, key, val string) string {
