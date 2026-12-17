@@ -464,29 +464,151 @@ func TestExecuteSecurityAndTOCTOUCoverage(t *testing.T) {
 		rig.orch.onNodes = func(context.Context) ([]model.NodeState, error) {
 			return []model.NodeState{{Name: "node1", Architecture: ""}}, nil
 		}
-		plan, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
-		if err != nil {
-			t.Fatal(err)
+		if _, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil); err == nil || !strings.Contains(err.Error(), "no nodes with a known architecture") {
+			t.Fatalf("all-empty arches Plan = %v, want known architecture error", err)
 		}
-		if _, err := rig.deployer.Execute(t.Context(), plan, nil); err == nil || !strings.Contains(err.Error(), "no nodes with a known architecture") {
-			t.Fatalf("all-empty arches Execute = %v, want known architecture error", err)
-		}
-		_ = plan.Close()
 
 		rig.orch.onNodes = func(context.Context) ([]model.NodeState, error) {
 			return []model.NodeState{{Name: "node1", Architecture: "../escape"}}, nil
 		}
-		plan2, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if _, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil); err == nil || !strings.Contains(err.Error(), "invalid architecture") {
+			t.Fatalf("traversal arch Plan = %v, want invalid architecture error", err)
+		}
+	})
+
+	t.Run("builds run unlocked, arch drift during build refuses under lock, and lock releases before Certificate", func(t *testing.T) {
+		rig := newTestRig(t, "project: acme\nenvironment: main\nname: shop\ncontainers:\n  web:\n    build: .\n    port: 80\nproxy:\n  web: {host: shop.example.com, to: web}\n")
+		if err := os.WriteFile(filepath.Join(rig.appDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		isLocked := func(h *memHost) bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.lock != nil && !h.lock.closed.Load()
+		}
+		var lockedDuringBuild, lockedDuringPush, lockedDuringCert bool
+		rig.builder.onBuild = func(_ context.Context, _ deploy.BuildRequest, _ deploy.BuildCallbacks) (map[string]string, func(), error) {
+			lockedDuringBuild = isLocked(rig.cpHost)
+			return map[string]string{"amd64": t.TempDir()}, func() {}, nil
+		}
+		rig.reg.session.onPush = func(context.Context, string) error {
+			lockedDuringPush = isLocked(rig.cpHost)
+			return nil
+		}
+		rig.orch.onCertificate = func(context.Context, model.AppRef, []string, func(orchestrator.Progress)) error {
+			lockedDuringCert = isLocked(rig.cpHost)
+			return nil
+		}
+		plan, err := rig.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig.appDir, ClusterDir: rig.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer plan.Close()
+		if _, err := rig.deployer.Execute(t.Context(), plan, nil); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if lockedDuringBuild {
+			t.Error("operation lock was held during local image build")
+		}
+		if !lockedDuringPush {
+			t.Error("operation lock was not held during registry push")
+		}
+		if lockedDuringCert {
+			t.Error("operation lock was still held during certificate wait")
+		}
+
+		rig2 := newTestRig(t, "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {build: .}}\n")
+		if err := os.WriteFile(filepath.Join(rig2.appDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		buildRan := false
+		cleaned := 0
+		rig2.builder.onBuild = func(_ context.Context, _ deploy.BuildRequest, _ deploy.BuildCallbacks) (map[string]string, func(), error) {
+			buildRan = true
+			rig2.orch.onNodes = func(context.Context) ([]model.NodeState, error) {
+				return []model.NodeState{
+					{Name: "node1", Architecture: "amd64"},
+					{Name: "node2", Architecture: "arm64"},
+				}, nil
+			}
+			return map[string]string{"amd64": t.TempDir()}, func() { cleaned++ }, nil
+		}
+		plan2, err := rig2.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig2.appDir, ClusterDir: rig2.clusterDir}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer plan2.Close()
-		if _, err := rig.deployer.Execute(t.Context(), plan2, nil); err == nil || !strings.Contains(err.Error(), "invalid architecture") {
-			t.Fatalf("traversal arch Execute = %v, want invalid architecture error", err)
+		_, err = rig2.deployer.Execute(t.Context(), plan2, nil)
+		var cc *deploy.ConcurrentChangeError
+		if !buildRan || !errors.As(err, &cc) || !strings.Contains(err.Error(), "architectures") {
+			t.Fatalf("arch drift during build: buildRan=%v err=%v, want ConcurrentChangeError about architectures", buildRan, err)
+		}
+		if len(rig2.reg.session.pushed) != 0 {
+			t.Errorf("arch drift pushed images: %+v", rig2.reg.session.pushed)
+		}
+		if cleaned != 1 {
+			t.Errorf("staged build cleaned %d times on mid-build arch drift, want 1", cleaned)
+		}
+
+		rig3 := newTestRig(t, "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {build: .}}\n")
+		if err := os.WriteFile(filepath.Join(rig3.appDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		plan3, err := rig3.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig3.appDir, ClusterDir: rig3.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer plan3.Close()
+		rig3.orch.onNodes = func(context.Context) ([]model.NodeState, error) {
+			return []model.NodeState{
+				{Name: "node1", Architecture: "amd64"},
+				{Name: "node2", Architecture: "arm64"},
+			}, nil
+		}
+		_, err = rig3.deployer.Execute(t.Context(), plan3, nil)
+		if !errors.As(err, &cc) || !strings.Contains(err.Error(), "architectures") {
+			t.Fatalf("pre-build arch drift err=%v, want ConcurrentChangeError about architectures", err)
+		}
+		if len(rig3.builder.requests) != 0 {
+			t.Errorf("pre-build arch drift ran %d builds, want 0", len(rig3.builder.requests))
+		}
+
+		rig4 := newTestRig(t, "project: acme\nenvironment: main\nname: shop\ncontainers:\n  api: {build: ./api}\n  web: {build: ./web}\n")
+		if err := os.MkdirAll(filepath.Join(rig4.appDir, "api"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(rig4.appDir, "web"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rig4.appDir, "api", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rig4.appDir, "web", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cleanedPartial := 0
+		buildIdx := 0
+		rig4.builder.onBuild = func(_ context.Context, _ deploy.BuildRequest, _ deploy.BuildCallbacks) (map[string]string, func(), error) {
+			buildIdx++
+			if buildIdx == 2 {
+				return nil, func() { cleanedPartial++ }, errors.New("docker build failed")
+			}
+			return map[string]string{"amd64": t.TempDir()}, func() { cleanedPartial++ }, nil
+		}
+		plan4, err := rig4.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rig4.appDir, ClusterDir: rig4.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer plan4.Close()
+		if _, err := rig4.deployer.Execute(t.Context(), plan4, nil); err == nil {
+			t.Fatal("partial multi-build failure succeeded")
+		}
+		if cleanedPartial != 2 {
+			t.Errorf("partial multi-build cleanup count = %d, want 2", cleanedPartial)
 		}
 	})
 
-	t.Run("holdLock pre-closed lock cancels synchronously and Push/TagLive/Nodes preserve ErrLockLost", func(t *testing.T) {
+	t.Run("oplock.Acquire pre-closed lock cancels synchronously and Sync/Push/TagLive/Remove preserve ErrLockLost", func(t *testing.T) {
 		for range 25 {
 			rig := newTestRig(t, "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx:1}}\n")
 			rig.cpHost.onLock = func(l *memLock) { _ = l.Close() }
@@ -505,6 +627,48 @@ func TestExecuteSecurityAndTOCTOUCoverage(t *testing.T) {
 			if !errors.Is(err, orchestrator.ErrLockLost) || rig.sync.calls != 1 {
 				t.Fatalf("pre-closed lock: sync.calls=%d err=%v, want 1 and synchronous ErrLockLost", rig.sync.calls, err)
 			}
+		}
+
+		rigSyncExec := newTestRig(t, "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx:1}}\n")
+		rigSyncExec.sync.fn = func(ctx context.Context, _ string, call int) error {
+			if call == 2 {
+				_ = rigSyncExec.cpHost.lock.Close()
+				<-ctx.Done()
+				return errors.New("git fetch failed without wrapping")
+			}
+			return nil
+		}
+		planSync, err := rigSyncExec.deployer.Plan(t.Context(), deploy.PlanRequest{AppDir: rigSyncExec.appDir, ClusterDir: rigSyncExec.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer planSync.Close()
+		if _, err := rigSyncExec.deployer.Execute(t.Context(), planSync, nil); !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("Execute syncCluster lock loss err = %v, want ErrLockLost", err)
+		}
+
+		rigSyncRem := newTestRig(t, "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {image: nginx:1}}\n")
+		if err := rigSyncRem.orch.Deploy(t.Context(), model.App{
+			Project: "acme", Environment: "main", Name: "shop",
+			Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		rigSyncRem.sync.fn = func(ctx context.Context, _ string, call int) error {
+			if call == 2 {
+				_ = rigSyncRem.cpHost.lock.Close()
+				<-ctx.Done()
+				return errors.New("git fetch failed without wrapping")
+			}
+			return nil
+		}
+		remPlan, err := rigSyncRem.deployer.PlanRemove(t.Context(), deploy.RemoveRequest{AppDir: rigSyncRem.appDir, ClusterDir: rigSyncRem.clusterDir}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer remPlan.Close()
+		if _, err := rigSyncRem.deployer.Remove(t.Context(), remPlan, nil); !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("Remove syncCluster lock loss err = %v, want ErrLockLost", err)
 		}
 
 		rig := newTestRig(t, "project: acme\nenvironment: main\nname: shop\ncontainers: {web: {build: .}}\n")

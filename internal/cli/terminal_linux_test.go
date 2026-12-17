@@ -331,11 +331,10 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 			want: deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n" +
 				"    ✗ api.example.com  requested\n    ✗ web.example.com  requested\n",
 		},
-		"a lock lost while a certificate is waited for": {
+		"a lock lost while the check runs": {
 			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
 			lose:    true,
-			want: deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n" +
-				"    ✗ api.example.com  requested\n    ✗ web.example.com  requested\n",
+			want: "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - api: image nginx, 1 replica, port 80\n    - web: image nginx, 1 replica, port 80\n  Routes:\n    - api: api.example.com -> api\n    - web: web.example.com -> web\n✗ Checking prod\n",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -347,7 +346,7 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 			if c.lose {
 				env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
-					return losingTheLock{Orchestrator: cluster.orchestrator(h), c: cluster, cert: true}
+					return losingTheLock{Orchestrator: cluster.orchestrator(h), c: cluster, check: true}
 				}
 			}
 			if c.refuse {
@@ -1130,9 +1129,10 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 			"      Host: amd64, 1974 MiB RAM, 10.0.0.3 (ens10), public 192.0.2.10\n" +
 			"      Host key: SHA256:<host>\n" +
 			"      Engine: k3s v1.37.2+k3s1 (join node1)\n"
-		first   = firstPlan + "✓ Checking prod\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
-		second  = secondPlan + "✓ Checking prod\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
-		cluster = "✓ Downloading the console\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n"
+		firstHead = "✓ Checking prod\nAdding node1 to prod (control plane, amd64, 1974 MiB, 10.0.0.2)\n"
+		first     = firstPlan + "✓ Downloading the console\n" + firstHead
+		second    = secondPlan + "✓ Checking prod\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
+		cluster   = "✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n"
 	)
 	for name, c := range map[string]struct {
 		joins      bool
@@ -1163,11 +1163,11 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 		},
 		"a console that can't be downloaded": {
 			arrange: func(_ *testing.T, c *fakeCluster) { c.release += "/nothing" },
-			want:    first + "✗ Downloading the console\n",
+			want:    firstPlan + "✗ Downloading the console\n",
 		},
 		"a console of 2 MB whose download says its size, and which is no image": {
 			arrange: func(t *testing.T, c *fakeCluster) { c.release = megabytes(t, true) },
-			want:    first + "✓ Downloading the console  2 MB\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n✗ Pushing the console\n✓ Uninstalling\n",
+			want:    firstPlan + "✓ Downloading the console  2 MB\n" + firstHead + "✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n✗ Pushing the console\n✓ Uninstalling\n",
 		},
 		"a console of 2 MB whose download doesn't say its size": {
 			arrange: func(t *testing.T, c *fakeCluster) { c.release = megabytes(t, false) },
@@ -1199,14 +1199,14 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 				archive, _ := imageArchiveOf(t, 2<<20)
 				c.release = releaseOf(t, archive, true, false)
 			},
-			want: first + "✓ Downloading the console  2 MB\n✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n✓ Pushing the console  2 MB\n✓ Waiting for the console to be ready\n",
+			want: firstPlan + "✓ Downloading the console  2 MB\n" + firstHead + "✓ Installing k3s and zot\n✓ Waiting for node1 to be Ready\n✓ Pushing the console  2 MB\n✓ Waiting for the console to be ready\n",
 		},
 		"an interrupt while the console downloads": {
 			arrange: func(t *testing.T, c *fakeCluster) {
 				c.release = releaseOf(t, bytes.Repeat([]byte("no image "), 2<<20/9+1)[:2<<20], true, true)
 			},
 			interrupts: "1/2 MB",
-			want:       first + "✗ Downloading the console  [##########----------] 1/2 MB\n",
+			want:       firstPlan + "✗ Downloading the console  [##########----------] 1/2 MB\n",
 		},
 		"a registry whose install outlasts the node's": {
 			arrange:    func(_ *testing.T, c *fakeCluster) { c.zotHolds = make(chan struct{}) },
@@ -1239,7 +1239,7 @@ func TestAddingANodeOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t
 			arrange: func(_ *testing.T, c *fakeCluster) {
 				c.zotHolds, c.hosts["root@h1"].failStart = make(chan struct{}), true
 			},
-			want: first + "✓ Downloading the console\n✓ Installing k3s and zot\n✗ Waiting for node1 to be Ready  not in the cluster yet\n✓ Uninstalling\n",
+			want: first + "✓ Installing k3s and zot\n✗ Waiting for node1 to be Ready  not in the cluster yet\n✓ Uninstalling\n",
 		},
 		"a console that is ready and whose image can't be marked": {
 			arrange: func(_ *testing.T, c *fakeCluster) {
@@ -1820,7 +1820,7 @@ func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEverySt
 	}{
 		"a cluster that is removed": {
 			types: "prod", asked: true, starts: connected,
-			ends: asks + "prod\n✓ Uninstalling k3s from node2\n✓ Uninstalling k3s from node3\n✓ Uninstalling k3s from node1\n",
+			ends: asks + "prod\n✓ Checking prod\n✓ Uninstalling k3s from node2\n✓ Uninstalling k3s from node3\n✓ Uninstalling k3s from node1\n",
 		},
 		"another name typed": {
 			types: "staging", asked: true, starts: connected,
@@ -1835,7 +1835,7 @@ func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEverySt
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.hosts["root@h2"].unreachable = true },
 			args:    []string{"--unreachable"},
 			types:   "prod", asked: true, starts: connected,
-			ends: asks + "prod\n✓ Uninstalling k3s from node3\n✓ Uninstalling k3s from node1\n" +
+			ends: asks + "prod\n✓ Checking prod\n✓ Uninstalling k3s from node3\n✓ Uninstalling k3s from node1\n" +
 				"Warning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall\n it there.\n",
 		},
 		"a control plane that can't be reached": {
@@ -1845,8 +1845,8 @@ func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEverySt
 		},
 		"a lock another operation holds": {
 			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.locked = true },
-			starts:  "✗ Connecting to prod\n    ✓ node1  connected\n",
-			ends:    "    ✓ node1  connected\n",
+			types:   "prod", asked: true, starts: connected,
+			ends:    asks + "prod\n✗ Checking prod\n",
 		},
 		"an interrupt while it connects to a node": {
 			connect: func(c *fakeCluster, interrupt context.CancelCauseFunc) func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
@@ -1872,7 +1872,7 @@ func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEverySt
 				}
 			},
 			types: "prod", asked: true, starts: connected,
-			ends: asks + "prod\n✓ Uninstalling k3s from node2\n✗ Uninstalling k3s from node3\n",
+			ends: asks + "prod\n✓ Checking prod\n✓ Uninstalling k3s from node2\n✗ Uninstalling k3s from node3\n",
 		},
 		"an interrupt while a node is uninstalled": {
 			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
@@ -1882,7 +1882,7 @@ func TestRemovingAClusterOnATerminalConnectsToEachNodeBeforeItAsksAndEndsEverySt
 				}
 			},
 			types: "prod", asked: true, starts: connected,
-			ends: asks + "prod\n✗ Uninstalling k3s from node2\n",
+			ends: asks + "prod\n✓ Checking prod\n✗ Uninstalling k3s from node2\n",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1973,7 +1973,7 @@ func TestASecondInterruptOfAClusterRemovalGivesTheCursorBackBeforeMooctlExits(t 
 	if strings.LastIndex(shown, back) < strings.LastIndex(shown, hidden) {
 		t.Error("the cursor is hidden as mooctl exits")
 	}
-	if want := "remove it: prod\n✗ Uninstalling k3s from node1\n"; !strings.HasSuffix(screenOf(shown), want) {
+	if want := "remove it: prod\n✓ Checking prod\n✗ Uninstalling k3s from node1\n"; !strings.HasSuffix(screenOf(shown), want) {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant it to end with:\n%s", screenOf(shown), want)
 	}
 }
@@ -1997,7 +1997,7 @@ func TestRemovingAClusterOnATerminalPrintsItsResultOnceItsLastStepHasEndedAndThe
 	if result := strings.Index(written, "Removed cluster prod"); result < 0 || result < strings.LastIndex(written, shown) {
 		t.Errorf("the result is written at %d and the cursor shown again at %d, want the result after it, in %q", result, strings.LastIndex(written, shown), written)
 	}
-	want := "remove it: prod\n✓ Uninstalling k3s from node1\nRemoved cluster prod\nActive cluster: none\n" +
+	want := "remove it: prod\n✓ Checking prod\n✓ Uninstalling k3s from node1\nRemoved cluster prod\nActive cluster: none\n" +
 		"Warning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall\n it there.\n"
 	if got := screenOf(written); !strings.HasSuffix(got, want) {
 		t.Errorf("the terminal shows:\n%s\nwant it to end with:\n%s", got, want)

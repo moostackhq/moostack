@@ -9,6 +9,7 @@ import (
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/oplock"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 )
@@ -186,14 +187,20 @@ func (dep *Deployer) Remove(ctx context.Context, plan *RemovePlan, tell func(Eve
 		Step:  StepCheck,
 		Label: "Checking " + exec.clusterRef,
 	})
-	ctx, release, err := holdLock(ctx, exec.cpClient)
+	lease, err := oplock.Acquire(ctx, exec.cpClient)
 	if err != nil {
 		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
 		return RemoveOutcome{}, err
 	}
-	defer release()
+	defer lease.Release()
+	ctx = lease.Context()
 
 	if err := dep.syncCluster(ctx, exec.clusterDir); err != nil {
+		if ctx.Err() != nil {
+			cause := context.Cause(ctx)
+			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: cause})
+			return RemoveOutcome{}, cause
+		}
 		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
 		return RemoveOutcome{}, err
 	}

@@ -1148,3 +1148,195 @@ func (n *notReadyStorageOrch) ClusterState(ctx context.Context) (model.ClusterSt
 	}
 	return st, nil
 }
+
+type orderReleaseFetcher struct {
+	onFetch func() (string, func(), error)
+}
+
+func (f orderReleaseFetcher) FetchConsole(_ context.Context, _, _ string, _ func(int64, int64)) (string, func(), error) {
+	return f.onFetch()
+}
+
+func TestConsoleTarballDownloadsBeforeLockAndCleansUpOnBeginFailure(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t)
+	if err := os.WriteFile(filepath.Join(h.dir, clusterdir.FileName), []byte(`version: "1.0"
+ref: prod
+engine:
+  type: k3s
+  version: v1.37.2+k3s1
+nodes:
+  node1:
+    control_plane: true
+    target: root@h1
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []string
+	cleaned := false
+	beginCalls := 0
+	h.ops.onBegin = func() error {
+		beginCalls++
+		events = append(events, "begin")
+		return errors.New("operation lock busy")
+	}
+	rec, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &preflightOrch{Fake: h.orch}, nil
+		},
+		Hosts:      h.dialer,
+		Operations: h.ops,
+		Secrets:    h.secrets,
+		Registry:   h.reg,
+		Release: orderReleaseFetcher{onFetch: func() (string, func(), error) {
+			if beginCalls != 0 {
+				t.Errorf("FetchConsole called after Operations.Begin (%d calls)", beginCalls)
+			}
+			events = append(events, "fetch")
+			return "/tmp/fake-console.tar", func() { cleaned = true }, nil
+		}},
+		Build: cluster.BuildConfig{
+			Info:          buildinfo.Info{Channel: buildinfo.ChannelEdge, Commit: "abcdef123456", Release: true},
+			ReleaseURL:    "https://example.test/edge",
+			ReleaseURLSet: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := rec.Plan(t.Context(), h.dir, nil)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	_, err = rec.Apply(t.Context(), plan, nil)
+	if err == nil || !strings.Contains(err.Error(), "operation lock busy") {
+		t.Fatalf("Apply = %v, want operation lock busy", err)
+	}
+	if !slices.Equal(events, []string{"fetch", "begin"}) {
+		t.Fatalf("events = %v, want [fetch begin]", events)
+	}
+	if !cleaned {
+		t.Fatal("console tarball cleanup did not run when Operations.Begin failed")
+	}
+
+	canceled, cancel := context.WithCancelCause(t.Context())
+	wantCancel := errors.New("interrupted")
+	cancel(wantCancel)
+	plan2, err := rec.Plan(t.Context(), h.dir, nil)
+	if err != nil {
+		t.Fatalf("Plan2: %v", err)
+	}
+	fetchBeforeCancelCalls := len(events)
+	var canceledEvents []cluster.Event
+	_, err = rec.Apply(canceled, plan2, func(e cluster.Event) { canceledEvents = append(canceledEvents, e) })
+	if !errors.Is(err, wantCancel) {
+		t.Fatalf("Apply(canceled) = %v, want %v", err, wantCancel)
+	}
+	if len(events) != fetchBeforeCancelCalls || len(canceledEvents) != 0 {
+		t.Fatalf("Apply(canceled) fetched or emitted events: fetches=%d events=%+v", len(events)-fetchBeforeCancelCalls, canceledEvents)
+	}
+}
+
+func TestConsoleTarballUpgradeDownloadsBeforeLockAndRefusesCPArchDrift(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t)
+	d, err := clusterdir.Open(h.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.dir, clusterdir.FileName), []byte(`version: "1.0"
+ref: prod
+engine:
+  type: k3s
+  version: v1.37.2+k3s1
+nodes:
+  node1:
+    control_plane: true
+    target: root@h1
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateState(func(s *clusterdir.State) error {
+		s.Engine = clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}
+		s.Components = clusterdir.Components{Console: "edge-abcdef1", Zot: "2.1.15", CertManager: "v1.20.2"}
+		s.Nodes = []clusterdir.Node{{
+			Name:           "node1",
+			Target:         "root@h1",
+			ControlPlane:   true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+			Architecture:   "amd64",
+			HostKey:        h.dialer.hosts["root@h1"],
+		}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.orch.AddNode(t.Context(), nil, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+		Architecture:   "amd64",
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.RunConsole(t.Context(), model.ConsoleSpec{
+		Version: "edge-000000000000",
+		Image:   "moostack.local/moostack-system/console@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+	}, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+
+	cleaned := 0
+	var order []string
+	h.ops.onBegin = func() error {
+		order = append(order, "begin")
+		d2, err := clusterdir.Open(h.dir)
+		if err != nil {
+			return err
+		}
+		return d2.UpdateState(func(s *clusterdir.State) error {
+			s.Nodes[0].Architecture = "arm64"
+			return nil
+		})
+	}
+	rec, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &preflightOrch{Fake: h.orch}, nil
+		},
+		Hosts:      h.dialer,
+		Operations: h.ops,
+		Secrets:    h.secrets,
+		Registry:   h.reg,
+		Release: orderReleaseFetcher{onFetch: func() (string, func(), error) {
+			order = append(order, "fetch")
+			return "/tmp/fake-console-upgrade.tar", func() { cleaned++ }, nil
+		}},
+		Build: cluster.BuildConfig{
+			Info:          buildinfo.Info{Channel: buildinfo.ChannelEdge, Commit: "abcdef123456", Release: true},
+			ReleaseURL:    "https://example.test/edge",
+			ReleaseURLSet: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := rec.Plan(t.Context(), h.dir, nil)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if plan.Console == nil {
+		t.Fatal("expected Console upgrade in plan")
+	}
+	_, err = rec.Apply(t.Context(), plan, nil)
+	if err == nil || !strings.Contains(err.Error(), "control plane changed") {
+		t.Fatalf("Apply with CP arch drift = %v, want control plane changed refusal", err)
+	}
+	if !slices.Equal(order, []string{"fetch", "begin"}) {
+		t.Fatalf("order = %v, want [fetch begin]", order)
+	}
+	if cleaned != 1 {
+		t.Fatalf("cleaned = %d, want 1", cleaned)
+	}
+}

@@ -10,10 +10,14 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/oplock"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 )
@@ -31,6 +35,7 @@ func (dep *Deployer) Execute(ctx context.Context, plan *DeployPlan, tell func(Ev
 
 	exec := plan.exec
 	spec := exec.spec
+	hasBuilds := len(spec.ContainerBuilds) > 0 || len(spec.CronBuilds) > 0
 
 	var secretsBefore []byte
 	var secrets map[string]string
@@ -55,141 +60,57 @@ func (dep *Deployer) Execute(ctx context.Context, plan *DeployPlan, tell func(Ev
 		}
 	}
 
+	var staged []stagedBuild
+	var cleanupBuilds func()
+	if hasBuilds {
+		emit(tell, Event{
+			Kind:  EventStepStart,
+			Step:  StepCheck,
+			Label: "Checking " + exec.clusterRef,
+		})
+		if _, _, err := dep.verifyClusterState(ctx, exec, spec, secrets, secretsBefore, true); err != nil {
+			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
+			return DeployOutcome{}, err
+		}
+		emit(tell, Event{Kind: EventStepDone, Step: StepCheck})
+
+		var err error
+		staged, cleanupBuilds, err = dep.buildLocalAll(ctx, spec, exec.plannedArches, tell)
+		if cleanupBuilds != nil {
+			defer cleanupBuilds()
+		}
+		if err != nil {
+			return DeployOutcome{}, err
+		}
+	}
+
 	emit(tell, Event{
 		Kind:  EventStepStart,
 		Step:  StepCheck,
 		Label: "Checking " + exec.clusterRef,
 	})
 
-	ctx, release, err := holdLock(ctx, exec.cpClient)
+	lease, err := oplock.Acquire(ctx, exec.cpClient)
 	if err != nil {
 		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
 		return DeployOutcome{}, err
 	}
-	defer release()
+	defer lease.Release()
+	lockedCtx := lease.Context()
 
-	if err := dep.syncCluster(ctx, exec.clusterDir); err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		return DeployOutcome{}, err
-	}
-	d, err := clusterdir.Open(exec.clusterDir)
+	d, storageSpecs, err := dep.verifyClusterState(lockedCtx, exec, spec, secrets, secretsBefore, hasBuilds)
 	if err != nil {
 		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
 		return DeployOutcome{}, err
-	}
-	if err := sameControlPlane(d, exec.cp); err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		return DeployOutcome{}, err
-	}
-	if d.Cluster.Domain != exec.plannedDomain {
-		err := &ConcurrentChangeError{
-			ClusterRef: d.Cluster.Ref,
-			Message:    fmt.Sprintf("%s's domain changed in the remote meanwhile; run again", d.Cluster.Ref),
-		}
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		return DeployOutcome{}, err
-	}
-	if exec.hasVolumes && !d.Cluster.Storage.Equal(exec.plannedStorage) {
-		err := &ConcurrentChangeError{
-			ClusterRef: d.Cluster.Ref,
-			Message:    fmt.Sprintf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref),
-		}
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		return DeployOutcome{}, err
-	}
-	if len(spec.Secrets) > 0 {
-		afterSecret, err := ResolveSecretStore(exec.appDir, d, spec.Ref, exec.secretsOverride)
-		if err != nil {
-			if exec.secretStore.InCluster && errors.Is(err, ErrNoSecretStore) {
-				cc := &ConcurrentChangeError{
-					ClusterRef: d.Cluster.Ref,
-					Message:    fmt.Sprintf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref),
-				}
-				emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: cc})
-				return DeployOutcome{}, cc
-			}
-			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-			return DeployOutcome{}, err
-		}
-		if afterSecret.Path != exec.secretStore.Path || afterSecret.InCluster != exec.secretStore.InCluster {
-			var msg string
-			if !exec.secretStore.InCluster && !afterSecret.InCluster {
-				msg = fmt.Sprintf("%s's resolved secret store changed meanwhile; run again", d.Cluster.Ref)
-			} else {
-				msg = fmt.Sprintf("%s's resolved secret store changed in the remote meanwhile; run again", d.Cluster.Ref)
-			}
-			err := &ConcurrentChangeError{ClusterRef: d.Cluster.Ref, Message: msg}
-			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-			return DeployOutcome{}, err
-		}
-		if exec.secretStore.InCluster {
-			secretsAfter, err := os.ReadFile(exec.secretStore.Path)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-				return DeployOutcome{}, err
-			}
-			if !bytes.Equal(secretsBefore, secretsAfter) {
-				err := &ConcurrentChangeError{
-					ClusterRef: d.Cluster.Ref,
-					Message:    fmt.Sprintf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref),
-				}
-				emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-				return DeployOutcome{}, err
-			}
-		}
-	}
-
-	appsNow, err := exec.orch.Apps(ctx)
-	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		if ctx.Err() != nil {
-			return DeployOutcome{}, context.Cause(ctx)
-		}
-		return DeployOutcome{}, fmt.Errorf("looking for %s: %w", spec.Ref.Name, err)
-	}
-	updatingNow, existingVolumesNow := existingAppState(appsNow, spec.Ref)
-	if updatingNow != exec.updating || !slices.Equal(existingVolumesNow, exec.existingVolumes) {
-		err := &ConcurrentChangeError{
-			ClusterRef: d.Cluster.Ref,
-			Message:    fmt.Sprintf("app %s on %s changed meanwhile; run again", spec.Ref, d.Cluster.Ref),
-		}
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		return DeployOutcome{}, err
-	}
-
-	checked := exec.plannedApp
-	storageSpecs := exec.orch.Capabilities().StorageProviders
-	if len(spec.Secrets) > 0 {
-		checked, err = spec.Resolve(appfile.ResolveInput{
-			Domain:            d.Cluster.Domain,
-			DefaultStorage:    d.Cluster.Storage.EffectiveDefault(),
-			DefaultVolumeSize: DefaultVolumeSizeFunc(d.Cluster.Storage, storageSpecs),
-			ContainerImages:   exec.placeholders.containers,
-			CronImages:        exec.placeholders.cron,
-			Secrets:           secrets,
-		})
-		if err != nil {
-			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-			return DeployOutcome{}, appfile.FormatError(err)
-		}
-	}
-	if err := checkDeclaredVolumeBackends(d.Cluster.Storage, storageSpecs, checked.VolumeSpecs); err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		return DeployOutcome{}, err
-	}
-	if err := exec.orch.CheckOnCluster(ctx, checked); err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-		return DeployOutcome{}, appfile.FormatError(err)
 	}
 
 	var regSession RegistrySession
-	var arches []string
-	if len(spec.ContainerBuilds) > 0 || len(spec.CronBuilds) > 0 {
-		regSession, err = dep.deps.Registry.Open(ctx, exec.cpClient, exec.cp)
+	if hasBuilds {
+		regSession, err = dep.deps.Registry.Open(lockedCtx, exec.cpClient, exec.cp)
 		if err != nil {
 			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-			if ctx.Err() != nil {
-				return DeployOutcome{}, context.Cause(ctx)
+			if lockedCtx.Err() != nil {
+				return DeployOutcome{}, context.Cause(lockedCtx)
 			}
 			return DeployOutcome{}, err
 		}
@@ -198,18 +119,13 @@ func (dep *Deployer) Execute(ctx context.Context, plan *DeployPlan, tell func(Ev
 			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
 			return DeployOutcome{}, err
 		}
-		arches, err = architectures(ctx, d, exec.orch)
-		if err != nil {
-			emit(tell, Event{Kind: EventStepFail, Step: StepCheck, Err: err})
-			if ctx.Err() != nil {
-				return DeployOutcome{}, context.Cause(ctx)
-			}
-			return DeployOutcome{}, err
-		}
 	}
 	emit(tell, Event{Kind: EventStepDone, Step: StepCheck})
 
-	images, err := dep.buildAll(ctx, spec, arches, regSession, tell)
+	images, err := dep.pushAll(lockedCtx, spec, staged, regSession, tell)
+	if cleanupBuilds != nil {
+		cleanupBuilds()
+	}
 	if err != nil {
 		return DeployOutcome{}, err
 	}
@@ -226,16 +142,18 @@ func (dep *Deployer) Execute(ctx context.Context, plan *DeployPlan, tell func(Ev
 		return DeployOutcome{}, appfile.FormatError(err)
 	}
 
-	err = exec.orch.Deploy(ctx, run, forwardOrchProgress(tell, StepDeploy, spec.Ref.Name))
+	err = exec.orch.Deploy(lockedCtx, run, forwardOrchProgress(tell, StepDeploy, spec.Ref.Name))
 	if err != nil {
 		emit(tell, Event{Kind: EventStepFail, Step: StepDeploy, Subject: spec.Ref.Name, Err: err})
 		return DeployOutcome{}, appfile.FormatError(err)
 	}
 	emit(tell, Event{Kind: EventStepDone, Step: StepDeploy, Subject: spec.Ref.Name})
 
-	if err := keepRunning(ctx, regSession, images); err != nil {
+	if err := keepRunning(lockedCtx, regSession, images); err != nil {
 		return DeployOutcome{}, err
 	}
+
+	lease.Release()
 
 	outcome := DeployOutcome{
 		ClusterRef: d.Cluster.Ref,
@@ -284,6 +202,129 @@ func (dep *Deployer) Execute(ctx context.Context, plan *DeployPlan, tell func(Ev
 	return outcome, nil
 }
 
+func (dep *Deployer) verifyClusterState(
+	ctx context.Context,
+	exec *deployExec,
+	spec *appfile.File,
+	secrets map[string]string,
+	secretsBefore []byte,
+	checkArches bool,
+) (*clusterdir.Dir, []model.StorageProviderSpec, error) {
+	if err := dep.syncCluster(ctx, exec.clusterDir); err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, context.Cause(ctx)
+		}
+		return nil, nil, err
+	}
+	d, err := clusterdir.Open(exec.clusterDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := sameControlPlane(d, exec.cp); err != nil {
+		return nil, nil, err
+	}
+	if d.Cluster.Domain != exec.plannedDomain {
+		return nil, nil, &ConcurrentChangeError{
+			ClusterRef: d.Cluster.Ref,
+			Message:    fmt.Sprintf("%s's domain changed in the remote meanwhile; run again", d.Cluster.Ref),
+		}
+	}
+	if exec.hasVolumes && !d.Cluster.Storage.Equal(exec.plannedStorage) {
+		return nil, nil, &ConcurrentChangeError{
+			ClusterRef: d.Cluster.Ref,
+			Message:    fmt.Sprintf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref),
+		}
+	}
+	if len(spec.Secrets) > 0 {
+		afterSecret, err := ResolveSecretStore(exec.appDir, d, spec.Ref, exec.secretsOverride)
+		if err != nil {
+			if exec.secretStore.InCluster && errors.Is(err, ErrNoSecretStore) {
+				return nil, nil, &ConcurrentChangeError{
+					ClusterRef: d.Cluster.Ref,
+					Message:    fmt.Sprintf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref),
+				}
+			}
+			return nil, nil, err
+		}
+		if afterSecret.Path != exec.secretStore.Path || afterSecret.InCluster != exec.secretStore.InCluster {
+			var msg string
+			if !exec.secretStore.InCluster && !afterSecret.InCluster {
+				msg = fmt.Sprintf("%s's resolved secret store changed meanwhile; run again", d.Cluster.Ref)
+			} else {
+				msg = fmt.Sprintf("%s's resolved secret store changed in the remote meanwhile; run again", d.Cluster.Ref)
+			}
+			return nil, nil, &ConcurrentChangeError{ClusterRef: d.Cluster.Ref, Message: msg}
+		}
+		if exec.secretStore.InCluster {
+			secretsAfter, err := os.ReadFile(exec.secretStore.Path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, nil, err
+			}
+			if !bytes.Equal(secretsBefore, secretsAfter) {
+				return nil, nil, &ConcurrentChangeError{
+					ClusterRef: d.Cluster.Ref,
+					Message:    fmt.Sprintf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref),
+				}
+			}
+		}
+	}
+
+	appsNow, err := exec.orch.Apps(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, context.Cause(ctx)
+		}
+		return nil, nil, fmt.Errorf("looking for %s: %w", spec.Ref.Name, err)
+	}
+	updatingNow, existingVolumesNow := existingAppState(appsNow, spec.Ref)
+	if updatingNow != exec.updating || !slices.Equal(existingVolumesNow, exec.existingVolumes) {
+		return nil, nil, &ConcurrentChangeError{
+			ClusterRef: d.Cluster.Ref,
+			Message:    fmt.Sprintf("app %s on %s changed meanwhile; run again", spec.Ref, d.Cluster.Ref),
+		}
+	}
+
+	checked := exec.plannedApp
+	storageSpecs := exec.orch.Capabilities().StorageProviders
+	if len(spec.Secrets) > 0 {
+		checked, err = spec.Resolve(appfile.ResolveInput{
+			Domain:            d.Cluster.Domain,
+			DefaultStorage:    d.Cluster.Storage.EffectiveDefault(),
+			DefaultVolumeSize: DefaultVolumeSizeFunc(d.Cluster.Storage, storageSpecs),
+			ContainerImages:   exec.placeholders.containers,
+			CronImages:        exec.placeholders.cron,
+			Secrets:           secrets,
+		})
+		if err != nil {
+			return nil, nil, appfile.FormatError(err)
+		}
+	}
+	if err := checkDeclaredVolumeBackends(d.Cluster.Storage, storageSpecs, checked.VolumeSpecs); err != nil {
+		return nil, nil, err
+	}
+	if err := exec.orch.CheckOnCluster(ctx, checked); err != nil {
+		return nil, nil, appfile.FormatError(err)
+	}
+
+	if checkArches {
+		archesNow, err := architectures(ctx, d, exec.orch)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, context.Cause(ctx)
+			}
+			return nil, nil, err
+		}
+		if !slices.Equal(archesNow, exec.plannedArches) {
+			return nil, nil, &ConcurrentChangeError{
+				ClusterRef: d.Cluster.Ref,
+				Message:    fmt.Sprintf("nodes' architectures on %s changed meanwhile; run again", d.Cluster.Ref),
+			}
+		}
+	}
+
+	return d, storageSpecs, nil
+}
+
 func (dep *Deployer) readSecrets(resolved SecretStoreInfo, refs []appfile.SecretRef) (map[string]string, error) {
 	if len(refs) == 0 {
 		return nil, nil
@@ -306,7 +347,14 @@ func (dep *Deployer) readSecrets(resolved SecretStoreInfo, refs []appfile.Secret
 	return values, nil
 }
 
-func (dep *Deployer) buildAll(ctx context.Context, spec *appfile.File, arches []string, regSession RegistrySession, tell func(Event)) (builtImages, error) {
+type stagedBuild struct {
+	repo    string
+	label   string
+	build   appfile.Build
+	layouts map[string]string
+}
+
+func (dep *Deployer) buildLocalAll(ctx context.Context, spec *appfile.File, arches []string, tell func(Event)) ([]stagedBuild, func(), error) {
 	type job struct {
 		repo, label string
 		build       appfile.Build
@@ -325,18 +373,99 @@ func (dep *Deployer) buildAll(ctx context.Context, spec *appfile.File, arches []
 	addJobs(spec.ContainerBuilds, "")
 	addJobs(spec.CronBuilds, "cron/")
 	if len(jobs) == 0 {
-		return builtImages{}, nil
+		return nil, nil, nil
 	}
 	if dep.deps.Builder == nil {
-		return builtImages{}, errors.New("deploy: ImageBuilder is required for apps with build steps")
+		return nil, nil, errors.New("deploy: ImageBuilder is required for apps with build steps")
 	}
-	built := make(map[appfile.Build]string, len(jobs))
+
+	var cleanups []func()
+	var cleanOnce sync.Once
+	cleanupAll := func() {
+		cleanOnce.Do(func() {
+			for _, fn := range cleanups {
+				if fn != nil {
+					fn()
+				}
+			}
+		})
+	}
+
+	staged := make([]stagedBuild, 0, len(jobs))
 	for _, j := range jobs {
-		ref, err := dep.buildAndPushOne(ctx, j.repo, j.label, j.build, arches, regSession, tell)
+		cb := BuildCallbacks{
+			OnArchStart: func(arch string) io.Writer {
+				emit(tell, Event{
+					Kind:    EventStepStart,
+					Step:    StepBuild,
+					Label:   "Building " + j.label + " for linux/" + arch,
+					Subject: j.label,
+				})
+				return eventWriter{tell: tell, step: StepBuild}
+			},
+			OnArchDone: func(string) {
+				emit(tell, Event{Kind: EventStepDone, Step: StepBuild, Subject: j.label})
+			},
+			OnArchFail: func(string) {
+				emit(tell, Event{Kind: EventStepFail, Step: StepBuild, Subject: j.label})
+			},
+			OnArchInterrupt: func(string) {
+				emit(tell, Event{Kind: EventStepInterrupt, Step: StepBuild, Subject: j.label})
+			},
+		}
+		layouts, cleanup, err := dep.deps.Builder.Build(ctx, BuildRequest{
+			Repo:   j.repo,
+			Label:  j.label,
+			Build:  j.build,
+			Arches: arches,
+		}, cb)
+		if cleanup != nil {
+			cleanups = append(cleanups, cleanup)
+		}
 		if err != nil {
+			cleanupAll()
+			return nil, nil, err
+		}
+		staged = append(staged, stagedBuild{
+			repo:    j.repo,
+			label:   j.label,
+			build:   j.build,
+			layouts: layouts,
+		})
+	}
+	return staged, cleanupAll, nil
+}
+
+func (dep *Deployer) pushAll(ctx context.Context, spec *appfile.File, staged []stagedBuild, regSession RegistrySession, tell func(Event)) (builtImages, error) {
+	if len(staged) == 0 {
+		return builtImages{}, nil
+	}
+	built := make(map[appfile.Build]string, len(staged))
+	for _, sb := range staged {
+		emit(tell, Event{
+			Kind:    EventStepStart,
+			Step:    StepPush,
+			Label:   "Pushing " + sb.label,
+			Subject: sb.label,
+		})
+		digest, err := regSession.Push(ctx, sb.repo, sb.layouts, func(complete, total int64) {
+			emit(tell, Event{
+				Kind:     EventStepProgress,
+				Step:     StepPush,
+				Subject:  sb.label,
+				Complete: complete,
+				Total:    total,
+			})
+		})
+		if err != nil {
+			emit(tell, Event{Kind: EventStepFail, Step: StepPush, Subject: sb.label, Err: err})
+			if ctx.Err() != nil {
+				return builtImages{}, context.Cause(ctx)
+			}
 			return builtImages{}, err
 		}
-		built[j.build] = ref
+		emit(tell, Event{Kind: EventStepDone, Step: StepPush, Subject: sb.label})
+		built[sb.build] = registry.Image(sb.repo, digest)
 	}
 	resolve := func(builds map[string]appfile.Build) map[string]string {
 		if len(builds) == 0 {
@@ -352,66 +481,6 @@ func (dep *Deployer) buildAll(ctx context.Context, spec *appfile.File, arches []
 		containers: resolve(spec.ContainerBuilds),
 		cron:       resolve(spec.CronBuilds),
 	}, nil
-}
-
-func (dep *Deployer) buildAndPushOne(ctx context.Context, repo, label string, build appfile.Build, arches []string, regSession RegistrySession, tell func(Event)) (string, error) {
-	cb := BuildCallbacks{
-		OnArchStart: func(arch string) io.Writer {
-			emit(tell, Event{
-				Kind:    EventStepStart,
-				Step:    StepBuild,
-				Label:   "Building " + label + " for linux/" + arch,
-				Subject: label,
-			})
-			return eventWriter{tell: tell, step: StepBuild}
-		},
-		OnArchDone: func(string) {
-			emit(tell, Event{Kind: EventStepDone, Step: StepBuild, Subject: label})
-		},
-		OnArchFail: func(string) {
-			emit(tell, Event{Kind: EventStepFail, Step: StepBuild, Subject: label})
-		},
-		OnArchInterrupt: func(string) {
-			emit(tell, Event{Kind: EventStepInterrupt, Step: StepBuild, Subject: label})
-		},
-	}
-	layouts, cleanup, err := dep.deps.Builder.Build(ctx, BuildRequest{
-		Repo:   repo,
-		Label:  label,
-		Build:  build,
-		Arches: arches,
-	}, cb)
-	if cleanup != nil {
-		defer cleanup()
-	}
-	if err != nil {
-		return "", err
-	}
-
-	emit(tell, Event{
-		Kind:    EventStepStart,
-		Step:    StepPush,
-		Label:   "Pushing " + label,
-		Subject: label,
-	})
-	digest, err := regSession.Push(ctx, repo, layouts, func(complete, total int64) {
-		emit(tell, Event{
-			Kind:     EventStepProgress,
-			Step:     StepPush,
-			Subject:  label,
-			Complete: complete,
-			Total:    total,
-		})
-	})
-	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepPush, Subject: label, Err: err})
-		if ctx.Err() != nil {
-			return "", context.Cause(ctx)
-		}
-		return "", err
-	}
-	emit(tell, Event{Kind: EventStepDone, Step: StepPush, Subject: label})
-	return registry.Image(repo, digest), nil
 }
 
 func architectures(ctx context.Context, d *clusterdir.Dir, orch Orchestrator) ([]string, error) {
@@ -492,40 +561,13 @@ func collectBuiltImages(run model.App, images builtImages) []string {
 	return out
 }
 
-func holdLock(ctx context.Context, cp Host) (_ context.Context, release func(), err error) {
-	lock, err := cp.Lock(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, nil, context.Cause(ctx)
-		}
-		return nil, nil, fmt.Errorf("taking the operation lock: %w", err)
-	}
-	held, cancel := context.WithCancelCause(orchestrator.WithLock(ctx, lock.Done()))
-	select {
-	case <-lock.Done():
-		cancel(orchestrator.ErrLockLost)
-	default:
-		go func() {
-			select {
-			case <-lock.Done():
-				cancel(orchestrator.ErrLockLost)
-			case <-held.Done():
-			}
-		}()
-	}
-	return held, func() {
-		cancel(context.Canceled)
-		_ = lock.Close()
-	}, nil
-}
-
 func sameControlPlane(d *clusterdir.Dir, want clusterdir.Node) error {
 	cp, ok, err := d.ControlPlane()
 	if err != nil {
 		return err
 	}
 	same := !ok && want.Name == "" ||
-		ok && cp.Name == want.Name && cp.Target == want.Target && cp.PrivateAddress == want.PrivateAddress && bytes.Equal(cp.HostKey.Marshal(), want.HostKey.Marshal())
+		ok && cp.Name == want.Name && cp.Target == want.Target && cp.PrivateAddress == want.PrivateAddress && cp.Architecture == want.Architecture && sameHostKey(cp.HostKey, want.HostKey)
 	if !same {
 		return &ConcurrentChangeError{
 			ClusterRef: d.Cluster.Ref,
@@ -533,6 +575,13 @@ func sameControlPlane(d *clusterdir.Dir, want clusterdir.Node) error {
 		}
 	}
 	return nil
+}
+
+func sameHostKey(a, b ssh.PublicKey) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return bytes.Equal(a.Marshal(), b.Marshal())
 }
 
 func forwardOrchProgress(tell func(Event), step StepKind, subject string) func(orchestrator.Progress) {

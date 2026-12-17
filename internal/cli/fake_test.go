@@ -1057,7 +1057,10 @@ func (f *fakeConn) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 	return (&net.Dialer{}).DialContext(ctx, "tcp", f.c.registry)
 }
 
-func (f *fakeConn) Lock(context.Context) (held, error) {
+func (f *fakeConn) Lock(ctx context.Context) (held, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
 	if f.c.locked {

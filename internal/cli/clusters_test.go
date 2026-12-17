@@ -526,33 +526,181 @@ func TestAClusterRemovalCutWhileItConnectsToTheControlPlaneEndsWithTheCauseAlone
 	}
 }
 
-func TestAClusterRemovalWhoseLockIsLostWhileItConnectsAsksNothing(t *testing.T) {
+func TestClusterRemoveTakesNoLockWhileConnectingOrPromptingAndRefusesDriftUnderLock(t *testing.T) {
 	t.Parallel()
-	c, home := fakeProd(t)
-	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	var out bytes.Buffer
-	env := fakeEnvFor(c, home, &out)
-	env.Connect = func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
-		if target == "root@h2" {
-			c.lock.Close()
-			if !ended(ctx) {
-				t.Error("the lock is lost, and the operation's context hasn't ended")
+	t.Run("no lock held while connecting or waiting at prompt", func(t *testing.T) {
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		mustRun(t, c, home, "cluster", "node-add", "root@h2")
+		var lockedDuringConnect, lockedDuringPrompt, lockedDuringUninstall bool
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Connect = func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
+			if target == "root@h2" {
+				c.mu.Lock()
+				lockedDuringConnect = c.locked
+				c.mu.Unlock()
 			}
+			return c.connect(ctx, target, key)
 		}
-		return c.connect(ctx, target, key)
-	}
-	env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
-		tt := &typist{out: &out, lines: []string{"prod"}}
-		return tt, tt
-	}
-	err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "--unreachable", "prod"})
-	if err == nil || err.Error() != "the connection that holds the operation lock dropped" {
-		t.Errorf("cluster remove: %v, want the lost lock alone", err)
-	}
-	if strings.Contains(out.String(), "Type the cluster's name") || !c.hosts["root@h1"].k3s || len(nodeNames(t, home)) != 2 {
-		t.Errorf("the removal without its lock printed\n%s\nk3s is on h1: %t, the cluster directory has %v", out.String(), c.hosts["root@h1"].k3s, nodeNames(t, home))
-	}
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			tt := &probeTerminal{
+				out: &out,
+				readLine: func() (string, error) {
+					c.mu.Lock()
+					lockedDuringPrompt = c.locked
+					c.mu.Unlock()
+					return "prod", nil
+				},
+			}
+			return tt, tt
+		}
+		c.orch.onUninstall = func(string) error {
+			c.mu.Lock()
+			lockedDuringUninstall = c.locked
+			c.mu.Unlock()
+			return nil
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"}); err != nil {
+			t.Fatalf("cluster remove: %v\n%s", err, out.String())
+		}
+		if lockedDuringConnect {
+			t.Error("operation lock was held while connecting to nodes")
+		}
+		if lockedDuringPrompt {
+			t.Error("operation lock was held while waiting for operator confirmation")
+		}
+		if !lockedDuringUninstall {
+			t.Error("operation lock was not held while uninstalling nodes")
+		}
+	})
+
+	t.Run("remote node change during prompt is refused under lock before uninstall", func(t *testing.T) {
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		remote := withRemote(t, c, home)
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			tt := &probeTerminal{
+				out: &out,
+				readLine: func() (string, error) {
+					other := filepath.Join(t.TempDir(), "other")
+					git(t, home, "clone", "--quiet", remote, other)
+					git(t, other, "config", "user.name", "Other")
+					git(t, other, "config", "user.email", "other@example.com")
+					d, err := clusterdir.Open(other)
+					if err != nil {
+						return "", err
+					}
+					if err := d.WriteNode(clusterdir.Node{
+						Name:           "node2",
+						Target:         "root@h2",
+						HostKey:        c.hosts["root@h2"].key,
+						PrivateAddress: netip.MustParseAddr("10.0.0.3"),
+						Architecture:   "amd64",
+					}); err != nil {
+						return "", err
+					}
+					git(t, other, "add", ".")
+					git(t, other, "commit", "--quiet", "-m", "add node2")
+					git(t, other, "push", "--quiet")
+					return "prod", nil
+				},
+			}
+			return tt, tt
+		}
+		err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		if err == nil || !strings.Contains(err.Error(), "changed in the remote meanwhile") {
+			t.Fatalf("cluster remove = %v, want remote change refusal\n%s", err, out.String())
+		}
+		if len(c.orch.made("Uninstall")) != 0 || !c.hosts["root@h1"].k3s {
+			t.Errorf("uninstalled despite remote drift: calls=%q k3s=%t", c.orch.made("Uninstall"), c.hosts["root@h1"].k3s)
+		}
+	})
+
+	t.Run("lock lost while uninstalling ends immediately with ErrLockLost", func(t *testing.T) {
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		mustRun(t, c, home, "cluster", "node-add", "root@h2")
+		c.orch.onUninstall = func(target string) error {
+			if target == "root@h2" {
+				c.dropLock()
+				return context.Canceled
+			}
+			return nil
+		}
+		out, err := typing(t, c, home, []string{"prod"}, "cluster", "remove", "prod")
+		if err == nil || !strings.Contains(err.Error(), errLockLost.Error()) {
+			t.Fatalf("cluster remove = %v, want %q\n%s", err, errLockLost, out)
+		}
+		if !c.hosts["root@h1"].k3s || len(nodeNames(t, home)) != 2 {
+			t.Errorf("k3s on h1: %t, dir nodes: %v", c.hosts["root@h1"].k3s, nodeNames(t, home))
+		}
+	})
+
+	t.Run("ref drift during remote sync or post-prompt applied-commit drift refuses before uninstall", func(t *testing.T) {
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		remote := withRemote(t, c, home)
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			tt := &probeTerminal{
+				out: &out,
+				readLine: func() (string, error) {
+					other := filepath.Join(t.TempDir(), "other")
+					git(t, home, "clone", "--quiet", remote, other)
+					git(t, other, "config", "user.name", "Other")
+					git(t, other, "config", "user.email", "other@example.com")
+					raw, err := os.ReadFile(filepath.Join(other, clusterdir.FileName))
+					if err != nil {
+						return "", err
+					}
+					renamed := strings.Replace(string(raw), "ref: prod", "ref: renamed", 1)
+					if err := os.WriteFile(filepath.Join(other, clusterdir.FileName), []byte(renamed), 0o644); err != nil {
+						return "", err
+					}
+					git(t, other, "add", ".")
+					git(t, other, "commit", "--quiet", "-m", "rename ref")
+					git(t, other, "push", "--quiet")
+					return "prod", nil
+				},
+			}
+			return tt, tt
+		}
+		err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		if err == nil || !strings.Contains(err.Error(), "is cluster renamed, not prod") {
+			t.Fatalf("cluster remove with ref drift = %v, want ref mismatch\n%s", err, out.String())
+		}
+		if len(c.orch.made("Uninstall")) != 0 || !c.hosts["root@h1"].k3s {
+			t.Errorf("uninstalled despite ref drift: calls=%q k3s=%t", c.orch.made("Uninstall"), c.hosts["root@h1"].k3s)
+		}
+
+		c2, home2 := fakeProd(t)
+		mustRun(t, c2, home2, "cluster", "node-add", "root@h1")
+		var out2 bytes.Buffer
+		env2 := fakeEnvFor(c2, home2, &out2)
+		env2.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			tt := &probeTerminal{
+				out: &out2,
+				readLine: func() (string, error) {
+					c2.mu.Lock()
+					c2.hosts["root@h1"].files[AppliedCommitFile] = strings.Repeat("cd", 20) + "\n"
+					c2.mu.Unlock()
+					return "prod", nil
+				},
+			}
+			return tt, tt
+		}
+		err = New(env2).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		if err == nil || !strings.Contains(err.Error(), "another machine changed the cluster") {
+			t.Fatalf("cluster remove with post-prompt applied-commit drift = %v, want ancestor refusal\n%s", err, out2.String())
+		}
+		if len(c2.orch.made("Uninstall")) != 0 || !c2.hosts["root@h1"].k3s {
+			t.Errorf("uninstalled despite post-prompt applied-commit drift: calls=%q k3s=%t", c2.orch.made("Uninstall"), c2.hosts["root@h1"].k3s)
+		}
+	})
 }
 
 type waiting struct {
@@ -580,43 +728,36 @@ func (w *waiting) Close() error { return nil }
 
 func TestAClusterRemovalCutWhileItAsksEndsAtOnceWithTheCauseAndRemovesNothing(t *testing.T) {
 	t.Parallel()
-	for cause, cut := range map[string]func(c *fakeCluster, interrupt context.CancelCauseFunc){
-		"interrupted": func(_ *fakeCluster, interrupt context.CancelCauseFunc) { interrupt(errors.New("interrupted")) },
-		"the connection that holds the operation lock dropped": func(c *fakeCluster, _ context.CancelCauseFunc) { c.lock.Close() },
-	} {
-		t.Run(cause, func(t *testing.T) {
-			c, home := fakeProd(t)
-			mustRun(t, c, home, "cluster", "node-add", "root@h1")
-			mustRun(t, c, home, "cluster", "node-add", "root@h2")
-			ctx, interrupt := context.WithCancelCause(t.Context())
-			defer interrupt(nil)
-			var out bytes.Buffer
-			w := &waiting{out: &out, asked: make(chan struct{}), typed: make(chan struct{})}
-			defer close(w.typed)
-			env := fakeEnvFor(c, home, &bytes.Buffer{})
-			env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return w, w }
-			done := make(chan error, 1)
-			go func() { done <- New(env).Run(ctx, []string{"mooctl", "cluster", "remove", "prod"}) }()
-			<-w.asked
-			cut(c, interrupt)
-			select {
-			case err := <-done:
-				if err == nil || err.Error() != cause {
-					t.Errorf("cluster remove: %v, want %q alone", err, cause)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("five seconds after it was cut at its question, cluster remove still waits")
-			}
-			w.mu.Lock()
-			asked := out.String()
-			w.mu.Unlock()
-			if !strings.HasSuffix(asked, "Type the cluster's name to remove it: \n") {
-				t.Errorf("the terminal got\n%q\nwant the question's line ended", asked)
-			}
-			if len(c.orch.made("Uninstall")) != 0 || !c.hosts["root@h1"].k3s || len(nodeNames(t, home)) != 2 || c.locked {
-				t.Errorf("after the cut the orchestrator was asked for %q, k3s is on h1: %t, the cluster directory has %v, the lock is held: %t", c.orch.made("Uninstall"), c.hosts["root@h1"].k3s, nodeNames(t, home), c.locked)
-			}
-		})
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+	ctx, interrupt := context.WithCancelCause(t.Context())
+	defer interrupt(nil)
+	var out bytes.Buffer
+	w := &waiting{out: &out, asked: make(chan struct{}), typed: make(chan struct{})}
+	defer close(w.typed)
+	env := fakeEnvFor(c, home, &bytes.Buffer{})
+	env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return w, w }
+	done := make(chan error, 1)
+	go func() { done <- New(env).Run(ctx, []string{"mooctl", "cluster", "remove", "prod"}) }()
+	<-w.asked
+	interrupt(errors.New("interrupted"))
+	select {
+	case err := <-done:
+		if err == nil || err.Error() != "interrupted" {
+			t.Errorf("cluster remove: %v, want %q alone", err, "interrupted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("five seconds after it was cut at its question, cluster remove still waits")
+	}
+	w.mu.Lock()
+	asked := out.String()
+	w.mu.Unlock()
+	if !strings.HasSuffix(asked, "Type the cluster's name to remove it: \n") {
+		t.Errorf("the terminal got\n%q\nwant the question's line ended", asked)
+	}
+	if len(c.orch.made("Uninstall")) != 0 || !c.hosts["root@h1"].k3s || len(nodeNames(t, home)) != 2 || c.locked {
+		t.Errorf("after the cut the orchestrator was asked for %q, k3s is on h1: %t, the cluster directory has %v, the lock is held: %t", c.orch.made("Uninstall"), c.hosts["root@h1"].k3s, nodeNames(t, home), c.locked)
 	}
 }
 
@@ -639,7 +780,7 @@ func TestClusterRemovePrintsItsResultOnStandardOutputAndTheRestOnStandardErrorAn
 	if want := "Removed cluster prod\nActive cluster: none\n"; stdout.String() != want {
 		t.Errorf("standard output:\n%s\nwant:\n%s", stdout.String(), want)
 	}
-	if want := "Connecting to prod...\n  node1: connected\n  node2: connecting to root@h2: no route to host\nUninstalling k3s from node1...\nWarning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall it there.\n"; stderr.String() != want {
+	if want := "Connecting to prod...\n  node1: connected\n  node2: connecting to root@h2: no route to host\nChecking prod...\nUninstalling k3s from node1...\nWarning: node2 (root@h2) couldn't be reached; if k3s still runs there, uninstall it there.\n"; stderr.String() != want {
 		t.Errorf("standard error:\n%s\nwant:\n%s", stderr.String(), want)
 	}
 	if !strings.HasPrefix(asked.String(), "Removing cluster prod:\n") || !strings.HasSuffix(asked.String(), "Type the cluster's name to remove it: ") {

@@ -22,6 +22,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 
+	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
@@ -369,20 +370,76 @@ func compiling(goDir string, do func()) {
 	}()
 }
 
-func TestDevConsoleDeployWhoseLockIsLostWhileItCompilesEndsAndLeavesTheConsoleThatRuns(t *testing.T) {
+func TestDevConsoleDeployBuildsUnlockedAndStopsIfLockLostWhileUpdatingConsole(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	runs := c.consoleRuns
 	inFakeCheckout(t)
-	start := time.Now()
-	stdout, stderr, err := devDeployOn(t, t.Context(), c, home, func(goDir string) {
-		compiling(goDir, func() { c.dropLock() })
-	})
-	if err == nil || err.Error() != errLockLost.Error() || stdout != "" || time.Since(start) > 30*time.Second {
-		t.Errorf("mooctl dev console deploy whose lock is lost while it compiles: %v after %s, printed %q; want %v at once\n%s", err, time.Since(start).Round(time.Second), stdout, errLockLost, stderr)
+	var stdout, stderr bytes.Buffer
+	env := fakeEnvFor(c, home, &stdout)
+	env.Stderr = &stderr
+	docker, dockerDir := fakeDocker(t)
+	env.Docker = docker
+	env.Go, _ = fakeGo(t)
+	var builtBeforeLock bool
+	c.onLock = func() {
+		_, err := os.Stat(filepath.Join(dockerDir, "builds"))
+		builtBeforeLock = err == nil
+		c.lock.once.Do(func() {
+			c.locked = false
+			close(c.lock.done)
+		})
 	}
-	if strings.Contains(stderr, "Building") || c.consoleRuns != runs {
-		t.Errorf("it said %q and the console runs from %s, want nothing built and it left at %s", stderr, c.consoleRuns, runs)
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
+	if !builtBeforeLock {
+		t.Error("operation lock was acquired before local compile and build finished")
+	}
+	if err == nil || err.Error() != errLockLost.Error() || stdout.Len() != 0 {
+		t.Errorf("mooctl dev console deploy whose lock is lost when pushing: %v, printed %q; want %v\n%s", err, stdout.String(), errLockLost, stderr.String())
+	}
+	if c.consoleRuns != runs || c.locked {
+		t.Errorf("console runs %s (want %s), lock held: %t", c.consoleRuns, runs, c.locked)
+	}
+}
+
+func TestDevConsoleDeployRefusesRemoteControlPlaneDriftUnderLock(t *testing.T) {
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	remote := withRemote(t, c, home)
+	runs := c.consoleRuns
+	inFakeCheckout(t)
+	var stdout, stderr bytes.Buffer
+	env := fakeEnvFor(c, home, &stdout)
+	env.Stderr = &stderr
+	env.Docker, _ = fakeDocker(t)
+	env.Go, _ = fakeGo(t)
+	c.onLock = func() {
+		other := filepath.Join(t.TempDir(), "other")
+		git(t, home, "clone", "--quiet", remote, other)
+		git(t, other, "config", "user.name", "Other")
+		git(t, other, "config", "user.email", "other@example.com")
+		d, err := clusterdir.Open(other)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := d.UpdateState(func(s *clusterdir.State) error {
+			s.Nodes[0].Architecture = "arm64"
+			return nil
+		}); err != nil {
+			t.Error(err)
+			return
+		}
+		git(t, other, "add", ".")
+		git(t, other, "commit", "--quiet", "-m", "replace cp arch")
+		git(t, other, "push", "--quiet")
+	}
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
+	if err == nil || !strings.Contains(err.Error(), "control plane changed") {
+		t.Fatalf("dev console deploy with CP drift = %v, want control plane changed refusal\n%s", err, stderr.String())
+	}
+	if c.consoleRuns != runs || c.locked {
+		t.Errorf("console runs %s (want %s), lock held: %t", c.consoleRuns, runs, c.locked)
 	}
 }
 

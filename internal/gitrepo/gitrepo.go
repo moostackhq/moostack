@@ -274,6 +274,9 @@ func (r Repo) IsAncestor(ctx context.Context, commit string) (bool, error) {
 
 func (r Repo) isAncestorOf(ctx context.Context, commit, of string) (bool, error) {
 	if _, err := r.git(ctx, "rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{commit}"); err != nil {
+		if ctx.Err() != nil {
+			return false, context.Cause(ctx)
+		}
 		return false, nil
 	}
 	cmd := command(ctx, r.Dir, "merge-base", "--is-ancestor", "--end-of-options", commit, of)

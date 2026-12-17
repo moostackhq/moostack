@@ -15,6 +15,7 @@ import (
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/oplock"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 )
@@ -38,10 +39,7 @@ type OrchestratorSpec struct {
 
 type OrchestratorFactory func(cp orchestrator.Host, spec OrchestratorSpec) (Orchestrator, error)
 
-type Lock interface {
-	Done() <-chan struct{}
-	Close() error
-}
+type Lock = oplock.Held
 
 type Host interface {
 	orchestrator.Host

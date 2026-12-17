@@ -257,10 +257,15 @@ func TestReadRegistryTLSReturnsBareCauseOnLockLossAcrossCommands(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(checkoutDir, "cmd", "console", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.WriteFile(filepath.Join(checkoutDir, "LICENSE"), []byte("Apache-2.0\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
 			out.Reset()
 			env := fakeEnvFor(c, home, &out)
+			env.Docker, _ = fakeDocker(t)
+			env.Go, _ = fakeGo(t)
 			env.Connect = func(ctx context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error) {
 				r, key, err := c.connect(ctx, target, hostKey)
 				if err != nil {

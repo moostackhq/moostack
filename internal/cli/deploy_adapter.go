@@ -21,7 +21,6 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/buildx"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
@@ -190,56 +189,6 @@ func isSafeBuildArch(arch string) bool {
 	return arch[0] != '-'
 }
 
-func buildAndPush(ctx context.Context, env Env, r *tui.Report, repo, label string, build appfile.Build, arches []string, cp clusterdir.Node, cpClient remote, adminTLS registry.TLS) (string, error) {
-	var building *tui.Step
-	layouts, cleanup, err := (cliImageBuilder{env: env}).Build(ctx, deploy.BuildRequest{
-		Repo:   repo,
-		Label:  label,
-		Build:  build,
-		Arches: arches,
-	}, deploy.BuildCallbacks{
-		OnArchStart: func(arch string) io.Writer {
-			building = r.Step("Building " + label + " for linux/" + arch)
-			return building.Output()
-		},
-		OnArchDone: func(string) {
-			if building != nil {
-				building.Done()
-				building = nil
-			}
-		},
-		OnArchFail: func(string) {
-			if building != nil {
-				building.Fail()
-				building = nil
-			}
-		},
-		OnArchInterrupt: func(string) {
-			if building != nil {
-				building.Interrupt()
-				building = nil
-			}
-		},
-	})
-	if cleanup != nil {
-		defer cleanup()
-	}
-	if err != nil {
-		return "", err
-	}
-	pushing := r.Step("Pushing " + label)
-	digest, err := registry.Push(ctx, layouts, registryAddr(cp), repo, cpClient.DialTCP, adminTLS, pushing.Progress)
-	if err != nil {
-		pushing.Fail()
-		if ctx.Err() != nil {
-			return "", context.Cause(ctx)
-		}
-		return "", err
-	}
-	pushing.Done()
-	return registry.Image(repo, digest), nil
-}
-
 func sweepBuildDirs() {
 	entries, _ := os.ReadDir(os.TempDir())
 	for _, e := range entries {
@@ -298,33 +247,6 @@ func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[st
 		return "", nil, fmt.Errorf("railpack prepare: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return plan, map[string]string{"BUILDKIT_SYNTAX": frontend}, nil
-}
-
-func hold(ctx context.Context, cp remote) (_ context.Context, release func(), err error) {
-	lock, err := cp.Lock(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, nil, context.Cause(ctx)
-		}
-		return nil, nil, fmt.Errorf("taking the operation lock: %w", err)
-	}
-	held, cancel := context.WithCancelCause(orchestrator.WithLock(ctx, lock.Done()))
-	select {
-	case <-lock.Done():
-		cancel(errLockLost)
-	default:
-		go func() {
-			select {
-			case <-lock.Done():
-				cancel(errLockLost)
-			case <-held.Done():
-			}
-		}()
-	}
-	return held, func() {
-		cancel(context.Canceled)
-		lock.Close()
-	}, nil
 }
 
 func registryAddr(cp clusterdir.Node) string {

@@ -370,7 +370,7 @@ containers:
 	if got := c.orch.deployed["shop"]; !reflect.DeepEqual(got, want) {
 		t.Errorf("the app deployed was\n%+v, want\n%+v", got, want)
 	}
-	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "Apps", "Apps", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
+	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "Apps", "Nodes", "Apps", "CheckOnCluster shop", "Nodes", "Apps", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
 		t.Errorf("the calls to the orchestrator were %q, want %q", calls, want)
 	}
 	if c.orch.hosts != 1 {
@@ -1186,24 +1186,44 @@ func (o losingTheLock) Certificate(ctx context.Context, app model.AppRef, hosts 
 	return o.Orchestrator.Certificate(ctx, app, hosts, tell)
 }
 
-func TestADeployWhoseLockIsLostWhileItChecksTheClusterOrWaitsForACertificateEndsWithThat(t *testing.T) {
-	for phase, want := range map[string]string{"the check on the cluster": "", "a wait for a certificate": "Deployed web to prod\n"} {
+func TestADeployWhoseLockIsLostWhileItChecksTheClusterEndsWithThatAndReleasesLockBeforeCertificates(t *testing.T) {
+	t.Run("lock lost during check fails with ErrLockLost", func(t *testing.T) {
 		c, home := deployingProd(t)
 		appIn(t, twoHosts)
 		var stdout, stderr bytes.Buffer
 		env := fakeEnvFor(c, home, nil)
 		env.Stdout, env.Stderr = &stdout, &stderr
 		env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
-			return losingTheLock{Orchestrator: c.orchestrator(h), c: c, check: want == "", cert: want != ""}
+			return losingTheLock{Orchestrator: c.orchestrator(h), c: c, check: true}
 		}
 		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-		if err == nil || err.Error() != errLockLost.Error() || stdout.String() != want || strings.Contains(stderr.String(), "Warning") {
-			t.Errorf("a deploy whose lock is lost in %s: %v, printed %q and said %q; want the lost lock, %q and no warning", phase, err, stdout.String(), stderr.String(), want)
+		if err == nil || err.Error() != errLockLost.Error() || stdout.Len() != 0 || strings.Contains(stderr.String(), "Warning") {
+			t.Errorf("a deploy whose lock is lost in check: %v, printed %q and said %q; want the lost lock, nothing printed and no warning", err, stdout.String(), stderr.String())
 		}
-		if (len(c.orch.deployed) == 0) != (want == "") {
-			t.Errorf("a deploy whose lock is lost in %s left %d apps deployed", phase, len(c.orch.deployed))
+		if len(c.orch.deployed) != 0 {
+			t.Errorf("a deploy whose lock is lost in check left %d apps deployed", len(c.orch.deployed))
 		}
-	}
+	})
+
+	t.Run("operation lock is released before waiting for certificates", func(t *testing.T) {
+		c, home := deployingProd(t)
+		appIn(t, twoHosts)
+		var stdout, stderr bytes.Buffer
+		env := fakeEnvFor(c, home, nil)
+		env.Stdout, env.Stderr = &stdout, &stderr
+		var lockedDuringCert bool
+		c.orch.onCertificate = func() {
+			c.mu.Lock()
+			lockedDuringCert = c.locked
+			c.mu.Unlock()
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
+			t.Fatalf("deploy: %v\n%s", err, stderr.String())
+		}
+		if lockedDuringCert {
+			t.Error("operation lock was still held while waiting for certificates")
+		}
+	})
 }
 
 func TestDeployRefusesAnAppThatWouldTakeWhatIsAnothersBeforeAnythingIsBuilt(t *testing.T) {

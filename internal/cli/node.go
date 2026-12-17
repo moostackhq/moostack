@@ -126,6 +126,12 @@ func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrat
 		return err
 	}
 	if err := registry.Tag(ctx, registryAddr(node), consoleRepository, digest, registry.LiveTag, host.DialTCP, adminTLS); err != nil {
+		if orchestrator.IsLockLost(ctx, err) {
+			return orchestrator.ErrLockLost
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return fmt.Errorf("the console's image: %w", err)
 	}
 	return nil

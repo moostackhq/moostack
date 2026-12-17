@@ -38,7 +38,7 @@ func (h *fakeHeld) Close() error {
 	return nil
 }
 
-func (f *fakeHost) lock(context.Context) (held, error) {
+func (f *fakeHost) Lock(context.Context) (held, error) {
 	if f.lockErr != nil {
 		return nil, f.lockErr
 	}
@@ -46,9 +46,9 @@ func (f *fakeHost) lock(context.Context) (held, error) {
 	return f.held, nil
 }
 
-func (f *fakeHost) appliedCommit(context.Context) (string, error) { return f.applied, nil }
+func (f *fakeHost) AppliedCommit(context.Context) (string, error) { return f.applied, nil }
 
-func (f *fakeHost) recordCommit(_ context.Context, commit string) error {
+func (f *fakeHost) RecordCommit(_ context.Context, commit string) error {
 	if f.recordErr != nil {
 		return f.recordErr
 	}
@@ -339,6 +339,36 @@ func TestSameControlPlaneComparesTheHost(t *testing.T) {
 	otherKey.HostKey = testHostKey(t)
 	if err := sameControlPlane(d, otherKey); err == nil {
 		t.Error("a control plane with another host key passed")
+	}
+	otherAddr := cp
+	otherAddr.PrivateAddress = netip.MustParseAddr("10.0.0.9")
+	if err := sameControlPlane(d, otherAddr); err == nil {
+		t.Error("a control plane with another private address passed")
+	}
+	otherArch := cp
+	otherArch.Architecture = "arm64"
+	if err := sameControlPlane(d, otherArch); err == nil {
+		t.Error("a control plane with another architecture passed")
+	}
+	nilKey := cp
+	nilKey.HostKey = nil
+	if err := sameControlPlane(d, nilKey); err == nil {
+		t.Error("a control plane with nil host key passed")
+	}
+	n1 := cp
+	n2 := clusterdir.Node{Name: "node2", Target: "h2", HostKey: nil, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Architecture: "amd64"}
+	if !sameClusterNodes([]clusterdir.Node{n1, n2}, []clusterdir.Node{n2, n1}) {
+		t.Error("sameClusterNodes rejected identical reordered slices with nil key")
+	}
+	n2Addr := n2
+	n2Addr.PrivateAddress = netip.MustParseAddr("10.0.0.4")
+	if sameClusterNodes([]clusterdir.Node{n1, n2}, []clusterdir.Node{n1, n2Addr}) {
+		t.Error("sameClusterNodes missed PrivateAddress change")
+	}
+	n2Arch := n2
+	n2Arch.Architecture = "arm64"
+	if sameClusterNodes([]clusterdir.Node{n1, n2}, []clusterdir.Node{n1, n2Arch}) {
+		t.Error("sameClusterNodes missed Architecture change")
 	}
 }
 

@@ -40,7 +40,7 @@ func TestDevConsoleDeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWay
 		},
 		"a lock another operation holds": {
 			arrange: func(c *fakeCluster) { c.locked = true },
-			want:    title + "✗ Connecting to prod\n",
+			want:    connected + "✓ Compiling the console for linux/amd64\n✓ Building the console for linux/amd64\n✗ Pushing the console\n",
 		},
 		"no go command": {
 			compile: "absent",
@@ -55,10 +55,16 @@ func TestDevConsoleDeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWay
 			compile: "hang",
 			want:    connected + "✗ Compiling the console for linux/amd64\n",
 		},
-		"a lock lost while it compiles": {
-			compile:   "hang",
-			compiling: func(c *fakeCluster) { c.dropLock() },
-			want:      connected + "✗ Compiling the console for linux/amd64\n",
+		"a lock lost while pushing the console": {
+			arrange: func(c *fakeCluster) {
+				c.onLock = func() {
+					c.lock.once.Do(func() {
+						c.locked = false
+						close(c.lock.done)
+					})
+				}
+			},
+			want: connected + "✓ Compiling the console for linux/amd64\n✓ Building the console for linux/amd64\n✗ Pushing the console\n",
 		},
 		"a console that doesn't get ready": {
 			arrange: func(c *fakeCluster) { c.consoleFails = true },

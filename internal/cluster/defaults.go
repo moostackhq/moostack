@@ -21,6 +21,7 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/dnslookup"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/release"
 )
@@ -108,6 +109,12 @@ func (defaultRegistry) Uninstall(ctx context.Context, cp Host) error {
 func pushConsoleWithTLS(ctx context.Context, cp Host, node clusterdir.Node, tarballPath string, adminTLS registry.TLS, progress func(complete, total int64)) (string, string, error) {
 	digest, err := registry.Push(ctx, map[string]string{node.Architecture: tarballPath}, registryAddr(node), ConsoleRepository, cp.DialTCP, adminTLS, progress)
 	if err != nil {
+		if orchestrator.IsLockLost(ctx, err) {
+			return "", "", orchestrator.ErrLockLost
+		}
+		if ctx.Err() != nil {
+			return "", "", context.Cause(ctx)
+		}
 		return "", "", fmt.Errorf("the console's image: %w", err)
 	}
 	return digest, registry.Image(ConsoleRepository, digest), nil
@@ -115,6 +122,12 @@ func pushConsoleWithTLS(ctx context.Context, cp Host, node clusterdir.Node, tarb
 
 func tagConsoleWithTLS(ctx context.Context, cp Host, node clusterdir.Node, digest string, adminTLS registry.TLS) error {
 	if err := registry.Tag(ctx, registryAddr(node), ConsoleRepository, digest, registry.LiveTag, cp.DialTCP, adminTLS); err != nil {
+		if orchestrator.IsLockLost(ctx, err) {
+			return orchestrator.ErrLockLost
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return fmt.Errorf("the console's image: %w", err)
 	}
 	return nil

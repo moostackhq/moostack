@@ -6,18 +6,23 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/interrupt"
+	"github.com/moostackhq/moostack/internal/oplock"
+	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
 func init() {
@@ -88,15 +93,6 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer cpClient.Close()
-	ctx, release, err := hold(ctx, cpClient)
-	if err != nil {
-		return err
-	}
-	defer release()
-	adminTLS, err := readRegistryAdminTLS(ctx, cpClient)
-	if err != nil {
-		return err
-	}
 	connecting.Done()
 
 	build, err := os.MkdirTemp("", buildDirPrefix+strconv.Itoa(os.Getpid())+"-")
@@ -131,11 +127,85 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 	}
-	image, err := buildAndPush(ctx, env, r, consoleRepository, "the console", appfile.Build{Dockerfile: build}, []string{cp.Architecture}, cp, cpClient, adminTLS)
+
+	var building *tui.Step
+	layouts, cleanup, err := (cliImageBuilder{env: env}).Build(ctx, deploy.BuildRequest{
+		Repo:   consoleRepository,
+		Label:  "the console",
+		Build:  appfile.Build{Dockerfile: build},
+		Arches: []string{cp.Architecture},
+	}, deploy.BuildCallbacks{
+		OnArchStart: func(arch string) io.Writer {
+			building = r.Step("Building the console for linux/" + arch)
+			return building.Output()
+		},
+		OnArchDone: func(string) {
+			if building != nil {
+				building.Done()
+				building = nil
+			}
+		},
+		OnArchFail: func(string) {
+			if building != nil {
+				building.Fail()
+				building = nil
+			}
+		},
+		OnArchInterrupt: func(string) {
+			if building != nil {
+				building.Interrupt()
+				building = nil
+			}
+		},
+	})
+	if cleanup != nil {
+		defer cleanup()
+	}
 	if err != nil {
 		return err
 	}
-	_, digest, _ := strings.Cut(image, "@sha256:")
+
+	pushing := r.Step("Pushing the console")
+	failPushing := func(err error) error {
+		if orchestrator.IsLockLost(ctx, err) {
+			pushing.Fail()
+			return orchestrator.ErrLockLost
+		}
+		if ctx.Err() != nil {
+			pushing.Interrupt()
+			return context.Cause(ctx)
+		}
+		pushing.Fail()
+		return err
+	}
+	lease, err := oplock.Acquire(ctx, cpClient)
+	if err != nil {
+		return failPushing(err)
+	}
+	defer lease.Release()
+	ctx = lease.Context()
+
+	if err := updateFromRemote(ctx, d.Path); err != nil {
+		return failPushing(err)
+	}
+	if d, err = clusterdir.Open(d.Path); err != nil {
+		return failPushing(err)
+	}
+	if err := sameControlPlane(d, cp); err != nil {
+		return failPushing(err)
+	}
+	adminTLS, err := readRegistryAdminTLS(ctx, cpClient)
+	if err != nil {
+		return failPushing(err)
+	}
+
+	digest, err := registry.Push(ctx, layouts, registryAddr(cp), consoleRepository, cpClient.DialTCP, adminTLS, pushing.Progress)
+	if err != nil {
+		return failPushing(err)
+	}
+	pushing.Done()
+	image := registry.Image(consoleRepository, digest)
+
 	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
 	if err != nil {
 		return err

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,7 +15,10 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/interrupt"
+	"github.com/moostackhq/moostack/internal/oplock"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/terminal"
 )
 
@@ -130,33 +134,39 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 			c.Close()
 		}
 	}()
+	repo, err := gitrepo.Open(ctx, dir)
+	if err != nil {
+		return err
+	}
+	hasRemote, err := repo.HasRemote(ctx)
+	if err != nil {
+		return err
+	}
+	if hasRemote {
+		if err := oplock.Sync(ctx, dir); err != nil {
+			return err
+		}
+		if d, err = clusterdir.Open(dir); err != nil {
+			return err
+		}
+		if d.Cluster.Ref != ref.String() {
+			return fmt.Errorf("%s is cluster %s, not %s", dir, d.Cluster.Ref, ref)
+		}
+	}
 	cp, hasCP, err := d.ControlPlane()
 	if err != nil {
 		return err
 	}
-	var lockOn lockHost
 	if hasCP {
 		dial(cp)
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		if c, ok := conns[cp.Name]; ok {
-			lockOn = remoteHost{c}
+			if err := oplock.CheckAppliedCommit(ctx, dir, remoteHost{c}); err != nil {
+				return err
+			}
 		}
-	}
-	op, ctx, err := begin(ctx, env, dir, lockOn, true)
-	if err != nil {
-		return err
-	}
-	defer op.release()
-	if d, err = clusterdir.Open(dir); err != nil {
-		return err
-	}
-	if !hasCP {
-		cp = clusterdir.Node{}
-	}
-	if err := sameControlPlane(d, cp); err != nil {
-		return err
 	}
 	nodes, err := d.Nodes()
 	if err != nil {
@@ -197,7 +207,7 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		fmt.Fprintf(t, "- %s can't be reached: k3s stays there\n", strings.Join(gone, ", "))
 	}
 	fmt.Fprintf(t, "- the cluster directory %s is deleted, with its secret store\n", dir)
-	if op.remote {
+	if hasRemote {
 		fmt.Fprintln(t, "- its git remote keeps what was pushed")
 	}
 	fmt.Fprintf(t, "This can't be undone. Type the cluster's name to remove it: ")
@@ -208,6 +218,52 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if typed != ref.String() {
 		return fmt.Errorf("that isn't %s; nothing was removed", ref)
 	}
+
+	checking := r.Step("Checking " + ref.String())
+	checkingDone := false
+	defer func() {
+		if !checkingDone {
+			checking.Fail()
+		}
+	}()
+	var lockOn lockHost
+	if hasCP {
+		if c, ok := conns[cp.Name]; ok {
+			lockOn = remoteHost{c}
+		}
+	}
+	op, err := oplock.Begin(ctx, dir, oplock.Options{
+		Host:          lockOn,
+		CheckApplied:  true,
+		CheckIdentity: false,
+	})
+	if err != nil {
+		return err
+	}
+	defer op.Release()
+	ctx = op.Context()
+	if d, err = clusterdir.Open(dir); err != nil {
+		return err
+	}
+	if d.Cluster.Ref != ref.String() {
+		return fmt.Errorf("%s is cluster %s, not %s", dir, d.Cluster.Ref, ref)
+	}
+	wantCP := cp
+	if !hasCP {
+		wantCP = clusterdir.Node{}
+	}
+	if err := sameControlPlane(d, wantCP); err != nil {
+		return err
+	}
+	nodesNow, err := d.Nodes()
+	if err != nil {
+		return err
+	}
+	if !sameClusterNodes(nodesNow, nodes) {
+		return fmt.Errorf("cluster %s changed in the remote meanwhile; run again", ref)
+	}
+	checking.Done()
+	checkingDone = true
 
 	orch, err := orchestratorOf(env, d.Cluster, cp.PrivateAddress, conns[cp.Name])
 	if err != nil {
@@ -221,6 +277,11 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		uninstalling := r.Step("Uninstalling k3s from " + n.Name)
 		if err := uninstall(ctx, orch, c, n); err != nil {
 			uninstalling.Fail()
+			if orchestrator.IsLockLost(ctx, err) {
+				err = orchestrator.ErrLockLost
+			} else if ctx.Err() != nil {
+				err = context.Cause(ctx)
+			}
 			flags := ""
 			if len(gone) > 0 {
 				flags = "--unreachable "
@@ -278,4 +339,26 @@ func samePath(a, b string) bool {
 
 func nodeAt(n clusterdir.Node) string {
 	return fmt.Sprintf("%s (%s)", n.Name, n.Target)
+}
+
+func sameClusterNodes(a, b []clusterdir.Node) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sa := slices.Clone(a)
+	sb := slices.Clone(b)
+	byName := func(x, y clusterdir.Node) int { return cmp.Compare(x.Name, y.Name) }
+	slices.SortFunc(sa, byName)
+	slices.SortFunc(sb, byName)
+	for i := range sa {
+		if sa[i].Name != sb[i].Name ||
+			sa[i].Target != sb[i].Target ||
+			sa[i].ControlPlane != sb[i].ControlPlane ||
+			sa[i].PrivateAddress != sb[i].PrivateAddress ||
+			sa[i].Architecture != sb[i].Architecture ||
+			!sameHostKey(sa[i].HostKey, sb[i].HostKey) {
+			return false
+		}
+	}
+	return true
 }

@@ -31,6 +31,7 @@ type deployExec struct {
 	hasVolumes      bool
 	updating        bool
 	existingVolumes []model.VolumeSpec
+	plannedArches   []string
 	secretStore     SecretStoreInfo
 	placeholders    builtImages
 	secretsOverride *SecretStoreTarget
@@ -167,6 +168,17 @@ func (dep *Deployer) Plan(ctx context.Context, req PlanRequest, tell func(Event)
 		}
 		return nil, fmt.Errorf("looking for %s: %w", spec.Ref.Name, err)
 	}
+	var plannedArches []string
+	if len(spec.ContainerBuilds) > 0 || len(spec.CronBuilds) > 0 {
+		plannedArches, err = architectures(ctx, d, orch)
+		if err != nil {
+			emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
+			return nil, err
+		}
+	}
 	emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
 
 	updating, existingVolumes := existingAppState(apps, spec.Ref)
@@ -201,6 +213,7 @@ func (dep *Deployer) Plan(ctx context.Context, req PlanRequest, tell func(Event)
 			hasVolumes:      len(planned.VolumeSpecs) > 0,
 			updating:        updating,
 			existingVolumes: slices.Clone(existingVolumes),
+			plannedArches:   slices.Clone(plannedArches),
 			secretStore:     resolvedSecret,
 			placeholders:    placeholders,
 			secretsOverride: overrideCopy,

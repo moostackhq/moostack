@@ -21,7 +21,7 @@ import (
 	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/filelock"
-	"github.com/moostackhq/moostack/internal/gitrepo"
+	"github.com/moostackhq/moostack/internal/oplock"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
 	"github.com/moostackhq/moostack/internal/terminal"
@@ -374,21 +374,7 @@ func openCluster(env Env, cmd *cli.Command) (*clusterdir.Dir, error) {
 }
 
 func updateFromRemote(ctx context.Context, dir string) error {
-	repo, err := gitrepo.Open(ctx, dir)
-	if err != nil {
-		return err
-	}
-	remote, err := repo.HasRemote(ctx)
-	if err != nil || !remote {
-		return err
-	}
-	if err := repo.Update(ctx); err != nil {
-		if errors.Is(err, gitrepo.ErrDiverged) {
-			return fmt.Errorf("%w; merge the remote's commits into %s with git pull --no-rebase, then run again", err, dir)
-		}
-		return err
-	}
-	return nil
+	return oplock.Sync(ctx, dir)
 }
 
 func openTerminal(env Env) (terminal.Terminal, func()) {

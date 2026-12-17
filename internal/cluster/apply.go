@@ -65,6 +65,52 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		out.NoOp = true
 		return out, nil
 	}
+	if ctx.Err() != nil {
+		return out, context.Cause(ctx)
+	}
+
+	var consoleTar string
+	var cleanupTarOnce sync.Once
+	var rawCleanupTar func()
+	cleanupConsoleTar := func() {
+		cleanupTarOnce.Do(func() {
+			if rawCleanupTar != nil {
+				rawCleanupTar()
+			}
+		})
+	}
+	defer cleanupConsoleTar()
+
+	var needConsoleTar bool
+	var tarURL, tarArch string
+	switch {
+	case plan.AddCP != nil && plan.Versions.Console.Track == ConsoleTrackTarball:
+		needConsoleTar = true
+		tarURL = plan.Versions.Console.ReleaseURL
+		tarArch = plan.AddCP.Node.Architecture
+	case plan.AddCP == nil && plan.Console != nil && plan.Console.To.Track == ConsoleTrackTarball:
+		needConsoleTar = true
+		tarURL = plan.Console.To.ReleaseURL
+		tarArch = ex.cpState.Architecture
+	}
+	if needConsoleTar {
+		if r.deps.Release == nil {
+			return out, errors.New("cluster: ReleaseFetcher is required to download the console")
+		}
+		emit(tell, Event{Kind: EventStepStart, Step: StepDownloadConsole, Label: "Downloading the console"})
+		var err error
+		consoleTar, rawCleanupTar, err = r.deps.Release.FetchConsole(ctx, tarURL, tarArch, func(complete, total int64) {
+			emit(tell, Event{Kind: EventStepProgress, Step: StepDownloadConsole, Complete: complete, Total: total})
+		})
+		if err != nil {
+			emit(tell, Event{Kind: EventStepFail, Step: StepDownloadConsole, Err: err})
+			if ctx.Err() != nil {
+				return out, context.Cause(ctx)
+			}
+			return out, err
+		}
+		emit(tell, Event{Kind: EventStepDone, Step: StepDownloadConsole})
+	}
 
 	checkingEnded := false
 	emit(tell, Event{Kind: EventStepStart, Step: ex.applyStepKind, Label: ex.applyStepLabel})
@@ -541,28 +587,13 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	if plan.AddCP != nil {
 		node := plan.AddCP.Node
 		emit(tell, Event{Kind: EventSay, Message: fmt.Sprintf("Adding %s to %s (%s, %s, %d MiB, %s)", node.Name, d.Cluster.Ref, roleName(true), node.Architecture, node.MemoryMiB, node.PrivateAddress)})
-		var consoleTar string
-		var cleanupTar func()
-		if plan.Versions.Console.Track == ConsoleTrackTarball {
-			emit(tell, Event{Kind: EventStepStart, Step: StepDownloadConsole, Label: "Downloading the console"})
-			consoleTar, cleanupTar, err = r.deps.Release.FetchConsole(ctx, plan.Versions.Console.ReleaseURL, node.Architecture, func(complete, total int64) {
-				emit(tell, Event{Kind: EventStepProgress, Step: StepDownloadConsole, Complete: complete, Total: total})
-			})
-			if err != nil {
-				emit(tell, Event{Kind: EventStepFail, Step: StepDownloadConsole, Err: err})
-				return failStage(StageAddControlPlane, node.Name, err)
-			}
-			emit(tell, Event{Kind: EventStepDone, Step: StepDownloadConsole})
-		}
 
 		cpConsoleHost := ""
 		if ex.shortcut && ex.desired.Domain != "" {
 			cpConsoleHost = clusterdir.ConsoleHost(ex.desired.Domain)
 		}
 		cpNodeTLS, consoleVersion, err := r.addNode(ctx, tell, orch, cpClient, node, plan.AddCP.Preflight, plan.Versions, consoleTar, cpConsoleHost)
-		if cleanupTar != nil {
-			cleanupTar()
-		}
+		cleanupConsoleTar()
 		if err != nil {
 			return failStage(StageAddControlPlane, node.Name, err)
 		}
@@ -686,19 +717,8 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	if plan.Console != nil {
 		to := plan.Console.To
 		if to.Track == ConsoleTrackTarball {
-			emit(tell, Event{Kind: EventStepStart, Step: StepDownloadConsole, Label: "Downloading the console"})
-			consoleTar, cleanupTar, err := r.deps.Release.FetchConsole(ctx, to.ReleaseURL, ex.cpState.Architecture, func(complete, total int64) {
-				emit(tell, Event{Kind: EventStepProgress, Step: StepDownloadConsole, Complete: complete, Total: total})
-			})
-			if err != nil {
-				emit(tell, Event{Kind: EventStepFail, Step: StepDownloadConsole, Err: err})
-				return failStage(StageConsole, "console", err)
-			}
-			emit(tell, Event{Kind: EventStepDone, Step: StepDownloadConsole})
 			err = r.installConsoleTarball(ctx, tell, orch, r.deps.Registry, cpClient, ex.cpState, to.Version, consoleTar)
-			if cleanupTar != nil {
-				cleanupTar()
-			}
+			cleanupConsoleTar()
 			if err != nil {
 				return failStage(StageConsole, "console", err)
 			}
@@ -1592,7 +1612,7 @@ func sameControlPlane(d *clusterdir.Dir, want clusterdir.Node, wantHas bool) err
 		return err
 	}
 	same := !ok && !wantHas ||
-		ok && wantHas && cp.Name == want.Name && cp.Target == want.Target && sameHostKey(cp.HostKey, want.HostKey)
+		ok && wantHas && cp.Name == want.Name && cp.Target == want.Target && cp.PrivateAddress == want.PrivateAddress && cp.Architecture == want.Architecture && sameHostKey(cp.HostKey, want.HostKey)
 	if !same {
 		return errors.New("the cluster's control plane changed in the remote meanwhile; run again")
 	}

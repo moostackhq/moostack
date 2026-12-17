@@ -15,6 +15,7 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/oplock"
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
@@ -88,11 +89,11 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 
 	gen := cluster.GenerationStatus{Checked: true, ValidCommit: true, IsAncestor: true}
-	if applied, err := (remoteHost{cpClient}).appliedCommit(ctx); err != nil {
+	if applied, err := (remoteHost{cpClient}).AppliedCommit(ctx); err != nil {
 		gen.ReadErr = err
 	} else if applied != "" {
 		gen.AppliedCommit = applied
-		if !commitID.MatchString(applied) {
+		if !oplock.ValidCommit(applied) {
 			gen.ValidCommit = false
 		} else if repo, err := gitrepo.Open(ctx, d.Path); err == nil {
 			if ok, err := repo.IsAncestor(ctx, applied); err == nil {
