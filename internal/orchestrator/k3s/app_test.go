@@ -1,6 +1,7 @@
 package k3s_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -15,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	yamlv3 "go.yaml.in/yaml/v3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -129,7 +131,10 @@ func TestTheObjectsOfAnAppAreTheGoldenOnes(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		for file, got := range map[string]string{name + ".namespace.golden.yaml": namespace, name + ".app.golden.yaml": own} {
+		for file, got := range map[string]string{
+			name + ".namespace.golden.yaml": marshalGoldenYAML(t, namespace),
+			name + ".app.golden.yaml":       marshalGoldenYAML(t, own...),
+		} {
 			path := filepath.Join("testdata", file)
 			if *update {
 				if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
@@ -172,7 +177,7 @@ func TestDeploymentStrategyObeysContainerStrategy(t *testing.T) {
 				t.Fatalf("Objects: %v", err)
 			}
 			var dep *unstructured.Unstructured
-			for _, o := range decode(t, own) {
+			for _, o := range own {
 				if o.GetKind() == "Deployment" {
 					dep = o
 					break
@@ -182,7 +187,7 @@ func TestDeploymentStrategyObeysContainerStrategy(t *testing.T) {
 				t.Fatal("missing Deployment")
 			}
 			spec, _ := dep.Object["spec"].(map[string]any)
-			if got, ok := spec["replicas"].(float64); !ok || int(got) != tc.container.Replicas {
+			if got, ok := spec["replicas"].(int64); !ok || int(got) != tc.container.Replicas {
 				t.Errorf("spec.replicas = %v (%T), want %d", spec["replicas"], spec["replicas"], tc.container.Replicas)
 			}
 			strategy, ok := spec["strategy"].(map[string]any)
@@ -205,7 +210,7 @@ func TestDeploymentStrategyObeysContainerStrategy(t *testing.T) {
 			if !ok {
 				t.Fatalf("spec.strategy.rollingUpdate = %T (%v), want map", strategy["rollingUpdate"], strategy["rollingUpdate"])
 			}
-			if ru["maxUnavailable"] != float64(0) || ru["maxSurge"] != float64(1) {
+			if ru["maxUnavailable"] != int64(0) || ru["maxSurge"] != int64(1) {
 				t.Errorf("spec.strategy.rollingUpdate = %v, want maxUnavailable=0 maxSurge=1", ru)
 			}
 		})
@@ -231,7 +236,7 @@ func TestRoutesRenderPerRouteIngressesWithSortedPrefixPathsAndTLSSecrets(t *test
 		t.Fatalf("Objects: %v", err)
 	}
 	ingresses := map[string]*unstructured.Unstructured{}
-	for _, o := range decode(t, own) {
+	for _, o := range own {
 		if o.GetKind() == "Service" {
 			if _, has := o.GetLabels()["moostack.dev/default-host"]; has {
 				t.Errorf("Service %s unexpectedly carries moostack.dev/default-host label", o.GetName())
@@ -269,7 +274,7 @@ func TestRoutesRenderPerRouteIngressesWithSortedPrefixPathsAndTLSSecrets(t *test
 		t.Errorf("site pathTypes = %+v, want Prefix", sitePaths)
 	}
 	apiBackend := sitePaths[1].(map[string]any)["backend"].(map[string]any)["service"].(map[string]any)
-	if apiBackend["name"] != "api" || apiBackend["port"].(map[string]any)["number"] != float64(3000) {
+	if apiBackend["name"] != "api" || apiBackend["port"].(map[string]any)["number"] != int64(3000) {
 		t.Errorf("/api backend = %+v, want api:3000", apiBackend)
 	}
 	previewTLS, _, _ := unstructured.NestedSlice(ingresses["preview"].Object, "spec", "tls")
@@ -287,7 +292,7 @@ func TestRoutesRenderPerRouteIngressesWithSortedPrefixPathsAndTLSSecrets(t *test
 	if err != nil {
 		t.Fatalf("Objects(max lengths): %v", err)
 	}
-	for _, o := range decode(t, ownMax) {
+	for _, o := range ownMax {
 		if o.GetKind() == "Ingress" {
 			tlsList, _, _ := unstructured.NestedSlice(o.Object, "spec", "tls")
 			sec := tlsList[0].(map[string]any)["secretName"].(string)
@@ -339,7 +344,7 @@ func TestReadinessProbeHostHeader(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Objects: %v", err)
 			}
-			for _, o := range decode(t, own) {
+			for _, o := range own {
 				if o.GetKind() != "Deployment" {
 					continue
 				}
@@ -700,7 +705,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 			continue
 		}
 		accepted++
-		objs := append(decode(t, namespace), decode(t, own)...)
+		objs := append([]*unstructured.Unstructured{namespace}, own...)
 		job := func(name, namespace string) *unstructured.Unstructured {
 			return &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "batch/v1", "kind": "Job",
@@ -847,7 +852,11 @@ func FuzzTheNamesOfAnApp(f *testing.F) {
 			t.Fatalf("an app is taken into %s, a namespace of the cluster's own", ns)
 		}
 		limits := map[string]int{"Namespace": 63, "Service": 63, "PersistentVolumeClaim": 63, "Deployment": 46, "CronJob": 46}
-		for _, o := range append(decode(t, namespace), decode(t, own)...) {
+		for _, o := range append([]*unstructured.Unstructured{namespace}, own...) {
+			_ = o.DeepCopy()
+			if _, err := o.MarshalJSON(); err != nil {
+				t.Fatalf("%s/%s MarshalJSON: %v", o.GetKind(), o.GetName(), err)
+			}
 			kind, object := o.GetKind(), o.GetName()
 			problems := validation.IsDNS1123Subdomain(object)
 			switch kind {
@@ -972,6 +981,29 @@ func containsName(containers []model.Container, name string) bool {
 	return false
 }
 
+func marshalGoldenYAML(t *testing.T, objs ...*unstructured.Unstructured) string {
+	t.Helper()
+	var b strings.Builder
+	for _, o := range objs {
+		_ = o.DeepCopy()
+		if _, err := o.MarshalJSON(); err != nil {
+			t.Fatalf("MarshalJSON %s/%s: %v", o.GetKind(), o.GetName(), err)
+		}
+		var buf bytes.Buffer
+		enc := yamlv3.NewEncoder(&buf)
+		enc.SetIndent(2)
+		if err := enc.Encode(o.Object); err != nil {
+			t.Fatalf("encoding %s/%s: %v", o.GetKind(), o.GetName(), err)
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatalf("closing encoder for %s/%s: %v", o.GetKind(), o.GetName(), err)
+		}
+		b.WriteString("---\n")
+		b.Write(buf.Bytes())
+	}
+	return b.String()
+}
+
 func decode(t *testing.T, docs string) []*unstructured.Unstructured {
 	t.Helper()
 	var objs []*unstructured.Unstructured
@@ -1012,7 +1044,7 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := map[string]string{}
-		for _, o := range decode(t, own) {
+		for _, o := range own {
 			if o.GetKind() == "Deployment" {
 				template, _, _ := unstructured.NestedMap(o.Object, "spec", "template")
 				out[o.GetName()] = fmt.Sprint(template)
@@ -1055,7 +1087,7 @@ func TestAContainersPodsChangeWithASecretItReadsAndWithNoOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	hasSecret := false
-	for _, o := range decode(t, ownEmpty) {
+	for _, o := range ownEmpty {
 		if o.GetKind() == "Secret" && o.GetName() == wantEmptySec {
 			hasSecret = true
 			if imm, ok, _ := unstructured.NestedBool(o.Object, "immutable"); !ok || !imm {
@@ -1123,12 +1155,11 @@ func TestAnAcceptedAppsObjectsHaveDistinctNamesAndDistinctAppsHaveDistinctNamesp
 			continue
 		}
 		checked++
-		nsObjs := decode(t, space)
-		if len(nsObjs) != 1 || nsObjs[0].GetName() != "acme-main-"+app.Name {
-			t.Fatalf("seed %d: namespace = %v, want acme-main-%s", seed, nsObjs, app.Name)
+		if space == nil || space.GetName() != "acme-main-"+app.Name {
+			t.Fatalf("seed %d: namespace = %v, want acme-main-%s", seed, space, app.Name)
 		}
 		seen := map[string]bool{"ConfigMap/" + k3s.RecordOf(app.Name): true}
-		for _, o := range decode(t, own) {
+		for _, o := range own {
 			key := o.GetKind() + "/" + o.GetName()
 			if seen[key] {
 				t.Fatalf("seed %d: duplicate object %s in app %+v", seed, key, app)
@@ -1187,7 +1218,7 @@ func TestObjectsComposeCommandsAndUserInheritance(t *testing.T) {
 		t.Fatalf("Objects: %v", err)
 	}
 	byName := map[string]*unstructured.Unstructured{}
-	for _, o := range decode(t, own) {
+	for _, o := range own {
 		if o.GetKind() == "Deployment" {
 			byName[o.GetName()] = o
 		}
@@ -1210,7 +1241,7 @@ func TestObjectsComposeCommandsAndUserInheritance(t *testing.T) {
 	if args, _, _ := unstructured.NestedStringSlice(main, "args"); !slices.Equal(args, []string{"", "--serve"}) {
 		t.Errorf("inherit main.args = %v, want [\"\" --serve]", args)
 	}
-	if sc, _, _ := unstructured.NestedMap(main, "securityContext"); sc["runAsUser"] != float64(1000) || sc["runAsGroup"] != float64(1001) {
+	if sc, _, _ := unstructured.NestedMap(main, "securityContext"); sc["runAsUser"] != int64(1000) || sc["runAsGroup"] != int64(1001) {
 		t.Errorf("inherit main.securityContext = %#v, want 1000:1001", sc)
 	}
 	if hc, _, _ := unstructured.NestedStringSlice(main, "readinessProbe", "exec", "command"); !slices.Equal(hc, []string{"/bin/check", "--ok"}) {
@@ -1222,7 +1253,7 @@ func TestObjectsComposeCommandsAndUserInheritance(t *testing.T) {
 	if args, _, _ := unstructured.NestedStringSlice(init, "args"); !slices.Equal(args, []string{"--migrate"}) {
 		t.Errorf("inherit init.args = %v, want [--migrate]", args)
 	}
-	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != float64(1000) || sc["runAsGroup"] != float64(1001) {
+	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != int64(1000) || sc["runAsGroup"] != int64(1001) {
 		t.Errorf("inherit init.securityContext = %#v, want inherited 1000:1001", sc)
 	}
 
@@ -1236,7 +1267,7 @@ func TestObjectsComposeCommandsAndUserInheritance(t *testing.T) {
 	if args, _, _ := unstructured.NestedStringSlice(init, "args"); !slices.Equal(args, []string{"--timeout", "30s"}) {
 		t.Errorf("override-root init.args = %v, want [--timeout 30s]", args)
 	}
-	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != float64(0) || sc["runAsGroup"] != nil {
+	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != int64(0) || sc["runAsGroup"] != nil {
 		t.Errorf("override-root init.securityContext = %#v, want runAsUser=0 without runAsGroup", sc)
 	}
 
@@ -1244,7 +1275,7 @@ func TestObjectsComposeCommandsAndUserInheritance(t *testing.T) {
 	if _, hasSC := main["securityContext"]; hasSC {
 		t.Errorf("prestart-only-user main.securityContext = %#v, want absent", main["securityContext"])
 	}
-	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != float64(33) || sc["runAsGroup"] != nil {
+	if sc, _, _ := unstructured.NestedMap(init, "securityContext"); sc["runAsUser"] != int64(33) || sc["runAsGroup"] != nil {
 		t.Errorf("prestart-only-user init.securityContext = %#v, want runAsUser=33", sc)
 	}
 }

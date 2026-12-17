@@ -1,20 +1,102 @@
 package k3s
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
-	"go.yaml.in/yaml/v3"
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
+
+func decodeTypedK8s(kind string, raw []byte) error {
+	var target any
+	switch kind {
+	case "Namespace":
+		target = &corev1.Namespace{}
+	case "NetworkPolicy":
+		target = &networkingv1.NetworkPolicy{}
+	case "Secret":
+		target = &corev1.Secret{}
+	case "PersistentVolumeClaim":
+		target = &corev1.PersistentVolumeClaim{}
+	case "Deployment":
+		target = &appsv1.Deployment{}
+	case "Service":
+		target = &corev1.Service{}
+	case "CronJob":
+		target = &batchv1.CronJob{}
+	case "Ingress":
+		target = &networkingv1.Ingress{}
+	default:
+		return fmt.Errorf("unexpected kind %q", kind)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(target)
+}
+
+func validateUnstructured(objs ...*unstructured.Unstructured) (err error) {
+	if len(objs) == 0 {
+		return fmt.Errorf("expected at least one object")
+	}
+	for i, o := range objs {
+		if o == nil {
+			return fmt.Errorf("object[%d] is nil", i)
+		}
+		var copied *unstructured.Unstructured
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("%s/%s DeepCopy panicked: %v", o.GetKind(), o.GetName(), r)
+				}
+			}()
+			copied = o.DeepCopy()
+		}()
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(copied, o) {
+			return fmt.Errorf("%s/%s DeepCopy diverged", o.GetKind(), o.GetName())
+		}
+		raw, merr := o.MarshalJSON()
+		if merr != nil {
+			return fmt.Errorf("%s/%s MarshalJSON: %w", o.GetKind(), o.GetName(), merr)
+		}
+		var rt unstructured.Unstructured
+		if uerr := rt.UnmarshalJSON(raw); uerr != nil {
+			return fmt.Errorf("%s/%s UnmarshalJSON: %w", o.GetKind(), o.GetName(), uerr)
+		}
+		if !reflect.DeepEqual(&rt, o) {
+			return fmt.Errorf("%s/%s JSON round-trip diverged", o.GetKind(), o.GetName())
+		}
+		if terr := decodeTypedK8s(o.GetKind(), raw); terr != nil {
+			return fmt.Errorf("%s/%s typed decode: %w", o.GetKind(), o.GetName(), terr)
+		}
+	}
+	return nil
+}
+
+func assertValidUnstructured(t *testing.T, objs ...*unstructured.Unstructured) {
+	t.Helper()
+	if err := validateUnstructured(objs...); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
 	values := []struct {
@@ -73,18 +155,11 @@ func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
 					Env:        map[string]model.Value{tc.name: {Value: tc.val}},
 				}},
 			}
-			objs, err := objectsOf(app)
+			space, parsed, err := objectsOf(app)
 			if err != nil {
 				t.Fatalf("objectsOf: %v", err)
 			}
-			var v3Doc map[string]any
-			if err := yaml.Unmarshal([]byte(objs.own), &v3Doc); err != nil {
-				t.Errorf("yaml.Unmarshal failed on emitted YAML: %v\n%s", err, objs.own)
-			}
-			parsed, err := parse(objs.own)
-			if err != nil {
-				t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
-			}
+			assertValidUnstructured(t, append([]*unstructured.Unstructured{space}, parsed...)...)
 			if len(parsed) != 3 {
 				t.Fatalf("len(parsed) = %d, want 3", len(parsed))
 			}
@@ -179,14 +254,11 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 				Volumes:    volumes,
 			}},
 		}
-		objs, err := objectsOf(app)
+		space, parsed, err := objectsOf(app)
 		if err != nil {
 			t.Fatalf("objectsOf: %v", err)
 		}
-		parsed, err := parse(objs.own)
-		if err != nil {
-			t.Fatalf("parse(objs.own) for env=%q cmd=%q: %v\n%s", envVal, cmdArg, err, objs.own)
-		}
+		assertValidUnstructured(t, append([]*unstructured.Unstructured{space}, parsed...)...)
 		wantDocs := 5
 		if hasVol {
 			wantDocs = 6
@@ -234,7 +306,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			}
 		} else {
 			ru, _ := gotStrategy["rollingUpdate"].(map[string]any)
-			if gotStrategy["type"] != "RollingUpdate" || ru == nil || ru["maxUnavailable"] != float64(0) || ru["maxSurge"] != float64(1) {
+			if gotStrategy["type"] != "RollingUpdate" || ru == nil || ru["maxUnavailable"] != int64(0) || ru["maxSurge"] != int64(1) {
 				t.Errorf("strategy = %#v, want RollingUpdate(0,1)", gotStrategy)
 			}
 		}
@@ -276,14 +348,10 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if got := cronC["args"].([]any)[1]; got != cmdArg {
 			t.Errorf("cron args[1] = %#v, want %q", got, cmdArg)
 		}
-		var rawSec strings.Builder
 		ref := model.AppRef{Project: "acme", Environment: "prod", Name: "web"}
-		writeDoc(&rawSec, workloadSecret(ref, "env-container-web-0123456789ab", containerLabels(ref, "web"), map[string]string{envVal: base64.StdEncoding.EncodeToString([]byte(cmdArg))}))
-		parsedSec, err := parse(rawSec.String())
-		if err != nil || len(parsedSec) != 1 {
-			t.Fatalf("parse(secret(%q)): %v\n%s", envVal, err, rawSec.String())
-		}
-		rawData := parsedSec[0].Object["data"].(map[string]any)
+		rawSec := workloadSecret(ref, "env-container-web-0123456789ab", containerLabels(ref, "web"), map[string]string{envVal: base64.StdEncoding.EncodeToString([]byte(cmdArg))})
+		assertValidUnstructured(t, rawSec)
+		rawData := rawSec.Object["data"].(map[string]any)
 		if raw, ok := rawData[envVal].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(cmdArg)) {
 			t.Errorf("raw secret[%q] = %#v, want base64(%q)", envVal, rawData[envVal], cmdArg)
 		}
@@ -320,21 +388,18 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 			Env: env,
 		}},
 	}
-	objs, err := objectsOf(app)
+	space, parsed, err := objectsOf(app)
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
 	}
-	parsed, err := parse(objs.own)
-	if err != nil {
-		t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
-	}
+	assertValidUnstructured(t, append([]*unstructured.Unstructured{space}, parsed...)...)
 	if len(parsed) != 3 {
 		t.Fatalf("len(parsed) = %d, want 3", len(parsed))
 	}
 	data := parsed[1].Object["data"].(map[string]any)
 	for k, want := range wantPlain {
 		if raw, ok := data[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
-			t.Errorf("secret %q = %#v, want base64(%q)\n%s", k, data[k], want, objs.own)
+			t.Errorf("secret %q = %#v, want base64(%q)", k, data[k], want)
 		}
 	}
 	special := map[string]string{
@@ -343,17 +408,13 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 		"yes":  base64.StdEncoding.EncodeToString([]byte("v3")),
 		"no":   base64.StdEncoding.EncodeToString([]byte("v4")),
 	}
-	var buf strings.Builder
 	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "web"}
-	writeDoc(&buf, workloadSecret(ref, "env-container-web-0123456789ab", containerLabels(ref, "web"), special))
-	parsedSec, err := parse(buf.String())
-	if err != nil || len(parsedSec) != 1 {
-		t.Fatalf("parse(secret): %v\n%s", err, buf.String())
-	}
-	secData := parsedSec[0].Object["data"].(map[string]any)
+	secObj := workloadSecret(ref, "env-container-web-0123456789ab", containerLabels(ref, "web"), special)
+	assertValidUnstructured(t, secObj)
+	secData := secObj.Object["data"].(map[string]any)
 	for k, want := range special {
 		if raw, ok := secData[k].(string); !ok || raw != want {
-			t.Errorf("secret %q = %#v, want %q\n%s", k, secData[k], want, buf.String())
+			t.Errorf("secret %q = %#v, want %q", k, secData[k], want)
 		}
 	}
 }
@@ -369,16 +430,44 @@ func TestObjectsOfHandlesInvalidUTF8WithTabAndNewline(t *testing.T) {
 				Image:    "nginx:1",
 				Replicas: 1,
 				Command:  []string{"sh", "-c", "\xff\t\n"},
-				Env:      map[string]model.Value{"BIN": {Value: "\xff\t\n"}},
+				Env: map[string]model.Value{
+					"BIN":     {Value: "\xff\t\n"},
+					"BIN_SEC": {Value: "\xff\t\n", Secret: true},
+				},
 			},
 		},
 	}
-	objs, err := objectsOf(app)
+	space, own, err := objectsOf(app)
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
 	}
-	if _, err := parse(objs.own); err != nil {
-		t.Fatalf("parse(objs.own): %v\n%s", err, objs.own)
+	var gotSecret string
+	for _, o := range append([]*unstructured.Unstructured{space}, own...) {
+		if copied := o.DeepCopy(); !reflect.DeepEqual(copied, o) {
+			t.Fatalf("%s/%s DeepCopy diverged", o.GetKind(), o.GetName())
+		}
+		raw, err := o.MarshalJSON()
+		if err != nil {
+			t.Fatalf("%s/%s MarshalJSON: %v", o.GetKind(), o.GetName(), err)
+		}
+		var rt unstructured.Unstructured
+		if err := rt.UnmarshalJSON(raw); err != nil {
+			t.Fatalf("%s/%s UnmarshalJSON: %v", o.GetKind(), o.GetName(), err)
+		}
+		if err := decodeTypedK8s(o.GetKind(), raw); err != nil {
+			t.Fatalf("%s/%s typed decode: %v", o.GetKind(), o.GetName(), err)
+		}
+		if o.GetKind() == "Secret" {
+			data, _, _ := unstructured.NestedStringMap(rt.Object, "data")
+			decoded, err := base64.StdEncoding.DecodeString(data["BIN_SEC"])
+			if err != nil {
+				t.Fatalf("decode BIN_SEC: %v", err)
+			}
+			gotSecret = string(decoded)
+		}
+	}
+	if gotSecret != "\xff\t\n" {
+		t.Errorf("Secret BIN_SEC decoded = %q, want %q", gotSecret, "\xff\t\n")
 	}
 }
 
@@ -397,13 +486,9 @@ func TestObjectsOfEmitsSingleBareAppLevelPVCForSharedVolumes(t *testing.T) {
 			},
 		},
 	}
-	objs, err := objectsOf(app)
+	_, parsed, err := objectsOf(app)
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
-	}
-	parsed, err := parse(objs.own)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
 	}
 	var pvcs []string
 	for _, o := range parsed {
@@ -461,7 +546,7 @@ func TestObjectsOfEmitsSingleBareAppLevelPVCForSharedVolumes(t *testing.T) {
 			{Name: "a-b", Image: "i", Replicas: 1, Volumes: []model.Volume{{Name: "c", Path: "/d"}}},
 		},
 	}
-	if _, err := objectsOf(noCollision); err != nil {
+	if _, _, err := objectsOf(noCollision); err != nil {
 		t.Errorf("objectsOf(a/b-c + a-b/c) = %v, want nil", err)
 	}
 }
@@ -486,13 +571,9 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 			},
 		},
 	}
-	objs, err := objectsOf(app)
+	_, parsed, err := objectsOf(app)
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
-	}
-	parsed, err := parse(objs.own)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
 	}
 	var pvcs []string
 	var cj *unstructured.Unstructured
@@ -547,7 +628,7 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 		t.Errorf("CronJob args = %v, want [--dry-run]", args)
 	}
 	sc := c["securityContext"].(map[string]any)
-	if sc["runAsUser"] != float64(1000) || sc["runAsGroup"] != float64(2000) {
+	if sc["runAsUser"] != int64(1000) || sc["runAsGroup"] != int64(2000) {
 		t.Errorf("CronJob securityContext = %v", sc)
 	}
 	gotEnv := c["env"].([]any)
@@ -574,20 +655,16 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 			Volumes: []model.Volume{{Name: "backups", Path: "/backups"}},
 		}},
 	}
-	coObjs, err := objectsOf(cronOnly)
+	_, coParsed, err := objectsOf(cronOnly)
 	if err != nil {
 		t.Fatalf("objectsOf(cronOnly): %v", err)
-	}
-	coParsed, err := parse(coObjs.own)
-	if err != nil {
-		t.Fatalf("parse(cronOnly): %v", err)
 	}
 	wantCronOnlySec := CronSecretOf("nightly", "backup", cronOnly.Cron[0].Env)
 	if len(coParsed) != 4 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != appDefaultPolicyName || coParsed[1].GetKind() != "Secret" || coParsed[1].GetName() != wantCronOnlySec || coParsed[2].GetKind() != "PersistentVolumeClaim" || coParsed[2].GetName() != "backups" || coParsed[3].GetKind() != "CronJob" || coParsed[3].GetName() != "backup" {
 		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/%s, Secret/%s, PVC/backups, CronJob/backup", coParsed, appDefaultPolicyName, wantCronOnlySec)
 	}
 	coC := coParsed[3].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
-	if coSC := coC["securityContext"].(map[string]any); coSC["runAsUser"] != float64(0) || coSC["runAsGroup"] != nil {
+	if coSC := coC["securityContext"].(map[string]any); coSC["runAsUser"] != int64(0) || coSC["runAsGroup"] != nil {
 		t.Errorf("cronOnly root securityContext = %v, want runAsUser=0", coSC)
 	}
 }
@@ -601,13 +678,9 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 				Env: map[string]model.Value{"KEY": {Secret: true}},
 			}},
 		}
-		objs, err := objectsOf(app)
+		_, parsed, err := objectsOf(app)
 		if err != nil {
 			t.Fatalf("objectsOf: %v", err)
-		}
-		parsed, err := parse(objs.own)
-		if err != nil {
-			t.Fatalf("parse: %v", err)
 		}
 		wantCronSec := CronSecretOf("nightly", "backup", app.Cron[0].Env)
 		if len(parsed) != 3 || parsed[0].GetKind() != "NetworkPolicy" || parsed[1].GetKind() != "Secret" || parsed[1].GetName() != wantCronSec {
@@ -646,13 +719,9 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 			}},
 			Routes: []model.Route{{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
 		}
-		objs, err := objectsOf(app)
+		_, parsed, err := objectsOf(app)
 		if err != nil {
 			t.Fatalf("objectsOf: %v", err)
-		}
-		parsed, err := parse(objs.own)
-		if err != nil {
-			t.Fatalf("parse: %v", err)
 		}
 		secByName := map[string]map[string]any{}
 		for _, doc := range parsed {
@@ -663,9 +732,11 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 				secByName[doc.GetName()] = doc.Object["data"].(map[string]any)
 				continue
 			}
-			var raw strings.Builder
-			writeDoc(&raw, doc.Object)
-			if strings.Contains(raw.String(), sentinel) {
+			raw, err := doc.MarshalJSON()
+			if err != nil {
+				t.Fatalf("%s/%s MarshalJSON: %v", doc.GetKind(), doc.GetName(), err)
+			}
+			if strings.Contains(string(raw), sentinel) {
 				t.Fatalf("%s/%s leaked secret sentinel", doc.GetKind(), doc.GetName())
 			}
 		}
@@ -781,7 +852,7 @@ func TestAppNetworkPolicyStructureAndAutomountDisabled(t *testing.T) {
 			Schedule: "0 3 * * *",
 		}},
 	}
-	objs, err := objectsOf(
+	_, parsed, err := objectsOf(
 		app,
 		netip.MustParseAddr("192.0.2.11"),
 		netip.MustParseAddr("10.0.1.3"),
@@ -793,10 +864,6 @@ func TestAppNetworkPolicyStructureAndAutomountDisabled(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
-	}
-	parsed, err := parse(objs.own)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
 	}
 	if len(parsed) != 4 {
 		t.Fatalf("len(parsed) = %d, want 4 (NetworkPolicy, Deployment, Service, CronJob)", len(parsed))
@@ -862,8 +929,8 @@ func TestAppNetworkPolicyStructureAndAutomountDisabled(t *testing.T) {
 		t.Errorf("CoreDNS podSelector = %v", podSel)
 	}
 	dnsPorts := dnsRule["ports"].([]any)
-	if len(dnsPorts) != 2 || dnsPorts[0].(map[string]any)["protocol"] != "UDP" || dnsPorts[0].(map[string]any)["port"] != float64(53) ||
-		dnsPorts[1].(map[string]any)["protocol"] != "TCP" || dnsPorts[1].(map[string]any)["port"] != float64(53) {
+	if len(dnsPorts) != 2 || dnsPorts[0].(map[string]any)["protocol"] != "UDP" || dnsPorts[0].(map[string]any)["port"] != int64(53) ||
+		dnsPorts[1].(map[string]any)["protocol"] != "TCP" || dnsPorts[1].(map[string]any)["port"] != int64(53) {
 		t.Errorf("CoreDNS ports = %v, want UDP/53 and TCP/53", dnsPorts)
 	}
 
@@ -954,13 +1021,9 @@ func TestUniqueIPv4AndNetworkPolicyYAMLSpecialWords(t *testing.T) {
 		Name:        "yes",
 		Containers:  []model.Container{{Name: "web", Image: "example.test/web:1", Port: 80, Replicas: 1}},
 	}
-	objs, err := objectsOf(app, got...)
+	_, parsed, err := objectsOf(app, got...)
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
-	}
-	parsed, err := parse(objs.own)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
 	}
 	spec := parsed[0].Object["spec"].(map[string]any)
 	inLabels := spec["ingress"].([]any)[1].(map[string]any)["from"].([]any)[0].(map[string]any)["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
@@ -1008,13 +1071,9 @@ func TestPerWorkloadImmutableSecretsAndNamedPorts(t *testing.T) {
 	cronSum := sha256.Sum256([]byte("TOKEN=\"cron-val\"\n"))
 	wantCronSecret := "env-cron-web-" + hex.EncodeToString(cronSum[:6])
 
-	objs, err := objectsOf(app)
+	_, parsed, err := objectsOf(app)
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
-	}
-	parsed, err := parse(objs.own)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
 	}
 
 	secrets := map[string]*unstructured.Unstructured{}
@@ -1086,7 +1145,7 @@ func TestPerWorkloadImmutableSecretsAndNamedPorts(t *testing.T) {
 		t.Fatalf("web container ports = %v, want 1", ports)
 	}
 	p0 := ports[0].(map[string]any)
-	if p0["name"] != "app" || p0["containerPort"] != int64(8080) && p0["containerPort"] != float64(8080) {
+	if p0["name"] != "app" || p0["containerPort"] != int64(8080) {
 		t.Errorf("web container port = %#v, want name=app containerPort=8080", p0)
 	}
 
@@ -1096,7 +1155,7 @@ func TestPerWorkloadImmutableSecretsAndNamedPorts(t *testing.T) {
 		t.Fatalf("web Service ports = %v, want 1", svcPorts)
 	}
 	sp0 := svcPorts[0].(map[string]any)
-	if sp0["name"] != "p8080" || (sp0["port"] != int64(8080) && sp0["port"] != float64(8080)) || sp0["targetPort"] != "app" {
+	if sp0["name"] != "p8080" || sp0["port"] != int64(8080) || sp0["targetPort"] != "app" {
 		t.Errorf("web Service port = %#v, want name=p8080 port=8080 targetPort=app", sp0)
 	}
 	if _, ok := svcs["worker"]; ok {
@@ -1116,13 +1175,9 @@ func TestPerWorkloadImmutableSecretsAndNamedPorts(t *testing.T) {
 			Project: "acme", Environment: "prod", Name: "ports",
 			Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: port, Replicas: 1}},
 		}
-		bObjs, err := objectsOf(boundaryApp)
+		_, bParsed, err := objectsOf(boundaryApp)
 		if err != nil {
 			t.Fatalf("objectsOf(port=%d): %v", port, err)
-		}
-		bParsed, err := parse(bObjs.own)
-		if err != nil {
-			t.Fatalf("parse(port=%d): %v", port, err)
 		}
 		wantSvcPortName := servicePortName(port)
 		for _, o := range bParsed {
@@ -1134,5 +1189,281 @@ func TestPerWorkloadImmutableSecretsAndNamedPorts(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestObjectsOfUnstructuredContractAndNoAliasing(t *testing.T) {
+	t.Parallel()
+	gid := int64(1001)
+	app := model.App{
+		Project: "acme", Environment: "prod", Name: "shop", Domain: "c1.example.com",
+		Containers: []model.Container{
+			{
+				Name:        "web",
+				Image:       "example.test/web:1",
+				Port:        8080,
+				Replicas:    1,
+				Strategy:    model.StrategyRolling,
+				StopDelay:   5,
+				Entrypoint:  []string{"/bin/web"},
+				Command:     []string{"--serve"},
+				User:        &model.User{ID: 1000, Group: &gid},
+				Env:         map[string]model.Value{"TOKEN": {Value: "s", Secret: true}, "MODE": {Value: "prod"}},
+				Volumes:     []model.Volume{{Name: "uploads", Path: "/uploads"}},
+				Healthcheck: &model.Healthcheck{Path: "/healthz"},
+				PreStart:    &model.Command{Entrypoint: []string{"/bin/init"}, Command: []string{"--migrate"}},
+			},
+			{
+				Name:        "db",
+				Image:       "example.test/db:1",
+				Port:        5432,
+				Replicas:    1,
+				Volumes:     []model.Volume{{Name: "data", Path: "/data"}},
+				Healthcheck: &model.Healthcheck{Command: []string{"pg_isready"}},
+			},
+			{
+				Name:     "cache",
+				Image:    "example.test/cache:1",
+				Port:     6379,
+				Replicas: 2,
+			},
+		},
+		VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: "hetzner", SizeRaw: "10Gi"}},
+		Cron: []model.Cron{{
+			Name:       "backup",
+			Image:      "example.test/backup:1",
+			Schedule:   "0 3 * * *",
+			Entrypoint: []string{"/bin/backup"},
+			Command:    []string{"--full"},
+			User:       &model.User{ID: 1000, Group: &gid},
+			Env:        map[string]model.Value{"KEY": {Value: "k", Secret: true}, "ENV": {Value: "prod"}},
+			Volumes:    []model.Volume{{Name: "uploads", Path: "/uploads"}},
+		}},
+		Routes: []model.Route{
+			{Name: "site", Host: "shop.example.com", Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+			{Name: "preview", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}},
+		},
+	}
+
+	nodeIPs := []netip.Addr{netip.MustParseAddr("10.0.1.5")}
+	space, own, err := objectsOf(app, nodeIPs...)
+	if err != nil {
+		t.Fatalf("objectsOf: %v", err)
+	}
+	all := append([]*unstructured.Unstructured{space}, own...)
+	assertValidUnstructured(t, all...)
+
+	seenPtrs := map[uintptr]string{}
+	var walkUnique func(path string, v any)
+	walkUnique = func(path string, v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if x != nil {
+				ptr := reflect.ValueOf(x).Pointer()
+				if prev, dup := seenPtrs[ptr]; dup {
+					t.Errorf("map pointer aliased between %s and %s", prev, path)
+				}
+				seenPtrs[ptr] = path
+				for k, val := range x {
+					walkUnique(path+"."+k, val)
+				}
+			}
+		case []any:
+			if len(x) > 0 {
+				ptr := reflect.ValueOf(x).Pointer()
+				if prev, dup := seenPtrs[ptr]; dup {
+					t.Errorf("slice pointer aliased between %s and %s", prev, path)
+				}
+				seenPtrs[ptr] = path
+				for i, item := range x {
+					walkUnique(fmt.Sprintf("%s[%d]", path, i), item)
+				}
+			}
+		}
+	}
+	for _, o := range all {
+		walkUnique(o.GetKind()+"/"+o.GetName(), o.Object)
+	}
+
+	beforeJSON := make([][]byte, len(all))
+	for i, o := range all {
+		raw, err := o.MarshalJSON()
+		if err != nil {
+			t.Fatalf("MarshalJSON(%s/%s): %v", o.GetKind(), o.GetName(), err)
+		}
+		beforeJSON[i] = raw
+	}
+	app.Containers[0].Entrypoint[0] = "/mutated"
+	app.Containers[0].Command[0] = "--mutated"
+	app.Containers[0].Env["MODE"] = model.Value{Value: "mutated"}
+	app.Containers[0].Volumes[0].Path = "/mutated"
+	app.Containers[1].Healthcheck.Command[0] = "mutated"
+	app.Cron[0].Entrypoint[0] = "/mutated"
+	app.Routes[0].Host = "mutated.example.com"
+	nodeIPs[0] = netip.MustParseAddr("192.0.2.99")
+	for i, o := range all {
+		after, err := o.MarshalJSON()
+		if err != nil {
+			t.Fatalf("MarshalJSON(%s/%s) after input mutation: %v", o.GetKind(), o.GetName(), err)
+		}
+		if !bytes.Equal(after, beforeJSON[i]) {
+			t.Errorf("mutating caller input changed emitted %s/%s", o.GetKind(), o.GetName())
+		}
+	}
+
+	if m := stringMap(nil); m == nil || len(m) != 0 {
+		t.Errorf("stringMap(nil) = %#v, want empty non-nil map", m)
+	}
+	if m := stringMap(map[string]string{}); m == nil || len(m) != 0 {
+		t.Errorf("stringMap(empty) = %#v, want empty non-nil map", m)
+	}
+	if s := stringSlice(nil); len(s) != 0 {
+		t.Errorf("stringSlice(nil) = %#v, want empty slice", s)
+	}
+	if s := stringSlice([]string{}); len(s) != 0 {
+		t.Errorf("stringSlice(empty) = %#v, want empty slice", s)
+	}
+
+	byKey := map[string]*unstructured.Unstructured{}
+	for _, o := range own {
+		byKey[o.GetKind()+"/"+o.GetName()] = o
+	}
+
+	webDep := byKey["Deployment/web"]
+	webSvc := byKey["Service/web"]
+	webDep.Object["metadata"].(map[string]any)["labels"].(map[string]any)["mutated"] = "yes"
+	webDep.Object["spec"].(map[string]any)["selector"].(map[string]any)["matchLabels"].(map[string]any)["mutated"] = "yes"
+	webPodSpec := webDep.Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	webPodSpec["containers"].([]any)[0].(map[string]any)["volumeMounts"].([]any)[0].(map[string]any)["mountPath"] = "/mutated"
+
+	if got, _, _ := unstructured.NestedStringMap(webDep.Object, "spec", "template", "metadata", "labels"); got["mutated"] != "" {
+		t.Errorf("Deployment metadata.labels aliased pod template labels: %v", got)
+	}
+	if got := webSvc.GetLabels(); got["mutated"] != "" {
+		t.Errorf("Deployment metadata.labels aliased Service metadata.labels: %v", got)
+	}
+	if got, _, _ := unstructured.NestedStringMap(webSvc.Object, "spec", "selector"); got["mutated"] != "" {
+		t.Errorf("Deployment selector.matchLabels aliased Service spec.selector: %v", got)
+	}
+	initMount := webPodSpec["initContainers"].([]any)[0].(map[string]any)["volumeMounts"].([]any)[0].(map[string]any)
+	if initMount["mountPath"] != "/uploads" {
+		t.Errorf("container volumeMounts aliased initContainer volumeMounts: %v", initMount)
+	}
+
+	cron := byKey["CronJob/backup"]
+	cron.Object["metadata"].(map[string]any)["labels"].(map[string]any)["mutated"] = "yes"
+	if got, _, _ := unstructured.NestedStringMap(cron.Object, "spec", "jobTemplate", "metadata", "labels"); got["mutated"] != "" {
+		t.Errorf("CronJob metadata.labels aliased jobTemplate.metadata.labels: %v", got)
+	}
+	if got, _, _ := unstructured.NestedStringMap(cron.Object, "spec", "jobTemplate", "spec", "template", "metadata", "labels"); got["mutated"] != "" {
+		t.Errorf("CronJob metadata.labels aliased jobTemplate pod labels: %v", got)
+	}
+}
+
+func TestAssertValidUnstructuredRejectsInvalidTypes(t *testing.T) {
+	t.Parallel()
+	if err := validateUnstructured(); err == nil {
+		t.Error("validateUnstructured() accepted empty slice")
+	}
+	if err := validateUnstructured(nil); err == nil {
+		t.Error("validateUnstructured(nil) accepted nil object")
+	}
+	bad := map[string]*unstructured.Unstructured{
+		"int field": {Object: map[string]any{
+			"apiVersion": "v1", "kind": "Service",
+			"metadata": map[string]any{"name": "web"},
+			"spec":     map[string]any{"ports": []any{map[string]any{"port": 80}}},
+		}},
+		"string slice": {Object: map[string]any{
+			"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+			"metadata": map[string]any{"name": "data"},
+			"spec":     map[string]any{"accessModes": []string{"ReadWriteOnce"}},
+		}},
+		"string map": {Object: map[string]any{
+			"apiVersion": "v1", "kind": "Namespace",
+			"metadata": map[string]any{"name": "ns", "labels": map[string]string{"a": "b"}},
+		}},
+		"float64 integer": {Object: map[string]any{
+			"apiVersion": "v1", "kind": "Service",
+			"metadata": map[string]any{"name": "web"},
+			"spec":     map[string]any{"ports": []any{map[string]any{"port": float64(80)}}},
+		}},
+		"unknown field": {Object: map[string]any{
+			"apiVersion": "v1", "kind": "Namespace",
+			"metadata": map[string]any{"name": "ns"},
+			"bogus":    "value",
+		}},
+	}
+	for name, o := range bad {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := validateUnstructured(o); err == nil {
+				t.Errorf("validateUnstructured accepted %s", name)
+			}
+		})
+	}
+}
+
+func TestCheckMatchesObjectsOfValidation(t *testing.T) {
+	t.Parallel()
+	b := &Backend{}
+	cases := map[string]struct {
+		app     model.App
+		wantErr string
+	}{
+		"valid app": {
+			app: model.App{
+				Project: "acme", Environment: "prod", Name: "shop",
+				Containers:  []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}}},
+				VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: "hetzner", SizeRaw: "10Gi"}},
+			},
+		},
+		"invalid name": {
+			app:     model.App{Project: "kube", Environment: "system", Name: "shop", Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}}},
+			wantErr: "namespace of the cluster's own",
+		},
+		"reserved volume storage": {
+			app: model.App{
+				Project: "acme", Environment: "prod", Name: "shop",
+				Containers:  []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}}},
+				VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: localStorageClass}},
+			},
+			wantErr: "reserved",
+		},
+		"invalid volume size": {
+			app: model.App{
+				Project: "acme", Environment: "prod", Name: "shop",
+				Containers:  []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}}},
+				VolumeSpecs: []model.VolumeSpec{{Name: "data", SizeRaw: "not-a-size"}},
+			},
+			wantErr: "volume size",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			checkErr := b.Check(tc.app)
+			_, _, objsErr := objectsOf(tc.app)
+			if tc.wantErr == "" {
+				if checkErr != nil || objsErr != nil {
+					t.Fatalf("Check=%v objectsOf=%v, want nil", checkErr, objsErr)
+				}
+				return
+			}
+			if checkErr == nil || !strings.Contains(checkErr.Error(), tc.wantErr) {
+				t.Errorf("Check = %v, want containing %q", checkErr, tc.wantErr)
+			}
+			if objsErr == nil || checkErr == nil || checkErr.Error() != objsErr.Error() {
+				t.Errorf("Check (%v) diverged from objectsOf (%v)", checkErr, objsErr)
+			}
+			onClusterErr := b.CheckOnCluster(t.Context(), tc.app)
+			if onClusterErr == nil || checkErr == nil || onClusterErr.Error() != checkErr.Error() {
+				t.Errorf("CheckOnCluster (%v) diverged from Check (%v)", onClusterErr, checkErr)
+			}
+			deployErr := b.Deploy(t.Context(), tc.app, nil)
+			if deployErr == nil || checkErr == nil || deployErr.Error() != checkErr.Error() {
+				t.Errorf("Deploy (%v) diverged from Check (%v)", deployErr, checkErr)
+			}
+		})
 	}
 }

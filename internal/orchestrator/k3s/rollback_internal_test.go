@@ -683,7 +683,7 @@ func (st *fakeClusterStore) syncDeploymentStatus(obj *unstructured.Unstructured)
 }
 
 func (st *fakeClusterStore) deploy(ctx context.Context, a *api, app model.App, tell func(orchestrator.Progress)) error {
-	space, own, err := parsed(app)
+	space, own, err := objectsOf(app)
 	if err != nil {
 		return err
 	}
@@ -1316,7 +1316,7 @@ func TestDeployLifecycleFollowsTheModel(t *testing.T) {
 				gotRecSet[line] = true
 			}
 		}
-		_, wantOwn, _ := parsed(want)
+		_, wantOwn, _ := objectsOf(want)
 		wantRecSet := map[string]bool{}
 		for _, o := range wantOwn {
 			wantRecSet[objectEntryOf(o).scopedKey()] = true

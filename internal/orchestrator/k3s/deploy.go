@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -36,7 +35,7 @@ func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	space, own, err := parsed(app)
+	space, own, err := objectsOf(app)
 	if err != nil {
 		return err
 	}
@@ -49,21 +48,6 @@ func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	}
 	_, err = a.plan(ctx, app, space, own, b.storageDrivers())
 	return causeIfEnded(ctx, err)
-}
-
-func parsed(app model.App, nodeIPs ...netip.Addr) (space *unstructured.Unstructured, own []*unstructured.Unstructured, err error) {
-	objs, err := objectsOf(app, nodeIPs...)
-	if err != nil {
-		return nil, nil, err
-	}
-	spaces, err := parse(objs.namespace)
-	if err != nil {
-		return nil, nil, err
-	}
-	if own, err = parse(objs.own); err != nil {
-		return nil, nil, err
-	}
-	return spaces[0], own, nil
 }
 
 type plan struct {
@@ -388,10 +372,7 @@ func causeIfEnded(ctx context.Context, err error) error {
 }
 
 func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
-	if err := checkNames(app); err != nil {
-		return err
-	}
-	if _, err := resolveAppVolumes(app); err != nil {
+	if _, err := validateApp(app); err != nil {
 		return err
 	}
 	a, err := b.connect(ctx)
@@ -443,7 +424,7 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}
-	space, own, err := parsed(app, nodeIPs...)
+	space, own, err := objectsOf(app, nodeIPs...)
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}

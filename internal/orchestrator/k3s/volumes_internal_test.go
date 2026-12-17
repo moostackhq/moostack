@@ -54,13 +54,9 @@ func TestObjectsOfEmitsExplicitStorageClassNameAndSizes(t *testing.T) {
 		},
 	}
 
-	objs, err := objectsOf(app)
+	_, parsedObjs, err := objectsOf(app)
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
-	}
-	parsedObjs, err := parse(objs.own)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
 	}
 
 	got := map[string]struct{ class, size string }{}
@@ -903,7 +899,7 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		space, own, err := parsed(app)
+		space, own, err := objectsOf(app)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1512,7 +1508,7 @@ func TestDeployOfflineResizeScalesDownWaitsDetachAndExpands(t *testing.T) {
 	a.rollbackBudget = 200 * time.Millisecond
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	space, own, err := parsed(app)
+	space, own, err := objectsOf(app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1991,7 +1987,7 @@ func TestDeployOfflineResizeSuspendsAndRestoresCronJobs(t *testing.T) {
 		}
 		a.pollInterval = 5 * time.Millisecond
 		a.rollbackBudget = 200 * time.Millisecond
-		space, own, err := parsed(app)
+		space, own, err := objectsOf(app)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2351,7 +2347,7 @@ func TestDeployOfflineResizeRecoveryUnsuspendsCronJob(t *testing.T) {
 	a.pollInterval = 5 * time.Millisecond
 	a.rollbackBudget = 200 * time.Millisecond
 
-	space, own, err := parsed(app)
+	space, own, err := objectsOf(app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2366,7 +2362,7 @@ func TestDeployOfflineResizeRecoveryUnsuspendsCronJob(t *testing.T) {
 	mu.Lock()
 	runNum = 2
 	mu.Unlock()
-	space2, own2, err := parsed(app)
+	space2, own2, err := objectsOf(app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2601,7 +2597,7 @@ func TestDeployOfflineResizeRollbackRestoresRemovedDeployment(t *testing.T) {
 	a.pollInterval = 5 * time.Millisecond
 	a.rollbackBudget = 200 * time.Millisecond
 
-	space, own, err := parsed(app)
+	space, own, err := objectsOf(app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2871,7 +2867,7 @@ func TestDeployOfflineResizeRefreshesNewlyBoundPVBeforeDetachAndExpansionWait(t 
 	a.pollInterval = 5 * time.Millisecond
 	a.rollbackBudget = 100 * time.Millisecond
 
-	space, own, err := parsed(app)
+	space, own, err := objectsOf(app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3138,7 +3134,7 @@ func TestDeployOfflineResizeIgnoresStaleFileSystemResizePending(t *testing.T) {
 		a.pollInterval = 5 * time.Millisecond
 		a.rollbackBudget = 100 * time.Millisecond
 
-		space, own, err := parsed(app)
+		space, own, err := objectsOf(app)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3438,7 +3434,7 @@ func TestDeployOfflineResizeRetriesConflictOnScaleDownAndCronSuspend(t *testing.
 	a.pollInterval = 5 * time.Millisecond
 	a.rollbackBudget = 100 * time.Millisecond
 
-	space, own, err := parsed(app)
+	space, own, err := objectsOf(app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3516,7 +3512,7 @@ func TestDeployVolumesOptionOverridesDefaultSizeAndBounds(t *testing.T) {
 	if resolved["data"] != "40Gi" {
 		t.Fatalf("resolvedSizes[data] = %q, want 40Gi", resolved["data"])
 	}
-	_, own, err := parsed(appDefault)
+	_, own, err := objectsOf(appDefault)
 	if err != nil {
 		t.Fatal(err)
 	}

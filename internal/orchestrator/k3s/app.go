@@ -1,7 +1,6 @@
 package k3s
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -12,15 +11,14 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
-	"go.yaml.in/yaml/v3"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -262,8 +260,15 @@ func (a *api) podsOf(ctx context.Context, app model.AppRef) ([]corev1.Pod, error
 }
 
 func (b *Backend) Check(app model.App) error {
-	_, err := objectsOf(app)
+	_, err := validateApp(app)
 	return err
+}
+
+func validateApp(app model.App) ([]resolvedVolume, error) {
+	if err := checkNames(app); err != nil {
+		return nil, err
+	}
+	return resolveAppVolumes(app)
 }
 
 func checkSecretKeys(env map[string]model.Value, field model.Field, target string) error {
@@ -329,27 +334,46 @@ func checkNames(app model.App) error {
 	return model.CheckDefaultHosts(app)
 }
 
-type objects struct {
-	namespace, own string
+func stringMap(m map[string]string) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 
-func objectsOf(app model.App, nodeIPs ...netip.Addr) (objects, error) {
-	if err := checkNames(app); err != nil {
-		return objects{}, err
+func stringSlice(s []string) []any {
+	out := make([]any, len(s))
+	for i, v := range s {
+		out[i] = v
 	}
-	var space, own strings.Builder
-	writeDoc(&space, map[string]any{
+	return out
+}
+
+func namespaceObject(app model.App) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
-		"metadata":   map[string]any{"name": namespace(app), "labels": appLabels(app.Ref())},
-	})
-	writeDoc(&own, networkPolicy(app.Ref(), nodeIPs))
+		"metadata": map[string]any{
+			"name":   namespace(app),
+			"labels": appLabelsAny(app.Ref()),
+		},
+	}}
+}
+
+func objectsOf(app model.App, nodeIPs ...netip.Addr) (*unstructured.Unstructured, []*unstructured.Unstructured, error) {
+	vols, err := validateApp(app)
+	if err != nil {
+		return nil, nil, err
+	}
+	space := namespaceObject(app)
+	own := []*unstructured.Unstructured{networkPolicy(app.Ref(), nodeIPs)}
 	containerSecrets := make(map[string]string, len(app.Containers))
 	for _, c := range app.Containers {
 		if data, hash := workloadSecretData(c.Env); hash != "" {
 			name := containerSecretName(c.Name, hash)
 			containerSecrets[c.Name] = name
-			writeDoc(&own, workloadSecret(app.Ref(), name, containerLabels(app.Ref(), c.Name), data))
+			own = append(own, workloadSecret(app.Ref(), name, containerLabels(app.Ref(), c.Name), data))
 		}
 	}
 	cronSecrets := make(map[string]string, len(app.Cron))
@@ -357,116 +381,31 @@ func objectsOf(app model.App, nodeIPs ...netip.Addr) (objects, error) {
 		if data, hash := workloadSecretData(cron.Env); hash != "" {
 			name := cronSecretName(cron.Name, hash)
 			cronSecrets[cron.Name] = name
-			writeDoc(&own, workloadSecret(app.Ref(), name, cronLabels(app.Ref(), cron.Name), data))
+			own = append(own, workloadSecret(app.Ref(), name, cronLabels(app.Ref(), cron.Name), data))
 		}
 	}
-	vols, err := resolveAppVolumes(app)
-	if err != nil {
-		return objects{}, err
-	}
 	for _, vol := range vols {
-		writeDoc(&own, claim(app, vol))
+		own = append(own, claim(app, vol))
 	}
 	ports := make(map[string]int, len(app.Containers))
 	for _, c := range app.Containers {
 		ports[c.Name] = c.Port
-		for _, d := range containerObjects(app, c, containerSecrets[c.Name]) {
-			writeDoc(&own, d)
-		}
+		own = append(own, containerObjects(app, c, containerSecrets[c.Name])...)
 	}
 	for _, cron := range app.Cron {
-		writeDoc(&own, cronObject(app, cron, cronSecrets[cron.Name]))
+		own = append(own, cronObject(app, cron, cronSecrets[cron.Name]))
 	}
 	routes := slices.Clone(app.Routes)
 	slices.SortFunc(routes, func(x, y model.Route) int { return cmp.Compare(x.Name, y.Name) })
 	for _, r := range routes {
 		paths := routeBackends(r, ports)
 		if !r.DefaultHost {
-			writeDoc(&own, customHostIngress(app.Ref(), r.Name, paths, r.Host))
+			own = append(own, customHostIngress(app.Ref(), r.Name, paths, r.Host))
 		} else if host := app.RouteHost(r); host != "" {
-			writeDoc(&own, defaultHostIngress(app.Ref(), r.Name, paths, host))
+			own = append(own, defaultHostIngress(app.Ref(), r.Name, paths, host))
 		}
 	}
-	return objects{namespace: space.String(), own: own.String()}, nil
-}
-
-func writeDoc(b *strings.Builder, v any) {
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(quoteTabNewlines(v)); err != nil {
-		panic(err)
-	}
-	if err := enc.Close(); err != nil {
-		panic(err)
-	}
-	b.WriteString("---\n")
-	b.Write(buf.Bytes())
-}
-
-func needsQuotedYAMLString(s string) bool {
-	return utf8.ValidString(s) && strings.Contains(s, "\t") && strings.Contains(s, "\n")
-}
-
-func yamlScalar(s string, quoteMerge bool) *yaml.Node {
-	if (quoteMerge && s == "<<") || needsQuotedYAMLString(s) {
-		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: s}
-	}
-	var n yaml.Node
-	if err := n.Encode(s); err != nil {
-		panic(err)
-	}
-	return &n
-}
-
-func quoteTabNewlines(v any) any {
-	switch x := v.(type) {
-	case string:
-		if needsQuotedYAMLString(x) {
-			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: x}
-		}
-		return x
-	case []string:
-		out := make([]any, len(x))
-		for i, s := range x {
-			out[i] = quoteTabNewlines(s)
-		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, item := range x {
-			out[i] = quoteTabNewlines(item)
-		}
-		return out
-	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = quoteTabNewlines(val)
-		}
-		return out
-	case map[string]string:
-		quoteKey := false
-		for k := range x {
-			if k == "<<" || needsQuotedYAMLString(k) {
-				quoteKey = true
-				break
-			}
-		}
-		if !quoteKey {
-			out := make(map[string]any, len(x))
-			for k, val := range x {
-				out[k] = quoteTabNewlines(val)
-			}
-			return out
-		}
-		m := &yaml.Node{Kind: yaml.MappingNode}
-		for _, k := range slices.Sorted(maps.Keys(x)) {
-			m.Content = append(m.Content, yamlScalar(k, true), yamlScalar(x[k], false))
-		}
-		return m
-	default:
-		return v
-	}
+	return space, own, nil
 }
 
 func namespace(app model.App) string { return namespaceOf(app.Ref()) }
@@ -515,12 +454,12 @@ func sameEnvPeer(app model.AppRef) map[string]any {
 	}
 }
 
-func networkPolicy(app model.AppRef, nodeIPs []netip.Addr) map[string]any {
+func networkPolicy(app model.AppRef, nodeIPs []netip.Addr) *unstructured.Unstructured {
 	except := []any{podCIDR.String(), serviceCIDR.String(), "169.254.0.0/16"}
 	for _, addr := range uniqueIPv4(nodeIPs) {
 		except = append(except, addr.String()+"/32")
 	}
-	return map[string]any{
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "networking.k8s.io/v1",
 		"kind":       "NetworkPolicy",
 		"metadata": map[string]any{
@@ -580,18 +519,18 @@ func networkPolicy(app model.AppRef, nodeIPs []netip.Addr) map[string]any {
 				},
 			},
 		},
-	}
+	}}
 }
 
-func workloadSecret(app model.AppRef, name string, labels, data map[string]string) map[string]any {
-	return map[string]any{
+func workloadSecret(app model.AppRef, name string, labels, data map[string]string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Secret",
-		"metadata":   map[string]any{"name": name, "namespace": namespaceOf(app), "labels": labels},
+		"metadata":   map[string]any{"name": name, "namespace": namespaceOf(app), "labels": stringMap(labels)},
 		"immutable":  true,
 		"type":       "Opaque",
-		"data":       data,
-	}
+		"data":       stringMap(data),
+	}}
 }
 
 type resolvedVolume struct {
@@ -663,17 +602,17 @@ func pvcStorageClass(pvc corev1.PersistentVolumeClaim) (string, bool) {
 	return sc, ok
 }
 
-func claim(app model.App, v resolvedVolume) any {
-	return map[string]any{
+func claim(app model.App, v resolvedVolume) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       claimKind,
-		"metadata":   map[string]any{"name": v.name, "namespace": namespace(app), "labels": appLabels(app.Ref())},
+		"metadata":   map[string]any{"name": v.name, "namespace": namespace(app), "labels": appLabelsAny(app.Ref())},
 		"spec": map[string]any{
-			"accessModes":      []string{"ReadWriteOnce"},
+			"accessModes":      []any{"ReadWriteOnce"},
 			"storageClassName": v.storageClass,
 			"resources":        map[string]any{"requests": map[string]any{"storage": v.sizeRaw}},
 		},
-	}
+	}}
 }
 
 func envVars(m map[string]model.Value, secretName string) []any {
@@ -702,21 +641,35 @@ func setSecurityContext(out map[string]any, u *model.User) {
 	out["securityContext"] = sc
 }
 
-func volumeSpecs(vs []model.Volume) (mounts, volumes []any) {
-	for _, v := range vs {
-		mounts = append(mounts, map[string]any{"name": v.Name, "mountPath": v.Path})
-		volumes = append(volumes, map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": v.Name}})
+func volumeMounts(vs []model.Volume) []any {
+	if len(vs) == 0 {
+		return nil
 	}
-	return mounts, volumes
+	mounts := make([]any, len(vs))
+	for i, v := range vs {
+		mounts[i] = map[string]any{"name": v.Name, "mountPath": v.Path}
+	}
+	return mounts
+}
+
+func podVolumes(vs []model.Volume) []any {
+	if len(vs) == 0 {
+		return nil
+	}
+	volumes := make([]any, len(vs))
+	for i, v := range vs {
+		volumes[i] = map[string]any{"name": v.Name, "persistentVolumeClaim": map[string]any{"claimName": v.Name}}
+	}
+	return volumes
 }
 
 func containerSpec(name, image string, run model.Command, fallbackUser *model.User, env map[string]model.Value, secretName string, mounts []any) map[string]any {
 	out := map[string]any{"name": name, "image": image}
 	if len(run.Entrypoint) > 0 {
-		out["command"] = run.Entrypoint
+		out["command"] = stringSlice(run.Entrypoint)
 	}
 	if len(run.Command) > 0 {
-		out["args"] = run.Command
+		out["args"] = stringSlice(run.Command)
 	}
 	setSecurityContext(out, cmp.Or(run.User, fallbackUser))
 	if e := envVars(env, secretName); len(e) > 0 {
@@ -728,72 +681,72 @@ func containerSpec(name, image string, run model.Command, fallbackUser *model.Us
 	return out
 }
 
-func containerObjects(app model.App, c model.Container, secretName string) []any {
+func containerObjects(app model.App, c model.Container, secretName string) []*unstructured.Unstructured {
 	labels := containerLabels(app.Ref(), c.Name)
 	selector := containerSelector(app.Name, c.Name)
 	meta := func() map[string]any {
-		return map[string]any{"name": c.Name, "namespace": namespace(app), "labels": labels}
+		return map[string]any{"name": c.Name, "namespace": namespace(app), "labels": stringMap(labels)}
 	}
-	mounts, volumes := volumeSpecs(c.Volumes)
-	var docs []any
-	container := containerSpec(c.Name, c.Image, model.Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, nil, c.Env, secretName, mounts)
+	volumes := podVolumes(c.Volumes)
+	var docs []*unstructured.Unstructured
+	container := containerSpec(c.Name, c.Image, model.Command{Entrypoint: c.Entrypoint, Command: c.Command, User: c.User}, nil, c.Env, secretName, volumeMounts(c.Volumes))
 	if c.Port != 0 {
-		container["ports"] = []any{map[string]any{"name": appPortName, "containerPort": c.Port}}
+		container["ports"] = []any{map[string]any{"name": appPortName, "containerPort": int64(c.Port)}}
 	}
 	if probe := readiness(app, c); probe != nil {
-		probe["periodSeconds"] = 2
+		probe["periodSeconds"] = int64(2)
 		container["readinessProbe"] = probe
 	}
 	pod := map[string]any{"automountServiceAccountToken": false, "enableServiceLinks": false, "containers": []any{container}}
 	if c.StopDelay > 0 {
-		container["lifecycle"] = map[string]any{"preStop": map[string]any{"sleep": map[string]any{"seconds": c.StopDelay}}}
-		pod["terminationGracePeriodSeconds"] = c.StopDelay + gracePeriod
+		container["lifecycle"] = map[string]any{"preStop": map[string]any{"sleep": map[string]any{"seconds": int64(c.StopDelay)}}}
+		pod["terminationGracePeriodSeconds"] = int64(c.StopDelay + gracePeriod)
 	}
 	if c.PreStart != nil {
-		pod["initContainers"] = []any{containerSpec(preStart, c.Image, *c.PreStart, c.User, c.Env, secretName, mounts)}
+		pod["initContainers"] = []any{containerSpec(preStart, c.Image, *c.PreStart, c.User, c.Env, secretName, volumeMounts(c.Volumes))}
 	}
 	if len(volumes) > 0 {
 		pod["volumes"] = volumes
 	}
-	podMeta := map[string]any{"labels": labels}
-	strategy := map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": 0, "maxSurge": 1}}
+	podMeta := map[string]any{"labels": stringMap(labels)}
+	strategy := map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": int64(0), "maxSurge": int64(1)}}
 	if c.Recreate() {
 		strategy = map[string]any{"type": "Recreate"}
 	}
-	docs = append(docs, map[string]any{
+	docs = append(docs, &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
 		"metadata":   meta(),
 		"spec": map[string]any{
-			"replicas":                c.Replicas,
-			"progressDeadlineSeconds": 300,
-			"selector":                map[string]any{"matchLabels": selector},
+			"replicas":                int64(c.Replicas),
+			"progressDeadlineSeconds": int64(300),
+			"selector":                map[string]any{"matchLabels": stringMap(selector)},
 			"strategy":                strategy,
 			"template": map[string]any{
 				"metadata": podMeta,
 				"spec":     pod,
 			},
 		},
-	})
+	}})
 	if c.Port == 0 {
 		return docs
 	}
-	docs = append(docs, map[string]any{
+	docs = append(docs, &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Service",
 		"metadata":   meta(),
 		"spec": map[string]any{
-			"selector": selector,
-			"ports":    []any{map[string]any{"name": servicePortName(c.Port), "port": c.Port, "targetPort": appPortName}},
+			"selector": stringMap(selector),
+			"ports":    []any{map[string]any{"name": servicePortName(c.Port), "port": int64(c.Port), "targetPort": appPortName}},
 		},
-	})
+	}})
 	return docs
 }
 
-func cronObject(app model.App, cron model.Cron, secretName string) map[string]any {
+func cronObject(app model.App, cron model.Cron, secretName string) *unstructured.Unstructured {
 	labels := cronLabels(app.Ref(), cron.Name)
-	mounts, volumes := volumeSpecs(cron.Volumes)
-	container := containerSpec(cron.Name, cron.Image, model.Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, nil, cron.Env, secretName, mounts)
+	volumes := podVolumes(cron.Volumes)
+	container := containerSpec(cron.Name, cron.Image, model.Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, nil, cron.Env, secretName, volumeMounts(cron.Volumes))
 	pod := map[string]any{
 		"restartPolicy":                "Never",
 		"automountServiceAccountToken": false,
@@ -803,23 +756,23 @@ func cronObject(app model.App, cron model.Cron, secretName string) map[string]an
 	if len(volumes) > 0 {
 		pod["volumes"] = volumes
 	}
-	return map[string]any{
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "CronJob",
-		"metadata":   map[string]any{"name": cron.Name, "namespace": namespace(app), "labels": labels},
+		"metadata":   map[string]any{"name": cron.Name, "namespace": namespace(app), "labels": stringMap(labels)},
 		"spec": map[string]any{
 			"schedule":          cron.Schedule,
 			"suspend":           false,
 			"concurrencyPolicy": "Forbid",
 			"jobTemplate": map[string]any{
-				"metadata": map[string]any{"labels": labels},
+				"metadata": map[string]any{"labels": stringMap(labels)},
 				"spec": map[string]any{"template": map[string]any{
-					"metadata": map[string]any{"labels": labels},
+					"metadata": map[string]any{"labels": stringMap(labels)},
 					"spec":     pod,
 				}},
 			},
 		},
-	}
+	}}
 }
 
 type routeBackend struct {
@@ -842,7 +795,7 @@ func routeBackends(r model.Route, ports map[string]int) []routeBackend {
 	return paths
 }
 
-func routeIngress(app model.AppRef, route, host, secret string, defaultHost bool, paths []routeBackend) map[string]any {
+func routeIngress(app model.AppRef, route, host, secret string, defaultHost bool, paths []routeBackend) *unstructured.Unstructured {
 	httpPaths := make([]any, len(paths))
 	for i, p := range paths {
 		httpPaths[i] = map[string]any{
@@ -851,7 +804,7 @@ func routeIngress(app model.AppRef, route, host, secret string, defaultHost bool
 			"backend":  map[string]any{"service": map[string]any{"name": p.Container, "port": map[string]any{"number": int64(p.Port)}}},
 		}
 	}
-	return map[string]any{
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "networking.k8s.io/v1",
 		"kind":       "Ingress",
 		"metadata": map[string]any{
@@ -868,21 +821,21 @@ func routeIngress(app model.AppRef, route, host, secret string, defaultHost bool
 				"http": map[string]any{"paths": httpPaths},
 			}},
 		},
-	}
+	}}
 }
 
-func customHostIngress(app model.AppRef, route string, paths []routeBackend, host string) map[string]any {
+func customHostIngress(app model.AppRef, route string, paths []routeBackend, host string) *unstructured.Unstructured {
 	return routeIngress(app, route, host, tlsSecret(route, host), false, paths)
 }
 
-func defaultHostIngress(app model.AppRef, route string, paths []routeBackend, host string) map[string]any {
+func defaultHostIngress(app model.AppRef, route string, paths []routeBackend, host string) *unstructured.Unstructured {
 	return routeIngress(app, route, host, defaultHostSecret(route), true, paths)
 }
 
 func readiness(app model.App, c model.Container) map[string]any {
 	switch h := c.Healthcheck; {
 	case h != nil && h.Path != "":
-		get := map[string]any{"path": h.Path, "port": c.Port}
+		get := map[string]any{"path": h.Path, "port": int64(c.Port)}
 		host := h.Host
 		if host == "" {
 			host = app.DefaultHealthcheckHost(c.Name)
@@ -892,9 +845,9 @@ func readiness(app model.App, c model.Container) map[string]any {
 		}
 		return map[string]any{"httpGet": get}
 	case h != nil:
-		return map[string]any{"exec": map[string]any{"command": h.Command}}
+		return map[string]any{"exec": map[string]any{"command": stringSlice(h.Command)}}
 	case c.Port != 0:
-		return map[string]any{"tcpSocket": map[string]any{"port": c.Port}}
+		return map[string]any{"tcpSocket": map[string]any{"port": int64(c.Port)}}
 	}
 	return nil
 }

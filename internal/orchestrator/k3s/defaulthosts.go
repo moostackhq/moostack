@@ -341,7 +341,7 @@ func (a *api) serveDefaultHosts(ctx context.Context, app model.AppRef, asking []
 	ns := namespaceOf(app)
 	ingresses := make([]*unstructured.Unstructured, len(asking))
 	for n, o := range asking {
-		ingresses[n] = &unstructured.Unstructured{Object: defaultHostIngress(app, o.route, o.paths, hosts[n])}
+		ingresses[n] = defaultHostIngress(app, o.route, o.paths, hosts[n])
 	}
 	entries := entriesOf(ingresses)
 	m, err := a.client.CoreV1().ConfigMaps(ns).Get(ctx, appStateName, metav1.GetOptions{})

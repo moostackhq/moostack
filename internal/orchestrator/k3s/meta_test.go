@@ -1,6 +1,8 @@
 package k3s
 
 import (
+	"errors"
+	"io"
 	"maps"
 	"net/netip"
 	"reflect"
@@ -14,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -100,16 +103,52 @@ var forbiddenSelectorKeys = map[string]bool{
 	"moostack.dev/system":       true,
 }
 
+func parseYAMLDocs(raw string) ([]*unstructured.Unstructured, error) {
+	var objs []*unstructured.Unstructured
+	dec := k8syaml.NewYAMLOrJSONDecoder(strings.NewReader(raw), 4096)
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(doc) > 0 {
+			objs = append(objs, &unstructured.Unstructured{Object: doc})
+		}
+	}
+	if len(objs) == 0 {
+		return nil, errors.New("expected non-empty YAML documents")
+	}
+	return objs, nil
+}
+
 func mustParseYAMLDocs(t *testing.T, raw string) []*unstructured.Unstructured {
 	t.Helper()
-	objs, err := parse(raw)
+	objs, err := parseYAMLDocs(raw)
 	if err != nil {
 		t.Fatalf("parse YAML: %v\n%s", err, raw)
 	}
-	if len(objs) == 0 {
-		t.Fatalf("expected non-empty YAML documents")
-	}
 	return objs
+}
+
+func TestParseYAMLDocsHarness(t *testing.T) {
+	t.Parallel()
+	objs, err := parseYAMLDocs("---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: a\n---\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: b\n")
+	if err != nil {
+		t.Fatalf("parseYAMLDocs: %v", err)
+	}
+	if len(objs) != 2 || objs[0].GetName() != "a" || objs[1].GetName() != "b" {
+		t.Fatalf("parseYAMLDocs = %v, want [a b]", objs)
+	}
+	if _, err := parseYAMLDocs(""); err == nil {
+		t.Error("parseYAMLDocs accepted empty input")
+	}
+	if _, err := parseYAMLDocs("a: [unterminated"); err == nil {
+		t.Error("parseYAMLDocs accepted invalid YAML")
+	}
 }
 
 func checkObjectName(t *testing.T, o *unstructured.Unstructured) {
@@ -452,11 +491,11 @@ func TestRenderedAppObjectsContractNormalAndMaxLength(t *testing.T) {
 	for name, app := range map[string]model.App{"normal": normalApp, "max-length": maxApp} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			raw, err := objectsOf(app, netip.MustParseAddr("10.0.0.1"))
+			space, own, err := objectsOf(app, netip.MustParseAddr("10.0.0.1"))
 			if err != nil {
 				t.Fatalf("objectsOf(%s): %v", name, err)
 			}
-			objs := append(mustParseYAMLDocs(t, raw.namespace), mustParseYAMLDocs(t, raw.own)...)
+			objs := append([]*unstructured.Unstructured{space}, own...)
 			objs = append(objs,
 				appStateObject(app, []objectEntry{{gk: schema.GroupKind{Group: "networking.k8s.io", Kind: "NetworkPolicy"}, namespace: namespace(app), name: appDefaultPolicyName}}, recordSnapshot{defaultHosts: defaultHostsJSON(app), hasLabel: true}),
 				appStateObject(app, []objectEntry{{gk: schema.GroupKind{Group: "networking.k8s.io", Kind: "NetworkPolicy"}, namespace: namespace(app), name: appDefaultPolicyName}}, recordSnapshot{}),

@@ -27,7 +27,6 @@ import (
 	"testing"
 	"time"
 
-	"go.yaml.in/yaml/v3"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -688,7 +687,7 @@ func TestStrategySwitchRecoversAfterCrashBeforeAsAppliedAndTakesOverForeignManag
 					t.Fatalf("Objects: %v", err)
 				}
 				var dep *unstructured.Unstructured
-				for _, o := range decode(t, own) {
+				for _, o := range own {
 					if o.GetKind() == "Deployment" {
 						dep = o
 						break
@@ -3914,44 +3913,19 @@ func FuzzTheIngressOfADefaultHost(f *testing.F) {
 			return
 		}
 		ref := model.AppRef{Project: "acme", Environment: "main", Name: app}
-		text := k3s.DefaultHostIngress(ref, route, route, port, host)
-		documents := yaml.NewDecoder(strings.NewReader(text))
-		var ingress struct {
-			Kind     string
-			Metadata struct {
-				Name, Namespace string
-				Labels          map[string]string
-				Annotations     map[string]string
-			}
-			Spec struct {
-				IngressClassName string `yaml:"ingressClassName"`
-				TLS              []struct {
-					Hosts      []string
-					SecretName string `yaml:"secretName"`
-				}
-				Rules []struct {
-					Host string
-					HTTP struct {
-						Paths []struct {
-							Path    string
-							Backend struct {
-								Service struct {
-									Name string
-									Port struct{ Number int }
-								}
-							}
-						}
-					}
-				}
-			}
+		obj := k3s.DefaultHostIngress(ref, route, route, port, host)
+		if copied := obj.DeepCopy(); !reflect.DeepEqual(copied, obj) {
+			t.Fatalf("DeepCopy of Ingress(%s/%s) diverged", app, route)
 		}
-		if err := documents.Decode(&ingress); err != nil {
-			t.Fatalf("the Ingress of %s's %s at %s isn't YAML: %v\n%s", app, route, host, err, text)
+		raw, err := obj.MarshalJSON()
+		if err != nil {
+			t.Fatalf("MarshalJSON of Ingress(%s/%s): %v", app, route, err)
 		}
-		if err := documents.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-			t.Fatalf("the Ingress of %s's %s at %s is followed by another document (%v):\n%s", app, route, host, err, text)
+		var ingress networkingv1.Ingress
+		if err := json.Unmarshal(raw, &ingress); err != nil {
+			t.Fatalf("unmarshaling Ingress of %s's %s at %s: %v\n%s", app, route, host, err, raw)
 		}
-		m, spec := ingress.Metadata, ingress.Spec
+		m, spec := ingress.ObjectMeta, ingress.Spec
 		if ingress.Kind != "Ingress" || m.Name != route || m.Namespace != "acme-main-"+app ||
 			!maps.Equal(m.Labels, map[string]string{
 				"app.kubernetes.io/managed-by": "moostack",
@@ -3962,10 +3936,10 @@ func FuzzTheIngressOfADefaultHost(f *testing.F) {
 				"moostack.dev/default-host":    "true",
 			}) ||
 			!maps.Equal(m.Annotations, map[string]string{"cert-manager.io/cluster-issuer": "default"}) ||
-			spec.IngressClassName != "traefik" || len(spec.TLS) != 1 || !slices.Equal(spec.TLS[0].Hosts, []string{host}) || spec.TLS[0].SecretName != "tls-"+route+"-default" ||
-			len(spec.Rules) != 1 || spec.Rules[0].Host != host || len(spec.Rules[0].HTTP.Paths) != 1 || spec.Rules[0].HTTP.Paths[0].Path != "/" ||
-			spec.Rules[0].HTTP.Paths[0].Backend.Service.Name != route || spec.Rules[0].HTTP.Paths[0].Backend.Service.Port.Number != port {
-			t.Fatalf("the Ingress of %s's %s at %s, port %d, reads back as %+v:\n%s", app, route, host, port, ingress, text)
+			spec.IngressClassName == nil || *spec.IngressClassName != "traefik" || len(spec.TLS) != 1 || !slices.Equal(spec.TLS[0].Hosts, []string{host}) || spec.TLS[0].SecretName != "tls-"+route+"-default" ||
+			len(spec.Rules) != 1 || spec.Rules[0].Host != host || spec.Rules[0].HTTP == nil || len(spec.Rules[0].HTTP.Paths) != 1 || spec.Rules[0].HTTP.Paths[0].Path != "/" ||
+			spec.Rules[0].HTTP.Paths[0].Backend.Service == nil || spec.Rules[0].HTTP.Paths[0].Backend.Service.Name != route || spec.Rules[0].HTTP.Paths[0].Backend.Service.Port.Number != int32(port) {
+			t.Fatalf("the Ingress of %s's %s at %s, port %d, reads back as %+v:\n%s", app, route, host, port, ingress, raw)
 		}
 	})
 }

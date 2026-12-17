@@ -822,7 +822,7 @@ func TestPlanAllowsDroppedTerminatingPVCAndRefusesTerminatingRecordOrPlannedObje
 				Project: "acme", Environment: "prod", Name: "shop",
 				Containers: []model.Container{{Name: "web", Image: "nginx:1", Replicas: 1}},
 			}
-			space, own, err := parsed(app)
+			space, own, err := objectsOf(app)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2081,9 +2081,9 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 			},
 		}},
 	}
-	_, own, err := parsed(app)
+	_, own, err := objectsOf(app)
 	if err != nil {
-		t.Fatalf("parsed: %v", err)
+		t.Fatalf("objectsOf: %v", err)
 	}
 	data, hash := workloadSecretData(app.Containers[0].Env)
 	secName := containerSecretName("web", hash)
@@ -2094,7 +2094,7 @@ func TestPutOwnImmutableSecret(t *testing.T) {
 		}
 	}
 	if wantObj == nil {
-		t.Fatalf("parsed(app) did not emit Secret/%s", secName)
+		t.Fatalf("objectsOf(app) did not emit Secret/%s", secName)
 	}
 	ns := namespace(app)
 	secPath := "/api/v1/namespaces/" + ns + "/secrets"

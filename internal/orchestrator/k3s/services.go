@@ -509,7 +509,7 @@ func (a *api) reconcileAppNetworkPolicies(ctx context.Context, added model.Node,
 	slices.SortFunc(refs, model.AppRef.Compare)
 	return each(ctx, len(refs), 16, func(ctx context.Context, i int) error {
 		ref := refs[i]
-		np := &unstructured.Unstructured{Object: networkPolicy(ref, nodeIPs)}
+		np := networkPolicy(ref, nodeIPs)
 		err := a.objects().putApp(ctx, ref, np)
 		if err == nil || apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") || errors.Is(err, errObjectTerminating) {
 			return nil

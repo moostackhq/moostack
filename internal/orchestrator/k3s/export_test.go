@@ -2,19 +2,18 @@ package k3s
 
 import (
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-func Objects(app model.App, nodeIPs ...netip.Addr) (namespace, own string, err error) {
-	o, err := objectsOf(app, nodeIPs...)
-	return o.namespace, o.own, err
+func Objects(app model.App, nodeIPs ...netip.Addr) (*unstructured.Unstructured, []*unstructured.Unstructured, error) {
+	return objectsOf(app, nodeIPs...)
 }
 
 func RollingOut(workload any) (string, error) {
@@ -92,10 +91,8 @@ func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) str
 
 func ConsoleHostObjects(host string) string { return consoleHostObjects(host) }
 
-func DefaultHostIngress(app model.AppRef, route, container string, port int, host string) string {
-	var doc strings.Builder
-	writeDoc(&doc, defaultHostIngress(app, route, []routeBackend{{Path: "/", Container: container, Port: port}}, host))
-	return doc.String()
+func DefaultHostIngress(app model.AppRef, route, container string, port int, host string) *unstructured.Unstructured {
+	return defaultHostIngress(app, route, []routeBackend{{Path: "/", Container: container, Port: port}}, host)
 }
 
 func RequestTimeout() time.Duration { return requestTimeout }
