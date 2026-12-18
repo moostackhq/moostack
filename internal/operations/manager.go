@@ -1,0 +1,511 @@
+package operations
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/store"
+)
+
+const (
+	defaultLeaseTTL          = 30 * time.Second
+	defaultHeartbeatInterval = 10 * time.Second
+	finishStoreTimeout       = 10 * time.Second
+	maxSubscribers           = 64
+)
+
+var (
+	ErrManagerClosed      = errors.New("operation manager is closed")
+	ErrTooManySubscribers = errors.New("too many concurrent operation subscribers")
+)
+
+type Option func(*Manager)
+
+func WithLeaseTTL(d time.Duration) Option {
+	return func(m *Manager) {
+		if d > 0 {
+			m.leaseTTL = d
+		}
+	}
+}
+
+func WithHeartbeatInterval(d time.Duration) Option {
+	return func(m *Manager) {
+		if d > 0 {
+			m.heartbeatInterval = d
+		}
+	}
+}
+
+func WithClock(fn func() time.Time) Option {
+	return func(m *Manager) {
+		if fn != nil {
+			m.now = fn
+		}
+	}
+}
+
+type StartRequest struct {
+	Kind             string
+	IdempotencyKey   string
+	ExpectedRevision *int64
+}
+
+type RunFunc func(ctx context.Context, op *Handle) error
+
+type subscriber struct {
+	notify chan struct{}
+}
+
+// Manager coordinates Moostack server's single cluster-wide mutation lock,
+// lease heartbeat renewal, durable operation log, crash recovery, and event
+// stream replay.
+type Manager struct {
+	store             store.Store
+	bootID            string
+	leaseTTL          time.Duration
+	heartbeatInterval time.Duration
+	now               func() time.Time
+
+	baseCtx    context.Context
+	cancelBase context.CancelFunc
+	lifeMu     sync.Mutex
+	closed     bool
+	wg         sync.WaitGroup
+
+	subMu    sync.Mutex
+	subCount int
+	subs     map[string]map[*subscriber]struct{}
+}
+
+func New(st store.Store, bootID string, opts ...Option) *Manager {
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	m := &Manager{
+		store:             st,
+		bootID:            bootID,
+		leaseTTL:          defaultLeaseTTL,
+		heartbeatInterval: defaultHeartbeatInterval,
+		now:               func() time.Time { return time.Now().UTC() },
+		baseCtx:           baseCtx,
+		cancelBase:        cancelBase,
+		subs:              map[string]map[*subscriber]struct{}{},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	if m.heartbeatInterval >= m.leaseTTL {
+		m.heartbeatInterval = max(m.leaseTTL/3, time.Millisecond)
+	}
+	return m
+}
+
+func (m *Manager) BootID() string {
+	return m.bootID
+}
+
+// Recover marks stale running operations from previous server boots as
+// interrupted and releases any dead lock left behind by a crash.
+func (m *Manager) Recover(ctx context.Context) (int, error) {
+	return m.store.RecoverInterruptedOperations(ctx, m.bootID, m.now())
+}
+
+// Start atomically validates ExpectedRevision, deduplicates on IdempotencyKey,
+// acquires the cluster-wide operation lock, and runs fn detached from ctx;
+// cancelling ctx does not cancel fn.
+func (m *Manager) Start(ctx context.Context, req StartRequest, fn RunFunc) (store.Operation, bool, error) {
+	if fn == nil {
+		return store.Operation{}, false, errors.New("operation runner is required")
+	}
+	if req.Kind == "" {
+		return store.Operation{}, false, errors.New("operation kind is required")
+	}
+	if ctx.Err() != nil {
+		return store.Operation{}, false, context.Cause(ctx)
+	}
+
+	m.lifeMu.Lock()
+	if m.closed {
+		m.lifeMu.Unlock()
+		return store.Operation{}, false, ErrManagerClosed
+	}
+	m.wg.Add(1)
+	m.lifeMu.Unlock()
+
+	opID := "op_" + randomHex(8)
+	res, err := m.store.StartOperation(ctx, store.StartOperationParams{
+		ID:               opID,
+		IdempotencyKey:   req.IdempotencyKey,
+		Kind:             req.Kind,
+		BootID:           m.bootID,
+		ExpectedRevision: req.ExpectedRevision,
+		Now:              m.now(),
+		LeaseTTL:         m.leaseTTL,
+	})
+	if err != nil {
+		m.wg.Done()
+		return store.Operation{}, false, err
+	}
+	if res.InterruptedOperationID != "" {
+		m.broadcast(res.InterruptedOperationID)
+	}
+	if res.Deduplicated {
+		m.wg.Done()
+		return res.Operation, true, nil
+	}
+
+	go m.runOperation(res.Operation, res.Lock, fn)
+	return res.Operation, false, nil
+}
+
+func (m *Manager) runOperation(op store.Operation, lock store.OperationLock, fn RunFunc) {
+	defer m.wg.Done()
+
+	lostCh := make(chan struct{})
+	var loseOnce sync.Once
+	opCtx, cancelOp := context.WithCancelCause(orchestrator.WithLock(m.baseCtx, lostCh))
+	defer cancelOp(nil)
+
+	loseLock := func() {
+		loseOnce.Do(func() {
+			close(lostCh)
+			cancelOp(orchestrator.ErrLockLost)
+		})
+	}
+
+	hbStop := make(chan struct{})
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		m.heartbeatLoop(op.ID, lock.ExpiresAt, hbStop, loseLock)
+	}()
+
+	handle := &Handle{
+		mgr: m,
+		id:  op.ID,
+	}
+
+	var runErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				runErr = fmt.Errorf("operation panicked: %v", r)
+			}
+		}()
+		runErr = fn(opCtx, handle)
+	}()
+
+	close(hbStop)
+	<-hbDone
+
+	finalStatus := store.OpSucceeded
+	finalErr := ""
+	switch {
+	case orchestrator.IsLockLost(opCtx, runErr):
+		finalStatus = store.OpFailed
+		finalErr = orchestrator.ErrLockLost.Error()
+	case runErr != nil && m.baseCtx.Err() != nil && errors.Is(runErr, context.Canceled):
+		finalStatus = store.OpInterrupted
+		finalErr = "server shutting down"
+	case runErr != nil:
+		finalStatus = store.OpFailed
+		finalErr = runErr.Error()
+	}
+
+	finishCtx, cancelFinish := context.WithTimeout(context.Background(), finishStoreTimeout)
+	defer cancelFinish()
+
+	stages := handle.snapshotStages()
+	_ = m.store.FinishOperation(finishCtx, op.ID, m.bootID, finalStatus, finalErr, stages, m.now())
+	m.broadcast(op.ID)
+}
+
+func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, stop <-chan struct{}, loseLock func()) {
+	ticker := time.NewTicker(m.heartbeatInterval)
+	defer ticker.Stop()
+
+	hbCtx, cancelHB := context.WithCancel(context.Background())
+	defer cancelHB()
+	go func() {
+		select {
+		case <-stop:
+			cancelHB()
+		case <-hbCtx.Done():
+		}
+	}()
+
+	expiryTimer := time.NewTimer(max(expiresAt.Sub(m.now()), 0))
+	defer expiryTimer.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-expiryTimer.C:
+			if !expiresAt.After(m.now()) {
+				loseLock()
+				return
+			}
+			expiryTimer.Reset(max(expiresAt.Sub(m.now()), time.Millisecond))
+		case <-ticker.C:
+			rem := expiresAt.Sub(m.now())
+			if rem <= 0 {
+				loseLock()
+				return
+			}
+			renewTimeout := min(m.heartbeatInterval, 5*time.Second, rem)
+			renewCtx, cancel := context.WithTimeout(hbCtx, renewTimeout)
+			updated, err := m.store.RenewOperationLock(renewCtx, opID, m.bootID, m.now(), m.leaseTTL)
+			cancel()
+			if errors.Is(err, store.ErrLockNotOwned) {
+				loseLock()
+				return
+			}
+			if err == nil {
+				expiresAt = updated.ExpiresAt
+				if !expiryTimer.Stop() {
+					select {
+					case <-expiryTimer.C:
+					default:
+					}
+				}
+				expiryTimer.Reset(max(expiresAt.Sub(m.now()), time.Millisecond))
+			} else if !expiresAt.After(m.now()) {
+				loseLock()
+				return
+			}
+		}
+	}
+}
+
+func (m *Manager) Get(ctx context.Context, id string) (store.Operation, error) {
+	return m.store.GetOperation(ctx, id)
+}
+
+func (m *Manager) List(ctx context.Context, limit int) ([]store.Operation, error) {
+	return m.store.ListOperations(ctx, limit)
+}
+
+// Subscribe replays persisted operation events with seq > afterSeq and streams
+// live updates until the operation reaches a terminal state or ctx is cancelled.
+// Cancelling ctx detaches the subscriber without affecting the running operation.
+func (m *Manager) Subscribe(ctx context.Context, opID string, afterSeq int64) (<-chan store.OperationEvent, func(), error) {
+	if _, err := m.store.GetOperation(ctx, opID); err != nil {
+		return nil, nil, err
+	}
+	m.lifeMu.Lock()
+	if m.closed {
+		m.lifeMu.Unlock()
+		return nil, nil, ErrManagerClosed
+	}
+	m.wg.Add(1)
+	m.lifeMu.Unlock()
+
+	sub := &subscriber{notify: make(chan struct{}, 1)}
+	if !m.addSubscriber(opID, sub) {
+		m.wg.Done()
+		return nil, nil, ErrTooManySubscribers
+	}
+
+	subCtx, cancelSub := context.WithCancel(ctx)
+	stopOnBase := context.AfterFunc(m.baseCtx, cancelSub)
+	out := make(chan store.OperationEvent, 16)
+
+	go func() {
+		defer m.wg.Done()
+		defer stopOnBase()
+		defer cancelSub()
+		defer close(out)
+		defer m.removeSubscriber(opID, sub)
+
+		cursor := afterSeq
+		for {
+			events, err := m.store.ListOperationEvents(subCtx, opID, cursor)
+			if err != nil {
+				return
+			}
+			for _, ev := range events {
+				cursor = ev.Seq
+				select {
+				case out <- ev:
+				case <-subCtx.Done():
+					return
+				}
+			}
+
+			op, err := m.store.GetOperation(subCtx, opID)
+			if err != nil {
+				return
+			}
+			if op.Status.Terminal() {
+				// Drain any events written before the terminal status update.
+				tail, err := m.store.ListOperationEvents(subCtx, opID, cursor)
+				if err == nil {
+					for _, ev := range tail {
+						select {
+						case out <- ev:
+						case <-subCtx.Done():
+							return
+						}
+					}
+				}
+				return
+			}
+
+			select {
+			case <-sub.notify:
+			case <-subCtx.Done():
+				return
+			}
+		}
+	}()
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(cancelSub)
+	}
+	return out, unsub, nil
+}
+
+func (m *Manager) Shutdown(ctx context.Context) {
+	m.lifeMu.Lock()
+	m.closed = true
+	m.lifeMu.Unlock()
+
+	m.cancelBase()
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (m *Manager) addSubscriber(opID string, sub *subscriber) bool {
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	if m.subCount >= maxSubscribers {
+		return false
+	}
+	if m.subs[opID] == nil {
+		m.subs[opID] = map[*subscriber]struct{}{}
+	}
+	m.subs[opID][sub] = struct{}{}
+	m.subCount++
+	return true
+}
+
+func (m *Manager) removeSubscriber(opID string, sub *subscriber) {
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	if set := m.subs[opID]; set != nil {
+		if _, ok := set[sub]; ok {
+			delete(set, sub)
+			m.subCount--
+		}
+		if len(set) == 0 {
+			delete(m.subs, opID)
+		}
+	}
+}
+
+func (m *Manager) broadcast(opID string) {
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	for sub := range m.subs[opID] {
+		select {
+		case sub.notify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Handle is passed to a running operation to persist events and stage checkpoints.
+type Handle struct {
+	mgr    *Manager
+	id     string
+	mu     sync.Mutex
+	stages []store.OperationStage
+}
+
+func (h *Handle) ID() string {
+	return h.id
+}
+
+func (h *Handle) Emit(ctx context.Context, eventType string, payload any) error {
+	raw := "{}"
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("encoding operation event payload: %w", err)
+		}
+		raw = string(b)
+	}
+	_, err := h.mgr.store.AppendOperationEvent(ctx, store.OperationEvent{
+		OperationID: h.id,
+		Type:        eventType,
+		PayloadJSON: raw,
+		CreatedAt:   h.mgr.now(),
+	})
+	if err != nil {
+		return err
+	}
+	h.mgr.broadcast(h.id)
+	return nil
+}
+
+func (h *Handle) Checkpoint(ctx context.Context, stage store.OperationStage) error {
+	now := h.mgr.now()
+	if stage.UpdatedAt.IsZero() {
+		stage.UpdatedAt = now
+	}
+	h.mu.Lock()
+	next := make([]store.OperationStage, len(h.stages))
+	copy(next, h.stages)
+	updated := false
+	for i := range next {
+		if next[i].Name == stage.Name && next[i].Target == stage.Target {
+			next[i] = stage
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		next = append(next, stage)
+	}
+	if err := h.mgr.store.UpdateOperationStages(ctx, h.id, next, now); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	h.stages = next
+	h.mu.Unlock()
+	return h.Emit(ctx, "stage", stage)
+}
+
+func (h *Handle) snapshotStages() []store.OperationStage {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.stages) == 0 {
+		return nil
+	}
+	out := make([]store.OperationStage, len(h.stages))
+	copy(out, h.stages)
+	return out
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}

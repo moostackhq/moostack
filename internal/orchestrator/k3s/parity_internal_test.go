@@ -968,6 +968,7 @@ func TestWaitBootstrapReadyWaitsForNamespaceWebhookCABundleAndCRDs(t *testing.T)
 		hasMWC       atomic.Bool
 		hasCMCRDs    atomic.Bool
 		hasTrfCRDs   atomic.Bool
+		hasVAPs      atomic.Bool
 		transient500 atomic.Int32
 		apisHits     atomic.Int32
 	)
@@ -1070,6 +1071,26 @@ func TestWaitBootstrapReadyWaitsForNamespaceWebhookCABundleAndCRDs(t *testing.T)
 					ClientConfig: admissionregistrationv1.WebhookClientConfig{CABundle: ca},
 				}},
 			})
+		case "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies":
+			list := admissionregistrationv1.ValidatingAdmissionPolicyList{}
+			if hasVAPs.Load() {
+				for _, n := range day0VAPNames() {
+					list.Items = append(list.Items, admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{Name: n},
+					})
+				}
+			}
+			writeJSON(w, 200, list)
+		case "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings":
+			list := admissionregistrationv1.ValidatingAdmissionPolicyBindingList{}
+			if hasVAPs.Load() {
+				for _, n := range day0VAPNames() {
+					list.Items = append(list.Items, admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{Name: n},
+					})
+				}
+			}
+			writeJSON(w, 200, list)
 		default:
 			writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
 		}
@@ -1087,8 +1108,9 @@ func TestWaitBootstrapReadyWaitsForNamespaceWebhookCABundleAndCRDs(t *testing.T)
 	if err != nil {
 		t.Fatalf("bootstrapMissing(empty): %v", err)
 	}
-	if len(missing) != 7 {
-		t.Fatalf("bootstrapMissing(empty) = %v (len %d), want 7", missing, len(missing))
+	wantEmpty := 7 + 2*len(day0VAPNames())
+	if len(missing) != wantEmpty {
+		t.Fatalf("bootstrapMissing(empty) = %v (len %d), want %d", missing, len(missing), wantEmpty)
 	}
 	if hits := apisHits.Load(); hits > 2 {
 		t.Errorf("discovery /apis called %d times in one poll, want <= 2 (initial + 1 reset)", hits)
@@ -1145,6 +1167,14 @@ func TestWaitBootstrapReadyWaitsForNamespaceWebhookCABundleAndCRDs(t *testing.T)
 	}
 
 	hasMWC.Store(true)
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("waitBootstrapReady returned prematurely while Day-0 VAPs absent: %v", err)
+	default:
+	}
+
+	hasVAPs.Store(true)
 	select {
 	case err := <-done:
 		if err != nil {
@@ -1299,6 +1329,26 @@ func TestAddNodeControlPlaneBootstrapOrderAndRollback(t *testing.T) {
 				return
 			}
 			writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("clusterissuers"), defaultIssuerName).Status())
+		case r.URL.Path == "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies":
+			list := admissionregistrationv1.ValidatingAdmissionPolicyList{}
+			if ready.Load() {
+				for _, n := range day0VAPNames() {
+					list.Items = append(list.Items, admissionregistrationv1.ValidatingAdmissionPolicy{
+						ObjectMeta: metav1.ObjectMeta{Name: n},
+					})
+				}
+			}
+			writeJSON(w, 200, list)
+		case r.URL.Path == "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings":
+			list := admissionregistrationv1.ValidatingAdmissionPolicyBindingList{}
+			if ready.Load() {
+				for _, n := range day0VAPNames() {
+					list.Items = append(list.Items, admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+						ObjectMeta: metav1.ObjectMeta{Name: n},
+					})
+				}
+			}
+			writeJSON(w, 200, list)
 		default:
 			writeJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
 		}

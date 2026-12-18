@@ -51,6 +51,9 @@ func (a *api) find(ctx context.Context, app model.AppRef) (string, error) {
 }
 
 func (b *Backend) Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}

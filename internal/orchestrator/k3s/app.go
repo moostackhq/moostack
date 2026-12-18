@@ -361,19 +361,19 @@ func namespaceObject(app model.App) *unstructured.Unstructured {
 	}}
 }
 
-func serverExecRoleBinding(ref model.AppRef) *unstructured.Unstructured {
+func serverAppRoleBinding(ref model.AppRef) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "rbac.authorization.k8s.io/v1",
 		"kind":       "RoleBinding",
 		"metadata": map[string]any{
-			"name":      serverExecRoleBindingName,
+			"name":      serverAppRoleBindingName,
 			"namespace": namespaceOf(ref),
 			"labels":    appLabelsAny(ref),
 		},
 		"roleRef": map[string]any{
 			"apiGroup": "rbac.authorization.k8s.io",
 			"kind":     "ClusterRole",
-			"name":     appExecClusterRoleName,
+			"name":     appManagerClusterRoleName,
 		},
 		"subjects": []any{
 			map[string]any{
@@ -393,7 +393,7 @@ func objectsOf(app model.App, nodeIPs ...netip.Addr) (*unstructured.Unstructured
 	space := namespaceObject(app)
 	own := []*unstructured.Unstructured{
 		networkPolicy(app.Ref(), nodeIPs),
-		serverExecRoleBinding(app.Ref()),
+		serverAppRoleBinding(app.Ref()),
 	}
 	containerSecrets := make(map[string]string, len(app.Containers))
 	for _, c := range app.Containers {

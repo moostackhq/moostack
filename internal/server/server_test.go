@@ -838,6 +838,9 @@ func FuzzAPIUnauthenticatedRejected(f *testing.F) {
 	f.Add("/api/v1/cluster/status")
 	f.Add("/api/v1/auth/tokens")
 	f.Add("/api/v1/apps/acme/prod/web/logs")
+	f.Add("/api/v1/operations")
+	f.Add("/api/v1/operations/op_1")
+	f.Add("/api/v1/operations/op_1/events")
 	f.Fuzz(func(t *testing.T, path string) {
 		if !strings.HasPrefix(path, "/api/v1/") || path == "/api/v1/healthz" || path == "/api/v1/auth/login" || strings.ContainsAny(path, "\r\n ") {
 			return

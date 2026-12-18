@@ -28,6 +28,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -243,6 +244,8 @@ func serveConsoleDiscoveryAndApply(w http.ResponseWriter, r *http.Request) bool 
 		fmt.Fprint(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[
 			{"name":"apps","versions":[{"groupVersion":"apps/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apps/v1","version":"v1"}},
 			{"name":"rbac.authorization.k8s.io","versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}},
+			{"name":"admissionregistration.k8s.io","versions":[{"groupVersion":"admissionregistration.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"admissionregistration.k8s.io/v1","version":"v1"}},
+			{"name":"networking.k8s.io","versions":[{"groupVersion":"networking.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"networking.k8s.io/v1","version":"v1"}},
 			{"name":"traefik.io","versions":[{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}],"preferredVersion":{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}}
 		]}`)
 		return true
@@ -261,7 +264,20 @@ func serveConsoleDiscoveryAndApply(w http.ResponseWriter, r *http.Request) bool 
 	case "/apis/rbac.authorization.k8s.io/v1":
 		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"rbac.authorization.k8s.io/v1","resources":[
 			{"name":"clusterroles","namespaced":false,"kind":"ClusterRole"},
-			{"name":"clusterrolebindings","namespaced":false,"kind":"ClusterRoleBinding"}
+			{"name":"clusterrolebindings","namespaced":false,"kind":"ClusterRoleBinding"},
+			{"name":"roles","namespaced":true,"kind":"Role"},
+			{"name":"rolebindings","namespaced":true,"kind":"RoleBinding"}
+		]}`)
+		return true
+	case "/apis/admissionregistration.k8s.io/v1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"admissionregistration.k8s.io/v1","resources":[
+			{"name":"validatingadmissionpolicies","namespaced":false,"kind":"ValidatingAdmissionPolicy"},
+			{"name":"validatingadmissionpolicybindings","namespaced":false,"kind":"ValidatingAdmissionPolicyBinding"}
+		]}`)
+		return true
+	case "/apis/networking.k8s.io/v1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"networking.k8s.io/v1","resources":[
+			{"name":"networkpolicies","namespaced":true,"kind":"NetworkPolicy"}
 		]}`)
 		return true
 	case "/apis/traefik.io/v1alpha1":
@@ -271,12 +287,15 @@ func serveConsoleDiscoveryAndApply(w http.ResponseWriter, r *http.Request) bool 
 		return true
 	case "/api/v1/namespaces/moostack-system/serviceaccounts/server",
 		"/api/v1/namespaces/moostack-system/persistentvolumeclaims/server-data",
-		"/apis/rbac.authorization.k8s.io/v1/clusterroles/server",
-		"/apis/rbac.authorization.k8s.io/v1/clusterroles/moostack-app-exec",
-		"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/server",
 		"/api/v1/namespaces/moostack-system/services/server",
+		"/apis/networking.k8s.io/v1/namespaces/moostack-system/networkpolicies/server",
 		"/apis/traefik.io/v1alpha1/namespaces/moostack-system/ingressroutes/server":
 		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Object","metadata":{"name":"server","uid":"u1","resourceVersion":"1"}}`)
+		return true
+	}
+	if strings.HasPrefix(r.URL.Path, "/apis/rbac.authorization.k8s.io/v1/") ||
+		strings.HasPrefix(r.URL.Path, "/apis/admissionregistration.k8s.io/v1/") {
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Object","metadata":{"name":"ok","uid":"u1","resourceVersion":"1"}}`)
 		return true
 	}
 	return false
@@ -704,6 +723,9 @@ func (h apiHost) Run(ctx context.Context, cmd string, stdin io.Reader) (string, 
 	if cmd == "cat /etc/rancher/k3s/k3s.yaml" {
 		return h.kubeconfig, nil
 	}
+	if strings.Contains(cmd, "moostack-permissions.yaml") {
+		return k3s.PermissionObjects(), nil
+	}
 	return h.host.Run(ctx, cmd, stdin)
 }
 
@@ -1045,6 +1067,32 @@ func TestBackfillAppExecAccessScopesPodsExecToAppNamespacesOnly(t *testing.T) {
 		cleared(t, nsObj.Name)
 	}
 
+	// Seed legacy RoleBinding/moostack-server-exec to verify migration to moostack-server.
+	if _, err := admin.RbacV1().RoleBindings(appNS).Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "moostack-server-exec",
+			Namespace: appNS,
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "moostack",
+				"moostack.dev/project":         "acme",
+				"moostack.dev/environment":     "prod",
+				"moostack.dev/app":             id,
+			},
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: "rbac.authorization.k8s.io",
+			Kind:     "ClusterRole",
+			Name:     "moostack-app-exec",
+		},
+		Subjects: []rbacv1.Subject{{
+			Kind:      "ServiceAccount",
+			Name:      "server",
+			Namespace: "moostack-system",
+		}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating legacy RoleBinding/moostack-server-exec: %v", err)
+	}
+
 	b, err := k3s.New(adminConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -1067,18 +1115,21 @@ func TestBackfillAppExecAccessScopesPodsExecToAppNamespacesOnly(t *testing.T) {
 		t.Errorf("ClusterState after backfill AppExecAccessIncomplete = true, want false")
 	}
 
-	rb, err := admin.RbacV1().RoleBindings(appNS).Get(ctx, "moostack-server-exec", metav1.GetOptions{})
+	rb, err := admin.RbacV1().RoleBindings(appNS).Get(ctx, "moostack-server", metav1.GetOptions{})
 	if err != nil {
-		t.Fatalf("app RoleBinding/moostack-server-exec missing: %v", err)
+		t.Fatalf("app RoleBinding/moostack-server missing: %v", err)
 	}
-	if rb.RoleRef.Kind != "ClusterRole" || rb.RoleRef.Name != "moostack-app-exec" {
-		t.Errorf("RoleRef = %+v, want ClusterRole/moostack-app-exec", rb.RoleRef)
+	if rb.RoleRef.Kind != "ClusterRole" || rb.RoleRef.Name != "moostack-app-manager" {
+		t.Errorf("RoleRef = %+v, want ClusterRole/moostack-app-manager", rb.RoleRef)
 	}
 	if len(rb.Subjects) != 1 || rb.Subjects[0].Kind != "ServiceAccount" || rb.Subjects[0].Name != "server" || rb.Subjects[0].Namespace != "moostack-system" {
 		t.Errorf("Subjects = %+v, want ServiceAccount moostack-system/server", rb.Subjects)
 	}
+	if _, err := admin.RbacV1().RoleBindings(appNS).Get(ctx, "moostack-server-exec", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("legacy RoleBinding/moostack-server-exec was not removed after migration: %v", err)
+	}
 	for _, nonApp := range []string{otherNS, partialNS} {
-		if _, err := admin.RbacV1().RoleBindings(nonApp).Get(ctx, "moostack-server-exec", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		if _, err := admin.RbacV1().RoleBindings(nonApp).Get(ctx, "moostack-server", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Errorf("non-app namespace %s unexpectedly received RoleBinding: %v", nonApp, err)
 		}
 	}

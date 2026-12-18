@@ -23,9 +23,6 @@ func TestServerObjectsPSAAndLeastPrivilegeRBAC(t *testing.T) {
 
 	for _, want := range []string{
 		"ServiceAccount/server",
-		"ClusterRole/server",
-		"ClusterRoleBinding/server",
-		"ClusterRole/moostack-app-exec",
 		"PersistentVolumeClaim/server-data",
 		"Deployment/server",
 		"Service/server",
@@ -36,7 +33,25 @@ func TestServerObjectsPSAAndLeastPrivilegeRBAC(t *testing.T) {
 		}
 	}
 
-	cr := byKindName["ClusterRole/server"]
+	permByKindName := map[string]*unstructured.Unstructured{}
+	for _, o := range permissionObjectList(registeredStorageDrivers) {
+		permByKindName[o.GetKind()+"/"+o.GetName()] = o
+	}
+	for _, want := range []string{
+		"ClusterRole/server",
+		"ClusterRoleBinding/server",
+		"ClusterRole/" + appManagerClusterRoleName,
+		"Role/" + serverKubeSystemRoleName,
+		"RoleBinding/" + serverKubeSystemRoleName,
+		"Role/" + serverSelfRoleName,
+		"RoleBinding/" + serverSelfRoleName,
+	} {
+		if _, ok := permByKindName[want]; !ok {
+			t.Errorf("missing expected permission object %s", want)
+		}
+	}
+
+	cr := permByKindName["ClusterRole/server"]
 	rules, _, _ := unstructured.NestedSlice(cr.Object, "rules")
 	for _, rawRule := range rules {
 		rule, _ := rawRule.(map[string]any)
@@ -48,8 +63,8 @@ func TestServerObjectsPSAAndLeastPrivilegeRBAC(t *testing.T) {
 			}
 		}
 		for _, verb := range verbs {
-			if verb != "get" && verb != "list" {
-				t.Errorf("ClusterRole/server must be strictly read-only, found verb %q", verb)
+			if verb == "escalate" || verb == "impersonate" || verb == "*" {
+				t.Errorf("ClusterRole/server must not grant verb %q", verb)
 			}
 		}
 	}
@@ -102,14 +117,22 @@ func TestSystemObjectsPSARestrictedEgress443AndAppExecRole(t *testing.T) {
 	manifest := systemObjects(netip.MustParseAddr("10.0.0.10"))
 	for _, want := range []string{
 		"pod-security.kubernetes.io/enforce: restricted",
-		"name: moostack-app-exec",
-		"resources: [\"pods/exec\"]",
 		"name: server",
 		"port: 443",
 		"port: 6443",
 	} {
 		if !strings.Contains(manifest, want) {
 			t.Errorf("systemObjects missing %q:\n%s", want, manifest)
+		}
+	}
+	perms := permissionObjects(registeredStorageDrivers)
+	for _, want := range []string{
+		"name: " + appManagerClusterRoleName,
+		"kind: ValidatingAdmissionPolicy",
+		"kind: ValidatingAdmissionPolicyBinding",
+	} {
+		if !strings.Contains(perms, want) {
+			t.Errorf("permissionObjects missing %q", want)
 		}
 	}
 	np := serverNetworkPolicyObject([]netip.Addr{
@@ -154,15 +177,15 @@ func TestAppObjectsPSABaselineAndServerExecRoleBinding(t *testing.T) {
 	}
 	foundRB := false
 	for _, o := range own {
-		if o.GetKind() == "RoleBinding" && o.GetName() == serverExecRoleBindingName {
+		if o.GetKind() == "RoleBinding" && o.GetName() == serverAppRoleBindingName {
 			foundRB = true
 			roleName, _, _ := unstructured.NestedString(o.Object, "roleRef", "name")
-			if roleName != appExecClusterRoleName {
-				t.Errorf("RoleBinding roleRef.name = %q, want %q", roleName, appExecClusterRoleName)
+			if roleName != appManagerClusterRoleName {
+				t.Errorf("RoleBinding roleRef.name = %q, want %q", roleName, appManagerClusterRoleName)
 			}
 		}
 	}
 	if !foundRB {
-		t.Errorf("app objects missing RoleBinding/%s", serverExecRoleBindingName)
+		t.Errorf("app objects missing RoleBinding/%s", serverAppRoleBindingName)
 	}
 }

@@ -85,6 +85,10 @@ func SystemObjects(controlPlane netip.Addr) string {
 	return systemObjects(controlPlane)
 }
 
+func PermissionObjects() string {
+	return permissionObjects(registeredStorageDrivers)
+}
+
 func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) []*unstructured.Unstructured {
 	return addressObjectList(c.acmeConfig(), controlPlane, others)
 }

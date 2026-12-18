@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -193,8 +192,7 @@ func consoleBackend(t *testing.T) *k3s.Backend {
 	t.Helper()
 	ctx := context.Background()
 	name := unique("console-sa")
-	manifest := marshalGoldenYAML(t, k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console:1"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
-	parsed := consoleClusterRoleRules(t, manifest)
+	parsed := consoleClusterRoleRules(t, k3s.PermissionObjects())
 	rules := make([]rbacv1.PolicyRule, len(parsed))
 	for i, r := range parsed {
 		rules[i] = rbacv1.PolicyRule{
@@ -341,9 +339,10 @@ func createAppNamespace(t *testing.T, ref model.AppRef) string {
 	t.Helper()
 	name := nsOf(ref)
 	labels := map[string]string{
-		"moostack.dev/project":     ref.Project,
-		"moostack.dev/environment": ref.Environment,
-		appLabel:                   ref.Name,
+		"moostack.dev/project":              ref.Project,
+		"moostack.dev/environment":          ref.Environment,
+		appLabel:                            ref.Name,
+		"pod-security.kubernetes.io/enforce": "baseline",
 	}
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
 	if _, err := admin.CoreV1().Namespaces().Create(context.Background(), ns, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -1248,8 +1247,7 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 	t.Parallel()
 	ctx := context.Background()
 	name := unique("console-rbac")
-	manifest := marshalGoldenYAML(t, k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console:1"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
-	parsed := consoleClusterRoleRules(t, manifest)
+	parsed := consoleClusterRoleRules(t, k3s.PermissionObjects())
 	rules := make([]rbacv1.PolicyRule, len(parsed))
 	for i, r := range parsed {
 		rules[i] = rbacv1.PolicyRule{
@@ -1376,37 +1374,26 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 			t.Errorf("server account %s %s/%s (subresource %q): allowed=%t, want %t", a.verb, a.group, a.resource, a.subresource, sar.Status.Allowed, want)
 		}
 	}
-	getAndListed := []struct{ group, resource string }{
+	readOnlyClusterWide := []struct{ group, resource string }{
 		{"", "pods"},
-		{"", "namespaces"},
 		{"", "configmaps"},
 		{"", "persistentvolumes"},
 		{"", "persistentvolumeclaims"},
+		{"", "replicationcontrollers"},
 		{"apps", "deployments"},
 		{"apps", "replicasets"},
 		{"apps", "statefulsets"},
 		{"apps", "daemonsets"},
-		{"storage.k8s.io", "storageclasses"},
-		{"storage.k8s.io", "csidrivers"},
-		{"storage.k8s.io", "volumeattachments"},
-	}
-	for _, r := range getAndListed {
-		check(access{"get", r.group, r.resource, ""}, true)
-		check(access{"list", r.group, r.resource, ""}, true)
-		for _, verb := range []string{"watch", "create", "update", "patch", "delete", "deletecollection"} {
-			check(access{verb, r.group, r.resource, ""}, false)
-		}
-	}
-	listOnly := []struct{ group, resource string }{
-		{"", "replicationcontrollers"},
-		{"", "nodes"},
 		{"batch", "cronjobs"},
 		{"batch", "jobs"},
 		{"networking.k8s.io", "ingresses"},
+		{"storage.k8s.io", "volumeattachments"},
 	}
-	for _, r := range listOnly {
+	for _, r := range readOnlyClusterWide {
+		check(access{"get", r.group, r.resource, ""}, true)
 		check(access{"list", r.group, r.resource, ""}, true)
-		for _, verb := range []string{"get", "watch", "create", "update", "patch", "delete", "deletecollection"} {
+		check(access{"watch", r.group, r.resource, ""}, true)
+		for _, verb := range []string{"create", "update", "patch", "delete", "deletecollection"} {
 			check(access{verb, r.group, r.resource, ""}, false)
 		}
 	}
@@ -1418,8 +1405,6 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 		{"create", "", "pods", "log"},
 		{"list", "", "secrets", ""},
 		{"get", "", "secrets", ""},
-		{"list", "", "events", ""},
-		{"list", "", "services", ""},
 		{"list", "", "serviceaccounts", ""},
 		{"create", "", "serviceaccounts", "token"},
 		{"create", "", "pods", "exec"},
@@ -1429,10 +1414,14 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 		{"create", "", "pods", "portforward"},
 		{"get", "", "pods", "portforward"},
 		{"patch", "apps", "deployments", "scale"},
-		{"list", "rbac.authorization.k8s.io", "clusterrolebindings", ""},
+		{"create", "rbac.authorization.k8s.io", "clusterroles", ""},
+		{"patch", "rbac.authorization.k8s.io", "clusterroles", ""},
+		{"delete", "rbac.authorization.k8s.io", "clusterroles", ""},
+		{"create", "admissionregistration.k8s.io", "validatingadmissionpolicies", ""},
+		{"delete", "admissionregistration.k8s.io", "validatingadmissionpolicies", ""},
+		{"delete", "admissionregistration.k8s.io", "validatingadmissionpolicybindings", ""},
 		{"list", "acme.cert-manager.io", "challenges", ""},
 		{"get", "acme.cert-manager.io", "challenges", ""},
-		{"list", "cert-manager.io", "certificates", ""},
 		{"*", "*", "*", ""},
 	} {
 		check(d, false)

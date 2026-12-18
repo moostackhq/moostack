@@ -17,6 +17,7 @@ import (
 	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/console"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/operations"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/store"
 )
@@ -104,6 +105,10 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/logs", s.requireAuth(s.handleAppLogs))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/exec", s.requireAuth(s.handleAppExec))
 
+	apiMux.HandleFunc("GET /api/v1/operations", s.requireAuth(s.handleListOperations))
+	apiMux.HandleFunc("GET /api/v1/operations/{id}", s.requireAuth(s.handleGetOperation))
+	apiMux.HandleFunc("GET /api/v1/operations/{id}/events", s.requireAuth(s.handleOperationEvents))
+
 	s.mux.Handle("/api/", http.NewCrossOriginProtection().Handler(apiMux))
 
 	return s
@@ -150,6 +155,11 @@ func (s *Server) Serve(ctx context.Context, web, tokenSocket net.Listener) error
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	opsDone := make(chan struct{})
+	go func() {
+		defer close(opsDone)
+		s.service.Shutdown(shutdown)
+	}()
 	if httpSrv.Shutdown(shutdown) != nil {
 		_ = httpSrv.Close()
 	}
@@ -158,6 +168,7 @@ func (s *Server) Serve(ctx context.Context, web, tokenSocket net.Listener) error
 	go func() {
 		s.activeExec.Wait()
 		s.tokenServer.Wait()
+		<-opsDone
 		close(drained)
 	}()
 	select {
@@ -454,6 +465,125 @@ func (s *Server) handleAppDetail(w http.ResponseWriter, r *http.Request, _ auth.
 		return
 	}
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleListOperations(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 200 {
+			writeAPIError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer between 1 and 200")
+			return
+		}
+		limit = v
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	ops, err := s.service.ListOperations(ctx, limit)
+	if err != nil {
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "listing operations", "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not list operations")
+		return
+	}
+	if ops == nil {
+		ops = []store.Operation{}
+	}
+	writeJSON(w, http.StatusOK, ops)
+}
+
+func (s *Server) handleGetOperation(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "operation id is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	op, err := s.service.GetOperation(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "operation not found")
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "reading operation", "id", id, "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not read operation")
+		return
+	}
+	writeJSON(w, http.StatusOK, op)
+}
+
+func (s *Server) handleOperationEvents(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "operation id is required")
+		return
+	}
+	var afterSeq int64
+	rawAfter := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if rawAfter == "" {
+		rawAfter = strings.TrimSpace(r.URL.Query().Get("after"))
+	}
+	if rawAfter != "" {
+		v, err := strconv.ParseInt(rawAfter, 10, 64)
+		if err != nil || v < 0 {
+			writeAPIError(w, http.StatusBadRequest, "invalid_after", "Last-Event-ID / after must be a non-negative integer")
+			return
+		}
+		afterSeq = v
+	}
+
+	events, unsub, err := s.service.SubscribeOperation(r.Context(), id, afterSeq)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "operation not found")
+			return
+		}
+		if errors.Is(err, operations.ErrTooManySubscribers) {
+			writeAPIError(w, http.StatusTooManyRequests, "too_many_requests", "too many concurrent event subscribers")
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(r.Context(), "subscribing to operation events", "id", id, "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not stream operation events")
+		return
+	}
+	defer unsub()
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_ = rc.Flush()
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, sanitizeSSE(ev.Type), sanitizeSSE(ev.PayloadJSON)); err != nil {
+				return
+			}
+			_ = rc.Flush()
+		case <-keepalive.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			_ = rc.Flush()
+		case <-r.Context().Done():
+			return
+		}
+	}
 }
 
 func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

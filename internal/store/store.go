@@ -5,18 +5,45 @@ import (
 	"crypto/sha256"
 	"errors"
 	"time"
+
+	"github.com/moostackhq/moostack/internal/model"
 )
 
 var (
-	ErrNotFound      = errors.New("not found")
-	ErrAlreadyExists = errors.New("already exists")
-	ErrConflict      = errors.New("conflict")
+	ErrNotFound            = errors.New("not found")
+	ErrAlreadyExists       = errors.New("already exists")
+	ErrConflict            = errors.New("conflict")
+	ErrRevisionMismatch    = errors.New("cluster revision mismatch")
+	ErrLockHeld            = errors.New("operation lock held")
+	ErrLockNotOwned        = errors.New("operation lock not owned")
+	ErrIdempotencyConflict = errors.New("idempotency key used for a different operation kind")
+	ErrOperationNotRunning = errors.New("operation is not running")
 )
 
 const (
 	TokenKindAPI = "api"
 	TokenKindSSH = "ssh"
 )
+
+type NodeStatus string
+
+const (
+	NodeStatusActive           NodeStatus = "active"
+	NodeStatusPendingUninstall NodeStatus = "pending-uninstall"
+)
+
+type OperationStatus string
+
+const (
+	OpRunning     OperationStatus = "running"
+	OpSucceeded   OperationStatus = "succeeded"
+	OpFailed      OperationStatus = "failed"
+	OpInterrupted OperationStatus = "interrupted"
+)
+
+func (s OperationStatus) Terminal() bool {
+	return s == OpSucceeded || s == OpFailed || s == OpInterrupted
+}
 
 type Credential struct {
 	ID           string
@@ -51,6 +78,111 @@ type ClusterMeta struct {
 	UpdatedAt time.Time
 }
 
+type EngineSpec struct {
+	Type    string `json:"type"`
+	Version string `json:"version"`
+}
+
+type ClusterStorageBackend struct {
+	Name    string            `json:"name"`
+	Options map[string]string `json:"options,omitempty"`
+}
+
+type ClusterStorageProvider struct {
+	Name     string                  `json:"name"`
+	Version  string                  `json:"version,omitempty"`
+	Options  map[string]string       `json:"options,omitempty"`
+	Backends []ClusterStorageBackend `json:"backends,omitempty"`
+}
+
+type ClusterStorage struct {
+	Default   string                   `json:"default,omitempty"`
+	Providers []ClusterStorageProvider `json:"providers,omitempty"`
+}
+
+// ClusterRecord holds the authoritative cluster specification and monotonic
+// revision persisted in the state store.
+type ClusterRecord struct {
+	Engine     EngineSpec        `json:"engine"`
+	Components map[string]string `json:"components,omitempty"`
+	Storage    ClusterStorage    `json:"storage"`
+	ACME       model.ACMEConfig  `json:"acme"`
+	Domain     string            `json:"domain,omitempty"`
+	Revision   int64             `json:"cluster_revision"`
+	UpdatedAt  time.Time         `json:"updated_at"`
+}
+
+// NodeRecord holds a cluster node's persisted facts, public SSH host key,
+// optional SSH target (omitted for pull-joined workers), and lifecycle status.
+type NodeRecord struct {
+	Name           string     `json:"name"`
+	ControlPlane   bool       `json:"control_plane"`
+	Target         string     `json:"target,omitempty"`
+	HostKey        string     `json:"host_key,omitempty"`
+	PrivateAddress string     `json:"private_address"`
+	Interface      string     `json:"interface,omitempty"`
+	PublicAddress  string     `json:"public_address,omitempty"`
+	Architecture   string     `json:"architecture,omitempty"`
+	MemoryMiB      int        `json:"memory_mib"`
+	Status         NodeStatus `json:"status"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+type OperationStage struct {
+	Name         string    `json:"name"`
+	Target       string    `json:"target,omitempty"`
+	Status       string    `json:"status"`
+	Checkpointed bool      `json:"checkpointed,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type Operation struct {
+	ID              string           `json:"id"`
+	IdempotencyKey  string           `json:"idempotency_key,omitempty"`
+	Kind            string           `json:"kind"`
+	Status          OperationStatus  `json:"status"`
+	BootID          string           `json:"boot_id"`
+	ClusterRevision int64            `json:"cluster_revision"`
+	Stages          []OperationStage `json:"stages,omitempty"`
+	Error           string           `json:"error,omitempty"`
+	CreatedAt       time.Time        `json:"created_at"`
+	UpdatedAt       time.Time        `json:"updated_at"`
+	FinishedAt      *time.Time       `json:"finished_at,omitempty"`
+}
+
+type OperationLock struct {
+	OperationID string    `json:"operation_id"`
+	BootID      string    `json:"boot_id"`
+	AcquiredAt  time.Time `json:"acquired_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+type OperationEvent struct {
+	Seq         int64     `json:"seq"`
+	OperationID string    `json:"operation_id"`
+	Type        string    `json:"type"`
+	PayloadJSON string    `json:"payload_json"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type StartOperationParams struct {
+	ID               string
+	IdempotencyKey   string
+	Kind             string
+	BootID           string
+	ExpectedRevision *int64
+	Now              time.Time
+	LeaseTTL         time.Duration
+}
+
+type StartOperationResult struct {
+	Operation              Operation
+	Deduplicated           bool
+	Lock                   OperationLock
+	InterruptedOperationID string
+}
+
 type Store interface {
 	Close() error
 	Ping(ctx context.Context) error
@@ -77,4 +209,25 @@ type Store interface {
 	GetClusterMeta(ctx context.Context, key string) (ClusterMeta, error)
 	SetClusterMeta(ctx context.Context, key, value string, now time.Time) error
 	ListClusterMeta(ctx context.Context) ([]ClusterMeta, error)
+
+	GetClusterState(ctx context.Context) (ClusterRecord, error)
+	PutClusterState(ctx context.Context, rec ClusterRecord, expectedRevision int64) (ClusterRecord, error)
+
+	UpsertNode(ctx context.Context, node NodeRecord) error
+	GetNode(ctx context.Context, name string) (NodeRecord, error)
+	ListNodes(ctx context.Context) ([]NodeRecord, error)
+	DeleteNode(ctx context.Context, name string) error
+
+	StartOperation(ctx context.Context, params StartOperationParams) (StartOperationResult, error)
+	RenewOperationLock(ctx context.Context, opID, bootID string, now time.Time, leaseTTL time.Duration) (OperationLock, error)
+	ReleaseOperationLock(ctx context.Context, opID, bootID string) error
+	GetOperationLock(ctx context.Context) (OperationLock, error)
+	GetOperation(ctx context.Context, id string) (Operation, error)
+	GetOperationByIdempotencyKey(ctx context.Context, key string) (Operation, error)
+	ListOperations(ctx context.Context, limit int) ([]Operation, error)
+	UpdateOperationStages(ctx context.Context, id string, stages []OperationStage, now time.Time) error
+	FinishOperation(ctx context.Context, id, bootID string, status OperationStatus, opErr string, stages []OperationStage, now time.Time) error
+	AppendOperationEvent(ctx context.Context, ev OperationEvent) (OperationEvent, error)
+	ListOperationEvents(ctx context.Context, opID string, afterSeq int64) ([]OperationEvent, error)
+	RecoverInterruptedOperations(ctx context.Context, newBootID string, now time.Time) (int, error)
 }

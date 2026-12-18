@@ -31,6 +31,12 @@ var allowlistedUpstreamNames = map[string]bool{
 	"ClusterRoleBinding/metrics-server:system:auth-delegator": true,
 	"ClusterRole/moostack-app-exec":                           true,
 	"RoleBinding/moostack-server-exec":                        true,
+	"ClusterRole/moostack-app-manager":                        true,
+	"RoleBinding/moostack-server":                             true,
+	"Role/moostack-server-kube-system":                        true,
+	"RoleBinding/moostack-server-kube-system":                 true,
+	"Role/moostack-server-self":                               true,
+	"RoleBinding/moostack-server-self":                        true,
 	"ClusterRoleBinding/system:metrics-server":                true,
 }
 
@@ -170,7 +176,10 @@ func checkObjectName(t *testing.T, o *unstructured.Unstructured) {
 	if !pureKebabCase.MatchString(name) {
 		t.Errorf("%s name %q is not pure lowercase kebab-case", kind, name)
 	}
-	if strings.HasPrefix(name, "moostack-") && !(kind == "Namespace" && name == "moostack-system") {
+	if strings.HasPrefix(name, "moostack-") &&
+		!(kind == "Namespace" && name == "moostack-system") &&
+		kind != "ValidatingAdmissionPolicy" &&
+		kind != "ValidatingAdmissionPolicyBinding" {
 		t.Errorf("%s name %q repeats product prefix moostack-", kind, name)
 	}
 	switch kind {
@@ -552,6 +561,7 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 
 	var objs []*unstructured.Unstructured
 	objs = append(objs, mustParseYAMLDocs(t, systemObjects(cp))...)
+	objs = append(objs, mustParseYAMLDocs(t, permissionObjects(registeredStorageDrivers))...)
 	objs = append(objs, consoleObjectList(model.ConsoleSpec{
 		Version: "v0.1.0",
 		Image:   "ghcr.io/moostackhq/console:v0.1.0",
@@ -706,13 +716,22 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 
 	wantObjects := []string{
 		"/Namespace/moostack-system",
-		"/ClusterRole/moostack-app-exec",
+		"/ClusterRole/moostack-app-manager",
+		"/ClusterRole/hcloud-csi-controller",
+		"/ClusterRole/system:metrics-server",
+		"/ClusterRole/system:aggregated-metrics-reader",
 		"moostack-system/NetworkPolicy/default-deny",
 		"moostack-system/NetworkPolicy/server",
 		"moostack-system/NetworkPolicy/http01-solver",
 		"moostack-system/ServiceAccount/server",
 		"/ClusterRole/server",
 		"/ClusterRoleBinding/server",
+		"kube-system/Role/moostack-server-kube-system",
+		"kube-system/RoleBinding/moostack-server-kube-system",
+		"moostack-system/Role/moostack-server-self",
+		"moostack-system/RoleBinding/moostack-server-self",
+		"/ValidatingAdmissionPolicy/moostack-server-namespaces",
+		"/ValidatingAdmissionPolicyBinding/moostack-server-namespaces",
 		"moostack-system/PersistentVolumeClaim/server-data",
 		"moostack-system/Deployment/server",
 		"moostack-system/Service/server",
@@ -944,6 +963,7 @@ func TestUninstallScriptCleansAllAutoDeployManifests(t *testing.T) {
 	script := uninstallScript(controlPlaneRole)
 	want := []string{
 		"/var/lib/rancher/k3s/server/manifests/moostack-system.yaml",
+		"/var/lib/rancher/k3s/server/manifests/moostack-permissions.yaml",
 		"/var/lib/rancher/k3s/server/manifests/moostack-traefik-config.yaml",
 		"/var/lib/rancher/k3s/server/manifests/moostack-cert-manager.yaml",
 	}

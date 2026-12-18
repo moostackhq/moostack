@@ -125,6 +125,12 @@ func newAPI(config *rest.Config) (*api, error) {
 		return nil, errors.New("cluster REST config is nil")
 	}
 	config = rest.CopyConfig(config)
+	if config.QPS == 0 {
+		config.QPS = 50
+	}
+	if config.Burst == 0 {
+		config.Burst = 100
+	}
 	config.WarningHandler = rest.NoWarnings{}
 	client, err := kubernetes.NewForConfig(config)
 	if err != nil {

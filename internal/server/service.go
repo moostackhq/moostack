@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/operations"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/store"
 )
@@ -26,12 +29,61 @@ type Cluster interface {
 type Service struct {
 	cluster Cluster
 	store   store.Store
+	ops     *operations.Manager
 }
 
 var _ orchestrator.Reader = (*Service)(nil)
 
 func NewService(cluster Cluster, st store.Store) *Service {
-	return &Service{cluster: cluster, store: st}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return NewServiceWithBootID(cluster, st, hex.EncodeToString(b[:]))
+}
+
+func NewServiceWithBootID(cluster Cluster, st store.Store, bootID string) *Service {
+	var ops *operations.Manager
+	if st != nil {
+		ops = operations.New(st, bootID)
+	}
+	return &Service{cluster: cluster, store: st, ops: ops}
+}
+
+func (s *Service) Operations() *operations.Manager {
+	return s.ops
+}
+
+func (s *Service) RecoverOperations(ctx context.Context) (int, error) {
+	if s.ops == nil {
+		return 0, nil
+	}
+	return s.ops.Recover(ctx)
+}
+
+func (s *Service) ListOperations(ctx context.Context, limit int) ([]store.Operation, error) {
+	if s.ops == nil {
+		return nil, nil
+	}
+	return s.ops.List(ctx, limit)
+}
+
+func (s *Service) GetOperation(ctx context.Context, id string) (store.Operation, error) {
+	if s.ops == nil {
+		return store.Operation{}, store.ErrNotFound
+	}
+	return s.ops.Get(ctx, id)
+}
+
+func (s *Service) SubscribeOperation(ctx context.Context, id string, afterSeq int64) (<-chan store.OperationEvent, func(), error) {
+	if s.ops == nil {
+		return nil, nil, store.ErrNotFound
+	}
+	return s.ops.Subscribe(ctx, id, afterSeq)
+}
+
+func (s *Service) Shutdown(ctx context.Context) {
+	if s.ops != nil {
+		s.ops.Shutdown(ctx)
+	}
 }
 
 type ClusterStatusResponse struct {

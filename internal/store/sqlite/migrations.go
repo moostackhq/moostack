@@ -45,4 +45,67 @@ CREATE TABLE IF NOT EXISTS cluster_meta (
 );
 `,
 	},
+	{
+		version: 2,
+		sql: `
+CREATE TABLE IF NOT EXISTS cluster_state (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	engine_json TEXT NOT NULL DEFAULT '{}',
+	components_json TEXT NOT NULL DEFAULT '{}',
+	storage_json TEXT NOT NULL DEFAULT '{}',
+	acme_json TEXT NOT NULL DEFAULT '{}',
+	domain TEXT NOT NULL DEFAULT '',
+	cluster_revision INTEGER NOT NULL DEFAULT 0 CHECK (cluster_revision >= 0),
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+	name TEXT PRIMARY KEY,
+	control_plane INTEGER NOT NULL CHECK (control_plane IN (0, 1)),
+	target TEXT NOT NULL DEFAULT '',
+	host_key TEXT NOT NULL DEFAULT '',
+	private_address TEXT NOT NULL,
+	interface TEXT NOT NULL DEFAULT '',
+	public_address TEXT NOT NULL DEFAULT '',
+	architecture TEXT NOT NULL DEFAULT '',
+	memory_mib INTEGER NOT NULL DEFAULT 0 CHECK (memory_mib >= 0),
+	status TEXT NOT NULL CHECK (status IN ('active', 'pending-uninstall')),
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operation_lock (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	operation_id TEXT NOT NULL,
+	boot_id TEXT NOT NULL,
+	acquired_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operations (
+	id TEXT PRIMARY KEY,
+	idempotency_key TEXT UNIQUE,
+	kind TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'interrupted')),
+	boot_id TEXT NOT NULL,
+	cluster_revision INTEGER NOT NULL DEFAULT 0,
+	stages_json TEXT NOT NULL DEFAULT '[]',
+	error TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_operations_status ON operations(status);
+CREATE INDEX IF NOT EXISTS idx_operations_created_at ON operations(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS operation_events (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE,
+	event_type TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_operation_events_op_id ON operation_events(operation_id, id);
+`,
+	},
 }

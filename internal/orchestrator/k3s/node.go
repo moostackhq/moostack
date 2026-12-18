@@ -456,6 +456,7 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 	if n.ControlPlane {
 		files = append(files,
 			file{autoDeployFile(manifestSystem), systemObjects(n.PrivateAddress)},
+			file{autoDeployFile(manifestPermissions), permissionObjects(registeredStorageDrivers)},
 			file{autoDeployFile(manifestTraefikConfig), traefikConfig()},
 			file{autoDeployFile(manifestCertManager), certManager(c.CertManagerVersion)},
 		)

@@ -155,6 +155,10 @@ func kindToResource(kind string) string {
 		return "csidrivers"
 	case "VolumeAttachment":
 		return "volumeattachments"
+	case "ValidatingAdmissionPolicy":
+		return "validatingadmissionpolicies"
+	case "ValidatingAdmissionPolicyBinding":
+		return "validatingadmissionpolicybindings"
 	default:
 		return strings.ToLower(kind) + "s"
 	}
@@ -186,6 +190,7 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1":
 		io.WriteString(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[
 			{"name":"nodes","namespaced":false,"kind":"Node","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"namespaces","namespaced":false,"kind":"Namespace","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"serviceaccounts","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"services","namespaced":true,"kind":"Service","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"configmaps","namespaced":true,"kind":"ConfigMap","verbs":["get","list","create","update","patch","delete"]},
@@ -202,8 +207,24 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			{"name":"apiregistration.k8s.io","versions":[{"groupVersion":"apiregistration.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apiregistration.k8s.io/v1","version":"v1"}},
 			{"name":"cert-manager.io","versions":[{"groupVersion":"cert-manager.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"cert-manager.io/v1","version":"v1"}},
 			{"name":"storage.k8s.io","versions":[{"groupVersion":"storage.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"storage.k8s.io/v1","version":"v1"}},
-			{"name":"traefik.io","versions":[{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}],"preferredVersion":{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}}
+			{"name":"traefik.io","versions":[{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}],"preferredVersion":{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}},
+			{"name":"networking.k8s.io","versions":[{"groupVersion":"networking.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"networking.k8s.io/v1","version":"v1"}},
+			{"name":"admissionregistration.k8s.io","versions":[{"groupVersion":"admissionregistration.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"admissionregistration.k8s.io/v1","version":"v1"}}
 		]}`)
+		return
+	case "/apis/networking.k8s.io/v1":
+		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"networking.k8s.io/v1","resources":[
+			{"name":"networkpolicies","namespaced":true,"kind":"NetworkPolicy","verbs":["get","list","create","update","patch","delete"]}
+		]}`)
+		return
+	case "/apis/admissionregistration.k8s.io/v1":
+		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"admissionregistration.k8s.io/v1","resources":[
+			{"name":"validatingadmissionpolicies","namespaced":false,"kind":"ValidatingAdmissionPolicy","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"validatingadmissionpolicybindings","namespaced":false,"kind":"ValidatingAdmissionPolicyBinding","verbs":["get","list","create","update","patch","delete"]}
+		]}`)
+		return
+	case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", "/apis/authorization.k8s.io/v1/subjectaccessreviews":
+		io.WriteString(w, `{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","status":{"allowed":true}}`)
 		return
 	case "/apis/apps/v1":
 		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"apps/v1","resources":[
@@ -223,6 +244,7 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"rbac.authorization.k8s.io/v1","resources":[
 			{"name":"clusterroles","namespaced":false,"kind":"ClusterRole","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"clusterrolebindings","namespaced":false,"kind":"ClusterRoleBinding","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"roles","namespaced":true,"kind":"Role","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"rolebindings","namespaced":true,"kind":"RoleBinding","verbs":["get","list","create","update","patch","delete"]}
 		]}`)
 		return
@@ -574,8 +596,6 @@ func TestMetricsServerObjectsSpecHardeningAndFlags(t *testing.T) {
 	objs := metricsServerObjects(testMetricsServerVersion)
 	wantKinds := []string{
 		"ServiceAccount/kube-system/metrics-server",
-		"ClusterRole//system:aggregated-metrics-reader",
-		"ClusterRole//system:metrics-server",
 		"RoleBinding/kube-system/metrics-server-auth-reader",
 		"ClusterRoleBinding//metrics-server:system:auth-delegator",
 		"ClusterRoleBinding//system:metrics-server",
@@ -842,8 +862,8 @@ func TestReconcileFeaturesDisableDeletesAPIServiceFirstAndWaitsUntilGone(t *test
 	}
 
 	deletes := s.deletes()
-	if len(deletes) < 9 {
-		t.Fatalf("expected >= 9 deleted objects, got %d: %v", len(deletes), deletes)
+	if len(deletes) < 7 {
+		t.Fatalf("expected >= 7 deleted objects, got %d: %v", len(deletes), deletes)
 	}
 	if deletes[0] != apiKey {
 		t.Errorf("first deleted object = %q, want APIService %q", deletes[0], apiKey)
@@ -1445,7 +1465,8 @@ func TestReconcileFeaturesCrashPointsRecoverCleanly(t *testing.T) {
 		return 0, nil, false
 	}
 
-	for failAt := 1; failAt <= 11; failAt++ {
+	wantEnableApplies := len(metricsServerObjects("v0.8.0")) + 2
+	for failAt := 1; failAt <= wantEnableApplies; failAt++ {
 		s, b := newFakeClusterServer(t)
 		s.onGet = readyOnGet
 		applies := 0
@@ -1470,7 +1491,8 @@ func TestReconcileFeaturesCrashPointsRecoverCleanly(t *testing.T) {
 		}
 	}
 
-	for failAt := 1; failAt <= 10; failAt++ {
+	wantDisableDeletes := len(metricsServerObjects("v0.8.0")) + 1
+	for failAt := 1; failAt <= wantDisableDeletes; failAt++ {
 		s, b := newFakeClusterServer(t)
 		s.onGet = readyOnGet
 		if err := b.ReconcileFeatures(t.Context(), testMetricsFeatures(true), nil); err != nil {

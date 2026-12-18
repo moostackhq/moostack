@@ -41,6 +41,11 @@ const (
 	serverDataSize            = "1Gi"
 	appExecClusterRoleName    = "moostack-app-exec"
 	serverExecRoleBindingName = "moostack-server-exec"
+	appManagerClusterRoleName = "moostack-app-manager"
+	serverAppRoleBindingName  = "moostack-server"
+	serverKubeSystemRoleName  = "moostack-server-kube-system"
+	serverSelfRoleName        = "moostack-server-self"
+	serverServiceAccountUser  = "system:serviceaccount:" + systemNamespace + ":" + consoleName
 	consoleHostName           = "console-host"
 	consoleHostSecretName     = "tls-console-host"
 	defaultDenyPolicyName     = "default-deny"
@@ -145,12 +150,14 @@ const (
 const (
 	autoDeployDir         = "/var/lib/rancher/k3s/server/manifests"
 	manifestSystem        = "system"
+	manifestPermissions   = "permissions"
 	manifestTraefikConfig = "traefik-config"
 	manifestCertManager   = "cert-manager"
 )
 
 var autoDeployManifests = []string{
 	manifestSystem,
+	manifestPermissions,
 	manifestTraefikConfig,
 	manifestCertManager,
 }
@@ -345,8 +352,8 @@ func versionedFeatureLabels(name, feature, version string) map[string]any {
 	return withVersion(featureLabels(name, feature), version)
 }
 
-func metricsServerAggregatedRoleLabels(version string) map[string]any {
-	m := versionedFeatureLabels(partMetricsServer, metricsServerName, version)
+func staticMetricsServerAggregatedRoleLabels() map[string]any {
+	m := systemLabels(partSystem)
 	m[aggregateAdminLabel] = "true"
 	m[aggregateEditLabel] = "true"
 	m[aggregateViewLabel] = "true"

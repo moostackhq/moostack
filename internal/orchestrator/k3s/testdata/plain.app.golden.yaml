@@ -61,12 +61,12 @@ metadata:
     moostack.dev/app: plain
     moostack.dev/environment: prod
     moostack.dev/project: acme
-  name: moostack-server-exec
+  name: moostack-server
   namespace: acme-prod-plain
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: moostack-app-exec
+  name: moostack-app-manager
 subjects:
   - kind: ServiceAccount
     name: server

@@ -89,38 +89,45 @@ func serve(ctx context.Context, args []string, stdout io.Writer, connect func() 
 	if err != nil {
 		return err
 	}
+	web, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
 	tokenSocket, err := server.ListenTokenSocket(*socket)
 	if err != nil {
+		_ = web.Close()
 		return err
 	}
 
 	st, err := sqlite.Open(ctx, *dbPath)
 	if err != nil {
 		_ = tokenSocket.Close()
+		_ = web.Close()
 		return err
 	}
 	defer st.Close()
 
-	svc := server.NewService(cluster, st)
-	if err := seedBootstrapMeta(ctx, st, svc); err != nil {
+	bootID := randomID()
+	svc := server.NewServiceWithBootID(cluster, st, bootID)
+	if err := seedBootstrapMeta(ctx, st, svc, bootID); err != nil {
 		_ = tokenSocket.Close()
+		_ = web.Close()
 		return err
 	}
-
-	web, err := net.Listen("tcp", *listen)
-	if err != nil {
+	if _, err := svc.RecoverOperations(ctx); err != nil {
 		_ = tokenSocket.Close()
-		return err
+		_ = web.Close()
+		return fmt.Errorf("recovering interrupted operations: %w", err)
 	}
 
 	authSvc := auth.New(st)
 	return server.New(svc, authSvc).Serve(ctx, web, tokenSocket)
 }
 
-func seedBootstrapMeta(ctx context.Context, st store.Store, svc *server.Service) error {
+func seedBootstrapMeta(ctx context.Context, st store.Store, svc *server.Service, bootID string) error {
 	meta := map[string]string{
 		"server_version": buildinfo.Current().Version,
-		"boot_id":        randomID(),
+		"boot_id":        bootID,
 	}
 	_, err := st.GetClusterMeta(ctx, "cluster_id")
 	if errors.Is(err, store.ErrNotFound) {

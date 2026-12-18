@@ -151,6 +151,15 @@ func isUniqueConstraintErr(err error) bool {
 	return se.Code() == sqliteConstraintPrimaryKey || se.Code() == sqliteConstraintUnique
 }
 
+func isForeignKeyErr(err error) bool {
+	var se *sqlite3.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	const sqliteConstraintForeignKey = 787
+	return se.Code() == sqliteConstraintForeignKey
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `

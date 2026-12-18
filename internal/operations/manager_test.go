@@ -1,0 +1,447 @@
+package operations_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moostackhq/moostack/internal/operations"
+	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/store"
+	"github.com/moostackhq/moostack/internal/store/sqlite"
+)
+
+func openOpStore(t *testing.T) *sqlite.Store {
+	t.Helper()
+	st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "ops.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestManagerLockContentionRevisionCASAndIdempotency(t *testing.T) {
+	st := openOpStore(t)
+	ctx := t.Context()
+
+	if _, err := st.PutClusterState(ctx, store.ClusterRecord{
+		Engine:    store.EngineSpec{Type: "primary", Version: "v1.37.2"},
+		UpdatedAt: time.Now().UTC(),
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := operations.New(st, "boot-1",
+		operations.WithLeaseTTL(300*time.Millisecond),
+		operations.WithHeartbeatInterval(50*time.Millisecond),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	badRev := int64(99)
+	if _, _, err := mgr.Start(ctx, operations.StartRequest{
+		Kind:             "cluster.apply",
+		IdempotencyKey:   "k-bad",
+		ExpectedRevision: &badRev,
+	}, func(context.Context, *operations.Handle) error { return nil }); !errors.Is(err, store.ErrRevisionMismatch) {
+		t.Fatalf("wrong revision err = %v, want ErrRevisionMismatch", err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs atomic.Int32
+	rev1 := int64(1)
+
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	op1, dedup, err := mgr.Start(reqCtx, operations.StartRequest{
+		Kind:             "cluster.apply",
+		IdempotencyKey:   "k-1",
+		ExpectedRevision: &rev1,
+	}, func(opCtx context.Context, h *operations.Handle) error {
+		runs.Add(1)
+		close(started)
+		if err := h.Checkpoint(opCtx, store.OperationStage{Name: "apply", Status: "running"}); err != nil {
+			return err
+		}
+		<-release
+		return h.Checkpoint(opCtx, store.OperationStage{Name: "apply", Status: "done", Checkpointed: true})
+	})
+	if err != nil {
+		t.Fatalf("Start(op1): %v", err)
+	}
+	if dedup {
+		t.Fatalf("op1 unexpectedly deduplicated")
+	}
+	<-started
+
+	cancelReq()
+
+	if _, _, err := mgr.Start(ctx, operations.StartRequest{
+		Kind:           "cluster.apply",
+		IdempotencyKey: "k-2",
+	}, func(context.Context, *operations.Handle) error { return nil }); !errors.Is(err, store.ErrLockHeld) {
+		t.Fatalf("concurrent Start err = %v, want ErrLockHeld", err)
+	}
+
+	op1Retry, dedupRetry, err := mgr.Start(ctx, operations.StartRequest{
+		Kind:             "cluster.apply",
+		IdempotencyKey:   "k-1",
+		ExpectedRevision: &badRev,
+	}, func(context.Context, *operations.Handle) error {
+		runs.Add(100)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Start(retry k-1): %v", err)
+	}
+	if !dedupRetry || op1Retry.ID != op1.ID {
+		t.Fatalf("retry = (%+v, dedup=%t), want ID=%s dedup=true", op1Retry, dedupRetry, op1.ID)
+	}
+
+	time.Sleep(450 * time.Millisecond)
+	close(release)
+
+	events, unsub, err := mgr.Subscribe(ctx, op1.ID, 0)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer unsub()
+	var got []store.OperationEvent
+	for ev := range events {
+		got = append(got, ev)
+	}
+	if len(got) == 0 {
+		t.Fatal("Subscribe yielded zero events")
+	}
+
+	finalOp, err := mgr.Get(ctx, op1.ID)
+	if err != nil {
+		t.Fatalf("Get(op1): %v", err)
+	}
+	if finalOp.Status != store.OpSucceeded {
+		t.Fatalf("finalOp.Status = %q (err=%q), want succeeded", finalOp.Status, finalOp.Error)
+	}
+	if runs.Load() != 1 {
+		t.Errorf("RunFunc invoked %d times, want 1", runs.Load())
+	}
+}
+
+func TestManagerLeaseLossCancelsOperationContextWithErrLockLost(t *testing.T) {
+	st := openOpStore(t)
+	ctx := t.Context()
+
+	mgr := operations.New(st, "boot-1",
+		operations.WithLeaseTTL(250*time.Millisecond),
+		operations.WithHeartbeatInterval(40*time.Millisecond),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	started := make(chan struct{})
+	lockLostSeen := make(chan bool, 1)
+
+	op, _, err := mgr.Start(ctx, operations.StartRequest{
+		Kind:           "cluster.apply",
+		IdempotencyKey: "k-loss",
+	}, func(opCtx context.Context, _ *operations.Handle) error {
+		close(started)
+		<-opCtx.Done()
+		lockLostSeen <- orchestrator.IsLockLost(opCtx, opCtx.Err())
+		return context.Cause(opCtx)
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	<-started
+
+	if err := st.ReleaseOperationLock(ctx, op.ID, "boot-1"); err != nil {
+		t.Fatalf("ReleaseOperationLock: %v", err)
+	}
+
+	select {
+	case lost := <-lockLostSeen:
+		if !lost {
+			t.Fatal("operation cancelled but orchestrator.IsLockLost returned false")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("operation context was not cancelled after lease loss")
+	}
+
+	ch, unsub, err := mgr.Subscribe(ctx, op.ID, 0)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer unsub()
+	for range ch {
+	}
+
+	finalOp, err := mgr.Get(ctx, op.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if finalOp.Status != store.OpFailed {
+		t.Errorf("finalOp.Status = %q, want failed", finalOp.Status)
+	}
+}
+
+func TestManagerSubscribeReplayAndReconnectWithoutLossOrDuplicates(t *testing.T) {
+	st := openOpStore(t)
+	ctx := t.Context()
+
+	mgr := operations.New(st, "boot-1")
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	gate := make(chan struct{})
+	firstEmitted := make(chan struct{})
+	op, _, err := mgr.Start(ctx, operations.StartRequest{
+		Kind: "app.deploy",
+	}, func(opCtx context.Context, h *operations.Handle) error {
+		if err := h.Emit(opCtx, "progress", map[string]string{"step": "1"}); err != nil {
+			return err
+		}
+		close(firstEmitted)
+		<-gate
+		if err := h.Emit(opCtx, "progress", map[string]string{"step": "2"}); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	<-firstEmitted
+
+	subCtx1, cancel1 := context.WithCancel(ctx)
+	ch1, unsub1, err := mgr.Subscribe(subCtx1, op.ID, 0)
+	if err != nil {
+		t.Fatalf("Subscribe(1): %v", err)
+	}
+	ev1, ok := <-ch1
+	if !ok {
+		t.Fatal("Subscribe(1) closed before receiving first event")
+	}
+	cancel1()
+	unsub1()
+
+	close(gate)
+
+	ch2, unsub2, err := mgr.Subscribe(ctx, op.ID, ev1.Seq)
+	if err != nil {
+		t.Fatalf("Subscribe(2): %v", err)
+	}
+	defer unsub2()
+
+	var rest []store.OperationEvent
+	for ev := range ch2 {
+		if ev.Seq <= ev1.Seq {
+			t.Errorf("reconnected stream repeated seq %d <= %d", ev.Seq, ev1.Seq)
+		}
+		rest = append(rest, ev)
+	}
+	if len(rest) < 2 {
+		t.Fatalf("reconnected stream got %d events (%+v), want progress(2) + done", len(rest), rest)
+	}
+	if rest[len(rest)-1].Type != "done" {
+		t.Errorf("last event type = %q, want done", rest[len(rest)-1].Type)
+	}
+}
+
+func TestManagerRecoverMarksStaleRunningInterruptedAndAllowsRetry(t *testing.T) {
+	st := openOpStore(t)
+	ctx := t.Context()
+
+	if _, err := st.StartOperation(ctx, store.StartOperationParams{
+		ID:             "op-crashed",
+		IdempotencyKey: "k-crashed",
+		Kind:           "cluster.apply",
+		BootID:         "boot-old",
+		Now:            time.Now().UTC(),
+		LeaseTTL:       time.Minute,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := operations.New(st, "boot-new")
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	n, err := mgr.Recover(ctx)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("Recover count = %d, want 1", n)
+	}
+	got, err := mgr.Get(ctx, "op-crashed")
+	if err != nil {
+		t.Fatalf("Get(op-crashed): %v", err)
+	}
+	if got.Status != store.OpInterrupted {
+		t.Errorf("status = %q, want interrupted", got.Status)
+	}
+
+	op2, _, err := mgr.Start(ctx, operations.StartRequest{
+		Kind:           "cluster.apply",
+		IdempotencyKey: "k-retry-clean",
+	}, func(context.Context, *operations.Handle) error { return nil })
+	if err != nil {
+		t.Fatalf("Start after Recover: %v", err)
+	}
+	ch, unsub, err := mgr.Subscribe(ctx, op2.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+	for range ch {
+	}
+	final, err := mgr.Get(ctx, op2.ID)
+	if err != nil || final.Status != store.OpSucceeded {
+		t.Fatalf("final after retry = %+v (err=%v), want succeeded", final, err)
+	}
+}
+
+type failingRenewStore struct {
+	store.Store
+}
+
+func (f failingRenewStore) RenewOperationLock(context.Context, string, string, time.Time, time.Duration) (store.OperationLock, error) {
+	return store.OperationLock{}, errors.New("transient store error")
+}
+
+func TestManagerWithOffsetClockCancelsLeaseOnVirtualExpiry(t *testing.T) {
+	st := failingRenewStore{Store: openOpStore(t)}
+	ctx := t.Context()
+
+	clock := func() time.Time {
+		return time.Now().UTC().Add(time.Hour)
+	}
+
+	mgr := operations.New(st, "boot-clock",
+		operations.WithClock(clock),
+		operations.WithLeaseTTL(80*time.Millisecond),
+		operations.WithHeartbeatInterval(25*time.Millisecond),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	lostCh := make(chan bool, 1)
+	if _, _, err := mgr.Start(ctx, operations.StartRequest{
+		Kind:           "cluster.apply",
+		IdempotencyKey: "k-offset-clock",
+	}, func(opCtx context.Context, _ *operations.Handle) error {
+		<-opCtx.Done()
+		lostCh <- orchestrator.IsLockLost(opCtx, opCtx.Err())
+		return context.Cause(opCtx)
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	select {
+	case lost := <-lostCh:
+		if !lost {
+			t.Fatal("orchestrator.IsLockLost = false, want true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("operation context was not cancelled on virtual lease expiry")
+	}
+}
+
+type slowRenewStore struct {
+	store.Store
+	delay time.Duration
+}
+
+func (s slowRenewStore) RenewOperationLock(ctx context.Context, opID, bootID string, now time.Time, leaseTTL time.Duration) (store.OperationLock, error) {
+	select {
+	case <-time.After(s.delay):
+		return s.Store.RenewOperationLock(ctx, opID, bootID, now, leaseTTL)
+	case <-ctx.Done():
+		return store.OperationLock{}, ctx.Err()
+	}
+}
+
+type failStagesStore struct {
+	store.Store
+	fail atomic.Bool
+}
+
+func (f *failStagesStore) UpdateOperationStages(ctx context.Context, id string, stages []store.OperationStage, now time.Time) error {
+	if f.fail.Load() {
+		return errors.New("injected stage write error")
+	}
+	return f.Store.UpdateOperationStages(ctx, id, stages, now)
+}
+
+func TestManagerSlowRenewCancelsBeforeExpiryAndCheckpointFailureIsNotPersisted(t *testing.T) {
+	t.Run("slow renew capped at lease expiry", func(t *testing.T) {
+		st := slowRenewStore{Store: openOpStore(t), delay: 3 * time.Second}
+		mgr := operations.New(st, "boot-slow",
+			operations.WithLeaseTTL(90*time.Millisecond),
+			operations.WithHeartbeatInterval(25*time.Millisecond),
+		)
+		t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+		lostAt := make(chan time.Duration, 1)
+		start := time.Now()
+		if _, _, err := mgr.Start(t.Context(), operations.StartRequest{
+			Kind:           "cluster.apply",
+			IdempotencyKey: "k-slow-renew",
+		}, func(opCtx context.Context, _ *operations.Handle) error {
+			<-opCtx.Done()
+			if orchestrator.IsLockLost(opCtx, opCtx.Err()) {
+				lostAt <- time.Since(start)
+			}
+			return context.Cause(opCtx)
+		}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		select {
+		case d := <-lostAt:
+			if d > 500*time.Millisecond {
+				t.Fatalf("lock lost after %s, want prompt cancellation near 90ms lease TTL", d)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("slow renew delayed lock-loss cancellation past expiry")
+		}
+	})
+
+	t.Run("failed checkpoint not persisted on finish and post-shutdown start refused", func(t *testing.T) {
+		fst := &failStagesStore{Store: openOpStore(t)}
+		mgr := operations.New(fst, "boot-cp")
+
+		fst.fail.Store(true)
+		op, _, err := mgr.Start(t.Context(), operations.StartRequest{
+			Kind:           "cluster.apply",
+			IdempotencyKey: "k-cp-fail",
+		}, func(opCtx context.Context, h *operations.Handle) error {
+			if err := h.Checkpoint(opCtx, store.OperationStage{Name: "unpersisted", Status: "done"}); err == nil {
+				return errors.New("expected checkpoint failure")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		ch, unsub, err := mgr.Subscribe(t.Context(), op.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range ch {
+		}
+		unsub()
+
+		got, err := mgr.Get(t.Context(), op.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Stages) != 0 {
+			t.Fatalf("failed checkpoint leaked into persisted stages: %+v", got.Stages)
+		}
+
+		mgr.Shutdown(t.Context())
+		if _, _, err := mgr.Start(t.Context(), operations.StartRequest{Kind: "cluster.apply"}, func(context.Context, *operations.Handle) error { return nil }); !errors.Is(err, operations.ErrManagerClosed) {
+			t.Fatalf("Start after Shutdown err = %v, want ErrManagerClosed", err)
+		}
+	})
+}
