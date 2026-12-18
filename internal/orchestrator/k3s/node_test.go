@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,6 +34,7 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -42,6 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/utils/ptr"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -243,30 +246,21 @@ func TestTheFilesOfANodeAreTheGoldenOnes(t *testing.T) {
 
 func TestTheConsolesObjects(t *testing.T) {
 	spec := model.ConsoleSpec{Version: "v0.1.0", Image: "moostack.local/moostack-system/console@sha256:0a1b2c"}
-	got := k3s.ConsoleObjects(spec, []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("10.0.0.2")})
+	objs := k3s.ConsoleObjects(spec, []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("10.0.0.2")})
+	got := marshalGoldenYAML(t, objs...)
 	golden(t, "console.golden.yaml", got)
 	kinds := []string{}
-	documents := yaml.NewDecoder(strings.NewReader(got))
-	for {
-		var object struct {
-			Kind     string
-			Metadata struct{ Namespace string }
+	for _, obj := range objs {
+		if obj.GetNamespace() != "moostack-system" && !strings.HasPrefix(obj.GetKind(), "ClusterRole") {
+			t.Errorf("the %s is in the namespace %q", obj.GetKind(), obj.GetNamespace())
 		}
-		if err := documents.Decode(&object); err != nil {
-			if err != io.EOF {
-				t.Fatalf("the objects aren't YAML: %v", err)
-			}
-			break
-		}
-		if object.Metadata.Namespace != "moostack-system" && !strings.HasPrefix(object.Kind, "ClusterRole") {
-			t.Errorf("the %s is in the namespace %q", object.Kind, object.Metadata.Namespace)
-		}
-		kinds = append(kinds, object.Kind)
+		kinds = append(kinds, obj.GetKind())
 	}
 	if got := strings.Join(kinds, " "); got != "ServiceAccount ClusterRole ClusterRoleBinding Deployment Service IngressRoute" {
 		t.Errorf("the objects are %s", got)
 	}
-	if one := k3s.ConsoleObjects(spec, []netip.Addr{netip.MustParseAddr("10.0.0.2")}); !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))") {
+	one := marshalGoldenYAML(t, k3s.ConsoleObjects(spec, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
+	if !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))") {
 		t.Errorf("the route of a node with one address:\n%s", one)
 	}
 }
@@ -519,7 +513,7 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 
 func TestTheConsolesClusterRoleGrantsOnlyLeastPrivilegeReadRules(t *testing.T) {
 	t.Parallel()
-	manifest := k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "moostack.local/moostack-system/console@sha256:0a1b2c"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})
+	manifest := marshalGoldenYAML(t, k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "moostack.local/moostack-system/console@sha256:0a1b2c"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
 	got := consoleClusterRoleRules(t, manifest)
 	want := []roleRule{
 		{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "replicationcontrollers", "nodes", "configmaps"}, Verbs: []string{"list"}},
@@ -853,22 +847,59 @@ type nodeReads struct {
 }
 
 func (a *nodeReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/api/v1/nodes/node1" {
-		http.NotFound(w, r)
-		return
-	}
-	a.mu.Lock()
-	answer := a.answers[min(a.reads, len(a.answers)-1)]
-	a.reads++
-	a.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	if answer != "ready" {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":%q,"code":500}`, answer)
-		return
-	}
-	fmt.Fprint(w, `{"apiVersion":"v1","kind":"Node","metadata":{"name":"node1"},
+	switch r.URL.Path {
+	case "/api/v1/nodes/node1":
+		a.mu.Lock()
+		answer := a.answers[min(a.reads, len(a.answers)-1)]
+		a.reads++
+		a.mu.Unlock()
+		if answer != "ready" {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":%q,"code":500}`, answer)
+			return
+		}
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Node","metadata":{"name":"node1"},
 		"status":{"addresses":[{"type":"InternalIP","address":"10.0.0.2"}],"conditions":[{"type":"Ready","status":"True"}]}}`)
+	case "/api/v1/nodes":
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"node1","labels":{"node-role.kubernetes.io/control-plane":"true"}},"status":{"addresses":[{"type":"InternalIP","address":"10.0.0.2"}]}}]}`)
+	case "/api/v1/namespaces/moostack-system":
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"moostack-system"}}`)
+	case "/apis/apps/v1/namespaces/cert-manager/deployments/cert-manager-webhook":
+		fmt.Fprint(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"cert-manager-webhook","namespace":"cert-manager"},"status":{"availableReplicas":1}}`)
+	case "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/cert-manager-webhook":
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)
+	case "/api":
+		fmt.Fprint(w, `{"kind":"APIVersions","versions":["v1"]}`)
+	case "/apis":
+		fmt.Fprint(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[
+			{"name":"cert-manager.io","versions":[{"groupVersion":"cert-manager.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"cert-manager.io/v1","version":"v1"}},
+			{"name":"traefik.io","versions":[{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}],"preferredVersion":{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}}
+		]}`)
+	case "/api/v1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[]}`)
+	case "/apis/cert-manager.io/v1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"cert-manager.io/v1","resources":[
+			{"name":"clusterissuers","namespaced":false,"kind":"ClusterIssuer"},
+			{"name":"certificates","namespaced":true,"kind":"Certificate"}
+		]}`)
+	case "/apis/traefik.io/v1alpha1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"traefik.io/v1alpha1","resources":[
+			{"name":"ingressroutes","namespaced":true,"kind":"IngressRoute"},
+			{"name":"tlsstores","namespaced":true,"kind":"TLSStore"},
+			{"name":"middlewares","namespaced":true,"kind":"Middleware"}
+		]}`)
+	case "/apis/cert-manager.io/v1/clusterissuers/default":
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `{"apiVersion":"cert-manager.io/v1","kind":"ClusterIssuer","metadata":{"name":"default","uid":"u1","resourceVersion":"1"},"spec":{"selfSigned":{}}}`)
+			return
+		}
+		fmt.Fprint(w, `{"apiVersion":"cert-manager.io/v1","kind":"ClusterIssuer","metadata":{"name":"default","uid":"u1","resourceVersion":"2"},"spec":{"selfSigned":{}}}`)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)
+	}
 }
 
 func TestAddNodeTellsNothingOfAReadOfTheNodeThatFailsAndGoesOnUntilItIsReady(t *testing.T) {
@@ -1259,87 +1290,131 @@ func TestAddNodeJoinsAHostToTheControlPlane(t *testing.T) {
 	if !slices.Equal(ran, []string{"install", "start"}) || !h.k3s {
 		t.Errorf("of the node's install and start the host ran %q, want the install, then the start", ran)
 	}
-	if cp.files[issuerFile] != acmeIssuer || !slices.Equal(named(t, cp), []string{"192.0.2.10"}) || len(cp.files) != 2 ||
-		!slices.Equal(cp.commands(), []string{"cat /etc/rancher/k3s/k3s.yaml", "cat /var/lib/rancher/k3s/server/agent-token", "mkdir -p '/var/lib/rancher/k3s/server/manifests'", "mkdir -p '/var/lib/rancher/k3s/server/manifests'"}) {
-		t.Errorf("the join of a node with a public address left on the control plane\n%s\nand ran %q there, want its token and kubeconfig read, and Let's Encrypt's issuer and a certificate for the node's address written", listed(cp.files), cp.commands())
+	if !liveIssuerIsACME(t, "default") || !slices.Equal(liveAddressCertIPs(t), []string{"192.0.2.10"}) || len(cp.files) != 0 ||
+		!slices.Equal(cp.commands(), []string{"cat /etc/rancher/k3s/k3s.yaml", "cat /var/lib/rancher/k3s/server/agent-token"}) {
+		t.Errorf("the join of a node with a public address left on the control plane\n%s\nand ran %q there; cluster issuer ACME=%t, cert IPs=%q", listed(cp.files), cp.commands(), liveIssuerIsACME(t, "default"), liveAddressCertIPs(t))
 	}
 }
 
-const (
-	issuerFile    = "/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml"
-	addressesFile = "/var/lib/rancher/k3s/server/manifests/moostack-addresses.yaml"
-	acmeIssuer    = `apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: default
-  labels:
-    app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: certificates
-    app.kubernetes.io/part-of: moostack
-spec:
-  acme:
-    server: https://acme-v02.api.letsencrypt.org/directory
-    privateKeySecretRef:
-      name: acme-account-default
-    solvers:
-      - http01:
-          ingress:
-            ingressClassName: traefik
-`
-	selfSignedIssuer = `apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: default
-  labels:
-    app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: certificates
-    app.kubernetes.io/part-of: moostack
-spec:
-  selfSigned: {}
-`
+var (
+	tlsStores     = schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "tlsstores"}
+	ingressRoutes = schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutes"}
 )
 
-func addressObjects(t *testing.T, text string) map[string]map[string]any {
+func liveIssuer(t *testing.T, name string) *unstructured.Unstructured {
 	t.Helper()
-	objects := map[string]map[string]any{}
-	documents := yaml.NewDecoder(strings.NewReader(text))
-	for {
-		var object struct {
-			Kind string
-			Spec map[string]any
-		}
-		if err := documents.Decode(&object); err != nil {
-			if err != io.EOF {
-				t.Fatalf("the objects of the nodes' addresses aren't YAML: %v\n%s", err, text)
-			}
-			return objects
-		}
-		if _, twice := objects[object.Kind]; twice {
-			t.Fatalf("the objects of the nodes' addresses hold two of the kind %s:\n%s", object.Kind, text)
-		}
-		objects[object.Kind] = object.Spec
+	o, err := objects.Resource(clusterIssuers).Get(context.Background(), name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
 	}
+	if err != nil {
+		t.Fatalf("getting ClusterIssuer/%s: %v", name, err)
+	}
+	return o
 }
 
-func namedIn(t *testing.T, text string) []string {
+func liveIssuerIsSelfSigned(t *testing.T) bool {
 	t.Helper()
+	iss := liveIssuer(t, "default")
+	if iss == nil {
+		return false
+	}
+	_, hasSelf, _ := unstructured.NestedFieldNoCopy(iss.Object, "spec", "selfSigned")
+	_, hasACME, _ := unstructured.NestedFieldNoCopy(iss.Object, "spec", "acme")
+	return hasSelf && !hasACME
+}
+
+func liveIssuerACME(t *testing.T, name string) map[string]any {
+	t.Helper()
+	iss := liveIssuer(t, name)
+	if iss == nil {
+		return nil
+	}
+	acme, found, _ := unstructured.NestedMap(iss.Object, "spec", "acme")
+	if !found {
+		return nil
+	}
+	return acme
+}
+
+func liveIssuerIsACME(t *testing.T, name string) bool {
+	t.Helper()
+	iss := liveIssuer(t, name)
+	if iss == nil {
+		return false
+	}
+	_, hasSelf, _ := unstructured.NestedFieldNoCopy(iss.Object, "spec", "selfSigned")
+	acme, hasACME, _ := unstructured.NestedMap(iss.Object, "spec", "acme")
+	return !hasSelf && hasACME && acme["server"] == "https://acme-v02.api.letsencrypt.org/directory"
+}
+
+func liveAddressObjects(t *testing.T) map[string]map[string]any {
+	t.Helper()
+	ctx := context.Background()
+	out := map[string]map[string]any{}
+	if o, err := objects.Resource(clusterIssuers).Get(ctx, "node-addresses", metav1.GetOptions{}); err == nil {
+		spec, _, _ := unstructured.NestedMap(o.Object, "spec")
+		out["ClusterIssuer"] = spec
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatalf("getting ClusterIssuer/node-addresses: %v", err)
+	}
+	if o, err := objects.Resource(certificates).Namespace("moostack-system").Get(ctx, "node-addresses", metav1.GetOptions{}); err == nil {
+		spec, _, _ := unstructured.NestedMap(o.Object, "spec")
+		out["Certificate"] = spec
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatalf("getting Certificate/node-addresses: %v", err)
+	}
+	if o, err := objects.Resource(tlsStores).Namespace("moostack-system").Get(ctx, "default", metav1.GetOptions{}); err == nil {
+		spec, _, _ := unstructured.NestedMap(o.Object, "spec")
+		out["TLSStore"] = spec
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatalf("getting TLSStore/default: %v", err)
+	}
+	if o, err := objects.Resource(ingressRoutes).Namespace("moostack-system").Get(ctx, "node-addresses", metav1.GetOptions{}); err == nil {
+		spec, _, _ := unstructured.NestedMap(o.Object, "spec")
+		out["IngressRoute"] = spec
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatalf("getting IngressRoute/node-addresses: %v", err)
+	}
+	return out
+}
+
+func liveAddressCertIPs(t *testing.T) []string {
+	t.Helper()
+	cert := liveAddressObjects(t)["Certificate"]
+	if cert == nil {
+		return nil
+	}
+	listed, _ := cert["ipAddresses"].([]any)
 	var out []string
-	listed, _ := addressObjects(t, text)["Certificate"]["ipAddresses"].([]any)
 	for _, a := range listed {
 		out = append(out, a.(string))
 	}
 	return out
 }
 
-func named(t *testing.T, cp *host) []string {
+func addressObjectsMap(t *testing.T, objs []*unstructured.Unstructured) map[string]map[string]any {
 	t.Helper()
-	cp.mu.Lock()
-	defer cp.mu.Unlock()
-	text, written := cp.files[addressesFile]
-	if !written {
-		t.Errorf("the control plane wasn't written %s", addressesFile)
+	out := map[string]map[string]any{}
+	for _, o := range objs {
+		kind := o.GetKind()
+		if _, twice := out[kind]; twice {
+			t.Fatalf("the objects of the nodes' addresses hold two of the kind %s", kind)
+		}
+		spec, _, _ := unstructured.NestedMap(o.Object, "spec")
+		out[kind] = spec
 	}
-	return namedIn(t, text)
+	return out
+}
+
+func namedInObjects(t *testing.T, objs []*unstructured.Unstructured) []string {
+	t.Helper()
+	var out []string
+	listed, _ := addressObjectsMap(t, objs)["Certificate"]["ipAddresses"].([]any)
+	for _, a := range listed {
+		out = append(out, a.(string))
+	}
+	return out
 }
 
 func joins(t *testing.T, b *k3s.Backend) string {
@@ -1378,13 +1453,13 @@ func TestANodeWithoutAPublicAddressJoinsAndTheIssuerIsAsTheClustersNodesHaveIt(t
 	cp := aHost(t, "10.0.0.2")
 	b := k3s.Through(cp, theCluster())
 	joins(t, b)
-	if cp.files[issuerFile] != selfSignedIssuer || len(named(t, cp)) != 0 || cp.files[addressesFile] != "" {
-		t.Errorf("with no public address in the cluster, the control plane has\n%s\nwant the self-signed issuer and nothing for the nodes' addresses", listed(cp.files))
+	if !liveIssuerIsSelfSigned(t) || len(liveAddressObjects(t)) != 0 {
+		t.Errorf("with no public address in the cluster, issuer=%v addressObjects=%v, want self-signed issuer and no node-addresses objects", liveIssuer(t, "default"), liveAddressObjects(t))
 	}
 	withPublicAddress(t)
 	joins(t, b)
-	if cp.files[issuerFile] != acmeIssuer || !slices.Equal(named(t, cp), []string{"192.0.2.20"}) {
-		t.Errorf("with a public address in the cluster, the control plane has\n%s\nwant Let's Encrypt's issuer and a certificate for that address", listed(cp.files))
+	if !liveIssuerIsACME(t, "default") || !slices.Equal(liveAddressCertIPs(t), []string{"192.0.2.20"}) {
+		t.Errorf("with a public address in the cluster, issuer=%v certIPs=%q, want Let's Encrypt issuer and certificate for 192.0.2.20", liveIssuer(t, "default"), liveAddressCertIPs(t))
 	}
 }
 
@@ -1394,60 +1469,81 @@ func TestTheIssuerOfAJoinSaysTheClustersEmailServerAndAuthority(t *testing.T) {
 	cluster.Email, cluster.ACMEServer, cluster.ACMECA = "ops@example.com", "https://192.0.2.2:14000/dir", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
 	withPublicAddress(t)
 	joins(t, k3s.Through(cp, cluster))
-	want := `apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: default
-  labels:
-    app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: certificates
-    app.kubernetes.io/part-of: moostack
-spec:
-  acme:
-    server: "https://192.0.2.2:14000/dir"
-    caBundle: "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkFBQUEKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo="
-    email: "ops@example.com"
-    privateKeySecretRef:
-      name: acme-account-default
-    solvers:
-      - http01:
-          ingress:
-            ingressClassName: traefik
-`
-	if cp.files[issuerFile] != want {
-		t.Errorf("the issuer written at the join is\n%s\nwant\n%s", cp.files[issuerFile], want)
+	const wantCA = "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkFBQUEKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo="
+	defaultACME := liveIssuerACME(t, "default")
+	if defaultACME["server"] != "https://192.0.2.2:14000/dir" || defaultACME["caBundle"] != wantCA || defaultACME["email"] != "ops@example.com" {
+		t.Errorf("default ClusterIssuer ACME = %v, want server/caBundle/email", defaultACME)
 	}
-	acme, _ := addressObjects(t, cp.files[addressesFile])["ClusterIssuer"]["acme"].(map[string]any)
-	if acme["server"] != "https://192.0.2.2:14000/dir" || acme["caBundle"] != "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkFBQUEKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=" || acme["email"] != "ops@example.com" {
-		t.Errorf("the issuer of the addresses' certificate written at the join asks %v, want the cluster's server, with its authority and email", acme)
+	addrACME := liveIssuerACME(t, "node-addresses")
+	if addrACME["server"] != "https://192.0.2.2:14000/dir" || addrACME["caBundle"] != wantCA || addrACME["email"] != "ops@example.com" || addrACME["profile"] != "shortlived" {
+		t.Errorf("node-addresses ClusterIssuer ACME = %v, want server/caBundle/email/shortlived", addrACME)
 	}
-}
-
-type landsThenFails struct {
-	*host
-	failed bool
-}
-
-func (l *landsThenFails) Upload(ctx context.Context, file string, r io.Reader, mode fs.FileMode) error {
-	if err := l.host.Upload(ctx, file, r, mode); err != nil || l.failed {
-		return err
-	}
-	l.failed = true
-	return errors.New("the connection was lost")
 }
 
 func TestAJoinUndoneAfterItsIssuerLandedLeavesTheIssuerOfTheNodesLeft(t *testing.T) {
 	name := unique("landed")
-	cp := &landsThenFails{host: aHost(t, "10.0.0.2")}
+	var failedOnce atomic.Bool
+	tr, err := rest.TransportFor(adminConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminURL, err := url.Parse(adminConfig.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/certificates") && (r.Method == http.MethodPost || r.Method == http.MethodPatch) && failedOnce.CompareAndSwap(false, true) {
+			hj, ok := w.(http.Hijacker)
+			if ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					conn.Close()
+					return
+				}
+			}
+			http.Error(w, "connection lost", http.StatusInternalServerError)
+			return
+		}
+		outReq := r.Clone(r.Context())
+		outReq.RequestURI = ""
+		outReq.Header.Del("Authorization")
+		outReq.URL.Scheme = adminURL.Scheme
+		outReq.URL.Host = adminURL.Host
+		resp, err := tr.RoundTrip(outReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw})
+	kc := clientcmdapi.NewConfig()
+	kc.Clusters["c"] = &clientcmdapi.Cluster{Server: "https://127.0.0.1:6443", CertificateAuthorityData: ca}
+	kc.AuthInfos["u"] = &clientcmdapi.AuthInfo{Token: "t"}
+	kc.Contexts["x"] = &clientcmdapi.Context{Cluster: "c", AuthInfo: "u"}
+	kc.CurrentContext = "x"
+	kcText, err := clientcmd.Write(*kc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := apiHost{aHost(t, "10.0.0.2"), string(kcText), proxy.Listener.Addr().String()}
 	h := aHost(t, "10.0.0.3")
 	h.onStart = func() { registers(t, name, "10.0.0.3", "192.0.2.10") }
 	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
-	err := k3s.Through(cp, theCluster()).AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {})
-	if want := "writing the issuer: the connection was lost"; err == nil || err.Error() != want {
-		t.Errorf("AddNode: %v, want %s", err, want)
+	err = k3s.Through(cp, theCluster()).AddNode(within(t, time.Minute), h, n, func(orchestrator.Progress) {})
+	if err == nil || !strings.HasPrefix(err.Error(), "applying the certificate of the nodes' addresses: ") {
+		t.Errorf("AddNode: %v, want certificate apply failure", err)
 	}
-	if h.left() != "" || hasNode(t, name) || cp.files[issuerFile] != selfSignedIssuer || len(named(t, cp.host)) != 0 {
-		t.Errorf("the undone join left %q on the host, the node in the cluster: %t, and the issuer\n%s\nwant nothing, and the self-signed issuer", h.left(), hasNode(t, name), cp.files[issuerFile])
+	if h.left() != "" || hasNode(t, name) || !liveIssuerIsSelfSigned(t) || len(liveAddressObjects(t)) != 0 {
+		t.Errorf("the undone join left %q on the host, node=%t, issuerSelfSigned=%t, addressObjs=%v; want clean rollback to self-signed issuer", h.left(), hasNode(t, name), liveIssuerIsSelfSigned(t), liveAddressObjects(t))
 	}
 }
 
@@ -1510,19 +1606,25 @@ func TestTheIssuerAndTheCertificateFollowTheNodesThroughJoinsAndRemovals(t *test
 			names = slices.Delete(names, i, i+1)
 			delete(public, name)
 		}
-		want := selfSignedIssuer
+		wantACME := false
 		var addresses []string
 		for _, name := range names {
 			if public[name] != "" {
-				want = acmeIssuer
+				wantACME = true
 				addresses = append(addresses, public[name])
 			}
 		}
 		most, mostPublic = max(most, len(names)), max(mostPublic, len(addresses))
-		if cp.files[issuerFile] != want {
-			t.Fatalf("step %d: %s; the nodes left have the public addresses %q; the issuer is\n%s\nwant\n%s", step, did, addresses, cp.files[issuerFile], want)
+		if wantACME {
+			if !liveIssuerIsACME(t, "default") {
+				t.Fatalf("step %d: %s; want ACME issuer, got %v", step, did, liveIssuer(t, "default"))
+			}
+		} else {
+			if !liveIssuerIsSelfSigned(t) || len(liveAddressObjects(t)) != 0 {
+				t.Fatalf("step %d: %s; want self-signed issuer and pruned address objects, got issuer=%v objs=%v", step, did, liveIssuer(t, "default"), liveAddressObjects(t))
+			}
 		}
-		if got := named(t, cp); !slices.Equal(got, addresses) {
+		if got := liveAddressCertIPs(t); !slices.Equal(got, addresses) {
 			t.Fatalf("step %d: %s; the certificate names %q, want the public addresses of the nodes left in the order they joined, %q", step, did, got, addresses)
 		}
 	}
@@ -1555,19 +1657,19 @@ func TestTheCertificateNamesTheControlPlanesAddressFirst(t *testing.T) {
 	cp := aHost(t, "10.0.0.2")
 	b := k3s.Through(cp, theCluster())
 	joins(t, b)
-	if got, want := named(t, cp), []string{"192.0.2.21", "192.0.2.20"}; !slices.Equal(got, want) {
+	if got, want := liveAddressCertIPs(t), []string{"192.0.2.21", "192.0.2.20"}; !slices.Equal(got, want) {
 		t.Errorf("the certificate names %q, want the control plane's address before that of a node that joined before it, %q", got, want)
 	}
-	route, _ := addressObjects(t, cp.files[addressesFile])["IngressRoute"]["routes"].([]any)
+	route, _ := liveAddressObjects(t)["IngressRoute"]["routes"].([]any)
 	if len(route) != 1 || route[0].(map[string]any)["match"] != "(Host(`192.0.2.20`)) && (Path(`/console`) || PathPrefix(`/console/`))" {
 		t.Errorf("the console's route on the other nodes' addresses is %v, want one on 192.0.2.20", route)
 	}
 	if err := b.RemoveNode(within(t, time.Minute), other, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
 		t.Fatal(err)
 	}
-	objects := addressObjects(t, cp.files[addressesFile])
-	if _, routed := objects["IngressRoute"]; routed || !slices.Equal(named(t, cp), []string{"192.0.2.21"}) {
-		t.Errorf("with the other node removed the control plane has\n%s\nwant a certificate for its own address and no route", cp.files[addressesFile])
+	objs := liveAddressObjects(t)
+	if _, routed := objs["IngressRoute"]; routed || !slices.Equal(liveAddressCertIPs(t), []string{"192.0.2.21"}) {
+		t.Errorf("with the other node removed the cluster has %v, want a certificate for 192.0.2.21 and no route", objs)
 	}
 }
 
@@ -1577,10 +1679,11 @@ func TestANodeThatSaysAnAddressThatIsNoPublicOneAddsNothingToWhatIsWritten(t *te
 	withPublicAddress(t)
 	cp := aHost(t, "10.0.0.2")
 	joins(t, k3s.Through(cp, theCluster()))
-	objects := addressObjects(t, cp.files[addressesFile])
-	if kinds := slices.Sorted(maps.Keys(objects)); !slices.Equal(kinds, []string{"Certificate", "ClusterIssuer", "IngressRoute", "TLSStore"}) || !slices.Equal(named(t, cp), []string{"192.0.2.20"}) ||
-		!strings.Contains(cp.files[addressesFile], "match: (Host(`192.0.2.20`)) && (Path(") {
-		t.Errorf("with a node that says an address with a zone that holds an object, and one that says a private address, the control plane has\n%s\nwant the issuer, the certificate and the console's route for 192.0.2.20 alone, and the default certificate", cp.files[addressesFile])
+	objs := liveAddressObjects(t)
+	route, _ := objs["IngressRoute"]["routes"].([]any)
+	if kinds := slices.Sorted(maps.Keys(objs)); !slices.Equal(kinds, []string{"Certificate", "ClusterIssuer", "IngressRoute", "TLSStore"}) || !slices.Equal(liveAddressCertIPs(t), []string{"192.0.2.20"}) ||
+		len(route) != 1 || route[0].(map[string]any)["match"] != "(Host(`192.0.2.20`)) && (Path(`/console`) || PathPrefix(`/console/`))" {
+		t.Errorf("with non-public addresses, live address objects = %v, want only 192.0.2.20", objs)
 	}
 }
 
@@ -1606,13 +1709,15 @@ func TestTheObjectsOfTheNodesAddressesAreTheGoldenOnes(t *testing.T) {
 		"a-private-control-plane":  {k3s.Cluster{}, netip.Addr{}, several(2)},
 		"an-acme-server-and-email": {own, address(0), several(1)},
 	} {
-		golden(t, "addresses."+name+".golden.yaml", k3s.AddressObjects(tc.cluster, tc.controlPlane, tc.others))
+		golden(t, "addresses."+name+".golden.yaml", marshalGoldenYAML(t, k3s.AddressObjects(tc.cluster, tc.controlPlane, tc.others)...))
 	}
-	if got := k3s.AddressObjects(own, netip.Addr{}, nil); got != "" {
-		t.Errorf("a cluster without a public address has, for its nodes' addresses:\n%s\nwant nothing", got)
+	if got := k3s.AddressObjects(own, netip.Addr{}, nil); len(got) != 0 {
+		t.Errorf("a cluster without a public address has %d node-addresses objects, want 0", len(got))
 	}
 	others := []netip.Addr{netip.MustParseAddr("10.0.0.3"), netip.MustParseAddr("fe80::1%x`)\n---\nkind: Secret"), netip.MustParseAddr("2001:db8::1"), address(1)}
-	if got, want := k3s.AddressObjects(k3s.Cluster{}, netip.MustParseAddr("10.0.0.2"), others), k3s.AddressObjects(k3s.Cluster{}, netip.Addr{}, []netip.Addr{address(1)}); got != want {
+	got := marshalGoldenYAML(t, k3s.AddressObjects(k3s.Cluster{}, netip.MustParseAddr("10.0.0.2"), others)...)
+	want := marshalGoldenYAML(t, k3s.AddressObjects(k3s.Cluster{}, netip.Addr{}, []netip.Addr{address(1)})...)
+	if got != want {
 		t.Errorf("with addresses that aren't public IPv4 ones among its nodes', a cluster has\n%s\nwant what it has for the public one alone:\n%s", got, want)
 	}
 }
@@ -1639,24 +1744,24 @@ func TestTheCertificateNamesTheControlPlaneFirstAndAtMost25OfTheNodesAddresses(t
 		for i, a := range others {
 			want[len(want)-len(others)+i] = a.String()
 		}
-		text := k3s.AddressObjects(k3s.Cluster{}, controlPlane, others)
+		objs := k3s.AddressObjects(k3s.Cluster{}, controlPlane, others)
 		if len(want) == 0 {
-			if text != "" {
-				t.Fatalf("a cluster without a public address has\n%s", text)
+			if len(objs) != 0 {
+				t.Fatalf("a cluster without a public address has %d objects", len(objs))
 			}
 			continue
 		}
-		if got := namedIn(t, text); !slices.Equal(got, want[:min(len(want), 25)]) {
+		if got := namedInObjects(t, objs); !slices.Equal(got, want[:min(len(want), 25)]) {
 			t.Fatalf("the certificate of the control plane %v and the others %v names %q, want %q", controlPlane, others, got, want[:min(len(want), 25)])
 		}
-		objects := addressObjects(t, text)
-		if objects["TLSStore"]["defaultCertificate"].(map[string]any)["secretName"] != objects["Certificate"]["secretName"] || objects["Certificate"]["renewBefore"] != nil {
-			t.Fatalf("the default certificate isn't the certificate's secret, or the certificate sets when it is renewed:\n%s", text)
+		byKind := addressObjectsMap(t, objs)
+		if byKind["TLSStore"]["defaultCertificate"].(map[string]any)["secretName"] != byKind["Certificate"]["secretName"] || byKind["Certificate"]["renewBefore"] != nil {
+			t.Fatalf("the default certificate isn't the certificate's secret, or the certificate sets when it is renewed")
 		}
-		if acme := objects["ClusterIssuer"]["acme"].(map[string]any); acme["profile"] != "shortlived" || acme["privateKeySecretRef"].(map[string]any)["name"] != "acme-account-node-addresses" {
+		if acme := byKind["ClusterIssuer"]["acme"].(map[string]any); acme["profile"] != "shortlived" || acme["privateKeySecretRef"].(map[string]any)["name"] != "acme-account-node-addresses" {
 			t.Fatalf("the issuer of the addresses' certificate is %v, want the shortlived profile and an account of its own", acme)
 		}
-		routes, _ := objects["IngressRoute"]["routes"].([]any)
+		routes, _ := byKind["IngressRoute"]["routes"].([]any)
 		if (len(routes) == 1) != (len(others) > 0) {
 			t.Fatalf("with the other nodes' addresses %v the console has the routes %v", others, routes)
 		}
@@ -1668,24 +1773,95 @@ func TestTheCertificateNamesTheControlPlaneFirstAndAtMost25OfTheNodesAddresses(t
 	}
 }
 
+func denyIssuerApplies(t *testing.T) func() {
+	t.Helper()
+	ctx := context.Background()
+	name := unique("deny-issuers")
+	pol := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{"cert-manager.io"},
+							APIVersions: []string{"*"},
+							Resources:   []string{"clusterissuers"},
+						},
+					},
+				}},
+			},
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: "false",
+				Message:    "issuer writes blocked by test",
+			}},
+		},
+	}
+	bind := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+		},
+	}
+	probe := func() *unstructured.Unstructured {
+		o := theIssuer()
+		o.SetName(name)
+		return o
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = admin.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(context.Background(), name, metav1.DeleteOptions{})
+			_ = admin.AdmissionregistrationV1().ValidatingAdmissionPolicies().Delete(context.Background(), name, metav1.DeleteOptions{})
+			waitCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = retry(waitCtx, func() error {
+				_, err := objects.Resource(clusterIssuers).Create(waitCtx, probe(), metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
+		})
+	}
+	t.Cleanup(release)
+	if _, err := admin.AdmissionregistrationV1().ValidatingAdmissionPolicies().Create(ctx, pol, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating VAP: %v", err)
+	}
+	if _, err := admin.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Create(ctx, bind, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating VAPB: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := retry(waitCtx, func() error {
+		_, err := objects.Resource(clusterIssuers).Create(waitCtx, probe(), metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+		if err != nil && strings.Contains(err.Error(), "issuer writes blocked by test") {
+			return nil
+		}
+		return fmt.Errorf("VAP not enforced yet: %v", err)
+	}); err != nil {
+		t.Fatalf("waiting for VAP enforcement: %v", err)
+	}
+	return release
+}
+
 func TestAJoinWhoseIssuerCantBeWrittenLeavesNothingOnTheHostOrInTheCluster(t *testing.T) {
-	for at, want := range map[string]string{"mkdir": "writing the issuer: exit 1: ", "write 1": "writing the issuer: exit 1: ", "write 2": "writing the certificate of the nodes' addresses: exit 1: "} {
-		name := unique("unwritten")
-		cp, h := aHost(t, "10.0.0.2"), aHost(t, "10.0.0.3")
-		cp.failAt = at
-		h.onStart = func() { registers(t, name, "10.0.0.3") }
-		n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
-		var steps told
-		err := k3s.Through(cp, theCluster()).AddNode(within(t, time.Minute), h, n, steps.step)
-		if err == nil || !strings.HasPrefix(err.Error(), want) {
-			t.Errorf("AddNode with the control plane failing at %s: %v, want %s", at, err, want)
-		}
-		if all := steps.all(); h.left() != "" || hasNode(t, name) || len(all) == 0 || all[len(all)-1] != orchestrator.Uninstalling {
-			t.Errorf("after the control plane failed at %s the host has %q, the node is in the cluster: %t, and the steps were %v", at, h.left(), hasNode(t, name), all)
-		}
-		if len(steps.states) == 0 || steps.states[len(steps.states)-1] != waitingFor("Ready") {
-			t.Errorf("the states told of a join that failed once its node was Ready were %+v, want the node Ready last", steps.states)
-		}
+	release := denyIssuerApplies(t)
+	defer release()
+	name := unique("unwritten")
+	cp, h := aHost(t, "10.0.0.2"), aHost(t, "10.0.0.3")
+	h.onStart = func() { registers(t, name, "10.0.0.3") }
+	n := model.Node{Name: name, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, RegistryTLS: testRegistryTLS()}
+	var steps told
+	err := k3s.Through(cp, theCluster()).AddNode(within(t, time.Minute), h, n, steps.step)
+	if err == nil || !strings.Contains(err.Error(), "issuer writes blocked by test") {
+		t.Errorf("AddNode with issuer admission failure: %v, want issuer writes blocked by test", err)
+	}
+	if all := steps.all(); h.left() != "" || hasNode(t, name) || len(all) == 0 || all[len(all)-1] != orchestrator.Uninstalling {
+		t.Errorf("after failure the host has %q, the node is in the cluster: %t, and the steps were %v", h.left(), hasNode(t, name), all)
+	}
+	if len(steps.states) == 0 || steps.states[len(steps.states)-1] != waitingFor("Ready") {
+		t.Errorf("the states told of a join that failed once its node was Ready were %+v, want the node Ready last", steps.states)
 	}
 }
 
@@ -1701,51 +1877,46 @@ func TestRemoveNodeWritesTheIssuerAsTheNodesLeftHaveIt(t *testing.T) {
 	registers(t, unique("private"), "10.0.9.7")
 	first, second := withPublicAddress(t), withPublicAddress(t)
 	remove(first)
-	if cp.files[issuerFile] != acmeIssuer || !slices.Equal(named(t, cp), []string{"192.0.2.20"}) {
-		t.Errorf("with a public address left in the cluster, the control plane has\n%s\nwant Let's Encrypt's issuer and a certificate for that address", listed(cp.files))
+	if !liveIssuerIsACME(t, "default") || !slices.Equal(liveAddressCertIPs(t), []string{"192.0.2.20"}) {
+		t.Errorf("with a public address left in the cluster, issuer=%v certIPs=%q, want ACME issuer and 192.0.2.20", liveIssuer(t, "default"), liveAddressCertIPs(t))
 	}
 	remove(second)
-	if cp.files[issuerFile] != selfSignedIssuer || len(named(t, cp)) != 0 || cp.files[addressesFile] != "" {
-		t.Errorf("with no public address left in the cluster, the control plane has\n%s\nwant the self-signed issuer and nothing for the nodes' addresses", listed(cp.files))
+	if !liveIssuerIsSelfSigned(t) || len(liveAddressObjects(t)) != 0 {
+		t.Errorf("with no public address left in the cluster, issuer=%v addressObjs=%v, want self-signed issuer and no node-addresses objects", liveIssuer(t, "default"), liveAddressObjects(t))
 	}
 }
 
 func TestARemovalWhoseIssuerCantBeWrittenKeepsTheNodeAndFinishesWhenRunAgain(t *testing.T) {
-	for at, what := range map[string]string{"mkdir": "the issuer", "write 1": "the issuer", "write 2": "the certificate of the nodes' addresses"} {
-		cp := aHost(t, "10.0.0.2")
-		cp.failAt = at
-		b := k3s.Through(cp, theCluster())
-		name := withPublicAddress(t)
-		h := installed(t)
-		var steps told
-		err := b.RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, steps.step)
-		if want := "writing " + what + ": exit 1: " + at + " failed"; err == nil || err.Error() != want {
-			t.Errorf("RemoveNode: %v, want %s", err, want)
-		}
-		if !hasNode(t, name) || !slices.Equal(steps.all(), []orchestrator.Step{orchestrator.Draining, orchestrator.Uninstalling}) {
-			t.Errorf("after the control plane failed at %s the node is in the cluster: %t, after the steps %v, want it there after Draining and Uninstalling", at, hasNode(t, name), steps.all())
-		}
-		cp.failAt = ""
-		if err := b.RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, steps.step); err != nil || hasNode(t, name) || cp.files[issuerFile] != selfSignedIssuer || len(named(t, cp)) != 0 {
-			t.Errorf("RemoveNode again: %v, the node in the cluster: %t, with\n%s\nwant the self-signed issuer, no certificate and no node", err, hasNode(t, name), listed(cp.files))
-		}
+	cp := aHost(t, "10.0.0.2")
+	b := k3s.Through(cp, theCluster())
+	name := withPublicAddress(t)
+	h := installed(t)
+	release := denyIssuerApplies(t)
+	var steps told
+	err := b.RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, steps.step)
+	if err == nil || !strings.Contains(err.Error(), "issuer writes blocked by test") {
+		t.Errorf("RemoveNode: %v, want issuer writes blocked by test", err)
+	}
+	if !hasNode(t, name) || !slices.Equal(steps.all(), []orchestrator.Step{orchestrator.Draining, orchestrator.Uninstalling}) {
+		t.Errorf("after failure the node is in the cluster: %t, after the steps %v, want it there after Draining and Uninstalling", hasNode(t, name), steps.all())
+	}
+	release()
+	if err := b.RemoveNode(within(t, time.Minute), name, h, orchestrator.RemoveOptions{}, steps.step); err != nil || hasNode(t, name) || !liveIssuerIsSelfSigned(t) || len(liveAddressObjects(t)) != 0 {
+		t.Errorf("RemoveNode again: %v, node=%t, issuerSelfSigned=%t, addressObjs=%v", err, hasNode(t, name), liveIssuerIsSelfSigned(t), liveAddressObjects(t))
 	}
 }
 
 func TestTheIssuerIsWrittenBeforeTheNodeIsDeleted(t *testing.T) {
 	cp := aHost(t, "10.0.0.2")
 	name := withPublicAddress(t)
-	var written string
+	var selfSignedAtDelete bool
 	err := k3s.Through(cp, theCluster()).RemoveNode(within(t, time.Minute), name, nil, orchestrator.RemoveOptions{}, func(p orchestrator.Progress) {
-		s := p.Step
-		if s == orchestrator.Deleting {
-			cp.mu.Lock()
-			written = cp.files[issuerFile]
-			cp.mu.Unlock()
+		if p.Step == orchestrator.Deleting {
+			selfSignedAtDelete = liveIssuerIsSelfSigned(t)
 		}
 	})
-	if err != nil || written != selfSignedIssuer {
-		t.Errorf("RemoveNode: %v; as the node was deleted the control plane had the issuer\n%s\nwant the self-signed one", err, written)
+	if err != nil || !selfSignedAtDelete {
+		t.Errorf("RemoveNode: %v; selfSigned at Deleting=%t, want true", err, selfSignedAtDelete)
 	}
 }
 
@@ -1813,7 +1984,7 @@ func TestAnAddNodeThatFailsAtAnyStepLeavesNothingOnTheHostOrInTheCluster(t *test
 	for i := range 7 {
 		cases = append(cases, failure{at: fmt.Sprintf("write %d", i+1), err: "writing "})
 	}
-	for i := range 8 {
+	for i := range 6 {
 		cases = append(cases, failure{controlPlane: true, at: fmt.Sprintf("write %d", i+1), err: "writing "})
 	}
 	cases = append(cases,
@@ -2002,9 +2173,9 @@ func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 	t.Parallel()
 	scripts, _ := k3s.Scripts(theCluster(), "amd64", netip.MustParseAddr("10.0.0.2"))
 	const (
-		config, registries, issuer = "/etc/rancher/k3s/config.yaml", "/etc/rancher/k3s/registries.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml"
-		regCA, regCert, regKey     = "/etc/rancher/k3s/registry-ca.crt", "/etc/rancher/k3s/registry-client.crt", "/etc/rancher/k3s/registry-client.key"
-		consoleFile, consoleHostFile = "/var/lib/rancher/k3s/server/manifests/moostack-console.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml"
+		config, registries, systemFile  = "/etc/rancher/k3s/config.yaml", "/etc/rancher/k3s/registries.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-system.yaml"
+		regCA, regCert, regKey          = "/etc/rancher/k3s/registry-ca.crt", "/etc/rancher/k3s/registry-client.crt", "/etc/rancher/k3s/registry-client.key"
+		traefikFile, certManagerFile    = "/var/lib/rancher/k3s/server/manifests/moostack-traefik-config.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-cert-manager.yaml"
 	)
 	others := []string{"/etc/moostack/zot.json", "/etc/moostack/zot/ca.crt", "/etc/moostack/zot/admin.key", "/var/lib/moostack/applied-commit", "/usr/local/bin/zot", "/var/lib/zot/blob"}
 	for name, c := range map[string]struct {
@@ -2017,19 +2188,19 @@ func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 		"a control plane": {
 			controlPlane: true,
 			kept:         append([]string{"/etc/other"}, others...),
-			removed:      []string{config, registries, regCA, regCert, regKey, issuer, consoleFile, consoleHostFile, "/etc/systemd/system/k3s.service.d/memory.conf", "/etc/rancher/k3s", "/etc/systemd/system/k3s.service.d"},
+			removed:      []string{config, registries, regCA, regCert, regKey, systemFile, traefikFile, certManagerFile, "/etc/systemd/system/k3s.service.d/memory.conf", "/etc/rancher/k3s", "/etc/systemd/system/k3s.service.d"},
 			calls:        "pgrep k3s-uninstall daemon-reload",
 		},
 		"a control plane whose k3s fails to uninstall": {
 			controlPlane: true,
 			status:       3,
-			removed:      []string{config, issuer},
+			removed:      []string{config, systemFile},
 			calls:        "pgrep k3s-uninstall daemon-reload",
 		},
 		"a control plane whose k3s is gone": {
 			controlPlane: true,
 			status:       -1,
-			removed:      []string{"/usr/local/bin/k3s", "/usr/local/bin/k3s.download", config, issuer},
+			removed:      []string{"/usr/local/bin/k3s", "/usr/local/bin/k3s.download", config, systemFile},
 			calls:        "pgrep daemon-reload",
 		},
 		"a control plane with files of others beside k3s's": {
@@ -2048,7 +2219,7 @@ func TestUninstallRemovesWhatIsThereAndFailsAsK3ssDoes(t *testing.T) {
 			controlPlane: true,
 			status:       -1,
 			kept:         []string{"/etc/other", "/var/lib/other/blob"},
-			removed: []string{config, registries, regCA, regCert, regKey, issuer, "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf", "/etc/systemd/system/k3s.service.d/memory.conf",
+			removed: []string{config, registries, regCA, regCert, regKey, systemFile, "/var/lib/rancher/k3s/agent/etc/kubelet.conf.d/10-moostack.conf", "/etc/systemd/system/k3s.service.d/memory.conf",
 				"/etc/rancher", "/var/lib/rancher", "/etc/systemd/system/k3s.service.d"},
 			calls: "pgrep daemon-reload",
 		},
@@ -2118,7 +2289,6 @@ func TestSequencesOfInstallsAndUninstallsLeaveOnlyWhatIsntANodes(t *testing.T) {
 		mine = append(mine, "/usr/local/bin/k3s", "/usr/local/bin/k3s.download")
 		script, own := scripts["uninstall-node"], "/usr/local/bin/k3s-agent-uninstall.sh"
 		if controlPlane {
-			mine = append(mine, "/var/lib/rancher/k3s/server/manifests/moostack-console.yaml", "/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml")
 			script, own = scripts["uninstall-control-plane"], "/usr/local/bin/k3s-uninstall.sh"
 		}
 		writeUnder(t, root, "/fake/systemctl", "#!/bin/sh\n", 0o755)
@@ -3175,7 +3345,7 @@ func TestAddRemoveAndFailedAddUndoReconcileAppNetworkPolicies(t *testing.T) {
 
 	failedName := unique("npfail")
 	failedCP := aHost(t, "10.0.0.2")
-	failedCP.failAt = "write 1"
+	releaseDeny := denyIssuerApplies(t)
 	failedHost := aHost(t, "10.0.8.11")
 	failedHost.onStart = func() { registers(t, failedName, "10.0.8.11", "198.51.100.11") }
 	t.Cleanup(func() { admin.CoreV1().Nodes().Delete(context.Background(), failedName, metav1.DeleteOptions{}) })
@@ -3188,8 +3358,10 @@ func TestAddRemoveAndFailedAddUndoReconcileAppNetworkPolicies(t *testing.T) {
 		MemoryMiB:      2048,
 		RegistryTLS:    testRegistryTLS(),
 	}
-	if err := k3s.Through(failedCP, theCluster()).AddNode(within(t, time.Minute), failedHost, failedNode, func(orchestrator.Progress) {}); err == nil {
-		t.Fatalf("AddNode(%s) with failing control-plane write succeeded, want error", failedName)
+	err := k3s.Through(failedCP, theCluster()).AddNode(within(t, time.Minute), failedHost, failedNode, func(orchestrator.Progress) {})
+	releaseDeny()
+	if err == nil {
+		t.Fatalf("AddNode(%s) with denied issuer write succeeded, want error", failedName)
 	}
 	for _, app := range []model.App{app1, app2} {
 		got := exceptOf(app)

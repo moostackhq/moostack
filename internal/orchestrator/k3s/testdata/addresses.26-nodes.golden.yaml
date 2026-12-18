@@ -1,17 +1,18 @@
+---
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: node-addresses
   labels:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: node-addresses
     app.kubernetes.io/part-of: moostack
+  name: node-addresses
 spec:
   acme:
-    server: https://acme-v02.api.letsencrypt.org/directory
-    profile: shortlived
     privateKeySecretRef:
       name: acme-account-node-addresses
+    profile: shortlived
+    server: https://acme-v02.api.letsencrypt.org/directory
     solvers:
       - http01:
           ingress:
@@ -20,53 +21,53 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: node-addresses
-  namespace: moostack-system
   labels:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: node-addresses
     app.kubernetes.io/part-of: moostack
+  name: node-addresses
+  namespace: moostack-system
 spec:
-  secretName: tls-node-addresses
+  ipAddresses:
+    - 192.0.2.10
+    - 192.0.2.11
+    - 192.0.2.12
+    - 192.0.2.13
+    - 192.0.2.14
+    - 192.0.2.15
+    - 192.0.2.16
+    - 192.0.2.17
+    - 192.0.2.18
+    - 192.0.2.19
+    - 192.0.2.20
+    - 192.0.2.21
+    - 192.0.2.22
+    - 192.0.2.23
+    - 192.0.2.24
+    - 192.0.2.25
+    - 192.0.2.26
+    - 192.0.2.27
+    - 192.0.2.28
+    - 192.0.2.29
+    - 192.0.2.30
+    - 192.0.2.31
+    - 192.0.2.32
+    - 192.0.2.33
+    - 192.0.2.34
   issuerRef:
     kind: ClusterIssuer
     name: node-addresses
-  ipAddresses:
-    - "192.0.2.10"
-    - "192.0.2.11"
-    - "192.0.2.12"
-    - "192.0.2.13"
-    - "192.0.2.14"
-    - "192.0.2.15"
-    - "192.0.2.16"
-    - "192.0.2.17"
-    - "192.0.2.18"
-    - "192.0.2.19"
-    - "192.0.2.20"
-    - "192.0.2.21"
-    - "192.0.2.22"
-    - "192.0.2.23"
-    - "192.0.2.24"
-    - "192.0.2.25"
-    - "192.0.2.26"
-    - "192.0.2.27"
-    - "192.0.2.28"
-    - "192.0.2.29"
-    - "192.0.2.30"
-    - "192.0.2.31"
-    - "192.0.2.32"
-    - "192.0.2.33"
-    - "192.0.2.34"
+  secretName: tls-node-addresses
 ---
 apiVersion: traefik.io/v1alpha1
 kind: TLSStore
 metadata:
-  name: default
-  namespace: moostack-system
   labels:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: node-addresses
     app.kubernetes.io/part-of: moostack
+  name: default
+  namespace: moostack-system
 spec:
   defaultCertificate:
     secretName: tls-node-addresses
@@ -74,17 +75,18 @@ spec:
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
-  name: node-addresses
-  namespace: moostack-system
   labels:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: node-addresses
     app.kubernetes.io/part-of: moostack
+  name: node-addresses
+  namespace: moostack-system
 spec:
-  entryPoints: [websecure]
+  entryPoints:
+    - websecure
   routes:
-    - match: (Host(`192.0.2.11`) || Host(`192.0.2.12`) || Host(`192.0.2.13`) || Host(`192.0.2.14`) || Host(`192.0.2.15`) || Host(`192.0.2.16`) || Host(`192.0.2.17`) || Host(`192.0.2.18`) || Host(`192.0.2.19`) || Host(`192.0.2.20`) || Host(`192.0.2.21`) || Host(`192.0.2.22`) || Host(`192.0.2.23`) || Host(`192.0.2.24`) || Host(`192.0.2.25`) || Host(`192.0.2.26`) || Host(`192.0.2.27`) || Host(`192.0.2.28`) || Host(`192.0.2.29`) || Host(`192.0.2.30`) || Host(`192.0.2.31`) || Host(`192.0.2.32`) || Host(`192.0.2.33`) || Host(`192.0.2.34`) || Host(`192.0.2.35`)) && (Path(`/console`) || PathPrefix(`/console/`))
-      kind: Rule
+    - kind: Rule
+      match: (Host(`192.0.2.11`) || Host(`192.0.2.12`) || Host(`192.0.2.13`) || Host(`192.0.2.14`) || Host(`192.0.2.15`) || Host(`192.0.2.16`) || Host(`192.0.2.17`) || Host(`192.0.2.18`) || Host(`192.0.2.19`) || Host(`192.0.2.20`) || Host(`192.0.2.21`) || Host(`192.0.2.22`) || Host(`192.0.2.23`) || Host(`192.0.2.24`) || Host(`192.0.2.25`) || Host(`192.0.2.26`) || Host(`192.0.2.27`) || Host(`192.0.2.28`) || Host(`192.0.2.29`) || Host(`192.0.2.30`) || Host(`192.0.2.31`) || Host(`192.0.2.32`) || Host(`192.0.2.33`) || Host(`192.0.2.34`) || Host(`192.0.2.35`)) && (Path(`/console`) || PathPrefix(`/console/`))
       priority: 10000
       services:
         - name: console

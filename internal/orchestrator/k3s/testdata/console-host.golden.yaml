@@ -1,45 +1,47 @@
+---
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: console-host
-  namespace: moostack-system
   labels:
     app.kubernetes.io/component: host
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+  name: console-host
+  namespace: moostack-system
 spec:
-  secretName: tls-console-host
+  dnsNames:
+    - console.c1.example.com
   issuerRef:
     kind: ClusterIssuer
     name: default
-  dnsNames:
-    - "console.c1.example.com"
+  secretName: tls-console-host
 ---
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
-  name: console-host
-  namespace: moostack-system
   labels:
     app.kubernetes.io/component: host
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+  name: console-host
+  namespace: moostack-system
 spec:
-  entryPoints: [websecure]
+  entryPoints:
+    - websecure
   routes:
-    - match: Host(`console.c1.example.com`) && (Path(`/console`) || PathPrefix(`/console/`))
-      kind: Rule
+    - kind: Rule
+      match: Host(`console.c1.example.com`) && (Path(`/console`) || PathPrefix(`/console/`))
       priority: 10000
       services:
         - name: console
           port: http
-    - match: Host(`console.c1.example.com`) && Path(`/`)
-      kind: Rule
-      priority: 10000
+    - kind: Rule
+      match: Host(`console.c1.example.com`) && Path(`/`)
       middlewares:
         - name: console-host
+      priority: 10000
       services:
         - name: console
           port: http
@@ -49,13 +51,13 @@ spec:
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
-  name: console-host
-  namespace: moostack-system
   labels:
     app.kubernetes.io/component: host
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: console
     app.kubernetes.io/part-of: moostack
+  name: console-host
+  namespace: moostack-system
 spec:
   redirectRegex:
     regex: ^https://([^/?#]+)/(\?.*)?$

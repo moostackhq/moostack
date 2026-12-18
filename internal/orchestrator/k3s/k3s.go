@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
@@ -40,11 +41,12 @@ func init() {
 var requestTimeout = time.Minute
 
 type Backend struct {
-	mu      sync.Mutex
-	host    orchestrator.Host
-	cluster Cluster
-	api     *api
-	drivers []storageDriver
+	mu               sync.Mutex
+	host             orchestrator.Host
+	cluster          Cluster
+	hasClusterConfig bool
+	api              *api
+	drivers          []storageDriver
 }
 
 type Cluster struct {
@@ -70,27 +72,58 @@ type api struct {
 	pollInterval   time.Duration
 }
 
+func (c Cluster) acmeConfig() model.ACMEConfig {
+	return model.ACMEConfig{
+		Email:  c.Email,
+		Server: c.ACMEServer,
+		CA:     c.ACMECA,
+	}
+}
+
+func (b *Backend) ClusterConfig() Cluster {
+	return b.clusterSnapshot()
+}
+
 func New(config *rest.Config) (*Backend, error) {
+	return newBackendWithConfig(config, Cluster{}, false)
+}
+
+func NewWithConfig(config *rest.Config, cluster Cluster) (*Backend, error) {
+	return newBackendWithConfig(config, cluster, true)
+}
+
+func newBackendWithConfig(config *rest.Config, cluster Cluster, configured bool) (*Backend, error) {
 	a, err := newAPI(config)
 	if err != nil {
 		return nil, err
 	}
-	return &Backend{api: a}, nil
+	return &Backend{api: a, cluster: cluster, hasClusterConfig: configured}, nil
 }
 
 func InCluster() (*Backend, error) {
+	return inClusterWithConfig(Cluster{}, false)
+}
+
+func InClusterWithConfig(cluster Cluster) (*Backend, error) {
+	return inClusterWithConfig(cluster, true)
+}
+
+func inClusterWithConfig(cluster Cluster, configured bool) (*Backend, error) {
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		return nil, err
 	}
-	return New(config)
+	return newBackendWithConfig(config, cluster, configured)
 }
 
 func Through(host orchestrator.Host, cluster Cluster) *Backend {
-	return &Backend{host: host, cluster: cluster}
+	return &Backend{host: host, cluster: cluster, hasClusterConfig: true}
 }
 
 func newAPI(config *rest.Config) (*api, error) {
+	if config == nil {
+		return nil, errors.New("cluster REST config is nil")
+	}
 	config = rest.CopyConfig(config)
 	config.WarningHandler = rest.NoWarnings{}
 	client, err := kubernetes.NewForConfig(config)

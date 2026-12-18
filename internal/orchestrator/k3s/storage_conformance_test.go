@@ -369,7 +369,7 @@ func TestStorageDriverConformance(t *testing.T) {
 			t.Run("lifecycle-2-backends-prune-rotate-bump-guards-teardown", func(t *testing.T) {
 				t.Parallel()
 				s, b := newFakeClusterServer(t)
-				b.drivers = []storageDriver{localStorageDriver{}, drv}
+				b.drivers = []storageDriver{localStorageDriver{}, noopVerifyDriver{drv}}
 
 				cfgTwo := sampleProviderConfig(spec, 2, "v2.25.0", "life1", "", "", false)
 				plan, err := drv.BuildCSIPlan(cfgTwo)
@@ -397,7 +397,6 @@ func TestStorageDriverConformance(t *testing.T) {
 					t.Fatalf("ClusterState after 2-backend enable = %+v", st.Storage)
 				}
 
-				// Immutable StorageClass option change on backend 0 only.
 				sc0Before := s.get(fakeObjKey("storage.k8s.io", "storageclasses", "", cfgTwo.Backends[0].Name))
 				sc1Before := s.get(fakeObjKey("storage.k8s.io", "storageclasses", "", cfgTwo.Backends[1].Name))
 				if sc0Before == nil || sc1Before == nil {
@@ -427,7 +426,6 @@ func TestStorageDriverConformance(t *testing.T) {
 					}
 				}
 
-				// Per-backend in-use refusal on backend 1, then prune backend 1.
 				b1Name := cfgTwo.Backends[1].Name
 				pvcKey := fakeObjKey("", "persistentvolumeclaims", "acme-prod-app", "vol1")
 				s.put(&unstructured.Unstructured{Object: map[string]any{
@@ -461,7 +459,6 @@ func TestStorageDriverConformance(t *testing.T) {
 					t.Errorf("StorageClass/%s was not pruned", b1Name)
 				}
 
-				// Secret rotation + version bump.
 				cfgRot := sampleProviderConfig(spec, 1, "v2.26.0", "life2", "", "", false)
 				if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
 					Default: "local",
@@ -481,7 +478,6 @@ func TestStorageDriverConformance(t *testing.T) {
 					t.Fatalf("ClusterState after rotate+bump = %+v", stRot.Storage)
 				}
 
-				// Provider-wide in-use guards: PVC, unbound PV, VolumeAttachment.
 				s.put(&unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "v1",
 					"kind":       "PersistentVolumeClaim",
@@ -523,7 +519,6 @@ func TestStorageDriverConformance(t *testing.T) {
 				delete(s.objs, vaKey)
 				s.mu.Unlock()
 
-				// Full teardown leaves zero objects.
 				if err := b.ReconcileStorage(t.Context(), localOnlyStorageConfig(), nil); err != nil {
 					t.Fatalf("teardown: %v", err)
 				}

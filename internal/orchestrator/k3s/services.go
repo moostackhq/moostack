@@ -3,12 +3,10 @@ package k3s
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -17,6 +15,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -234,7 +233,7 @@ func hasStrictPrefixMatching(d appsv1.DaemonSet) bool {
 }
 
 func traefikStrictPrefixReady(d appsv1.DaemonSet) bool {
-	if !hasStrictPrefixMatching(d) {
+	if d.DeletionTimestamp != nil || !hasStrictPrefixMatching(d) {
 		return false
 	}
 	st := d.Status
@@ -244,18 +243,33 @@ func traefikStrictPrefixReady(d appsv1.DaemonSet) bool {
 		st.NumberAvailable >= 1
 }
 
-func (a *api) traefikNeedsStrictPrefix(ctx context.Context) (bool, error) {
+type traefikStrictPrefixStatus int
+
+const (
+	traefikStrictPrefixOK traefikStrictPrefixStatus = iota
+	traefikStrictPrefixRollingOut
+	traefikStrictPrefixMissing
+	traefikStrictPrefixAbsent
+)
+
+func (a *api) traefikStrictPrefixStatus(ctx context.Context) (traefikStrictPrefixStatus, error) {
 	traefik, err := a.client.AppsV1().DaemonSets(kubeSystemNamespace).Get(ctx, traefikName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return true, nil
+		return traefikStrictPrefixAbsent, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("reading Traefik: %w", err)
+		return traefikStrictPrefixOK, fmt.Errorf("reading Traefik: %w", err)
 	}
-	return !traefikStrictPrefixReady(*traefik), nil
+	if !hasStrictPrefixMatching(*traefik) {
+		return traefikStrictPrefixMissing, nil
+	}
+	if !traefikStrictPrefixReady(*traefik) {
+		return traefikStrictPrefixRollingOut, nil
+	}
+	return traefikStrictPrefixOK, nil
 }
 
-func (a *api) waitTraefikStrictPrefix(ctx context.Context, t *items) error {
+func (a *api) waitTraefikStrictPrefix(ctx context.Context, t *items, canRepair bool) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -267,6 +281,9 @@ func (a *api) waitTraefikStrictPrefix(ctx context.Context, t *items) error {
 		}
 		if err != nil {
 			return false, fmt.Errorf("reading Traefik: %w", err)
+		}
+		if !canRepair && !hasStrictPrefixMatching(*traefik) {
+			return false, errTraefikStrictPrefixMissing
 		}
 		if !traefikStrictPrefixReady(*traefik) {
 			t.are(item{name: "Traefik", state: "updating"})
@@ -304,119 +321,277 @@ metadata:
 
 const letsEncrypt = "https://acme-v02.api.letsencrypt.org/directory"
 
-func issuerManifest(c Cluster, public bool) string {
-	if !public {
-		return fmt.Sprintf(`apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: %[1]s
-  labels:
-%[2]sspec:
-  selfSigned: {}
-`, defaultIssuerName, yamlMap(4, issuerLabels(defaultIssuerName)))
-	}
-	return acmeIssuer(c, defaultIssuerName, "")
+func selfSignedIssuerObject() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "cert-manager.io/v1",
+		"kind":       "ClusterIssuer",
+		"metadata": map[string]any{
+			"name":   defaultIssuerName,
+			"labels": issuerLabels(defaultIssuerName),
+		},
+		"spec": map[string]any{
+			"selfSigned": map[string]any{},
+		},
+	}}
 }
 
-func acmeIssuer(c Cluster, name, profile string) string {
-	server, authority, email := letsEncrypt, "", ""
-	if c.ACMEServer != "" {
-		server = strconv.Quote(c.ACMEServer)
+func issuerObject(acme model.ACMEConfig, isPublic bool) *unstructured.Unstructured {
+	if !isPublic {
+		return selfSignedIssuerObject()
 	}
-	if c.ACMECA != "" {
-		authority = fmt.Sprintf("    caBundle: %q\n", base64.StdEncoding.EncodeToString([]byte(c.ACMECA)))
-	}
-	if c.Email != "" {
-		email = fmt.Sprintf("    email: %q\n", c.Email)
-	}
-	if profile != "" {
-		profile = "    profile: " + profile + "\n"
-	}
-	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: %[1]s
-  labels:
-%[2]sspec:
-  acme:
-    server: %[3]s
-%[4]s%[5]s%[6]s    privateKeySecretRef:
-      name: %[7]s
-    solvers:
-      - http01:
-          ingress:
-            ingressClassName: %[8]s
-`, name, yamlMap(4, issuerLabels(name)), server, authority, email, profile, acmeAccountSecret(name), traefikName)
+	return acmeIssuerObject(acme, defaultIssuerName, "")
 }
 
 const maxCertificateAddresses = 25
 
-func addressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) string {
+var nodeAddressManagedEntries = []objectEntry{
+	{gk: schema.GroupKind{Group: "traefik.io", Kind: "IngressRoute"}, namespace: systemNamespace, name: nodeAddressesName},
+	{gk: schema.GroupKind{Group: "traefik.io", Kind: "TLSStore"}, namespace: systemNamespace, name: tlsStoreDefaultName},
+	{gk: schema.GroupKind{Group: "cert-manager.io", Kind: "Certificate"}, namespace: systemNamespace, name: nodeAddressesName},
+	{gk: schema.GroupKind{Group: "cert-manager.io", Kind: "ClusterIssuer"}, name: nodeAddressesName},
+}
+
+func addressObjectList(acme model.ACMEConfig, controlPlane netip.Addr, others []netip.Addr) []*unstructured.Unstructured {
 	others = slices.DeleteFunc(slices.Clone(others), func(a netip.Addr) bool { return !public(a) })
 	named := others
 	if public(controlPlane) {
 		named = append([]netip.Addr{controlPlane}, others...)
 	}
 	if len(named) == 0 {
-		return ""
+		return nil
 	}
 	named = named[:min(len(named), maxCertificateAddresses)]
-	labels := yamlMap(4, systemLabels(partNodeAddresses))
-	var b strings.Builder
-	b.WriteString(acmeIssuer(c, nodeAddressesName, "shortlived"))
-	fmt.Fprintf(&b, `---
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: %[1]s
-  namespace: %[2]s
-  labels:
-%[4]sspec:
-  secretName: %[3]s
-  issuerRef:
-    kind: ClusterIssuer
-    name: %[1]s
-  ipAddresses:
-`, nodeAddressesName, systemNamespace, nodeAddressesSecretName, labels)
-	for _, a := range named {
-		fmt.Fprintf(&b, "    - %q\n", a.String())
+	ips := make([]any, len(named))
+	for i, a := range named {
+		ips[i] = a.String()
 	}
-	fmt.Fprintf(&b, `---
-apiVersion: traefik.io/v1alpha1
-kind: TLSStore
-metadata:
-  name: %[1]s
-  namespace: %[2]s
-  labels:
-%[4]sspec:
-  defaultCertificate:
-    secretName: %[3]s
-`, tlsStoreDefaultName, systemNamespace, nodeAddressesSecretName, labels)
+	objs := []*unstructured.Unstructured{
+		acmeIssuerObject(acme, nodeAddressesName, "shortlived"),
+		{Object: map[string]any{
+			"apiVersion": "cert-manager.io/v1",
+			"kind":       "Certificate",
+			"metadata": map[string]any{
+				"name":      nodeAddressesName,
+				"namespace": systemNamespace,
+				"labels":    systemLabels(partNodeAddresses),
+			},
+			"spec": map[string]any{
+				"secretName": nodeAddressesSecretName,
+				"issuerRef": map[string]any{
+					"kind": "ClusterIssuer",
+					"name": nodeAddressesName,
+				},
+				"ipAddresses": ips,
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "traefik.io/v1alpha1",
+			"kind":       "TLSStore",
+			"metadata": map[string]any{
+				"name":      tlsStoreDefaultName,
+				"namespace": systemNamespace,
+				"labels":    systemLabels(partNodeAddresses),
+			},
+			"spec": map[string]any{
+				"defaultCertificate": map[string]any{
+					"secretName": nodeAddressesSecretName,
+				},
+			},
+		}},
+	}
 	if len(others) > 0 {
-		var hosts []string
-		for _, a := range others {
-			hosts = append(hosts, "Host(`"+a.String()+"`)")
+		hosts := make([]string, len(others))
+		for i, a := range others {
+			hosts[i] = "Host(`" + a.String() + "`)"
 		}
-		fmt.Fprintf(&b, `---
-apiVersion: traefik.io/v1alpha1
-kind: IngressRoute
-metadata:
-  name: %[1]s
-  namespace: %[2]s
-  labels:
-%[5]sspec:
-  entryPoints: [websecure]
-  routes:
-    - match: (%[3]s) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
-      kind: Rule
-      priority: 10000
-      services:
-        - name: %[4]s
-          port: http
-  tls: {}
-`, nodeAddressesName, systemNamespace, strings.Join(hosts, " || "), consoleName, labels)
+		objs = append(objs, consoleIngressRoute(
+			nodeAddressesName,
+			systemLabels(partNodeAddresses),
+			"("+strings.Join(hosts, " || ")+")",
+			nil,
+			map[string]any{},
+		))
 	}
-	return b.String()
+	return objs
+}
+
+func consoleIngressRoute(name string, labels map[string]any, hostMatch string, extraRoutes []any, tls map[string]any) *unstructured.Unstructured {
+	routes := make([]any, 0, 1+len(extraRoutes))
+	routes = append(routes, map[string]any{
+		"match":    hostMatch + " && (Path(`/console`) || PathPrefix(`/console/`))",
+		"kind":     "Rule",
+		"priority": int64(10000),
+		"services": []any{
+			map[string]any{
+				"name": consoleName,
+				"port": "http",
+			},
+		},
+	})
+	routes = append(routes, extraRoutes...)
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "traefik.io/v1alpha1",
+		"kind":       "IngressRoute",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": systemNamespace,
+			"labels":    labels,
+		},
+		"spec": map[string]any{
+			"entryPoints": []any{"websecure"},
+			"routes":      routes,
+			"tls":         tls,
+		},
+	}}
+}
+
+var bootstrapCRDs = []struct {
+	gk      schema.GroupKind
+	version string
+	label   string
+}{
+	{gk: schema.GroupKind{Group: "cert-manager.io", Kind: "ClusterIssuer"}, version: "v1", label: "cert-manager ClusterIssuer CRD"},
+	{gk: schema.GroupKind{Group: "cert-manager.io", Kind: "Certificate"}, version: "v1", label: "cert-manager Certificate CRD"},
+	{gk: schema.GroupKind{Group: "traefik.io", Kind: "IngressRoute"}, version: "v1alpha1", label: "Traefik IngressRoute CRD"},
+	{gk: schema.GroupKind{Group: "traefik.io", Kind: "TLSStore"}, version: "v1alpha1", label: "Traefik TLSStore CRD"},
+	{gk: schema.GroupKind{Group: "traefik.io", Kind: "Middleware"}, version: "v1alpha1", label: "Traefik Middleware CRD"},
+}
+
+func (a *api) bootstrapMissing(ctx context.Context) ([]string, error) {
+	var missing []string
+	ns, err := a.client.CoreV1().Namespaces().Get(ctx, systemNamespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		missing = append(missing, systemNamespace+" namespace")
+	} else if err != nil {
+		return nil, fmt.Errorf("reading %s namespace: %w", systemNamespace, err)
+	} else if ns.DeletionTimestamp != nil {
+		missing = append(missing, systemNamespace+" namespace")
+	}
+
+	webhook, err := a.client.AppsV1().Deployments(certManagerNamespace).Get(ctx, certManagerWebhookName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		missing = append(missing, "cert-manager's webhook")
+	} else if err != nil {
+		return nil, fmt.Errorf("reading %s deployment: %w", certManagerWebhookName, err)
+	} else if webhook.DeletionTimestamp != nil || webhook.Status.AvailableReplicas < 1 {
+		missing = append(missing, "cert-manager's webhook")
+	} else {
+		caMissing := false
+		vwc, err := a.client.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, certManagerWebhookName, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+			return nil, fmt.Errorf("reading %s validating webhook: %w", certManagerWebhookName, err)
+		}
+		if err == nil {
+			if len(vwc.Webhooks) == 0 {
+				caMissing = true
+			}
+			for _, wh := range vwc.Webhooks {
+				if len(wh.ClientConfig.CABundle) == 0 {
+					caMissing = true
+					break
+				}
+			}
+		}
+		if !caMissing {
+			mwc, err := a.client.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, certManagerWebhookName, metav1.GetOptions{})
+			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+				return nil, fmt.Errorf("reading %s mutating webhook: %w", certManagerWebhookName, err)
+			}
+			if err == nil {
+				if len(mwc.Webhooks) == 0 {
+					caMissing = true
+				}
+				for _, wh := range mwc.Webhooks {
+					if len(wh.ClientConfig.CABundle) == 0 {
+						caMissing = true
+						break
+					}
+				}
+			}
+		}
+		if caMissing {
+			missing = append(missing, "cert-manager's webhook CA bundle")
+		}
+	}
+
+	resetDone := false
+	for _, crd := range bootstrapCRDs {
+		_, err := a.mapper.RESTMappingWithContext(ctx, crd.gk, crd.version)
+		if meta.IsNoMatchError(err) && !resetDone {
+			a.mapper.ResetWithContext(ctx)
+			resetDone = true
+			_, err = a.mapper.RESTMappingWithContext(ctx, crd.gk, crd.version)
+		}
+		if err != nil {
+			if meta.IsNoMatchError(err) {
+				missing = append(missing, crd.label)
+				continue
+			}
+			return nil, fmt.Errorf("discovering %s: %w", crd.label, err)
+		}
+	}
+	return missing, nil
+}
+
+func bootstrapProgressState(missing []string) string {
+	var waiting []string
+	if slices.ContainsFunc(missing, func(s string) bool { return strings.HasPrefix(s, systemNamespace) }) {
+		waiting = append(waiting, "system namespace")
+	}
+	if slices.ContainsFunc(missing, func(s string) bool { return strings.HasPrefix(s, "cert-manager") }) {
+		waiting = append(waiting, "cert-manager")
+	}
+	if slices.ContainsFunc(missing, func(s string) bool { return strings.HasPrefix(s, "Traefik") }) {
+		waiting = append(waiting, "Traefik")
+	}
+	if len(waiting) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d of 3 ready: waiting for %s", 3-len(waiting), waiting[0])
+}
+
+func (a *api) waitBootstrapReady(ctx context.Context, tell func(orchestrator.Progress)) error {
+	var (
+		missing []string
+		lastErr error
+		waited  bool
+	)
+	err := poll(ctx, servicesTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
+		still, err := a.bootstrapMissing(ctx)
+		if err != nil {
+			if ctx.Err() == nil || (len(missing) == 0 && lastErr == nil) {
+				lastErr = err
+			}
+			if tell != nil && !waited {
+				waited = true
+				tell(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "waiting for cluster services"})
+			}
+			return false, nil
+		}
+		lastErr = nil
+		missing = still
+		if len(missing) > 0 {
+			waited = true
+			if tell != nil {
+				tell(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: bootstrapProgressState(missing)})
+			}
+			return false, nil
+		}
+		if waited && tell != nil {
+			tell(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "Ready"})
+		}
+		return true, nil
+	})
+	if errors.Is(err, errNotInTime) {
+		if lastErr != nil {
+			return fmt.Errorf("the cluster isn't ready for certificates: %w", lastErr)
+		}
+		if len(missing) == 0 {
+			return errors.New("the cluster isn't ready for certificates: timed out checking cluster readiness")
+		}
+		return fmt.Errorf("the cluster isn't ready for certificates: still waiting for %s", strings.Join(missing, ", "))
+	}
+	return err
 }
 
 func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving string) (controlPlane netip.Addr, others []netip.Addr, err error) {
@@ -444,7 +619,7 @@ func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving str
 		if added.Name != "" && n.Name == added.Name {
 			address, joined = added.PublicAddress, true
 		}
-		switch isControlPlane := n.Labels[controlPlaneRoleLabel] == "true"; {
+		switch isControlPlane := n.Labels[controlPlaneRoleLabel] == "true" || (added.Name != "" && n.Name == added.Name && added.ControlPlane); {
 		case !public(address) || address == controlPlane || slices.Contains(others, address):
 		case isControlPlane && !controlPlane.IsValid():
 			controlPlane = address
@@ -453,7 +628,11 @@ func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving str
 		}
 	}
 	if added.Name != "" && !joined && added.Name != leaving && public(added.PublicAddress) && added.PublicAddress != controlPlane && !slices.Contains(others, added.PublicAddress) {
-		others = append(others, added.PublicAddress)
+		if added.ControlPlane && !controlPlane.IsValid() {
+			controlPlane = added.PublicAddress
+		} else {
+			others = append(others, added.PublicAddress)
+		}
 	}
 	return controlPlane, others, nil
 }
@@ -524,25 +703,48 @@ func (a *api) reconcileAppNetworkPolicies(ctx context.Context, added model.Node,
 	})
 }
 
-func (b *Backend) writeCertificates(ctx context.Context, a *api, cp orchestrator.Host, added model.Node, leaving string) error {
+func (b *Backend) reconcileCertificates(ctx context.Context, a *api, acme model.ACMEConfig, added model.Node, leaving string) (bool, error) {
 	controlPlane, others, err := a.publicAddresses(ctx, added, leaving)
 	if err != nil {
-		return err
+		return false, err
 	}
-	c := b.clusterSnapshot()
-	if err := write(ctx, cp, autoDeployFile(manifestIssuer), issuerManifest(c, controlPlane.IsValid() || len(others) > 0)); err != nil {
-		return fmt.Errorf("writing the issuer: %w", err)
+	rec := a.objects()
+	issuer := issuerObject(acme, controlPlane.IsValid() || len(others) > 0)
+	objs := addressObjectList(acme, controlPlane, others)
+	checkObjs := make([]*unstructured.Unstructured, 0, 1+len(objs))
+	checkObjs = append(checkObjs, issuer)
+	checkObjs = append(checkObjs, objs...)
+	if err := rec.preflight(ctx, checkObjs, refuseClusterTerminating); err != nil {
+		return false, fmt.Errorf("applying the issuer: %w", err)
 	}
-	if err := write(ctx, cp, autoDeployFile(manifestAddresses), addressObjects(c, controlPlane, others)); err != nil {
-		return fmt.Errorf("writing the certificate of the nodes' addresses: %w", err)
+	if err := rec.put(ctx, issuer, putOptions{
+		check:    refuseClusterTerminating,
+		preApply: replaceClusterIssuerSpecIfNeeded,
+	}); err != nil {
+		return true, fmt.Errorf("applying the issuer: %w", err)
 	}
-	return nil
+	for _, obj := range objs {
+		opts := putOptions{check: refuseClusterTerminating}
+		if obj.GetKind() == "ClusterIssuer" {
+			opts.preApply = replaceClusterIssuerSpecIfNeeded
+		}
+		if err := rec.put(ctx, obj, opts); err != nil {
+			return true, fmt.Errorf("applying the certificate of the nodes' addresses: %w", err)
+		}
+	}
+	if err := rec.pruneOwned(ctx, nodeAddressManagedEntries, entriesOf(objs), func(o metav1.Object) bool {
+		return ownedBySystem(o, partNodeAddresses)
+	}, func(e objectEntry, err error) error {
+		return fmt.Errorf("removing %s: %w", e.kindAndName(), err)
+	}); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 const (
-	consoleAppliedTimeout = 2 * time.Minute
-	consoleReadyTimeout   = 5 * time.Minute
-	consoleStateRead      = 5 * time.Second
+	consoleReadyTimeout = 5 * time.Minute
+	consoleStateRead    = 5 * time.Second
 )
 
 func systemObjects(controlPlane netip.Addr) string {
@@ -637,135 +839,192 @@ metadata:
 `, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName)
 }
 
-func consoleObjects(console model.ConsoleSpec, addresses []netip.Addr) string {
+var consoleIngressEntry = objectEntry{
+	gk:        schema.GroupKind{Group: "traefik.io", Kind: "IngressRoute"},
+	namespace: systemNamespace,
+	name:      consoleName,
+}
+
+func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*unstructured.Unstructured {
 	var hosts []string
 	for _, a := range addresses {
+		if !a.IsValid() || a.Zone() != "" {
+			continue
+		}
 		hosts = append(hosts, "Host(`"+a.String()+"`)")
 	}
-	labels4 := yamlMap(4, versionedSystemLabels(partConsole, console.Version))
-	labels8 := yamlMap(8, versionedSystemLabels(partConsole, console.Version))
-	sel4 := yamlMap(4, consoleSelector())
-	sel6 := yamlMap(6, consoleSelector())
-	return fmt.Sprintf(`apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: %[4]s
-  namespace: %[1]s
-  labels:
-%[6]s---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: %[4]s
-  labels:
-%[6]srules:
-  - apiGroups: [""]
-    resources: [pods, namespaces, replicationcontrollers, nodes, configmaps]
-    verbs: [list]
-  - apiGroups: [apps]
-    resources: [deployments, replicasets, statefulsets, daemonsets]
-    verbs: [list]
-  - apiGroups: [batch]
-    resources: [cronjobs, jobs]
-    verbs: [list]
-  - apiGroups: [networking.k8s.io]
-    resources: [ingresses]
-    verbs: [list]
-  - apiGroups: [""]
-    resources: [pods/log]
-    verbs: [get]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: %[4]s
-  labels:
-%[6]sroleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: %[4]s
-subjects:
-  - kind: ServiceAccount
-    name: %[4]s
-    namespace: %[1]s
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: %[4]s
-  namespace: %[1]s
-  labels:
-%[6]sspec:
-  replicas: 1
-  strategy:
-    type: Recreate
-  selector:
-    matchLabels:
-%[9]s  template:
-    metadata:
-      labels:
-%[7]s    spec:
-      serviceAccountName: %[4]s
-      nodeSelector:
-        %[10]s: "true"
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-      containers:
-        - name: %[5]s
-          image: %[2]q
-          securityContext:
-            readOnlyRootFilesystem: true
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: [ALL]
-          ports:
-            - name: http
-              containerPort: 8080
-          readinessProbe:
-            httpGet:
-              path: /console/login
-              port: http
-          volumeMounts:
-            - name: run
-              mountPath: /run/console
-      volumes:
-        - name: run
-          emptyDir:
-            medium: Memory
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: %[4]s
-  namespace: %[1]s
-  labels:
-%[6]sspec:
-  selector:
-%[8]s  ports:
-    - name: http
-      port: 80
-      targetPort: http
----
-apiVersion: traefik.io/v1alpha1
-kind: IngressRoute
-metadata:
-  name: %[4]s
-  namespace: %[1]s
-  labels:
-%[6]sspec:
-  entryPoints: [websecure]
-  routes:
-    - match: (%[3]s) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
-      kind: Rule
-      priority: 10000
-      services:
-        - name: %[4]s
-          port: http
-  tls: {}
-`, systemNamespace, console.Image, strings.Join(hosts, " || "), consoleName, consoleContainer, labels4, labels8, sel4, sel6, controlPlaneRoleLabel)
+	labels := func() map[string]any {
+		return versionedSystemLabels(partConsole, console.Version)
+	}
+	objs := []*unstructured.Unstructured{
+		{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ServiceAccount",
+			"metadata": map[string]any{
+				"name":      consoleName,
+				"namespace": systemNamespace,
+				"labels":    labels(),
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "ClusterRole",
+			"metadata": map[string]any{
+				"name":   consoleName,
+				"labels": labels(),
+			},
+			"rules": []any{
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"pods", "namespaces", "replicationcontrollers", "nodes", "configmaps"},
+					"verbs":     []any{"list"},
+				},
+				map[string]any{
+					"apiGroups": []any{"apps"},
+					"resources": []any{"deployments", "replicasets", "statefulsets", "daemonsets"},
+					"verbs":     []any{"list"},
+				},
+				map[string]any{
+					"apiGroups": []any{"batch"},
+					"resources": []any{"cronjobs", "jobs"},
+					"verbs":     []any{"list"},
+				},
+				map[string]any{
+					"apiGroups": []any{"networking.k8s.io"},
+					"resources": []any{"ingresses"},
+					"verbs":     []any{"list"},
+				},
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"pods/log"},
+					"verbs":     []any{"get"},
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "ClusterRoleBinding",
+			"metadata": map[string]any{
+				"name":   consoleName,
+				"labels": labels(),
+			},
+			"roleRef": map[string]any{
+				"apiGroup": "rbac.authorization.k8s.io",
+				"kind":     "ClusterRole",
+				"name":     consoleName,
+			},
+			"subjects": []any{
+				map[string]any{
+					"kind":      "ServiceAccount",
+					"name":      consoleName,
+					"namespace": systemNamespace,
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      consoleName,
+				"namespace": systemNamespace,
+				"labels":    labels(),
+			},
+			"spec": map[string]any{
+				"replicas": int64(1),
+				"strategy": map[string]any{
+					"type": "Recreate",
+				},
+				"selector": map[string]any{
+					"matchLabels": consoleSelector(),
+				},
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"labels": labels(),
+					},
+					"spec": map[string]any{
+						"serviceAccountName": consoleName,
+						"nodeSelector": map[string]any{
+							controlPlaneRoleLabel: "true",
+						},
+						"securityContext": map[string]any{
+							"runAsNonRoot": true,
+							"runAsUser":    int64(65532),
+							"runAsGroup":   int64(65532),
+							"fsGroup":      int64(65532),
+						},
+						"containers": []any{
+							map[string]any{
+								"name":  consoleContainer,
+								"image": console.Image,
+								"securityContext": map[string]any{
+									"readOnlyRootFilesystem":   true,
+									"allowPrivilegeEscalation": false,
+									"capabilities": map[string]any{
+										"drop": []any{"ALL"},
+									},
+								},
+								"ports": []any{
+									map[string]any{
+										"name":          "http",
+										"containerPort": int64(8080),
+									},
+								},
+								"readinessProbe": map[string]any{
+									"httpGet": map[string]any{
+										"path": "/console/login",
+										"port": "http",
+									},
+								},
+								"volumeMounts": []any{
+									map[string]any{
+										"name":      "run",
+										"mountPath": "/run/console",
+									},
+								},
+							},
+						},
+						"volumes": []any{
+							map[string]any{
+								"name": "run",
+								"emptyDir": map[string]any{
+									"medium": "Memory",
+								},
+							},
+						},
+					},
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Service",
+			"metadata": map[string]any{
+				"name":      consoleName,
+				"namespace": systemNamespace,
+				"labels":    labels(),
+			},
+			"spec": map[string]any{
+				"selector": consoleSelector(),
+				"ports": []any{
+					map[string]any{
+						"name":       "http",
+						"port":       int64(80),
+						"targetPort": "http",
+					},
+				},
+			},
+		}},
+	}
+	if len(hosts) > 0 {
+		objs = append(objs, consoleIngressRoute(
+			consoleName,
+			labels(),
+			"("+strings.Join(hosts, " || ")+")",
+			nil,
+			map[string]any{},
+		))
+	}
+	return objs
 }
 
 func (a *api) readConsoleState(ctx context.Context) (model.ComponentState, error) {
@@ -800,60 +1059,45 @@ func (b *Backend) RunConsole(ctx context.Context, console model.ConsoleSpec, add
 }
 
 func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
-	host, _ := b.controlPlane()
-	if host == nil {
-		return errNoControlPlane
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
 	}
 	if !isSafeConsoleImageRef(console.Image) {
 		return fmt.Errorf("console image %q is invalid", console.Image)
 	}
-	if err := write(ctx, host, autoDeployFile(manifestConsole), consoleObjects(console, addresses)); err != nil {
-		return fmt.Errorf("writing the console's objects: %w", err)
+	b.mu.Lock()
+	hasConn := b.api != nil || b.host != nil
+	b.mu.Unlock()
+	if !hasConn {
+		return errNoControlPlane
 	}
 	tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole})
-	state := func(text string) {
-		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: text})
-	}
 	a, err := b.connect(ctx)
 	if err != nil {
 		return err
 	}
-	deployments := a.client.AppsV1().Deployments(systemNamespace)
+	objs := consoleObjectList(console, addresses)
+	rec := a.objects()
+	if err := rec.preflight(ctx, objs, refuseClusterTerminating); err != nil {
+		return fmt.Errorf("applying the console's objects: %w", err)
+	}
+	for _, obj := range objs {
+		if err := rec.put(ctx, obj, putOptions{check: refuseClusterTerminating}); err != nil {
+			return fmt.Errorf("applying the console's objects: %w", err)
+		}
+	}
+	if !hasEntry(entriesOf(objs), consoleIngressEntry) {
+		if err := rec.deleteOwned(ctx, consoleIngressEntry, func(o metav1.Object) bool {
+			return ownedBySystem(o, partConsole)
+		}); err != nil {
+			return fmt.Errorf("applying the console's objects: %w", err)
+		}
+	}
+	state := func(text string) {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: text})
+	}
 	wantVersion := labelSafeVersion(console.Version)
-	var why error
-	err = poll(ctx, consoleAppliedTimeout, 2*time.Second, func(ctx context.Context) (bool, error) {
-		d, err := deployments.Get(ctx, consoleName, metav1.GetOptions{})
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				state("waiting for the cluster to start it")
-			}
-			why = err
-			return false, nil
-		}
-		runs := ""
-		if containers := d.Spec.Template.Spec.Containers; len(containers) > 0 {
-			runs = containers[0].Image
-		}
-		runsVersion := versionOf(d)
-		versionMatch := wantVersion == "" || runsVersion == wantVersion
-		if runs != console.Image {
-			why = fmt.Errorf("the console runs %s", runs)
-		} else if !versionMatch {
-			why = fmt.Errorf("the console runs %s (version %q, want %q)", runs, runsVersion, wantVersion)
-		} else {
-			why = fmt.Errorf("the console runs %s", runs)
-		}
-		if runs != console.Image || !versionMatch {
-			state("waiting for the cluster to start it")
-		}
-		return runs == console.Image && versionMatch, nil
-	})
-	if errors.Is(err, errNotInTime) {
-		return fmt.Errorf("the console's objects weren't applied: %w", why)
-	}
-	if err != nil {
-		return err
-	}
+	deployments := a.client.AppsV1().Deployments(systemNamespace)
 	waiting := "its deployment wasn't read in time"
 	err = poll(ctx, consoleReadyTimeout, time.Second, func(ctx context.Context) (bool, error) {
 		d, err := deployments.Get(ctx, consoleName, metav1.GetOptions{})
@@ -863,9 +1107,24 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 			}
 			return false, nil
 		}
+		if d.DeletionTimestamp != nil {
+			waiting = "its deployment is being deleted"
+			return false, nil
+		}
+		if len(d.Spec.Template.Spec.Containers) == 0 || d.Spec.Template.Spec.Containers[0].Image != console.Image {
+			waiting = "its deployment image was changed concurrently"
+			return false, nil
+		}
+		if wantVersion != "" && versionOf(d) != wantVersion {
+			waiting = "its deployment version was changed concurrently"
+			return false, nil
+		}
 		w, err := deploymentRollingOut(*d)
 		if err != nil {
 			return false, err
+		}
+		if w == "" && d.Status.AvailableReplicas < 1 {
+			w = fmt.Sprintf("deployment %s: 0 replicas are available", consoleName)
 		}
 		waiting = w
 		if w == "" {
@@ -911,62 +1170,83 @@ func (a *api) consoleState(ctx context.Context, d appsv1.Deployment) (string, er
 	return r.why(want, pulling), nil
 }
 
-func consoleHostObjects(host string) string {
+var consoleHostManagedEntries = []objectEntry{
+	{gk: schema.GroupKind{Group: "traefik.io", Kind: "IngressRoute"}, namespace: systemNamespace, name: consoleHostName},
+	{gk: schema.GroupKind{Group: "traefik.io", Kind: "Middleware"}, namespace: systemNamespace, name: consoleHostName},
+	{gk: schema.GroupKind{Group: "cert-manager.io", Kind: "Certificate"}, namespace: systemNamespace, name: consoleHostName},
+}
+
+func ownedByConsoleHost(o metav1.Object) bool {
+	return ownedBySystem(o, partConsole) && o.GetLabels()[componentLabel] == componentHost
+}
+
+func consoleHostObjectList(host string) []*unstructured.Unstructured {
 	if host == "" {
-		return ""
+		return nil
 	}
-	labels := yamlMap(4, systemLabels(partConsole, componentHost))
-	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: %[1]s
-  namespace: %[2]s
-  labels:
-%[7]sspec:
-  secretName: %[3]s
-  issuerRef:
-    kind: ClusterIssuer
-    name: %[4]s
-  dnsNames:
-    - %[5]q
----
-apiVersion: traefik.io/v1alpha1
-kind: IngressRoute
-metadata:
-  name: %[1]s
-  namespace: %[2]s
-  labels:
-%[7]sspec:
-  entryPoints: [websecure]
-  routes:
-    - match: Host(`+"`%[5]s`"+`) && (Path(`+"`/console`"+`) || PathPrefix(`+"`/console/`"+`))
-      kind: Rule
-      priority: 10000
-      services:
-        - name: %[6]s
-          port: http
-    - match: Host(`+"`%[5]s`"+`) && Path(`+"`/`"+`)
-      kind: Rule
-      priority: 10000
-      middlewares:
-        - name: %[1]s
-      services:
-        - name: %[6]s
-          port: http
-  tls:
-    secretName: %[3]s
----
-apiVersion: traefik.io/v1alpha1
-kind: Middleware
-metadata:
-  name: %[1]s
-  namespace: %[2]s
-  labels:
-%[7]sspec:
-  redirectRegex:
-    regex: ^https://([^/?#]+)/(\?.*)?$
-    replacement: https://${1}/console/
-`, consoleHostName, systemNamespace, consoleHostSecretName, defaultIssuerName, host, consoleName, labels)
+	labels := func() map[string]any {
+		return systemLabels(partConsole, componentHost)
+	}
+	return []*unstructured.Unstructured{
+		{Object: map[string]any{
+			"apiVersion": "cert-manager.io/v1",
+			"kind":       "Certificate",
+			"metadata": map[string]any{
+				"name":      consoleHostName,
+				"namespace": systemNamespace,
+				"labels":    labels(),
+			},
+			"spec": map[string]any{
+				"secretName": consoleHostSecretName,
+				"issuerRef": map[string]any{
+					"kind": "ClusterIssuer",
+					"name": defaultIssuerName,
+				},
+				"dnsNames": []any{host},
+			},
+		}},
+		consoleIngressRoute(
+			consoleHostName,
+			labels(),
+			"Host(`"+host+"`)",
+			[]any{
+				map[string]any{
+					"match":    "Host(`" + host + "`) && Path(`/`)",
+					"kind":     "Rule",
+					"priority": int64(10000),
+					"middlewares": []any{
+						map[string]any{
+							"name": consoleHostName,
+						},
+					},
+					"services": []any{
+						map[string]any{
+							"name": consoleName,
+							"port": "http",
+						},
+					},
+				},
+			},
+			map[string]any{
+				"secretName": consoleHostSecretName,
+			},
+		),
+		{Object: map[string]any{
+			"apiVersion": "traefik.io/v1alpha1",
+			"kind":       "Middleware",
+			"metadata": map[string]any{
+				"name":      consoleHostName,
+				"namespace": systemNamespace,
+				"labels":    labels(),
+			},
+			"spec": map[string]any{
+				"redirectRegex": map[string]any{
+					"regex":       `^https://([^/?#]+)/(\?.*)?$`,
+					"replacement": "https://${1}/console/",
+				},
+			},
+		}},
+	}
 }
 
 func (b *Backend) ServeConsoleAt(ctx context.Context, host string) error {
@@ -978,15 +1258,27 @@ func (b *Backend) ServeConsoleAt(ctx context.Context, host string) error {
 			return err
 		}
 	}
-	cp, _ := b.controlPlane()
-	if cp == nil {
-		return errNoControlPlane
+	a, err := b.connect(ctx)
+	if err != nil {
+		return causeIfEnded(ctx, err)
 	}
-	if err := write(ctx, cp, autoDeployFile(manifestConsoleHost), consoleHostObjects(host)); err != nil {
-		if host == "" {
-			return causeIfEnded(ctx, fmt.Errorf("removing the console's objects at its host: %w", err))
+	rec := a.objects()
+	if host == "" {
+		for _, entry := range consoleHostManagedEntries {
+			if err := rec.deleteOwned(ctx, entry, ownedByConsoleHost); err != nil {
+				return causeIfEnded(ctx, fmt.Errorf("removing the console's objects at its host: %w", err))
+			}
 		}
-		return causeIfEnded(ctx, fmt.Errorf("writing the console's objects at %s: %w", host, err))
+		return nil
+	}
+	objs := consoleHostObjectList(host)
+	if err := rec.preflight(ctx, objs, refuseClusterTerminating); err != nil {
+		return causeIfEnded(ctx, fmt.Errorf("applying the console's objects at %s: %w", host, err))
+	}
+	for _, obj := range objs {
+		if err := rec.put(ctx, obj, putOptions{check: refuseClusterTerminating}); err != nil {
+			return causeIfEnded(ctx, fmt.Errorf("applying the console's objects at %s: %w", host, err))
+		}
 	}
 	return nil
 }

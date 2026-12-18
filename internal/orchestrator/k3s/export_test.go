@@ -77,19 +77,21 @@ func Scripts(c Cluster, arch string, controlPlane netip.Addr) (map[string]string
 	return scripts, nil
 }
 
-func ConsoleObjects(console model.ConsoleSpec, addresses []netip.Addr) string {
-	return consoleObjects(console, addresses)
+func ConsoleObjects(console model.ConsoleSpec, addresses []netip.Addr) []*unstructured.Unstructured {
+	return consoleObjectList(console, addresses)
 }
 
 func SystemObjects(controlPlane netip.Addr) string {
 	return systemObjects(controlPlane)
 }
 
-func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) string {
-	return addressObjects(c, controlPlane, others)
+func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) []*unstructured.Unstructured {
+	return addressObjectList(c.acmeConfig(), controlPlane, others)
 }
 
-func ConsoleHostObjects(host string) string { return consoleHostObjects(host) }
+func ConsoleHostObjects(host string) []*unstructured.Unstructured {
+	return consoleHostObjectList(host)
+}
 
 func DefaultHostIngress(app model.AppRef, route, container string, port int, host string) *unstructured.Unstructured {
 	return defaultHostIngress(app, route, []routeBackend{{Path: "/", Container: container, Port: port}}, host)

@@ -140,20 +140,12 @@ const (
 	manifestSystem        = "system"
 	manifestTraefikConfig = "traefik-config"
 	manifestCertManager   = "cert-manager"
-	manifestIssuer        = "issuer"
-	manifestAddresses     = "addresses"
-	manifestConsole       = "console"
-	manifestConsoleHost   = "console-host"
 )
 
 var autoDeployManifests = []string{
 	manifestSystem,
 	manifestTraefikConfig,
 	manifestCertManager,
-	manifestIssuer,
-	manifestAddresses,
-	manifestConsole,
-	manifestConsoleHost,
 }
 
 func autoDeployFile(name string) string {

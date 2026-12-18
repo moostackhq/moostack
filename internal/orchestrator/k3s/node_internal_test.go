@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -894,23 +895,23 @@ func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
 		}
 	}
 
-	t.Run("traefikNeedsStrictPrefix partitions", func(t *testing.T) {
+	t.Run("traefikStrictPrefixStatus partitions", func(t *testing.T) {
 		const flag = "--providers.kubernetesingress.strictprefixmatching=true"
 		for name, tc := range map[string]struct {
 			obj     *appsv1.DaemonSet
 			getErr  error
-			want    bool
+			want    traefikStrictPrefixStatus
 			wantErr string
 		}{
-			"not found":                     {want: true},
+			"not found":                     {want: traefikStrictPrefixAbsent},
 			"api error":                     {getErr: errors.New("apiserver down"), wantErr: "reading Traefik: apiserver down"},
-			"missing flag":                  {obj: ds(1, 1, 1, 1, 1, "--other"), want: true},
-			"unobserved generation":         {obj: ds(2, 1, 1, 1, 1, flag), want: true},
-			"rolling out":                   {obj: ds(2, 2, 2, 1, 2, flag), want: true},
-			"desired zero":                  {obj: ds(2, 2, 0, 0, 0, flag), want: true},
-			"zero available":                {obj: ds(2, 2, 1, 1, 0, flag), want: true},
-			"degraded multi-node with flag": {obj: ds(2, 2, 3, 3, 2, flag), want: false},
-			"ready with flag":               {obj: ds(2, 2, 1, 1, 1, flag), want: false},
+			"missing flag":                  {obj: ds(1, 1, 1, 1, 1, "--other"), want: traefikStrictPrefixMissing},
+			"unobserved generation":         {obj: ds(2, 1, 1, 1, 1, flag), want: traefikStrictPrefixRollingOut},
+			"rolling out":                   {obj: ds(2, 2, 2, 1, 2, flag), want: traefikStrictPrefixRollingOut},
+			"desired zero":                  {obj: ds(2, 2, 0, 0, 0, flag), want: traefikStrictPrefixRollingOut},
+			"zero available":                {obj: ds(2, 2, 1, 1, 0, flag), want: traefikStrictPrefixRollingOut},
+			"degraded multi-node with flag": {obj: ds(2, 2, 3, 3, 2, flag), want: traefikStrictPrefixOK},
+			"ready with flag":               {obj: ds(2, 2, 1, 1, 1, flag), want: traefikStrictPrefixOK},
 		} {
 			t.Run(name, func(t *testing.T) {
 				var objs []runtime.Object
@@ -923,15 +924,15 @@ func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
 						return true, nil, tc.getErr
 					})
 				}
-				got, err := (&api{client: client}).traefikNeedsStrictPrefix(t.Context())
+				got, err := (&api{client: client}).traefikStrictPrefixStatus(t.Context())
 				if tc.wantErr != "" {
 					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-						t.Fatalf("traefikNeedsStrictPrefix() = (%t, %v), want error %q", got, err, tc.wantErr)
+						t.Fatalf("traefikStrictPrefixStatus() = (%v, %v), want error %q", got, err, tc.wantErr)
 					}
 					return
 				}
 				if err != nil || got != tc.want {
-					t.Fatalf("traefikNeedsStrictPrefix() = (%t, %v), want (%t, nil)", got, err, tc.want)
+					t.Fatalf("traefikStrictPrefixStatus() = (%v, %v), want (%v, nil)", got, err, tc.want)
 				}
 			})
 		}
@@ -959,7 +960,7 @@ func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
 			})
 			var seen []orchestrator.Progress
 			it := &items{step: orchestrator.WaitingForCluster, tell: func(p orchestrator.Progress) { seen = append(seen, p) }}
-			if err := (&api{client: client}).waitTraefikStrictPrefix(t.Context(), it); err != nil {
+			if err := (&api{client: client}).waitTraefikStrictPrefix(t.Context(), it, true); err != nil {
 				t.Fatalf("waitTraefikStrictPrefix: %v", err)
 			}
 			want := []orchestrator.Progress{
@@ -980,13 +981,13 @@ func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
 		apiFail.PrependReactor("get", "daemonsets", func(k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, errors.New("connection refused")
 		})
-		if err := (&api{client: apiFail}).waitTraefikStrictPrefix(t.Context(), &items{tell: func(orchestrator.Progress) {}}); err == nil || !strings.Contains(err.Error(), "reading Traefik: connection refused") {
+		if err := (&api{client: apiFail}).waitTraefikStrictPrefix(t.Context(), &items{tell: func(orchestrator.Progress) {}}, true); err == nil || !strings.Contains(err.Error(), "reading Traefik: connection refused") {
 			t.Fatalf("waitTraefikStrictPrefix(api error) = %v, want wrapped error", err)
 		}
 
 		synctest.Test(t, func(t *testing.T) {
 			stuck := fake.NewClientset(ds(1, 1, 1, 1, 1, "--other"))
-			err := (&api{client: stuck}).waitTraefikStrictPrefix(t.Context(), &items{tell: func(orchestrator.Progress) {}})
+			err := (&api{client: stuck}).waitTraefikStrictPrefix(t.Context(), &items{tell: func(orchestrator.Progress) {}}, true)
 			if err == nil || err.Error() != "Traefik did not finish updating its configuration in time" {
 				t.Fatalf("waitTraefikStrictPrefix(timeout) = %v, want timeout error", err)
 			}
@@ -995,7 +996,7 @@ func TestWaitTraefikStrictPrefixTracksRolloutAndArgs(t *testing.T) {
 		cause := errors.New("operator stopped")
 		ended, cancel := context.WithCancelCause(t.Context())
 		cancel(cause)
-		if err := (&api{client: fake.NewClientset()}).waitTraefikStrictPrefix(ended, &items{step: orchestrator.WaitingForCluster, tell: func(orchestrator.Progress) {}}); !errors.Is(err, cause) {
+		if err := (&api{client: fake.NewClientset()}).waitTraefikStrictPrefix(ended, &items{step: orchestrator.WaitingForCluster, tell: func(orchestrator.Progress) {}}, true); !errors.Is(err, cause) {
 			t.Fatalf("waitTraefikStrictPrefix(ended) = %v, want %v", err, cause)
 		}
 	})
@@ -1221,19 +1222,36 @@ func TestTheFilesOfANodeHoldTheEmailAndTheNamesAsGiven(t *testing.T) {
 		var issuer struct {
 			Kind string
 			Spec struct {
-				SelfSigned map[string]any `yaml:"selfSigned"`
+				SelfSigned map[string]any `json:"selfSigned"`
 				Acme       struct {
 					Email    string
 					Server   string
-					CABundle string `yaml:"caBundle"`
+					CABundle string `json:"caBundle"`
 				}
 			}
 		}
-		if err := yaml.Unmarshal([]byte(issuerManifest(Cluster{Email: v}, true)), &issuer); err != nil || issuer.Spec.Acme.Email != v || issuer.Spec.SelfSigned != nil || issuer.Kind != "ClusterIssuer" {
+		rawEmail, err := issuerObject(model.ACMEConfig{Email: v}, true).MarshalJSON()
+		if err != nil {
+			t.Errorf("marshaling issuer for email %q: %v", v, err)
+		} else if err := json.Unmarshal(rawEmail, &issuer); err != nil || issuer.Spec.Acme.Email != v || issuer.Spec.SelfSigned != nil || issuer.Kind != "ClusterIssuer" {
 			t.Errorf("the issuer of the email %q reads back as %q, self-signed %v (%v)", v, issuer.Spec.Acme.Email, issuer.Spec.SelfSigned, err)
 		}
-		if err := yaml.Unmarshal([]byte(issuerManifest(Cluster{Email: "ops@example.com", ACMEServer: v, ACMECA: v}, true)), &issuer); err != nil || issuer.Spec.Acme.Server != v || issuer.Spec.Acme.CABundle != base64.StdEncoding.EncodeToString([]byte(v)) || issuer.Spec.Acme.Email != "ops@example.com" || issuer.Spec.SelfSigned != nil {
-			t.Errorf("the issuer of the server and authority %q reads back with the server %q and the authority %q (%v)", v, issuer.Spec.Acme.Server, issuer.Spec.Acme.CABundle, err)
+		var fullIssuer struct {
+			Kind string
+			Spec struct {
+				SelfSigned map[string]any `json:"selfSigned"`
+				Acme       struct {
+					Email    string
+					Server   string
+					CABundle string `json:"caBundle"`
+				}
+			}
+		}
+		rawFull, err := issuerObject(model.ACMEConfig{Email: "ops@example.com", Server: v, CA: v}, true).MarshalJSON()
+		if err != nil {
+			t.Errorf("marshaling issuer for server/ca %q: %v", v, err)
+		} else if err := json.Unmarshal(rawFull, &fullIssuer); err != nil || fullIssuer.Spec.Acme.Server != v || fullIssuer.Spec.Acme.CABundle != base64.StdEncoding.EncodeToString([]byte(v)) || fullIssuer.Spec.Acme.Email != "ops@example.com" || fullIssuer.Spec.SelfSigned != nil {
+			t.Errorf("the issuer of the server and authority %q reads back with the server %q and the authority %q (%v)", v, fullIssuer.Spec.Acme.Server, fullIssuer.Spec.Acme.CABundle, err)
 		}
 		name, iface := v, v
 		if checkNodeNames(name, "") != nil {
@@ -1268,10 +1286,9 @@ func TestTheBoundsOfANodesOperations(t *testing.T) {
 		"the wait for a node":           {readyTimeout, 10 * time.Minute},
 		"an undo":                       {undoTimeout, 5 * time.Minute},
 		"an uncordon":                   {uncordonTimeout, 30 * time.Second},
-		"the wait for a deleted node":   {goneTimeout, time.Minute},
-		"the console's objects applied": {consoleAppliedTimeout, 2 * time.Minute},
-		"the console getting ready":     {consoleReadyTimeout, 5 * time.Minute},
-		"a request to the API":          {requestTimeout, time.Minute},
+		"the wait for a deleted node": {goneTimeout, time.Minute},
+		"the console getting ready":   {consoleReadyTimeout, 5 * time.Minute},
+		"a request to the API":        {requestTimeout, time.Minute},
 	} {
 		if bound[0] != bound[1] {
 			t.Errorf("%s has %s, want %s", name, bound[0], bound[1])
@@ -1291,24 +1308,24 @@ func FuzzTheIssuerOfACluster(f *testing.F) {
 		if !utf8.ValidString(email) || !utf8.ValidString(server) {
 			t.Skip()
 		}
-		decoder := yaml.NewDecoder(strings.NewReader(issuerManifest(Cluster{Email: email, ACMEServer: server, ACMECA: ca}, public)))
+		obj := issuerObject(model.ACMEConfig{Email: email, Server: server, CA: ca}, public)
+		raw, err := obj.MarshalJSON()
+		if err != nil {
+			t.Fatalf("marshaling issuer of %q, %q and %q: %v", email, server, ca, err)
+		}
 		var issuer struct {
 			Kind string
 			Spec struct {
-				SelfSigned map[string]any `yaml:"selfSigned"`
+				SelfSigned map[string]any `json:"selfSigned"`
 				Acme       *struct {
 					Email    *string
 					Server   string
-					CABundle string `yaml:"caBundle"`
+					CABundle string `json:"caBundle"`
 				}
 			}
 		}
-		if err := decoder.Decode(&issuer); err != nil {
+		if err := json.Unmarshal(raw, &issuer); err != nil {
 			t.Fatalf("the issuer of %q, %q and %q doesn't read: %v", email, server, ca, err)
-		}
-		var second any
-		if err := decoder.Decode(&second); err != io.EOF {
-			t.Fatalf("the issuer of %q, %q and %q holds a second document: %v, %v", email, server, ca, second, err)
 		}
 		if issuer.Kind != "ClusterIssuer" {
 			t.Fatalf("the issuer is a %q", issuer.Kind)
@@ -1503,10 +1520,13 @@ func FuzzTheObjectsOfTheNodesAddresses(f *testing.F) {
 		if !utf8.ValidString(email) || !utf8.ValidString(server) {
 			t.Skip()
 		}
-		text := addressObjects(Cluster{Email: email, ACMEServer: server, ACMECA: ca}, netip.MustParseAddr("192.0.2.10"), []netip.Addr{netip.MustParseAddr("192.0.2.11")})
-		decoder := yaml.NewDecoder(strings.NewReader(text))
+		objs := addressObjectList(model.ACMEConfig{Email: email, Server: server, CA: ca}, netip.MustParseAddr("192.0.2.10"), []netip.Addr{netip.MustParseAddr("192.0.2.11")})
 		var kinds []string
-		for {
+		for _, u := range objs {
+			raw, err := u.MarshalJSON()
+			if err != nil {
+				t.Fatalf("marshaling %s: %v", u.GetKind(), err)
+			}
 			var object struct {
 				Kind string
 				Spec struct {
@@ -1514,15 +1534,12 @@ func FuzzTheObjectsOfTheNodesAddresses(f *testing.F) {
 						Email    *string
 						Server   string
 						Profile  string
-						CABundle string `yaml:"caBundle"`
+						CABundle string `json:"caBundle"`
 					}
 				}
 			}
-			if err := decoder.Decode(&object); err != nil {
-				if err != io.EOF {
-					t.Fatalf("the objects of %q, %q and %q don't read: %v", email, server, ca, err)
-				}
-				break
+			if err := json.Unmarshal(raw, &object); err != nil {
+				t.Fatalf("the objects of %q, %q and %q don't read: %v", email, server, ca, err)
 			}
 			kinds = append(kinds, object.Kind)
 			if object.Kind != "ClusterIssuer" {
@@ -1832,12 +1849,16 @@ func TestCertManagerAndConsoleYAMLQuoting(t *testing.T) {
 		}
 	}
 	for _, img := range []string{"ghcr.io/moostackhq/console:v0.1.0", "ghcr.io/moostackhq/console:1.0", "true", "null", "123"} {
-		doc := consoleObjects(model.ConsoleSpec{Image: img, Version: "v0.1.0"}, nil)
+		objs := consoleObjectList(model.ConsoleSpec{Image: img, Version: "v0.1.0"}, nil)
 		found := false
-		for _, part := range strings.Split(doc, "\n---\n") {
+		for _, u := range objs {
+			raw, err := yaml.Marshal(u.Object)
+			if err != nil {
+				t.Fatalf("yaml.Marshal consoleObjectList(%q): %v", img, err)
+			}
 			var obj map[string]any
-			if err := yaml.Unmarshal([]byte(part), &obj); err != nil {
-				t.Fatalf("yaml.Unmarshal consoleObjects(%q): %v", img, err)
+			if err := yaml.Unmarshal(raw, &obj); err != nil {
+				t.Fatalf("yaml.Unmarshal consoleObjectList(%q): %v", img, err)
 			}
 			if obj["kind"] != "Deployment" {
 				continue
@@ -1847,11 +1868,11 @@ func TestCertManagerAndConsoleYAMLQuoting(t *testing.T) {
 			containers := spec["containers"].([]any)
 			gotImg, ok := containers[0].(map[string]any)["image"].(string)
 			if !ok || gotImg != img {
-				t.Errorf("consoleObjects(%q) image = %#v (%T), want string %q", img, containers[0].(map[string]any)["image"], containers[0].(map[string]any)["image"], img)
+				t.Errorf("consoleObjectList(%q) image = %#v (%T), want string %q", img, containers[0].(map[string]any)["image"], containers[0].(map[string]any)["image"], img)
 			}
 		}
 		if !found {
-			t.Fatalf("consoleObjects(%q) had no Deployment document", img)
+			t.Fatalf("consoleObjectList(%q) had no Deployment document", img)
 		}
 	}
 }

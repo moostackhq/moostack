@@ -115,11 +115,15 @@ func newStorageProbeClient(host orchestrator.Host, serverName, caPEM string) (*h
 		}
 		tlsCfg.RootCAs = pool
 	}
-	transport := &http.Transport{
-		TLSClientConfig: tlsCfg,
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+	dial := (&net.Dialer{}).DialContext
+	if host != nil {
+		dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
 			return host.DialTCP(ctx, addr)
-		},
+		}
+	}
+	transport := &http.Transport{
+		TLSClientConfig:   tlsCfg,
+		DialContext:       dial,
 		DisableKeepAlives: true,
 	}
 	client := &http.Client{
@@ -405,16 +409,14 @@ func (b *Backend) reconcileStorage(ctx context.Context, want model.StorageConfig
 		b.mu.Lock()
 		host := b.host
 		b.mu.Unlock()
-		if host != nil {
-			for _, name := range toApply {
-				itemName := "storage/" + name
-				tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verifying credentials"})
-				if err := drvByName[name].VerifyCredentials(ctx, host, desired[name]); err != nil {
-					tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verifying credentials", Outcome: orchestrator.Failed})
-					return err
-				}
-				tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verified", Outcome: orchestrator.Done})
+		for _, name := range toApply {
+			itemName := "storage/" + name
+			tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verifying credentials"})
+			if err := drvByName[name].VerifyCredentials(ctx, host, desired[name]); err != nil {
+				tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verifying credentials", Outcome: orchestrator.Failed})
+				return err
 			}
+			tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verified", Outcome: orchestrator.Done})
 		}
 
 		for _, name := range toApply {

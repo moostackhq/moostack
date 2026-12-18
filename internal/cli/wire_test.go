@@ -229,13 +229,14 @@ func TestTheOrchestratorOfAClusterIsToldItsVersionEmailRegistryAndControlPlane(t
 		"upload /etc/rancher/k3s/registry-client.crt -rw------- root:root " + string(nodeTLS.ClientCert),
 		"upload /etc/rancher/k3s/registry-client.key -rw------- root:root " + string(nodeTLS.ClientKey),
 		"upload /etc/rancher/k3s/registries.yaml -rw------- root:root configs:\n    10.0.0.2:5000:\n        tls:\n            ca_file: /etc/rancher/k3s/registry-ca.crt\n            cert_file: /etc/rancher/k3s/registry-client.crt\n            key_file: /etc/rancher/k3s/registry-client.key\nmirrors:\n    " + registry.Name + ":\n        endpoint:\n            - https://10.0.0.2:5000\n",
-		`email: "ops@example.com"`,
-		`server: "https://192.0.2.2:14000/dir"`,
-		`caBundle: "YW4gYXV0aG9yaXR5Cg=="`,
 	} {
 		if !strings.Contains(written, want) {
 			t.Errorf("the host wasn't written %q:\n%s", want, written)
 		}
+	}
+	cfg := orch.(*k3s.Backend).ClusterConfig()
+	if cfg.Email != "ops@example.com" || cfg.ACMEServer != "https://192.0.2.2:14000/dir" || cfg.ACMECA != "an authority\n" {
+		t.Errorf("forwarded cluster ACME config = %+v, want email/server/ca", cfg)
 	}
 	if !slices.ContainsFunc(host.stopped, func(cmd string) bool { return strings.Contains(cmd, "INSTALL_K3S_VERSION='"+k3s.DefaultVersion+"'") }) {
 		t.Errorf("the host wasn't asked to install k3s %s: %q", k3s.DefaultVersion, host.stopped)
@@ -578,8 +579,6 @@ func TestClusterOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
 	written := strings.Join(host.asked, "\n")
 	for _, want := range []string{
 		defaults.Load().Components.CertManager,
-		"ops@example.com",
-		"https://acme.example.test/directory",
 		registry.Name,
 		"10.0.0.2:5000",
 		"BEGIN CERTIFICATE",
@@ -587,6 +586,10 @@ func TestClusterOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
 		if !strings.Contains(written, want) {
 			t.Errorf("k3s uploads missing forwarded spec field %q (AddNode err=%v)", want, addErr)
 		}
+	}
+	clusterCfg := orch.(*k3s.Backend).ClusterConfig()
+	if clusterCfg.Email != "ops@example.com" || clusterCfg.ACMEServer != "https://acme.example.test/directory" || clusterCfg.ACMECA != caPEM {
+		t.Errorf("clusterOrchestratorFactory ACME = %+v, want forwarded spec", clusterCfg)
 	}
 }
 
@@ -672,8 +675,6 @@ func TestDeployOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
 	}
 	for _, want := range []string{
 		defaults.Load().Components.CertManager,
-		"deploy-ops@example.com",
-		"https://acme-deploy.example.test/directory",
 		registry.Name,
 		":5000",
 		"BEGIN CERTIFICATE",
@@ -681,6 +682,10 @@ func TestDeployOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
 		if !strings.Contains(written, want) {
 			t.Errorf("k3s uploads missing forwarded deploy spec field %q (AddNode err=%v)", want, addErr)
 		}
+	}
+	deployCfg := backend.ClusterConfig()
+	if deployCfg.Email != "deploy-ops@example.com" || deployCfg.ACMEServer != "https://acme-deploy.example.test/directory" || deployCfg.ACMECA != string(nodeTLS.CACert) {
+		t.Errorf("deployOrchestratorFactory ACME = %+v, want forwarded spec", deployCfg)
 	}
 
 	explicitSpec := spec

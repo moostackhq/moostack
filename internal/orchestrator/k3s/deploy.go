@@ -357,7 +357,15 @@ func anothers(app model.App, live *unstructured.Unstructured) error {
 	return nil
 }
 
+var (
+	errTraefikStrictPrefixMissing = errors.New("Traefik is missing strictPrefixMatching; repair its configuration with mooctl over SSH before deploying")
+	errTraefikAbsent              = errors.New("Traefik is not installed; repair the cluster with mooctl over SSH before deploying")
+)
+
 func (b *Backend) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
+	if tell == nil {
+		tell = func(orchestrator.Progress) {}
+	}
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -383,22 +391,25 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 		return causeIfEnded(ctx, err)
 	}
 	cp, _ := b.controlPlane()
-	needStrict := false
-	if cp != nil {
-		if needStrict, err = a.traefikNeedsStrictPrefix(ctx); err != nil {
+	strictStatus, err := a.traefikStrictPrefixStatus(ctx)
+	if err != nil {
+		return causeIfEnded(ctx, err)
+	}
+	if strictStatus == traefikStrictPrefixMissing && cp == nil {
+		return errTraefikStrictPrefixMissing
+	}
+	needStrict := strictStatus != traefikStrictPrefixOK
+	if cp != nil && needStrict {
+		if err := ensureTraefikConfig(ctx, cp); err != nil {
 			return causeIfEnded(ctx, err)
-		}
-		if needStrict {
-			if err := ensureTraefikConfig(ctx, cp); err != nil {
-				return causeIfEnded(ctx, err)
-			}
 		}
 	}
 	_, missing, err := a.services(ctx)
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}
-	if len(missing) > 0 || needStrict {
+	waited := len(missing) > 0 || needStrict
+	if waited {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForCluster})
 		services := items{tell: tell, step: orchestrator.WaitingForCluster}
 		if len(missing) > 0 {
@@ -408,14 +419,33 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 			}
 		}
 		if needStrict {
-			if err := a.waitTraefikStrictPrefix(ctx, &services); err != nil {
-				services.fail()
-				return causeIfEnded(ctx, err)
+			if cp == nil {
+				postStatus, err := a.traefikStrictPrefixStatus(ctx)
+				if err != nil {
+					services.fail()
+					return causeIfEnded(ctx, err)
+				}
+				switch postStatus {
+				case traefikStrictPrefixMissing:
+					services.fail()
+					return errTraefikStrictPrefixMissing
+				case traefikStrictPrefixAbsent:
+					services.fail()
+					return errTraefikAbsent
+				case traefikStrictPrefixOK:
+					needStrict = false
+				}
+			}
+			if needStrict {
+				if err := a.waitTraefikStrictPrefix(ctx, &services, cp != nil); err != nil {
+					services.fail()
+					return causeIfEnded(ctx, err)
+				}
 			}
 		}
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Applying})
-	if len(missing) > 0 || needStrict {
+	if waited {
 		if err := a.checkHosts(ctx, app); err != nil {
 			return causeIfEnded(ctx, err)
 		}

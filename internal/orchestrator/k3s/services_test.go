@@ -66,8 +66,6 @@ func (serverHost) DialTCP(ctx context.Context, _ string) (net.Conn, error) {
 	return (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(adminConfig.Host, "https://"))
 }
 
-const consoleManifest = "/var/lib/rancher/k3s/server/manifests/moostack-console.yaml"
-
 func noConsole(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
@@ -77,7 +75,6 @@ func noConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	remove := func() {
-		serverHost{}.Run(ctx, "rm -f "+consoleManifest, nil)
 		deployments := admin.AppsV1().Deployments("moostack-system")
 		deployments.Delete(ctx, "console", metav1.DeleteOptions{})
 		gone, cancel := context.WithTimeout(ctx, time.Minute)
@@ -106,7 +103,7 @@ func consoles(t *testing.T, b *k3s.Backend) []model.Running {
 	return slices.DeleteFunc(all, func(r model.Running) bool { return r.App != "" || r.Container != "console" })
 }
 
-func TestRunConsoleWritesItsObjectsWhereK3sAppliesThemAndReturnsOnceItRuns(t *testing.T) {
+func TestRunConsoleAppliesItsObjectsAndReturnsOnceItRuns(t *testing.T) {
 	noConsole(t)
 	consoleRuns(t)
 	b := k3s.Through(serverHost{}, theCluster())
@@ -118,14 +115,33 @@ func TestRunConsoleWritesItsObjectsWhereK3sAppliesThemAndReturnsOnceItRuns(t *te
 		if err := b.RunConsole(within(t, 2*time.Minute), spec, addresses, func(orchestrator.Progress) {}); err != nil {
 			t.Fatalf("RunConsole of %s: %v", spec.Image, err)
 		}
-		written, err := serverHost{}.Run(context.Background(), "cat "+consoleManifest, nil)
-		if err != nil || written != k3s.ConsoleObjects(spec, addresses) {
-			t.Errorf("the console's objects on the control plane (%v):\n%s\nwant those of %s on the two addresses", err, written, spec.Image)
+		dep, err := admin.AppsV1().Deployments("moostack-system").Get(context.Background(), "console", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("getting console deployment: %v", err)
+		}
+		if got := dep.Spec.Template.Spec.Containers[0].Image; got != spec.Image {
+			t.Errorf("console deployment image = %q, want %q", got, spec.Image)
+		}
+		if got := dep.Labels["app.kubernetes.io/version"]; got != spec.Version {
+			t.Errorf("console deployment version label = %q, want %q", got, spec.Version)
 		}
 		running := consoles(t, b)
 		if len(running) != 1 || running[0].Image != spec.Image {
 			t.Errorf("once RunConsole returned the consoles running were %+v, want one, from %s", running, spec.Image)
 		}
+	}
+
+	inCluster, err := k3s.New(adminConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := model.ConsoleSpec{Version: "v0.3.0", Image: "example.test/console@sha256:3333"}
+	if err := inCluster.RunConsole(within(t, 2*time.Minute), spec, addresses, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("zero-SSH RunConsole of %s: %v", spec.Image, err)
+	}
+	running := consoles(t, inCluster)
+	if len(running) != 1 || running[0].Image != spec.Image {
+		t.Errorf("after zero-SSH RunConsole the consoles running were %+v, want %s", running, spec.Image)
 	}
 }
 
@@ -188,14 +204,14 @@ func TestRunConsoleTellsThatTheClusterHasntStartedTheConsoleThenHowFarItsReplica
 	if got := steps.all(); !slices.Equal(got, []orchestrator.Step{orchestrator.WaitingForConsole}) {
 		t.Errorf("the steps were %v, want WaitingForConsole alone", got)
 	}
-	steps.said(t, state("waiting for the cluster to start it"), state("starting"), state("pulling the image"), state("waiting for its health check"))
+	steps.said(t, state("starting"), state("pulling the image"), state("waiting for its health check"))
 
 	var again told
 	if err := b.RunConsole(within(t, 2*time.Minute), model.ConsoleSpec{Version: "v0.1.1", Image: "example.test/console@sha256:" + unique("abcd")}, nil, again.step); err != nil {
 		t.Fatalf("RunConsole of another image: %v", err)
 	}
-	if len(again.states) == 0 || again.states[0] != state("waiting for the cluster to start it") || len(again.early) > 0 || len(again.items) > 0 {
-		t.Errorf("RunConsole of another image than the one that runs told %+v, want that the cluster hasn't started it first", again.states)
+	if len(again.early) > 0 || len(again.items) > 0 {
+		t.Errorf("RunConsole of another image told early=%+v items=%+v", again.early, again.items)
 	}
 }
 
@@ -205,6 +221,7 @@ type consoleReads struct {
 	sets    string
 	replica string
 	mu      sync.Mutex
+	applied bool
 	reads   map[string]int
 }
 
@@ -215,19 +232,81 @@ const (
 	consoleEvents     = "/api/v1/namespaces/moostack-system/events"
 )
 
+func serveConsoleDiscoveryAndApply(w http.ResponseWriter, r *http.Request) bool {
+	switch r.URL.Path {
+	case "/api":
+		fmt.Fprint(w, `{"kind":"APIVersions","versions":["v1"]}`)
+		return true
+	case "/apis":
+		fmt.Fprint(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[
+			{"name":"apps","versions":[{"groupVersion":"apps/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apps/v1","version":"v1"}},
+			{"name":"rbac.authorization.k8s.io","versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}},
+			{"name":"traefik.io","versions":[{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}],"preferredVersion":{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}}
+		]}`)
+		return true
+	case "/api/v1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[
+			{"name":"serviceaccounts","namespaced":true,"kind":"ServiceAccount"},
+			{"name":"services","namespaced":true,"kind":"Service"}
+		]}`)
+		return true
+	case "/apis/apps/v1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"apps/v1","resources":[
+			{"name":"deployments","namespaced":true,"kind":"Deployment"}
+		]}`)
+		return true
+	case "/apis/rbac.authorization.k8s.io/v1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"rbac.authorization.k8s.io/v1","resources":[
+			{"name":"clusterroles","namespaced":false,"kind":"ClusterRole"},
+			{"name":"clusterrolebindings","namespaced":false,"kind":"ClusterRoleBinding"}
+		]}`)
+		return true
+	case "/apis/traefik.io/v1alpha1":
+		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"traefik.io/v1alpha1","resources":[
+			{"name":"ingressroutes","namespaced":true,"kind":"IngressRoute"}
+		]}`)
+		return true
+	case "/api/v1/namespaces/moostack-system/serviceaccounts/console",
+		"/apis/rbac.authorization.k8s.io/v1/clusterroles/console",
+		"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/console",
+		"/api/v1/namespaces/moostack-system/services/console",
+		"/apis/traefik.io/v1alpha1/namespaces/moostack-system/ingressroutes/console":
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Object","metadata":{"name":"console","uid":"u1","resourceVersion":"1"}}`)
+		return true
+	}
+	return false
+}
+
 func (a *consoleReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if serveConsoleDiscoveryAndApply(w, r) {
+		return
+	}
+	if r.URL.Path == consoleDeployment && r.Method != http.MethodGet {
+		a.mu.Lock()
+		a.applied = true
+		a.mu.Unlock()
+		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1,"uid":"d1","resourceVersion":"2"},
+		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}}}`, a.image)
+		return
+	}
 	a.mu.Lock()
+	if r.URL.Path == consoleDeployment && !a.applied {
+		a.mu.Unlock()
+		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1,"uid":"d1","resourceVersion":"1"},
+		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}}}`, a.image)
+		return
+	}
 	if a.reads == nil {
 		a.reads = map[string]int{}
 	}
 	a.reads[r.URL.Path]++
 	n := a.reads[r.URL.Path]
 	a.mu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
 	case consoleDeployment:
 		updated := 1
-		if n > 1 && n <= 1+a.rolling {
+		if n <= a.rolling {
 			updated = 0
 		}
 		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1,"uid":"d1"},
@@ -339,7 +418,7 @@ func TestAPollOfAConsoleThatIsntReadyReadsItsReplicaSetsAndItsPodsOnceAndTheEven
 				t.Errorf("RunConsole: %v", err)
 			}
 			steps.said(t, orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: c.state})
-			for path, want := range map[string]int{consoleDeployment: 5, consoleSets: 3, consolePods: 3, consoleEvents: c.events} {
+			for path, want := range map[string]int{consoleDeployment: 4, consoleSets: 3, consolePods: 3, consoleEvents: c.events} {
 				if got := api.count(path); got != want {
 					t.Errorf("%s was read %d times, want %d", path, got, want)
 				}
@@ -357,34 +436,16 @@ func TestRunConsoleFailsInTimeForAConsoleThatDoesntGetReadyWithItsPods(t *testin
 	}
 }
 
-func TestRunConsoleFailsWhenItsObjectsArentWrittenOrArentApplied(t *testing.T) {
+func TestRunConsoleFailsWhenItsObjectsCantBeAppliedOrWithoutAConnection(t *testing.T) {
 	noConsole(t)
-	nowhere := aHost(t, "10.0.0.2")
-	err := k3s.Through(nowhere, theCluster()).RunConsole(within(t, 5*time.Second), model.ConsoleSpec{Image: "example.test/console@sha256:4444"}, nil, func(orchestrator.Progress) {})
-	if want := `the console's objects weren't applied: deployments.apps "console" not found`; err == nil || err.Error() != want {
-		t.Errorf("RunConsole on a control plane that applies nothing: %v\nwant %s", err, want)
-	}
-	if _, written := nowhere.files[consoleManifest]; !written {
-		t.Errorf("the console's objects weren't written to %s: the host has %q", consoleManifest, nowhere.left())
-	}
-
-	consoleRuns(t)
-	if err := k3s.Through(serverHost{}, theCluster()).RunConsole(within(t, 2*time.Minute), model.ConsoleSpec{Image: "example.test/console@sha256:5555"}, nil, func(orchestrator.Progress) {}); err != nil {
-		t.Fatal(err)
-	}
-	err = k3s.Through(aHost(t, "10.0.0.2"), theCluster()).RunConsole(within(t, 5*time.Second), model.ConsoleSpec{Image: "example.test/console@sha256:6666"}, nil, func(orchestrator.Progress) {})
-	if want := "the console's objects weren't applied: the console runs example.test/console@sha256:5555"; err == nil || err.Error() != want {
-		t.Errorf("RunConsole whose objects never take: %v\nwant %s", err, want)
-	}
-
-	unwritable := aHost(t, "10.0.0.2")
-	unwritable.failAt = "write 1"
-	err = k3s.Through(unwritable, theCluster()).RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: "example.test/console@sha256:7777"}, nil, func(orchestrator.Progress) {})
-	if want := "writing the console's objects: exit 1: write 1 failed"; err == nil || err.Error() != want {
-		t.Errorf("RunConsole on a control plane that takes no file: %v\nwant %s", err, want)
+	if err := backend(t).RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: "example.test/console@sha256:7777"}, nil, func(orchestrator.Progress) {}); err == nil || !strings.HasPrefix(err.Error(), "applying the console's objects: ") {
+		t.Errorf("RunConsole when apply is forbidden: %v\nwant applying the console's objects error", err)
 	}
 	if err := k3s.Through(nil, theCluster()).RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: "example.test/console@sha256:8888"}, nil, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
 		t.Errorf("RunConsole without a control plane: %v", err)
+	}
+	if err := deployer(t).RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: "bad image\nref"}, nil, func(orchestrator.Progress) {}); err == nil || !strings.Contains(err.Error(), "is invalid") {
+		t.Errorf("RunConsole with invalid image: %v", err)
 	}
 }
 
@@ -585,19 +646,37 @@ type consoleDeployments struct {
 	image   string
 	answers []string
 	mu      sync.Mutex
+	applied bool
 	reads   int
 }
 
 func (a *consoleDeployments) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if serveConsoleDiscoveryAndApply(w, r) {
+		return
+	}
 	if r.URL.Path != "/apis/apps/v1/namespaces/moostack-system/deployments/console" {
 		http.NotFound(w, r)
 		return
 	}
+	if r.Method != http.MethodGet {
+		a.mu.Lock()
+		a.applied = true
+		a.mu.Unlock()
+		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1,"uid":"d1","resourceVersion":"2"},
+		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}}}`, a.image)
+		return
+	}
 	a.mu.Lock()
+	if !a.applied {
+		a.mu.Unlock()
+		fmt.Fprintf(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"console","namespace":"moostack-system","generation":1,"uid":"d1","resourceVersion":"1"},
+		"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"console","image":%q}]}}}}`, a.image)
+		return
+	}
 	answer := a.answers[min(a.reads, len(a.answers)-1)]
 	a.reads++
 	a.mu.Unlock()
-	w.Header().Set("Content-Type", "application/json")
 	if answer != "ready" {
 		w.WriteHeader(http.StatusInternalServerError)
 		fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":%q,"code":500}`, answer)
@@ -626,7 +705,7 @@ func (h apiHost) DialTCP(ctx context.Context, _ string) (net.Conn, error) {
 
 func TestRunConsoleOutlivesAReadOfItsDeploymentThatFailsWhileItWaits(t *testing.T) {
 	t.Parallel()
-	api := &consoleDeployments{image: "example.test/console@sha256:9999", answers: []string{"ready", "etcdserver: request timed out", "ready"}}
+	api := &consoleDeployments{image: "example.test/console@sha256:9999", answers: []string{"etcdserver: request timed out", "ready"}}
 	server := httptest.NewTLSServer(api)
 	defer server.Close()
 	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
@@ -643,11 +722,11 @@ func TestRunConsoleOutlivesAReadOfItsDeploymentThatFailsWhileItWaits(t *testing.
 	if err := b.RunConsole(within(t, time.Minute), model.ConsoleSpec{Image: api.image}, nil, func(orchestrator.Progress) {}); err != nil {
 		t.Errorf("RunConsole with one read that fails while it waits: %v", err)
 	}
-	if api.reads != 3 {
-		t.Errorf("the console's Deployment was read %d times, want 3: applied, the failure, ready", api.reads)
+	if api.reads != 2 {
+		t.Errorf("the console's Deployment was read %d times while waiting, want 2: the failure, ready", api.reads)
 	}
 
-	never := &consoleDeployments{image: api.image, answers: []string{"ready", "etcdserver: request timed out"}}
+	never := &consoleDeployments{image: api.image, answers: []string{"etcdserver: request timed out"}}
 	failing := httptest.NewTLSServer(never)
 	defer failing.Close()
 	b = k3s.Through(apiHost{aHost(t, "10.0.0.2"), string(text), failing.Listener.Addr().String()}, theCluster())
@@ -657,13 +736,10 @@ func TestRunConsoleOutlivesAReadOfItsDeploymentThatFailsWhileItWaits(t *testing.
 	}
 }
 
-func TestABackendInsideTheClusterMakesNoHostANodeAndRunsNoConsole(t *testing.T) {
+func TestABackendInsideTheClusterMakesNoHostANode(t *testing.T) {
 	t.Parallel()
 	b := deployer(t)
 	ctx := within(t, time.Minute)
-	if err := b.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:1"}, nil, func(orchestrator.Progress) {}); err == nil || err.Error() != "the cluster has no control plane to reach it through" {
-		t.Errorf("RunConsole: %v", err)
-	}
 	h := aHost(t, "10.0.0.3")
 	if _, err := b.Preflight(ctx, h, orchestrator.NodeRequest{Name: "n"}); err == nil {
 		t.Error("Preflight succeeded")
@@ -676,40 +752,70 @@ func TestABackendInsideTheClusterMakesNoHostANodeAndRunsNoConsole(t *testing.T) 
 	}
 }
 
-const consoleHostManifest = "/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml"
-
 func TestTheConsolesObjectsAtAHost(t *testing.T) {
 	t.Parallel()
-	got := k3s.ConsoleHostObjects("console.c1.example.com")
+	got := marshalGoldenYAML(t, k3s.ConsoleHostObjects("console.c1.example.com")...)
 	golden(t, "console-host.golden.yaml", got)
-	if got := k3s.ConsoleHostObjects(""); got != "" {
-		t.Errorf("without a host the console has, beside its own objects:\n%s\nwant nothing", got)
+	if got := k3s.ConsoleHostObjects(""); len(got) != 0 {
+		t.Errorf("without a host the console has %d host objects, want 0", len(got))
 	}
-	if strings.Contains(k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console@sha256:1111"}, []netip.Addr{netip.MustParseAddr("192.0.2.10")}), "console.c1.example.com") {
+	consoleYAML := marshalGoldenYAML(t, k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "example.test/console@sha256:1111"}, []netip.Addr{netip.MustParseAddr("192.0.2.10")})...)
+	if strings.Contains(consoleYAML, "console.c1.example.com") {
 		t.Error("the console's own objects name a host")
 	}
 }
 
-func TestServeConsoleAtWritesTheHostsObjectsWhereK3sAppliesThemAndNoneWithoutAHost(t *testing.T) {
-	cp := aHost(t, "10.0.0.2")
-	b := k3s.Through(cp, theCluster())
+func TestServeConsoleAtAppliesAndRemovesObjectsViaKubernetesAPI(t *testing.T) {
+	noConsole(t)
+	ctx := context.Background()
+	routes := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutes"}).Namespace("moostack-system")
+	certs := objects.Resource(schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}).Namespace("moostack-system")
+	mws := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"}).Namespace("moostack-system")
+	t.Cleanup(func() {
+		_ = routes.Delete(ctx, "console-host", metav1.DeleteOptions{})
+		_ = certs.Delete(ctx, "console-host", metav1.DeleteOptions{})
+		_ = mws.Delete(ctx, "console-host", metav1.DeleteOptions{})
+	})
+
+	b := k3s.Through(aHost(t, "10.0.0.2"), theCluster())
 	if err := b.ServeConsoleAt(within(t, time.Minute), "console.c1.example.com"); err != nil {
 		t.Fatal(err)
 	}
-	if got := cp.files[consoleHostManifest]; got != k3s.ConsoleHostObjects("console.c1.example.com") || got == "" {
-		t.Errorf("%s holds\n%s\nwant the console's objects at console.c1.example.com", consoleHostManifest, got)
+	cert, err := certs.Get(ctx, "console-host", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Certificate/console-host missing: %v", err)
 	}
-	if err := b.ServeConsoleAt(within(t, time.Minute), "console.c2.example.com"); err != nil {
+	if dns, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames"); !slices.Equal(dns, []string{"console.c1.example.com"}) {
+		t.Errorf("Certificate dnsNames = %v, want [console.c1.example.com]", dns)
+	}
+
+	inCluster, err := k3s.New(adminConfig)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cp.files[consoleHostManifest]; strings.Contains(got, "c1.example.com") || got != k3s.ConsoleHostObjects("console.c2.example.com") {
-		t.Errorf("served at another host, %s holds\n%s", consoleHostManifest, got)
-	}
-	if err := b.ServeConsoleAt(within(t, time.Minute), ""); err != nil {
+	if err := inCluster.ServeConsoleAt(within(t, time.Minute), "console.c2.example.com"); err != nil {
 		t.Fatal(err)
 	}
-	if got, written := cp.files[consoleHostManifest]; got != "" || !written {
-		t.Errorf("without a host %s holds %q (written: %t), want an empty file", consoleHostManifest, got, written)
+	cert, err = certs.Get(ctx, "console-host", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Certificate/console-host missing after update: %v", err)
+	}
+	if dns, _, _ := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames"); !slices.Equal(dns, []string{"console.c2.example.com"}) {
+		t.Errorf("Certificate dnsNames after update = %v, want [console.c2.example.com]", dns)
+	}
+
+	if err := inCluster.ServeConsoleAt(within(t, time.Minute), ""); err != nil {
+		t.Fatal(err)
+	}
+	for kind, r := range map[string]interface {
+		Get(context.Context, string, metav1.GetOptions, ...string) (*unstructured.Unstructured, error)
+	}{"Certificate": certs, "IngressRoute": routes, "Middleware": mws} {
+		if _, err := r.Get(ctx, "console-host", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Errorf("%s/console-host still present after ServeConsoleAt(\"\"): %v", kind, err)
+		}
+	}
+	if err := inCluster.ServeConsoleAt(within(t, time.Minute), ""); err != nil {
+		t.Fatalf("second ServeConsoleAt(\"\"): %v", err)
 	}
 }
 
@@ -723,13 +829,13 @@ func TestServeConsoleAtRefusesWhatIsNoHostNameAndWritesNothing(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "isn't a host name") {
 			t.Errorf("ServeConsoleAt(%q): %v, want a refusal", host, err)
 		}
-		if len(cp.files) != 0 || cp.left() != "" {
-			t.Errorf("the refused host %q left %q on the control plane", host, cp.left())
+		if len(cp.files) != 0 || cp.left() != "" || len(cp.commands()) != 0 {
+			t.Errorf("the refused host %q left %q / ran %q on the control plane", host, cp.left(), cp.commands())
 		}
 	}
 }
 
-func TestServeConsoleAtFailsWithoutAControlPlaneOnAnEndedContextAndWhenItCantWrite(t *testing.T) {
+func TestServeConsoleAtFailsWithoutAControlPlaneOnAnEndedContextAndWhenAPIFails(t *testing.T) {
 	if err := k3s.Through(nil, theCluster()).ServeConsoleAt(within(t, time.Minute), "console.c1.example.com"); err == nil {
 		t.Error("ServeConsoleAt without a control plane: no error")
 	}
@@ -740,16 +846,13 @@ func TestServeConsoleAtFailsWithoutAControlPlaneOnAnEndedContextAndWhenItCantWri
 	if err := k3s.Through(cp, theCluster()).ServeConsoleAt(ended, "console.c1.example.com"); !errors.Is(err, interrupted) || len(cp.files) != 0 {
 		t.Errorf("ServeConsoleAt on an ended context: %v, with %d files written; want its cause and none", err, len(cp.files))
 	}
-	cp.failAt = "write 1"
-	err := k3s.Through(cp, theCluster()).ServeConsoleAt(within(t, time.Minute), "console.c1.example.com")
-	if err == nil || !strings.HasPrefix(err.Error(), "writing the console's objects at console.c1.example.com: ") {
-		t.Errorf("ServeConsoleAt on a control plane that can't be written to: %v", err)
+	err := backend(t).ServeConsoleAt(within(t, time.Minute), "console.c1.example.com")
+	if err == nil || !strings.HasPrefix(err.Error(), "applying the console's objects at console.c1.example.com: ") {
+		t.Errorf("ServeConsoleAt when apply is forbidden: %v", err)
 	}
-	cp = aHost(t, "10.0.0.2")
-	cp.failAt = "write 1"
-	err = k3s.Through(cp, theCluster()).ServeConsoleAt(within(t, time.Minute), "")
+	err = backend(t).ServeConsoleAt(within(t, time.Minute), "")
 	if err == nil || !strings.HasPrefix(err.Error(), "removing the console's objects at its host: ") {
-		t.Errorf("ServeConsoleAt without a host on a control plane that can't be written to: %v", err)
+		t.Errorf("ServeConsoleAt without a host when delete is forbidden: %v", err)
 	}
 }
 
@@ -761,7 +864,8 @@ func FuzzTheConsolesObjectsAtAHost(f *testing.F) {
 		if model.CheckHost(host) != nil {
 			return
 		}
-		text := k3s.ConsoleHostObjects(host)
+		objs := k3s.ConsoleHostObjects(host)
+		text := marshalGoldenYAML(t, objs...)
 		kinds := map[string]map[string]any{}
 		documents := yaml.NewDecoder(strings.NewReader(text))
 		for {
@@ -806,7 +910,11 @@ func TestTheConsolesObjectsAtAHostAreAppliedAndRemovedWithTheHost(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() { serverHost{}.Run(ctx, "rm -f "+consoleHostManifest, nil) })
+	t.Cleanup(func() {
+		_ = objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutes"}).Namespace("moostack-system").Delete(ctx, "console-host", metav1.DeleteOptions{})
+		_ = objects.Resource(schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}).Namespace("moostack-system").Delete(ctx, "console-host", metav1.DeleteOptions{})
+		_ = objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"}).Namespace("moostack-system").Delete(ctx, "console-host", metav1.DeleteOptions{})
+	})
 	routes := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutes"}).Namespace("moostack-system")
 	certificates := objects.Resource(schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}).Namespace("moostack-system")
 	middlewares := objects.Resource(schema.GroupVersionResource{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"}).Namespace("moostack-system")

@@ -882,8 +882,23 @@ func TestDeployRechecksHostsAfterWaitServices(t *testing.T) {
 			})
 		case "/apis/apps/v1/namespaces/kube-system/daemonsets/traefik":
 			writeJSON(w, 200, appsv1.DaemonSet{
-				ObjectMeta: metav1.ObjectMeta{Name: "traefik", Namespace: "kube-system"},
-				Status:     appsv1.DaemonSetStatus{DesiredNumberScheduled: 1, NumberAvailable: 1},
+				ObjectMeta: metav1.ObjectMeta{Name: "traefik", Namespace: "kube-system", Generation: 1},
+				Spec: appsv1.DaemonSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{
+								Name: "traefik",
+								Args: []string{"--providers.kubernetesingress.strictprefixmatching=true"},
+							}},
+						},
+					},
+				},
+				Status: appsv1.DaemonSetStatus{
+					ObservedGeneration:     1,
+					DesiredNumberScheduled: 1,
+					UpdatedNumberScheduled: 1,
+					NumberAvailable:        1,
+				},
 			})
 		case "/api/v1/namespaces/kube-system/pods":
 			servicesCalls++

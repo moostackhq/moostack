@@ -185,6 +185,7 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "/api/v1":
 		io.WriteString(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[
+			{"name":"nodes","namespaced":false,"kind":"Node","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"serviceaccounts","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"services","namespaced":true,"kind":"Service","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"configmaps","namespaced":true,"kind":"ConfigMap","verbs":["get","list","create","update","patch","delete"]},
@@ -200,7 +201,8 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			{"name":"rbac.authorization.k8s.io","versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}},
 			{"name":"apiregistration.k8s.io","versions":[{"groupVersion":"apiregistration.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"apiregistration.k8s.io/v1","version":"v1"}},
 			{"name":"cert-manager.io","versions":[{"groupVersion":"cert-manager.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"cert-manager.io/v1","version":"v1"}},
-			{"name":"storage.k8s.io","versions":[{"groupVersion":"storage.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"storage.k8s.io/v1","version":"v1"}}
+			{"name":"storage.k8s.io","versions":[{"groupVersion":"storage.k8s.io/v1","version":"v1"}],"preferredVersion":{"groupVersion":"storage.k8s.io/v1","version":"v1"}},
+			{"name":"traefik.io","versions":[{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}],"preferredVersion":{"groupVersion":"traefik.io/v1alpha1","version":"v1alpha1"}}
 		]}`)
 		return
 	case "/apis/apps/v1":
@@ -233,6 +235,13 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"cert-manager.io/v1","resources":[
 			{"name":"clusterissuers","namespaced":false,"kind":"ClusterIssuer","verbs":["get","list","create","update","patch","delete"]},
 			{"name":"certificates","namespaced":true,"kind":"Certificate","verbs":["get","list","create","update","patch","delete"]}
+		]}`)
+		return
+	case "/apis/traefik.io/v1alpha1":
+		io.WriteString(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"traefik.io/v1alpha1","resources":[
+			{"name":"ingressroutes","namespaced":true,"kind":"IngressRoute","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"tlsstores","namespaced":true,"kind":"TLSStore","verbs":["get","list","create","update","patch","delete"]},
+			{"name":"middlewares","namespaced":true,"kind":"Middleware","verbs":["get","list","create","update","patch","delete"]}
 		]}`)
 		return
 	}
@@ -1081,7 +1090,7 @@ func TestReconcileACMEDriftOnAddressIssuerAndConcurrentClusterSnapshot(t *testin
 		defer wg.Done()
 		for range 50 {
 			snap := b.clusterSnapshot()
-			_ = issuerManifest(snap, true)
+			_ = issuerObject(snap.acmeConfig(), true)
 		}
 	}()
 	wg.Wait()

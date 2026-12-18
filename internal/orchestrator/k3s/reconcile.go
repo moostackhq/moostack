@@ -45,6 +45,21 @@ func (b *Backend) setACME(acme model.ACMEConfig) {
 	b.cluster.Email = acme.Email
 	b.cluster.ACMEServer = acme.Server
 	b.cluster.ACMECA = acme.CA
+	b.hasClusterConfig = true
+}
+
+func (b *Backend) effectiveACME(ctx context.Context, a *api) (model.ACMEConfig, error) {
+	b.mu.Lock()
+	c, configured := b.cluster, b.hasClusterConfig
+	b.mu.Unlock()
+	if configured {
+		return c.acmeConfig(), nil
+	}
+	if mainACME, ok, err := a.readIssuerACME(ctx, defaultIssuerName); err != nil || ok {
+		return mainACME, err
+	}
+	addrACME, _, err := a.readIssuerACME(ctx, nodeAddressesName)
+	return addrACME, err
 }
 
 func (b *Backend) ClusterState(ctx context.Context) (model.ClusterState, error) {
@@ -347,7 +362,14 @@ func needsReplaceClusterIssuerSpec(o, live *unstructured.Unstructured) bool {
 	if o.GetKind() != "ClusterIssuer" || o.GetAPIVersion() != "cert-manager.io/v1" {
 		return false
 	}
-	if _, hasSelfSigned, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "selfSigned"); hasSelfSigned {
+	liveSpec, _, _ := unstructured.NestedMap(live.Object, "spec")
+	_, wantSelfSigned, _ := unstructured.NestedFieldNoCopy(o.Object, "spec", "selfSigned")
+	_, liveSelfSigned, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "selfSigned")
+	_, liveACME, _ := unstructured.NestedFieldNoCopy(live.Object, "spec", "acme")
+	if wantSelfSigned {
+		return !liveSelfSigned || len(liveSpec) != 1
+	}
+	if !liveACME || len(liveSpec) != 1 {
 		return true
 	}
 	wantEmail, _, _ := unstructured.NestedString(o.Object, "spec", "acme", "email")

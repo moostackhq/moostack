@@ -543,15 +543,15 @@ func TestRenderedSystemAndAddonObjectsContract(t *testing.T) {
 
 	var objs []*unstructured.Unstructured
 	objs = append(objs, mustParseYAMLDocs(t, systemObjects(cp))...)
-	objs = append(objs, mustParseYAMLDocs(t, consoleObjects(model.ConsoleSpec{
+	objs = append(objs, consoleObjectList(model.ConsoleSpec{
 		Version: "v0.1.0",
 		Image:   "ghcr.io/moostackhq/console:v0.1.0",
-	}, []netip.Addr{pub1, cp}))...)
-	objs = append(objs, mustParseYAMLDocs(t, consoleHostObjects("console.c1.example.com"))...)
-	objs = append(objs, mustParseYAMLDocs(t, addressObjects(clusterCfg, pub1, []netip.Addr{pub2}))...)
-	objs = append(objs, mustParseYAMLDocs(t, addressObjects(Cluster{}, pub1, nil))...)
-	objs = append(objs, mustParseYAMLDocs(t, issuerManifest(Cluster{}, false))...)
-	objs = append(objs, mustParseYAMLDocs(t, issuerManifest(clusterCfg, true))...)
+	}, []netip.Addr{pub1, cp})...)
+	objs = append(objs, consoleHostObjectList("console.c1.example.com")...)
+	objs = append(objs, addressObjectList(clusterCfg.acmeConfig(), pub1, []netip.Addr{pub2})...)
+	objs = append(objs, addressObjectList(model.ACMEConfig{}, pub1, nil)...)
+	objs = append(objs, issuerObject(model.ACMEConfig{}, false))
+	objs = append(objs, issuerObject(clusterCfg.acmeConfig(), true))
 	objs = append(objs, mustParseYAMLDocs(t, traefikConfig())...)
 	objs = append(objs, mustParseYAMLDocs(t, certManager(testCertManagerVersion))...)
 	objs = append(objs, acmeIssuerObject(model.ACMEConfig{Email: "ops@example.com"}, "default", ""))
@@ -757,13 +757,19 @@ func TestACMEIssuerManifestMatchesReconcileObject(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			fromManifest := mustParseYAMLDocs(t, acmeIssuer(tc.cluster, tc.issuer, tc.profile))
-			if len(fromManifest) != 1 {
-				t.Fatalf("expected 1 manifest doc, got %d", len(fromManifest))
+			var fromCluster *unstructured.Unstructured
+			if tc.issuer == defaultIssuerName {
+				fromCluster = issuerObject(tc.cluster.acmeConfig(), true)
+			} else {
+				objs := addressObjectList(tc.cluster.acmeConfig(), netip.MustParseAddr("192.0.2.10"), nil)
+				if len(objs) == 0 {
+					t.Fatal("expected node-addresses objects")
+				}
+				fromCluster = objs[0]
 			}
 			fromReconcile := acmeIssuerObject(tc.acme, tc.issuer, tc.profile)
-			if !reflect.DeepEqual(fromManifest[0].Object, fromReconcile.Object) {
-				t.Errorf("acmeIssuer manifest != acmeIssuerObject:\nmanifest:  %#v\nreconcile: %#v", fromManifest[0].Object, fromReconcile.Object)
+			if !reflect.DeepEqual(fromCluster.Object, fromReconcile.Object) {
+				t.Errorf("issuer object != acmeIssuerObject:\ncluster:   %#v\nreconcile: %#v", fromCluster.Object, fromReconcile.Object)
 			}
 		})
 	}
@@ -922,22 +928,18 @@ func FuzzYAMLMapRoundTrip(f *testing.F) {
 	})
 }
 
-func TestUninstallScriptCleansAllSevenAutoDeployManifests(t *testing.T) {
+func TestUninstallScriptCleansAllAutoDeployManifests(t *testing.T) {
 	t.Parallel()
 	script := uninstallScript(controlPlaneRole)
-	wantManifests := []string{
+	want := []string{
 		"/var/lib/rancher/k3s/server/manifests/moostack-system.yaml",
 		"/var/lib/rancher/k3s/server/manifests/moostack-traefik-config.yaml",
 		"/var/lib/rancher/k3s/server/manifests/moostack-cert-manager.yaml",
-		"/var/lib/rancher/k3s/server/manifests/moostack-issuer.yaml",
-		"/var/lib/rancher/k3s/server/manifests/moostack-addresses.yaml",
-		"/var/lib/rancher/k3s/server/manifests/moostack-console.yaml",
-		"/var/lib/rancher/k3s/server/manifests/moostack-console-host.yaml",
 	}
-	if len(autoDeployFiles()) != len(wantManifests) {
-		t.Fatalf("autoDeployFiles() count = %d, want %d", len(autoDeployFiles()), len(wantManifests))
+	if len(autoDeployFiles()) != len(want) {
+		t.Fatalf("autoDeployFiles() count = %d, want %d", len(autoDeployFiles()), len(want))
 	}
-	for _, path := range wantManifests {
+	for _, path := range want {
 		if !slices.Contains(autoDeployFiles(), path) {
 			t.Errorf("autoDeployFiles() missing %s", path)
 		}

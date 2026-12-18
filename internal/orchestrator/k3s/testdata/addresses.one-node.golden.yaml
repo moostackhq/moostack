@@ -1,17 +1,18 @@
+---
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
-  name: node-addresses
   labels:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: node-addresses
     app.kubernetes.io/part-of: moostack
+  name: node-addresses
 spec:
   acme:
-    server: https://acme-v02.api.letsencrypt.org/directory
-    profile: shortlived
     privateKeySecretRef:
       name: acme-account-node-addresses
+    profile: shortlived
+    server: https://acme-v02.api.letsencrypt.org/directory
     solvers:
       - http01:
           ingress:
@@ -20,29 +21,29 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: node-addresses
-  namespace: moostack-system
   labels:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: node-addresses
     app.kubernetes.io/part-of: moostack
+  name: node-addresses
+  namespace: moostack-system
 spec:
-  secretName: tls-node-addresses
+  ipAddresses:
+    - 192.0.2.10
   issuerRef:
     kind: ClusterIssuer
     name: node-addresses
-  ipAddresses:
-    - "192.0.2.10"
+  secretName: tls-node-addresses
 ---
 apiVersion: traefik.io/v1alpha1
 kind: TLSStore
 metadata:
-  name: default
-  namespace: moostack-system
   labels:
     app.kubernetes.io/managed-by: moostack
     app.kubernetes.io/name: node-addresses
     app.kubernetes.io/part-of: moostack
+  name: default
+  namespace: moostack-system
 spec:
   defaultCertificate:
     secretName: tls-node-addresses

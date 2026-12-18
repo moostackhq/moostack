@@ -39,6 +39,8 @@ import (
 
 func resourceToListKind(resource string) string {
 	switch resource {
+	case "nodes":
+		return "NodeList"
 	case "persistentvolumes":
 		return "PersistentVolumeList"
 	case "persistentvolumeclaims":
@@ -172,9 +174,25 @@ func localOnlyStorageConfig() model.StorageConfig {
 	}
 }
 
+type noopVerifyDriver struct{ storageDriver }
+
+func (noopVerifyDriver) VerifyCredentials(context.Context, orchestrator.Host, model.StorageProvider) error {
+	return nil
+}
+
+func skipCredentialVerify(b *Backend) {
+	drivers := b.storageDrivers()
+	wrapped := make([]storageDriver, len(drivers))
+	for i, d := range drivers {
+		wrapped[i] = noopVerifyDriver{d}
+	}
+	b.drivers = wrapped
+}
+
 func TestReconcileStorageHetznerEnableRotateUpdateAndClusterState(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 
 	const tok1 = "abc"
@@ -363,6 +381,7 @@ func TestReconcileStorageRefusesInvalidHCloudCSIVersion(t *testing.T) {
 func TestReconcileStorageHetznerCrashLoopFailsFastWithoutTokenLeak(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 
 	const secretTok = "hc_bad_revoked_token_99999"
 	hash := model.StorageSecretHash(map[string]string{"token": secretTok})
@@ -427,6 +446,7 @@ func TestReconcileStorageHetznerCrashLoopFailsFastWithoutTokenLeak(t *testing.T)
 func TestReconcileStorageHetznerRemovalGuardsAndOrderedTeardown(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 	caPEM := testStorageCA(t)
 
@@ -591,6 +611,7 @@ func TestReconcileStorageHetznerRemovalGuardsAndOrderedTeardown(t *testing.T) {
 func TestReconcileStoragePartialTeardownRecoveryAndForeignOwnershipGuard(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
@@ -910,6 +931,7 @@ func TestReconcileStorageVerifiesHetznerTokenBeforeMutatingCluster(t *testing.T)
 func TestReconcileStorageWaitsForOldControllerPodToDrain(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 
 	const tok = "hc_drain_test_token"
 	newHash := model.StorageSecretHash(map[string]string{"token": tok})
@@ -994,6 +1016,7 @@ func TestReconcileStorageWaitsForOldControllerPodToDrain(t *testing.T) {
 func TestReadHetznerStorageDetectsSecretAndCAMismatch(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 	caPEM := testStorageCA(t)
 
@@ -1025,6 +1048,7 @@ func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
 	t.Run("foreign helm hcloud-csi pods do not block teardown or readiness", func(t *testing.T) {
 		t.Parallel()
 		s, b := newFakeClusterServer(t)
+		skipCredentialVerify(b)
 		makeHCloudCSIReadyHook(s)
 
 		s.put(&unstructured.Unstructured{Object: map[string]any{
@@ -1164,6 +1188,7 @@ func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
 	t.Run("writeStorageRecord failure preserves existing StorageClass during fsType change", func(t *testing.T) {
 		t.Parallel()
 		s, b := newFakeClusterServer(t)
+		skipCredentialVerify(b)
 		makeHCloudCSIReadyHook(s)
 
 		if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
@@ -1236,7 +1261,7 @@ func TestHCloudCSIForeignPodsAndPartialLabelsOwnershipGuards(t *testing.T) {
 func TestReconcileStorageCleanupStateMachine(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
-	b.drivers = []storageDriver{localStorageDriver{}, hetznerStorageDriver{}, syntheticSTSDriver{}}
+	b.drivers = []storageDriver{localStorageDriver{}, noopVerifyDriver{hetznerStorageDriver{}}, syntheticSTSDriver{}}
 	s.onGet = func(s *fakeClusterServer, key string, obj *unstructured.Unstructured) (int, any, bool) {
 		if obj == nil {
 			return 0, nil, false
@@ -1409,6 +1434,7 @@ func TestReadHetznerStorageDriftSidecarsMissingDSAndLongOCITag(t *testing.T) {
 	runCase := func(tag string, mutate func(s *fakeClusterServer)) string {
 		t.Helper()
 		s, b := newFakeClusterServer(t)
+		skipCredentialVerify(b)
 		makeHCloudCSIReadyHook(s)
 		cfg := model.StorageConfig{
 			Default: "local",
@@ -2053,7 +2079,7 @@ func TestReconcileStoragePhase1PreflightTwoProvidersBeforeMutation(t *testing.T)
 func TestReconcileStorageProgressImmutableSCReplaceAndMultiProviderTeardown(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
-	b.drivers = []storageDriver{localStorageDriver{}, hetznerStorageDriver{}, syntheticSTSDriver{}}
+	b.drivers = []storageDriver{localStorageDriver{}, noopVerifyDriver{hetznerStorageDriver{}}, syntheticSTSDriver{}}
 
 	readyHook := func(s *fakeClusterServer, key string, obj *unstructured.Unstructured) (int, any, bool) {
 		if obj == nil {
@@ -2216,6 +2242,7 @@ func TestReconcileStorageProgressImmutableSCReplaceAndMultiProviderTeardown(t *t
 func TestReconcileStorageRetryTeardownPreservesRecordedStorageClassGuard(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
@@ -2277,6 +2304,7 @@ func TestReconcileStorageRetryTeardownPreservesRecordedStorageClassGuard(t *test
 func TestApplyCSIProviderPrunesOrphanedOwnedStorageClassMissingFromRecord(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 
 	cfgTwo := model.StorageConfig{
@@ -2324,6 +2352,7 @@ func TestApplyCSIProviderPrunesOrphanedOwnedStorageClassMissingFromRecord(t *tes
 func TestReconcileStorageRejectsMismatchedSecretHash(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 
 	p1 := testHetznerProvider("ext4", "", "", "tok-alpha", testHCloudCSIVersion)
@@ -2354,6 +2383,7 @@ func TestWaitCSIProviderReadyRejectsForeignWorkload(t *testing.T) {
 	t.Run("foreign controller Deployment", func(t *testing.T) {
 		t.Parallel()
 		s, b := newFakeClusterServer(t)
+		skipCredentialVerify(b)
 		depKey := fakeObjKey("apps", "deployments", csiNamespace, hcloudControllerName)
 		dsKey := fakeObjKey("apps", "daemonsets", csiNamespace, hcloudNodeName)
 		swapped := false
@@ -2398,6 +2428,7 @@ func TestWaitCSIProviderReadyRejectsForeignWorkload(t *testing.T) {
 	t.Run("foreign node DaemonSet", func(t *testing.T) {
 		t.Parallel()
 		s, b := newFakeClusterServer(t)
+		skipCredentialVerify(b)
 		depKey := fakeObjKey("apps", "deployments", csiNamespace, hcloudControllerName)
 		dsKey := fakeObjKey("apps", "daemonsets", csiNamespace, hcloudNodeName)
 		swapped := false
@@ -2508,6 +2539,7 @@ func TestRedactStorageSecretsLongestValueFirst(t *testing.T) {
 func TestApplyCSIProviderIgnoresForeignStorageClassWithPVCWhenPruning(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 
 	cfgTwo := model.StorageConfig{
@@ -2561,6 +2593,7 @@ func TestApplyCSIProviderIgnoresForeignStorageClassWithPVCWhenPruning(t *testing
 func TestReplaceAndPruneStorageClassUseResourceVersionPrecondition(t *testing.T) {
 	t.Parallel()
 	s, b := newFakeClusterServer(t)
+	skipCredentialVerify(b)
 	makeHCloudCSIReadyHook(s)
 
 	if err := b.ReconcileStorage(t.Context(), model.StorageConfig{
@@ -2612,6 +2645,7 @@ func TestReplaceAndPruneStorageClassUseResourceVersionPrecondition(t *testing.T)
 		t.Fatal(err)
 	}
 	b2.api.pollInterval = 5 * time.Millisecond
+	skipCredentialVerify(b2)
 
 	if err := b2.ReconcileStorage(t.Context(), model.StorageConfig{
 		Default: "local",

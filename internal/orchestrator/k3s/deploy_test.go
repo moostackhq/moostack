@@ -81,12 +81,20 @@ func theIssuer() *unstructured.Unstructured {
 }
 
 func readyForApps(ctx context.Context) error {
+	v1alpha1 := func(group, kind, plural, scope string) *unstructured.Unstructured {
+		d := definition(group, kind, plural, scope)
+		d.Object["spec"].(map[string]any)["versions"].([]any)[0].(map[string]any)["name"] = "v1alpha1"
+		return d
+	}
 	for _, d := range []*unstructured.Unstructured{
 		definition("cert-manager.io", "ClusterIssuer", "clusterissuers", "Cluster"),
 		definition("cert-manager.io", "Certificate", "certificates", "Namespaced"),
 		definition("acme.cert-manager.io", "Challenge", "challenges", "Namespaced"),
+		v1alpha1("traefik.io", "IngressRoute", "ingressroutes", "Namespaced"),
+		v1alpha1("traefik.io", "TLSStore", "tlsstores", "Namespaced"),
+		v1alpha1("traefik.io", "Middleware", "middlewares", "Namespaced"),
 	} {
-		if _, err := objects.Resource(crds).Create(ctx, d, metav1.CreateOptions{}); err != nil {
+		if _, err := objects.Resource(crds).Create(ctx, d, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 			return err
 		}
 	}

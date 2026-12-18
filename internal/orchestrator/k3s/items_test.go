@@ -478,7 +478,7 @@ spec:
   selector: {matchLabels: {app: unready-traefik}}
   template:
     metadata: {labels: {app: unready-traefik}}
-    spec: {containers: [{name: traefik, image: example.test/traefik}]}
+    spec: {containers: [{name: traefik, image: example.test/traefik, args: ["--providers.kubernetesingress.strictprefixmatching=true"]}]}
 `
 
 func TestADeployTellsTheClustersOwnServicesWithTheirStatesUntilTheyAreReady(t *testing.T) {

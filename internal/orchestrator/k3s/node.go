@@ -458,8 +458,6 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 			file{autoDeployFile(manifestSystem), systemObjects(n.PrivateAddress)},
 			file{autoDeployFile(manifestTraefikConfig), traefikConfig()},
 			file{autoDeployFile(manifestCertManager), certManager(c.CertManagerVersion)},
-			file{autoDeployFile(manifestIssuer), issuerManifest(c, public(n.PublicAddress))},
-			file{autoDeployFile(manifestAddresses), addressObjects(c, n.PublicAddress, nil)},
 		)
 	}
 	return files
@@ -698,9 +696,18 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 
 	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, c, at, token), tell)
 	wrote := false
-	if err == nil && !n.ControlPlane {
-		wrote = true
-		err = b.writeCertificates(ctx, a, cp, n, "")
+	if err == nil {
+		if n.ControlPlane {
+			err = a.waitBootstrapReady(ctx, tell)
+		}
+		if err == nil {
+			var acme model.ACMEConfig
+			if acme, err = b.effectiveACME(ctx, a); err == nil {
+				var mutated bool
+				mutated, err = b.reconcileCertificates(ctx, a, acme, n, "")
+				wrote = !n.ControlPlane && mutated
+			}
+		}
 	}
 	if err != nil {
 		if ctx.Err() == nil {
@@ -718,7 +725,10 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 			}
 		}
 		if wrote {
-			if uerr := b.writeCertificates(undo, a, cp, model.Node{}, n.Name); uerr != nil {
+			acme, aerr := b.effectiveACME(undo, a)
+			if aerr != nil {
+				err = errors.Join(err, leftError{aerr})
+			} else if _, uerr := b.reconcileCertificates(undo, a, acme, model.Node{}, n.Name); uerr != nil {
 				err = errors.Join(err, leftError{uerr})
 			}
 		}
@@ -919,10 +929,12 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 			return fmt.Errorf("uninstalling from %s: %w", name, err)
 		}
 	}
-	if cp, _ := b.controlPlane(); cp != nil {
-		if err := b.writeCertificates(ctx, a, cp, model.Node{}, name); err != nil {
-			return err
-		}
+	acme, err := b.effectiveACME(ctx, a)
+	if err != nil {
+		return err
+	}
+	if _, err := b.reconcileCertificates(ctx, a, acme, model.Node{}, name); err != nil {
+		return err
 	}
 	if err := a.reconcileAppNetworkPolicies(ctx, model.Node{}, name); err != nil {
 		return err

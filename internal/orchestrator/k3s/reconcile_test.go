@@ -2,6 +2,9 @@ package k3s_test
 
 import (
 	"context"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -263,11 +266,35 @@ func TestReconcileACMEAndClusterStateAgainstRealAPIServer(t *testing.T) {
 	}
 }
 
+func newTestHCloudProbe(t *testing.T, acceptTokens ...string) (endpoint, caPEM string) {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/locations" {
+			http.NotFound(w, r)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		for _, tok := range acceptTokens {
+			if auth == "Bearer "+tok {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"locations":[]}`))
+				return
+			}
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(srv.Close)
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	return srv.URL + "/v1", string(ca)
+}
+
 func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 	b, err := k3s.New(adminConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
+	probeEndpoint, probeCA := newTestHCloudProbe(t, "hc_real_api_token_1", "hc_real_api_token_2")
 	nodeName := unique("stnode")
 	registers(t, nodeName, "10.0.0.9")
 	t.Cleanup(func() {
@@ -301,6 +328,7 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 		Providers: []model.StorageProvider{
 			{
 				Name:        "hetzner",
+				Options:     map[string]string{"endpoint": probeEndpoint, "ca": probeCA},
 				Credentials: map[string]string{"token": "hc_real_api_token_1"},
 				Version:     testHCloudCSIVersion,
 				Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "ext4"}}},
@@ -330,6 +358,7 @@ func TestReconcileStorageHetznerAgainstRealAPIServer(t *testing.T) {
 		Providers: []model.StorageProvider{
 			{
 				Name:        "hetzner",
+				Options:     map[string]string{"endpoint": probeEndpoint, "ca": probeCA},
 				Credentials: map[string]string{"token": "hc_real_api_token_2"},
 				Version:     testHCloudCSIVersion,
 				Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "xfs"}}},
@@ -494,11 +523,13 @@ func TestPVCExplicitStorageClassAndOnlineResizeAgainstRealAPIServer(t *testing.T
 		_ = b.ReconcileStorage(cctx, model.StorageConfig{Default: "local"}, nil)
 	})
 
+	probeEndpoint, probeCA := newTestHCloudProbe(t, "hc_real_resize_token")
 	if err := b.ReconcileStorage(ctx, model.StorageConfig{
 		Default: "local",
 		Providers: []model.StorageProvider{
 			{
 				Name:        "hetzner",
+				Options:     map[string]string{"endpoint": probeEndpoint, "ca": probeCA},
 				Credentials: map[string]string{"token": "hc_real_resize_token"},
 				Version:     testHCloudCSIVersion,
 				Backends:    []model.StorageBackend{{Name: "hetzner", Options: map[string]string{"fs": "ext4"}}},
@@ -549,5 +580,101 @@ func TestPVCExplicitStorageClassAndOnlineResizeAgainstRealAPIServer(t *testing.T
 	hcShrink.VolumeSpecs = []model.VolumeSpec{{Name: "hcdata", Storage: "hetzner", SizeRaw: "10G", SizeBytes: 10_000_000_000}}
 	if err := b.CheckOnCluster(ctx, hcShrink); err == nil {
 		t.Error("CheckOnCluster accepted hetzner shrink 10Gi -> 10G")
+	}
+}
+
+func TestZeroSSHDay1Day2ParityAgainstRealAPIServer(t *testing.T) {
+	noConsole(t)
+	consoleRuns(t)
+
+	ctx := within(t, 2*time.Minute)
+	b, err := k3s.NewWithConfig(adminConfig, k3s.Cluster{
+		Email: "parity@example.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		_ = b.ServeConsoleAt(cctx, "")
+		_ = b.ServeDefaultHostsUnder(cctx, "")
+		_ = b.ReconcileFeatures(cctx, model.ClusterFeatures{}, nil)
+		_ = b.ReconcileStorage(cctx, model.StorageConfig{Default: "local"}, nil)
+		_ = objects.Resource(clusterIssuers).Delete(cctx, "node-addresses", metav1.DeleteOptions{})
+		_ = objects.Resource(clusterIssuers).Delete(cctx, "default", metav1.DeleteOptions{})
+		_, _ = objects.Resource(clusterIssuers).Create(cctx, theIssuer(), metav1.CreateOptions{})
+	})
+
+	if err := b.RunConsole(ctx, model.ConsoleSpec{
+		Version: "v0.1.0",
+		Image:   "example.test/console@sha256:aaaa",
+	}, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("RunConsole(zero-SSH): %v", err)
+	}
+
+	if err := b.ServeConsoleAt(ctx, "console.parity.example.test"); err != nil {
+		t.Fatalf("ServeConsoleAt(set, zero-SSH): %v", err)
+	}
+	if err := b.ServeConsoleAt(ctx, ""); err != nil {
+		t.Fatalf("ServeConsoleAt(clear, zero-SSH): %v", err)
+	}
+
+	keep(t, func(ctx context.Context) error {
+		for _, name := range []string{"default", "node-addresses"} {
+			iss, err := objects.Resource(clusterIssuers).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				continue
+			}
+			conds, _, _ := unstructured.NestedSlice(iss.Object, "status", "conditions")
+			already := slices.ContainsFunc(conds, func(c any) bool {
+				m, ok := c.(map[string]any)
+				if !ok || m["type"] != "Ready" || m["status"] != "True" {
+					return false
+				}
+				seen, ok := m["observedGeneration"].(int64)
+				return ok && seen >= iss.GetGeneration()
+			})
+			if already {
+				continue
+			}
+			_ = unstructured.SetNestedSlice(iss.Object, []any{
+				map[string]any{"type": "Ready", "status": "True", "observedGeneration": iss.GetGeneration() + 1},
+			}, "status", "conditions")
+			_, _ = objects.Resource(clusterIssuers).Update(ctx, iss, metav1.UpdateOptions{})
+		}
+		return nil
+	})
+	pubNodes := []model.Node{{Name: "cp", ControlPlane: true, PublicAddress: netip.MustParseAddr("192.0.2.99")}}
+	if err := b.ReconcileACME(ctx, model.ACMEConfig{Email: "parity@example.test"}, pubNodes, nil); err != nil {
+		t.Fatalf("ReconcileACME(zero-SSH): %v", err)
+	}
+
+	if err := b.ReconcileFeatures(ctx, model.ClusterFeatures{}, nil); err != nil {
+		t.Fatalf("ReconcileFeatures(zero-SSH): %v", err)
+	}
+
+	if err := b.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, nil); err != nil {
+		t.Fatalf("ReconcileStorage(zero-SSH): %v", err)
+	}
+
+	appName := unique("parity")
+	ref := refOf(appName)
+	ns := nsOf(ref)
+	cleared(t, ns)
+	kubelet(t, ns)
+	app := model.App{
+		Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+		Containers: []model.Container{{Name: "web", Image: "example.test/web:1", Port: 8080, Replicas: 1}},
+		Routes:     []model.Route{{Name: "web", DefaultHost: true, Paths: []model.RoutePath{{Path: "/", Container: "web"}}}},
+	}
+	if err := b.Deploy(ctx, app, func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Deploy(zero-SSH): %v", err)
+	}
+	if err := b.ServeDefaultHostsUnder(ctx, "parity.example.test"); err != nil {
+		t.Fatalf("ServeDefaultHostsUnder(zero-SSH): %v", err)
+	}
+	if err := b.Remove(ctx, app.Ref(), func(orchestrator.Progress) {}); err != nil {
+		t.Fatalf("Remove(zero-SSH): %v", err)
 	}
 }
