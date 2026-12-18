@@ -1,0 +1,640 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/moostackhq/moostack/internal/auth"
+	"github.com/moostackhq/moostack/internal/console"
+	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/store"
+)
+
+const (
+	apiReadTimeout     = 30 * time.Second
+	maxAPIRequestLen   = 64 << 10
+	maxTokenTTLSeconds = 10 * 365 * 24 * 3600
+	maxSSELineBytes    = 64 << 10
+)
+
+type Server struct {
+	service     *Service
+	auth        *auth.Service
+	authn       auth.Authenticator
+	console     *console.Console
+	mux         *http.ServeMux
+	activeExec  sync.WaitGroup
+	tokenServer sync.WaitGroup
+}
+
+func (s *Server) Wait() {
+	s.activeExec.Wait()
+}
+
+type APIError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type LoginRequest struct {
+	BootstrapToken string `json:"bootstrap_token,omitempty"`
+	Token          string `json:"token,omitempty"`
+	Password       string `json:"password,omitempty"`
+	TokenName      string `json:"token_name,omitempty"`
+}
+
+type LoginResponse struct {
+	Token   string `json:"token"`
+	TokenID string `json:"token_id"`
+	Name    string `json:"name"`
+}
+
+type CreateTokenRequest struct {
+	Name       string `json:"name"`
+	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+}
+
+type TokenInfo struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+}
+
+func New(svc *Service, authSvc *auth.Service) *Server {
+	return NewWithAuthenticator(svc, authSvc, authSvc)
+}
+
+func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authenticator) *Server {
+	s := &Server{
+		service: svc,
+		auth:    authSvc,
+		authn:   authn,
+		console: console.NewWithAuth(svc, authSvc),
+		mux:     http.NewServeMux(),
+	}
+
+	s.mux.Handle("/console", s.console)
+	s.mux.Handle("/console/", s.console)
+
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("GET /api/v1/healthz", s.handleHealthz)
+	apiMux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
+	apiMux.HandleFunc("GET /api/v1/auth/tokens", s.requireAuth(s.handleListTokens))
+	apiMux.HandleFunc("POST /api/v1/auth/tokens", s.requireAuth(s.handleCreateToken))
+	apiMux.HandleFunc("DELETE /api/v1/auth/tokens/{id}", s.requireAuth(s.handleRevokeToken))
+
+	apiMux.HandleFunc("GET /api/v1/cluster/status", s.requireAuth(s.handleClusterStatus))
+	apiMux.HandleFunc("GET /api/v1/cluster/nodes", s.requireAuth(s.handleClusterNodes))
+	apiMux.HandleFunc("GET /api/v1/apps", s.requireAuth(s.handleApps))
+	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}", s.requireAuth(s.handleAppDetail))
+	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/logs", s.requireAuth(s.handleAppLogs))
+	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/exec", s.requireAuth(s.handleAppExec))
+
+	s.mux.Handle("/api/", http.NewCrossOriginProtection().Handler(apiMux))
+
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) Serve(ctx context.Context, web, tokenSocket net.Listener) error {
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	defer cancelSrv()
+
+	httpSrv := &http.Server{
+		Handler:           s,
+		BaseContext:       func(net.Listener) context.Context { return srvCtx },
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	if tokenSocket != nil {
+		s.tokenServer.Add(1)
+		go func() {
+			defer s.tokenServer.Done()
+			s.ServeTokens(srvCtx, tokenSocket)
+		}()
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- httpSrv.Serve(web) }()
+	var err error
+	select {
+	case err = <-ended:
+	case <-ctx.Done():
+	}
+
+	cancelSrv()
+	if tokenSocket != nil {
+		_ = tokenSocket.Close()
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if httpSrv.Shutdown(shutdown) != nil {
+		_ = httpSrv.Close()
+	}
+
+	drained := make(chan struct{})
+	go func() {
+		s.activeExec.Wait()
+		s.tokenServer.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-shutdown.Done():
+	}
+	return err
+}
+
+func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, auth.Principal)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, err := s.authn.Authenticate(r.Context(), r)
+		if err != nil {
+			writeAPIError(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+			return
+		}
+		next(w, r, p)
+	}
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.service.PingStore(ctx); err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "store_unavailable", "state store unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestLen)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if _, tooLong := errors.AsType[*http.MaxBytesError](err); tooLong {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
+			return false
+		}
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return false
+	}
+	var extra struct{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		if _, tooLong := errors.AsType[*http.MaxBytesError](err); tooLong {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
+			return false
+		}
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	var req LoginRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+
+	name := strings.TrimSpace(req.TokenName)
+	if name == "" {
+		name = "mooctl"
+	}
+	cleanName, err := auth.ValidateTokenName(name)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_token_request", err.Error())
+		return
+	}
+
+	if req.Token != "" && (req.BootstrapToken != "" || req.Password != "") {
+		writeAPIError(w, http.StatusBadRequest, "conflicting_credentials", "provide only one of token, password, or bootstrap_token with password")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+
+	switch {
+	case req.BootstrapToken != "":
+		if req.Password == "" {
+			writeAPIError(w, http.StatusBadRequest, "password_required", "password is required with bootstrap_token")
+			return
+		}
+		sessID, err := s.auth.SetupPassword(ctx, req.BootstrapToken, req.Password)
+		if err != nil {
+			switch {
+			case errors.Is(err, auth.ErrPasswordAlreadySet):
+				writeAPIError(w, http.StatusConflict, "password_already_set", err.Error())
+			case errors.Is(err, auth.ErrPasswordTooShort), errors.Is(err, auth.ErrPasswordTooLong):
+				writeAPIError(w, http.StatusBadRequest, "invalid_password", err.Error())
+			case errors.Is(err, auth.ErrInvalidToken):
+				writeAPIError(w, http.StatusUnauthorized, "invalid_token", "invalid or expired bootstrap token")
+			default:
+				if r.Context().Err() == nil {
+					slog.ErrorContext(ctx, "setting up admin password", "err", err)
+				}
+				writeAPIError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
+			}
+			return
+		}
+		_ = s.auth.LogoutSession(ctx, sessID)
+	case req.Token != "":
+		if !s.auth.RedeemLoginToken(req.Token) {
+			writeAPIError(w, http.StatusUnauthorized, "invalid_token", "invalid or expired login token")
+			return
+		}
+	case req.Password != "":
+		sessID, err := s.auth.LoginWithPassword(ctx, req.Password)
+		if err != nil {
+			switch {
+			case errors.Is(err, auth.ErrPasswordNotSet):
+				writeAPIError(w, http.StatusPreconditionRequired, "password_not_set", "admin password is not set; log in with a one-time token or complete setup")
+			case errors.Is(err, auth.ErrInvalidCredentials):
+				writeAPIError(w, http.StatusUnauthorized, "invalid_credentials", "invalid password")
+			default:
+				if r.Context().Err() == nil {
+					slog.ErrorContext(ctx, "verifying admin password", "err", err)
+				}
+				writeAPIError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
+			}
+			return
+		}
+		_ = s.auth.LogoutSession(ctx, sessID)
+	default:
+		writeAPIError(w, http.StatusBadRequest, "credentials_required", "provide password, token, or bootstrap_token with password")
+		return
+	}
+
+	plain, meta, err := s.auth.CreateAPIToken(ctx, cleanName, 0)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidTokenName) || errors.Is(err, auth.ErrInvalidTokenTTL) {
+			writeAPIError(w, http.StatusBadRequest, "invalid_token_request", err.Error())
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "creating API token on login", "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not create API token")
+		return
+	}
+	writeJSON(w, http.StatusOK, LoginResponse{
+		Token:   plain,
+		TokenID: meta.ID,
+		Name:    meta.Name,
+	})
+}
+
+func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	tokens, err := s.auth.ListAPITokens(ctx)
+	if err != nil {
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "listing API tokens", "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not list API tokens")
+		return
+	}
+	out := make([]TokenInfo, len(tokens))
+	for i, t := range tokens {
+		out[i] = TokenInfo{
+			ID:         t.ID,
+			Name:       t.Name,
+			CreatedAt:  t.CreatedAt,
+			ExpiresAt:  t.ExpiresAt,
+			LastUsedAt: t.LastUsedAt,
+			RevokedAt:  t.RevokedAt,
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req CreateTokenRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	cleanName, err := auth.ValidateTokenName(req.Name)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_token_request", err.Error())
+		return
+	}
+	if req.TTLSeconds < 0 || req.TTLSeconds > maxTokenTTLSeconds {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("ttl_seconds must be between 0 and %d", maxTokenTTLSeconds))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	plain, meta, err := s.auth.CreateAPIToken(ctx, cleanName, time.Duration(req.TTLSeconds)*time.Second)
+	if err != nil {
+		if errors.Is(err, auth.ErrInvalidTokenName) || errors.Is(err, auth.ErrInvalidTokenTTL) {
+			writeAPIError(w, http.StatusBadRequest, "invalid_token_request", err.Error())
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "creating API token", "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not create API token")
+		return
+	}
+	writeJSON(w, http.StatusCreated, LoginResponse{
+		Token:   plain,
+		TokenID: meta.ID,
+		Name:    meta.Name,
+	})
+}
+
+func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "token id is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	if err := s.auth.RevokeAPIToken(ctx, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "API token not found")
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "revoking API token", "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not revoke API token")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleClusterStatus(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	status, err := s.service.ClusterStatus(ctx)
+	if err != nil {
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "reading cluster status", "err", err)
+		}
+		code := "cluster_read_failed"
+		if errors.Is(err, ErrNodesRead) {
+			code = "nodes_read_failed"
+		}
+		writeAPIError(w, http.StatusBadGateway, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleClusterNodes(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	nodes, err := s.service.Nodes(ctx)
+	if err != nil {
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "reading cluster nodes", "err", err)
+		}
+		writeAPIError(w, http.StatusBadGateway, "cluster_read_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, nodes)
+}
+
+func (s *Server) handleApps(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	apps, err := s.service.Apps(ctx)
+	if err != nil {
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "reading apps", "err", err)
+		}
+		writeAPIError(w, http.StatusBadGateway, "cluster_read_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, apps)
+}
+
+func (s *Server) handleAppDetail(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ref, ok := parseAppRef(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	detail, err := s.service.App(ctx, ref)
+	if err != nil {
+		if errors.Is(err, orchestrator.ErrNoApp) {
+			writeAPIError(w, http.StatusNotFound, "no_app", err.Error())
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "reading app detail", "app", ref.String(), "err", err)
+		}
+		writeAPIError(w, http.StatusBadGateway, "cluster_read_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ref, ok := parseAppRef(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	tail := 100
+	if rawTail := q.Get("tail"); rawTail != "" {
+		v, err := strconv.Atoi(rawTail)
+		if err != nil || v < -1 {
+			writeAPIError(w, http.StatusBadRequest, "invalid_tail", "tail must be an integer >= -1")
+			return
+		}
+		tail = v
+	}
+	follow := false
+	if rawFollow := q.Get("follow"); rawFollow != "" {
+		v, err := strconv.ParseBool(rawFollow)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_follow", "follow must be true or false")
+			return
+		}
+		follow = v
+	}
+	sse := strings.Contains(r.Header.Get("Accept"), "text/event-stream") || q.Get("format") == "sse"
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	sw := &lazyLogWriter{
+		w:   w,
+		rc:  rc,
+		sse: sse,
+	}
+	err := s.service.AppLogs(r.Context(), ref, orchestrator.LogOptions{
+		Tail:   tail,
+		Follow: follow,
+	}, sw)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		if !sw.started {
+			switch {
+			case errors.Is(err, orchestrator.ErrNoApp):
+				writeAPIError(w, http.StatusNotFound, "no_app", err.Error())
+			case errors.Is(err, orchestrator.ErrNoReplicas):
+				writeAPIError(w, http.StatusConflict, "no_replicas", err.Error())
+			default:
+				slog.ErrorContext(r.Context(), "streaming app logs", "app", ref.String(), "err", err)
+				writeAPIError(w, http.StatusBadGateway, "logs_failed", err.Error())
+			}
+			return
+		}
+		slog.ErrorContext(r.Context(), "mid-stream app logs error", "app", ref.String(), "err", err)
+		if sse {
+			sw.flushRemainder()
+			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", sanitizeSSE(err.Error()))
+			_ = rc.Flush()
+			return
+		}
+		panic(http.ErrAbortHandler)
+	}
+	if !sw.started {
+		sw.start()
+	}
+	if sse {
+		sw.flushRemainder()
+		_, _ = io.WriteString(w, "event: done\ndata: \n\n")
+		_ = rc.Flush()
+	}
+}
+
+type lazyLogWriter struct {
+	w       http.ResponseWriter
+	rc      *http.ResponseController
+	sse     bool
+	started bool
+	rem     string
+}
+
+func (l *lazyLogWriter) start() {
+	if l.started {
+		return
+	}
+	l.started = true
+	if l.sse {
+		l.w.Header().Set("Content-Type", "text/event-stream")
+	} else {
+		l.w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	l.w.Header().Set("X-Accel-Buffering", "no")
+	l.w.WriteHeader(http.StatusOK)
+	_ = l.rc.Flush()
+}
+
+func (l *lazyLogWriter) flushRemainder() {
+	if !l.sse || l.rem == "" {
+		return
+	}
+	_, _ = fmt.Fprintf(l.w, "data: %s\n\n", sanitizeSSE(l.rem))
+	l.rem = ""
+}
+
+func (l *lazyLogWriter) Write(p []byte) (int, error) {
+	l.start()
+	if !l.sse {
+		n, err := l.w.Write(p)
+		_ = l.rc.Flush()
+		return n, err
+	}
+	rem := l.rem
+	l.rem = ""
+	rest := string(p)
+	for len(rest) > 0 {
+		idx := strings.IndexByte(rest, '\n')
+		if idx >= 0 {
+			line := rem + rest[:idx]
+			rem = ""
+			rest = rest[idx+1:]
+			if _, err := fmt.Fprintf(l.w, "data: %s\n\n", sanitizeSSE(line)); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		rem += rest
+		rest = ""
+		for len(rem) >= maxSSELineBytes {
+			chunk := rem[:maxSSELineBytes]
+			rem = rem[maxSSELineBytes:]
+			if _, err := fmt.Fprintf(l.w, "data: %s\n\n", sanitizeSSE(chunk)); err != nil {
+				return 0, err
+			}
+		}
+	}
+	l.rem = rem
+	_ = l.rc.Flush()
+	return len(p), nil
+}
+
+func sanitizeSSE(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
+func parseAppRef(w http.ResponseWriter, r *http.Request) (model.AppRef, bool) {
+	ref := model.AppRef{
+		Project:     r.PathValue("project"),
+		Environment: r.PathValue("env"),
+		Name:        r.PathValue("app"),
+	}
+	if err := model.CheckName(ref.Project); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_project", err.Error())
+		return model.AppRef{}, false
+	}
+	if err := model.CheckName(ref.Environment); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_environment", err.Error())
+		return model.AppRef{}, false
+	}
+	if err := model.CheckName(ref.Name); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_app", err.Error())
+		return model.AppRef{}, false
+	}
+	return ref, true
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		slog.Error("marshaling JSON response", "err", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(data)
+}
+
+func writeAPIError(w http.ResponseWriter, code int, errCode, msg string) {
+	writeJSON(w, code, APIError{Code: errCode, Message: msg})
+}

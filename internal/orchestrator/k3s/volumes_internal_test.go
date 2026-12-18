@@ -140,6 +140,7 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 				Groups: []metav1.APIGroup{
 					{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 					{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+					{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 				},
 			})
 		case "/apis/apps/v1":
@@ -154,6 +155,13 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 				GroupVersion: "networking.k8s.io/v1",
 				APIResources: []metav1.APIResource{
 					{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: []string{"get", "list", "create", "patch"}},
+				},
+			})
+		case "/apis/rbac.authorization.k8s.io/v1":
+			write(200, metav1.APIResourceList{
+				GroupVersion: "rbac.authorization.k8s.io/v1",
+				APIResources: []metav1.APIResource{
+					{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: []string{"get", "list", "create", "patch"}},
 				},
 			})
 		case "/api/v1/namespaces":
@@ -196,6 +204,8 @@ func (s *volumeClusterStub) backend(t *testing.T) *Backend {
 			write(200, appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}})
 		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+			write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 		case "/api/v1/persistentvolumeclaims":
 			if s.pvcForbidden {
 				write(403, apierrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), "", nil).Status())
@@ -709,6 +719,7 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 				write(200, metav1.APIGroupList{Groups: []metav1.APIGroup{
 					{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 					{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+					{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 					{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
 				}})
 			case "/api/v1":
@@ -727,6 +738,10 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 			case "/apis/networking.k8s.io/v1":
 				write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{
 					{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "patch"}},
+				}})
+			case "/apis/rbac.authorization.k8s.io/v1":
+				write(200, metav1.APIResourceList{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{
+					{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: metav1.Verbs{"get", "list", "patch"}},
 				}})
 			case "/apis/storage.k8s.io/v1":
 				write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
@@ -807,6 +822,8 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 				write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 			case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+			case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+				write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 			case "/apis/storage.k8s.io/v1/storageclasses":
 				write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
 					ObjectMeta: metav1.ObjectMeta{
@@ -1282,6 +1299,7 @@ func TestDeployOfflineResizeScalesDownWaitsDetachAndExpands(t *testing.T) {
 				Groups: []metav1.APIGroup{
 					{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 					{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+					{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 					{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
 				},
 			})
@@ -1294,6 +1312,11 @@ func TestDeployOfflineResizeScalesDownWaitsDetachAndExpands(t *testing.T) {
 			write(200, metav1.APIResourceList{
 				GroupVersion: "networking.k8s.io/v1",
 				APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}},
+			})
+		case "/apis/rbac.authorization.k8s.io/v1":
+			write(200, metav1.APIResourceList{
+				GroupVersion: "rbac.authorization.k8s.io/v1",
+				APIResources: []metav1.APIResource{{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}},
 			})
 		case "/apis/storage.k8s.io/v1":
 			write(200, metav1.APIResourceList{
@@ -1336,6 +1359,8 @@ func TestDeployOfflineResizeScalesDownWaitsDetachAndExpands(t *testing.T) {
 			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+			write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
 			write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{existingPVC}})
 		case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
@@ -1781,6 +1806,7 @@ func TestDeployOfflineResizeSuspendsAndRestoresCronJobs(t *testing.T) {
 						{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 						{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
 						{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+						{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 						{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
 					},
 				})
@@ -1798,6 +1824,11 @@ func TestDeployOfflineResizeSuspendsAndRestoresCronJobs(t *testing.T) {
 				write(200, metav1.APIResourceList{
 					GroupVersion: "networking.k8s.io/v1",
 					APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}},
+				})
+			case "/apis/rbac.authorization.k8s.io/v1":
+				write(200, metav1.APIResourceList{
+					GroupVersion: "rbac.authorization.k8s.io/v1",
+					APIResources: []metav1.APIResource{{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}},
 				})
 			case "/apis/storage.k8s.io/v1":
 				write(200, metav1.APIResourceList{
@@ -1847,6 +1878,8 @@ func TestDeployOfflineResizeSuspendsAndRestoresCronJobs(t *testing.T) {
 				write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 			case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+			case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+				write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
 				write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{existingPVC}})
 			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
@@ -2214,6 +2247,7 @@ func TestDeployOfflineResizeRecoveryUnsuspendsCronJob(t *testing.T) {
 				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
 				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
 			}})
 		case "/apis/apps/v1":
@@ -2222,6 +2256,8 @@ func TestDeployOfflineResizeRecoveryUnsuspendsCronJob(t *testing.T) {
 			write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update", "delete"}}}})
 		case "/apis/networking.k8s.io/v1":
 			write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+		case "/apis/rbac.authorization.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
 		case "/apis/storage.k8s.io/v1":
 			write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
 				{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
@@ -2300,6 +2336,8 @@ func TestDeployOfflineResizeRecoveryUnsuspendsCronJob(t *testing.T) {
 			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+			write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 		case "/apis/storage.k8s.io/v1/volumeattachments":
 			write(200, storagev1.VolumeAttachmentList{})
 		case "/apis/storage.k8s.io/v1/storageclasses":
@@ -2511,6 +2549,7 @@ func TestDeployOfflineResizeRollbackRestoresRemovedDeployment(t *testing.T) {
 				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
 				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
 			}})
 		case "/apis/apps/v1":
@@ -2519,6 +2558,8 @@ func TestDeployOfflineResizeRollbackRestoresRemovedDeployment(t *testing.T) {
 			write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
 		case "/apis/networking.k8s.io/v1":
 			write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+		case "/apis/rbac.authorization.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
 		case "/apis/storage.k8s.io/v1":
 			write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
 				{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
@@ -2550,6 +2591,8 @@ func TestDeployOfflineResizeRollbackRestoresRemovedDeployment(t *testing.T) {
 			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+			write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 		case "/apis/storage.k8s.io/v1/volumeattachments":
 			write(200, storagev1.VolumeAttachmentList{})
 		case "/apis/storage.k8s.io/v1/storageclasses":
@@ -2731,6 +2774,7 @@ func TestDeployOfflineResizeRefreshesNewlyBoundPVBeforeDetachAndExpansionWait(t 
 				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
 				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
 			}})
 		case "/apis/apps/v1":
@@ -2739,6 +2783,8 @@ func TestDeployOfflineResizeRefreshesNewlyBoundPVBeforeDetachAndExpansionWait(t 
 			write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list"}}}})
 		case "/apis/networking.k8s.io/v1":
 			write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+		case "/apis/rbac.authorization.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
 		case "/apis/storage.k8s.io/v1":
 			write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
 				{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
@@ -2807,6 +2853,8 @@ func TestDeployOfflineResizeRefreshesNewlyBoundPVBeforeDetachAndExpansionWait(t 
 			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+			write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 		case "/apis/storage.k8s.io/v1/volumeattachments":
 			if bound && vaPresent {
 				vaPolls++
@@ -3011,6 +3059,7 @@ func TestDeployOfflineResizeIgnoresStaleFileSystemResizePending(t *testing.T) {
 					{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 					{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
 					{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+					{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 					{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
 				}})
 			case "/apis/apps/v1":
@@ -3019,6 +3068,8 @@ func TestDeployOfflineResizeIgnoresStaleFileSystemResizePending(t *testing.T) {
 				write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list"}}}})
 			case "/apis/networking.k8s.io/v1":
 				write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+			case "/apis/rbac.authorization.k8s.io/v1":
+				write(200, metav1.APIResourceList{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
 			case "/apis/storage.k8s.io/v1":
 				write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
 					{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
@@ -3087,6 +3138,8 @@ func TestDeployOfflineResizeIgnoresStaleFileSystemResizePending(t *testing.T) {
 				write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 			case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+			case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+				write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 			case "/apis/storage.k8s.io/v1/volumeattachments":
 				write(200, storagev1.VolumeAttachmentList{})
 			case "/apis/storage.k8s.io/v1/storageclasses":
@@ -3309,6 +3362,7 @@ func TestDeployOfflineResizeRetriesConflictOnScaleDownAndCronSuspend(t *testing.
 				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
 				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 				{Name: "storage.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "storage.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "storage.k8s.io/v1", Version: "v1"}},
 			}})
 		case "/apis/apps/v1":
@@ -3317,6 +3371,8 @@ func TestDeployOfflineResizeRetriesConflictOnScaleDownAndCronSuspend(t *testing.
 			write(200, metav1.APIResourceList{GroupVersion: "batch/v1", APIResources: []metav1.APIResource{{Name: "cronjobs", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list", "create", "patch", "update"}}}})
 		case "/apis/networking.k8s.io/v1":
 			write(200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
+		case "/apis/rbac.authorization.k8s.io/v1":
+			write(200, metav1.APIResourceList{GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding", Verbs: metav1.Verbs{"get", "list", "create", "patch"}}}})
 		case "/apis/storage.k8s.io/v1":
 			write(200, metav1.APIResourceList{GroupVersion: "storage.k8s.io/v1", APIResources: []metav1.APIResource{
 				{Name: "storageclasses", Namespaced: false, Kind: "StorageClass", Verbs: metav1.Verbs{"get", "list"}},
@@ -3387,6 +3443,8 @@ func TestDeployOfflineResizeRetriesConflictOnScaleDownAndCronSuspend(t *testing.
 			write(200, corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}})
 		case "/apis/networking.k8s.io/v1/namespaces/acme-prod-shop/networkpolicies":
 			write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
+		case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
+			write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
 		case "/apis/storage.k8s.io/v1/volumeattachments":
 			write(200, storagev1.VolumeAttachmentList{})
 		case "/apis/storage.k8s.io/v1/storageclasses":

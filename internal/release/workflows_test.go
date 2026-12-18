@@ -154,7 +154,7 @@ func TestWorkflowsAreSHAPinnedAndLeastPrivilege(t *testing.T) {
 			}
 
 			for _, tok := range binfmtTokenRe.FindAllString(raw, -1) {
-				if name == "release-console.yml" {
+				if name == "release-server.yml" {
 					t.Errorf("%s must not run tonistiigi/binfmt (%q)", name, tok)
 				}
 				if !binfmtDigestRe.MatchString(tok) {
@@ -176,8 +176,8 @@ func TestWorkflowPermissionsTriggersAndContracts(t *testing.T) {
 		}
 		build := findStep(t, doc, "Build")
 		for _, want := range []string{
-			`console-$arch`,
-			`--file cmd/console/Dockerfile`,
+			`server-$arch`,
+			`--file cmd/server/Dockerfile`,
 			`--provenance=false`,
 			`--sbom=false`,
 			`SOURCE_DATE_EPOCH=0`,
@@ -247,40 +247,41 @@ func TestWorkflowPermissionsTriggersAndContracts(t *testing.T) {
 				t.Errorf("release-mooctl.yml Build step missing %q", want)
 			}
 		}
-		if strings.Contains(build.Run, "console-") || strings.Contains(raw, "console-linux-") {
-			t.Errorf("release-mooctl.yml must not build or ship console-*.tar")
+		if strings.Contains(build.Run, "console-") || strings.Contains(raw, "console-linux-") ||
+			strings.Contains(build.Run, "server-linux-") || strings.Contains(raw, "server-linux-") {
+			t.Errorf("release-mooctl.yml must not build or ship server image tarballs")
 		}
 		if !strings.HasPrefix(attest.Uses, "actions/attest@") || attest.With["subject-path"] != "dist/mooctl-*.tar.gz" {
 			t.Errorf("release-mooctl.yml Attest step = uses:%q with:%v", attest.Uses, attest.With)
 		}
 	})
 
-	t.Run("release-console.yml", func(t *testing.T) {
-		raw, doc := loadWorkflow(t, "release-console.yml")
+	t.Run("release-server.yml", func(t *testing.T) {
+		raw, doc := loadWorkflow(t, "release-server.yml")
 		if strings.Contains(strings.ToLower(raw), "catalog") {
-			t.Errorf("release-console.yml still references catalog")
+			t.Errorf("release-server.yml still references catalog")
 		}
-		if len(doc.On.Push.Branches) != 0 || strings.Join(doc.On.Push.Tags, ",") != "console/v[0-9]+.[0-9]+.[0-9]+*" {
-			t.Errorf("release-console.yml triggers = branches:%v tags:%v", doc.On.Push.Branches, doc.On.Push.Tags)
+		if len(doc.On.Push.Branches) != 0 || strings.Join(doc.On.Push.Tags, ",") != "server/v[0-9]+.[0-9]+.[0-9]+*" {
+			t.Errorf("release-server.yml triggers = branches:%v tags:%v", doc.On.Push.Branches, doc.On.Push.Tags)
 		}
 		wantPerms := map[string]string{"contents": "read", "packages": "write", "id-token": "write", "attestations": "write"}
 		if len(doc.Permissions) != len(wantPerms) {
-			t.Errorf("release-console.yml permissions = %v, want %v", doc.Permissions, wantPerms)
+			t.Errorf("release-server.yml permissions = %v, want %v", doc.Permissions, wantPerms)
 		}
 		for k, v := range wantPerms {
 			if doc.Permissions[k] != v {
-				t.Errorf("release-console.yml permission %s = %q, want %q", k, doc.Permissions[k], v)
+				t.Errorf("release-server.yml permission %s = %q, want %q", k, doc.Permissions[k], v)
 			}
 		}
 		if strings.Contains(raw, "gh release") {
-			t.Errorf("release-console.yml must not create or touch GitHub Releases")
+			t.Errorf("release-server.yml must not create or touch GitHub Releases")
 		}
 		if strings.Contains(raw, ":latest") {
-			t.Errorf("release-console.yml must not push a :latest OCI tag")
+			t.Errorf("release-server.yml must not push a :latest OCI tag")
 		}
 		buildBins := findStep(t, doc, "Build binaries")
 		if buildBins.Env["CGO_ENABLED"] != "0" {
-			t.Errorf("release-console.yml Build binaries CGO_ENABLED = %q, want 0", buildBins.Env["CGO_ENABLED"])
+			t.Errorf("release-server.yml Build binaries CGO_ENABLED = %q, want 0", buildBins.Env["CGO_ENABLED"])
 		}
 		for _, want := range []string{
 			`-trimpath`,
@@ -289,23 +290,23 @@ func TestWorkflowPermissionsTriggersAndContracts(t *testing.T) {
 			`buildinfo.version=$VERSION`,
 			`buildinfo.commit=$GITHUB_SHA`,
 			`buildinfo.channel=release`,
-			`dist/context/console-$arch`,
+			`dist/context/server-$arch`,
 		} {
 			if !strings.Contains(buildBins.Run, want) {
-				t.Errorf("release-console.yml Build binaries step missing %q", want)
+				t.Errorf("release-server.yml Build binaries step missing %q", want)
 			}
 		}
 		setupBuildx := findStep(t, doc, "Set up Docker Buildx")
 		if !strings.HasPrefix(setupBuildx.Uses, "docker/setup-buildx-action@") || setupBuildx.With["driver"] != "docker-container" {
-			t.Errorf("release-console.yml Buildx step = uses:%q with:%v", setupBuildx.Uses, setupBuildx.With)
+			t.Errorf("release-server.yml Buildx step = uses:%q with:%v", setupBuildx.Uses, setupBuildx.With)
 		}
 		login := findStep(t, doc, "Log in to GHCR")
 		if !strings.HasPrefix(login.Uses, "docker/login-action@") || login.With["registry"] != "ghcr.io" {
-			t.Errorf("release-console.yml Log in to GHCR step = uses:%q with:%v", login.Uses, login.With)
+			t.Errorf("release-server.yml Log in to GHCR step = uses:%q with:%v", login.Uses, login.With)
 		}
 		push := findStep(t, doc, "Build and push image")
 		for _, want := range []string{
-			`--file cmd/console/Dockerfile`,
+			`--file cmd/server/Dockerfile`,
 			`--platform linux/amd64,linux/arm64`,
 			`--provenance=false`,
 			`--sbom=false`,
@@ -316,19 +317,19 @@ func TestWorkflowPermissionsTriggersAndContracts(t *testing.T) {
 			`--annotation "index,manifest:org.opencontainers.image.source=https://github.com/moostackhq/moostack"`,
 			`org.opencontainers.image.revision=$GITHUB_SHA`,
 			`org.opencontainers.image.version=$VERSION`,
-			`ghcr.io/moostackhq/console:$VERSION`,
+			`ghcr.io/moostackhq/server:$VERSION`,
 		} {
 			if !strings.Contains(push.Run, want) {
-				t.Errorf("release-console.yml Build and push image step missing %q", want)
+				t.Errorf("release-server.yml Build and push image step missing %q", want)
 			}
 		}
 		attest := findStep(t, doc, "Attest")
 		if !strings.HasPrefix(attest.Uses, "actions/attest@") ||
-			attest.With["subject-name"] != "ghcr.io/moostackhq/console" ||
+			attest.With["subject-name"] != "ghcr.io/moostackhq/server" ||
 			attest.With["push-to-registry"] != "true" ||
 			attest.With["create-storage-record"] != "false" ||
 			!strings.Contains(attest.With["subject-digest"], "steps.push.outputs.digest") {
-			t.Errorf("release-console.yml Attest step = uses:%q with:%v", attest.Uses, attest.With)
+			t.Errorf("release-server.yml Attest step = uses:%q with:%v", attest.Uses, attest.With)
 		}
 	})
 }
@@ -622,33 +623,33 @@ exit 0
 	})
 }
 
-func TestReleaseConsoleTagValidation(t *testing.T) {
-	_, doc := loadWorkflow(t, "release-console.yml")
+func TestReleaseServerTagValidation(t *testing.T) {
+	_, doc := loadWorkflow(t, "release-server.yml")
 	validate := findStep(t, doc, "Validate tag")
 	if validate.Env["LC_ALL"] != "C" {
-		t.Fatalf("release-console.yml Validate tag env LC_ALL = %q, want C", validate.Env["LC_ALL"])
+		t.Fatalf("release-server.yml Validate tag env LC_ALL = %q, want C", validate.Env["LC_ALL"])
 	}
 
-	longTag := "console/v0.1.0-" + strings.Repeat("a", 130)
+	longTag := "server/v0.1.0-" + strings.Repeat("a", 130)
 	for _, tc := range []struct {
 		tag     string
 		wantVer string
 		wantErr bool
 	}{
-		{tag: "console/v0.1.0", wantVer: "v0.1.0"},
-		{tag: "console/v1.2.3-rc.1", wantVer: "v1.2.3-rc.1"},
-		{tag: "console/v1.2.3-beta.0", wantVer: "v1.2.3-beta.0"},
+		{tag: "server/v0.1.0", wantVer: "v0.1.0"},
+		{tag: "server/v1.2.3-rc.1", wantVer: "v1.2.3-rc.1"},
+		{tag: "server/v1.2.3-beta.0", wantVer: "v1.2.3-beta.0"},
 		{tag: "v0.1.0", wantErr: true},
-		{tag: "console/latest", wantErr: true},
-		{tag: "console/v0.1.0/extra", wantErr: true},
-		{tag: "console/v01.0.0", wantErr: true},
-		{tag: "console/v0.1.0+meta", wantErr: true},
-		{tag: "console/v0.1.0-..", wantErr: true},
-		{tag: "console/v0.1.0-rc..1", wantErr: true},
-		{tag: "console/v0.1.0-01", wantErr: true},
-		{tag: "console/v0.1.0-.", wantErr: true},
-		{tag: "console/v0.1.0-rc.", wantErr: true},
-		{tag: "console/v0.1.0-é", wantErr: true},
+		{tag: "server/latest", wantErr: true},
+		{tag: "server/v0.1.0/extra", wantErr: true},
+		{tag: "server/v01.0.0", wantErr: true},
+		{tag: "server/v0.1.0+meta", wantErr: true},
+		{tag: "server/v0.1.0-..", wantErr: true},
+		{tag: "server/v0.1.0-rc..1", wantErr: true},
+		{tag: "server/v0.1.0-01", wantErr: true},
+		{tag: "server/v0.1.0-.", wantErr: true},
+		{tag: "server/v0.1.0-rc.", wantErr: true},
+		{tag: "server/v0.1.0-é", wantErr: true},
 		{tag: longTag, wantErr: true},
 	} {
 		t.Run("validate/"+tc.tag, func(t *testing.T) {
@@ -738,12 +739,12 @@ func TestReleaseWorkflowsBuildStepsProduceValidReleaseBinaries(t *testing.T) {
 		}
 	})
 
-	t.Run("release-console.yml Build binaries", func(t *testing.T) {
-		_, doc := loadWorkflow(t, "release-console.yml")
+	t.Run("release-server.yml Build binaries", func(t *testing.T) {
+		_, doc := loadWorkflow(t, "release-server.yml")
 		build := findStep(t, doc, "Build binaries")
-		goBuildLine := regexp.MustCompile(`(?m)^.*go build.*\./cmd/console$`).FindString(build.Run)
+		goBuildLine := regexp.MustCompile(`(?m)^.*go build.*\./cmd/server$`).FindString(build.Run)
 		if goBuildLine == "" {
-			t.Fatal("release-console.yml Build binaries has no go build ./cmd/console line")
+			t.Fatal("release-server.yml Build binaries has no go build ./cmd/server line")
 		}
 		arch := "amd64"
 		if runtime.GOOS == "linux" {
@@ -753,7 +754,7 @@ func TestReleaseWorkflowsBuildStepsProduceValidReleaseBinaries(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(workDir, "dist", "context"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		script := strings.ReplaceAll(goBuildLine, "dist/context/console-$arch", filepath.Join(workDir, "dist", "context", "console-$arch"))
+		script := strings.ReplaceAll(goBuildLine, "dist/context/server-$arch", filepath.Join(workDir, "dist", "context", "server-$arch"))
 		cmd := exec.Command("bash", "-euo", "pipefail", "-c", script)
 		cmd.Dir = root
 		cmd.Env = append(os.Environ(),
@@ -763,14 +764,14 @@ func TestReleaseWorkflowsBuildStepsProduceValidReleaseBinaries(t *testing.T) {
 			"arch="+arch,
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("release-console build failed: %v\n%s", err, out)
+			t.Fatalf("release-server build failed: %v\n%s", err, out)
 		}
 		if runtime.GOOS == "linux" {
-			binPath := filepath.Join(workDir, "dist", "context", "console-"+arch)
+			binPath := filepath.Join(workDir, "dist", "context", "server-"+arch)
 			out, err := exec.Command(binPath, "--version").CombinedOutput()
-			want := "console v0.1.0 (" + commit[:7] + ")\n"
+			want := "server v0.1.0 (" + commit[:7] + ")\n"
 			if err != nil || string(out) != want {
-				t.Errorf("console --version = (%q, %v), want %q", string(out), err, want)
+				t.Errorf("server --version = (%q, %v), want %q", string(out), err, want)
 			}
 		}
 	})
@@ -811,7 +812,7 @@ func TestSharedConsoleDockerfileBuildsReproducibleMultiArchOCIIndex(t *testing.T
 	buildIndex := func(t *testing.T, ctxDir, outTar string) (string, []byte) {
 		t.Helper()
 		for _, arch := range []string{"amd64", "arm64"} {
-			if err := os.WriteFile(filepath.Join(ctxDir, "console-"+arch), []byte("stub-binary-"+arch+"\n"), 0o755); err != nil {
+			if err := os.WriteFile(filepath.Join(ctxDir, "server-"+arch), []byte("stub-binary-"+arch+"\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -821,7 +822,7 @@ func TestSharedConsoleDockerfileBuildsReproducibleMultiArchOCIIndex(t *testing.T
 		metaFile := filepath.Join(t.TempDir(), "meta.json")
 		cmd := exec.Command("docker", "buildx", "build",
 			"--builder", builderName,
-			"--file", filepath.Join(root, "cmd", "console", "Dockerfile"),
+			"--file", filepath.Join(root, "cmd", "server", "Dockerfile"),
 			"--platform", "linux/amd64,linux/arm64",
 			"--provenance=false",
 			"--sbom=false",
@@ -964,8 +965,8 @@ func inspectMultiArchOCITar(t *testing.T, tarBytes []byte, wantRevision, wantVer
 		if cfg.Config.User != "65532:65532" {
 			t.Errorf("config(%s) User = %q, want 65532:65532", arch, cfg.Config.User)
 		}
-		if len(cfg.Config.Entrypoint) != 1 || cfg.Config.Entrypoint[0] != "/usr/local/bin/console" {
-			t.Errorf("config(%s) Entrypoint = %v, want [/usr/local/bin/console]", arch, cfg.Config.Entrypoint)
+		if len(cfg.Config.Entrypoint) != 1 || cfg.Config.Entrypoint[0] != "/usr/local/bin/server" {
+			t.Errorf("config(%s) Entrypoint = %v, want [/usr/local/bin/server]", arch, cfg.Config.Entrypoint)
 		}
 		if cfg.Config.Labels["org.opencontainers.image.source"] != "https://github.com/moostackhq/moostack" ||
 			cfg.Config.Labels["org.opencontainers.image.revision"] != wantRevision ||
@@ -991,7 +992,7 @@ func inspectMultiArchOCITar(t *testing.T, tarBytes []byte, wantRevision, wantVer
 				}
 				p := strings.TrimPrefix(hdr.Name, "/")
 				switch p {
-				case "usr/local/bin/console":
+				case "usr/local/bin/server":
 					b, _ := io.ReadAll(ltr)
 					gotBin = string(b)
 					binMode = hdr.Mode & 0o777

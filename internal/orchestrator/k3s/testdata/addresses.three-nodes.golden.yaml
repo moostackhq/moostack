@@ -64,9 +64,9 @@ spec:
     - websecure
   routes:
     - kind: Rule
-      match: (Host(`192.0.2.11`) || Host(`192.0.2.12`)) && (Path(`/console`) || PathPrefix(`/console/`))
+      match: (Host(`192.0.2.11`) || Host(`192.0.2.12`)) && (Path(`/console`) || PathPrefix(`/console/`) || PathPrefix(`/api/v1/`))
       priority: 10000
       services:
-        - name: console
+        - name: server
           port: http
   tls: {}

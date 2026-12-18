@@ -16,7 +16,7 @@ func TestLoadEmbeddedDefaults(t *testing.T) {
 	if d.Engine.Type != "k3s" || d.Engine.Version != "v1.37.2+k3s1" {
 		t.Fatalf("engine = %+v", d.Engine)
 	}
-	if d.Components.Console != "v0.1.0" ||
+	if d.Components.Server != "v0.1.0" ||
 		d.Components.Zot != "v2.1.23" ||
 		d.Components.CertManager != "v1.21.3" ||
 		d.Components.MetricsServer != "v0.9.0" {
@@ -80,7 +80,7 @@ func TestParseDefaultsPartitions(t *testing.T) {
 		{"empty engine type", strings.Replace(validBase, "type: k3s", "type: \"\"", 1)},
 		{"invalid engine type", strings.Replace(validBase, "type: k3s", "type: bad+type", 1)},
 		{"invalid engine version", strings.Replace(validBase, "v1.37.2+k3s1", "bad/ver", 1)},
-		{"plus in console oci tag", strings.Replace(validBase, "console: v0.1.0", "console: v0.1.0+meta", 1)},
+		{"plus in server oci tag", strings.Replace(validBase, "server: v0.1.0", "server: v0.1.0+meta", 1)},
 		{"plus in metrics_server oci tag", strings.Replace(validBase, "metrics_server: v0.9.0", "metrics_server: v0.9.0+meta", 1)},
 		{"invalid zot version", strings.Replace(validBase, "zot: v2.1.23", "zot: ..bad", 1)},
 		{"invalid cert_manager version", strings.Replace(validBase, "cert_manager: v1.21.3", "cert_manager: \"\"", 1)},
@@ -230,7 +230,7 @@ func TestParseDefaultsStorageProperties(t *testing.T) {
 	providers := []string{"block", "disk", "vol-a", "store-2"}
 	for range 200 {
 		var b strings.Builder
-		b.WriteString("engine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0\n  zot: v2.1.23\n  cert_manager: v1.21.3\n  metrics_server: v0.9.0\nstorage:\n")
+		b.WriteString("engine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: v0.1.0\n  zot: v2.1.23\n  cert_manager: v1.21.3\n  metrics_server: v0.9.0\nstorage:\n")
 		want := map[string]map[string]string{}
 		nEng := 1 + rng.IntN(len(engines))
 		for _, eng := range engines[:nEng] {

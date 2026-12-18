@@ -765,6 +765,7 @@ func TestEveryNameOfAnAcceptedAppIsOneTheAPITakes(t *testing.T) {
 				"Deployment":            {Group: "apps", Version: "v1", Resource: "deployments"},
 				"Ingress":               {Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
 				"NetworkPolicy":         {Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"},
+				"RoleBinding":           {Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
 				"Job":                   {Group: "batch", Version: "v1", Resource: "jobs"},
 				"CronJob":               {Group: "batch", Version: "v1", Resource: "cronjobs"},
 				"PersistentVolumeClaim": {Version: "v1", Resource: "persistentvolumeclaims"},

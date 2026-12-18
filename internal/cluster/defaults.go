@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	ConsoleRepository = "moostack-system/console"
+	ConsoleRepository = "moostack-system/server"
 
 	zotDirScript           = "mkdir -p " + registry.ZotDir + " && chmod 755 /etc/moostack && chown root:root /etc/moostack " + registry.ZotDir + " && chmod 700 " + registry.ZotDir
 	dialTimeout            = 3 * time.Second
@@ -439,7 +439,7 @@ func (defaultReleaseFetcher) FetchConsole(ctx context.Context, releaseURL, arch 
 		Timeout:   10 * time.Minute,
 		Transport: boundedTransport{base: http.DefaultTransport, maxBytes: maxConsoleTarballBytes},
 	}
-	tarPath, err := release.Fetch(ctx, client, baseURL, "console-linux-"+arch+".tar", tmpDir, progress)
+	tarPath, err := release.Fetch(ctx, client, baseURL, "server-linux-"+arch+".tar", tmpDir, progress)
 	if err != nil {
 		cleanup()
 		return "", func() {}, redactReleaseURLError(ctx, baseURL, err)

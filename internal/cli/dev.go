@@ -54,9 +54,9 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	default:
 		return fmt.Errorf("%s takes at most 1 argument, not %d; see --help", cmd.FullName(), cmd.NArg())
 	}
-	dockerfile := filepath.Join(checkout, "cmd", "console", "Dockerfile")
+	dockerfile := filepath.Join(checkout, "cmd", "server", "Dockerfile")
 	if _, err := os.Stat(dockerfile); err != nil {
-		return fmt.Errorf("%s is no Moostack checkout: it has no cmd/console/Dockerfile", checkout)
+		return fmt.Errorf("%s is no Moostack checkout: it has no cmd/server/Dockerfile", checkout)
 	}
 	r := newReport(env)
 	defer r.Close()
@@ -100,9 +100,9 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer os.RemoveAll(build)
-	consoleBin := filepath.Join(build, "console-"+cp.Architecture)
+	consoleBin := filepath.Join(build, "server-"+cp.Architecture)
 	compiling := r.Step("Compiling the console for linux/" + cp.Architecture)
-	compile := exec.CommandContext(ctx, cmp.Or(env.Go, "go"), "build", "-trimpath", "-ldflags=-s", "-o", consoleBin, "./cmd/console")
+	compile := exec.CommandContext(ctx, cmp.Or(env.Go, "go"), "build", "-trimpath", "-ldflags=-s", "-o", consoleBin, "./cmd/server")
 	compile.Dir = checkout
 	compile.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+cp.Architecture, "CGO_ENABLED=0")
 	compile.Stdout, compile.Stderr = compiling.Output(), compiling.Output()

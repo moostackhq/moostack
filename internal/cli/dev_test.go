@@ -33,7 +33,7 @@ func thisCheckout(t *testing.T) string {
 		t.Fatal(err)
 	}
 	checkout := filepath.Dir(filepath.Dir(wd))
-	if _, err := os.Stat(filepath.Join(checkout, "cmd", "console", "Dockerfile")); err != nil {
+	if _, err := os.Stat(filepath.Join(checkout, "cmd", "server", "Dockerfile")); err != nil {
 		t.Fatalf("%s is no checkout: %v", checkout, err)
 	}
 	return checkout
@@ -80,7 +80,7 @@ func TestDevConsoleDeployRunsTheCheckoutsConsoleOnTheCluster(t *testing.T) {
 		t.Errorf("dev console deploy built %d orchestrators through the control plane, want one at least", got)
 	}
 	for _, want := range []string{"Deploying the console of " + checkout + " to prod\n", "Compiling the console for linux/amd64...",
-		"Pushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\nDeployed the console to prod\nImage: moostack.local/moostack-system/console@sha256:"} {
+		"Pushing the console...\nWaiting for the console to be ready...\n  waiting for the cluster to start it\n  starting\n  waiting for its health check\nDeployed the console to prod\nImage: moostack.local/moostack-system/server@sha256:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the output lacks %q:\n%s", want, out)
 		}
@@ -137,14 +137,14 @@ func consoleFileMode(t *testing.T, c *fakeCluster, digest string) int64 {
 			if err != nil {
 				break
 			}
-			if strings.TrimPrefix(header.Name, "/") == "usr/local/bin/console" {
+			if strings.TrimPrefix(header.Name, "/") == "usr/local/bin/server" {
 				content.Close()
 				return header.Mode & 0o777
 			}
 		}
 		content.Close()
 	}
-	t.Fatal("the image holds no usr/local/bin/console")
+	t.Fatal("the image holds no usr/local/bin/server")
 	return 0
 }
 
@@ -169,8 +169,8 @@ func TestTheConsoleOfACheckoutWhoseDockerfileSetsNoModeCanBeRun(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dockerfile := "FROM scratch\nARG TARGETARCH\nCOPY console-${TARGETARCH} /usr/local/bin/console\nCOPY LICENSE /LICENSE\nUSER 65532:65532\nENTRYPOINT [\"/usr/local/bin/console\"]\n"
-	if err := os.WriteFile(filepath.Join(older, "cmd", "console", "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
+	dockerfile := "FROM scratch\nARG TARGETARCH\nCOPY server-${TARGETARCH} /usr/local/bin/server\nCOPY LICENSE /LICENSE\nUSER 65532:65532\nENTRYPOINT [\"/usr/local/bin/server\"]\n"
+	if err := os.WriteFile(filepath.Join(older, "cmd", "server", "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	c, home := fakeProd(t)
@@ -213,7 +213,7 @@ func TestDevConsoleDeployRefusesBeforeItBuilds(t *testing.T) {
 	c, home := fakeProd(t)
 	notACheckout := t.TempDir()
 	out, err := onFake(t, c, home, "dev", "console", "deploy", notACheckout)
-	if err == nil || err.Error() != notACheckout+" is no Moostack checkout: it has no cmd/console/Dockerfile" {
+	if err == nil || err.Error() != notACheckout+" is no Moostack checkout: it has no cmd/server/Dockerfile" {
 		t.Errorf("deploy from a directory that is no checkout: %v\n%s", err, out)
 	}
 	out, err = onFake(t, c, home, "dev", "console", "deploy", checkout)
@@ -262,10 +262,10 @@ done
 func inFakeCheckout(t *testing.T) {
 	t.Helper()
 	checkout := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(checkout, "cmd", "console"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(checkout, "cmd", "server"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, file := range []string{"LICENSE", filepath.Join("cmd", "console", "Dockerfile")} {
+	for _, file := range []string{"LICENSE", filepath.Join("cmd", "server", "Dockerfile")} {
 		if err := os.WriteFile(filepath.Join(checkout, file), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -499,7 +499,7 @@ buildx)
 	done
 	echo "$arch" > "$fake/platform"
 	ls -1 "$ctx" | sort > "$fake/context-files"
-	if [ -x "$ctx/console-$arch" ]; then echo ok > "$fake/exec-ok"; fi
+	if [ -x "$ctx/server-$arch" ]; then echo ok > "$fake/exec-ok"; fi
 	mkdir "$dest" && tar -xf "$fake/$arch.tar" -C "$dest"
 	;;
 esac
@@ -524,7 +524,7 @@ esac
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantFiles := "Dockerfile\nLICENSE\nconsole-" + tc.goArch
+			wantFiles := "Dockerfile\nLICENSE\nserver-" + tc.goArch
 			if got := strings.TrimSpace(string(files)); got != wantFiles {
 				t.Errorf("build context files = %q, want %q", got, wantFiles)
 			}

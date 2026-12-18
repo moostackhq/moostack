@@ -53,6 +53,8 @@ type Orchestrator interface {
 
 	RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(Progress)) error
 	ConsoleToken(ctx context.Context) (string, error)
+	ServerAPIToken(ctx context.Context) (string, error)
+	BackfillAppExecAccess(ctx context.Context) error
 	ServeConsoleAt(ctx context.Context, host string) error
 	ServeDefaultHostsUnder(ctx context.Context, domain string) error
 }

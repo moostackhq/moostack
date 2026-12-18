@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
@@ -20,8 +22,22 @@ import (
 )
 
 func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
+	if directClient, targetURL, ok, err := resolveDirectAPIClient(env, cmd, false); err != nil {
+		return err
+	} else if ok {
+		return renderDirectClusterStatus(ctx, env, directClient, targetURL)
+	}
 	d, err := openCluster(env, cmd)
 	if err != nil {
+		if errors.Is(err, errNoActiveCluster) {
+			directClient, targetURL, ok, derr := resolveDirectAPIClient(env, cmd, true)
+			if derr != nil {
+				return derr
+			}
+			if ok {
+				return renderDirectClusterStatus(ctx, env, directClient, targetURL)
+			}
+		}
 		return err
 	}
 	state, hasState, err := d.State()
@@ -66,26 +82,29 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		p.dirNodes(nodes)
 		return err
 	}
-	onCluster, err := orch.Nodes(ctx)
+	apiClient, cleanupAPI, err := sshAPIClient(ctx, env, d.Cluster, cp, cpClient, orch)
 	if err != nil {
 		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		p.dirNodes(nodes)
 		return err
 	}
-	liveState, err := orch.ClusterState(ctx)
+	defer cleanupAPI()
+
+	statusResp, err := apiClient.ClusterStatus(ctx)
 	if err != nil {
 		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
+		if se, ok := errors.AsType[*apiclient.StatusError](err); !ok || se.Code == "nodes_read_failed" {
+			p.dirNodes(nodes)
+		}
 		return err
 	}
-	envs, err := orch.Environments(ctx)
-	if err != nil {
-		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
-		return err
-	}
-	apps, err := orch.Apps(ctx)
-	if err != nil {
-		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
-		return err
+	onCluster := statusResp.Nodes
+	liveState := statusResp.State
+	envs := statusResp.Environments
+	apps := statusResp.Apps
+	storageSpecs := statusResp.StorageProviders
+	if len(storageSpecs) == 0 {
+		storageSpecs = orch.Capabilities().StorageProviders
 	}
 
 	gen := cluster.GenerationStatus{Checked: true, ValidCommit: true, IsAncestor: true}
@@ -137,7 +156,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		Live:         liveState,
 		LiveNodes:    onCluster,
 		HasLive:      true,
-		StorageSpecs: orch.Capabilities().StorageProviders,
+		StorageSpecs: storageSpecs,
 		Generation:   gen,
 	})
 	drift := formatClusterDrift(d.Cluster.Ref, detected)
@@ -172,6 +191,49 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	if len(drift) > 0 {
 		p.drift(drift)
 	}
+	return nil
+}
+
+func renderDirectClusterStatus(ctx context.Context, env Env, client *apiclient.Client, targetURL string) error {
+	statusResp, err := client.ClusterStatus(ctx)
+	if err != nil {
+		return directAuthError(targetURL, err)
+	}
+	p := statusPrinter{out: env.Stdout, st: tui.StyleFor(env.Stdout)}
+	var nodeRows []statusNodeRow
+	for _, seen := range statusResp.Nodes {
+		nodeRows = append(nodeRows, statusNodeRow{
+			readiness: seen.Readiness,
+			cordoned:  seen.Cordoned,
+			cols:      [6]string{tui.Clean(seen.Name), roleName(seen.ControlPlane), tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), tui.Clean(seen.Address)},
+		})
+	}
+	projects := model.GroupProjects(statusResp.Environments, statusResp.Apps)
+	envCount, appCount := 0, 0
+	for _, proj := range projects {
+		envCount += len(proj.Environments)
+		for _, e := range proj.Environments {
+			appCount += len(e.Apps)
+		}
+	}
+	counts := strings.Join([]string{
+		plural(len(nodeRows), "node"),
+		plural(len(projects), "project"),
+		plural(envCount, "environment"),
+		plural(appCount, "app"),
+	}, "  ")
+	label := targetURL
+	if statusResp.State.Domain != "" {
+		label = statusResp.State.Domain
+	}
+	eng := clusterdir.Engine{Type: "cluster"}
+	if len(statusResp.Nodes) > 0 && statusResp.Nodes[0].Version != "" {
+		eng.Version = statusResp.Nodes[0].Version
+	}
+	p.header(label, eng, counts)
+	p.summary(statusResp.State.Features, statusResp.State.Storage, "local")
+	p.liveNodes(nodeRows)
+	p.projects(projects)
 	return nil
 }
 

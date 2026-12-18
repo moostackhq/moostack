@@ -18,21 +18,21 @@ func defaultClusterInit(env Env) (clusterdir.Engine, clusterdir.Components) {
 		Version: defs.Engine.Version,
 	}
 	comps := clusterdir.Components{
-		Console:     defs.Components.Console,
+		Server:      defs.Components.Server,
 		Zot:         defs.Components.Zot,
 		CertManager: defs.Components.CertManager,
 	}
 	info := env.buildInfo()
 	if info.Channel != buildinfo.ChannelRelease {
-		comps.Console = ""
+		comps.Server = ""
 	}
 	return eng, comps
 }
 
 func formatProvisionedComponents(sc clusterdir.Components, storage map[string]string) string {
 	var parts []string
-	if sc.Console != "" {
-		parts = append(parts, "console "+sc.Console)
+	if sc.Server != "" {
+		parts = append(parts, "server "+sc.Server)
 	}
 	if sc.Zot != "" {
 		parts = append(parts, "zot "+sc.Zot)

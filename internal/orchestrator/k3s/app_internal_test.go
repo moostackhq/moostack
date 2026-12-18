@@ -18,6 +18,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -42,6 +43,8 @@ func decodeTypedK8s(kind string, raw []byte) error {
 		target = &batchv1.CronJob{}
 	case "Ingress":
 		target = &networkingv1.Ingress{}
+	case "RoleBinding":
+		target = &rbacv1.RoleBinding{}
 	default:
 		return fmt.Errorf("unexpected kind %q", kind)
 	}
@@ -160,10 +163,10 @@ func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
 				t.Fatalf("objectsOf: %v", err)
 			}
 			assertValidUnstructured(t, append([]*unstructured.Unstructured{space}, parsed...)...)
-			if len(parsed) != 3 {
-				t.Fatalf("len(parsed) = %d, want 3", len(parsed))
+			if len(parsed) != 4 {
+				t.Fatalf("len(parsed) = %d, want 4", len(parsed))
 			}
-			deploy := parsed[1].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			deploy := parsed[2].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 			c := deploy["containers"].([]any)[0].(map[string]any)
 			if got := c["env"].([]any)[0].(map[string]any)["value"]; got != tc.val {
 				t.Errorf("env value = %#v, want %q", got, tc.val)
@@ -185,7 +188,7 @@ func TestObjectsOfRoundTripsTrickyEnvAndCommandValues(t *testing.T) {
 			if got := probeCmd[2]; got != tc.val {
 				t.Errorf("healthcheck command[2] = %#v, want %q", got, tc.val)
 			}
-			cronSpec := parsed[2].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			cronSpec := parsed[3].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 			cronC := cronSpec["containers"].([]any)[0].(map[string]any)
 			if got := cronC["env"].([]any)[0].(map[string]any)["value"]; got != tc.val {
 				t.Errorf("cron env = %#v, want %q", got, tc.val)
@@ -259,9 +262,9 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 			t.Fatalf("objectsOf: %v", err)
 		}
 		assertValidUnstructured(t, append([]*unstructured.Unstructured{space}, parsed...)...)
-		wantDocs := 5
+		wantDocs := 6
 		if hasVol {
-			wantDocs = 6
+			wantDocs = 7
 		}
 		if len(parsed) != wantDocs {
 			t.Fatalf("len(parsed) = %d, want %d", len(parsed), wantDocs)
@@ -269,21 +272,24 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if parsed[0].GetKind() != "NetworkPolicy" || parsed[0].GetName() != appDefaultPolicyName {
 			t.Fatalf("parsed[0] = %s/%s, want NetworkPolicy/%s", parsed[0].GetKind(), parsed[0].GetName(), appDefaultPolicyName)
 		}
+		if parsed[1].GetKind() != "RoleBinding" || parsed[1].GetName() != serverExecRoleBindingName {
+			t.Fatalf("parsed[1] = %s/%s, want RoleBinding/%s", parsed[1].GetKind(), parsed[1].GetName(), serverExecRoleBindingName)
+		}
 		wantContainerSecName := ContainerSecretOf("web", "web", env)
 		wantCronSecName := CronSecretOf("web", "nightly", app.Cron[0].Env)
-		if parsed[1].GetKind() != "Secret" || parsed[1].GetName() != wantContainerSecName {
-			t.Fatalf("parsed[1] = %s/%s, want Secret/%s", parsed[1].GetKind(), parsed[1].GetName(), wantContainerSecName)
+		if parsed[2].GetKind() != "Secret" || parsed[2].GetName() != wantContainerSecName {
+			t.Fatalf("parsed[2] = %s/%s, want Secret/%s", parsed[2].GetKind(), parsed[2].GetName(), wantContainerSecName)
 		}
-		if parsed[2].GetKind() != "Secret" || parsed[2].GetName() != wantCronSecName {
-			t.Fatalf("parsed[2] = %s/%s, want Secret/%s", parsed[2].GetKind(), parsed[2].GetName(), wantCronSecName)
-		}
-		if imm, ok, _ := unstructured.NestedBool(parsed[1].Object, "immutable"); !ok || !imm {
-			t.Errorf("container Secret immutable = (%v, %t), want true", imm, ok)
+		if parsed[3].GetKind() != "Secret" || parsed[3].GetName() != wantCronSecName {
+			t.Fatalf("parsed[3] = %s/%s, want Secret/%s", parsed[3].GetKind(), parsed[3].GetName(), wantCronSecName)
 		}
 		if imm, ok, _ := unstructured.NestedBool(parsed[2].Object, "immutable"); !ok || !imm {
+			t.Errorf("container Secret immutable = (%v, %t), want true", imm, ok)
+		}
+		if imm, ok, _ := unstructured.NestedBool(parsed[3].Object, "immutable"); !ok || !imm {
 			t.Errorf("cron Secret immutable = (%v, %t), want true", imm, ok)
 		}
-		containerSecData := parsed[1].Object["data"].(map[string]any)
+		containerSecData := parsed[2].Object["data"].(map[string]any)
 		wantContainerSec := map[string]string{"S": cmdArg}
 		if envVal != "K" && envVal != "S" && model.CheckEnvName(envVal) == nil && len(envVal) <= maxSecretKey {
 			wantContainerSec[envVal] = cmdArg
@@ -293,7 +299,7 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 				t.Errorf("container secret[%q] = %#v, want base64(%q)", k, containerSecData[k], v)
 			}
 		}
-		cronSecData := parsed[2].Object["data"].(map[string]any)
+		cronSecData := parsed[3].Object["data"].(map[string]any)
 		if raw, ok := cronSecData["S"].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(cmdArg)) {
 			t.Errorf("cron secret[S] = %#v, want base64(%q)", cronSecData["S"], cmdArg)
 		}
@@ -393,10 +399,10 @@ func TestObjectsOfQuotesSpecialSecretMapKeys(t *testing.T) {
 		t.Fatalf("objectsOf: %v", err)
 	}
 	assertValidUnstructured(t, append([]*unstructured.Unstructured{space}, parsed...)...)
-	if len(parsed) != 3 {
-		t.Fatalf("len(parsed) = %d, want 3", len(parsed))
+	if len(parsed) != 4 {
+		t.Fatalf("len(parsed) = %d, want 4", len(parsed))
 	}
-	data := parsed[1].Object["data"].(map[string]any)
+	data := parsed[2].Object["data"].(map[string]any)
 	for k, want := range wantPlain {
 		if raw, ok := data[k].(string); !ok || raw != base64.StdEncoding.EncodeToString([]byte(want)) {
 			t.Errorf("secret %q = %#v, want base64(%q)", k, data[k], want)
@@ -660,10 +666,10 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 		t.Fatalf("objectsOf(cronOnly): %v", err)
 	}
 	wantCronOnlySec := CronSecretOf("nightly", "backup", cronOnly.Cron[0].Env)
-	if len(coParsed) != 4 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != appDefaultPolicyName || coParsed[1].GetKind() != "Secret" || coParsed[1].GetName() != wantCronOnlySec || coParsed[2].GetKind() != "PersistentVolumeClaim" || coParsed[2].GetName() != "backups" || coParsed[3].GetKind() != "CronJob" || coParsed[3].GetName() != "backup" {
-		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/%s, Secret/%s, PVC/backups, CronJob/backup", coParsed, appDefaultPolicyName, wantCronOnlySec)
+	if len(coParsed) != 5 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != appDefaultPolicyName || coParsed[1].GetKind() != "RoleBinding" || coParsed[1].GetName() != serverExecRoleBindingName || coParsed[2].GetKind() != "Secret" || coParsed[2].GetName() != wantCronOnlySec || coParsed[3].GetKind() != "PersistentVolumeClaim" || coParsed[3].GetName() != "backups" || coParsed[4].GetKind() != "CronJob" || coParsed[4].GetName() != "backup" {
+		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/%s, RoleBinding/%s, Secret/%s, PVC/backups, CronJob/backup", coParsed, appDefaultPolicyName, serverExecRoleBindingName, wantCronOnlySec)
 	}
-	coC := coParsed[3].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	coC := coParsed[4].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 	if coSC := coC["securityContext"].(map[string]any); coSC["runAsUser"] != int64(0) || coSC["runAsGroup"] != nil {
 		t.Errorf("cronOnly root securityContext = %v, want runAsUser=0", coSC)
 	}
@@ -683,13 +689,13 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 			t.Fatalf("objectsOf: %v", err)
 		}
 		wantCronSec := CronSecretOf("nightly", "backup", app.Cron[0].Env)
-		if len(parsed) != 3 || parsed[0].GetKind() != "NetworkPolicy" || parsed[1].GetKind() != "Secret" || parsed[1].GetName() != wantCronSec {
-			t.Fatalf("objects = %v, want NetworkPolicy/%s, Secret/%s, and CronJob/backup", parsed, appDefaultPolicyName, wantCronSec)
+		if len(parsed) != 4 || parsed[0].GetKind() != "NetworkPolicy" || parsed[1].GetKind() != "RoleBinding" || parsed[2].GetKind() != "Secret" || parsed[2].GetName() != wantCronSec {
+			t.Fatalf("objects = %v, want NetworkPolicy/%s, RoleBinding/%s, Secret/%s, and CronJob/backup", parsed, appDefaultPolicyName, serverExecRoleBindingName, wantCronSec)
 		}
-		if imm, ok, _ := unstructured.NestedBool(parsed[1].Object, "immutable"); !ok || !imm {
+		if imm, ok, _ := unstructured.NestedBool(parsed[2].Object, "immutable"); !ok || !imm {
 			t.Errorf("Secret immutable = (%v, %t), want true", imm, ok)
 		}
-		data := parsed[1].Object["data"].(map[string]any)
+		data := parsed[2].Object["data"].(map[string]any)
 		if got, ok := data["KEY"].(string); !ok || got != "" {
 			t.Errorf("data[KEY] = %#v, want empty string", data["KEY"])
 		}
@@ -865,8 +871,8 @@ func TestAppNetworkPolicyStructureAndAutomountDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("objectsOf: %v", err)
 	}
-	if len(parsed) != 4 {
-		t.Fatalf("len(parsed) = %d, want 4 (NetworkPolicy, Deployment, Service, CronJob)", len(parsed))
+	if len(parsed) != 5 {
+		t.Fatalf("len(parsed) = %d, want 5 (NetworkPolicy, RoleBinding, Deployment, Service, CronJob)", len(parsed))
 	}
 	np := parsed[0]
 	if np.GetKind() != "NetworkPolicy" || np.GetName() != "app-default" || np.GetNamespace() != "acme-staging-shop" {
@@ -960,11 +966,11 @@ func TestAppNetworkPolicyStructureAndAutomountDisabled(t *testing.T) {
 		t.Errorf("ipBlock except = %v, want %v", gotExcept, wantExcept)
 	}
 
-	deployPod := parsed[1].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	deployPod := parsed[2].Object["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	if got, ok := deployPod["automountServiceAccountToken"].(bool); !ok || got {
 		t.Errorf("Deployment automountServiceAccountToken = %#v, want false", deployPod["automountServiceAccountToken"])
 	}
-	cronPod := parsed[3].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	cronPod := parsed[4].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	if got, ok := cronPod["automountServiceAccountToken"].(bool); !ok || got {
 		t.Errorf("CronJob automountServiceAccountToken = %#v, want false", cronPod["automountServiceAccountToken"])
 	}

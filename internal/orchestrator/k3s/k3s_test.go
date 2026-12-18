@@ -37,6 +37,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/console"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 )
 
@@ -1343,6 +1344,15 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 	if _, err := b.Nodes(within(t, time.Minute)); err != nil {
 		t.Errorf("Nodes as console account: %v", err)
 	}
+	if _, err := b.ClusterState(within(t, time.Minute)); err != nil {
+		t.Errorf("ClusterState as server account: %v", err)
+	}
+	if _, err := b.App(within(t, time.Minute), shopRef); err != nil {
+		t.Errorf("App as server account: %v", err)
+	}
+	if err := b.Logs(within(t, time.Minute), shopRef, orchestrator.LogOptions{Tail: 10}, io.Discard); err != nil && !errors.Is(err, orchestrator.ErrNoReplicas) {
+		t.Errorf("Logs as server account with challenge solver pod present: %v", err)
+	}
 
 	type access struct{ verb, group, resource, subresource string }
 	user := "system:serviceaccount:kube-system:" + name
@@ -1363,30 +1373,47 @@ func TestTheConsolesAccountReadsClusterStateUnderItsClusterRoleAndIsDeniedEveryt
 			t.Fatal(err)
 		}
 		if sar.Status.Allowed != want {
-			t.Errorf("console account %s %s/%s (subresource %q): allowed=%t, want %t", a.verb, a.group, a.resource, a.subresource, sar.Status.Allowed, want)
+			t.Errorf("server account %s %s/%s (subresource %q): allowed=%t, want %t", a.verb, a.group, a.resource, a.subresource, sar.Status.Allowed, want)
 		}
 	}
-	listed := []struct{ group, resource string }{
+	getAndListed := []struct{ group, resource string }{
 		{"", "pods"},
 		{"", "namespaces"},
-		{"", "replicationcontrollers"},
-		{"", "nodes"},
 		{"", "configmaps"},
+		{"", "persistentvolumes"},
+		{"", "persistentvolumeclaims"},
 		{"apps", "deployments"},
 		{"apps", "replicasets"},
 		{"apps", "statefulsets"},
 		{"apps", "daemonsets"},
+		{"storage.k8s.io", "storageclasses"},
+		{"storage.k8s.io", "csidrivers"},
+		{"storage.k8s.io", "volumeattachments"},
+	}
+	for _, r := range getAndListed {
+		check(access{"get", r.group, r.resource, ""}, true)
+		check(access{"list", r.group, r.resource, ""}, true)
+		for _, verb := range []string{"watch", "create", "update", "patch", "delete", "deletecollection"} {
+			check(access{verb, r.group, r.resource, ""}, false)
+		}
+	}
+	listOnly := []struct{ group, resource string }{
+		{"", "replicationcontrollers"},
+		{"", "nodes"},
 		{"batch", "cronjobs"},
 		{"batch", "jobs"},
 		{"networking.k8s.io", "ingresses"},
 	}
-	for _, r := range listed {
+	for _, r := range listOnly {
 		check(access{"list", r.group, r.resource, ""}, true)
 		for _, verb := range []string{"get", "watch", "create", "update", "patch", "delete", "deletecollection"} {
 			check(access{verb, r.group, r.resource, ""}, false)
 		}
 	}
 	check(access{"get", "", "pods", "log"}, true)
+	check(access{"get", "apiregistration.k8s.io", "apiservices", ""}, true)
+	check(access{"get", "cert-manager.io", "clusterissuers", ""}, true)
+	check(access{"get", "cert-manager.io", "certificates", ""}, true)
 	for _, d := range []access{
 		{"create", "", "pods", "log"},
 		{"list", "", "secrets", ""},

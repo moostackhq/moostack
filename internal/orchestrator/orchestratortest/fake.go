@@ -47,10 +47,17 @@ type Fake struct {
 	console        string
 	consoleVersion string
 	consoleHost    string
-	features       model.ClusterFeatures
-	acme           model.ACMEConfig
-	storage        map[string]model.StorageProviderState
-	failures       map[string]error
+	features          model.ClusterFeatures
+	acme              model.ACMEConfig
+	storage           map[string]model.StorageProviderState
+	failures          map[string]error
+	appExecIncomplete bool
+}
+
+func (f *Fake) SetAppExecAccessIncomplete(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.appExecIncomplete = v
 }
 
 func (f *Fake) Fail(method string, err error) {
@@ -1021,9 +1028,29 @@ func (f *Fake) ConsoleToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if f.console == "" {
-		return "", errors.New("the console isn't running")
+		return "", errors.New("the server isn't running")
 	}
 	return "fake-console-token", nil
+}
+
+func (f *Fake) ServerAPIToken(ctx context.Context) (string, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "ServerAPIToken"); err != nil {
+		return "", err
+	}
+	if f.console == "" {
+		return "", errors.New("the server isn't running")
+	}
+	return "mst_fake_api_token_0123456789abcdef0123456789", nil
+}
+
+func (f *Fake) BackfillAppExecAccess(ctx context.Context) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "BackfillAppExecAccess"); err != nil {
+		return err
+	}
+	f.appExecIncomplete = false
+	return nil
 }
 
 func (f *Fake) ServeConsoleAt(ctx context.Context, host string) error {
@@ -1222,7 +1249,8 @@ func (f *Fake) ClusterState(ctx context.Context) (model.ClusterState, error) {
 			Version: f.consoleVersion,
 			Image:   f.console,
 		},
-		Storage: storage,
+		Storage:                 storage,
+		AppExecAccessIncomplete: f.appExecIncomplete,
 	}, nil
 }
 

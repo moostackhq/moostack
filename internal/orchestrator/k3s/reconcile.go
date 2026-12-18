@@ -110,7 +110,52 @@ func (b *Backend) clusterState(ctx context.Context) (model.ClusterState, error) 
 	}
 	state.Console = consoleState
 
+	execIncomplete, err := a.readAppExecAccessIncomplete(ctx)
+	if err != nil {
+		return model.ClusterState{}, err
+	}
+	state.AppExecAccessIncomplete = execIncomplete
+
 	return state, nil
+}
+
+func (a *api) readAppExecAccessIncomplete(ctx context.Context) (bool, error) {
+	cr, err := a.client.RbacV1().ClusterRoles().Get(ctx, appExecClusterRoleName, metav1.GetOptions{})
+	if apierrors.IsForbidden(err) {
+		return false, nil
+	}
+	if apierrors.IsNotFound(err) || (err == nil && cr.DeletionTimestamp != nil) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking app exec cluster role: %w", err)
+	}
+	apps, err := a.appNamespaces(ctx)
+	if apierrors.IsForbidden(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("listing app namespaces: %w", err)
+	}
+	for nsName, space := range apps {
+		if space.terminating {
+			continue
+		}
+		rb, err := a.client.RbacV1().RoleBindings(nsName).Get(ctx, serverExecRoleBindingName, metav1.GetOptions{})
+		if apierrors.IsForbidden(err) {
+			return false, nil
+		}
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("checking app exec binding in %s: %w", nsName, err)
+		}
+		if rb.DeletionTimestamp != nil {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 const metricsServerImageRepo = "registry.k8s.io/metrics-server/metrics-server"

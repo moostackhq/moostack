@@ -7,11 +7,30 @@
 {{- if .Problem}}
 <p role="alert" class="alert alert-error mt-4">{{.Problem}}</p>
 {{- end}}
+{{- if .HasPassword}}
+<form method="post" action="/console/login" class="fieldset bg-base-200 border-base-300 rounded-box mt-4 border p-4">
+<label for="password" class="label">Password</label>
+<input class="input" id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+<button class="btn btn-neutral mt-4">Log in</button>
+</form>
+<details class="mt-4">
+<summary class="text-sm link">Log in with a one-time token</summary>
+<form method="post" action="/console/login" class="fieldset bg-base-200 border-base-300 rounded-box mt-2 border p-4">
+<label for="token" class="label">Token</label>
+<input class="input" id="token" name="token" type="password" autocomplete="off" required>
+<button class="btn btn-neutral mt-4">Log in with token</button>
+</form>
+</details>
+{{- else}}
 <form method="post" action="/console/login" class="fieldset bg-base-200 border-base-300 rounded-box mt-4 border p-4">
 <label for="token" class="label">Token</label>
 <input class="input" id="token" name="token" type="password" autocomplete="off" required autofocus>
 <button class="btn btn-neutral mt-4">Log in</button>
 </form>
+{{- if .SupportsPwd}}
+<p class="mt-4 text-sm"><a class="link" href="/console/setup">Set up an admin password</a></p>
+{{- end}}
+{{- end}}
 </main>
 </body>
 </html>

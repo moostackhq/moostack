@@ -17,6 +17,7 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
@@ -49,6 +50,7 @@ type Env struct {
 	BuildInfo    *buildinfo.Info
 	Connect      func(ctx context.Context, target string, hostKey ssh.PublicKey) (remote, ssh.PublicKey, error)
 	Orchestrator func(host orchestrator.Host) orchestrator.Orchestrator
+	APIClient    func(ctx context.Context, cp remote, c clusterdir.Cluster, orch orchestrator.Orchestrator) (*apiclient.Client, func(), error)
 	envErr       error
 }
 
@@ -100,6 +102,10 @@ func New(env Env) *cli.Command {
 				Name:  "key",
 				Usage: "the private key file to read the secret store with, instead of ~/.config/moostack/keys.txt and ~/.ssh (env: MOOCTL_KEY_FILE; inline key: MOOCTL_KEY)",
 			},
+			&cli.StringFlag{
+				Name:  "server",
+				Usage: "the Moostack server URL for direct HTTPS access (env: MOOCTL_SERVER; token: MOOCTL_TOKEN or mooctl login)",
+			},
 		},
 		Before: func(ctx context.Context, cmd *cli.Command) (context.Context, error) {
 			if env.envErr != nil {
@@ -126,6 +132,7 @@ func New(env Env) *cli.Command {
 			logsCommand(env),
 			execCommand(env),
 			consoleCommand(env),
+			loginCommand(env),
 			versionCommand(env),
 		}, devCommands(env)...),
 	}
@@ -265,7 +272,12 @@ func notHere(err error, dir, command, environment, envHint string) error {
 	return err
 }
 
+var errNoActiveCluster = errors.New("which cluster? pass -c <cluster ref>, or set an active cluster with mooctl cluster use <cluster ref>")
+
 func clusterPath(env Env, cmd *cli.Command) (string, error) {
+	if cmd.IsSet("server") {
+		return "", errors.New("--server is not supported by this command yet; use -c <cluster ref> or -C <dir>")
+	}
 	d, err := dirFlag(cmd)
 	if err != nil {
 		return "", err
@@ -283,7 +295,7 @@ func clusterPath(env Env, cmd *cli.Command) (string, error) {
 			return "", err
 		}
 		if active == "" {
-			return "", errors.New("which cluster? pass -c <cluster ref>, or set an active cluster with mooctl cluster use <cluster ref>")
+			return "", errNoActiveCluster
 		}
 		ref = active
 	}

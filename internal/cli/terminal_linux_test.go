@@ -1091,7 +1091,7 @@ func releaseOf(t *testing.T, content []byte, sized, stalls bool) string {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/sha256sums.txt") {
-			fmt.Fprintf(w, "%x  console-linux-amd64.tar\n", sha256.Sum256(content))
+			fmt.Fprintf(w, "%x  server-linux-amd64.tar\n", sha256.Sum256(content))
 			return
 		}
 		if sized {

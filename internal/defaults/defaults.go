@@ -21,7 +21,7 @@ type Engine struct {
 }
 
 type Components struct {
-	Console       string `yaml:"console"`
+	Server        string `yaml:"server"`
 	Zot           string `yaml:"zot"`
 	CertManager   string `yaml:"cert_manager"`
 	MetricsServer string `yaml:"metrics_server"`
@@ -75,7 +75,7 @@ func parse(data []byte) (Defaults, error) {
 		oci         bool
 	}{
 		{"engine.version", d.Engine.Version, false},
-		{"components.console", d.Components.Console, true},
+		{"components.server", d.Components.Server, true},
 		{"components.zot", d.Components.Zot, false},
 		{"components.cert_manager", d.Components.CertManager, false},
 		{"components.metrics_server", d.Components.MetricsServer, true},

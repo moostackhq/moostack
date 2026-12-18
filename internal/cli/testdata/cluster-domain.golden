@@ -100,3 +100,4 @@ GLOBAL OPTIONS:
    --cluster string, -c string  the cluster ref, name or prefix/name; without it, the active cluster
    --dir string, -C string      the cluster directory, instead of the one the cluster ref names (env: MOOCTL_DIR)
    --key string                 the private key file to read the secret store with, instead of ~/.config/moostack/keys.txt and ~/.ssh (env: MOOCTL_KEY_FILE; inline key: MOOCTL_KEY)
+   --server string              the Moostack server URL for direct HTTPS access (env: MOOCTL_SERVER; token: MOOCTL_TOKEN or mooctl login)

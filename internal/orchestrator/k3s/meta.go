@@ -35,20 +35,24 @@ const (
 )
 
 const (
-	consoleName             = "console"
-	consoleContainer        = "console"
-	consoleHostName         = "console-host"
-	consoleHostSecretName   = "tls-console-host"
-	defaultDenyPolicyName   = "default-deny"
-	http01SolverPolicyName  = "http01-solver"
-	nodeAddressesName       = "node-addresses"
-	nodeAddressesSecretName = "tls-node-addresses"
-	tlsStoreDefaultName     = "default"
-	defaultIssuerName       = "default"
-	acmeAccountPrefix       = "acme-account-"
-	traefikName             = "traefik"
-	certManagerName         = "cert-manager"
-	certManagerWebhookName  = "cert-manager-webhook"
+	consoleName               = "server"
+	consoleContainer          = "server"
+	serverDataPVCName         = "server-data"
+	serverDataSize            = "1Gi"
+	appExecClusterRoleName    = "moostack-app-exec"
+	serverExecRoleBindingName = "moostack-server-exec"
+	consoleHostName           = "console-host"
+	consoleHostSecretName     = "tls-console-host"
+	defaultDenyPolicyName     = "default-deny"
+	http01SolverPolicyName    = "http01-solver"
+	nodeAddressesName         = "node-addresses"
+	nodeAddressesSecretName   = "tls-node-addresses"
+	tlsStoreDefaultName       = "default"
+	defaultIssuerName         = "default"
+	acmeAccountPrefix         = "acme-account-"
+	traefikName               = "traefik"
+	certManagerName           = "cert-manager"
+	certManagerWebhookName    = "cert-manager-webhook"
 )
 
 const (
@@ -72,7 +76,7 @@ const (
 
 const (
 	partSystem          = "system"
-	partConsole         = "console"
+	partConsole         = "server"
 	partNodeAddresses   = "node-addresses"
 	partCertificates    = "certificates"
 	partTraefik         = "traefik"
@@ -112,16 +116,19 @@ const (
 )
 
 const (
-	solverLabel           = "acme.cert-manager.io/http01-solver"
-	metadataNameLabel     = "kubernetes.io/metadata.name"
-	controlPlaneRoleLabel = "node-role.kubernetes.io/control-plane"
-	osLabel               = "kubernetes.io/os"
-	k8sAppLabel           = "k8s-app"
-	kubeDNSName           = "kube-dns"
-	svcControllerLabel    = "svccontroller.k3s.cattle.io/svcname"
-	aggregateAdminLabel   = "rbac.authorization.k8s.io/aggregate-to-admin"
-	aggregateEditLabel    = "rbac.authorization.k8s.io/aggregate-to-edit"
-	aggregateViewLabel    = "rbac.authorization.k8s.io/aggregate-to-view"
+	solverLabel            = "acme.cert-manager.io/http01-solver"
+	metadataNameLabel      = "kubernetes.io/metadata.name"
+	controlPlaneRoleLabel  = "node-role.kubernetes.io/control-plane"
+	osLabel                = "kubernetes.io/os"
+	k8sAppLabel            = "k8s-app"
+	kubeDNSName            = "kube-dns"
+	svcControllerLabel     = "svccontroller.k3s.cattle.io/svcname"
+	aggregateAdminLabel    = "rbac.authorization.k8s.io/aggregate-to-admin"
+	aggregateEditLabel     = "rbac.authorization.k8s.io/aggregate-to-edit"
+	aggregateViewLabel     = "rbac.authorization.k8s.io/aggregate-to-view"
+	psaEnforceLabel        = "pod-security.kubernetes.io/enforce"
+	psaEnforceVersionLabel = "pod-security.kubernetes.io/enforce-version"
+	psaWarnLabel           = "pod-security.kubernetes.io/warn"
 )
 
 const (
@@ -211,6 +218,22 @@ func appLabelsAny(ref model.AppRef) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func appNamespaceLabels(ref model.AppRef) map[string]any {
+	m := appLabelsAny(ref)
+	m[psaEnforceLabel] = "baseline"
+	m[psaEnforceVersionLabel] = "latest"
+	m[psaWarnLabel] = "baseline"
+	return m
+}
+
+func systemNamespaceLabels() map[string]any {
+	m := systemLabels(partSystem)
+	m[psaEnforceLabel] = "restricted"
+	m[psaEnforceVersionLabel] = "latest"
+	m[psaWarnLabel] = "restricted"
+	return m
 }
 
 func containerLabels(ref model.AppRef, container string) map[string]string {

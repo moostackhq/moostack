@@ -242,14 +242,14 @@ func DetectDrift(in DriftInput) Drift {
 				Immutable: true,
 			})
 		}
-		if c.Console != "" && c.Console != s.Console {
-			seenDrift["console"] = true
+		if c.Server != "" && c.Server != s.Server {
+			seenDrift["server"] = true
 			items = append(items, DriftItem{
 				Category: DriftComponent,
 				Kind:     DriftComponentDesiredDiff,
-				Subject:  "console",
-				Desired:  c.Console,
-				Recorded: s.Console,
+				Subject:  "server",
+				Desired:  c.Server,
+				Recorded: s.Server,
 			})
 		}
 		if c.MetricsServer != "" && c.MetricsServer != s.MetricsServer {
@@ -262,12 +262,12 @@ func DetectDrift(in DriftInput) Drift {
 				Recorded: s.MetricsServer,
 			})
 		}
-		if in.HasLive && !seenDrift["console"] && ConsoleLiveDrifted(in.Desired, in.State, in.Live) {
+		if in.HasLive && !seenDrift["server"] && ConsoleLiveDrifted(in.Desired, in.State, in.Live) {
 			items = append(items, DriftItem{
 				Category: DriftComponent,
 				Kind:     DriftComponentLiveDiff,
-				Subject:  "console",
-				Recorded: s.Console,
+				Subject:  "server",
+				Recorded: s.Server,
 				Live:     in.Live.Console.Version,
 			})
 		}
@@ -649,11 +649,11 @@ func checkClusterVsStateDrift(desired clusterdir.Cluster, state clusterdir.State
 			Message: fmt.Sprintf("cluster.yaml has unapplied component cert_manager drift; run mooctl -c %s cluster apply first", ref),
 		}
 	}
-	if c.Console != "" && c.Console != s.Console {
+	if c.Server != "" && c.Server != s.Server {
 		return &DriftError{
 			Ref:     ref,
-			Items:   []DriftItem{{Category: DriftComponent, Kind: DriftComponentDesiredDiff, Subject: "console", Desired: c.Console, Recorded: s.Console}},
-			Message: fmt.Sprintf("cluster.yaml has unapplied component console drift; run mooctl -c %s cluster apply first", ref),
+			Items:   []DriftItem{{Category: DriftComponent, Kind: DriftComponentDesiredDiff, Subject: "server", Desired: c.Server, Recorded: s.Server}},
+			Message: fmt.Sprintf("cluster.yaml has unapplied component server drift; run mooctl -c %s cluster apply first", ref),
 		}
 	}
 	if c.MetricsServer != "" && c.MetricsServer != s.MetricsServer {
@@ -750,11 +750,11 @@ func checkLiveDrift(desired clusterdir.Cluster, state clusterdir.State, hasState
 					Message: fmt.Sprintf("cluster.yaml has unapplied feature drift; run mooctl -c %s cluster apply first", ref),
 				}
 			}
-			if item.Subject == "console" && item.Kind == DriftComponentLiveDiff {
+			if item.Subject == "server" && item.Kind == DriftComponentLiveDiff {
 				return &DriftError{
 					Ref:     ref,
 					Items:   []DriftItem{item},
-					Message: fmt.Sprintf("cluster.yaml has unapplied console drift; run mooctl -c %s cluster apply first", ref),
+					Message: fmt.Sprintf("cluster.yaml has unapplied server drift; run mooctl -c %s cluster apply first", ref),
 				}
 			}
 		case DriftACME:

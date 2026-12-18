@@ -251,10 +251,10 @@ func TestReadRegistryTLSReturnsBareCauseOnLockLossAcrossCommands(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkoutDir := t.TempDir()
-			if err := os.MkdirAll(filepath.Join(checkoutDir, "cmd", "console"), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Join(checkoutDir, "cmd", "server"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(checkoutDir, "cmd", "console", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(checkoutDir, "cmd", "server", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(checkoutDir, "LICENSE"), []byte("Apache-2.0\n"), 0o644); err != nil {
@@ -445,10 +445,10 @@ func TestMissingOrCorruptZotPKIRefusesBeforeMutation(t *testing.T) {
 		t.Parallel()
 		c, home := setup(t)
 		checkoutDir := t.TempDir()
-		if err := os.MkdirAll(filepath.Join(checkoutDir, "cmd", "console"), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(checkoutDir, "cmd", "server"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(checkoutDir, "cmd", "console", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(checkoutDir, "cmd", "server", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		before := len(c.orch.made("RunConsole "))

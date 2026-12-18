@@ -675,7 +675,7 @@ func TestReconcileCertificatesAllFourPublicIPCasesAndExplicitACME(t *testing.T) 
 		t.Errorf("case 4: cert ipAddresses = %v, want [192.0.2.10 192.0.2.30]", ips4)
 	}
 	routes4, _, _ := unstructured.NestedSlice(s.get(keyRouteAddr).Object, "spec", "routes")
-	if len(routes4) != 1 || routes4[0].(map[string]any)["match"] != "(Host(`192.0.2.30`)) && (Path(`/console`) || PathPrefix(`/console/`))" {
+	if len(routes4) != 1 || routes4[0].(map[string]any)["match"] != "(Host(`192.0.2.30`)) && (Path(`/console`) || PathPrefix(`/console/`) || PathPrefix(`/api/v1/`))" {
 		t.Errorf("case 4: IngressRoute routes = %v, want worker IP only", routes4)
 	}
 
@@ -1414,7 +1414,7 @@ func TestConsoleObjectsOwnershipPreflightAndReadinessGuards(t *testing.T) {
 		}
 		routes, _, _ := unstructured.NestedSlice(route.Object, "spec", "routes")
 		match := routes[0].(map[string]any)["match"].(string)
-		if match != "(Host(`192.0.2.10`)) && (Path(`/console`) || PathPrefix(`/console/`))" {
+		if match != "(Host(`192.0.2.10`)) && (Path(`/console`) || PathPrefix(`/console/`) || PathPrefix(`/api/v1/`))" {
 			t.Errorf("match = %q, want valid IP only", match)
 		}
 	})

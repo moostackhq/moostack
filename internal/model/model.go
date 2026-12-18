@@ -390,11 +390,12 @@ type ACMEConfig struct {
 }
 
 type ClusterState struct {
-	Features ClusterFeatures
-	ACME     ACMEConfig
-	Domain   string
-	Console  ComponentState
-	Storage  []StorageProviderState
+	Features                ClusterFeatures
+	ACME                    ACMEConfig
+	Domain                  string
+	Console                 ComponentState
+	Storage                 []StorageProviderState
+	AppExecAccessIncomplete bool
 }
 
 type ProjectGroup struct {

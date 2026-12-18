@@ -376,8 +376,23 @@ func runExec(ctx context.Context, env Env, cmd *cli.Command) error {
 		return notHere(err, env.dir(), "exec", inv.environment, "commands in the default environment go after --")
 	}
 
+	if directClient, targetURL, ok, err := resolveDirectAPIClient(env, cmd, false); err != nil {
+		return err
+	} else if ok {
+		return runExecViaClient(ctx, env, inv, ref, targetURL, directClient)
+	}
+
 	d, err := openCluster(env, cmd)
 	if err != nil {
+		if errors.Is(err, errNoActiveCluster) {
+			directClient, targetURL, ok, derr := resolveDirectAPIClient(env, cmd, true)
+			if derr != nil {
+				return derr
+			}
+			if ok {
+				return runExecViaClient(ctx, env, inv, ref, targetURL, directClient)
+			}
+		}
 		return err
 	}
 	cp, ok, err := d.ControlPlane()
@@ -430,7 +445,20 @@ func runExec(ctx context.Context, env Env, cmd *cli.Command) error {
 		et.failBeforeReady(false)
 		return err
 	}
-	err = orch.Exec(ctx, appRef, orchestrator.ExecOptions{
+	apiClient, cleanupAPI, err := sshAPIClient(ctx, env, d.Cluster, cp, c, orch)
+	if err != nil {
+		if code, ok := interruptedCode(ctx); ok {
+			et.failBeforeReady(true)
+			return &ExitError{Code: code}
+		}
+		et.failBeforeReady(false)
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return err
+	}
+	defer cleanupAPI()
+	err = apiClient.Exec(ctx, appRef, orchestrator.ExecOptions{
 		Container: inv.container,
 		Instance:  inv.instance,
 		Command:   inv.command,
@@ -450,6 +478,60 @@ func runExec(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 
 	mapped := mapExecError(ctx, err, ref.Name, d.Cluster.Ref, inv.instance)
+	if mapped != nil && et.enteredRaw() {
+		var exitErr *ExitError
+		if !errors.As(mapped, &exitErr) && env.Stderr != nil {
+			_, _ = io.WriteString(env.Stderr, "\r\n")
+		}
+	}
+	return mapped
+}
+
+func runExecViaClient(ctx context.Context, env Env, inv execInvocation, ref appfile.Ref, target string, client interface {
+	Exec(ctx context.Context, app model.AppRef, o orchestrator.ExecOptions) error
+}) error {
+	et := newExecTerminal(inv, env.Stderr, target)
+	defer et.closeReport()
+	defer et.restore()
+	defer et.stopResize()
+
+	exit := env.Exit
+	if exit == nil {
+		exit = func(int) {}
+	}
+	ctx, stopSignals := interrupt.ContextWithCode(ctx, func(int) {
+		et.onFirstSignal()
+	}, func(code int) {
+		et.onSecondSignal()
+		exit(code)
+	})
+	defer stopSignals()
+
+	var stdin io.Reader
+	if !inv.noStdin {
+		stdin = env.Stdin
+	}
+	appRef := model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
+	err := client.Exec(ctx, appRef, orchestrator.ExecOptions{
+		Container: inv.container,
+		Instance:  inv.instance,
+		Command:   inv.command,
+		Stdin:     stdin,
+		Stdout:    env.Stdout,
+		Stderr:    env.Stderr,
+		TTY:       inv.tty,
+		Resize:    et.resizeCh,
+		Ready:     func() error { return et.ready(ctx) },
+	})
+	et.stopResize()
+	et.restore()
+
+	if err != nil {
+		_, interrupted := interruptedCode(ctx)
+		et.failBeforeReady(interrupted)
+	}
+	err = directAuthError(target, err)
+	mapped := mapExecError(ctx, err, ref.Name, target, inv.instance)
 	if mapped != nil && et.enteredRaw() {
 		var exitErr *ExitError
 		if !errors.As(mapped, &exitErr) && env.Stderr != nil {

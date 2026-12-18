@@ -209,12 +209,17 @@ func formatClusterPlan(p *cluster.Plan) string {
 		toVer := tui.Clean(p.Console.To.Version)
 		switch {
 		case fromVer != "" && fromVer != toVer:
-			fmt.Fprintf(&b, "    ~ console: %s -> %s\n", fromVer, toVer)
+			fmt.Fprintf(&b, "    ~ server: %s -> %s\n", fromVer, toVer)
 		case fromVer == "" && toVer != "":
-			fmt.Fprintf(&b, "    ~ console: -> %s\n", toVer)
+			fmt.Fprintf(&b, "    ~ server: -> %s\n", toVer)
 		default:
-			fmt.Fprintf(&b, "    ~ console: %s (image updated)\n", cmp.Or(toVer, "updated"))
+			fmt.Fprintf(&b, "    ~ server: %s (image updated)\n", cmp.Or(toVer, "updated"))
 		}
+	}
+
+	if p.BackfillAppExec {
+		b.WriteString("  App exec access:\n")
+		b.WriteString("    + backfill missing permissions for existing apps\n")
 	}
 
 	if p.ACME != nil {

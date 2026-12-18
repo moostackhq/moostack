@@ -10,7 +10,7 @@ import (
 )
 
 type Components struct {
-	Console       string `yaml:"console,omitempty"`
+	Server        string `yaml:"server,omitempty"`
 	Zot           string `yaml:"zot,omitempty"`
 	CertManager   string `yaml:"cert_manager,omitempty"`
 	MetricsServer string `yaml:"metrics_server,omitempty"`
@@ -21,7 +21,7 @@ func (c Components) IsZero() bool {
 }
 
 type componentsFile struct {
-	Console       strictString `yaml:"console"`
+	Server        strictString `yaml:"server"`
 	Zot           strictString `yaml:"zot"`
 	CertManager   strictString `yaml:"cert_manager"`
 	MetricsServer strictString `yaml:"metrics_server"`
@@ -35,7 +35,7 @@ func parseComponents(f *componentsFile) (Components, error) {
 		name string
 		val  strictString
 	}{
-		{"console", f.Console},
+		{"server", f.Server},
 		{"zot", f.Zot},
 		{"cert_manager", f.CertManager},
 		{"metrics_server", f.MetricsServer},
@@ -46,7 +46,7 @@ func parseComponents(f *componentsFile) (Components, error) {
 		}
 	}
 	return Components{
-		Console:       f.Console.value,
+		Server:        f.Server.value,
 		Zot:           f.Zot.value,
 		CertManager:   f.CertManager.value,
 		MetricsServer: f.MetricsServer.value,
@@ -63,7 +63,7 @@ func clipVersionForError(s string) string {
 
 func checkComponentVersions(c Components) error {
 	for _, oci := range []struct{ name, version string }{
-		{"console", c.Console},
+		{"server", c.Server},
 		{"metrics_server", c.MetricsServer},
 	} {
 		if oci.version != "" && !defaults.IsOCITag(oci.version) {
@@ -100,8 +100,8 @@ func checkStateComponents(c Components) (Components, error) {
 
 func componentsNode(c Components) *yaml.Node {
 	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-	if c.Console != "" {
-		mapAppend(m, "console", stringNode(c.Console))
+	if c.Server != "" {
+		mapAppend(m, "server", stringNode(c.Server))
 	}
 	if c.Zot != "" {
 		mapAppend(m, "zot", stringNode(c.Zot))

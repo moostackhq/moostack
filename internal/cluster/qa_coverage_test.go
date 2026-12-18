@@ -124,7 +124,7 @@ func TestVersionsPartitions(t *testing.T) {
 	state := clusterdir.State{
 		Engine: clusterdir.Engine{Type: defs.Engine.Type, Version: "v1.29.0+k3s1"},
 		Components: clusterdir.Components{
-			Console:     "v0.1.0",
+			Server:      "v0.1.0",
 			Zot:         "v2.1.0",
 			CertManager: "v1.15.0",
 		},
@@ -171,7 +171,7 @@ func TestVersionsPartitions(t *testing.T) {
 
 	if !cluster.ConsoleLiveDrifted(
 		clusterdir.Cluster{},
-		clusterdir.State{Components: clusterdir.Components{Console: "v0.1.0"}},
+		clusterdir.State{Components: clusterdir.Components{Server: "v0.1.0"}},
 		model.ClusterState{Console: model.ComponentState{Image: cluster.ConsoleImageRef("v0.2.0"), Version: "v0.2.0"}},
 	) {
 		t.Error("ConsoleLiveDrifted missed live OCI image drift")
@@ -180,7 +180,7 @@ func TestVersionsPartitions(t *testing.T) {
 	updates := cluster.AvailableUpdates(clusterdir.State{
 		Engine: clusterdir.Engine{Type: defs.Engine.Type, Version: "v0.0.1"},
 		Components: clusterdir.Components{
-			Console:       "v0.0.1",
+			Server:        "v0.0.1",
 			MetricsServer: "v0.0.1",
 		},
 	})
@@ -497,8 +497,8 @@ func TestDefaultsPortsAndContract(t *testing.T) {
 			reqPaths = append(reqPaths, r.URL.Path)
 			switch r.URL.Path {
 			case "/rel/sha256sums.txt":
-				fmt.Fprintf(w, "%s  console-linux-amd64.tar\n%s  console-linux-../evil.tar\n", hex.EncodeToString(sum[:]), hex.EncodeToString(sum[:]))
-			case "/rel/console-linux-amd64.tar", "/rel/evil.tar":
+				fmt.Fprintf(w, "%s  server-linux-amd64.tar\n%s  server-linux-../evil.tar\n", hex.EncodeToString(sum[:]), hex.EncodeToString(sum[:]))
+			case "/rel/server-linux-amd64.tar", "/rel/evil.tar":
 				w.Write(payload)
 			default:
 				http.NotFound(w, r)
@@ -884,7 +884,7 @@ func TestApplyTOCTOUAndConcurrencyGuards(t *testing.T) {
 		}
 		var cleanedLines []string
 		for line := range strings.Lines(string(rawYAML)) {
-			if strings.Contains(line, "console:") {
+			if strings.Contains(line, "server:") {
 				continue
 			}
 			cleanedLines = append(cleanedLines, line)
@@ -893,7 +893,7 @@ func TestApplyTOCTOUAndConcurrencyGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := d.UpdateState(func(s *clusterdir.State) error {
-			s.Components.Console = "edge-1234567"
+			s.Components.Server = "edge-1234567"
 			return nil
 		}); err != nil {
 			t.Fatal(err)

@@ -1,9 +1,9 @@
-name: release-console
+name: release-server
 
 on:
   push:
     tags:
-      - 'console/v[0-9]+.[0-9]+.[0-9]+*'
+      - 'server/v[0-9]+.[0-9]+.[0-9]+*'
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ permissions:
   attestations: write
 
 concurrency:
-  group: release-console-${{ github.ref }}
+  group: release-server-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -27,14 +27,14 @@ jobs:
           LC_ALL: C
         run: |
           tag="$GITHUB_REF_NAME"
-          if [[ "$tag" != console/* ]]; then
-            echo "invalid console release tag: $tag" >&2
+          if [[ "$tag" != server/* ]]; then
+            echo "invalid server release tag: $tag" >&2
             exit 1
           fi
-          version="${tag#console/}"
+          version="${tag#server/}"
           re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$'
           if [[ ${#version} -gt 128 || "$version" == *".."* || ! "$version" =~ $re ]]; then
-            echo "invalid console release version: $version" >&2
+            echo "invalid server release version: $version" >&2
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -47,8 +47,8 @@ jobs:
         run: |
           go generate ./internal/console
           git diff --exit-code internal/console/static
-          go vet ./cmd/console/... ./internal/console/... ./internal/buildinfo/...
-          go test -timeout 15m ./cmd/console/... ./internal/console/... ./internal/buildinfo/...
+          go vet ./cmd/server/... ./internal/server/... ./internal/console/... ./internal/auth/... ./internal/store/... ./internal/buildinfo/...
+          go test -timeout 15m ./cmd/server/... ./internal/server/... ./internal/console/... ./internal/auth/... ./internal/store/... ./internal/buildinfo/...
 
       - name: Build binaries
         env:
@@ -57,7 +57,7 @@ jobs:
         run: |
           mkdir -p dist/context
           for arch in amd64 arm64; do
-            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -buildid= -X github.com/moostackhq/moostack/internal/buildinfo.version=$VERSION -X github.com/moostackhq/moostack/internal/buildinfo.commit=$GITHUB_SHA -X github.com/moostackhq/moostack/internal/buildinfo.channel=release" -tags release -o "dist/context/console-$arch" ./cmd/console
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -buildid= -X github.com/moostackhq/moostack/internal/buildinfo.version=$VERSION -X github.com/moostackhq/moostack/internal/buildinfo.commit=$GITHUB_SHA -X github.com/moostackhq/moostack/internal/buildinfo.channel=release" -tags release -o "dist/context/server-$arch" ./cmd/server
           done
           cp LICENSE dist/context/
 
@@ -79,7 +79,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           docker buildx build \
-            --file cmd/console/Dockerfile \
+            --file cmd/server/Dockerfile \
             --platform linux/amd64,linux/arm64 \
             --provenance=false \
             --sbom=false \
@@ -90,7 +90,7 @@ jobs:
             --annotation "index,manifest:org.opencontainers.image.source=https://github.com/moostackhq/moostack" \
             --annotation "index,manifest:org.opencontainers.image.revision=$GITHUB_SHA" \
             --annotation "index,manifest:org.opencontainers.image.version=$VERSION" \
-            --output "type=image,name=ghcr.io/moostackhq/console:$VERSION,push=true,oci-mediatypes=true,rewrite-timestamp=true" \
+            --output "type=image,name=ghcr.io/moostackhq/server:$VERSION,push=true,oci-mediatypes=true,rewrite-timestamp=true" \
             --metadata-file dist/metadata.json \
             dist/context
           digest=$(jq -r '."containerimage.digest"' dist/metadata.json)
@@ -103,7 +103,7 @@ jobs:
       - name: Attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-name: ghcr.io/moostackhq/console
+          subject-name: ghcr.io/moostackhq/server
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false

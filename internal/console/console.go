@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
 
@@ -21,15 +22,29 @@ var files embed.FS
 var templates = template.Must(template.ParseFS(files, "templates/*.html"))
 
 type Console struct {
-	orchestrator orchestrator.Reader
-	tokens       *tokens
-	sessions     *sessions
-	mux          *http.ServeMux
-	sameOrigin   http.Handler
+	orchestrator  orchestrator.Reader
+	auth          *auth.Service
+	authenticator auth.Authenticator
+	tokens        *tokens
+	sessions      *sessions
+	mux           *http.ServeMux
+	sameOrigin    http.Handler
 }
 
 func New(o orchestrator.Reader) *Console {
-	c := &Console{orchestrator: o, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
+	return newConsole(o, nil)
+}
+
+func NewWithAuth(o orchestrator.Reader, a *auth.Service) *Console {
+	return newConsole(o, a)
+}
+
+func newConsole(o orchestrator.Reader, a *auth.Service) *Console {
+	var authenticator auth.Authenticator
+	if a != nil {
+		authenticator = a
+	}
+	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
 	c.mux.Handle("GET /console", http.RedirectHandler("/console/", http.StatusPermanentRedirect))
 	c.mux.HandleFunc("GET /console/{$}", c.handleProjects)
 	c.mux.HandleFunc("GET /console/projects/{project}", c.handleProject)
@@ -40,6 +55,8 @@ func New(o orchestrator.Reader) *Console {
 	c.mux.HandleFunc("GET /console/system", c.handleSystem)
 	c.mux.HandleFunc("GET /console/login", c.handleLoginPage)
 	c.mux.HandleFunc("POST /console/login", c.handleLogin)
+	c.mux.HandleFunc("GET /console/setup", c.handleSetupPage)
+	c.mux.HandleFunc("POST /console/setup", c.handleSetup)
 	c.mux.HandleFunc("POST /console/logout", c.handleLogout)
 	c.mux.HandleFunc("GET /console/static/{file}", c.handleStatic)
 	c.sameOrigin = http.NewCrossOriginProtection().Handler(c.mux)

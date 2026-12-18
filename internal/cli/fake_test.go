@@ -41,8 +41,11 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	ggcrremote "github.com/google/go-containerregistry/pkg/v1/remote"
 
+	"github.com/moostackhq/moostack/internal/apiclient"
+	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
@@ -828,7 +831,7 @@ func newFakeCluster(t testing.TB) *fakeCluster {
 	for _, arch := range []string{"amd64", "arm64"} {
 		archive, digest := imageArchive(t)
 		c.consoles[arch] = digest
-		name := "console-linux-" + arch + ".tar"
+		name := "server-linux-" + arch + ".tar"
 		files[name] = archive
 		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(archive), name)
 	}
@@ -1206,8 +1209,32 @@ func goArchOf(uname string) string {
 	return "arm64"
 }
 
+type staticTokenAuth string
+
+func (t staticTokenAuth) Authenticate(_ context.Context, r *http.Request) (auth.Principal, error) {
+	if r.Header.Get("Authorization") != "Bearer "+string(t) {
+		return auth.Principal{}, auth.ErrUnauthenticated
+	}
+	return auth.Principal{Subject: "admin", Method: auth.MethodSSHToken}, nil
+}
+
+func inProcessAPIClient(_ context.Context, _ remote, _ clusterdir.Cluster, orch orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+	const testTok = "mst_inprocess_test_token"
+	srv := server.NewWithAuthenticator(server.NewService(orch, nil), nil, staticTokenAuth(testTok))
+	ts := httptest.NewServer(srv)
+	client, err := apiclient.NewWithHTTPClient(ts.URL, testTok, ts.Client(), nil)
+	if err != nil {
+		ts.Close()
+		return nil, func() {}, err
+	}
+	return client, func() {
+		ts.Close()
+		srv.Wait()
+	}, nil
+}
+
 func fakeEnvFor(c *fakeCluster, home string, out *bytes.Buffer) Env {
-	return Env{Home: home, ConfigDir: home + "/.config", CacheDir: home + "/.cache", LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, ReleaseSet: c.releaseSet, BuildInfo: c.buildInfo, Orchestrator: c.orchestrator, Lookup: c.lookup}
+	return Env{Home: home, ConfigDir: home + "/.config", CacheDir: home + "/.cache", LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, ReleaseSet: c.releaseSet, BuildInfo: c.buildInfo, Orchestrator: c.orchestrator, APIClient: inProcessAPIClient, Lookup: c.lookup}
 }
 
 func (c *fakeCluster) ingress(addr string) net.Conn {

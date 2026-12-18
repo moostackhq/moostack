@@ -44,8 +44,30 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	if tail < -1 {
 		return fmt.Errorf("--tail %d: it is a number of lines, or -1 for all", tail)
 	}
+	appRef := model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
+	logOpts := orchestrator.LogOptions{Tail: tail, Follow: cmd.Bool("follow")}
+
+	if directClient, targetURL, ok, err := resolveDirectAPIClient(env, cmd, false); err != nil {
+		return err
+	} else if ok {
+		ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+		defer stop()
+		return finishLogs(ctx, env, cmd, app, targetURL, true, directClient.Logs(ctx, appRef, logOpts, env.Stdout))
+	}
+
 	d, err := openCluster(env, cmd)
 	if err != nil {
+		if errors.Is(err, errNoActiveCluster) {
+			directClient, targetURL, ok, derr := resolveDirectAPIClient(env, cmd, true)
+			if derr != nil {
+				return derr
+			}
+			if ok {
+				ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+				defer stop()
+				return finishLogs(ctx, env, cmd, app, targetURL, true, directClient.Logs(ctx, appRef, logOpts, env.Stdout))
+			}
+		}
 		return err
 	}
 	cp, ok, err := d.ControlPlane()
@@ -69,14 +91,27 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	err = orch.Logs(ctx, model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}, orchestrator.LogOptions{Tail: tail, Follow: cmd.Bool("follow")}, env.Stdout)
+	apiClient, cleanupAPI, err := sshAPIClient(ctx, env, d.Cluster, cp, c, orch)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	defer cleanupAPI()
+	return finishLogs(ctx, env, cmd, app, d.Cluster.Ref, false, apiClient.Logs(ctx, appRef, logOpts, env.Stdout))
+}
+
+func finishLogs(ctx context.Context, env Env, cmd *cli.Command, app, target string, direct bool, err error) error {
 	switch {
 	case ctx.Err() != nil:
 		return nil
 	case errors.Is(err, orchestrator.ErrNoApp):
-		return fmt.Errorf("there is no app %s on %s", app, d.Cluster.Ref)
+		return fmt.Errorf("there is no app %s on %s", app, target)
 	case errors.Is(err, orchestrator.ErrNoReplicas):
-		return fmt.Errorf("%s on %s has no pods", app, d.Cluster.Ref)
+		return fmt.Errorf("%s on %s has no pods", app, target)
+	case direct && isUnauthenticatedAPIError(err):
+		return directAuthError(target, err)
 	case err != nil:
 		return err
 	}

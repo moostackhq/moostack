@@ -30,7 +30,7 @@ func TestClusterComponentsRoundTripAndValidation(t *testing.T) {
 			},
 		},
 		Components: clusterdir.Components{
-			Console:       "v0.1.0",
+			Server:        "v0.1.0",
 			Zot:           "v2.1.23",
 			CertManager:   "v1.21.3",
 			MetricsServer: "v0.9.0",
@@ -52,7 +52,7 @@ func TestClusterComponentsRoundTripAndValidation(t *testing.T) {
 	}
 	for _, line := range []string{
 		"components:",
-		"  console: v0.1.0",
+		"  server: v0.1.0",
 		"  zot: v2.1.23",
 		"  cert_manager: v1.21.3",
 		"  metrics_server: v0.9.0",
@@ -68,7 +68,7 @@ func TestClusterComponentsRoundTripAndValidation(t *testing.T) {
 			Ref:    "prod",
 			Engine: clusterdir.Engine{Type: "k3s", Version: special},
 			Components: clusterdir.Components{
-				Console:     special,
+				Server:      special,
 				Zot:         special,
 				CertManager: special,
 			},
@@ -115,7 +115,7 @@ func TestClusterComponentsRejectsInvalidAndLegacyPins(t *testing.T) {
 		},
 		{
 			name: "empty component version",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: \"\"\n",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: \"\"\n",
 		},
 		{
 			name: "empty zot version",
@@ -130,16 +130,16 @@ func TestClusterComponentsRejectsInvalidAndLegacyPins(t *testing.T) {
 			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: \"v1.37.2;rm -rf /\"\n",
 		},
 		{
-			name: "plus in console oci tag",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0+build1\n",
+			name: "plus in server oci tag",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: v0.1.0+build1\n",
 		},
 		{
 			name: "plus in metrics_server oci tag",
 			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nfeatures:\n  metrics_server: true\ncomponents:\n  metrics_server: v0.9.0+build1\n",
 		},
 		{
-			name: "digest in console string",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0@sha256:0000\n",
+			name: "digest in server string",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: v0.1.0@sha256:0000\n",
 		},
 		{
 			name: "traversal in zot version",
@@ -155,7 +155,7 @@ func TestClusterComponentsRejectsInvalidAndLegacyPins(t *testing.T) {
 		},
 		{
 			name: "oversized component version truncated in error",
-			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: " + oversized + "\n",
+			yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: " + oversized + "\n",
 		},
 	}
 	for _, tc := range cases {
@@ -191,7 +191,7 @@ func TestStateComponentsAndStorageRoundTripAndRefusals(t *testing.T) {
 	want := clusterdir.State{
 		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
 		Components: clusterdir.Components{
-			Console:       "edge-abc1234",
+			Server:        "edge-abc1234",
 			Zot:           "v2.1.23",
 			CertManager:   "v1.21.3",
 			MetricsServer: "v0.9.0",
@@ -240,11 +240,11 @@ func TestStateComponentsAndStorageRoundTripAndRefusals(t *testing.T) {
 
 	beforeBytes := raw
 	for _, bad := range []clusterdir.Components{
-		{Console: "v0.1.0+plus"},
+		{Server: "v0.1.0+plus"},
 		{MetricsServer: "v0.9.0+plus"},
 		{Zot: "../evil"},
 		{CertManager: "v1.21.3;id"},
-		{Console: strings.Repeat("a", 5000)},
+		{Server: strings.Repeat("a", 5000)},
 	} {
 		err := d.WriteState(clusterdir.State{
 			Engine:     want.Engine,
@@ -294,7 +294,7 @@ func TestStateComponentsAndStorageRoundTripAndRefusals(t *testing.T) {
 	hk := strings.TrimSpace(string(hostKeyText(t)))
 	validNodeBlock := "nodes:\n  node1:\n    target: root@h1\n    control_plane: true\n    host_key: " + hk + "\n    private_address: 10.0.0.2\n"
 	for _, badYAML := range []string{
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: \"\"\n" + validNodeBlock,
+		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: \"\"\n" + validNodeBlock,
 		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  hetzner_csi: v2.25.0\n" + validNodeBlock,
 		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n" + validNodeBlock,
 		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  install_script_sha256: abc\n" + validNodeBlock,
@@ -360,7 +360,7 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 			Engine:   clusterdir.Engine{Type: "k3s", Version: genTag(verTail)},
 			Features: clusterdir.Features{MetricsServer: rng.IntN(2) == 1},
 			Components: clusterdir.Components{
-				Console:     opt(ociTail),
+				Server:      opt(ociTail),
 				Zot:         opt(verTail),
 				CertManager: opt(verTail),
 			},
@@ -422,7 +422,7 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 }
 
 func FuzzParseClusterAndStateComponents(f *testing.F) {
-	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console: v0.1.0\n  zot: v2.1.23\n")
+	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: v0.1.0\n  zot: v2.1.23\n")
 	f.Add("version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  block: v2.25.0\nnodes: []\n")
 	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n")
 	f.Fuzz(func(t *testing.T, data string) {

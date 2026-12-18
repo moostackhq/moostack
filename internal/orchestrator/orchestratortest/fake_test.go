@@ -207,6 +207,8 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 			return f.RunConsole(ctx, model.ConsoleSpec{Image: "example.test/console:2"}, nil, func(orchestrator.Progress) {})
 		},
 		"ConsoleToken": func(f *orchestratortest.Fake) error { _, err := f.ConsoleToken(ctx); return err },
+		"ServerAPIToken": func(f *orchestratortest.Fake) error { _, err := f.ServerAPIToken(ctx); return err },
+		"BackfillAppExecAccess": func(f *orchestratortest.Fake) error { return f.BackfillAppExecAccess(ctx) },
 		"ServeConsoleAt": func(f *orchestratortest.Fake) error {
 			return f.ServeConsoleAt(ctx, "console.example.test")
 		},

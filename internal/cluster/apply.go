@@ -606,7 +606,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		}
 		if err := d.UpdateState(func(s *clusterdir.State) error {
 			s.Engine = plan.Versions.Engine
-			s.Components.Console = consoleVersion
+			s.Components.Server = consoleVersion
 			s.Components.Zot = plan.Versions.Zot
 			s.Components.CertManager = plan.Versions.CertManager
 			for i := range s.Nodes {
@@ -720,20 +720,37 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			err = r.installConsoleTarball(ctx, tell, orch, r.deps.Registry, cpClient, ex.cpState, to.Version, consoleTar)
 			cleanupConsoleTar()
 			if err != nil {
-				return failStage(StageConsole, "console", err)
+				return failStage(StageConsole, "server", err)
 			}
 		} else {
 			if err := r.runConsoleOCI(ctx, tell, orch, ex.cpState, to.Version, to.Image); err != nil {
-				return failStage(StageConsole, "console", err)
+				return failStage(StageConsole, "server", err)
 			}
 		}
 		if err := d.UpdateState(func(s *clusterdir.State) error {
-			s.Components.Console = to.Version
+			s.Components.Server = to.Version
 			return nil
 		}); err != nil {
-			return failStage(StageConsole, "console", err)
+			return failStage(StageConsole, "server", err)
 		}
-		recordStage(StageConsole, "console", true)
+		recordStage(StageConsole, "server", true)
+	}
+	if orch != nil && plan.RemoveCP == nil && !ex.shortcut && (plan.BackfillAppExec || plan.Console != nil || plan.AddCP != nil) {
+		if plan.Console == nil && tell != nil {
+			tell(Event{Kind: EventStepStart, Step: StepWaitConsoleReady, Label: "Updating app exec permissions"})
+		}
+		if err := orch.BackfillAppExecAccess(ctx); err != nil {
+			if plan.Console == nil && tell != nil {
+				tell(Event{Kind: EventStepFail, Step: StepWaitConsoleReady})
+			}
+			return failStage(StageConsole, "server", err)
+		}
+		if plan.Console == nil {
+			if tell != nil {
+				tell(Event{Kind: EventStepDone, Step: StepWaitConsoleReady})
+			}
+			recordStage(StageConsole, "server", false)
+		}
 	}
 
 	if plan.ACME != nil && !plan.ACME.PrivateOnly {

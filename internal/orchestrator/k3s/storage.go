@@ -568,10 +568,13 @@ func (a *api) readCSIProviderStorage(ctx context.Context, drv storageDriver) (mo
 	}
 
 	hasSecret := false
+	secretForbidden := false
 	var secHash string
 	if plan.SecretName != "" {
 		sec, secErr := a.client.CoreV1().Secrets(plan.Namespace).Get(ctx, plan.SecretName, metav1.GetOptions{})
-		if secErr != nil && !apierrors.IsNotFound(secErr) {
+		if apierrors.IsForbidden(secErr) {
+			secretForbidden = true
+		} else if secErr != nil && !apierrors.IsNotFound(secErr) {
 			return model.StorageProviderState{}, false, fmt.Errorf("reading %s secret: %w", plan.SecretName, secErr)
 		}
 		hasSecret = secErr == nil && sec.DeletionTimestamp == nil && ownedByStorage(sec, provider)
@@ -681,6 +684,9 @@ func (a *api) readCSIProviderStorage(ctx context.Context, drv storageDriver) (mo
 	effectiveSecretHash := ""
 	if plan.SecretName == "" {
 		secretConsistent = true
+	} else if secretForbidden && hasController && podHash != "" {
+		secretConsistent = true
+		effectiveSecretHash = podHash
 	} else if secretConsistent && hasController && secHash != "" && secHash == podHash {
 		effectiveSecretHash = secHash
 	}

@@ -15,7 +15,7 @@ import (
 	"github.com/moostackhq/moostack/internal/release"
 )
 
-const DefaultConsoleImageRepo = "ghcr.io/moostackhq/console"
+const DefaultConsoleImageRepo = "ghcr.io/moostackhq/server"
 
 func ConsoleImageRef(version string) string {
 	return DefaultConsoleImageRepo + ":" + version
@@ -73,7 +73,7 @@ func ResolveVersions(build BuildConfig, desired clusterdir.Cluster, state cluste
 	if err != nil {
 		return ResolvedVersions{}, err
 	}
-	consoleVer, err := resolveConsoleVersion(build, defs.Components.Console, desired.Components.Console, state.Components.Console, hasState)
+	consoleVer, err := resolveConsoleVersion(build, defs.Components.Server, desired.Components.Server, state.Components.Server, hasState)
 	if err != nil {
 		return ResolvedVersions{}, err
 	}
@@ -214,17 +214,17 @@ func resolveConsoleVersion(
 }
 
 func ConsoleLiveDrifted(desired clusterdir.Cluster, state clusterdir.State, live model.ClusterState) bool {
-	if state.Components.Console == "" {
+	if state.Components.Server == "" {
 		return false
 	}
 	wantImg := ""
 	switch {
-	case desired.Components.Console != "":
-		wantImg = ConsoleImageRef(desired.Components.Console)
-	case !IsTarballConsoleVersion(state.Components.Console), strings.HasPrefix(live.Console.Image, DefaultConsoleImageRepo+":"):
-		wantImg = ConsoleImageRef(state.Components.Console)
+	case desired.Components.Server != "":
+		wantImg = ConsoleImageRef(desired.Components.Server)
+	case !IsTarballConsoleVersion(state.Components.Server), strings.HasPrefix(live.Console.Image, DefaultConsoleImageRepo+":"):
+		wantImg = ConsoleImageRef(state.Components.Server)
 	}
-	return live.Console.Image == "" || (wantImg != "" && live.Console.Image != wantImg) || !SameLiveComponentVersion(live.Console.Version, state.Components.Console)
+	return live.Console.Image == "" || (wantImg != "" && live.Console.Image != wantImg) || !SameLiveComponentVersion(live.Console.Version, state.Components.Server)
 }
 
 func labelSafeComponentVersion(version string) string {
@@ -277,7 +277,7 @@ func AvailableUpdates(state clusterdir.State) []ComponentUpdate {
 	if state.Engine.Type == defs.Engine.Type && state.Engine.Version != "" {
 		check(state.Engine.Type, state.Engine.Version, defs.Engine.Version)
 	}
-	check("console", state.Components.Console, defs.Components.Console)
+	check("server", state.Components.Server, defs.Components.Server)
 	check("zot", state.Components.Zot, defs.Components.Zot)
 	check("cert_manager", state.Components.CertManager, defs.Components.CertManager)
 	check("metrics_server", state.Components.MetricsServer, defs.Components.MetricsServer)

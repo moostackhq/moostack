@@ -5,7 +5,7 @@ metadata:
   labels:
     app.kubernetes.io/component: host
     app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: console
+    app.kubernetes.io/name: server
     app.kubernetes.io/part-of: moostack
   name: console-host
   namespace: moostack-system
@@ -23,7 +23,7 @@ metadata:
   labels:
     app.kubernetes.io/component: host
     app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: console
+    app.kubernetes.io/name: server
     app.kubernetes.io/part-of: moostack
   name: console-host
   namespace: moostack-system
@@ -32,10 +32,10 @@ spec:
     - websecure
   routes:
     - kind: Rule
-      match: Host(`console.c1.example.com`) && (Path(`/console`) || PathPrefix(`/console/`))
+      match: Host(`console.c1.example.com`) && (Path(`/console`) || PathPrefix(`/console/`) || PathPrefix(`/api/v1/`))
       priority: 10000
       services:
-        - name: console
+        - name: server
           port: http
     - kind: Rule
       match: Host(`console.c1.example.com`) && Path(`/`)
@@ -43,7 +43,7 @@ spec:
         - name: console-host
       priority: 10000
       services:
-        - name: console
+        - name: server
           port: http
   tls:
     secretName: tls-console-host
@@ -54,7 +54,7 @@ metadata:
   labels:
     app.kubernetes.io/component: host
     app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: console
+    app.kubernetes.io/name: server
     app.kubernetes.io/part-of: moostack
   name: console-host
   namespace: moostack-system

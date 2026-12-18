@@ -203,6 +203,7 @@ var resources = map[string]schema.GroupVersionResource{
 	"DaemonSet":             {Group: "apps", Version: "v1", Resource: "daemonsets"},
 	"Ingress":               {Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
 	"NetworkPolicy":         {Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"},
+	"RoleBinding":           {Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
 	"Job":                   {Group: "batch", Version: "v1", Resource: "jobs"},
 	"Certificate":           certificates,
 }
@@ -381,6 +382,7 @@ var entries = map[string]string{
 	"DaemonSet":   "DaemonSet.apps",
 	"Ingress":       "Ingress.networking.k8s.io",
 	"NetworkPolicy": "NetworkPolicy.networking.k8s.io",
+	"RoleBinding":   "RoleBinding.rbac.authorization.k8s.io",
 }
 
 func applied(t *testing.T, app string) []string {
@@ -430,7 +432,7 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 		t.Errorf("the steps told were %v, want Applying, then WaitingForReady", steps)
 	}
 	webSec := k3s.ContainerSecretOf(name, "web", app.Containers[0].Env)
-	want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/app-default", "Secret/" + webSec, "Service/web"}
+	want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec", "Secret/" + webSec, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, want) {
 		t.Errorf("the cluster has %q, want %q", got, want)
 	}
@@ -439,7 +441,7 @@ func TestADeployAppliesTheAppsObjectsAndRecordsThem(t *testing.T) {
 	}
 	ctx := context.Background()
 	gotNS, err := admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
-	if want := map[string]string{"app.kubernetes.io/managed-by": "moostack", "moostack.dev/project": projectOf(name), "moostack.dev/environment": environmentOf(name), appLabel: name, "kubernetes.io/metadata.name": ns}; err != nil || !maps.Equal(gotNS.Labels, want) {
+	if want := map[string]string{"app.kubernetes.io/managed-by": "moostack", "pod-security.kubernetes.io/enforce": "baseline", "pod-security.kubernetes.io/enforce-version": "latest", "pod-security.kubernetes.io/warn": "baseline", "moostack.dev/project": projectOf(name), "moostack.dev/environment": environmentOf(name), appLabel: name, "kubernetes.io/metadata.name": ns}; err != nil || !maps.Equal(gotNS.Labels, want) {
 		t.Errorf("the namespace: %v, labels %v, want %v", err, gotNS.Labels, want)
 	}
 	web, err := admin.AppsV1().Deployments(ns).Get(ctx, "web", metav1.GetOptions{})
@@ -495,7 +497,7 @@ func TestADeployDeletesWhatTheLastAppliedAndThisOneDoesnt(t *testing.T) {
 	app.Containers = app.Containers[1:]
 	app.Routes = nil
 	deploy(t, b, app)
-	want := []string{"Deployment.apps/worker", "NetworkPolicy.networking.k8s.io/app-default"}
+	want := []string{"Deployment.apps/worker", "NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec"}
 	if got := applied(t, name); !slices.Equal(got, want) {
 		t.Errorf("the cluster has %q after a deploy of worker alone, want %q", got, want)
 	}
@@ -550,7 +552,7 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 	if job.Labels["moostack.dev/app"] != name || job.Labels["moostack.dev/cron"] != "tidy" || job.Labels["moostack.dev/container"] != "" {
 		t.Errorf("CronJob tidy labels = %v, want only app and cron labels", job.Labels)
 	}
-	want := []string{"CronJob.batch/tidy", "Deployment.apps/db", "Deployment.apps/worker", "NetworkPolicy.networking.k8s.io/app-default", "PersistentVolumeClaim/data"}
+	want := []string{"CronJob.batch/tidy", "Deployment.apps/db", "Deployment.apps/worker", "NetworkPolicy.networking.k8s.io/app-default", "PersistentVolumeClaim/data", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec"}
 	if got := record(t, name); !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
@@ -572,7 +574,7 @@ func TestADeployLeavesAVolumeTheAppNoLongerHasAndDeletesItsOtherObjects(t *testi
 	if _, err := admin.BatchV1().CronJobs(ns).Get(ctx, "tidy", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the CronJob of a cron job the app no longer has: %v, want it deleted", err)
 	}
-	if got, want := record(t, name), []string{"Deployment.apps/db", "NetworkPolicy.networking.k8s.io/app-default", "PersistentVolumeClaim/data"}; !slices.Equal(got, want) {
+	if got, want := record(t, name), []string{"Deployment.apps/db", "NetworkPolicy.networking.k8s.io/app-default", "PersistentVolumeClaim/data", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec"}; !slices.Equal(got, want) {
 		t.Errorf("the record lists %q, want %q", got, want)
 	}
 
@@ -864,7 +866,7 @@ func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDele
 		t.Fatal(err)
 	}
 	deploy(t, b, app)
-	all := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/app-default", "Secret/" + webSec, "Service/web"}
+	all := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec", "Secret/" + webSec, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, all) {
 		t.Errorf("the cluster has %q after a deploy over a record that names the app's objects as kubectl does, want %q", got, all)
 	}
@@ -881,7 +883,7 @@ func TestADeployLeavesARecordedKindTheClusterNoLongerHasAndWhatIsntTheAppsToDele
 	}
 	app.Containers = app.Containers[:1]
 	deploy(t, b, app)
-	want := []string{"Deployment.apps/web", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/app-default", "Secret/" + webSec, "Service/web"}
+	want := []string{"Deployment.apps/web", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec", "Secret/" + webSec, "Service/web"}
 	if got := applied(t, name); !slices.Equal(got, want) {
 		t.Errorf("the cluster has %q, want %q", got, want)
 	}
@@ -1608,7 +1610,7 @@ func recordHasWhatIsApplied(t *testing.T, app, when string) {
 }
 
 func objectsOf(app model.App) []string {
-	names := []string{"NetworkPolicy.networking.k8s.io/app-default"}
+	names := []string{"NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec"}
 	for _, c := range app.Containers {
 		if sec := k3s.ContainerSecretOf(app.Name, c.Name, c.Env); sec != "" {
 			names = append(names, "Secret/"+sec)
@@ -2778,7 +2780,7 @@ func TestADeployUnderADomainServesEachContainerThatAsksAtItsDefaultHostAndWithou
 	t.Parallel()
 	name := unique("asking")
 	b := deployer(t)
-	objectsOfAll := []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/site", "NetworkPolicy.networking.k8s.io/app-default", "Service/api", "Service/cache", "Service/web"}
+	objectsOfAll := []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/site", "NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec", "Service/api", "Service/cache", "Service/web"}
 	withHosts := slices.Sorted(slices.Values(append([]string{"Ingress.networking.k8s.io/api", "Ingress.networking.k8s.io/web"}, objectsOfAll...)))
 	for _, c := range []struct {
 		domain string
@@ -3349,7 +3351,7 @@ func TestADomainGivesMovesAndTakesTheDefaultHostsOfEveryAppWithoutADeploy(t *tes
 	deploy(t, b, shop(plain))
 	underNoDomain(t, b)
 	objectsOfAll := func(name string) []string {
-		return []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/site", "NetworkPolicy.networking.k8s.io/app-default", "Service/api", "Service/cache", "Service/web"}
+		return []string{"Deployment.apps/api", "Deployment.apps/cache", "Deployment.apps/web", "Ingress.networking.k8s.io/site", "NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec", "Service/api", "Service/cache", "Service/web"}
 	}
 	withHosts := func(name string) []string {
 		return slices.Sorted(slices.Values(append([]string{"Ingress.networking.k8s.io/api", "Ingress.networking.k8s.io/web"}, objectsOfAll(name)...)))
@@ -4072,19 +4074,19 @@ func TestTwoAppsOfOneEnvironmentRunBesideEachOtherAndEachIsDeployedAndRemovedAlo
 	}
 	ctx := context.Background()
 	own := func(app model.App) []string {
-		return []string{"ConfigMap/app-state", "Deployment/web", "Deployment/worker", "Ingress/web", "NetworkPolicy/app-default", "Secret/" + k3s.ContainerSecretOf(app.Name, "web", app.Containers[0].Env), "Service/web"}
+		return []string{"ConfigMap/app-state", "Deployment/web", "Deployment/worker", "Ingress/web", "NetworkPolicy/app-default", "RoleBinding/moostack-server-exec", "Secret/" + k3s.ContainerSecretOf(app.Name, "web", app.Containers[0].Env), "Service/web"}
 	}
 	for _, app := range []model.App{one, two} {
 		ns := nsOf(app.Ref())
 		namespace, err := admin.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
-		if want := map[string]string{"app.kubernetes.io/managed-by": "moostack", "moostack.dev/project": app.Project, "moostack.dev/environment": app.Environment, appLabel: app.Name, "kubernetes.io/metadata.name": ns}; err != nil || !maps.Equal(namespace.Labels, want) {
+		if want := map[string]string{"app.kubernetes.io/managed-by": "moostack", "pod-security.kubernetes.io/enforce": "baseline", "pod-security.kubernetes.io/enforce-version": "latest", "pod-security.kubernetes.io/warn": "baseline", "moostack.dev/project": app.Project, "moostack.dev/environment": app.Environment, appLabel: app.Name, "kubernetes.io/metadata.name": ns}; err != nil || !maps.Equal(namespace.Labels, want) {
 			t.Fatalf("the namespace %s: %v, labels %v, want %v", ns, err, namespace.Labels, want)
 		}
 		if got := slices.Sorted(maps.Keys(versions(t, ns, app.Name))); !slices.Equal(got, own(app)) {
 			t.Errorf("of %s the namespace has %q, want %q", app.Name, got, own(app))
 		}
 		m, err := admin.CoreV1().ConfigMaps(ns).Get(ctx, k3s.RecordOf(app.Name), metav1.GetOptions{})
-		want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/app-default", "Secret/" + k3s.ContainerSecretOf(app.Name, "web", app.Containers[0].Env), "Service/web"}
+		want := []string{"Deployment.apps/web", "Deployment.apps/worker", "Ingress.networking.k8s.io/web", "NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec", "Secret/" + k3s.ContainerSecretOf(app.Name, "web", app.Containers[0].Env), "Service/web"}
 		if got := slices.Sorted(slices.Values(strings.Fields(m.Data["objects"]))); err != nil || !slices.Equal(got, want) {
 			t.Errorf("the record of %s lists %q, %v, want its own objects alone, %q", app.Name, got, err, want)
 		}
@@ -4394,7 +4396,7 @@ func TestSequencesOfDeploysAndRemovalsOfTwoAppsOfOneEnvironmentLeaveEachWhatItsO
 		}
 		var want []string
 		if names, ok := has[name]; ok {
-			want = append(want, "ConfigMap/app-state", "NetworkPolicy/app-default")
+			want = append(want, "ConfigMap/app-state", "NetworkPolicy/app-default", "RoleBinding/moostack-server-exec")
 			for _, c := range names {
 				want = append(want, "Deployment/"+c, "Service/"+c)
 			}
@@ -5495,7 +5497,7 @@ func TestADeployInterruptedAtEachReadOfTheKindsEndsAtOnceAndRunAgainFinishes(t *
 		if err := b.Deploy(within(t, time.Minute), app, func(orchestrator.Progress) {}); err != nil {
 			t.Errorf("read %d: Deploy again on the same backend: %v", nth, err)
 		}
-		if r := recordText(t, ns, name); r != "NetworkPolicy.networking.k8s.io/app-default Deployment.apps/web" {
+		if r := recordText(t, ns, name); r != "NetworkPolicy.networking.k8s.io/app-default RoleBinding.rbac.authorization.k8s.io/moostack-server-exec Deployment.apps/web" {
 			t.Errorf("read %d: the record after the deploy run again: %q", nth, r)
 		}
 	}
@@ -5652,7 +5654,7 @@ func TestADeployOverARecordOfAKindTheClusterLostOrNoLongerListsDropsItsObjectsFr
 	knowing := deployer(t)
 	deploy(t, knowing, app)
 	const entry = "Widget.retired.example.test/w"
-	kept := []string{"Deployment.apps/web", "NetworkPolicy.networking.k8s.io/app-default"}
+	kept := []string{"Deployment.apps/web", "NetworkPolicy.networking.k8s.io/app-default", "RoleBinding.rbac.authorization.k8s.io/moostack-server-exec"}
 	addToRecord(t, ns, name, entry)
 	if err := knowing.CheckOnCluster(within(t, time.Minute), app); err != nil {
 		t.Fatalf("CheckOnCluster over a record with an object of a kind the cluster has: %v", err)

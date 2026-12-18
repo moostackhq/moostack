@@ -326,6 +326,7 @@ func newFakeRollbackAPI(t *testing.T) (*fakeClusterStore, *api) {
 		"cronjobs":               {"batch/v1", "CronJob"},
 		"ingresses":              {"networking.k8s.io/v1", "Ingress"},
 		"networkpolicies":        {"networking.k8s.io/v1", "NetworkPolicy"},
+		"rolebindings":           {"rbac.authorization.k8s.io/v1", "RoleBinding"},
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -353,6 +354,7 @@ func newFakeRollbackAPI(t *testing.T) (*fakeClusterStore, *api) {
 				{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}},
 				{Name: "batch", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "batch/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "batch/v1", Version: "v1"}},
 				{Name: "networking.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				{Name: "rbac.authorization.k8s.io", Versions: []metav1.GroupVersionForDiscovery{{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}}, PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"}},
 			}})
 			return
 		case "/apis/apps/v1":
@@ -378,6 +380,14 @@ func newFakeRollbackAPI(t *testing.T) (*fakeClusterStore, *api) {
 				APIResources: []metav1.APIResource{
 					{Name: "ingresses", Namespaced: true, Kind: "Ingress"},
 					{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy"},
+				},
+			})
+			return
+		case "/apis/rbac.authorization.k8s.io/v1":
+			writeJSON(w, 200, metav1.APIResourceList{
+				GroupVersion: "rbac.authorization.k8s.io/v1",
+				APIResources: []metav1.APIResource{
+					{Name: "rolebindings", Namespaced: true, Kind: "RoleBinding"},
 				},
 			})
 			return

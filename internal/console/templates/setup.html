@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+{{template "head"}}
+<body>
+<main class="mx-auto mt-24 w-xs">
+<h1 class="text-xl font-bold">Set up Console</h1>
+{{- if .Problem}}
+<p role="alert" class="alert alert-error mt-4">{{.Problem}}</p>
+{{- end}}
+<form method="post" action="/console/setup" class="fieldset bg-base-200 border-base-300 rounded-box mt-4 border p-4">
+<label for="token" class="label">Bootstrap token</label>
+<input class="input" id="token" name="token" type="password" autocomplete="off" required autofocus>
+<label for="password" class="label">Password</label>
+<input class="input" id="password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+<label for="confirm" class="label">Confirm password</label>
+<input class="input" id="confirm" name="confirm" type="password" autocomplete="new-password" minlength="12" required>
+<button class="btn btn-neutral mt-4">Save password</button>
+</form>
+<p class="mt-4 text-sm"><a class="link" href="/console/login">Back to login</a></p>
+</main>
+</body>
+</html>

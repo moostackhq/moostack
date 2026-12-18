@@ -468,7 +468,7 @@ func newTestHarness(t *testing.T) *testHarness {
 	defs := defaults.Load()
 	eng := clusterdir.Engine{Type: defs.Engine.Type, Version: defs.Engine.Version}
 	comps := clusterdir.Components{
-		Console:     defs.Components.Console,
+		Server:      defs.Components.Server,
 		Zot:         defs.Components.Zot,
 		CertManager: defs.Components.CertManager,
 	}
@@ -815,7 +815,7 @@ func TestDetectDriftUnifiedCoverage(t *testing.T) {
 			Engine:     clusterdir.Engine{Type: "eng", Version: "v2"},
 			Domain:     "new.example.com",
 			Features:   clusterdir.Features{MetricsServer: true},
-			Components: clusterdir.Components{Console: "v0.2.0", Zot: "v2.2.0"},
+			Components: clusterdir.Components{Server: "v0.2.0", Zot: "v2.2.0"},
 			Nodes: map[string]clusterdir.DeclaredNode{
 				"node1": {Target: "root@h1-new", ControlPlane: true},
 				"node2": {Target: "root@h2"},
@@ -823,7 +823,7 @@ func TestDetectDriftUnifiedCoverage(t *testing.T) {
 		},
 		State: clusterdir.State{
 			Engine:     clusterdir.Engine{Type: "eng", Version: "v1"},
-			Components: clusterdir.Components{Console: "v0.1.0", Zot: "v2.1.0"},
+			Components: clusterdir.Components{Server: "v0.1.0", Zot: "v2.1.0"},
 			Nodes: []clusterdir.Node{
 				{Name: "node1", Target: "root@h1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Architecture: "amd64"},
 				{Name: "old", Target: "root@old", PrivateAddress: netip.MustParseAddr("10.0.0.9"), Architecture: "amd64"},
@@ -1259,7 +1259,7 @@ nodes:
 	}
 	if err := d.UpdateState(func(s *clusterdir.State) error {
 		s.Engine = clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}
-		s.Components = clusterdir.Components{Console: "edge-abcdef1", Zot: "2.1.15", CertManager: "v1.20.2"}
+		s.Components = clusterdir.Components{Server: "edge-abcdef1", Zot: "2.1.15", CertManager: "v1.20.2"}
 		s.Nodes = []clusterdir.Node{{
 			Name:           "node1",
 			Target:         "root@h1",
@@ -1338,5 +1338,90 @@ nodes:
 	}
 	if cleaned != 1 {
 		t.Fatalf("cleaned = %d, want 1", cleaned)
+	}
+}
+
+func TestPlanAndApplyBackfillAppExecAccessAndTeardownGuard(t *testing.T) {
+	t.Parallel()
+	h := newTestHarness(t)
+	d, err := clusterdir.Open(h.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.dir, clusterdir.FileName), []byte(`version: "1.0"
+ref: prod
+engine:
+  type: k3s
+  version: v1.37.2+k3s1
+nodes:
+  node1:
+    control_plane: true
+    target: root@h1
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defs := defaults.Load()
+	if err := d.UpdateState(func(s *clusterdir.State) error {
+		s.Engine = clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}
+		s.Components = clusterdir.Components{Server: defs.Components.Server, Zot: defs.Components.Zot, CertManager: defs.Components.CertManager}
+		s.Nodes = []clusterdir.Node{{
+			Name:           "node1",
+			Target:         "root@h1",
+			ControlPlane:   true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+			Architecture:   "amd64",
+			HostKey:        h.dialer.hosts["root@h1"],
+		}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.AddNode(t.Context(), nil, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+		Architecture:   "amd64",
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.orch.RunConsole(t.Context(), model.ConsoleSpec{
+		Version: defs.Components.Server,
+		Image:   "ghcr.io/moostackhq/server:" + defs.Components.Server,
+	}, []netip.Addr{netip.MustParseAddr("10.0.0.2")}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	h.orch.SetAppExecAccessIncomplete(true)
+
+	rec := h.rec
+	plan, err := rec.Plan(t.Context(), h.dir, nil)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if !plan.BackfillAppExec || plan.IsNoOp() {
+		t.Fatalf("plan BackfillAppExec=%v IsNoOp=%v, want true/false", plan.BackfillAppExec, plan.IsNoOp())
+	}
+
+	teardownPlan, err := rec.PlanChange(t.Context(), h.dir, cluster.NodeRemove{Name: "node1"}, nil)
+	if err != nil {
+		t.Fatalf("Plan(NodeRemove): %v", err)
+	}
+	if teardownPlan.BackfillAppExec {
+		t.Errorf("teardown plan unexpectedly set BackfillAppExec = true")
+	}
+
+	outcome, err := rec.Apply(t.Context(), plan, nil)
+	if err != nil {
+		t.Fatalf("Apply(backfill): %v", err)
+	}
+	if len(outcome.Applied) == 0 {
+		t.Errorf("Apply(backfill) recorded zero applied stages")
+	}
+
+	plan2, err := rec.Plan(t.Context(), h.dir, nil)
+	if err != nil {
+		t.Fatalf("second Plan: %v", err)
+	}
+	if plan2.BackfillAppExec || !plan2.IsNoOp() {
+		t.Errorf("second Plan BackfillAppExec=%v IsNoOp=%v, want false/true", plan2.BackfillAppExec, plan2.IsNoOp())
 	}
 }

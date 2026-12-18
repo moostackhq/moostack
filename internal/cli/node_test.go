@@ -606,9 +606,9 @@ func TestNodeAddDownloadsTheConsoleOfTheReleaseBuiltFromMooctlsCommit(t *testing
 	const github = "https://github.com/moostackhq/moostack/releases/download/"
 	const built = "861df463416c35c9042a9df97e5ba73b942469bb"
 	files := func(release string) []string {
-		return []string{github + release + "/sha256sums.txt", github + release + "/console-linux-amd64.tar"}
+		return []string{github + release + "/sha256sums.txt", github + release + "/server-linux-amd64.tar"}
 	}
-	defaultConsoleImg := consoleImageRef(defaults.Load().Components.Console)
+	defaultConsoleImg := consoleImageRef(defaults.Load().Components.Server)
 	for name, c := range map[string]struct {
 		info    *buildinfo.Info
 		set     bool

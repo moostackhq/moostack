@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/moostackhq/moostack/internal/auth"
 )
 
 const sessionLife = 12 * time.Hour
@@ -50,6 +52,10 @@ func (s *sessions) end(id string) {
 }
 
 func (c *Console) hasSession(r *http.Request) bool {
+	if c.authenticator != nil {
+		p, err := c.authenticator.Authenticate(r.Context(), r)
+		return err == nil && p.Method == auth.MethodSession
+	}
 	for _, cookie := range r.CookiesNamed(sessionCookie) {
 		if c.sessions.active(cookie.Value) {
 			return true

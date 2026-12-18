@@ -256,11 +256,11 @@ func TestTheConsolesObjects(t *testing.T) {
 		}
 		kinds = append(kinds, obj.GetKind())
 	}
-	if got := strings.Join(kinds, " "); got != "ServiceAccount ClusterRole ClusterRoleBinding Deployment Service IngressRoute" {
+	if got := strings.Join(kinds, " "); got != "ServiceAccount ClusterRole ClusterRole ClusterRoleBinding PersistentVolumeClaim Deployment Service IngressRoute" {
 		t.Errorf("the objects are %s", got)
 	}
 	one := marshalGoldenYAML(t, k3s.ConsoleObjects(spec, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
-	if !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`))") {
+	if !strings.Contains(one, "match: (Host(`10.0.0.2`)) && (Path(`/console`) || PathPrefix(`/console/`) || PathPrefix(`/api/v1/`))") {
 		t.Errorf("the route of a node with one address:\n%s", one)
 	}
 }
@@ -281,21 +281,24 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		}
 		docs = append(docs, doc)
 	}
-	if len(docs) != 4 {
-		t.Fatalf("len(SystemObjects) = %d, want 4 (Namespace + 3 NetworkPolicies)", len(docs))
+	if len(docs) != 5 {
+		t.Fatalf("len(SystemObjects) = %d, want 5 (Namespace + 3 NetworkPolicies + ClusterRole)", len(docs))
 	}
 	if docs[0]["kind"] != "Namespace" || docs[0]["metadata"].(map[string]any)["name"] != "moostack-system" {
 		t.Fatalf("doc[0] = %v, want Namespace/moostack-system", docs[0])
 	}
-	for i, wantName := range []string{"default-deny", "console", "http01-solver"} {
-		doc := docs[i+1]
+	if docs[1]["kind"] != "ClusterRole" || docs[1]["metadata"].(map[string]any)["name"] != "moostack-app-exec" {
+		t.Fatalf("doc[1] = %v, want ClusterRole/moostack-app-exec", docs[1])
+	}
+	for i, wantName := range []string{"default-deny", "server", "http01-solver"} {
+		doc := docs[i+2]
 		meta := doc["metadata"].(map[string]any)
 		if doc["kind"] != "NetworkPolicy" || meta["name"] != wantName || meta["namespace"] != "moostack-system" {
-			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-system", i+1, doc["kind"], meta["name"], meta["namespace"], wantName)
+			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-system", i+2, doc["kind"], meta["name"], meta["namespace"], wantName)
 		}
 	}
 
-	denySpec := docs[1]["spec"].(map[string]any)
+	denySpec := docs[2]["spec"].(map[string]any)
 	if len(denySpec["podSelector"].(map[string]any)) != 0 {
 		t.Errorf("default-deny podSelector = %v, want {}", denySpec["podSelector"])
 	}
@@ -309,9 +312,9 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("default-deny must have no egress rules: %v", denySpec)
 	}
 
-	consoleSpec := docs[2]["spec"].(map[string]any)
-	if sel := consoleSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["app.kubernetes.io/name"] != "console" {
-		t.Errorf("console podSelector = %v", sel)
+	consoleSpec := docs[3]["spec"].(map[string]any)
+	if sel := consoleSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["app.kubernetes.io/name"] != "server" {
+		t.Errorf("server podSelector = %v", sel)
 	}
 	if pt := consoleSpec["policyTypes"].([]any); len(pt) != 2 || pt[0] != "Ingress" || pt[1] != "Egress" {
 		t.Errorf("console policyTypes = %v, want [Ingress Egress]", pt)
@@ -330,8 +333,8 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("console ingress ports = %v, want TCP 8080", inPorts)
 	}
 	consoleOut := consoleSpec["egress"].([]any)
-	if len(consoleOut) != 2 {
-		t.Fatalf("console egress = %v, want 2 rules (CoreDNS + API 6443)", consoleOut)
+	if len(consoleOut) != 3 {
+		t.Fatalf("server egress = %v, want 3 rules (CoreDNS + API 6443 + outbound 443)", consoleOut)
 	}
 	dnsRule := consoleOut[0].(map[string]any)
 	dnsTo := dnsRule["to"].([]any)
@@ -357,7 +360,7 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("console API egress ports = %v, want TCP 6443", apiPorts)
 	}
 
-	solverSpec := docs[3]["spec"].(map[string]any)
+	solverSpec := docs[4]["spec"].(map[string]any)
 	if sel := solverSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["acme.cert-manager.io/http01-solver"] != "true" {
 		t.Errorf("http01-solver podSelector = %v", sel)
 	}
@@ -382,12 +385,12 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 	}
 
 	zoned := k3s.SystemObjects(netip.MustParseAddr("fe80::1%eth0\n---\nkind: ClusterRoleBinding"))
-	if strings.Contains(zoned, "ClusterRoleBinding") || strings.Contains(zoned, "ipBlock") {
-		t.Errorf("SystemObjects with non-IPv4 address emitted injected YAML or ipBlock:\n%s", zoned)
+	if strings.Contains(zoned, "ClusterRoleBinding") || strings.Contains(zoned, "10.0.1.3") {
+		t.Errorf("SystemObjects with non-IPv4 address emitted injected YAML or node API CIDR:\n%s", zoned)
 	}
 
 	nps := objects.Resource(schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}).Namespace("moostack-system")
-	for _, doc := range docs[1:] {
+	for _, doc := range docs[2:5] {
 		raw, err := json.Marshal(doc)
 		if err != nil {
 			t.Fatal(err)
@@ -443,9 +446,8 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 			t.Fatalf("decoding console object kind: %v", err)
 		}
 		switch header.Kind {
-		case "ServiceAccount", "Deployment", "Service", "IngressRoute":
+		case "ServiceAccount", "PersistentVolumeClaim", "Deployment", "Service", "IngressRoute":
 		case "ClusterRole":
-			clusterRoles++
 			var doc struct {
 				APIVersion string `yaml:"apiVersion"`
 				Kind       string `yaml:"kind"`
@@ -464,6 +466,10 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 			if err := strict.Decode(&doc); err != nil {
 				t.Fatalf("strict decoding ClusterRole: %v", err)
 			}
+			if doc.Metadata.Name == "moostack-app-exec" {
+				continue
+			}
+			clusterRoles++
 			roleName = doc.Metadata.Name
 			found = doc.Rules
 		case "ClusterRoleBinding":
@@ -495,35 +501,39 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 			if err := strict.Decode(&doc); err != nil {
 				t.Fatalf("strict decoding ClusterRoleBinding: %v", err)
 			}
-			if doc.RoleRef.APIGroup != "rbac.authorization.k8s.io" || doc.RoleRef.Kind != "ClusterRole" || doc.RoleRef.Name != "console" {
-				t.Fatalf("console ClusterRoleBinding roleRef = %+v, want ClusterRole/console", doc.RoleRef)
+			if doc.RoleRef.APIGroup != "rbac.authorization.k8s.io" || doc.RoleRef.Kind != "ClusterRole" || doc.RoleRef.Name != "server" {
+				t.Fatalf("server ClusterRoleBinding roleRef = %+v, want ClusterRole/server", doc.RoleRef)
 			}
-			if len(doc.Subjects) != 1 || doc.Subjects[0].Kind != "ServiceAccount" || doc.Subjects[0].Name != "console" || doc.Subjects[0].Namespace != "moostack-system" {
-				t.Fatalf("console ClusterRoleBinding subjects = %+v, want ServiceAccount moostack-system/console", doc.Subjects)
+			if len(doc.Subjects) != 1 || doc.Subjects[0].Kind != "ServiceAccount" || doc.Subjects[0].Name != "server" || doc.Subjects[0].Namespace != "moostack-system" {
+				t.Fatalf("server ClusterRoleBinding subjects = %+v, want ServiceAccount moostack-system/server", doc.Subjects)
 			}
 		default:
-			t.Fatalf("console objects contain unexpected kind %q", header.Kind)
+			t.Fatalf("server objects contain unexpected kind %q", header.Kind)
 		}
 	}
-	if clusterRoles != 1 || clusterRoleBindings != 1 || roleName != "console" {
-		t.Fatalf("console objects have %d ClusterRole (%q) and %d ClusterRoleBinding, want 1 console each", clusterRoles, roleName, clusterRoleBindings)
+	if clusterRoles != 1 || clusterRoleBindings != 1 || roleName != "server" {
+		t.Fatalf("server objects have %d ClusterRole (%q) and %d ClusterRoleBinding, want 1 server each", clusterRoles, roleName, clusterRoleBindings)
 	}
 	return found
 }
 
 func TestTheConsolesClusterRoleGrantsOnlyLeastPrivilegeReadRules(t *testing.T) {
 	t.Parallel()
-	manifest := marshalGoldenYAML(t, k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "moostack.local/moostack-system/console@sha256:0a1b2c"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
+	manifest := marshalGoldenYAML(t, k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "moostack.local/moostack-system/server@sha256:0a1b2c"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
 	got := consoleClusterRoleRules(t, manifest)
 	want := []roleRule{
-		{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "replicationcontrollers", "nodes", "configmaps"}, Verbs: []string{"list"}},
-		{APIGroups: []string{"apps"}, Resources: []string{"deployments", "replicasets", "statefulsets", "daemonsets"}, Verbs: []string{"list"}},
+		{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "configmaps", "persistentvolumes", "persistentvolumeclaims"}, Verbs: []string{"get", "list"}},
+		{APIGroups: []string{""}, Resources: []string{"replicationcontrollers", "nodes"}, Verbs: []string{"list"}},
+		{APIGroups: []string{"apps"}, Resources: []string{"deployments", "replicasets", "statefulsets", "daemonsets"}, Verbs: []string{"get", "list"}},
 		{APIGroups: []string{"batch"}, Resources: []string{"cronjobs", "jobs"}, Verbs: []string{"list"}},
 		{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingresses"}, Verbs: []string{"list"}},
+		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses", "csidrivers", "volumeattachments"}, Verbs: []string{"get", "list"}},
+		{APIGroups: []string{"apiregistration.k8s.io"}, Resources: []string{"apiservices"}, Verbs: []string{"get"}},
+		{APIGroups: []string{"cert-manager.io"}, Resources: []string{"clusterissuers", "certificates"}, Verbs: []string{"get"}},
 		{APIGroups: []string{""}, Resources: []string{"pods/log"}, Verbs: []string{"get"}},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("console ClusterRole rules:\n got %+v\nwant %+v", got, want)
+		t.Errorf("server ClusterRole rules:\n got %+v\nwant %+v", got, want)
 	}
 }
 
@@ -1661,7 +1671,7 @@ func TestTheCertificateNamesTheControlPlanesAddressFirst(t *testing.T) {
 		t.Errorf("the certificate names %q, want the control plane's address before that of a node that joined before it, %q", got, want)
 	}
 	route, _ := liveAddressObjects(t)["IngressRoute"]["routes"].([]any)
-	if len(route) != 1 || route[0].(map[string]any)["match"] != "(Host(`192.0.2.20`)) && (Path(`/console`) || PathPrefix(`/console/`))" {
+	if len(route) != 1 || route[0].(map[string]any)["match"] != "(Host(`192.0.2.20`)) && (Path(`/console`) || PathPrefix(`/console/`) || PathPrefix(`/api/v1/`))" {
 		t.Errorf("the console's route on the other nodes' addresses is %v, want one on 192.0.2.20", route)
 	}
 	if err := b.RemoveNode(within(t, time.Minute), other, nil, orchestrator.RemoveOptions{}, func(orchestrator.Progress) {}); err != nil {
@@ -1682,7 +1692,7 @@ func TestANodeThatSaysAnAddressThatIsNoPublicOneAddsNothingToWhatIsWritten(t *te
 	objs := liveAddressObjects(t)
 	route, _ := objs["IngressRoute"]["routes"].([]any)
 	if kinds := slices.Sorted(maps.Keys(objs)); !slices.Equal(kinds, []string{"Certificate", "ClusterIssuer", "IngressRoute", "TLSStore"}) || !slices.Equal(liveAddressCertIPs(t), []string{"192.0.2.20"}) ||
-		len(route) != 1 || route[0].(map[string]any)["match"] != "(Host(`192.0.2.20`)) && (Path(`/console`) || PathPrefix(`/console/`))" {
+		len(route) != 1 || route[0].(map[string]any)["match"] != "(Host(`192.0.2.20`)) && (Path(`/console`) || PathPrefix(`/console/`) || PathPrefix(`/api/v1/`))" {
 		t.Errorf("with non-public addresses, live address objects = %v, want only 192.0.2.20", objs)
 	}
 }

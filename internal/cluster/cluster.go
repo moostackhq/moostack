@@ -33,6 +33,7 @@ type Orchestrator interface {
 	ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error
 
 	RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(orchestrator.Progress)) error
+	BackfillAppExecAccess(ctx context.Context) error
 	ServeConsoleAt(ctx context.Context, host string) error
 	ServeDefaultHostsUnder(ctx context.Context, domain string) error
 }
@@ -434,9 +435,10 @@ type Plan struct {
 	ACME          *PlannedACMEChange
 	Storage       *PlannedStorageChange
 	Features      *PlannedFeaturesChange
-	Domain        *PlannedDomainChange
-	Warnings      []string
-	StateDirty    bool
+	Domain          *PlannedDomainChange
+	BackfillAppExec bool
+	Warnings        []string
+	StateDirty      bool
 
 	applied atomic.Bool
 	exec    *planExec
@@ -453,7 +455,7 @@ func (p *Plan) IsEmpty() bool {
 	if p == nil {
 		return true
 	}
-	return !p.HasNodeChanges() && p.Console == nil && p.ACME == nil && p.Storage == nil && p.Features == nil && p.Domain == nil
+	return !p.HasNodeChanges() && p.Console == nil && p.ACME == nil && p.Storage == nil && p.Features == nil && p.Domain == nil && !p.BackfillAppExec
 }
 
 func (p *Plan) IsNoOp() bool {

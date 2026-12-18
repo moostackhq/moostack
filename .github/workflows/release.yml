@@ -44,20 +44,20 @@ jobs:
           done
           for arch in amd64 arm64; do
             dir=$(mktemp -d)
-            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -buildid= -X github.com/moostackhq/moostack/internal/buildinfo.version=edge -X github.com/moostackhq/moostack/internal/buildinfo.commit=$GITHUB_SHA -X github.com/moostackhq/moostack/internal/buildinfo.channel=edge" -tags release -o "$dir/console-$arch" ./cmd/console
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -buildid= -X github.com/moostackhq/moostack/internal/buildinfo.version=edge -X github.com/moostackhq/moostack/internal/buildinfo.commit=$GITHUB_SHA -X github.com/moostackhq/moostack/internal/buildinfo.channel=edge" -tags release -o "$dir/server-$arch" ./cmd/server
             cp LICENSE "$dir/"
-            docker buildx build --file cmd/console/Dockerfile --platform "linux/$arch" \
+            docker buildx build --file cmd/server/Dockerfile --platform "linux/$arch" \
               --provenance=false --sbom=false --build-arg SOURCE_DATE_EPOCH=0 \
-              --output "type=oci,dest=dist/console-linux-$arch.tar,rewrite-timestamp=true" "$dir"
+              --output "type=oci,dest=dist/server-linux-$arch.tar,rewrite-timestamp=true" "$dir"
           done
           cd dist
-          sha256sum mooctl-*.tar.gz console-*.tar > sha256sums.txt
+          sha256sum mooctl-*.tar.gz server-*.tar > sha256sums.txt
 
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="mooctl and console built from main at $GITHUB_SHA."
+          notes="mooctl and server built from main at $GITHUB_SHA."
           draft=$(gh release view "edge-$GITHUB_SHA" --json isDraft --jq .isDraft 2>/dev/null || true)
           if [ "$draft" = true ]; then
             gh release delete "edge-$GITHUB_SHA" --yes

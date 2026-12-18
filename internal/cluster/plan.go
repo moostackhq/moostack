@@ -871,15 +871,15 @@ func (r *Reconciler) planDeclarativeOrNode(
 		if plan.AddCP == nil && hasLiveState && !shortcut {
 			wantConsole := versions.Console
 			liveConsole := liveState.Console
-			stateConsole := state.Components.Console
-			if desired.Components.Console == "" && stateConsole != "" && strings.HasPrefix(liveConsole.Image, DefaultConsoleImageRepo+":") && (!IsTarballConsoleVersion(stateConsole) || liveConsole.Image == ConsoleImageRef(stateConsole)) {
+			stateConsole := state.Components.Server
+			if desired.Components.Server == "" && stateConsole != "" && strings.HasPrefix(liveConsole.Image, DefaultConsoleImageRepo+":") && (!IsTarballConsoleVersion(stateConsole) || liveConsole.Image == ConsoleImageRef(stateConsole)) {
 				wantConsole = ResolvedConsole{
 					Track:   ConsoleTrackOCI,
 					Version: stateConsole,
 					Image:   ConsoleImageRef(stateConsole),
 				}
 			}
-			if desired.Components.Console != "" {
+			if desired.Components.Server != "" {
 				liveDiff := liveConsole.Image != wantConsole.Image || !SameLiveComponentVersion(liveConsole.Version, wantConsole.Version)
 				stateDiff := stateConsole != wantConsole.Version
 				if liveDiff || stateDiff {
@@ -900,7 +900,7 @@ func (r *Reconciler) planDeclarativeOrNode(
 						plan.Console = &PlannedConsoleChange{From: liveConsole, To: wantConsole}
 					} else {
 						return nil, fmt.Errorf(
-							"component console on %s is missing or drifted (%s); set MOOCTL_RELEASE_URL or set components.console in cluster.yaml and run mooctl -c %s cluster apply",
+							"component server on %s is missing or drifted (%s); set MOOCTL_RELEASE_URL or set components.server in cluster.yaml and run mooctl -c %s cluster apply",
 							ref, stateConsole, ref,
 						)
 					}
@@ -1007,9 +1007,13 @@ func (r *Reconciler) planDeclarativeOrNode(
 				Nodes:    projectedNodes,
 			}
 		}
+		if !shortcut && hasLiveState && liveState.AppExecAccessIncomplete && plan.RemoveCP == nil {
+			plan.BackfillAppExec = true
+		}
 	}
 
 	doneConnecting()
+
 	return plan, nil
 }
 
