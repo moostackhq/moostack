@@ -344,7 +344,7 @@ func (r *Reconciler) planDeclarativeOrNode(
 	if hasStateCP {
 		cpTarget := stateCP.Target
 		if !shortcut {
-			if declCP, ok := d.Cluster.Nodes[stateCP.Name]; ok && declCP.Target != stateCP.Target {
+			if declCP, ok := d.Cluster.Nodes[stateCP.Name]; ok && declCP.Target != "" && declCP.Target != stateCP.Target {
 				cpTarget = declCP.Target
 				cpTargetUpdate = &PlannedTargetUpdate{
 					Name:         stateCP.Name,
@@ -609,6 +609,10 @@ func (r *Reconciler) planDeclarativeOrNode(
 				)
 			}
 			if !inState && liveSet[name] {
+				decl := desired.Nodes[name]
+				if decl.Target == "" && !decl.ControlPlane {
+					continue
+				}
 				return nil, &StrayNodeCollisionError{Ref: ref, Node: name}
 			}
 		}
@@ -648,7 +652,7 @@ func (r *Reconciler) planDeclarativeOrNode(
 	for _, name := range sortedMapKeys(desired.Nodes) {
 		decl := desired.Nodes[name]
 		stNode, ok := stateByName[name]
-		if !ok || stNode.ControlPlane || decl.Target == stNode.Target {
+		if !ok || stNode.ControlPlane || decl.Target == "" || decl.Target == stNode.Target {
 			continue
 		}
 		for _, other := range state.Nodes {
@@ -685,6 +689,10 @@ func (r *Reconciler) planDeclarativeOrNode(
 	var newNodeNames []string
 	for name := range desired.Nodes {
 		if _, inState := stateByName[name]; !inState {
+			decl := desired.Nodes[name]
+			if hasLiveState && liveSet[name] && decl.Target == "" && !decl.ControlPlane {
+				continue
+			}
 			newNodeNames = append(newNodeNames, name)
 		}
 	}
@@ -700,8 +708,11 @@ func (r *Reconciler) planDeclarativeOrNode(
 
 	for _, name := range newNodeNames {
 		decl := desired.Nodes[name]
+		if decl.Target == "" {
+			return nil, fmt.Errorf("node %s: target is required to provision a new node over SSH (set nodes.%s.target in cluster.yaml)", name, name)
+		}
 		for _, other := range state.Nodes {
-			if other.Target == decl.Target {
+			if other.Target != "" && other.Target == decl.Target {
 				return nil, fmt.Errorf(
 					"node %s: target %s is currently used by provisioned node %s; remove %s first before reusing its target",
 					name, decl.Target, other.Name, other.Name,
@@ -1987,7 +1998,7 @@ func (r *Reconciler) canProceedWithoutCP(ctx context.Context, dir string, desire
 	}
 	for name, decl := range desired.Nodes {
 		st, ok := stateByName[name]
-		if !ok || decl.Target != st.Target || decl.ControlPlane != st.ControlPlane {
+		if !ok || (decl.Target != "" && decl.Target != st.Target) || decl.ControlPlane != st.ControlPlane {
 			return false
 		}
 	}

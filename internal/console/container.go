@@ -61,8 +61,10 @@ func (c *Console) handleContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	running := containers[i]
+	sh := containerShell(envs, running)
+	sh.CanManageCluster = c.cluster != nil
 	page := containerPage{
-		shell:     containerShell(envs, running),
+		shell:     sh,
 		Container: running,
 	}
 	logs := &capped{left: logBytes}

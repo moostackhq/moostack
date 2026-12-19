@@ -186,16 +186,18 @@ func checkDeclaredNodes(nodes map[string]DeclaredNode) error {
 			return fmt.Errorf("nodes: %w", err)
 		}
 		n := nodes[name]
-		if strings.TrimSpace(n.Target) == "" {
-			return fmt.Errorf("nodes: %s: target: required", name)
+		if n.Target != "" {
+			if strings.TrimSpace(n.Target) == "" {
+				return fmt.Errorf("nodes: %s: target: must not be empty", name)
+			}
+			if !utf8.ValidString(n.Target) {
+				return fmt.Errorf("nodes: %s: target: must be valid UTF-8", name)
+			}
+			if prev, dup := targets[n.Target]; dup {
+				return fmt.Errorf("nodes: %s: target %q is already used by %s", name, n.Target, prev)
+			}
+			targets[n.Target] = name
 		}
-		if !utf8.ValidString(n.Target) {
-			return fmt.Errorf("nodes: %s: target: must be valid UTF-8", name)
-		}
-		if prev, dup := targets[n.Target]; dup {
-			return fmt.Errorf("nodes: %s: target %q is already used by %s", name, n.Target, prev)
-		}
-		targets[n.Target] = name
 		if n.ControlPlane {
 			controlPlanes++
 		}
@@ -675,7 +677,10 @@ func parseCluster(data []byte) (Cluster, error) {
 			}
 			nf := f.Nodes[name]
 			if nf == nil {
-				return Cluster{}, fmt.Errorf("nodes: %s: give a mapping with target", name)
+				return Cluster{}, fmt.Errorf("nodes: %s: give a mapping", name)
+			}
+			if nf.Target.set && strings.TrimSpace(nf.Target.value) == "" {
+				return Cluster{}, fmt.Errorf("nodes: %s: target: must not be empty", name)
 			}
 			var priv netip.Addr
 			if nf.PrivateAddress.set {
@@ -765,7 +770,9 @@ func engineNode(e Engine) *yaml.Node {
 
 func declaredNodeYAML(n DeclaredNode) *yaml.Node {
 	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-	mapAppend(m, "target", stringNode(n.Target))
+	if n.Target != "" {
+		mapAppend(m, "target", stringNode(n.Target))
+	}
 	if n.ControlPlane {
 		mapAppend(m, "control_plane", boolNode(true))
 	}
@@ -773,6 +780,15 @@ func declaredNodeYAML(n DeclaredNode) *yaml.Node {
 		mapAppend(m, "private_address", stringNode(n.PrivateAddress.String()))
 	}
 	return m
+}
+
+// MarshalCluster validates c and encodes it as canonical cluster.yaml.
+func MarshalCluster(c Cluster) ([]byte, error) {
+	checked, err := c.checked()
+	if err != nil {
+		return nil, err
+	}
+	return marshalCluster(checked)
 }
 
 func marshalCluster(c Cluster) ([]byte, error) {

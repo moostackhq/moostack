@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/store"
 )
 
@@ -137,15 +139,16 @@ func Restore(ctx context.Context, snapshotPath, dstPath string) error {
 
 func (s *Store) GetClusterState(ctx context.Context) (store.ClusterRecord, error) {
 	var (
-		engineRaw, compRaw, storageRaw, acmeRaw string
-		rec                                     store.ClusterRecord
-		updatedRaw                              string
+		engineRaw, compRaw, featuresRaw, storageRaw, acmeRaw string
+		sourceRaw                                            string
+		rec                                                  store.ClusterRecord
+		updatedRaw                                           string
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT engine_json, components_json, storage_json, acme_json, domain, cluster_revision, updated_at
+		SELECT ref, engine_json, components_json, features_json, storage_json, acme_json, domain, source, cluster_revision, updated_at
 		FROM cluster_state
 		WHERE id = 1
-	`).Scan(&engineRaw, &compRaw, &storageRaw, &acmeRaw, &rec.Domain, &rec.Revision, &updatedRaw)
+	`).Scan(&rec.Ref, &engineRaw, &compRaw, &featuresRaw, &storageRaw, &acmeRaw, &rec.Domain, &sourceRaw, &rec.Revision, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.ClusterRecord{}, store.ErrNotFound
 	}
@@ -158,12 +161,18 @@ func (s *Store) GetClusterState(ctx context.Context) (store.ClusterRecord, error
 	if err := json.Unmarshal([]byte(compRaw), &rec.Components); err != nil {
 		return store.ClusterRecord{}, fmt.Errorf("decoding cluster components: %w", err)
 	}
+	if featuresRaw != "" {
+		if err := json.Unmarshal([]byte(featuresRaw), &rec.Features); err != nil {
+			return store.ClusterRecord{}, fmt.Errorf("decoding cluster features: %w", err)
+		}
+	}
 	if err := json.Unmarshal([]byte(storageRaw), &rec.Storage); err != nil {
 		return store.ClusterRecord{}, fmt.Errorf("decoding cluster storage: %w", err)
 	}
 	if err := json.Unmarshal([]byte(acmeRaw), &rec.ACME); err != nil {
 		return store.ClusterRecord{}, fmt.Errorf("decoding cluster acme: %w", err)
 	}
+	rec.Source = model.AppSource(sourceRaw)
 	rec.UpdatedAt, err = parseTime(updatedRaw)
 	if err != nil {
 		return store.ClusterRecord{}, err
@@ -174,6 +183,9 @@ func (s *Store) GetClusterState(ctx context.Context) (store.ClusterRecord, error
 func (s *Store) PutClusterState(ctx context.Context, rec store.ClusterRecord, expectedRevision int64) (store.ClusterRecord, error) {
 	if expectedRevision < 0 {
 		return store.ClusterRecord{}, fmt.Errorf("%w: expected revision %d cannot be negative", store.ErrRevisionMismatch, expectedRevision)
+	}
+	if rec.Source != "" && !rec.Source.Valid() {
+		return store.ClusterRecord{}, fmt.Errorf("invalid cluster source %q", rec.Source)
 	}
 	engineBytes, err := json.Marshal(rec.Engine)
 	if err != nil {
@@ -186,6 +198,10 @@ func (s *Store) PutClusterState(ctx context.Context, rec store.ClusterRecord, ex
 	compBytes, err := json.Marshal(compMap)
 	if err != nil {
 		return store.ClusterRecord{}, fmt.Errorf("encoding cluster components: %w", err)
+	}
+	featuresBytes, err := json.Marshal(rec.Features)
+	if err != nil {
+		return store.ClusterRecord{}, fmt.Errorf("encoding cluster features: %w", err)
 	}
 	storageBytes, err := json.Marshal(rec.Storage)
 	if err != nil {
@@ -211,9 +227,9 @@ func (s *Store) PutClusterState(ctx context.Context, rec store.ClusterRecord, ex
 			}
 			nextRev = 1
 			_, err = tx.ExecContext(ctx, `
-				INSERT INTO cluster_state (id, engine_json, components_json, storage_json, acme_json, domain, cluster_revision, updated_at)
-				VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-			`, string(engineBytes), string(compBytes), string(storageBytes), string(acmeBytes), rec.Domain, nextRev, formatTime(now))
+				INSERT INTO cluster_state (id, ref, engine_json, components_json, features_json, storage_json, acme_json, domain, source, cluster_revision, updated_at)
+				VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, rec.Ref, string(engineBytes), string(compBytes), string(featuresBytes), string(storageBytes), string(acmeBytes), rec.Domain, string(rec.Source), nextRev, formatTime(now))
 			return err
 		case err != nil:
 			return err
@@ -224,18 +240,51 @@ func (s *Store) PutClusterState(ctx context.Context, rec store.ClusterRecord, ex
 			nextRev = curRev + 1
 			_, err = tx.ExecContext(ctx, `
 				UPDATE cluster_state
-				SET engine_json = ?, components_json = ?, storage_json = ?, acme_json = ?, domain = ?, cluster_revision = ?, updated_at = ?
+				SET ref = ?, engine_json = ?, components_json = ?, features_json = ?, storage_json = ?, acme_json = ?, domain = ?, source = ?, cluster_revision = ?, updated_at = ?
 				WHERE id = 1 AND cluster_revision = ?
-			`, string(engineBytes), string(compBytes), string(storageBytes), string(acmeBytes), rec.Domain, nextRev, formatTime(now), curRev)
+			`, rec.Ref, string(engineBytes), string(compBytes), string(featuresBytes), string(storageBytes), string(acmeBytes), rec.Domain, string(rec.Source), nextRev, formatTime(now), curRev)
 			return err
 		}
 	}); err != nil {
 		return store.ClusterRecord{}, err
 	}
-	out := rec
+	out := cloneClusterRecord(rec)
 	out.Revision = nextRev
 	out.UpdatedAt = now.UTC()
 	return out, nil
+}
+
+func cloneClusterRecord(rec store.ClusterRecord) store.ClusterRecord {
+	out := rec
+	if rec.Components != nil {
+		out.Components = maps.Clone(rec.Components)
+	}
+	if rec.Storage.Providers != nil {
+		provs := make([]store.ClusterStorageProvider, len(rec.Storage.Providers))
+		for i, p := range rec.Storage.Providers {
+			cp := p
+			if p.Options != nil {
+				cp.Options = maps.Clone(p.Options)
+			}
+			if p.SecretRefs != nil {
+				cp.SecretRefs = maps.Clone(p.SecretRefs)
+			}
+			if p.Backends != nil {
+				backs := make([]store.ClusterStorageBackend, len(p.Backends))
+				for j, b := range p.Backends {
+					cb := b
+					if b.Options != nil {
+						cb.Options = maps.Clone(b.Options)
+					}
+					backs[j] = cb
+				}
+				cp.Backends = backs
+			}
+			provs[i] = cp
+		}
+		out.Storage.Providers = provs
+	}
+	return out
 }
 
 func validateNodeRecord(node store.NodeRecord) error {

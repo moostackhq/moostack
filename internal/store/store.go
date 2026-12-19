@@ -90,10 +90,13 @@ type ClusterStorageBackend struct {
 }
 
 type ClusterStorageProvider struct {
-	Name     string                  `json:"name"`
-	Version  string                  `json:"version,omitempty"`
-	Options  map[string]string       `json:"options,omitempty"`
-	Backends []ClusterStorageBackend `json:"backends,omitempty"`
+	Name       string                  `json:"name"`
+	Version    string                  `json:"version,omitempty"`
+	Options    map[string]string       `json:"options,omitempty"`
+	SecretRefs map[string]string       `json:"secret_refs,omitempty"`
+	SecretHash string                  `json:"secret_hash,omitempty"`
+	Shorthand  bool                    `json:"shorthand,omitempty"`
+	Backends   []ClusterStorageBackend `json:"backends,omitempty"`
 }
 
 type ClusterStorage struct {
@@ -104,13 +107,16 @@ type ClusterStorage struct {
 // ClusterRecord holds the authoritative cluster specification and monotonic
 // revision persisted in the state store.
 type ClusterRecord struct {
-	Engine     EngineSpec        `json:"engine"`
-	Components map[string]string `json:"components,omitempty"`
-	Storage    ClusterStorage    `json:"storage"`
-	ACME       model.ACMEConfig  `json:"acme"`
-	Domain     string            `json:"domain,omitempty"`
-	Revision   int64             `json:"cluster_revision"`
-	UpdatedAt  time.Time         `json:"updated_at"`
+	Ref        string                `json:"ref,omitempty"`
+	Engine     EngineSpec            `json:"engine"`
+	Components map[string]string     `json:"components,omitempty"`
+	Features   model.ClusterFeatures `json:"features"`
+	Storage    ClusterStorage        `json:"storage"`
+	ACME       model.ACMEConfig      `json:"acme"`
+	Domain     string                `json:"domain,omitempty"`
+	Source     model.AppSource       `json:"source,omitempty"`
+	Revision   int64                 `json:"cluster_revision"`
+	UpdatedAt  time.Time             `json:"updated_at"`
 }
 
 // NodeRecord holds a cluster node's persisted facts, public SSH host key,

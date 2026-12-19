@@ -273,6 +273,69 @@ func (b *Backend) ReconcileStorage(ctx context.Context, want model.StorageConfig
 	return causeIfEnded(ctx, b.reconcileStorage(ctx, want, tell))
 }
 
+type storageCredentialReader interface {
+	ExtractCredentials(sec *corev1.Secret) map[string]string
+}
+
+func (b *Backend) StorageCredentials(ctx context.Context, provider string) (map[string]string, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	creds, err := b.storageCredentials(ctx, provider)
+	return creds, causeIfEnded(ctx, err)
+}
+
+func (b *Backend) storageCredentials(ctx context.Context, provider string) (map[string]string, error) {
+	var drv storageDriver
+	for _, d := range b.storageDrivers() {
+		if d.Spec().Name == provider {
+			drv = d
+			break
+		}
+	}
+	if provider == "" || drv == nil {
+		return nil, fmt.Errorf("storage provider %q isn't supported", provider)
+	}
+	spec := drv.Spec()
+	if spec.BuiltIn || len(spec.Credentials) == 0 {
+		return nil, nil
+	}
+	plan, err := placeholderCSIPlan(drv)
+	if err != nil {
+		return nil, err
+	}
+	if plan.SecretName == "" {
+		return nil, nil
+	}
+	a, err := b.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sec, err := a.client.CoreV1().Secrets(plan.Namespace).Get(ctx, plan.SecretName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading %s storage credentials: %w", provider, err)
+	}
+	if sec.DeletionTimestamp != nil || !ownedByStorage(sec, provider) {
+		return nil, nil
+	}
+	if cr, ok := drv.(storageCredentialReader); ok {
+		return cr.ExtractCredentials(sec), nil
+	}
+	out := make(map[string]string, len(spec.Credentials))
+	for _, cs := range spec.Credentials {
+		if val := string(sec.Data[cs.Name]); val != "" {
+			out[cs.Name] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func (b *Backend) reconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error {
 	drivers := b.storageDrivers()
 	drvByName := make(map[string]storageDriver, len(drivers))

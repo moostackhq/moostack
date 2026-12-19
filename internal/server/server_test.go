@@ -44,7 +44,21 @@ func (f *fakeCluster) IsReservedScope(name string) bool {
 func (f *fakeCluster) ClusterState(context.Context) (model.ClusterState, error) {
 	return f.state, nil
 }
-func (f *fakeCluster) Check(model.App) error                         { return nil }
+func (f *fakeCluster) ReconcileACME(context.Context, model.ACMEConfig, []model.Node, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) ReconcileFeatures(context.Context, model.ClusterFeatures, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) ReconcileStorage(context.Context, model.StorageConfig, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) StorageCredentials(context.Context, string) (map[string]string, error) {
+	return nil, nil
+}
+func (f *fakeCluster) ServeConsoleAt(context.Context, string) error         { return nil }
+func (f *fakeCluster) ServeDefaultHostsUnder(context.Context, string) error { return nil }
+func (f *fakeCluster) Check(model.App) error                                { return nil }
 func (f *fakeCluster) CheckOnCluster(context.Context, model.App) error { return nil }
 func (f *fakeCluster) AppSecrets(context.Context, model.AppRef) (map[string]string, error) {
 	return map[string]string{}, nil

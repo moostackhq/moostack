@@ -33,6 +33,75 @@ type AppManager interface {
 	GetOperation(ctx context.Context, id string) (store.Operation, error)
 }
 
+type ClusterChangeView struct {
+	Kind    string
+	Section string
+	Target  string
+	Detail  string
+}
+
+type ClusterPlanView struct {
+	Ref             string
+	ClusterRevision int64
+	Empty           bool
+	RequiresSSH     bool
+	SSHReasons      []string
+	Changes         []ClusterChangeView
+	MissingSecrets  []string
+	Warnings        []string
+}
+
+type ClusterStorageProviderForm struct {
+	Name        string
+	Enabled     bool
+	Version     string
+	Options     map[string]string
+	SecretRefs  map[string]string
+	Credentials map[string]string // input only; omitted from snapshots
+	Backends    map[string]map[string]string
+}
+
+type ClusterConfigForm struct {
+	Ref                  string
+	ClusterRevision      int64
+	Domain               string
+	ACMEEmail            string
+	ACMEServer           string
+	ACMECA               string
+	MetricsServer        bool
+	MetricsServerVersion string
+	StorageDefault       string
+	StorageProviders     map[string]ClusterStorageProviderForm
+}
+
+type ClusterSnapshotView struct {
+	Ref                  string
+	ClusterRevision      int64
+	EngineType           string
+	EngineVersion        string
+	ServerVersion        string
+	ZotVersion           string
+	CertManagerVersion   string
+	Domain               string
+	ACME                 model.ACMEConfig
+	MetricsServer        bool
+	MetricsServerVersion string
+	StorageDefault       string
+	StorageProviders     map[string]ClusterStorageProviderForm
+	ProviderSpecs        []model.StorageProviderSpec
+	SecretPresent        map[string]bool
+	MetricsSupported     bool
+	HasPublicNode        bool
+}
+
+type ClusterManager interface {
+	ClusterSnapshot(ctx context.Context) (ClusterSnapshotView, error)
+	PlanCluster(ctx context.Context, form ClusterConfigForm) (ClusterPlanView, error)
+	ApplyCluster(ctx context.Context, form ClusterConfigForm) (store.Operation, error)
+	ExportCluster(ctx context.Context) ([]byte, error)
+	SubscribeOperation(ctx context.Context, id string, afterSeq int64) (<-chan store.OperationEvent, func(), error)
+}
+
 //go:generate npm ci
 //go:generate npm run build
 //go:embed templates static
@@ -45,6 +114,7 @@ type Console struct {
 	auth          *auth.Service
 	authenticator auth.Authenticator
 	apps          AppManager
+	cluster       ClusterManager
 	tokens        *tokens
 	sessions      *sessions
 	mux           *http.ServeMux
@@ -68,9 +138,16 @@ func newConsole(o orchestrator.Reader, a *auth.Service, apps AppManager) *Consol
 	if a != nil {
 		authenticator = a
 	}
-	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, apps: apps, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
+	var clusterMgr ClusterManager
+	if cm, ok := apps.(ClusterManager); ok {
+		clusterMgr = cm
+	}
+	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, apps: apps, cluster: clusterMgr, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
 	c.mux.Handle("GET /console", http.RedirectHandler("/console/", http.StatusPermanentRedirect))
 	c.mux.HandleFunc("GET /console/{$}", c.handleProjects)
+	c.mux.HandleFunc("GET /console/cluster", c.handleClusterPage)
+	c.mux.HandleFunc("POST /console/cluster", c.handleClusterPost)
+	c.mux.HandleFunc("GET /console/cluster/export", c.handleClusterExport)
 	c.mux.HandleFunc("GET /console/apps/new", c.handleAppNewPage)
 	c.mux.HandleFunc("POST /console/apps/new", c.handleAppNew)
 	c.mux.HandleFunc("GET /console/projects/{project}", c.handleProject)
@@ -83,6 +160,7 @@ func newConsole(o orchestrator.Reader, a *auth.Service, apps AppManager) *Consol
 	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}/export", c.handleAppExport)
 	c.mux.HandleFunc("POST /console/projects/{project}/{environment}/{app}/remove", c.handleAppRemove)
 	c.mux.HandleFunc("GET /console/operations/{id}", c.handleOperation)
+	c.mux.HandleFunc("GET /console/operations/{id}/events", c.handleOperationEvents)
 	c.mux.HandleFunc("GET /console/container", c.handleContainer)
 	c.mux.HandleFunc("GET /console/nodes", c.handleNodes)
 	c.mux.HandleFunc("GET /console/system", c.handleSystem)

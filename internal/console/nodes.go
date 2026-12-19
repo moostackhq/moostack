@@ -68,9 +68,10 @@ func (c *Console) handleNodes(w http.ResponseWriter, r *http.Request) {
 
 	render(w, http.StatusOK, "nodes.html", nodesPage{
 		shell: shell{
-			Title:   "Nodes",
-			Section: sectionNodes,
-			Drawer:  buildDrawer(envs, "", ""),
+			Title:            "Nodes",
+			Section:          sectionNodes,
+			Drawer:           buildDrawer(envs, "", ""),
+			CanManageCluster: c.cluster != nil,
 		},
 		Nodes: buildNodes(nodes),
 	})

@@ -79,6 +79,25 @@ func (s *stubCluster) Certificate(context.Context, model.AppRef, []string, func(
 func (s *stubCluster) Remove(context.Context, model.AppRef, func(orchestrator.Progress)) error {
 	return nil
 }
+func (s *stubCluster) ReconcileACME(_ context.Context, acme model.ACMEConfig, _ []model.Node, _ func(orchestrator.Progress)) error {
+	s.state.ACME = acme
+	return nil
+}
+func (s *stubCluster) ReconcileFeatures(_ context.Context, want model.ClusterFeatures, _ func(orchestrator.Progress)) error {
+	s.state.Features = want
+	return nil
+}
+func (s *stubCluster) ReconcileStorage(context.Context, model.StorageConfig, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) StorageCredentials(context.Context, string) (map[string]string, error) {
+	return nil, nil
+}
+func (s *stubCluster) ServeConsoleAt(context.Context, string) error { return nil }
+func (s *stubCluster) ServeDefaultHostsUnder(_ context.Context, domain string) error {
+	s.state.Domain = domain
+	return nil
+}
 func (s *stubCluster) Logs(ctx context.Context, app model.AppRef, o orchestrator.LogOptions, w io.Writer) error {
 	if s.logsFn != nil {
 		return s.logsFn(ctx, app, o, w)

@@ -4,20 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {{- if gt .RefreshSeconds 0}}
-<meta http-equiv="refresh" content="{{.RefreshSeconds}}">
+<noscript><meta http-equiv="refresh" content="{{.RefreshSeconds}}"></noscript>
 {{- end}}
 <title>{{.Title}} — Console</title>
 <link rel="stylesheet" href="/console/static/style.css">
 </head>
 <body>
 {{template "shell-top" .}}
-<main class="mx-auto max-w-3xl p-4 sm:p-6">
+<main class="mx-auto max-w-3xl p-4 sm:p-6" id="operation-root" data-op-id="{{.Operation.ID}}" data-running="{{if eq .Operation.Status "running"}}true{{else}}false{{end}}">
 {{template "breadcrumbs" .Breadcrumbs}}
 <h1 class="text-2xl font-bold mb-4">Operation {{.Operation.ID}}</h1>
 <div class="card bg-base-200 border border-base-300 mb-6">
 <div class="card-body p-4 space-y-2">
 <div class="flex items-center justify-between">
 <span class="font-mono text-sm">{{.Operation.Kind}}</span>
+<span id="op-status">
 {{- if eq .Operation.Status "succeeded"}}
 <span class="badge badge-success badge-soft">✓ succeeded</span>
 {{- else if eq .Operation.Status "failed"}}
@@ -27,25 +28,26 @@
 {{- else}}
 <span class="badge badge-info badge-soft">running…</span>
 {{- end}}
+</span>
 </div>
 {{- if .Operation.Error}}
 <p role="alert" class="alert alert-error mt-2">{{.Operation.Error}}</p>
 {{- end}}
-{{- if .Operation.Stages}}
 <div class="overflow-x-auto mt-3">
 <table class="table table-sm">
 <thead><tr><th>Stage</th><th>Target</th><th>Status</th></tr></thead>
-<tbody>
+<tbody id="op-stages">
 {{- range .Operation.Stages}}
-<tr><td>{{.Name}}</td><td>{{.Target}}</td><td>{{.Status}}</td></tr>
+<tr data-stage="{{.Name}}::{{.Target}}"><td>{{.Name}}</td><td>{{.Target}}</td><td>{{.Status}}</td></tr>
 {{- end}}
 </tbody>
 </table>
 </div>
-{{- end}}
+<div id="op-live-log" class="text-sm font-mono space-y-1 text-base-content/80"></div>
 </div>
 </div>
 <a href="{{.BackHref}}" class="btn btn-primary btn-sm">{{.BackLabel}}</a>
 </main>
+<script src="/console/static/operation.js" defer></script>
 </body>
 </html>

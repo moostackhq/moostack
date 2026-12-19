@@ -137,6 +137,8 @@ func kindToResource(kind string) string {
 		return "statefulsets"
 	case "DaemonSet":
 		return "daemonsets"
+	case "NetworkPolicy":
+		return "networkpolicies"
 	case "ClusterRole":
 		return "clusterroles"
 	case "ClusterRoleBinding":

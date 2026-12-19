@@ -1,0 +1,771 @@
+package server_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/moostackhq/moostack/internal/auth"
+	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
+	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
+	"github.com/moostackhq/moostack/internal/server"
+	"github.com/moostackhq/moostack/internal/store"
+	"github.com/moostackhq/moostack/internal/store/sqlite"
+)
+
+func testBlockProviderSpec() model.StorageProviderSpec {
+	return model.StorageProviderSpec{
+		Name:      "block",
+		BuiltIn:   false,
+		Versioned: true,
+		ProviderOptions: []model.StorageOptionSpec{
+			{Name: "endpoint", Kind: model.StorageOptionURL},
+		},
+		BackendOptions: []model.StorageOptionSpec{
+			{Name: "fs", Kind: model.StorageOptionEnum, Default: "ext4", Allowed: []string{"ext4", "xfs"}},
+		},
+		Credentials: []model.StorageCredentialSpec{
+			{Name: "token", DefaultSecretKey: "BLOCK_TOKEN", Required: true, Prompt: "Block API token"},
+		},
+	}
+}
+
+func newClusterTestServer(t testing.TB) (*orchestratortest.Fake, *sqlite.Store, *httptest.Server, string) {
+	t.Helper()
+	defs := defaults.Load()
+	orch := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			MetricsServer: true,
+			StorageProviders: []model.StorageProviderSpec{
+				{Name: "local", BuiltIn: true},
+				testBlockProviderSpec(),
+			},
+		},
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+		PublicAddress:  netip.MustParseAddr("192.0.2.10"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "node2",
+		ControlPlane:   false,
+		PrivateAddress: netip.MustParseAddr("10.0.0.11"),
+		Architecture:   "arm64",
+		MemoryMiB:      2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.RunConsole(t.Context(), model.ConsoleSpec{
+		Version: defs.Components.Server,
+		Image:   "ghcr.io/moostackhq/server:" + defs.Components.Server,
+	}, []netip.Addr{netip.MustParseAddr("10.0.0.10")}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "cluster.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Now().UTC()
+	if _, err := st.PutClusterState(t.Context(), store.ClusterRecord{
+		Ref: "prod",
+		Engine: store.EngineSpec{
+			Type:    defs.Engine.Type,
+			Version: defs.Engine.Version,
+		},
+		Components: map[string]string{
+			"server":       defs.Components.Server,
+			"zot":          defs.Components.Zot,
+			"cert_manager": defs.Components.CertManager,
+		},
+		UpdatedAt: now,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "node1",
+		ControlPlane:   true,
+		Target:         "root@h1",
+		PrivateAddress: "10.0.0.10",
+		PublicAddress:  "192.0.2.10",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+		Status:         store.NodeStatusActive,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "node2",
+		ControlPlane:   false,
+		Target:         "",
+		PrivateAddress: "10.0.0.11",
+		Architecture:   "arm64",
+		MemoryMiB:      2048,
+		Status:         store.NodeStatusActive,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := server.NewServiceWithOptions(orch, st, "boot-cluster-test")
+	authSvc := auth.New(st)
+	tok, _, err := authSvc.CreateAPIToken(t.Context(), "test-cli", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
+	})
+	return orch, st, ts, tok
+}
+
+func apiJSON(t *testing.T, ts *httptest.Server, tok, method, path string, body any, dst any) int {
+	t.Helper()
+	resp := doAPIJSON(t, ts, tok, method, path, body)
+	defer resp.Body.Close()
+	if dst != nil {
+		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+			t.Fatalf("decode %s %s (status %d): %v", method, path, resp.StatusCode, err)
+		}
+	}
+	return resp.StatusCode
+}
+
+func collectSSEEvents(t *testing.T, ts *httptest.Server, tok, opID string) []store.OperationEvent {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/operations/"+opID+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+	}
+	var (
+		out      []store.OperationEvent
+		evType   string
+		dataLine []string
+	)
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			if evType != "" || len(dataLine) > 0 {
+				out = append(out, store.OperationEvent{
+					OperationID: opID,
+					Type:        evType,
+					PayloadJSON: strings.Join(dataLine, "\n"),
+				})
+				evType = ""
+				dataLine = nil
+			}
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "event: "); ok {
+			evType = v
+		} else if v, ok := strings.CutPrefix(line, "data: "); ok {
+			dataLine = append(dataLine, v)
+		}
+	}
+	if len(out) == 0 {
+		t.Fatalf("no SSE events received for %s", opID)
+	}
+	return out
+}
+
+func TestClusterPlanApplyExportRoundTripAndSecrets(t *testing.T) {
+	t.Parallel()
+	orch, _, ts, tok := newClusterTestServer(t)
+	defs := defaults.Load()
+
+	wantSpec := server.ClusterDesiredSpec{
+		Ref: "prod",
+		Engine: store.EngineSpec{
+			Type:    defs.Engine.Type,
+			Version: defs.Engine.Version,
+		},
+		Domain: "c1.example.com",
+		ACME:   model.ACMEConfig{Email: "ops@example.com"},
+		Features: model.ClusterFeatures{
+			MetricsServer: true,
+		},
+		Storage: server.ClusterStorageSpec{
+			Default: "block",
+			Providers: map[string]server.ClusterStorageProviderSpec{
+				"block": {
+					Version: "v2.25.0",
+					Values: map[string]string{
+						"token": "${secrets.BLOCK_TOKEN}",
+						"fs":    "xfs",
+					},
+				},
+			},
+		},
+		Components: server.ClusterComponentsSpec{
+			MetricsServer: "v0.8.1",
+		},
+	}
+
+	var missingPlan server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{
+		Spec: wantSpec,
+	}, &missingPlan); status != http.StatusOK {
+		t.Fatalf("plan missing secret status = %d, want 200", status)
+	}
+	if len(missingPlan.MissingSecrets) != 1 || missingPlan.MissingSecrets[0] != "BLOCK_TOKEN" {
+		t.Fatalf("MissingSecrets = %v, want [BLOCK_TOKEN]", missingPlan.MissingSecrets)
+	}
+
+	tok1Hash := model.StorageSecretHash(map[string]string{"token": "tok-console-1"})
+	var planResp server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{
+		Spec:                wantSpec,
+		StorageSecretHashes: map[string]string{"block": tok1Hash},
+	}, &planResp); status != http.StatusOK {
+		t.Fatalf("plan status = %d, want 200", status)
+	}
+	if planResp.Empty || planResp.ClusterRevision != 1 || len(planResp.MissingSecrets) != 0 {
+		t.Fatalf("plan = %+v, want non-empty rev=1 no missing secrets", planResp)
+	}
+
+	var staleErr server.APIError
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    wantSpec,
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: 0,
+		StorageCredentials:      map[string]map[string]string{"block": {"token": "tok-console-1"}},
+	}, &staleErr); status != http.StatusConflict || staleErr.Code != "cluster_revision_mismatch" {
+		t.Fatalf("stale apply = %d %+v, want 409 cluster_revision_mismatch", status, staleErr)
+	}
+
+	var op store.Operation
+	applyReq := server.ClusterApplyRequest{
+		Spec:                    wantSpec,
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: planResp.ClusterRevision,
+		IdempotencyKey:          "idem-cluster-1",
+		StorageCredentials:      map[string]map[string]string{"block": {"token": "tok-console-1"}},
+	}
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", applyReq, &op); status != http.StatusAccepted {
+		t.Fatalf("apply status = %d, want 202", status)
+	}
+	var dedupOp store.Operation
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", applyReq, &dedupOp); status != http.StatusOK || dedupOp.ID != op.ID {
+		t.Fatalf("dedup apply = %d %+v, want 200 same op %s", status, dedupOp, op.ID)
+	}
+
+	events := collectSSEEvents(t, ts, tok, op.ID)
+	last := events[len(events)-1]
+	if last.Type != "done" {
+		t.Fatalf("cluster apply final SSE event = %+v, want done", last)
+	}
+
+	live, err := orch.ClusterState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Domain != "c1.example.com" || live.ACME.Email != "ops@example.com" || !live.Features.MetricsServer || live.Features.MetricsServerVersion != "v0.8.1" {
+		t.Fatalf("live ClusterState = %+v", live)
+	}
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/cluster/export", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("export status = %d, want 200", resp.StatusCode)
+	}
+	var exportBuf strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			exportBuf.Write(buf[:n])
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	exportedYAML := exportBuf.String()
+	if strings.Contains(exportedYAML, "tok-console-1") {
+		t.Fatalf("cluster export leaked plaintext secret:\n%s", exportedYAML)
+	}
+	if !strings.Contains(exportedYAML, "${secrets.BLOCK_TOKEN}") {
+		t.Fatalf("cluster export missing secret reference:\n%s", exportedYAML)
+	}
+	parsed, err := clusterdir.ParseCluster([]byte(exportedYAML))
+	if err != nil {
+		t.Fatalf("ParseCluster(exported): %v\n%s", err, exportedYAML)
+	}
+	if parsed.Nodes["node1"].Target != "root@h1" || !parsed.Nodes["node1"].ControlPlane {
+		t.Fatalf("exported node1 = %+v, want target=root@h1 control_plane=true", parsed.Nodes["node1"])
+	}
+	if parsed.Nodes["node2"].Target != "" || parsed.Nodes["node2"].ControlPlane {
+		t.Fatalf("exported UI-enrolled node2 = %+v, want empty target and worker role", parsed.Nodes["node2"])
+	}
+
+	var rtPlan server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{
+		Spec: server.ClusterDesiredSpecFromCluster(parsed),
+	}, &rtPlan); status != http.StatusOK {
+		t.Fatalf("round-trip plan status = %d, want 200", status)
+	}
+	if !rtPlan.Empty || len(rtPlan.Changes) != 0 || len(rtPlan.MissingSecrets) != 0 {
+		t.Fatalf("round-trip plan not empty: %+v", rtPlan)
+	}
+
+	staleHash := model.StorageSecretHash(map[string]string{"token": "older-local-token"})
+	var conflictPlan server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{
+		Spec:                server.ClusterDesiredSpecFromCluster(parsed),
+		StorageSecretHashes: map[string]string{"block": staleHash},
+	}, &conflictPlan); status != http.StatusOK {
+		t.Fatalf("conflict plan status = %d, want 200", status)
+	}
+	if conflictPlan.Empty || conflictPlan.ExistingSource != model.AppSourceConsole || conflictPlan.Storage == nil || len(conflictPlan.Storage.Providers) != 1 || !conflictPlan.Storage.Providers[0].CredentialsChanged {
+		t.Fatalf("conflict plan did not surface rotated credential diff: %+v", conflictPlan)
+	}
+
+	orch.VerifyStorageCredentials = func(_ context.Context, cfg model.StorageProvider) error {
+		if cfg.Credentials["token"] == "bad-token" {
+			return errors.New("provider API rejected token (HTTP 401)")
+		}
+		return nil
+	}
+	var badOp store.Operation
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    server.ClusterDesiredSpecFromCluster(parsed),
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: rtPlan.ClusterRevision,
+		StorageCredentials:      map[string]map[string]string{"block": {"token": "bad-token"}},
+	}, &badOp); status != http.StatusAccepted {
+		t.Fatalf("bad cred apply status = %d, want 202", status)
+	}
+	badEvents := collectSSEEvents(t, ts, tok, badOp.ID)
+	if badEvents[len(badEvents)-1].Type != "error" {
+		t.Fatalf("bad cred apply final event = %+v, want error", badEvents[len(badEvents)-1])
+	}
+	stillCreds, err := orch.StorageCredentials(t.Context(), "block")
+	if err != nil || stillCreds["token"] != "tok-console-1" {
+		t.Fatalf("working credentials overwritten after VerifyCredentials failure: creds=%v err=%v", stillCreds, err)
+	}
+}
+
+func TestClusterImmutableComponentsAndServerUpgradeBoundary(t *testing.T) {
+	t.Parallel()
+	_, _, ts, tok := newClusterTestServer(t)
+	defs := defaults.Load()
+
+	base := server.ClusterDesiredSpec{
+		Ref:    "prod",
+		Engine: store.EngineSpec{Type: defs.Engine.Type, Version: defs.Engine.Version},
+	}
+
+	badEngine := base
+	badEngine.Engine.Version = "v9.9.9"
+	var apiErr server.APIError
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: badEngine}, &apiErr); status != http.StatusBadRequest {
+		t.Fatalf("engine change plan = %d %+v, want 400", status, apiErr)
+	}
+
+	badZot := base
+	badZot.Components.Zot = "v9.9.9"
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: badZot}, &apiErr); status != http.StatusBadRequest {
+		t.Fatalf("zot change plan = %d %+v, want 400", status, apiErr)
+	}
+
+	badCM := base
+	badCM.Components.CertManager = "v9.9.9"
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: badCM}, &apiErr); status != http.StatusBadRequest {
+		t.Fatalf("cert_manager change plan = %d %+v, want 400", status, apiErr)
+	}
+
+	srvUpgrade := base
+	srvUpgrade.Components.Server = "v9.9.9"
+	var srvPlan server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: srvUpgrade}, &srvPlan); status != http.StatusOK {
+		t.Fatalf("server upgrade plan = %d, want 200", status)
+	}
+	if !srvPlan.RequiresSSH || len(srvPlan.SSHReasons) == 0 {
+		t.Fatalf("server upgrade plan = %+v, want RequiresSSH=true", srvPlan)
+	}
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    srvUpgrade,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: srvPlan.ClusterRevision,
+	}, &apiErr); status != http.StatusBadRequest || !strings.Contains(apiErr.Message, "SSH") {
+		t.Fatalf("server upgrade apply = %d %+v, want 400 mentioning SSH", status, apiErr)
+	}
+}
+
+func TestClusterApplyPartialFailureCheckpointsCompletedStages(t *testing.T) {
+	t.Parallel()
+	orch, st, ts, tok := newClusterTestServer(t)
+	defs := defaults.Load()
+
+	orch.Fail("ServeConsoleAt", errors.New("simulated domain routing failure"))
+
+	spec := server.ClusterDesiredSpec{
+		Ref:      "prod",
+		Engine:   store.EngineSpec{Type: defs.Engine.Type, Version: defs.Engine.Version},
+		Domain:   "fail.example.com",
+		ACME:     model.ACMEConfig{Email: "checkpoint@example.com"},
+		Features: model.ClusterFeatures{MetricsServer: true},
+	}
+	var op store.Operation
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    spec,
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: 1,
+	}, &op); status != http.StatusAccepted {
+		t.Fatalf("partial apply status = %d, want 202", status)
+	}
+	evs := collectSSEEvents(t, ts, tok, op.ID)
+	if evs[len(evs)-1].Type != "error" {
+		t.Fatalf("expected error event, got %+v", evs[len(evs)-1])
+	}
+
+	rec, err := st.GetClusterState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.ACME.Email != "checkpoint@example.com" || !rec.Features.MetricsServer || rec.Domain != "" {
+		t.Fatalf("SQLite checkpoint mismatch after partial failure: %+v", rec)
+	}
+	if rec.Revision <= 1 {
+		t.Fatalf("expected revision to advance on checkpointed stages, got %d", rec.Revision)
+	}
+
+	orch.Fail("ServeConsoleAt", nil)
+	var retryPlan server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: spec}, &retryPlan); status != http.StatusOK {
+		t.Fatalf("retry plan status = %d", status)
+	}
+	if retryPlan.ACME != nil || retryPlan.Features != nil || retryPlan.Domain == nil {
+		t.Fatalf("retry plan should only have Domain left, got: %+v", retryPlan)
+	}
+	var retryOp store.Operation
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    spec,
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: retryPlan.ClusterRevision,
+	}, &retryOp); status != http.StatusAccepted {
+		t.Fatalf("retry apply status = %d", status)
+	}
+	retryEvs := collectSSEEvents(t, ts, tok, retryOp.ID)
+	if retryEvs[len(retryEvs)-1].Type != "done" {
+		t.Fatalf("retry apply failed: %+v", retryEvs[len(retryEvs)-1])
+	}
+	var resPayload server.ClusterApplyResult
+	for _, ev := range retryEvs {
+		if ev.Type == "result" {
+			_ = json.Unmarshal([]byte(ev.PayloadJSON), &resPayload)
+		}
+	}
+	if resPayload.ClusterRevision <= retryPlan.ClusterRevision {
+		t.Fatalf("retry result revision = %d, want > %d", resPayload.ClusterRevision, retryPlan.ClusterRevision)
+	}
+}
+
+func TestClusterUnseededImmutableComponentsAndPrivateOnlyACMEPlan(t *testing.T) {
+	orch := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{MetricsServer: true},
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "unseeded.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := server.NewServiceWithOptions(orch, st, "boot-unseeded")
+	t.Cleanup(func() { svc.Shutdown(context.Background()) })
+
+	if _, err := svc.PlanCluster(t.Context(), server.ClusterPlanRequest{
+		Spec: server.ClusterDesiredSpec{
+			Components: server.ClusterComponentsSpec{Zot: "v9.9.9"},
+		},
+	}); err == nil || !strings.Contains(err.Error(), "component zot cannot be changed in place") {
+		t.Fatalf("unseeded zot mutation err = %v, want immutable refusal", err)
+	}
+	if _, err := svc.PlanCluster(t.Context(), server.ClusterPlanRequest{
+		Spec: server.ClusterDesiredSpec{
+			Components: server.ClusterComponentsSpec{CertManager: "v9.9.9"},
+		},
+	}); err == nil || !strings.Contains(err.Error(), "component cert_manager cannot be changed in place") {
+		t.Fatalf("unseeded cert_manager mutation err = %v, want immutable refusal", err)
+	}
+
+	plan, err := svc.PlanCluster(t.Context(), server.ClusterPlanRequest{
+		Spec: server.ClusterDesiredSpec{
+			ACME: model.ACMEConfig{Email: "private-first@example.com"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("private-only unseeded PlanCluster: %v", err)
+	}
+	if plan.Empty || plan.ACME == nil || !plan.ACME.PrivateOnly || plan.ACME.To.Email != "private-first@example.com" {
+		t.Fatalf("private-only unseeded plan = %+v, want PrivateOnly ACME plan", plan)
+	}
+}
+
+func TestClusterDomainRollbackValidationRedactionAndConcurrentLock(t *testing.T) {
+	t.Parallel()
+	orch, st, ts, tok := newClusterTestServer(t)
+	defs := defaults.Load()
+
+	base := server.ClusterDesiredSpec{
+		Ref:    "prod",
+		Engine: store.EngineSpec{Type: defs.Engine.Type, Version: defs.Engine.Version},
+	}
+
+	var apiErr server.APIError
+	badRef := base
+	badRef.Ref = "other-cluster"
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: badRef}, &apiErr); status != http.StatusBadRequest {
+		t.Fatalf("cluster ref rename = %d %+v, want 400", status, apiErr)
+	}
+	badNode := base
+	badNode.Nodes = map[string]server.ClusterNodeSpec{"BAD_NODE": {Target: "root@h1"}}
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: badNode}, &apiErr); status != http.StatusBadRequest {
+		t.Fatalf("malformed node name = %d %+v, want 400", status, apiErr)
+	}
+
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "node-pending",
+		ControlPlane:   false,
+		Target:         "root@pending",
+		PrivateAddress: "10.0.0.99",
+		Status:         store.NodeStatusPendingUninstall,
+		CreatedAt:      time.Now().UTC(),
+		UpdatedAt:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingSpec := base
+	pendingSpec.Nodes = map[string]server.ClusterNodeSpec{
+		"node1":        {Target: "root@h1", ControlPlane: true},
+		"node2":        {ControlPlane: false},
+		"node-pending": {Target: "root@pending", ControlPlane: false},
+	}
+	var pendingPlan server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: pendingSpec}, &pendingPlan); status != http.StatusOK {
+		t.Fatalf("pending-uninstall node plan = %d", status)
+	}
+	if !pendingPlan.RequiresSSH {
+		t.Fatalf("declaring a PendingUninstall node absent from live cluster should require SSH, got %+v", pendingPlan)
+	}
+
+	orch.Fail("ClusterState", errors.New("secret-internal-backend-detail-12345"))
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: base}, &apiErr); status != http.StatusBadGateway {
+		t.Fatalf("plan backend error = %d %+v, want 502", status, apiErr)
+	}
+	if strings.Contains(apiErr.Message, "secret-internal-backend-detail-12345") {
+		t.Fatalf("plan 502 leaked internal error: %q", apiErr.Message)
+	}
+	expReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/cluster/export", nil)
+	expReq.Header.Set("Authorization", "Bearer "+tok)
+	expResp, err := ts.Client().Do(expReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expErr server.APIError
+	_ = json.NewDecoder(expResp.Body).Decode(&expErr)
+	expResp.Body.Close()
+	if expResp.StatusCode != http.StatusBadGateway || strings.Contains(expErr.Message, "secret-internal-backend-detail-12345") {
+		t.Fatalf("export 502 = %d %+v, want 502 redacted", expResp.StatusCode, expErr)
+	}
+	orch.Fail("ClusterState", nil)
+
+	orch.Fail("ServeDefaultHostsUnder", errors.New("default host sync failed"))
+	domSpec := base
+	domSpec.Domain = "rollback.example.com"
+	var op store.Operation
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    domSpec,
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: 1,
+	}, &op); status != http.StatusAccepted {
+		t.Fatalf("rollback apply status = %d, want 202", status)
+	}
+	evs := collectSSEEvents(t, ts, tok, op.ID)
+	if evs[len(evs)-1].Type != "error" {
+		t.Fatalf("expected error event on ServeDefaultHostsUnder failure, got %+v", evs[len(evs)-1])
+	}
+	rec, err := st.GetClusterState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Domain != "" {
+		t.Fatalf("SQLite domain persisted after ServeDefaultHostsUnder failure: %q", rec.Domain)
+	}
+	liveAfter, err := orch.ClusterState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if liveAfter.Domain != "" {
+		t.Fatalf("live console domain was not rolled back after ServeDefaultHostsUnder failure: %q", liveAfter.Domain)
+	}
+	orch.Fail("ServeDefaultHostsUnder", nil)
+
+	if err := orch.ServeConsoleAt(t.Context(), "split.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	splitSpec := base
+	splitSpec.Domain = "split.example.com"
+	var splitPlan server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: splitSpec}, &splitPlan); status != http.StatusOK {
+		t.Fatalf("split-brain plan status = %d", status)
+	}
+	if splitPlan.Empty || splitPlan.Domain == nil {
+		t.Fatalf("split-brain plan should heal stored vs live mismatch, got %+v", splitPlan)
+	}
+
+	if err := orch.RunConsole(t.Context(), model.ConsoleSpec{
+		Version: "v0.9.0",
+		Image:   "ghcr.io/moostackhq/server:v0.9.0",
+	}, []netip.Addr{netip.MustParseAddr("10.0.0.10")}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	staleSrvSpec := base
+	staleSrvSpec.Components.Server = defs.Components.Server
+	var livePlan server.ClusterPlanResponse
+	if status := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: staleSrvSpec}, &livePlan); status != http.StatusOK {
+		t.Fatalf("live version precedence plan = %d", status)
+	}
+	if !livePlan.RequiresSSH {
+		t.Fatalf("expected live Console.Version v0.9.0 to beat stale SQLite %s and trigger RequiresSSH", defs.Components.Server)
+	}
+
+	unblock := make(chan struct{})
+	started := make(chan struct{}, 1)
+	bCl := &blockingACMECluster{Fake: orch, started: started, unblock: unblock}
+	bSvc := server.NewServiceWithOptions(bCl, st, "boot-race-test")
+	bAuth := auth.New(st)
+	bSrv := server.New(bSvc, bAuth)
+	bTS := httptest.NewServer(bSrv)
+	t.Cleanup(func() {
+		bTS.Close()
+		bSvc.Shutdown(context.Background())
+		bSrv.Wait()
+	})
+	raceSpec := base
+	raceSpec.ACME = model.ACMEConfig{Email: "race@example.com"}
+	var raceOp store.Operation
+	if status := apiJSON(t, bTS, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    raceSpec,
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: splitPlan.ClusterRevision,
+	}, &raceOp); status != http.StatusAccepted {
+		t.Fatalf("first concurrent apply = %d, want 202", status)
+	}
+	<-started
+	var (
+		wg          sync.WaitGroup
+		contenderSt int
+		contenderEr server.APIError
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		contenderSt = apiJSON(t, bTS, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+			Spec:                    raceSpec,
+			Source:                  model.AppSourceConsole,
+			ExpectedClusterRevision: splitPlan.ClusterRevision,
+		}, &contenderEr)
+	}()
+	wg.Wait()
+	close(unblock)
+	if contenderSt != http.StatusConflict || contenderEr.Code != "lock_held" {
+		t.Fatalf("concurrent contender = %d %+v, want 409 lock_held", contenderSt, contenderEr)
+	}
+	raceEvs := collectSSEEvents(t, bTS, tok, raceOp.ID)
+	if raceEvs[len(raceEvs)-1].Type != "done" {
+		t.Fatalf("holder op failed: %+v", raceEvs[len(raceEvs)-1])
+	}
+}
+
+type blockingACMECluster struct {
+	*orchestratortest.Fake
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (b *blockingACMECluster) ReconcileACME(ctx context.Context, acme model.ACMEConfig, nodes []model.Node, progress func(orchestrator.Progress)) error {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.unblock:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.Fake.ReconcileACME(ctx, acme, nodes, progress)
+}
+
+func FuzzClusterPlanAPI(f *testing.F) {
+	f.Add([]byte(`{"spec":{"domain":"a.example.com"}}`))
+	f.Add([]byte(`{"spec":{"ref":"../bad","nodes":{"n1":{"target":"root@h1"}}}}`))
+	f.Add([]byte(`{`))
+	f.Add([]byte(`{"spec":{"storage":{"default":"local","providers":{"local":{"values":{"a":"b"}}}}}}`))
+
+	_, _, ts, tok := newClusterTestServer(f)
+	f.Fuzz(func(t *testing.T, body []byte) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/cluster/plan", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			t.Fatalf("POST /api/v1/cluster/plan returned %d for payload %q", resp.StatusCode, string(body))
+		}
+	})
+}

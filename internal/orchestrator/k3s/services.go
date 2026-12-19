@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -734,6 +735,9 @@ func (a *api) reconcileAppNetworkPolicies(ctx context.Context, added model.Node,
 	if err != nil {
 		return err
 	}
+	if err := a.reconcileServerNetworkPolicyNodes(ctx, nodeIPs); err != nil {
+		return err
+	}
 	apps, err := a.appNamespaces(ctx)
 	if err != nil {
 		return err
@@ -809,8 +813,59 @@ const (
 	consoleStateRead    = 5 * time.Second
 )
 
-func systemObjects(controlPlane netip.Addr) string {
+func (a *api) reconcileServerNetworkPolicyNodes(ctx context.Context, nodeIPs []netip.Addr) error {
+	existing, err := a.client.NetworkingV1().NetworkPolicies(systemNamespace).Get(ctx, consoleName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading server network policy: %w", err)
+	}
+	if existing == nil || existing.DeletionTimestamp != nil {
+		return nil
+	}
+	var cpAddrs []netip.Addr
+	var registryCP netip.Addr
+	for _, rule := range existing.Spec.Egress {
+		hasAPI := false
+		hasReg := false
+		for _, port := range rule.Ports {
+			if port.Port == nil {
+				continue
+			}
+			switch port.Port.IntVal {
+			case 6443:
+				hasAPI = true
+			case defaultRegistryPort:
+				hasReg = true
+			}
+		}
+		if !hasAPI && !hasReg {
+			continue
+		}
+		for _, peer := range rule.To {
+			if peer.IPBlock == nil || peer.IPBlock.CIDR == "0.0.0.0/0" {
+				continue
+			}
+			pfx, perr := netip.ParsePrefix(peer.IPBlock.CIDR)
+			if perr != nil || !pfx.Addr().Is4() || pfx.Bits() != 32 {
+				continue
+			}
+			if hasAPI {
+				cpAddrs = append(cpAddrs, pfx.Addr())
+			}
+			if hasReg {
+				registryCP = pfx.Addr()
+			}
+		}
+	}
+	np := serverNetworkPolicyObject(cpAddrs, registryCP, nodeIPs...)
+	return a.objects().put(ctx, np, putOptions{check: refuseClusterTerminating})
+}
+
+func systemObjects(controlPlane netip.Addr, extraExcluded ...netip.Addr) string {
 	apiserverRule := ""
+	excludedSet := map[string]struct{}{}
 	if cp := controlPlane.Unmap(); cp.Is4() {
 		apiserverRule = fmt.Sprintf(`    - to:
         - ipBlock:
@@ -821,7 +876,18 @@ func systemObjects(controlPlane netip.Addr) string {
         - protocol: TCP
           port: %d
 `, cp.String(), defaultRegistryPort)
+		excludedSet[cp.String()+"/32"] = struct{}{}
 	}
+	for _, raw := range extraExcluded {
+		if u := raw.Unmap(); u.Is4() {
+			excludedSet[u.String()+"/32"] = struct{}{}
+		}
+	}
+	var cpExceptBuf strings.Builder
+	for _, cidr := range slices.Sorted(maps.Keys(excludedSet)) {
+		fmt.Fprintf(&cpExceptBuf, "              - %s\n", cidr)
+	}
+	cpExcept := cpExceptBuf.String()
 	sysNSLabels := yamlMap(4, systemNamespaceLabels())
 	sysLabels := yamlMap(4, systemLabels(partSystem))
 	conLabels := yamlMap(4, systemLabels(partConsole))
@@ -887,9 +953,8 @@ metadata:
               - 10.42.0.0/16
               - 10.43.0.0/16
               - 169.254.0.0/16
-      ports:
+%[14]s      ports:
         - protocol: TCP
-          port: 443
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -911,10 +976,10 @@ metadata:
 %[9]s      ports:
         - protocol: TCP
           port: 8089
-`, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName, sysNSLabels)
+`, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName, sysNSLabels, cpExcept)
 }
 
-func serverNetworkPolicyObject(addresses []netip.Addr, registryCP netip.Addr) *unstructured.Unstructured {
+func serverNetworkPolicyObject(addresses []netip.Addr, registryCP netip.Addr, extraExcluded ...netip.Addr) *unstructured.Unstructured {
 	egress := []any{
 		map[string]any{
 			"to": []any{
@@ -960,17 +1025,33 @@ func serverNetworkPolicyObject(addresses []netip.Addr, registryCP netip.Addr) *u
 			},
 		})
 	}
+	except := []any{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16"}
+	excludedSet := map[string]struct{}{}
+	for cp := range seen {
+		excludedSet[cp.String()+"/32"] = struct{}{}
+	}
+	if regAddr.Is4() {
+		excludedSet[regAddr.String()+"/32"] = struct{}{}
+	}
+	for _, raw := range extraExcluded {
+		if u := raw.Unmap(); u.Is4() {
+			excludedSet[u.String()+"/32"] = struct{}{}
+		}
+	}
+	for _, cidr := range slices.Sorted(maps.Keys(excludedSet)) {
+		except = append(except, cidr)
+	}
 	egress = append(egress, map[string]any{
 		"to": []any{
 			map[string]any{
 				"ipBlock": map[string]any{
 					"cidr":   "0.0.0.0/0",
-					"except": []any{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16"},
+					"except": except,
 				},
 			},
 		},
 		"ports": []any{
-			map[string]any{"protocol": "TCP", "port": int64(443)},
+			map[string]any{"protocol": "TCP"},
 		},
 	})
 	return &unstructured.Unstructured{Object: map[string]any{
@@ -1335,7 +1416,11 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 			}
 		}
 	}
-	netpol := serverNetworkPolicyObject(policyAddrs, cpPriv)
+	nodeIPs, err := a.nodeAddresses(ctx, model.Node{}, "")
+	if err != nil {
+		return fmt.Errorf("applying the console's objects: %w", err)
+	}
+	netpol := serverNetworkPolicyObject(policyAddrs, cpPriv, nodeIPs...)
 	rec := a.objects()
 	if err := ensureSystemNamespacePSALabels(ctx, a); err != nil {
 		return fmt.Errorf("applying the console's objects: %w", err)

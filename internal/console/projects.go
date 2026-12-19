@@ -64,9 +64,10 @@ func (c *Console) handleProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	render(w, http.StatusOK, "projects.html", projectsPage{
 		shell: shell{
-			Title:   "Projects",
-			Section: sectionProjects,
-			Drawer:  buildDrawer(refs, "", ""),
+			Title:            "Projects",
+			Section:          sectionProjects,
+			Drawer:           buildDrawer(refs, "", ""),
+			CanManageCluster: c.cluster != nil,
 		},
 		Projects:      projects,
 		CanManageApps: c.apps != nil,
@@ -91,10 +92,11 @@ func (c *Console) handleProject(w http.ResponseWriter, r *http.Request) {
 	}
 	render(w, http.StatusOK, "project.html", projectPage{
 		shell: shell{
-			Title:         name,
-			Section:       sectionProjects,
-			ActiveProject: name,
-			Drawer:        buildDrawer(refs, name, ""),
+			Title:            name,
+			Section:          sectionProjects,
+			ActiveProject:    name,
+			Drawer:           buildDrawer(refs, name, ""),
+			CanManageCluster: c.cluster != nil,
 			Breadcrumbs: []breadcrumb{
 				{Label: "Projects", Href: "/console/"},
 				{Label: name},
@@ -128,6 +130,7 @@ func (c *Console) handleEnvironment(w http.ResponseWriter, r *http.Request) {
 			ActiveProject:     projectName,
 			ActiveEnvironment: envName,
 			Drawer:            buildDrawer(refs, projectName, envName),
+			CanManageCluster:  c.cluster != nil,
 			Breadcrumbs: []breadcrumb{
 				{Label: "Projects", Href: "/console/"},
 				{Label: projectName, Href: projectHref(projectName)},

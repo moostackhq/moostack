@@ -16,6 +16,9 @@
 <li class="menu-title text-base-content/70">Cluster</li>
 <li><a href="/console/"{{if .ProjectsActive}} aria-current="page"{{end}}>Projects</a></li>
 <li><a href="/console/nodes"{{if .NodesActive}} aria-current="page"{{end}}>Nodes</a></li>
+{{- if .CanManageCluster}}
+<li><a href="/console/cluster"{{if .ClusterActive}} aria-current="page"{{end}}>Cluster</a></li>
+{{- end}}
 <li><a href="/console/system"{{if .SystemActive}} aria-current="page"{{end}}>System</a></li>
 </ul>
 {{- if .Drawer}}

@@ -232,6 +232,10 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		"ReconcileStorage": func(f *orchestratortest.Fake) error {
 			return f.ReconcileStorage(ctx, model.StorageConfig{Default: "local"}, func(orchestrator.Progress) {})
 		},
+		"StorageCredentials": func(f *orchestratortest.Fake) error {
+			_, err := f.StorageCredentials(ctx, "local")
+			return err
+		},
 	}
 }
 

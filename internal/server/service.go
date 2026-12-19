@@ -22,6 +22,12 @@ type Cluster interface {
 	Capabilities() orchestrator.Capabilities
 	IsReservedScope(name string) bool
 	ClusterState(ctx context.Context) (model.ClusterState, error)
+	ReconcileACME(ctx context.Context, acme model.ACMEConfig, nodes []model.Node, tell func(orchestrator.Progress)) error
+	ReconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(orchestrator.Progress)) error
+	ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error
+	StorageCredentials(ctx context.Context, provider string) (map[string]string, error)
+	ServeConsoleAt(ctx context.Context, host string) error
+	ServeDefaultHostsUnder(ctx context.Context, domain string) error
 	Check(app model.App) error
 	CheckOnCluster(ctx context.Context, app model.App) error
 	App(ctx context.Context, app model.AppRef) (model.AppState, error)

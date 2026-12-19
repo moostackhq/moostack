@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+{{template "head" .Title}}
+<body>
+{{template "shell-top" .}}
+<main class="mx-auto max-w-3xl p-4 sm:p-6">
+{{template "breadcrumbs" .Breadcrumbs}}
+<div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+<h1 class="text-2xl font-bold">Cluster {{.Snapshot.Ref}}</h1>
+<a href="/console/cluster/export" class="btn btn-sm btn-outline">Export cluster.yaml</a>
+</div>
+
+<div class="card bg-base-200 border border-base-300 mb-6">
+<div class="card-body p-4 space-y-2 text-sm">
+<div class="font-semibold text-base">Platform versions (managed via mooctl over SSH)</div>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+<div><span class="text-base-content/70">Engine:</span> <code>{{.Snapshot.EngineType}} {{.Snapshot.EngineVersion}}</code></div>
+<div><span class="text-base-content/70">Server:</span> <code>{{if .Snapshot.ServerVersion}}{{.Snapshot.ServerVersion}}{{else}}—{{end}}</code></div>
+<div><span class="text-base-content/70">Registry:</span> <code>{{if .Snapshot.ZotVersion}}{{.Snapshot.ZotVersion}}{{else}}—{{end}}</code></div>
+<div><span class="text-base-content/70">Certificates:</span> <code>{{if .Snapshot.CertManagerVersion}}{{.Snapshot.CertManagerVersion}}{{else}}—{{end}}</code></div>
+</div>
+<p class="text-xs text-base-content/70">Engine, registry, certificate manager, server upgrades, and cluster permission changes run outside the server via <code>mooctl</code> over SSH.</p>
+</div>
+</div>
+
+{{- if .Error}}
+<p role="alert" class="alert alert-error mb-4">{{.Error}}</p>
+{{- end}}
+
+{{- if .Plan}}
+<div class="card bg-base-200 border border-base-300 mb-6">
+<div class="card-body p-4 space-y-2">
+<div class="font-semibold text-base">Plan preview (revision {{.Plan.ClusterRevision}})</div>
+{{- if .Plan.Empty}}
+<p class="text-sm text-base-content/80">Cluster {{.Plan.Ref}} is up to date — no changes to apply.</p>
+{{- else}}
+<div class="overflow-x-auto">
+<table class="table table-sm">
+<thead><tr><th>Action</th><th>Section</th><th>Target</th><th>Detail</th></tr></thead>
+<tbody>
+{{- range .Plan.Changes}}
+<tr><td><code>{{.Kind}}</code></td><td>{{.Section}}</td><td><code>{{.Target}}</code></td><td>{{.Detail}}</td></tr>
+{{- end}}
+</tbody>
+</table>
+</div>
+{{- end}}
+{{- if .Plan.MissingSecrets}}
+<p role="alert" class="alert alert-warning text-sm">Missing storage credentials: {{range $i, $s := .Plan.MissingSecrets}}{{if $i}}, {{end}}<code>{{$s}}</code>{{end}}. Enter them below before applying.</p>
+{{- end}}
+{{- range .Plan.SSHReasons}}
+<p role="alert" class="alert alert-warning text-sm">{{.}}</p>
+{{- end}}
+{{- range .Plan.Warnings}}
+<p role="alert" class="alert alert-warning text-sm">{{.}}</p>
+{{- end}}
+{{- if .CredentialsSent}}
+<p class="text-sm text-base-content/80">Write-only credentials are never echoed back. Re-enter any new credential below before clicking Apply changes.</p>
+{{- end}}
+</div>
+</div>
+{{- end}}
+
+<form method="post" action="/console/cluster" class="space-y-6">
+<input type="hidden" name="cluster_revision" value="{{.Form.ClusterRevision}}">
+
+<fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-3">
+<legend class="fieldset-legend text-base font-semibold">Domain</legend>
+<label class="form-control"><span class="label-text mb-1">Cluster domain (leave blank to remove domain routing)</span>
+<input name="domain" value="{{.Form.Domain}}" class="input input-bordered w-full" placeholder="cluster.example.com">
+</label>
+</fieldset>
+
+<fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-3">
+<legend class="fieldset-legend text-base font-semibold">ACME certificates</legend>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+<label class="form-control"><span class="label-text mb-1">Email (optional)</span>
+<input name="acme_email" value="{{.Form.ACMEEmail}}" class="input input-bordered w-full" placeholder="ops@example.com">
+</label>
+<label class="form-control"><span class="label-text mb-1">ACME server URL (optional, defaults to Let's Encrypt)</span>
+<input name="acme_server" value="{{.Form.ACMEServer}}" class="input input-bordered w-full" placeholder="https://acme-v02.api.letsencrypt.org/directory">
+</label>
+</div>
+<label class="form-control"><span class="label-text mb-1">Custom ACME CA PEM (optional, requires custom ACME server URL)</span>
+<textarea name="acme_ca" rows="3" class="textarea textarea-bordered w-full font-mono text-sm">{{.Form.ACMECA}}</textarea>
+</label>
+</fieldset>
+
+{{- if .Snapshot.MetricsSupported}}
+<fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-3">
+<legend class="fieldset-legend text-base font-semibold">Features</legend>
+<label class="label cursor-pointer justify-start gap-3">
+<input type="checkbox" name="metrics_server" class="checkbox"{{if .Form.MetricsServer}} checked{{end}}>
+<span class="label-text">Metrics server</span>
+</label>
+<label class="form-control"><span class="label-text mb-1">Metrics server version (optional when enabled)</span>
+<input name="metrics_server_version" value="{{.Form.MetricsServerVersion}}" class="input input-bordered w-full" placeholder="v0.8.1">
+</label>
+</fieldset>
+{{- end}}
+
+<fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-4">
+<legend class="fieldset-legend text-base font-semibold">Storage</legend>
+<label class="form-control"><span class="label-text mb-1">Default storage backend</span>
+<select name="storage_default" class="select select-bordered w-full">
+{{- range .StorageBackends}}
+<option value="{{.}}"{{if eq $.Form.StorageDefault .}} selected{{end}}>{{.}}</option>
+{{- end}}
+</select>
+</label>
+
+{{- range .StorageViews}}
+{{$prov := .Spec.Name}}
+<div class="card bg-base-100 border border-base-300">
+<div class="card-body p-4 space-y-3">
+<div class="flex items-center justify-between">
+<label class="label cursor-pointer justify-start gap-3">
+<input type="checkbox" name="storage_provider_{{$prov}}" class="checkbox"{{if .Enabled}} checked{{end}}>
+<span class="font-semibold">{{$prov}}</span>
+</label>
+{{- if .SecretPresent}}
+<span class="badge badge-success badge-soft badge-sm">Credentials configured (masked)</span>
+{{- end}}
+</div>
+
+{{- if .Spec.Versioned}}
+<label class="form-control"><span class="label-text mb-1">Provider version (optional)</span>
+<input name="storage_version_{{$prov}}" value="{{.Version}}" class="input input-bordered w-full" placeholder="default">
+</label>
+{{- end}}
+
+{{- $secretPresent := .SecretPresent}}
+{{- range .CredFields}}
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+<label class="form-control"><span class="label-text mb-1">{{if .Spec.Prompt}}{{.Spec.Prompt}}{{else}}{{.Spec.Name}}{{end}} (write-only)</span>
+<input type="password" name="storage_cred_{{$prov}}_{{.Spec.Name}}" autocomplete="new-password" class="input input-bordered w-full" placeholder="{{if $secretPresent}}Leave blank to keep existing{{else}}Enter credential{{end}}">
+</label>
+<label class="form-control"><span class="label-text mb-1">Export secret reference name</span>
+<input name="storage_credref_{{$prov}}_{{.Spec.Name}}" value="{{.SecretRef}}" class="input input-bordered w-full font-mono text-sm">
+</label>
+</div>
+{{- end}}
+
+{{- range .ProviderFields}}
+<label class="form-control"><span class="label-text mb-1">{{.Spec.Name}}{{if .Spec.Description}} — {{.Spec.Description}}{{end}}</span>
+{{- if .IsMultiline}}
+<textarea name="storage_provopt_{{$prov}}_{{.Spec.Name}}" rows="3" class="textarea textarea-bordered w-full font-mono text-sm">{{.Value}}</textarea>
+{{- else}}
+<input name="storage_provopt_{{$prov}}_{{.Spec.Name}}" value="{{.Value}}" class="input input-bordered w-full">
+{{- end}}
+</label>
+{{- end}}
+
+{{- range .BackendFields}}
+{{- $cur := .Value}}
+<label class="form-control"><span class="label-text mb-1">Default backend {{.Spec.Name}}{{if .Spec.Description}} — {{.Spec.Description}}{{end}}</span>
+{{- if .Spec.Allowed}}
+<select name="storage_backopt_{{$prov}}_{{.Spec.Name}}" class="select select-bordered w-full">
+{{- range .Spec.Allowed}}
+<option value="{{.}}"{{if eq $cur .}} selected{{end}}>{{.}}</option>
+{{- end}}
+</select>
+{{- else}}
+<input name="storage_backopt_{{$prov}}_{{.Spec.Name}}" value="{{.Value}}" class="input input-bordered w-full">
+{{- end}}
+</label>
+{{- end}}
+
+<label class="form-control"><span class="label-text mb-1">Named backends (optional, one per line: <code>name key=value</code>; overrides default single backend)</span>
+<textarea name="storage_backends_{{$prov}}" rows="2" class="textarea textarea-bordered w-full font-mono text-sm" placeholder="fast fs=xfs">{{.ExtraBackends}}</textarea>
+</label>
+</div>
+</div>
+{{- end}}
+</fieldset>
+
+<div class="flex flex-wrap gap-3">
+<button type="submit" name="action" value="plan" class="btn btn-outline">Preview changes</button>
+<button type="submit" name="action" value="apply" class="btn btn-primary">Apply changes</button>
+</div>
+</form>
+</main>
+</body>
+</html>

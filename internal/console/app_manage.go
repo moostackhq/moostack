@@ -495,9 +495,16 @@ func (c *Console) handleOperation(w http.ResponseWriter, r *http.Request) {
 	if op.Status == store.OpRunning {
 		refresh = 2
 	}
+	section := sectionProjects
+	parentCrumb := breadcrumb{Label: "Projects", Href: "/console/"}
 	backHref := "/console/"
 	backLabel := "Back to Projects"
-	if op.Kind == "app.apply" && op.Status == store.OpSucceeded {
+	if op.Kind == "cluster.apply" {
+		section = sectionCluster
+		parentCrumb = breadcrumb{Label: "Cluster", Href: "/console/cluster"}
+		backHref = "/console/cluster"
+		backLabel = "Back to Cluster"
+	} else if op.Kind == "app.apply" && op.Status == store.OpSucceeded {
 		for _, st := range op.Stages {
 			parts := strings.Split(st.Target, "/")
 			if len(parts) == 3 {
@@ -509,11 +516,12 @@ func (c *Console) handleOperation(w http.ResponseWriter, r *http.Request) {
 	}
 	render(w, http.StatusOK, "operation.html", operationPage{
 		shell: shell{
-			Title:   "Operation " + op.ID,
-			Section: sectionProjects,
-			Drawer:  buildDrawer(refs, "", ""),
+			Title:            "Operation " + op.ID,
+			Section:          section,
+			Drawer:           buildDrawer(refs, "", ""),
+			CanManageCluster: c.cluster != nil,
 			Breadcrumbs: []breadcrumb{
-				{Label: "Projects", Href: "/console/"},
+				parentCrumb,
 				{Label: "Operation " + op.ID},
 			},
 		},
@@ -545,6 +553,7 @@ func (c *Console) renderAppForm(w http.ResponseWriter, code int, refs []model.En
 			ActiveEnvironment: form.Environment,
 			Drawer:            buildDrawer(refs, form.Project, form.Environment),
 			Breadcrumbs:       crumbs,
+			CanManageCluster:  c.cluster != nil,
 		},
 		Editing:         editing,
 		ActionHref:      actionHref,
@@ -572,6 +581,7 @@ func (c *Console) renderAppSecrets(w http.ResponseWriter, code int, refs []model
 			ActiveProject:     ref.Project,
 			ActiveEnvironment: ref.Environment,
 			Drawer:            buildDrawer(refs, ref.Project, ref.Environment),
+			CanManageCluster:  c.cluster != nil,
 			Breadcrumbs: []breadcrumb{
 				{Label: "Projects", Href: "/console/"},
 				{Label: ref.Project, Href: projectHref(ref.Project)},

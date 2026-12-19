@@ -304,8 +304,8 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 	want := []model.NodeState{
 		{Name: "a", Address: "10.0.0.9", Architecture: "arm64", Version: defaultEngine().Version, Readiness: model.NodeNotReady},
 		{Name: "b", Address: "10.0.0.10", Architecture: "arm64", Version: defaultEngine().Version, Readiness: model.NodeReadinessUnknown, Cordoned: true},
-		{Name: "node1", Address: "10.0.0.2", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, ControlPlane: true, Readiness: model.NodeReady},
-		{Name: "node2", Address: "10.0.0.3", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, Readiness: model.NodeReady, Cordoned: true},
+		{Name: "node1", Address: "10.0.0.2", PublicAddress: "192.0.2.10", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, ControlPlane: true, Readiness: model.NodeReady},
+		{Name: "node2", Address: "10.0.0.3", PublicAddress: "192.0.2.10", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, Readiness: model.NodeReady, Cordoned: true},
 	}
 	if !slices.Equal(nodes, want) {
 		t.Errorf("Nodes:\n got %+v\nwant %+v", nodes, want)

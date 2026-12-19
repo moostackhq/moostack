@@ -104,6 +104,7 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 			ActiveEnvironment: envName,
 			Drawer:            buildDrawer(refs, projectName, envName),
 			Breadcrumbs:       append(crumbs, breadcrumb{Label: app.Name}),
+			CanManageCluster:  c.cluster != nil,
 		},
 		App:        app,
 		Containers: containers,

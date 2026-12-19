@@ -127,4 +127,12 @@ CREATE TABLE IF NOT EXISTS apps (
 ALTER TABLE operations ADD COLUMN app_revision INTEGER NOT NULL DEFAULT 0;
 `,
 	},
+	{
+		version: 4,
+		sql: `
+ALTER TABLE cluster_state ADD COLUMN ref TEXT NOT NULL DEFAULT '';
+ALTER TABLE cluster_state ADD COLUMN features_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE cluster_state ADD COLUMN source TEXT NOT NULL DEFAULT '';
+`,
+	},
 }

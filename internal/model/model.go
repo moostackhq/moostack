@@ -380,11 +380,11 @@ const (
 )
 
 type NodeState struct {
-	Name, Address, Architecture, Version string
-	MemoryMiB                            int
-	ControlPlane                         bool
-	Readiness                            NodeReadiness
-	Cordoned                             bool
+	Name, Address, PublicAddress, Architecture, Version string
+	MemoryMiB                                           int
+	ControlPlane                                        bool
+	Readiness                                           NodeReadiness
+	Cordoned                                            bool
 }
 
 type ClusterFeatures struct {

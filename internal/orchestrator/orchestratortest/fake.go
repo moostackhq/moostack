@@ -50,8 +50,10 @@ type Fake struct {
 	consoleHost    string
 	features          model.ClusterFeatures
 	acme              model.ACMEConfig
-	storage           map[string]model.StorageProviderState
-	failures          map[string]error
+	storage                  map[string]model.StorageProviderState
+	storageCreds             map[string]map[string]string
+	VerifyStorageCredentials func(ctx context.Context, cfg model.StorageProvider) error
+	failures                 map[string]error
 	appExecIncomplete bool
 }
 
@@ -1015,17 +1017,22 @@ func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 		if n.PrivateAddress.IsValid() {
 			address = n.PrivateAddress.String()
 		}
+		pubAddress := ""
+		if n.PublicAddress.IsValid() {
+			pubAddress = n.PublicAddress.String()
+		}
 		readiness := model.NodeReady
 		if f.adding[name] {
 			readiness = model.NodeNotReady
 		}
 		nodes = append(nodes, model.NodeState{
-			Name:         name,
-			Address:      address,
-			Architecture: n.Architecture,
-			MemoryMiB:    n.MemoryMiB,
-			ControlPlane: n.ControlPlane,
-			Readiness:    readiness,
+			Name:          name,
+			Address:       address,
+			PublicAddress: pubAddress,
+			Architecture:  n.Architecture,
+			MemoryMiB:     n.MemoryMiB,
+			ControlPlane:  n.ControlPlane,
+			Readiness:     readiness,
 		})
 	}
 	return nodes, nil
@@ -1550,6 +1557,8 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 	}
 
 	next := map[string]model.StorageProviderState{}
+	nextCreds := map[string]map[string]string{}
+	var verifyList []model.StorageProvider
 	seenProviders := map[string]bool{}
 	seenBackends := map[string]bool{}
 	for _, p := range want.Providers {
@@ -1640,6 +1649,21 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 			Ready:      true,
 			Backends:   backends,
 		}
+		if len(p.Credentials) > 0 {
+			nextCreds[p.Name] = maps.Clone(p.Credentials)
+		}
+		normBackends := make([]model.StorageBackend, len(backends))
+		for i, b := range backends {
+			normBackends[i] = model.StorageBackend{Name: b.Name, Options: maps.Clone(b.Options)}
+		}
+		verifyList = append(verifyList, model.StorageProvider{
+			Name:        p.Name,
+			Version:     p.Version,
+			Options:     maps.Clone(effProvOpts),
+			SecretHash:  hash,
+			Credentials: maps.Clone(p.Credentials),
+			Backends:    normBackends,
+		})
 	}
 
 	if want.Default != "" {
@@ -1680,6 +1704,23 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
+		f.mu.Lock()
+		verifyFn := f.VerifyStorageCredentials
+		f.mu.Unlock()
+		if verifyFn != nil {
+			slices.SortFunc(verifyList, func(a, b model.StorageProvider) int {
+				return cmp.Compare(a.Name, b.Name)
+			})
+			for _, vp := range verifyList {
+				itemName := "storage/" + vp.Name
+				tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verifying credentials"})
+				if err := verifyFn(ctx, vp); err != nil {
+					tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verifying credentials", Outcome: orchestrator.Failed})
+					return err
+				}
+				tell(orchestrator.Progress{Step: orchestrator.Applying, Item: itemName, State: "verified", Outcome: orchestrator.Done})
+			}
+		}
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForReady})
 		for _, name := range toApply {
 			tell(orchestrator.Progress{Step: orchestrator.WaitingForReady, Item: name, State: "starting"})
@@ -1693,6 +1734,9 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 		if len(toRemove) == 0 {
 			f.mu.Lock()
 			commitErr := f.commitStorageLocked(next)
+			if commitErr == nil {
+				f.storageCreds = nextCreds
+			}
 			f.mu.Unlock()
 			if commitErr != nil {
 				for _, a := range toApply {
@@ -1721,6 +1765,9 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 		}
 		f.mu.Lock()
 		commitErr := f.commitStorageLocked(next)
+		if commitErr == nil {
+			f.storageCreds = nextCreds
+		}
 		f.mu.Unlock()
 		if commitErr != nil {
 			for _, r := range toRemove {
@@ -1733,6 +1780,34 @@ func (f *Fake) ReconcileStorage(ctx context.Context, want model.StorageConfig, t
 		}
 	}
 	return nil
+}
+
+func (f *Fake) StorageCredentials(ctx context.Context, provider string) (map[string]string, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "StorageCredentials"); err != nil {
+		return nil, err
+	}
+	caps := f.capabilitiesLocked()
+	var found bool
+	var builtIn bool
+	for _, sp := range caps.StorageProviders {
+		if sp.Name == provider {
+			found = true
+			builtIn = sp.BuiltIn
+			break
+		}
+	}
+	if provider == "" || !found {
+		return nil, fmt.Errorf("storage provider %q isn't supported", provider)
+	}
+	if builtIn {
+		return nil, nil
+	}
+	creds := f.storageCreds[provider]
+	if len(creds) == 0 {
+		return nil, nil
+	}
+	return maps.Clone(creds), nil
 }
 
 type Host struct{}

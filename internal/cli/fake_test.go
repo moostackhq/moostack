@@ -275,7 +275,11 @@ func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, 
 	o.c.mu.Lock()
 	defer o.c.mu.Unlock()
 	h.k3s, h.server, h.version, h.nodeName = true, n.ControlPlane, defaultEngine().Version, n.Name
-	o.c.nodes[n.Name] = fakeClusterNode{ip: n.PrivateAddress.String(), arch: n.Architecture, controlPlane: n.ControlPlane}
+	pubIP := ""
+	if n.PublicAddress.IsValid() {
+		pubIP = n.PublicAddress.String()
+	}
+	o.c.nodes[n.Name] = fakeClusterNode{ip: n.PrivateAddress.String(), publicIP: pubIP, arch: n.Architecture, controlPlane: n.ControlPlane}
 	o.added[n.Name] = n
 	return nil
 }
@@ -353,6 +357,13 @@ func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host
 	if n.ControlPlane {
 		_ = o.Fake.ReconcileACME(ctx, model.ACMEConfig{}, []model.Node{{Name: n.Name, PublicAddress: netip.MustParseAddr("192.0.2.1")}}, func(orchestrator.Progress) {})
 		_ = o.Fake.ReconcileFeatures(ctx, model.ClusterFeatures{}, func(orchestrator.Progress) {})
+		o.c.mu.Lock()
+		oldStore := o.c.stateStore
+		o.c.stateStore = nil
+		o.c.mu.Unlock()
+		if oldStore != nil {
+			_ = oldStore.Close()
+		}
 	}
 	return o.uninstalled(host)
 }
@@ -656,14 +667,15 @@ func (o *fakeOrchestrator) Nodes(ctx context.Context) ([]model.NodeState, error)
 			readiness = *n.readiness
 		}
 		s := model.NodeState{
-			Name:         name,
-			Address:      n.ip,
-			Architecture: n.arch,
-			Version:      defaultEngine().Version,
-			MemoryMiB:    1974,
-			ControlPlane: n.controlPlane,
-			Readiness:    readiness,
-			Cordoned:     n.cordoned || o.c.cordoned[name],
+			Name:          name,
+			Address:       n.ip,
+			PublicAddress: n.publicIP,
+			Architecture:  n.arch,
+			Version:       defaultEngine().Version,
+			MemoryMiB:     1974,
+			ControlPlane:  n.controlPlane,
+			Readiness:     readiness,
+			Cordoned:      n.cordoned || o.c.cordoned[name],
 		}
 		if n.noMemory {
 			s.MemoryMiB = 0
@@ -687,11 +699,11 @@ func (o *fakeOrchestrator) made(prefix string) []string {
 }
 
 type fakeClusterNode struct {
-	ip, arch     string
-	controlPlane bool
-	readiness    *model.NodeReadiness
-	cordoned     bool
-	noMemory     bool
+	ip, publicIP, arch string
+	controlPlane       bool
+	readiness          *model.NodeReadiness
+	cordoned           bool
+	noMemory           bool
 }
 
 type fakeNode struct {
@@ -1280,10 +1292,32 @@ func (c *fakeCluster) ensureStateStore(ctx context.Context, cl clusterdir.Cluste
 
 	cur, err := st.GetClusterState(ctx)
 	if errors.Is(err, store.ErrNotFound) {
+		live, _ := c.orch.Fake.ClusterState(ctx)
+		defStorage := cl.Storage.EffectiveDefault()
+		if defStorage != "local" {
+			foundLive := false
+			for _, ps := range live.Storage {
+				for _, b := range ps.Backends {
+					if b.Name == defStorage {
+						foundLive = true
+					}
+				}
+			}
+			if !foundLive {
+				defStorage = "local"
+			}
+		}
 		_, err = st.PutClusterState(ctx, store.ClusterRecord{
-			Domain: cl.Domain,
+			Ref: cl.Ref,
+			Engine: store.EngineSpec{
+				Type:    cl.Engine.Type,
+				Version: cl.Engine.Version,
+			},
+			Domain:   live.Domain,
+			ACME:     live.ACME,
+			Features: live.Features,
 			Storage: store.ClusterStorage{
-				Default: cl.Storage.Default,
+				Default: defStorage,
 			},
 			UpdatedAt: time.Now().UTC(),
 		}, 0)
@@ -1292,12 +1326,29 @@ func (c *fakeCluster) ensureStateStore(ctx context.Context, cl clusterdir.Cluste
 	if err != nil {
 		return nil, err
 	}
-	if cur.Domain != cl.Domain || cur.Storage.Default != cl.Storage.Default {
-		cur.Domain = cl.Domain
-		cur.Storage.Default = cl.Storage.Default
-		cur.UpdatedAt = time.Now().UTC()
-		if _, err := st.PutClusterState(ctx, cur, cur.Revision); err != nil && !errors.Is(err, store.ErrRevisionMismatch) {
-			return nil, err
+	if cur.Source == "" {
+		live, _ := c.orch.Fake.ClusterState(ctx)
+		wantDef := cl.Storage.EffectiveDefault()
+		if wantDef != "local" {
+			foundLive := false
+			for _, ps := range live.Storage {
+				for _, b := range ps.Backends {
+					if b.Name == wantDef {
+						foundLive = true
+					}
+				}
+			}
+			if !foundLive {
+				wantDef = "local"
+			}
+		}
+		if cur.Domain != live.Domain || cur.Storage.Default != wantDef {
+			cur.Domain = live.Domain
+			cur.Storage.Default = wantDef
+			cur.UpdatedAt = time.Now().UTC()
+			if _, err := st.PutClusterState(ctx, cur, cur.Revision); err != nil && !errors.Is(err, store.ErrRevisionMismatch) {
+				return nil, err
+			}
 		}
 	}
 	return st, nil

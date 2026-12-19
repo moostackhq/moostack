@@ -370,7 +370,7 @@ func DetectDrift(in DriftInput) Drift {
 				Immutable: true,
 			})
 		}
-		if decl.Target != st.Target {
+		if decl.Target != "" && decl.Target != st.Target {
 			items = append(items, DriftItem{
 				Category: DriftNode,
 				Kind:     DriftNodeTargetChanged,
@@ -687,7 +687,7 @@ func checkClusterVsStateDrift(desired clusterdir.Cluster, state clusterdir.State
 				Message: fmt.Sprintf("cluster.yaml has unapplied node %s; run mooctl -c %s cluster apply first", name, ref),
 			}
 		}
-		if decl.Target != stNode.Target {
+		if decl.Target != "" && decl.Target != stNode.Target {
 			return &DriftError{
 				Ref:     ref,
 				Items:   []DriftItem{{Category: DriftNode, Kind: DriftNodeTargetChanged, Subject: name, Recorded: stNode.Target, Desired: decl.Target}},

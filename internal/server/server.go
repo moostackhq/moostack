@@ -105,6 +105,9 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 
 	apiMux.HandleFunc("GET /api/v1/cluster/status", s.requireAuth(s.handleClusterStatus))
 	apiMux.HandleFunc("GET /api/v1/cluster/nodes", s.requireAuth(s.handleClusterNodes))
+	apiMux.HandleFunc("POST /api/v1/cluster/plan", s.requireAuth(s.handleClusterPlan))
+	apiMux.HandleFunc("POST /api/v1/cluster/apply", s.requireAuth(s.handleClusterApply))
+	apiMux.HandleFunc("GET /api/v1/cluster/export", s.requireAuth(s.handleClusterExport))
 	apiMux.HandleFunc("GET /api/v1/apps", s.requireAuth(s.handleApps))
 	apiMux.HandleFunc("POST /api/v1/apps/plan", s.requireAuth(s.handleAppPlan))
 	apiMux.HandleFunc("POST /api/v1/apps/apply", s.requireAuth(s.handleAppApply))
@@ -446,6 +449,83 @@ func (s *Server) handleClusterNodes(w http.ResponseWriter, r *http.Request, _ au
 		return
 	}
 	writeJSON(w, http.StatusOK, nodes)
+}
+
+func (s *Server) handleClusterPlan(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req ClusterPlanRequest
+	if !decodeJSONBodyLimit(w, r, &req, maxAppRequestLen) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	plan, err := s.service.PlanCluster(ctx, req)
+	if err != nil {
+		if errors.Is(err, ErrInvalidClusterRequest) {
+			writeAPIError(w, http.StatusBadRequest, "invalid_cluster", err.Error())
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "planning cluster apply", "err", err)
+		}
+		writeAPIError(w, http.StatusBadGateway, "cluster_plan_failed", "could not plan cluster changes")
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handleClusterApply(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req ClusterApplyRequest
+	if !decodeJSONBodyLimit(w, r, &req, maxAppRequestLen) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	op, dedup, err := s.service.ApplyCluster(ctx, req)
+	if err != nil {
+		s.writeClusterMutationError(w, r, "applying cluster configuration", err)
+		return
+	}
+	code := http.StatusAccepted
+	if dedup {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, op)
+}
+
+func (s *Server) handleClusterExport(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	data, err := s.service.ExportCluster(ctx)
+	if err != nil {
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "exporting cluster", "err", err)
+		}
+		writeAPIError(w, http.StatusBadGateway, "export_failed", "could not export cluster")
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) writeClusterMutationError(w http.ResponseWriter, r *http.Request, what string, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidClusterRequest):
+		writeAPIError(w, http.StatusBadRequest, "invalid_cluster", err.Error())
+	case errors.Is(err, store.ErrRevisionMismatch):
+		writeAPIError(w, http.StatusConflict, "cluster_revision_mismatch", err.Error())
+	case errors.Is(err, store.ErrLockHeld):
+		writeAPIError(w, http.StatusConflict, "lock_held", err.Error())
+	case errors.Is(err, store.ErrIdempotencyConflict):
+		writeAPIError(w, http.StatusConflict, "idempotency_conflict", err.Error())
+	case errors.Is(err, ErrStoreUnavailable), errors.Is(err, operations.ErrManagerClosed):
+		writeAPIError(w, http.StatusServiceUnavailable, "service_unavailable", "server is shutting down or store unavailable")
+	default:
+		if r.Context().Err() == nil {
+			slog.ErrorContext(r.Context(), what, "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+	}
 }
 
 func (s *Server) handleApps(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

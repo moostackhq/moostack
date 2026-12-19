@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -410,9 +411,19 @@ func nodeStateOf(n corev1.Node) model.NodeState {
 		Cordoned:     n.Spec.Unschedulable,
 	}
 	for _, addr := range n.Status.Addresses {
-		if addr.Type == corev1.NodeInternalIP {
-			s.Address = addr.Address
-			break
+		switch addr.Type {
+		case corev1.NodeInternalIP:
+			if s.Address == "" {
+				s.Address = addr.Address
+			}
+		case corev1.NodeExternalIP:
+			if s.PublicAddress == "" {
+				if parsed, err := netip.ParseAddr(addr.Address); err == nil {
+					if u := parsed.Unmap(); public(u) {
+						s.PublicAddress = u.String()
+					}
+				}
+			}
 		}
 	}
 	for _, c := range n.Status.Conditions {

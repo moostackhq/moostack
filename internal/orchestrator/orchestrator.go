@@ -37,6 +37,7 @@ type Orchestrator interface {
 	ReconcileACME(ctx context.Context, acme model.ACMEConfig, nodes []model.Node, tell func(Progress)) error
 	ReconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(Progress)) error
 	ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(Progress)) error
+	StorageCredentials(ctx context.Context, provider string) (map[string]string, error)
 
 	Check(app model.App) error
 	CheckOnCluster(ctx context.Context, app model.App) error

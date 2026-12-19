@@ -183,8 +183,11 @@ func TestTransportFlagValidationAndSSHOriginDomainDrift(t *testing.T) {
 		return New(env).Run(t.Context(), append([]string{"mooctl"}, args...))
 	}
 
-	if err := run("--server", "https://console.example.com", "cluster", "apply"); err == nil || !strings.Contains(err.Error(), "--server is not supported") {
-		t.Errorf("--server cluster apply err = %v, want unsupported error", err)
+	if err := run("--server", "https://console.example.com", "cluster", "node-add", "root@h2"); err == nil || !strings.Contains(err.Error(), "--server is not supported") {
+		t.Errorf("--server cluster node-add err = %v, want unsupported error", err)
+	}
+	if err := run("--server", "https://console.example.com", "cluster", "apply"); err == nil || !strings.Contains(err.Error(), "no API token") {
+		t.Errorf("--server cluster apply without token err = %v, want missing token error", err)
 	}
 	if err := run("--server", "https://console.example.com", "deploy"); err == nil || !strings.Contains(err.Error(), "no API token") {
 		t.Errorf("--server deploy without token err = %v, want missing token error", err)

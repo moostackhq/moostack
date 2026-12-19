@@ -474,8 +474,8 @@ CREATE TABLE cluster_meta (
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 3 {
-		t.Fatalf("SchemaVersion = %d (err=%v), want 3", ver, err)
+	if err != nil || ver != 4 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 4", ver, err)
 	}
 	cred, err := st.GetAdminCredential(ctx)
 	if err != nil || cred.PasswordHash != "argon2id$v1" {
@@ -596,5 +596,153 @@ func TestStateTransitionsIdempotencyConflictExpiredTakeoverAndRestoreGuards(t *t
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("restored db mode = %o, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestClusterStateV4MigrationAndCloseWALCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "server.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	v3SQL := `
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z'), (3, '2026-01-01T00:00:00Z');
+CREATE TABLE auth_credentials (id TEXT PRIMARY KEY, kind TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE sessions (id_hash BLOB PRIMARY KEY, subject TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE api_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash BLOB NOT NULL UNIQUE, subject TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT, last_used_at TEXT, revoked_at TEXT);
+CREATE TABLE cluster_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE cluster_state (id INTEGER PRIMARY KEY CHECK (id = 1), engine_json TEXT NOT NULL DEFAULT '{}', components_json TEXT NOT NULL DEFAULT '{}', storage_json TEXT NOT NULL DEFAULT '{}', acme_json TEXT NOT NULL DEFAULT '{}', domain TEXT NOT NULL DEFAULT '', cluster_revision INTEGER NOT NULL DEFAULT 0 CHECK (cluster_revision >= 0), updated_at TEXT NOT NULL);
+INSERT INTO cluster_state (id, engine_json, components_json, storage_json, acme_json, domain, cluster_revision, updated_at)
+VALUES (1, '{"type":"primary","version":"v1.37.2"}', '{"server":"v0.2.0"}', '{"default":"local"}', '{"email":"old@example.com"}', 'old.example.com', 3, '2026-01-01T00:00:00Z');
+CREATE TABLE nodes (name TEXT PRIMARY KEY, control_plane INTEGER NOT NULL CHECK (control_plane IN (0, 1)), target TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '', private_address TEXT NOT NULL, interface TEXT NOT NULL DEFAULT '', public_address TEXT NOT NULL DEFAULT '', architecture TEXT NOT NULL DEFAULT '', memory_mib INTEGER NOT NULL DEFAULT 0 CHECK (memory_mib >= 0), status TEXT NOT NULL CHECK (status IN ('active', 'pending-uninstall')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE operation_lock (id INTEGER PRIMARY KEY CHECK (id = 1), operation_id TEXT NOT NULL, boot_id TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE operations (id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE, kind TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'interrupted')), boot_id TEXT NOT NULL, cluster_revision INTEGER NOT NULL DEFAULT 0, app_revision INTEGER NOT NULL DEFAULT 0, stages_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
+CREATE TABLE operation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE apps (project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT NOT NULL, spec_json TEXT NOT NULL, secret_hashes_json TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL CHECK (source IN ('cli', 'console')), app_revision INTEGER NOT NULL DEFAULT 1 CHECK (app_revision >= 1), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (project, environment, name));
+`
+	if _, err := rawDB.ExecContext(ctx, v3SQL); err != nil {
+		rawDB.Close()
+		t.Fatalf("seed v3: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	st, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open(v3->v4): %v", err)
+	}
+	ver, err := st.SchemaVersion(ctx)
+	if err != nil || ver != 4 {
+		st.Close()
+		t.Fatalf("SchemaVersion = %d (err=%v), want 4", ver, err)
+	}
+
+	migrated, err := st.GetClusterState(ctx)
+	if err != nil {
+		st.Close()
+		t.Fatalf("GetClusterState after v3->v4: %v", err)
+	}
+	if migrated.Revision != 3 || migrated.Domain != "old.example.com" || migrated.ACME.Email != "old@example.com" {
+		st.Close()
+		t.Fatalf("migrated row mismatch: %+v", migrated)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	next := migrated
+	next.Ref = "prod"
+	next.Features = model.ClusterFeatures{MetricsServer: true, MetricsServerVersion: "v0.8.1"}
+	next.Source = model.AppSourceConsole
+	next.Storage = store.ClusterStorage{
+		Default: "block",
+		Providers: []store.ClusterStorageProvider{{
+			Name:       "block",
+			Version:    "v2.25.0",
+			SecretRefs: map[string]string{"token": "BLOCK_TOKEN"},
+			SecretHash: "abc123",
+			Shorthand:  true,
+			Backends:   []store.ClusterStorageBackend{{Name: "block"}},
+		}},
+	}
+	next.UpdatedAt = now
+	saved, err := st.PutClusterState(ctx, next, 3)
+	if err != nil {
+		st.Close()
+		t.Fatalf("PutClusterState v4: %v", err)
+	}
+	if saved.Revision != 4 {
+		st.Close()
+		t.Fatalf("saved.Revision = %d, want 4", saved.Revision)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if walInfo, err := os.Stat(dbPath + "-wal"); err == nil && walInfo.Size() > 0 {
+		t.Fatalf("WAL file not truncated on Close: size=%d", walInfo.Size())
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Stat WAL: %v", err)
+	}
+
+	reopened, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen after Close: %v", err)
+	}
+	defer reopened.Close()
+	got, err := reopened.GetClusterState(ctx)
+	if err != nil {
+		t.Fatalf("GetClusterState after reopen: %v", err)
+	}
+	if got.Ref != "prod" || !got.Features.MetricsServer || got.Features.MetricsServerVersion != "v0.8.1" || got.Source != model.AppSourceConsole {
+		t.Fatalf("reopened v4 fields mismatch: %+v", got)
+	}
+	if len(got.Storage.Providers) != 1 || got.Storage.Providers[0].SecretRefs["token"] != "BLOCK_TOKEN" || got.Storage.Providers[0].SecretHash != "abc123" || !got.Storage.Providers[0].Shorthand {
+		t.Fatalf("reopened storage provider metadata mismatch: %+v", got.Storage.Providers)
+	}
+
+	got.Storage.Providers[0].SecretRefs["token"] = "MUTATED"
+	got2, err := reopened.GetClusterState(ctx)
+	if err != nil {
+		t.Fatalf("second GetClusterState: %v", err)
+	}
+	if got2.Storage.Providers[0].SecretRefs["token"] != "BLOCK_TOKEN" {
+		t.Fatalf("GetClusterState shared SecretRefs map across calls: %+v", got2.Storage.Providers[0].SecretRefs)
+	}
+
+	badSource := got2
+	badSource.Source = model.AppSource("invalid")
+	if _, err := reopened.PutClusterState(ctx, badSource, got2.Revision); err == nil {
+		t.Fatalf("PutClusterState accepted invalid Source, want error")
+	}
+
+	snapPath := filepath.Join(t.TempDir(), "v4.snap")
+	if err := reopened.Snapshot(ctx, snapPath); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	restoredPath := filepath.Join(t.TempDir(), "restored.db")
+	if err := sqlite.Restore(ctx, snapPath, restoredPath); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	restored, err := sqlite.Open(ctx, restoredPath)
+	if err != nil {
+		t.Fatalf("Open restored: %v", err)
+	}
+	snapRec, err := restored.GetClusterState(ctx)
+	if err != nil {
+		restored.Close()
+		t.Fatalf("GetClusterState(restored): %v", err)
+	}
+	if snapRec.Ref != "prod" || !snapRec.Features.MetricsServer || snapRec.Source != model.AppSourceConsole || snapRec.Storage.Providers[0].SecretRefs["token"] != "BLOCK_TOKEN" {
+		restored.Close()
+		t.Fatalf("restored v4 state mismatch: %+v", snapRec)
+	}
+	if err := restored.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := restored.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }
