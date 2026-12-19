@@ -717,13 +717,13 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	if plan.Console != nil {
 		to := plan.Console.To
 		if to.Track == ConsoleTrackTarball {
-			err = r.installConsoleTarball(ctx, tell, orch, r.deps.Registry, cpClient, ex.cpState, to.Version, consoleTar)
+			err = r.installConsoleTarball(ctx, tell, orch, r.deps.Registry, cpClient, ex.cpState, to.Version, consoleTar, nil)
 			cleanupConsoleTar()
 			if err != nil {
 				return failStage(StageConsole, "server", err)
 			}
 		} else {
-			if err := r.runConsoleOCI(ctx, tell, orch, ex.cpState, to.Version, to.Image); err != nil {
+			if err := r.runConsoleOCI(ctx, tell, orch, cpClient, ex.cpState, to.Version, to.Image, nil); err != nil {
 				return failStage(StageConsole, "server", err)
 			}
 		}
@@ -1269,13 +1269,17 @@ func (r *Reconciler) addNode(
 	}
 	added, uninstallingStarted, err := r.installNode(ctx, tell, orch, host, node, preflight, regSetup, versions)
 	if err == nil && node.ControlPlane {
+		var regTLS *model.ServerRegistryTLS
+		if p, ok := regSetup.(serverRegistryProvider); ok {
+			regTLS = p.ServerTLS(node.PrivateAddress)
+		}
 		if versions.Console.Track == ConsoleTrackOCI {
-			err = r.runConsoleOCI(ctx, tell, orch, node, versions.Console.Version, versions.Console.Image)
+			err = r.runConsoleOCI(ctx, tell, orch, host, node, versions.Console.Version, versions.Console.Image, regTLS)
 			if err == nil {
 				consoleVersion = versions.Console.Version
 			}
 		} else {
-			err = r.installConsoleTarball(ctx, tell, orch, regSetup, host, node, versions.Console.Version, consoleTar)
+			err = r.installConsoleTarball(ctx, tell, orch, regSetup, host, node, versions.Console.Version, consoleTar, regTLS)
 			if err == nil {
 				consoleVersion = versions.Console.Version
 			}
@@ -1452,7 +1456,15 @@ type consolePusher interface {
 	TagConsoleLive(ctx context.Context, cp Host, node clusterdir.Node, digest string) error
 }
 
-func (r *Reconciler) installConsoleTarball(ctx context.Context, tell func(Event), orch Orchestrator, pusher consolePusher, cp Host, node clusterdir.Node, version, tarballPath string) error {
+type serverRegistryProvider interface {
+	ServerTLS(cpAddr netip.Addr) *model.ServerRegistryTLS
+}
+
+type serverRegistryReader interface {
+	ReadServerTLS(ctx context.Context, cp Host, cpAddr netip.Addr) (*model.ServerRegistryTLS, error)
+}
+
+func (r *Reconciler) installConsoleTarball(ctx context.Context, tell func(Event), orch Orchestrator, pusher consolePusher, cp Host, node clusterdir.Node, version, tarballPath string, regTLS *model.ServerRegistryTLS) error {
 	emit(tell, Event{Kind: EventStepStart, Step: StepPushConsole, Label: "Pushing the console"})
 	digest, imageRef, err := pusher.PushConsole(ctx, cp, node, tarballPath, func(complete, total int64) {
 		emit(tell, Event{Kind: EventStepProgress, Step: StepPushConsole, Complete: complete, Total: total})
@@ -1462,16 +1474,31 @@ func (r *Reconciler) installConsoleTarball(ctx context.Context, tell func(Event)
 		return err
 	}
 	emit(tell, Event{Kind: EventStepDone, Step: StepPushConsole})
-	if err := r.runConsoleOCI(ctx, tell, orch, node, version, imageRef); err != nil {
+	if err := r.runConsoleOCI(ctx, tell, orch, cp, node, version, imageRef, regTLS); err != nil {
 		return err
 	}
 	return pusher.TagConsoleLive(ctx, cp, node, digest)
 }
 
-func (r *Reconciler) runConsoleOCI(ctx context.Context, tell func(Event), orch Orchestrator, node clusterdir.Node, version, image string) error {
+func (r *Reconciler) runConsoleOCI(ctx context.Context, tell func(Event), orch Orchestrator, cp Host, node clusterdir.Node, version, image string, regTLS *model.ServerRegistryTLS) error {
+	if regTLS == nil && cp != nil {
+		if reader, ok := r.deps.Registry.(serverRegistryReader); ok {
+			loaded, err := reader.ReadServerTLS(ctx, cp, node.PrivateAddress)
+			if err != nil {
+				if orchestrator.IsLockLost(ctx, err) {
+					return orchestrator.ErrLockLost
+				}
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				return fmt.Errorf("reading registry credentials for server: %w", err)
+			}
+			regTLS = loaded
+		}
+	}
 	addresses := consoleAddresses(node)
 	return r.runOrchStage(tell, StepWaitConsoleReady, func(p func(orchestrator.Progress)) error {
-		return orch.RunConsole(ctx, model.ConsoleSpec{Version: version, Image: image}, addresses, p)
+		return orch.RunConsole(ctx, model.ConsoleSpec{Version: version, Image: image, Registry: regTLS}, addresses, p)
 	})
 }
 

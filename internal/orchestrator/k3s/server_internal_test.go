@@ -138,7 +138,7 @@ func TestSystemObjectsPSARestrictedEgress443AndAppExecRole(t *testing.T) {
 	np := serverNetworkPolicyObject([]netip.Addr{
 		netip.MustParseAddr("203.0.113.10"),
 		netip.MustParseAddr("10.0.0.10"),
-	})
+	}, netip.MustParseAddr("10.0.0.10"))
 	egress, _, _ := unstructured.NestedSlice(np.Object, "spec", "egress")
 	var cidrs []string
 	for _, raw := range egress {

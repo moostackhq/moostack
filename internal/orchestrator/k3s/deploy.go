@@ -48,7 +48,13 @@ func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	if err := a.checkHosts(ctx, app); err != nil {
 		return causeIfEnded(ctx, err)
 	}
-	_, err = a.plan(ctx, app, space, own, b.storageDrivers())
+	drivers := b.storageDrivers()
+	_, err = a.plan(ctx, app, space, own, drivers)
+	if apierrors.IsForbidden(err) {
+		if ensureErr := a.ensureAppAccess(ctx, app, space); ensureErr == nil {
+			_, err = a.plan(ctx, app, space, own, drivers)
+		}
+	}
 	return causeIfEnded(ctx, err)
 }
 

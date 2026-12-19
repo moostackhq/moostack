@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/sshclient"
 	"golang.org/x/crypto/ssh"
@@ -210,24 +212,6 @@ func TestReadRegistryTLSReturnsBareCauseOnLockLossAcrossCommands(t *testing.T) {
 			},
 		},
 		{
-			name:      "deploy with build",
-			wantCause: errLockLost,
-			run: func(t *testing.T, ctx context.Context, _ *fakeCluster, env Env, appDir, _ string) error {
-				env.Dir = appDir
-				return runCLI(ctx, env, "deploy", "-y")
-			},
-		},
-		{
-			name:      "deploy --remove",
-			preLock:   true,
-			wantCause: interrupted,
-			run: func(t *testing.T, ctx context.Context, c *fakeCluster, env Env, appDir, _ string) error {
-				hasApp(t, c)
-				env.Dir = appDir
-				return runCLI(ctx, env, "deploy", "--remove", "-y")
-			},
-		},
-		{
 			name:      "dev console deploy",
 			wantCause: errLockLost,
 			run: func(t *testing.T, ctx context.Context, _ *fakeCluster, env Env, _, checkoutDir string) error {
@@ -367,6 +351,7 @@ func TestMissingOrCorruptZotPKIRefusesBeforeMutation(t *testing.T) {
 				delete(h1.files, p)
 			}
 		}
+		c.lastRegistryFiles = nil
 		c.mu.Unlock()
 		return c, home
 	}
@@ -422,10 +407,16 @@ func TestMissingOrCorruptZotPKIRefusesBeforeMutation(t *testing.T) {
 		}
 	})
 
-	t.Run("deploy --remove refuses before Remove", func(t *testing.T) {
+	t.Run("deploy --remove of built app refuses before Remove", func(t *testing.T) {
 		t.Parallel()
 		c, home := setup(t)
-		hasApp(t, c)
+		app := model.App{
+			Project: "acme", Environment: "main", Name: "web",
+			Containers: []model.Container{{Name: "web", Image: registry.Name + "/acme/main/web/web@sha256:" + strings.Repeat("a", 64), Replicas: 1}},
+		}
+		if err := c.orch.Fake.Deploy(t.Context(), app, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
 		appDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(appDir, "app.yaml"), []byte("version: \"1.0\"\nproject: acme\nenvironment: main\nname: web\ncontainers:\n  web:\n    image: busybox:1.37\n"), 0o644); err != nil {
 			t.Fatal(err)

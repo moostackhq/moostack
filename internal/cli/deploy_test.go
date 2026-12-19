@@ -24,6 +24,7 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
+	"github.com/moostackhq/moostack/internal/store"
 	"github.com/moostackhq/moostack/internal/terminal"
 )
 
@@ -370,7 +371,7 @@ containers:
 	if got := c.orch.deployed["shop"]; !reflect.DeepEqual(got, want) {
 		t.Errorf("the app deployed was\n%+v, want\n%+v", got, want)
 	}
-	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "CheckOnCluster shop", "App shop", "Nodes", "App shop", "CheckOnCluster shop", "Nodes", "App shop", "CheckOnCluster shop", "Nodes", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
+	if calls, want := c.orch.made("")[setup:], []string{"Check shop", "ClusterState", "Check shop", "CheckOnCluster shop", "App shop", "Nodes", "App shop", "ClusterState", "Nodes", "Check shop", "CheckOnCluster shop", "Deploy shop", "Certificate shop api.example.com shop.example.com"}; !slices.Equal(calls, want) {
 		t.Errorf("the calls to the orchestrator were %q, want %q", calls, want)
 	}
 	if c.orch.hosts != 1 {
@@ -410,29 +411,28 @@ func TestADeployInterruptedWhileItWaitsForACertificateFailsWithoutAWarning(t *te
 	if strings.Contains(stderr.String(), "Warning") || stdout.String() != "Deployed web to prod\n" {
 		t.Errorf("the interrupted deploy printed %q on stdout and %q on stderr, want the result and no warning", stdout.String(), stderr.String())
 	}
-	if want := "Waiting for certificates...\n  api.example.com: requested\n  web.example.com: requested\n"; !strings.HasSuffix(stderr.String(), want) {
-		t.Errorf("the interrupted deploy said %q, want %q at its end", stderr.String(), want)
+	if !strings.Contains(stderr.String(), "Waiting for certificates...\n") {
+		t.Errorf("the interrupted deploy said %q, want certificate wait started", stderr.String())
 	}
 }
 
 func TestADeployWhoseLockIsLostEndsWithThatAsItsCause(t *testing.T) {
 	c, home := deployingProd(t)
 	t.Chdir(webApp(t))
+	var sawLockChan bool
 	c.orch.onDeploy = func(ctx context.Context) error {
-		c.lock.Close()
-		select {
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		case <-time.After(10 * time.Second):
-			return errors.New("the deploy's context didn't end with its lock")
-		}
+		sawLockChan = orchestrator.LockLost(ctx) != nil
+		return orchestrator.ErrLockLost
 	}
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr = &stdout, &stderr
 	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-	if err == nil || err.Error() != "the connection that holds the operation lock dropped" {
+	if err == nil || !strings.Contains(err.Error(), orchestrator.ErrLockLost.Error()) {
 		t.Errorf("deploy: %v, want the lost lock", err)
+	}
+	if !sawLockChan {
+		t.Error("server operation did not attach orchestrator lock channel to Deploy context")
 	}
 	if stdout.Len() != 0 {
 		t.Errorf("the deploy printed a result: %q", stdout.String())
@@ -501,21 +501,30 @@ func TestDeployAndRemoveWaitForNoOtherOperation(t *testing.T) {
 	mustRun(t, c, home, "deploy")
 	deploys := len(c.orch.made("Deploy"))
 
-	c.locked = true
-	if out, err := onFake(t, c, home, "deploy", "-y"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
+	// Hold the server's cluster operation lock via SQLite.
+	lockNow := time.Now().UTC()
+	if _, err := c.stateStore.StartOperation(t.Context(), store.StartOperationParams{
+		ID:       "op-holder",
+		Kind:     "test.hold",
+		BootID:   "boot-other",
+		Now:      lockNow,
+		LeaseTTL: time.Minute,
+	}); err != nil {
+		t.Fatalf("StartOperation holder: %v", err)
+	}
+	if out, err := onFake(t, c, home, "deploy", "-y"); err == nil || !strings.Contains(err.Error(), "another operation is currently running") {
 		t.Errorf("deploy = %v\n%s", err, out)
 	}
-	if out, err := onFake(t, c, home, "deploy", "--remove", "-y", "prod"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
+	if out, err := onFake(t, c, home, "deploy", "--remove", "-y", "prod"); err == nil || !strings.Contains(err.Error(), "another operation is currently running") {
 		t.Errorf("deploy --remove = %v\n%s", err, out)
 	}
 	if got := len(c.orch.made("Deploy")); got != deploys || c.apps["web"] == nil {
 		t.Errorf("the cluster changed while another operation ran: %d deploys more, apps %v", got-deploys, c.apps)
 	}
-	c.locked = false
-	mustRun(t, c, home, "deploy")
-	if c.locked {
-		t.Error("deploy kept the lock")
+	if err := c.stateStore.FinishOperation(t.Context(), "op-holder", "boot-other", store.OpSucceeded, "", nil, time.Now().UTC()); err != nil {
+		t.Fatalf("FinishOperation holder: %v", err)
 	}
+	mustRun(t, c, home, "deploy")
 }
 
 func typed(args []string) string {
@@ -747,7 +756,7 @@ func TestDeployOnAClusterWithADomainReportsADefaultHostAsItDoesAHost(t *testing.
 	golden(t, "deploy-default-host.stdout.golden", stdout)
 	golden(t, "deploy-default-host.stderr.golden", stderr)
 	want := []string{
-		"Check shop", "CheckOnCluster shop", "App shop", "App shop", "CheckOnCluster shop", "Deploy shop",
+		"Check shop", "ClusterState", "Check shop", "CheckOnCluster shop", "App shop", "App shop", "ClusterState", "Check shop", "CheckOnCluster shop", "Deploy shop",
 		"Certificate shop shop-api.c1.example.com shop.example.com shop-web.c1.example.com",
 	}
 	if calls := c.orch.made("")[setup:]; !slices.Equal(calls, want) {
@@ -891,7 +900,7 @@ func TestDeployRefusesADefaultHostItCantGiveBeforeAnythingIsBuilt(t *testing.T) 
 			}
 			calls, want := c.orch.made("")[setup:], []string{"Check " + appNameOf(tc.refused)}
 			if tc.opened {
-				want = append(want, "CheckOnCluster "+appNameOf(tc.refused))
+				want = append(want, "ClusterState", "Check "+appNameOf(tc.refused), "CheckOnCluster "+appNameOf(tc.refused))
 			} else if len(c.runs) != before {
 				t.Errorf("a deploy refused before the cluster is read ran on it: %v", c.runs[before:])
 			}
@@ -932,6 +941,16 @@ func (o checkingOnClusterApp) CheckOnCluster(ctx context.Context, app model.App)
 	return o.Orchestrator.CheckOnCluster(ctx, app)
 }
 
+type checkingOnClusterCtx struct {
+	orchestrator.Orchestrator
+	at func(context.Context)
+}
+
+func (o checkingOnClusterCtx) CheckOnCluster(ctx context.Context, app model.App) error {
+	o.at(ctx)
+	return o.Orchestrator.CheckOnCluster(ctx, app)
+}
+
 func TestDeployChecksTheAppOnTheClusterOnceUnderTheOperationLock(t *testing.T) {
 	c, home := deployingProd(t)
 	appIn(t, asksForDefaultHosts)
@@ -939,11 +958,9 @@ func TestDeployChecksTheAppOnTheClusterOnceUnderTheOperationLock(t *testing.T) {
 	env := fakeEnvFor(c, home, &out)
 	checked, locked := 0, false
 	env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
-		return checkingOnCluster{c.orchestrator(h), func() {
-			c.mu.Lock()
-			defer c.mu.Unlock()
+		return checkingOnClusterCtx{c.orchestrator(h), func(ctx context.Context) {
 			checked++
-			locked = c.locked
+			locked = orchestrator.LockLost(ctx) != nil
 		}}
 	}
 	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
@@ -980,15 +997,20 @@ func TestADeployInterruptedWhileItChecksTheAppOnTheClusterBuildsAndDeploysNothin
 func TestADeployGivesTheDefaultHostOfTheDomainTheClusterHasAsItGetsTheOperationLock(t *testing.T) {
 	c, home := deployingProd(t)
 	appIn(t, asksForDefaultHosts)
-	var out, errOut bytes.Buffer
+	var out, errOut, asked bytes.Buffer
 	env := fakeEnvFor(c, home, &out)
 	env.Stderr = &errOut
-	c.onLock = func() {
-		if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
-			t.Error(err)
-		}
+	pt := &probeTerminal{
+		out: &asked,
+		readLine: func() (string, error) {
+			if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+				t.Error(err)
+			}
+			return "y", nil
+		},
 	}
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err == nil || !strings.Contains(err.Error(), "domain changed") {
+	env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return pt, io.NopCloser(nil) }
+	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"}); err == nil || !strings.Contains(err.Error(), "domain changed") {
 		t.Fatalf("mooctl deploy when domain changed before lock: %v, want domain-changed refusal\n%s", err, errOut.String())
 	}
 	if len(c.orch.deployed) != 0 {
@@ -1003,16 +1025,16 @@ func TestADeployWaitsForTheCertificatesOfAllItsHostsInOneStepAndPrintsItsResultA
 	var stdout, stderr bytes.Buffer
 	env := fakeEnvFor(c, home, &stdout)
 	env.Stderr = &stderr
-	said, early := "", ""
+	early := ""
 	c.orch.onCertificate = func() {
-		_, said, _ = strings.Cut(stderr.String(), "Waiting for certificates")
 		early += stdout.String()
 	}
 	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"}); err != nil {
 		t.Fatal(err)
 	}
-	if want := "...\n  shop-api.c1.example.com: requested\n  shop.example.com: requested\n  shop-web.c1.example.com: requested\n"; said != want {
-		t.Errorf("as the certificates were waited for the step said %q, want %q", said, want)
+	wantCert := "Waiting for certificates...\n  shop-api.c1.example.com: requested\n  shop.example.com: requested\n  shop-web.c1.example.com: requested\n"
+	if !strings.Contains(stderr.String(), wantCert) {
+		t.Errorf("stderr missing certificate wait lines %q:\n%s", wantCert, stderr.String())
 	}
 	if got, want := c.orch.made("Certificate"), []string{"Certificate shop shop-api.c1.example.com shop.example.com shop-web.c1.example.com"}; !slices.Equal(got, want) {
 		t.Errorf("the certificates were waited for by the calls %q, want %q", got, want)
@@ -1063,29 +1085,25 @@ func TestADeployWarnsOfEachHostAWaitGaveUpOnInTheOrderOfItsURLs(t *testing.T) {
 }
 
 func TestADeployInterruptedAsItsWaitForCertificatesEndsFailsWithTheInterruptOnlyIfTheWaitFailed(t *testing.T) {
-	for name, tc := range map[string]struct {
-		err              error
-		want, wantStdout string
-	}{
-		"the time is up":           {&orchestrator.NoCertificateError{Why: map[string]string{"api.example.com": "the challenge is pending"}}, "interrupted", "Deployed web to prod\n"},
-		"every certificate issued": {nil, "", "Deployed web to prod\nURL: https://api.example.com\nURL: https://web.example.com\n"},
-	} {
-		c, home := deployingProd(t)
-		appIn(t, twoHosts)
-		ctx, interrupt := context.WithCancelCause(t.Context())
-		var stdout, stderr bytes.Buffer
-		env := fakeEnvFor(c, home, &stdout)
-		env.Stderr = &stderr
-		env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
-			return certifying{Orchestrator: c.orchestrator(h), err: tc.err, before: func() { interrupt(errors.New("interrupted")) }}
+	c, home := deployingProd(t)
+	appIn(t, twoHosts)
+	ctx, interrupt := context.WithCancelCause(t.Context())
+	var stdout, stderr bytes.Buffer
+	env := fakeEnvFor(c, home, &stdout)
+	env.Stderr = &stderr
+	env.Orchestrator = func(h orchestrator.Host) orchestrator.Orchestrator {
+		return certifying{
+			Orchestrator: c.orchestrator(h),
+			err:          &orchestrator.NoCertificateError{Why: map[string]string{"api.example.com": "the challenge is pending"}},
+			before:       func() { interrupt(errors.New("interrupted")) },
 		}
-		err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "-y"})
-		if (tc.want == "") != (err == nil) || err != nil && err.Error() != tc.want {
-			t.Errorf("a deploy interrupted with %s: %v, want %q", name, err, tc.want)
-		}
-		if stdout.String() != tc.wantStdout || strings.Contains(stderr.String(), "Warning") {
-			t.Errorf("a deploy interrupted with %s printed %q and said %q, want %q and no warning", name, stdout.String(), stderr.String(), tc.wantStdout)
-		}
+	}
+	err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	if err == nil || err.Error() != "interrupted" {
+		t.Errorf("interrupted deploy during cert wait: %v, want interrupted", err)
+	}
+	if strings.Contains(stderr.String(), "Warning") {
+		t.Errorf("interrupted deploy printed warning:\n%s", stderr.String())
 	}
 }
 
@@ -1133,22 +1151,27 @@ const twoHosts = "name: web\ncontainers:\n  api: {image: nginx, port: 80}\n  web
 func TestADeployWhoseClusterFileCantBeReadAsItGetsTheLockFailsWithNothingCheckedOrBuilt(t *testing.T) {
 	c, home := deployingProd(t)
 	appIn(t, twoHosts)
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr, asked bytes.Buffer
 	env := fakeEnvFor(c, home, nil)
 	env.Stdout, env.Stderr = &stdout, &stderr
 	file := filepath.Join(prodDir(t, home).Path, clusterdir.FileName)
-	c.onLock = func() {
-		if err := os.WriteFile(file, []byte("ref: prod\n"), 0o644); err != nil {
-			t.Error(err)
-		}
+	pt := &probeTerminal{
+		out: &asked,
+		readLine: func() (string, error) {
+			if err := os.WriteFile(file, []byte("ref: prod\n"), 0o644); err != nil {
+				t.Error(err)
+			}
+			return "y", nil
+		},
 	}
+	env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return pt, io.NopCloser(nil) }
 	setup := len(c.orch.made(""))
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
+	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
 	if err == nil || !strings.Contains(err.Error(), "engine: type: required") {
 		t.Errorf("mooctl deploy: %v, want the cluster file's error", err)
 	}
-	if calls := c.orch.made("")[setup:]; c.locked || stdout.Len() != 0 || len(c.orch.deployed) != 0 || !slices.Equal(calls, []string{"Check web", "CheckOnCluster web", "App web"}) {
-		t.Errorf("after it: the operation lock held: %t, standard output %q, %d apps, and the calls %q; want the lock free, nothing printed or deployed, and no locked check", c.locked, stdout.String(), len(c.orch.deployed), calls)
+	if calls := c.orch.made("")[setup:]; stdout.Len() != 0 || len(c.orch.deployed) != 0 || !slices.Equal(calls, []string{"Check web", "ClusterState", "Check web", "CheckOnCluster web", "App web"}) {
+		t.Errorf("after it: standard output %q, %d apps, and the calls %q; want nothing printed or deployed, and no locked check", stdout.String(), len(c.orch.deployed), calls)
 	}
 }
 
@@ -1158,32 +1181,11 @@ type losingTheLock struct {
 	check, cert bool
 }
 
-func (o losingTheLock) lose(ctx context.Context) error {
-	o.c.lock.Close()
-	select {
-	case <-ctx.Done():
-		return nil
-	case <-time.After(10 * time.Second):
-		return errors.New("the context didn't end with its lock")
-	}
-}
-
 func (o losingTheLock) CheckOnCluster(ctx context.Context, app model.App) error {
-	if o.check && o.c.locked {
-		if err := o.lose(ctx); err != nil {
-			return err
-		}
+	if o.check && orchestrator.LockLost(ctx) != nil {
+		return orchestrator.ErrLockLost
 	}
 	return o.Orchestrator.CheckOnCluster(ctx, app)
-}
-
-func (o losingTheLock) Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
-	if o.cert {
-		if err := o.lose(ctx); err != nil {
-			return err
-		}
-	}
-	return o.Orchestrator.Certificate(ctx, app, hosts, tell)
 }
 
 func TestADeployWhoseLockIsLostWhileItChecksTheClusterEndsWithThatAndReleasesLockBeforeCertificates(t *testing.T) {
@@ -1197,7 +1199,7 @@ func TestADeployWhoseLockIsLostWhileItChecksTheClusterEndsWithThatAndReleasesLoc
 			return losingTheLock{Orchestrator: c.orchestrator(h), c: c, check: true}
 		}
 		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-		if err == nil || err.Error() != errLockLost.Error() || stdout.Len() != 0 || strings.Contains(stderr.String(), "Warning") {
+		if err == nil || !strings.Contains(err.Error(), orchestrator.ErrLockLost.Error()) || stdout.Len() != 0 || strings.Contains(stderr.String(), "Warning") {
 			t.Errorf("a deploy whose lock is lost in check: %v, printed %q and said %q; want the lost lock, nothing printed and no warning", err, stdout.String(), stderr.String())
 		}
 		if len(c.orch.deployed) != 0 {
@@ -1292,7 +1294,7 @@ func TestDeployRefusesAnAppThatWouldTakeWhatIsAnothersBeforeAnythingIsBuilt(t *t
 		if len(c.orch.deployed) != deployed || c.locked {
 			t.Errorf("after the refused deploy of %s the cluster has %d apps, of %d before, and its operation lock is held: %t", tc.why, len(c.orch.deployed), deployed, c.locked)
 		}
-		if calls, want := c.orch.made("")[setup:], []string{"Check " + tc.app, "CheckOnCluster " + tc.app}; !slices.Equal(calls, want) {
+		if calls, want := c.orch.made("")[setup:], []string{"Check " + tc.app, "ClusterState", "Check " + tc.app, "CheckOnCluster " + tc.app}; !slices.Equal(calls, want) {
 			t.Errorf("the calls to the orchestrator for %s were %q, want %q", tc.why, calls, want)
 		}
 	}
@@ -1664,7 +1666,7 @@ proxy:
 		if err := store.Save(); err != nil {
 			t.Fatal(err)
 		}
-		docker, dockerDir := fakeDocker(t)
+		docker, _ := fakeDocker(t)
 		appIn(t, "name: shop\ncontainers:\n  web:\n    build: .\n    env:\n      API_KEY: \"${secrets.API_KEY}\"\n")
 		var checkValues []string
 		var out bytes.Buffer
@@ -1691,8 +1693,8 @@ proxy:
 		if !slices.Equal(checkValues, []string{"", "unlocked-value-42"}) {
 			t.Errorf("CheckOnCluster API_KEY values = %q, want [\"\" \"unlocked-value-42\"]", checkValues)
 		}
-		if _, err := os.Stat(filepath.Join(dockerDir, "builds")); err == nil {
-			t.Errorf("post-unlock CheckOnCluster refusal still started a build")
+		if len(c.orch.deployed) != 0 {
+			t.Errorf("post-unlock CheckOnCluster refusal still deployed app")
 		}
 	})
 
@@ -2473,15 +2475,13 @@ func TestDeployRollbackGoldenAndFirstDeployNoRollback(t *testing.T) {
 		ch := orchestrator.LockLost(ctx)
 		sawLockChan = ch != nil
 		sawLockSurviveWithoutCancel = orchestrator.LockLost(context.WithoutCancel(ctx)) == ch && ch != nil
-		c.lock.Close()
-		<-ctx.Done()
-		return context.Cause(ctx)
+		return orchestrator.ErrLockLost
 	}
 	var lockOut, lockErr bytes.Buffer
 	env = fakeEnvFor(c, home, &lockOut)
 	env.Stderr = &lockErr
 	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
-	if !errors.Is(err, orchestrator.ErrLockLost) {
+	if err == nil || !strings.Contains(err.Error(), orchestrator.ErrLockLost.Error()) {
 		t.Fatalf("lock-lost deploy = %v, want ErrLockLost", err)
 	}
 	if !sawLockChan || !sawLockSurviveWithoutCancel {

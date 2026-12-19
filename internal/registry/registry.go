@@ -33,6 +33,13 @@ func Push(ctx context.Context, layouts map[string]string, host, repo string, dia
 		return "", fmt.Errorf("pushing to the cluster's registry at %s: %w", host, err)
 	}
 	defer closeIdle()
+	return PushWithTransport(ctx, layouts, host, repo, tr, progress)
+}
+
+func PushWithTransport(ctx context.Context, layouts map[string]string, host, repo string, tr http.RoundTripper, progress func(complete, total int64)) (string, error) {
+	if tr == nil {
+		return "", errors.New("registry push transport is required")
+	}
 	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
 	arches := make([]string, 0, len(layouts))
 	for arch := range layouts {

@@ -1189,11 +1189,9 @@ func TestDeployPostPullReResolutionRefusesConflictSymlinkAndRename(t *testing.T)
 		pt := &probeTerminal{
 			out: &asked,
 			readLine: func() (string, error) {
+				_ = os.Rename(filepath.Join(appDir, "secrets.main.enc.yaml"), filepath.Join(appDir, "secrets.main.enc.yml"))
 				return "y", nil
 			},
-		}
-		c.onLock = func() {
-			_ = os.Rename(filepath.Join(appDir, "secrets.main.enc.yaml"), filepath.Join(appDir, "secrets.main.enc.yml"))
 		}
 		var stdout, stderr bytes.Buffer
 		env := fakeEnvFor(c, home, &stderr)

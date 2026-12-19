@@ -108,6 +108,16 @@ func (r cliClusterRegistry) ReadNodeTLS(ctx context.Context, cp cluster.Host) (*
 	return r.base.ReadNodeTLS(ctx, cp)
 }
 
+func (r cliClusterRegistry) ReadServerTLS(ctx context.Context, cp cluster.Host, cpAddr netip.Addr) (*model.ServerRegistryTLS, error) {
+	type serverTLSReader interface {
+		ReadServerTLS(ctx context.Context, cp cluster.Host, cpAddr netip.Addr) (*model.ServerRegistryTLS, error)
+	}
+	if sr, ok := r.base.(serverTLSReader); ok {
+		return sr.ReadServerTLS(ctx, cp, cpAddr)
+	}
+	return nil, nil
+}
+
 func (r cliClusterRegistry) PushConsole(ctx context.Context, cp cluster.Host, node clusterdir.Node, tarballPath string, progress func(complete, total int64)) (string, string, error) {
 	return r.base.PushConsole(ctx, cp, node, tarballPath, progress)
 }

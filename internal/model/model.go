@@ -36,14 +36,15 @@ func (r AppRef) Compare(other AppRef) int {
 }
 
 type App struct {
-	Project     string
-	Environment string
-	Name        string
-	Containers  []Container
-	Cron        []Cron
-	Routes      []Route
-	Domain      string
-	VolumeSpecs []VolumeSpec
+	Project             string
+	Environment         string
+	Name                string
+	Containers          []Container
+	Cron                []Cron
+	Routes              []Route
+	Domain              string
+	VolumeSpecs         []VolumeSpec
+	RegistryCredentials []RegistryAuth
 }
 
 type VolumeSpec struct {
@@ -302,6 +303,24 @@ func (r *RegistryTLS) Validate() error {
 	return nil
 }
 
+func (r *RegistryTLS) ValidateRole(role string) error {
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	cert, err := tls.X509KeyPair(r.ClientCert, r.ClientKey)
+	if err != nil {
+		return errors.New("registry client certificate and key don't match")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return errors.New("registry client certificate isn't valid X.509")
+	}
+	if leaf.Subject.CommonName != role {
+		return fmt.Errorf("registry client certificate has role %q, want %q", leaf.Subject.CommonName, role)
+	}
+	return nil
+}
+
 func (r *RegistryTLS) Clone() *RegistryTLS {
 	if r == nil {
 		return nil
@@ -374,8 +393,9 @@ type ClusterFeatures struct {
 }
 
 type ConsoleSpec struct {
-	Version string
-	Image   string
+	Version  string
+	Image    string
+	Registry *ServerRegistryTLS `json:"-" yaml:"-"`
 }
 
 type ComponentState struct {

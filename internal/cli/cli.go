@@ -129,6 +129,7 @@ func New(env Env) *cli.Command {
 			clusterCommand(env),
 			secretCommand(env),
 			deployCommand(env),
+			appCommand(env),
 			logsCommand(env),
 			execCommand(env),
 			consoleCommand(env),

@@ -352,8 +352,10 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("console API egress cidr = %v, want 10.0.1.3/32", cidr)
 	}
 	apiPorts := apiRule["ports"].([]any)
-	if len(apiPorts) != 1 || apiPorts[0].(map[string]any)["port"] != 6443 || apiPorts[0].(map[string]any)["protocol"] != "TCP" {
-		t.Errorf("console API egress ports = %v, want TCP 6443", apiPorts)
+	if len(apiPorts) != 2 ||
+		apiPorts[0].(map[string]any)["port"] != 6443 || apiPorts[0].(map[string]any)["protocol"] != "TCP" ||
+		apiPorts[1].(map[string]any)["port"] != 5000 || apiPorts[1].(map[string]any)["protocol"] != "TCP" {
+		t.Errorf("console API egress ports = %v, want TCP 6443 and TCP 5000", apiPorts)
 	}
 
 	solverSpec := docs[3]["spec"].(map[string]any)

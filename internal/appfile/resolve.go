@@ -36,6 +36,7 @@ const (
 type token struct {
 	kind  tokenKind
 	value string
+	name  string
 }
 
 type template []token
@@ -244,7 +245,7 @@ func (c *compiler) compile(fieldPath, raw string, allowSecrets bool) (template, 
 				}
 				c.usedSecrets[secName] = storeKey
 				flush()
-				out = append(out, token{kind: tokenSecret, value: storeKey})
+				out = append(out, token{kind: tokenSecret, value: storeKey, name: secName})
 			case "proxy":
 				if len(parts) != 3 || model.CheckName(parts[1]) != nil {
 					return nil, fmt.Errorf("%s: invalid reference \"${%s}\"", fieldPath, safeExpr(expr))

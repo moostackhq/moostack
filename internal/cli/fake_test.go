@@ -23,8 +23,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -51,6 +54,8 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/sshclient"
+	"github.com/moostackhq/moostack/internal/store"
+	"github.com/moostackhq/moostack/internal/store/sqlite"
 )
 
 func testHostKey(t testing.TB) ssh.PublicKey {
@@ -76,6 +81,7 @@ type fakeCluster struct {
 	nodes                                                       map[string]fakeClusterNode
 	apps                                                        map[string]map[string]bool
 	orch                                                        *fakeOrchestrator
+	stateStore                                                  *sqlite.Store
 	locked                                                      bool
 	lock                                                        *fakeLock
 	runs                                                        []string
@@ -1218,23 +1224,119 @@ func (t staticTokenAuth) Authenticate(_ context.Context, r *http.Request) (auth.
 	return auth.Principal{Subject: "admin", Method: auth.MethodSSHToken}, nil
 }
 
-func inProcessAPIClient(_ context.Context, _ remote, _ clusterdir.Cluster, orch orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+type fakeServerRegistry struct {
+	c *fakeCluster
+}
+
+func (r *fakeServerRegistry) dial(ctx context.Context, _ string) (net.Conn, error) {
+	r.c.mu.Lock()
+	addr := r.c.registry
+	r.c.mu.Unlock()
+	if addr == "" {
+		return nil, errors.New("fake cluster has no registry listening")
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+}
+
+func (r *fakeServerRegistry) ProxyHandler() http.Handler {
+	target := &url.URL{Scheme: "https", Host: r.c.registryHost()}
+	tr := r.c.registryTransport()
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+		},
+		Transport:     tr,
+		FlushInterval: -1,
+	}
+}
+
+func (r *fakeServerRegistry) TagLive(ctx context.Context, repo, digest string) error {
+	return registry.Tag(ctx, r.c.registryHost(), repo, digest, "live", r.dial, r.c.registryTLS())
+}
+
+func (r *fakeServerRegistry) PushedUnder(ctx context.Context, prefix string) ([]registry.Pushed, error) {
+	return registry.PushedUnder(ctx, r.c.registryHost(), prefix, r.dial, r.c.registryTLS())
+}
+
+func (r *fakeServerRegistry) RemovePushed(ctx context.Context, pushed []registry.Pushed) error {
+	return registry.RemovePushed(ctx, r.c.registryHost(), pushed, r.dial, r.c.registryTLS())
+}
+
+func (c *fakeCluster) ensureStateStore(ctx context.Context, cl clusterdir.Cluster) (*sqlite.Store, error) {
+	c.mu.Lock()
+	st := c.stateStore
+	if st == nil {
+		opened, err := sqlite.Open(context.Background(), filepath.Join(c.t.TempDir(), "server.db"))
+		if err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		c.stateStore = opened
+		c.t.Cleanup(func() { _ = opened.Close() })
+		st = opened
+	}
+	c.mu.Unlock()
+
+	cur, err := st.GetClusterState(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		_, err = st.PutClusterState(ctx, store.ClusterRecord{
+			Domain: cl.Domain,
+			Storage: store.ClusterStorage{
+				Default: cl.Storage.Default,
+			},
+			UpdatedAt: time.Now().UTC(),
+		}, 0)
+		return st, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cur.Domain != cl.Domain || cur.Storage.Default != cl.Storage.Default {
+		cur.Domain = cl.Domain
+		cur.Storage.Default = cl.Storage.Default
+		cur.UpdatedAt = time.Now().UTC()
+		if _, err := st.PutClusterState(ctx, cur, cur.Revision); err != nil && !errors.Is(err, store.ErrRevisionMismatch) {
+			return nil, err
+		}
+	}
+	return st, nil
+}
+
+func (c *fakeCluster) inProcessAPIClient(ctx context.Context, _ remote, cl clusterdir.Cluster, orch orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
 	const testTok = "mst_inprocess_test_token"
-	srv := server.NewWithAuthenticator(server.NewService(orch, nil), nil, staticTokenAuth(testTok))
+	st, err := c.ensureStateStore(ctx, cl)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	var opts []server.ServiceOption
+	c.mu.Lock()
+	hasReg := len(c.registryFilesLocked()) > 0
+	c.mu.Unlock()
+	if hasReg {
+		opts = append(opts, server.WithRegistry(&fakeServerRegistry{c: c}))
+	}
+	svc := server.NewServiceWithOptions(orch, st, "boot-fake-cli", opts...)
+	srv := server.NewWithAuthenticator(svc, nil, staticTokenAuth(testTok))
 	ts := httptest.NewServer(srv)
 	client, err := apiclient.NewWithHTTPClient(ts.URL, testTok, ts.Client(), nil)
 	if err != nil {
 		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
 		return nil, func() {}, err
 	}
 	return client, func() {
 		ts.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		svc.Shutdown(shutCtx)
 		srv.Wait()
 	}, nil
 }
 
 func fakeEnvFor(c *fakeCluster, home string, out *bytes.Buffer) Env {
-	return Env{Home: home, ConfigDir: home + "/.config", CacheDir: home + "/.cache", LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, ReleaseSet: c.releaseSet, BuildInfo: c.buildInfo, Orchestrator: c.orchestrator, APIClient: inProcessAPIClient, Lookup: c.lookup}
+	return Env{Home: home, ConfigDir: home + "/.config", CacheDir: home + "/.cache", LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, ReleaseSet: c.releaseSet, BuildInfo: c.buildInfo, Orchestrator: c.orchestrator, APIClient: c.inProcessAPIClient, Lookup: c.lookup}
 }
 
 func (c *fakeCluster) ingress(addr string) net.Conn {

@@ -38,8 +38,28 @@ type fakeCluster struct {
 }
 
 func (f *fakeCluster) Capabilities() orchestrator.Capabilities { return f.caps }
+func (f *fakeCluster) IsReservedScope(name string) bool {
+	return name == "default" || name == "moostack-system"
+}
 func (f *fakeCluster) ClusterState(context.Context) (model.ClusterState, error) {
 	return f.state, nil
+}
+func (f *fakeCluster) Check(model.App) error                         { return nil }
+func (f *fakeCluster) CheckOnCluster(context.Context, model.App) error { return nil }
+func (f *fakeCluster) AppSecrets(context.Context, model.AppRef) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+func (f *fakeCluster) PutAppSecrets(context.Context, model.AppRef, map[string]string) error {
+	return nil
+}
+func (f *fakeCluster) Deploy(context.Context, model.App, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) Certificate(context.Context, model.AppRef, []string, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) Remove(context.Context, model.AppRef, func(orchestrator.Progress)) error {
+	return nil
 }
 func (f *fakeCluster) Environments(context.Context) ([]model.EnvironmentRef, error) {
 	return f.envs, nil

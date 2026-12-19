@@ -621,7 +621,7 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 					`!object.spec.template.spec.?hostIPC.orValue(false) && `+
 					`size(object.spec.template.spec.?initContainers.orValue([])) == 0 && `+
 					`size(object.spec.template.spec.?ephemeralContainers.orValue([])) == 0 && `+
-					`object.spec.template.spec.?volumes.orValue([]).all(v, !has(v.hostPath) && !has(v.secret) && !has(v.configMap) && !has(v.projected) && (has(v.emptyDir) || (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == '%s'))) && `+
+					`object.spec.template.spec.?volumes.orValue([]).all(v, !has(v.hostPath) && !has(v.configMap) && !has(v.projected) && (has(v.emptyDir) || (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == '%s') || (has(v.secret) && v.secret.secretName == '%s'))) && `+
 					`size(object.spec.template.spec.containers) == 1 && `+
 					`object.spec.template.spec.containers[0].name == 'server' && `+
 					`object.spec.template.spec.containers[0].image.matches('^ghcr\\.io/moostackhq/server:(v[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?|edge-[0-9a-f]+)(@sha256:[0-9a-f]{64})?$') && `+
@@ -633,14 +633,14 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 					`!(has(object.spec.template.spec.containers[0].livenessProbe) && has(object.spec.template.spec.containers[0].livenessProbe.exec)) && `+
 					`!(has(object.spec.template.spec.containers[0].readinessProbe) && has(object.spec.template.spec.containers[0].readinessProbe.exec)) && `+
 					`!(has(object.spec.template.spec.containers[0].startupProbe) && has(object.spec.template.spec.containers[0].startupProbe.exec)) && `+
-					`object.spec.template.spec.containers[0].?volumeMounts.orValue([]).all(m, m.mountPath in ['/run/server', '/var/lib/moostack']) && `+
+					`object.spec.template.spec.containers[0].?volumeMounts.orValue([]).all(m, m.mountPath in ['/run/server', '/var/lib/moostack', '%s'] && (m.mountPath != '%s' || m.?readOnly.orValue(false))) && `+
 					`!object.spec.template.spec.containers[0].?securityContext.?privileged.orValue(false) && `+
 					`object.spec.template.spec.containers[0].?securityContext.?runAsNonRoot.orValue(false) && `+
 					`object.spec.template.spec.containers[0].?securityContext.?runAsUser.orValue(0) > 0 && `+
 					`!object.spec.template.spec.containers[0].?securityContext.?allowPrivilegeEscalation.orValue(true) && `+
 					`object.spec.template.spec.containers[0].?securityContext.?readOnlyRootFilesystem.orValue(false) && `+
 					`size(object.spec.template.spec.containers[0].?securityContext.?capabilities.?add.orValue([])) == 0 && `+
-					`object.spec.template.spec.containers[0].?securityContext.?capabilities.?drop.orValue([]) == ['ALL'])`, serverDataPVCName),
+					`object.spec.template.spec.containers[0].?securityContext.?capabilities.?drop.orValue([]) == ['ALL'])`, serverDataPVCName, serverRegistrySecretName, serverRegistryMountPath, serverRegistryMountPath),
 				"message": "Deployment/server update must keep pinned ghcr.io/moostackhq/server image and hardened securityContext",
 			},
 		},

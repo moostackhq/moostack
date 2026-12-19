@@ -852,8 +852,8 @@ containers:
 		if lockDuringPrompt {
 			t.Error("lock was held during deploy confirmation prompt")
 		}
-		if len(events) != 1 || events[0] != "confirm" {
-			t.Errorf("events on decline = %v, want [confirm] (passphrase must not run before confirm)", events)
+		if len(events) != 2 || events[0] != "passphrase" || events[1] != "confirm" {
+			t.Errorf("events on decline = %v, want [passphrase confirm]", events)
 		}
 		if _, statErr := os.Stat(dockerRan); statErr == nil {
 			t.Error("docker ran before confirmation was accepted")
@@ -879,8 +879,8 @@ containers:
 		errOut.Reset()
 		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return acceptTerm, acceptTerm }
 		_ = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", encKey, "deploy"})
-		if len(events) != 2 || events[0] != "confirm" || events[1] != "passphrase" {
-			t.Errorf("events on accept = %v, want [confirm passphrase]", events)
+		if len(events) != 2 || events[0] != "passphrase" || events[1] != "confirm" {
+			t.Errorf("events on accept = %v, want [passphrase confirm] (passphrase must be cached and asked once)", events)
 		}
 		if _, statErr := os.Stat(dockerRan); statErr != nil {
 			t.Error("docker should have run after confirmation")
@@ -1432,7 +1432,7 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 			},
 		}
 		_, _, err := runPlanCmd(t, t.Context(), c, home, appDir, pt, "deploy")
-		if err == nil || !strings.Contains(err.Error(), "app acme/main/shop on prod changed meanwhile; run again") {
+		if err == nil || !strings.Contains(err.Error(), "changed meanwhile; run again") {
 			t.Fatalf("expected create->update drift error, got %v", err)
 		}
 	})
@@ -1469,7 +1469,7 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 				return "y", nil
 			},
 		}
-		if _, _, err := runPlanCmd(t, t.Context(), c, home, appDir, mutateApp, "deploy", "--remove"); err == nil || !strings.Contains(err.Error(), "app acme/main/shop on prod changed meanwhile") {
+		if _, _, err := runPlanCmd(t, t.Context(), c, home, appDir, mutateApp, "deploy", "--remove"); err == nil || !strings.Contains(err.Error(), "changed meanwhile; run again") {
 			t.Fatalf("expected app drift error, got %v", err)
 		}
 		if _, exists := c.apps["shop"]; !exists {
@@ -1493,7 +1493,7 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 				return "y", nil
 			},
 		}
-		if _, _, err := runPlanCmd(t, t.Context(), c, home, appDir, mutateImages, "deploy", "--remove"); err == nil || !strings.Contains(err.Error(), "images of acme/main/shop on prod changed meanwhile") {
+		if _, _, err := runPlanCmd(t, t.Context(), c, home, appDir, mutateImages, "deploy", "--remove"); err == nil || !strings.Contains(err.Error(), "changed meanwhile; run again") {
 			t.Fatalf("expected image drift error, got %v", err)
 		}
 		pushed, err := registry.PushedUnder(t.Context(), c.registryHost(), "acme/main/shop", func(ctx context.Context, _ string) (net.Conn, error) {

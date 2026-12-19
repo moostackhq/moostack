@@ -25,6 +25,7 @@ import (
 const (
 	apiReadTimeout     = 30 * time.Second
 	maxAPIRequestLen   = 64 << 10
+	maxAppRequestLen   = 1 << 20
 	maxTokenTTLSeconds = 10 * 365 * 24 * 3600
 	maxSSELineBytes    = 64 << 10
 )
@@ -80,11 +81,15 @@ func New(svc *Service, authSvc *auth.Service) *Server {
 }
 
 func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authenticator) *Server {
+	var appMgr console.AppManager
+	if svc != nil && svc.store != nil {
+		appMgr = &consoleAppManager{svc: svc}
+	}
 	s := &Server{
 		service: svc,
 		auth:    authSvc,
 		authn:   authn,
-		console: console.NewWithAuth(svc, authSvc),
+		console: console.NewWithAppManager(svc, authSvc, appMgr),
 		mux:     http.NewServeMux(),
 	}
 
@@ -101,9 +106,17 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("GET /api/v1/cluster/status", s.requireAuth(s.handleClusterStatus))
 	apiMux.HandleFunc("GET /api/v1/cluster/nodes", s.requireAuth(s.handleClusterNodes))
 	apiMux.HandleFunc("GET /api/v1/apps", s.requireAuth(s.handleApps))
+	apiMux.HandleFunc("POST /api/v1/apps/plan", s.requireAuth(s.handleAppPlan))
+	apiMux.HandleFunc("POST /api/v1/apps/apply", s.requireAuth(s.handleAppApply))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}", s.requireAuth(s.handleAppDetail))
+	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/export", s.requireAuth(s.handleAppExport))
+	apiMux.HandleFunc("POST /api/v1/apps/{project}/{env}/{app}/remove/plan", s.requireAuth(s.handleAppRemovePlan))
+	apiMux.HandleFunc("DELETE /api/v1/apps/{project}/{env}/{app}", s.requireAuth(s.handleAppRemove))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/logs", s.requireAuth(s.handleAppLogs))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/exec", s.requireAuth(s.handleAppExec))
+
+	apiMux.HandleFunc("/api/v1/registry/v2/", s.requireAuth(s.handleRegistryProxy))
+	apiMux.HandleFunc("/api/v1/registry/v2", s.requireAuth(s.handleRegistryProxy))
 
 	apiMux.HandleFunc("GET /api/v1/operations", s.requireAuth(s.handleListOperations))
 	apiMux.HandleFunc("GET /api/v1/operations/{id}", s.requireAuth(s.handleGetOperation))
@@ -200,7 +213,11 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestLen)
+	return decodeJSONBodyLimit(w, r, dst, maxAPIRequestLen)
+}
+
+func decodeJSONBodyLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
@@ -465,6 +482,138 @@ func (s *Server) handleAppDetail(w http.ResponseWriter, r *http.Request, _ auth.
 		return
 	}
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleAppPlan(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req AppPlanRequest
+	if !decodeJSONBodyLimit(w, r, &req, maxAppRequestLen) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	plan, err := s.service.PlanApp(ctx, req)
+	if err != nil {
+		if errors.Is(err, ErrInvalidAppRequest) {
+			writeAPIError(w, http.StatusBadRequest, "invalid_app", err.Error())
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "planning app deploy", "app", req.Spec.Ref().String(), "err", err)
+		}
+		writeAPIError(w, http.StatusBadGateway, "app_plan_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handleAppApply(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req AppApplyRequest
+	if !decodeJSONBodyLimit(w, r, &req, maxAppRequestLen) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	op, dedup, err := s.service.ApplyApp(ctx, req)
+	if err != nil {
+		s.writeAppMutationError(w, r, "applying app", err)
+		return
+	}
+	code := http.StatusAccepted
+	if dedup {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, op)
+}
+
+func (s *Server) handleAppRemovePlan(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ref, ok := parseAppRef(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	plan, err := s.service.PlanRemoveApp(ctx, ref)
+	if err != nil {
+		if errors.Is(err, orchestrator.ErrNoApp) {
+			writeAPIError(w, http.StatusNotFound, "no_app", err.Error())
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "planning app removal", "app", ref.String(), "err", err)
+		}
+		writeAPIError(w, http.StatusBadGateway, "app_remove_plan_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
+}
+
+func (s *Server) handleAppRemove(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ref, ok := parseAppRef(w, r)
+	if !ok {
+		return
+	}
+	var req AppRemoveRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	op, dedup, err := s.service.RemoveApp(ctx, ref, req)
+	if err != nil {
+		s.writeAppMutationError(w, r, "removing app", err)
+		return
+	}
+	code := http.StatusAccepted
+	if dedup {
+		code = http.StatusOK
+	}
+	writeJSON(w, code, op)
+}
+
+func (s *Server) handleAppExport(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ref, ok := parseAppRef(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	data, err := s.service.ExportApp(ctx, ref)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "no_app", "no persisted app specification found")
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "exporting app", "app", ref.String(), "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "export_failed", "could not export app")
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) writeAppMutationError(w http.ResponseWriter, r *http.Request, what string, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidAppRequest):
+		writeAPIError(w, http.StatusBadRequest, "invalid_app", err.Error())
+	case errors.Is(err, store.ErrRevisionMismatch):
+		writeAPIError(w, http.StatusConflict, "cluster_revision_mismatch", err.Error())
+	case errors.Is(err, store.ErrAppRevisionMismatch):
+		writeAPIError(w, http.StatusConflict, "app_revision_mismatch", err.Error())
+	case errors.Is(err, store.ErrLockHeld):
+		writeAPIError(w, http.StatusConflict, "lock_held", err.Error())
+	case errors.Is(err, store.ErrIdempotencyConflict):
+		writeAPIError(w, http.StatusConflict, "idempotency_conflict", err.Error())
+	case errors.Is(err, ErrStoreUnavailable), errors.Is(err, operations.ErrManagerClosed):
+		writeAPIError(w, http.StatusServiceUnavailable, "service_unavailable", "server is shutting down or store unavailable")
+	default:
+		if r.Context().Err() == nil {
+			slog.ErrorContext(r.Context(), what, "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+	}
 }
 
 func (s *Server) handleListOperations(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

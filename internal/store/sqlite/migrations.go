@@ -108,4 +108,23 @@ CREATE TABLE IF NOT EXISTS operation_events (
 CREATE INDEX IF NOT EXISTS idx_operation_events_op_id ON operation_events(operation_id, id);
 `,
 	},
+	{
+		version: 3,
+		sql: `
+CREATE TABLE IF NOT EXISTS apps (
+	project TEXT NOT NULL,
+	environment TEXT NOT NULL,
+	name TEXT NOT NULL,
+	spec_json TEXT NOT NULL,
+	secret_hashes_json TEXT NOT NULL DEFAULT '{}',
+	source TEXT NOT NULL CHECK (source IN ('cli', 'console')),
+	app_revision INTEGER NOT NULL DEFAULT 1 CHECK (app_revision >= 1),
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (project, environment, name)
+);
+
+ALTER TABLE operations ADD COLUMN app_revision INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }

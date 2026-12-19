@@ -189,6 +189,10 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		},
 		"Environments": func(f *orchestratortest.Fake) error { _, err := f.Environments(ctx); return err },
 		"App":          func(f *orchestratortest.Fake) error { _, err := f.App(ctx, ref("shop")); return err },
+		"AppSecrets":   func(f *orchestratortest.Fake) error { _, err := f.AppSecrets(ctx, ref("shop")); return err },
+		"PutAppSecrets": func(f *orchestratortest.Fake) error {
+			return f.PutAppSecrets(ctx, ref("shop"), map[string]string{"KEY": "val"})
+		},
 		"Apps":         func(f *orchestratortest.Fake) error { _, err := f.Apps(ctx); return err },
 		"Running":      func(f *orchestratortest.Fake) error { _, err := f.Running(ctx); return err },
 		"Preflight": func(f *orchestratortest.Fake) error {
@@ -275,7 +279,7 @@ func TestAnyMethodOfTheFakeCanBeMadeToFail(t *testing.T) {
 	calls := calls(context.Background())
 	port := reflect.TypeFor[orchestrator.Orchestrator]()
 	for i := range port.NumMethod() {
-		if name := port.Method(i).Name; calls[name] == nil && name != "Capabilities" {
+		if name := port.Method(i).Name; calls[name] == nil && name != "Capabilities" && name != "IsReservedScope" {
 			t.Errorf("no call of %s in this test", name)
 		}
 	}

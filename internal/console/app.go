@@ -2,18 +2,31 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/store"
 )
 
 type appPage struct {
 	shell
-	App        appView
-	Containers []runningContainerView
+	App             appView
+	Containers      []runningContainerView
+	CanManage       bool
+	AppRevision     int64
+	ClusterRevision int64
+	Source          string
+	SecretKeys      []string
+	PullCredentials []model.PullCredentialSpec
+	EditHref        string
+	SecretsHref     string
+	ExportHref      string
+	RemoveHref      string
 }
 
 func (a appView) ZeroRunningAlert() string {
@@ -83,7 +96,7 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 	containers := buildRunningContainers(matched)
 
 	app := env.Apps[ai]
-	render(w, http.StatusOK, "app.html", appPage{
+	page := appPage{
 		shell: shell{
 			Title:             app.Name,
 			Section:           sectionProjects,
@@ -94,5 +107,48 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 		},
 		App:        app,
 		Containers: containers,
-	})
+	}
+	if c.apps != nil {
+		ref := model.AppRef{Project: projectName, Environment: envName, Name: appName}
+		rt, rtErr := c.apps.ClusterRuntime(ctx)
+		if rtErr != nil {
+			slog.ErrorContext(ctx, "reading cluster runtime for app page", "app", ref.String(), "err", rtErr)
+			renderProblem(w, http.StatusBadGateway, shell{
+				Title:             "Error",
+				Section:           sectionProjects,
+				ActiveProject:     projectName,
+				ActiveEnvironment: envName,
+				Drawer:            buildDrawer(refs, projectName, envName),
+				Problem:           "The cluster can't be read.",
+			})
+			return
+		}
+		rec, recErr := c.apps.GetAppRecord(ctx, ref)
+		if recErr != nil && !errors.Is(recErr, store.ErrNotFound) {
+			slog.ErrorContext(ctx, "reading app record for app page", "app", ref.String(), "err", recErr)
+			renderProblem(w, http.StatusBadGateway, shell{
+				Title:             "Error",
+				Section:           sectionProjects,
+				ActiveProject:     projectName,
+				ActiveEnvironment: envName,
+				Drawer:            buildDrawer(refs, projectName, envName),
+				Problem:           "Could not read app specification.",
+			})
+			return
+		}
+		page.CanManage = true
+		base := appHref(projectName, envName, appName)
+		page.EditHref = base + "/edit"
+		page.SecretsHref = base + "/secrets"
+		page.ExportHref = base + "/export"
+		page.RemoveHref = base + "/remove"
+		page.ClusterRevision = rt.ClusterRevision
+		if recErr == nil {
+			page.AppRevision = rec.Revision
+			page.Source = string(rec.Source)
+			page.SecretKeys = slices.Sorted(maps.Keys(rec.SecretHashes))
+			page.PullCredentials = rec.Spec.PullCredentials
+		}
+	}
+	render(w, http.StatusOK, "app.html", page)
 }

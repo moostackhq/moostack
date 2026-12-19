@@ -75,6 +75,9 @@ spec:
               name: run
             - mountPath: /var/lib/moostack
               name: data
+            - mountPath: /run/registry
+              name: registry
+              readOnly: true
       nodeSelector:
         node-role.kubernetes.io/control-plane: "true"
       securityContext:
@@ -92,6 +95,11 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: server-data
+        - name: registry
+          secret:
+            defaultMode: 256
+            optional: true
+            secretName: registry-credentials
 ---
 apiVersion: v1
 kind: Service

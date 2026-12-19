@@ -9,7 +9,6 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/deploy"
-	"github.com/moostackhq/moostack/internal/interrupt"
 )
 
 func deployCommand(env Env) *cli.Command {
@@ -33,59 +32,7 @@ func runDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return removeApp(ctx, env, cmd)
 	}
-	if cmd.NArg() > 1 {
-		return wantArgs(cmd, 1)
-	}
-	overrideTarget, err := parseDeploySecretsOverride(cmd)
-	if err != nil {
-		return err
-	}
-	environment, err := environmentOf(cmd)
-	if err != nil {
-		return err
-	}
-	r := newReport(env)
-	defer r.Close()
-	ctx, stop := interrupt.Context(ctx, func(code int) {
-		r.Close()
-		env.Exit(code)
-	})
-	defer stop()
-
-	dep, err := newAppDeployer(env, cmd)
-	if err != nil {
-		return err
-	}
-	tell := deployEventAdapter(r)
-	plan, err := dep.Plan(ctx, deploy.PlanRequest{
-		AppDir:      env.dir(),
-		Environment: environment,
-		ResolveClusterDir: func() (string, error) {
-			d, err := openCluster(env, cmd)
-			if err != nil {
-				return "", err
-			}
-			return d.Path, nil
-		},
-		SecretsOverride: overrideTarget,
-	}, tell)
-	if err != nil {
-		return formatDeployError(err, env.dir(), "deploy", environment)
-	}
-	defer plan.Close()
-
-	if err := confirmPlan(ctx, env, cmd, formatDeployPlan(plan)); err != nil {
-		return err
-	}
-
-	out, err := dep.Execute(ctx, plan, tell)
-	if out.Deployed {
-		printDeployedResult(env.Stdout, out)
-	}
-	if err != nil {
-		return formatDeployError(err, env.dir(), "deploy", environment)
-	}
-	return nil
+	return runServerDeploy(ctx, env, cmd)
 }
 
 func parseDeploySecretsOverride(cmd *cli.Command) (*deploy.SecretStoreTarget, error) {

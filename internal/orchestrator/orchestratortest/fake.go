@@ -37,6 +37,7 @@ type Fake struct {
 
 	mu             sync.Mutex
 	apps           map[model.AppRef]model.App
+	appSecrets     map[model.AppRef]map[string]string
 	gen            map[model.AppRef]uint64
 	nextGen        uint64
 	named          map[string]model.AppRef
@@ -488,6 +489,52 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 	return err
 }
 
+func (f *Fake) AppSecrets(ctx context.Context, app model.AppRef) (map[string]string, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "AppSecrets"); err != nil {
+		return nil, err
+	}
+	src := f.appSecrets[app]
+	out := make(map[string]string, len(src))
+	maps.Copy(out, src)
+	return out, nil
+}
+
+func (f *Fake) PutAppSecrets(ctx context.Context, app model.AppRef, secrets map[string]string) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "PutAppSecrets"); err != nil {
+		return err
+	}
+	if err := model.CheckName(app.Project); err != nil {
+		return fmt.Errorf("project: %w", err)
+	}
+	if err := model.CheckName(app.Environment); err != nil {
+		return fmt.Errorf("environment: %w", err)
+	}
+	if err := model.CheckName(app.Name); err != nil {
+		return fmt.Errorf("name: %w", err)
+	}
+	for k := range secrets {
+		if k == "" || len(k) > 253 {
+			return fmt.Errorf("invalid secret key %q", k)
+		}
+	}
+	if len(secrets) == 0 {
+		delete(f.appSecrets, app)
+		return nil
+	}
+	if _, exists := f.apps[app]; !exists {
+		return fmt.Errorf("writing %s's secrets: %w", app, orchestrator.ErrNoApp)
+	}
+	if f.appSecrets == nil {
+		f.appSecrets = map[model.AppRef]map[string]string{}
+	}
+	cp := make(map[string]string, len(secrets))
+	maps.Copy(cp, secrets)
+	f.appSecrets[app] = cp
+	return nil
+}
+
 func (f *Fake) Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error {
 	err := f.begin(ctx, "Certificate")
 	a, ok := f.apps[app]
@@ -549,6 +596,7 @@ func (f *Fake) Remove(ctx context.Context, app model.AppRef, tell func(orchestra
 	f.mu.Lock()
 	if f.gen[app] == gen {
 		delete(f.apps, app)
+		delete(f.appSecrets, app)
 		delete(f.gen, app)
 		delete(f.claims, app)
 		delete(f.claimSpecs, app)
@@ -946,6 +994,10 @@ func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Ho
 	return nil
 }
 
+func (f *Fake) IsReservedScope(name string) bool {
+	return name == "default" || name == "moostack-system" || strings.HasPrefix(name, "moostack-system-")
+}
+
 func (f *Fake) Uninstall(ctx context.Context, _ orchestrator.Host, _ model.Node) error {
 	defer f.mu.Unlock()
 	return f.begin(ctx, "Uninstall")
@@ -1008,6 +1060,11 @@ func (f *Fake) RunConsole(ctx context.Context, console model.ConsoleSpec, _ []ne
 	}
 	if !model.IsSafeImageRef(console.Image) {
 		return fmt.Errorf("console image %q is invalid", console.Image)
+	}
+	if console.Registry != nil {
+		if err := console.Registry.Validate(); err != nil {
+			return fmt.Errorf("server registry credentials: %w", err)
+		}
 	}
 	for _, state := range []string{"", "waiting for the cluster to start it", "starting", "waiting for its health check"} {
 		tell(orchestrator.Progress{Step: orchestrator.WaitingForConsole, State: state})

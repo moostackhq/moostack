@@ -456,6 +456,28 @@ func TestDay0VAPAdmissionSecurityAndCrashRecoveryOnRealK3s(t *testing.T) {
 	_, err = serverClient.AppsV1().Deployments("moostack-system").Update(ctx, srvSecret, dryUpdate)
 	mustDeny("server self-upgrade mounting ACME secret volume", err)
 
+	srvRegRO := baseServerDep("ghcr.io/moostackhq/server:v1.0.1")
+	srvRegRO.Spec.Template.Spec.Volumes = append(srvRegRO.Spec.Template.Spec.Volumes, corev1.Volume{
+		Name:         "registry",
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "registry-credentials"}},
+	})
+	srvRegRO.Spec.Template.Spec.Containers[0].VolumeMounts = append(srvRegRO.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+		Name: "registry", MountPath: "/run/registry", ReadOnly: true,
+	})
+	_, err = serverClient.AppsV1().Deployments("moostack-system").Update(ctx, srvRegRO, dryUpdate)
+	mustAllow("server self-upgrade mounting registry-credentials read-only", err)
+
+	srvRegRW := baseServerDep("ghcr.io/moostackhq/server:v1.0.1")
+	srvRegRW.Spec.Template.Spec.Volumes = append(srvRegRW.Spec.Template.Spec.Volumes, corev1.Volume{
+		Name:         "registry",
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "registry-credentials"}},
+	})
+	srvRegRW.Spec.Template.Spec.Containers[0].VolumeMounts = append(srvRegRW.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+		Name: "registry", MountPath: "/run/registry", ReadOnly: false,
+	})
+	_, err = serverClient.AppsV1().Deployments("moostack-system").Update(ctx, srvRegRW, dryUpdate)
+	mustDeny("server self-upgrade mounting registry-credentials writable", err)
+
 	srvRootOverride := baseServerDep("ghcr.io/moostackhq/server:v1.0.1")
 	srvRootOverride.Spec.Template.Spec.Containers[0].SecurityContext.RunAsNonRoot = ptr.To(false)
 	srvRootOverride.Spec.Template.Spec.Containers[0].SecurityContext.RunAsUser = ptr.To(int64(0))

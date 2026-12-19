@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -14,22 +16,39 @@ import (
 	"github.com/moostackhq/moostack/internal/store"
 )
 
-// Cluster reads cluster state and streams app logs and exec sessions.
+// Cluster operates apps and reads cluster state.
 type Cluster interface {
 	orchestrator.Reader
 	Capabilities() orchestrator.Capabilities
+	IsReservedScope(name string) bool
 	ClusterState(ctx context.Context) (model.ClusterState, error)
+	Check(app model.App) error
+	CheckOnCluster(ctx context.Context, app model.App) error
 	App(ctx context.Context, app model.AppRef) (model.AppState, error)
+	AppSecrets(ctx context.Context, app model.AppRef) (map[string]string, error)
+	PutAppSecrets(ctx context.Context, app model.AppRef, secrets map[string]string) error
+	Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error
+	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(orchestrator.Progress)) error
+	Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error
 	Logs(ctx context.Context, app model.AppRef, o orchestrator.LogOptions, w io.Writer) error
 	Exec(ctx context.Context, app model.AppRef, o orchestrator.ExecOptions) error
 }
 
-// Service reads cluster state, streams app logs and exec sessions, and manages
-// cluster metadata.
+type ServiceOption func(*Service)
+
+func WithRegistry(reg RegistryClient) ServiceOption {
+	return func(s *Service) {
+		s.registry = reg
+	}
+}
+
+// Service operates apps, reads cluster state, streams app logs and exec
+// sessions, and manages cluster metadata.
 type Service struct {
-	cluster Cluster
-	store   store.Store
-	ops     *operations.Manager
+	cluster  Cluster
+	store    store.Store
+	ops      *operations.Manager
+	registry RegistryClient
 }
 
 var _ orchestrator.Reader = (*Service)(nil)
@@ -41,11 +60,25 @@ func NewService(cluster Cluster, st store.Store) *Service {
 }
 
 func NewServiceWithBootID(cluster Cluster, st store.Store, bootID string) *Service {
+	return NewServiceWithOptions(cluster, st, bootID)
+}
+
+func NewServiceWithOptions(cluster Cluster, st store.Store, bootID string, opts ...ServiceOption) *Service {
 	var ops *operations.Manager
 	if st != nil {
 		ops = operations.New(st, bootID)
 	}
-	return &Service{cluster: cluster, store: st, ops: ops}
+	s := &Service{cluster: cluster, store: st, ops: ops}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+func (s *Service) Registry() RegistryClient {
+	return s.registry
 }
 
 func (s *Service) Operations() *operations.Manager {
@@ -84,6 +117,9 @@ func (s *Service) Shutdown(ctx context.Context) {
 	if s.ops != nil {
 		s.ops.Shutdown(ctx)
 	}
+	if closer, ok := s.registry.(io.Closer); ok {
+		_ = closer.Close()
+	}
 }
 
 type ClusterStatusResponse struct {
@@ -96,8 +132,12 @@ type ClusterStatusResponse struct {
 }
 
 type AppDetailResponse struct {
-	App     model.AppState  `json:"app"`
-	Running []model.Running `json:"running"`
+	App         model.AppState  `json:"app"`
+	Running     []model.Running `json:"running"`
+	Spec        *model.AppSpec  `json:"spec,omitempty"`
+	AppRevision int64           `json:"app_revision,omitempty"`
+	Source      model.AppSource `json:"source,omitempty"`
+	SecretKeys  []string        `json:"secret_keys,omitempty"`
 }
 
 func (s *Service) PingStore(ctx context.Context) error {
@@ -192,7 +232,19 @@ func (s *Service) App(ctx context.Context, ref model.AppRef) (AppDetailResponse,
 			matched = append(matched, r)
 		}
 	}
-	return AppDetailResponse{App: app, Running: matched}, nil
+	resp := AppDetailResponse{App: app, Running: matched}
+	if s.store != nil {
+		if rec, err := s.store.GetApp(ctx, ref); err == nil {
+			specCopy := rec.Spec
+			resp.Spec = &specCopy
+			resp.AppRevision = rec.Revision
+			resp.Source = rec.Source
+			if len(rec.SecretHashes) > 0 {
+				resp.SecretKeys = slices.Sorted(maps.Keys(rec.SecretHashes))
+			}
+		}
+	}
+	return resp, nil
 }
 
 func (s *Service) Running(ctx context.Context) ([]model.Running, error) {

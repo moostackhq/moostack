@@ -119,8 +119,26 @@ func consoleAddresses(node clusterdir.Node) []netip.Addr {
 
 func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, version, digest string, adminTLS registry.TLS) error {
 	addresses := consoleAddresses(node)
+	nodeTLS, err := readRegistryNodeTLS(ctx, host)
+	if err != nil {
+		if orchestrator.IsLockLost(ctx, err) {
+			return orchestrator.ErrLockLost
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		return fmt.Errorf("reading registry node credentials: %w", err)
+	}
+	serverReg := &model.ServerRegistryTLS{
+		Address:   registryAddr(node),
+		CACert:    adminTLS.CACert,
+		AdminCert: adminTLS.ClientCert,
+		AdminKey:  adminTLS.ClientKey,
+		NodeCert:  nodeTLS.ClientCert,
+		NodeKey:   nodeTLS.ClientKey,
+	}
 	tell, end := telling(r, func(orchestrator.Step) string { return "Waiting for the console to be ready" })
-	err := orch.RunConsole(ctx, model.ConsoleSpec{Version: version, Image: registry.Image(consoleRepository, digest)}, addresses, tell)
+	err = orch.RunConsole(ctx, model.ConsoleSpec{Version: version, Image: registry.Image(consoleRepository, digest), Registry: serverReg}, addresses, tell)
 	end(err)
 	if err != nil {
 		return err

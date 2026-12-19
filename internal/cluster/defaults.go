@@ -57,6 +57,20 @@ func (s defaultRegistrySetup) NodeTLS() *model.RegistryTLS {
 	return modelRegistryTLS(s.pki.NodeTLS())
 }
 
+func (s defaultRegistrySetup) ServerTLS(cpAddr netip.Addr) *model.ServerRegistryTLS {
+	if !cpAddr.IsValid() {
+		return nil
+	}
+	return &model.ServerRegistryTLS{
+		Address:   net.JoinHostPort(cpAddr.Unmap().WithZone("").String(), strconv.Itoa(registry.Port)),
+		CACert:    bytes.Clone(s.pki.CACert),
+		AdminCert: bytes.Clone(s.pki.AdminCert),
+		AdminKey:  bytes.Clone(s.pki.AdminKey),
+		NodeCert:  bytes.Clone(s.pki.NodeCert),
+		NodeKey:   bytes.Clone(s.pki.NodeKey),
+	}
+}
+
 func (s defaultRegistrySetup) Install(ctx context.Context, cp Host, node clusterdir.Node, zotVersion string) error {
 	zotScript, err := registry.ZotScript(zotVersion, node.Architecture, node.PrivateAddress)
 	if err != nil {
@@ -83,6 +97,28 @@ func (defaultRegistry) ReadNodeTLS(ctx context.Context, cp Host) (*model.Registr
 		return nil, err
 	}
 	return modelRegistryTLS(tlsCfg), nil
+}
+
+func (defaultRegistry) ReadServerTLS(ctx context.Context, cp Host, cpAddr netip.Addr) (*model.ServerRegistryTLS, error) {
+	if !cpAddr.IsValid() {
+		return nil, errors.New("control plane address is invalid")
+	}
+	adminTLS, err := readRegistryTLS(ctx, cp, registry.ZotAdminCert, registry.ZotAdminKey, "admin")
+	if err != nil {
+		return nil, err
+	}
+	nodeTLS, err := readRegistryTLS(ctx, cp, registry.ZotNodeCert, registry.ZotNodeKey, "node")
+	if err != nil {
+		return nil, err
+	}
+	return &model.ServerRegistryTLS{
+		Address:   net.JoinHostPort(cpAddr.Unmap().WithZone("").String(), strconv.Itoa(registry.Port)),
+		CACert:    bytes.Clone(adminTLS.CACert),
+		AdminCert: bytes.Clone(adminTLS.ClientCert),
+		AdminKey:  bytes.Clone(adminTLS.ClientKey),
+		NodeCert:  bytes.Clone(nodeTLS.ClientCert),
+		NodeKey:   bytes.Clone(nodeTLS.ClientKey),
+	}, nil
 }
 
 func (defaultRegistry) PushConsole(ctx context.Context, cp Host, node clusterdir.Node, tarballPath string, progress func(complete, total int64)) (string, string, error) {

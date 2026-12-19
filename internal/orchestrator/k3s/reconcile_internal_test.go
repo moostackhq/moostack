@@ -357,6 +357,29 @@ func (s *fakeClusterServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(obj.Object)
 
+	case http.MethodPut:
+		var raw map[string]any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		existing := s.objs[key]
+		if existing == nil {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(apierrors.NewNotFound(schema.GroupResource{Group: group, Resource: resource}, name).Status())
+			return
+		}
+		obj := &unstructured.Unstructured{Object: raw}
+		if namespace != "" && obj.GetNamespace() == "" {
+			obj.SetNamespace(namespace)
+		}
+		s.rvSeq++
+		obj.SetUID(existing.GetUID())
+		obj.SetResourceVersion(fmt.Sprintf("%d", s.rvSeq))
+		obj.SetGeneration(existing.GetGeneration() + 1)
+		s.objs[key] = obj
+		json.NewEncoder(w).Encode(obj.Object)
+
 	case http.MethodPatch:
 		ct := r.Header.Get("Content-Type")
 		if s.onPatch != nil {

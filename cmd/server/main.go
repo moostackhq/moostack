@@ -26,8 +26,9 @@ import (
 )
 
 const (
-	defaultTokenSocket = "/run/server/server.sock"
-	defaultDBPath      = "/var/lib/moostack/server.db"
+	defaultTokenSocket  = "/run/server/server.sock"
+	defaultDBPath       = "/var/lib/moostack/server.db"
+	defaultRegistryDir  = "/run/registry"
 )
 
 func main() {
@@ -64,6 +65,7 @@ func serve(ctx context.Context, args []string, stdout io.Writer, connect func() 
 	listen := flags.String("listen", ":8080", "the address to serve on")
 	socket := flags.String("socket", defaultTokenSocket, "the socket file to issue tokens on")
 	dbPath := flags.String("db", defaultDBPath, "the database file path")
+	registryDir := flags.String("registry-dir", defaultRegistryDir, "directory holding mounted registry TLS credentials")
 	version := flags.Bool("version", false, "print the version")
 	if help, err := parse(flags, args, stdout); help || err != nil {
 		return err
@@ -99,6 +101,13 @@ func serve(ctx context.Context, args []string, stdout io.Writer, connect func() 
 		return err
 	}
 
+	regClient, err := server.LoadRegistryClient(*registryDir)
+	if err != nil {
+		_ = tokenSocket.Close()
+		_ = web.Close()
+		return fmt.Errorf("loading registry credentials: %w", err)
+	}
+
 	st, err := sqlite.Open(ctx, *dbPath)
 	if err != nil {
 		_ = tokenSocket.Close()
@@ -108,7 +117,7 @@ func serve(ctx context.Context, args []string, stdout io.Writer, connect func() 
 	defer st.Close()
 
 	bootID := randomID()
-	svc := server.NewServiceWithBootID(cluster, st, bootID)
+	svc := server.NewServiceWithOptions(cluster, st, bootID, server.WithRegistry(regClient))
 	if err := seedBootstrapMeta(ctx, st, svc, bootID); err != nil {
 		_ = tokenSocket.Close()
 		_ = web.Close()

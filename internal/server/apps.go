@@ -1,0 +1,1102 @@
+package server
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/moostackhq/moostack/internal/appfile"
+	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/operations"
+	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/store"
+)
+
+type SecretAction string
+
+const (
+	SecretActionAdded     SecretAction = "added"
+	SecretActionChanged   SecretAction = "changed"
+	SecretActionUnchanged SecretAction = "unchanged"
+	SecretActionRetained  SecretAction = "retained"
+	SecretActionRemoved   SecretAction = "removed"
+)
+
+type SecretChange struct {
+	Key    string       `json:"key"`
+	Action SecretAction `json:"action"`
+}
+
+type AppChange struct {
+	Kind    string `json:"kind"` // "add", "update", "remove"
+	Section string `json:"section"`
+	Target  string `json:"target"`
+	Detail  string `json:"detail"`
+}
+
+type AppPlanRequest struct {
+	Spec          model.AppSpec     `json:"spec"`
+	SecretHashes  map[string]string `json:"secret_hashes,omitempty"`
+	DeleteSecrets []string          `json:"delete_secrets,omitempty"`
+	NeedsBuilds   bool              `json:"needs_builds,omitempty"`
+}
+
+type AppPlanResponse struct {
+	ClusterRevision   int64                       `json:"cluster_revision"`
+	AppRevision       int64                       `json:"app_revision"`
+	Action            string                      `json:"action"`
+	ExistingSource    model.AppSource             `json:"existing_source,omitempty"`
+	Spec              model.AppSpec               `json:"spec"`
+	App               model.App                   `json:"app"`
+	Domain            string                      `json:"domain,omitempty"`
+	DefaultStorage    string                      `json:"default_storage"`
+	StorageBackends   []string                    `json:"storage_backends,omitempty"`
+	VolumeResizeModes map[string]model.ResizeMode `json:"volume_resize_modes,omitempty"`
+	ExistingVolumes   []model.VolumeSpec          `json:"existing_volumes,omitempty"`
+	NodeArchitectures []string                    `json:"node_architectures,omitempty"`
+	Changes           []AppChange                 `json:"changes,omitempty"`
+	SecretChanges     []SecretChange              `json:"secret_changes,omitempty"`
+	MissingSecrets    []string                    `json:"missing_secrets,omitempty"`
+	LiveDrift         []string                    `json:"live_drift,omitempty"`
+}
+
+type AppApplyRequest struct {
+	Spec                    model.AppSpec     `json:"spec"`
+	Source                  model.AppSource   `json:"source"`
+	ExpectedClusterRevision int64             `json:"expected_cluster_revision"`
+	ExpectedAppRevision     int64             `json:"expected_app_revision"`
+	IdempotencyKey          string            `json:"idempotency_key,omitempty"`
+	Secrets                 map[string]string `json:"secrets,omitempty"`
+	DeleteSecrets           []string          `json:"delete_secrets,omitempty"`
+	PlannedDomain             *string            `json:"planned_domain,omitempty"`
+	PlannedStorageBackends    []string           `json:"planned_storage_backends,omitempty"`
+	PlannedArches             []string           `json:"planned_arches,omitempty"`
+	PlannedAction             string             `json:"planned_action,omitempty"`
+	PlannedExistingVolumes    []model.VolumeSpec `json:"planned_existing_volumes,omitempty"`
+	HasPlannedExistingVolumes bool               `json:"has_planned_existing_volumes,omitempty"`
+}
+
+type CertificateWarning struct {
+	Host   string `json:"host"`
+	Reason string `json:"reason"`
+}
+
+type AppApplyResult struct {
+	App                 model.AppRef         `json:"app"`
+	AppRevision         int64                `json:"app_revision"`
+	ClusterRevision     int64                `json:"cluster_revision"`
+	Images              []string             `json:"images,omitempty"`
+	Hosts               []string             `json:"hosts,omitempty"`
+	CertificateWarnings []CertificateWarning `json:"certificate_warnings,omitempty"`
+}
+
+type AppRemovePlanResponse struct {
+	ClusterRevision int64             `json:"cluster_revision"`
+	AppRevision     int64             `json:"app_revision"`
+	App             model.AppState    `json:"app"`
+	Pushed          []registry.Pushed `json:"pushed,omitempty"`
+}
+
+type AppRemoveRequest struct {
+	ExpectedClusterRevision int64             `json:"expected_cluster_revision"`
+	ExpectedAppRevision     int64             `json:"expected_app_revision"`
+	IdempotencyKey          string            `json:"idempotency_key,omitempty"`
+	PlannedApp              *model.AppState   `json:"planned_app,omitempty"`
+	PlannedPushed           []registry.Pushed `json:"planned_pushed,omitempty"`
+	HasPlannedPushed        bool              `json:"has_planned_pushed,omitempty"`
+}
+
+type AppRemoveResult struct {
+	App model.AppRef `json:"app"`
+}
+
+type ProgressEventPayload struct {
+	Phase   string               `json:"phase"`
+	Step    orchestrator.Step    `json:"step"`
+	Item    string               `json:"item,omitempty"`
+	State   string               `json:"state,omitempty"`
+	Outcome orchestrator.Outcome `json:"outcome"`
+}
+
+var (
+	ErrInvalidAppRequest = errors.New("invalid app request")
+	ErrStoreUnavailable  = errors.New("state store unavailable")
+)
+
+type validationRequestError struct{ err error }
+
+func (e validationRequestError) Error() string { return e.err.Error() }
+func (e validationRequestError) Unwrap() error { return e.err }
+func (e validationRequestError) Is(target error) bool {
+	return target == ErrInvalidAppRequest
+}
+
+type clusterRuntimeInfo struct {
+	clusterRevision int64
+	domain          string
+	defaultStorage  string
+	storageBackends []string
+	storageSpecs    []model.StorageProviderSpec
+	liveStorage     []model.StorageProviderState
+}
+
+func (s *Service) readClusterRuntime(ctx context.Context) (clusterRuntimeInfo, error) {
+	live, err := s.cluster.ClusterState(ctx)
+	if err != nil {
+		return clusterRuntimeInfo{}, fmt.Errorf("reading cluster state: %w", err)
+	}
+	var (
+		clusterRev int64
+		stored     store.ClusterRecord
+		hasStored  bool
+	)
+	if s.store != nil {
+		rec, err := s.store.GetClusterState(ctx)
+		if err == nil {
+			clusterRev = rec.Revision
+			stored = rec
+			hasStored = true
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return clusterRuntimeInfo{}, fmt.Errorf("reading persisted cluster state: %w", err)
+		}
+	}
+
+	domain := live.Domain
+	if hasStored && stored.Domain != "" && domain == "" {
+		domain = stored.Domain
+	}
+	defaultStorage := "local"
+	if hasStored && stored.Storage.Default != "" {
+		defaultStorage = stored.Storage.Default
+	}
+
+	var backends []string
+	backends = append(backends, "local")
+	for _, p := range live.Storage {
+		if !p.Ready {
+			continue
+		}
+		for _, b := range p.Backends {
+			if b.Ready && b.Name != "" && !slices.Contains(backends, b.Name) {
+				backends = append(backends, b.Name)
+			}
+		}
+	}
+	slices.Sort(backends)
+
+	return clusterRuntimeInfo{
+		clusterRevision: clusterRev,
+		domain:          domain,
+		defaultStorage:  defaultStorage,
+		storageBackends: backends,
+		storageSpecs:    s.cluster.Capabilities().StorageProviders,
+		liveStorage:     live.Storage,
+	}, nil
+}
+
+func defaultVolumeSizeFn(info clusterRuntimeInfo) func(string) string {
+	specByProvider := make(map[string]model.StorageProviderSpec, len(info.storageSpecs))
+	for _, sp := range info.storageSpecs {
+		specByProvider[sp.Name] = sp
+	}
+	backendOpts := map[string]map[string]string{}
+	backendProv := map[string]string{"local": "local"}
+	for _, pst := range info.liveStorage {
+		for _, bst := range pst.Backends {
+			backendProv[bst.Name] = pst.Name
+			backendOpts[bst.Name] = bst.Options
+		}
+	}
+	return func(backend string) string {
+		if backend == "" {
+			backend = cmp.Or(info.defaultStorage, "local")
+		}
+		prov := cmp.Or(backendProv[backend], backend)
+		if sp, ok := specByProvider[prov]; ok {
+			vc := sp.VolumeCapabilitiesFor(backendOpts[backend])
+			if vc.Bounds.DefaultSize != "" {
+				return vc.Bounds.DefaultSize
+			}
+		}
+		return "1Gi"
+	}
+}
+
+func volumeResizeModes(info clusterRuntimeInfo, app model.App) map[string]model.ResizeMode {
+	if len(app.VolumeSpecs) == 0 {
+		return nil
+	}
+	specByProvider := make(map[string]model.StorageProviderSpec, len(info.storageSpecs))
+	for _, sp := range info.storageSpecs {
+		specByProvider[sp.Name] = sp
+	}
+	backendOpts := map[string]map[string]string{}
+	backendProv := map[string]string{"local": "local"}
+	for _, pst := range info.liveStorage {
+		for _, bst := range pst.Backends {
+			backendProv[bst.Name] = pst.Name
+			backendOpts[bst.Name] = bst.Options
+		}
+	}
+	out := make(map[string]model.ResizeMode)
+	for _, vs := range app.VolumeSpecs {
+		b := cmp.Or(vs.Storage, "local")
+		prov := cmp.Or(backendProv[b], b)
+		if sp, ok := specByProvider[prov]; ok {
+			out[b] = sp.VolumeCapabilitiesFor(backendOpts[b]).Resize
+		} else {
+			out[b] = model.ResizeNone
+		}
+	}
+	return out
+}
+
+func (s *Service) liveNodeArchitectures(ctx context.Context) ([]string, error) {
+	nodes, err := s.cluster.Nodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing cluster nodes: %w", err)
+	}
+	var arches []string
+	for _, n := range nodes {
+		if n.Architecture != "" {
+			arches = append(arches, n.Architecture)
+		}
+	}
+	slices.Sort(arches)
+	arches = slices.Compact(arches)
+	if len(arches) == 0 {
+		return nil, errors.New("cluster has no nodes with a known architecture")
+	}
+	return arches, nil
+}
+
+func (s *Service) GetAppRecord(ctx context.Context, ref model.AppRef) (store.AppRecord, error) {
+	if s.store == nil {
+		return store.AppRecord{}, store.ErrNotFound
+	}
+	return s.store.GetApp(ctx, ref)
+}
+
+func (s *Service) ListAppRecords(ctx context.Context) ([]store.AppRecord, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+	return s.store.ListApps(ctx)
+}
+
+func (s *Service) PlanApp(ctx context.Context, req AppPlanRequest) (AppPlanResponse, error) {
+	if req.NeedsBuilds && s.registry == nil {
+		return AppPlanResponse{}, errors.New("cluster image registry is not configured on Moostack server")
+	}
+	info, err := s.readClusterRuntime(ctx)
+	if err != nil {
+		return AppPlanResponse{}, err
+	}
+	normSpec := req.Spec.Normalize()
+	resolved, referencedKeys, err := appfile.ResolveSpec(normSpec, appfile.ResolveInput{
+		Domain:            info.domain,
+		DefaultStorage:    info.defaultStorage,
+		DefaultVolumeSize: defaultVolumeSizeFn(info),
+	})
+	if err != nil {
+		return AppPlanResponse{}, validationRequestError{err: err}
+	}
+	for _, vs := range resolved.VolumeSpecs {
+		backend := cmp.Or(vs.Storage, info.defaultStorage, "local")
+		if !slices.Contains(info.storageBackends, backend) {
+			return AppPlanResponse{}, validationRequestError{
+				err: fmt.Errorf("volumes: %s: storage: storage backend %q is not enabled on this cluster (configured: %s)", vs.Name, backend, strings.Join(info.storageBackends, ", ")),
+			}
+		}
+	}
+	if err := s.cluster.Check(resolved); err != nil {
+		return AppPlanResponse{}, validationRequestError{err: appfile.FormatError(err)}
+	}
+	if err := s.cluster.CheckOnCluster(ctx, resolved); err != nil {
+		return AppPlanResponse{}, validationRequestError{err: appfile.FormatError(err)}
+	}
+
+	ref := normSpec.Ref()
+	var (
+		hasStored  bool
+		storedRec  store.AppRecord
+		appRev     int64
+		existingBy model.AppSource
+	)
+	if s.store != nil {
+		rec, err := s.store.GetApp(ctx, ref)
+		if err == nil {
+			hasStored = true
+			storedRec = rec
+			appRev = rec.Revision
+			existingBy = rec.Source
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return AppPlanResponse{}, fmt.Errorf("reading persisted app %s: %w", ref, err)
+		}
+	}
+
+	var (
+		hasLive         bool
+		liveApp         model.AppState
+		existingVolumes []model.VolumeSpec
+	)
+	if stApp, err := s.cluster.App(ctx, ref); err == nil {
+		hasLive = true
+		liveApp = stApp
+		existingVolumes = slices.Clone(stApp.VolumeSpecs)
+	} else if !errors.Is(err, orchestrator.ErrNoApp) {
+		return AppPlanResponse{}, fmt.Errorf("reading live app %s: %w", ref, err)
+	}
+
+	serverHashes := map[string]string{}
+	if hasStored && hasLive {
+		maps.Copy(serverHashes, storedRec.SecretHashes)
+	} else if hasLive {
+		liveSecs, err := s.cluster.AppSecrets(ctx, ref)
+		if err != nil {
+			return AppPlanResponse{}, fmt.Errorf("reading live app secrets for %s: %w", ref, err)
+		}
+		for k, v := range liveSecs {
+			serverHashes[k] = model.SecretValueHash(v)
+		}
+	}
+
+	deleteSet := make(map[string]bool, len(req.DeleteSecrets))
+	for _, k := range req.DeleteSecrets {
+		deleteSet[k] = true
+	}
+
+	var (
+		secretChanges  []SecretChange
+		missingSecrets []string
+	)
+	referencedSet := make(map[string]bool, len(referencedKeys))
+	for _, k := range referencedKeys {
+		referencedSet[k] = true
+		submittedHash, hasSubmitted := req.SecretHashes[k]
+		serverHash, hasServer := serverHashes[k]
+		switch {
+		case hasSubmitted && !hasServer:
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionAdded})
+		case hasSubmitted && hasServer && submittedHash != serverHash:
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionChanged})
+		case hasSubmitted && hasServer:
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionUnchanged})
+		case !hasSubmitted && hasServer && !deleteSet[k]:
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRetained})
+		default:
+			missingSecrets = append(missingSecrets, k)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(serverHashes)) {
+		if !referencedSet[k] || (deleteSet[k] && req.SecretHashes[k] == "") {
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRemoved})
+		}
+	}
+
+	var changes []AppChange
+	if hasStored {
+		changes = diffAppSpecs(storedRec.Spec, normSpec)
+	}
+	var liveDrift []string
+	if hasStored && hasLive {
+		liveDrift = detectLiveAppDrift(storedRec.Spec, liveApp)
+	} else if !hasStored && hasLive {
+		liveDrift = []string{"live app exists on cluster without persisted canonical spec"}
+	}
+
+	var arches []string
+	if req.NeedsBuilds {
+		arches, err = s.liveNodeArchitectures(ctx)
+		if err != nil {
+			return AppPlanResponse{}, err
+		}
+	}
+
+	action := "create"
+	if hasStored || hasLive {
+		action = "update"
+	}
+
+	return AppPlanResponse{
+		ClusterRevision:   info.clusterRevision,
+		AppRevision:       appRev,
+		Action:            action,
+		ExistingSource:    existingBy,
+		Spec:              normSpec,
+		App:               resolved,
+		Domain:            info.domain,
+		DefaultStorage:    info.defaultStorage,
+		StorageBackends:   info.storageBackends,
+		VolumeResizeModes: volumeResizeModes(info, resolved),
+		ExistingVolumes:   existingVolumes,
+		NodeArchitectures: arches,
+		Changes:           changes,
+		SecretChanges:     secretChanges,
+		MissingSecrets:    missingSecrets,
+		LiveDrift:         liveDrift,
+	}, nil
+}
+
+func (s *Service) ApplyApp(ctx context.Context, req AppApplyRequest) (store.Operation, bool, error) {
+	if s.store == nil || s.ops == nil {
+		return store.Operation{}, false, ErrStoreUnavailable
+	}
+	if !req.Source.Valid() {
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("invalid app source %q (expected cli or console)", req.Source)}
+	}
+	normSpec := req.Spec.Normalize()
+	ref := normSpec.Ref()
+	if err := model.CheckName(ref.Project); err != nil {
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("project: %w", err)}
+	}
+	if err := model.CheckName(ref.Environment); err != nil {
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("environment: %w", err)}
+	}
+	if err := model.CheckName(ref.Name); err != nil {
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("name: %w", err)}
+	}
+
+	expectedClusterRev := req.ExpectedClusterRevision
+	expectedAppRev := req.ExpectedAppRevision
+	submittedSecrets := maps.Clone(req.Secrets)
+	deleteSecrets := slices.Clone(req.DeleteSecrets)
+	plannedArches := slices.Clone(req.PlannedArches)
+	slices.Sort(plannedArches)
+	plannedArches = slices.Compact(plannedArches)
+	plannedBackends := slices.Clone(req.PlannedStorageBackends)
+	slices.Sort(plannedBackends)
+	plannedBackends = slices.Compact(plannedBackends)
+	var plannedDomain *string
+	if req.PlannedDomain != nil {
+		d := *req.PlannedDomain
+		plannedDomain = &d
+	}
+
+	return s.ops.Start(ctx, operations.StartRequest{
+		Kind:                "app.apply",
+		IdempotencyKey:      req.IdempotencyKey,
+		ExpectedRevision:    &expectedClusterRev,
+		AppRef:              &ref,
+		ExpectedAppRevision: &expectedAppRev,
+	}, func(opCtx context.Context, h *operations.Handle) error {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "running"})
+
+		if req.PlannedAction != "" || req.HasPlannedExistingVolumes {
+			liveApp, liveAppErr := s.cluster.App(opCtx, ref)
+			hasLiveNow := liveAppErr == nil
+			if liveAppErr != nil && !errors.Is(liveAppErr, orchestrator.ErrNoApp) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return liveAppErr
+			}
+			hasStoredNow := false
+			if _, storedErr := s.store.GetApp(opCtx, ref); storedErr == nil {
+				hasStoredNow = true
+			} else if !errors.Is(storedErr, store.ErrNotFound) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return storedErr
+			}
+			existsNow := hasStoredNow || hasLiveNow
+			if req.PlannedAction != "" && ((req.PlannedAction == "create" && existsNow) || (req.PlannedAction == "update" && !existsNow)) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return fmt.Errorf("app %s changed meanwhile; run again", ref)
+			}
+			if req.HasPlannedExistingVolumes {
+				var curVols []model.VolumeSpec
+				if hasLiveNow {
+					curVols = liveApp.VolumeSpecs
+				}
+				if !sameVolumeSpecs(curVols, req.PlannedExistingVolumes) {
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+					return fmt.Errorf("app %s volumes changed meanwhile; run again", ref)
+				}
+			}
+		}
+
+		info, err := s.readClusterRuntime(opCtx)
+		if err != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return err
+		}
+		if plannedDomain != nil && *plannedDomain != info.domain {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return fmt.Errorf("cluster domain changed meanwhile (%q -> %q); plan and apply again", *plannedDomain, info.domain)
+		}
+		if len(plannedBackends) > 0 && !slices.Equal(plannedBackends, info.storageBackends) {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return fmt.Errorf("cluster storage backends changed meanwhile; plan and apply again")
+		}
+		if len(plannedArches) > 0 {
+			liveArches, err := s.liveNodeArchitectures(opCtx)
+			if err != nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return err
+			}
+			if !slices.Equal(liveArches, plannedArches) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return fmt.Errorf("cluster node architectures changed meanwhile (%v -> %v); rebuild and apply again", plannedArches, liveArches)
+			}
+		}
+
+		existingSecrets, err := s.cluster.AppSecrets(opCtx, ref)
+		if err != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return err
+		}
+		mergedSecrets := make(map[string]string, len(existingSecrets)+len(submittedSecrets))
+		maps.Copy(mergedSecrets, existingSecrets)
+		for _, delKey := range deleteSecrets {
+			delete(mergedSecrets, delKey)
+		}
+		maps.Copy(mergedSecrets, submittedSecrets)
+
+		effectiveSpec := normSpec
+		if req.Source == model.AppSourceCLI && len(effectiveSpec.PullCredentials) == 0 {
+			if prevRec, prevErr := s.store.GetApp(opCtx, ref); prevErr == nil && len(prevRec.Spec.PullCredentials) > 0 {
+				effectiveSpec.PullCredentials = slices.Clone(prevRec.Spec.PullCredentials)
+				effectiveSpec = effectiveSpec.Normalize()
+			}
+		}
+
+		resolvedApp, referencedKeys, err := appfile.ResolveSpec(effectiveSpec, appfile.ResolveInput{
+			Domain:            info.domain,
+			DefaultStorage:    info.defaultStorage,
+			DefaultVolumeSize: defaultVolumeSizeFn(info),
+			Secrets:           mergedSecrets,
+		})
+		if err != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return err
+		}
+		for _, vs := range resolvedApp.VolumeSpecs {
+			backend := cmp.Or(vs.Storage, info.defaultStorage, "local")
+			if !slices.Contains(info.storageBackends, backend) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return fmt.Errorf("volumes: %s: storage: storage backend %q is not enabled on this cluster (configured: %s)", vs.Name, backend, strings.Join(info.storageBackends, ", "))
+			}
+		}
+		builtImages := collectClusterRegistryImages(ref, resolvedApp)
+		if len(builtImages) > 0 && s.registry == nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return errors.New("cluster image registry is not configured on Moostack server")
+		}
+		if err := s.cluster.Check(resolvedApp); err != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return appfile.FormatError(err)
+		}
+		if err := s.cluster.CheckOnCluster(opCtx, resolvedApp); err != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return appfile.FormatError(err)
+		}
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "done", Checkpointed: true})
+
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "running"})
+		err = s.cluster.Deploy(opCtx, resolvedApp, func(p orchestrator.Progress) {
+			_ = h.Emit(opCtx, "progress", ProgressEventPayload{
+				Phase:   "deploy",
+				Step:    p.Step,
+				Item:    p.Item,
+				State:   p.State,
+				Outcome: p.Outcome,
+			})
+		})
+		if err != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "failed"})
+			return appfile.FormatError(err)
+		}
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "done", Checkpointed: true})
+
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "running"})
+		finalSecrets := make(map[string]string, len(referencedKeys))
+		finalHashes := make(map[string]string, len(referencedKeys))
+		for _, k := range referencedKeys {
+			v := mergedSecrets[k]
+			finalSecrets[k] = v
+			finalHashes[k] = model.SecretValueHash(v)
+		}
+		if err := s.cluster.PutAppSecrets(opCtx, ref, finalSecrets); err != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "failed"})
+			return err
+		}
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "done", Checkpointed: true})
+
+		if len(builtImages) > 0 {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "running"})
+			for _, img := range builtImages {
+				repo, digest, ok := strings.Cut(strings.TrimPrefix(img, registry.Name+"/"), "@sha256:")
+				if !ok {
+					continue
+				}
+				if err := s.registry.TagLive(opCtx, repo, digest); err != nil {
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "failed"})
+					return err
+				}
+			}
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "done", Checkpointed: true})
+		}
+
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "running"})
+		now := time.Now().UTC()
+		saved, err := s.store.PutApp(opCtx, store.AppRecord{
+			Ref:          ref,
+			Spec:         effectiveSpec,
+			SecretHashes: finalHashes,
+			Source:       req.Source,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}, expectedAppRev)
+		if err != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "failed"})
+			return err
+		}
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "done", Checkpointed: true})
+
+		var certWarnings []CertificateWarning
+		hosts := resolvedApp.Hosts()
+		if len(hosts) > 0 {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "running"})
+			certErr := s.cluster.Certificate(opCtx, ref, hosts, func(p orchestrator.Progress) {
+				_ = h.Emit(opCtx, "progress", ProgressEventPayload{
+					Phase:   "certificates",
+					Step:    p.Step,
+					Item:    p.Item,
+					State:   p.State,
+					Outcome: p.Outcome,
+				})
+			})
+			if certErr != nil && opCtx.Err() != nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "failed"})
+				return context.Cause(opCtx)
+			}
+			why := map[string]string{}
+			var noCert *orchestrator.NoCertificateError
+			if errors.As(certErr, &noCert) {
+				why = noCert.Why
+			} else if certErr != nil {
+				for _, host := range hosts {
+					why[host] = certErr.Error()
+				}
+			}
+			for _, host := range hosts {
+				if reason, bad := why[host]; bad {
+					w := CertificateWarning{Host: host, Reason: reason}
+					certWarnings = append(certWarnings, w)
+					_ = h.Emit(opCtx, "warning", w)
+				}
+			}
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "done", Checkpointed: true})
+		}
+
+		return h.Emit(opCtx, "result", AppApplyResult{
+			App:                 ref,
+			AppRevision:         saved.Revision,
+			ClusterRevision:     info.clusterRevision,
+			Images:              builtImages,
+			Hosts:               hosts,
+			CertificateWarnings: certWarnings,
+		})
+	})
+}
+
+func (s *Service) PlanRemoveApp(ctx context.Context, ref model.AppRef) (AppRemovePlanResponse, error) {
+	info, err := s.readClusterRuntime(ctx)
+	if err != nil {
+		return AppRemovePlanResponse{}, err
+	}
+	var (
+		appRev    int64
+		hasStored bool
+	)
+	if s.store != nil {
+		rec, err := s.store.GetApp(ctx, ref)
+		if err == nil {
+			appRev = rec.Revision
+			hasStored = true
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return AppRemovePlanResponse{}, err
+		}
+	}
+	liveApp, err := s.cluster.App(ctx, ref)
+	if err != nil {
+		if errors.Is(err, orchestrator.ErrNoApp) {
+			if !hasStored {
+				return AppRemovePlanResponse{}, orchestrator.ErrNoApp
+			}
+			liveApp = model.AppState{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
+		} else {
+			return AppRemovePlanResponse{}, err
+		}
+	}
+
+	var pushed []registry.Pushed
+	if s.registry != nil {
+		prefix := ref.Project + "/" + ref.Environment + "/" + ref.Name
+		pushed, err = s.registry.PushedUnder(ctx, prefix)
+		if err != nil {
+			return AppRemovePlanResponse{}, err
+		}
+	} else {
+		for _, img := range liveApp.Images {
+			if strings.HasPrefix(img, registry.Name+"/") {
+				return AppRemovePlanResponse{}, errors.New("cluster image registry is not configured on Moostack server")
+			}
+		}
+	}
+	return AppRemovePlanResponse{
+		ClusterRevision: info.clusterRevision,
+		AppRevision:     appRev,
+		App:             liveApp,
+		Pushed:          pushed,
+	}, nil
+}
+
+func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemoveRequest) (store.Operation, bool, error) {
+	if s.store == nil || s.ops == nil {
+		return store.Operation{}, false, ErrStoreUnavailable
+	}
+	if err := model.CheckName(ref.Project); err != nil {
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("project: %w", err)}
+	}
+	if err := model.CheckName(ref.Environment); err != nil {
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("environment: %w", err)}
+	}
+	if err := model.CheckName(ref.Name); err != nil {
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("name: %w", err)}
+	}
+	expectedClusterRev := req.ExpectedClusterRevision
+	expectedAppRev := req.ExpectedAppRevision
+
+	return s.ops.Start(ctx, operations.StartRequest{
+		Kind:                "app.remove",
+		IdempotencyKey:      req.IdempotencyKey,
+		ExpectedRevision:    &expectedClusterRev,
+		AppRef:              &ref,
+		ExpectedAppRevision: &expectedAppRev,
+	}, func(opCtx context.Context, h *operations.Handle) error {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "running"})
+
+		liveNow, liveErr := s.cluster.App(opCtx, ref)
+		hasLiveNow := liveErr == nil
+		if liveErr != nil && !errors.Is(liveErr, orchestrator.ErrNoApp) {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return liveErr
+		}
+		if req.PlannedApp != nil {
+			plannedHadLive := len(req.PlannedApp.Containers) > 0 || len(req.PlannedApp.Cron) > 0 || len(req.PlannedApp.Volumes) > 0 || len(req.PlannedApp.Images) > 0
+			if !hasLiveNow {
+				if plannedHadLive || expectedAppRev == 0 {
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+					return orchestrator.ErrNoApp
+				}
+			} else if !sameSortedStrings(liveNow.Containers, req.PlannedApp.Containers) ||
+				!sameSortedStrings(liveNow.Cron, req.PlannedApp.Cron) ||
+				!sameSortedStrings(liveNow.Volumes, req.PlannedApp.Volumes) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return fmt.Errorf("app %s changed meanwhile; run again", ref)
+			}
+		}
+
+		var pushed []registry.Pushed
+		if s.registry != nil {
+			prefix := ref.Project + "/" + ref.Environment + "/" + ref.Name
+			var err error
+			pushed, err = s.registry.PushedUnder(opCtx, prefix)
+			if err != nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return err
+			}
+			if req.HasPlannedPushed && !slices.Equal(pushed, req.PlannedPushed) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+				return fmt.Errorf("registry images for %s changed meanwhile; run again", ref)
+			}
+		} else if hasLiveNow {
+			for _, img := range liveNow.Images {
+				if strings.HasPrefix(img, registry.Name+"/") {
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+					return errors.New("cluster image registry is not configured on Moostack server")
+				}
+			}
+		}
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "done", Checkpointed: true})
+
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "running"})
+		err := s.cluster.Remove(opCtx, ref, func(p orchestrator.Progress) {
+			_ = h.Emit(opCtx, "progress", ProgressEventPayload{
+				Phase:   "remove",
+				Step:    p.Step,
+				Item:    p.Item,
+				State:   p.State,
+				Outcome: p.Outcome,
+			})
+		})
+		if err != nil && !errors.Is(err, orchestrator.ErrNoApp) {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
+			return err
+		}
+		if s.registry != nil && len(pushed) > 0 {
+			if rmRegErr := s.registry.RemovePushed(opCtx, pushed); rmRegErr != nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
+				return rmRegErr
+			}
+		}
+		if expectedAppRev > 0 {
+			if delErr := s.store.DeleteApp(opCtx, ref, expectedAppRev); delErr != nil && !errors.Is(delErr, store.ErrNotFound) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
+				return delErr
+			}
+		}
+		if errors.Is(err, orchestrator.ErrNoApp) && expectedAppRev == 0 {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
+			return orchestrator.ErrNoApp
+		}
+
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "done", Checkpointed: true})
+		return h.Emit(opCtx, "result", AppRemoveResult{App: ref})
+	})
+}
+
+func (s *Service) ExportApp(ctx context.Context, ref model.AppRef) ([]byte, error) {
+	if s.store == nil {
+		return nil, store.ErrNotFound
+	}
+	rec, err := s.store.GetApp(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return appfile.ExportYAML(rec.Spec)
+}
+
+func collectClusterRegistryImages(ref model.AppRef, app model.App) []string {
+	prefix := registry.Name + "/" + ref.Project + "/" + ref.Environment + "/" + ref.Name + "/"
+	var out []string
+	add := func(img string) {
+		if strings.HasPrefix(img, prefix) && strings.Contains(img, "@sha256:") && !slices.Contains(out, img) {
+			out = append(out, img)
+		}
+	}
+	for _, c := range app.Containers {
+		add(c.Image)
+	}
+	for _, cr := range app.Cron {
+		add(cr.Image)
+	}
+	return out
+}
+
+func diffAppSpecs(oldSpec, newSpec model.AppSpec) []AppChange {
+	a := oldSpec.Normalize()
+	b := newSpec.Normalize()
+	var changes []AppChange
+
+	oldC := make(map[string]model.ContainerSpec, len(a.Containers))
+	for _, c := range a.Containers {
+		oldC[c.Name] = c
+	}
+	newC := make(map[string]model.ContainerSpec, len(b.Containers))
+	for _, c := range b.Containers {
+		newC[c.Name] = c
+	}
+	for _, name := range sortedUnionKeys(oldC, newC) {
+		oc, hasOld := oldC[name]
+		nc, hasNew := newC[name]
+		switch {
+		case !hasOld:
+			changes = append(changes, AppChange{Kind: "add", Section: "container", Target: name, Detail: fmt.Sprintf("image %s, %d replicas", nc.Image, nc.Replicas)})
+		case !hasNew:
+			changes = append(changes, AppChange{Kind: "remove", Section: "container", Target: name, Detail: "removed"})
+		default:
+			var diffs []string
+			if oc.Image != nc.Image {
+				diffs = append(diffs, fmt.Sprintf("image %s -> %s", model.ShortImage(oc.Image), model.ShortImage(nc.Image)))
+			}
+			if oc.Replicas != nc.Replicas {
+				diffs = append(diffs, fmt.Sprintf("replicas %d -> %d", oc.Replicas, nc.Replicas))
+			}
+			if oc.Port != nc.Port {
+				diffs = append(diffs, fmt.Sprintf("port %d -> %d", oc.Port, nc.Port))
+			}
+			if !reflect.DeepEqual(oc.Env, nc.Env) {
+				diffs = append(diffs, "env updated")
+			}
+			if !reflect.DeepEqual(oc.Command, nc.Command) || !reflect.DeepEqual(oc.Entrypoint, nc.Entrypoint) || oc.User != nc.User {
+				diffs = append(diffs, "command/user updated")
+			}
+			if !reflect.DeepEqual(oc.Volumes, nc.Volumes) {
+				diffs = append(diffs, "volumes updated")
+			}
+			if !reflect.DeepEqual(oc.Healthcheck, nc.Healthcheck) || !reflect.DeepEqual(oc.PreStart, nc.PreStart) || oc.Strategy != nc.Strategy || oc.StopDelay != nc.StopDelay {
+				diffs = append(diffs, "runtime config updated")
+			}
+			if len(diffs) > 0 {
+				changes = append(changes, AppChange{Kind: "update", Section: "container", Target: name, Detail: strings.Join(diffs, ", ")})
+			}
+		}
+	}
+
+	oldCr := make(map[string]model.CronSpec, len(a.Cron))
+	for _, cr := range a.Cron {
+		oldCr[cr.Name] = cr
+	}
+	newCr := make(map[string]model.CronSpec, len(b.Cron))
+	for _, cr := range b.Cron {
+		newCr[cr.Name] = cr
+	}
+	for _, name := range sortedUnionKeys(oldCr, newCr) {
+		ocr, hasOld := oldCr[name]
+		ncr, hasNew := newCr[name]
+		switch {
+		case !hasOld:
+			changes = append(changes, AppChange{Kind: "add", Section: "cron", Target: name, Detail: fmt.Sprintf("schedule %q", ncr.Schedule)})
+		case !hasNew:
+			changes = append(changes, AppChange{Kind: "remove", Section: "cron", Target: name, Detail: "removed"})
+		case !reflect.DeepEqual(ocr, ncr):
+			changes = append(changes, AppChange{Kind: "update", Section: "cron", Target: name, Detail: "updated"})
+		}
+	}
+
+	oldR := make(map[string]model.Route, len(a.Routes))
+	for _, r := range a.Routes {
+		oldR[r.Name] = r
+	}
+	newR := make(map[string]model.Route, len(b.Routes))
+	for _, r := range b.Routes {
+		newR[r.Name] = r
+	}
+	for _, name := range sortedUnionKeys(oldR, newR) {
+		or, hasOld := oldR[name]
+		nr, hasNew := newR[name]
+		switch {
+		case !hasOld:
+			changes = append(changes, AppChange{Kind: "add", Section: "route", Target: name, Detail: "added"})
+		case !hasNew:
+			changes = append(changes, AppChange{Kind: "remove", Section: "route", Target: name, Detail: "removed"})
+		case !reflect.DeepEqual(or, nr):
+			changes = append(changes, AppChange{Kind: "update", Section: "route", Target: name, Detail: "updated"})
+		}
+	}
+
+	if !reflect.DeepEqual(a.VolumeSpecs, b.VolumeSpecs) {
+		changes = append(changes, AppChange{Kind: "update", Section: "volumes", Target: a.Name, Detail: "volume specs updated"})
+	}
+	if !reflect.DeepEqual(a.PullCredentials, b.PullCredentials) {
+		changes = append(changes, AppChange{Kind: "update", Section: "pull_credentials", Target: a.Name, Detail: "registry pull credentials updated"})
+	}
+	return changes
+}
+
+func detectLiveAppDrift(spec model.AppSpec, live model.AppState) []string {
+	var drift []string
+	var wantContainers []string
+	wantImages := map[string]bool{}
+	for _, c := range spec.Containers {
+		wantContainers = append(wantContainers, c.Name)
+		if c.Image != "" {
+			wantImages[c.Image] = true
+		}
+	}
+	slices.Sort(wantContainers)
+	liveContainers := slices.Clone(live.Containers)
+	slices.Sort(liveContainers)
+	if !slices.Equal(wantContainers, liveContainers) {
+		drift = append(drift, fmt.Sprintf("live containers %v differ from persisted spec %v", liveContainers, wantContainers))
+	}
+
+	var wantCron []string
+	for _, cr := range spec.Cron {
+		wantCron = append(wantCron, cr.Name)
+		if cr.Image != "" {
+			wantImages[cr.Image] = true
+		}
+	}
+	slices.Sort(wantCron)
+	liveCron := slices.Clone(live.Cron)
+	slices.Sort(liveCron)
+	if !slices.Equal(wantCron, liveCron) {
+		drift = append(drift, fmt.Sprintf("live cron jobs %v differ from persisted spec %v", liveCron, wantCron))
+	}
+
+	if len(live.Images) > 0 {
+		var unexpectedImages []string
+		for _, img := range live.Images {
+			if !wantImages[img] {
+				unexpectedImages = append(unexpectedImages, img)
+			}
+		}
+		if len(unexpectedImages) > 0 {
+			slices.Sort(unexpectedImages)
+			drift = append(drift, fmt.Sprintf("live images %v differ from persisted spec", unexpectedImages))
+		}
+	}
+
+	var wantVols []string
+	for _, v := range spec.VolumeSpecs {
+		if v.Name != "" {
+			wantVols = append(wantVols, v.Name)
+		}
+	}
+	for _, c := range spec.Containers {
+		for _, vm := range c.Volumes {
+			if vm.Name != "" && !slices.Contains(wantVols, vm.Name) {
+				wantVols = append(wantVols, vm.Name)
+			}
+		}
+	}
+	for _, cr := range spec.Cron {
+		for _, vm := range cr.Volumes {
+			if vm.Name != "" && !slices.Contains(wantVols, vm.Name) {
+				wantVols = append(wantVols, vm.Name)
+			}
+		}
+	}
+	slices.Sort(wantVols)
+	var liveVols []string
+	for _, v := range live.VolumeSpecs {
+		if v.Name != "" {
+			liveVols = append(liveVols, v.Name)
+		}
+	}
+	slices.Sort(liveVols)
+	if !slices.Equal(wantVols, liveVols) {
+		drift = append(drift, fmt.Sprintf("live volumes %v differ from persisted spec %v", liveVols, wantVols))
+	}
+
+	if len(spec.Routes) == 0 && len(live.Hosts) > 0 {
+		drift = append(drift, fmt.Sprintf("live routes %v exist outside persisted spec", live.Hosts))
+	} else if len(spec.Routes) > 0 && len(live.Hosts) == 0 {
+		drift = append(drift, "persisted spec routes are missing from live cluster")
+	}
+	return drift
+}
+
+func sameVolumeSpecs(a, b []model.VolumeSpec) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func sameSortedStrings(a, b []string) bool {
+	sa := slices.Clone(a)
+	sb := slices.Clone(b)
+	slices.Sort(sa)
+	slices.Sort(sb)
+	return slices.Equal(sa, sb)
+}
+
+func sortedUnionKeys[V any](a, b map[string]V) []string {
+	set := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		set[k] = struct{}{}
+	}
+	for k := range b {
+		set[k] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(set))
+}

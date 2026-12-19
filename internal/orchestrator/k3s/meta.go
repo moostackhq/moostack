@@ -23,12 +23,14 @@ const (
 
 const (
 	appStateName             = "app-state"
+	appManagedSecretName     = "app-secrets"
 	appDefaultPolicyName     = "app-default"
 	appPortName              = "app"
 	preStart                 = "pre-start"
 	claimKind                = "PersistentVolumeClaim"
 	envContainerSecretPrefix = "env-container-"
 	envCronSecretPrefix      = "env-cron-"
+	pullSecretPrefix         = "pull-"
 	tlsSecretPrefix          = "tls-"
 	tlsDefaultSuffix         = "-default"
 	secretHashHexLen         = 12
@@ -39,6 +41,9 @@ const (
 	consoleContainer          = "server"
 	serverDataPVCName         = "server-data"
 	serverDataSize            = "1Gi"
+	serverRegistrySecretName  = "registry-credentials"
+	serverRegistryMountPath   = "/run/registry"
+	defaultRegistryPort       = 5000
 	appExecClusterRoleName    = "moostack-app-exec"
 	serverExecRoleBindingName = "moostack-server-exec"
 	appManagerClusterRoleName = "moostack-app-manager"

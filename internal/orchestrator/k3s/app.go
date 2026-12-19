@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -411,16 +412,21 @@ func objectsOf(app model.App, nodeIPs ...netip.Addr) (*unstructured.Unstructured
 			own = append(own, workloadSecret(app.Ref(), name, cronLabels(app.Ref(), cron.Name), data))
 		}
 	}
+	var pullSecretName string
+	if data, hash := pullSecretData(app.RegistryCredentials); hash != "" {
+		pullSecretName = pullSecretPrefix + hash
+		own = append(own, pullSecretObject(app.Ref(), pullSecretName, data))
+	}
 	for _, vol := range vols {
 		own = append(own, claim(app, vol))
 	}
 	ports := make(map[string]int, len(app.Containers))
 	for _, c := range app.Containers {
 		ports[c.Name] = c.Port
-		own = append(own, containerObjects(app, c, containerSecrets[c.Name])...)
+		own = append(own, containerObjects(app, c, containerSecrets[c.Name], pullSecretName)...)
 	}
 	for _, cron := range app.Cron {
-		own = append(own, cronObject(app, cron, cronSecrets[cron.Name]))
+		own = append(own, cronObject(app, cron, cronSecrets[cron.Name], pullSecretName))
 	}
 	routes := slices.Clone(app.Routes)
 	slices.SortFunc(routes, func(x, y model.Route) int { return cmp.Compare(x.Name, y.Name) })
@@ -556,6 +562,50 @@ func workloadSecret(app model.AppRef, name string, labels, data map[string]strin
 		"metadata":   map[string]any{"name": name, "namespace": namespaceOf(app), "labels": stringMap(labels)},
 		"immutable":  true,
 		"type":       "Opaque",
+		"data":       stringMap(data),
+	}}
+}
+
+func pullSecretData(creds []model.RegistryAuth) (map[string]string, string) {
+	if len(creds) == 0 {
+		return nil, ""
+	}
+	sorted := slices.Clone(creds)
+	slices.SortFunc(sorted, func(a, b model.RegistryAuth) int {
+		return cmp.Compare(a.Server, b.Server)
+	})
+	type dockerAuthEntry struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Auth     string `json:"auth"`
+	}
+	auths := make(map[string]dockerAuthEntry, len(sorted))
+	for _, c := range sorted {
+		auths[c.Server] = dockerAuthEntry{
+			Username: c.Username,
+			Password: c.Password,
+			Auth:     base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password)),
+		}
+	}
+	raw, err := json.Marshal(struct {
+		Auths map[string]dockerAuthEntry `json:"auths"`
+	}{Auths: auths})
+	if err != nil {
+		panic(err)
+	}
+	sum := sha256.Sum256(raw)
+	return map[string]string{
+		".dockerconfigjson": base64.StdEncoding.EncodeToString(raw),
+	}, hex.EncodeToString(sum[:6])
+}
+
+func pullSecretObject(app model.AppRef, name string, data map[string]string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata":   map[string]any{"name": name, "namespace": namespaceOf(app), "labels": appLabelsAny(app)},
+		"immutable":  true,
+		"type":       "kubernetes.io/dockerconfigjson",
 		"data":       stringMap(data),
 	}}
 }
@@ -708,7 +758,7 @@ func containerSpec(name, image string, run model.Command, fallbackUser *model.Us
 	return out
 }
 
-func containerObjects(app model.App, c model.Container, secretName string) []*unstructured.Unstructured {
+func containerObjects(app model.App, c model.Container, secretName, pullSecretName string) []*unstructured.Unstructured {
 	labels := containerLabels(app.Ref(), c.Name)
 	selector := containerSelector(app.Name, c.Name)
 	meta := func() map[string]any {
@@ -734,6 +784,9 @@ func containerObjects(app model.App, c model.Container, secretName string) []*un
 	}
 	if len(volumes) > 0 {
 		pod["volumes"] = volumes
+	}
+	if pullSecretName != "" {
+		pod["imagePullSecrets"] = []any{map[string]any{"name": pullSecretName}}
 	}
 	podMeta := map[string]any{"labels": stringMap(labels)}
 	strategy := map[string]any{"type": "RollingUpdate", "rollingUpdate": map[string]any{"maxUnavailable": int64(0), "maxSurge": int64(1)}}
@@ -770,7 +823,7 @@ func containerObjects(app model.App, c model.Container, secretName string) []*un
 	return docs
 }
 
-func cronObject(app model.App, cron model.Cron, secretName string) *unstructured.Unstructured {
+func cronObject(app model.App, cron model.Cron, secretName, pullSecretName string) *unstructured.Unstructured {
 	labels := cronLabels(app.Ref(), cron.Name)
 	volumes := podVolumes(cron.Volumes)
 	container := containerSpec(cron.Name, cron.Image, model.Command{Entrypoint: cron.Entrypoint, Command: cron.Command, User: cron.User}, nil, cron.Env, secretName, volumeMounts(cron.Volumes))
@@ -782,6 +835,9 @@ func cronObject(app model.App, cron model.Cron, secretName string) *unstructured
 	}
 	if len(volumes) > 0 {
 		pod["volumes"] = volumes
+	}
+	if pullSecretName != "" {
+		pod["imagePullSecrets"] = []any{map[string]any{"name": pullSecretName}}
 	}
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "batch/v1",

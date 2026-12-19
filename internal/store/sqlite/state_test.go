@@ -474,8 +474,8 @@ CREATE TABLE cluster_meta (
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 2 {
-		t.Fatalf("SchemaVersion = %d (err=%v), want 2", ver, err)
+	if err != nil || ver != 3 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 3", ver, err)
 	}
 	cred, err := st.GetAdminCredential(ctx)
 	if err != nil || cred.PasswordHash != "argon2id$v1" {

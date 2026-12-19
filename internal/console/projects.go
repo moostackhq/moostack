@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -12,7 +13,8 @@ import (
 
 type projectsPage struct {
 	shell
-	Projects []projectView
+	Projects      []projectView
+	CanManageApps bool
 }
 
 type projectPage struct {
@@ -22,8 +24,10 @@ type projectPage struct {
 
 type environmentPage struct {
 	shell
-	Project     string
-	Environment environmentView
+	Project       string
+	Environment   environmentView
+	CanManageApps bool
+	DeployAppHref string
 }
 
 type projectView struct {
@@ -64,7 +68,8 @@ func (c *Console) handleProjects(w http.ResponseWriter, r *http.Request) {
 			Section: sectionProjects,
 			Drawer:  buildDrawer(refs, "", ""),
 		},
-		Projects: projects,
+		Projects:      projects,
+		CanManageApps: c.apps != nil,
 	})
 }
 
@@ -129,8 +134,10 @@ func (c *Console) handleEnvironment(w http.ResponseWriter, r *http.Request) {
 				{Label: envName},
 			},
 		},
-		Project:     projectName,
-		Environment: env,
+		Project:       projectName,
+		Environment:   env,
+		CanManageApps: c.apps != nil,
+		DeployAppHref: "/console/apps/new?project=" + url.QueryEscape(projectName) + "&environment=" + url.QueryEscape(envName),
 	})
 }
 

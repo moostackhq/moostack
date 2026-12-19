@@ -11,8 +11,27 @@ import (
 	"time"
 
 	"github.com/moostackhq/moostack/internal/auth"
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/store"
 )
+
+type ClusterRuntimeInfo struct {
+	ClusterRevision int64
+	Domain          string
+	DefaultStorage  string
+	StorageBackends []string
+}
+
+type AppManager interface {
+	ClusterRuntime(ctx context.Context) (ClusterRuntimeInfo, error)
+	GetAppRecord(ctx context.Context, ref model.AppRef) (store.AppRecord, error)
+	PlanApp(ctx context.Context, spec model.AppSpec, secretHashes map[string]string, deleteSecrets []string) (appRev, clusterRev int64, missingSecrets []string, err error)
+	ApplyApp(ctx context.Context, spec model.AppSpec, expectedClusterRev, expectedAppRev int64, secrets map[string]string, deleteSecrets []string) (store.Operation, error)
+	RemoveApp(ctx context.Context, ref model.AppRef, expectedClusterRev, expectedAppRev int64) (store.Operation, error)
+	ExportApp(ctx context.Context, ref model.AppRef) ([]byte, error)
+	GetOperation(ctx context.Context, id string) (store.Operation, error)
+}
 
 //go:generate npm ci
 //go:generate npm run build
@@ -25,6 +44,7 @@ type Console struct {
 	orchestrator  orchestrator.Reader
 	auth          *auth.Service
 	authenticator auth.Authenticator
+	apps          AppManager
 	tokens        *tokens
 	sessions      *sessions
 	mux           *http.ServeMux
@@ -32,24 +52,37 @@ type Console struct {
 }
 
 func New(o orchestrator.Reader) *Console {
-	return newConsole(o, nil)
+	return newConsole(o, nil, nil)
 }
 
 func NewWithAuth(o orchestrator.Reader, a *auth.Service) *Console {
-	return newConsole(o, a)
+	return newConsole(o, a, nil)
 }
 
-func newConsole(o orchestrator.Reader, a *auth.Service) *Console {
+func NewWithAppManager(o orchestrator.Reader, a *auth.Service, apps AppManager) *Console {
+	return newConsole(o, a, apps)
+}
+
+func newConsole(o orchestrator.Reader, a *auth.Service, apps AppManager) *Console {
 	var authenticator auth.Authenticator
 	if a != nil {
 		authenticator = a
 	}
-	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
+	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, apps: apps, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
 	c.mux.Handle("GET /console", http.RedirectHandler("/console/", http.StatusPermanentRedirect))
 	c.mux.HandleFunc("GET /console/{$}", c.handleProjects)
+	c.mux.HandleFunc("GET /console/apps/new", c.handleAppNewPage)
+	c.mux.HandleFunc("POST /console/apps/new", c.handleAppNew)
 	c.mux.HandleFunc("GET /console/projects/{project}", c.handleProject)
 	c.mux.HandleFunc("GET /console/projects/{project}/{environment}", c.handleEnvironment)
 	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}", c.handleApp)
+	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}/edit", c.handleAppEditPage)
+	c.mux.HandleFunc("POST /console/projects/{project}/{environment}/{app}/edit", c.handleAppEdit)
+	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}/secrets", c.handleAppSecretsPage)
+	c.mux.HandleFunc("POST /console/projects/{project}/{environment}/{app}/secrets", c.handleAppSecrets)
+	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}/export", c.handleAppExport)
+	c.mux.HandleFunc("POST /console/projects/{project}/{environment}/{app}/remove", c.handleAppRemove)
+	c.mux.HandleFunc("GET /console/operations/{id}", c.handleOperation)
 	c.mux.HandleFunc("GET /console/container", c.handleContainer)
 	c.mux.HandleFunc("GET /console/nodes", c.handleNodes)
 	c.mux.HandleFunc("GET /console/system", c.handleSystem)

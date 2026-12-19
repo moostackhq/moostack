@@ -383,7 +383,7 @@ func scanOperation(row scanner) (store.Operation, error) {
 		finishedRaw sql.NullString
 	)
 	if err := row.Scan(
-		&op.ID, &idem, &op.Kind, &statusRaw, &op.BootID, &op.ClusterRevision,
+		&op.ID, &idem, &op.Kind, &statusRaw, &op.BootID, &op.ClusterRevision, &op.AppRevision,
 		&stagesRaw, &op.Error, &createdRaw, &updatedRaw, &finishedRaw,
 	); err != nil {
 		return store.Operation{}, err
@@ -412,7 +412,7 @@ func scanOperation(row scanner) (store.Operation, error) {
 
 func queryOperationByIdempotencyKeyTx(ctx context.Context, tx *sql.Tx, key string) (store.Operation, bool, error) {
 	row := tx.QueryRowContext(ctx, `
-		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, stages_json, error, created_at, updated_at, finished_at
+		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at
 		FROM operations
 		WHERE idempotency_key = ?
 	`, key)
@@ -472,6 +472,23 @@ func (s *Store) StartOperation(ctx context.Context, params store.StartOperationP
 		}
 		if params.ExpectedRevision != nil && curRev != *params.ExpectedRevision {
 			return fmt.Errorf("%w: current revision is %d, expected %d", store.ErrRevisionMismatch, curRev, *params.ExpectedRevision)
+		}
+
+		var curAppRev int64
+		if params.AppRef != nil {
+			appRevErr := tx.QueryRowContext(ctx, `
+				SELECT app_revision
+				FROM apps
+				WHERE project = ? AND environment = ? AND name = ?
+			`, params.AppRef.Project, params.AppRef.Environment, params.AppRef.Name).Scan(&curAppRev)
+			if appRevErr != nil && !errors.Is(appRevErr, sql.ErrNoRows) {
+				return appRevErr
+			}
+			if params.ExpectedAppRevision != nil && curAppRev != *params.ExpectedAppRevision {
+				return fmt.Errorf("%w: current app revision is %d, expected %d", store.ErrAppRevisionMismatch, curAppRev, *params.ExpectedAppRevision)
+			}
+		} else if params.ExpectedAppRevision != nil {
+			return errors.New("expected app revision requires an app reference")
 		}
 
 		var (
@@ -540,9 +557,9 @@ func (s *Store) StartOperation(ctx context.Context, params store.StartOperationP
 			idemVal = sql.NullString{String: params.IdempotencyKey, Valid: true}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO operations (id, idempotency_key, kind, status, boot_id, cluster_revision, stages_json, error, created_at, updated_at, finished_at)
-			VALUES (?, ?, ?, ?, ?, ?, '[]', '', ?, ?, NULL)
-		`, params.ID, idemVal, params.Kind, string(store.OpRunning), params.BootID, curRev, formatTime(now), formatTime(now)); err != nil {
+			INSERT INTO operations (id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '', ?, ?, NULL)
+		`, params.ID, idemVal, params.Kind, string(store.OpRunning), params.BootID, curRev, curAppRev, formatTime(now), formatTime(now)); err != nil {
 			if isUniqueConstraintErr(err) {
 				return store.ErrAlreadyExists
 			}
@@ -557,6 +574,7 @@ func (s *Store) StartOperation(ctx context.Context, params store.StartOperationP
 				Status:          store.OpRunning,
 				BootID:          params.BootID,
 				ClusterRevision: curRev,
+				AppRevision:     curAppRev,
 				CreatedAt:       now,
 				UpdatedAt:       now,
 			},
@@ -674,7 +692,7 @@ func (s *Store) GetOperationLock(ctx context.Context) (store.OperationLock, erro
 
 func (s *Store) GetOperation(ctx context.Context, id string) (store.Operation, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, stages_json, error, created_at, updated_at, finished_at
+		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at
 		FROM operations
 		WHERE id = ?
 	`, id)
@@ -687,7 +705,7 @@ func (s *Store) GetOperation(ctx context.Context, id string) (store.Operation, e
 
 func (s *Store) GetOperationByIdempotencyKey(ctx context.Context, key string) (store.Operation, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, stages_json, error, created_at, updated_at, finished_at
+		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at
 		FROM operations
 		WHERE idempotency_key = ?
 	`, key)
@@ -703,7 +721,7 @@ func (s *Store) ListOperations(ctx context.Context, limit int) ([]store.Operatio
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, stages_json, error, created_at, updated_at, finished_at
+		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at
 		FROM operations
 		ORDER BY created_at DESC, id ASC
 		LIMIT ?

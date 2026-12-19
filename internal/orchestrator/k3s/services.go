@@ -3,8 +3,12 @@ package k3s
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -814,7 +818,9 @@ func systemObjects(controlPlane netip.Addr) string {
       ports:
         - protocol: TCP
           port: 6443
-`, cp.String())
+        - protocol: TCP
+          port: %d
+`, cp.String(), defaultRegistryPort)
 	}
 	sysNSLabels := yamlMap(4, systemNamespaceLabels())
 	sysLabels := yamlMap(4, systemLabels(partSystem))
@@ -908,7 +914,7 @@ metadata:
 `, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName, sysNSLabels)
 }
 
-func serverNetworkPolicyObject(addresses []netip.Addr) *unstructured.Unstructured {
+func serverNetworkPolicyObject(addresses []netip.Addr, registryCP netip.Addr) *unstructured.Unstructured {
 	egress := []any{
 		map[string]any{
 			"to": []any{
@@ -923,6 +929,7 @@ func serverNetworkPolicyObject(addresses []netip.Addr) *unstructured.Unstructure
 			},
 		},
 	}
+	regAddr := registryCP.Unmap()
 	seen := map[netip.Addr]bool{}
 	for _, raw := range addresses {
 		cp := raw.Unmap()
@@ -930,12 +937,26 @@ func serverNetworkPolicyObject(addresses []netip.Addr) *unstructured.Unstructure
 			continue
 		}
 		seen[cp] = true
+		ports := []any{
+			map[string]any{"protocol": "TCP", "port": int64(6443)},
+		}
+		if regAddr.Is4() && cp == regAddr {
+			ports = append(ports, map[string]any{"protocol": "TCP", "port": int64(defaultRegistryPort)})
+		}
 		egress = append(egress, map[string]any{
 			"to": []any{
 				map[string]any{"ipBlock": map[string]any{"cidr": cp.String() + "/32"}},
 			},
+			"ports": ports,
+		})
+	}
+	if regAddr.Is4() && !seen[regAddr] {
+		egress = append(egress, map[string]any{
+			"to": []any{
+				map[string]any{"ipBlock": map[string]any{"cidr": regAddr.String() + "/32"}},
+			},
 			"ports": []any{
-				map[string]any{"protocol": "TCP", "port": int64(6443)},
+				map[string]any{"protocol": "TCP", "port": int64(defaultRegistryPort)},
 			},
 		})
 	}
@@ -1020,6 +1041,27 @@ var consoleIngressEntry = objectEntry{
 	gk:        schema.GroupKind{Group: "traefik.io", Kind: "IngressRoute"},
 	namespace: systemNamespace,
 	name:      consoleName,
+}
+
+func serverRegistrySecretObject(reg *model.ServerRegistryTLS) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]any{
+			"name":      serverRegistrySecretName,
+			"namespace": systemNamespace,
+			"labels":    systemLabels(partConsole),
+		},
+		"type": "Opaque",
+		"data": map[string]any{
+			"address":   base64.StdEncoding.EncodeToString([]byte(reg.Address)),
+			"ca.crt":    base64.StdEncoding.EncodeToString(reg.CACert),
+			"admin.crt": base64.StdEncoding.EncodeToString(reg.AdminCert),
+			"admin.key": base64.StdEncoding.EncodeToString(reg.AdminKey),
+			"node.crt":  base64.StdEncoding.EncodeToString(reg.NodeCert),
+			"node.key":  base64.StdEncoding.EncodeToString(reg.NodeKey),
+		},
+	}}
 }
 
 func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*unstructured.Unstructured {
@@ -1129,6 +1171,11 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 										"name":      "data",
 										"mountPath": "/var/lib/moostack",
 									},
+									map[string]any{
+										"name":      "registry",
+										"mountPath": serverRegistryMountPath,
+										"readOnly":  true,
+									},
 								},
 							},
 						},
@@ -1143,6 +1190,14 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 								"name": "data",
 								"persistentVolumeClaim": map[string]any{
 									"claimName": serverDataPVCName,
+								},
+							},
+							map[string]any{
+								"name": "registry",
+								"secret": map[string]any{
+									"secretName":  serverRegistrySecretName,
+									"optional":    true,
+									"defaultMode": int64(0o400),
 								},
 							},
 						},
@@ -1169,6 +1224,29 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 				},
 			},
 		}},
+	}
+	if console.Registry != nil {
+		regSec := serverRegistrySecretObject(console.Registry)
+		h := sha256.New()
+		h.Write([]byte(console.Registry.Address))
+		h.Write([]byte{0})
+		h.Write(console.Registry.CACert)
+		h.Write([]byte{0})
+		h.Write(console.Registry.AdminCert)
+		h.Write([]byte{0})
+		h.Write(console.Registry.AdminKey)
+		h.Write([]byte{0})
+		h.Write(console.Registry.NodeCert)
+		h.Write([]byte{0})
+		h.Write(console.Registry.NodeKey)
+		regHash := hex.EncodeToString(h.Sum(nil))[:secretHashHexLen]
+		for _, o := range objs {
+			if o.GetKind() == "Deployment" && o.GetName() == consoleName {
+				_ = unstructured.SetNestedField(o.Object, regHash, "spec", "template", "metadata", "annotations", "moostack.dev/registry-secret-hash")
+				break
+			}
+		}
+		objs = append([]*unstructured.Unstructured{regSec}, objs...)
 	}
 	if len(hosts) > 0 {
 		objs = append(objs, consoleIngressRoute(
@@ -1220,6 +1298,11 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 	if !isSafeConsoleImageRef(console.Image) {
 		return fmt.Errorf("console image %q is invalid", console.Image)
 	}
+	if console.Registry != nil {
+		if err := console.Registry.Validate(); err != nil {
+			return fmt.Errorf("server registry credentials: %w", err)
+		}
+	}
 	b.mu.Lock()
 	hasConn := b.api != nil || b.host != nil
 	b.mu.Unlock()
@@ -1234,10 +1317,25 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 	objs := consoleObjectList(console, addresses)
 	permObjs := permissionObjectList(b.storageDrivers())
 	policyAddrs := append([]netip.Addr(nil), addresses...)
-	if cp := b.clusterSnapshot().ControlPlane; cp.IsValid() {
-		policyAddrs = append(policyAddrs, cp)
+	cpPriv := b.clusterSnapshot().ControlPlane
+	if cpPriv.IsValid() {
+		policyAddrs = append(policyAddrs, cpPriv)
+	} else {
+		for _, a := range addresses {
+			if u := a.Unmap(); u.Is4() && !public(u) {
+				cpPriv = u
+				break
+			}
+		}
+		if !cpPriv.IsValid() && console.Registry != nil {
+			if host, _, err := net.SplitHostPort(console.Registry.Address); err == nil {
+				if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().Is4() {
+					cpPriv = addr.Unmap()
+				}
+			}
+		}
 	}
-	netpol := serverNetworkPolicyObject(policyAddrs)
+	netpol := serverNetworkPolicyObject(policyAddrs, cpPriv)
 	rec := a.objects()
 	if err := ensureSystemNamespacePSALabels(ctx, a); err != nil {
 		return fmt.Errorf("applying the console's objects: %w", err)

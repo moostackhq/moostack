@@ -389,6 +389,11 @@ func checkAppObjectContract(t *testing.T, app model.App, objs []*unstructured.Un
 				if metaLabels["moostack.dev/cron"] == "" {
 					t.Errorf("cron Secret %s missing moostack.dev/cron label", name)
 				}
+			case strings.HasPrefix(name, "pull-"):
+				if len(name) != len("pull-")+secretHashHexLen {
+					t.Errorf("pull Secret %s has unexpected length", name)
+				}
+			case name == appManagedSecretName:
 			default:
 				t.Errorf("unexpected app Secret name %q", name)
 			}

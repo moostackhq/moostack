@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/store"
 )
@@ -53,9 +54,11 @@ func WithClock(fn func() time.Time) Option {
 }
 
 type StartRequest struct {
-	Kind             string
-	IdempotencyKey   string
-	ExpectedRevision *int64
+	Kind                string
+	IdempotencyKey      string
+	ExpectedRevision    *int64
+	AppRef              *model.AppRef
+	ExpectedAppRevision *int64
 }
 
 type RunFunc func(ctx context.Context, op *Handle) error
@@ -142,13 +145,15 @@ func (m *Manager) Start(ctx context.Context, req StartRequest, fn RunFunc) (stor
 
 	opID := "op_" + randomHex(8)
 	res, err := m.store.StartOperation(ctx, store.StartOperationParams{
-		ID:               opID,
-		IdempotencyKey:   req.IdempotencyKey,
-		Kind:             req.Kind,
-		BootID:           m.bootID,
-		ExpectedRevision: req.ExpectedRevision,
-		Now:              m.now(),
-		LeaseTTL:         m.leaseTTL,
+		ID:                  opID,
+		IdempotencyKey:      req.IdempotencyKey,
+		Kind:                req.Kind,
+		BootID:              m.bootID,
+		ExpectedRevision:    req.ExpectedRevision,
+		AppRef:              req.AppRef,
+		ExpectedAppRevision: req.ExpectedAppRevision,
+		Now:                 m.now(),
+		LeaseTTL:            m.leaseTTL,
 	})
 	if err != nil {
 		m.wg.Done()

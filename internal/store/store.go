@@ -14,6 +14,7 @@ var (
 	ErrAlreadyExists       = errors.New("already exists")
 	ErrConflict            = errors.New("conflict")
 	ErrRevisionMismatch    = errors.New("cluster revision mismatch")
+	ErrAppRevisionMismatch = errors.New("app revision mismatch")
 	ErrLockHeld            = errors.New("operation lock held")
 	ErrLockNotOwned        = errors.New("operation lock not owned")
 	ErrIdempotencyConflict = errors.New("idempotency key used for a different operation kind")
@@ -113,7 +114,7 @@ type ClusterRecord struct {
 }
 
 // NodeRecord holds a cluster node's persisted facts, public SSH host key,
-// optional SSH target (omitted for pull-joined workers), and lifecycle status.
+// optional SSH target, and lifecycle status.
 type NodeRecord struct {
 	Name           string     `json:"name"`
 	ControlPlane   bool       `json:"control_plane"`
@@ -127,6 +128,16 @@ type NodeRecord struct {
 	Status         NodeStatus `json:"status"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+type AppRecord struct {
+	Ref          model.AppRef      `json:"ref"`
+	Spec         model.AppSpec     `json:"spec"`
+	SecretHashes map[string]string `json:"secret_hashes,omitempty"`
+	Source       model.AppSource   `json:"source"`
+	Revision     int64             `json:"app_revision"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
 }
 
 type OperationStage struct {
@@ -144,6 +155,7 @@ type Operation struct {
 	Status          OperationStatus  `json:"status"`
 	BootID          string           `json:"boot_id"`
 	ClusterRevision int64            `json:"cluster_revision"`
+	AppRevision     int64            `json:"app_revision,omitempty"`
 	Stages          []OperationStage `json:"stages,omitempty"`
 	Error           string           `json:"error,omitempty"`
 	CreatedAt       time.Time        `json:"created_at"`
@@ -167,13 +179,15 @@ type OperationEvent struct {
 }
 
 type StartOperationParams struct {
-	ID               string
-	IdempotencyKey   string
-	Kind             string
-	BootID           string
-	ExpectedRevision *int64
-	Now              time.Time
-	LeaseTTL         time.Duration
+	ID                  string
+	IdempotencyKey      string
+	Kind                string
+	BootID              string
+	ExpectedRevision    *int64
+	AppRef              *model.AppRef
+	ExpectedAppRevision *int64
+	Now                 time.Time
+	LeaseTTL            time.Duration
 }
 
 type StartOperationResult struct {
@@ -217,6 +231,11 @@ type Store interface {
 	GetNode(ctx context.Context, name string) (NodeRecord, error)
 	ListNodes(ctx context.Context) ([]NodeRecord, error)
 	DeleteNode(ctx context.Context, name string) error
+
+	GetApp(ctx context.Context, ref model.AppRef) (AppRecord, error)
+	ListApps(ctx context.Context) ([]AppRecord, error)
+	PutApp(ctx context.Context, rec AppRecord, expectedRevision int64) (AppRecord, error)
+	DeleteApp(ctx context.Context, ref model.AppRef, expectedRevision int64) error
 
 	StartOperation(ctx context.Context, params StartOperationParams) (StartOperationResult, error)
 	RenewOperationLock(ctx context.Context, opID, bootID string, now time.Time, leaseTTL time.Duration) (OperationLock, error)

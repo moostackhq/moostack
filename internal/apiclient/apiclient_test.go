@@ -59,6 +59,26 @@ func (s *stubCluster) ContainerLogs(context.Context, string, orchestrator.LogOpt
 	return nil
 }
 func (s *stubCluster) Nodes(context.Context) ([]model.NodeState, error) { return s.nodes, nil }
+func (s *stubCluster) IsReservedScope(name string) bool {
+	return name == "default" || name == "moostack-system"
+}
+func (s *stubCluster) Check(model.App) error                            { return nil }
+func (s *stubCluster) CheckOnCluster(context.Context, model.App) error  { return nil }
+func (s *stubCluster) AppSecrets(context.Context, model.AppRef) (map[string]string, error) {
+	return nil, nil
+}
+func (s *stubCluster) PutAppSecrets(context.Context, model.AppRef, map[string]string) error {
+	return nil
+}
+func (s *stubCluster) Deploy(context.Context, model.App, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) Certificate(context.Context, model.AppRef, []string, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) Remove(context.Context, model.AppRef, func(orchestrator.Progress)) error {
+	return nil
+}
 func (s *stubCluster) Logs(ctx context.Context, app model.AppRef, o orchestrator.LogOptions, w io.Writer) error {
 	if s.logsFn != nil {
 		return s.logsFn(ctx, app, o, w)
