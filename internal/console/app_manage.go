@@ -504,6 +504,11 @@ func (c *Console) handleOperation(w http.ResponseWriter, r *http.Request) {
 		parentCrumb = breadcrumb{Label: "Cluster", Href: "/console/cluster"}
 		backHref = "/console/cluster"
 		backLabel = "Back to Cluster"
+	} else if op.Kind == "node.drain" || op.Kind == "node.remove" || op.Kind == "node.cancel-remove" {
+		section = sectionNodes
+		parentCrumb = breadcrumb{Label: "Nodes", Href: "/console/nodes"}
+		backHref = "/console/nodes"
+		backLabel = "Back to Nodes"
 	} else if op.Kind == "app.apply" && op.Status == store.OpSucceeded {
 		for _, st := range op.Stages {
 			parts := strings.Split(st.Target, "/")

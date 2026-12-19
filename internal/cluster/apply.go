@@ -532,11 +532,43 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	}
 
 	var workerRegistryTLS *model.RegistryTLS
-	if plan.AddCP == nil && len(plan.AddWorkers) > 0 {
+	if plan.AddCP == nil && len(plan.AddWorkers) > 0 && r.deps.NodeServer == nil {
 		workerRegistryTLS, err = r.deps.Registry.ReadNodeTLS(ctx, cpClient)
 		if err != nil {
 			return out, err
 		}
+	}
+
+	var (
+		nodeSrv        NodeLifecycleClient
+		cleanupNodeSrv func()
+	)
+	defer func() {
+		if cleanupNodeSrv != nil {
+			cleanupNodeSrv()
+		}
+	}()
+	getNodeServer := func() (NodeLifecycleClient, error) {
+		if nodeSrv != nil {
+			return nodeSrv, nil
+		}
+		if r.deps.NodeServer == nil || cpClient == nil || orch == nil {
+			return nil, nil
+		}
+		clForSrv := ex.desired
+		if ex.shortcut {
+			clForSrv = d.Cluster
+		}
+		cpInfo := ex.cpState
+		if plan.AddCP != nil {
+			cpInfo = plan.AddCP.Node
+		}
+		c, cleanup, serr := r.deps.NodeServer(ctx, cpClient, cpInfo, clForSrv, orch)
+		if serr != nil {
+			return nil, serr
+		}
+		nodeSrv, cleanupNodeSrv = c, cleanup
+		return nodeSrv, nil
 	}
 
 	doneChecking()
@@ -576,6 +608,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			return failStage(StageTargetUpdate, tu.Name, err)
 		}
 		stateByName[tu.Name] = stNode
+		if srv, serr := getNodeServer(); serr == nil && srv != nil {
+			_ = srv.SyncNodeSSH(ctx, tu.Name, tu.NewTarget, marshalSSHHostKey(tu.HostKey))
+		}
 		recordStage(StageTargetUpdate, tu.Name, true)
 	}
 
@@ -634,6 +669,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				return failStage(StageAddControlPlane, node.Name, err)
 			}
 		}
+		if srv, serr := getNodeServer(); serr == nil && srv != nil {
+			_ = srv.SyncNodeSSH(ctx, node.Name, node.Target, marshalSSHHostKey(node.HostKey))
+		}
 		recordStage(StageAddControlPlane, node.Name, true)
 	}
 
@@ -685,9 +723,21 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				break
 			}
 		}
-		foundNow.RegistryTLS = workerRegistryTLS.Clone()
 		emit(tell, Event{Kind: EventSay, Message: fmt.Sprintf("Adding %s to %s (%s, %s, %d MiB, %s)", node.Name, d.Cluster.Ref, roleName(false), node.Architecture, node.MemoryMiB, node.PrivateAddress)})
-		_, _, err = r.addNode(ctx, tell, orch, workerConn, node, foundNow, plan.Versions, "", "")
+		if r.deps.NodeServer != nil {
+			var srv NodeLifecycleClient
+			srv, err = getNodeServer()
+			if err == nil {
+				if srv == nil {
+					err = errors.New("node lifecycle client is unavailable")
+				} else {
+					err = r.addWorkerViaServer(ctx, tell, orch, srv, workerConn, node, foundNow, plan.Versions)
+				}
+			}
+		} else {
+			foundNow.RegistryTLS = workerRegistryTLS.Clone()
+			_, _, err = r.addNode(ctx, tell, orch, workerConn, node, foundNow, plan.Versions, "", "")
+		}
 		workerConn.Close()
 		if err != nil {
 			return failStage(StageAddWorker, node.Name, err)
@@ -925,22 +975,36 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				emit(tell, Event{Kind: EventWarn, WarningCode: WarnWithoutCPNodeLeftover, Subject: rm.Name, EngineType: ex.desired.Engine.Type})
 			}
 		} else {
-			var on orchestrator.Host
-			if workerConn != nil {
-				on = workerConn
-			}
 			var last orchestrator.Step
-			err := r.runOrchStage(tell, StepRemoveNode, func(p func(orchestrator.Progress)) error {
-				return orch.RemoveNode(ctx, rm.Name, on, orchestrator.RemoveOptions{
-					LoseVolumes: ex.loseVolumes,
-					Unreachable: rm.InDir && workerConn == nil,
-				}, func(prog orchestrator.Progress) {
-					if prog.Item == "" && prog.State == "" && prog.Outcome == orchestrator.Waiting {
-						last = prog.Step
+			var err error
+			var handledCleanly bool
+			if r.deps.NodeServer != nil {
+				var srv NodeLifecycleClient
+				srv, err = getNodeServer()
+				if err == nil {
+					if srv == nil {
+						err = errors.New("node lifecycle client is unavailable")
+					} else {
+						err, last, handledCleanly = r.removeWorkerViaServer(ctx, tell, orch, srv, rm, workerConn, ex.unreachable, ex.loseVolumes)
 					}
-					p(prog)
-				})
-			}, rm.Name)
+				}
+			} else {
+				var on orchestrator.Host
+				if workerConn != nil {
+					on = workerConn
+				}
+				err = r.runOrchStage(tell, StepRemoveNode, func(p func(orchestrator.Progress)) error {
+					return orch.RemoveNode(ctx, rm.Name, on, orchestrator.RemoveOptions{
+						LoseVolumes: ex.loseVolumes,
+						Unreachable: rm.InDir && workerConn == nil,
+					}, func(prog orchestrator.Progress) {
+						if prog.Item == "" && prog.State == "" && prog.Outcome == orchestrator.Waiting {
+							last = prog.Step
+						}
+						p(prog)
+					})
+				}, rm.Name)
+			}
 			if workerConn != nil {
 				workerConn.Close()
 			}
@@ -957,6 +1021,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				return failStage(StageRemoveWorker, rm.Name, err)
 			}
 			switch {
+			case handledCleanly:
 			case rm.InDir && workerConn == nil:
 				emit(tell, Event{Kind: EventWarn, WarningCode: WarnUnreachableNodeLeftover, Subject: rm.Name, EngineType: ex.desired.Engine.Type})
 			case !rm.InDir:

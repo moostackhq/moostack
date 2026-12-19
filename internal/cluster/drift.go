@@ -681,6 +681,9 @@ func checkClusterVsStateDrift(desired clusterdir.Cluster, state clusterdir.State
 		decl := desired.Nodes[name]
 		stNode, ok := stateByName[name]
 		if !ok {
+			if decl.Target == "" && !decl.ControlPlane {
+				continue
+			}
 			return &DriftError{
 				Ref:     ref,
 				Items:   []DriftItem{{Category: DriftNode, Kind: DriftNodeDeclaredUnprovisioned, Subject: name}},

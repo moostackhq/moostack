@@ -1817,7 +1817,7 @@ func TestASecondInterruptOfANodeRemovalGivesTheCursorBackBeforeMooctlExits(t *te
 		"    - node2 (node)  root@h2\n" +
 		"      drain node and uninstall k3s from root@h2\n" +
 		"      remove node2 from cluster and cluster directory\n" +
-		"✓ Checking prod\n✗ Draining node2\n    - web-web  1 replica stopping\n"
+		"✓ Checking prod\n✗ Draining node2\n    ✗ web-web  1 replica stopping\n"
 	if screenOf(shown) != want {
 		t.Errorf("as mooctl exits the terminal shows:\n%s\nwant:\n%s", screenOf(shown), want)
 	}

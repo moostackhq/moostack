@@ -412,6 +412,12 @@ func serverSelfRBACObjects() []*unstructured.Unstructured {
 					"resources": []any{"ingressroutes", "middlewares", "tlsstores"},
 					"verbs":     []any{"get", "list", "create", "update", "patch", "delete"},
 				},
+				map[string]any{
+					"apiGroups":     []any{"networking.k8s.io"},
+					"resources":     []any{"networkpolicies"},
+					"resourceNames": []any{consoleName},
+					"verbs":         []any{"update", "patch"},
+				},
 			},
 		}},
 		{Object: map[string]any{
@@ -904,6 +910,7 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 			map[string]any{"apiGroups": []any{""}, "apiVersions": []any{"*"}, "operations": []any{"CREATE", "UPDATE", "DELETE"}, "resources": []any{"configmaps"}},
 			map[string]any{"apiGroups": []any{"cert-manager.io"}, "apiVersions": []any{"*"}, "operations": []any{"CREATE", "UPDATE", "DELETE"}, "resources": []any{"certificates"}},
 			map[string]any{"apiGroups": []any{"traefik.io"}, "apiVersions": []any{"*"}, "operations": []any{"CREATE", "UPDATE", "DELETE"}, "resources": []any{"ingressroutes", "middlewares", "tlsstores"}},
+			map[string]any{"apiGroups": []any{"networking.k8s.io"}, "apiVersions": []any{"*"}, "operations": []any{"CREATE", "UPDATE", "DELETE"}, "resources": []any{"networkpolicies"}},
 		},
 		[]any{
 			map[string]any{"name": "targetObj", "expression": "request.operation == 'DELETE' ? oldObject : object"},
@@ -928,6 +935,24 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 			map[string]any{
 				"expression": fmt.Sprintf("variables.targetObj.kind != 'TLSStore' || variables.targetObj.metadata.name == '%s'", tlsStoreDefaultName),
 				"message":    "moostack server may only manage or delete TLSStore/default in moostack-system",
+			},
+			map[string]any{
+				"expression": fmt.Sprintf("variables.targetObj.kind != 'NetworkPolicy' || (request.operation == 'UPDATE' && variables.targetObj.metadata.name == '%s' && "+
+					"object.spec.podSelector == oldObject.spec.podSelector && "+
+					"object.spec.?ingress.orValue([]) == oldObject.spec.?ingress.orValue([]) && "+
+					"object.spec.?policyTypes.orValue([]) == ['Ingress', 'Egress'] && "+
+					"size(object.spec.?egress.orValue([])) > 0 && "+
+					"size(object.spec.?egress.orValue([]).filter(e, size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && e.to[0].ipBlock.cidr == '0.0.0.0/0')) <= 1 && "+
+					"oldObject.spec.?egress.orValue([]).all(oe, (size(oe.?to.orValue([])) == 1 && has(oe.to[0].ipBlock) && oe.to[0].ipBlock.cidr == '0.0.0.0/0') || (oe in object.spec.?egress.orValue([]))) && "+
+					"object.spec.?egress.orValue([]).all(e, "+
+					"(e in oldObject.spec.?egress.orValue([])) || "+
+					"(size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && !has(e.to[0].podSelector) && !has(e.to[0].namespaceSelector) && "+
+					"e.to[0].ipBlock.cidr == '0.0.0.0/0' && "+
+					"'%s' in e.to[0].ipBlock.?except.orValue([]) && '%s' in e.to[0].ipBlock.?except.orValue([]) && '169.254.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && "+
+					"oldObject.spec.?egress.orValue([]).all(oe, oe.?to.orValue([]).all(p, !has(p.ipBlock) || p.ipBlock.cidr == '0.0.0.0/0' || (p.ipBlock.cidr in e.to[0].ipBlock.?except.orValue([])))) && "+
+					"size(e.?ports.orValue([])) == 1 && e.ports[0].?protocol.orValue('') == 'TCP' && !has(e.ports[0].port) && !has(e.ports[0].endPort))))",
+					consoleName, podCIDR.String(), serviceCIDR.String()),
+				"message": "moostack server may only update NetworkPolicy/server in moostack-system while preserving Ingress/Egress isolation",
 			},
 		},
 	)...)

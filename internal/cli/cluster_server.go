@@ -291,8 +291,10 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 	for _, n := range state.Nodes {
 		stateByName[n.Name] = n
 	}
+	liveByName := make(map[string]struct{}, len(status.Nodes))
 	var strayWarnings []string
 	for _, ln := range status.Nodes {
+		liveByName[ln.Name] = struct{}{}
 		_, inDecl := d.Cluster.Nodes[ln.Name]
 		_, inState := stateByName[ln.Name]
 		if !inDecl && !inState {
@@ -300,6 +302,12 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 				"stray node %s is on %s but not in cluster.yaml or %s; remove it with mooctl -c %s cluster node-remove %s",
 				ln.Name, d.Cluster.Ref, clusterdir.StateFileName, d.Cluster.Ref, ln.Name,
 			))
+		}
+	}
+	for name := range stateByName {
+		if _, live := liveByName[name]; !live {
+			inspectStep.Done()
+			return false, nil
 		}
 	}
 	if status.State.AppExecAccessIncomplete || cluster.ConsoleLiveDrifted(d.Cluster, state, status.State) {

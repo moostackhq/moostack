@@ -19,6 +19,7 @@ var (
 	ErrLockNotOwned        = errors.New("operation lock not owned")
 	ErrIdempotencyConflict = errors.New("idempotency key used for a different operation kind")
 	ErrOperationNotRunning = errors.New("operation is not running")
+	ErrJoinTokenConsumed   = errors.New("join token bundle already fetched")
 )
 
 const (
@@ -32,6 +33,21 @@ const (
 	NodeStatusActive           NodeStatus = "active"
 	NodeStatusPendingUninstall NodeStatus = "pending-uninstall"
 )
+
+type JoinTokenStatus string
+
+const (
+	JoinTokenPending  JoinTokenStatus = "pending"
+	JoinTokenPrepared JoinTokenStatus = "prepared"
+	JoinTokenUsed     JoinTokenStatus = "used"
+	JoinTokenRevoked  JoinTokenStatus = "revoked"
+	JoinTokenFailed   JoinTokenStatus = "failed"
+	JoinTokenExpired  JoinTokenStatus = "expired"
+)
+
+func (s JoinTokenStatus) Terminal() bool {
+	return s == JoinTokenUsed || s == JoinTokenRevoked || s == JoinTokenFailed || s == JoinTokenExpired
+}
 
 type OperationStatus string
 
@@ -136,6 +152,29 @@ type NodeRecord struct {
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
+// JoinTokenRecord persists a short-lived worker enrollment token's metadata,
+// hashed pull secret, discovered node facts, and lifecycle status.
+type JoinTokenRecord struct {
+	ID               string            `json:"id"`
+	SecretHash       [sha256.Size]byte `json:"-"`
+	BootstrapTokenID string            `json:"bootstrap_token_id"`
+	NodeName         string            `json:"node_name,omitempty"`
+	PrivateAddress   string            `json:"private_address,omitempty"`
+	PublicAddress    string            `json:"public_address,omitempty"`
+	Interface        string            `json:"interface,omitempty"`
+	Architecture     string            `json:"architecture,omitempty"`
+	MemoryMiB        int               `json:"memory_mib,omitempty"`
+	Target           string            `json:"target,omitempty"`
+	HostKey          string            `json:"host_key,omitempty"`
+	Status           JoinTokenStatus   `json:"status"`
+	Error            string            `json:"error,omitempty"`
+	BundleFetchedAt  *time.Time        `json:"bundle_fetched_at,omitempty"`
+	CreatedAt        time.Time         `json:"created_at"`
+	ExpiresAt        time.Time         `json:"expires_at"`
+	UsedAt           *time.Time        `json:"used_at,omitempty"`
+	RevokedAt        *time.Time        `json:"revoked_at,omitempty"`
+}
+
 type AppRecord struct {
 	Ref          model.AppRef      `json:"ref"`
 	Spec         model.AppSpec     `json:"spec"`
@@ -237,6 +276,13 @@ type Store interface {
 	GetNode(ctx context.Context, name string) (NodeRecord, error)
 	ListNodes(ctx context.Context) ([]NodeRecord, error)
 	DeleteNode(ctx context.Context, name string) error
+
+	CreateJoinToken(ctx context.Context, tok JoinTokenRecord) error
+	GetJoinToken(ctx context.Context, id string) (JoinTokenRecord, error)
+	GetJoinTokenBySecretHash(ctx context.Context, secretHash [sha256.Size]byte) (JoinTokenRecord, error)
+	ListJoinTokens(ctx context.Context) ([]JoinTokenRecord, error)
+	UpdateJoinToken(ctx context.Context, tok JoinTokenRecord) error
+	ClaimJoinTokenBundle(ctx context.Context, id string, secretHash [sha256.Size]byte, now time.Time) (JoinTokenRecord, error)
 
 	GetApp(ctx context.Context, ref model.AppRef) (AppRecord, error)
 	ListApps(ctx context.Context) ([]AppRecord, error)

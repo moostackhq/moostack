@@ -41,6 +41,7 @@ type StatusError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	Volumes    []string
 }
 
 func (e *StatusError) Error() string {
@@ -934,12 +935,17 @@ func (c *Client) applyAuth(req *http.Request) {
 
 func decodeAPIError(res *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-	var apiErr server.APIError
+	var apiErr struct {
+		Code    string   `json:"code"`
+		Message string   `json:"message"`
+		Volumes []string `json:"volumes,omitempty"`
+	}
 	if json.Unmarshal(raw, &apiErr) == nil && (apiErr.Code != "" || apiErr.Message != "") {
 		return &StatusError{
 			StatusCode: res.StatusCode,
 			Code:       apiErr.Code,
 			Message:    apiErr.Message,
+			Volumes:    apiErr.Volumes,
 		}
 	}
 	msg := strings.TrimSpace(string(raw))

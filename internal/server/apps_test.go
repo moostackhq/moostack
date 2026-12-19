@@ -70,6 +70,8 @@ func (f *fakeRegistryClient) RemovePushed(_ context.Context, pushed []registry.P
 	return nil
 }
 
+func (f *fakeRegistryClient) NodePullTLS() (string, *model.RegistryTLS) { return "", nil }
+
 func newAppTestServer(t *testing.T) (*orchestratortest.Fake, *sqlite.Store, *fakeRegistryClient, *httptest.Server, string) {
 	t.Helper()
 	orch := &orchestratortest.Fake{}

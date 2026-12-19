@@ -3,6 +3,8 @@ package server
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"maps"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
@@ -15,7 +17,10 @@ type consoleAppManager struct {
 	svc *Service
 }
 
-var _ console.ClusterManager = (*consoleAppManager)(nil)
+var (
+	_ console.ClusterManager = (*consoleAppManager)(nil)
+	_ console.NodeManager    = (*consoleAppManager)(nil)
+)
 
 func (m *consoleAppManager) ClusterRuntime(ctx context.Context) (console.ClusterRuntimeInfo, error) {
 	info, err := m.svc.readClusterRuntime(ctx)
@@ -318,4 +323,98 @@ func (m *consoleAppManager) ApplyCluster(ctx context.Context, form console.Clust
 
 func (m *consoleAppManager) ExportCluster(ctx context.Context) ([]byte, error) {
 	return m.svc.ExportCluster(ctx)
+}
+
+func (m *consoleAppManager) NodesOverview(ctx context.Context) (console.NodesOverviewView, error) {
+	ov, err := m.svc.NodesOverview(ctx)
+	if err != nil {
+		return console.NodesOverviewView{}, err
+	}
+	nodes := make([]console.NodeItemView, len(ov.Nodes))
+	for i, n := range ov.Nodes {
+		nodes[i] = console.NodeItemView{
+			Name:             n.Name,
+			ControlPlane:     n.ControlPlane,
+			Address:          n.Address,
+			PublicAddress:    n.PublicAddress,
+			Architecture:     n.Architecture,
+			Version:          n.Version,
+			MemoryMiB:        n.MemoryMiB,
+			Readiness:        n.Readiness,
+			Cordoned:         n.Cordoned,
+			Status:           n.Status,
+			LocalVolumes:     n.LocalVolumes,
+			UninstallCommand: n.UninstallCommand,
+		}
+	}
+	tokens := make([]console.JoinTokenItemView, len(ov.JoinTokens))
+	for i, t := range ov.JoinTokens {
+		tokens[i] = console.JoinTokenItemView{
+			ID:             t.ID,
+			NodeName:       t.NodeName,
+			PrivateAddress: t.PrivateAddress,
+			Status:         t.Status,
+			Error:          t.Error,
+			CreatedAt:      t.CreatedAt,
+			ExpiresAt:      t.ExpiresAt,
+		}
+	}
+	return console.NodesOverviewView{
+		ClusterRevision:  ov.ClusterRevision,
+		Nodes:            nodes,
+		JoinTokens:       tokens,
+		UninstallCommand: ov.UninstallCommand,
+	}, nil
+}
+
+func mapConsoleNodeErr(err error) error {
+	if errors.Is(err, ErrInvalidNodeRequest) {
+		return fmt.Errorf("%w: %w", console.ErrInvalidInput, err)
+	}
+	return err
+}
+
+func (m *consoleAppManager) CreateJoinToken(ctx context.Context, name, privateAddress string, usePrivateLink bool) (console.CreatedJoinTokenView, error) {
+	resp, err := m.svc.CreateJoinToken(ctx, CreateJoinTokenRequest{
+		Name:           name,
+		PrivateAddress: privateAddress,
+		UsePrivateLink: usePrivateLink,
+	})
+	if err != nil {
+		return console.CreatedJoinTokenView{}, mapConsoleNodeErr(err)
+	}
+	return console.CreatedJoinTokenView{
+		ID:          resp.ID,
+		NodeName:    resp.NodeName,
+		ExpiresAt:   resp.ExpiresAt,
+		JoinCommand: resp.JoinCommand,
+	}, nil
+}
+
+func (m *consoleAppManager) RevokeJoinToken(ctx context.Context, id string) error {
+	return mapConsoleNodeErr(m.svc.RevokeJoinToken(ctx, id))
+}
+
+func (m *consoleAppManager) DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool) (store.Operation, error) {
+	op, _, err := m.svc.DrainNode(ctx, name, DrainNodeRequest{
+		ExpectedClusterRevision: expectedRev,
+		LoseVolumes:             loseVolumes,
+	})
+	return op, mapConsoleNodeErr(err)
+}
+
+func (m *consoleAppManager) CancelNodeRemove(ctx context.Context, name string, expectedRev int64) error {
+	_, err := m.svc.CancelNodeRemove(ctx, name, CancelNodeRemoveRequest{
+		ExpectedClusterRevision: expectedRev,
+	})
+	return mapConsoleNodeErr(err)
+}
+
+func (m *consoleAppManager) RemoveNode(ctx context.Context, name string, expectedRev int64, force, loseVolumes bool) (store.Operation, error) {
+	op, _, err := m.svc.RemoveNode(ctx, name, RemoveNodeRequest{
+		ExpectedClusterRevision: expectedRev,
+		Force:                   force,
+		LoseVolumes:             loseVolumes,
+	})
+	return op, mapConsoleNodeErr(err)
 }

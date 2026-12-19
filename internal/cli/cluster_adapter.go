@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,17 +14,21 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/urfave/cli/v3"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
+	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/sshclient"
+	"github.com/moostackhq/moostack/internal/store"
 	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
@@ -36,6 +41,7 @@ func newClusterReconciler(env Env, secretStore cluster.SecretStore) (*cluster.Re
 		Operations:   cliOperationStore{env: env, clearedGen: clearedGen},
 		Secrets:      secretStore,
 		Registry:     cliClusterRegistry{base: cluster.DefaultRegistry(), clearedGen: clearedGen},
+		NodeServer:   clusterNodeServerFactory(env),
 		Build: cluster.BuildConfig{
 			Info:          env.buildInfo(),
 			ReleaseURL:    env.Release,
@@ -46,6 +52,250 @@ func newClusterReconciler(env Env, secretStore cluster.SecretStore) (*cluster.Re
 		deps.DNS = cliDNSResolver{env: env}
 	}
 	return cluster.New(deps)
+}
+
+func clusterNodeServerFactory(env Env) cluster.NodeServerFactory {
+	return func(ctx context.Context, cpHost cluster.Host, cpNode clusterdir.Node, cl clusterdir.Cluster, orch cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+		ch, ok := cpHost.(cliClusterHost)
+		if !ok {
+			return nil, func() {}, errors.New("unexpected control-plane host adapter")
+		}
+		fullOrch, ok := orch.(orchestrator.Orchestrator)
+		if !ok {
+			return nil, func() {}, errors.New("unexpected orchestrator adapter")
+		}
+		client, cleanup, err := sshAPIClient(ctx, env, cl, cpNode, ch.r, fullOrch)
+		if err != nil {
+			return nil, func() {}, err
+		}
+		return &cliNodeLifecycleClient{client: client}, cleanup, nil
+	}
+}
+
+type cliNodeLifecycleClient struct {
+	client *apiclient.Client
+}
+
+func (c *cliNodeLifecycleClient) NodesOverview(ctx context.Context) (cluster.ServerNodesOverview, error) {
+	resp, err := c.client.NodesOverview(ctx)
+	if err != nil {
+		return cluster.ServerNodesOverview{}, err
+	}
+	out := cluster.ServerNodesOverview{
+		ClusterRevision:  resp.ClusterRevision,
+		UninstallCommand: resp.UninstallCommand,
+		Nodes:            make([]cluster.ServerNodeInfo, 0, len(resp.Nodes)),
+	}
+	for _, n := range resp.Nodes {
+		out.Nodes = append(out.Nodes, cluster.ServerNodeInfo{
+			Name:         n.Name,
+			ControlPlane: n.ControlPlane,
+			Managed:      n.Managed,
+			Target:       n.Target,
+			HostKey:      n.HostKey,
+			Status:       string(n.Status),
+			Readiness:    n.Readiness,
+		})
+	}
+	return out, nil
+}
+
+func (c *cliNodeLifecycleClient) SyncNodeSSH(ctx context.Context, name, target, hostKey string) error {
+	return c.client.SyncNodeSSH(ctx, name, server.SyncNodeSSHRequest{
+		Target:  target,
+		HostKey: hostKey,
+	})
+}
+
+func (c *cliNodeLifecycleClient) CreateJoinToken(ctx context.Context, name, privateAddr, target, hostKey string) (cluster.ServerJoinToken, error) {
+	resp, err := c.client.CreateJoinToken(ctx, server.CreateJoinTokenRequest{
+		Name:           name,
+		PrivateAddress: privateAddr,
+		Target:         target,
+		HostKey:        hostKey,
+	})
+	if err != nil {
+		return cluster.ServerJoinToken{}, mapNodeAPIError(name, err)
+	}
+	if resp.Bundle == nil {
+		return cluster.ServerJoinToken{}, errors.New("server response omitted join bundle")
+	}
+	cpAddr, err := netip.ParseAddr(resp.Bundle.ControlPlane)
+	if err != nil {
+		return cluster.ServerJoinToken{}, fmt.Errorf("invalid control-plane address %q in join bundle: %w", resp.Bundle.ControlPlane, err)
+	}
+	bundle := model.JoinBundle{
+		EngineVersion: resp.Bundle.EngineVersion,
+		ControlPlane:  cpAddr.Unmap(),
+		Token:         resp.Bundle.BootstrapToken,
+		Registry:      resp.Bundle.Registry,
+		RegistryPort:  resp.Bundle.RegistryPort,
+	}
+	if resp.Bundle.RegistryCACert != "" || resp.Bundle.RegistryNodeCert != "" || resp.Bundle.RegistryNodeKey != "" {
+		bundle.RegistryTLS = &model.RegistryTLS{
+			CACert:     []byte(resp.Bundle.RegistryCACert),
+			ClientCert: []byte(resp.Bundle.RegistryNodeCert),
+			ClientKey:  []byte(resp.Bundle.RegistryNodeKey),
+		}
+	}
+	return cluster.ServerJoinToken{
+		ID:         resp.ID,
+		JoinSecret: resp.Bundle.JoinSecret,
+		Bundle:     bundle,
+	}, nil
+}
+
+func (c *cliNodeLifecycleClient) PrepareNodeJoin(ctx context.Context, id, joinSecret string, node model.Node, _, _ string) error {
+	var pubStr string
+	if node.PublicAddress.IsValid() {
+		pubStr = node.PublicAddress.String()
+	}
+	_, err := c.client.PrepareNodeJoin(ctx, id, joinSecret, server.PrepareNodeJoinRequest{
+		Name:           node.Name,
+		PrivateAddress: node.PrivateAddress.String(),
+		PublicAddress:  pubStr,
+		Interface:      node.Interface,
+		Architecture:   node.Architecture,
+		MemoryMiB:      node.MemoryMiB,
+		Mode:           "cli",
+	})
+	return mapNodeAPIError(node.Name, err)
+}
+
+func (c *cliNodeLifecycleClient) CompleteNodeJoin(ctx context.Context, id, joinSecret string, onProgress func(orchestrator.Progress)) error {
+	_, err := c.client.CompleteNodeJoinStream(ctx, id, joinSecret, onProgress)
+	return mapNodeAPIError("", err)
+}
+
+func (c *cliNodeLifecycleClient) FailNodeJoin(ctx context.Context, id, joinSecret, reason string) error {
+	return c.client.FailNodeJoin(ctx, id, joinSecret, reason)
+}
+
+func (c *cliNodeLifecycleClient) DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
+	op, _, err := c.client.DrainNode(ctx, name, server.DrainNodeRequest{
+		ExpectedClusterRevision: expectedRev,
+		LoseVolumes:             loseVolumes,
+		IdempotencyKey:          newIdempotencyKey(),
+	})
+	if err != nil {
+		return mapNodeAPIError(name, err)
+	}
+	return streamNodeOperation(ctx, c.client, op.ID, onProgress)
+}
+
+func (c *cliNodeLifecycleClient) RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
+	req := server.RemoveNodeRequest{
+		ExpectedClusterRevision: expectedRev,
+		Force:                   force,
+		Uninstalled:             uninstalled,
+		LoseVolumes:             loseVolumes,
+		IdempotencyKey:          newIdempotencyKey(),
+	}
+	var (
+		op  store.Operation
+		err error
+	)
+	for attempt := range 6 {
+		op, _, err = c.client.RemoveNode(ctx, name, req)
+		if err == nil || ctx.Err() != nil {
+			break
+		}
+		if _, ok := errors.AsType[*apiclient.StatusError](err); ok {
+			break
+		}
+		if attempt < 5 {
+			timer := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return context.Cause(ctx)
+			case <-timer.C:
+			}
+		}
+	}
+	if err != nil {
+		return mapNodeAPIError(name, err)
+	}
+	return streamNodeOperation(ctx, c.client, op.ID, onProgress)
+}
+
+func mapNodeAPIError(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if se, ok := errors.AsType[*apiclient.StatusError](err); ok {
+		switch se.Code {
+		case "node_has_volumes":
+			return &orchestrator.VolumesError{Node: name, Volumes: se.Volumes}
+		case "cluster_revision_mismatch":
+			return errors.New("cluster configuration changed meanwhile; re-run the command")
+		case "lock_held":
+			return errors.New("another operation is currently running on the cluster; try again once it finishes")
+		}
+	}
+	return err
+}
+
+func streamNodeOperation(ctx context.Context, client *apiclient.Client, opID string, onProgress func(orchestrator.Progress)) error {
+	var (
+		opErr        error
+		pendingOrder []string
+	)
+	pending := map[string]orchestrator.Progress{}
+	err := client.StreamOperationEvents(ctx, opID, 0, func(ev store.OperationEvent) error {
+		switch ev.Type {
+		case "progress":
+			if onProgress == nil {
+				return nil
+			}
+			var p server.ProgressEventPayload
+			if json.Unmarshal([]byte(ev.PayloadJSON), &p) != nil {
+				return nil
+			}
+			prog := orchestrator.Progress{
+				Step:    p.Step,
+				Item:    p.Item,
+				State:   p.State,
+				Outcome: p.Outcome,
+			}
+			if prog.Item != "" {
+				if prog.Outcome == orchestrator.Waiting {
+					if _, exists := pending[prog.Item]; !exists {
+						pendingOrder = append(pendingOrder, prog.Item)
+					}
+					pending[prog.Item] = prog
+				} else {
+					delete(pending, prog.Item)
+				}
+			}
+			onProgress(prog)
+		case "error":
+			var payload struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
+			opErr = errors.New(cmp.Or(payload.Error, "node operation failed"))
+		case "interrupted":
+			var payload struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
+			opErr = errors.New(cmp.Or(payload.Error, "node operation was interrupted on the server"))
+		}
+		return nil
+	})
+	if err != nil {
+		opErr = err
+	}
+	if opErr != nil && onProgress != nil {
+		for _, item := range pendingOrder {
+			if p, still := pending[item]; still {
+				p.Outcome = orchestrator.Failed
+				onProgress(p)
+			}
+		}
+	}
+	return opErr
 }
 
 type cliClusterHost struct {

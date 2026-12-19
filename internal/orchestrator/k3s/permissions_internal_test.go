@@ -77,6 +77,7 @@ var resourceToKind = map[string]string{
 	"ingressroutes":       "IngressRoute",
 	"middlewares":         "Middleware",
 	"tlsstores":           "TLSStore",
+	"networkpolicies":     "NetworkPolicy",
 }
 
 func parseMultiDocYAML(t *testing.T, raw string) []*unstructured.Unstructured {

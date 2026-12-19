@@ -309,8 +309,8 @@ func TestNodeRemove(t *testing.T) {
 	if out != wantRemove2 || c.hosts["root@h2"].k3s {
 		t.Errorf("output:\n%s\nwant:\n%s\nk3s on h2: %t", out, wantRemove2, c.hosts["root@h2"].k3s)
 	}
-	if got, want := c.orch.removals["node2"], (orchestrator.RemoveOptions{}); got != want || !slices.Equal(c.orch.made("RemoveNode"), []string{"RemoveNode node2"}) {
-		t.Errorf("the orchestrator was asked for the removals %q, node2's with %+v", c.orch.made("RemoveNode"), got)
+	if got, want := c.orch.removals["node2"], (orchestrator.RemoveOptions{}); got != want || !slices.Equal(c.orch.made("DrainNode"), []string{"DrainNode node2"}) || !slices.Equal(c.orch.made("DeleteNode"), []string{"DeleteNode node2"}) {
+		t.Errorf("the orchestrator was asked for drain=%q delete=%q, node2's with %+v", c.orch.made("DrainNode"), c.orch.made("DeleteNode"), got)
 	}
 	if _, found := c.nodes["node2"]; found {
 		t.Error("the cluster still has node2")

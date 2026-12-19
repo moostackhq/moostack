@@ -49,6 +49,7 @@ func (r *testRegistryClient) PushedUnder(_ context.Context, _ string) ([]registr
 func (r *testRegistryClient) RemovePushed(_ context.Context, _ []registry.Pushed) error {
 	return nil
 }
+func (r *testRegistryClient) NodePullTLS() (string, *model.RegistryTLS) { return "", nil }
 
 func newAppAPITestClient(t *testing.T) (*apiclient.Client, *orchestratortest.Fake, *testRegistryClient) {
 	t.Helper()

@@ -236,6 +236,50 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 			_, err := f.StorageCredentials(ctx, "local")
 			return err
 		},
+		"CreateJoinToken": func(f *orchestratortest.Fake) error {
+			_, err := f.CreateJoinToken(ctx, 15*time.Minute)
+			return err
+		},
+		"DeleteJoinToken": func(f *orchestratortest.Fake) error {
+			return f.DeleteJoinToken(ctx, "tok001")
+		},
+		"ReconcileNodeIsolation": func(f *orchestratortest.Fake) error {
+			return f.ReconcileNodeIsolation(ctx, []model.Node{{Name: "node-2", PrivateAddress: netip.MustParseAddr("10.0.0.2")}}, "")
+		},
+		"ReconcileNodeCertificates": func(f *orchestratortest.Fake) error {
+			return f.ReconcileNodeCertificates(ctx, model.ACMEConfig{}, model.Node{Name: "node-2"}, "")
+		},
+		"NodeVolumes": func(f *orchestratortest.Fake) error {
+			_, err := f.NodeVolumes(ctx, "node-1")
+			return err
+		},
+		"DrainNode": func(f *orchestratortest.Fake) error {
+			return f.DrainNode(ctx, "node-1", orchestrator.RemoveOptions{}, func(orchestrator.Progress) {})
+		},
+		"UncordonNode": func(f *orchestratortest.Fake) error {
+			return f.UncordonNode(ctx, "node-1")
+		},
+		"DeleteNode": func(f *orchestratortest.Fake) error {
+			return f.DeleteNode(ctx, "node-1", func(orchestrator.Progress) {})
+		},
+		"WaitNodeReady": func(f *orchestratortest.Fake) error {
+			return f.WaitNodeReady(ctx, model.Node{Name: "node-1"}, func(orchestrator.Progress) {})
+		},
+		"JoinNode": func(f *orchestratortest.Fake) error {
+			return f.JoinNode(ctx, orchestratortest.Host{}, model.Node{Name: "node-2", PrivateAddress: netip.MustParseAddr("10.0.0.2")}, model.JoinBundle{Token: "K10::a.b"}, func(orchestrator.Progress) {})
+		},
+		"RenderWorkerJoinPayload": func(f *orchestratortest.Fake) error {
+			_, err := f.RenderWorkerJoinPayload(model.Node{Name: "node-2", PrivateAddress: netip.MustParseAddr("10.0.0.2")}, model.JoinBundle{Token: "K10::a.b"})
+			return err
+		},
+		"RenderWorkerJoinScript": func(f *orchestratortest.Fake) error {
+			_, err := f.RenderWorkerJoinScript(model.WorkerJoinScriptConfig{ServerURL: "https://10.0.0.1", JoinID: "tok001", JoinSecret: "sec"})
+			return err
+		},
+		"ServerTLSCA": func(f *orchestratortest.Fake) error {
+			_, err := f.ServerTLSCA(ctx)
+			return err
+		},
 	}
 }
 
@@ -283,7 +327,7 @@ func TestAnyMethodOfTheFakeCanBeMadeToFail(t *testing.T) {
 	calls := calls(context.Background())
 	port := reflect.TypeFor[orchestrator.Orchestrator]()
 	for i := range port.NumMethod() {
-		if name := port.Method(i).Name; calls[name] == nil && name != "Capabilities" && name != "IsReservedScope" {
+		if name := port.Method(i).Name; calls[name] == nil && name != "Capabilities" && name != "IsReservedScope" && name != "NodeUninstallCommand" {
 			t.Errorf("no call of %s in this test", name)
 		}
 	}
@@ -316,7 +360,7 @@ func TestACallOfTheFakeOnAnEndedContextFailsWithItsCauseAndChangesNothing(t *tes
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(interrupted)
 	for name, call := range calls(ctx) {
-		if name == "Check" {
+		if name == "Check" || name == "RenderWorkerJoinPayload" || name == "RenderWorkerJoinScript" {
 			continue
 		}
 		f := cluster(t)

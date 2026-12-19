@@ -102,6 +102,54 @@ type ClusterManager interface {
 	SubscribeOperation(ctx context.Context, id string, afterSeq int64) (<-chan store.OperationEvent, func(), error)
 }
 
+type NodeItemView struct {
+	Name             string
+	ControlPlane     bool
+	Address          string
+	PublicAddress    string
+	Architecture     string
+	Version          string
+	MemoryMiB        int
+	Readiness        model.NodeReadiness
+	Cordoned         bool
+	Status           store.NodeStatus
+	LocalVolumes     []string
+	UninstallCommand string
+}
+
+type JoinTokenItemView struct {
+	ID             string
+	NodeName       string
+	PrivateAddress string
+	Status         store.JoinTokenStatus
+	Error          string
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+}
+
+type NodesOverviewView struct {
+	ClusterRevision  int64
+	Nodes            []NodeItemView
+	JoinTokens       []JoinTokenItemView
+	UninstallCommand string
+}
+
+type CreatedJoinTokenView struct {
+	ID          string
+	NodeName    string
+	ExpiresAt   time.Time
+	JoinCommand string
+}
+
+type NodeManager interface {
+	NodesOverview(ctx context.Context) (NodesOverviewView, error)
+	CreateJoinToken(ctx context.Context, name, privateAddress string, usePrivateLink bool) (CreatedJoinTokenView, error)
+	RevokeJoinToken(ctx context.Context, id string) error
+	DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool) (store.Operation, error)
+	CancelNodeRemove(ctx context.Context, name string, expectedRev int64) error
+	RemoveNode(ctx context.Context, name string, expectedRev int64, force, loseVolumes bool) (store.Operation, error)
+}
+
 //go:generate npm ci
 //go:generate npm run build
 //go:embed templates static
@@ -115,6 +163,7 @@ type Console struct {
 	authenticator auth.Authenticator
 	apps          AppManager
 	cluster       ClusterManager
+	nodes         NodeManager
 	tokens        *tokens
 	sessions      *sessions
 	mux           *http.ServeMux
@@ -142,7 +191,11 @@ func newConsole(o orchestrator.Reader, a *auth.Service, apps AppManager) *Consol
 	if cm, ok := apps.(ClusterManager); ok {
 		clusterMgr = cm
 	}
-	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, apps: apps, cluster: clusterMgr, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
+	var nodeMgr NodeManager
+	if nm, ok := apps.(NodeManager); ok {
+		nodeMgr = nm
+	}
+	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, apps: apps, cluster: clusterMgr, nodes: nodeMgr, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
 	c.mux.Handle("GET /console", http.RedirectHandler("/console/", http.StatusPermanentRedirect))
 	c.mux.HandleFunc("GET /console/{$}", c.handleProjects)
 	c.mux.HandleFunc("GET /console/cluster", c.handleClusterPage)
@@ -163,6 +216,11 @@ func newConsole(o orchestrator.Reader, a *auth.Service, apps AppManager) *Consol
 	c.mux.HandleFunc("GET /console/operations/{id}/events", c.handleOperationEvents)
 	c.mux.HandleFunc("GET /console/container", c.handleContainer)
 	c.mux.HandleFunc("GET /console/nodes", c.handleNodes)
+	c.mux.HandleFunc("POST /console/nodes/join-tokens", c.handleCreateJoinToken)
+	c.mux.HandleFunc("POST /console/nodes/join-tokens/{id}/revoke", c.handleRevokeJoinToken)
+	c.mux.HandleFunc("POST /console/nodes/{name}/drain", c.handleDrainNode)
+	c.mux.HandleFunc("POST /console/nodes/{name}/cancel-remove", c.handleCancelNodeRemove)
+	c.mux.HandleFunc("POST /console/nodes/{name}/remove", c.handleRemoveNode)
 	c.mux.HandleFunc("GET /console/system", c.handleSystem)
 	c.mux.HandleFunc("GET /console/login", c.handleLoginPage)
 	c.mux.HandleFunc("POST /console/login", c.handleLogin)

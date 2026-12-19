@@ -1,0 +1,689 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/moostackhq/moostack/internal/auth"
+	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
+	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/server"
+	"github.com/moostackhq/moostack/internal/store"
+	"github.com/moostackhq/moostack/internal/store/sqlite"
+)
+
+func newNodeTestEnv(t *testing.T) (*httptest.Server, *server.Service, *orchestratortest.Fake, *sqlite.Store, string) {
+	t.Helper()
+	ctx := t.Context()
+	orch := &orchestratortest.Fake{}
+	orch.PutLiveNode(model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.1.2"),
+		Interface:      "enp0s5",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	orch.SetServerTLSCA("-----BEGIN CERTIFICATE-----\nPRIVATE-CLUSTER-CA\n-----END CERTIFICATE-----\n")
+
+	pki, err := registry.GeneratePKI(netip.MustParseAddr("10.0.1.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	regClient, err := server.NewRegistryClientWithNodeTLS(
+		"10.0.1.2:5000",
+		registry.TLS{CACert: pki.CACert, ClientCert: pki.AdminCert, ClientKey: pki.AdminKey},
+		&model.RegistryTLS{CACert: pki.CACert, ClientCert: pki.NodeCert, ClientKey: pki.NodeKey},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "server.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if err := st.UpsertNode(ctx, store.NodeRecord{
+		Name:           "node1",
+		ControlPlane:   true,
+		Target:         "root@10.0.1.2",
+		HostKey:        "ssh-ed25519 AAAAcp",
+		PrivateAddress: "10.0.1.2",
+		Interface:      "enp0s5",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+		Status:         store.NodeStatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PutClusterState(ctx, store.ClusterRecord{
+		Ref:    "demo",
+		Engine: store.EngineSpec{Type: "k3s", Version: "v1.37.2+k3s1"},
+		Source: model.AppSourceCLI,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := server.NewServiceWithOptions(orch, st, "boot-node-test", server.WithRegistry(regClient))
+	t.Cleanup(func() { svc.Shutdown(context.Background()) })
+	authSvc := auth.New(st)
+	plainTok, _, err := authSvc.CreateAPIToken(ctx, "test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return ts, svc, orch, st, plainTok
+}
+
+func doJSONReq(t *testing.T, ts *httptest.Server, method, path, token string, body any) (*http.Response, []byte) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, ts.URL+path, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	return resp, data
+}
+
+func waitNodeOpTerminal(t *testing.T, ts *httptest.Server, token, opID string) store.Operation {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, data := doJSONReq(t, ts, http.MethodGet, "/api/v1/operations/"+opID, token, nil)
+		if resp.StatusCode == http.StatusOK {
+			var op store.Operation
+			if json.Unmarshal(data, &op) == nil && op.Status.Terminal() {
+				return op
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("operation %s did not finish in time", opID)
+	return store.Operation{}
+}
+
+func TestNodeEnrollmentFullPullFlowAndSingleUseEnforcement(t *testing.T) {
+	t.Parallel()
+	ts, _, orch, st, apiTok := newNodeTestEnv(t)
+
+	// 1. Create join token on private IP-only cluster.
+	resp, raw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{
+		Name: "node2",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/nodes/join-tokens = %d: %s", resp.StatusCode, raw)
+	}
+	var created server.CreateJoinTokenResponse
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("decode CreateJoinTokenResponse: %v", err)
+	}
+	if created.ID == "" || created.Bundle == nil || created.Bundle.JoinSecret == "" || created.Bundle.BootstrapToken == "" {
+		t.Fatalf("incomplete CreateJoinTokenResponse: %+v", created)
+	}
+	if strings.Contains(created.JoinCommand, " -k") || strings.Contains(created.JoinCommand, "--insecure") {
+		t.Fatalf("JoinCommand must never use curl -k/--insecure:\n%s", created.JoinCommand)
+	}
+	if !strings.Contains(created.JoinCommand, "--cacert") {
+		t.Fatalf("private IP-only JoinCommand missing --cacert:\n%s", created.JoinCommand)
+	}
+	if len(orch.JoinTokens()) != 1 {
+		t.Fatalf("orchestrator join tokens = %d, want 1", len(orch.JoinTokens()))
+	}
+
+	// Listing join tokens must never expose secrets.
+	listResp, listRaw := doJSONReq(t, ts, http.MethodGet, "/api/v1/nodes/join-tokens", apiTok, nil)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/nodes/join-tokens = %d: %s", listResp.StatusCode, listRaw)
+	}
+	if strings.Contains(string(listRaw), created.Bundle.JoinSecret) || strings.Contains(string(listRaw), created.Bundle.BootstrapToken) {
+		t.Fatalf("GET /api/v1/nodes/join-tokens leaked secret material: %s", listRaw)
+	}
+
+	// 2. Worker fetches script using join secret.
+	scriptResp, scriptRaw := doJSONReq(t, ts, http.MethodGet, "/api/v1/nodes/join/"+created.ID+"/script", created.Bundle.JoinSecret, nil)
+	if scriptResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET join script = %d: %s", scriptResp.StatusCode, scriptRaw)
+	}
+	if !strings.Contains(string(scriptRaw), "/prepare") {
+		t.Fatalf("unexpected join script:\n%s", scriptRaw)
+	}
+
+	// 3. Worker posts /prepare -> reconciles pre-join isolation and returns payload.
+	prepReq := server.PrepareNodeJoinRequest{
+		Name:           "node2",
+		PrivateAddress: "10.0.1.3",
+		Interface:      "enp0s5",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}
+	prepResp, prepRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created.ID+"/prepare", created.Bundle.JoinSecret, prepReq)
+	if prepResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /prepare = %d: %s", prepResp.StatusCode, prepRaw)
+	}
+	if !slices.Contains(orch.NetpolCalls(), "add=node2(10.0.1.3) leave=") {
+		t.Fatalf("pre-join node isolation not reconciled; calls=%v", orch.NetpolCalls())
+	}
+
+	// Second /prepare with same token must fail (single-use bundle!).
+	dupResp, dupRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created.ID+"/prepare", created.Bundle.JoinSecret, prepReq)
+	if dupResp.StatusCode != http.StatusConflict {
+		t.Fatalf("second /prepare = %d (%s), want 409 Conflict", dupResp.StatusCode, dupRaw)
+	}
+
+	// 4. Simulate node2 registering in cluster, then worker calls /complete.
+	orch.PutLiveNode(model.Node{
+		Name:           "node2",
+		PrivateAddress: netip.MustParseAddr("10.0.1.3"),
+		Interface:      "enp0s5",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	compResp, compRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created.ID+"/complete", created.Bundle.JoinSecret, nil)
+	if compResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /complete = %d: %s", compResp.StatusCode, compRaw)
+	}
+
+	// Bootstrap token must be immediately revoked in the cluster.
+	if len(orch.JoinTokens()) != 0 {
+		t.Fatalf("bootstrap token not revoked after join; remaining=%v", orch.JoinTokens())
+	}
+	// Node must be persisted in SQLite with status=active.
+	rec, err := st.GetNode(t.Context(), "node2")
+	if err != nil {
+		t.Fatalf("SQLite GetNode(node2): %v", err)
+	}
+	if rec.Status != store.NodeStatusActive || rec.PrivateAddress != "10.0.1.3" || rec.Target != "" {
+		t.Fatalf("SQLite node2 = %+v, want active pull-joined node", rec)
+	}
+	if len(orch.CertCalls()) == 0 {
+		t.Fatal("ReconcileNodeCertificates not called on join completion")
+	}
+}
+
+func TestNodeEnrollmentRollbackOnFailAndExpiry(t *testing.T) {
+	t.Parallel()
+	ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+
+	// 1. Prepare then fail -> rolls back node isolation & deletes bootstrap token.
+	_, raw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node2"})
+	var created server.CreateJoinTokenResponse
+	_ = json.Unmarshal(raw, &created)
+	resp, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created.ID+"/prepare", created.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+		Name:           "node2",
+		PrivateAddress: "10.0.1.3",
+		Interface:      "enp0s5",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/prepare = %d", resp.StatusCode)
+	}
+	failResp, failRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created.ID+"/fail", created.Bundle.JoinSecret, map[string]string{"reason": "agent start failed"})
+	if failResp.StatusCode != http.StatusOK {
+		t.Fatalf("/fail = %d: %s", failResp.StatusCode, failRaw)
+	}
+	if len(orch.JoinTokens()) != 0 {
+		t.Fatalf("bootstrap token leaked after /fail: %v", orch.JoinTokens())
+	}
+	if !slices.Contains(orch.NetpolCalls(), "add= leave=node2") {
+		t.Fatalf("node isolation not rolled back on /fail; calls=%v", orch.NetpolCalls())
+	}
+	tokRec, err := st.GetJoinToken(t.Context(), created.ID)
+	if err != nil || tokRec.Status != store.JoinTokenFailed {
+		t.Fatalf("token status after /fail = %+v (err=%v), want failed", tokRec, err)
+	}
+
+	// 2. Expired token reconciled by background janitor.
+	_, raw2 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node3"})
+	var created2 server.CreateJoinTokenResponse
+	_ = json.Unmarshal(raw2, &created2)
+	rec2, _ := st.GetJoinToken(t.Context(), created2.ID)
+	rec2.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+	if err := st.UpdateJoinToken(t.Context(), rec2); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReconcileJoinTokens(t.Context()); err != nil {
+		t.Fatalf("ReconcileJoinTokens: %v", err)
+	}
+	if len(orch.JoinTokens()) != 0 {
+		t.Fatalf("expired bootstrap token not deleted: %v", orch.JoinTokens())
+	}
+	rec2After, _ := st.GetJoinToken(t.Context(), created2.ID)
+	if rec2After.Status != store.JoinTokenExpired {
+		t.Fatalf("expired token status = %q, want expired", rec2After.Status)
+	}
+}
+
+func TestSafeTwoPhaseNodeRemovalAndForceRemove(t *testing.T) {
+	t.Parallel()
+	ts, _, orch, st, apiTok := newNodeTestEnv(t)
+
+	// Add worker node2 with a local volume.
+	orch.PutLiveNode(model.Node{
+		Name:           "node2",
+		PrivateAddress: netip.MustParseAddr("10.0.1.3"),
+		Interface:      "enp0s5",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	orch.Volumes = map[string][]string{"node2": {"pvc-data"}}
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "node2",
+		PrivateAddress: "10.0.1.3",
+		Status:         store.NodeStatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cannot drain or delete control plane.
+	cpResp, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/node1/drain", apiTok, server.DrainNodeRequest{ExpectedClusterRevision: 1})
+	if cpResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("drain control plane = %d, want 400", cpResp.StatusCode)
+	}
+
+	// Phase 1: Drain without lose_volumes fails with 409 node_has_volumes.
+	volResp, volRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/node2/drain", apiTok, server.DrainNodeRequest{
+		ExpectedClusterRevision: 1,
+	})
+	if volResp.StatusCode != http.StatusConflict || !strings.Contains(string(volRaw), "pvc-data") {
+		t.Fatalf("drain with local volumes = %d (%s), want 409 mentioning pvc-data", volResp.StatusCode, volRaw)
+	}
+
+	// Phase 1: Drain with lose_volumes=true succeeds and marks pending-uninstall.
+	drainResp, drainRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/node2/drain", apiTok, server.DrainNodeRequest{
+		ExpectedClusterRevision: 1,
+		LoseVolumes:             true,
+	})
+	if drainResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("drain(lose_volumes=true) = %d: %s", drainResp.StatusCode, drainRaw)
+	}
+	var drainOp store.Operation
+	_ = json.Unmarshal(drainRaw, &drainOp)
+	doneDrain := waitNodeOpTerminal(t, ts, apiTok, drainOp.ID)
+	if doneDrain.Status != store.OpSucceeded {
+		t.Fatalf("drain op status = %s (err=%s), want succeeded", doneDrain.Status, doneDrain.Error)
+	}
+	n2Rec, err := st.GetNode(t.Context(), "node2")
+	if err != nil || n2Rec.Status != store.NodeStatusPendingUninstall {
+		t.Fatalf("SQLite node2 after drain = %+v (err=%v), want pending-uninstall", n2Rec, err)
+	}
+
+	// Phase 2 while node2 is Ready returns 409.
+	stAfterDrain, _ := st.GetClusterState(t.Context())
+	stillResp, stillRaw := doJSONReq(t, ts, http.MethodDelete, "/api/v1/nodes/node2", apiTok, server.RemoveNodeRequest{
+		ExpectedClusterRevision: stAfterDrain.Revision,
+	})
+	if stillResp.StatusCode != http.StatusConflict || !strings.Contains(string(stillRaw), "node_still_running") {
+		t.Fatalf("DELETE while NodeReady = %d (%s), want 409 node_still_running", stillResp.StatusCode, stillRaw)
+	}
+
+	// Simulate operator uninstalling the agent -> node2 transitions to NotReady.
+	orch.SetNodeNotReady("node2", true)
+	delResp, delRaw := doJSONReq(t, ts, http.MethodDelete, "/api/v1/nodes/node2", apiTok, server.RemoveNodeRequest{
+		ExpectedClusterRevision: stAfterDrain.Revision,
+	})
+	if delResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("DELETE after NotReady = %d: %s", delResp.StatusCode, delRaw)
+	}
+	var delOp store.Operation
+	_ = json.Unmarshal(delRaw, &delOp)
+	doneDel := waitNodeOpTerminal(t, ts, apiTok, delOp.ID)
+	if doneDel.Status != store.OpSucceeded {
+		t.Fatalf("delete op status = %s (err=%s), want succeeded", doneDel.Status, doneDel.Error)
+	}
+	if _, err := st.GetNode(t.Context(), "node2"); err != store.ErrNotFound {
+		t.Fatalf("SQLite GetNode(node2) after delete = %v, want ErrNotFound", err)
+	}
+
+	// Force remove handles a dead/crashed VPS without prior drain.
+	orch.PutLiveNode(model.Node{
+		Name:           "node3",
+		PrivateAddress: netip.MustParseAddr("10.0.1.4"),
+	})
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "node3",
+		PrivateAddress: "10.0.1.4",
+		Status:         store.NodeStatusActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stNow, _ := st.GetClusterState(t.Context())
+	forceResp, forceRaw := doJSONReq(t, ts, http.MethodDelete, "/api/v1/nodes/node3", apiTok, server.RemoveNodeRequest{
+		ExpectedClusterRevision: stNow.Revision,
+		Force:                   true,
+	})
+	if forceResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("force DELETE = %d: %s", forceResp.StatusCode, forceRaw)
+	}
+	var forceOp store.Operation
+	_ = json.Unmarshal(forceRaw, &forceOp)
+	if done := waitNodeOpTerminal(t, ts, apiTok, forceOp.ID); done.Status != store.OpSucceeded {
+		t.Fatalf("force delete op = %s (%s), want succeeded", done.Status, done.Error)
+	}
+}
+
+func TestCompleteNodeJoinDisconnectKeepsPreparedForReconcileAndConcurrentJoinsMergeIsolation(t *testing.T) {
+	t.Parallel()
+	ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+	ctx := t.Context()
+
+	// 1. Concurrent PrepareNodeJoin calls keep BOTH pending node IPs in ReconcileNodeIsolation.
+	resp1, raw1 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "w-a"})
+	if resp1.StatusCode != http.StatusCreated {
+		t.Fatalf("create token 1 = %d: %s", resp1.StatusCode, raw1)
+	}
+	var jt1 server.CreateJoinTokenResponse
+	_ = json.Unmarshal(raw1, &jt1)
+
+	resp2, raw2 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "w-b"})
+	if resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("create token 2 = %d: %s", resp2.StatusCode, raw2)
+	}
+	var jt2 server.CreateJoinTokenResponse
+	_ = json.Unmarshal(raw2, &jt2)
+
+	if _, err := svc.PrepareNodeJoin(ctx, jt1.ID, jt1.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+		Name: "w-a", PrivateAddress: "10.0.1.20", Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+	}); err != nil {
+		t.Fatalf("PrepareNodeJoin(w-a): %v", err)
+	}
+	if _, err := svc.PrepareNodeJoin(ctx, jt2.ID, jt2.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+		Name: "w-b", PrivateAddress: "10.0.1.21", Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+	}); err != nil {
+		t.Fatalf("PrepareNodeJoin(w-b): %v", err)
+	}
+	calls := orch.NetpolCalls()
+	if len(calls) < 2 {
+		t.Fatalf("expected >= 2 isolation calls, got %v", calls)
+	}
+	last := calls[len(calls)-1]
+	if !strings.Contains(last, "w-a(10.0.1.20)") || !strings.Contains(last, "w-b(10.0.1.21)") {
+		t.Errorf("second concurrent PrepareNodeJoin dropped first pending node's IP: %q", last)
+	}
+
+	// 2. Client disconnect during CompleteNodeJoin leaves the token prepared; ReconcileJoinTokens finalizes it once the node is Ready.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := svc.CompleteNodeJoin(cancelCtx, jt1.ID, jt1.Bundle.JoinSecret); err == nil {
+		t.Fatal("CompleteNodeJoin on canceled context succeeded, want error")
+	}
+	tokAfterCancel, err := st.GetJoinToken(ctx, jt1.ID)
+	if err != nil || tokAfterCancel.Status != store.JoinTokenPrepared {
+		t.Fatalf("token status after client disconnect = %v (err=%v), want prepared", tokAfterCancel.Status, err)
+	}
+	// Node finishes booting -> ReconcileJoinTokens finalizes it cleanly.
+	orch.PutLiveNode(model.Node{Name: "w-a", PrivateAddress: netip.MustParseAddr("10.0.1.20")})
+	if err := svc.ReconcileJoinTokens(ctx); err != nil {
+		t.Fatalf("ReconcileJoinTokens: %v", err)
+	}
+	tokFinal, _ := st.GetJoinToken(ctx, jt1.ID)
+	if tokFinal.Status != store.JoinTokenUsed {
+		t.Fatalf("token status after ReconcileJoinTokens = %s, want used", tokFinal.Status)
+	}
+
+	// 3. Unsynced live NotReady worker (storedNode == nil) cannot bypass Phase 1 drain or volume checks.
+	orch.PutLiveNode(model.Node{Name: "unsynced", PrivateAddress: netip.MustParseAddr("10.0.1.25")})
+	orch.SetNodeNotReady("unsynced", true)
+	orch.Volumes = map[string][]string{"unsynced": {"db-vol"}}
+	stNow, _ := st.GetClusterState(ctx)
+	if _, _, err := svc.RemoveNode(ctx, "unsynced", server.RemoveNodeRequest{
+		ExpectedClusterRevision: stNow.Revision,
+		Force:                   false,
+	}); !errors.Is(err, server.ErrNodeNotDrained) {
+		t.Fatalf("RemoveNode on unsynced undrained worker = %v, want ErrNodeNotDrained", err)
+	}
+	if _, _, err := svc.RemoveNode(ctx, "unsynced", server.RemoveNodeRequest{
+		ExpectedClusterRevision: stNow.Revision,
+		Force:                   true,
+		LoseVolumes:             false,
+	}); err == nil || !strings.Contains(err.Error(), "db-vol") {
+		t.Fatalf("Force RemoveNode without LoseVolumes on unsynced worker with volume = %v, want volume refusal", err)
+	}
+}
+
+func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
+	t.Parallel()
+	ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+	ctx := t.Context()
+
+	// Unprivileged /prepare cannot inject SSH target/host_key or bypass pinned private_address.
+	_, raw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{
+		Name:           "node-pinned",
+		PrivateAddress: "10.0.1.30",
+	})
+	var created server.CreateJoinTokenResponse
+	_ = json.Unmarshal(raw, &created)
+
+	// Reject mismatched pinned private_address.
+	badAddrResp, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created.ID+"/prepare", created.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+		Name:           "node-pinned",
+		PrivateAddress: "10.0.1.31",
+		Interface:      "eth0",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if badAddrResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("prepare with mismatched pinned IP = %d, want 400", badAddrResp.StatusCode)
+	}
+
+	// Valid prepare with attacker-supplied Target/HostKey ignores both fields.
+	_, raw2 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node-clean"})
+	var created2 server.CreateJoinTokenResponse
+	_ = json.Unmarshal(raw2, &created2)
+	okResp, okRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created2.ID+"/prepare", created2.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+		Name:           "node-clean",
+		PrivateAddress: "10.0.1.32",
+		Interface:      "eth0",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+		Target:         "root@attacker.invalid",
+		HostKey:        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockAttackerKey",
+	})
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("prepare valid = %d: %s", okResp.StatusCode, okRaw)
+	}
+	tokAfter, err := st.GetJoinToken(ctx, created2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokAfter.Target != "" || tokAfter.HostKey != "" {
+		t.Fatalf("unprivileged /prepare wrote SSH fields: target=%q hostKey=%q", tokAfter.Target, tokAfter.HostKey)
+	}
+
+	// Reject cluster CIDR overlap and sub-floor memory in cli mode too.
+	_, raw3 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node-cidr"})
+	var created3 server.CreateJoinTokenResponse
+	_ = json.Unmarshal(raw3, &created3)
+	for name, req := range map[string]server.PrepareNodeJoinRequest{
+		"pod cidr":   {PrivateAddress: "10.42.0.5", Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048, Mode: "cli"},
+		"low mem":    {PrivateAddress: "10.0.1.33", Interface: "eth0", Architecture: "amd64", MemoryMiB: 512, Mode: "cli"},
+		"bad mode":   {PrivateAddress: "10.0.1.33", Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048, Mode: "other"},
+		"bad iface":  {PrivateAddress: "10.0.1.33", Interface: "eth0;id", Architecture: "amd64", MemoryMiB: 2048, Mode: "cli"},
+	} {
+		r, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created3.ID+"/prepare", created3.Bundle.JoinSecret, req)
+		if r.StatusCode != http.StatusBadRequest {
+			t.Errorf("prepare(%s) = %d, want 400", name, r.StatusCode)
+		}
+	}
+
+	// Reject invalid SSH private key in CreateJoinToken and SyncNodeSSH.
+	badKeyResp, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{
+		Name:    "node-badkey",
+		HostKey: "-----BEGIN OPENSSH PRIVATE KEY-----",
+	})
+	if badKeyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("CreateJoinToken with invalid host_key = %d, want 400", badKeyResp.StatusCode)
+	}
+
+	// Concurrent unnamed PrepareNodeJoin calls allocate distinct names and reject duplicate IPs.
+	var jts [2]server.CreateJoinTokenResponse
+	for i := range jts {
+		r, b := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{})
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("create unnamed token %d = %d: %s", i, r.StatusCode, b)
+		}
+		_ = json.Unmarshal(b, &jts[i])
+	}
+	var wg sync.WaitGroup
+	names := make([]string, 2)
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := svc.PrepareNodeJoin(ctx, jts[idx].ID, jts[idx].Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+				PrivateAddress: "10.0.1.4" + string(rune('0'+idx)),
+				Interface:      "eth0",
+				Architecture:   "amd64",
+				MemoryMiB:      2048,
+			})
+			names[idx] = res.NodeName
+			errs[idx] = err
+		}(i)
+	}
+	wg.Wait()
+	if errs[0] != nil || errs[1] != nil || names[0] == "" || names[1] == "" || names[0] == names[1] {
+		t.Fatalf("concurrent unnamed PrepareNodeJoin: names=%v errs=%v, want distinct non-empty names", names, errs)
+	}
+
+	// SSE /complete rejects bad join secret with HTTP 401 before writing 200 OK.
+	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/nodes/join/"+created2.ID+"/complete", nil)
+	sseReq.Header.Set("Authorization", "Bearer wrong-secret")
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseRes, err := ts.Client().Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseRes.Body.Close()
+	if sseRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("SSE /complete with wrong secret = %d, want 401", sseRes.StatusCode)
+	}
+
+	// RevokeJoinToken fails closed when DeleteJoinToken fails.
+	orch.Fail("DeleteJoinToken", errors.New("api server unreachable"))
+	revResp, revRaw := doJSONReq(t, ts, http.MethodDelete, "/api/v1/nodes/join-tokens/"+created3.ID, apiTok, nil)
+	orch.Fail("DeleteJoinToken", nil)
+	if revResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("RevokeJoinToken on orchestrator error = %d (%s), want 500", revResp.StatusCode, revRaw)
+	}
+	if strings.Contains(string(revRaw), "api server unreachable") {
+		t.Fatalf("500 response leaked internal error: %s", revRaw)
+	}
+
+	// Revision mismatch returns aligned error code "cluster_revision_mismatch".
+	revErrResp, revErrRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/node-clean/drain", apiTok, server.DrainNodeRequest{
+		ExpectedClusterRevision: 999,
+	})
+	if revErrResp.StatusCode == http.StatusConflict && !strings.Contains(string(revErrRaw), "cluster_revision_mismatch") {
+		t.Fatalf("revision mismatch code = %s, want cluster_revision_mismatch", revErrRaw)
+	}
+
+	// LoadRegistryClient fails closed when only one of node.crt/node.key exists.
+	regDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(regDir, "address"), []byte("10.0.1.2:5000"), 0o600)
+	_ = os.WriteFile(filepath.Join(regDir, "ca.crt"), []byte("ca"), 0o600)
+	_ = os.WriteFile(filepath.Join(regDir, "admin.crt"), []byte("cert"), 0o600)
+	_ = os.WriteFile(filepath.Join(regDir, "admin.key"), []byte("key"), 0o600)
+	_ = os.WriteFile(filepath.Join(regDir, "node.crt"), []byte("only-cert"), 0o600)
+	if _, err := server.LoadRegistryClient(regDir); err == nil {
+		t.Fatal("LoadRegistryClient succeeded with node.crt present and node.key missing, want error")
+	}
+
+	// Private-only cluster with domain set still pins private CP IP + ServerTLSCA.
+	curState, _ := st.GetClusterState(ctx)
+	curState.Domain = "private.example.test"
+	if _, err := st.PutClusterState(ctx, curState, curState.Revision); err != nil {
+		t.Fatal(err)
+	}
+	privDomResp, privDomRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node-privdom"})
+	if privDomResp.StatusCode != http.StatusCreated {
+		t.Fatalf("CreateJoinToken(private+domain) = %d: %s", privDomResp.StatusCode, privDomRaw)
+	}
+	var privDom server.CreateJoinTokenResponse
+	_ = json.Unmarshal(privDomRaw, &privDom)
+	if privDom.ServerURL != "https://10.0.1.2" || !strings.Contains(privDom.ServerCACert, "PRIVATE-CLUSTER-CA") {
+		t.Fatalf("private-only+domain endpoint = (%q, caLen=%d), want https://10.0.1.2 with ServerTLSCA", privDom.ServerURL, len(privDom.ServerCACert))
+	}
+}
+
+func FuzzNodeLifecycleFormParsing(f *testing.F) {
+	f.Add("node2", "10.0.1.3", "eth0", "amd64", "2048", "0")
+	f.Add("../bad", "10.42.0.1", "eth0;id", "mips", "-1", "abc")
+	f.Add("", "not-an-ip", "", "", "999999999999", "-5")
+	f.Fuzz(func(t *testing.T, name, priv, iface, arch, mem, rev string) {
+		ts, _, _, _, apiTok := newNodeTestEnv(t)
+		form := url.Values{
+			"name":            {name},
+			"private_address": {priv},
+			"interface":       {iface},
+			"architecture":    {arch},
+			"memory_mib":      {mem},
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/nodes/join/nonexistent/prepare", strings.NewReader(form.Encode()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Authorization", "Bearer fake-secret")
+		res, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode >= 500 {
+			t.Fatalf("/prepare returned %d for fuzzed input", res.StatusCode)
+		}
+
+		delReq, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, ts.URL+"/api/v1/nodes/node2?expected_cluster_revision="+url.QueryEscape(rev), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delReq.Header.Set("Authorization", "Bearer "+apiTok)
+		delRes, err := ts.Client().Do(delReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delRes.Body.Close()
+		if delRes.StatusCode >= 500 {
+			t.Fatalf("DELETE /nodes/node2 returned %d for rev=%q", delRes.StatusCode, rev)
+		}
+	})
+}

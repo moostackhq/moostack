@@ -88,6 +88,7 @@ func (r *directProxyRegistry) PushedUnder(_ context.Context, _ string) ([]regist
 func (r *directProxyRegistry) RemovePushed(_ context.Context, _ []registry.Pushed) error {
 	return nil
 }
+func (r *directProxyRegistry) NodePullTLS() (string, *model.RegistryTLS) { return "", nil }
 
 func TestDeployExportAndRemoveOverDirectHTTPS(t *testing.T) {
 	ts, _, orch, _, tok, pin := newDirectTestServer(t)

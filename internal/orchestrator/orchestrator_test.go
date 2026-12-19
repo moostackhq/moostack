@@ -207,7 +207,12 @@ func TestOrchestratorPortExposesClusterReconcileMethodsAndCapabilities(t *testin
 
 	orchType := reflect.TypeFor[orchestrator.Orchestrator]()
 	readerType := reflect.TypeFor[orchestrator.Reader]()
-	for _, name := range []string{"App", "Capabilities", "ClusterState", "ReconcileACME", "ReconcileFeatures", "ReconcileStorage"} {
+	for _, name := range []string{
+		"App", "Capabilities", "ClusterState", "ReconcileACME", "ReconcileFeatures", "ReconcileStorage",
+		"CreateJoinToken", "DeleteJoinToken", "ReconcileNodeIsolation", "ReconcileNodeCertificates",
+		"DrainNode", "UncordonNode", "DeleteNode", "WaitNodeReady", "NodeVolumes",
+		"JoinNode", "RenderWorkerJoinScript", "RenderWorkerJoinPayload", "NodeUninstallCommand", "ServerTLSCA",
+	} {
 		if _, ok := orchType.MethodByName(name); !ok {
 			t.Errorf("Orchestrator missing method %s", name)
 		}

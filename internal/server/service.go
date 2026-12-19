@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -38,6 +39,20 @@ type Cluster interface {
 	Remove(ctx context.Context, app model.AppRef, tell func(orchestrator.Progress)) error
 	Logs(ctx context.Context, app model.AppRef, o orchestrator.LogOptions, w io.Writer) error
 	Exec(ctx context.Context, app model.AppRef, o orchestrator.ExecOptions) error
+
+	CreateJoinToken(ctx context.Context, ttl time.Duration) (model.JoinToken, error)
+	DeleteJoinToken(ctx context.Context, id string) error
+	ReconcileNodeIsolation(ctx context.Context, pending []model.Node, leaving string) error
+	ReconcileNodeCertificates(ctx context.Context, acme model.ACMEConfig, added model.Node, leaving string) error
+	DrainNode(ctx context.Context, name string, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error
+	UncordonNode(ctx context.Context, name string) error
+	DeleteNode(ctx context.Context, name string, tell func(orchestrator.Progress)) error
+	WaitNodeReady(ctx context.Context, n model.Node, tell func(orchestrator.Progress)) error
+	NodeVolumes(ctx context.Context, name string) ([]string, error)
+	RenderWorkerJoinScript(cfg model.WorkerJoinScriptConfig) (string, error)
+	RenderWorkerJoinPayload(n model.Node, bundle model.JoinBundle) (model.WorkerJoinPayload, error)
+	NodeUninstallCommand() string
+	ServerTLSCA(ctx context.Context) (string, error)
 }
 
 type ServiceOption func(*Service)
@@ -51,10 +66,13 @@ func WithRegistry(reg RegistryClient) ServiceOption {
 // Service operates apps, reads cluster state, streams app logs and exec
 // sessions, and manages cluster metadata.
 type Service struct {
-	cluster  Cluster
-	store    store.Store
-	ops      *operations.Manager
-	registry RegistryClient
+	cluster        Cluster
+	store          store.Store
+	ops            *operations.Manager
+	registry       RegistryClient
+	joinMu         sync.Mutex
+	joinOpMu       sync.Mutex
+	ephemeralJoins map[string]ephemeralJoin
 }
 
 var _ orchestrator.Reader = (*Service)(nil)

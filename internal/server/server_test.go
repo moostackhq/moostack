@@ -99,6 +99,37 @@ func (f *fakeCluster) ContainerLogs(_ context.Context, _ string, _ orchestrator.
 func (f *fakeCluster) Nodes(context.Context) ([]model.NodeState, error) {
 	return f.nodes, nil
 }
+func (f *fakeCluster) CreateJoinToken(context.Context, time.Duration) (model.JoinToken, error) {
+	return model.JoinToken{}, nil
+}
+func (f *fakeCluster) DeleteJoinToken(context.Context, string) error { return nil }
+func (f *fakeCluster) ReconcileNodeIsolation(context.Context, []model.Node, string) error {
+	return nil
+}
+func (f *fakeCluster) ReconcileNodeCertificates(context.Context, model.ACMEConfig, model.Node, string) error {
+	return nil
+}
+func (f *fakeCluster) DrainNode(context.Context, string, orchestrator.RemoveOptions, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) UncordonNode(context.Context, string) error { return nil }
+func (f *fakeCluster) DeleteNode(context.Context, string, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) WaitNodeReady(context.Context, model.Node, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) NodeVolumes(context.Context, string) ([]string, error) { return nil, nil }
+func (f *fakeCluster) RenderWorkerJoinScript(model.WorkerJoinScriptConfig) (string, error) {
+	return "", nil
+}
+func (f *fakeCluster) RenderWorkerJoinPayload(model.Node, model.JoinBundle) (model.WorkerJoinPayload, error) {
+	return model.WorkerJoinPayload{}, nil
+}
+func (f *fakeCluster) NodeUninstallCommand() string { return "sudo agent-uninstall.sh" }
+func (f *fakeCluster) ServerTLSCA(context.Context) (string, error) {
+	return "", nil
+}
 func (f *fakeCluster) Logs(ctx context.Context, app model.AppRef, o orchestrator.LogOptions, w io.Writer) error {
 	if f.logsFn != nil {
 		return f.logsFn(ctx, app, o, w)

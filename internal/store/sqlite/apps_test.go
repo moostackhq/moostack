@@ -295,8 +295,8 @@ CREATE TABLE operation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, operation_i
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 4 {
-		t.Fatalf("SchemaVersion = %d (err=%v), want 4", ver, err)
+	if err != nil || ver != 5 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 5", ver, err)
 	}
 	cs, err := st.GetClusterState(ctx)
 	if err != nil || cs.Domain != "v2.example.com" || cs.Revision != 5 {

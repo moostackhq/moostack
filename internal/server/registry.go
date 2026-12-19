@@ -14,21 +14,25 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
 // RegistryClient proxies requests to the cluster's OCI image registry, tags
-// images as live, and lists or removes pushed images.
+// images as live, lists or removes pushed images, and provides read-only node
+// pull TLS credentials for joining workers.
 type RegistryClient interface {
 	ProxyHandler() http.Handler
 	TagLive(ctx context.Context, repo, digest string) error
 	PushedUnder(ctx context.Context, prefix string) ([]registry.Pushed, error)
 	RemovePushed(ctx context.Context, pushed []registry.Pushed) error
+	NodePullTLS() (addr string, nodeTLS *model.RegistryTLS)
 }
 
 type mtlsRegistryClient struct {
 	addr    string
 	tlsCfg  registry.TLS
+	nodeTLS *model.RegistryTLS
 	proxy   http.Handler
 	closeFn func()
 }
@@ -36,6 +40,12 @@ type mtlsRegistryClient struct {
 // NewRegistryClient builds a TLS 1.3 mTLS RegistryClient targeting addr
 // (host:port) with an admin client certificate.
 func NewRegistryClient(addr string, adminTLS registry.TLS) (RegistryClient, error) {
+	return NewRegistryClientWithNodeTLS(addr, adminTLS, nil)
+}
+
+// NewRegistryClientWithNodeTLS builds a TLS 1.3 mTLS RegistryClient with
+// optional read-only node pull credentials for worker enrollment.
+func NewRegistryClientWithNodeTLS(addr string, adminTLS registry.TLS, nodeTLS *model.RegistryTLS) (RegistryClient, error) {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return nil, errors.New("registry address is required")
@@ -78,17 +88,23 @@ func NewRegistryClient(addr string, adminTLS registry.TLS) (RegistryClient, erro
 			return nil
 		},
 	}
+	if nodeTLS != nil {
+		if err := nodeTLS.ValidateRole("node"); err != nil {
+			return nil, fmt.Errorf("registry node credentials: %w", err)
+		}
+	}
 	return &mtlsRegistryClient{
 		addr:    addr,
 		tlsCfg:  adminTLS,
+		nodeTLS: nodeTLS.Clone(),
 		proxy:   rp,
 		closeFn: tr.CloseIdleConnections,
 	}, nil
 }
 
 // LoadRegistryClient reads mounted registry credentials from dir (address,
-// ca.crt, admin.crt, admin.key). Returns (nil, nil) when the mount directory
-// or address file is absent.
+// ca.crt, admin.crt, admin.key, and optional node.crt, node.key). Returns
+// (nil, nil) when the mount directory or address file is absent.
 func LoadRegistryClient(dir string) (RegistryClient, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, nil
@@ -112,11 +128,37 @@ func LoadRegistryClient(dir string) (RegistryClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading registry admin key: %w", err)
 	}
-	return NewRegistryClient(string(addrBytes), registry.TLS{
+	var nodeTLS *model.RegistryTLS
+	nodeCert, ncErr := os.ReadFile(filepath.Join(dir, "node.crt"))
+	nodeKey, nkErr := os.ReadFile(filepath.Join(dir, "node.key"))
+	ncMissing := errors.Is(ncErr, os.ErrNotExist)
+	nkMissing := errors.Is(nkErr, os.ErrNotExist)
+	switch {
+	case ncMissing && nkMissing:
+	case ncErr != nil && !ncMissing:
+		return nil, fmt.Errorf("reading registry node cert: %w", ncErr)
+	case nkErr != nil && !nkMissing:
+		return nil, fmt.Errorf("reading registry node key: %w", nkErr)
+	case ncMissing != nkMissing:
+		return nil, errors.New("registry node credentials are incomplete: both node.crt and node.key must be present")
+	case len(nodeCert) == 0 || len(nodeKey) == 0:
+		return nil, errors.New("registry node credentials are empty")
+	default:
+		nodeTLS = &model.RegistryTLS{
+			CACert:     ca,
+			ClientCert: nodeCert,
+			ClientKey:  nodeKey,
+		}
+	}
+	return NewRegistryClientWithNodeTLS(string(addrBytes), registry.TLS{
 		CACert:     ca,
 		ClientCert: cert,
 		ClientKey:  key,
-	})
+	}, nodeTLS)
+}
+
+func (c *mtlsRegistryClient) NodePullTLS() (string, *model.RegistryTLS) {
+	return c.addr, c.nodeTLS.Clone()
 }
 
 func (c *mtlsRegistryClient) ProxyHandler() http.Handler {

@@ -51,7 +51,11 @@ func newFakeClusterServer(t *testing.T) (*fakeClusterServer, *Backend) {
 	srv := httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	t.Cleanup(srv.Close)
 
-	a, err := newAPI(&rest.Config{Host: srv.URL, QPS: -1})
+	a, err := newAPI(&rest.Config{
+		Host:          srv.URL,
+		QPS:           -1,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
 	if err != nil {
 		t.Fatalf("newAPI: %v", err)
 	}

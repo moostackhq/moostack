@@ -12,12 +12,14 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -544,6 +546,116 @@ func TestDay0VAPAdmissionSecurityAndCrashRecoveryOnRealK3s(t *testing.T) {
 	})
 	err = serverClient.CoreV1().ConfigMaps("moostack-system").Delete(ctx, foreignSysCM, dryDelete)
 	mustDeny("foreign moostack-system ConfigMap DELETE", err)
+
+	// NetworkPolicy/moostack-system/server VAP rules: allow updating the 0.0.0.0/0 except list,
+	// deny widening podSelector, ingress, or adding unrestricted egress.
+	tcp := corev1.ProtocolTCP
+	udp := corev1.ProtocolUDP
+	port53 := intstr.FromInt32(53)
+	port6443 := intstr.FromInt32(6443)
+	port5000 := intstr.FromInt32(5000)
+	port8080 := intstr.FromInt32(8080)
+	baseServerNP := func() *networkingv1.NetworkPolicy {
+		return &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "moostack-system"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": "moostack-server"}},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
+				Ingress: []networkingv1.NetworkPolicyIngressRule{{
+					From: []networkingv1.NetworkPolicyPeer{{
+						NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}},
+						PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": "traefik"}},
+					}},
+					Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &port8080}},
+				}},
+				Egress: []networkingv1.NetworkPolicyEgressRule{
+					{
+						To: []networkingv1.NetworkPolicyPeer{{
+							NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}},
+							PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+						}},
+						Ports: []networkingv1.NetworkPolicyPort{
+							{Protocol: &udp, Port: &port53},
+							{Protocol: &tcp, Port: &port53},
+						},
+					},
+					{
+						To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.0.1.2/32"}}},
+						Ports: []networkingv1.NetworkPolicyPort{
+							{Protocol: &tcp, Port: &port6443},
+							{Protocol: &tcp, Port: &port5000},
+						},
+					},
+					{
+						To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{
+							CIDR:   "0.0.0.0/0",
+							Except: []string{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16", "10.0.1.2/32"},
+						}}},
+						Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp}},
+					},
+				},
+			},
+		}
+	}
+	if _, err := admin.NetworkingV1().NetworkPolicies("moostack-system").Create(ctx, baseServerNP(), metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("creating NetworkPolicy/moostack-system/server: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = admin.NetworkingV1().NetworkPolicies("moostack-system").Delete(context.Background(), "server", metav1.DeleteOptions{})
+	})
+	liveServerNP, err := admin.NetworkingV1().NetworkPolicies("moostack-system").Get(ctx, "server", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("getting NetworkPolicy/moostack-system/server: %v", err)
+	}
+
+	npAddWorker := liveServerNP.DeepCopy()
+	npAddWorker.Spec.Egress[2].To[0].IPBlock.Except = append(npAddWorker.Spec.Egress[2].To[0].IPBlock.Except, "10.0.1.3/32")
+	_, err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Update(ctx, npAddWorker, dryUpdate)
+	mustAllow("NetworkPolicy/server adding worker IP to except list", err)
+
+	npWideEgress := liveServerNP.DeepCopy()
+	npWideEgress.Spec.Egress = append(npWideEgress.Spec.Egress, networkingv1.NetworkPolicyEgressRule{})
+	_, err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Update(ctx, npWideEgress, dryUpdate)
+	mustDeny("NetworkPolicy/server appending unrestricted egress rule", err)
+
+	npWidePodSel := liveServerNP.DeepCopy()
+	npWidePodSel.Spec.PodSelector = metav1.LabelSelector{}
+	_, err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Update(ctx, npWidePodSel, dryUpdate)
+	mustDeny("NetworkPolicy/server widening podSelector", err)
+
+	npWideIngress := liveServerNP.DeepCopy()
+	npWideIngress.Spec.Ingress = append(npWideIngress.Spec.Ingress, networkingv1.NetworkPolicyIngressRule{})
+	_, err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Update(ctx, npWideIngress, dryUpdate)
+	mustDeny("NetworkPolicy/server widening ingress", err)
+
+	npDropPodCIDR := liveServerNP.DeepCopy()
+	npDropPodCIDR.Spec.Egress[2].To[0].IPBlock.Except = []string{"10.43.0.0/16", "169.254.0.0/16", "10.0.1.2/32"}
+	_, err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Update(ctx, npDropPodCIDR, dryUpdate)
+	mustDeny("NetworkPolicy/server dropping pod CIDR from except", err)
+
+	npDropCP := liveServerNP.DeepCopy()
+	npDropCP.Spec.Egress[2].To[0].IPBlock.Except = []string{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16"}
+	_, err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Update(ctx, npDropCP, dryUpdate)
+	mustDeny("NetworkPolicy/server dropping control plane /32 from except", err)
+
+	npDupWildcard := liveServerNP.DeepCopy()
+	npDupWildcard.Spec.Egress = append(npDupWildcard.Spec.Egress, networkingv1.NetworkPolicyEgressRule{
+		To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{
+			CIDR:   "0.0.0.0/0",
+			Except: []string{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16", "10.0.1.2/32"},
+		}}},
+		Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp}},
+	})
+	_, err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Update(ctx, npDupWildcard, dryUpdate)
+	mustDeny("NetworkPolicy/server appending duplicate 0.0.0.0/0 egress rule", err)
+
+	npDropCPRule := liveServerNP.DeepCopy()
+	npDropCPRule.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{liveServerNP.Spec.Egress[0], liveServerNP.Spec.Egress[2]}
+	_, err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Update(ctx, npDropCPRule, dryUpdate)
+	mustDeny("NetworkPolicy/server dropping control plane egress rule", err)
+
+	err = serverClient.NetworkingV1().NetworkPolicies("moostack-system").Delete(ctx, "server", dryDelete)
+	mustDeny("NetworkPolicy/server DELETE", err)
 
 	serverBackend, err := k3s.New(serverCfg)
 	if err != nil {

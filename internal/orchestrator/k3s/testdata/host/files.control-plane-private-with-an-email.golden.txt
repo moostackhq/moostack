@@ -618,6 +618,15 @@ rules:
         - update
         - patch
         - delete
+    - apiGroups:
+        - networking.k8s.io
+      resourceNames:
+        - server
+      resources:
+        - networkpolicies
+      verbs:
+        - update
+        - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -1091,6 +1100,16 @@ spec:
                 - ingressroutes
                 - middlewares
                 - tlsstores
+            - apiGroups:
+                - networking.k8s.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - networkpolicies
     validations:
         - expression: variables.targetObj.kind != 'ConfigMap' || (variables.targetObj.metadata.name in ['cluster-metrics-server-state', 'cluster-storage-hetzner-state'])
           message: moostack server may only manage or delete allowlisted state ConfigMaps in moostack-system
@@ -1102,6 +1121,8 @@ spec:
           message: moostack server may only manage or delete Middleware/console-host in moostack-system
         - expression: variables.targetObj.kind != 'TLSStore' || variables.targetObj.metadata.name == 'default'
           message: moostack server may only manage or delete TLSStore/default in moostack-system
+        - expression: variables.targetObj.kind != 'NetworkPolicy' || (request.operation == 'UPDATE' && variables.targetObj.metadata.name == 'server' && object.spec.podSelector == oldObject.spec.podSelector && object.spec.?ingress.orValue([]) == oldObject.spec.?ingress.orValue([]) && object.spec.?policyTypes.orValue([]) == ['Ingress', 'Egress'] && size(object.spec.?egress.orValue([])) > 0 && size(object.spec.?egress.orValue([]).filter(e, size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && e.to[0].ipBlock.cidr == '0.0.0.0/0')) <= 1 && oldObject.spec.?egress.orValue([]).all(oe, (size(oe.?to.orValue([])) == 1 && has(oe.to[0].ipBlock) && oe.to[0].ipBlock.cidr == '0.0.0.0/0') || (oe in object.spec.?egress.orValue([]))) && object.spec.?egress.orValue([]).all(e, (e in oldObject.spec.?egress.orValue([])) || (size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && !has(e.to[0].podSelector) && !has(e.to[0].namespaceSelector) && e.to[0].ipBlock.cidr == '0.0.0.0/0' && '10.42.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && '10.43.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && '169.254.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && oldObject.spec.?egress.orValue([]).all(oe, oe.?to.orValue([]).all(p, !has(p.ipBlock) || p.ipBlock.cidr == '0.0.0.0/0' || (p.ipBlock.cidr in e.to[0].ipBlock.?except.orValue([])))) && size(e.?ports.orValue([])) == 1 && e.ports[0].?protocol.orValue('') == 'TCP' && !has(e.ports[0].port) && !has(e.ports[0].endPort))))
+          message: moostack server may only update NetworkPolicy/server in moostack-system while preserving Ingress/Egress isolation
     variables:
         - expression: 'request.operation == ''DELETE'' ? oldObject : object'
           name: targetObj

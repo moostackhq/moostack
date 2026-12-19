@@ -59,6 +59,37 @@ func (s *stubCluster) ContainerLogs(context.Context, string, orchestrator.LogOpt
 	return nil
 }
 func (s *stubCluster) Nodes(context.Context) ([]model.NodeState, error) { return s.nodes, nil }
+func (s *stubCluster) CreateJoinToken(context.Context, time.Duration) (model.JoinToken, error) {
+	return model.JoinToken{}, nil
+}
+func (s *stubCluster) DeleteJoinToken(context.Context, string) error { return nil }
+func (s *stubCluster) ReconcileNodeIsolation(context.Context, []model.Node, string) error {
+	return nil
+}
+func (s *stubCluster) ReconcileNodeCertificates(context.Context, model.ACMEConfig, model.Node, string) error {
+	return nil
+}
+func (s *stubCluster) DrainNode(context.Context, string, orchestrator.RemoveOptions, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) UncordonNode(context.Context, string) error { return nil }
+func (s *stubCluster) DeleteNode(context.Context, string, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) WaitNodeReady(context.Context, model.Node, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) NodeVolumes(context.Context, string) ([]string, error) { return nil, nil }
+func (s *stubCluster) RenderWorkerJoinScript(model.WorkerJoinScriptConfig) (string, error) {
+	return "", nil
+}
+func (s *stubCluster) RenderWorkerJoinPayload(model.Node, model.JoinBundle) (model.WorkerJoinPayload, error) {
+	return model.WorkerJoinPayload{}, nil
+}
+func (s *stubCluster) NodeUninstallCommand() string { return "sudo agent-uninstall.sh" }
+func (s *stubCluster) ServerTLSCA(context.Context) (string, error) {
+	return "", nil
+}
 func (s *stubCluster) IsReservedScope(name string) bool {
 	return name == "default" || name == "moostack-system"
 }

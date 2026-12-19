@@ -701,20 +701,33 @@ func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving str
 }
 
 func (a *api) nodeAddresses(ctx context.Context, added model.Node, leaving string) ([]netip.Addr, error) {
+	var pending []model.Node
+	if added.Name != "" {
+		pending = []model.Node{added}
+	}
+	return a.nodeAddressesWithPending(ctx, pending, leaving)
+}
+
+func (a *api) nodeAddressesWithPending(ctx context.Context, pending []model.Node, leaving string) ([]netip.Addr, error) {
 	nodes, err := a.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing the cluster's nodes: %w", err)
 	}
+	pendingByName := make(map[string]model.Node, len(pending))
+	for _, p := range pending {
+		if p.Name != "" && p.Name != leaving {
+			pendingByName[p.Name] = p
+		}
+	}
 	var addrs []netip.Addr
-	joined := false
+	joined := make(map[string]bool, len(pendingByName))
 	for _, n := range nodes.Items {
 		if n.Name == leaving {
 			continue
 		}
-		if added.Name != "" && n.Name == added.Name {
-			joined = true
-			addrs = append(addrs, added.PrivateAddress, added.PublicAddress)
-			continue
+		if p, ok := pendingByName[n.Name]; ok {
+			joined[n.Name] = true
+			addrs = append(addrs, p.PrivateAddress, p.PublicAddress)
 		}
 		for _, said := range n.Status.Addresses {
 			if said.Type == corev1.NodeInternalIP || said.Type == corev1.NodeExternalIP {
@@ -724,14 +737,24 @@ func (a *api) nodeAddresses(ctx context.Context, added model.Node, leaving strin
 			}
 		}
 	}
-	if added.Name != "" && !joined && added.Name != leaving {
-		addrs = append(addrs, added.PrivateAddress, added.PublicAddress)
+	for _, p := range pending {
+		if p.Name != "" && p.Name != leaving && !joined[p.Name] {
+			addrs = append(addrs, p.PrivateAddress, p.PublicAddress)
+		}
 	}
 	return uniqueIPv4(addrs), nil
 }
 
 func (a *api) reconcileAppNetworkPolicies(ctx context.Context, added model.Node, leaving string) error {
-	nodeIPs, err := a.nodeAddresses(ctx, added, leaving)
+	var pending []model.Node
+	if added.Name != "" {
+		pending = []model.Node{added}
+	}
+	return a.reconcileAppNetworkPoliciesWithPending(ctx, pending, leaving)
+}
+
+func (a *api) reconcileAppNetworkPoliciesWithPending(ctx context.Context, pending []model.Node, leaving string) error {
+	nodeIPs, err := a.nodeAddressesWithPending(ctx, pending, leaving)
 	if err != nil {
 		return err
 	}
@@ -775,8 +798,16 @@ func (b *Backend) reconcileCertificates(ctx context.Context, a *api, acme model.
 		return false, err
 	}
 	rec := a.objects()
-	issuer := issuerObject(acme, controlPlane.IsValid() || len(others) > 0)
+	hasPublic := controlPlane.IsValid() || len(others) > 0
+	issuer := issuerObject(acme, hasPublic)
 	objs := addressObjectList(acme, controlPlane, others)
+	if !hasPublic {
+		if hasPrivateCA, cerr := a.hasPrivateServerTLSCA(ctx); cerr != nil {
+			return false, fmt.Errorf("checking private server TLS CA: %w", cerr)
+		} else if hasPrivateCA {
+			objs = append(objs, privateDefaultTLSStoreObject())
+		}
+	}
 	checkObjs := make([]*unstructured.Unstructured, 0, 1+len(objs))
 	checkObjs = append(checkObjs, issuer)
 	checkObjs = append(checkObjs, objs...)
@@ -1323,7 +1354,7 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 		regHash := hex.EncodeToString(h.Sum(nil))[:secretHashHexLen]
 		for _, o := range objs {
 			if o.GetKind() == "Deployment" && o.GetName() == consoleName {
-				_ = unstructured.SetNestedField(o.Object, regHash, "spec", "template", "metadata", "annotations", "moostack.dev/registry-secret-hash")
+				_ = unstructured.SetNestedField(o.Object, regHash, "spec", "template", "metadata", "annotations", annotationRegistrySecretHash)
 				break
 			}
 		}
@@ -1447,6 +1478,11 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 	for _, obj := range objs {
 		if err := rec.put(ctx, obj, putOptions{check: refuseClusterTerminating}); err != nil {
 			return fmt.Errorf("applying the console's objects: %w", err)
+		}
+	}
+	if cpPriv.IsValid() {
+		if err := b.ensurePrivateServerTLS(ctx, a, cpPriv); err != nil {
+			return fmt.Errorf("applying private server TLS: %w", err)
 		}
 	}
 	if !hasEntry(entriesOf(objs), consoleIngressEntry) {

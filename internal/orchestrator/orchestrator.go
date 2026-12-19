@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -52,8 +53,23 @@ type Orchestrator interface {
 
 	Preflight(ctx context.Context, host Host, want NodeRequest) (model.Node, error)
 	AddNode(ctx context.Context, host Host, n model.Node, tell func(Progress)) error
+	JoinNode(ctx context.Context, host Host, n model.Node, bundle model.JoinBundle, tell func(Progress)) error
 	RemoveNode(ctx context.Context, name string, host Host, o RemoveOptions, tell func(Progress)) error
 	Uninstall(ctx context.Context, host Host, n model.Node) error
+
+	CreateJoinToken(ctx context.Context, ttl time.Duration) (model.JoinToken, error)
+	DeleteJoinToken(ctx context.Context, id string) error
+	ReconcileNodeIsolation(ctx context.Context, pending []model.Node, leaving string) error
+	ReconcileNodeCertificates(ctx context.Context, acme model.ACMEConfig, added model.Node, leaving string) error
+	DrainNode(ctx context.Context, name string, o RemoveOptions, tell func(Progress)) error
+	UncordonNode(ctx context.Context, name string) error
+	DeleteNode(ctx context.Context, name string, tell func(Progress)) error
+	WaitNodeReady(ctx context.Context, n model.Node, tell func(Progress)) error
+	NodeVolumes(ctx context.Context, name string) ([]string, error)
+	RenderWorkerJoinScript(cfg model.WorkerJoinScriptConfig) (string, error)
+	RenderWorkerJoinPayload(n model.Node, bundle model.JoinBundle) (model.WorkerJoinPayload, error)
+	NodeUninstallCommand() string
+	ServerTLSCA(ctx context.Context) (string, error)
 
 	RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(Progress)) error
 	ConsoleToken(ctx context.Context) (string, error)

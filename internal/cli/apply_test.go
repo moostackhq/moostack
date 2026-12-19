@@ -127,6 +127,7 @@ features:
 	for _, call := range c.orch.calls {
 		switch {
 		case strings.HasPrefix(call, "AddNode "),
+			strings.HasPrefix(call, "JoinNode "),
 			strings.HasPrefix(call, "ReconcileFeatures "),
 			strings.HasPrefix(call, "ServeConsoleAt "),
 			strings.HasPrefix(call, "ServeDefaultHostsUnder "):
@@ -135,8 +136,8 @@ features:
 	}
 	wantStages := []string{
 		"AddNode node1",
-		"AddNode node2",
-		"AddNode node10",
+		"JoinNode node2",
+		"JoinNode node10",
 		"ReconcileFeatures metrics_server=true",
 		"ServeConsoleAt console.c1.example.com",
 		"ServeDefaultHostsUnder c1.example.com",
@@ -218,22 +219,23 @@ features:
 	for _, call := range c.orch.calls {
 		switch {
 		case strings.HasPrefix(call, "AddNode "),
+			strings.HasPrefix(call, "JoinNode "),
 			strings.HasPrefix(call, "ReconcileACME "),
 			strings.HasPrefix(call, "ReconcileFeatures "),
 			strings.HasPrefix(call, "ServeConsoleAt "),
 			strings.HasPrefix(call, "ServeDefaultHostsUnder "),
-			strings.HasPrefix(call, "RemoveNode "):
+			strings.HasPrefix(call, "DeleteNode "):
 			stageCalls = append(stageCalls, call)
 		}
 	}
 	want := []string{
-		"AddNode node3",
+		"JoinNode node3",
 		"ReconcileACME ops@example.com ",
 		"ReconcileFeatures metrics_server=true",
 		"ServeConsoleAt console.c1.example.com",
 		"ServeDefaultHostsUnder c1.example.com",
-		"RemoveNode node2",
-		"RemoveNode node10",
+		"DeleteNode node2",
+		"DeleteNode node10",
 	}
 	if !slices.Equal(stageCalls, want) {
 		t.Errorf("5-stage order = %v, want %v", stageCalls, want)
@@ -251,12 +253,12 @@ engine:
 	}
 	var tearCalls []string
 	for _, call := range c.orch.calls {
-		if strings.HasPrefix(call, "RemoveNode ") || strings.HasPrefix(call, "Uninstall ") {
+		if strings.HasPrefix(call, "DeleteNode ") || strings.HasPrefix(call, "Uninstall ") {
 			tearCalls = append(tearCalls, call)
 		}
 	}
-	if !slices.Equal(tearCalls, []string{"RemoveNode node3", "Uninstall node1"}) {
-		t.Errorf("teardown calls = %v, want [RemoveNode node3, Uninstall node1]", tearCalls)
+	if !slices.Equal(tearCalls, []string{"Uninstall node3", "DeleteNode node3", "Uninstall node1"}) {
+		t.Errorf("teardown calls = %v, want [Uninstall node3, DeleteNode node3, Uninstall node1]", tearCalls)
 	}
 	statePath := filepath.Join(home, "clusters", "default", "prod", clusterdir.StateFileName)
 	if _, err := os.Lstat(statePath); !errors.Is(err, fs.ErrNotExist) {
@@ -542,8 +544,8 @@ features:
 	if !strings.Contains(stdout, "Applied cluster prod") {
 		t.Errorf("retry stdout = %q", stdout)
 	}
-	if got := c.orch.made("AddNode"); !slices.Equal(got, []string{"AddNode node3"}) {
-		t.Errorf("retry AddNode calls = %v, want [AddNode node3] only", got)
+	if got := c.orch.made("JoinNode"); !slices.Equal(got, []string{"JoinNode node3"}) {
+		t.Errorf("retry JoinNode calls = %v, want [JoinNode node3] only", got)
 	}
 	headAfter := headOf(t, home)
 	if headAfter == headBefore {

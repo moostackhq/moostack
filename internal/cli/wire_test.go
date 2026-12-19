@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
@@ -306,24 +308,73 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	var (
+		apiMu                  sync.Mutex
+		createdBootstrapSecret string
+		deletedBootstrapSecret string
+		caPEM                  string
+	)
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/version":
+		switch {
+		case r.URL.Path == "/version":
 			fmt.Fprintf(w, `{"gitVersion":%q}`, k3s.DefaultVersion)
-		case "/api/v1/nodes":
-			io.WriteString(w, `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"node1"}}]}`)
-		case "/api/v1/namespaces":
+		case r.URL.Path == "/api/v1/nodes":
+			io.WriteString(w, `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"node1","labels":{"node-role.kubernetes.io/control-plane":"true"}},"status":{"addresses":[{"type":"InternalIP","address":"10.0.0.2"}],"conditions":[{"type":"Ready","status":"True"}]}}]}`)
+		case r.URL.Path == "/api/v1/namespaces":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"NamespaceList","items":[]}`)
-		case "/api/v1/persistentvolumeclaims":
+		case r.URL.Path == "/api/v1/persistentvolumeclaims":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeClaimList","items":[]}`)
-		case "/api/v1/persistentvolumes":
+		case r.URL.Path == "/api/v1/persistentvolumes":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeList","items":[]}`)
-		case "/apis/storage.k8s.io/v1/storageclasses":
+		case r.URL.Path == "/apis/storage.k8s.io/v1/storageclasses":
 			io.WriteString(w, `{"apiVersion":"storage.k8s.io/v1","kind":"StorageClassList","items":[]}`)
-		case "/apis/storage.k8s.io/v1/volumeattachments":
+		case r.URL.Path == "/apis/storage.k8s.io/v1/volumeattachments":
 			io.WriteString(w, `{"apiVersion":"storage.k8s.io/v1","kind":"VolumeAttachmentList","items":[]}`)
-		case "/apis/apps/v1/namespaces/moostack-system/deployments/server":
+		case r.URL.Path == "/apis/networking.k8s.io/v1/networkpolicies":
+			io.WriteString(w, `{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicyList","items":[]}`)
+		case r.URL.Path == "/api/v1/namespaces/kube-system/configmaps/kube-root-ca.crt":
+			apiMu.Lock()
+			pemStr := caPEM
+			apiMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "kube-root-ca.crt", "namespace": "kube-system"},
+				"data":       map[string]string{"ca.crt": pemStr},
+			})
+		case r.URL.Path == "/api/v1/namespaces/moostack-system/configmaps/server-tls-ca":
+			apiMu.Lock()
+			pemStr := caPEM
+			apiMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "server-tls-ca", "namespace": "moostack-system"},
+				"data":       map[string]string{"ca.crt": pemStr},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/kube-system/secrets":
+			body, _ := io.ReadAll(r.Body)
+			secName := "bootstrap-token-test01"
+			if idx := bytes.Index(body, []byte("bootstrap-token-")); idx >= 0 && idx+len("bootstrap-token-")+6 <= len(body) {
+				secName = string(body[idx : idx+len("bootstrap-token-")+6])
+			}
+			apiMu.Lock()
+			createdBootstrapSecret = secName
+			apiMu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata":   map[string]any{"name": secName, "namespace": "kube-system"},
+				"type":       "bootstrap.kubernetes.io/token",
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/kube-system/secrets/bootstrap-token-"):
+			apiMu.Lock()
+			deletedBootstrapSecret = strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/kube-system/secrets/")
+			apiMu.Unlock()
+			io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Success"}`)
+		case r.URL.Path == "/apis/apps/v1/namespaces/moostack-system/deployments/server":
 			io.WriteString(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"server","namespace":"moostack-system","generation":1,"labels":{"app.kubernetes.io/managed-by":"moostack","app.kubernetes.io/part-of":"moostack","app.kubernetes.io/name":"server","app.kubernetes.io/version":"dev"}},"spec":{"template":{"spec":{"containers":[{"name":"server","image":"moostack.local/moostack-system/server@sha256:0000000000000000000000000000000000000000000000000000000000000000"}]}}},"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -331,7 +382,10 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 		}
 	}))
 	defer api.Close()
-	ca := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw}))
+	apiMu.Lock()
+	caPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw}))
+	apiMu.Unlock()
+	ca := base64.StdEncoding.EncodeToString([]byte(caPEM))
 	kubeconfig := "apiVersion: v1\nkind: Config\ncurrent-context: x\nclusters: [{name: c, cluster: {server: \"https://127.0.0.1:6443\", certificate-authority-data: " + ca + "}}]\nusers: [{name: u, user: {token: t}}]\ncontexts: [{name: x, context: {cluster: c, user: u}}]\n"
 	var out bytes.Buffer
 	var asked []string
@@ -357,11 +411,22 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 	for what, want := range map[string]string{
 		"the host that joins asked to reach the control plane at its address": "root@h2: curl -sk --max-time 10 -o /dev/null https://10.0.0.2:6443/ping",
 		"the cluster's version of k3s installed":                              "INSTALL_K3S_VERSION='" + k3s.DefaultVersion + "' INSTALL_K3S_EXEC=agent",
-		"the join token read on the control plane":                            "root@h1: cat /var/lib/rancher/k3s/server/agent-token",
 	} {
 		if !strings.Contains(all, want) {
 			t.Errorf("not %s: the hosts were asked\n%s", what, all)
 		}
+	}
+	if strings.Contains(all, "agent-token") {
+		t.Errorf("worker join read static agent-token from CP host:\n%s", all)
+	}
+	apiMu.Lock()
+	created, deleted := createdBootstrapSecret, deletedBootstrapSecret
+	apiMu.Unlock()
+	if !strings.HasPrefix(created, "bootstrap-token-") {
+		t.Errorf("expected bootstrap token secret creation via API, got %q", created)
+	}
+	if deleted != created {
+		t.Errorf("expected failed join rollback to delete bootstrap token secret %q, deleted %q", created, deleted)
 	}
 }
 

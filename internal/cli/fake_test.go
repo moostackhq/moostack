@@ -188,8 +188,23 @@ func (o *fakeOrchestrator) sync() {
 		}
 		delete(want, n.Name)
 	}
-	for name := range want {
-		o.Fake.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: name}, silent)
+	for name, fn := range want {
+		mn := model.Node{
+			Name:         name,
+			ControlPlane: fn.controlPlane,
+			Architecture: fn.arch,
+		}
+		if fn.ip != "" {
+			if a, err := netip.ParseAddr(fn.ip); err == nil {
+				mn.PrivateAddress = a
+			}
+		}
+		if fn.publicIP != "" {
+			if a, err := netip.ParseAddr(fn.publicIP); err == nil {
+				mn.PublicAddress = a
+			}
+		}
+		o.Fake.AddNode(ctx, orchestratortest.Host{}, mn, silent)
 	}
 }
 
@@ -320,6 +335,7 @@ func (o *fakeOrchestrator) RemoveNode(ctx context.Context, name string, host orc
 		}
 		step(p)
 		if p.Item != "" && o.onItem != nil {
+			time.Sleep(30 * time.Millisecond)
 			o.onItem()
 		}
 		if failed = o.failRemovalAt[s]; failed != nil {
@@ -351,6 +367,11 @@ func (o *fakeOrchestrator) RemoveNode(ctx context.Context, name string, host orc
 
 func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host, n model.Node) error {
 	o.called("Uninstall %s", n.Name)
+	if !n.ControlPlane {
+		if err := o.failRemovalAt[orchestrator.Uninstalling]; err != nil {
+			return err
+		}
+	}
 	if err := o.Fake.Uninstall(ctx, host, n); err != nil {
 		return err
 	}
@@ -390,6 +411,150 @@ func (o *fakeOrchestrator) RunConsole(ctx context.Context, console model.Console
 	for _, a := range addresses {
 		o.c.consoleAt = append(o.c.consoleAt, a.String())
 	}
+	if console.Image != "" {
+		o.Fake.SetServerTLSCA("-----BEGIN CERTIFICATE-----\nFAKE-SERVER-CA\n-----END CERTIFICATE-----\n")
+	}
+	return nil
+}
+
+func (o *fakeOrchestrator) JoinNode(ctx context.Context, host orchestrator.Host, n model.Node, bundle model.JoinBundle, step func(orchestrator.Progress)) error {
+	o.called("JoinNode %s", n.Name)
+	o.sync()
+	h := hostOf(host)
+	o.c.mu.Lock()
+	failInstall, failStart := h.failInstall, h.failStart
+	o.c.mu.Unlock()
+	if ctx.Err() == nil && (failInstall || failStart) {
+		step(orchestrator.Progress{Step: orchestrator.Installing})
+		step(orchestrator.Progress{Step: orchestrator.Installing, State: "downloading"})
+		if failInstall {
+			step(orchestrator.Progress{Step: orchestrator.Uninstalling})
+			return errors.New("installing k3s: exit 1: install failed")
+		}
+		step(orchestrator.Progress{Step: orchestrator.Starting})
+		step(orchestrator.Progress{Step: orchestrator.WaitingForNode})
+		step(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "not in the cluster yet"})
+		step(orchestrator.Progress{Step: orchestrator.Uninstalling})
+		return errors.New("starting k3s: exit 1: k3s-agent: token is invalid")
+	}
+	err := o.Fake.JoinNode(ctx, host, n, bundle, func(p orchestrator.Progress) {
+		s := p.Step
+		step(p)
+		if s == orchestrator.Starting && o.lingers {
+			select {
+			case <-ctx.Done():
+				o.addEnded = context.Cause(ctx)
+			case <-time.After(5 * time.Second):
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	o.c.mu.Lock()
+	defer o.c.mu.Unlock()
+	h.k3s, h.server, h.version, h.nodeName = true, false, defaultEngine().Version, n.Name
+	pubIP := ""
+	if n.PublicAddress.IsValid() {
+		pubIP = n.PublicAddress.String()
+	}
+	o.c.nodes[n.Name] = fakeClusterNode{ip: n.PrivateAddress.String(), publicIP: pubIP, arch: n.Architecture, controlPlane: false}
+	if bundle.RegistryTLS != nil {
+		n.RegistryTLS = bundle.RegistryTLS.Clone()
+	}
+	o.added[n.Name] = n
+	return nil
+}
+
+func (o *fakeOrchestrator) CreateJoinToken(ctx context.Context, ttl time.Duration) (model.JoinToken, error) {
+	o.called("CreateJoinToken")
+	return o.Fake.CreateJoinToken(ctx, ttl)
+}
+
+func (o *fakeOrchestrator) DeleteJoinToken(ctx context.Context, id string) error {
+	o.called("DeleteJoinToken %s", id)
+	return o.Fake.DeleteJoinToken(ctx, id)
+}
+
+func (o *fakeOrchestrator) ReconcileNodeIsolation(ctx context.Context, pending []model.Node, exclude string) error {
+	o.called("ReconcileNodeIsolation")
+	return o.Fake.ReconcileNodeIsolation(ctx, pending, exclude)
+}
+
+func (o *fakeOrchestrator) ReconcileNodeCertificates(ctx context.Context, acme model.ACMEConfig, pending model.Node, exclude string) error {
+	o.called("ReconcileNodeCertificates")
+	return o.Fake.ReconcileNodeCertificates(ctx, acme, pending, exclude)
+}
+
+func (o *fakeOrchestrator) WaitNodeReady(ctx context.Context, n model.Node, tell func(orchestrator.Progress)) error {
+	o.called("WaitNodeReady %s", n.Name)
+	o.sync()
+	return o.Fake.WaitNodeReady(ctx, n, tell)
+}
+
+func (o *fakeOrchestrator) NodeVolumes(ctx context.Context, name string) ([]string, error) {
+	o.called("NodeVolumes %s", name)
+	o.sync()
+	return o.Fake.NodeVolumes(ctx, name)
+}
+
+func (o *fakeOrchestrator) DrainNode(ctx context.Context, name string, opts orchestrator.RemoveOptions, step func(orchestrator.Progress)) error {
+	o.called("DrainNode %s", name)
+	o.sync()
+	o.c.mu.Lock()
+	o.removals[name] = opts
+	o.c.mu.Unlock()
+	var failed error
+	err := o.Fake.DrainNode(ctx, name, opts, func(p orchestrator.Progress) {
+		if failed != nil {
+			return
+		}
+		if step != nil {
+			step(p)
+		}
+		if p.Item != "" && o.onItem != nil {
+			time.Sleep(30 * time.Millisecond)
+			o.onItem()
+		}
+		if failed = o.failRemovalAt[p.Step]; failed != nil {
+			return
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return failed
+}
+
+func (o *fakeOrchestrator) UncordonNode(ctx context.Context, name string) error {
+	o.called("UncordonNode %s", name)
+	o.sync()
+	return o.Fake.UncordonNode(ctx, name)
+}
+
+func (o *fakeOrchestrator) DeleteNode(ctx context.Context, name string, step func(orchestrator.Progress)) error {
+	o.called("DeleteNode %s", name)
+	o.sync()
+	if step != nil {
+		step(orchestrator.Progress{Step: orchestrator.Deleting})
+	}
+	if err := o.failRemovalAt[orchestrator.Deleting]; err != nil {
+		return err
+	}
+	if err := o.Fake.DeleteNode(ctx, name, nil); err != nil {
+		return err
+	}
+	o.c.mu.Lock()
+	defer o.c.mu.Unlock()
+	if _, seen := o.removals[name]; !seen {
+		o.removals[name] = orchestrator.RemoveOptions{Unreachable: true}
+	}
+	for _, h := range o.c.hosts {
+		if h.k3s && !h.unreachable && h.nodeName == name {
+			return nil
+		}
+	}
+	delete(o.c.nodes, name)
 	return nil
 }
 
@@ -943,6 +1108,8 @@ func (c *fakeCluster) registryFilesLocked() map[string]string {
 			registry.ZotServerKey:  cp.files[registry.ZotServerKey],
 			registry.ZotAdminCert:  cp.files[registry.ZotAdminCert],
 			registry.ZotAdminKey:   cp.files[registry.ZotAdminKey],
+			registry.ZotNodeCert:   cp.files[registry.ZotNodeCert],
+			registry.ZotNodeKey:    cp.files[registry.ZotNodeKey],
 		}
 	}
 	return c.lastRegistryFiles
@@ -971,6 +1138,23 @@ func (c *fakeCluster) registryTLS() registry.TLS {
 		CACert:     []byte(files[registry.ZotCACert]),
 		ClientCert: []byte(files[registry.ZotAdminCert]),
 		ClientKey:  []byte(files[registry.ZotAdminKey]),
+	}
+}
+
+func (c *fakeCluster) nodeRegistryTLS() *model.RegistryTLS {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	files := c.registryFilesLocked()
+	if len(files) == 0 {
+		return nil
+	}
+	if files[registry.ZotNodeCert] == "" || files[registry.ZotNodeKey] == "" {
+		return nil
+	}
+	return &model.RegistryTLS{
+		CACert:     []byte(files[registry.ZotCACert]),
+		ClientCert: []byte(files[registry.ZotNodeCert]),
+		ClientKey:  []byte(files[registry.ZotNodeKey]),
 	}
 }
 
@@ -1273,6 +1457,12 @@ func (r *fakeServerRegistry) PushedUnder(ctx context.Context, prefix string) ([]
 
 func (r *fakeServerRegistry) RemovePushed(ctx context.Context, pushed []registry.Pushed) error {
 	return registry.RemovePushed(ctx, r.c.registryHost(), pushed, r.dial, r.c.registryTLS())
+}
+func (r *fakeServerRegistry) NodePullTLS() (string, *model.RegistryTLS) {
+	if r.c == nil {
+		return "", nil
+	}
+	return r.c.registryHost(), r.c.nodeRegistryTLS()
 }
 
 func (c *fakeCluster) ensureStateStore(ctx context.Context, cl clusterdir.Cluster) (*sqlite.Store, error) {

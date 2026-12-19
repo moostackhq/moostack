@@ -25,6 +25,7 @@ type Orchestrator interface {
 
 	Preflight(ctx context.Context, host orchestrator.Host, want orchestrator.NodeRequest) (model.Node, error)
 	AddNode(ctx context.Context, host orchestrator.Host, n model.Node, tell func(orchestrator.Progress)) error
+	JoinNode(ctx context.Context, host orchestrator.Host, n model.Node, bundle model.JoinBundle, tell func(orchestrator.Progress)) error
 	RemoveNode(ctx context.Context, name string, host orchestrator.Host, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error
 	Uninstall(ctx context.Context, host orchestrator.Host, n model.Node) error
 
@@ -132,6 +133,41 @@ type ReleaseFetcher interface {
 	FetchConsole(ctx context.Context, releaseURL, arch string, progress func(complete, total int64)) (tarballPath string, cleanup func(), err error)
 }
 
+type ServerNodeInfo struct {
+	Name         string
+	ControlPlane bool
+	Managed      bool
+	Status       string
+	Target       string
+	HostKey      string
+	Readiness    model.NodeReadiness
+}
+
+type ServerNodesOverview struct {
+	ClusterRevision  int64
+	Nodes            []ServerNodeInfo
+	UninstallCommand string
+}
+
+type ServerJoinToken struct {
+	ID         string
+	JoinSecret string
+	Bundle     model.JoinBundle
+}
+
+type NodeLifecycleClient interface {
+	NodesOverview(ctx context.Context) (ServerNodesOverview, error)
+	SyncNodeSSH(ctx context.Context, name, target, hostKey string) error
+	CreateJoinToken(ctx context.Context, name, privateAddr, target, hostKey string) (ServerJoinToken, error)
+	PrepareNodeJoin(ctx context.Context, id, joinSecret string, node model.Node, target, hostKey string) error
+	CompleteNodeJoin(ctx context.Context, id, joinSecret string, onProgress func(orchestrator.Progress)) error
+	FailNodeJoin(ctx context.Context, id, joinSecret, reason string) error
+	DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) error
+	RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled, loseVolumes bool, onProgress func(orchestrator.Progress)) error
+}
+
+type NodeServerFactory func(ctx context.Context, cp Host, cpNode clusterdir.Node, cl clusterdir.Cluster, orch Orchestrator) (NodeLifecycleClient, func(), error)
+
 type BuildConfig struct {
 	Info          buildinfo.Info
 	ReleaseURL    string
@@ -149,6 +185,7 @@ type Deps struct {
 	ConsoleProbe ConsoleProbe
 	DNS          DNSResolver
 	Release      ReleaseFetcher
+	NodeServer   NodeServerFactory
 }
 
 type Reconciler struct {

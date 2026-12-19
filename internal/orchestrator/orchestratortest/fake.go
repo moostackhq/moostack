@@ -45,6 +45,13 @@ type Fake struct {
 	claimSpecs     map[model.AppRef]map[string]model.VolumeSpec
 	nodes          map[string]model.Node
 	adding         map[string]bool
+	cordoned       map[string]bool
+	notReady       map[string]bool
+	joinTokens     map[string]model.JoinToken
+	joinTokenSeq   int
+	netpolCalls    []string
+	certCalls      []string
+	serverTLSCA    string
 	console        string
 	consoleVersion string
 	consoleHost    string
@@ -1022,7 +1029,7 @@ func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 			pubAddress = n.PublicAddress.String()
 		}
 		readiness := model.NodeReady
-		if f.adding[name] {
+		if f.adding[name] || f.notReady[name] {
 			readiness = model.NodeNotReady
 		}
 		nodes = append(nodes, model.NodeState{
@@ -1033,6 +1040,7 @@ func (f *Fake) Nodes(ctx context.Context) ([]model.NodeState, error) {
 			MemoryMiB:     n.MemoryMiB,
 			ControlPlane:  n.ControlPlane,
 			Readiness:     readiness,
+			Cordoned:      f.cordoned[name],
 		})
 	}
 	return nodes, nil
@@ -1808,6 +1816,338 @@ func (f *Fake) StorageCredentials(ctx context.Context, provider string) (map[str
 		return nil, nil
 	}
 	return maps.Clone(creds), nil
+}
+
+func (f *Fake) SetNodeNotReady(name string, notReady bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.notReady == nil {
+		f.notReady = map[string]bool{}
+	}
+	if notReady {
+		f.notReady[name] = true
+	} else {
+		delete(f.notReady, name)
+	}
+}
+
+func (f *Fake) SetServerTLSCA(pem string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serverTLSCA = pem
+}
+
+func (f *Fake) JoinTokens() map[string]model.JoinToken {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return maps.Clone(f.joinTokens)
+}
+
+func (f *Fake) NetpolCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.netpolCalls)
+}
+
+func (f *Fake) CertCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.certCalls)
+}
+
+func (f *Fake) PutLiveNode(n model.Node) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.nodes == nil {
+		f.nodes = map[string]model.Node{}
+	}
+	f.nodes[n.Name] = n
+	delete(f.adding, n.Name)
+}
+
+func (f *Fake) CreateJoinToken(ctx context.Context, ttl time.Duration) (model.JoinToken, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "CreateJoinToken"); err != nil {
+		return model.JoinToken{}, err
+	}
+	if ttl == 0 {
+		ttl = 15 * time.Minute
+	}
+	if ttl < time.Second || ttl > time.Hour {
+		return model.JoinToken{}, fmt.Errorf("join token TTL %s out of range", ttl)
+	}
+	f.joinTokenSeq++
+	id := fmt.Sprintf("tok%03d", f.joinTokenSeq)
+	jt := model.JoinToken{
+		ID:        id,
+		Token:     fmt.Sprintf("K10fakehash::%s.secret000000%04d", id, f.joinTokenSeq),
+		ExpiresAt: time.Now().UTC().Add(ttl).Truncate(time.Second),
+	}
+	if f.joinTokens == nil {
+		f.joinTokens = map[string]model.JoinToken{}
+	}
+	f.joinTokens[id] = jt
+	return jt, nil
+}
+
+func (f *Fake) DeleteJoinToken(ctx context.Context, id string) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "DeleteJoinToken"); err != nil {
+		return err
+	}
+	if len(id) != 6 {
+		return fmt.Errorf("invalid join token id %q", id)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return fmt.Errorf("invalid join token id %q", id)
+		}
+	}
+	delete(f.joinTokens, id)
+	return nil
+}
+
+func (f *Fake) ReconcileNodeIsolation(ctx context.Context, pending []model.Node, leaving string) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "ReconcileNodeIsolation"); err != nil {
+		return err
+	}
+	var parts []string
+	for _, p := range pending {
+		if p.Name != "" {
+			parts = append(parts, fmt.Sprintf("%s(%s)", p.Name, p.PrivateAddress))
+		}
+	}
+	f.netpolCalls = append(f.netpolCalls, fmt.Sprintf("add=%s leave=%s", strings.Join(parts, ","), leaving))
+	return nil
+}
+
+func (f *Fake) ReconcileNodeCertificates(ctx context.Context, _ model.ACMEConfig, added model.Node, leaving string) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "ReconcileNodeCertificates"); err != nil {
+		return err
+	}
+	f.certCalls = append(f.certCalls, fmt.Sprintf("add=%s(%s) leave=%s", added.Name, added.PublicAddress, leaving))
+	return nil
+}
+
+func (f *Fake) NodeVolumes(ctx context.Context, name string) ([]string, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "NodeVolumes"); err != nil {
+		return nil, err
+	}
+	return slices.Clone(f.Volumes[name]), nil
+}
+
+func (f *Fake) DrainNode(ctx context.Context, name string, o orchestrator.RemoveOptions, tell func(orchestrator.Progress)) error {
+	err := f.begin(ctx, "DrainNode")
+	_, has := f.nodes[name]
+	held := slices.Clone(f.Volumes[name])
+	type item struct{ name, waiting string }
+	var items []item
+	left := map[string]int{}
+	for _, app := range f.refs() {
+		for _, c := range f.apps[app].Containers {
+			n := app.Name + "-" + c.Name
+			if left[n] == 0 {
+				items = append(items, item{name: n})
+			}
+			left[n] += c.Replicas
+		}
+	}
+	for i, t := range items {
+		items[i].waiting = stopping(left[t.name])
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !has {
+		return nil
+	}
+	if len(held) > 0 && !o.LoseVolumes {
+		return &orchestrator.VolumesError{Node: name, Volumes: held}
+	}
+	const step = orchestrator.Draining
+	if tell != nil {
+		tell(orchestrator.Progress{Step: step})
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	for _, t := range items {
+		if tell != nil {
+			tell(orchestrator.Progress{Step: step, Item: t.name, State: t.waiting})
+		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		for _, t := range items {
+			if tell != nil {
+				tell(orchestrator.Progress{Step: step, Item: t.name, State: t.waiting, Outcome: orchestrator.Failed})
+			}
+		}
+		return err
+	}
+	for _, t := range items {
+		if tell != nil {
+			tell(orchestrator.Progress{Step: step, Item: t.name, State: "moved", Outcome: orchestrator.Done})
+		}
+	}
+	f.mu.Lock()
+	if f.cordoned == nil {
+		f.cordoned = map[string]bool{}
+	}
+	f.cordoned[name] = true
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *Fake) UncordonNode(ctx context.Context, name string) error {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "UncordonNode"); err != nil {
+		return err
+	}
+	delete(f.cordoned, name)
+	return nil
+}
+
+func (f *Fake) DeleteNode(ctx context.Context, name string, tell func(orchestrator.Progress)) error {
+	err := f.begin(ctx, "DeleteNode")
+	if err == nil {
+		f.certCalls = append(f.certCalls, fmt.Sprintf("add=() leave=%s", name))
+		f.netpolCalls = append(f.netpolCalls, fmt.Sprintf("add=() leave=%s", name))
+		delete(f.nodes, name)
+		delete(f.cordoned, name)
+		delete(f.notReady, name)
+		delete(f.adding, name)
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if tell != nil {
+		tell(orchestrator.Progress{Step: orchestrator.Deleting})
+	}
+	return nil
+}
+
+func (f *Fake) WaitNodeReady(ctx context.Context, n model.Node, tell func(orchestrator.Progress)) error {
+	err := f.begin(ctx, "WaitNodeReady")
+	_, has := f.nodes[n.Name]
+	notReady := f.notReady[n.Name]
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if tell != nil {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForNode})
+	}
+	if !has {
+		return fmt.Errorf("node %s not in cluster", n.Name)
+	}
+	if notReady {
+		if tell != nil {
+			tell(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "not in the cluster yet"})
+		}
+		return fmt.Errorf("node %s is not Ready", n.Name)
+	}
+	if tell != nil {
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "not in the cluster yet"})
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "in the cluster, not Ready"})
+		tell(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "Ready"})
+	}
+	return nil
+}
+
+func (f *Fake) JoinNode(ctx context.Context, _ orchestrator.Host, n model.Node, bundle model.JoinBundle, tell func(orchestrator.Progress)) error {
+	err := f.begin(ctx, "JoinNode")
+	if err == nil && bundle.Token == "" {
+		err = errors.New("join token is required")
+	}
+	if err == nil && bundle.RegistryTLS != nil {
+		err = bundle.RegistryTLS.Validate()
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	steps := []orchestrator.Progress{
+		{Step: orchestrator.Installing},
+		{Step: orchestrator.Installing, State: "downloading"},
+		{Step: orchestrator.Starting},
+	}
+	for _, p := range steps {
+		if tell != nil {
+			tell(p)
+		}
+		if ctx.Err() != nil {
+			if tell != nil {
+				tell(orchestrator.Progress{Step: orchestrator.Uninstalling})
+			}
+			return context.Cause(ctx)
+		}
+	}
+	f.mu.Lock()
+	if f.nodes == nil {
+		f.nodes = map[string]model.Node{}
+	}
+	n.RegistryTLS = nil
+	f.nodes[n.Name] = n
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *Fake) RenderWorkerJoinPayload(n model.Node, bundle model.JoinBundle) (model.WorkerJoinPayload, error) {
+	f.mu.Lock()
+	err := f.failures["RenderWorkerJoinPayload"]
+	f.mu.Unlock()
+	if err != nil {
+		return model.WorkerJoinPayload{}, err
+	}
+	if n.Name == "" || !n.PrivateAddress.Is4() {
+		return model.WorkerJoinPayload{}, errors.New("invalid node")
+	}
+	if bundle.Token == "" {
+		return model.WorkerJoinPayload{}, errors.New("join token is required")
+	}
+	return model.WorkerJoinPayload{
+		Files: []model.NodeFile{
+			{Path: "/etc/agent/config.yaml", Content: "token: " + bundle.Token + "\n", Mode: 0o600},
+		},
+		InstallScript:   "echo install",
+		StartScript:     "echo start",
+		UninstallScript: "echo uninstall",
+	}, nil
+}
+
+func (f *Fake) RenderWorkerJoinScript(cfg model.WorkerJoinScriptConfig) (string, error) {
+	f.mu.Lock()
+	err := f.failures["RenderWorkerJoinScript"]
+	f.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	if cfg.ServerURL == "" || cfg.JoinID == "" || cfg.JoinSecret == "" {
+		return "", errors.New("incomplete join script config")
+	}
+	var extra string
+	if cfg.ServerCACert != "" {
+		extra = " --cacert /tmp/ca.crt"
+	}
+	return fmt.Sprintf("#!/bin/sh\ncurl -fsSL%s %s/api/v1/nodes/join/%s/prepare\n", extra, strings.TrimRight(cfg.ServerURL, "/"), cfg.JoinID), nil
+}
+
+func (f *Fake) NodeUninstallCommand() string {
+	return "sudo /usr/local/bin/agent-uninstall.sh"
+}
+
+func (f *Fake) ServerTLSCA(ctx context.Context) (string, error) {
+	defer f.mu.Unlock()
+	if err := f.begin(ctx, "ServerTLSCA"); err != nil {
+		return "", err
+	}
+	return f.serverTLSCA, nil
 }
 
 type Host struct{}

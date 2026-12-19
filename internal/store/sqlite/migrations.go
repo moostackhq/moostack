@@ -135,4 +135,31 @@ ALTER TABLE cluster_state ADD COLUMN features_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE cluster_state ADD COLUMN source TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 5,
+		sql: `
+CREATE TABLE IF NOT EXISTS join_tokens (
+	id TEXT PRIMARY KEY,
+	secret_hash BLOB NOT NULL UNIQUE,
+	bootstrap_token_id TEXT NOT NULL,
+	node_name TEXT NOT NULL DEFAULT '',
+	private_address TEXT NOT NULL DEFAULT '',
+	public_address TEXT NOT NULL DEFAULT '',
+	interface TEXT NOT NULL DEFAULT '',
+	architecture TEXT NOT NULL DEFAULT '',
+	memory_mib INTEGER NOT NULL DEFAULT 0 CHECK (memory_mib >= 0),
+	target TEXT NOT NULL DEFAULT '',
+	host_key TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK (status IN ('pending', 'prepared', 'used', 'revoked', 'failed', 'expired')),
+	error TEXT NOT NULL DEFAULT '',
+	bundle_fetched_at TEXT,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	used_at TEXT,
+	revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_join_tokens_status ON join_tokens(status);
+CREATE INDEX IF NOT EXISTS idx_join_tokens_expires_at ON join_tokens(expires_at);
+`,
+	},
 }

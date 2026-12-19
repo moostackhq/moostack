@@ -108,6 +108,19 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("POST /api/v1/cluster/plan", s.requireAuth(s.handleClusterPlan))
 	apiMux.HandleFunc("POST /api/v1/cluster/apply", s.requireAuth(s.handleClusterApply))
 	apiMux.HandleFunc("GET /api/v1/cluster/export", s.requireAuth(s.handleClusterExport))
+
+	apiMux.HandleFunc("GET /api/v1/nodes", s.requireAuth(s.handleNodesOverview))
+	apiMux.HandleFunc("POST /api/v1/nodes/join-tokens", s.requireAuth(s.handleCreateJoinToken))
+	apiMux.HandleFunc("GET /api/v1/nodes/join-tokens", s.requireAuth(s.handleListJoinTokens))
+	apiMux.HandleFunc("DELETE /api/v1/nodes/join-tokens/{id}", s.requireAuth(s.handleRevokeJoinToken))
+	apiMux.HandleFunc("GET /api/v1/nodes/join/{id}/script", s.handleJoinScript)
+	apiMux.HandleFunc("POST /api/v1/nodes/join/{id}/prepare", s.handlePrepareNodeJoin)
+	apiMux.HandleFunc("POST /api/v1/nodes/join/{id}/complete", s.handleCompleteNodeJoin)
+	apiMux.HandleFunc("POST /api/v1/nodes/join/{id}/fail", s.handleFailNodeJoin)
+	apiMux.HandleFunc("PUT /api/v1/nodes/{name}/ssh", s.requireAuth(s.handleSyncNodeSSH))
+	apiMux.HandleFunc("POST /api/v1/nodes/{name}/drain", s.requireAuth(s.handleDrainNode))
+	apiMux.HandleFunc("POST /api/v1/nodes/{name}/cancel-remove", s.requireAuth(s.handleCancelNodeRemove))
+	apiMux.HandleFunc("DELETE /api/v1/nodes/{name}", s.requireAuth(s.handleRemoveNode))
 	apiMux.HandleFunc("GET /api/v1/apps", s.requireAuth(s.handleApps))
 	apiMux.HandleFunc("POST /api/v1/apps/plan", s.requireAuth(s.handleAppPlan))
 	apiMux.HandleFunc("POST /api/v1/apps/apply", s.requireAuth(s.handleAppApply))
@@ -155,6 +168,26 @@ func (s *Server) Serve(ctx context.Context, web, tokenSocket net.Listener) error
 		go func() {
 			defer s.tokenServer.Done()
 			s.ServeTokens(srvCtx, tokenSocket)
+		}()
+	}
+	if s.service != nil && s.service.store != nil {
+		s.tokenServer.Add(1)
+		go func() {
+			defer s.tokenServer.Done()
+			ticker := time.NewTicker(joinReconcilePeriod)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-srvCtx.Done():
+					return
+				case <-ticker.C:
+					rctx, cancel := context.WithTimeout(srvCtx, apiReadTimeout)
+					if err := s.service.ReconcileJoinTokens(rctx); err != nil && rctx.Err() == nil {
+						slog.WarnContext(rctx, "reconciling join tokens", "err", err)
+					}
+					cancel()
+				}
+			}
 		}()
 	}
 	ended := make(chan error, 1)
