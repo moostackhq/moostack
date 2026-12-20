@@ -170,7 +170,7 @@ func TestNodeAddRefusesDeclaredConflictsEngineMismatchAndPersistsFoundNow(t *tes
 		}
 	})
 
-	t.Run("refuses when cluster.yaml engine differs from cluster.state.yaml engine", func(t *testing.T) {
+	t.Run("refuses when cluster.yaml engine differs from server cluster state engine", func(t *testing.T) {
 		t.Parallel()
 		c, home := fakeProd(t)
 		mustRun(t, c, home, "cluster", "node-add", "root@h1")

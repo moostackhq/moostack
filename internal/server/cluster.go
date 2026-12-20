@@ -158,6 +158,12 @@ type ClusterApplyRequest struct {
 	ExpectedClusterRevision int64                        `json:"expected_cluster_revision"`
 	IdempotencyKey          string                       `json:"idempotency_key,omitempty"`
 	StorageCredentials      map[string]map[string]string `json:"storage_credentials,omitempty"`
+	WaitForDomainProbe      bool                         `json:"wait_for_domain_probe,omitempty"`
+}
+
+type DomainReadyRequest struct {
+	Ready bool   `json:"ready"`
+	Error string `json:"error,omitempty"`
 }
 
 type ClusterApplyResult struct {
@@ -1254,6 +1260,11 @@ func (s *Service) ApplyCluster(ctx context.Context, req ClusterApplyRequest) (st
 		IdempotencyKey:   req.IdempotencyKey,
 		ExpectedRevision: &expectedRev,
 	}, func(opCtx context.Context, h *operations.Handle) error {
+		var domainWaitCh chan domainProbeOutcome
+		if req.WaitForDomainProbe && preSpec.Domain != "" {
+			domainWaitCh = s.registerDomainWait(h.ID())
+			defer s.unregisterDomainWait(h.ID(), domainWaitCh)
+		}
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: preSpec.Ref, Status: "running"})
 
 		base, err := s.readClusterBaseline(opCtx)
@@ -1526,36 +1537,133 @@ func (s *Service) ApplyCluster(ctx context.Context, req ClusterApplyRequest) (st
 			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "features", Target: "metrics_server", Status: "done", Checkpointed: true})
 		}
 
-		if spec.Domain != base.live.Domain || (base.hasStored && base.stored.Domain != spec.Domain) {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "running"})
+		domainChanged := spec.Domain != base.live.Domain || (base.hasStored && base.stored.Domain != spec.Domain)
+		if !domainChanged && domainWaitCh != nil {
+			s.unregisterDomainWait(h.ID(), domainWaitCh)
+			domainWaitCh = nil
+		}
+		if domainChanged {
+			prevDomain := base.live.Domain
+			splitBrain := base.hasStored && base.stored.Domain != spec.Domain && base.live.Domain == spec.Domain
+			if splitBrain {
+				prevDomain = base.stored.Domain
+			}
 			oldConsoleHost := ""
-			if base.live.Domain != "" {
-				oldConsoleHost = clusterdir.ConsoleHost(base.live.Domain)
+			if prevDomain != "" {
+				oldConsoleHost = clusterdir.ConsoleHost(prevDomain)
 			}
 			consoleHost := ""
 			if spec.Domain != "" {
 				consoleHost = clusterdir.ConsoleHost(spec.Domain)
 			}
+
+			rollbackDomain := func(origErr error, rollbackConsole, rollbackDefaultHosts bool) error {
+				if orchestrator.IsLockLost(opCtx, origErr) {
+					return origErr
+				}
+				err := origErr
+				if rollbackConsole {
+					checkpointStatus(opCtx, h, store.OperationStage{Name: "domain_rollback", Target: cmp.Or(oldConsoleHost, "none"), Status: "running"})
+					rbCtx, rbCancel := lockAwareRollbackContext(opCtx, 10*time.Second)
+					rbErr := s.cluster.ServeConsoleAt(rbCtx, oldConsoleHost)
+					rbCancel()
+					if rbErr != nil {
+						checkpointStatus(opCtx, h, store.OperationStage{Name: "domain_rollback", Target: cmp.Or(oldConsoleHost, "none"), Status: "failed"})
+						err = errors.Join(err, rbErr)
+					} else {
+						checkpointStatus(opCtx, h, store.OperationStage{Name: "domain_rollback", Target: cmp.Or(oldConsoleHost, "none"), Status: "done"})
+					}
+				}
+				if rollbackDefaultHosts && !orchestrator.IsLockLost(opCtx, err) {
+					checkpointStatus(opCtx, h, store.OperationStage{Name: "domain_default_hosts_rollback", Target: cmp.Or(prevDomain, "none"), Status: "running"})
+					rbCtx, rbCancel := lockAwareRollbackContext(opCtx, 10*time.Second)
+					rbErr := s.cluster.ServeDefaultHostsUnder(rbCtx, prevDomain)
+					rbCancel()
+					if rbErr != nil {
+						checkpointStatus(opCtx, h, store.OperationStage{Name: "domain_default_hosts_rollback", Target: cmp.Or(prevDomain, "none"), Status: "failed"})
+						err = errors.Join(err, rbErr)
+					} else {
+						checkpointStatus(opCtx, h, store.OperationStage{Name: "domain_default_hosts_rollback", Target: cmp.Or(prevDomain, "none"), Status: "done"})
+					}
+				}
+				return err
+			}
+
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "running"})
+			if domainWaitCh != nil {
+				select {
+				case early := <-domainWaitCh:
+					s.unregisterDomainWait(h.ID(), domainWaitCh)
+					domainWaitCh = nil
+					if !early.ready {
+						waitErr := errors.New(cmp.Or(early.errMsg, "domain probe did not succeed"))
+						checkpointStatus(opCtx, h, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
+						return waitErr
+					}
+				default:
+				}
+			}
 			movedConsole := false
 			if spec.Domain != base.live.Domain {
 				if err := s.cluster.ServeConsoleAt(opCtx, consoleHost); err != nil {
-					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
+					if domainWaitCh != nil {
+						s.unregisterDomainWait(h.ID(), domainWaitCh)
+						domainWaitCh = nil
+					}
+					checkpointStatus(opCtx, h, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
 					return err
 				}
 				movedConsole = true
 			}
-			if err := s.cluster.ServeDefaultHostsUnder(opCtx, spec.Domain); err != nil {
-				if movedConsole {
-					rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(opCtx), 15*time.Second)
-					_ = s.cluster.ServeConsoleAt(rbCtx, oldConsoleHost)
-					rbCancel()
+			needsConsoleRollback := movedConsole || splitBrain
+			if domainWaitCh != nil && spec.Domain != "" {
+				var waitErr error
+				if cpErr := h.Checkpoint(opCtx, store.OperationStage{Name: "domain_wait", Target: consoleHost, Status: "running"}); cpErr != nil && opCtx.Err() != nil {
+					waitErr = context.Cause(opCtx)
+				} else {
+					waitTimeout := s.domainProbeTimeout
+					if waitTimeout <= 0 {
+						waitTimeout = defaultDomainProbeTimeout
+					}
+					timer := time.NewTimer(waitTimeout)
+					select {
+					case outcome := <-domainWaitCh:
+						timer.Stop()
+						if !outcome.ready {
+							waitErr = errors.New(cmp.Or(outcome.errMsg, "domain probe did not succeed"))
+						}
+					case <-opCtx.Done():
+						timer.Stop()
+						waitErr = context.Cause(opCtx)
+					case <-timer.C:
+						waitErr = fmt.Errorf("timed out waiting for %s to answer", consoleHost)
+					}
 				}
-				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
+				s.unregisterDomainWait(h.ID(), domainWaitCh)
+				domainWaitCh = nil
+				if waitErr != nil {
+					checkpointStatus(opCtx, h, store.OperationStage{Name: "domain_wait", Target: consoleHost, Status: "failed"})
+					waitErr = rollbackDomain(waitErr, needsConsoleRollback, false)
+					checkpointStatus(opCtx, h, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
+					return waitErr
+				}
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "domain_wait", Target: consoleHost, Status: "done"})
+			} else if domainWaitCh != nil {
+				s.unregisterDomainWait(h.ID(), domainWaitCh)
+				domainWaitCh = nil
+			}
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "domain_default_hosts", Target: cmp.Or(spec.Domain, "none"), Status: "running"})
+			if err := s.cluster.ServeDefaultHostsUnder(opCtx, spec.Domain); err != nil {
+				checkpointStatus(opCtx, h, store.OperationStage{Name: "domain_default_hosts", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
+				err = rollbackDomain(err, needsConsoleRollback, true)
+				checkpointStatus(opCtx, h, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
 				return err
 			}
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "domain_default_hosts", Target: cmp.Or(spec.Domain, "none"), Status: "done"})
 			rec.Domain = spec.Domain
 			if err := checkpointState(); err != nil {
-				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
+				err = rollbackDomain(err, needsConsoleRollback, true)
+				checkpointStatus(opCtx, h, store.OperationStage{Name: "domain", Target: cmp.Or(spec.Domain, "none"), Status: "failed"})
 				return err
 			}
 			checkpointedAny = true
@@ -1575,6 +1683,42 @@ func (s *Service) ApplyCluster(ctx context.Context, req ClusterApplyRequest) (st
 			StagesApplied:   stagesApplied,
 		})
 	})
+}
+
+func checkpointStatus(opCtx context.Context, h *operations.Handle, st store.OperationStage) {
+	cpCtx, cancel := context.WithTimeout(context.WithoutCancel(opCtx), 5*time.Second)
+	defer cancel()
+	_ = h.Checkpoint(cpCtx, st)
+}
+
+func lockAwareRollbackContext(opCtx context.Context, timeout time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(opCtx), timeout)
+	lost := orchestrator.LockLost(opCtx)
+	if lost == nil {
+		return ctx, cancel
+	}
+	select {
+	case <-lost:
+		cancel()
+		return ctx, cancel
+	default:
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-lost:
+			cancel()
+		case <-ctx.Done():
+		case <-stop:
+		}
+	}()
+	return ctx, func() {
+		close(stop)
+		<-done
+		cancel()
+	}
 }
 
 func initialClusterRecordFromBaseline(base clusterBaseline) store.ClusterRecord {

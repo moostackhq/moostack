@@ -483,7 +483,14 @@ func (defaultReleaseFetcher) FetchConsole(ctx context.Context, releaseURL, arch 
 	return filepath.Clean(tarPath), cleanup, nil
 }
 
+func LookupDomain(ctx context.Context, resolver DNSResolver, domain string, nodes []Node, tell func(Event)) ([]netip.Addr, string, error) {
+	return lookupDomain(ctx, resolver, domain, nodes, tell)
+}
+
 func lookupDomain(ctx context.Context, resolver DNSResolver, domain string, nodes []Node, tell func(Event)) ([]netip.Addr, string, error) {
+	if resolver == nil {
+		resolver = DefaultDNSResolver()
+	}
 	host := clusterdir.ConsoleHost(domain)
 	emit(tell, Event{Kind: EventStepStart, Step: StepDNSLookup, Subject: host, Label: "Looking up " + host})
 	resolved, err := resolver.Lookup(ctx, host, !HasPublicAddress(nodes))

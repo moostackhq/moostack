@@ -141,6 +141,7 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("GET /api/v1/operations", s.requireAuth(s.handleListOperations))
 	apiMux.HandleFunc("GET /api/v1/operations/{id}", s.requireAuth(s.handleGetOperation))
 	apiMux.HandleFunc("GET /api/v1/operations/{id}/events", s.requireAuth(s.handleOperationEvents))
+	apiMux.HandleFunc("POST /api/v1/operations/{id}/domain-ready", s.requireAuth(s.handleOperationDomainReady))
 
 	s.mux.Handle("/api/", http.NewCrossOriginProtection().Handler(apiMux))
 
@@ -835,6 +836,34 @@ func (s *Server) handleGetOperation(w http.ResponseWriter, r *http.Request, _ au
 		return
 	}
 	writeJSON(w, http.StatusOK, op)
+}
+
+func (s *Server) handleOperationDomainReady(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	id := r.PathValue("id")
+	if strings.TrimSpace(id) == "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "operation id is required")
+		return
+	}
+	var req struct {
+		Ready *bool  `json:"ready"`
+		Error string `json:"error,omitempty"`
+	}
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if req.Ready == nil {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "ready field is required")
+		return
+	}
+	if err := s.service.DomainProbeReady(r.Context(), id, *req.Ready, req.Error); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "operation is not waiting for a domain probe")
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleOperationEvents(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

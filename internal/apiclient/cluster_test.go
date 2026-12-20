@@ -3,6 +3,7 @@ package apiclient_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -238,5 +239,66 @@ func TestBootstrapClusterAndClusterStateSnapshotClient(t *testing.T) {
 	_, err = unauthClient.ClusterStateSnapshot(ctx)
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated ClusterStateSnapshot = %v, want 401 StatusError", err)
+	}
+
+	err = client.ReportDomainReady(ctx, "op-missing", server.DomainReadyRequest{Ready: true})
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+		t.Fatalf("ReportDomainReady(missing) = %v, want 404 StatusError", err)
+	}
+	err = unauthClient.ReportDomainReady(ctx, "op-missing", server.DomainReadyRequest{Ready: true})
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated ReportDomainReady = %v, want 401 StatusError", err)
+	}
+}
+
+func TestReportDomainReadyRoundTripAndPartitions(t *testing.T) {
+	var (
+		gotMethod string
+		gotPath   string
+		gotBody   server.DomainReadyRequest
+		hits      int
+	)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		gotMethod = r.Method
+		gotPath = r.URL.EscapedPath()
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	pin := apiclient.CertFingerprint(ts.Certificate())
+	client, err := apiclient.NewDirect(ts.URL, "tok", pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantReq := server.DomainReadyRequest{Ready: false, Error: "probe timed out"}
+	if err := client.ReportDomainReady(t.Context(), "op 123+abc", wantReq); err != nil {
+		t.Fatalf("ReportDomainReady 200 round-trip: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/api/v1/operations/op%20123+abc/domain-ready" || gotBody != wantReq {
+		t.Fatalf("ReportDomainReady sent %s %s %+v, want POST /api/v1/operations/op%%20123+abc/domain-ready %+v", gotMethod, gotPath, gotBody, wantReq)
+	}
+
+	hitsBefore := hits
+	for _, badID := range []string{"", "   ", ".", "..", "a/b", `a\b`} {
+		if err := client.ReportDomainReady(t.Context(), badID, server.DomainReadyRequest{Ready: true}); err == nil {
+			t.Errorf("ReportDomainReady(%q) succeeded, want error", badID)
+		}
+	}
+	if hits != hitsBefore {
+		t.Errorf("invalid opIDs issued %d HTTP requests, want 0", hits-hitsBefore)
+	}
+
+	cause := errors.New("caller canceled")
+	cancelCtx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	if err := client.ReportDomainReady(cancelCtx, "op-cancel", server.DomainReadyRequest{Ready: true}); !errors.Is(err, cause) {
+		t.Errorf("canceled ReportDomainReady = %v, want %v", err, cause)
 	}
 }

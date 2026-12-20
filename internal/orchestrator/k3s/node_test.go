@@ -280,21 +280,31 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		}
 		docs = append(docs, doc)
 	}
-	if len(docs) != 4 {
-		t.Fatalf("len(SystemObjects) = %d, want 4 (Namespace + 3 NetworkPolicies)", len(docs))
+	if len(docs) != 7 {
+		t.Fatalf("len(SystemObjects) = %d, want 7 (2 Namespaces + 5 NetworkPolicies)", len(docs))
 	}
 	if docs[0]["kind"] != "Namespace" || docs[0]["metadata"].(map[string]any)["name"] != "moostack-system" {
 		t.Fatalf("doc[0] = %v, want Namespace/moostack-system", docs[0])
 	}
+	if docs[1]["kind"] != "Namespace" || docs[1]["metadata"].(map[string]any)["name"] != "moostack-builds" {
+		t.Fatalf("doc[1] = %v, want Namespace/moostack-builds", docs[1])
+	}
+	for i, wantName := range []string{"default-deny", "builder-egress"} {
+		doc := docs[i+2]
+		meta := doc["metadata"].(map[string]any)
+		if doc["kind"] != "NetworkPolicy" || meta["name"] != wantName || meta["namespace"] != "moostack-builds" {
+			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-builds", i+2, doc["kind"], meta["name"], meta["namespace"], wantName)
+		}
+	}
 	for i, wantName := range []string{"default-deny", "server", "http01-solver"} {
-		doc := docs[i+1]
+		doc := docs[i+4]
 		meta := doc["metadata"].(map[string]any)
 		if doc["kind"] != "NetworkPolicy" || meta["name"] != wantName || meta["namespace"] != "moostack-system" {
-			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-system", i+1, doc["kind"], meta["name"], meta["namespace"], wantName)
+			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-system", i+4, doc["kind"], meta["name"], meta["namespace"], wantName)
 		}
 	}
 
-	denySpec := docs[1]["spec"].(map[string]any)
+	denySpec := docs[4]["spec"].(map[string]any)
 	if len(denySpec["podSelector"].(map[string]any)) != 0 {
 		t.Errorf("default-deny podSelector = %v, want {}", denySpec["podSelector"])
 	}
@@ -308,7 +318,7 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("default-deny must have no egress rules: %v", denySpec)
 	}
 
-	consoleSpec := docs[2]["spec"].(map[string]any)
+	consoleSpec := docs[5]["spec"].(map[string]any)
 	if sel := consoleSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["app.kubernetes.io/name"] != "server" {
 		t.Errorf("server podSelector = %v", sel)
 	}
@@ -316,8 +326,8 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("console policyTypes = %v, want [Ingress Egress]", pt)
 	}
 	consoleIn := consoleSpec["ingress"].([]any)
-	if len(consoleIn) != 1 || len(consoleIn[0].(map[string]any)["from"].([]any)) != 1 {
-		t.Fatalf("console ingress = %v, want 1 rule with 1 AND peer", consoleIn)
+	if len(consoleIn) != 2 || len(consoleIn[0].(map[string]any)["from"].([]any)) != 1 {
+		t.Fatalf("console ingress = %v, want 2 rules (traefik:8080 and moostack-builds:8081)", consoleIn)
 	}
 	inPeer := consoleIn[0].(map[string]any)["from"].([]any)[0].(map[string]any)
 	if inPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "kube-system" ||
@@ -327,6 +337,14 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 	inPorts := consoleIn[0].(map[string]any)["ports"].([]any)
 	if len(inPorts) != 1 || inPorts[0].(map[string]any)["port"] != 8080 || inPorts[0].(map[string]any)["protocol"] != "TCP" {
 		t.Errorf("console ingress ports = %v, want TCP 8080", inPorts)
+	}
+	buildPeer := consoleIn[1].(map[string]any)["from"].([]any)[0].(map[string]any)
+	if buildPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "moostack-builds" {
+		t.Errorf("console build ingress peer = %v, want moostack-builds", buildPeer)
+	}
+	buildPorts := consoleIn[1].(map[string]any)["ports"].([]any)
+	if len(buildPorts) != 1 || buildPorts[0].(map[string]any)["port"] != 8081 || buildPorts[0].(map[string]any)["protocol"] != "TCP" {
+		t.Errorf("console build ingress ports = %v, want TCP 8081", buildPorts)
 	}
 	consoleOut := consoleSpec["egress"].([]any)
 	if len(consoleOut) != 3 {
@@ -358,7 +376,7 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("console API egress ports = %v, want TCP 6443 and TCP 5000", apiPorts)
 	}
 
-	solverSpec := docs[3]["spec"].(map[string]any)
+	solverSpec := docs[6]["spec"].(map[string]any)
 	if sel := solverSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["acme.cert-manager.io/http01-solver"] != "true" {
 		t.Errorf("http01-solver podSelector = %v", sel)
 	}
@@ -388,7 +406,7 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 	}
 
 	nps := objects.Resource(schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}).Namespace("moostack-system")
-	for _, doc := range docs[1:4] {
+	for _, doc := range docs[4:7] {
 		raw, err := json.Marshal(doc)
 		if err != nil {
 			t.Fatal(err)
@@ -910,9 +928,9 @@ func (a *nodeReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprint(w, `{"apiVersion":"cert-manager.io/v1","kind":"ClusterIssuer","metadata":{"name":"default","uid":"u1","resourceVersion":"2"},"spec":{"selfSigned":{}}}`)
 	case "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies":
-		fmt.Fprint(w, `{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyList","items":[{"metadata":{"name":"moostack-server-namespaces"}},{"metadata":{"name":"moostack-server-kube-system-workloads"}},{"metadata":{"name":"moostack-server-self-upgrade"}},{"metadata":{"name":"moostack-server-rbac-and-apis"}},{"metadata":{"name":"moostack-server-kube-system-objects"}},{"metadata":{"name":"moostack-server-cluster-objects"}},{"metadata":{"name":"moostack-server-system-objects"}},{"metadata":{"name":"moostack-server-no-system-exec"}},{"metadata":{"name":"moostack-server-app-workloads"}}]}`)
+		fmt.Fprint(w, `{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyList","items":[{"metadata":{"name":"moostack-server-namespaces"}},{"metadata":{"name":"moostack-server-kube-system-workloads"}},{"metadata":{"name":"moostack-server-self-upgrade"}},{"metadata":{"name":"moostack-server-rbac-and-apis"}},{"metadata":{"name":"moostack-server-kube-system-objects"}},{"metadata":{"name":"moostack-server-cluster-objects"}},{"metadata":{"name":"moostack-server-system-objects"}},{"metadata":{"name":"moostack-server-no-system-exec"}},{"metadata":{"name":"moostack-server-app-workloads"}},{"metadata":{"name":"moostack-server-build-workloads"}}]}`)
 	case "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings":
-		fmt.Fprint(w, `{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyBindingList","items":[{"metadata":{"name":"moostack-server-namespaces"}},{"metadata":{"name":"moostack-server-kube-system-workloads"}},{"metadata":{"name":"moostack-server-self-upgrade"}},{"metadata":{"name":"moostack-server-rbac-and-apis"}},{"metadata":{"name":"moostack-server-kube-system-objects"}},{"metadata":{"name":"moostack-server-cluster-objects"}},{"metadata":{"name":"moostack-server-system-objects"}},{"metadata":{"name":"moostack-server-no-system-exec"}},{"metadata":{"name":"moostack-server-app-workloads"}}]}`)
+		fmt.Fprint(w, `{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyBindingList","items":[{"metadata":{"name":"moostack-server-namespaces"}},{"metadata":{"name":"moostack-server-kube-system-workloads"}},{"metadata":{"name":"moostack-server-self-upgrade"}},{"metadata":{"name":"moostack-server-rbac-and-apis"}},{"metadata":{"name":"moostack-server-kube-system-objects"}},{"metadata":{"name":"moostack-server-cluster-objects"}},{"metadata":{"name":"moostack-server-system-objects"}},{"metadata":{"name":"moostack-server-no-system-exec"}},{"metadata":{"name":"moostack-server-app-workloads"}},{"metadata":{"name":"moostack-server-build-workloads"}}]}`)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)

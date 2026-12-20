@@ -148,7 +148,7 @@ features:
 
 	headAfter := headOf(t, home)
 	if headAfter == headBefore {
-		t.Error("apply did not commit cluster.yaml and cluster.state.yaml")
+		t.Error("apply did not commit cluster.yaml")
 	}
 	if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != ServerManagedSentinel {
 		t.Errorf("Generation = %q, want sentinel %q", got, ServerManagedSentinel)

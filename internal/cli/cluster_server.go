@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/urfave/cli/v3"
 
@@ -424,6 +427,17 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 	}
 	inspectStep.Done()
 
+	var resolvedDomain []netip.Addr
+	var dnsWarn string
+	if plan.Domain != nil && plan.Domain.To != "" {
+		resolved, warn, derr := cluster.LookupDomain(ctx, cliDNSResolver{env: env}, plan.Domain.To, nodesFromStatus(status.Nodes, status.NodeRecords), tuiEventAdapter(r))
+		if derr != nil {
+			return true, formatClusterError(derr)
+		}
+		resolvedDomain = resolved
+		dnsWarn = warn
+	}
+
 	plan.Warnings = append(plan.Warnings, strayWarnings...)
 
 	var dirtyClusterFiles []string
@@ -434,6 +448,9 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 	}
 
 	if plan.Empty && len(dirtyClusterFiles) == 0 {
+		if dnsWarn != "" {
+			r.Warn("%s", dnsWarn)
+		}
 		for _, w := range plan.Warnings {
 			r.Warn("%s", w)
 		}
@@ -441,7 +458,7 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		return true, nil
 	}
 
-	formatted := formatServerClusterPlanWithDirty(plan, len(dirtyClusterFiles) > 0)
+	formatted := formatServerClusterPlanWithResolved(plan, resolvedDomain, dnsWarn, len(dirtyClusterFiles) > 0)
 	if dryRun {
 		fmt.Fprint(env.Stderr, cleanPlan(formatted))
 		return true, nil
@@ -473,20 +490,33 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 	}
 
 	if !plan.Empty {
-		if err := runServerClusterApplyOp(ctx, apiClient, d.Cluster, plan, creds, r, false, d.Cluster.Ref); err != nil {
+		var probe *sshDomainProbe
+		if plan.Domain != nil && plan.Domain.To != "" && plan.Domain.To != plan.Domain.From && len(resolvedDomain) > 0 {
+			probe = &sshDomainProbe{
+				cp:       cliClusterHost{cpConn},
+				host:     clusterdir.ConsoleHost(plan.Domain.To),
+				resolved: resolvedDomain,
+			}
+		}
+		if err := runServerClusterApplyOp(ctx, apiClient, d.Cluster, plan, creds, r, false, d.Cluster.Ref, probe); err != nil {
 			return true, err
 		}
 	}
 	if repoErr == nil {
-		if dirty, derr := repo.DirtyFiles(ctx); derr == nil && len(dirty) > 0 {
-			commitID, cerr := repo.CommitFiles(ctx, "cluster apply", "cluster.yaml", "cluster.yml")
+		commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancelCommit()
+		dirty, derr := repo.DirtyFiles(commitCtx)
+		if derr != nil {
+			r.Warn("checking %s for uncommitted changes failed: %v", d.Path, derr)
+		} else if len(dirty) > 0 {
+			commitID, cerr := repo.CommitFiles(commitCtx, "cluster apply", "cluster.yaml", "cluster.yml")
 			if cerr != nil {
 				return true, fmt.Errorf("committing %s: %w", d.Path, cerr)
 			}
 			if commitID != "" {
-				if hasRem, herr := repo.HasRemote(ctx); herr == nil && hasRem {
+				if hasRem, herr := repo.HasRemote(commitCtx); herr == nil && hasRem {
 					pushStep := r.Step("Pushing " + d.Cluster.Ref)
-					if pushErr := repo.Push(ctx); pushErr != nil {
+					if pushErr := repo.Push(commitCtx); pushErr != nil {
 						pushStep.Fail()
 						r.Warn("pushing the cluster directory failed: %v; push %s before anyone else operates the cluster", pushErr, d.Path)
 					} else {
@@ -566,7 +596,21 @@ func executeServerClusterApply(
 	}
 	inspectStep.Done()
 
+	var resolvedDomain []netip.Addr
+	var dnsWarn string
+	if plan.Domain != nil && plan.Domain.To != "" {
+		resolved, warn, derr := cluster.LookupDomain(ctx, cliDNSResolver{env: env}, plan.Domain.To, nodesFromStatus(status.Nodes, status.NodeRecords), tuiEventAdapter(r))
+		if derr != nil {
+			return formatClusterError(derr)
+		}
+		resolvedDomain = resolved
+		dnsWarn = warn
+	}
+
 	if plan.Empty {
+		if dnsWarn != "" {
+			r.Warn("%s", dnsWarn)
+		}
 		for _, w := range plan.Warnings {
 			r.Warn("%s", w)
 		}
@@ -574,7 +618,7 @@ func executeServerClusterApply(
 		return nil
 	}
 
-	formatted := formatServerClusterPlan(plan)
+	formatted := formatServerClusterPlanWithResolved(plan, resolvedDomain, dnsWarn, false)
 	if dryRun {
 		fmt.Fprint(env.Stderr, cleanPlan(formatted))
 		return nil
@@ -583,7 +627,7 @@ func executeServerClusterApply(
 		return err
 	}
 
-	if err := runServerClusterApplyOp(ctx, apiClient, cl, plan, creds, r, direct, targetLabel); err != nil {
+	if err := runServerClusterApplyOp(ctx, apiClient, cl, plan, creds, r, direct, targetLabel, nil); err != nil {
 		return err
 	}
 	fmt.Fprintf(env.Stdout, "Applied cluster %s\n", plan.Ref)
@@ -591,6 +635,70 @@ func executeServerClusterApply(
 		r.Warn("%s", w)
 	}
 	return nil
+}
+
+type sshDomainProbe struct {
+	cp       cluster.Host
+	host     string
+	resolved []netip.Addr
+}
+
+var errProbeDetached = errors.New("domain probe detached")
+
+func nodesFromStatus(live []model.NodeState, records []store.NodeRecord) []cluster.Node {
+	recByName := make(map[string]store.NodeRecord, len(records))
+	for _, rec := range records {
+		recByName[rec.Name] = rec
+	}
+	out := make([]cluster.Node, 0, max(len(live), len(records)))
+	seen := make(map[string]bool, len(live))
+	for _, ln := range live {
+		seen[ln.Name] = true
+		var priv, pub netip.Addr
+		if a, err := netip.ParseAddr(strings.TrimSpace(ln.Address)); err == nil {
+			priv = a.Unmap().WithZone("")
+		}
+		if a, err := netip.ParseAddr(strings.TrimSpace(ln.PublicAddress)); err == nil {
+			pub = a.Unmap().WithZone("")
+		}
+		if rec, ok := recByName[ln.Name]; ok {
+			if !priv.IsValid() {
+				if a, err := netip.ParseAddr(strings.TrimSpace(rec.PrivateAddress)); err == nil {
+					priv = a.Unmap().WithZone("")
+				}
+			}
+			if !pub.IsValid() {
+				if a, err := netip.ParseAddr(strings.TrimSpace(rec.PublicAddress)); err == nil {
+					pub = a.Unmap().WithZone("")
+				}
+			}
+		}
+		out = append(out, cluster.Node{
+			Name:           ln.Name,
+			ControlPlane:   ln.ControlPlane,
+			PrivateAddress: priv,
+			PublicAddress:  pub,
+		})
+	}
+	for _, rec := range records {
+		if seen[rec.Name] {
+			continue
+		}
+		var priv, pub netip.Addr
+		if a, err := netip.ParseAddr(strings.TrimSpace(rec.PrivateAddress)); err == nil {
+			priv = a.Unmap().WithZone("")
+		}
+		if a, err := netip.ParseAddr(strings.TrimSpace(rec.PublicAddress)); err == nil {
+			pub = a.Unmap().WithZone("")
+		}
+		out = append(out, cluster.Node{
+			Name:           rec.Name,
+			ControlPlane:   rec.ControlPlane,
+			PrivateAddress: priv,
+			PublicAddress:  pub,
+		})
+	}
+	return out
 }
 
 func runServerClusterApplyOp(
@@ -602,14 +710,16 @@ func runServerClusterApplyOp(
 	r *tui.Report,
 	direct bool,
 	targetLabel string,
+	probe *sshDomainProbe,
 ) error {
 	checkStep := r.Step("Checking " + cmp.Or(cl.Ref, targetLabel))
-	op, _, err := apiClient.ApplyCluster(ctx, server.ClusterApplyRequest{
+	op, replayed, err := apiClient.ApplyCluster(ctx, server.ClusterApplyRequest{
 		IdempotencyKey:          newIdempotencyKey(),
 		Source:                  model.AppSourceCLI,
 		Spec:                    server.ClusterDesiredSpecFromCluster(cl),
 		ExpectedClusterRevision: plan.ClusterRevision,
 		StorageCredentials:      creds,
+		WaitForDomainProbe:      probe != nil,
 	})
 	if err != nil {
 		failOrInterruptStep(ctx, checkStep)
@@ -627,19 +737,138 @@ func runServerClusterApplyOp(
 		return err
 	}
 
-	return streamClusterApplyOperation(ctx, apiClient, op.ID, r, checkStep)
+	if replayed && op.Status != store.OpRunning {
+		probe = nil
+	}
+
+	var prevDomain, nextDomain string
+	if plan.Domain != nil {
+		prevDomain = plan.Domain.From
+		nextDomain = plan.Domain.To
+	}
+	return streamClusterApplyOperation(ctx, apiClient, op.ID, r, checkStep, probe, prevDomain, nextDomain)
 }
 
-func streamClusterApplyOperation(ctx context.Context, client *apiclient.Client, opID string, r *tui.Report, checkStep *tui.Step) error {
+func reportDomainReadyWithRetry(ctx context.Context, client *apiclient.Client, opID string, req server.DomainReadyRequest) error {
+	backoffs := []time.Duration{
+		150 * time.Millisecond,
+		300 * time.Millisecond,
+		600 * time.Millisecond,
+		time.Second,
+		1500 * time.Millisecond,
+	}
+	var lastErr error
+	for attempt := 0; ; attempt++ {
+		err := client.ReportDomainReady(ctx, opID, req)
+		if err == nil {
+			return nil
+		}
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok {
+			if se.StatusCode == http.StatusNotFound {
+				return nil
+			}
+			if se.StatusCode != http.StatusTooManyRequests &&
+				se.StatusCode != http.StatusBadGateway &&
+				se.StatusCode != http.StatusServiceUnavailable &&
+				se.StatusCode != http.StatusGatewayTimeout {
+				return err
+			}
+		}
+		lastErr = err
+		if ctx.Err() != nil || attempt >= len(backoffs) {
+			return lastErr
+		}
+		timer := time.NewTimer(backoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return context.Cause(ctx)
+		case <-timer.C:
+		}
+	}
+}
+
+func streamClusterApplyOperation(
+	ctx context.Context,
+	client *apiclient.Client,
+	opID string,
+	r *tui.Report,
+	checkStep *tui.Step,
+	probe *sshDomainProbe,
+	prevDomain, nextDomain string,
+) error {
 	var (
+		uiMu         sync.Mutex
 		currentPhase string
 		phaseStep    *tui.Step
 		orchTell     func(orchestrator.Progress)
 		orchEnd      func(error)
 		checkDone    bool
 		opErr        error
+		reportErr    error
+
+		probeStarted bool
+		probeDone    bool
+		probeWG      sync.WaitGroup
+		probeCancel  context.CancelCauseFunc
 	)
-	finishCheck := func(failed bool) {
+
+	streamCtx := ctx
+	var cancelStream context.CancelFunc
+	var watchDone chan struct{}
+	if probe != nil {
+		streamCtx, cancelStream = context.WithCancel(context.WithoutCancel(ctx))
+		watchDone = make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-ctx.Done():
+				cause := context.Cause(ctx)
+				uiMu.Lock()
+				done := probeDone
+				started := probeStarted
+				pc := probeCancel
+				if !done && !started {
+					probeStarted = true
+				}
+				uiMu.Unlock()
+				if done {
+					cancelStream()
+					return
+				}
+				if pc != nil {
+					pc(cause)
+				}
+				if !started {
+					repCtx, repCancel := context.WithTimeout(streamCtx, 15*time.Second)
+					rerr := reportDomainReadyWithRetry(repCtx, client, opID, server.DomainReadyRequest{
+						Ready: false,
+						Error: cause.Error(),
+					})
+					repCancel()
+					if rerr != nil {
+						uiMu.Lock()
+						if reportErr == nil {
+							reportErr = rerr
+						}
+						uiMu.Unlock()
+						cancelStream()
+						return
+					}
+				}
+				timer := time.NewTimer(45 * time.Second)
+				select {
+				case <-streamCtx.Done():
+					timer.Stop()
+				case <-timer.C:
+					cancelStream()
+				}
+			case <-streamCtx.Done():
+			}
+		}()
+	}
+
+	finishCheckLocked := func(failed bool) {
 		if checkDone || checkStep == nil {
 			return
 		}
@@ -650,7 +879,7 @@ func streamClusterApplyOperation(ctx context.Context, client *apiclient.Client, 
 			checkStep.Done()
 		}
 	}
-	closePhase := func(err error, interrupted bool) {
+	closePhaseLocked := func(err error, interrupted bool) {
 		if orchEnd != nil {
 			if interrupted || ctx.Err() != nil {
 				orchEnd(context.Canceled)
@@ -661,7 +890,7 @@ func streamClusterApplyOperation(ctx context.Context, client *apiclient.Client, 
 			orchTell = nil
 		}
 		if phaseStep != nil {
-			if interrupted || ctx.Err() != nil {
+			if interrupted {
 				phaseStep.Interrupt()
 			} else if err != nil {
 				phaseStep.Fail()
@@ -672,57 +901,166 @@ func streamClusterApplyOperation(ctx context.Context, client *apiclient.Client, 
 		}
 	}
 	defer func() {
-		if !checkDone {
-			finishCheck(true)
+		if cancelStream != nil {
+			cancelStream()
 		}
-		closePhase(opErr, ctx.Err() != nil)
+		uiMu.Lock()
+		pc := probeCancel
+		uiMu.Unlock()
+		if pc != nil {
+			pc(errProbeDetached)
+		}
+		probeWG.Wait()
+		if watchDone != nil {
+			<-watchDone
+		}
+		uiMu.Lock()
+		if !checkDone {
+			finishCheckLocked(true)
+		}
+		closePhaseLocked(opErr, ctx.Err() != nil && opErr == nil)
+		uiMu.Unlock()
 	}()
 
-	err := client.StreamOperationEvents(ctx, opID, 0, func(ev store.OperationEvent) error {
+	err := client.StreamOperationEvents(streamCtx, opID, 0, func(ev store.OperationEvent) error {
 		switch ev.Type {
 		case "stage":
 			var st store.OperationStage
 			if json.Unmarshal([]byte(ev.PayloadJSON), &st) != nil {
 				return nil
 			}
+			uiMu.Lock()
 			if st.Name == "check" {
 				if st.Status == "done" {
-					finishCheck(false)
+					finishCheckLocked(false)
 				} else if st.Status == "failed" {
-					finishCheck(true)
+					finishCheckLocked(true)
 				}
+				uiMu.Unlock()
 				return nil
 			}
 			switch st.Status {
 			case "running":
-				finishCheck(false)
+				finishCheckLocked(false)
 				if currentPhase != st.Name {
-					closePhase(nil, false)
+					closePhaseLocked(nil, false)
 					currentPhase = st.Name
-					if st.Name == "domain" {
-						label := "Routing cluster domain"
+					switch st.Name {
+					case "domain":
+						label := "Adding the console's route at " + clusterdir.ConsoleHost(st.Target)
 						if st.Target == "none" {
-							label = "Removing cluster domain"
+							if prevDomain != "" {
+								label = "Removing the console's route at " + clusterdir.ConsoleHost(prevDomain)
+							} else {
+								label = "Removing the console's route"
+							}
+						}
+						phaseStep = r.Step(label)
+					case "domain_wait":
+						url := "https://" + st.Target + "/console/login"
+						waitStep := r.Step("Waiting for " + url + " to answer")
+						phaseStep = waitStep
+						if probe != nil && !probeStarted && !probeDone && ctx.Err() == nil {
+							probeStarted = true
+							pCtx, pCancel := context.WithCancelCause(ctx)
+							probeCancel = pCancel
+							probeWG.Add(1)
+							go func(step *tui.Step) {
+								defer probeWG.Done()
+								defer pCancel(nil)
+								var lastState string
+								werr := cluster.DefaultConsoleProbe().WaitForLogin(pCtx, probe.cp, probe.host, probe.resolved, func(retryErr error) {
+									msg := retryErr.Error()
+									uiMu.Lock()
+									if phaseStep == step && msg != lastState {
+										lastState = msg
+										step.State("%s", msg)
+									}
+									uiMu.Unlock()
+								})
+								if errors.Is(context.Cause(pCtx), errProbeDetached) {
+									return
+								}
+								if werr == nil && ctx.Err() != nil {
+									werr = context.Cause(ctx)
+								}
+								req := server.DomainReadyRequest{Ready: werr == nil}
+								if werr != nil {
+									req.Error = werr.Error()
+								}
+								repCtx, repCancel := context.WithTimeout(streamCtx, 15*time.Second)
+								rerr := reportDomainReadyWithRetry(repCtx, client, opID, req)
+								repCancel()
+								if rerr != nil {
+									uiMu.Lock()
+									if reportErr == nil {
+										reportErr = rerr
+									}
+									uiMu.Unlock()
+									if cancelStream != nil {
+										cancelStream()
+									}
+								}
+							}(waitStep)
+						}
+					case "domain_default_hosts":
+						label := "Serving the default hosts under " + st.Target
+						if st.Target == "none" {
+							label = "Removing the default hosts"
+						}
+						phaseStep = r.Step(label)
+					case "domain_rollback":
+						label := "Moving the console's route back to " + st.Target
+						if st.Target == "none" {
+							if nextDomain != "" {
+								label = "Removing the console's route at " + clusterdir.ConsoleHost(nextDomain)
+							} else {
+								label = "Removing the console's route"
+							}
+						}
+						phaseStep = r.Step(label)
+					case "domain_default_hosts_rollback":
+						label := "Moving the default hosts back under " + st.Target
+						if st.Target == "none" {
+							label = "Removing the default hosts"
 						}
 						phaseStep = r.Step(label)
 					}
 				}
 			case "done":
-				closePhase(nil, false)
-				currentPhase = ""
+				if st.Name == "domain_wait" {
+					probeDone = true
+					if probeCancel != nil {
+						probeCancel(errProbeDetached)
+					}
+				}
+				if currentPhase == st.Name {
+					closePhaseLocked(nil, false)
+					currentPhase = ""
+				}
 			case "failed":
-				closePhase(errors.New("stage failed"), false)
-				currentPhase = ""
+				if st.Name == "domain_wait" {
+					probeDone = true
+					if probeCancel != nil {
+						probeCancel(errProbeDetached)
+					}
+				}
+				if currentPhase == st.Name {
+					closePhaseLocked(errors.New("stage failed"), st.Name == "domain_wait" && ctx.Err() != nil)
+					currentPhase = ""
+				}
 			}
+			uiMu.Unlock()
 
 		case "progress":
 			var p server.ProgressEventPayload
 			if json.Unmarshal([]byte(ev.PayloadJSON), &p) != nil {
 				return nil
 			}
-			finishCheck(false)
+			uiMu.Lock()
+			finishCheckLocked(false)
 			if p.Phase != currentPhase || orchTell == nil {
-				closePhase(nil, false)
+				closePhaseLocked(nil, false)
 				currentPhase = p.Phase
 				orchTell, orchEnd = clusterPhaseReporter(r, p.Phase)
 			}
@@ -732,10 +1070,17 @@ func streamClusterApplyOperation(ctx context.Context, client *apiclient.Client, 
 				State:   p.State,
 				Outcome: p.Outcome,
 			})
+			uiMu.Unlock()
 
 		case "done":
-			finishCheck(false)
-			closePhase(nil, false)
+			uiMu.Lock()
+			probeDone = true
+			if probeCancel != nil {
+				probeCancel(errProbeDetached)
+			}
+			finishCheckLocked(false)
+			closePhaseLocked(nil, false)
+			uiMu.Unlock()
 
 		case "error":
 			var payload struct {
@@ -743,9 +1088,15 @@ func streamClusterApplyOperation(ctx context.Context, client *apiclient.Client, 
 			}
 			_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
 			msg := cmp.Or(payload.Error, "cluster operation failed")
+			uiMu.Lock()
+			probeDone = true
+			if probeCancel != nil {
+				probeCancel(errProbeDetached)
+			}
 			opErr = errors.New(msg)
-			finishCheck(true)
-			closePhase(opErr, false)
+			finishCheckLocked(true)
+			closePhaseLocked(opErr, false)
+			uiMu.Unlock()
 
 		case "interrupted":
 			var payload struct {
@@ -753,17 +1104,55 @@ func streamClusterApplyOperation(ctx context.Context, client *apiclient.Client, 
 			}
 			_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
 			msg := cmp.Or(payload.Error, "cluster operation was interrupted on the server")
+			uiMu.Lock()
+			probeDone = true
+			if probeCancel != nil {
+				probeCancel(errProbeDetached)
+			}
 			opErr = errors.New(msg)
-			finishCheck(true)
-			closePhase(opErr, true)
+			finishCheckLocked(true)
+			closePhaseLocked(opErr, true)
+			uiMu.Unlock()
 		}
 		return nil
 	})
+	uiMu.Lock()
+	repErr := reportErr
+	curOpErr := opErr
+	uiMu.Unlock()
 	if err != nil {
+		if curOpErr != nil {
+			if ctx.Err() != nil {
+				cause := context.Cause(ctx)
+				if curOpErr.Error() == cause.Error() {
+					return cause
+				}
+				return errors.Join(cause, curOpErr)
+			}
+			return curOpErr
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if repErr != nil {
+			uiMu.Lock()
+			opErr = repErr
+			uiMu.Unlock()
+			return repErr
+		}
+		uiMu.Lock()
 		opErr = err
+		uiMu.Unlock()
 		return err
 	}
-	return opErr
+	if curOpErr != nil && ctx.Err() != nil {
+		cause := context.Cause(ctx)
+		if curOpErr.Error() == cause.Error() {
+			return cause
+		}
+		return errors.Join(cause, curOpErr)
+	}
+	return curOpErr
 }
 
 func clusterPhaseReporter(r *tui.Report, phase string) (func(orchestrator.Progress), func(error)) {
@@ -908,10 +1297,14 @@ func resolveClusterSecretStorePath(dir string) (path string, rel string, exists 
 }
 
 func formatServerClusterPlan(p server.ClusterPlanResponse) string {
-	return formatServerClusterPlanWithDirty(p, false)
+	return formatServerClusterPlanWithResolved(p, nil, "", false)
 }
 
 func formatServerClusterPlanWithDirty(p server.ClusterPlanResponse, dirtyLocalState bool) string {
+	return formatServerClusterPlanWithResolved(p, nil, "", dirtyLocalState)
+}
+
+func formatServerClusterPlanWithResolved(p server.ClusterPlanResponse, resolvedDomain []netip.Addr, dnsWarn string, dirtyLocalState bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Plan for cluster %s (revision %d):\n", tui.Clean(p.Ref), p.ClusterRevision)
 	if p.ExistingSource == model.AppSourceConsole {
@@ -961,12 +1354,36 @@ func formatServerClusterPlanWithDirty(p server.ClusterPlanResponse, dirtyLocalSt
 		}
 	}
 	if p.Domain != nil {
-		from := cmp.Or(p.Domain.From, "none")
-		to := cmp.Or(p.Domain.To, "none")
-		fmt.Fprintf(&b, "  Domain: %s -> %s\n", tui.Clean(from), tui.Clean(to))
+		was, domain := tui.Clean(p.Domain.From), tui.Clean(p.Domain.To)
+		switch {
+		case domain == "":
+			fmt.Fprintf(&b, "  Domain: %s -> none\n", cmp.Or(was, "none"))
+			if was != "" {
+				fmt.Fprintf(&b, "    Console URL: removed (was https://%s)\n", tui.Clean(clusterdir.ConsoleHost(was)))
+				fmt.Fprintf(&b, "    Default hosts: removed (was *.%s)\n", was)
+			}
+		case was == "":
+			fmt.Fprintf(&b, "  Domain: none -> %s\n", domain)
+			fmt.Fprintf(&b, "    Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+			writeClusterPlanResolvedIPs(&b, resolvedDomain)
+			fmt.Fprintf(&b, "    Default hosts: routes with default_host served under *.%s\n", domain)
+		case domain == was:
+			fmt.Fprintf(&b, "  Domain: %s\n", domain)
+			fmt.Fprintf(&b, "    Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+			writeClusterPlanResolvedIPs(&b, resolvedDomain)
+			fmt.Fprintf(&b, "    Default hosts: stay under *.%s\n", domain)
+		default:
+			fmt.Fprintf(&b, "  Domain: %s -> %s\n", was, domain)
+			fmt.Fprintf(&b, "    Console URL: https://%s\n", tui.Clean(clusterdir.ConsoleHost(domain)))
+			writeClusterPlanResolvedIPs(&b, resolvedDomain)
+			fmt.Fprintf(&b, "    Default hosts: moved from *.%s to *.%s\n", was, domain)
+		}
 	}
 	if p.Empty && dirtyLocalState {
 		b.WriteString("  State:\n    ~ commit pending cluster files\n")
+	}
+	if dnsWarn != "" {
+		fmt.Fprintf(&b, "  Warning: %s\n", tui.Clean(dnsWarn))
 	}
 	for _, w := range p.Warnings {
 		fmt.Fprintf(&b, "  Warning: %s\n", tui.Clean(w))

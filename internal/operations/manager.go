@@ -314,7 +314,11 @@ func (m *Manager) runOperation(op store.Operation, lock store.OperationLock, fn 
 		finalErr = orchestrator.ErrLockLost.Error()
 	case runErr != nil && m.baseCtx.Err() != nil && errors.Is(runErr, context.Canceled):
 		finalStatus = store.OpInterrupted
-		finalErr = "server shutting down"
+		if runErr == context.Canceled || runErr.Error() == context.Canceled.Error() {
+			finalErr = "server shutting down"
+		} else {
+			finalErr = runErr.Error()
+		}
 	case runErr != nil:
 		finalStatus = store.OpFailed
 		finalErr = runErr.Error()

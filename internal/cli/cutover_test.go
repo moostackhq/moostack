@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,7 +69,7 @@ func TestServerStateSentinelAndHostKeysLifecycle(t *testing.T) {
 	if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
 		t.Fatal(err)
 	}
-	c.dns["console.c1.example.com"] = nil
+	c.dns["console.c1.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
 	commitClusterDir(t, home, "set domain")
 	mustRun(t, c, home, "cluster", "apply", "-y")
 	assertNoStateFiles("config apply")

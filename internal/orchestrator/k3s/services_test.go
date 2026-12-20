@@ -251,10 +251,17 @@ func serveConsoleDiscoveryAndApply(w http.ResponseWriter, r *http.Request) bool 
 		return true
 	case "/api/v1":
 		fmt.Fprint(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[
+			{"name":"namespaces","namespaced":false,"kind":"Namespace"},
+			{"name":"nodes","namespaced":false,"kind":"Node"},
+			{"name":"configmaps","namespaced":true,"kind":"ConfigMap"},
+			{"name":"secrets","namespaced":true,"kind":"Secret"},
 			{"name":"serviceaccounts","namespaced":true,"kind":"ServiceAccount"},
 			{"name":"persistentvolumeclaims","namespaced":true,"kind":"PersistentVolumeClaim"},
 			{"name":"services","namespaced":true,"kind":"Service"}
 		]}`)
+		return true
+	case "/api/v1/nodes":
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"NodeList","items":[]}`)
 		return true
 	case "/apis/apps/v1":
 		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"apps/v1","resources":[
@@ -282,19 +289,31 @@ func serveConsoleDiscoveryAndApply(w http.ResponseWriter, r *http.Request) bool 
 		return true
 	case "/apis/traefik.io/v1alpha1":
 		fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"traefik.io/v1alpha1","resources":[
-			{"name":"ingressroutes","namespaced":true,"kind":"IngressRoute"}
+			{"name":"ingressroutes","namespaced":true,"kind":"IngressRoute"},
+			{"name":"tlsstores","namespaced":true,"kind":"TLSStore"}
 		]}`)
 		return true
 	case "/api/v1/namespaces/moostack-system/serviceaccounts/server",
 		"/api/v1/namespaces/moostack-system/persistentvolumeclaims/server-data",
 		"/api/v1/namespaces/moostack-system/services/server",
 		"/apis/networking.k8s.io/v1/namespaces/moostack-system/networkpolicies/server",
-		"/apis/traefik.io/v1alpha1/namespaces/moostack-system/ingressroutes/server":
+		"/apis/traefik.io/v1alpha1/namespaces/moostack-system/ingressroutes/server",
+		"/apis/traefik.io/v1alpha1/namespaces/moostack-system/tlsstores/default":
 		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Object","metadata":{"name":"server","uid":"u1","resourceVersion":"1"}}`)
 		return true
 	}
+	if strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/moostack-system/secrets/") {
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Secret","metadata":{"name":"tls-server-private","uid":"u1","resourceVersion":"1"}}`)
+		return true
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/moostack-system/configmaps/") {
+		fmt.Fprint(w, `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"server-tls-ca","uid":"u1","resourceVersion":"1"}}`)
+		return true
+	}
 	if strings.HasPrefix(r.URL.Path, "/apis/rbac.authorization.k8s.io/v1/") ||
-		strings.HasPrefix(r.URL.Path, "/apis/admissionregistration.k8s.io/v1/") {
+		strings.HasPrefix(r.URL.Path, "/apis/admissionregistration.k8s.io/v1/") ||
+		strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/moostack-builds") ||
+		strings.HasPrefix(r.URL.Path, "/apis/networking.k8s.io/v1/namespaces/moostack-builds/") {
 		fmt.Fprint(w, `{"apiVersion":"v1","kind":"Object","metadata":{"name":"ok","uid":"u1","resourceVersion":"1"}}`)
 		return true
 	}

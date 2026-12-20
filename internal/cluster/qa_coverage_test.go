@@ -34,6 +34,7 @@ import (
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
+	"github.com/moostackhq/moostack/internal/dnslookup"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
@@ -871,4 +872,71 @@ type nilCleanupReleaseFetcher struct{}
 
 func (nilCleanupReleaseFetcher) FetchConsole(context.Context, string, string, func(int64, int64)) (string, func(), error) {
 	return "/tmp/fake-console.tar", nil, nil
+}
+
+type stubDNSResolver struct {
+	fn func(ctx context.Context, host string, privateOnly bool) ([]netip.Addr, error)
+}
+
+func (s stubDNSResolver) Lookup(ctx context.Context, host string, privateOnly bool) ([]netip.Addr, error) {
+	return s.fn(ctx, host, privateOnly)
+}
+
+func TestLookupDomainPartitionsAndNilResolver(t *testing.T) {
+	t.Parallel()
+	pubNodes := []cluster.Node{{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+		PublicAddress:  netip.MustParseAddr("192.0.2.10"),
+	}}
+	privNodes := []cluster.Node{{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+	}}
+
+	cancelCtx, cancel := context.WithCancelCause(t.Context())
+	cause := errors.New("cancelled lookup")
+	cancel(cause)
+	if _, _, err := cluster.LookupDomain(cancelCtx, nil, "c1.example.com", pubNodes, nil); !errors.Is(err, cause) {
+		t.Fatalf("LookupDomain(nil resolver, canceled ctx) = %v, want %v", err, cause)
+	}
+
+	var gotPrivateOnly bool
+	_, _, err := cluster.LookupDomain(t.Context(), stubDNSResolver{fn: func(_ context.Context, _ string, privateOnly bool) ([]netip.Addr, error) {
+		gotPrivateOnly = privateOnly
+		return nil, dnslookup.ErrNotFound
+	}}, "priv.example.com", privNodes, nil)
+	var notFound *cluster.DNSNotFoundError
+	if !errors.As(err, &notFound) || !gotPrivateOnly {
+		t.Fatalf("private-only not found: err=%v privateOnly=%v", err, gotPrivateOnly)
+	}
+
+	disagreeErr := &dnslookup.DisagreementError{Host: "console.c1.example.com"}
+	if _, _, err := cluster.LookupDomain(t.Context(), stubDNSResolver{fn: func(context.Context, string, bool) ([]netip.Addr, error) {
+		return nil, disagreeErr
+	}}, "c1.example.com", pubNodes, nil); !errors.Is(err, disagreeErr) {
+		t.Fatalf("DisagreementError = %v, want %v", err, disagreeErr)
+	}
+
+	if _, _, err := cluster.LookupDomain(t.Context(), stubDNSResolver{fn: func(context.Context, string, bool) ([]netip.Addr, error) {
+		return nil, &net.DNSError{Err: "i/o timeout", Name: "console.c1.example.com"}
+	}}, "c1.example.com", pubNodes, nil); err == nil || !strings.Contains(err.Error(), "i/o timeout") {
+		t.Fatalf("net.DNSError = %v, want i/o timeout", err)
+	}
+
+	addrs, warn, err := cluster.LookupDomain(t.Context(), stubDNSResolver{fn: func(context.Context, string, bool) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.10")}, nil
+	}}, "c1.example.com", pubNodes, nil)
+	if err != nil || warn != "" || len(addrs) != 1 || addrs[0] != netip.MustParseAddr("192.0.2.10") {
+		t.Fatalf("matched mapped IP: addrs=%v warn=%q err=%v", addrs, warn, err)
+	}
+
+	_, warn, err = cluster.LookupDomain(t.Context(), stubDNSResolver{fn: func(context.Context, string, bool) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.99")}, nil
+	}}, "c1.example.com", pubNodes, nil)
+	if err != nil || !strings.Contains(warn, "do not match any node") {
+		t.Fatalf("mismatched IP: warn=%q err=%v", warn, err)
+	}
 }

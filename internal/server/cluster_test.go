@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -743,6 +745,485 @@ func (b *blockingACMECluster) ReconcileACME(ctx context.Context, acme model.ACME
 		return ctx.Err()
 	}
 	return b.Fake.ReconcileACME(ctx, acme, nodes, progress)
+}
+
+type domainHookCluster struct {
+	server.Cluster
+	mu                  sync.Mutex
+	defaultHostCalls    []string
+	consoleCalls        []string
+	onServeConsole      func(context.Context, string) error
+	onServeDefaultHosts func(context.Context, string) error
+}
+
+func (d *domainHookCluster) ServeConsoleAt(ctx context.Context, host string) error {
+	d.mu.Lock()
+	d.consoleCalls = append(d.consoleCalls, host)
+	fn := d.onServeConsole
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, host)
+	}
+	return d.Cluster.ServeConsoleAt(ctx, host)
+}
+
+func (d *domainHookCluster) ServeDefaultHostsUnder(ctx context.Context, domain string) error {
+	d.mu.Lock()
+	d.defaultHostCalls = append(d.defaultHostCalls, domain)
+	fn := d.onServeDefaultHosts
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, domain)
+	}
+	return d.Cluster.ServeDefaultHostsUnder(ctx, domain)
+}
+
+func (d *domainHookCluster) DefaultHostCalls() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.defaultHostCalls)
+}
+
+func waitForOperationStage(t *testing.T, ts *httptest.Server, tok, opID, stageName, stageStatus string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var op store.Operation
+		if stCode := apiJSON(t, ts, tok, http.MethodGet, "/api/v1/operations/"+opID, nil, &op); stCode == http.StatusOK {
+			for _, st := range op.Stages {
+				if st.Name == stageName && st.Status == stageStatus {
+					return
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("operation %s did not reach stage %s=%s within 5s", opID, stageName, stageStatus)
+}
+
+func TestClusterApplyWaitForDomainProbeLockTimeoutAndFullRollback(t *testing.T) {
+	t.Parallel()
+	defs := defaults.Load()
+	orch := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			MetricsServer:    true,
+			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+		},
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+		PublicAddress:  netip.MustParseAddr("192.0.2.10"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	hookOrch := &domainHookCluster{Cluster: orch}
+	st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "domain-probe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := server.NewServiceWithOptions(hookOrch, st, "boot-domain-probe", server.WithDomainProbeTimeout(600*time.Millisecond))
+	authSvc := auth.New(st)
+	tok, _, err := authSvc.CreateAPIToken(t.Context(), "probe-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewTLSServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
+	})
+
+	reqUnauth, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/operations/op-none/domain-ready", strings.NewReader(`{"ready":true}`))
+	reqUnauth.Header.Set("Content-Type", "application/json")
+	respUnauth, err := ts.Client().Do(reqUnauth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated domain-ready = %d, want 401", respUnauth.StatusCode)
+	}
+
+	var apiErr struct{ Code string }
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/operations/op-none/domain-ready", server.DomainReadyRequest{Ready: true}, &apiErr); stCode != http.StatusNotFound {
+		t.Fatalf("unknown op domain-ready = %d, want 404", stCode)
+	}
+
+	baseSpec := server.ClusterDesiredSpec{
+		Ref:    "prod",
+		Engine: store.EngineSpec{Type: defs.Engine.Type, Version: defs.Engine.Version},
+		Domain: "first.example.com",
+	}
+	var op store.Operation
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:               baseSpec,
+		Source:             model.AppSourceCLI,
+		WaitForDomainProbe: true,
+	}, &op); stCode != http.StatusAccepted {
+		t.Fatalf("ApplyCluster(WaitForDomainProbe) = %d, want 202", stCode)
+	}
+
+	waitForOperationStage(t, ts, tok, op.ID, "domain_wait", "running")
+	if orch.ConsoleHost() != "console.first.example.com" {
+		t.Fatalf("console host while waiting = %q, want console.first.example.com", orch.ConsoleHost())
+	}
+
+	var lockErr struct{ Code string }
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:   baseSpec,
+		Source: model.AppSourceCLI,
+	}, &lockErr); stCode != http.StatusConflict || lockErr.Code != "lock_held" {
+		t.Fatalf("contender during domain_wait = %d %+v, want 409 lock_held", stCode, lockErr)
+	}
+
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/operations/"+op.ID+"/domain-ready", server.DomainReadyRequest{Ready: true}, nil); stCode != http.StatusOK {
+		t.Fatalf("domain-ready(true) = %d, want 200", stCode)
+	}
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/operations/"+op.ID+"/domain-ready", server.DomainReadyRequest{Ready: true}, &apiErr); stCode != http.StatusNotFound {
+		t.Fatalf("duplicate domain-ready = %d, want 404", stCode)
+	}
+	evs := collectSSEEvents(t, ts, tok, op.ID)
+	if evs[len(evs)-1].Type != "done" {
+		t.Fatalf("domain-ready(true) op ended with %+v, want done", evs[len(evs)-1])
+	}
+	if live, err := orch.ClusterState(t.Context()); err != nil || live.Domain != "first.example.com" {
+		t.Fatalf("live domain = %q (err=%v), want first.example.com", live.Domain, err)
+	}
+
+	var plan2 server.ClusterPlanResponse
+	spec2 := baseSpec
+	spec2.Domain = "second.example.com"
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: spec2}, &plan2); stCode != http.StatusOK {
+		t.Fatalf("plan2 = %d", stCode)
+	}
+	var op2 store.Operation
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    spec2,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: plan2.ClusterRevision,
+		WaitForDomainProbe:      true,
+	}, &op2); stCode != http.StatusAccepted {
+		t.Fatalf("apply2 = %d", stCode)
+	}
+	waitForOperationStage(t, ts, tok, op2.ID, "domain_wait", "running")
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/operations/"+op2.ID+"/domain-ready", server.DomainReadyRequest{
+		Ready: false,
+		Error: "\x1b[31mthe console doesn't answer\n\x00\u009b31mat second",
+	}, nil); stCode != http.StatusOK {
+		t.Fatalf("domain-ready(false) = %d, want 200", stCode)
+	}
+	evs2 := collectSSEEvents(t, ts, tok, op2.ID)
+	lastEv2 := evs2[len(evs2)-1]
+	if lastEv2.Type != "error" {
+		t.Fatalf("domain-ready(false) ended with %+v, want error", lastEv2)
+	}
+	var errPayload2 struct{ Error string }
+	if err := json.Unmarshal([]byte(lastEv2.PayloadJSON), &errPayload2); err != nil {
+		t.Fatalf("unmarshal error payload: %v", err)
+	}
+	if errPayload2.Error != "the console doesn't answer at second" {
+		t.Fatalf("sanitized domain probe error = %q, want %q", errPayload2.Error, "the console doesn't answer at second")
+	}
+	if orch.ConsoleHost() != "console.first.example.com" {
+		t.Fatalf("console host after ready=false rollback = %q, want console.first.example.com", orch.ConsoleHost())
+	}
+	if rec, err := st.GetClusterState(t.Context()); err != nil || rec.Domain != "first.example.com" {
+		t.Fatalf("sqlite domain after rollback = %q (err=%v), want first.example.com", rec.Domain, err)
+	}
+
+	var op3 store.Operation
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    spec2,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: plan2.ClusterRevision,
+		WaitForDomainProbe:      true,
+	}, &op3); stCode != http.StatusAccepted {
+		t.Fatalf("apply3 (timeout) = %d", stCode)
+	}
+	evs3 := collectSSEEvents(t, ts, tok, op3.ID)
+	if evs3[len(evs3)-1].Type != "error" {
+		t.Fatalf("timeout op ended with %+v, want error", evs3[len(evs3)-1])
+	}
+	if orch.ConsoleHost() != "console.first.example.com" {
+		t.Fatalf("console host after timeout rollback = %q, want console.first.example.com", orch.ConsoleHost())
+	}
+
+	var failedOnce atomic.Bool
+	hookOrch.mu.Lock()
+	hookOrch.defaultHostCalls = nil
+	hookOrch.onServeDefaultHosts = func(ctx context.Context, domain string) error {
+		if failedOnce.CompareAndSwap(false, true) {
+			return errors.New("quota exceeded on app routes")
+		}
+		return orch.ServeDefaultHostsUnder(ctx, domain)
+	}
+	hookOrch.mu.Unlock()
+
+	var op4 store.Operation
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    spec2,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: plan2.ClusterRevision,
+	}, &op4); stCode != http.StatusAccepted {
+		t.Fatalf("apply4 = %d", stCode)
+	}
+	evs4 := collectSSEEvents(t, ts, tok, op4.ID)
+	hookOrch.mu.Lock()
+	hookOrch.onServeDefaultHosts = nil
+	hookOrch.mu.Unlock()
+	if evs4[len(evs4)-1].Type != "error" {
+		t.Fatalf("ServeDefaultHostsUnder failure ended with %+v, want error", evs4[len(evs4)-1])
+	}
+	if orch.ConsoleHost() != "console.first.example.com" {
+		t.Fatalf("console host after default-hosts rollback = %q, want console.first.example.com", orch.ConsoleHost())
+	}
+	wantCalls := []string{"second.example.com", "first.example.com"}
+	if got := hookOrch.DefaultHostCalls(); !slices.Equal(got, wantCalls) {
+		t.Fatalf("ServeDefaultHostsUnder calls = %v, want %v", got, wantCalls)
+	}
+	sawDefaultRollbackDone := false
+	for _, ev := range evs4 {
+		if ev.Type == "stage" && strings.Contains(ev.PayloadJSON, `"domain_default_hosts_rollback"`) && strings.Contains(ev.PayloadJSON, `"done"`) {
+			sawDefaultRollbackDone = true
+			break
+		}
+	}
+	if !sawDefaultRollbackDone {
+		t.Fatalf("expected domain_default_hosts_rollback=done stage in events: %+v", evs4)
+	}
+}
+
+func TestDomainProbeReadyPartitionsRaceSplitBrainAndEarlyCancel(t *testing.T) {
+	t.Parallel()
+	defs := defaults.Load()
+	orch := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			MetricsServer:    true,
+			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+		},
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+		PublicAddress:  netip.MustParseAddr("192.0.2.10"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	hookOrch := &domainHookCluster{Cluster: orch}
+	st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "domain-probe-edges.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := server.NewServiceWithOptions(hookOrch, st, "boot-domain-edges", server.WithDomainProbeTimeout(5*time.Second))
+	authSvc := auth.New(st)
+	tok, _, err := authSvc.CreateAPIToken(t.Context(), "domain-probe-edges", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewTLSServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
+	})
+
+	for _, tc := range []struct {
+		name     string
+		path     string
+		body     string
+		wantCode int
+	}{
+		{name: "missing ready field", path: "/api/v1/operations/op-1/domain-ready", body: `{}`, wantCode: http.StatusBadRequest},
+		{name: "unknown field", path: "/api/v1/operations/op-1/domain-ready", body: `{"ready":true,"extra":1}`, wantCode: http.StatusBadRequest},
+		{name: "malformed json", path: "/api/v1/operations/op-1/domain-ready", body: `{`, wantCode: http.StatusBadRequest},
+		{name: "whitespace id", path: "/api/v1/operations/%20%20/domain-ready", body: `{"ready":true}`, wantCode: http.StatusBadRequest},
+		{name: "oversized body", path: "/api/v1/operations/op-1/domain-ready", body: `{"ready":false,"error":"` + strings.Repeat("a", 70*1024) + `"}`, wantCode: http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.wantCode {
+				t.Errorf("%s: status = %d, want %d", tc.name, resp.StatusCode, tc.wantCode)
+			}
+		})
+	}
+
+	spec := server.ClusterDesiredSpec{
+		Ref:    "prod",
+		Engine: store.EngineSpec{Type: defs.Engine.Type, Version: defs.Engine.Version},
+		Domain: "race.example.com",
+	}
+	var opRace store.Operation
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:               spec,
+		Source:             model.AppSourceCLI,
+		WaitForDomainProbe: true,
+	}, &opRace); stCode != http.StatusAccepted {
+		t.Fatalf("apply race = %d", stCode)
+	}
+	waitForOperationStage(t, ts, tok, opRace.ID, "domain_wait", "running")
+
+	const callers = 12
+	var okCount, notFoundCount atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/operations/"+opRace.ID+"/domain-ready", server.DomainReadyRequest{Ready: true}, nil)
+			if code == http.StatusOK {
+				okCount.Add(1)
+			} else if code == http.StatusNotFound {
+				notFoundCount.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if okCount.Load() != 1 || notFoundCount.Load() != callers-1 {
+		t.Fatalf("concurrent domain-ready: 200=%d 404=%d, want 1 and %d", okCount.Load(), notFoundCount.Load(), callers-1)
+	}
+	evsRace := collectSSEEvents(t, ts, tok, opRace.ID)
+	if evsRace[len(evsRace)-1].Type != "done" {
+		t.Fatalf("race op ended with %+v, want done", evsRace[len(evsRace)-1])
+	}
+
+	if err := orch.ServeConsoleAt(t.Context(), "console.broken.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	var planSB server.ClusterPlanResponse
+	specSB := spec
+	specSB.Domain = "broken.example.com"
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{Spec: specSB}, &planSB); stCode != http.StatusOK {
+		t.Fatalf("plan split-brain = %d", stCode)
+	}
+	var failedSB atomic.Bool
+	hookOrch.mu.Lock()
+	hookOrch.defaultHostCalls = nil
+	hookOrch.onServeDefaultHosts = func(ctx context.Context, domain string) error {
+		if failedSB.CompareAndSwap(false, true) {
+			return errors.New("default host failed in split-brain")
+		}
+		return orch.ServeDefaultHostsUnder(ctx, domain)
+	}
+	hookOrch.mu.Unlock()
+
+	var opSB store.Operation
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    specSB,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: planSB.ClusterRevision,
+		WaitForDomainProbe:      true,
+	}, &opSB); stCode != http.StatusAccepted {
+		t.Fatalf("apply split-brain = %d", stCode)
+	}
+	waitForOperationStage(t, ts, tok, opSB.ID, "domain_wait", "running")
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/operations/"+opSB.ID+"/domain-ready", server.DomainReadyRequest{Ready: true}, nil); stCode != http.StatusOK {
+		t.Fatalf("split-brain domain-ready = %d, want 200", stCode)
+	}
+	evsSB := collectSSEEvents(t, ts, tok, opSB.ID)
+	hookOrch.mu.Lock()
+	hookOrch.onServeDefaultHosts = nil
+	hookOrch.mu.Unlock()
+	if evsSB[len(evsSB)-1].Type != "error" {
+		t.Fatalf("split-brain op ended with %+v, want error", evsSB[len(evsSB)-1])
+	}
+	if orch.ConsoleHost() != "console.race.example.com" {
+		t.Fatalf("split-brain rollback console host = %q, want console.race.example.com", orch.ConsoleHost())
+	}
+	wantSBCalls := []string{"broken.example.com", "race.example.com"}
+	if got := hookOrch.DefaultHostCalls(); !slices.Equal(got, wantSBCalls) {
+		t.Fatalf("split-brain ServeDefaultHostsUnder calls = %v, want %v", got, wantSBCalls)
+	}
+
+	inServeConsole := make(chan struct{})
+	releaseServeConsole := make(chan struct{})
+	var blockedOnce atomic.Bool
+	hookOrch.mu.Lock()
+	hookOrch.onServeConsole = func(ctx context.Context, host string) error {
+		if blockedOnce.CompareAndSwap(false, true) {
+			close(inServeConsole)
+			<-releaseServeConsole
+		}
+		return orch.ServeConsoleAt(ctx, host)
+	}
+	hookOrch.mu.Unlock()
+
+	var opEarly store.Operation
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    specSB,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: planSB.ClusterRevision,
+		WaitForDomainProbe:      true,
+	}, &opEarly); stCode != http.StatusAccepted {
+		t.Fatalf("apply early cancel = %d", stCode)
+	}
+	<-inServeConsole
+	if stCode := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/operations/"+opEarly.ID+"/domain-ready", server.DomainReadyRequest{
+		Ready: false,
+		Error: "early user interrupt",
+	}, nil); stCode != http.StatusOK {
+		t.Fatalf("early domain-ready(false) = %d, want 200", stCode)
+	}
+	close(releaseServeConsole)
+	evsEarly := collectSSEEvents(t, ts, tok, opEarly.ID)
+	hookOrch.mu.Lock()
+	hookOrch.onServeConsole = nil
+	hookOrch.mu.Unlock()
+	if evsEarly[len(evsEarly)-1].Type != "error" || !strings.Contains(evsEarly[len(evsEarly)-1].PayloadJSON, "early user interrupt") {
+		t.Fatalf("early cancel ended with %+v, want error containing early user interrupt", evsEarly[len(evsEarly)-1])
+	}
+	if orch.ConsoleHost() != "console.race.example.com" {
+		t.Fatalf("console host after early cancel = %q, want console.race.example.com", orch.ConsoleHost())
+	}
+}
+
+func FuzzOperationDomainReadyAPI(f *testing.F) {
+	f.Add("op-1", []byte(`{"ready":true}`))
+	f.Add("op-1", []byte(`{"ready":false,"error":"\u001b[31mboom\u009b0m"}`))
+	f.Add("op-1", []byte(`{}`))
+	f.Add("op-1", []byte(`{`))
+
+	_, _, ts, tok := newClusterTestServer(f)
+	f.Fuzz(func(t *testing.T, opID string, body []byte) {
+		if strings.ContainsAny(opID, "/\\?#\r\n") {
+			return
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/operations/"+opID+"/domain-ready", strings.NewReader(string(body)))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			t.Fatalf("POST domain-ready returned %d for id=%q body=%q", resp.StatusCode, opID, string(body))
+		}
+	})
 }
 
 func FuzzClusterPlanAPI(f *testing.F) {

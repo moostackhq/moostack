@@ -126,6 +126,7 @@ const (
 	featureLabel        = "moostack.dev/feature"
 	storageLabel        = "moostack.dev/storage"
 	storageBackendLabel = "moostack.dev/storage-backend"
+	buildIDLabel        = "moostack.dev/build-id"
 )
 
 const (

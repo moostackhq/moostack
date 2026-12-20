@@ -361,7 +361,7 @@ func systemLabelsString(part string) map[string]string {
 
 func buildJobLabels(buildID string) map[string]string {
 	m := systemLabelsString(partBuilds)
-	m["moostack.dev/build-id"] = buildID
+	m[buildIDLabel] = buildID
 	return m
 }
 

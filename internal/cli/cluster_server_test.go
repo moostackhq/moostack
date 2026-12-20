@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +25,7 @@ import (
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
+	"github.com/moostackhq/moostack/internal/dnslookup"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
@@ -26,6 +33,7 @@ import (
 	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/store"
 	"github.com/moostackhq/moostack/internal/store/sqlite"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
 func TestClusterExportAndApplyServerRoundTripDirectAndSSH(t *testing.T) {
@@ -203,6 +211,12 @@ func TestClusterExportAndApplyServerRoundTripDirectAndSSH(t *testing.T) {
 			Stderr:    &stderr,
 			Root:      filepath.Join(home, "clusters"),
 			Exit:      func(int) {},
+			Lookup: func(_ context.Context, host string) ([]netip.Addr, error) {
+				if host == "console.cli-updated.example.com" {
+					return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil
+				}
+				return nil, nil
+			},
 		}
 		err := New(env).Run(t.Context(), append([]string{"mooctl", "--server", ts.URL}, args...))
 		return stdout.String(), stderr.String(), err
@@ -431,6 +445,7 @@ func TestClusterExportAndApplyOverSSHWithConsoleEditsAndSecretConflict(t *testin
 		t.Fatalf("SSH round-trip stdout = %q (stderr=%q), want up to date", noOpOut, noOpErr)
 	}
 
+	c.dns["console.before-confirm.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
 	toctouYAML := strings.Replace(exportedOut, "console-ssh.example.com", "before-confirm.example.com", 1)
 	if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), []byte(toctouYAML), 0o644); err != nil {
 		t.Fatal(err)
@@ -466,4 +481,449 @@ func TestClusterExportAndApplyOverSSHWithConsoleEditsAndSecretConflict(t *testin
 	) {
 		t.Fatal("shouldUseServerClusterApply returned true when setting SSH target on a targetless node")
 	}
+}
+
+func TestServerClusterApplyDomainDNSWaitForLoginAndRollback(t *testing.T) {
+	t.Parallel()
+	c, home := prodWithANode(t)
+	delete(c.dns, "console.c1.example.com")
+
+	if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y")
+	if err == nil || !strings.Contains(err.Error(), "console.c1.example.com doesn't resolve") || !strings.Contains(err.Error(), "*.c1.example.com  A  192.0.2.10") {
+		t.Fatalf("unresolved domain err = %v\nstderr:\n%s", err, stderr)
+	}
+	if live, lerr := c.orch.ClusterState(t.Context()); lerr != nil || live.Domain != "" {
+		t.Fatalf("unresolved domain mutated live state: domain=%q err=%v", live.Domain, lerr)
+	}
+
+	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("198.51.100.77")}
+	_, dryStderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "--dry-run")
+	if err != nil {
+		t.Fatalf("dry-run with mismatch IP: %v\n%s", err, dryStderr)
+	}
+	for _, want := range []string{"Domain: none -> c1.example.com", "198.51.100.77", "do not match any node"} {
+		if !strings.Contains(dryStderr, want) {
+			t.Errorf("dry-run stderr missing %q:\n%s", want, dryStderr)
+		}
+	}
+
+	c.dns["console.c1.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
+	stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y")
+	if err != nil {
+		t.Fatalf("apply with resolved domain: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "Applied cluster prod") {
+		t.Errorf("stdout = %q, want Applied cluster prod", stdout)
+	}
+	for _, want := range []string{
+		"Looking up console.c1.example.com...",
+		"Adding the console's route at console.c1.example.com...",
+		"Waiting for https://console.c1.example.com/console/login to answer...",
+		"Serving the default hosts under c1.example.com...",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("apply stderr missing %q:\n%s", want, stderr)
+		}
+	}
+	if live, lerr := c.orch.ClusterState(t.Context()); lerr != nil || live.Domain != "c1.example.com" {
+		t.Fatalf("live domain after apply = %q (err=%v), want c1.example.com", live.Domain, lerr)
+	}
+
+	headBefore := headOf(t, home)
+	if err := prodDir(t, home).SetDomain("c2.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	unreachable := netip.MustParseAddr("192.0.2.99")
+	c.dns["console.c2.example.com"] = []netip.Addr{unreachable}
+	c.mu.Lock()
+	c.refuses[netip.AddrPortFrom(unreachable, 443).String()] = true
+	c.mu.Unlock()
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if c.orch.ConsoleHost() == "console.c2.example.com" {
+				time.Sleep(50 * time.Millisecond)
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+	_, rbStderr, err := runPlanCmd(t, cancelCtx, c, home, home, nil, "cluster", "apply", "-y")
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("apply with unreachable console err = %v, want context.Canceled\n%s", err, rbStderr)
+	}
+	if !strings.Contains(rbStderr, "Waiting for https://console.c2.example.com/console/login to answer...") {
+		t.Errorf("cancelled apply missing wait step:\n%s", rbStderr)
+	}
+	if !strings.Contains(rbStderr, "Moving the console's route back to console.c1.example.com...") {
+		t.Errorf("cancelled apply missing rollback step:\n%s", rbStderr)
+	}
+	if live, lerr := c.orch.ClusterState(t.Context()); lerr != nil || live.Domain != "c1.example.com" {
+		t.Fatalf("live domain after rollback = %q (err=%v), want c1.example.com", live.Domain, lerr)
+	}
+	if headOf(t, home) != headBefore {
+		t.Errorf("cancelled apply committed cluster.yaml: head=%s want %s", headOf(t, home), headBefore)
+	}
+
+	if err := prodDir(t, home).SetDomain(""); err != nil {
+		t.Fatal(err)
+	}
+	_, rmStderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y")
+	if err != nil {
+		t.Fatalf("domain removal apply: %v\n%s", err, rmStderr)
+	}
+	for _, want := range []string{
+		"Removing the console's route at console.c1.example.com...",
+		"Removing the default hosts...",
+	} {
+		if !strings.Contains(rmStderr, want) {
+			t.Errorf("domain removal stderr missing %q:\n%s", want, rmStderr)
+		}
+	}
+	if strings.Contains(rmStderr, "Looking up") || strings.Contains(rmStderr, "Waiting for https://") {
+		t.Errorf("domain removal unexpectedly ran DNS lookup or wait:\n%s", rmStderr)
+	}
+	if live, lerr := c.orch.ClusterState(t.Context()); lerr != nil || live.Domain != "" {
+		t.Fatalf("live domain after removal = %q (err=%v), want empty", live.Domain, lerr)
+	}
+}
+
+func TestFormatServerClusterPlanWithResolvedAndNodesFromStatus(t *testing.T) {
+	t.Parallel()
+
+	nodes := nodesFromStatus(
+		[]model.NodeState{{Name: "n1", ControlPlane: true, Address: "fe80::1%eth0"}},
+		[]store.NodeRecord{
+			{Name: "n1", ControlPlane: true, PrivateAddress: "10.0.0.1", PublicAddress: "192.0.2.10"},
+			{Name: "n2", ControlPlane: false, PrivateAddress: "10.0.0.2", PublicAddress: "2001:db8::2%en0"},
+		},
+	)
+	if len(nodes) != 2 || nodes[0].PrivateAddress != netip.MustParseAddr("fe80::1") || nodes[0].PublicAddress != netip.MustParseAddr("192.0.2.10") {
+		t.Fatalf("nodesFromStatus[0] = %+v", nodes)
+	}
+	if nodes[1].PublicAddress != netip.MustParseAddr("2001:db8::2") {
+		t.Fatalf("nodesFromStatus[1] = %+v", nodes[1])
+	}
+
+	resolved := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	cases := []struct {
+		name string
+		from string
+		to   string
+		warn string
+		want []string
+	}{
+		{
+			name: "add",
+			to:   "c1.example.com",
+			warn: "resolved IPs do not match any node's public or private address",
+			want: []string{
+				"Domain: none -> c1.example.com",
+				"Console URL: https://console.c1.example.com",
+				"192.0.2.10",
+				"Default hosts: routes with default_host served under *.c1.example.com",
+				"Warning: resolved IPs do not match any node's public or private address",
+			},
+		},
+		{
+			name: "change",
+			from: "c1.example.com",
+			to:   "c2.example.com",
+			want: []string{
+				"Domain: c1.example.com -> c2.example.com",
+				"Default hosts: moved from *.c1.example.com to *.c2.example.com",
+			},
+		},
+		{
+			name: "remove",
+			from: "c1.example.com",
+			want: []string{
+				"Domain: c1.example.com -> none",
+				"Console URL: removed (was https://console.c1.example.com)",
+				"Default hosts: removed (was *.c1.example.com)",
+			},
+		},
+		{
+			name: "unchanged",
+			from: "c1.example.com",
+			to:   "c1.example.com",
+			want: []string{
+				"Domain: c1.example.com",
+				"Default hosts: stay under *.c1.example.com",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := formatServerClusterPlanWithResolved(server.ClusterPlanResponse{
+				Ref:             "prod",
+				ClusterRevision: 3,
+				Domain:          &server.PlannedClusterDomain{From: tc.from, To: tc.to},
+			}, resolved, tc.warn, false)
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("%s plan missing %q:\n%s", tc.name, w, out)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamClusterApplyDomainProbeResilience(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries transient 503 on ReportDomainReady", func(t *testing.T) {
+		var attempts atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) <= 2 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"code":"unavailable","error":"reloading"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer ts.Close()
+
+		pin := apiclient.CertFingerprint(ts.Certificate())
+		client, err := apiclient.NewDirect(ts.URL, "tok", pin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reportDomainReadyWithRetry(t.Context(), client, "op-retry", server.DomainReadyRequest{Ready: true}); err != nil {
+			t.Fatalf("reportDomainReadyWithRetry = %v, want nil", err)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts.Load())
+		}
+	})
+
+	t.Run("early cancel before domain_wait notifies server and streams rollback", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			gotReqs     []server.DomainReadyRequest
+			readyNotif  = make(chan struct{}, 1)
+			sseConnected = make(chan struct{}, 1)
+		)
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/domain-ready"):
+				var req server.DomainReadyRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				gotReqs = append(gotReqs, req)
+				mu.Unlock()
+				select {
+				case readyNotif <- struct{}{}:
+				default:
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
+				w.Header().Set("Content-Type", "text/event-stream")
+				fl := w.(http.Flusher)
+				fmt.Fprint(w, "id: 1\nevent: stage\ndata: {\"name\":\"domain\",\"target\":\"c2.example.com\",\"status\":\"running\"}\n\n")
+				fl.Flush()
+				select {
+				case sseConnected <- struct{}{}:
+				default:
+				}
+				select {
+				case <-readyNotif:
+					fmt.Fprint(w, "id: 2\nevent: stage\ndata: {\"name\":\"domain_rollback\",\"target\":\"console.c1.example.com\",\"status\":\"running\"}\n\n")
+					fmt.Fprint(w, "id: 3\nevent: stage\ndata: {\"name\":\"domain_rollback\",\"target\":\"console.c1.example.com\",\"status\":\"done\"}\n\n")
+					fmt.Fprint(w, "id: 4\nevent: error\ndata: {\"error\":\"context canceled\"}\n\n")
+					fl.Flush()
+				case <-r.Context().Done():
+				}
+			}
+		}))
+		defer ts.Close()
+
+		pin := apiclient.CertFingerprint(ts.Certificate())
+		client, err := apiclient.NewDirect(ts.URL, "tok", pin)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			<-sseConnected
+			cancel()
+		}()
+
+		var stderr bytes.Buffer
+		r := tui.New(&stderr, tui.Options{})
+		defer r.Close()
+		probe := &sshDomainProbe{host: "console.c2.example.com", resolved: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}
+		err = streamClusterApplyOperation(ctx, client, "op-early", r, nil, probe, "c1.example.com", "c2.example.com")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("early cancel err = %v, want context.Canceled", err)
+		}
+		mu.Lock()
+		reqs := append([]server.DomainReadyRequest(nil), gotReqs...)
+		mu.Unlock()
+		if len(reqs) != 1 || reqs[0].Ready {
+			t.Fatalf("early cancel domain-ready requests = %+v, want single Ready=false", reqs)
+		}
+	})
+
+	t.Run("SSE error during domain_wait does not send ReportDomainReady(false)", func(t *testing.T) {
+		var domainReadyHits atomic.Int32
+		var sseHits atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/domain-ready"):
+				domainReadyHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
+				if sseHits.Add(1) == 1 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fl := w.(http.Flusher)
+					fmt.Fprint(w, "id: 1\nevent: stage\ndata: {\"name\":\"domain_wait\",\"target\":\"console.c2.example.com\",\"status\":\"running\"}\n\n")
+					fl.Flush()
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"forbidden","error":"stream closed"}`))
+			}
+		}))
+		defer ts.Close()
+
+		pin := apiclient.CertFingerprint(ts.Certificate())
+		client, err := apiclient.NewDirect(ts.URL, "tok", pin)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		unreachable := netip.MustParseAddr("192.0.2.99")
+		var stderr bytes.Buffer
+		r := tui.New(&stderr, tui.Options{})
+		defer r.Close()
+		probe := &sshDomainProbe{
+			cp:       cliClusterHost{r: &stubRemote{}},
+			host:     "console.c2.example.com",
+			resolved: []netip.Addr{unreachable},
+		}
+		err = streamClusterApplyOperation(t.Context(), client, "op-sse-err", r, nil, probe, "c1.example.com", "c2.example.com")
+		if err == nil {
+			t.Fatal("expected SSE error, got nil")
+		}
+		if domainReadyHits.Load() != 0 {
+			t.Fatalf("SSE error triggered %d ReportDomainReady calls, want 0", domainReadyHits.Load())
+		}
+	})
+
+	t.Run("direct HTTPS enforces DNS lookup and warning without duplicate post-apply warning", func(t *testing.T) {
+		defs := defaults.Load()
+		orch := &orchestratortest.Fake{
+			Supported: &orchestrator.Capabilities{
+				MetricsServer:    true,
+				StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+			},
+		}
+		if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+			Name:           "node1",
+			ControlPlane:   true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+			PublicAddress:  netip.MustParseAddr("192.0.2.10"),
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "direct-dns.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		svc := server.NewService(orch, st)
+		authSvc := auth.New(st)
+		tok, _, err := authSvc.CreateAPIToken(t.Context(), "direct-dns", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := server.New(svc, authSvc)
+		ts := httptest.NewTLSServer(srv)
+		t.Cleanup(func() {
+			ts.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		})
+
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config", "moostack")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pin := apiclient.CertFingerprint(ts.Certificate())
+		credData, err := json.Marshal(apiclient.Credentials{
+			Active: ts.URL,
+			Servers: map[string]apiclient.ServerAuth{
+				ts.URL: {URL: ts.URL, Token: tok, CertPin: pin},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "servers.json"), credData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		clusterFile := filepath.Join(t.TempDir(), "cluster.yaml")
+		if err := os.WriteFile(clusterFile, []byte(fmt.Sprintf(
+			"version: \"1.0\"\nref: prod\ndomain: direct.example.com\nengine:\n  type: %s\n  version: %s\n",
+			defs.Engine.Type, defs.Engine.Version,
+		)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		dns := map[string][]netip.Addr{}
+		runDirect := func(args ...string) (string, string, error) {
+			var out, errBuf bytes.Buffer
+			env := Env{
+				Home:      home,
+				ConfigDir: cfgDir,
+				Dir:       home,
+				Stdin:     strings.NewReader(""),
+				Stdout:    &out,
+				Stderr:    &errBuf,
+				Lookup: func(_ context.Context, host string) ([]netip.Addr, error) {
+					if addrs, ok := dns[host]; ok {
+						return addrs, nil
+					}
+					return nil, dnslookup.ErrNotFound
+				},
+			}
+			err := New(env).Run(t.Context(), append([]string{"mooctl", "--server", ts.URL}, args...))
+			return out.String(), errBuf.String(), err
+		}
+
+		if _, stderr, err := runDirect("cluster", "apply", "-f", clusterFile, "-y"); err == nil || !strings.Contains(err.Error(), "console.direct.example.com doesn't resolve") {
+			t.Fatalf("direct HTTPS unresolved DNS = %v\n%s", err, stderr)
+		}
+
+		dns["console.direct.example.com"] = []netip.Addr{netip.MustParseAddr("198.51.100.88")}
+		stdout, stderr, err := runDirect("cluster", "apply", "-f", clusterFile, "-y")
+		if err != nil {
+			t.Fatalf("direct HTTPS mismatch apply: %v\n%s", err, stderr)
+		}
+		if !strings.Contains(stdout, "Applied cluster prod") {
+			t.Errorf("direct HTTPS stdout = %q, want Applied cluster prod", stdout)
+		}
+		if got := strings.Count(stderr, "do not match any node"); got != 1 {
+			t.Errorf("DNS mismatch warning appeared %d times in stderr, want 1:\n%s", got, stderr)
+		}
+	})
 }

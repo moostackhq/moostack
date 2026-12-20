@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/moostackhq/moostack/internal/builder"
 	"github.com/moostackhq/moostack/internal/model"
@@ -73,19 +75,35 @@ func WithBuilderEndpoint(fn func() string) ServiceOption {
 	}
 }
 
+func WithDomainProbeTimeout(d time.Duration) ServiceOption {
+	return func(s *Service) {
+		if d > 0 {
+			s.domainProbeTimeout = d
+		}
+	}
+}
+
+type domainProbeOutcome struct {
+	ready  bool
+	errMsg string
+}
+
 // Service operates apps, reads cluster state, streams app logs and exec
 // sessions, and manages cluster metadata.
 type Service struct {
-	cluster         Cluster
-	store           store.Store
-	ops             *operations.Manager
-	bootID          string
-	registry        RegistryClient
-	builder         *builder.Manager
-	builderEndpoint func() string
-	joinMu          sync.Mutex
-	joinOpMu        sync.Mutex
-	ephemeralJoins  map[string]ephemeralJoin
+	cluster            Cluster
+	store              store.Store
+	ops                *operations.Manager
+	bootID             string
+	registry           RegistryClient
+	builder            *builder.Manager
+	builderEndpoint    func() string
+	joinMu             sync.Mutex
+	joinOpMu           sync.Mutex
+	ephemeralJoins     map[string]ephemeralJoin
+	domainWaitsMu      sync.Mutex
+	domainWaits        map[string]chan domainProbeOutcome
+	domainProbeTimeout time.Duration
 }
 
 var _ orchestrator.Reader = (*Service)(nil)
@@ -352,6 +370,87 @@ func (s *Service) App(ctx context.Context, ref model.AppRef) (AppDetailResponse,
 
 func (s *Service) Running(ctx context.Context) ([]model.Running, error) {
 	return s.cluster.Running(ctx)
+}
+
+const (
+	defaultDomainProbeTimeout = 2*time.Minute + 30*time.Second
+	maxDomainProbeErrBytes    = 512
+)
+
+func (s *Service) registerDomainWait(opID string) chan domainProbeOutcome {
+	ch := make(chan domainProbeOutcome, 1)
+	s.domainWaitsMu.Lock()
+	if s.domainWaits == nil {
+		s.domainWaits = map[string]chan domainProbeOutcome{}
+	}
+	s.domainWaits[opID] = ch
+	s.domainWaitsMu.Unlock()
+	return ch
+}
+
+func (s *Service) unregisterDomainWait(opID string, ch chan domainProbeOutcome) {
+	s.domainWaitsMu.Lock()
+	if cur, ok := s.domainWaits[opID]; ok && cur == ch {
+		delete(s.domainWaits, opID)
+	}
+	s.domainWaitsMu.Unlock()
+}
+
+func (s *Service) DomainProbeReady(_ context.Context, opID string, ready bool, errMsg string) error {
+	if strings.TrimSpace(opID) == "" {
+		return errors.New("operation id is required")
+	}
+	s.domainWaitsMu.Lock()
+	ch, ok := s.domainWaits[opID]
+	if ok {
+		delete(s.domainWaits, opID)
+	}
+	s.domainWaitsMu.Unlock()
+	if !ok {
+		return store.ErrNotFound
+	}
+	clean := sanitizeDomainProbeError(errMsg)
+	ch <- domainProbeOutcome{ready: ready, errMsg: clean}
+	return nil
+}
+
+func sanitizeDomainProbeError(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxDomainProbeErrBytes))
+	inCSI := false
+	for i := 0; i < len(trimmed); {
+		r, size := utf8.DecodeRuneInString(trimmed[i:])
+		i += size
+		if inCSI {
+			if r >= 0x40 && r <= 0x7e {
+				inCSI = false
+			}
+			continue
+		}
+		if r == 0x1b {
+			if i < len(trimmed) && trimmed[i] == '[' {
+				i++
+				inCSI = true
+			}
+			continue
+		}
+		if r == 0x9b {
+			inCSI = true
+			continue
+		}
+		if r == '\n' || r == '\r' || r == '\t' || r == '\v' || r == '\f' {
+			r = ' '
+		} else if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			continue
+		}
+		n := utf8.RuneLen(r)
+		if b.Len()+n > maxDomainProbeErrBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (s *Service) ContainerLogs(ctx context.Context, id string, o orchestrator.LogOptions, w io.Writer) error {

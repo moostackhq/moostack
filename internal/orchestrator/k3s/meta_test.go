@@ -37,6 +37,8 @@ var allowlistedUpstreamNames = map[string]bool{
 	"RoleBinding/moostack-server-kube-system":                 true,
 	"Role/moostack-server-self":                               true,
 	"RoleBinding/moostack-server-self":                        true,
+	"Role/moostack-server-builds":                             true,
+	"RoleBinding/moostack-server-builds":                      true,
 	"ClusterRoleBinding/system:metrics-server":                true,
 }
 
@@ -103,6 +105,7 @@ var allowedSystemPartNames = map[string]bool{
 	"cert-manager":   true,
 	"metrics-server": true,
 	"hcloud-csi":     true,
+	"builds":         true,
 }
 
 var allowedAnnotationKeys = map[string]bool{
@@ -177,7 +180,7 @@ func checkObjectName(t *testing.T, o *unstructured.Unstructured) {
 		t.Errorf("%s name %q is not pure lowercase kebab-case", kind, name)
 	}
 	if strings.HasPrefix(name, "moostack-") &&
-		!(kind == "Namespace" && name == "moostack-system") &&
+		!(kind == "Namespace" && (name == "moostack-system" || name == "moostack-builds")) &&
 		kind != "ValidatingAdmissionPolicy" &&
 		kind != "ValidatingAdmissionPolicyBinding" {
 		t.Errorf("%s name %q repeats product prefix moostack-", kind, name)

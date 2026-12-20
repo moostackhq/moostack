@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/store"
@@ -28,6 +30,14 @@ func (c *Client) PlanCluster(ctx context.Context, req server.ClusterPlanRequest)
 
 func (c *Client) ApplyCluster(ctx context.Context, req server.ClusterApplyRequest) (store.Operation, bool, error) {
 	return c.doMutationJSON(ctx, http.MethodPost, "/api/v1/cluster/apply", req)
+}
+
+func (c *Client) ReportDomainReady(ctx context.Context, opID string, req server.DomainReadyRequest) error {
+	opID = strings.TrimSpace(opID)
+	if opID == "" || opID == "." || opID == ".." || strings.ContainsAny(opID, "/\\") {
+		return fmt.Errorf("invalid operation id %q", opID)
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/operations/"+url.PathEscape(opID)+"/domain-ready", req, nil)
 }
 
 func (c *Client) ExportCluster(ctx context.Context) ([]byte, error) {
@@ -55,6 +65,9 @@ func (c *Client) ExportCluster(ctx context.Context) ([]byte, error) {
 			return nil, context.Cause(ctx)
 		}
 		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 	if len(data) > maxExportBytes {
 		return nil, fmt.Errorf("exported cluster.yaml exceeds maximum size of %d bytes", maxExportBytes)

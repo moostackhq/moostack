@@ -1114,6 +1114,7 @@ func TestConfirmPlanPartitionsAndFlagBoundaries(t *testing.T) {
 			t.Error("-y opened terminal when it should skip prompting")
 		}
 
+		c.dns["console.c2.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
 		if err := prodDir(t, home).SetDomain("c2.example.com"); err != nil {
 			t.Fatal(err)
 		}
