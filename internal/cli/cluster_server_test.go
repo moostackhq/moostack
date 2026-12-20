@@ -16,6 +16,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/auth"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/model"
@@ -341,10 +342,7 @@ func TestClusterExportAndApplyOverSSHWithConsoleEditsAndSecretConflict(t *testin
 
 	const tok1 = "hc_local_old_token_1111"
 	const tok2 = "hc_console_rotated_2222"
-	if _, stderr, err := runStorageCmd(t, c, home, strings.NewReader(tok1+"\n"), nil, "--key", key,
-		"cluster", "storage", "set", "hetzner", "--token-stdin", "-y"); err != nil {
-		t.Fatalf("initial storage set: %v\n%s", err, stderr)
-	}
+	enableHetznerStorage(t, c, home, key, tok1)
 
 	d, err := clusterdir.Open(dir)
 	if err != nil {
@@ -459,9 +457,9 @@ func TestClusterExportAndApplyOverSSHWithConsoleEditsAndSecretConflict(t *testin
 			Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
 			Nodes:  map[string]clusterdir.DeclaredNode{"node2": {Target: "root@h2"}},
 		}},
-		clusterdir.State{
+		cluster.State{
 			Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
-			Nodes:  []clusterdir.Node{{Name: "node2", Target: ""}},
+			Nodes:  []cluster.Node{{Name: "node2", Target: ""}},
 		},
 		true,
 		&cli.Command{},

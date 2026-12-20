@@ -254,7 +254,7 @@ func (f *Fake) checkVolumesLocked(app model.App) ([]model.VolumeSpec, error) {
 				return nil, &model.ValidationError{
 					Field:   model.FieldVolumeStorage,
 					Target:  name,
-					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; enable it with mooctl cluster storage set %s", vs.Storage, vs.Storage),
+					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; configure it in cluster.yaml and run mooctl cluster apply, or enable it in the Console", vs.Storage),
 				}
 			}
 			return nil, &model.ValidationError{

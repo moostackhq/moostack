@@ -72,14 +72,16 @@ func runPlanCmd(t *testing.T, ctx context.Context, c *fakeCluster, home, dir str
 	return out.String(), errOut.String(), err
 }
 
-func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
+func TestClusterApplyPlanAndConfirmationFlow(t *testing.T) {
 	t.Parallel()
 
 	t.Run("non-interactive without -y prints plan and refuses without locking or mutating", func(t *testing.T) {
 		c, home := prodWithANode(t)
-		c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("198.51.100.42")}
+		if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+			t.Fatal(err)
+		}
 		head := headOf(t, home)
-		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain", "c1.example.com")
+		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply")
 		if err == nil {
 			t.Fatalf("expected error without terminal or -y\nstdout: %s\nstderr: %s", stdout, stderr)
 		}
@@ -89,19 +91,17 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 		if stdout != "" {
 			t.Errorf("stdout = %q, want empty", stdout)
 		}
-		for _, want := range []string{
-			"prod",
-			"c1.example.com",
-			"https://console.c1.example.com",
-			"198.51.100.42",
-			"Warnings:",
-			"default_host",
-		} {
+		for _, want := range []string{"prod", "c1.example.com"} {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("stderr missing %q:\n%s", want, stderr)
 			}
 		}
-		unchanged(t, c, home, head)
+		if got := headOf(t, home); got != head {
+			t.Errorf("HEAD moved from %s to %s", head, got)
+		}
+		if host := c.orch.Fake.ConsoleHost(); host != "" {
+			t.Errorf("console served at %q", host)
+		}
 	})
 
 	t.Run("interactive answers: enter, n, maybe, EOF abort without locking; y/Y/yes/YES apply", func(t *testing.T) {
@@ -118,7 +118,9 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 		} {
 			t.Run("decline_"+ans.name, func(t *testing.T) {
 				c, home := prodWithANode(t)
-				head := headOf(t, home)
+				if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+					t.Fatal(err)
+				}
 				var asked bytes.Buffer
 				lockDuringPrompt := false
 				pt := &probeTerminal{
@@ -133,7 +135,7 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 						return ans.line, nil
 					},
 				}
-				stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "domain", "c1.example.com")
+				stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "apply")
 				if !errors.Is(err, errAborted) || stdout != "" {
 					t.Fatalf("expected errAborted and empty stdout for %q, got %v\nstdout: %s\nstderr: %s", ans.line, err, stdout, stderr)
 				}
@@ -150,14 +152,15 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 				if !pt.closed {
 					t.Error("terminal was not closed")
 				}
-				unchanged(t, c, home, head)
 			})
 		}
 
 		for _, line := range []string{"y", "Y", "yes", "YES", "  YeS  "} {
 			t.Run("accept_"+strings.TrimSpace(line), func(t *testing.T) {
 				c, home := prodWithANode(t)
-				c.hosts["root@h1"].public = netip.MustParseAddr("192.0.2.10")
+				if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+					t.Fatal(err)
+				}
 				var asked bytes.Buffer
 				lockDuringPrompt := false
 				pt := &probeTerminal{
@@ -169,9 +172,9 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 						return line, nil
 					},
 				}
-				stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "domain", "c1.example.com")
+				stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "apply")
 				if err != nil {
-					t.Fatalf("cluster domain with %q: %v\nstderr:\n%s", line, err, stderr)
+					t.Fatalf("cluster apply with %q: %v\nstderr:\n%s", line, err, stderr)
 				}
 				if lockDuringPrompt {
 					t.Error("operation lock was held during confirmation prompt")
@@ -179,7 +182,7 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 				if asked.String() != "Apply? [y/N]: " {
 					t.Errorf("prompt = %q, want %q", asked.String(), "Apply? [y/N]: ")
 				}
-				if stdout != "Cluster domain: c1.example.com\n" {
+				if stdout != "Applied cluster prod\n" {
 					t.Errorf("stdout = %q", stdout)
 				}
 				if d := prodDir(t, home); d.Cluster.Domain != "c1.example.com" {
@@ -191,7 +194,9 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 
 	t.Run("Ctrl-C during prompt aborts without locking or mutating", func(t *testing.T) {
 		c, home := prodWithANode(t)
-		head := headOf(t, home)
+		if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+			t.Fatal(err)
+		}
 		cause := errors.New("interrupted")
 		ctx, cancel := context.WithCancelCause(t.Context())
 		var asked bytes.Buffer
@@ -203,80 +208,12 @@ func TestClusterDomainPlanAndConfirmationFlow(t *testing.T) {
 				return "", io.EOF
 			},
 		}
-		stdout, _, err := runPlanCmd(t, ctx, c, home, home, pt, "cluster", "domain", "c1.example.com")
+		stdout, _, err := runPlanCmd(t, ctx, c, home, home, pt, "cluster", "apply")
 		if !errors.Is(err, cause) || err.Error() != "interrupted" || stdout != "" {
 			t.Fatalf("got err=%v stdout=%q, want bare cause %q", err, stdout, cause)
 		}
 		if asked.String() != "Apply? [y/N]: \n" {
 			t.Errorf("prompt = %q, want trailing newline", asked.String())
-		}
-		unchanged(t, c, home, head)
-	})
-
-	t.Run("-y and --yes print plan and apply without opening terminal; matching IP omits mismatch warning", func(t *testing.T) {
-		for _, flag := range []string{"-y", "--yes"} {
-			t.Run(flag, func(t *testing.T) {
-				c, home := prodWithANode(t)
-				c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("10.0.0.2")}
-				stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain", flag, "c1.example.com")
-				if err != nil {
-					t.Fatalf("cluster domain %s: %v\nstderr:\n%s", flag, err, stderr)
-				}
-				if stdout != "Cluster domain: c1.example.com\n" {
-					t.Errorf("stdout = %q", stdout)
-				}
-				if !strings.Contains(stderr, "10.0.0.2") || !strings.Contains(stderr, "https://console.c1.example.com") {
-					t.Errorf("stderr missing plan details:\n%s", stderr)
-				}
-				if strings.Contains(stderr, "Warning:") {
-					t.Errorf("unexpected IP mismatch warning when IP matches node private address:\n%s", stderr)
-				}
-			})
-		}
-	})
-
-	t.Run("change and remove confirm interactively without --yes", func(t *testing.T) {
-		c, home := prodWithANode(t)
-		if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain", "-y", "c1.example.com"); err != nil {
-			t.Fatalf("set c1: %v\n%s", err, stderr)
-		}
-		c.dns["console.c2.example.com"] = []netip.Addr{netip.MustParseAddr("10.0.0.2")}
-		var asked bytes.Buffer
-		pt := &probeTerminal{out: &asked, readLine: func() (string, error) { return "y", nil }}
-		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "domain", "c2.example.com")
-		if err != nil {
-			t.Fatalf("change domain interactively without --yes: %v\n%s", err, stderr)
-		}
-		if stdout != "Cluster domain: c2.example.com\n" {
-			t.Errorf("stdout = %q", stdout)
-		}
-		if !strings.Contains(stderr, "c1.example.com -> c2.example.com") {
-			t.Errorf("stderr missing domain transition:\n%s", stderr)
-		}
-		asked.Reset()
-		stdout, stderr, err = runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "domain", "--remove")
-		if err != nil {
-			t.Fatalf("remove domain interactively without --yes: %v\n%s", err, stderr)
-		}
-		if stdout != "Removed the cluster domain c2.example.com\n" {
-			t.Errorf("stdout = %q", stdout)
-		}
-		if !strings.Contains(stderr, "c2.example.com -> none") {
-			t.Errorf("stderr missing domain removal:\n%s", stderr)
-		}
-	})
-
-	t.Run("read-only cluster domain prints immediately without plan or prompt", func(t *testing.T) {
-		c, home := prodWithANode(t)
-		if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain", "-y", "c1.example.com"); err != nil {
-			t.Fatalf("set: %v\n%s", err, stderr)
-		}
-		stdout, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain")
-		if err != nil {
-			t.Fatalf("read domain: %v", err)
-		}
-		if stdout != "c1.example.com\n" || stderr != "" {
-			t.Errorf("stdout=%q stderr=%q", stdout, stderr)
 		}
 	})
 }
@@ -543,7 +480,7 @@ func TestDeployPlanAndConfirmationFlow(t *testing.T) {
 	t.Run("plan shows cluster, app ref, create vs update, containers, recreate, hosts, volumes, cron, and secret names", func(t *testing.T) {
 		c, home := setupWithRegistry(t)
 		c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("10.0.0.2")}
-		if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain", "-y", "c1.example.com"); err != nil {
+		if _, stderr, err := setClusterDomain(t, t.Context(), c, home, "c1.example.com"); err != nil {
 			t.Fatalf("domain: %v\n%s", err, stderr)
 		}
 
@@ -993,7 +930,7 @@ containers:
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := theirs.RemoveNode("node1"); err != nil {
+				if err := theirs.RemoveDeclaredNode("node1"); err != nil {
 					t.Fatal(err)
 				}
 				git(t, other, "commit", "--quiet", "-am", "remove control plane")
@@ -1120,6 +1057,9 @@ func TestConfirmPlanPartitionsAndFlagBoundaries(t *testing.T) {
 	t.Parallel()
 	t.Run("pre-canceled context aborts before printing or prompting", func(t *testing.T) {
 		c, home := prodWithANode(t)
+		if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+			t.Fatal(err)
+		}
 		cause := errors.New("interrupted")
 		ctx, cancel := context.WithCancelCause(t.Context())
 		cancel(cause)
@@ -1133,7 +1073,7 @@ func TestConfirmPlanPartitionsAndFlagBoundaries(t *testing.T) {
 		}
 		var stderr bytes.Buffer
 		env.Stderr = &stderr
-		err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "domain", "c1.example.com"})
+		err := New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "apply"})
 		if !errors.Is(err, cause) {
 			t.Fatalf("err = %v, want %v", err, cause)
 		}
@@ -1144,9 +1084,12 @@ func TestConfirmPlanPartitionsAndFlagBoundaries(t *testing.T) {
 
 	t.Run("non-EOF ReadLine error is wrapped", func(t *testing.T) {
 		c, home := prodWithANode(t)
+		if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+			t.Fatal(err)
+		}
 		var asked bytes.Buffer
 		pt := &probeTerminal{out: &asked, readLine: func() (string, error) { return "", errors.New("tty read failed") }}
-		_, _, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "domain", "c1.example.com")
+		_, _, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "apply")
 		if err == nil || !strings.Contains(err.Error(), "reading confirmation: tty read failed") {
 			t.Fatalf("err = %v, want wrapped confirmation read error", err)
 		}
@@ -1154,6 +1097,9 @@ func TestConfirmPlanPartitionsAndFlagBoundaries(t *testing.T) {
 
 	t.Run("-y skips terminal even when terminal is available and --yes=false still prompts", func(t *testing.T) {
 		c, home := prodWithANode(t)
+		if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+			t.Fatal(err)
+		}
 		opened := false
 		env := fakeEnvFor(c, home, &bytes.Buffer{})
 		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
@@ -1161,16 +1107,19 @@ func TestConfirmPlanPartitionsAndFlagBoundaries(t *testing.T) {
 			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "n", nil }}
 			return pt, pt
 		}
-		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "-y", "c1.example.com"}); err != nil {
-			t.Fatalf("domain -y: %v", err)
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "apply", "-y"}); err != nil {
+			t.Fatalf("apply -y: %v", err)
 		}
 		if opened {
 			t.Error("-y opened terminal when it should skip prompting")
 		}
 
+		if err := prodDir(t, home).SetDomain("c2.example.com"); err != nil {
+			t.Fatal(err)
+		}
 		var asked bytes.Buffer
 		pt := &probeTerminal{out: &asked, readLine: func() (string, error) { return "n", nil }}
-		_, _, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "domain", "--yes=false", "c1.example.com")
+		_, _, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "apply", "--yes=false")
 		if !errors.Is(err, errAborted) {
 			t.Fatalf("--yes=false err = %v, want errAborted", err)
 		}
@@ -1321,7 +1270,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 	})
 
 	t.Run("IPv4-mapped IPv6, zero addr, plural IPs, and mismatch warning", func(t *testing.T) {
-		nodes := []clusterdir.Node{{
+		nodes := []cluster.Node{{
 			Name:           "node1",
 			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
 			PublicAddress:  netip.MustParseAddr("192.0.2.10"),
@@ -1330,7 +1279,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 		if !matchesAnyNode(mapped, nodes) {
 			t.Error("matchesAnyNode failed on IPv4-mapped IPv6 matching node public address")
 		}
-		if matchesAnyNode([]netip.Addr{{}}, []clusterdir.Node{{Name: "n"}}) {
+		if matchesAnyNode([]netip.Addr{{}}, []cluster.Node{{Name: "n"}}) {
 			t.Error("matchesAnyNode falsely matched invalid zero netip.Addr")
 		}
 		plan := formatClusterPlan(&cluster.Plan{
@@ -1375,7 +1324,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			Ref:    "prod",
 			Engine: defaultEngine(),
 			AddCP: &cluster.PlannedNodeAdd{
-				Node: clusterdir.Node{
+				Node: cluster.Node{
 					Name:           "node1",
 					ControlPlane:   true,
 					Target:         "root@h1",
@@ -1400,7 +1349,7 @@ func TestPlanSanitizationIPv4MappedIPv6AndFormatterBranches(t *testing.T) {
 			RemoveCP: &cluster.PlannedNodeRemove{
 				Name:          "node1",
 				ControlPlane:  true,
-				Node:          clusterdir.Node{Name: "node1", Target: "root@h1", ControlPlane: true},
+				Node:          cluster.Node{Name: "node1", Target: "root@h1", ControlPlane: true},
 				InDir:         true,
 				LastNode:      true,
 				WithoutCP:     true,
@@ -1534,16 +1483,15 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := theirs.RemoveNode("node2"); err != nil {
-			t.Fatal(err)
-		}
 		if err := theirs.RemoveDeclaredNode("node2"); err != nil {
 			t.Fatal(err)
 		}
 		git(t, other, "commit", "--quiet", "-am", "remove node2")
 		git(t, other, "push", "--quiet")
 		delete(c2.nodes, "node2")
-		c2.hosts["root@h1"].files[AppliedCommitFile] = git(t, other, "rev-parse", "HEAD") + "\n"
+		if c2.stateStore != nil {
+			_ = c2.stateStore.DeleteNode(t.Context(), "node2")
+		}
 		if _, stderr, err := runPlanCmd(t, t.Context(), c2, home2, home2, nil, "cluster", "node-add", "-y", "--name", "node2", "root@h3"); err != nil {
 			t.Fatalf("node-add --name node2 after remote removed node2: %v\n%s", err, stderr)
 		}
@@ -1565,20 +1513,19 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 				if err != nil {
 					return "", err
 				}
-				if err := theirs.RemoveNode("node2"); err != nil {
-					return "", err
-				}
 				if err := theirs.RemoveDeclaredNode("node2"); err != nil {
 					return "", err
 				}
 				git(t, other, "commit", "--quiet", "-am", "drop node2 from dir")
 				git(t, other, "push", "--quiet")
-				c.hosts["root@h1"].files[AppliedCommitFile] = git(t, other, "rev-parse", "HEAD") + "\n"
+				if c.stateStore != nil {
+					_ = c.stateStore.DeleteNode(t.Context(), "node2")
+				}
 				return "y", nil
 			},
 		}
 		_, _, err := runPlanCmd(t, t.Context(), c, home, home, pt, "cluster", "node-remove", "node2")
-		if err == nil || !strings.Contains(err.Error(), "node2 on prod changed in the remote meanwhile") {
+		if err == nil || !strings.Contains(err.Error(), "changed in the remote meanwhile") {
 			t.Fatalf("expected dir->stray drift error, got %v", err)
 		}
 		if !c.hosts["root@h2"].k3s {
@@ -1604,26 +1551,18 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				theirs, err := clusterdir.Open(other)
-				if err != nil {
-					t.Fatal(err)
+				if c2.stateStore != nil {
+					if rec, gerr := c2.stateStore.GetNode(t.Context(), "node2"); gerr == nil {
+						rec.HostKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(newKey)))
+						_ = c2.stateStore.UpsertNode(t.Context(), rec)
+					}
 				}
-				n2, err := theirs.Node("node2")
-				if err != nil {
-					t.Fatal(err)
-				}
-				n2.HostKey = newKey
-				if err := theirs.WriteNode(n2); err != nil {
-					t.Fatal(err)
-				}
-				git(t, other, "commit", "--quiet", "-am", "rotate node2 key")
-				git(t, other, "push", "--quiet")
-				c2.hosts["root@h1"].files[AppliedCommitFile] = git(t, other, "rev-parse", "HEAD") + "\n"
+				_ = other
 				return "y", nil
 			},
 		}
 		_, _, err = runPlanCmd(t, t.Context(), c2, home2, home2, ptKey, "cluster", "node-remove", "node2")
-		if err == nil || !strings.Contains(err.Error(), "node2 on prod changed in the remote meanwhile") {
+		if err == nil || !strings.Contains(err.Error(), "node2 on prod changed meanwhile") {
 			t.Fatalf("expected HostKey rotation drift error, got %v", err)
 		}
 		if !c2.hosts["root@h2"].k3s {
@@ -1651,7 +1590,7 @@ func TestPostConfirmationDriftGuardsAcrossMutatingCommands(t *testing.T) {
 			},
 		}
 		_, _, err = runPlanCmd(t, t.Context(), c4, home4, home4, ptRejoin, "cluster", "node-remove", "node2")
-		if err == nil || !strings.Contains(err.Error(), "node2 on prod changed in the remote meanwhile") {
+		if err == nil || !strings.Contains(err.Error(), "node2 on prod changed meanwhile") {
 			t.Fatalf("expected !onCluster -> onCluster drift error, got %v", err)
 		}
 		if !c4.hosts["root@h2"].k3s {

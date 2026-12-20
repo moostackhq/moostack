@@ -1,11 +1,11 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,12 +14,17 @@ import (
 
 	"github.com/urfave/cli/v3"
 
+	"github.com/moostackhq/moostack/internal/apiclient"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/interrupt"
+	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/oplock"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/terminal"
+	"github.com/moostackhq/moostack/internal/tui"
 )
 
 func clusterList(env Env, cmd *cli.Command) error {
@@ -45,15 +50,11 @@ func clusterList(env Env, cmd *cli.Command) error {
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(w, "CLUSTER\tNODES\tACTIVE")
 	for _, d := range dirs {
-		nodes, err := d.Nodes()
-		if err != nil {
-			return fmt.Errorf("%s: %w", d.Path, err)
-		}
 		mark := ""
 		if d.Cluster.Ref == active {
 			mark = "yes"
 		}
-		fmt.Fprintf(w, "%s\t%d\t%s\n", d.Cluster.Ref, len(nodes), mark)
+		fmt.Fprintf(w, "%s\t%d\t%s\n", d.Cluster.Ref, len(d.Cluster.Nodes), mark)
 	}
 	return w.Flush()
 }
@@ -116,7 +117,7 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	conns := map[string]remote{}
 	var reached, gone []string
 	var dialErrs []error
-	dial := func(n clusterdir.Node) {
+	dial := func(n cluster.Node) {
 		item := connecting.Item(n.Name)
 		c, err := dialNode(ctx, env, n)
 		if err != nil {
@@ -153,30 +154,78 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 			return fmt.Errorf("%s is cluster %s, not %s", dir, d.Cluster.Ref, ref)
 		}
 	}
-	cp, hasCP, err := d.ControlPlane()
+	declaredBefore := maps.Clone(d.Cluster.Nodes)
+	var cp cluster.Node
+	var hasCP bool
+	pin, hasPin, err := lookupControlPlanePin(env, d.Cluster.Ref)
 	if err != nil {
 		return err
 	}
+	if hasPin {
+		cp, err = cluster.NodeFromControlPlanePin(pin)
+		if err != nil {
+			return err
+		}
+		hasCP = true
+	} else if cpName, declCP, hasDecl := d.Cluster.ControlPlane(); hasDecl && declCP.Target != "" {
+		connecting.Done()
+		cp, err = promptAndPinControlPlane(ctx, env, t, d.Cluster, cpName, declCP)
+		if err != nil {
+			return err
+		}
+		if refreshedPin, ok, perr := lookupControlPlanePin(env, d.Cluster.Ref); perr == nil && ok {
+			pin = refreshedPin
+		}
+		hasCP = true
+		connecting = r.Step("Connecting to " + ref.String())
+		defer connecting.Fail()
+	}
+
+	var nodes []cluster.Node
+	var unmanagedWorkers []string
 	if hasCP {
 		dial(cp)
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		if c, ok := conns[cp.Name]; ok {
-			if err := oplock.CheckAppliedCommit(ctx, dir, remoteHost{c}); err != nil {
-				return err
+			orch, oerr := orchestratorThrough(env, d.Cluster, c)
+			if oerr == nil {
+				if apiClient, cleanupAPI, aerr := sshAPIClient(ctx, env, d.Cluster, cp, c, orch); aerr == nil {
+					snap, serr := apiClient.ClusterStateSnapshot(ctx)
+					cleanupAPI()
+					if serr == nil {
+						st, _ := cluster.StateFromServer(snap.ClusterState, snap.NodeRecords, nil, model.ClusterState{}, &pin)
+						nodes = st.Nodes
+					} else if !cmd.Bool("unreachable") {
+						return fmt.Errorf("reading cluster nodes from %s: %w\nPass --unreachable to remove cluster %s anyway.", ref, serr, ref)
+					}
+				}
 			}
 		}
+		if len(nodes) == 0 {
+			nodes = cluster.NodesFromPin(pin, cp)
+		}
 	}
-	nodes, err := d.Nodes()
-	if err != nil {
-		return err
-	}
-	var ordered []clusterdir.Node
+	var ordered []cluster.Node
 	for _, n := range nodes {
 		if !n.ControlPlane {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
+			}
+			if n.Target == "" {
+				unmanagedWorkers = append(unmanagedWorkers, tui.Clean(n.Name))
+				continue
+			}
+			if n.HostKeyError != nil || n.HostKey == nil {
+				if cmd.Bool("unreachable") {
+					gone = append(gone, nodeAt(n))
+					continue
+				}
+				if n.HostKeyError != nil {
+					return fmt.Errorf("node %s: %w\nPass --unreachable to remove cluster %s without uninstalling from %s.", n.Name, n.HostKeyError, ref, n.Name)
+				}
+				return fmt.Errorf("node %s: missing pinned SSH host key in cluster state\nPass --unreachable to remove cluster %s without uninstalling from %s.", n.Name, ref, n.Name)
 			}
 			ordered = append(ordered, n)
 			dial(n)
@@ -206,6 +255,9 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if len(gone) > 0 {
 		fmt.Fprintf(t, "- %s can't be reached: k3s stays there\n", strings.Join(gone, ", "))
 	}
+	if len(unmanagedWorkers) > 0 {
+		fmt.Fprintf(t, "- %s has no SSH target recorded: uninstall k3s-agent there manually\n", strings.Join(unmanagedWorkers, ", "))
+	}
 	fmt.Fprintf(t, "- the cluster directory %s is deleted, with its secret store\n", dir)
 	if hasRemote {
 		fmt.Fprintln(t, "- its git remote keeps what was pushed")
@@ -229,12 +281,22 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	var lockOn lockHost
 	if hasCP {
 		if c, ok := conns[cp.Name]; ok {
+			if orch, oerr := orchestratorThrough(env, d.Cluster, c); oerr == nil {
+				if apiClient, cleanupAPI, aerr := sshAPIClient(ctx, env, d.Cluster, cp, c, orch); aerr == nil {
+					berr := apiClient.BootstrapCluster(ctx, server.BootstrapClusterRequest{CheckLockOnly: true})
+					cleanupAPI()
+					if berr != nil {
+						if se, ok := errors.AsType[*apiclient.StatusError](berr); ok && se.StatusCode == 409 && se.Code == "lock_held" {
+							return mapNodeAPIError("", berr)
+						}
+					}
+				}
+			}
 			lockOn = remoteHost{c}
 		}
 	}
 	op, err := oplock.Begin(ctx, dir, oplock.Options{
-		Host:          lockOn,
-		CheckApplied:  true,
+		Locker:        lockOn,
 		CheckIdentity: false,
 	})
 	if err != nil {
@@ -248,19 +310,24 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d.Cluster.Ref != ref.String() {
 		return fmt.Errorf("%s is cluster %s, not %s", dir, d.Cluster.Ref, ref)
 	}
-	wantCP := cp
-	if !hasCP {
-		wantCP = clusterdir.Node{}
-	}
-	if err := sameControlPlane(d, wantCP); err != nil {
-		return err
-	}
-	nodesNow, err := d.Nodes()
-	if err != nil {
-		return err
-	}
-	if !sameClusterNodes(nodesNow, nodes) {
+	if !maps.Equal(d.Cluster.Nodes, declaredBefore) {
 		return fmt.Errorf("cluster %s changed in the remote meanwhile; run again", ref)
+	}
+	if hasCP {
+		pinNow, okNow, perr := lookupControlPlanePin(env, d.Cluster.Ref)
+		if perr != nil {
+			return perr
+		}
+		if !okNow || pinNow.NodeName != cp.Name || pinNow.Target != cp.Target {
+			return fmt.Errorf("cluster %s control plane changed meanwhile; run again", ref)
+		}
+		cpNow, perr := cluster.NodeFromControlPlanePin(pinNow)
+		if perr != nil {
+			return perr
+		}
+		if !sameHostKey(cpNow.HostKey, cp.HostKey) {
+			return fmt.Errorf("cluster %s control plane changed meanwhile; run again", ref)
+		}
 	}
 	checking.Done()
 	checkingDone = true
@@ -292,6 +359,9 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return err
+	}
+	if err := (cliHostKeyStore{env: env}).Remove(ref.String()); err != nil {
+		r.Warn("removing local host-key pin for %s failed: %v", ref, err)
 	}
 	fmt.Fprintf(env.Stdout, "Removed cluster %s\n", ref)
 	err = forgetCluster(env, ref, dir)
@@ -337,28 +407,6 @@ func samePath(a, b string) bool {
 	return absA == absB
 }
 
-func nodeAt(n clusterdir.Node) string {
+func nodeAt(n cluster.Node) string {
 	return fmt.Sprintf("%s (%s)", n.Name, n.Target)
-}
-
-func sameClusterNodes(a, b []clusterdir.Node) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	sa := slices.Clone(a)
-	sb := slices.Clone(b)
-	byName := func(x, y clusterdir.Node) int { return cmp.Compare(x.Name, y.Name) }
-	slices.SortFunc(sa, byName)
-	slices.SortFunc(sb, byName)
-	for i := range sa {
-		if sa[i].Name != sb[i].Name ||
-			sa[i].Target != sb[i].Target ||
-			sa[i].ControlPlane != sb[i].ControlPlane ||
-			sa[i].PrivateAddress != sb[i].PrivateAddress ||
-			sa[i].Architecture != sb[i].Architecture ||
-			!sameHostKey(sa[i].HostKey, sb[i].HostKey) {
-			return false
-		}
-	}
-	return true
 }

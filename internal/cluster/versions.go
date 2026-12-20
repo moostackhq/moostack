@@ -58,7 +58,7 @@ func ConsoleReleaseURL(build BuildConfig) (string, error) {
 	return release.URL(build.Info.ReleaseCommit()), nil
 }
 
-func ResolveVersions(build BuildConfig, desired clusterdir.Cluster, state clusterdir.State, hasState bool) (ResolvedVersions, error) {
+func ResolveVersions(build BuildConfig, desired clusterdir.Cluster, state State, hasState bool) (ResolvedVersions, error) {
 	defs := defaults.Load()
 
 	engineVer, err := resolveEngineVersion(desired.Engine, state.Engine, hasState)
@@ -116,7 +116,7 @@ func ResolveVersions(build BuildConfig, desired clusterdir.Cluster, state cluste
 func resolveEngineVersion(desired, provisioned clusterdir.Engine, hasState bool) (clusterdir.Engine, error) {
 	if hasState && desired != provisioned {
 		return clusterdir.Engine{}, fmt.Errorf(
-			"engine cannot be changed while provisioned nodes exist: cluster.state.yaml records %s %s, but cluster.yaml declares %s %s (in-place upgrades for host components are not yet supported)",
+			"engine cannot be changed while provisioned nodes exist: server state records %s %s, but cluster.yaml declares %s %s (in-place upgrades for host components are not yet supported)",
 			provisioned.Type, provisioned.Version, desired.Type, desired.Version,
 		)
 	}
@@ -130,7 +130,7 @@ func resolveImmutableComponent(name, kind, desired, provisioned, def string, has
 		}
 		if desired != provisioned {
 			return "", fmt.Errorf(
-				"component %s cannot be changed in place while provisioned nodes exist: cluster.state.yaml records %s, but cluster.yaml declares %s (in-place upgrades for %s components are not yet supported)",
+				"component %s cannot be changed in place while provisioned nodes exist: server state records %s, but cluster.yaml declares %s (in-place upgrades for %s components are not yet supported)",
 				name, provisioned, desired, kind,
 			)
 		}
@@ -213,7 +213,7 @@ func resolveConsoleVersion(
 	}
 }
 
-func ConsoleLiveDrifted(desired clusterdir.Cluster, state clusterdir.State, live model.ClusterState) bool {
+func ConsoleLiveDrifted(desired clusterdir.Cluster, state State, live model.ClusterState) bool {
 	if state.Components.Server == "" {
 		return false
 	}
@@ -262,7 +262,7 @@ type ComponentUpdate struct {
 	Available string
 }
 
-func AvailableUpdates(state clusterdir.State) []ComponentUpdate {
+func AvailableUpdates(state State) []ComponentUpdate {
 	defs := defaults.Load()
 	var updates []ComponentUpdate
 	check := func(name, current, def string) {

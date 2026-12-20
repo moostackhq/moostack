@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 
@@ -22,7 +21,9 @@ import (
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/dnslookup"
 	"github.com/moostackhq/moostack/internal/gitrepo"
+	"github.com/moostackhq/moostack/internal/hostkeys"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
@@ -38,6 +39,7 @@ func newClusterReconciler(env Env, secretStore cluster.SecretStore) (*cluster.Re
 	deps := cluster.Deps{
 		Orchestrator: clusterOrchestratorFactory(env),
 		Hosts:        cliHostDialer{env: env},
+		HostKeys:     cliHostKeyStore{env: env},
 		Operations:   cliOperationStore{env: env, clearedGen: clearedGen},
 		Secrets:      secretStore,
 		Registry:     cliClusterRegistry{base: cluster.DefaultRegistry(), clearedGen: clearedGen},
@@ -55,7 +57,7 @@ func newClusterReconciler(env Env, secretStore cluster.SecretStore) (*cluster.Re
 }
 
 func clusterNodeServerFactory(env Env) cluster.NodeServerFactory {
-	return func(ctx context.Context, cpHost cluster.Host, cpNode clusterdir.Node, cl clusterdir.Cluster, orch cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+	return func(ctx context.Context, cpHost cluster.Host, cpNode cluster.Node, cl clusterdir.Cluster, orch cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
 		ch, ok := cpHost.(cliClusterHost)
 		if !ok {
 			return nil, func() {}, errors.New("unexpected control-plane host adapter")
@@ -68,15 +70,177 @@ func clusterNodeServerFactory(env Env) cluster.NodeServerFactory {
 		if err != nil {
 			return nil, func() {}, err
 		}
-		return &cliNodeLifecycleClient{client: client}, cleanup, nil
+		return &cliClusterNodeClient{client: client}, cleanup, nil
 	}
 }
 
-type cliNodeLifecycleClient struct {
+type cliClusterNodeClient struct {
 	client *apiclient.Client
 }
 
-func (c *cliNodeLifecycleClient) NodesOverview(ctx context.Context) (cluster.ServerNodesOverview, error) {
+func (c *cliClusterNodeClient) ClusterSnapshot(ctx context.Context) (cluster.State, bool, error) {
+	snap, err := c.client.ClusterStateSnapshot(ctx)
+	if err != nil {
+		return cluster.State{}, false, err
+	}
+	st, ok := cluster.StateFromServer(snap.ClusterState, snap.NodeRecords, nil, model.ClusterState{}, nil)
+	return st, ok, nil
+}
+
+func (c *cliClusterNodeClient) BootstrapCluster(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *cluster.Node) error {
+	compMap := map[string]string{}
+	if comps.Server != "" {
+		compMap["server"] = comps.Server
+	}
+	if comps.Zot != "" {
+		compMap["zot"] = comps.Zot
+	}
+	if comps.CertManager != "" {
+		compMap["cert_manager"] = comps.CertManager
+	}
+	if comps.MetricsServer != "" {
+		compMap["metrics_server"] = comps.MetricsServer
+	}
+	req := server.BootstrapClusterRequest{
+		Ref: ref,
+		Engine: store.EngineSpec{
+			Type:    engine.Type,
+			Version: engine.Version,
+		},
+		Components:    compMap,
+		CheckLockOnly: engine == (clusterdir.Engine{}) && comps == (clusterdir.Components{}) && cp == nil,
+	}
+	if cp != nil {
+		var priv, pub string
+		if cp.PrivateAddress.IsValid() {
+			priv = cp.PrivateAddress.String()
+		}
+		if cp.PublicAddress.IsValid() {
+			pub = cp.PublicAddress.String()
+		}
+		req.ControlPlane = &server.BootstrapNode{
+			Name:           cp.Name,
+			Target:         cp.Target,
+			HostKey:        hostkeys.MarshalPublicKey(cp.HostKey),
+			PrivateAddress: priv,
+			PublicAddress:  pub,
+			Interface:      cp.Interface,
+			Architecture:   cp.Architecture,
+			MemoryMiB:      cp.MemoryMiB,
+		}
+	}
+	var err error
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		err = c.client.BootstrapCluster(ctx, req)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok {
+			switch se.StatusCode {
+			case 404, 502, 503, 504:
+			default:
+				return mapNodeAPIError("", err)
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return context.Cause(ctx)
+		case <-timer.C:
+		}
+	}
+	return mapNodeAPIError("", err)
+}
+
+func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, onProgress func(string, orchestrator.Progress)) error {
+	var hashes map[string]string
+	if len(creds) > 0 {
+		hashes = make(map[string]string, len(creds))
+		for prov, m := range creds {
+			hashes[prov] = model.StorageSecretHash(m)
+		}
+	}
+	plan, err := c.client.PlanCluster(ctx, server.ClusterPlanRequest{
+		Spec:                server.ClusterDesiredSpecFromCluster(desired),
+		StorageSecretHashes: hashes,
+	})
+	if err != nil {
+		return mapNodeAPIError("", err)
+	}
+	if plan.Empty {
+		return nil
+	}
+	op, _, err := c.client.ApplyCluster(ctx, server.ClusterApplyRequest{
+		IdempotencyKey:          newIdempotencyKey(),
+		Source:                  model.AppSourceCLI,
+		Spec:                    server.ClusterDesiredSpecFromCluster(desired),
+		ExpectedClusterRevision: plan.ClusterRevision,
+		StorageCredentials:      creds,
+	})
+	if err != nil {
+		return mapNodeAPIError("", err)
+	}
+	var opErr error
+	err = c.client.StreamOperationEvents(ctx, op.ID, 0, func(ev store.OperationEvent) error {
+		switch ev.Type {
+		case "stage":
+			if onProgress == nil {
+				return nil
+			}
+			var st store.OperationStage
+			if json.Unmarshal([]byte(ev.PayloadJSON), &st) != nil {
+				return nil
+			}
+			if st.Name == "domain" && st.Status == "running" {
+				onProgress("domain", orchestrator.Progress{
+					Step: orchestrator.Applying,
+					Item: st.Target,
+				})
+			}
+		case "progress":
+			if onProgress == nil {
+				return nil
+			}
+			var p server.ProgressEventPayload
+			if json.Unmarshal([]byte(ev.PayloadJSON), &p) != nil {
+				return nil
+			}
+			onProgress(p.Phase, orchestrator.Progress{
+				Step:    p.Step,
+				Item:    p.Item,
+				State:   p.State,
+				Outcome: p.Outcome,
+			})
+		case "error":
+			var payload struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
+			opErr = errors.New(cmp.Or(payload.Error, "cluster operation failed"))
+		case "interrupted":
+			var payload struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
+			opErr = errors.New(cmp.Or(payload.Error, "cluster operation was interrupted on the server"))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return opErr
+}
+
+func (c *cliClusterNodeClient) NodesOverview(ctx context.Context) (cluster.ServerNodesOverview, error) {
 	resp, err := c.client.NodesOverview(ctx)
 	if err != nil {
 		return cluster.ServerNodesOverview{}, err
@@ -100,14 +264,14 @@ func (c *cliNodeLifecycleClient) NodesOverview(ctx context.Context) (cluster.Ser
 	return out, nil
 }
 
-func (c *cliNodeLifecycleClient) SyncNodeSSH(ctx context.Context, name, target, hostKey string) error {
+func (c *cliClusterNodeClient) SyncNodeSSH(ctx context.Context, name, target, hostKey string) error {
 	return c.client.SyncNodeSSH(ctx, name, server.SyncNodeSSHRequest{
 		Target:  target,
 		HostKey: hostKey,
 	})
 }
 
-func (c *cliNodeLifecycleClient) CreateJoinToken(ctx context.Context, name, privateAddr, target, hostKey string) (cluster.ServerJoinToken, error) {
+func (c *cliClusterNodeClient) CreateJoinToken(ctx context.Context, name, privateAddr, target, hostKey string) (cluster.ServerJoinToken, error) {
 	resp, err := c.client.CreateJoinToken(ctx, server.CreateJoinTokenRequest{
 		Name:           name,
 		PrivateAddress: privateAddr,
@@ -145,7 +309,7 @@ func (c *cliNodeLifecycleClient) CreateJoinToken(ctx context.Context, name, priv
 	}, nil
 }
 
-func (c *cliNodeLifecycleClient) PrepareNodeJoin(ctx context.Context, id, joinSecret string, node model.Node, _, _ string) error {
+func (c *cliClusterNodeClient) PrepareNodeJoin(ctx context.Context, id, joinSecret string, node model.Node, _, _ string) error {
 	var pubStr string
 	if node.PublicAddress.IsValid() {
 		pubStr = node.PublicAddress.String()
@@ -162,16 +326,16 @@ func (c *cliNodeLifecycleClient) PrepareNodeJoin(ctx context.Context, id, joinSe
 	return mapNodeAPIError(node.Name, err)
 }
 
-func (c *cliNodeLifecycleClient) CompleteNodeJoin(ctx context.Context, id, joinSecret string, onProgress func(orchestrator.Progress)) error {
+func (c *cliClusterNodeClient) CompleteNodeJoin(ctx context.Context, id, joinSecret string, onProgress func(orchestrator.Progress)) error {
 	_, err := c.client.CompleteNodeJoinStream(ctx, id, joinSecret, onProgress)
 	return mapNodeAPIError("", err)
 }
 
-func (c *cliNodeLifecycleClient) FailNodeJoin(ctx context.Context, id, joinSecret, reason string) error {
+func (c *cliClusterNodeClient) FailNodeJoin(ctx context.Context, id, joinSecret, reason string) error {
 	return c.client.FailNodeJoin(ctx, id, joinSecret, reason)
 }
 
-func (c *cliNodeLifecycleClient) DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
+func (c *cliClusterNodeClient) DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
 	op, _, err := c.client.DrainNode(ctx, name, server.DrainNodeRequest{
 		ExpectedClusterRevision: expectedRev,
 		LoseVolumes:             loseVolumes,
@@ -183,7 +347,7 @@ func (c *cliNodeLifecycleClient) DrainNode(ctx context.Context, name string, exp
 	return streamNodeOperation(ctx, c.client, op.ID, onProgress)
 }
 
-func (c *cliNodeLifecycleClient) RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
+func (c *cliClusterNodeClient) RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
 	req := server.RemoveNodeRequest{
 		ExpectedClusterRevision: expectedRev,
 		Force:                   force,
@@ -368,11 +532,11 @@ func (r cliClusterRegistry) ReadServerTLS(ctx context.Context, cp cluster.Host, 
 	return nil, nil
 }
 
-func (r cliClusterRegistry) PushConsole(ctx context.Context, cp cluster.Host, node clusterdir.Node, tarballPath string, progress func(complete, total int64)) (string, string, error) {
+func (r cliClusterRegistry) PushConsole(ctx context.Context, cp cluster.Host, node cluster.Node, tarballPath string, progress func(complete, total int64)) (string, string, error) {
 	return r.base.PushConsole(ctx, cp, node, tarballPath, progress)
 }
 
-func (r cliClusterRegistry) TagConsoleLive(ctx context.Context, cp cluster.Host, node clusterdir.Node, digest string) error {
+func (r cliClusterRegistry) TagConsoleLive(ctx context.Context, cp cluster.Host, node cluster.Node, digest string) error {
 	return r.base.TagConsoleLive(ctx, cp, node, digest)
 }
 
@@ -393,6 +557,21 @@ type cliDNSResolver struct {
 
 func (d cliDNSResolver) Lookup(ctx context.Context, host string, privateOnly bool) ([]netip.Addr, error) {
 	return lookup(ctx, d.env, host, privateOnly)
+}
+
+func lookup(ctx context.Context, env Env, host string, privateOnly bool) ([]netip.Addr, error) {
+	var resolved []netip.Addr
+	var err error
+	if env.Lookup != nil {
+		resolved, err = env.Lookup(ctx, host)
+	} else {
+		resolved, err = dnslookup.DefaultResolver.Lookup(ctx, host, dnslookup.Options{PrivateOnly: privateOnly})
+	}
+	out := make([]netip.Addr, len(resolved))
+	for i, a := range resolved {
+		out[i] = a.Unmap()
+	}
+	return out, err
 }
 
 type cliOperationStore struct {
@@ -456,11 +635,22 @@ func (s cliOperationStore) Begin(ctx context.Context, dir string, lock cluster.L
 		}
 		lh = remoteHost{h.r}
 	}
-	op, opCtx, err := begin(ctx, s.env, dir, lh, lock.CheckApplied)
+	op, opCtx, err := begin(ctx, s.env, dir, lh)
 	if err != nil {
 		return nil, err
 	}
 	return &cliClusterTx{op: op, ctx: opCtx}, nil
+}
+
+func (s cliOperationStore) MarkServerManaged(ctx context.Context, cp cluster.Host) error {
+	if cp == nil {
+		return nil
+	}
+	h, ok := cp.(cliClusterHost)
+	if !ok {
+		return errors.New("unexpected host adapter for server sentinel")
+	}
+	return markServerManaged(ctx, h.r)
 }
 
 func (s cliOperationStore) ClearGeneration(ctx context.Context, cp cluster.Host) error {
@@ -489,16 +679,8 @@ func (t *cliClusterTx) Context() context.Context {
 	return t.ctx
 }
 
-func (t *cliClusterTx) Commit(ctx context.Context, message string, recordOn cluster.Host, paths []string) (cluster.CommitResult, error) {
-	var rec lockHost
-	if recordOn != nil {
-		h, ok := recordOn.(cliClusterHost)
-		if !ok {
-			return cluster.CommitResult{}, errors.New("unexpected host adapter for recording commit")
-		}
-		rec = remoteHost{h.r}
-	}
-	commit, pushErr, err := t.op.finishFilesResult(ctx, message, rec, paths...)
+func (t *cliClusterTx) Commit(ctx context.Context, message string, paths []string) (cluster.CommitResult, error) {
+	commit, pushErr, err := t.op.finishFilesResult(ctx, message, paths...)
 	return cluster.CommitResult{CommitID: commit, PushErr: pushErr}, err
 }
 
@@ -525,12 +707,6 @@ func newCLIClusterSecretStore(env Env, cmd *cli.Command, t terminal.Terminal, ca
 		termSet: t != nil,
 		kCache:  cache,
 	}
-}
-
-func newCLIClusterSecretStoreWithTerm(env Env, cmd *cli.Command, t terminal.Terminal, cache *secretstore.KeyCache) *cliClusterSecretStore {
-	s := newCLIClusterSecretStore(env, cmd, t, cache)
-	s.termSet = true
-	return s
 }
 
 func (s *cliClusterSecretStore) resolve(dir, ref string) (resolvedStore, bool, error) {
@@ -588,29 +764,6 @@ func (s *cliClusterSecretStore) Unlock(dir, ref string) (cluster.UnlockedSecretS
 	return &cliUnlockedSecretStore{store: st}, nil
 }
 
-func (s *cliClusterSecretStore) PrepareCreate(dir, ref string) (cluster.SecretStoreCreator, error) {
-	resolved, _, err := s.resolve(dir, ref)
-	if err != nil {
-		return nil, err
-	}
-	t := s.term
-	var closeTerm func()
-	if !s.termSet {
-		t, closeTerm = openTerminal(s.env)
-		defer closeTerm()
-	}
-	opts := keyOptions(s.env, s.cmd, t, s.kCache)
-	selected, err := secretstore.SelectKey(opts)
-	if err != nil {
-		return nil, err
-	}
-	return &cliSecretStoreCreator{
-		env:      s.env,
-		resolved: resolved,
-		selected: selected,
-	}, nil
-}
-
 type cliUnlockedSecretStore struct {
 	store *secretstore.Store
 }
@@ -624,53 +777,6 @@ func (u *cliUnlockedSecretStore) Get(key string) (string, bool, error) {
 		return "", false, err
 	}
 	return sec.Value, true, nil
-}
-
-func (u *cliUnlockedSecretStore) Put(key, value string) error {
-	return u.store.Put(key, secretstore.Secret{Value: value})
-}
-
-func (u *cliUnlockedSecretStore) Save() error {
-	return u.store.Save()
-}
-
-type cliSecretStoreCreator struct {
-	env      Env
-	resolved resolvedStore
-	selected secretstore.SelectedKey
-}
-
-func (c *cliSecretStoreCreator) CreateAndSave(dir string, entries map[string]string) (string, error) {
-	createdDirs, err := createClusterSecretDirs(dir, c.resolved.path, nil)
-	if err != nil {
-		return "", err
-	}
-	newStore, err := secretstore.Init(c.resolved.path, c.selected.Recipient)
-	if err != nil {
-		pruneCreatedDirs(createdDirs)
-		return "", err
-	}
-	newStore.SetCacheDir(c.env.CacheDir)
-	keys := make([]string, 0, len(entries))
-	for k := range entries {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		if err := newStore.Put(k, secretstore.Secret{Value: entries[k]}); err != nil {
-			os.Remove(c.resolved.path)
-			pruneCreatedDirs(createdDirs)
-			return "", err
-		}
-	}
-	if err := newStore.Save(); err != nil {
-		if !errors.Is(err, secretstore.ErrChanged) {
-			os.Remove(c.resolved.path)
-			pruneCreatedDirs(createdDirs)
-		}
-		return "", err
-	}
-	return c.resolved.relPath, nil
 }
 
 func tuiEventAdapter(r *tui.Report) func(cluster.Event) {
@@ -722,6 +828,10 @@ func tuiEventAdapter(r *tui.Report) func(cluster.Event) {
 					return "Removing cluster features"
 				}
 				return "Reconciling cluster features"
+			}
+		case cluster.StepReconcileDomain:
+			return func(s orchestrator.Step) string {
+				return "Routing domain"
 			}
 		case cluster.StepWaitConsoleReady:
 			return func(orchestrator.Step) string {
@@ -877,7 +987,7 @@ func formatApplyError(out cluster.Outcome, err error) error {
 	if out.Failed != nil && out.Failed.Stage == cluster.StageCommit {
 		return err
 	}
-	return fmt.Errorf("%w\nCompleted changes were saved to %s without committing; fix the error and re-run mooctl -c %s cluster apply to finish.", err, clusterdir.StateFileName, out.Ref)
+	return fmt.Errorf("%w\nCompleted changes were recorded on %s; fix the error and re-run mooctl -c %s cluster apply to finish.", err, out.Ref, out.Ref)
 }
 
 func formatClusterDrift(ref string, d cluster.Drift) []string {
@@ -885,16 +995,6 @@ func formatClusterDrift(ref string, d cluster.Drift) []string {
 	var out []string
 	for _, item := range d.Items {
 		switch item.Kind {
-		case cluster.DriftGenerationReadFailed:
-			if item.Err != nil {
-				out = append(out, item.Err.Error())
-			} else {
-				out = append(out, "failed to read the commit the cluster applied")
-			}
-		case cluster.DriftGenerationInvalid:
-			out = append(out, fmt.Sprintf("the control plane's %s doesn't hold a commit: %q; operations are refused until it does", AppliedCommitFile, item.Live))
-		case cluster.DriftGenerationBehind:
-			out = append(out, fmt.Sprintf("the cluster applied commit %.12s, which the cluster directory doesn't have: fetch it", item.Live))
 		case cluster.DriftMissingOnCluster:
 			out = append(out, item.Subject+" is in the cluster directory but not on the cluster")
 		case cluster.DriftMissingInDir:
@@ -904,27 +1004,27 @@ func formatClusterDrift(ref string, d cluster.Drift) []string {
 		case cluster.DriftNodeRoleMismatch:
 			out = append(out, item.Subject+" is a control plane on one side and not on the other")
 		case cluster.DriftNodeAddressMismatch:
-			out = append(out, fmt.Sprintf("%s is at %s on the cluster, and at %s in the cluster directory", item.Subject, item.Live, item.Recorded))
+			out = append(out, fmt.Sprintf("%s is at %s on the cluster, and at %s in cluster state", item.Subject, item.Live, item.Recorded))
 		case cluster.DriftNodeArchMismatch:
-			out = append(out, fmt.Sprintf("%s is %s on the cluster, and %s in the cluster directory", item.Subject, item.Live, item.Recorded))
+			out = append(out, fmt.Sprintf("%s is %s on the cluster, and %s in cluster state", item.Subject, item.Live, item.Recorded))
 		case cluster.DriftUnprovisionedNodes:
 			out = append(out, fmt.Sprintf("cluster.yaml declares %s not yet provisioned; %s", plural(item.Count, "node"), applyHint))
 		case cluster.DriftEngineMismatch:
-			out = append(out, fmt.Sprintf("engine in cluster.yaml (%s) differs from cluster.state.yaml (%s; cannot change while provisioned)", item.Desired, item.Recorded))
+			out = append(out, fmt.Sprintf("engine in cluster.yaml (%s) differs from cluster state (%s; cannot change while provisioned)", item.Desired, item.Recorded))
 		case cluster.DriftComponentImmutable:
-			out = append(out, fmt.Sprintf("component %s in cluster.yaml (%s) differs from cluster.state.yaml (%s; cannot change while provisioned)", item.Subject, item.Desired, item.Recorded))
+			out = append(out, fmt.Sprintf("component %s in cluster.yaml (%s) differs from cluster state (%s; cannot change while provisioned)", item.Subject, item.Desired, item.Recorded))
 		case cluster.DriftComponentDesiredDiff:
-			out = append(out, fmt.Sprintf("component %s in cluster.yaml (%s) differs from cluster.state.yaml; %s", item.Subject, item.Desired, applyHint))
+			out = append(out, fmt.Sprintf("component %s in cluster.yaml (%s) differs from cluster state; %s", item.Subject, item.Desired, applyHint))
 		case cluster.DriftComponentLiveDiff:
-			out = append(out, fmt.Sprintf("component %s on %s differs from cluster.state.yaml (%s); %s", item.Subject, ref, item.Recorded, applyHint))
+			out = append(out, fmt.Sprintf("component %s on %s differs from cluster state (%s); %s", item.Subject, ref, item.Recorded, applyHint))
 		case cluster.DriftComponentStateStale:
-			out = append(out, fmt.Sprintf("component %s in cluster.state.yaml (%s) is stale while disabled; %s", item.Subject, item.Recorded, applyHint))
+			out = append(out, fmt.Sprintf("component %s in cluster state (%s) is stale while disabled; %s", item.Subject, item.Recorded, applyHint))
 		case cluster.DriftStorageVersionDesiredDiff:
-			out = append(out, fmt.Sprintf("%s in cluster.yaml (%s) differs from cluster.state.yaml; %s", item.Subject, item.Desired, applyHint))
+			out = append(out, fmt.Sprintf("%s in cluster.yaml (%s) differs from cluster state; %s", item.Subject, item.Desired, applyHint))
 		case cluster.DriftStorageVersionStateStale:
-			out = append(out, fmt.Sprintf("%s in cluster.state.yaml (%s) is stale while disabled; %s", item.Subject, item.Recorded, applyHint))
+			out = append(out, fmt.Sprintf("%s in cluster state (%s) is stale while disabled; %s", item.Subject, item.Recorded, applyHint))
 		case cluster.DriftStorageVersionLiveDiff:
-			out = append(out, fmt.Sprintf("%s on %s differs from cluster.state.yaml (%s); %s", item.Subject, ref, item.Recorded, applyHint))
+			out = append(out, fmt.Sprintf("%s on %s differs from cluster state (%s); %s", item.Subject, ref, item.Recorded, applyHint))
 		case cluster.DriftNodeDeclaredUnprovisioned:
 			out = append(out, fmt.Sprintf("%s is declared in cluster.yaml but not provisioned; %s", item.Subject, applyHint))
 		case cluster.DriftNodeControlPlaneChanged:

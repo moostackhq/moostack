@@ -150,8 +150,8 @@ features:
 	if headAfter == headBefore {
 		t.Error("apply did not commit cluster.yaml and cluster.state.yaml")
 	}
-	if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != headAfter {
-		t.Errorf("Generation = %q, want HEAD %q", got, headAfter)
+	if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != ServerManagedSentinel {
+		t.Errorf("Generation = %q, want sentinel %q", got, ServerManagedSentinel)
 	}
 
 	c.orch.calls = nil
@@ -260,9 +260,12 @@ engine:
 	if !slices.Equal(tearCalls, []string{"Uninstall node3", "DeleteNode node3", "Uninstall node1"}) {
 		t.Errorf("teardown calls = %v, want [Uninstall node3, DeleteNode node3, Uninstall node1]", tearCalls)
 	}
-	statePath := filepath.Join(home, "clusters", "default", "prod", clusterdir.StateFileName)
+	statePath := filepath.Join(home, "clusters", "default", "prod", "cluster.state.yaml")
 	if _, err := os.Lstat(statePath); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("cluster.state.yaml still exists after CP removal: %v", err)
+		t.Errorf("cluster.state.yaml exists after CP removal: %v", err)
+	}
+	if _, ok := testCPPin(t, home, "prod"); ok {
+		t.Errorf("local CP host-key pin still exists after CP removal")
 	}
 }
 
@@ -450,9 +453,9 @@ nodes:
 		if !strings.Contains(stderr, "root@h2 -> root@h2-alt") {
 			t.Errorf("plan missing target transition:\n%s", stderr)
 		}
-		got, err := prodDir(t, home).Node("node2")
-		if err != nil || got.Target != "root@h2-alt" {
-			t.Errorf("cluster.state.yaml node2 target = %q (%v), want root@h2-alt", got.Target, err)
+		got, ok := testServerNode(t, c, home, "node2")
+		if !ok || got.Target != "root@h2-alt" {
+			t.Errorf("server state node2 target = %q (ok=%v), want root@h2-alt", got.Target, ok)
 		}
 	})
 }
@@ -514,21 +517,21 @@ features:
 	if err == nil {
 		t.Fatalf("expected failure on node3\nstderr:\n%s", stderr)
 	}
-	if !strings.Contains(err.Error(), "cluster.state.yaml") || !strings.Contains(err.Error(), "cluster apply") {
+	if !strings.Contains(err.Error(), "recorded on prod") || !strings.Contains(err.Error(), "cluster apply") {
 		t.Errorf("partial failure error missing recovery hint: %v", err)
 	}
 	if headOf(t, home) != headBefore {
 		t.Error("partial failure committed prematurely")
 	}
-	if got := c.hosts["root@h1"].files[AppliedCommitFile]; got != "" {
-		t.Errorf("partial failure recorded Generation %q, want empty", got)
+	if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != ServerManagedSentinel {
+		t.Errorf("CP applied-commit file = %q, want sentinel %q", got, ServerManagedSentinel)
 	}
-	nodes, err := prodDir(t, home).Nodes()
-	if err != nil {
-		t.Fatal(err)
+	st, ok := testServerState(t, c, home)
+	if !ok {
+		t.Fatal("server state missing after checkpointed partial apply")
 	}
 	var names []string
-	for _, n := range nodes {
+	for _, n := range st.Nodes {
 		names = append(names, n.Name)
 	}
 	if !slices.Equal(names, []string{"node1", "node2"}) {
@@ -551,8 +554,8 @@ features:
 	if headAfter == headBefore {
 		t.Error("retry did not commit on full success")
 	}
-	if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != headAfter {
-		t.Errorf("Generation after retry = %q, want %q", got, headAfter)
+	if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != ServerManagedSentinel {
+		t.Errorf("Generation after retry = %q, want sentinel %q", got, ServerManagedSentinel)
 	}
 }
 
@@ -676,16 +679,6 @@ func TestImperativeShortcutsRefuseDriftPreserveCommentsAndLeaveFileUntouchedOnAb
 		t.Errorf("node-add dropped comments:\n%s", raw)
 	}
 
-	delete(c.dns, "console.c1.example.com")
-	beforeDNS, _ := os.ReadFile(clusterPath)
-	if _, _, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain", "-y", "c1.example.com"); err == nil {
-		t.Fatal("expected DNS failure")
-	}
-	afterDNS, _ := os.ReadFile(clusterPath)
-	if !bytes.Equal(beforeDNS, afterDNS) {
-		t.Errorf("DNS failure modified cluster.yaml:\n%s", afterDNS)
-	}
-
 	c.dns["console.c1.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
 	withFeature := string(raw) + "\nfeatures:\n  metrics_server: true\n"
 	writeClusterYAML(t, home, withFeature)
@@ -694,7 +687,6 @@ func TestImperativeShortcutsRefuseDriftPreserveCommentsAndLeaveFileUntouchedOnAb
 	for _, args := range [][]string{
 		{"cluster", "node-add", "-y", "root@h2"},
 		{"cluster", "node-remove", "-y", "node1"},
-		{"cluster", "domain", "-y", "c1.example.com"},
 	} {
 		_, _, err := runPlanCmd(t, t.Context(), c, home, home, nil, args...)
 		if err == nil || !strings.Contains(err.Error(), "cluster apply") {
@@ -705,13 +697,13 @@ func TestImperativeShortcutsRefuseDriftPreserveCommentsAndLeaveFileUntouchedOnAb
 	if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y"); err != nil {
 		t.Fatalf("cluster apply: %v\n%s", err, stderr)
 	}
-	if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain", "-y", "c1.example.com"); err != nil {
-		t.Fatalf("cluster domain after apply: %v\n%s", err, stderr)
+	if _, stderr, err := setClusterDomain(t, t.Context(), c, home, "c1.example.com"); err != nil {
+		t.Fatalf("setClusterDomain after apply: %v\n%s", err, stderr)
 	}
 	finalRaw, _ := os.ReadFile(clusterPath)
 	for _, want := range []string{"# Top comment", "# Engine comment", "domain: c1.example.com", "metrics_server: true"} {
 		if !strings.Contains(string(finalRaw), want) {
-			t.Errorf("cluster.yaml missing %q after shortcut domain:\n%s", want, finalRaw)
+			t.Errorf("cluster.yaml missing %q after domain apply:\n%s", want, finalRaw)
 		}
 	}
 }
@@ -723,7 +715,7 @@ func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 		Engine: defaultEngine(),
 		CPName: "node1",
 		AddCP: &cluster.PlannedNodeAdd{
-			Node: clusterdir.Node{
+			Node: cluster.Node{
 				Name:           "node1",
 				Target:         "root@h1",
 				ControlPlane:   true,
@@ -736,7 +728,7 @@ func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 			Fingerprint: "SHA256:test-cp-key",
 		},
 		AddWorkers: []cluster.PlannedNodeAdd{{
-			Node: clusterdir.Node{
+			Node: cluster.Node{
 				Name:           "node2",
 				Target:         "root@h2",
 				PrivateAddress: netip.MustParseAddr("10.0.0.3"),
@@ -753,7 +745,7 @@ func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 		}},
 		RemoveWorkers: []cluster.PlannedNodeRemove{{
 			Name:          "node4",
-			Node:          clusterdir.Node{Name: "node4", Target: "root@h4"},
+			Node:          cluster.Node{Name: "node4", Target: "root@h4"},
 			InDir:         true,
 			OnCluster:     true,
 			HostReachable: true,
@@ -773,7 +765,7 @@ func TestClusterApplyPlanGoldenAndSanitization(t *testing.T) {
 			Resolved: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
 		},
 		Warnings: []string{
-			"stray node stray is on prod but not in cluster.yaml or cluster.state.yaml; remove it with mooctl -c prod cluster node-remove stray",
+			"stray node stray is on prod but not in cluster.yaml or cluster state; remove it with mooctl -c prod cluster node-remove stray",
 		},
 	})
 	golden(t, "cluster-apply-plan.golden", plan)
@@ -828,17 +820,9 @@ nodes:
     target: root@h2
 `)
 
-	clusterDirPath := filepath.Join(home, "clusters", "default", "prod")
-	readState := func() clusterdir.State {
+	readState := func() cluster.State {
 		t.Helper()
-		d, err := clusterdir.Open(clusterDirPath)
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		st, _, err := d.State()
-		if err != nil {
-			t.Fatalf("State: %v", err)
-		}
+		st, _ := testServerState(t, c, home)
 		return st
 	}
 	liveState := func() model.ClusterState {
@@ -889,7 +873,7 @@ engine:
   type: k3s
   version: `+ver+`
 `)
-	if _, err := os.Stat(filepath.Join(clusterDirPath, "cluster.state.yaml")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(home, "clusters", "default", "prod", "cluster.state.yaml")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cluster.state.yaml still exists after CP removal: %v", err)
 	}
 
@@ -942,9 +926,6 @@ nodes:
 		commitClusterDir(t, home, "set acme email without apply")
 		if _, _, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "ACME drift") {
 			t.Fatalf("node-add with unapplied ACME drift = %v, want ACME drift refusal", err)
-		}
-		if _, _, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "domain", "-y", "c1.example.com"); err == nil || !strings.Contains(err.Error(), "ACME drift") {
-			t.Fatalf("domain with unapplied ACME drift = %v, want ACME drift refusal", err)
 		}
 	})
 
@@ -1018,11 +999,11 @@ nodes:
 		if err != nil {
 			t.Fatalf("apply to commit pending state: %v\n%s", err, stderr)
 		}
-		if !strings.Contains(stderr, "State:\n    ~ commit pending cluster files and record generation") {
+		if !strings.Contains(stderr, "State:\n    ~ commit pending cluster files\n") {
 			t.Errorf("dirty-state plan missing State section:\n%s", stderr)
 		}
 		if headOf(t, home) == headBefore {
-			t.Errorf("dirty-state apply did not commit cluster.state.yaml")
+			t.Errorf("dirty-state apply did not commit cluster.yaml")
 		}
 	})
 }
@@ -1074,22 +1055,19 @@ func TestClusterApplyModelStateMachine(t *testing.T) {
 
 	verify := func(step int) {
 		t.Helper()
-		d, err := clusterdir.Open(dirPath)
-		if err != nil {
+		if _, err := clusterdir.Open(dirPath); err != nil {
 			t.Fatalf("step %d Open: %v", step, err)
 		}
-		st, hasState, err := d.State()
-		if err != nil {
-			t.Fatalf("step %d State: %v", step, err)
-		}
+		_, hasPin := testCPPin(t, home, "prod")
 		if want.cpTarget == "" {
-			if hasState {
-				t.Fatalf("step %d: expected no state file, got %+v", step, st.Nodes)
+			if hasPin {
+				t.Fatalf("step %d: expected no CP pin after teardown", step)
 			}
 			return
 		}
-		if !hasState || len(st.Nodes) != 1+len(want.workers) {
-			t.Fatalf("step %d: state nodes = %d, want %d", step, len(st.Nodes), 1+len(want.workers))
+		st, hasState := testServerState(t, c, home)
+		if !hasPin || !hasState || len(st.Nodes) != 1+len(want.workers) {
+			t.Fatalf("step %d: hasPin=%v hasState=%v state nodes = %d, want %d", step, hasPin, hasState, len(st.Nodes), 1+len(want.workers))
 		}
 		live, err := c.orch.ClusterState(t.Context())
 		if err != nil {

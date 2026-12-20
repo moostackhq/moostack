@@ -73,7 +73,7 @@ func runAppExport(ctx context.Context, env Env, cmd *cli.Command) error {
 		return errors.New("--output is empty; give a file path")
 	}
 
-	target, err := resolveAppTarget(env, cmd, false)
+	target, err := resolveAppTarget(ctx, env, cmd, false)
 	if err != nil {
 		return err
 	}

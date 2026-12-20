@@ -231,8 +231,8 @@ func TestARemovalThatFailsOnTheClusterSaysWhyAndRunAgainFinishes(t *testing.T) {
 	}
 	c.orch.Fail("App", nil)
 	c.orch.Fail("Remove", orchestrator.ErrNoApp)
-	if stdout, _, err := removing(t, c, home, "prod"); err == nil || err.Error() != "there is no app web on prod" || stdout != "" {
-		t.Errorf("deploy --remove of an app gone meanwhile: %v, printed %q", err, stdout)
+	if stdout, _, err := removing(t, c, home, "prod"); err != nil || stdout != "Removed web from prod\n" {
+		t.Errorf("deploy --remove of an app gone from k8s but tracked in server state: %v, printed %q", err, stdout)
 	}
 }
 

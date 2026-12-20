@@ -18,6 +18,46 @@ import (
 	"github.com/moostackhq/moostack/internal/terminal"
 )
 
+func testDefaultVolumeSizeFunc(storage clusterdir.Storage, specs []model.StorageProviderSpec) func(backend string) string {
+	return func(backend string) string {
+		prov, ok := storage.BackendProvider(backend)
+		if !ok {
+			prov = backend
+		}
+		sp, ok := storageProviderSpecByName(specs, prov)
+		if !ok {
+			return "1Gi"
+		}
+		pCfg := storage.Providers[prov]
+		bOpts := sp.EffectiveBackendOptions(rawBackendOptions(pCfg, backend, sp))
+		bounds := sp.Volume.Bounds
+		for _, ov := range sp.Volume.OptionOverrides {
+			if bOpts[ov.Option] == ov.Value {
+				bounds = ov.Bounds
+				break
+			}
+		}
+		if bounds.DefaultSize != "" {
+			return bounds.DefaultSize
+		}
+		return "1Gi"
+	}
+}
+
+func testVolumeResizeModeFunc(storage clusterdir.Storage, specs []model.StorageProviderSpec) func(backend string) model.ResizeMode {
+	return func(backend string) model.ResizeMode {
+		prov, ok := storage.BackendProvider(backend)
+		if !ok {
+			prov = backend
+		}
+		sp, ok := storageProviderSpecByName(specs, prov)
+		if !ok {
+			return model.ResizeNone
+		}
+		return sp.Volume.Resize
+	}
+}
+
 func TestDeployPlanVolumesAndResizeGolden(t *testing.T) {
 	dir := t.TempDir()
 	appYAML := `version: "1.0"
@@ -46,7 +86,7 @@ containers:
 	}
 	preview, err := spec.Resolve(appfile.ResolveInput{
 		DefaultStorage:    "hetzner",
-		DefaultVolumeSize: deploy.DefaultVolumeSizeFunc(clusterdir.Storage{}, testCLIStorageProviders()),
+		DefaultVolumeSize: testDefaultVolumeSizeFunc(clusterdir.Storage{}, testCLIStorageProviders()),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -293,7 +333,7 @@ containers:
 		}
 		app, err := spec.Resolve(appfile.ResolveInput{
 			DefaultStorage:    "local",
-			DefaultVolumeSize: deploy.DefaultVolumeSizeFunc(clusterdir.Storage{}, testCLIStorageProviders()),
+			DefaultVolumeSize: testDefaultVolumeSizeFunc(clusterdir.Storage{}, testCLIStorageProviders()),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -720,7 +760,7 @@ containers:
 	}
 	preview, err := spec.Resolve(appfile.ResolveInput{
 		DefaultStorage:    "blk-fast",
-		DefaultVolumeSize: deploy.DefaultVolumeSizeFunc(storage, specs),
+		DefaultVolumeSize: testDefaultVolumeSizeFunc(storage, specs),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -729,7 +769,7 @@ containers:
 		{Name: "fastdata", Storage: "blk-fast", SizeRaw: "40G", SizeBytes: 40_000_000_000},
 		{Name: "stddata", Storage: "blk-std", SizeRaw: "10G", SizeBytes: 10_000_000_000},
 	}
-	resizeOf := deploy.VolumeResizeModeFunc(storage, specs)
+	resizeOf := testVolumeResizeModeFunc(storage, specs)
 	got := formatDeployPlan(&deploy.DeployPlan{
 		ClusterRef:      "prod",
 		Spec:            spec,

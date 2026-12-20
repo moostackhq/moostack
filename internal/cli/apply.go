@@ -70,12 +70,12 @@ func clusterApply(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	state, hasState, err := d.State()
+	pin, hasPin, err := lookupControlPlanePin(env, d.Cluster.Ref)
 	if err != nil {
 		return err
 	}
-	if shouldUseServerClusterApply(d, state, hasState, cmd) {
-		handled, err := trySSHServerClusterApply(ctx, env, cmd, r, d)
+	if hasPin && !cmd.Bool("unreachable") && !cmd.Bool("lose-volumes") {
+		handled, err := trySSHServerClusterApply(ctx, env, cmd, r, d, pin)
 		if handled {
 			return err
 		}
@@ -96,7 +96,35 @@ func clusterApply(ctx context.Context, env Env, cmd *cli.Command) error {
 		cluster.LoseVolumes(cmd.Bool("lose-volumes")),
 	)
 	if err != nil {
-		return formatClusterError(err)
+		if !hasPin && strings.Contains(err.Error(), "already") {
+			if _, declCP, hasDecl := d.Cluster.ControlPlane(); hasDecl && declCP.Target != "" {
+				if _, ok, pinErr := resolveControlPlaneSSH(ctx, env, d, true); pinErr != nil {
+					return pinErr
+				} else if ok {
+					pin, hasPin, err = lookupControlPlanePin(env, d.Cluster.Ref)
+					if err != nil {
+						return err
+					}
+					if hasPin && !cmd.Bool("unreachable") && !cmd.Bool("lose-volumes") {
+						handled, serr := trySSHServerClusterApply(ctx, env, cmd, r, d, pin)
+						if handled {
+							return serr
+						}
+					}
+					plan, err = rec.Plan(
+						ctx,
+						d.Path,
+						tell,
+						cluster.DryRun(dryRun),
+						cluster.Unreachable(cmd.Bool("unreachable")),
+						cluster.LoseVolumes(cmd.Bool("lose-volumes")),
+					)
+				}
+			}
+		}
+		if err != nil {
+			return formatClusterError(err)
+		}
 	}
 	if plan.IsNoOp() {
 		for _, w := range plan.Warnings {

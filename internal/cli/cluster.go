@@ -82,16 +82,6 @@ func clusterCommand(env Env) *cli.Command {
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error { return nodeRemove(ctx, env, cmd) },
 			},
-			{
-				Name:      "domain",
-				Usage:     "give the cluster its domain, at which its console is served as console.<domain> and each route that asks at its default host, or print the domain",
-				ArgsUsage: "[domain]",
-				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "remove", Usage: "remove the cluster's domain, and with it the console's name and every default host"},
-					yesFlag(),
-				},
-				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterDomain(ctx, env, cmd) },
-			},
 			storageCommand(env),
 			{
 				Name:   "list",
@@ -319,9 +309,6 @@ func clusterClone(ctx context.Context, env Env, cmd *cli.Command) error {
 		if got, _ := clusterdir.ParseRef(d.Cluster.Ref); got != ref {
 			err = fmt.Errorf("it is the cluster directory of %s, not of %s", d.Cluster.Ref, ref)
 		}
-	}
-	if err == nil {
-		_, _, err = d.State()
 	}
 	if err != nil {
 		os.RemoveAll(dir)

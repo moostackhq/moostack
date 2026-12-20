@@ -27,7 +27,6 @@ import (
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
-	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
@@ -279,9 +278,6 @@ type joiningConn struct {
 }
 
 func (j joiningConn) Run(ctx context.Context, cmd string, stdin io.Reader) (sshclient.Result, error) {
-	if cmd == AppliedCommitScript {
-		return j.fakeConn.Run(ctx, cmd, stdin)
-	}
 	*j.asked = append(*j.asked, j.n.target+": "+cmd)
 	switch {
 	case strings.HasPrefix(cmd, `echo "arch=`):
@@ -493,7 +489,7 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 			Ref:    "prod",
 			Engine: eng,
 			AddCP: &cluster.PlannedNodeAdd{
-				Node: clusterdir.Node{
+				Node: cluster.Node{
 					Name:           "node1",
 					Target:         "root@h1",
 					ControlPlane:   true,
@@ -655,113 +651,5 @@ func TestClusterOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
 	clusterCfg := orch.(*k3s.Backend).ClusterConfig()
 	if clusterCfg.Email != "ops@example.com" || clusterCfg.ACMEServer != "https://acme.example.test/directory" || clusterCfg.ACMECA != caPEM {
 		t.Errorf("clusterOrchestratorFactory ACME = %+v, want forwarded spec", clusterCfg)
-	}
-}
-
-func TestDeployOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
-	t.Parallel()
-	checkOrch, err := deployOrchestratorFactory(Env{})(nil, deploy.OrchestratorSpec{})
-	if err != nil {
-		t.Fatalf("check-mode factory: %v", err)
-	}
-	if _, ok := checkOrch.(*k3s.Backend); !ok {
-		t.Fatalf("check-mode factory returned %T, want *k3s.Backend", checkOrch)
-	}
-
-	if _, err := deployOrchestratorFactory(Env{})(nil, deploy.OrchestratorSpec{
-		Engine: clusterdir.Engine{Type: "", Version: "v1.35.0+k3s1"},
-	}); err == nil {
-		t.Fatal("partial empty engine type succeeded, want error")
-	}
-
-	if _, err := deployOrchestratorFactory(Env{})(nil, deploy.OrchestratorSpec{
-		Engine: clusterdir.Engine{Type: "nomad", Version: "1.0.0"},
-	}); err == nil {
-		t.Fatal("unsupported engine type succeeded, want error")
-	}
-
-	var gotHost orchestrator.Host
-	stubOrch := &orchestratortest.Fake{}
-	stubHost := orchestratorHost{&stubRemote{}}
-	overridden, err := deployOrchestratorFactory(Env{
-		Orchestrator: func(cp orchestrator.Host) orchestrator.Orchestrator {
-			gotHost = cp
-			return stubOrch
-		},
-	})(stubHost, deploy.OrchestratorSpec{Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}})
-	if err != nil {
-		t.Fatalf("override factory: %v", err)
-	}
-	if overridden != stubOrch || gotHost != stubHost {
-		t.Fatalf("override factory returned (%v, host=%v), want (%v, %v)", overridden, gotHost, stubOrch, stubHost)
-	}
-
-	pki, err := registry.GeneratePKI(netip.MustParseAddr("10.0.0.2"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeTLS := pki.NodeTLS()
-	spec := deploy.OrchestratorSpec{
-		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
-		ACME: clusterdir.ACME{
-			Email:  "deploy-ops@example.com",
-			Server: "https://acme-deploy.example.test/directory",
-			CA:     string(nodeTLS.CACert),
-		},
-	}
-	orch, err := deployOrchestratorFactory(Env{})(nil, spec)
-	if err != nil {
-		t.Fatalf("deployOrchestratorFactory: %v", err)
-	}
-	backend, ok := orch.(*k3s.Backend)
-	if !ok {
-		t.Fatalf("deployOrchestratorFactory returned %T, want *k3s.Backend", orch)
-	}
-	host := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
-	n := model.Node{
-		Name:           "node1",
-		ControlPlane:   true,
-		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
-		PublicAddress:  netip.MustParseAddr("203.0.113.10"),
-		Interface:      "ens10",
-		Architecture:   "amd64",
-		MemoryMiB:      2048,
-		RegistryTLS: &model.RegistryTLS{
-			CACert:     nodeTLS.CACert,
-			ClientCert: nodeTLS.ClientCert,
-			ClientKey:  nodeTLS.ClientKey,
-		},
-	}
-	addErr := backend.AddNode(context.Background(), orchestratorHost{host}, n, func(orchestrator.Progress) {})
-	written := strings.Join(host.asked, "\n")
-	stopped := strings.Join(host.stopped, "\n")
-	if !strings.Contains(stopped, "v1.37.2+k3s1") {
-		t.Errorf("k3s install command missing forwarded engine version v1.37.2+k3s1 (stopped=%q, err=%v)", stopped, addErr)
-	}
-	for _, want := range []string{
-		defaults.Load().Components.CertManager,
-		registry.Name,
-		":5000",
-		"BEGIN CERTIFICATE",
-	} {
-		if !strings.Contains(written, want) {
-			t.Errorf("k3s uploads missing forwarded deploy spec field %q (AddNode err=%v)", want, addErr)
-		}
-	}
-	deployCfg := backend.ClusterConfig()
-	if deployCfg.Email != "deploy-ops@example.com" || deployCfg.ACMEServer != "https://acme-deploy.example.test/directory" || deployCfg.ACMECA != string(nodeTLS.CACert) {
-		t.Errorf("deployOrchestratorFactory ACME = %+v, want forwarded spec", deployCfg)
-	}
-
-	explicitSpec := spec
-	explicitSpec.CertManagerVersion = "v1.19.9"
-	explicitOrch, err := deployOrchestratorFactory(Env{})(nil, explicitSpec)
-	if err != nil {
-		t.Fatalf("deployOrchestratorFactory(explicit cert-manager): %v", err)
-	}
-	host2 := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
-	_ = explicitOrch.(*k3s.Backend).AddNode(context.Background(), orchestratorHost{host2}, n, func(orchestrator.Progress) {})
-	if !strings.Contains(strings.Join(host2.asked, "\n"), "v1.19.9") {
-		t.Errorf("k3s uploads missing explicit CertManagerVersion v1.19.9")
 	}
 }

@@ -1,0 +1,439 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/hostkeys"
+	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/store"
+	"github.com/moostackhq/moostack/internal/terminal"
+)
+
+func TestServerStateSentinelAndHostKeysLifecycle(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	dir := prodDir(t, home).Path
+
+	assertNoStateFiles := func(step string) {
+		t.Helper()
+		for _, name := range []string{"cluster.state.yaml", "cluster.state.yml"} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+				t.Fatalf("%s created legacy %s: %v", step, name, err)
+			}
+		}
+	}
+
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	assertNoStateFiles("CP bootstrap")
+
+	hkPath := filepath.Join(home, ".config", hostkeys.FileName)
+	info, err := os.Stat(hkPath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", hkPath, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("%s permissions = %04o, want 0600", hkPath, perm)
+	}
+	pin, ok := testCPPin(t, home, "prod")
+	if !ok {
+		t.Fatal("missing CP pin after bootstrap")
+	}
+	if pin.NodeName != "node1" || pin.Target != "root@h1" {
+		t.Errorf("CP pin = %+v, want node1/root@h1", pin)
+	}
+
+	gotSentinel := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile])
+	if gotSentinel != ServerManagedSentinel {
+		t.Fatalf("%s = %q, want %q", AppliedCommitFile, gotSentinel, ServerManagedSentinel)
+	}
+	if len(gotSentinel) == 40 && strings.Trim(gotSentinel, "0123456789abcdef") == "" {
+		t.Fatalf("sentinel %q must not look like a 40-hex commit SHA", gotSentinel)
+	}
+
+	c.locked = true
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+	assertNoStateFiles("worker add")
+
+	if err := prodDir(t, home).SetDomain("c1.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	c.dns["console.c1.example.com"] = nil
+	commitClusterDir(t, home, "set domain")
+	mustRun(t, c, home, "cluster", "apply", "-y")
+	assertNoStateFiles("config apply")
+
+	mustRun(t, c, home, "cluster", "status")
+	exp := mustRun(t, c, home, "cluster", "export")
+	if !strings.Contains(exp, "domain: c1.example.com") {
+		t.Errorf("cluster export missing domain:\n%s", exp)
+	}
+	assertNoStateFiles("status+export")
+
+	op, err := c.stateStore.StartOperation(t.Context(), store.StartOperationParams{
+		ID:       "op-cutover-lock",
+		Kind:     "test.hold",
+		BootID:   "boot-other",
+		Now:      time.Now().UTC(),
+		LeaseTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("StartOperation: %v", err)
+	}
+	if _, err := onFake(t, c, home, "cluster", "node-remove", "-y", "node2"); err == nil || !strings.Contains(err.Error(), "another operation is currently running") {
+		t.Fatalf("worker removal while server lock held = %v, want server lock refusal", err)
+	}
+	if err := c.stateStore.FinishOperation(t.Context(), op.Operation.ID, "boot-other", store.OpSucceeded, "", nil, time.Now().UTC()); err != nil {
+		t.Fatalf("FinishOperation: %v", err)
+	}
+
+	mustRun(t, c, home, "cluster", "node-remove", "-y", "node2")
+	assertNoStateFiles("worker remove")
+
+	if _, err := onFake(t, c, home, "cluster", "node-remove", "--yes", "node1"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
+		t.Fatalf("CP teardown under SSH flock = %v, want SSH flock refusal", err)
+	}
+	c.locked = false
+
+	origKey := c.hosts["root@h1"].key
+	c.hosts["root@h1"].key = testHostKey(t)
+	if _, err := onFake(t, c, home, "cluster", "status"); err == nil || !strings.Contains(err.Error(), "host key mismatch") {
+		t.Fatalf("cluster status against MITM CP = %v, want host key mismatch", err)
+	}
+	c.hosts["root@h1"].key = origKey
+
+	mustRun(t, c, home, "cluster", "node-remove", "--yes", "node1")
+	assertNoStateFiles("CP teardown")
+	if _, ok := testCPPin(t, home, "prod"); ok {
+		t.Errorf("CP pin still present after CP teardown")
+	}
+	if _, exists := c.hosts["root@h1"].files[AppliedCommitFile]; exists {
+		t.Errorf("sentinel %s still present after CP teardown", AppliedCommitFile)
+	}
+}
+
+func TestClonedClusterFirstConnectTrustPromptAndNonInteractiveRefusal(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+	hkPath := filepath.Join(home, ".config", hostkeys.FileName)
+	if err := os.Remove(hkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := onFake(t, c, home, "cluster", "export"); err == nil || !strings.Contains(err.Error(), "no pinned SSH host key") {
+		t.Fatalf("non-interactive cluster export without pin = %v, want refusal", err)
+	}
+	if _, ok := testCPPin(t, home, "prod"); ok {
+		t.Fatal("non-interactive refusal unexpectedly saved a pin")
+	}
+
+	var declinePrompt bytes.Buffer
+	declineEnv := fakeEnvFor(c, home, &bytes.Buffer{})
+	declineEnv.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+		pt := &probeTerminal{
+			out:      &declinePrompt,
+			readLine: func() (string, error) { return "n", nil },
+		}
+		return pt, pt
+	}
+	if err := New(declineEnv).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "export"}); err == nil || !strings.Contains(err.Error(), "aborted") {
+		t.Fatalf("declining trust prompt = %v, want abort", err)
+	}
+	wantFP := ssh.FingerprintSHA256(c.hosts["root@h1"].key)
+	if !strings.Contains(declinePrompt.String(), wantFP) || !strings.Contains(declinePrompt.String(), "Trust and pin") {
+		t.Errorf("trust prompt missing fingerprint %s or question:\n%s", wantFP, declinePrompt.String())
+	}
+	if _, ok := testCPPin(t, home, "prod"); ok {
+		t.Fatal("declined trust prompt saved a pin")
+	}
+
+	var acceptOut, acceptPrompt bytes.Buffer
+	acceptEnv := fakeEnvFor(c, home, &acceptOut)
+	acceptEnv.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+		pt := &probeTerminal{
+			out:      &acceptPrompt,
+			readLine: func() (string, error) { return "y", nil },
+		}
+		return pt, pt
+	}
+	if err := New(acceptEnv).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "export"}); err != nil {
+		t.Fatalf("accepting trust prompt failed: %v\n%s", err, acceptOut.String())
+	}
+	if !strings.Contains(acceptOut.String(), "ref: prod") {
+		t.Errorf("cluster export after pinning = %q, want ref: prod", acceptOut.String())
+	}
+	pin, ok := testCPPin(t, home, "prod")
+	if !ok || pin.NodeName != "node1" || pin.Target != "root@h1" {
+		t.Fatalf("pin after accepting trust prompt = (%+v, %t), want node1/root@h1", pin, ok)
+	}
+	if _, err := os.Stat(hkPath); err != nil {
+		t.Fatalf("expected %s to exist after pinning: %v", hkPath, err)
+	}
+}
+
+func TestUnknownClusterSubcommandsFailClosedWhileReadOnlyStorageWorks(t *testing.T) {
+	t.Parallel()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+	for _, args := range [][]string{
+		{"cluster", "domain"},
+		{"cluster", "domain", "-y", "c1.example.com"},
+		{"cluster", "storage", "set", "hetzner"},
+		{"cluster", "storage", "default", "local"},
+		{"cluster", "storage", "remove", "hetzner"},
+	} {
+		out, err := onFake(t, c, home, args...)
+		if err == nil {
+			t.Errorf("unknown command %v succeeded:\n%s", args, out)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"cluster", "storage"},
+		{"cluster", "storage", "list"},
+		{"cluster", "storage", "providers"},
+	} {
+		if out, err := onFake(t, c, home, args...); err != nil {
+			t.Errorf("read-only %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var buf bytes.Buffer
+	env := fakeEnvFor(c, home, &buf)
+	_ = New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "status"})
+}
+
+func TestClusterHostKeyPinningAndLifecycleGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("interactive status on unprovisioned bare VPS does not poison host-keys.json", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		d := prodDir(t, home)
+		if err := d.SetDeclaredNode("node1", clusterdir.DeclaredNode{Target: "root@h1", ControlPlane: true}); err != nil {
+			t.Fatal(err)
+		}
+		commitClusterDir(t, home, "declare node1")
+
+		var out, prompt bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &prompt, readLine: func() (string, error) { return "y", nil }}
+			return pt, pt
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "status"}); err != nil {
+			t.Fatalf("interactive status on unprovisioned cluster: %v", err)
+		}
+		if _, ok := testCPPin(t, home, "prod"); ok {
+			t.Fatal("interactive status poisoned host-keys.json for unprovisioned VPS")
+		}
+		mustRun(t, c, home, "cluster", "apply", "-y")
+	})
+
+	t.Run("cloned repo interactive cluster apply, node-add, and ANSI prompt sanitization", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		hkPath := filepath.Join(home, ".config", hostkeys.FileName)
+		if err := os.Remove(hkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		var prompt bytes.Buffer
+		env := fakeEnvFor(c, home, &bytes.Buffer{})
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &prompt, readLine: func() (string, error) { return "y", nil }}
+			return pt, pt
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "apply", "-y"}); err != nil {
+			t.Fatalf("cloned repo interactive cluster apply: %v", err)
+		}
+		if _, ok := testCPPin(t, home, "prod"); !ok {
+			t.Fatal("cloned repo cluster apply did not save CP pin")
+		}
+
+		if err := os.Remove(hkPath); err != nil {
+			t.Fatal(err)
+		}
+		c.host("root@h2", "10.0.0.3")
+		env2 := fakeEnvFor(c, home, &bytes.Buffer{})
+		env2.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "y", nil }}
+			return pt, pt
+		}
+		if err := New(env2).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h2"}); err != nil {
+			t.Fatalf("cloned repo interactive node-add: %v", err)
+		}
+
+		cBad, homeBad := fakeProd(t)
+		dBad := prodDir(t, homeBad)
+		evilTarget := "root@h1\x1b[31mFAKE"
+		cBad.hosts[evilTarget] = cBad.hosts["root@h1"]
+		if err := dBad.SetDeclaredNode("node1", clusterdir.DeclaredNode{Target: evilTarget, ControlPlane: true}); err != nil {
+			t.Fatal(err)
+		}
+		var ansiPrompt bytes.Buffer
+		envBad := fakeEnvFor(cBad, homeBad, &bytes.Buffer{})
+		envBad.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &ansiPrompt, readLine: func() (string, error) { return "n", nil }}
+			return pt, pt
+		}
+		_ = New(envBad).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "export"})
+		if strings.Contains(ansiPrompt.String(), "\x1b") {
+			t.Fatalf("trust prompt leaked ANSI escape sequences: %q", ansiPrompt.String())
+		}
+	})
+
+	t.Run("stale local CP target converges without ConcurrentChangeError loop", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		c.hosts["ops@h1-new"] = c.hosts["root@h1"]
+
+		cpRec, err := c.stateStore.GetNode(t.Context(), "node1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cpRec.Target = "ops@h1-new"
+		if err := c.stateStore.UpsertNode(t.Context(), cpRec); err != nil {
+			t.Fatal(err)
+		}
+		d := prodDir(t, home)
+		if err := d.SetDeclaredNode("node1", clusterdir.DeclaredNode{Target: "ops@h1-new", ControlPlane: true}); err != nil {
+			t.Fatal(err)
+		}
+		commitClusterDir(t, home, "rotate cp target")
+
+		if _, err := onFake(t, c, home, "cluster", "apply", "-y"); err != nil {
+			t.Fatalf("cluster apply with stale local CP pin = %v", err)
+		}
+		pin, ok := testCPPin(t, home, "prod")
+		if !ok || pin.Target != "ops@h1-new" {
+			t.Fatalf("local pin target not refreshed: %+v", pin)
+		}
+	})
+
+	t.Run("crash before sentinel and BootstrapCluster self-heals on cluster apply rerun", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		delete(c.hosts["root@h1"].files, AppliedCommitFile)
+		if err := c.stateStore.DeleteNode(t.Context(), "node1"); err != nil {
+			t.Fatal(err)
+		}
+
+		mustRun(t, c, home, "cluster", "apply", "-y")
+		if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != ServerManagedSentinel {
+			t.Fatalf("sentinel not repaired on rerun: %q", got)
+		}
+		if _, err := c.stateStore.GetNode(t.Context(), "node1"); err != nil {
+			t.Fatalf("CP node record not repaired on rerun: %v", err)
+		}
+	})
+
+	t.Run("server upgrade and cluster remove respect server SQLite operation_lock", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+		op, err := c.stateStore.StartOperation(t.Context(), store.StartOperationParams{
+			ID:       "op-busy-guard",
+			Kind:     "test.hold",
+			BootID:   "boot-other",
+			Now:      time.Now().UTC(),
+			LeaseTTL: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var rmOut bytes.Buffer
+		rmEnv := fakeEnvFor(c, home, &rmOut)
+		rmEnv.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "prod", nil }}
+			return pt, pt
+		}
+		if err := New(rmEnv).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"}); err == nil || !strings.Contains(err.Error(), "another operation") {
+			t.Fatalf("cluster remove under SQLite lock = %v, want lock refusal", err)
+		}
+
+		if err := c.stateStore.FinishOperation(t.Context(), op.Operation.ID, "boot-other", store.OpSucceeded, "", nil, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("cluster remove refuses corrupt worker host key and warns on targetless UI worker", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		if err := c.stateStore.UpsertNode(t.Context(), store.NodeRecord{
+			Name:           "ui-worker",
+			PrivateAddress: "10.0.0.4",
+			Status:         store.NodeStatusActive,
+			UpdatedAt:      time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var uiPrompt bytes.Buffer
+		uiEnv := fakeEnvFor(c, home, &bytes.Buffer{})
+		uiEnv.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &uiPrompt, readLine: func() (string, error) { return "cancel", nil }}
+			return pt, pt
+		}
+		_ = New(uiEnv).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		if !strings.Contains(uiPrompt.String(), "ui-worker") || !strings.Contains(uiPrompt.String(), "manually") {
+			t.Fatalf("cluster remove did not warn about targetless UI worker:\n%s", uiPrompt.String())
+		}
+
+		if err := c.stateStore.UpsertNode(t.Context(), store.NodeRecord{
+			Name:           "corrupt-worker",
+			Target:         "root@h2",
+			HostKey:        "corrupt-key",
+			PrivateAddress: "10.0.0.3",
+			Status:         store.NodeStatusActive,
+			UpdatedAt:      time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		corruptEnv := fakeEnvFor(c, home, &bytes.Buffer{})
+		corruptEnv.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "prod", nil }}
+			return pt, pt
+		}
+		if err := New(corruptEnv).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"}); err == nil || !strings.Contains(err.Error(), "host key") {
+			t.Fatalf("cluster remove with corrupt worker host key = %v, want host key refusal", err)
+		}
+	})
+
+	t.Run("cluster storage providers prints cluster.yaml keys rather than --flag syntax", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		c.orch.Supported = &orchestrator.Capabilities{
+			MetricsServer:    true,
+			StorageProviders: []model.StorageProviderSpec{{Name: "hetzner", ProviderOptions: []model.StorageOptionSpec{{Name: "volume_location", Description: "region", RequiresOption: "project_id"}}}},
+		}
+		out := mustRun(t, c, home, "cluster", "storage", "providers")
+		if strings.Contains(out, "--volume-location") || strings.Contains(out, "--project-id") {
+			t.Fatalf("cluster storage providers printed --flag syntax:\n%s", out)
+		}
+		if !strings.Contains(out, "volume_location") || !strings.Contains(out, "requires project_id") {
+			t.Fatalf("cluster storage providers missing cluster.yaml key format:\n%s", out)
+		}
+	})
+}

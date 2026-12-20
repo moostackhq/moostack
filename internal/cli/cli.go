@@ -171,6 +171,14 @@ func setUsageErrorHandler(cmd *cli.Command) {
 			return err
 		}
 	}
+	if cmd.Action == nil && len(cmd.Commands) > 0 {
+		cmd.Action = func(_ context.Context, c *cli.Command) error {
+			if arg := c.Args().First(); arg != "" {
+				return fmt.Errorf("unknown command %q; see --help", arg)
+			}
+			return cli.ShowSubcommandHelp(c)
+		}
+	}
 	for _, sub := range cmd.Commands {
 		setUsageErrorHandler(sub)
 	}
@@ -277,7 +285,7 @@ var errNoActiveCluster = errors.New("which cluster? pass -c <cluster ref>, or se
 
 func clusterPath(env Env, cmd *cli.Command) (string, error) {
 	if cmd.IsSet("server") {
-		return "", errors.New("--server is not supported by this command yet; use -c <cluster ref> or -C <dir>")
+		return "", errors.New("--server is not supported by this command; use -c <cluster ref> or -C <dir>")
 	}
 	d, err := dirFlag(cmd)
 	if err != nil {

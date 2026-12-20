@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
+	"github.com/moostackhq/moostack/internal/hostkeys"
 	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -36,11 +38,6 @@ func runClusterExport(ctx context.Context, env Env, cmd *cli.Command) error {
 		return errors.New("--output is empty; give a file path")
 	}
 
-	target, err := resolveAppTarget(env, cmd, false)
-	if err != nil {
-		return err
-	}
-
 	r := newReport(env)
 	defer r.Close()
 	ctx, stop := interrupt.Context(ctx, func(code int) {
@@ -48,6 +45,11 @@ func runClusterExport(ctx context.Context, env Env, cmd *cli.Command) error {
 		env.Exit(code)
 	})
 	defer stop()
+
+	target, err := resolveAppTarget(ctx, env, cmd, false)
+	if err != nil {
+		return err
+	}
 
 	var connStep *tui.Step
 	if !target.direct {
@@ -91,12 +93,6 @@ func runClusterExport(ctx context.Context, env Env, cmd *cli.Command) error {
 }
 
 func hasStandaloneClusterFile(dir string) bool {
-	if _, err := os.Stat(filepath.Join(dir, clusterdir.StateFileName)); err == nil {
-		return false
-	}
-	if _, err := os.Stat(filepath.Join(dir, "cluster.state.yml")); err == nil {
-		return false
-	}
 	if _, err := os.Stat(filepath.Join(dir, clusterdir.FileName)); err == nil {
 		return true
 	}
@@ -148,7 +144,7 @@ func runDirectClusterApply(ctx context.Context, env Env, cmd *cli.Command, clien
 	return executeServerClusterApply(ctx, env, cmd, r, client, targetLabel, true, filepath.Dir(clusterPath), cl)
 }
 
-func shouldUseServerClusterApply(d *clusterdir.Dir, state clusterdir.State, hasState bool, cmd *cli.Command) bool {
+func shouldUseServerClusterApply(d *clusterdir.Dir, state cluster.State, hasState bool, cmd *cli.Command) bool {
 	if !hasState || len(state.Nodes) == 0 {
 		return false
 	}
@@ -156,7 +152,7 @@ func shouldUseServerClusterApply(d *clusterdir.Dir, state clusterdir.State, hasS
 		return false
 	}
 	var hasCP bool
-	stateByName := make(map[string]clusterdir.Node, len(state.Nodes))
+	stateByName := make(map[string]cluster.Node, len(state.Nodes))
 	for _, n := range state.Nodes {
 		stateByName[n.Name] = n
 		if n.ControlPlane {
@@ -166,7 +162,7 @@ func shouldUseServerClusterApply(d *clusterdir.Dir, state clusterdir.State, hasS
 	if !hasCP {
 		return false
 	}
-	if d.Cluster.Engine != state.Engine {
+	if state.Engine.Type != "" && d.Cluster.Engine != state.Engine {
 		return false
 	}
 	if d.Cluster.Components.Server != "" && state.Components.Server != "" && !cluster.SameLiveComponentVersion(state.Components.Server, d.Cluster.Components.Server) {
@@ -189,7 +185,7 @@ func shouldUseServerClusterApply(d *clusterdir.Dir, state clusterdir.State, hasS
 		if decl.ControlPlane != st.ControlPlane {
 			return false
 		}
-		if decl.PrivateAddress.IsValid() && decl.PrivateAddress != st.PrivateAddress {
+		if decl.PrivateAddress.IsValid() && st.PrivateAddress.IsValid() && decl.PrivateAddress != st.PrivateAddress {
 			return false
 		}
 		if decl.Target != "" && decl.Target != st.Target {
@@ -197,6 +193,9 @@ func shouldUseServerClusterApply(d *clusterdir.Dir, state clusterdir.State, hasS
 		}
 	}
 	for _, st := range state.Nodes {
+		if !st.ControlPlane && st.Target == "" {
+			continue
+		}
 		if _, keep := d.Cluster.Nodes[st.Name]; !keep {
 			return false
 		}
@@ -204,7 +203,7 @@ func shouldUseServerClusterApply(d *clusterdir.Dir, state clusterdir.State, hasS
 	return true
 }
 
-func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r *tui.Report, d *clusterdir.Dir) (handled bool, err error) {
+func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r *tui.Report, d *clusterdir.Dir, pin hostkeys.ControlPlanePin) (handled bool, err error) {
 	dryRun := cmd.Bool("dry-run")
 	repo, repoErr := gitrepo.Open(ctx, d.Path)
 	if repoErr == nil {
@@ -215,7 +214,7 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		var unrelated []string
 		for _, f := range dirty {
 			switch f {
-			case "cluster.yaml", "cluster.yml", "cluster.state.yaml", "cluster.state.yml":
+			case "cluster.yaml", "cluster.yml":
 			default:
 				unrelated = append(unrelated, f)
 			}
@@ -232,13 +231,6 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 				return true, oerr
 			}
 			d = refreshed
-			stateNow, hasStateNow, serr := d.State()
-			if serr != nil {
-				return true, serr
-			}
-			if !shouldUseServerClusterApply(d, stateNow, hasStateNow, cmd) {
-				return false, nil
-			}
 		}
 		expectedRef := expectedClusterRef(ctx, env, d.Path, repo)
 		if expectedRef != "" && d.Cluster.Ref != expectedRef {
@@ -246,12 +238,13 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		}
 	}
 
-	cp, ok, err := d.ControlPlane()
+	cpName, declCP, hasDeclCP := d.Cluster.ControlPlane()
+	if !hasDeclCP || cpName != pin.NodeName || (declCP.Target != "" && declCP.Target != pin.Target) {
+		return false, nil
+	}
+	cp, err := cluster.NodeFromControlPlanePin(pin)
 	if err != nil {
 		return true, err
-	}
-	if !ok {
-		return false, nil
 	}
 
 	inspectStep := r.Step("Inspecting " + d.Cluster.Ref)
@@ -282,12 +275,90 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		failOrInterruptStep(ctx, inspectStep)
 		return true, err
 	}
-	state, _, err := d.State()
-	if err != nil {
-		failOrInterruptStep(ctx, inspectStep)
-		return true, err
+	hasCPNodeRec := false
+	for _, nr := range status.NodeRecords {
+		if nr.ControlPlane {
+			hasCPNodeRec = true
+			break
+		}
 	}
-	stateByName := make(map[string]clusterdir.Node, len(state.Nodes))
+	if !dryRun && (status.ClusterState == nil || !hasCPNodeRec) {
+		if merr := markServerManaged(ctx, cpConn); merr != nil {
+			failOrInterruptStep(ctx, inspectStep)
+			return true, fmt.Errorf("marking cluster as server-managed: %w", merr)
+		}
+		seedCP := cp
+		for _, ln := range status.Nodes {
+			if ln.Name == seedCP.Name || ln.ControlPlane {
+				if !seedCP.PrivateAddress.IsValid() {
+					seedCP.PrivateAddress, _ = netip.ParseAddr(strings.TrimSpace(ln.Address))
+				}
+				if !seedCP.PublicAddress.IsValid() {
+					seedCP.PublicAddress, _ = netip.ParseAddr(strings.TrimSpace(ln.PublicAddress))
+				}
+				seedCP.Architecture = cmp.Or(seedCP.Architecture, ln.Architecture)
+				if seedCP.MemoryMiB == 0 {
+					seedCP.MemoryMiB = ln.MemoryMiB
+				}
+				break
+			}
+		}
+		seedState, _ := cluster.StateFromServer(status.ClusterState, status.NodeRecords, status.Nodes, status.State, &pin)
+		seedComps := map[string]string{}
+		if v := cmp.Or(seedState.Components.Server, d.Cluster.Components.Server); v != "" {
+			seedComps["server"] = v
+		}
+		if v := cmp.Or(seedState.Components.Zot, d.Cluster.Components.Zot); v != "" {
+			seedComps["zot"] = v
+		}
+		if v := cmp.Or(seedState.Components.CertManager, d.Cluster.Components.CertManager); v != "" {
+			seedComps["cert_manager"] = v
+		}
+		var cpBoot *server.BootstrapNode
+		if seedCP.PrivateAddress.IsValid() {
+			var pubStr string
+			if seedCP.PublicAddress.IsValid() {
+				pubStr = seedCP.PublicAddress.String()
+			}
+			cpBoot = &server.BootstrapNode{
+				Name:           seedCP.Name,
+				Target:         seedCP.Target,
+				HostKey:        hostkeys.MarshalPublicKey(seedCP.HostKey),
+				PrivateAddress: seedCP.PrivateAddress.String(),
+				PublicAddress:  pubStr,
+				Interface:      seedCP.Interface,
+				Architecture:   seedCP.Architecture,
+				MemoryMiB:      seedCP.MemoryMiB,
+			}
+		}
+		if berr := apiClient.BootstrapCluster(ctx, server.BootstrapClusterRequest{
+			Ref: d.Cluster.Ref,
+			Engine: store.EngineSpec{
+				Type:    cmp.Or(seedState.Engine.Type, d.Cluster.Engine.Type),
+				Version: cmp.Or(seedState.Engine.Version, d.Cluster.Engine.Version),
+			},
+			Components:   seedComps,
+			ControlPlane: cpBoot,
+		}); berr != nil {
+			failOrInterruptStep(ctx, inspectStep)
+			return true, mapNodeAPIError("", berr)
+		}
+		if refreshedStatus, rerr := apiClient.ClusterStatus(ctx); rerr == nil {
+			status = refreshedStatus
+		}
+	}
+	state, hasState := cluster.StateFromServer(status.ClusterState, status.NodeRecords, status.Nodes, status.State, &pin)
+	if state.Engine.Type == "" {
+		state.Engine.Type = d.Cluster.Engine.Type
+	}
+	if state.Engine.Version == "" {
+		state.Engine.Version = d.Cluster.Engine.Version
+	}
+	if !shouldUseServerClusterApply(d, state, hasState, cmd) {
+		inspectStep.Done()
+		return false, nil
+	}
+	stateByName := make(map[string]cluster.Node, len(state.Nodes))
 	for _, n := range state.Nodes {
 		stateByName[n.Name] = n
 	}
@@ -299,8 +370,8 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		_, inState := stateByName[ln.Name]
 		if !inDecl && !inState {
 			strayWarnings = append(strayWarnings, fmt.Sprintf(
-				"stray node %s is on %s but not in cluster.yaml or %s; remove it with mooctl -c %s cluster node-remove %s",
-				ln.Name, d.Cluster.Ref, clusterdir.StateFileName, d.Cluster.Ref, ln.Name,
+				"stray node %s is on %s but not in cluster.yaml or cluster state; remove it with mooctl -c %s cluster node-remove %s",
+				ln.Name, d.Cluster.Ref, d.Cluster.Ref, ln.Name,
 			))
 		}
 	}
@@ -361,9 +432,8 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 			dirtyClusterFiles = df
 		}
 	}
-	staleLocalState := localStateNeedsSync(state, status.State)
 
-	if plan.Empty && len(dirtyClusterFiles) == 0 && !staleLocalState {
+	if plan.Empty && len(dirtyClusterFiles) == 0 {
 		for _, w := range plan.Warnings {
 			r.Warn("%s", w)
 		}
@@ -371,7 +441,7 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		return true, nil
 	}
 
-	formatted := formatServerClusterPlanWithDirty(plan, len(dirtyClusterFiles) > 0 || staleLocalState)
+	formatted := formatServerClusterPlanWithDirty(plan, len(dirtyClusterFiles) > 0)
 	if dryRun {
 		fmt.Fprint(env.Stderr, cleanPlan(formatted))
 		return true, nil
@@ -407,51 +477,13 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 			return true, err
 		}
 	}
-	if !plan.Empty || staleLocalState {
-		syncStep := r.Step("Recording " + d.Cluster.Ref)
-		afterStatus, serr := apiClient.ClusterStatus(ctx)
-		if serr != nil {
-			failOrInterruptStep(ctx, syncStep)
-			return true, fmt.Errorf("reading cluster status after apply: %w", serr)
-		}
-		if uerr := d.UpdateState(func(s *clusterdir.State) error {
-			if afterStatus.State.Features.MetricsServer {
-				s.Components.MetricsServer = afterStatus.State.Features.MetricsServerVersion
-			} else {
-				s.Components.MetricsServer = ""
-			}
-			var stVers map[string]string
-			for _, ps := range afterStatus.State.Storage {
-				if ps.Name == "local" || ps.Version == "" {
-					continue
-				}
-				if stVers == nil {
-					stVers = map[string]string{}
-				}
-				stVers[ps.Name] = ps.Version
-			}
-			s.Storage = stVers
-			return nil
-		}); uerr != nil {
-			failOrInterruptStep(ctx, syncStep)
-			return true, fmt.Errorf("updating %s: %w", clusterdir.StateFileName, uerr)
-		}
-		syncStep.Done()
-	}
 	if repoErr == nil {
 		if dirty, derr := repo.DirtyFiles(ctx); derr == nil && len(dirty) > 0 {
-			commitID, cerr := repo.Commit(ctx, "cluster apply")
+			commitID, cerr := repo.CommitFiles(ctx, "cluster apply", "cluster.yaml", "cluster.yml")
 			if cerr != nil {
 				return true, fmt.Errorf("committing %s: %w", d.Path, cerr)
 			}
 			if commitID != "" {
-				recStep := r.Step("Recording commit on " + cp.Name)
-				if rerr := (remoteHost{cpConn}).RecordCommit(ctx, commitID); rerr != nil {
-					recStep.Fail()
-					r.Warn("recording applied commit on %s failed: %v", cp.Name, rerr)
-				} else {
-					recStep.Done()
-				}
 				if hasRem, herr := repo.HasRemote(ctx); herr == nil && hasRem {
 					pushStep := r.Step("Pushing " + d.Cluster.Ref)
 					if pushErr := repo.Push(ctx); pushErr != nil {
@@ -769,23 +801,6 @@ func clusterPhaseReporter(r *tui.Report, phase string) (func(orchestrator.Progre
 	})
 }
 
-func localStateNeedsSync(state clusterdir.State, live model.ClusterState) bool {
-	wantMS := ""
-	if live.Features.MetricsServer {
-		wantMS = live.Features.MetricsServerVersion
-	}
-	if state.Components.MetricsServer != wantMS {
-		return true
-	}
-	liveStorage := map[string]string{}
-	for _, ps := range live.Storage {
-		if ps.Name != "" && ps.Name != "local" && ps.Version != "" {
-			liveStorage[ps.Name] = ps.Version
-		}
-	}
-	return !maps.Equal(state.Storage, liveStorage)
-}
-
 func readLocalClusterStorageSecrets(
 	ctx context.Context,
 	env Env,
@@ -951,7 +966,7 @@ func formatServerClusterPlanWithDirty(p server.ClusterPlanResponse, dirtyLocalSt
 		fmt.Fprintf(&b, "  Domain: %s -> %s\n", tui.Clean(from), tui.Clean(to))
 	}
 	if p.Empty && dirtyLocalState {
-		b.WriteString("  State:\n    ~ commit pending cluster files and record generation\n")
+		b.WriteString("  State:\n    ~ commit pending cluster files\n")
 	}
 	for _, w := range p.Warnings {
 		fmt.Fprintf(&b, "  Warning: %s\n", tui.Clean(w))

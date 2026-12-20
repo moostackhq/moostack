@@ -171,6 +171,101 @@ func (m *Manager) Start(ctx context.Context, req StartRequest, fn RunFunc) (stor
 	return res.Operation, false, nil
 }
 
+// RunSync acquires the cluster-wide operation lock, runs fn synchronously, and
+// records the terminal operation status before returning.
+func (m *Manager) RunSync(ctx context.Context, kind string, fn func(context.Context) error) error {
+	if fn == nil {
+		return errors.New("operation runner is required")
+	}
+	if kind == "" {
+		return errors.New("operation kind is required")
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+
+	m.lifeMu.Lock()
+	if m.closed {
+		m.lifeMu.Unlock()
+		return ErrManagerClosed
+	}
+	m.wg.Add(1)
+	m.lifeMu.Unlock()
+	defer m.wg.Done()
+
+	opID := "op_" + randomHex(8)
+	res, err := m.store.StartOperation(ctx, store.StartOperationParams{
+		ID:       opID,
+		Kind:     kind,
+		BootID:   m.bootID,
+		Now:      m.now(),
+		LeaseTTL: m.leaseTTL,
+	})
+	if err != nil {
+		return err
+	}
+	if res.InterruptedOperationID != "" {
+		m.broadcast(res.InterruptedOperationID)
+	}
+
+	lostCh := make(chan struct{})
+	var loseOnce sync.Once
+	runCtx, cancelRun := context.WithCancelCause(orchestrator.WithLock(ctx, lostCh))
+	defer cancelRun(nil)
+	stopOnBase := context.AfterFunc(m.baseCtx, func() { cancelRun(ErrManagerClosed) })
+	defer stopOnBase()
+
+	loseLock := func() {
+		loseOnce.Do(func() {
+			close(lostCh)
+			cancelRun(orchestrator.ErrLockLost)
+		})
+	}
+
+	hbStop := make(chan struct{})
+	hbDone := make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		m.heartbeatLoop(res.Operation.ID, res.Lock.ExpiresAt, hbStop, loseLock)
+	}()
+
+	var runErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				runErr = fmt.Errorf("operation panicked: %v", r)
+			}
+		}()
+		runErr = fn(runCtx)
+	}()
+
+	close(hbStop)
+	<-hbDone
+
+	finalStatus := store.OpSucceeded
+	finalErr := ""
+	switch {
+	case orchestrator.IsLockLost(runCtx, runErr):
+		finalStatus = store.OpFailed
+		finalErr = orchestrator.ErrLockLost.Error()
+		if runErr == nil {
+			runErr = orchestrator.ErrLockLost
+		}
+	case runErr != nil && m.baseCtx.Err() != nil && errors.Is(context.Cause(runCtx), ErrManagerClosed):
+		finalStatus = store.OpInterrupted
+		finalErr = "server shutting down"
+	case runErr != nil:
+		finalStatus = store.OpFailed
+		finalErr = runErr.Error()
+	}
+
+	finishCtx, cancelFinish := context.WithTimeout(context.Background(), finishStoreTimeout)
+	defer cancelFinish()
+	_ = m.store.FinishOperation(finishCtx, res.Operation.ID, m.bootID, finalStatus, finalErr, nil, m.now())
+	m.broadcast(res.Operation.ID)
+	return runErr
+}
+
 func (m *Manager) runOperation(op store.Operation, lock store.OperationLock, fn RunFunc) {
 	defer m.wg.Done()
 

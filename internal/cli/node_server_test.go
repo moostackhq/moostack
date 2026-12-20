@@ -197,7 +197,7 @@ func TestRemoveNodeRetriesTransientTransportWithSameIdempotencyKey(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lc := &cliNodeLifecycleClient{client: client}
+	lc := &cliClusterNodeClient{client: client}
 	if err := lc.RemoveNode(t.Context(), "node2", 1, false, true, false, nil); err != nil {
 		t.Fatalf("RemoveNode after transient transport error = %v, want nil", err)
 	}

@@ -164,3 +164,79 @@ func TestExportClusterEnforcesSizeLimitAndCancelCause(t *testing.T) {
 		t.Fatalf("canceled ExportCluster err = %v, want %v", err, wantCause)
 	}
 }
+
+func TestBootstrapClusterAndClusterStateSnapshotClient(t *testing.T) {
+	cl := &stubCluster{
+		nodes: []model.NodeState{
+			{Name: "cp-1", ControlPlane: true, Readiness: model.NodeReady, Address: "10.0.0.2", PublicAddress: "198.51.100.10"},
+		},
+	}
+	ts, authSvc, pin := startTLSServer(t, cl)
+	ctx := t.Context()
+
+	loginClient, err := apiclient.NewDirect(ts.URL, "", pin)
+	if err != nil {
+		t.Fatalf("NewDirect: %v", err)
+	}
+	loginResp, err := loginClient.Login(ctx, server.LoginRequest{
+		BootstrapToken: authSvc.IssueLoginToken(),
+		Password:       "very-secure-test-password",
+		TokenName:      "workstation",
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	client, err := apiclient.NewDirect(ts.URL, loginResp.Token, pin)
+	if err != nil {
+		t.Fatalf("NewDirect(token): %v", err)
+	}
+
+	emptySnap, err := client.ClusterStateSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("ClusterStateSnapshot(empty): %v", err)
+	}
+	if emptySnap.ClusterState != nil || len(emptySnap.NodeRecords) != 0 {
+		t.Fatalf("empty snapshot = %+v", emptySnap)
+	}
+
+	if err := client.BootstrapCluster(ctx, server.BootstrapClusterRequest{
+		Ref:        "prod",
+		Engine:     store.EngineSpec{Type: "k3s", Version: "v1.37.2+k3s1"},
+		Components: map[string]string{"server": "v0.9.0", "zot": "v2.1.15"},
+		ControlPlane: &server.BootstrapNode{
+			Name:           "cp-1",
+			PrivateAddress: "10.0.0.2",
+			PublicAddress:  "198.51.100.10",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		},
+	}); err != nil {
+		t.Fatalf("BootstrapCluster: %v", err)
+	}
+
+	snap, err := client.ClusterStateSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("ClusterStateSnapshot(seeded): %v", err)
+	}
+	if snap.ClusterState == nil || snap.ClusterState.Ref != "prod" || len(snap.NodeRecords) != 1 {
+		t.Fatalf("seeded snapshot = %+v", snap)
+	}
+
+	err = client.BootstrapCluster(ctx, server.BootstrapClusterRequest{
+		Ref:    "prod",
+		Engine: store.EngineSpec{Type: "k3s", Version: "v1.30.0+k3s1"},
+	})
+	var apiErr *apiclient.StatusError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("BootstrapCluster(bad engine) = %v, want 400 StatusError", err)
+	}
+
+	unauthClient, err := apiclient.NewDirect(ts.URL, "invalid-token", pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = unauthClient.ClusterStateSnapshot(ctx)
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated ClusterStateSnapshot = %v, want 401 StatusError", err)
+	}
+}

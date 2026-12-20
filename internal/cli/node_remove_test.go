@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"slices"
 
 	"os"
@@ -54,17 +53,16 @@ func TestTheLastNodeNeedsYesAfterTheDirectoryIsBroughtUpToItsRemote(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := theirs.RemoveNode("node2"); err != nil {
-		t.Fatal(err)
-	}
 	if err := theirs.RemoveDeclaredNode("node2"); err != nil {
 		t.Fatal(err)
 	}
 	git(t, elsewhere, "commit", "--quiet", "-am", "node-remove node2")
 	git(t, elsewhere, "push", "--quiet")
 	delete(c.nodes, "node2")
+	if c.stateStore != nil {
+		_ = c.stateStore.DeleteNode(t.Context(), "node2")
+	}
 	c.hosts["root@h2"].k3s = false
-	c.hosts["root@h1"].files[AppliedCommitFile] = git(t, elsewhere, "rev-parse", "HEAD") + "\n"
 	_ = dir
 
 	out, err := onFake(t, c, home, "cluster", "node-remove", "node1")
@@ -189,18 +187,6 @@ func TestAnUnreachableRemovalDecidesOnTheDirectoryFromItsRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n1, err := theirs.Node("node1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	n2 := n1
-	n2.Name = "node2"
-	n2.Target = "root@h2"
-	n2.PrivateAddress = netip.MustParseAddr("10.0.0.3")
-	n2.ControlPlane = false
-	if err := theirs.WriteNode(n2); err != nil {
-		t.Fatal(err)
-	}
 	if err := theirs.SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "root@h2"}); err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +288,7 @@ func TestARemovalThatFailsBeforeTheUninstallSaysWhatFailedAlone(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	c.orch.Fail("RemoveNode", errors.New("draining node2: no controller would start these pods again: shop/job"))
+	c.orch.Fail("DrainNode", errors.New("draining node2: no controller would start these pods again: shop/job"))
 	out, err := onFake(t, c, home, "cluster", "node-remove", "-y", "node2")
 	if err == nil || err.Error() != "draining node2: no controller would start these pods again: shop/job" {
 		t.Errorf("node-remove with a drain that fails: %v\n%s", err, out)
@@ -310,7 +296,7 @@ func TestARemovalThatFailsBeforeTheUninstallSaysWhatFailedAlone(t *testing.T) {
 	if len(nodeNames(t, home)) != 2 || !c.hosts["root@h2"].k3s || c.locked {
 		t.Errorf("the cluster directory has %v, k3s is on h2: %t, the lock is held: %t", nodeNames(t, home), c.hosts["root@h2"].k3s, c.locked)
 	}
-	c.orch.Fail("RemoveNode", nil)
+	c.orch.Fail("DrainNode", nil)
 	mustRun(t, c, home, "cluster", "node-remove", "node2")
 	if len(nodeNames(t, home)) != 1 {
 		t.Errorf("run again, the cluster directory has %v", nodeNames(t, home))
@@ -651,13 +637,5 @@ func TestNodeCommandsNameTargetClusterInErrors(t *testing.T) {
 	c.hosts["root@h1"].unreachable = true
 	if _, err := onFake(t, c, home, "cluster", "node-remove", "--unreachable", "missing"); err == nil || err.Error() != "cluster prod has no node missing" {
 		t.Errorf("node-remove --unreachable missing: %v", err)
-	}
-
-	d := prodDir(t, home)
-	if err := d.RemoveNode("node1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := onFake(t, c, home, "cluster", "node-remove", "node2"); err == nil || err.Error() != "cluster prod's directory has nodes but no control plane" {
-		t.Errorf("node-remove without control plane: %v", err)
 	}
 }

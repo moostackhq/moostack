@@ -1,7 +1,6 @@
 package cluster_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -11,13 +10,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"math/big"
 	mathrand "math/rand/v2"
 	"net"
@@ -33,15 +30,12 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/ssh"
-
 	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
-	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 	"github.com/moostackhq/moostack/internal/registry"
 )
 
@@ -121,7 +115,7 @@ func TestVersionsPartitions(t *testing.T) {
 		Ref:    "prod",
 		Engine: clusterdir.Engine{Type: defs.Engine.Type, Version: defs.Engine.Version},
 	}
-	state := clusterdir.State{
+	state := cluster.State{
 		Engine: clusterdir.Engine{Type: defs.Engine.Type, Version: "v1.29.0+k3s1"},
 		Components: clusterdir.Components{
 			Server:      "v0.1.0",
@@ -147,7 +141,7 @@ func TestVersionsPartitions(t *testing.T) {
 	}
 
 	edgeBuild := cluster.BuildConfig{Info: buildinfo.Info{Channel: buildinfo.ChannelEdge, Commit: "abcdef1234567890", Release: true}}
-	vEdge, err := cluster.ResolveVersions(edgeBuild, desired, clusterdir.State{}, false)
+	vEdge, err := cluster.ResolveVersions(edgeBuild, desired, cluster.State{}, false)
 	if err != nil {
 		t.Fatalf("ResolveVersions(edge): %v", err)
 	}
@@ -156,7 +150,7 @@ func TestVersionsPartitions(t *testing.T) {
 	}
 
 	devURLBuild := cluster.BuildConfig{Info: buildinfo.Info{Channel: buildinfo.ChannelDev}, ReleaseURL: "https://example.test/rel", ReleaseURLSet: true}
-	vDev, err := cluster.ResolveVersions(devURLBuild, desired, clusterdir.State{}, false)
+	vDev, err := cluster.ResolveVersions(devURLBuild, desired, cluster.State{}, false)
 	if err != nil {
 		t.Fatalf("ResolveVersions(dev url): %v", err)
 	}
@@ -171,13 +165,13 @@ func TestVersionsPartitions(t *testing.T) {
 
 	if !cluster.ConsoleLiveDrifted(
 		clusterdir.Cluster{},
-		clusterdir.State{Components: clusterdir.Components{Server: "v0.1.0"}},
+		cluster.State{Components: clusterdir.Components{Server: "v0.1.0"}},
 		model.ClusterState{Console: model.ComponentState{Image: cluster.ConsoleImageRef("v0.2.0"), Version: "v0.2.0"}},
 	) {
 		t.Error("ConsoleLiveDrifted missed live OCI image drift")
 	}
 
-	updates := cluster.AvailableUpdates(clusterdir.State{
+	updates := cluster.AvailableUpdates(cluster.State{
 		Engine: clusterdir.Engine{Type: defs.Engine.Type, Version: "v0.0.1"},
 		Components: clusterdir.Components{
 			Server:        "v0.0.1",
@@ -213,9 +207,9 @@ func TestDetectDriftAllKindsAndPolicies(t *testing.T) {
 			Engine: clusterdir.Engine{Type: "k3s", Version: "v1.32.0"},
 			Nodes:  map[string]clusterdir.DeclaredNode{"node1": {Target: "root@h2", ControlPlane: true}},
 		},
-		State: clusterdir.State{
+		State: cluster.State{
 			Engine: clusterdir.Engine{Type: "k3s", Version: "v1.31.0"},
-			Nodes:  []clusterdir.Node{{Name: "node1", Target: "root@h1", ControlPlane: true}},
+			Nodes:  []cluster.Node{{Name: "node1", Target: "root@h1", ControlPlane: true}},
 		},
 		HasState: true,
 		HasLive:  false,
@@ -234,7 +228,7 @@ func TestDetectDriftAllKindsAndPolicies(t *testing.T) {
 			Engine:   clusterdir.Engine{Type: "k3s", Version: "v1.31.0"},
 			Features: clusterdir.Features{MetricsServer: true},
 		},
-		State: clusterdir.State{
+		State: cluster.State{
 			Engine: clusterdir.Engine{Type: "k3s", Version: "v1.31.0"},
 		},
 		HasState: true,
@@ -258,30 +252,10 @@ func TestDetectDriftAllKindsAndPolicies(t *testing.T) {
 
 	h := newTestHarness(t)
 	h.bootstrapCP(t)
-	h.dns.records["console.d1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
-	d, err := clusterdir.Open(h.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.UpdateState(func(s *clusterdir.State) error {
-		s.Components.MetricsServer = "v0.7.2"
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	pDom, err := h.rec.PlanChange(t.Context(), h.dir, cluster.DomainSet{Domain: "d1.example.com"}, nil)
-	if err != nil {
-		t.Fatalf("PlanChange(DomainSet): %v", err)
-	}
-	_, err = h.rec.Apply(t.Context(), pDom, nil)
-	var driftErr *cluster.DriftError
-	if !errors.As(err, &driftErr) {
-		t.Fatalf("Apply(DomainSet with stale disabled metrics_server) err = %v, want *DriftError", err)
-	}
 
 	dnsErr := &cluster.DNSNotFoundError{
 		Domain: "example.com",
-		Nodes: []clusterdir.Node{
+		Nodes: []cluster.Node{
 			{Name: "n1", PublicAddress: netip.MustParseAddr("::ffff:192.0.2.10")},
 			{Name: "n2"},
 		},
@@ -291,180 +265,13 @@ func TestDetectDriftAllKindsAndPolicies(t *testing.T) {
 		t.Errorf("DNSNotFoundError.Error() = %q", msg)
 	}
 
-	ci := cluster.CredentialInput{SecretKey: "TOK", Value: "super-secret-value-999", Provided: true}
-	if strings.Contains(ci.String(), "super-secret-value-999") || strings.Contains(fmt.Sprintf("%#v", ci), "super-secret-value-999") {
-		t.Errorf("CredentialInput leaked Value in String/GoString: %q / %#v", ci.String(), ci)
-	}
-	var logBuf bytes.Buffer
-	slog.New(slog.NewTextHandler(&logBuf, nil)).Info("cred", "ci", ci)
-	if strings.Contains(logBuf.String(), "super-secret-value-999") {
-		t.Errorf("CredentialInput leaked Value in slog: %q", logBuf.String())
-	}
-	jb, err := json.Marshal(ci)
-	if err != nil || strings.Contains(string(jb), "super-secret-value-999") {
-		t.Errorf("CredentialInput json = %s err = %v", string(jb), err)
-	}
-
 	if _, err := h.rec.PlanChange(t.Context(), h.dir, (*cluster.NodeAdd)(nil), nil); !errors.Is(err, cluster.ErrInvalidPlan) {
 		t.Errorf("PlanChange(typed nil *NodeAdd) = %v, want ErrInvalidPlan", err)
 	}
-	if _, err := h.rec.PlanChange(t.Context(), h.dir, &cluster.DomainSet{Domain: "d1.example.com"}, nil); err != nil {
-		t.Errorf("PlanChange(&DomainSet) failed: %v", err)
-	}
 }
 
-func TestStoragePartitionsAndParserAgreement(t *testing.T) {
+func TestStorageTemplateRefValidation(t *testing.T) {
 	t.Parallel()
-	h := newTestHarness(t)
-	h.bootstrapCP(t)
-
-	d, err := clusterdir.Open(h.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.UpdateState(func(s *clusterdir.State) error {
-		s.Storage = map[string]string{"blockstore": "v1.0.0"}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-		Provider:    "blockstore",
-		Credentials: map[string]cluster.CredentialInput{"token": {Provided: true, Value: ""}},
-	}, nil); err == nil {
-		t.Fatal("PlanChange(StorageSet with empty Provided required credential) succeeded, want error")
-	}
-
-	if _, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-		Provider: "blockstore",
-		ResolveCredential: func(context.Context, cluster.CredentialQuery) (string, bool, error) {
-			return "", false, nil
-		},
-	}, nil); err == nil {
-		t.Fatal("PlanChange(StorageSet with ResolveCredential returning empty required credential) succeeded, want error")
-	}
-
-	h.secrets.exists = true
-	h.secrets.raw = []byte("v1")
-	h.secrets.values["BLOCKSTORE_TOKEN"] = "tok-1"
-	if _, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-		Provider: "blockstore",
-		Credentials: map[string]cluster.CredentialInput{
-			"token":    {Provided: true, Value: "tok-1"},
-			"optional": {ExplicitKey: true, SecretKey: "MISSING_OPT"},
-		},
-	}, nil); err != nil {
-		t.Logf("optional cred check: %v", err)
-	}
-
-	badPEMProv := syntheticCloudProvider()
-	badPEMProv.ProviderOptions = append(badPEMProv.ProviderOptions, model.StorageOptionSpec{
-		Name: "ca",
-		Kind: model.StorageOptionPEM,
-	})
-	var dialCount atomic.Int32
-	countingDialer := &countingHostDialer{base: h.dialer, count: &dialCount}
-	pemOrch := &orchestratortest.Fake{
-		Supported: &orchestrator.Capabilities{
-			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}, badPEMProv},
-		},
-	}
-	nodesList, _ := h.orch.Nodes(t.Context())
-	for _, n := range nodesList {
-		pemOrch.AddNode(t.Context(), &memHost{}, model.Node{Name: n.Name, ControlPlane: n.ControlPlane, PrivateAddress: netip.MustParseAddr(n.Address), Architecture: n.Architecture, RegistryTLS: cachedTestNodeTLS()}, func(orchestrator.Progress) {})
-	}
-	recPEM, err := cluster.New(cluster.Deps{
-		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
-			return &preflightOrch{Fake: pemOrch}, nil
-		},
-		Hosts:        countingDialer,
-		Operations:   h.ops,
-		Secrets:      h.secrets,
-		Registry:     h.reg,
-		ConsoleProbe: h.probe,
-		DNS:          h.dns,
-		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := recPEM.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-		Provider:           "blockstore",
-		ProviderOptions:    map[string]string{"ca": "not-a-pem"},
-		ProviderOptionsSet: map[string]bool{"ca": true},
-		Credentials:        map[string]cluster.CredentialInput{"token": {Provided: true, Value: "tok-1"}},
-	}, nil); err == nil {
-		t.Fatal("PlanChange(invalid PEM) succeeded, want error")
-	}
-	if dialCount.Load() != 0 {
-		t.Errorf("PlanChange(invalid PEM) dialed control plane %d times, want 0", dialCount.Load())
-	}
-
-	optCredProv := syntheticCloudProvider()
-	optCredProv.Credentials = append(optCredProv.Credentials, model.StorageCredentialSpec{
-		Name:             "extra",
-		Required:         false,
-		DefaultSecretKey: "EXTRA_KEY",
-	})
-	optOrch := &orchestratortest.Fake{
-		Supported: &orchestrator.Capabilities{
-			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}, optCredProv},
-		},
-	}
-	for _, n := range nodesList {
-		optOrch.AddNode(t.Context(), &memHost{}, model.Node{Name: n.Name, ControlPlane: n.ControlPlane, PrivateAddress: netip.MustParseAddr(n.Address), Architecture: n.Architecture, RegistryTLS: cachedTestNodeTLS()}, func(orchestrator.Progress) {})
-	}
-	liveCur, _ := h.orch.ClusterState(t.Context())
-	_ = optOrch.RunConsole(t.Context(), model.ConsoleSpec{Image: liveCur.Console.Image, Version: liveCur.Console.Version}, nil, func(orchestrator.Progress) {})
-	recOpt, err := cluster.New(cluster.Deps{
-		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
-			return &preflightOrch{Fake: optOrch}, nil
-		},
-		Hosts:        h.dialer,
-		Operations:   h.ops,
-		Secrets:      h.secrets,
-		Registry:     h.reg,
-		ConsoleProbe: h.probe,
-		DNS:          h.dns,
-		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := recOpt.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-		Provider: "blockstore",
-		Credentials: map[string]cluster.CredentialInput{
-			"token": {Provided: true, Value: "tok-1"},
-			"extra": {ExplicitKey: true, SecretKey: "MISSING_OPT"},
-		},
-	}, nil); err == nil || !strings.Contains(err.Error(), "MISSING_OPT") {
-		t.Fatalf("PlanChange(explicit missing optional secret) err = %v, want MISSING_OPT error", err)
-	}
-
-	getErrSecrets := &errGetSecretStore{memSecretStore: h.secrets, getErr: errors.New("decrypt failed")}
-	recGetErr, err := cluster.New(cluster.Deps{
-		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
-			return &preflightOrch{Fake: h.orch}, nil
-		},
-		Hosts:        h.dialer,
-		Operations:   h.ops,
-		Secrets:      getErrSecrets,
-		Registry:     h.reg,
-		ConsoleProbe: h.probe,
-		DNS:          h.dns,
-		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := recGetErr.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-		Provider:    "blockstore",
-		Credentials: map[string]cluster.CredentialInput{"token": {Provided: true, Value: "tok-1"}},
-	}, nil); err == nil || !strings.Contains(err.Error(), "decrypt failed") {
-		t.Fatalf("PlanChange(existingStore.Get error) err = %v, want decrypt failed", err)
-	}
-
 	for _, badRef := range []string{"${secrets.foo.bar}", "${secrets.123BAD}", "${secrets.bad name!}", "${secrets.a-b}"} {
 		tpl, perr := clusterdir.ParseTemplate(badRef)
 		if perr == nil {
@@ -473,16 +280,6 @@ func TestStoragePartitionsAndParserAgreement(t *testing.T) {
 			}
 		}
 	}
-}
-
-type countingHostDialer struct {
-	base  cluster.HostDialer
-	count *atomic.Int32
-}
-
-func (d *countingHostDialer) Dial(ctx context.Context, target string, pinned ssh.PublicKey) (cluster.Host, ssh.PublicKey, error) {
-	d.count.Add(1)
-	return d.base.Dial(ctx, target, pinned)
 }
 
 func TestDefaultsPortsAndContract(t *testing.T) {
@@ -617,7 +414,7 @@ func TestDefaultsPortsAndContract(t *testing.T) {
 				return "", nil
 			},
 		}
-		cpNode := clusterdir.Node{Name: "node1", PrivateAddress: netip.MustParseAddr("::ffff:10.0.0.1"), Architecture: "amd64"}
+		cpNode := cluster.Node{Name: "node1", PrivateAddress: netip.MustParseAddr("::ffff:10.0.0.1"), Architecture: "amd64"}
 		if err := setup.Install(t.Context(), host, cpNode, "v2.1.15"); err != nil {
 			t.Fatalf("Install: %v", err)
 		}
@@ -674,86 +471,6 @@ func TestApplyTOCTOUAndConcurrencyGuards(t *testing.T) {
 		if !slices.ContainsFunc(nodesNow, func(n model.NodeState) bool { return n.Name == "node1" }) {
 			t.Fatal("control plane node1 was uninstalled despite stray worker TOCTOU")
 		}
-
-		h2 := newTestHarness(t)
-		h2.bootstrapCP(t)
-		plan2, err := h2.rec.PlanChange(t.Context(), h2.dir, cluster.NodeRemove{Name: "node1"}, nil)
-		if err != nil {
-			t.Fatalf("PlanChange(NodeRemove CP #2): %v", err)
-		}
-		h2.ops.onBegin = func() error {
-			d, err := clusterdir.Open(h2.dir)
-			if err != nil {
-				return err
-			}
-			if err := d.SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "root@h2"}); err != nil {
-				return err
-			}
-			return d.WriteNode(clusterdir.Node{Name: "node2", Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.2"), HostKey: h2.dialer.hosts["root@h2"]})
-		}
-		_, err = h2.rec.Apply(t.Context(), plan2, nil)
-		if !errors.As(err, &cc) || cc.Subject != "node2" {
-			t.Fatalf("Apply(RemoveCP with state worker) err = %v, want ConcurrentChangeError(node2)", err)
-		}
-	})
-
-	t.Run("StorageRemove re-checks InUseBy under lock and StorageSet checks no-reconcile drift under lock", func(t *testing.T) {
-		h := newTestHarness(t)
-		h.bootstrapCP(t)
-		h.secrets.exists = true
-		h.secrets.raw = []byte("v1")
-		h.secrets.values["BLOCKSTORE_TOKEN"] = "tok-1"
-		raw, _ := os.ReadFile(filepath.Join(h.dir, "cluster.yaml"))
-		_ = os.WriteFile(filepath.Join(h.dir, "cluster.yaml"), append(raw, []byte("\nstorage:\n  providers:\n    blockstore:\n      version: v1.0.0\n      token: ${secrets.BLOCKSTORE_TOKEN}\n")...), 0o644)
-		p0, err := h.rec.Plan(t.Context(), h.dir, nil)
-		if err != nil {
-			t.Fatalf("Plan: %v", err)
-		}
-		if _, err := h.rec.Apply(t.Context(), p0, nil); err != nil {
-			t.Fatalf("Apply: %v", err)
-		}
-
-		pRm, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageRemove{Name: "blockstore"}, nil)
-		if err != nil {
-			t.Fatalf("PlanChange(StorageRemove): %v", err)
-		}
-		h.ops.onBegin = func() error {
-			return h.orch.Deploy(t.Context(), model.App{
-				Project: "acme", Environment: "main", Name: "db",
-				Containers:  []model.Container{{Name: "pg", Image: "postgres:16", Replicas: 1, Volumes: []model.Volume{{Name: "data", Path: "/data"}}}},
-				VolumeSpecs: []model.VolumeSpec{{Name: "data", Storage: "blockstore", SizeRaw: "10Gi", SizeBytes: 10 << 30}},
-			}, func(orchestrator.Progress) {})
-		}
-		_, err = h.rec.Apply(t.Context(), pRm, nil)
-		var inUse *cluster.StorageInUseError
-		if !errors.As(err, &inUse) {
-			t.Fatalf("Apply(StorageRemove post-lock InUseBy) err = %v, want *StorageInUseError", err)
-		}
-		h.ops.onBegin = nil
-		_ = h.orch.Remove(t.Context(), model.AppRef{Project: "acme", Environment: "main", Name: "db"}, func(orchestrator.Progress) {})
-
-		pSetNoOp, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-			Provider:    "blockstore",
-			MakeDefault: true,
-			Credentials: map[string]cluster.CredentialInput{"token": {Provided: true, Value: "tok-1"}},
-		}, nil)
-		if err != nil {
-			t.Fatalf("PlanChange(StorageSet no-reconcile): %v", err)
-		}
-		if pSetNoOp.IsNoOp() || pSetNoOp.Storage == nil || pSetNoOp.Storage.NeedsReconcile {
-			t.Fatalf("expected non-noop NeedsReconcile=false plan, got %+v", pSetNoOp.Storage)
-		}
-		h.ops.onBegin = func() error {
-			return h.orch.ReconcileStorage(t.Context(), model.StorageConfig{
-				Default:   "local",
-				Providers: []model.StorageProvider{{Name: "local", Backends: []model.StorageBackend{{Name: "local"}}}},
-			}, func(orchestrator.Progress) {})
-		}
-		_, err = h.rec.Apply(t.Context(), pSetNoOp, nil)
-		var cc *cluster.ConcurrentChangeError
-		if !errors.As(err, &cc) || cc.Subject != "storage" {
-			t.Fatalf("Apply(StorageSet no-reconcile live drift) err = %v, want ConcurrentChangeError(storage)", err)
-		}
 	})
 
 	t.Run("Concurrent Apply on same Plan allows exactly one under race", func(t *testing.T) {
@@ -800,6 +517,7 @@ func TestApplyTOCTOUAndConcurrencyGuards(t *testing.T) {
 		rec, err := cluster.New(cluster.Deps{
 			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) { return dupOrch, nil },
 			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
 			Operations:   h.ops,
 			Secrets:      h.secrets,
 			Registry:     countingReg,
@@ -835,6 +553,7 @@ func TestApplyTOCTOUAndConcurrencyGuards(t *testing.T) {
 		recRM, err := cluster.New(cluster.Deps{
 			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) { return failCSOrch, nil },
 			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
 			Operations:   h.ops,
 			Secrets:      h.secrets,
 			Registry:     h.reg,
@@ -854,30 +573,9 @@ func TestApplyTOCTOUAndConcurrencyGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("OpDomain enforces checkGitTree and checkExpectedRef under lock", func(t *testing.T) {
-		h := newTestHarness(t)
-		h.bootstrapCP(t)
-		h.dns.records["console.g1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
-		pDom, err := h.rec.PlanChange(t.Context(), h.dir, cluster.DomainSet{Domain: "g1.example.com"}, nil)
-		if err != nil {
-			t.Fatalf("PlanChange(DomainSet): %v", err)
-		}
-		h.ops.onBegin = func() error {
-			h.ops.dirty = []string{"unrelated.txt"}
-			return nil
-		}
-		if _, err := h.rec.Apply(t.Context(), pDom, nil); err == nil || !strings.Contains(err.Error(), "unrelated.txt") {
-			t.Fatalf("Apply(DomainSet dirty tree under lock) err = %v, want unrelated.txt refusal", err)
-		}
-	})
-
 	t.Run("Tarball console drift preserves ConsoleTrackTarball and nil cleanupTar does not panic", func(t *testing.T) {
 		h := newTestHarness(t)
 		h.bootstrapCP(t)
-		d, err := clusterdir.Open(h.dir)
-		if err != nil {
-			t.Fatal(err)
-		}
 		rawYAML, err := os.ReadFile(filepath.Join(h.dir, "cluster.yaml"))
 		if err != nil {
 			t.Fatal(err)
@@ -892,14 +590,23 @@ func TestApplyTOCTOUAndConcurrencyGuards(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(h.dir, "cluster.yaml"), []byte(strings.Join(cleanedLines, "")), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.UpdateState(func(s *clusterdir.State) error {
-			s.Components.Server = "edge-1234567"
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
 		if err := h.orch.RunConsole(t.Context(), model.ConsoleSpec{Image: cluster.ConsoleImageRef("v0.9.9"), Version: "v0.9.9"}, nil, func(orchestrator.Progress) {}); err != nil {
 			t.Fatal(err)
+		}
+		srv := &fakeNodeServer{
+			hasState: true,
+			state: cluster.State{
+				Engine:     clusterdir.Engine{Type: "k3s", Version: defaults.Load().Engine.Version},
+				Components: clusterdir.Components{Server: "edge-1234567", Zot: defaults.Load().Components.Zot, CertManager: defaults.Load().Components.CertManager},
+				Nodes: []cluster.Node{{
+					Name:           "node1",
+					Target:         "root@h1",
+					ControlPlane:   true,
+					PrivateAddress: netip.MustParseAddr("10.0.0.2"),
+					Architecture:   "amd64",
+					HostKey:        h.dialer.hosts["root@h1"],
+				}},
+			},
 		}
 		nilCleanupRel := &nilCleanupReleaseFetcher{}
 		recEdge, err := cluster.New(cluster.Deps{
@@ -907,13 +614,17 @@ func TestApplyTOCTOUAndConcurrencyGuards(t *testing.T) {
 				return &preflightOrch{Fake: h.orch}, nil
 			},
 			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
 			Operations:   h.ops,
 			Secrets:      h.secrets,
 			Registry:     h.reg,
 			ConsoleProbe: h.probe,
 			DNS:          h.dns,
 			Release:      nilCleanupRel,
-			Build:        cluster.BuildConfig{Info: buildinfo.Info{Channel: buildinfo.ChannelEdge, Commit: "1234567890abcdef"}},
+			NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+				return srv, func() {}, nil
+			},
+			Build: cluster.BuildConfig{Info: buildinfo.Info{Channel: buildinfo.ChannelEdge, Commit: "1234567890abcdef"}},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -943,12 +654,10 @@ func TestClusterReconcilerStateMachine(t *testing.T) {
 
 	rng := mathrand.New(mathrand.NewPCG(42, 99))
 	hasWorker := false
-	hasStorage := false
-	curDefault := "local"
 	curDomain := ""
 
-	for step := range 25 {
-		op := rng.IntN(6)
+	for step := range 15 {
+		op := rng.IntN(3)
 		switch op {
 		case 0:
 			if !hasWorker {
@@ -977,74 +686,22 @@ func TestClusterReconcilerStateMachine(t *testing.T) {
 			} else if curDomain == "b.example.com" {
 				nextDom = ""
 			}
-			p, err := h.rec.PlanChange(t.Context(), h.dir, cluster.DomainSet{Domain: nextDom}, nil)
+			d, err := clusterdir.Open(h.dir)
 			if err != nil {
-				t.Fatalf("step %d DomainSet(%q) plan: %v", step, nextDom, err)
+				t.Fatalf("step %d Open: %v", step, err)
+			}
+			if err := d.SetDomain(nextDom); err != nil {
+				t.Fatalf("step %d SetDomain(%q): %v", step, nextDom, err)
+			}
+			p, err := h.rec.Plan(t.Context(), h.dir, nil)
+			if err != nil {
+				t.Fatalf("step %d Plan(%q): %v", step, nextDom, err)
 			}
 			if _, err := h.rec.Apply(t.Context(), p, nil); err != nil {
-				t.Fatalf("step %d DomainSet(%q) apply: %v", step, nextDom, err)
+				t.Fatalf("step %d Apply(%q): %v", step, nextDom, err)
 			}
 			curDomain = nextDom
 		case 2:
-			if !hasStorage {
-				d, _ := clusterdir.Open(h.dir)
-				_ = d.UpdateState(func(s *clusterdir.State) error {
-					if s.Storage == nil {
-						s.Storage = map[string]string{}
-					}
-					s.Storage["blockstore"] = "v1.0.0"
-					return nil
-				})
-				p, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-					Provider:    "blockstore",
-					Credentials: map[string]cluster.CredentialInput{"token": {Provided: true, Value: fmt.Sprintf("tok-%d", step)}},
-				}, nil)
-				if err != nil {
-					t.Fatalf("step %d StorageSet plan: %v", step, err)
-				}
-				if _, err := h.rec.Apply(t.Context(), p, nil); err != nil {
-					t.Fatalf("step %d StorageSet apply: %v", step, err)
-				}
-				hasStorage = true
-			} else {
-				p, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageSet{
-					Provider:    "blockstore",
-					Credentials: map[string]cluster.CredentialInput{"token": {Provided: true, Value: fmt.Sprintf("tok-%d", step)}},
-				}, nil)
-				if err != nil {
-					t.Fatalf("step %d StorageSet rotate plan: %v", step, err)
-				}
-				if _, err := h.rec.Apply(t.Context(), p, nil); err != nil {
-					t.Fatalf("step %d StorageSet rotate apply: %v", step, err)
-				}
-			}
-		case 3:
-			if hasStorage {
-				nextDef := "blockstore"
-				if curDefault == "blockstore" {
-					nextDef = "local"
-				}
-				p, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageDefault{Backend: nextDef}, nil)
-				if err != nil {
-					t.Fatalf("step %d StorageDefault(%q) plan: %v", step, nextDef, err)
-				}
-				if _, err := h.rec.Apply(t.Context(), p, nil); err != nil {
-					t.Fatalf("step %d StorageDefault(%q) apply: %v", step, nextDef, err)
-				}
-				curDefault = nextDef
-			}
-		case 4:
-			if hasStorage && curDefault == "local" {
-				p, err := h.rec.PlanChange(t.Context(), h.dir, cluster.StorageRemove{Name: "blockstore"}, nil)
-				if err != nil {
-					t.Fatalf("step %d StorageRemove plan: %v", step, err)
-				}
-				if _, err := h.rec.Apply(t.Context(), p, nil); err != nil {
-					t.Fatalf("step %d StorageRemove apply: %v", step, err)
-				}
-				hasStorage = false
-			}
-		case 5:
 			p, err := h.rec.Plan(t.Context(), h.dir, nil)
 			if err != nil {
 				t.Fatalf("step %d Plan: %v", step, err)
@@ -1061,9 +718,6 @@ func TestClusterReconcilerStateMachine(t *testing.T) {
 		}
 		if d.Cluster.Domain != curDomain {
 			t.Fatalf("step %d cluster.yaml domain=%q, want %q", step, d.Cluster.Domain, curDomain)
-		}
-		if d.Cluster.Storage.EffectiveDefault() != curDefault {
-			t.Fatalf("step %d storage default=%q, want %q", step, d.Cluster.Storage.EffectiveDefault(), curDefault)
 		}
 		live, err := h.orch.ClusterState(t.Context())
 		if err != nil {
@@ -1200,7 +854,7 @@ type countingSetup struct {
 	installs *atomic.Int32
 }
 
-func (s *countingSetup) Install(ctx context.Context, cp cluster.Host, node clusterdir.Node, zotVersion string) error {
+func (s *countingSetup) Install(ctx context.Context, cp cluster.Host, node cluster.Node, zotVersion string) error {
 	s.installs.Add(1)
 	return s.RegistrySetup.Install(ctx, cp, node, zotVersion)
 }

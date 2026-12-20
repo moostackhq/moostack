@@ -1809,3 +1809,256 @@ func buildExportedCluster(base clusterBaseline) clusterdir.Cluster {
 		Components: comps,
 	}
 }
+
+type BootstrapNode struct {
+	Name           string `json:"name"`
+	Target         string `json:"target,omitempty"`
+	HostKey        string `json:"host_key,omitempty"`
+	PrivateAddress string `json:"private_address"`
+	Interface      string `json:"interface,omitempty"`
+	PublicAddress  string `json:"public_address,omitempty"`
+	Architecture   string `json:"architecture,omitempty"`
+	MemoryMiB      int    `json:"memory_mib,omitempty"`
+}
+
+type BootstrapClusterRequest struct {
+	Ref           string            `json:"ref"`
+	Engine        store.EngineSpec  `json:"engine"`
+	Components    map[string]string `json:"components,omitempty"`
+	ControlPlane  *BootstrapNode    `json:"control_plane,omitempty"`
+	CheckLockOnly bool              `json:"check_lock_only,omitempty"`
+}
+
+func (s *Service) BootstrapCluster(ctx context.Context, req BootstrapClusterRequest) error {
+	if s.store == nil || s.ops == nil {
+		return ErrStoreUnavailable
+	}
+	if req.CheckLockOnly {
+		return s.ops.RunSync(ctx, "cluster.lock-check", func(context.Context) error { return nil })
+	}
+	refStr := strings.TrimSpace(req.Ref)
+	if refStr != "" {
+		parsed, err := clusterdir.ParseRef(refStr)
+		if err != nil {
+			return clusterValidationError{err: fmt.Errorf("ref: %w", err)}
+		}
+		refStr = parsed.String()
+	}
+	engType := strings.TrimSpace(req.Engine.Type)
+	engVer := strings.TrimSpace(req.Engine.Version)
+	if engType != "" && engType != defaults.Load().Engine.Type {
+		return clusterValidationError{err: fmt.Errorf("unsupported engine type %q", engType)}
+	}
+	if engVer != "" && !defaults.IsValidVersion(engVer) {
+		return clusterValidationError{err: fmt.Errorf("invalid engine version %q", engVer)}
+	}
+
+	cleanComps := make(map[string]string, len(req.Components))
+	for k, v := range req.Components {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		switch k {
+		case "server", "metrics_server":
+			if !defaults.IsOCITag(v) {
+				return clusterValidationError{err: fmt.Errorf("component %s: invalid version tag %q", k, v)}
+			}
+		case "zot", "cert_manager":
+			if !defaults.IsValidVersion(v) {
+				return clusterValidationError{err: fmt.Errorf("component %s: invalid version %q", k, v)}
+			}
+		default:
+			return clusterValidationError{err: fmt.Errorf("unknown component %q", k)}
+		}
+		cleanComps[k] = v
+	}
+
+	var cpRec *store.NodeRecord
+	if req.ControlPlane != nil {
+		cp := req.ControlPlane
+		if err := clusterdir.CheckName(cp.Name); err != nil {
+			return clusterValidationError{err: fmt.Errorf("control_plane.name: %w", err)}
+		}
+		priv, err := netip.ParseAddr(strings.TrimSpace(cp.PrivateAddress))
+		if err != nil || !priv.Unmap().Is4() || !priv.Unmap().IsPrivate() {
+			return clusterValidationError{err: fmt.Errorf("control_plane.private_address %q is not a private IPv4 address", cp.PrivateAddress)}
+		}
+		priv = priv.Unmap()
+		if err := checkClusterCIDROverlap(priv); err != nil {
+			return clusterValidationError{err: fmt.Errorf("control_plane.private_address: %w", err)}
+		}
+		var pubStr string
+		if raw := strings.TrimSpace(cp.PublicAddress); raw != "" {
+			pub, err := netip.ParseAddr(raw)
+			if err != nil || !isPublicIPv4(pub) {
+				return clusterValidationError{err: fmt.Errorf("control_plane.public_address %q is not a public IPv4 address", raw)}
+			}
+			pubStr = pub.Unmap().String()
+		}
+		if cp.MemoryMiB < 0 {
+			return clusterValidationError{err: errors.New("control_plane.memory_mib cannot be negative")}
+		}
+		iface := strings.TrimSpace(cp.Interface)
+		if iface != "" {
+			if err := checkInterfaceName(iface); err != nil {
+				return clusterValidationError{err: fmt.Errorf("control_plane.%w", err)}
+			}
+		}
+		arch := strings.TrimSpace(cp.Architecture)
+		if arch != "" && arch != "amd64" && arch != "arm64" {
+			return clusterValidationError{err: fmt.Errorf("control_plane.architecture %q is not supported", arch)}
+		}
+		var target, hostKey string
+		if strings.TrimSpace(cp.Target) != "" || strings.TrimSpace(cp.HostKey) != "" {
+			var verr error
+			target, hostKey, verr = validateSSHTargetAndHostKey(cp.Target, cp.HostKey)
+			if verr != nil {
+				return clusterValidationError{err: verr}
+			}
+			if target == "" || hostKey == "" {
+				return clusterValidationError{err: errors.New("control_plane target and host_key must both be set")}
+			}
+		}
+		cpRec = &store.NodeRecord{
+			Name:           cp.Name,
+			ControlPlane:   true,
+			Target:         target,
+			HostKey:        hostKey,
+			PrivateAddress: priv.String(),
+			Interface:      iface,
+			PublicAddress:  pubStr,
+			Architecture:   arch,
+			MemoryMiB:      cp.MemoryMiB,
+			Status:         store.NodeStatusActive,
+		}
+	}
+
+	return s.ops.RunSync(ctx, "cluster.bootstrap", func(ctx context.Context) error {
+		now := time.Now().UTC()
+		cur, err := s.store.GetClusterState(ctx)
+		isNew := errors.Is(err, store.ErrNotFound)
+		if err != nil && !isNew {
+			return err
+		}
+
+		if isNew {
+			if cleanComps["metrics_server"] != "" {
+				return clusterValidationError{err: errors.New("components: metrics_server cannot be set while features.metrics_server is false")}
+			}
+		} else {
+			if refStr != "" && cur.Ref != "" && refStr != cur.Ref {
+				return clusterValidationError{err: fmt.Errorf("cluster ref cannot be changed in place (%s -> %s)", cur.Ref, refStr)}
+			}
+			if engType != "" && cur.Engine.Type != "" && engType != cur.Engine.Type {
+				return clusterValidationError{err: fmt.Errorf("engine type cannot be changed in place (%s -> %s)", cur.Engine.Type, engType)}
+			}
+			if engVer != "" && cur.Engine.Version != "" && engVer != cur.Engine.Version {
+				return clusterValidationError{err: fmt.Errorf("engine version cannot be changed in place (%s -> %s)", cur.Engine.Version, engVer)}
+			}
+			for _, imm := range []string{"zot", "cert_manager"} {
+				if want := cleanComps[imm]; want != "" && cur.Components[imm] != "" && want != cur.Components[imm] {
+					return clusterValidationError{err: fmt.Errorf("component %s cannot be changed in place (%s -> %s)", imm, cur.Components[imm], want)}
+				}
+			}
+			if cleanComps["metrics_server"] != "" && !cur.Features.MetricsServer {
+				return clusterValidationError{err: errors.New("components: metrics_server cannot be set while features.metrics_server is false")}
+			}
+		}
+
+		var cpToWrite *store.NodeRecord
+		if cpRec != nil {
+			existingNodes, err := s.store.ListNodes(ctx)
+			if err != nil {
+				return err
+			}
+			next := *cpRec
+			for _, n := range existingNodes {
+				if n.ControlPlane && n.Name != next.Name {
+					return clusterValidationError{err: fmt.Errorf("cluster already has control plane %s", n.Name)}
+				}
+				if n.Name == next.Name {
+					if !n.ControlPlane {
+						return clusterValidationError{err: fmt.Errorf("cannot promote worker %s to control plane", n.Name)}
+					}
+					if next.Target == "" {
+						next.Target = n.Target
+						next.HostKey = n.HostKey
+					}
+					if next.Interface == "" {
+						next.Interface = n.Interface
+					}
+					if next.Architecture == "" {
+						next.Architecture = n.Architecture
+					}
+					if next.MemoryMiB == 0 {
+						next.MemoryMiB = n.MemoryMiB
+					}
+					next.CreatedAt = n.CreatedAt
+				}
+			}
+			next.UpdatedAt = now
+			cpToWrite = &next
+		}
+
+		if refStr != "" {
+			if err := s.store.SetClusterMeta(ctx, "cluster_ref", refStr, now); err != nil {
+				return err
+			}
+		}
+
+		if isNew {
+			rec := store.ClusterRecord{
+				Ref: refStr,
+				Engine: store.EngineSpec{
+					Type:    cmp.Or(engType, defaults.Load().Engine.Type),
+					Version: cmp.Or(engVer, defaults.Load().Engine.Version),
+				},
+				Components: cleanComps,
+				Source:     model.AppSourceCLI,
+				UpdatedAt:  now,
+			}
+			if _, err := s.store.PutClusterState(ctx, rec, 0); err != nil {
+				return err
+			}
+		} else {
+			changed := false
+			if refStr != "" && cur.Ref == "" {
+				cur.Ref = refStr
+				changed = true
+			}
+			if engType != "" && cur.Engine.Type == "" {
+				cur.Engine.Type = engType
+				changed = true
+			}
+			if engVer != "" && cur.Engine.Version == "" {
+				cur.Engine.Version = engVer
+				changed = true
+			}
+			if len(cleanComps) > 0 {
+				if cur.Components == nil {
+					cur.Components = map[string]string{}
+				}
+				for k, v := range cleanComps {
+					if cur.Components[k] != v {
+						cur.Components[k] = v
+						changed = true
+					}
+				}
+			}
+			if changed {
+				cur.UpdatedAt = now
+				if _, err := s.store.PutClusterState(ctx, cur, cur.Revision); err != nil {
+					return err
+				}
+			}
+		}
+
+		if cpToWrite != nil {
+			if err := s.store.UpsertNode(ctx, *cpToWrite); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

@@ -47,7 +47,9 @@ import (
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/buildinfo"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/hostkeys"
 	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -375,6 +377,9 @@ func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host
 	if err := o.Fake.Uninstall(ctx, host, n); err != nil {
 		return err
 	}
+	if err := o.uninstalled(host); err != nil {
+		return err
+	}
 	if n.ControlPlane {
 		_ = o.Fake.ReconcileACME(ctx, model.ACMEConfig{}, []model.Node{{Name: n.Name, PublicAddress: netip.MustParseAddr("192.0.2.1")}}, func(orchestrator.Progress) {})
 		_ = o.Fake.ReconcileFeatures(ctx, model.ClusterFeatures{}, func(orchestrator.Progress) {})
@@ -386,7 +391,7 @@ func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host
 			_ = oldStore.Close()
 		}
 	}
-	return o.uninstalled(host)
+	return nil
 }
 
 func (o *fakeOrchestrator) RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
@@ -1376,11 +1381,9 @@ func (f *fakeConn) Run(ctx context.Context, cmd string, _ io.Reader) (sshclient.
 			return fail(1, "cat: "+p+": No such file or directory")
 		}
 		return ok(content)
-	case cmd == AppliedCommitScript:
-		if c.commitUnread {
-			return fail(1, "cat: "+AppliedCommitFile+": Input/output error")
-		}
-		return ok(n.files[AppliedCommitFile])
+	case cmd == "rm -f "+AppliedCommitFile:
+		delete(n.files, AppliedCommitFile)
+		return ok("")
 	case strings.Contains(cmd, "zot serve"):
 		if c.zotFails {
 			return fail(1, "zot doesn't answer at 10.0.0.2:5000")
@@ -1658,4 +1661,127 @@ func (c *fakeCluster) dropLock() {
 	lock := c.lock
 	c.mu.Unlock()
 	lock.Close()
+}
+
+func headOf(t testing.TB, home string) string {
+	t.Helper()
+	return git(t, prodDir(t, home).Path, "rev-parse", "HEAD")
+}
+
+func withRemote(t testing.TB, c *fakeCluster, home string) string {
+	t.Helper()
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	git(t, home, "init", "--bare", "--quiet", "--initial-branch=main", remote)
+	mustRun(t, c, home, "cluster", "remote", remote)
+	return remote
+}
+
+func prodWithANode(t testing.TB) (*fakeCluster, string) {
+	t.Helper()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	return c, home
+}
+
+func setClusterDomain(t testing.TB, ctx context.Context, c *fakeCluster, home, domain string) (stdout, stderr string, err error) {
+	t.Helper()
+	d := prodDir(t, home)
+	if err := d.SetDomain(domain); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	env := fakeEnvFor(c, home, &out)
+	env.Stderr = &errOut
+	err = New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "apply", "-y"})
+	return out.String(), errOut.String(), err
+}
+
+func testCPPin(t testing.TB, home, ref string) (hostkeys.ControlPlanePin, bool) {
+	t.Helper()
+	st, err := hostkeys.Load(home + "/.config")
+	if err != nil {
+		t.Fatalf("hostkeys.Load: %v", err)
+	}
+	return st.Lookup(ref)
+}
+
+func testServerState(t testing.TB, c *fakeCluster, home string) (cluster.State, bool) {
+	t.Helper()
+	d := prodDir(t, home)
+	c.mu.Lock()
+	st := c.stateStore
+	c.mu.Unlock()
+	var rec *store.ClusterRecord
+	var nodeRecs []store.NodeRecord
+	if st != nil {
+		if r, err := st.GetClusterState(context.Background()); err == nil {
+			rec = &r
+		}
+		if ns, err := st.ListNodes(context.Background()); err == nil {
+			nodeRecs = ns
+		}
+	}
+	liveNodes, _ := c.orch.Nodes(context.Background())
+	liveState, _ := c.orch.ClusterState(context.Background())
+	pin, hasPin := testCPPin(t, home, d.Cluster.Ref)
+	var pinPtr *hostkeys.ControlPlanePin
+	if hasPin {
+		pinPtr = &pin
+	}
+	return cluster.StateFromServer(rec, nodeRecs, liveNodes, liveState, pinPtr)
+}
+
+func testServerNode(t testing.TB, c *fakeCluster, home, name string) (cluster.Node, bool) {
+	t.Helper()
+	st, ok := testServerState(t, c, home)
+	if !ok {
+		return cluster.Node{}, false
+	}
+	for _, n := range st.Nodes {
+		if n.Name == name {
+			return n, true
+		}
+	}
+	return cluster.Node{}, false
+}
+
+func testMutateServerState(t testing.TB, c *fakeCluster, home string, fn func(*store.ClusterRecord)) {
+	t.Helper()
+	d := prodDir(t, home)
+	st, err := c.ensureStateStore(context.Background(), d.Cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := st.GetClusterState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn(&rec)
+	rec.UpdatedAt = time.Now().UTC()
+	if _, err := st.PutClusterState(context.Background(), rec, rec.Revision); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func unchanged(t testing.TB, c *fakeCluster, home, head string) {
+	t.Helper()
+	d := prodDir(t, home)
+	if d.Cluster.Domain != "" {
+		t.Errorf("the cluster file holds the domain %q", d.Cluster.Domain)
+	}
+	if got := git(t, d.Path, "rev-parse", "HEAD"); got != head {
+		t.Errorf("the cluster directory is at %s (%s), want it left at %s", got, git(t, d.Path, "log", "-1", "--format=%s"), head)
+	}
+	if status := git(t, d.Path, "status", "--porcelain"); status != "" {
+		t.Errorf("the cluster directory has changes that aren't committed:\n%s", status)
+	}
+	if host := c.orch.Fake.ConsoleHost(); host != "" {
+		t.Errorf("the console is served at %q", host)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.locked {
+		t.Error("the operation lock is held")
+	}
 }

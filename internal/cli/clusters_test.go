@@ -331,10 +331,6 @@ func teammateAddsNode2(t *testing.T, c *fakeCluster, home string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stateBytes, err := os.ReadFile(filepath.Join(dir, clusterdir.StateFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
 	git(t, dir, "reset", "--quiet", "--hard", "HEAD~1")
 	remote := filepath.Join(t.TempDir(), "prod.git")
 	git(t, home, "init", "--bare", "--quiet", "--initial-branch=main", remote)
@@ -342,9 +338,6 @@ func teammateAddsNode2(t *testing.T, c *fakeCluster, home string) string {
 	elsewhere := filepath.Join(t.TempDir(), "prod")
 	git(t, home, "clone", "--quiet", remote, elsewhere)
 	if err := os.WriteFile(filepath.Join(elsewhere, clusterdir.FileName), clusterBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(elsewhere, clusterdir.StateFileName), stateBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	git(t, elsewhere, "add", ".")
@@ -370,24 +363,21 @@ func TestClusterRemoveTakesTheNodesFromTheRemote(t *testing.T) {
 	}
 }
 
-func TestClusterRemoveRefusesACommitTheDirectoryLacks(t *testing.T) {
+func TestClusterRemoveIgnoresLegacyAppliedCommitSentinel(t *testing.T) {
 	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	dir := prodDir(t, home).Path
-	c.hosts["root@h1"].files[AppliedCommitFile] = strings.Repeat("ab", 20) + "\n"
+	c.hosts["root@h1"].files[AppliedCommitFile] = ServerManagedSentinel + "\n"
 	out, err := typing(t, c, home, []string{"prod"}, "cluster", "remove", "prod")
-	if err == nil || !strings.Contains(err.Error(), "another machine changed the cluster") {
-		t.Errorf("remove = %v\n%s", err, out)
+	if err != nil {
+		t.Fatalf("remove = %v\n%s", err, out)
 	}
-	if strings.Contains(out, "Type the cluster's name") {
-		t.Errorf("it asked for the name:\n%s", out)
+	if c.hosts["root@h1"].k3s {
+		t.Error("k3s was not uninstalled")
 	}
-	if !c.hosts["root@h1"].k3s {
-		t.Error("k3s was uninstalled")
-	}
-	if _, err := os.Stat(dir); err != nil {
-		t.Errorf("the directory: %v", err)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("the directory still exists: %v", err)
 	}
 }
 
@@ -593,12 +583,9 @@ func TestClusterRemoveTakesNoLockWhileConnectingOrPromptingAndRefusesDriftUnderL
 					if err != nil {
 						return "", err
 					}
-					if err := d.WriteNode(clusterdir.Node{
-						Name:           "node2",
+					if err := d.SetDeclaredNode("node2", clusterdir.DeclaredNode{
 						Target:         "root@h2",
-						HostKey:        c.hosts["root@h2"].key,
 						PrivateAddress: netip.MustParseAddr("10.0.0.3"),
-						Architecture:   "amd64",
 					}); err != nil {
 						return "", err
 					}
@@ -679,26 +666,37 @@ func TestClusterRemoveTakesNoLockWhileConnectingOrPromptingAndRefusesDriftUnderL
 
 		c2, home2 := fakeProd(t)
 		mustRun(t, c2, home2, "cluster", "node-add", "root@h1")
+		remote2 := withRemote(t, c2, home2)
 		var out2 bytes.Buffer
 		env2 := fakeEnvFor(c2, home2, &out2)
 		env2.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
 			tt := &probeTerminal{
 				out: &out2,
 				readLine: func() (string, error) {
-					c2.mu.Lock()
-					c2.hosts["root@h1"].files[AppliedCommitFile] = strings.Repeat("cd", 20) + "\n"
-					c2.mu.Unlock()
+					other := filepath.Join(t.TempDir(), "other2")
+					git(t, home2, "clone", "--quiet", remote2, other)
+					git(t, other, "config", "user.name", "Other")
+					git(t, other, "config", "user.email", "other@example.com")
+					theirs, err := clusterdir.Open(other)
+					if err != nil {
+						return "", err
+					}
+					if err := theirs.SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "root@h2"}); err != nil {
+						return "", err
+					}
+					git(t, other, "commit", "--quiet", "-am", "add node2")
+					git(t, other, "push", "--quiet")
 					return "prod", nil
 				},
 			}
 			return tt, tt
 		}
 		err = New(env2).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
-		if err == nil || !strings.Contains(err.Error(), "another machine changed the cluster") {
-			t.Fatalf("cluster remove with post-prompt applied-commit drift = %v, want ancestor refusal\n%s", err, out2.String())
+		if err == nil || !strings.Contains(err.Error(), "changed in the remote meanwhile") {
+			t.Fatalf("cluster remove with post-prompt node drift = %v, want remote change refusal\n%s", err, out2.String())
 		}
 		if len(c2.orch.made("Uninstall")) != 0 || !c2.hosts["root@h1"].k3s {
-			t.Errorf("uninstalled despite post-prompt applied-commit drift: calls=%q k3s=%t", c2.orch.made("Uninstall"), c2.hosts["root@h1"].k3s)
+			t.Errorf("uninstalled despite post-prompt node drift: calls=%q k3s=%t", c2.orch.made("Uninstall"), c2.hosts["root@h1"].k3s)
 		}
 	})
 }
@@ -818,8 +816,7 @@ func TestACommandCutWhileItConnectsEndsWithTheCauseAlone(t *testing.T) {
 		{"root@h1", []string{"deploy", "--remove", "prod"}},
 		{"root@h1", []string{"logs", "prod"}},
 		{"root@h1", []string{"console"}},
-		{"root@h1", []string{"cluster", "domain", "--remove", "--yes"}},
-		{"root@h1", []string{"cluster", "domain", "-y", "c1.example.com"}},
+		{"root@h1", []string{"cluster", "apply", "-y"}},
 	} {
 		t.Run(strings.Join(tc.args, " ")+" at "+tc.at, func(t *testing.T) {
 			c, home := fakeProd(t)

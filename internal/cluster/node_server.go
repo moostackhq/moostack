@@ -9,7 +9,6 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
@@ -27,7 +26,7 @@ func (r *Reconciler) addWorkerViaServer(
 	orch Orchestrator,
 	srv NodeLifecycleClient,
 	workerConn Host,
-	node clusterdir.Node,
+	node Node,
 	preflight model.Node,
 	versions ResolvedVersions,
 ) error {
@@ -255,6 +254,9 @@ func (r *Reconciler) removeWorkerViaServer(
 		if workerConn != nil {
 			track(orchestrator.Progress{Step: orchestrator.Uninstalling})
 			if uerr := orch.Uninstall(ctx, workerConn, model.Node{Name: rm.Name}); uerr != nil {
+				if strings.HasPrefix(uerr.Error(), "uninstalling from ") {
+					return uerr
+				}
 				return fmt.Errorf("uninstalling from %s: %w", rm.Name, uerr)
 			}
 			sshUninstalled = true

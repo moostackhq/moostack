@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -69,6 +71,7 @@ type Service struct {
 	cluster        Cluster
 	store          store.Store
 	ops            *operations.Manager
+	bootID         string
 	registry       RegistryClient
 	joinMu         sync.Mutex
 	joinOpMu       sync.Mutex
@@ -92,7 +95,7 @@ func NewServiceWithOptions(cluster Cluster, st store.Store, bootID string, opts 
 	if st != nil {
 		ops = operations.New(st, bootID)
 	}
-	s := &Service{cluster: cluster, store: st, ops: ops}
+	s := &Service{cluster: cluster, store: st, ops: ops, bootID: bootID}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -153,6 +156,8 @@ type ClusterStatusResponse struct {
 	Apps             []model.AppState            `json:"apps"`
 	StorageProviders []model.StorageProviderSpec `json:"storage_providers,omitempty"`
 	Meta             map[string]string           `json:"meta,omitempty"`
+	ClusterState     *store.ClusterRecord        `json:"cluster_state,omitempty"`
+	NodeRecords      []store.NodeRecord          `json:"node_records,omitempty"`
 }
 
 type AppDetailResponse struct {
@@ -197,6 +202,30 @@ func (e nodesReadError) Is(target error) bool {
 	return target == ErrNodesRead
 }
 
+type ClusterStateSnapshotResponse struct {
+	ClusterState *store.ClusterRecord `json:"cluster_state,omitempty"`
+	NodeRecords  []store.NodeRecord   `json:"node_records,omitempty"`
+}
+
+func (s *Service) ClusterStateSnapshot(ctx context.Context) (ClusterStateSnapshotResponse, error) {
+	if s.store == nil {
+		return ClusterStateSnapshotResponse{}, nil
+	}
+	var resp ClusterStateSnapshotResponse
+	if rec, err := s.store.GetClusterState(ctx); err == nil {
+		recCopy := rec
+		resp.ClusterState = &recCopy
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return ClusterStateSnapshotResponse{}, fmt.Errorf("reading cluster state: %w", err)
+	}
+	if recs, err := s.store.ListNodes(ctx); err == nil && len(recs) > 0 {
+		resp.NodeRecords = recs
+	} else if err != nil {
+		return ClusterStateSnapshotResponse{}, fmt.Errorf("listing cluster nodes: %w", err)
+	}
+	return resp, nil
+}
+
 func (s *Service) ClusterStatus(ctx context.Context) (ClusterStatusResponse, error) {
 	nodes, err := s.cluster.Nodes(ctx)
 	if err != nil {
@@ -214,13 +243,30 @@ func (s *Service) ClusterStatus(ctx context.Context) (ClusterStatusResponse, err
 	if err != nil {
 		return ClusterStatusResponse{}, err
 	}
-	var metaMap map[string]string
+	var (
+		metaMap     map[string]string
+		clusterRec  *store.ClusterRecord
+		nodeRecords []store.NodeRecord
+	)
 	if s.store != nil {
 		if entries, err := s.store.ListClusterMeta(ctx); err == nil && len(entries) > 0 {
 			metaMap = make(map[string]string, len(entries))
 			for _, e := range entries {
 				metaMap[e.Key] = e.Value
 			}
+		} else if err != nil {
+			slog.WarnContext(ctx, "reading cluster meta for status", "err", err)
+		}
+		if rec, err := s.store.GetClusterState(ctx); err == nil {
+			recCopy := rec
+			clusterRec = &recCopy
+		} else if !errors.Is(err, store.ErrNotFound) {
+			slog.WarnContext(ctx, "reading cluster state for status", "err", err)
+		}
+		if recs, err := s.store.ListNodes(ctx); err == nil && len(recs) > 0 {
+			nodeRecords = recs
+		} else if err != nil {
+			slog.WarnContext(ctx, "listing node records for status", "err", err)
 		}
 	}
 	return ClusterStatusResponse{
@@ -230,6 +276,8 @@ func (s *Service) ClusterStatus(ctx context.Context) (ClusterStatusResponse, err
 		Apps:             apps,
 		StorageProviders: s.cluster.Capabilities().StorageProviders,
 		Meta:             metaMap,
+		ClusterState:     clusterRec,
+		NodeRecords:      nodeRecords,
 	}, nil
 }
 

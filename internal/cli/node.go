@@ -25,7 +25,7 @@ func roleName(controlPlane bool) string {
 	return "node"
 }
 
-func modelNode(n clusterdir.Node) model.Node {
+func modelNode(n cluster.Node) model.Node {
 	return model.Node{
 		Name:           n.Name,
 		ControlPlane:   n.ControlPlane,
@@ -68,6 +68,15 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	if _, hasPin, perr := lookupControlPlanePin(env, d.Cluster.Ref); perr != nil {
+		return perr
+	} else if !hasPin {
+		if _, declCP, hasDecl := d.Cluster.ControlPlane(); hasDecl && declCP.Target != "" {
+			if _, _, rerr := resolveControlPlaneSSH(ctx, env, d, false); rerr != nil {
+				return rerr
+			}
+		}
+	}
 	rec, err := newClusterReconciler(env, nil)
 	if err != nil {
 		return err
@@ -97,7 +106,7 @@ func nodeAdd(ctx context.Context, env Env, cmd *cli.Command) error {
 
 var ownUninstallScript = registry.ZotUninstallScript + "\nrm -f " + AppliedCommitFile + "\nrmdir " + path.Dir(AppliedCommitFile) + " 2>/dev/null\ntrue"
 
-func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote, n clusterdir.Node) error {
+func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote, n cluster.Node) error {
 	err := orch.Uninstall(ctx, orchestratorHost{host}, modelNode(n))
 	if n.ControlPlane {
 		if _, oerr := run(ctx, host, ownUninstallScript, ""); oerr != nil {
@@ -109,7 +118,7 @@ func uninstall(ctx context.Context, orch orchestrator.Orchestrator, host remote,
 
 const consoleRepository = cluster.ConsoleRepository
 
-func consoleAddresses(node clusterdir.Node) []netip.Addr {
+func consoleAddresses(node cluster.Node) []netip.Addr {
 	addresses := []netip.Addr{node.PrivateAddress}
 	if node.PublicAddress.IsValid() {
 		addresses = []netip.Addr{node.PublicAddress, node.PrivateAddress}
@@ -117,7 +126,7 @@ func consoleAddresses(node clusterdir.Node) []netip.Addr {
 	return addresses
 }
 
-func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node clusterdir.Node, version, digest string, adminTLS registry.TLS) error {
+func runConsole(ctx context.Context, r *tui.Report, orch orchestrator.Orchestrator, host remote, node cluster.Node, version, digest string, adminTLS registry.TLS) error {
 	addresses := consoleAddresses(node)
 	nodeTLS, err := readRegistryNodeTLS(ctx, host)
 	if err != nil {
@@ -174,6 +183,17 @@ func nodeRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	d, err := openCluster(env, cmd)
 	if err != nil {
 		return err
+	}
+	if !cmd.Bool("unreachable") {
+		if _, hasPin, perr := lookupControlPlanePin(env, d.Cluster.Ref); perr != nil {
+			return perr
+		} else if !hasPin {
+			if _, declCP, hasDecl := d.Cluster.ControlPlane(); hasDecl && declCP.Target != "" {
+				if _, _, rerr := resolveControlPlaneSSH(ctx, env, d, true); rerr != nil {
+					return rerr
+				}
+			}
+		}
 	}
 	rec, err := newClusterReconciler(env, nil)
 	if err != nil {

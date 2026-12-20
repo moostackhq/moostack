@@ -10,6 +10,16 @@ import (
 	"github.com/moostackhq/moostack/internal/store"
 )
 
+func (c *Client) BootstrapCluster(ctx context.Context, req server.BootstrapClusterRequest) error {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/cluster/bootstrap", req, nil)
+}
+
+func (c *Client) ClusterStateSnapshot(ctx context.Context) (server.ClusterStateSnapshotResponse, error) {
+	var resp server.ClusterStateSnapshotResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/cluster/state", nil, &resp)
+	return resp, err
+}
+
 func (c *Client) PlanCluster(ctx context.Context, req server.ClusterPlanRequest) (server.ClusterPlanResponse, error) {
 	var resp server.ClusterPlanResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/cluster/plan", req, &resp)

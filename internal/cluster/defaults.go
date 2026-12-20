@@ -71,7 +71,7 @@ func (s defaultRegistrySetup) ServerTLS(cpAddr netip.Addr) *model.ServerRegistry
 	}
 }
 
-func (s defaultRegistrySetup) Install(ctx context.Context, cp Host, node clusterdir.Node, zotVersion string) error {
+func (s defaultRegistrySetup) Install(ctx context.Context, cp Host, node Node, zotVersion string) error {
 	zotScript, err := registry.ZotScript(zotVersion, node.Architecture, node.PrivateAddress)
 	if err != nil {
 		return err
@@ -83,11 +83,11 @@ func (s defaultRegistrySetup) Install(ctx context.Context, cp Host, node cluster
 	return err
 }
 
-func (s defaultRegistrySetup) PushConsole(ctx context.Context, cp Host, node clusterdir.Node, tarballPath string, progress func(complete, total int64)) (string, string, error) {
+func (s defaultRegistrySetup) PushConsole(ctx context.Context, cp Host, node Node, tarballPath string, progress func(complete, total int64)) (string, string, error) {
 	return pushConsoleWithTLS(ctx, cp, node, tarballPath, s.pki.AdminTLS(), progress)
 }
 
-func (s defaultRegistrySetup) TagConsoleLive(ctx context.Context, cp Host, node clusterdir.Node, digest string) error {
+func (s defaultRegistrySetup) TagConsoleLive(ctx context.Context, cp Host, node Node, digest string) error {
 	return tagConsoleWithTLS(ctx, cp, node, digest, s.pki.AdminTLS())
 }
 
@@ -121,7 +121,7 @@ func (defaultRegistry) ReadServerTLS(ctx context.Context, cp Host, cpAddr netip.
 	}, nil
 }
 
-func (defaultRegistry) PushConsole(ctx context.Context, cp Host, node clusterdir.Node, tarballPath string, progress func(complete, total int64)) (string, string, error) {
+func (defaultRegistry) PushConsole(ctx context.Context, cp Host, node Node, tarballPath string, progress func(complete, total int64)) (string, string, error) {
 	adminTLS, err := readRegistryTLS(ctx, cp, registry.ZotAdminCert, registry.ZotAdminKey, "admin")
 	if err != nil {
 		return "", "", err
@@ -129,7 +129,7 @@ func (defaultRegistry) PushConsole(ctx context.Context, cp Host, node clusterdir
 	return pushConsoleWithTLS(ctx, cp, node, tarballPath, adminTLS, progress)
 }
 
-func (defaultRegistry) TagConsoleLive(ctx context.Context, cp Host, node clusterdir.Node, digest string) error {
+func (defaultRegistry) TagConsoleLive(ctx context.Context, cp Host, node Node, digest string) error {
 	adminTLS, err := readRegistryTLS(ctx, cp, registry.ZotAdminCert, registry.ZotAdminKey, "admin")
 	if err != nil {
 		return err
@@ -142,7 +142,7 @@ func (defaultRegistry) Uninstall(ctx context.Context, cp Host) error {
 	return err
 }
 
-func pushConsoleWithTLS(ctx context.Context, cp Host, node clusterdir.Node, tarballPath string, adminTLS registry.TLS, progress func(complete, total int64)) (string, string, error) {
+func pushConsoleWithTLS(ctx context.Context, cp Host, node Node, tarballPath string, adminTLS registry.TLS, progress func(complete, total int64)) (string, string, error) {
 	digest, err := registry.Push(ctx, map[string]string{node.Architecture: tarballPath}, registryAddr(node), ConsoleRepository, cp.DialTCP, adminTLS, progress)
 	if err != nil {
 		if orchestrator.IsLockLost(ctx, err) {
@@ -156,7 +156,7 @@ func pushConsoleWithTLS(ctx context.Context, cp Host, node clusterdir.Node, tarb
 	return digest, registry.Image(ConsoleRepository, digest), nil
 }
 
-func tagConsoleWithTLS(ctx context.Context, cp Host, node clusterdir.Node, digest string, adminTLS registry.TLS) error {
+func tagConsoleWithTLS(ctx context.Context, cp Host, node Node, digest string, adminTLS registry.TLS) error {
 	if err := registry.Tag(ctx, registryAddr(node), ConsoleRepository, digest, registry.LiveTag, cp.DialTCP, adminTLS); err != nil {
 		if orchestrator.IsLockLost(ctx, err) {
 			return orchestrator.ErrLockLost
@@ -169,7 +169,7 @@ func tagConsoleWithTLS(ctx context.Context, cp Host, node clusterdir.Node, diges
 	return nil
 }
 
-func registryAddr(n clusterdir.Node) string {
+func registryAddr(n Node) string {
 	return net.JoinHostPort(n.PrivateAddress.Unmap().WithZone("").String(), strconv.Itoa(registry.Port))
 }
 
@@ -483,7 +483,7 @@ func (defaultReleaseFetcher) FetchConsole(ctx context.Context, releaseURL, arch 
 	return filepath.Clean(tarPath), cleanup, nil
 }
 
-func lookupDomain(ctx context.Context, resolver DNSResolver, domain string, nodes []clusterdir.Node, tell func(Event)) ([]netip.Addr, string, error) {
+func lookupDomain(ctx context.Context, resolver DNSResolver, domain string, nodes []Node, tell func(Event)) ([]netip.Addr, string, error) {
 	host := clusterdir.ConsoleHost(domain)
 	emit(tell, Event{Kind: EventStepStart, Step: StepDNSLookup, Subject: host, Label: "Looking up " + host})
 	resolved, err := resolver.Lookup(ctx, host, !HasPublicAddress(nodes))

@@ -14,6 +14,7 @@ import (
 	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
@@ -22,14 +23,76 @@ type fakeNodeServer struct {
 	mu               sync.Mutex
 	calls            []string
 	rev              int64
+	state            cluster.State
+	hasState         bool
+	snapErr          error
+	applySpec        clusterdir.Cluster
 	nodes            map[string]cluster.ServerNodeInfo
 	overviewErr      error
 	overviewErrAfter int
 	overviewCalls    int
 	failComplete     error
+	finalizeOnFail   bool
 	failJoinErr      error
 	drainErr         error
 	removeErr        error
+}
+
+func (f *fakeNodeServer) ClusterSnapshot(context.Context) (cluster.State, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.snapErr != nil {
+		return cluster.State{}, false, f.snapErr
+	}
+	if !f.hasState {
+		return cluster.State{}, false, nil
+	}
+	st := f.state
+	st.Nodes = slices.Clone(f.state.Nodes)
+	return st, true, nil
+}
+
+func (f *fakeNodeServer) BootstrapCluster(_ context.Context, _ string, engine clusterdir.Engine, comps clusterdir.Components, cp *cluster.Node) error {
+	f.record("BootstrapCluster")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hasState = true
+	if engine.Type != "" {
+		f.state.Engine = engine
+	}
+	if comps.Server != "" {
+		f.state.Components.Server = comps.Server
+	}
+	if comps.Zot != "" {
+		f.state.Components.Zot = comps.Zot
+	}
+	if comps.CertManager != "" {
+		f.state.Components.CertManager = comps.CertManager
+	}
+	if cp != nil {
+		f.state.Nodes = []cluster.Node{*cp}
+		if f.nodes == nil {
+			f.nodes = map[string]cluster.ServerNodeInfo{}
+		}
+		f.nodes[cp.Name] = cluster.ServerNodeInfo{
+			Name:         cp.Name,
+			ControlPlane: true,
+			Managed:      true,
+			Status:       "active",
+			Target:       cp.Target,
+			HostKey:      strings.TrimSpace(string(ssh.MarshalAuthorizedKey(cp.HostKey))),
+			Readiness:    model.NodeReady,
+		}
+	}
+	return nil
+}
+
+func (f *fakeNodeServer) ApplyClusterConfig(_ context.Context, desired clusterdir.Cluster, _ map[string]map[string]string, _ func(string, orchestrator.Progress)) error {
+	f.record("ApplyClusterConfig")
+	f.mu.Lock()
+	f.applySpec = desired
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *fakeNodeServer) record(call string) {
@@ -95,6 +158,19 @@ func (f *fakeNodeServer) CreateJoinToken(_ context.Context, name, _, target, hos
 
 func (f *fakeNodeServer) PrepareNodeJoin(_ context.Context, id, _ string, node model.Node, target, hostKey string) error {
 	f.record("PrepareNodeJoin " + id + " " + node.Name)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.nodes == nil {
+		f.nodes = map[string]cluster.ServerNodeInfo{}
+	}
+	f.nodes[node.Name] = cluster.ServerNodeInfo{
+		Name:      node.Name,
+		Managed:   true,
+		Status:    "pending",
+		Target:    target,
+		HostKey:   hostKey,
+		Readiness: model.NodeReady,
+	}
 	return nil
 }
 
@@ -102,10 +178,31 @@ func (f *fakeNodeServer) CompleteNodeJoin(_ context.Context, id, _ string, _ fun
 	f.record("CompleteNodeJoin " + id)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failComplete != nil && !f.finalizeOnFail {
+		return f.failComplete
+	}
+	for name, n := range f.nodes {
+		if n.Status == "pending" {
+			n.Status = "active"
+			f.nodes[name] = n
+			var k ssh.PublicKey
+			if n.HostKey != "" {
+				k, _, _, _, _ = ssh.ParseAuthorizedKey([]byte(n.HostKey))
+			}
+			f.state.Nodes = append(f.state.Nodes, cluster.Node{
+				Name:           name,
+				Target:         n.Target,
+				HostKey:        k,
+				PrivateAddress: netip.MustParseAddr("10.0.0.3"),
+				Architecture:   "amd64",
+				MemoryMiB:      2048,
+			})
+		}
+	}
+	f.rev++
 	if f.failComplete != nil {
 		return f.failComplete
 	}
-	f.rev++
 	return nil
 }
 
@@ -116,6 +213,11 @@ func (f *fakeNodeServer) FailNodeJoin(ctx context.Context, id, _, reason string)
 	f.record("FailNodeJoin " + id)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for name, n := range f.nodes {
+		if n.Status == "pending" {
+			delete(f.nodes, name)
+		}
+	}
 	return f.failJoinErr
 }
 
@@ -154,6 +256,7 @@ func (f *fakeNodeServer) RemoveNode(_ context.Context, name string, _ int64, for
 		return f.removeErr
 	}
 	delete(f.nodes, name)
+	f.state.Nodes = slices.DeleteFunc(f.state.Nodes, func(n cluster.Node) bool { return n.Name == name })
 	f.rev++
 	return nil
 }
@@ -173,6 +276,7 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 			return &preflightOrch{Fake: h.orch}, nil
 		},
 		Hosts:        h.dialer,
+		HostKeys:     h.hostKeys,
 		Operations:   h.ops,
 		Secrets:      h.secrets,
 		Registry:     h.reg,
@@ -181,7 +285,7 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 		Build: cluster.BuildConfig{
 			Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true},
 		},
-		NodeServer: func(context.Context, cluster.Host, clusterdir.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+		NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
 			return srv, func() {}, nil
 		},
 	})
@@ -190,18 +294,28 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 	}
 	h.rec = rec
 	h.bootstrapCP(t)
-	if !slices.Contains(srv.snapshotCalls(), "SyncNodeSSH node1") {
-		t.Fatalf("expected SyncNodeSSH node1 during CP bootstrap, got %v", srv.snapshotCalls())
+	if !slices.Contains(srv.snapshotCalls(), "BootstrapCluster") {
+		t.Fatalf("expected BootstrapCluster during CP bootstrap, got %v", srv.snapshotCalls())
 	}
+	if h.ops.markedServerManaged.Load() != 1 {
+		t.Fatalf("expected MarkServerManaged during CP bootstrap, got %d", h.ops.markedServerManaged.Load())
+	}
+	if !h.ops.lastLockHadHost {
+		t.Fatal("Day-0 CP bootstrap should acquire Day-0 host lock")
+	}
+	_ = defaults.Load()
 	srv.calls = nil
 
-	// 1. Add worker via NodeAdd -> must call CreateJoinToken -> PrepareNodeJoin -> JoinNode -> CompleteNodeJoin.
+	// 1. Add worker via NodeAdd -> must call CreateJoinToken -> PrepareNodeJoin -> JoinNode -> CompleteNodeJoin without host SSH flock.
 	plan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
 	if err != nil {
 		t.Fatalf("PlanChange(NodeAdd): %v", err)
 	}
 	if _, err := rec.Apply(ctx, plan, nil); err != nil {
 		t.Fatalf("Apply(NodeAdd): %v", err)
+	}
+	if h.ops.lastLockHadHost {
+		t.Fatal("Day-1 worker NodeAdd must NOT acquire host SSH flock")
 	}
 	wantAdd := []string{"CreateJoinToken node2", "PrepareNodeJoin jt1 node2", "CompleteNodeJoin jt1"}
 	if got := srv.snapshotCalls(); !slices.Equal(got, wantAdd) {
@@ -245,17 +359,16 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 	_ = h.orch.DeleteNode(ctx, "node2", nil)
 	srv.calls = nil
 	srv.failComplete = errors.New("connection reset by peer")
+	srv.finalizeOnFail = true
 	dropPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
 	if err != nil {
 		t.Fatalf("PlanChange(post-finalize drop): %v", err)
 	}
 	dropName := dropPlan.AddWorkers[0].Node.Name
-	srv.nodes[dropName] = cluster.ServerNodeInfo{
-		Name: dropName, Managed: true, Status: "active", Readiness: model.NodeReady,
-	}
 	if _, err := rec.Apply(ctx, dropPlan, nil); err != nil {
 		t.Fatalf("Apply after post-finalization SSE drop = %v, want nil", err)
 	}
+	srv.finalizeOnFail = false
 	if slices.Contains(srv.snapshotCalls(), "FailNodeJoin jt1") {
 		t.Fatalf("must not call FailNodeJoin when server already finalized %s", dropName)
 	}

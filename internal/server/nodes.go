@@ -290,8 +290,12 @@ func validateSSHTargetAndHostKey(target, hostKey string) (string, string, error)
 		if len(hk) > 4096 || strings.ContainsAny(hk, "\r\n") {
 			return "", "", nodeValidationError{err: errors.New("host_key must be a single-line SSH public key")}
 		}
-		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(hk)); err != nil {
+		_, _, _, rest, err := ssh.ParseAuthorizedKey([]byte(hk))
+		if err != nil {
 			return "", "", nodeValidationError{err: fmt.Errorf("host_key is not a valid SSH public key: %w", err)}
+		}
+		if len(strings.TrimSpace(string(rest))) > 0 {
+			return "", "", nodeValidationError{err: errors.New("host_key must be a single-line SSH public key")}
 		}
 	}
 	return t, hk, nil
@@ -554,9 +558,21 @@ func joinTokenViewFromRecord(tok store.JoinTokenRecord) JoinTokenView {
 // CreateJoinToken mints a short-lived cluster bootstrap token paired with a
 // single-use join pull secret and returns the CA-pinned join command + bundle.
 func (s *Service) CreateJoinToken(ctx context.Context, req CreateJoinTokenRequest) (CreateJoinTokenResponse, error) {
-	if s.store == nil {
+	if s.store == nil || s.ops == nil {
 		return CreateJoinTokenResponse{}, errors.New("state store is unavailable")
 	}
+	s.joinOpMu.Lock()
+	defer s.joinOpMu.Unlock()
+	var resp CreateJoinTokenResponse
+	err := s.ops.RunSync(ctx, "node.join-token", func(ctx context.Context) error {
+		var rerr error
+		resp, rerr = s.createJoinTokenLocked(ctx, req)
+		return rerr
+	})
+	return resp, err
+}
+
+func (s *Service) createJoinTokenLocked(ctx context.Context, req CreateJoinTokenRequest) (CreateJoinTokenResponse, error) {
 	base, err := s.readClusterBaseline(ctx)
 	if err != nil {
 		return CreateJoinTokenResponse{}, err
@@ -784,7 +800,7 @@ func (s *Service) RenderJoinScript(ctx context.Context, id, secret string) (stri
 // worker facts, reconciles pre-join node isolation (blocking the new worker's
 // IPs before the agent starts), and returns the single-use worker join payload.
 func (s *Service) PrepareNodeJoin(ctx context.Context, id, secret string, req PrepareNodeJoinRequest) (PrepareNodeJoinResponse, error) {
-	if s.store == nil {
+	if s.store == nil || s.ops == nil {
 		return PrepareNodeJoinResponse{}, errors.New("state store is unavailable")
 	}
 	now := time.Now().UTC()
@@ -822,6 +838,19 @@ func (s *Service) PrepareNodeJoin(ctx context.Context, id, secret string, req Pr
 		return PrepareNodeJoinResponse{}, nodeValidationError{err: fmt.Errorf("memory_mib %d must be between %d and %d", req.MemoryMiB, minWorkerMemoryMiB, maxWorkerMemoryMiB)}
 	}
 
+	s.joinOpMu.Lock()
+	defer s.joinOpMu.Unlock()
+
+	var resp PrepareNodeJoinResponse
+	err = s.ops.RunSync(ctx, "node.join-prepare", func(ctx context.Context) error {
+		var perr error
+		resp, perr = s.prepareNodeJoinLocked(ctx, id, secretHash, req, privAddr, pubAddr, iface, arch, now)
+		return perr
+	})
+	return resp, err
+}
+
+func (s *Service) prepareNodeJoinLocked(ctx context.Context, id string, secretHash [32]byte, req PrepareNodeJoinRequest, privAddr, pubAddr netip.Addr, iface, arch string, now time.Time) (PrepareNodeJoinResponse, error) {
 	ej, hasEJ := s.getEphemeralJoin(id)
 	tok, err := s.store.ClaimJoinTokenBundle(ctx, id, secretHash, now)
 	if err != nil {
@@ -830,27 +859,18 @@ func (s *Service) PrepareNodeJoin(ctx context.Context, id, secret string, req Pr
 		}
 		return PrepareNodeJoinResponse{}, err
 	}
-	rollbackClaimed := func(reason string) {
-		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), joinRollbackTimeout)
-		defer cancel()
-		_ = s.rollbackJoinToken(undo, tok, reason, store.JoinTokenFailed)
-	}
-	if !hasEJ && req.Mode != "cli" {
-		rollbackClaimed("join session expired on server restart")
-		return PrepareNodeJoinResponse{}, fmt.Errorf("%w: join token session is no longer available; generate a new join token", store.ErrConflict)
-	}
-	if tok.PrivateAddress != "" && tok.PrivateAddress != privAddr.String() {
-		rollbackClaimed("private address mismatch")
-		return PrepareNodeJoinResponse{}, nodeValidationError{err: fmt.Errorf("private_address %s does not match token pinned address %s", privAddr, tok.PrivateAddress)}
-	}
-
-	s.joinOpMu.Lock()
-	defer s.joinOpMu.Unlock()
-
 	rollbackClaimedLocked := func(reason string) {
 		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), joinRollbackTimeout)
 		defer cancel()
 		_ = s.rollbackJoinTokenLocked(undo, tok, reason, store.JoinTokenFailed)
+	}
+	if !hasEJ && req.Mode != "cli" {
+		rollbackClaimedLocked("join session expired on server restart")
+		return PrepareNodeJoinResponse{}, fmt.Errorf("%w: join token session is no longer available; generate a new join token", store.ErrConflict)
+	}
+	if tok.PrivateAddress != "" && tok.PrivateAddress != privAddr.String() {
+		rollbackClaimedLocked("private address mismatch")
+		return PrepareNodeJoinResponse{}, nodeValidationError{err: fmt.Errorf("private_address %s does not match token pinned address %s", privAddr, tok.PrivateAddress)}
 	}
 
 	base, err := s.readClusterBaseline(ctx)
@@ -1048,8 +1068,22 @@ func (s *Service) effectiveStoredACME(ctx context.Context) model.ACMEConfig {
 }
 
 func (s *Service) finalizeJoinedNode(ctx context.Context, tok store.JoinTokenRecord, node model.Node) (store.NodeRecord, error) {
+	if s.store == nil || s.ops == nil {
+		return store.NodeRecord{}, errors.New("state store is unavailable")
+	}
 	s.joinOpMu.Lock()
 	defer s.joinOpMu.Unlock()
+
+	var rec store.NodeRecord
+	err := s.ops.RunSync(ctx, "node.join-finalize", func(ctx context.Context) error {
+		var ferr error
+		rec, ferr = s.finalizeJoinedNodeLocked(ctx, tok, node)
+		return ferr
+	})
+	return rec, err
+}
+
+func (s *Service) finalizeJoinedNodeLocked(ctx context.Context, tok store.JoinTokenRecord, node model.Node) (store.NodeRecord, error) {
 
 	cur, err := s.store.GetJoinToken(ctx, tok.ID)
 	if err != nil {
@@ -1240,7 +1274,7 @@ func (s *Service) ReconcileJoinTokens(ctx context.Context) error {
 // SyncNodeSSH records an SSH target and public host key for an existing node
 // in SQLite.
 func (s *Service) SyncNodeSSH(ctx context.Context, name string, req SyncNodeSSHRequest) error {
-	if s.store == nil {
+	if s.store == nil || s.ops == nil {
 		return errors.New("state store is unavailable")
 	}
 	if err := clusterdir.CheckName(name); err != nil {
@@ -1250,38 +1284,40 @@ func (s *Service) SyncNodeSSH(ctx context.Context, name string, req SyncNodeSSHR
 	if err != nil {
 		return err
 	}
-	rec, err := s.store.GetNode(ctx, name)
-	if errors.Is(err, store.ErrNotFound) {
-		nodes, nerr := s.cluster.Nodes(ctx)
-		if nerr != nil {
-			return nerr
-		}
-		var found *model.NodeState
-		for i := range nodes {
-			if nodes[i].Name == name {
-				found = &nodes[i]
-				break
+	return s.ops.RunSync(ctx, "node.sync-ssh", func(ctx context.Context) error {
+		rec, err := s.store.GetNode(ctx, name)
+		if errors.Is(err, store.ErrNotFound) {
+			nodes, nerr := s.cluster.Nodes(ctx)
+			if nerr != nil {
+				return nerr
 			}
+			var found *model.NodeState
+			for i := range nodes {
+				if nodes[i].Name == name {
+					found = &nodes[i]
+					break
+				}
+			}
+			if found == nil {
+				return store.ErrNotFound
+			}
+			rec = store.NodeRecord{
+				Name:           found.Name,
+				ControlPlane:   found.ControlPlane,
+				PrivateAddress: found.Address,
+				PublicAddress:  found.PublicAddress,
+				Architecture:   found.Architecture,
+				MemoryMiB:      found.MemoryMiB,
+				Status:         store.NodeStatusActive,
+			}
+		} else if err != nil {
+			return err
 		}
-		if found == nil {
-			return store.ErrNotFound
-		}
-		rec = store.NodeRecord{
-			Name:           found.Name,
-			ControlPlane:   found.ControlPlane,
-			PrivateAddress: found.Address,
-			PublicAddress:  found.PublicAddress,
-			Architecture:   found.Architecture,
-			MemoryMiB:      found.MemoryMiB,
-			Status:         store.NodeStatusActive,
-		}
-	} else if err != nil {
-		return err
-	}
-	rec.Target = sshTarget
-	rec.HostKey = sshHostKey
-	rec.UpdatedAt = time.Now().UTC()
-	return s.store.UpsertNode(ctx, rec)
+		rec.Target = sshTarget
+		rec.HostKey = sshHostKey
+		rec.UpdatedAt = time.Now().UTC()
+		return s.store.UpsertNode(ctx, rec)
+	})
 }
 
 // DrainNode executes Phase 1 of safe two-phase node removal: verifies the node
@@ -1818,7 +1854,9 @@ func (s *Server) handleCompleteNodeJoin(w http.ResponseWriter, r *http.Request) 
 		stopKA()
 		if err != nil {
 			msg := "node join failed"
-			if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInvalidNodeRequest) {
+			if errors.Is(err, store.ErrLockHeld) {
+				msg = "another cluster operation is already in progress"
+			} else if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInvalidNodeRequest) {
 				msg = err.Error()
 			} else if r.Context().Err() == nil {
 				slog.ErrorContext(ctx, "node join completion failed", "id", id, "err", err)

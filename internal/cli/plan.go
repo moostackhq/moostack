@@ -105,7 +105,7 @@ func readConfirmLine(ctx context.Context, t terminal.Terminal) (string, error) {
 	return line, nil
 }
 
-func matchesAnyNode(resolved []netip.Addr, nodes []clusterdir.Node) bool {
+func matchesAnyNode(resolved []netip.Addr, nodes []cluster.Node) bool {
 	return cluster.MatchesAnyNode(resolved, nodes)
 }
 
@@ -332,7 +332,7 @@ func formatClusterPlan(p *cluster.Plan) string {
 
 	if p.IsEmpty() && p.StateDirty {
 		b.WriteString("  State:\n")
-		b.WriteString("    ~ commit pending cluster files and record generation\n")
+		b.WriteString("    ~ commit pending cluster files\n")
 	}
 
 	if len(p.Warnings) > 0 {
@@ -403,12 +403,6 @@ func formatPlannedStorageLines(sc *cluster.PlannedStorageChange) []string {
 			if pp.VersionTo != "" {
 				lines = append(lines, fmt.Sprintf("~ %s version: %s -> %s", pp.Name, cmp.Or(pp.VersionFrom, "unknown"), pp.VersionTo))
 			}
-			for _, ref := range pp.SecretRefChanges {
-				lines = append(lines, fmt.Sprintf("~ %s: %s secret -> %s", pp.Name, ref.Name, ref.To))
-			}
-			if pp.ConfigUpdatedOnly {
-				lines = append(lines, fmt.Sprintf("~ %s: configuration updated", pp.Name))
-			}
 			if !pp.SingleShorthand {
 				for _, b := range pp.Backends {
 					switch b.Kind {
@@ -429,13 +423,6 @@ func formatPlannedStorageLines(sc *cluster.PlannedStorageChange) []string {
 					}
 				}
 			}
-		}
-	}
-	if len(sc.SecretKeys) > 0 && sc.SecretStoreRel != "" {
-		if sc.WillCreateStore {
-			lines = append(lines, fmt.Sprintf("Secret store: %s (%s, will create store)", sc.SecretStoreRel, strings.Join(sc.SecretKeys, ", ")))
-		} else {
-			lines = append(lines, fmt.Sprintf("Secret store: %s (%s)", sc.SecretStoreRel, strings.Join(sc.SecretKeys, ", ")))
 		}
 	}
 	return lines

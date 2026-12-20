@@ -83,6 +83,7 @@ func deployingProd(t *testing.T) (*fakeCluster, string) {
 	t.Helper()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	c.orch.hosts = 0
 	server := c.startMTLSRegistry(ggcrregistry.New())
 	c.registry = server.Listener.Addr().String()
 	return c, home
@@ -729,8 +730,8 @@ func appIn(t *testing.T, deployFile string) {
 func withDomain(t *testing.T, c *fakeCluster, home, domain string) {
 	t.Helper()
 	c.dns["console."+domain] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
-	if _, stderr, err := domainOn(t, t.Context(), c, home, "-y", domain); err != nil {
-		t.Fatalf("mooctl cluster domain: %v\n%s", err, stderr)
+	if _, stderr, err := setClusterDomain(t, t.Context(), c, home, domain); err != nil {
+		t.Fatalf("setClusterDomain: %v\n%s", err, stderr)
 	}
 }
 
@@ -1414,7 +1415,7 @@ proxy:
 	env.Stdout = &out
 	env.Docker = docker
 	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy"})
-	if err == nil || !strings.Contains(err.Error(), "containers: web: env: WEBHOOK_URL:") || !strings.Contains(err.Error(), "mooctl cluster domain") {
+	if err == nil || !strings.Contains(err.Error(), "containers: web: env: WEBHOOK_URL:") || !strings.Contains(err.Error(), "mooctl cluster apply") {
 		t.Fatalf("deploy without domain = %v, want missing cluster domain refusal on WEBHOOK_URL", err)
 	}
 	if out.Len() != 0 {
@@ -1805,8 +1806,8 @@ proxy:
 			t.Fatalf("deploy: %v\n%s", err, out.String())
 		}
 		out.Reset()
-		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "--remove", "-y"}); err != nil {
-			t.Fatalf("cluster domain --remove: %v\n%s", err, out.String())
+		if _, stderr, err := setClusterDomain(t, t.Context(), c, home, ""); err != nil {
+			t.Fatalf("clear cluster domain: %v\n%s", err, stderr)
 		}
 		if err := os.Remove(filepath.Join(prodDir(t, home).Path, "secrets", "acme", "main", "shop.enc.yaml")); err != nil {
 			t.Fatal(err)
@@ -1851,8 +1852,8 @@ proxy:
 		var out bytes.Buffer
 		env := fakeEnvFor(c, home, &out)
 		env.Stdout = &out
-		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "domain", "--remove", "-y"}); err != nil {
-			t.Fatalf("cluster domain --remove: %v", err)
+		if _, stderr, err := setClusterDomain(t, t.Context(), c, home, ""); err != nil {
+			t.Fatalf("clear cluster domain: %v\n%s", err, stderr)
 		}
 		beforeRuns := len(c.runs)
 		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "deploy", "-y"})
@@ -1895,6 +1896,21 @@ func TestDeployWiredDefaultHostAndRemappedSecretDriftBetweenConfirmAndLock(t *te
 				}
 				git(t, other, "commit", "--quiet", "-am", "update domain")
 				git(t, other, "push", "--quiet")
+				if err := c.orch.Fake.ServeDefaultHostsUnder(t.Context(), tc.remoteDom); err != nil {
+					t.Fatal(err)
+				}
+				if tc.remoteDom != "" {
+					if err := c.orch.Fake.ServeConsoleAt(t.Context(), clusterdir.ConsoleHost(tc.remoteDom)); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := c.orch.Fake.ServeConsoleAt(t.Context(), ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				testMutateServerState(t, c, home, func(rec *store.ClusterRecord) {
+					rec.Domain = tc.remoteDom
+				})
 
 				appDir := t.TempDir()
 				writeApp(t, appDir, `name: shop

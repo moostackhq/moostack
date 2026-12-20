@@ -1,5 +1,5 @@
 // Package clusterdir reads and writes a cluster directory: the cluster
-// file, the cluster state file, and where the directory of a cluster ref is.
+// file and where the directory of a cluster ref is.
 package clusterdir
 
 import (
@@ -33,13 +33,7 @@ import (
 
 const FileName = "cluster.yaml"
 
-const StateFileName = "cluster.state.yaml"
-
-// StateHeader is written at the top of the cluster state file.
-const StateHeader = "# Managed by mooctl — do not edit by hand.\n"
-
-// Version is the highest cluster file and cluster state file format version
-// supported by this package.
+// Version is the highest cluster file format version supported by this package.
 const (
 	Version        = "1.0"
 	supportedMajor = "1"
@@ -157,6 +151,15 @@ func (c Cluster) Equal(other Cluster) bool {
 		c.Storage.Equal(other.Storage) &&
 		c.Components == other.Components &&
 		maps.Equal(c.Nodes, other.Nodes)
+}
+
+func (c Cluster) ControlPlane() (string, DeclaredNode, bool) {
+	for _, name := range slices.Sorted(maps.Keys(c.Nodes)) {
+		if n := c.Nodes[name]; n.ControlPlane {
+			return name, n, true
+		}
+	}
+	return "", DeclaredNode{}, false
 }
 
 func checkEngine(e Engine) error {

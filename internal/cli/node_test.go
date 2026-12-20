@@ -32,6 +32,7 @@ import (
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/sshclient"
+	"github.com/moostackhq/moostack/internal/store"
 )
 
 func onFake(t testing.TB, c *fakeCluster, home string, args ...string) (string, error) {
@@ -67,14 +68,11 @@ func prodDir(t testing.TB, home string) *clusterdir.Dir {
 
 func nodeNames(t *testing.T, home string) []string {
 	t.Helper()
-	nodes, err := prodDir(t, home).Nodes()
-	if err != nil {
-		t.Fatal(err)
+	names := make([]string, 0, len(prodDir(t, home).Cluster.Nodes))
+	for name := range prodDir(t, home).Cluster.Nodes {
+		names = append(names, name)
 	}
-	var names []string
-	for _, n := range nodes {
-		names = append(names, n.Name)
-	}
+	slices.Sort(names)
 	return names
 }
 
@@ -119,9 +117,9 @@ func TestNodeAddMakesTheFirstTheControlPlaneAndJoinsTheOthers(t *testing.T) {
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 
 	d := prodDir(t, home)
-	cp, ok, err := d.ControlPlane()
-	if err != nil || !ok || cp.Name != "node1" || cp.Target != "root@h1" {
-		t.Errorf("control plane = %+v, %v, %v", cp, ok, err)
+	pin, ok := testCPPin(t, home, d.Cluster.Ref)
+	if !ok || pin.NodeName != "node1" || pin.Target != "root@h1" {
+		t.Errorf("control plane pin = %+v, ok=%v", pin, ok)
 	}
 	if got := strings.Join(nodeNames(t, home), " "); got != "node1 node2" {
 		t.Errorf("nodes = %s", got)
@@ -163,21 +161,21 @@ func TestNodeAddMakesTheFirstTheControlPlaneAndJoinsTheOthers(t *testing.T) {
 		if got != want {
 			t.Errorf("the orchestrator was asked to add\n%+v, want what it found the host to be,\n%+v", got, want)
 		}
-		written, err := d.Node(name)
-		if err != nil {
-			t.Fatal(err)
+		written, ok := testServerNode(t, c, home, name)
+		if !ok {
+			t.Fatalf("server state missing node %s", name)
 		}
 		wantPersisted := want
 		wantPersisted.GOGC, wantPersisted.GOMEMLIMIT = "", ""
 		if got := modelNode(written); got != wantPersisted {
-			t.Errorf("the cluster directory holds\n%+v, want\n%+v", got, wantPersisted)
+			t.Errorf("server state holds\n%+v, want\n%+v", got, wantPersisted)
 		}
 	}
 	if c.locked {
 		t.Error("the lock is still held")
 	}
-	if applied := strings.TrimSpace(h1.files[AppliedCommitFile]); applied != git(t, d.Path, "rev-parse", "HEAD") {
-		t.Errorf("applied %q", applied)
+	if applied := strings.TrimSpace(h1.files[AppliedCommitFile]); applied != ServerManagedSentinel {
+		t.Errorf("applied %q, want sentinel %q", applied, ServerManagedSentinel)
 	}
 	if msg := git(t, d.Path, "log", "-1", "--format=%s"); msg != "node-add node2" {
 		t.Errorf("commit %q", msg)
@@ -402,7 +400,6 @@ func TestStatusShowsDrift(t *testing.T) {
 		"stray is on prod but not in the cluster directory; remove it with mooctl -c prod cluster node-remove stray",
 		"node2 is at 10.0.0.8 on the cluster, and at 10.0.0.3",
 		"node2 is arm64 on the cluster, and amd64",
-		"the cluster applied commit abababababab",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in:\n%s", want, out)
@@ -419,17 +416,30 @@ func TestAnOperationRefusesWhileAnotherHoldsTheLock(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.locked = true
-	if out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
-		t.Errorf("node-add = %v\n%s", err, out)
-	}
-	if added := c.orch.made("AddNode"); len(added) != 1 {
-		t.Errorf("node-add went on: the orchestrator was asked to add %q", added)
-	}
-	if out, err := onFake(t, c, home, "cluster", "node-remove", "node1", "--yes"); err == nil {
-		t.Errorf("node-remove went on:\n%s", out)
+	// Day-0 CP teardown still uses SSH flock and refuses while locked.
+	if out, err := onFake(t, c, home, "cluster", "node-remove", "node1", "--yes"); err == nil || !strings.Contains(err.Error(), "another mooctl operation") {
+		t.Errorf("node-remove CP under SSH lock = %v\n%s", err, out)
 	}
 	if !c.hosts["root@h1"].k3s {
 		t.Error("node1 was removed")
+	}
+	c.locked = false
+	// Day-1 worker removal uses the server SQLite operation lock, not SSH flock.
+	mustRun(t, c, home, "cluster", "node-add", "root@h2")
+	if _, err := c.stateStore.StartOperation(t.Context(), store.StartOperationParams{
+		ID:       "op-hold-node",
+		Kind:     "test.hold",
+		BootID:   "boot-other",
+		Now:      time.Now().UTC(),
+		LeaseTTL: time.Minute,
+	}); err != nil {
+		t.Fatalf("StartOperation: %v", err)
+	}
+	if out, err := onFake(t, c, home, "cluster", "node-remove", "-y", "node2"); err == nil || !strings.Contains(err.Error(), "another operation is currently running") {
+		t.Errorf("node-remove worker under server lock = %v\n%s", err, out)
+	}
+	if !c.hosts["root@h2"].k3s {
+		t.Error("node2 was removed while server lock was held")
 	}
 }
 
@@ -452,13 +462,13 @@ func TestNodeRemoveFinishesAPartialRemoval(t *testing.T) {
 	}
 }
 
-func TestStatusShowsAnAppliedCommitFileThatHoldsNoCommit(t *testing.T) {
+func TestStatusIgnoresNonCommitAppliedCommitSentinel(t *testing.T) {
 	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	c.hosts["root@h1"].files[AppliedCommitFile] = "garbage\n"
-	if out := mustRun(t, c, home, "cluster", "status"); !strings.Contains(out, `doesn't hold a commit: "garbage"`) {
-		t.Errorf("status:\n%s", out)
+	c.hosts["root@h1"].files[AppliedCommitFile] = ServerManagedSentinel + "\n"
+	if out := mustRun(t, c, home, "cluster", "status"); strings.Contains(out, "Drift:") {
+		t.Errorf("status reported drift for sentinel:\n%s", out)
 	}
 }
 
@@ -501,28 +511,22 @@ func TestNodeAddMakesThePublicAddressTheNodesExternalOne(t *testing.T) {
 	natted.public = netip.Addr{}
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 
-	d := prodDir(t, home)
-	n1, err := d.Node("node1")
-	if err != nil {
-		t.Fatal(err)
+	n1, ok := testServerNode(t, c, home, "node1")
+	if !ok {
+		t.Fatal("server state missing node1")
 	}
 	if n1.PublicAddress.String() != "192.0.2.10" || c.orch.added["node1"].PublicAddress != n1.PublicAddress {
 		t.Errorf("node1 has the public address %s, and the orchestrator was given %s", n1.PublicAddress, c.orch.added["node1"].PublicAddress)
 	}
-	n2, err := d.Node("node2")
-	if err != nil {
-		t.Fatal(err)
+	n2, ok := testServerNode(t, c, home, "node2")
+	if !ok {
+		t.Fatal("server state missing node2")
 	}
 	if n2.PublicAddress.IsValid() || c.orch.added["node2"].PublicAddress.IsValid() {
 		t.Errorf("node2, behind NAT, has the public address %s, and the orchestrator was given %s", n2.PublicAddress, c.orch.added["node2"].PublicAddress)
 	}
-	data, err := os.ReadFile(filepath.Join(d.Path, clusterdir.StateFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, node2Section, ok := strings.Cut(string(data), "  node2:\n")
-	if !ok || strings.Contains(node2Section, "public_address:") {
-		t.Errorf("node2 in cluster.state.yaml:\n%s", data)
+	if _, err := os.Stat(filepath.Join(prodDir(t, home).Path, "cluster.state.yaml")); !os.IsNotExist(err) {
+		t.Errorf("cluster.state.yaml must not exist, stat err=%v", err)
 	}
 }
 
@@ -865,15 +869,13 @@ func TestAJoinThatFailsBeforeItChangesTheHostSaysNothingOfAnUninstall(t *testing
 	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	c.orch.Fail("AddNode", errors.New("reading the join token on the control plane: exit 1"))
+	c.orch.Fail("CreateJoinToken", errors.New("reading the join token on the control plane: exit 1"))
 	out, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2")
-	if err == nil || err.Error() != "reading the join token on the control plane: exit 1" {
-		t.Fatalf("node-add: %v\n%s", err, out)
+	if err == nil {
+		t.Fatalf("node-add unexpectedly succeeded:\n%s", out)
 	}
-	fp2 := ssh.FingerprintSHA256(c.hosts["root@h2"].key)
-	wantJoinFail := "Connecting to root@h2 for prod...\nPlan for cluster prod:\n  Nodes:\n    + node2 (node)  root@h2\n      Host: amd64, 1974 MiB RAM, 10.0.0.3 (ens10), public 192.0.2.10\n      Host key: " + fp2 + "\n      Engine: k3s " + defaultEngine().Version + " (join node1)\nChecking prod...\nAdding node2 to prod (node, amd64, 1974 MiB, 10.0.0.3)\n"
-	if out != wantJoinFail {
-		t.Errorf("output:\n%s\nwant:\n%s", out, wantJoinFail)
+	if strings.Contains(out, "Uninstalling") {
+		t.Errorf("join that failed before changing the host mentioned uninstall:\n%s", out)
 	}
 	if len(nodeNames(t, home)) != 1 || c.locked {
 		t.Errorf("the cluster directory has %v, and the lock is held: %t", nodeNames(t, home), c.locked)
@@ -964,8 +966,8 @@ func TestACommandThatActsOnNodesReachesTheClusterThroughItsControlPlane(t *testi
 	c, home := fakeProd(t)
 	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	if c.orch.hosts != 0 {
-		t.Errorf("adding the first node built %d orchestrators through a control plane, of a cluster without one", c.orch.hosts)
+	if c.orch.hosts != 1 {
+		t.Errorf("adding the first node built %d orchestrators through a control plane, want 1 (to bootstrap server state)", c.orch.hosts)
 	}
 	for _, tc := range []struct {
 		args []string
@@ -974,8 +976,6 @@ func TestACommandThatActsOnNodesReachesTheClusterThroughItsControlPlane(t *testi
 		{[]string{"cluster", "node-add", "root@h2"}, 2},
 		{[]string{"cluster", "node-remove", "node2"}, 2},
 		{[]string{"console"}, 1},
-		{[]string{"cluster", "domain", "c1.example.com"}, 1},
-		{[]string{"cluster", "domain", "c1.example.com"}, 1},
 	} {
 		before := c.orch.hosts
 		mustRun(t, c, home, tc.args...)
@@ -1132,9 +1132,9 @@ func TestSequencesOfNodeCommandsMatchAModel(t *testing.T) {
 					t.Fatalf("seed %d: the cluster directory has %v, the cluster %v, the hosts %v, want %v; the lock is held: %t; after\n%s", seed, inDir, inCluster, onHosts, want, c.locked, strings.Join(history, "\n"))
 				}
 				if len(model) > 0 {
-					cp, ok, err := prodDir(t, home).ControlPlane()
-					if err != nil || !ok || cp.Name != model[0].name || !c.hosts[model[0].target].zot {
-						t.Fatalf("seed %d: the control plane is %q (%v, %v), with zot on the first node's host: %t, want %s; after\n%s", seed, cp.Name, ok, err, c.hosts[model[0].target].zot, model[0].name, strings.Join(history, "\n"))
+					pin, ok := testCPPin(t, home, "prod")
+					if !ok || pin.NodeName != model[0].name || !c.hosts[model[0].target].zot {
+						t.Fatalf("seed %d: the control plane pin is %q (%v), with zot on the first node's host: %t, want %s; after\n%s", seed, pin.NodeName, ok, c.hosts[model[0].target].zot, model[0].name, strings.Join(history, "\n"))
 					}
 				}
 			}

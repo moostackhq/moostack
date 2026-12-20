@@ -246,7 +246,7 @@ func TestCLISecretAndClusterCommandsRefuseBadYAMLBeforeActing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
-		{"cluster", "domain"},
+		{"cluster", "storage"},
 		{"secret", "view", "cluster"},
 	} {
 		if _, err := mooctl(t, home, home, append([]string{"--key", key}, args...)...); err == nil {

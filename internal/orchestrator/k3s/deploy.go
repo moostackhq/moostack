@@ -237,7 +237,7 @@ func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceE
 				return nil, nil, &model.ValidationError{
 					Field:   model.FieldVolumeStorage,
 					Target:  v.name,
-					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; enable it with mooctl cluster storage set %s", v.storage, v.storage),
+					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; configure it in cluster.yaml and run mooctl cluster apply, or enable it in the Console", v.storage),
 				}
 			}
 			return nil, nil, &model.ValidationError{

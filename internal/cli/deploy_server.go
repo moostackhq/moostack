@@ -20,6 +20,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/appfile"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/gitrepo"
@@ -38,10 +39,10 @@ type appTarget struct {
 	direct       bool
 	directClient *apiclient.Client
 	clusterDir   *clusterdir.Dir
-	cp           clusterdir.Node
+	cp           cluster.Node
 }
 
-func resolveAppTarget(env Env, cmd *cli.Command, noNodesHint bool) (appTarget, error) {
+func resolveAppTargetDir(env Env, cmd *cli.Command) (appTarget, error) {
 	if directClient, targetURL, ok, err := resolveDirectAPIClient(env, cmd, false); err != nil {
 		return appTarget{}, err
 	} else if ok {
@@ -69,22 +70,30 @@ func resolveAppTarget(env Env, cmd *cli.Command, noNodesHint bool) (appTarget, e
 		}
 		return appTarget{}, err
 	}
-	cp, ok, err := d.ControlPlane()
+	return appTarget{
+		label:      d.Cluster.Ref,
+		direct:     false,
+		clusterDir: d,
+	}, nil
+}
+
+func resolveAppTarget(ctx context.Context, env Env, cmd *cli.Command, noNodesHint bool) (appTarget, error) {
+	target, err := resolveAppTargetDir(env, cmd)
+	if err != nil || target.direct {
+		return target, err
+	}
+	cp, ok, err := resolveControlPlaneSSH(ctx, env, target.clusterDir, true)
 	if err != nil {
 		return appTarget{}, err
 	}
 	if !ok {
 		if noNodesHint {
-			return appTarget{}, fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
+			return appTarget{}, fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", target.clusterDir.Cluster.Ref, target.clusterDir.Cluster.Ref)
 		}
-		return appTarget{}, fmt.Errorf("cluster %s has no nodes", d.Cluster.Ref)
+		return appTarget{}, fmt.Errorf("cluster %s has no nodes", target.clusterDir.Cluster.Ref)
 	}
-	return appTarget{
-		label:      d.Cluster.Ref,
-		direct:     false,
-		clusterDir: d,
-		cp:         cp,
-	}, nil
+	target.cp = cp
+	return target, nil
 }
 
 func (t *appTarget) connect(ctx context.Context, env Env, syncRemote bool) (*apiclient.Client, func(), error) {
@@ -100,12 +109,16 @@ func (t *appTarget) connect(ctx context.Context, env Env, syncRemote bool) (*api
 	if err != nil {
 		return nil, func() {}, err
 	}
-	cp, ok, err := d.ControlPlane()
+	pin, ok, err := lookupControlPlanePin(env, d.Cluster.Ref)
 	if err != nil {
 		return nil, func() {}, err
 	}
 	if !ok {
 		return nil, func() {}, fmt.Errorf("cluster %s has no nodes", d.Cluster.Ref)
+	}
+	cp, err := cluster.NodeFromControlPlanePin(pin)
+	if err != nil {
+		return nil, func() {}, err
 	}
 	t.clusterDir = d
 	t.cp = cp
@@ -252,7 +265,7 @@ func runServerDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return formatDeployError(appfile.FormatError(err), env.dir(), "deploy", environment)
 	}
 
-	target, err := resolveAppTarget(env, cmd, true)
+	target, err := resolveAppTargetDir(env, cmd)
 	if err != nil {
 		return err
 	}
@@ -282,12 +295,13 @@ func runServerDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			return err
 		}
 		target.clusterDir = refreshed
-		if refreshedCP, ok, cpErr := refreshed.ControlPlane(); cpErr == nil && ok {
-			target.cp = refreshedCP
+		if refreshedPin, ok, cpErr := lookupControlPlanePin(env, refreshed.Cluster.Ref); cpErr == nil && ok {
+			if refreshedCP, perr := cluster.NodeFromControlPlanePin(refreshedPin); perr == nil {
+				target.cp = refreshedCP
+			}
 		}
 		plannedClusterDom = target.clusterDir.Cluster.Domain
 		plannedStorage = target.clusterDir.Cluster.Storage.Clone()
-		// Resolve the spec against the local cluster domain before connecting.
 		planSpecCheck := spec.ToAppSpec(planContainers, planCron)
 		if _, _, rerr := appfile.ResolveSpec(planSpecCheck, appfile.ResolveInput{Domain: plannedClusterDom}); rerr != nil {
 			return formatDeployError(rerr, env.dir(), "deploy", environment)
@@ -311,10 +325,24 @@ func runServerDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 			if err := keyOptions(env, cmd, nil, keyCache).Validate(); err != nil {
 				return err
 			}
-			plainSecrets, secretHashes, err = readLocalSecretsForDeploy(ctx, env, cmd, keyCache, storeInfo, spec.Secrets)
-			if err != nil {
-				return formatDeployError(err, env.dir(), "deploy", environment)
-			}
+		}
+	}
+
+	if !target.direct {
+		cp, ok, err := resolveControlPlaneSSH(ctx, env, target.clusterDir, true)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", target.clusterDir.Cluster.Ref, target.clusterDir.Cluster.Ref)
+		}
+		target.cp = cp
+	}
+
+	if len(spec.Secrets) > 0 && noStoreErr == nil {
+		plainSecrets, secretHashes, err = readLocalSecretsForDeploy(ctx, env, cmd, keyCache, storeInfo, spec.Secrets)
+		if err != nil {
+			return formatDeployError(err, env.dir(), "deploy", environment)
 		}
 	}
 
@@ -427,11 +455,6 @@ func runServerRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 	appRef := model.AppRef{Project: ref.Project, Environment: ref.Environment, Name: ref.Name}
 
-	target, err := resolveAppTarget(env, cmd, false)
-	if err != nil {
-		return err
-	}
-
 	r := newReport(env)
 	defer r.Close()
 	ctx, stop := interrupt.Context(ctx, func(code int) {
@@ -439,6 +462,11 @@ func runServerRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		env.Exit(code)
 	})
 	defer stop()
+
+	target, err := resolveAppTarget(ctx, env, cmd, false)
+	if err != nil {
+		return err
+	}
 
 	connectStep := r.Step(fmt.Sprintf("Connecting to %s", target.label))
 	apiClient, cleanupAPI, err := target.connect(ctx, env, true)
@@ -474,11 +502,7 @@ func runServerRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		if err != nil {
 			return err
 		}
-		afterCP, ok, err := afterDir.ControlPlane()
-		if err != nil {
-			return err
-		}
-		if !ok || !sameControlPlaneNode(afterCP, target.cp) {
+		if !sameDeclaredControlPlane(afterDir.Cluster, target.cp) {
 			return &deploy.ConcurrentChangeError{
 				ClusterRef: afterDir.Cluster.Ref,
 				Message:    fmt.Sprintf("cluster %s control plane changed in the remote meanwhile; run again", afterDir.Cluster.Ref),
@@ -640,12 +664,21 @@ func buildAndPushAppImages(
 	return builtContainers, builtCron, nil
 }
 
-func sameControlPlaneNode(a, b clusterdir.Node) bool {
-	return a.Name == b.Name &&
-		a.Target == b.Target &&
-		a.PrivateAddress == b.PrivateAddress &&
-		a.Architecture == b.Architecture &&
-		sameHostKey(a.HostKey, b.HostKey)
+func sameDeclaredControlPlane(c clusterdir.Cluster, want cluster.Node) bool {
+	cpName, decl, ok := c.ControlPlane()
+	if !ok {
+		return false
+	}
+	if cpName != want.Name {
+		return false
+	}
+	if decl.Target != "" && want.Target != "" && decl.Target != want.Target {
+		return false
+	}
+	if decl.PrivateAddress.IsValid() && want.PrivateAddress.IsValid() && decl.PrivateAddress != want.PrivateAddress {
+		return false
+	}
+	return true
 }
 
 func readLocalSecretsForDeploy(ctx context.Context, env Env, cmd *cli.Command, keyCache *secretstore.KeyCache, storeInfo deploy.SecretStoreInfo, refs []appfile.SecretRef) (map[string]string, map[string]string, error) {
@@ -723,9 +756,7 @@ func revalidateLocalDriftAfterConfirm(
 				Message:    fmt.Sprintf("cluster %s domain changed in the remote meanwhile; run again", d.Cluster.Ref),
 			}
 		}
-		if afterCP, ok, cpErr := d.ControlPlane(); cpErr != nil {
-			return cpErr
-		} else if !ok || !sameControlPlaneNode(afterCP, target.cp) {
+		if !sameDeclaredControlPlane(d.Cluster, target.cp) {
 			return &deploy.ConcurrentChangeError{
 				ClusterRef: d.Cluster.Ref,
 				Message:    fmt.Sprintf("cluster %s control plane changed in the remote meanwhile; run again", d.Cluster.Ref),

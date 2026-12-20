@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/netip"
 	"strings"
 	"sync/atomic"
@@ -58,8 +57,7 @@ type HostDialer interface {
 }
 
 type LockTarget struct {
-	Host         Host
-	CheckApplied bool
+	Host Host
 }
 
 type CommitResult struct {
@@ -69,7 +67,7 @@ type CommitResult struct {
 
 type Transaction interface {
 	Context() context.Context
-	Commit(ctx context.Context, message string, recordOn Host, paths []string) (CommitResult, error)
+	Commit(ctx context.Context, message string, paths []string) (CommitResult, error)
 	Release()
 }
 
@@ -80,6 +78,7 @@ type OperationStore interface {
 	HeadCluster(ctx context.Context, dir string) (clusterdir.Cluster, bool)
 	ExpectedRef(ctx context.Context, dir string) string
 	Begin(ctx context.Context, dir string, lock LockTarget) (Transaction, error)
+	MarkServerManaged(ctx context.Context, cp Host) error
 	ClearGeneration(ctx context.Context, cp Host) error
 }
 
@@ -92,32 +91,25 @@ type SecretSnapshot struct {
 
 type UnlockedSecretStore interface {
 	Get(key string) (value string, found bool, err error)
-	Put(key, value string) error
-	Save() error
-}
-
-type SecretStoreCreator interface {
-	CreateAndSave(dir string, entries map[string]string) (relPath string, err error)
 }
 
 type SecretStore interface {
 	Snapshot(dir, ref string) (SecretSnapshot, error)
 	Unlock(dir, ref string) (UnlockedSecretStore, error)
-	PrepareCreate(dir, ref string) (SecretStoreCreator, error)
 }
 
 type RegistrySetup interface {
 	NodeTLS() *model.RegistryTLS
-	Install(ctx context.Context, cp Host, node clusterdir.Node, zotVersion string) error
-	PushConsole(ctx context.Context, cp Host, node clusterdir.Node, tarballPath string, progress func(complete, total int64)) (digest, imageRef string, err error)
-	TagConsoleLive(ctx context.Context, cp Host, node clusterdir.Node, digest string) error
+	Install(ctx context.Context, cp Host, node Node, zotVersion string) error
+	PushConsole(ctx context.Context, cp Host, node Node, tarballPath string, progress func(complete, total int64)) (digest, imageRef string, err error)
+	TagConsoleLive(ctx context.Context, cp Host, node Node, digest string) error
 }
 
 type Registry interface {
 	PrepareInstall(cpAddr netip.Addr) (RegistrySetup, error)
 	ReadNodeTLS(ctx context.Context, cp Host) (*model.RegistryTLS, error)
-	PushConsole(ctx context.Context, cp Host, node clusterdir.Node, tarballPath string, progress func(complete, total int64)) (digest, imageRef string, err error)
-	TagConsoleLive(ctx context.Context, cp Host, node clusterdir.Node, digest string) error
+	PushConsole(ctx context.Context, cp Host, node Node, tarballPath string, progress func(complete, total int64)) (digest, imageRef string, err error)
+	TagConsoleLive(ctx context.Context, cp Host, node Node, digest string) error
 	Uninstall(ctx context.Context, cp Host) error
 }
 
@@ -156,6 +148,9 @@ type ServerJoinToken struct {
 }
 
 type NodeLifecycleClient interface {
+	ClusterSnapshot(ctx context.Context) (State, bool, error)
+	BootstrapCluster(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *Node) error
+	ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, onProgress func(phase string, p orchestrator.Progress)) error
 	NodesOverview(ctx context.Context) (ServerNodesOverview, error)
 	SyncNodeSSH(ctx context.Context, name, target, hostKey string) error
 	CreateJoinToken(ctx context.Context, name, privateAddr, target, hostKey string) (ServerJoinToken, error)
@@ -166,7 +161,7 @@ type NodeLifecycleClient interface {
 	RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled, loseVolumes bool, onProgress func(orchestrator.Progress)) error
 }
 
-type NodeServerFactory func(ctx context.Context, cp Host, cpNode clusterdir.Node, cl clusterdir.Cluster, orch Orchestrator) (NodeLifecycleClient, func(), error)
+type NodeServerFactory func(ctx context.Context, cp Host, cpNode Node, cl clusterdir.Cluster, orch Orchestrator) (NodeLifecycleClient, func(), error)
 
 type BuildConfig struct {
 	Info          buildinfo.Info
@@ -177,6 +172,7 @@ type BuildConfig struct {
 type Deps struct {
 	Orchestrator OrchestratorFactory
 	Hosts        HostDialer
+	HostKeys     HostKeyStore
 	Operations   OperationStore
 	Secrets      SecretStore
 	Build        BuildConfig
@@ -260,99 +256,16 @@ type NodeRemove struct {
 
 func (NodeRemove) clusterChange() {}
 
-type DomainSet struct {
-	Domain string
-}
-
-func (DomainSet) clusterChange() {}
-
-type CredentialInput struct {
-	SecretKey   string
-	ExplicitKey bool
-	FromStdin   bool
-	Value       string `json:"-"`
-	Provided    bool
-}
-
-func (c CredentialInput) String() string {
-	val := ""
-	if c.Value != "" {
-		val = "[REDACTED]"
-	}
-	return fmt.Sprintf("CredentialInput{SecretKey:%q ExplicitKey:%t FromStdin:%t Value:%q Provided:%t}", c.SecretKey, c.ExplicitKey, c.FromStdin, val, c.Provided)
-}
-
-func (c CredentialInput) GoString() string {
-	return c.String()
-}
-
-func (c CredentialInput) LogValue() slog.Value {
-	val := ""
-	if c.Value != "" {
-		val = "[REDACTED]"
-	}
-	return slog.GroupValue(
-		slog.String("secret_key", c.SecretKey),
-		slog.Bool("explicit_key", c.ExplicitKey),
-		slog.Bool("from_stdin", c.FromStdin),
-		slog.String("value", val),
-		slog.Bool("provided", c.Provided),
-	)
-}
-
-type CredentialQuery struct {
-	Provider    string
-	Spec        model.StorageCredentialSpec
-	SecretKey   string
-	ExplicitKey bool
-	FromStdin   bool
-	HasExisting bool
-	StoreRel    string
-	ClusterRef  string
-}
-
-type StorageSet struct {
-	Provider           string
-	Backend            string
-	BackendSet         bool
-	ProviderOptions    map[string]string
-	ProviderOptionsSet map[string]bool
-	BackendOptions     map[string]string
-	BackendOptionsSet  map[string]bool
-	MakeDefault        bool
-	Credentials        map[string]CredentialInput
-	ResolveCredential  func(ctx context.Context, q CredentialQuery) (value string, keepExisting bool, err error)
-}
-
-func (StorageSet) clusterChange() {}
-
-type StorageDefault struct {
-	Backend string
-}
-
-func (StorageDefault) clusterChange() {}
-
-type StorageRemove struct {
-	Name          string
-	ForceProvider bool
-}
-
-func (StorageRemove) clusterChange() {}
-
 type OperationKind int
 
 const (
 	OpApply OperationKind = iota
 	OpNodeAdd
 	OpNodeRemove
-	OpDomain
-	OpStorageSet
-	OpStorageDefault
-	OpStorageRemove
 )
 
 type PlannedNodeAdd struct {
-	Node        clusterdir.Node
+	Node        Node
 	Declared    clusterdir.DeclaredNode
 	Preflight   model.Node
 	Fingerprint string
@@ -369,7 +282,7 @@ type PlannedTargetUpdate struct {
 type PlannedNodeRemove struct {
 	Name          string
 	ControlPlane  bool
-	Node          clusterdir.Node
+	Node          Node
 	InDir         bool
 	OnCluster     bool
 	LastNode      bool
@@ -395,11 +308,10 @@ type PlannedFeaturesChange struct {
 }
 
 type PlannedDomainChange struct {
-	From      string
-	To        string
-	Resolved  []netip.Addr
-	Nodes     []clusterdir.Node
-	Unchanged bool
+	From     string
+	To       string
+	Resolved []netip.Addr
+	Nodes    []Node
 }
 
 type StorageChangeKind int
@@ -436,24 +348,19 @@ type PlannedStorageProvider struct {
 	VersionTo          string
 	CredentialsUpdated bool
 	SingleCredName     string
-	SecretRefChanges   []StorageOptionDiff
 	Options            map[string]string
 	OptionSpecs        []model.StorageOptionSpec
 	BackendOptionSpecs []model.StorageOptionSpec
 	OptionDiffs        []StorageOptionDiff
 	Backends           []PlannedStorageBackend
-	ConfigUpdatedOnly  bool
 }
 
 type PlannedStorageChange struct {
-	DefaultFrom     string
-	DefaultTo       string
-	Providers       []PlannedStorageProvider
-	Config          model.StorageConfig
-	NeedsReconcile  bool
-	SecretStoreRel  string
-	SecretKeys      []string
-	WillCreateStore bool
+	DefaultFrom    string
+	DefaultTo      string
+	Providers      []PlannedStorageProvider
+	Config         model.StorageConfig
+	NeedsReconcile bool
 }
 
 type Plan struct {
@@ -528,29 +435,17 @@ type StageRecord struct {
 }
 
 type Outcome struct {
-	Ref                string
-	Operation          OperationKind
-	NoOp               bool
-	Applied            []StageRecord
-	Failed             *StageRecord
-	Checkpointed       bool
-	Committed          bool
-	CommitID           string
-	CreatedSecretStore bool
-	SecretStoreRel     string
-	LeftoverSecrets    []string
-	Warnings           []string
-	PushErr            error
-
-	ChosenNodeName     string
-	TargetBackend      string
-	TargetProvider     string
-	ProviderOnlyUpdate bool
-	RemovedBackendOnly bool
-	RemovedShorthand   bool
-	DomainUnchanged    bool
-	PreviousDomain     string
-	NewDomain          string
+	Ref            string
+	Operation      OperationKind
+	NoOp           bool
+	Applied        []StageRecord
+	Failed         *StageRecord
+	Checkpointed   bool
+	Committed      bool
+	CommitID       string
+	Warnings       []string
+	PushErr        error
+	ChosenNodeName string
 }
 
 type EventKind int
@@ -586,6 +481,7 @@ const (
 	StepReconcileACME
 	StepReconcileStorage
 	StepReconcileFeatures
+	StepReconcileDomain
 	StepUninstallNode
 	StepRemoveNode
 )
@@ -652,7 +548,7 @@ func (e *ConcurrentChangeError) Error() string {
 
 type DNSNotFoundError struct {
 	Domain string
-	Nodes  []clusterdir.Node
+	Nodes  []Node
 }
 
 func (e *DNSNotFoundError) Error() string {
@@ -714,7 +610,7 @@ func emit(tell func(Event), e Event) {
 	}
 }
 
-func HasPublicAddress(nodes []clusterdir.Node) bool {
+func HasPublicAddress(nodes []Node) bool {
 	for _, n := range nodes {
 		if n.PublicAddress.IsValid() {
 			return true
@@ -723,7 +619,7 @@ func HasPublicAddress(nodes []clusterdir.Node) bool {
 	return false
 }
 
-func MatchesAnyNode(resolved []netip.Addr, nodes []clusterdir.Node) bool {
+func MatchesAnyNode(resolved []netip.Addr, nodes []Node) bool {
 	for _, addr := range resolved {
 		if !addr.IsValid() {
 			continue

@@ -13,7 +13,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/auth"
-	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
@@ -220,14 +220,14 @@ func TestTransportFlagValidationAndSSHOriginDomainDrift(t *testing.T) {
 		t.Errorf("corrupt servers.json err = %v, want parse error", err)
 	}
 
-	origin, addrs := serverSSHOrigin(clusterdir.Node{
+	origin, addrs := serverSSHOrigin(cluster.Node{
 		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
 		PublicAddress:  netip.MustParseAddr("203.0.113.5"),
 	})
 	if origin != "https://10.0.0.10" || len(addrs) != 2 {
 		t.Errorf("serverSSHOrigin = (%q, %v), want (https://10.0.0.10, 2 addrs)", origin, addrs)
 	}
-	origin6, _ := serverSSHOrigin(clusterdir.Node{
+	origin6, _ := serverSSHOrigin(cluster.Node{
 		PrivateAddress: netip.MustParseAddr("2001:db8::1"),
 	})
 	if origin6 != "https://[2001:db8::1]" {

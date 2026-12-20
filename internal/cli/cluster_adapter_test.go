@@ -14,18 +14,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/cluster"
-	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/gitrepo"
 	"github.com/moostackhq/moostack/internal/orchestrator"
-	"github.com/moostackhq/moostack/internal/secretstore"
 	"github.com/moostackhq/moostack/internal/sshclient"
-	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
@@ -178,10 +174,7 @@ func TestCLIClusterAdaptersContractAndFormatting(t *testing.T) {
 			t.Fatalf("Begin: %v", err)
 		}
 		defer tx.Release()
-		if _, err := tx.Commit(t.Context(), "bad host", stubForeignHost{}, []string{"cluster.yaml"}); err == nil {
-			t.Error("Commit(foreign recordOn host) succeeded, want error")
-		}
-		res, err := tx.Commit(t.Context(), "update domain", nil, []string{"cluster.yaml"})
+		res, err := tx.Commit(t.Context(), "update domain", []string{"cluster.yaml"})
 		if err != nil {
 			t.Fatalf("Commit: %v", err)
 		}
@@ -193,11 +186,11 @@ func TestCLIClusterAdaptersContractAndFormatting(t *testing.T) {
 	t.Run("formatApplyError and formatClusterDrift cover shortcuts and all drift kinds", func(t *testing.T) {
 		shortcutErr := formatApplyError(cluster.Outcome{
 			Ref:          "prod",
-			Operation:    cluster.OpStorageSet,
+			Operation:    cluster.OpNodeAdd,
 			Checkpointed: true,
 			Failed:       &cluster.StageRecord{Stage: cluster.StagePersistConfig},
 		}, errors.New("disk full"))
-		if !strings.Contains(shortcutErr.Error(), clusterdir.StateFileName) || !strings.Contains(shortcutErr.Error(), "cluster apply") {
+		if !strings.Contains(shortcutErr.Error(), "recorded on prod") || !strings.Contains(shortcutErr.Error(), "cluster apply") {
 			t.Errorf("formatApplyError(shortcut checkpoint) = %v, want checkpoint recovery hint", shortcutErr)
 		}
 		commitErr := formatApplyError(cluster.Outcome{
@@ -206,15 +199,14 @@ func TestCLIClusterAdaptersContractAndFormatting(t *testing.T) {
 			Checkpointed: true,
 			Failed:       &cluster.StageRecord{Stage: cluster.StageCommit},
 		}, errors.New("commit failed"))
-		if strings.Contains(commitErr.Error(), "Completed changes were saved") {
+		if strings.Contains(commitErr.Error(), "Completed changes were") {
 			t.Errorf("formatApplyError(StageCommit) unexpectedly appended checkpoint notice: %v", commitErr)
 		}
 
 		lines := formatClusterDrift("prod", cluster.Drift{Items: []cluster.DriftItem{
-			{Kind: cluster.DriftGenerationReadFailed, Err: nil},
 			{Kind: cluster.DriftFeatureVersionMismatch, Subject: "metrics_server", Live: "v0.6.0", Desired: "v0.9.0"},
 		}})
-		if len(lines) != 2 || !strings.Contains(lines[1], "metrics_server") || !strings.Contains(lines[1], "v0.6.0") {
+		if len(lines) != 1 || !strings.Contains(lines[0], "metrics_server") || !strings.Contains(lines[0], "v0.6.0") {
 			t.Errorf("formatClusterDrift = %v", lines)
 		}
 
@@ -234,50 +226,4 @@ func TestCLIClusterAdaptersContractAndFormatting(t *testing.T) {
 			t.Errorf("hostKeyMismatchWrap duplicated prefix: %q", wrapped.Error())
 		}
 	})
-}
-
-func TestStorageSetLossWarningOnPostCreateFailureAndNoTTYOnStdin(t *testing.T) {
-	t.Parallel()
-	c, home := prodWithANode(t)
-	key := sshKey(t, home)
-
-	var termCalls atomic.Int32
-	var stdout, stderr bytes.Buffer
-	env := fakeEnvFor(c, home, &stdout)
-	env.Stdin = strings.NewReader("hetzner-token-stdin\n")
-	env.Stderr = &stderr
-	env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
-		termCalls.Add(1)
-		return nil, nil
-	}
-
-	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key, "cluster", "storage", "set", "hetzner", "--token-stdin", "-y"}); err != nil {
-		t.Fatalf("storage set --token-stdin -y: %v\nstderr:\n%s", err, stderr.String())
-	}
-	if termCalls.Load() > 1 {
-		t.Errorf("env.Terminal called %d times on --token-stdin -y, want <= 1", termCalls.Load())
-	}
-
-	c2, home2 := prodWithANode(t)
-	key2 := sshKey(t, home2)
-	var out2, err2 bytes.Buffer
-	env2 := fakeEnvFor(c2, home2, &out2)
-	env2.Stdin = strings.NewReader("hetzner-token-2\n")
-	env2.Stderr = &err2
-	env2.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return nil, nil }
-
-	clusterDir := filepath.Join(home2, "clusters", "default", "prod")
-	objectsDir := filepath.Join(clusterDir, ".git", "objects")
-	if err := os.Chmod(objectsDir, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(objectsDir, 0o755) })
-
-	err := New(env2).Run(t.Context(), []string{"mooctl", "-c", "prod", "--key", key2, "cluster", "storage", "set", "hetzner", "--token-stdin", "-y"})
-	if err == nil {
-		t.Fatal("expected failure committing after secret store creation, got nil")
-	}
-	if !strings.Contains(err2.String(), secretstore.LossWarning) {
-		t.Errorf("stderr missing secretstore.LossWarning after post-create failure:\n%s", err2.String())
-	}
 }

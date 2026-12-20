@@ -77,7 +77,7 @@ func (t template) evalOffline(placeholderDefaultHost bool) string {
 func (t template) eval(appName, domain string, secrets map[string]string, fieldPath string) (string, bool, error) {
 	if domain == "" {
 		if route := t.firstDefaultHost(); route != "" {
-			return "", false, fmt.Errorf("%s: \"${proxy.%s.host}\" needs a cluster domain; set one with mooctl cluster domain", fieldPath, route)
+			return "", false, fmt.Errorf("%s: \"${proxy.%s.host}\" needs a cluster domain; set domain in cluster.yaml and run mooctl cluster apply, or configure it in the Console", fieldPath, route)
 		}
 	}
 	hasSec := t.hasSecret()

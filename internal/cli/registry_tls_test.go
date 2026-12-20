@@ -205,7 +205,8 @@ func TestReadRegistryTLSReturnsBareCauseOnLockLossAcrossCommands(t *testing.T) {
 	}{
 		{
 			name:      "cluster node-add worker",
-			wantCause: errLockLost,
+			preLock:   true,
+			wantCause: interrupted,
 			run: func(t *testing.T, ctx context.Context, c *fakeCluster, env Env, _, _ string) error {
 				c.host("root@h2", "10.0.0.3")
 				return runCLI(ctx, env, "cluster", "node-add", "-y", "root@h2")
@@ -213,7 +214,8 @@ func TestReadRegistryTLSReturnsBareCauseOnLockLossAcrossCommands(t *testing.T) {
 		},
 		{
 			name:      "dev console deploy",
-			wantCause: errLockLost,
+			preLock:   true,
+			wantCause: interrupted,
 			run: func(t *testing.T, ctx context.Context, _ *fakeCluster, env Env, _, checkoutDir string) error {
 				return runCLI(ctx, env, "dev", "console", "deploy", checkoutDir)
 			},

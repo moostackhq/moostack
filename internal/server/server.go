@@ -104,7 +104,9 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("DELETE /api/v1/auth/tokens/{id}", s.requireAuth(s.handleRevokeToken))
 
 	apiMux.HandleFunc("GET /api/v1/cluster/status", s.requireAuth(s.handleClusterStatus))
+	apiMux.HandleFunc("GET /api/v1/cluster/state", s.requireAuth(s.handleClusterStateSnapshot))
 	apiMux.HandleFunc("GET /api/v1/cluster/nodes", s.requireAuth(s.handleClusterNodes))
+	apiMux.HandleFunc("POST /api/v1/cluster/bootstrap", s.requireAuth(s.handleClusterBootstrap))
 	apiMux.HandleFunc("POST /api/v1/cluster/plan", s.requireAuth(s.handleClusterPlan))
 	apiMux.HandleFunc("POST /api/v1/cluster/apply", s.requireAuth(s.handleClusterApply))
 	apiMux.HandleFunc("GET /api/v1/cluster/export", s.requireAuth(s.handleClusterExport))
@@ -470,6 +472,20 @@ func (s *Server) handleClusterStatus(w http.ResponseWriter, r *http.Request, _ a
 	writeJSON(w, http.StatusOK, status)
 }
 
+func (s *Server) handleClusterStateSnapshot(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	snap, err := s.service.ClusterStateSnapshot(ctx)
+	if err != nil {
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "reading cluster state snapshot", "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "state_read_failed", "could not read cluster state")
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
 func (s *Server) handleClusterNodes(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
 	defer cancel()
@@ -523,6 +539,20 @@ func (s *Server) handleClusterApply(w http.ResponseWriter, r *http.Request, _ au
 		code = http.StatusOK
 	}
 	writeJSON(w, code, op)
+}
+
+func (s *Server) handleClusterBootstrap(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req BootstrapClusterRequest
+	if !decodeJSONBodyLimit(w, r, &req, maxAPIRequestLen) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	if err := s.service.BootstrapCluster(ctx, req); err != nil {
+		s.writeClusterMutationError(w, r, "seeding bootstrap cluster state", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleClusterExport(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

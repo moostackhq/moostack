@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +17,20 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/store"
 )
+
+func isServerLockHeldError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, store.ErrLockHeld) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "another operation is currently running") ||
+		strings.Contains(msg, "another cluster operation is already in progress")
+}
 
 const (
 	undoTimeout     = 5 * time.Minute
@@ -40,25 +54,6 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		Ref:            plan.Ref,
 		Operation:      plan.Operation,
 		ChosenNodeName: ex.chosenNodeName,
-	}
-	if ex.storageSet != nil {
-		out.TargetProvider = ex.storageSet.provider
-		out.TargetBackend = ex.storageSet.targetBackend
-		out.ProviderOnlyUpdate = ex.storageSet.providerOnlyUpdate
-	}
-	if ex.storageDefault != "" {
-		out.TargetBackend = ex.storageDefault
-	}
-	if ex.storageRemove != nil {
-		out.TargetProvider = ex.storageRemove.targetProvider
-		out.TargetBackend = ex.storageRemove.name
-		out.RemovedBackendOnly = ex.storageRemove.removeSingleBackend
-		out.RemovedShorthand = !ex.storageRemove.forceProvider && len(ex.storageRemove.removedProvCfg.Backends) == 0
-	}
-	if plan.Domain != nil {
-		out.DomainUnchanged = plan.Domain.Unchanged
-		out.PreviousDomain = plan.Domain.From
-		out.NewDomain = plan.Domain.To
 	}
 
 	if plan.IsNoOp() {
@@ -149,7 +144,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			return out, fmt.Errorf("%s: %w", ex.cpState.Name, err)
 		}
 		defer cpClient.Close()
-		lockTarget = LockTarget{Host: cpClient, CheckApplied: true}
+		if plan.RemoveCP != nil {
+			lockTarget = LockTarget{Host: cpClient}
+		}
 	case !ex.hasCPState && plan.AddCP != nil:
 		var err error
 		cpClient, _, err = r.deps.Hosts.Dial(ctx, plan.AddCP.Node.Target, plan.AddCP.Node.HostKey)
@@ -160,9 +157,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			return out, fmt.Errorf("%s: %w", plan.AddCP.Node.Target, err)
 		}
 		defer cpClient.Close()
-		lockTarget = LockTarget{Host: cpClient, CheckApplied: false}
+		lockTarget = LockTarget{Host: cpClient}
 	default:
-		lockTarget = LockTarget{Host: nil, CheckApplied: false}
+		lockTarget = LockTarget{}
 	}
 
 	tx, err := r.deps.Operations.Begin(ctx, ex.dir, lockTarget)
@@ -182,34 +179,29 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	if err := r.checkExpectedRef(ctx, d.Path, d.Cluster); err != nil {
 		return out, err
 	}
-	if err := sameControlPlane(d, ex.cpState, ex.hasCPState); err != nil {
+
+	pinNow, hasPinNow, err := r.lookupCPPin(d.Cluster.Ref)
+	if err != nil {
 		return out, err
 	}
+	if hasPinNow != ex.hasCPState {
+		return out, errors.New("the cluster's control plane changed meanwhile; run again")
+	}
+	if hasPinNow {
+		cpNow, err := NodeFromControlPlanePin(pinNow)
+		if err != nil {
+			return out, err
+		}
+		if cpNow.Name != ex.cpState.Name || !sameHostKey(cpNow.HostKey, ex.cpState.HostKey) {
+			return out, errors.New("the cluster's control plane changed meanwhile; run again")
+		}
+	}
+
 	if d.Cluster.Engine != plan.Engine {
 		return out, &ConcurrentChangeError{
 			Ref:     d.Cluster.Ref,
 			Subject: "engine",
 			Message: fmt.Sprintf("%s's engine changed in the remote meanwhile; run again", d.Cluster.Ref),
-		}
-	}
-	stateNow, hasStateNow, err := d.State()
-	if err != nil {
-		return out, err
-	}
-	if ex.operation == OpApply || ex.operation == OpNodeAdd || ex.operation == OpNodeRemove {
-		if ex.hasPlannedState && hasStateNow {
-			if stateNow.Engine != ex.plannedStateEngine || stateNow.Components != ex.plannedStateComponents || !maps.Equal(stateNow.Storage, ex.plannedStateStorage) {
-				return out, &ConcurrentChangeError{
-					Ref:     d.Cluster.Ref,
-					Subject: "components",
-					Message: fmt.Sprintf("%s's component state changed in the remote meanwhile; run again", d.Cluster.Ref),
-				}
-			}
-		}
-	}
-	if ex.shortcut {
-		if err := checkClusterVsStateDrift(d.Cluster, stateNow, hasStateNow); err != nil {
-			return out, err
 		}
 	}
 	if !ex.shortcut && !d.Cluster.Equal(ex.desired) {
@@ -219,29 +211,11 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			Message: fmt.Sprintf("%s changed in the remote meanwhile; run again", d.Cluster.Ref),
 		}
 	}
-
-	switch ex.operation {
-	case OpDomain:
-		domain := plan.Domain.To
-		was := ex.domainWas
-		if d.Cluster.Domain != domain && d.Cluster.Domain != was {
-			return out, &ConcurrentChangeError{
-				Ref:     d.Cluster.Ref,
-				Subject: "domain",
-				Message: fmt.Sprintf("%s's domain changed in the remote meanwhile; run %s again", d.Cluster.Ref, domainAgainCmd(d.Cluster.Ref, domain)),
-			}
-		}
-		if d.Cluster.Domain == domain && !plan.Domain.Unchanged {
-			plan.Domain.Unchanged = true
-			out.DomainUnchanged = true
-		}
-	case OpStorageSet, OpStorageDefault, OpStorageRemove:
-		if !d.Cluster.Storage.Equal(ex.beforeCluster.Storage) || !maps.Equal(stateNow.Storage, ex.plannedStateStorage) {
-			return out, &ConcurrentChangeError{
-				Ref:     d.Cluster.Ref,
-				Subject: "storage",
-				Message: fmt.Sprintf("%s's storage configuration changed in the remote meanwhile; run again", d.Cluster.Ref),
-			}
+	if ex.shortcut && !d.Cluster.Equal(ex.beforeCluster) {
+		return out, &ConcurrentChangeError{
+			Ref:     d.Cluster.Ref,
+			Subject: "cluster",
+			Message: fmt.Sprintf("%s changed in the remote meanwhile; run again", d.Cluster.Ref),
 		}
 	}
 
@@ -262,57 +236,6 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				Ref:     d.Cluster.Ref,
 				Subject: "secrets",
 				Message: fmt.Sprintf("%s's secrets changed in the remote meanwhile; run again", d.Cluster.Ref),
-			}
-		}
-	}
-
-	stateByName := make(map[string]clusterdir.Node, len(stateNow.Nodes))
-	for _, n := range stateNow.Nodes {
-		stateByName[n.Name] = n
-	}
-	for _, tu := range plan.TargetUpdates {
-		n, ok := stateByName[tu.Name]
-		if !ok || n.Target != tu.OldTarget || !sameHostKey(n.HostKey, tu.HostKey) {
-			return out, &ConcurrentChangeError{
-				Ref:     d.Cluster.Ref,
-				Subject: tu.Name,
-				Message: fmt.Sprintf("%s on %s changed in the remote meanwhile; run again", tu.Name, d.Cluster.Ref),
-			}
-		}
-	}
-	for _, rm := range plan.RemoveWorkers {
-		if !rm.InDir {
-			continue
-		}
-		n, ok := stateByName[rm.Name]
-		if !ok || n.Target != rm.Node.Target || !sameHostKey(n.HostKey, rm.Node.HostKey) {
-			return out, &ConcurrentChangeError{
-				Ref:     d.Cluster.Ref,
-				Subject: rm.Name,
-				Message: fmt.Sprintf("%s on %s changed in the remote meanwhile; run again", rm.Name, d.Cluster.Ref),
-			}
-		}
-	}
-	plannedRemoveWorker := make(map[string]bool, len(plan.RemoveWorkers))
-	for _, rm := range plan.RemoveWorkers {
-		plannedRemoveWorker[rm.Name] = true
-	}
-	if plan.RemoveCP != nil {
-		n, ok := stateByName[plan.RemoveCP.Name]
-		if !ok || n.Target != plan.RemoveCP.Node.Target || !sameHostKey(n.HostKey, plan.RemoveCP.Node.HostKey) {
-			return out, &ConcurrentChangeError{
-				Ref:     d.Cluster.Ref,
-				Subject: plan.RemoveCP.Name,
-				Message: fmt.Sprintf("%s on %s changed in the remote meanwhile; run again", plan.RemoveCP.Name, d.Cluster.Ref),
-			}
-		}
-		for _, other := range stateNow.Nodes {
-			if other.Name != plan.RemoveCP.Name && !plannedRemoveWorker[other.Name] {
-				return out, &ConcurrentChangeError{
-					Ref:     d.Cluster.Ref,
-					Subject: other.Name,
-					Message: fmt.Sprintf("%s gained node %s meanwhile; run again", d.Cluster.Ref, other.Name),
-				}
 			}
 		}
 	}
@@ -347,9 +270,140 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		}
 	}
 
-	if ex.operation == OpStorageSet {
-		if err := checkStorageCapabilities(orch.Capabilities().StorageProviders, ex.desired.Storage); err != nil {
+	var (
+		nodeSrv        NodeLifecycleClient
+		cleanupNodeSrv func()
+	)
+	defer func() {
+		if cleanupNodeSrv != nil {
+			cleanupNodeSrv()
+		}
+	}()
+	getNodeServer := func() (NodeLifecycleClient, error) {
+		if nodeSrv != nil {
+			return nodeSrv, nil
+		}
+		if r.deps.NodeServer == nil || cpClient == nil || orch == nil {
+			return nil, nil
+		}
+		clForSrv := ex.desired
+		if ex.shortcut {
+			clForSrv = d.Cluster
+		}
+		cpInfo := ex.cpState
+		if plan.AddCP != nil {
+			cpInfo = plan.AddCP.Node
+		}
+		c, cleanup, serr := r.deps.NodeServer(ctx, cpClient, cpInfo, clForSrv, orch)
+		if serr != nil {
+			return nil, serr
+		}
+		nodeSrv, cleanupNodeSrv = c, cleanup
+		return nodeSrv, nil
+	}
+
+	stateNow := ex.plannedState
+	hasStateNow := ex.hasPlannedState
+	if ex.hasCPState && !ex.withoutCP && r.deps.NodeServer != nil {
+		srv, serr := getNodeServer()
+		if serr != nil {
+			if plan.RemoveCP == nil {
+				return out, serr
+			}
+		} else if srv != nil {
+			if plan.RemoveCP != nil {
+				if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, clusterdir.Engine{}, clusterdir.Components{}, nil); berr != nil && isServerLockHeldError(berr) {
+					return out, berr
+				}
+			}
+			snap, ok, sErr := srv.ClusterSnapshot(ctx)
+			if sErr != nil {
+				if plan.RemoveCP == nil {
+					return out, sErr
+				}
+			} else if ok {
+				var liveNodesNow []model.NodeState
+				if orch != nil {
+					if ln, nerr := orch.Nodes(ctx); nerr == nil {
+						liveNodesNow = ln
+					}
+				}
+				stateNow = enrichServerSnapshot(snap, ex.cpState, d.Cluster, liveNodesNow)
+				hasStateNow = true
+			}
+		}
+	}
+	if ex.hasPlannedState && hasStateNow {
+		if stateNow.Engine != ex.plannedStateEngine || stateNow.Components != ex.plannedStateComponents || !maps.Equal(stateNow.Storage, ex.plannedStateStorage) {
+			return out, &ConcurrentChangeError{
+				Ref:     d.Cluster.Ref,
+				Subject: "components",
+				Message: fmt.Sprintf("%s's component state changed meanwhile; run again", d.Cluster.Ref),
+			}
+		}
+	}
+	if ex.shortcut {
+		if err := checkClusterVsStateDrift(d.Cluster, stateNow, hasStateNow); err != nil {
 			return out, err
+		}
+	}
+
+	stateByName := make(map[string]Node, len(stateNow.Nodes))
+	for _, n := range stateNow.Nodes {
+		stateByName[n.Name] = n
+	}
+	if ex.hasCPState {
+		if cpNow, ok := stateByName[ex.cpState.Name]; ok {
+			if (ex.cpState.Architecture != "" && cpNow.Architecture != "" && cpNow.Architecture != ex.cpState.Architecture) ||
+				(ex.cpState.PrivateAddress.IsValid() && cpNow.PrivateAddress.IsValid() && cpNow.PrivateAddress != ex.cpState.PrivateAddress) {
+				return out, errors.New("the cluster's control plane changed meanwhile; run again")
+			}
+		}
+	}
+	for _, tu := range plan.TargetUpdates {
+		n, ok := stateByName[tu.Name]
+		if !ok || n.Target != tu.OldTarget || !sameHostKey(n.HostKey, tu.HostKey) {
+			return out, &ConcurrentChangeError{
+				Ref:     d.Cluster.Ref,
+				Subject: tu.Name,
+				Message: fmt.Sprintf("%s on %s changed meanwhile; run again", tu.Name, d.Cluster.Ref),
+			}
+		}
+	}
+	for _, rm := range plan.RemoveWorkers {
+		if !rm.InDir {
+			continue
+		}
+		n, ok := stateByName[rm.Name]
+		if !ok || n.Target != rm.Node.Target || !sameHostKey(n.HostKey, rm.Node.HostKey) {
+			return out, &ConcurrentChangeError{
+				Ref:     d.Cluster.Ref,
+				Subject: rm.Name,
+				Message: fmt.Sprintf("%s on %s changed meanwhile; run again", rm.Name, d.Cluster.Ref),
+			}
+		}
+	}
+	plannedRemoveWorker := make(map[string]bool, len(plan.RemoveWorkers))
+	for _, rm := range plan.RemoveWorkers {
+		plannedRemoveWorker[rm.Name] = true
+	}
+	if plan.RemoveCP != nil {
+		n, ok := stateByName[plan.RemoveCP.Name]
+		if !ok || n.Target != plan.RemoveCP.Node.Target || !sameHostKey(n.HostKey, plan.RemoveCP.Node.HostKey) {
+			return out, &ConcurrentChangeError{
+				Ref:     d.Cluster.Ref,
+				Subject: plan.RemoveCP.Name,
+				Message: fmt.Sprintf("%s on %s changed meanwhile; run again", plan.RemoveCP.Name, d.Cluster.Ref),
+			}
+		}
+		for _, other := range stateNow.Nodes {
+			if other.Name != plan.RemoveCP.Name && !plannedRemoveWorker[other.Name] {
+				return out, &ConcurrentChangeError{
+					Ref:     d.Cluster.Ref,
+					Subject: other.Name,
+					Message: fmt.Sprintf("%s gained node %s meanwhile; run again", d.Cluster.Ref, other.Name),
+				}
+			}
 		}
 	}
 
@@ -374,99 +428,58 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	}
 
 	if ex.hasCPState && !ex.withoutCP {
-		switch ex.operation {
-		case OpDomain, OpStorageSet, OpStorageDefault, OpStorageRemove:
-			liveNow, err := orch.ClusterState(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					return out, context.Cause(ctx)
-				}
-				return out, fmt.Errorf("reading cluster state: %w", err)
+		known, err := clusterNodeNames(ctx, orch)
+		if err != nil {
+			if ctx.Err() != nil {
+				return out, context.Cause(ctx)
 			}
-			if err := checkLiveDrift(d.Cluster, stateNow, hasStateNow, liveNow, orch.Capabilities().StorageProviders, ex.driftPolicy); err != nil {
+			if plan.RemoveCP == nil || len(stateNow.Nodes) != 1 {
 				return out, err
 			}
-			if ex.operation == OpStorageSet && (plan.Storage == nil || !plan.Storage.NeedsReconcile) {
-				recheckPlan, rerr := buildStoragePlan(ex.desired.Storage, ex.storageSet.desiredCfg, orch.Capabilities().StorageProviders, d.Cluster.Storage.EffectiveDefault(), liveNow, true)
-				if rerr != nil {
-					return out, rerr
-				}
-				if recheckPlan != nil && recheckPlan.NeedsReconcile {
-					return out, &ConcurrentChangeError{
-						Ref:     d.Cluster.Ref,
-						Subject: "storage",
-						Message: fmt.Sprintf("%s's storage state changed on the cluster meanwhile; run again", d.Cluster.Ref),
+		} else {
+			if ex.shortcut {
+				liveNow, lerr := orch.ClusterState(ctx)
+				if lerr != nil {
+					if ctx.Err() != nil {
+						return out, context.Cause(ctx)
 					}
-				}
-			}
-			if ex.operation == OpStorageRemove {
-				sr := ex.storageRemove
-				if liveProv, ok := findStorageState(liveNow.Storage, sr.targetProvider); ok {
-					if sr.removeSingleBackend {
-						if lb, found := findStorageBackendState(liveProv, sr.name); found {
-							if inUse := backendInUseRefs(lb); len(inUse) > 0 {
-								return out, &StorageInUseError{Kind: "backend", Name: sr.name, InUseBy: inUse}
-							}
-						}
-					} else if inUse := providerInUseRefs(liveProv); len(inUse) > 0 {
-						return out, &StorageInUseError{Kind: "provider", Name: sr.targetProvider, InUseBy: inUse}
+					if plan.RemoveCP == nil || len(stateNow.Nodes) != 1 {
+						return out, fmt.Errorf("reading cluster state: %w", lerr)
 					}
-				}
-			}
-		default:
-			known, err := clusterNodeNames(ctx, orch)
-			if err != nil {
-				if ctx.Err() != nil {
-					return out, context.Cause(ctx)
-				}
-				if plan.RemoveCP == nil || len(stateNow.Nodes) != 1 {
+				} else if err := checkLiveDrift(d.Cluster, stateNow, hasStateNow, liveNow, orch.Capabilities().StorageProviders, ex.driftPolicy); err != nil {
 					return out, err
 				}
-			} else {
-				if ex.shortcut {
-					liveNow, lerr := orch.ClusterState(ctx)
-					if lerr != nil {
-						if ctx.Err() != nil {
-							return out, context.Cause(ctx)
-						}
-						if plan.RemoveCP == nil || len(stateNow.Nodes) != 1 {
-							return out, fmt.Errorf("reading cluster state: %w", lerr)
-						}
-					} else if err := checkLiveDrift(d.Cluster, stateNow, hasStateNow, liveNow, orch.Capabilities().StorageProviders, ex.driftPolicy); err != nil {
-						return out, err
+			}
+			for _, w := range plan.AddWorkers {
+				if _, exists := stateByName[w.Node.Name]; exists {
+					if ex.explicitName {
+						return out, fmt.Errorf("cluster %s has a node %s already; choose another name with --name", d.Cluster.Ref, w.Node.Name)
+					}
+					return out, fmt.Errorf("cluster %s gained node %s meanwhile; run again", d.Cluster.Ref, w.Node.Name)
+				}
+				if slices.Contains(known, w.Node.Name) {
+					return out, &StrayNodeCollisionError{Ref: d.Cluster.Ref, Node: w.Node.Name}
+				}
+				if err := notANode(d.Cluster.Ref, stateNow.Nodes, w.Node.Target); err != nil {
+					return out, err
+				}
+			}
+			for _, rm := range plan.RemoveWorkers {
+				if rm.OnCluster != slices.Contains(known, rm.Name) {
+					return out, &ConcurrentChangeError{
+						Ref:     d.Cluster.Ref,
+						Subject: rm.Name,
+						Message: fmt.Sprintf("%s on %s changed meanwhile; run again", rm.Name, d.Cluster.Ref),
 					}
 				}
-				for _, w := range plan.AddWorkers {
-					if _, exists := stateByName[w.Node.Name]; exists {
-						if ex.explicitName {
-							return out, fmt.Errorf("cluster %s has a node %s already; choose another name with --name", d.Cluster.Ref, w.Node.Name)
-						}
-						return out, fmt.Errorf("cluster %s gained node %s meanwhile; run again", d.Cluster.Ref, w.Node.Name)
-					}
-					if slices.Contains(known, w.Node.Name) {
-						return out, &StrayNodeCollisionError{Ref: d.Cluster.Ref, Node: w.Node.Name}
-					}
-					if err := notANode(d.Cluster.Ref, stateNow.Nodes, w.Node.Target); err != nil {
-						return out, err
-					}
-				}
-				for _, rm := range plan.RemoveWorkers {
-					if rm.OnCluster != slices.Contains(known, rm.Name) {
+			}
+			if plan.RemoveCP != nil {
+				for _, k := range known {
+					if k != plan.RemoveCP.Name && !plannedRemoveWorker[k] {
 						return out, &ConcurrentChangeError{
 							Ref:     d.Cluster.Ref,
-							Subject: rm.Name,
-							Message: fmt.Sprintf("%s on %s changed in the remote meanwhile; run again", rm.Name, d.Cluster.Ref),
-						}
-					}
-				}
-				if plan.RemoveCP != nil {
-					for _, k := range known {
-						if k != plan.RemoveCP.Name && !plannedRemoveWorker[k] {
-							return out, &ConcurrentChangeError{
-								Ref:     d.Cluster.Ref,
-								Subject: k,
-								Message: fmt.Sprintf("%s gained node %s meanwhile; run again", d.Cluster.Ref, k),
-							}
+							Subject: k,
+							Message: fmt.Sprintf("%s gained node %s meanwhile; run again", d.Cluster.Ref, k),
 						}
 					}
 				}
@@ -532,46 +545,35 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	}
 
 	var workerRegistryTLS *model.RegistryTLS
-	if plan.AddCP == nil && len(plan.AddWorkers) > 0 && r.deps.NodeServer == nil {
+	if plan.AddCP == nil && len(plan.AddWorkers) > 0 && r.deps.Registry != nil && cpClient != nil {
 		workerRegistryTLS, err = r.deps.Registry.ReadNodeTLS(ctx, cpClient)
 		if err != nil {
 			return out, err
 		}
 	}
 
-	var (
-		nodeSrv        NodeLifecycleClient
-		cleanupNodeSrv func()
-	)
-	defer func() {
-		if cleanupNodeSrv != nil {
-			cleanupNodeSrv()
-		}
-	}()
-	getNodeServer := func() (NodeLifecycleClient, error) {
-		if nodeSrv != nil {
-			return nodeSrv, nil
-		}
-		if r.deps.NodeServer == nil || cpClient == nil || orch == nil {
-			return nil, nil
-		}
-		clForSrv := ex.desired
-		if ex.shortcut {
-			clForSrv = d.Cluster
-		}
-		cpInfo := ex.cpState
-		if plan.AddCP != nil {
-			cpInfo = plan.AddCP.Node
-		}
-		c, cleanup, serr := r.deps.NodeServer(ctx, cpClient, cpInfo, clForSrv, orch)
-		if serr != nil {
-			return nil, serr
-		}
-		nodeSrv, cleanupNodeSrv = c, cleanup
-		return nodeSrv, nil
-	}
-
 	doneChecking()
+
+	saveHostKeyPins := func() error {
+		if r.deps.HostKeys == nil {
+			return nil
+		}
+		var cpNode Node
+		hasCP := false
+		for _, n := range stateByName {
+			if n.ControlPlane {
+				cpNode = n
+				hasCP = true
+				break
+			}
+		}
+		if !hasCP || cpNode.HostKey == nil {
+			return nil
+		}
+		all := slices.Collect(maps.Values(stateByName))
+		SortNodes(all)
+		return r.deps.HostKeys.Save(PinFromState(d.Cluster.Ref, cpNode, all))
+	}
 
 	recordStage := func(stage StageKind, target string, checkpointed bool) {
 		out.Applied = append(out.Applied, StageRecord{
@@ -604,19 +606,18 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		}
 		stNode := stateByName[tu.Name]
 		stNode.Target = tu.NewTarget
-		if err := d.WriteNode(stNode); err != nil {
-			return failStage(StageTargetUpdate, tu.Name, err)
+		if srv, serr := getNodeServer(); serr != nil {
+			return failStage(StageTargetUpdate, tu.Name, serr)
+		} else if srv != nil {
+			if err := srv.SyncNodeSSH(ctx, tu.Name, tu.NewTarget, marshalSSHHostKey(tu.HostKey)); err != nil {
+				return failStage(StageTargetUpdate, tu.Name, err)
+			}
 		}
 		stateByName[tu.Name] = stNode
-		if srv, serr := getNodeServer(); serr == nil && srv != nil {
-			_ = srv.SyncNodeSSH(ctx, tu.Name, tu.NewTarget, marshalSSHHostKey(tu.HostKey))
+		if err := saveHostKeyPins(); err != nil {
+			return failStage(StageTargetUpdate, tu.Name, err)
 		}
 		recordStage(StageTargetUpdate, tu.Name, true)
-	}
-
-	var recordOn Host
-	if ex.hasCPState && !ex.withoutCP {
-		recordOn = cpClient
 	}
 
 	if plan.AddCP != nil {
@@ -639,38 +640,36 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			}
 			recordStage(StagePersistConfig, node.Name, false)
 		}
-		if err := d.UpdateState(func(s *clusterdir.State) error {
-			s.Engine = plan.Versions.Engine
-			s.Components.Server = consoleVersion
-			s.Components.Zot = plan.Versions.Zot
-			s.Components.CertManager = plan.Versions.CertManager
-			for i := range s.Nodes {
-				if s.Nodes[i].Name == node.Name {
-					s.Nodes[i] = node
-					return nil
-				}
-			}
-			s.Nodes = append(s.Nodes, node)
-			return nil
-		}); err != nil {
-			return failStage(StageAddControlPlane, node.Name, err)
-		}
-		stateByName[node.Name] = node
-		out.Checkpointed = true
-		recordOn = cpClient
-		if len(plan.AddWorkers) > 0 || plan.ACME != nil || plan.Storage != nil || plan.Features != nil || plan.Domain != nil {
-			orch, err = r.deps.Orchestrator(cpClient, OrchestratorSpec{
-				Engine:             plan.Versions.Engine,
-				CertManagerVersion: plan.Versions.CertManager,
-				ACME:               ex.desired.ACME,
-				ControlPlane:       node.PrivateAddress,
-			})
-			if err != nil {
+		if r.deps.HostKeys != nil {
+			if err := r.deps.HostKeys.Save(PinFromNode(d.Cluster.Ref, node)); err != nil {
 				return failStage(StageAddControlPlane, node.Name, err)
 			}
 		}
-		if srv, serr := getNodeServer(); serr == nil && srv != nil {
-			_ = srv.SyncNodeSSH(ctx, node.Name, node.Target, marshalSSHHostKey(node.HostKey))
+		stateByName[node.Name] = node
+		out.Checkpointed = true
+		if err := r.deps.Operations.MarkServerManaged(ctx, cpClient); err != nil {
+			return failStage(StageAddControlPlane, node.Name, fmt.Errorf("marking cluster as server-managed: %w", err))
+		}
+		orch, err = r.deps.Orchestrator(cpClient, OrchestratorSpec{
+			Engine:             plan.Versions.Engine,
+			CertManagerVersion: plan.Versions.CertManager,
+			ACME:               ex.desired.ACME,
+			ControlPlane:       node.PrivateAddress,
+		})
+		if err != nil {
+			return failStage(StageAddControlPlane, node.Name, err)
+		}
+		if srv, serr := getNodeServer(); serr != nil {
+			return failStage(StageAddControlPlane, node.Name, serr)
+		} else if srv != nil {
+			comps := clusterdir.Components{
+				Server:      consoleVersion,
+				Zot:         plan.Versions.Zot,
+				CertManager: plan.Versions.CertManager,
+			}
+			if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, plan.Versions.Engine, comps, &node); berr != nil {
+				return failStage(StageAddControlPlane, node.Name, fmt.Errorf("seeding server cluster state: %w", berr))
+			}
 		}
 		recordStage(StageAddControlPlane, node.Name, true)
 	}
@@ -748,10 +747,10 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			}
 			recordStage(StagePersistConfig, node.Name, false)
 		}
-		if err := d.WriteNode(node); err != nil {
+		stateByName[node.Name] = node
+		if err := saveHostKeyPins(); err != nil {
 			return failStage(StageAddWorker, node.Name, err)
 		}
-		stateByName[node.Name] = node
 		recordStage(StageAddWorker, node.Name, true)
 
 		if !hadArch && len(stateByName) > 1 {
@@ -765,6 +764,11 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	}
 
 	if plan.Console != nil {
+		if srv, serr := getNodeServer(); serr == nil && srv != nil {
+			if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, clusterdir.Engine{}, clusterdir.Components{}, nil); berr != nil && isServerLockHeldError(berr) {
+				return failStage(StageConsole, "server", berr)
+			}
+		}
 		to := plan.Console.To
 		if to.Track == ConsoleTrackTarball {
 			err = r.installConsoleTarball(ctx, tell, orch, r.deps.Registry, cpClient, ex.cpState, to.Version, consoleTar, nil)
@@ -777,11 +781,15 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				return failStage(StageConsole, "server", err)
 			}
 		}
-		if err := d.UpdateState(func(s *clusterdir.State) error {
-			s.Components.Server = to.Version
-			return nil
-		}); err != nil {
-			return failStage(StageConsole, "server", err)
+		if err := r.deps.Operations.MarkServerManaged(ctx, cpClient); err != nil {
+			return failStage(StageConsole, "server", fmt.Errorf("marking cluster as server-managed: %w", err))
+		}
+		if srv, serr := getNodeServer(); serr != nil {
+			return failStage(StageConsole, "server", serr)
+		} else if srv != nil {
+			if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, plan.Versions.Engine, clusterdir.Components{Server: to.Version}, nil); berr != nil {
+				return failStage(StageConsole, "server", fmt.Errorf("recording upgraded server version: %w", berr))
+			}
 		}
 		recordStage(StageConsole, "server", true)
 	}
@@ -803,122 +811,113 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		}
 	}
 
-	if plan.ACME != nil && !plan.ACME.PrivateOnly {
-		curNodes, err := d.Nodes()
-		if err != nil {
-			return failStage(StageACME, "acme", err)
-		}
-		err = r.runOrchStage(tell, StepReconcileACME, func(p func(orchestrator.Progress)) error {
-			return orch.ReconcileACME(ctx, plan.ACME.To, modelNodesOf(curNodes), p)
-		})
-		if err != nil {
-			return failStage(StageACME, "acme", err)
-		}
-		recordStage(StageACME, "acme", false)
-	}
-
 	deferStorageAfterWorkers := plan.Storage != nil && plan.Storage.NeedsReconcile && len(plan.RemoveWorkers) > 0 && ex.unreachable
-	updateStorageState := func() (bool, error) {
-		switch ex.operation {
-		case OpStorageSet:
-			if ex.storageSet.wantVer != "" && stateNow.Storage[ex.storageSet.provider] != ex.storageSet.wantVer {
-				err := d.UpdateState(func(s *clusterdir.State) error {
-					if s.Storage == nil {
-						s.Storage = map[string]string{}
+	hasConfigStages := plan.ACME != nil || plan.Storage != nil || plan.Features != nil || plan.Domain != nil
+
+	reconcileConfigStages := func() (StageKind, string, error) {
+		if r.deps.NodeServer != nil && !ex.shortcut && plan.RemoveCP == nil && !ex.withoutCP && hasConfigStages {
+			srv, serr := getNodeServer()
+			if serr != nil {
+				return StageStorage, "config", serr
+			}
+			if srv != nil {
+				configDesired := ex.desired
+				configDesired.Nodes = nil
+				var lastStep StepKind
+				stepForPhase := func(phase string) StepKind {
+					switch phase {
+					case "acme":
+						return StepReconcileACME
+					case "features":
+						return StepReconcileFeatures
+					case "domain":
+						return StepReconcileDomain
+					default:
+						return StepReconcileStorage
 					}
-					s.Storage[ex.storageSet.provider] = ex.storageSet.wantVer
-					return nil
+				}
+				err := srv.ApplyClusterConfig(ctx, configDesired, ex.storageCreds, func(phase string, p orchestrator.Progress) {
+					step := stepForPhase(phase)
+					if lastStep != 0 && lastStep != step {
+						emit(tell, Event{Kind: EventStepDone, Step: lastStep})
+					}
+					lastStep = step
+					emit(tell, Event{
+						Kind:     EventOrchProgress,
+						Step:     step,
+						OrchStep: p.Step,
+						Item:     p.Item,
+						State:    p.State,
+						Outcome:  p.Outcome,
+					})
 				})
-				return err == nil, err
-			}
-			return false, nil
-		case OpStorageRemove:
-			if !ex.storageRemove.removeSingleBackend {
-				if _, had := stateNow.Storage[ex.storageRemove.targetProvider]; !had {
-					return false, nil
+				if err != nil {
+					if lastStep != 0 {
+						emit(tell, Event{Kind: EventStepFail, Step: lastStep, Err: err})
+					}
+					return StageStorage, "config", err
 				}
-				err := d.UpdateState(func(s *clusterdir.State) error {
-					delete(s.Storage, ex.storageRemove.targetProvider)
-					return nil
-				})
-				if err == nil {
-					delete(stateNow.Storage, ex.storageRemove.targetProvider)
+				if lastStep != 0 {
+					emit(tell, Event{Kind: EventStepDone, Step: lastStep})
 				}
-				return err == nil, err
-			}
-			return false, nil
-		default:
-			if maps.Equal(stateNow.Storage, plan.Versions.Storage) {
-				return false, nil
-			}
-			err := d.UpdateState(func(s *clusterdir.State) error {
-				if len(plan.Versions.Storage) > 0 {
-					s.Storage = maps.Clone(plan.Versions.Storage)
-				} else {
-					s.Storage = nil
+				if plan.ACME != nil {
+					recordStage(StageACME, "acme", true)
 				}
-				return nil
+				if plan.Storage != nil {
+					recordStage(StageStorage, "storage", true)
+				}
+				if plan.Features != nil {
+					recordStage(StageFeatures, "features", true)
+				}
+				if plan.Domain != nil {
+					recordStage(StageDomain, plan.Domain.To, true)
+				}
+				return 0, "", nil
+			}
+		}
+
+		if plan.ACME != nil && !plan.ACME.PrivateOnly {
+			curNodes := slices.Collect(maps.Values(stateByName))
+			SortNodes(curNodes)
+			err = r.runOrchStage(tell, StepReconcileACME, func(p func(orchestrator.Progress)) error {
+				return orch.ReconcileACME(ctx, plan.ACME.To, modelNodesOf(curNodes), p)
 			})
-			if err == nil {
-				stateNow.Storage = maps.Clone(plan.Versions.Storage)
-			}
-			return err == nil, err
-		}
-	}
-
-	if plan.Storage != nil && plan.Storage.NeedsReconcile && !deferStorageAfterWorkers {
-		err := r.runOrchStage(tell, StepReconcileStorage, func(p func(orchestrator.Progress)) error {
-			return orch.ReconcileStorage(ctx, plan.Storage.Config, p)
-		})
-		if err != nil {
-			return failStage(StageStorage, "storage", err)
-		}
-		cpUpdated := false
-		if ex.operation != OpStorageRemove {
-			cpUpdated, err = updateStorageState()
 			if err != nil {
-				return failStage(StageStorage, "storage", err)
+				return StageACME, "acme", err
 			}
+			recordStage(StageACME, "acme", false)
 		}
-		recordStage(StageStorage, "storage", cpUpdated)
-	} else if ex.operation == OpStorageSet && ex.storageSet.wantVer != "" && stateNow.Storage[ex.storageSet.provider] != ex.storageSet.wantVer {
-		cpUpdated, err := updateStorageState()
-		if err != nil {
-			return failStage(StageStorage, ex.storageSet.provider, err)
+		if plan.Storage != nil && plan.Storage.NeedsReconcile {
+			err := r.runOrchStage(tell, StepReconcileStorage, func(p func(orchestrator.Progress)) error {
+				return orch.ReconcileStorage(ctx, plan.Storage.Config, p)
+			})
+			if err != nil {
+				return StageStorage, "storage", err
+			}
+			recordStage(StageStorage, "storage", true)
 		}
-		recordStage(StageStorage, ex.storageSet.provider, cpUpdated)
+		if plan.Features != nil {
+			err := r.runOrchStage(tell, StepReconcileFeatures, func(p func(orchestrator.Progress)) error {
+				return orch.ReconcileFeatures(ctx, plan.Features.To, p)
+			})
+			if err != nil {
+				return StageFeatures, "features", err
+			}
+			recordStage(StageFeatures, "features", true)
+		}
+		if plan.Domain != nil {
+			if err := r.reconcileDomainStage(ctx, tell, orch, cpClient, plan.Domain); err != nil {
+				return StageDomain, plan.Domain.To, err
+			}
+			recordStage(StageDomain, plan.Domain.To, false)
+		}
+		return 0, "", nil
 	}
 
-	if plan.Features != nil {
-		err := r.runOrchStage(tell, StepReconcileFeatures, func(p func(orchestrator.Progress)) error {
-			return orch.ReconcileFeatures(ctx, plan.Features.To, p)
-		})
-		if err != nil {
-			return failStage(StageFeatures, "features", err)
+	if hasConfigStages && !deferStorageAfterWorkers {
+		if stg, tgt, err := reconcileConfigStages(); err != nil {
+			return failStage(stg, tgt, err)
 		}
-		wantMetricsVer := ""
-		if plan.Features.To.MetricsServer {
-			wantMetricsVer = plan.Versions.MetricsServer
-		}
-		cpUpdated := false
-		if stateNow.Components.MetricsServer != wantMetricsVer {
-			if err := d.UpdateState(func(s *clusterdir.State) error {
-				s.Components.MetricsServer = wantMetricsVer
-				return nil
-			}); err != nil {
-				return failStage(StageFeatures, "features", err)
-			}
-			stateNow.Components.MetricsServer = wantMetricsVer
-			cpUpdated = true
-		}
-		recordStage(StageFeatures, "features", cpUpdated)
-	}
-
-	if plan.Domain != nil {
-		if err := r.reconcileDomainStage(ctx, tell, orch, cpClient, d, plan.Domain, ex.shortcut); err != nil {
-			return failStage(StageDomain, plan.Domain.To, err)
-		}
-		recordStage(StageDomain, plan.Domain.To, false)
 	}
 
 	for _, rm := range plan.RemoveWorkers {
@@ -957,8 +956,8 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 					ControlPlane:       ex.cpState.PrivateAddress,
 				})
 				if oerr != nil {
-					emit(tell, Event{Kind: EventStepFail, Step: StepUninstallNode, Err: oerr})
 					workerConn.Close()
+					emit(tell, Event{Kind: EventStepFail, Step: StepUninstallNode, Err: oerr})
 					return failStage(StageRemoveWorker, rm.Name, oerr)
 				}
 				err := r.uninstallNode(ctx, o, workerConn, rm.Node)
@@ -975,9 +974,10 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				emit(tell, Event{Kind: EventWarn, WarningCode: WarnWithoutCPNodeLeftover, Subject: rm.Name, EngineType: ex.desired.Engine.Type})
 			}
 		} else {
-			var last orchestrator.Step
-			var err error
-			var handledCleanly bool
+			var (
+				last           orchestrator.Step
+				handledCleanly bool
+			)
 			if r.deps.NodeServer != nil {
 				var srv NodeLifecycleClient
 				srv, err = getNodeServer()
@@ -989,14 +989,13 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 					}
 				}
 			} else {
-				var on orchestrator.Host
+				var workerHost orchestrator.Host
 				if workerConn != nil {
-					on = workerConn
+					workerHost = workerConn
 				}
 				err = r.runOrchStage(tell, StepRemoveNode, func(p func(orchestrator.Progress)) error {
-					return orch.RemoveNode(ctx, rm.Name, on, orchestrator.RemoveOptions{
+					return orch.RemoveNode(ctx, rm.Name, workerHost, orchestrator.RemoveOptions{
 						LoseVolumes: ex.loseVolumes,
-						Unreachable: rm.InDir && workerConn == nil,
 					}, func(prog orchestrator.Progress) {
 						if prog.Item == "" && prog.State == "" && prog.Outcome == orchestrator.Waiting {
 							last = prog.Step
@@ -1038,28 +1037,20 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 					recordStage(StagePersistConfig, rm.Name, false)
 				}
 			}
-			if err := d.RemoveNode(rm.Name); err != nil {
+			delete(stateByName, rm.Name)
+			if err := saveHostKeyPins(); err != nil {
 				return failStage(StageRemoveWorker, rm.Name, err)
 			}
-			delete(stateByName, rm.Name)
 			recordStage(StageRemoveWorker, rm.Name, true)
 		} else {
 			recordStage(StageRemoveWorker, rm.Name, false)
 		}
 	}
 
-	if deferStorageAfterWorkers {
-		err := r.runOrchStage(tell, StepReconcileStorage, func(p func(orchestrator.Progress)) error {
-			return orch.ReconcileStorage(ctx, plan.Storage.Config, p)
-		})
-		if err != nil {
-			return failStage(StageStorage, "storage", err)
+	if hasConfigStages && deferStorageAfterWorkers {
+		if stg, tgt, err := reconcileConfigStages(); err != nil {
+			return failStage(stg, tgt, err)
 		}
-		cpUpdated, err := updateStorageState()
-		if err != nil {
-			return failStage(StageStorage, "storage", err)
-		}
-		recordStage(StageStorage, "storage", cpUpdated)
 	}
 
 	if plan.RemoveCP != nil {
@@ -1116,7 +1107,6 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			}
 			emit(tell, Event{Kind: EventStepDone, Step: StepUninstallNode})
 		}
-		recordOn = nil
 		if ex.shortcut {
 			if _, declared := d.Cluster.Nodes[rm.Name]; declared {
 				if err := d.RemoveDeclaredNode(rm.Name); err != nil {
@@ -1125,154 +1115,16 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				recordStage(StagePersistConfig, rm.Name, false)
 			}
 		}
-		if err := d.RemoveNode(rm.Name); err != nil {
-			return failStage(StageRemoveControlPlane, rm.Name, err)
+		if r.deps.HostKeys != nil {
+			if err := r.deps.HostKeys.Remove(d.Cluster.Ref); err != nil {
+				return failStage(StageRemoveControlPlane, rm.Name, err)
+			}
 		}
 		recordStage(StageRemoveControlPlane, rm.Name, true)
 	}
 
-	if ex.syncComponents && plan.RemoveCP == nil {
-		if err := d.UpdateState(func(s *clusterdir.State) error {
-			if ex.desired.Features.MetricsServer {
-				s.Components.MetricsServer = plan.Versions.MetricsServer
-			} else {
-				s.Components.MetricsServer = ""
-			}
-			if len(plan.Versions.Storage) > 0 {
-				s.Storage = maps.Clone(plan.Versions.Storage)
-			} else {
-				s.Storage = nil
-			}
-			return nil
-		}); err != nil {
-			return failStage(StageSyncState, "state", err)
-		}
-		recordStage(StageSyncState, "state", true)
-	}
-
 	commitPaths := slices.Clone(clusterCommitPaths)
-
-	switch ex.operation {
-	case OpStorageSet:
-		if len(ex.secretWrites) > 0 {
-			if !ex.secretSnapshot.Exists {
-				relPath, err := ex.secretCreator.CreateAndSave(d.Path, ex.secretWrites)
-				if err != nil {
-					return failStage(StagePersistConfig, "secrets", err)
-				}
-				out.CreatedSecretStore = true
-				out.SecretStoreRel = relPath
-				commitPaths = append(commitPaths, relPath)
-			} else {
-				for _, sk := range slices.Sorted(maps.Keys(ex.secretWrites)) {
-					if err := ex.unlockedStore.Put(sk, ex.secretWrites[sk]); err != nil {
-						return failStage(StagePersistConfig, "secrets", err)
-					}
-				}
-				if err := ex.unlockedStore.Save(); err != nil {
-					return failStage(StagePersistConfig, "secrets", err)
-				}
-				commitPaths = append(commitPaths, ex.secretSnapshot.RelPath)
-			}
-		}
-		ss := ex.storageSet
-		liveSpec, ok := storageProviderSpecByName(orch.Capabilities().StorageProviders, ss.provider)
-		if !ok {
-			return failStage(StagePersistConfig, ss.provider, fmt.Errorf("storage provider %q isn't supported by this cluster engine", ss.provider))
-		}
-		defaultBackend := ""
-		if ss.makeDefault {
-			defaultBackend = ss.targetBackend
-		}
-		switch {
-		case !ss.hasExisting && !ss.backendSet:
-			if err := d.SetStorageProvider(ss.provider, clusterdir.StorageProviderEdit{
-				Credentials:     ss.credRefs,
-				ProviderOptions: ss.provOpts,
-				BackendOptions:  ss.backOpts,
-			}, liveSpec, defaultBackend); err != nil {
-				return failStage(StagePersistConfig, ss.provider, err)
-			}
-		case !ss.hasExisting && ss.backendSet:
-			if err := d.SetStorageProvider(ss.provider, clusterdir.StorageProviderEdit{
-				Credentials:     ss.credRefs,
-				ProviderOptions: ss.provOpts,
-				Backends:        map[string]map[string]string{ss.targetBackend: ss.backOpts},
-			}, liveSpec, defaultBackend); err != nil {
-				return failStage(StagePersistConfig, ss.provider, err)
-			}
-		case ss.hasExisting && !ss.backendSet && len(ss.existing.Backends) == 0:
-			if err := d.SetStorageProvider(ss.provider, clusterdir.StorageProviderEdit{
-				Credentials:     ss.credRefs,
-				ProviderOptions: ss.provOpts,
-				BackendOptions:  ss.backOpts,
-			}, liveSpec, defaultBackend); err != nil {
-				return failStage(StagePersistConfig, ss.provider, err)
-			}
-		case ss.hasExisting && !ss.backendSet && len(ss.existing.Backends) > 0:
-			if err := d.SetStorageProvider(ss.provider, clusterdir.StorageProviderEdit{
-				Credentials:     ss.credRefs,
-				ProviderOptions: ss.provOpts,
-			}, liveSpec, defaultBackend); err != nil {
-				return failStage(StagePersistConfig, ss.provider, err)
-			}
-		case ss.hasExisting && ss.backendSet:
-			edit := clusterdir.StorageProviderEdit{
-				Credentials:     ss.credRefs,
-				ProviderOptions: ss.provOpts,
-			}
-			if len(ss.existing.Backends) == 0 {
-				edit.BackendOptions = rawBackendOptions(ss.existing, ss.provider, liveSpec)
-			}
-			if err := d.SetStorageProvider(ss.provider, edit, liveSpec, ""); err != nil {
-				return failStage(StagePersistConfig, ss.provider, err)
-			}
-			if err := d.SetStorageBackend(ss.provider, ss.targetBackend, ss.backOpts, liveSpec, ss.makeDefault); err != nil {
-				return failStage(StagePersistConfig, ss.targetBackend, err)
-			}
-		}
-		recordStage(StagePersistConfig, ss.provider, false)
-
-	case OpStorageDefault:
-		if err := d.SetStorageDefault(ex.storageDefault); err != nil {
-			return failStage(StagePersistConfig, ex.storageDefault, err)
-		}
-		recordStage(StagePersistConfig, ex.storageDefault, false)
-
-	case OpStorageRemove:
-		sr := ex.storageRemove
-		storeRel := "secrets/cluster.enc.yaml"
-		if r.deps.Secrets != nil {
-			if snap, serr := r.deps.Secrets.Snapshot(d.Path, d.Cluster.Ref); serr == nil && snap.RelPath != "" {
-				storeRel = snap.RelPath
-			}
-		}
-		out.SecretStoreRel = storeRel
-		if sr.removeSingleBackend {
-			if err := d.RemoveStorageBackend(sr.targetProvider, sr.name); err != nil {
-				return failStage(StagePersistConfig, sr.name, err)
-			}
-		} else {
-			if err := d.RemoveStorageProvider(sr.targetProvider); err != nil {
-				return failStage(StagePersistConfig, sr.targetProvider, err)
-			}
-			if _, had := stateNow.Storage[sr.targetProvider]; had {
-				if _, err := updateStorageState(); err != nil {
-					return failStage(StageStorage, sr.targetProvider, err)
-				}
-				out.Checkpointed = true
-			}
-			remainingSecrets := sr.wantStorage.SecretNames()
-			for _, sk := range sr.removedProvCfg.SecretNames() {
-				if !slices.Contains(remainingSecrets, sk) {
-					out.LeftoverSecrets = append(out.LeftoverSecrets, sk)
-				}
-			}
-		}
-		recordStage(StagePersistConfig, sr.name, false)
-	}
-
-	commitRes, err := tx.Commit(ctx, ex.commitMsg, recordOn, commitPaths)
+	commitRes, err := tx.Commit(ctx, ex.commitMsg, commitPaths)
 	out.CommitID = commitRes.CommitID
 	out.PushErr = commitRes.PushErr
 	if err != nil {
@@ -1315,7 +1167,7 @@ func (r *Reconciler) addNode(
 	tell func(Event),
 	orch Orchestrator,
 	host Host,
-	node clusterdir.Node,
+	node Node,
 	preflight model.Node,
 	versions ResolvedVersions,
 	consoleTar, consoleAt string,
@@ -1397,7 +1249,7 @@ func (r *Reconciler) installNode(
 	tell func(Event),
 	orch Orchestrator,
 	host Host,
-	node clusterdir.Node,
+	node Node,
 	preflight model.Node,
 	regSetup RegistrySetup,
 	versions ResolvedVersions,
@@ -1517,8 +1369,8 @@ func (r *Reconciler) installNode(
 }
 
 type consolePusher interface {
-	PushConsole(ctx context.Context, cp Host, node clusterdir.Node, tarballPath string, progress func(complete, total int64)) (digest, imageRef string, err error)
-	TagConsoleLive(ctx context.Context, cp Host, node clusterdir.Node, digest string) error
+	PushConsole(ctx context.Context, cp Host, node Node, tarballPath string, progress func(complete, total int64)) (digest, imageRef string, err error)
+	TagConsoleLive(ctx context.Context, cp Host, node Node, digest string) error
 }
 
 type serverRegistryProvider interface {
@@ -1529,7 +1381,7 @@ type serverRegistryReader interface {
 	ReadServerTLS(ctx context.Context, cp Host, cpAddr netip.Addr) (*model.ServerRegistryTLS, error)
 }
 
-func (r *Reconciler) installConsoleTarball(ctx context.Context, tell func(Event), orch Orchestrator, pusher consolePusher, cp Host, node clusterdir.Node, version, tarballPath string, regTLS *model.ServerRegistryTLS) error {
+func (r *Reconciler) installConsoleTarball(ctx context.Context, tell func(Event), orch Orchestrator, pusher consolePusher, cp Host, node Node, version, tarballPath string, regTLS *model.ServerRegistryTLS) error {
 	emit(tell, Event{Kind: EventStepStart, Step: StepPushConsole, Label: "Pushing the console"})
 	digest, imageRef, err := pusher.PushConsole(ctx, cp, node, tarballPath, func(complete, total int64) {
 		emit(tell, Event{Kind: EventStepProgress, Step: StepPushConsole, Complete: complete, Total: total})
@@ -1545,7 +1397,7 @@ func (r *Reconciler) installConsoleTarball(ctx context.Context, tell func(Event)
 	return pusher.TagConsoleLive(ctx, cp, node, digest)
 }
 
-func (r *Reconciler) runConsoleOCI(ctx context.Context, tell func(Event), orch Orchestrator, cp Host, node clusterdir.Node, version, image string, regTLS *model.ServerRegistryTLS) error {
+func (r *Reconciler) runConsoleOCI(ctx context.Context, tell func(Event), orch Orchestrator, cp Host, node Node, version, image string, regTLS *model.ServerRegistryTLS) error {
 	if regTLS == nil && cp != nil {
 		if reader, ok := r.deps.Registry.(serverRegistryReader); ok {
 			loaded, err := reader.ReadServerTLS(ctx, cp, node.PrivateAddress)
@@ -1567,7 +1419,7 @@ func (r *Reconciler) runConsoleOCI(ctx context.Context, tell func(Event), orch O
 	})
 }
 
-func consoleAddresses(node clusterdir.Node) []netip.Addr {
+func consoleAddresses(node Node) []netip.Addr {
 	addresses := []netip.Addr{node.PrivateAddress}
 	if node.PublicAddress.IsValid() {
 		addresses = []netip.Addr{node.PublicAddress, node.PrivateAddress}
@@ -1575,7 +1427,7 @@ func consoleAddresses(node clusterdir.Node) []netip.Addr {
 	return addresses
 }
 
-func (r *Reconciler) uninstallNode(ctx context.Context, orch Orchestrator, host Host, n clusterdir.Node) error {
+func (r *Reconciler) uninstallNode(ctx context.Context, orch Orchestrator, host Host, n Node) error {
 	err := orch.Uninstall(ctx, host, modelNode(n))
 	if n.ControlPlane {
 		if uerr := r.uninstallControlPlaneExtras(ctx, host); uerr != nil {
@@ -1593,7 +1445,7 @@ func (r *Reconciler) uninstallControlPlaneExtras(ctx context.Context, cp Host) e
 	return err
 }
 
-func (r *Reconciler) reconcileDomainStage(ctx context.Context, tell func(Event), orch Orchestrator, cpClient Host, d *clusterdir.Dir, dc *PlannedDomainChange, patchCluster bool) error {
+func (r *Reconciler) reconcileDomainStage(ctx context.Context, tell func(Event), orch Orchestrator, cpClient Host, dc *PlannedDomainChange) error {
 	was, domain := dc.From, dc.To
 	inStep := func(step StepKind, what string, do func() error) error {
 		label := what
@@ -1609,45 +1461,15 @@ func (r *Reconciler) reconcileDomainStage(ctx context.Context, tell func(Event),
 		return nil
 	}
 
-	if dc.Unchanged || domain == "" {
-		if domain == "" {
-			route := "removing the console's route at any name"
-			if was != "" {
-				route = "removing the console's route at " + clusterdir.ConsoleHost(was)
-			}
-			if err := inStep(StepRouteConsole, route, func() error { return orch.ServeConsoleAt(ctx, "") }); err != nil {
-				if patchCluster {
-					return fmt.Errorf("%w; run %s again", err, domainAgainCmd(d.Cluster.Ref, domain))
-				}
-				return err
-			}
-			if err := inStep(StepRouteDefaultHosts, "removing the default hosts", func() error { return orch.ServeDefaultHostsUnder(ctx, "") }); err != nil {
-				if patchCluster {
-					return fmt.Errorf("%w; run %s again", err, domainAgainCmd(d.Cluster.Ref, domain))
-				}
-				return err
-			}
-		} else {
-			host := clusterdir.ConsoleHost(domain)
-			if err := inStep(StepRouteConsole, "adding the console's route at "+host, func() error { return orch.ServeConsoleAt(ctx, host) }); err != nil {
-				if patchCluster {
-					return fmt.Errorf("%w; run %s again", err, domainAgainCmd(d.Cluster.Ref, domain))
-				}
-				return err
-			}
-			if err := inStep(StepRouteDefaultHosts, "serving the default hosts under "+domain, func() error { return orch.ServeDefaultHostsUnder(ctx, domain) }); err != nil {
-				if patchCluster {
-					return fmt.Errorf("%w; run %s again", err, domainAgainCmd(d.Cluster.Ref, domain))
-				}
-				return err
-			}
+	if domain == "" {
+		route := "removing the console's route at any name"
+		if was != "" {
+			route = "removing the console's route at " + clusterdir.ConsoleHost(was)
 		}
-		if patchCluster && !dc.Unchanged {
-			if err := d.SetDomain(""); err != nil {
-				return fmt.Errorf("%w; run %s again", err, domainAgainCmd(d.Cluster.Ref, domain))
-			}
+		if err := inStep(StepRouteConsole, route, func() error { return orch.ServeConsoleAt(ctx, "") }); err != nil {
+			return err
 		}
-		return nil
+		return inStep(StepRouteDefaultHosts, "removing the default hosts", func() error { return orch.ServeDefaultHostsUnder(ctx, "") })
 	}
 
 	host := clusterdir.ConsoleHost(domain)
@@ -1666,64 +1488,29 @@ func (r *Reconciler) reconcileDomainStage(ctx context.Context, tell func(Event),
 			return err
 		}
 		emit(tell, Event{Kind: EventStepDone, Step: StepWaitConsoleLogin})
-		err = inStep(StepRouteDefaultHosts, "serving the default hosts under "+domain, func() error {
+		return inStep(StepRouteDefaultHosts, "serving the default hosts under "+domain, func() error {
 			moved = true
 			return orch.ServeDefaultHostsUnder(ctx, domain)
 		})
-		if err != nil {
-			return err
-		}
-		if patchCluster {
-			return d.SetDomain(domain)
-		}
-		return nil
 	}()
 	if err != nil {
 		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 		defer cancel()
-		wasHost, rerun := "", domainAgainCmd(d.Cluster.Ref, domain)
+		wasHost := ""
 		moveConsole, moveHosts := "removing the console's route at "+host, "removing the default hosts"
 		if was != "" {
-			wasHost, rerun = clusterdir.ConsoleHost(was), domainAgainCmd(d.Cluster.Ref, was)
+			wasHost = clusterdir.ConsoleHost(was)
 			moveConsole, moveHosts = "moving the console's route back to "+wasHost, "moving the default hosts back under "+was
 		}
 		if uerr := inStep(StepRouteConsole, moveConsole, func() error { return orch.ServeConsoleAt(undo, wasHost) }); uerr != nil {
-			if patchCluster {
-				err = errors.Join(err, fmt.Errorf("%w; run %s again", uerr, rerun))
-			} else {
-				err = errors.Join(err, uerr)
-			}
+			err = errors.Join(err, uerr)
 		}
 		if moved {
 			if uerr := inStep(StepRouteDefaultHosts, moveHosts, func() error { return orch.ServeDefaultHostsUnder(undo, was) }); uerr != nil {
-				if patchCluster {
-					err = errors.Join(err, fmt.Errorf("%w; run %s again", uerr, rerun))
-				} else {
-					err = errors.Join(err, uerr)
-				}
+				err = errors.Join(err, uerr)
 			}
 		}
 		return err
-	}
-	return nil
-}
-
-func domainAgainCmd(ref, domain string) string {
-	if domain == "" {
-		return "mooctl -c " + ref + " cluster domain --remove"
-	}
-	return "mooctl -c " + ref + " cluster domain " + domain
-}
-
-func sameControlPlane(d *clusterdir.Dir, want clusterdir.Node, wantHas bool) error {
-	cp, ok, err := d.ControlPlane()
-	if err != nil {
-		return err
-	}
-	same := !ok && !wantHas ||
-		ok && wantHas && cp.Name == want.Name && cp.Target == want.Target && cp.PrivateAddress == want.PrivateAddress && cp.Architecture == want.Architecture && sameHostKey(cp.HostKey, want.HostKey)
-	if !same {
-		return errors.New("the cluster's control plane changed in the remote meanwhile; run again")
 	}
 	return nil
 }
@@ -1757,7 +1544,7 @@ func roleName(controlPlane bool) string {
 	return "node"
 }
 
-func modelNode(n clusterdir.Node) model.Node {
+func modelNode(n Node) model.Node {
 	return model.Node{
 		Name:           n.Name,
 		ControlPlane:   n.ControlPlane,
@@ -1769,7 +1556,7 @@ func modelNode(n clusterdir.Node) model.Node {
 	}
 }
 
-func modelNodesOf(nodes []clusterdir.Node) []model.Node {
+func modelNodesOf(nodes []Node) []model.Node {
 	out := make([]model.Node, len(nodes))
 	for i, n := range nodes {
 		out[i] = modelNode(n)

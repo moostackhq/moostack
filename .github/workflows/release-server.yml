@@ -47,8 +47,8 @@ jobs:
         run: |
           go generate ./internal/console
           git diff --exit-code internal/console/static
-          go vet ./cmd/server/... ./internal/server/... ./internal/console/... ./internal/auth/... ./internal/store/... ./internal/buildinfo/...
-          go test -timeout 15m ./cmd/server/... ./internal/server/... ./internal/console/... ./internal/auth/... ./internal/store/... ./internal/buildinfo/...
+          go vet ./...
+          go test -short -timeout 15m ./cmd/server/... ./internal/server/... ./internal/console/... ./internal/auth/... ./internal/store/... ./internal/operations/... ./internal/buildinfo/... ./internal/model/... ./internal/appfile/... ./internal/clusterdir/... ./internal/cluster/... ./internal/defaults/... ./internal/hostkeys/... ./internal/filelock/... ./internal/registry/... ./internal/strictyaml/... ./internal/orchestrator
 
       - name: Build binaries
         env:

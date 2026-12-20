@@ -31,10 +31,10 @@ func TestOptionalTargetDriftAndUIEnrolledWorker(t *testing.T) {
 			"node1": {ControlPlane: true},
 		},
 	}
-	state := clusterdir.State{
+	state := cluster.State{
 		Engine:     desired.Engine,
 		Components: desired.Components,
-		Nodes: []clusterdir.Node{{
+		Nodes: []cluster.Node{{
 			Name:           "node1",
 			Target:         "root@h1",
 			ControlPlane:   true,
