@@ -177,7 +177,6 @@ func AssembleIndexWithTransport(ctx context.Context, host, repo string, archDige
 		}
 		img, err := remote.Image(ref, opts...)
 		if err != nil {
-			// If the pushed artifact is already a single-arch OCI index, unwrap the matching image.
 			remoteIdx, ierr := remote.Index(ref, opts...)
 			if ierr != nil {
 				return "", fmt.Errorf("reading linux/%s manifest: %w", arch, err)
@@ -186,6 +185,8 @@ func AssembleIndexWithTransport(ctx context.Context, host, repo string, archDige
 			if err != nil {
 				return "", fmt.Errorf("unwrapping linux/%s image from index: %w", arch, err)
 			}
+		} else if err := checkImageArch(img, arch); err != nil {
+			return "", fmt.Errorf("validating linux/%s image: %w", arch, err)
 		}
 		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{
 			Add:        img,
@@ -421,17 +422,42 @@ func findImage(idx v1.ImageIndex, arch string) (v1.Image, error) {
 			}
 		case d.MediaType.IsImage():
 			if d.Platform != nil && d.Platform.Architecture == arch {
-				return idx.Image(d.Digest)
+				img, err := idx.Image(d.Digest)
+				if err != nil {
+					return nil, err
+				}
+				if err := checkImageArch(img, arch); err != nil {
+					return nil, err
+				}
+				return img, nil
 			}
-			if d.Platform == nil || d.Platform.Architecture != "unknown" {
+			if d.Platform == nil || d.Platform.Architecture == "" {
 				images = append(images, d.Digest)
 			}
 		}
 	}
 	if len(images) == 1 {
-		return idx.Image(images[0])
+		img, err := idx.Image(images[0])
+		if err != nil {
+			return nil, err
+		}
+		if err := checkImageArch(img, arch); err != nil {
+			return nil, err
+		}
+		return img, nil
 	}
 	return nil, errors.New("the layout has no image for it")
+}
+
+func checkImageArch(img v1.Image, arch string) error {
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return fmt.Errorf("reading image config: %w", err)
+	}
+	if cfg != nil && cfg.Architecture != "" && cfg.Architecture != "unknown" && cfg.Architecture != arch {
+		return fmt.Errorf("image architecture %q does not match expected %q", cfg.Architecture, arch)
+	}
+	return nil
 }
 
 func untar(path, dir string) error {

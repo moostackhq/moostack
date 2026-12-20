@@ -147,10 +147,14 @@ type ServerJoinToken struct {
 	Bundle     model.JoinBundle
 }
 
+// ErrServerConfigUnsupported reports that the cluster's server does not expose
+// server-side cluster configuration endpoints.
+var ErrServerConfigUnsupported = errors.New("server does not support cluster configuration API")
+
 type NodeLifecycleClient interface {
 	ClusterSnapshot(ctx context.Context) (State, bool, error)
 	BootstrapCluster(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *Node) error
-	ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, onProgress func(phase string, p orchestrator.Progress)) error
+	ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, domain *PlannedDomainChange, onProgress func(phase string, p orchestrator.Progress)) error
 	NodesOverview(ctx context.Context) (ServerNodesOverview, error)
 	SyncNodeSSH(ctx context.Context, name, target, hostKey string) error
 	CreateJoinToken(ctx context.Context, name, privateAddr, target, hostKey string) (ServerJoinToken, error)

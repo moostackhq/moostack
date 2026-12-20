@@ -182,6 +182,8 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	}
 
 	var nodes []cluster.Node
+	var serverNodesBefore []cluster.Node
+	hadServerSnap := false
 	var unmanagedWorkers []string
 	if hasCP {
 		dial(cp)
@@ -190,16 +192,31 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		if c, ok := conns[cp.Name]; ok {
 			orch, oerr := orchestratorThrough(env, d.Cluster, c)
-			if oerr == nil {
-				if apiClient, cleanupAPI, aerr := sshAPIClient(ctx, env, d.Cluster, cp, c, orch); aerr == nil {
-					snap, serr := apiClient.ClusterStateSnapshot(ctx)
-					cleanupAPI()
-					if serr == nil {
-						st, _ := cluster.StateFromServer(snap.ClusterState, snap.NodeRecords, nil, model.ClusterState{}, &pin)
-						nodes = st.Nodes
-					} else if !cmd.Bool("unreachable") {
-						return fmt.Errorf("reading cluster nodes from %s: %w\nPass --unreachable to remove cluster %s anyway.", ref, serr, ref)
-					}
+			if oerr != nil {
+				if !cmd.Bool("unreachable") {
+					return fmt.Errorf("connecting to cluster %s: %w\nPass --unreachable to remove cluster %s anyway.", ref, oerr, ref)
+				}
+			} else if apiClient, cleanupAPI, aerr := sshAPIClient(ctx, env, d.Cluster, cp, c, orch); aerr != nil {
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				if !cmd.Bool("unreachable") {
+					return fmt.Errorf("reading cluster nodes from %s: %w\nPass --unreachable to remove cluster %s anyway.", ref, aerr, ref)
+				}
+			} else {
+				snap, serr := apiClient.ClusterStateSnapshot(ctx)
+				cleanupAPI()
+				if serr == nil {
+					st, _ := cluster.StateFromServer(snap.ClusterState, snap.NodeRecords, nil, model.ClusterState{}, &pin)
+					nodes = st.Nodes
+					serverNodesBefore = slices.Clone(st.Nodes)
+					hadServerSnap = true
+				} else if ctx.Err() != nil {
+					return context.Cause(ctx)
+				} else if se, isStatus := errors.AsType[*apiclient.StatusError](serr); isStatus && se.StatusCode == 404 {
+					// Server without /api/v1/cluster/state falls back to local pin.
+				} else if !cmd.Bool("unreachable") {
+					return fmt.Errorf("reading cluster nodes from %s: %w\nPass --unreachable to remove cluster %s anyway.", ref, serr, ref)
 				}
 			}
 		}
@@ -281,17 +298,6 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 	var lockOn lockHost
 	if hasCP {
 		if c, ok := conns[cp.Name]; ok {
-			if orch, oerr := orchestratorThrough(env, d.Cluster, c); oerr == nil {
-				if apiClient, cleanupAPI, aerr := sshAPIClient(ctx, env, d.Cluster, cp, c, orch); aerr == nil {
-					berr := apiClient.BootstrapCluster(ctx, server.BootstrapClusterRequest{CheckLockOnly: true})
-					cleanupAPI()
-					if berr != nil {
-						if se, ok := errors.AsType[*apiclient.StatusError](berr); ok && se.StatusCode == 409 && se.Code == "lock_held" {
-							return mapNodeAPIError("", berr)
-						}
-					}
-				}
-			}
 			lockOn = remoteHost{c}
 		}
 	}
@@ -327,6 +333,64 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		if !sameHostKey(cpNow.HostKey, cp.HostKey) {
 			return fmt.Errorf("cluster %s control plane changed meanwhile; run again", ref)
+		}
+		if c, ok := conns[cp.Name]; ok {
+			orchCheck, oerr := orchestratorThrough(env, d.Cluster, c)
+			if oerr != nil {
+				if orchestrator.IsLockLost(ctx, oerr) {
+					return orchestrator.ErrLockLost
+				}
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				if hadServerSnap && !cmd.Bool("unreachable") {
+					return oerr
+				}
+			} else if apiClient, cleanupAPI, aerr := sshAPIClient(ctx, env, d.Cluster, cp, c, orchCheck); aerr != nil {
+				if orchestrator.IsLockLost(ctx, aerr) {
+					return orchestrator.ErrLockLost
+				}
+				if ctx.Err() != nil {
+					return context.Cause(ctx)
+				}
+				if hadServerSnap && !cmd.Bool("unreachable") {
+					return fmt.Errorf("re-checking cluster nodes on %s: %w; run again", ref, aerr)
+				}
+			} else {
+				berr := apiClient.BootstrapCluster(ctx, server.BootstrapClusterRequest{CheckLockOnly: true})
+				if berr != nil {
+					if orchestrator.IsLockLost(ctx, berr) {
+						cleanupAPI()
+						return orchestrator.ErrLockLost
+					}
+					if ctx.Err() != nil {
+						cleanupAPI()
+						return context.Cause(ctx)
+					}
+					if se, ok := errors.AsType[*apiclient.StatusError](berr); ok && se.StatusCode == 409 && se.Code == "lock_held" {
+						cleanupAPI()
+						return mapNodeAPIError("", berr)
+					}
+				}
+				snapNow, serr := apiClient.ClusterStateSnapshot(ctx)
+				cleanupAPI()
+				if serr != nil {
+					if orchestrator.IsLockLost(ctx, serr) {
+						return orchestrator.ErrLockLost
+					}
+					if ctx.Err() != nil {
+						return context.Cause(ctx)
+					}
+					if hadServerSnap && !cmd.Bool("unreachable") {
+						return fmt.Errorf("re-reading cluster nodes from %s: %w; run again", ref, serr)
+					}
+				} else {
+					stNow, _ := cluster.StateFromServer(snapNow.ClusterState, snapNow.NodeRecords, nil, model.ClusterState{}, &pinNow)
+					if !hadServerSnap || !sameClusterNodeSet(stNow.Nodes, serverNodesBefore) {
+						return fmt.Errorf("cluster %s nodes changed on the server meanwhile; run again", ref)
+					}
+				}
+			}
 		}
 	}
 	checking.Done()
@@ -369,6 +433,26 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		r.Warn("%s couldn't be reached; if k3s still runs there, uninstall it there.", g)
 	}
 	return err
+}
+
+func sameClusterNodeSet(a, b []cluster.Node) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byName := make(map[string]cluster.Node, len(a))
+	for _, n := range a {
+		byName[n.Name] = n
+	}
+	if len(byName) != len(b) {
+		return false
+	}
+	for _, nb := range b {
+		na, ok := byName[nb.Name]
+		if !ok || na.ControlPlane != nb.ControlPlane || na.Target != nb.Target || !sameHostKey(na.HostKey, nb.HostKey) {
+			return false
+		}
+	}
+	return true
 }
 
 func readName(ctx context.Context, t terminal.Terminal, of string) (string, error) {

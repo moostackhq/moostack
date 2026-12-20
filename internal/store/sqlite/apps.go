@@ -152,12 +152,27 @@ func (s *Store) PutApp(ctx context.Context, rec store.AppRecord, expectedRevisio
 			if expectedRevision != 0 {
 				return fmt.Errorf("%w: current app revision is 0, expected %d", store.ErrAppRevisionMismatch, expectedRevision)
 			}
-			nextRev = 1
+			var lastRev int64
+			if rerr := tx.QueryRowContext(ctx, `
+				SELECT last_revision
+				FROM app_revisions
+				WHERE project = ? AND environment = ? AND name = ?
+			`, rec.Ref.Project, rec.Ref.Environment, rec.Ref.Name).Scan(&lastRev); rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+				return rerr
+			}
+			nextRev = lastRev + 1
 			createdAt = created
-			_, err = tx.ExecContext(ctx, `
+			if _, err = tx.ExecContext(ctx, `
 				INSERT INTO apps (project, environment, name, spec_json, secret_hashes_json, source, app_revision, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, rec.Ref.Project, rec.Ref.Environment, rec.Ref.Name, string(specBytes), string(hashesBytes), string(rec.Source), nextRev, formatTime(createdAt), formatTime(now))
+			`, rec.Ref.Project, rec.Ref.Environment, rec.Ref.Name, string(specBytes), string(hashesBytes), string(rec.Source), nextRev, formatTime(createdAt), formatTime(now)); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `
+				INSERT INTO app_revisions (project, environment, name, last_revision)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT(project, environment, name) DO UPDATE SET last_revision = MAX(last_revision, excluded.last_revision)
+			`, rec.Ref.Project, rec.Ref.Environment, rec.Ref.Name, nextRev)
 			return err
 		case err != nil:
 			return err
@@ -171,11 +186,18 @@ func (s *Store) PutApp(ctx context.Context, rec store.AppRecord, expectedRevisio
 			}
 			createdAt = parsedCreated
 			nextRev = curRev + 1
-			_, err = tx.ExecContext(ctx, `
+			if _, err = tx.ExecContext(ctx, `
 				UPDATE apps
 				SET spec_json = ?, secret_hashes_json = ?, source = ?, app_revision = ?, updated_at = ?
 				WHERE project = ? AND environment = ? AND name = ? AND app_revision = ?
-			`, string(specBytes), string(hashesBytes), string(rec.Source), nextRev, formatTime(now), rec.Ref.Project, rec.Ref.Environment, rec.Ref.Name, curRev)
+			`, string(specBytes), string(hashesBytes), string(rec.Source), nextRev, formatTime(now), rec.Ref.Project, rec.Ref.Environment, rec.Ref.Name, curRev); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `
+				INSERT INTO app_revisions (project, environment, name, last_revision)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT(project, environment, name) DO UPDATE SET last_revision = MAX(last_revision, excluded.last_revision)
+			`, rec.Ref.Project, rec.Ref.Environment, rec.Ref.Name, nextRev)
 			return err
 		}
 	}); err != nil {
@@ -214,6 +236,13 @@ func (s *Store) DeleteApp(ctx context.Context, ref model.AppRef, expectedRevisio
 		}
 		if curRev != expectedRevision {
 			return fmt.Errorf("%w: current app revision is %d, expected %d", store.ErrAppRevisionMismatch, curRev, expectedRevision)
+		}
+		if _, err = tx.ExecContext(ctx, `
+			INSERT INTO app_revisions (project, environment, name, last_revision)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(project, environment, name) DO UPDATE SET last_revision = MAX(last_revision, excluded.last_revision)
+		`, ref.Project, ref.Environment, ref.Name, curRev); err != nil {
+			return err
 		}
 		_, err = tx.ExecContext(ctx, `
 			DELETE FROM apps

@@ -132,6 +132,23 @@ func TestAppsCRUDRevisionCASAndSourceConstraint(t *testing.T) {
 	if err := st.DeleteApp(ctx, ref, 2); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("DeleteApp(already deleted) err = %v, want ErrNotFound", err)
 	}
+
+	recreated, err := st.PutApp(ctx, store.AppRecord{
+		Ref:       ref,
+		Spec:      spec,
+		Source:    model.AppSourceConsole,
+		CreatedAt: now.Add(3 * time.Minute),
+		UpdatedAt: now.Add(3 * time.Minute),
+	}, 0)
+	if err != nil {
+		t.Fatalf("PutApp(recreate): %v", err)
+	}
+	if recreated.Revision != 3 {
+		t.Fatalf("recreated revision = %d, want 3 (monotonic past deleted rev 2)", recreated.Revision)
+	}
+	if err := st.DeleteApp(ctx, ref, 1); !errors.Is(err, store.ErrAppRevisionMismatch) {
+		t.Fatalf("DeleteApp(stale rev 1 after recreate) err = %v, want ErrAppRevisionMismatch", err)
+	}
 }
 
 func TestStartOperationDualRevisionValidation(t *testing.T) {
@@ -295,8 +312,8 @@ CREATE TABLE operation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, operation_i
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 5 {
-		t.Fatalf("SchemaVersion = %d (err=%v), want 5", ver, err)
+	if err != nil || ver != 6 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 6", ver, err)
 	}
 	cs, err := st.GetClusterState(ctx)
 	if err != nil || cs.Domain != "v2.example.com" || cs.Revision != 5 {
@@ -321,5 +338,68 @@ CREATE TABLE operation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, operation_i
 	hashes["K"] = "mutated"
 	if saved.SecretHashes["K"] != "v1" {
 		t.Fatalf("PutApp aliased caller SecretHashes map: %v", saved.SecretHashes)
+	}
+}
+
+func TestMigrationV5ToV6BackfillsAppRevisions(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "v5.db")
+	now := time.Now().UTC().Truncate(time.Second)
+	nowStr := now.Format(time.RFC3339Nano)
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	v5DDL := `
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+CREATE TABLE auth_credentials (id TEXT PRIMARY KEY, kind TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE sessions (id_hash BLOB PRIMARY KEY, subject TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE api_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash BLOB NOT NULL UNIQUE, subject TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT, last_used_at TEXT, revoked_at TEXT);
+CREATE TABLE cluster_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE cluster_state (id INTEGER PRIMARY KEY CHECK (id = 1), engine_json TEXT NOT NULL DEFAULT '{}', components_json TEXT NOT NULL DEFAULT '{}', storage_json TEXT NOT NULL DEFAULT '{}', acme_json TEXT NOT NULL DEFAULT '{}', domain TEXT NOT NULL DEFAULT '', cluster_revision INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '', features_json TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL DEFAULT '');
+CREATE TABLE nodes (name TEXT PRIMARY KEY, control_plane INTEGER NOT NULL, target TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '', private_address TEXT NOT NULL, interface TEXT NOT NULL DEFAULT '', public_address TEXT NOT NULL DEFAULT '', architecture TEXT NOT NULL DEFAULT '', memory_mib INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE operation_lock (id INTEGER PRIMARY KEY CHECK (id = 1), operation_id TEXT NOT NULL, boot_id TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE operations (id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE, kind TEXT NOT NULL, status TEXT NOT NULL, boot_id TEXT NOT NULL, cluster_revision INTEGER NOT NULL DEFAULT 0, stages_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT, app_revision INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE operation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE apps (project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT NOT NULL, spec_json TEXT NOT NULL, secret_hashes_json TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL, app_revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (project, environment, name));
+CREATE TABLE join_tokens (id TEXT PRIMARY KEY, secret_hash BLOB NOT NULL UNIQUE, bootstrap_token_id TEXT NOT NULL, node_name TEXT NOT NULL DEFAULT '', private_address TEXT NOT NULL DEFAULT '', public_address TEXT NOT NULL DEFAULT '', interface TEXT NOT NULL DEFAULT '', architecture TEXT NOT NULL DEFAULT '', memory_mib INTEGER NOT NULL DEFAULT 0, target TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', bundle_fetched_at TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, revoked_at TEXT);
+`
+	if _, err := raw.ExecContext(ctx, v5DDL); err != nil {
+		t.Fatalf("seed v5 schema: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?), (2, ?), (3, ?), (4, ?), (5, ?)`, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+	specJSON := `{"project":"acme","environment":"prod","name":"shop","containers":[{"name":"web","image":"nginx:1","replicas":1}]}`
+	if _, err := raw.ExecContext(ctx, `INSERT INTO apps (project, environment, name, spec_json, secret_hashes_json, source, app_revision, created_at, updated_at) VALUES ('acme', 'prod', 'shop', ?, '{}', 'console', 4, ?, ?)`, specJSON, nowStr, nowStr); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open on v5 db: %v", err)
+	}
+	defer st.Close()
+
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}
+	if err := st.DeleteApp(ctx, ref, 4); err != nil {
+		t.Fatalf("DeleteApp(rev=4): %v", err)
+	}
+	recreated, err := st.PutApp(ctx, store.AppRecord{
+		Ref:       ref,
+		Spec:      model.AppSpec{Project: "acme", Environment: "prod", Name: "shop", Containers: []model.ContainerSpec{{Name: "web", Image: "nginx:2", Replicas: 1}}},
+		Source:    model.AppSourceConsole,
+		CreatedAt: now.Add(time.Minute),
+		UpdatedAt: now.Add(time.Minute),
+	}, 0)
+	if err != nil {
+		t.Fatalf("PutApp(recreate after v5->v6 migration): %v", err)
+	}
+	if recreated.Revision != 5 {
+		t.Fatalf("recreated revision = %d, want 5", recreated.Revision)
 	}
 }

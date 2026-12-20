@@ -522,6 +522,10 @@ if [ -n "${GIT_REF:-}" ]; then
 else
   git clone --depth 1 -- "$GIT_URL" /workspace/src
 fi
+full_rev=$(git -C /workspace/src rev-parse HEAD 2>/dev/null || true)
+if [ -n "$full_rev" ]; then
+  printf '%s\n' "$full_rev" > /workspace/plan/commit
+fi
 rev=$(git -C /workspace/src rev-parse --short HEAD 2>/dev/null || echo unknown)
 rm -rf /workspace/src/.git /tmp/askpass.sh /tmp/id_key /tmp/known_hosts
 echo "[git-clone] checked out commit $rev"

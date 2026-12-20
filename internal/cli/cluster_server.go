@@ -275,8 +275,23 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 
 	status, err := apiClient.ClusterStatus(ctx)
 	if err != nil {
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
+			inspectStep.Done()
+			return false, nil
+		}
 		failOrInterruptStep(ctx, inspectStep)
 		return true, err
+	}
+	state, hasState := cluster.StateFromServer(status.ClusterState, status.NodeRecords, status.Nodes, status.State, &pin)
+	if state.Engine.Type == "" {
+		state.Engine.Type = d.Cluster.Engine.Type
+	}
+	if state.Engine.Version == "" {
+		state.Engine.Version = d.Cluster.Engine.Version
+	}
+	if !shouldUseServerClusterApply(d, state, hasState, cmd) {
+		inspectStep.Done()
+		return false, nil
 	}
 	hasCPNodeRec := false
 	for _, nr := range status.NodeRecords {
@@ -286,10 +301,6 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		}
 	}
 	if !dryRun && (status.ClusterState == nil || !hasCPNodeRec) {
-		if merr := markServerManaged(ctx, cpConn); merr != nil {
-			failOrInterruptStep(ctx, inspectStep)
-			return true, fmt.Errorf("marking cluster as server-managed: %w", merr)
-		}
 		seedCP := cp
 		for _, ln := range status.Nodes {
 			if ln.Name == seedCP.Name || ln.ControlPlane {
@@ -306,16 +317,15 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 				break
 			}
 		}
-		seedState, _ := cluster.StateFromServer(status.ClusterState, status.NodeRecords, status.Nodes, status.State, &pin)
 		seedComps := map[string]string{}
-		if v := cmp.Or(seedState.Components.Server, d.Cluster.Components.Server); v != "" {
-			seedComps["server"] = v
+		if state.Components.Server != "" {
+			seedComps["server"] = state.Components.Server
 		}
-		if v := cmp.Or(seedState.Components.Zot, d.Cluster.Components.Zot); v != "" {
-			seedComps["zot"] = v
+		if state.Components.Zot != "" {
+			seedComps["zot"] = state.Components.Zot
 		}
-		if v := cmp.Or(seedState.Components.CertManager, d.Cluster.Components.CertManager); v != "" {
-			seedComps["cert_manager"] = v
+		if state.Components.CertManager != "" {
+			seedComps["cert_manager"] = state.Components.CertManager
 		}
 		var cpBoot *server.BootstrapNode
 		if seedCP.PrivateAddress.IsValid() {
@@ -337,29 +347,37 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		if berr := apiClient.BootstrapCluster(ctx, server.BootstrapClusterRequest{
 			Ref: d.Cluster.Ref,
 			Engine: store.EngineSpec{
-				Type:    cmp.Or(seedState.Engine.Type, d.Cluster.Engine.Type),
-				Version: cmp.Or(seedState.Engine.Version, d.Cluster.Engine.Version),
+				Type:    cmp.Or(state.Engine.Type, d.Cluster.Engine.Type),
+				Version: cmp.Or(state.Engine.Version, d.Cluster.Engine.Version),
 			},
 			Components:   seedComps,
 			ControlPlane: cpBoot,
 		}); berr != nil {
+			if se, ok := errors.AsType[*apiclient.StatusError](berr); ok && se.StatusCode == 404 {
+				inspectStep.Done()
+				return false, nil
+			}
 			failOrInterruptStep(ctx, inspectStep)
 			return true, mapNodeAPIError("", berr)
+		}
+		if merr := markServerManaged(ctx, cpConn); merr != nil {
+			failOrInterruptStep(ctx, inspectStep)
+			return true, fmt.Errorf("marking cluster as server-managed: %w", merr)
 		}
 		if refreshedStatus, rerr := apiClient.ClusterStatus(ctx); rerr == nil {
 			status = refreshedStatus
 		}
-	}
-	state, hasState := cluster.StateFromServer(status.ClusterState, status.NodeRecords, status.Nodes, status.State, &pin)
-	if state.Engine.Type == "" {
-		state.Engine.Type = d.Cluster.Engine.Type
-	}
-	if state.Engine.Version == "" {
-		state.Engine.Version = d.Cluster.Engine.Version
-	}
-	if !shouldUseServerClusterApply(d, state, hasState, cmd) {
-		inspectStep.Done()
-		return false, nil
+		state, hasState = cluster.StateFromServer(status.ClusterState, status.NodeRecords, status.Nodes, status.State, &pin)
+		if state.Engine.Type == "" {
+			state.Engine.Type = d.Cluster.Engine.Type
+		}
+		if state.Engine.Version == "" {
+			state.Engine.Version = d.Cluster.Engine.Version
+		}
+		if !shouldUseServerClusterApply(d, state, hasState, cmd) {
+			inspectStep.Done()
+			return false, nil
+		}
 	}
 	stateByName := make(map[string]cluster.Node, len(state.Nodes))
 	for _, n := range state.Nodes {
@@ -413,6 +431,10 @@ func trySSHServerClusterApply(ctx context.Context, env Env, cmd *cli.Command, r 
 		StorageSecretHashes: hashes,
 	})
 	if err != nil {
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
+			inspectStep.Done()
+			return false, nil
+		}
 		failOrInterruptStep(ctx, inspectStep)
 		return true, err
 	}

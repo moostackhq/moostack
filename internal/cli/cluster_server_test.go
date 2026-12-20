@@ -926,4 +926,149 @@ func TestStreamClusterApplyDomainProbeResilience(t *testing.T) {
 			t.Errorf("DNS mismatch warning appeared %d times in stderr, want 1:\n%s", got, stderr)
 		}
 	})
+
+	t.Run("combining worker addition with domain change still runs reachability probe and rolls back on failure", func(t *testing.T) {
+		c, home := fakeProd(t)
+		c.hosts["root@h1"].public = netip.MustParseAddr("192.0.2.10")
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+		unreachable := netip.MustParseAddr("192.0.2.99")
+		c.dns["console.combo.example.com"] = []netip.Addr{unreachable}
+		c.mu.Lock()
+		c.refuses[netip.AddrPortFrom(unreachable, 443).String()] = true
+		c.mu.Unlock()
+
+		d := prodDir(t, home)
+		if err := d.SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "root@h2"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetDomain("combo.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		commitClusterDir(t, home, "add worker and set domain")
+
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if c.orch.ConsoleHost() == "console.combo.example.com" {
+					time.Sleep(50 * time.Millisecond)
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+		_, rbStderr, err := runPlanCmd(t, cancelCtx, c, home, home, nil, "cluster", "apply", "-y")
+		if err == nil {
+			t.Fatalf("combined worker add + unreachable domain succeeded, want failure\n%s", rbStderr)
+		}
+		if got := c.orch.ConsoleHost(); got != "" {
+			t.Fatalf("console host after failed combined domain probe = %q, want empty (rolled back)", got)
+		}
+		stRec, serr := c.stateStore.GetClusterState(t.Context())
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if stRec.Domain != "" {
+			t.Fatalf("SQLite domain after failed combined domain probe = %q, want empty", stRec.Domain)
+		}
+
+		c.dns["console.combo.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
+		d = prodDir(t, home)
+		if err := d.SetDeclaredNode("node3", clusterdir.DeclaredNode{Target: "root@h3"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetDomain("combo.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		commitClusterDir(t, home, "add node3 and set domain")
+
+		mustRun(t, c, home, "cluster", "apply", "-y")
+		if got := c.orch.ConsoleHost(); got != "console.combo.example.com" {
+			t.Fatalf("console host after combined apply = %q, want console.combo.example.com", got)
+		}
+		stRec, serr = c.stateStore.GetClusterState(t.Context())
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if stRec.Domain != "combo.example.com" {
+			t.Fatalf("SQLite domain after combined apply = %q, want combo.example.com", stRec.Domain)
+		}
+	})
+
+	t.Run("legacy 404 server falls back cleanly on cluster apply --dry-run without overwriting applied-commit", func(t *testing.T) {
+		c, home := fakeProd(t)
+		c.hosts["root@h1"].public = netip.MustParseAddr("192.0.2.10")
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		c.dns["console.dryrun.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
+		legacyCommit := strings.Repeat("b", 40)
+		c.hosts["root@h1"].files[AppliedCommitFile] = legacyCommit + "\n"
+
+		legacySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"not_found","error":"not implemented"}`))
+		}))
+		defer legacySrv.Close()
+		pin := apiclient.CertFingerprint(legacySrv.Certificate())
+
+		d := prodDir(t, home)
+		if err := d.SetDomain("dryrun.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		commitClusterDir(t, home, "set domain for legacy dry-run")
+
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(legacySrv.URL, "legacy-tok", pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "apply", "--dry-run"}); err != nil {
+			t.Fatalf("cluster apply --dry-run against legacy 404 server: %v\n%s", err, out.String())
+		}
+		if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != legacyCommit {
+			t.Fatalf("applied-commit changed during legacy --dry-run: got %q, want %q", got, legacyCommit)
+		}
+	})
+
+	t.Run("ApplyClusterConfig resolves DNS when server plans domain without pre-resolved CLI domain", func(t *testing.T) {
+		c, home := fakeProd(t)
+		c.hosts["root@h1"].public = netip.MustParseAddr("192.0.2.10")
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+		c.dns["console.late.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
+		env := fakeEnvFor(c, home, &bytes.Buffer{})
+		cpConn, _, err := env.Connect(t.Context(), "root@h1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cpConn.Close()
+		d := prodDir(t, home)
+		apiClient, cleanup, err := env.APIClient(t.Context(), cpConn, d.Cluster, c.orch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+
+		desired := d.Cluster
+		desired.Domain = "late.example.com"
+		nodeClient := &cliClusterNodeClient{
+			client: apiClient,
+			cpConn: cpConn,
+			env:    env,
+		}
+		if err := nodeClient.ApplyClusterConfig(t.Context(), desired, nil, nil, nil); err != nil {
+			t.Fatalf("ApplyClusterConfig with nil PlannedDomainChange: %v", err)
+		}
+		if got := c.orch.ConsoleHost(); got != "console.late.example.com" {
+			t.Fatalf("console host = %q, want console.late.example.com", got)
+		}
+	})
 }

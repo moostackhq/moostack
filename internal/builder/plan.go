@@ -7,10 +7,11 @@ import (
 // BuildPlanFile is written by `server build-plan` (or generated directly for
 // UI-supplied build configs) and consumed by the builder and `server build-push`.
 type BuildPlanFile struct {
-	AppRef   model.AppRef        `json:"app_ref"`
-	Spec     *model.AppSpec      `json:"spec,omitempty"`
-	CronFrom map[string]string   `json:"cron_from,omitempty"`
-	Targets  []model.BuildTarget `json:"targets,omitempty"`
+	AppRef    model.AppRef        `json:"app_ref"`
+	Spec      *model.AppSpec      `json:"spec,omitempty"`
+	CronFrom  map[string]string   `json:"cron_from,omitempty"`
+	Targets   []model.BuildTarget `json:"targets,omitempty"`
+	CommitSHA string              `json:"commit_sha,omitempty"`
 }
 
 // BuildResultReport is submitted by `server build-push` to Moostack server's
@@ -22,4 +23,5 @@ type BuildResultReport struct {
 	BuiltImages  map[string]string `json:"built_images,omitempty"`
 	BuiltCron    map[string]string `json:"built_cron,omitempty"`
 	Architecture string            `json:"architecture,omitempty"`
+	CommitSHA    string            `json:"commit_sha,omitempty"`
 }

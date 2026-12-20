@@ -305,6 +305,18 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 			return gerr
 		}
 
+		if len(outcome.BuiltImages) > 0 || len(outcome.BuiltCron) > 0 {
+			liveArchesNow, aerr := s.liveNodeArchitectures(opCtx)
+			if aerr != nil {
+				return aerr
+			}
+			for _, la := range liveArchesNow {
+				if !slices.Contains(arches, la) {
+					return fmt.Errorf("cluster gained a %s node during the build (built for %s); re-run the deploy to include %s", la, strings.Join(arches, ", "), la)
+				}
+			}
+		}
+
 		info, err = s.readClusterRuntime(opCtx)
 		if err != nil {
 			return err

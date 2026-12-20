@@ -365,7 +365,7 @@ func (s *Service) readClusterBaseline(ctx context.Context) (clusterBaseline, err
 
 func isPublicIPv4(a netip.Addr) bool {
 	u := a.Unmap()
-	if !u.Is4() {
+	if !u.Is4() || !u.IsGlobalUnicast() {
 		return false
 	}
 	if u.IsPrivate() || u.IsLoopback() || u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() || u.IsMulticast() || u.IsUnspecified() {
@@ -1729,7 +1729,6 @@ func initialClusterRecordFromBaseline(base clusterBaseline) store.ClusterRecord 
 	if base.hasStored {
 		rec := base.stored
 		rec.Components = comps
-		rec.Domain = base.live.Domain
 		rec.Features = base.live.Features
 		if base.hasPublicNode {
 			rec.ACME = base.live.ACME
@@ -2161,6 +2160,13 @@ func (s *Service) BootstrapCluster(ctx context.Context, req BootstrapClusterRequ
 				Components: cleanComps,
 				Source:     model.AppSourceCLI,
 				UpdatedAt:  now,
+			}
+			if s.cluster != nil {
+				if live, lerr := s.cluster.ClusterState(ctx); lerr == nil {
+					rec.Domain = live.Domain
+					rec.ACME = live.ACME
+					rec.Features = live.Features
+				}
 			}
 			if _, err := s.store.PutClusterState(ctx, rec, 0); err != nil {
 				return err

@@ -362,3 +362,59 @@ func TestRunBuildPushUnpacksTarArchiveAndRejectsMaliciousTar(t *testing.T) {
 		t.Fatalf("expected tar path escape error, got %v", err)
 	}
 }
+
+func TestRunBuildPlanReadsAndValidatesCommitSHA(t *testing.T) {
+	t.Parallel()
+
+	srcDir := t.TempDir()
+	outDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	targetsJSON, err := json.Marshal([]model.BuildTarget{{
+		Name:       "web",
+		Kind:       "container",
+		Repository: "acme/prod/shop/web",
+		Mode:       model.GitBuildFile,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSHA := strings.Repeat("a", 40)
+	if err := os.WriteFile(filepath.Join(outDir, "commit"), []byte(wantSHA+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.RunBuildPlan(builder.BuildPlanOptions{
+		SrcDir:      srcDir,
+		OutDir:      outDir,
+		AppRef:      model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+		TargetsJSON: string(targetsJSON),
+	}); err != nil {
+		t.Fatalf("RunBuildPlan with valid commit: %v", err)
+	}
+	rawPlan, err := os.ReadFile(filepath.Join(outDir, "plan.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan builder.BuildPlanFile
+	if err := json.Unmarshal(rawPlan, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.CommitSHA != wantSHA {
+		t.Fatalf("plan.CommitSHA = %q, want %q", plan.CommitSHA, wantSHA)
+	}
+
+	badOut := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badOut, "commit"), []byte("not-a-valid-sha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = builder.RunBuildPlan(builder.BuildPlanOptions{
+		SrcDir:      srcDir,
+		OutDir:      badOut,
+		AppRef:      model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+		TargetsJSON: string(targetsJSON),
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid commit SHA") {
+		t.Fatalf("RunBuildPlan with invalid commit err = %v, want invalid commit SHA", err)
+	}
+}

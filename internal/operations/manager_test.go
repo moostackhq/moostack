@@ -445,3 +445,67 @@ func TestManagerSlowRenewCancelsBeforeExpiryAndCheckpointFailureIsNotPersisted(t
 		}
 	})
 }
+
+func TestRunSyncRequestPreconditionsAndLockRelease(t *testing.T) {
+	st := openOpStore(t)
+	mgr := operations.New(st, "boot-sync", operations.WithLeaseTTL(5*time.Second))
+	defer mgr.Shutdown(t.Context())
+
+	if err := mgr.RunSyncRequest(t.Context(), operations.StartRequest{
+		Kind:           "node.cancel-remove",
+		IdempotencyKey: "k1",
+	}, func(context.Context) error { return nil }); err == nil {
+		t.Fatal("RunSyncRequest with IdempotencyKey succeeded, want error")
+	}
+
+	wrongRev := int64(99)
+	if err := mgr.RunSyncRequest(t.Context(), operations.StartRequest{
+		Kind:             "node.cancel-remove",
+		ExpectedRevision: &wrongRev,
+	}, func(context.Context) error { return nil }); !errors.Is(err, store.ErrRevisionMismatch) {
+		t.Fatalf("RunSyncRequest wrong revision err = %v, want ErrRevisionMismatch", err)
+	}
+
+	curRev := int64(0)
+	if err := mgr.RunSyncRequest(t.Context(), operations.StartRequest{
+		Kind:             "node.cancel-remove",
+		ExpectedRevision: &curRev,
+	}, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("RunSyncRequest: %v", err)
+	}
+	if lock, err := st.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("operation lock after RunSyncRequest = (%+v, %v), want ErrNotFound", lock, err)
+	}
+
+	if err := mgr.RunSyncRequest(t.Context(), operations.StartRequest{
+		Kind:             "node.cancel-remove",
+		ExpectedRevision: &curRev,
+	}, func(context.Context) error { return errors.New("boom") }); err == nil || err.Error() != "boom" {
+		t.Fatalf("RunSyncRequest error = %v, want boom", err)
+	}
+	if lock, err := st.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("operation lock after error = (%+v, %v), want ErrNotFound", lock, err)
+	}
+
+	if err := mgr.RunSyncRequest(t.Context(), operations.StartRequest{
+		Kind:             "node.cancel-remove",
+		ExpectedRevision: &curRev,
+	}, func(context.Context) error { panic("sync-panic") }); err == nil {
+		t.Fatal("RunSyncRequest panic returned nil")
+	}
+	if lock, err := st.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("operation lock after panic = (%+v, %v), want ErrNotFound", lock, err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := mgr.RunSyncRequest(cancelCtx, operations.StartRequest{
+		Kind:             "node.cancel-remove",
+		ExpectedRevision: &curRev,
+	}, func(context.Context) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunSyncRequest canceled = %v, want Canceled", err)
+	}
+	if lock, err := st.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("operation lock after cancel = (%+v, %v), want ErrNotFound", lock, err)
+	}
+}

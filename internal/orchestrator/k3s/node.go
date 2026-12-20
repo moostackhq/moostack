@@ -828,7 +828,7 @@ func (a *api) waitReady(ctx context.Context, n model.Node, tell func(orchestrato
 		switch {
 		case !nodeReady(node):
 			state("in the cluster, not Ready")
-		case internalIP(node) != n.PrivateAddress.String() || public(n.PublicAddress) && externalIP(node) != n.PublicAddress.String():
+		case internalIP(node) != n.PrivateAddress.String() || !externalIPMatchesExpected(node, n.PublicAddress):
 			state("Ready, not at its addresses yet")
 		default:
 			state("Ready")
@@ -881,6 +881,18 @@ func externalIP(n *corev1.Node) string {
 		}
 	}
 	return ""
+}
+
+func externalIPMatchesExpected(node *corev1.Node, want netip.Addr) bool {
+	got := strings.TrimSpace(externalIP(node))
+	if public(want) {
+		return got == want.String()
+	}
+	if got == "" {
+		return true
+	}
+	a, err := netip.ParseAddr(got)
+	return err != nil || !public(a)
 }
 
 func internalIP(n *corev1.Node) string {

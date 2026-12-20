@@ -3,7 +3,11 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -13,10 +17,12 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/hostkeys"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/store"
 	"github.com/moostackhq/moostack/internal/terminal"
 )
@@ -435,6 +441,133 @@ func TestClusterHostKeyPinningAndLifecycleGuards(t *testing.T) {
 		}
 		if !strings.Contains(out, "volume_location") || !strings.Contains(out, "requires project_id") {
 			t.Fatalf("cluster storage providers missing cluster.yaml key format:\n%s", out)
+		}
+	})
+
+	t.Run("cluster remove refuses to uninstall worker removed from server state during confirmation", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		mustRun(t, c, home, "cluster", "node-add", "root@h2")
+
+		var rmOut bytes.Buffer
+		rmEnv := fakeEnvFor(c, home, &rmOut)
+		rmEnv.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{
+				out: &bytes.Buffer{},
+				readLine: func() (string, error) {
+					if err := c.stateStore.DeleteNode(t.Context(), "node2"); err != nil {
+						return "", err
+					}
+					return "prod", nil
+				},
+			}
+			return pt, pt
+		}
+		err := New(rmEnv).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		if err == nil || !strings.Contains(err.Error(), "nodes changed on the server meanwhile") {
+			t.Fatalf("cluster remove after concurrent worker removal = %v, want server node change refusal", err)
+		}
+		if got := c.orch.made("Uninstall"); len(got) != 0 {
+			t.Fatalf("cluster remove ran Uninstall despite worker removed during confirmation: %v", got)
+		}
+	})
+
+	t.Run("upgrade from legacy server preserves applied-commit marker when bootstrap fails with 404", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		legacyCommit := strings.Repeat("a", 40)
+		c.hosts["root@h1"].files[AppliedCommitFile] = legacyCommit + "\n"
+
+		legacySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cluster/status":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(server.ClusterStatusResponse{
+					Nodes: []model.NodeState{{
+						Name:         "node1",
+						ControlPlane: true,
+						Readiness:    model.NodeReady,
+						Address:      "10.0.0.1",
+						Architecture: "amd64",
+						MemoryMiB:    2048,
+					}},
+				})
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"code":"not_found","error":"endpoint not implemented"}`))
+			}
+		}))
+		defer legacySrv.Close()
+
+		pin := apiclient.CertFingerprint(legacySrv.Certificate())
+		var buf bytes.Buffer
+		env := fakeEnvFor(c, home, &buf)
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(legacySrv.URL, "legacy-tok", pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+
+		d := prodDir(t, home)
+		rawYAML, err := os.ReadFile(filepath.Join(d.Path, "cluster.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := strings.Replace(string(rawYAML), "components:\n", "components:\n  server: v9.9.9\n", 1)
+		if updated == string(rawYAML) {
+			updated = string(rawYAML) + "\ncomponents:\n  server: v9.9.9\n"
+		}
+		if err := os.WriteFile(filepath.Join(d.Path, "cluster.yaml"), []byte(updated), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		commitClusterDir(t, home, "upgrade server from legacy")
+		c.orch.Fail("RunConsole", errors.New("simulated upgrade failure"))
+
+		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "apply", "-y"})
+		if err == nil {
+			t.Fatal("expected upgrade failure, got nil")
+		}
+		if got := strings.TrimSpace(c.hosts["root@h1"].files[AppliedCommitFile]); got != legacyCommit {
+			t.Fatalf("applied-commit overwritten on failed legacy upgrade: got %q, want %q", got, legacyCommit)
+		}
+	})
+
+	t.Run("cluster remove proceeds cleanly when legacy server returns 404 on cluster state", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+		legacySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"not_found","error":"not implemented"}`))
+		}))
+		defer legacySrv.Close()
+		pin := apiclient.CertFingerprint(legacySrv.Certificate())
+
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(legacySrv.URL, "legacy-tok", pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "prod", nil }}
+			return pt, pt
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"}); err != nil {
+			t.Fatalf("cluster remove against legacy 404 server: %v\n%s", err, out.String())
+		}
+		if got := c.orch.made("Uninstall"); len(got) == 0 {
+			t.Fatalf("expected Uninstall on legacy 404 cluster remove, got none")
 		}
 	})
 }

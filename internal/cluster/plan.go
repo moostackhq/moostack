@@ -1142,7 +1142,11 @@ func (r *Reconciler) planDeclarativeOrNode(
 		if plan.AddCP == nil && hasLiveState {
 			liveDomain = liveState.Domain
 		}
-		if !shortcut && desired.Domain != liveDomain {
+		storedDomain := liveDomain
+		if hasState && state.FromServer {
+			storedDomain = state.Domain
+		}
+		if !shortcut && (desired.Domain != liveDomain || (hasState && state.FromServer && desired.Domain != storedDomain)) {
 			doneConnecting()
 			var resolved []netip.Addr
 			if desired.Domain != "" {
@@ -1155,8 +1159,12 @@ func (r *Reconciler) planDeclarativeOrNode(
 					plan.Warnings = append(plan.Warnings, warn)
 				}
 			}
+			fromDomain := liveDomain
+			if hasState && state.FromServer && liveDomain == desired.Domain && storedDomain != desired.Domain {
+				fromDomain = storedDomain
+			}
 			plan.Domain = &PlannedDomainChange{
-				From:     liveDomain,
+				From:     fromDomain,
 				To:       desired.Domain,
 				Resolved: resolved,
 				Nodes:    projectedNodes,

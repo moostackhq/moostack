@@ -1198,6 +1198,135 @@ func TestDomainProbeReadyPartitionsRaceSplitBrainAndEarlyCancel(t *testing.T) {
 	}
 }
 
+func TestDomainRollbackPreservesStoredDomainAcrossPrecedingStageCheckpoints(t *testing.T) {
+	ctx := t.Context()
+	orch, st, ts, tok := newClusterTestServer(t)
+
+	cur, err := st.GetClusterState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.Domain = "old.example.com"
+	newRec, err := st.PutClusterState(ctx, cur, cur.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.ServeConsoleAt(ctx, "console.rejected.example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := server.ClusterDesiredSpec{
+		Ref:      cur.Ref,
+		Engine:   cur.Engine,
+		Domain:   "rejected.example.com",
+		Features: model.ClusterFeatures{MetricsServer: true},
+	}
+	var op store.Operation
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    spec,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: newRec.Revision,
+		WaitForDomainProbe:      true,
+	}, &op); code != http.StatusAccepted {
+		t.Fatalf("apply = %d, want 202", code)
+	}
+	waitForOperationStage(t, ts, tok, op.ID, "domain_wait", "running")
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/operations/"+op.ID+"/domain-ready", server.DomainReadyRequest{
+		Ready: false,
+		Error: "probe rejected",
+	}, nil); code != http.StatusOK {
+		t.Fatalf("domain-ready(false) = %d, want 200", code)
+	}
+	evs := collectSSEEvents(t, ts, tok, op.ID)
+	if evs[len(evs)-1].Type != "error" {
+		t.Fatalf("expected error event, got %+v", evs[len(evs)-1])
+	}
+	if orch.ConsoleHost() != "console.old.example.com" {
+		t.Fatalf("live console host = %q, want console.old.example.com", orch.ConsoleHost())
+	}
+	after, err := st.GetClusterState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Domain != "old.example.com" {
+		t.Fatalf("SQLite domain after rollback = %q, want old.example.com", after.Domain)
+	}
+	if !after.Features.MetricsServer {
+		t.Fatalf("preceding metrics_server checkpoint was lost: %+v", after.Features)
+	}
+}
+
+func TestBootstrapClusterSeedsLiveDomainAndPreventsFalseSplitBrain(t *testing.T) {
+	ctx := t.Context()
+	defs := defaults.Load()
+	orch := &orchestratortest.Fake{}
+	if err := orch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+		PublicAddress:  netip.MustParseAddr("192.0.2.10"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.ServeConsoleAt(ctx, "console.existing.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.ServeDefaultHostsUnder(ctx, "existing.example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "fresh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	svc := server.NewServiceWithOptions(orch, st, "boot-domain-seed")
+	authSvc := auth.New(st)
+	tok, _, err := authSvc.CreateAPIToken(ctx, "test-cli", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
+	})
+
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/bootstrap", server.BootstrapClusterRequest{
+		Ref:    "prod",
+		Engine: store.EngineSpec{Type: defs.Engine.Type, Version: defs.Engine.Version},
+	}, nil); code != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/cluster/bootstrap = %d, want 204", code)
+	}
+
+	cs, err := st.GetClusterState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cs.Domain != "existing.example.com" {
+		t.Fatalf("bootstrapped SQLite domain = %q, want existing.example.com", cs.Domain)
+	}
+
+	var plan server.ClusterPlanResponse
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{
+		Spec: server.ClusterDesiredSpec{
+			Ref:    "prod",
+			Engine: cs.Engine,
+			Domain: "existing.example.com",
+		},
+	}, &plan); code != http.StatusOK {
+		t.Fatalf("POST /api/v1/cluster/plan = %d, want 200", code)
+	}
+	if plan.Domain != nil {
+		t.Fatalf("plan.Domain = %+v, want nil (no false split-brain after bootstrap)", plan.Domain)
+	}
+}
+
 func FuzzOperationDomainReadyAPI(f *testing.F) {
 	f.Add("op-1", []byte(`{"ready":true}`))
 	f.Add("op-1", []byte(`{"ready":false,"error":"\u001b[31mboom\u009b0m"}`))

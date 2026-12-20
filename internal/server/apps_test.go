@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,7 @@ import (
 type fakeRegistryClient struct {
 	mu      sync.Mutex
 	tagged  []string
+	tagErr  error
 	pushed  []registry.Pushed
 	removed []registry.Pushed
 	handler http.Handler
@@ -47,6 +49,9 @@ func (f *fakeRegistryClient) ProxyHandler() http.Handler {
 func (f *fakeRegistryClient) TagLive(_ context.Context, repo, digest string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.tagErr != nil {
+		return f.tagErr
+	}
 	f.tagged = append(f.tagged, repo+"@sha256:"+digest)
 	return nil
 }
@@ -631,5 +636,172 @@ func TestRemoveAppPreservesZotImagesOnClusterFailureAndCleansOrphanSQLiteRecord(
 	}
 	if len(reg.removed) != 1 {
 		t.Fatalf("expected orphaned Zot image removed, got %+v", reg.removed)
+	}
+}
+
+func TestStaleRemoveRequestCannotDeleteRecreatedApp(t *testing.T) {
+	orch, st, _, ts, tok := newAppTestServer(t)
+	ctx := t.Context()
+
+	specV1 := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "reborn",
+		Containers: []model.ContainerSpec{{Name: "web", Image: "nginx:1", Port: 80, Replicas: 1}},
+	}
+	r1 := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec: specV1, Source: model.AppSourceCLI, ExpectedClusterRevision: 1, ExpectedAppRevision: 0, IdempotencyKey: "reborn-create-1",
+	})
+	var op1 store.Operation
+	_ = json.NewDecoder(r1.Body).Decode(&op1)
+	r1.Body.Close()
+	if final, _ := waitOpTerminal(t, ts, tok, op1.ID); final.Status != store.OpSucceeded {
+		t.Fatalf("initial deploy = %+v", final)
+	}
+	rDel := doAPIJSON(t, ts, tok, http.MethodDelete, "/api/v1/apps/acme/prod/reborn", server.AppRemoveRequest{
+		ExpectedClusterRevision: 1, ExpectedAppRevision: 1, IdempotencyKey: "reborn-del-1",
+	})
+	var opDel store.Operation
+	_ = json.NewDecoder(rDel.Body).Decode(&opDel)
+	rDel.Body.Close()
+	if final, _ := waitOpTerminal(t, ts, tok, opDel.ID); final.Status != store.OpSucceeded {
+		t.Fatalf("delete = %+v", final)
+	}
+
+	specV2 := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "reborn",
+		Containers: []model.ContainerSpec{{Name: "web", Image: "nginx:2", Port: 80, Replicas: 1}},
+	}
+	r2 := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec: specV2, Source: model.AppSourceCLI, ExpectedClusterRevision: 1, ExpectedAppRevision: 0, IdempotencyKey: "reborn-create-2",
+	})
+	var op2 store.Operation
+	_ = json.NewDecoder(r2.Body).Decode(&op2)
+	r2.Body.Close()
+	if final, _ := waitOpTerminal(t, ts, tok, op2.ID); final.Status != store.OpSucceeded {
+		t.Fatalf("recreate deploy = %+v", final)
+	}
+	recreatedRec, err := st.GetApp(ctx, specV2.Ref())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recreatedRec.Revision != 2 {
+		t.Fatalf("recreated app revision = %d, want 2", recreatedRec.Revision)
+	}
+
+	rStale := doAPIJSON(t, ts, tok, http.MethodDelete, "/api/v1/apps/acme/prod/reborn", server.AppRemoveRequest{
+		ExpectedClusterRevision: 1, ExpectedAppRevision: 1, IdempotencyKey: "reborn-stale-del",
+	})
+	rStale.Body.Close()
+	if rStale.StatusCode != http.StatusConflict {
+		t.Fatalf("stale remove status = %d, want 409 Conflict", rStale.StatusCode)
+	}
+	if _, err := orch.App(ctx, specV2.Ref()); err != nil {
+		t.Fatalf("recreated live app was deleted by stale remove: %v", err)
+	}
+	if rec, err := st.GetApp(ctx, specV2.Ref()); err != nil || rec.Spec.Containers[0].Image != "nginx:2" {
+		t.Fatalf("recreated SQLite record damaged: rec=%+v err=%v", rec, err)
+	}
+
+	stalePlanned := model.AppState{
+		Containers: []string{"web"},
+		Images:     []string{"nginx:1"},
+	}
+	rImgDrift := doAPIJSON(t, ts, tok, http.MethodDelete, "/api/v1/apps/acme/prod/reborn", server.AppRemoveRequest{
+		ExpectedClusterRevision: 1,
+		ExpectedAppRevision:     2,
+		IdempotencyKey:          "reborn-img-drift",
+		PlannedApp:              &stalePlanned,
+	})
+	var opImgDrift store.Operation
+	_ = json.NewDecoder(rImgDrift.Body).Decode(&opImgDrift)
+	rImgDrift.Body.Close()
+	if final, _ := waitOpTerminal(t, ts, tok, opImgDrift.ID); final.Status != store.OpFailed || !strings.Contains(final.Error, "changed meanwhile") {
+		t.Fatalf("image-drift remove = %+v, want failed with changed meanwhile", final)
+	}
+	if _, err := orch.App(ctx, specV2.Ref()); err != nil {
+		t.Fatalf("live app deleted despite image drift: %v", err)
+	}
+}
+
+func TestRemoveAppMissingLiveWithZeroRevPreservesRegistryImages(t *testing.T) {
+	_, _, reg, ts, tok := newAppTestServer(t)
+	reg.pushed = []registry.Pushed{{Repository: "acme/prod/ghost/web", Tag: "live", Digest: "sha256:" + strings.Repeat("c", 64)}}
+
+	r := doAPIJSON(t, ts, tok, http.MethodDelete, "/api/v1/apps/acme/prod/ghost", server.AppRemoveRequest{
+		ExpectedClusterRevision: 1, ExpectedAppRevision: 0, IdempotencyKey: "ghost-rm",
+	})
+	var op store.Operation
+	_ = json.NewDecoder(r.Body).Decode(&op)
+	r.Body.Close()
+	if final, _ := waitOpTerminal(t, ts, tok, op.ID); final.Status != store.OpFailed {
+		t.Fatalf("remove of nonexistent app = %+v, want failed", final)
+	}
+	if len(reg.removed) != 0 {
+		t.Fatalf("RemoveApp deleted registry images for nonexistent app: %+v", reg.removed)
+	}
+}
+
+func TestRegistryTagLiveFailureDoesNotLeaveSQLiteBehindLiveDeployAndSecrets(t *testing.T) {
+	orch, st, reg, ts, tok := newAppTestServer(t)
+	ctx := t.Context()
+
+	digest := strings.Repeat("a", 64)
+	spec := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "tagfail",
+		Containers: []model.ContainerSpec{{
+			Name:     "web",
+			Image:    registry.Image("acme/prod/tagfail/web", digest),
+			Port:     80,
+			Replicas: 1,
+			Env:      map[string]string{"TOKEN": "${secrets.API_KEY}"},
+		}},
+	}
+	reg.tagErr = errors.New("zot tag write failed")
+
+	r1 := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec:                    spec,
+		Secrets:                 map[string]string{"API_KEY": "super-secret-v1"},
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: 1,
+		ExpectedAppRevision:     0,
+		IdempotencyKey:          "tagfail-1",
+	})
+	var op store.Operation
+	_ = json.NewDecoder(r1.Body).Decode(&op)
+	r1.Body.Close()
+	final, _ := waitOpTerminal(t, ts, tok, op.ID)
+	if final.Status != store.OpFailed || !strings.Contains(final.Error, "zot tag write failed") {
+		t.Fatalf("expected failed op with tag error, got %+v", final)
+	}
+
+	if _, err := orch.App(ctx, spec.Ref()); err != nil {
+		t.Fatalf("live app missing: %v", err)
+	}
+	rec, err := st.GetApp(ctx, spec.Ref())
+	if err != nil {
+		t.Fatalf("SQLite missing app record after TagLive failure: %v", err)
+	}
+	if rec.Revision != 1 || rec.Spec.Containers[0].Image != spec.Containers[0].Image {
+		t.Fatalf("SQLite app record behind live deploy: %+v", rec)
+	}
+	if rec.SecretHashes["API_KEY"] != model.SecretValueHash("super-secret-v1") {
+		t.Fatalf("SQLite secret hash behind live secrets: %+v", rec.SecretHashes)
+	}
+
+	reg.tagErr = nil
+	r2 := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec:                    spec,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: 1,
+		ExpectedAppRevision:     rec.Revision,
+		IdempotencyKey:          "tagfail-retry",
+	})
+	var op2 store.Operation
+	_ = json.NewDecoder(r2.Body).Decode(&op2)
+	r2.Body.Close()
+	if final2, _ := waitOpTerminal(t, ts, tok, op2.ID); final2.Status != store.OpSucceeded {
+		t.Fatalf("retry deploy after TagLive recovery failed: %+v", final2)
+	}
+	if len(reg.tagged) != 1 {
+		t.Fatalf("expected :live tagged on retry, got %v", reg.tagged)
 	}
 }

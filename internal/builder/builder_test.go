@@ -302,6 +302,7 @@ func TestManagerMultiArchDisablesSharedRWOCacheAndAssemblesIndex(t *testing.T) {
 			_ = ts.RecordResult(spec.BuildID, builder.BuildResultReport{
 				BuiltImages:  map[string]string{"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat(hexChar, 64)},
 				Architecture: spec.Architecture,
+				CommitSHA:    strings.Repeat("1", 40),
 			})
 			return model.BuildJobResult{}, nil
 		},
@@ -330,4 +331,226 @@ func TestManagerMultiArchDisablesSharedRWOCacheAndAssemblesIndex(t *testing.T) {
 	if got := assembler.calls["acme/prod/shop/web"]; got["amd64"] != strings.Repeat("a", 64) || got["arm64"] != strings.Repeat("b", 64) {
 		t.Fatalf("AssembleIndex arch digests = %v", got)
 	}
+}
+
+func TestManagerMultiArchPinsCommitAndRefusesIncompleteIndexes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pins first arch CommitSHA into subsequent arch Git.Ref", func(t *testing.T) {
+		t.Parallel()
+		ts := builder.NewTokenStore()
+		assembler := &fakeAssembler{}
+		const sha = "0123456789abcdef0123456789abcdef01234567"
+		var seenRefs []string
+		runner := &fakeJobRunner{
+			runFunc: func(ctx context.Context, spec model.BuildJobSpec, onLog func(string)) (model.BuildJobResult, error) {
+				seenRefs = append(seenRefs, spec.Git.Ref)
+				hexChar := "a"
+				if spec.Architecture == "arm64" {
+					hexChar = "b"
+				}
+				_ = ts.RecordResult(spec.BuildID, builder.BuildResultReport{
+					BuiltImages:  map[string]string{"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat(hexChar, 64)},
+					Architecture: spec.Architecture,
+					CommitSHA:    sha,
+				})
+				return model.BuildJobResult{}, nil
+			},
+		}
+		mgr := builder.NewManager(runner, ts, assembler)
+		if _, err := mgr.RunBuild(t.Context(), builder.BuildRequest{
+			AppRef:        model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+			Git:           model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Ref: "main", Mode: model.GitBuildFile},
+			Targets:       []model.BuildTarget{{Name: "web", Kind: "container", Repository: "acme/prod/shop/web", Mode: model.GitBuildFile}},
+			Architectures: []string{"amd64", "arm64"},
+		}, nil); err != nil {
+			t.Fatalf("RunBuild: %v", err)
+		}
+		if len(seenRefs) != 2 || seenRefs[0] != "main" || seenRefs[1] != sha {
+			t.Fatalf("Git.Ref per arch = %v, want [main %s]", seenRefs, sha)
+		}
+	})
+
+	t.Run("rejects appfile target drift between architectures without publishing index", func(t *testing.T) {
+		t.Parallel()
+		ts := builder.NewTokenStore()
+		assembler := &fakeAssembler{}
+		appSpec := model.AppSpec{
+			Project: "acme", Environment: "prod", Name: "shop",
+			Containers: []model.ContainerSpec{{Name: "web", Replicas: 1}},
+		}
+		runner := &fakeJobRunner{
+			runFunc: func(ctx context.Context, spec model.BuildJobSpec, onLog func(string)) (model.BuildJobResult, error) {
+				imgs := map[string]string{
+					"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat("a", 64),
+				}
+				if spec.Architecture == "arm64" {
+					imgs["worker"] = registry.Name + "/acme/prod/shop/worker@sha256:" + strings.Repeat("b", 64)
+				}
+				_ = ts.RecordResult(spec.BuildID, builder.BuildResultReport{
+					Spec:         &appSpec,
+					BuiltImages:  imgs,
+					Architecture: spec.Architecture,
+				})
+				return model.BuildJobResult{}, nil
+			},
+		}
+		mgr := builder.NewManager(runner, ts, assembler)
+		_, err := mgr.RunBuild(t.Context(), builder.BuildRequest{
+			AppRef:        model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+			Git:           model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Mode: model.GitBuildAppFile},
+			AppFileMode:   true,
+			Architectures: []string{"amd64", "arm64"},
+		}, nil)
+		if err == nil {
+			t.Fatal("RunBuild succeeded despite target drift across architectures")
+		}
+		if len(assembler.calls) != 0 {
+			t.Fatalf("AssembleIndex called despite incomplete targets: %v", assembler.calls)
+		}
+	})
+
+	t.Run("rejects missing target or wrong reported architecture", func(t *testing.T) {
+		t.Parallel()
+		ts := builder.NewTokenStore()
+		assembler := &fakeAssembler{}
+		runner := &fakeJobRunner{
+			runFunc: func(ctx context.Context, spec model.BuildJobSpec, onLog func(string)) (model.BuildJobResult, error) {
+				_ = ts.RecordResult(spec.BuildID, builder.BuildResultReport{
+					BuiltImages:  map[string]string{"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat("a", 64)},
+					Architecture: "amd64",
+					CommitSHA:    strings.Repeat("1", 40),
+				})
+				return model.BuildJobResult{}, nil
+			},
+		}
+		mgr := builder.NewManager(runner, ts, assembler)
+		_, err := mgr.RunBuild(t.Context(), builder.BuildRequest{
+			AppRef:        model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+			Git:           model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Mode: model.GitBuildFile},
+			Targets:       []model.BuildTarget{{Name: "web", Kind: "container", Repository: "acme/prod/shop/web", Mode: model.GitBuildFile}},
+			Architectures: []string{"amd64", "arm64"},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "reported architecture") {
+			t.Fatalf("RunBuild wrong arch err = %v, want reported architecture error", err)
+		}
+		if len(assembler.calls) != 0 {
+			t.Fatalf("AssembleIndex called despite wrong arch report: %v", assembler.calls)
+		}
+	})
+
+	t.Run("rejects empty or mismatched CommitSHA across architectures", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			sha0    string
+			sha1    string
+			wantErr string
+		}{
+			{name: "empty on first arch", sha0: "", sha1: strings.Repeat("1", 40), wantErr: "invalid commit SHA"},
+			{name: "invalid hex", sha0: "not-a-sha", sha1: strings.Repeat("1", 40), wantErr: "invalid commit SHA"},
+			{name: "mismatched on second arch", sha0: strings.Repeat("1", 40), sha1: strings.Repeat("2", 40), wantErr: "expected pinned commit"},
+			{name: "empty on second arch", sha0: strings.Repeat("1", 40), sha1: "", wantErr: "invalid commit SHA"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ts := builder.NewTokenStore()
+				assembler := &fakeAssembler{}
+				runner := &fakeJobRunner{
+					runFunc: func(ctx context.Context, spec model.BuildJobSpec, onLog func(string)) (model.BuildJobResult, error) {
+						sha := tc.sha0
+						if spec.Architecture == "arm64" {
+							sha = tc.sha1
+						}
+						_ = ts.RecordResult(spec.BuildID, builder.BuildResultReport{
+							BuiltImages:  map[string]string{"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat("a", 64)},
+							Architecture: spec.Architecture,
+							CommitSHA:    sha,
+						})
+						return model.BuildJobResult{}, nil
+					},
+				}
+				mgr := builder.NewManager(runner, ts, assembler)
+				_, err := mgr.RunBuild(t.Context(), builder.BuildRequest{
+					AppRef:        model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+					Git:           model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Mode: model.GitBuildFile},
+					Targets:       []model.BuildTarget{{Name: "web", Kind: "container", Repository: "acme/prod/shop/web", Mode: model.GitBuildFile}},
+					Architectures: []string{"amd64", "arm64"},
+				}, nil)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("RunBuild(%s) err = %v, want substring %q", tc.name, err, tc.wantErr)
+				}
+				if len(assembler.calls) != 0 {
+					t.Fatalf("AssembleIndex called despite commit SHA error: %v", assembler.calls)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects asymmetric CronFrom drift across architectures", func(t *testing.T) {
+		t.Parallel()
+		ts := builder.NewTokenStore()
+		assembler := &fakeAssembler{}
+		sha := strings.Repeat("c", 40)
+		runner := &fakeJobRunner{
+			runFunc: func(ctx context.Context, spec model.BuildJobSpec, onLog func(string)) (model.BuildJobResult, error) {
+				var cronFrom map[string]string
+				if spec.Architecture == "arm64" {
+					cronFrom = map[string]string{"nightly": "web"}
+				}
+				_ = ts.RecordResult(spec.BuildID, builder.BuildResultReport{
+					BuiltImages:  map[string]string{"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat("a", 64)},
+					CronFrom:     cronFrom,
+					Architecture: spec.Architecture,
+					CommitSHA:    sha,
+				})
+				return model.BuildJobResult{}, nil
+			},
+		}
+		mgr := builder.NewManager(runner, ts, assembler)
+		_, err := mgr.RunBuild(t.Context(), builder.BuildRequest{
+			AppRef:        model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+			Git:           model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Mode: model.GitBuildAppFile},
+			AppFileMode:   true,
+			Architectures: []string{"amd64", "arm64"},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "different cron image bindings") {
+			t.Fatalf("RunBuild asymmetric CronFrom err = %v, want cron-from mismatch", err)
+		}
+		if len(assembler.calls) != 0 {
+			t.Fatalf("AssembleIndex called despite CronFrom drift: %v", assembler.calls)
+		}
+	})
+
+	t.Run("rejects missing requested target in non-appfile mode", func(t *testing.T) {
+		t.Parallel()
+		ts := builder.NewTokenStore()
+		assembler := &fakeAssembler{}
+		runner := &fakeJobRunner{
+			runFunc: func(ctx context.Context, spec model.BuildJobSpec, onLog func(string)) (model.BuildJobResult, error) {
+				_ = ts.RecordResult(spec.BuildID, builder.BuildResultReport{
+					BuiltImages:  map[string]string{"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat("a", 64)},
+					Architecture: spec.Architecture,
+					CommitSHA:    strings.Repeat("d", 40),
+				})
+				return model.BuildJobResult{}, nil
+			},
+		}
+		mgr := builder.NewManager(runner, ts, assembler)
+		_, err := mgr.RunBuild(t.Context(), builder.BuildRequest{
+			AppRef: model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+			Git:    model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Mode: model.GitBuildFile},
+			Targets: []model.BuildTarget{
+				{Name: "web", Kind: "container", Repository: "acme/prod/shop/web", Mode: model.GitBuildFile},
+				{Name: "worker", Kind: "container", Repository: "acme/prod/shop/worker", Mode: model.GitBuildFile},
+			},
+			Architectures: []string{"amd64", "arm64"},
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "built targets") {
+			t.Fatalf("RunBuild missing target err = %v, want missing target error", err)
+		}
+		if len(assembler.calls) != 0 {
+			t.Fatalf("AssembleIndex called despite missing target: %v", assembler.calls)
+		}
+	})
 }

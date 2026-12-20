@@ -644,6 +644,187 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 	}
 }
 
+func TestReconcileJoinTokensRejectsMismatchedIPAddresses(t *testing.T) {
+	ctx := t.Context()
+	_, svc, orch, st, _ := newNodeTestEnv(t)
+
+	tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{
+		Name:           "node-ipcheck",
+		PrivateAddress: "10.0.1.44",
+	})
+	if err != nil {
+		t.Fatalf("CreateJoinToken: %v", err)
+	}
+	if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+		Name:           "node-ipcheck",
+		PrivateAddress: "10.0.1.44",
+		PublicAddress:  "203.0.113.44",
+		Interface:      "enp0s5",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}); err != nil {
+		t.Fatalf("PrepareNodeJoin: %v", err)
+	}
+
+	orch.PutLiveNode(model.Node{
+		Name:           "node-ipcheck",
+		PrivateAddress: netip.MustParseAddr("10.0.1.99"),
+		PublicAddress:  netip.MustParseAddr("203.0.113.44"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if err := svc.ReconcileJoinTokens(ctx); err != nil {
+		t.Fatalf("ReconcileJoinTokens(wrong private IP): %v", err)
+	}
+	gotTok, err := st.GetJoinToken(ctx, tok.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTok.Status != store.JoinTokenPrepared {
+		t.Fatalf("token status after wrong private IP = %q, want prepared", gotTok.Status)
+	}
+	if _, err := st.GetNode(ctx, "node-ipcheck"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("node-ipcheck persisted despite wrong private IP: err=%v", err)
+	}
+
+	orch.PutLiveNode(model.Node{
+		Name:           "node-ipcheck",
+		PrivateAddress: netip.MustParseAddr("10.0.1.44"),
+		PublicAddress:  netip.MustParseAddr("203.0.113.99"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if err := svc.ReconcileJoinTokens(ctx); err != nil {
+		t.Fatalf("ReconcileJoinTokens(wrong public IP): %v", err)
+	}
+	gotTok, _ = st.GetJoinToken(ctx, tok.ID)
+	if gotTok.Status != store.JoinTokenPrepared {
+		t.Fatalf("token status after wrong public IP = %q, want prepared", gotTok.Status)
+	}
+
+	orch.PutLiveNode(model.Node{
+		Name:           "node-ipcheck",
+		PrivateAddress: netip.MustParseAddr("10.0.1.44"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if err := svc.ReconcileJoinTokens(ctx); err != nil {
+		t.Fatalf("ReconcileJoinTokens(missing public IP): %v", err)
+	}
+	gotTok, _ = st.GetJoinToken(ctx, tok.ID)
+	if gotTok.Status != store.JoinTokenPrepared {
+		t.Fatalf("token status after missing public IP = %q, want prepared", gotTok.Status)
+	}
+
+	orch.PutLiveNode(model.Node{
+		Name:           "node-ipcheck",
+		PrivateAddress: netip.MustParseAddr("10.0.1.44"),
+		PublicAddress:  netip.MustParseAddr("203.0.113.44"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if err := svc.ReconcileJoinTokens(ctx); err != nil {
+		t.Fatalf("ReconcileJoinTokens(matching IPs): %v", err)
+	}
+	gotTok, _ = st.GetJoinToken(ctx, tok.ID)
+	if gotTok.Status != store.JoinTokenUsed {
+		t.Fatalf("token status after matching IPs = %q, want used", gotTok.Status)
+	}
+	rec, err := st.GetNode(ctx, "node-ipcheck")
+	if err != nil {
+		t.Fatalf("GetNode(node-ipcheck): %v", err)
+	}
+	if rec.PrivateAddress != "10.0.1.44" || rec.PublicAddress != "203.0.113.44" {
+		t.Fatalf("persisted node addresses = (%q, %q), want (10.0.1.44, 203.0.113.44)", rec.PrivateAddress, rec.PublicAddress)
+	}
+
+	privTok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{
+		Name:           "node-privonly",
+		PrivateAddress: "10.0.1.45",
+	})
+	if err != nil {
+		t.Fatalf("CreateJoinToken(privonly): %v", err)
+	}
+	if _, err := svc.PrepareNodeJoin(ctx, privTok.ID, privTok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+		Name:           "node-privonly",
+		PrivateAddress: "10.0.1.45",
+		Interface:      "enp0s5",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}); err != nil {
+		t.Fatalf("PrepareNodeJoin(privonly): %v", err)
+	}
+	orch.PutLiveNode(model.Node{
+		Name:           "node-privonly",
+		PrivateAddress: netip.MustParseAddr("10.0.1.45"),
+		PublicAddress:  netip.MustParseAddr("203.0.113.45"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if err := svc.ReconcileJoinTokens(ctx); err != nil {
+		t.Fatalf("ReconcileJoinTokens(unexpected public IP): %v", err)
+	}
+	gotPrivTok, _ := st.GetJoinToken(ctx, privTok.ID)
+	if gotPrivTok.Status != store.JoinTokenPrepared {
+		t.Fatalf("private-only token finalized despite unexpected public IP: status=%q", gotPrivTok.Status)
+	}
+
+	orch.PutLiveNode(model.Node{
+		Name:           "node-privonly",
+		PrivateAddress: netip.MustParseAddr("10.0.1.45"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if err := svc.ReconcileJoinTokens(ctx); err != nil {
+		t.Fatalf("ReconcileJoinTokens(private-only matching IP): %v", err)
+	}
+	gotPrivTok, _ = st.GetJoinToken(ctx, privTok.ID)
+	if gotPrivTok.Status != store.JoinTokenUsed {
+		t.Fatalf("private-only token status = %q, want used", gotPrivTok.Status)
+	}
+}
+
+func TestCancelNodeRemoveReleasesOperationLockBeforeReturning(t *testing.T) {
+	ctx := t.Context()
+	ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+
+	orch.PutLiveNode(model.Node{
+		Name:           "node-cancel",
+		PrivateAddress: netip.MustParseAddr("10.0.1.55"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	})
+	if err := st.UpsertNode(ctx, store.NodeRecord{
+		Name:           "node-cancel",
+		PrivateAddress: "10.0.1.55",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+		Status:         store.NodeStatusPendingUninstall,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 20 {
+		curState, err := st.GetClusterState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newRev, err := svc.CancelNodeRemove(ctx, "node-cancel", server.CancelNodeRemoveRequest{
+			ExpectedClusterRevision: curState.Revision,
+		})
+		if err != nil {
+			t.Fatalf("iter %d CancelNodeRemove: %v", i, err)
+		}
+		op, _, err := svc.DrainNode(ctx, "node-cancel", server.DrainNodeRequest{
+			ExpectedClusterRevision: newRev,
+		})
+		if err != nil {
+			t.Fatalf("iter %d immediate DrainNode after CancelNodeRemove failed (lock still held?): %v", i, err)
+		}
+		waitNodeOpTerminal(t, ts, apiTok, op.ID)
+	}
+}
+
 func FuzzNodeLifecycleFormParsing(f *testing.F) {
 	f.Add("node2", "10.0.1.3", "eth0", "amd64", "2048", "0")
 	f.Add("../bad", "10.42.0.1", "eth0;id", "mips", "-1", "abc")

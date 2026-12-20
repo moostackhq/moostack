@@ -474,8 +474,8 @@ CREATE TABLE cluster_meta (
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 5 {
-		t.Fatalf("SchemaVersion = %d (err=%v), want 5", ver, err)
+	if err != nil || ver != 6 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 6", ver, err)
 	}
 	cred, err := st.GetAdminCredential(ctx)
 	if err != nil || cred.PasswordHash != "argon2id$v1" {
@@ -636,9 +636,9 @@ CREATE TABLE apps (project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT N
 		t.Fatalf("sqlite.Open(v3->v4): %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 5 {
+	if err != nil || ver != 6 {
 		st.Close()
-		t.Fatalf("SchemaVersion = %d (err=%v), want 5", ver, err)
+		t.Fatalf("SchemaVersion = %d (err=%v), want 6", ver, err)
 	}
 
 	migrated, err := st.GetClusterState(ctx)

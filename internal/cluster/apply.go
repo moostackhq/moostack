@@ -307,7 +307,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	if ex.hasCPState && !ex.withoutCP && r.deps.NodeServer != nil {
 		srv, serr := getNodeServer()
 		if serr != nil {
-			if plan.RemoveCP == nil {
+			if plan.RemoveCP == nil || (len(plan.RemoveWorkers) > 0 && !ex.unreachable) {
 				return out, serr
 			}
 		} else if srv != nil {
@@ -318,7 +318,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			}
 			snap, ok, sErr := srv.ClusterSnapshot(ctx)
 			if sErr != nil {
-				if plan.RemoveCP == nil {
+				if plan.RemoveCP == nil || (len(plan.RemoveWorkers) > 0 && !ex.unreachable) {
 					return out, sErr
 				}
 			} else if ok {
@@ -647,9 +647,6 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		}
 		stateByName[node.Name] = node
 		out.Checkpointed = true
-		if err := r.deps.Operations.MarkServerManaged(ctx, cpClient); err != nil {
-			return failStage(StageAddControlPlane, node.Name, fmt.Errorf("marking cluster as server-managed: %w", err))
-		}
 		orch, err = r.deps.Orchestrator(cpClient, OrchestratorSpec{
 			Engine:             plan.Versions.Engine,
 			CertManagerVersion: plan.Versions.CertManager,
@@ -670,6 +667,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, plan.Versions.Engine, comps, &node); berr != nil {
 				return failStage(StageAddControlPlane, node.Name, fmt.Errorf("seeding server cluster state: %w", berr))
 			}
+		}
+		if err := r.deps.Operations.MarkServerManaged(ctx, cpClient); err != nil {
+			return failStage(StageAddControlPlane, node.Name, fmt.Errorf("marking cluster as server-managed: %w", err))
 		}
 		recordStage(StageAddControlPlane, node.Name, true)
 	}
@@ -781,15 +781,25 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				return failStage(StageConsole, "server", err)
 			}
 		}
-		if err := r.deps.Operations.MarkServerManaged(ctx, cpClient); err != nil {
-			return failStage(StageConsole, "server", fmt.Errorf("marking cluster as server-managed: %w", err))
-		}
 		if srv, serr := getNodeServer(); serr != nil {
 			return failStage(StageConsole, "server", serr)
 		} else if srv != nil {
-			if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, plan.Versions.Engine, clusterdir.Components{Server: to.Version}, nil); berr != nil {
+			cpSeed := ex.cpState
+			var cpPtr *Node
+			if cpSeed.Name != "" && cpSeed.PrivateAddress.IsValid() {
+				cpPtr = &cpSeed
+			}
+			comps := clusterdir.Components{
+				Server:      to.Version,
+				Zot:         plan.Versions.Zot,
+				CertManager: plan.Versions.CertManager,
+			}
+			if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, plan.Versions.Engine, comps, cpPtr); berr != nil {
 				return failStage(StageConsole, "server", fmt.Errorf("recording upgraded server version: %w", berr))
 			}
+		}
+		if err := r.deps.Operations.MarkServerManaged(ctx, cpClient); err != nil {
+			return failStage(StageConsole, "server", fmt.Errorf("marking cluster as server-managed: %w", err))
 		}
 		recordStage(StageConsole, "server", true)
 	}
@@ -836,7 +846,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 						return StepReconcileStorage
 					}
 				}
-				err := srv.ApplyClusterConfig(ctx, configDesired, ex.storageCreds, func(phase string, p orchestrator.Progress) {
+				err := srv.ApplyClusterConfig(ctx, configDesired, ex.storageCreds, plan.Domain, func(phase string, p orchestrator.Progress) {
 					step := stepForPhase(phase)
 					if lastStep != 0 && lastStep != step {
 						emit(tell, Event{Kind: EventStepDone, Step: lastStep})
@@ -852,6 +862,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 					})
 				})
 				if err != nil {
+					if errors.Is(err, ErrServerConfigUnsupported) {
+						goto directConfigStages
+					}
 					if lastStep != 0 {
 						emit(tell, Event{Kind: EventStepFail, Step: lastStep, Err: err})
 					}
@@ -876,6 +889,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			}
 		}
 
+	directConfigStages:
 		if plan.ACME != nil && !plan.ACME.PrivateOnly {
 			curNodes := slices.Collect(maps.Values(stateByName))
 			SortNodes(curNodes)

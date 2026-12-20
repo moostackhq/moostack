@@ -162,4 +162,18 @@ CREATE INDEX IF NOT EXISTS idx_join_tokens_status ON join_tokens(status);
 CREATE INDEX IF NOT EXISTS idx_join_tokens_expires_at ON join_tokens(expires_at);
 `,
 	},
+	{
+		version: 6,
+		sql: `
+CREATE TABLE IF NOT EXISTS app_revisions (
+	project TEXT NOT NULL,
+	environment TEXT NOT NULL,
+	name TEXT NOT NULL,
+	last_revision INTEGER NOT NULL CHECK (last_revision >= 0),
+	PRIMARY KEY (project, environment, name)
+);
+INSERT OR IGNORE INTO app_revisions (project, environment, name, last_revision)
+SELECT project, environment, name, app_revision FROM apps;
+`,
+	},
 }

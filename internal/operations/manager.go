@@ -174,11 +174,20 @@ func (m *Manager) Start(ctx context.Context, req StartRequest, fn RunFunc) (stor
 // RunSync acquires the cluster-wide operation lock, runs fn synchronously, and
 // records the terminal operation status before returning.
 func (m *Manager) RunSync(ctx context.Context, kind string, fn func(context.Context) error) error {
+	return m.RunSyncRequest(ctx, StartRequest{Kind: kind}, fn)
+}
+
+// RunSyncRequest acquires the cluster-wide operation lock with req's revision
+// preconditions, runs fn synchronously, and releases the lock before returning.
+func (m *Manager) RunSyncRequest(ctx context.Context, req StartRequest, fn func(context.Context) error) error {
 	if fn == nil {
 		return errors.New("operation runner is required")
 	}
-	if kind == "" {
+	if req.Kind == "" {
 		return errors.New("operation kind is required")
+	}
+	if req.IdempotencyKey != "" {
+		return errors.New("idempotency key is not supported for synchronous operations")
 	}
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
@@ -195,11 +204,14 @@ func (m *Manager) RunSync(ctx context.Context, kind string, fn func(context.Cont
 
 	opID := "op_" + randomHex(8)
 	res, err := m.store.StartOperation(ctx, store.StartOperationParams{
-		ID:       opID,
-		Kind:     kind,
-		BootID:   m.bootID,
-		Now:      m.now(),
-		LeaseTTL: m.leaseTTL,
+		ID:                  opID,
+		Kind:                req.Kind,
+		ExpectedRevision:    req.ExpectedRevision,
+		AppRef:              req.AppRef,
+		ExpectedAppRevision: req.ExpectedAppRevision,
+		BootID:              m.bootID,
+		Now:                 m.now(),
+		LeaseTTL:            m.leaseTTL,
 	})
 	if err != nil {
 		return err
@@ -253,7 +265,11 @@ func (m *Manager) RunSync(ctx context.Context, kind string, fn func(context.Cont
 		}
 	case runErr != nil && m.baseCtx.Err() != nil && errors.Is(context.Cause(runCtx), ErrManagerClosed):
 		finalStatus = store.OpInterrupted
-		finalErr = "server shutting down"
+		if !errors.Is(runErr, ErrManagerClosed) {
+			finalErr = runErr.Error()
+		} else {
+			finalErr = "server shutting down"
+		}
 	case runErr != nil:
 		finalStatus = store.OpFailed
 		finalErr = runErr.Error()

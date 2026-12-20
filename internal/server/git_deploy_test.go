@@ -455,3 +455,64 @@ func TestGitDeployRejectsCrossAppSpecSpoofingFromBuilder(t *testing.T) {
 		t.Fatalf("expected cross-app spec spoof rejection, got:\n%s", sseBytes)
 	}
 }
+
+func TestGitDeployRejectsNewNodeArchitectureAddedDuringBuild(t *testing.T) {
+	t.Parallel()
+	orch, _, _, svc, apiSrv, _, apiTok := newGitDeployTestServer(t)
+
+	orch.OnBuildJob = func(ctx context.Context, spec model.BuildJobSpec, _ func(string)) (model.BuildJobResult, error) {
+		if err := orch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+			Name:           "arm-worker",
+			PrivateAddress: netip.MustParseAddr("10.0.1.3"),
+			Architecture:   "arm64",
+			MemoryMiB:      1974,
+		}, func(orchestrator.Progress) {}); err != nil {
+			return model.BuildJobResult{}, err
+		}
+		_ = svc.BuilderTokens().RecordResult(spec.BuildID, builder.BuildResultReport{
+			BuiltImages:  map[string]string{"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat("d", 64)},
+			Architecture: spec.Architecture,
+			CommitSHA:    strings.Repeat("1", 40),
+		})
+		return model.BuildJobResult{}, nil
+	}
+
+	payload, _ := json.Marshal(server.GitDeployRequest{
+		Git: model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Mode: model.GitBuildFile},
+		Spec: &model.AppSpec{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "shop",
+			Containers:  []model.ContainerSpec{{Name: "web", Port: 80, Replicas: 1}},
+		},
+		Source: model.AppSourceConsole,
+	})
+	req, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/git/deploy", bytes.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer "+apiTok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/apps/git/deploy = %d: %s", resp.StatusCode, body)
+	}
+	var op store.Operation
+	_ = json.Unmarshal(body, &op)
+	sseReq, _ := http.NewRequest(http.MethodGet, apiSrv.URL+"/api/v1/operations/"+op.ID+"/events", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+apiTok)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseBytes, _ := io.ReadAll(sseResp.Body)
+	sseResp.Body.Close()
+	if !strings.Contains(string(sseBytes), "event: error") || !strings.Contains(string(sseBytes), "cluster gained a arm64 node during the build") {
+		t.Fatalf("expected architecture drift rejection during build, got:\n%s", sseBytes)
+	}
+	if _, err := orch.App(t.Context(), model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}); err == nil {
+		t.Fatal("app was deployed despite missing arm64 architecture added during build")
+	}
+}

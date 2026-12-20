@@ -1253,10 +1253,12 @@ func (s *Service) ReconcileJoinTokens(ctx context.Context) error {
 		if nodesErr == nil && tok.Status == store.JoinTokenPrepared && tok.NodeName != "" {
 			if ln, ok := liveByName[tok.NodeName]; ok && ln.Readiness == model.NodeReady {
 				node := nodeFromJoinToken(tok)
-				if _, ferr := s.finalizeJoinedNode(ctx, tok, node); ferr != nil {
-					slog.WarnContext(ctx, "auto-finalizing joined node", "node", tok.NodeName, "err", ferr)
+				if liveNodeMatchesExpectedAddresses(ln, node) {
+					if _, ferr := s.finalizeJoinedNode(ctx, tok, node); ferr != nil {
+						slog.WarnContext(ctx, "auto-finalizing joined node", "node", tok.NodeName, "err", ferr)
+					}
+					continue
 				}
-				continue
 			}
 		}
 		if !tok.ExpiresAt.After(now) {
@@ -1269,6 +1271,22 @@ func (s *Service) ReconcileJoinTokens(ctx context.Context) error {
 		}
 	}
 	return nodesErr
+}
+
+func liveNodeMatchesExpectedAddresses(ln model.NodeState, want model.Node) bool {
+	if !want.PrivateAddress.IsValid() {
+		return false
+	}
+	gotPriv, err := netip.ParseAddr(strings.TrimSpace(ln.Address))
+	if err != nil || gotPriv.Unmap() != want.PrivateAddress.Unmap() {
+		return false
+	}
+	rawPub := strings.TrimSpace(ln.PublicAddress)
+	if isPublicIPv4(want.PublicAddress) {
+		gotPub, err := netip.ParseAddr(rawPub)
+		return err == nil && gotPub.Unmap() == want.PublicAddress.Unmap()
+	}
+	return rawPub == ""
 }
 
 // SyncNodeSSH records an SSH target and public host key for an existing node
@@ -1445,18 +1463,11 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 		return 0, fmt.Errorf("%w: node %s is not pending uninstall", store.ErrConflict, name)
 	}
 	expectedRev := req.ExpectedClusterRevision
-	done := make(chan error, 1)
 	var newRev int64
-	_, _, err = s.ops.Start(ctx, operations.StartRequest{
+	err = s.ops.RunSyncRequest(ctx, operations.StartRequest{
 		Kind:             "node.cancel-remove",
 		ExpectedRevision: &expectedRev,
-	}, func(opCtx context.Context, _ *operations.Handle) (runErr error) {
-		defer func() {
-			if r := recover(); r != nil {
-				runErr = fmt.Errorf("internal error: %v", r)
-			}
-			done <- runErr
-		}()
+	}, func(opCtx context.Context) error {
 		cur, gerr := s.store.GetNode(opCtx, name)
 		if gerr != nil {
 			return gerr
@@ -1481,12 +1492,14 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 		if err := s.cluster.UncordonNode(opCtx, name); err != nil {
 			return fmt.Errorf("uncordoning %s: %w", name, err)
 		}
+		persistCtx, cancelPersist := lockAwareRollbackContext(opCtx, 5*time.Second)
+		defer cancelPersist()
 		cur.Status = store.NodeStatusActive
 		cur.UpdatedAt = time.Now().UTC()
-		if err := s.store.UpsertNode(opCtx, cur); err != nil {
+		if err := s.store.UpsertNode(persistCtx, cur); err != nil {
 			return err
 		}
-		rev, err := s.bumpClusterRevision(opCtx, "")
+		rev, err := s.bumpClusterRevision(persistCtx, "")
 		if err != nil {
 			return err
 		}
@@ -1496,12 +1509,7 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 	if err != nil {
 		return 0, err
 	}
-	select {
-	case runErr := <-done:
-		return newRev, runErr
-	case <-ctx.Done():
-		return 0, context.Cause(ctx)
-	}
+	return newRev, nil
 }
 
 // RemoveNode executes Phase 2 of two-phase node removal, or Force removal

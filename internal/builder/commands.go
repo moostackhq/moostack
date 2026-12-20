@@ -146,6 +146,15 @@ func RunBuildPlan(opts BuildPlanOptions) error {
 		plan.Targets = targets
 	}
 
+	if rawCommit, err := os.ReadFile(filepath.Join(opts.OutDir, "commit")); err == nil {
+		if sha := strings.TrimSpace(string(rawCommit)); sha != "" {
+			if !isValidCommitSHA(sha) {
+				return fmt.Errorf("invalid commit SHA %q in %s", sha, filepath.Join(opts.OutDir, "commit"))
+			}
+			plan.CommitSHA = sha
+		}
+	}
+
 	rawPlan, err := json.MarshalIndent(plan, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encoding plan.json: %w", err)
@@ -222,6 +231,7 @@ func RunBuildPush(ctx context.Context, opts BuildPushOptions) error {
 		BuiltImages:  make(map[string]string),
 		BuiltCron:    make(map[string]string),
 		Architecture: opts.Arch,
+		CommitSHA:    plan.CommitSHA,
 	}
 
 	for i, target := range plan.Targets {

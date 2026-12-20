@@ -664,21 +664,6 @@ func (s *Service) deployAndRecordApp(
 	}
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "done", Checkpointed: true})
 
-	if len(builtImages) > 0 {
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "running"})
-		for _, img := range builtImages {
-			repo, digest, ok := strings.Cut(strings.TrimPrefix(img, registry.Name+"/"), "@sha256:")
-			if !ok {
-				continue
-			}
-			if err := s.registry.TagLive(opCtx, repo, digest); err != nil {
-				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "failed"})
-				return err
-			}
-		}
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "done", Checkpointed: true})
-	}
-
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "running"})
 	now := time.Now().UTC()
 	saved, err := s.store.PutApp(opCtx, store.AppRecord{
@@ -694,6 +679,21 @@ func (s *Service) deployAndRecordApp(
 		return err
 	}
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "done", Checkpointed: true})
+
+	if len(builtImages) > 0 {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "running"})
+		for _, img := range builtImages {
+			repo, digest, ok := strings.Cut(strings.TrimPrefix(img, registry.Name+"/"), "@sha256:")
+			if !ok {
+				continue
+			}
+			if err := s.registry.TagLive(opCtx, repo, digest); err != nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "failed"})
+				return err
+			}
+		}
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "done", Checkpointed: true})
+	}
 
 	var certWarnings []CertificateWarning
 	hosts := resolvedApp.Hosts()
@@ -824,16 +824,21 @@ func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemove
 			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
 			return liveErr
 		}
+		if !hasLiveNow && expectedAppRev == 0 {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
+			return orchestrator.ErrNoApp
+		}
 		if req.PlannedApp != nil {
 			plannedHadLive := len(req.PlannedApp.Containers) > 0 || len(req.PlannedApp.Cron) > 0 || len(req.PlannedApp.Volumes) > 0 || len(req.PlannedApp.Images) > 0
 			if !hasLiveNow {
-				if plannedHadLive || expectedAppRev == 0 {
+				if plannedHadLive {
 					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
 					return orchestrator.ErrNoApp
 				}
 			} else if !sameSortedStrings(liveNow.Containers, req.PlannedApp.Containers) ||
 				!sameSortedStrings(liveNow.Cron, req.PlannedApp.Cron) ||
-				!sameSortedStrings(liveNow.Volumes, req.PlannedApp.Volumes) {
+				!sameSortedStrings(liveNow.Volumes, req.PlannedApp.Volumes) ||
+				!sameSortedStrings(liveNow.Images, req.PlannedApp.Images) {
 				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
 				return fmt.Errorf("app %s changed meanwhile; run again", ref)
 			}
@@ -876,6 +881,10 @@ func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemove
 			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
 			return err
 		}
+		if errors.Is(err, orchestrator.ErrNoApp) && expectedAppRev == 0 {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
+			return orchestrator.ErrNoApp
+		}
 		if s.registry != nil && len(pushed) > 0 {
 			if rmRegErr := s.registry.RemovePushed(opCtx, pushed); rmRegErr != nil {
 				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
@@ -887,10 +896,6 @@ func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemove
 				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
 				return delErr
 			}
-		}
-		if errors.Is(err, orchestrator.ErrNoApp) && expectedAppRev == 0 {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "failed"})
-			return orchestrator.ErrNoApp
 		}
 
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "remove", Target: ref.String(), Status: "done", Checkpointed: true})

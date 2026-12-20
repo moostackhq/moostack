@@ -32,6 +32,8 @@ type State struct {
 	Engine     clusterdir.Engine
 	Components clusterdir.Components
 	Storage    map[string]string
+	Domain     string
+	FromServer bool
 	Nodes      []Node
 }
 
@@ -158,6 +160,8 @@ func StateFromServer(
 	}
 
 	if rec != nil {
+		st.FromServer = true
+		st.Domain = rec.Domain
 		st.Engine = clusterdir.Engine{
 			Type:    rec.Engine.Type,
 			Version: rec.Engine.Version,

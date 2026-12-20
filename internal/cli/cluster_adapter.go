@@ -70,17 +70,22 @@ func clusterNodeServerFactory(env Env) cluster.NodeServerFactory {
 		if err != nil {
 			return nil, func() {}, err
 		}
-		return &cliClusterNodeClient{client: client}, cleanup, nil
+		return &cliClusterNodeClient{client: client, cpConn: ch.r, env: env}, cleanup, nil
 	}
 }
 
 type cliClusterNodeClient struct {
 	client *apiclient.Client
+	cpConn remote
+	env    Env
 }
 
 func (c *cliClusterNodeClient) ClusterSnapshot(ctx context.Context) (cluster.State, bool, error) {
 	snap, err := c.client.ClusterStateSnapshot(ctx)
 	if err != nil {
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
+			return cluster.State{}, false, nil
+		}
 		return cluster.State{}, false, err
 	}
 	st, ok := cluster.StateFromServer(snap.ClusterState, snap.NodeRecords, nil, model.ClusterState{}, nil)
@@ -129,6 +134,15 @@ func (c *cliClusterNodeClient) BootstrapCluster(ctx context.Context, ref string,
 			MemoryMiB:      cp.MemoryMiB,
 		}
 	}
+	if req.CheckLockOnly {
+		if err := c.client.BootstrapCluster(ctx, req); err != nil {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			return mapNodeAPIError("", err)
+		}
+		return nil
+	}
 	var err error
 	deadline := time.Now().Add(2 * time.Minute)
 	for {
@@ -160,7 +174,7 @@ func (c *cliClusterNodeClient) BootstrapCluster(ctx context.Context, ref string,
 	return mapNodeAPIError("", err)
 }
 
-func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, onProgress func(string, orchestrator.Progress)) error {
+func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, domain *cluster.PlannedDomainChange, onProgress func(string, orchestrator.Progress)) error {
 	var hashes map[string]string
 	if len(creds) > 0 {
 		hashes = make(map[string]string, len(creds))
@@ -173,71 +187,334 @@ func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired c
 		StorageSecretHashes: hashes,
 	})
 	if err != nil {
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
+			return cluster.ErrServerConfigUnsupported
+		}
 		return mapNodeAPIError("", err)
 	}
 	if plan.Empty {
 		return nil
 	}
-	op, _, err := c.client.ApplyCluster(ctx, server.ClusterApplyRequest{
+	var probe *sshDomainProbe
+	needProbeDomain := ""
+	var probeResolved []netip.Addr
+	if domain != nil && domain.To != "" && domain.To != domain.From {
+		needProbeDomain = domain.To
+		probeResolved = domain.Resolved
+	} else if plan.Domain != nil && plan.Domain.To != "" && plan.Domain.To != plan.Domain.From {
+		needProbeDomain = plan.Domain.To
+		if domain != nil && domain.To == plan.Domain.To {
+			probeResolved = domain.Resolved
+		}
+	}
+	if needProbeDomain != "" {
+		if len(probeResolved) == 0 {
+			var nodes []cluster.Node
+			if st, serr := c.client.ClusterStatus(ctx); serr == nil {
+				nodes = nodesFromStatus(st.Nodes, st.NodeRecords)
+			}
+			resolved, _, derr := cluster.LookupDomain(ctx, cliDNSResolver{env: c.env}, needProbeDomain, nodes, nil)
+			if derr != nil {
+				return derr
+			}
+			probeResolved = resolved
+		}
+		if len(probeResolved) == 0 {
+			return fmt.Errorf("console.%s doesn't resolve; create the wildcard DNS record and run again", needProbeDomain)
+		}
+		if c.cpConn == nil {
+			return errors.New("control plane SSH connection is unavailable for domain reachability verification")
+		}
+		probe = &sshDomainProbe{
+			cp:       cliClusterHost{r: c.cpConn},
+			host:     clusterdir.ConsoleHost(needProbeDomain),
+			resolved: probeResolved,
+		}
+	}
+	op, replayed, err := c.client.ApplyCluster(ctx, server.ClusterApplyRequest{
 		IdempotencyKey:          newIdempotencyKey(),
 		Source:                  model.AppSourceCLI,
 		Spec:                    server.ClusterDesiredSpecFromCluster(desired),
 		ExpectedClusterRevision: plan.ClusterRevision,
 		StorageCredentials:      creds,
+		WaitForDomainProbe:      probe != nil,
 	})
 	if err != nil {
 		return mapNodeAPIError("", err)
 	}
-	var opErr error
-	err = c.client.StreamOperationEvents(ctx, op.ID, 0, func(ev store.OperationEvent) error {
+	if replayed && op.Status != store.OpRunning {
+		probe = nil
+	}
+
+	var (
+		mu           sync.Mutex
+		probeStarted bool
+		probeDone    bool
+		probeCancel  context.CancelCauseFunc
+		probeWG      sync.WaitGroup
+		reportErr    error
+		opErr        error
+		streamCtx    = ctx
+		cancelStream context.CancelFunc
+		watchDone    chan struct{}
+	)
+	stopProbeLocked := func() {
+		probeDone = true
+		if probeCancel != nil {
+			probeCancel(errProbeDetached)
+			probeCancel = nil
+		}
+	}
+	if probe != nil {
+		streamCtx, cancelStream = context.WithCancel(context.WithoutCancel(ctx))
+		watchDone = make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-ctx.Done():
+				cause := context.Cause(ctx)
+				if cause == nil {
+					cause = context.Canceled
+				}
+				mu.Lock()
+				started := probeStarted
+				done := probeDone
+				pc := probeCancel
+				if !started {
+					probeDone = true
+				}
+				mu.Unlock()
+				if done {
+					cancelStream()
+					return
+				}
+				if started && pc != nil {
+					pc(cause)
+				} else {
+					repCtx, repCancel := context.WithTimeout(streamCtx, 15*time.Second)
+					rerr := reportDomainReadyWithRetry(repCtx, c.client, op.ID, server.DomainReadyRequest{
+						Ready: false,
+						Error: cause.Error(),
+					})
+					repCancel()
+					if rerr != nil {
+						mu.Lock()
+						if reportErr == nil {
+							reportErr = rerr
+						}
+						mu.Unlock()
+						cancelStream()
+						return
+					}
+				}
+				timer := time.NewTimer(45 * time.Second)
+				select {
+				case <-streamCtx.Done():
+					timer.Stop()
+				case <-timer.C:
+					cancelStream()
+				}
+			case <-streamCtx.Done():
+			}
+		}()
+	}
+	defer func() {
+		if cancelStream != nil {
+			cancelStream()
+		}
+		mu.Lock()
+		stopProbeLocked()
+		mu.Unlock()
+		probeWG.Wait()
+		if watchDone != nil {
+			<-watchDone
+		}
+	}()
+
+	err = c.client.StreamOperationEvents(streamCtx, op.ID, 0, func(ev store.OperationEvent) error {
 		switch ev.Type {
 		case "stage":
-			if onProgress == nil {
-				return nil
-			}
 			var st store.OperationStage
 			if json.Unmarshal([]byte(ev.PayloadJSON), &st) != nil {
 				return nil
 			}
-			if st.Name == "domain" && st.Status == "running" {
-				onProgress("domain", orchestrator.Progress{
-					Step: orchestrator.Applying,
-					Item: st.Target,
-				})
-			}
-		case "progress":
-			if onProgress == nil {
+			mu.Lock()
+			if st.Name == "domain_wait" {
+				if st.Status == "running" {
+					if onProgress != nil {
+						onProgress("domain", orchestrator.Progress{
+							Step:  orchestrator.WaitingForConsole,
+							Item:  st.Target,
+							State: "waiting for https://" + st.Target + "/console/login to answer",
+						})
+					}
+					if probe != nil && !probeStarted && !probeDone && ctx.Err() == nil {
+						probeStarted = true
+						pCtx, pCancel := context.WithCancelCause(ctx)
+						probeCancel = pCancel
+						probeHost := cmp.Or(st.Target, probe.host)
+						probeAddrs := probe.resolved
+						probeCP := probe.cp
+						probeWG.Add(1)
+						go func() {
+							defer probeWG.Done()
+							defer pCancel(nil)
+							var lastState string
+							probeErr := cluster.DefaultConsoleProbe().WaitForLogin(pCtx, probeCP, probeHost, probeAddrs, func(retryErr error) {
+								msg := retryErr.Error()
+								mu.Lock()
+								if onProgress != nil && !probeDone && msg != lastState {
+									lastState = msg
+									onProgress("domain", orchestrator.Progress{
+										Step:  orchestrator.WaitingForConsole,
+										Item:  probeHost,
+										State: msg,
+									})
+								}
+								mu.Unlock()
+							})
+							if errors.Is(context.Cause(pCtx), errProbeDetached) {
+								return
+							}
+							if probeErr == nil && ctx.Err() != nil {
+								probeErr = context.Cause(ctx)
+							}
+							mu.Lock()
+							if probeDone {
+								mu.Unlock()
+								return
+							}
+							probeDone = true
+							mu.Unlock()
+							req := server.DomainReadyRequest{Ready: probeErr == nil}
+							if probeErr != nil {
+								req.Error = probeErr.Error()
+							}
+							repCtx, repCancel := context.WithTimeout(streamCtx, 15*time.Second)
+							defer repCancel()
+							if rerr := reportDomainReadyWithRetry(repCtx, c.client, op.ID, req); rerr != nil {
+								mu.Lock()
+								if reportErr == nil {
+									reportErr = rerr
+								}
+								mu.Unlock()
+								if cancelStream != nil {
+									cancelStream()
+								}
+							}
+						}()
+					}
+				} else if st.Status == "done" || st.Status == "failed" {
+					stopProbeLocked()
+				}
+				mu.Unlock()
 				return nil
 			}
+			if onProgress != nil && st.Status == "running" {
+				switch st.Name {
+				case "domain":
+					onProgress("domain", orchestrator.Progress{
+						Step: orchestrator.Applying,
+						Item: st.Target,
+					})
+				case "domain_default_hosts":
+					onProgress("domain", orchestrator.Progress{
+						Step:  orchestrator.Applying,
+						Item:  st.Target,
+						State: "updating default app hosts",
+					})
+				case "domain_rollback":
+					onProgress("domain", orchestrator.Progress{
+						Step:  orchestrator.RollingBack,
+						Item:  st.Target,
+						State: "restoring previous console route",
+					})
+				case "domain_default_hosts_rollback":
+					onProgress("domain", orchestrator.Progress{
+						Step:  orchestrator.RollingBack,
+						Item:  st.Target,
+						State: "restoring previous default app hosts",
+					})
+				}
+			}
+			mu.Unlock()
+		case "progress":
 			var p server.ProgressEventPayload
 			if json.Unmarshal([]byte(ev.PayloadJSON), &p) != nil {
 				return nil
 			}
-			onProgress(p.Phase, orchestrator.Progress{
-				Step:    p.Step,
-				Item:    p.Item,
-				State:   p.State,
-				Outcome: p.Outcome,
-			})
+			mu.Lock()
+			if onProgress != nil {
+				onProgress(p.Phase, orchestrator.Progress{
+					Step:    p.Step,
+					Item:    p.Item,
+					State:   p.State,
+					Outcome: p.Outcome,
+				})
+			}
+			mu.Unlock()
+		case "done":
+			mu.Lock()
+			stopProbeLocked()
+			mu.Unlock()
 		case "error":
 			var payload struct {
 				Error string `json:"error"`
 			}
 			_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
+			mu.Lock()
+			stopProbeLocked()
 			opErr = errors.New(cmp.Or(payload.Error, "cluster operation failed"))
+			mu.Unlock()
 		case "interrupted":
 			var payload struct {
 				Error string `json:"error"`
 			}
 			_ = json.Unmarshal([]byte(ev.PayloadJSON), &payload)
+			mu.Lock()
+			stopProbeLocked()
 			opErr = errors.New(cmp.Or(payload.Error, "cluster operation was interrupted on the server"))
+			mu.Unlock()
 		}
 		return nil
 	})
+	if cancelStream != nil {
+		cancelStream()
+	}
+	mu.Lock()
+	stopProbeLocked()
+	mu.Unlock()
+	probeWG.Wait()
+	if watchDone != nil {
+		<-watchDone
+	}
+	mu.Lock()
+	curOpErr := opErr
+	repErr := reportErr
+	mu.Unlock()
+	if curOpErr != nil {
+		if ctx.Err() != nil {
+			cause := context.Cause(ctx)
+			if curOpErr.Error() == cause.Error() {
+				return cause
+			}
+			return errors.Join(cause, curOpErr)
+		}
+		return curOpErr
+	}
+	if repErr != nil {
+		if ctx.Err() != nil {
+			return errors.Join(context.Cause(ctx), repErr)
+		}
+		return repErr
+	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		return err
 	}
-	return opErr
+	return nil
 }
 
 func (c *cliClusterNodeClient) NodesOverview(ctx context.Context) (cluster.ServerNodesOverview, error) {

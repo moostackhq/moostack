@@ -188,23 +188,41 @@ func (m *Manager) RunBuild(ctx context.Context, req BuildRequest, onLog func(lin
 	useCache := req.Git.CacheEnabled() && limits.MaxConcurrency == 1 && len(arches) == 1
 
 	var (
-		parsedSpec  *model.AppSpec
-		cronFrom    map[string]string
-		perTarget   = make(map[string]map[string]string)
-		targetRepo  = make(map[string]string)
-		singleBuilt = make(map[string]string)
-		singleCron  = make(map[string]string)
+		parsedSpec      *model.AppSpec
+		cronFrom        map[string]string
+		hasCronFrom     bool
+		pinnedCommit    string
+		hasCommit       bool
+		expectedTargets map[string]bool
+		perTarget       = make(map[string]map[string]string)
+		targetRepo      = make(map[string]string)
+		singleBuilt     = make(map[string]string)
+		singleCron      = make(map[string]string)
 	)
+	if !req.AppFileMode {
+		expectedTargets = make(map[string]bool, len(req.Targets))
+		for _, t := range req.Targets {
+			if t.Kind == "cron" {
+				expectedTargets["cron:"+t.Name] = true
+			} else {
+				expectedTargets["container:"+t.Name] = true
+			}
+		}
+	}
 
 	for _, arch := range arches {
 		buildID := newBuildID()
 		pushToken, revoke := m.tokens.Mint(buildID, allowedRepos, allowedPrefix, defaultBuildTokenTTL)
 
+		jobGit := req.Git
+		if pinnedCommit != "" {
+			jobGit.Ref = pinnedCommit
+		}
 		spec := model.BuildJobSpec{
 			BuildID:          buildID,
 			AppRef:           req.AppRef,
 			Architecture:     arch,
-			Git:              req.Git,
+			Git:              jobGit,
 			Credentials:      req.Credentials,
 			Targets:          slices.Clone(req.Targets),
 			AppFileMode:      req.AppFileMode,
@@ -240,6 +258,27 @@ func (m *Manager) RunBuild(ctx context.Context, req BuildRequest, onLog func(lin
 		if !hasReport {
 			return BuildOutcome{}, fmt.Errorf("build %s completed without reporting built image references", buildID)
 		}
+		if len(arches) > 1 {
+			if report.Architecture != arch {
+				return BuildOutcome{}, fmt.Errorf("build %s reported architecture %q, expected %q", buildID, report.Architecture, arch)
+			}
+		} else if report.Architecture != "" && report.Architecture != arch {
+			return BuildOutcome{}, fmt.Errorf("build %s reported architecture %q, expected %q", buildID, report.Architecture, arch)
+		}
+		sha := strings.TrimSpace(report.CommitSHA)
+		if len(arches) > 1 {
+			if !isValidCommitSHA(sha) {
+				return BuildOutcome{}, fmt.Errorf("build %s reported invalid commit SHA %q", buildID, sha)
+			}
+		} else if sha != "" && !isValidCommitSHA(sha) {
+			return BuildOutcome{}, fmt.Errorf("build %s reported invalid commit SHA %q", buildID, sha)
+		}
+		if !hasCommit {
+			pinnedCommit = sha
+			hasCommit = true
+		} else if sha != pinnedCommit {
+			return BuildOutcome{}, fmt.Errorf("architecture %s built commit %q, expected pinned commit %q", arch, sha, pinnedCommit)
+		}
 
 		if report.Spec != nil {
 			cp := report.Spec.Normalize()
@@ -255,8 +294,26 @@ func (m *Manager) RunBuild(ctx context.Context, req BuildRequest, onLog func(lin
 				return BuildOutcome{}, fmt.Errorf("architecture %s reported app %s, expected %s", arch, cp.Ref(), parsedSpec.Ref())
 			}
 		}
-		if len(report.CronFrom) > 0 && len(cronFrom) == 0 {
-			cronFrom = maps.Clone(report.CronFrom)
+		if !hasCronFrom {
+			if len(report.CronFrom) > 0 {
+				cronFrom = maps.Clone(report.CronFrom)
+			}
+			hasCronFrom = true
+		} else if !maps.Equal(cronFrom, report.CronFrom) {
+			return BuildOutcome{}, fmt.Errorf("architecture %s reported different cron image bindings than earlier architecture", arch)
+		}
+
+		archTargets := make(map[string]bool, len(report.BuiltImages)+len(report.BuiltCron))
+		for k := range report.BuiltImages {
+			archTargets["container:"+k] = true
+		}
+		for k := range report.BuiltCron {
+			archTargets["cron:"+k] = true
+		}
+		if expectedTargets == nil {
+			expectedTargets = archTargets
+		} else if !maps.Equal(expectedTargets, archTargets) {
+			return BuildOutcome{}, fmt.Errorf("architecture %s built targets %v, expected %v", arch, slices.Sorted(maps.Keys(archTargets)), slices.Sorted(maps.Keys(expectedTargets)))
 		}
 
 		if len(arches) == 1 {
@@ -311,8 +368,18 @@ func (m *Manager) RunBuild(ctx context.Context, req BuildRequest, onLog func(lin
 			return BuildOutcome{}, errors.New("multi-architecture index assembly is not configured")
 		}
 		for _, tk := range slices.Sorted(maps.Keys(perTarget)) {
+			archDigests := perTarget[tk]
+			var missing []string
+			for _, arch := range arches {
+				if strings.TrimSpace(archDigests[arch]) == "" {
+					missing = append(missing, arch)
+				}
+			}
+			if len(missing) > 0 {
+				return BuildOutcome{}, fmt.Errorf("multi-arch build for %s is missing architecture(s): %s", tk, strings.Join(missing, ", "))
+			}
 			repo := targetRepo[tk]
-			indexDigest, err := m.assembler.AssembleIndex(ctx, repo, perTarget[tk])
+			indexDigest, err := m.assembler.AssembleIndex(ctx, repo, archDigests)
 			if err != nil {
 				return BuildOutcome{}, fmt.Errorf("assembling multi-arch image for %s: %w", tk, err)
 			}
@@ -336,6 +403,19 @@ func (m *Manager) RunBuild(ctx context.Context, req BuildRequest, onLog func(lin
 func validateBuiltRef(ref string, allowedRepos []string, allowedPrefix string) error {
 	_, _, err := splitBuiltRef(ref, allowedRepos, allowedPrefix)
 	return err
+}
+
+func isValidCommitSHA(sha string) bool {
+	if len(sha) != 40 && len(sha) != 64 {
+		return false
+	}
+	for i := 0; i < len(sha); i++ {
+		c := sha[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func splitBuiltRef(ref string, allowedRepos []string, allowedPrefix string) (repo, digestHex string, err error) {

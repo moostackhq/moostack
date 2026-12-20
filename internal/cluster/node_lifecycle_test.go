@@ -26,6 +26,8 @@ type fakeNodeServer struct {
 	state            cluster.State
 	hasState         bool
 	snapErr          error
+	bootstrapErr     error
+	applyErr         error
 	applySpec        clusterdir.Cluster
 	nodes            map[string]cluster.ServerNodeInfo
 	overviewErr      error
@@ -56,6 +58,9 @@ func (f *fakeNodeServer) BootstrapCluster(_ context.Context, _ string, engine cl
 	f.record("BootstrapCluster")
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.bootstrapErr != nil {
+		return f.bootstrapErr
+	}
 	f.hasState = true
 	if engine.Type != "" {
 		f.state.Engine = engine
@@ -87,12 +92,13 @@ func (f *fakeNodeServer) BootstrapCluster(_ context.Context, _ string, engine cl
 	return nil
 }
 
-func (f *fakeNodeServer) ApplyClusterConfig(_ context.Context, desired clusterdir.Cluster, _ map[string]map[string]string, _ func(string, orchestrator.Progress)) error {
+func (f *fakeNodeServer) ApplyClusterConfig(_ context.Context, desired clusterdir.Cluster, _ map[string]map[string]string, _ *cluster.PlannedDomainChange, _ func(string, orchestrator.Progress)) error {
 	f.record("ApplyClusterConfig")
 	f.mu.Lock()
+	err := f.applyErr
 	f.applySpec = desired
 	f.mu.Unlock()
-	return nil
+	return err
 }
 
 func (f *fakeNodeServer) record(call string) {
@@ -405,4 +411,154 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 	if _, err := rec.Apply(ctx, corruptPlan, nil); err == nil || !strings.Contains(err.Error(), "invalid pinned SSH host key") {
 		t.Fatalf("Apply(NodeRemove with corrupt SQLite HostKey) = %v, want fail-closed error", err)
 	}
+}
+
+func TestApplyFailsClosedAndLegacyFallback(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("BootstrapCluster failure skips MarkServerManaged", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		srv := &fakeNodeServer{bootstrapErr: errors.New("bootstrap rejected")}
+		rec, err := cluster.New(cluster.Deps{
+			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+				return &preflightOrch{Fake: h.orch}, nil
+			},
+			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
+			Operations:   h.ops,
+			Secrets:      h.secrets,
+			Registry:     h.reg,
+			ConsoleProbe: h.probe,
+			DNS:          h.dns,
+			Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+			NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+				return srv, func() {}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h1", PrivateAddress: netip.MustParseAddr("10.0.0.2")}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Apply(ctx, plan, nil); err == nil {
+			t.Fatal("Apply succeeded despite BootstrapCluster error, want error")
+		}
+		if got := h.ops.markedServerManaged.Load(); got != 0 {
+			t.Fatalf("MarkServerManaged called %d times despite BootstrapCluster failure, want 0", got)
+		}
+	})
+
+	t.Run("ClusterSnapshot error during cluster teardown fails closed instead of uninstalling workers", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+		rec, err := cluster.New(cluster.Deps{
+			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+				return &preflightOrch{Fake: h.orch}, nil
+			},
+			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
+			Operations:   h.ops,
+			Secrets:      h.secrets,
+			Registry:     h.reg,
+			ConsoleProbe: h.probe,
+			DNS:          h.dns,
+			Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+			NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+				return srv, func() {}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.rec = rec
+		h.bootstrapCP(t)
+		addPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Apply(ctx, addPlan, nil); err != nil {
+			t.Fatal(err)
+		}
+		d, err := clusterdir.Open(h.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RemoveDeclaredNode("node2"); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RemoveDeclaredNode("node1"); err != nil {
+			t.Fatal(err)
+		}
+		rmPlan, err := rec.Plan(ctx, h.dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.snapErr = errors.New("server snapshot unavailable")
+		if _, err := rec.Apply(ctx, rmPlan, nil); !errors.Is(err, srv.snapErr) {
+			t.Fatalf("Apply(teardown with ClusterSnapshot error) = %v, want %v", err, srv.snapErr)
+		}
+		nodesNow, _ := h.orch.Nodes(ctx)
+		if !slices.ContainsFunc(nodesNow, func(n model.NodeState) bool { return n.Name == "node1" }) ||
+			!slices.ContainsFunc(nodesNow, func(n model.NodeState) bool { return n.Name == "node2" }) {
+			t.Fatalf("nodes were removed despite ClusterSnapshot error during teardown: %+v", nodesNow)
+		}
+	})
+
+	t.Run("ErrServerConfigUnsupported from ApplyClusterConfig falls back to direct orchestrator config", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+		rec, err := cluster.New(cluster.Deps{
+			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+				return &preflightOrch{Fake: h.orch}, nil
+			},
+			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
+			Operations:   h.ops,
+			Secrets:      h.secrets,
+			Registry:     h.reg,
+			ConsoleProbe: h.probe,
+			DNS:          h.dns,
+			Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+			NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+				return srv, func() {}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.rec = rec
+		h.bootstrapCP(t)
+
+		srv.applyErr = cluster.ErrServerConfigUnsupported
+		d, err := clusterdir.Open(h.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetDomain("fallback.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if h.dns.records == nil {
+			h.dns.records = map[string][]netip.Addr{}
+		}
+		h.dns.records["console.fallback.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+		plan, err := rec.Plan(ctx, h.dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rec.Apply(ctx, plan, nil); err != nil {
+			t.Fatalf("Apply with ErrServerConfigUnsupported fallback = %v, want nil", err)
+		}
+		if got := h.orch.ConsoleHost(); got != "console.fallback.example.com" {
+			t.Fatalf("console host after direct fallback = %q, want console.fallback.example.com", got)
+		}
+	})
 }
