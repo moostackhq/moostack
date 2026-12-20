@@ -75,9 +75,10 @@ var resourceToKind = map[string]string{
 	"storageclasses":      "StorageClass",
 	"certificates":        "Certificate",
 	"ingressroutes":       "IngressRoute",
-	"middlewares":         "Middleware",
-	"tlsstores":           "TLSStore",
-	"networkpolicies":     "NetworkPolicy",
+	"middlewares":            "Middleware",
+	"tlsstores":              "TLSStore",
+	"networkpolicies":        "NetworkPolicy",
+	"persistentvolumeclaims": "PersistentVolumeClaim",
 }
 
 func parseMultiDocYAML(t *testing.T, raw string) []*unstructured.Unstructured {
@@ -131,6 +132,10 @@ func (v parsedVAP) covers(apiGroup, resource, op, nsScope string) bool {
 		}
 	case "moostack-system":
 		if nsScope != "moostack-system" {
+			return false
+		}
+	case "moostack-builds":
+		if nsScope != "moostack-builds" {
 			return false
 		}
 	case "non-system":
@@ -314,6 +319,8 @@ func TestRBACVAPCoverageParity(t *testing.T) {
 					pv.namespaceScope = "kube-system"
 				case strings.Contains(expr, "request.namespace == 'moostack-system'"):
 					pv.namespaceScope = "moostack-system"
+				case strings.Contains(expr, "request.namespace == 'moostack-builds'"):
+					pv.namespaceScope = "moostack-builds"
 				case strings.Contains(expr, "request.namespace != 'kube-system'") && strings.Contains(expr, "request.namespace != 'moostack-system'"):
 					pv.namespaceScope = "non-system"
 				case strings.Contains(expr, "request.namespace in ["):

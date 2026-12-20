@@ -5,10 +5,23 @@ USAGE:
    mooctl deploy [options] [environment]
 
 OPTIONS:
-   --remove          remove the app in the current directory from its cluster instead
-   --secrets string  secret store for app secrets (<path> or cluster:<project>/<environment>/<app>) (env: MOOCTL_SECRETS)
-   --yes, -y         apply the plan without asking for confirmation
-   --help, -h        show help
+   --remove              remove the app in the current directory from its cluster instead
+   --secrets string      secret store for app secrets (<path> or cluster:<project>/<environment>/<app>) (env: MOOCTL_SECRETS)
+   --git string          deploy from a Git repository URL using an ephemeral in-cluster builder
+   --ref string          Git branch, tag, or commit to build (with --git)
+   --subpath string      subdirectory within the Git repository (with --git)
+   --build string        build mode with --git: appfile, dockerfile, or railpack (default: "appfile")
+   --dockerfile string   relative Dockerfile path when --build dockerfile
+   --git-token string    HTTPS access token for private Git repos (env: MOOCTL_GIT_TOKEN)
+   --git-user string     HTTPS username for private Git repos (with --git-token)
+   --git-ssh-key string  path to SSH private key file for private Git repos (with --git)
+   --no-cache            disable persistent build cache volume for this in-cluster build
+   --project string      app project name (with --git and --build dockerfile|railpack)
+   --name string         app name (with --git and --build dockerfile|railpack)
+   --port int            container HTTP port (with --git and --build dockerfile|railpack) (default: 0)
+   --default-host        expose on the cluster default host (with --git and --build dockerfile|railpack)
+   --yes, -y             apply the plan without asking for confirmation
+   --help, -h            show help
 
 GLOBAL OPTIONS:
    --cluster string, -c string  the cluster ref, name or prefix/name; without it, the active cluster

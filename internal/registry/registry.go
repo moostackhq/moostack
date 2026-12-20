@@ -143,6 +143,70 @@ func Tag(ctx context.Context, host, repo, digest, tag string, dial Dial, tlsCfg 
 	return nil
 }
 
+// AssembleIndex builds and pushes an OCI image index referencing existing
+// single-architecture manifests in repo (keyed by arch -> sha256 hex digest)
+// and tags it with the resulting index digest hex.
+func AssembleIndex(ctx context.Context, host, repo string, archDigests map[string]string, dial Dial, tlsCfg TLS) (string, error) {
+	tr, closeIdle, err := httpTransport(dial, tlsCfg)
+	if err != nil {
+		return "", fmt.Errorf("assembling index in the cluster's registry at %s: %w", host, err)
+	}
+	defer closeIdle()
+	return AssembleIndexWithTransport(ctx, host, repo, archDigests, tr)
+}
+
+func AssembleIndexWithTransport(ctx context.Context, host, repo string, archDigests map[string]string, tr http.RoundTripper) (string, error) {
+	if tr == nil {
+		return "", errors.New("registry transport is required")
+	}
+	if len(archDigests) == 0 {
+		return "", errors.New("at least one architecture digest is required")
+	}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(tr)}
+	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
+	arches := make([]string, 0, len(archDigests))
+	for arch := range archDigests {
+		arches = append(arches, arch)
+	}
+	slices.Sort(arches)
+	for _, arch := range arches {
+		digestHex := strings.TrimPrefix(archDigests[arch], "sha256:")
+		ref, err := name.NewDigest(host + "/" + repo + "@sha256:" + digestHex)
+		if err != nil {
+			return "", fmt.Errorf("invalid manifest digest for %s: %w", arch, err)
+		}
+		img, err := remote.Image(ref, opts...)
+		if err != nil {
+			// If the pushed artifact is already a single-arch OCI index, unwrap the matching image.
+			remoteIdx, ierr := remote.Index(ref, opts...)
+			if ierr != nil {
+				return "", fmt.Errorf("reading linux/%s manifest: %w", arch, err)
+			}
+			img, err = findImage(remoteIdx, arch)
+			if err != nil {
+				return "", fmt.Errorf("unwrapping linux/%s image from index: %w", arch, err)
+			}
+		}
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{
+			Add:        img,
+			Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: arch}},
+		})
+	}
+	digest, err := idx.Digest()
+	if err != nil {
+		return "", err
+	}
+	tag := digest.Hex
+	tagRef, err := name.NewTag(host + "/" + repo + ":" + tag)
+	if err != nil {
+		return "", err
+	}
+	if err := remote.WriteIndex(tagRef, idx, opts...); err != nil {
+		return "", fmt.Errorf("writing multi-arch index to %s: %w", host, err)
+	}
+	return tag, nil
+}
+
 type Dial func(ctx context.Context, addr string) (net.Conn, error)
 
 var (

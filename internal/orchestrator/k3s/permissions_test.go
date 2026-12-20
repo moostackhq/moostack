@@ -15,6 +15,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -736,5 +737,227 @@ func TestDay0VAPAdmissionSecurityAndCrashRecoveryOnRealK3s(t *testing.T) {
 	}
 	if _, err := admin.RbacV1().RoleBindings(migNS).Get(ctx, "moostack-server-exec", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("legacy RoleBinding/moostack-server-exec still present (err=%v)", err)
+	}
+}
+
+func TestBuildWorkloadsVAPAdmissionOnRealK3s(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+
+	_, srvClient := serverServiceAccountConfig(t, ctx)
+
+	validSpec := model.BuildJobSpec{
+		BuildID:          "bld-vaptest1",
+		AppRef:           model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+		Architecture:     "amd64",
+		Git:              model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Ref: "main", Mode: model.GitBuildRailpack, AuthKind: model.GitAuthToken},
+		Credentials:      &model.GitCredentials{Kind: model.GitAuthToken, Username: "x-access-token", Token: "tok"},
+		Targets:          []model.BuildTarget{{Name: "web", Kind: "container", Repository: "acme/prod/shop/web", Mode: model.GitBuildRailpack}},
+		RegistryEndpoint: "http://server.moostack-system.svc.cluster.local:8081",
+		PushToken:        "ms_bld_tok",
+		MemoryLimitMiB:   768,
+		GoMemLimit:       "256MiB",
+		MaxParallelism:   1,
+		UseCache:         true,
+		ServerImage:      "ghcr.io/moostackhq/server:v0.1.0",
+		BuildkitImage:    "moby/buildkit:v0.35.2-rootless",
+		GitImage:         "alpine/git:v2.49.1",
+		PrepImage:        "alpine:3.21",
+		RailpackVersion:  "v0.46.1",
+		RailpackFrontend: "ghcr.io/railwayapp/railpack-frontend:v0.46.1",
+	}
+	validJob, err := k3s.BuildJobObject(validSpec)
+	if err != nil {
+		t.Fatalf("BuildJobObject: %v", err)
+	}
+
+	if _, err := srvClient.CoreV1().Secrets("moostack-builds").Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "push-token-bld-vaptest1"},
+		StringData: map[string]string{"token": "ms_bld_tok"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("expected valid push-token Secret to be admitted: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = admin.CoreV1().Secrets("moostack-builds").Delete(context.Background(), "push-token-bld-vaptest1", metav1.DeleteOptions{})
+	})
+	if err := srvClient.CoreV1().Secrets("moostack-builds").Delete(ctx, "push-token-bld-vaptest1", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("expected valid push-token Secret DELETE to be admitted: %v", err)
+	}
+
+	if _, err := srvClient.BatchV1().Jobs("moostack-builds").Create(ctx, validJob, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("expected valid build Job to be admitted by moostack-server-build-workloads VAP: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = admin.BatchV1().Jobs("moostack-builds").Delete(context.Background(), validJob.Name, metav1.DeleteOptions{})
+	})
+	if err := srvClient.BatchV1().Jobs("moostack-builds").Delete(ctx, validJob.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("expected valid build Job DELETE to be admitted: %v", err)
+	}
+
+	privJob := validJob.DeepCopy()
+	privJob.Name = "build-priv-bad"
+	for i := range privJob.Spec.Template.Spec.InitContainers {
+		if privJob.Spec.Template.Spec.InitContainers[i].Name == "buildkit" {
+			privJob.Spec.Template.Spec.InitContainers[i].SecurityContext.Privileged = ptr.To(true)
+		}
+	}
+	if _, err := srvClient.BatchV1().Jobs("moostack-builds").Create(ctx, privJob, metav1.CreateOptions{}); err == nil {
+		t.Error("privileged build Job was unexpectedly admitted")
+	}
+
+	leakJob := validJob.DeepCopy()
+	leakJob.Name = "build-leak-bad"
+	for i := range leakJob.Spec.Template.Spec.InitContainers {
+		if leakJob.Spec.Template.Spec.InitContainers[i].Name == "buildkit" {
+			leakJob.Spec.Template.Spec.InitContainers[i].VolumeMounts = append(
+				leakJob.Spec.Template.Spec.InitContainers[i].VolumeMounts,
+				corev1.VolumeMount{Name: "push-token", MountPath: "/run/leak", ReadOnly: true},
+			)
+		}
+	}
+	if _, err := srvClient.BatchV1().Jobs("moostack-builds").Create(ctx, leakJob, metav1.CreateOptions{}); err == nil {
+		t.Error("build Job mounting push-token into buildkit was unexpectedly admitted")
+	}
+
+	renamedSecJob := validJob.DeepCopy()
+	renamedSecJob.Name = "build-renamed-sec-bad"
+	renamedSecJob.Spec.Template.Spec.Volumes = append(renamedSecJob.Spec.Template.Spec.Volumes, corev1.Volume{
+		Name:         "v",
+		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "push-token-bld-vaptest1"}},
+	})
+	for i := range renamedSecJob.Spec.Template.Spec.InitContainers {
+		if renamedSecJob.Spec.Template.Spec.InitContainers[i].Name == "buildkit" {
+			renamedSecJob.Spec.Template.Spec.InitContainers[i].VolumeMounts = append(
+				renamedSecJob.Spec.Template.Spec.InitContainers[i].VolumeMounts,
+				corev1.VolumeMount{Name: "v", MountPath: "/run/leak", ReadOnly: true},
+			)
+		}
+	}
+	if _, err := srvClient.BatchV1().Jobs("moostack-builds").Create(ctx, renamedSecJob, metav1.CreateOptions{}); err == nil {
+		t.Error("build Job with renamed Secret volume was unexpectedly admitted")
+	}
+
+	envSecJob := validJob.DeepCopy()
+	envSecJob.Name = "build-envsec-bad"
+	for i := range envSecJob.Spec.Template.Spec.InitContainers {
+		if envSecJob.Spec.Template.Spec.InitContainers[i].Name == "buildkit" {
+			envSecJob.Spec.Template.Spec.InitContainers[i].Env = append(
+				envSecJob.Spec.Template.Spec.InitContainers[i].Env,
+				corev1.EnvVar{
+					Name: "LEAK",
+					ValueFrom: &corev1.EnvVarSource{
+						SecretKeyRef: &corev1.SecretKeySelector{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "push-token-bld-vaptest1"},
+							Key:                  "token",
+						},
+					},
+				},
+			)
+		}
+	}
+	if _, err := srvClient.BatchV1().Jobs("moostack-builds").Create(ctx, envSecJob, metav1.CreateOptions{}); err == nil {
+		t.Error("build Job with secretKeyRef env was unexpectedly admitted")
+	}
+
+	capJob := validJob.DeepCopy()
+	capJob.Name = "build-cap-bad"
+	for i := range capJob.Spec.Template.Spec.InitContainers {
+		if capJob.Spec.Template.Spec.InitContainers[i].Name == "buildkit" {
+			capJob.Spec.Template.Spec.InitContainers[i].SecurityContext.Capabilities = &corev1.Capabilities{
+				Add: []corev1.Capability{"SYS_ADMIN"},
+			}
+		}
+	}
+	if _, err := srvClient.BatchV1().Jobs("moostack-builds").Create(ctx, capJob, metav1.CreateOptions{}); err == nil {
+		t.Error("buildkit Job adding SYS_ADMIN capability was unexpectedly admitted")
+	}
+
+	badImgJob := validJob.DeepCopy()
+	badImgJob.Name = "build-img-bad"
+	badImgJob.Spec.Template.Spec.InitContainers[0].Image = "evil.example.com/miner:latest"
+	if _, err := srvClient.BatchV1().Jobs("moostack-builds").Create(ctx, badImgJob, metav1.CreateOptions{}); err == nil {
+		t.Error("build Job with unpinned image was unexpectedly admitted")
+	}
+
+	noMemJob := validJob.DeepCopy()
+	noMemJob.Name = "build-nomem-bad"
+	for i := range noMemJob.Spec.Template.Spec.InitContainers {
+		if noMemJob.Spec.Template.Spec.InitContainers[i].Name == "buildkit" {
+			noMemJob.Spec.Template.Spec.InitContainers[i].Resources = corev1.ResourceRequirements{}
+		}
+	}
+	if _, err := srvClient.BatchV1().Jobs("moostack-builds").Create(ctx, noMemJob, metav1.CreateOptions{}); err == nil {
+		t.Error("build Job without buildkit memory limit was unexpectedly admitted")
+	}
+
+	if _, err := srvClient.CoreV1().Secrets("moostack-builds").Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "arbitrary-secret"},
+	}, metav1.CreateOptions{}); err == nil {
+		t.Error("arbitrary Secret in moostack-builds was unexpectedly admitted")
+	}
+
+	badSC := "hetzner"
+	if _, err := srvClient.CoreV1().PersistentVolumeClaims("moostack-builds").Create(ctx, &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "buildkit-cache"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: &badSC,
+			Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+		},
+	}, metav1.CreateOptions{}); err == nil {
+		t.Error("PVC with non-local-path StorageClass in moostack-builds was unexpectedly admitted")
+	}
+
+	seededNP := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "builder-egress", Namespace: "moostack-builds"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			Egress: []networkingv1.NetworkPolicyEgressRule{
+				{
+					To: []networkingv1.NetworkPolicyPeer{{
+						NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}},
+					}},
+					Ports: []networkingv1.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolUDP)}},
+				},
+				{
+					To: []networkingv1.NetworkPolicyPeer{{
+						NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "moostack-system"}},
+					}},
+					Ports: []networkingv1.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolTCP)}},
+				},
+				{
+					To: []networkingv1.NetworkPolicyPeer{{
+						IPBlock: &networkingv1.IPBlock{
+							CIDR:   "0.0.0.0/0",
+							Except: []string{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16", "10.0.1.2/32"},
+						},
+					}},
+					Ports: []networkingv1.NetworkPolicyPort{{Protocol: ptr.To(corev1.ProtocolTCP)}},
+				},
+			},
+		},
+	}
+	npObj, err := admin.NetworkingV1().NetworkPolicies("moostack-builds").Create(ctx, seededNP, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("seeding builder-egress NetworkPolicy: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = admin.NetworkingV1().NetworkPolicies("moostack-builds").Delete(context.Background(), "builder-egress", metav1.DeleteOptions{})
+	})
+
+	goodNP := npObj.DeepCopy()
+	goodNP.Spec.Egress[2].To[0].IPBlock.Except = append(goodNP.Spec.Egress[2].To[0].IPBlock.Except, "10.0.1.3/32")
+	npObj, err = srvClient.NetworkingV1().NetworkPolicies("moostack-builds").Update(ctx, goodNP, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatalf("expected valid builder-egress node-IP UPDATE to be admitted: %v", err)
+	}
+
+	badNP := npObj.DeepCopy()
+	badNP.Spec.Egress = append(badNP.Spec.Egress, networkingv1.NetworkPolicyEgressRule{
+		To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.42.0.0/16"}}},
+	})
+	if _, uerr := srvClient.NetworkingV1().NetworkPolicies("moostack-builds").Update(ctx, badNP, metav1.UpdateOptions{}); uerr == nil {
+		t.Error("NetworkPolicy/builder-egress UPDATE appending extra egress rule was unexpectedly admitted")
 	}
 }

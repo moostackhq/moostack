@@ -9,6 +9,14 @@
 <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
 <h1 class="text-2xl font-bold">{{.App.Name}}</h1>
 <div class="flex flex-wrap gap-2">
+{{- if .Git}}
+<form method="post" action="{{.RebuildHref}}" class="inline-flex gap-1 items-center">
+<input type="hidden" name="cluster_revision" value="{{.ClusterRevision}}">
+<input type="hidden" name="app_revision" value="{{.AppRevision}}">
+<input name="git_ref" value="{{.Git.Ref}}" placeholder="branch/tag/sha" class="input input-bordered input-sm w-32 font-mono">
+<button type="submit" class="btn btn-sm btn-secondary">Rebuild from Git</button>
+</form>
+{{- end}}
 {{- if gt .AppRevision 0}}
 <a href="{{.EditHref}}" class="btn btn-sm btn-primary">Edit</a>
 <a href="{{.SecretsHref}}" class="btn btn-sm btn-neutral">Secrets</a>
@@ -41,6 +49,9 @@
 {{- end}}
 {{- if .SecretKeys}}
 <tr><th scope="row">Secrets</th><td>{{- range $i, $k := .SecretKeys}}{{if $i}}, {{end}}<span class="font-mono text-sm">{{$k}}</span> <span class="text-base-content/60">••••••••</span>{{- end}}</td></tr>
+{{- end}}
+{{- if .Git}}
+<tr><th scope="row">Git source</th><td><span class="font-mono text-sm">{{.Git.URL}}</span>{{if .Git.Ref}} @ <code>{{.Git.Ref}}</code>{{end}} ({{.Git.Mode}}{{if .Git.Subpath}}, subpath <code>{{.Git.Subpath}}</code>{{end}})</td></tr>
 {{- end}}
 {{- if .PullCredentials}}
 <tr><th scope="row">Pull credentials</th><td>{{- range $i, $p := .PullCredentials}}{{if $i}}, {{end}}<span class="font-mono text-sm">{{$p.Server}}</span> ({{$p.Username}}){{- end}}</td></tr>

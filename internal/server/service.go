@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/builder"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/operations"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -55,6 +56,7 @@ type Cluster interface {
 	RenderWorkerJoinPayload(n model.Node, bundle model.JoinBundle) (model.WorkerJoinPayload, error)
 	NodeUninstallCommand() string
 	ServerTLSCA(ctx context.Context) (string, error)
+	RunBuildJob(ctx context.Context, spec model.BuildJobSpec, onLog func(line string)) (model.BuildJobResult, error)
 }
 
 type ServiceOption func(*Service)
@@ -65,17 +67,25 @@ func WithRegistry(reg RegistryClient) ServiceOption {
 	}
 }
 
+func WithBuilderEndpoint(fn func() string) ServiceOption {
+	return func(s *Service) {
+		s.builderEndpoint = fn
+	}
+}
+
 // Service operates apps, reads cluster state, streams app logs and exec
 // sessions, and manages cluster metadata.
 type Service struct {
-	cluster        Cluster
-	store          store.Store
-	ops            *operations.Manager
-	bootID         string
-	registry       RegistryClient
-	joinMu         sync.Mutex
-	joinOpMu       sync.Mutex
-	ephemeralJoins map[string]ephemeralJoin
+	cluster         Cluster
+	store           store.Store
+	ops             *operations.Manager
+	bootID          string
+	registry        RegistryClient
+	builder         *builder.Manager
+	builderEndpoint func() string
+	joinMu          sync.Mutex
+	joinOpMu        sync.Mutex
+	ephemeralJoins  map[string]ephemeralJoin
 }
 
 var _ orchestrator.Reader = (*Service)(nil)
@@ -101,7 +111,28 @@ func NewServiceWithOptions(cluster Cluster, st store.Store, bootID string, opts 
 			opt(s)
 		}
 	}
+	var assembler builder.IndexAssembler
+	if a, ok := s.registry.(builder.IndexAssembler); ok {
+		assembler = a
+	}
+	s.builder = builder.NewManager(cluster, builder.NewTokenStore(), assembler)
 	return s
+}
+
+func (s *Service) BuilderTokens() *builder.TokenStore {
+	if s.builder == nil {
+		return nil
+	}
+	return s.builder.Tokens()
+}
+
+func (s *Service) resolveBuilderEndpoint() string {
+	if s.builderEndpoint != nil {
+		if ep := s.builderEndpoint(); ep != "" {
+			return ep
+		}
+	}
+	return ""
 }
 
 func (s *Service) Registry() RegistryClient {

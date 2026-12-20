@@ -127,6 +127,12 @@ func (f *fakeCluster) RenderWorkerJoinPayload(model.Node, model.JoinBundle) (mod
 	return model.WorkerJoinPayload{}, nil
 }
 func (f *fakeCluster) NodeUninstallCommand() string { return "sudo agent-uninstall.sh" }
+func (f *fakeCluster) ServerImage(context.Context) (string, error) {
+	return "ghcr.io/moostackhq/server:v0.1.0", nil
+}
+func (f *fakeCluster) RunBuildJob(context.Context, model.BuildJobSpec, func(string)) (model.BuildJobResult, error) {
+	return model.BuildJobResult{}, nil
+}
 func (f *fakeCluster) ServerTLSCA(context.Context) (string, error) {
 	return "", nil
 }

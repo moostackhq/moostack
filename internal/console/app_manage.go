@@ -3,6 +3,7 @@ package console
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -75,6 +76,7 @@ type operationPage struct {
 	RefreshSeconds int
 	BackHref       string
 	BackLabel      string
+	BuildLogs      []string
 }
 
 func (c *Console) requireAppManager(w http.ResponseWriter, r *http.Request) bool {
@@ -364,7 +366,8 @@ func (c *Console) handleAppSecrets(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		secrets = map[string]string{key: val}
-		if !specReferencesSecret(spec, key) {
+		isGitCred := key == model.GitCredentialSecretKey || (spec.Git != nil && spec.Git.AuthSecretKey != "" && key == spec.Git.AuthSecretKey)
+		if !isGitCred && !specReferencesSecret(spec, key) {
 			target := strings.TrimSpace(r.FormValue("container"))
 			if len(spec.Containers) > 0 {
 				idx := 0
@@ -509,14 +512,35 @@ func (c *Console) handleOperation(w http.ResponseWriter, r *http.Request) {
 		parentCrumb = breadcrumb{Label: "Nodes", Href: "/console/nodes"}
 		backHref = "/console/nodes"
 		backLabel = "Back to Nodes"
-	} else if op.Kind == "app.apply" && op.Status == store.OpSucceeded {
+	} else if (op.Kind == "app.apply" || op.Kind == "app.git_deploy") && op.Status == store.OpSucceeded {
 		for _, st := range op.Stages {
 			parts := strings.Split(st.Target, "/")
-			if len(parts) == 3 {
+			if len(parts) == 3 && model.CheckName(parts[0]) == nil && model.CheckName(parts[1]) == nil && model.CheckName(parts[2]) == nil {
 				backHref = appHref(parts[0], parts[1], parts[2])
 				backLabel = "View " + parts[2]
 				break
 			}
+		}
+	}
+	var buildLogs []string
+	if op.Status != store.OpRunning && op.Kind == "app.git_deploy" && c.cluster != nil {
+		if ch, unsub, serr := c.cluster.SubscribeOperation(ctx, id, 0); serr == nil {
+			const maxPersistedBuildLogs = 1000
+			for ev := range ch {
+				if ev.Type != "build_log" {
+					continue
+				}
+				var p struct {
+					Line string `json:"line"`
+				}
+				if json.Unmarshal([]byte(ev.PayloadJSON), &p) == nil && p.Line != "" {
+					buildLogs = append(buildLogs, p.Line)
+					if len(buildLogs) > maxPersistedBuildLogs {
+						buildLogs = buildLogs[len(buildLogs)-maxPersistedBuildLogs:]
+					}
+				}
+			}
+			unsub()
 		}
 	}
 	render(w, http.StatusOK, "operation.html", operationPage{
@@ -534,6 +558,7 @@ func (c *Console) handleOperation(w http.ResponseWriter, r *http.Request) {
 		RefreshSeconds: refresh,
 		BackHref:       backHref,
 		BackLabel:      backLabel,
+		BuildLogs:      buildLogs,
 	})
 }
 
@@ -925,6 +950,10 @@ func buildAppSpecFromForm(form appFormValues, pullPassword, rawSecrets string, e
 		}
 		if len(existing.Secrets) > 0 {
 			spec.Secrets = maps.Clone(existing.Secrets)
+		}
+		if existing.Git != nil {
+			gitCopy := *existing.Git
+			spec.Git = &gitCopy
 		}
 	} else {
 		spec.Containers[0] = ctr

@@ -43,7 +43,9 @@
 </tbody>
 </table>
 </div>
-<div id="op-live-log" class="text-sm font-mono space-y-1 text-base-content/80"></div>
+<div id="op-live-log" class="text-sm font-mono space-y-1 text-base-content/80">
+{{- range .BuildLogs}}<div>{{.}}</div>{{end -}}
+</div>
 </div>
 </div>
 <a href="{{.BackHref}}" class="btn btn-primary btn-sm">{{.BackLabel}}</a>

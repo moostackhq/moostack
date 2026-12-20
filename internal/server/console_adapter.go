@@ -18,8 +18,9 @@ type consoleAppManager struct {
 }
 
 var (
-	_ console.ClusterManager = (*consoleAppManager)(nil)
-	_ console.NodeManager    = (*consoleAppManager)(nil)
+	_ console.ClusterManager    = (*consoleAppManager)(nil)
+	_ console.NodeManager       = (*consoleAppManager)(nil)
+	_ console.GitBuilderManager = (*consoleAppManager)(nil)
 )
 
 func (m *consoleAppManager) ClusterRuntime(ctx context.Context) (console.ClusterRuntimeInfo, error) {
@@ -88,6 +89,29 @@ func (m *consoleAppManager) GetOperation(ctx context.Context, id string) (store.
 
 func (m *consoleAppManager) SubscribeOperation(ctx context.Context, id string, afterSeq int64) (<-chan store.OperationEvent, func(), error) {
 	return m.svc.SubscribeOperation(ctx, id, afterSeq)
+}
+
+func (m *consoleAppManager) GitDeploy(ctx context.Context, in console.GitDeployInput) (store.Operation, error) {
+	op, _, err := m.svc.GitDeploy(ctx, GitDeployRequest{
+		Git:                     in.Git,
+		GitSecret:               in.GitSecret,
+		Spec:                    in.Spec,
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: in.ClusterRevision,
+		Secrets:                 in.Secrets,
+	})
+	return op, err
+}
+
+func (m *consoleAppManager) RebuildApp(ctx context.Context, ref model.AppRef, gitRef, gitSecret string, clusterRev, appRev *int64) (store.Operation, error) {
+	op, _, err := m.svc.RebuildApp(ctx, ref, RebuildAppRequest{
+		Ref:                     gitRef,
+		GitSecret:               gitSecret,
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: clusterRev,
+		ExpectedAppRevision:     appRev,
+	})
+	return op, err
 }
 
 func (m *consoleAppManager) ClusterSnapshot(ctx context.Context) (console.ClusterSnapshotView, error) {

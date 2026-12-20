@@ -395,7 +395,14 @@ func (s *Service) PlanApp(ctx context.Context, req AppPlanRequest) (AppPlanRespo
 			missingSecrets = append(missingSecrets, k)
 		}
 	}
+	gitCredKey := ""
+	if normSpec.Git != nil && normSpec.Git.AuthKind != model.GitAuthNone {
+		gitCredKey = cmp.Or(normSpec.Git.AuthSecretKey, model.GitCredentialSecretKey)
+	}
 	for _, k := range slices.Sorted(maps.Keys(serverHashes)) {
+		if k == gitCredKey && !deleteSet[k] {
+			continue
+		}
 		if !referencedSet[k] || (deleteSet[k] && req.SecretHashes[k] == "") {
 			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRemoved})
 		}
@@ -565,143 +572,172 @@ func (s *Service) ApplyApp(ctx context.Context, req AppApplyRequest) (store.Oper
 			}
 		}
 
-		resolvedApp, referencedKeys, err := appfile.ResolveSpec(effectiveSpec, appfile.ResolveInput{
-			Domain:            info.domain,
-			DefaultStorage:    info.defaultStorage,
-			DefaultVolumeSize: defaultVolumeSizeFn(info),
-			Secrets:           mergedSecrets,
-		})
-		if err != nil {
+		return s.deployAndRecordApp(opCtx, h, info, effectiveSpec, mergedSecrets, req.Source, expectedAppRev, true)
+	})
+}
+
+func (s *Service) deployAndRecordApp(
+	opCtx context.Context,
+	h *operations.Handle,
+	info clusterRuntimeInfo,
+	effectiveSpec model.AppSpec,
+	mergedSecrets map[string]string,
+	source model.AppSource,
+	expectedAppRev int64,
+	checkpointCheck bool,
+) error {
+	ref := effectiveSpec.Ref()
+	failCheck := func() {
+		if checkpointCheck {
 			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
-			return err
 		}
-		for _, vs := range resolvedApp.VolumeSpecs {
-			backend := cmp.Or(vs.Storage, info.defaultStorage, "local")
-			if !slices.Contains(info.storageBackends, backend) {
-				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
-				return fmt.Errorf("volumes: %s: storage: storage backend %q is not enabled on this cluster (configured: %s)", vs.Name, backend, strings.Join(info.storageBackends, ", "))
+	}
+
+	resolvedApp, referencedKeys, err := appfile.ResolveSpec(effectiveSpec, appfile.ResolveInput{
+		Domain:            info.domain,
+		DefaultStorage:    info.defaultStorage,
+		DefaultVolumeSize: defaultVolumeSizeFn(info),
+		Secrets:           mergedSecrets,
+	})
+	if err != nil {
+		failCheck()
+		return err
+	}
+	for _, vs := range resolvedApp.VolumeSpecs {
+		backend := cmp.Or(vs.Storage, info.defaultStorage, "local")
+		if !slices.Contains(info.storageBackends, backend) {
+			failCheck()
+			return fmt.Errorf("volumes: %s: storage: storage backend %q is not enabled on this cluster (configured: %s)", vs.Name, backend, strings.Join(info.storageBackends, ", "))
+		}
+	}
+	builtImages := collectClusterRegistryImages(ref, resolvedApp)
+	if len(builtImages) > 0 && s.registry == nil {
+		failCheck()
+		return errors.New("cluster image registry is not configured on Moostack server")
+	}
+	if err := s.cluster.Check(resolvedApp); err != nil {
+		failCheck()
+		return appfile.FormatError(err)
+	}
+	if err := s.cluster.CheckOnCluster(opCtx, resolvedApp); err != nil {
+		failCheck()
+		return appfile.FormatError(err)
+	}
+	if checkpointCheck {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "done", Checkpointed: true})
+	}
+
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "running"})
+	err = s.cluster.Deploy(opCtx, resolvedApp, func(p orchestrator.Progress) {
+		_ = h.Emit(opCtx, "progress", ProgressEventPayload{
+			Phase:   "deploy",
+			Step:    p.Step,
+			Item:    p.Item,
+			State:   p.State,
+			Outcome: p.Outcome,
+		})
+	})
+	if err != nil {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "failed"})
+		return appfile.FormatError(err)
+	}
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "done", Checkpointed: true})
+
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "running"})
+	finalSecrets := make(map[string]string, len(referencedKeys)+1)
+	finalHashes := make(map[string]string, len(referencedKeys)+1)
+	for _, k := range referencedKeys {
+		v := mergedSecrets[k]
+		finalSecrets[k] = v
+		finalHashes[k] = model.SecretValueHash(v)
+	}
+	if effectiveSpec.Git != nil && effectiveSpec.Git.AuthKind != model.GitAuthNone {
+		credKey := cmp.Or(effectiveSpec.Git.AuthSecretKey, model.GitCredentialSecretKey)
+		if v, ok := mergedSecrets[credKey]; ok && v != "" {
+			finalSecrets[credKey] = v
+			finalHashes[credKey] = model.SecretValueHash(v)
+		}
+	}
+	if err := s.cluster.PutAppSecrets(opCtx, ref, finalSecrets); err != nil {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "failed"})
+		return err
+	}
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "done", Checkpointed: true})
+
+	if len(builtImages) > 0 {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "running"})
+		for _, img := range builtImages {
+			repo, digest, ok := strings.Cut(strings.TrimPrefix(img, registry.Name+"/"), "@sha256:")
+			if !ok {
+				continue
+			}
+			if err := s.registry.TagLive(opCtx, repo, digest); err != nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "failed"})
+				return err
 			}
 		}
-		builtImages := collectClusterRegistryImages(ref, resolvedApp)
-		if len(builtImages) > 0 && s.registry == nil {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
-			return errors.New("cluster image registry is not configured on Moostack server")
-		}
-		if err := s.cluster.Check(resolvedApp); err != nil {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
-			return appfile.FormatError(err)
-		}
-		if err := s.cluster.CheckOnCluster(opCtx, resolvedApp); err != nil {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
-			return appfile.FormatError(err)
-		}
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "done", Checkpointed: true})
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "done", Checkpointed: true})
+	}
 
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "running"})
-		err = s.cluster.Deploy(opCtx, resolvedApp, func(p orchestrator.Progress) {
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "running"})
+	now := time.Now().UTC()
+	saved, err := s.store.PutApp(opCtx, store.AppRecord{
+		Ref:          ref,
+		Spec:         effectiveSpec,
+		SecretHashes: finalHashes,
+		Source:       source,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}, expectedAppRev)
+	if err != nil {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "failed"})
+		return err
+	}
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "done", Checkpointed: true})
+
+	var certWarnings []CertificateWarning
+	hosts := resolvedApp.Hosts()
+	if len(hosts) > 0 {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "running"})
+		certErr := s.cluster.Certificate(opCtx, ref, hosts, func(p orchestrator.Progress) {
 			_ = h.Emit(opCtx, "progress", ProgressEventPayload{
-				Phase:   "deploy",
+				Phase:   "certificates",
 				Step:    p.Step,
 				Item:    p.Item,
 				State:   p.State,
 				Outcome: p.Outcome,
 			})
 		})
-		if err != nil {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "failed"})
-			return appfile.FormatError(err)
+		if certErr != nil && opCtx.Err() != nil {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "failed"})
+			return context.Cause(opCtx)
 		}
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "done", Checkpointed: true})
-
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "running"})
-		finalSecrets := make(map[string]string, len(referencedKeys))
-		finalHashes := make(map[string]string, len(referencedKeys))
-		for _, k := range referencedKeys {
-			v := mergedSecrets[k]
-			finalSecrets[k] = v
-			finalHashes[k] = model.SecretValueHash(v)
-		}
-		if err := s.cluster.PutAppSecrets(opCtx, ref, finalSecrets); err != nil {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "failed"})
-			return err
-		}
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "done", Checkpointed: true})
-
-		if len(builtImages) > 0 {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "running"})
-			for _, img := range builtImages {
-				repo, digest, ok := strings.Cut(strings.TrimPrefix(img, registry.Name+"/"), "@sha256:")
-				if !ok {
-					continue
-				}
-				if err := s.registry.TagLive(opCtx, repo, digest); err != nil {
-					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "failed"})
-					return err
-				}
-			}
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "done", Checkpointed: true})
-		}
-
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "running"})
-		now := time.Now().UTC()
-		saved, err := s.store.PutApp(opCtx, store.AppRecord{
-			Ref:          ref,
-			Spec:         effectiveSpec,
-			SecretHashes: finalHashes,
-			Source:       req.Source,
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		}, expectedAppRev)
-		if err != nil {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "failed"})
-			return err
-		}
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "done", Checkpointed: true})
-
-		var certWarnings []CertificateWarning
-		hosts := resolvedApp.Hosts()
-		if len(hosts) > 0 {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "running"})
-			certErr := s.cluster.Certificate(opCtx, ref, hosts, func(p orchestrator.Progress) {
-				_ = h.Emit(opCtx, "progress", ProgressEventPayload{
-					Phase:   "certificates",
-					Step:    p.Step,
-					Item:    p.Item,
-					State:   p.State,
-					Outcome: p.Outcome,
-				})
-			})
-			if certErr != nil && opCtx.Err() != nil {
-				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "failed"})
-				return context.Cause(opCtx)
-			}
-			why := map[string]string{}
-			var noCert *orchestrator.NoCertificateError
-			if errors.As(certErr, &noCert) {
-				why = noCert.Why
-			} else if certErr != nil {
-				for _, host := range hosts {
-					why[host] = certErr.Error()
-				}
-			}
+		why := map[string]string{}
+		var noCert *orchestrator.NoCertificateError
+		if errors.As(certErr, &noCert) {
+			why = noCert.Why
+		} else if certErr != nil {
 			for _, host := range hosts {
-				if reason, bad := why[host]; bad {
-					w := CertificateWarning{Host: host, Reason: reason}
-					certWarnings = append(certWarnings, w)
-					_ = h.Emit(opCtx, "warning", w)
-				}
+				why[host] = certErr.Error()
 			}
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "done", Checkpointed: true})
 		}
+		for _, host := range hosts {
+			if reason, bad := why[host]; bad {
+				w := CertificateWarning{Host: host, Reason: reason}
+				certWarnings = append(certWarnings, w)
+				_ = h.Emit(opCtx, "warning", w)
+			}
+		}
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "certificates", Target: ref.String(), Status: "done", Checkpointed: true})
+	}
 
-		return h.Emit(opCtx, "result", AppApplyResult{
-			App:                 ref,
-			AppRevision:         saved.Revision,
-			ClusterRevision:     info.clusterRevision,
-			Images:              builtImages,
-			Hosts:               hosts,
-			CertificateWarnings: certWarnings,
-		})
+	return h.Emit(opCtx, "result", AppApplyResult{
+		App:                 ref,
+		AppRevision:         saved.Revision,
+		ClusterRevision:     info.clusterRevision,
+		Images:              builtImages,
+		Hosts:               hosts,
+		CertificateWarnings: certWarnings,
 	})
 }
 

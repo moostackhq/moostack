@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+{{template "head" .Title}}
+<body>
+{{template "shell-top" .}}
+<main class="mx-auto max-w-3xl p-4 sm:p-6">
+{{template "breadcrumbs" .Breadcrumbs}}
+<h1 class="text-2xl font-bold mb-4">{{.Title}}</h1>
+{{- if .Error}}
+<p role="alert" class="alert alert-error mb-4">{{.Error}}</p>
+{{- end}}
+<form method="post" action="{{.ActionHref}}" class="space-y-6">
+<input type="hidden" name="cluster_revision" value="{{.Form.ClusterRevision}}">
+
+<fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-3">
+<legend class="fieldset-legend text-base font-semibold">Git repository</legend>
+<label class="form-control"><span class="label-text mb-1">Repository URL</span><input name="git_url" value="{{.Form.GitURL}}" required class="input input-bordered w-full font-mono" placeholder="https://github.com/org/repo.git"></label>
+<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+<label class="form-control"><span class="label-text mb-1">Branch, tag, or commit (optional)</span><input name="git_ref" value="{{.Form.GitRef}}" class="input input-bordered w-full font-mono" placeholder="main"></label>
+<label class="form-control"><span class="label-text mb-1">Subdirectory (optional)</span><input name="git_subpath" value="{{.Form.GitSubpath}}" class="input input-bordered w-full font-mono" placeholder="services/api"></label>
+<label class="form-control"><span class="label-text mb-1">Build mode</span>
+<select name="git_mode" class="select select-bordered w-full">
+<option value="appfile"{{if eq .Form.GitMode "appfile"}} selected{{end}}>Read app.yaml from repo</option>
+<option value="dockerfile"{{if or (eq .Form.GitMode "dockerfile") (eq .Form.GitMode "file")}} selected{{end}}>Dockerfile</option>
+<option value="railpack"{{if eq .Form.GitMode "railpack"}} selected{{end}}>Railpack (zero-config)</option>
+</select>
+</label>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+<label class="form-control"><span class="label-text mb-1">Dockerfile path (Dockerfile mode, optional)</span><input name="git_dockerfile" value="{{.Form.GitDockerfile}}" class="input input-bordered w-full font-mono" placeholder="Dockerfile"></label>
+<label class="form-control"><span class="label-text mb-1">Environment overlay (app.yaml mode, optional)</span><input name="git_env_overlay" value="{{.Form.GitEnvOverlay}}" class="input input-bordered w-full font-mono" placeholder="prod"></label>
+</div>
+<label class="label cursor-pointer justify-start gap-2">
+<input type="checkbox" name="git_use_cache" value="on" class="checkbox checkbox-sm"{{if .Form.GitUseCache}} checked{{end}}>
+<span class="label-text">Use persistent build cache volume on this node</span>
+</label>
+</fieldset>
+
+<fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-3">
+<legend class="fieldset-legend text-base font-semibold">Private repository authentication (optional, write-only)</legend>
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+<label class="form-control"><span class="label-text mb-1">Authentication method</span>
+<select name="git_auth_kind" class="select select-bordered w-full">
+<option value=""{{if eq .Form.GitAuthKind ""}} selected{{end}}>None (public repository)</option>
+<option value="token"{{if eq .Form.GitAuthKind "token"}} selected{{end}}>HTTPS Personal Access Token</option>
+<option value="ssh"{{if eq .Form.GitAuthKind "ssh"}} selected{{end}}>SSH Deploy Key</option>
+</select>
+</label>
+<label class="form-control"><span class="label-text mb-1">HTTPS username (optional)</span><input name="git_auth_user" value="{{.Form.GitAuthUser}}" class="input input-bordered w-full font-mono" placeholder="x-access-token"></label>
+</div>
+<label class="form-control"><span class="label-text mb-1">Access token or SSH private key (stored in cluster secret; never shown again)</span>
+<textarea name="git_secret" rows="3" autocomplete="off" class="textarea textarea-bordered w-full font-mono text-sm" placeholder="ghp_... or -----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+</label>
+</fieldset>
+
+<fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-3">
+<legend class="fieldset-legend text-base font-semibold">App configuration (required for Dockerfile / Railpack mode; optional for app.yaml mode)</legend>
+<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+<label class="form-control"><span class="label-text mb-1">Project</span><input name="project" value="{{.Form.Project}}" class="input input-bordered w-full" placeholder="acme"></label>
+<label class="form-control"><span class="label-text mb-1">Environment</span><input name="environment" value="{{.Form.Environment}}" class="input input-bordered w-full" placeholder="prod"></label>
+<label class="form-control"><span class="label-text mb-1">App name</span><input name="name" value="{{.Form.Name}}" class="input input-bordered w-full" placeholder="shop"></label>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+<label class="form-control"><span class="label-text mb-1">Container name</span><input name="container_name" value="{{.Form.ContainerName}}" class="input input-bordered w-full"></label>
+<label class="form-control"><span class="label-text mb-1">Port</span><input name="port" value="{{.Form.Port}}" class="input input-bordered w-full" placeholder="8080"></label>
+<label class="form-control"><span class="label-text mb-1">Replicas</span><input name="replicas" value="{{.Form.Replicas}}" class="input input-bordered w-full"></label>
+<label class="form-control"><span class="label-text mb-1">Healthcheck path</span><input name="healthcheck_path" value="{{.Form.HealthcheckPath}}" class="input input-bordered w-full" placeholder="/health"></label>
+</div>
+<div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+<label class="form-control"><span class="label-text mb-1">Route mode</span>
+<select name="route_mode" class="select select-bordered w-full">
+<option value="none"{{if eq .Form.RouteMode "none"}} selected{{end}}>None (internal only)</option>
+<option value="default"{{if eq .Form.RouteMode "default"}} selected{{end}}>Default host{{if .Domain}} (*.{{.Domain}}){{end}}</option>
+<option value="custom"{{if eq .Form.RouteMode "custom"}} selected{{end}}>Custom host</option>
+</select>
+</label>
+<label class="form-control"><span class="label-text mb-1">Route name</span><input name="route_name" value="{{.Form.RouteName}}" class="input input-bordered w-full"></label>
+<label class="form-control"><span class="label-text mb-1">Custom host</span><input name="route_host" value="{{.Form.RouteHost}}" class="input input-bordered w-full" placeholder="app.example.com"></label>
+</div>
+<label class="form-control"><span class="label-text mb-1">Environment variables (KEY=VALUE per line; reference secrets as ${secrets.KEY})</span>
+<textarea name="env" rows="3" class="textarea textarea-bordered w-full font-mono text-sm" placeholder="LOG_LEVEL=info">{{.Form.Env}}</textarea>
+</label>
+<label class="form-control"><span class="label-text mb-1">Initial secrets (write-only, KEY=VALUE per line)</span>
+<textarea name="secrets" rows="3" class="textarea textarea-bordered w-full font-mono text-sm" placeholder="DB_URL=postgres://..."></textarea>
+</label>
+</fieldset>
+
+<div class="flex gap-3">
+<button type="submit" class="btn btn-primary">Build and deploy</button>
+<a href="{{.CancelHref}}" class="btn btn-ghost">Cancel</a>
+</div>
+</form>
+</main>
+</body>
+</html>

@@ -157,11 +157,25 @@ var files embed.FS
 
 var templates = template.Must(template.ParseFS(files, "templates/*.html"))
 
+type GitDeployInput struct {
+	Git             model.GitSourceSpec
+	GitSecret       string
+	Spec            *model.AppSpec
+	ClusterRevision *int64
+	Secrets         map[string]string
+}
+
+type GitBuilderManager interface {
+	GitDeploy(ctx context.Context, in GitDeployInput) (store.Operation, error)
+	RebuildApp(ctx context.Context, ref model.AppRef, gitRef, gitSecret string, clusterRev, appRev *int64) (store.Operation, error)
+}
+
 type Console struct {
 	orchestrator  orchestrator.Reader
 	auth          *auth.Service
 	authenticator auth.Authenticator
 	apps          AppManager
+	gitBuilder    GitBuilderManager
 	cluster       ClusterManager
 	nodes         NodeManager
 	tokens        *tokens
@@ -195,7 +209,11 @@ func newConsole(o orchestrator.Reader, a *auth.Service, apps AppManager) *Consol
 	if nm, ok := apps.(NodeManager); ok {
 		nodeMgr = nm
 	}
-	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, apps: apps, cluster: clusterMgr, nodes: nodeMgr, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
+	var gitMgr GitBuilderManager
+	if gm, ok := apps.(GitBuilderManager); ok {
+		gitMgr = gm
+	}
+	c := &Console{orchestrator: o, auth: a, authenticator: authenticator, apps: apps, gitBuilder: gitMgr, cluster: clusterMgr, nodes: nodeMgr, tokens: newTokens(), sessions: newSessions(), mux: http.NewServeMux()}
 	c.mux.Handle("GET /console", http.RedirectHandler("/console/", http.StatusPermanentRedirect))
 	c.mux.HandleFunc("GET /console/{$}", c.handleProjects)
 	c.mux.HandleFunc("GET /console/cluster", c.handleClusterPage)
@@ -203,6 +221,8 @@ func newConsole(o orchestrator.Reader, a *auth.Service, apps AppManager) *Consol
 	c.mux.HandleFunc("GET /console/cluster/export", c.handleClusterExport)
 	c.mux.HandleFunc("GET /console/apps/new", c.handleAppNewPage)
 	c.mux.HandleFunc("POST /console/apps/new", c.handleAppNew)
+	c.mux.HandleFunc("GET /console/apps/new/git", c.handleAppGitNewPage)
+	c.mux.HandleFunc("POST /console/apps/new/git", c.handleAppGitNew)
 	c.mux.HandleFunc("GET /console/projects/{project}", c.handleProject)
 	c.mux.HandleFunc("GET /console/projects/{project}/{environment}", c.handleEnvironment)
 	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}", c.handleApp)
@@ -211,6 +231,7 @@ func newConsole(o orchestrator.Reader, a *auth.Service, apps AppManager) *Consol
 	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}/secrets", c.handleAppSecretsPage)
 	c.mux.HandleFunc("POST /console/projects/{project}/{environment}/{app}/secrets", c.handleAppSecrets)
 	c.mux.HandleFunc("GET /console/projects/{project}/{environment}/{app}/export", c.handleAppExport)
+	c.mux.HandleFunc("POST /console/projects/{project}/{environment}/{app}/rebuild", c.handleAppRebuild)
 	c.mux.HandleFunc("POST /console/projects/{project}/{environment}/{app}/remove", c.handleAppRemove)
 	c.mux.HandleFunc("GET /console/operations/{id}", c.handleOperation)
 	c.mux.HandleFunc("GET /console/operations/{id}/events", c.handleOperationEvents)

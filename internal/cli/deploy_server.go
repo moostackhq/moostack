@@ -826,10 +826,24 @@ func streamDeployOperation(ctx context.Context, client *apiclient.Client, opID, 
 		currentPhase string
 		orchTell     func(orchestrator.Progress)
 		orchEnd      func(error)
+		buildStep    *tui.Step
+		buildOut     io.Writer
 		opErr        error
 		deployed     bool
 		checkDone    bool
 	)
+	finishBuild := func(err error) {
+		if buildStep == nil {
+			return
+		}
+		if err == nil {
+			buildStep.Done()
+		} else {
+			failOrInterruptStep(ctx, buildStep)
+		}
+		buildStep = nil
+		buildOut = nil
+	}
 	finishCheck := func(err error) {
 		if checkStep == nil || checkDone {
 			return
@@ -840,6 +854,14 @@ func streamDeployOperation(ctx context.Context, client *apiclient.Client, opID, 
 		} else {
 			failOrInterruptStep(ctx, checkStep)
 		}
+	}
+	ensureBuildStep := func() io.Writer {
+		if buildStep == nil {
+			finishCheck(nil)
+			buildStep = r.Step(fmt.Sprintf("Building %s from Git", tui.Clean(appName)))
+			buildOut = buildStep.Output()
+		}
+		return buildOut
 	}
 	labelForPhase := func(phase string) func(orchestrator.Step) string {
 		if phase == "certificates" {
@@ -869,8 +891,15 @@ func streamDeployOperation(ctx context.Context, client *apiclient.Client, opID, 
 
 	err := client.StreamOperationEvents(ctx, opID, 0, func(ev store.OperationEvent) error {
 		switch ev.Type {
+		case "build_log":
+			var b server.BuildLogEventPayload
+			if json.Unmarshal([]byte(ev.PayloadJSON), &b) == nil && b.Line != "" {
+				w := ensureBuildStep()
+				_, _ = fmt.Fprintln(w, tui.Clean(b.Line))
+			}
 		case "progress":
 			finishCheck(nil)
+			finishBuild(nil)
 			var p server.ProgressEventPayload
 			if json.Unmarshal([]byte(ev.PayloadJSON), &p) != nil {
 				return nil
@@ -895,6 +924,15 @@ func streamDeployOperation(ctx context.Context, client *apiclient.Client, opID, 
 				if st.Name == "check" && st.Status == "done" {
 					finishCheck(nil)
 				}
+				if st.Name == "build" && st.Status == "running" {
+					_ = ensureBuildStep()
+				}
+				if st.Name == "build" && st.Status == "done" {
+					finishBuild(nil)
+				}
+				if st.Name == "build" && st.Status == "failed" {
+					finishBuild(errors.New("build failed"))
+				}
 				if st.Name == "deploy" && st.Status == "done" {
 					endPhase(nil)
 				}
@@ -916,6 +954,7 @@ func streamDeployOperation(ctx context.Context, client *apiclient.Client, opID, 
 			}
 		case "done":
 			finishCheck(nil)
+			finishBuild(nil)
 			deployed = true
 			endPhase(nil)
 		case "error":
@@ -926,20 +965,24 @@ func streamDeployOperation(ctx context.Context, client *apiclient.Client, opID, 
 			msg := cmp.Or(payload.Error, "app deploy failed")
 			opErr = errors.New(msg)
 			finishCheck(opErr)
+			finishBuild(opErr)
 			endPhase(opErr)
 		case "interrupted":
 			opErr = errors.New("operation was interrupted")
 			finishCheck(opErr)
+			finishBuild(opErr)
 			endPhase(opErr)
 		}
 		return nil
 	})
 	if err != nil {
 		finishCheck(err)
+		finishBuild(err)
 		endPhase(err)
 		return deployed, err
 	}
 	finishCheck(opErr)
+	finishBuild(opErr)
 	return deployed, opErr
 }
 

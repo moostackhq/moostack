@@ -126,8 +126,10 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("GET /api/v1/apps", s.requireAuth(s.handleApps))
 	apiMux.HandleFunc("POST /api/v1/apps/plan", s.requireAuth(s.handleAppPlan))
 	apiMux.HandleFunc("POST /api/v1/apps/apply", s.requireAuth(s.handleAppApply))
+	apiMux.HandleFunc("POST /api/v1/apps/git/deploy", s.requireAuth(s.handleAppGitDeploy))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}", s.requireAuth(s.handleAppDetail))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/export", s.requireAuth(s.handleAppExport))
+	apiMux.HandleFunc("POST /api/v1/apps/{project}/{env}/{app}/rebuild", s.requireAuth(s.handleAppRebuild))
 	apiMux.HandleFunc("POST /api/v1/apps/{project}/{env}/{app}/remove/plan", s.requireAuth(s.handleAppRemovePlan))
 	apiMux.HandleFunc("DELETE /api/v1/apps/{project}/{env}/{app}", s.requireAuth(s.handleAppRemove))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/logs", s.requireAuth(s.handleAppLogs))
@@ -154,6 +156,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) Serve(ctx context.Context, web, tokenSocket net.Listener) error {
+	return s.ServeWithBuilder(ctx, web, nil, tokenSocket)
+}
+
+func (s *Server) ServeWithBuilder(ctx context.Context, web, builderListener, tokenSocket net.Listener) error {
 	srvCtx, cancelSrv := context.WithCancel(ctx)
 	defer cancelSrv()
 
@@ -164,6 +170,24 @@ func (s *Server) Serve(ctx context.Context, web, tokenSocket net.Listener) error
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+	}
+	var builderSrv *http.Server
+	if builderListener != nil {
+		builderSrv = &http.Server{
+			Handler:           s.BuilderHandler(),
+			BaseContext:       func(net.Listener) context.Context { return srvCtx },
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       registryProxyDeadline,
+			WriteTimeout:      registryProxyDeadline,
+			IdleTimeout:       2 * time.Minute,
+		}
+		s.tokenServer.Add(1)
+		go func() {
+			defer s.tokenServer.Done()
+			if err := builderSrv.Serve(builderListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.WarnContext(srvCtx, "builder proxy server stopped", "err", err)
+			}
+		}()
 	}
 	if tokenSocket != nil {
 		s.tokenServer.Add(1)
@@ -213,6 +237,11 @@ func (s *Server) Serve(ctx context.Context, web, tokenSocket net.Listener) error
 	}()
 	if httpSrv.Shutdown(shutdown) != nil {
 		_ = httpSrv.Close()
+	}
+	if builderSrv != nil {
+		if builderSrv.Shutdown(shutdown) != nil {
+			_ = builderSrv.Close()
+		}
 	}
 
 	drained := make(chan struct{})

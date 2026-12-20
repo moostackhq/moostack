@@ -26,6 +26,7 @@ type Reader interface {
 
 type Capabilities struct {
 	MetricsServer    bool
+	InClusterBuilds  bool
 	StorageProviders []model.StorageProviderSpec
 }
 
@@ -77,6 +78,8 @@ type Orchestrator interface {
 	BackfillAppExecAccess(ctx context.Context) error
 	ServeConsoleAt(ctx context.Context, host string) error
 	ServeDefaultHostsUnder(ctx context.Context, domain string) error
+
+	RunBuildJob(ctx context.Context, spec model.BuildJobSpec, onLog func(line string)) (model.BuildJobResult, error)
 }
 
 var ErrNoApp = errors.New("no such app")

@@ -23,9 +23,11 @@ type appPage struct {
 	Source          string
 	SecretKeys      []string
 	PullCredentials []model.PullCredentialSpec
+	Git             *model.GitSourceSpec
 	EditHref        string
 	SecretsHref     string
 	ExportHref      string
+	RebuildHref     string
 	RemoveHref      string
 }
 
@@ -142,6 +144,7 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 		page.EditHref = base + "/edit"
 		page.SecretsHref = base + "/secrets"
 		page.ExportHref = base + "/export"
+		page.RebuildHref = base + "/rebuild"
 		page.RemoveHref = base + "/remove"
 		page.ClusterRevision = rt.ClusterRevision
 		if recErr == nil {
@@ -149,6 +152,7 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 			page.Source = string(rec.Source)
 			page.SecretKeys = slices.Sorted(maps.Keys(rec.SecretHashes))
 			page.PullCredentials = rec.Spec.PullCredentials
+			page.Git = rec.Spec.Git
 		}
 	}
 	render(w, http.StatusOK, "app.html", page)

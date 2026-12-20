@@ -29,6 +29,7 @@ var apiServices = schema.GroupVersionResource{Group: "apiregistration.k8s.io", V
 func (b *Backend) Capabilities() orchestrator.Capabilities {
 	return orchestrator.Capabilities{
 		MetricsServer:    true,
+		InClusterBuilds:  true,
 		StorageProviders: b.storageProviderSpecs(),
 	}
 }

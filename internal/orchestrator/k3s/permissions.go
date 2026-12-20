@@ -19,6 +19,7 @@ const (
 	vapSystemObjects       = "moostack-server-system-objects"
 	vapNoSystemExec        = "moostack-server-no-system-exec"
 	vapAppWorkloads        = "moostack-server-app-workloads"
+	vapBuildWorkloads      = "moostack-server-build-workloads"
 )
 
 func day0VAPNames() []string {
@@ -32,6 +33,7 @@ func day0VAPNames() []string {
 		vapSystemObjects,
 		vapNoSystemExec,
 		vapAppWorkloads,
+		vapBuildWorkloads,
 	}
 }
 
@@ -444,6 +446,79 @@ func serverSelfRBACObjects() []*unstructured.Unstructured {
 	}
 }
 
+func serverBuildsRBACObjects() []*unstructured.Unstructured {
+	return []*unstructured.Unstructured{
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "Role",
+			"metadata": map[string]any{
+				"name":      serverBuildsRoleName,
+				"namespace": buildsNamespace,
+				"labels":    systemLabels(partBuilds),
+			},
+			"rules": []any{
+				map[string]any{
+					"apiGroups": []any{"batch"},
+					"resources": []any{"jobs"},
+					"verbs":     []any{"get", "list", "watch", "create", "delete"},
+				},
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"pods"},
+					"verbs":     []any{"get", "list", "watch"},
+				},
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"pods/log"},
+					"verbs":     []any{"get"},
+				},
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"configmaps"},
+					"verbs":     []any{"get", "create", "update", "patch", "delete"},
+				},
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"secrets"},
+					"verbs":     []any{"create", "delete"},
+				},
+				map[string]any{
+					"apiGroups": []any{""},
+					"resources": []any{"persistentvolumeclaims"},
+					"verbs":     []any{"get", "create", "delete"},
+				},
+				map[string]any{
+					"apiGroups":     []any{"networking.k8s.io"},
+					"resources":     []any{"networkpolicies"},
+					"resourceNames": []any{buildNetworkPolicyName},
+					"verbs":         []any{"get", "update", "patch"},
+				},
+			},
+		}},
+		{Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "RoleBinding",
+			"metadata": map[string]any{
+				"name":      serverBuildsRoleName,
+				"namespace": buildsNamespace,
+				"labels":    systemLabels(partBuilds),
+			},
+			"roleRef": map[string]any{
+				"apiGroup": "rbac.authorization.k8s.io",
+				"kind":     "Role",
+				"name":     serverBuildsRoleName,
+			},
+			"subjects": []any{
+				map[string]any{
+					"kind":      "ServiceAccount",
+					"name":      consoleName,
+					"namespace": systemNamespace,
+				},
+			},
+		}},
+	}
+}
+
 func vapPair(name string, matchConditions, resourceRules, variables, validations []any) []*unstructured.Unstructured {
 	spec := map[string]any{
 		"failurePolicy":   "Fail",
@@ -490,7 +565,7 @@ func serverMatchCondition() map[string]any {
 
 func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 	var out []*unstructured.Unstructured
-	reservedNS := celStringList([]string{defaultNamespace, kubeSystemNamespace, "kube-public", "kube-node-lease", certManagerNamespace, systemNamespace})
+	reservedNS := celStringList([]string{defaultNamespace, kubeSystemNamespace, "kube-public", "kube-node-lease", certManagerNamespace, systemNamespace, buildsNamespace})
 
 	out = append(out, vapPair(
 		vapNamespaces,
@@ -506,7 +581,7 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 		nil,
 		[]any{
 			map[string]any{
-				"expression": fmt.Sprintf("request.operation == 'DELETE' || (!(object.metadata.name in %s) && !object.metadata.name.startsWith('kube-') && !object.metadata.name.startsWith('%s-'))", reservedNS, systemNamespace),
+				"expression": fmt.Sprintf("request.operation == 'DELETE' || (!(object.metadata.name in %s) && !object.metadata.name.startsWith('kube-') && !object.metadata.name.startsWith('%s-') && !object.metadata.name.startsWith('%s-'))", reservedNS, systemNamespace, buildsNamespace),
 				"message":    "moostack server cannot create or modify reserved system namespaces",
 			},
 			map[string]any{
@@ -708,6 +783,7 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 						"(!(variables.targetObj.metadata.namespace in %s) && "+
 						"!variables.targetObj.metadata.namespace.startsWith('kube-') && "+
 						"!variables.targetObj.metadata.namespace.startsWith('%s-') && "+
+						"!variables.targetObj.metadata.namespace.startsWith('%s-') && "+
 						"has(namespaceObject.metadata.labels) && "+
 						"('%s' in namespaceObject.metadata.labels) && "+
 						"namespaceObject.metadata.labels['%s'] != '' && "+
@@ -719,7 +795,7 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 						"(variables.targetObj.metadata.name == '%s' && variables.targetObj.roleRef.name == '%s') || "+
 						"(request.operation == 'DELETE' && variables.targetObj.metadata.name == '%s' && variables.targetObj.roleRef.name == '%s')))))",
 					metricsServerAuthReaderRole, extensionAPIServerAuthReader, metricsServerName,
-					reservedNS, systemNamespace,
+					reservedNS, systemNamespace, buildsNamespace,
 					appLabel, appLabel,
 					psaEnforceLabel, psaEnforceLabel,
 					systemNamespace, consoleName,
@@ -963,7 +1039,7 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 			serverMatchCondition(),
 			map[string]any{
 				"name":       "system-namespaces",
-				"expression": fmt.Sprintf("request.namespace in %s || request.namespace.startsWith('kube-') || request.namespace.startsWith('%s-')", reservedNS, systemNamespace),
+				"expression": fmt.Sprintf("request.namespace in %s || request.namespace.startsWith('kube-') || request.namespace.startsWith('%s-') || request.namespace.startsWith('%s-')", reservedNS, systemNamespace, buildsNamespace),
 			},
 		},
 		[]any{
@@ -984,7 +1060,7 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 			serverMatchCondition(),
 			map[string]any{
 				"name":       "non-system-namespaces",
-				"expression": fmt.Sprintf("request.namespace != 'kube-system' && request.namespace != '%s'", systemNamespace),
+				"expression": fmt.Sprintf("request.namespace != 'kube-system' && request.namespace != '%s' && request.namespace != '%s'", systemNamespace, buildsNamespace),
 			},
 		},
 		[]any{
@@ -1010,6 +1086,98 @@ func vapObjects(perms []storageDay0Permissions) []*unstructured.Unstructured {
 			map[string]any{
 				"expression": "variables.podSpec.containers.all(c, !c.?securityContext.?privileged.orValue(false)) && variables.podSpec.?initContainers.orValue([]).all(c, !c.?securityContext.?privileged.orValue(false))",
 				"message":    "app workloads cannot run privileged containers",
+			},
+		},
+	)...)
+
+	serverImgRegex := `^(ghcr\\.io/moostackhq/server:(v[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?|edge-[0-9a-f]+)|moostack\\.local/moostack-system/server)(@sha256:[0-9a-f]{64})?$`
+	out = append(out, vapPair(
+		vapBuildWorkloads,
+		[]any{
+			serverMatchCondition(),
+			map[string]any{"name": "only-moostack-builds", "expression": fmt.Sprintf("request.namespace == '%s'", buildsNamespace)},
+		},
+		[]any{
+			map[string]any{"apiGroups": []any{"batch"}, "apiVersions": []any{"*"}, "operations": []any{"CREATE", "UPDATE", "DELETE"}, "resources": []any{"jobs"}},
+			map[string]any{"apiGroups": []any{""}, "apiVersions": []any{"*"}, "operations": []any{"CREATE", "UPDATE", "DELETE"}, "resources": []any{"secrets", "configmaps", "persistentvolumeclaims"}},
+			map[string]any{"apiGroups": []any{"networking.k8s.io"}, "apiVersions": []any{"*"}, "operations": []any{"CREATE", "UPDATE", "DELETE"}, "resources": []any{"networkpolicies"}},
+		},
+		[]any{
+			map[string]any{"name": "targetObj", "expression": "request.operation == 'DELETE' ? oldObject : object"},
+		},
+		[]any{
+			map[string]any{
+				"expression": "variables.targetObj.kind != 'Job' || variables.targetObj.metadata.name.matches('^build-[a-z0-9-]+$')",
+				"message":    "moostack server may only manage or delete build-* Jobs in moostack-builds",
+			},
+			map[string]any{
+				"expression": fmt.Sprintf(`request.operation == 'DELETE' || object.kind != 'Job' || (`+
+					`object.spec.?backoffLimit.orValue(1) == 0 && `+
+					`object.spec.template.spec.?automountServiceAccountToken.orValue(true) == false && `+
+					`!object.spec.template.spec.?hostPID.orValue(false) && `+
+					`!object.spec.template.spec.?hostNetwork.orValue(false) && `+
+					`!object.spec.template.spec.?hostIPC.orValue(false) && `+
+					`!object.spec.template.spec.?shareProcessNamespace.orValue(false) && `+
+					`size(object.spec.template.spec.?ephemeralContainers.orValue([])) == 0 && `+
+					`object.spec.template.spec.?volumes.orValue([]).all(v, !has(v.hostPath) && !has(v.projected) && (`+
+					`has(v.emptyDir) || `+
+					`(has(v.configMap) && v.configMap.name == '%s') || `+
+					`(has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == '%s') || `+
+					`(has(v.secret) && ((v.name == 'git-auth' && v.secret.secretName.matches('^git-auth-[a-z0-9-]+$')) || (v.name == 'push-token' && v.secret.secretName.matches('^push-token-[a-z0-9-]+$')))))) && `+
+					`size(object.spec.template.spec.containers) == 1 && `+
+					`object.spec.template.spec.containers[0].name == 'push' && `+
+					`object.spec.template.spec.containers[0].image.matches('%s') && `+
+					`!object.spec.template.spec.containers[0].?securityContext.?privileged.orValue(false) && `+
+					`object.spec.template.spec.containers[0].?securityContext.?runAsUser.orValue(0) > 0 && `+
+					`object.spec.template.spec.containers[0].?securityContext.?readOnlyRootFilesystem.orValue(false) && `+
+					`!object.spec.template.spec.containers[0].?securityContext.?allowPrivilegeEscalation.orValue(true) && `+
+					`size(object.spec.template.spec.containers[0].?securityContext.?capabilities.?add.orValue([])) == 0 && `+
+					`object.spec.template.spec.containers[0].?securityContext.?procMount.orValue('Default') == 'Default' && `+
+					`object.spec.template.spec.containers[0].?env.orValue([]).all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)) && `+
+					`object.spec.template.spec.containers[0].?envFrom.orValue([]).all(ef, !has(ef.secretRef)) && `+
+					`object.spec.template.spec.containers[0].?volumeMounts.orValue([]).all(m, m.name != 'git-auth') && `+
+					`object.spec.template.spec.?initContainers.orValue([]).all(c, `+
+					`!c.?securityContext.?privileged.orValue(false) && `+
+					`c.?securityContext.?runAsUser.orValue(0) > 0 && `+
+					`size(c.?securityContext.?capabilities.?add.orValue([])) == 0 && `+
+					`c.?securityContext.?procMount.orValue('Default') == 'Default' && `+
+					`c.?env.orValue([]).all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)) && `+
+					`c.?envFrom.orValue([]).all(ef, !has(ef.secretRef)) && (`+
+					`(c.name == 'git-clone' && c.image.matches('^alpine/git:v?[0-9]+\\.[0-9]+\\.[0-9]+$') && !c.?securityContext.?allowPrivilegeEscalation.orValue(true) && c.?volumeMounts.orValue([]).all(m, m.name != 'push-token')) || `+
+					`(c.name == 'build-plan' && c.image.matches('%s') && !c.?securityContext.?allowPrivilegeEscalation.orValue(true) && c.?volumeMounts.orValue([]).all(m, m.name != 'git-auth' && m.name != 'push-token')) || `+
+					`(c.name == 'railpack-prepare' && c.image.matches('^alpine:[0-9]+\\.[0-9]+(\\.[0-9]+)?$') && !c.?securityContext.?allowPrivilegeEscalation.orValue(true) && c.?volumeMounts.orValue([]).all(m, m.name != 'git-auth' && m.name != 'push-token')) || `+
+					`(c.name == 'buildkit' && c.image.matches('^moby/buildkit:v[0-9]+\\.[0-9]+\\.[0-9]+-rootless$') && has(c.resources) && has(c.resources.limits) && ('memory' in c.resources.limits) && c.?volumeMounts.orValue([]).all(m, m.name != 'git-auth' && m.name != 'push-token')))))`,
+					buildkitConfigName, buildkitCachePVCName, serverImgRegex, serverImgRegex),
+				"message": "build Job in moostack-builds violates unprivileged rootless builder security policy",
+			},
+			map[string]any{
+				"expression": "variables.targetObj.kind != 'Secret' || variables.targetObj.metadata.name.matches('^(git-auth|push-token)-[a-z0-9-]+$')",
+				"message":    "moostack server may only manage or delete git-auth-* or push-token-* Secrets in moostack-builds",
+			},
+			map[string]any{
+				"expression": fmt.Sprintf("variables.targetObj.kind != 'ConfigMap' || variables.targetObj.metadata.name == '%s'", buildkitConfigName),
+				"message":    "moostack server may only manage or delete ConfigMap/buildkitd-config in moostack-builds",
+			},
+			map[string]any{
+				"expression": fmt.Sprintf("variables.targetObj.kind != 'PersistentVolumeClaim' || (variables.targetObj.metadata.name == '%s' && (request.operation == 'DELETE' || object.spec.?storageClassName.orValue('') == '%s'))", buildkitCachePVCName, localStorageClass),
+				"message":    "moostack server may only manage or delete local-path PVC/buildkit-cache in moostack-builds",
+			},
+			map[string]any{
+				"expression": fmt.Sprintf("variables.targetObj.kind != 'NetworkPolicy' || (request.operation == 'UPDATE' && variables.targetObj.metadata.name == '%s' && "+
+					"object.spec.podSelector == oldObject.spec.podSelector && "+
+					"object.spec.?ingress.orValue([]) == oldObject.spec.?ingress.orValue([]) && "+
+					"object.spec.?policyTypes.orValue([]) == ['Egress'] && "+
+					"size(object.spec.?egress.orValue([])) == size(oldObject.spec.?egress.orValue([])) && "+
+					"size(object.spec.?egress.orValue([]).filter(e, size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && e.to[0].ipBlock.cidr == '0.0.0.0/0')) == 1 && "+
+					"oldObject.spec.?egress.orValue([]).all(oe, (size(oe.?to.orValue([])) == 1 && has(oe.to[0].ipBlock) && oe.to[0].ipBlock.cidr == '0.0.0.0/0') || (oe in object.spec.?egress.orValue([]))) && "+
+					"object.spec.?egress.orValue([]).all(e, "+
+					"(e in oldObject.spec.?egress.orValue([])) || "+
+					"(size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && !has(e.to[0].podSelector) && !has(e.to[0].namespaceSelector) && "+
+					"e.to[0].ipBlock.cidr == '0.0.0.0/0' && "+
+					"'%s' in e.to[0].ipBlock.?except.orValue([]) && '%s' in e.to[0].ipBlock.?except.orValue([]) && '169.254.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && "+
+					"size(e.?ports.orValue([])) == 1 && e.ports[0].?protocol.orValue('') == 'TCP' && !has(e.ports[0].port) && !has(e.ports[0].endPort))))",
+					buildNetworkPolicyName, podCIDR.String(), serviceCIDR.String()),
+				"message": "moostack server may only update NetworkPolicy/builder-egress in moostack-builds while preserving isolation",
 			},
 		},
 	)...)
@@ -1042,6 +1210,7 @@ func permissionObjectList(drivers []storageDriver) []*unstructured.Unstructured 
 	)
 	objs = append(objs, serverKubeSystemRBACObjects(perms)...)
 	objs = append(objs, serverSelfRBACObjects()...)
+	objs = append(objs, serverBuildsRBACObjects()...)
 	objs = append(objs, vapObjects(perms)...)
 	return objs
 }

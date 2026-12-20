@@ -219,6 +219,10 @@ func calls(ctx context.Context) map[string]func(f *orchestratortest.Fake) error 
 		"ServeDefaultHostsUnder": func(f *orchestratortest.Fake) error {
 			return f.ServeDefaultHostsUnder(ctx, "c1.example.test")
 		},
+		"RunBuildJob": func(f *orchestratortest.Fake) error {
+			_, err := f.RunBuildJob(ctx, model.BuildJobSpec{BuildID: "bld-test"}, nil)
+			return err
+		},
 		"ClusterState": func(f *orchestratortest.Fake) error {
 			_, err := f.ClusterState(ctx)
 			return err

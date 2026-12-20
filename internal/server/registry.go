@@ -173,6 +173,10 @@ func (c *mtlsRegistryClient) TagLive(ctx context.Context, repo, digest string) e
 	return registry.Tag(ctx, c.addr, repo, digest, registry.LiveTag, c.dial, c.tlsCfg)
 }
 
+func (c *mtlsRegistryClient) AssembleIndex(ctx context.Context, repo string, archDigests map[string]string) (string, error) {
+	return registry.AssembleIndex(ctx, c.addr, repo, archDigests, c.dial, c.tlsCfg)
+}
+
 func (c *mtlsRegistryClient) PushedUnder(ctx context.Context, prefix string) ([]registry.Pushed, error) {
 	return registry.PushedUnder(ctx, c.addr, prefix, c.dial, c.tlsCfg)
 }

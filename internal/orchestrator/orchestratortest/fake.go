@@ -34,6 +34,7 @@ type Fake struct {
 	FailRollback    map[model.AppRef]error
 	ExecReplicas    map[model.AppRef][]orchestrator.ExecReplica
 	OnExec          func(ctx context.Context, target orchestrator.ExecReplica, o orchestrator.ExecOptions) error
+	OnBuildJob      func(ctx context.Context, spec model.BuildJobSpec, onLog func(string)) (model.BuildJobResult, error)
 
 	mu             sync.Mutex
 	apps           map[model.AppRef]model.App
@@ -1004,7 +1005,7 @@ func (f *Fake) RemoveNode(ctx context.Context, name string, host orchestrator.Ho
 }
 
 func (f *Fake) IsReservedScope(name string) bool {
-	return name == "default" || name == "moostack-system" || strings.HasPrefix(name, "moostack-system-")
+	return name == "default" || name == "moostack-system" || strings.HasPrefix(name, "moostack-system-") || name == "moostack-builds" || strings.HasPrefix(name, "moostack-builds-")
 }
 
 func (f *Fake) Uninstall(ctx context.Context, _ orchestrator.Host, _ model.Node) error {
@@ -1235,11 +1236,13 @@ func (f *Fake) capabilitiesLocked() orchestrator.Capabilities {
 	if f.Supported != nil {
 		return orchestrator.Capabilities{
 			MetricsServer:    f.Supported.MetricsServer,
+			InClusterBuilds:  f.Supported.InClusterBuilds,
 			StorageProviders: cloneProviderSpecs(f.Supported.StorageProviders),
 		}
 	}
 	return orchestrator.Capabilities{
 		MetricsServer:    true,
+		InClusterBuilds:  true,
 		StorageProviders: []model.StorageProviderSpec{defaultLocalStorageSpec()},
 	}
 }
@@ -2148,6 +2151,19 @@ func (f *Fake) ServerTLSCA(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return f.serverTLSCA, nil
+}
+
+func (f *Fake) RunBuildJob(ctx context.Context, spec model.BuildJobSpec, onLog func(string)) (model.BuildJobResult, error) {
+	err := f.begin(ctx, "RunBuildJob")
+	hook := f.OnBuildJob
+	f.mu.Unlock()
+	if err != nil {
+		return model.BuildJobResult{}, err
+	}
+	if hook != nil {
+		return hook(ctx, spec, onLog)
+	}
+	return model.BuildJobResult{ExitCode: 0}, nil
 }
 
 type Host struct{}

@@ -47,20 +47,29 @@ func (s *Server) handleRegistryProxy(w http.ResponseWriter, r *http.Request, _ a
 		writeAPIError(w, http.StatusForbidden, "forbidden_registry_request", "invalid characters in registry path")
 		return
 	}
-	isReserved := func(name string) bool {
-		if name == "default" || name == "moostack-system" || strings.HasPrefix(name, "moostack-system-") {
-			return true
-		}
-		if s.service != nil && s.service.cluster != nil {
-			return s.service.cluster.IsReservedScope(name)
-		}
-		return false
-	}
-	if err := validateOCIProxyRequest(r.Method, ociPath, query, isReserved); err != nil {
+	if err := validateOCIProxyRequest(r.Method, ociPath, query, s.isReservedRegistryScope); err != nil {
 		writeAPIError(w, http.StatusForbidden, "forbidden_registry_request", err.Error())
 		return
 	}
 
+	outReq := prepareOCIProxyRequest(w, r, ociPath, registryProxyPrefix)
+	rw := &locationRewritingResponseWriter{ResponseWriter: w}
+	reg.ProxyHandler().ServeHTTP(rw, outReq)
+}
+
+func (s *Server) isReservedRegistryScope(name string) bool {
+	if name == "default" ||
+		name == "moostack-system" || strings.HasPrefix(name, "moostack-system-") ||
+		name == "moostack-builds" || strings.HasPrefix(name, "moostack-builds-") {
+		return true
+	}
+	if s.service != nil && s.service.cluster != nil {
+		return s.service.cluster.IsReservedScope(name)
+	}
+	return false
+}
+
+func prepareOCIProxyRequest(w http.ResponseWriter, r *http.Request, ociPath, stripPrefix string) *http.Request {
 	rc := http.NewResponseController(w)
 	deadline := time.Now().Add(registryProxyDeadline)
 	_ = rc.SetReadDeadline(deadline)
@@ -70,15 +79,15 @@ func (s *Server) handleRegistryProxy(w http.ResponseWriter, r *http.Request, _ a
 	if r.Method == http.MethodPut && strings.Contains(ociPath, "/manifests/") {
 		outReq.Body = http.MaxBytesReader(w, r.Body, maxManifestBodyBytes)
 	}
-	outReq.URL.Path = strings.TrimPrefix(r.URL.Path, registryProxyPrefix)
-	if r.URL.RawPath != "" {
-		outReq.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, registryProxyPrefix)
+	if stripPrefix != "" {
+		outReq.URL.Path = strings.TrimPrefix(r.URL.Path, stripPrefix)
+		if r.URL.RawPath != "" {
+			outReq.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, stripPrefix)
+		}
 	}
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("Cookie")
-
-	rw := &locationRewritingResponseWriter{ResponseWriter: w}
-	reg.ProxyHandler().ServeHTTP(rw, outReq)
+	return outReq
 }
 
 func validateOCIProxyRequest(method, ociPath string, query url.Values, isReserved func(string) bool) error {

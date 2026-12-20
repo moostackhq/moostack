@@ -15,6 +15,7 @@ type projectsPage struct {
 	shell
 	Projects      []projectView
 	CanManageApps bool
+	CanGitBuild   bool
 }
 
 type projectPage struct {
@@ -71,6 +72,7 @@ func (c *Console) handleProjects(w http.ResponseWriter, r *http.Request) {
 		},
 		Projects:      projects,
 		CanManageApps: c.apps != nil,
+		CanGitBuild:   c.gitBuilder != nil,
 	})
 }
 

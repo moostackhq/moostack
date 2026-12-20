@@ -204,6 +204,7 @@ type AppSpec struct {
 	VolumeSpecs     []VolumeSpec         `json:"volumes,omitempty"`
 	Secrets         map[string]string    `json:"secrets,omitempty"`
 	PullCredentials []PullCredentialSpec `json:"pull_credentials,omitempty"`
+	Git             *GitSourceSpec       `json:"git,omitempty"`
 }
 
 func (s AppSpec) Ref() AppRef {
@@ -326,6 +327,9 @@ func (s AppSpec) Normalize() AppSpec {
 		slices.SortFunc(out.PullCredentials, func(a, b PullCredentialSpec) int {
 			return cmp.Or(cmp.Compare(a.Server, b.Server), cmp.Compare(a.Username, b.Username))
 		})
+	}
+	if s.Git != nil {
+		out.Git = s.Git.Clone()
 	}
 	return out
 }

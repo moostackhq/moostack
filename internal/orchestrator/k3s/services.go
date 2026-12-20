@@ -761,6 +761,9 @@ func (a *api) reconcileAppNetworkPoliciesWithPending(ctx context.Context, pendin
 	if err := a.reconcileServerNetworkPolicyNodes(ctx, nodeIPs); err != nil {
 		return err
 	}
+	if err := a.reconcileBuilderNetworkPolicyNodes(ctx, nodeIPs); err != nil {
+		return err
+	}
 	apps, err := a.appNamespaces(ctx)
 	if err != nil {
 		return err
@@ -920,10 +923,15 @@ func systemObjects(controlPlane netip.Addr, extraExcluded ...netip.Addr) string 
 	}
 	cpExcept := cpExceptBuf.String()
 	sysNSLabels := yamlMap(4, systemNamespaceLabels())
+	buildsNSLabels := yamlMap(4, buildsNamespaceLabels())
 	sysLabels := yamlMap(4, systemLabels(partSystem))
+	buildsLabels := yamlMap(4, systemLabels(partBuilds))
 	conLabels := yamlMap(4, systemLabels(partConsole))
 	conSel := yamlMap(6, consoleSelector())
+	conPeerSel := yamlMap(14, consoleSelector())
 	kubeSysNS := yamlMap(14, namespaceSelectorLabels(kubeSystemNamespace))
+	sysNSSelector := yamlMap(14, namespaceSelectorLabels(systemNamespace))
+	buildsNSSelector := yamlMap(14, namespaceSelectorLabels(buildsNamespace))
 	traefikPeer := yamlMap(14, traefikPeerSelector())
 	dnsPeer := yamlMap(14, kubeDNSPeerSelector())
 	solverSel := yamlMap(6, solverSelector())
@@ -933,6 +941,63 @@ metadata:
   name: %[1]s
   labels:
 %[13]s---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[15]s
+  labels:
+%[16]s---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: %[12]s
+  namespace: %[15]s
+  labels:
+%[17]sspec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: %[18]s
+  namespace: %[15]s
+  labels:
+%[17]sspec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+%[8]s          podSelector:
+            matchLabels:
+%[10]s      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+%[19]s          podSelector:
+            matchLabels:
+%[20]s      ports:
+        - protocol: TCP
+          port: %[21]d
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.42.0.0/16
+              - 10.43.0.0/16
+              - 169.254.0.0/16
+%[14]s      ports:
+        - protocol: TCP
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -966,6 +1031,12 @@ metadata:
 %[9]s      ports:
         - protocol: TCP
           port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+%[22]s      ports:
+        - protocol: TCP
+          port: %[21]d
   egress:
     - to:
         - namespaceSelector:
@@ -1007,7 +1078,7 @@ metadata:
 %[9]s      ports:
         - protocol: TCP
           port: 8089
-`, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName, sysNSLabels, cpExcept)
+`, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName, sysNSLabels, cpExcept, buildsNamespace, buildsNSLabels, buildsLabels, buildNetworkPolicyName, sysNSSelector, conPeerSel, builderPort, buildsNSSelector)
 }
 
 func serverNetworkPolicyObject(addresses []netip.Addr, registryCP netip.Addr, extraExcluded ...netip.Addr) *unstructured.Unstructured {
@@ -1106,6 +1177,16 @@ func serverNetworkPolicyObject(addresses []netip.Addr, registryCP netip.Addr, ex
 					},
 					"ports": []any{
 						map[string]any{"protocol": "TCP", "port": int64(8080)},
+					},
+				},
+				map[string]any{
+					"from": []any{
+						map[string]any{
+							"namespaceSelector": map[string]any{"matchLabels": namespaceSelectorLabels(buildsNamespace)},
+						},
+					},
+					"ports": []any{
+						map[string]any{"protocol": "TCP", "port": int64(builderPort)},
 					},
 				},
 			},
@@ -1267,6 +1348,10 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 										"name":          "http",
 										"containerPort": int64(8080),
 									},
+									map[string]any{
+										"name":          "builder",
+										"containerPort": int64(builderPort),
+									},
 								},
 								"readinessProbe": map[string]any{
 									"httpGet": map[string]any{
@@ -1332,6 +1417,11 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 						"name":       "http",
 						"port":       int64(80),
 						"targetPort": "http",
+					},
+					map[string]any{
+						"name":       "builder",
+						"port":       int64(builderPort),
+						"targetPort": "builder",
 					},
 				},
 			},
@@ -1452,12 +1542,14 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 		return fmt.Errorf("applying the console's objects: %w", err)
 	}
 	netpol := serverNetworkPolicyObject(policyAddrs, cpPriv, nodeIPs...)
+	buildsObjs := buildsSystemObjects(nodeIPs)
 	rec := a.objects()
 	if err := ensureSystemNamespacePSALabels(ctx, a); err != nil {
 		return fmt.Errorf("applying the console's objects: %w", err)
 	}
-	allObjs := make([]*unstructured.Unstructured, 0, 1+len(permObjs)+len(objs))
+	allObjs := make([]*unstructured.Unstructured, 0, 1+len(buildsObjs)+len(permObjs)+len(objs))
 	allObjs = append(allObjs, netpol)
+	allObjs = append(allObjs, buildsObjs...)
 	allObjs = append(allObjs, permObjs...)
 	allObjs = append(allObjs, objs...)
 	if err := rec.preflight(ctx, allObjs, refuseClusterTerminating); err != nil {
@@ -1465,6 +1557,11 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 	}
 	if err := rec.put(ctx, netpol, putOptions{check: refuseClusterTerminating}); err != nil {
 		return fmt.Errorf("applying the console's objects: %w", err)
+	}
+	for _, obj := range buildsObjs {
+		if err := rec.put(ctx, obj, putOptions{check: refuseClusterTerminating}); err != nil {
+			return fmt.Errorf("applying the console's objects: %w", err)
+		}
 	}
 	cpHost, _ := b.controlPlane()
 	if err := ensurePermissionsManifest(ctx, cpHost, b.storageDrivers()); err != nil {

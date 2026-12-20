@@ -40,6 +40,16 @@ func (c *Client) ApplyApp(ctx context.Context, req server.AppApplyRequest) (stor
 	return c.doMutationJSON(ctx, http.MethodPost, "/api/v1/apps/apply", req)
 }
 
+func (c *Client) GitDeploy(ctx context.Context, req server.GitDeployRequest) (store.Operation, bool, error) {
+	return c.doMutationJSON(ctx, http.MethodPost, "/api/v1/apps/git/deploy", req)
+}
+
+func (c *Client) RebuildApp(ctx context.Context, ref model.AppRef, req server.RebuildAppRequest) (store.Operation, bool, error) {
+	p := fmt.Sprintf("/api/v1/apps/%s/%s/%s/rebuild",
+		url.PathEscape(ref.Project), url.PathEscape(ref.Environment), url.PathEscape(ref.Name))
+	return c.doMutationJSON(ctx, http.MethodPost, p, req)
+}
+
 func (c *Client) PlanRemoveApp(ctx context.Context, ref model.AppRef) (server.AppRemovePlanResponse, error) {
 	var resp server.AppRemovePlanResponse
 	path := fmt.Sprintf("/api/v1/apps/%s/%s/%s/remove/plan",

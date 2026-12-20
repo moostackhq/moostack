@@ -87,6 +87,12 @@ func (s *stubCluster) RenderWorkerJoinPayload(model.Node, model.JoinBundle) (mod
 	return model.WorkerJoinPayload{}, nil
 }
 func (s *stubCluster) NodeUninstallCommand() string { return "sudo agent-uninstall.sh" }
+func (s *stubCluster) ServerImage(context.Context) (string, error) {
+	return "ghcr.io/moostackhq/server:v0.1.0", nil
+}
+func (s *stubCluster) RunBuildJob(context.Context, model.BuildJobSpec, func(string)) (model.BuildJobResult, error) {
+	return model.BuildJobResult{}, nil
+}
 func (s *stubCluster) ServerTLSCA(context.Context) (string, error) {
 	return "", nil
 }

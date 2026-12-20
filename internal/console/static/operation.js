@@ -8,8 +8,12 @@
   var stagesBody = document.getElementById("op-stages");
   var es = new EventSource("/console/operations/" + encodeURIComponent(opID) + "/events");
 
+  var maxLines = 1000;
   function appendLine(text) {
     if (!log || !text) return;
+    while (log.childElementCount >= maxLines) {
+      log.removeChild(log.firstChild);
+    }
     var p = document.createElement("div");
     p.textContent = text;
     log.appendChild(p);
@@ -41,6 +45,15 @@
       var p = JSON.parse(ev.data);
       var msg = [p.phase, p.item, p.state].filter(Boolean).join(": ");
       appendLine(msg);
+    } catch (_) {}
+  });
+
+  es.addEventListener("build_log", function (ev) {
+    try {
+      var b = JSON.parse(ev.data);
+      if (b && b.line) {
+        appendLine(b.line);
+      }
     } catch (_) {}
   });
 
