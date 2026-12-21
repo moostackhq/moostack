@@ -196,6 +196,7 @@ func (r *Reconciler) loadAuthoritativeState(
 		}
 		if ok {
 			snap = enrichServerSnapshot(snap, cpNode, d.Cluster, liveNodes)
+			snap.FromServer = true
 			return snap, true, nil
 		}
 	}
@@ -503,7 +504,11 @@ func (r *Reconciler) planDeclarativeOrNode(
 		if hasLiveState {
 			state, hasState, err = r.loadAuthoritativeState(ctx, d, cpClient, stateCP, orch, liveNodes, liveState, pin)
 			if err != nil {
-				return nil, err
+				if !(cfg.unreachable && removingLastCP) {
+					return nil, err
+				}
+				state = fallbackStateWithoutCP(d.Cluster, pin, stateCP)
+				hasState = true
 			}
 		} else {
 			if r.deps.NodeServer != nil {

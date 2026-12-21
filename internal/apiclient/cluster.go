@@ -19,15 +19,33 @@ import (
 	"github.com/moostackhq/moostack/internal/store"
 )
 
+const clusterLockSilenceTimeout = 25 * time.Second
+
 type ClusterLock struct {
 	client      *Client
 	id          string
 	cancel      context.CancelFunc
 	body        io.ReadCloser
 	done        chan struct{}
+	lost        chan struct{}
+	lostOnce    sync.Once
 	closed      atomic.Bool
+	releasing   atomic.Bool
 	closeOnce   sync.Once
 	releaseOnce sync.Once
+}
+
+func (l *ClusterLock) Lost() <-chan struct{} {
+	if l == nil {
+		return nil
+	}
+	return l.lost
+}
+
+func (l *ClusterLock) markLost() {
+	l.lostOnce.Do(func() {
+		close(l.lost)
+	})
 }
 
 func (l *ClusterLock) Close() {
@@ -47,7 +65,16 @@ func (l *ClusterLock) Release() {
 		return
 	}
 	l.releaseOnce.Do(func() {
-		if l.id != "" && !l.closed.Load() {
+		l.releasing.Store(true)
+		streamOpen := true
+		select {
+		case <-l.lost:
+			streamOpen = false
+		case <-l.done:
+			streamOpen = false
+		default:
+		}
+		if l.id != "" && !l.closed.Load() && streamOpen {
 			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = l.client.doJSON(relCtx, http.MethodDelete, "/api/v1/cluster/lock/"+url.PathEscape(l.id), nil, nil)
 			cancel()
@@ -61,7 +88,10 @@ func (c *Client) AcquireClusterLock(ctx context.Context, kind string) (*ClusterL
 	if err != nil {
 		return nil, err
 	}
-	lockCtx, cancelLock := context.WithCancel(ctx)
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	lockCtx, cancelLock := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(lockCtx, http.MethodPost, c.baseURL+"/api/v1/cluster/lock", bytes.NewReader(bodyBytes))
 	if err != nil {
 		cancelLock()
@@ -76,6 +106,14 @@ func (c *Client) AcquireClusterLock(ctx context.Context, kind string) (*ClusterL
 		handshakeDone bool
 		timedOut      bool
 	)
+	stopCallerCancel := context.AfterFunc(ctx, func() {
+		timerMu.Lock()
+		done := handshakeDone
+		timerMu.Unlock()
+		if !done {
+			cancelLock()
+		}
+	})
 	handshakeTimer := time.AfterFunc(unaryTimeout, func() {
 		timerMu.Lock()
 		if handshakeDone {
@@ -91,6 +129,7 @@ func (c *Client) AcquireClusterLock(ctx context.Context, kind string) (*ClusterL
 		handshakeDone = true
 		wasTimedOut := timedOut
 		timerMu.Unlock()
+		stopCallerCancel()
 		handshakeTimer.Stop()
 		return wasTimedOut
 	}
@@ -167,18 +206,41 @@ func (c *Client) AcquireClusterLock(ctx context.Context, kind string) (*ClusterL
 		return nil, errors.New("cluster lock stream closed before lock was acquired")
 	}
 
+	silence := c.lockSilenceTimeout
+	if silence <= 0 {
+		silence = clusterLockSilenceTimeout
+	}
 	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, _ = io.Copy(io.Discard, res.Body)
-	}()
-	return &ClusterLock{
+	lock := &ClusterLock{
 		client: c,
 		id:     holdID,
 		cancel: cancelLock,
 		body:   res.Body,
 		done:   done,
-	}, nil
+		lost:   make(chan struct{}),
+	}
+	go func() {
+		defer close(done)
+		silenceTimer := time.AfterFunc(silence, func() {
+			cancelLock()
+			_ = res.Body.Close()
+		})
+		defer silenceTimer.Stop()
+		buf := make([]byte, 256)
+		for {
+			n, rerr := res.Body.Read(buf)
+			if n > 0 {
+				silenceTimer.Reset(silence)
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		if !lock.closed.Load() && !lock.releasing.Load() {
+			lock.markLost()
+		}
+	}()
+	return lock, nil
 }
 
 func (c *Client) BootstrapCluster(ctx context.Context, req server.BootstrapClusterRequest) error {

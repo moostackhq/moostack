@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -258,5 +259,49 @@ func TestOrchestratorPortIsProductFree(t *testing.T) {
 				t.Errorf("%s mentions product term %q", name, word)
 			}
 		}
+	}
+}
+
+func TestWithLockChainsParentAndChildLocksSynchronously(t *testing.T) {
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	parentLost := make(chan struct{})
+	childLost := make(chan struct{})
+
+	parentCtx := orchestrator.WithLock(baseCtx, parentLost)
+	childCtx := orchestrator.WithLock(parentCtx, childLost)
+
+	if orchestrator.IsLockLost(childCtx, nil) {
+		t.Fatal("IsLockLost = true before any lock closed")
+	}
+
+	close(parentLost)
+	if !orchestrator.IsLockLost(childCtx, context.Canceled) {
+		t.Fatal("IsLockLost(childCtx) = false after parent lock closed")
+	}
+	select {
+	case <-orchestrator.LockLost(childCtx):
+	case <-time.After(time.Second):
+		t.Fatal("LockLost(childCtx) did not close after parent lock closed")
+	}
+
+	base2Ctx, cancelBase2 := context.WithCancel(context.Background())
+	defer cancelBase2()
+	parent2Lost := make(chan struct{})
+	child2Lost := make(chan struct{})
+	parent2Ctx := orchestrator.WithLock(base2Ctx, parent2Lost)
+	child2Ctx := orchestrator.WithLock(parent2Ctx, child2Lost)
+
+	close(child2Lost)
+	if !orchestrator.IsLockLost(child2Ctx, nil) {
+		t.Fatal("IsLockLost(child2Ctx) = false after child lock closed")
+	}
+	select {
+	case <-orchestrator.LockLost(child2Ctx):
+	case <-time.After(time.Second):
+		t.Fatal("LockLost(child2Ctx) did not close after child lock closed")
+	}
+	if orchestrator.IsLockLost(parent2Ctx, nil) {
+		t.Fatal("IsLockLost(parent2Ctx) = true after only child lock closed")
 	}
 }

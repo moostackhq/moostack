@@ -515,9 +515,15 @@ type failingFinishStore struct {
 	store.Store
 	failFinish  atomic.Int32
 	failRelease atomic.Bool
+	finishCalls atomic.Int32
+	onFinish    atomic.Pointer[func(ctx context.Context)]
 }
 
 func (f *failingFinishStore) FinishOperation(ctx context.Context, id, bootID string, status store.OperationStatus, opErr string, stages []store.OperationStage, now time.Time) error {
+	f.finishCalls.Add(1)
+	if fn := f.onFinish.Load(); fn != nil && *fn != nil {
+		(*fn)(ctx)
+	}
 	if rem := f.failFinish.Load(); rem != 0 {
 		if rem > 0 {
 			f.failFinish.Add(-1)
@@ -619,6 +625,312 @@ func TestRunSyncFinalizationFailureReportsErrorAndReleasesLock(t *testing.T) {
 		}
 		if lock, lerr := fst.GetOperationLock(t.Context()); !errors.Is(lerr, store.ErrNotFound) {
 			t.Fatalf("operation lock left held after async op: (%+v, %v)", lock, lerr)
+		}
+	})
+
+	t.Run("repeated finish failures finalize asynchronously once database writes recover", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		mgr := operations.New(fst, "boot-bg-fin", operations.WithLeaseTTL(5*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		if err := mgr.RunSync(t.Context(), "test.sync", func(context.Context) error { return nil }); err == nil {
+			t.Fatal("RunSync with persistent FinishOperation error = nil, want error")
+		}
+		ops, err := mgr.List(t.Context(), 10)
+		if err != nil || len(ops) != 1 {
+			t.Fatalf("List = (%+v, %v), want 1 op", ops, err)
+		}
+		if ops[0].Status != store.OpRunning {
+			t.Fatalf("initial op status = %q, want running before recovery", ops[0].Status)
+		}
+
+		fst.failFinish.Store(0)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			got, gerr := mgr.Get(t.Context(), ops[0].ID)
+			if gerr == nil && got.Status == store.OpSucceeded {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		got, _ := mgr.Get(t.Context(), ops[0].ID)
+		t.Fatalf("op remained %q after database recovered, want succeeded", got.Status)
+	})
+
+	t.Run("async operation with repeated finish failures wakes subscriber once writes recover", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		mgr := operations.New(fst, "boot-async-bg-fin", operations.WithLeaseTTL(5*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		op, _, err := mgr.Start(t.Context(), operations.StartRequest{
+			Kind:           "test.async",
+			IdempotencyKey: "k-async-bg-fin",
+		}, func(context.Context, *operations.Handle) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, unsub, err := mgr.Subscribe(t.Context(), op.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for fst.finishCalls.Load() < 5 && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if fst.finishCalls.Load() < 5 {
+			t.Fatalf("expected >= 5 finish attempts, got %d", fst.finishCalls.Load())
+		}
+
+		fst.failFinish.Store(0)
+		var sawDone bool
+		timeout := time.After(3 * time.Second)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					goto done
+				}
+				if ev.Type == "done" {
+					sawDone = true
+				}
+			case <-timeout:
+				t.Fatal("subscriber remained blocked after database writes recovered")
+			}
+		}
+	done:
+		if !sawDone {
+			t.Fatal("subscriber did not receive terminal done event")
+		}
+		got, err := mgr.Get(t.Context(), op.ID)
+		if err != nil || got.Status != store.OpSucceeded {
+			t.Fatalf("async op after recovery = (%+v, %v), want succeeded", got, err)
+		}
+	})
+
+	t.Run("next operation flushes pending finalization and lock immediately on recovery", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		fst.failRelease.Store(true)
+		mgr := operations.New(fst, "boot-next-flush", operations.WithLeaseTTL(30*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		if err := mgr.RunSync(t.Context(), "test.first", func(context.Context) error { return nil }); err == nil {
+			t.Fatal("first RunSync = nil, want finalization error")
+		}
+		ops, err := mgr.List(t.Context(), 10)
+		if err != nil || len(ops) != 1 {
+			t.Fatalf("List = (%+v, %v), want 1 op", ops, err)
+		}
+
+		fst.failFinish.Store(0)
+		fst.failRelease.Store(false)
+		if err := mgr.RunSync(t.Context(), "test.second", func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("second RunSync after DB recovery = %v, want nil", err)
+		}
+		first, err := mgr.Get(t.Context(), ops[0].ID)
+		if err != nil || first.Status != store.OpSucceeded {
+			t.Fatalf("first op status after second RunSync = (%+v, %v), want succeeded", first, err)
+		}
+	})
+
+	t.Run("async Start flushes pending finalization on recovery", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		fst.failRelease.Store(true)
+		mgr := operations.New(fst, "boot-start-flush", operations.WithLeaseTTL(30*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		if err := mgr.RunSync(t.Context(), "test.first", func(context.Context) error { return nil }); err == nil {
+			t.Fatal("first RunSync = nil, want finalization error")
+		}
+		ops, err := mgr.List(t.Context(), 10)
+		if err != nil || len(ops) != 1 {
+			t.Fatalf("List = (%+v, %v), want 1 op", ops, err)
+		}
+
+		fst.failFinish.Store(0)
+		fst.failRelease.Store(false)
+		op2, _, err := mgr.Start(t.Context(), operations.StartRequest{
+			Kind:           "test.second-async",
+			IdempotencyKey: "k-second-async",
+		}, func(context.Context, *operations.Handle) error { return nil })
+		if err != nil {
+			t.Fatalf("Start after DB recovery = %v, want nil", err)
+		}
+		ch, unsub, err := mgr.Subscribe(t.Context(), op2.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range ch {
+		}
+		unsub()
+		first, err := mgr.Get(t.Context(), ops[0].ID)
+		if err != nil || first.Status != store.OpSucceeded {
+			t.Fatalf("first op status after Start = (%+v, %v), want succeeded", first, err)
+		}
+	})
+
+	t.Run("Shutdown flushes pending finalization on recovery", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		mgr := operations.New(fst, "boot-shutdown-flush", operations.WithLeaseTTL(30*time.Second))
+
+		if err := mgr.RunSync(t.Context(), "test.first", func(context.Context) error { return nil }); err == nil {
+			t.Fatal("RunSync = nil, want finalization error")
+		}
+		ops, err := mgr.List(t.Context(), 10)
+		if err != nil || len(ops) != 1 {
+			t.Fatalf("List = (%+v, %v), want 1 op", ops, err)
+		}
+
+		fst.failFinish.Store(0)
+		mgr.Shutdown(t.Context())
+		got, err := fst.GetOperation(t.Context(), ops[0].ID)
+		if err != nil || got.Status != store.OpSucceeded {
+			t.Fatalf("op status after Shutdown flush = (%+v, %v), want succeeded", got, err)
+		}
+	})
+
+	t.Run("Shutdown during slow flush cancels flush and rejects Start and RunSyncRequest with ErrManagerClosed", func(t *testing.T) {
+		for _, mode := range []string{"Start", "RunSyncRequest"} {
+			t.Run(mode, func(t *testing.T) {
+				fst := &failingFinishStore{Store: openOpStore(t)}
+				fst.failFinish.Store(-1)
+				mgr := operations.New(fst, "boot-shutdown-race-"+mode, operations.WithLeaseTTL(30*time.Second))
+
+				if err := mgr.RunSync(t.Context(), "test.seed", func(context.Context) error { return nil }); err == nil {
+					t.Fatal("seed RunSync = nil, want finalization error")
+				}
+
+				inFlush := make(chan struct{}, 1)
+				hook := func(ctx context.Context) {
+					select {
+					case inFlush <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+				}
+				fst.onFinish.Store(&hook)
+
+				callErr := make(chan error, 1)
+				go func() {
+					if mode == "Start" {
+						_, _, err := mgr.Start(t.Context(), operations.StartRequest{
+							Kind:           "test.blocked",
+							IdempotencyKey: "k-blocked",
+						}, func(context.Context, *operations.Handle) error { return nil })
+						callErr <- err
+						return
+					}
+					callErr <- mgr.RunSyncRequest(t.Context(), operations.StartRequest{
+						Kind: "test.blocked-sync",
+					}, func(context.Context) error { return nil })
+				}()
+
+				select {
+				case <-inFlush:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("%s did not enter flushPendingFinalizations", mode)
+				}
+				fst.onFinish.Store(nil)
+				mgr.Shutdown(t.Context())
+
+				select {
+				case err := <-callErr:
+					if !errors.Is(err, operations.ErrManagerClosed) {
+						t.Fatalf("%s during Shutdown = %v, want ErrManagerClosed", mode, err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("%s hung during Shutdown", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("caller context timeout does not hang waiting for an in-flight flush", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		mgr := operations.New(fst, "boot-flush-ctx", operations.WithLeaseTTL(30*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		if err := mgr.RunSync(t.Context(), "test.seed", func(context.Context) error { return nil }); err == nil {
+			t.Fatal("seed RunSync = nil, want finalization error")
+		}
+
+		inFlush := make(chan struct{}, 1)
+		releaseFlush := make(chan struct{})
+		hook := func(ctx context.Context) {
+			select {
+			case inFlush <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseFlush:
+			case <-ctx.Done():
+			}
+		}
+		fst.onFinish.Store(&hook)
+
+		select {
+		case <-inFlush:
+		case <-time.After(3 * time.Second):
+			t.Fatal("background finalizer did not enter flush")
+		}
+
+		shortCtx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := mgr.RunSync(shortCtx, "test.short", func(context.Context) error { return nil })
+		elapsed := time.Since(start)
+		close(releaseFlush)
+		fst.onFinish.Store(nil)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RunSync with short deadline during busy flush = %v, want DeadlineExceeded", err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("RunSync blocked for %v waiting on busy flush", elapsed)
+		}
+	})
+
+	t.Run("stolen expired lease evicts pending finalization cleanly", func(t *testing.T) {
+		st := openOpStore(t)
+		fst := &failingFinishStore{Store: st}
+		fst.failFinish.Store(-1)
+		fst.failRelease.Store(true)
+		now := time.Now().UTC()
+		var clock atomic.Int64
+		clock.Store(now.UnixNano())
+		mgr := operations.New(fst, "boot-a", operations.WithLeaseTTL(100*time.Millisecond), operations.WithClock(func() time.Time {
+			return time.Unix(0, clock.Load()).UTC()
+		}))
+		defer mgr.Shutdown(t.Context())
+
+		if err := mgr.RunSync(t.Context(), "test.stale", func(context.Context) error { return nil }); err == nil {
+			t.Fatal("RunSync = nil, want finalization error")
+		}
+		ops, err := mgr.List(t.Context(), 10)
+		if err != nil || len(ops) != 1 {
+			t.Fatalf("List = (%+v, %v), want 1 op", ops, err)
+		}
+
+		clock.Store(now.Add(5 * time.Second).UnixNano())
+		if _, err := st.RecoverInterruptedOperations(t.Context(), "boot-b", time.Unix(0, clock.Load()).UTC()); err != nil {
+			t.Fatal(err)
+		}
+
+		fst.failFinish.Store(0)
+		fst.failRelease.Store(false)
+		if err := mgr.RunSync(t.Context(), "test.after-steal", func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("RunSync after recovery = %v, want nil", err)
+		}
+		stale, err := st.GetOperation(t.Context(), ops[0].ID)
+		if err != nil || stale.Status != store.OpInterrupted {
+			t.Fatalf("recovered op status = (%+v, %v), want interrupted", stale, err)
 		}
 	})
 }

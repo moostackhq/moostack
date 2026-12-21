@@ -105,6 +105,7 @@ type AppRemovePlanResponse struct {
 	AppRevision     int64             `json:"app_revision"`
 	App             model.AppState    `json:"app"`
 	Pushed          []registry.Pushed `json:"pushed,omitempty"`
+	Record          *store.AppRecord  `json:"-"`
 }
 
 type AppRemoveRequest struct {
@@ -807,12 +808,15 @@ func (s *Service) PlanRemoveApp(ctx context.Context, ref model.AppRef) (AppRemov
 	var (
 		appRev    int64
 		hasStored bool
+		storedRec *store.AppRecord
 	)
 	if s.store != nil {
 		rec, err := s.store.GetApp(ctx, ref)
 		if err == nil {
 			appRev = rec.Revision
 			hasStored = true
+			recCopy := rec
+			storedRec = &recCopy
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return AppRemovePlanResponse{}, err
 		}
@@ -848,6 +852,7 @@ func (s *Service) PlanRemoveApp(ctx context.Context, ref model.AppRef) (AppRemov
 		AppRevision:     appRev,
 		App:             liveApp,
 		Pushed:          pushed,
+		Record:          storedRec,
 	}, nil
 }
 
@@ -887,7 +892,7 @@ func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemove
 			return orchestrator.ErrNoApp
 		}
 		if req.PlannedApp != nil {
-			plannedHadLive := len(req.PlannedApp.Containers) > 0 || len(req.PlannedApp.Cron) > 0 || len(req.PlannedApp.Volumes) > 0 || len(req.PlannedApp.Images) > 0 || len(req.PlannedApp.Hosts) > 0 || len(req.PlannedApp.VolumeSpecs) > 0
+			plannedHadLive := len(req.PlannedApp.Containers) > 0 || len(req.PlannedApp.Cron) > 0 || len(req.PlannedApp.Volumes) > 0 || len(req.PlannedApp.Images) > 0 || len(req.PlannedApp.Hosts) > 0 || len(req.PlannedApp.VolumeSpecs) > 0 || req.PlannedApp.Want > 0
 			if !hasLiveNow {
 				if plannedHadLive {
 					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
@@ -898,7 +903,8 @@ func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemove
 				!sameSortedStrings(liveNow.Volumes, req.PlannedApp.Volumes) ||
 				!sameSortedStrings(liveNow.Images, req.PlannedApp.Images) ||
 				!sameSortedStrings(liveNow.Hosts, req.PlannedApp.Hosts) ||
-				!sameVolumeSpecs(liveNow.VolumeSpecs, req.PlannedApp.VolumeSpecs) {
+				!sameVolumeSpecs(liveNow.VolumeSpecs, req.PlannedApp.VolumeSpecs) ||
+				liveNow.Want != req.PlannedApp.Want {
 				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
 				return fmt.Errorf("app %s changed meanwhile; run again", ref)
 			}

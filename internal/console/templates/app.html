@@ -9,7 +9,7 @@
 <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
 <h1 class="text-2xl font-bold">{{.App.Name}}</h1>
 <div class="flex flex-wrap gap-2">
-{{- if .Git}}
+{{- if and .CanGitBuild .Git}}
 <form method="post" action="{{.RebuildHref}}" class="inline-flex gap-1 items-center">
 <input type="hidden" name="cluster_revision" value="{{.ClusterRevision}}">
 <input type="hidden" name="app_revision" value="{{.AppRevision}}">
@@ -22,6 +22,7 @@
 <a href="{{.SecretsHref}}" class="btn btn-sm btn-neutral">Secrets</a>
 <a href="{{.ExportHref}}" class="btn btn-sm btn-ghost">Export app.yaml</a>
 {{- end}}
+{{- if .CanRemove}}
 <details class="dropdown dropdown-end">
 <summary class="btn btn-sm btn-ghost text-error">Remove</summary>
 <div class="dropdown-content z-10 card card-compact bg-base-200 border border-base-300 shadow p-3 w-64 mt-1">
@@ -39,6 +40,7 @@
 </form>
 </div>
 </details>
+{{- end}}
 </div>
 </div>
 {{- else}}

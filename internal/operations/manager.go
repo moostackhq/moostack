@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ const (
 	defaultHeartbeatInterval = 10 * time.Second
 	finishStoreTimeout       = 10 * time.Second
 	maxSubscribers           = 64
+	maxPendingFinalizations  = 64
 )
 
 var (
@@ -68,6 +70,14 @@ type subscriber struct {
 	notify chan struct{}
 }
 
+type pendingFinalization struct {
+	id     string
+	status store.OperationStatus
+	opErr  string
+	stages []store.OperationStage
+	at     time.Time
+}
+
 // Manager coordinates Moostack server's single cluster-wide mutation lock,
 // lease heartbeat renewal, durable operation log, crash recovery, and event
 // stream replay.
@@ -87,6 +97,11 @@ type Manager struct {
 	subMu    sync.Mutex
 	subCount int
 	subs     map[string]map[*subscriber]struct{}
+
+	pendingMu        sync.Mutex
+	flushSem         chan struct{}
+	pending          map[string]pendingFinalization
+	finalizerRunning bool
 }
 
 func New(st store.Store, bootID string, opts ...Option) *Manager {
@@ -100,6 +115,8 @@ func New(st store.Store, bootID string, opts ...Option) *Manager {
 		baseCtx:           baseCtx,
 		cancelBase:        cancelBase,
 		subs:              map[string]map[*subscriber]struct{}{},
+		flushSem:          make(chan struct{}, 1),
+		pending:           map[string]pendingFinalization{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -143,6 +160,12 @@ func (m *Manager) Start(ctx context.Context, req StartRequest, fn RunFunc) (stor
 	}
 	m.wg.Add(1)
 	m.lifeMu.Unlock()
+
+	m.flushPendingForCall(ctx)
+	if m.baseCtx.Err() != nil {
+		m.wg.Done()
+		return store.Operation{}, false, ErrManagerClosed
+	}
 
 	opID := "op_" + randomHex(8)
 	res, err := m.store.StartOperation(ctx, store.StartOperationParams{
@@ -202,6 +225,11 @@ func (m *Manager) RunSyncRequest(ctx context.Context, req StartRequest, fn func(
 	m.wg.Add(1)
 	m.lifeMu.Unlock()
 	defer m.wg.Done()
+
+	m.flushPendingForCall(ctx)
+	if m.baseCtx.Err() != nil {
+		return ErrManagerClosed
+	}
 
 	opID := "op_" + randomHex(8)
 	res, err := m.store.StartOperation(ctx, store.StartOperationParams{
@@ -384,7 +412,168 @@ func (m *Manager) finishOperation(id string, status store.OperationStatus, opErr
 	relCtx, cancelRel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelRel()
 	_ = m.store.ReleaseOperationLock(relCtx, id, m.bootID)
+	m.enqueuePendingFinalization(pendingFinalization{
+		id:     id,
+		status: status,
+		opErr:  opErr,
+		stages: slices.Clone(stages),
+		at:     m.now(),
+	})
 	return err
+}
+
+func (m *Manager) enqueuePendingFinalization(p pendingFinalization) {
+	m.pendingMu.Lock()
+	if m.pending == nil {
+		m.pending = map[string]pendingFinalization{}
+	}
+	if _, exists := m.pending[p.id]; !exists && len(m.pending) >= maxPendingFinalizations {
+		var oldestID string
+		var oldestAt time.Time
+		first := true
+		for id, cur := range m.pending {
+			if first || cur.at.Before(oldestAt) || (cur.at.Equal(oldestAt) && id < oldestID) {
+				oldestID = id
+				oldestAt = cur.at
+				first = false
+			}
+		}
+		if !first {
+			delete(m.pending, oldestID)
+		}
+	}
+	m.pending[p.id] = p
+	startWorker := false
+	m.lifeMu.Lock()
+	if !m.closed && !m.finalizerRunning {
+		m.finalizerRunning = true
+		m.wg.Add(1)
+		startWorker = true
+	}
+	m.lifeMu.Unlock()
+	m.pendingMu.Unlock()
+
+	if startWorker {
+		go m.runPendingFinalizer()
+	}
+}
+
+func (m *Manager) flushPendingForCall(ctx context.Context) {
+	flushCtx, cancelFlush := context.WithCancel(ctx)
+	stopOnBase := context.AfterFunc(m.baseCtx, cancelFlush)
+	m.flushPendingFinalizations(flushCtx)
+	stopOnBase()
+	cancelFlush()
+}
+
+func (m *Manager) runPendingFinalizer() {
+	defer m.wg.Done()
+	const initialDelay = 50 * time.Millisecond
+	const maxDelay = 2 * time.Second
+	delay := initialDelay
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-m.baseCtx.Done():
+			timer.Stop()
+			m.pendingMu.Lock()
+			m.finalizerRunning = false
+			m.pendingMu.Unlock()
+			return
+		case <-timer.C:
+		}
+
+		empty, progressed := m.flushPendingFinalizations(m.baseCtx)
+		if empty {
+			m.pendingMu.Lock()
+			if len(m.pending) == 0 {
+				m.finalizerRunning = false
+				m.pendingMu.Unlock()
+				return
+			}
+			m.pendingMu.Unlock()
+			delay = initialDelay
+			continue
+		}
+		if progressed {
+			delay = initialDelay
+		} else {
+			delay = min(delay*2, maxDelay)
+		}
+	}
+}
+
+func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
+	if ctx.Err() != nil {
+		return false, false
+	}
+	m.pendingMu.Lock()
+	if len(m.pending) == 0 {
+		m.pendingMu.Unlock()
+		return true, false
+	}
+	m.pendingMu.Unlock()
+
+	select {
+	case m.flushSem <- struct{}{}:
+	case <-ctx.Done():
+		return false, false
+	}
+	defer func() { <-m.flushSem }()
+
+	m.pendingMu.Lock()
+	if len(m.pending) == 0 {
+		m.pendingMu.Unlock()
+		return true, false
+	}
+	snapshot := make([]pendingFinalization, 0, len(m.pending))
+	for _, p := range m.pending {
+		snapshot = append(snapshot, p)
+	}
+	m.pendingMu.Unlock()
+
+	slices.SortFunc(snapshot, func(a, b pendingFinalization) int {
+		if a.at.Before(b.at) {
+			return -1
+		}
+		if a.at.After(b.at) {
+			return 1
+		}
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+
+	progressed := false
+	for _, p := range snapshot {
+		if ctx.Err() != nil {
+			break
+		}
+		callCtx, cancelCall := context.WithTimeout(ctx, 5*time.Second)
+		err := m.store.FinishOperation(callCtx, p.id, m.bootID, p.status, p.opErr, p.stages, p.at)
+		cancelCall()
+		if err == nil || errors.Is(err, store.ErrOperationNotRunning) || errors.Is(err, store.ErrNotFound) {
+			m.pendingMu.Lock()
+			delete(m.pending, p.id)
+			m.pendingMu.Unlock()
+			progressed = true
+			m.broadcast(p.id)
+			continue
+		}
+		relCtx, cancelRel := context.WithTimeout(ctx, 2*time.Second)
+		_ = m.store.ReleaseOperationLock(relCtx, p.id, m.bootID)
+		cancelRel()
+		break
+	}
+
+	m.pendingMu.Lock()
+	empty := len(m.pending) == 0
+	m.pendingMu.Unlock()
+	return empty, progressed
 }
 
 func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, stop <-chan struct{}, loseLock func()) {
@@ -549,6 +738,10 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	case <-done:
 	case <-ctx.Done():
 	}
+
+	flushCtx, cancelFlush := context.WithTimeout(ctx, 2*time.Second)
+	m.flushPendingFinalizations(flushCtx)
+	cancelFlush()
 }
 
 func (m *Manager) addSubscriber(opID string, sub *subscriber) bool {

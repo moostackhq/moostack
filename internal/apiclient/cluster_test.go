@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/clusterdir"
@@ -343,11 +344,149 @@ func TestAcquireClusterLockLifecycleAndPartitions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AcquireClusterLock: %v", err)
 		}
+		select {
+		case <-lock.Lost():
+			t.Fatal("lock.Lost() closed before release")
+		default:
+		}
 		lock.Release()
 		lock.Release()
 		lock.Close()
+		select {
+		case <-lock.Lost():
+			t.Fatal("clean Release/Close closed lock.Lost()")
+		default:
+		}
 		if deletes != 1 {
 			t.Fatalf("DELETE count = %d, want 1", deletes)
+		}
+	})
+
+	t.Run("unexpected stream drop signals Lost and skips DELETE", func(t *testing.T) {
+		var deletes int
+		dropCh := make(chan struct{})
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-drop\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-dropCh:
+				case <-r.Context().Done():
+				}
+			case r.Method == http.MethodDelete:
+				deletes++
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+		if err != nil {
+			t.Fatalf("AcquireClusterLock: %v", err)
+		}
+		close(dropCh)
+		select {
+		case <-lock.Lost():
+		case <-time.After(3 * time.Second):
+			t.Fatal("lock.Lost() did not close after server dropped SSE stream")
+		}
+		lock.Release()
+		if deletes != 0 {
+			t.Fatalf("DELETE count after lost stream = %d, want 0", deletes)
+		}
+	})
+
+	t.Run("caller context cancel after acquire does not close Lost and still sends DELETE", func(t *testing.T) {
+		var deletes int
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-cancel\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-r.Context().Done()
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/cluster/lock/hold-cancel":
+				deletes++
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		acqCtx, cancelAcq := context.WithCancel(t.Context())
+		lock, err := client.AcquireClusterLock(acqCtx, "cluster.remove")
+		if err != nil {
+			t.Fatalf("AcquireClusterLock: %v", err)
+		}
+		cancelAcq()
+		select {
+		case <-lock.Lost():
+			t.Fatal("canceling caller acquire context closed lock.Lost()")
+		case <-time.After(50 * time.Millisecond):
+		}
+		lock.Release()
+		if deletes != 1 {
+			t.Fatalf("DELETE count after caller cancel + Release = %d, want 1", deletes)
+		}
+	})
+
+	t.Run("immediate Release after Lost never sends spurious DELETE", func(t *testing.T) {
+		for range 50 {
+			var deletes int
+			dropCh := make(chan struct{})
+			ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-race\"}\n\n"))
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+					<-dropCh
+				case r.Method == http.MethodDelete:
+					deletes++
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+			if err != nil {
+				ts.Close()
+				t.Fatal(err)
+			}
+			lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+			if err != nil {
+				ts.Close()
+				t.Fatal(err)
+			}
+			close(dropCh)
+			<-lock.Lost()
+			lock.Release()
+			ts.Close()
+			if deletes != 0 {
+				t.Fatalf("spurious DELETE sent after Lost closed: deletes=%d", deletes)
+			}
 		}
 	})
 

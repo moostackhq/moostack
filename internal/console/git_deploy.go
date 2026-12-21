@@ -256,24 +256,17 @@ func (c *Console) handleAppRebuild(w http.ResponseWriter, r *http.Request) {
 	}
 	gitRef := strings.TrimSpace(r.FormValue("git_ref"))
 	gitSecret := r.FormValue("git_secret")
-	var clusterRevPtr, appRevPtr *int64
-	if raw := strings.TrimSpace(r.FormValue("cluster_revision")); raw != "" {
-		v, perr := strconv.ParseInt(raw, 10, 64)
-		if perr != nil || v < 0 {
-			renderProblem(w, http.StatusBadRequest, shell{Title: "Bad request", Problem: "Invalid cluster_revision."})
-			return
-		}
-		clusterRevPtr = &v
+	clusterRev, perr := strconv.ParseInt(strings.TrimSpace(r.FormValue("cluster_revision")), 10, 64)
+	if perr != nil || clusterRev < 0 {
+		renderProblem(w, http.StatusBadRequest, shell{Title: "Bad request", Problem: "Missing or invalid cluster_revision."})
+		return
 	}
-	if raw := strings.TrimSpace(r.FormValue("app_revision")); raw != "" {
-		v, perr := strconv.ParseInt(raw, 10, 64)
-		if perr != nil || v < 0 {
-			renderProblem(w, http.StatusBadRequest, shell{Title: "Bad request", Problem: "Invalid app_revision."})
-			return
-		}
-		appRevPtr = &v
+	appRev, perr := strconv.ParseInt(strings.TrimSpace(r.FormValue("app_revision")), 10, 64)
+	if perr != nil || appRev < 0 {
+		renderProblem(w, http.StatusBadRequest, shell{Title: "Bad request", Problem: "Missing or invalid app_revision."})
+		return
 	}
-	op, err := c.gitBuilder.RebuildApp(ctx, ref, gitRef, gitSecret, clusterRevPtr, appRevPtr)
+	op, err := c.gitBuilder.RebuildApp(ctx, ref, gitRef, gitSecret, &clusterRev, &appRev)
 	if err != nil {
 		_, refs, _ := c.readProjects(ctx)
 		renderProblem(w, statusForAppError(err), shell{

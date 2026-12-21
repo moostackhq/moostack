@@ -200,6 +200,17 @@ func (c *Console) readProjects(ctx context.Context) ([]projectView, []model.Envi
 	return projects, refs, nil
 }
 
+func appViewFromState(a model.AppState) appView {
+	return appView{
+		Name:   a.Name,
+		Href:   appHref(a.Project, a.Environment, a.Name),
+		Ready:  a.Ready,
+		Want:   a.Want,
+		Hosts:  buildHosts(a.Hosts),
+		Images: uniqueShortImages(a.Images),
+	}
+}
+
 func groupProjects(envs []model.EnvironmentRef, apps []model.AppState) ([]projectView, []model.EnvironmentRef) {
 	groups := model.GroupProjects(envs, apps)
 	if len(groups) == 0 {
@@ -213,14 +224,7 @@ func groupProjects(envs []model.EnvironmentRef, apps []model.AppState) ([]projec
 			refs = append(refs, model.EnvironmentRef{Project: g.Name, Name: e.Name})
 			views := make([]appView, len(e.Apps))
 			for k, a := range e.Apps {
-				views[k] = appView{
-					Name:   a.Name,
-					Href:   appHref(a.Project, a.Environment, a.Name),
-					Ready:  a.Ready,
-					Want:   a.Want,
-					Hosts:  buildHosts(a.Hosts),
-					Images: uniqueShortImages(a.Images),
-				}
+				views[k] = appViewFromState(a)
 			}
 			envViews[j] = environmentView{
 				Name: e.Name,

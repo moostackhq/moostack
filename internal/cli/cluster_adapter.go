@@ -80,6 +80,20 @@ type cliClusterNodeClient struct {
 	env    Env
 }
 
+func (c *cliClusterNodeClient) AcquireClusterLock(ctx context.Context, kind string) (<-chan struct{}, func(), func(), error) {
+	lock, err := c.client.AcquireClusterLock(ctx, kind)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, nil, context.Cause(ctx)
+		}
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
+			return nil, nil, nil, cluster.ErrServerConfigUnsupported
+		}
+		return nil, nil, nil, mapNodeAPIError("", err)
+	}
+	return lock.Lost(), lock.Release, lock.Close, nil
+}
+
 func (c *cliClusterNodeClient) ClusterSnapshot(ctx context.Context) (cluster.State, bool, error) {
 	snap, err := c.client.ClusterStateSnapshot(ctx)
 	if err != nil {
@@ -138,6 +152,9 @@ func (c *cliClusterNodeClient) BootstrapCluster(ctx context.Context, ref string,
 		if err := c.client.BootstrapCluster(ctx, req); err != nil {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
+			}
+			if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
+				return cluster.ErrServerConfigUnsupported
 			}
 			return mapNodeAPIError("", err)
 		}

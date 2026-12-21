@@ -15,6 +15,7 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
+	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/store"
 	"github.com/moostackhq/moostack/internal/store/sqlite"
@@ -987,6 +988,422 @@ func TestConsoleRenameRoutePreservesExistingPathsAndRemovingEnvRefPreservesSecre
 	if _, exists := secsAfterDel["DB_URL"]; exists {
 		t.Fatalf("DB_URL still present after explicit delete: %v", secsAfterDel)
 	}
+}
+
+type hookOrchestrator struct {
+	*orchestratortest.Fake
+	onBeforeApps func()
+	onApps       func()
+	onRunning    func()
+}
+
+func (h *hookOrchestrator) Apps(ctx context.Context) ([]model.AppState, error) {
+	if h.onBeforeApps != nil {
+		h.onBeforeApps()
+	}
+	apps, err := h.Fake.Apps(ctx)
+	if h.onApps != nil {
+		h.onApps()
+	}
+	return apps, err
+}
+
+func (h *hookOrchestrator) Running(ctx context.Context) ([]model.Running, error) {
+	running, err := h.Fake.Running(ctx)
+	if h.onRunning != nil {
+		h.onRunning()
+	}
+	return running, err
+}
+
+func TestConsoleRemoveFormMatchesDisplayedDeploymentWhenReplacedMidRender(t *testing.T) {
+	t.Parallel()
+
+	t.Run("managed app replaced during page render cannot be deleted by unchanged form", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		baseOrch := &orchestratortest.Fake{}
+		if err := baseOrch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+			Name: "cp-1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64",
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		orch := &hookOrchestrator{Fake: baseOrch}
+		svc := server.NewServiceWithBootID(orch, st, "boot-mid-render")
+		authSvc := auth.New(st)
+		srv := server.New(svc, authSvc)
+		ts := httptest.NewServer(srv)
+		t.Cleanup(func() {
+			ts.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		})
+		cookies := loginConsoleSession(t, ts, authSvc)
+
+		ref := model.AppRef{Project: "acme", Environment: "prod", Name: "web"}
+		op1, _, err := svc.ApplyApp(ctx, server.AppApplyRequest{
+			Spec: model.AppSpec{
+				Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+				Containers: []model.ContainerSpec{{Name: "web", Image: "nginx:1.26", Replicas: 1}},
+			},
+			Source:                  model.AppSourceConsole,
+			ExpectedClusterRevision: 0,
+			ExpectedAppRevision:     0,
+		})
+		if err != nil {
+			t.Fatalf("deploy 1.26: %v", err)
+		}
+		if fin := waitConsoleOp(t, svc, op1.ID); fin.Status != store.OpSucceeded {
+			t.Fatalf("deploy 1.26 op = %+v", fin)
+		}
+
+		replaced := false
+		orch.onRunning = func() {
+			if replaced {
+				return
+			}
+			replaced = true
+			op2, _, err := svc.ApplyApp(ctx, server.AppApplyRequest{
+				Spec: model.AppSpec{
+					Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+					Containers: []model.ContainerSpec{{Name: "web", Image: "nginx:1.27", Replicas: 1}},
+				},
+				Source:                  model.AppSourceConsole,
+				ExpectedClusterRevision: 0,
+				ExpectedAppRevision:     1,
+			})
+			if err != nil {
+				t.Errorf("mid-render deploy 1.27: %v", err)
+				return
+			}
+			if fin := waitConsoleOp(t, svc, op2.ID); fin.Status != store.OpSucceeded {
+				t.Errorf("mid-render deploy 1.27 op = %+v", fin)
+			}
+		}
+
+		pageResp := consoleReq(t, http.MethodGet, ts.URL+"/console/projects/acme/prod/web", cookies, nil, false)
+		pageBody := readBody(t, pageResp)
+		if pageResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET app page = %d\n%s", pageResp.StatusCode, pageBody)
+		}
+		if !replaced {
+			t.Fatal("mid-render hook did not fire")
+		}
+		if !strings.Contains(pageBody, "nginx:1.26") {
+			t.Fatalf("page did not display nginx:1.26:\n%s", pageBody)
+		}
+
+		rmResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/web/remove", cookies, url.Values{
+			"cluster_revision": {extractHiddenInput(t, pageBody, "cluster_revision")},
+			"app_revision":     {extractHiddenInput(t, pageBody, "app_revision")},
+			"planned_app":      {extractHiddenInput(t, pageBody, "planned_app")},
+			"planned_pushed":   {extractHiddenInput(t, pageBody, "planned_pushed")},
+		}, false)
+		rmBody := readBody(t, rmResp)
+		if rmResp.StatusCode != http.StatusConflict {
+			t.Fatalf("submitting unchanged remove form after mid-render replace = %d, want 409\n%s", rmResp.StatusCode, rmBody)
+		}
+		liveApp, err := baseOrch.App(ctx, ref)
+		if err != nil {
+			t.Fatalf("nginx:1.27 was deleted: %v", err)
+		}
+		if len(liveApp.Images) != 1 || liveApp.Images[0] != "nginx:1.27" {
+			t.Fatalf("live app images = %v, want [nginx:1.27]", liveApp.Images)
+		}
+	})
+
+	t.Run("out-of-band app replaced during page render cannot be deleted by unchanged form", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		baseOrch := &orchestratortest.Fake{}
+		if err := baseOrch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+			Name: "cp-1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64",
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		ref := model.AppRef{Project: "acme", Environment: "prod", Name: "oob"}
+		if err := baseOrch.Deploy(ctx, model.App{
+			Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+			Containers: []model.Container{{Name: "web", Image: "nginx:1.26", Replicas: 1}},
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+
+		orch := &hookOrchestrator{Fake: baseOrch}
+		svc := server.NewServiceWithBootID(orch, st, "boot-mid-render-oob")
+		authSvc := auth.New(st)
+		srv := server.New(svc, authSvc)
+		ts := httptest.NewServer(srv)
+		t.Cleanup(func() {
+			ts.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		})
+		cookies := loginConsoleSession(t, ts, authSvc)
+
+		replaced := false
+		orch.onApps = func() {
+			if replaced {
+				return
+			}
+			replaced = true
+			if err := baseOrch.Deploy(ctx, model.App{
+				Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+				Containers: []model.Container{{Name: "web", Image: "nginx:1.27", Replicas: 1}},
+			}, func(orchestrator.Progress) {}); err != nil {
+				t.Errorf("mid-render OOB deploy 1.27: %v", err)
+			}
+		}
+
+		pageResp := consoleReq(t, http.MethodGet, ts.URL+"/console/projects/acme/prod/oob", cookies, nil, false)
+		pageBody := readBody(t, pageResp)
+		if pageResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET oob page = %d\n%s", pageResp.StatusCode, pageBody)
+		}
+		if !replaced {
+			t.Fatal("mid-render Apps hook did not fire")
+		}
+		if !strings.Contains(pageBody, "nginx:1.26") {
+			t.Fatalf("oob page did not display nginx:1.26:\n%s", pageBody)
+		}
+
+		rmResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/oob/remove", cookies, url.Values{
+			"cluster_revision": {extractHiddenInput(t, pageBody, "cluster_revision")},
+			"app_revision":     {extractHiddenInput(t, pageBody, "app_revision")},
+			"planned_app":      {extractHiddenInput(t, pageBody, "planned_app")},
+			"planned_pushed":   {extractHiddenInput(t, pageBody, "planned_pushed")},
+		}, false)
+		rmResp.Body.Close()
+		if rmResp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("OOB remove status = %d, want 303 to failed op", rmResp.StatusCode)
+		}
+		fin := waitConsoleOp(t, svc, strings.TrimPrefix(rmResp.Header.Get("Location"), "/console/operations/"))
+		if fin.Status != store.OpFailed || !strings.Contains(fin.Error, "changed meanwhile") {
+			t.Fatalf("OOB remove op = %+v, want failed with changed meanwhile", fin)
+		}
+		liveApp, err := baseOrch.App(ctx, ref)
+		if err != nil {
+			t.Fatalf("OOB nginx:1.27 was deleted: %v", err)
+		}
+		if len(liveApp.Images) != 1 || liveApp.Images[0] != "nginx:1.27" {
+			t.Fatalf("OOB live app images = %v, want [nginx:1.27]", liveApp.Images)
+		}
+	})
+
+	t.Run("mid-render deploy before Apps displays planned image and rejects stale submit", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		baseOrch := &orchestratortest.Fake{}
+		if err := baseOrch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+			Name: "cp-1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64",
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		orch := &hookOrchestrator{Fake: baseOrch}
+		svc := server.NewServiceWithBootID(orch, st, "boot-mid-before-apps")
+		authSvc := auth.New(st)
+		srv := server.New(svc, authSvc)
+		ts := httptest.NewServer(srv)
+		t.Cleanup(func() {
+			ts.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		})
+		cookies := loginConsoleSession(t, ts, authSvc)
+
+		ref := model.AppRef{Project: "acme", Environment: "prod", Name: "web"}
+		op1, _, err := svc.ApplyApp(ctx, server.AppApplyRequest{
+			Spec: model.AppSpec{
+				Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+				Containers: []model.ContainerSpec{{Name: "web", Image: "nginx:1.26", Replicas: 1}},
+			},
+			Source:                  model.AppSourceConsole,
+			ExpectedClusterRevision: 0,
+			ExpectedAppRevision:     0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fin := waitConsoleOp(t, svc, op1.ID); fin.Status != store.OpSucceeded {
+			t.Fatalf("deploy 1.26 op = %+v", fin)
+		}
+
+		replaced := false
+		orch.onBeforeApps = func() {
+			if replaced {
+				return
+			}
+			replaced = true
+			op2, _, err := svc.ApplyApp(ctx, server.AppApplyRequest{
+				Spec: model.AppSpec{
+					Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+					Containers: []model.ContainerSpec{{Name: "web", Image: "nginx:1.27", Replicas: 1}},
+				},
+				Source:                  model.AppSourceConsole,
+				ExpectedClusterRevision: 0,
+				ExpectedAppRevision:     1,
+			})
+			if err != nil {
+				t.Errorf("mid-render deploy 1.27: %v", err)
+				return
+			}
+			if fin := waitConsoleOp(t, svc, op2.ID); fin.Status != store.OpSucceeded {
+				t.Errorf("mid-render deploy 1.27 op = %+v", fin)
+			}
+		}
+
+		pageResp := consoleReq(t, http.MethodGet, ts.URL+"/console/projects/acme/prod/web", cookies, nil, false)
+		pageBody := readBody(t, pageResp)
+		if pageResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET app page = %d\n%s", pageResp.StatusCode, pageBody)
+		}
+		plannedApp := extractHiddenInput(t, pageBody, "planned_app")
+		if !strings.Contains(pageBody, `<tr><th scope="row">Images</th><td><div class="text-sm text-base-content/80 break-all">nginx:1.26</div></td></tr>`) {
+			t.Fatalf("summary Images row did not display nginx:1.26:\n%s", pageBody)
+		}
+		if !strings.Contains(plannedApp, "nginx:1.26") || strings.Contains(plannedApp, "nginx:1.27") {
+			t.Fatalf("planned_app = %q, want nginx:1.26 and not nginx:1.27", plannedApp)
+		}
+		if !strings.Contains(pageBody, "r1 (console)") {
+			t.Fatalf("page missing consistent revision/source from PlanRemoveApp record:\n%s", pageBody)
+		}
+
+		rmResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/web/remove", cookies, url.Values{
+			"cluster_revision": {extractHiddenInput(t, pageBody, "cluster_revision")},
+			"app_revision":     {extractHiddenInput(t, pageBody, "app_revision")},
+			"planned_app":      {plannedApp},
+			"planned_pushed":   {extractHiddenInput(t, pageBody, "planned_pushed")},
+		}, false)
+		rmResp.Body.Close()
+		if rmResp.StatusCode != http.StatusConflict {
+			t.Fatalf("stale remove after mid-render replace before Apps = %d, want 409", rmResp.StatusCode)
+		}
+		liveApp, err := baseOrch.App(ctx, ref)
+		if err != nil || len(liveApp.Images) != 1 || liveApp.Images[0] != "nginx:1.27" {
+			t.Fatalf("nginx:1.27 damaged: app=%+v err=%v", liveApp, err)
+		}
+	})
+
+	t.Run("PlanRemoveApp failure hides Remove form instead of omitting planned_pushed", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		baseOrch := &orchestratortest.Fake{}
+		if err := baseOrch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+			Name: "cp-1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64",
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		ref := model.AppRef{Project: "acme", Environment: "prod", Name: "regapp"}
+		if err := baseOrch.Deploy(ctx, model.App{
+			Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+			Containers: []model.Container{{Name: "web", Image: registry.Name + "/acme/prod/regapp/web:live", Replicas: 1}},
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		svc := server.NewServiceWithBootID(baseOrch, st, "boot-rm-plan-err")
+		authSvc := auth.New(st)
+		srv := server.New(svc, authSvc)
+		ts := httptest.NewServer(srv)
+		t.Cleanup(func() {
+			ts.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		})
+		cookies := loginConsoleSession(t, ts, authSvc)
+
+		pageResp := consoleReq(t, http.MethodGet, ts.URL+"/console/projects/acme/prod/regapp", cookies, nil, false)
+		pageBody := readBody(t, pageResp)
+		if pageResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET app page = %d\n%s", pageResp.StatusCode, pageBody)
+		}
+		if strings.Contains(pageBody, "/remove\"") {
+			t.Fatalf("Remove form rendered when PlanRemoveApp failed:\n%s", pageBody)
+		}
+	})
+
+	t.Run("OOB replica-only change is rejected by RemoveApp", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		baseOrch := &orchestratortest.Fake{}
+		if err := baseOrch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+			Name: "cp-1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64",
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		ref := model.AppRef{Project: "acme", Environment: "prod", Name: "scaled"}
+		if err := baseOrch.Deploy(ctx, model.App{
+			Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+			Containers: []model.Container{{Name: "web", Image: "nginx:1.26", Replicas: 1}},
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+		svc := server.NewServiceWithBootID(baseOrch, st, "boot-oob-want")
+		authSvc := auth.New(st)
+		srv := server.New(svc, authSvc)
+		ts := httptest.NewServer(srv)
+		t.Cleanup(func() {
+			ts.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		})
+		cookies := loginConsoleSession(t, ts, authSvc)
+
+		pageResp := consoleReq(t, http.MethodGet, ts.URL+"/console/projects/acme/prod/scaled", cookies, nil, false)
+		pageBody := readBody(t, pageResp)
+		if pageResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET scaled page = %d\n%s", pageResp.StatusCode, pageBody)
+		}
+
+		if err := baseOrch.Deploy(ctx, model.App{
+			Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+			Containers: []model.Container{{Name: "web", Image: "nginx:1.26", Replicas: 3}},
+		}, func(orchestrator.Progress) {}); err != nil {
+			t.Fatal(err)
+		}
+
+		rmResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/scaled/remove", cookies, url.Values{
+			"cluster_revision": {extractHiddenInput(t, pageBody, "cluster_revision")},
+			"app_revision":     {extractHiddenInput(t, pageBody, "app_revision")},
+			"planned_app":      {extractHiddenInput(t, pageBody, "planned_app")},
+			"planned_pushed":   {extractHiddenInput(t, pageBody, "planned_pushed")},
+		}, false)
+		rmResp.Body.Close()
+		if rmResp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("remove status = %d, want 303 to failed op", rmResp.StatusCode)
+		}
+		fin := waitConsoleOp(t, svc, strings.TrimPrefix(rmResp.Header.Get("Location"), "/console/operations/"))
+		if fin.Status != store.OpFailed || !strings.Contains(fin.Error, "changed meanwhile") {
+			t.Fatalf("replica-drift remove op = %+v, want failed with changed meanwhile", fin)
+		}
+		if live, err := baseOrch.App(ctx, ref); err != nil || live.Want != 3 {
+			t.Fatalf("scaled app damaged: app=%+v err=%v", live, err)
+		}
+	})
 }
 
 func readBody(t *testing.T, resp *http.Response) string {

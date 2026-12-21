@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1166,4 +1167,291 @@ func TestExpiredJoinTokenDoesNotDeleteReplacementWorker(t *testing.T) {
 			t.Fatalf("pending_uninstall worker status overwritten to %q", after.Status)
 		}
 	})
+}
+
+func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("expired prepared token retries DeleteNode after transient failure", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+
+		_, raw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "worker-retry"})
+		var tok server.CreateJoinTokenResponse
+		_ = json.Unmarshal(raw, &tok)
+		resp, body := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tok.ID+"/prepare", tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			Name:           "worker-retry",
+			PrivateAddress: "10.0.1.40",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("prepare = %d: %s", resp.StatusCode, body)
+		}
+		orch.PutLiveNode(model.Node{
+			Name:           "worker-retry",
+			PrivateAddress: netip.MustParseAddr("10.0.1.40"),
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		orch.SetNodeNotReady("worker-retry", true)
+		rec, _ := st.GetJoinToken(ctx, tok.ID)
+		rec.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+		if err := st.UpdateJoinToken(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+
+		orch.Fail("DeleteNode", errors.New("api timeout"))
+		if err := svc.ReconcileJoinTokens(ctx); err == nil {
+			t.Fatal("ReconcileJoinTokens succeeded despite DeleteNode failure, want error")
+		}
+		mid, _ := st.GetJoinToken(ctx, tok.ID)
+		if mid.Status.Terminal() {
+			t.Fatalf("join token marked terminal %q despite failed DeleteNode", mid.Status)
+		}
+
+		orch.Fail("DeleteNode", nil)
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("retry ReconcileJoinTokens: %v", err)
+		}
+		after, _ := st.GetJoinToken(ctx, tok.ID)
+		if after.Status != store.JoinTokenExpired {
+			t.Fatalf("join token status after retry = %q, want expired", after.Status)
+		}
+		liveNodes, _ := orch.Nodes(ctx)
+		for _, ln := range liveNodes {
+			if ln.Name == "worker-retry" {
+				t.Fatalf("orphaned worker-retry survived reconciliation retry: %+v", liveNodes)
+			}
+		}
+	})
+
+	t.Run("FailNodeJoin and RevokeJoinToken retry orphaned worker cleanup on next reconciliation", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+
+		prepareOrphan := func(name, ip string) server.CreateJoinTokenResponse {
+			t.Helper()
+			_, raw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: name})
+			var tok server.CreateJoinTokenResponse
+			_ = json.Unmarshal(raw, &tok)
+			resp, body := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tok.ID+"/prepare", tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+				Name:           name,
+				PrivateAddress: ip,
+				Interface:      "enp0s5",
+				Architecture:   "amd64",
+				MemoryMiB:      2048,
+			})
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("prepare %s = %d: %s", name, resp.StatusCode, body)
+			}
+			orch.PutLiveNode(model.Node{
+				Name:           name,
+				PrivateAddress: netip.MustParseAddr(ip),
+				Interface:      "enp0s5",
+				Architecture:   "amd64",
+				MemoryMiB:      2048,
+			})
+			orch.SetNodeNotReady(name, true)
+			return tok
+		}
+
+		tokFail := prepareOrphan("worker-fail-retry", "10.0.1.41")
+		tokRev := prepareOrphan("worker-rev-retry", "10.0.1.42")
+
+		orch.Fail("DeleteNode", errors.New("api timeout"))
+		if err := svc.FailNodeJoin(ctx, tokFail.ID, tokFail.Bundle.JoinSecret, "agent install failed"); err == nil {
+			t.Fatal("FailNodeJoin succeeded despite DeleteNode failure")
+		}
+		if err := svc.RevokeJoinToken(ctx, tokRev.ID); err == nil {
+			t.Fatal("RevokeJoinToken succeeded despite DeleteNode failure")
+		}
+
+		orch.SetNodeNotReady("worker-fail-retry", false)
+		orch.SetNodeNotReady("worker-rev-retry", false)
+		if _, err := svc.CompleteNodeJoin(ctx, tokFail.ID, tokFail.Bundle.JoinSecret); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("CompleteNodeJoin on rolling-back failed token = %v, want ErrConflict", err)
+		}
+		if _, err := svc.CompleteNodeJoin(ctx, tokRev.ID, tokRev.Bundle.JoinSecret); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("CompleteNodeJoin on rolling-back revoked token = %v, want ErrConflict", err)
+		}
+
+		orch.Fail("DeleteNode", nil)
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens after DeleteNode recovery: %v", err)
+		}
+		gotFail, _ := st.GetJoinToken(ctx, tokFail.ID)
+		if gotFail.Status != store.JoinTokenFailed {
+			t.Fatalf("failed token status = %q, want failed", gotFail.Status)
+		}
+		gotRev, _ := st.GetJoinToken(ctx, tokRev.ID)
+		if gotRev.Status != store.JoinTokenRevoked {
+			t.Fatalf("revoked token status = %q, want revoked", gotRev.Status)
+		}
+		liveNodes, _ := orch.Nodes(ctx)
+		for _, ln := range liveNodes {
+			if ln.Name == "worker-fail-retry" || ln.Name == "worker-rev-retry" {
+				t.Fatalf("orphaned node %s survived reconciliation: %+v", ln.Name, liveNodes)
+			}
+		}
+	})
+
+	t.Run("transient Nodes error during FailNodeJoin and RevokeJoinToken persists rollback intent", func(t *testing.T) {
+		_, svc, orch, st, _ := newNodeTestEnv(t)
+		ctx := t.Context()
+
+		prepareOrphan := func(name, ip string) server.CreateJoinTokenResponse {
+			tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: name})
+			if err != nil {
+				t.Fatalf("CreateJoinToken(%s): %v", name, err)
+			}
+			if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+				PrivateAddress: ip, Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+			}); err != nil {
+				t.Fatalf("PrepareNodeJoin(%s): %v", name, err)
+			}
+			orch.PutLiveNode(model.Node{
+				Name: name, PrivateAddress: netip.MustParseAddr(ip),
+				Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+			})
+			return tok
+		}
+
+		tokFail := prepareOrphan("worker-nodes-fail", "10.0.1.51")
+		tokRev := prepareOrphan("worker-nodes-rev", "10.0.1.52")
+
+		orch.Fail("Nodes", errors.New("api server unavailable"))
+		if err := svc.FailNodeJoin(ctx, tokFail.ID, tokFail.Bundle.JoinSecret, "join token expired"); err == nil {
+			t.Fatal("FailNodeJoin succeeded despite Nodes error")
+		}
+		if err := svc.RevokeJoinToken(ctx, tokRev.ID); err == nil {
+			t.Fatal("RevokeJoinToken succeeded despite Nodes error")
+		}
+
+		orch.Fail("Nodes", nil)
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens after Nodes recovery: %v", err)
+		}
+		gotFail, _ := st.GetJoinToken(ctx, tokFail.ID)
+		if gotFail.Status != store.JoinTokenFailed {
+			t.Fatalf("failed token status = %q, want failed", gotFail.Status)
+		}
+		gotRev, _ := st.GetJoinToken(ctx, tokRev.ID)
+		if gotRev.Status != store.JoinTokenRevoked {
+			t.Fatalf("revoked token status = %q, want revoked", gotRev.Status)
+		}
+		if _, err := st.GetNode(ctx, "worker-nodes-fail"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("failed worker auto-finalized into store: err=%v", err)
+		}
+		if _, err := st.GetNode(ctx, "worker-nodes-rev"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("revoked worker auto-finalized into store: err=%v", err)
+		}
+	})
+
+	t.Run("canceled caller context still persists rollback intent and ClaimJoinTokenBundle rejects rolling-back token", func(t *testing.T) {
+		ctx := t.Context()
+		baseOrch := &orchestratortest.Fake{}
+		baseOrch.PutLiveNode(model.Node{
+			Name: "node1", ControlPlane: true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.1"), PublicAddress: netip.MustParseAddr("203.0.113.10"),
+			Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		revokeCtx, cancelRevoke := context.WithCancel(ctx)
+		orch := &cancelOnDeleteJoinTokenOrch{Fake: baseOrch, onDelete: cancelRevoke}
+		svc := server.NewServiceWithBootID(orch, st, "boot-cancel-persist")
+		defer svc.Shutdown(context.Background())
+
+		tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-ctx-cancel"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.RevokeJoinToken(revokeCtx, tok.ID); err == nil {
+			t.Fatal("RevokeJoinToken with DeleteJoinToken timeout = nil, want error")
+		}
+
+		got, err := st.GetJoinToken(ctx, tok.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.RevokedAt == nil {
+			t.Fatalf("RevokedAt not persisted under canceled caller ctx: %+v", got)
+		}
+		hash := sha256.Sum256([]byte(tok.Bundle.JoinSecret))
+		if _, err := st.ClaimJoinTokenBundle(ctx, tok.ID, hash, time.Now().UTC().Add(-time.Minute)); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("ClaimJoinTokenBundle on rolling-back token = %v, want ErrConflict", err)
+		}
+	})
+
+	t.Run("ListJoinTokens store error fails isolation reconciliation", func(t *testing.T) {
+		ctx := t.Context()
+		orch := &orchestratortest.Fake{}
+		orch.PutLiveNode(model.Node{
+			Name: "node1", ControlPlane: true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.1"), PublicAddress: netip.MustParseAddr("203.0.113.10"),
+			Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		baseSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer baseSt.Close()
+		fst := &failingListJoinTokensStore{Store: baseSt}
+		svc := server.NewServiceWithBootID(orch, fst, "boot-list-jt-err")
+		defer svc.Shutdown(context.Background())
+
+		tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-iso"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			PrivateAddress: "10.0.1.60", Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fst.failAfter = 1
+		fst.failList = errors.New("sqlite busy")
+		err = svc.RevokeJoinToken(ctx, tok.ID)
+		if err == nil || !strings.Contains(err.Error(), "reconciling node isolation") {
+			t.Fatalf("RevokeJoinToken err = %v, want reconciling node isolation error", err)
+		}
+	})
+}
+
+type failingListJoinTokensStore struct {
+	store.Store
+	calls     int
+	failAfter int
+	failList  error
+}
+
+func (f *failingListJoinTokensStore) ListJoinTokens(ctx context.Context) ([]store.JoinTokenRecord, error) {
+	if f.failList != nil {
+		f.calls++
+		if f.calls > f.failAfter {
+			return nil, f.failList
+		}
+	}
+	return f.Store.ListJoinTokens(ctx)
+}
+
+type cancelOnDeleteJoinTokenOrch struct {
+	*orchestratortest.Fake
+	onDelete func()
+}
+
+func (o *cancelOnDeleteJoinTokenOrch) DeleteJoinToken(ctx context.Context, id string) error {
+	if o.onDelete != nil {
+		o.onDelete()
+		return context.DeadlineExceeded
+	}
+	return o.Fake.DeleteJoinToken(ctx, id)
 }

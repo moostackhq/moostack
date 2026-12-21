@@ -36,6 +36,7 @@ type RemoveAppPlan struct {
 	AppRevision     int64
 	App             model.AppState
 	Pushed          []registry.Pushed
+	Record          *store.AppRecord
 }
 
 type AppManager interface {

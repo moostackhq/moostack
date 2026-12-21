@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/store"
 )
@@ -20,6 +21,8 @@ type appPage struct {
 	App                 appView
 	Containers          []runningContainerView
 	CanManage           bool
+	CanRemove           bool
+	CanGitBuild         bool
 	AppRevision         int64
 	ClusterRevision     int64
 	Source              string
@@ -33,6 +36,10 @@ type appPage struct {
 	RemoveHref          string
 	RemovePlannedApp    string
 	RemovePlannedPushed string
+}
+
+func hasLiveAppState(st model.AppState) bool {
+	return len(st.Containers) > 0 || len(st.Cron) > 0 || len(st.Volumes) > 0 || len(st.Images) > 0 || len(st.Hosts) > 0 || len(st.VolumeSpecs) > 0 || st.Want > 0
 }
 
 func (a appView) ZeroRunningAlert() string {
@@ -49,14 +56,60 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), readTimeout)
 	defer cancel()
-	projects, refs, ok := c.loadProjectsContext(ctx, w, r)
-	if !ok {
-		return
-	}
 
 	projectName := r.PathValue("project")
 	envName := r.PathValue("environment")
 	appName := r.PathValue("app")
+	ref := model.AppRef{Project: projectName, Environment: envName, Name: appName}
+
+	var (
+		rmPlan  RemoveAppPlan
+		rmErr   error
+		rec     store.AppRecord
+		recErr  error
+		haveRec bool
+		rt      ClusterRuntimeInfo
+		rtErr   error
+		haveRT  bool
+	)
+	validRef := model.CheckName(projectName) == nil && model.CheckName(envName) == nil && model.CheckName(appName) == nil
+	if c.apps != nil && validRef {
+		rmPlan, rmErr = c.apps.PlanRemoveApp(ctx, ref)
+		if r.Context().Err() != nil {
+			return
+		}
+		if rmErr == nil {
+			if rmPlan.Record != nil {
+				rec = *rmPlan.Record
+				haveRec = true
+			} else if rmPlan.AppRevision > 0 {
+				rec, recErr = c.apps.GetAppRecord(ctx, ref)
+				haveRec = true
+				if r.Context().Err() != nil {
+					return
+				}
+			}
+		} else {
+			if !errors.Is(rmErr, orchestrator.ErrNoApp) {
+				slog.WarnContext(ctx, "planning app removal for app page", "app", ref.String(), "err", rmErr)
+				rt, rtErr = c.apps.ClusterRuntime(ctx)
+				haveRT = true
+				if r.Context().Err() != nil {
+					return
+				}
+			}
+			rec, recErr = c.apps.GetAppRecord(ctx, ref)
+			haveRec = true
+			if r.Context().Err() != nil {
+				return
+			}
+		}
+	}
+
+	projects, refs, ok := c.loadProjectsContext(ctx, w, r)
+	if !ok {
+		return
+	}
 
 	env, crumbs, ok := findEnvironment(projects, projectName, envName)
 	if !ok {
@@ -77,6 +130,66 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 			Problem:     "No such app.",
 		})
 		return
+	}
+
+	if c.apps != nil {
+		if !validRef {
+			rmPlan, rmErr = c.apps.PlanRemoveApp(ctx, ref)
+			if r.Context().Err() != nil {
+				return
+			}
+			if rmErr == nil {
+				if rmPlan.Record != nil {
+					rec = *rmPlan.Record
+					haveRec = true
+				} else if rmPlan.AppRevision > 0 {
+					rec, recErr = c.apps.GetAppRecord(ctx, ref)
+					haveRec = true
+					if r.Context().Err() != nil {
+						return
+					}
+				}
+			} else {
+				if !errors.Is(rmErr, orchestrator.ErrNoApp) {
+					slog.WarnContext(ctx, "planning app removal for app page", "app", ref.String(), "err", rmErr)
+				}
+				rec, recErr = c.apps.GetAppRecord(ctx, ref)
+				haveRec = true
+				if r.Context().Err() != nil {
+					return
+				}
+			}
+		}
+		if haveRec && recErr != nil && !errors.Is(recErr, store.ErrNotFound) {
+			slog.ErrorContext(ctx, "reading app record for app page", "app", ref.String(), "err", recErr)
+			renderProblem(w, http.StatusBadGateway, shell{
+				Title:             "Error",
+				Section:           sectionProjects,
+				ActiveProject:     projectName,
+				ActiveEnvironment: envName,
+				Drawer:            buildDrawer(refs, projectName, envName),
+				Problem:           "Could not read app specification.",
+			})
+			return
+		}
+		if rmErr != nil && !haveRT {
+			rt, rtErr = c.apps.ClusterRuntime(ctx)
+			if r.Context().Err() != nil {
+				return
+			}
+		}
+		if rmErr != nil && rtErr != nil {
+			slog.ErrorContext(ctx, "reading cluster runtime for app page", "app", ref.String(), "err", rtErr)
+			renderProblem(w, http.StatusBadGateway, shell{
+				Title:             "Error",
+				Section:           sectionProjects,
+				ActiveProject:     projectName,
+				ActiveEnvironment: envName,
+				Drawer:            buildDrawer(refs, projectName, envName),
+				Problem:           "The cluster can't be read.",
+			})
+			return
+		}
 	}
 
 	running, err := c.orchestrator.Running(ctx)
@@ -116,69 +229,45 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 		Containers: containers,
 	}
 	if c.apps != nil {
-		ref := model.AppRef{Project: projectName, Environment: envName, Name: appName}
-		rt, rtErr := c.apps.ClusterRuntime(ctx)
-		if rtErr != nil {
-			slog.ErrorContext(ctx, "reading cluster runtime for app page", "app", ref.String(), "err", rtErr)
-			renderProblem(w, http.StatusBadGateway, shell{
-				Title:             "Error",
-				Section:           sectionProjects,
-				ActiveProject:     projectName,
-				ActiveEnvironment: envName,
-				Drawer:            buildDrawer(refs, projectName, envName),
-				Problem:           "The cluster can't be read.",
-			})
-			return
-		}
-		rec, recErr := c.apps.GetAppRecord(ctx, ref)
-		if recErr != nil && !errors.Is(recErr, store.ErrNotFound) {
-			slog.ErrorContext(ctx, "reading app record for app page", "app", ref.String(), "err", recErr)
-			renderProblem(w, http.StatusBadGateway, shell{
-				Title:             "Error",
-				Section:           sectionProjects,
-				ActiveProject:     projectName,
-				ActiveEnvironment: envName,
-				Drawer:            buildDrawer(refs, projectName, envName),
-				Problem:           "Could not read app specification.",
-			})
-			return
-		}
 		page.CanManage = true
+		page.CanGitBuild = c.gitBuilder != nil
 		base := appHref(projectName, envName, appName)
 		page.EditHref = base + "/edit"
 		page.SecretsHref = base + "/secrets"
 		page.ExportHref = base + "/export"
 		page.RebuildHref = base + "/rebuild"
 		page.RemoveHref = base + "/remove"
-		page.ClusterRevision = rt.ClusterRevision
-		if recErr == nil {
-			page.AppRevision = rec.Revision
-			page.Source = string(rec.Source)
-			page.SecretKeys = slices.Sorted(maps.Keys(rec.SecretHashes))
-			page.PullCredentials = rec.Spec.PullCredentials
-			page.Git = rec.Spec.Git
-		}
-		if rmPlan, rmErr := c.apps.PlanRemoveApp(ctx, ref); rmErr == nil {
+		if rmErr == nil {
+			if hasLiveAppState(rmPlan.App) {
+				page.App = appViewFromState(rmPlan.App)
+			}
 			page.ClusterRevision = rmPlan.ClusterRevision
 			page.AppRevision = rmPlan.AppRevision
-			if raw, jerr := json.Marshal(rmPlan.App); jerr == nil {
-				page.RemovePlannedApp = string(raw)
+			if haveRec && recErr == nil && rec.Revision == rmPlan.AppRevision {
+				page.Source = string(rec.Source)
+				page.SecretKeys = slices.Sorted(maps.Keys(rec.SecretHashes))
+				page.PullCredentials = rec.Spec.PullCredentials
+				page.Git = rec.Spec.Git
 			}
+			rawAppJSON, appErr := json.Marshal(rmPlan.App)
 			pushed := rmPlan.Pushed
 			if pushed == nil {
 				pushed = []registry.Pushed{}
 			}
-			if raw, jerr := json.Marshal(pushed); jerr == nil {
-				page.RemovePlannedPushed = string(raw)
+			rawPushedJSON, pushedErr := json.Marshal(pushed)
+			if appErr == nil && pushedErr == nil {
+				page.RemovePlannedApp = string(rawAppJSON)
+				page.RemovePlannedPushed = string(rawPushedJSON)
+				page.CanRemove = true
 			}
-		} else if liveApps, aerr := c.orchestrator.Apps(ctx); aerr == nil {
-			for _, liveApp := range liveApps {
-				if liveApp.Project == ref.Project && liveApp.Environment == ref.Environment && liveApp.Name == ref.Name {
-					if raw, jerr := json.Marshal(liveApp); jerr == nil {
-						page.RemovePlannedApp = string(raw)
-					}
-					break
-				}
+		} else {
+			page.ClusterRevision = rt.ClusterRevision
+			if haveRec && recErr == nil {
+				page.AppRevision = rec.Revision
+				page.Source = string(rec.Source)
+				page.SecretKeys = slices.Sorted(maps.Keys(rec.SecretHashes))
+				page.PullCredentials = rec.Spec.PullCredentials
+				page.Git = rec.Spec.Git
 			}
 		}
 	}

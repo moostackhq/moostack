@@ -52,10 +52,11 @@ func (e *StatusError) Error() string {
 }
 
 type Client struct {
-	baseURL  string
-	token    string
-	http     *http.Client
-	wsDialer *websocket.Dialer
+	baseURL            string
+	token              string
+	http               *http.Client
+	wsDialer           *websocket.Dialer
+	lockSilenceTimeout time.Duration
 }
 
 func NewDirect(baseURL, token, certPin string) (*Client, error) {

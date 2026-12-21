@@ -187,7 +187,30 @@ func TestConsoleGitDeployFormSubmitAndRebuild(t *testing.T) {
 		t.Fatal("app page leaked plaintext git token!")
 	}
 
-	rebForm := url.Values{"git_ref": {"v1.1.0"}}
+	for _, badRebForm := range []url.Values{
+		{"git_ref": {"v1.1.0"}},
+		{"git_ref": {"v1.1.0"}, "cluster_revision": {"0"}},
+		{"git_ref": {"v1.1.0"}, "app_revision": {"1"}},
+	} {
+		req, _ = http.NewRequest(http.MethodPost, ts.URL+"/console/projects/acme/prod/gitapp/rebuild", strings.NewReader(badRebForm.Encode()))
+		req.AddCookie(cookie)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		resp, err = client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = readAllClose(t, resp)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /rebuild %v = %d, want 400", badRebForm, resp.StatusCode)
+		}
+	}
+
+	rebForm := url.Values{
+		"git_ref":          {"v1.1.0"},
+		"cluster_revision": {extractHiddenInput(t, appHTML, "cluster_revision")},
+		"app_revision":     {extractHiddenInput(t, appHTML, "app_revision")},
+	}
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/console/projects/acme/prod/gitapp/rebuild", strings.NewReader(rebForm.Encode()))
 	req.AddCookie(cookie)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

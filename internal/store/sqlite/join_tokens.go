@@ -210,7 +210,7 @@ func (s *Store) ClaimJoinTokenBundle(ctx context.Context, id string, secretHash 
 		if subtle.ConstantTimeCompare(tok.SecretHash[:], secretHash[:]) != 1 {
 			return store.ErrNotFound
 		}
-		if tok.Status != store.JoinTokenPending || !tok.ExpiresAt.After(now) {
+		if tok.Status != store.JoinTokenPending || tok.Error != "" || tok.RevokedAt != nil || !tok.ExpiresAt.After(now) {
 			return store.ErrConflict
 		}
 		if tok.BundleFetchedAt != nil {
@@ -219,7 +219,7 @@ func (s *Store) ClaimJoinTokenBundle(ctx context.Context, id string, secretHash 
 		res, err := tx.ExecContext(ctx, `
 			UPDATE join_tokens
 			SET bundle_fetched_at = ?
-			WHERE id = ? AND status = 'pending' AND bundle_fetched_at IS NULL
+			WHERE id = ? AND status = 'pending' AND error = '' AND revoked_at IS NULL AND bundle_fetched_at IS NULL
 		`, formatTime(now), id)
 		if err != nil {
 			return err

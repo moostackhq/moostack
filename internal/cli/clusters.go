@@ -320,11 +320,16 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		return fmt.Errorf("cluster %s changed in the remote meanwhile; run again", ref)
 	}
 	var (
-		serverLock    *apiclient.ClusterLock
-		cleanupAPI    func()
-		cpUninstalled bool
+		serverLock          *apiclient.ClusterLock
+		cleanupAPI          func()
+		cpUninstalled       bool
+		teardownCtx         = ctx
+		stopServerLockWatch func()
 	)
 	defer func() {
+		if stopServerLockWatch != nil {
+			stopServerLockWatch()
+		}
 		if serverLock != nil {
 			if cpUninstalled {
 				serverLock.Close()
@@ -378,6 +383,7 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 				lockHandle, lerr := apiClient.AcquireClusterLock(ctx, "cluster.remove")
 				if lerr == nil {
 					serverLock = lockHandle
+					teardownCtx, stopServerLockWatch = watchServerLock(ctx, serverLock.Lost())
 				} else {
 					if orchestrator.IsLockLost(ctx, lerr) {
 						return orchestrator.ErrLockLost
@@ -410,13 +416,13 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 						return fmt.Errorf("acquiring cluster lock on %s: %w; run again", ref, mapNodeAPIError("", lerr))
 					}
 				}
-				snapNow, serr := apiClient.ClusterStateSnapshot(ctx)
+				snapNow, serr := apiClient.ClusterStateSnapshot(teardownCtx)
 				if serr != nil {
-					if orchestrator.IsLockLost(ctx, serr) {
+					if orchestrator.IsLockLost(teardownCtx, serr) {
 						return orchestrator.ErrLockLost
 					}
-					if ctx.Err() != nil {
-						return context.Cause(ctx)
+					if teardownCtx.Err() != nil {
+						return context.Cause(teardownCtx)
 					}
 					if hadServerSnap || !cmd.Bool("unreachable") {
 						if se, isStatus := errors.AsType[*apiclient.StatusError](serr); !(isStatus && se.StatusCode == 404 && !hadServerSnap) {
@@ -428,6 +434,9 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 					if !hadServerSnap || !sameClusterNodeSet(stNow.Nodes, serverNodesBefore) {
 						return fmt.Errorf("cluster %s nodes changed on the server meanwhile; run again", ref)
 					}
+				}
+				if orchestrator.IsLockLost(teardownCtx, nil) {
+					return orchestrator.ErrLockLost
 				}
 			}
 		}
@@ -444,13 +453,24 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		if !ok {
 			continue
 		}
+		if orchestrator.IsLockLost(teardownCtx, nil) {
+			flags := ""
+			if len(gone) > 0 {
+				flags = "--unreachable "
+			}
+			return fmt.Errorf("uninstalling from %s on %s: %w; run mooctl cluster remove %s%s again", n.Name, ref, orchestrator.ErrLockLost, flags, ref)
+		}
+		nodeCtx := teardownCtx
+		if n.ControlPlane {
+			nodeCtx = ctx
+		}
 		uninstalling := r.Step("Uninstalling k3s from " + n.Name)
-		if err := uninstall(ctx, orch, c, n); err != nil {
+		if err := uninstall(nodeCtx, orch, c, n); err != nil {
 			uninstalling.Fail()
-			if orchestrator.IsLockLost(ctx, err) {
+			if orchestrator.IsLockLost(nodeCtx, err) {
 				err = orchestrator.ErrLockLost
-			} else if ctx.Err() != nil {
-				err = context.Cause(ctx)
+			} else if nodeCtx.Err() != nil {
+				err = context.Cause(nodeCtx)
 			}
 			flags := ""
 			if len(gone) > 0 {
@@ -475,6 +495,39 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 		r.Warn("%s couldn't be reached; if k3s still runs there, uninstall it there.", g)
 	}
 	return err
+}
+
+func watchServerLock(parent context.Context, serverLost <-chan struct{}) (context.Context, func()) {
+	if serverLost == nil {
+		return parent, func() {}
+	}
+	lockCtx, cancelLock := context.WithCancelCause(orchestrator.WithLock(parent, serverLost))
+	if parent.Err() != nil {
+		return lockCtx, func() { cancelLock(nil) }
+	}
+	select {
+	case <-serverLost:
+		if parent.Err() == nil {
+			cancelLock(orchestrator.ErrLockLost)
+		}
+		return lockCtx, func() { cancelLock(nil) }
+	default:
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-serverLost:
+			if parent.Err() == nil {
+				cancelLock(orchestrator.ErrLockLost)
+			}
+		case <-lockCtx.Done():
+		}
+	}()
+	return lockCtx, func() {
+		cancelLock(nil)
+		<-done
+	}
 }
 
 func sameClusterNodeSet(a, b []cluster.Node) bool {

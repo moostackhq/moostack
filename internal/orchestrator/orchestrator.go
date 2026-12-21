@@ -92,27 +92,61 @@ var ErrLockLost = errors.New("the connection that holds the operation lock dropp
 
 type lockKey struct{}
 
+type lockNode struct {
+	lost     <-chan struct{}
+	combined <-chan struct{}
+	parent   *lockNode
+}
+
 func WithLock(ctx context.Context, lost <-chan struct{}) context.Context {
 	if lost == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, lockKey{}, lost)
+	prev, _ := ctx.Value(lockKey{}).(*lockNode)
+	combined := lost
+	if prev != nil {
+		merged := make(chan struct{})
+		parentCh := prev.combined
+		go func() {
+			select {
+			case <-lost:
+				close(merged)
+			case <-parentCh:
+				close(merged)
+			case <-ctx.Done():
+				select {
+				case <-lost:
+					close(merged)
+				case <-parentCh:
+					close(merged)
+				default:
+				}
+			}
+		}()
+		combined = merged
+	}
+	return context.WithValue(ctx, lockKey{}, &lockNode{lost: lost, combined: combined, parent: prev})
 }
 
 func LockLost(ctx context.Context) <-chan struct{} {
-	lost, _ := ctx.Value(lockKey{}).(<-chan struct{})
-	return lost
+	node, _ := ctx.Value(lockKey{}).(*lockNode)
+	if node == nil {
+		return nil
+	}
+	return node.combined
 }
 
 func IsLockLost(ctx context.Context, err error) bool {
 	if errors.Is(err, ErrLockLost) || errors.Is(context.Cause(ctx), ErrLockLost) {
 		return true
 	}
-	if lost := LockLost(ctx); lost != nil {
-		select {
-		case <-lost:
-			return true
-		default:
+	for node, _ := ctx.Value(lockKey{}).(*lockNode); node != nil; node = node.parent {
+		if node.lost != nil {
+			select {
+			case <-node.lost:
+				return true
+			default:
+			}
 		}
 	}
 	return false

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/apiclient"
+	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/hostkeys"
 	"github.com/moostackhq/moostack/internal/model"
@@ -702,6 +704,444 @@ func TestClusterHostKeyPinningAndLifecycleGuards(t *testing.T) {
 		}
 		if berr := svc.BootstrapCluster(t.Context(), server.BootstrapClusterRequest{CheckLockOnly: true}); berr != nil {
 			t.Fatalf("server lock remained held after failed cluster remove: %v", berr)
+		}
+	})
+
+	t.Run("cluster remove aborts teardown when server lock drops during worker uninstall", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		mustRun(t, c, home, "cluster", "node-add", "root@h2")
+
+		st, err := c.ensureStateStore(t.Context(), prodDir(t, home).Cluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		csRec, err := st.GetClusterState(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodeRecs, err := st.ListNodes(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dropLock := make(chan struct{})
+		srvDrop := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cluster/state":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(server.ClusterStateSnapshotResponse{
+					ClusterState: &csRec,
+					NodeRecords:  nodeRecs,
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-drop-worker\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-dropLock:
+				case <-r.Context().Done():
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srvDrop.Close()
+		pin := apiclient.CertFingerprint(srvDrop.Certificate())
+
+		var uninstalled []string
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		baseOrch := env.Orchestrator
+		env.Orchestrator = func(host orchestrator.Host) orchestrator.Orchestrator {
+			return &uninstallHookOrchestrator{
+				Orchestrator: baseOrch(host),
+				onUninstall: func(ctx context.Context, host orchestrator.Host, n model.Node) error {
+					uninstalled = append(uninstalled, n.Name)
+					if !n.ControlPlane {
+						close(dropLock)
+						select {
+						case <-ctx.Done():
+							return context.Cause(ctx)
+						case <-time.After(3 * time.Second):
+							return errors.New("worker uninstall context was not canceled on server lock loss")
+						}
+					}
+					return nil
+				},
+			}
+		}
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(srvDrop.URL, "tok-drop", pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "prod", nil }}
+			return pt, pt
+		}
+		err = New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		if !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("cluster remove err = %v, want ErrLockLost", err)
+		}
+		if slices.Contains(uninstalled, "node1") {
+			t.Fatalf("control plane node1 was uninstalled after server lock loss: %v", uninstalled)
+		}
+		if _, statErr := os.Stat(prodDir(t, home).Path); statErr != nil {
+			t.Fatalf("cluster dir removed after server lock loss: %v", statErr)
+		}
+	})
+
+	t.Run("cluster remove aborts before control plane uninstall when server lock drops after snapshot", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+		dropLock := make(chan struct{})
+		lockClosed := make(chan struct{})
+		snapCount := 0
+		srvDrop := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cluster/state":
+				snapCount++
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(server.ClusterStateSnapshotResponse{
+					ClusterState: &store.ClusterRecord{Ref: "prod"},
+					NodeRecords: []store.NodeRecord{
+						{Name: "node1", ControlPlane: true, Target: "root@h1", PrivateAddress: "10.0.0.1", Status: store.NodeStatusActive},
+					},
+				})
+				if snapCount == 2 {
+					select {
+					case <-dropLock:
+					default:
+						close(dropLock)
+					}
+					<-lockClosed
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				defer close(lockClosed)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-drop-cp\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-dropLock:
+				case <-r.Context().Done():
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srvDrop.Close()
+		pin := apiclient.CertFingerprint(srvDrop.Certificate())
+
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(srvDrop.URL, "tok-drop-cp", pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "prod", nil }}
+			return pt, pt
+		}
+		err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		if !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("cluster remove err = %v, want ErrLockLost", err)
+		}
+		if got := c.orch.made("Uninstall"); len(got) != 0 {
+			t.Fatalf("cluster remove ran Uninstall after server lock dropped before CP teardown: %v", got)
+		}
+	})
+
+	t.Run("cluster remove finishes CP uninstall when server stream drops during CP uninstall", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+		dropLock := make(chan struct{})
+		lockClosed := make(chan struct{})
+		srvDrop := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cluster/state":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(server.ClusterStateSnapshotResponse{
+					ClusterState: &store.ClusterRecord{Ref: "prod"},
+					NodeRecords: []store.NodeRecord{
+						{Name: "node1", ControlPlane: true, Target: "root@h1", PrivateAddress: "10.0.0.1", Status: store.NodeStatusActive},
+					},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				defer close(lockClosed)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-cp-die\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-dropLock:
+				case <-r.Context().Done():
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srvDrop.Close()
+		pin := apiclient.CertFingerprint(srvDrop.Certificate())
+
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		baseOrch := env.Orchestrator
+		env.Orchestrator = func(host orchestrator.Host) orchestrator.Orchestrator {
+			return &uninstallHookOrchestrator{
+				Orchestrator: baseOrch(host),
+				onUninstall: func(ctx context.Context, host orchestrator.Host, n model.Node) error {
+					select {
+					case <-dropLock:
+					default:
+						close(dropLock)
+					}
+					<-lockClosed
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return baseOrch(host).Uninstall(ctx, host, n)
+				},
+			}
+		}
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(srvDrop.URL, "tok-cp-die", pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "prod", nil }}
+			return pt, pt
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"}); err != nil {
+			t.Fatalf("cluster remove failed when server stream dropped during CP uninstall: %v\n%s", err, out.String())
+		}
+	})
+
+	t.Run("last-node removal fails closed when lock check returns HTTP 503", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+		st, err := c.ensureStateStore(t.Context(), prodDir(t, home).Cluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		csRec, err := st.GetClusterState(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodeRecs, err := st.ListNodes(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bootstrapStatus := http.StatusServiceUnavailable
+		srv503 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cluster/state":
+				_ = json.NewEncoder(w).Encode(server.ClusterStateSnapshotResponse{
+					ClusterState: &csRec,
+					NodeRecords:  nodeRecs,
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/bootstrap":
+				w.WriteHeader(bootstrapStatus)
+				_, _ = w.Write([]byte(`{"code":"service_unavailable","message":"server is shutting down"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv503.Close()
+		pin := apiclient.CertFingerprint(srv503.Certificate())
+
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(srv503.URL, "tok-last-503", pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--yes", "node1"}); err == nil {
+			t.Fatalf("last-node node-remove succeeded despite HTTP 503 lock check\n%s", out.String())
+		}
+		if got := c.orch.made("Uninstall"); len(got) != 0 {
+			t.Fatalf("last-node node-remove ran Uninstall despite HTTP 503 lock check: %v", got)
+		}
+		if !c.hosts["root@h1"].k3s {
+			t.Fatal("h1 engine uninstalled despite HTTP 503 lock check")
+		}
+
+		bootstrapStatus = http.StatusNotFound
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--yes", "node1"}); err != nil {
+			t.Fatalf("last-node node-remove with legacy 404 bootstrap = %v, want nil\n%s", err, out.String())
+		}
+	})
+
+	t.Run("cluster remove aborts against real server when server shuts down during worker teardown", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		mustRun(t, c, home, "cluster", "node-add", "root@h2")
+
+		st, err := c.ensureStateStore(t.Context(), prodDir(t, home).Cluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authSvc := auth.New(st)
+		rawTok, _, err := authSvc.CreateAPIToken(t.Context(), "cli-real-lock", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := server.NewServiceWithBootID(c.orch, st, "boot-cli-real-lock")
+		srv := server.New(svc, authSvc)
+		ts := httptest.NewTLSServer(srv)
+		defer func() {
+			ts.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		}()
+		pin := apiclient.CertFingerprint(ts.Certificate())
+
+		var uninstalled []string
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		baseOrch := env.Orchestrator
+		env.Orchestrator = func(host orchestrator.Host) orchestrator.Orchestrator {
+			return &uninstallHookOrchestrator{
+				Orchestrator: baseOrch(host),
+				onUninstall: func(ctx context.Context, host orchestrator.Host, n model.Node) error {
+					uninstalled = append(uninstalled, n.Name)
+					if !n.ControlPlane {
+						go svc.Shutdown(context.Background())
+						select {
+						case <-ctx.Done():
+							return context.Cause(ctx)
+						case <-time.After(5 * time.Second):
+							return errors.New("worker uninstall context was not canceled on real server lock loss")
+						}
+					}
+					return nil
+				},
+			}
+		}
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(ts.URL, rawTok, pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+			pt := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "prod", nil }}
+			return pt, pt
+		}
+		err = New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"})
+		if !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("cluster remove err = %v, want ErrLockLost", err)
+		}
+		if slices.Contains(uninstalled, "node1") {
+			t.Fatalf("control plane node1 was uninstalled after real server lock loss: %v", uninstalled)
+		}
+	})
+
+	t.Run("last-node removal with --unreachable refuses 409 lock conflict and tolerates 503 when server state unavailable", func(t *testing.T) {
+		t.Parallel()
+		c, home := fakeProd(t)
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+
+		st, err := c.ensureStateStore(t.Context(), prodDir(t, home).Cluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		csRec, err := st.GetClusterState(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodeRecs, err := st.ListNodes(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stateStatus := http.StatusOK
+		lockStatus := http.StatusServiceUnavailable
+		lockBody := `{"code":"service_unavailable","message":"server is shutting down"}`
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/cluster/state":
+				if stateStatus != http.StatusOK {
+					w.WriteHeader(stateStatus)
+					_, _ = w.Write([]byte(`{"code":"service_unavailable","message":"server unavailable"}`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(server.ClusterStateSnapshotResponse{
+					ClusterState: &csRec,
+					NodeRecords:  nodeRecs,
+				})
+			case r.Method == http.MethodPost && (r.URL.Path == "/api/v1/cluster/lock" || r.URL.Path == "/api/v1/cluster/bootstrap"):
+				w.WriteHeader(lockStatus)
+				_, _ = w.Write([]byte(lockBody))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		pin := apiclient.CertFingerprint(srv.Certificate())
+
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewDirect(srv.URL, "tok-unreach", pin)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--unreachable", "--yes", "node1"}); err == nil {
+			t.Fatalf("last-node --unreachable succeeded despite reachable server state + 503 lock\n%s", out.String())
+		}
+		if !c.hosts["root@h1"].k3s {
+			t.Fatal("h1 engine uninstalled despite reachable server state + 503 lock")
+		}
+
+		stateStatus = http.StatusServiceUnavailable
+		lockStatus = http.StatusConflict
+		lockBody = `{"code":"lock_held","message":"another operation is already running"}`
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--unreachable", "--yes", "node1"}); err == nil {
+			t.Fatalf("last-node --unreachable succeeded despite 409 lock conflict\n%s", out.String())
+		}
+		if !c.hosts["root@h1"].k3s {
+			t.Fatal("h1 engine uninstalled despite 409 lock conflict")
+		}
+
+		lockStatus = http.StatusServiceUnavailable
+		lockBody = `{"code":"service_unavailable","message":"server is shutting down"}`
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--unreachable", "--yes", "node1"}); err != nil {
+			t.Fatalf("last-node --unreachable with unavailable server state and 503 lock = %v, want nil\n%s", err, out.String())
 		}
 	})
 }

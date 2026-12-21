@@ -90,6 +90,7 @@ func (m *consoleAppManager) PlanRemoveApp(ctx context.Context, ref model.AppRef)
 		AppRevision:     plan.AppRevision,
 		App:             plan.App,
 		Pushed:          plan.Pushed,
+		Record:          plan.Record,
 	}, nil
 }
 
