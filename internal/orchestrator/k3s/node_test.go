@@ -733,13 +733,16 @@ func registers(t *testing.T, name, address string, public ...string) {
 		return
 	}
 	t.Cleanup(func() { admin.CoreV1().Nodes().Delete(context.Background(), name, metav1.DeleteOptions{}) })
-	keep(t, func(ctx context.Context) error {
+	updateStatus := func(ctx context.Context, ignoreNotFound bool) (bool, error) {
 		node, err := admin.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return nil
+			if ignoreNotFound {
+				return true, nil
+			}
+			return false, err
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		room := corev1.ResourceList{corev1.ResourcePods: resource.MustParse("110"), corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}
 		node.Status.Capacity, node.Status.Allocatable = room, room
@@ -748,10 +751,40 @@ func registers(t *testing.T, name, address string, public ...string) {
 			node.Status.Addresses = append(node.Status.Addresses, corev1.NodeAddress{Type: corev1.NodeExternalIP, Address: p})
 		}
 		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady", LastHeartbeatTime: metav1.Now(), LastTransitionTime: node.CreationTimestamp}}
-		if _, err := admin.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-			return err
+		if _, err := admin.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil {
+			if apierrors.IsConflict(err) {
+				return false, nil
+			}
+			if apierrors.IsNotFound(err) {
+				if ignoreNotFound {
+					return true, nil
+				}
+				return false, err
+			}
+			return false, err
 		}
-		return nil
+		return true, nil
+	}
+	initCtx, cancelInit := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelInit()
+	for {
+		done, err := updateStatus(initCtx, false)
+		if err != nil {
+			t.Errorf("updating initial status for %s: %v", name, err)
+			return
+		}
+		if done {
+			break
+		}
+		if initCtx.Err() != nil {
+			t.Errorf("timed out updating initial status for %s", name)
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	keep(t, func(ctx context.Context) error {
+		_, err := updateStatus(ctx, true)
+		return err
 	})
 }
 

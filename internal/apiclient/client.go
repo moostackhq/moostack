@@ -891,7 +891,11 @@ func decodeExecStatus(sf server.ExecStatusFrame) error {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respBody any) error {
-	reqCtx, cancel := context.WithTimeout(ctx, unaryTimeout)
+	return c.doJSONWithTimeout(ctx, unaryTimeout, method, path, reqBody, respBody)
+}
+
+func (c *Client) doJSONWithTimeout(ctx context.Context, timeout time.Duration, method, path string, reqBody, respBody any) error {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var body io.Reader

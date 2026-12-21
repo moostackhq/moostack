@@ -135,16 +135,6 @@ func confirmClusterLock(ctx context.Context, h *ClusterLockHandle) error {
 		return ctxCause
 	}
 	if err != nil {
-		if errors.Is(err, ErrServerConfigUnsupported) {
-			if h.Lost != nil {
-				select {
-				case <-h.Lost:
-					return orchestrator.ErrLockLost
-				default:
-				}
-			}
-			return nil
-		}
 		return err
 	}
 	if h.Lost != nil {
@@ -506,18 +496,56 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				}
 				var liveNodesNow []model.NodeState
 				if orch != nil {
-					if ln, nerr := orch.Nodes(ctx); nerr == nil {
+					ln, nerr := orch.Nodes(ctx)
+					if nerr != nil {
+						if ctx.Err() != nil {
+							return out, context.Cause(ctx)
+						}
+						if plan.RemoveCP != nil && plan.RemoveCP.OnCluster && (!ex.unreachable || serverReachable) {
+							return out, nerr
+						}
+					} else {
 						liveNodesNow = ln
+					}
+				}
+				if plan.RemoveCP != nil {
+					confirmed := make([]Node, 0, len(plan.RemoveWorkers)+1)
+					confirmed = append(confirmed, plan.RemoveCP.Node)
+					for _, rm := range plan.RemoveWorkers {
+						confirmed = append(confirmed, rm.Node)
+					}
+					if berr := CheckTeardownBlockers(d.Cluster.Ref, plan.RemoveCP.Name, confirmed, liveNodesNow, snap.PendingJoins, time.Now().UTC()); berr != nil {
+						return out, berr
 					}
 				}
 				stateNow = enrichServerSnapshot(snap, ex.cpState, d.Cluster, liveNodesNow)
 				stateNow.FromServer = true
+				stateNow.PendingJoins = snap.PendingJoins
 				hasStateNow = true
 			} else if ex.plannedState.FromServer {
 				return out, &ConcurrentChangeError{
 					Ref:     d.Cluster.Ref,
 					Subject: "state",
 					Message: fmt.Sprintf("%s's server state is no longer available; run again", d.Cluster.Ref),
+				}
+			} else if plan.RemoveCP != nil && plan.RemoveCP.OnCluster && orch != nil {
+				ln, nerr := orch.Nodes(ctx)
+				if nerr != nil {
+					if ctx.Err() != nil {
+						return out, context.Cause(ctx)
+					}
+					if !ex.unreachable {
+						return out, nerr
+					}
+				} else {
+					confirmed := make([]Node, 0, len(plan.RemoveWorkers)+1)
+					confirmed = append(confirmed, plan.RemoveCP.Node)
+					for _, rm := range plan.RemoveWorkers {
+						confirmed = append(confirmed, rm.Node)
+					}
+					if berr := CheckTeardownBlockers(d.Cluster.Ref, plan.RemoveCP.Name, confirmed, ln, snap.PendingJoins, time.Now().UTC()); berr != nil {
+						return out, berr
+					}
 				}
 			}
 		}
@@ -952,10 +980,52 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		}
 	}
 
+	var upgradeLock *UpgradeLockReservation
+	releaseUpgradeLock := func(failed bool, errMsg string) error {
+		if upgradeLock == nil {
+			return nil
+		}
+		res := *upgradeLock
+		upgradeLock = nil
+		relCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		srv, serr := getNodeServer()
+		if serr != nil {
+			return serr
+		}
+		if srv == nil {
+			return nil
+		}
+		if ulc, ok := srv.(UpgradeLockClient); ok {
+			return ulc.ReleaseUpgradeLock(relCtx, res.OperationID, res.Token, failed, errMsg)
+		}
+		return nil
+	}
+
 	if plan.Console != nil {
-		if srv, serr := getNodeServer(); serr == nil && srv != nil {
-			if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, clusterdir.Engine{}, clusterdir.Components{}, nil); berr != nil && !errors.Is(berr, ErrServerConfigUnsupported) {
-				return failStage(StageConsole, "server", berr)
+		if r.deps.NodeServer != nil && !withoutCP {
+			srv, serr := getNodeServer()
+			if serr != nil {
+				if plan.Console.From.Version != "" || serverReachable {
+					return failStage(StageConsole, "server", fmt.Errorf("connecting to server before upgrade: %w", serr))
+				}
+			} else if srv != nil {
+				if ulc, ok := srv.(UpgradeLockClient); ok {
+					res, lerr := ulc.AcquireUpgradeLock(ctx, "cluster.upgrade", 5*time.Minute)
+					if lerr == nil {
+						upgradeLock = &res
+					} else if errors.Is(lerr, ErrServerConfigUnsupported) {
+						if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, clusterdir.Engine{}, clusterdir.Components{}, nil); berr != nil && !errors.Is(berr, ErrServerConfigUnsupported) {
+							return failStage(StageConsole, "server", berr)
+						}
+					} else {
+						return failStage(StageConsole, "server", lerr)
+					}
+				} else {
+					if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, clusterdir.Engine{}, clusterdir.Components{}, nil); berr != nil && !errors.Is(berr, ErrServerConfigUnsupported) {
+						return failStage(StageConsole, "server", berr)
+					}
+				}
 			}
 		}
 		to := plan.Console.To
@@ -963,14 +1033,17 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			err = r.installConsoleTarball(ctx, tell, orch, r.deps.Registry, cpClient, ex.cpState, to.Version, consoleTar, nil)
 			cleanupConsoleTar()
 			if err != nil {
+				_ = releaseUpgradeLock(true, err.Error())
 				return failStage(StageConsole, "server", err)
 			}
 		} else {
 			if err := r.runConsoleOCI(ctx, tell, orch, cpClient, ex.cpState, to.Version, to.Image, nil); err != nil {
+				_ = releaseUpgradeLock(true, err.Error())
 				return failStage(StageConsole, "server", err)
 			}
 		}
 		if srv, serr := getNodeServer(); serr != nil {
+			_ = releaseUpgradeLock(true, serr.Error())
 			return failStage(StageConsole, "server", serr)
 		} else if srv != nil {
 			cpSeed := ex.cpState
@@ -983,20 +1056,53 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				Zot:         plan.Versions.Zot,
 				CertManager: plan.Versions.CertManager,
 			}
-			if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, plan.Versions.Engine, comps, cpPtr); berr != nil {
+			var berr error
+			if ulc, ok := srv.(UpgradeLockClient); ok && upgradeLock != nil {
+				berr = ulc.BootstrapClusterWithLock(ctx, d.Cluster.Ref, plan.Versions.Engine, comps, cpPtr, upgradeLock)
+			} else {
+				berr = srv.BootstrapCluster(ctx, d.Cluster.Ref, plan.Versions.Engine, comps, cpPtr)
+			}
+			if berr != nil {
+				_ = releaseUpgradeLock(true, berr.Error())
 				return failStage(StageConsole, "server", fmt.Errorf("recording upgraded server version: %w", berr))
+			}
+			if ulc, ok := srv.(UpgradeLockClient); ok && upgradeLock != nil {
+				renewed, rerr := ulc.RenewUpgradeLock(ctx, upgradeLock.OperationID, upgradeLock.Token, 5*time.Minute)
+				if rerr != nil {
+					_ = releaseUpgradeLock(true, rerr.Error())
+					return failStage(StageConsole, "server", fmt.Errorf("renewing upgrade lock: %w", rerr))
+				}
+				upgradeLock = &renewed
 			}
 		}
 		if err := r.deps.Operations.MarkServerManaged(ctx, cpClient); err != nil {
+			_ = releaseUpgradeLock(true, err.Error())
 			return failStage(StageConsole, "server", fmt.Errorf("marking cluster as server-managed: %w", err))
 		}
 		recordStage(StageConsole, "server", true)
 	}
 	if orch != nil && plan.RemoveCP == nil && !ex.shortcut && (plan.BackfillAppExec || plan.Console != nil || plan.AddCP != nil) {
+		if upgradeLock == nil && plan.AddCP == nil && r.deps.NodeServer != nil && !withoutCP {
+			srv, serr := getNodeServer()
+			if serr != nil {
+				return failStage(StageConsole, "server", fmt.Errorf("connecting to server before backfill: %w", serr))
+			}
+			if srv != nil {
+				if ulc, ok := srv.(UpgradeLockClient); ok {
+					res, lerr := ulc.AcquireUpgradeLock(ctx, "cluster.backfill", 2*time.Minute)
+					if lerr == nil {
+						upgradeLock = &res
+					} else if !errors.Is(lerr, ErrServerConfigUnsupported) {
+						return failStage(StageConsole, "server", lerr)
+					}
+				}
+			}
+		}
 		if plan.Console == nil && tell != nil {
 			tell(Event{Kind: EventStepStart, Step: StepWaitConsoleReady, Label: "Updating app exec permissions"})
 		}
 		if err := orch.BackfillAppExecAccess(ctx); err != nil {
+			_ = releaseUpgradeLock(true, err.Error())
 			if plan.Console == nil && tell != nil {
 				tell(Event{Kind: EventStepFail, Step: StepWaitConsoleReady})
 			}
@@ -1008,6 +1114,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			}
 			recordStage(StageConsole, "server", false)
 		}
+	}
+	if err := releaseUpgradeLock(false, ""); err != nil {
+		return failStage(StageConsole, "server", fmt.Errorf("releasing upgrade lock: %w", err))
 	}
 
 	deferStorageAfterWorkers := plan.Storage != nil && plan.Storage.NeedsReconcile && len(plan.RemoveWorkers) > 0 && ex.unreachable
@@ -1035,7 +1144,13 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 						return StepReconcileStorage
 					}
 				}
-				err := srv.ApplyClusterConfig(ctx, configDesired, ex.storageCreds, plan.Domain, func(phase string, p orchestrator.Progress) {
+				confirmedPlan := ConfirmedConfigPlan{
+					ACME:     plan.ACME,
+					Storage:  plan.Storage,
+					Features: plan.Features,
+					Domain:   plan.Domain,
+				}
+				err := srv.ApplyClusterConfig(ctx, configDesired, ex.storageCreds, confirmedPlan, func(phase string, p orchestrator.Progress) {
 					step := stepForPhase(phase)
 					if lastStep != 0 && lastStep != step {
 						emit(tell, Event{Kind: EventStepDone, Step: lastStep})
@@ -1291,27 +1406,38 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 						cpServerLock = &h
 						hadServerState = true
 					}
-					knownNow, kerr := clusterNodeNames(ctx, orch)
-					if kerr != nil {
-						if orchestrator.IsLockLost(ctx, kerr) {
+					snapNow, snapOK, sErr := srv.ClusterSnapshot(ctx)
+					if sErr != nil {
+						if orchestrator.IsLockLost(ctx, sErr) {
 							return failStage(StageRemoveControlPlane, rm.Name, orchestrator.ErrLockLost)
 						}
 						if ctx.Err() != nil {
 							return failStage(StageRemoveControlPlane, rm.Name, context.Cause(ctx))
 						}
 						if !ex.unreachable || hadServerState {
-							return failStage(StageRemoveControlPlane, rm.Name, kerr)
+							return failStage(StageRemoveControlPlane, rm.Name, sErr)
 						}
-					} else {
-						for _, k := range knownNow {
-							if k != rm.Name {
-								return failStage(StageRemoveControlPlane, rm.Name, &ConcurrentChangeError{
-									Ref:     d.Cluster.Ref,
-									Subject: k,
-									Message: fmt.Sprintf("%s gained node %s meanwhile; run again", d.Cluster.Ref, k),
-								})
-							}
+					} else if !snapOK && hadServerState {
+						return failStage(StageRemoveControlPlane, rm.Name, &ConcurrentChangeError{
+							Ref:     d.Cluster.Ref,
+							Subject: "state",
+							Message: fmt.Sprintf("%s's server state is no longer available; run again", d.Cluster.Ref),
+						})
+					}
+					liveNow, lerr := orch.Nodes(ctx)
+					if lerr != nil {
+						if orchestrator.IsLockLost(ctx, lerr) {
+							return failStage(StageRemoveControlPlane, rm.Name, orchestrator.ErrLockLost)
 						}
+						if ctx.Err() != nil {
+							return failStage(StageRemoveControlPlane, rm.Name, context.Cause(ctx))
+						}
+						if rm.OnCluster && (!ex.unreachable || hadServerState) {
+							return failStage(StageRemoveControlPlane, rm.Name, lerr)
+						}
+					}
+					if berr := CheckTeardownBlockers(d.Cluster.Ref, rm.Name, []Node{rm.Node}, liveNow, snapNow.PendingJoins, time.Now().UTC()); berr != nil {
+						return failStage(StageRemoveControlPlane, rm.Name, berr)
 					}
 				}
 			}

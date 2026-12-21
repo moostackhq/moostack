@@ -92,6 +92,24 @@ var ErrLockLost = errors.New("the connection that holds the operation lock dropp
 
 type lockKey struct{}
 
+type pendingNodesKey struct{}
+
+func WithPendingNodes(ctx context.Context, nodes []model.Node) context.Context {
+	cloned := []model.Node{}
+	if len(nodes) > 0 {
+		cloned = slices.Clone(nodes)
+	}
+	return context.WithValue(ctx, pendingNodesKey{}, cloned)
+}
+
+func PendingNodes(ctx context.Context) ([]model.Node, bool) {
+	nodes, ok := ctx.Value(pendingNodesKey{}).([]model.Node)
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(nodes), true
+}
+
 type lockNode struct {
 	lost     <-chan struct{}
 	combined <-chan struct{}

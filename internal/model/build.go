@@ -54,6 +54,7 @@ type GitSourceSpec struct {
 	AuthKind      GitAuthKind  `json:"auth_kind,omitempty"`
 	AuthUsername  string       `json:"auth_username,omitempty"`
 	AuthSecretKey string       `json:"auth_secret_key,omitempty"`
+	KnownHosts    string       `json:"known_hosts,omitempty"`
 	UseCache      *bool        `json:"use_cache,omitempty"`
 }
 
@@ -148,6 +149,17 @@ func (g GitSourceSpec) Validate() error {
 	if g.AuthSecretKey != "" {
 		if err := CheckEnvName(g.AuthSecretKey); err != nil {
 			return fmt.Errorf("git auth secret key: %w", err)
+		}
+	}
+	if g.KnownHosts != "" {
+		if !isSSH {
+			return errors.New("git SSH known_hosts requires an ssh:// or git@host:path repository URL")
+		}
+		if len(g.KnownHosts) > 64<<10 {
+			return errors.New("git SSH known_hosts exceeds 64 KiB limit")
+		}
+		if strings.ContainsAny(g.KnownHosts, "\x00\r") {
+			return errors.New("git SSH known_hosts contains invalid characters")
 		}
 	}
 
@@ -277,6 +289,7 @@ type BuildJobSpec struct {
 	Credentials      *GitCredentials
 	Targets          []BuildTarget
 	AppFileMode      bool
+	PlanOnly         bool
 	AppEnvironment   string
 	RegistryEndpoint string
 	PushToken        string

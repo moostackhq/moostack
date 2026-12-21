@@ -17,7 +17,7 @@ var (
 	ErrAppRevisionMismatch = errors.New("app revision mismatch")
 	ErrLockHeld            = errors.New("operation lock held")
 	ErrLockNotOwned        = errors.New("operation lock not owned")
-	ErrIdempotencyConflict = errors.New("idempotency key used for a different operation kind")
+	ErrIdempotencyConflict = errors.New("idempotency key reused with a different request")
 	ErrOperationNotRunning = errors.New("operation is not running")
 	ErrJoinTokenConsumed   = errors.New("join token bundle already fetched")
 )
@@ -32,6 +32,7 @@ type NodeStatus string
 const (
 	NodeStatusActive           NodeStatus = "active"
 	NodeStatusPendingUninstall NodeStatus = "pending-uninstall"
+	NodeStatusUninstalling     NodeStatus = "uninstalling"
 )
 
 type JoinTokenStatus string
@@ -148,6 +149,7 @@ type NodeRecord struct {
 	Architecture   string     `json:"architecture,omitempty"`
 	MemoryMiB      int        `json:"memory_mib"`
 	Status         NodeStatus `json:"status"`
+	UninstallToken string     `json:"-"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
@@ -185,6 +187,25 @@ type AppRecord struct {
 	UpdatedAt    time.Time         `json:"updated_at"`
 }
 
+type AppIntentStage string
+
+const (
+	AppIntentDeploying      AppIntentStage = "deploying"
+	AppIntentSecretsWritten AppIntentStage = "secrets_written"
+)
+
+type AppIntent struct {
+	Ref                  model.AppRef      `json:"ref"`
+	OperationID          string            `json:"operation_id"`
+	ExpectedRevision     int64             `json:"expected_revision"`
+	Spec                 model.AppSpec     `json:"spec"`
+	ExpectedSecretHashes map[string]string `json:"expected_secret_hashes,omitempty"`
+	Source               model.AppSource   `json:"source"`
+	Stage                AppIntentStage    `json:"stage"`
+	CreatedAt            time.Time         `json:"created_at"`
+	UpdatedAt            time.Time         `json:"updated_at"`
+}
+
 type OperationStage struct {
 	Name         string    `json:"name"`
 	Target       string    `json:"target,omitempty"`
@@ -197,6 +218,8 @@ type Operation struct {
 	ID              string           `json:"id"`
 	IdempotencyKey  string           `json:"idempotency_key,omitempty"`
 	Kind            string           `json:"kind"`
+	Target          string           `json:"target,omitempty"`
+	RequestHash     string           `json:"-"`
 	Status          OperationStatus  `json:"status"`
 	BootID          string           `json:"boot_id"`
 	ClusterRevision int64            `json:"cluster_revision"`
@@ -211,6 +234,8 @@ type Operation struct {
 type OperationLock struct {
 	OperationID string    `json:"operation_id"`
 	BootID      string    `json:"boot_id"`
+	Durable     bool      `json:"durable,omitempty"`
+	OwnerToken  string    `json:"-"`
 	AcquiredAt  time.Time `json:"acquired_at"`
 	ExpiresAt   time.Time `json:"expires_at"`
 }
@@ -227,6 +252,8 @@ type StartOperationParams struct {
 	ID                  string
 	IdempotencyKey      string
 	Kind                string
+	Target              string
+	RequestHash         string
 	BootID              string
 	ExpectedRevision    *int64
 	AppRef              *model.AppRef
@@ -276,6 +303,10 @@ type Store interface {
 	GetNode(ctx context.Context, name string) (NodeRecord, error)
 	ListNodes(ctx context.Context) ([]NodeRecord, error)
 	DeleteNode(ctx context.Context, name string) error
+	FinalizeNodeJoin(ctx context.Context, node NodeRecord, tok JoinTokenRecord, initCluster *ClusterRecord, now time.Time) (int64, error)
+	TransitionNodeStatusAndBumpRevision(ctx context.Context, name string, fromStatuses []NodeStatus, toStatus NodeStatus, uninstallToken string, fallbackInsert *NodeRecord, initCluster *ClusterRecord, now time.Time) (NodeRecord, int64, error)
+	SyncNodeSSHAndBumpRevision(ctx context.Context, name, target, hostKey string, fallbackInsert *NodeRecord, initCluster *ClusterRecord, now time.Time) (NodeRecord, int64, error)
+	DeleteNodeAndBumpRevision(ctx context.Context, name string, initCluster *ClusterRecord, now time.Time) (int64, error)
 
 	CreateJoinToken(ctx context.Context, tok JoinTokenRecord) error
 	GetJoinToken(ctx context.Context, id string) (JoinTokenRecord, error)
@@ -288,10 +319,19 @@ type Store interface {
 	ListApps(ctx context.Context) ([]AppRecord, error)
 	PutApp(ctx context.Context, rec AppRecord, expectedRevision int64) (AppRecord, error)
 	DeleteApp(ctx context.Context, ref model.AppRef, expectedRevision int64) error
+	PutAppIntent(ctx context.Context, intent AppIntent) error
+	GetAppIntent(ctx context.Context, ref model.AppRef) (AppIntent, error)
+	ListAppIntents(ctx context.Context) ([]AppIntent, error)
+	DeleteAppIntent(ctx context.Context, ref model.AppRef, operationID string) error
+	CommitAppIntent(ctx context.Context, rec AppRecord, expectedRevision int64, operationID string) (AppRecord, error)
 
 	StartOperation(ctx context.Context, params StartOperationParams) (StartOperationResult, error)
 	RenewOperationLock(ctx context.Context, opID, bootID string, now time.Time, leaseTTL time.Duration) (OperationLock, error)
 	ReleaseOperationLock(ctx context.Context, opID, bootID string) error
+	AcquireDurableLock(ctx context.Context, opID, kind, bootID, ownerToken string, now time.Time, leaseTTL time.Duration) (OperationLock, string, error)
+	RenewDurableLock(ctx context.Context, opID, ownerToken string, now time.Time, leaseTTL time.Duration) (OperationLock, error)
+	VerifyDurableLock(ctx context.Context, opID, ownerToken string, now time.Time) (OperationLock, error)
+	FinishDurableLock(ctx context.Context, opID, ownerToken string, status OperationStatus, opErr string, now time.Time) error
 	GetOperationLock(ctx context.Context) (OperationLock, error)
 	GetOperation(ctx context.Context, id string) (Operation, error)
 	GetOperationByIdempotencyKey(ctx context.Context, key string) (Operation, error)
@@ -300,5 +340,8 @@ type Store interface {
 	FinishOperation(ctx context.Context, id, bootID string, status OperationStatus, opErr string, stages []OperationStage, now time.Time) error
 	AppendOperationEvent(ctx context.Context, ev OperationEvent) (OperationEvent, error)
 	ListOperationEvents(ctx context.Context, opID string, afterSeq int64) ([]OperationEvent, error)
+	ListOperationEventsPage(ctx context.Context, opID string, afterSeq int64, limit int) ([]OperationEvent, error)
+	ListRecentOperationEvents(ctx context.Context, opID, eventType string, limit int) ([]OperationEvent, error)
+	PruneOperationBuildLogs(ctx context.Context, maxTotalBytes int64, keepRecentOps int) error
 	RecoverInterruptedOperations(ctx context.Context, newBootID string, now time.Time) (int, error)
 }

@@ -3,12 +3,16 @@ package cluster_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -18,6 +22,7 @@ import (
 	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/store"
 )
 
 type fakeNodeServer struct {
@@ -35,10 +40,17 @@ type fakeNodeServer struct {
 	overviewErrAfter int
 	overviewCalls    int
 	failComplete     error
+	failCompleteLeft int
 	finalizeOnFail   bool
 	failJoinErr      error
 	drainErr         error
+	beginUninstallErr error
 	removeErr        error
+	upgradeAcquired  int
+	upgradeReleased  int
+	upgradeLockErr   error
+	bootstrapLockID  string
+	confirmedPlan    cluster.ConfirmedConfigPlan
 }
 
 func (f *fakeNodeServer) ClusterSnapshot(context.Context) (cluster.State, bool, error) {
@@ -96,13 +108,50 @@ func (f *fakeNodeServer) BootstrapCluster(_ context.Context, _ string, engine cl
 	return nil
 }
 
-func (f *fakeNodeServer) ApplyClusterConfig(_ context.Context, desired clusterdir.Cluster, _ map[string]map[string]string, _ *cluster.PlannedDomainChange, _ func(string, orchestrator.Progress)) error {
+func (f *fakeNodeServer) ApplyClusterConfig(_ context.Context, desired clusterdir.Cluster, _ map[string]map[string]string, confirmed cluster.ConfirmedConfigPlan, _ func(string, orchestrator.Progress)) error {
 	f.record("ApplyClusterConfig")
 	f.mu.Lock()
 	err := f.applyErr
 	f.applySpec = desired
+	f.confirmedPlan = confirmed
 	f.mu.Unlock()
 	return err
+}
+
+func (f *fakeNodeServer) AcquireUpgradeLock(_ context.Context, _ string, _ time.Duration) (cluster.UpgradeLockReservation, error) {
+	f.record("AcquireUpgradeLock")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.upgradeLockErr != nil {
+		return cluster.UpgradeLockReservation{}, f.upgradeLockErr
+	}
+	f.upgradeAcquired++
+	return cluster.UpgradeLockReservation{OperationID: "op-upg-fake", Token: "tok-upg-fake"}, nil
+}
+
+func (f *fakeNodeServer) RenewUpgradeLock(_ context.Context, opID, token string, _ time.Duration) (cluster.UpgradeLockReservation, error) {
+	f.record("RenewUpgradeLock")
+	return cluster.UpgradeLockReservation{OperationID: opID, Token: token}, nil
+}
+
+func (f *fakeNodeServer) ReleaseUpgradeLock(_ context.Context, _, _ string, _ bool, _ string) error {
+	f.record("ReleaseUpgradeLock")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upgradeReleased++
+	return nil
+}
+
+var _ cluster.UpgradeLockClient = (*fakeNodeServer)(nil)
+
+func (f *fakeNodeServer) BootstrapClusterWithLock(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *cluster.Node, lock *cluster.UpgradeLockReservation) error {
+	f.record("BootstrapClusterWithLock")
+	f.mu.Lock()
+	if lock != nil {
+		f.bootstrapLockID = lock.OperationID
+	}
+	f.mu.Unlock()
+	return f.BootstrapCluster(ctx, ref, engine, comps, cp)
 }
 
 func (f *fakeNodeServer) record(call string) {
@@ -211,7 +260,11 @@ func (f *fakeNodeServer) CompleteNodeJoin(_ context.Context, id, _ string, _ fun
 	}
 	f.rev++
 	if f.failComplete != nil {
-		return f.failComplete
+		err := f.failComplete
+		if f.finalizeOnFail {
+			f.failComplete = nil
+		}
+		return err
 	}
 	return nil
 }
@@ -231,7 +284,7 @@ func (f *fakeNodeServer) FailNodeJoin(ctx context.Context, id, _, reason string)
 	return f.failJoinErr
 }
 
-func (f *fakeNodeServer) DrainNode(_ context.Context, name string, _ int64, _ bool, onProgress func(orchestrator.Progress)) error {
+func (f *fakeNodeServer) DrainNode(_ context.Context, name string, _ int64, _ bool, onProgress func(orchestrator.Progress)) (int64, error) {
 	f.record("DrainNode " + name)
 	if onProgress != nil {
 		onProgress(orchestrator.Progress{Step: orchestrator.Draining})
@@ -239,17 +292,48 @@ func (f *fakeNodeServer) DrainNode(_ context.Context, name string, _ int64, _ bo
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.drainErr != nil {
-		return f.drainErr
+		return 0, f.drainErr
 	}
 	f.rev++
 	if n, ok := f.nodes[name]; ok {
 		n.Status = "pending-uninstall"
 		f.nodes[name] = n
 	}
-	return nil
+	return f.rev, nil
 }
 
-func (f *fakeNodeServer) RemoveNode(_ context.Context, name string, _ int64, force, uninstalled, _ bool, onProgress func(orchestrator.Progress)) error {
+func (f *fakeNodeServer) BeginNodeUninstall(_ context.Context, name string, expectedRev int64, target, hostKey, privateAddr string) (int64, string, error) {
+	f.record("BeginNodeUninstall " + name)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.beginUninstallErr != nil {
+		return 0, "", f.beginUninstallErr
+	}
+	if f.rev != expectedRev && expectedRev != 0 {
+		return 0, "", errors.New("cluster revision mismatch")
+	}
+	n, ok := f.nodes[name]
+	if ok {
+		if n.Status != "pending-uninstall" && n.Status != "uninstalling" {
+			return 0, "", errors.New("node is not drained")
+		}
+		if target != "" && n.Target != "" && n.Target != target {
+			return 0, "", errors.New("target changed")
+		}
+		if hostKey != "" && n.HostKey != "" && n.HostKey != hostKey {
+			return 0, "", errors.New("host key changed")
+		}
+		if privateAddr != "" && n.Address != "" && n.Address != privateAddr {
+			return 0, "", errors.New("address changed")
+		}
+		n.Status = "uninstalling"
+		f.nodes[name] = n
+	}
+	f.rev++
+	return f.rev, "res-" + name, nil
+}
+
+func (f *fakeNodeServer) RemoveNode(_ context.Context, name string, _ int64, force, uninstalled bool, _ string, _ bool, onProgress func(orchestrator.Progress)) error {
 	mode := "normal"
 	if force {
 		mode = "force"
@@ -343,13 +427,13 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 	if _, err := rec.Apply(ctx, rmPlan, nil); err != nil {
 		t.Fatalf("Apply(NodeRemove): %v", err)
 	}
-	wantRm := []string{"DrainNode node2", "RemoveNode node2 uninstalled"}
+	wantRm := []string{"DrainNode node2", "BeginNodeUninstall node2", "RemoveNode node2 uninstalled"}
 	if got := srv.snapshotCalls(); !slices.Equal(got, wantRm) {
 		t.Fatalf("server calls during NodeRemove = %v, want %v", got, wantRm)
 	}
 
 	srv.calls = nil
-	srv.failComplete = errors.New("node never became Ready")
+	srv.failComplete = fmt.Errorf("%w: node never became Ready", cluster.ErrJoinRejected)
 	failPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
 	if err != nil {
 		t.Fatalf("PlanChange(NodeAdd fail): %v", err)
@@ -837,13 +921,13 @@ func TestApplyFailsClosedAndLegacyFallback(t *testing.T) {
 			t.Fatalf("Apply(503 confirm) = %v, want preserved 503 error (not context.Canceled)", err)
 		}
 
-		rmPlanLegacy, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1"}, nil)
+		rmPlan404, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1"}, nil)
 		if err != nil {
-			t.Fatalf("PlanChange(legacy confirm): %v", err)
+			t.Fatalf("PlanChange(404 confirm): %v", err)
 		}
-		srv.confirmErr = cluster.ErrServerConfigUnsupported
-		if _, err := rec.Apply(ctx, rmPlanLegacy, nil); err != nil {
-			t.Fatalf("Apply(legacy 404 confirm while stream alive) = %v, want nil", err)
+		srv.confirmErr = errors.New("server returned 404: not_found")
+		if _, err := rec.Apply(ctx, rmPlan404, nil); err == nil || !strings.Contains(err.Error(), "404") {
+			t.Fatalf("Apply(unexpected 404 confirm) = %v, want preserved 404 error", err)
 		}
 	})
 
@@ -1197,4 +1281,364 @@ func (l *lockingFakeNodeServer) AcquireClusterLock(_ context.Context, _ string) 
 			l.mu.Unlock()
 		},
 	}, nil
+}
+
+func TestWorkerRemovalCancelAfterDrainBlocksUninstall(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newTestHarness(t)
+	wKey := h.dialer.hosts["root@h2"]
+	srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+	var uninstalled []string
+	rec, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &uninstallTrackOrch{
+				preflightOrch: &preflightOrch{Fake: h.orch},
+				onUninstall:   func(name string) { uninstalled = append(uninstalled, name) },
+			}, nil
+		},
+		Hosts:        h.dialer,
+		HostKeys:     h.hostKeys,
+		Operations:   h.ops,
+		Secrets:      h.secrets,
+		Registry:     h.reg,
+		ConsoleProbe: h.probe,
+		DNS:          h.dns,
+		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+		NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+			return srv, func() {}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.rec = rec
+	h.bootstrapCP(t)
+	addPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Apply(ctx, addPlan, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.nodes["node2"] = cluster.ServerNodeInfo{
+		Name: "node2", Target: "root@h2", HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(wKey))),
+		Status: "active", Readiness: model.NodeReady,
+	}
+
+	rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node2"}, nil)
+	if err != nil {
+		t.Fatalf("PlanChange(NodeRemove node2): %v", err)
+	}
+	srv.beginUninstallErr = errors.New("conflict: node is not drained: node node2 is active")
+	if _, err := rec.Apply(ctx, rmPlan, nil); err == nil || !strings.Contains(err.Error(), "not drained") {
+		t.Fatalf("Apply(cancel after drain) = %v, want not drained error", err)
+	}
+	if len(uninstalled) != 0 {
+		t.Fatalf("worker host was uninstalled despite BeginNodeUninstall refusal: %v", uninstalled)
+	}
+}
+
+type uninstallTrackOrch struct {
+	*preflightOrch
+	onUninstall func(name string)
+}
+
+func (u *uninstallTrackOrch) Uninstall(ctx context.Context, host orchestrator.Host, n model.Node) error {
+	if u.onUninstall != nil {
+		u.onUninstall(n.Name)
+	}
+	return u.preflightOrch.Uninstall(ctx, host, n)
+}
+
+func TestIndeterminateJoinCompletionLeavesHostIntactVsAuthoritativeRejectionUninstalls(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("indeterminate completion error retries and leaves host intact on persistent outage", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		var uninstalled []string
+		srv := &fakeNodeServer{
+			rev:          1,
+			nodes:        map[string]cluster.ServerNodeInfo{},
+			failComplete: errors.New("connection reset by peer"),
+			overviewErr:  errors.New("503 service unavailable"),
+		}
+		rec, err := cluster.New(cluster.Deps{
+			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+				return &uninstallTrackOrch{
+					preflightOrch: &preflightOrch{Fake: h.orch},
+					onUninstall:   func(name string) { uninstalled = append(uninstalled, name) },
+				}, nil
+			},
+			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
+			Operations:   h.ops,
+			Secrets:      h.secrets,
+			Registry:     h.reg,
+			ConsoleProbe: h.probe,
+			DNS:          h.dns,
+			Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+			NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+				return srv, func() {}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.rec = rec
+		h.bootstrapCP(t)
+
+		addPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
+		if err != nil {
+			t.Fatalf("PlanChange(NodeAdd): %v", err)
+		}
+		_, err = rec.Apply(ctx, addPlan, nil)
+		if err == nil || !strings.Contains(err.Error(), "left intact") {
+			t.Fatalf("Apply(indeterminate completion outage) = %v, want actionable left-intact error", err)
+		}
+		if len(uninstalled) != 0 {
+			t.Fatalf("indeterminate completion error destructively uninstalled joining worker host: %v", uninstalled)
+		}
+	})
+
+	t.Run("authoritative join rejection uninstalls host", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		var uninstalled []string
+		srv := &fakeNodeServer{
+			rev:          1,
+			nodes:        map[string]cluster.ServerNodeInfo{},
+			failComplete: fmt.Errorf("%w: token revoked", cluster.ErrJoinRejected),
+		}
+		rec, err := cluster.New(cluster.Deps{
+			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+				return &uninstallTrackOrch{
+					preflightOrch: &preflightOrch{Fake: h.orch},
+					onUninstall:   func(name string) { uninstalled = append(uninstalled, name) },
+				}, nil
+			},
+			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
+			Operations:   h.ops,
+			Secrets:      h.secrets,
+			Registry:     h.reg,
+			ConsoleProbe: h.probe,
+			DNS:          h.dns,
+			Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+			NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+				return srv, func() {}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.rec = rec
+		h.bootstrapCP(t)
+
+		addPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
+		if err != nil {
+			t.Fatalf("PlanChange(NodeAdd): %v", err)
+		}
+		if _, err := rec.Apply(ctx, addPlan, nil); !errors.Is(err, cluster.ErrJoinRejected) {
+			t.Fatalf("Apply(ErrJoinRejected) = %v, want ErrJoinRejected", err)
+		}
+		if len(uninstalled) != 1 || uninstalled[0] != "node2" {
+			t.Fatalf("authoritative ErrJoinRejected uninstalled=%v, want [node2]", uninstalled)
+		}
+	})
+}
+
+func TestCPRemovalBlockedByPendingJoinToken(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newTestHarness(t)
+	var uninstalled []string
+	srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+	rec, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &uninstallTrackOrch{
+				preflightOrch: &preflightOrch{Fake: h.orch},
+				onUninstall:   func(name string) { uninstalled = append(uninstalled, name) },
+			}, nil
+		},
+		Hosts:        h.dialer,
+		HostKeys:     h.hostKeys,
+		Operations:   h.ops,
+		Secrets:      h.secrets,
+		Registry:     h.reg,
+		ConsoleProbe: h.probe,
+		DNS:          h.dns,
+		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+		NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+			return srv, func() {}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.rec = rec
+	h.bootstrapCP(t)
+
+	rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1"}, nil)
+	if err != nil {
+		t.Fatalf("PlanChange(NodeRemove node1): %v", err)
+	}
+	srv.mu.Lock()
+	srv.state.PendingJoins = []cluster.ServerPendingJoin{{
+		ID:        "jt-active-1",
+		NodeName:  "node2",
+		Status:    store.JoinTokenPrepared,
+		ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+	}}
+	srv.mu.Unlock()
+
+	if _, err := rec.Apply(ctx, rmPlan, nil); err == nil || !strings.Contains(err.Error(), "jt-active-1") {
+		t.Fatalf("Apply(CP removal with pending join) = %v, want error naming blocker jt-active-1", err)
+	}
+	if len(uninstalled) != 0 {
+		t.Fatalf("CP was uninstalled despite active pending worker join: %v", uninstalled)
+	}
+}
+
+func TestConsoleUpgradeHoldsDurableLockAndFailsClosedWhenNodeServerUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newTestHarness(t)
+	srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+	var failNS bool
+	rec, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &preflightOrch{Fake: h.orch}, nil
+		},
+		Hosts:        h.dialer,
+		HostKeys:     h.hostKeys,
+		Operations:   h.ops,
+		Secrets:      h.secrets,
+		Registry:     h.reg,
+		ConsoleProbe: h.probe,
+		DNS:          h.dns,
+		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+		NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+			if failNS {
+				return nil, nil, errors.New("server API unreachable")
+			}
+			return srv, func() {}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.rec = rec
+	h.bootstrapCP(t)
+
+	recUpg, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &preflightOrch{Fake: h.orch}, nil
+		},
+		Hosts:        h.dialer,
+		HostKeys:     h.hostKeys,
+		Operations:   h.ops,
+		Secrets:      h.secrets,
+		Registry:     h.reg,
+		ConsoleProbe: h.probe,
+		DNS:          h.dns,
+		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.2.0", Channel: buildinfo.ChannelRelease, Release: true}},
+		NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+			if failNS {
+				return nil, nil, errors.New("server API unreachable")
+			}
+			return srv, func() {}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cdUpg, err := clusterdir.Open(h.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cdUpg.Cluster.Components.Server = "v0.2.0"
+	rawCfg, err := clusterdir.MarshalCluster(cdUpg.Cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.dir, "cluster.yaml"), rawCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upgPlan, err := recUpg.Plan(ctx, h.dir, nil)
+	if err != nil {
+		t.Fatalf("Plan(upgrade): %v", err)
+	}
+	if upgPlan.Console == nil {
+		t.Fatal("expected Console upgrade in plan")
+	}
+	failNS = true
+	if _, err := recUpg.Apply(ctx, upgPlan, nil); err == nil || !strings.Contains(err.Error(), "server API unreachable") {
+		t.Fatalf("Apply(upgrade with unreachable NodeServer) = %v, want fail-closed error", err)
+	}
+	failNS = false
+	upgPlan2, err := recUpg.Plan(ctx, h.dir, nil)
+	if err != nil {
+		t.Fatalf("Plan(upgrade 2): %v", err)
+	}
+	if _, err := recUpg.Apply(ctx, upgPlan2, nil); err != nil {
+		t.Fatalf("Apply(upgrade): %v", err)
+	}
+	if srv.upgradeAcquired != 1 || srv.upgradeReleased != 1 || srv.bootstrapLockID != "op-upg-fake" {
+		t.Fatalf("upgrade lock lifecycle acquired=%d released=%d bootstrapLockID=%q, want 1/1/op-upg-fake",
+			srv.upgradeAcquired, srv.upgradeReleased, srv.bootstrapLockID)
+	}
+}
+
+func TestApplyCapturesConfirmedConfigPlanForMixedApply(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newTestHarness(t)
+	srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+	rec, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &preflightOrch{Fake: h.orch}, nil
+		},
+		Hosts:        h.dialer,
+		HostKeys:     h.hostKeys,
+		Operations:   h.ops,
+		Secrets:      h.secrets,
+		Registry:     h.reg,
+		ConsoleProbe: h.probe,
+		DNS:          h.dns,
+		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+		NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+			return srv, func() {}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.rec = rec
+	h.bootstrapCP(t)
+
+	if h.dns.records == nil {
+		h.dns.records = map[string][]netip.Addr{}
+	}
+	h.dns.records["console.apps.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	cd, err := clusterdir.Open(h.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cd.SetDomain("apps.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := rec.Plan(ctx, h.dir, nil)
+	if err != nil {
+		t.Fatalf("Plan(domain): %v", err)
+	}
+	if _, err := rec.Apply(ctx, plan, nil); err != nil {
+		t.Fatalf("Apply(domain): %v", err)
+	}
+	if srv.confirmedPlan.Domain == nil || srv.confirmedPlan.Domain.To != "apps.example.com" || srv.confirmedPlan.Features != nil || srv.confirmedPlan.ACME != nil || srv.confirmedPlan.Storage != nil {
+		t.Fatalf("ConfirmedConfigPlan passed to ApplyClusterConfig = %+v, want only domain change confirmed", srv.confirmedPlan)
+	}
 }

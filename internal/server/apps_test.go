@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -848,5 +849,329 @@ func TestAppApplyAndPlanValidatePlannedActionAndPreserveUnusedSecrets(t *testing
 		if sc.Key == "DB_URL" && sc.Action == server.SecretActionRemoved {
 			t.Fatalf("PlanApp(PreserveUnusedSecrets: true) marked DB_URL removed: %+v", planKeep.SecretChanges)
 		}
+	}
+}
+
+type failCommitIntentStore struct {
+	store.Store
+	failCommit atomic.Int32
+}
+
+func (s *failCommitIntentStore) CommitAppIntent(ctx context.Context, rec store.AppRecord, expectedRevision int64, operationID string) (store.AppRecord, error) {
+	if s.failCommit.Load() > 0 {
+		s.failCommit.Add(-1)
+		return store.AppRecord{}, errors.New("injected SQLite failure after cluster deploy")
+	}
+	return s.Store.CommitAppIntent(ctx, rec, expectedRevision, operationID)
+}
+
+func TestAppDeployMetadataFailureLeavesRecoverableIntentAndPlanReadsLiveSecrets(t *testing.T) {
+	t.Parallel()
+	orch := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+		},
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "intent-recovery.db")
+	rawStore, err := sqlite.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawStore.Close() })
+	wrapped := &failCommitIntentStore{Store: rawStore}
+	wrapped.failCommit.Store(1)
+
+	svc := server.NewServiceWithOptions(orch, wrapped, "boot-intent-1")
+	t.Cleanup(func() { svc.Shutdown(context.Background()) })
+
+	spec := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "pay",
+		Containers: []model.ContainerSpec{{
+			Name: "web", Image: "nginx:1.27", Port: 80, Replicas: 1,
+			Env: map[string]string{"API_KEY": "${secrets.API_KEY}"},
+		}},
+	}
+	op, _, err := svc.ApplyApp(t.Context(), server.AppApplyRequest{
+		Spec: spec, Source: model.AppSourceCLI, ExpectedClusterRevision: 0, ExpectedAppRevision: 0,
+		Secrets: map[string]string{"API_KEY": "live-secret-v1"},
+	})
+	if err != nil {
+		t.Fatalf("ApplyApp: %v", err)
+	}
+	ch, unsub, _ := svc.SubscribeOperation(t.Context(), op.ID, 0)
+	for range ch {
+	}
+	unsub()
+	gotOp, _ := svc.GetOperation(t.Context(), op.ID)
+	if gotOp.Status != store.OpFailed {
+		t.Fatalf("op status after CommitAppIntent failure = %q, want failed", gotOp.Status)
+	}
+
+	ref := spec.Ref()
+	if _, err := rawStore.GetAppIntent(t.Context(), ref); err != nil {
+		t.Fatalf("expected pending AppIntent after CommitAppIntent failure, got %v", err)
+	}
+	plan, err := svc.PlanApp(t.Context(), server.AppPlanRequest{
+		Spec:         spec,
+		SecretHashes: map[string]string{"API_KEY": model.SecretValueHash("live-secret-v1")},
+	})
+	if err != nil {
+		t.Fatalf("PlanApp after intent failure: %v", err)
+	}
+	if plan.Action != "update" || plan.AppRevision != 1 {
+		t.Fatalf("PlanApp after reconciliation = (action=%q, rev=%d), want (update, 1)", plan.Action, plan.AppRevision)
+	}
+	for _, sc := range plan.SecretChanges {
+		if sc.Key == "API_KEY" && sc.Action != server.SecretActionUnchanged {
+			t.Fatalf("API_KEY secret action = %q, want unchanged (must see live secret hash)", sc.Action)
+		}
+	}
+	if _, _, err := svc.ApplyApp(t.Context(), server.AppApplyRequest{
+		Spec: spec, Source: model.AppSourceCLI, ExpectedClusterRevision: 0, ExpectedAppRevision: 0,
+	}); !errors.Is(err, store.ErrAppRevisionMismatch) {
+		t.Fatalf("stale ApplyApp(rev=0) after reconciled intent = %v, want ErrAppRevisionMismatch", err)
+	}
+
+	specV2 := spec
+	specV2.Containers = []model.ContainerSpec{{
+		Name: "web", Image: "nginx:1.28", Port: 80, Replicas: 1,
+		Env: map[string]string{"API_KEY": "${secrets.API_KEY}"},
+	}}
+	wrapped.failCommit.Store(1)
+	op2, _, err := svc.ApplyApp(t.Context(), server.AppApplyRequest{
+		Spec: specV2, Source: model.AppSourceCLI, ExpectedClusterRevision: 0, ExpectedAppRevision: 1,
+		Secrets: map[string]string{"API_KEY": "live-secret-v2"},
+	})
+	if err != nil {
+		t.Fatalf("second ApplyApp: %v", err)
+	}
+	ch2, unsub2, _ := svc.SubscribeOperation(t.Context(), op2.ID, 0)
+	for range ch2 {
+	}
+	unsub2()
+	if _, err := rawStore.GetAppIntent(t.Context(), ref); err != nil {
+		t.Fatalf("expected pending AppIntent after v2 CommitAppIntent failure, got %v", err)
+	}
+
+	svcRestarted := server.NewServiceWithOptions(orch, rawStore, "boot-intent-restart")
+	t.Cleanup(func() { svcRestarted.Shutdown(context.Background()) })
+	if err := svcRestarted.ReconcilePendingAppIntents(t.Context()); err != nil {
+		t.Fatalf("ReconcilePendingAppIntents: %v", err)
+	}
+	recV2, err := rawStore.GetApp(t.Context(), ref)
+	if err != nil || recV2.Revision != 2 || recV2.Spec.Containers[0].Image != "nginx:1.28" {
+		t.Fatalf("reconciled v2 record = (%+v, %v), want rev 2 / nginx:1.28", recV2, err)
+	}
+	if recV2.SecretHashes["API_KEY"] != model.SecretValueHash("live-secret-v2") {
+		t.Fatalf("reconciled v2 secret hash = %q, want live-secret-v2 hash", recV2.SecretHashes["API_KEY"])
+	}
+}
+
+func TestIdempotencyKeyConflictAcrossTargetsAndPayloads(t *testing.T) {
+	t.Parallel()
+	orch, _, _, ts, tok := newAppTestServer(t)
+
+	specA := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "app-a",
+		Containers: []model.ContainerSpec{{
+			Name: "web", Image: "nginx:1.27", Port: 80, Replicas: 1,
+			Env: map[string]string{"SECRET_A": "${secrets.SECRET_A}"},
+		}},
+	}
+	specB := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "app-b",
+		Containers: []model.ContainerSpec{{
+			Name: "web", Image: "nginx:1.27", Port: 80, Replicas: 1,
+			Env: map[string]string{"SECRET_B": "${secrets.SECRET_B}"},
+		}},
+	}
+	r1 := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec: specA, Source: model.AppSourceCLI, ExpectedClusterRevision: 1, ExpectedAppRevision: 0,
+		Secrets: map[string]string{"SECRET_A": "val-a"}, IdempotencyKey: "shared-key-1",
+	})
+	var op1 store.Operation
+	_ = json.NewDecoder(r1.Body).Decode(&op1)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusAccepted {
+		t.Fatalf("first apply = %d, want 202", r1.StatusCode)
+	}
+	if fin, _ := waitOpTerminal(t, ts, tok, op1.ID); fin.Status != store.OpSucceeded {
+		t.Fatalf("op1 = %+v", fin)
+	}
+
+	rDiffApp := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec: specB, Source: model.AppSourceCLI, ExpectedClusterRevision: 1, ExpectedAppRevision: 0,
+		Secrets: map[string]string{"SECRET_B": "val-b"}, IdempotencyKey: "shared-key-1",
+	})
+	rDiffApp.Body.Close()
+	if rDiffApp.StatusCode != http.StatusConflict {
+		t.Fatalf("same key for app-b = %d, want 409", rDiffApp.StatusCode)
+	}
+	if secsB, _ := orch.AppSecrets(t.Context(), specB.Ref()); len(secsB) != 0 {
+		t.Fatalf("app-b secrets written on idempotency conflict: %+v", secsB)
+	}
+
+	rDiffPayload := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec: specA, Source: model.AppSourceCLI, ExpectedClusterRevision: 1, ExpectedAppRevision: 0,
+		Secrets: map[string]string{"SECRET_A": "val-a-changed"}, IdempotencyKey: "shared-key-1",
+	})
+	rDiffPayload.Body.Close()
+	if rDiffPayload.StatusCode != http.StatusConflict {
+		t.Fatalf("same key with changed secret = %d, want 409", rDiffPayload.StatusCode)
+	}
+
+	rDup := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec: specA, Source: model.AppSourceCLI, ExpectedClusterRevision: 1, ExpectedAppRevision: 0,
+		Secrets: map[string]string{"SECRET_A": "val-a"}, IdempotencyKey: "shared-key-1",
+	})
+	var opDup store.Operation
+	_ = json.NewDecoder(rDup.Body).Decode(&opDup)
+	rDup.Body.Close()
+	if rDup.StatusCode != http.StatusOK || opDup.ID != op1.ID {
+		t.Fatalf("identical retry = (%d, %q), want (200, %q)", rDup.StatusCode, opDup.ID, op1.ID)
+	}
+}
+
+type pendingNodesCaptureOrch struct {
+	*orchestratortest.Fake
+	mu          sync.Mutex
+	seenPending [][]model.Node
+	seenApps    []model.App
+}
+
+func (o *pendingNodesCaptureOrch) Deploy(ctx context.Context, app model.App, tell func(orchestrator.Progress)) error {
+	o.mu.Lock()
+	if pending, ok := orchestrator.PendingNodes(ctx); ok {
+		o.seenPending = append(o.seenPending, pending)
+	}
+	o.seenApps = append(o.seenApps, app)
+	o.mu.Unlock()
+	return o.Fake.Deploy(ctx, app, tell)
+}
+
+func TestDeployAttachesActivePendingNodesToOrchestratorContext(t *testing.T) {
+	t.Parallel()
+	base := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+		},
+	}
+	if err := base.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	orch := &pendingNodesCaptureOrch{Fake: base}
+	st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "pending-ctx.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := server.NewServiceWithOptions(orch, st, "boot-pending-ctx")
+	t.Cleanup(func() { svc.Shutdown(context.Background()) })
+
+	if err := st.CreateJoinToken(t.Context(), store.JoinTokenRecord{
+		ID:               "jt-pending-1",
+		SecretHash:       [32]byte{1, 2, 3, 4},
+		BootstrapTokenID: "bt-1",
+		NodeName:         "worker2",
+		PrivateAddress: "10.0.0.22",
+		PublicAddress:  "198.51.100.22",
+		Status:         store.JoinTokenPrepared,
+		CreatedAt:      time.Now().UTC(),
+		ExpiresAt:      time.Now().UTC().Add(15 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	op, _, err := svc.ApplyApp(t.Context(), server.AppApplyRequest{
+		Spec: model.AppSpec{
+			Project: "acme", Environment: "prod", Name: "shop",
+			Containers: []model.ContainerSpec{{Name: "web", Image: "nginx:1.27", Port: 80, Replicas: 1}},
+		},
+		Source: model.AppSourceCLI,
+	})
+	if err != nil {
+		t.Fatalf("ApplyApp: %v", err)
+	}
+	ch, unsub, _ := svc.SubscribeOperation(t.Context(), op.ID, 0)
+	for range ch {
+	}
+	unsub()
+
+	orch.mu.Lock()
+	defer orch.mu.Unlock()
+	if len(orch.seenPending) != 1 || len(orch.seenPending[0]) != 1 || orch.seenPending[0][0].Name != "worker2" || orch.seenPending[0][0].PrivateAddress.String() != "10.0.0.22" {
+		t.Fatalf("Deploy pending nodes context = %+v, want [worker2@10.0.0.22]", orch.seenPending)
+	}
+}
+
+func TestAppApplyResolvesUppercaseSchemePullCredentials(t *testing.T) {
+	t.Parallel()
+	base := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+		},
+	}
+	if err := base.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	orch := &pendingNodesCaptureOrch{Fake: base}
+	st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "pull-creds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := server.NewServiceWithOptions(orch, st, "boot-pull-creds")
+	t.Cleanup(func() { svc.Shutdown(context.Background()) })
+
+	spec := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "priv",
+		Containers: []model.ContainerSpec{{Name: "web", Image: "ghcr.io/acme/web:v1", Port: 80, Replicas: 1}},
+		PullCredentials: []model.PullCredentialSpec{{
+			Server: "GHCR.IO", Username: "u1", PasswordSecret: "GHCR_TOKEN",
+		}},
+	}
+	op, _, err := svc.ApplyApp(t.Context(), server.AppApplyRequest{
+		Spec: spec, Source: model.AppSourceCLI, Secrets: map[string]string{"GHCR_TOKEN": "tok-1"},
+	})
+	if err != nil {
+		t.Fatalf("ApplyApp(1): %v", err)
+	}
+	ch, unsub, _ := svc.SubscribeOperation(t.Context(), op.ID, 0)
+	for range ch {
+	}
+	unsub()
+
+	spec2 := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "priv",
+		Containers: []model.ContainerSpec{{Name: "web", Image: "ghcr.io/acme/web:v2", Port: 80, Replicas: 1}},
+	}
+	op2, _, err := svc.ApplyApp(t.Context(), server.AppApplyRequest{
+		Spec: spec2, Source: model.AppSourceCLI, ExpectedAppRevision: 1,
+	})
+	if err != nil {
+		t.Fatalf("ApplyApp(2): %v", err)
+	}
+	ch2, unsub2, _ := svc.SubscribeOperation(t.Context(), op2.ID, 0)
+	for range ch2 {
+	}
+	unsub2()
+
+	orch.mu.Lock()
+	defer orch.mu.Unlock()
+	if len(orch.seenApps) != 2 {
+		t.Fatalf("seenApps = %d, want 2", len(orch.seenApps))
+	}
+	gotCreds := orch.seenApps[1].RegistryCredentials
+	if len(gotCreds) != 1 || gotCreds[0].Password != "tok-1" {
+		t.Fatalf("carried resolved RegistryCredentials = %+v, want password tok-1", gotCreds)
 	}
 }

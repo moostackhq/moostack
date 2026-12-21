@@ -25,8 +25,8 @@ func TestJoinTokensLifecycleAndSingleUseClaim(t *testing.T) {
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 6 {
-		t.Fatalf("SchemaVersion = %d (err=%v), want 6", ver, err)
+	if err != nil || ver != 7 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 7", ver, err)
 	}
 
 	now := time.Date(2026, 12, 19, 19, 0, 0, 0, time.UTC)

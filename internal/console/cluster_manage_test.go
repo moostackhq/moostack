@@ -169,10 +169,17 @@ func TestConsoleClusterManagePlanApplyExportAndSSE(t *testing.T) {
 	if staleResp.StatusCode != http.StatusConflict {
 		t.Fatalf("stale apply status = %d, want 409", staleResp.StatusCode)
 	}
-	if !strings.Contains(string(staleBody), `name="cluster_revision" value="1"`) {
-		t.Fatalf("409 response did not refresh cluster_revision hidden input to 1:\n%s", string(staleBody))
+	staleHTML := string(staleBody)
+	if !strings.Contains(staleHTML, `Conflicting changes (cluster is now at revision 1)`) {
+		t.Fatalf("409 response missing conflict diff heading:\n%s", staleHTML)
 	}
-	if strings.Contains(string(staleBody), secretTok) {
+	if !strings.Contains(staleHTML, `name="cluster_revision" value="0"`) {
+		t.Fatalf("409 response must not silently refresh hidden cluster_revision onto stale fields:\n%s", staleHTML)
+	}
+	if strings.Contains(staleHTML, `value="apply"`) {
+		t.Fatalf("409 response must require refreshed preview or reload instead of offering direct apply:\n%s", staleHTML)
+	}
+	if strings.Contains(staleHTML, secretTok) {
 		t.Fatalf("409 response leaked write-only secret")
 	}
 
@@ -293,5 +300,118 @@ func TestConsoleClusterManagePlanApplyExportAndSSE(t *testing.T) {
 	closedSSE.Body.Close()
 	if closedSSE.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("post-shutdown SSE status = %d, want 503", closedSSE.StatusCode)
+	}
+}
+
+func TestConsoleClusterConflictTwoSessionDifferentFieldsCannotSilentlyOverwrite(t *testing.T) {
+	t.Parallel()
+	defs := defaults.Load()
+	orch := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			MetricsServer:    true,
+			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+		},
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "console-conflict.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.PutClusterState(t.Context(), store.ClusterRecord{
+		Ref:        "prod",
+		Engine:     store.EngineSpec{Type: defs.Engine.Type, Version: defs.Engine.Version},
+		Components: map[string]string{"server": defs.Components.Server, "zot": defs.Components.Zot, "cert_manager": defs.Components.CertManager},
+		UpdatedAt:  time.Now().UTC(),
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	svc := server.NewServiceWithBootID(orch, st, "boot-console-conflict")
+	authSvc := auth.New(st)
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
+	})
+	cookies := loginConsoleSession(t, ts, authSvc)
+
+	form1 := url.Values{
+		"action":           {"apply"},
+		"cluster_revision": {"1"},
+		"domain":           {"session1.example.com"},
+		"storage_default":  {"local"},
+	}
+	r1 := consoleReq(t, http.MethodPost, ts.URL+"/console/cluster", cookies, form1, false)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusSeeOther {
+		t.Fatalf("session 1 apply status = %d, want 303", r1.StatusCode)
+	}
+	opID := strings.TrimPrefix(r1.Header.Get("Location"), "/console/operations/")
+	ch, unsub, err := svc.SubscribeOperation(t.Context(), opID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range ch {
+	}
+	unsub()
+
+	form2 := url.Values{
+		"action":           {"apply"},
+		"cluster_revision": {"1"},
+		"domain":           {""},
+		"metrics_server":   {"on"},
+		"storage_default":  {"local"},
+	}
+	r2 := consoleReq(t, http.MethodPost, ts.URL+"/console/cluster", cookies, form2, false)
+	bodyBytes, _ := io.ReadAll(r2.Body)
+	r2.Body.Close()
+	body := string(bodyBytes)
+	if r2.StatusCode != http.StatusConflict {
+		t.Fatalf("session 2 stale apply status = %d, want 409\n%s", r2.StatusCode, body)
+	}
+	if !strings.Contains(body, "session1.example.com") {
+		t.Fatalf("409 conflict page did not display session 1's current domain value:\n%s", body)
+	}
+	if !strings.Contains(body, `name="cluster_revision" value="1"`) {
+		t.Fatalf("409 conflict page silently bumped hidden cluster_revision instead of keeping 1:\n%s", body)
+	}
+	if strings.Contains(body, `value="apply"`) {
+		t.Fatalf("409 conflict page still rendered direct apply button:\n%s", body)
+	}
+	if !strings.Contains(body, "Reload latest settings") {
+		t.Fatalf("409 conflict page missing Reload latest settings link:\n%s", body)
+	}
+
+	rRetry := consoleReq(t, http.MethodPost, ts.URL+"/console/cluster", cookies, form2, false)
+	rRetry.Body.Close()
+	if rRetry.StatusCode != http.StatusConflict {
+		t.Fatalf("blind retry with stale revision = %d, want 409", rRetry.StatusCode)
+	}
+
+	if _, err := svc.AcquireUpgradeLock(t.Context(), "cluster.upgrade", 2*time.Minute); err != nil {
+		t.Fatalf("AcquireUpgradeLock: %v", err)
+	}
+	formLocked := url.Values{
+		"action":           {"apply"},
+		"cluster_revision": {"2"},
+		"domain":           {"session1.example.com"},
+		"metrics_server":   {"on"},
+		"storage_default":  {"local"},
+	}
+	rLock := consoleReq(t, http.MethodPost, ts.URL+"/console/cluster", cookies, formLocked, false)
+	lockBodyBytes, _ := io.ReadAll(rLock.Body)
+	rLock.Body.Close()
+	lockBody := string(lockBodyBytes)
+	if rLock.StatusCode != http.StatusConflict {
+		t.Fatalf("apply during active lock status = %d, want 409", rLock.StatusCode)
+	}
+	if strings.Contains(lockBody, "Reload latest settings") {
+		t.Fatalf("lock_held conflict misrendered as revision conflict:\n%s", lockBody)
 	}
 }

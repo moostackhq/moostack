@@ -19,6 +19,7 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
@@ -722,6 +723,62 @@ func formatRemoveAppPlan(p *deploy.RemovePlan) string {
 		fmt.Fprintf(&b, "  Registry images removed: %s\n", strings.Join(images, ", "))
 	} else {
 		b.WriteString("  Registry images removed: none\n")
+	}
+	return b.String()
+}
+
+func formatGitDeployPlan(clusterRef string, gitSpec model.GitSourceSpec, plan server.GitDeployPlanResponse) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(clusterRef))
+	fmt.Fprintf(&b, "  Action: %s app %s\n", tui.Clean(plan.Action), tui.Clean(plan.AppRef.String()))
+	fmt.Fprintf(&b, "  Git: %s", tui.Clean(gitSpec.URL))
+	if gitSpec.Ref != "" {
+		fmt.Fprintf(&b, " (ref %s)", tui.Clean(gitSpec.Ref))
+	}
+	if plan.CommitSHA != "" {
+		short := plan.CommitSHA
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		fmt.Fprintf(&b, " [%s]", tui.Clean(short))
+	}
+	b.WriteString("\n")
+	if gitSpec.Subpath != "" {
+		fmt.Fprintf(&b, "  Subpath: %s\n", tui.Clean(gitSpec.Subpath))
+	}
+	fmt.Fprintf(&b, "  Build mode: %s\n", tui.Clean(string(gitSpec.Mode)))
+	if plan.Action == "update" {
+		if plan.ExistingGit != nil && plan.ExistingGit.URL != "" {
+			if plan.ExistingGit.URL != gitSpec.URL {
+				fmt.Fprintf(&b, "  Replacing Git repository: %s -> %s\n", tui.Clean(plan.ExistingGit.URL), tui.Clean(gitSpec.URL))
+			} else {
+				fmt.Fprintf(&b, "  Existing Git repository: %s\n", tui.Clean(plan.ExistingGit.URL))
+			}
+		} else if plan.ExistingSource != "" {
+			fmt.Fprintf(&b, "  Replacing existing source: %s -> git\n", tui.Clean(string(plan.ExistingSource)))
+		}
+	}
+	if len(plan.Spec.Containers) > 0 {
+		b.WriteString("  Containers:\n")
+		for _, c := range plan.Spec.Containers {
+			var parts []string
+			if c.Image != "" {
+				parts = append(parts, "image "+tui.Clean(c.Image))
+			} else {
+				parts = append(parts, "build from git")
+			}
+			parts = append(parts, plural(cmp.Or(c.Replicas, 1), "replica"))
+			if c.Port != 0 {
+				parts = append(parts, fmt.Sprintf("port %d", c.Port))
+			}
+			fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(c.Name), strings.Join(parts, ", "))
+		}
+	}
+	if len(plan.Warnings) > 0 {
+		b.WriteString("  Warnings:\n")
+		for _, w := range plan.Warnings {
+			fmt.Fprintf(&b, "    - %s\n", tui.Clean(w))
+		}
 	}
 	return b.String()
 }

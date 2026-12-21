@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -28,13 +29,96 @@ type Node struct {
 	MemoryMiB      int
 }
 
+type ServerPendingJoin struct {
+	ID              string
+	NodeName        string
+	PrivateAddress  string
+	Target          string
+	Status          store.JoinTokenStatus
+	Error           string
+	BundleFetchedAt *time.Time
+	ExpiresAt       time.Time
+	RevokedAt       *time.Time
+}
+
 type State struct {
-	Engine     clusterdir.Engine
-	Components clusterdir.Components
-	Storage    map[string]string
-	Domain     string
-	FromServer bool
-	Nodes      []Node
+	Engine       clusterdir.Engine
+	Components   clusterdir.Components
+	Storage      map[string]string
+	Domain       string
+	FromServer   bool
+	Nodes        []Node
+	PendingJoins []ServerPendingJoin
+}
+
+// CheckTeardownBlockers refuses cluster teardown when any in-flight worker
+// join preparation, issued join token, or unconfirmed live-only worker exists.
+func CheckTeardownBlockers(ref, cpName string, confirmedNodes []Node, liveNodes []model.NodeState, pendingJoins []ServerPendingJoin, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	confirmed := make(map[string]bool, len(confirmedNodes)+1)
+	if cpName != "" {
+		confirmed[cpName] = true
+	}
+	for _, n := range confirmedNodes {
+		if n.Name != "" {
+			confirmed[n.Name] = true
+		}
+	}
+
+	var blockers []string
+	for _, pj := range pendingJoins {
+		if pj.Status.Terminal() {
+			continue
+		}
+		blocking := pj.Status == store.JoinTokenPrepared ||
+			pj.BundleFetchedAt != nil ||
+			pj.ExpiresAt.After(now) ||
+			pj.Error != "" ||
+			pj.RevokedAt != nil
+		if !blocking {
+			continue
+		}
+		var parts []string
+		if pj.Status == store.JoinTokenPrepared {
+			parts = append(parts, "prepared worker join")
+		} else if pj.BundleFetchedAt != nil {
+			parts = append(parts, "in-progress worker join")
+		} else {
+			parts = append(parts, "issued join token")
+		}
+		if pj.NodeName != "" {
+			parts = append(parts, pj.NodeName)
+		}
+		if pj.PrivateAddress != "" {
+			parts = append(parts, pj.PrivateAddress)
+		}
+		if pj.Target != "" {
+			parts = append(parts, "ssh "+pj.Target)
+		}
+		parts = append(parts, "token "+pj.ID)
+		blockers = append(blockers, strings.Join(parts, " "))
+	}
+	for _, ln := range liveNodes {
+		if ln.Name == "" || confirmed[ln.Name] {
+			continue
+		}
+		item := "live worker " + ln.Name
+		if strings.TrimSpace(ln.Address) != "" {
+			item += " (" + strings.TrimSpace(ln.Address) + ")"
+		}
+		blockers = append(blockers, item)
+	}
+	if len(blockers) == 0 {
+		return nil
+	}
+	slices.Sort(blockers)
+	return &ConcurrentChangeError{
+		Ref:     ref,
+		Subject: "nodes",
+		Message: fmt.Sprintf("%s has unaccounted workers or active joins (%s); wait for them to finish or revoke the join tokens and uninstall those hosts before removing the cluster", ref, strings.Join(blockers, "; ")),
+	}
 }
 
 type HostKeyStore interface {

@@ -272,27 +272,27 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 		deployPlan = "Deploying web to prod\n✓ Connecting to prod\nPlan for cluster prod:\n  Action: create app acme/main/web\n  Containers:\n    - api: image nginx, 1 replica, port 80\n    - web: image nginx, 1 replica, port 80\n  Routes:\n    - api: api.example.com -> api\n    - web: web.example.com -> web\n✓ Checking prod\n"
 	)
 	for name, c := range map[string]struct {
-		arrange    func(c *fakeCluster, interrupt context.CancelCauseFunc)
+		arrange    func(c *fakeCluster, interrupt context.CancelCauseFunc, waitScreen func(string))
 		lose       bool
 		refuse     bool
 		want       string
 		wantPrefix string
 	}{
 		"a deploy the cluster refuses once it told that it applies": {
-			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
+			arrange: func(*fakeCluster, context.CancelCauseFunc, func(string)) {},
 			refuse:  true,
 			want:    deployPlan + "✗ Applying web\n",
 		},
 		"a deploy that succeeds": {
-			arrange: func(*fakeCluster, context.CancelCauseFunc) {},
+			arrange: func(*fakeCluster, context.CancelCauseFunc, func(string)) {},
 			want:    deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\n✓ Waiting for certificates\n",
 		},
 		"a host that gets no certificate": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.unissued = "api.example.com" },
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc, _ func(string)) { c.unissued = "api.example.com" },
 			want:    deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\nWarning: api.example.com has no certificate yet: the challenge is pending\n✓ Waiting for certificates\n",
 		},
 		"a deploy the cluster refuses before anything is built": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc, _ func(string)) {
 				c.orch.Fake.Fail("CheckOnCluster", orchestrator.AppTaken(
 					model.AppRef{Project: "shop-eu", Environment: "prod", Name: "web"},
 					model.AppRef{Project: "shop", Environment: "eu-prod", Name: "web"},
@@ -301,36 +301,43 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 			want: "Deploying web to prod\n✗ Connecting to prod\n",
 		},
 		"a deploy the cluster fails": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc, _ func(string)) {
 				c.orch.onDeploy = func(context.Context) error { return errors.New("web isn't ready") }
 			},
 			want: deployPlan,
 		},
 		"an interrupt before the cluster's first step": {
-			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
-				c.orch.onDeploy = func(context.Context) error { interrupt(errors.New("interrupted")); return nil }
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc, waitScreen func(string)) {
+				c.orch.onDeploy = func(context.Context) error {
+					waitScreen("✓ Checking prod\n")
+					interrupt(errors.New("interrupted"))
+					return errors.New("interrupted")
+				}
 			},
 			want: deployPlan,
 		},
 		"a cluster that doesn't get ready for apps": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) { c.servicesDown = true },
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc, _ func(string)) { c.servicesDown = true },
 			want: deployPlan + "✗ Waiting for the cluster to be ready for apps\n" +
 				"    ✗ cert-manager        0 of 1 running\n    ✗ Traefik             installing\n    ✗ certificate issuer  waiting for cert-manager\n",
 		},
 		"an interrupt while the app is waited for": {
-			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc, _ func(string)) {
 				c.orch.onItem = func() { interrupt(errors.New("interrupted")) }
 			},
 			wantPrefix: deployPlan,
 		},
 		"an interrupt while a certificate is waited for": {
-			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc) {
-				c.orch.onCertificate = func() { interrupt(errors.New("interrupted")) }
+			arrange: func(c *fakeCluster, interrupt context.CancelCauseFunc, waitScreen func(string)) {
+				c.orch.onCertificate = func() {
+					waitScreen("✓ Waiting for web to be ready\n")
+					interrupt(errors.New("interrupted"))
+				}
 			},
 			wantPrefix: deployPlan + "✓ Applying web\n✓ Waiting for web to be ready\n✗ Waiting for certificates\n",
 		},
 		"a lock another operation holds": {
-			arrange: func(c *fakeCluster, _ context.CancelCauseFunc) {
+			arrange: func(c *fakeCluster, _ context.CancelCauseFunc, _ func(string)) {
 				if _, err := c.stateStore.StartOperation(context.Background(), store.StartOperationParams{
 					ID:       "op-hold-deploy-term",
 					Kind:     "test.hold",
@@ -349,8 +356,27 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 			appIn(t, twoHosts)
 			ctx, interrupt := context.WithCancelCause(t.Context())
 			defer interrupt(nil)
+			var screenMu sync.Mutex
+			var readScreen func() string
+			waitScreen := func(substr string) {
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					screenMu.Lock()
+					fn := readScreen
+					screenMu.Unlock()
+					if fn != nil && strings.Contains(screenOf(fn()), substr) {
+						return
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
+				t.Errorf("timed out waiting for %q on terminal", substr)
+			}
 			if c.arrange != nil {
-				c.arrange(cluster, interrupt)
+				c.arrange(cluster, interrupt, waitScreen)
 			}
 			env := fakeEnvFor(cluster, home, &bytes.Buffer{})
 			if c.lose {
@@ -374,6 +400,9 @@ func TestADeployOnATerminalEndsEveryStepAndGivesTheCursorBackOnEveryWayOut(t *te
 				}
 			}
 			written := onTerminal(t, func(stderr *os.File, so func() string) {
+				screenMu.Lock()
+				readScreen = so
+				screenMu.Unlock()
 				env.Stderr = stderr
 				done := make(chan struct{})
 				go func() {

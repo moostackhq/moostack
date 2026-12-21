@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,6 +82,11 @@ type cliClusterNodeClient struct {
 	env    Env
 }
 
+var (
+	_ cluster.NodeLifecycleClient = (*cliClusterNodeClient)(nil)
+	_ cluster.UpgradeLockClient   = (*cliClusterNodeClient)(nil)
+)
+
 func (c *cliClusterNodeClient) AcquireClusterLock(ctx context.Context, kind string) (cluster.ClusterLockHandle, error) {
 	lock, err := c.client.AcquireClusterLock(ctx, kind)
 	if err != nil {
@@ -96,9 +103,6 @@ func (c *cliClusterNodeClient) AcquireClusterLock(ctx context.Context, kind stri
 		Confirm: func(confirmCtx context.Context) error {
 			err := lock.Confirm(confirmCtx)
 			if err != nil {
-				if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
-					return cluster.ErrServerConfigUnsupported
-				}
 				return mapNodeAPIError("", err)
 			}
 			return nil
@@ -106,6 +110,27 @@ func (c *cliClusterNodeClient) AcquireClusterLock(ctx context.Context, kind stri
 		Release: lock.Release,
 		Close:   lock.Close,
 	}, nil
+}
+
+func pendingJoinsFromSnapshot(in []server.PendingJoinSnapshot) []cluster.ServerPendingJoin {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]cluster.ServerPendingJoin, 0, len(in))
+	for _, p := range in {
+		out = append(out, cluster.ServerPendingJoin{
+			ID:              p.ID,
+			NodeName:        p.NodeName,
+			PrivateAddress:  p.PrivateAddress,
+			Target:          p.Target,
+			Status:          p.Status,
+			Error:           p.Error,
+			BundleFetchedAt: p.BundleFetchedAt,
+			ExpiresAt:       p.ExpiresAt,
+			RevokedAt:       p.RevokedAt,
+		})
+	}
+	return out
 }
 
 func (c *cliClusterNodeClient) ClusterSnapshot(ctx context.Context) (cluster.State, bool, error) {
@@ -117,10 +142,59 @@ func (c *cliClusterNodeClient) ClusterSnapshot(ctx context.Context) (cluster.Sta
 		return cluster.State{}, false, err
 	}
 	st, ok := cluster.StateFromServer(snap.ClusterState, snap.NodeRecords, nil, model.ClusterState{}, nil)
+	st.PendingJoins = pendingJoinsFromSnapshot(snap.PendingJoins)
+	if len(st.PendingJoins) > 0 {
+		ok = true
+	}
 	return st, ok, nil
 }
 
+func (c *cliClusterNodeClient) AcquireUpgradeLock(ctx context.Context, kind string, ttl time.Duration) (cluster.UpgradeLockReservation, error) {
+	resp, err := c.client.AcquireUpgradeLock(ctx, kind, ttl)
+	if err != nil {
+		if ctx.Err() != nil {
+			return cluster.UpgradeLockReservation{}, context.Cause(ctx)
+		}
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
+			return cluster.UpgradeLockReservation{}, cluster.ErrServerConfigUnsupported
+		}
+		return cluster.UpgradeLockReservation{}, mapNodeAPIError("", err)
+	}
+	return cluster.UpgradeLockReservation{
+		OperationID: resp.OperationID,
+		Token:       resp.Token,
+		ExpiresAt:   resp.ExpiresAt,
+	}, nil
+}
+
+func (c *cliClusterNodeClient) RenewUpgradeLock(ctx context.Context, opID, token string, ttl time.Duration) (cluster.UpgradeLockReservation, error) {
+	resp, err := c.client.RenewUpgradeLock(ctx, opID, token, ttl)
+	if err != nil {
+		if ctx.Err() != nil {
+			return cluster.UpgradeLockReservation{}, context.Cause(ctx)
+		}
+		return cluster.UpgradeLockReservation{}, mapNodeAPIError("", err)
+	}
+	return cluster.UpgradeLockReservation{
+		OperationID: resp.OperationID,
+		Token:       resp.Token,
+		ExpiresAt:   resp.ExpiresAt,
+	}, nil
+}
+
+func (c *cliClusterNodeClient) ReleaseUpgradeLock(ctx context.Context, opID, token string, failed bool, errMsg string) error {
+	status := store.OpSucceeded
+	if failed {
+		status = store.OpFailed
+	}
+	return c.client.ReleaseUpgradeLock(ctx, opID, token, status, errMsg)
+}
+
 func (c *cliClusterNodeClient) BootstrapCluster(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *cluster.Node) error {
+	return c.BootstrapClusterWithLock(ctx, ref, engine, comps, cp, nil)
+}
+
+func (c *cliClusterNodeClient) BootstrapClusterWithLock(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *cluster.Node, lock *cluster.UpgradeLockReservation) error {
 	compMap := map[string]string{}
 	if comps.Server != "" {
 		compMap["server"] = comps.Server
@@ -142,6 +216,10 @@ func (c *cliClusterNodeClient) BootstrapCluster(ctx context.Context, ref string,
 		},
 		Components:    compMap,
 		CheckLockOnly: engine == (clusterdir.Engine{}) && comps == (clusterdir.Components{}) && cp == nil,
+	}
+	if lock != nil {
+		req.UpgradeLockID = lock.OperationID
+		req.UpgradeLockToken = lock.Token
 	}
 	if cp != nil {
 		var priv, pub string
@@ -205,7 +283,183 @@ func (c *cliClusterNodeClient) BootstrapCluster(ctx context.Context, ref string,
 	return mapNodeAPIError("", err)
 }
 
-func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, domain *cluster.PlannedDomainChange, onProgress func(string, orchestrator.Progress)) error {
+func validateRefreshedConfigPlan(ref string, confirmed cluster.ConfirmedConfigPlan, refreshed server.ClusterPlanResponse) error {
+	drift := func(detail string) error {
+		return &cluster.ConcurrentChangeError{
+			Ref:     ref,
+			Subject: "configuration",
+			Message: fmt.Sprintf("cluster %s configuration changed concurrently (%s); re-run mooctl cluster apply to review the updated plan", ref, detail),
+		}
+	}
+	if refreshed.RequiresSSH {
+		return drift("refreshed plan requires SSH changes")
+	}
+	if len(refreshed.MissingSecrets) > 0 {
+		return drift("missing storage secrets: " + strings.Join(refreshed.MissingSecrets, ", "))
+	}
+	for _, ch := range refreshed.Changes {
+		switch ch.Section {
+		case "acme":
+			if confirmed.ACME == nil {
+				return drift("unexpected ACME change: " + ch.Detail)
+			}
+		case "features":
+			if confirmed.Features == nil {
+				return drift("unexpected feature change (" + ch.Kind + " " + ch.Target + ")")
+			}
+		case "domain":
+			if confirmed.Domain == nil {
+				return drift("unexpected domain change: " + ch.Detail)
+			}
+		case "storage":
+			if confirmed.Storage == nil {
+				return drift("unexpected storage change (" + ch.Kind + " " + ch.Target + ")")
+			}
+		default:
+			return drift("unexpected " + ch.Section + " change (" + ch.Kind + " " + ch.Target + ")")
+		}
+	}
+	if refreshed.ACME != nil {
+		if confirmed.ACME == nil || refreshed.ACME.To != confirmed.ACME.To || refreshed.ACME.From != confirmed.ACME.From {
+			return drift("ACME settings changed concurrently")
+		}
+	}
+	if refreshed.Features != nil {
+		if confirmed.Features == nil ||
+			refreshed.Features.From != confirmed.Features.From ||
+			refreshed.Features.To != confirmed.Features.To {
+			return drift("cluster features changed concurrently")
+		}
+	}
+	if refreshed.Domain != nil {
+		if confirmed.Domain == nil ||
+			refreshed.Domain.From != confirmed.Domain.From ||
+			refreshed.Domain.To != confirmed.Domain.To {
+			return drift("domain changed concurrently")
+		}
+	}
+	if refreshed.Storage != nil {
+		if confirmed.Storage == nil {
+			return drift("storage configuration changed concurrently")
+		}
+		if refreshed.Storage.DefaultFrom != confirmed.Storage.DefaultFrom || refreshed.Storage.DefaultTo != confirmed.Storage.DefaultTo {
+			return drift("default storage backend changed concurrently")
+		}
+		confirmedProvs := make(map[string]cluster.PlannedStorageProvider, len(confirmed.Storage.Providers))
+		for _, p := range confirmed.Storage.Providers {
+			confirmedProvs[p.Name] = p
+		}
+		for _, rp := range refreshed.Storage.Providers {
+			cp, ok := confirmedProvs[rp.Name]
+			if !ok {
+				return drift("unexpected storage provider change for " + rp.Name)
+			}
+			wantAction := storageChangeKindName(cp.Kind)
+			if rp.Action != wantAction {
+				return drift("storage provider " + rp.Name + " action changed from " + wantAction + " to " + rp.Action)
+			}
+			if rp.Action == "add" && rp.VersionTo != "" && cp.VersionTo != "" && rp.VersionTo != cp.VersionTo {
+				return drift("storage provider " + rp.Name + " version changed concurrently")
+			}
+			if rp.Action == "update" && rp.VersionTo != "" && rp.VersionFrom != rp.VersionTo && cp.VersionTo != rp.VersionTo {
+				return drift("storage provider " + rp.Name + " version changed concurrently")
+			}
+			if rp.CredentialsChanged && !cp.CredentialsUpdated {
+				return drift("unexpected credential update for storage provider " + rp.Name)
+			}
+			confirmedBackends := make(map[string]cluster.PlannedStorageBackend, len(cp.Backends))
+			for _, b := range cp.Backends {
+				confirmedBackends[b.Name] = b
+			}
+			for _, rb := range rp.Backends {
+				cb, ok := confirmedBackends[rb.Name]
+				if !ok {
+					return drift("unexpected storage backend change for " + rp.Name + "." + rb.Name)
+				}
+				wantBackAction := storageChangeKindName(cb.Kind)
+				if rb.Action != wantBackAction {
+					return drift("storage backend " + rp.Name + "." + rb.Name + " action changed from " + wantBackAction + " to " + rb.Action)
+				}
+				if rb.Action == "add" && len(cb.Options) > 0 && !maps.Equal(nonEmptyStringMap(rb.Options), nonEmptyStringMap(cb.Options)) {
+					return drift("storage backend " + rp.Name + "." + rb.Name + " options changed concurrently")
+				}
+				if rb.Action == "update" {
+					if len(cb.OptionDiffs) == 0 && !cb.NotReady {
+						return drift("unexpected option update for storage backend " + rp.Name + "." + rb.Name)
+					}
+					for _, d := range cb.OptionDiffs {
+						if v, exists := rb.Options[d.Name]; exists && v != d.To {
+							return drift("storage backend " + rp.Name + "." + rb.Name + " option " + d.Name + " changed concurrently")
+						}
+					}
+				}
+			}
+			if rp.Action == "update" && len(rp.Backends) == 0 && !rp.CredentialsChanged &&
+				(rp.VersionTo == "" || rp.VersionFrom == rp.VersionTo) &&
+				rp.Detail != "secret reference updated" &&
+				len(cp.OptionDiffs) == 0 && !cp.NotReady {
+				return drift("unexpected option update for storage provider " + rp.Name)
+			}
+		}
+		for _, ch := range refreshed.Changes {
+			if ch.Section != "storage" || ch.Target == "default" {
+				continue
+			}
+			provName, _, _ := strings.Cut(ch.Target, ".")
+			cp, ok := confirmedProvs[provName]
+			if !ok {
+				return drift("unexpected storage provider change for " + provName)
+			}
+			switch ch.Kind {
+			case "remove":
+				if ch.Target == provName && cp.Kind != cluster.StorageChangeRemove {
+					return drift("unexpected removal of storage provider " + provName)
+				}
+				if strings.Contains(ch.Target, ".") {
+					_, backName, _ := strings.Cut(ch.Target, ".")
+					foundRemove := false
+					for _, b := range cp.Backends {
+						if b.Name == backName && b.Kind == cluster.StorageChangeRemove {
+							foundRemove = true
+							break
+						}
+					}
+					if !foundRemove {
+						return drift("unexpected removal of storage backend " + ch.Target)
+					}
+				}
+			case "add":
+				if ch.Target == provName && cp.Kind != cluster.StorageChangeAdd {
+					return drift("unexpected addition of storage provider " + provName)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func storageChangeKindName(k cluster.StorageChangeKind) string {
+	switch k {
+	case cluster.StorageChangeAdd:
+		return "add"
+	case cluster.StorageChangeRemove:
+		return "remove"
+	default:
+		return "update"
+	}
+}
+
+func nonEmptyStringMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, confirmed cluster.ConfirmedConfigPlan, onProgress func(string, orchestrator.Progress)) error {
 	var hashes map[string]string
 	if len(creds) > 0 {
 		hashes = make(map[string]string, len(creds))
@@ -226,6 +480,10 @@ func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired c
 	if plan.Empty {
 		return nil
 	}
+	if err := validateRefreshedConfigPlan(desired.Ref, confirmed, plan); err != nil {
+		return err
+	}
+	domain := confirmed.Domain
 	var probe *sshDomainProbe
 	needProbeDomain := ""
 	var probeResolved []netip.Addr
@@ -574,6 +832,7 @@ func (c *cliClusterNodeClient) NodesOverview(ctx context.Context) (cluster.Serve
 			Name:         n.Name,
 			ControlPlane: n.ControlPlane,
 			Managed:      n.Managed,
+			Address:      n.Address,
 			Target:       n.Target,
 			HostKey:      n.HostKey,
 			Status:       string(n.Status),
@@ -647,30 +906,59 @@ func (c *cliClusterNodeClient) PrepareNodeJoin(ctx context.Context, id, joinSecr
 
 func (c *cliClusterNodeClient) CompleteNodeJoin(ctx context.Context, id, joinSecret string, onProgress func(orchestrator.Progress)) error {
 	_, err := c.client.CompleteNodeJoinStream(ctx, id, joinSecret, onProgress)
+	if err == nil {
+		return nil
+	}
+	if se, ok := errors.AsType[*apiclient.StatusError](err); ok {
+		switch se.Code {
+		case "join_failed", "conflict", "invalid_token", "invalid_request", "join_token_consumed":
+			return fmt.Errorf("%w: %w", cluster.ErrJoinRejected, mapNodeAPIError("", err))
+		}
+	}
 	return mapNodeAPIError("", err)
 }
 
 func (c *cliClusterNodeClient) FailNodeJoin(ctx context.Context, id, joinSecret, reason string) error {
-	return c.client.FailNodeJoin(ctx, id, joinSecret, reason)
+	err := c.client.FailNodeJoin(ctx, id, joinSecret, reason)
+	if err != nil {
+		if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.Code == "join_token_used" {
+			return fmt.Errorf("%w: %w", cluster.ErrJoinAlreadySucceeded, err)
+		}
+	}
+	return err
 }
 
-func (c *cliClusterNodeClient) DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
+func (c *cliClusterNodeClient) DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) (int64, error) {
 	op, _, err := c.client.DrainNode(ctx, name, server.DrainNodeRequest{
 		ExpectedClusterRevision: expectedRev,
 		LoseVolumes:             loseVolumes,
 		IdempotencyKey:          newIdempotencyKey(),
 	})
 	if err != nil {
-		return mapNodeAPIError(name, err)
+		return 0, mapNodeAPIError(name, err)
 	}
 	return streamNodeOperation(ctx, c.client, op.ID, onProgress)
 }
 
-func (c *cliClusterNodeClient) RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
+func (c *cliClusterNodeClient) BeginNodeUninstall(ctx context.Context, name string, expectedRev int64, target, hostKey, privateAddr string) (int64, string, error) {
+	resp, err := c.client.BeginNodeUninstall(ctx, name, server.BeginNodeUninstallRequest{
+		ExpectedClusterRevision: expectedRev,
+		ExpectedTarget:          target,
+		ExpectedHostKey:         hostKey,
+		ExpectedPrivateAddress:  privateAddr,
+	})
+	if err != nil {
+		return 0, "", mapNodeAPIError(name, err)
+	}
+	return resp.ClusterRevision, resp.ReservationID, nil
+}
+
+func (c *cliClusterNodeClient) RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled bool, uninstallToken string, loseVolumes bool, onProgress func(orchestrator.Progress)) error {
 	req := server.RemoveNodeRequest{
 		ExpectedClusterRevision: expectedRev,
 		Force:                   force,
 		Uninstalled:             uninstalled,
+		UninstallToken:          uninstallToken,
 		LoseVolumes:             loseVolumes,
 		IdempotencyKey:          newIdempotencyKey(),
 	}
@@ -699,7 +987,8 @@ func (c *cliClusterNodeClient) RemoveNode(ctx context.Context, name string, expe
 	if err != nil {
 		return mapNodeAPIError(name, err)
 	}
-	return streamNodeOperation(ctx, c.client, op.ID, onProgress)
+	_, err = streamNodeOperation(ctx, c.client, op.ID, onProgress)
+	return err
 }
 
 func mapNodeAPIError(name string, err error) error {
@@ -719,14 +1008,22 @@ func mapNodeAPIError(name string, err error) error {
 	return err
 }
 
-func streamNodeOperation(ctx context.Context, client *apiclient.Client, opID string, onProgress func(orchestrator.Progress)) error {
+func streamNodeOperation(ctx context.Context, client *apiclient.Client, opID string, onProgress func(orchestrator.Progress)) (int64, error) {
 	var (
 		opErr        error
+		resultRev    int64
 		pendingOrder []string
 	)
 	pending := map[string]orchestrator.Progress{}
 	err := client.StreamOperationEvents(ctx, opID, 0, func(ev store.OperationEvent) error {
 		switch ev.Type {
+		case "result":
+			var payload struct {
+				ClusterRevision int64 `json:"cluster_revision"`
+			}
+			if json.Unmarshal([]byte(ev.PayloadJSON), &payload) == nil && payload.ClusterRevision > 0 {
+				resultRev = payload.ClusterRevision
+			}
 		case "progress":
 			if onProgress == nil {
 				return nil
@@ -778,7 +1075,7 @@ func streamNodeOperation(ctx context.Context, client *apiclient.Client, opID str
 			}
 		}
 	}
-	return opErr
+	return resultRev, opErr
 }
 
 type cliClusterHost struct {

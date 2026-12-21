@@ -516,3 +516,428 @@ func TestGitDeployRejectsNewNodeArchitectureAddedDuringBuild(t *testing.T) {
 		t.Fatal("app was deployed despite missing arm64 architecture added during build")
 	}
 }
+
+func TestGitDeployPlanAndRejectsUnplannedOverwrite(t *testing.T) {
+	t.Parallel()
+	orch, st, _, srv, apiSrv, builderSrv, apiTok := newGitDeployTestServer(t)
+
+	var sawPlanOnly bool
+	var planPushStatus int
+	orch.OnBuildJob = func(ctx context.Context, spec model.BuildJobSpec, _ func(string)) (model.BuildJobResult, error) {
+		if spec.PlanOnly {
+			sawPlanOnly = true
+			pushReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, builderSrv.URL+"/v2/acme/prod/shop/web/blobs/uploads/", nil)
+			pushReq.Header.Set("Authorization", "Bearer "+spec.PushToken)
+			pushRes, perr := builderSrv.Client().Do(pushReq)
+			if perr != nil {
+				return model.BuildJobResult{}, perr
+			}
+			planPushStatus = pushRes.StatusCode
+			pushRes.Body.Close()
+		}
+		parsed := model.AppSpec{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "shop",
+			Containers:  []model.ContainerSpec{{Name: "web", Port: 80, Replicas: 1}},
+		}
+		rep := builder.BuildResultReport{
+			Spec:         &parsed,
+			Architecture: spec.Architecture,
+			CommitSHA:    strings.Repeat("a", 40),
+		}
+		if !spec.PlanOnly {
+			rep.BuiltImages = map[string]string{"web": registry.Name + "/acme/prod/shop/web@sha256:" + strings.Repeat("b", 64)}
+		}
+		if err := srv.BuilderTokens().RecordResult(spec.BuildID, rep); err != nil {
+			return model.BuildJobResult{}, err
+		}
+		return model.BuildJobResult{}, nil
+	}
+
+	createPayload, _ := json.Marshal(server.GitDeployRequest{
+		Git:           model.GitSourceSpec{URL: "https://github.com/acme/repo-one.git", Mode: model.GitBuildAppFile},
+		Source:        model.AppSourceCLI,
+		PlannedAction: "create",
+	})
+	req1, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/git/deploy", bytes.NewReader(createPayload))
+	req1.Header.Set("Authorization", "Bearer "+apiTok)
+	req1.Header.Set("Content-Type", "application/json")
+	res1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var op1 store.Operation
+	_ = json.NewDecoder(res1.Body).Decode(&op1)
+	res1.Body.Close()
+	if res1.StatusCode != http.StatusAccepted {
+		t.Fatalf("create status = %d, want 202", res1.StatusCode)
+	}
+	waitOpTerminal(t, apiSrv, apiTok, op1.ID)
+
+	planPayload, _ := json.Marshal(server.GitDeployPlanRequest{
+		Git: model.GitSourceSpec{URL: "https://github.com/acme/repo-two.git", Mode: model.GitBuildAppFile},
+	})
+	reqPlan, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/git/plan", bytes.NewReader(planPayload))
+	reqPlan.Header.Set("Authorization", "Bearer "+apiTok)
+	reqPlan.Header.Set("Content-Type", "application/json")
+	resPlan, err := http.DefaultClient.Do(reqPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planResp server.GitDeployPlanResponse
+	_ = json.NewDecoder(resPlan.Body).Decode(&planResp)
+	resPlan.Body.Close()
+	if resPlan.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/apps/git/plan = %d, want 200", resPlan.StatusCode)
+	}
+	if !sawPlanOnly {
+		t.Fatal("PlanGitDeploy did not run with PlanOnly=true")
+	}
+	if planPushStatus != http.StatusForbidden {
+		t.Fatalf("plan-only token push status = %d, want 403", planPushStatus)
+	}
+	if planResp.Action != "update" || planResp.AppRevision != 1 || planResp.ExistingGit == nil || planResp.ExistingGit.URL != "https://github.com/acme/repo-one.git" {
+		t.Fatalf("unexpected plan response: %+v", planResp)
+	}
+
+	unplannedPayload, _ := json.Marshal(server.GitDeployRequest{
+		Git:    model.GitSourceSpec{URL: "https://github.com/acme/repo-two.git", Mode: model.GitBuildAppFile},
+		Source: model.AppSourceCLI,
+	})
+	reqUnplanned, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/git/deploy", bytes.NewReader(unplannedPayload))
+	reqUnplanned.Header.Set("Authorization", "Bearer "+apiTok)
+	reqUnplanned.Header.Set("Content-Type", "application/json")
+	resUnplanned, err := http.DefaultClient.Do(reqUnplanned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opUnplanned store.Operation
+	_ = json.NewDecoder(resUnplanned.Body).Decode(&opUnplanned)
+	resUnplanned.Body.Close()
+	if resUnplanned.StatusCode == http.StatusAccepted {
+		fin, _ := waitOpTerminal(t, apiSrv, apiTok, opUnplanned.ID)
+		if fin.Status != store.OpFailed || !strings.Contains(fin.Error, "expected_app_revision") {
+			t.Fatalf("unplanned overwrite op = %+v, want failed requiring expected_app_revision", fin)
+		}
+	}
+	rec, err := st.GetApp(t.Context(), model.AppRef{Project: "acme", Environment: "prod", Name: "shop"})
+	if err != nil || rec.Revision != 1 || rec.Spec.Git.URL != "https://github.com/acme/repo-one.git" {
+		t.Fatalf("existing app mutated by unplanned overwrite: %+v (err=%v)", rec, err)
+	}
+
+	wrongURL := "https://github.com/acme/some-other.git"
+	rev1 := int64(1)
+	stalePayload, _ := json.Marshal(server.GitDeployRequest{
+		Git:                    model.GitSourceSpec{URL: "https://github.com/acme/repo-two.git", Mode: model.GitBuildAppFile},
+		Spec:                   &model.AppSpec{Project: "acme", Environment: "prod", Name: "shop"},
+		Source:                 model.AppSourceCLI,
+		PlannedAction:          "update",
+		ExpectedAppRevision:    &rev1,
+		ExpectedExistingGitURL: &wrongURL,
+	})
+	reqStale, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/git/deploy", bytes.NewReader(stalePayload))
+	reqStale.Header.Set("Authorization", "Bearer "+apiTok)
+	reqStale.Header.Set("Content-Type", "application/json")
+	resStale, err := http.DefaultClient.Do(reqStale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opStale store.Operation
+	_ = json.NewDecoder(resStale.Body).Decode(&opStale)
+	resStale.Body.Close()
+	if resStale.StatusCode == http.StatusAccepted {
+		fin, _ := waitOpTerminal(t, apiSrv, apiTok, opStale.ID)
+		if fin.Status != store.OpFailed || !strings.Contains(fin.Error, "Git source changed") {
+			t.Fatalf("stale expected_existing_git_url op = %+v, want failed on Git source drift", fin)
+		}
+	}
+}
+
+func TestGitDeployKnownHostsPersistedOnRebuildAndGuardsRepoChange(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "known-hosts.db")
+	orch := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			InClusterBuilds:  true,
+			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+		},
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "node1",
+		ControlPlane:   true,
+		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	reg := &fakeRegistryClient{}
+
+	st1, err := sqlite.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc1 := server.NewServiceWithOptions(orch, st1, "boot-kh-1", server.WithRegistry(reg))
+	const pinnedKH = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const fakeSSHKey = "-----BEGIN OPENSSH PRIVATE KEY-----\ntestkeydata\n-----END OPENSSH PRIVATE KEY-----\n"
+
+	var seenKH []string
+	curSvc := svc1
+	orch.OnBuildJob = func(ctx context.Context, spec model.BuildJobSpec, _ func(string)) (model.BuildJobResult, error) {
+		if spec.Credentials != nil {
+			seenKH = append(seenKH, spec.Credentials.KnownHosts)
+		}
+		_ = curSvc.BuilderTokens().RecordResult(spec.BuildID, builder.BuildResultReport{
+			BuiltImages:  map[string]string{"web": registry.Name + "/acme/prod/sshapp/web@sha256:" + strings.Repeat("c", 64)},
+			Architecture: spec.Architecture,
+			CommitSHA:    strings.Repeat("2", 40),
+		})
+		return model.BuildJobResult{}, nil
+	}
+
+	op1, _, err := svc1.GitDeploy(t.Context(), server.GitDeployRequest{
+		Git: model.GitSourceSpec{
+			URL:      "git@github.com:acme/sshapp.git",
+			Mode:     model.GitBuildFile,
+			AuthKind: model.GitAuthSSH,
+		},
+		GitSecret:     fakeSSHKey,
+		GitKnownHosts: pinnedKH,
+		Spec: &model.AppSpec{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "sshapp",
+			Containers:  []model.ContainerSpec{{Name: "web", Port: 80, Replicas: 1}},
+		},
+		Source:        model.AppSourceCLI,
+		PlannedAction: "create",
+	})
+	if err != nil {
+		t.Fatalf("GitDeploy(ssh): %v", err)
+	}
+	ch1, unsub1, _ := svc1.SubscribeOperation(t.Context(), op1.ID, 0)
+	for range ch1 {
+	}
+	unsub1()
+	svc1.Shutdown(context.Background())
+	_ = st1.Close()
+
+	st2, err := sqlite.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	svc2 := server.NewServiceWithOptions(orch, st2, "boot-kh-2", server.WithRegistry(reg))
+	t.Cleanup(func() { svc2.Shutdown(context.Background()) })
+	curSvc = svc2
+
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "sshapp"}
+	op2, _, err := svc2.RebuildApp(t.Context(), ref, server.RebuildAppRequest{Source: model.AppSourceConsole})
+	if err != nil {
+		t.Fatalf("RebuildApp after restart: %v", err)
+	}
+	ch2, unsub2, _ := svc2.SubscribeOperation(t.Context(), op2.ID, 0)
+	for range ch2 {
+	}
+	unsub2()
+	if len(seenKH) != 2 || seenKH[0] != pinnedKH || seenKH[1] != pinnedKH {
+		t.Fatalf("known_hosts across initial deploy + post-restart rebuild = %q, want both %q", seenKH, pinnedKH)
+	}
+
+	rev2 := int64(2)
+	op3, _, err := svc2.GitDeploy(t.Context(), server.GitDeployRequest{
+		Git: model.GitSourceSpec{
+			URL:      "git@gitlab.com:acme/other.git",
+			Mode:     model.GitBuildFile,
+			AuthKind: model.GitAuthSSH,
+		},
+		GitSecret: fakeSSHKey,
+		Spec: &model.AppSpec{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "sshapp",
+			Containers:  []model.ContainerSpec{{Name: "web", Port: 80, Replicas: 1}},
+		},
+		Source:              model.AppSourceCLI,
+		PlannedAction:       "update",
+		ExpectedAppRevision: &rev2,
+	})
+	if err == nil {
+		ch3, unsub3, _ := svc2.SubscribeOperation(t.Context(), op3.ID, 0)
+		for range ch3 {
+		}
+		unsub3()
+		got3, _ := svc2.GetOperation(t.Context(), op3.ID)
+		if got3.Status != store.OpFailed || !strings.Contains(got3.Error, "known_hosts") {
+			t.Fatalf("SSH repo URL change without known_hosts = %+v, want failed mentioning known_hosts", got3)
+		}
+	} else if !strings.Contains(err.Error(), "known_hosts") {
+		t.Fatalf("unexpected error on SSH repo URL change: %v", err)
+	}
+}
+
+func TestAppFileGitRebuildCarriesForwardMatchingPullCredentials(t *testing.T) {
+	t.Parallel()
+	orch, st, _, srv, apiSrv, _, apiTok := newGitDeployTestServer(t)
+
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "privapp"}
+	seedSpec := model.AppSpec{
+		Project:     "acme",
+		Environment: "prod",
+		Name:        "privapp",
+		Containers: []model.ContainerSpec{
+			{Name: "web", Image: "ghcr.io/acme/web:v1", Port: 80, Replicas: 1},
+			{Name: "sidecar", Image: "docker.io/acme/sidecar:v1", Replicas: 1},
+		},
+		PullCredentials: []model.PullCredentialSpec{
+			{Server: "GHCR.IO", Username: "u1", PasswordSecret: "GHCR_TOKEN"},
+			{Server: "index.docker.io", Username: "u2", PasswordSecret: "DOCKER_TOKEN"},
+			{Server: "quay.io", Username: "u3", PasswordSecret: "QUAY_TOKEN"},
+		},
+		Git: &model.GitSourceSpec{URL: "https://github.com/acme/privapp.git", Mode: model.GitBuildAppFile},
+	}
+	if _, err := st.PutApp(t.Context(), store.AppRecord{
+		Ref:          ref,
+		Spec:         seedSpec.Normalize(),
+		SecretHashes: map[string]string{"GHCR_TOKEN": "h1", "DOCKER_TOKEN": "h2", "QUAY_TOKEN": "h3"},
+		Source:       model.AppSourceConsole,
+		CreatedAt:    time.Now().UTC(),
+		UpdatedAt:    time.Now().UTC(),
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.Deploy(t.Context(), model.App{
+		Project:     "acme",
+		Environment: "prod",
+		Name:        "privapp",
+		Containers: []model.Container{
+			{Name: "web", Image: "ghcr.io/acme/web:v1", Port: 80, Replicas: 1},
+			{Name: "sidecar", Image: "docker.io/acme/sidecar:v1", Replicas: 1},
+		},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.PutAppSecrets(t.Context(), ref, map[string]string{
+		"GHCR_TOKEN":   "ghcr_tok",
+		"DOCKER_TOKEN": "docker_tok",
+		"QUAY_TOKEN":   "quay_tok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	orch.OnBuildJob = func(ctx context.Context, spec model.BuildJobSpec, _ func(string)) (model.BuildJobResult, error) {
+		parsed := model.AppSpec{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "privapp",
+			Containers: []model.ContainerSpec{
+				{Name: "web", Image: "ghcr.io/acme/web:v2", Port: 80, Replicas: 1},
+				{Name: "worker", Image: "acme/worker:v2", Replicas: 1},
+			},
+			Cron: []model.CronSpec{
+				{Name: "nightly", Schedule: "0 0 * * *"},
+			},
+		}
+		_ = srv.BuilderTokens().RecordResult(spec.BuildID, builder.BuildResultReport{
+			Spec:         &parsed,
+			CronFrom:     map[string]string{"nightly": "web"},
+			Architecture: spec.Architecture,
+			CommitSHA:    strings.Repeat("3", 40),
+		})
+		return model.BuildJobResult{}, nil
+	}
+
+	reqRebuild, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/acme/prod/privapp/rebuild", bytes.NewReader([]byte(`{"idempotency_key":"rebuild-idem-1"}`)))
+	reqRebuild.Header.Set("Authorization", "Bearer "+apiTok)
+	reqRebuild.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(reqRebuild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var op store.Operation
+	_ = json.NewDecoder(res.Body).Decode(&op)
+	res.Body.Close()
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("rebuild status = %d, want 202", res.StatusCode)
+	}
+	fin, _ := waitOpTerminal(t, apiSrv, apiTok, op.ID)
+	if fin.Status != store.OpSucceeded {
+		t.Fatalf("rebuild failed: %+v", fin)
+	}
+
+	reqRebuildDup, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/acme/prod/privapp/rebuild", bytes.NewReader([]byte(`{"idempotency_key":"rebuild-idem-1"}`)))
+	reqRebuildDup.Header.Set("Authorization", "Bearer "+apiTok)
+	reqRebuildDup.Header.Set("Content-Type", "application/json")
+	resDup, err := http.DefaultClient.Do(reqRebuildDup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opDup store.Operation
+	_ = json.NewDecoder(resDup.Body).Decode(&opDup)
+	resDup.Body.Close()
+	if resDup.StatusCode != http.StatusOK || opDup.ID != op.ID {
+		t.Fatalf("identical rebuild retry = (%d, %q), want (200, %q)", resDup.StatusCode, opDup.ID, op.ID)
+	}
+
+	reqRebuildConflict, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/acme/prod/privapp/rebuild", bytes.NewReader([]byte(`{"ref":"other-branch","idempotency_key":"rebuild-idem-1"}`)))
+	reqRebuildConflict.Header.Set("Authorization", "Bearer "+apiTok)
+	reqRebuildConflict.Header.Set("Content-Type", "application/json")
+	resConflict, err := http.DefaultClient.Do(reqRebuildConflict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resConflict.Body.Close()
+	if resConflict.StatusCode != http.StatusConflict {
+		t.Fatalf("conflicting rebuild retry = %d, want 409", resConflict.StatusCode)
+	}
+
+	got, err := st.GetApp(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keptServers []string
+	for _, pc := range got.Spec.PullCredentials {
+		keptServers = append(keptServers, pc.Server)
+	}
+	if len(keptServers) != 2 || keptServers[0] != "GHCR.IO" || keptServers[1] != "index.docker.io" {
+		t.Fatalf("carried pull credentials = %v, want [GHCR.IO index.docker.io]", keptServers)
+	}
+	liveSecs, err := orch.AppSecrets(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if liveSecs["GHCR_TOKEN"] != "ghcr_tok" || liveSecs["DOCKER_TOKEN"] != "docker_tok" {
+		t.Fatalf("live secrets after rebuild = %+v, want GHCR_TOKEN and DOCKER_TOKEN", liveSecs)
+	}
+
+	rev2 := got.Revision
+	delPayload, _ := json.Marshal(server.GitDeployRequest{
+		Git:                 model.GitSourceSpec{URL: "https://github.com/acme/privapp.git", Mode: model.GitBuildAppFile},
+		Spec:                &model.AppSpec{Project: "acme", Environment: "prod", Name: "privapp"},
+		Source:              model.AppSourceCLI,
+		PlannedAction:       "update",
+		ExpectedAppRevision: &rev2,
+		DeleteSecrets:       []string{"DOCKER_TOKEN"},
+	})
+	reqDel, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/apps/git/deploy", bytes.NewReader(delPayload))
+	reqDel.Header.Set("Authorization", "Bearer "+apiTok)
+	reqDel.Header.Set("Content-Type", "application/json")
+	resDel, err := http.DefaultClient.Do(reqDel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opDel store.Operation
+	_ = json.NewDecoder(resDel.Body).Decode(&opDel)
+	resDel.Body.Close()
+	if finDel, _ := waitOpTerminal(t, apiSrv, apiTok, opDel.ID); finDel.Status != store.OpSucceeded {
+		t.Fatalf("deploy with DeleteSecrets failed: %+v", finDel)
+	}
+	got2, err := st.GetApp(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got2.Spec.PullCredentials) != 1 || got2.Spec.PullCredentials[0].Server != "GHCR.IO" {
+		t.Fatalf("pull credentials after deleting DOCKER_TOKEN = %+v, want only GHCR.IO", got2.Spec.PullCredentials)
+	}
+}

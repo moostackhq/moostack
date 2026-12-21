@@ -47,12 +47,13 @@ func (s *Server) handleRegistryProxy(w http.ResponseWriter, r *http.Request, _ a
 		writeAPIError(w, http.StatusForbidden, "forbidden_registry_request", "invalid characters in registry path")
 		return
 	}
-	if err := validateOCIProxyRequest(r.Method, ociPath, query, s.isReservedRegistryScope); err != nil {
+	parsed, err := parseAndValidateOCIProxyRequest(r.Method, ociPath, query, s.isReservedRegistryScope)
+	if err != nil {
 		writeAPIError(w, http.StatusForbidden, "forbidden_registry_request", err.Error())
 		return
 	}
 
-	outReq := prepareOCIProxyRequest(w, r, ociPath, registryProxyPrefix)
+	outReq := prepareOCIProxyRequest(w, r, parsed, registryProxyPrefix)
 	rw := &locationRewritingResponseWriter{ResponseWriter: w}
 	reg.ProxyHandler().ServeHTTP(rw, outReq)
 }
@@ -69,14 +70,30 @@ func (s *Server) isReservedRegistryScope(name string) bool {
 	return false
 }
 
-func prepareOCIProxyRequest(w http.ResponseWriter, r *http.Request, ociPath, stripPrefix string) *http.Request {
+type ociEndpointKind int
+
+const (
+	ociEndpointPing ociEndpointKind = iota
+	ociEndpointBlobUploadStart
+	ociEndpointBlobUpload
+	ociEndpointBlob
+	ociEndpointManifest
+)
+
+type parsedOCIRequest struct {
+	kind ociEndpointKind
+	repo string
+	ref  string
+}
+
+func prepareOCIProxyRequest(w http.ResponseWriter, r *http.Request, parsed parsedOCIRequest, stripPrefix string) *http.Request {
 	rc := http.NewResponseController(w)
 	deadline := time.Now().Add(registryProxyDeadline)
 	_ = rc.SetReadDeadline(deadline)
 	_ = rc.SetWriteDeadline(deadline)
 
 	outReq := r.Clone(r.Context())
-	if r.Method == http.MethodPut && strings.Contains(ociPath, "/manifests/") {
+	if r.Method == http.MethodPut && parsed.kind == ociEndpointManifest {
 		outReq.Body = http.MaxBytesReader(w, r.Body, maxManifestBodyBytes)
 	}
 	if stripPrefix != "" {
@@ -91,112 +108,141 @@ func prepareOCIProxyRequest(w http.ResponseWriter, r *http.Request, ociPath, str
 }
 
 func validateOCIProxyRequest(method, ociPath string, query url.Values, isReserved func(string) bool) error {
-	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPatch, http.MethodPut:
-	default:
-		return fmt.Errorf("method %s is not permitted on the OCI push proxy", method)
-	}
+	_, err := parseAndValidateOCIProxyRequest(method, ociPath, query, isReserved)
+	return err
+}
+
+func parseOCIRequestPath(ociPath string) (parsedOCIRequest, error) {
 	if strings.ContainsAny(ociPath, "\r\n\x00\\") {
-		return fmt.Errorf("invalid characters in registry path")
+		return parsedOCIRequest{}, fmt.Errorf("invalid characters in registry path")
 	}
 	lowerRaw := strings.ToLower(ociPath)
 	if strings.Contains(lowerRaw, "%2f") || strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%00") || strings.Contains(lowerRaw, "%0a") || strings.Contains(lowerRaw, "%0d") || strings.Contains(ociPath, "//") {
-		return fmt.Errorf("ambiguous path encoding in registry path")
+		return parsedOCIRequest{}, fmt.Errorf("ambiguous path encoding in registry path")
 	}
 	for _, seg := range strings.Split(ociPath, "/") {
 		if seg == "." || seg == ".." {
-			return fmt.Errorf("path traversal is not permitted")
+			return parsedOCIRequest{}, fmt.Errorf("path traversal is not permitted")
 		}
 	}
 
 	if ociPath == "/v2/" || ociPath == "/v2" {
-		if method != http.MethodGet && method != http.MethodHead {
-			return fmt.Errorf("method %s not allowed on /v2/", method)
-		}
-		return nil
+		return parsedOCIRequest{kind: ociEndpointPing}, nil
 	}
 	if !strings.HasPrefix(ociPath, "/v2/") {
-		return fmt.Errorf("registry path must start with /v2/")
+		return parsedOCIRequest{}, fmt.Errorf("registry path must start with /v2/")
 	}
 	rest := strings.TrimPrefix(ociPath, "/v2/")
 	if rest == "_catalog" || strings.HasPrefix(rest, "_catalog/") {
-		return fmt.Errorf("registry catalog access is not permitted")
+		return parsedOCIRequest{}, fmt.Errorf("registry catalog access is not permitted")
 	}
 
-	var repo, kind, tail string
+	segs := strings.Split(rest, "/")
+	n := len(segs)
 	switch {
-	case strings.Contains(rest, "/blobs/"):
-		var ok bool
-		repo, tail, ok = strings.Cut(rest, "/blobs/")
-		if !ok {
-			return fmt.Errorf("invalid blobs path")
-		}
-		kind = "blobs"
-	case strings.Contains(rest, "/manifests/"):
-		var ok bool
-		repo, tail, ok = strings.Cut(rest, "/manifests/")
-		if !ok {
-			return fmt.Errorf("invalid manifests path")
-		}
-		kind = "manifests"
+	case n >= 4 && segs[n-3] == "blobs" && segs[n-2] == "uploads" && segs[n-1] == "":
+		return parsedOCIRequest{
+			kind: ociEndpointBlobUploadStart,
+			repo: strings.Join(segs[:n-3], "/"),
+		}, nil
+	case n >= 4 && segs[n-3] == "blobs" && segs[n-2] == "uploads" && segs[n-1] != "":
+		return parsedOCIRequest{
+			kind: ociEndpointBlobUpload,
+			repo: strings.Join(segs[:n-3], "/"),
+			ref:  segs[n-1],
+		}, nil
+	case n >= 3 && segs[n-2] == "blobs" && segs[n-1] == "uploads":
+		return parsedOCIRequest{
+			kind: ociEndpointBlobUploadStart,
+			repo: strings.Join(segs[:n-2], "/"),
+		}, nil
+	case n >= 3 && segs[n-2] == "blobs":
+		return parsedOCIRequest{
+			kind: ociEndpointBlob,
+			repo: strings.Join(segs[:n-2], "/"),
+			ref:  segs[n-1],
+		}, nil
+	case n >= 3 && segs[n-2] == "manifests":
+		return parsedOCIRequest{
+			kind: ociEndpointManifest,
+			repo: strings.Join(segs[:n-2], "/"),
+			ref:  segs[n-1],
+		}, nil
 	default:
-		return fmt.Errorf("unsupported OCI endpoint")
+		return parsedOCIRequest{}, fmt.Errorf("unsupported OCI endpoint")
+	}
+}
+
+func parseAndValidateOCIProxyRequest(method, ociPath string, query url.Values, isReserved func(string) bool) (parsedOCIRequest, error) {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPatch, http.MethodPut:
+	default:
+		return parsedOCIRequest{}, fmt.Errorf("method %s is not permitted on the OCI push proxy", method)
+	}
+	parsed, err := parseOCIRequestPath(ociPath)
+	if err != nil {
+		return parsedOCIRequest{}, err
+	}
+	if parsed.kind == ociEndpointPing {
+		if method != http.MethodGet && method != http.MethodHead {
+			return parsedOCIRequest{}, fmt.Errorf("method %s not allowed on /v2/", method)
+		}
+		return parsed, nil
 	}
 
-	if err := validateAppImageRepo(repo, isReserved); err != nil {
-		return err
+	if err := validateAppImageRepo(parsed.repo, isReserved); err != nil {
+		return parsedOCIRequest{}, err
 	}
 
-	switch kind {
-	case "blobs":
-		if tail == "uploads/" || tail == "uploads" {
-			if method != http.MethodPost {
-				return fmt.Errorf("method %s not allowed on blob uploads start", method)
-			}
-			for _, from := range query["from"] {
-				if from == "" {
-					return fmt.Errorf("cross-repo blob mount source cannot be empty")
-				}
-				if err := validateAppImageRepo(from, isReserved); err != nil {
-					return fmt.Errorf("cross-repo blob mount source forbidden: %w", err)
-				}
-			}
-			return nil
+	switch parsed.kind {
+	case ociEndpointBlobUploadStart:
+		if method != http.MethodPost {
+			return parsedOCIRequest{}, fmt.Errorf("method %s not allowed on blob uploads start", method)
 		}
-		if strings.HasPrefix(tail, "uploads/") {
-			uploadID := strings.TrimPrefix(tail, "uploads/")
-			if uploadID == "" || strings.Contains(uploadID, "/") {
-				return fmt.Errorf("invalid blob upload id")
+		for _, from := range query["from"] {
+			if from == "" {
+				return parsedOCIRequest{}, fmt.Errorf("cross-repo blob mount source cannot be empty")
 			}
-			if method != http.MethodPatch && method != http.MethodPut && method != http.MethodGet && method != http.MethodHead {
-				return fmt.Errorf("method %s not allowed on blob upload", method)
+			if err := validateAppImageRepo(from, isReserved); err != nil {
+				return parsedOCIRequest{}, fmt.Errorf("cross-repo blob mount source forbidden: %w", err)
 			}
-			return nil
 		}
-		if !isSHA256Digest(tail) {
-			return fmt.Errorf("invalid blob digest")
+		return parsed, nil
+
+	case ociEndpointBlobUpload:
+		if parsed.ref == "" || strings.Contains(parsed.ref, "/") {
+			return parsedOCIRequest{}, fmt.Errorf("invalid blob upload id")
+		}
+		if method != http.MethodPatch && method != http.MethodPut && method != http.MethodGet && method != http.MethodHead {
+			return parsedOCIRequest{}, fmt.Errorf("method %s not allowed on blob upload", method)
+		}
+		return parsed, nil
+
+	case ociEndpointBlob:
+		if !isSHA256Digest(parsed.ref) {
+			return parsedOCIRequest{}, fmt.Errorf("invalid blob digest")
 		}
 		if method != http.MethodGet && method != http.MethodHead {
-			return fmt.Errorf("method %s not allowed on blob", method)
+			return parsedOCIRequest{}, fmt.Errorf("method %s not allowed on blob", method)
 		}
-		return nil
+		return parsed, nil
 
-	case "manifests":
-		if tail == "" || strings.Contains(tail, "/") {
-			return fmt.Errorf("invalid manifest reference")
+	case ociEndpointManifest:
+		if parsed.ref == "" || strings.Contains(parsed.ref, "/") {
+			return parsedOCIRequest{}, fmt.Errorf("invalid manifest reference")
 		}
 		if method == http.MethodPut {
-			if !isSHA256Digest(tail) && !isHex64(tail) {
-				return fmt.Errorf("manifest PUT reference %q must be a sha256 digest or 64-char hex digest tag", tail)
+			if !isSHA256Digest(parsed.ref) && !isHex64(parsed.ref) {
+				return parsedOCIRequest{}, fmt.Errorf("manifest PUT reference %q must be a sha256 digest or 64-char hex digest tag", parsed.ref)
 			}
-			return nil
+			return parsed, nil
 		}
 		if method != http.MethodGet && method != http.MethodHead {
-			return fmt.Errorf("method %s not allowed on manifest", method)
+			return parsedOCIRequest{}, fmt.Errorf("method %s not allowed on manifest", method)
 		}
-		return nil
+		return parsed, nil
 	}
-	return fmt.Errorf("unsupported OCI endpoint")
+	return parsedOCIRequest{}, fmt.Errorf("unsupported OCI endpoint")
 }
 
 func validateAppImageRepo(repo string, isReserved func(string) bool) error {

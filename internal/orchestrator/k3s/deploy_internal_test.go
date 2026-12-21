@@ -2970,3 +2970,144 @@ func TestServeDefaultHostsUnderOwnershipGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestPendingWorkerPolicyExclusionPreservedAcrossAppDeployAndRestart(t *testing.T) {
+	t.Parallel()
+	cpIP := "10.0.0.10"
+	pendingIP := "10.0.0.99"
+	pendingPub := "198.51.100.99"
+
+	var mu sync.Mutex
+	var savedAppNetPols = map[string]*unstructured.Unstructured{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api":
+			writeTestJSON(w, 200, metav1.APIVersions{Versions: []string{"v1"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis":
+			writeTestJSON(w, 200, metav1.APIGroupList{Groups: []metav1.APIGroup{{
+				Name:             "networking.k8s.io",
+				Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "networking.k8s.io/v1", Version: "v1"}},
+				PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "networking.k8s.io/v1", Version: "v1"},
+			}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1":
+			writeTestJSON(w, 200, metav1.APIResourceList{GroupVersion: "v1", APIResources: []metav1.APIResource{
+				{Name: "nodes", Kind: "Node"},
+				{Name: "namespaces", Kind: "Namespace"},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/networking.k8s.io/v1":
+			writeTestJSON(w, 200, metav1.APIResourceList{GroupVersion: "networking.k8s.io/v1", APIResources: []metav1.APIResource{
+				{Name: "networkpolicies", Namespaced: true, Kind: "NetworkPolicy"},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes":
+			writeTestJSON(w, 200, corev1.NodeList{Items: []corev1.Node{{
+				ObjectMeta: metav1.ObjectMeta{Name: "node1"},
+				Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: cpIP}}},
+			}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces":
+			writeTestJSON(w, 200, corev1.NamespaceList{Items: []corev1.Namespace{{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: namespaceOf(model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}),
+					Labels: map[string]string{
+						managedByLabel:   managedByValue,
+						projectLabel:     "acme",
+						environmentLabel: "prod",
+						appLabel:         "shop",
+					},
+				},
+			}}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networkpolicies/server"):
+			writeTestJSON(w, 404, apierrors.NewNotFound(networkingv1.Resource("networkpolicies"), "server").Status())
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networkpolicies/builder"):
+			writeTestJSON(w, 404, apierrors.NewNotFound(networkingv1.Resource("networkpolicies"), "builder").Status())
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/networkpolicies/app-default"):
+			mu.Lock()
+			existing := savedAppNetPols[r.URL.Path]
+			mu.Unlock()
+			if existing == nil {
+				writeTestJSON(w, 404, apierrors.NewNotFound(networkingv1.Resource("networkpolicies"), "app-default").Status())
+				return
+			}
+			writeTestJSON(w, 200, existing.Object)
+		case (r.Method == http.MethodPatch || r.Method == http.MethodPost || r.Method == http.MethodPut) && strings.Contains(r.URL.Path, "/networkpolicies"):
+			body, _ := io.ReadAll(r.Body)
+			var u unstructured.Unstructured
+			_ = json.Unmarshal(body, &u)
+			u.SetUID("uid-app-default")
+			u.SetResourceVersion("1")
+			key := r.URL.Path
+			if !strings.HasSuffix(key, "/app-default") && u.GetName() != "" {
+				key = strings.TrimSuffix(key, "/") + "/" + u.GetName()
+			}
+			mu.Lock()
+			savedAppNetPols[key] = &u
+			mu.Unlock()
+			writeTestJSON(w, 200, u.Object)
+		default:
+			writeTestJSON(w, 404, apierrors.NewNotFound(corev1.Resource("other"), r.URL.Path).Status())
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	b, err := New(&rest.Config{Host: srv.URL, ContentConfig: rest.ContentConfig{ContentType: "application/json"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingWorker := model.Node{
+		Name:           "worker2",
+		PrivateAddress: netip.MustParseAddr(pendingIP),
+		PublicAddress:  netip.MustParseAddr(pendingPub),
+	}
+	if err := b.ReconcileNodeIsolation(t.Context(), []model.Node{pendingWorker}, ""); err != nil {
+		t.Fatalf("ReconcileNodeIsolation: %v", err)
+	}
+	mu.Lock()
+	rawNetPol, _ := json.Marshal(savedAppNetPols)
+	mu.Unlock()
+	if !strings.Contains(string(rawNetPol), pendingIP+"/32") || !strings.Contains(string(rawNetPol), pendingPub+"/32") {
+		t.Fatalf("app-default NetworkPolicy missing pending worker CIDRs: %s", string(rawNetPol))
+	}
+	a, err := b.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ips, err := a.nodeAddressesWithPending(t.Context(), b.effectivePendingNodes(t.Context(), model.Node{}, ""), "")
+	if err != nil {
+		t.Fatalf("nodeAddressesWithPending: %v", err)
+	}
+	wantAddrs := []netip.Addr{netip.MustParseAddr(cpIP), netip.MustParseAddr(pendingIP), netip.MustParseAddr(pendingPub)}
+	for _, want := range wantAddrs {
+		if !slices.Contains(ips, want) {
+			t.Fatalf("nodeAddressesWithPending after ReconcileNodeIsolation = %v, missing %s", ips, want)
+		}
+	}
+
+	bRestarted, err := New(&rest.Config{Host: srv.URL, ContentConfig: rest.ContentConfig{ContentType: "application/json"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aRestarted, err := bRestarted.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxWithPending := orchestrator.WithPendingNodes(t.Context(), []model.Node{pendingWorker})
+	ipsRestarted, err := aRestarted.nodeAddressesWithPending(ctxWithPending, bRestarted.effectivePendingNodes(ctxWithPending, model.Node{}, ""), "")
+	if err != nil {
+		t.Fatalf("nodeAddressesWithPending(restarted): %v", err)
+	}
+	for _, want := range wantAddrs {
+		if !slices.Contains(ipsRestarted, want) {
+			t.Fatalf("restarted backend missing pending worker IP %s: got %v", want, ipsRestarted)
+		}
+	}
+
+	if err := b.ReconcileNodeIsolation(t.Context(), nil, "worker2"); err != nil {
+		t.Fatalf("ReconcileNodeIsolation(clear): %v", err)
+	}
+	ipsCleared, err := a.nodeAddressesWithPending(t.Context(), b.effectivePendingNodes(t.Context(), model.Node{}, ""), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(ipsCleared, netip.MustParseAddr(pendingIP)) {
+		t.Fatalf("pending worker IP %s lingered after clear: %v", pendingIP, ipsCleared)
+	}
+}

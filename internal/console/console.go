@@ -117,6 +117,7 @@ type ClusterManager interface {
 	ApplyCluster(ctx context.Context, form ClusterConfigForm) (store.Operation, error)
 	ExportCluster(ctx context.Context) ([]byte, error)
 	SubscribeOperation(ctx context.Context, id string, afterSeq int64) (<-chan store.OperationEvent, func(), error)
+	ListRecentOperationEvents(ctx context.Context, id, eventType string, limit int) ([]store.OperationEvent, error)
 }
 
 type NodeItemView struct {
@@ -177,6 +178,7 @@ var templates = template.Must(template.ParseFS(files, "templates/*.html"))
 type GitDeployInput struct {
 	Git             model.GitSourceSpec
 	GitSecret       string
+	GitKnownHosts   string
 	Spec            *model.AppSpec
 	ClusterRevision *int64
 	Secrets         map[string]string

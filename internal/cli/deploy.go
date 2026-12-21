@@ -28,6 +28,7 @@ func deployCommand(env Env) *cli.Command {
 			&cli.StringFlag{Name: "git-token", Usage: "HTTPS access token for private Git repos (env: MOOCTL_GIT_TOKEN)"},
 			&cli.StringFlag{Name: "git-user", Usage: "HTTPS username for private Git repos (with --git-token)"},
 			&cli.StringFlag{Name: "git-ssh-key", Usage: "path to SSH private key file for private Git repos (with --git)"},
+			&cli.StringFlag{Name: "git-known-hosts", Usage: "path to SSH known_hosts file for SSH Git repos (with --git)"},
 			&cli.BoolFlag{Name: "no-cache", Usage: "disable persistent build cache volume for this in-cluster build"},
 			&cli.StringFlag{Name: "project", Usage: "app project name (with --git and --build dockerfile|railpack)"},
 			&cli.StringFlag{Name: "name", Usage: "app name (with --git and --build dockerfile|railpack)"},
@@ -49,7 +50,7 @@ func runDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return runGitDeploy(ctx, env, cmd)
 	}
-	for _, gf := range []string{"ref", "subpath", "build", "dockerfile", "git-user", "git-token", "git-ssh-key", "no-cache", "project", "name", "port", "default-host"} {
+	for _, gf := range []string{"ref", "subpath", "build", "dockerfile", "git-user", "git-token", "git-ssh-key", "git-known-hosts", "no-cache", "project", "name", "port", "default-host"} {
 		if cmd.IsSet(gf) {
 			return fmt.Errorf("--%s requires --git <repo-url>", gf)
 		}

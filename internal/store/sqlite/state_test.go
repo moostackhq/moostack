@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -489,8 +490,8 @@ CREATE TABLE cluster_meta (
 	defer st.Close()
 
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 6 {
-		t.Fatalf("SchemaVersion = %d (err=%v), want 6", ver, err)
+	if err != nil || ver != 7 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 7", ver, err)
 	}
 	cred, err := st.GetAdminCredential(ctx)
 	if err != nil || cred.PasswordHash != "argon2id$v1" {
@@ -651,9 +652,9 @@ CREATE TABLE apps (project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT N
 		t.Fatalf("sqlite.Open(v3->v4): %v", err)
 	}
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 6 {
+	if err != nil || ver != 7 {
 		st.Close()
-		t.Fatalf("SchemaVersion = %d (err=%v), want 6", ver, err)
+		t.Fatalf("SchemaVersion = %d (err=%v), want 7", ver, err)
 	}
 
 	migrated, err := st.GetClusterState(ctx)
@@ -833,5 +834,365 @@ func TestRenewOperationLockConcurrentAndBoundaries(t *testing.T) {
 	}
 	if !finalLock.ExpiresAt.Equal(t0.Add(46 * time.Second)) {
 		t.Fatalf("final persisted ExpiresAt = %v, want %v", finalLock.ExpiresAt, t0.Add(46*time.Second))
+	}
+}
+
+func TestMigrationV6ToV7PreservesRowsAndSupportsNewPrimitives(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "v6.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	v6SQL := `
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-12-01T00:00:00Z'), (2, '2026-12-01T00:00:00Z'), (3, '2026-12-01T00:00:00Z'), (4, '2026-12-01T00:00:00Z'), (5, '2026-12-01T00:00:00Z'), (6, '2026-12-01T00:00:00Z');
+CREATE TABLE auth_credentials (id TEXT PRIMARY KEY, kind TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE sessions (id_hash BLOB PRIMARY KEY, subject TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE api_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash BLOB NOT NULL UNIQUE, subject TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT, last_used_at TEXT, revoked_at TEXT);
+CREATE TABLE cluster_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE cluster_state (id INTEGER PRIMARY KEY CHECK (id = 1), ref TEXT NOT NULL DEFAULT '', engine_json TEXT NOT NULL DEFAULT '{}', components_json TEXT NOT NULL DEFAULT '{}', features_json TEXT NOT NULL DEFAULT '{}', storage_json TEXT NOT NULL DEFAULT '{}', acme_json TEXT NOT NULL DEFAULT '{}', domain TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'cli' CHECK (source IN ('cli', 'console')), cluster_revision INTEGER NOT NULL DEFAULT 0 CHECK (cluster_revision >= 0), updated_at TEXT NOT NULL);
+INSERT INTO cluster_state (id, ref, engine_json, components_json, features_json, storage_json, acme_json, domain, source, cluster_revision, updated_at)
+VALUES (1, 'prod', '{"type":"primary","version":"v1.37.2"}', '{"server":"v0.2.0"}', '{}', '{"default":"local"}', '{"email":"ops@example.com"}', 'apps.example.com', 'cli', 5, '2026-12-01T00:00:00Z');
+CREATE TABLE nodes (name TEXT PRIMARY KEY, control_plane INTEGER NOT NULL CHECK (control_plane IN (0, 1)), target TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '', private_address TEXT NOT NULL, interface TEXT NOT NULL DEFAULT '', public_address TEXT NOT NULL DEFAULT '', architecture TEXT NOT NULL DEFAULT '', memory_mib INTEGER NOT NULL DEFAULT 0 CHECK (memory_mib >= 0), status TEXT NOT NULL CHECK (status IN ('active', 'pending-uninstall')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+INSERT INTO nodes (name, control_plane, target, host_key, private_address, interface, public_address, architecture, memory_mib, status, created_at, updated_at)
+VALUES ('node1', 1, 'root@10.0.0.1:22', 'ssh-ed25519 AAAA', '10.0.0.1', 'eth0', '', 'amd64', 2048, 'active', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+       ('worker1', 0, 'root@10.0.0.2:22', 'ssh-ed25519 BBBB', '10.0.0.2', 'eth0', '', 'amd64', 2048, 'pending-uninstall', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+CREATE TABLE operation_lock (id INTEGER PRIMARY KEY CHECK (id = 1), operation_id TEXT NOT NULL, boot_id TEXT NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE operations (id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE, kind TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'interrupted')), boot_id TEXT NOT NULL, cluster_revision INTEGER NOT NULL DEFAULT 0, app_revision INTEGER NOT NULL DEFAULT 0, stages_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
+INSERT INTO operations (id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at)
+VALUES ('op-v6', 'k-v6', 'app.apply', 'succeeded', 'boot-v6', 5, 1, '[]', '', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '2026-12-01T00:01:00Z');
+CREATE TABLE operation_events (id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL REFERENCES operations(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+INSERT INTO operation_events (operation_id, event_type, payload_json, created_at)
+VALUES ('op-v6', 'done', '{"status":"succeeded"}', '2026-12-01T00:01:00Z');
+CREATE TABLE apps (project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT NOT NULL, spec_json TEXT NOT NULL, secret_hashes_json TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL CHECK (source IN ('cli', 'console')), app_revision INTEGER NOT NULL DEFAULT 1 CHECK (app_revision >= 1), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (project, environment, name));
+INSERT INTO apps (project, environment, name, spec_json, secret_hashes_json, source, app_revision, created_at, updated_at)
+VALUES ('acme', 'prod', 'web', '{"project":"acme","environment":"prod","name":"web","containers":[{"name":"web","image":"nginx:1.27","replicas":1}]}', '{}', 'cli', 2, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+CREATE TABLE app_revisions (project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT NOT NULL, last_revision INTEGER NOT NULL CHECK (last_revision >= 1), PRIMARY KEY (project, environment, name));
+INSERT INTO app_revisions (project, environment, name, last_revision) VALUES ('acme', 'prod', 'web', 2);
+CREATE TABLE join_tokens (id TEXT PRIMARY KEY, secret_hash BLOB NOT NULL UNIQUE, bootstrap_token_id TEXT NOT NULL, node_name TEXT NOT NULL DEFAULT '', private_address TEXT NOT NULL DEFAULT '', public_address TEXT NOT NULL DEFAULT '', interface TEXT NOT NULL DEFAULT '', architecture TEXT NOT NULL DEFAULT '', memory_mib INTEGER NOT NULL DEFAULT 0 CHECK (memory_mib >= 0), target TEXT NOT NULL DEFAULT '', host_key TEXT NOT NULL DEFAULT '', status TEXT NOT NULL CHECK (status IN ('pending', 'prepared', 'used', 'revoked', 'failed', 'expired')), error TEXT NOT NULL DEFAULT '', bundle_fetched_at TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, used_at TEXT, revoked_at TEXT);
+`
+	if _, err := rawDB.ExecContext(ctx, v6SQL); err != nil {
+		rawDB.Close()
+		t.Fatalf("seed v6: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	st, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open(v6->v7): %v", err)
+	}
+	defer st.Close()
+
+	if ver, err := st.SchemaVersion(ctx); err != nil || ver != 7 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 7", ver, err)
+	}
+	worker, err := st.GetNode(ctx, "worker1")
+	if err != nil || worker.Status != store.NodeStatusPendingUninstall {
+		t.Fatalf("GetNode(worker1) = (%+v, %v), want pending-uninstall", worker, err)
+	}
+
+	t0 := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
+	updated, rev, err := st.TransitionNodeStatusAndBumpRevision(ctx, "worker1", []store.NodeStatus{store.NodeStatusPendingUninstall}, store.NodeStatusUninstalling, "tok-uninst-1", nil, nil, t0)
+	if err != nil || updated.Status != store.NodeStatusUninstalling || updated.UninstallToken != "tok-uninst-1" || rev != 6 {
+		t.Fatalf("TransitionNodeStatusAndBumpRevision = (%+v, rev=%d, err=%v)", updated, rev, err)
+	}
+	if _, _, err := st.TransitionNodeStatusAndBumpRevision(ctx, "worker1", []store.NodeStatus{store.NodeStatusPendingUninstall}, store.NodeStatusActive, "", nil, nil, t0); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale transition expected ErrConflict, got %v", err)
+	}
+	rev2, err := st.DeleteNodeAndBumpRevision(ctx, "worker1", nil, t0.Add(time.Second))
+	if err != nil || rev2 != 7 {
+		t.Fatalf("DeleteNodeAndBumpRevision = (%d, %v), want 7", rev2, err)
+	}
+	if _, err := st.GetNode(ctx, "worker1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("worker1 still exists after DeleteNodeAndBumpRevision: %v", err)
+	}
+
+	lockOp, _, err := st.AcquireDurableLock(ctx, "op-upg-1", "cluster.upgrade", "boot-old", "owner-tok-1", t0, 5*time.Minute)
+	if err != nil || lockOp.OperationID != "op-upg-1" {
+		t.Fatalf("AcquireDurableLock = (%+v, %v)", lockOp, err)
+	}
+	if _, err := st.RenewOperationLock(ctx, "op-upg-1", "boot-old", t0.Add(time.Minute), 5*time.Minute); !errors.Is(err, store.ErrLockNotOwned) {
+		t.Fatalf("RenewOperationLock on durable lock = %v, want ErrLockNotOwned", err)
+	}
+	if err := st.FinishOperation(ctx, "op-upg-1", "boot-old", store.OpSucceeded, "", nil, t0.Add(time.Minute)); !errors.Is(err, store.ErrLockNotOwned) {
+		t.Fatalf("FinishOperation on durable lock = %v, want ErrLockNotOwned", err)
+	}
+	if err := st.ReleaseOperationLock(ctx, "op-upg-1", "boot-old"); err != nil {
+		t.Fatalf("ReleaseOperationLock: %v", err)
+	}
+	if renewed, err := st.RenewDurableLock(ctx, "op-upg-1", "owner-tok-1", t0.Add(2*time.Minute), 5*time.Minute); err != nil || !renewed.ExpiresAt.Equal(t0.Add(7*time.Minute)) {
+		t.Fatalf("RenewDurableLock(valid) = (%+v, %v), want +7m", renewed, err)
+	}
+	if _, err := st.RenewDurableLock(ctx, "op-upg-1", "wrong-tok", t0.Add(2*time.Minute), 5*time.Minute); !errors.Is(err, store.ErrLockNotOwned) {
+		t.Fatalf("RenewDurableLock(wrong) = %v, want ErrLockNotOwned", err)
+	}
+	if interrupted, err := st.RecoverInterruptedOperations(ctx, "boot-new", t0.Add(time.Minute)); err != nil || interrupted != 0 {
+		t.Fatalf("RecoverInterruptedOperations with live durable lock = (%d, %v), want (0, nil)", interrupted, err)
+	}
+	if _, err := st.VerifyDurableLock(ctx, "op-upg-1", "owner-tok-1", t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("VerifyDurableLock(valid) = %v", err)
+	}
+	if _, err := st.VerifyDurableLock(ctx, "op-upg-1", "wrong-tok", t0.Add(2*time.Minute)); !errors.Is(err, store.ErrLockNotOwned) {
+		t.Fatalf("VerifyDurableLock(wrong) = %v, want ErrLockNotOwned", err)
+	}
+	if err := st.FinishDurableLock(ctx, "op-upg-1", "owner-tok-1", store.OpSucceeded, "", t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("FinishDurableLock = %v", err)
+	}
+
+	if _, _, err := st.AcquireDurableLock(ctx, "op-upg-exp", "cluster.upgrade", "boot-old", "owner-tok-2", t0, time.Minute); err != nil {
+		t.Fatalf("AcquireDurableLock(exp) = %v", err)
+	}
+	if _, interruptedOp, err := st.AcquireDurableLock(ctx, "op-upg-takeover", "cluster.upgrade", "boot-new", "owner-tok-3", t0.Add(2*time.Minute), time.Minute); err != nil || interruptedOp != "op-upg-exp" {
+		t.Fatalf("AcquireDurableLock(takeover) = (interrupted=%q, err=%v), want op-upg-exp", interruptedOp, err)
+	}
+	if interrupted, err := st.RecoverInterruptedOperations(ctx, "boot-new", t0.Add(4*time.Minute)); err != nil || interrupted != 1 {
+		t.Fatalf("RecoverInterruptedOperations with expired durable lock = (%d, %v), want (1, nil)", interrupted, err)
+	}
+
+	appRef := model.AppRef{Project: "acme", Environment: "prod", Name: "web"}
+	if err := st.PutAppIntent(ctx, store.AppIntent{
+		Ref:                  appRef,
+		OperationID:          "op-intent-1",
+		ExpectedRevision:     2,
+		Spec:                 model.AppSpec{Project: "acme", Environment: "prod", Name: "web"},
+		ExpectedSecretHashes: map[string]string{"A": "hashA"},
+		Source:               model.AppSourceCLI,
+		Stage:                store.AppIntentDeploying,
+		CreatedAt:            t0,
+		UpdatedAt:            t0,
+	}); err != nil {
+		t.Fatalf("PutAppIntent = %v", err)
+	}
+	if _, err := st.CommitAppIntent(ctx, store.AppRecord{
+		Ref:          appRef,
+		Spec:         model.AppSpec{Project: "acme", Environment: "prod", Name: "web"},
+		SecretHashes: map[string]string{"A": "hashA"},
+		Source:       model.AppSourceCLI,
+		CreatedAt:    t0,
+		UpdatedAt:    t0.Add(3 * time.Minute),
+	}, 2, "op-intent-wrong"); !errors.Is(err, store.ErrAppRevisionMismatch) {
+		t.Fatalf("CommitAppIntent(wrong opID) = %v, want ErrAppRevisionMismatch", err)
+	}
+	expRev := int64(2)
+	if _, err := st.StartOperation(ctx, store.StartOperationParams{
+		ID:                  "op-blocked-by-intent",
+		Kind:                "app.apply",
+		Target:              appRef.String(),
+		RequestHash:         "h1",
+		BootID:              "boot-new",
+		AppRef:              &appRef,
+		ExpectedAppRevision: &expRev,
+		Now:                 t0.Add(3 * time.Minute),
+		LeaseTTL:            time.Minute,
+	}); !errors.Is(err, store.ErrAppRevisionMismatch) {
+		t.Fatalf("StartOperation with pending AppIntent = %v, want ErrAppRevisionMismatch", err)
+	}
+	committed, err := st.CommitAppIntent(ctx, store.AppRecord{
+		Ref:          appRef,
+		Spec:         model.AppSpec{Project: "acme", Environment: "prod", Name: "web"},
+		SecretHashes: map[string]string{"A": "hashA"},
+		Source:       model.AppSourceCLI,
+		CreatedAt:    t0,
+		UpdatedAt:    t0.Add(3 * time.Minute),
+	}, 2, "op-intent-1")
+	if err != nil || committed.Revision != 3 {
+		t.Fatalf("CommitAppIntent = (%+v, %v), want rev 3", committed, err)
+	}
+	if _, err := st.GetAppIntent(ctx, appRef); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetAppIntent after CommitAppIntent = %v, want ErrNotFound", err)
+	}
+	if err := st.PutAppIntent(ctx, store.AppIntent{
+		Ref: appRef, OperationID: "op-intent-del", ExpectedRevision: 3,
+		Spec: model.AppSpec{Project: "acme", Environment: "prod", Name: "web"},
+		Source: model.AppSourceCLI, Stage: store.AppIntentDeploying, CreatedAt: t0, UpdatedAt: t0,
+	}); err != nil {
+		t.Fatalf("PutAppIntent(del) = %v", err)
+	}
+	if err := st.DeleteApp(ctx, appRef, 3); err != nil {
+		t.Fatalf("DeleteApp = %v", err)
+	}
+	if _, err := st.GetAppIntent(ctx, appRef); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetAppIntent after DeleteApp = %v, want ErrNotFound", err)
+	}
+
+	res1, err := st.StartOperation(ctx, store.StartOperationParams{
+		ID:             "op-idem-1",
+		IdempotencyKey: "idem-key-1",
+		Kind:           "app.apply",
+		Target:         "acme/prod/web",
+		RequestHash:    "hash-app-web",
+		BootID:         "boot-new",
+		Now:            t0.Add(4 * time.Minute),
+		LeaseTTL:       time.Minute,
+	})
+	if err != nil || res1.Deduplicated {
+		t.Fatalf("StartOperation(idem-1) = (%+v, %v)", res1, err)
+	}
+	if _, err := st.StartOperation(ctx, store.StartOperationParams{
+		ID:             "op-idem-conflict-target",
+		IdempotencyKey: "idem-key-1",
+		Kind:           "app.apply",
+		Target:         "acme/prod/other",
+		RequestHash:    "hash-app-web",
+		BootID:         "boot-new",
+		Now:            t0.Add(4 * time.Minute),
+		LeaseTTL:       time.Minute,
+	}); !errors.Is(err, store.ErrIdempotencyConflict) {
+		t.Fatalf("StartOperation(different target only) = %v, want ErrIdempotencyConflict", err)
+	}
+	if _, err := st.StartOperation(ctx, store.StartOperationParams{
+		ID:             "op-idem-conflict-hash",
+		IdempotencyKey: "idem-key-1",
+		Kind:           "app.apply",
+		Target:         "acme/prod/web",
+		RequestHash:    "hash-app-other",
+		BootID:         "boot-new",
+		Now:            t0.Add(4 * time.Minute),
+		LeaseTTL:       time.Minute,
+	}); !errors.Is(err, store.ErrIdempotencyConflict) {
+		t.Fatalf("StartOperation(different hash only) = %v, want ErrIdempotencyConflict", err)
+	}
+	resDup, err := st.StartOperation(ctx, store.StartOperationParams{
+		ID:             "op-idem-dup",
+		IdempotencyKey: "idem-key-1",
+		Kind:           "app.apply",
+		Target:         "acme/prod/web",
+		RequestHash:    "hash-app-web",
+		BootID:         "boot-new",
+		Now:            t0.Add(4 * time.Minute),
+		LeaseTTL:       time.Minute,
+	})
+	if err != nil || !resDup.Deduplicated || resDup.Operation.ID != "op-idem-1" {
+		t.Fatalf("StartOperation(identical retry) = (%+v, %v), want deduplicated op-idem-1", resDup, err)
+	}
+}
+
+func TestPruneOperationBuildLogsChronologicalByteCap(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, _ := openTestStore(t)
+	t0 := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	seedOp := func(id string, at time.Time, payloadBytes int) {
+		t.Helper()
+		if _, err := st.StartOperation(ctx, store.StartOperationParams{
+			ID: id, Kind: "app.git_deploy", BootID: "boot-1", Now: at, LeaseTTL: time.Minute,
+		}); err != nil {
+			t.Fatalf("StartOperation(%s): %v", id, err)
+		}
+		if _, err := st.AppendOperationEvent(ctx, store.OperationEvent{
+			OperationID: id, Type: "build_log", PayloadJSON: `{"line":"` + strings.Repeat("a", payloadBytes) + `"}`, CreatedAt: at,
+		}); err != nil {
+			t.Fatalf("AppendOperationEvent(%s): %v", id, err)
+		}
+		if err := st.FinishOperation(ctx, id, "boot-1", store.OpSucceeded, "", nil, at.Add(time.Second)); err != nil {
+			t.Fatalf("FinishOperation(%s): %v", id, err)
+		}
+	}
+
+	seedOp("op-oldest-tiny", t0, 10)
+	seedOp("op-mid-big", t0.Add(time.Minute), 400)
+	seedOp("op-newest-small", t0.Add(2*time.Minute), 100)
+
+	if err := st.PruneOperationBuildLogs(ctx, 200, 10); err != nil {
+		t.Fatalf("PruneOperationBuildLogs: %v", err)
+	}
+	newest, err := st.ListRecentOperationEvents(ctx, "op-newest-small", "build_log", 10)
+	if err != nil || len(newest) != 1 {
+		t.Fatalf("newest build_log = (%d, %v), want 1", len(newest), err)
+	}
+	mid, err := st.ListRecentOperationEvents(ctx, "op-mid-big", "build_log", 10)
+	if err != nil || len(mid) != 0 {
+		t.Fatalf("mid build_log = (%d, %v), want 0", len(mid), err)
+	}
+	oldest, err := st.ListRecentOperationEvents(ctx, "op-oldest-tiny", "build_log", 10)
+	if err != nil || len(oldest) != 0 {
+		t.Fatalf("oldest tiny build_log = (%d, %v), want 0", len(oldest), err)
+	}
+}
+
+func TestAtomicNodeMutationTransactionsRollBackOnClusterRevisionFailure(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "atomic-tx.db")
+	st, err := sqlite.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer st.Close()
+
+	t0 := time.Date(2026, 12, 21, 13, 0, 0, 0, time.UTC)
+	if _, err := st.PutClusterState(ctx, store.ClusterRecord{
+		Ref: "prod", Source: model.AppSourceCLI, UpdatedAt: t0,
+	}, 0); err != nil {
+		t.Fatalf("PutClusterState: %v", err)
+	}
+	if err := st.UpsertNode(ctx, store.NodeRecord{
+		Name: "worker1", PrivateAddress: "10.0.0.2", Status: store.NodeStatusPendingUninstall, CreatedAt: t0, UpdatedAt: t0,
+	}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	tokRec := store.JoinTokenRecord{
+		ID: "jt-1", SecretHash: [32]byte{9, 8, 7}, BootstrapTokenID: "bt-1",
+		NodeName: "worker2", PrivateAddress: "10.0.0.3", Status: store.JoinTokenPrepared,
+		CreatedAt: t0, ExpiresAt: t0.Add(time.Hour),
+	}
+	if err := st.CreateJoinToken(ctx, tokRec); err != nil {
+		t.Fatalf("CreateJoinToken: %v", err)
+	}
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.ExecContext(ctx, `
+		CREATE TRIGGER abort_cluster_rev BEFORE UPDATE ON cluster_state
+		BEGIN
+			SELECT RAISE(ABORT, 'injected cluster_state failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	tokUsed := tokRec
+	tokUsed.Status = store.JoinTokenUsed
+	tokUsed.UsedAt = &t0
+	if _, err := st.FinalizeNodeJoin(ctx, store.NodeRecord{
+		Name: "worker2", PrivateAddress: "10.0.0.3", Status: store.NodeStatusActive, CreatedAt: t0, UpdatedAt: t0,
+	}, tokUsed, nil, t0); err == nil {
+		t.Fatal("FinalizeNodeJoin succeeded despite trigger failure")
+	}
+	if _, err := st.GetNode(ctx, "worker2"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("worker2 persisted after rolled-back FinalizeNodeJoin: %v", err)
+	}
+	if gotTok, err := st.GetJoinToken(ctx, "jt-1"); err != nil || gotTok.Status != store.JoinTokenPrepared {
+		t.Fatalf("join token after rolled-back FinalizeNodeJoin = (%+v, %v), want prepared", gotTok, err)
+	}
+
+	if _, _, err := st.TransitionNodeStatusAndBumpRevision(ctx, "worker1", []store.NodeStatus{store.NodeStatusPendingUninstall}, store.NodeStatusUninstalling, "tok-1", nil, nil, t0); err == nil {
+		t.Fatal("TransitionNodeStatusAndBumpRevision succeeded despite trigger failure")
+	}
+	if got, err := st.GetNode(ctx, "worker1"); err != nil || got.Status != store.NodeStatusPendingUninstall || got.UninstallToken != "" {
+		t.Fatalf("worker1 mutated after rolled-back transition: %+v", got)
+	}
+
+	if _, err := st.DeleteNodeAndBumpRevision(ctx, "worker1", nil, t0); err == nil {
+		t.Fatal("DeleteNodeAndBumpRevision succeeded despite trigger failure")
+	}
+	if _, err := st.GetNode(ctx, "worker1"); err != nil {
+		t.Fatalf("worker1 missing after rolled-back delete: %v", err)
+	}
+
+	if _, _, err := st.SyncNodeSSHAndBumpRevision(ctx, "worker1", "root@10.0.0.2:22", "ssh-ed25519 AAAA", nil, nil, t0); err == nil {
+		t.Fatal("SyncNodeSSHAndBumpRevision succeeded despite trigger failure")
+	}
+	if got, err := st.GetNode(ctx, "worker1"); err != nil || got.Target != "" {
+		t.Fatalf("worker1 target mutated after rolled-back SyncNodeSSH: %+v", got)
 	}
 }

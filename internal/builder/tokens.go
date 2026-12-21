@@ -15,16 +15,17 @@ import (
 
 // BuildTokenGrant describes the exact scope of an active ephemeral build token.
 type BuildTokenGrant struct {
-	BuildID        string
-	AllowedRepos   []string
-	AllowedPrefix  string
-	AllowAnyApp    bool
-	ExpiresAt      time.Time
+	BuildID       string
+	AllowedRepos  []string
+	AllowedPrefix string
+	AllowAnyApp   bool
+	DenyPush      bool
+	ExpiresAt     time.Time
 }
 
 // AllowsRepo reports whether this grant authorizes pushing to repo.
 func (g BuildTokenGrant) AllowsRepo(repo string) bool {
-	if !isCleanRepoName(repo) {
+	if g.DenyPush || !isCleanRepoName(repo) {
 		return false
 	}
 	if len(g.AllowedRepos) > 0 {
@@ -115,6 +116,40 @@ func (s *TokenStore) Mint(buildID string, allowedRepos []string, allowedPrefix s
 	return token, revoke
 }
 
+// MintPlanOnly creates a short-lived token that may only submit a build-plan
+// result report and cannot push to any registry repository.
+func (s *TokenStore) MintPlanOnly(buildID string, ttl time.Duration) (string, func()) {
+	var raw [32]byte
+	_, _ = rand.Read(raw[:])
+	token := "ms_bld_" + base64.RawURLEncoding.EncodeToString(raw[:])
+	sum := sha256.Sum256([]byte(token))
+
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+
+	s.mu.Lock()
+	exp := s.now().Add(ttl)
+	grant := BuildTokenGrant{
+		BuildID:   buildID,
+		DenyPush:  true,
+		ExpiresAt: exp,
+	}
+	s.entries[buildID] = tokenEntry{hash: sum, grant: grant}
+	s.mu.Unlock()
+
+	var once sync.Once
+	revoke := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			delete(s.entries, buildID)
+			delete(s.results, buildID)
+			s.mu.Unlock()
+		})
+	}
+	return token, revoke
+}
+
 func (s *TokenStore) Authenticate(rawToken string) (BuildTokenGrant, bool) {
 	if rawToken == "" {
 		return BuildTokenGrant{}, false
@@ -158,6 +193,9 @@ func (s *TokenStore) AuthorizePush(rawToken, repo string) (BuildTokenGrant, bool
 		}
 		if subtle.ConstantTimeCompare(sum[:], e.hash[:]) != 1 {
 			continue
+		}
+		if e.grant.DenyPush {
+			return BuildTokenGrant{}, false
 		}
 		if e.grant.AllowAnyApp && len(e.grant.AllowedRepos) == 0 && e.grant.AllowedPrefix == "" {
 			prefix, ok := appPrefixFromRepo(repo)

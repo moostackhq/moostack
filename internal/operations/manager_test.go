@@ -3,8 +3,10 @@ package operations_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -933,4 +935,331 @@ func TestRunSyncFinalizationFailureReportsErrorAndReleasesLock(t *testing.T) {
 			t.Fatalf("recovered op status = (%+v, %v), want interrupted", stale, err)
 		}
 	})
+}
+
+func TestFlushPendingFinalizationsEqualSlowEntriesMakeProgress(t *testing.T) {
+	t.Parallel()
+	st := openOpStore(t)
+	fst := &failingFinishStore{Store: st}
+	fst.failFinish.Store(-1)
+
+	mgr := operations.New(
+		fst,
+		"boot-flush-slow",
+		operations.WithLeaseTTL(30*time.Second),
+		operations.WithFlushPassTimeout(600*time.Millisecond),
+	)
+	defer mgr.Shutdown(t.Context())
+
+	if err := mgr.RunSync(t.Context(), "test.slow-1", func(context.Context) error { return nil }); err == nil {
+		t.Fatal("first RunSync = nil, want finalization error")
+	}
+	if lk, lerr := st.GetOperationLock(t.Context()); lerr == nil {
+		_ = st.ReleaseOperationLock(t.Context(), lk.OperationID, lk.BootID)
+	}
+	if err := mgr.RunSync(t.Context(), "test.slow-2", func(context.Context) error { return nil }); err == nil {
+		t.Fatal("second RunSync = nil, want finalization error")
+	}
+
+	ops, err := mgr.List(t.Context(), 10)
+	if err != nil || len(ops) != 2 {
+		t.Fatalf("List = (%+v, %v), want 2 ops", ops, err)
+	}
+
+	hook := func(ctx context.Context) {
+		select {
+		case <-time.After(350 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
+	fst.onFinish.Store(&hook)
+	fst.failFinish.Store(0)
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		doneCount := 0
+		for _, op := range ops {
+			if got, gerr := st.GetOperation(t.Context(), op.ID); gerr == nil && got.Status == store.OpSucceeded {
+				doneCount++
+			}
+		}
+		if doneCount == 2 {
+			fst.onFinish.Store(nil)
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	fst.onFinish.Store(nil)
+	t.Fatalf("two slow finalizations starved and did not drain within 6s")
+}
+
+type perOpFinishStore struct {
+	store.Store
+	failFinish atomic.Int32
+	onFinish   func(ctx context.Context, opID string) error
+}
+
+func (s *perOpFinishStore) FinishOperation(ctx context.Context, id, bootID string, status store.OperationStatus, opErr string, stages []store.OperationStage, finishedAt time.Time) error {
+	if s.failFinish.Load() != 0 {
+		return errors.New("forced FinishOperation failure")
+	}
+	if s.onFinish != nil {
+		if err := s.onFinish(ctx, id); err != nil {
+			return err
+		}
+	}
+	return s.Store.FinishOperation(ctx, id, bootID, status, opErr, stages, finishedAt)
+}
+
+func TestFlushPendingFinalizationsSlowPairedWithHungMakesProgress(t *testing.T) {
+	t.Parallel()
+	st := openOpStore(t)
+	pst := &perOpFinishStore{Store: st}
+	pst.failFinish.Store(1)
+
+	mgr := operations.New(
+		pst,
+		"boot-flush-parity",
+		operations.WithLeaseTTL(30*time.Second),
+		operations.WithFlushPassTimeout(600*time.Millisecond),
+	)
+	defer mgr.Shutdown(t.Context())
+
+	if err := mgr.RunSync(t.Context(), "test.slow", func(context.Context) error { return nil }); err == nil {
+		t.Fatal("first RunSync = nil, want finalization error")
+	}
+	if lk, lerr := st.GetOperationLock(t.Context()); lerr == nil {
+		_ = st.ReleaseOperationLock(t.Context(), lk.OperationID, lk.BootID)
+	}
+	if err := mgr.RunSync(t.Context(), "test.hung", func(context.Context) error { return nil }); err == nil {
+		t.Fatal("second RunSync = nil, want finalization error")
+	}
+
+	ops, err := mgr.List(t.Context(), 10)
+	if err != nil || len(ops) != 2 {
+		t.Fatalf("List = (%+v, %v), want 2 ops", ops, err)
+	}
+	var slowID, hungID string
+	for _, op := range ops {
+		if op.Kind == "test.slow" {
+			slowID = op.ID
+		} else {
+			hungID = op.ID
+		}
+	}
+
+	pst.onFinish = func(ctx context.Context, opID string) error {
+		if opID == hungID {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		select {
+		case <-time.After(350 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	pst.failFinish.Store(0)
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, gerr := st.GetOperation(t.Context(), slowID); gerr == nil && got.Status == store.OpSucceeded {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("slow entry %s starved behind hung entry %s", slowID, hungID)
+}
+
+func TestBuildLogBudgetPruningAndPagedSubscribe(t *testing.T) {
+	t.Parallel()
+	st := openOpStore(t)
+	baseTime := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	var clock atomic.Int64
+	clock.Store(baseTime.UnixNano())
+	const perOpCap = int64(256 << 10)
+	mgr := operations.New(st, "boot-log-budget",
+		operations.WithLeaseTTL(30*time.Second),
+		operations.WithClock(func() time.Time { return time.Unix(0, clock.Load()).UTC() }),
+		operations.WithEventReplayPageSize(4),
+		operations.WithBuildLogLimits(perOpCap, 4<<20, 20),
+	)
+	defer mgr.Shutdown(t.Context())
+
+	var opIDs []string
+	for i := range 22 {
+		clock.Store(baseTime.Add(time.Duration(i) * time.Minute).UnixNano())
+		op, _, err := mgr.Start(t.Context(), operations.StartRequest{
+			Kind:           "app.git_deploy",
+			Target:         "acme/prod/shop",
+			IdempotencyKey: fmt.Sprintf("k-build-%d", i),
+		}, func(ctx context.Context, h *operations.Handle) error {
+			for j := range 5 {
+				_ = h.Emit(ctx, "build_log", map[string]string{"line": fmt.Sprintf("op-%d-line-%d", i, j)})
+			}
+			_ = h.Checkpoint(ctx, store.OperationStage{Name: "deploy", Target: "acme/prod/shop", Status: "done", Checkpointed: true})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Start(%d): %v", i, err)
+		}
+		opIDs = append(opIDs, op.ID)
+		ch, unsub, err := mgr.Subscribe(t.Context(), op.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range ch {
+		}
+		unsub()
+	}
+
+	oldestLogs, err := mgr.ListRecentEvents(t.Context(), opIDs[0], "build_log", 100)
+	if err != nil {
+		t.Fatalf("ListRecentEvents(oldest): %v", err)
+	}
+	if len(oldestLogs) != 0 {
+		t.Fatalf("oldest build_log count = %d, want 0 after cross-build pruning", len(oldestLogs))
+	}
+	oldestAll, err := st.ListOperationEvents(t.Context(), opIDs[0], 0)
+	if err != nil || len(oldestAll) == 0 {
+		t.Fatalf("non-build_log events missing on oldest op: (%d, %v)", len(oldestAll), err)
+	}
+	newestLogs, err := mgr.ListRecentEvents(t.Context(), opIDs[len(opIDs)-1], "build_log", 100)
+	if err != nil || len(newestLogs) != 5 {
+		t.Fatalf("newest build_log count = %d (err=%v), want 5", len(newestLogs), err)
+	}
+
+	bigLine := strings.Repeat("x", 16<<10)
+	opBig, _, err := mgr.Start(t.Context(), operations.StartRequest{
+		Kind:           "app.git_deploy",
+		Target:         "acme/prod/big",
+		IdempotencyKey: "k-build-big",
+	}, func(ctx context.Context, h *operations.Handle) error {
+		for range 400 {
+			_ = h.Emit(ctx, "build_log", map[string]string{"line": bigLine})
+		}
+		_ = h.Checkpoint(ctx, store.OperationStage{Name: "deploy", Target: "acme/prod/big", Status: "done", Checkpointed: true})
+		_ = h.Emit(ctx, "result", map[string]string{"ok": "true"})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Start(big): %v", err)
+	}
+
+	ch1, unsub1, err := mgr.Subscribe(t.Context(), opBig.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub1()
+	ch2, unsub2, err := mgr.Subscribe(t.Context(), opBig.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub2()
+
+	var wg sync.WaitGroup
+	checkReader := func(ch <-chan store.OperationEvent, slow bool) {
+		defer wg.Done()
+		var truncMarkers, results, dones int
+		for ev := range ch {
+			if slow {
+				time.Sleep(time.Millisecond)
+			}
+			switch ev.Type {
+			case "build_log":
+				if strings.Contains(ev.PayloadJSON, "build log truncated") {
+					truncMarkers++
+				}
+			case "result":
+				results++
+			case "done":
+				dones++
+			}
+		}
+		if truncMarkers != 1 {
+			t.Errorf("truncation markers = %d, want 1", truncMarkers)
+		}
+		if results != 1 || dones != 1 {
+			t.Errorf("results=%d dones=%d, want 1/1", results, dones)
+		}
+	}
+	wg.Add(2)
+	go checkReader(ch1, false)
+	go checkReader(ch2, true)
+	wg.Wait()
+
+	allBigEvents, err := st.ListOperationEvents(t.Context(), opBig.ID, 0)
+	if err != nil {
+		t.Fatalf("ListOperationEvents(big): %v", err)
+	}
+	var persistedBytes int64
+	for _, ev := range allBigEvents {
+		if ev.Type == "build_log" {
+			persistedBytes += int64(len(ev.PayloadJSON))
+		}
+	}
+	if persistedBytes > perOpCap+256 {
+		t.Fatalf("persisted build_log bytes = %d, exceeds per-op cap %d", persistedBytes, perOpCap)
+	}
+
+	tailLogs, err := mgr.ListRecentEvents(t.Context(), opBig.ID, "build_log", 10)
+	if err != nil || len(tailLogs) != 10 {
+		t.Fatalf("ListRecentEvents(limit=10) = (%d, %v), want 10", len(tailLogs), err)
+	}
+	for i := 1; i < len(tailLogs); i++ {
+		if tailLogs[i].Seq <= tailLogs[i-1].Seq {
+			t.Fatalf("tailLogs not strictly ascending at %d: %d <= %d", i, tailLogs[i].Seq, tailLogs[i-1].Seq)
+		}
+	}
+}
+
+func TestDurableUpgradeLockSurvivesRestartAndExpires(t *testing.T) {
+	t.Parallel()
+	st := openOpStore(t)
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	var clock atomic.Int64
+	clock.Store(now.UnixNano())
+	clockFn := func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+
+	mgr1 := operations.New(st, "boot-1", operations.WithClock(clockFn))
+	lk1, err := mgr1.AcquireDurableLock(t.Context(), "cluster.upgrade", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("AcquireDurableLock: %v", err)
+	}
+	mgr1.Shutdown(t.Context())
+
+	mgr2 := operations.New(st, "boot-2", operations.WithClock(clockFn))
+	defer mgr2.Shutdown(t.Context())
+	clock.Store(now.Add(time.Minute).UnixNano())
+	if recovered, err := mgr2.Recover(t.Context()); err != nil || recovered != 0 {
+		t.Fatalf("Recover(live durable lock) = (%d, %v), want (0, nil)", recovered, err)
+	}
+	if err := mgr2.RunSync(t.Context(), "app.apply", func(context.Context) error { return nil }); !errors.Is(err, store.ErrLockHeld) {
+		t.Fatalf("RunSync during live durable lock = %v, want ErrLockHeld", err)
+	}
+	if _, err := mgr2.VerifyDurableLock(t.Context(), lk1.OperationID, lk1.OwnerToken); err != nil {
+		t.Fatalf("VerifyDurableLock(valid) = %v", err)
+	}
+	if _, err := mgr2.VerifyDurableLock(t.Context(), lk1.OperationID, "wrong"); !errors.Is(err, store.ErrLockNotOwned) {
+		t.Fatalf("VerifyDurableLock(wrong) = %v, want ErrLockNotOwned", err)
+	}
+	if err := mgr2.FinishDurableLock(t.Context(), lk1.OperationID, lk1.OwnerToken, store.OpSucceeded, ""); err != nil {
+		t.Fatalf("FinishDurableLock: %v", err)
+	}
+	if err := mgr2.RunSync(t.Context(), "app.apply", func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("RunSync after FinishDurableLock = %v", err)
+	}
+
+	lk2, err := mgr2.AcquireDurableLock(t.Context(), "cluster.upgrade", time.Minute)
+	if err != nil {
+		t.Fatalf("AcquireDurableLock(2): %v", err)
+	}
+	clock.Store(now.Add(3 * time.Minute).UnixNano())
+	if recovered, err := mgr2.Recover(t.Context()); err != nil || recovered != 1 {
+		t.Fatalf("Recover(expired durable lock) = (%d, %v), want (1, nil)", recovered, err)
+	}
+	if got, err := st.GetOperation(t.Context(), lk2.OperationID); err != nil || got.Status != store.OpInterrupted {
+		t.Fatalf("expired durable lock op = (%+v, %v), want interrupted", got, err)
+	}
 }

@@ -69,6 +69,13 @@ type BuildOutcome struct {
 	BuiltCron   map[string]string
 }
 
+type InspectOutcome struct {
+	Spec      *model.AppSpec
+	CronFrom  map[string]string
+	Targets   []model.BuildTarget
+	CommitSHA string
+}
+
 // Manager serializes and runs ephemeral in-cluster builds within the cluster's
 // memory and concurrency budget.
 type Manager struct {
@@ -132,6 +139,87 @@ func newBuildID() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return "bld-" + hex.EncodeToString(b[:])
+}
+
+func (m *Manager) InspectAppFile(ctx context.Context, req BuildRequest) (InspectOutcome, error) {
+	if m.runner == nil {
+		return InspectOutcome{}, errors.New("in-cluster builder is not configured")
+	}
+	if err := req.Git.Validate(); err != nil {
+		return InspectOutcome{}, err
+	}
+	if req.Credentials != nil {
+		if err := req.Credentials.Validate(); err != nil {
+			return InspectOutcome{}, err
+		}
+	}
+	if len(req.Architectures) == 0 {
+		return InspectOutcome{}, errors.New("at least one target architecture is required")
+	}
+	arches := slices.Clone(req.Architectures)
+	slices.Sort(arches)
+	arch := arches[0]
+
+	limits := LimitsForNodeRAM(req.MinNodeMemoryMiB)
+	release, err := m.acquireSlot(ctx, limits.MaxConcurrency)
+	if err != nil {
+		return InspectOutcome{}, err
+	}
+	defer release()
+
+	buildID := newBuildID()
+	planToken, revoke := m.tokens.MintPlanOnly(buildID, 5*time.Minute)
+	defer revoke()
+
+	spec := model.BuildJobSpec{
+		BuildID:          buildID,
+		AppRef:           req.AppRef,
+		Architecture:     arch,
+		Git:              req.Git,
+		Credentials:      req.Credentials,
+		AppFileMode:      true,
+		PlanOnly:         true,
+		AppEnvironment:   cmp.Or(req.AppEnvironment, req.Git.Environment),
+		RegistryEndpoint: req.RegistryEndpoint,
+		PushToken:        planToken,
+		MemoryLimitMiB:   limits.MemoryLimitMiB,
+		GoMemLimit:       limits.GoMemLimit,
+		MaxParallelism:   limits.MaxParallelism,
+		UseCache:         false,
+		ServerImage:      req.ServerImage,
+		BuildkitImage:    DefaultBuildkitImage,
+		GitImage:         DefaultGitImage,
+		PrepImage:        DefaultPrepImage,
+		RailpackVersion:  DefaultRailpackVersion,
+		RailpackFrontend: DefaultRailpackFrontend,
+		RailpackSHA256:   RailpackSHA256ForArch(arch),
+	}
+
+	res, runErr := m.runner.RunBuildJob(ctx, spec, func(string) {})
+	report, hasReport := m.tokens.TakeResult(buildID)
+	if res.OOMKilled {
+		return InspectOutcome{}, &OOMError{
+			MemoryLimitMiB: limits.MemoryLimitMiB,
+			NodeMemoryMiB:  req.MinNodeMemoryMiB,
+		}
+	}
+	if runErr != nil {
+		return InspectOutcome{}, runErr
+	}
+	if !hasReport || report.Spec == nil {
+		return InspectOutcome{}, fmt.Errorf("plan inspection %s completed without returning parsed app.yaml", buildID)
+	}
+	sha := strings.TrimSpace(report.CommitSHA)
+	if sha != "" && !isValidCommitSHA(sha) {
+		return InspectOutcome{}, fmt.Errorf("plan inspection %s reported invalid commit SHA %q", buildID, sha)
+	}
+	norm := report.Spec.Normalize()
+	return InspectOutcome{
+		Spec:      &norm,
+		CronFrom:  maps.Clone(report.CronFrom),
+		Targets:   slices.Clone(report.Targets),
+		CommitSHA: sha,
+	}, nil
 }
 
 func (m *Manager) RunBuild(ctx context.Context, req BuildRequest, onLog func(line string)) (BuildOutcome, error) {

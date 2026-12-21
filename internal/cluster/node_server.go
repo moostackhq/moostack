@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -131,7 +132,7 @@ func (r *Reconciler) addWorkerViaServer(
 	} else if !hasActive {
 		emit(tell, Event{Kind: EventStepStart, Step: StepWaitNodeReady, Subject: node.Name, Label: "Waiting for " + node.Name + " to be Ready"})
 	}
-	if err := srv.CompleteNodeJoin(ctx, tok.ID, tok.JoinSecret, func(p orchestrator.Progress) {
+	onCompleteProgress := func(p orchestrator.Progress) {
 		if p.Item != "" || p.State != "" {
 			emit(tell, Event{
 				Kind:     EventOrchProgress,
@@ -143,32 +144,80 @@ func (r *Reconciler) addWorkerViaServer(
 				Outcome:  p.Outcome,
 			})
 		}
-	}); err != nil {
+	}
+	if err := srv.CompleteNodeJoin(ctx, tok.ID, tok.JoinSecret, onCompleteProgress); err != nil {
 		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 		defer cancel()
-		if ov, oerr := srv.NodesOverview(undo); oerr == nil {
-			for _, sn := range ov.Nodes {
-				if sn.Name == node.Name && sn.Managed && sn.Status == "active" {
+
+		finalErr := err
+		authoritativeReject := errors.Is(err, ErrJoinRejected)
+		if !authoritativeReject && ctx.Err() == nil {
+			retryDelays := []time.Duration{100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second}
+			for _, d := range retryDelays {
+				timer := time.NewTimer(d)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					finalErr = context.Cause(ctx)
+				case <-timer.C:
+				}
+				if ctx.Err() != nil {
+					break
+				}
+				rerr := srv.CompleteNodeJoin(ctx, tok.ID, tok.JoinSecret, onCompleteProgress)
+				if rerr == nil {
 					emit(tell, Event{Kind: EventStepDone, Step: StepWaitNodeReady})
 					return nil
 				}
+				finalErr = rerr
+				if errors.Is(rerr, ErrJoinRejected) {
+					authoritativeReject = true
+					break
+				}
 			}
 		}
-		emit(tell, Event{Kind: EventStepFail, Step: StepWaitNodeReady, Err: err})
-		emit(tell, Event{Kind: EventStepStart, Step: StepUninstallNode, Label: "Uninstalling"})
-		uerr := orch.Uninstall(undo, workerConn, preflight)
-		if uerr != nil {
-			err = errors.Join(err, fmt.Errorf("uninstalling from %s: %w", node.Name, uerr))
+
+		if authoritativeReject {
+			emit(tell, Event{Kind: EventStepFail, Step: StepWaitNodeReady, Err: finalErr})
+			emit(tell, Event{Kind: EventStepStart, Step: StepUninstallNode, Label: "Uninstalling"})
+			uerr := orch.Uninstall(undo, workerConn, preflight)
+			if uerr != nil {
+				finalErr = errors.Join(finalErr, fmt.Errorf("uninstalling from %s: %w", node.Name, uerr))
+			}
+			if ferr := srv.FailNodeJoin(undo, tok.ID, tok.JoinSecret, finalErr.Error()); ferr != nil && !errors.Is(ferr, ErrJoinAlreadySucceeded) {
+				finalErr = errors.Join(finalErr, fmt.Errorf("rolling back join token: %w", ferr))
+			}
+			if uerr != nil {
+				emit(tell, Event{Kind: EventStepFail, Step: StepUninstallNode, Err: uerr})
+			} else {
+				emit(tell, Event{Kind: EventStepDone, Step: StepUninstallNode})
+			}
+			return finalErr
 		}
-		if ferr := srv.FailNodeJoin(undo, tok.ID, tok.JoinSecret, err.Error()); ferr != nil {
-			err = errors.Join(err, fmt.Errorf("rolling back join token: %w", ferr))
+
+		if ctx.Err() != nil {
+			ferr := srv.FailNodeJoin(undo, tok.ID, tok.JoinSecret, finalErr.Error())
+			if errors.Is(ferr, ErrJoinAlreadySucceeded) {
+				emit(tell, Event{Kind: EventStepDone, Step: StepWaitNodeReady})
+				return nil
+			}
+			if ferr == nil {
+				emit(tell, Event{Kind: EventStepFail, Step: StepWaitNodeReady, Err: finalErr})
+				emit(tell, Event{Kind: EventStepStart, Step: StepUninstallNode, Label: "Uninstalling"})
+				uerr := orch.Uninstall(undo, workerConn, preflight)
+				if uerr != nil {
+					finalErr = errors.Join(finalErr, fmt.Errorf("uninstalling from %s: %w", node.Name, uerr))
+					emit(tell, Event{Kind: EventStepFail, Step: StepUninstallNode, Err: uerr})
+				} else {
+					emit(tell, Event{Kind: EventStepDone, Step: StepUninstallNode})
+				}
+				return finalErr
+			}
 		}
-		if uerr != nil {
-			emit(tell, Event{Kind: EventStepFail, Step: StepUninstallNode, Err: uerr})
-		} else {
-			emit(tell, Event{Kind: EventStepDone, Step: StepUninstallNode})
-		}
-		return err
+
+		indeterminateErr := fmt.Errorf("could not confirm %s join completion (%w); host was left intact because the control plane may have already finalized it — check cluster status and re-run once connectivity recovers", node.Name, finalErr)
+		emit(tell, Event{Kind: EventStepFail, Step: StepWaitNodeReady, Err: indeterminateErr})
+		return indeterminateErr
 	}
 	emit(tell, Event{Kind: EventStepDone, Step: StepWaitNodeReady})
 	return nil
@@ -232,26 +281,91 @@ func (r *Reconciler) removeWorkerViaServer(
 		}
 
 		wasManaged := srvNode != nil && srvNode.Managed
-		alreadyDrained := srvNode != nil && srvNode.Status == "pending-uninstall"
+		curRev := overview.ClusterRevision
+		expectedTarget := rm.Node.Target
+		expectedHostKey := marshalSSHHostKey(rm.Node.HostKey)
+		expectedPrivAddr := ""
+		if rm.Node.PrivateAddress.IsValid() {
+			expectedPrivAddr = rm.Node.PrivateAddress.String()
+		}
+		if srvNode != nil {
+			if expectedTarget == "" {
+				expectedTarget = srvNode.Target
+			}
+			if expectedHostKey == "" {
+				expectedHostKey = srvNode.HostKey
+			}
+			if expectedPrivAddr == "" {
+				expectedPrivAddr = srvNode.Address
+			}
+		}
+		alreadyDrained := srvNode != nil && (srvNode.Status == "pending-uninstall" || srvNode.Status == "uninstalling")
 		if rm.OnCluster && !unreachable && !alreadyDrained {
-			if derr := srv.DrainNode(ctx, rm.Name, overview.ClusterRevision, loseVolumes, track); derr != nil {
+			drainRev, derr := srv.DrainNode(ctx, rm.Name, curRev, loseVolumes, track)
+			if derr != nil {
 				return derr
+			}
+			if drainRev > 0 {
+				curRev = drainRev
 			}
 			refreshed, rerr := srv.NodesOverview(ctx)
 			if rerr != nil {
 				return fmt.Errorf("refreshing cluster state after draining %s: %w", rm.Name, rerr)
 			}
-			overview = refreshed
-			srvNode = nil
-			for i := range overview.Nodes {
-				if overview.Nodes[i].Name == rm.Name {
-					srvNode = &overview.Nodes[i]
+			var refreshedNode *ServerNodeInfo
+			for i := range refreshed.Nodes {
+				if refreshed.Nodes[i].Name == rm.Name {
+					refreshedNode = &refreshed.Nodes[i]
 					break
 				}
 			}
+			if refreshedNode == nil {
+				return &ConcurrentChangeError{
+					Subject: rm.Name,
+					Message: fmt.Sprintf("%s disappeared after draining; aborting uninstall", rm.Name),
+				}
+			}
+			if refreshedNode.Status != "pending-uninstall" && refreshedNode.Status != "uninstalling" {
+				return &ConcurrentChangeError{
+					Subject: rm.Name,
+					Message: fmt.Sprintf("%s removal was canceled or its status changed to %s after draining; aborting uninstall", rm.Name, refreshedNode.Status),
+				}
+			}
+			if expectedTarget != "" && refreshedNode.Target != "" && refreshedNode.Target != expectedTarget {
+				return &ConcurrentChangeError{
+					Subject: rm.Name,
+					Message: fmt.Sprintf("%s SSH target changed after draining; aborting uninstall", rm.Name),
+				}
+			}
+			if expectedHostKey != "" && refreshedNode.HostKey != "" && refreshedNode.HostKey != expectedHostKey {
+				return &ConcurrentChangeError{
+					Subject: rm.Name,
+					Message: fmt.Sprintf("%s SSH host key changed after draining; aborting uninstall", rm.Name),
+				}
+			}
+			if expectedPrivAddr != "" && refreshedNode.Address != "" && refreshedNode.Address != expectedPrivAddr {
+				return &ConcurrentChangeError{
+					Subject: rm.Name,
+					Message: fmt.Sprintf("%s address changed after draining; aborting uninstall", rm.Name),
+				}
+			}
+			if drainRev == 0 {
+				curRev = refreshed.ClusterRevision
+			}
+			overview = refreshed
+			srvNode = refreshedNode
 		}
 
+		var uninstallToken string
 		if workerConn != nil {
+			if rm.OnCluster || srvNode != nil {
+				resRev, resToken, rerr := srv.BeginNodeUninstall(ctx, rm.Name, curRev, expectedTarget, expectedHostKey, expectedPrivAddr)
+				if rerr != nil {
+					return fmt.Errorf("reserving uninstall for %s: %w", rm.Name, rerr)
+				}
+				curRev = resRev
+				uninstallToken = resToken
+			}
 			track(orchestrator.Progress{Step: orchestrator.Uninstalling})
 			if uerr := orch.Uninstall(ctx, workerConn, model.Node{Name: rm.Name}); uerr != nil {
 				if strings.HasPrefix(uerr.Error(), "uninstalling from ") {
@@ -272,7 +386,7 @@ func (r *Reconciler) removeWorkerViaServer(
 		if !rm.OnCluster && srvNode == nil {
 			return nil
 		}
-		return srv.RemoveNode(ctx, rm.Name, overview.ClusterRevision, force, sshUninstalled, loseVolumes, track)
+		return srv.RemoveNode(ctx, rm.Name, curRev, force, sshUninstalled, uninstallToken, loseVolumes, track)
 	}, rm.Name)
 	if err != nil {
 		return err, last, false

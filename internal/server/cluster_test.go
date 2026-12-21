@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -1648,4 +1649,258 @@ func FuzzClusterLockAPI(f *testing.F) {
 			t.Fatalf("DELETE /api/v1/cluster/lock/%q returned %d", id, delRes.StatusCode)
 		}
 	})
+}
+
+func TestExportClusterPreservesSQLiteOnlyWorkersAndPrivateAddress(t *testing.T) {
+	t.Parallel()
+	_, st, ts, tok := newClusterTestServer(t)
+
+	now := time.Now().UTC()
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "worker-sqlite",
+		ControlPlane:   false,
+		Target:         "root@10.0.0.22:22",
+		PrivateAddress: "10.0.0.22",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+		Status:         store.NodeStatusActive,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "worker-pending",
+		ControlPlane:   false,
+		Target:         "root@10.0.0.33:22",
+		PrivateAddress: "10.0.0.33",
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+		Status:         store.NodeStatusPendingUninstall,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/cluster/export", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/cluster/export = %d: %s", resp.StatusCode, exported)
+	}
+	yamlText := string(exported)
+	if !strings.Contains(yamlText, "worker-sqlite:") || !strings.Contains(yamlText, "10.0.0.22") {
+		t.Fatalf("exported cluster.yaml omitted SQLite-only active worker or private_address:\n%s", yamlText)
+	}
+	if strings.Contains(yamlText, "worker-pending:") {
+		t.Fatalf("exported cluster.yaml included pending-uninstall worker:\n%s", yamlText)
+	}
+
+	parsedCluster, err := clusterdir.ParseCluster(exported)
+	if err != nil {
+		t.Fatalf("clusterdir.Parse(exported): %v\n%s", err, yamlText)
+	}
+	nodesSpec := make(map[string]server.ClusterNodeSpec, len(parsedCluster.Nodes))
+	for name, n := range parsedCluster.Nodes {
+		priv := ""
+		if n.PrivateAddress.IsValid() {
+			priv = n.PrivateAddress.String()
+		}
+		nodesSpec[name] = server.ClusterNodeSpec{
+			Target:         n.Target,
+			ControlPlane:   n.ControlPlane,
+			PrivateAddress: priv,
+		}
+	}
+	var plan server.ClusterPlanResponse
+	var planRaw json.RawMessage
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/plan", server.ClusterPlanRequest{
+		Spec: server.ClusterDesiredSpec{
+			Ref:    parsedCluster.Ref,
+			Engine: store.EngineSpec{Type: parsedCluster.Engine.Type, Version: parsedCluster.Engine.Version},
+			Nodes:  nodesSpec,
+		},
+	}, &planRaw); code != http.StatusOK {
+		t.Fatalf("PlanCluster(exported) = %d: %s\nexported:\n%s", code, string(planRaw), yamlText)
+	}
+	_ = json.Unmarshal(planRaw, &plan)
+	for _, ch := range plan.Changes {
+		if ch.Section == "nodes" && ch.Kind == "remove" {
+			t.Fatalf("round-tripped exported cluster planned unexpected node removal: %+v", ch)
+		}
+	}
+}
+
+func TestUpgradeLockEndpointsSurviveRestartAndGateBootstrap(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "upgrade-lock.db")
+	orch := &orchestratortest.Fake{
+		Supported: &orchestrator.Capabilities{
+			MetricsServer:    true,
+			StorageProviders: []model.StorageProviderSpec{{Name: "local", BuiltIn: true}},
+		},
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+
+	st1, err := sqlite.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc1 := server.NewServiceWithOptions(orch, st1, "boot-upg-1")
+	auth1 := auth.New(st1)
+	tok, _, err := auth1.CreateAPIToken(t.Context(), "upg-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv1 := server.New(svc1, auth1)
+	ts1 := httptest.NewTLSServer(srv1)
+
+	var lockResp server.UpgradeLockResponse
+	if code := apiJSON(t, ts1, tok, http.MethodPost, "/api/v1/cluster/upgrade-lock", server.UpgradeLockRequest{
+		Kind:       "cluster.upgrade",
+		TTLSeconds: 300,
+	}, &lockResp); code != http.StatusCreated && code != http.StatusOK {
+		t.Fatalf("acquire upgrade-lock = %d", code)
+	}
+	if lockResp.OperationID == "" || lockResp.Token == "" {
+		t.Fatalf("invalid upgrade lock response: %+v", lockResp)
+	}
+	ts1.Close()
+	svc1.Shutdown(context.Background())
+	srv1.Wait()
+	_ = st1.Close()
+
+	st2, err := sqlite.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	svc2 := server.NewServiceWithOptions(orch, st2, "boot-upg-2")
+	if n, err := svc2.RecoverOperations(t.Context()); err != nil || n != 0 {
+		t.Fatalf("RecoverOperations during live upgrade lock = (%d, %v), want (0, nil)", n, err)
+	}
+	auth2 := auth.New(st2)
+	srv2 := server.New(svc2, auth2)
+	ts2 := httptest.NewTLSServer(srv2)
+	t.Cleanup(func() {
+		ts2.Close()
+		svc2.Shutdown(context.Background())
+		srv2.Wait()
+	})
+
+	var lockErr struct{ Code string }
+	if code := apiJSON(t, ts2, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:   server.ClusterDesiredSpec{Ref: "prod", Engine: store.EngineSpec{Type: defaults.Load().Engine.Type, Version: defaults.Load().Engine.Version}},
+		Source: model.AppSourceCLI,
+	}, &lockErr); code != http.StatusConflict || lockErr.Code != "lock_held" {
+		t.Fatalf("concurrent apply during upgrade lock = %d %+v, want 409 lock_held", code, lockErr)
+	}
+
+	if code := apiJSON(t, ts2, tok, http.MethodPost, "/api/v1/cluster/upgrade-lock/"+lockResp.OperationID+"/renew", server.UpgradeLockTokenRequest{
+		Token:      "wrong-token",
+		TTLSeconds: 300,
+	}, nil); code != http.StatusConflict {
+		t.Fatalf("renew upgrade-lock with wrong token = %d, want 409", code)
+	}
+	var renewedResp server.UpgradeLockResponse
+	if code := apiJSON(t, ts2, tok, http.MethodPost, "/api/v1/cluster/upgrade-lock/"+lockResp.OperationID+"/renew", server.UpgradeLockTokenRequest{
+		Token:      lockResp.Token,
+		TTLSeconds: 300,
+	}, &renewedResp); code != http.StatusOK || renewedResp.OperationID != lockResp.OperationID {
+		t.Fatalf("renew upgrade-lock = %d %+v, want 200", code, renewedResp)
+	}
+
+	if code := apiJSON(t, ts2, tok, http.MethodPost, "/api/v1/cluster/bootstrap", server.BootstrapClusterRequest{
+		Ref:              "prod",
+		Engine:           store.EngineSpec{Type: defaults.Load().Engine.Type, Version: defaults.Load().Engine.Version},
+		Components:       map[string]string{"server": "v0.3.0"},
+		UpgradeLockID:    lockResp.OperationID,
+		UpgradeLockToken: "wrong-token",
+	}, nil); code != http.StatusConflict {
+		t.Fatalf("bootstrap with wrong upgrade token = %d, want 409", code)
+	}
+	if code := apiJSON(t, ts2, tok, http.MethodPost, "/api/v1/cluster/bootstrap", server.BootstrapClusterRequest{
+		Ref:              "prod",
+		Engine:           store.EngineSpec{Type: defaults.Load().Engine.Type, Version: defaults.Load().Engine.Version},
+		Components:       map[string]string{"server": "v0.3.0"},
+		UpgradeLockID:    lockResp.OperationID,
+		UpgradeLockToken: lockResp.Token,
+	}, nil); code != http.StatusNoContent && code != http.StatusOK {
+		t.Fatalf("bootstrap with valid upgrade token = %d, want 204/200", code)
+	}
+
+	if code := apiJSON(t, ts2, tok, http.MethodDelete, "/api/v1/cluster/upgrade-lock/"+lockResp.OperationID, server.UpgradeLockReleaseRequest{
+		Token: lockResp.Token,
+	}, nil); code != http.StatusNoContent && code != http.StatusOK {
+		t.Fatalf("release upgrade-lock = %d, want 204/200", code)
+	}
+	if code := apiJSON(t, ts2, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    server.ClusterDesiredSpec{Ref: "prod", Engine: store.EngineSpec{Type: defaults.Load().Engine.Type, Version: defaults.Load().Engine.Version}},
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: 1,
+	}, nil); code != http.StatusAccepted {
+		t.Fatalf("apply after upgrade-lock release = %d, want 202", code)
+	}
+}
+
+func TestExportClusterOmitsPublicIPv4AndIPv6PrivateAddresses(t *testing.T) {
+	t.Parallel()
+	orch, st, ts, tok := newClusterTestServer(t)
+	now := time.Now().UTC()
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name:           "pub-worker",
+		PrivateAddress: netip.MustParseAddr("198.51.100.42"),
+		Architecture:   "amd64",
+		MemoryMiB:      2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "pub-worker",
+		Target:         "root@198.51.100.42:22",
+		PrivateAddress: "198.51.100.42",
+		Status:         store.NodeStatusActive,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name:           "v6-worker",
+		Target:         "root@[2001:db8::5]:22",
+		PrivateAddress: "2001:db8::5",
+		Status:         store.NodeStatusActive,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/cluster/export", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	res, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/cluster/export = %d: %s", res.StatusCode, string(raw))
+	}
+	if strings.Contains(string(raw), "private_address: 198.51.100.42") || strings.Contains(string(raw), "private_address: 2001:db8::5") {
+		t.Fatalf("exported cluster.yaml unexpectedly included non-RFC1918 private_address:\n%s", string(raw))
+	}
 }

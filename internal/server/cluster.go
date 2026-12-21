@@ -317,7 +317,7 @@ func (s *Service) readClusterBaseline(ctx context.Context) (clusterBaseline, err
 	}
 	if !hasPublic {
 		for _, sn := range storedNodes {
-			if sn.Status == store.NodeStatusPendingUninstall {
+			if sn.Status == store.NodeStatusPendingUninstall || sn.Status == store.NodeStatusUninstalling {
 				continue
 			}
 			if _, ok := liveNodeSet[sn.Name]; !ok && len(liveNodes) > 0 {
@@ -743,7 +743,7 @@ func planNodeChanges(desired map[string]ClusterNodeSpec, base clusterBaseline) (
 	}
 	storedByName := make(map[string]store.NodeRecord, len(base.storedNodes))
 	for _, sn := range base.storedNodes {
-		if sn.Status == store.NodeStatusPendingUninstall {
+		if sn.Status == store.NodeStatusPendingUninstall || sn.Status == store.NodeStatusUninstalling {
 			continue
 		}
 		storedByName[sn.Name] = sn
@@ -786,8 +786,10 @@ func planNodeChanges(desired map[string]ClusterNodeSpec, base clusterBaseline) (
 			sshReasons = append(sshReasons, fmt.Sprintf("updating SSH target for %s requires mooctl cluster apply over SSH", name))
 		}
 	}
+	removedSeen := map[string]bool{}
 	for _, ln := range base.liveNodes {
 		if _, keep := desired[ln.Name]; !keep {
+			removedSeen[ln.Name] = true
 			changes = append(changes, ClusterChange{
 				Kind:    "remove",
 				Section: "nodes",
@@ -795,6 +797,20 @@ func planNodeChanges(desired map[string]ClusterNodeSpec, base clusterBaseline) (
 				Detail:  "remove node",
 			})
 			sshReasons = append(sshReasons, fmt.Sprintf("removing node %s requires mooctl cluster apply over SSH", ln.Name))
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(storedByName)) {
+		if removedSeen[name] {
+			continue
+		}
+		if _, keep := desired[name]; !keep {
+			changes = append(changes, ClusterChange{
+				Kind:    "remove",
+				Section: "nodes",
+				Target:  name,
+				Detail:  "remove node",
+			})
+			sshReasons = append(sshReasons, fmt.Sprintf("removing node %s requires mooctl cluster apply over SSH", name))
 		}
 	}
 	return changes, sshReasons, nil
@@ -1251,12 +1267,29 @@ func (s *Service) ApplyCluster(ctx context.Context, req ClusterApplyRequest) (st
 
 	expectedRev := req.ExpectedClusterRevision
 	submittedCreds := make(map[string]map[string]string, len(req.StorageCredentials))
+	credHashes := make(map[string]string, len(req.StorageCredentials))
 	for k, v := range req.StorageCredentials {
 		submittedCreds[k] = maps.Clone(v)
+		credHashes[k] = model.StorageSecretHash(v)
 	}
+	reqHash := idempotencyRequestHash(struct {
+		Spec                    ClusterDesiredSpec `json:"spec"`
+		Source                  model.AppSource    `json:"source"`
+		StorageSecretHashes     map[string]string  `json:"storage_secret_hashes,omitempty"`
+		ExpectedClusterRevision int64              `json:"expected_cluster_revision"`
+		WaitForDomainProbe      bool               `json:"wait_for_domain_probe"`
+	}{
+		Spec:                    preSpec,
+		Source:                  req.Source,
+		StorageSecretHashes:     credHashes,
+		ExpectedClusterRevision: expectedRev,
+		WaitForDomainProbe:      req.WaitForDomainProbe,
+	})
 
 	return s.ops.Start(ctx, operations.StartRequest{
 		Kind:             "cluster.apply",
+		Target:           preSpec.Ref,
+		RequestHash:      reqHash,
 		IdempotencyKey:   req.IdempotencyKey,
 		ExpectedRevision: &expectedRev,
 	}, func(opCtx context.Context, h *operations.Handle) error {
@@ -1773,7 +1806,7 @@ func initialClusterRecordFromBaseline(base clusterBaseline) store.ClusterRecord 
 func modelNodesFromBaseline(base clusterBaseline) []model.Node {
 	storedByName := make(map[string]store.NodeRecord, len(base.storedNodes))
 	for _, sn := range base.storedNodes {
-		if sn.Status == store.NodeStatusPendingUninstall {
+		if sn.Status == store.NodeStatusPendingUninstall || sn.Status == store.NodeStatusUninstalling {
 			continue
 		}
 		storedByName[sn.Name] = sn
@@ -1841,24 +1874,47 @@ func buildExportedCluster(base clusterBaseline) clusterdir.Cluster {
 	}
 	nodes := map[string]clusterdir.DeclaredNode{}
 	for _, ln := range base.liveNodes {
+		sn, hasStored := storedNodeByName[ln.Name]
+		if hasStored && (sn.Status == store.NodeStatusPendingUninstall || sn.Status == store.NodeStatusUninstalling) {
+			continue
+		}
 		decl := clusterdir.DeclaredNode{
 			ControlPlane: ln.ControlPlane,
 		}
-		if sn, ok := storedNodeByName[ln.Name]; ok {
+		if hasStored {
 			decl.Target = sn.Target
+			if addr, err := netip.ParseAddr(strings.TrimSpace(sn.PrivateAddress)); err == nil {
+				if u := addr.Unmap(); u.Is4() && u.IsPrivate() {
+					decl.PrivateAddress = u
+				}
+			}
+		}
+		if !decl.PrivateAddress.IsValid() {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(ln.Address)); err == nil {
+				if u := addr.Unmap(); u.Is4() && u.IsPrivate() {
+					decl.PrivateAddress = u
+				}
+			}
 		}
 		nodes[ln.Name] = decl
 	}
-	if len(nodes) == 0 && len(base.storedNodes) > 0 {
-		for _, sn := range base.storedNodes {
-			if sn.Status == store.NodeStatusPendingUninstall {
-				continue
-			}
-			nodes[sn.Name] = clusterdir.DeclaredNode{
-				Target:       sn.Target,
-				ControlPlane: sn.ControlPlane,
+	for _, sn := range base.storedNodes {
+		if sn.Status == store.NodeStatusPendingUninstall || sn.Status == store.NodeStatusUninstalling {
+			continue
+		}
+		if _, exists := nodes[sn.Name]; exists {
+			continue
+		}
+		decl := clusterdir.DeclaredNode{
+			Target:       sn.Target,
+			ControlPlane: sn.ControlPlane,
+		}
+		if addr, err := netip.ParseAddr(strings.TrimSpace(sn.PrivateAddress)); err == nil {
+			if u := addr.Unmap(); u.Is4() && u.IsPrivate() {
+				decl.PrivateAddress = u
 			}
 		}
+		nodes[sn.Name] = decl
 	}
 
 	storage := clusterdir.Storage{}
@@ -2072,12 +2128,86 @@ type BootstrapNode struct {
 	MemoryMiB      int    `json:"memory_mib,omitempty"`
 }
 
+type UpgradeLockRequest struct {
+	Kind       string `json:"kind,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+}
+
+type UpgradeLockResponse struct {
+	OperationID string    `json:"operation_id"`
+	Token       string    `json:"token"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+type UpgradeLockTokenRequest struct {
+	Token      string `json:"token"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+}
+
+type UpgradeLockReleaseRequest struct {
+	Token  string                `json:"token"`
+	Status store.OperationStatus `json:"status,omitempty"`
+	Error  string                `json:"error,omitempty"`
+}
+
+func (s *Service) AcquireUpgradeLock(ctx context.Context, kind string, ttl time.Duration) (UpgradeLockResponse, error) {
+	if s.store == nil || s.ops == nil {
+		return UpgradeLockResponse{}, ErrStoreUnavailable
+	}
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		kind = "cluster.upgrade"
+	}
+	if kind != "cluster.upgrade" && kind != "cluster.backfill" {
+		return UpgradeLockResponse{}, clusterValidationError{err: fmt.Errorf("unsupported upgrade lock kind %q", kind)}
+	}
+	lock, err := s.ops.AcquireDurableLock(ctx, kind, ttl)
+	if err != nil {
+		return UpgradeLockResponse{}, err
+	}
+	return UpgradeLockResponse{
+		OperationID: lock.OperationID,
+		Token:       lock.OwnerToken,
+		ExpiresAt:   lock.ExpiresAt,
+	}, nil
+}
+
+func (s *Service) RenewUpgradeLock(ctx context.Context, opID, token string, ttl time.Duration) (UpgradeLockResponse, error) {
+	if s.store == nil || s.ops == nil {
+		return UpgradeLockResponse{}, ErrStoreUnavailable
+	}
+	lock, err := s.ops.RenewDurableLock(ctx, opID, token, ttl)
+	if err != nil {
+		return UpgradeLockResponse{}, err
+	}
+	return UpgradeLockResponse{
+		OperationID: lock.OperationID,
+		Token:       lock.OwnerToken,
+		ExpiresAt:   lock.ExpiresAt,
+	}, nil
+}
+
+func (s *Service) ReleaseUpgradeLock(ctx context.Context, opID, token string, status store.OperationStatus, errMsg string) error {
+	if s.store == nil || s.ops == nil {
+		return ErrStoreUnavailable
+	}
+	if status == "" {
+		status = store.OpSucceeded
+	}
+	if !status.Terminal() {
+		return clusterValidationError{err: fmt.Errorf("invalid terminal status %q", status)}
+	}
+	return s.ops.FinishDurableLock(ctx, opID, token, status, errMsg)
+}
+
 type BootstrapClusterRequest struct {
-	Ref           string            `json:"ref"`
-	Engine        store.EngineSpec  `json:"engine"`
-	Components    map[string]string `json:"components,omitempty"`
-	ControlPlane  *BootstrapNode    `json:"control_plane,omitempty"`
-	CheckLockOnly bool              `json:"check_lock_only,omitempty"`
+	Ref              string            `json:"ref"`
+	Engine           store.EngineSpec  `json:"engine"`
+	Components       map[string]string `json:"components,omitempty"`
+	ControlPlane     *BootstrapNode    `json:"control_plane,omitempty"`
+	CheckLockOnly    bool              `json:"check_lock_only,omitempty"`
+	UpgradeLockID    string            `json:"upgrade_lock_id,omitempty"`
+	UpgradeLockToken string            `json:"upgrade_lock_token,omitempty"`
 }
 
 func (s *Service) BootstrapCluster(ctx context.Context, req BootstrapClusterRequest) error {
@@ -2185,7 +2315,7 @@ func (s *Service) BootstrapCluster(ctx context.Context, req BootstrapClusterRequ
 		}
 	}
 
-	return s.ops.RunSync(ctx, "cluster.bootstrap", func(ctx context.Context) error {
+	runBootstrap := func(ctx context.Context) error {
 		now := time.Now().UTC()
 		cur, err := s.store.GetClusterState(ctx)
 		isNew := errors.Is(err, store.ErrNotFound)
@@ -2318,5 +2448,12 @@ func (s *Service) BootstrapCluster(ctx context.Context, req BootstrapClusterRequ
 			}
 		}
 		return nil
-	})
+	}
+	if req.UpgradeLockID != "" || req.UpgradeLockToken != "" {
+		if _, err := s.ops.RenewDurableLock(ctx, req.UpgradeLockID, req.UpgradeLockToken, time.Minute); err != nil {
+			return err
+		}
+		return runBootstrap(ctx)
+	}
+	return s.ops.RunSync(ctx, "cluster.bootstrap", runBootstrap)
 }

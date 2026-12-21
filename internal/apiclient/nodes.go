@@ -155,13 +155,29 @@ func (c *Client) CompleteNodeJoinStream(ctx context.Context, id, joinSecret stri
 			}
 		case "error":
 			var e struct {
+				Code  string `json:"code"`
 				Error string `json:"error"`
 			}
 			_ = json.Unmarshal([]byte(payload), &e)
-			if e.Error == "" {
-				return errors.New("node join failed")
+			msg := e.Error
+			if msg == "" {
+				msg = "node join failed"
 			}
-			return errors.New(e.Error)
+			if e.Code != "" {
+				status := http.StatusInternalServerError
+				switch e.Code {
+				case "invalid_token":
+					status = http.StatusUnauthorized
+				case "invalid_request":
+					status = http.StatusBadRequest
+				case "join_failed", "conflict", "lock_held", "join_token_used":
+					status = http.StatusConflict
+				case "server_shutting_down":
+					status = http.StatusServiceUnavailable
+				}
+				return &StatusError{StatusCode: status, Code: e.Code, Message: msg}
+			}
+			return errors.New(msg)
 		}
 		return nil
 	}
@@ -213,6 +229,12 @@ func (c *Client) SyncNodeSSH(ctx context.Context, name string, req server.SyncNo
 
 func (c *Client) DrainNode(ctx context.Context, name string, req server.DrainNodeRequest) (store.Operation, bool, error) {
 	return c.doMutationJSON(ctx, http.MethodPost, "/api/v1/nodes/"+url.PathEscape(name)+"/drain", req)
+}
+
+func (c *Client) BeginNodeUninstall(ctx context.Context, name string, req server.BeginNodeUninstallRequest) (server.BeginNodeUninstallResponse, error) {
+	var resp server.BeginNodeUninstallResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/nodes/"+url.PathEscape(name)+"/begin-uninstall", req, &resp)
+	return resp, err
 }
 
 func (c *Client) CancelNodeRemove(ctx context.Context, name string, req server.CancelNodeRemoveRequest) error {

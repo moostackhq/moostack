@@ -1447,8 +1447,8 @@ func TestClusterHostKeyPinningAndLifecycleGuards(t *testing.T) {
 			if err := New(env).Run(t.Context(), []string{"mooctl", "cluster", "remove", "prod"}); err != nil {
 				t.Fatalf("legacy 404 confirm multi-worker remove = %v, want nil", err)
 			}
-			if len(uninstalled) != 3 || confirm404Calls.Load() != 3 {
-				t.Fatalf("uninstalled=%v confirmCalls=%d, want 3 nodes and 3 confirm attempts", uninstalled, confirm404Calls.Load())
+			if len(uninstalled) != 3 || confirm404Calls.Load() != 1 {
+				t.Fatalf("uninstalled=%v confirmCalls=%d, want 3 nodes and 1 legacy confirm probe", uninstalled, confirm404Calls.Load())
 			}
 
 			c2, home2 := fakeProd(t)

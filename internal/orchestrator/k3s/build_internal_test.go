@@ -2,6 +2,7 @@ package k3s
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -136,6 +137,40 @@ func TestBuildJobSpecStructureAndIsolation(t *testing.T) {
 	}
 	if pushC.SecurityContext == nil || pushC.SecurityContext.ReadOnlyRootFilesystem == nil || !*pushC.SecurityContext.ReadOnlyRootFilesystem {
 		t.Error("push container must have readOnlyRootFilesystem: true")
+	}
+}
+
+func TestBuildJobPlanOnlyOmitsBuildAndPushStages(t *testing.T) {
+	t.Parallel()
+	spec := model.BuildJobSpec{
+		BuildID:          "bld-plan123",
+		AppRef:           model.AppRef{Project: "acme", Environment: "prod", Name: "shop"},
+		Architecture:     "amd64",
+		Git:              model.GitSourceSpec{URL: "https://github.com/acme/shop.git", Ref: "main", Mode: model.GitBuildAppFile},
+		RegistryEndpoint: "http://server.moostack-system.svc.cluster.local:8081",
+		PushToken:        "ms_bld_plan_tok",
+		ServerImage:      "ghcr.io/moostackhq/server:v0.1.0",
+		GitImage:         "alpine/git:v2.49.1",
+		PrepImage:        "alpine:3.21",
+		PlanOnly:         true,
+	}
+	job, err := buildJobObject(spec)
+	if err != nil {
+		t.Fatalf("buildJobObject(PlanOnly): %v", err)
+	}
+	ps := job.Spec.Template.Spec
+	for _, ic := range ps.InitContainers {
+		if ic.Name == "buildkit" {
+			t.Fatal("PlanOnly build job must not include buildkit initContainer")
+		}
+	}
+	if len(ps.Containers) != 1 || ps.Containers[0].Name != "push" || !slices.Contains(ps.Containers[0].Args, "-plan-only") {
+		t.Fatalf("PlanOnly main containers = %v, want single 'push' container with -plan-only", ps.Containers)
+	}
+	for _, v := range ps.Volumes {
+		if v.Name == "config" || v.Name == "cache" {
+			t.Fatalf("PlanOnly build job unexpectedly includes volume %q", v.Name)
+		}
 	}
 }
 

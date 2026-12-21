@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/builder"
@@ -21,14 +22,40 @@ import (
 	"github.com/moostackhq/moostack/internal/store"
 )
 
+const gitPlanTimeout = 5 * time.Minute
+
+type GitDeployPlanRequest struct {
+	Git                   model.GitSourceSpec `json:"git"`
+	GitSecret             string              `json:"git_secret,omitempty"`
+	GitKnownHosts         string              `json:"git_known_hosts,omitempty"`
+	Spec                  *model.AppSpec      `json:"spec,omitempty"`
+	AllowHostKeyDowngrade bool                `json:"allow_host_key_downgrade,omitempty"`
+}
+
+type GitDeployPlanResponse struct {
+	ClusterRevision int64                `json:"cluster_revision"`
+	AppRevision     int64                `json:"app_revision"`
+	Action          string               `json:"action"`
+	AppRef          model.AppRef         `json:"app_ref"`
+	Spec            model.AppSpec        `json:"spec"`
+	Targets         []model.BuildTarget  `json:"targets,omitempty"`
+	CommitSHA       string               `json:"commit_sha,omitempty"`
+	ExistingSource  model.AppSource      `json:"existing_source,omitempty"`
+	ExistingGit     *model.GitSourceSpec `json:"existing_git,omitempty"`
+	Warnings        []string             `json:"warnings,omitempty"`
+}
+
 type GitDeployRequest struct {
 	Git                     model.GitSourceSpec `json:"git"`
 	GitSecret               string              `json:"git_secret,omitempty"`
 	GitKnownHosts           string              `json:"git_known_hosts,omitempty"`
+	AllowHostKeyDowngrade   bool                `json:"allow_host_key_downgrade,omitempty"`
 	Spec                    *model.AppSpec      `json:"spec,omitempty"`
 	Source                  model.AppSource     `json:"source"`
 	ExpectedClusterRevision *int64              `json:"expected_cluster_revision,omitempty"`
 	ExpectedAppRevision     *int64              `json:"expected_app_revision,omitempty"`
+	ExpectedExistingGitURL  *string             `json:"expected_existing_git_url,omitempty"`
+	ExpectedExistingSource  *model.AppSource    `json:"expected_existing_source,omitempty"`
 	IdempotencyKey          string              `json:"idempotency_key,omitempty"`
 	Secrets                 map[string]string   `json:"secrets,omitempty"`
 	DeleteSecrets           []string            `json:"delete_secrets,omitempty"`
@@ -39,6 +66,7 @@ type GitDeployRequest struct {
 type RebuildAppRequest struct {
 	Ref                     string          `json:"ref,omitempty"`
 	GitSecret               string          `json:"git_secret,omitempty"`
+	GitKnownHosts           string          `json:"git_known_hosts,omitempty"`
 	Source                  model.AppSource `json:"source,omitempty"`
 	ExpectedClusterRevision *int64          `json:"expected_cluster_revision,omitempty"`
 	ExpectedAppRevision     *int64          `json:"expected_app_revision,omitempty"`
@@ -55,7 +83,258 @@ func NormalizeGitBuildMode(raw string) model.GitBuildMode {
 	return builder.NormalizeGitBuildMode(raw)
 }
 
+func resolveGitKnownHosts(gitSpec model.GitSourceSpec, submittedKnownHosts string, prevGit *model.GitSourceSpec, allowDowngrade bool) (string, error) {
+	submitted := strings.TrimSpace(cmp.Or(submittedKnownHosts, gitSpec.KnownHosts))
+	if submitted != "" {
+		return submitted, nil
+	}
+	if prevGit == nil || !gitSpec.IsSSHURL() {
+		return "", nil
+	}
+	prevKH := strings.TrimSpace(prevGit.KnownHosts)
+	if prevKH == "" {
+		return "", nil
+	}
+	if prevGit.URL == gitSpec.URL {
+		return prevKH, nil
+	}
+	if allowDowngrade {
+		return "", nil
+	}
+	return "", validationRequestError{
+		err: fmt.Errorf("SSH repository changed from %s to %s while the existing app used pinned known_hosts; supply git_known_hosts for the new repository or explicitly allow host key downgrade", prevGit.URL, gitSpec.URL),
+	}
+}
+
+func (s *Service) PlanGitDeploy(ctx context.Context, req GitDeployPlanRequest) (GitDeployPlanResponse, error) {
+	if s.store == nil || s.ops == nil {
+		return GitDeployPlanResponse{}, ErrStoreUnavailable
+	}
+	if !s.cluster.Capabilities().InClusterBuilds {
+		return GitDeployPlanResponse{}, validationRequestError{err: errors.New("in-cluster Git builds are not supported by this cluster backend")}
+	}
+	if s.registry == nil {
+		return GitDeployPlanResponse{}, validationRequestError{err: errors.New("cluster image registry is not configured on Moostack server")}
+	}
+
+	gitSpec := req.Git
+	gitSpec.Mode = NormalizeGitBuildMode(string(gitSpec.Mode))
+	if gitSpec.AuthKind != model.GitAuthNone && gitSpec.AuthSecretKey == "" {
+		gitSpec.AuthSecretKey = model.GitCredentialSecretKey
+	}
+	if submittedKH := strings.TrimSpace(req.GitKnownHosts); submittedKH != "" {
+		gitSpec.KnownHosts = submittedKH
+	}
+	if err := gitSpec.Validate(); err != nil {
+		return GitDeployPlanResponse{}, validationRequestError{err: err}
+	}
+
+	var preSpec *model.AppSpec
+	var targetRef model.AppRef
+	if req.Spec != nil {
+		norm := req.Spec.Normalize()
+		preSpec = &norm
+		targetRef = norm.Ref()
+		if err := model.CheckName(targetRef.Project); err != nil {
+			return GitDeployPlanResponse{}, validationRequestError{err: fmt.Errorf("project: %w", err)}
+		}
+		if err := model.CheckName(targetRef.Environment); err != nil {
+			return GitDeployPlanResponse{}, validationRequestError{err: fmt.Errorf("environment: %w", err)}
+		}
+		if err := model.CheckName(targetRef.Name); err != nil {
+			return GitDeployPlanResponse{}, validationRequestError{err: fmt.Errorf("name: %w", err)}
+		}
+	}
+	if gitSpec.Mode != model.GitBuildAppFile {
+		if preSpec == nil || len(preSpec.Containers) == 0 {
+			return GitDeployPlanResponse{}, validationRequestError{err: errors.New("app specification with at least one container is required when not reading app.yaml")}
+		}
+	}
+
+	info, err := s.readClusterRuntime(ctx)
+	if err != nil {
+		return GitDeployPlanResponse{}, err
+	}
+
+	var (
+		resolvedSpec model.AppSpec
+		targets      []model.BuildTarget
+		commitSHA    string
+	)
+	if gitSpec.Mode == model.GitBuildAppFile {
+		nodes, err := s.cluster.Nodes(ctx)
+		if err != nil {
+			return GitDeployPlanResponse{}, fmt.Errorf("listing cluster nodes: %w", err)
+		}
+		var arches []string
+		minNodeRAM := 0
+		for _, n := range nodes {
+			if n.Architecture != "" {
+				arches = append(arches, n.Architecture)
+			}
+			if n.MemoryMiB > 0 && (minNodeRAM == 0 || n.MemoryMiB < minNodeRAM) {
+				minNodeRAM = n.MemoryMiB
+			}
+		}
+		slices.Sort(arches)
+		arches = slices.Compact(arches)
+		if len(arches) == 0 {
+			return GitDeployPlanResponse{}, errors.New("cluster has no nodes with a known architecture")
+		}
+
+		var creds *model.GitCredentials
+		if gitSpec.AuthKind != model.GitAuthNone {
+			effectiveSecret := req.GitSecret
+			knownHosts := strings.TrimSpace(cmp.Or(req.GitKnownHosts, gitSpec.KnownHosts))
+			if targetRef.Name != "" {
+				if existingRec, gerr := s.store.GetApp(ctx, targetRef); gerr == nil {
+					if kh, kerr := resolveGitKnownHosts(gitSpec, req.GitKnownHosts, existingRec.Spec.Git, req.AllowHostKeyDowngrade); kerr != nil {
+						return GitDeployPlanResponse{}, kerr
+					} else {
+						knownHosts = kh
+					}
+				}
+				if effectiveSecret == "" {
+					if secs, serr := s.cluster.AppSecrets(ctx, targetRef); serr == nil {
+						effectiveSecret = secs[cmp.Or(gitSpec.AuthSecretKey, model.GitCredentialSecretKey)]
+					}
+				}
+			}
+			if effectiveSecret == "" {
+				return GitDeployPlanResponse{}, validationRequestError{err: fmt.Errorf("git %s credential is required for private repository authentication", gitSpec.AuthKind)}
+			}
+			c := model.GitCredentials{
+				Kind:       gitSpec.AuthKind,
+				Username:   gitSpec.AuthUsername,
+				KnownHosts: knownHosts,
+			}
+			if gitSpec.AuthKind == model.GitAuthToken {
+				c.Token = effectiveSecret
+			} else {
+				c.SSHKey = effectiveSecret
+			}
+			if err := c.Validate(); err != nil {
+				return GitDeployPlanResponse{}, validationRequestError{err: err}
+			}
+			creds = &c
+		}
+
+		inspected, err := s.builder.InspectAppFile(ctx, builder.BuildRequest{
+			AppRef:           targetRef,
+			Git:              gitSpec,
+			Credentials:      creds,
+			AppFileMode:      true,
+			AppEnvironment:   gitSpec.Environment,
+			Architectures:    arches,
+			MinNodeMemoryMiB: minNodeRAM,
+			RegistryEndpoint: s.resolveBuilderEndpoint(),
+		})
+		if err != nil {
+			return GitDeployPlanResponse{}, err
+		}
+		if inspected.Spec == nil {
+			return GitDeployPlanResponse{}, errors.New("repository app.yaml inspection returned no app specification")
+		}
+		resolvedSpec = inspected.Spec.Normalize()
+		if targetRef.Name != "" && resolvedSpec.Ref() != targetRef {
+			return GitDeployPlanResponse{}, validationRequestError{err: fmt.Errorf("repository app.yaml declares %s, expected %s", resolvedSpec.Ref(), targetRef)}
+		}
+		targetRef = resolvedSpec.Ref()
+		targets = inspected.Targets
+		commitSHA = inspected.CommitSHA
+	} else {
+		resolvedSpec = preSpec.Normalize()
+		for _, c := range resolvedSpec.Containers {
+			if c.Image != "" && !strings.HasPrefix(c.Image, registry.Name+"/") {
+				continue
+			}
+			targets = append(targets, model.BuildTarget{
+				Name:       c.Name,
+				Kind:       "container",
+				Repository: targetRef.Project + "/" + targetRef.Environment + "/" + targetRef.Name + "/" + c.Name,
+				Mode:       gitSpec.Mode,
+				Context:    gitSpec.Subpath,
+				BuildFile:  gitSpec.BuildFile,
+			})
+		}
+		if len(targets) == 0 && len(resolvedSpec.Containers) > 0 {
+			c := resolvedSpec.Containers[0]
+			targets = append(targets, model.BuildTarget{
+				Name:       c.Name,
+				Kind:       "container",
+				Repository: targetRef.Project + "/" + targetRef.Environment + "/" + targetRef.Name + "/" + c.Name,
+				Mode:       gitSpec.Mode,
+				Context:    gitSpec.Subpath,
+				BuildFile:  gitSpec.BuildFile,
+			})
+		}
+	}
+
+	if err := s.reconcilePendingAppIntent(ctx, targetRef); err != nil && !errors.Is(err, store.ErrLockHeld) {
+		return GitDeployPlanResponse{}, err
+	}
+
+	var (
+		hasStored      bool
+		storedRec      store.AppRecord
+		appRev         int64
+		existingSource model.AppSource
+		existingGit    *model.GitSourceSpec
+		warnings       []string
+	)
+	if rec, gerr := s.store.GetApp(ctx, targetRef); gerr == nil {
+		hasStored = true
+		storedRec = rec
+		appRev = rec.Revision
+		existingSource = rec.Source
+		existingGit = rec.Spec.Git.Clone()
+	} else if !errors.Is(gerr, store.ErrNotFound) {
+		return GitDeployPlanResponse{}, fmt.Errorf("reading persisted app %s: %w", targetRef, gerr)
+	}
+
+	hasLive := false
+	if _, lerr := s.cluster.App(ctx, targetRef); lerr == nil {
+		hasLive = true
+	} else if !errors.Is(lerr, orchestrator.ErrNoApp) {
+		return GitDeployPlanResponse{}, fmt.Errorf("reading live app %s: %w", targetRef, lerr)
+	}
+
+	action := "create"
+	if hasStored || hasLive {
+		action = "update"
+	}
+	if hasStored {
+		if _, kerr := resolveGitKnownHosts(gitSpec, req.GitKnownHosts, storedRec.Spec.Git, req.AllowHostKeyDowngrade); kerr != nil {
+			return GitDeployPlanResponse{}, kerr
+		}
+		if storedRec.Spec.Git != nil && storedRec.Spec.Git.URL != "" && storedRec.Spec.Git.URL != gitSpec.URL {
+			warnings = append(warnings, fmt.Sprintf("replaces existing app %s currently built from %s with %s", targetRef, storedRec.Spec.Git.URL, gitSpec.URL))
+		} else if storedRec.Spec.Git == nil {
+			warnings = append(warnings, fmt.Sprintf("replaces existing app %s (currently managed via %s) with Git repository %s", targetRef, cmp.Or(string(storedRec.Source), "manual"), gitSpec.URL))
+		}
+	} else if hasLive {
+		warnings = append(warnings, fmt.Sprintf("app %s exists live on cluster without persisted state and will be overwritten", targetRef))
+	}
+
+	return GitDeployPlanResponse{
+		ClusterRevision: info.clusterRevision,
+		AppRevision:     appRev,
+		Action:          action,
+		AppRef:          targetRef,
+		Spec:            resolvedSpec,
+		Targets:         targets,
+		CommitSHA:       commitSHA,
+		ExistingSource:  existingSource,
+		ExistingGit:     existingGit,
+		Warnings:        warnings,
+	}, nil
+}
+
 func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Operation, bool, error) {
+	return s.gitDeploy(ctx, req, "")
+}
+
+func (s *Service) gitDeploy(ctx context.Context, req GitDeployRequest, overrideRequestHash string) (store.Operation, bool, error) {
 	if s.store == nil || s.ops == nil {
 		return store.Operation{}, false, ErrStoreUnavailable
 	}
@@ -83,6 +362,9 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 	gitSpec.Mode = NormalizeGitBuildMode(string(gitSpec.Mode))
 	if gitSpec.AuthKind != model.GitAuthNone && gitSpec.AuthSecretKey == "" {
 		gitSpec.AuthSecretKey = model.GitCredentialSecretKey
+	}
+	if submittedKH := strings.TrimSpace(req.GitKnownHosts); submittedKH != "" {
+		gitSpec.KnownHosts = submittedKH
 	}
 	if err := gitSpec.Validate(); err != nil {
 		return store.Operation{}, false, validationRequestError{err: err}
@@ -118,15 +400,76 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 
 	submittedSecrets := maps.Clone(req.Secrets)
 	deleteSecrets := slices.Clone(req.DeleteSecrets)
+	slices.Sort(deleteSecrets)
 	gitSecretRaw := req.GitSecret
-	gitKnownHosts := req.GitKnownHosts
+	gitKnownHosts := strings.TrimSpace(cmp.Or(req.GitKnownHosts, gitSpec.KnownHosts))
+
+	if preRefPtr != nil {
+		if err := s.reconcilePendingAppIntent(ctx, *preRefPtr); err != nil && !errors.Is(err, store.ErrLockHeld) {
+			return store.Operation{}, false, err
+		}
+	}
+
+	opTarget := gitSpec.URL
+	if preRefPtr != nil {
+		opTarget = preRefPtr.String()
+	}
+	secretHashes := make(map[string]string, len(submittedSecrets))
+	for k, v := range submittedSecrets {
+		secretHashes[k] = model.SecretValueHash(v)
+	}
+	gitSecretHash := ""
+	if gitSecretRaw != "" {
+		gitSecretHash = model.SecretValueHash(gitSecretRaw)
+	}
+	reqHash := overrideRequestHash
+	if reqHash == "" {
+		reqHash = idempotencyRequestHash(struct {
+			Git                     model.GitSourceSpec `json:"git"`
+			GitSecretHash           string              `json:"git_secret_hash,omitempty"`
+			GitKnownHosts           string              `json:"git_known_hosts,omitempty"`
+			AllowHostKeyDowngrade   bool                `json:"allow_host_key_downgrade,omitempty"`
+			Spec                    *model.AppSpec      `json:"spec,omitempty"`
+			Source                  model.AppSource     `json:"source"`
+			ExpectedClusterRevision *int64              `json:"expected_cluster_revision,omitempty"`
+			ExpectedAppRevision     *int64              `json:"expected_app_revision,omitempty"`
+			ExpectedExistingGitURL  *string             `json:"expected_existing_git_url,omitempty"`
+			ExpectedExistingSource  *model.AppSource    `json:"expected_existing_source,omitempty"`
+			SecretHashes            map[string]string   `json:"secret_hashes,omitempty"`
+			DeleteSecrets           []string            `json:"delete_secrets,omitempty"`
+			PreserveUnusedSecrets   bool                `json:"preserve_unused_secrets,omitempty"`
+			PlannedAction           string              `json:"planned_action,omitempty"`
+		}{
+			Git:                     gitSpec,
+			GitSecretHash:           gitSecretHash,
+			GitKnownHosts:           gitKnownHosts,
+			AllowHostKeyDowngrade:   req.AllowHostKeyDowngrade,
+			Spec:                    preSpec,
+			Source:                  source,
+			ExpectedClusterRevision: req.ExpectedClusterRevision,
+			ExpectedAppRevision:     req.ExpectedAppRevision,
+			ExpectedExistingGitURL:  req.ExpectedExistingGitURL,
+			ExpectedExistingSource:  req.ExpectedExistingSource,
+			SecretHashes:            secretHashes,
+			DeleteSecrets:           deleteSecrets,
+			PreserveUnusedSecrets:   req.PreserveUnusedSecrets,
+			PlannedAction:           req.PlannedAction,
+		})
+	}
+
+	var startExpectedAppRev *int64
+	if preRefPtr != nil {
+		startExpectedAppRev = req.ExpectedAppRevision
+	}
 
 	return s.ops.Start(ctx, operations.StartRequest{
 		Kind:                "app.git_deploy",
+		Target:              opTarget,
+		RequestHash:         reqHash,
 		IdempotencyKey:      req.IdempotencyKey,
 		ExpectedRevision:    req.ExpectedClusterRevision,
 		AppRef:              preRefPtr,
-		ExpectedAppRevision: req.ExpectedAppRevision,
+		ExpectedAppRevision: startExpectedAppRev,
 	}, func(opCtx context.Context, h *operations.Handle) error {
 		stageTarget := gitSpec.URL
 		if targetRef.Name != "" {
@@ -134,10 +477,13 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 		}
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "running"})
 
-		if req.PlannedAction != "" && preRefPtr != nil {
+		var preStoredRec *store.AppRecord
+		if preRefPtr != nil {
 			hasStored := false
-			if _, serr := s.store.GetApp(opCtx, *preRefPtr); serr == nil {
+			if rec, serr := s.store.GetApp(opCtx, *preRefPtr); serr == nil {
 				hasStored = true
+				recCopy := rec
+				preStoredRec = &recCopy
 			} else if !errors.Is(serr, store.ErrNotFound) {
 				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
 				return serr
@@ -157,6 +503,47 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 			if req.PlannedAction == "update" && !existsNow {
 				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
 				return fmt.Errorf("app %s does not exist", *preRefPtr)
+			}
+			if existsNow && req.ExpectedAppRevision == nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+				return fmt.Errorf("%w: app %s already exists; preview the target and confirm an update with expected_app_revision", store.ErrRevisionMismatch, *preRefPtr)
+			}
+			if hasStored && req.ExpectedAppRevision != nil && *req.ExpectedAppRevision != preStoredRec.Revision {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+				return fmt.Errorf("%w: app %s changed meanwhile (expected revision %d, current %d)", store.ErrRevisionMismatch, *preRefPtr, *req.ExpectedAppRevision, preStoredRec.Revision)
+			}
+			if !hasStored && hasLive && req.ExpectedAppRevision != nil && *req.ExpectedAppRevision != 0 {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+				return fmt.Errorf("%w: app %s has no persisted revision (expected revision %d)", store.ErrRevisionMismatch, *preRefPtr, *req.ExpectedAppRevision)
+			}
+			if req.ExpectedExistingGitURL != nil {
+				curGitURL := ""
+				if hasStored && preStoredRec.Spec.Git != nil {
+					curGitURL = preStoredRec.Spec.Git.URL
+				}
+				if curGitURL != *req.ExpectedExistingGitURL {
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+					return fmt.Errorf("%w: app %s Git source changed meanwhile (%q -> %q); plan and apply again", store.ErrRevisionMismatch, *preRefPtr, *req.ExpectedExistingGitURL, curGitURL)
+				}
+			}
+			if req.ExpectedExistingSource != nil {
+				curSource := model.AppSource("")
+				if hasStored {
+					curSource = preStoredRec.Source
+				}
+				if curSource != *req.ExpectedExistingSource {
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+					return fmt.Errorf("%w: app %s source changed meanwhile (%q -> %q); plan and apply again", store.ErrRevisionMismatch, *preRefPtr, *req.ExpectedExistingSource, curSource)
+				}
+			}
+			if preStoredRec != nil {
+				resolvedKH, kerr := resolveGitKnownHosts(gitSpec, req.GitKnownHosts, preStoredRec.Spec.Git, req.AllowHostKeyDowngrade)
+				if kerr != nil {
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+					return kerr
+				}
+				gitKnownHosts = resolvedKH
+				gitSpec.KnownHosts = resolvedKH
 			}
 		}
 
@@ -313,6 +700,38 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 		effectiveSpec = effectiveSpec.Normalize()
 		ref := effectiveSpec.Ref()
 
+		var (
+			hasStored   bool
+			existingRec store.AppRecord
+		)
+		if rec, gerr := s.store.GetApp(opCtx, ref); gerr == nil {
+			hasStored = true
+			existingRec = rec
+		} else if !errors.Is(gerr, store.ErrNotFound) {
+			return gerr
+		}
+		hasLive := false
+		if _, lerr := s.cluster.App(opCtx, ref); lerr == nil {
+			hasLive = true
+		} else if !errors.Is(lerr, orchestrator.ErrNoApp) {
+			return lerr
+		}
+		existsNow := hasStored || hasLive
+
+		if hasStored {
+			resolvedKH, kerr := resolveGitKnownHosts(gitSpec, req.GitKnownHosts, existingRec.Spec.Git, req.AllowHostKeyDowngrade)
+			if kerr != nil {
+				return kerr
+			}
+			gitSpec.KnownHosts = resolvedKH
+			gitCopy := gitSpec
+			effectiveSpec.Git = &gitCopy
+		}
+		if gitSpec.Mode == model.GitBuildAppFile && hasStored {
+			effectiveSpec = carryForwardPullCredentials(effectiveSpec, &existingRec.Spec, deleteSecrets)
+		}
+		effectiveSpec = effectiveSpec.Normalize()
+
 		if existingSecrets == nil {
 			existingSecrets, err = s.cluster.AppSecrets(opCtx, ref)
 			if err != nil {
@@ -330,40 +749,45 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 			mergedSecrets[credKey] = effectiveGitSecret
 		}
 
+		if req.PlannedAction == "create" && existsNow {
+			return fmt.Errorf("app %s already exists", ref)
+		}
+		if req.PlannedAction == "update" && !existsNow {
+			return fmt.Errorf("app %s does not exist", ref)
+		}
+		if req.ExpectedExistingGitURL != nil {
+			curGitURL := ""
+			if hasStored && existingRec.Spec.Git != nil {
+				curGitURL = existingRec.Spec.Git.URL
+			}
+			if curGitURL != *req.ExpectedExistingGitURL {
+				return fmt.Errorf("%w: app %s Git source changed meanwhile (%q -> %q); plan and apply again", store.ErrRevisionMismatch, ref, *req.ExpectedExistingGitURL, curGitURL)
+			}
+		}
+		if req.ExpectedExistingSource != nil {
+			curSource := model.AppSource("")
+			if hasStored {
+				curSource = existingRec.Source
+			}
+			if curSource != *req.ExpectedExistingSource {
+				return fmt.Errorf("%w: app %s source changed meanwhile (%q -> %q); plan and apply again", store.ErrRevisionMismatch, ref, *req.ExpectedExistingSource, curSource)
+			}
+		}
+
 		expectedAppRev := int64(0)
-		if req.PlannedAction != "" {
-			hasStored := false
-			var existingRec store.AppRecord
-			if rec, gerr := s.store.GetApp(opCtx, ref); gerr == nil {
-				hasStored = true
-				existingRec = rec
-			} else if !errors.Is(gerr, store.ErrNotFound) {
-				return gerr
+		if existsNow {
+			if req.ExpectedAppRevision == nil {
+				return fmt.Errorf("%w: app %s already exists; preview the target and confirm an update with expected_app_revision", store.ErrRevisionMismatch, ref)
 			}
-			hasLive := false
-			if _, lerr := s.cluster.App(opCtx, ref); lerr == nil {
-				hasLive = true
-			} else if !errors.Is(lerr, orchestrator.ErrNoApp) {
-				return lerr
+			if hasStored && *req.ExpectedAppRevision != existingRec.Revision {
+				return fmt.Errorf("%w: app %s changed meanwhile (expected revision %d, current %d)", store.ErrRevisionMismatch, ref, *req.ExpectedAppRevision, existingRec.Revision)
 			}
-			existsNow := hasStored || hasLive
-			if req.PlannedAction == "create" && existsNow {
-				return fmt.Errorf("app %s already exists", ref)
+			if !hasStored && *req.ExpectedAppRevision != 0 {
+				return fmt.Errorf("%w: app %s has no persisted revision (expected revision %d)", store.ErrRevisionMismatch, ref, *req.ExpectedAppRevision)
 			}
-			if req.PlannedAction == "update" && !existsNow {
-				return fmt.Errorf("app %s does not exist", ref)
-			}
-			if req.ExpectedAppRevision != nil {
-				expectedAppRev = *req.ExpectedAppRevision
-			} else if hasStored {
-				expectedAppRev = existingRec.Revision
-			}
-		} else if req.ExpectedAppRevision != nil {
 			expectedAppRev = *req.ExpectedAppRevision
-		} else if existingRec, gerr := s.store.GetApp(opCtx, ref); gerr == nil {
-			expectedAppRev = existingRec.Revision
-		} else if !errors.Is(gerr, store.ErrNotFound) {
-			return gerr
+		} else if req.ExpectedAppRevision != nil && *req.ExpectedAppRevision != 0 {
+			return fmt.Errorf("%w: app %s does not exist (expected revision %d)", store.ErrRevisionMismatch, ref, *req.ExpectedAppRevision)
 		}
 
 		if len(outcome.BuiltImages) > 0 || len(outcome.BuiltCron) > 0 {
@@ -392,6 +816,9 @@ func (s *Service) RebuildApp(ctx context.Context, ref model.AppRef, req RebuildA
 	if s.store == nil || s.ops == nil {
 		return store.Operation{}, false, ErrStoreUnavailable
 	}
+	if err := s.reconcilePendingAppIntent(ctx, ref); err != nil && !errors.Is(err, store.ErrLockHeld) {
+		return store.Operation{}, false, err
+	}
 	rec, err := s.store.GetApp(ctx, ref)
 	if err != nil {
 		return store.Operation{}, false, err
@@ -400,8 +827,13 @@ func (s *Service) RebuildApp(ctx context.Context, ref model.AppRef, req RebuildA
 		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("app %s was not deployed from a Git repository", ref)}
 	}
 	gitSpec := *rec.Spec.Git
-	if strings.TrimSpace(req.Ref) != "" {
-		gitSpec.Ref = strings.TrimSpace(req.Ref)
+	trimmedRef := strings.TrimSpace(req.Ref)
+	if trimmedRef != "" {
+		gitSpec.Ref = trimmedRef
+	}
+	trimmedKH := strings.TrimSpace(req.GitKnownHosts)
+	if trimmedKH != "" {
+		gitSpec.KnownHosts = trimmedKH
 	}
 	specCopy := rec.Spec.Normalize()
 	rev := rec.Revision
@@ -413,15 +845,61 @@ func (s *Service) RebuildApp(ctx context.Context, ref model.AppRef, req RebuildA
 	if source == "" {
 		source = cmp.Or(rec.Source, model.AppSourceConsole)
 	}
-	return s.GitDeploy(ctx, GitDeployRequest{
+	prevGitURL := rec.Spec.Git.URL
+	prevSource := rec.Source
+	gitSecretHash := ""
+	if req.GitSecret != "" {
+		gitSecretHash = model.SecretValueHash(req.GitSecret)
+	}
+	rebuildHash := idempotencyRequestHash(struct {
+		Kind                    string          `json:"kind"`
+		Ref                     model.AppRef    `json:"app_ref"`
+		GitRef                  string          `json:"git_ref,omitempty"`
+		GitSecretHash           string          `json:"git_secret_hash,omitempty"`
+		GitKnownHosts           string          `json:"git_known_hosts,omitempty"`
+		Source                  model.AppSource `json:"source,omitempty"`
+		ExpectedClusterRevision *int64          `json:"expected_cluster_revision,omitempty"`
+		ExpectedAppRevision     *int64          `json:"expected_app_revision,omitempty"`
+	}{
+		Kind:                    "app.rebuild",
+		Ref:                     ref,
+		GitRef:                  trimmedRef,
+		GitSecretHash:           gitSecretHash,
+		GitKnownHosts:           trimmedKH,
+		Source:                  req.Source,
+		ExpectedClusterRevision: req.ExpectedClusterRevision,
+		ExpectedAppRevision:     req.ExpectedAppRevision,
+	})
+	return s.gitDeploy(ctx, GitDeployRequest{
 		Git:                     gitSpec,
 		GitSecret:               req.GitSecret,
+		GitKnownHosts:           gitSpec.KnownHosts,
 		Spec:                    &specCopy,
 		Source:                  source,
 		ExpectedClusterRevision: req.ExpectedClusterRevision,
 		ExpectedAppRevision:     expectedAppRev,
+		ExpectedExistingGitURL:  &prevGitURL,
+		ExpectedExistingSource:  &prevSource,
+		PlannedAction:           "update",
 		IdempotencyKey:          req.IdempotencyKey,
-	})
+	}, rebuildHash)
+}
+
+func (s *Server) handleAppGitPlan(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req GitDeployPlanRequest
+	if !decodeJSONBodyLimit(w, r, &req, maxAppRequestLen) {
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(gitPlanTimeout))
+	ctx, cancel := context.WithTimeout(r.Context(), gitPlanTimeout)
+	defer cancel()
+	plan, err := s.service.PlanGitDeploy(ctx, req)
+	if err != nil {
+		s.writeAppMutationError(w, r, "planning git deploy", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
 }
 
 func (s *Server) handleAppGitDeploy(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

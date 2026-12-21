@@ -183,8 +183,10 @@ func (b *Backend) RunBuildJob(ctx context.Context, spec model.BuildJobSpec, onLo
 		spec.RegistryEndpoint = defaultBuilderRegistryEndpoint()
 	}
 
-	if err := a.ensureBuildResources(ctx, spec); err != nil {
-		return model.BuildJobResult{}, err
+	if !spec.PlanOnly {
+		if err := a.ensureBuildResources(ctx, spec); err != nil {
+			return model.BuildJobResult{}, err
+		}
 	}
 
 	job, err := buildJobObject(spec)
@@ -290,7 +292,7 @@ func (a *api) ensureBuildResources(ctx context.Context, spec model.BuildJobSpec)
 		}
 	}
 
-	if spec.UseCache {
+	if spec.UseCache && !spec.PlanOnly {
 		_, err := a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Get(ctx, buildkitCachePVCName, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			sc := localStorageClass
@@ -429,14 +431,6 @@ func buildJobObject(spec model.BuildJobSpec) (*batchv1.Job, error) {
 		{Name: "out", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{
-			Name: "config",
-			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{Name: buildkitConfigName},
-				},
-			},
-		},
-		{
 			Name: "push-token",
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
@@ -446,20 +440,30 @@ func buildJobObject(spec model.BuildJobSpec) (*batchv1.Job, error) {
 			},
 		},
 	}
-	if spec.UseCache {
+	if !spec.PlanOnly {
 		volumes = append(volumes, corev1.Volume{
-			Name: "cache",
+			Name: "config",
 			VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-					ClaimName: buildkitCachePVCName,
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: buildkitConfigName},
 				},
 			},
 		})
-	} else {
-		volumes = append(volumes, corev1.Volume{
-			Name:         "cache",
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-		})
+		if spec.UseCache {
+			volumes = append(volumes, corev1.Volume{
+				Name: "cache",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+						ClaimName: buildkitCachePVCName,
+					},
+				},
+			})
+		} else {
+			volumes = append(volumes, corev1.Volume{
+				Name:         "cache",
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			})
+		}
 	}
 	if spec.Credentials != nil {
 		volumes = append(volumes, corev1.Volume{
@@ -578,11 +582,13 @@ echo "[git-clone] checked out commit $rev"
 		},
 	}
 
-	needsRailpack := spec.AppFileMode
-	for _, t := range spec.Targets {
-		if t.Mode == model.GitBuildRailpack {
-			needsRailpack = true
-			break
+	needsRailpack := !spec.PlanOnly && spec.AppFileMode
+	if !spec.PlanOnly {
+		for _, t := range spec.Targets {
+			if t.Mode == model.GitBuildRailpack {
+				needsRailpack = true
+				break
+			}
 		}
 	}
 	if needsRailpack {
@@ -685,30 +691,32 @@ while IFS='	' read -r idx mode ctx bfile repo; do
 done < /workspace/plan/targets.tsv
 `
 	memLimitQty := resource.MustParse(strconv.Itoa(spec.MemoryLimitMiB) + "Mi")
-	initContainers = append(initContainers, corev1.Container{
-		Name:    "buildkit",
-		Image:   bkImage,
-		Command: []string{"sh", "-c", bkScript},
-		Env: []corev1.EnvVar{
-			{Name: "BUILDKITD_FLAGS", Value: "--config /etc/buildkit/buildkitd.toml --oci-worker-no-process-sandbox"},
-			{Name: "GOMEMLIMIT", Value: goMem},
-			{Name: "GOGC", Value: "50"},
-			{Name: "TARGET_ARCH", Value: spec.Architecture},
-			{Name: "RAILPACK_FRONTEND", Value: rpFrontend},
-		},
-		SecurityContext: bkSC,
-		Resources: corev1.ResourceRequirements{
-			Limits: corev1.ResourceList{
-				corev1.ResourceMemory: memLimitQty,
+	if !spec.PlanOnly {
+		initContainers = append(initContainers, corev1.Container{
+			Name:    "buildkit",
+			Image:   bkImage,
+			Command: []string{"sh", "-c", bkScript},
+			Env: []corev1.EnvVar{
+				{Name: "BUILDKITD_FLAGS", Value: "--config /etc/buildkit/buildkitd.toml --oci-worker-no-process-sandbox"},
+				{Name: "GOMEMLIMIT", Value: goMem},
+				{Name: "GOGC", Value: "50"},
+				{Name: "TARGET_ARCH", Value: spec.Architecture},
+				{Name: "RAILPACK_FRONTEND", Value: rpFrontend},
 			},
-		},
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "workspace", MountPath: "/workspace", ReadOnly: true},
-			{Name: "out", MountPath: "/out"},
-			{Name: "cache", MountPath: "/home/user/.local/share/buildkit"},
-			{Name: "config", MountPath: "/etc/buildkit", ReadOnly: true},
-		},
-	})
+			SecurityContext: bkSC,
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceMemory: memLimitQty,
+				},
+			},
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "workspace", MountPath: "/workspace", ReadOnly: true},
+				{Name: "out", MountPath: "/out"},
+				{Name: "cache", MountPath: "/home/user/.local/share/buildkit"},
+				{Name: "config", MountPath: "/etc/buildkit", ReadOnly: true},
+			},
+		})
+	}
 
 	pushArgs := []string{
 		"build-push",
@@ -718,6 +726,9 @@ done < /workspace/plan/targets.tsv
 		"-token-file", "/run/push-token/token",
 		"-build-id", spec.BuildID,
 		"-arch", spec.Architecture,
+	}
+	if spec.PlanOnly {
+		pushArgs = append(pushArgs, "-plan-only")
 	}
 
 	nodeSel := map[string]string{}

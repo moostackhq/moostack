@@ -494,7 +494,7 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 			return causeIfEnded(ctx, err)
 		}
 	}
-	nodeIPs, err := a.nodeAddresses(ctx, model.Node{}, "")
+	nodeIPs, err := a.nodeAddressesWithPending(ctx, b.effectivePendingNodes(ctx, model.Node{}, ""), "")
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}

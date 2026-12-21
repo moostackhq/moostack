@@ -109,6 +109,7 @@ func runBuildPushCmd(ctx context.Context, args []string, stdout io.Writer) error
 	tokenFile := flags.String("token-file", "", "path to file containing build push token")
 	buildID := flags.String("build-id", "", "build identifier")
 	arch := flags.String("arch", "", "target architecture")
+	planOnly := flags.Bool("plan-only", false, "report parsed plan metadata without pushing built images")
 	if help, err := parse(flags, args, stdout); help || err != nil {
 		return err
 	}
@@ -122,6 +123,7 @@ func runBuildPushCmd(ctx context.Context, args []string, stdout io.Writer) error
 		TokenFile: *tokenFile,
 		BuildID:   *buildID,
 		Arch:      *arch,
+		PlanOnly:  *planOnly,
 		Stdout:    stdout,
 	})
 }

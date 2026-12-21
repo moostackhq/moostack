@@ -51,6 +51,9 @@
 <label class="form-control"><span class="label-text mb-1">Access token or SSH private key (stored in cluster secret; never shown again)</span>
 <textarea name="git_secret" rows="3" autocomplete="off" class="textarea textarea-bordered w-full font-mono text-sm" placeholder="ghp_... or -----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
 </label>
+<label class="form-control"><span class="label-text mb-1">SSH known_hosts (optional, recommended for SSH repositories)</span>
+<textarea name="git_known_hosts" rows="2" autocomplete="off" class="textarea textarea-bordered w-full font-mono text-sm" placeholder="github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5...">{{.Form.GitKnownHosts}}</textarea>
+</label>
 </fieldset>
 
 <fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-3">

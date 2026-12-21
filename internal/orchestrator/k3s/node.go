@@ -682,17 +682,19 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	reconciled := false
 	if !n.ControlPlane {
 		reconciled = true
-		if err := a.reconcileAppNetworkPolicies(ctx, n, ""); err != nil {
+		pendingWithNew := b.effectivePendingNodes(ctx, n, "")
+		if err := a.reconcileAppNetworkPoliciesWithPending(ctx, pendingWithNew, ""); err != nil {
 			if ctx.Err() == nil {
 				err = leftError{err}
 			}
 			undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 			defer cancel()
-			if uerr := a.reconcileAppNetworkPolicies(undo, model.Node{}, n.Name); uerr != nil {
+			if uerr := a.reconcileAppNetworkPoliciesWithPending(undo, b.effectivePendingNodes(undo, model.Node{}, n.Name), n.Name); uerr != nil {
 				err = errors.Join(err, leftError{uerr})
 			}
 			return err
 		}
+		b.setPendingNodes(pendingWithNew, "")
 	}
 
 	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, c, at, token), tell)
@@ -734,11 +736,15 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 			}
 		}
 		if reconciled {
-			if uerr := a.reconcileAppNetworkPolicies(undo, model.Node{}, n.Name); uerr != nil {
+			b.prunePendingNode(n.Name)
+			if uerr := a.reconcileAppNetworkPoliciesWithPending(undo, b.effectivePendingNodes(undo, model.Node{}, n.Name), n.Name); uerr != nil {
 				err = errors.Join(err, leftError{uerr})
 			}
 		}
 		return err
+	}
+	if !n.ControlPlane {
+		b.prunePendingNode(n.Name)
 	}
 	if n.ControlPlane {
 		b.mu.Lock()
@@ -949,7 +955,7 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 	if _, err := b.reconcileCertificates(ctx, a, acme, model.Node{}, name); err != nil {
 		return err
 	}
-	if err := a.reconcileAppNetworkPolicies(ctx, model.Node{}, name); err != nil {
+	if err := a.reconcileAppNetworkPoliciesWithPending(ctx, b.effectivePendingNodes(ctx, model.Node{}, name), name); err != nil {
 		return err
 	}
 	if there {
@@ -958,6 +964,7 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 			return fmt.Errorf("deleting node %s: %w", name, err)
 		}
 	}
+	b.prunePendingNode(name)
 	return nil
 }
 

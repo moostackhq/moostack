@@ -24,6 +24,7 @@ type gitFormValues struct {
 	GitDockerfile   string
 	GitAuthKind     string
 	GitAuthUser     string
+	GitKnownHosts   string
 	GitUseCache     bool
 	Project         string
 	Environment     string
@@ -141,6 +142,7 @@ func (c *Console) handleAppGitNew(w http.ResponseWriter, r *http.Request) {
 		BuildFile:    form.GitDockerfile,
 		AuthKind:     model.GitAuthKind(form.GitAuthKind),
 		AuthUsername: form.GitAuthUser,
+		KnownHosts:   form.GitKnownHosts,
 		UseCache:     &useCache,
 	}
 	if gitSpec.AuthKind != model.GitAuthNone {
@@ -226,6 +228,7 @@ func (c *Console) handleAppGitNew(w http.ResponseWriter, r *http.Request) {
 	op, err := c.gitBuilder.GitDeploy(ctx, GitDeployInput{
 		Git:             gitSpec,
 		GitSecret:       r.FormValue("git_secret"),
+		GitKnownHosts:   form.GitKnownHosts,
 		Spec:            specPtr,
 		ClusterRevision: &clusterRev,
 		Secrets:         secrets,
@@ -294,6 +297,7 @@ func parseGitFormValues(r *http.Request) (gitFormValues, error) {
 		GitDockerfile:   strings.TrimSpace(r.FormValue("git_dockerfile")),
 		GitAuthKind:     strings.TrimSpace(r.FormValue("git_auth_kind")),
 		GitAuthUser:     strings.TrimSpace(r.FormValue("git_auth_user")),
+		GitKnownHosts:   strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(r.FormValue("git_known_hosts"), "\r\n", "\n"), "\r", "\n")),
 		GitUseCache:     r.FormValue("git_use_cache") != "",
 		Project:         strings.TrimSpace(r.FormValue("project")),
 		Environment:     strings.TrimSpace(r.FormValue("environment")),

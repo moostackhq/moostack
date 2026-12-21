@@ -117,10 +117,15 @@ func (m *consoleAppManager) SubscribeOperation(ctx context.Context, id string, a
 	return m.svc.SubscribeOperation(ctx, id, afterSeq)
 }
 
+func (m *consoleAppManager) ListRecentOperationEvents(ctx context.Context, id, eventType string, limit int) ([]store.OperationEvent, error) {
+	return m.svc.ListRecentOperationEvents(ctx, id, eventType, limit)
+}
+
 func (m *consoleAppManager) GitDeploy(ctx context.Context, in console.GitDeployInput) (store.Operation, error) {
 	op, _, err := m.svc.GitDeploy(ctx, GitDeployRequest{
 		Git:                     in.Git,
 		GitSecret:               in.GitSecret,
+		GitKnownHosts:           in.GitKnownHosts,
 		Spec:                    in.Spec,
 		Source:                  model.AppSourceConsole,
 		ExpectedClusterRevision: in.ClusterRevision,

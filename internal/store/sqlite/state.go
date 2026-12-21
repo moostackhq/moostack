@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -298,48 +300,122 @@ func validateNodeRecord(node store.NodeRecord) error {
 		return fmt.Errorf("node %q: memory_mib cannot be negative", node.Name)
 	}
 	switch node.Status {
-	case store.NodeStatusActive, store.NodeStatusPendingUninstall:
+	case store.NodeStatusActive, store.NodeStatusPendingUninstall, store.NodeStatusUninstalling:
 	default:
 		return fmt.Errorf("node %q: unsupported status %q", node.Name, node.Status)
 	}
 	return nil
 }
 
-func (s *Store) UpsertNode(ctx context.Context, node store.NodeRecord) error {
+const nodeColumns = `name, control_plane, target, host_key, private_address, interface, public_address, architecture, memory_mib, status, uninstall_token, created_at, updated_at`
+
+func upsertNodeTx(ctx context.Context, tx *sql.Tx, node store.NodeRecord, now time.Time) error {
 	if err := validateNodeRecord(node); err != nil {
 		return err
 	}
-	now := node.UpdatedAt
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	now = now.UTC()
 	created := node.CreatedAt
 	if created.IsZero() {
 		created = now
 	}
+	created = created.UTC()
 	cpInt := 0
 	if node.ControlPlane {
 		cpInt = 1
 	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO nodes (`+nodeColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			control_plane = excluded.control_plane,
+			target = excluded.target,
+			host_key = excluded.host_key,
+			private_address = excluded.private_address,
+			interface = excluded.interface,
+			public_address = excluded.public_address,
+			architecture = excluded.architecture,
+			memory_mib = excluded.memory_mib,
+			status = excluded.status,
+			uninstall_token = excluded.uninstall_token,
+			updated_at = excluded.updated_at
+	`, node.Name, cpInt, node.Target, node.HostKey, node.PrivateAddress, node.Interface,
+		node.PublicAddress, node.Architecture, node.MemoryMiB, string(node.Status),
+		node.UninstallToken, formatTime(created), formatTime(now))
+	return err
+}
+
+func bumpClusterRevisionTx(ctx context.Context, tx *sql.Tx, initCluster *store.ClusterRecord, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	var curRev int64
+	err := tx.QueryRowContext(ctx, `SELECT cluster_revision FROM cluster_state WHERE id = 1`).Scan(&curRev)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		var rec store.ClusterRecord
+		if initCluster != nil {
+			rec = *initCluster
+		}
+		if rec.Source != "" && !rec.Source.Valid() {
+			return 0, fmt.Errorf("invalid cluster source %q", rec.Source)
+		}
+		engineBytes, err := json.Marshal(rec.Engine)
+		if err != nil {
+			return 0, fmt.Errorf("encoding cluster engine: %w", err)
+		}
+		compMap := rec.Components
+		if compMap == nil {
+			compMap = map[string]string{}
+		}
+		compBytes, err := json.Marshal(compMap)
+		if err != nil {
+			return 0, fmt.Errorf("encoding cluster components: %w", err)
+		}
+		featuresBytes, err := json.Marshal(rec.Features)
+		if err != nil {
+			return 0, fmt.Errorf("encoding cluster features: %w", err)
+		}
+		storageBytes, err := json.Marshal(rec.Storage)
+		if err != nil {
+			return 0, fmt.Errorf("encoding cluster storage: %w", err)
+		}
+		acmeBytes, err := json.Marshal(rec.ACME)
+		if err != nil {
+			return 0, fmt.Errorf("encoding cluster acme: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO cluster_state (id, ref, engine_json, components_json, features_json, storage_json, acme_json, domain, source, cluster_revision, updated_at)
+			VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+		`, rec.Ref, string(engineBytes), string(compBytes), string(featuresBytes), string(storageBytes), string(acmeBytes), rec.Domain, string(rec.Source), formatTime(now)); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	case err != nil:
+		return 0, err
+	default:
+		nextRev := curRev + 1
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE cluster_state
+			SET cluster_revision = ?, updated_at = ?
+			WHERE id = 1 AND cluster_revision = ?
+		`, nextRev, formatTime(now), curRev); err != nil {
+			return 0, err
+		}
+		return nextRev, nil
+	}
+}
+
+func (s *Store) UpsertNode(ctx context.Context, node store.NodeRecord) error {
+	now := node.UpdatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO nodes (name, control_plane, target, host_key, private_address, interface, public_address, architecture, memory_mib, status, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(name) DO UPDATE SET
-				control_plane = excluded.control_plane,
-				target = excluded.target,
-				host_key = excluded.host_key,
-				private_address = excluded.private_address,
-				interface = excluded.interface,
-				public_address = excluded.public_address,
-				architecture = excluded.architecture,
-				memory_mib = excluded.memory_mib,
-				status = excluded.status,
-				updated_at = excluded.updated_at
-		`, node.Name, cpInt, node.Target, node.HostKey, node.PrivateAddress, node.Interface,
-			node.PublicAddress, node.Architecture, node.MemoryMiB, string(node.Status),
-			formatTime(created), formatTime(now))
-		return err
+		return upsertNodeTx(ctx, tx, node, now)
 	})
 }
 
@@ -354,7 +430,7 @@ func scanNode(row scanner) (store.NodeRecord, error) {
 	if err := row.Scan(
 		&n.Name, &cpInt, &n.Target, &n.HostKey, &n.PrivateAddress,
 		&n.Interface, &n.PublicAddress, &n.Architecture, &n.MemoryMiB,
-		&statusRaw, &createdRaw, &updatedRaw,
+		&statusRaw, &n.UninstallToken, &createdRaw, &updatedRaw,
 	); err != nil {
 		return store.NodeRecord{}, err
 	}
@@ -372,7 +448,7 @@ func scanNode(row scanner) (store.NodeRecord, error) {
 
 func (s *Store) GetNode(ctx context.Context, name string) (store.NodeRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT name, control_plane, target, host_key, private_address, interface, public_address, architecture, memory_mib, status, created_at, updated_at
+		SELECT `+nodeColumns+`
 		FROM nodes
 		WHERE name = ?
 	`, name)
@@ -385,7 +461,7 @@ func (s *Store) GetNode(ctx context.Context, name string) (store.NodeRecord, err
 
 func (s *Store) ListNodes(ctx context.Context) ([]store.NodeRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT name, control_plane, target, host_key, private_address, interface, public_address, architecture, memory_mib, status, created_at, updated_at
+		SELECT `+nodeColumns+`
 		FROM nodes
 		ORDER BY control_plane DESC, name ASC
 	`)
@@ -421,6 +497,220 @@ func (s *Store) DeleteNode(ctx context.Context, name string) error {
 	})
 }
 
+func (s *Store) FinalizeNodeJoin(ctx context.Context, node store.NodeRecord, tok store.JoinTokenRecord, initCluster *store.ClusterRecord, now time.Time) (int64, error) {
+	if err := validateNodeRecord(node); err != nil {
+		return 0, err
+	}
+	if err := validateJoinToken(tok); err != nil {
+		return 0, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	var nextRev int64
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		var curStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM join_tokens WHERE id = ?`, tok.ID).Scan(&curStatus); errors.Is(err, sql.ErrNoRows) {
+			return store.ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if store.JoinTokenStatus(curStatus).Terminal() {
+			return fmt.Errorf("%w: join token %s is already %s", store.ErrConflict, tok.ID, curStatus)
+		}
+		if err := upsertNodeTx(ctx, tx, node, now); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE join_tokens
+			SET node_name = ?, private_address = ?, public_address = ?, interface = ?,
+				architecture = ?, memory_mib = ?, target = ?, host_key = ?,
+				status = ?, error = ?, bundle_fetched_at = ?, expires_at = ?,
+				used_at = ?, revoked_at = ?
+			WHERE id = ? AND status NOT IN ('used', 'revoked', 'failed', 'expired')
+		`, tok.NodeName, tok.PrivateAddress, tok.PublicAddress, tok.Interface,
+			tok.Architecture, tok.MemoryMiB, tok.Target, tok.HostKey,
+			string(tok.Status), tok.Error, formatOptTime(tok.BundleFetchedAt),
+			formatTime(tok.ExpiresAt), formatOptTime(tok.UsedAt), formatOptTime(tok.RevokedAt),
+			tok.ID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return fmt.Errorf("%w: join token %s became terminal concurrently", store.ErrConflict, tok.ID)
+		}
+		rev, err := bumpClusterRevisionTx(ctx, tx, initCluster, now)
+		if err != nil {
+			return err
+		}
+		nextRev = rev
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return nextRev, nil
+}
+
+func (s *Store) TransitionNodeStatusAndBumpRevision(ctx context.Context, name string, fromStatuses []store.NodeStatus, toStatus store.NodeStatus, uninstallToken string, fallbackInsert *store.NodeRecord, initCluster *store.ClusterRecord, now time.Time) (store.NodeRecord, int64, error) {
+	if strings.TrimSpace(name) == "" {
+		return store.NodeRecord{}, 0, errors.New("node name is required")
+	}
+	switch toStatus {
+	case store.NodeStatusActive, store.NodeStatusPendingUninstall, store.NodeStatusUninstalling:
+	default:
+		return store.NodeRecord{}, 0, fmt.Errorf("node %q: unsupported status %q", name, toStatus)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	var (
+		out     store.NodeRecord
+		nextRev int64
+	)
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM nodes WHERE name = ?`, name)
+		existing, err := scanNode(row)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if fallbackInsert == nil {
+				return store.ErrNotFound
+			}
+			ins := *fallbackInsert
+			ins.Name = name
+			ins.Status = toStatus
+			ins.UninstallToken = uninstallToken
+			ins.UpdatedAt = now
+			if ins.CreatedAt.IsZero() {
+				ins.CreatedAt = now
+			}
+			if err := upsertNodeTx(ctx, tx, ins, now); err != nil {
+				return err
+			}
+			out = ins
+		case err != nil:
+			return err
+		default:
+			if len(fromStatuses) > 0 && !slices.Contains(fromStatuses, existing.Status) {
+				return fmt.Errorf("%w: node %s is %s", store.ErrConflict, name, existing.Status)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE nodes
+				SET status = ?, uninstall_token = ?, updated_at = ?
+				WHERE name = ?
+			`, string(toStatus), uninstallToken, formatTime(now), name); err != nil {
+				return err
+			}
+			existing.Status = toStatus
+			existing.UninstallToken = uninstallToken
+			existing.UpdatedAt = now
+			out = existing
+		}
+		rev, err := bumpClusterRevisionTx(ctx, tx, initCluster, now)
+		if err != nil {
+			return err
+		}
+		nextRev = rev
+		return nil
+	})
+	if err != nil {
+		return store.NodeRecord{}, 0, err
+	}
+	return out, nextRev, nil
+}
+
+func (s *Store) SyncNodeSSHAndBumpRevision(ctx context.Context, name, target, hostKey string, fallbackInsert *store.NodeRecord, initCluster *store.ClusterRecord, now time.Time) (store.NodeRecord, int64, error) {
+	if strings.TrimSpace(name) == "" {
+		return store.NodeRecord{}, 0, errors.New("node name is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	var (
+		out     store.NodeRecord
+		nextRev int64
+	)
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM nodes WHERE name = ?`, name)
+		existing, err := scanNode(row)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if fallbackInsert == nil {
+				return store.ErrNotFound
+			}
+			ins := *fallbackInsert
+			ins.Name = name
+			ins.Target = target
+			ins.HostKey = hostKey
+			ins.UpdatedAt = now
+			if ins.CreatedAt.IsZero() {
+				ins.CreatedAt = now
+			}
+			if err := upsertNodeTx(ctx, tx, ins, now); err != nil {
+				return err
+			}
+			out = ins
+		case err != nil:
+			return err
+		default:
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE nodes
+				SET target = ?, host_key = ?, updated_at = ?
+				WHERE name = ?
+			`, target, hostKey, formatTime(now), name); err != nil {
+				return err
+			}
+			existing.Target = target
+			existing.HostKey = hostKey
+			existing.UpdatedAt = now
+			out = existing
+		}
+		rev, err := bumpClusterRevisionTx(ctx, tx, initCluster, now)
+		if err != nil {
+			return err
+		}
+		nextRev = rev
+		return nil
+	})
+	if err != nil {
+		return store.NodeRecord{}, 0, err
+	}
+	return out, nextRev, nil
+}
+
+func (s *Store) DeleteNodeAndBumpRevision(ctx context.Context, name string, initCluster *store.ClusterRecord, now time.Time) (int64, error) {
+	if strings.TrimSpace(name) == "" {
+		return 0, errors.New("node name is required")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	var nextRev int64
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE name = ?`, name); err != nil {
+			return err
+		}
+		rev, err := bumpClusterRevisionTx(ctx, tx, initCluster, now)
+		if err != nil {
+			return err
+		}
+		nextRev = rev
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return nextRev, nil
+}
+
+const operationColumns = `id, idempotency_key, kind, target, request_hash, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at`
+
 func scanOperation(row scanner) (store.Operation, error) {
 	var (
 		op          store.Operation
@@ -432,7 +722,7 @@ func scanOperation(row scanner) (store.Operation, error) {
 		finishedRaw sql.NullString
 	)
 	if err := row.Scan(
-		&op.ID, &idem, &op.Kind, &statusRaw, &op.BootID, &op.ClusterRevision, &op.AppRevision,
+		&op.ID, &idem, &op.Kind, &op.Target, &op.RequestHash, &statusRaw, &op.BootID, &op.ClusterRevision, &op.AppRevision,
 		&stagesRaw, &op.Error, &createdRaw, &updatedRaw, &finishedRaw,
 	); err != nil {
 		return store.Operation{}, err
@@ -461,7 +751,7 @@ func scanOperation(row scanner) (store.Operation, error) {
 
 func queryOperationByIdempotencyKeyTx(ctx context.Context, tx *sql.Tx, key string) (store.Operation, bool, error) {
 	row := tx.QueryRowContext(ctx, `
-		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at
+		SELECT `+operationColumns+`
 		FROM operations
 		WHERE idempotency_key = ?
 	`, key)
@@ -506,6 +796,12 @@ func (s *Store) StartOperation(ctx context.Context, params store.StartOperationP
 				if existing.Kind != params.Kind {
 					return fmt.Errorf("%w: existing kind %q, requested %q", store.ErrIdempotencyConflict, existing.Kind, params.Kind)
 				}
+				if existing.Target != params.Target {
+					return fmt.Errorf("%w: different target", store.ErrIdempotencyConflict)
+				}
+				if existing.RequestHash != params.RequestHash {
+					return fmt.Errorf("%w: different request payload", store.ErrIdempotencyConflict)
+				}
 				out = store.StartOperationResult{
 					Operation:    existing,
 					Deduplicated: true,
@@ -525,6 +821,17 @@ func (s *Store) StartOperation(ctx context.Context, params store.StartOperationP
 
 		var curAppRev int64
 		if params.AppRef != nil {
+			var pendingIntentOp string
+			intentErr := tx.QueryRowContext(ctx, `
+				SELECT operation_id
+				FROM app_intents
+				WHERE project = ? AND environment = ? AND name = ?
+			`, params.AppRef.Project, params.AppRef.Environment, params.AppRef.Name).Scan(&pendingIntentOp)
+			if intentErr == nil {
+				return fmt.Errorf("%w: incomplete deployment %s must be reconciled first", store.ErrAppRevisionMismatch, pendingIntentOp)
+			} else if !errors.Is(intentErr, sql.ErrNoRows) {
+				return intentErr
+			}
 			appRevErr := tx.QueryRowContext(ctx, `
 				SELECT app_revision
 				FROM apps
@@ -590,11 +897,13 @@ func (s *Store) StartOperation(ctx context.Context, params store.StartOperationP
 		}
 
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO operation_lock (id, operation_id, boot_id, acquired_at, expires_at)
-			VALUES (1, ?, ?, ?, ?)
+			INSERT INTO operation_lock (id, operation_id, boot_id, durable, owner_token, acquired_at, expires_at)
+			VALUES (1, ?, ?, 0, '', ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				operation_id = excluded.operation_id,
 				boot_id = excluded.boot_id,
+				durable = 0,
+				owner_token = '',
 				acquired_at = excluded.acquired_at,
 				expires_at = excluded.expires_at
 		`, params.ID, params.BootID, formatTime(now), formatTime(expiresAt)); err != nil {
@@ -606,9 +915,9 @@ func (s *Store) StartOperation(ctx context.Context, params store.StartOperationP
 			idemVal = sql.NullString{String: params.IdempotencyKey, Valid: true}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO operations (id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '', ?, ?, NULL)
-		`, params.ID, idemVal, params.Kind, string(store.OpRunning), params.BootID, curRev, curAppRev, formatTime(now), formatTime(now)); err != nil {
+			INSERT INTO operations (`+operationColumns+`)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '', ?, ?, NULL)
+		`, params.ID, idemVal, params.Kind, params.Target, params.RequestHash, string(store.OpRunning), params.BootID, curRev, curAppRev, formatTime(now), formatTime(now)); err != nil {
 			if isUniqueConstraintErr(err) {
 				return store.ErrAlreadyExists
 			}
@@ -620,6 +929,8 @@ func (s *Store) StartOperation(ctx context.Context, params store.StartOperationP
 				ID:              params.ID,
 				IdempotencyKey:  params.IdempotencyKey,
 				Kind:            params.Kind,
+				Target:          params.Target,
+				RequestHash:     params.RequestHash,
 				Status:          store.OpRunning,
 				BootID:          params.BootID,
 				ClusterRevision: curRev,
@@ -655,16 +966,17 @@ func (s *Store) RenewOperationLock(ctx context.Context, opID, bootID string, now
 	var lock store.OperationLock
 	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
 		var (
-			curOpID  string
-			curBoot  string
-			acqRaw   string
-			expRaw   string
+			curOpID    string
+			curBoot    string
+			durableInt int
+			acqRaw     string
+			expRaw     string
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT operation_id, boot_id, acquired_at, expires_at
+			SELECT operation_id, boot_id, durable, acquired_at, expires_at
 			FROM operation_lock
 			WHERE id = 1
-		`).Scan(&curOpID, &curBoot, &acqRaw, &expRaw)
+		`).Scan(&curOpID, &curBoot, &durableInt, &acqRaw, &expRaw)
 		if errors.Is(err, sql.ErrNoRows) {
 			return store.ErrLockNotOwned
 		}
@@ -675,14 +987,14 @@ func (s *Store) RenewOperationLock(ctx context.Context, opID, bootID string, now
 		if err != nil {
 			return err
 		}
-		if curOpID != opID || curBoot != bootID || !curExp.After(now) {
+		if durableInt != 0 || curOpID != opID || curBoot != bootID || !curExp.After(now) {
 			return store.ErrLockNotOwned
 		}
 		if newExp.After(curExp) {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE operation_lock
 				SET expires_at = ?
-				WHERE id = 1 AND operation_id = ? AND boot_id = ?
+				WHERE id = 1 AND operation_id = ? AND boot_id = ? AND durable = 0
 			`, formatTime(newExp), opID, bootID); err != nil {
 				return err
 			}
@@ -711,29 +1023,319 @@ func (s *Store) ReleaseOperationLock(ctx context.Context, opID, bootID string) e
 	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			DELETE FROM operation_lock
-			WHERE id = 1 AND operation_id = ? AND boot_id = ?
+			WHERE id = 1 AND operation_id = ? AND boot_id = ? AND durable = 0
 		`, opID, bootID)
 		return err
 	})
 }
 
-func (s *Store) GetOperationLock(ctx context.Context) (store.OperationLock, error) {
+func (s *Store) AcquireDurableLock(ctx context.Context, opID, kind, bootID, ownerToken string, now time.Time, leaseTTL time.Duration) (store.OperationLock, string, error) {
+	if opID == "" {
+		return store.OperationLock{}, "", errors.New("operation id is required")
+	}
+	if kind == "" {
+		return store.OperationLock{}, "", errors.New("operation kind is required")
+	}
+	if bootID == "" {
+		return store.OperationLock{}, "", errors.New("boot_id is required")
+	}
+	if ownerToken == "" {
+		return store.OperationLock{}, "", errors.New("owner token is required")
+	}
+	if leaseTTL <= 0 {
+		return store.OperationLock{}, "", errors.New("lease TTL must be positive")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	expiresAt := now.Add(leaseTTL)
 	var (
-		lock   store.OperationLock
-		acqRaw string
-		expRaw string
+		lock            store.OperationLock
+		interruptedOpID string
+	)
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		var (
+			heldOpID   string
+			heldExpRaw string
+		)
+		lockErr := tx.QueryRowContext(ctx, `
+			SELECT operation_id, expires_at
+			FROM operation_lock
+			WHERE id = 1
+		`).Scan(&heldOpID, &heldExpRaw)
+		switch {
+		case lockErr == nil:
+			heldExp, err := parseTime(heldExpRaw)
+			if err != nil {
+				return err
+			}
+			if heldExp.After(now) {
+				return fmt.Errorf("%w by operation %s (expires %s)", store.ErrLockHeld, heldOpID, formatTime(heldExp))
+			}
+			const expiredMsg = "operation lock lease expired"
+			ts := formatTime(now)
+			res, err := tx.ExecContext(ctx, `
+				UPDATE operations
+				SET status = ?, error = ?, updated_at = ?, finished_at = ?
+				WHERE id = ? AND status = ?
+			`, string(store.OpInterrupted), expiredMsg, ts, ts, heldOpID, string(store.OpRunning))
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				interruptedOpID = heldOpID
+				payloadBytes, _ := json.Marshal(map[string]string{
+					"status": string(store.OpInterrupted),
+					"error":  expiredMsg,
+				})
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO operation_events (operation_id, event_type, payload_json, created_at)
+					VALUES (?, 'interrupted', ?, ?)
+				`, heldOpID, string(payloadBytes), ts); err != nil {
+					return err
+				}
+			}
+		case !errors.Is(lockErr, sql.ErrNoRows):
+			return lockErr
+		}
+
+		var curRev int64
+		if revErr := tx.QueryRowContext(ctx, `SELECT cluster_revision FROM cluster_state WHERE id = 1`).Scan(&curRev); revErr != nil && !errors.Is(revErr, sql.ErrNoRows) {
+			return revErr
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO operation_lock (id, operation_id, boot_id, durable, owner_token, acquired_at, expires_at)
+			VALUES (1, ?, ?, 1, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				operation_id = excluded.operation_id,
+				boot_id = excluded.boot_id,
+				durable = 1,
+				owner_token = excluded.owner_token,
+				acquired_at = excluded.acquired_at,
+				expires_at = excluded.expires_at
+		`, opID, bootID, ownerToken, formatTime(now), formatTime(expiresAt)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO operations (`+operationColumns+`)
+			VALUES (?, NULL, ?, '', '', ?, ?, ?, 0, '[]', '', ?, ?, NULL)
+		`, opID, kind, string(store.OpRunning), bootID, curRev, formatTime(now), formatTime(now)); err != nil {
+			if isUniqueConstraintErr(err) {
+				return store.ErrAlreadyExists
+			}
+			return err
+		}
+		lock = store.OperationLock{
+			OperationID: opID,
+			BootID:      bootID,
+			Durable:     true,
+			OwnerToken:  ownerToken,
+			AcquiredAt:  now,
+			ExpiresAt:   expiresAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return store.OperationLock{}, "", err
+	}
+	return lock, interruptedOpID, nil
+}
+
+func (s *Store) RenewDurableLock(ctx context.Context, opID, ownerToken string, now time.Time, leaseTTL time.Duration) (store.OperationLock, error) {
+	if leaseTTL <= 0 {
+		return store.OperationLock{}, errors.New("lease TTL must be positive")
+	}
+	if opID == "" || ownerToken == "" {
+		return store.OperationLock{}, store.ErrLockNotOwned
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	newExp := now.Add(leaseTTL)
+	var lock store.OperationLock
+	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		var (
+			curOpID    string
+			curBoot    string
+			durableInt int
+			curToken   string
+			acqRaw     string
+			expRaw     string
+		)
+		err := tx.QueryRowContext(ctx, `
+			SELECT operation_id, boot_id, durable, owner_token, acquired_at, expires_at
+			FROM operation_lock
+			WHERE id = 1
+		`).Scan(&curOpID, &curBoot, &durableInt, &curToken, &acqRaw, &expRaw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrLockNotOwned
+		}
+		if err != nil {
+			return err
+		}
+		curExp, err := parseTime(expRaw)
+		if err != nil {
+			return err
+		}
+		if durableInt != 1 || curOpID != opID || subtle.ConstantTimeCompare([]byte(curToken), []byte(ownerToken)) != 1 || !curExp.After(now) {
+			return store.ErrLockNotOwned
+		}
+		if newExp.After(curExp) {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE operation_lock
+				SET expires_at = ?
+				WHERE id = 1 AND operation_id = ? AND durable = 1
+			`, formatTime(newExp), opID); err != nil {
+				return err
+			}
+		} else {
+			newExp = curExp
+		}
+		acq, err := parseTime(acqRaw)
+		if err != nil {
+			return err
+		}
+		lock = store.OperationLock{
+			OperationID: curOpID,
+			BootID:      curBoot,
+			Durable:     true,
+			OwnerToken:  curToken,
+			AcquiredAt:  acq,
+			ExpiresAt:   newExp,
+		}
+		return nil
+	})
+	if err != nil {
+		return store.OperationLock{}, err
+	}
+	return lock, nil
+}
+
+func (s *Store) VerifyDurableLock(ctx context.Context, opID, ownerToken string, now time.Time) (store.OperationLock, error) {
+	if opID == "" || ownerToken == "" {
+		return store.OperationLock{}, store.ErrLockNotOwned
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	var (
+		lock       store.OperationLock
+		durableInt int
+		acqRaw     string
+		expRaw     string
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT operation_id, boot_id, acquired_at, expires_at
+		SELECT operation_id, boot_id, durable, owner_token, acquired_at, expires_at
 		FROM operation_lock
 		WHERE id = 1
-	`).Scan(&lock.OperationID, &lock.BootID, &acqRaw, &expRaw)
+	`).Scan(&lock.OperationID, &lock.BootID, &durableInt, &lock.OwnerToken, &acqRaw, &expRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.OperationLock{}, store.ErrLockNotOwned
+	}
+	if err != nil {
+		return store.OperationLock{}, err
+	}
+	if lock.AcquiredAt, err = parseTime(acqRaw); err != nil {
+		return store.OperationLock{}, err
+	}
+	if lock.ExpiresAt, err = parseTime(expRaw); err != nil {
+		return store.OperationLock{}, err
+	}
+	lock.Durable = durableInt != 0
+	if !lock.Durable || lock.OperationID != opID || subtle.ConstantTimeCompare([]byte(lock.OwnerToken), []byte(ownerToken)) != 1 || !lock.ExpiresAt.After(now) {
+		return store.OperationLock{}, store.ErrLockNotOwned
+	}
+	return lock, nil
+}
+
+func (s *Store) FinishDurableLock(ctx context.Context, opID, ownerToken string, status store.OperationStatus, opErr string, now time.Time) error {
+	if !status.Terminal() {
+		return fmt.Errorf("status %q is not terminal", status)
+	}
+	if opID == "" || ownerToken == "" {
+		return store.ErrLockNotOwned
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+	ts := formatTime(now)
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"status": string(status),
+		"error":  opErr,
+	})
+	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		var (
+			curOpID    string
+			durableInt int
+			curToken   string
+		)
+		err := tx.QueryRowContext(ctx, `
+			SELECT operation_id, durable, owner_token
+			FROM operation_lock
+			WHERE id = 1
+		`).Scan(&curOpID, &durableInt, &curToken)
+		if errors.Is(err, sql.ErrNoRows) {
+			return store.ErrLockNotOwned
+		}
+		if err != nil {
+			return err
+		}
+		if durableInt != 1 || curOpID != opID || subtle.ConstantTimeCompare([]byte(curToken), []byte(ownerToken)) != 1 {
+			return store.ErrLockNotOwned
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM operation_lock
+			WHERE id = 1 AND operation_id = ? AND durable = 1
+		`, opID); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `
+			UPDATE operations
+			SET status = ?, error = ?, updated_at = ?, finished_at = ?
+			WHERE id = ? AND status = ?
+		`, string(status), opErr, ts, ts, opID, string(store.OpRunning))
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n > 0 {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO operation_events (operation_id, event_type, payload_json, created_at)
+				VALUES (?, ?, ?, ?)
+			`, opID, terminalEventType(status), string(payloadBytes), ts); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) GetOperationLock(ctx context.Context) (store.OperationLock, error) {
+	var (
+		lock       store.OperationLock
+		durableInt int
+		acqRaw     string
+		expRaw     string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT operation_id, boot_id, durable, owner_token, acquired_at, expires_at
+		FROM operation_lock
+		WHERE id = 1
+	`).Scan(&lock.OperationID, &lock.BootID, &durableInt, &lock.OwnerToken, &acqRaw, &expRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.OperationLock{}, store.ErrNotFound
 	}
 	if err != nil {
 		return store.OperationLock{}, err
 	}
+	lock.Durable = durableInt != 0
 	if lock.AcquiredAt, err = parseTime(acqRaw); err != nil {
 		return store.OperationLock{}, err
 	}
@@ -745,7 +1347,7 @@ func (s *Store) GetOperationLock(ctx context.Context) (store.OperationLock, erro
 
 func (s *Store) GetOperation(ctx context.Context, id string) (store.Operation, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at
+		SELECT `+operationColumns+`
 		FROM operations
 		WHERE id = ?
 	`, id)
@@ -758,7 +1360,7 @@ func (s *Store) GetOperation(ctx context.Context, id string) (store.Operation, e
 
 func (s *Store) GetOperationByIdempotencyKey(ctx context.Context, key string) (store.Operation, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at
+		SELECT `+operationColumns+`
 		FROM operations
 		WHERE idempotency_key = ?
 	`, key)
@@ -774,7 +1376,7 @@ func (s *Store) ListOperations(ctx context.Context, limit int) ([]store.Operatio
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, idempotency_key, kind, status, boot_id, cluster_revision, app_revision, stages_json, error, created_at, updated_at, finished_at
+		SELECT `+operationColumns+`
 		FROM operations
 		ORDER BY created_at DESC, id ASC
 		LIMIT ?
@@ -863,6 +1465,16 @@ func (s *Store) FinishOperation(ctx context.Context, id, bootID string, status s
 		"error":  opErr,
 	})
 	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		var durableInt int
+		if derr := tx.QueryRowContext(ctx, `
+			SELECT durable
+			FROM operation_lock
+			WHERE id = 1 AND operation_id = ?
+		`, id).Scan(&durableInt); derr == nil && durableInt != 0 {
+			return store.ErrLockNotOwned
+		} else if derr != nil && !errors.Is(derr, sql.ErrNoRows) {
+			return derr
+		}
 		var res sql.Result
 		var err error
 		switch {
@@ -916,7 +1528,7 @@ func (s *Store) FinishOperation(ctx context.Context, id, bootID string, status s
 		if bootID != "" {
 			if _, err := tx.ExecContext(ctx, `
 				DELETE FROM operation_lock
-				WHERE id = 1 AND operation_id = ? AND boot_id = ?
+				WHERE id = 1 AND operation_id = ? AND boot_id = ? AND durable = 0
 			`, id, bootID); err != nil {
 				return err
 			}
@@ -963,6 +1575,25 @@ func (s *Store) AppendOperationEvent(ctx context.Context, ev store.OperationEven
 	return ev, nil
 }
 
+func scanOperationEventRows(rows *sql.Rows) ([]store.OperationEvent, error) {
+	var out []store.OperationEvent
+	for rows.Next() {
+		var (
+			ev         store.OperationEvent
+			createdRaw string
+		)
+		if err := rows.Scan(&ev.Seq, &ev.OperationID, &ev.Type, &ev.PayloadJSON, &createdRaw); err != nil {
+			return nil, err
+		}
+		var err error
+		if ev.CreatedAt, err = parseTime(createdRaw); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListOperationEvents(ctx context.Context, opID string, afterSeq int64) ([]store.OperationEvent, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, operation_id, event_type, payload_json, created_at
@@ -974,21 +1605,144 @@ func (s *Store) ListOperationEvents(ctx context.Context, opID string, afterSeq i
 		return nil, err
 	}
 	defer rows.Close()
-	var out []store.OperationEvent
-	for rows.Next() {
-		var (
-			ev         store.OperationEvent
-			createdRaw string
-		)
-		if err := rows.Scan(&ev.Seq, &ev.OperationID, &ev.Type, &ev.PayloadJSON, &createdRaw); err != nil {
-			return nil, err
-		}
-		if ev.CreatedAt, err = parseTime(createdRaw); err != nil {
-			return nil, err
-		}
-		out = append(out, ev)
+	return scanOperationEventRows(rows)
+}
+
+func (s *Store) ListOperationEventsPage(ctx context.Context, opID string, afterSeq int64, limit int) ([]store.OperationEvent, error) {
+	if limit <= 0 {
+		limit = 128
 	}
-	return out, rows.Err()
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, operation_id, event_type, payload_json, created_at
+		FROM operation_events
+		WHERE operation_id = ? AND id > ?
+		ORDER BY id ASC
+		LIMIT ?
+	`, opID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOperationEventRows(rows)
+}
+
+func (s *Store) ListRecentOperationEvents(ctx context.Context, opID, eventType string, limit int) ([]store.OperationEvent, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if eventType == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, operation_id, event_type, payload_json, created_at
+			FROM operation_events
+			WHERE operation_id = ?
+			ORDER BY id DESC
+			LIMIT ?
+		`, opID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, operation_id, event_type, payload_json, created_at
+			FROM operation_events
+			WHERE operation_id = ? AND event_type = ?
+			ORDER BY id DESC
+			LIMIT ?
+		`, opID, eventType, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out, err := scanOperationEventRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(out)
+	return out, nil
+}
+
+func (s *Store) PruneOperationBuildLogs(ctx context.Context, maxTotalBytes int64, keepRecentOps int) error {
+	if maxTotalBytes < 0 {
+		maxTotalBytes = 0
+	}
+	if keepRecentOps < 0 {
+		keepRecentOps = 0
+	}
+	return s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT o.id, COALESCE(SUM(LENGTH(CAST(e.payload_json AS BLOB))), 0) AS bytes
+			FROM operations o
+			JOIN operation_events e ON e.operation_id = o.id AND e.event_type = 'build_log'
+			WHERE o.status != ?
+			GROUP BY o.id
+			ORDER BY COALESCE(o.finished_at, o.updated_at) DESC, o.id DESC
+		`, string(store.OpRunning))
+		if err != nil {
+			return err
+		}
+		type opBytes struct {
+			id    string
+			bytes int64
+		}
+		var ops []opBytes
+		for rows.Next() {
+			var item opBytes
+			if err := rows.Scan(&item.id, &item.bytes); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ops = append(ops, item)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		var (
+			totalBytes  int64
+			kept        int
+			pruningRest bool
+			pruneIDs    []string
+		)
+		for _, item := range ops {
+			overCount := keepRecentOps > 0 && kept >= keepRecentOps
+			overBytes := maxTotalBytes > 0 && totalBytes+item.bytes > maxTotalBytes
+			if pruningRest || overCount || overBytes {
+				pruningRest = true
+				pruneIDs = append(pruneIDs, item.id)
+				continue
+			}
+			totalBytes += item.bytes
+			kept++
+		}
+		for _, id := range pruneIDs {
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM operation_events
+				WHERE operation_id = ? AND event_type = 'build_log'
+			`, id); err != nil {
+				return err
+			}
+		}
+
+		maxCompletedOps := 500
+		if keepRecentOps > 0 && keepRecentOps*10 > maxCompletedOps {
+			maxCompletedOps = keepRecentOps * 10
+		}
+		_, err = tx.ExecContext(ctx, `
+			DELETE FROM operations
+			WHERE status != ? AND id NOT IN (
+				SELECT id FROM operations
+				WHERE status != ?
+				ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC
+				LIMIT ?
+			)
+		`, string(store.OpRunning), string(store.OpRunning), maxCompletedOps)
+		return err
+	})
 }
 
 func (s *Store) RecoverInterruptedOperations(ctx context.Context, newBootID string, now time.Time) (int, error) {
@@ -998,6 +1752,7 @@ func (s *Store) RecoverInterruptedOperations(ctx context.Context, newBootID stri
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	now = now.UTC()
 	ts := formatTime(now)
 	const interruptMsg = "server restarted while operation was running"
 	payloadBytes, _ := json.Marshal(map[string]string{
@@ -1006,6 +1761,35 @@ func (s *Store) RecoverInterruptedOperations(ctx context.Context, newBootID stri
 	})
 	var count int
 	err := s.withImmediateTx(ctx, func(tx *sql.Tx) error {
+		var preserveDurableOpID string
+		var expiredDurableOpID string
+		var (
+			heldOpID   string
+			durableInt int
+			heldExpRaw string
+		)
+		lockErr := tx.QueryRowContext(ctx, `
+			SELECT operation_id, durable, expires_at
+			FROM operation_lock
+			WHERE id = 1
+		`).Scan(&heldOpID, &durableInt, &heldExpRaw)
+		switch {
+		case lockErr == nil:
+			if durableInt == 1 {
+				heldExp, err := parseTime(heldExpRaw)
+				if err != nil {
+					return err
+				}
+				if heldExp.After(now) {
+					preserveDurableOpID = heldOpID
+				} else {
+					expiredDurableOpID = heldOpID
+				}
+			}
+		case !errors.Is(lockErr, sql.ErrNoRows):
+			return lockErr
+		}
+
 		rows, err := tx.QueryContext(ctx, `
 			SELECT id FROM operations
 			WHERE status = ? AND boot_id != ?
@@ -1020,6 +1804,9 @@ func (s *Store) RecoverInterruptedOperations(ctx context.Context, newBootID stri
 				_ = rows.Close()
 				return err
 			}
+			if id == preserveDurableOpID {
+				continue
+			}
 			staleIDs = append(staleIDs, id)
 		}
 		if err := rows.Close(); err != nil {
@@ -1028,13 +1815,24 @@ func (s *Store) RecoverInterruptedOperations(ctx context.Context, newBootID stri
 		if err := rows.Err(); err != nil {
 			return err
 		}
+		if expiredDurableOpID != "" && !slices.Contains(staleIDs, expiredDurableOpID) {
+			staleIDs = append(staleIDs, expiredDurableOpID)
+		}
 		for _, id := range staleIDs {
-			if _, err := tx.ExecContext(ctx, `
+			res, err := tx.ExecContext(ctx, `
 				UPDATE operations
 				SET status = ?, error = ?, updated_at = ?, finished_at = ?
 				WHERE id = ? AND status = ?
-			`, string(store.OpInterrupted), interruptMsg, ts, ts, id, string(store.OpRunning)); err != nil {
+			`, string(store.OpInterrupted), interruptMsg, ts, ts, id, string(store.OpRunning))
+			if err != nil {
 				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				continue
 			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO operation_events (operation_id, event_type, payload_json, created_at)
@@ -1042,14 +1840,16 @@ func (s *Store) RecoverInterruptedOperations(ctx context.Context, newBootID stri
 			`, id, string(payloadBytes), ts); err != nil {
 				return err
 			}
+			count++
 		}
-		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM operation_lock
-			WHERE id = 1 AND boot_id != ?
-		`, newBootID); err != nil {
-			return err
+		if preserveDurableOpID == "" {
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM operation_lock
+				WHERE id = 1 AND (boot_id != ? OR durable = 1)
+			`, newBootID); err != nil {
+				return err
+			}
 		}
-		count = len(staleIDs)
 		return nil
 	})
 	if err != nil {

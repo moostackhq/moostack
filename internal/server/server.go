@@ -110,6 +110,9 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("POST /api/v1/cluster/lock", s.requireAuth(s.handleClusterLock))
 	apiMux.HandleFunc("POST /api/v1/cluster/lock/{id}/confirm", s.requireAuth(s.handleConfirmClusterLock))
 	apiMux.HandleFunc("DELETE /api/v1/cluster/lock/{id}", s.requireAuth(s.handleReleaseClusterLock))
+	apiMux.HandleFunc("POST /api/v1/cluster/upgrade-lock", s.requireAuth(s.handleAcquireUpgradeLock))
+	apiMux.HandleFunc("POST /api/v1/cluster/upgrade-lock/{id}/renew", s.requireAuth(s.handleRenewUpgradeLock))
+	apiMux.HandleFunc("DELETE /api/v1/cluster/upgrade-lock/{id}", s.requireAuth(s.handleReleaseUpgradeLock))
 	apiMux.HandleFunc("POST /api/v1/cluster/plan", s.requireAuth(s.handleClusterPlan))
 	apiMux.HandleFunc("POST /api/v1/cluster/apply", s.requireAuth(s.handleClusterApply))
 	apiMux.HandleFunc("GET /api/v1/cluster/export", s.requireAuth(s.handleClusterExport))
@@ -124,11 +127,13 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("POST /api/v1/nodes/join/{id}/fail", s.handleFailNodeJoin)
 	apiMux.HandleFunc("PUT /api/v1/nodes/{name}/ssh", s.requireAuth(s.handleSyncNodeSSH))
 	apiMux.HandleFunc("POST /api/v1/nodes/{name}/drain", s.requireAuth(s.handleDrainNode))
+	apiMux.HandleFunc("POST /api/v1/nodes/{name}/begin-uninstall", s.requireAuth(s.handleBeginNodeUninstall))
 	apiMux.HandleFunc("POST /api/v1/nodes/{name}/cancel-remove", s.requireAuth(s.handleCancelNodeRemove))
 	apiMux.HandleFunc("DELETE /api/v1/nodes/{name}", s.requireAuth(s.handleRemoveNode))
 	apiMux.HandleFunc("GET /api/v1/apps", s.requireAuth(s.handleApps))
 	apiMux.HandleFunc("POST /api/v1/apps/plan", s.requireAuth(s.handleAppPlan))
 	apiMux.HandleFunc("POST /api/v1/apps/apply", s.requireAuth(s.handleAppApply))
+	apiMux.HandleFunc("POST /api/v1/apps/git/plan", s.requireAuth(s.handleAppGitPlan))
 	apiMux.HandleFunc("POST /api/v1/apps/git/deploy", s.requireAuth(s.handleAppGitDeploy))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}", s.requireAuth(s.handleAppDetail))
 	apiMux.HandleFunc("GET /api/v1/apps/{project}/{env}/{app}/export", s.requireAuth(s.handleAppExport))
@@ -204,6 +209,11 @@ func (s *Server) ServeWithBuilder(ctx context.Context, web, builderListener, tok
 		s.tokenServer.Add(1)
 		go func() {
 			defer s.tokenServer.Done()
+			initCtx, cancelInit := context.WithTimeout(srvCtx, apiReadTimeout)
+			if err := s.service.ReconcilePendingAppIntents(initCtx); err != nil && initCtx.Err() == nil {
+				slog.WarnContext(initCtx, "reconciling pending app intents on startup", "err", err)
+			}
+			cancelInit()
 			ticker := time.NewTicker(joinReconcilePeriod)
 			defer ticker.Stop()
 			for {
@@ -214,6 +224,9 @@ func (s *Server) ServeWithBuilder(ctx context.Context, web, builderListener, tok
 					rctx, cancel := context.WithTimeout(srvCtx, apiReadTimeout)
 					if err := s.service.ReconcileJoinTokens(rctx); err != nil && rctx.Err() == nil {
 						slog.WarnContext(rctx, "reconciling join tokens", "err", err)
+					}
+					if err := s.service.ReconcilePendingAppIntents(rctx); err != nil && rctx.Err() == nil {
+						slog.WarnContext(rctx, "reconciling pending app intents", "err", err)
 					}
 					cancel()
 				}
@@ -634,7 +647,7 @@ func (s *Server) handleClusterLock(w http.ResponseWriter, r *http.Request, _ aut
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
-		payload, _ := json.Marshal(map[string]string{"id": holdID})
+		payload, _ := json.Marshal(map[string]any{"id": holdID, "confirm": true})
 		if err := writeBounded(fmt.Sprintf("event: acquired\ndata: %s\n\n", payload)); err != nil {
 			return nil
 		}
@@ -704,6 +717,78 @@ func (s *Server) handleReleaseClusterLock(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleAcquireUpgradeLock(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req UpgradeLockRequest
+	if r.ContentLength != 0 {
+		if !decodeJSONBody(w, r, &req) {
+			return
+		}
+	}
+	if req.TTLSeconds < 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "ttl_seconds must be non-negative")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	resp, err := s.service.AcquireUpgradeLock(ctx, req.Kind, time.Duration(req.TTLSeconds)*time.Second)
+	if err != nil {
+		s.writeClusterMutationError(w, r, "acquiring upgrade lock", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleRenewUpgradeLock(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	id := r.PathValue("id")
+	if strings.TrimSpace(id) == "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "lock id is required")
+		return
+	}
+	var req UpgradeLockTokenRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if req.TTLSeconds < 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", "ttl_seconds must be non-negative")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	resp, err := s.service.RenewUpgradeLock(ctx, id, req.Token, time.Duration(req.TTLSeconds)*time.Second)
+	if err != nil {
+		if errors.Is(err, store.ErrLockNotOwned) {
+			writeAPIError(w, http.StatusConflict, "lock_lost", "upgrade lock is no longer held")
+			return
+		}
+		s.writeClusterMutationError(w, r, "renewing upgrade lock", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleReleaseUpgradeLock(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	id := r.PathValue("id")
+	if strings.TrimSpace(id) == "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "lock id is required")
+		return
+	}
+	var req UpgradeLockReleaseRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	if err := s.service.ReleaseUpgradeLock(ctx, id, req.Token, req.Status, req.Error); err != nil {
+		if errors.Is(err, store.ErrLockNotOwned) {
+			writeAPIError(w, http.StatusConflict, "lock_lost", "upgrade lock is no longer held")
+			return
+		}
+		s.writeClusterMutationError(w, r, "releasing upgrade lock", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleClusterExport(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
 	defer cancel()
@@ -728,6 +813,8 @@ func (s *Server) writeClusterMutationError(w http.ResponseWriter, r *http.Reques
 		writeAPIError(w, http.StatusConflict, "cluster_revision_mismatch", err.Error())
 	case errors.Is(err, store.ErrLockHeld):
 		writeAPIError(w, http.StatusConflict, "lock_held", err.Error())
+	case errors.Is(err, store.ErrLockNotOwned):
+		writeAPIError(w, http.StatusConflict, "lock_not_owned", err.Error())
 	case errors.Is(err, store.ErrIdempotencyConflict):
 		writeAPIError(w, http.StatusConflict, "idempotency_conflict", err.Error())
 	case errors.Is(err, ErrStoreUnavailable), errors.Is(err, operations.ErrManagerClosed):
@@ -896,6 +983,8 @@ func (s *Server) writeAppMutationError(w http.ResponseWriter, r *http.Request, w
 		writeAPIError(w, http.StatusConflict, "app_revision_mismatch", err.Error())
 	case errors.Is(err, store.ErrLockHeld):
 		writeAPIError(w, http.StatusConflict, "lock_held", err.Error())
+	case errors.Is(err, store.ErrLockNotOwned):
+		writeAPIError(w, http.StatusConflict, "lock_not_owned", err.Error())
 	case errors.Is(err, store.ErrIdempotencyConflict):
 		writeAPIError(w, http.StatusConflict, "idempotency_conflict", err.Error())
 	case errors.Is(err, ErrStoreUnavailable), errors.Is(err, operations.ErrManagerClosed):

@@ -176,4 +176,51 @@ INSERT OR IGNORE INTO app_revisions (project, environment, name, last_revision)
 SELECT project, environment, name, app_revision FROM apps;
 `,
 	},
+	{
+		version: 7,
+		sql: `
+CREATE TABLE nodes_v7 (
+	name TEXT PRIMARY KEY,
+	control_plane INTEGER NOT NULL CHECK (control_plane IN (0, 1)),
+	target TEXT NOT NULL DEFAULT '',
+	host_key TEXT NOT NULL DEFAULT '',
+	private_address TEXT NOT NULL,
+	interface TEXT NOT NULL DEFAULT '',
+	public_address TEXT NOT NULL DEFAULT '',
+	architecture TEXT NOT NULL DEFAULT '',
+	memory_mib INTEGER NOT NULL DEFAULT 0 CHECK (memory_mib >= 0),
+	status TEXT NOT NULL CHECK (status IN ('active', 'pending-uninstall', 'uninstalling')),
+	uninstall_token TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO nodes_v7 (name, control_plane, target, host_key, private_address, interface, public_address, architecture, memory_mib, status, created_at, updated_at)
+SELECT name, control_plane, target, host_key, private_address, interface, public_address, architecture, memory_mib, status, created_at, updated_at FROM nodes;
+DROP TABLE nodes;
+ALTER TABLE nodes_v7 RENAME TO nodes;
+
+ALTER TABLE operation_lock ADD COLUMN durable INTEGER NOT NULL DEFAULT 0 CHECK (durable IN (0, 1));
+ALTER TABLE operation_lock ADD COLUMN owner_token TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE operations ADD COLUMN target TEXT NOT NULL DEFAULT '';
+ALTER TABLE operations ADD COLUMN request_hash TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS app_intents (
+	project TEXT NOT NULL,
+	environment TEXT NOT NULL,
+	name TEXT NOT NULL,
+	operation_id TEXT NOT NULL,
+	expected_revision INTEGER NOT NULL CHECK (expected_revision >= 0),
+	spec_json TEXT NOT NULL,
+	expected_secret_hashes_json TEXT NOT NULL DEFAULT '{}',
+	source TEXT NOT NULL CHECK (source IN ('cli', 'console')),
+	stage TEXT NOT NULL CHECK (stage IN ('deploying', 'secrets_written')),
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (project, environment, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_operation_events_op_type_id ON operation_events(operation_id, event_type, id);
+`,
+	},
 }

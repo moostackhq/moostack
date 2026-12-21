@@ -185,6 +185,7 @@ type BuildPushOptions struct {
 	TokenFile string
 	BuildID   string
 	Arch      string
+	PlanOnly  bool
 	Stdout    io.Writer
 }
 
@@ -228,30 +229,33 @@ func RunBuildPush(ctx context.Context, opts BuildPushOptions) error {
 	report := BuildResultReport{
 		Spec:         plan.Spec,
 		CronFrom:     maps.Clone(plan.CronFrom),
+		Targets:      slices.Clone(plan.Targets),
 		BuiltImages:  make(map[string]string),
 		BuiltCron:    make(map[string]string),
 		Architecture: opts.Arch,
 		CommitSHA:    plan.CommitSHA,
 	}
 
-	for i, target := range plan.Targets {
-		layoutPath, cleanup, err := resolveLayoutPath(opts.OutDir, i)
-		if err != nil {
-			return fmt.Errorf("locating built image for %s: %w", target.Name, err)
+	if !opts.PlanOnly {
+		for i, target := range plan.Targets {
+			layoutPath, cleanup, err := resolveLayoutPath(opts.OutDir, i)
+			if err != nil {
+				return fmt.Errorf("locating built image for %s: %w", target.Name, err)
+			}
+			fmt.Fprintf(opts.Stdout, "[push] pushing %s (%s)...\n", target.Repository, opts.Arch)
+			digestHex, pushErr := registry.PushWithTransport(ctx, map[string]string{opts.Arch: layoutPath}, registry.Name, target.Repository, proxyTr, nil)
+			cleanup()
+			if pushErr != nil {
+				return fmt.Errorf("pushing %s: %w", target.Repository, pushErr)
+			}
+			fullRef := registry.Name + "/" + target.Repository + "@sha256:" + digestHex
+			if target.Kind == "cron" {
+				report.BuiltCron[target.Name] = fullRef
+			} else {
+				report.BuiltImages[target.Name] = fullRef
+			}
+			fmt.Fprintf(opts.Stdout, "[push] pushed %s\n", fullRef)
 		}
-		fmt.Fprintf(opts.Stdout, "[push] pushing %s (%s)...\n", target.Repository, opts.Arch)
-		digestHex, pushErr := registry.PushWithTransport(ctx, map[string]string{opts.Arch: layoutPath}, registry.Name, target.Repository, proxyTr, nil)
-		cleanup()
-		if pushErr != nil {
-			return fmt.Errorf("pushing %s: %w", target.Repository, pushErr)
-		}
-		fullRef := registry.Name + "/" + target.Repository + "@sha256:" + digestHex
-		if target.Kind == "cron" {
-			report.BuiltCron[target.Name] = fullRef
-		} else {
-			report.BuiltImages[target.Name] = fullRef
-		}
-		fmt.Fprintf(opts.Stdout, "[push] pushed %s\n", fullRef)
 	}
 
 	body, err := json.Marshal(report)

@@ -210,6 +210,13 @@ func (s *Service) SubscribeOperation(ctx context.Context, id string, afterSeq in
 	return s.ops.Subscribe(ctx, id, afterSeq)
 }
 
+func (s *Service) ListRecentOperationEvents(ctx context.Context, id, eventType string, limit int) ([]store.OperationEvent, error) {
+	if s.ops == nil {
+		return nil, store.ErrNotFound
+	}
+	return s.ops.ListRecentEvents(ctx, id, eventType, limit)
+}
+
 func (s *Service) Shutdown(ctx context.Context) {
 	if s.ops != nil {
 		s.ops.Shutdown(ctx)
@@ -272,9 +279,22 @@ func (e nodesReadError) Is(target error) bool {
 	return target == ErrNodesRead
 }
 
+type PendingJoinSnapshot struct {
+	ID              string                `json:"id"`
+	NodeName        string                `json:"node_name,omitempty"`
+	PrivateAddress  string                `json:"private_address,omitempty"`
+	Target          string                `json:"target,omitempty"`
+	Status          store.JoinTokenStatus `json:"status"`
+	Error           string                `json:"error,omitempty"`
+	BundleFetchedAt *time.Time            `json:"bundle_fetched_at,omitempty"`
+	ExpiresAt       time.Time             `json:"expires_at"`
+	RevokedAt       *time.Time            `json:"revoked_at,omitempty"`
+}
+
 type ClusterStateSnapshotResponse struct {
-	ClusterState *store.ClusterRecord `json:"cluster_state,omitempty"`
-	NodeRecords  []store.NodeRecord   `json:"node_records,omitempty"`
+	ClusterState *store.ClusterRecord  `json:"cluster_state,omitempty"`
+	NodeRecords  []store.NodeRecord    `json:"node_records,omitempty"`
+	PendingJoins []PendingJoinSnapshot `json:"pending_joins,omitempty"`
 }
 
 func (s *Service) ClusterStateSnapshot(ctx context.Context) (ClusterStateSnapshotResponse, error) {
@@ -292,6 +312,26 @@ func (s *Service) ClusterStateSnapshot(ctx context.Context) (ClusterStateSnapsho
 		resp.NodeRecords = recs
 	} else if err != nil {
 		return ClusterStateSnapshotResponse{}, fmt.Errorf("listing cluster nodes: %w", err)
+	}
+	if toks, err := s.store.ListJoinTokens(ctx); err == nil {
+		for _, tok := range toks {
+			if tok.Status.Terminal() {
+				continue
+			}
+			resp.PendingJoins = append(resp.PendingJoins, PendingJoinSnapshot{
+				ID:              tok.ID,
+				NodeName:        tok.NodeName,
+				PrivateAddress:  tok.PrivateAddress,
+				Target:          tok.Target,
+				Status:          tok.Status,
+				Error:           tok.Error,
+				BundleFetchedAt: tok.BundleFetchedAt,
+				ExpiresAt:       tok.ExpiresAt,
+				RevokedAt:       tok.RevokedAt,
+			})
+		}
+	} else {
+		return ClusterStateSnapshotResponse{}, fmt.Errorf("listing join tokens: %w", err)
 	}
 	return resp, nil
 }

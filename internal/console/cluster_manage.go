@@ -40,6 +40,12 @@ type storageProviderFormView struct {
 	ExtraBackends  string
 }
 
+type clusterConflictDiff struct {
+	Field    string
+	Current  string
+	Proposed string
+}
+
 type clusterPage struct {
 	shell
 	Snapshot        ClusterSnapshotView
@@ -48,6 +54,8 @@ type clusterPage struct {
 	StorageBackends []string
 	Plan            *ClusterPlanView
 	CredentialsSent bool
+	Conflict        bool
+	Conflicts       []clusterConflictDiff
 	Error           string
 }
 
@@ -139,15 +147,15 @@ func (c *Console) handleClusterPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stripClusterFormCredentials(&form)
+		form.ClusterRevision = plan.ClusterRevision
 		c.renderClusterPage(w, http.StatusOK, refs, snap, form, &plan, credsSent, "")
 		return
 
 	case "apply":
 		if form.ClusterRevision != snap.ClusterRevision {
 			stripClusterFormCredentials(&form)
-			form.ClusterRevision = snap.ClusterRevision
-			c.renderClusterPage(w, http.StatusConflict, refs, snap, form, nil, false,
-				"Cluster configuration changed meanwhile. Review the latest state and apply again.")
+			c.renderClusterConflict(ctx, w, refs, snap, form,
+				"Cluster configuration changed meanwhile. Review the conflicting values and preview against the latest revision before applying.")
 			return
 		}
 		plan, err := c.cluster.PlanCluster(ctx, form)
@@ -173,11 +181,12 @@ func (c *Console) handleClusterPost(w http.ResponseWriter, r *http.Request) {
 			stripClusterFormCredentials(&form)
 			code := statusForAppError(err)
 			msg := friendlyMutationError(err)
-			if code == http.StatusConflict {
+			if errors.Is(err, store.ErrRevisionMismatch) {
 				if latest, lerr := c.cluster.ClusterSnapshot(ctx); lerr == nil {
 					snap = latest
-					form.ClusterRevision = latest.ClusterRevision
 				}
+				c.renderClusterConflict(ctx, w, refs, snap, form, msg)
+				return
 			}
 			if code == http.StatusBadGateway || code == http.StatusInternalServerError {
 				slog.ErrorContext(ctx, "applying cluster changes from console", "err", err)
@@ -481,6 +490,116 @@ func cloneNestedMap(m map[string]map[string]string) map[string]map[string]string
 	return out
 }
 
+func (c *Console) renderClusterConflict(
+	ctx context.Context,
+	w http.ResponseWriter,
+	refs []model.EnvironmentRef,
+	snap ClusterSnapshotView,
+	form ClusterConfigForm,
+	errMsg string,
+) {
+	conflicts := diffClusterConflict(snap, form)
+	var planPtr *ClusterPlanView
+	if p, perr := c.cluster.PlanCluster(ctx, form); perr == nil {
+		planPtr = &p
+	}
+	c.renderClusterPageWithConflict(w, http.StatusConflict, refs, snap, form, planPtr, false, true, conflicts, errMsg)
+}
+
+func diffClusterConflict(snap ClusterSnapshotView, form ClusterConfigForm) []clusterConflictDiff {
+	var diffs []clusterConflictDiff
+	fmtOrNone := func(s string) string {
+		if strings.TrimSpace(s) == "" {
+			return "(none)"
+		}
+		return s
+	}
+	fmtBool := func(b bool) string {
+		if b {
+			return "enabled"
+		}
+		return "disabled"
+	}
+	if snap.Domain != form.Domain {
+		diffs = append(diffs, clusterConflictDiff{
+			Field:    "Domain",
+			Current:  fmtOrNone(snap.Domain),
+			Proposed: fmtOrNone(form.Domain),
+		})
+	}
+	if snap.ACME.Email != form.ACMEEmail {
+		diffs = append(diffs, clusterConflictDiff{
+			Field:    "ACME email",
+			Current:  fmtOrNone(snap.ACME.Email),
+			Proposed: fmtOrNone(form.ACMEEmail),
+		})
+	}
+	if snap.ACME.Server != form.ACMEServer {
+		diffs = append(diffs, clusterConflictDiff{
+			Field:    "ACME server",
+			Current:  fmtOrNone(snap.ACME.Server),
+			Proposed: fmtOrNone(form.ACMEServer),
+		})
+	}
+	if snap.ACME.CA != form.ACMECA {
+		curCA, propCA := "(none)", "(none)"
+		if strings.TrimSpace(snap.ACME.CA) != "" {
+			curCA = "configured"
+		}
+		if strings.TrimSpace(form.ACMECA) != "" {
+			propCA = "configured"
+		}
+		diffs = append(diffs, clusterConflictDiff{
+			Field:    "ACME CA",
+			Current:  curCA,
+			Proposed: propCA,
+		})
+	}
+	if snap.MetricsServer != form.MetricsServer {
+		diffs = append(diffs, clusterConflictDiff{
+			Field:    "Metrics server",
+			Current:  fmtBool(snap.MetricsServer),
+			Proposed: fmtBool(form.MetricsServer),
+		})
+	} else if snap.MetricsServer && snap.MetricsServerVersion != form.MetricsServerVersion {
+		diffs = append(diffs, clusterConflictDiff{
+			Field:    "Metrics server version",
+			Current:  fmtOrNone(snap.MetricsServerVersion),
+			Proposed: fmtOrNone(form.MetricsServerVersion),
+		})
+	}
+	curDef := cmp.Or(snap.StorageDefault, "local")
+	propDef := cmp.Or(form.StorageDefault, "local")
+	if curDef != propDef {
+		diffs = append(diffs, clusterConflictDiff{
+			Field:    "Default storage backend",
+			Current:  curDef,
+			Proposed: propDef,
+		})
+	}
+	for _, sp := range snap.ProviderSpecs {
+		if sp.BuiltIn {
+			continue
+		}
+		curP := snap.StorageProviders[sp.Name]
+		propP := form.StorageProviders[sp.Name]
+		if curP.Enabled != propP.Enabled {
+			diffs = append(diffs, clusterConflictDiff{
+				Field:    "Storage provider " + sp.Name,
+				Current:  fmtBool(curP.Enabled),
+				Proposed: fmtBool(propP.Enabled),
+			})
+		} else if curP.Enabled && curP.Version != propP.Version {
+			diffs = append(diffs, clusterConflictDiff{
+				Field:    "Storage provider " + sp.Name + " version",
+				Current:  fmtOrNone(curP.Version),
+				Proposed: fmtOrNone(propP.Version),
+			})
+		}
+	}
+	return diffs
+}
+
 func (c *Console) renderClusterPage(
 	w http.ResponseWriter,
 	code int,
@@ -489,6 +608,21 @@ func (c *Console) renderClusterPage(
 	form ClusterConfigForm,
 	plan *ClusterPlanView,
 	credsSent bool,
+	errMsg string,
+) {
+	c.renderClusterPageWithConflict(w, code, refs, snap, form, plan, credsSent, false, nil, errMsg)
+}
+
+func (c *Console) renderClusterPageWithConflict(
+	w http.ResponseWriter,
+	code int,
+	refs []model.EnvironmentRef,
+	snap ClusterSnapshotView,
+	form ClusterConfigForm,
+	plan *ClusterPlanView,
+	credsSent bool,
+	conflict bool,
+	conflicts []clusterConflictDiff,
 	errMsg string,
 ) {
 	var storageViews []storageProviderFormView
@@ -558,6 +692,8 @@ func (c *Console) renderClusterPage(
 		StorageBackends: backends,
 		Plan:            plan,
 		CredentialsSent: credsSent,
+		Conflict:        conflict,
+		Conflicts:       conflicts,
 		Error:           errMsg,
 	})
 }

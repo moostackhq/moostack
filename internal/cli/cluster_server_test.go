@@ -1064,7 +1064,9 @@ func TestStreamClusterApplyDomainProbeResilience(t *testing.T) {
 			cpConn: cpConn,
 			env:    env,
 		}
-		if err := nodeClient.ApplyClusterConfig(t.Context(), desired, nil, nil, nil); err != nil {
+		if err := nodeClient.ApplyClusterConfig(t.Context(), desired, nil, cluster.ConfirmedConfigPlan{
+			Domain: &cluster.PlannedDomainChange{To: "late.example.com"},
+		}, nil); err != nil {
 			t.Fatalf("ApplyClusterConfig with nil PlannedDomainChange: %v", err)
 		}
 		if got := c.orch.ConsoleHost(); got != "console.late.example.com" {

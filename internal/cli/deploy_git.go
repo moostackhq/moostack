@@ -73,14 +73,38 @@ func runGitDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return errors.New("--git-ssh-key path cannot be empty")
 	}
 	sshKeyPath := strings.TrimSpace(cmd.String("git-ssh-key"))
+	if cmd.IsSet("git-known-hosts") && strings.TrimSpace(cmd.String("git-known-hosts")) == "" {
+		return errors.New("--git-known-hosts path cannot be empty")
+	}
+	knownHostsPath := strings.TrimSpace(cmd.String("git-known-hosts"))
 	if gitToken != "" && sshKeyPath != "" {
 		return errors.New("--git-token and --git-ssh-key cannot be used together")
 	}
 
 	var (
-		authKind  model.GitAuthKind
-		gitSecret string
+		authKind      model.GitAuthKind
+		gitSecret     string
+		gitKnownHosts string
 	)
+	if knownHostsPath != "" {
+		fi, err := os.Stat(knownHostsPath)
+		if err != nil {
+			return fmt.Errorf("reading --git-known-hosts %s: %w", knownHostsPath, err)
+		}
+		if fi.Size() > 64<<10 {
+			return fmt.Errorf("--git-known-hosts %s exceeds 64 KiB limit", knownHostsPath)
+		}
+		rawKH, err := os.ReadFile(knownHostsPath)
+		if err != nil {
+			return fmt.Errorf("reading --git-known-hosts %s: %w", knownHostsPath, err)
+		}
+		normalizedKH := strings.ReplaceAll(string(rawKH), "\r\n", "\n")
+		normalizedKH = strings.ReplaceAll(normalizedKH, "\r", "\n")
+		gitKnownHosts = strings.TrimSpace(normalizedKH)
+		if gitKnownHosts == "" {
+			return fmt.Errorf("--git-known-hosts %s is empty", knownHostsPath)
+		}
+	}
 	if sshKeyPath != "" {
 		fi, err := os.Stat(sshKeyPath)
 		if err != nil {
@@ -109,6 +133,7 @@ func runGitDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		BuildFile:    buildFile,
 		AuthKind:     authKind,
 		AuthUsername: strings.TrimSpace(cmd.String("git-user")),
+		KnownHosts:   gitKnownHosts,
 		UseCache:     &useCache,
 	}
 	if authKind != model.GitAuthNone {
@@ -171,14 +196,60 @@ func runGitDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	defer cleanup()
 	connStep.Done()
 
+	planStep := r.Step(fmt.Sprintf("Inspecting %s", tui.Clean(label)))
+	plan, err := client.PlanGitDeploy(ctx, server.GitDeployPlanRequest{
+		Git:           gitSpec,
+		GitSecret:     gitSecret,
+		GitKnownHosts: gitKnownHosts,
+		Spec:          specPtr,
+	})
+	if err != nil {
+		failOrInterruptStep(ctx, planStep)
+		return formatAppMutationError(target, "planning Git deploy", err)
+	}
+	planStep.Done()
+
+	r.Close()
+	if err := confirmPlan(ctx, env, cmd, formatGitDeployPlan(target.label, gitSpec, plan)); err != nil {
+		return err
+	}
+
+	r = newReport(env)
+	defer r.Close()
+	if plan.AppRef.Name != "" {
+		label = plan.AppRef.Name
+	}
+
+	boundSpec := specPtr
+	if boundSpec == nil && plan.AppRef.Name != "" {
+		boundSpec = &model.AppSpec{
+			Project:     plan.AppRef.Project,
+			Environment: plan.AppRef.Environment,
+			Name:        plan.AppRef.Name,
+		}
+	}
+	clusterRev := plan.ClusterRevision
+	appRev := plan.AppRevision
+	existingGitURL := ""
+	if plan.ExistingGit != nil {
+		existingGitURL = plan.ExistingGit.URL
+	}
+	existingSource := plan.ExistingSource
+
 	checkStep := r.Step(fmt.Sprintf("Checking %s", tui.Clean(target.label)))
 	op, _, err := client.GitDeploy(ctx, server.GitDeployRequest{
-		Git:            gitSpec,
-		GitSecret:      gitSecret,
-		Spec:           specPtr,
-		Secrets:        submittedSecrets,
-		Source:         model.AppSourceCLI,
-		IdempotencyKey: newIdempotencyKey(),
+		Git:                     gitSpec,
+		GitSecret:               gitSecret,
+		GitKnownHosts:           gitKnownHosts,
+		Spec:                    boundSpec,
+		Secrets:                 submittedSecrets,
+		Source:                  model.AppSourceCLI,
+		PlannedAction:           plan.Action,
+		ExpectedClusterRevision: &clusterRev,
+		ExpectedAppRevision:     &appRev,
+		ExpectedExistingGitURL:  &existingGitURL,
+		ExpectedExistingSource:  &existingSource,
+		IdempotencyKey:          newIdempotencyKey(),
 	})
 	if err != nil {
 		failOrInterruptStep(ctx, checkStep)

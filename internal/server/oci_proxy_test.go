@@ -1,10 +1,13 @@
 package server_test
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestOCIPushProxyScopingAuthAndLocationRewrite(t *testing.T) {
@@ -140,4 +143,140 @@ func FuzzOCIPushProxyRejectsUntrustedPaths(f *testing.F) {
 			t.Fatalf("DELETE %q succeeded with %d", rawPath, resp.StatusCode)
 		}
 	})
+}
+
+func TestOCIProxyReservedMarkerNamesInRepoSegments(t *testing.T) {
+	t.Parallel()
+	var lastPath atomic.Value
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath.Store(r.URL.Path)
+		if r.Body != nil {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	_, _, reg, srv, ts, builderSrv, tok := newGitDeployTestServer(t)
+	reg.handler = upstream
+
+	hex64 := strings.Repeat("b", 64)
+	digest := "sha256:" + hex64
+	markers := []string{"blobs", "manifests", "uploads", "cron"}
+
+	var repos []string
+	for _, m := range markers {
+		repos = append(repos,
+			m+"/prod/shop/web",
+			"acme/"+m+"/shop/web",
+			"acme/prod/"+m+"/web",
+			"acme/prod/shop/"+m,
+			"acme/prod/shop/cron/"+m,
+			m+"/"+m+"/"+m+"/"+m,
+			m+"/"+m+"/"+m+"/cron/"+m,
+		)
+	}
+
+	for _, repo := range repos {
+		paths := []struct {
+			method string
+			suffix string
+		}{
+			{http.MethodPost, "/blobs/uploads/"},
+			{http.MethodPost, "/blobs/uploads"},
+			{http.MethodPatch, "/blobs/uploads/uuid-1"},
+			{http.MethodPut, "/blobs/uploads/uuid-1"},
+			{http.MethodHead, "/blobs/" + digest},
+			{http.MethodPut, "/manifests/" + digest},
+			{http.MethodPut, "/manifests/" + hex64},
+			{http.MethodHead, "/manifests/" + digest},
+		}
+		for _, tc := range paths {
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, ts.URL+"/api/v1/registry/v2/"+repo+tc.suffix, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("OCI proxy %s /v2/%s%s = %d, want 200", tc.method, repo, tc.suffix, resp.StatusCode)
+			}
+		}
+
+		bTok, revoke := srv.BuilderTokens().Mint("bld-"+strings.ReplaceAll(repo, "/", "-"), []string{repo}, "", time.Minute)
+		for _, tc := range []struct {
+			method string
+			suffix string
+		}{
+			{http.MethodPost, "/blobs/uploads/"},
+			{http.MethodPut, "/blobs/uploads/uuid-1"},
+			{http.MethodPut, "/manifests/" + digest},
+		} {
+			req, err := http.NewRequestWithContext(t.Context(), tc.method, builderSrv.URL+"/v2/"+repo+tc.suffix, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+bTok)
+			resp, err := builderSrv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				revoke()
+				t.Fatalf("builder proxy %s /v2/%s%s = %d, want 200", tc.method, repo, tc.suffix, resp.StatusCode)
+			}
+		}
+		revoke()
+	}
+
+	oversized := bytes.Repeat([]byte("a"), (16<<20)+1024)
+	blobReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/registry/v2/acme/prod/manifests/web/blobs/uploads/uuid-big", bytes.NewReader(oversized))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobReq.Header.Set("Authorization", "Bearer "+tok)
+	blobResp, err := ts.Client().Do(blobReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobResp.Body.Close()
+	if blobResp.StatusCode != http.StatusOK {
+		t.Fatalf("large blob upload under manifests repo = %d, want 200 (must not apply manifest size cap)", blobResp.StatusCode)
+	}
+
+	mountReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		ts.URL+"/api/v1/registry/v2/acme/prod/blobs/web/blobs/uploads/?mount="+digest+"&from=acme/prod/manifests/web", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mountReq.Header.Set("Authorization", "Bearer "+tok)
+	mountResp, err := ts.Client().Do(mountReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mountResp.Body.Close()
+	if mountResp.StatusCode != http.StatusOK {
+		t.Fatalf("cross-repo blob mount with marker segment names = %d, want 200", mountResp.StatusCode)
+	}
+
+	manReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/registry/v2/acme/prod/manifests/web/manifests/"+digest, bytes.NewReader(oversized))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manReq.Header.Set("Authorization", "Bearer "+tok)
+	manResp, err := ts.Client().Do(manReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manResp.Body.Close()
+	if manResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized manifest PUT = %d, want 413", manResp.StatusCode)
+	}
 }

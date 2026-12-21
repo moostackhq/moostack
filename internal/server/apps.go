@@ -304,6 +304,37 @@ func (s *Service) PlanApp(ctx context.Context, req AppPlanRequest) (AppPlanRespo
 		return AppPlanResponse{}, err
 	}
 	normSpec := req.Spec.Normalize()
+	ref := normSpec.Ref()
+	stateUncertain := false
+	if s.store != nil {
+		if _, ierr := s.store.GetAppIntent(ctx, ref); ierr == nil {
+			if rerr := s.reconcilePendingAppIntent(ctx, ref); rerr != nil {
+				stateUncertain = true
+			}
+		} else if !errors.Is(ierr, store.ErrNotFound) {
+			return AppPlanResponse{}, fmt.Errorf("checking pending deployment intent for %s: %w", ref, ierr)
+		}
+	}
+	var (
+		hasStored  bool
+		storedRec  store.AppRecord
+		appRev     int64
+		existingBy model.AppSource
+	)
+	if s.store != nil {
+		rec, err := s.store.GetApp(ctx, ref)
+		if err == nil {
+			hasStored = true
+			storedRec = rec
+			appRev = rec.Revision
+			existingBy = rec.Source
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return AppPlanResponse{}, fmt.Errorf("reading persisted app %s: %w", ref, err)
+		}
+	}
+	if !req.PreserveUnusedSecrets && hasStored {
+		normSpec = carryForwardPullCredentials(normSpec, &storedRec.Spec, req.DeleteSecrets)
+	}
 	resolved, referencedKeys, err := appfile.ResolveSpec(normSpec, appfile.ResolveInput{
 		Domain:            info.domain,
 		DefaultStorage:    info.defaultStorage,
@@ -327,25 +358,6 @@ func (s *Service) PlanApp(ctx context.Context, req AppPlanRequest) (AppPlanRespo
 		return AppPlanResponse{}, validationRequestError{err: appfile.FormatError(err)}
 	}
 
-	ref := normSpec.Ref()
-	var (
-		hasStored  bool
-		storedRec  store.AppRecord
-		appRev     int64
-		existingBy model.AppSource
-	)
-	if s.store != nil {
-		rec, err := s.store.GetApp(ctx, ref)
-		if err == nil {
-			hasStored = true
-			storedRec = rec
-			appRev = rec.Revision
-			existingBy = rec.Source
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return AppPlanResponse{}, fmt.Errorf("reading persisted app %s: %w", ref, err)
-		}
-	}
-
 	var (
 		hasLive         bool
 		liveApp         model.AppState
@@ -360,7 +372,7 @@ func (s *Service) PlanApp(ctx context.Context, req AppPlanRequest) (AppPlanRespo
 	}
 
 	serverHashes := map[string]string{}
-	if hasStored && hasLive {
+	if hasStored && hasLive && !stateUncertain {
 		maps.Copy(serverHashes, storedRec.SecretHashes)
 	} else if hasLive {
 		liveSecs, err := s.cluster.AppSecrets(ctx, ref)
@@ -486,10 +498,18 @@ func (s *Service) ApplyApp(ctx context.Context, req AppApplyRequest) (store.Oper
 		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("invalid planned_action %q (expected create or update)", req.PlannedAction)}
 	}
 
+	if err := s.reconcilePendingAppIntent(ctx, ref); err != nil && !errors.Is(err, store.ErrLockHeld) {
+		return store.Operation{}, false, err
+	}
 	expectedClusterRev := req.ExpectedClusterRevision
 	expectedAppRev := req.ExpectedAppRevision
 	submittedSecrets := maps.Clone(req.Secrets)
+	submittedSecretHashes := make(map[string]string, len(submittedSecrets))
+	for k, v := range submittedSecrets {
+		submittedSecretHashes[k] = model.SecretValueHash(v)
+	}
 	deleteSecrets := slices.Clone(req.DeleteSecrets)
+	slices.Sort(deleteSecrets)
 	plannedArches := slices.Clone(req.PlannedArches)
 	slices.Sort(plannedArches)
 	plannedArches = slices.Compact(plannedArches)
@@ -501,9 +521,40 @@ func (s *Service) ApplyApp(ctx context.Context, req AppApplyRequest) (store.Oper
 		d := *req.PlannedDomain
 		plannedDomain = &d
 	}
+	reqHash := idempotencyRequestHash(struct {
+		Ref                     model.AppRef       `json:"ref"`
+		Spec                    model.AppSpec      `json:"spec"`
+		Source                  model.AppSource    `json:"source"`
+		SecretHashes            map[string]string  `json:"secret_hashes,omitempty"`
+		DeleteSecrets           []string           `json:"delete_secrets,omitempty"`
+		PreserveUnusedSecrets   bool               `json:"preserve_unused_secrets,omitempty"`
+		PlannedAction           string             `json:"planned_action,omitempty"`
+		PlannedDomain           *string            `json:"planned_domain,omitempty"`
+		PlannedStorageBackends  []string           `json:"planned_storage_backends,omitempty"`
+		PlannedArches           []string           `json:"planned_arches,omitempty"`
+		PlannedExistingVolumes  []model.VolumeSpec `json:"planned_existing_volumes,omitempty"`
+		ExpectedClusterRevision int64              `json:"expected_cluster_revision"`
+		ExpectedAppRevision     int64              `json:"expected_app_revision"`
+	}{
+		Ref:                     ref,
+		Spec:                    normSpec,
+		Source:                  req.Source,
+		SecretHashes:            submittedSecretHashes,
+		DeleteSecrets:           deleteSecrets,
+		PreserveUnusedSecrets:   req.PreserveUnusedSecrets,
+		PlannedAction:           req.PlannedAction,
+		PlannedDomain:           plannedDomain,
+		PlannedStorageBackends:  plannedBackends,
+		PlannedArches:           plannedArches,
+		PlannedExistingVolumes:  req.PlannedExistingVolumes,
+		ExpectedClusterRevision: expectedClusterRev,
+		ExpectedAppRevision:     expectedAppRev,
+	})
 
 	return s.ops.Start(ctx, operations.StartRequest{
 		Kind:                "app.apply",
+		Target:              ref.String(),
+		RequestHash:         reqHash,
 		IdempotencyKey:      req.IdempotencyKey,
 		ExpectedRevision:    &expectedClusterRev,
 		AppRef:              &ref,
@@ -581,15 +632,89 @@ func (s *Service) ApplyApp(ctx context.Context, req AppApplyRequest) (store.Oper
 
 		effectiveSpec := normSpec
 		if req.Source == model.AppSourceCLI && len(effectiveSpec.PullCredentials) == 0 {
-			if prevRec, prevErr := s.store.GetApp(opCtx, ref); prevErr == nil && len(prevRec.Spec.PullCredentials) > 0 {
-				effectiveSpec.PullCredentials = slices.Clone(prevRec.Spec.PullCredentials)
-				effectiveSpec = effectiveSpec.Normalize()
+			if prevRec, prevErr := s.store.GetApp(opCtx, ref); prevErr == nil {
+				effectiveSpec = carryForwardPullCredentials(effectiveSpec, &prevRec.Spec, deleteSecrets)
 			}
 		}
 
 		preserveUnused := req.PreserveUnusedSecrets || req.Source == model.AppSourceConsole
 		return s.deployAndRecordApp(opCtx, h, info, effectiveSpec, existingSecrets, mergedSecrets, preserveUnused, req.Source, expectedAppRev, true)
 	})
+}
+
+func carryForwardPullCredentials(spec model.AppSpec, prev *model.AppSpec, deleteSecrets []string) model.AppSpec {
+	if len(spec.PullCredentials) > 0 || prev == nil || len(prev.PullCredentials) == 0 {
+		return spec
+	}
+	deleted := make(map[string]bool, len(deleteSecrets))
+	for _, k := range deleteSecrets {
+		deleted[k] = true
+	}
+	referenced := make(map[string]bool)
+	for _, c := range spec.Containers {
+		if host := imageRegistryHost(c.Image); host != "" {
+			referenced[host] = true
+		}
+	}
+	for _, cr := range spec.Cron {
+		if host := imageRegistryHost(cr.Image); host != "" {
+			referenced[host] = true
+		}
+	}
+	if len(referenced) == 0 {
+		return spec
+	}
+	var kept []model.PullCredentialSpec
+	for _, cred := range prev.PullCredentials {
+		if deleted[cred.PasswordSecret] {
+			continue
+		}
+		if referenced[normalizeRegistryHost(cred.Server)] {
+			kept = append(kept, cred)
+		}
+	}
+	if len(kept) == 0 {
+		return spec
+	}
+	spec.PullCredentials = kept
+	return spec.Normalize()
+}
+
+func imageRegistryHost(image string) string {
+	ref := strings.TrimSpace(image)
+	if ref == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(ref, '@'); idx >= 0 {
+		ref = ref[:idx]
+	}
+	first, _, hasSlash := strings.Cut(ref, "/")
+	if !hasSlash {
+		return "docker.io"
+	}
+	if first == registry.Name {
+		return ""
+	}
+	if strings.ContainsAny(first, ".:") || first == "localhost" {
+		return normalizeRegistryHost(first)
+	}
+	return "docker.io"
+}
+
+func normalizeRegistryHost(server string) string {
+	s := strings.ToLower(strings.TrimSpace(server))
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	if host, _, ok := strings.Cut(s, "/"); ok {
+		s = host
+	}
+	s = strings.TrimSpace(s)
+	switch s {
+	case "index.docker.io", "registry-1.docker.io", "docker.io":
+		return "docker.io"
+	default:
+		return s
+	}
 }
 
 func (s *Service) deployAndRecordApp(
@@ -641,27 +766,6 @@ func (s *Service) deployAndRecordApp(
 		failCheck()
 		return appfile.FormatError(err)
 	}
-	if checkpointCheck {
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "done", Checkpointed: true})
-	}
-
-	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "running"})
-	err = s.cluster.Deploy(opCtx, resolvedApp, func(p orchestrator.Progress) {
-		_ = h.Emit(opCtx, "progress", ProgressEventPayload{
-			Phase:   "deploy",
-			Step:    p.Step,
-			Item:    p.Item,
-			State:   p.State,
-			Outcome: p.Outcome,
-		})
-	})
-	if err != nil {
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "failed"})
-		return appfile.FormatError(err)
-	}
-	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "done", Checkpointed: true})
-
-	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "running"})
 	finalSecrets := make(map[string]string, max(len(referencedKeys), len(mergedSecrets))+1)
 	finalHashes := make(map[string]string, max(len(referencedKeys), len(mergedSecrets))+1)
 	if preserveUnused {
@@ -683,29 +787,78 @@ func (s *Service) deployAndRecordApp(
 			}
 		}
 	}
+
+	pendingNodes, err := s.activePendingNodes(opCtx, "", "")
+	if err != nil {
+		failCheck()
+		return err
+	}
+	intentNow := time.Now().UTC()
+	intent := store.AppIntent{
+		Ref:                  ref,
+		OperationID:          h.ID(),
+		ExpectedRevision:     expectedAppRev,
+		Spec:                 effectiveSpec,
+		ExpectedSecretHashes: finalHashes,
+		Source:               source,
+		Stage:                store.AppIntentDeploying,
+		CreatedAt:            intentNow,
+		UpdatedAt:            intentNow,
+	}
+	if err := s.store.PutAppIntent(opCtx, intent); err != nil {
+		failCheck()
+		return fmt.Errorf("recording deployment intent for %s: %w", ref, err)
+	}
+	deployCtx := orchestrator.WithPendingNodes(opCtx, pendingNodes)
+	if checkpointCheck {
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "done", Checkpointed: true})
+	}
+
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "running"})
+	err = s.cluster.Deploy(deployCtx, resolvedApp, func(p orchestrator.Progress) {
+		_ = h.Emit(opCtx, "progress", ProgressEventPayload{
+			Phase:   "deploy",
+			Step:    p.Step,
+			Item:    p.Item,
+			State:   p.State,
+			Outcome: p.Outcome,
+		})
+	})
+	if err != nil {
+		if opCtx.Err() == nil {
+			_ = s.store.DeleteAppIntent(opCtx, ref, h.ID())
+		}
+		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "failed"})
+		return appfile.FormatError(err)
+	}
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "done", Checkpointed: true})
+
+	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "running"})
 	if err := s.cluster.PutAppSecrets(opCtx, ref, finalSecrets); err != nil {
 		var persistErr error
 		if !orchestrator.IsLockLost(opCtx, err) {
 			persistCtx, cancelPersist := lockAwareRollbackContext(opCtx, 5*time.Second)
-			actualSecrets := existingSecrets
-			if liveSecs, lerr := s.cluster.AppSecrets(persistCtx, ref); lerr == nil {
-				actualSecrets = liveSecs
-			}
-			actualHashes := make(map[string]string, len(actualSecrets))
-			for k, v := range actualSecrets {
-				actualHashes[k] = model.SecretValueHash(v)
-			}
-			now := time.Now().UTC()
-			if _, perr := s.store.PutApp(persistCtx, store.AppRecord{
-				Ref:          ref,
-				Spec:         effectiveSpec,
-				SecretHashes: actualHashes,
-				Source:       source,
-				CreatedAt:    now,
-				UpdatedAt:    now,
-			}, expectedAppRev); perr != nil {
-				slog.WarnContext(persistCtx, "persisting deployed spec after secret write failure", "app", ref.String(), "err", perr)
-				persistErr = fmt.Errorf("persisting deployed spec after secret write failure: %w", perr)
+			liveSecs, lerr := s.cluster.AppSecrets(persistCtx, ref)
+			if lerr != nil {
+				slog.WarnContext(persistCtx, "reading live app secrets after secret write failure", "app", ref.String(), "err", lerr)
+				persistErr = fmt.Errorf("reading live app secrets after secret write failure: %w", lerr)
+			} else {
+				actualHashes := make(map[string]string, len(liveSecs))
+				for k, v := range liveSecs {
+					actualHashes[k] = model.SecretValueHash(v)
+				}
+				now := time.Now().UTC()
+				if _, perr := s.store.CommitAppIntent(persistCtx, store.AppRecord{
+					Ref:          ref,
+					Spec:         effectiveSpec,
+					SecretHashes: actualHashes,
+					Source:       source,
+					CreatedAt:    now,
+					UpdatedAt:    now,
+				}, expectedAppRev, h.ID()); perr != nil {
+					slog.WarnContext(persistCtx, "persisting deployed spec after secret write failure", "app", ref.String(), "err", perr)
+					persistErr = fmt.Errorf("persisting deployed spec after secret write failure: %w", perr)
+				}
 			}
 			cancelPersist()
 		}
@@ -715,6 +868,9 @@ func (s *Service) deployAndRecordApp(
 		}
 		return err
 	}
+	intent.Stage = store.AppIntentSecretsWritten
+	intent.UpdatedAt = time.Now().UTC()
+	_ = s.store.PutAppIntent(opCtx, intent)
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "done", Checkpointed: true})
 
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "running"})
@@ -724,14 +880,14 @@ func (s *Service) deployAndRecordApp(
 	}
 	saveCtx, cancelSave := lockAwareRollbackContext(opCtx, 5*time.Second)
 	now := time.Now().UTC()
-	saved, err := s.store.PutApp(saveCtx, store.AppRecord{
+	saved, err := s.store.CommitAppIntent(saveCtx, store.AppRecord{
 		Ref:          ref,
 		Spec:         effectiveSpec,
 		SecretHashes: finalHashes,
 		Source:       source,
 		CreatedAt:    now,
 		UpdatedAt:    now,
-	}, expectedAppRev)
+	}, expectedAppRev, h.ID())
 	cancelSave()
 	if err != nil {
 		checkpointStatus(opCtx, h, store.OperationStage{Name: "save", Target: ref.String(), Status: "failed"})
@@ -811,6 +967,9 @@ func (s *Service) PlanRemoveApp(ctx context.Context, ref model.AppRef) (AppRemov
 		storedRec *store.AppRecord
 	)
 	if s.store != nil {
+		if err := s.reconcilePendingAppIntent(ctx, ref); err != nil && !errors.Is(err, store.ErrLockHeld) {
+			return AppRemovePlanResponse{}, err
+		}
 		rec, err := s.store.GetApp(ctx, ref)
 		if err == nil {
 			appRev = rec.Revision
@@ -856,6 +1015,83 @@ func (s *Service) PlanRemoveApp(ctx context.Context, ref model.AppRef) (AppRemov
 	}, nil
 }
 
+// ReconcilePendingAppIntents reconciles all incomplete deployment intents against live cluster state.
+func (s *Service) ReconcilePendingAppIntents(ctx context.Context) error {
+	if s.store == nil || s.ops == nil {
+		return nil
+	}
+	intents, err := s.store.ListAppIntents(ctx)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, intent := range intents {
+		if rerr := s.reconcilePendingAppIntent(ctx, intent.Ref); rerr != nil && !errors.Is(rerr, store.ErrLockHeld) {
+			errs = append(errs, rerr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Service) reconcilePendingAppIntent(ctx context.Context, ref model.AppRef) error {
+	if s.store == nil || s.ops == nil {
+		return nil
+	}
+	intent, err := s.store.GetAppIntent(ctx, ref)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if op, oerr := s.store.GetOperation(ctx, intent.OperationID); oerr == nil && op.Status == store.OpRunning {
+		return store.ErrLockHeld
+	}
+	return s.ops.RunSync(ctx, "app.reconcile-intent", func(opCtx context.Context) error {
+		curIntent, gerr := s.store.GetAppIntent(opCtx, ref)
+		if errors.Is(gerr, store.ErrNotFound) {
+			return nil
+		}
+		if gerr != nil {
+			return gerr
+		}
+		if op, oerr := s.store.GetOperation(opCtx, curIntent.OperationID); oerr == nil && op.Status == store.OpRunning {
+			return store.ErrLockHeld
+		}
+		_, liveErr := s.cluster.App(opCtx, ref)
+		if errors.Is(liveErr, orchestrator.ErrNoApp) {
+			return s.store.DeleteAppIntent(opCtx, ref, curIntent.OperationID)
+		}
+		if liveErr != nil {
+			return liveErr
+		}
+		liveSecs, serr := s.cluster.AppSecrets(opCtx, ref)
+		if serr != nil {
+			return serr
+		}
+		liveHashes := make(map[string]string, len(liveSecs))
+		for k, v := range liveSecs {
+			liveHashes[k] = model.SecretValueHash(v)
+		}
+		var curRev int64
+		if existing, aerr := s.store.GetApp(opCtx, ref); aerr == nil {
+			curRev = existing.Revision
+		} else if !errors.Is(aerr, store.ErrNotFound) {
+			return aerr
+		}
+		now := time.Now().UTC()
+		_, cerr := s.store.CommitAppIntent(opCtx, store.AppRecord{
+			Ref:          ref,
+			Spec:         curIntent.Spec,
+			SecretHashes: liveHashes,
+			Source:       curIntent.Source,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}, curRev, curIntent.OperationID)
+		return cerr
+	})
+}
+
 func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemoveRequest) (store.Operation, bool, error) {
 	if s.store == nil || s.ops == nil {
 		return store.Operation{}, false, ErrStoreUnavailable
@@ -869,11 +1105,31 @@ func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemove
 	if err := model.CheckName(ref.Name); err != nil {
 		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("name: %w", err)}
 	}
+	if err := s.reconcilePendingAppIntent(ctx, ref); err != nil && !errors.Is(err, store.ErrLockHeld) {
+		return store.Operation{}, false, err
+	}
 	expectedClusterRev := req.ExpectedClusterRevision
 	expectedAppRev := req.ExpectedAppRevision
+	reqHash := idempotencyRequestHash(struct {
+		Ref                     model.AppRef    `json:"ref"`
+		ExpectedClusterRevision int64           `json:"expected_cluster_revision"`
+		ExpectedAppRevision     int64           `json:"expected_app_revision"`
+		PlannedApp              *model.AppState   `json:"planned_app,omitempty"`
+		PlannedPushed           []registry.Pushed `json:"planned_pushed,omitempty"`
+		HasPlannedPushed        bool            `json:"has_planned_pushed,omitempty"`
+	}{
+		Ref:                     ref,
+		ExpectedClusterRevision: expectedClusterRev,
+		ExpectedAppRevision:     expectedAppRev,
+		PlannedApp:              req.PlannedApp,
+		PlannedPushed:           req.PlannedPushed,
+		HasPlannedPushed:        req.HasPlannedPushed,
+	})
 
 	return s.ops.Start(ctx, operations.StartRequest{
 		Kind:                "app.remove",
+		Target:              ref.String(),
+		RequestHash:         reqHash,
 		IdempotencyKey:      req.IdempotencyKey,
 		ExpectedRevision:    &expectedClusterRev,
 		AppRef:              &ref,

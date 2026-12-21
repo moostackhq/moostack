@@ -22,18 +22,25 @@ import (
 
 const clusterLockSilenceTimeout = 25 * time.Second
 
+const (
+	lockConfirmUnknown int32 = iota
+	lockConfirmSupported
+	lockConfirmUnsupported
+)
+
 type ClusterLock struct {
-	client      *Client
-	id          string
-	cancel      context.CancelFunc
-	body        io.ReadCloser
-	done        chan struct{}
-	lost        chan struct{}
-	lostOnce    sync.Once
-	closed      atomic.Bool
-	releasing   atomic.Bool
-	closeOnce   sync.Once
-	releaseOnce sync.Once
+	client       *Client
+	id           string
+	cancel       context.CancelFunc
+	body         io.ReadCloser
+	done         chan struct{}
+	lost         chan struct{}
+	lostOnce     sync.Once
+	confirmState atomic.Int32
+	closed       atomic.Bool
+	releasing    atomic.Bool
+	closeOnce    sync.Once
+	releaseOnce  sync.Once
 }
 
 func (l *ClusterLock) Lost() <-chan struct{} {
@@ -59,6 +66,9 @@ func (l *ClusterLock) Confirm(ctx context.Context) error {
 	}
 	if l.closed.Load() || l.releasing.Load() || l.id == "" {
 		return orchestrator.ErrLockLost
+	}
+	if l.confirmState.Load() == lockConfirmUnsupported {
+		return nil
 	}
 	reqCtx, cancelReq := context.WithCancelCause(ctx)
 	var streamLost atomic.Bool
@@ -86,6 +96,7 @@ func (l *ClusterLock) Confirm(ctx context.Context) error {
 	}
 	if err != nil {
 		if se, ok := errors.AsType[*StatusError](err); ok && se.Code == "lock_lost" {
+			l.confirmState.Store(lockConfirmSupported)
 			l.markLost()
 			return orchestrator.ErrLockLost
 		}
@@ -102,8 +113,14 @@ func (l *ClusterLock) Confirm(ctx context.Context) error {
 		if orchestrator.IsLockLost(ctx, err) {
 			return orchestrator.ErrLockLost
 		}
+		if se, ok := errors.AsType[*StatusError](err); ok && se.StatusCode == http.StatusNotFound && ctx.Err() == nil {
+			if l.confirmState.CompareAndSwap(lockConfirmUnknown, lockConfirmUnsupported) {
+				return nil
+			}
+		}
 		return err
 	}
+	l.confirmState.Store(lockConfirmSupported)
 	select {
 	case <-l.lost:
 		return orchestrator.ErrLockLost
@@ -240,20 +257,23 @@ func (c *Client) AcquireClusterLock(ctx context.Context, kind string) (*ClusterL
 
 	sc := bufio.NewScanner(res.Body)
 	var (
-		evType   string
-		dataLine string
-		holdID   string
-		acquired bool
+		evType          string
+		dataLine        string
+		holdID          string
+		confirmAdvert   bool
+		acquired        bool
 	)
 	for sc.Scan() {
 		line := strings.TrimSuffix(sc.Text(), "\r")
 		if line == "" {
 			if evType == "acquired" {
 				var payload struct {
-					ID string `json:"id"`
+					ID      string `json:"id"`
+					Confirm bool   `json:"confirm"`
 				}
 				if dataLine != "" && json.Unmarshal([]byte(dataLine), &payload) == nil && strings.TrimSpace(payload.ID) != "" {
 					holdID = strings.TrimSpace(payload.ID)
+					confirmAdvert = payload.Confirm
 					acquired = true
 				}
 				break
@@ -297,6 +317,9 @@ func (c *Client) AcquireClusterLock(ctx context.Context, kind string) (*ClusterL
 		done:   done,
 		lost:   make(chan struct{}),
 	}
+	if confirmAdvert {
+		lock.confirmState.Store(lockConfirmSupported)
+	}
 	go func() {
 		defer close(done)
 		silenceTimer := time.AfterFunc(silence, func() {
@@ -323,6 +346,35 @@ func (c *Client) AcquireClusterLock(ctx context.Context, kind string) (*ClusterL
 
 func (c *Client) BootstrapCluster(ctx context.Context, req server.BootstrapClusterRequest) error {
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/cluster/bootstrap", req, nil)
+}
+
+func (c *Client) AcquireUpgradeLock(ctx context.Context, kind string, ttl time.Duration) (server.UpgradeLockResponse, error) {
+	var resp server.UpgradeLockResponse
+	req := server.UpgradeLockRequest{Kind: kind}
+	if ttl > 0 {
+		req.TTLSeconds = int(ttl.Seconds())
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/cluster/upgrade-lock", req, &resp)
+	return resp, err
+}
+
+func (c *Client) RenewUpgradeLock(ctx context.Context, opID, token string, ttl time.Duration) (server.UpgradeLockResponse, error) {
+	var resp server.UpgradeLockResponse
+	req := server.UpgradeLockTokenRequest{Token: token}
+	if ttl > 0 {
+		req.TTLSeconds = int(ttl.Seconds())
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/cluster/upgrade-lock/"+url.PathEscape(opID)+"/renew", req, &resp)
+	return resp, err
+}
+
+func (c *Client) ReleaseUpgradeLock(ctx context.Context, opID, token string, status store.OperationStatus, errMsg string) error {
+	req := server.UpgradeLockReleaseRequest{
+		Token:  token,
+		Status: status,
+		Error:  errMsg,
+	}
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/cluster/upgrade-lock/"+url.PathEscape(opID), req, nil)
 }
 
 func (c *Client) ClusterStateSnapshot(ctx context.Context) (server.ClusterStateSnapshotResponse, error) {

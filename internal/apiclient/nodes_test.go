@@ -5,11 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,7 +168,11 @@ func TestNodeLifecycleClientRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rmOp, _, err := client.RemoveNode(ctx, "node2", server.RemoveNodeRequest{ExpectedClusterRevision: overview2.ClusterRevision, Uninstalled: true})
+	res, err := client.BeginNodeUninstall(ctx, "node2", server.BeginNodeUninstallRequest{ExpectedClusterRevision: overview2.ClusterRevision})
+	if err != nil {
+		t.Fatalf("BeginNodeUninstall: %v", err)
+	}
+	rmOp, _, err := client.RemoveNode(ctx, "node2", server.RemoveNodeRequest{ExpectedClusterRevision: res.ClusterRevision, Uninstalled: true, UninstallToken: res.ReservationID})
 	if err != nil {
 		t.Fatalf("RemoveNode: %v", err)
 	}
@@ -204,4 +210,134 @@ func TestCompleteNodeJoinStreamToleratesPostDoneReset(t *testing.T) {
 	if err != nil || rec.Name != "node2" {
 		t.Fatalf("CompleteNodeJoinStream after post-done reset = (%+v, %v), want node2 with nil err", rec, err)
 	}
+}
+
+func TestClusterLockConfirmNegotiationAndMidStream404FailsClosed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("advertised confirm=true treats 404 as fatal", func(t *testing.T) {
+		t.Parallel()
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "event: acquired\ndata: {\"id\":\"lk-adv\",\"confirm\":true}\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock/lk-adv/confirm":
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/cluster/lock/lk-adv":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+		client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err := lock.Confirm(t.Context()); err == nil {
+			t.Fatal("Confirm returned nil on 404 after server advertised confirm=true, want error")
+		}
+	})
+
+	t.Run("204 then 404 fails closed without confirm advertisement", func(t *testing.T) {
+		t.Parallel()
+		var calls atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "event: acquired\ndata: {\"id\":\"lk-204-404\"}\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock/lk-204-404/confirm":
+				if calls.Add(1) == 1 {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/cluster/lock/lk-204-404":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+		client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err := lock.Confirm(t.Context()); err != nil {
+			t.Fatalf("first Confirm(204) = %v, want nil", err)
+		}
+		if err := lock.Confirm(t.Context()); err == nil {
+			t.Fatal("second Confirm(404 after 204) = nil, want error (lock lost)")
+		}
+	})
+
+	t.Run("genuinely older server without confirm flag caches unsupported on first 404 but fails closed if stream drops", func(t *testing.T) {
+		t.Parallel()
+		dropStream := make(chan struct{})
+		var calls atomic.Int32
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "event: acquired\ndata: {\"id\":\"lk-legacy\"}\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-dropStream:
+				case <-r.Context().Done():
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock/lk-legacy/confirm":
+				calls.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+		client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err := lock.Confirm(t.Context()); err != nil {
+			t.Fatalf("first legacy Confirm(404) = %v, want nil", err)
+		}
+		if err := lock.Confirm(t.Context()); err != nil {
+			t.Fatalf("second legacy Confirm = %v, want nil", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("legacy confirm probes = %d, want 1", calls.Load())
+		}
+		close(dropStream)
+		select {
+		case <-lock.Lost():
+		case <-time.After(3 * time.Second):
+			t.Fatal("lock.Lost() did not close when SSE stream dropped")
+		}
+		if err := lock.Confirm(t.Context()); !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("Confirm after dropped SSE stream = %v, want ErrLockLost", err)
+		}
+	})
 }

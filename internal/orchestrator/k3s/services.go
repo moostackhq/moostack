@@ -1537,7 +1537,7 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 			}
 		}
 	}
-	nodeIPs, err := a.nodeAddresses(ctx, model.Node{}, "")
+	nodeIPs, err := a.nodeAddressesWithPending(ctx, b.effectivePendingNodes(ctx, model.Node{}, ""), "")
 	if err != nil {
 		return fmt.Errorf("applying the console's objects: %w", err)
 	}

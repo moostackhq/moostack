@@ -23,6 +23,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/server"
@@ -2677,4 +2678,377 @@ func (s *stalePrepRaceStore) GetJoinToken(ctx context.Context, id string) (store
 		return store.JoinTokenRecord{}, errors.New("transient GetJoinToken error")
 	}
 	return s.Store.GetJoinToken(ctx, id)
+}
+
+func TestBeginUninstallReservationMutualExclusionAndStrictRemoveGuards(t *testing.T) {
+	t.Parallel()
+	ts, svc, orch, st, tok := newNodeTestEnv(t)
+
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.2"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name: "node2", Target: "root@10.0.0.2:22", HostKey: "ssh-ed25519 AAAA", PrivateAddress: "10.0.0.2",
+		Architecture: "amd64", MemoryMiB: 2048, Status: store.NodeStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ov, err := svc.NodesOverview(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.BeginNodeUninstall(t.Context(), "node2", server.BeginNodeUninstallRequest{
+		ExpectedClusterRevision: ov.ClusterRevision,
+	}); !errors.Is(err, server.ErrNodeNotDrained) {
+		t.Fatalf("BeginNodeUninstall on active worker = %v, want ErrNodeNotDrained", err)
+	}
+	if op, _, err := svc.RemoveNode(t.Context(), "node2", server.RemoveNodeRequest{
+		ExpectedClusterRevision: ov.ClusterRevision, Uninstalled: true,
+	}); err == nil {
+		evs := collectSSEEvents(t, ts, tok, op.ID)
+		if evs[len(evs)-1].Type != "error" {
+			t.Fatalf("RemoveNode(Uninstalled:true) on active worker succeeded: %+v", evs)
+		}
+	}
+
+	drainOp, _, err := svc.DrainNode(t.Context(), "node2", server.DrainNodeRequest{ExpectedClusterRevision: ov.ClusterRevision})
+	if err != nil {
+		t.Fatalf("DrainNode: %v", err)
+	}
+	drainEvs := collectSSEEvents(t, ts, tok, drainOp.ID)
+	if drainEvs[len(drainEvs)-1].Type != "done" {
+		t.Fatalf("DrainNode failed: %+v", drainEvs)
+	}
+	ov2, _ := svc.NodesOverview(t.Context())
+	if _, err := svc.BeginNodeUninstall(t.Context(), "node2", server.BeginNodeUninstallRequest{
+		ExpectedClusterRevision: ov2.ClusterRevision,
+		ExpectedTarget:          "root@10.0.0.99:22",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("BeginNodeUninstall(wrong target) = %v, want ErrConflict", err)
+	}
+	if _, err := svc.BeginNodeUninstall(t.Context(), "node2", server.BeginNodeUninstallRequest{
+		ExpectedClusterRevision: ov2.ClusterRevision,
+		ExpectedHostKey:         "ssh-ed25519 WRONG",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("BeginNodeUninstall(wrong host key) = %v, want ErrConflict", err)
+	}
+	if _, err := svc.BeginNodeUninstall(t.Context(), "node2", server.BeginNodeUninstallRequest{
+		ExpectedClusterRevision: ov2.ClusterRevision,
+		ExpectedPrivateAddress:  "10.0.0.99",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("BeginNodeUninstall(wrong address) = %v, want ErrConflict", err)
+	}
+	res, err := svc.BeginNodeUninstall(t.Context(), "node2", server.BeginNodeUninstallRequest{
+		ExpectedClusterRevision: ov2.ClusterRevision,
+		ExpectedTarget:          "root@10.0.0.2:22",
+		ExpectedHostKey:         "ssh-ed25519 AAAA",
+		ExpectedPrivateAddress:  "10.0.0.2",
+	})
+	if err != nil || res.ReservationID == "" {
+		t.Fatalf("BeginNodeUninstall = (%+v, %v)", res, err)
+	}
+
+	if _, err := svc.CancelNodeRemove(t.Context(), "node2", server.CancelNodeRemoveRequest{
+		ExpectedClusterRevision: res.ClusterRevision,
+	}); err == nil {
+		t.Fatal("CancelNodeRemove succeeded on uninstalling node, want conflict error")
+	}
+
+	badRmOp, _, err := svc.RemoveNode(t.Context(), "node2", server.RemoveNodeRequest{
+		ExpectedClusterRevision: res.ClusterRevision,
+		Uninstalled:             true,
+		UninstallToken:          "wrong-token",
+	})
+	if err == nil {
+		evs := collectSSEEvents(t, ts, tok, badRmOp.ID)
+		if evs[len(evs)-1].Type != "error" {
+			t.Fatalf("RemoveNode with wrong reservation token succeeded: %+v", evs)
+		}
+	}
+
+	okRmOp, _, err := svc.RemoveNode(t.Context(), "node2", server.RemoveNodeRequest{
+		ExpectedClusterRevision: res.ClusterRevision,
+		Uninstalled:             true,
+		UninstallToken:          res.ReservationID,
+		IdempotencyKey:          "rm-node2-key",
+	})
+	if err != nil {
+		t.Fatalf("RemoveNode(valid token): %v", err)
+	}
+	okEvs := collectSSEEvents(t, ts, tok, okRmOp.ID)
+	if okEvs[len(okEvs)-1].Type != "done" {
+		t.Fatalf("RemoveNode(valid token) failed: %+v", okEvs)
+	}
+	if _, err := st.GetNode(t.Context(), "node2"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("node2 still in store after RemoveNode: %v", err)
+	}
+
+	if _, _, err := svc.RemoveNode(t.Context(), "node3", server.RemoveNodeRequest{
+		ExpectedClusterRevision: res.ClusterRevision,
+		Uninstalled:             true,
+		UninstallToken:          res.ReservationID,
+		IdempotencyKey:          "rm-node2-key",
+	}); !errors.Is(err, store.ErrIdempotencyConflict) {
+		t.Fatalf("RemoveNode idempotency key reuse on different node = %v, want ErrIdempotencyConflict", err)
+	}
+	dupOp, dedup, err := svc.RemoveNode(t.Context(), "node2", server.RemoveNodeRequest{
+		ExpectedClusterRevision: res.ClusterRevision,
+		Uninstalled:             true,
+		UninstallToken:          res.ReservationID,
+		IdempotencyKey:          "rm-node2-key",
+	})
+	if err != nil || !dedup || dupOp.ID != okRmOp.ID {
+		t.Fatalf("RemoveNode identical retry = (%+v, dedup=%v, err=%v), want %s", dupOp, dedup, err, okRmOp.ID)
+	}
+}
+
+func TestBeginUninstallAllowsEmptyStoredSSHMetadataAndRacesCancelCleanly(t *testing.T) {
+	t.Parallel()
+	ts, svc, orch, st, tok := newNodeTestEnv(t)
+
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node3", PrivateAddress: netip.MustParseAddr("10.0.0.3"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name: "node3", PrivateAddress: "10.0.0.3",
+		Architecture: "amd64", MemoryMiB: 2048, Status: store.NodeStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ov, _ := svc.NodesOverview(t.Context())
+	drainOp, _, err := svc.DrainNode(t.Context(), "node3", server.DrainNodeRequest{ExpectedClusterRevision: ov.ClusterRevision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evs := collectSSEEvents(t, ts, tok, drainOp.ID); evs[len(evs)-1].Type != "done" {
+		t.Fatalf("DrainNode failed: %+v", evs)
+	}
+	ov2, _ := svc.NodesOverview(t.Context())
+
+	var (
+		wg        sync.WaitGroup
+		beginErr  error
+		cancelErr error
+		beginRes  server.BeginNodeUninstallResponse
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		beginRes, beginErr = svc.BeginNodeUninstall(t.Context(), "node3", server.BeginNodeUninstallRequest{
+			ExpectedClusterRevision: ov2.ClusterRevision,
+			ExpectedTarget:          "root@10.0.0.3:22",
+			ExpectedHostKey:         "ssh-ed25519 CCCC",
+			ExpectedPrivateAddress:  "10.0.0.3",
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, cancelErr = svc.CancelNodeRemove(t.Context(), "node3", server.CancelNodeRemoveRequest{
+			ExpectedClusterRevision: ov2.ClusterRevision,
+		})
+	}()
+	wg.Wait()
+
+	if (beginErr == nil) == (cancelErr == nil) {
+		t.Fatalf("expected exactly one of BeginNodeUninstall/CancelNodeRemove to win: beginErr=%v cancelErr=%v", beginErr, cancelErr)
+	}
+	got, err := st.GetNode(t.Context(), "node3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beginErr == nil && (got.Status != store.NodeStatusUninstalling || got.UninstallToken != beginRes.ReservationID) {
+		t.Fatalf("BeginNodeUninstall won but node state = %+v", got)
+	}
+	if cancelErr == nil && got.Status != store.NodeStatusActive {
+		t.Fatalf("CancelNodeRemove won but node state = %+v", got)
+	}
+}
+
+func TestUsedJoinTokenCompletionAndFailNodeJoinRefusal(t *testing.T) {
+	t.Parallel()
+	_, svc, orch, st, _ := newNodeTestEnv(t)
+
+	created, err := svc.CreateJoinToken(t.Context(), server.CreateJoinTokenRequest{
+		Name: "node2", PrivateAddress: "10.0.0.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PrepareNodeJoin(t.Context(), created.ID, created.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+		PrivateAddress: "10.0.0.2", Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.2"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	rec1, err := svc.CompleteNodeJoin(t.Context(), created.ID, created.Bundle.JoinSecret)
+	if err != nil || rec1.Name != "node2" {
+		t.Fatalf("first CompleteNodeJoin = (%+v, %v)", rec1, err)
+	}
+	rec2, err := svc.CompleteNodeJoin(t.Context(), created.ID, created.Bundle.JoinSecret)
+	if err != nil || rec2.Name != "node2" || rec2.PrivateAddress != "10.0.0.2" {
+		t.Fatalf("retry CompleteNodeJoin on used token = (%+v, %v)", rec2, err)
+	}
+	if err := svc.FailNodeJoin(t.Context(), created.ID, created.Bundle.JoinSecret, "client lost connection"); !errors.Is(err, server.ErrJoinTokenUsed) {
+		t.Fatalf("FailNodeJoin on used token = %v, want ErrJoinTokenUsed", err)
+	}
+	if _, err := st.GetNode(t.Context(), "node2"); err != nil {
+		t.Fatalf("joined worker node2 missing after FailNodeJoin on used token: %v", err)
+	}
+}
+
+func TestReconcileJoinTokensRechecksStalePendingSnapshotBeforeExpiring(t *testing.T) {
+	t.Parallel()
+	baseOrch := &orchestratortest.Fake{}
+	baseOrch.SetServerTLSCA("-----BEGIN CERTIFICATE-----\nPRIVATE-CLUSTER-CA\n-----END CERTIFICATE-----\n")
+	if err := baseOrch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	rawStore, err := sqlite.Open(t.Context(), filepath.Join(t.TempDir(), "stale-expire.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawStore.Close() })
+	raceStore := &stalePrepRaceStore{
+		Store:      rawStore,
+		listPaused: make(chan struct{}),
+		listResume: make(chan struct{}),
+	}
+	svc := server.NewServiceWithOptions(baseOrch, raceStore, "boot-stale-exp")
+	t.Cleanup(func() { svc.Shutdown(context.Background()) })
+
+	created, err := svc.CreateJoinToken(t.Context(), server.CreateJoinTokenRequest{
+		Name: "node2", PrivateAddress: "10.0.0.2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokRec, err := rawStore.GetJoinToken(t.Context(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokRec.ExpiresAt = time.Now().UTC().Add(-time.Second)
+	if err := rawStore.UpdateJoinToken(t.Context(), tokRec); err != nil {
+		t.Fatal(err)
+	}
+
+	raceStore.mu.Lock()
+	raceStore.pauseNextList = true
+	raceStore.mu.Unlock()
+
+	reconcileDone := make(chan error, 1)
+	go func() {
+		reconcileDone <- svc.ReconcileJoinTokens(t.Context())
+	}()
+
+	<-raceStore.listPaused
+	tokRec.Status = store.JoinTokenPrepared
+	tokRec.Interface = "eth0"
+	tokRec.Architecture = "amd64"
+	tokRec.MemoryMiB = 2048
+	if err := rawStore.UpdateJoinToken(t.Context(), tokRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := baseOrch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.2"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	close(raceStore.listResume)
+
+	if err := <-reconcileDone; err != nil {
+		t.Fatalf("ReconcileJoinTokens: %v", err)
+	}
+	gotTok, err := rawStore.GetJoinToken(t.Context(), created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTok.Status != store.JoinTokenUsed {
+		t.Fatalf("ReconcileJoinTokens on expired prepared/ready worker = %+v, want JoinTokenUsed", gotTok)
+	}
+	if _, err := rawStore.GetNode(t.Context(), "node2"); err != nil {
+		t.Fatalf("finalized worker node2 missing in store: %v", err)
+	}
+
+	failedTok, err := svc.CreateJoinToken(t.Context(), server.CreateJoinTokenRequest{
+		Name: "node4", PrivateAddress: "10.0.0.4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fRec, err := rawStore.GetJoinToken(t.Context(), failedTok.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fRec.Error = "agent install failed"
+	fRec.ExpiresAt = time.Now().UTC().Add(-time.Second)
+	if err := rawStore.UpdateJoinToken(t.Context(), fRec); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ReconcileJoinTokens(t.Context()); err != nil {
+		t.Fatalf("ReconcileJoinTokens(deferred fail): %v", err)
+	}
+	gotFailed, err := rawStore.GetJoinToken(t.Context(), failedTok.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotFailed.Status != store.JoinTokenFailed || gotFailed.Error != "agent install failed" {
+		t.Fatalf("deferred failed join token = (%q, %q), want (failed, agent install failed)", gotFailed.Status, gotFailed.Error)
+	}
+}
+
+func TestDrainNodeDoesNotOverwriteConcurrentSyncNodeSSH(t *testing.T) {
+	t.Parallel()
+	ts, svc, orch, st, tok := newNodeTestEnv(t)
+
+	if err := orch.AddNode(t.Context(), orchestratortest.Host{}, model.Node{
+		Name: "node2", PrivateAddress: netip.MustParseAddr("10.0.0.2"), Architecture: "amd64", MemoryMiB: 2048,
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	const oldKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+	const newKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG1Y9m3r8pM7qV5k2bR9xW4cT6nL1zH0jF3dS8aK2eP9"
+	now := time.Now().UTC()
+	if err := st.UpsertNode(t.Context(), store.NodeRecord{
+		Name: "node2", Target: "root@old-target:22", HostKey: oldKey, PrivateAddress: "10.0.0.2",
+		Architecture: "amd64", MemoryMiB: 2048, Status: store.NodeStatusActive, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.SyncNodeSSH(t.Context(), "node2", server.SyncNodeSSHRequest{
+		Target: "root@new-target:22", HostKey: newKey,
+	}); err != nil {
+		t.Fatalf("SyncNodeSSH: %v", err)
+	}
+	ov, _ := svc.NodesOverview(t.Context())
+	op, _, err := svc.DrainNode(t.Context(), "node2", server.DrainNodeRequest{
+		ExpectedClusterRevision: ov.ClusterRevision,
+	})
+	if err != nil {
+		t.Fatalf("DrainNode: %v", err)
+	}
+	evs := collectSSEEvents(t, ts, tok, op.ID)
+	if evs[len(evs)-1].Type != "done" {
+		t.Fatalf("DrainNode failed: %+v", evs)
+	}
+	got, err := st.GetNode(t.Context(), "node2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Target != "root@new-target:22" || got.HostKey != newKey || got.Status != store.NodeStatusPendingUninstall {
+		t.Fatalf("node2 after SyncNodeSSH + DrainNode = %+v, want preserved new SSH target/key and pending-uninstall", got)
+	}
 }

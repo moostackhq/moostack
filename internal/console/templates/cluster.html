@@ -27,6 +27,27 @@
 <p role="alert" class="alert alert-error mb-4">{{.Error}}</p>
 {{- end}}
 
+{{- if .Conflict}}
+<div class="card bg-base-200 border border-warning mb-6">
+<div class="card-body p-4 space-y-2">
+<div class="font-semibold text-base">Conflicting changes (cluster is now at revision {{.Snapshot.ClusterRevision}})</div>
+{{- if .Conflicts}}
+<div class="overflow-x-auto">
+<table class="table table-sm">
+<thead><tr><th>Setting</th><th>Current cluster value</th><th>Your submitted value</th></tr></thead>
+<tbody>
+{{- range .Conflicts}}
+<tr><td class="font-medium">{{.Field}}</td><td><code>{{.Current}}</code></td><td><code>{{.Proposed}}</code></td></tr>
+{{- end}}
+</tbody>
+</table>
+</div>
+{{- end}}
+<p class="text-sm text-base-content/80">Review the current values above. Adjust your inputs and click <strong>Preview changes</strong> against revision {{.Snapshot.ClusterRevision}}, or <a href="/console/cluster" class="link">reload the latest settings</a>.</p>
+</div>
+</div>
+{{- end}}
+
 {{- if .Plan}}
 <div class="card bg-base-200 border border-base-300 mb-6">
 <div class="card-body p-4 space-y-2">
@@ -176,7 +197,11 @@
 
 <div class="flex flex-wrap gap-3">
 <button type="submit" name="action" value="plan" class="btn btn-outline">Preview changes</button>
+{{- if .Conflict}}
+<a href="/console/cluster" class="btn btn-ghost">Reload latest settings</a>
+{{- else}}
 <button type="submit" name="action" value="apply" class="btn btn-primary">Apply changes</button>
+{{- end}}
 </div>
 </form>
 </main>

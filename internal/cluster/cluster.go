@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -130,6 +131,7 @@ type ServerNodeInfo struct {
 	ControlPlane bool
 	Managed      bool
 	Status       string
+	Address      string
 	Target       string
 	HostKey      string
 	Readiness    model.NodeReadiness
@@ -151,18 +153,46 @@ type ServerJoinToken struct {
 // server-side cluster configuration endpoints.
 var ErrServerConfigUnsupported = errors.New("server does not support cluster configuration API")
 
+// ErrJoinRejected reports an authoritative server rejection of a join token.
+var ErrJoinRejected = errors.New("worker join rejected by server")
+
+// ErrJoinAlreadySucceeded reports that a join token already finalized on the
+// server when attempting to report failure.
+var ErrJoinAlreadySucceeded = errors.New("worker join already succeeded")
+
+type ConfirmedConfigPlan struct {
+	ACME     *PlannedACMEChange
+	Storage  *PlannedStorageChange
+	Features *PlannedFeaturesChange
+	Domain   *PlannedDomainChange
+}
+
+type UpgradeLockReservation struct {
+	OperationID string
+	Token       string
+	ExpiresAt   time.Time
+}
+
+type UpgradeLockClient interface {
+	AcquireUpgradeLock(ctx context.Context, kind string, ttl time.Duration) (UpgradeLockReservation, error)
+	RenewUpgradeLock(ctx context.Context, opID, token string, ttl time.Duration) (UpgradeLockReservation, error)
+	ReleaseUpgradeLock(ctx context.Context, opID, token string, failed bool, errMsg string) error
+	BootstrapClusterWithLock(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *Node, lock *UpgradeLockReservation) error
+}
+
 type NodeLifecycleClient interface {
 	ClusterSnapshot(ctx context.Context) (State, bool, error)
 	BootstrapCluster(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *Node) error
-	ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, domain *PlannedDomainChange, onProgress func(phase string, p orchestrator.Progress)) error
+	ApplyClusterConfig(ctx context.Context, desired clusterdir.Cluster, creds map[string]map[string]string, confirmed ConfirmedConfigPlan, onProgress func(phase string, p orchestrator.Progress)) error
 	NodesOverview(ctx context.Context) (ServerNodesOverview, error)
 	SyncNodeSSH(ctx context.Context, name, target, hostKey string) error
 	CreateJoinToken(ctx context.Context, name, privateAddr, target, hostKey string) (ServerJoinToken, error)
 	PrepareNodeJoin(ctx context.Context, id, joinSecret string, node model.Node, target, hostKey string) error
 	CompleteNodeJoin(ctx context.Context, id, joinSecret string, onProgress func(orchestrator.Progress)) error
 	FailNodeJoin(ctx context.Context, id, joinSecret, reason string) error
-	DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) error
-	RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled, loseVolumes bool, onProgress func(orchestrator.Progress)) error
+	DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) (int64, error)
+	BeginNodeUninstall(ctx context.Context, name string, expectedRev int64, target, hostKey, privateAddr string) (int64, string, error)
+	RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled bool, uninstallToken string, loseVolumes bool, onProgress func(orchestrator.Progress)) error
 }
 
 type NodeServerFactory func(ctx context.Context, cp Host, cpNode Node, cl clusterdir.Cluster, orch Orchestrator) (NodeLifecycleClient, func(), error)

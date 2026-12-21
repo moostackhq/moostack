@@ -56,6 +56,8 @@ var (
 	ErrInvalidNodeRequest = errors.New("invalid node request")
 	ErrNodeStillRunning   = fmt.Errorf("%w: node is still running", store.ErrConflict)
 	ErrNodeNotDrained     = fmt.Errorf("%w: node is not drained", store.ErrConflict)
+	ErrJoinTokenUsed      = fmt.Errorf("%w: join token already succeeded", store.ErrConflict)
+	ErrJoinFailed         = errors.New("node join failed")
 )
 
 type nodeValidationError struct{ err error }
@@ -164,10 +166,25 @@ type CancelNodeRemoveRequest struct {
 	ExpectedClusterRevision int64 `json:"expected_cluster_revision"`
 }
 
+type BeginNodeUninstallRequest struct {
+	ExpectedClusterRevision int64  `json:"expected_cluster_revision"`
+	ExpectedTarget          string `json:"expected_target,omitempty"`
+	ExpectedHostKey         string `json:"expected_host_key,omitempty"`
+	ExpectedPrivateAddress  string `json:"expected_private_address,omitempty"`
+}
+
+type BeginNodeUninstallResponse struct {
+	Node            string           `json:"node"`
+	Status          store.NodeStatus `json:"status"`
+	ClusterRevision int64            `json:"cluster_revision"`
+	ReservationID   string           `json:"reservation_id"`
+}
+
 type RemoveNodeRequest struct {
 	ExpectedClusterRevision int64  `json:"expected_cluster_revision"`
 	Force                   bool   `json:"force,omitempty"`
 	Uninstalled             bool   `json:"uninstalled,omitempty"`
+	UninstallToken          string `json:"uninstall_token,omitempty"`
 	LoseVolumes             bool   `json:"lose_volumes,omitempty"`
 	IdempotencyKey          string `json:"idempotency_key,omitempty"`
 }
@@ -565,7 +582,7 @@ func (s *Service) NodesOverview(ctx context.Context) (NodesOverviewResponse, err
 				v.LocalVolumes = vols
 			}
 		}
-		if v.Status == store.NodeStatusPendingUninstall {
+		if v.Status == store.NodeStatusPendingUninstall || v.Status == store.NodeStatusUninstalling {
 			v.UninstallCommand = uninstallCmd
 		}
 		views = append(views, v)
@@ -1063,6 +1080,29 @@ func (s *Service) reconcilePendingNodeIsolation(ctx context.Context, extra *mode
 	return s.reconcilePendingNodeIsolationLocked(ctx, extra, exclude, "")
 }
 
+func (s *Service) activePendingNodes(ctx context.Context, exclude, excludeTokenID string) ([]model.Node, error) {
+	if s.store == nil {
+		return nil, nil
+	}
+	toks, err := s.store.ListJoinTokens(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing join tokens: %w", err)
+	}
+	now := time.Now().UTC()
+	var pending []model.Node
+	seen := map[string]bool{}
+	for _, t := range toks {
+		if t.ID == excludeTokenID {
+			continue
+		}
+		if t.Status == store.JoinTokenPrepared && s.isJoinTokenActive(t, now) && t.NodeName != "" && t.NodeName != exclude && !seen[t.NodeName] {
+			pending = append(pending, nodeFromJoinToken(t))
+			seen[t.NodeName] = true
+		}
+	}
+	return pending, nil
+}
+
 func (s *Service) reconcilePendingNodeIsolationLocked(ctx context.Context, extra *model.Node, exclude, excludeTokenID string) error {
 	var pending []model.Node
 	seen := map[string]bool{}
@@ -1070,20 +1110,14 @@ func (s *Service) reconcilePendingNodeIsolationLocked(ctx context.Context, extra
 		pending = append(pending, *extra)
 		seen[extra.Name] = true
 	}
-	if s.store != nil {
-		toks, err := s.store.ListJoinTokens(ctx)
-		if err != nil {
-			return fmt.Errorf("listing join tokens: %w", err)
-		}
-		now := time.Now().UTC()
-		for _, t := range toks {
-			if t.ID == excludeTokenID {
-				continue
-			}
-			if t.Status == store.JoinTokenPrepared && s.isJoinTokenActive(t, now) && t.NodeName != "" && t.NodeName != exclude && !seen[t.NodeName] {
-				pending = append(pending, nodeFromJoinToken(t))
-				seen[t.NodeName] = true
-			}
+	storedPending, err := s.activePendingNodes(ctx, exclude, excludeTokenID)
+	if err != nil {
+		return err
+	}
+	for _, n := range storedPending {
+		if !seen[n.Name] {
+			pending = append(pending, n)
+			seen[n.Name] = true
 		}
 	}
 	return s.cluster.ReconcileNodeIsolation(ctx, pending, exclude)
@@ -1097,6 +1131,63 @@ func (s *Service) CompleteNodeJoin(ctx context.Context, id, secret string) (stor
 	return s.CompleteNodeJoinWithProgress(ctx, id, secret, nil)
 }
 
+func idempotencyRequestHash(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Service) nodeRecordFromUsedToken(ctx context.Context, tok store.JoinTokenRecord) (store.NodeRecord, error) {
+	if existing, err := s.store.GetNode(ctx, tok.NodeName); err == nil {
+		if !existing.ControlPlane &&
+			existing.PrivateAddress == tok.PrivateAddress &&
+			existing.PublicAddress == tok.PublicAddress &&
+			existing.Target == tok.Target &&
+			existing.HostKey == tok.HostKey {
+			return existing, nil
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return store.NodeRecord{}, err
+	}
+	ts := tok.CreatedAt
+	if tok.UsedAt != nil && !tok.UsedAt.IsZero() {
+		ts = *tok.UsedAt
+	}
+	return store.NodeRecord{
+		Name:           tok.NodeName,
+		ControlPlane:   false,
+		Target:         tok.Target,
+		HostKey:        tok.HostKey,
+		PrivateAddress: tok.PrivateAddress,
+		Interface:      tok.Interface,
+		PublicAddress:  tok.PublicAddress,
+		Architecture:   tok.Architecture,
+		MemoryMiB:      tok.MemoryMiB,
+		Status:         store.NodeStatusActive,
+		CreatedAt:      ts,
+		UpdatedAt:      ts,
+	}, nil
+}
+
+func (s *Service) initClusterFallback(ctx context.Context) *store.ClusterRecord {
+	if s.store == nil {
+		return nil
+	}
+	if _, err := s.store.GetClusterState(ctx); err == nil {
+		return nil
+	}
+	base, err := s.readClusterBaseline(ctx)
+	if err != nil {
+		return nil
+	}
+	rec := initialClusterRecordFromBaseline(base)
+	rec.Source = cmp.Or(rec.Source, model.AppSourceConsole)
+	return &rec
+}
+
 // CompleteNodeJoinWithProgress behaves like CompleteNodeJoin while forwarding
 // readiness wait progress events to onProgress.
 func (s *Service) CompleteNodeJoinWithProgress(ctx context.Context, id, secret string, onProgress func(orchestrator.Progress)) (store.NodeRecord, error) {
@@ -1105,7 +1196,7 @@ func (s *Service) CompleteNodeJoinWithProgress(ctx context.Context, id, secret s
 		return store.NodeRecord{}, err
 	}
 	if tok.Status == store.JoinTokenUsed {
-		return s.store.GetNode(ctx, tok.NodeName)
+		return s.nodeRecordFromUsedToken(ctx, tok)
 	}
 	if tok.Status != store.JoinTokenPrepared {
 		return store.NodeRecord{}, fmt.Errorf("%w: join token is in state %s", store.ErrConflict, tok.Status)
@@ -1132,10 +1223,15 @@ func (s *Service) CompleteNodeJoinWithProgress(ctx context.Context, id, secret s
 		}
 		undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), joinRollbackTimeout)
 		defer cancel()
-		if rerr := s.rollbackJoinToken(undo, tok, err.Error(), store.JoinTokenFailed); rerr != nil {
+		if rerr := s.rollbackJoinToken(undo, tok, err.Error(), store.JoinTokenFailed); errors.Is(rerr, ErrJoinTokenUsed) {
+			if latest, gerr := s.store.GetJoinToken(undo, tok.ID); gerr == nil && latest.Status == store.JoinTokenUsed {
+				return s.nodeRecordFromUsedToken(undo, latest)
+			}
+			return s.nodeRecordFromUsedToken(undo, tok)
+		} else if rerr != nil {
 			s.recordPendingJoinRollback(tok.ID, err.Error(), store.JoinTokenFailed, time.Now().UTC())
 		}
-		return store.NodeRecord{}, fmt.Errorf("waiting for %s to join: %w", tok.NodeName, err)
+		return store.NodeRecord{}, fmt.Errorf("%w: waiting for %s to join: %w", ErrJoinFailed, tok.NodeName, err)
 	}
 	return s.finalizeJoinedNode(ctx, tok, node)
 }
@@ -1175,7 +1271,7 @@ func (s *Service) finalizeJoinedNodeLocked(ctx context.Context, tok store.JoinTo
 	}
 	if cur.Status == store.JoinTokenUsed {
 		s.clearPendingJoinRollback(cur.ID)
-		return s.store.GetNode(ctx, cur.NodeName)
+		return s.nodeRecordFromUsedToken(ctx, cur)
 	}
 	if cur.Status != store.JoinTokenPrepared {
 		return store.NodeRecord{}, fmt.Errorf("%w: join token is in state %s", store.ErrConflict, cur.Status)
@@ -1238,16 +1334,11 @@ func (s *Service) finalizeJoinedNodeLocked(ctx context.Context, tok store.JoinTo
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
-	if err := s.store.UpsertNode(ctx, rec); err != nil {
-		return store.NodeRecord{}, fmt.Errorf("recording joined node %s: %w", node.Name, err)
-	}
-	if _, err := s.bumpClusterRevision(ctx, ""); err != nil {
-		slog.WarnContext(ctx, "bumping cluster revision after node join", "node", node.Name, "err", err)
-	}
 	tok.Status = store.JoinTokenUsed
 	tok.UsedAt = &now
-	if err := s.store.UpdateJoinToken(ctx, tok); err != nil {
-		return store.NodeRecord{}, err
+	initCluster := s.initClusterFallback(ctx)
+	if _, err := s.store.FinalizeNodeJoin(ctx, rec, tok, initCluster, now); err != nil {
+		return store.NodeRecord{}, fmt.Errorf("finalizing joined node %s: %w", node.Name, err)
 	}
 	s.clearPendingJoinRollback(tok.ID)
 	return rec, nil
@@ -1259,6 +1350,9 @@ func (s *Service) FailNodeJoin(ctx context.Context, id, secret, reason string) e
 	tok, err := s.authenticateJoinSecret(ctx, id, secret)
 	if err != nil {
 		return err
+	}
+	if tok.Status == store.JoinTokenUsed {
+		return ErrJoinTokenUsed
 	}
 	if tok.Status.Terminal() {
 		return nil
@@ -1285,7 +1379,10 @@ func (s *Service) RevokeJoinToken(ctx context.Context, id string) error {
 	if tok.Status.Terminal() {
 		return nil
 	}
-	return s.rollbackJoinToken(ctx, tok, "revoked by operator", store.JoinTokenRevoked)
+	if err := s.rollbackJoinToken(ctx, tok, "revoked by operator", store.JoinTokenRevoked); err != nil && !errors.Is(err, ErrJoinTokenUsed) {
+		return err
+	}
+	return nil
 }
 
 func (s *Service) recordPendingJoinRollback(id, reason string, status store.JoinTokenStatus, now time.Time) {
@@ -1387,6 +1484,102 @@ func (s *Service) clearPendingJoinRollback(id string) {
 	s.joinMu.Unlock()
 }
 
+type expiryAction int
+
+const (
+	expirySkip expiryAction = iota
+	expiryFinalize
+	expiryRollback
+)
+
+func (s *Service) recheckJoinExpiryLocked(ctx context.Context, snap store.JoinTokenRecord, now time.Time) (store.JoinTokenRecord, expiryAction, model.Node, error) {
+	cur, err := s.store.GetJoinToken(ctx, snap.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.clearPendingJoinRollback(snap.ID)
+			return store.JoinTokenRecord{}, expirySkip, model.Node{}, nil
+		}
+		return store.JoinTokenRecord{}, expirySkip, model.Node{}, err
+	}
+	if cur.Status.Terminal() {
+		s.clearPendingJoinRollback(cur.ID)
+		return cur, expirySkip, model.Node{}, nil
+	}
+	if cur.RevokedAt != nil || cur.Error != "" || s.hasPendingJoinRollback(cur.ID) {
+		return cur, expiryRollback, model.Node{}, nil
+	}
+	if cur.ExpiresAt.After(now) {
+		return cur, expirySkip, model.Node{}, nil
+	}
+	if cur.Status == store.JoinTokenPending && cur.BundleFetchedAt != nil && s.isPreparingJoinToken(cur.ID) {
+		return cur, expirySkip, model.Node{}, nil
+	}
+	if cur.Status == store.JoinTokenPrepared && cur.NodeName != "" {
+		superseded, serr := s.hasActiveReplacementJoinTokenLocked(ctx, cur.ID, cur.NodeName, now)
+		if serr != nil {
+			return cur, expirySkip, model.Node{}, serr
+		}
+		if !superseded {
+			if _, gerr := s.store.GetNode(ctx, cur.NodeName); gerr == nil {
+				superseded = true
+			} else if !errors.Is(gerr, store.ErrNotFound) {
+				return cur, expirySkip, model.Node{}, gerr
+			}
+		}
+		if !superseded {
+			liveNodes, nerr := s.cluster.Nodes(ctx)
+			if nerr != nil {
+				return cur, expirySkip, model.Node{}, nerr
+			}
+			node := nodeFromJoinToken(cur)
+			for _, ln := range liveNodes {
+				if ln.Name == cur.NodeName && ln.Readiness == model.NodeReady && liveNodeMatchesExpectedAddresses(ln, node) {
+					return cur, expiryFinalize, node, nil
+				}
+			}
+		}
+	}
+	return cur, expiryRollback, model.Node{}, nil
+}
+
+func (s *Service) expireJoinToken(ctx context.Context, snap store.JoinTokenRecord) error {
+	if s.store == nil || s.ops == nil {
+		return errors.New("state store is unavailable")
+	}
+	s.joinOpMu.Lock()
+	defer s.joinOpMu.Unlock()
+	return s.ops.RunSync(ctx, "node.join-rollback", func(opCtx context.Context) error {
+		cur, action, readyNode, err := s.recheckJoinExpiryLocked(opCtx, snap, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		switch action {
+		case expirySkip:
+			return nil
+		case expiryFinalize:
+			_, ferr := s.finalizeJoinedNodeLocked(opCtx, cur, readyNode)
+			return ferr
+		default:
+			reason := joinTokenExpiredMsg
+			status := store.JoinTokenExpired
+			if cur.RevokedAt != nil {
+				reason = cmp.Or(cur.Error, "revoked by operator")
+				status = store.JoinTokenRevoked
+			} else if cur.Error != "" && cur.Error != joinTokenExpiringIntent {
+				reason = cur.Error
+				status = store.JoinTokenFailed
+			} else if pending, ok := s.pendingJoinRollback(cur.ID); ok && pending.status != "" {
+				reason = cmp.Or(pending.reason, reason)
+				status = pending.status
+			}
+			if rerr := s.rollbackJoinTokenLocked(opCtx, cur, reason, status); rerr != nil && !errors.Is(rerr, ErrJoinTokenUsed) {
+				return rerr
+			}
+			return nil
+		}
+	})
+}
+
 func (s *Service) rollbackJoinToken(ctx context.Context, tok store.JoinTokenRecord, reason string, status store.JoinTokenStatus) error {
 	if s.store == nil || s.ops == nil {
 		return errors.New("state store is unavailable")
@@ -1396,7 +1589,7 @@ func (s *Service) rollbackJoinToken(ctx context.Context, tok store.JoinTokenReco
 	err := s.ops.RunSync(ctx, "node.join-rollback", func(opCtx context.Context) error {
 		return s.rollbackJoinTokenLocked(opCtx, tok, reason, status)
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrJoinTokenUsed) {
 		s.persistDeferredRollbackIntentLocked(ctx, tok, reason, status, time.Now().UTC())
 	}
 	return err
@@ -1415,7 +1608,7 @@ func (s *Service) persistDeferredRollbackIntentLocked(ctx context.Context, tok s
 			s.clearPendingJoinRollback(tok.ID)
 			return
 		}
-		if reason == joinTokenPrepInterruptedMsg && cur.Status != store.JoinTokenPending && cur.Error == "" && cur.RevokedAt == nil && !s.hasPendingJoinRollback(cur.ID) {
+		if reason == joinTokenPrepInterruptedMsg && (cur.Status != store.JoinTokenPending || cur.BundleFetchedAt == nil || s.isPreparingJoinToken(cur.ID)) && cur.Error == "" && cur.RevokedAt == nil && !s.hasPendingJoinRollback(cur.ID) {
 			return
 		}
 		tok = cur
@@ -1466,9 +1659,12 @@ func (s *Service) rollbackJoinTokenLocked(ctx context.Context, tok store.JoinTok
 	if inStore {
 		if cur.Status.Terminal() {
 			s.clearPendingJoinRollback(tok.ID)
+			if cur.Status == store.JoinTokenUsed {
+				return ErrJoinTokenUsed
+			}
 			return nil
 		}
-		if reason == joinTokenPrepInterruptedMsg && cur.Status != store.JoinTokenPending && cur.Error == "" && cur.RevokedAt == nil && !s.hasPendingJoinRollback(cur.ID) {
+		if reason == joinTokenPrepInterruptedMsg && (cur.Status != store.JoinTokenPending || cur.BundleFetchedAt == nil || s.isPreparingJoinToken(cur.ID)) && cur.Error == "" && cur.RevokedAt == nil && !s.hasPendingJoinRollback(cur.ID) {
 			return nil
 		}
 		tok = cur
@@ -1552,7 +1748,11 @@ func (s *Service) rollbackJoinTokenLocked(ctx context.Context, tok store.JoinTok
 
 	if wasPrepared {
 		if deleteNode {
-			if err := s.cluster.DeleteNode(ctx, tok.NodeName, nil); err != nil {
+			deleteCtx := ctx
+			if pending, perr := s.activePendingNodes(ctx, excludeName, tok.ID); perr == nil {
+				deleteCtx = orchestrator.WithPendingNodes(ctx, pending)
+			}
+			if err := s.cluster.DeleteNode(deleteCtx, tok.NodeName, nil); err != nil {
 				if inStore && !intentPersisted {
 					s.persistRollbackIntentLocked(ctx, tok, reason, status, now, intentRevokedAt)
 				}
@@ -1719,7 +1919,7 @@ func (s *Service) ReconcileJoinTokens(ctx context.Context) error {
 				}
 			}
 		}
-		if rollingBack || !tok.ExpiresAt.After(now) {
+		if rollingBack {
 			if tok.Status == store.JoinTokenPrepared && nodesErr != nil {
 				continue
 			}
@@ -1744,6 +1944,14 @@ func (s *Service) ReconcileJoinTokens(ctx context.Context) error {
 				reason = joinTokenPrepInterruptedMsg
 			}
 			if rerr := s.rollbackJoinToken(ctx, tok, reason, targetStatus); rerr != nil {
+				slog.WarnContext(ctx, "expiring join token", "id", tok.ID, "err", rerr)
+				errs = append(errs, rerr)
+			}
+		} else if !tok.ExpiresAt.After(now) {
+			if tok.Status == store.JoinTokenPrepared && nodesErr != nil {
+				continue
+			}
+			if rerr := s.expireJoinToken(ctx, tok); rerr != nil {
 				slog.WarnContext(ctx, "expiring join token", "id", tok.ID, "err", rerr)
 				errs = append(errs, rerr)
 			}
@@ -1782,8 +1990,8 @@ func (s *Service) SyncNodeSSH(ctx context.Context, name string, req SyncNodeSSHR
 		return err
 	}
 	return s.ops.RunSync(ctx, "node.sync-ssh", func(ctx context.Context) error {
-		rec, err := s.store.GetNode(ctx, name)
-		if errors.Is(err, store.ErrNotFound) {
+		var fallback *store.NodeRecord
+		if _, err := s.store.GetNode(ctx, name); errors.Is(err, store.ErrNotFound) {
 			nodes, nerr := s.cluster.Nodes(ctx)
 			if nerr != nil {
 				return nerr
@@ -1798,7 +2006,7 @@ func (s *Service) SyncNodeSSH(ctx context.Context, name string, req SyncNodeSSHR
 			if found == nil {
 				return store.ErrNotFound
 			}
-			rec = store.NodeRecord{
+			fallback = &store.NodeRecord{
 				Name:           found.Name,
 				ControlPlane:   found.ControlPlane,
 				PrivateAddress: found.Address,
@@ -1810,10 +2018,9 @@ func (s *Service) SyncNodeSSH(ctx context.Context, name string, req SyncNodeSSHR
 		} else if err != nil {
 			return err
 		}
-		rec.Target = sshTarget
-		rec.HostKey = sshHostKey
-		rec.UpdatedAt = time.Now().UTC()
-		return s.store.UpsertNode(ctx, rec)
+		initCluster := s.initClusterFallback(ctx)
+		_, _, err := s.store.SyncNodeSSHAndBumpRevision(ctx, name, sshTarget, sshHostKey, fallback, initCluster, time.Now().UTC())
+		return err
 	})
 }
 
@@ -1827,6 +2034,23 @@ func (s *Service) DrainNode(ctx context.Context, name string, req DrainNodeReque
 	}
 	if err := clusterdir.CheckName(name); err != nil {
 		return store.Operation{}, false, nodeValidationError{err: err}
+	}
+	reqHash := idempotencyRequestHash(struct {
+		Name                    string `json:"name"`
+		LoseVolumes             bool   `json:"lose_volumes"`
+		ExpectedClusterRevision int64  `json:"expected_cluster_revision"`
+	}{
+		Name:                    name,
+		LoseVolumes:             req.LoseVolumes,
+		ExpectedClusterRevision: req.ExpectedClusterRevision,
+	})
+	if req.IdempotencyKey != "" {
+		if existing, ierr := s.store.GetOperationByIdempotencyKey(ctx, req.IdempotencyKey); ierr == nil {
+			if existing.Kind == "node.drain" && existing.Target == name && existing.RequestHash == reqHash {
+				return existing, true, nil
+			}
+			return store.Operation{}, false, store.ErrIdempotencyConflict
+		}
 	}
 	base, err := s.readClusterBaseline(ctx)
 	if err != nil {
@@ -1854,6 +2078,9 @@ func (s *Service) DrainNode(ctx context.Context, name string, req DrainNodeReque
 	if (liveNode != nil && liveNode.ControlPlane) || (storedNode != nil && storedNode.ControlPlane) {
 		return store.Operation{}, false, nodeValidationError{err: errors.New("cannot drain or remove the control plane node through the server API")}
 	}
+	if storedNode != nil && storedNode.Status == store.NodeStatusUninstalling {
+		return store.Operation{}, false, fmt.Errorf("%w: node %s uninstall has already started", store.ErrConflict, name)
+	}
 	if !req.LoseVolumes {
 		vols, verr := s.cluster.NodeVolumes(ctx, name)
 		if verr != nil {
@@ -1867,10 +2094,61 @@ func (s *Service) DrainNode(ctx context.Context, name string, req DrainNodeReque
 	expectedRev := req.ExpectedClusterRevision
 	return s.ops.Start(ctx, operations.StartRequest{
 		Kind:             "node.drain",
+		Target:           name,
+		RequestHash:      reqHash,
 		IdempotencyKey:   req.IdempotencyKey,
 		ExpectedRevision: &expectedRev,
 	}, func(opCtx context.Context, h *operations.Handle) error {
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "running"})
+
+		curStored, gerr := s.store.GetNode(opCtx, name)
+		hasStored := gerr == nil
+		if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "failed"})
+			return gerr
+		}
+		if hasStored {
+			if curStored.ControlPlane {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "failed"})
+				return nodeValidationError{err: errors.New("cannot drain or remove the control plane node through the server API")}
+			}
+			if curStored.Status == store.NodeStatusUninstalling {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "failed"})
+				return fmt.Errorf("%w: node %s uninstall has already started", store.ErrConflict, name)
+			}
+		}
+		var fallbackInsert *store.NodeRecord
+		if !hasStored {
+			nodesNow, nerr := s.cluster.Nodes(opCtx)
+			if nerr != nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "failed"})
+				return nerr
+			}
+			var foundLive *model.NodeState
+			for i := range nodesNow {
+				if nodesNow[i].Name == name {
+					foundLive = &nodesNow[i]
+					break
+				}
+			}
+			if foundLive == nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "failed"})
+				return store.ErrNotFound
+			}
+			if foundLive.ControlPlane {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "failed"})
+				return nodeValidationError{err: errors.New("cannot drain or remove the control plane node through the server API")}
+			}
+			now := time.Now().UTC()
+			fallbackInsert = &store.NodeRecord{
+				Name:           name,
+				PrivateAddress: foundLive.Address,
+				PublicAddress:  foundLive.PublicAddress,
+				Architecture:   foundLive.Architecture,
+				MemoryMiB:      foundLive.MemoryMiB,
+				CreatedAt:      now,
+			}
+		}
 
 		tell := func(p orchestrator.Progress) {
 			_ = h.Emit(opCtx, "progress", ProgressEventPayload{
@@ -1886,30 +2164,20 @@ func (s *Service) DrainNode(ctx context.Context, name string, req DrainNodeReque
 			return err
 		}
 
-		now := time.Now().UTC()
-		var rec store.NodeRecord
-		if storedNode != nil {
-			rec = *storedNode
-		} else {
-			rec = store.NodeRecord{
-				Name:           name,
-				PrivateAddress: liveNode.Address,
-				PublicAddress:  liveNode.PublicAddress,
-				Architecture:   liveNode.Architecture,
-				MemoryMiB:      liveNode.MemoryMiB,
-				CreatedAt:      now,
-			}
-		}
-		rec.Status = store.NodeStatusPendingUninstall
-		rec.UpdatedAt = now
-		if err := s.store.UpsertNode(opCtx, rec); err != nil {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "failed"})
-			return fmt.Errorf("marking %s pending-uninstall: %w", name, err)
-		}
-		newRev, err := s.bumpClusterRevision(opCtx, "")
+		initCluster := s.initClusterFallback(opCtx)
+		_, newRev, err := s.store.TransitionNodeStatusAndBumpRevision(
+			opCtx,
+			name,
+			[]store.NodeStatus{store.NodeStatusActive, store.NodeStatusPendingUninstall},
+			store.NodeStatusPendingUninstall,
+			"",
+			fallbackInsert,
+			initCluster,
+			time.Now().UTC(),
+		)
 		if err != nil {
 			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "failed"})
-			return err
+			return fmt.Errorf("marking %s pending-uninstall: %w", name, err)
 		}
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "drain", Target: name, Status: "succeeded", Checkpointed: true})
 		_ = h.Emit(opCtx, "result", map[string]any{
@@ -1920,6 +2188,91 @@ func (s *Service) DrainNode(ctx context.Context, name string, req DrainNodeReque
 		})
 		return nil
 	})
+}
+
+// BeginNodeUninstall reserves exclusive uninstall ownership for a drained worker
+// node against expected identity and revision, blocking concurrent cancellation.
+func (s *Service) BeginNodeUninstall(ctx context.Context, name string, req BeginNodeUninstallRequest) (BeginNodeUninstallResponse, error) {
+	if s.store == nil || s.ops == nil {
+		return BeginNodeUninstallResponse{}, errors.New("state store is unavailable")
+	}
+	if err := clusterdir.CheckName(name); err != nil {
+		return BeginNodeUninstallResponse{}, nodeValidationError{err: err}
+	}
+	expectedRev := req.ExpectedClusterRevision
+	var resp BeginNodeUninstallResponse
+	err := s.ops.RunSyncRequest(ctx, operations.StartRequest{
+		Kind:             "node.begin-uninstall",
+		Target:           name,
+		ExpectedRevision: &expectedRev,
+	}, func(opCtx context.Context) error {
+		cur, gerr := s.store.GetNode(opCtx, name)
+		if gerr != nil {
+			return gerr
+		}
+		if cur.ControlPlane {
+			return nodeValidationError{err: errors.New("cannot uninstall the control plane node through the server API")}
+		}
+		if cur.Target != "" && req.ExpectedTarget != "" && cur.Target != req.ExpectedTarget {
+			return fmt.Errorf("%w: node %s target changed", store.ErrConflict, name)
+		}
+		if cur.HostKey != "" && req.ExpectedHostKey != "" && cur.HostKey != req.ExpectedHostKey {
+			return fmt.Errorf("%w: node %s host key changed", store.ErrConflict, name)
+		}
+		if cur.PrivateAddress != "" && req.ExpectedPrivateAddress != "" && cur.PrivateAddress != req.ExpectedPrivateAddress {
+			return fmt.Errorf("%w: node %s address changed", store.ErrConflict, name)
+		}
+		liveNodes, nerr := s.cluster.Nodes(opCtx)
+		if nerr != nil {
+			return nerr
+		}
+		var liveNow *model.NodeState
+		for i := range liveNodes {
+			if liveNodes[i].Name == name {
+				liveNow = &liveNodes[i]
+				break
+			}
+		}
+		if liveNow != nil && cur.PrivateAddress != "" && strings.TrimSpace(liveNow.Address) != "" && strings.TrimSpace(liveNow.Address) != cur.PrivateAddress {
+			return fmt.Errorf("%w: node %s was replaced by another host", store.ErrConflict, name)
+		}
+		allowedFrom := []store.NodeStatus{store.NodeStatusPendingUninstall, store.NodeStatusUninstalling}
+		if liveNow == nil {
+			allowedFrom = append(allowedFrom, store.NodeStatusActive)
+		}
+		if !slices.Contains(allowedFrom, cur.Status) {
+			return fmt.Errorf("%w: node %s is %s; drain it before uninstalling", ErrNodeNotDrained, name, cur.Status)
+		}
+		token, terr := randomSecretHex(16)
+		if terr != nil {
+			return fmt.Errorf("generating uninstall reservation token: %w", terr)
+		}
+		initCluster := s.initClusterFallback(opCtx)
+		_, newRev, terr := s.store.TransitionNodeStatusAndBumpRevision(
+			opCtx,
+			name,
+			allowedFrom,
+			store.NodeStatusUninstalling,
+			token,
+			nil,
+			initCluster,
+			time.Now().UTC(),
+		)
+		if terr != nil {
+			return terr
+		}
+		resp = BeginNodeUninstallResponse{
+			Node:            name,
+			Status:          store.NodeStatusUninstalling,
+			ClusterRevision: newRev,
+			ReservationID:   token,
+		}
+		return nil
+	})
+	if err != nil {
+		return BeginNodeUninstallResponse{}, err
+	}
+	return resp, nil
 }
 
 // CancelNodeRemove uncordons a pending-uninstall node under the cluster
@@ -1945,6 +2298,7 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 	var newRev int64
 	err = s.ops.RunSyncRequest(ctx, operations.StartRequest{
 		Kind:             "node.cancel-remove",
+		Target:           name,
 		ExpectedRevision: &expectedRev,
 	}, func(opCtx context.Context) error {
 		cur, gerr := s.store.GetNode(opCtx, name)
@@ -1973,14 +2327,19 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 		}
 		persistCtx, cancelPersist := lockAwareRollbackContext(opCtx, 5*time.Second)
 		defer cancelPersist()
-		cur.Status = store.NodeStatusActive
-		cur.UpdatedAt = time.Now().UTC()
-		if err := s.store.UpsertNode(persistCtx, cur); err != nil {
-			return err
-		}
-		rev, err := s.bumpClusterRevision(persistCtx, "")
-		if err != nil {
-			return err
+		initCluster := s.initClusterFallback(persistCtx)
+		_, rev, terr := s.store.TransitionNodeStatusAndBumpRevision(
+			persistCtx,
+			name,
+			[]store.NodeStatus{store.NodeStatusPendingUninstall},
+			store.NodeStatusActive,
+			"",
+			nil,
+			initCluster,
+			time.Now().UTC(),
+		)
+		if terr != nil {
+			return terr
 		}
 		newRev = rev
 		return nil
@@ -1992,8 +2351,9 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 }
 
 // RemoveNode executes Phase 2 of two-phase node removal, or Force removal
-// for unreachable nodes. Unless Force or Uninstalled is set, it requires the
-// node to be pending-uninstall and not reporting NodeReady.
+// for unreachable nodes. Unless Force is set, Uninstalled requires an active
+// server uninstall reservation, and non-Uninstalled requires pending-uninstall
+// or uninstalling while not reporting NodeReady.
 func (s *Service) RemoveNode(ctx context.Context, name string, req RemoveNodeRequest) (store.Operation, bool, error) {
 	if s.store == nil || s.ops == nil {
 		return store.Operation{}, false, errors.New("operations manager is unavailable")
@@ -2001,9 +2361,24 @@ func (s *Service) RemoveNode(ctx context.Context, name string, req RemoveNodeReq
 	if err := clusterdir.CheckName(name); err != nil {
 		return store.Operation{}, false, nodeValidationError{err: err}
 	}
+	reqHash := idempotencyRequestHash(struct {
+		Name                    string `json:"name"`
+		Force                   bool   `json:"force"`
+		Uninstalled             bool   `json:"uninstalled"`
+		UninstallToken          string `json:"uninstall_token,omitempty"`
+		LoseVolumes             bool   `json:"lose_volumes"`
+		ExpectedClusterRevision int64  `json:"expected_cluster_revision"`
+	}{
+		Name:                    name,
+		Force:                   req.Force,
+		Uninstalled:             req.Uninstalled,
+		UninstallToken:          req.UninstallToken,
+		LoseVolumes:             req.LoseVolumes,
+		ExpectedClusterRevision: req.ExpectedClusterRevision,
+	})
 	if req.IdempotencyKey != "" {
 		if existing, ierr := s.store.GetOperationByIdempotencyKey(ctx, req.IdempotencyKey); ierr == nil {
-			if existing.Kind == "node.remove" {
+			if existing.Kind == "node.remove" && existing.Target == name && existing.RequestHash == reqHash {
 				return existing, true, nil
 			}
 			return store.Operation{}, false, store.ErrIdempotencyConflict
@@ -2036,15 +2411,24 @@ func (s *Service) RemoveNode(ctx context.Context, name string, req RemoveNodeReq
 		return store.Operation{}, false, nodeValidationError{err: errors.New("cannot remove the control plane node through the server API")}
 	}
 
-	if !req.Force && !req.Uninstalled {
-		if liveNode != nil && (storedNode == nil || storedNode.Status != store.NodeStatusPendingUninstall) {
-			return store.Operation{}, false, fmt.Errorf("%w: drain %s first before removing it", ErrNodeNotDrained, name)
-		}
-		if liveNode != nil && liveNode.Readiness == model.NodeReady {
-			return store.Operation{}, false, fmt.Errorf("%w: %s is still Ready; run the uninstall command on the host and wait for it to stop (~40s), or choose Force remove if the host is permanently gone", ErrNodeStillRunning, name)
+	if !req.Force {
+		if req.Uninstalled {
+			if storedNode == nil || storedNode.Status != store.NodeStatusUninstalling {
+				return store.Operation{}, false, fmt.Errorf("%w: reserve uninstall for %s before removing it", ErrNodeNotDrained, name)
+			}
+			if storedNode.UninstallToken != "" && subtle.ConstantTimeCompare([]byte(req.UninstallToken), []byte(storedNode.UninstallToken)) != 1 {
+				return store.Operation{}, false, fmt.Errorf("%w: uninstall reservation for %s does not match", store.ErrConflict, name)
+			}
+		} else {
+			if liveNode != nil && (storedNode == nil || (storedNode.Status != store.NodeStatusPendingUninstall && storedNode.Status != store.NodeStatusUninstalling)) {
+				return store.Operation{}, false, fmt.Errorf("%w: drain %s first before removing it", ErrNodeNotDrained, name)
+			}
+			if liveNode != nil && liveNode.Readiness == model.NodeReady {
+				return store.Operation{}, false, fmt.Errorf("%w: %s is still Ready; run the uninstall command on the host and wait for it to stop (~40s), or choose Force remove if the host is permanently gone", ErrNodeStillRunning, name)
+			}
 		}
 	}
-	alreadyDrained := storedNode != nil && storedNode.Status == store.NodeStatusPendingUninstall
+	alreadyDrained := storedNode != nil && (storedNode.Status == store.NodeStatusPendingUninstall || storedNode.Status == store.NodeStatusUninstalling)
 	if liveNode != nil && !req.LoseVolumes && (!alreadyDrained || req.Force) {
 		vols, verr := s.cluster.NodeVolumes(ctx, name)
 		if verr != nil {
@@ -2058,19 +2442,57 @@ func (s *Service) RemoveNode(ctx context.Context, name string, req RemoveNodeReq
 	expectedRev := req.ExpectedClusterRevision
 	return s.ops.Start(ctx, operations.StartRequest{
 		Kind:             "node.remove",
+		Target:           name,
+		RequestHash:      reqHash,
 		IdempotencyKey:   req.IdempotencyKey,
 		ExpectedRevision: &expectedRev,
 	}, func(opCtx context.Context, h *operations.Handle) error {
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "running"})
 
-		if !req.Force && !req.Uninstalled {
-			nodesNow, nerr := s.cluster.Nodes(opCtx)
-			if nerr != nil {
-				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
-				return fmt.Errorf("checking live node readiness: %w", nerr)
+		curStored, gerr := s.store.GetNode(opCtx, name)
+		hasCurStored := gerr == nil
+		if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+			return gerr
+		}
+		if hasCurStored && curStored.ControlPlane {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+			return nodeValidationError{err: errors.New("cannot remove the control plane node through the server API")}
+		}
+
+		nodesNow, nerr := s.cluster.Nodes(opCtx)
+		if nerr != nil && !req.Force {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+			return fmt.Errorf("checking live node readiness: %w", nerr)
+		}
+		var liveNow *model.NodeState
+		if nerr == nil {
+			for i := range nodesNow {
+				if nodesNow[i].Name == name {
+					liveNow = &nodesNow[i]
+					break
+				}
 			}
-			for _, ln := range nodesNow {
-				if ln.Name == name && ln.Readiness == model.NodeReady {
+		}
+		if !req.Force {
+			if req.Uninstalled {
+				if !hasCurStored || curStored.Status != store.NodeStatusUninstalling {
+					err := fmt.Errorf("%w: reserve uninstall for %s before removing it", ErrNodeNotDrained, name)
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+					return err
+				}
+				if curStored.UninstallToken != "" && subtle.ConstantTimeCompare([]byte(req.UninstallToken), []byte(curStored.UninstallToken)) != 1 {
+					err := fmt.Errorf("%w: uninstall reservation for %s does not match", store.ErrConflict, name)
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+					return err
+				}
+			} else {
+				if liveNow != nil && (!hasCurStored || (curStored.Status != store.NodeStatusPendingUninstall && curStored.Status != store.NodeStatusUninstalling)) {
+					err := fmt.Errorf("%w: drain %s first before removing it", ErrNodeNotDrained, name)
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+					return err
+				}
+				if liveNow != nil && liveNow.Readiness == model.NodeReady {
 					err := fmt.Errorf("%w: %s is still Ready", ErrNodeStillRunning, name)
 					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
 					return err
@@ -2087,8 +2509,12 @@ func (s *Service) RemoveNode(ctx context.Context, name string, req RemoveNodeReq
 				Outcome: p.Outcome,
 			})
 		}
-		if liveNode != nil {
-			if err := s.cluster.DeleteNode(opCtx, name, tell); err != nil {
+		if liveNow != nil || (nerr != nil && liveNode != nil) {
+			deleteCtx := opCtx
+			if pending, perr := s.activePendingNodes(opCtx, name, ""); perr == nil {
+				deleteCtx = orchestrator.WithPendingNodes(opCtx, pending)
+			}
+			if err := s.cluster.DeleteNode(deleteCtx, name, tell); err != nil {
 				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
 				return err
 			}
@@ -2096,14 +2522,11 @@ func (s *Service) RemoveNode(ctx context.Context, name string, req RemoveNodeReq
 				slog.WarnContext(opCtx, "reconciling pending node isolation after node deletion", "node", name, "err", err)
 			}
 		}
-		if err := s.store.DeleteNode(opCtx, name); err != nil && !errors.Is(err, store.ErrNotFound) {
-			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
-			return fmt.Errorf("removing %s from state store: %w", name, err)
-		}
-		newRev, err := s.bumpClusterRevision(opCtx, "")
+		initCluster := s.initClusterFallback(opCtx)
+		newRev, err := s.store.DeleteNodeAndBumpRevision(opCtx, name, initCluster, time.Now().UTC())
 		if err != nil {
 			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
-			return err
+			return fmt.Errorf("removing %s from state store: %w", name, err)
 		}
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "succeeded", Checkpointed: true})
 		_ = h.Emit(opCtx, "result", map[string]any{
@@ -2340,15 +2763,33 @@ func (s *Server) handleCompleteNodeJoin(w http.ResponseWriter, r *http.Request) 
 		})
 		stopKA()
 		if err != nil {
+			code := "internal_error"
 			msg := "node join failed"
-			if errors.Is(err, store.ErrLockHeld) {
+			switch {
+			case errors.Is(err, store.ErrLockHeld):
+				code = "lock_held"
 				msg = "another cluster operation is already in progress"
-			} else if errors.Is(err, store.ErrConflict) || errors.Is(err, ErrInvalidNodeRequest) {
+			case errors.Is(err, operations.ErrManagerClosed):
+				code = "server_shutting_down"
+				msg = "server is shutting down"
+			case errors.Is(err, auth.ErrInvalidToken):
+				code = "invalid_token"
+				msg = "invalid or expired join token"
+			case errors.Is(err, ErrJoinFailed):
+				code = "join_failed"
 				msg = err.Error()
-			} else if r.Context().Err() == nil {
-				slog.ErrorContext(ctx, "node join completion failed", "id", id, "err", err)
+			case errors.Is(err, store.ErrConflict):
+				code = "conflict"
+				msg = err.Error()
+			case errors.Is(err, ErrInvalidNodeRequest):
+				code = "invalid_request"
+				msg = err.Error()
+			default:
+				if r.Context().Err() == nil {
+					slog.ErrorContext(ctx, "node join completion failed", "id", id, "err", err)
+				}
 			}
-			writeSSE("error", map[string]string{"error": msg})
+			writeSSE("error", map[string]string{"code": code, "error": msg})
 			return
 		}
 		writeSSE("done", rec)
@@ -2433,6 +2874,22 @@ func (s *Server) handleDrainNode(w http.ResponseWriter, r *http.Request, _ auth.
 	writeJSON(w, http.StatusAccepted, op)
 }
 
+func (s *Server) handleBeginNodeUninstall(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	name := r.PathValue("name")
+	var req BeginNodeUninstallRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	resp, err := s.service.BeginNodeUninstall(ctx, name, req)
+	if err != nil {
+		writeNodeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleCancelNodeRemove(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	name := r.PathValue("name")
 	var req CancelNodeRemoveRequest
@@ -2468,6 +2925,7 @@ func (s *Server) handleRemoveNode(w http.ResponseWriter, r *http.Request, _ auth
 		}
 		req.Force = q.Get("force") == "true"
 		req.Uninstalled = q.Get("uninstalled") == "true"
+		req.UninstallToken = q.Get("uninstall_token")
 		req.LoseVolumes = q.Get("lose_volumes") == "true"
 		req.IdempotencyKey = q.Get("idempotency_key")
 	}
@@ -2505,6 +2963,10 @@ func writeNodeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeAPIError(w, http.StatusConflict, "node_still_running", err.Error())
 	case errors.Is(err, ErrNodeNotDrained):
 		writeAPIError(w, http.StatusConflict, "node_not_drained", err.Error())
+	case errors.Is(err, ErrJoinTokenUsed):
+		writeAPIError(w, http.StatusConflict, "join_token_used", err.Error())
+	case errors.Is(err, ErrJoinFailed):
+		writeAPIError(w, http.StatusConflict, "join_failed", err.Error())
 	case errors.Is(err, store.ErrJoinTokenConsumed):
 		writeAPIError(w, http.StatusConflict, "join_token_consumed", err.Error())
 	case errors.Is(err, store.ErrRevisionMismatch):

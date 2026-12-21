@@ -603,23 +603,16 @@ func (c *Console) handleOperation(w http.ResponseWriter, r *http.Request) {
 	}
 	var buildLogs []string
 	if op.Status != store.OpRunning && op.Kind == "app.git_deploy" && c.cluster != nil {
-		if ch, unsub, serr := c.cluster.SubscribeOperation(ctx, id, 0); serr == nil {
-			const maxPersistedBuildLogs = 1000
-			for ev := range ch {
-				if ev.Type != "build_log" {
-					continue
-				}
+		const maxPersistedBuildLogs = 1000
+		if events, lerr := c.cluster.ListRecentOperationEvents(ctx, id, "build_log", maxPersistedBuildLogs); lerr == nil {
+			for _, ev := range events {
 				var p struct {
 					Line string `json:"line"`
 				}
 				if json.Unmarshal([]byte(ev.PayloadJSON), &p) == nil && p.Line != "" {
 					buildLogs = append(buildLogs, p.Line)
-					if len(buildLogs) > maxPersistedBuildLogs {
-						buildLogs = buildLogs[len(buildLogs)-maxPersistedBuildLogs:]
-					}
 				}
 			}
-			unsub()
 		}
 	}
 	render(w, http.StatusOK, "operation.html", operationPage{

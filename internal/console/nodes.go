@@ -52,6 +52,7 @@ type nodeView struct {
 	Address          string
 	Status           string
 	PendingUninstall bool
+	Uninstalling     bool
 	LocalVolumes     []string
 	UninstallCommand string
 }
@@ -427,6 +428,7 @@ func buildManagedNodes(nodes []NodeItemView) []nodeView {
 			Address:          strings.TrimSpace(n.Address),
 			Status:           string(n.Status),
 			PendingUninstall: n.Status == store.NodeStatusPendingUninstall,
+			Uninstalling:     n.Status == store.NodeStatusUninstalling,
 			LocalVolumes:     n.LocalVolumes,
 			UninstallCommand: n.UninstallCommand,
 		}

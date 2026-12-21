@@ -3,14 +3,17 @@ package cli
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/moostackhq/moostack/internal/builder"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/terminal"
 )
 
 func TestDeployGitStreamsBuildLogsAndDeploysApp(t *testing.T) {
@@ -105,5 +108,121 @@ func TestDeployGitRejectsInvalidCombinations(t *testing.T) {
 	}
 	if err := New(env).Run(t.Context(), []string{"mooctl", "deploy", "--ref", "main"}); err == nil {
 		t.Error("expected --ref without --git to fail")
+	}
+}
+
+func TestDeployGitRequiresConfirmationAndShowsOverwriteTarget(t *testing.T) {
+	ts, svc, orch, _, tok, pin := newDirectTestServer(t)
+
+	digestHex := strings.Repeat("e", 64)
+	imgRef := registry.Name + "/acme/prod/shop/web@sha256:" + digestHex
+	var buildJobs atomic.Int32
+	orch.OnBuildJob = func(ctx context.Context, spec model.BuildJobSpec, _ func(string)) (model.BuildJobResult, error) {
+		if !spec.PlanOnly {
+			buildJobs.Add(1)
+		}
+		parsed := model.AppSpec{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "shop",
+			Containers:  []model.ContainerSpec{{Name: "web", Port: 8080, Replicas: 1}},
+		}
+		rep := builder.BuildResultReport{
+			Spec:         &parsed,
+			Architecture: spec.Architecture,
+			CommitSHA:    strings.Repeat("f", 40),
+		}
+		if !spec.PlanOnly {
+			rep.BuiltImages = map[string]string{"web": imgRef}
+		}
+		_ = svc.BuilderTokens().RecordResult(spec.BuildID, rep)
+		return model.BuildJobResult{}, nil
+	}
+
+	home := t.TempDir()
+	t.Setenv("MOOCTL_TOKEN", tok)
+	t.Setenv("MOOCTL_CERT_PIN", pin)
+
+	makeEnv := func(stdout, stderr *bytes.Buffer, term terminal.Terminal) Env {
+		e := Env{
+			Home:      home,
+			ConfigDir: filepath.Join(home, ".config"),
+			CacheDir:  filepath.Join(home, ".cache"),
+			Dir:       t.TempDir(),
+			LocalUser: "op",
+			Stdout:    stdout,
+			Stderr:    stderr,
+			Root:      filepath.Join(home, "clusters"),
+			Exit:      func(int) {},
+		}
+		if term != nil {
+			e.Terminal = func(func(int)) (terminal.Terminal, io.Closer) {
+				if c, ok := term.(io.Closer); ok {
+					return term, c
+				}
+				return term, nil
+			}
+		}
+		return e
+	}
+
+	var out1, err1 bytes.Buffer
+	err := New(makeEnv(&out1, &err1, nil)).Run(t.Context(), []string{
+		"mooctl", "--server", ts.URL, "deploy", "--git", "https://github.com/acme/repo-one.git",
+	})
+	if err == nil || !strings.Contains(err.Error(), "-y") {
+		t.Fatalf("non-interactive git deploy without -y = %v, want confirmation error", err)
+	}
+	if buildJobs.Load() != 0 {
+		t.Fatalf("non-interactive refusal started %d build jobs, want 0", buildJobs.Load())
+	}
+
+	var out2, err2 bytes.Buffer
+	ptNo := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "n", nil }}
+	err = New(makeEnv(&out2, &err2, ptNo)).Run(t.Context(), []string{
+		"mooctl", "--server", ts.URL, "deploy", "--git", "https://github.com/acme/repo-one.git",
+	})
+	if err == nil || !strings.Contains(err.Error(), "aborted") {
+		t.Fatalf("declined git deploy = %v, want aborted", err)
+	}
+	if buildJobs.Load() != 0 {
+		t.Fatalf("declined git deploy started %d build jobs, want 0", buildJobs.Load())
+	}
+	if !strings.Contains(err2.String(), "Action: create app acme/prod/shop") {
+		t.Fatalf("preview missing create action:\n%s", err2.String())
+	}
+
+	var out3, err3 bytes.Buffer
+	ptYes := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "y", nil }}
+	if err := New(makeEnv(&out3, &err3, ptYes)).Run(t.Context(), []string{
+		"mooctl", "--server", ts.URL, "deploy", "--git", "https://github.com/acme/repo-one.git",
+	}); err != nil {
+		t.Fatalf("interactive git deploy accept failed: %v", err)
+	}
+
+	var out4, err4 bytes.Buffer
+	ptNo2 := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "n", nil }}
+	err = New(makeEnv(&out4, &err4, ptNo2)).Run(t.Context(), []string{
+		"mooctl", "--server", ts.URL, "deploy", "--git", "https://github.com/acme/repo-two.git",
+	})
+	if err == nil || !strings.Contains(err.Error(), "aborted") {
+		t.Fatalf("second repo declined = %v, want aborted", err)
+	}
+	if !strings.Contains(err4.String(), "Action: update app acme/prod/shop") ||
+		!strings.Contains(err4.String(), "Replacing Git repository: https://github.com/acme/repo-one.git -> https://github.com/acme/repo-two.git") {
+		t.Fatalf("overwrite preview missing update/repo-replacement lines:\n%s", err4.String())
+	}
+
+	emptyKH := filepath.Join(t.TempDir(), "empty_known_hosts")
+	if err := os.WriteFile(emptyKH, []byte("  \r\n\t "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out5, err5 bytes.Buffer
+	err = New(makeEnv(&out5, &err5, nil)).Run(t.Context(), []string{
+		"mooctl", "--server", ts.URL, "deploy", "--git", "https://github.com/acme/repo-one.git",
+		"--git-known-hosts", emptyKH, "-y",
+	})
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty --git-known-hosts = %v, want empty error", err)
 	}
 }

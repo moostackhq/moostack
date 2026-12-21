@@ -18,10 +18,11 @@ type BuildPlanFile struct {
 // internal builder endpoint after pushing all built OCI images through the
 // scoped push proxy.
 type BuildResultReport struct {
-	Spec         *model.AppSpec    `json:"spec,omitempty"`
-	CronFrom     map[string]string `json:"cron_from,omitempty"`
-	BuiltImages  map[string]string `json:"built_images,omitempty"`
-	BuiltCron    map[string]string `json:"built_cron,omitempty"`
-	Architecture string            `json:"architecture,omitempty"`
-	CommitSHA    string            `json:"commit_sha,omitempty"`
+	Spec         *model.AppSpec      `json:"spec,omitempty"`
+	CronFrom     map[string]string   `json:"cron_from,omitempty"`
+	Targets      []model.BuildTarget `json:"targets,omitempty"`
+	BuiltImages  map[string]string   `json:"built_images,omitempty"`
+	BuiltCron    map[string]string   `json:"built_cron,omitempty"`
+	Architecture string              `json:"architecture,omitempty"`
+	CommitSHA    string              `json:"commit_sha,omitempty"`
 }

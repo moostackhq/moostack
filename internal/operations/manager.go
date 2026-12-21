@@ -19,14 +19,20 @@ import (
 )
 
 const (
-	defaultLeaseTTL          = 30 * time.Second
-	defaultHeartbeatInterval = 10 * time.Second
-	finishStoreTimeout       = 10 * time.Second
-	flushPassTimeout         = 5 * time.Second
-	minFlushEntryTimeout     = 250 * time.Millisecond
-	callFlushTimeout         = 2 * time.Second
-	maxSubscribers           = 64
-	maxPendingFinalizations  = 64
+	defaultLeaseTTL              = 30 * time.Second
+	defaultHeartbeatInterval     = 10 * time.Second
+	finishStoreTimeout           = 10 * time.Second
+	flushPassTimeout             = 5 * time.Second
+	minFlushEntryTimeout         = 250 * time.Millisecond
+	callFlushTimeout             = 2 * time.Second
+	maxSubscribers               = 64
+	maxPendingFinalizations      = 64
+	defaultEventReplayPageSize   = 128
+	defaultMaxBuildLogBytesPerOp = 2 << 20
+	defaultMaxTotalBuildLogBytes = 32 << 20
+	defaultKeepRecentBuildLogOps = 25
+	defaultDurableLockTTL        = 5 * time.Minute
+	maxDurableLockTTL            = 15 * time.Minute
 )
 
 var (
@@ -198,8 +204,40 @@ func WithClock(fn func() time.Time) Option {
 	}
 }
 
+func WithEventReplayPageSize(size int) Option {
+	return func(m *Manager) {
+		if size > 0 {
+			m.eventReplayPageSize = size
+		}
+	}
+}
+
+func WithBuildLogLimits(perOpBytes, totalBytes int64, keepRecentOps int) Option {
+	return func(m *Manager) {
+		if perOpBytes > 0 {
+			m.maxBuildLogBytesPerOp = perOpBytes
+		}
+		if totalBytes >= 0 {
+			m.maxTotalBuildLogBytes = totalBytes
+		}
+		if keepRecentOps >= 0 {
+			m.keepRecentBuildLogOps = keepRecentOps
+		}
+	}
+}
+
+func WithFlushPassTimeout(d time.Duration) Option {
+	return func(m *Manager) {
+		if d > 0 {
+			m.flushPassTimeout = d
+		}
+	}
+}
+
 type StartRequest struct {
 	Kind                string
+	Target              string
+	RequestHash         string
 	IdempotencyKey      string
 	ExpectedRevision    *int64
 	AppRef              *model.AppRef
@@ -224,11 +262,16 @@ type pendingFinalization struct {
 // lease heartbeat renewal, durable operation log, crash recovery, and event
 // stream replay.
 type Manager struct {
-	store             store.Store
-	bootID            string
-	leaseTTL          time.Duration
-	heartbeatInterval time.Duration
-	now               func() time.Time
+	store                 store.Store
+	bootID                string
+	leaseTTL              time.Duration
+	heartbeatInterval     time.Duration
+	flushPassTimeout      time.Duration
+	eventReplayPageSize   int
+	maxBuildLogBytesPerOp int64
+	maxTotalBuildLogBytes int64
+	keepRecentBuildLogOps int
+	now                   func() time.Time
 
 	baseCtx    context.Context
 	cancelBase context.CancelFunc
@@ -245,6 +288,10 @@ type Manager struct {
 	hasFlushCursor   bool
 	flushAfterAt     time.Time
 	flushAfterID     string
+	hasFocusCursor   bool
+	focusAfterAt     time.Time
+	focusAfterID     string
+	focusNextFlush   bool
 	pending          map[string]pendingFinalization
 	finalizerRunning bool
 
@@ -255,17 +302,22 @@ type Manager struct {
 func New(st store.Store, bootID string, opts ...Option) *Manager {
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	m := &Manager{
-		store:             st,
-		bootID:            bootID,
-		leaseTTL:          defaultLeaseTTL,
-		heartbeatInterval: defaultHeartbeatInterval,
-		now:               func() time.Time { return time.Now().UTC() },
-		baseCtx:           baseCtx,
-		cancelBase:        cancelBase,
-		subs:              map[string]map[*subscriber]struct{}{},
-		flushSem:          make(chan struct{}, 1),
-		pending:           map[string]pendingFinalization{},
-		active:            map[string]*activeOperation{},
+		store:                 st,
+		bootID:                bootID,
+		leaseTTL:              defaultLeaseTTL,
+		heartbeatInterval:     defaultHeartbeatInterval,
+		flushPassTimeout:      flushPassTimeout,
+		eventReplayPageSize:   defaultEventReplayPageSize,
+		maxBuildLogBytesPerOp: defaultMaxBuildLogBytesPerOp,
+		maxTotalBuildLogBytes: defaultMaxTotalBuildLogBytes,
+		keepRecentBuildLogOps: defaultKeepRecentBuildLogOps,
+		now:                   func() time.Time { return time.Now().UTC() },
+		baseCtx:               baseCtx,
+		cancelBase:            cancelBase,
+		subs:                  map[string]map[*subscriber]struct{}{},
+		flushSem:              make(chan struct{}, 1),
+		pending:               map[string]pendingFinalization{},
+		active:                map[string]*activeOperation{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -285,7 +337,101 @@ func (m *Manager) BootID() string {
 // Recover marks stale running operations from previous server boots as
 // interrupted and releases any dead lock left behind by a crash.
 func (m *Manager) Recover(ctx context.Context) (int, error) {
-	return m.store.RecoverInterruptedOperations(ctx, m.bootID, m.now())
+	n, err := m.store.RecoverInterruptedOperations(ctx, m.bootID, m.now())
+	if err == nil && (m.maxTotalBuildLogBytes > 0 || m.keepRecentBuildLogOps > 0) {
+		pruneCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_ = m.store.PruneOperationBuildLogs(pruneCtx, m.maxTotalBuildLogBytes, m.keepRecentBuildLogOps)
+		cancel()
+	}
+	return n, err
+}
+
+func (m *Manager) AcquireDurableLock(ctx context.Context, kind string, ttl time.Duration) (store.OperationLock, error) {
+	if kind == "" {
+		return store.OperationLock{}, errors.New("operation kind is required")
+	}
+	if ctx.Err() != nil {
+		return store.OperationLock{}, context.Cause(ctx)
+	}
+	if ttl <= 0 {
+		ttl = defaultDurableLockTTL
+	}
+	if ttl > maxDurableLockTTL {
+		ttl = maxDurableLockTTL
+	}
+	m.lifeMu.Lock()
+	if m.closed {
+		m.lifeMu.Unlock()
+		return store.OperationLock{}, ErrManagerClosed
+	}
+	m.wg.Add(1)
+	m.lifeMu.Unlock()
+	defer m.wg.Done()
+
+	m.flushPendingForCall(ctx)
+	if m.baseCtx.Err() != nil {
+		return store.OperationLock{}, ErrManagerClosed
+	}
+
+	opID := "op_" + randomHex(8)
+	ownerToken := randomHex(24)
+	lk, interruptedOpID, err := m.store.AcquireDurableLock(ctx, opID, kind, m.bootID, ownerToken, m.now(), ttl)
+	if err != nil {
+		return store.OperationLock{}, err
+	}
+	if interruptedOpID != "" {
+		m.broadcast(interruptedOpID)
+	}
+	return lk, nil
+}
+
+func (m *Manager) RenewDurableLock(ctx context.Context, opID, ownerToken string, ttl time.Duration) (store.OperationLock, error) {
+	if ctx.Err() != nil {
+		return store.OperationLock{}, context.Cause(ctx)
+	}
+	if ttl <= 0 {
+		ttl = defaultDurableLockTTL
+	}
+	if ttl > maxDurableLockTTL {
+		ttl = maxDurableLockTTL
+	}
+	m.lifeMu.Lock()
+	if m.closed {
+		m.lifeMu.Unlock()
+		return store.OperationLock{}, ErrManagerClosed
+	}
+	m.wg.Add(1)
+	m.lifeMu.Unlock()
+	defer m.wg.Done()
+
+	return m.store.RenewDurableLock(ctx, opID, ownerToken, m.now(), ttl)
+}
+
+func (m *Manager) VerifyDurableLock(ctx context.Context, opID, ownerToken string) (store.OperationLock, error) {
+	if ctx.Err() != nil {
+		return store.OperationLock{}, context.Cause(ctx)
+	}
+	return m.store.VerifyDurableLock(ctx, opID, ownerToken, m.now())
+}
+
+func (m *Manager) FinishDurableLock(ctx context.Context, opID, ownerToken string, status store.OperationStatus, opErr string) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	m.lifeMu.Lock()
+	if m.closed {
+		m.lifeMu.Unlock()
+		return ErrManagerClosed
+	}
+	m.wg.Add(1)
+	m.lifeMu.Unlock()
+	defer m.wg.Done()
+
+	err := m.store.FinishDurableLock(ctx, opID, ownerToken, status, opErr, m.now())
+	if err == nil {
+		m.broadcast(opID)
+	}
+	return err
 }
 
 // Start atomically validates ExpectedRevision, deduplicates on IdempotencyKey,
@@ -321,6 +467,8 @@ func (m *Manager) Start(ctx context.Context, req StartRequest, fn RunFunc) (stor
 		ID:                  opID,
 		IdempotencyKey:      req.IdempotencyKey,
 		Kind:                req.Kind,
+		Target:              req.Target,
+		RequestHash:         req.RequestHash,
 		BootID:              m.bootID,
 		ExpectedRevision:    req.ExpectedRevision,
 		AppRef:              req.AppRef,
@@ -384,6 +532,8 @@ func (m *Manager) RunSyncRequest(ctx context.Context, req StartRequest, fn func(
 	res, err := m.store.StartOperation(ctx, store.StartOperationParams{
 		ID:                  opID,
 		Kind:                req.Kind,
+		Target:              req.Target,
+		RequestHash:         req.RequestHash,
 		ExpectedRevision:    req.ExpectedRevision,
 		AppRef:              req.AppRef,
 		ExpectedAppRevision: req.ExpectedAppRevision,
@@ -545,6 +695,10 @@ func (m *Manager) runOperation(op store.Operation, lock store.OperationLock, fn 
 	stages := handle.snapshotStages()
 	if finishErr := m.finishOperation(op.ID, finalStatus, finalErr, stages); finishErr != nil && !(errors.Is(finishErr, store.ErrOperationNotRunning) && orchestrator.IsLockLost(opCtx, runErr)) {
 		slog.Error("finalizing operation", "id", op.ID, "kind", op.Kind, "err", finishErr)
+	} else if op.Kind == "app.git_deploy" && (m.maxTotalBuildLogBytes > 0 || m.keepRecentBuildLogOps > 0) {
+		pruneCtx, cancelPrune := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = m.store.PruneOperationBuildLogs(pruneCtx, m.maxTotalBuildLogBytes, m.keepRecentBuildLogOps)
+		cancelPrune()
 	}
 	m.broadcast(op.ID)
 }
@@ -628,7 +782,7 @@ func (m *Manager) enqueuePendingFinalization(p pendingFinalization) {
 func (m *Manager) flushPendingForCall(ctx context.Context) {
 	flushCtx, cancelFlush := context.WithTimeout(ctx, callFlushTimeout)
 	stopOnBase := context.AfterFunc(m.baseCtx, cancelFlush)
-	m.flushPendingFinalizations(flushCtx)
+	m.flushPendingFinalizationsWithMode(flushCtx, false)
 	stopOnBase()
 	cancelFlush()
 }
@@ -671,6 +825,10 @@ func (m *Manager) runPendingFinalizer() {
 }
 
 func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
+	return m.flushPendingFinalizationsWithMode(ctx, true)
+}
+
+func (m *Manager) flushPendingFinalizationsWithMode(ctx context.Context, allowFocus bool) (bool, bool) {
 	if ctx.Err() != nil {
 		return false, false
 	}
@@ -715,14 +873,33 @@ func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
 		return 0
 	})
 
-	passCtx, cancelPass := context.WithTimeout(ctx, flushPassTimeout)
+	passTimeout := m.flushPassTimeout
+	if passTimeout <= 0 {
+		passTimeout = flushPassTimeout
+	}
+	passCtx, cancelPass := context.WithTimeout(ctx, passTimeout)
 	defer cancelPass()
 	passDeadline, _ := passCtx.Deadline()
 
+	focusMode := allowFocus && m.focusNextFlush && len(snapshot) > 1
 	start := 0
-	if m.hasFlushCursor {
+	var (
+		hasCursor bool
+		cursorAt  time.Time
+		cursorID  string
+	)
+	if focusMode && m.hasFocusCursor {
+		hasCursor = true
+		cursorAt = m.focusAfterAt
+		cursorID = m.focusAfterID
+	} else if m.hasFlushCursor {
+		hasCursor = true
+		cursorAt = m.flushAfterAt
+		cursorID = m.flushAfterID
+	}
+	if hasCursor {
 		for idx, p := range snapshot {
-			if p.at.After(m.flushAfterAt) || (p.at.Equal(m.flushAfterAt) && p.id > m.flushAfterID) {
+			if p.at.After(cursorAt) || (p.at.Equal(cursorAt) && p.id > cursorID) {
 				start = idx
 				break
 			}
@@ -743,11 +920,16 @@ func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
 		attempted++
 		lastAttempted = p
 		remainingEntries := len(snapshot) - i
-		entryBudget := remTime / time.Duration(remainingEntries)
-		if remainingEntries > 1 {
-			minBudget := min(remTime, minFlushEntryTimeout)
-			if entryBudget < minBudget {
-				entryBudget = minBudget
+		var entryBudget time.Duration
+		if focusMode && i == 0 {
+			entryBudget = remTime
+		} else {
+			entryBudget = remTime / time.Duration(remainingEntries)
+			if remainingEntries > 1 {
+				minBudget := min(remTime, minFlushEntryTimeout)
+				if entryBudget < minBudget {
+					entryBudget = minBudget
+				}
 			}
 		}
 		entryCtx, cancelEntry := context.WithTimeout(passCtx, entryBudget)
@@ -772,13 +954,29 @@ func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
 		}
 	}
 	if attempted > 0 {
-		m.hasFlushCursor = true
-		if attempted >= len(snapshot) {
-			m.flushAfterAt = snapshot[start].at
-			m.flushAfterID = snapshot[start].id
+		if focusMode && !progressed {
+			m.hasFocusCursor = true
+			m.focusAfterAt = snapshot[start].at
+			m.focusAfterID = snapshot[start].id
 		} else {
-			m.flushAfterAt = lastAttempted.at
-			m.flushAfterID = lastAttempted.id
+			if progressed {
+				m.hasFocusCursor = false
+			}
+			m.hasFlushCursor = true
+			if attempted >= len(snapshot) {
+				m.flushAfterAt = snapshot[start].at
+				m.flushAfterID = snapshot[start].id
+			} else {
+				m.flushAfterAt = lastAttempted.at
+				m.flushAfterID = lastAttempted.id
+			}
+		}
+	}
+	if allowFocus {
+		if progressed || len(snapshot) <= 1 {
+			m.focusNextFlush = false
+		} else {
+			m.focusNextFlush = !focusMode
 		}
 	}
 
@@ -903,6 +1101,10 @@ func (m *Manager) List(ctx context.Context, limit int) ([]store.Operation, error
 	return m.store.ListOperations(ctx, limit)
 }
 
+func (m *Manager) ListRecentEvents(ctx context.Context, opID, eventType string, limit int) ([]store.OperationEvent, error) {
+	return m.store.ListRecentOperationEvents(ctx, opID, eventType, limit)
+}
+
 // Subscribe replays persisted operation events with seq > afterSeq and streams
 // live updates until the operation reaches a terminal state or ctx is cancelled.
 // Cancelling ctx detaches the subscriber without affecting the running operation.
@@ -928,6 +1130,11 @@ func (m *Manager) Subscribe(ctx context.Context, opID string, afterSeq int64) (<
 	stopOnBase := context.AfterFunc(m.baseCtx, cancelSub)
 	out := make(chan store.OperationEvent, 16)
 
+	pageSize := m.eventReplayPageSize
+	if pageSize <= 0 {
+		pageSize = defaultEventReplayPageSize
+	}
+
 	go func() {
 		defer m.wg.Done()
 		defer stopOnBase()
@@ -936,18 +1143,29 @@ func (m *Manager) Subscribe(ctx context.Context, opID string, afterSeq int64) (<
 		defer m.removeSubscriber(opID, sub)
 
 		cursor := afterSeq
-		for {
-			events, err := m.store.ListOperationEvents(subCtx, opID, cursor)
-			if err != nil {
-				return
-			}
-			for _, ev := range events {
-				cursor = ev.Seq
-				select {
-				case out <- ev:
-				case <-subCtx.Done():
-					return
+		drainPages := func() bool {
+			for {
+				events, err := m.store.ListOperationEventsPage(subCtx, opID, cursor, pageSize)
+				if err != nil {
+					return false
 				}
+				for _, ev := range events {
+					cursor = ev.Seq
+					select {
+					case out <- ev:
+					case <-subCtx.Done():
+						return false
+					}
+				}
+				if len(events) < pageSize {
+					return true
+				}
+			}
+		}
+
+		for {
+			if !drainPages() {
+				return
 			}
 
 			op, err := m.store.GetOperation(subCtx, opID)
@@ -956,16 +1174,7 @@ func (m *Manager) Subscribe(ctx context.Context, opID string, afterSeq int64) (<
 			}
 			if op.Status.Terminal() {
 				// Drain any events written before the terminal status update.
-				tail, err := m.store.ListOperationEvents(subCtx, opID, cursor)
-				if err == nil {
-					for _, ev := range tail {
-						select {
-						case out <- ev:
-						case <-subCtx.Done():
-							return
-						}
-					}
-				}
+				_ = drainPages()
 				return
 			}
 
@@ -1046,10 +1255,13 @@ func (m *Manager) broadcast(opID string) {
 
 // Handle is passed to a running operation to persist events and stage checkpoints.
 type Handle struct {
-	mgr    *Manager
-	id     string
-	mu     sync.Mutex
-	stages []store.OperationStage
+	mgr                *Manager
+	id                 string
+	mu                 sync.Mutex
+	stages             []store.OperationStage
+	buildLogBytes      int64
+	buildLogTruncated  bool
+	buildLogTruncating bool
 }
 
 func (h *Handle) ID() string {
@@ -1065,6 +1277,34 @@ func (h *Handle) Emit(ctx context.Context, eventType string, payload any) error 
 		}
 		raw = string(b)
 	}
+	var (
+		isTruncMarker bool
+		addedBytes    int64
+	)
+	if eventType == "build_log" && h.mgr.maxBuildLogBytesPerOp > 0 {
+		h.mu.Lock()
+		if h.buildLogTruncated || h.buildLogTruncating {
+			h.mu.Unlock()
+			return nil
+		}
+		if h.buildLogBytes+int64(len(raw)) > h.mgr.maxBuildLogBytesPerOp {
+			h.buildLogTruncating = true
+			isTruncMarker = true
+			h.mu.Unlock()
+			marker, _ := json.Marshal(struct {
+				Line      string `json:"line"`
+				Truncated bool   `json:"truncated"`
+			}{
+				Line:      "[build log truncated: output exceeded log size limit]",
+				Truncated: true,
+			})
+			raw = string(marker)
+		} else {
+			addedBytes = int64(len(raw))
+			h.buildLogBytes += addedBytes
+			h.mu.Unlock()
+		}
+	}
 	_, err := h.mgr.store.AppendOperationEvent(ctx, store.OperationEvent{
 		OperationID: h.id,
 		Type:        eventType,
@@ -1072,7 +1312,23 @@ func (h *Handle) Emit(ctx context.Context, eventType string, payload any) error 
 		CreatedAt:   h.mgr.now(),
 	})
 	if err != nil {
+		if isTruncMarker || addedBytes > 0 {
+			h.mu.Lock()
+			if isTruncMarker {
+				h.buildLogTruncating = false
+			}
+			if addedBytes > 0 {
+				h.buildLogBytes = max(0, h.buildLogBytes-addedBytes)
+			}
+			h.mu.Unlock()
+		}
 		return err
+	}
+	if isTruncMarker {
+		h.mu.Lock()
+		h.buildLogTruncated = true
+		h.buildLogTruncating = false
+		h.mu.Unlock()
 	}
 	h.mgr.broadcast(h.id)
 	return nil

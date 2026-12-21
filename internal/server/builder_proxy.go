@@ -92,20 +92,21 @@ func (s *Server) handleBuilderRegistryProxy(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := validateOCIProxyRequest(r.Method, rawPath, query, s.isReservedRegistryScope); err != nil {
+	parsed, err := parseAndValidateOCIProxyRequest(r.Method, rawPath, query, s.isReservedRegistryScope)
+	if err != nil {
 		writeAPIError(w, http.StatusForbidden, "forbidden_registry_request", err.Error())
 		return
 	}
 
-	if repo, ok := extractOCIRepo(rawPath); ok {
+	if parsed.kind != ociEndpointPing {
 		if r.Method == http.MethodGet {
 			writeAPIError(w, http.StatusForbidden, "forbidden_registry_request", "GET on repository blobs or manifests is not permitted on the builder push proxy")
 			return
 		}
 		tokens := s.BuilderTokens()
-		pinnedGrant, allowed := tokens.AuthorizePush(rawToken, repo)
+		pinnedGrant, allowed := tokens.AuthorizePush(rawToken, parsed.repo)
 		if !allowed {
-			writeAPIError(w, http.StatusForbidden, "forbidden_registry_repo", "build token is not authorized for repository "+repo)
+			writeAPIError(w, http.StatusForbidden, "forbidden_registry_repo", "build token is not authorized for repository "+parsed.repo)
 			return
 		}
 		grant = pinnedGrant
@@ -117,26 +118,9 @@ func (s *Server) handleBuilderRegistryProxy(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	outReq := prepareOCIProxyRequest(w, r, rawPath, "")
+	outReq := prepareOCIProxyRequest(w, r, parsed, "")
 	rw := &builderLocationResponseWriter{ResponseWriter: w}
 	reg.ProxyHandler().ServeHTTP(rw, outReq)
-}
-
-func extractOCIRepo(ociPath string) (string, bool) {
-	if !strings.HasPrefix(ociPath, "/v2/") {
-		return "", false
-	}
-	rest := strings.TrimPrefix(ociPath, "/v2/")
-	if rest == "" {
-		return "", false
-	}
-	if repo, _, ok := strings.Cut(rest, "/blobs/"); ok {
-		return repo, true
-	}
-	if repo, _, ok := strings.Cut(rest, "/manifests/"); ok {
-		return repo, true
-	}
-	return "", false
 }
 
 func (s *Server) handleBuilderResult(w http.ResponseWriter, r *http.Request) {

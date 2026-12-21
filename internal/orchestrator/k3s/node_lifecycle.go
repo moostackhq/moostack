@@ -230,7 +230,11 @@ func (b *Backend) reconcileNodeIsolation(ctx context.Context, pending []model.No
 	if err != nil {
 		return err
 	}
-	return a.reconcileAppNetworkPoliciesWithPending(ctx, pending, leaving)
+	if err := a.reconcileAppNetworkPoliciesWithPending(ctx, pending, leaving); err != nil {
+		return err
+	}
+	b.setPendingNodes(pending, leaving)
+	return nil
 }
 
 // ReconcileNodeCertificates updates node-address certificates and Traefik's
@@ -352,13 +356,15 @@ func (b *Backend) deleteNodeAPI(ctx context.Context, name string, tell func(orch
 	if _, err := b.reconcileCertificates(ctx, a, acme, model.Node{}, name); err != nil {
 		return err
 	}
-	if err := a.reconcileAppNetworkPolicies(ctx, model.Node{}, name); err != nil {
+	pending := b.effectivePendingNodes(ctx, model.Node{}, name)
+	if err := a.reconcileAppNetworkPoliciesWithPending(ctx, pending, name); err != nil {
 		return err
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Deleting})
 	if err := a.deleteNode(ctx, name); err != nil {
 		return fmt.Errorf("deleting node %s: %w", name, err)
 	}
+	b.prunePendingNode(name)
 	return nil
 }
 

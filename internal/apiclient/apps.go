@@ -28,6 +28,7 @@ const (
 	sseReconnectInterval = 250 * time.Millisecond
 	sseSilenceTimeout    = 45 * time.Second
 	maxExportBytes       = 4 << 20
+	gitPlanTimeout       = 5 * time.Minute
 )
 
 func (c *Client) PlanApp(ctx context.Context, req server.AppPlanRequest) (server.AppPlanResponse, error) {
@@ -38,6 +39,12 @@ func (c *Client) PlanApp(ctx context.Context, req server.AppPlanRequest) (server
 
 func (c *Client) ApplyApp(ctx context.Context, req server.AppApplyRequest) (store.Operation, bool, error) {
 	return c.doMutationJSON(ctx, http.MethodPost, "/api/v1/apps/apply", req)
+}
+
+func (c *Client) PlanGitDeploy(ctx context.Context, req server.GitDeployPlanRequest) (server.GitDeployPlanResponse, error) {
+	var resp server.GitDeployPlanResponse
+	err := c.doJSONWithTimeout(ctx, gitPlanTimeout, http.MethodPost, "/api/v1/apps/git/plan", req, &resp)
+	return resp, err
 }
 
 func (c *Client) GitDeploy(ctx context.Context, req server.GitDeployRequest) (store.Operation, bool, error) {
