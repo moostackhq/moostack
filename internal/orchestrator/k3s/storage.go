@@ -64,6 +64,34 @@ type csiLiveSnapshot struct {
 	StorageClasses  []storagev1.StorageClass
 }
 
+type storageDay0WorkloadRule struct {
+	varName    string
+	matchExpr  string
+	validExpr  string
+	validError string
+}
+
+type storageDay0Permissions struct {
+	providerName              string
+	staticClusterRoles        []*unstructured.Unstructured
+	bindClusterRoleNames      []string
+	kubeSystemServiceAccounts    []string
+	kubeSystemConfigMaps         []string
+	kubeSystemConfigMapCreateCEL []string
+	kubeSystemSecretNames        []string
+	kubeSystemSecretCreateCEL []string
+	kubeSystemSecretDeleteCEL []string
+	systemConfigMaps          []string
+	csiDriverNames            []string
+	clusterRoleBindingClauses []string
+	kubeSystemWorkloads       []storageDay0WorkloadRule
+	storageClassProvisioners  []string
+}
+
+type storageDay0PermissionProvider interface {
+	Day0Permissions() storageDay0Permissions
+}
+
 type storageDriver interface {
 	Spec() model.StorageProviderSpec
 	ValidateProvider(cfg model.StorageProvider) error
@@ -245,6 +273,69 @@ func (b *Backend) ReconcileStorage(ctx context.Context, want model.StorageConfig
 	return causeIfEnded(ctx, b.reconcileStorage(ctx, want, tell))
 }
 
+type storageCredentialReader interface {
+	ExtractCredentials(sec *corev1.Secret) map[string]string
+}
+
+func (b *Backend) StorageCredentials(ctx context.Context, provider string) (map[string]string, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	creds, err := b.storageCredentials(ctx, provider)
+	return creds, causeIfEnded(ctx, err)
+}
+
+func (b *Backend) storageCredentials(ctx context.Context, provider string) (map[string]string, error) {
+	var drv storageDriver
+	for _, d := range b.storageDrivers() {
+		if d.Spec().Name == provider {
+			drv = d
+			break
+		}
+	}
+	if provider == "" || drv == nil {
+		return nil, fmt.Errorf("storage provider %q isn't supported", provider)
+	}
+	spec := drv.Spec()
+	if spec.BuiltIn || len(spec.Credentials) == 0 {
+		return nil, nil
+	}
+	plan, err := placeholderCSIPlan(drv)
+	if err != nil {
+		return nil, err
+	}
+	if plan.SecretName == "" {
+		return nil, nil
+	}
+	a, err := b.connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sec, err := a.client.CoreV1().Secrets(plan.Namespace).Get(ctx, plan.SecretName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading %s storage credentials: %w", provider, err)
+	}
+	if sec.DeletionTimestamp != nil || !ownedByStorage(sec, provider) {
+		return nil, nil
+	}
+	if cr, ok := drv.(storageCredentialReader); ok {
+		return cr.ExtractCredentials(sec), nil
+	}
+	out := make(map[string]string, len(spec.Credentials))
+	for _, cs := range spec.Credentials {
+		if val := string(sec.Data[cs.Name]); val != "" {
+			out[cs.Name] = val
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func (b *Backend) reconcileStorage(ctx context.Context, want model.StorageConfig, tell func(orchestrator.Progress)) error {
 	drivers := b.storageDrivers()
 	drvByName := make(map[string]storageDriver, len(drivers))
@@ -420,7 +511,7 @@ func (b *Backend) reconcileStorage(ctx context.Context, want model.StorageConfig
 		}
 
 		for _, name := range toApply {
-			if err := a.applyCSIProvider(ctx, name, plans[name], plannedEntries[name], tell); err != nil {
+			if err := a.applyCSIProvider(ctx, name, plans[name], plannedEntries[name], drivers, tell); err != nil {
 				return err
 			}
 		}
@@ -450,7 +541,7 @@ func (b *Backend) reconcileStorage(ctx context.Context, want model.StorageConfig
 			return t
 		}
 		for _, name := range toRemove {
-			if err := a.disableCSIProvider(ctx, drvByName[name], startRemoving); err != nil {
+			if err := a.disableCSIProvider(ctx, drvByName[name], drivers, startRemoving); err != nil {
 				return err
 			}
 		}
@@ -859,7 +950,7 @@ func (a *api) csiVolumesInUse(ctx context.Context, ownedSCNames map[string]bool,
 	return perBackend, providerInUse, nil
 }
 
-func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPlan, planned []objectEntry, tell func(orchestrator.Progress)) error {
+func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPlan, planned []objectEntry, drivers []storageDriver, tell func(orchestrator.Progress)) error {
 	rec := a.objects()
 	spec := storageRecordSpec(plan.PartName, provider)
 	before, _, _, err := rec.readRecord(ctx, spec)
@@ -908,7 +999,7 @@ func (a *api) applyCSIProvider(ctx context.Context, provider string, plan csiPla
 		})
 	}
 	for _, entry := range toPrune {
-		if hasEntry(planned, entry) {
+		if hasEntry(planned, entry) || isStaticDay0ClusterRole(entry, drivers) {
 			continue
 		}
 		if entry.namespace == "" && entry.isKind("storage.k8s.io", "StorageClass") {
@@ -1295,7 +1386,7 @@ func storageRecordObject(partName, provider string, entries []objectEntry) *unst
 	return recordObject(storageRecordSpec(partName, provider), entries)
 }
 
-func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, startRemoving func() *items) error {
+func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, drivers []storageDriver, startRemoving func() *items) error {
 	rec := a.objects()
 	provider := drv.Spec().Name
 	plan, err := placeholderCSIPlan(drv)
@@ -1421,7 +1512,8 @@ func (a *api) disableCSIProvider(ctx context.Context, drv storageDriver, startRe
 		t.are(item{name: itemName, state: "removed", done: true})
 	}
 
-	if err := rec.pruneOwned(ctx, before, handled, spec.owned, func(entry objectEntry, err error) error {
+	pruneBefore := excludeStaticDay0ClusterRoles(before, drivers)
+	if err := rec.pruneOwned(ctx, pruneBefore, handled, spec.owned, func(entry objectEntry, err error) error {
 		return fmt.Errorf("removing %s: %w", entry.String(), err)
 	}); err != nil {
 		t.fail()

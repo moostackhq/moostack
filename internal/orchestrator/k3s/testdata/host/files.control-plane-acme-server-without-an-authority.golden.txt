@@ -73,6 +73,1360 @@ spec:
       enabled: true
     enableCertificateOwnerRef: true
 
+==> /var/lib/rancher/k3s/server/manifests/moostack-permissions.yaml <==
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-app-manager
+rules:
+    - apiGroups:
+        - ""
+      resources:
+        - configmaps
+        - secrets
+        - services
+        - persistentvolumeclaims
+        - pods
+      verbs:
+        - get
+        - list
+        - watch
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - pods/log
+      verbs:
+        - get
+    - apiGroups:
+        - ""
+      resources:
+        - pods/exec
+      verbs:
+        - create
+        - get
+    - apiGroups:
+        - apps
+      resources:
+        - deployments
+        - replicasets
+        - statefulsets
+      verbs:
+        - get
+        - list
+        - watch
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - batch
+      resources:
+        - cronjobs
+        - jobs
+      verbs:
+        - get
+        - list
+        - watch
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - networking.k8s.io
+      resources:
+        - ingresses
+        - networkpolicies
+      verbs:
+        - get
+        - list
+        - watch
+        - create
+        - update
+        - patch
+        - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+        rbac.authorization.k8s.io/aggregate-to-admin: "true"
+        rbac.authorization.k8s.io/aggregate-to-edit: "true"
+        rbac.authorization.k8s.io/aggregate-to-view: "true"
+    name: system:aggregated-metrics-reader
+rules:
+    - apiGroups:
+        - metrics.k8s.io
+      resources:
+        - pods
+        - nodes
+      verbs:
+        - get
+        - list
+        - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: system:metrics-server
+rules:
+    - apiGroups:
+        - ""
+      resources:
+        - nodes/metrics
+      verbs:
+        - get
+    - apiGroups:
+        - ""
+      resources:
+        - pods
+        - nodes
+      verbs:
+        - get
+        - list
+        - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: hcloud-csi-controller
+rules:
+    - apiGroups:
+        - ""
+      resources:
+        - events
+      verbs:
+        - get
+        - list
+        - watch
+        - create
+        - update
+        - patch
+    - apiGroups:
+        - ""
+      resources:
+        - persistentvolumes
+      verbs:
+        - get
+        - list
+        - watch
+        - create
+        - delete
+        - patch
+    - apiGroups:
+        - ""
+      resources:
+        - persistentvolumeclaims
+      verbs:
+        - get
+        - list
+        - watch
+        - update
+    - apiGroups:
+        - ""
+      resources:
+        - persistentvolumeclaims/status
+      verbs:
+        - patch
+    - apiGroups:
+        - ""
+      resources:
+        - nodes
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - ""
+      resources:
+        - pods
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - storage.k8s.io
+      resources:
+        - storageclasses
+        - csinodes
+        - volumeattributesclasses
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - storage.k8s.io
+      resources:
+        - volumeattachments
+      verbs:
+        - get
+        - list
+        - watch
+        - patch
+    - apiGroups:
+        - storage.k8s.io
+      resources:
+        - volumeattachments/status
+      verbs:
+        - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: server
+rules:
+    - apiGroups:
+        - ""
+      resources:
+        - namespaces
+        - nodes
+        - pods
+        - pods/log
+        - replicationcontrollers
+        - configmaps
+        - services
+        - persistentvolumes
+        - persistentvolumeclaims
+        - events
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - apps
+      resources:
+        - deployments
+        - replicasets
+        - statefulsets
+        - daemonsets
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - batch
+      resources:
+        - cronjobs
+        - jobs
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - networking.k8s.io
+      resources:
+        - ingresses
+        - networkpolicies
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - storage.k8s.io
+      resources:
+        - storageclasses
+        - csidrivers
+        - volumeattachments
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - cert-manager.io
+      resources:
+        - clusterissuers
+        - certificates
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - traefik.io
+      resources:
+        - ingressroutes
+        - middlewares
+        - tlsstores
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - admissionregistration.k8s.io
+      resources:
+        - validatingadmissionpolicies
+        - validatingadmissionpolicybindings
+      verbs:
+        - get
+        - list
+    - apiGroups:
+        - rbac.authorization.k8s.io
+      resourceNames:
+        - hcloud-csi-controller
+        - moostack-app-manager
+        - system:aggregated-metrics-reader
+        - system:metrics-server
+      resources:
+        - clusterroles
+      verbs:
+        - get
+    - apiGroups:
+        - cert-manager.io
+      resources:
+        - clusterissuers
+      verbs:
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - apiregistration.k8s.io
+      resources:
+        - apiservices
+      verbs:
+        - get
+        - list
+        - watch
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - namespaces
+      verbs:
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - nodes
+      verbs:
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - pods/eviction
+      verbs:
+        - create
+    - apiGroups:
+        - storage.k8s.io
+      resources:
+        - storageclasses
+        - csidrivers
+      verbs:
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - rbac.authorization.k8s.io
+      resourceNames:
+        - hcloud-csi-controller
+        - moostack-app-manager
+        - system:auth-delegator
+        - system:metrics-server
+      resources:
+        - clusterroles
+      verbs:
+        - bind
+    - apiGroups:
+        - rbac.authorization.k8s.io
+      resources:
+        - clusterrolebindings
+        - rolebindings
+      verbs:
+        - get
+        - list
+        - create
+        - update
+        - patch
+        - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: server
+roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: server
+subjects:
+    - kind: ServiceAccount
+      name: server
+      namespace: moostack-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-kube-system
+    namespace: kube-system
+rules:
+    - apiGroups:
+        - apps
+      resources:
+        - daemonsets
+        - deployments
+      verbs:
+        - get
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - serviceaccounts
+        - services
+        - configmaps
+      verbs:
+        - get
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - ""
+      resourceNames:
+        - hcloud-csi-token
+      resources:
+        - secrets
+      verbs:
+        - get
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - secrets
+      verbs:
+        - create
+        - delete
+    - apiGroups:
+        - rbac.authorization.k8s.io
+      resourceNames:
+        - extension-apiserver-authentication-reader
+      resources:
+        - roles
+      verbs:
+        - bind
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-kube-system
+    namespace: kube-system
+roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: moostack-server-kube-system
+subjects:
+    - kind: ServiceAccount
+      name: server
+      namespace: moostack-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-self
+    namespace: moostack-system
+rules:
+    - apiGroups:
+        - apps
+      resourceNames:
+        - server
+      resources:
+        - deployments
+      verbs:
+        - get
+        - update
+        - patch
+    - apiGroups:
+        - ""
+      resources:
+        - configmaps
+      verbs:
+        - get
+        - list
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - cert-manager.io
+      resources:
+        - certificates
+      verbs:
+        - get
+        - list
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - traefik.io
+      resources:
+        - ingressroutes
+        - middlewares
+        - tlsstores
+      verbs:
+        - get
+        - list
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - networking.k8s.io
+      resourceNames:
+        - server
+      resources:
+        - networkpolicies
+      verbs:
+        - update
+        - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-self
+    namespace: moostack-system
+roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: moostack-server-self
+subjects:
+    - kind: ServiceAccount
+      name: server
+      namespace: moostack-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: builds
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-builds
+    namespace: moostack-builds
+rules:
+    - apiGroups:
+        - batch
+      resources:
+        - jobs
+      verbs:
+        - get
+        - list
+        - watch
+        - create
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - pods
+      verbs:
+        - get
+        - list
+        - watch
+    - apiGroups:
+        - ""
+      resources:
+        - pods/log
+      verbs:
+        - get
+    - apiGroups:
+        - ""
+      resources:
+        - configmaps
+      verbs:
+        - get
+        - create
+        - update
+        - patch
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - secrets
+      verbs:
+        - create
+        - delete
+    - apiGroups:
+        - ""
+      resources:
+        - persistentvolumeclaims
+      verbs:
+        - get
+        - create
+        - delete
+    - apiGroups:
+        - networking.k8s.io
+      resourceNames:
+        - builder-egress
+      resources:
+        - networkpolicies
+      verbs:
+        - get
+        - update
+        - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: builds
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-builds
+    namespace: moostack-builds
+roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: Role
+    name: moostack-server-builds
+subjects:
+    - kind: ServiceAccount
+      name: server
+      namespace: moostack-system
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-namespaces
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - ""
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - namespaces
+    validations:
+        - expression: request.operation == 'DELETE' || (!(object.metadata.name in ['default', 'kube-system', 'kube-public', 'kube-node-lease', 'cert-manager', 'moostack-system', 'moostack-builds']) && !object.metadata.name.startsWith('kube-') && !object.metadata.name.startsWith('moostack-system-') && !object.metadata.name.startsWith('moostack-builds-'))
+          message: moostack server cannot create or modify reserved system namespaces
+        - expression: request.operation == 'DELETE' || (has(object.metadata.labels) && ('pod-security.kubernetes.io/enforce' in object.metadata.labels) && (object.metadata.labels['pod-security.kubernetes.io/enforce'] in ['baseline', 'restricted']))
+          message: app namespaces created by moostack server must enforce Pod Security baseline or restricted
+        - expression: request.operation == 'DELETE' || (has(object.metadata.labels) && ('moostack.dev/app' in object.metadata.labels) && object.metadata.labels['moostack.dev/app'] != '')
+          message: app namespaces created by moostack server must carry app ownership label
+        - expression: request.operation == 'CREATE' || (has(oldObject.metadata.labels) && ('moostack.dev/app' in oldObject.metadata.labels) && oldObject.metadata.labels['moostack.dev/app'] != '')
+          message: moostack server cannot modify, adopt, or delete foreign namespaces
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-namespaces
+spec:
+    policyName: moostack-server-namespaces
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-kube-system-workloads
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+        - expression: request.namespace == 'kube-system'
+          name: only-kube-system
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - apps
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - daemonsets
+                - deployments
+                - statefulsets
+                - replicasets
+            - apiGroups:
+                - batch
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - jobs
+                - cronjobs
+            - apiGroups:
+                - ""
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - pods
+    validations:
+        - expression: variables.isMetricsDep || variables.isHCloudNodeDS || variables.isHCloudCtrlDep
+          message: moostack server may only manage or delete allowlisted kube-system workloads
+        - expression: request.operation == 'DELETE' || (!variables.podSpec.?hostPID.orValue(false) && !variables.podSpec.?hostNetwork.orValue(false) && !variables.podSpec.?hostIPC.orValue(false))
+          message: hostPID, hostNetwork, and hostIPC are forbidden
+        - expression: request.operation == 'DELETE' || (size(variables.podSpec.?initContainers.orValue([])) == 0 && size(variables.podSpec.?ephemeralContainers.orValue([])) == 0)
+          message: initContainers and ephemeralContainers are forbidden on allowlisted kube-system workloads
+        - expression: request.operation == 'DELETE' || variables.podSpec.containers.all(c, size(c.?envFrom.orValue([])) == 0 && !has(c.lifecycle) && !(has(c.livenessProbe) && has(c.livenessProbe.exec)) && !(has(c.readinessProbe) && has(c.readinessProbe.exec)) && !(has(c.startupProbe) && has(c.startupProbe.exec)))
+          message: envFrom, lifecycle hooks, and exec probes are forbidden on allowlisted kube-system workloads
+        - expression: request.operation == 'DELETE' || !variables.isMetricsDep || (variables.podSpec.?serviceAccountName.orValue('') == 'metrics-server' && variables.podSpec.?volumes.orValue([]).all(v, has(v.emptyDir) && !has(v.hostPath) && !has(v.secret) && !has(v.configMap) && !has(v.projected)) && size(variables.podSpec.containers) == 1 && variables.podSpec.containers.all(c, c.name == 'metrics-server' && c.image.matches('^registry\\.k8s\\.io/metrics-server/metrics-server:v[0-9]+\\.[0-9]+\\.[0-9]+$') && size(c.?command.orValue([])) == 0 && c.?args.orValue([]) == ['--cert-dir=/tmp', '--secure-port=4443', '--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname', '--kubelet-use-node-status-port', '--metric-resolution=15s'] && size(c.?env.orValue([])) == 0 && c.?volumeMounts.orValue([]).all(m, m.mountPath == '/tmp') && !c.?securityContext.?privileged.orValue(false) && c.?securityContext.?readOnlyRootFilesystem.orValue(false) && !c.?securityContext.?allowPrivilegeEscalation.orValue(true) && c.?securityContext.?runAsNonRoot.orValue(false) && c.?securityContext.?runAsUser.orValue(0) > 0 && size(c.?securityContext.?capabilities.?add.orValue([])) == 0 && c.?securityContext.?capabilities.?drop.orValue([]) == ['ALL']))
+          message: metrics-server Deployment violates strict structural allowlist
+        - expression: request.operation == 'DELETE' || !variables.isHCloudNodeDS || (variables.podSpec.?serviceAccountName.orValue('') == 'hcloud-csi-node' && size(variables.podSpec.containers) == 3 && variables.podSpec.containers.all(c, (c.name == 'hcloud-csi-driver' && c.image.matches('^docker\\.io/hetznercloud/hcloud-csi-driver:v[0-9]+\\.[0-9]+\\.[0-9]+$') && c.?command.orValue([]) == ['/bin/hcloud-csi-driver', '-node'] && size(c.?args.orValue([])) == 0 && c.?env.orValue([]).all(e, (e.name in ['CSI_ENDPOINT', 'ENABLE_METRICS']) && !has(e.valueFrom)) && c.?volumeMounts.orValue([]).all(m, m.mountPath in ['/var/lib/kubelet', '/csi', '/dev'])) || (c.name == 'csi-node-driver-registrar' && c.image.matches('^registry\\.k8s\\.io/sig-storage/csi-node-driver-registrar:v[0-9]+\\.[0-9]+\\.[0-9]+$') && size(c.?command.orValue([])) == 0 && c.?args.orValue([]) == ['--csi-address=/csi/socket', '--kubelet-registration-path=/var/lib/kubelet/plugins/csi.hetzner.cloud/socket'] && size(c.?env.orValue([])) == 0 && !c.?securityContext.?privileged.orValue(false) && size(c.?securityContext.?capabilities.?add.orValue([])) == 0 && c.?volumeMounts.orValue([]).all(m, m.mountPath in ['/csi', '/registration'])) || (c.name == 'liveness-probe' && c.image.matches('^registry\\.k8s\\.io/sig-storage/livenessprobe:v[0-9]+\\.[0-9]+\\.[0-9]+$') && size(c.?command.orValue([])) == 0 && c.?args.orValue([]) == ['--csi-address=/csi/socket'] && size(c.?env.orValue([])) == 0 && !c.?securityContext.?privileged.orValue(false) && size(c.?securityContext.?capabilities.?add.orValue([])) == 0 && c.?volumeMounts.orValue([]).all(m, m.mountPath == '/csi'))) && variables.podSpec.?volumes.orValue([]).all(v, has(v.hostPath) && !has(v.configMap) && !has(v.secret) && !has(v.projected) && (v.hostPath.path in ['/var/lib/kubelet', '/var/lib/kubelet/plugins/csi.hetzner.cloud/', '/var/lib/kubelet/plugins_registry/', '/dev'])))
+          message: hcloud-csi-node DaemonSet violates strict structural allowlist
+        - expression: request.operation == 'DELETE' || !variables.isHCloudCtrlDep || (variables.podSpec.?serviceAccountName.orValue('') == 'hcloud-csi-controller' && variables.podSpec.?volumes.orValue([]).all(v, !has(v.hostPath) && !has(v.secret) && !has(v.projected) && (has(v.emptyDir) || (has(v.configMap) && v.configMap.name == 'hcloud-csi-ca' && (!has(v.configMap.defaultMode) || v.configMap.defaultMode <= 420)))) && size(variables.podSpec.containers) == 5 && variables.podSpec.containers.all(c, !c.?securityContext.?privileged.orValue(false) && !c.?securityContext.?allowPrivilegeEscalation.orValue(false) && size(c.?securityContext.?capabilities.?add.orValue([])) == 0) && variables.podSpec.containers.all(c, (c.name == 'hcloud-csi-driver' && c.image.matches('^docker\\.io/hetznercloud/hcloud-csi-driver:v[0-9]+\\.[0-9]+\\.[0-9]+$') && c.?command.orValue([]) == ['/bin/hcloud-csi-driver', '-controller'] && size(c.?args.orValue([])) == 0 && c.?volumeMounts.orValue([]).all(m, m.mountPath in ['/run/csi', '/etc/ssl/certs/hcloud-ca.pem']) && c.?env.orValue([]).all(e, (e.name == 'HCLOUD_TOKEN' && has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && e.valueFrom.secretKeyRef.name == 'hcloud-csi-token' && e.valueFrom.secretKeyRef.key == 'token') || (e.name == 'KUBE_NODE_NAME' && (!has(e.valueFrom) || (has(e.valueFrom.fieldRef) && !has(e.valueFrom.secretKeyRef)))) || ((e.name in ['CSI_ENDPOINT', 'ENABLE_METRICS', 'HCLOUD_ENDPOINT', 'SSL_CERT_FILE']) && !has(e.valueFrom)))) || (c.name == 'csi-attacher' && c.image.matches('^registry\\.k8s\\.io/sig-storage/csi-attacher:v[0-9]+\\.[0-9]+\\.[0-9]+$') && size(c.?command.orValue([])) == 0 && c.?args.orValue([]) == ['--csi-address=/run/csi/socket', '--timeout=60s'] && size(c.?env.orValue([])) == 0 && c.?volumeMounts.orValue([]).all(m, m.mountPath == '/run/csi')) || (c.name == 'csi-resizer' && c.image.matches('^registry\\.k8s\\.io/sig-storage/csi-resizer:v[0-9]+\\.[0-9]+\\.[0-9]+$') && size(c.?command.orValue([])) == 0 && c.?args.orValue([]) == ['--csi-address=/run/csi/socket', '--timeout=60s'] && size(c.?env.orValue([])) == 0 && c.?volumeMounts.orValue([]).all(m, m.mountPath == '/run/csi')) || (c.name == 'csi-provisioner' && c.image.matches('^registry\\.k8s\\.io/sig-storage/csi-provisioner:v[0-9]+\\.[0-9]+\\.[0-9]+$') && size(c.?command.orValue([])) == 0 && size(c.?args.orValue([])) == 3 && c.args[0] == '--csi-address=/run/csi/socket' && c.args[1] == '--feature-gates=Topology=true' && (c.args[2] in ['--default-fstype=ext4', '--default-fstype=xfs']) && size(c.?env.orValue([])) == 0 && c.?volumeMounts.orValue([]).all(m, m.mountPath == '/run/csi')) || (c.name == 'liveness-probe' && c.image.matches('^registry\\.k8s\\.io/sig-storage/livenessprobe:v[0-9]+\\.[0-9]+\\.[0-9]+$') && size(c.?command.orValue([])) == 0 && c.?args.orValue([]) == ['--csi-address=/run/csi/socket'] && size(c.?env.orValue([])) == 0 && c.?volumeMounts.orValue([]).all(m, m.mountPath == '/run/csi'))))
+          message: hcloud-csi-controller Deployment violates strict structural allowlist
+    variables:
+        - expression: 'request.operation == ''DELETE'' ? oldObject : object'
+          name: targetObj
+        - expression: variables.targetObj.kind == 'Deployment' && variables.targetObj.metadata.name == 'metrics-server'
+          name: isMetricsDep
+        - expression: variables.targetObj.kind == 'DaemonSet' && variables.targetObj.metadata.name == 'hcloud-csi-node'
+          name: isHCloudNodeDS
+        - expression: variables.targetObj.kind == 'Deployment' && variables.targetObj.metadata.name == 'hcloud-csi-controller'
+          name: isHCloudCtrlDep
+        - expression: 'variables.targetObj.kind == ''Pod'' ? variables.targetObj.spec : variables.targetObj.spec.template.spec'
+          name: podSpec
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-kube-system-workloads
+spec:
+    policyName: moostack-server-kube-system-workloads
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-self-upgrade
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+        - expression: request.namespace == 'moostack-system'
+          name: only-moostack-system
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - apps
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - deployments
+                - daemonsets
+                - statefulsets
+                - replicasets
+            - apiGroups:
+                - batch
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - jobs
+                - cronjobs
+            - apiGroups:
+                - ""
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - pods
+    validations:
+        - expression: request.operation != 'DELETE' && object.kind == 'Deployment' && object.metadata.name == 'server'
+          message: moostack server may only update Deployment/server in moostack-system
+        - expression: request.operation == 'DELETE' || (object.spec.template.spec.?serviceAccountName.orValue('') == 'server' && !object.spec.template.spec.?hostPID.orValue(false) && !object.spec.template.spec.?hostNetwork.orValue(false) && !object.spec.template.spec.?hostIPC.orValue(false) && size(object.spec.template.spec.?initContainers.orValue([])) == 0 && size(object.spec.template.spec.?ephemeralContainers.orValue([])) == 0 && object.spec.template.spec.?volumes.orValue([]).all(v, !has(v.hostPath) && !has(v.configMap) && !has(v.projected) && (has(v.emptyDir) || (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'server-data') || (has(v.secret) && v.secret.secretName == 'registry-credentials'))) && size(object.spec.template.spec.containers) == 1 && object.spec.template.spec.containers[0].name == 'server' && object.spec.template.spec.containers[0].image.matches('^ghcr\\.io/moostackhq/server:(v[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?|edge-[0-9a-f]+)(@sha256:[0-9a-f]{64})?$') && size(object.spec.template.spec.containers[0].?command.orValue([])) == 0 && size(object.spec.template.spec.containers[0].?args.orValue([])) == 0 && size(object.spec.template.spec.containers[0].?env.orValue([])) == 0 && size(object.spec.template.spec.containers[0].?envFrom.orValue([])) == 0 && !has(object.spec.template.spec.containers[0].lifecycle) && !(has(object.spec.template.spec.containers[0].livenessProbe) && has(object.spec.template.spec.containers[0].livenessProbe.exec)) && !(has(object.spec.template.spec.containers[0].readinessProbe) && has(object.spec.template.spec.containers[0].readinessProbe.exec)) && !(has(object.spec.template.spec.containers[0].startupProbe) && has(object.spec.template.spec.containers[0].startupProbe.exec)) && object.spec.template.spec.containers[0].?volumeMounts.orValue([]).all(m, m.mountPath in ['/run/server', '/var/lib/moostack', '/run/registry'] && (m.mountPath != '/run/registry' || m.?readOnly.orValue(false))) && !object.spec.template.spec.containers[0].?securityContext.?privileged.orValue(false) && object.spec.template.spec.containers[0].?securityContext.?runAsNonRoot.orValue(false) && object.spec.template.spec.containers[0].?securityContext.?runAsUser.orValue(0) > 0 && !object.spec.template.spec.containers[0].?securityContext.?allowPrivilegeEscalation.orValue(true) && object.spec.template.spec.containers[0].?securityContext.?readOnlyRootFilesystem.orValue(false) && size(object.spec.template.spec.containers[0].?securityContext.?capabilities.?add.orValue([])) == 0 && object.spec.template.spec.containers[0].?securityContext.?capabilities.?drop.orValue([]) == ['ALL'])
+          message: Deployment/server update must keep pinned ghcr.io/moostackhq/server image and hardened securityContext
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-self-upgrade
+spec:
+    policyName: moostack-server-self-upgrade
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-rbac-and-apis
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - rbac.authorization.k8s.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - clusterrolebindings
+                - rolebindings
+            - apiGroups:
+                - apiregistration.k8s.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - apiservices
+            - apiGroups:
+                - storage.k8s.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - csidrivers
+    validations:
+        - expression: variables.targetObj.kind != 'ClusterRoleBinding' || (size(variables.targetObj.subjects) == 1 && variables.targetObj.subjects[0].kind == 'ServiceAccount' && variables.targetObj.subjects[0].namespace == 'kube-system' && variables.targetObj.roleRef.apiGroup == 'rbac.authorization.k8s.io' && variables.targetObj.roleRef.kind == 'ClusterRole' && ((variables.targetObj.metadata.name == 'metrics-server:system:auth-delegator' && variables.targetObj.roleRef.name == 'system:auth-delegator' && variables.targetObj.subjects[0].name == 'metrics-server') || (variables.targetObj.metadata.name == 'system:metrics-server' && variables.targetObj.roleRef.name == 'system:metrics-server' && variables.targetObj.subjects[0].name == 'metrics-server') || (variables.targetObj.metadata.name == 'hcloud-csi-controller' && variables.targetObj.roleRef.name == 'hcloud-csi-controller' && variables.targetObj.subjects[0].name == 'hcloud-csi-controller')))
+          message: moostack server may only manage or delete allowlisted add-on ClusterRoleBindings
+        - expression: variables.targetObj.kind != 'RoleBinding' || (size(variables.targetObj.subjects) == 1 && variables.targetObj.subjects[0].kind == 'ServiceAccount' && variables.targetObj.roleRef.apiGroup == 'rbac.authorization.k8s.io' && ((variables.targetObj.metadata.namespace == 'kube-system' && variables.targetObj.metadata.name == 'metrics-server-auth-reader' && variables.targetObj.roleRef.kind == 'Role' && variables.targetObj.roleRef.name == 'extension-apiserver-authentication-reader' && variables.targetObj.subjects[0].namespace == 'kube-system' && variables.targetObj.subjects[0].name == 'metrics-server') || (!(variables.targetObj.metadata.namespace in ['default', 'kube-system', 'kube-public', 'kube-node-lease', 'cert-manager', 'moostack-system', 'moostack-builds']) && !variables.targetObj.metadata.namespace.startsWith('kube-') && !variables.targetObj.metadata.namespace.startsWith('moostack-system-') && !variables.targetObj.metadata.namespace.startsWith('moostack-builds-') && has(namespaceObject.metadata.labels) && ('moostack.dev/app' in namespaceObject.metadata.labels) && namespaceObject.metadata.labels['moostack.dev/app'] != '' && ('pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels) && (namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] in ['baseline', 'restricted']) && variables.targetObj.roleRef.kind == 'ClusterRole' && variables.targetObj.subjects[0].namespace == 'moostack-system' && variables.targetObj.subjects[0].name == 'server' && ((variables.targetObj.metadata.name == 'moostack-server' && variables.targetObj.roleRef.name == 'moostack-app-manager') || (request.operation == 'DELETE' && variables.targetObj.metadata.name == 'moostack-server-exec' && variables.targetObj.roleRef.name == 'moostack-app-exec')))))
+          message: moostack server may only manage allowlisted add-on or app-namespace RoleBindings
+        - expression: variables.targetObj.kind != 'APIService' || (variables.targetObj.metadata.name == 'v1beta1.metrics.k8s.io' && has(variables.targetObj.spec.service) && variables.targetObj.spec.service.namespace == 'kube-system' && variables.targetObj.spec.service.name == 'metrics-server')
+          message: moostack server may only manage or delete APIService/v1beta1.metrics.k8s.io pointing to kube-system/metrics-server
+        - expression: variables.targetObj.kind != 'CSIDriver' || (variables.targetObj.metadata.name in ['csi.hetzner.cloud'])
+          message: moostack server may only manage or delete allowlisted CSIDrivers
+    variables:
+        - expression: 'request.operation == ''DELETE'' ? oldObject : object'
+          name: targetObj
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-rbac-and-apis
+spec:
+    policyName: moostack-server-rbac-and-apis
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-kube-system-objects
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+        - expression: request.namespace == 'kube-system'
+          name: only-kube-system
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - ""
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - secrets
+                - configmaps
+                - serviceaccounts
+                - services
+    validations:
+        - expression: request.operation == 'DELETE' || object.kind != 'ServiceAccount' || (object.metadata.name in ['hcloud-csi-controller', 'hcloud-csi-node', 'metrics-server'])
+          message: moostack server may only manage allowlisted kube-system ServiceAccounts
+        - expression: request.operation != 'DELETE' || oldObject.kind != 'ServiceAccount' || (oldObject.metadata.name in ['hcloud-csi-controller', 'hcloud-csi-node', 'metrics-server'])
+          message: moostack server may only delete allowlisted kube-system ServiceAccounts
+        - expression: request.operation == 'DELETE' || object.kind != 'Service' || (object.metadata.name in ['metrics-server'])
+          message: moostack server may only manage allowlisted kube-system Services
+        - expression: request.operation != 'DELETE' || oldObject.kind != 'Service' || (oldObject.metadata.name in ['metrics-server'])
+          message: moostack server may only delete allowlisted kube-system Services
+        - expression: request.operation == 'DELETE' || object.kind != 'ConfigMap' || ((object.metadata.name == 'hcloud-csi-ca' && size(object.?binaryData.orValue({})) == 0 && object.?data.orValue({}).all(k, k == 'hcloud-ca.pem')))
+          message: moostack server may only manage allowlisted kube-system ConfigMaps
+        - expression: request.operation != 'DELETE' || oldObject.kind != 'ConfigMap' || (oldObject.metadata.name in ['hcloud-csi-ca'])
+          message: moostack server may only delete allowlisted kube-system ConfigMaps
+        - expression: request.operation == 'DELETE' || object.kind != 'Secret' || (object.metadata.name == 'hcloud-csi-token' && object.type == 'Opaque' && has(object.data) && size(object.data) == 1 && ('token' in object.data)) || (object.metadata.name.matches('^bootstrap-token-[a-z0-9]{6}$') && object.type == 'bootstrap.kubernetes.io/token')
+          message: kube-system Secret must be an allowlisted provider Secret or bootstrap-token-<id>
+        - expression: request.operation == 'DELETE' || object.kind != 'Secret' || object.type != 'bootstrap.kubernetes.io/token' || (has(object.data) && ('token-id' in object.data) && ('token-secret' in object.data) && ('expiration' in object.data) && ('usage-bootstrap-authentication' in object.data) && ('usage-bootstrap-signing' in object.data) && ('auth-extra-groups' in object.data) && object.data.all(k, k in ['token-id', 'token-secret', 'expiration', 'usage-bootstrap-authentication', 'usage-bootstrap-signing', 'auth-extra-groups', 'description']))
+          message: bootstrap-token Secret missing required keys or contains disallowed keys
+        - expression: request.operation == 'DELETE' || object.kind != 'Secret' || object.type != 'bootstrap.kubernetes.io/token' || (size(object.data['token-id']) == 8 && size(object.data['token-secret']) == 24 && size(object.data['expiration']) >= 28 && object.data['usage-bootstrap-authentication'] == 'dHJ1ZQ==' && object.data['usage-bootstrap-signing'] == 'dHJ1ZQ==' && object.data['auth-extra-groups'] == 'c3lzdGVtOmJvb3RzdHJhcHBlcnM6azNzOmRlZmF1bHQtbm9kZS10b2tlbg==')
+          message: bootstrap-token Secret fields violate strict allowlist
+        - expression: request.operation != 'DELETE' || oldObject.kind != 'Secret' || (oldObject.metadata.name == 'hcloud-csi-token' || oldObject.metadata.name.matches('^bootstrap-token-[a-z0-9]{6}$'))
+          message: moostack server may only delete allowlisted Secrets in kube-system
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-kube-system-objects
+spec:
+    policyName: moostack-server-kube-system-objects
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-cluster-objects
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - cert-manager.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - clusterissuers
+            - apiGroups:
+                - storage.k8s.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - storageclasses
+    validations:
+        - expression: variables.targetObj.kind != 'ClusterIssuer' || (variables.targetObj.metadata.name in ['default', 'node-addresses'])
+          message: moostack server may only manage or delete ClusterIssuer default or node-addresses
+        - expression: variables.targetObj.kind != 'StorageClass' || (variables.targetObj.metadata.name != 'local-path' && (variables.targetObj.provisioner in ['csi.hetzner.cloud']) && has(variables.targetObj.metadata.labels) && ('app.kubernetes.io/managed-by' in variables.targetObj.metadata.labels) && variables.targetObj.metadata.labels['app.kubernetes.io/managed-by'] == 'moostack' && ('moostack.dev/storage' in variables.targetObj.metadata.labels) && (variables.targetObj.metadata.labels['moostack.dev/storage'] in ['hetzner']) && ('moostack.dev/storage-backend' in variables.targetObj.metadata.labels) && variables.targetObj.metadata.labels['moostack.dev/storage-backend'] == variables.targetObj.metadata.name)
+          message: moostack server may only manage or delete Moostack-owned StorageClasses with an allowlisted provisioner (never local-path)
+        - expression: request.operation != 'UPDATE' || object.kind != 'StorageClass' || (oldObject.metadata.name != 'local-path' && (oldObject.provisioner in ['csi.hetzner.cloud']) && has(oldObject.metadata.labels) && ('app.kubernetes.io/managed-by' in oldObject.metadata.labels) && oldObject.metadata.labels['app.kubernetes.io/managed-by'] == 'moostack' && ('moostack.dev/storage' in oldObject.metadata.labels) && (oldObject.metadata.labels['moostack.dev/storage'] in ['hetzner']) && ('moostack.dev/storage-backend' in oldObject.metadata.labels) && oldObject.metadata.labels['moostack.dev/storage-backend'] == oldObject.metadata.name)
+          message: moostack server cannot adopt or overwrite a foreign StorageClass
+    variables:
+        - expression: 'request.operation == ''DELETE'' ? oldObject : object'
+          name: targetObj
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-cluster-objects
+spec:
+    policyName: moostack-server-cluster-objects
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-system-objects
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+        - expression: request.namespace == 'moostack-system'
+          name: only-moostack-system
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - ""
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - configmaps
+            - apiGroups:
+                - cert-manager.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - certificates
+            - apiGroups:
+                - traefik.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - ingressroutes
+                - middlewares
+                - tlsstores
+            - apiGroups:
+                - networking.k8s.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - networkpolicies
+    validations:
+        - expression: variables.targetObj.kind != 'ConfigMap' || (variables.targetObj.metadata.name in ['cluster-metrics-server-state', 'cluster-storage-hetzner-state'])
+          message: moostack server may only manage or delete allowlisted state ConfigMaps in moostack-system
+        - expression: variables.targetObj.kind != 'Certificate' || (variables.targetObj.metadata.name in ['console-host', 'node-addresses'])
+          message: moostack server may only manage or delete allowlisted Certificates in moostack-system
+        - expression: variables.targetObj.kind != 'IngressRoute' || (variables.targetObj.metadata.name in ['server', 'console-host', 'node-addresses'])
+          message: moostack server may only manage or delete allowlisted IngressRoutes in moostack-system
+        - expression: variables.targetObj.kind != 'Middleware' || variables.targetObj.metadata.name == 'console-host'
+          message: moostack server may only manage or delete Middleware/console-host in moostack-system
+        - expression: variables.targetObj.kind != 'TLSStore' || variables.targetObj.metadata.name == 'default'
+          message: moostack server may only manage or delete TLSStore/default in moostack-system
+        - expression: variables.targetObj.kind != 'NetworkPolicy' || (request.operation == 'UPDATE' && variables.targetObj.metadata.name == 'server' && object.spec.podSelector == oldObject.spec.podSelector && object.spec.?ingress.orValue([]) == oldObject.spec.?ingress.orValue([]) && object.spec.?policyTypes.orValue([]) == ['Ingress', 'Egress'] && size(object.spec.?egress.orValue([])) > 0 && size(object.spec.?egress.orValue([]).filter(e, size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && e.to[0].ipBlock.cidr == '0.0.0.0/0')) <= 1 && oldObject.spec.?egress.orValue([]).all(oe, (size(oe.?to.orValue([])) == 1 && has(oe.to[0].ipBlock) && oe.to[0].ipBlock.cidr == '0.0.0.0/0') || (oe in object.spec.?egress.orValue([]))) && object.spec.?egress.orValue([]).all(e, (e in oldObject.spec.?egress.orValue([])) || (size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && !has(e.to[0].podSelector) && !has(e.to[0].namespaceSelector) && e.to[0].ipBlock.cidr == '0.0.0.0/0' && '10.42.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && '10.43.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && '169.254.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && oldObject.spec.?egress.orValue([]).all(oe, oe.?to.orValue([]).all(p, !has(p.ipBlock) || p.ipBlock.cidr == '0.0.0.0/0' || (p.ipBlock.cidr in e.to[0].ipBlock.?except.orValue([])))) && size(e.?ports.orValue([])) == 1 && e.ports[0].?protocol.orValue('') == 'TCP' && !has(e.ports[0].port) && !has(e.ports[0].endPort))))
+          message: moostack server may only update NetworkPolicy/server in moostack-system while preserving Ingress/Egress isolation
+    variables:
+        - expression: 'request.operation == ''DELETE'' ? oldObject : object'
+          name: targetObj
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-system-objects
+spec:
+    policyName: moostack-server-system-objects
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-no-system-exec
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+        - expression: request.namespace in ['default', 'kube-system', 'kube-public', 'kube-node-lease', 'cert-manager', 'moostack-system', 'moostack-builds'] || request.namespace.startsWith('kube-') || request.namespace.startsWith('moostack-system-') || request.namespace.startsWith('moostack-builds-')
+          name: system-namespaces
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - ""
+              apiVersions:
+                - '*'
+              operations:
+                - CONNECT
+                - CREATE
+                - UPDATE
+              resources:
+                - pods/exec
+                - pods/attach
+                - pods/ephemeralcontainers
+                - pods/portforward
+    validations:
+        - expression: "false"
+          message: moostack server is forbidden from exec/attach/ephemeralcontainers/portforward in system namespaces
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-no-system-exec
+spec:
+    policyName: moostack-server-no-system-exec
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-app-workloads
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+        - expression: request.namespace != 'kube-system' && request.namespace != 'moostack-system' && request.namespace != 'moostack-builds'
+          name: non-system-namespaces
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - apps
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+              resources:
+                - deployments
+                - daemonsets
+                - statefulsets
+                - replicasets
+            - apiGroups:
+                - batch
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+              resources:
+                - jobs
+                - cronjobs
+            - apiGroups:
+                - ""
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+              resources:
+                - pods
+    validations:
+        - expression: '!variables.podSpec.?hostPID.orValue(false) && !variables.podSpec.?hostNetwork.orValue(false) && !variables.podSpec.?hostIPC.orValue(false)'
+          message: app workloads cannot enable hostPID, hostNetwork, or hostIPC
+        - expression: variables.podSpec.?volumes.orValue([]).all(v, !has(v.hostPath))
+          message: app workloads cannot mount hostPath volumes
+        - expression: variables.podSpec.containers.all(c, !c.?securityContext.?privileged.orValue(false)) && variables.podSpec.?initContainers.orValue([]).all(c, !c.?securityContext.?privileged.orValue(false))
+          message: app workloads cannot run privileged containers
+    variables:
+        - expression: 'object.kind == ''Pod'' ? object.spec : (object.kind == ''CronJob'' ? object.spec.jobTemplate.spec.template.spec : object.spec.template.spec)'
+          name: podSpec
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-app-workloads
+spec:
+    policyName: moostack-server-app-workloads
+    validationActions:
+        - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-build-workloads
+spec:
+    failurePolicy: Fail
+    matchConditions:
+        - expression: request.userInfo.username == 'system:serviceaccount:moostack-system:server'
+          name: only-moostack-server
+        - expression: request.namespace == 'moostack-builds'
+          name: only-moostack-builds
+    matchConstraints:
+        resourceRules:
+            - apiGroups:
+                - batch
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - jobs
+            - apiGroups:
+                - ""
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - secrets
+                - configmaps
+                - persistentvolumeclaims
+            - apiGroups:
+                - networking.k8s.io
+              apiVersions:
+                - '*'
+              operations:
+                - CREATE
+                - UPDATE
+                - DELETE
+              resources:
+                - networkpolicies
+    validations:
+        - expression: variables.targetObj.kind != 'Job' || variables.targetObj.metadata.name.matches('^build-[a-z0-9-]+$')
+          message: moostack server may only manage or delete build-* Jobs in moostack-builds
+        - expression: request.operation == 'DELETE' || object.kind != 'Job' || (object.spec.?backoffLimit.orValue(1) == 0 && object.spec.template.spec.?automountServiceAccountToken.orValue(true) == false && !object.spec.template.spec.?hostPID.orValue(false) && !object.spec.template.spec.?hostNetwork.orValue(false) && !object.spec.template.spec.?hostIPC.orValue(false) && !object.spec.template.spec.?shareProcessNamespace.orValue(false) && size(object.spec.template.spec.?ephemeralContainers.orValue([])) == 0 && object.spec.template.spec.?volumes.orValue([]).all(v, !has(v.hostPath) && !has(v.projected) && (has(v.emptyDir) || (has(v.configMap) && v.configMap.name == 'buildkitd-config') || (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'buildkit-cache') || (has(v.secret) && ((v.name == 'git-auth' && v.secret.secretName.matches('^git-auth-[a-z0-9-]+$')) || (v.name == 'push-token' && v.secret.secretName.matches('^push-token-[a-z0-9-]+$')))))) && size(object.spec.template.spec.containers) == 1 && object.spec.template.spec.containers[0].name == 'push' && object.spec.template.spec.containers[0].image.matches('^(ghcr\\.io/moostackhq/server:(v[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?|edge-[0-9a-f]+)|moostack\\.local/moostack-system/server)(@sha256:[0-9a-f]{64})?$') && !object.spec.template.spec.containers[0].?securityContext.?privileged.orValue(false) && object.spec.template.spec.containers[0].?securityContext.?runAsUser.orValue(0) > 0 && object.spec.template.spec.containers[0].?securityContext.?readOnlyRootFilesystem.orValue(false) && !object.spec.template.spec.containers[0].?securityContext.?allowPrivilegeEscalation.orValue(true) && size(object.spec.template.spec.containers[0].?securityContext.?capabilities.?add.orValue([])) == 0 && object.spec.template.spec.containers[0].?securityContext.?procMount.orValue('Default') == 'Default' && object.spec.template.spec.containers[0].?env.orValue([]).all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)) && object.spec.template.spec.containers[0].?envFrom.orValue([]).all(ef, !has(ef.secretRef)) && object.spec.template.spec.containers[0].?volumeMounts.orValue([]).all(m, m.name != 'git-auth') && object.spec.template.spec.?initContainers.orValue([]).all(c, !c.?securityContext.?privileged.orValue(false) && c.?securityContext.?runAsUser.orValue(0) > 0 && size(c.?securityContext.?capabilities.?add.orValue([])) == 0 && c.?securityContext.?procMount.orValue('Default') == 'Default' && c.?env.orValue([]).all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef)) && c.?envFrom.orValue([]).all(ef, !has(ef.secretRef)) && ((c.name == 'git-clone' && c.image.matches('^alpine/git:v?[0-9]+\\.[0-9]+\\.[0-9]+$') && !c.?securityContext.?allowPrivilegeEscalation.orValue(true) && c.?volumeMounts.orValue([]).all(m, m.name != 'push-token')) || (c.name == 'build-plan' && c.image.matches('^(ghcr\\.io/moostackhq/server:(v[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?|edge-[0-9a-f]+)|moostack\\.local/moostack-system/server)(@sha256:[0-9a-f]{64})?$') && !c.?securityContext.?allowPrivilegeEscalation.orValue(true) && c.?volumeMounts.orValue([]).all(m, m.name != 'git-auth' && m.name != 'push-token')) || (c.name == 'railpack-prepare' && c.image.matches('^alpine:[0-9]+\\.[0-9]+(\\.[0-9]+)?$') && !c.?securityContext.?allowPrivilegeEscalation.orValue(true) && c.?volumeMounts.orValue([]).all(m, m.name != 'git-auth' && m.name != 'push-token')) || (c.name == 'buildkit' && c.image.matches('^moby/buildkit:v[0-9]+\\.[0-9]+\\.[0-9]+-rootless$') && has(c.resources) && has(c.resources.limits) && ('memory' in c.resources.limits) && c.?volumeMounts.orValue([]).all(m, m.name != 'git-auth' && m.name != 'push-token')))))
+          message: build Job in moostack-builds violates unprivileged rootless builder security policy
+        - expression: variables.targetObj.kind != 'Secret' || variables.targetObj.metadata.name.matches('^(git-auth|push-token)-[a-z0-9-]+$')
+          message: moostack server may only manage or delete git-auth-* or push-token-* Secrets in moostack-builds
+        - expression: variables.targetObj.kind != 'ConfigMap' || variables.targetObj.metadata.name == 'buildkitd-config'
+          message: moostack server may only manage or delete ConfigMap/buildkitd-config in moostack-builds
+        - expression: variables.targetObj.kind != 'PersistentVolumeClaim' || (variables.targetObj.metadata.name == 'buildkit-cache' && (request.operation == 'DELETE' || object.spec.?storageClassName.orValue('') == 'local-path'))
+          message: moostack server may only manage or delete local-path PVC/buildkit-cache in moostack-builds
+        - expression: variables.targetObj.kind != 'NetworkPolicy' || (request.operation == 'UPDATE' && variables.targetObj.metadata.name == 'builder-egress' && object.spec.podSelector == oldObject.spec.podSelector && object.spec.?ingress.orValue([]) == oldObject.spec.?ingress.orValue([]) && object.spec.?policyTypes.orValue([]) == ['Egress'] && size(object.spec.?egress.orValue([])) == size(oldObject.spec.?egress.orValue([])) && size(object.spec.?egress.orValue([]).filter(e, size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && e.to[0].ipBlock.cidr == '0.0.0.0/0')) == 1 && oldObject.spec.?egress.orValue([]).all(oe, (size(oe.?to.orValue([])) == 1 && has(oe.to[0].ipBlock) && oe.to[0].ipBlock.cidr == '0.0.0.0/0') || (oe in object.spec.?egress.orValue([]))) && object.spec.?egress.orValue([]).all(e, (e in oldObject.spec.?egress.orValue([])) || (size(e.?to.orValue([])) == 1 && has(e.to[0].ipBlock) && !has(e.to[0].podSelector) && !has(e.to[0].namespaceSelector) && e.to[0].ipBlock.cidr == '0.0.0.0/0' && '10.42.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && '10.43.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && '169.254.0.0/16' in e.to[0].ipBlock.?except.orValue([]) && size(e.?ports.orValue([])) == 1 && e.ports[0].?protocol.orValue('') == 'TCP' && !has(e.ports[0].port) && !has(e.ports[0].endPort))))
+          message: moostack server may only update NetworkPolicy/builder-egress in moostack-builds while preserving isolation
+    variables:
+        - expression: 'request.operation == ''DELETE'' ? oldObject : object'
+          name: targetObj
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+    labels:
+        app.kubernetes.io/managed-by: moostack
+        app.kubernetes.io/name: system
+        app.kubernetes.io/part-of: moostack
+    name: moostack-server-build-workloads
+spec:
+    policyName: moostack-server-build-workloads
+    validationActions:
+        - Deny
+
 ==> /var/lib/rancher/k3s/server/manifests/moostack-system.yaml <==
 apiVersion: v1
 kind: Namespace
@@ -86,18 +1440,79 @@ metadata:
     pod-security.kubernetes.io/enforce-version: latest
     pod-security.kubernetes.io/warn: restricted
 ---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+apiVersion: v1
+kind: Namespace
 metadata:
-  name: moostack-app-exec
+  name: moostack-builds
   labels:
     app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: system
+    app.kubernetes.io/name: builds
     app.kubernetes.io/part-of: moostack
-rules:
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create", "get"]
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: moostack-builds
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: builds
+    app.kubernetes.io/part-of: moostack
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: builder-egress
+  namespace: moostack-builds
+  labels:
+    app.kubernetes.io/managed-by: moostack
+    app.kubernetes.io/name: builds
+    app.kubernetes.io/part-of: moostack
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: moostack-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: server
+      ports:
+        - protocol: TCP
+          port: 8081
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.42.0.0/16
+              - 10.43.0.0/16
+              - 169.254.0.0/16
+              - 10.0.0.2/32
+              - 192.0.2.10/32
+      ports:
+        - protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -141,6 +1556,13 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: moostack-builds
+      ports:
+        - protocol: TCP
+          port: 8081
   egress:
     - to:
         - namespaceSelector:
@@ -160,6 +1582,8 @@ spec:
       ports:
         - protocol: TCP
           port: 6443
+        - protocol: TCP
+          port: 5000
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -167,9 +1591,10 @@ spec:
               - 10.42.0.0/16
               - 10.43.0.0/16
               - 169.254.0.0/16
+              - 10.0.0.2/32
+              - 192.0.2.10/32
       ports:
         - protocol: TCP
-          port: 443
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

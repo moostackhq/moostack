@@ -61,7 +61,9 @@ func TestNodeAddAndRemoveUpdateClusterYAMLPreserveCommentsAndHandleStateOnlyNode
 	}
 
 	c.dns["console.c1.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
-	mustRun(t, c, home, "cluster", "domain", "c1.example.com")
+	if _, stderr, err := setClusterDomain(t, t.Context(), c, home, "c1.example.com"); err != nil {
+		t.Fatalf("setClusterDomain: %v\n%s", err, stderr)
+	}
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	d = prodDir(t, home)
 	decl2, ok := d.Cluster.Nodes["node2"]
@@ -88,13 +90,16 @@ func TestNodeAddAndRemoveUpdateClusterYAMLPreserveCommentsAndHandleStateOnlyNode
 	if _, stderr, err := runPlanCmd(t, t.Context(), c, home, home, nil, "cluster", "apply", "-y"); err != nil {
 		t.Fatalf("cluster apply removing node2: %v\n%s", err, stderr)
 	}
-	if _, err := prodDir(t, home).Node("node2"); err == nil {
-		t.Error("node2 still in cluster.state.yaml after cluster apply")
+	if _, ok := testServerNode(t, c, home, "node2"); ok {
+		t.Error("node2 still in server state after cluster apply")
 	}
 
 	mustRun(t, c, home, "cluster", "node-remove", "node1")
-	if _, err := os.Lstat(filepath.Join(filepath.Dir(clusterPath), clusterdir.StateFileName)); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("cluster.state.yaml still exists after last node removed: %v", err)
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(clusterPath), "cluster.state.yaml")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("cluster.state.yaml exists after last node removed: %v", err)
+	}
+	if _, ok := testCPPin(t, home, "prod"); ok {
+		t.Errorf("CP pin still exists after last node removed")
 	}
 	d = prodDir(t, home)
 	if len(d.Cluster.Nodes) != 0 {
@@ -136,7 +141,7 @@ func TestNodeAddRefusesDeclaredConflictsEngineMismatchAndPersistsFoundNow(t *tes
 		if got := prodDir(t, home).Cluster.Nodes["node1"].Target; got != "root@h1" {
 			t.Errorf("hand-declared node1 target overwritten to %q", got)
 		}
-		if _, err := os.Lstat(filepath.Join(d.Path, clusterdir.StateFileName)); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(filepath.Join(d.Path, "cluster.state.yaml")); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("cluster.state.yaml created after refused node-add: %v", err)
 		}
 
@@ -165,7 +170,7 @@ func TestNodeAddRefusesDeclaredConflictsEngineMismatchAndPersistsFoundNow(t *tes
 		}
 	})
 
-	t.Run("refuses when cluster.yaml engine differs from cluster.state.yaml engine", func(t *testing.T) {
+	t.Run("refuses when cluster.yaml engine differs from server cluster state engine", func(t *testing.T) {
 		t.Parallel()
 		c, home := fakeProd(t)
 		mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -184,8 +189,8 @@ func TestNodeAddRefusesDeclaredConflictsEngineMismatchAndPersistsFoundNow(t *tes
 		if _, err := onFake(t, c, home, "cluster", "node-add", "-y", "root@h2"); err == nil || !strings.Contains(err.Error(), "unapplied engine drift") {
 			t.Fatalf("node-add with engine mismatch = %v", err)
 		}
-		if nodes, _ := prodDir(t, home).Nodes(); len(nodes) != 1 {
-			t.Errorf("node-add mutated state on engine mismatch: %+v", nodes)
+		if st, _ := testServerState(t, c, home); len(st.Nodes) != 1 {
+			t.Errorf("node-add mutated state on engine mismatch: %+v", st.Nodes)
 		}
 	})
 
@@ -245,12 +250,12 @@ func TestNodeAddRefusesDeclaredConflictsEngineMismatchAndPersistsFoundNow(t *tes
 		if err := New(env2).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-add", "-y", "root@h1"}); err != nil {
 			t.Fatalf("node-add with changed Interface/MemoryMiB: %v\n%s", err, out2.String())
 		}
-		got, err := prodDir(t, home2).Node("node1")
-		if err != nil {
-			t.Fatal(err)
+		got, ok := testServerNode(t, c2, home2, "node1")
+		if !ok {
+			t.Fatal("server state missing node1")
 		}
 		if got.Interface != "eth9" || got.MemoryMiB != 4096 {
-			t.Errorf("cluster.state.yaml saved (%q, %d), want foundNow (eth9, 4096)", got.Interface, got.MemoryMiB)
+			t.Errorf("server state saved (%q, %d), want foundNow (eth9, 4096)", got.Interface, got.MemoryMiB)
 		}
 	})
 }
@@ -282,8 +287,8 @@ func TestNodeRemoveRefusesControlPlaneWhenClusterYAMLDeclaresUnprovisionedWorker
 			if err == nil || !strings.Contains(err.Error(), "unapplied node node2") {
 				t.Fatalf("node-remove CP with declared worker = %v", err)
 			}
-			if _, err := prodDir(t, home).Node("node1"); err != nil {
-				t.Errorf("cluster.state.yaml lost node1 after refused node-remove: %v", err)
+			if _, ok := testCPPin(t, home, "prod"); !ok {
+				t.Errorf("local CP pin lost after refused node-remove")
 			}
 		})
 	}
@@ -317,8 +322,8 @@ func TestNodeRemoveRefusesControlPlaneWhenClusterYAMLDeclaresUnprovisionedWorker
 				if err == nil || !strings.Contains(err.Error(), "unapplied control_plane change") {
 					t.Fatalf("node-remove state-worker declared as CP (%s) = %v", mode, err)
 				}
-				if _, err := prodDir(t, home).Node("node2"); err != nil {
-					t.Errorf("cluster.state.yaml lost node2 after refused node-remove (%s): %v", mode, err)
+				if _, ok := testServerNode(t, c, home, "node2"); !ok {
+					t.Errorf("server state lost node2 after refused node-remove (%s)", mode)
 				}
 				if !c.hosts["root@h2"].k3s {
 					t.Errorf("node2 was uninstalled before refusal (%s)", mode)
@@ -357,11 +362,11 @@ func TestNodeRemoveRefusesControlPlaneWhenClusterYAMLDeclaresUnprovisionedWorker
 					args = []string{"cluster", "node-remove", "--unreachable", "node2"}
 				}
 				_, _, err := runPlanCmd(t, t.Context(), c, home, home, pt, args...)
-				if err == nil || !strings.Contains(err.Error(), "unapplied control_plane change") {
+				if err == nil || (!strings.Contains(err.Error(), "unapplied control_plane change") && !strings.Contains(err.Error(), "changed in the remote meanwhile")) {
 					t.Fatalf("post-lock node-remove state-worker declared as CP (%s) = %v", mode, err)
 				}
-				if _, err := prodDir(t, home).Node("node2"); err != nil {
-					t.Errorf("cluster.state.yaml lost node2 after post-lock refused node-remove (%s): %v", mode, err)
+				if _, ok := testServerNode(t, c, home, "node2"); !ok {
+					t.Errorf("server state lost node2 after post-lock refused node-remove (%s)", mode)
 				}
 				if !c.hosts["root@h2"].k3s {
 					t.Errorf("node2 was uninstalled despite post-lock refusal (%s)", mode)
@@ -374,17 +379,14 @@ func TestNodeRemoveRefusesControlPlaneWhenClusterYAMLDeclaresUnprovisionedWorker
 func TestClusterCloneRefusesBadStateAndCLIRefusesFutureVersionAndLegacySchema(t *testing.T) {
 	t.Parallel()
 
-	t.Run("cluster clone refuses future version and dual-extension state file and removes dir", func(t *testing.T) {
+	t.Run("cluster clone refuses future version and dual-extension cluster file and removes dir", func(t *testing.T) {
 		t.Parallel()
 		for name, writeBad := range map[string]func(dir string) error{
-			"state version 1.1": func(dir string) error {
-				return os.WriteFile(filepath.Join(dir, "cluster.state.yaml"), []byte("version: \"1.1\"\nengine:\n  type: k3s\n  version: v1\n"), 0o644)
+			"cluster version 1.1": func(dir string) error {
+				return os.WriteFile(filepath.Join(dir, "cluster.yaml"), []byte("version: \"1.1\"\nref: prod\nengine:\n  type: k3s\n  version: v1\n"), 0o644)
 			},
-			"state dual extension": func(dir string) error {
-				if err := os.WriteFile(filepath.Join(dir, "cluster.state.yaml"), []byte("version: \"1.0\"\n"), 0o644); err != nil {
-					return err
-				}
-				return os.WriteFile(filepath.Join(dir, "cluster.state.yml"), []byte("version: \"1.0\"\n"), 0o644)
+			"cluster dual extension": func(dir string) error {
+				return os.WriteFile(filepath.Join(dir, "cluster.yml"), []byte("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1\n"), 0o644)
 			},
 		} {
 			t.Run(name, func(t *testing.T) {
@@ -430,7 +432,7 @@ func TestClusterCloneRefusesBadStateAndCLIRefusesFutureVersionAndLegacySchema(t 
 		for _, args := range [][]string{
 			{"-c", "future", "cluster", "status"},
 			{"cluster", "use", "future"},
-			{"-c", "future", "cluster", "domain"},
+			{"-c", "future", "cluster", "storage"},
 		} {
 			_, err := mooctl(t, home, home, args...)
 			if err == nil || !strings.Contains(err.Error(), "requires a newer mooctl") {
@@ -489,7 +491,7 @@ func TestClusterCloneRefusesBadStateAndCLIRefusesFutureVersionAndLegacySchema(t 
 			Ref:    "prod",
 			Engine: clusterdir.Engine{Type: "custom\x1b[31m", Version: "2.0\nforged"},
 			AddCP: &cluster.PlannedNodeAdd{
-				Node: clusterdir.Node{
+				Node: cluster.Node{
 					Name:           "node1",
 					Target:         "root@h1",
 					ControlPlane:   true,
@@ -504,7 +506,7 @@ func TestClusterCloneRefusesBadStateAndCLIRefusesFutureVersionAndLegacySchema(t 
 		}
 	})
 
-	t.Run("cluster.yml before first node-add lazily creates cluster.state.yaml", func(t *testing.T) {
+	t.Run("cluster.yml before first node-add keeps cluster.yml and writes no cluster.state.yaml", func(t *testing.T) {
 		t.Parallel()
 		c, home := fakeProd(t)
 		dir := filepath.Join(home, "clusters", "default", "prod")
@@ -518,11 +520,13 @@ func TestClusterCloneRefusesBadStateAndCLIRefusesFutureVersionAndLegacySchema(t 
 		if _, err := os.Lstat(filepath.Join(dir, "cluster.yaml")); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("node-add created cluster.yaml beside cluster.yml: %v", err)
 		}
-		if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yaml")); err != nil {
-			t.Errorf("cluster.state.yaml not lazily created beside cluster.yml: %v", err)
+		for _, legacy := range []string{"cluster.state.yaml", "cluster.state.yml"} {
+			if _, err := os.Lstat(filepath.Join(dir, legacy)); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("unexpected %s created: %v", legacy, err)
+			}
 		}
-		if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yml")); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("unexpected cluster.state.yml created: %v", err)
+		if _, ok := testCPPin(t, home, "prod"); !ok {
+			t.Errorf("expected local CP host-key pin after node-add")
 		}
 	})
 }

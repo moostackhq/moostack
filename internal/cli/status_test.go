@@ -12,7 +12,6 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
@@ -242,38 +241,15 @@ func TestStatusReadsTheClusterThroughTheControlPlaneAlone(t *testing.T) {
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 	before, hosts, stateCalls := len(c.runs), c.orch.hosts, len(c.orch.made("ClusterState"))
 	mustRun(t, c, home, "cluster", "status")
-	if got := c.runs[before:]; len(got) != 1 || got[0] != "root@h1: "+AppliedCommitScript {
-		t.Errorf("status ran on the hosts:\n%s\nwant the read of the applied commit on root@h1 alone", strings.Join(got, "\n"))
+	if got := c.runs[before:]; len(got) != 0 {
+		t.Errorf("status ran shell commands on the hosts:\n%s\nwant zero shell commands", strings.Join(got, "\n"))
 	}
 	if c.orch.hosts != hosts+1 || len(c.orch.made("Nodes")) == 0 || len(c.orch.made("ClusterState")) != stateCalls+1 || len(c.orch.made("Environments")) != 1 || len(c.orch.made("Apps")) != 1 {
 		t.Errorf("status built %d orchestrators and called %q, want one, asked for the nodes, cluster state, environments and apps", c.orch.hosts-hosts, c.orch.calls)
 	}
 }
 
-func TestStatusOfADirectoryWithNodesButNoControlPlaneIsTheClusterDirectoryAlone(t *testing.T) {
-	t.Parallel()
-	c, home := fakeProd(t)
-	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	path := filepath.Join(prodDir(t, home).Path, clusterdir.StateFileName)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(strings.Replace(string(data), "    control_plane: true\n", "", 1)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	hosts := c.orch.hosts
-	out, err := status(t, c, home)
-	if err == nil || err.Error() != "cluster prod has nodes in its directory but no control plane" {
-		t.Errorf("status: %v", err)
-	}
-	golden(t, "status-no-control-plane.golden", out)
-	if c.orch.hosts != hosts {
-		t.Error("status acted through a host of a cluster whose directory has no control plane")
-	}
-}
-
-func TestStatusListsAnAppliedCommitThatCantBeReadAsDrift(t *testing.T) {
+func TestStatusIgnoresLegacyAppliedCommitFile(t *testing.T) {
 	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
@@ -282,9 +258,8 @@ func TestStatusListsAnAppliedCommitThatCantBeReadAsDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "\nNo projects.\n\nDrift:\n- reading the commit the cluster applied: exit 1: cat: " + AppliedCommitFile + ": Input/output error\n"
-	if !strings.HasSuffix(out, want) {
-		t.Errorf("the status doesn't end with %q:\n%s", want, out)
+	if strings.Contains(out, "Drift:") || strings.Contains(out, AppliedCommitFile) {
+		t.Errorf("status reported legacy applied-commit drift:\n%s", out)
 	}
 }
 
@@ -304,8 +279,8 @@ func TestTheFakeOrchestratorListsTheFakeClustersNodesAndTheAppsItIsGiven(t *test
 	want := []model.NodeState{
 		{Name: "a", Address: "10.0.0.9", Architecture: "arm64", Version: defaultEngine().Version, Readiness: model.NodeNotReady},
 		{Name: "b", Address: "10.0.0.10", Architecture: "arm64", Version: defaultEngine().Version, Readiness: model.NodeReadinessUnknown, Cordoned: true},
-		{Name: "node1", Address: "10.0.0.2", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, ControlPlane: true, Readiness: model.NodeReady},
-		{Name: "node2", Address: "10.0.0.3", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, Readiness: model.NodeReady, Cordoned: true},
+		{Name: "node1", Address: "10.0.0.2", PublicAddress: "192.0.2.10", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, ControlPlane: true, Readiness: model.NodeReady},
+		{Name: "node2", Address: "10.0.0.3", PublicAddress: "192.0.2.10", Architecture: "amd64", Version: defaultEngine().Version, MemoryMiB: 1974, Readiness: model.NodeReady, Cordoned: true},
 	}
 	if !slices.Equal(nodes, want) {
 		t.Errorf("Nodes:\n got %+v\nwant %+v", nodes, want)

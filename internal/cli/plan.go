@@ -19,6 +19,7 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/terminal"
 	"github.com/moostackhq/moostack/internal/tui"
 )
@@ -105,7 +106,7 @@ func readConfirmLine(ctx context.Context, t terminal.Terminal) (string, error) {
 	return line, nil
 }
 
-func matchesAnyNode(resolved []netip.Addr, nodes []clusterdir.Node) bool {
+func matchesAnyNode(resolved []netip.Addr, nodes []cluster.Node) bool {
 	return cluster.MatchesAnyNode(resolved, nodes)
 }
 
@@ -332,7 +333,7 @@ func formatClusterPlan(p *cluster.Plan) string {
 
 	if p.IsEmpty() && p.StateDirty {
 		b.WriteString("  State:\n")
-		b.WriteString("    ~ commit pending cluster files and record generation\n")
+		b.WriteString("    ~ commit pending cluster files\n")
 	}
 
 	if len(p.Warnings) > 0 {
@@ -403,12 +404,6 @@ func formatPlannedStorageLines(sc *cluster.PlannedStorageChange) []string {
 			if pp.VersionTo != "" {
 				lines = append(lines, fmt.Sprintf("~ %s version: %s -> %s", pp.Name, cmp.Or(pp.VersionFrom, "unknown"), pp.VersionTo))
 			}
-			for _, ref := range pp.SecretRefChanges {
-				lines = append(lines, fmt.Sprintf("~ %s: %s secret -> %s", pp.Name, ref.Name, ref.To))
-			}
-			if pp.ConfigUpdatedOnly {
-				lines = append(lines, fmt.Sprintf("~ %s: configuration updated", pp.Name))
-			}
 			if !pp.SingleShorthand {
 				for _, b := range pp.Backends {
 					switch b.Kind {
@@ -429,13 +424,6 @@ func formatPlannedStorageLines(sc *cluster.PlannedStorageChange) []string {
 					}
 				}
 			}
-		}
-	}
-	if len(sc.SecretKeys) > 0 && sc.SecretStoreRel != "" {
-		if sc.WillCreateStore {
-			lines = append(lines, fmt.Sprintf("Secret store: %s (%s, will create store)", sc.SecretStoreRel, strings.Join(sc.SecretKeys, ", ")))
-		} else {
-			lines = append(lines, fmt.Sprintf("Secret store: %s (%s)", sc.SecretStoreRel, strings.Join(sc.SecretKeys, ", ")))
 		}
 	}
 	return lines
@@ -735,6 +723,91 @@ func formatRemoveAppPlan(p *deploy.RemovePlan) string {
 		fmt.Fprintf(&b, "  Registry images removed: %s\n", strings.Join(images, ", "))
 	} else {
 		b.WriteString("  Registry images removed: none\n")
+	}
+	return b.String()
+}
+
+func formatGitDeployPlan(clusterRef string, gitSpec model.GitSourceSpec, plan server.GitDeployPlanResponse) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Plan for cluster %s:\n", tui.Clean(clusterRef))
+	fmt.Fprintf(&b, "  Action: %s app %s\n", tui.Clean(plan.Action), tui.Clean(plan.AppRef.String()))
+	fmt.Fprintf(&b, "  Git: %s", tui.Clean(gitSpec.URL))
+	if gitSpec.Ref != "" {
+		fmt.Fprintf(&b, " (ref %s)", tui.Clean(gitSpec.Ref))
+	}
+	if plan.CommitSHA != "" {
+		short := plan.CommitSHA
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		fmt.Fprintf(&b, " [%s]", tui.Clean(short))
+	}
+	b.WriteString("\n")
+	if gitSpec.Subpath != "" {
+		fmt.Fprintf(&b, "  Subpath: %s\n", tui.Clean(gitSpec.Subpath))
+	}
+	fmt.Fprintf(&b, "  Build mode: %s\n", tui.Clean(string(gitSpec.Mode)))
+	if plan.Action == "update" {
+		if plan.ExistingGit != nil && plan.ExistingGit.URL != "" {
+			if plan.ExistingGit.URL != gitSpec.URL {
+				fmt.Fprintf(&b, "  Replacing Git repository: %s -> %s\n", tui.Clean(plan.ExistingGit.URL), tui.Clean(gitSpec.URL))
+			} else {
+				fmt.Fprintf(&b, "  Existing Git repository: %s\n", tui.Clean(plan.ExistingGit.URL))
+			}
+		} else if plan.ExistingSource != "" {
+			fmt.Fprintf(&b, "  Replacing existing source: %s -> git\n", tui.Clean(string(plan.ExistingSource)))
+		}
+	}
+	if len(plan.Spec.Containers) > 0 {
+		b.WriteString("  Containers:\n")
+		for _, c := range plan.Spec.Containers {
+			var parts []string
+			if c.Image != "" {
+				parts = append(parts, "image "+tui.Clean(c.Image))
+			} else {
+				parts = append(parts, "build from git")
+			}
+			parts = append(parts, plural(cmp.Or(c.Replicas, 1), "replica"))
+			if c.Port != 0 {
+				parts = append(parts, fmt.Sprintf("port %d", c.Port))
+			}
+			fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(c.Name), strings.Join(parts, ", "))
+		}
+	}
+	var noteworthySecrets []server.SecretChange
+	for _, sd := range plan.SecretChanges {
+		switch sd.Action {
+		case server.SecretActionChanged, server.SecretActionRetained, server.SecretActionRemoved:
+			noteworthySecrets = append(noteworthySecrets, sd)
+		case server.SecretActionAdded:
+			if plan.Action == "update" {
+				noteworthySecrets = append(noteworthySecrets, sd)
+			}
+		}
+	}
+	if len(noteworthySecrets) > 0 {
+		b.WriteString("  Secret changes:\n")
+		for _, sd := range noteworthySecrets {
+			switch sd.Action {
+			case server.SecretActionAdded:
+				fmt.Fprintf(&b, "    + %s: added\n", tui.Clean(sd.Key))
+			case server.SecretActionChanged:
+				fmt.Fprintf(&b, "    ~ %s: value differs from cluster (will overwrite)\n", tui.Clean(sd.Key))
+			case server.SecretActionRetained:
+				fmt.Fprintf(&b, "    = %s: retained on server\n", tui.Clean(sd.Key))
+			case server.SecretActionRemoved:
+				fmt.Fprintf(&b, "    - %s: removed\n", tui.Clean(sd.Key))
+			}
+		}
+	}
+	if len(plan.MissingSecrets) > 0 {
+		fmt.Fprintf(&b, "  Missing secrets: %s\n", tui.Clean(strings.Join(plan.MissingSecrets, ", ")))
+	}
+	if len(plan.Warnings) > 0 {
+		b.WriteString("  Warnings:\n")
+		for _, w := range plan.Warnings {
+			fmt.Fprintf(&b, "    - %s\n", tui.Clean(w))
+		}
 	}
 	return b.String()
 }

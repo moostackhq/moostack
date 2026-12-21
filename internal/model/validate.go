@@ -464,6 +464,17 @@ func (a App) CheckFields() error {
 			}
 		}
 	}
+	seenRegistries := map[string]bool{}
+	for _, cred := range a.RegistryCredentials {
+		if err := cred.Validate(); err != nil {
+			return err
+		}
+		key := strings.ToLower(cred.Server)
+		if seenRegistries[key] {
+			return fmt.Errorf("duplicate registry pull credentials for %q", cred.Server)
+		}
+		seenRegistries[key] = true
+	}
 	return checkVolumeSpecs(a.Volumes(), a.VolumeSpecs)
 }
 

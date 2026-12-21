@@ -16,6 +16,7 @@ import (
 
 const (
 	systemNamespace      = "moostack-system"
+	buildsNamespace      = "moostack-builds"
 	kubeSystemNamespace  = "kube-system"
 	certManagerNamespace = "cert-manager"
 	defaultNamespace     = "default"
@@ -23,12 +24,14 @@ const (
 
 const (
 	appStateName             = "app-state"
+	appManagedSecretName     = "app-secrets"
 	appDefaultPolicyName     = "app-default"
 	appPortName              = "app"
 	preStart                 = "pre-start"
 	claimKind                = "PersistentVolumeClaim"
 	envContainerSecretPrefix = "env-container-"
 	envCronSecretPrefix      = "env-cron-"
+	pullSecretPrefix         = "pull-"
 	tlsSecretPrefix          = "tls-"
 	tlsDefaultSuffix         = "-default"
 	secretHashHexLen         = 12
@@ -39,11 +42,28 @@ const (
 	consoleContainer          = "server"
 	serverDataPVCName         = "server-data"
 	serverDataSize            = "1Gi"
+	serverRegistrySecretName  = "registry-credentials"
+	serverRegistryMountPath   = "/run/registry"
+	defaultRegistryPort       = 5000
 	appExecClusterRoleName    = "moostack-app-exec"
 	serverExecRoleBindingName = "moostack-server-exec"
-	consoleHostName           = "console-host"
-	consoleHostSecretName     = "tls-console-host"
-	defaultDenyPolicyName     = "default-deny"
+	appManagerClusterRoleName = "moostack-app-manager"
+	serverAppRoleBindingName  = "moostack-server"
+	serverKubeSystemRoleName  = "moostack-server-kube-system"
+	serverSelfRoleName        = "moostack-server-self"
+	serverBuildsRoleName      = "moostack-server-builds"
+	builderPort               = 8081
+	buildkitConfigName        = "buildkitd-config"
+	buildkitCachePVCName      = "buildkit-cache"
+	buildNetworkPolicyName    = "builder-egress"
+	partBuilds                = "builds"
+	serverServiceAccountUser  = "system:serviceaccount:" + systemNamespace + ":" + consoleName
+	annotationRegistrySecretHash = "moostack.dev/registry-secret-hash"
+	consoleHostName              = "console-host"
+	consoleHostSecretName      = "tls-console-host"
+	serverPrivateTLSSecretName = "tls-server-private"
+	serverTLSCAName            = "server-tls-ca"
+	defaultDenyPolicyName      = "default-deny"
 	http01SolverPolicyName    = "http01-solver"
 	nodeAddressesName         = "node-addresses"
 	nodeAddressesSecretName   = "tls-node-addresses"
@@ -106,6 +126,7 @@ const (
 	featureLabel        = "moostack.dev/feature"
 	storageLabel        = "moostack.dev/storage"
 	storageBackendLabel = "moostack.dev/storage-backend"
+	buildIDLabel        = "moostack.dev/build-id"
 )
 
 const (
@@ -145,12 +166,14 @@ const (
 const (
 	autoDeployDir         = "/var/lib/rancher/k3s/server/manifests"
 	manifestSystem        = "system"
+	manifestPermissions   = "permissions"
 	manifestTraefikConfig = "traefik-config"
 	manifestCertManager   = "cert-manager"
 )
 
 var autoDeployManifests = []string{
 	manifestSystem,
+	manifestPermissions,
 	manifestTraefikConfig,
 	manifestCertManager,
 }
@@ -167,10 +190,13 @@ func autoDeployFiles() []string {
 	return out
 }
 
-var ownNamespaces = []string{defaultNamespace, certManagerNamespace, systemNamespace}
+var ownNamespaces = []string{defaultNamespace, certManagerNamespace, systemNamespace, buildsNamespace}
 
 func ownNamespace(name string) bool {
-	return strings.HasPrefix(name, "kube-") || strings.HasPrefix(name, systemNamespace+"-") || slices.Contains(ownNamespaces, name)
+	return strings.HasPrefix(name, "kube-") ||
+		strings.HasPrefix(name, systemNamespace+"-") ||
+		strings.HasPrefix(name, buildsNamespace+"-") ||
+		slices.Contains(ownNamespaces, name)
 }
 
 func namespaceOf(app model.AppRef) string {
@@ -233,6 +259,13 @@ func systemNamespaceLabels() map[string]any {
 	m[psaEnforceLabel] = "restricted"
 	m[psaEnforceVersionLabel] = "latest"
 	m[psaWarnLabel] = "restricted"
+	return m
+}
+
+func buildsNamespaceLabels() map[string]any {
+	m := systemLabels(partBuilds)
+	m[psaEnforceLabel] = "privileged"
+	m[psaEnforceVersionLabel] = "latest"
 	return m
 }
 
@@ -345,8 +378,8 @@ func versionedFeatureLabels(name, feature, version string) map[string]any {
 	return withVersion(featureLabels(name, feature), version)
 }
 
-func metricsServerAggregatedRoleLabels(version string) map[string]any {
-	m := versionedFeatureLabels(partMetricsServer, metricsServerName, version)
+func staticMetricsServerAggregatedRoleLabels() map[string]any {
+	m := systemLabels(partSystem)
 	m[aggregateAdminLabel] = "true"
 	m[aggregateEditLabel] = "true"
 	m[aggregateViewLabel] = "true"

@@ -47,6 +47,7 @@ type Backend struct {
 	hasClusterConfig bool
 	api              *api
 	drivers          []storageDriver
+	pendingNodes     []model.Node
 }
 
 type Cluster struct {
@@ -82,6 +83,48 @@ func (c Cluster) acmeConfig() model.ACMEConfig {
 
 func (b *Backend) ClusterConfig() Cluster {
 	return b.clusterSnapshot()
+}
+
+func (b *Backend) setPendingNodes(pending []model.Node, leaving string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pendingNodes = normalizePendingNodes(pending, model.Node{}, leaving)
+}
+
+func (b *Backend) prunePendingNode(name string) {
+	if name == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pendingNodes = normalizePendingNodes(b.pendingNodes, model.Node{}, name)
+}
+
+func (b *Backend) effectivePendingNodes(ctx context.Context, extra model.Node, leaving string) []model.Node {
+	if ctxPending, ok := orchestrator.PendingNodes(ctx); ok {
+		return normalizePendingNodes(ctxPending, extra, leaving)
+	}
+	b.mu.Lock()
+	cached := slices.Clone(b.pendingNodes)
+	b.mu.Unlock()
+	return normalizePendingNodes(cached, extra, leaving)
+}
+
+func normalizePendingNodes(base []model.Node, extra model.Node, leaving string) []model.Node {
+	var out []model.Node
+	seen := make(map[string]bool, len(base)+1)
+	if extra.Name != "" && extra.Name != leaving {
+		out = append(out, extra)
+		seen[extra.Name] = true
+	}
+	for _, n := range base {
+		if n.Name == "" || n.Name == leaving || seen[n.Name] {
+			continue
+		}
+		out = append(out, n)
+		seen[n.Name] = true
+	}
+	return out
 }
 
 func New(config *rest.Config) (*Backend, error) {
@@ -125,6 +168,12 @@ func newAPI(config *rest.Config) (*api, error) {
 		return nil, errors.New("cluster REST config is nil")
 	}
 	config = rest.CopyConfig(config)
+	if config.QPS == 0 {
+		config.QPS = 50
+	}
+	if config.Burst == 0 {
+		config.Burst = 100
+	}
 	config.WarningHandler = rest.NoWarnings{}
 	client, err := kubernetes.NewForConfig(config)
 	if err != nil {

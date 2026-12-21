@@ -6,12 +6,10 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	mathrand "math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -19,129 +17,13 @@ import (
 
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/buildx"
-	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/secretstore"
-	"github.com/moostackhq/moostack/internal/sshclient"
 	"github.com/moostackhq/moostack/internal/terminal"
-	"github.com/moostackhq/moostack/internal/tui"
 )
-
-func TestDeployEventAdapterTTYAndPipedStateMachine(t *testing.T) {
-	t.Parallel()
-
-	t.Run("StepRemove routes orchestrator items directly onto started step", func(t *testing.T) {
-		var piped bytes.Buffer
-		r := tui.New(&piped, tui.Options{Terminal: false})
-		tell := deployEventAdapter(r)
-
-		tell(deploy.Event{Kind: deploy.EventStepStart, Step: deploy.StepRemove, Label: "Removing web from prod", Subject: "web"})
-		tell(deploy.Event{Kind: deploy.EventOrchProgress, Step: deploy.StepRemove, OrchStep: orchestrator.Removing, Item: "web", State: "1 replica stopping"})
-		tell(deploy.Event{Kind: deploy.EventOrchProgress, Step: deploy.StepRemove, OrchStep: orchestrator.Removing, Item: "web", State: "removed", Outcome: orchestrator.Done})
-		tell(deploy.Event{Kind: deploy.EventStepDone, Step: deploy.StepRemove, Subject: "web"})
-		r.Close()
-
-		want := "Removing web from prod...\n  web: 1 replica stopping\n  web: removed\n"
-		if piped.String() != want {
-			t.Errorf("StepRemove piped output =\n%q\nwant\n%q", piped.String(), want)
-		}
-	})
-
-	t.Run("StepBuild output is discarded on EventStepInterrupt and kept on EventStepFail with TTY window", func(t *testing.T) {
-		size := func() (int, int) { return 80, 24 }
-		var intBuf bytes.Buffer
-		rInt := tui.New(&intBuf, tui.Options{Terminal: true, Size: size, Window: 5})
-		tellInt := deployEventAdapter(rInt)
-		tellInt(deploy.Event{Kind: deploy.EventStepStart, Step: deploy.StepBuild, Label: "Building web for linux/amd64"})
-		tellInt(deploy.Event{Kind: deploy.EventStepOutput, Step: deploy.StepBuild, Output: []byte("SECRET_BUILD_LINE\n")})
-		tellInt(deploy.Event{Kind: deploy.EventStepInterrupt, Step: deploy.StepBuild})
-		rInt.Close()
-		if strings.Contains(intBuf.String(), "SECRET_BUILD_LINE") {
-			t.Errorf("EventStepInterrupt kept build output on TTY: %q", intBuf.String())
-		}
-
-		var failBuf bytes.Buffer
-		rFail := tui.New(&failBuf, tui.Options{Terminal: true, Size: size, Window: 5})
-		tellFail := deployEventAdapter(rFail)
-		tellFail(deploy.Event{Kind: deploy.EventStepStart, Step: deploy.StepBuild, Label: "Building web for linux/amd64"})
-		tellFail(deploy.Event{Kind: deploy.EventStepOutput, Step: deploy.StepBuild, Output: []byte("FAIL_BUILD_LINE\n")})
-		tellFail(deploy.Event{Kind: deploy.EventStepFail, Step: deploy.StepBuild, Err: errors.New("build failed")})
-		rFail.Close()
-		if !strings.Contains(failBuf.String(), "FAIL_BUILD_LINE") {
-			t.Errorf("EventStepFail dropped build output on TTY: %q", failBuf.String())
-		}
-	})
-
-	t.Run("Active telling step closes cleanly when another EventStepStart arrives on TTY", func(t *testing.T) {
-		var ttyBuf bytes.Buffer
-		r := tui.New(&ttyBuf, tui.Options{Terminal: true, Size: func() (int, int) { return 80, 24 }, Window: 5})
-		tell := deployEventAdapter(r)
-		tell(deploy.Event{Kind: deploy.EventOrchProgress, Step: deploy.StepDeploy, Subject: "shop", OrchStep: orchestrator.Applying})
-		tell(deploy.Event{Kind: deploy.EventOrchProgress, Step: deploy.StepDeploy, Subject: "shop", OrchStep: orchestrator.Applying, Item: "web", State: "starting"})
-		tell(deploy.Event{Kind: deploy.EventStepStart, Step: deploy.StepPush, Label: "Pushing shop"})
-		tell(deploy.Event{Kind: deploy.EventStepDone, Step: deploy.StepPush})
-		r.Close()
-		if !strings.Contains(ttyBuf.String(), "Applying shop") || !strings.Contains(ttyBuf.String(), "Pushing shop") {
-			t.Errorf("TTY output missing expected steps: %q", ttyBuf.String())
-		}
-	})
-
-	t.Run("Randomized concurrent event sequences including telling opens and interrupts under race", func(t *testing.T) {
-		for _, tty := range []bool{false, true} {
-			var buf bytes.Buffer
-			r := tui.New(&buf, tui.Options{Terminal: tty, Size: func() (int, int) { return 80, 24 }, Window: 5})
-			tell := deployEventAdapter(r)
-			steps := []deploy.StepKind{
-				deploy.StepConnect,
-				deploy.StepCheck,
-				deploy.StepBuild,
-				deploy.StepPush,
-				deploy.StepDeploy,
-				deploy.StepCertificates,
-				deploy.StepRemove,
-			}
-			var wg sync.WaitGroup
-			for g := range 2 {
-				wg.Add(1)
-				go func(seed uint64) {
-					defer wg.Done()
-					rng := mathrand.New(mathrand.NewPCG(11, seed))
-					for range 50 {
-						st := steps[rng.IntN(len(steps))]
-						switch rng.IntN(11) {
-						case 0:
-							tell(deploy.Event{Kind: deploy.EventSay, Message: "Deploying app"})
-						case 1:
-							tell(deploy.Event{Kind: deploy.EventWarn, Message: "warning"})
-						case 2:
-							tell(deploy.Event{Kind: deploy.EventStepStart, Step: st, Label: "Working", Subject: "shop"})
-						case 3:
-							tell(deploy.Event{Kind: deploy.EventStepState, Step: st, State: "waiting"})
-						case 4:
-							tell(deploy.Event{Kind: deploy.EventStepProgress, Step: st, Complete: 4, Total: 10})
-						case 5:
-							tell(deploy.Event{Kind: deploy.EventStepOutput, Step: st, Output: []byte("line\n")})
-						case 6:
-							tell(deploy.Event{Kind: deploy.EventOrchProgress, Step: st, Subject: "shop", OrchStep: orchestrator.Applying})
-						case 7:
-							tell(deploy.Event{Kind: deploy.EventOrchProgress, Step: st, Subject: "shop", OrchStep: orchestrator.Applying, Item: "web", State: "starting"})
-						case 8:
-							tell(deploy.Event{Kind: deploy.EventStepDone, Step: st, Subject: "shop"})
-						case 9:
-							tell(deploy.Event{Kind: deploy.EventStepFail, Step: st, Subject: "shop", Err: errors.New("boom")})
-						case 10:
-							tell(deploy.Event{Kind: deploy.EventStepInterrupt, Step: st, Subject: "shop", Err: errors.New("interrupted")})
-						}
-					}
-				}(uint64(g + 1))
-			}
-			wg.Wait()
-			r.Close()
-		}
-	})
-}
 
 func TestFormatDeployErrorAndPrintResult(t *testing.T) {
 	t.Parallel()
@@ -261,44 +143,6 @@ func TestDeployAdaptersSecurityContractAndCloseGuarantees(t *testing.T) {
 		}
 	})
 
-	t.Run("cliDeployHost does not leak stdout on non-zero exit into DefaultRegistry", func(t *testing.T) {
-		host := cliDeployHost{r: &stubRemote{
-			result: sshclient.Result{
-				ExitCode: 1,
-				Stdout:   []byte("TOP-SECRET-KEY-BYTES"),
-				Stderr:   []byte("permission denied"),
-			},
-		}}
-		_, err := deploy.DefaultRegistry().Open(t.Context(), host, clusterdir.Node{
-			Name:           "node1",
-			PrivateAddress: netip.MustParseAddr("10.0.0.1"),
-		})
-		if err == nil || strings.Contains(err.Error(), "TOP-SECRET-KEY-BYTES") || !strings.Contains(err.Error(), "permission denied") {
-			t.Fatalf("DefaultRegistry().Open via cliDeployHost = %v, want stderr without stdout leak", err)
-		}
-	})
-
-	t.Run("cliDeploySecretStore closes terminal on Unlock error", func(t *testing.T) {
-		var termClosed atomic.Bool
-		env := Env{
-			Home: t.TempDir(),
-			Terminal: func(func(int)) (terminal.Terminal, io.Closer) {
-				return &typist{out: &bytes.Buffer{}}, closeFunc(func() error {
-					termClosed.Store(true)
-					return nil
-				})
-			},
-		}
-		cmd := New(env)
-		st := cliDeploySecretStore{env: env, cmd: cmd}
-		if _, err := st.Unlock(filepath.Join(t.TempDir(), "nonexistent.enc.yaml")); err == nil {
-			t.Fatal("Unlock on nonexistent store succeeded")
-		}
-		if !termClosed.Load() {
-			t.Error("cliDeploySecretStore.Unlock leaked terminal on error")
-		}
-	})
-
 	t.Run("railpackPlan preserves context cause on lock loss", func(t *testing.T) {
 		dir := t.TempDir()
 		script := filepath.Join(dir, "railpack")
@@ -361,18 +205,14 @@ func TestDeployAdaptersSecurityContractAndCloseGuarantees(t *testing.T) {
 	})
 
 	t.Run("registryAddr strips zone and unmaps IPv4-mapped IPv6", func(t *testing.T) {
-		if got := registryAddr(clusterdir.Node{PrivateAddress: netip.MustParseAddr("::ffff:10.0.0.1")}); got != "10.0.0.1:5000" {
+		if got := registryAddr(cluster.Node{PrivateAddress: netip.MustParseAddr("::ffff:10.0.0.1")}); got != "10.0.0.1:5000" {
 			t.Errorf("IPv4-mapped registryAddr = %q, want 10.0.0.1:5000", got)
 		}
-		if got := registryAddr(clusterdir.Node{PrivateAddress: netip.MustParseAddr("fe80::1%eth0")}); got != "[fe80::1]:5000" {
+		if got := registryAddr(cluster.Node{PrivateAddress: netip.MustParseAddr("fe80::1%eth0")}); got != "[fe80::1]:5000" {
 			t.Errorf("zoned IPv6 registryAddr = %q, want [fe80::1]:5000", got)
 		}
 	})
 }
-
-type closeFunc func() error
-
-func (f closeFunc) Close() error { return f() }
 
 func FuzzSecretTargetParserAgreement(f *testing.F) {
 	for _, seed := range []string{"", " ", "cluster", "cluster:a/b/c", "cluster:a/b", "cluster:A/b/c", "secrets.main.enc.yaml", "../a.enc.yaml"} {

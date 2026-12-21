@@ -119,8 +119,10 @@ func TestClusterDirYMLAcrossClusterCommands(t *testing.T) {
 	if err := os.Rename(filepath.Join(dir, "cluster.yaml"), filepath.Join(dir, "cluster.yml")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(filepath.Join(dir, "cluster.state.yaml"), filepath.Join(dir, "cluster.state.yml")); err != nil {
-		t.Fatal(err)
+	for _, legacy := range []string{"cluster.state.yaml", "cluster.state.yml"} {
+		if _, err := os.Lstat(filepath.Join(dir, legacy)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected legacy state file %s: %v", legacy, err)
+		}
 	}
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "--quiet", "-m", "switch cluster to .yml")
@@ -133,22 +135,18 @@ func TestClusterDirYMLAcrossClusterCommands(t *testing.T) {
 	}
 	withDomain(t, c, home, "c1.example.com")
 	if _, err := os.Lstat(filepath.Join(dir, "cluster.yaml")); !os.IsNotExist(err) {
-		t.Fatalf("cluster domain created cluster.yaml beside cluster.yml: %v", err)
+		t.Fatalf("cluster apply created cluster.yaml beside cluster.yml: %v", err)
 	}
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
-	if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yaml")); !os.IsNotExist(err) {
-		t.Fatalf("node-add created cluster.state.yaml beside cluster.state.yml: %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yml")); err != nil {
-		t.Fatalf("node-add did not keep cluster.state.yml: %v", err)
+	for _, legacy := range []string{"cluster.state.yaml", "cluster.state.yml"} {
+		if _, err := os.Lstat(filepath.Join(dir, legacy)); !os.IsNotExist(err) {
+			t.Fatalf("node-add created legacy %s: %v", legacy, err)
+		}
 	}
 	mustRun(t, c, home, "cluster", "node-remove", "-y", "node2")
-	if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yml")); err != nil {
-		t.Fatalf("node-remove deleted cluster.state.yml while node1 remains: %v", err)
-	}
 	mustRun(t, c, home, "cluster", "node-remove", "-y", "node1")
-	if _, err := os.Lstat(filepath.Join(dir, "cluster.state.yml")); !os.IsNotExist(err) {
-		t.Fatalf("node-remove left cluster.state.yml after removing last node: %v", err)
+	if _, err := os.Lstat(filepath.Join(dir, "cluster.yml")); err != nil {
+		t.Fatalf("cluster.yml missing after node removals: %v", err)
 	}
 
 	remote := filepath.Join(t.TempDir(), "conflict.git")
@@ -1189,11 +1187,9 @@ func TestDeployPostPullReResolutionRefusesConflictSymlinkAndRename(t *testing.T)
 		pt := &probeTerminal{
 			out: &asked,
 			readLine: func() (string, error) {
+				_ = os.Rename(filepath.Join(appDir, "secrets.main.enc.yaml"), filepath.Join(appDir, "secrets.main.enc.yml"))
 				return "y", nil
 			},
-		}
-		c.onLock = func() {
-			_ = os.Rename(filepath.Join(appDir, "secrets.main.enc.yaml"), filepath.Join(appDir, "secrets.main.enc.yml"))
 		}
 		var stdout, stderr bytes.Buffer
 		env := fakeEnvFor(c, home, &stderr)

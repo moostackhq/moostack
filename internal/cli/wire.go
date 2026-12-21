@@ -13,7 +13,6 @@ import (
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
-	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
 	"github.com/moostackhq/moostack/internal/registry"
@@ -60,29 +59,6 @@ func clusterOrchestratorFactory(env Env) cluster.OrchestratorFactory {
 			Registry:           registry.Name,
 			RegistryPort:       registry.Port,
 			ControlPlane:       spec.ControlPlane,
-		}), nil
-	}
-}
-
-func deployOrchestratorFactory(env Env) deploy.OrchestratorFactory {
-	return func(cp orchestrator.Host, spec deploy.OrchestratorSpec) (deploy.Orchestrator, error) {
-		if cp == nil && spec == (deploy.OrchestratorSpec{}) {
-			return orchestratorForCheck(env), nil
-		}
-		if err := checkEngineType(spec.Engine.Type); err != nil {
-			return nil, err
-		}
-		if env.Orchestrator != nil {
-			return env.Orchestrator(cp), nil
-		}
-		return k3s.Through(cp, k3s.Cluster{
-			Version:            spec.Engine.Version,
-			CertManagerVersion: cmp.Or(spec.CertManagerVersion, defaults.Load().Components.CertManager),
-			Email:              spec.ACME.Email,
-			ACMEServer:         spec.ACME.Server,
-			ACMECA:             spec.ACME.CA,
-			Registry:           registry.Name,
-			RegistryPort:       registry.Port,
 		}), nil
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"net/netip"
 	"os"
 	"path"
 	"reflect"
@@ -1560,5 +1561,104 @@ func TestRegistryTLSValidCloneAndRedaction(t *testing.T) {
 		if strings.Contains(raw, "BEGIN CERTIFICATE") || strings.Contains(raw, "RegistryTLS") || strings.Contains(raw, "CACert") {
 			t.Errorf("%s did not omit RegistryTLS: %s", label, raw)
 		}
+	}
+}
+
+func TestJoinTokenAndJoinBundleRedactSecrets(t *testing.T) {
+	t.Parallel()
+	const tokSecret = "K10deadbeef::abc123.SUPERSECRETTOKEN99"
+	jt := model.JoinToken{
+		ID:        "abc123",
+		Token:     tokSecret,
+		ExpiresAt: time.Date(2026, 12, 19, 20, 0, 0, 0, time.UTC),
+	}
+	jb := model.JoinBundle{
+		EngineVersion: "v1.37.2+k3s1",
+		ControlPlane:  netip.MustParseAddr("10.0.1.2"),
+		Token:         tokSecret,
+		Registry:      "moostack.local",
+		RegistryPort:  5000,
+		RegistryTLS: &model.RegistryTLS{
+			CACert:     []byte("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n"),
+			ClientCert: []byte("-----BEGIN CERTIFICATE-----\nNODE\n-----END CERTIFICATE-----\n"),
+			ClientKey:  []byte("SECRET-NODE-KEY-MATERIAL"),
+		},
+	}
+	nf := model.NodeFile{Path: "/etc/rancher/k3s/config.yaml", Content: "token: " + tokSecret, Mode: 0o600}
+	wp := model.WorkerJoinPayload{
+		Files:           []model.NodeFile{nf},
+		InstallScript:   "INSTALL_SECRET_MARKER",
+		StartScript:     "START_SECRET_MARKER",
+		UninstallScript: "UNINSTALL_SECRET_MARKER",
+	}
+	sc := model.WorkerJoinScriptConfig{
+		EngineVersion: "v1.37.2+k3s1",
+		ControlPlane:  netip.MustParseAddr("10.0.1.2"),
+		ServerURL:     "https://10.0.1.2",
+		JoinID:        "jt001",
+		JoinSecret:    "JOIN_SECRET_MARKER",
+	}
+	var jsonBuf, textBuf bytes.Buffer
+	slog.New(slog.NewJSONHandler(&jsonBuf, nil)).Info("join", "jt", jt, "jb", jb, "nf", nf, "wp", wp, "sc", sc)
+	slog.New(slog.NewTextHandler(&textBuf, nil)).Info("join", "jt", jt, "jb", jb, "nf", nf, "wp", wp, "sc", sc)
+	jtJSON, err := json.Marshal(jt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jtYAML, err := yaml.Marshal(jt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jbJSON, err := json.Marshal(jb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jbYAML, err := yaml.Marshal(jb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scJSON, err := json.Marshal(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scYAML, err := yaml.Marshal(sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := strings.Join([]string{
+		fmt.Sprintf("%v", jt),
+		fmt.Sprintf("%+v", jt),
+		fmt.Sprintf("%#v", jt),
+		fmt.Sprintf("%v", jb),
+		fmt.Sprintf("%+v", jb),
+		fmt.Sprintf("%#v", jb),
+		fmt.Sprintf("%v", nf),
+		fmt.Sprintf("%+v", nf),
+		fmt.Sprintf("%#v", nf),
+		fmt.Sprintf("%v", wp),
+		fmt.Sprintf("%+v", wp),
+		fmt.Sprintf("%#v", wp),
+		fmt.Sprintf("%v", sc),
+		fmt.Sprintf("%+v", sc),
+		fmt.Sprintf("%#v", sc),
+		jsonBuf.String(),
+		textBuf.String(),
+		string(jtJSON),
+		string(jtYAML),
+		string(jbJSON),
+		string(jbYAML),
+		string(scJSON),
+		string(scYAML),
+	}, "\n")
+	for _, secret := range []string{
+		tokSecret, "SUPERSECRETTOKEN99", "SECRET-NODE-KEY-MATERIAL",
+		"INSTALL_SECRET_MARKER", "START_SECRET_MARKER", "UNINSTALL_SECRET_MARKER", "JOIN_SECRET_MARKER",
+	} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("join types leaked %q:\n%s", secret, rendered)
+		}
+	}
+	if !strings.Contains(rendered, "<redacted>") {
+		t.Fatalf("expected <redacted> in join types output:\n%s", rendered)
 	}
 }

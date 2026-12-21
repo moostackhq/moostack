@@ -15,9 +15,9 @@ import (
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
-	"github.com/moostackhq/moostack/internal/gitrepo"
+	"github.com/moostackhq/moostack/internal/hostkeys"
+	"github.com/moostackhq/moostack/internal/interrupt"
 	"github.com/moostackhq/moostack/internal/model"
-	"github.com/moostackhq/moostack/internal/oplock"
 	"github.com/moostackhq/moostack/internal/tui"
 )
 
@@ -40,38 +40,41 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return err
 	}
-	state, hasState, err := d.State()
-	if err != nil {
-		return err
-	}
-	nodes := state.Nodes
+	ctx, stop := interrupt.Context(ctx, func(code int) {
+		env.Exit(code)
+	})
+	defer stop()
 	p := statusPrinter{out: env.Stdout, st: tui.StyleFor(env.Stdout)}
-	cp, ok, err := d.ControlPlane()
+	cp, ok, err := resolveControlPlaneSSH(ctx, env, d, false)
 	if err != nil {
-		return err
+		if errors.Is(err, errControlPlaneNotProvisioned) {
+			ok = false
+		} else {
+			return err
+		}
 	}
 	if !ok {
 		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
-		if len(nodes) > 0 {
-			p.dirNodes(nodes)
-			return fmt.Errorf("cluster %s has nodes in its directory but no control plane", d.Cluster.Ref)
-		}
 		p.summary(toModelFeatures(d.Cluster.Features, ""), declaredStorageStates(d.Cluster.Storage), d.Cluster.Storage.EffectiveDefault())
 		fmt.Fprintln(env.Stdout, "\nNo nodes.")
 		if drift := formatClusterDrift(d.Cluster.Ref, cluster.DetectDrift(cluster.DriftInput{
 			Desired:      d.Cluster,
-			State:        state,
-			HasState:     hasState,
 			StorageSpecs: orchestratorForCheck(env).Capabilities().StorageProviders,
 		})); len(drift) > 0 {
 			p.drift(drift)
 		}
 		return nil
 	}
+	pin, hasPin, _ := lookupControlPlanePin(env, d.Cluster.Ref)
+	var cpPinPtr *hostkeys.ControlPlanePin
+	if hasPin {
+		cpPinPtr = &pin
+	}
+	cpNodes := cluster.NodesFromPin(pin, cp)
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
 		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
-		p.dirNodes(nodes)
+		p.dirNodes(cpNodes)
 		return fmt.Errorf("the control plane of %s can't be reached, so this is the cluster directory alone: %w", d.Cluster.Ref, err)
 	}
 	defer cpClient.Close()
@@ -79,13 +82,13 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
 	if err != nil {
 		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
-		p.dirNodes(nodes)
+		p.dirNodes(cpNodes)
 		return err
 	}
 	apiClient, cleanupAPI, err := sshAPIClient(ctx, env, d.Cluster, cp, cpClient, orch)
 	if err != nil {
 		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
-		p.dirNodes(nodes)
+		p.dirNodes(cpNodes)
 		return err
 	}
 	defer cleanupAPI()
@@ -94,7 +97,7 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		p.header(d.Cluster.Ref, d.Cluster.Engine, "")
 		if se, ok := errors.AsType[*apiclient.StatusError](err); !ok || se.Code == "nodes_read_failed" {
-			p.dirNodes(nodes)
+			p.dirNodes(cpNodes)
 		}
 		return err
 	}
@@ -106,41 +109,47 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 	if len(storageSpecs) == 0 {
 		storageSpecs = orch.Capabilities().StorageProviders
 	}
-
-	gen := cluster.GenerationStatus{Checked: true, ValidCommit: true, IsAncestor: true}
-	if applied, err := (remoteHost{cpClient}).AppliedCommit(ctx); err != nil {
-		gen.ReadErr = err
-	} else if applied != "" {
-		gen.AppliedCommit = applied
-		if !oplock.ValidCommit(applied) {
-			gen.ValidCommit = false
-		} else if repo, err := gitrepo.Open(ctx, d.Path); err == nil {
-			if ok, err := repo.IsAncestor(ctx, applied); err == nil {
-				gen.IsAncestor = ok
-			}
-		}
+	state, hasState := cluster.StateFromServer(statusResp.ClusterState, statusResp.NodeRecords, onCluster, liveState, cpPinPtr)
+	if state.Engine.Type == "" {
+		state.Engine.Type = d.Cluster.Engine.Type
 	}
+	if state.Engine.Version == "" {
+		state.Engine.Version = d.Cluster.Engine.Version
+	}
+	nodes := state.Nodes
 
 	var nodeRows []statusNodeRow
 	for _, n := range nodes {
 		role := roleName(n.ControlPlane)
 		i := slices.IndexFunc(onCluster, func(seen model.NodeState) bool { return seen.Name == n.Name })
 		if i < 0 {
+			mem := ""
+			if n.MemoryMiB > 0 {
+				mem = mib(n.MemoryMiB)
+			}
+			addr := ""
+			if n.PrivateAddress.IsValid() {
+				addr = n.PrivateAddress.String()
+			}
 			nodeRows = append(nodeRows, statusNodeRow{
 				missing: true,
-				cols:    [6]string{tui.Clean(n.Name), role, "", tui.Clean(n.Architecture), mib(n.MemoryMiB), n.PrivateAddress.String()},
+				cols:    [6]string{tui.Clean(n.Name), role, "", tui.Clean(n.Architecture), mem, addr},
 			})
 			continue
 		}
 		seen := onCluster[i]
+		addr := n.PrivateAddress.String()
+		if !n.PrivateAddress.IsValid() {
+			addr = tui.Clean(seen.Address)
+		}
 		nodeRows = append(nodeRows, statusNodeRow{
 			readiness: seen.Readiness,
 			cordoned:  seen.Cordoned,
-			cols:      [6]string{tui.Clean(n.Name), role, tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), n.PrivateAddress.String()},
+			cols:      [6]string{tui.Clean(n.Name), role, tui.Clean(seen.Version), tui.Clean(seen.Architecture), capacity(seen), addr},
 		})
 	}
 	for _, seen := range onCluster {
-		if !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Name == seen.Name }) {
+		if !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Name == seen.Name }) {
 			nodeRows = append(nodeRows, statusNodeRow{
 				readiness: seen.Readiness,
 				cordoned:  seen.Cordoned,
@@ -157,7 +166,6 @@ func clusterStatus(ctx context.Context, env Env, cmd *cli.Command) error {
 		LiveNodes:    onCluster,
 		HasLive:      true,
 		StorageSpecs: storageSpecs,
-		Generation:   gen,
 	})
 	drift := formatClusterDrift(d.Cluster.Ref, detected)
 
@@ -227,11 +235,29 @@ func renderDirectClusterStatus(ctx context.Context, env Env, client *apiclient.C
 		label = statusResp.State.Domain
 	}
 	eng := clusterdir.Engine{Type: "cluster"}
-	if len(statusResp.Nodes) > 0 && statusResp.Nodes[0].Version != "" {
+	if statusResp.ClusterState != nil && statusResp.ClusterState.Engine.Type != "" {
+		eng.Type = statusResp.ClusterState.Engine.Type
+		eng.Version = statusResp.ClusterState.Engine.Version
+	} else if len(statusResp.Nodes) > 0 && statusResp.Nodes[0].Version != "" {
 		eng.Version = statusResp.Nodes[0].Version
 	}
+	defaultStorage := "local"
+	if statusResp.ClusterState != nil && statusResp.ClusterState.Storage.Default != "" {
+		defaultStorage = statusResp.ClusterState.Storage.Default
+	}
 	p.header(label, eng, counts)
-	p.summary(statusResp.State.Features, statusResp.State.Storage, "local")
+	p.summary(statusResp.State.Features, statusResp.State.Storage, defaultStorage)
+	if state, ok := cluster.StateFromServer(statusResp.ClusterState, statusResp.NodeRecords, statusResp.Nodes, statusResp.State, nil); ok {
+		if !state.Components.IsZero() || len(state.Storage) > 0 {
+			p.components(state.Components, state.Storage)
+		}
+		p.liveNodes(nodeRows)
+		p.projects(projects)
+		if updates := cluster.AvailableUpdates(state); len(updates) > 0 {
+			p.updates(updates)
+		}
+		return nil
+	}
 	p.liveNodes(nodeRows)
 	p.projects(projects)
 	return nil
@@ -382,12 +408,20 @@ func (p statusPrinter) liveNodes(rows []statusNodeRow) {
 	}
 }
 
-func (p statusPrinter) dirNodes(nodes []clusterdir.Node) {
+func (p statusPrinter) dirNodes(nodes []cluster.Node) {
 	fmt.Fprintf(p.out, "\n%s\n", p.st.Bold("Nodes"))
 	rows := make([][5]string, len(nodes))
 	var widths [5]int
 	for i, n := range nodes {
-		rows[i] = [5]string{tui.Clean(n.Name), roleName(n.ControlPlane), tui.Clean(n.Architecture), mib(n.MemoryMiB), n.PrivateAddress.String()}
+		mem := ""
+		if n.MemoryMiB > 0 {
+			mem = mib(n.MemoryMiB)
+		}
+		addr := ""
+		if n.PrivateAddress.IsValid() {
+			addr = n.PrivateAddress.String()
+		}
+		rows[i] = [5]string{tui.Clean(n.Name), roleName(n.ControlPlane), tui.Clean(n.Architecture), mem, addr}
 		for c, val := range rows[i] {
 			widths[c] = max(widths[c], utf8.RuneCountInString(val))
 		}

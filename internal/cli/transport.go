@@ -12,6 +12,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/moostackhq/moostack/internal/apiclient"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
@@ -123,7 +124,7 @@ func sshAPIClient(
 	ctx context.Context,
 	env Env,
 	c clusterdir.Cluster,
-	cp clusterdir.Node,
+	cp cluster.Node,
 	cpClient remote,
 	orch orchestrator.Orchestrator,
 ) (*apiclient.Client, func(), error) {
@@ -137,15 +138,31 @@ func sshAPIClient(
 		}
 		return nil, func() {}, fmt.Errorf("minting API token from Moostack server: %w", err)
 	}
+	if !cp.PrivateAddress.IsValid() && !cp.PublicAddress.IsValid() {
+		if nodes, nerr := orch.Nodes(ctx); nerr == nil {
+			for _, n := range nodes {
+				if n.Name == cp.Name || n.ControlPlane {
+					if a, aerr := netip.ParseAddr(strings.TrimSpace(n.Address)); aerr == nil {
+						cp.PrivateAddress = a.Unmap()
+					}
+					if a, aerr := netip.ParseAddr(strings.TrimSpace(n.PublicAddress)); aerr == nil {
+						cp.PublicAddress = a.Unmap()
+					}
+					break
+				}
+			}
+		}
+	}
 	baseURL, addrs := serverSSHOrigin(cp)
 	client, err := apiclient.NewSSH(baseURL, cpClient.DialTCP, addrs, apiTok)
 	if err != nil {
 		return nil, func() {}, err
 	}
+	client.SetTokenRefresher(orch.ServerAPIToken)
 	return client, func() {}, nil
 }
 
-func serverSSHOrigin(cp clusterdir.Node) (string, []netip.Addr) {
+func serverSSHOrigin(cp cluster.Node) (string, []netip.Addr) {
 	var addrs []netip.Addr
 	if cp.PrivateAddress.IsValid() {
 		addrs = append(addrs, cp.PrivateAddress)

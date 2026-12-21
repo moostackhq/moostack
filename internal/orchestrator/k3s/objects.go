@@ -158,6 +158,7 @@ type recordSpec struct {
 
 type recordSnapshot struct {
 	defaultHosts string
+	deployID     string
 	hasLabel     bool
 }
 
@@ -181,8 +182,14 @@ func recordObject(spec recordSpec, entries []objectEntry) *unstructured.Unstruct
 
 func appRecordSpec(app model.AppRef, snap recordSnapshot) recordSpec {
 	var extra map[string]string
-	if snap.defaultHosts != "" {
-		extra = map[string]string{"default-hosts": snap.defaultHosts}
+	if snap.defaultHosts != "" || snap.deployID != "" {
+		extra = map[string]string{}
+		if snap.defaultHosts != "" {
+			extra["default-hosts"] = snap.defaultHosts
+		}
+		if snap.deployID != "" {
+			extra["deploy-id"] = snap.deployID
+		}
 	}
 	return recordSpec{
 		namespace: namespaceOf(app),
@@ -277,6 +284,7 @@ func (rec objectReconciler) readAppRecord(ctx context.Context, app model.AppRef)
 	}
 	return entries, recordSnapshot{
 		defaultHosts: cm.Data["default-hosts"],
+		deployID:     cm.Data["deploy-id"],
 		hasLabel:     cm.Labels[defaultHostsLabel] == "true",
 	}, nil
 }

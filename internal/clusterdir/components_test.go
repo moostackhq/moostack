@@ -1,15 +1,11 @@
 package clusterdir_test
 
 import (
-	"maps"
 	"math/rand/v2"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 )
@@ -178,157 +174,7 @@ func TestClusterComponentsRejectsInvalidAndLegacyPins(t *testing.T) {
 	}
 }
 
-func TestStateComponentsAndStorageRoundTripAndRefusals(t *testing.T) {
-	t.Parallel()
-	dir := filepath.Join(t.TempDir(), "prod")
-	d, err := clusterdir.Init(dir, clusterdir.Cluster{
-		Ref:    "prod",
-		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := clusterdir.State{
-		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
-		Components: clusterdir.Components{
-			Server:        "edge-abc1234",
-			Zot:           "v2.1.23",
-			CertManager:   "v1.21.3",
-			MetricsServer: "v0.9.0",
-		},
-		Storage: map[string]string{
-			"alpha": "v2.25.0",
-			"beta":  "v1.2.3+build1",
-		},
-		Nodes: []clusterdir.Node{{
-			Name:           "node1",
-			Target:         "root@h1",
-			HostKey:        hostKey(t),
-			ControlPlane:   true,
-			PrivateAddress: netip.MustParseAddr("10.0.0.2"),
-			Interface:      "ens10",
-			Architecture:   "amd64",
-			MemoryMiB:      2048,
-		}},
-	}
-	if err := d.WriteState(want); err != nil {
-		t.Fatalf("WriteState: %v", err)
-	}
-	got, ok, err := d.State()
-	if err != nil || !ok {
-		t.Fatalf("State: ok=%v err=%v", ok, err)
-	}
-	if got.Engine != want.Engine || got.Components != want.Components || !maps.Equal(got.Storage, want.Storage) {
-		t.Fatalf("state = %+v, want %+v", got, want)
-	}
-
-	if err := d.UpdateState(func(s *clusterdir.State) error {
-		s.Components.MetricsServer = ""
-		delete(s.Storage, "alpha")
-		delete(s.Storage, "beta")
-		return nil
-	}); err != nil {
-		t.Fatalf("UpdateState clear optional: %v", err)
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, clusterdir.StateFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "metrics_server:") || strings.Contains(string(raw), "storage:") {
-		t.Errorf("cleared optional fields remained in cluster.state.yaml:\n%s", raw)
-	}
-
-	beforeBytes := raw
-	for _, bad := range []clusterdir.Components{
-		{Server: "v0.1.0+plus"},
-		{MetricsServer: "v0.9.0+plus"},
-		{Zot: "../evil"},
-		{CertManager: "v1.21.3;id"},
-		{Server: strings.Repeat("a", 5000)},
-	} {
-		err := d.WriteState(clusterdir.State{
-			Engine:     want.Engine,
-			Components: bad,
-			Nodes:      want.Nodes,
-		})
-		if err == nil {
-			t.Errorf("WriteState(%+v) succeeded, want refusal", bad)
-		} else if len(err.Error()) > 512 {
-			t.Errorf("WriteState error too long: %d bytes", len(err.Error()))
-		}
-		err = d.UpdateState(func(s *clusterdir.State) error {
-			s.Components = bad
-			return nil
-		})
-		if err == nil {
-			t.Errorf("UpdateState(%+v) succeeded, want refusal", bad)
-		}
-	}
-	for _, badStorage := range []map[string]string{
-		{"local": "v1.0.0"},
-		{"BadName": "v1.0.0"},
-		{"alpha": ""},
-		{"alpha": "../evil"},
-		{"alpha": "v1.0.0;id"},
-		{"alpha": strings.Repeat("a", 5000)},
-	} {
-		err := d.WriteState(clusterdir.State{
-			Engine:  want.Engine,
-			Storage: badStorage,
-			Nodes:   want.Nodes,
-		})
-		if err == nil {
-			t.Errorf("WriteState(Storage=%+v) succeeded, want refusal", badStorage)
-		} else if len(err.Error()) > 512 {
-			t.Errorf("WriteState(Storage) error too long: %d bytes", len(err.Error()))
-		}
-	}
-	afterBytes, err := os.ReadFile(filepath.Join(dir, clusterdir.StateFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(afterBytes) != string(beforeBytes) {
-		t.Errorf("refused WriteState/UpdateState mutated cluster.state.yaml")
-	}
-
-	hk := strings.TrimSpace(string(hostKeyText(t)))
-	validNodeBlock := "nodes:\n  node1:\n    target: root@h1\n    control_plane: true\n    host_key: " + hk + "\n    private_address: 10.0.0.2\n"
-	for _, badYAML := range []string{
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: \"\"\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  hetzner_csi: v2.25.0\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n  install_script_sha256: abc\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  metrics_server: v0.9.0+plus\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  zot: v2..1\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  local: v1.0.0\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  alpha: \"\"\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  alpha: null\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  alpha: 123\n" + validNodeBlock,
-		"version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  alpha: v1..0\n" + validNodeBlock,
-	} {
-		badDir := filepath.Join(t.TempDir(), "badstate")
-		bd, err := clusterdir.Init(badDir, clusterdir.Cluster{
-			Ref:    "prod",
-			Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(badDir, clusterdir.StateFileName), []byte(badYAML), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := bd.State(); err == nil {
-			t.Errorf("State() accepted invalid cluster.state.yaml:\n%s", badYAML)
-		}
-	}
-}
-
-func hostKeyText(t *testing.T) []byte {
-	t.Helper()
-	return ssh.MarshalAuthorizedKey(hostKey(t))
-}
-
-func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
+func TestClusterComponentsRoundTripProperties(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(5, 6))
 	const head = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -368,7 +214,6 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 		if c.Features.MetricsServer {
 			c.Components.MetricsServer = opt(ociTail)
 		}
-		var stateStorage map[string]string
 		if rng.IntN(2) == 1 {
 			v := opt(verTail)
 			c.Storage.Providers = map[string]clusterdir.StorageProviderConfig{
@@ -377,13 +222,9 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 					Values:  map[string]string{"token": "${secrets.T}"},
 				},
 			}
-			if v != "" {
-				stateStorage = map[string]string{"block": v}
-			}
 		}
 		dir := filepath.Join(t.TempDir(), "p")
-		d, err := clusterdir.Init(dir, c)
-		if err != nil {
+		if _, err := clusterdir.Init(dir, c); err != nil {
 			t.Fatalf("Init: %v", err)
 		}
 		got, err := clusterdir.Open(dir)
@@ -393,37 +234,11 @@ func TestClusterAndStateComponentsRoundTripProperties(t *testing.T) {
 		if !got.Cluster.Equal(c) {
 			t.Fatalf("cluster round-trip mismatch: got %+v, want %+v", got.Cluster, c)
 		}
-		st := clusterdir.State{
-			Engine:     c.Engine,
-			Components: c.Components,
-			Storage:    stateStorage,
-			Nodes: []clusterdir.Node{{
-				Name:           "node1",
-				Target:         "root@h1",
-				HostKey:        hostKey(t),
-				ControlPlane:   true,
-				PrivateAddress: netip.MustParseAddr("10.0.0.2"),
-				Interface:      "ens10",
-				Architecture:   "amd64",
-				MemoryMiB:      2048,
-			}},
-		}
-		if err := d.WriteState(st); err != nil {
-			t.Fatalf("WriteState: %v", err)
-		}
-		gotSt, ok, err := d.State()
-		if err != nil || !ok {
-			t.Fatalf("State: ok=%v err=%v", ok, err)
-		}
-		if gotSt.Engine != st.Engine || gotSt.Components != st.Components || !maps.Equal(gotSt.Storage, st.Storage) {
-			t.Fatalf("state round-trip mismatch: got %+v, want %+v", gotSt, st)
-		}
 	}
 }
 
-func FuzzParseClusterAndStateComponents(f *testing.F) {
+func FuzzParseClusterComponents(f *testing.F) {
 	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  server: v0.1.0\n  zot: v2.1.23\n")
-	f.Add("version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nstorage:\n  block: v2.25.0\nnodes: []\n")
 	f.Add("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\ncomponents:\n  console:\n    version: v0.1.0\n")
 	f.Fuzz(func(t *testing.T, data string) {
 		dir := filepath.Join(t.TempDir(), "f")
@@ -433,12 +248,6 @@ func FuzzParseClusterAndStateComponents(f *testing.F) {
 		if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), []byte(data), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		d, err := clusterdir.Open(dir)
-		if err == nil {
-			if err := os.WriteFile(filepath.Join(dir, clusterdir.StateFileName), []byte(data), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			_, _, _ = d.State()
-		}
+		_, _ = clusterdir.Open(dir)
 	})
 }

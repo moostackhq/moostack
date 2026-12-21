@@ -24,6 +24,10 @@ Plan for cluster prod:
     - worker: image nginx, 2 replicas
   Routes:
     - web: shop.example.com -> web
+  Changes (vs. r1 from cli):
+    ~ container web: replicas 1 -> 3, env updated
+    ~ container worker: replicas 1 -> 2, command/user updated
+    + route web: added
 Checking prod...
 Applying web...
 Waiting for web to be ready...
@@ -46,6 +50,10 @@ Plan for cluster prod:
     - worker: image nginx, 1 replica
   Routes:
     - web: staging.shop.example.com -> web
+  Changes (vs. r2 from cli):
+    ~ container web: replicas 3 -> 1, env updated
+    ~ container worker: replicas 2 -> 1, command/user updated
+    ~ route web: updated
 Checking prod...
 Applying web...
 Waiting for web to be ready...
@@ -66,6 +74,8 @@ Plan for cluster prod:
   Containers:
     - web: image nginx, 1 replica, port 80
     - worker: image nginx, 1 replica
+  Changes (vs. r3 from cli):
+    - route web: removed
 Checking prod...
 Applying web...
 Waiting for web to be ready...

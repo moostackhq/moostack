@@ -590,7 +590,7 @@ func TestObjectReconcilerRecordReadWritePreflightAndConcurrency(t *testing.T) {
 
 	app := model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}
 	appEntry := objectEntry{gk: schema.GroupKind{Group: "apps", Kind: "Deployment"}, namespace: namespaceOf(app), name: "web"}
-	snap := recordSnapshot{defaultHosts: `[{"route":"web","paths":[{"path":"/","container":"web","port":80}]}]`, hasLabel: true}
+	snap := recordSnapshot{defaultHosts: `[{"route":"web","paths":[{"path":"/","container":"web","port":80}]}]`, deployID: "op_12345678", hasLabel: true}
 	if err := rec.writeAppRecord(t.Context(), app, []objectEntry{appEntry}, snap); err != nil {
 		t.Fatalf("writeAppRecord: %v", err)
 	}

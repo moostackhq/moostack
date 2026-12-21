@@ -29,6 +29,7 @@ var apiServices = schema.GroupVersionResource{Group: "apiregistration.k8s.io", V
 func (b *Backend) Capabilities() orchestrator.Capabilities {
 	return orchestrator.Capabilities{
 		MetricsServer:    true,
+		InClusterBuilds:  true,
 		StorageProviders: b.storageProviderSpecs(),
 	}
 }
@@ -120,7 +121,7 @@ func (b *Backend) clusterState(ctx context.Context) (model.ClusterState, error) 
 }
 
 func (a *api) readAppExecAccessIncomplete(ctx context.Context) (bool, error) {
-	cr, err := a.client.RbacV1().ClusterRoles().Get(ctx, appExecClusterRoleName, metav1.GetOptions{})
+	cr, err := a.client.RbacV1().ClusterRoles().Get(ctx, appManagerClusterRoleName, metav1.GetOptions{})
 	if apierrors.IsForbidden(err) {
 		return false, nil
 	}
@@ -128,7 +129,7 @@ func (a *api) readAppExecAccessIncomplete(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("checking app exec cluster role: %w", err)
+		return false, fmt.Errorf("checking app manager cluster role: %w", err)
 	}
 	apps, err := a.appNamespaces(ctx)
 	if apierrors.IsForbidden(err) {
@@ -141,7 +142,7 @@ func (a *api) readAppExecAccessIncomplete(ctx context.Context) (bool, error) {
 		if space.terminating {
 			continue
 		}
-		rb, err := a.client.RbacV1().RoleBindings(nsName).Get(ctx, serverExecRoleBindingName, metav1.GetOptions{})
+		rb, err := a.client.RbacV1().RoleBindings(nsName).Get(ctx, serverAppRoleBindingName, metav1.GetOptions{})
 		if apierrors.IsForbidden(err) {
 			return false, nil
 		}
@@ -149,10 +150,23 @@ func (a *api) readAppExecAccessIncomplete(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 		if err != nil {
-			return false, fmt.Errorf("checking app exec binding in %s: %w", nsName, err)
+			return false, fmt.Errorf("checking app manager binding in %s: %w", nsName, err)
 		}
-		if rb.DeletionTimestamp != nil {
+		if rb.DeletionTimestamp != nil ||
+			rb.RoleRef.Kind != "ClusterRole" ||
+			rb.RoleRef.Name != appManagerClusterRoleName ||
+			len(rb.Subjects) != 1 ||
+			rb.Subjects[0].Kind != "ServiceAccount" ||
+			rb.Subjects[0].Namespace != systemNamespace ||
+			rb.Subjects[0].Name != consoleName {
 			return true, nil
+		}
+		legacyRB, err := a.client.RbacV1().RoleBindings(nsName).Get(ctx, serverExecRoleBindingName, metav1.GetOptions{})
+		if err == nil && legacyRB.DeletionTimestamp == nil {
+			return true, nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) {
+			return false, fmt.Errorf("checking legacy app exec binding in %s: %w", nsName, err)
 		}
 	}
 	return false, nil
@@ -541,7 +555,8 @@ func (a *api) enableMetricsServer(ctx context.Context, version string, tell func
 			return fmt.Errorf("applying %s: %w", metricsServerName, err)
 		}
 	}
-	if err := rec.pruneOwned(ctx, before, planned, spec.owned, func(_ objectEntry, err error) error {
+	pruneBefore := excludeStaticDay0ClusterRoles(before, registeredStorageDrivers)
+	if err := rec.pruneOwned(ctx, pruneBefore, planned, spec.owned, func(_ objectEntry, err error) error {
 		return fmt.Errorf("pruning %s: %w", metricsServerName, err)
 	}); err != nil {
 		return err
@@ -703,7 +718,8 @@ func (a *api) disableMetricsServer(ctx context.Context, tell func(orchestrator.P
 			return fmt.Errorf("removing %s: %w", kindAndName(o), err)
 		}
 	}
-	if err := rec.pruneOwned(ctx, before, handled, spec.owned, func(entry objectEntry, err error) error {
+	pruneBefore := excludeStaticDay0ClusterRoles(before, registeredStorageDrivers)
+	if err := rec.pruneOwned(ctx, pruneBefore, handled, spec.owned, func(entry objectEntry, err error) error {
 		return fmt.Errorf("removing %s: %w", entry.String(), err)
 	}); err != nil {
 		t.fail()
@@ -723,7 +739,6 @@ func metricsServerObjects(version string) []*unstructured.Unstructured {
 	labels := func() map[string]any {
 		return versionedFeatureLabels(partMetricsServer, metricsServerName, version)
 	}
-	aggLabels := metricsServerAggregatedRoleLabels(version)
 	return []*unstructured.Unstructured{
 		{Object: map[string]any{
 			"apiVersion": "v1",
@@ -732,41 +747,6 @@ func metricsServerObjects(version string) []*unstructured.Unstructured {
 				"name":      metricsServerName,
 				"namespace": metricsServerNamespace,
 				"labels":    labels(),
-			},
-		}},
-		{Object: map[string]any{
-			"apiVersion": "rbac.authorization.k8s.io/v1",
-			"kind":       "ClusterRole",
-			"metadata": map[string]any{
-				"name":   metricsServerAggregatedRole,
-				"labels": aggLabels,
-			},
-			"rules": []any{
-				map[string]any{
-					"apiGroups": []any{"metrics.k8s.io"},
-					"resources": []any{"pods", "nodes"},
-					"verbs":     []any{"get", "list", "watch"},
-				},
-			},
-		}},
-		{Object: map[string]any{
-			"apiVersion": "rbac.authorization.k8s.io/v1",
-			"kind":       "ClusterRole",
-			"metadata": map[string]any{
-				"name":   metricsServerClusterRole,
-				"labels": labels(),
-			},
-			"rules": []any{
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"nodes/metrics"},
-					"verbs":     []any{"get"},
-				},
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"pods", "nodes"},
-					"verbs":     []any{"get", "list", "watch"},
-				},
 			},
 		}},
 		{Object: map[string]any{

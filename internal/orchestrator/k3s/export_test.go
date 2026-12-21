@@ -6,6 +6,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -83,6 +84,14 @@ func ConsoleObjects(console model.ConsoleSpec, addresses []netip.Addr) []*unstru
 
 func SystemObjects(controlPlane netip.Addr) string {
 	return systemObjects(controlPlane)
+}
+
+func PermissionObjects() string {
+	return permissionObjects(registeredStorageDrivers)
+}
+
+func BuildJobObject(spec model.BuildJobSpec) (*batchv1.Job, error) {
+	return buildJobObject(spec)
 }
 
 func AddressObjects(c Cluster, controlPlane netip.Addr, others []netip.Addr) []*unstructured.Unstructured {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 
 	"github.com/moostackhq/moostack/internal/model"
@@ -12,7 +13,9 @@ import (
 
 type projectsPage struct {
 	shell
-	Projects []projectView
+	Projects      []projectView
+	CanManageApps bool
+	CanGitBuild   bool
 }
 
 type projectPage struct {
@@ -22,8 +25,10 @@ type projectPage struct {
 
 type environmentPage struct {
 	shell
-	Project     string
-	Environment environmentView
+	Project       string
+	Environment   environmentView
+	CanManageApps bool
+	DeployAppHref string
 }
 
 type projectView struct {
@@ -60,11 +65,14 @@ func (c *Console) handleProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	render(w, http.StatusOK, "projects.html", projectsPage{
 		shell: shell{
-			Title:   "Projects",
-			Section: sectionProjects,
-			Drawer:  buildDrawer(refs, "", ""),
+			Title:            "Projects",
+			Section:          sectionProjects,
+			Drawer:           buildDrawer(refs, "", ""),
+			CanManageCluster: c.cluster != nil,
 		},
-		Projects: projects,
+		Projects:      projects,
+		CanManageApps: c.apps != nil,
+		CanGitBuild:   c.gitBuilder != nil,
 	})
 }
 
@@ -86,10 +94,11 @@ func (c *Console) handleProject(w http.ResponseWriter, r *http.Request) {
 	}
 	render(w, http.StatusOK, "project.html", projectPage{
 		shell: shell{
-			Title:         name,
-			Section:       sectionProjects,
-			ActiveProject: name,
-			Drawer:        buildDrawer(refs, name, ""),
+			Title:            name,
+			Section:          sectionProjects,
+			ActiveProject:    name,
+			Drawer:           buildDrawer(refs, name, ""),
+			CanManageCluster: c.cluster != nil,
 			Breadcrumbs: []breadcrumb{
 				{Label: "Projects", Href: "/console/"},
 				{Label: name},
@@ -123,14 +132,17 @@ func (c *Console) handleEnvironment(w http.ResponseWriter, r *http.Request) {
 			ActiveProject:     projectName,
 			ActiveEnvironment: envName,
 			Drawer:            buildDrawer(refs, projectName, envName),
+			CanManageCluster:  c.cluster != nil,
 			Breadcrumbs: []breadcrumb{
 				{Label: "Projects", Href: "/console/"},
 				{Label: projectName, Href: projectHref(projectName)},
 				{Label: envName},
 			},
 		},
-		Project:     projectName,
-		Environment: env,
+		Project:       projectName,
+		Environment:   env,
+		CanManageApps: c.apps != nil,
+		DeployAppHref: "/console/apps/new?project=" + url.QueryEscape(projectName) + "&environment=" + url.QueryEscape(envName),
 	})
 }
 
@@ -188,6 +200,17 @@ func (c *Console) readProjects(ctx context.Context) ([]projectView, []model.Envi
 	return projects, refs, nil
 }
 
+func appViewFromState(a model.AppState) appView {
+	return appView{
+		Name:   a.Name,
+		Href:   appHref(a.Project, a.Environment, a.Name),
+		Ready:  a.Ready,
+		Want:   a.Want,
+		Hosts:  buildHosts(a.Hosts),
+		Images: uniqueShortImages(a.Images),
+	}
+}
+
 func groupProjects(envs []model.EnvironmentRef, apps []model.AppState) ([]projectView, []model.EnvironmentRef) {
 	groups := model.GroupProjects(envs, apps)
 	if len(groups) == 0 {
@@ -201,14 +224,7 @@ func groupProjects(envs []model.EnvironmentRef, apps []model.AppState) ([]projec
 			refs = append(refs, model.EnvironmentRef{Project: g.Name, Name: e.Name})
 			views := make([]appView, len(e.Apps))
 			for k, a := range e.Apps {
-				views[k] = appView{
-					Name:   a.Name,
-					Href:   appHref(a.Project, a.Environment, a.Name),
-					Ready:  a.Ready,
-					Want:   a.Want,
-					Hosts:  buildHosts(a.Hosts),
-					Images: uniqueShortImages(a.Images),
-				}
+				views[k] = appViewFromState(a)
 			}
 			envViews[j] = environmentView{
 				Name: e.Name,

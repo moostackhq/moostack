@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
@@ -25,7 +27,6 @@ import (
 	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/defaults"
-	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/k3s"
@@ -277,9 +278,6 @@ type joiningConn struct {
 }
 
 func (j joiningConn) Run(ctx context.Context, cmd string, stdin io.Reader) (sshclient.Result, error) {
-	if cmd == AppliedCommitScript {
-		return j.fakeConn.Run(ctx, cmd, stdin)
-	}
 	*j.asked = append(*j.asked, j.n.target+": "+cmd)
 	switch {
 	case strings.HasPrefix(cmd, `echo "arch=`):
@@ -306,24 +304,73 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 	t.Parallel()
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	var (
+		apiMu                  sync.Mutex
+		createdBootstrapSecret string
+		deletedBootstrapSecret string
+		caPEM                  string
+	)
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/version":
+		switch {
+		case r.URL.Path == "/version":
 			fmt.Fprintf(w, `{"gitVersion":%q}`, k3s.DefaultVersion)
-		case "/api/v1/nodes":
-			io.WriteString(w, `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"node1"}}]}`)
-		case "/api/v1/namespaces":
+		case r.URL.Path == "/api/v1/nodes":
+			io.WriteString(w, `{"apiVersion":"v1","kind":"NodeList","items":[{"metadata":{"name":"node1","labels":{"node-role.kubernetes.io/control-plane":"true"}},"status":{"addresses":[{"type":"InternalIP","address":"10.0.0.2"}],"conditions":[{"type":"Ready","status":"True"}]}}]}`)
+		case r.URL.Path == "/api/v1/namespaces":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"NamespaceList","items":[]}`)
-		case "/api/v1/persistentvolumeclaims":
+		case r.URL.Path == "/api/v1/persistentvolumeclaims":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeClaimList","items":[]}`)
-		case "/api/v1/persistentvolumes":
+		case r.URL.Path == "/api/v1/persistentvolumes":
 			io.WriteString(w, `{"apiVersion":"v1","kind":"PersistentVolumeList","items":[]}`)
-		case "/apis/storage.k8s.io/v1/storageclasses":
+		case r.URL.Path == "/apis/storage.k8s.io/v1/storageclasses":
 			io.WriteString(w, `{"apiVersion":"storage.k8s.io/v1","kind":"StorageClassList","items":[]}`)
-		case "/apis/storage.k8s.io/v1/volumeattachments":
+		case r.URL.Path == "/apis/storage.k8s.io/v1/volumeattachments":
 			io.WriteString(w, `{"apiVersion":"storage.k8s.io/v1","kind":"VolumeAttachmentList","items":[]}`)
-		case "/apis/apps/v1/namespaces/moostack-system/deployments/server":
+		case r.URL.Path == "/apis/networking.k8s.io/v1/networkpolicies":
+			io.WriteString(w, `{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicyList","items":[]}`)
+		case r.URL.Path == "/api/v1/namespaces/kube-system/configmaps/kube-root-ca.crt":
+			apiMu.Lock()
+			pemStr := caPEM
+			apiMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "kube-root-ca.crt", "namespace": "kube-system"},
+				"data":       map[string]string{"ca.crt": pemStr},
+			})
+		case r.URL.Path == "/api/v1/namespaces/moostack-system/configmaps/server-tls-ca":
+			apiMu.Lock()
+			pemStr := caPEM
+			apiMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "server-tls-ca", "namespace": "moostack-system"},
+				"data":       map[string]string{"ca.crt": pemStr},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/kube-system/secrets":
+			body, _ := io.ReadAll(r.Body)
+			secName := "bootstrap-token-test01"
+			if idx := bytes.Index(body, []byte("bootstrap-token-")); idx >= 0 && idx+len("bootstrap-token-")+6 <= len(body) {
+				secName = string(body[idx : idx+len("bootstrap-token-")+6])
+			}
+			apiMu.Lock()
+			createdBootstrapSecret = secName
+			apiMu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata":   map[string]any{"name": secName, "namespace": "kube-system"},
+				"type":       "bootstrap.kubernetes.io/token",
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/kube-system/secrets/bootstrap-token-"):
+			apiMu.Lock()
+			deletedBootstrapSecret = strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/kube-system/secrets/")
+			apiMu.Unlock()
+			io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Success"}`)
+		case r.URL.Path == "/apis/apps/v1/namespaces/moostack-system/deployments/server":
 			io.WriteString(w, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"server","namespace":"moostack-system","generation":1,"labels":{"app.kubernetes.io/managed-by":"moostack","app.kubernetes.io/part-of":"moostack","app.kubernetes.io/name":"server","app.kubernetes.io/version":"dev"}},"spec":{"template":{"spec":{"containers":[{"name":"server","image":"moostack.local/moostack-system/server@sha256:0000000000000000000000000000000000000000000000000000000000000000"}]}}},"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"availableReplicas":1}}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -331,7 +378,10 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 		}
 	}))
 	defer api.Close()
-	ca := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw}))
+	apiMu.Lock()
+	caPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw}))
+	apiMu.Unlock()
+	ca := base64.StdEncoding.EncodeToString([]byte(caPEM))
 	kubeconfig := "apiVersion: v1\nkind: Config\ncurrent-context: x\nclusters: [{name: c, cluster: {server: \"https://127.0.0.1:6443\", certificate-authority-data: " + ca + "}}]\nusers: [{name: u, user: {token: t}}]\ncontexts: [{name: x, context: {cluster: c, user: u}}]\n"
 	var out bytes.Buffer
 	var asked []string
@@ -357,11 +407,22 @@ func TestNodeAddBuildsItsOrchestratorFromTheClustersFileAndItsControlPlane(t *te
 	for what, want := range map[string]string{
 		"the host that joins asked to reach the control plane at its address": "root@h2: curl -sk --max-time 10 -o /dev/null https://10.0.0.2:6443/ping",
 		"the cluster's version of k3s installed":                              "INSTALL_K3S_VERSION='" + k3s.DefaultVersion + "' INSTALL_K3S_EXEC=agent",
-		"the join token read on the control plane":                            "root@h1: cat /var/lib/rancher/k3s/server/agent-token",
 	} {
 		if !strings.Contains(all, want) {
 			t.Errorf("not %s: the hosts were asked\n%s", what, all)
 		}
+	}
+	if strings.Contains(all, "agent-token") {
+		t.Errorf("worker join read static agent-token from CP host:\n%s", all)
+	}
+	apiMu.Lock()
+	created, deleted := createdBootstrapSecret, deletedBootstrapSecret
+	apiMu.Unlock()
+	if !strings.HasPrefix(created, "bootstrap-token-") {
+		t.Errorf("expected bootstrap token secret creation via API, got %q", created)
+	}
+	if deleted != created {
+		t.Errorf("expected failed join rollback to delete bootstrap token secret %q, deleted %q", created, deleted)
 	}
 }
 
@@ -428,7 +489,7 @@ func TestEngineDispatchAndWiringBoundaries(t *testing.T) {
 			Ref:    "prod",
 			Engine: eng,
 			AddCP: &cluster.PlannedNodeAdd{
-				Node: clusterdir.Node{
+				Node: cluster.Node{
 					Name:           "node1",
 					Target:         "root@h1",
 					ControlPlane:   true,
@@ -590,113 +651,5 @@ func TestClusterOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
 	clusterCfg := orch.(*k3s.Backend).ClusterConfig()
 	if clusterCfg.Email != "ops@example.com" || clusterCfg.ACMEServer != "https://acme.example.test/directory" || clusterCfg.ACMECA != caPEM {
 		t.Errorf("clusterOrchestratorFactory ACME = %+v, want forwarded spec", clusterCfg)
-	}
-}
-
-func TestDeployOrchestratorFactoryForwardsAllSpecFields(t *testing.T) {
-	t.Parallel()
-	checkOrch, err := deployOrchestratorFactory(Env{})(nil, deploy.OrchestratorSpec{})
-	if err != nil {
-		t.Fatalf("check-mode factory: %v", err)
-	}
-	if _, ok := checkOrch.(*k3s.Backend); !ok {
-		t.Fatalf("check-mode factory returned %T, want *k3s.Backend", checkOrch)
-	}
-
-	if _, err := deployOrchestratorFactory(Env{})(nil, deploy.OrchestratorSpec{
-		Engine: clusterdir.Engine{Type: "", Version: "v1.35.0+k3s1"},
-	}); err == nil {
-		t.Fatal("partial empty engine type succeeded, want error")
-	}
-
-	if _, err := deployOrchestratorFactory(Env{})(nil, deploy.OrchestratorSpec{
-		Engine: clusterdir.Engine{Type: "nomad", Version: "1.0.0"},
-	}); err == nil {
-		t.Fatal("unsupported engine type succeeded, want error")
-	}
-
-	var gotHost orchestrator.Host
-	stubOrch := &orchestratortest.Fake{}
-	stubHost := orchestratorHost{&stubRemote{}}
-	overridden, err := deployOrchestratorFactory(Env{
-		Orchestrator: func(cp orchestrator.Host) orchestrator.Orchestrator {
-			gotHost = cp
-			return stubOrch
-		},
-	})(stubHost, deploy.OrchestratorSpec{Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"}})
-	if err != nil {
-		t.Fatalf("override factory: %v", err)
-	}
-	if overridden != stubOrch || gotHost != stubHost {
-		t.Fatalf("override factory returned (%v, host=%v), want (%v, %v)", overridden, gotHost, stubOrch, stubHost)
-	}
-
-	pki, err := registry.GeneratePKI(netip.MustParseAddr("10.0.0.2"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeTLS := pki.NodeTLS()
-	spec := deploy.OrchestratorSpec{
-		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
-		ACME: clusterdir.ACME{
-			Email:  "deploy-ops@example.com",
-			Server: "https://acme-deploy.example.test/directory",
-			CA:     string(nodeTLS.CACert),
-		},
-	}
-	orch, err := deployOrchestratorFactory(Env{})(nil, spec)
-	if err != nil {
-		t.Fatalf("deployOrchestratorFactory: %v", err)
-	}
-	backend, ok := orch.(*k3s.Backend)
-	if !ok {
-		t.Fatalf("deployOrchestratorFactory returned %T, want *k3s.Backend", orch)
-	}
-	host := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
-	n := model.Node{
-		Name:           "node1",
-		ControlPlane:   true,
-		PrivateAddress: netip.MustParseAddr("10.0.0.2"),
-		PublicAddress:  netip.MustParseAddr("203.0.113.10"),
-		Interface:      "ens10",
-		Architecture:   "amd64",
-		MemoryMiB:      2048,
-		RegistryTLS: &model.RegistryTLS{
-			CACert:     nodeTLS.CACert,
-			ClientCert: nodeTLS.ClientCert,
-			ClientKey:  nodeTLS.ClientKey,
-		},
-	}
-	addErr := backend.AddNode(context.Background(), orchestratorHost{host}, n, func(orchestrator.Progress) {})
-	written := strings.Join(host.asked, "\n")
-	stopped := strings.Join(host.stopped, "\n")
-	if !strings.Contains(stopped, "v1.37.2+k3s1") {
-		t.Errorf("k3s install command missing forwarded engine version v1.37.2+k3s1 (stopped=%q, err=%v)", stopped, addErr)
-	}
-	for _, want := range []string{
-		defaults.Load().Components.CertManager,
-		registry.Name,
-		":5000",
-		"BEGIN CERTIFICATE",
-	} {
-		if !strings.Contains(written, want) {
-			t.Errorf("k3s uploads missing forwarded deploy spec field %q (AddNode err=%v)", want, addErr)
-		}
-	}
-	deployCfg := backend.ClusterConfig()
-	if deployCfg.Email != "deploy-ops@example.com" || deployCfg.ACMEServer != "https://acme-deploy.example.test/directory" || deployCfg.ACMECA != string(nodeTLS.CACert) {
-		t.Errorf("deployOrchestratorFactory ACME = %+v, want forwarded spec", deployCfg)
-	}
-
-	explicitSpec := spec
-	explicitSpec.CertManagerVersion = "v1.19.9"
-	explicitOrch, err := deployOrchestratorFactory(Env{})(nil, explicitSpec)
-	if err != nil {
-		t.Fatalf("deployOrchestratorFactory(explicit cert-manager): %v", err)
-	}
-	host2 := &stubRemote{result: sshclient.Result{Stdout: []byte("not a kubeconfig\n")}}
-	_ = explicitOrch.(*k3s.Backend).AddNode(context.Background(), orchestratorHost{host2}, n, func(orchestrator.Progress) {})
-	if !strings.Contains(strings.Join(host2.asked, "\n"), "v1.19.9") {
-		t.Errorf("k3s uploads missing explicit CertManagerVersion v1.19.9")
 	}
 }

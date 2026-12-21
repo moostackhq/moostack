@@ -5,7 +5,14 @@
 {{template "shell-top" .}}
 <main class="mx-auto max-w-5xl p-4 sm:p-6">
 {{template "breadcrumbs" .Breadcrumbs}}
+{{- if .CanManageApps}}
+<div class="flex items-center justify-between mb-4">
+<h1 class="text-2xl font-bold">{{.Project}} / {{.Environment.Name}}</h1>
+<a href="{{.DeployAppHref}}" class="btn btn-primary btn-sm">Deploy app</a>
+</div>
+{{- else}}
 <h1 class="text-2xl font-bold mb-4">{{.Project}} / {{.Environment.Name}}</h1>
+{{- end}}
 {{- if not .Environment.Apps}}
 <p class="text-base-content/70">No apps in this environment.</p>
 {{- else}}
