@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/moostackhq/moostack/internal/builder"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/store"
 )
 
 type gitFormValues struct {
@@ -198,6 +200,28 @@ func (c *Console) handleAppGitNew(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if specPtr != nil && specPtr.Project != "" && specPtr.Environment != "" && specPtr.Name != "" {
+		ref := specPtr.Ref()
+		if _, gerr := c.apps.GetAppRecord(ctx, ref); gerr == nil {
+			c.renderGitForm(w, http.StatusConflict, refs, rt, form, fmt.Sprintf("App %s already exists on this cluster.", ref))
+			return
+		} else if !errors.Is(gerr, store.ErrNotFound) {
+			c.renderGitForm(w, http.StatusBadGateway, refs, rt, form, "Could not check whether app already exists.")
+			return
+		}
+		liveApps, aerr := c.orchestrator.Apps(ctx)
+		if aerr != nil {
+			c.renderGitForm(w, http.StatusBadGateway, refs, rt, form, "Could not check whether app already exists.")
+			return
+		}
+		for _, la := range liveApps {
+			if la.Project == ref.Project && la.Environment == ref.Environment && la.Name == ref.Name {
+				c.renderGitForm(w, http.StatusConflict, refs, rt, form, fmt.Sprintf("App %s already exists on this cluster.", ref))
+				return
+			}
+		}
+	}
+
 	clusterRev := form.ClusterRevision
 	op, err := c.gitBuilder.GitDeploy(ctx, GitDeployInput{
 		Git:             gitSpec,
@@ -205,6 +229,7 @@ func (c *Console) handleAppGitNew(w http.ResponseWriter, r *http.Request) {
 		Spec:            specPtr,
 		ClusterRevision: &clusterRev,
 		Secrets:         secrets,
+		PlannedAction:   "create",
 	})
 	if err != nil {
 		c.renderGitForm(w, statusForAppError(err), refs, rt, form, friendlyMutationError(err))

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"slices"
@@ -42,10 +43,11 @@ type AppChange struct {
 }
 
 type AppPlanRequest struct {
-	Spec          model.AppSpec     `json:"spec"`
-	SecretHashes  map[string]string `json:"secret_hashes,omitempty"`
-	DeleteSecrets []string          `json:"delete_secrets,omitempty"`
-	NeedsBuilds   bool              `json:"needs_builds,omitempty"`
+	Spec                  model.AppSpec     `json:"spec"`
+	SecretHashes          map[string]string `json:"secret_hashes,omitempty"`
+	DeleteSecrets         []string          `json:"delete_secrets,omitempty"`
+	NeedsBuilds           bool              `json:"needs_builds,omitempty"`
+	PreserveUnusedSecrets bool              `json:"preserve_unused_secrets,omitempty"`
 }
 
 type AppPlanResponse struct {
@@ -73,8 +75,9 @@ type AppApplyRequest struct {
 	ExpectedClusterRevision int64             `json:"expected_cluster_revision"`
 	ExpectedAppRevision     int64             `json:"expected_app_revision"`
 	IdempotencyKey          string            `json:"idempotency_key,omitempty"`
-	Secrets                 map[string]string `json:"secrets,omitempty"`
-	DeleteSecrets           []string          `json:"delete_secrets,omitempty"`
+	Secrets                   map[string]string  `json:"secrets,omitempty"`
+	DeleteSecrets             []string           `json:"delete_secrets,omitempty"`
+	PreserveUnusedSecrets     bool               `json:"preserve_unused_secrets,omitempty"`
 	PlannedDomain             *string            `json:"planned_domain,omitempty"`
 	PlannedStorageBackends    []string           `json:"planned_storage_backends,omitempty"`
 	PlannedArches             []string           `json:"planned_arches,omitempty"`
@@ -403,6 +406,12 @@ func (s *Service) PlanApp(ctx context.Context, req AppPlanRequest) (AppPlanRespo
 		if k == gitCredKey && !deleteSet[k] {
 			continue
 		}
+		if req.PreserveUnusedSecrets {
+			if deleteSet[k] && req.SecretHashes[k] == "" {
+				secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRemoved})
+			}
+			continue
+		}
 		if !referencedSet[k] || (deleteSet[k] && req.SecretHashes[k] == "") {
 			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRemoved})
 		}
@@ -469,6 +478,11 @@ func (s *Service) ApplyApp(ctx context.Context, req AppApplyRequest) (store.Oper
 	}
 	if err := model.CheckName(ref.Name); err != nil {
 		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("name: %w", err)}
+	}
+	switch req.PlannedAction {
+	case "", "create", "update":
+	default:
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("invalid planned_action %q (expected create or update)", req.PlannedAction)}
 	}
 
 	expectedClusterRev := req.ExpectedClusterRevision
@@ -572,7 +586,8 @@ func (s *Service) ApplyApp(ctx context.Context, req AppApplyRequest) (store.Oper
 			}
 		}
 
-		return s.deployAndRecordApp(opCtx, h, info, effectiveSpec, mergedSecrets, req.Source, expectedAppRev, true)
+		preserveUnused := req.PreserveUnusedSecrets || req.Source == model.AppSourceConsole
+		return s.deployAndRecordApp(opCtx, h, info, effectiveSpec, existingSecrets, mergedSecrets, preserveUnused, req.Source, expectedAppRev, true)
 	})
 }
 
@@ -581,7 +596,9 @@ func (s *Service) deployAndRecordApp(
 	h *operations.Handle,
 	info clusterRuntimeInfo,
 	effectiveSpec model.AppSpec,
+	existingSecrets map[string]string,
 	mergedSecrets map[string]string,
+	preserveUnused bool,
 	source model.AppSource,
 	expectedAppRev int64,
 	checkpointCheck bool,
@@ -644,29 +661,69 @@ func (s *Service) deployAndRecordApp(
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "done", Checkpointed: true})
 
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "running"})
-	finalSecrets := make(map[string]string, len(referencedKeys)+1)
-	finalHashes := make(map[string]string, len(referencedKeys)+1)
-	for _, k := range referencedKeys {
-		v := mergedSecrets[k]
-		finalSecrets[k] = v
-		finalHashes[k] = model.SecretValueHash(v)
-	}
-	if effectiveSpec.Git != nil && effectiveSpec.Git.AuthKind != model.GitAuthNone {
-		credKey := cmp.Or(effectiveSpec.Git.AuthSecretKey, model.GitCredentialSecretKey)
-		if v, ok := mergedSecrets[credKey]; ok && v != "" {
-			finalSecrets[credKey] = v
-			finalHashes[credKey] = model.SecretValueHash(v)
+	finalSecrets := make(map[string]string, max(len(referencedKeys), len(mergedSecrets))+1)
+	finalHashes := make(map[string]string, max(len(referencedKeys), len(mergedSecrets))+1)
+	if preserveUnused {
+		for k, v := range mergedSecrets {
+			finalSecrets[k] = v
+			finalHashes[k] = model.SecretValueHash(v)
+		}
+	} else {
+		for _, k := range referencedKeys {
+			v := mergedSecrets[k]
+			finalSecrets[k] = v
+			finalHashes[k] = model.SecretValueHash(v)
+		}
+		if effectiveSpec.Git != nil && effectiveSpec.Git.AuthKind != model.GitAuthNone {
+			credKey := cmp.Or(effectiveSpec.Git.AuthSecretKey, model.GitCredentialSecretKey)
+			if v, ok := mergedSecrets[credKey]; ok && v != "" {
+				finalSecrets[credKey] = v
+				finalHashes[credKey] = model.SecretValueHash(v)
+			}
 		}
 	}
 	if err := s.cluster.PutAppSecrets(opCtx, ref, finalSecrets); err != nil {
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "failed"})
+		var persistErr error
+		if !orchestrator.IsLockLost(opCtx, err) {
+			persistCtx, cancelPersist := lockAwareRollbackContext(opCtx, 5*time.Second)
+			actualSecrets := existingSecrets
+			if liveSecs, lerr := s.cluster.AppSecrets(persistCtx, ref); lerr == nil {
+				actualSecrets = liveSecs
+			}
+			actualHashes := make(map[string]string, len(actualSecrets))
+			for k, v := range actualSecrets {
+				actualHashes[k] = model.SecretValueHash(v)
+			}
+			now := time.Now().UTC()
+			if _, perr := s.store.PutApp(persistCtx, store.AppRecord{
+				Ref:          ref,
+				Spec:         effectiveSpec,
+				SecretHashes: actualHashes,
+				Source:       source,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			}, expectedAppRev); perr != nil {
+				slog.WarnContext(persistCtx, "persisting deployed spec after secret write failure", "app", ref.String(), "err", perr)
+				persistErr = fmt.Errorf("persisting deployed spec after secret write failure: %w", perr)
+			}
+			cancelPersist()
+		}
+		checkpointStatus(opCtx, h, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "failed"})
+		if persistErr != nil {
+			return errors.Join(err, persistErr)
+		}
 		return err
 	}
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "done", Checkpointed: true})
 
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "running"})
+	if orchestrator.IsLockLost(opCtx, nil) {
+		checkpointStatus(opCtx, h, store.OperationStage{Name: "save", Target: ref.String(), Status: "failed"})
+		return orchestrator.ErrLockLost
+	}
+	saveCtx, cancelSave := lockAwareRollbackContext(opCtx, 5*time.Second)
 	now := time.Now().UTC()
-	saved, err := s.store.PutApp(opCtx, store.AppRecord{
+	saved, err := s.store.PutApp(saveCtx, store.AppRecord{
 		Ref:          ref,
 		Spec:         effectiveSpec,
 		SecretHashes: finalHashes,
@@ -674,11 +731,12 @@ func (s *Service) deployAndRecordApp(
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}, expectedAppRev)
+	cancelSave()
 	if err != nil {
-		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "failed"})
+		checkpointStatus(opCtx, h, store.OperationStage{Name: "save", Target: ref.String(), Status: "failed"})
 		return err
 	}
-	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "save", Target: ref.String(), Status: "done", Checkpointed: true})
+	checkpointStatus(opCtx, h, store.OperationStage{Name: "save", Target: ref.String(), Status: "done", Checkpointed: true})
 
 	if len(builtImages) > 0 {
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "tag", Target: ref.String(), Status: "running"})
@@ -829,7 +887,7 @@ func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemove
 			return orchestrator.ErrNoApp
 		}
 		if req.PlannedApp != nil {
-			plannedHadLive := len(req.PlannedApp.Containers) > 0 || len(req.PlannedApp.Cron) > 0 || len(req.PlannedApp.Volumes) > 0 || len(req.PlannedApp.Images) > 0
+			plannedHadLive := len(req.PlannedApp.Containers) > 0 || len(req.PlannedApp.Cron) > 0 || len(req.PlannedApp.Volumes) > 0 || len(req.PlannedApp.Images) > 0 || len(req.PlannedApp.Hosts) > 0 || len(req.PlannedApp.VolumeSpecs) > 0
 			if !hasLiveNow {
 				if plannedHadLive {
 					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
@@ -838,7 +896,9 @@ func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemove
 			} else if !sameSortedStrings(liveNow.Containers, req.PlannedApp.Containers) ||
 				!sameSortedStrings(liveNow.Cron, req.PlannedApp.Cron) ||
 				!sameSortedStrings(liveNow.Volumes, req.PlannedApp.Volumes) ||
-				!sameSortedStrings(liveNow.Images, req.PlannedApp.Images) {
+				!sameSortedStrings(liveNow.Images, req.PlannedApp.Images) ||
+				!sameSortedStrings(liveNow.Hosts, req.PlannedApp.Hosts) ||
+				!sameVolumeSpecs(liveNow.VolumeSpecs, req.PlannedApp.VolumeSpecs) {
 				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "failed"})
 				return fmt.Errorf("app %s changed meanwhile; run again", ref)
 			}

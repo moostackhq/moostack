@@ -1071,4 +1071,125 @@ func TestStreamClusterApplyDomainProbeResilience(t *testing.T) {
 			t.Fatalf("console host = %q, want console.late.example.com", got)
 		}
 	})
+
+	t.Run("successful worker addition and domain change does not report context canceled when domain-ready response lags done event", func(t *testing.T) {
+		c, home := fakeProd(t)
+		c.hosts["root@h1"].public = netip.MustParseAddr("192.0.2.10")
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		c.dns["console.lag.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
+
+		d := prodDir(t, home)
+		if err := d.SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "root@h2"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.SetDomain("lag.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		commitClusterDir(t, home, "add worker and change domain with lagged domain-ready response")
+
+		st, err := c.ensureStateStore(t.Context(), d.Cluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := server.NewServiceWithOptions(c.orch, st, "boot-lag-domain")
+		srv := server.NewWithAuthenticator(svc, nil, staticTokenAuth("tok-lag"))
+		delayed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/domain-ready") {
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, r)
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+				for k, vs := range rec.Header() {
+					w.Header()[k] = vs
+				}
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
+				return
+			}
+			srv.ServeHTTP(w, r)
+		}))
+		t.Cleanup(func() {
+			delayed.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		})
+
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewWithHTTPClient(delayed.URL, "tok-lag", delayed.Client(), nil)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "apply", "-y"}); err != nil {
+			t.Fatalf("combined worker add + domain change failed: %v\n%s", err, out.String())
+		}
+		if got := c.orch.ConsoleHost(); got != "console.lag.example.com" {
+			t.Fatalf("console host = %q, want console.lag.example.com", got)
+		}
+	})
+
+	t.Run("domain-only server apply succeeds when domain-ready response lags done event", func(t *testing.T) {
+		c, home := fakeProd(t)
+		c.hosts["root@h1"].public = netip.MustParseAddr("192.0.2.10")
+		mustRun(t, c, home, "cluster", "node-add", "root@h1")
+		c.dns["console.lagonly.example.com"] = []netip.Addr{c.hosts["root@h1"].public}
+
+		d := prodDir(t, home)
+		if err := d.SetDomain("lagonly.example.com"); err != nil {
+			t.Fatal(err)
+		}
+		commitClusterDir(t, home, "domain-only change with lagged domain-ready response")
+
+		st, err := c.ensureStateStore(t.Context(), d.Cluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := server.NewServiceWithOptions(c.orch, st, "boot-lag-domain-only")
+		srv := server.NewWithAuthenticator(svc, nil, staticTokenAuth("tok-lag-only"))
+		delayed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/domain-ready") {
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, r)
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+				for k, vs := range rec.Header() {
+					w.Header()[k] = vs
+				}
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
+				return
+			}
+			srv.ServeHTTP(w, r)
+		}))
+		t.Cleanup(func() {
+			delayed.Close()
+			svc.Shutdown(context.Background())
+			srv.Wait()
+		})
+
+		var out bytes.Buffer
+		env := fakeEnvFor(c, home, &out)
+		env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+			cl, err := apiclient.NewWithHTTPClient(delayed.URL, "tok-lag-only", delayed.Client(), nil)
+			if err != nil {
+				return nil, func() {}, err
+			}
+			return cl, func() {}, nil
+		}
+		if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "apply", "-y"}); err != nil {
+			t.Fatalf("domain-only server apply failed: %v\n%s", err, out.String())
+		}
+		if got := c.orch.ConsoleHost(); got != "console.lagonly.example.com" {
+			t.Fatalf("console host = %q, want console.lagonly.example.com", got)
+		}
+	})
 }

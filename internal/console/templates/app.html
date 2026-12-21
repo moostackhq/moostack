@@ -29,6 +29,12 @@
 <form method="post" action="{{.RemoveHref}}">
 <input type="hidden" name="cluster_revision" value="{{.ClusterRevision}}">
 <input type="hidden" name="app_revision" value="{{.AppRevision}}">
+{{- if .RemovePlannedApp}}
+<input type="hidden" name="planned_app" value="{{.RemovePlannedApp}}">
+{{- end}}
+{{- if .RemovePlannedPushed}}
+<input type="hidden" name="planned_pushed" value="{{.RemovePlannedPushed}}">
+{{- end}}
 <button type="submit" class="btn btn-error btn-sm w-full">Confirm remove</button>
 </form>
 </div>

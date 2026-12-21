@@ -295,6 +295,53 @@ func TestConsoleGitDeployFormSubmitAndRebuild(t *testing.T) {
 	}
 }
 
+func TestConsoleGitNewAppCannotOverwriteExistingWorkloadWithoutSQLiteRecord(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	orch, st, _, ts, cookie := newGitConsoleServer(t)
+
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "existing"}
+	if err := orch.Deploy(ctx, model.App{
+		Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+		Containers: []model.Container{{Name: "web", Image: "nginx:1.24", Replicas: 1}},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	form := url.Values{
+		"cluster_revision": {"0"},
+		"git_url":          {"https://github.com/acme/existing.git"},
+		"git_ref":          {"main"},
+		"git_mode":         {"railpack"},
+		"project":          {"acme"},
+		"environment":      {"prod"},
+		"name":             {"existing"},
+		"container_name":   {"web"},
+		"port":             {"3000"},
+		"replicas":         {"1"},
+		"route_mode":       {"none"},
+		"route_name":       {"web"},
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/console/apps/new/git", strings.NewReader(form.Encode()))
+	req.AddCookie(cookie)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(readAllClose(t, resp))
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /console/apps/new/git over existing workload = %d, want 409 Conflict\n%s", resp.StatusCode, body)
+	}
+	if _, err := st.GetApp(ctx, ref); err != store.ErrNotFound {
+		t.Fatalf("SQLite record unexpectedly created: err=%v", err)
+	}
+}
+
 func readAllClose(t *testing.T, resp *http.Response) []byte {
 	t.Helper()
 	defer resp.Body.Close()

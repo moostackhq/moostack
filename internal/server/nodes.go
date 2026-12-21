@@ -1043,6 +1043,18 @@ func (s *Service) CompleteNodeJoinWithProgress(ctx context.Context, id, secret s
 	if tok.Status != store.JoinTokenPrepared {
 		return store.NodeRecord{}, fmt.Errorf("%w: join token is in state %s", store.ErrConflict, tok.Status)
 	}
+	now := time.Now().UTC()
+	if !tok.ExpiresAt.After(now) {
+		s.joinOpMu.Lock()
+		replaced, rerr := s.hasActiveReplacementJoinTokenLocked(ctx, tok.ID, tok.NodeName, now)
+		s.joinOpMu.Unlock()
+		if rerr != nil {
+			return store.NodeRecord{}, rerr
+		}
+		if replaced {
+			return store.NodeRecord{}, fmt.Errorf("%w: join token for %s is expired and superseded", store.ErrConflict, tok.NodeName)
+		}
+	}
 	node := nodeFromJoinToken(tok)
 	if err := s.cluster.WaitNodeReady(ctx, node, onProgress); err != nil {
 		if ctx.Err() != nil {
@@ -1097,6 +1109,32 @@ func (s *Service) finalizeJoinedNodeLocked(ctx context.Context, tok store.JoinTo
 	}
 	tok = cur
 
+	now := time.Now().UTC()
+	if !tok.ExpiresAt.After(now) {
+		replaced, rerr := s.hasActiveReplacementJoinTokenLocked(ctx, tok.ID, tok.NodeName, now)
+		if rerr != nil {
+			return store.NodeRecord{}, rerr
+		}
+		if replaced {
+			return store.NodeRecord{}, fmt.Errorf("%w: join token for %s is expired and superseded", store.ErrConflict, tok.NodeName)
+		}
+	}
+
+	if existing, gerr := s.store.GetNode(ctx, node.Name); gerr == nil {
+		if existing.ControlPlane ||
+			existing.Status != store.NodeStatusActive ||
+			existing.PrivateAddress != tok.PrivateAddress ||
+			existing.PublicAddress != tok.PublicAddress ||
+			existing.Interface != tok.Interface ||
+			existing.Architecture != tok.Architecture ||
+			existing.Target != tok.Target ||
+			existing.HostKey != tok.HostKey {
+			return store.NodeRecord{}, fmt.Errorf("%w: node %s is already registered", store.ErrConflict, node.Name)
+		}
+	} else if !errors.Is(gerr, store.ErrNotFound) {
+		return store.NodeRecord{}, gerr
+	}
+
 	if err := s.cluster.DeleteJoinToken(ctx, tok.BootstrapTokenID); err != nil {
 		slog.ErrorContext(ctx, "revoking bootstrap token after node join", "id", tok.BootstrapTokenID, "err", err)
 	}
@@ -1109,7 +1147,7 @@ func (s *Service) finalizeJoinedNodeLocked(ctx context.Context, tok store.JoinTo
 		return store.NodeRecord{}, fmt.Errorf("reconciling node isolation for %s: %w", node.Name, err)
 	}
 
-	now := time.Now().UTC()
+	now = time.Now().UTC()
 	rec := store.NodeRecord{
 		Name:           node.Name,
 		ControlPlane:   false,
@@ -1173,8 +1211,27 @@ func (s *Service) rollbackJoinToken(ctx context.Context, tok store.JoinTokenReco
 	return s.rollbackJoinTokenLocked(ctx, tok, reason, status)
 }
 
+func (s *Service) hasActiveReplacementJoinTokenLocked(ctx context.Context, selfID, nodeName string, now time.Time) (bool, error) {
+	if nodeName == "" {
+		return false, nil
+	}
+	tokens, err := s.store.ListJoinTokens(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, other := range tokens {
+		if other.ID != selfID && !other.Status.Terminal() && other.ExpiresAt.After(now) && other.NodeName == nodeName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *Service) rollbackJoinTokenLocked(ctx context.Context, tok store.JoinTokenRecord, reason string, status store.JoinTokenStatus) error {
 	cur, err := s.store.GetJoinToken(ctx, tok.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
 	if err == nil {
 		if cur.Status.Terminal() {
 			return nil
@@ -1188,6 +1245,44 @@ func (s *Service) rollbackJoinTokenLocked(ctx context.Context, tok store.JoinTok
 	}
 	wasPrepared := tok.Status == store.JoinTokenPrepared && tok.NodeName != ""
 	now := time.Now().UTC()
+
+	var (
+		deleteNode  bool
+		excludeName string
+	)
+	if wasPrepared {
+		_, nodeErr := s.store.GetNode(ctx, tok.NodeName)
+		if nodeErr != nil && !errors.Is(nodeErr, store.ErrNotFound) {
+			return nodeErr
+		}
+		if errors.Is(nodeErr, store.ErrNotFound) {
+			replaced, lerr := s.hasActiveReplacementJoinTokenLocked(ctx, tok.ID, tok.NodeName, now)
+			if lerr != nil {
+				return lerr
+			}
+			if !replaced {
+				liveNodes, nerr := s.cluster.Nodes(ctx)
+				if nerr != nil {
+					return nerr
+				}
+				var matched *model.NodeState
+				for i := range liveNodes {
+					if liveNodes[i].Name == tok.NodeName {
+						matched = &liveNodes[i]
+						break
+					}
+				}
+				switch {
+				case matched == nil:
+					excludeName = tok.NodeName
+				case liveNodeBelongsToJoinToken(*matched, tok):
+					deleteNode = true
+					excludeName = tok.NodeName
+				}
+			}
+		}
+	}
+
 	tok.Status = status
 	tok.Error = reason
 	if status == store.JoinTokenRevoked {
@@ -1198,12 +1293,23 @@ func (s *Service) rollbackJoinTokenLocked(ctx context.Context, tok store.JoinTok
 		return err
 	}
 	if wasPrepared {
-		if _, err := s.store.GetNode(ctx, tok.NodeName); errors.Is(err, store.ErrNotFound) {
+		if deleteNode {
 			_ = s.cluster.DeleteNode(ctx, tok.NodeName, nil)
-			_ = s.reconcilePendingNodeIsolationLocked(ctx, nil, tok.NodeName)
 		}
+		_ = s.reconcilePendingNodeIsolationLocked(ctx, nil, excludeName)
 	}
 	return nil
+}
+
+func liveNodeBelongsToJoinToken(ln model.NodeState, tok store.JoinTokenRecord) bool {
+	if ln.ControlPlane {
+		return false
+	}
+	want := nodeFromJoinToken(tok)
+	if !want.PrivateAddress.IsValid() || strings.TrimSpace(ln.Address) == "" {
+		return false
+	}
+	return liveNodeMatchesExpectedAddresses(ln, want)
 }
 
 func nodeFromJoinToken(tok store.JoinTokenRecord) model.Node {
@@ -1249,15 +1355,29 @@ func (s *Service) ReconcileJoinTokens(ctx context.Context) error {
 		}
 	}
 	now := time.Now().UTC()
+	activeByName := make(map[string]string, len(active))
+	for _, tok := range active {
+		if tok.NodeName != "" && tok.ExpiresAt.After(now) {
+			activeByName[tok.NodeName] = tok.ID
+		}
+	}
 	for _, tok := range active {
 		if nodesErr == nil && tok.Status == store.JoinTokenPrepared && tok.NodeName != "" {
-			if ln, ok := liveByName[tok.NodeName]; ok && ln.Readiness == model.NodeReady {
-				node := nodeFromJoinToken(tok)
-				if liveNodeMatchesExpectedAddresses(ln, node) {
-					if _, ferr := s.finalizeJoinedNode(ctx, tok, node); ferr != nil {
-						slog.WarnContext(ctx, "auto-finalizing joined node", "node", tok.NodeName, "err", ferr)
+			superseded := !tok.ExpiresAt.After(now) && activeByName[tok.NodeName] != "" && activeByName[tok.NodeName] != tok.ID
+			if !superseded && !tok.ExpiresAt.After(now) {
+				if _, gerr := s.store.GetNode(ctx, tok.NodeName); gerr == nil {
+					superseded = true
+				}
+			}
+			if !superseded {
+				if ln, ok := liveByName[tok.NodeName]; ok && ln.Readiness == model.NodeReady {
+					node := nodeFromJoinToken(tok)
+					if liveNodeMatchesExpectedAddresses(ln, node) {
+						if _, ferr := s.finalizeJoinedNode(ctx, tok, node); ferr != nil {
+							slog.WarnContext(ctx, "auto-finalizing joined node", "node", tok.NodeName, "err", ferr)
+						}
+						continue
 					}
-					continue
 				}
 			}
 		}

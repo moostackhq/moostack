@@ -16,6 +16,7 @@ import (
 	"github.com/moostackhq/moostack/internal/builder"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/operations"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/store"
 )
@@ -31,6 +32,8 @@ type GitDeployRequest struct {
 	IdempotencyKey          string              `json:"idempotency_key,omitempty"`
 	Secrets                 map[string]string   `json:"secrets,omitempty"`
 	DeleteSecrets           []string            `json:"delete_secrets,omitempty"`
+	PreserveUnusedSecrets   bool                `json:"preserve_unused_secrets,omitempty"`
+	PlannedAction           string              `json:"planned_action,omitempty"`
 }
 
 type RebuildAppRequest struct {
@@ -69,6 +72,11 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 	}
 	if !source.Valid() {
 		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("invalid app source %q (expected cli or console)", source)}
+	}
+	switch req.PlannedAction {
+	case "", "create", "update":
+	default:
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("invalid planned_action %q (expected create or update)", req.PlannedAction)}
 	}
 
 	gitSpec := req.Git
@@ -125,6 +133,32 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 			stageTarget = targetRef.String()
 		}
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "running"})
+
+		if req.PlannedAction != "" && preRefPtr != nil {
+			hasStored := false
+			if _, serr := s.store.GetApp(opCtx, *preRefPtr); serr == nil {
+				hasStored = true
+			} else if !errors.Is(serr, store.ErrNotFound) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+				return serr
+			}
+			hasLive := false
+			if _, lerr := s.cluster.App(opCtx, *preRefPtr); lerr == nil {
+				hasLive = true
+			} else if !errors.Is(lerr, orchestrator.ErrNoApp) {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+				return lerr
+			}
+			existsNow := hasStored || hasLive
+			if req.PlannedAction == "create" && existsNow {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+				return fmt.Errorf("app %s already exists", *preRefPtr)
+			}
+			if req.PlannedAction == "update" && !existsNow {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "failed"})
+				return fmt.Errorf("app %s does not exist", *preRefPtr)
+			}
+		}
 
 		info, err := s.readClusterRuntime(opCtx)
 		if err != nil {
@@ -297,7 +331,34 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 		}
 
 		expectedAppRev := int64(0)
-		if req.ExpectedAppRevision != nil {
+		if req.PlannedAction != "" {
+			hasStored := false
+			var existingRec store.AppRecord
+			if rec, gerr := s.store.GetApp(opCtx, ref); gerr == nil {
+				hasStored = true
+				existingRec = rec
+			} else if !errors.Is(gerr, store.ErrNotFound) {
+				return gerr
+			}
+			hasLive := false
+			if _, lerr := s.cluster.App(opCtx, ref); lerr == nil {
+				hasLive = true
+			} else if !errors.Is(lerr, orchestrator.ErrNoApp) {
+				return lerr
+			}
+			existsNow := hasStored || hasLive
+			if req.PlannedAction == "create" && existsNow {
+				return fmt.Errorf("app %s already exists", ref)
+			}
+			if req.PlannedAction == "update" && !existsNow {
+				return fmt.Errorf("app %s does not exist", ref)
+			}
+			if req.ExpectedAppRevision != nil {
+				expectedAppRev = *req.ExpectedAppRevision
+			} else if hasStored {
+				expectedAppRev = existingRec.Revision
+			}
+		} else if req.ExpectedAppRevision != nil {
 			expectedAppRev = *req.ExpectedAppRevision
 		} else if existingRec, gerr := s.store.GetApp(opCtx, ref); gerr == nil {
 			expectedAppRev = existingRec.Revision
@@ -322,7 +383,8 @@ func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Op
 			return err
 		}
 
-		return s.deployAndRecordApp(opCtx, h, info, effectiveSpec, mergedSecrets, source, expectedAppRev, false)
+		preserveUnused := req.PreserveUnusedSecrets || source == model.AppSourceConsole
+		return s.deployAndRecordApp(opCtx, h, info, effectiveSpec, existingSecrets, mergedSecrets, preserveUnused, source, expectedAppRev, false)
 	})
 }
 

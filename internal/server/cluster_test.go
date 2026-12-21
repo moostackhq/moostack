@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1376,6 +1377,195 @@ func FuzzClusterPlanAPI(f *testing.F) {
 		resp.Body.Close()
 		if resp.StatusCode >= 500 {
 			t.Fatalf("POST /api/v1/cluster/plan returned %d for payload %q", resp.StatusCode, string(body))
+		}
+	})
+}
+
+func TestClusterLockHoldBlocksMutationsAndReleasesCleanly(t *testing.T) {
+	t.Parallel()
+	_, st, ts, tok := newClusterTestServer(t)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		token  string
+		want   int
+	}{
+		{http.MethodPost, "/api/v1/cluster/lock", `{}`, "", http.StatusUnauthorized},
+		{http.MethodDelete, "/api/v1/cluster/lock/abc", "", "", http.StatusUnauthorized},
+		{http.MethodPost, "/api/v1/cluster/lock", `{"kind":"bad.kind"}`, tok, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/cluster/lock", `{"unknown":true}`, tok, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/cluster/lock", `{"kind":"cluster.remove"} trailing`, tok, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/cluster/lock", `{"kind":"cluster.remove"}` + strings.Repeat(" ", 70<<10), tok, http.StatusRequestEntityTooLarge},
+		{http.MethodDelete, "/api/v1/cluster/lock/nonexistent", "", tok, http.StatusNotFound},
+		{http.MethodDelete, "/api/v1/cluster/lock/%20%20", "", tok, http.StatusBadRequest},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, ts.URL+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s %s = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
+	}
+
+	lockCtx, cancelLock := context.WithCancel(t.Context())
+	defer cancelLock()
+	req, err := http.NewRequestWithContext(lockCtx, http.MethodPost, ts.URL+"/api/v1/cluster/lock", strings.NewReader(`{"kind":"cluster.remove"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/cluster/lock = %d, want 200", resp.StatusCode)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	var holdID string
+	for sc.Scan() {
+		line := sc.Text()
+		if v, ok := strings.CutPrefix(line, "data: "); ok {
+			var p struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal([]byte(v), &p) == nil {
+				holdID = p.ID
+			}
+		}
+		if line == "" && holdID != "" {
+			break
+		}
+	}
+	if holdID == "" {
+		t.Fatal("did not receive acquired hold id from /api/v1/cluster/lock")
+	}
+
+	cur, err := st.GetClusterState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errResp server.APIError
+	code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/apply", server.ClusterApplyRequest{
+		Spec:                    server.ClusterDesiredSpec{Ref: cur.Ref, Engine: cur.Engine, Domain: "blocked.example.com"},
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: cur.Revision,
+	}, &errResp)
+	if code != http.StatusConflict || errResp.Code != "lock_held" {
+		t.Fatalf("ApplyCluster while lock held = (%d, %+v), want (409, lock_held)", code, errResp)
+	}
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/lock", server.ClusterLockRequest{Kind: "cluster.lock"}, &errResp); code != http.StatusConflict || errResp.Code != "lock_held" {
+		t.Fatalf("second POST /api/v1/cluster/lock while lock held = (%d, %+v), want (409, lock_held)", code, errResp)
+	}
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/bootstrap", server.BootstrapClusterRequest{CheckLockOnly: true}, &errResp); code != http.StatusConflict || errResp.Code != "lock_held" {
+		t.Fatalf("BootstrapCluster(CheckLockOnly) while lock held = (%d, %+v), want (409, lock_held)", code, errResp)
+	}
+
+	if code := apiJSON(t, ts, tok, http.MethodDelete, "/api/v1/cluster/lock/"+holdID, nil, nil); code != http.StatusNoContent {
+		t.Fatalf("DELETE /api/v1/cluster/lock/%s = %d, want 204", holdID, code)
+	}
+	if _, err := st.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("operation lock still held after DELETE: err=%v", err)
+	}
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/bootstrap", server.BootstrapClusterRequest{CheckLockOnly: true}, nil); code != http.StatusNoContent {
+		t.Fatalf("BootstrapCluster after lock release = %d, want 204", code)
+	}
+
+	dropCtx, cancelDrop := context.WithCancel(t.Context())
+	req2, _ := http.NewRequestWithContext(dropCtx, http.MethodPost, ts.URL+"/api/v1/cluster/lock", nil)
+	req2.Header.Set("Authorization", "Bearer "+tok)
+	resp2, err := ts.Client().Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		resp2.Body.Close()
+		cancelDrop()
+		t.Fatalf("empty-body POST /api/v1/cluster/lock = %d, want 200", resp2.StatusCode)
+	}
+	sc2 := bufio.NewScanner(resp2.Body)
+	for sc2.Scan() {
+		if sc2.Text() == "" {
+			break
+		}
+	}
+	cancelDrop()
+	resp2.Body.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := st.GetOperationLock(t.Context()); errors.Is(err, store.ErrNotFound) {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("operation lock was not released after abrupt client disconnect")
+}
+
+func FuzzClusterLockAPI(f *testing.F) {
+	f.Add([]byte(`{"kind":"cluster.remove"}`), "missing")
+	f.Add([]byte(`{"kind":"cluster.remove"} extra`), "bad id")
+	f.Add([]byte(`{`), "op_123")
+	f.Add([]byte(``), " ")
+
+	_, _, ts, tok := newClusterTestServer(f)
+	f.Fuzz(func(t *testing.T, body []byte, id string) {
+		if strings.ContainsAny(id, "/\\?#\r\n") {
+			return
+		}
+		if len(body) == 0 || body[0] == '{' {
+			var probe map[string]any
+			if json.Unmarshal(body, &probe) == nil {
+				if k, ok := probe["kind"].(string); !ok || k == "" || k == "cluster.lock" || k == "cluster.remove" {
+					if len(probe) <= 1 {
+						return
+					}
+				}
+			}
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/cluster/lock", strings.NewReader(string(body)))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			t.Fatalf("POST /api/v1/cluster/lock returned %d for body=%q", resp.StatusCode, string(body))
+		}
+
+		delReq, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, ts.URL+"/api/v1/cluster/lock/"+url.PathEscape(id), nil)
+		if err != nil {
+			return
+		}
+		delReq.Header.Set("Authorization", "Bearer "+tok)
+		delRes, err := ts.Client().Do(delReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delRes.Body.Close()
+		if delRes.StatusCode >= 500 {
+			t.Fatalf("DELETE /api/v1/cluster/lock/%q returned %d", id, delRes.StatusCode)
 		}
 	})
 }

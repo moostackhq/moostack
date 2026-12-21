@@ -88,6 +88,12 @@ type domainProbeOutcome struct {
 	errMsg string
 }
 
+type clusterLockHold struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
+}
+
 // Service operates apps, reads cluster state, streams app logs and exec
 // sessions, and manages cluster metadata.
 type Service struct {
@@ -104,6 +110,8 @@ type Service struct {
 	domainWaitsMu      sync.Mutex
 	domainWaits        map[string]chan domainProbeOutcome
 	domainProbeTimeout time.Duration
+	clusterLocksMu     sync.Mutex
+	clusterLocks       map[string]*clusterLockHold
 }
 
 var _ orchestrator.Reader = (*Service)(nil)

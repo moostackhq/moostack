@@ -829,9 +829,11 @@ func streamClusterApplyOperation(
 		opErr        error
 		reportErr    error
 
-		probeStarted bool
-		probeDone    bool
-		probeWG      sync.WaitGroup
+		probeStarted  bool
+		probeReported bool
+		probeDone     bool
+		opDone        bool
+		probeWG       sync.WaitGroup
 		probeCancel  context.CancelCauseFunc
 	)
 
@@ -1006,6 +1008,13 @@ func streamClusterApplyOperation(
 								if werr == nil && ctx.Err() != nil {
 									werr = context.Cause(ctx)
 								}
+								uiMu.Lock()
+								if probeReported || probeDone {
+									uiMu.Unlock()
+									return
+								}
+								probeReported = true
+								uiMu.Unlock()
 								req := server.DomainReadyRequest{Ready: werr == nil}
 								if werr != nil {
 									req.Error = werr.Error()
@@ -1013,16 +1022,19 @@ func streamClusterApplyOperation(
 								repCtx, repCancel := context.WithTimeout(streamCtx, 15*time.Second)
 								rerr := reportDomainReadyWithRetry(repCtx, client, opID, req)
 								repCancel()
+								uiMu.Lock()
+								probeDone = true
 								if rerr != nil {
-									uiMu.Lock()
-									if reportErr == nil {
+									if !opDone && reportErr == nil {
 										reportErr = rerr
 									}
 									uiMu.Unlock()
 									if cancelStream != nil {
 										cancelStream()
 									}
+									return
 								}
+								uiMu.Unlock()
 							}(waitStep)
 						}
 					case "domain_default_hosts":
@@ -1096,6 +1108,7 @@ func streamClusterApplyOperation(
 
 		case "done":
 			uiMu.Lock()
+			opDone = true
 			probeDone = true
 			if probeCancel != nil {
 				probeCancel(errProbeDetached)
@@ -1138,10 +1151,27 @@ func streamClusterApplyOperation(
 		}
 		return nil
 	})
+	if cancelStream != nil {
+		cancelStream()
+	}
+	uiMu.Lock()
+	pc := probeCancel
+	uiMu.Unlock()
+	if pc != nil {
+		pc(errProbeDetached)
+	}
+	probeWG.Wait()
+	if watchDone != nil {
+		<-watchDone
+	}
 	uiMu.Lock()
 	repErr := reportErr
 	curOpErr := opErr
+	completed := opDone
 	uiMu.Unlock()
+	if completed && curOpErr == nil {
+		return nil
+	}
 	if err != nil {
 		if curOpErr != nil {
 			if ctx.Err() != nil {
@@ -1153,14 +1183,17 @@ func streamClusterApplyOperation(
 			}
 			return curOpErr
 		}
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
 		if repErr != nil {
 			uiMu.Lock()
 			opErr = repErr
 			uiMu.Unlock()
+			if ctx.Err() != nil {
+				return errors.Join(context.Cause(ctx), repErr)
+			}
 			return repErr
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 		uiMu.Lock()
 		opErr = err

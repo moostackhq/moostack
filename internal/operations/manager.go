@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -275,10 +276,16 @@ func (m *Manager) RunSyncRequest(ctx context.Context, req StartRequest, fn func(
 		finalErr = runErr.Error()
 	}
 
-	finishCtx, cancelFinish := context.WithTimeout(context.Background(), finishStoreTimeout)
-	defer cancelFinish()
-	_ = m.store.FinishOperation(finishCtx, res.Operation.ID, m.bootID, finalStatus, finalErr, nil, m.now())
+	finishErr := m.finishOperation(res.Operation.ID, finalStatus, finalErr, nil)
 	m.broadcast(res.Operation.ID)
+	if finishErr != nil && !(errors.Is(finishErr, store.ErrOperationNotRunning) && orchestrator.IsLockLost(runCtx, runErr)) {
+		slog.Error("finalizing synchronous operation", "id", res.Operation.ID, "kind", req.Kind, "err", finishErr)
+		wrapped := fmt.Errorf("finalizing operation %s: %w", res.Operation.ID, finishErr)
+		if runErr == nil {
+			return wrapped
+		}
+		return errors.Join(runErr, wrapped)
+	}
 	return runErr
 }
 
@@ -340,12 +347,44 @@ func (m *Manager) runOperation(op store.Operation, lock store.OperationLock, fn 
 		finalErr = runErr.Error()
 	}
 
+	stages := handle.snapshotStages()
+	if finishErr := m.finishOperation(op.ID, finalStatus, finalErr, stages); finishErr != nil && !(errors.Is(finishErr, store.ErrOperationNotRunning) && orchestrator.IsLockLost(opCtx, runErr)) {
+		slog.Error("finalizing operation", "id", op.ID, "kind", op.Kind, "err", finishErr)
+	}
+	m.broadcast(op.ID)
+}
+
+func (m *Manager) finishOperation(id string, status store.OperationStatus, opErr string, stages []store.OperationStage) error {
 	finishCtx, cancelFinish := context.WithTimeout(context.Background(), finishStoreTimeout)
 	defer cancelFinish()
 
-	stages := handle.snapshotStages()
-	_ = m.store.FinishOperation(finishCtx, op.ID, m.bootID, finalStatus, finalErr, stages, m.now())
-	m.broadcast(op.ID)
+	backoffs := []time.Duration{
+		25 * time.Millisecond,
+		75 * time.Millisecond,
+		200 * time.Millisecond,
+	}
+	var err error
+	for attempt := 0; ; attempt++ {
+		err = m.store.FinishOperation(finishCtx, id, m.bootID, status, opErr, stages, m.now())
+		if err == nil || errors.Is(err, store.ErrOperationNotRunning) || errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if attempt >= len(backoffs) || finishCtx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(backoffs[attempt])
+		select {
+		case <-finishCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+			continue
+		}
+		break
+	}
+	relCtx, cancelRel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelRel()
+	_ = m.store.ReleaseOperationLock(relCtx, id, m.bootID)
+	return err
 }
 
 func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, stop <-chan struct{}, loseLock func()) {

@@ -1953,6 +1953,74 @@ func buildExportedCluster(base clusterBaseline) clusterdir.Cluster {
 	}
 }
 
+type ClusterLockRequest struct {
+	Kind string `json:"kind,omitempty"`
+}
+
+func (s *Service) HoldClusterLock(ctx context.Context, kind string, hold func(holdCtx context.Context, holdID string) error) error {
+	if s.store == nil || s.ops == nil {
+		return ErrStoreUnavailable
+	}
+	if hold == nil {
+		return errors.New("cluster lock hold callback is required")
+	}
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		kind = "cluster.lock"
+	}
+	switch kind {
+	case "cluster.lock", "cluster.remove":
+	default:
+		return clusterValidationError{err: fmt.Errorf("unsupported cluster lock kind %q", kind)}
+	}
+	holdID, err := randomSecretHex(8)
+	if err != nil {
+		return err
+	}
+	entry := &clusterLockHold{done: make(chan struct{})}
+	var runErr error
+	defer func() {
+		entry.err = runErr
+		s.clusterLocksMu.Lock()
+		delete(s.clusterLocks, holdID)
+		s.clusterLocksMu.Unlock()
+		close(entry.done)
+	}()
+	runErr = s.ops.RunSync(ctx, kind, func(opCtx context.Context) error {
+		holdCtx, cancelHold := context.WithCancel(opCtx)
+		defer cancelHold()
+		s.clusterLocksMu.Lock()
+		if s.clusterLocks == nil {
+			s.clusterLocks = map[string]*clusterLockHold{}
+		}
+		entry.cancel = cancelHold
+		s.clusterLocks[holdID] = entry
+		s.clusterLocksMu.Unlock()
+		return hold(holdCtx, holdID)
+	})
+	return runErr
+}
+
+func (s *Service) ReleaseClusterLock(ctx context.Context, holdID string) error {
+	holdID = strings.TrimSpace(holdID)
+	if holdID == "" {
+		return store.ErrNotFound
+	}
+	s.clusterLocksMu.Lock()
+	h, ok := s.clusterLocks[holdID]
+	s.clusterLocksMu.Unlock()
+	if !ok {
+		return store.ErrNotFound
+	}
+	h.cancel()
+	select {
+	case <-h.done:
+		return h.err
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
 type BootstrapNode struct {
 	Name           string `json:"name"`
 	Target         string `json:"target,omitempty"`

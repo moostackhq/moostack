@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/store"
 )
 
@@ -34,6 +36,7 @@ type appFormValues struct {
 	Env             string
 	RouteMode       string // "none", "default", "custom"
 	RouteName       string
+	OrigRouteName   string
 	RouteHost       string
 	VolumeName      string
 	VolumePath      string
@@ -164,16 +167,20 @@ func (c *Console) handleAppNew(w http.ResponseWriter, r *http.Request) {
 	for k, v := range secrets {
 		hashes[k] = model.SecretValueHash(v)
 	}
-	_, _, missing, err := c.apps.PlanApp(ctx, spec, hashes, nil)
+	plan, err := c.apps.PlanApp(ctx, spec, hashes, nil)
 	if err != nil {
 		c.renderAppForm(w, http.StatusUnprocessableEntity, refs, rt, form, false, "/console/apps/new", "/console/", nil, err.Error())
 		return
 	}
-	if len(missing) > 0 {
-		c.renderAppForm(w, http.StatusUnprocessableEntity, refs, rt, form, false, "/console/apps/new", "/console/", nil, "Missing secret values for: "+strings.Join(missing, ", "))
+	if plan.Action != "create" {
+		c.renderAppForm(w, http.StatusConflict, refs, rt, form, false, "/console/apps/new", "/console/", nil, fmt.Sprintf("App %s already exists on this cluster.", spec.Ref()))
 		return
 	}
-	op, err := c.apps.ApplyApp(ctx, spec, form.ClusterRevision, form.AppRevision, secrets, nil)
+	if len(plan.MissingSecrets) > 0 {
+		c.renderAppForm(w, http.StatusUnprocessableEntity, refs, rt, form, false, "/console/apps/new", "/console/", nil, "Missing secret values for: "+strings.Join(plan.MissingSecrets, ", "))
+		return
+	}
+	op, err := c.apps.ApplyApp(ctx, spec, form.ClusterRevision, form.AppRevision, secrets, nil, "create")
 	if err != nil {
 		c.renderAppForm(w, statusForAppError(err), refs, rt, form, false, "/console/apps/new", "/console/", nil, friendlyMutationError(err))
 		return
@@ -261,16 +268,16 @@ func (c *Console) handleAppEdit(w http.ResponseWriter, r *http.Request) {
 	for k, v := range secrets {
 		hashes[k] = model.SecretValueHash(v)
 	}
-	_, _, missing, err := c.apps.PlanApp(ctx, spec, hashes, nil)
+	plan, err := c.apps.PlanApp(ctx, spec, hashes, nil)
 	if err != nil {
 		c.renderAppForm(w, http.StatusUnprocessableEntity, refs, rt, form, true, base+"/edit", base, secretKeys, err.Error())
 		return
 	}
-	if len(missing) > 0 {
-		c.renderAppForm(w, http.StatusUnprocessableEntity, refs, rt, form, true, base+"/edit", base, secretKeys, "Missing secret values for: "+strings.Join(missing, ", ")+" (add them on the Secrets page first).")
+	if len(plan.MissingSecrets) > 0 {
+		c.renderAppForm(w, http.StatusUnprocessableEntity, refs, rt, form, true, base+"/edit", base, secretKeys, "Missing secret values for: "+strings.Join(plan.MissingSecrets, ", ")+" (add them on the Secrets page first).")
 		return
 	}
-	op, err := c.apps.ApplyApp(ctx, spec, form.ClusterRevision, form.AppRevision, secrets, nil)
+	op, err := c.apps.ApplyApp(ctx, spec, form.ClusterRevision, form.AppRevision, secrets, nil, "update")
 	if err != nil {
 		c.renderAppForm(w, statusForAppError(err), refs, rt, form, true, base+"/edit", base, secretKeys, friendlyMutationError(err))
 		return
@@ -367,7 +374,7 @@ func (c *Console) handleAppSecrets(w http.ResponseWriter, r *http.Request) {
 		}
 		secrets = map[string]string{key: val}
 		isGitCred := key == model.GitCredentialSecretKey || (spec.Git != nil && spec.Git.AuthSecretKey != "" && key == spec.Git.AuthSecretKey)
-		if !isGitCred && !specReferencesSecret(spec, key) {
+		if !knownKey && !isGitCred && !specReferencesSecret(spec, key) {
 			target := strings.TrimSpace(r.FormValue("container"))
 			if len(spec.Containers) > 0 {
 				idx := 0
@@ -396,7 +403,7 @@ func (c *Console) handleAppSecrets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	op, err := c.apps.ApplyApp(ctx, spec, clusterRev, appRev, secrets, deleteSecrets)
+	op, err := c.apps.ApplyApp(ctx, spec, clusterRev, appRev, secrets, deleteSecrets, "update")
 	if err != nil {
 		c.renderAppSecrets(w, statusForAppError(err), refs, rt, rec, friendlyMutationError(err))
 		return
@@ -464,7 +471,79 @@ func (c *Console) handleAppRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	op, err := c.apps.RemoveApp(ctx, ref, clusterRev, appRev)
+	var (
+		plannedApp       *model.AppState
+		plannedPushed    []registry.Pushed
+		hasPlannedPushed bool
+	)
+	rawApp := strings.TrimSpace(r.FormValue("planned_app"))
+	if rawApp == "" && appRev == 0 {
+		_, refs, _ := c.readProjects(ctx)
+		renderProblem(w, http.StatusBadRequest, shell{
+			Title:   "Invalid request",
+			Drawer:  buildDrawer(refs, ref.Project, ref.Environment),
+			Problem: "Missing planned_app snapshot.",
+		})
+		return
+	}
+	if rawApp != "" {
+		if rawApp == "null" {
+			_, refs, _ := c.readProjects(ctx)
+			renderProblem(w, http.StatusBadRequest, shell{
+				Title:   "Invalid request",
+				Drawer:  buildDrawer(refs, ref.Project, ref.Environment),
+				Problem: "Invalid planned_app snapshot.",
+			})
+			return
+		}
+		var parsed model.AppState
+		if err := decodeStrictJSON(rawApp, &parsed); err != nil {
+			_, refs, _ := c.readProjects(ctx)
+			renderProblem(w, http.StatusBadRequest, shell{
+				Title:   "Invalid request",
+				Drawer:  buildDrawer(refs, ref.Project, ref.Environment),
+				Problem: "Invalid planned_app snapshot.",
+			})
+			return
+		}
+		if (parsed.Project != "" && parsed.Project != ref.Project) ||
+			(parsed.Environment != "" && parsed.Environment != ref.Environment) ||
+			(parsed.Name != "" && parsed.Name != ref.Name) {
+			_, refs, _ := c.readProjects(ctx)
+			renderProblem(w, http.StatusBadRequest, shell{
+				Title:   "Invalid request",
+				Drawer:  buildDrawer(refs, ref.Project, ref.Environment),
+				Problem: "planned_app snapshot does not match target app.",
+			})
+			return
+		}
+		plannedApp = &parsed
+	}
+	if rawPushed := strings.TrimSpace(r.FormValue("planned_pushed")); rawPushed != "" {
+		if rawPushed == "null" {
+			_, refs, _ := c.readProjects(ctx)
+			renderProblem(w, http.StatusBadRequest, shell{
+				Title:   "Invalid request",
+				Drawer:  buildDrawer(refs, ref.Project, ref.Environment),
+				Problem: "Invalid planned_pushed snapshot.",
+			})
+			return
+		}
+		var parsed []registry.Pushed
+		if err := decodeStrictJSON(rawPushed, &parsed); err != nil {
+			_, refs, _ := c.readProjects(ctx)
+			renderProblem(w, http.StatusBadRequest, shell{
+				Title:   "Invalid request",
+				Drawer:  buildDrawer(refs, ref.Project, ref.Environment),
+				Problem: "Invalid planned_pushed snapshot.",
+			})
+			return
+		}
+		plannedPushed = parsed
+		hasPlannedPushed = true
+	}
+
+	op, err := c.apps.RemoveApp(ctx, ref, clusterRev, appRev, plannedApp, plannedPushed, hasPlannedPushed)
 	if err != nil {
 		_, refs, _ := c.readProjects(ctx)
 		renderProblem(w, statusForAppError(err), shell{
@@ -631,6 +710,19 @@ func (c *Console) renderAppSecrets(w http.ResponseWriter, code int, refs []model
 	})
 }
 
+func decodeStrictJSON(raw string, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra struct{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 func formParseStatus(err error) int {
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {
@@ -670,6 +762,7 @@ func parseAppFormValues(r *http.Request, fixedRef *model.AppRef) (appFormValues,
 		Env:             r.FormValue("env"),
 		RouteMode:       cmp.Or(strings.TrimSpace(r.FormValue("route_mode")), "none"),
 		RouteName:       cmp.Or(strings.TrimSpace(r.FormValue("route_name")), "web"),
+		OrigRouteName:   strings.TrimSpace(r.FormValue("orig_route_name")),
 		RouteHost:       strings.TrimSpace(r.FormValue("route_host")),
 		VolumeName:      strings.TrimSpace(r.FormValue("volume_name")),
 		VolumePath:      strings.TrimSpace(r.FormValue("volume_path")),
@@ -738,6 +831,7 @@ func formValuesFromSpec(spec model.AppSpec, clusterRev, appRev int64) appFormVal
 	if len(spec.Routes) > 0 {
 		rt := spec.Routes[0]
 		v.RouteName = rt.Name
+		v.OrigRouteName = rt.Name
 		if rt.DefaultHost {
 			v.RouteMode = "default"
 		} else if rt.Host != "" {
@@ -902,25 +996,52 @@ func buildAppSpecFromForm(form appFormValues, pullPassword, rawSecrets string, e
 		spec.Cron = slices.Clone(existing.Cron)
 		if len(existing.Routes) > 0 {
 			if len(routes) == 1 {
-				matchedIdx := -1
-				for i, er := range existing.Routes {
-					if er.Name == routes[0].Name {
-						matchedIdx = i
-						break
+				srcIdx := -1
+				if form.OrigRouteName != "" {
+					for i, er := range existing.Routes {
+						if er.Name == form.OrigRouteName {
+							srcIdx = i
+							break
+						}
+					}
+				} else {
+					for i, er := range existing.Routes {
+						if er.Name == routes[0].Name {
+							srcIdx = i
+							break
+						}
 					}
 				}
-				if matchedIdx >= 0 && len(existing.Routes[matchedIdx].Paths) > 0 {
-					routes[0].Paths = slices.Clone(existing.Routes[matchedIdx].Paths)
+				if srcIdx < 0 {
+					srcIdx = 0
+				}
+				if len(existing.Routes[srcIdx].Paths) > 0 {
+					routes[0].Paths = slices.Clone(existing.Routes[srcIdx].Paths)
 				}
 				spec.Routes = routes
 				for i, er := range existing.Routes {
-					if i == matchedIdx || (matchedIdx < 0 && i == 0) {
+					if i == srcIdx {
 						continue
 					}
 					spec.Routes = append(spec.Routes, er)
 				}
 			} else if len(existing.Routes) > 1 {
 				spec.Routes = append(spec.Routes, existing.Routes[1:]...)
+			}
+		}
+		if len(existing.Containers) > 0 && existing.Containers[0].Name != "" && existing.Containers[0].Name != ctr.Name {
+			oldContainer := existing.Containers[0].Name
+			for i := range spec.Routes {
+				if len(spec.Routes[i].Paths) == 0 {
+					continue
+				}
+				cloned := slices.Clone(spec.Routes[i].Paths)
+				for j := range cloned {
+					if cloned[j].Container == oldContainer {
+						cloned[j].Container = ctr.Name
+					}
+				}
+				spec.Routes[i].Paths = cloned
 			}
 		}
 		spec.Containers[0] = ctr

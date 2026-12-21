@@ -107,6 +107,8 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("GET /api/v1/cluster/state", s.requireAuth(s.handleClusterStateSnapshot))
 	apiMux.HandleFunc("GET /api/v1/cluster/nodes", s.requireAuth(s.handleClusterNodes))
 	apiMux.HandleFunc("POST /api/v1/cluster/bootstrap", s.requireAuth(s.handleClusterBootstrap))
+	apiMux.HandleFunc("POST /api/v1/cluster/lock", s.requireAuth(s.handleClusterLock))
+	apiMux.HandleFunc("DELETE /api/v1/cluster/lock/{id}", s.requireAuth(s.handleReleaseClusterLock))
 	apiMux.HandleFunc("POST /api/v1/cluster/plan", s.requireAuth(s.handleClusterPlan))
 	apiMux.HandleFunc("POST /api/v1/cluster/apply", s.requireAuth(s.handleClusterApply))
 	apiMux.HandleFunc("GET /api/v1/cluster/export", s.requireAuth(s.handleClusterExport))
@@ -580,6 +582,103 @@ func (s *Server) handleClusterBootstrap(w http.ResponseWriter, r *http.Request, 
 	defer cancel()
 	if err := s.service.BootstrapCluster(ctx, req); err != nil {
 		s.writeClusterMutationError(w, r, "seeding bootstrap cluster state", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleClusterLock(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	var req ClusterLockRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestLen)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		if _, tooLong := errors.AsType[*http.MaxBytesError](err); tooLong {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	} else if err == nil {
+		var extra struct{}
+		if err := dec.Decode(&extra); err != io.EOF {
+			if _, tooLong := errors.AsType[*http.MaxBytesError](err); tooLong {
+				writeAPIError(w, http.StatusRequestEntityTooLarge, "too_large", "request body too large")
+				return
+			}
+			writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+			return
+		}
+	}
+
+	const lockWriteTimeout = 10 * time.Second
+	acquired := false
+	err := s.service.HoldClusterLock(r.Context(), req.Kind, func(holdCtx context.Context, holdID string) error {
+		acquired = true
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Time{})
+
+		writeBounded := func(msg string) error {
+			_ = rc.SetWriteDeadline(time.Now().Add(lockWriteTimeout))
+			if _, werr := io.WriteString(w, msg); werr != nil {
+				return werr
+			}
+			if ferr := rc.Flush(); ferr != nil {
+				return ferr
+			}
+			_ = rc.SetWriteDeadline(time.Time{})
+			return nil
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		payload, _ := json.Marshal(map[string]string{"id": holdID})
+		if err := writeBounded(fmt.Sprintf("event: acquired\ndata: %s\n\n", payload)); err != nil {
+			return nil
+		}
+
+		keepalive := time.NewTicker(10 * time.Second)
+		defer keepalive.Stop()
+		for {
+			select {
+			case <-holdCtx.Done():
+				if orchestrator.IsLockLost(holdCtx, nil) {
+					return orchestrator.ErrLockLost
+				}
+				if errors.Is(context.Cause(holdCtx), operations.ErrManagerClosed) {
+					return operations.ErrManagerClosed
+				}
+				return nil
+			case <-keepalive.C:
+				if err := writeBounded(": keepalive\n\n"); err != nil {
+					return nil
+				}
+			}
+		}
+	})
+	if !acquired && err != nil {
+		s.writeClusterMutationError(w, r, "acquiring cluster lock", err)
+	}
+}
+
+func (s *Server) handleReleaseClusterLock(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	id := r.PathValue("id")
+	if strings.TrimSpace(id) == "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "lock id is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	if err := s.service.ReleaseClusterLock(ctx, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "cluster lock not found")
+			return
+		}
+		if r.Context().Err() == nil {
+			slog.ErrorContext(ctx, "releasing cluster lock", "id", id, "err", err)
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "could not release cluster lock")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

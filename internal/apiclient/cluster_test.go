@@ -302,3 +302,98 @@ func TestReportDomainReadyRoundTripAndPartitions(t *testing.T) {
 		t.Errorf("canceled ReportDomainReady = %v, want %v", err, cause)
 	}
 }
+
+func TestAcquireClusterLockLifecycleAndPartitions(t *testing.T) {
+	t.Run("acquire, idempotent release, and SSE ordering", func(t *testing.T) {
+		var deletes int
+		releaseCh := make(chan struct{})
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data:{\"id\":\"hold-1\"}\nevent:acquired\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-releaseCh:
+				case <-r.Context().Done():
+				}
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/cluster/lock/hold-1":
+				deletes++
+				select {
+				case <-releaseCh:
+				default:
+					close(releaseCh)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		pin := apiclient.CertFingerprint(ts.Certificate())
+		client, err := apiclient.NewDirect(ts.URL, "tok", pin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+		if err != nil {
+			t.Fatalf("AcquireClusterLock: %v", err)
+		}
+		lock.Release()
+		lock.Release()
+		lock.Close()
+		if deletes != 1 {
+			t.Fatalf("DELETE count = %d, want 1", deletes)
+		}
+	})
+
+	t.Run("error statuses and malformed SSE", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			status   int
+			body     string
+			wantCode int
+		}{
+			{"conflict 409", http.StatusConflict, `{"code":"lock_held","message":"busy"}`, http.StatusConflict},
+			{"unavailable 503", http.StatusServiceUnavailable, `{"code":"service_unavailable","message":"shutting down"}`, http.StatusServiceUnavailable},
+			{"empty hold id", http.StatusOK, "event: acquired\ndata: {}\n\n", 0},
+			{"early EOF", http.StatusOK, "", 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tc.status != http.StatusOK {
+						w.Header().Set("Content-Type", "application/json")
+					} else {
+						w.Header().Set("Content-Type", "text/event-stream")
+					}
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer ts.Close()
+
+				client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+				if lock != nil {
+					lock.Close()
+					t.Fatal("AcquireClusterLock returned non-nil lock on failure")
+				}
+				if err == nil {
+					t.Fatal("AcquireClusterLock = nil, want error")
+				}
+				if tc.wantCode > 0 {
+					var se *apiclient.StatusError
+					if !errors.As(err, &se) || se.StatusCode != tc.wantCode {
+						t.Fatalf("err = %v, want StatusError %d", err, tc.wantCode)
+					}
+				}
+			})
+		}
+	})
+}

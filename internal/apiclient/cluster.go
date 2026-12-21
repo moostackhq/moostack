@@ -1,16 +1,185 @@
 package apiclient
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/store"
 )
+
+type ClusterLock struct {
+	client      *Client
+	id          string
+	cancel      context.CancelFunc
+	body        io.ReadCloser
+	done        chan struct{}
+	closed      atomic.Bool
+	closeOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+func (l *ClusterLock) Close() {
+	if l == nil {
+		return
+	}
+	l.closeOnce.Do(func() {
+		l.closed.Store(true)
+		l.cancel()
+		_ = l.body.Close()
+		<-l.done
+	})
+}
+
+func (l *ClusterLock) Release() {
+	if l == nil {
+		return
+	}
+	l.releaseOnce.Do(func() {
+		if l.id != "" && !l.closed.Load() {
+			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = l.client.doJSON(relCtx, http.MethodDelete, "/api/v1/cluster/lock/"+url.PathEscape(l.id), nil, nil)
+			cancel()
+		}
+		l.Close()
+	})
+}
+
+func (c *Client) AcquireClusterLock(ctx context.Context, kind string) (*ClusterLock, error) {
+	bodyBytes, err := json.Marshal(server.ClusterLockRequest{Kind: kind})
+	if err != nil {
+		return nil, err
+	}
+	lockCtx, cancelLock := context.WithCancel(ctx)
+	req, err := http.NewRequestWithContext(lockCtx, http.MethodPost, c.baseURL+"/api/v1/cluster/lock", bytes.NewReader(bodyBytes))
+	if err != nil {
+		cancelLock()
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	c.applyAuth(req)
+
+	var (
+		timerMu       sync.Mutex
+		handshakeDone bool
+		timedOut      bool
+	)
+	handshakeTimer := time.AfterFunc(unaryTimeout, func() {
+		timerMu.Lock()
+		if handshakeDone {
+			timerMu.Unlock()
+			return
+		}
+		timedOut = true
+		timerMu.Unlock()
+		cancelLock()
+	})
+	finishHandshake := func() bool {
+		timerMu.Lock()
+		handshakeDone = true
+		wasTimedOut := timedOut
+		timerMu.Unlock()
+		handshakeTimer.Stop()
+		return wasTimedOut
+	}
+
+	res, err := c.http.Do(req)
+	if err != nil {
+		wasTimedOut := finishHandshake()
+		cancelLock()
+		if wasTimedOut {
+			return nil, context.DeadlineExceeded
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		apiErr := decodeAPIError(res)
+		wasTimedOut := finishHandshake()
+		_ = res.Body.Close()
+		cancelLock()
+		if wasTimedOut {
+			return nil, context.DeadlineExceeded
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		return nil, apiErr
+	}
+
+	sc := bufio.NewScanner(res.Body)
+	var (
+		evType   string
+		dataLine string
+		holdID   string
+		acquired bool
+	)
+	for sc.Scan() {
+		line := strings.TrimSuffix(sc.Text(), "\r")
+		if line == "" {
+			if evType == "acquired" {
+				var payload struct {
+					ID string `json:"id"`
+				}
+				if dataLine != "" && json.Unmarshal([]byte(dataLine), &payload) == nil && strings.TrimSpace(payload.ID) != "" {
+					holdID = strings.TrimSpace(payload.ID)
+					acquired = true
+				}
+				break
+			}
+			evType = ""
+			dataLine = ""
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "event:"); ok {
+			evType = strings.TrimSpace(strings.TrimPrefix(v, " "))
+		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLine = strings.TrimSpace(strings.TrimPrefix(v, " "))
+		}
+	}
+	wasTimedOut := finishHandshake()
+	if !acquired || holdID == "" || wasTimedOut || ctx.Err() != nil {
+		_ = res.Body.Close()
+		cancelLock()
+		if wasTimedOut {
+			return nil, context.DeadlineExceeded
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		if serr := sc.Err(); serr != nil {
+			return nil, serr
+		}
+		return nil, errors.New("cluster lock stream closed before lock was acquired")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(io.Discard, res.Body)
+	}()
+	return &ClusterLock{
+		client: c,
+		id:     holdID,
+		cancel: cancelLock,
+		body:   res.Body,
+		done:   done,
+	}, nil
+}
 
 func (c *Client) BootstrapCluster(ctx context.Context, req server.BootstrapClusterRequest) error {
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/cluster/bootstrap", req, nil)

@@ -805,3 +805,48 @@ func TestRegistryTagLiveFailureDoesNotLeaveSQLiteBehindLiveDeployAndSecrets(t *t
 		t.Fatalf("expected :live tagged on retry, got %v", reg.tagged)
 	}
 }
+
+func TestAppApplyAndPlanValidatePlannedActionAndPreserveUnusedSecrets(t *testing.T) {
+	_, _, _, ts, tok := newAppTestServer(t)
+
+	spec := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "keepsec",
+		Containers: []model.ContainerSpec{{
+			Name: "web", Image: "nginx:1", Port: 80, Replicas: 1,
+			Env: map[string]string{"DB_URL": "${secrets.DB_URL}"},
+		}},
+	}
+	rBad := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec: spec, Source: model.AppSourceCLI, ExpectedClusterRevision: 1, ExpectedAppRevision: 0,
+		PlannedAction: "invalid-action",
+	})
+	rBad.Body.Close()
+	if rBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid planned_action status = %d, want 400", rBad.StatusCode)
+	}
+
+	r1 := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/apply", server.AppApplyRequest{
+		Spec: spec, Source: model.AppSourceConsole, ExpectedClusterRevision: 1, ExpectedAppRevision: 0,
+		Secrets: map[string]string{"DB_URL": "postgres://v1"}, PlannedAction: "create",
+	})
+	var op1 store.Operation
+	_ = json.NewDecoder(r1.Body).Decode(&op1)
+	r1.Body.Close()
+	if fin, _ := waitOpTerminal(t, ts, tok, op1.ID); fin.Status != store.OpSucceeded {
+		t.Fatalf("create = %+v", fin)
+	}
+
+	noRefSpec := spec
+	noRefSpec.Containers = []model.ContainerSpec{{Name: "web", Image: "nginx:1", Port: 80, Replicas: 1}}
+	pKeep := doAPIJSON(t, ts, tok, http.MethodPost, "/api/v1/apps/plan", server.AppPlanRequest{
+		Spec: noRefSpec, PreserveUnusedSecrets: true,
+	})
+	var planKeep server.AppPlanResponse
+	_ = json.NewDecoder(pKeep.Body).Decode(&planKeep)
+	pKeep.Body.Close()
+	for _, sc := range planKeep.SecretChanges {
+		if sc.Key == "DB_URL" && sc.Action == server.SecretActionRemoved {
+			t.Fatalf("PlanApp(PreserveUnusedSecrets: true) marked DB_URL removed: %+v", planKeep.SecretChanges)
+		}
+	}
+}

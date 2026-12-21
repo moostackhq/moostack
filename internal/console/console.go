@@ -13,6 +13,7 @@ import (
 	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
+	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/store"
 )
 
@@ -23,12 +24,27 @@ type ClusterRuntimeInfo struct {
 	StorageBackends []string
 }
 
+type PlanAppResult struct {
+	Action          string
+	AppRevision     int64
+	ClusterRevision int64
+	MissingSecrets  []string
+}
+
+type RemoveAppPlan struct {
+	ClusterRevision int64
+	AppRevision     int64
+	App             model.AppState
+	Pushed          []registry.Pushed
+}
+
 type AppManager interface {
 	ClusterRuntime(ctx context.Context) (ClusterRuntimeInfo, error)
 	GetAppRecord(ctx context.Context, ref model.AppRef) (store.AppRecord, error)
-	PlanApp(ctx context.Context, spec model.AppSpec, secretHashes map[string]string, deleteSecrets []string) (appRev, clusterRev int64, missingSecrets []string, err error)
-	ApplyApp(ctx context.Context, spec model.AppSpec, expectedClusterRev, expectedAppRev int64, secrets map[string]string, deleteSecrets []string) (store.Operation, error)
-	RemoveApp(ctx context.Context, ref model.AppRef, expectedClusterRev, expectedAppRev int64) (store.Operation, error)
+	PlanApp(ctx context.Context, spec model.AppSpec, secretHashes map[string]string, deleteSecrets []string) (PlanAppResult, error)
+	ApplyApp(ctx context.Context, spec model.AppSpec, expectedClusterRev, expectedAppRev int64, secrets map[string]string, deleteSecrets []string, plannedAction string) (store.Operation, error)
+	PlanRemoveApp(ctx context.Context, ref model.AppRef) (RemoveAppPlan, error)
+	RemoveApp(ctx context.Context, ref model.AppRef, expectedClusterRev, expectedAppRev int64, plannedApp *model.AppState, plannedPushed []registry.Pushed, hasPlannedPushed bool) (store.Operation, error)
 	ExportApp(ctx context.Context, ref model.AppRef) ([]byte, error)
 	GetOperation(ctx context.Context, id string) (store.Operation, error)
 }
@@ -163,6 +179,7 @@ type GitDeployInput struct {
 	Spec            *model.AppSpec
 	ClusterRevision *int64
 	Secrets         map[string]string
+	PlannedAction   string
 }
 
 type GitBuilderManager interface {

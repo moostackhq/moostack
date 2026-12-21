@@ -547,6 +547,448 @@ func TestConsoleFormRevisionsQuoteEscapesAndCSRFAllRoutes(t *testing.T) {
 	}
 }
 
+func extractHiddenInput(t *testing.T, htmlBody, name string) string {
+	t.Helper()
+	needle := `name="` + name + `" value="`
+	idx := strings.Index(htmlBody, needle)
+	if idx < 0 {
+		t.Fatalf("hidden input %q not found in HTML", name)
+	}
+	rest := htmlBody[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		t.Fatalf("unterminated value for hidden input %q", name)
+	}
+	return strings.ReplaceAll(rest[:end], "&#34;", `"`)
+}
+
+func TestStaleConsoleRemoveCannotDeleteNewerDeploymentAfterFailedSecretWrite(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	orch := &orchestratortest.Fake{}
+	if err := orch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+		Name: "cp-1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64",
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	svc := server.NewServiceWithBootID(orch, st, "boot-console-stale-rm")
+	authSvc := auth.New(st)
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
+	})
+	cookies := loginConsoleSession(t, ts, authSvc)
+
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}
+	r1 := consoleReq(t, http.MethodPost, ts.URL+"/console/apps/new", cookies, url.Values{
+		"project": {"acme"}, "environment": {"prod"}, "name": {"shop"},
+		"container_name": {"web"}, "image": {"nginx:1.25"}, "replicas": {"1"},
+		"env": {"DB_URL=${secrets.DB_URL}"}, "secrets": {"DB_URL=postgres://v1"},
+		"route_mode": {"none"}, "cluster_revision": {"0"}, "app_revision": {"0"},
+	}, false)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusSeeOther {
+		t.Fatalf("deploy v1 = %d, want 303", r1.StatusCode)
+	}
+	if op := waitConsoleOp(t, svc, strings.TrimPrefix(r1.Header.Get("Location"), "/console/operations/")); op.Status != store.OpSucceeded {
+		t.Fatalf("deploy v1 op = %+v", op)
+	}
+
+	pageResp := consoleReq(t, http.MethodGet, ts.URL+"/console/projects/acme/prod/shop", cookies, nil, false)
+	pageBody := readBody(t, pageResp)
+	if pageResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET app page = %d", pageResp.StatusCode)
+	}
+	staleClusterRev := extractHiddenInput(t, pageBody, "cluster_revision")
+	staleAppRev := extractHiddenInput(t, pageBody, "app_revision")
+	stalePlannedApp := extractHiddenInput(t, pageBody, "planned_app")
+	stalePlannedPushed := extractHiddenInput(t, pageBody, "planned_pushed")
+	if stalePlannedPushed != "[]" {
+		t.Fatalf("planned_pushed = %q, want []", stalePlannedPushed)
+	}
+
+	orch.Fail("PutAppSecrets", context.DeadlineExceeded)
+	opV2, _, err := svc.ApplyApp(ctx, server.AppApplyRequest{
+		Spec: model.AppSpec{
+			Project: "acme", Environment: "prod", Name: "shop",
+			Containers: []model.ContainerSpec{{
+				Name: "web", Image: "nginx:1.26", Replicas: 1,
+				Env: map[string]string{"DB_URL": "${secrets.DB_URL}"},
+			}},
+		},
+		Source:                  model.AppSourceConsole,
+		ExpectedClusterRevision: 0,
+		ExpectedAppRevision:     1,
+		Secrets:                 map[string]string{"DB_URL": "postgres://v2"},
+	})
+	if err != nil {
+		t.Fatalf("ApplyApp v2: %v", err)
+	}
+	if fin := waitConsoleOp(t, svc, opV2.ID); fin.Status != store.OpFailed {
+		t.Fatalf("v2 op = %+v, want failed at PutAppSecrets", fin)
+	}
+	orch.Fail("PutAppSecrets", nil)
+
+	rmStale := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/shop/remove", cookies, url.Values{
+		"cluster_revision": {staleClusterRev},
+		"app_revision":     {staleAppRev},
+		"planned_app":      {stalePlannedApp},
+		"planned_pushed":   {stalePlannedPushed},
+	}, false)
+	rmStaleBody := readBody(t, rmStale)
+	if rmStale.StatusCode != http.StatusConflict {
+		t.Fatalf("stale Console remove status = %d, want 409 Conflict\n%s", rmStale.StatusCode, rmStaleBody)
+	}
+	liveApp, err := orch.App(ctx, ref)
+	if err != nil {
+		t.Fatalf("newer deployment was deleted by stale remove: %v", err)
+	}
+	if len(liveApp.Images) != 1 || liveApp.Images[0] != "nginx:1.26" {
+		t.Fatalf("live app images = %v, want [nginx:1.26]", liveApp.Images)
+	}
+
+	rmRevOnly := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/shop/remove", cookies, url.Values{
+		"cluster_revision": {staleClusterRev},
+		"app_revision":     {staleAppRev},
+	}, false)
+	rmRevOnly.Body.Close()
+	if rmRevOnly.StatusCode != http.StatusConflict {
+		t.Fatalf("stale rev-only Console remove status = %d, want 409 Conflict", rmRevOnly.StatusCode)
+	}
+	if _, err := orch.App(ctx, ref); err != nil {
+		t.Fatalf("newer deployment was deleted by rev-only stale remove: %v", err)
+	}
+
+	recAfterFail, err := st.GetApp(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recAfterFail.SecretHashes["DB_URL"] != model.SecretValueHash("postgres://v1") {
+		t.Fatalf("SecretHashes after failed PutAppSecrets = %v, want hash of v1", recAfterFail.SecretHashes)
+	}
+
+	oobRef := model.AppRef{Project: "acme", Environment: "prod", Name: "oob"}
+	if err := orch.Deploy(ctx, model.App{
+		Project: oobRef.Project, Environment: oobRef.Environment, Name: oobRef.Name,
+		Containers: []model.Container{{Name: "web", Image: "nginx:1.24", Replicas: 1}},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	oobPage := consoleReq(t, http.MethodGet, ts.URL+"/console/projects/acme/prod/oob", cookies, nil, false)
+	oobBody := readBody(t, oobPage)
+	oobPlannedApp := extractHiddenInput(t, oobBody, "planned_app")
+
+	for _, badForm := range []url.Values{
+		{"cluster_revision": {"0"}, "app_revision": {"0"}},
+		{"cluster_revision": {"0"}, "app_revision": {"0"}, "planned_app": {"null"}},
+		{"cluster_revision": {"0"}, "app_revision": {"0"}, "planned_app": {`{"project":"acme","environment":"prod","name":"other"}`}},
+		{"cluster_revision": {"0"}, "app_revision": {"0"}, "planned_app": {oobPlannedApp}, "planned_pushed": {"null"}},
+	} {
+		badResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/oob/remove", cookies, badForm, false)
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("bad /remove form %v = %d, want 400", badForm, badResp.StatusCode)
+		}
+	}
+
+	if err := orch.Deploy(ctx, model.App{
+		Project: oobRef.Project, Environment: oobRef.Environment, Name: oobRef.Name,
+		Containers: []model.Container{{Name: "web", Image: "nginx:1.25", Replicas: 1}},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	driftResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/oob/remove", cookies, url.Values{
+		"cluster_revision": {"0"},
+		"app_revision":     {"0"},
+		"planned_app":      {oobPlannedApp},
+	}, false)
+	driftResp.Body.Close()
+	if driftResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("drift /remove = %d, want 303 to failed op", driftResp.StatusCode)
+	}
+	driftOp := waitConsoleOp(t, svc, strings.TrimPrefix(driftResp.Header.Get("Location"), "/console/operations/"))
+	if driftOp.Status != store.OpFailed || !strings.Contains(driftOp.Error, "changed meanwhile") {
+		t.Fatalf("drift remove op = %+v, want failed with changed meanwhile", driftOp)
+	}
+	if gotOOB, err := orch.App(ctx, oobRef); err != nil || len(gotOOB.Images) != 1 || gotOOB.Images[0] != "nginx:1.25" {
+		t.Fatalf("oob app damaged by stale planned_app remove: app=%+v err=%v", gotOOB, err)
+	}
+}
+
+func TestConsoleNewAppCannotOverwriteExistingWorkloadWithoutSQLiteRecord(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	orch := &orchestratortest.Fake{}
+	if err := orch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+		Name: "cp-1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64",
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	ref := model.AppRef{Project: "acme", Environment: "prod", Name: "legacy"}
+	if err := orch.Deploy(ctx, model.App{
+		Project: ref.Project, Environment: ref.Environment, Name: ref.Name,
+		Containers: []model.Container{{Name: "web", Image: "nginx:1.24", Replicas: 1}},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := server.NewServiceWithBootID(orch, st, "boot-console-no-overwrite")
+	authSvc := auth.New(st)
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
+	})
+	cookies := loginConsoleSession(t, ts, authSvc)
+
+	resp := consoleReq(t, http.MethodPost, ts.URL+"/console/apps/new", cookies, url.Values{
+		"project": {"acme"}, "environment": {"prod"}, "name": {"legacy"},
+		"container_name": {"web"}, "image": {"busybox:1.37"}, "replicas": {"1"},
+		"route_mode": {"none"}, "cluster_revision": {"0"}, "app_revision": {"0"},
+	}, false)
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("POST /console/apps/new over existing live workload = %d, want 409 Conflict\n%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "already exists") {
+		t.Fatalf("expected already exists message in response:\n%s", body)
+	}
+	liveApp, err := orch.App(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liveApp.Images) != 1 || liveApp.Images[0] != "nginx:1.24" {
+		t.Fatalf("existing live workload was overwritten: images=%v", liveApp.Images)
+	}
+	if _, err := st.GetApp(ctx, ref); err != store.ErrNotFound {
+		t.Fatalf("SQLite record unexpectedly created: err=%v", err)
+	}
+}
+
+func TestConsoleRenameRoutePreservesExistingPathsAndRemovingEnvRefPreservesSecret(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	orch := &orchestratortest.Fake{}
+	if err := orch.AddNode(ctx, orchestratortest.Host{}, model.Node{
+		Name: "cp-1", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Architecture: "amd64",
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.ServeDefaultHostsUnder(ctx, "c1.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	svc := server.NewServiceWithBootID(orch, st, "boot-console-route-secret")
+	authSvc := auth.New(st)
+	srv := server.New(svc, authSvc)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(func() {
+		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
+	})
+	cookies := loginConsoleSession(t, ts, authSvc)
+
+	spec := model.AppSpec{
+		Project: "acme", Environment: "prod", Name: "api",
+		Containers: []model.ContainerSpec{{
+			Name: "web", Image: "nginx:1.26", Port: 8080, Replicas: 1,
+			Env: map[string]string{
+				"MODE":   "prod",
+				"DB_URL": "${secrets.DB_URL}",
+			},
+		}},
+		Routes: []model.Route{
+			{
+				Name:        "ingress",
+				DefaultHost: true,
+				Paths: []model.RoutePath{
+					{Path: "/api", Container: "web"},
+					{Path: "/events", Container: "web"},
+				},
+			},
+			{
+				Name:  "metrics",
+				Host:  "metrics.example.com",
+				Paths: []model.RoutePath{{Path: "/metrics", Container: "web"}},
+			},
+		},
+	}
+	op, _, err := svc.ApplyApp(ctx, server.AppApplyRequest{
+		Spec:                    spec,
+		Source:                  model.AppSourceCLI,
+		ExpectedClusterRevision: 0,
+		ExpectedAppRevision:     0,
+		Secrets:                 map[string]string{"DB_URL": "postgres://keep-me"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fin := waitConsoleOp(t, svc, op.ID); fin.Status != store.OpSucceeded {
+		t.Fatalf("seed deploy = %+v", fin)
+	}
+
+	editResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/api/edit", cookies, url.Values{
+		"container_name":   {"web"},
+		"image":            {"nginx:1.27"},
+		"port":             {"8080"},
+		"replicas":         {"1"},
+		"env":              {"MODE=prod"},
+		"route_mode":       {"default"},
+		"route_name":       {"public"},
+		"orig_route_name":  {"ingress"},
+		"cluster_revision": {"0"},
+		"app_revision":     {"1"},
+	}, false)
+	editBody := readBody(t, editResp)
+	if editResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST edit = %d, want 303\n%s", editResp.StatusCode, editBody)
+	}
+	if fin := waitConsoleOp(t, svc, strings.TrimPrefix(editResp.Header.Get("Location"), "/console/operations/")); fin.Status != store.OpSucceeded {
+		t.Fatalf("edit op = %+v", fin)
+	}
+
+	rec, err := st.GetApp(ctx, spec.Ref())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var renamed *model.Route
+	hasMetrics := false
+	for i := range rec.Spec.Routes {
+		if rec.Spec.Routes[i].Name == "public" {
+			renamed = &rec.Spec.Routes[i]
+		}
+		if rec.Spec.Routes[i].Name == "metrics" {
+			hasMetrics = true
+		}
+	}
+	if renamed == nil {
+		t.Fatalf("renamed route 'public' missing: %+v", rec.Spec.Routes)
+	}
+	if len(renamed.Paths) != 2 || renamed.Paths[0].Path != "/api" || renamed.Paths[1].Path != "/events" {
+		t.Fatalf("renamed route paths = %+v, want /api and /events preserved", renamed.Paths)
+	}
+	if !hasMetrics {
+		t.Fatalf("sibling route 'metrics' lost: %+v", rec.Spec.Routes)
+	}
+
+	secs, err := orch.AppSecrets(ctx, spec.Ref())
+	if err != nil || secs["DB_URL"] != "postgres://keep-me" {
+		t.Fatalf("AppSecrets after removing env ref = %v (err=%v), want DB_URL preserved", secs, err)
+	}
+	if rec.SecretHashes["DB_URL"] != model.SecretValueHash("postgres://keep-me") {
+		t.Fatalf("SQLite SecretHashes = %v, want DB_URL hash preserved", rec.SecretHashes)
+	}
+
+	rotUnused := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/api/secrets", cookies, url.Values{
+		"action":           {"set"},
+		"key":              {"DB_URL"},
+		"value":            {"postgres://rotated-unused"},
+		"cluster_revision": {"0"},
+		"app_revision":     {"2"},
+	}, false)
+	rotUnused.Body.Close()
+	if rotUnused.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /secrets rotate unused = %d, want 303", rotUnused.StatusCode)
+	}
+	if fin := waitConsoleOp(t, svc, strings.TrimPrefix(rotUnused.Header.Get("Location"), "/console/operations/")); fin.Status != store.OpSucceeded {
+		t.Fatalf("rotate unused op = %+v", fin)
+	}
+	recRot, _ := st.GetApp(ctx, spec.Ref())
+	if _, injected := recRot.Spec.Containers[0].Env["DB_URL"]; injected {
+		t.Fatalf("rotating unused secret injected it into container Env: %v", recRot.Spec.Containers[0].Env)
+	}
+	secsRot, _ := orch.AppSecrets(ctx, spec.Ref())
+	if secsRot["DB_URL"] != "postgres://rotated-unused" {
+		t.Fatalf("rotated unused secret = %q, want postgres://rotated-unused", secsRot["DB_URL"])
+	}
+
+	collideResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/api/edit", cookies, url.Values{
+		"container_name":   {"web"},
+		"image":            {"nginx:1.27"},
+		"port":             {"8080"},
+		"replicas":         {"1"},
+		"env":              {"MODE=prod"},
+		"route_mode":       {"default"},
+		"route_name":       {"metrics"},
+		"orig_route_name":  {"public"},
+		"cluster_revision": {"0"},
+		"app_revision":     {"3"},
+	}, false)
+	collideResp.Body.Close()
+	if collideResp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("renaming route to sibling name = %d, want 422", collideResp.StatusCode)
+	}
+
+	reAddResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/api/edit", cookies, url.Values{
+		"container_name":   {"frontend"},
+		"image":            {"nginx:1.27"},
+		"port":             {"8080"},
+		"replicas":         {"1"},
+		"env":              {"MODE=prod\nDB_URL=${secrets.DB_URL}"},
+		"route_mode":       {"default"},
+		"route_name":       {"public"},
+		"orig_route_name":  {"public"},
+		"cluster_revision": {"0"},
+		"app_revision":     {"3"},
+	}, false)
+	reAddBody := readBody(t, reAddResp)
+	if reAddResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("re-referencing preserved secret = %d, want 303\n%s", reAddResp.StatusCode, reAddBody)
+	}
+	if fin := waitConsoleOp(t, svc, strings.TrimPrefix(reAddResp.Header.Get("Location"), "/console/operations/")); fin.Status != store.OpSucceeded {
+		t.Fatalf("re-add op = %+v", fin)
+	}
+	recRenamed, _ := st.GetApp(ctx, spec.Ref())
+	for _, rt := range recRenamed.Spec.Routes {
+		for _, p := range rt.Paths {
+			if p.Container != "frontend" {
+				t.Fatalf("route %s path %s container = %q, want frontend", rt.Name, p.Path, p.Container)
+			}
+		}
+	}
+
+	delResp := consoleReq(t, http.MethodPost, ts.URL+"/console/projects/acme/prod/api/secrets", cookies, url.Values{
+		"action":           {"delete"},
+		"key":              {"DB_URL"},
+		"cluster_revision": {"0"},
+		"app_revision":     {"4"},
+	}, false)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /secrets delete = %d, want 303", delResp.StatusCode)
+	}
+	if fin := waitConsoleOp(t, svc, strings.TrimPrefix(delResp.Header.Get("Location"), "/console/operations/")); fin.Status != store.OpSucceeded {
+		t.Fatalf("delete secret op = %+v", fin)
+	}
+	secsAfterDel, err := orch.AppSecrets(ctx, spec.Ref())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := secsAfterDel["DB_URL"]; exists {
+		t.Fatalf("DB_URL still present after explicit delete: %v", secsAfterDel)
+	}
+}
+
 func readBody(t *testing.T, resp *http.Response) string {
 	t.Helper()
 	defer resp.Body.Close()

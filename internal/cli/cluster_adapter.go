@@ -247,10 +247,12 @@ func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired c
 	}
 
 	var (
-		mu           sync.Mutex
-		probeStarted bool
-		probeDone    bool
-		probeCancel  context.CancelCauseFunc
+		mu            sync.Mutex
+		probeStarted  bool
+		probeReported bool
+		probeDone     bool
+		opDone        bool
+		probeCancel   context.CancelCauseFunc
 		probeWG      sync.WaitGroup
 		reportErr    error
 		opErr        error
@@ -380,11 +382,11 @@ func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired c
 								probeErr = context.Cause(ctx)
 							}
 							mu.Lock()
-							if probeDone {
+							if probeReported || probeDone {
 								mu.Unlock()
 								return
 							}
-							probeDone = true
+							probeReported = true
 							mu.Unlock()
 							req := server.DomainReadyRequest{Ready: probeErr == nil}
 							if probeErr != nil {
@@ -392,16 +394,20 @@ func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired c
 							}
 							repCtx, repCancel := context.WithTimeout(streamCtx, 15*time.Second)
 							defer repCancel()
-							if rerr := reportDomainReadyWithRetry(repCtx, c.client, op.ID, req); rerr != nil {
-								mu.Lock()
-								if reportErr == nil {
+							rerr := reportDomainReadyWithRetry(repCtx, c.client, op.ID, req)
+							mu.Lock()
+							probeDone = true
+							if rerr != nil {
+								if !opDone && reportErr == nil {
 									reportErr = rerr
 								}
 								mu.Unlock()
 								if cancelStream != nil {
 									cancelStream()
 								}
+								return
 							}
+							mu.Unlock()
 						}()
 					}
 				} else if st.Status == "done" || st.Status == "failed" {
@@ -455,6 +461,7 @@ func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired c
 			mu.Unlock()
 		case "done":
 			mu.Lock()
+			opDone = true
 			stopProbeLocked()
 			mu.Unlock()
 		case "error":
@@ -491,6 +498,7 @@ func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired c
 	mu.Lock()
 	curOpErr := opErr
 	repErr := reportErr
+	completed := opDone
 	mu.Unlock()
 	if curOpErr != nil {
 		if ctx.Err() != nil {
@@ -501,6 +509,9 @@ func (c *cliClusterNodeClient) ApplyClusterConfig(ctx context.Context, desired c
 			return errors.Join(cause, curOpErr)
 		}
 		return curOpErr
+	}
+	if completed {
+		return nil
 	}
 	if repErr != nil {
 		if ctx.Err() != nil {

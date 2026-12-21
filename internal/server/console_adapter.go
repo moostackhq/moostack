@@ -10,6 +10,7 @@ import (
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/console"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/store"
 )
 
@@ -40,19 +41,25 @@ func (m *consoleAppManager) GetAppRecord(ctx context.Context, ref model.AppRef) 
 	return m.svc.GetAppRecord(ctx, ref)
 }
 
-func (m *consoleAppManager) PlanApp(ctx context.Context, spec model.AppSpec, secretHashes map[string]string, deleteSecrets []string) (int64, int64, []string, error) {
+func (m *consoleAppManager) PlanApp(ctx context.Context, spec model.AppSpec, secretHashes map[string]string, deleteSecrets []string) (console.PlanAppResult, error) {
 	plan, err := m.svc.PlanApp(ctx, AppPlanRequest{
-		Spec:          spec,
-		SecretHashes:  secretHashes,
-		DeleteSecrets: deleteSecrets,
+		Spec:                  spec,
+		SecretHashes:          secretHashes,
+		DeleteSecrets:         deleteSecrets,
+		PreserveUnusedSecrets: true,
 	})
 	if err != nil {
-		return 0, 0, nil, err
+		return console.PlanAppResult{}, err
 	}
-	return plan.AppRevision, plan.ClusterRevision, plan.MissingSecrets, nil
+	return console.PlanAppResult{
+		Action:          plan.Action,
+		AppRevision:     plan.AppRevision,
+		ClusterRevision: plan.ClusterRevision,
+		MissingSecrets:  plan.MissingSecrets,
+	}, nil
 }
 
-func (m *consoleAppManager) ApplyApp(ctx context.Context, spec model.AppSpec, expectedClusterRev, expectedAppRev int64, secrets map[string]string, deleteSecrets []string) (store.Operation, error) {
+func (m *consoleAppManager) ApplyApp(ctx context.Context, spec model.AppSpec, expectedClusterRev, expectedAppRev int64, secrets map[string]string, deleteSecrets []string, plannedAction string) (store.Operation, error) {
 	info, err := m.svc.readClusterRuntime(ctx)
 	if err != nil {
 		return store.Operation{}, err
@@ -65,16 +72,34 @@ func (m *consoleAppManager) ApplyApp(ctx context.Context, spec model.AppSpec, ex
 		ExpectedAppRevision:     expectedAppRev,
 		Secrets:                 secrets,
 		DeleteSecrets:           deleteSecrets,
+		PreserveUnusedSecrets:   true,
 		PlannedDomain:           &plannedDomain,
 		PlannedStorageBackends:  info.storageBackends,
+		PlannedAction:           plannedAction,
 	})
 	return op, err
 }
 
-func (m *consoleAppManager) RemoveApp(ctx context.Context, ref model.AppRef, expectedClusterRev, expectedAppRev int64) (store.Operation, error) {
+func (m *consoleAppManager) PlanRemoveApp(ctx context.Context, ref model.AppRef) (console.RemoveAppPlan, error) {
+	plan, err := m.svc.PlanRemoveApp(ctx, ref)
+	if err != nil {
+		return console.RemoveAppPlan{}, err
+	}
+	return console.RemoveAppPlan{
+		ClusterRevision: plan.ClusterRevision,
+		AppRevision:     plan.AppRevision,
+		App:             plan.App,
+		Pushed:          plan.Pushed,
+	}, nil
+}
+
+func (m *consoleAppManager) RemoveApp(ctx context.Context, ref model.AppRef, expectedClusterRev, expectedAppRev int64, plannedApp *model.AppState, plannedPushed []registry.Pushed, hasPlannedPushed bool) (store.Operation, error) {
 	op, _, err := m.svc.RemoveApp(ctx, ref, AppRemoveRequest{
 		ExpectedClusterRevision: expectedClusterRev,
 		ExpectedAppRevision:     expectedAppRev,
+		PlannedApp:              plannedApp,
+		PlannedPushed:           plannedPushed,
+		HasPlannedPushed:        hasPlannedPushed,
 	})
 	return op, err
 }
@@ -99,6 +124,8 @@ func (m *consoleAppManager) GitDeploy(ctx context.Context, in console.GitDeployI
 		Source:                  model.AppSourceConsole,
 		ExpectedClusterRevision: in.ClusterRevision,
 		Secrets:                 in.Secrets,
+		PreserveUnusedSecrets:   true,
+		PlannedAction:           in.PlannedAction,
 	})
 	return op, err
 }

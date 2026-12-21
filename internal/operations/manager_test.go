@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -508,4 +509,116 @@ func TestRunSyncRequestPreconditionsAndLockRelease(t *testing.T) {
 	if lock, err := st.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("operation lock after cancel = (%+v, %v), want ErrNotFound", lock, err)
 	}
+}
+
+type failingFinishStore struct {
+	store.Store
+	failFinish  atomic.Int32
+	failRelease atomic.Bool
+}
+
+func (f *failingFinishStore) FinishOperation(ctx context.Context, id, bootID string, status store.OperationStatus, opErr string, stages []store.OperationStage, now time.Time) error {
+	if rem := f.failFinish.Load(); rem != 0 {
+		if rem > 0 {
+			f.failFinish.Add(-1)
+		}
+		return errors.New("injected finish error")
+	}
+	return f.Store.FinishOperation(ctx, id, bootID, status, opErr, stages, now)
+}
+
+func (f *failingFinishStore) ReleaseOperationLock(ctx context.Context, opID, bootID string) error {
+	if f.failRelease.Load() {
+		return errors.New("injected release error")
+	}
+	return f.Store.ReleaseOperationLock(ctx, opID, bootID)
+}
+
+func TestRunSyncFinalizationFailureReportsErrorAndReleasesLock(t *testing.T) {
+	t.Run("transient finish failure recovers on retry", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(1)
+		mgr := operations.New(fst, "boot-fin-retry", operations.WithLeaseTTL(5*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		if err := mgr.RunSync(t.Context(), "test.sync", func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("RunSync with transient FinishOperation error = %v, want nil", err)
+		}
+		if lock, err := fst.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("operation lock after retry = (%+v, %v), want ErrNotFound", lock, err)
+		}
+	})
+
+	t.Run("persistent finish failure returns error and releases lock", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		mgr := operations.New(fst, "boot-fin-fail", operations.WithLeaseTTL(5*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		err := mgr.RunSync(t.Context(), "test.sync", func(context.Context) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "finalizing operation") {
+			t.Fatalf("RunSync with persistent FinishOperation error = %v, want finalization error", err)
+		}
+		if lock, lerr := fst.GetOperationLock(t.Context()); !errors.Is(lerr, store.ErrNotFound) {
+			t.Fatalf("operation lock left held after FinishOperation failure: (%+v, %v)", lock, lerr)
+		}
+	})
+
+	t.Run("persistent finish and release failure never reports success", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		fst.failRelease.Store(true)
+		mgr := operations.New(fst, "boot-fin-both-fail", operations.WithLeaseTTL(5*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		err := mgr.RunSync(t.Context(), "test.sync", func(context.Context) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "finalizing operation") {
+			t.Fatalf("RunSync with persistent Finish+Release errors = %v, want finalization error", err)
+		}
+	})
+
+	t.Run("runErr and finishErr are joined", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(-1)
+		mgr := operations.New(fst, "boot-fin-join", operations.WithLeaseTTL(5*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		sentinel := errors.New("operation failed")
+		err := mgr.RunSync(t.Context(), "test.sync", func(context.Context) error { return sentinel })
+		if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "finalizing operation") {
+			t.Fatalf("RunSync(runErr + finishErr) = %v, want both joined", err)
+		}
+		if lock, lerr := fst.GetOperationLock(t.Context()); !errors.Is(lerr, store.ErrNotFound) {
+			t.Fatalf("operation lock left held: (%+v, %v)", lock, lerr)
+		}
+	})
+
+	t.Run("async Start retries FinishOperation and releases lock", func(t *testing.T) {
+		fst := &failingFinishStore{Store: openOpStore(t)}
+		fst.failFinish.Store(1)
+		mgr := operations.New(fst, "boot-async-fin", operations.WithLeaseTTL(5*time.Second))
+		defer mgr.Shutdown(t.Context())
+
+		op, _, err := mgr.Start(t.Context(), operations.StartRequest{
+			Kind:           "test.async",
+			IdempotencyKey: "k-async-fin-retry",
+		}, func(context.Context, *operations.Handle) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, unsub, err := mgr.Subscribe(t.Context(), op.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range ch {
+		}
+		unsub()
+		got, err := mgr.Get(t.Context(), op.ID)
+		if err != nil || got.Status != store.OpSucceeded {
+			t.Fatalf("async op after transient finish retry = %+v (err=%v), want succeeded", got, err)
+		}
+		if lock, lerr := fst.GetOperationLock(t.Context()); !errors.Is(lerr, store.ErrNotFound) {
+			t.Fatalf("operation lock left held after async op: (%+v, %v)", lock, lerr)
+		}
+	})
 }

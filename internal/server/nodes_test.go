@@ -868,3 +868,302 @@ func FuzzNodeLifecycleFormParsing(f *testing.F) {
 		}
 	})
 }
+
+func TestExpiredJoinTokenDoesNotDeleteReplacementWorker(t *testing.T) {
+	t.Parallel()
+
+	t.Run("active replacement token with different IP", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+
+		_, rawA := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "worker-1"})
+		var tokA server.CreateJoinTokenResponse
+		_ = json.Unmarshal(rawA, &tokA)
+		respA, bodyA := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tokA.ID+"/prepare", tokA.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			Name:           "worker-1",
+			PrivateAddress: "10.0.1.3",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if respA.StatusCode != http.StatusOK {
+			t.Fatalf("prepare A = %d: %s", respA.StatusCode, bodyA)
+		}
+		recA, err := st.GetJoinToken(ctx, tokA.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recA.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+		if err := st.UpdateJoinToken(ctx, recA); err != nil {
+			t.Fatal(err)
+		}
+
+		_, rawB := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "worker-1"})
+		var tokB server.CreateJoinTokenResponse
+		_ = json.Unmarshal(rawB, &tokB)
+		respB, bodyB := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tokB.ID+"/prepare", tokB.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			Name:           "worker-1",
+			PrivateAddress: "10.0.1.4",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if respB.StatusCode != http.StatusOK {
+			t.Fatalf("prepare B = %d: %s", respB.StatusCode, bodyB)
+		}
+		orch.PutLiveNode(model.Node{
+			Name:           "worker-1",
+			PrivateAddress: netip.MustParseAddr("10.0.1.4"),
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens: %v", err)
+		}
+		gotA, _ := st.GetJoinToken(ctx, tokA.ID)
+		if gotA.Status != store.JoinTokenExpired {
+			t.Fatalf("token A status = %q, want expired", gotA.Status)
+		}
+		gotB, _ := st.GetJoinToken(ctx, tokB.ID)
+		if gotB.Status != store.JoinTokenUsed {
+			t.Fatalf("token B status = %q, want used", gotB.Status)
+		}
+		liveNodes, err := orch.Nodes(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundLive := false
+		for _, ln := range liveNodes {
+			if ln.Name == "worker-1" && ln.Address == "10.0.1.4" {
+				foundLive = true
+			}
+		}
+		if !foundLive {
+			t.Fatalf("replacement worker-1 was deleted from cluster; liveNodes=%+v", liveNodes)
+		}
+		storedNode, err := st.GetNode(ctx, "worker-1")
+		if err != nil || storedNode.PrivateAddress != "10.0.1.4" {
+			t.Fatalf("stored replacement worker-1 = %+v (err=%v), want 10.0.1.4", storedNode, err)
+		}
+	})
+
+	t.Run("active replacement token sharing same name and IP while NotReady", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+
+		_, rawA := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "worker-same"})
+		var tokA server.CreateJoinTokenResponse
+		_ = json.Unmarshal(rawA, &tokA)
+		respA, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tokA.ID+"/prepare", tokA.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			Name:           "worker-same",
+			PrivateAddress: "10.0.1.5",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if respA.StatusCode != http.StatusOK {
+			t.Fatalf("prepare A = %d", respA.StatusCode)
+		}
+		recA, _ := st.GetJoinToken(ctx, tokA.ID)
+		recA.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+		if err := st.UpdateJoinToken(ctx, recA); err != nil {
+			t.Fatal(err)
+		}
+
+		_, rawB := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "worker-same"})
+		var tokB server.CreateJoinTokenResponse
+		_ = json.Unmarshal(rawB, &tokB)
+		respB, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tokB.ID+"/prepare", tokB.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			Name:           "worker-same",
+			PrivateAddress: "10.0.1.5",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if respB.StatusCode != http.StatusOK {
+			t.Fatalf("prepare B = %d", respB.StatusCode)
+		}
+		orch.PutLiveNode(model.Node{
+			Name:           "worker-same",
+			PrivateAddress: netip.MustParseAddr("10.0.1.5"),
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		orch.SetNodeNotReady("worker-same", true)
+
+		if _, err := svc.CompleteNodeJoin(ctx, tokA.ID, tokA.Bundle.JoinSecret); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("CompleteNodeJoin on expired superseded token A = %v, want ErrConflict", err)
+		}
+
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens: %v", err)
+		}
+		gotA, _ := st.GetJoinToken(ctx, tokA.ID)
+		if gotA.Status != store.JoinTokenExpired {
+			t.Fatalf("token A status = %q, want expired", gotA.Status)
+		}
+		gotB, _ := st.GetJoinToken(ctx, tokB.ID)
+		if gotB.Status != store.JoinTokenPrepared {
+			t.Fatalf("token B status = %q, want still prepared while NotReady", gotB.Status)
+		}
+		liveNodes, _ := orch.Nodes(ctx)
+		foundLive := false
+		for _, ln := range liveNodes {
+			if ln.Name == "worker-same" && ln.Address == "10.0.1.5" {
+				foundLive = true
+			}
+		}
+		if !foundLive {
+			t.Fatalf("NotReady replacement worker-same was deleted by expired token A; liveNodes=%+v", liveNodes)
+		}
+		for _, call := range orch.NetpolCalls() {
+			if strings.Contains(call, "leave=worker-same") {
+				t.Fatalf("expired token A excluded active replacement worker-same from isolation: %v", orch.NetpolCalls())
+			}
+		}
+
+		orch.SetNodeNotReady("worker-same", false)
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens(ready): %v", err)
+		}
+		gotB, _ = st.GetJoinToken(ctx, tokB.ID)
+		if gotB.Status != store.JoinTokenUsed {
+			t.Fatalf("token B status after Ready = %q, want used", gotB.Status)
+		}
+		if _, err := st.GetNode(ctx, "worker-same"); err != nil {
+			t.Fatalf("worker-same missing after reconcile: %v", err)
+		}
+	})
+
+	t.Run("unregistered replacement worker with different IP or empty address", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+
+		_, rawA := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "worker-ext"})
+		var tokA server.CreateJoinTokenResponse
+		_ = json.Unmarshal(rawA, &tokA)
+		respA, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tokA.ID+"/prepare", tokA.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			Name:           "worker-ext",
+			PrivateAddress: "10.0.1.6",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if respA.StatusCode != http.StatusOK {
+			t.Fatalf("prepare A = %d", respA.StatusCode)
+		}
+		recA, _ := st.GetJoinToken(ctx, tokA.ID)
+		recA.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+		if err := st.UpdateJoinToken(ctx, recA); err != nil {
+			t.Fatal(err)
+		}
+
+		orch.PutLiveNode(model.Node{
+			Name:           "worker-ext",
+			PrivateAddress: netip.MustParseAddr("10.0.1.99"),
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens: %v", err)
+		}
+		gotA, _ := st.GetJoinToken(ctx, tokA.ID)
+		if gotA.Status != store.JoinTokenExpired {
+			t.Fatalf("token A status = %q, want expired", gotA.Status)
+		}
+		liveNodes, _ := orch.Nodes(ctx)
+		found := false
+		for _, ln := range liveNodes {
+			if ln.Name == "worker-ext" && ln.Address == "10.0.1.99" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("replacement worker-ext (10.0.1.99) was deleted by expired token A; liveNodes=%+v", liveNodes)
+		}
+	})
+
+	t.Run("matching stale partial node is deleted and drained worker is not overwritten", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		ts, svc, orch, st, apiTok := newNodeTestEnv(t)
+
+		_, rawA := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "worker-stale"})
+		var tokA server.CreateJoinTokenResponse
+		_ = json.Unmarshal(rawA, &tokA)
+		respA, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tokA.ID+"/prepare", tokA.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			Name:           "worker-stale",
+			PrivateAddress: "10.0.1.7",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if respA.StatusCode != http.StatusOK {
+			t.Fatalf("prepare A = %d", respA.StatusCode)
+		}
+		orch.PutLiveNode(model.Node{
+			Name:           "worker-stale",
+			PrivateAddress: netip.MustParseAddr("10.0.1.7"),
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		orch.SetNodeNotReady("worker-stale", true)
+
+		if err := svc.RevokeJoinToken(ctx, tokA.ID); err != nil {
+			t.Fatalf("RevokeJoinToken: %v", err)
+		}
+		liveNodes, _ := orch.Nodes(ctx)
+		for _, ln := range liveNodes {
+			if ln.Name == "worker-stale" {
+				t.Fatalf("matching stale partial node worker-stale was not deleted on revoke")
+			}
+		}
+
+		_, rawB := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "worker-drained"})
+		var tokB server.CreateJoinTokenResponse
+		_ = json.Unmarshal(rawB, &tokB)
+		respB, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+tokB.ID+"/prepare", tokB.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			Name:           "worker-drained",
+			PrivateAddress: "10.0.1.8",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if respB.StatusCode != http.StatusOK {
+			t.Fatalf("prepare B = %d", respB.StatusCode)
+		}
+		orch.PutLiveNode(model.Node{
+			Name:           "worker-drained",
+			PrivateAddress: netip.MustParseAddr("10.0.1.8"),
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+		})
+		if err := st.UpsertNode(ctx, store.NodeRecord{
+			Name:           "worker-drained",
+			PrivateAddress: "10.0.1.8",
+			Interface:      "enp0s5",
+			Architecture:   "amd64",
+			MemoryMiB:      2048,
+			Status:         store.NodeStatusPendingUninstall,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.CompleteNodeJoin(ctx, tokB.ID, tokB.Bundle.JoinSecret); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("CompleteNodeJoin over pending_uninstall node = %v, want ErrConflict", err)
+		}
+		after, _ := st.GetNode(ctx, "worker-drained")
+		if after.Status != store.NodeStatusPendingUninstall {
+			t.Fatalf("pending_uninstall worker status overwritten to %q", after.Status)
+		}
+	})
+}

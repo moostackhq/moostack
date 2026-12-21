@@ -12,6 +12,9 @@
 <form method="post" action="{{.ActionHref}}" class="space-y-6">
 <input type="hidden" name="cluster_revision" value="{{.Form.ClusterRevision}}">
 <input type="hidden" name="app_revision" value="{{.Form.AppRevision}}">
+{{- if and .Editing .Form.OrigRouteName}}
+<input type="hidden" name="orig_route_name" value="{{.Form.OrigRouteName}}">
+{{- end}}
 
 {{- if not .Editing}}
 <fieldset class="fieldset bg-base-200 border border-base-300 rounded-box p-4 space-y-3">
