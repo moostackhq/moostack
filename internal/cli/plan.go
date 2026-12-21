@@ -774,6 +774,35 @@ func formatGitDeployPlan(clusterRef string, gitSpec model.GitSourceSpec, plan se
 			fmt.Fprintf(&b, "    - %s: %s\n", tui.Clean(c.Name), strings.Join(parts, ", "))
 		}
 	}
+	var noteworthySecrets []server.SecretChange
+	for _, sd := range plan.SecretChanges {
+		switch sd.Action {
+		case server.SecretActionChanged, server.SecretActionRetained, server.SecretActionRemoved:
+			noteworthySecrets = append(noteworthySecrets, sd)
+		case server.SecretActionAdded:
+			if plan.Action == "update" {
+				noteworthySecrets = append(noteworthySecrets, sd)
+			}
+		}
+	}
+	if len(noteworthySecrets) > 0 {
+		b.WriteString("  Secret changes:\n")
+		for _, sd := range noteworthySecrets {
+			switch sd.Action {
+			case server.SecretActionAdded:
+				fmt.Fprintf(&b, "    + %s: added\n", tui.Clean(sd.Key))
+			case server.SecretActionChanged:
+				fmt.Fprintf(&b, "    ~ %s: value differs from cluster (will overwrite)\n", tui.Clean(sd.Key))
+			case server.SecretActionRetained:
+				fmt.Fprintf(&b, "    = %s: retained on server\n", tui.Clean(sd.Key))
+			case server.SecretActionRemoved:
+				fmt.Fprintf(&b, "    - %s: removed\n", tui.Clean(sd.Key))
+			}
+		}
+	}
+	if len(plan.MissingSecrets) > 0 {
+		fmt.Fprintf(&b, "  Missing secrets: %s\n", tui.Clean(strings.Join(plan.MissingSecrets, ", ")))
+	}
 	if len(plan.Warnings) > 0 {
 		b.WriteString("  Warnings:\n")
 		for _, w := range plan.Warnings {

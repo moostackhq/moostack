@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/builder"
 	"github.com/moostackhq/moostack/internal/model"
@@ -29,6 +30,9 @@ type GitDeployPlanRequest struct {
 	GitSecret             string              `json:"git_secret,omitempty"`
 	GitKnownHosts         string              `json:"git_known_hosts,omitempty"`
 	Spec                  *model.AppSpec      `json:"spec,omitempty"`
+	SecretHashes          map[string]string   `json:"secret_hashes,omitempty"`
+	DeleteSecrets         []string            `json:"delete_secrets,omitempty"`
+	PreserveUnusedSecrets bool                `json:"preserve_unused_secrets,omitempty"`
 	AllowHostKeyDowngrade bool                `json:"allow_host_key_downgrade,omitempty"`
 }
 
@@ -42,6 +46,8 @@ type GitDeployPlanResponse struct {
 	CommitSHA       string               `json:"commit_sha,omitempty"`
 	ExistingSource  model.AppSource      `json:"existing_source,omitempty"`
 	ExistingGit     *model.GitSourceSpec `json:"existing_git,omitempty"`
+	SecretChanges   []SecretChange       `json:"secret_changes,omitempty"`
+	MissingSecrets  []string             `json:"missing_secrets,omitempty"`
 	Warnings        []string             `json:"warnings,omitempty"`
 }
 
@@ -56,6 +62,7 @@ type GitDeployRequest struct {
 	ExpectedAppRevision     *int64              `json:"expected_app_revision,omitempty"`
 	ExpectedExistingGitURL  *string             `json:"expected_existing_git_url,omitempty"`
 	ExpectedExistingSource  *model.AppSource    `json:"expected_existing_source,omitempty"`
+	ExpectedCommitSHA       string              `json:"expected_commit_sha,omitempty"`
 	IdempotencyKey          string              `json:"idempotency_key,omitempty"`
 	Secrets                 map[string]string   `json:"secrets,omitempty"`
 	DeleteSecrets           []string            `json:"delete_secrets,omitempty"`
@@ -316,6 +323,65 @@ func (s *Service) PlanGitDeploy(ctx context.Context, req GitDeployPlanRequest) (
 		warnings = append(warnings, fmt.Sprintf("app %s exists live on cluster without persisted state and will be overwritten", targetRef))
 	}
 
+	serverHashes := map[string]string{}
+	liveSecs, serr := s.cluster.AppSecrets(ctx, targetRef)
+	if serr != nil {
+		return GitDeployPlanResponse{}, fmt.Errorf("reading live app secrets for %s: %w", targetRef, serr)
+	}
+	for k, v := range liveSecs {
+		serverHashes[k] = model.SecretValueHash(v)
+	}
+	if len(serverHashes) == 0 && hasStored {
+		maps.Copy(serverHashes, storedRec.SecretHashes)
+	}
+
+	previewSpec := resolvedSpec
+	if gitSpec.Mode == model.GitBuildAppFile && hasStored {
+		previewSpec = carryForwardPullCredentials(previewSpec, &storedRec.Spec, req.DeleteSecrets)
+	}
+	previewSpec = fillPlaceholderImagesForPlan(previewSpec)
+	_, referencedKeys, rerr := appfile.ResolveSpec(previewSpec, appfile.ResolveInput{
+		Domain:            info.domain,
+		DefaultStorage:    info.defaultStorage,
+		DefaultVolumeSize: defaultVolumeSizeFn(info),
+	})
+	if rerr != nil {
+		return GitDeployPlanResponse{}, validationRequestError{err: appfile.FormatError(rerr)}
+	}
+	gitCredKey := ""
+	if gitSpec.AuthKind != model.GitAuthNone {
+		gitCredKey = cmp.Or(gitSpec.AuthSecretKey, model.GitCredentialSecretKey)
+	}
+	secretChanges, missingSecrets := computeAppSecretChanges(
+		referencedKeys,
+		serverHashes,
+		req.SecretHashes,
+		req.DeleteSecrets,
+		gitCredKey,
+		req.PreserveUnusedSecrets,
+	)
+	if gitCredKey != "" && req.GitSecret != "" {
+		if prevHash, hasPrev := serverHashes[gitCredKey]; hasPrev && prevHash != model.SecretValueHash(req.GitSecret) {
+			secretChanges = append(secretChanges, SecretChange{Key: gitCredKey, Action: SecretActionChanged})
+		}
+	}
+
+	var overwrittenSecrets, removedSecrets []string
+	for _, sc := range secretChanges {
+		switch sc.Action {
+		case SecretActionChanged:
+			overwrittenSecrets = append(overwrittenSecrets, sc.Key)
+		case SecretActionRemoved:
+			removedSecrets = append(removedSecrets, sc.Key)
+		}
+	}
+	if len(overwrittenSecrets) > 0 {
+		warnings = append(warnings, fmt.Sprintf("overwrites existing secrets for %s: %s", targetRef, strings.Join(overwrittenSecrets, ", ")))
+	}
+	if len(removedSecrets) > 0 {
+		warnings = append(warnings, fmt.Sprintf("removes existing secrets for %s: %s", targetRef, strings.Join(removedSecrets, ", ")))
+	}
+
 	return GitDeployPlanResponse{
 		ClusterRevision: info.clusterRevision,
 		AppRevision:     appRev,
@@ -326,8 +392,38 @@ func (s *Service) PlanGitDeploy(ctx context.Context, req GitDeployPlanRequest) (
 		CommitSHA:       commitSHA,
 		ExistingSource:  existingSource,
 		ExistingGit:     existingGit,
+		SecretChanges:   secretChanges,
+		MissingSecrets:  missingSecrets,
 		Warnings:        warnings,
 	}, nil
+}
+
+func fillPlaceholderImagesForPlan(spec model.AppSpec) model.AppSpec {
+	out := spec.Normalize()
+	for i := range out.Containers {
+		if out.Containers[i].Image == "" {
+			out.Containers[i].Image = "placeholder:plan"
+		}
+	}
+	for i := range out.Cron {
+		if out.Cron[i].Image == "" {
+			out.Cron[i].Image = "placeholder:plan"
+		}
+	}
+	return out
+}
+
+func isValidGitCommitSHA(s string) bool {
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) GitDeploy(ctx context.Context, req GitDeployRequest) (store.Operation, bool, error) {
@@ -365,6 +461,10 @@ func (s *Service) gitDeploy(ctx context.Context, req GitDeployRequest, overrideR
 	}
 	if submittedKH := strings.TrimSpace(req.GitKnownHosts); submittedKH != "" {
 		gitSpec.KnownHosts = submittedKH
+	}
+	expectedCommitSHA := strings.TrimSpace(req.ExpectedCommitSHA)
+	if expectedCommitSHA != "" && !isValidGitCommitSHA(expectedCommitSHA) {
+		return store.Operation{}, false, validationRequestError{err: fmt.Errorf("invalid expected_commit_sha %q", req.ExpectedCommitSHA)}
 	}
 	if err := gitSpec.Validate(); err != nil {
 		return store.Operation{}, false, validationRequestError{err: err}
@@ -435,6 +535,7 @@ func (s *Service) gitDeploy(ctx context.Context, req GitDeployRequest, overrideR
 			ExpectedAppRevision     *int64              `json:"expected_app_revision,omitempty"`
 			ExpectedExistingGitURL  *string             `json:"expected_existing_git_url,omitempty"`
 			ExpectedExistingSource  *model.AppSource    `json:"expected_existing_source,omitempty"`
+			ExpectedCommitSHA       string              `json:"expected_commit_sha,omitempty"`
 			SecretHashes            map[string]string   `json:"secret_hashes,omitempty"`
 			DeleteSecrets           []string            `json:"delete_secrets,omitempty"`
 			PreserveUnusedSecrets   bool                `json:"preserve_unused_secrets,omitempty"`
@@ -450,6 +551,7 @@ func (s *Service) gitDeploy(ctx context.Context, req GitDeployRequest, overrideR
 			ExpectedAppRevision:     req.ExpectedAppRevision,
 			ExpectedExistingGitURL:  req.ExpectedExistingGitURL,
 			ExpectedExistingSource:  req.ExpectedExistingSource,
+			ExpectedCommitSHA:       strings.ToLower(expectedCommitSHA),
 			SecretHashes:            secretHashes,
 			DeleteSecrets:           deleteSecrets,
 			PreserveUnusedSecrets:   req.PreserveUnusedSecrets,
@@ -640,10 +742,14 @@ func (s *Service) gitDeploy(ctx context.Context, req GitDeployRequest, overrideR
 		}
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: stageTarget, Status: "done", Checkpointed: true})
 
+		buildGit := gitSpec
+		if expectedCommitSHA != "" {
+			buildGit.Ref = expectedCommitSHA
+		}
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "build", Target: stageTarget, Status: "running"})
 		outcome, err := s.builder.RunBuild(opCtx, builder.BuildRequest{
 			AppRef:           targetRef,
-			Git:              gitSpec,
+			Git:              buildGit,
 			Credentials:      creds,
 			Targets:          targets,
 			AppFileMode:      gitSpec.Mode == model.GitBuildAppFile,
@@ -657,6 +763,11 @@ func (s *Service) gitDeploy(ctx context.Context, req GitDeployRequest, overrideR
 		if err != nil {
 			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "build", Target: stageTarget, Status: "failed"})
 			return err
+		}
+		if expectedCommitSHA != "" && !strings.EqualFold(strings.TrimSpace(outcome.CommitSHA), expectedCommitSHA) {
+			_ = h.Checkpoint(opCtx, store.OperationStage{Name: "build", Target: stageTarget, Status: "failed"})
+			return fmt.Errorf("%w: repository commit changed from confirmed %s to %s; plan and deploy again",
+				store.ErrRevisionMismatch, expectedCommitSHA, cmp.Or(strings.TrimSpace(outcome.CommitSHA), "unknown"))
 		}
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "build", Target: stageTarget, Status: "done", Checkpointed: true})
 
@@ -699,6 +810,14 @@ func (s *Service) gitDeploy(ctx context.Context, req GitDeployRequest, overrideR
 		effectiveSpec.Git = &gitCopy
 		effectiveSpec = effectiveSpec.Normalize()
 		ref := effectiveSpec.Ref()
+		if preRefPtr == nil {
+			if pendingIntent, ierr := s.store.GetAppIntent(opCtx, ref); ierr == nil {
+				return fmt.Errorf("%w: app %s has an unreconciled deployment intent (%s); retry after reconciliation",
+					store.ErrAppRevisionMismatch, ref, pendingIntent.OperationID)
+			} else if !errors.Is(ierr, store.ErrNotFound) {
+				return ierr
+			}
+		}
 
 		var (
 			hasStored   bool

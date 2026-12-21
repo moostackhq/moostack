@@ -10,9 +10,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/builder"
+	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/secretstore"
 	"github.com/moostackhq/moostack/internal/terminal"
 )
 
@@ -224,5 +228,115 @@ func TestDeployGitRequiresConfirmationAndShowsOverwriteTarget(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("empty --git-known-hosts = %v, want empty error", err)
+	}
+}
+
+func TestDeployGitSupportsClusterSecretStoreAndPreviewsOverwrites(t *testing.T) {
+	ts, svc, orch, _, tok, pin := newDirectTestServer(t)
+
+	digestHex := strings.Repeat("c", 64)
+	commitA := strings.Repeat("a", 40)
+	imgRef := registry.Name + "/acme/prod/shop/web@sha256:" + digestHex
+
+	var seenBuildRef string
+	orch.OnBuildJob = func(ctx context.Context, spec model.BuildJobSpec, _ func(string)) (model.BuildJobResult, error) {
+		parsed := model.AppSpec{
+			Project:     "acme",
+			Environment: "prod",
+			Name:        "shop",
+			Containers: []model.ContainerSpec{{
+				Name: "web", Port: 8080, Replicas: 1,
+				Env: map[string]string{"DB_PASS": "${secrets.DB_PASS}"},
+			}},
+		}
+		rep := builder.BuildResultReport{
+			Spec:         &parsed,
+			Architecture: spec.Architecture,
+			CommitSHA:    commitA,
+		}
+		if !spec.PlanOnly {
+			seenBuildRef = spec.Git.Ref
+			rep.BuiltImages = map[string]string{"web": imgRef}
+		}
+		if err := svc.BuilderTokens().RecordResult(spec.BuildID, rep); err != nil {
+			return model.BuildJobResult{}, err
+		}
+		return model.BuildJobResult{}, nil
+	}
+
+	if err := orch.Deploy(t.Context(), model.App{
+		Project: "acme", Environment: "prod", Name: "shop",
+		Containers: []model.Container{{Name: "web", Image: "nginx:1.27", Port: 80, Replicas: 1}},
+	}, func(orchestrator.Progress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.PutAppSecrets(t.Context(), model.AppRef{Project: "acme", Environment: "prod", Name: "shop"}, map[string]string{
+		"DB_PASS": "console-managed-pass",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fc, home := fakeProd(t)
+	mustRun(t, fc, home, "cluster", "node-add", "root@h1")
+	prodRef, err := clusterdir.ParseRef("prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clusterPath := prodRef.Dir(filepath.Join(home, "clusters"))
+
+	recip, err := secretstore.GenerateAgeKey("test-op")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clusterSecretPath := filepath.Join(clusterPath, "secrets", "acme", "prod", "shop.enc.yaml")
+	if err := os.MkdirAll(filepath.Dir(clusterSecretPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secStore, err := secretstore.Init(clusterSecretPath, recip.Recipient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secStore.SetCacheDir(filepath.Join(home, ".cache"))
+	if err := secStore.Put("DB_PASS", secretstore.Secret{Value: "cluster-store-pass"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := secStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MOOCTL_KEY", recip.Identity.String())
+
+	var out, errBuf bytes.Buffer
+	ptYes := &probeTerminal{out: &bytes.Buffer{}, readLine: func() (string, error) { return "y", nil }}
+	env := fakeEnvFor(fc, home, nil)
+	env.Dir = t.TempDir()
+	env.Stdout = &out
+	env.Stderr = &errBuf
+	env.Terminal = func(func(int)) (terminal.Terminal, io.Closer) { return ptYes, io.NopCloser(nil) }
+	env.APIClient = func(_ context.Context, _ remote, _ clusterdir.Cluster, _ orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+		cl, err := apiclient.NewDirect(ts.URL, tok, pin)
+		return cl, func() {}, err
+	}
+
+	if err := New(env).Run(t.Context(), []string{
+		"mooctl", "-c", "prod", "deploy",
+		"--git", "https://github.com/acme/shop.git", "--ref", "main",
+		"--secrets", "cluster:acme/prod/shop",
+	}); err != nil {
+		t.Fatalf("deploy --git --secrets cluster:acme/prod/shop failed: %v\nstderr:\n%s", err, errBuf.String())
+	}
+
+	if !strings.Contains(errBuf.String(), "DB_PASS: value differs from cluster (will overwrite)") {
+		t.Fatalf("confirmation preview missing DB_PASS overwrite line:\n%s", errBuf.String())
+	}
+	if seenBuildRef != commitA {
+		t.Fatalf("build fetched ref %q, want confirmed commit %q", seenBuildRef, commitA)
+	}
+	liveSecs, err := orch.AppSecrets(t.Context(), model.AppRef{Project: "acme", Environment: "prod", Name: "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if liveSecs["DB_PASS"] != "cluster-store-pass" {
+		t.Fatalf("live DB_PASS = %q, want cluster-store-pass", liveSecs["DB_PASS"])
 	}
 }

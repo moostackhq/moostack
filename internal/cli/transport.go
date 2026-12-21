@@ -158,6 +158,7 @@ func sshAPIClient(
 	if err != nil {
 		return nil, func() {}, err
 	}
+	client.SetTokenRefresher(orch.ServerAPIToken)
 	return client, func() {}, nil
 }
 

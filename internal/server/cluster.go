@@ -239,38 +239,144 @@ type clusterBaseline struct {
 	storageSecrets map[string]bool
 }
 
-func (s *Service) readClusterBaseline(ctx context.Context) (clusterBaseline, error) {
-	live, err := s.cluster.ClusterState(ctx)
-	if err != nil {
-		return clusterBaseline{}, fmt.Errorf("reading cluster state: %w", err)
-	}
-	liveNodes, err := s.cluster.Nodes(ctx)
-	if err != nil {
-		return clusterBaseline{}, fmt.Errorf("reading cluster nodes: %w", err)
-	}
+const maxClusterBaselineAttempts = 4
 
+func (s *Service) readClusterStoreSnapshot(ctx context.Context) (store.ClusterRecord, bool, []store.NodeRecord, string, string, error) {
+	if s.store == nil {
+		return store.ClusterRecord{}, false, nil, "", "", nil
+	}
 	var (
 		stored      store.ClusterRecord
 		hasStored   bool
 		storedNodes []store.NodeRecord
 		metaRef     string
+		lockOpID    string
 	)
+	rec, err := s.store.GetClusterState(ctx)
+	if err == nil {
+		stored = rec
+		hasStored = true
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return store.ClusterRecord{}, false, nil, "", "", fmt.Errorf("reading persisted cluster state: %w", err)
+	}
+	nodes, nerr := s.store.ListNodes(ctx)
+	if nerr != nil {
+		return store.ClusterRecord{}, false, nil, "", "", fmt.Errorf("reading persisted nodes: %w", nerr)
+	}
+	storedNodes = nodes
+	if m, merr := s.store.GetClusterMeta(ctx, "cluster_ref"); merr == nil && m.Value != "" {
+		metaRef = m.Value
+	}
+	lk, lerr := s.store.GetOperationLock(ctx)
+	if lerr == nil {
+		lockOpID = lk.OperationID
+	} else if !errors.Is(lerr, store.ErrNotFound) {
+		return store.ClusterRecord{}, false, nil, "", "", fmt.Errorf("reading operation lock: %w", lerr)
+	}
+	return stored, hasStored, storedNodes, metaRef, lockOpID, nil
+}
+
+func nodeSnapshotsEqual(a, b []store.NodeRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].Status != b[i].Status ||
+			a[i].ControlPlane != b[i].ControlPlane ||
+			a[i].Target != b[i].Target ||
+			a[i].HostKey != b[i].HostKey ||
+			a[i].PrivateAddress != b[i].PrivateAddress ||
+			a[i].PublicAddress != b[i].PublicAddress {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) readClusterBaseline(ctx context.Context) (clusterBaseline, error) {
+	return s.readClusterBaselineMode(ctx, false)
+}
+
+func (s *Service) readClusterBaselineRejectLocked(ctx context.Context) (clusterBaseline, error) {
+	return s.readClusterBaselineMode(ctx, true)
+}
+
+func (s *Service) readClusterBaselineMode(ctx context.Context, rejectLocked bool) (clusterBaseline, error) {
+	var (
+		live           model.ClusterState
+		liveNodes      []model.NodeState
+		stored         store.ClusterRecord
+		hasStored      bool
+		storedNodes    []store.NodeRecord
+		metaRef        string
+		caps           orchestrator.Capabilities
+		storageCreds   map[string]map[string]string
+		storageSecrets map[string]bool
+	)
+
+	attempts := 1
 	if s.store != nil {
-		rec, err := s.store.GetClusterState(ctx)
-		if err == nil {
-			stored = rec
-			hasStored = true
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return clusterBaseline{}, fmt.Errorf("reading persisted cluster state: %w", err)
+		attempts = maxClusterBaselineAttempts
+	}
+	consistent := false
+	for attempt := 0; attempt < attempts; attempt++ {
+		beforeRec, hasBefore, beforeNodes, _, beforeLockOp, err := s.readClusterStoreSnapshot(ctx)
+		if err != nil {
+			return clusterBaseline{}, err
 		}
-		if nodes, nerr := s.store.ListNodes(ctx); nerr == nil {
-			storedNodes = nodes
-		} else {
-			return clusterBaseline{}, fmt.Errorf("reading persisted nodes: %w", nerr)
+		if rejectLocked && beforeLockOp != "" {
+			return clusterBaseline{}, store.ErrLockHeld
 		}
-		if m, merr := s.store.GetClusterMeta(ctx, "cluster_ref"); merr == nil && m.Value != "" {
-			metaRef = m.Value
+
+		live, err = s.cluster.ClusterState(ctx)
+		if err != nil {
+			return clusterBaseline{}, fmt.Errorf("reading cluster state: %w", err)
 		}
+		liveNodes, err = s.cluster.Nodes(ctx)
+		if err != nil {
+			return clusterBaseline{}, fmt.Errorf("reading cluster nodes: %w", err)
+		}
+
+		caps = s.cluster.Capabilities()
+		storageCreds = map[string]map[string]string{}
+		storageSecrets = map[string]bool{}
+		for _, sp := range caps.StorageProviders {
+			if sp.BuiltIn || len(sp.Credentials) == 0 {
+				continue
+			}
+			creds, cerr := s.cluster.StorageCredentials(ctx, sp.Name)
+			if cerr != nil {
+				return clusterBaseline{}, fmt.Errorf("reading %s storage credentials: %w", sp.Name, cerr)
+			}
+			if len(creds) > 0 {
+				storageCreds[sp.Name] = creds
+				storageSecrets[sp.Name] = hasAllRequiredCreds(sp, creds)
+			}
+		}
+
+		if s.store == nil {
+			consistent = true
+			break
+		}
+		var afterLockOp string
+		stored, hasStored, storedNodes, metaRef, afterLockOp, err = s.readClusterStoreSnapshot(ctx)
+		if err != nil {
+			return clusterBaseline{}, err
+		}
+		if rejectLocked && afterLockOp != "" {
+			return clusterBaseline{}, store.ErrLockHeld
+		}
+		if hasBefore == hasStored &&
+			beforeRec.Revision == stored.Revision &&
+			beforeLockOp == afterLockOp &&
+			nodeSnapshotsEqual(beforeNodes, storedNodes) {
+			consistent = true
+			break
+		}
+	}
+	if !consistent {
+		return clusterBaseline{}, fmt.Errorf("%w: cluster state changed while reading baseline; retry", store.ErrRevisionMismatch)
 	}
 
 	defs := defaults.Load()
@@ -327,23 +433,6 @@ func (s *Service) readClusterBaseline(ctx context.Context) (clusterBaseline, err
 				hasPublic = true
 				break
 			}
-		}
-	}
-
-	caps := s.cluster.Capabilities()
-	storageCreds := map[string]map[string]string{}
-	storageSecrets := map[string]bool{}
-	for _, sp := range caps.StorageProviders {
-		if sp.BuiltIn || len(sp.Credentials) == 0 {
-			continue
-		}
-		creds, cerr := s.cluster.StorageCredentials(ctx, sp.Name)
-		if cerr != nil {
-			return clusterBaseline{}, fmt.Errorf("reading %s storage credentials: %w", sp.Name, cerr)
-		}
-		if len(creds) > 0 {
-			storageCreds[sp.Name] = creds
-			storageSecrets[sp.Name] = hasAllRequiredCreds(sp, creds)
 		}
 	}
 
@@ -585,7 +674,7 @@ func toClusterdirStorage(s ClusterStorageSpec) clusterdir.Storage {
 }
 
 func (s *Service) PlanCluster(ctx context.Context, req ClusterPlanRequest) (ClusterPlanResponse, error) {
-	base, err := s.readClusterBaseline(ctx)
+	base, err := s.readClusterBaselineRejectLocked(ctx)
 	if err != nil {
 		return ClusterPlanResponse{}, err
 	}

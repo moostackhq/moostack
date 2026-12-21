@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -293,32 +294,217 @@ func (a *api) ensureBuildResources(ctx context.Context, spec model.BuildJobSpec)
 	}
 
 	if spec.UseCache && !spec.PlanOnly {
-		_, err := a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Get(ctx, buildkitCachePVCName, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			sc := localStorageClass
-			qty := resource.MustParse(buildCachePVCSize)
-			_, err = a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Create(ctx, &corev1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      buildkitCachePVCName,
-					Namespace: buildsNamespace,
-					Labels:    systemLabelsString(partBuilds),
-				},
-				Spec: corev1.PersistentVolumeClaimSpec{
-					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-					StorageClassName: &sc,
-					Resources: corev1.VolumeResourceRequirements{
-						Requests: corev1.ResourceList{corev1.ResourceStorage: qty},
-					},
-				},
-			}, metav1.CreateOptions{})
-			if err != nil && !apierrors.IsAlreadyExists(err) {
-				return fmt.Errorf("creating build cache PVC: %w", err)
-			}
-		} else if err != nil {
-			return fmt.Errorf("reading build cache PVC: %w", err)
+		if err := a.ensureBuildCachePVC(ctx, spec.Architecture); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+const pvcSelectedNodeAnnotation = "volume.kubernetes.io/selected-node"
+
+func (a *api) ensureBuildCachePVC(ctx context.Context, targetArch string) error {
+	pvc, err := a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Get(ctx, buildkitCachePVCName, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("reading build cache PVC: %w", err)
+	}
+	if err == nil {
+		recreate := pvc.DeletionTimestamp != nil || pvc.Status.Phase == corev1.ClaimLost
+		if !recreate {
+			pinnedNodes, pvMissing, perr := a.buildCachePinnedNodes(ctx, pvc)
+			if perr != nil {
+				return perr
+			}
+			if pvMissing {
+				recreate = true
+			}
+			for _, nodeName := range pinnedNodes {
+				if recreate {
+					break
+				}
+				node, nerr := a.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				if apierrors.IsNotFound(nerr) {
+					recreate = true
+					break
+				}
+				if nerr != nil {
+					return fmt.Errorf("checking build cache node %s: %w", nodeName, nerr)
+				}
+				if !buildCacheNodeUsable(node, targetArch) {
+					recreate = true
+					break
+				}
+			}
+		}
+		if !recreate {
+			return nil
+		}
+		inUse, uerr := a.buildCacheInUseByActivePod(ctx)
+		if uerr != nil {
+			return uerr
+		}
+		if inUse {
+			return errors.New("build cache PVC is currently mounted by an active build pod; retry once it finishes")
+		}
+		if pvc.DeletionTimestamp == nil {
+			delOpts := metav1.DeleteOptions{}
+			if pvc.UID != "" {
+				uid := pvc.UID
+				delOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+			}
+			if derr := a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Delete(ctx, buildkitCachePVCName, delOpts); derr != nil && !apierrors.IsNotFound(derr) && !apierrors.IsConflict(derr) {
+				return fmt.Errorf("deleting orphaned build cache PVC: %w", derr)
+			}
+		}
+		if werr := a.waitBuildCachePVCGone(ctx, pvc.UID); werr != nil {
+			return werr
+		}
+	}
+
+	sc := localStorageClass
+	qty := resource.MustParse(buildCachePVCSize)
+	_, err = a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Create(ctx, &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      buildkitCachePVCName,
+			Namespace: buildsNamespace,
+			Labels:    systemLabelsString(partBuilds),
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: &sc,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: qty},
+			},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		return fmt.Errorf("creating build cache PVC: %w", err)
+	}
+	return nil
+}
+
+func buildCacheNodeUsable(node *corev1.Node, targetArch string) bool {
+	if node == nil || node.Spec.Unschedulable {
+		return false
+	}
+	for _, t := range node.Spec.Taints {
+		if t.Effect == corev1.TaintEffectNoSchedule || t.Effect == corev1.TaintEffectNoExecute {
+			return false
+		}
+	}
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady && cond.Status != corev1.ConditionTrue {
+			return false
+		}
+	}
+	if targetArch != "" {
+		if arch := node.Labels[corev1.LabelArchStable]; arch != "" && arch != targetArch {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *api) buildCacheInUseByActivePod(ctx context.Context) (bool, error) {
+	pods, err := a.client.CoreV1().Pods(buildsNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("listing build pods: %w", err)
+	}
+	for _, p := range pods.Items {
+		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		for _, v := range p.Spec.Volumes {
+			if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == buildkitCachePVCName {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (a *api) buildCachePinnedNodes(ctx context.Context, pvc *corev1.PersistentVolumeClaim) ([]string, bool, error) {
+	var nodes []string
+	addNode := func(name string) {
+		name = strings.TrimSpace(name)
+		if name != "" && !slices.Contains(nodes, name) {
+			nodes = append(nodes, name)
+		}
+	}
+	if sel := pvc.Annotations[pvcSelectedNodeAnnotation]; sel != "" {
+		addNode(sel)
+	}
+	pvMissing := false
+	if pvc.Spec.VolumeName != "" {
+		pv, err := a.client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			pvMissing = true
+		} else if err != nil {
+			return nil, false, fmt.Errorf("reading build cache PV %s: %w", pvc.Spec.VolumeName, err)
+		} else if pv.Spec.NodeAffinity != nil && pv.Spec.NodeAffinity.Required != nil {
+			for _, term := range pv.Spec.NodeAffinity.Required.NodeSelectorTerms {
+				for _, e := range term.MatchExpressions {
+					if e.Key == corev1.LabelHostname && e.Operator == corev1.NodeSelectorOpIn {
+						for _, v := range e.Values {
+							addNode(v)
+						}
+					}
+				}
+				for _, e := range term.MatchFields {
+					if e.Key == "metadata.name" && e.Operator == corev1.NodeSelectorOpIn {
+						for _, v := range e.Values {
+							addNode(v)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nodes, pvMissing, nil
+}
+
+func (a *api) waitBuildCachePVCGone(ctx context.Context, oldUID types.UID) error {
+	waitCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		cur, err := a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Get(waitCtx, buildkitCachePVCName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err == nil && oldUID != "" && cur.UID != oldUID {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("waiting for build cache PVC deletion: %w", err)
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("waiting for build cache PVC deletion: %w", waitCtx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (a *api) cleanupBuildCacheForNode(ctx context.Context, nodeName string) {
+	pvc, err := a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Get(ctx, buildkitCachePVCName, metav1.GetOptions{})
+	if err != nil {
+		return
+	}
+	pinned, _, err := a.buildCachePinnedNodes(ctx, pvc)
+	if err != nil || !slices.Contains(pinned, nodeName) {
+		return
+	}
+	delOpts := metav1.DeleteOptions{}
+	if pvc.UID != "" {
+		uid := pvc.UID
+		delOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+	}
+	_ = a.client.CoreV1().PersistentVolumeClaims(buildsNamespace).Delete(ctx, buildkitCachePVCName, delOpts)
 }
 
 func (a *api) cleanupBuildObjects(jobName, pushSecretName, gitSecretName string) {
@@ -521,15 +707,25 @@ echo "[git-clone] cloning repository..."
 if [ -n "${GIT_REF:-}" ]; then
   git init -q /workspace/src
   git -C /workspace/src remote add origin -- "$GIT_URL"
-  git -C /workspace/src fetch --depth 1 origin -- "$GIT_REF"
-  git -C /workspace/src checkout -q FETCH_HEAD
+  if git -C /workspace/src fetch --depth 1 origin -- "$GIT_REF"; then
+    git -C /workspace/src checkout -q FETCH_HEAD
+  else
+    git -C /workspace/src fetch origin
+    git -C /workspace/src checkout -q "$GIT_REF"
+  fi
 else
   git clone --depth 1 -- "$GIT_URL" /workspace/src
 fi
-full_rev=$(git -C /workspace/src rev-parse HEAD 2>/dev/null || true)
-if [ -n "$full_rev" ]; then
-  printf '%s\n' "$full_rev" > /workspace/plan/commit
-fi
+full_rev=$(git -C /workspace/src rev-parse HEAD)
+case "${GIT_REF:-}" in
+  [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+    if [ "$(printf '%s' "$full_rev" | tr 'A-F' 'a-f')" != "$(printf '%s' "$GIT_REF" | tr 'A-F' 'a-f')" ]; then
+      echo "[git-clone] checked out commit $full_rev, expected pinned commit $GIT_REF" >&2
+      exit 1
+    fi
+    ;;
+esac
+printf '%s\n' "$full_rev" > /workspace/plan/commit
 rev=$(git -C /workspace/src rev-parse --short HEAD 2>/dev/null || echo unknown)
 rm -rf /workspace/src/.git /tmp/askpass.sh /tmp/id_key /tmp/known_hosts
 echo "[git-clone] checked out commit $rev"

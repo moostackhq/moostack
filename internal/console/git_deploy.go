@@ -184,7 +184,7 @@ func (c *Console) handleAppGitNew(w http.ResponseWriter, r *http.Request) {
 		specPtr = &spec
 		secrets = secs
 	} else {
-		if rawSecs := strings.TrimSpace(r.FormValue("secrets")); rawSecs != "" {
+		if rawSecs := r.FormValue("secrets"); strings.TrimSpace(rawSecs) != "" {
 			parsed, err := parseKeyValueLines(rawSecs)
 			if err != nil {
 				c.renderGitForm(w, http.StatusUnprocessableEntity, refs, rt, form, "Secrets: "+err.Error())

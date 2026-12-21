@@ -300,7 +300,8 @@ func (r *Reconciler) removeWorkerViaServer(
 			}
 		}
 		alreadyDrained := srvNode != nil && (srvNode.Status == "pending-uninstall" || srvNode.Status == "uninstalling")
-		if rm.OnCluster && !unreachable && !alreadyDrained {
+		workerAgentReady := srvNode == nil || srvNode.Readiness == model.NodeReady
+		if rm.OnCluster && (!unreachable || (workerConn != nil && workerAgentReady)) && !alreadyDrained {
 			drainRev, derr := srv.DrainNode(ctx, rm.Name, curRev, loseVolumes, track)
 			if derr != nil {
 				return derr
@@ -358,7 +359,7 @@ func (r *Reconciler) removeWorkerViaServer(
 
 		var uninstallToken string
 		if workerConn != nil {
-			if rm.OnCluster || srvNode != nil {
+			if (rm.OnCluster || srvNode != nil) && (!unreachable || workerAgentReady || alreadyDrained) {
 				resRev, resToken, rerr := srv.BeginNodeUninstall(ctx, rm.Name, curRev, expectedTarget, expectedHostKey, expectedPrivAddr)
 				if rerr != nil {
 					return fmt.Errorf("reserving uninstall for %s: %w", rm.Name, rerr)
@@ -377,12 +378,12 @@ func (r *Reconciler) removeWorkerViaServer(
 		} else if rm.OnCluster && !unreachable && wasManaged && srvNode != nil && srvNode.Readiness == model.NodeReady {
 			uiRunningRefusal = fmt.Errorf("%s has no SSH target and is still running; run %q on the host and wait for it to stop, or pass --unreachable", rm.Name, overview.UninstallCommand)
 			return nil
-		} else if wasManaged && srvNode != nil && srvNode.Readiness != model.NodeReady {
+		} else if !unreachable && wasManaged && srvNode != nil && srvNode.Target == "" && srvNode.Readiness != model.NodeReady {
 			stoppedManagedUI = true
 		}
 
 		isStrayUnmanaged := !rm.InDir && !wasManaged
-		force := unreachable || !rm.OnCluster || isStrayUnmanaged || (rm.InDir && workerConn == nil && !sshUninstalled && (srvNode == nil || srvNode.Readiness != model.NodeReady))
+		force := (unreachable && uninstallToken == "") || !rm.OnCluster || isStrayUnmanaged || (rm.InDir && workerConn == nil && !sshUninstalled && (srvNode == nil || srvNode.Readiness != model.NodeReady))
 		if !rm.OnCluster && srvNode == nil {
 			return nil
 		}

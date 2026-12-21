@@ -36,31 +36,6 @@ func runGitDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	var submittedSecrets map[string]string
-	if overrideSecrets != nil {
-		storeInfo, err := resolveLocalOnlySecretStore(env.dir(), model.AppRef{}, overrideSecrets)
-		if err != nil {
-			return err
-		}
-		keyCache := &secretstore.KeyCache{}
-		if err := keyOptions(env, cmd, nil, keyCache).Validate(); err != nil {
-			return err
-		}
-		t, closeTerminal := openTerminal(env)
-		unlocked, err := secretstore.Unlock(storeInfo.Path, keyOptions(env, cmd, t, keyCache))
-		closeTerminal()
-		if err != nil {
-			return err
-		}
-		submittedSecrets = make(map[string]string)
-		for _, name := range unlocked.Names() {
-			sec, gerr := unlocked.Get(name)
-			if gerr != nil {
-				return gerr
-			}
-			submittedSecrets[name] = sec.Value
-		}
-	}
 
 	if cmd.IsSet("git-token") && strings.TrimSpace(cmd.String("git-token")) == "" {
 		return errors.New("--git-token cannot be empty")
@@ -173,6 +148,42 @@ func runGitDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 
+	var submittedSecrets map[string]string
+	if overrideSecrets != nil {
+		var storeInfo deploy.SecretStoreInfo
+		if target.clusterDir != nil {
+			if overrideSecrets.Kind == deploy.SecretStoreClusterApp {
+				if err := updateFromRemote(ctx, target.clusterDir.Path); err != nil {
+					return err
+				}
+			}
+			storeInfo, err = deploy.ResolveSecretStore(env.dir(), target.clusterDir, model.AppRef{}, overrideSecrets)
+		} else {
+			storeInfo, err = resolveLocalOnlySecretStore(env.dir(), model.AppRef{}, overrideSecrets)
+		}
+		if err != nil {
+			return err
+		}
+		keyCache := &secretstore.KeyCache{}
+		if err := keyOptions(env, cmd, nil, keyCache).Validate(); err != nil {
+			return err
+		}
+		t, closeTerminal := openTerminal(env)
+		unlocked, err := secretstore.Unlock(storeInfo.Path, keyOptions(env, cmd, t, keyCache))
+		closeTerminal()
+		if err != nil {
+			return err
+		}
+		submittedSecrets = make(map[string]string)
+		for _, name := range unlocked.Names() {
+			sec, gerr := unlocked.Get(name)
+			if gerr != nil {
+				return gerr
+			}
+			submittedSecrets[name] = sec.Value
+		}
+	}
+
 	r := newReport(env)
 	defer r.Close()
 	ctx, stop := interrupt.Context(ctx, func(code int) {
@@ -196,12 +207,21 @@ func runGitDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	defer cleanup()
 	connStep.Done()
 
+	var submittedSecretHashes map[string]string
+	if len(submittedSecrets) > 0 {
+		submittedSecretHashes = make(map[string]string, len(submittedSecrets))
+		for k, v := range submittedSecrets {
+			submittedSecretHashes[k] = model.SecretValueHash(v)
+		}
+	}
+
 	planStep := r.Step(fmt.Sprintf("Inspecting %s", tui.Clean(label)))
 	plan, err := client.PlanGitDeploy(ctx, server.GitDeployPlanRequest{
 		Git:           gitSpec,
 		GitSecret:     gitSecret,
 		GitKnownHosts: gitKnownHosts,
 		Spec:          specPtr,
+		SecretHashes:  submittedSecretHashes,
 	})
 	if err != nil {
 		failOrInterruptStep(ctx, planStep)
@@ -249,6 +269,7 @@ func runGitDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		ExpectedAppRevision:     &appRev,
 		ExpectedExistingGitURL:  &existingGitURL,
 		ExpectedExistingSource:  &existingSource,
+		ExpectedCommitSHA:       plan.CommitSHA,
 		IdempotencyKey:          newIdempotencyKey(),
 	})
 	if err != nil {

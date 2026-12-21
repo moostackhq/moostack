@@ -353,17 +353,17 @@ func (c *Client) PushImage(ctx context.Context, repo string, layouts map[string]
 		tr = http.DefaultTransport
 	}
 	proxyTr := &ociProxyTransport{
-		base:  base,
-		token: c.token,
-		rt:    tr,
+		base:   base,
+		client: c,
+		rt:     tr,
 	}
 	return registry.PushWithTransport(ctx, layouts, registry.Name, repo, proxyTr, progress)
 }
 
 type ociProxyTransport struct {
-	base  *url.URL
-	token string
-	rt    http.RoundTripper
+	base   *url.URL
+	client *Client
+	rt     http.RoundTripper
 }
 
 func (t *ociProxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -396,8 +396,16 @@ func (t *ociProxyTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	out.URL = &outURL
 	out.Host = t.base.Host
-	if t.token != "" {
-		out.Header.Set("Authorization", "Bearer "+t.token)
+	if t.client != nil {
+		out = out.WithContext(withClientAuth(out.Context()))
+		if !t.client.hasTokenRefresher() {
+			t.client.tokenMu.RLock()
+			tok := t.client.token
+			t.client.tokenMu.RUnlock()
+			if tok != "" {
+				out.Header.Set("Authorization", "Bearer "+tok)
+			}
+		}
 	}
 	return t.rt.RoundTrip(out)
 }

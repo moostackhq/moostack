@@ -2243,6 +2243,9 @@ func (s *Service) BeginNodeUninstall(ctx context.Context, name string, req Begin
 		if !slices.Contains(allowedFrom, cur.Status) {
 			return fmt.Errorf("%w: node %s is %s; drain it before uninstalling", ErrNodeNotDrained, name, cur.Status)
 		}
+		if liveNow != nil && !liveNow.Cordoned {
+			return fmt.Errorf("%w: node %s is schedulable; drain it before uninstalling", ErrNodeNotDrained, name)
+		}
 		token, terr := randomSecretHex(16)
 		if terr != nil {
 			return fmt.Errorf("generating uninstall reservation token: %w", terr)
@@ -2291,7 +2294,7 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 	if rec.ControlPlane {
 		return 0, nodeValidationError{err: errors.New("cannot cancel removal on the control plane node")}
 	}
-	if rec.Status != store.NodeStatusPendingUninstall {
+	if rec.Status != store.NodeStatusPendingUninstall && rec.Status != store.NodeStatusActive {
 		return 0, fmt.Errorf("%w: node %s is not pending uninstall", store.ErrConflict, name)
 	}
 	expectedRev := req.ExpectedClusterRevision
@@ -2305,31 +2308,40 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 		if gerr != nil {
 			return gerr
 		}
-		if cur.Status != store.NodeStatusPendingUninstall {
-			return fmt.Errorf("%w: node %s is not pending uninstall", store.ErrConflict, name)
-		}
 		nodesNow, nerr := s.cluster.Nodes(opCtx)
 		if nerr != nil {
 			return nerr
 		}
-		foundLive := false
-		for _, ln := range nodesNow {
-			if ln.Name == name {
-				foundLive = true
+		var liveNow *model.NodeState
+		for i := range nodesNow {
+			if nodesNow[i].Name == name {
+				liveNow = &nodesNow[i]
 				break
 			}
 		}
-		if !foundLive {
+		if liveNow == nil {
 			return fmt.Errorf("%w: node %s is no longer present in the cluster", store.ErrConflict, name)
 		}
-		if err := s.cluster.UncordonNode(opCtx, name); err != nil {
-			return fmt.Errorf("uncordoning %s: %w", name, err)
+		if cur.Status == store.NodeStatusActive {
+			if !liveNow.Cordoned {
+				return fmt.Errorf("%w: node %s is not pending uninstall", store.ErrConflict, name)
+			}
+			if err := s.cluster.UncordonNode(opCtx, name); err != nil {
+				return fmt.Errorf("uncordoning %s: %w", name, err)
+			}
+			if st, serr := s.store.GetClusterState(opCtx); serr == nil {
+				newRev = st.Revision
+			} else if !errors.Is(serr, store.ErrNotFound) {
+				return serr
+			}
+			return nil
 		}
-		persistCtx, cancelPersist := lockAwareRollbackContext(opCtx, 5*time.Second)
-		defer cancelPersist()
-		initCluster := s.initClusterFallback(persistCtx)
+		if cur.Status != store.NodeStatusPendingUninstall {
+			return fmt.Errorf("%w: node %s is not pending uninstall", store.ErrConflict, name)
+		}
+		initCluster := s.initClusterFallback(opCtx)
 		_, rev, terr := s.store.TransitionNodeStatusAndBumpRevision(
-			persistCtx,
+			opCtx,
 			name,
 			[]store.NodeStatus{store.NodeStatusPendingUninstall},
 			store.NodeStatusActive,
@@ -2342,6 +2354,9 @@ func (s *Service) CancelNodeRemove(ctx context.Context, name string, req CancelN
 			return terr
 		}
 		newRev = rev
+		if err := s.cluster.UncordonNode(opCtx, name); err != nil {
+			return fmt.Errorf("uncordoning %s: %w", name, err)
+		}
 		return nil
 	})
 	if err != nil {
@@ -2492,11 +2507,28 @@ func (s *Service) RemoveNode(ctx context.Context, name string, req RemoveNodeReq
 					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
 					return err
 				}
+				if liveNow != nil && !liveNow.Cordoned {
+					err := fmt.Errorf("%w: %s is schedulable; drain it before removing it", ErrNodeNotDrained, name)
+					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+					return err
+				}
 				if liveNow != nil && liveNow.Readiness == model.NodeReady {
 					err := fmt.Errorf("%w: %s is still Ready", ErrNodeStillRunning, name)
 					_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
 					return err
 				}
+			}
+		}
+		alreadyDrainedNow := hasCurStored && (curStored.Status == store.NodeStatusPendingUninstall || curStored.Status == store.NodeStatusUninstalling)
+		if (liveNow != nil || (nerr != nil && liveNode != nil)) && !req.LoseVolumes && (!alreadyDrainedNow || req.Force) {
+			vols, verr := s.cluster.NodeVolumes(opCtx, name)
+			if verr != nil {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+				return verr
+			}
+			if len(vols) > 0 {
+				_ = h.Checkpoint(opCtx, store.OperationStage{Name: "delete", Target: name, Status: "failed"})
+				return &nodeVolumesError{node: name, volumes: vols}
 			}
 		}
 

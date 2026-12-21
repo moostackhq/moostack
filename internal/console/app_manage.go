@@ -803,11 +803,7 @@ func formValuesFromSpec(spec model.AppSpec, clusterRev, appRev int64) appFormVal
 			v.HealthcheckPath = c.Healthcheck.Path
 		}
 		if len(c.Env) > 0 {
-			var lines []string
-			for _, k := range slices.Sorted(maps.Keys(c.Env)) {
-				lines = append(lines, k+"="+c.Env[k])
-			}
-			v.Env = strings.Join(lines, "\n")
+			v.Env = formatKeyValueLines(c.Env)
 		}
 		if len(c.Volumes) > 0 {
 			v.VolumeName = c.Volumes[0].Name
@@ -1156,6 +1152,26 @@ func joinCommandArgs(args []string) string {
 	return strings.Join(parts, " ")
 }
 
+func formatKeyValueLines(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, len(m))
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		v := m[k]
+		if needsQuotedKeyValue(v) {
+			lines = append(lines, k+"="+strconv.Quote(v))
+		} else {
+			lines = append(lines, k+"="+v)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func needsQuotedKeyValue(v string) bool {
+	return strings.ContainsAny(v, "\r\n") || strings.HasPrefix(v, "\"")
+}
+
 func parseKeyValueLines(raw string) (map[string]string, error) {
 	var out map[string]string
 	for lineNum, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
@@ -1170,6 +1186,13 @@ func parseKeyValueLines(raw string) (map[string]string, error) {
 		k = strings.TrimSpace(k)
 		if err := model.CheckEnvName(k); err != nil {
 			return nil, fmt.Errorf("line %d: invalid key %q: %w", lineNum+1, k, err)
+		}
+		if strings.HasPrefix(v, "\"") {
+			unquoted, err := strconv.Unquote(v)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: invalid quoted value for %s: %w", lineNum+1, k, err)
+			}
+			v = unquoted
 		}
 		if out == nil {
 			out = map[string]string{}

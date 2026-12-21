@@ -528,13 +528,28 @@ func (o *fakeOrchestrator) DrainNode(ctx context.Context, name string, opts orch
 	if err != nil {
 		return err
 	}
-	return failed
+	if failed != nil {
+		return failed
+	}
+	o.c.mu.Lock()
+	if o.c.cordoned == nil {
+		o.c.cordoned = map[string]bool{}
+	}
+	o.c.cordoned[name] = true
+	o.c.mu.Unlock()
+	return nil
 }
 
 func (o *fakeOrchestrator) UncordonNode(ctx context.Context, name string) error {
 	o.called("UncordonNode %s", name)
 	o.sync()
-	return o.Fake.UncordonNode(ctx, name)
+	if err := o.Fake.UncordonNode(ctx, name); err != nil {
+		return err
+	}
+	o.c.mu.Lock()
+	delete(o.c.cordoned, name)
+	o.c.mu.Unlock()
+	return nil
 }
 
 func (o *fakeOrchestrator) DeleteNode(ctx context.Context, name string, step func(orchestrator.Progress)) error {
@@ -551,6 +566,7 @@ func (o *fakeOrchestrator) DeleteNode(ctx context.Context, name string, step fun
 	}
 	o.c.mu.Lock()
 	defer o.c.mu.Unlock()
+	delete(o.c.cordoned, name)
 	if _, seen := o.removals[name]; !seen {
 		o.removals[name] = orchestrator.RemoveOptions{Unreachable: true}
 	}

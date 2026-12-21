@@ -51,6 +51,7 @@ type nodeView struct {
 	Memory           string
 	Address          string
 	Status           string
+	Cordoned         bool
 	PendingUninstall bool
 	Uninstalling     bool
 	LocalVolumes     []string
@@ -427,6 +428,7 @@ func buildManagedNodes(nodes []NodeItemView) []nodeView {
 			Memory:           memory,
 			Address:          strings.TrimSpace(n.Address),
 			Status:           string(n.Status),
+			Cordoned:         n.Cordoned,
 			PendingUninstall: n.Status == store.NodeStatusPendingUninstall,
 			Uninstalling:     n.Status == store.NodeStatusUninstalling,
 			LocalVolumes:     n.LocalVolumes,

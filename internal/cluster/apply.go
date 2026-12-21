@@ -1316,6 +1316,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				}
 				err = r.runOrchStage(tell, StepRemoveNode, func(p func(orchestrator.Progress)) error {
 					return orch.RemoveNode(ctx, rm.Name, workerHost, orchestrator.RemoveOptions{
+						Unreachable: ex.unreachable,
 						LoseVolumes: ex.loseVolumes,
 					}, func(prog orchestrator.Progress) {
 						if prog.Item == "" && prog.State == "" && prog.Outcome == orchestrator.Waiting {

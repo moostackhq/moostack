@@ -310,6 +310,19 @@ func (b *Backend) drainNode(ctx context.Context, name string, o orchestrator.Rem
 		}
 	}
 	tell(orchestrator.Progress{Step: orchestrator.Draining})
+	if !o.LoseVolumes {
+		if err := a.schedulable(ctx, name, false); err != nil {
+			return err
+		}
+		held, err := a.volumes(ctx, name)
+		if err != nil {
+			return err
+		}
+		if len(held) > 0 {
+			_ = a.schedulable(ctx, name, true)
+			return &orchestrator.VolumesError{Node: name, Volumes: held}
+		}
+	}
 	return a.drain(ctx, name, tell)
 }
 

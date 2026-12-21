@@ -1642,3 +1642,61 @@ func TestApplyCapturesConfirmedConfigPlanForMixedApply(t *testing.T) {
 		t.Fatalf("ConfirmedConfigPlan passed to ApplyClusterConfig = %+v, want only domain change confirmed", srv.confirmedPlan)
 	}
 }
+
+func TestWorkerRemoveUnreachableOnReachableWorkerDrainsAndRemovesCleanly(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newTestHarness(t)
+	wKey := h.dialer.hosts["root@h2"]
+	srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+	var uninstalled []string
+	rec, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &uninstallTrackOrch{
+				preflightOrch: &preflightOrch{Fake: h.orch},
+				onUninstall:   func(name string) { uninstalled = append(uninstalled, name) },
+			}, nil
+		},
+		Hosts:        h.dialer,
+		HostKeys:     h.hostKeys,
+		Operations:   h.ops,
+		Secrets:      h.secrets,
+		Registry:     h.reg,
+		ConsoleProbe: h.probe,
+		DNS:          h.dns,
+		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+		NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+			return srv, func() {}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.rec = rec
+	h.bootstrapCP(t)
+	addPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Apply(ctx, addPlan, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.nodes["node2"] = cluster.ServerNodeInfo{
+		Name: "node2", Target: "root@h2", HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(wKey))),
+		Status: "active", Readiness: model.NodeReady,
+	}
+
+	rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node2", Unreachable: true}, nil)
+	if err != nil {
+		t.Fatalf("PlanChange(NodeRemove --unreachable on reachable worker): %v", err)
+	}
+	if _, err := rec.Apply(ctx, rmPlan, nil); err != nil {
+		t.Fatalf("Apply(NodeRemove --unreachable on reachable worker): %v", err)
+	}
+	if !slices.Equal(uninstalled, []string{"node2"}) {
+		t.Fatalf("uninstalled = %v, want [node2]", uninstalled)
+	}
+	if _, ok := srv.nodes["node2"]; ok {
+		t.Fatal("node2 still present on server after --unreachable removal of reachable worker")
+	}
+}

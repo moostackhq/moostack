@@ -983,6 +983,9 @@ func (a *api) volumes(ctx context.Context, name string) ([]string, error) {
 	}
 	var held []string
 	for _, pv := range list.Items {
+		if pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.Namespace == buildsNamespace && pv.Spec.ClaimRef.Name == buildkitCachePVCName {
+			continue
+		}
 		if pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
 			continue
 		}
@@ -1014,6 +1017,7 @@ func (a *api) deleteNode(ctx context.Context, name string) error {
 	if err := nodes.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &node.UID}}); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
+	a.cleanupBuildCacheForNode(ctx, name)
 	err = poll(ctx, goneTimeout, time.Second, func(ctx context.Context) (bool, error) {
 		now, err := nodes.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {

@@ -384,51 +384,18 @@ func (s *Service) PlanApp(ctx context.Context, req AppPlanRequest) (AppPlanRespo
 		}
 	}
 
-	deleteSet := make(map[string]bool, len(req.DeleteSecrets))
-	for _, k := range req.DeleteSecrets {
-		deleteSet[k] = true
-	}
-
-	var (
-		secretChanges  []SecretChange
-		missingSecrets []string
-	)
-	referencedSet := make(map[string]bool, len(referencedKeys))
-	for _, k := range referencedKeys {
-		referencedSet[k] = true
-		submittedHash, hasSubmitted := req.SecretHashes[k]
-		serverHash, hasServer := serverHashes[k]
-		switch {
-		case hasSubmitted && !hasServer:
-			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionAdded})
-		case hasSubmitted && hasServer && submittedHash != serverHash:
-			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionChanged})
-		case hasSubmitted && hasServer:
-			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionUnchanged})
-		case !hasSubmitted && hasServer && !deleteSet[k]:
-			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRetained})
-		default:
-			missingSecrets = append(missingSecrets, k)
-		}
-	}
 	gitCredKey := ""
 	if normSpec.Git != nil && normSpec.Git.AuthKind != model.GitAuthNone {
 		gitCredKey = cmp.Or(normSpec.Git.AuthSecretKey, model.GitCredentialSecretKey)
 	}
-	for _, k := range slices.Sorted(maps.Keys(serverHashes)) {
-		if k == gitCredKey && !deleteSet[k] {
-			continue
-		}
-		if req.PreserveUnusedSecrets {
-			if deleteSet[k] && req.SecretHashes[k] == "" {
-				secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRemoved})
-			}
-			continue
-		}
-		if !referencedSet[k] || (deleteSet[k] && req.SecretHashes[k] == "") {
-			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRemoved})
-		}
-	}
+	secretChanges, missingSecrets := computeAppSecretChanges(
+		referencedKeys,
+		serverHashes,
+		req.SecretHashes,
+		req.DeleteSecrets,
+		gitCredKey,
+		req.PreserveUnusedSecrets,
+	)
 
 	var changes []AppChange
 	if hasStored {
@@ -1037,15 +1004,10 @@ func (s *Service) reconcilePendingAppIntent(ctx context.Context, ref model.AppRe
 	if s.store == nil || s.ops == nil {
 		return nil
 	}
-	intent, err := s.store.GetAppIntent(ctx, ref)
-	if errors.Is(err, store.ErrNotFound) {
+	if _, err := s.store.GetAppIntent(ctx, ref); errors.Is(err, store.ErrNotFound) {
 		return nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return err
-	}
-	if op, oerr := s.store.GetOperation(ctx, intent.OperationID); oerr == nil && op.Status == store.OpRunning {
-		return store.ErrLockHeld
 	}
 	return s.ops.RunSync(ctx, "app.reconcile-intent", func(opCtx context.Context) error {
 		curIntent, gerr := s.store.GetAppIntent(opCtx, ref)
@@ -1055,15 +1017,33 @@ func (s *Service) reconcilePendingAppIntent(ctx context.Context, ref model.AppRe
 		if gerr != nil {
 			return gerr
 		}
-		if op, oerr := s.store.GetOperation(opCtx, curIntent.OperationID); oerr == nil && op.Status == store.OpRunning {
+		op, oerr := s.store.GetOperation(opCtx, curIntent.OperationID)
+		if oerr != nil && !errors.Is(oerr, store.ErrNotFound) {
+			return oerr
+		}
+		if oerr == nil && op.Status == store.OpRunning {
 			return store.ErrLockHeld
 		}
-		_, liveErr := s.cluster.App(opCtx, ref)
+		liveApp, liveErr := s.cluster.App(opCtx, ref)
 		if errors.Is(liveErr, orchestrator.ErrNoApp) {
 			return s.store.DeleteAppIntent(opCtx, ref, curIntent.OperationID)
 		}
 		if liveErr != nil {
 			return liveErr
+		}
+		existing, aerr := s.store.GetApp(opCtx, ref)
+		hasExisting := aerr == nil
+		if aerr != nil && !errors.Is(aerr, store.ErrNotFound) {
+			return aerr
+		}
+		deployConfirmed := curIntent.Stage == store.AppIntentSecretsWritten || (oerr == nil && operationStageDone(op, "deploy"))
+		if !deployConfirmed {
+			if !liveAppMatchesSpec(liveApp, curIntent.Spec) {
+				return s.store.DeleteAppIntent(opCtx, ref, curIntent.OperationID)
+			}
+			if hasExisting && liveAppMatchesSpec(liveApp, existing.Spec) {
+				return s.store.DeleteAppIntent(opCtx, ref, curIntent.OperationID)
+			}
 		}
 		liveSecs, serr := s.cluster.AppSecrets(opCtx, ref)
 		if serr != nil {
@@ -1074,10 +1054,8 @@ func (s *Service) reconcilePendingAppIntent(ctx context.Context, ref model.AppRe
 			liveHashes[k] = model.SecretValueHash(v)
 		}
 		var curRev int64
-		if existing, aerr := s.store.GetApp(opCtx, ref); aerr == nil {
+		if hasExisting {
 			curRev = existing.Revision
-		} else if !errors.Is(aerr, store.ErrNotFound) {
-			return aerr
 		}
 		now := time.Now().UTC()
 		_, cerr := s.store.CommitAppIntent(opCtx, store.AppRecord{
@@ -1090,6 +1068,149 @@ func (s *Service) reconcilePendingAppIntent(ctx context.Context, ref model.AppRe
 		}, curRev, curIntent.OperationID)
 		return cerr
 	})
+}
+
+func computeAppSecretChanges(
+	referencedKeys []string,
+	serverHashes map[string]string,
+	submittedHashes map[string]string,
+	deleteSecrets []string,
+	gitCredKey string,
+	preserveUnused bool,
+) ([]SecretChange, []string) {
+	deleteSet := make(map[string]bool, len(deleteSecrets))
+	for _, k := range deleteSecrets {
+		deleteSet[k] = true
+	}
+
+	var (
+		secretChanges  []SecretChange
+		missingSecrets []string
+	)
+	referencedSet := make(map[string]bool, len(referencedKeys))
+	for _, k := range referencedKeys {
+		referencedSet[k] = true
+		submittedHash, hasSubmitted := submittedHashes[k]
+		serverHash, hasServer := serverHashes[k]
+		switch {
+		case hasSubmitted && !hasServer:
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionAdded})
+		case hasSubmitted && hasServer && submittedHash != serverHash:
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionChanged})
+		case hasSubmitted && hasServer:
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionUnchanged})
+		case !hasSubmitted && hasServer && !deleteSet[k]:
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRetained})
+		default:
+			missingSecrets = append(missingSecrets, k)
+		}
+	}
+	if preserveUnused {
+		for _, k := range slices.Sorted(maps.Keys(submittedHashes)) {
+			if referencedSet[k] {
+				continue
+			}
+			submittedHash := submittedHashes[k]
+			serverHash, hasServer := serverHashes[k]
+			switch {
+			case !hasServer:
+				secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionAdded})
+			case submittedHash != serverHash:
+				secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionChanged})
+			default:
+				secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionUnchanged})
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(serverHashes)) {
+		if k == gitCredKey && !deleteSet[k] {
+			continue
+		}
+		if preserveUnused {
+			if deleteSet[k] && submittedHashes[k] == "" {
+				secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRemoved})
+			}
+			continue
+		}
+		if !referencedSet[k] || (deleteSet[k] && submittedHashes[k] == "") {
+			secretChanges = append(secretChanges, SecretChange{Key: k, Action: SecretActionRemoved})
+		}
+	}
+	return secretChanges, missingSecrets
+}
+
+func operationStageDone(op store.Operation, name string) bool {
+	for _, st := range op.Stages {
+		if st.Name == name && st.Status == "done" {
+			return true
+		}
+	}
+	return false
+}
+
+func liveAppMatchesSpec(live model.AppState, spec model.AppSpec) bool {
+	var want int
+	containers := make([]string, 0, len(spec.Containers))
+	images := make([]string, 0, len(spec.Containers)+len(spec.Cron))
+	volSeen := make(map[string]struct{}, len(spec.VolumeSpecs))
+	volumes := make([]string, 0, len(spec.VolumeSpecs))
+	for _, vs := range spec.VolumeSpecs {
+		if _, ok := volSeen[vs.Name]; !ok {
+			volSeen[vs.Name] = struct{}{}
+			volumes = append(volumes, vs.Name)
+		}
+	}
+	for _, c := range spec.Containers {
+		reps := c.Replicas
+		if reps <= 0 {
+			reps = 1
+		}
+		want += reps
+		if !slices.Contains(containers, c.Name) {
+			containers = append(containers, c.Name)
+		}
+		if c.Image != "" && !slices.Contains(images, c.Image) {
+			images = append(images, c.Image)
+		}
+		for _, v := range c.Volumes {
+			if _, ok := volSeen[v.Name]; !ok {
+				volSeen[v.Name] = struct{}{}
+				volumes = append(volumes, v.Name)
+			}
+		}
+	}
+	crons := make([]string, 0, len(spec.Cron))
+	for _, cr := range spec.Cron {
+		if !slices.Contains(crons, cr.Name) {
+			crons = append(crons, cr.Name)
+		}
+		if cr.Image != "" && !slices.Contains(images, cr.Image) {
+			images = append(images, cr.Image)
+		}
+		for _, v := range cr.Volumes {
+			if _, ok := volSeen[v.Name]; !ok {
+				volSeen[v.Name] = struct{}{}
+				volumes = append(volumes, v.Name)
+			}
+		}
+	}
+	if live.Want != want {
+		return false
+	}
+	return equalStringSets(live.Containers, containers) &&
+		equalStringSets(live.Cron, crons) &&
+		equalStringSets(live.Volumes, volumes) &&
+		equalStringSets(live.Images, images)
+}
+
+func equalStringSets(a, b []string) bool {
+	sa := slices.Clone(a)
+	sb := slices.Clone(b)
+	slices.Sort(sa)
+	slices.Sort(sb)
+	sa = slices.Compact(sa)
+	sb = slices.Compact(sb)
+	return slices.Equal(sa, sb)
 }
 
 func (s *Service) RemoveApp(ctx context.Context, ref model.AppRef, req AppRemoveRequest) (store.Operation, bool, error) {

@@ -67,6 +67,7 @@ type BuildOutcome struct {
 	CronFrom    map[string]string
 	BuiltImages map[string]string
 	BuiltCron   map[string]string
+	CommitSHA   string
 }
 
 type InspectOutcome struct {
@@ -485,6 +486,7 @@ func (m *Manager) RunBuild(ctx context.Context, req BuildRequest, onLog func(lin
 		CronFrom:    cronFrom,
 		BuiltImages: singleBuilt,
 		BuiltCron:   singleCron,
+		CommitSHA:   pinnedCommit,
 	}, nil
 }
 
