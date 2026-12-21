@@ -149,8 +149,6 @@ type ServerJoinToken struct {
 	Bundle     model.JoinBundle
 }
 
-// ErrServerConfigUnsupported reports that the cluster's server does not expose
-// server-side cluster configuration endpoints.
 var ErrServerConfigUnsupported = errors.New("server does not support cluster configuration API")
 
 // ErrJoinRejected reports an authoritative server rejection of a join token.
@@ -171,6 +169,7 @@ type UpgradeLockReservation struct {
 	OperationID string
 	Token       string
 	ExpiresAt   time.Time
+	TTL         time.Duration
 }
 
 type UpgradeLockClient interface {
@@ -191,7 +190,7 @@ type NodeLifecycleClient interface {
 	CompleteNodeJoin(ctx context.Context, id, joinSecret string, onProgress func(orchestrator.Progress)) error
 	FailNodeJoin(ctx context.Context, id, joinSecret, reason string) error
 	DrainNode(ctx context.Context, name string, expectedRev int64, loseVolumes bool, onProgress func(orchestrator.Progress)) (int64, error)
-	BeginNodeUninstall(ctx context.Context, name string, expectedRev int64, target, hostKey, privateAddr string) (int64, string, error)
+	BeginNodeUninstall(ctx context.Context, name string, expectedRev int64, target, hostKey, privateAddr string, force, loseVolumes bool) (int64, string, error)
 	RemoveNode(ctx context.Context, name string, expectedRev int64, force, uninstalled bool, uninstallToken string, loseVolumes bool, onProgress func(orchestrator.Progress)) error
 }
 

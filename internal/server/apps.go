@@ -776,7 +776,7 @@ func (s *Service) deployAndRecordApp(
 		failCheck()
 		return fmt.Errorf("recording deployment intent for %s: %w", ref, err)
 	}
-	deployCtx := orchestrator.WithPendingNodes(opCtx, pendingNodes)
+	deployCtx := orchestrator.WithDeployID(orchestrator.WithPendingNodes(opCtx, pendingNodes), h.ID())
 	if checkpointCheck {
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "check", Target: ref.String(), Status: "done", Checkpointed: true})
 	}
@@ -798,7 +798,7 @@ func (s *Service) deployAndRecordApp(
 		_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "failed"})
 		return appfile.FormatError(err)
 	}
-	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "done", Checkpointed: true})
+	checkpointStatus(opCtx, h, store.OperationStage{Name: "deploy", Target: ref.String(), Status: "done", Checkpointed: true})
 
 	_ = h.Checkpoint(opCtx, store.OperationStage{Name: "secrets", Target: ref.String(), Status: "running"})
 	if err := s.cluster.PutAppSecrets(opCtx, ref, finalSecrets); err != nil {
@@ -1036,12 +1036,21 @@ func (s *Service) reconcilePendingAppIntent(ctx context.Context, ref model.AppRe
 		if aerr != nil && !errors.Is(aerr, store.ErrNotFound) {
 			return aerr
 		}
-		deployConfirmed := curIntent.Stage == store.AppIntentSecretsWritten || (oerr == nil && operationStageDone(op, "deploy"))
+		deployConfirmed := curIntent.Stage == store.AppIntentSecretsWritten ||
+			(oerr == nil && operationStageDone(op, "deploy")) ||
+			(curIntent.OperationID != "" && liveApp.DeployID == curIntent.OperationID)
 		if !deployConfirmed {
-			if !liveAppMatchesSpec(liveApp, curIntent.Spec) {
+			info, rerr := s.readClusterRuntime(opCtx)
+			if rerr != nil {
+				return rerr
+			}
+			if !liveAppMatchesSpec(liveApp, curIntent.Spec, info) {
 				return s.store.DeleteAppIntent(opCtx, ref, curIntent.OperationID)
 			}
-			if hasExisting && liveAppMatchesSpec(liveApp, existing.Spec) {
+			if hasExisting && liveAppMatchesSpec(liveApp, existing.Spec, info) {
+				return s.store.DeleteAppIntent(opCtx, ref, curIntent.OperationID)
+			}
+			if !hasExisting && curIntent.OperationID != "" && liveApp.DeployID != "" && liveApp.DeployID != curIntent.OperationID {
 				return s.store.DeleteAppIntent(opCtx, ref, curIntent.OperationID)
 			}
 		}
@@ -1148,7 +1157,7 @@ func operationStageDone(op store.Operation, name string) bool {
 	return false
 }
 
-func liveAppMatchesSpec(live model.AppState, spec model.AppSpec) bool {
+func liveAppMatchesSpec(live model.AppState, spec model.AppSpec, info clusterRuntimeInfo) bool {
 	var want int
 	containers := make([]string, 0, len(spec.Containers))
 	images := make([]string, 0, len(spec.Containers)+len(spec.Cron))
@@ -1197,10 +1206,81 @@ func liveAppMatchesSpec(live model.AppState, spec model.AppSpec) bool {
 	if live.Want != want {
 		return false
 	}
-	return equalStringSets(live.Containers, containers) &&
-		equalStringSets(live.Cron, crons) &&
-		equalStringSets(live.Volumes, volumes) &&
-		equalStringSets(live.Images, images)
+	if !equalStringSets(live.Containers, containers) ||
+		!equalStringSets(live.Cron, crons) ||
+		!equalStringSets(live.Volumes, volumes) ||
+		!equalStringSets(live.Images, images) ||
+		!equalStringSets(live.Hosts, specHosts(spec, info.domain)) {
+		return false
+	}
+	return liveVolumeSpecsMatch(live.VolumeSpecs, volumes, spec.VolumeSpecs, info)
+}
+
+func specHosts(spec model.AppSpec, clusterDomain string) []string {
+	if len(spec.Routes) == 0 {
+		return nil
+	}
+	hosts := make([]string, 0, len(spec.Routes))
+	for _, r := range spec.Routes {
+		host := r.Host
+		if r.DefaultHost {
+			if clusterDomain == "" {
+				host = ""
+			} else {
+				host = model.DefaultHostLabel(spec.Name, r.Name) + "." + clusterDomain
+			}
+		}
+		if host != "" && !slices.Contains(hosts, host) {
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts
+}
+
+func liveVolumeSpecsMatch(liveSpecs []model.VolumeSpec, volumes []string, specSpecs []model.VolumeSpec, info clusterRuntimeInfo) bool {
+	if len(liveSpecs) == 0 {
+		return true
+	}
+	liveByName := make(map[string]model.VolumeSpec, len(liveSpecs))
+	for _, lv := range liveSpecs {
+		liveByName[lv.Name] = lv
+	}
+	specByName := make(map[string]model.VolumeSpec, len(specSpecs))
+	for _, sv := range specSpecs {
+		specByName[sv.Name] = sv
+	}
+	defaultSize := defaultVolumeSizeFn(info)
+	for _, name := range volumes {
+		lv, ok := liveByName[name]
+		if !ok {
+			return false
+		}
+		sv := specByName[name]
+		storage := cmp.Or(sv.Storage, info.defaultStorage, "local")
+		if lv.Storage != "" && storage != "" && storage != lv.Storage {
+			return false
+		}
+		sBytes := sv.SizeBytes
+		if sBytes <= 0 {
+			sizeRaw := sv.SizeRaw
+			if sizeRaw == "" {
+				sizeRaw = defaultSize(storage)
+			}
+			if parsed, err := model.ParseVolumeSize(sizeRaw); err == nil {
+				sBytes = parsed
+			}
+		}
+		lBytes := lv.SizeBytes
+		if lBytes <= 0 && lv.SizeRaw != "" {
+			if parsed, err := model.ParseVolumeSize(lv.SizeRaw); err == nil {
+				lBytes = parsed
+			}
+		}
+		if sBytes > 0 && lBytes > 0 && sBytes != lBytes {
+			return false
+		}
+	}
+	return true
 }
 
 func equalStringSets(a, b []string) bool {

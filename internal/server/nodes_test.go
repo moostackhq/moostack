@@ -838,6 +838,28 @@ func FuzzNodeLifecycleFormParsing(f *testing.F) {
 		if delRes.StatusCode >= 500 {
 			t.Fatalf("DELETE /nodes/node2 returned %d for rev=%q", delRes.StatusCode, rev)
 		}
+
+		beginBody, _ := json.Marshal(map[string]any{
+			"expected_cluster_revision": rev,
+			"expected_target":           name,
+			"expected_private_address":  priv,
+			"force":                     true,
+			"lose_volumes":              false,
+		})
+		beginReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/nodes/"+url.PathEscape(name)+"/begin-uninstall", bytes.NewReader(beginBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		beginReq.Header.Set("Content-Type", "application/json")
+		beginReq.Header.Set("Authorization", "Bearer "+apiTok)
+		beginRes, err := ts.Client().Do(beginReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beginRes.Body.Close()
+		if beginRes.StatusCode >= 500 {
+			t.Fatalf("POST /nodes/%s/begin-uninstall returned %d", name, beginRes.StatusCode)
+		}
 	})
 }
 

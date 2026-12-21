@@ -164,6 +164,7 @@ func (c *cliClusterNodeClient) AcquireUpgradeLock(ctx context.Context, kind stri
 		OperationID: resp.OperationID,
 		Token:       resp.Token,
 		ExpiresAt:   resp.ExpiresAt,
+		TTL:         time.Duration(resp.TTLSeconds) * time.Second,
 	}, nil
 }
 
@@ -179,6 +180,7 @@ func (c *cliClusterNodeClient) RenewUpgradeLock(ctx context.Context, opID, token
 		OperationID: resp.OperationID,
 		Token:       resp.Token,
 		ExpiresAt:   resp.ExpiresAt,
+		TTL:         time.Duration(resp.TTLSeconds) * time.Second,
 	}, nil
 }
 
@@ -187,7 +189,7 @@ func (c *cliClusterNodeClient) ReleaseUpgradeLock(ctx context.Context, opID, tok
 	if failed {
 		status = store.OpFailed
 	}
-	return c.client.ReleaseUpgradeLock(ctx, opID, token, status, errMsg)
+	return mapNodeAPIError("", c.client.ReleaseUpgradeLock(ctx, opID, token, status, errMsg))
 }
 
 func (c *cliClusterNodeClient) BootstrapCluster(ctx context.Context, ref string, engine clusterdir.Engine, comps clusterdir.Components, cp *cluster.Node) error {
@@ -940,12 +942,14 @@ func (c *cliClusterNodeClient) DrainNode(ctx context.Context, name string, expec
 	return streamNodeOperation(ctx, c.client, op.ID, onProgress)
 }
 
-func (c *cliClusterNodeClient) BeginNodeUninstall(ctx context.Context, name string, expectedRev int64, target, hostKey, privateAddr string) (int64, string, error) {
+func (c *cliClusterNodeClient) BeginNodeUninstall(ctx context.Context, name string, expectedRev int64, target, hostKey, privateAddr string, force, loseVolumes bool) (int64, string, error) {
 	resp, err := c.client.BeginNodeUninstall(ctx, name, server.BeginNodeUninstallRequest{
 		ExpectedClusterRevision: expectedRev,
 		ExpectedTarget:          target,
 		ExpectedHostKey:         hostKey,
 		ExpectedPrivateAddress:  privateAddr,
+		Force:                   force,
+		LoseVolumes:             loseVolumes,
 	})
 	if err != nil {
 		return 0, "", mapNodeAPIError(name, err)
@@ -1003,6 +1007,8 @@ func mapNodeAPIError(name string, err error) error {
 			return errors.New("cluster configuration changed meanwhile; re-run the command")
 		case "lock_held":
 			return errors.New("another operation is currently running on the cluster; try again once it finishes")
+		case "lock_lost", "lock_not_owned":
+			return orchestrator.ErrLockLost
 		}
 	}
 	return err

@@ -359,9 +359,14 @@ func (r *Reconciler) removeWorkerViaServer(
 
 		var uninstallToken string
 		if workerConn != nil {
-			if (rm.OnCluster || srvNode != nil) && (!unreachable || workerAgentReady || alreadyDrained) {
-				resRev, resToken, rerr := srv.BeginNodeUninstall(ctx, rm.Name, curRev, expectedTarget, expectedHostKey, expectedPrivAddr)
+			if rm.OnCluster || srvNode != nil {
+				forceBegin := unreachable && !workerAgentReady
+				resRev, resToken, rerr := srv.BeginNodeUninstall(ctx, rm.Name, curRev, expectedTarget, expectedHostKey, expectedPrivAddr, forceBegin, loseVolumes)
 				if rerr != nil {
+					var held *orchestrator.VolumesError
+					if errors.As(rerr, &held) {
+						return rerr
+					}
 					return fmt.Errorf("reserving uninstall for %s: %w", rm.Name, rerr)
 				}
 				curRev = resRev

@@ -346,6 +346,18 @@ func (m *Manager) Recover(ctx context.Context) (int, error) {
 	return n, err
 }
 
+// ClampDurableLockTTL clamps a requested durable lock TTL to the server's
+// default and maximum bounds.
+func ClampDurableLockTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return defaultDurableLockTTL
+	}
+	if ttl > maxDurableLockTTL {
+		return maxDurableLockTTL
+	}
+	return ttl
+}
+
 func (m *Manager) AcquireDurableLock(ctx context.Context, kind string, ttl time.Duration) (store.OperationLock, error) {
 	if kind == "" {
 		return store.OperationLock{}, errors.New("operation kind is required")
@@ -353,12 +365,7 @@ func (m *Manager) AcquireDurableLock(ctx context.Context, kind string, ttl time.
 	if ctx.Err() != nil {
 		return store.OperationLock{}, context.Cause(ctx)
 	}
-	if ttl <= 0 {
-		ttl = defaultDurableLockTTL
-	}
-	if ttl > maxDurableLockTTL {
-		ttl = maxDurableLockTTL
-	}
+	ttl = ClampDurableLockTTL(ttl)
 	m.lifeMu.Lock()
 	if m.closed {
 		m.lifeMu.Unlock()
@@ -389,12 +396,7 @@ func (m *Manager) RenewDurableLock(ctx context.Context, opID, ownerToken string,
 	if ctx.Err() != nil {
 		return store.OperationLock{}, context.Cause(ctx)
 	}
-	if ttl <= 0 {
-		ttl = defaultDurableLockTTL
-	}
-	if ttl > maxDurableLockTTL {
-		ttl = maxDurableLockTTL
-	}
+	ttl = ClampDurableLockTTL(ttl)
 	m.lifeMu.Lock()
 	if m.closed {
 		m.lifeMu.Unlock()

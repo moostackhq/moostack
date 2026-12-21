@@ -151,6 +151,9 @@ func assembleAppStates(
 			continue
 		}
 		s := &apps[byRef[space.ref]]
+		if id := record.Data["deploy-id"]; id != "" {
+			s.DeployID = id
+		}
 		for _, entry := range strings.Split(record.Data["objects"], "\n") {
 			if claim, ok := strings.CutPrefix(entry, claimKind+"/"); ok {
 				appendVolume(&s.Volumes, claim)

@@ -94,6 +94,20 @@ type lockKey struct{}
 
 type pendingNodesKey struct{}
 
+type deployIDKey struct{}
+
+func WithDeployID(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, deployIDKey{}, id)
+}
+
+func DeployID(ctx context.Context) string {
+	id, _ := ctx.Value(deployIDKey{}).(string)
+	return id
+}
+
 func WithPendingNodes(ctx context.Context, nodes []model.Node) context.Context {
 	cloned := []model.Node{}
 	if len(nodes) > 0 {

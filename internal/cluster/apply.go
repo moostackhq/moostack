@@ -980,24 +980,25 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		}
 	}
 
-	var upgradeLock *UpgradeLockReservation
+	var upgradeLease *upgradeLockLease
+	upgradeCtx := ctx
+	defer func() {
+		if upgradeLease != nil {
+			upgradeLease.Stop()
+		}
+	}()
 	releaseUpgradeLock := func(failed bool, errMsg string) error {
-		if upgradeLock == nil {
+		if upgradeLease == nil {
 			return nil
 		}
-		res := *upgradeLock
-		upgradeLock = nil
-		relCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		srv, serr := getNodeServer()
-		if serr != nil {
-			return serr
-		}
-		if srv == nil {
-			return nil
-		}
-		if ulc, ok := srv.(UpgradeLockClient); ok {
-			return ulc.ReleaseUpgradeLock(relCtx, res.OperationID, res.Token, failed, errMsg)
+		lease := upgradeLease
+		upgradeLease = nil
+		upgradeCtx = ctx
+		return lease.Release(failed, errMsg)
+	}
+	checkUpgradeLock := func() error {
+		if upgradeLease != nil && upgradeLease.Lost() {
+			return orchestrator.ErrLockLost
 		}
 		return nil
 	}
@@ -1011,9 +1012,10 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				}
 			} else if srv != nil {
 				if ulc, ok := srv.(UpgradeLockClient); ok {
-					res, lerr := ulc.AcquireUpgradeLock(ctx, "cluster.upgrade", 5*time.Minute)
+					lctx, lease, lerr := startUpgradeLockLease(ctx, ulc, "cluster.upgrade", upgradeLockTTL)
 					if lerr == nil {
-						upgradeLock = &res
+						upgradeCtx = lctx
+						upgradeLease = lease
 					} else if errors.Is(lerr, ErrServerConfigUnsupported) {
 						if berr := srv.BootstrapCluster(ctx, d.Cluster.Ref, clusterdir.Engine{}, clusterdir.Components{}, nil); berr != nil && !errors.Is(berr, ErrServerConfigUnsupported) {
 							return failStage(StageConsole, "server", berr)
@@ -1030,17 +1032,27 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		}
 		to := plan.Console.To
 		if to.Track == ConsoleTrackTarball {
-			err = r.installConsoleTarball(ctx, tell, orch, r.deps.Registry, cpClient, ex.cpState, to.Version, consoleTar, nil)
+			err = r.installConsoleTarball(upgradeCtx, tell, orch, r.deps.Registry, cpClient, ex.cpState, to.Version, consoleTar, nil)
 			cleanupConsoleTar()
 			if err != nil {
+				if lerr := checkUpgradeLock(); lerr != nil {
+					err = lerr
+				}
 				_ = releaseUpgradeLock(true, err.Error())
 				return failStage(StageConsole, "server", err)
 			}
 		} else {
-			if err := r.runConsoleOCI(ctx, tell, orch, cpClient, ex.cpState, to.Version, to.Image, nil); err != nil {
+			if err := r.runConsoleOCI(upgradeCtx, tell, orch, cpClient, ex.cpState, to.Version, to.Image, nil); err != nil {
+				if lerr := checkUpgradeLock(); lerr != nil {
+					err = lerr
+				}
 				_ = releaseUpgradeLock(true, err.Error())
 				return failStage(StageConsole, "server", err)
 			}
+		}
+		if err := checkUpgradeLock(); err != nil {
+			_ = releaseUpgradeLock(true, err.Error())
+			return failStage(StageConsole, "server", err)
 		}
 		if srv, serr := getNodeServer(); serr != nil {
 			_ = releaseUpgradeLock(true, serr.Error())
@@ -1057,51 +1069,71 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				CertManager: plan.Versions.CertManager,
 			}
 			var berr error
-			if ulc, ok := srv.(UpgradeLockClient); ok && upgradeLock != nil {
-				berr = ulc.BootstrapClusterWithLock(ctx, d.Cluster.Ref, plan.Versions.Engine, comps, cpPtr, upgradeLock)
+			if ulc, ok := srv.(UpgradeLockClient); ok && upgradeLease != nil {
+				res := upgradeLease.Reservation()
+				berr = ulc.BootstrapClusterWithLock(upgradeCtx, d.Cluster.Ref, plan.Versions.Engine, comps, cpPtr, &res)
 			} else {
-				berr = srv.BootstrapCluster(ctx, d.Cluster.Ref, plan.Versions.Engine, comps, cpPtr)
+				berr = srv.BootstrapCluster(upgradeCtx, d.Cluster.Ref, plan.Versions.Engine, comps, cpPtr)
 			}
 			if berr != nil {
+				if lerr := checkUpgradeLock(); lerr != nil {
+					berr = lerr
+				}
 				_ = releaseUpgradeLock(true, berr.Error())
 				return failStage(StageConsole, "server", fmt.Errorf("recording upgraded server version: %w", berr))
 			}
-			if ulc, ok := srv.(UpgradeLockClient); ok && upgradeLock != nil {
-				renewed, rerr := ulc.RenewUpgradeLock(ctx, upgradeLock.OperationID, upgradeLock.Token, 5*time.Minute)
-				if rerr != nil {
+			if upgradeLease != nil {
+				if rerr := upgradeLease.RenewNow(upgradeCtx); rerr != nil {
+					if lerr := checkUpgradeLock(); lerr != nil {
+						rerr = lerr
+					}
 					_ = releaseUpgradeLock(true, rerr.Error())
 					return failStage(StageConsole, "server", fmt.Errorf("renewing upgrade lock: %w", rerr))
 				}
-				upgradeLock = &renewed
 			}
 		}
-		if err := r.deps.Operations.MarkServerManaged(ctx, cpClient); err != nil {
+		if err := checkUpgradeLock(); err != nil {
+			_ = releaseUpgradeLock(true, err.Error())
+			return failStage(StageConsole, "server", err)
+		}
+		if err := r.deps.Operations.MarkServerManaged(upgradeCtx, cpClient); err != nil {
+			if lerr := checkUpgradeLock(); lerr != nil {
+				err = lerr
+			}
 			_ = releaseUpgradeLock(true, err.Error())
 			return failStage(StageConsole, "server", fmt.Errorf("marking cluster as server-managed: %w", err))
 		}
 		recordStage(StageConsole, "server", true)
 	}
 	if orch != nil && plan.RemoveCP == nil && !ex.shortcut && (plan.BackfillAppExec || plan.Console != nil || plan.AddCP != nil) {
-		if upgradeLock == nil && plan.AddCP == nil && r.deps.NodeServer != nil && !withoutCP {
+		if upgradeLease == nil && plan.AddCP == nil && r.deps.NodeServer != nil && !withoutCP {
 			srv, serr := getNodeServer()
 			if serr != nil {
 				return failStage(StageConsole, "server", fmt.Errorf("connecting to server before backfill: %w", serr))
 			}
 			if srv != nil {
 				if ulc, ok := srv.(UpgradeLockClient); ok {
-					res, lerr := ulc.AcquireUpgradeLock(ctx, "cluster.backfill", 2*time.Minute)
+					lctx, lease, lerr := startUpgradeLockLease(ctx, ulc, "cluster.backfill", backfillUpgradeLockTTL)
 					if lerr == nil {
-						upgradeLock = &res
+						upgradeCtx = lctx
+						upgradeLease = lease
 					} else if !errors.Is(lerr, ErrServerConfigUnsupported) {
 						return failStage(StageConsole, "server", lerr)
 					}
 				}
 			}
 		}
+		if err := checkUpgradeLock(); err != nil {
+			_ = releaseUpgradeLock(true, err.Error())
+			return failStage(StageConsole, "server", err)
+		}
 		if plan.Console == nil && tell != nil {
 			tell(Event{Kind: EventStepStart, Step: StepWaitConsoleReady, Label: "Updating app exec permissions"})
 		}
-		if err := orch.BackfillAppExecAccess(ctx); err != nil {
+		if err := orch.BackfillAppExecAccess(upgradeCtx); err != nil {
+			if lerr := checkUpgradeLock(); lerr != nil {
+				err = lerr
+			}
 			_ = releaseUpgradeLock(true, err.Error())
 			if plan.Console == nil && tell != nil {
 				tell(Event{Kind: EventStepFail, Step: StepWaitConsoleReady})

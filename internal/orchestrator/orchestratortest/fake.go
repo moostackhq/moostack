@@ -62,7 +62,8 @@ type Fake struct {
 	storageCreds             map[string]map[string]string
 	VerifyStorageCredentials func(ctx context.Context, cfg model.StorageProvider) error
 	failures                 map[string]error
-	appExecIncomplete bool
+	appExecIncomplete        bool
+	deployIDs                map[model.AppRef]string
 }
 
 func (f *Fake) SetAppExecAccessIncomplete(v bool) {
@@ -475,6 +476,14 @@ func (f *Fake) Deploy(ctx context.Context, app model.App, tell func(orchestrator
 		f.mu.Lock()
 		if f.gen[ref] == myGen {
 			f.apps[ref] = app
+			if deployID := orchestrator.DeployID(ctx); deployID != "" {
+				if f.deployIDs == nil {
+					f.deployIDs = map[model.AppRef]string{}
+				}
+				f.deployIDs[ref] = deployID
+			} else {
+				delete(f.deployIDs, ref)
+			}
 		}
 		f.mu.Unlock()
 		return nil
@@ -606,6 +615,7 @@ func (f *Fake) Remove(ctx context.Context, app model.AppRef, tell func(orchestra
 	f.mu.Lock()
 	if f.gen[app] == gen {
 		delete(f.apps, app)
+		delete(f.deployIDs, app)
 		delete(f.appSecrets, app)
 		delete(f.gen, app)
 		delete(f.claims, app)
@@ -811,6 +821,7 @@ func (f *Fake) appState(ref model.AppRef, a model.App) model.AppState {
 	slices.Sort(s.Volumes)
 	s.Hosts = a.Hosts()
 	slices.Sort(s.Hosts)
+	s.DeployID = f.deployIDs[ref]
 	if !f.NoReplicas[ref] {
 		s.Ready = s.Want
 	}

@@ -2226,6 +2226,7 @@ type UpgradeLockResponse struct {
 	OperationID string    `json:"operation_id"`
 	Token       string    `json:"token"`
 	ExpiresAt   time.Time `json:"expires_at"`
+	TTLSeconds  int       `json:"ttl_seconds,omitempty"`
 }
 
 type UpgradeLockTokenRequest struct {
@@ -2250,7 +2251,8 @@ func (s *Service) AcquireUpgradeLock(ctx context.Context, kind string, ttl time.
 	if kind != "cluster.upgrade" && kind != "cluster.backfill" {
 		return UpgradeLockResponse{}, clusterValidationError{err: fmt.Errorf("unsupported upgrade lock kind %q", kind)}
 	}
-	lock, err := s.ops.AcquireDurableLock(ctx, kind, ttl)
+	clamped := operations.ClampDurableLockTTL(ttl)
+	lock, err := s.ops.AcquireDurableLock(ctx, kind, clamped)
 	if err != nil {
 		return UpgradeLockResponse{}, err
 	}
@@ -2258,6 +2260,7 @@ func (s *Service) AcquireUpgradeLock(ctx context.Context, kind string, ttl time.
 		OperationID: lock.OperationID,
 		Token:       lock.OwnerToken,
 		ExpiresAt:   lock.ExpiresAt,
+		TTLSeconds:  int(clamped / time.Second),
 	}, nil
 }
 
@@ -2265,7 +2268,8 @@ func (s *Service) RenewUpgradeLock(ctx context.Context, opID, token string, ttl 
 	if s.store == nil || s.ops == nil {
 		return UpgradeLockResponse{}, ErrStoreUnavailable
 	}
-	lock, err := s.ops.RenewDurableLock(ctx, opID, token, ttl)
+	clamped := operations.ClampDurableLockTTL(ttl)
+	lock, err := s.ops.RenewDurableLock(ctx, opID, token, clamped)
 	if err != nil {
 		return UpgradeLockResponse{}, err
 	}
@@ -2273,6 +2277,7 @@ func (s *Service) RenewUpgradeLock(ctx context.Context, opID, token string, ttl 
 		OperationID: lock.OperationID,
 		Token:       lock.OwnerToken,
 		ExpiresAt:   lock.ExpiresAt,
+		TTLSeconds:  int(clamped / time.Second),
 	}, nil
 }
 

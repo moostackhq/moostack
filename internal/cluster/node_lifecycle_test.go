@@ -36,6 +36,7 @@ type fakeNodeServer struct {
 	applyErr         error
 	applySpec        clusterdir.Cluster
 	nodes            map[string]cluster.ServerNodeInfo
+	volumes          map[string][]string
 	overviewErr      error
 	overviewErrAfter int
 	overviewCalls    int
@@ -284,7 +285,7 @@ func (f *fakeNodeServer) FailNodeJoin(ctx context.Context, id, _, reason string)
 	return f.failJoinErr
 }
 
-func (f *fakeNodeServer) DrainNode(_ context.Context, name string, _ int64, _ bool, onProgress func(orchestrator.Progress)) (int64, error) {
+func (f *fakeNodeServer) DrainNode(_ context.Context, name string, _ int64, loseVolumes bool, onProgress func(orchestrator.Progress)) (int64, error) {
 	f.record("DrainNode " + name)
 	if onProgress != nil {
 		onProgress(orchestrator.Progress{Step: orchestrator.Draining})
@@ -294,6 +295,9 @@ func (f *fakeNodeServer) DrainNode(_ context.Context, name string, _ int64, _ bo
 	if f.drainErr != nil {
 		return 0, f.drainErr
 	}
+	if !loseVolumes && len(f.volumes[name]) > 0 {
+		return 0, &orchestrator.VolumesError{Node: name, Volumes: slices.Clone(f.volumes[name])}
+	}
 	f.rev++
 	if n, ok := f.nodes[name]; ok {
 		n.Status = "pending-uninstall"
@@ -302,7 +306,7 @@ func (f *fakeNodeServer) DrainNode(_ context.Context, name string, _ int64, _ bo
 	return f.rev, nil
 }
 
-func (f *fakeNodeServer) BeginNodeUninstall(_ context.Context, name string, expectedRev int64, target, hostKey, privateAddr string) (int64, string, error) {
+func (f *fakeNodeServer) BeginNodeUninstall(_ context.Context, name string, expectedRev int64, target, hostKey, privateAddr string, force, loseVolumes bool) (int64, string, error) {
 	f.record("BeginNodeUninstall " + name)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -314,7 +318,7 @@ func (f *fakeNodeServer) BeginNodeUninstall(_ context.Context, name string, expe
 	}
 	n, ok := f.nodes[name]
 	if ok {
-		if n.Status != "pending-uninstall" && n.Status != "uninstalling" {
+		if !force && n.Status != "pending-uninstall" && n.Status != "uninstalling" {
 			return 0, "", errors.New("node is not drained")
 		}
 		if target != "" && n.Target != "" && n.Target != target {
@@ -325,6 +329,9 @@ func (f *fakeNodeServer) BeginNodeUninstall(_ context.Context, name string, expe
 		}
 		if privateAddr != "" && n.Address != "" && n.Address != privateAddr {
 			return 0, "", errors.New("address changed")
+		}
+		if !loseVolumes && len(f.volumes[name]) > 0 {
+			return 0, "", &orchestrator.VolumesError{Node: name, Volumes: slices.Clone(f.volumes[name])}
 		}
 		n.Status = "uninstalling"
 		f.nodes[name] = n
@@ -1699,4 +1706,234 @@ func TestWorkerRemoveUnreachableOnReachableWorkerDrainsAndRemovesCleanly(t *test
 	if _, ok := srv.nodes["node2"]; ok {
 		t.Fatal("node2 still present on server after --unreachable removal of reachable worker")
 	}
+}
+
+func TestWorkerUninstallRefusedBeforeHostUninstallWhenLocalVolumesPresent(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	for _, tc := range []struct {
+		name        string
+		nodeStatus  string
+		readiness   model.NodeReadiness
+		unreachable bool
+		loseVolumes bool
+		wantErr     bool
+		wantUninst  bool
+	}{
+		{
+			name:        "unreachable NotReady SSH-reachable worker refuses before uninstall",
+			nodeStatus:  "active",
+			readiness:   model.NodeNotReady,
+			unreachable: true,
+			loseVolumes: false,
+			wantErr:     true,
+			wantUninst:  false,
+		},
+		{
+			name:        "unreachable NotReady SSH-reachable worker with lose-volumes uninstalls",
+			nodeStatus:  "active",
+			readiness:   model.NodeNotReady,
+			unreachable: true,
+			loseVolumes: true,
+			wantErr:     false,
+			wantUninst:  true,
+		},
+		{
+			name:        "already drained worker without lose-volumes refuses before uninstall",
+			nodeStatus:  "pending-uninstall",
+			readiness:   model.NodeReady,
+			unreachable: false,
+			loseVolumes: false,
+			wantErr:     true,
+			wantUninst:  false,
+		},
+		{
+			name:        "already drained worker with lose-volumes uninstalls",
+			nodeStatus:  "pending-uninstall",
+			readiness:   model.NodeReady,
+			unreachable: false,
+			loseVolumes: true,
+			wantErr:     false,
+			wantUninst:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHarness(t)
+			wKey := h.dialer.hosts["root@h2"]
+			srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+			var uninstalled []string
+			rec, err := cluster.New(cluster.Deps{
+				Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+					return &uninstallTrackOrch{
+						preflightOrch: &preflightOrch{Fake: h.orch},
+						onUninstall:   func(name string) { uninstalled = append(uninstalled, name) },
+					}, nil
+				},
+				Hosts:        h.dialer,
+				HostKeys:     h.hostKeys,
+				Operations:   h.ops,
+				Secrets:      h.secrets,
+				Registry:     h.reg,
+				ConsoleProbe: h.probe,
+				DNS:          h.dns,
+				Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+				NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+					return srv, func() {}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.rec = rec
+			h.bootstrapCP(t)
+			addPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rec.Apply(ctx, addPlan, nil); err != nil {
+				t.Fatal(err)
+			}
+			srv.nodes["node2"] = cluster.ServerNodeInfo{
+				Name:      "node2",
+				Target:    "root@h2",
+				HostKey:   strings.TrimSpace(string(ssh.MarshalAuthorizedKey(wKey))),
+				Address:   "10.0.0.3",
+				Status:    tc.nodeStatus,
+				Readiness: tc.readiness,
+			}
+			srv.volumes = map[string][]string{"node2": {"pvc-db"}}
+
+			rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{
+				Name:        "node2",
+				Unreachable: tc.unreachable,
+				LoseVolumes: tc.loseVolumes,
+			}, nil)
+			if err != nil {
+				t.Fatalf("PlanChange: %v", err)
+			}
+			_, applyErr := rec.Apply(ctx, rmPlan, nil)
+			if tc.wantErr {
+				if applyErr == nil || !strings.Contains(applyErr.Error(), "pvc-db") || !strings.Contains(applyErr.Error(), "--lose-volumes") {
+					t.Fatalf("Apply = %v, want local volume refusal mentioning pvc-db and --lose-volumes", applyErr)
+				}
+			} else if applyErr != nil {
+				t.Fatalf("Apply = %v, want nil", applyErr)
+			}
+			if gotUninst := len(uninstalled) > 0; gotUninst != tc.wantUninst {
+				t.Fatalf("host uninstalled = %v (%v), want %v", gotUninst, uninstalled, tc.wantUninst)
+			}
+		})
+	}
+}
+
+func TestUnreachableWorkerUninstallFailureRemainsRetryableWithoutWedge(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := newTestHarness(t)
+	wKey := h.dialer.hosts["root@h2"]
+	srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+	var (
+		uninstallAttempts int
+		forceFlags        []bool
+	)
+	type forceCaptureServer struct {
+		*fakeNodeServer
+	}
+	var failFirstUninstall = true
+	rec, err := cluster.New(cluster.Deps{
+		Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+			return &uninstallTrackOrch{
+				preflightOrch: &preflightOrch{Fake: h.orch},
+				onUninstall: func(name string) {
+					uninstallAttempts++
+				},
+			}, nil
+		},
+		Hosts:        h.dialer,
+		HostKeys:     h.hostKeys,
+		Operations:   h.ops,
+		Secrets:      h.secrets,
+		Registry:     h.reg,
+		ConsoleProbe: h.probe,
+		DNS:          h.dns,
+		Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+		NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+			return &strictUncordonedBeginServer{
+				fakeNodeServer: srv,
+				onBegin: func(force bool) {
+					forceFlags = append(forceFlags, force)
+				},
+			}, func() {}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.rec = rec
+	h.bootstrapCP(t)
+	addPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Apply(ctx, addPlan, nil); err != nil {
+		t.Fatal(err)
+	}
+	srv.nodes["node2"] = cluster.ServerNodeInfo{
+		Name:      "node2",
+		Target:    "root@h2",
+		HostKey:   strings.TrimSpace(string(ssh.MarshalAuthorizedKey(wKey))),
+		Address:   "10.0.0.3",
+		Status:    "active",
+		Readiness: model.NodeNotReady,
+	}
+
+	if failFirstUninstall {
+		h.orch.Fail("Uninstall", errors.New("ssh reset mid-uninstall"))
+	}
+	rmPlan1, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node2", Unreachable: true}, nil)
+	if err != nil {
+		t.Fatalf("PlanChange(1): %v", err)
+	}
+	if _, err := rec.Apply(ctx, rmPlan1, nil); err == nil {
+		t.Fatal("first Apply unexpectedly succeeded despite Uninstall failure")
+	}
+	if srv.nodes["node2"].Status != "uninstalling" {
+		t.Fatalf("node2 status after failed uninstall = %q, want uninstalling", srv.nodes["node2"].Status)
+	}
+
+	h.orch.Fail("Uninstall", nil)
+	rmPlan2, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node2", Unreachable: true}, nil)
+	if err != nil {
+		t.Fatalf("PlanChange(2): %v", err)
+	}
+	if _, err := rec.Apply(ctx, rmPlan2, nil); err != nil {
+		t.Fatalf("retry of node-remove --unreachable wedged: %v", err)
+	}
+	if uninstallAttempts != 2 {
+		t.Fatalf("uninstallAttempts = %d, want 2", uninstallAttempts)
+	}
+	if !slices.Equal(forceFlags, []bool{true, true}) {
+		t.Fatalf("BeginNodeUninstall force flags = %v, want [true true]", forceFlags)
+	}
+	if _, ok := srv.nodes["node2"]; ok {
+		t.Fatal("node2 still present on server after retry succeeded")
+	}
+	_ = forceCaptureServer{}
+}
+
+type strictUncordonedBeginServer struct {
+	*fakeNodeServer
+	onBegin func(force bool)
+}
+
+func (s *strictUncordonedBeginServer) BeginNodeUninstall(ctx context.Context, name string, expectedRev int64, target, hostKey, privateAddr string, force, loseVolumes bool) (int64, string, error) {
+	if s.onBegin != nil {
+		s.onBegin(force)
+	}
+	if !force {
+		return 0, "", errors.New("node is not drained: node is schedulable; drain it before uninstalling")
+	}
+	return s.fakeNodeServer.BeginNodeUninstall(ctx, name, expectedRev, target, hostKey, privateAddr, force, loseVolumes)
 }

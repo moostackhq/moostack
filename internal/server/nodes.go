@@ -171,6 +171,8 @@ type BeginNodeUninstallRequest struct {
 	ExpectedTarget          string `json:"expected_target,omitempty"`
 	ExpectedHostKey         string `json:"expected_host_key,omitempty"`
 	ExpectedPrivateAddress  string `json:"expected_private_address,omitempty"`
+	Force                   bool   `json:"force,omitempty"`
+	LoseVolumes             bool   `json:"lose_volumes,omitempty"`
 }
 
 type BeginNodeUninstallResponse struct {
@@ -1188,8 +1190,7 @@ func (s *Service) initClusterFallback(ctx context.Context) *store.ClusterRecord 
 	return &rec
 }
 
-// CompleteNodeJoinWithProgress behaves like CompleteNodeJoin while forwarding
-// readiness wait progress events to onProgress.
+// CompleteNodeJoinWithProgress forwards readiness wait progress events to onProgress.
 func (s *Service) CompleteNodeJoinWithProgress(ctx context.Context, id, secret string, onProgress func(orchestrator.Progress)) (store.NodeRecord, error) {
 	tok, err := s.authenticateJoinSecret(ctx, id, secret)
 	if err != nil {
@@ -2024,7 +2025,7 @@ func (s *Service) SyncNodeSSH(ctx context.Context, name string, req SyncNodeSSHR
 	})
 }
 
-// DrainNode executes Phase 1 of safe two-phase node removal: verifies the node
+// DrainNode executes Phase 1 of two-phase node removal: verifies the node
 // is a worker, checks local volume loss unless LoseVolumes is set, acquires
 // the cluster lock + cluster_revision CAS, drains the node, and marks it
 // pending-uninstall in SQLite.
@@ -2190,8 +2191,9 @@ func (s *Service) DrainNode(ctx context.Context, name string, req DrainNodeReque
 	})
 }
 
-// BeginNodeUninstall reserves exclusive uninstall ownership for a drained worker
-// node against expected identity and revision, blocking concurrent cancellation.
+// BeginNodeUninstall reserves exclusive uninstall ownership for a worker node
+// against expected identity, revision, and local-volume checks,
+// blocking concurrent cancellation.
 func (s *Service) BeginNodeUninstall(ctx context.Context, name string, req BeginNodeUninstallRequest) (BeginNodeUninstallResponse, error) {
 	if s.store == nil || s.ops == nil {
 		return BeginNodeUninstallResponse{}, errors.New("state store is unavailable")
@@ -2207,20 +2209,9 @@ func (s *Service) BeginNodeUninstall(ctx context.Context, name string, req Begin
 		ExpectedRevision: &expectedRev,
 	}, func(opCtx context.Context) error {
 		cur, gerr := s.store.GetNode(opCtx, name)
-		if gerr != nil {
+		hasStored := gerr == nil
+		if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
 			return gerr
-		}
-		if cur.ControlPlane {
-			return nodeValidationError{err: errors.New("cannot uninstall the control plane node through the server API")}
-		}
-		if cur.Target != "" && req.ExpectedTarget != "" && cur.Target != req.ExpectedTarget {
-			return fmt.Errorf("%w: node %s target changed", store.ErrConflict, name)
-		}
-		if cur.HostKey != "" && req.ExpectedHostKey != "" && cur.HostKey != req.ExpectedHostKey {
-			return fmt.Errorf("%w: node %s host key changed", store.ErrConflict, name)
-		}
-		if cur.PrivateAddress != "" && req.ExpectedPrivateAddress != "" && cur.PrivateAddress != req.ExpectedPrivateAddress {
-			return fmt.Errorf("%w: node %s address changed", store.ErrConflict, name)
 		}
 		liveNodes, nerr := s.cluster.Nodes(opCtx)
 		if nerr != nil {
@@ -2233,18 +2224,66 @@ func (s *Service) BeginNodeUninstall(ctx context.Context, name string, req Begin
 				break
 			}
 		}
-		if liveNow != nil && cur.PrivateAddress != "" && strings.TrimSpace(liveNow.Address) != "" && strings.TrimSpace(liveNow.Address) != cur.PrivateAddress {
-			return fmt.Errorf("%w: node %s was replaced by another host", store.ErrConflict, name)
+		var fallbackInsert *store.NodeRecord
+		if !hasStored {
+			if !req.Force || liveNow == nil {
+				return store.ErrNotFound
+			}
+			if liveNow.ControlPlane {
+				return nodeValidationError{err: errors.New("cannot uninstall the control plane node through the server API")}
+			}
+			if req.ExpectedPrivateAddress != "" && strings.TrimSpace(liveNow.Address) != "" && strings.TrimSpace(liveNow.Address) != req.ExpectedPrivateAddress {
+				return fmt.Errorf("%w: node %s address changed", store.ErrConflict, name)
+			}
+			now := time.Now().UTC()
+			fallbackInsert = &store.NodeRecord{
+				Name:           name,
+				Target:         strings.TrimSpace(req.ExpectedTarget),
+				HostKey:        strings.TrimSpace(req.ExpectedHostKey),
+				PrivateAddress: liveNow.Address,
+				PublicAddress:  liveNow.PublicAddress,
+				Architecture:   liveNow.Architecture,
+				MemoryMiB:      liveNow.MemoryMiB,
+				CreatedAt:      now,
+			}
+		} else {
+			if cur.ControlPlane || (liveNow != nil && liveNow.ControlPlane) {
+				return nodeValidationError{err: errors.New("cannot uninstall the control plane node through the server API")}
+			}
+			if cur.Target != "" && req.ExpectedTarget != "" && cur.Target != req.ExpectedTarget {
+				return fmt.Errorf("%w: node %s target changed", store.ErrConflict, name)
+			}
+			if cur.HostKey != "" && req.ExpectedHostKey != "" && cur.HostKey != req.ExpectedHostKey {
+				return fmt.Errorf("%w: node %s host key changed", store.ErrConflict, name)
+			}
+			if cur.PrivateAddress != "" && req.ExpectedPrivateAddress != "" && cur.PrivateAddress != req.ExpectedPrivateAddress {
+				return fmt.Errorf("%w: node %s address changed", store.ErrConflict, name)
+			}
+			if liveNow != nil && cur.PrivateAddress != "" && strings.TrimSpace(liveNow.Address) != "" && strings.TrimSpace(liveNow.Address) != cur.PrivateAddress {
+				return fmt.Errorf("%w: node %s was replaced by another host", store.ErrConflict, name)
+			}
 		}
 		allowedFrom := []store.NodeStatus{store.NodeStatusPendingUninstall, store.NodeStatusUninstalling}
-		if liveNow == nil {
+		if liveNow == nil || req.Force {
 			allowedFrom = append(allowedFrom, store.NodeStatusActive)
 		}
-		if !slices.Contains(allowedFrom, cur.Status) {
+		if hasStored && !slices.Contains(allowedFrom, cur.Status) {
 			return fmt.Errorf("%w: node %s is %s; drain it before uninstalling", ErrNodeNotDrained, name, cur.Status)
 		}
-		if liveNow != nil && !liveNow.Cordoned {
+		if !req.Force && liveNow != nil && !liveNow.Cordoned {
 			return fmt.Errorf("%w: node %s is schedulable; drain it before uninstalling", ErrNodeNotDrained, name)
+		}
+		if req.Force && liveNow != nil && liveNow.Readiness == model.NodeReady && (!hasStored || cur.Status == store.NodeStatusActive || !liveNow.Cordoned) {
+			return fmt.Errorf("%w: node %s is Ready and undrained; drain it before uninstalling", ErrNodeNotDrained, name)
+		}
+		if liveNow != nil && !req.LoseVolumes {
+			vols, verr := s.cluster.NodeVolumes(opCtx, name)
+			if verr != nil {
+				return verr
+			}
+			if len(vols) > 0 {
+				return &nodeVolumesError{node: name, volumes: vols}
+			}
 		}
 		token, terr := randomSecretHex(16)
 		if terr != nil {
@@ -2257,7 +2296,7 @@ func (s *Service) BeginNodeUninstall(ctx context.Context, name string, req Begin
 			allowedFrom,
 			store.NodeStatusUninstalling,
 			token,
-			nil,
+			fallbackInsert,
 			initCluster,
 			time.Now().UTC(),
 		)

@@ -685,6 +685,7 @@ func (a *api) commitPhase2(ctx context.Context, app model.App, p plan, phases de
 	dh := defaultHostsJSON(app)
 	return rec.writeAppRecord(ctx, ref, finalEntries, recordSnapshot{
 		defaultHosts: dh,
+		deployID:     orchestrator.DeployID(ctx),
 		hasLabel:     dh != "",
 	})
 }

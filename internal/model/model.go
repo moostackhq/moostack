@@ -225,6 +225,7 @@ type AppState struct {
 	VolumeSpecs []VolumeSpec
 	Images      []string
 	Hosts       []string
+	DeployID    string `json:"deploy_id,omitempty"`
 }
 
 func (s AppState) Ref() AppRef { return AppRef{s.Project, s.Environment, s.Name} }

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,11 +11,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/model"
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/store"
 )
@@ -206,5 +209,101 @@ func TestRemoveNodeRetriesTransientTransportWithSameIdempotencyKey(t *testing.T)
 	mu.Unlock()
 	if len(gotKeys) != 2 || gotKeys[0] == "" || gotKeys[0] != gotKeys[1] {
 		t.Fatalf("RemoveNode retry idempotency keys = %v, want 2 identical non-empty keys", gotKeys)
+	}
+}
+
+func TestCLIAdapterForwardsBeginNodeUninstallFlagsAndMapsUpgradeLockErrors(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		beginReq server.BeginNodeUninstallRequest
+	)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/nodes/node2/begin-uninstall":
+			var req server.BeginNodeUninstallRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			beginReq = req
+			mu.Unlock()
+			if !req.LoseVolumes {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code":    "node_has_volumes",
+					"error":   "node2 holds local volumes",
+					"volumes": []string{"pvc-db"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(server.BeginNodeUninstallResponse{
+				Node:            "node2",
+				Status:          store.NodeStatusUninstalling,
+				ClusterRevision: 7,
+				ReservationID:   "res-7",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/upgrade-lock":
+			_ = json.NewEncoder(w).Encode(server.UpgradeLockResponse{
+				OperationID: "op-upg-1",
+				Token:       "tok-1",
+				ExpiresAt:   time.Now().UTC().Add(3 * time.Minute),
+				TTLSeconds:  180,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/upgrade-lock/op-upg-1/renew":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":  "lock_lost",
+				"error": "upgrade lock is no longer held",
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/cluster/upgrade-lock/op-upg-1":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":  "lock_not_owned",
+				"error": "operation lock not owned",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc := &cliClusterNodeClient{client: client}
+
+	_, _, volErr := lc.BeginNodeUninstall(t.Context(), "node2", 5, "root@h2", "ssh-ed25519 AAAA", "10.0.0.3", true, false)
+	var held *orchestrator.VolumesError
+	if !errors.As(volErr, &held) || held.Node != "node2" || !slices.Equal(held.Volumes, []string{"pvc-db"}) {
+		t.Fatalf("BeginNodeUninstall(loseVolumes=false) = %v, want VolumesError{node2, [pvc-db]}", volErr)
+	}
+	mu.Lock()
+	gotReq := beginReq
+	mu.Unlock()
+	if !gotReq.Force || gotReq.LoseVolumes || gotReq.ExpectedClusterRevision != 5 || gotReq.ExpectedTarget != "root@h2" {
+		t.Fatalf("BeginNodeUninstall forwarded %+v, want Force=true LoseVolumes=false rev=5", gotReq)
+	}
+
+	rev, tok, err := lc.BeginNodeUninstall(t.Context(), "node2", 5, "root@h2", "ssh-ed25519 AAAA", "10.0.0.3", true, true)
+	if err != nil || rev != 7 || tok != "res-7" {
+		t.Fatalf("BeginNodeUninstall(loseVolumes=true) = (%d, %q, %v), want (7, res-7, nil)", rev, tok, err)
+	}
+	mu.Lock()
+	gotReq2 := beginReq
+	mu.Unlock()
+	if !gotReq2.Force || !gotReq2.LoseVolumes {
+		t.Fatalf("BeginNodeUninstall(2) forwarded %+v, want Force=true LoseVolumes=true", gotReq2)
+	}
+
+	res, err := lc.AcquireUpgradeLock(t.Context(), "cluster.upgrade", 5*time.Minute)
+	if err != nil || res.OperationID != "op-upg-1" || res.TTL != 3*time.Minute {
+		t.Fatalf("AcquireUpgradeLock = (%+v, %v), want op-upg-1 TTL=3m", res, err)
+	}
+	if _, err := lc.RenewUpgradeLock(t.Context(), "op-upg-1", "tok-1", 5*time.Minute); !errors.Is(err, orchestrator.ErrLockLost) {
+		t.Fatalf("RenewUpgradeLock(lock_lost) = %v, want ErrLockLost", err)
+	}
+	if err := lc.ReleaseUpgradeLock(t.Context(), "op-upg-1", "tok-1", false, ""); !errors.Is(err, orchestrator.ErrLockLost) {
+		t.Fatalf("ReleaseUpgradeLock(lock_not_owned) = %v, want ErrLockLost", err)
 	}
 }
